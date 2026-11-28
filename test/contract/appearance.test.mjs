@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { setImmediate as nextDelivery } from "node:timers/promises";
 import { activate } from "../../src/appearance/runtime.ts";
 import { GIT_CHANGES_INTERVAL_MS } from "../../src/appearance/git-changes.ts";
+import { METIS_EVENTS } from "../../src/collaboration.ts";
 import { theme, toolInfo } from "../helpers/presentation.mjs";
 import { isolatedToolHost } from "../helpers/native-tool.mjs";
 import { altScreen, container, screenLines } from "../helpers/ui-fixtures.mjs";
@@ -457,6 +458,54 @@ test("one footer keeps ordered host metadata fresh across frames, events and ses
   usage = { tokens: 40, contextWindow: 100, percent: 40 };
   handlers.get("session_start")({ reason: "resume" }, ctx);
   assert.match(frame(), /ctx 40\/100 · 40%/, "session replacement clears the cache");
+});
+
+test("footer distinguishes a chain estimate, an older receipt after resume, and fresh usage", async t => {
+  const events = createEventBus();
+  const sm = SessionManager.inMemory("/tmp/chain-footer");
+  const appendReceipt = (totalTokens, stopReason = "stop") => {
+    const { message } = historyEntries()[0];
+    return sm.appendMessage({ ...message, stopReason, responseId: `receipt-${totalTokens}`, usage: { ...message.usage, totalTokens } });
+  };
+  const original = appendReceipt(155_654);
+  let usage = { tokens: 155_654, contextWindow: 272_000, percent: 57.2 };
+  const h = await session(t, { api: { events } }, {
+    model: { id: "test-model", contextWindow: 272_000 },
+    sessionManager: sm,
+    getContextUsage: () => usage,
+  });
+  let footer = h.footer();
+  const frame = () => plain(footer.render(120).join("\n"));
+  assert.match(frame(), /ctx 156k\/272k · 57.2%/);
+
+  const compressed = sm.appendCustomEntry("context-prune-chain", { blockId: "b1" });
+  assert.match(frame(), /ctx —\/272k · last request 156k/, "publishing a chain invalidates the cached receipt without an estimate");
+  events.emit(METIS_EVENTS.condenseContextUsage, { sessionId: sm.getSessionId(), tokens: 204_000 });
+  assert.match(frame(), /ctx ~204k\/272k · ~75%/);
+
+  h.handlers.get("session_start")({ reason: "resume" }, h.ctx);
+  await h.whenReady();
+  footer = h.footer();
+  assert.match(frame(), /ctx —\/272k · last request 156k/);
+  assert.doesNotMatch(frame(), /57\.2%|204k/, "neither an old receipt nor a discarded estimate is current on resume");
+
+  sm.appendMessage({ role: "user", content: "Continue", timestamp: Date.now() });
+  usage = { ...usage, tokens: 161_000, percent: 59.2 };
+  assert.match(frame(), /last request 156k/, "do not include pending input in the last receipt");
+  assert.doesNotMatch(frame(), /161k/);
+  appendReceipt(88_123, "error");
+  assert.match(frame(), /last request 156k/, "a failed request does not confirm the new context");
+
+  appendReceipt(107_130);
+  usage = { ...usage, tokens: 107_130, percent: 39.4 };
+  assert.match(frame(), /ctx 107k\/272k · 39.4%/);
+  assert.doesNotMatch(frame(), /last request|~/);
+
+  sm.branch(original);
+  usage = { ...usage, tokens: 155_654, percent: 57.2 };
+  assert.match(frame(), /ctx 156k\/272k · 57.2%/, "another branch does not inherit the chain marker");
+  sm.branch(compressed);
+  assert.match(frame(), /ctx —\/272k · last request 156k/, "branch selection can return to an unconfirmed rewrite");
 });
 
 test("TOML independently controls initial location and prune disclosure through activation", async t => {

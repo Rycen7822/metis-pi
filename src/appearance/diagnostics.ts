@@ -93,7 +93,8 @@ const modelLine = (deps: DiagnosticsDeps): string => {
 
 const contextLine = (deps: DiagnosticsDeps): string => {
   const usage = deps.hostData.getContextUsage();
-  return `  context: tokens=${fmt(usage?.tokens)}/${fmt(usage?.contextWindow)} percent=${fmt(usage?.percent)} — scope=live ctx`;
+  const source = usage ? usage.source ?? "host" : "unavailable";
+  return `  context: tokens=${fmt(usage?.tokens)}/${fmt(usage?.contextWindow)} percent=${fmt(usage?.percent)} — source=${source}`;
 };
 
 const sessionLine = (deps: DiagnosticsDeps): string => {
@@ -332,7 +333,7 @@ const historyLine = (deps: DiagnosticsDeps): string =>
 
 const FOOTER_SOURCES_LINE =
   "  footer: model source=live ctx (composer surface) context " +
-  "source=ctx.getContextUsage() session source=UsageLedger(session entries) cwd " +
+  "source=host usage or Condense projection/previous receipt session source=UsageLedger(session entries) cwd " +
   "source=ctx.cwd";
 
 export function formatDiagnostics(deps: DiagnosticsDeps): string {

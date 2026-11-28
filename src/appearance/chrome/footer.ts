@@ -81,6 +81,25 @@ function wrapFields(fields: FooterField[], width: number): Segment[][] {
   return rows;
 }
 
+function contextField({ contextUsage: usage, model }: FooterSnapshot): Segment[] {
+  const capacity = usage?.contextWindow ?? model?.contextWindow;
+  if (capacity === undefined) return [];
+
+  const tokens = usage?.tokens == null ? "—" : formatCount(usage.tokens);
+  const window = formatCount(capacity);
+  if (usage?.source === "previous-request") {
+    const status = usage.tokens === null ? "awaiting usage" : `last request ${tokens}`;
+    return [{ text: `ctx —/${window} · ${status}`, tone: "dim" }];
+  }
+
+  const approx = usage?.source === "condense-estimate" ? "~" : "";
+  const field: Segment[] = [{ text: `ctx ${approx}${tokens}/${window}`, tone: "dim" }];
+  const percent = usage?.percent;
+  const pct = formatPct(percent);
+  if (pct) field.push({ text: ` · ${approx}${pct}`, tone: (percent ?? 0) >= 80 ? "warning" : "dim" });
+  return field;
+}
+
 export function layoutFooter(snapshot: FooterSnapshot, show: FooterShow, width: number): Segment[][] {
   if (!Number.isFinite(width) || width <= 2) return [];
   const fields: FooterField[] = [];
@@ -89,16 +108,7 @@ export function layoutFooter(snapshot: FooterSnapshot, show: FooterShow, width: 
     if (snapshot.model?.id) add([{ text: snapshot.model.id, tone: "normal" }]);
     if (snapshot.thinkingLevel) add([{ text: snapshot.thinkingLevel, tone: "accent" }]);
     if (snapshot.model?.provider) add([{ text: snapshot.model.provider, tone: "dim" }]);
-    const usage = snapshot.contextUsage;
-    const capacity = usage?.contextWindow ?? snapshot.model?.contextWindow;
-    if (capacity !== undefined) {
-      const tokens = usage?.tokens == null ? "—" : formatCount(usage.tokens);
-      const pct = formatPct(usage?.percent);
-      add([
-        { text: `ctx ${tokens}/${formatCount(capacity)}`, tone: "dim" },
-        ...(pct ? [{ text: ` · ${pct}`, tone: (usage?.percent ?? 0) >= 80 ? "warning" as const : "dim" as const }] : []),
-      ]);
-    }
+    add(contextField(snapshot));
   }
   const session = snapshot.session;
   if (show.details && session) {

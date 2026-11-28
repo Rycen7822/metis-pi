@@ -8,8 +8,9 @@
 // model/effort switch shows up without a restart. Values are validated at the
 // boundary — no unknown/as-any escape, invalid pieces degrade to "unknown".
 
-import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { calculateContextTokens, type ExtensionUIContext, type SessionEntryMetadata } from "@earendil-works/pi-coding-agent";
 import type { CondenseContextUsage } from "../collaboration.ts";
+import { CUSTOM_TYPE_CHAIN, CUSTOM_TYPE_SUMMARY } from "../condense/types.ts";
 
 export interface ModelSnapshot {
   id: string;
@@ -21,11 +22,12 @@ export interface ModelSnapshot {
 }
 
 export interface ContextUsageSnapshot {
-  /** Estimated context tokens, or null when the host reports unknown. */
   tokens: number | null;
   contextWindow: number;
-  /** Nonnegative percentage; can exceed 100 before compaction, or be unknown. */
+  /** Previous request usage cannot establish the current window percentage. */
   percent: number | null;
+  /** Omitted for the host's ordinary context usage. */
+  source?: "condense-estimate" | "previous-request";
 }
 
 /** Structural subset of the real ExtensionContext. Shape-verified against the
@@ -41,7 +43,7 @@ export interface HostContextLike {
     getEntriesMetadata?: () => unknown[];
     getSessionId?: () => string;
     getLeafId?: () => string | null;
-    getEntryMetadata?: (id: string) => unknown;
+    getEntryMetadata?: (id: string) => SessionEntryMetadata | undefined;
   };
   ui?: Partial<UiSurface>;
 }
@@ -49,6 +51,32 @@ export interface HostContextLike {
 type UiSurface = Pick<ExtensionUIContext,
   "setEditorComponent" | "getEditorComponent" | "setFooter" | "setHeader" | "setWidget" |
   "setWorkingMessage" | "setWorkingVisible" | "setWorkingIndicator" | "setStatus" | "theme">;
+
+function isCondenseRewrite(entry: SessionEntryMetadata): boolean {
+  if (entry.type === "custom") return entry.customType === CUSTOM_TYPE_CHAIN;
+  return entry.type === "custom_message" && entry.customType === CUSTOM_TYPE_SUMMARY;
+}
+
+/** Recover freshness without loading message bodies or replaying the rewrite.
+ * Undefined means normal host usage; null means a rewrite has no older receipt in this window. */
+function usageBeforeCondenseRewrite(
+  manager: HostContextLike["sessionManager"], leaf: string | null | undefined,
+): number | null | undefined {
+  if (!manager?.getEntryMetadata) return undefined;
+  let rewritten = false;
+  while (leaf) {
+    const entry = manager.getEntryMetadata(leaf);
+    if (!entry || entry.type === "compaction" || entry.type === "branch_summary") break;
+    leaf = entry.parentId;
+    if (isCondenseRewrite(entry)) rewritten = true;
+    if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+    const { usage, stopReason } = entry.message;
+    if (!usage || stopReason === "error" || stopReason === "aborted") continue;
+    const tokens = calculateContextTokens(usage);
+    if (Number.isFinite(tokens) && tokens > 0) return rewritten ? tokens : undefined;
+  }
+  return rewritten ? null : undefined;
+}
 
 /** Only verified journal-only changes can reuse the current usage sample. */
 function onlyJournalAppends(manager: HostContextLike["sessionManager"], leaf: string | null | undefined,
@@ -59,10 +87,8 @@ function onlyJournalAppends(manager: HostContextLike["sessionManager"], leaf: st
     for (let hops = 0; hops < 128; hops++) {
       if (leaf === previous) return true;
       if (!leaf) return false;
-      const value = manager.getEntryMetadata(leaf);
-      if (!value || typeof value !== "object") return false;
-      const entry = value as Record<string, unknown>;
-      if (entry.id !== leaf || entry.type !== "custom" || !(entry.parentId === null || typeof entry.parentId === "string")) return false;
+      const entry = manager.getEntryMetadata(leaf);
+      if (entry?.id !== leaf || entry.type !== "custom" || isCondenseRewrite(entry)) return false;
       leaf = entry.parentId;
     }
   } catch { /* Optional metadata cannot establish reuse; fall back to the native estimator. */ }
@@ -189,12 +215,13 @@ export class HostData {
   }
 
   getContextUsage(): ContextUsageSnapshot | undefined {
-    const usage = this.getNativeContextUsage();
+    const usage = this.getStoredContextUsage();
     const tokens = this.#projectedTokens;
-    return usage && tokens !== undefined ? { ...usage, tokens, percent: tokens / usage.contextWindow * 100 } : usage;
+    return usage && tokens !== undefined
+      ? { ...usage, tokens, percent: tokens / usage.contextWindow * 100, source: "condense-estimate" } : usage;
   }
 
-  private getNativeContextUsage(): ContextUsageSnapshot | undefined {
+  private getStoredContextUsage(): ContextUsageSnapshot | undefined {
     const read = this.#ctx?.getContextUsage;
     if (typeof read !== "function") return undefined;
     try {
@@ -214,7 +241,10 @@ export class HostData {
         cached.leafId = leafId;
         return cached.value;
       }
-      const value = toContextUsageSnapshot(read.call(this.#ctx));
+      const native = toContextUsageSnapshot(read.call(this.#ctx));
+      const previous = native && usageBeforeCondenseRewrite(manager, leafId);
+      const value: ContextUsageSnapshot | undefined = native && previous !== undefined
+        ? { ...native, tokens: previous, percent: null, source: "previous-request" } : native;
       this.#contextUsage = { model, sessionId, leafId, read, value };
       return value;
     } catch {

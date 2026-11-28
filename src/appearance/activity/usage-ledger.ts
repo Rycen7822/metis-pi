@@ -1,5 +1,5 @@
 // Session-scope usage ledger. Scope discipline (three scopes never mixed):
-//   context  — live ctx.getContextUsage() (host), shown as ctx NNk/WINDOW · pct%
+//   context  — host usage or a labeled Condense estimate/previous request, managed by HostData
 //   session  — THIS ledger: standard session entries' usage on the active
 //              session file (assistant messages + compaction/branch_summary).
 //              Excludes background usage/cache warming; this is not a billing ledger.
