@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { describe } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { createExecSessionManager } from "../../src/execution/exec/session-manager.ts";
 import { createBridgeSessionRuntime } from "../../src/execution/exec/bridge-session.ts";
 import { createExecCommandTool } from "../../src/execution/exec/command-tool.ts";
@@ -574,14 +575,17 @@ createInterface({ input: process.stdin }).on("line", line => {
       });
       const sessions = [];
       for (let i = 0; i < 2; i++) {
-        sessions.push(
-          await manager.exec(
-            command(`process.stdout.write("x".repeat(${2 * Mi})); setInterval(() => {}, 1000)`, { yield_time_ms: 250 }),
-            process.cwd(),
-          ),
+        const session = await manager.exec(
+          command(`process.stdout.write("x".repeat(${2 * Mi})); setInterval(() => {}, 1000)`, { yield_time_ms: 250 }),
+          process.cwd(),
         );
+        assert.equal(typeof session.session_id, "number");
+        sessions.push(session.session_id);
       }
-      assert.equal(directories.length, 2);
+      // The yield can return IDs before background output has spilled to disk.
+      const deadline = performance.now() + 5_000;
+      while (directories.length < sessions.length && performance.now() < deadline) await delay(20);
+      assert.equal(directories.length, sessions.length, "both sessions must have a spool before shutdown");
       const remove = fs.rmSync;
       let failed = false;
       t.mock.method(fs, "rmSync", (path, options) => {
@@ -598,7 +602,7 @@ createInterface({ input: process.stdin }).on("line", line => {
           error.errors.some((failure) => /cleanup EIO injected/.test(failure.message)),
       );
       assert.equal(fs.existsSync(directories[1]), false);
-      for (const result of sessions) assert.equal(manager.hasSession(result.session_id), false);
+      for (const id of sessions) assert.equal(manager.hasSession(id), false);
     },
   );
 });
