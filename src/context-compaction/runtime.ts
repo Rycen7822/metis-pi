@@ -100,36 +100,36 @@ export function registerTextCompaction(pi: ExtensionAPI) {
     const remote = codexCompactionOwner(pi, ctx);
     if (remote.route === "remote" || !remote.owns && textCompactionMode(pi).occ) return;
     const { signal, preparation } = event;
+    const manual = event.reason === "manual";
     try {
       const model = ctx.model;
       if (!model) throw new Error("Select a model before compacting");
       const before = source(pi, ctx);
-      if (event.reason !== "manual" && before === attempted) return { cancel: true };
+      if (!manual && before === attempted) return { cancel: true };
       if (ctx.hasPendingMessages()) throw new Error("Wait for queued messages before compacting");
       const handoff: BeforeRemoteCompactRequest = { waits: [], signal };
       pi.events.emit(METIS_EVENTS.beforeRemoteCompact, handoff);
       await Promise.all(handoff.waits);
       const manager = ctx.sessionManager;
       const id = manager.getSessionId();
-      // Pi may cut at a metadata entry that projects no messages; a scoped
-      // projection would drop the boundary and make every cut look unsafe.
-      const projection = remote.route
-        ? await remote.route.preparePortable(ctx, signal) : await manager.buildSessionProjectionAsync({ signal });
+      // Keep metadata-only entries: Pi can use one as the boundary.
+      const { entries } = await (remote.route
+        ? remote.route.preparePortable(ctx, signal) : manager.buildSessionProjectionAsync({ signal }));
       signal.throwIfAborted();
       if (source(pi, ctx) !== before) throw new Error("History, model or tools changed while preparing compaction");
-      if (event.reason !== "manual") attempted = before;
+      if (!manual) attempted = before;
 
-      let cut = projection.entries.findIndex(entry => entry.sourceEntry.id === preparation.firstKeptEntryId);
+      let cut = entries.findIndex(entry => entry.sourceEntry.id === preparation.firstKeptEntryId);
       if (event.willRetry || event.reason === "overflow") {
-        const pending = projection.entries.findLastIndex(entry => entry.messages.some(message => message.role === "user"));
+        const pending = entries.findLastIndex(entry => entry.messages.some(message => message.role === "user"));
         if (cut >= 0 && pending >= 0) cut = Math.min(cut, pending);
       }
       if (cut < 1) throw new Error("No safe compaction boundary");
-      const firstKeptEntryId = projection.entries[cut]!.sourceEntry.id;
-      const clean = (entries: typeof projection.entries) =>
-        entries.flatMap(entry => projectSourceMessages(entry.sourceEntry, entry.messages, manager));
-      const prefix = clean(projection.entries.slice(0, cut));
-      const kept = clean(projection.entries.slice(cut));
+      const firstKeptEntryId = entries[cut]!.sourceEntry.id;
+      const clean = (range: typeof entries) =>
+        range.flatMap(entry => projectSourceMessages(entry.sourceEntry, entry.messages, manager));
+      const prefix = clean(entries.slice(0, cut));
+      const kept = clean(entries.slice(cut));
       if (kept.find(message => message.role !== "system")?.role === "toolResult")
         throw new Error("Compaction would split a tool call from its result");
 
@@ -148,7 +148,7 @@ export function registerTextCompaction(pi: ExtensionAPI) {
       const baseline = visibleEstimate([...prefix, ...kept], system);
       const messages = (condensed.messages as Messages).filter(message => message.role !== "system");
       const output = await summarize(ctx, model, { messages, signal, instructions: event.customInstructions, limit: available });
-      const minimumSaving = event.reason === "manual" ? 1 : Math.max(64, Math.ceil((baseline - retained) * 0.05));
+      const minimumSaving = manual ? 1 : Math.max(64, Math.ceil((baseline - retained) * 0.05));
       const fits = (summary: string) => {
         const projected = retained + inputEstimate([{ role: "compactionSummary", summary, timestamp: 0,
           tokensBefore: preparation.tokensBefore }]);

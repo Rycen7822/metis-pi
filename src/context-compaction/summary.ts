@@ -246,6 +246,8 @@ export async function summarize(ctx: ExtensionContext, model: Model<Api>, opts: 
       const { source, transcript, tokens } = candidate;
       let tooLarge = false;
       const response = await ctx.modelRegistry.streamSimple(model, transcript, {
+        // The SDK derives required provider routing headers (e.g. for OpenCode Go) from the session ID.
+        sessionId: ctx.sessionManager.getSessionId(),
         signal: opts.signal, cacheRetention: "none", maxTokens, maxRetries: 0,
         onPayload(payload, routed) {
           const bytes = routed.inputLimits?.maxRequestBytes;

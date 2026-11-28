@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { contentText } from "@earendil-works/pi-ai";
+import { getBuiltinModels } from "@earendil-works/pi-ai/providers/all";
 import {
   assistant, compactions, completed, createCompactionHost as host, key, model, responsesModel, sse, user,
 } from "../helpers/codex-compaction.mjs";
@@ -87,8 +88,7 @@ test("Pi's automatic trigger dispatches to the text plugin and keeps pending use
 test("a metadata-only boundary entry remains a safe manual compaction cut", async t => {
   const h = await host(t, {
     textCompaction: true, remoteCompaction: false, oauth: false, routeModel: responsesModel,
-    normalResponse: ({ body }) => JSON.stringify(body).includes("Write a concise handoff")
-      ? replies("A short handoff.") : replies("continue normally"),
+    normalResponse: () => replies("A short handoff."),
   });
   h.sm.appendMessage(user("Summarize the work so far"));
   h.sm.appendMessage(assistant("Work in progress"));
@@ -98,6 +98,21 @@ test("a metadata-only boundary entry remains a safe manual compaction cut", asyn
   const entry = compactions(h).at(-1);
   assert.equal(entry.summary, "A short handoff.");
   assert.equal(entry.firstKeptEntryId, boundary);
+});
+
+test("manual compaction sends the session ID required by OpenCode Go", async t => {
+  const routeModel = getBuiltinModels("opencode-go").find(candidate => candidate.id === "deepseek-v4.1-flash");
+  assert.ok(routeModel, "expected the built-in OpenCode Go model");
+  const summary = "Continue the current work.";
+  const h = await host(t, {
+    textCompaction: true, remoteCompaction: false, oauth: false, routeModel,
+    normalResponse: ({ headers }) => headers.has("x-opencode-session")
+      ? sse([{ id: "summary", choices: [{ index: 0, delta: { content: summary }, finish_reason: "stop" }] }])
+      : Response.json({ error: { type: "MissingSessionID", message: "Session ID is required" } }, { status: 400 }),
+  });
+  await h.session.compact();
+  assert.equal(h.headers[0].get("x-opencode-session"), h.sm.getSessionId());
+  assert.equal(compactions(h).at(-1).summary, summary);
 });
 
 test("OpenAI remote ownership wins; one request creates an opaque checkpoint", async t => {

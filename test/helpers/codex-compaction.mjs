@@ -187,15 +187,18 @@ enabled = false
   assert.deepEqual(created.extensionsResult.errors, []);
   const notices = [], bodies = [], headers = [], urls = [];
   let count = 0;
-  t.mock.method(globalThis, "fetch", async (url, options) => {
-    assert.match(String(url), /\/responses(?:\/compact)?$/);
-    urls.push(String(url));
+  const chat = routeModel.api === "openai-completions";
+  if (chat) assert.ok(normalResponse, "Chat Completions requires a response fixture");
+  t.mock.method(globalThis, "fetch", async (input, options) => {
+    const url = String(input);
+    assert.match(url, chat ? /\/chat\/completions$/ : /\/responses(?:\/compact)?$/);
+    urls.push(url);
     const h = new Headers(options.headers);
     let bytes = Buffer.from(options.body);
     if (h.get("content-encoding") === "zstd") bytes = zstdDecompressSync(bytes);
     if (h.get("content-encoding") === "gzip") bytes = gunzipSync(bytes);
     const body = JSON.parse(bytes.toString()); bodies.push(body); headers.push(h);
-    if (String(url).endsWith("/responses/compact")) {
+    if (url.endsWith("/responses/compact")) {
       count++;
       if (compactResponse) return compactResponse({ body, sm, session, count });
       return Response.json({ object: "response.compaction", id: `compact-${count}`, output: [
@@ -203,7 +206,9 @@ enabled = false
         { type: "compaction", id: `cmp-${count}`, encrypted_content: `opaque-${count}` },
       ], usage: { input_tokens: 100, output_tokens: 2, total_tokens: 102 } });
     }
-    if (body.input.at(-1)?.type !== "compaction_trigger") return normalResponse ? normalResponse({ body, signal: options.signal }) : answer();
+    if (chat || body.input.at(-1)?.type !== "compaction_trigger") {
+      return normalResponse ? normalResponse({ body, headers: h, signal: options.signal }) : answer();
+    }
     count++;
     return response ? await response({ body, sm, session, count }) : sse(checkpointEvents(count));
   });
