@@ -9,12 +9,12 @@ import {
   type ExtensionAPI, type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
-  METIS_EVENTS, isCodexCompactionOwnerRequest,
+  METIS_EVENTS, isCodexCompactionOwnerRequest, textCompactionMode,
   type CodexCompactionOwnerRequest, type BeforeRemoteCompactRequest, type CondenseProjectRequest,
   type GoalProjectRequest,
 } from "../collaboration.ts";
 import {
-  KEY, MARKER, MAX_BYTES, record, digest, ours, checkpoint, rawBranch,
+  KEY, MARKER, MAX_BYTES, PORTABLE_ENTRY, record, digest, ours, checkpoint, rawBranch,
   summaryText, matchesMarker, replaceMarker, responsesHistory,
   type Item, type Checkpoint,
 } from "./checkpoint.ts";
@@ -22,9 +22,9 @@ import {
 import {
   bindingState, codexRequest, matchesLegacyBinding, requestChange, resolveRequest, safeError, sameRoute, scopeState,
 } from "./auth.ts";
+import { localDetails, projectSourceMessages } from "../context-compaction/summary.ts";
 
 const TIMEOUT = 300_000;
-const PORTABLE = "metisCodexPortableSummary";
 const MAX_SUMMARY_BYTES = 64 * 1024;
 const isPortableSummary = (value: unknown): value is string => typeof value === "string"
   && value.trim().length > 0 && !value.trimStart().startsWith(MARKER) && Buffer.byteLength(value) <= MAX_SUMMARY_BYTES;
@@ -154,7 +154,21 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
     unsubscribeOwner?.();
     unsubscribeOwner = pi.events.on(METIS_EVENTS.codexCompactionOwner, request => {
       if (!isCodexCompactionOwnerRequest(request)) return;
-      request.owns = isRemoteModel(request.model) || Boolean(active(request));
+      if (isRemoteModel(request.model)) {
+        request.owns = true;
+        request.route = "remote";
+        return;
+      }
+      const checkpointId = active(request)?.entry.id;
+      request.owns = checkpointId !== undefined;
+      request.route = checkpointId ? {
+        async preparePortable(ctx, signal) {
+          const current = active(ctx);
+          if (ctx.sessionManager !== request.sessionManager || current?.entry.id !== checkpointId)
+            throw new Error("Remote checkpoint changed before portable compaction");
+          return (await portableProjection(current, ctx, signal)).projection;
+        },
+      } : undefined;
     });
   };
   subscribeOwner();
@@ -197,7 +211,7 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
   const savedPortable = (current: NonNullable<ReturnType<typeof active>>, ctx: ExtensionContext): string | undefined => {
     if (!current.data) return;
     const fingerprint = portableHash(current);
-    const entries = [...readHistoryEntries(ctx.sessionManager, "branch", entry => entry.type === "custom" && entry.customType === PORTABLE)];
+    const entries = [...readHistoryEntries(ctx.sessionManager, "branch", entry => entry.type === "custom" && entry.customType === PORTABLE_ENTRY)];
     const entry = entries.findLast(entry => entry.type === "custom"
       && record(entry.data).checkpoint === current.entry.id && record(entry.data).fingerprint === fingerprint);
     const summary = entry?.type === "custom" ? record(entry.data).summary : undefined;
@@ -249,7 +263,7 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
           throw new Error("Portable summary source changed; retry with the current session");
         const change = requestChange(request, final);
         if (change) throw new Error(`Portable summary authentication changed: ${change}`);
-        pi.appendEntry(PORTABLE, { checkpoint: current.entry.id, fingerprint: portableHash(current), summary, usage: result.usage });
+        pi.appendEntry(PORTABLE_ENTRY, { checkpoint: current.entry.id, fingerprint: portableHash(current), summary, usage: result.usage });
       } finally {
         if (pending === controller) pending = undefined;
       }
@@ -376,6 +390,8 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
 
   pi.on("session_before_compact", async (event, ctx) => {
     const remote = isRemoteModel(ctx.model);
+    const metisText = textCompactionMode(pi).enabled;
+    if (!remote && metisText) return;
     const diagnostic: Item = { reason: event.reason, provider: ctx.model?.provider, api: ctx.model?.api };
     const secrets: string[] = [];
     const sanitize = (value: unknown) => safeError(value, secrets);
@@ -423,7 +439,9 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
       }
       const cut = projected.entries.findIndex(e => e.sourceEntry.id === event.preparation.firstKeptEntryId);
       if (cut < 0) throw new Error("Compaction boundary is no longer visible");
-      let prefix = projected.entries.slice(0, cut).flatMap(e => e.messages);
+      let prefix = projected.entries.slice(0, cut).flatMap(entry => metisText
+        ? projectSourceMessages(entry.sourceEntry, entry.messages, ctx.sessionManager) : entry.messages);
+      const localFiles = metisText ? localDetails(prefix, []) : undefined;
       // Every compaction path uses the same evidence projection as inference.
       // Reusing ciphertext must not resurrect raw tool results beside it.
       const goal: GoalProjectRequest = { messages: prefix };
@@ -443,11 +461,13 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
         inputWindow: budget.inputWindow, outputReserve: 0, hasOpaqueCheckpoint: Boolean(reusable) });
       if (budget.error) throw new Error(`${budget.error}. Use the original model with a sufficient context window and retry /compact, `
         + "or /tree to resume before the oversized input; the original branch remains available");
-      const files = record(previous?.entry.details);
-      for (const path of Array.isArray(files.readFiles) ? files.readFiles : [])
-        if (typeof path === "string") event.preparation.fileOps.read.add(path);
-      for (const path of Array.isArray(files.modifiedFiles) ? files.modifiedFiles : [])
-        if (typeof path === "string") event.preparation.fileOps.edited.add(path);
+      if (!metisText) {
+        const files = record(previous?.entry.details);
+        for (const path of Array.isArray(files.readFiles) ? files.readFiles : [])
+          if (typeof path === "string") event.preparation.fileOps.read.add(path);
+        for (const path of Array.isArray(files.modifiedFiles) ? files.modifiedFiles : [])
+          if (typeof path === "string") event.preparation.fileOps.edited.add(path);
+      }
       if (!remote) {
         // Pi's native summarizer receives the portable context rather than
         // the opaque marker from the Codex session.
@@ -575,8 +595,8 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
       const producerChange = requestChange(compactor, finalCompactor);
       if (producerChange) throw new Error(`Compaction producer changed: ${producerChange}`);
       const marker = `${MARKER}${randomUUID()}]`;
-      const readFiles = [...event.preparation.fileOps.read];
-      const modifiedFiles = [...new Set([...event.preparation.fileOps.written, ...event.preparation.fileOps.edited])];
+      const readFiles = localFiles?.readFiles ?? [...event.preparation.fileOps.read];
+      const modifiedFiles = localFiles?.modifiedFiles ?? [...new Set([...event.preparation.fileOps.written, ...event.preparation.fileOps.edited])];
       return { compaction: { summary: marker, firstKeptEntryId: event.preparation.firstKeptEntryId,
         tokensBefore: event.preparation.tokensBefore, usage: result.usage,
         details: { readFiles, modifiedFiles, [KEY]: {

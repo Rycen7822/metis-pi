@@ -43,6 +43,7 @@ async function host(
     auto = false,
     onWork,
     localSummary = false,
+    textCompaction = false,
     requirement = "ORIGINAL_GOAL: inspect only; do not deploy",
     compactionOverrides = {},
     autoAfterLocal = false,
@@ -59,7 +60,7 @@ async function host(
   const installedSettings = installed ? JSON.parse(readFileSync(join(installed, "settings.json"), "utf8")) : {};
   if (installed) installedSettings.packages = installedSettings.packages.map(source => resolve(installed, source));
   writeFileSync(join(dir, "settings.json"), JSON.stringify(installedSettings));
-  writeFileSync(join(dir, "metis-pi.toml"), stringify({ contextPrune: encodePruneConfig({
+  writeFileSync(join(dir, "metis-pi.toml"), stringify({ ContextCompaction: { enabled: textCompaction }, contextPrune: encodePruneConfig({
     enabled: true, opportunisticCompaction: true, minBatchChars: 5000, pruneOn,
     // Isolate native/OCC ownership unless this fixture explicitly supplies a
     // local-summary provider; the shipped pressure default now admits it.
@@ -194,6 +195,7 @@ async function host(
       : [
           join(root, "extensions/condense.ts"),
           join(root, "extensions/execution.ts"),
+          ...(textCompaction ? [join(root, "extensions/context-compaction.ts")] : []),
           ...(goal ? [join(root, "extensions/goal.ts")] : []),
         ],
     noSkills: true,
@@ -384,6 +386,22 @@ for (const [limit, expected] of [[0, undefined], [64, 64], [512, 512], [2048, 10
     assert.ok(compactions(h).at(-1).details.readFiles.includes("old.log"), "file sets survive repeated native compactions");
   });
 }
+
+test("opt-in text policy uses one OCC summarizer and keeps program-retained requirements", async t => {
+  const h = await host(t, { textCompaction: true });
+  await h.session.compact();
+  const entry = compactions(h).at(-1);
+  assert.ok(entry.details.metisOcc);
+  assert.equal(entry.details.metisTextCompaction, 1);
+  assert.ok(entry.details.readFiles.includes("old.log"), "local statistics of this source are still available");
+  assert.match(entry.summary, /Program-retained sources.*ORIGINAL_GOAL/s);
+  assert.doesNotMatch(entry.summary, /<read-files>/);
+  assert.equal(h.calls.filter(call => call.summarizing).length, 1);
+  await h.session.prompt("Continue with the protected requirement.");
+  const request = JSON.stringify(h.calls.findLast(call => !call.summarizing).context);
+  assert.match(request, /ORIGINAL_GOAL/);
+  assert.doesNotMatch(request, /<read-files>/);
+});
 
 test("native output cap leaves same-signal non-summary requests alone", async t => {
   let h, nested = false;

@@ -185,6 +185,20 @@ exclude = []
 保留 Pi 更早的阈值（包括模型单独设置的预留量）和自动压缩开关。触发线不是单次请求的硬上限；模型窗口、手动 `/compact` 和压缩协议不变。
 修改全局 TOML 后执行 `/reload`。首次使用需重启到含此接口的 Metis 受管 SDK。
 
+## `[ContextCompaction]`（Metis 上下文压缩）
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `enabled` | `false` | 用 Metis 交接摘要替代本地自动压缩、`/compact` 及本地分支摘要。 |
+
+由 `extensions/context-compaction.ts` 读取。改全局 `metis-pi.toml` 后执行 `/reload`；Pi 的自动压缩开关和触发线不变。`codex-compaction` 扩展仍优先处理其支持的
+OpenAI Responses / Codex 模型；远端失败时不降级为本地压缩。其他模型使用 Metis 文本压缩。
+旧会话的原始记录不改写；送模时仅剥离能通过原始记录确认的旧文件清单。新的文本摘要不会复制历史路径并集。
+
+摘要可附带最多 15 条由模型选出的关键路径（最多 512 UTF-8 字节，含标题）。不自动读取文件。
+预算按消息、系统提示和工具定义估算，并预留回复空间；未知模型的估算不是 provider 实测 token。
+若切点无效、来源改变或压缩后仍装不下，保留现有上下文。
+
 ## `[contextPrune]`（Condense / OCC）
 
 自动历史整理与空闲整段压缩的初始状态均为关闭。使用方式、分组和费用规则见 [Condense 指南](docs/features/condense.md)。

@@ -204,6 +204,10 @@ groups = []
 contextWindowAbove = 400000
 autoCompactTokenLimit = 400000
 
+# 用 Metis 交接摘要替代 Pi 本地压缩。OpenAI/Codex 远端压缩优先。
+[ContextCompaction]
+enabled = false
+
 # 自动历史整理与空闲整段压缩（OCC）默认关闭；完整说明见 docs/features/condense.md。
 [contextPrune]
 enabled = false

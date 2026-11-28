@@ -1,4 +1,4 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 export const METIS_EVENTS = {
   embeddedTranscript: "metis-pi:embedded-transcript",
@@ -11,6 +11,7 @@ export const METIS_EVENTS = {
   checkpointRequestCancelled: "metis:checkpoint-request-cancelled",
   codexCompactionOwner: "metis:codex-compaction-owner",
   beforeRemoteCompact: "metis:before-remote-compact",
+  textCompaction: "metis:text-compaction",
   condenseProject: "metis:condense-project",
   condenseMaintenance: "metis:condense-maintenance",
   condenseContextUsage: "metis:condense-context-usage",
@@ -47,8 +48,25 @@ export interface CodexCompactionOwnerRequest {
   readonly model?: { readonly api: string; readonly provider: string };
   readonly sessionManager: Pick<ExtensionContext["sessionManager"], "buildSessionProjection" | "getBranchMetadata" | "getEntry">;
   owns: boolean;
+  route?: "remote" | {
+    preparePortable(ctx: ExtensionContext, signal: AbortSignal): ReturnType<ExtensionContext["sessionManager"]["buildSessionProjectionAsync"]>;
+  };
 }
 
+export function codexCompactionOwner(pi: ExtensionAPI, ctx: ExtensionContext): CodexCompactionOwnerRequest {
+  const model = ctx.model;
+  const request: CodexCompactionOwnerRequest = { model: model && { api: model.api, provider: model.provider },
+    sessionManager: ctx.sessionManager, owns: false };
+  pi.events.emit(METIS_EVENTS.codexCompactionOwner, request);
+  return request;
+}
+
+export interface TextCompactionRequest { enabled: boolean; occ?: boolean }
+export function textCompactionMode(pi: ExtensionAPI): TextCompactionRequest {
+  const request: TextCompactionRequest = { enabled: false };
+  pi.events.emit(METIS_EVENTS.textCompaction, request);
+  return request;
+}
 const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const optionalBoolean = (value: unknown): boolean => value === undefined || typeof value === "boolean";

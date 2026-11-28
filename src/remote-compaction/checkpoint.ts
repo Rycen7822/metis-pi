@@ -2,6 +2,7 @@
 import { convertToLlm, type SessionEntry, type CompactionEntry } from "@earendil-works/pi-coding-agent";
 
 export const KEY = "metisCodexRemoteCompaction";
+export const PORTABLE_ENTRY = "metisCodexPortableSummary";
 export const MARKER = "[Metis Codex remote checkpoint ";
 export const MAX_BYTES = 8 * 1024 * 1024;
 export type Item = Record<string, any>;

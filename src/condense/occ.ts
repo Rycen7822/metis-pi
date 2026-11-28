@@ -19,8 +19,11 @@ import { ARGUMENT_HISTORY } from "./argument-history.ts";
 import { isDerived, retainSources, type Obligation } from "./occ-protection.ts";
 import type { ContextPruneConfig } from "./types.ts";
 import {
-  METIS_EVENTS, isBeforeRemoteCompactRequest, isOccStatusRequest,
-  type CodexCompactionOwnerRequest, type CondenseProjectRequest, type ExecutionStatusRequest, type GoalSnapshotRequest, type OccFinished,
+  fitSummary, inputEstimate, inputWindow, localDetails, projectSourceMessages, summarize, systemBudget, visibleEstimate,
+} from "../context-compaction/summary.ts";
+import {
+  METIS_EVENTS, codexCompactionOwner, isBeforeRemoteCompactRequest, isOccStatusRequest, textCompactionMode,
+  type CondenseProjectRequest, type ExecutionStatusRequest, type GoalSnapshotRequest, type OccFinished,
 } from "../collaboration.ts";
 
 const STATE = "metis-occ-state";
@@ -75,6 +78,10 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
   let requestTokens: number | undefined;
   let localTokensSaved = 0;
   const enabled = () => config.value.enabled && config.value.opportunisticCompaction;
+  const unsubscribeTextMode = pi.events.on(METIS_EVENTS.textCompaction, (request: unknown) => {
+    if (request && typeof request === "object" && "enabled" in request) Object.assign(request, { occ: enabled() });
+  });
+  pi.on("session_shutdown", unsubscribeTextMode);
   const showStatus = (ctx: ExtensionContext, status?: string) => {
     try { ctx.ui.setStatus("metis-occ", config.value.showOccStatusLine && status ? `OCC: ${status}` : undefined); }
     catch { /* UI teardown must not affect compaction or goal continuation. */ }
@@ -225,7 +232,8 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
     let metrics: Record<string, unknown> = { trigger: running ? "occ" : event.reason };
     const reject = (reason: string) => { if (version === lifecycle) decision(reason, metrics); return { cancel: true as const }; };
     try {
-      if (!capability(ctx) || !ctx.model) return reject("unsupported-or-busy");
+      const selectedModel = ctx.model;
+      if (!capability(ctx) || !selectedModel) return reject("unsupported-or-busy");
       if (staleCapacity(event, ctx)) return reject("stale-capacity-usage");
       const source = signature(ctx);
       if ((running || event.reason !== "manual") && state.attemptedSource === source) return reject("same-source");
@@ -234,7 +242,9 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       const projected = ctx.sessionManager.buildSessionProjection();
       const cut = projected.entries.findIndex((e) => e.sourceEntry.id === p.firstKeptEntryId);
       if (cut < 1) return reject("no-safe-boundary");
-      const discarded = projected.entries.slice(0, cut);
+      const textMode = textCompactionMode(pi).enabled;
+      const discarded = projected.entries.slice(0, cut).map(entry => textMode
+        ? { ...entry, messages: projectSourceMessages(entry.sourceEntry, entry.messages, ctx.sessionManager) } : entry);
       const discardedMessages = discarded.flatMap((e) => e.messages);
       // Never split a call/result group; a kept assistant or user begins a safe boundary.
       const kept = projected.entries.slice(cut).flatMap((e) => e.messages);
@@ -244,7 +254,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       const requirements = discarded.flatMap((e) =>
         e.messages.filter((m) => m.role === "user").map((m) => ({ source: e.sourceEntry.id, content: m.content })),
       );
-      const request = { sessionId, messages: discardedMessages, api: ctx.model.api, busy: false, maintenance: true } satisfies CondenseProjectRequest;
+      const request = { sessionId, messages: discardedMessages, api: selectedModel.api, busy: false, maintenance: true } satisfies CondenseProjectRequest;
       pi.events.emit(METIS_EVENTS.condenseProject, request);
       if (request.busy) return reject("projection-busy");
       if (hasUnavailableNestedEvidence(projected.entries.flatMap((entry) => entry.messages)))
@@ -307,7 +317,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       const before = JSON.stringify(request.messages).length;
       // Protect old summaries verbatim; never ask the model to summarize a summary again.
       const modelMessages = request.messages.filter((m) => !isDerived(m));
-      const summaryOutput = summaryLimit(ctx.model.maxTokens);
+      const summaryOutput = summaryLimit(selectedModel.maxTokens);
       if (!Number.isFinite(summaryOutput)) {
         try { ctx.ui.notify("OCC kept original context: model output limit is unknown; set an explicit summary token limit.", "warning"); }
         catch { /* Diagnostics cannot authorize an unprotected fallback. */ }
@@ -342,7 +352,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
         const summaryCost = before / 4 * COST_RATIO.input + summaryOutput * COST_RATIO.output;
         const coldPrefixCost = (upperAfter + JSON.stringify(kept).length) / 4 * (COST_RATIO.input - COST_RATIO.cacheRead);
         const growth = Math.max(0, ...(state.recentGrowth ?? []).filter(n => Number.isFinite(n) && n > 0));
-        const limit = ctx.model.contextWindow - p.settings.reserveTokens;
+        const limit = selectedModel.contextWindow - p.settings.reserveTokens;
         const reusableRequests = growth > 0 ? Math.max(0, Math.floor((limit - currentTokens) / growth)) : 0;
         const breakEvenRequests = (summaryCost + coldPrefixCost) / (saved * COST_RATIO.cacheRead);
         metrics.economics = { weights: COST_RATIO, growthTokens: growth, reusableRequests, breakEvenRequests,
@@ -369,16 +379,24 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
           pi.appendEntry(type, data);
         },
       });
-      const auth = await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
       if (version !== lifecycle || event.signal.aborted) return reject("cancelled-or-source-changed");
-      if (!auth.ok) return reject("authentication-unavailable");
       if (nativeHandoff()) return reject("native-handoff");
-      const model = auth.baseUrl ? { ...ctx.model, baseUrl: auth.baseUrl } : ctx.model;
-      const result = await compact({ ...p, messagesToSummarize: modelMessages, turnPrefixMessages: [],
-        isSplitTurn: false, previousSummary: undefined }, model, auth.apiKey, undefined,
-        [event.customInstructions, nativeTarget(config.value.summaryBudget.nativeTargetTokens)].filter(Boolean).join("\n\n"), event.signal, undefined,
-        (m, c, o) => ctx.modelRegistry.streamSimple(m, c, { ...o, maxTokens: Math.min(o?.maxTokens ?? Infinity, summaryOutput) }),
-        auth.env, undefined, undefined, sessionId);
+      const instructions = [event.customInstructions, nativeTarget(config.value.summaryBudget.nativeTargetTokens)].filter(Boolean).join("\n\n");
+      let result: Pick<Awaited<ReturnType<typeof compact>>, "summary" | "usage" | "details"> & { keyFiles?: string[] };
+      if (textMode) {
+        result = await summarize(ctx, selectedModel,
+          { messages: modelMessages, signal: event.signal, limit: summaryOutput, instructions });
+      } else {
+        const auth = await ctx.modelRegistry.getApiKeyAndHeaders(selectedModel);
+        if (version !== lifecycle || event.signal.aborted) return reject("cancelled-or-source-changed");
+        if (!auth.ok) return reject("authentication-unavailable");
+        if (nativeHandoff()) return reject("native-handoff");
+        const model = auth.baseUrl ? { ...selectedModel, baseUrl: auth.baseUrl } : selectedModel;
+        result = await compact({ ...p, messagesToSummarize: modelMessages, turnPrefixMessages: [], isSplitTurn: false,
+          previousSummary: undefined }, model, auth.apiKey, undefined, instructions, event.signal, undefined,
+          (m, c, o) => ctx.modelRegistry.streamSimple(m, c, { ...o, maxTokens: Math.min(o?.maxTokens ?? Infinity, summaryOutput) }),
+          auth.env, undefined, undefined, sessionId);
+      }
       metrics.usage = result.usage;
       if (running && metrics.economics && result.usage) {
         (metrics.economics as Record<string, unknown>).actualSummaryCost = result.usage.input * COST_RATIO.input
@@ -388,17 +406,28 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       if (version !== lifecycle || event.signal.aborted || signature(ctx) !== source) return reject("cancelled-or-source-changed");
       if (nativeHandoff()) return reject("native-handoff");
       const summary = `[Program-retained sources]\n${protection}\n[Derived summary; non-authoritative]\n${result.summary}`;
+      let details = result.details;
+      if (result.keyFiles) {
+        const system = systemBudget(pi, ctx);
+        const retained = visibleEstimate(kept, system);
+        const ceiling = Math.min(inputWindow(selectedModel), visibleEstimate([...discardedMessages, ...kept], system) - 64);
+        const accepted = fitSummary({ summary, keyFiles: result.keyFiles }, text =>
+          retained + inputEstimate([{ role: "compactionSummary", summary: text, tokensBefore: p.tokensBefore, timestamp: 0 }])
+          <= ceiling && fits(Math.ceil(text.length / 4)));
+        details = localDetails(discardedMessages, accepted.keyFiles);
+      }
       metrics.afterChars = summary.length;
       if (!result.summary.trim() || summary.length >= before * 0.8) return reject("insufficient-actual-savings");
       if (!fits(Math.ceil(summary.length / 4))) return reject("insufficient-actual-headroom");
       decision("accepted", metrics);
       return {
         compaction: {
-          ...result,
           summary,
+          usage: result.usage,
           firstKeptEntryId: p.firstKeptEntryId,
+          tokensBefore: p.tokensBefore,
           details: {
-            ...(result.details as object),
+            ...(details as object),
             metisOcc: { source, requirements, protectedChars: protection.length, protection: protectedSources },
           },
         },
@@ -491,14 +520,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
   pi.on("session_before_compact", (event, ctx) => {
     // Remote Codex checkpoints (and their raw-history recovery) have their own
     // publisher. OCC must not spend a summary request or override that result.
-    const model = ctx.model;
-    const remote: CodexCompactionOwnerRequest = {
-      model: model && { api: model.api, provider: model.provider },
-      sessionManager: ctx.sessionManager,
-      owns: false,
-    };
-    pi.events.emit(METIS_EVENTS.codexCompactionOwner, remote);
-    if (remote.owns) return;
+    if (codexCompactionOwner(pi, ctx).owns) return;
     compactionSignal = event.signal;
     if (enabled()) return prepare(event, ctx);
     if (config.value.enabled && staleCapacity(event, ctx)) {

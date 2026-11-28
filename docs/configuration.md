@@ -9,6 +9,7 @@ Metis 读取全局的 `<agentDir>/metis-pi.toml`。`agentDir` 默认为 `~/.pi/a
 | 界面、思考与复制 | `[appearance]` | `/reload` 或重启。`enabled` 只控制显示。 |
 | 执行工具与快捷键 | `[execution.tools]`、`[execution.ui]` | 运行边界刷新工具设置；快捷键改动需要重启。 |
 | 自动压缩上限 | `[compactionPolicy]` | `/reload`；首次加载补丁版 SDK 需要重启。 |
+| Metis 上下文压缩 | `[ContextCompaction].enabled` | `/reload`；OpenAI 远端压缩优先。 |
 | 历史整理与 OCC | `[contextPrune]` | `/pruner` 保存时生效；手动编辑后执行 `/reload`。 |
 | 动态指令 | `[dynamicAgents]` | 下一次正式运行。 |
 | 长任务目标 | `[goal]` | `/reload` 或重启。 |

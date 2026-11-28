@@ -1,6 +1,6 @@
 # OpenAI / Codex 远端压缩
 
-Pi 决定何时压缩和保留哪些近期消息。Metis 为 `openai` 与 `openai-codex` 上支持的 Responses 路由处理 `/compact`、自动压缩和溢出恢复。其他路由使用 Pi 的普通文字压缩。自动触发线见[配置参考](../configuration.md#自动压缩上限)。
+Pi 决定何时压缩和保留哪些近期消息。Metis 为 `openai` 与 `openai-codex` 上支持的 Responses 路由处理 `/compact`、自动压缩和溢出恢复。其他路由使用本地文字压缩：开启 [`[ContextCompaction].enabled`](../../metis-pi-config.md#contextcompactionmetis-上下文压缩) 时由 Metis 处理，否则由 Pi 处理。自动触发线见[配置参考](../configuration.md#自动压缩上限)。
 
 ## 请求路径
 
@@ -30,4 +30,4 @@ Metis 核对模型路由、凭据类型与可见的账户范围。账户不匹�
 2. 要从原文重建时，切回 **原模型和原请求路由**，运行 `/compact`。远端请求失败时保留历史；文字压缩需显式选择支持的提供商后执行。
 3. 当前位置无法恢复时，用 `/tree` 回到更早的位置。原分支仍保留。
 
-同一会话只启用一个接管压缩的扩展。停用 Metis 远端压缩前，先切到支持普通文字压缩的提供商，在扩展仍启用时执行 `/compact`，保存所需的迁移摘要。需要在原路由继续回放时，保持扩展启用。更换 SDK 后需[重启 Pi](../compatibility.md#安装与重启)。
+Metis 文本插件与远端插件可同时启用；支持的 OpenAI / Codex 路由由远端插件接管。不要再启用会争抢压缩的第三方扩展。停用 Metis 远端压缩前，先切到支持普通文字压缩的提供商，在扩展仍启用时执行 `/compact`，保存所需的迁移摘要。需要在原路由继续回放时，保持扩展启用。更换 SDK 后需[重启 Pi](../compatibility.md#安装与重启)。

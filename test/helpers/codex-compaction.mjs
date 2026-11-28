@@ -68,6 +68,7 @@ async function createCompactionHost(t, {
   existing, response, compactResponse, normalResponse, other = false, routeModel = model, transport = "sse",
   oauth = routeModel.api !== "openai-responses", codexAuth = "cli", credential,
   beforeBind, modelsConfig, compactionPolicy, previousTokens, compactionSettings, extensionPaths = [],
+  textCompaction, remoteCompaction = true,
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "metis-codex-compact-"));
   const old = process.env.PI_CODING_AGENT_DIR;
@@ -127,7 +128,13 @@ enabled = false
     compaction: { enabled: true, reserveTokens: 1024, keepRecentTokens: 1, ...compactionSettings },
     retry: { enabled: false }, defaultThinkingLevel: "off", transport, cacheWarming: "off",
   });
-  const paths = [fileURLToPath(new URL("extensions/codex-compaction.ts", root)), ...extensionPaths];
+  const paths = remoteCompaction ? [fileURLToPath(new URL("extensions/codex-compaction.ts", root))] : [];
+  paths.push(...extensionPaths);
+  if (textCompaction !== undefined) {
+    const path = join(dir, "metis-pi.toml");
+    writeFileSync(path, readFileSync(path, "utf8") + `\n[ContextCompaction]\nenabled = ${textCompaction}\n`);
+    paths.push(fileURLToPath(new URL("extensions/context-compaction.ts", root)));
+  }
   if (compactionPolicy !== undefined) {
     const path = join(dir, "metis-pi.toml");
     writeFileSync(path, readFileSync(path, "utf8") + `\n[compactionPolicy]\n${compactionPolicy}\n`);

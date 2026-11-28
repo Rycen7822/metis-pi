@@ -15,7 +15,8 @@
   "include": [
     "../../src/**/*.ts",
     "../../extensions/mcp.ts",
-    "../../extensions/subagents.ts"
+    "../../extensions/subagents.ts",
+    "../../extensions/context-compaction.ts"
   ],
   "exclude": [
     "../../src/execution/**",
