@@ -111,8 +111,10 @@ export function registerTextCompaction(pi: ExtensionAPI) {
       await Promise.all(handoff.waits);
       const manager = ctx.sessionManager;
       const id = manager.getSessionId();
+      // Pi may cut at a metadata entry that projects no messages; a scoped
+      // projection would drop the boundary and make every cut look unsafe.
       const projection = remote.route
-        ? await remote.route.preparePortable(ctx, signal) : await manager.buildSessionProjectionAsync({ entries: "message-sources", signal });
+        ? await remote.route.preparePortable(ctx, signal) : await manager.buildSessionProjectionAsync({ signal });
       signal.throwIfAborted();
       if (source(pi, ctx) !== before) throw new Error("History, model or tools changed while preparing compaction");
       if (event.reason !== "manual") attempted = before;

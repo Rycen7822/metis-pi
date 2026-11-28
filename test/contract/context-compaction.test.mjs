@@ -84,6 +84,22 @@ test("Pi's automatic trigger dispatches to the text plugin and keeps pending use
   assert.match(body(h), /current input must be sent verbatim/);
 });
 
+test("a metadata-only boundary entry remains a safe manual compaction cut", async t => {
+  const h = await host(t, {
+    textCompaction: true, remoteCompaction: false, oauth: false, routeModel: responsesModel,
+    normalResponse: ({ body }) => JSON.stringify(body).includes("Write a concise handoff")
+      ? replies("A short handoff.") : replies("continue normally"),
+  });
+  h.sm.appendMessage(user("Summarize the work so far"));
+  h.sm.appendMessage(assistant("Work in progress"));
+  const boundary = h.sm.appendCustomEntry("boundary", { note: "kept metadata" });
+  h.sm.appendMessage(user("Keep the newest input"));
+  await h.session.compact();
+  const entry = compactions(h).at(-1);
+  assert.equal(entry.summary, "A short handoff.");
+  assert.equal(entry.firstKeptEntryId, boundary);
+});
+
 test("OpenAI remote ownership wins; one request creates an opaque checkpoint", async t => {
   const h = await host(t, { textCompaction: true, oauth: false, routeModel: responsesModel });
   await h.session.compact();
