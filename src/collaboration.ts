@@ -55,8 +55,11 @@ export interface CodexCompactionOwnerRequest {
 
 export function codexCompactionOwner(pi: ExtensionAPI, ctx: ExtensionContext): CodexCompactionOwnerRequest {
   const model = ctx.model;
-  const request: CodexCompactionOwnerRequest = { model: model && { api: model.api, provider: model.provider },
-    sessionManager: ctx.sessionManager, owns: false };
+  const request: CodexCompactionOwnerRequest = {
+    sessionManager: ctx.sessionManager,
+    owns: false,
+    ...(model ? { model: { api: model.api, provider: model.provider } } : {}),
+  };
   pi.events.emit(METIS_EVENTS.codexCompactionOwner, request);
   return request;
 }
