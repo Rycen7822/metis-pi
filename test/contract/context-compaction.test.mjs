@@ -22,15 +22,22 @@ function replies(text) {
 const legacy = paths => "\n\n<read-files>\n" + paths.join("\n") + "\n</read-files>";
 const joinSplit = "\n\n---\n\n**Turn Context (split turn):**\n\n";
 const body = (h, index = -1) => JSON.stringify(h.bodies.at(index));
+const handoff = progress => [
+  "## Goal\nComplete the current task.",
+  `## Progress and decisions\n${progress}`,
+  "## Constraints\nKeep the user's exact requirements.",
+  "## Next steps\nVerify the remaining work.",
+  "## Critical references\nNone.",
+].join("\n\n");
 
 test("opt-in text compaction removes proven old paths from the first request and its next handoff", async t => {
+  const summary = handoff("Keep the tests and preserve the current constraint.");
   const selected = Array.from({ length: 19 }, (_, n) => `src/active-${n}.ts`);
   const huge = Array.from({ length: 10_000 }, (_, n) => `retired/历史-directory-${n}/payload.log`);
   const h = await host(t, {
     textCompaction: true, remoteCompaction: false, oauth: false, routeModel: responsesModel,
     normalResponse: ({ body }) => JSON.stringify(body).includes("Write a concise handoff")
-      ? replies("Keep the tests and preserve the current constraint.\n<metis-key-files>"
-        + JSON.stringify(["invented/fake.ts", ...selected]) + "</metis-key-files>")
+      ? replies(summary + "\n<metis-key-files>" + JSON.stringify(["invented/fake.ts", ...selected]) + "</metis-key-files>")
       : replies("continue"),
   });
   const focused = h.sm.appendMessage(user("Keep the exact constraint; use " + selected.join(", ")));
@@ -46,7 +53,7 @@ test("opt-in text compaction removes proven old paths from the first request and
   assert.match(body(h), /Current work remains|Original constraint survived/);
   assert.doesNotMatch(body(h), /retired\/|<read-files>/);
   const newEntry = compactions(h).at(-1);
-  assert.equal(newEntry.summary, "Keep the tests and preserve the current constraint.");
+  assert.equal(newEntry.summary, summary);
   assert.equal(newEntry.details.keyFiles.length, 15);
   assert.deepEqual(newEntry.details.keyFiles, selected.slice(0, 15));
   assert.deepEqual(newEntry.details.readFiles, []);
@@ -72,23 +79,24 @@ test("old OCC checkpoints lose only the proven mechanical footer", async t => {
 });
 
 test("Pi's automatic trigger dispatches to the text plugin and keeps pending user input", async t => {
+  const summary = handoff("Reviewed the earlier work.");
   const h = await host(t, {
     auto: true, textCompaction: true, remoteCompaction: false, routeModel: model,
-    normalResponse: ({ body }) => JSON.stringify(body).includes("Write a concise handoff")
-      ? replies("The short automatic handoff.") : replies("continue normally"),
+    normalResponse: ({ body }) => JSON.stringify(body).includes("Write a concise handoff") ? replies(summary) : replies("continue normally"),
   });
   await h.session.prompt("The current input must be sent verbatim");
-  assert.equal(compactions(h).at(-1).summary, "The short automatic handoff.");
+  assert.equal(compactions(h).at(-1).summary, summary);
   assert.equal(h.bodies.length, 2);
-  assert.match(body(h, 0), /Write a concise handoff/);
+  assert.match(body(h, 0), /## Goal.*## Progress and decisions.*## Constraints.*## Next steps.*## Critical references/);
   assert.doesNotMatch(body(h, 0), /current input must be sent verbatim/);
   assert.match(body(h), /current input must be sent verbatim/);
 });
 
 test("a metadata-only boundary entry remains a safe manual compaction cut", async t => {
+  const summary = handoff("Work in progress.");
   const h = await host(t, {
     textCompaction: true, remoteCompaction: false, oauth: false, routeModel: responsesModel,
-    normalResponse: () => replies("A short handoff."),
+    normalResponse: () => replies(summary),
   });
   h.sm.appendMessage(user("Summarize the work so far"));
   h.sm.appendMessage(assistant("Work in progress"));
@@ -96,14 +104,14 @@ test("a metadata-only boundary entry remains a safe manual compaction cut", asyn
   h.sm.appendMessage(user("Keep the newest input"));
   await h.session.compact();
   const entry = compactions(h).at(-1);
-  assert.equal(entry.summary, "A short handoff.");
+  assert.equal(entry.summary, summary);
   assert.equal(entry.firstKeptEntryId, boundary);
 });
 
 test("manual compaction sends the session ID required by OpenCode Go", async t => {
   const routeModel = getBuiltinModels("opencode-go").find(candidate => candidate.id === "deepseek-v4.1-flash");
   assert.ok(routeModel, "expected the built-in OpenCode Go model");
-  const summary = "Continue the current work.";
+  const summary = handoff("Continue the current work.");
   const h = await host(t, {
     textCompaction: true, remoteCompaction: false, oauth: false, routeModel,
     normalResponse: ({ headers }) => headers.has("x-opencode-session")
@@ -113,6 +121,27 @@ test("manual compaction sends the session ID required by OpenCode Go", async t =
   await h.session.compact();
   assert.equal(h.headers[0].get("x-opencode-session"), h.sm.getSessionId());
   assert.equal(compactions(h).at(-1).summary, summary);
+});
+
+test("unstructured text replies never replace the working context", async t => {
+  const cases = [
+    ["tool call as plain text", '<codemode code="list files"></codemode>'],
+    ["free-form prose", "Inspection is complete. Next, verify the tests."],
+    ["empty section", "## Goal\nPreserve the work.\n\n## Progress and decisions\n\n## Constraints\nKeep evidence."
+      + "\n\n## Next steps\nVerify tests.\n\n## Critical references\nNone."],
+  ];
+  for (const [name, summary] of cases) await t.test(name, async t => {
+    const h = await host(t, {
+      textCompaction: true, remoteCompaction: false, oauth: false, routeModel: responsesModel,
+      normalResponse: () => replies(summary),
+    });
+    const leaf = h.sm.getLeafId();
+    await assert.rejects(h.session.compact(), /cancel/i);
+    assert.equal(compactions(h).length, 0);
+    assert.equal(h.sm.getLeafId(), leaf);
+    assert.equal(h.bodies.length, 1, "do not retry via another summarizer");
+    assert.match(h.notices.join("\n"), /incomplete handoff structure/);
+  });
 });
 
 test("OpenAI remote ownership wins; one request creates an opaque checkpoint", async t => {
@@ -128,7 +157,7 @@ test("leaving a remote route compacts its verified portable text, never the mark
   const h = await host(t, {
     textCompaction: true, oauth: false, routeModel: responsesModel, other: true,
     normalResponse: ({ body }) => JSON.stringify(body).includes("Write a concise handoff")
-      ? replies("A concise cross-route handoff.") : replies("PORTABLE STATE"),
+      ? replies(handoff("Restored the portable state.")) : replies("PORTABLE STATE"),
   });
   await h.session.compact();
   const remote = compactions(h).at(-1);
@@ -170,7 +199,7 @@ test("a changed source during text summary generation cannot publish the old cut
     textCompaction: true, remoteCompaction: false, oauth: false, routeModel: responsesModel,
     normalResponse: () => {
       h.sm.appendMessage(user("EDITED WHILE SUMMARIZING"));
-      return replies("A concise handoff that is now stale.");
+      return replies(handoff("Reviewed a snapshot that is now stale."));
     },
   });
   await assert.rejects(h.session.compact(), /cancel/i);
@@ -182,7 +211,7 @@ test("a changed source during text summary generation cannot publish the old cut
 test("a handoff that would enlarge the context is not published", async t => {
   const h = await host(t, {
     textCompaction: true, remoteCompaction: false, oauth: false, routeModel: responsesModel,
-    normalResponse: () => replies("No reduction in working context. ".repeat(160)),
+    normalResponse: () => replies(handoff("No reduction in working context. ".repeat(160))),
   });
   await assert.rejects(h.session.compact(), /cancel/i);
   assert.equal(h.bodies.length, 1);
@@ -194,7 +223,7 @@ test("a new input that overfills the post-compaction request is not sent or trun
   const h = await host(t, {
     textCompaction: true, remoteCompaction: false, oauth: false,
     routeModel: { ...responsesModel, contextWindow: 12_000, maxTokens: 4_096 },
-    normalResponse: () => replies("A compact handoff."),
+    normalResponse: () => replies(handoff("Reviewed the existing context.")),
   });
   await h.session.compact();
   const checkpoint = compactions(h).at(-1);
@@ -208,9 +237,10 @@ test("a new input that overfills the post-compaction request is not sent or trun
 });
 
 test("branch handoff does not erase third-party summary labels", async t => {
+  const summary = handoff("Reviewed the evidence from the branch being left.");
   const h = await host(t, {
     textCompaction: true, remoteCompaction: false, oauth: false, routeModel: responsesModel,
-    normalResponse: ({ body }) => JSON.stringify(body).includes("Write a concise handoff") ? replies("BRANCH HANDOFF") : replies("continue"),
+    normalResponse: ({ body }) => JSON.stringify(body).includes("Write a concise handoff") ? replies(summary) : replies("continue"),
   });
   const original = h.sm.getBranch().find(entry => entry.type === "message");
   const label = legacy(["plugin/meaningful.md"]);
@@ -226,6 +256,6 @@ test("branch handoff does not erase third-party summary labels", async t => {
   assert.match(body(h), /Native branch evidence/);
   assert.doesNotMatch(body(h), /generated\/obsolete.txt/);
   const entry = h.sm.getBranch().find(e => e.type === "branch_summary");
-  assert.equal(entry.summary, "BRANCH HANDOFF");
+  assert.equal(entry.summary, summary);
   assert.deepEqual(entry.details.readFiles, []);
 });

@@ -6,8 +6,9 @@ import {
   METIS_EVENTS, codexCompactionOwner, textCompactionMode, type BeforeRemoteCompactRequest,
   type CondenseProjectRequest, type GoalProjectRequest,
 } from "../collaboration.ts";
+import { fitHandoff } from "./handoff.ts";
 import {
-  fitSummary, inputEstimate, inputWindow, localDetails, projectSourceMessages, projectSummaries, projectSummary,
+  inputEstimate, inputWindow, localDetails, projectSourceMessages, projectSummaries, projectSummary,
   summarize, systemBudget, visibleEstimate,
 } from "./summary.ts";
 import { PORTABLE_ENTRY } from "../remote-compaction/checkpoint.ts";
@@ -154,7 +155,7 @@ export function registerTextCompaction(pi: ExtensionAPI) {
           tokensBefore: preparation.tokensBefore }]);
         return projected <= ceiling && projected <= baseline - minimumSaving;
       };
-      const result = fitSummary(output, fits);
+      const result = fitHandoff(output, fits);
       signal.throwIfAborted();
       if (source(pi, ctx) !== before) throw new Error("History, model or tools changed while summarizing");
       return { compaction: { summary: result.summary, firstKeptEntryId,
@@ -187,7 +188,7 @@ export function registerTextCompaction(pi: ExtensionAPI) {
       const { messages } = prepareBranchEntries(entries);
       const output = await summarize(ctx, model,
         { messages, signal, instructions: preparation.customInstructions, limit: available, branch: true });
-      const result = fitSummary(output, summary =>
+      const result = fitHandoff(output, summary =>
         retained + inputEstimate([{ role: "branchSummary", summary, fromId: preparation.targetId, timestamp: 0 }]) <= ceiling);
       signal.throwIfAborted();
       if (source(pi, ctx) !== before) throw new Error("History, model or tools changed while summarizing");

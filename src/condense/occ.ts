@@ -18,8 +18,9 @@ import type { ToolCallIndexer } from "./indexer.ts";
 import { ARGUMENT_HISTORY } from "./argument-history.ts";
 import { isDerived, retainSources, type Obligation } from "./occ-protection.ts";
 import type { ContextPruneConfig } from "./types.ts";
+import { fitHandoff } from "../context-compaction/handoff.ts";
 import {
-  fitSummary, inputEstimate, inputWindow, localDetails, projectSourceMessages, summarize, systemBudget, visibleEstimate,
+  inputEstimate, inputWindow, localDetails, projectSourceMessages, summarize, systemBudget, visibleEstimate,
 } from "../context-compaction/summary.ts";
 import {
   METIS_EVENTS, codexCompactionOwner, isBeforeRemoteCompactRequest, isOccStatusRequest, textCompactionMode,
@@ -411,7 +412,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
         const system = systemBudget(pi, ctx);
         const retained = visibleEstimate(kept, system);
         const ceiling = Math.min(inputWindow(selectedModel), visibleEstimate([...discardedMessages, ...kept], system) - 64);
-        const accepted = fitSummary({ summary, keyFiles: result.keyFiles }, text =>
+        const accepted = fitHandoff({ summary, keyFiles: result.keyFiles }, text =>
           retained + inputEstimate([{ role: "compactionSummary", summary: text, tokensBefore: p.tokensBefore, timestamp: 0 }])
           <= ceiling && fits(Math.ceil(text.length / 4)));
         details = localDetails(discardedMessages, accepted.keyFiles);

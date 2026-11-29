@@ -388,13 +388,16 @@ for (const [limit, expected] of [[0, undefined], [64, 64], [512, 512], [2048, 10
 }
 
 test("opt-in text policy uses one OCC summarizer and keeps program-retained requirements", async t => {
-  const h = await host(t, { textCompaction: true });
+  const summary = "## Goal\nInspect the evidence.\n\n## Progress and decisions\nSource inspection complete."
+    + "\n\n## Constraints\nDo not deploy.\n\n## Next steps\nReview findings.\n\n## Critical references\nold.log";
+  const h = await host(t, { textCompaction: true, summary });
   await h.session.compact();
   const entry = compactions(h).at(-1);
   assert.ok(entry.details.metisOcc);
   assert.equal(entry.details.metisTextCompaction, 1);
   assert.ok(entry.details.readFiles.includes("old.log"), "local statistics of this source are still available");
   assert.match(entry.summary, /Program-retained sources.*ORIGINAL_GOAL/s);
+  assert.ok(entry.summary.endsWith(summary), "the full handoff follows the program-retained requirements");
   assert.doesNotMatch(entry.summary, /<read-files>/);
   assert.equal(h.calls.filter(call => call.summarizing).length, 1);
   await h.session.prompt("Continue with the protected requirement.");
