@@ -28,6 +28,10 @@ Blink can tokenize plain ASCII directly for compatible BERT WordPiece assets. It
 vocabulary, segmentation and truncation; other inputs or tokenizer configurations use the full tokenizer.
 The optimization does not change vector arithmetic, cache format or ranking.
 
+On x86-64 with AVX2 and AVX-VNNI, Blink uses exact integer accumulation for eligible INT8 inputs.
+Other CPUs and longer inputs retain the original floating-point path. No build or runtime flag is
+required; embeddings and indexes remain compatible. See the [pooling decision](../../../docs/decisions.md#blink-int8-的精确池化).
+
 Guarded A reranks the code head from the first 50 native candidates. It locks its first two, reserves
 one representative per file, and admits up to four similarly scored new files only when there is
 proof that a retained excerpt covers at least 80% of a displaced excerpt's bytes. Queries explicitly

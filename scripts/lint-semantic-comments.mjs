@@ -8,6 +8,11 @@ const allowed = {
   ],
   [`${rust}/ranking/guarded/source.rs`]: [],
   [`${rust}/models/blink.rs`]: [],
+  [`${rust}/models/blink/vnni.rs`]: [
+    "// SAFETY: detect constructs Pool only when both instruction sets are usable.",
+    "// SAFETY: each 32-byte load is inside a complete tile of the fixed-width row.",
+    "// SAFETY: dst is eight i32s, and both intrinsics allow unaligned access.",
+  ],
   [`${rust}/models/wordpiece.rs`]: [],
   "scripts/prepare-semantic-blink.mjs": [],
   "scripts/build-semantic-assets.mjs": [

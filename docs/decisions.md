@@ -15,6 +15,19 @@ Blink 加载一个已验证的 Safetensors 张量，表以外仅有文件头；�
 两个模型都只存一个定长向量。Blink 用新模型标记写入 256 个 FP16 值，既不保留旧多窗口解码器，也不让旧代码索引被当成新索引。
 Bekko 的磁盘表示不变。
 
+### Blink INT8 的精确池化
+
+[Blink 池化](../src/neural-search/semantic/src/models/blink/vnni.rs) 在 x86-64 加载模型时检测 AVX2 和 AVX‑VNNI。
+将四个 token 的同一坐标交错打包，使用 `VPDPBUSD` 与四个 1 求和并累加到 i32。不能直接对原表的一行做点积，
+否则会把不同坐标合并。归一化仍按原顺序使用 f32；分词、FP16 写入和余弦计算不变。
+
+- `MAX_EXACT_TOKENS` 由 `2^24 / 128 = 131,072` 推导：f32 能精确表示绝对值不超过 `2^24` 的整数，
+  有符号 INT8 的最大绝对值为 128。此长度内每个坐标的任意部分和都精确且不会溢出 i32。
+  这不是长度限制：更长输入或不支持指令集时，沿用原本逐 token 的 f32 累加。
+- `BATCH_ROWS` 是 256 个行引用，在 x86-64 上占 2 KiB 栈空间，不复制权重表。
+  `TILE_WIDTH` 是 64 个坐标，分两组 32 字节加载；交错后保留八个 256 位累加器。
+  批尾不足四行用零补齐，不计入 token 数。索引无需迁移。
+
 ### Guarded A 定义匹配的工作上限
 
 [定义匹配快路径](../src/neural-search/semantic/src/ranking/guarded/priors.rs) 只在提取到一个简单 ASCII 标识符时使用：先找原样字面量，

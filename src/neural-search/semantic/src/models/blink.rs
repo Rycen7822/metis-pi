@@ -1,3 +1,6 @@
+#[cfg(target_arch = "x86_64")]
+mod vnni;
+
 use super::wordpiece::AsciiWordPiece;
 use crate::Result;
 use half::{f16, slice::HalfFloatSliceExt};
@@ -7,13 +10,16 @@ use tokenizers::Tokenizer;
 
 pub const DIMENSIONS: usize = 256;
 const ROWS: usize = 62_500;
+const TABLE_BYTES: usize = ROWS * DIMENSIONS;
+type Row = [u8; DIMENSIONS];
 
 pub struct Encoder {
     weights: Vec<u8>,
-    table_start: usize,
     tokenizer: Tokenizer,
     unknown: u32,
     ascii: Option<AsciiWordPiece>,
+    #[cfg(target_arch = "x86_64")]
+    vnni: Option<vnni::Pool>,
 }
 
 impl Encoder {
@@ -23,12 +29,11 @@ impl Encoder {
         let table = tensors.tensor("embeddings")?;
         if table.dtype() != Dtype::I8
             || table.shape() != [ROWS, DIMENSIONS]
-            || table.data().len() != ROWS * DIMENSIONS
+            || table.data().len() != TABLE_BYTES
             || tensors.len() != 1
         {
             return Err("ARTIFACT_MISMATCH: invalid Blink embedding table".into());
         }
-        let table_start = weights.len() - table.data().len();
         let mut tokenizer = Tokenizer::from_file(directory.join("tokenizer.json"))?;
         tokenizer.with_padding(None);
         let unknown = tokenizer
@@ -37,10 +42,11 @@ impl Encoder {
         let ascii = AsciiWordPiece::for_tokenizer(&tokenizer);
         Ok(Self {
             weights,
-            table_start,
             tokenizer,
             unknown,
             ascii,
+            #[cfg(target_arch = "x86_64")]
+            vnni: vnni::Pool::detect(),
         })
     }
 
@@ -55,25 +61,50 @@ impl Encoder {
     }
 
     fn pool(&self, ids: &[u32]) -> Result<([f32; DIMENSIONS], usize)> {
-        let weights = &self.weights[self.table_start..];
-        let mut sum = [0.0_f32; DIMENSIONS];
-        let mut count = 0;
-        for &id in ids.iter().filter(|&&id| id != self.unknown) {
-            let start = id as usize * DIMENSIONS;
-            let row = weights
-                .get(start..start + DIMENSIONS)
-                .ok_or("ARTIFACT_MISMATCH: Blink token ID outside table")?;
-            for (value, &weight) in sum.iter_mut().zip(row) {
-                *value += weight as i8 as f32;
-            }
-            count += 1;
-        }
+        let (mut sum, count) = self.sum_rows(ids)?;
         let norm = sum.iter().map(|x| x * x).sum::<f32>().sqrt();
         if norm > 0.0 {
             sum.iter_mut().for_each(|x| *x /= norm);
         }
         Ok((sum, count))
     }
+
+    fn sum_rows(&self, ids: &[u32]) -> Result<([f32; DIMENSIONS], usize)> {
+        let payload = &self.weights[self.weights.len() - TABLE_BYTES..];
+        let (table, _) = payload.as_chunks::<DIMENSIONS>();
+        #[cfg(target_arch = "x86_64")]
+        if let Some(vnni) = &self.vnni {
+            return vnni.sum(table, ids, self.unknown);
+        }
+        sum_float(table, ids, self.unknown)
+    }
+}
+
+fn known_rows<'a>(
+    table: &'a [Row],
+    ids: &'a [u32],
+    unknown: u32,
+) -> impl Iterator<Item = Result<&'a Row>> {
+    ids.iter()
+        .copied()
+        .filter(move |&id| id != unknown)
+        .map(move |id| {
+            table
+                .get(id as usize)
+                .ok_or_else(|| "ARTIFACT_MISMATCH: Blink token ID outside table".into())
+        })
+}
+
+fn sum_float(table: &[Row], ids: &[u32], unknown: u32) -> Result<([f32; DIMENSIONS], usize)> {
+    let mut sum = [0.0_f32; DIMENSIONS];
+    let mut count = 0;
+    for row in known_rows(table, ids, unknown) {
+        for (value, &weight) in sum.iter_mut().zip(row?) {
+            *value += weight as i8 as f32;
+        }
+        count += 1;
+    }
+    Ok((sum, count))
 }
 
 pub fn stored(vector: &[f32; DIMENSIONS]) -> [f16; DIMENSIONS] {
