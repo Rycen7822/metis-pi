@@ -94,5 +94,5 @@ distribution after its release URLs are available and verified.
 - `SGREP_RETRIEVAL_TRACE_PATH`: native candidate lanes, final IDs and source verification status.
   Traces add work and should stay outside the scope.
 
-See [the benchmark](../../../benchmarks/semantic/README.md) for retrieval checks and
+See [the benchmarks](../../../benchmarks/README.md) for cross-engine retrieval checks and
 [optimization history](OPTIMIZATION_HISTORY.md) for previous implementations and their evidence.

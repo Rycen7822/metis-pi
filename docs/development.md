@@ -40,7 +40,7 @@ Web Access 的测试留在 `src/pi-web-access/test/`，由独立命令运行，�
 两边复用原有测试和隔离 setup；依赖 Vitest 模块 mock、异步假时钟，或遇到 Bun Unicode 行为差异的用例保留在 Vitest。
 CI 的 Ubuntu、Windows 矩阵并行运行类型检查、lint、根测试、Web Access 和 pytest；两项平台检查要求整个矩阵通过。
 CI 还运行 Linux 严格 PTY 和 Neural Search engine 的 Rust 库测试。原生工具、语义 CLI 和形式化验证各有独立入口；
-[语义搜索基准](../benchmarks/semantic/README.md)独立于产品套件。
+[Benchmarks](../benchmarks/README.md) 独立于产品套件，包括统一检索和 Semantic 冷暖性能基准。
 
 CI 用 Node 原生分片分别跑根测试和 Web Access；问卷套件只在根测试的第一片执行，CI 也只在该分片安装 Bun。
 本地可用 `npm test -- --test-shard=1/2` 或 `npm run test:web-access -- --test-shard=2/2` 复跑。

@@ -1,0 +1,16 @@
+{
+  "pins": {
+    "semble": "9e4271eeeffb2073b7177105444f28aee8f4c121",
+    "zvec-grep": "08e93f17a517a6bfa2babfe41de86daf62e8a7e4"
+  },
+  "harness": {
+    "catalog.mjs": "2fb0649840e7b8bd97d958a657c0780b53bd9aa1adbd5222ee011ecae01b5036",
+    "scoring.mjs": "3ae5a9796a503252e95487c68beea64d605e5791e0f59544ab858aee19caac84",
+    "zvec.mjs": "4e4e2b1ace2d3e81e97edd890c998b14ec42b9b5ae877d8c9423f630ad656c80",
+    "vendor/zg-scorer.mjs": "a10a387a57c9faa1e8ff5851ba04802af17c0f049d4ee28b654f36f4ad364cf9",
+    "protocol.mjs": "21edbba3f297643d765e68a56a7027d10697951925ad1f9ad2c3379dbb16518f",
+    "snapshot.py": "9297c5edaf6522217759fb444981beea33900f229c7214ef3afd2d7deedfbeec",
+    "corpus.mjs": "f1ba3fd59d5e90113c860d43305483290615c9d458349fa5731dc318f3184822",
+    "bench.mjs": "2f1945fdc700d32e8421c627c89fd585bc7fcf605ae875d3262a61ebc09afd39"
+  }
+}

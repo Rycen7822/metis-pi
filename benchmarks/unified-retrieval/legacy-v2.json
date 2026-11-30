@@ -1,0 +1,21 @@
+{
+  "pins": {
+    "semble": "9e4271eeeffb2073b7177105444f28aee8f4c121",
+    "zvec-grep": "08e93f17a517a6bfa2babfe41de86daf62e8a7e4",
+    "sgrep": "dec6122c05be553c5a60bd647d1350b221b7b9c3"
+  },
+  "harness": {
+    "catalog.mjs": "d087b8e4c999712812820aeec7c6991aeb0c65812cdd187cdc5e91397c8a8497",
+    "scoring.mjs": "9610a36a9cc617598378771fb4efcc0a151aa35376273ed3246ebe7ab37201d4",
+    "zvec.mjs": "4e4e2b1ace2d3e81e97edd890c998b14ec42b9b5ae877d8c9423f630ad656c80",
+    "vendor/zg-scorer.mjs": "a10a387a57c9faa1e8ff5851ba04802af17c0f049d4ee28b654f36f4ad364cf9",
+    "protocol.mjs": "a91a1263a61272ad85dc5d33aa8927794a37f4c73bdb6f844c34213d69a5e952",
+    "snapshot.py": "d1cfda6c9d95eb65e6eb96f901b756a31328766fac3805548a33495950f5d0a1",
+    "corpus.mjs": "2f6f16e219cf6c0eeab2b3c2eb6187b3abeafe3e56ce51f094073cdb3e5362df",
+    "bench.mjs": "db5ceaaa851b8bd2676c294fa1ccea736084dbb17ea79170267d2920d4ab30b5",
+    "sgrep.mjs": "2f35dd6dd69c2129dd865ddc8ba9db77df43ddedf78bc184bc607d1ca99622d1",
+    "sgrep_data.py": "36cf33ee7fef45d06a886d16a0d6dcf321c8bf87e1d1a8d7b73b2757e5d06e8f",
+    "repoqa_context.py": "16b5d4592671b311dab140deb4156e9de64689ff7f554fbdc4ec9e9b629ae764",
+    "legacy-v1.json": "2f5b84fb46293546e8243fe680ff66587f657684607574fcc11a57f817c9bd45"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "semble": {
+    "url": "https://github.com/MinishLab/semble.git",
+    "revision": "9e4271eeeffb2073b7177105444f28aee8f4c121"
+  },
+  "zvec-grep": {
+    "url": "https://github.com/zvec-ai/zvec-grep.git",
+    "revision": "08e93f17a517a6bfa2babfe41de86daf62e8a7e4"
+  },
+  "sgrep": {
+    "url": "https://github.com/context-dot-dev/sgrep.git",
+    "revision": "dec6122c05be553c5a60bd647d1350b221b7b9c3"
+  }
+}

@@ -12,6 +12,7 @@ coverage/
 CODEX_STATE.md
 /references/
 /external/
+/benchmarks/unified-retrieval/data/
 
 # Project-local Pi state and configuration.
 .pi/
