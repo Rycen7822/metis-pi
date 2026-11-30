@@ -60,6 +60,7 @@ pub(super) fn score(
         |id| scanned.chunks.read(id),
         trace,
     )?;
+    scanned.chunks.release()?;
     Ok(CachedSearch {
         results,
         work: scorer.work(),

@@ -1,3 +1,7 @@
+mod packed;
+
+pub(super) use packed::{CountsScratch, PackedCounts, PackedRecord, QueryTerms};
+
 use super::{codec, model_tag, stored_model};
 use crate::{
     Result,
@@ -7,7 +11,7 @@ use crate::{
 use half::f16;
 use serde::{Deserialize, Serialize};
 use std::{
-    borrow::{Borrow, Cow},
+    borrow::Cow,
     collections::HashMap,
     hash::Hash,
     io::{Error, ErrorKind, Seek, Write},
@@ -63,7 +67,6 @@ fn metadata_end(data: &[u8]) -> Result<usize> {
         .checked_add(read_usize(data, 16)?)
         .ok_or_else(|| invalid("metadata overflow"))
 }
-
 fn half_bytes(values: &[f16], output: &mut impl Write) -> Result<()> {
     let mut buffer = [0u8; CODE_PAYLOAD_BYTES];
     for (bytes, value) in buffer.chunks_exact_mut(2).zip(values) {
@@ -72,16 +75,19 @@ fn half_bytes(values: &[f16], output: &mut impl Write) -> Result<()> {
     output.write_all(&buffer[..values.len() * 2])?;
     Ok(())
 }
+
 #[derive(Serialize)]
-struct MetadataRef<'a> {
+struct MetadataRef<'a, C: Serialize> {
     chunk: &'a Chunk,
-    counts: &'a HashMap<String, usize>,
+    counts: &'a C,
 }
 #[derive(Deserialize)]
 struct Metadata<K: Eq + Hash> {
     chunk: Chunk,
     counts: HashMap<K, usize>,
 }
+#[derive(Deserialize, Hash, PartialEq, Eq)]
+struct Word<'a>(#[serde(borrow)] Cow<'a, str>);
 
 impl<K: Eq + Hash> Metadata<K> {
     fn decode<'de>(data: &'de [u8], content_bytes: usize) -> Result<(Self, usize)>
@@ -104,18 +110,12 @@ impl<K: Eq + Hash> Metadata<K> {
     }
 }
 
-#[derive(Deserialize, Hash, PartialEq, Eq)]
-struct Word<'a>(#[serde(borrow)] Cow<'a, str>);
-impl Borrow<str> for Word<'_> {
-    fn borrow(&self) -> &str {
-        &self.0
-    }
-}
-
 pub(super) fn write_record(
     output: &mut (impl Write + Seek),
     chunk: &Chunk,
+    counts: &impl Serialize,
     vector: DocumentVector<'_>,
+    encoder: &mut codec::Encoder,
 ) -> Result<(u64, u64)> {
     let (kind, values, inverse_norm, payload_bytes) = match vector {
         DocumentVector::Text {
@@ -139,10 +139,7 @@ pub(super) fn write_record(
     if values.iter().any(|value| !value.is_finite()) {
         return Err(invalid("non-finite document vector"));
     }
-    let (uncompressed, metadata) = codec::pack_metadata(serde_json::to_vec(&MetadataRef {
-        chunk,
-        counts: &chunk.counts,
-    })?)?;
+    let (uncompressed, metadata) = encoder.pack_metadata(&MetadataRef { chunk, counts })?;
     let start = output.stream_position()?;
     let length = HEADER_BYTES + metadata.len() + payload_bytes;
     let fields = [
@@ -160,7 +157,7 @@ pub(super) fn write_record(
         bytes.copy_from_slice(&(value as u64).to_le_bytes());
     }
     output.write_all(&header)?;
-    output.write_all(&metadata)?;
+    output.write_all(metadata)?;
     half_bytes(values, output)?;
     if let Some(norm) = inverse_norm {
         output.write_all(&norm.to_le_bytes())?;
@@ -168,111 +165,104 @@ pub(super) fn write_record(
     Ok((start, length as u64))
 }
 
+fn parse_header(data: &[u8], offset: usize) -> Result<(&[u8], ModelKind, usize)> {
+    let data = data
+        .get(offset..)
+        .ok_or_else(|| invalid("invalid record offset"))?;
+    if data.get(..8) != Some(MAGIC) {
+        return Err(invalid("unknown record format"));
+    }
+    let length = read_usize(data, 8)?;
+    let data = data
+        .get(..length)
+        .filter(|d| d.len() >= HEADER_BYTES)
+        .ok_or_else(|| invalid("incomplete/truncated record"))?;
+    let semantic = metadata_end(data)?;
+    let kind =
+        stored_model(read_usize(data, 24)?).ok_or_else(|| invalid("unknown representation"))?;
+    let payload = match kind {
+        ModelKind::Text => TEXT_PAYLOAD_BYTES,
+        ModelKind::Code => CODE_PAYLOAD_BYTES,
+    };
+    if data.len().checked_sub(semantic) != Some(payload)
+        || read_usize(data, 40)? != payload
+        || read_usize(data, 32)? != 1
+    {
+        return Err(invalid("invalid record boundaries"));
+    }
+    Ok((data, kind, semantic))
+}
+
+fn with_vector_payload<T>(
+    data: &[u8],
+    semantic: usize,
+    kind: ModelKind,
+    use_vector: impl FnOnce(DocumentVector<'_>) -> Result<T>,
+) -> Result<T> {
+    let payload = &data[semantic..];
+    match kind {
+        ModelKind::Text => {
+            let values = read_vector(&payload[..TEXT_VECTOR_BYTES])?;
+            let inverse_norm = f32::from_le_bytes(payload[TEXT_VECTOR_BYTES..].try_into()?);
+            if !inverse_norm.is_finite() || inverse_norm < 0.0 {
+                return Err(invalid("invalid inverse norm"));
+            }
+            use_vector(DocumentVector::Text {
+                values: &values,
+                inverse_norm,
+            })
+        }
+        ModelKind::Code => {
+            let values = read_vector(payload)?;
+            use_vector(DocumentVector::Code(&values))
+        }
+    }
+}
+
 pub struct Record<'a> {
+    #[cfg(test)]
     data: &'a [u8],
+    #[cfg(not(test))]
+    _marker: std::marker::PhantomData<&'a [u8]>,
     pub chunk: Chunk,
     pub length: usize,
     kind: ModelKind,
+    #[cfg(test)]
     semantic: usize,
 }
-
 impl<'a> Record<'a> {
     pub fn open(data: &'a [u8], offset: usize, decoder: &mut codec::Decoder) -> Result<Self> {
-        Self::open_with(data, offset, decoder, |decoded, content_bytes, _| {
-            let (mut metadata, length) = Metadata::<String>::decode(decoded, content_bytes)?;
-            metadata.chunk.counts = metadata.counts;
-            Ok((metadata.chunk, length))
-        })
-    }
-
-    pub(super) fn open_packed(
-        data: &'a [u8],
-        decoder: &mut codec::Decoder,
-        expected: ModelKind,
-        counts: impl FnOnce(usize, &dyn Fn(&str) -> usize) -> Result<()>,
-    ) -> Result<Self> {
-        Self::open_with(data, 0, decoder, |decoded, content_bytes, kind| {
-            let (metadata, length) = Metadata::<Word<'_>>::decode(decoded, content_bytes)?;
-            if kind != expected {
-                return Err(invalid("record/scope model mismatch"));
-            }
-            counts(length, &|word| {
-                metadata.counts.get(word).copied().unwrap_or(0)
-            })?;
-            Ok((metadata.chunk, length))
-        })
-    }
-
-    fn open_with(
-        data: &'a [u8],
-        offset: usize,
-        decoder: &mut codec::Decoder,
-        decode: impl FnOnce(&[u8], usize, ModelKind) -> Result<(Chunk, usize)>,
-    ) -> Result<Self> {
-        let data = data
-            .get(offset..)
-            .ok_or_else(|| invalid("invalid record offset"))?;
-        if data.get(..8) != Some(MAGIC) {
-            return Err(invalid("unknown record format"));
-        }
-        let length = read_usize(data, 8)?;
-        let data = data
-            .get(..length)
-            .filter(|d| d.len() >= HEADER_BYTES)
-            .ok_or_else(|| invalid("incomplete/truncated record"))?;
-        let semantic = metadata_end(data)?;
-        let kind =
-            stored_model(read_usize(data, 24)?).ok_or_else(|| invalid("unknown representation"))?;
-        let payload = match kind {
-            ModelKind::Text => TEXT_PAYLOAD_BYTES,
-            ModelKind::Code => CODE_PAYLOAD_BYTES,
-        };
-        if data.len().checked_sub(semantic) != Some(payload)
-            || read_usize(data, 40)? != payload
-            || read_usize(data, 32)? != 1
-        {
-            return Err(invalid("invalid record boundaries"));
-        }
+        let (data, kind, semantic) = parse_header(data, offset)?;
+        let content_bytes = read_usize(data, 48)?;
         let decoded = codec::metadata(
             &data[HEADER_BYTES..semantic],
             read_usize(data, 56)?,
             decoder,
         )?;
-        let (mut chunk, length) = decode(&decoded, read_usize(data, 48)?, kind)?;
-        chunk.scores = None;
+        let (mut metadata, length) = Metadata::<String>::decode(decoded, content_bytes)?;
+        metadata.chunk.counts = metadata.counts;
+        metadata.chunk.scores = None;
         Ok(Self {
+            #[cfg(test)]
             data,
-            chunk,
+            #[cfg(not(test))]
+            _marker: std::marker::PhantomData,
+            chunk: metadata.chunk,
             length,
             kind,
+            #[cfg(test)]
             semantic,
         })
     }
     pub fn kind(&self) -> ModelKind {
         self.kind
     }
+    #[cfg(test)]
     pub fn with_vector<T>(
         &self,
         use_vector: impl FnOnce(DocumentVector<'_>) -> Result<T>,
     ) -> Result<T> {
-        let payload = &self.data[self.semantic..];
-        match self.kind {
-            ModelKind::Text => {
-                let values = read_vector(&payload[..TEXT_VECTOR_BYTES])?;
-                let inverse_norm = f32::from_le_bytes(payload[TEXT_VECTOR_BYTES..].try_into()?);
-                if !inverse_norm.is_finite() || inverse_norm < 0.0 {
-                    return Err(invalid("invalid inverse norm"));
-                }
-                use_vector(DocumentVector::Text {
-                    values: &values,
-                    inverse_norm,
-                })
-            }
-            ModelKind::Code => {
-                let values = read_vector(payload)?;
-                use_vector(DocumentVector::Code(&values))
-            }
-        }
+        with_vector_payload(self.data, self.semantic, self.kind, use_vector)
     }
 }
 
@@ -281,18 +271,15 @@ pub(super) fn read_chunk(data: &[u8], decoder: &mut codec::Decoder) -> Result<Ch
     struct Source {
         chunk: Chunk,
     }
-
     let encoded = data
         .get(HEADER_BYTES..metadata_end(data)?)
         .ok_or_else(|| invalid("truncated ranked metadata"))?;
     let decoded = codec::metadata(encoded, read_usize(data, 56)?, decoder)?;
-    Ok(serde_json::from_slice::<Source>(&decoded)?.chunk)
+    Ok(serde_json::from_slice::<Source>(decoded)?.chunk)
 }
-
 pub(super) fn stored_length(data: &[u8]) -> Result<usize> {
     read_usize(data, 8)
 }
-
 pub(super) fn decoded_metadata_length(data: &[u8]) -> Result<usize> {
     match read_usize(data, 56)? {
         0 => read_usize(data, 16),
@@ -313,20 +300,18 @@ fn read_vector<const N: usize>(bytes: &[u8]) -> Result<[f16; N]> {
 
 /// Copy only after complete scoring and current source identity checks. Relocated
 /// records keep identical encoder input/payload, but receive current line metadata.
-pub(crate) fn copy_checked(
+pub(crate) fn copy_checked<C: Serialize>(
     data: &[u8],
     output: &mut (impl Write + Seek),
-    relocated: Option<&Chunk>,
+    relocated: Option<(&Chunk, &C)>,
+    encoder: &mut codec::Encoder,
 ) -> Result<(u64, u64)> {
     let start = output.stream_position()?;
-    let bytes = if let Some(chunk) = relocated {
+    let bytes = if let Some((chunk, counts)) = relocated {
         let payload = data
             .get(metadata_end(data)?..)
             .ok_or_else(|| invalid("invalid semantic section"))?;
-        let (raw_bytes, metadata) = codec::pack_metadata(serde_json::to_vec(&MetadataRef {
-            chunk,
-            counts: &chunk.counts,
-        })?)?;
+        let (raw_bytes, metadata) = encoder.pack_metadata(&MetadataRef { chunk, counts })?;
         let mut header: [u8; HEADER_BYTES] = data
             .get(..HEADER_BYTES)
             .ok_or_else(|| invalid("truncated checked record"))?
@@ -344,7 +329,7 @@ pub(crate) fn copy_checked(
             header[offset..offset + 8].copy_from_slice(&(value as u64).to_le_bytes());
         }
         output.write_all(&header)?;
-        output.write_all(&metadata)?;
+        output.write_all(metadata)?;
         payload
     } else {
         data
@@ -373,32 +358,20 @@ mod tests {
     }
 
     #[test]
-    fn packed_map_retains_escaped_and_duplicate_key_semantics() -> Result<()> {
-        let json = br#"{"counts":{"alpha":0,"\u0061lpha":65535,"be\u0074a":7,"plain":1},
-            "chunk":{"path":"document.rs","start":1,"end":1,"content":"alpha\n"}}"#;
-        let (owned, owned_length) = Metadata::<String>::decode(json, 6)?;
-        let (packed, packed_length) = Metadata::<Word<'_>>::decode(json, 6)?;
-        assert_eq!(packed.counts.len(), 3);
-        assert_eq!((owned_length, packed_length), (65_543, 65_543));
-        for (key, tf) in [("alpha", 65535), ("beta", 7), ("plain", 1)] {
-            assert_eq!(owned.counts.get(key), Some(&tf));
-            assert_eq!(packed.counts.get(key), Some(&tf));
-        }
-        let plain = packed.counts.get_key_value("plain").expect("plain").0;
-        let escaped = packed.counts.get_key_value("beta").expect("escaped").0;
-        assert!(matches!(plain.0, Cow::Borrowed(_)));
-        assert!(matches!(escaped.0, Cow::Owned(_)));
-        Ok(())
-    }
-
-    #[test]
     fn adjacent_records_keep_their_vectors_and_source_boundaries() -> Result<()> {
         let mut output = Cursor::new(Vec::new());
+        let mut encoder = codec::Encoder::new()?;
         let mut expected = Vec::new();
         for (name, content, value) in [("a.rs", "alpha\n", 0.25), ("b.rs", "beta\n", -0.75)] {
             let source = chunk(name, content);
             let vector = [f16::from_f32(value); CODE_EMBEDDING_DIMENSION];
-            let (offset, size) = write_record(&mut output, &source, DocumentVector::Code(&vector))?;
+            let (offset, size) = write_record(
+                &mut output,
+                &source,
+                &source.counts,
+                DocumentVector::Code(&vector),
+                &mut encoder,
+            )?;
             expected.push((source, vector, offset as usize, size as usize));
         }
         assert_eq!(expected[1].2, expected[0].2 + expected[0].3);
@@ -406,9 +379,14 @@ mod tests {
         for (source, vector, offset, size) in expected {
             let record = Record::open(output.get_ref(), offset, &mut decoder)?;
             assert_eq!(record.data.len(), size);
-            assert_eq!(record.chunk.path, source.path);
-            assert_eq!(record.chunk.content, source.content);
-            assert_eq!(record.chunk.counts, source.counts);
+            assert_eq!(
+                (
+                    &record.chunk.path,
+                    &record.chunk.content,
+                    &record.chunk.counts
+                ),
+                (&source.path, &source.content, &source.counts)
+            );
             record.with_vector(|block| {
                 let DocumentVector::Code(restored) = block else {
                     panic!("code vector expected");
@@ -424,8 +402,15 @@ mod tests {
     fn relocated_record_keeps_payload_and_counts_but_updates_lines() -> Result<()> {
         let source = chunk("source.py", "alpha\nbeta\n");
         let values = [f16::from_f32(0.25); CODE_EMBEDDING_DIMENSION];
+        let mut encoder = codec::Encoder::new()?;
         let mut original = Cursor::new(Vec::new());
-        write_record(&mut original, &source, DocumentVector::Code(&values))?;
+        write_record(
+            &mut original,
+            &source,
+            &source.counts,
+            DocumentVector::Code(&values),
+            &mut encoder,
+        )?;
         let mut decoder = codec::Decoder::new()?;
         let record = Record::open(original.get_ref(), 0, &mut decoder)?;
         let old_payload = record.semantic;
@@ -433,17 +418,29 @@ mod tests {
         moved.start = 10;
         moved.end = 11;
         let mut output = Cursor::new(Vec::new());
-        copy_checked(original.get_ref(), &mut output, Some(&moved))?;
+        copy_checked(
+            original.get_ref(),
+            &mut output,
+            Some((&moved, &moved.counts)),
+            &mut encoder,
+        )?;
         let restored = Record::open(output.get_ref(), 0, &mut decoder)?;
         assert_eq!((restored.chunk.start, restored.chunk.end), (10, 11));
-        assert_eq!(restored.chunk.content, source.content);
-        assert_eq!(restored.chunk.counts, source.counts);
+        assert_eq!(
+            (&restored.chunk.content, &restored.chunk.counts),
+            (&source.content, &source.counts)
+        );
         assert_eq!(
             &original.get_ref()[old_payload..],
             &output.get_ref()[restored.semantic..]
         );
         let mut unchanged = Cursor::new(Vec::new());
-        copy_checked(original.get_ref(), &mut unchanged, None)?;
+        copy_checked::<HashMap<String, usize>>(
+            original.get_ref(),
+            &mut unchanged,
+            None,
+            &mut encoder,
+        )?;
         assert_eq!(unchanged.into_inner(), original.into_inner());
         Ok(())
     }
@@ -451,9 +448,16 @@ mod tests {
     #[test]
     fn retired_code_representation_is_rejected_without_decoding_payload() -> Result<()> {
         let mut output = Cursor::new(Vec::new());
+        let mut encoder = codec::Encoder::new()?;
         let chunk = chunk("src.rs", "alpha\n");
         let values = [f16::ZERO; CODE_EMBEDDING_DIMENSION];
-        write_record(&mut output, &chunk, DocumentVector::Code(&values))?;
+        write_record(
+            &mut output,
+            &chunk,
+            &chunk.counts,
+            DocumentVector::Code(&values),
+            &mut encoder,
+        )?;
         output.get_mut()[24..32].copy_from_slice(&2_u64.to_le_bytes());
         let mut decoder = codec::Decoder::new()?;
         let result = Record::open(output.get_ref(), 0, &mut decoder);

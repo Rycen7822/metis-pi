@@ -14,10 +14,8 @@ fn score_pending(
     if pending.is_empty() {
         return Ok(());
     }
-    let mut chunks = std::mem::take(pending);
-    let writer = writer
-        .as_mut()
-        .and_then(|writer| writer.prepare_batch(&mut chunks));
+    let chunks = std::mem::take(pending);
+    let writer = writer.as_mut().and_then(ScopeIndexWriter::active);
     let chunks: Vec<_> = chunks.into_iter().map(Arc::new).collect();
     let scores = match writer {
         Some(writer) => scorer.score_documents_to(

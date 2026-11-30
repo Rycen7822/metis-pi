@@ -1,5 +1,10 @@
 //! Layout validation and bounded metadata/DF fallback for legacy or wide scopes.
-use super::{CorruptRecord, SCOPE_HEADER_BYTES, ScopeIndex, codec::Decoder, pages, record};
+use super::{
+    CorruptRecord, SCOPE_HEADER_BYTES, ScopeIndex,
+    codec::Decoder,
+    pages,
+    record::{self, CountsScratch},
+};
 use crate::{Result, request};
 use std::{
     collections::BTreeMap,
@@ -68,6 +73,45 @@ impl ScopeIndex {
         }
         Ok(())
     }
+
+    fn accumulate_record_df(
+        &self,
+        id: usize,
+        keys: &[&str],
+        decoder: &mut Decoder,
+        scratch: &mut CountsScratch,
+        df: &mut [usize],
+    ) -> Result<usize> {
+        let range = self.record_range(id)?;
+        let mut rec_length = 0usize;
+        record::PackedRecord::open(
+            &self.map[range],
+            decoder,
+            scratch,
+            self.model,
+            None,
+            |record_length, counts| {
+                rec_length = record_length;
+                if keys.len() <= counts.len() {
+                    for (slot, key) in df.iter_mut().zip(keys) {
+                        if counts.contains_key(key) {
+                            *slot += 1;
+                        }
+                    }
+                } else {
+                    for (key, _) in counts.iter() {
+                        if let Ok(i) = keys.binary_search(&key) {
+                            df[i] += 1;
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )
+        .map_err(CorruptRecord::wrap)?;
+        Ok(rec_length)
+    }
+
     fn validation_part(
         &self,
         keys: &[&str],
@@ -76,6 +120,7 @@ impl ScopeIndex {
         stop: &AtomicBool,
     ) -> Result<Summary> {
         let mut decoder = Decoder::new()?;
+        let mut scratch = CountsScratch::new();
         let mut part = Summary {
             length: 0,
             df: vec![0; keys.len()],
@@ -86,27 +131,16 @@ impl ScopeIndex {
             if id >= end {
                 break;
             }
-            let (record, _) = self.record(id, &mut decoder)?;
+            let rec_length =
+                self.accumulate_record_df(id, keys, &mut decoder, &mut scratch, &mut part.df)?;
             part.length = part
                 .length
-                .checked_add(record.length)
+                .checked_add(rec_length)
                 .ok_or("corpus length overflow")?;
-            if keys.len() <= record.chunk.counts.len() {
-                for (i, key) in keys.iter().enumerate() {
-                    if record.chunk.counts.contains_key(*key) {
-                        part.df[i] += 1;
-                    }
-                }
-            } else {
-                for key in record.chunk.counts.keys() {
-                    if let Ok(i) = keys.binary_search(&key.as_str()) {
-                        part.df[i] += 1;
-                    }
-                }
-            }
         }
         Ok(part)
     }
+
     pub(super) fn validate_records(
         &mut self,
         query_df: &mut BTreeMap<String, usize>,
@@ -115,6 +149,7 @@ impl ScopeIndex {
         let mut start = 0;
         let mut boundary = SCOPE_HEADER_BYTES;
         let mut decoder = Decoder::new()?;
+        let mut scratch = CountsScratch::new();
         // Two usize slots per &str key, plus one usize per worker/term.
         let term_bytes = query_df
             .len()
@@ -125,6 +160,8 @@ impl ScopeIndex {
         } else {
             (DF_SCRATCH / term_bytes).saturating_sub(2).max(1)
         };
+        let keys: Vec<&str> = query_df.keys().map(String::as_str).collect();
+        let mut totals = vec![0usize; keys.len()];
         while start < self.count {
             crate::request::check()?;
             let (end, raw_metadata) = self.batch_end(start, self.count)?;
@@ -140,72 +177,61 @@ impl ScopeIndex {
             if count == 1 {
                 for id in start..end {
                     crate::request::check()?;
-                    let (record, _) = self.record(id, &mut decoder)?;
+                    let rec_length = self.accumulate_record_df(
+                        id,
+                        &keys,
+                        &mut decoder,
+                        &mut scratch,
+                        &mut totals,
+                    )?;
                     length = length
-                        .checked_add(record.length)
+                        .checked_add(rec_length)
                         .ok_or("corpus length overflow")?;
-                    if query_df.len() <= record.chunk.counts.len() {
-                        for (word, df) in query_df.iter_mut() {
-                            if record.chunk.counts.contains_key(word) {
-                                *df += 1;
-                            }
-                        }
-                    } else {
-                        for word in record.chunk.counts.keys() {
-                            if let Some(df) = query_df.get_mut(word) {
-                                *df += 1;
-                            }
-                        }
-                    }
                 }
             } else {
                 let stop = AtomicBool::new(false);
                 let next = AtomicUsize::new(start);
                 let context = crate::request::current();
-                let parts = {
-                    let keys: Vec<&str> = query_df.keys().map(String::as_str).collect();
-                    let run = || {
-                        let result = if let Some(context) = &context {
-                            crate::request::enter(context.clone(), || {
-                                self.validation_part(&keys, &next, end, &stop)
-                            })
-                        } else {
+                let run = || {
+                    let result = match &context {
+                        Some(ctx) => crate::request::enter(ctx.clone(), || {
                             self.validation_part(&keys, &next, end, &stop)
-                        };
-                        if result.is_err() {
-                            stop.store(true, Ordering::Release);
-                        }
-                        result
+                        }),
+                        None => self.validation_part(&keys, &next, end, &stop),
                     };
-                    thread::scope(|scope| {
-                        let mut handles = Vec::new();
-                        let mut parts = Vec::new();
-                        for _ in 1..count {
-                            let run = &run;
-                            match thread::Builder::new()
-                                .name("semantic-metadata".into())
-                                .spawn_scoped(scope, run)
-                            {
-                                Ok(handle) => handles.push(handle),
-                                Err(e) => {
-                                    stop.store(true, Ordering::Release);
-                                    parts.push(Err(e.into()));
-                                    break;
-                                }
+                    if result.is_err() {
+                        stop.store(true, Ordering::Release);
+                    }
+                    result
+                };
+                let parts = thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    let mut parts = Vec::new();
+                    for _ in 1..count {
+                        let run = &run;
+                        match thread::Builder::new()
+                            .name("semantic-metadata".into())
+                            .spawn_scoped(scope, run)
+                        {
+                            Ok(handle) => handles.push(handle),
+                            Err(e) => {
+                                stop.store(true, Ordering::Release);
+                                parts.push(Err(e.into()));
+                                break;
                             }
                         }
-                        if parts.is_empty() {
-                            parts.push(run());
-                        }
-                        for handle in handles {
-                            parts.push(handle.join().unwrap_or_else(|_| {
-                                stop.store(true, Ordering::Release);
-                                Err("UNVERIFIED_BACKEND: metadata worker panicked".into())
-                            }));
-                        }
-                        parts
-                    })
-                };
+                    }
+                    if parts.is_empty() {
+                        parts.push(run());
+                    }
+                    for handle in handles {
+                        parts.push(handle.join().unwrap_or_else(|_| {
+                            stop.store(true, Ordering::Release);
+                            Err("UNVERIFIED_BACKEND: metadata worker panicked".into())
+                        }));
+                    }
+                    parts
+                });
                 let mut error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
                 for part in parts {
                     match part {
@@ -213,8 +239,8 @@ impl ScopeIndex {
                             length = length
                                 .checked_add(part.length)
                                 .ok_or("corpus length overflow")?;
-                            for ((_, df), n) in query_df.iter_mut().zip(part.df) {
-                                *df = df.checked_add(n).ok_or("DF overflow")?;
+                            for (dst, n) in totals.iter_mut().zip(part.df) {
+                                *dst = dst.checked_add(n).ok_or("DF overflow")?;
                             }
                         }
                         Err(next) => {
@@ -232,6 +258,9 @@ impl ScopeIndex {
             pages::release(&self.map, boundary, next_boundary)?;
             boundary = next_boundary;
             start = end;
+        }
+        for ((_, dst), n) in query_df.iter_mut().zip(totals) {
+            *dst = dst.checked_add(n).ok_or("DF overflow")?;
         }
         Ok(length)
     }

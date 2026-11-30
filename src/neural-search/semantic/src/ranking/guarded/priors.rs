@@ -1,8 +1,9 @@
 //! Query/path priors adapted from Semble (MIT); see ../../../notices/Semble-MIT.txt.
 
 use crate::Result;
+use aho_corasick::{AhoCorasick, MatchKind};
 use regex::Regex;
-use std::{collections::HashSet, path::Path, sync::LazyLock};
+use std::{borrow::Cow, collections::HashSet, path::Path, sync::LazyLock};
 
 const STRONG_PENALTY: f64 = 0.3;
 const RANK_OFFSET: usize = 61;
@@ -60,16 +61,24 @@ fn is_test_path(normalized: &str) -> bool {
     TEST_DIR.is_match(normalized) || TEST_FILE.is_match(normalized)
 }
 
+fn normalize_slashes(path: &str) -> Cow<'_, str> {
+    if path.contains('\\') {
+        Cow::Owned(path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(path)
+    }
+}
+
 fn asks_for_tests(query: &str) -> bool {
     TEST_REQUEST.is_match(query)
         || PATH_TOKEN.find_iter(query).any(|token| {
             let token = token.as_str();
-            token.contains(['.', '/', '\\']) && is_test_path(&token.replace('\\', "/"))
+            token.contains(['.', '/', '\\']) && is_test_path(&normalize_slashes(token))
         })
 }
 
 fn path_weights(path: &str) -> (f64, bool) {
-    let normalized = path.replace('\\', "/");
+    let normalized = normalize_slashes(path);
     let mut weight = 1.0;
     let test = is_test_path(&normalized);
     if test {
@@ -81,18 +90,20 @@ fn path_weights(path: &str) -> (f64, bool) {
     ) {
         weight *= 0.5;
     }
-    if normalized
-        .split('/')
-        .any(|part| matches!(part, "compat" | "_compat" | "legacy"))
-    {
+    let (mut has_compat, mut has_example) = (false, false);
+    for part in normalized.split('/') {
+        match part {
+            "compat" | "_compat" | "legacy" => has_compat = true,
+            "example" | "examples" | "_example" | "_examples" | "doc_src" | "docs_src" => {
+                has_example = true;
+            }
+            _ => {}
+        }
+    }
+    if has_compat {
         weight *= STRONG_PENALTY;
     }
-    if normalized.split('/').any(|part| {
-        matches!(
-            part,
-            "example" | "examples" | "_example" | "_examples" | "doc_src" | "docs_src"
-        )
-    }) {
+    if has_example {
         weight *= STRONG_PENALTY;
     }
     if normalized.ends_with(".d.ts") {
@@ -141,6 +152,14 @@ fn identifier_parts(token: &str, parts: &mut HashSet<String>) {
     }
 }
 
+fn char_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().count()
+    }
+}
+
 fn path_matches(path: &Path, keywords: &HashSet<String>) -> usize {
     let mut parts = HashSet::new();
     for name in [path.file_stem(), path.parent().and_then(Path::file_name)]
@@ -151,19 +170,27 @@ fn path_matches(path: &Path, keywords: &HashSet<String>) -> usize {
             identifier_parts(name, &mut parts);
         }
     }
+    let parts: Vec<(String, usize)> = parts
+        .into_iter()
+        .map(|part| {
+            let count = char_len(&part);
+            (part, count)
+        })
+        .collect();
     keywords
         .iter()
         .filter(|keyword| {
-            parts.iter().any(|part| {
+            let keyword_chars = char_len(keyword);
+            parts.iter().any(|(part, part_chars)| {
                 if part == *keyword {
                     return true;
                 }
-                let (short, long) = if part.chars().count() < keyword.len() {
-                    (part.as_str(), keyword.as_str())
+                let (short, short_chars, long) = if *part_chars < keyword.len() {
+                    (part.as_str(), *part_chars, keyword.as_str())
                 } else {
-                    (keyword.as_str(), part.as_str())
+                    (keyword.as_str(), keyword_chars, part.as_str())
                 };
-                short.chars().count() >= 3 && long.starts_with(short)
+                short_chars >= 3 && long.starts_with(short)
             })
         })
         .count()
@@ -175,6 +202,7 @@ const DEFINITIONS: &str = concat!(
 );
 
 const MAX_FAST_DEFINITION_NAME_BYTES: usize = 64;
+const MAX_FAST_DEFINITION_NAMES: usize = 16;
 const MAX_FAST_DEFINITION_EXCERPT_BYTES: usize = 4 * 1024;
 const FAST_DEFINITION_CHECKS_PER_QUERY: usize = 96;
 const DEFINITION_HEAD_WINDOW_BYTES: usize = 4 * (DEFINITIONS.len() + 1);
@@ -183,17 +211,63 @@ static DEFINITION_TAIL: LazyLock<Regex> =
 
 enum Definition<'q> {
     NoSymbol,
-    Single { name: &'q str, checks_left: usize },
+    Single {
+        name: &'q str,
+        finder: memchr::memmem::Finder<'q>,
+        checks_left: usize,
+    },
+    Multi {
+        names: Vec<&'q str>,
+        searcher: AhoCorasick,
+        has_colon_prefix: bool,
+        checks_left: usize,
+    },
     Pattern(Regex),
 }
 
-impl Definition<'_> {
+impl<'q> Definition<'q> {
+    fn new(names: &[&'q str]) -> Result<Self> {
+        let reduced = reduce_definition_names(names);
+        if reduced.is_empty() {
+            return Ok(Self::NoSymbol);
+        }
+        if let [name] = reduced.as_slice() {
+            let name = *name;
+            if is_fast_definition_name(name) {
+                return Ok(Self::Single {
+                    name,
+                    finder: memchr::memmem::Finder::new(name),
+                    checks_left: FAST_DEFINITION_CHECKS_PER_QUERY,
+                });
+            }
+        }
+        if reduced.len() <= MAX_FAST_DEFINITION_NAMES
+            && reduced.iter().all(|name| is_fast_definition_name(name))
+            && let Ok(searcher) = AhoCorasick::builder()
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(&reduced)
+        {
+            let has_colon_prefix = has_colon_prefix_pair(&reduced);
+            return Ok(Self::Multi {
+                names: reduced,
+                searcher,
+                has_colon_prefix,
+                checks_left: FAST_DEFINITION_CHECKS_PER_QUERY,
+            });
+        }
+        Ok(Self::Pattern(definition_pattern(&reduced)?))
+    }
+
     fn matches(&mut self, content: &str) -> Result<bool> {
         match self {
             Self::NoSymbol => Ok(false),
             Self::Pattern(pattern) => Ok(pattern.is_match(content)),
-            Self::Single { name, checks_left } => {
-                if let Some(found) = defines_single(content, name, checks_left) {
+            Self::Single {
+                name,
+                finder,
+                checks_left,
+            } => {
+                if let Some(found) = defines_single(content, name, finder, checks_left) {
                     return Ok(found);
                 }
                 let pattern = definition_pattern(&[name])?;
@@ -201,8 +275,73 @@ impl Definition<'_> {
                 *self = Self::Pattern(pattern);
                 Ok(found)
             }
+            Self::Multi {
+                names,
+                searcher,
+                has_colon_prefix,
+                checks_left,
+            } => {
+                if let Some(found) =
+                    defines_multi(content, names, searcher, *has_colon_prefix, checks_left)
+                {
+                    return Ok(found);
+                }
+                let pattern = definition_pattern(names)?;
+                let found = pattern.is_match(content);
+                *self = Self::Pattern(pattern);
+                Ok(found)
+            }
         }
     }
+}
+
+fn is_fast_definition_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_FAST_DEFINITION_NAME_BYTES
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'.'))
+}
+
+fn has_colon_prefix_pair(names: &[&str]) -> bool {
+    names.iter().any(|longer| {
+        longer.contains(':')
+            && names
+                .iter()
+                .any(|shorter| shorter.len() < longer.len() && longer.starts_with(shorter))
+    })
+}
+
+fn is_qualifier_prefix(mut prefix: &str) -> bool {
+    while !prefix.is_empty() {
+        let Some(next) = after_qualifier(prefix) else {
+            return false;
+        };
+        prefix = next;
+    }
+    true
+}
+
+fn reduce_definition_names<'q>(names: &[&'q str]) -> Vec<&'q str> {
+    let mut unique: Vec<&'q str> = Vec::with_capacity(names.len());
+    for &name in names {
+        if !unique.contains(&name) {
+            unique.push(name);
+        }
+    }
+    if unique.len() <= 1 {
+        return unique;
+    }
+    unique
+        .iter()
+        .copied()
+        .filter(|&name| {
+            !unique.iter().any(|&short| {
+                short.len() < name.len()
+                    && name.strip_suffix(short).is_some_and(is_qualifier_prefix)
+            })
+        })
+        .collect()
 }
 
 fn definition_pattern(names: &[&str]) -> Result<Regex> {
@@ -235,9 +374,12 @@ fn definition_boundary(rest: &str) -> bool {
         .is_none_or(|c| c.is_whitespace() || matches!(c, '<' | '(' | '{' | ':' | '[' | ';'))
 }
 
-fn matches_definition_token(mut token: &str, name: &str) -> bool {
+fn matches_definition_token(mut token: &str, names: &[&str]) -> bool {
     loop {
-        if token.strip_prefix(name).is_some_and(definition_boundary) {
+        if names
+            .iter()
+            .any(|name| token.strip_prefix(name).is_some_and(definition_boundary))
+        {
             return true;
         }
         let Some(next) = after_qualifier(token) else {
@@ -247,38 +389,84 @@ fn matches_definition_token(mut token: &str, name: &str) -> bool {
     }
 }
 
-fn defines_single(content: &str, name: &str, checks_left: &mut usize) -> Option<bool> {
+fn matches_definition_head(content: &str, hit: usize, names: &[&str]) -> bool {
+    let Some(space) = content[..hit].rfind(char::is_whitespace) else {
+        return false;
+    };
+    let head = content[..space].trim_end_matches(char::is_whitespace);
+    let mut start = head.len().saturating_sub(DEFINITION_HEAD_WINDOW_BYTES);
+    while !head.is_char_boundary(start) {
+        start -= 1;
+    }
+    DEFINITION_TAIL.find_at(head, start).is_some()
+        && matches_definition_token(
+            content[space..].trim_start_matches(char::is_whitespace),
+            names,
+        )
+}
+
+fn defines_fast(
+    content: &str,
+    names: &[&str],
+    checks_left: &mut usize,
+    mut next_hit: impl FnMut(&str) -> Option<(usize, usize, bool)>,
+) -> Option<bool> {
     if content.len() > MAX_FAST_DEFINITION_EXCERPT_BYTES {
         return None;
     }
-    let finder = memchr::memmem::Finder::new(name);
     let mut cursor = 0;
-    while let Some(relative) = finder.find(&content.as_bytes()[cursor..]) {
-        let hit = cursor + relative;
-        cursor = hit + name.len();
-        let rest = &content[cursor..];
-        if !definition_boundary(rest) {
+    while let Some((rel_start, rel_end, has_boundary)) = next_hit(&content[cursor..]) {
+        let hit = cursor + rel_start;
+        let end = cursor + rel_end;
+        if !has_boundary {
+            cursor = hit + 1;
             continue;
         }
         *checks_left = checks_left.checked_sub(1)?;
-        if let Some(space) = content[..hit].rfind(char::is_whitespace) {
-            let head = content[..space].trim_end_matches(char::is_whitespace);
-            let start = head.len().saturating_sub(DEFINITION_HEAD_WINDOW_BYTES);
-            if DEFINITION_TAIL.find_at(head, start).is_some()
-                && matches_definition_token(
-                    content[space..].trim_start_matches(char::is_whitespace),
-                    name,
-                )
-            {
-                return Some(true);
-            }
+        if matches_definition_head(content, hit, names) {
+            return Some(true);
         }
-        let Some(next_space) = rest.find(char::is_whitespace) else {
+        let Some(next_space) = content[end..].find(char::is_whitespace) else {
             break;
         };
-        cursor += next_space;
+        cursor = end + next_space;
     }
     Some(false)
+}
+
+fn defines_single(
+    content: &str,
+    name: &str,
+    finder: &memchr::memmem::Finder<'_>,
+    checks_left: &mut usize,
+) -> Option<bool> {
+    defines_fast(content, &[name], checks_left, |slice| {
+        let start = finder.find(slice.as_bytes())?;
+        let end = start + name.len();
+        Some((start, end, definition_boundary(&slice[end..])))
+    })
+}
+
+fn defines_multi(
+    content: &str,
+    names: &[&str],
+    searcher: &AhoCorasick,
+    has_colon_prefix: bool,
+    checks_left: &mut usize,
+) -> Option<bool> {
+    defines_fast(content, names, checks_left, |slice| {
+        let found = searcher.find(slice.as_bytes())?;
+        let (start, end) = (found.start(), found.end());
+        let tail = &slice[start..];
+        let has_boundary = definition_boundary(&tail[end - start..])
+            || (has_colon_prefix
+                && names.iter().any(|name| {
+                    name.len() < end - start
+                        && tail.starts_with(name)
+                        && definition_boundary(&tail[name.len()..])
+                }));
+        Some((start, end, has_boundary))
+    })
 }
 
 pub(super) struct QueryPriors<'q> {
@@ -307,19 +495,7 @@ impl<'q> QueryPriors<'q> {
                 .map(|found| found.as_str())
                 .collect()
         };
-        let definition = match names.as_slice() {
-            [] => Definition::NoSymbol,
-            [name]
-                if name.len() <= MAX_FAST_DEFINITION_NAME_BYTES
-                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
-            {
-                Definition::Single {
-                    name,
-                    checks_left: FAST_DEFINITION_CHECKS_PER_QUERY,
-                }
-            }
-            _ => Definition::Pattern(definition_pattern(&names)?),
-        };
+        let definition = Definition::new(&names)?;
         let keywords = if bare {
             HashSet::new()
         } else {
@@ -394,5 +570,217 @@ impl<'q> QueryPriors<'q> {
         } else {
             score
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn multi_unreduced<'q>(names: &[&'q str]) -> Definition<'q> {
+        let searcher = AhoCorasick::builder()
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(names)
+            .unwrap();
+        Definition::Multi {
+            names: names.to_vec(),
+            searcher,
+            has_colon_prefix: has_colon_prefix_pair(names),
+            checks_left: FAST_DEFINITION_CHECKS_PER_QUERY,
+        }
+    }
+
+    #[test]
+    fn fast_definition_matches_regex_across_single_multi_qualified_and_overlapping() -> Result<()> {
+        let utf8_pad = "界".repeat(300);
+        let over_4k = format!("{} fn RequestContext(", "x ".repeat(2200));
+        let budget_exhaust = format!("{} def LocalProxy(", "LocalProxy; ".repeat(120));
+        let cases: &[(&[&str], &[&str])] = &[
+            (
+                &["Blueprint"],
+                &[
+                    "class Blueprint:",
+                    "class flask::Blueprint(",
+                    "class flask.Blueprint(",
+                    "abstract class\u{00a0}Outer::Blueprint{",
+                    "CREATE TABLE Blueprint(",
+                    "create view foo.Blueprint;",
+                    "fn Blueprints(",
+                    "fn Blueprint.other",
+                    "not_a_def Blueprint(",
+                    &format!("{utf8_pad} fn Blueprint("),
+                ],
+            ),
+            (
+                &["Blueprint", "flask::Blueprint"],
+                &[
+                    "class Blueprint:",
+                    "class flask::Blueprint(",
+                    "class other::flask::Blueprint(",
+                    "class xflask::Blueprint(",
+                    "class flask.Blueprint(",
+                    "let x = flask::Blueprint;",
+                ],
+            ),
+            (
+                &["LocalProxy", "RequestContext"],
+                &[
+                    "class LocalProxy(",
+                    "def RequestContext:",
+                    "fn pkg::RequestContext<T>",
+                    "class\u{00a0}werkzeug.LocalProxy:",
+                    "class\u{2003}LocalProxy;",
+                    "fn LocalProxyHelper(",
+                    "compare LocalProxy and RequestContext",
+                    over_4k.as_str(),
+                    budget_exhaust.as_str(),
+                ],
+            ),
+            (
+                &["setActiveCell", "getActiveCell"],
+                &[
+                    "public void setActiveCell(CellAddress address)",
+                    "fn Sheet.setActiveCell(",
+                    "def getActiveCell(",
+                    "fn HSSF::Sheet.getActiveCell[",
+                    "Sheet.setActiveCell() and getActiveCell()",
+                ],
+            ),
+            (
+                &["Match", "RealMatch"],
+                &[
+                    "fn NotMatch::RealMatch(",
+                    "fn NotMatch::Match(",
+                    "fn NotMatch::Other(",
+                    "fn RealMatch(",
+                    "fn Match(",
+                ],
+            ),
+            (
+                &["foo::Bar", "Bar"],
+                &[
+                    "fn xfoo::Bar(",
+                    "fn foo::Bar(",
+                    "fn Bar(",
+                    "fn xfoo::BarBaz(",
+                    "fn 123::Bar(",
+                ],
+            ),
+            (
+                &["ab", "ab::cx"],
+                &[
+                    "fn ab::cxy(",
+                    "fn ab::cx(",
+                    "fn x::ab::cxy(",
+                    "fn ab.cxy(",
+                    "fn abx(",
+                ],
+            ),
+            (
+                &["ab", "ab.cd"],
+                &[
+                    "fn ab.cd(",
+                    "fn ab.cdx(",
+                    "fn x.ab.cd(",
+                    "fn ab(",
+                    "fn ab.other(",
+                ],
+            ),
+            (
+                &["a::b", "b::c"],
+                &["fn xa::b::c(", "fn a::b::c(", "fn x::b::c(", "fn xa::b("],
+            ),
+            (
+                &["Foo", "FooBar"],
+                &["fn Foo(", "fn FooBar(", "fn FooBarBaz(", "fn x::FooBar("],
+            ),
+            (&["a.a"], &["fn a.a.a(", "fn a.a(", "fn a.ab(", "fn x.a.a("]),
+            (
+                &["Bar", r"Foo\Bar"],
+                &[r"class Foo\Bar{", "class Bar{", r"class x\Bar{"],
+            ),
+        ];
+
+        for &(names, contents) in cases {
+            let regex = definition_pattern(names)?;
+            for &content in contents {
+                let expected = regex.is_match(content);
+                let mut fast = Definition::new(names)?;
+                assert_eq!(
+                    fast.matches(content)?,
+                    expected,
+                    "Definition::new mismatch for {names:?} on {content:?}"
+                );
+                if names.len() >= 2 && names.iter().all(|n| is_fast_definition_name(n)) {
+                    let mut direct = multi_unreduced(names);
+                    assert_eq!(
+                        direct.matches(content)?,
+                        expected,
+                        "Definition::Multi mismatch for {names:?} on {content:?}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adversarial_repeated_qualifiers_stay_linear_and_exact() -> Result<()> {
+        let repeated = format!("not_a_definition {}Tail", "Foo::".repeat(1024));
+        let invalid_prefix = format!("fn 1x::{}Tail(", "Foo::".repeat(500));
+        let valid_tail = format!("fn {}Tail(", "Foo::".repeat(500));
+        let suffix_noise = format!("fn {}End(", "a::NotFoo::".repeat(250));
+
+        for (names, content) in [
+            (&["Foo", "Bar"][..], repeated.as_str()),
+            (&["Foo", "Tail"][..], repeated.as_str()),
+            (&["Foo", "Tail"][..], invalid_prefix.as_str()),
+            (&["Tail", "Bar"][..], valid_tail.as_str()),
+            (&["Foo", "Bar"][..], suffix_noise.as_str()),
+        ] {
+            let expected = definition_pattern(names)?.is_match(content);
+            let mut def = Definition::new(names)?;
+            assert_eq!(def.matches(content)?, expected);
+            if content.len() <= MAX_FAST_DEFINITION_EXCERPT_BYTES {
+                if let Definition::Multi { checks_left, .. } = def {
+                    assert!(
+                        checks_left >= FAST_DEFINITION_CHECKS_PER_QUERY - 2,
+                        "unexpected check burn: {checks_left} left on len {}",
+                        content.len()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn qualified_bare_queries_reduce_to_single_and_multi_uses_aho_corasick() -> Result<()> {
+        assert!(matches!(
+            QueryPriors::new("flask::Blueprint")?.definition,
+            Definition::Single {
+                name: "Blueprint",
+                ..
+            }
+        ));
+        assert!(matches!(
+            QueryPriors::new("werkzeug.LocalProxy")?.definition,
+            Definition::Single {
+                name: "LocalProxy",
+                ..
+            }
+        ));
+        assert!(matches!(
+            QueryPriors::new("compare LocalProxy and RequestContext")?.definition,
+            Definition::Multi { .. }
+        ));
+        assert!(matches!(
+            QueryPriors::new("Sheet.setActiveCell() and getActiveCell()")?.definition,
+            Definition::Multi { .. }
+        ));
+        let many: Vec<String> = (0..17).map(|i| format!("Sym{i}")).collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(matches!(Definition::new(&refs)?, Definition::Pattern(_)));
+        Ok(())
     }
 }

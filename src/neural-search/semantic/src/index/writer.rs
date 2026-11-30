@@ -5,15 +5,80 @@ use super::{
 use crate::{
     Result,
     chunk::Chunk,
-    lexical::term_counts,
+    lexical::with_borrowed_term_counts,
     models::{Assets, DocumentVector, ModelKind},
     source::snapshot::SourceSnapshot,
 };
 use std::{
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Seek, SeekFrom, Write},
     ops::ControlFlow,
     path::Path,
 };
+
+const WRITE_BUFFER_BYTES: usize = 32 * 1024;
+
+struct HashedOutput<W> {
+    inner: W,
+    buf: Vec<u8>,
+    crc: crc32fast::Hasher,
+    position: u64,
+}
+impl<W: Write> HashedOutput<W> {
+    fn new(inner: W, start: u64) -> Self {
+        Self {
+            inner,
+            buf: Vec::with_capacity(WRITE_BUFFER_BYTES),
+            crc: crc32fast::Hasher::new(),
+            position: start,
+        }
+    }
+    fn flush_buffer(&mut self) -> io::Result<()> {
+        if !self.buf.is_empty() {
+            self.inner.write_all(&self.buf)?;
+            self.crc.update(&self.buf);
+            self.buf.clear();
+        }
+        Ok(())
+    }
+}
+impl<W: Write> Write for HashedOutput<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() >= WRITE_BUFFER_BYTES {
+            self.flush_buffer()?;
+            let count = self.inner.write(bytes)?;
+            self.crc.update(&bytes[..count]);
+            self.position += count as u64;
+            return Ok(count);
+        }
+        if self.buf.len() + bytes.len() > WRITE_BUFFER_BYTES {
+            self.flush_buffer()?;
+        }
+        self.buf.extend_from_slice(bytes);
+        self.position += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_buffer()?;
+        self.inner.flush()
+    }
+}
+impl<W: Write> Seek for HashedOutput<W> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        match pos {
+            SeekFrom::Current(0) => Ok(self.position),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "hashed output only supports sequential writes",
+            )),
+        }
+    }
+}
+
+struct ActiveWriter {
+    output: HashedOutput<BudgetFile>,
+    encoder: codec::Encoder,
+    text_scratch: String,
+}
 
 fn recoverable(error: &(dyn std::error::Error + 'static)) -> bool {
     error.downcast_ref::<io::Error>().is_some_and(|e| {
@@ -27,7 +92,7 @@ fn recoverable(error: &(dyn std::error::Error + 'static)) -> bool {
 }
 
 pub(crate) struct ScopeIndexWriter {
-    output: Option<BudgetFile>,
+    writer: Option<ActiveWriter>,
     offsets: Vec<(u64, u64)>,
     metadata: Metadata,
     total_length: usize,
@@ -48,13 +113,17 @@ impl ScopeIndexWriter {
             kind: model_tag(kind),
             prose_only,
         };
-        let admission = (|| -> Result<BudgetFile> {
+        let admission = (|| -> Result<ActiveWriter> {
             let mut output = cache.begin(target)?;
             output.write_all(&[0u8; SCOPE_HEADER_BYTES])?;
-            Ok(output)
+            Ok(ActiveWriter {
+                output: HashedOutput::new(output, SCOPE_HEADER_BYTES as u64),
+                encoder: codec::Encoder::new()?,
+                text_scratch: String::new(),
+            })
         })();
-        let output = match admission {
-            Ok(output) => Some(output),
+        let writer = match admission {
+            Ok(writer) => Some(writer),
             Err(error) => {
                 crate::request::check()?;
                 crate::request::diagnostic(format_args!(
@@ -64,7 +133,7 @@ impl ScopeIndexWriter {
             }
         };
         Ok(Self {
-            output,
+            writer,
             offsets: Vec::new(),
             metadata,
             total_length: 0,
@@ -81,18 +150,34 @@ impl ScopeIndexWriter {
         load_chunk: impl FnOnce() -> Result<Chunk>,
     ) -> Result<Option<f64>> {
         crate::request::check()?;
-        let Some(source) = &self.reuse else {
+        let Some(source) = self.reuse.as_ref() else {
             return Ok(None);
         };
-        if let Some(output) = &mut self.output {
-            let relocated = if range != (record.start, record.end) {
-                let mut chunk = load_chunk()?;
-                chunk.counts = term_counts(&chunk.path, &chunk.content);
-                Some(chunk)
+        if let Some(active) = &mut self.writer {
+            let result = if range != (record.start, record.end) {
+                let chunk = load_chunk()?;
+                with_borrowed_term_counts(
+                    &chunk.path,
+                    &chunk.content,
+                    &mut active.text_scratch,
+                    |counts, _| {
+                        source.copy(
+                            record,
+                            &mut active.output,
+                            Some((&chunk, counts)),
+                            &mut active.encoder,
+                        )
+                    },
+                )
             } else {
-                None
+                source.copy::<[(&str, usize); 0]>(
+                    record,
+                    &mut active.output,
+                    None,
+                    &mut active.encoder,
+                )
             };
-            match source.copy(record, output, relocated.as_ref()) {
+            match result {
                 Ok(location) => self.record_written(location, record.word_count)?,
                 Err(error) => {
                     crate::request::check()?;
@@ -105,19 +190,31 @@ impl ScopeIndexWriter {
         }
         Ok(Some(record.score))
     }
-    pub fn prepare_batch(&mut self, chunks: &mut [Chunk]) -> Option<&mut Self> {
-        self.output.as_ref()?;
-        for chunk in chunks {
-            chunk.counts = term_counts(&chunk.path, &chunk.content);
-        }
+    pub fn active(&mut self) -> Option<&mut Self> {
+        self.writer.as_ref()?;
         Some(self)
     }
 
     pub fn append(&mut self, chunk: &Chunk, vector: DocumentVector<'_>) -> Result<ControlFlow<()>> {
-        let output = self.output.as_mut().ok_or("missing index output")?;
-        match write_record(output, chunk, vector) {
-            Ok(location) => {
-                self.record_written(location, chunk.counts.values().sum())?;
+        let active = self.writer.as_mut().ok_or("missing index output")?;
+        let result = with_borrowed_term_counts(
+            &chunk.path,
+            &chunk.content,
+            &mut active.text_scratch,
+            |counts, words| {
+                write_record(
+                    &mut active.output,
+                    chunk,
+                    counts,
+                    vector,
+                    &mut active.encoder,
+                )
+                .map(|location| (location, words))
+            },
+        );
+        match result {
+            Ok((location, words)) => {
+                self.record_written(location, words)?;
                 Ok(ControlFlow::Continue(()))
             }
             Err(error) if recoverable(error.as_ref()) => {
@@ -142,29 +239,44 @@ impl ScopeIndexWriter {
     }
 
     fn disable_output(&mut self, message: &str, error: &dyn std::fmt::Display) {
-        if let Some(mut output) = self.output.take() {
-            output.failure(error);
+        if let Some(mut active) = self.writer.take() {
+            active.output.inner.failure(error);
         }
         self.offsets.clear();
         crate::request::diagnostic(format_args!("sgrep: {message}: {error}"));
     }
 
     pub fn finish(mut self, expected_chunks: usize) -> Result<()> {
-        let Some(mut output) = self.output.take() else {
+        let Some(active) = self.writer.take() else {
             return Ok(());
         };
         if self.offsets.len() != expected_chunks {
             return Err("incomplete index transaction".into());
         }
-        let result = (|| -> Result<()> {
-            let records = output.stream_position()?;
+        let mut hashed = active.output;
+        let body = (|| -> Result<(u64, u64, usize)> {
+            let records = hashed.stream_position()?;
             for &(start, length) in &self.offsets {
-                output.write_all(&start.to_le_bytes())?;
-                output.write_all(&length.to_le_bytes())?;
+                hashed.write_all(&start.to_le_bytes())?;
+                hashed.write_all(&length.to_le_bytes())?;
             }
-            let metadata_start = output.stream_position()?;
-            let metadata_raw_bytes = codec::write_scope_metadata(&mut output, &self.metadata)?;
-            let end = output.stream_position()?;
+            let metadata_start = hashed.stream_position()?;
+            let metadata_raw_bytes = codec::write_scope_metadata(&mut hashed, &self.metadata)?;
+            hashed.flush_buffer()?;
+            Ok((records, metadata_start, metadata_raw_bytes))
+        })();
+        let (records, metadata_start, metadata_raw_bytes) = match body {
+            Ok(parts) => parts,
+            Err(error) => {
+                hashed.inner.failure(&error);
+                return Err(error);
+            }
+        };
+        let (mut output, body_crc, end) = (hashed.inner, hashed.crc, hashed.position);
+        let result = (|| -> Result<()> {
+            if output.stream_position()? != end {
+                return Err("truncated index transaction".into());
+            }
             let values = [
                 self.offsets.len() as u64,
                 metadata_start,
@@ -178,24 +290,17 @@ impl ScopeIndexWriter {
                 1,
                 metadata_raw_bytes as u64,
             ];
-            output.seek(SeekFrom::Start(0))?;
-            output.write_all(MAGIC)?;
-            for value in values {
-                output.write_all(&value.to_le_bytes())?;
+            let mut header = [0u8; SCOPE_HEADER_BYTES];
+            header[..8].copy_from_slice(MAGIC);
+            for (bytes, value) in header[8..96].chunks_exact_mut(8).zip(values) {
+                bytes.copy_from_slice(&value.to_le_bytes());
             }
-            // CRC is format integrity, not a file-identity/hash gate. No full index Vec.
             output.seek(SeekFrom::Start(0))?;
+            output.write_all(&header)?;
+            // CRC is format integrity, not a file-identity/hash gate. Combine avoids full re-read.
             let mut crc = crc32fast::Hasher::new();
-            let mut buffer = [0u8; 65536];
-            let mut left = end;
-            while left > 0 {
-                let count = output.read(&mut buffer[..left.min(65536) as usize])?;
-                if count == 0 {
-                    return Err("truncated index transaction".into());
-                }
-                crc.update(&buffer[..count]);
-                left -= count as u64;
-            }
+            crc.update(&header);
+            crc.combine(&body_crc);
             output.seek(SeekFrom::Start(end))?;
             output.write_all(&crc.finalize().to_le_bytes())?;
             output.truncate(end + 4)?;
@@ -206,5 +311,50 @@ impl ScopeIndexWriter {
             return Err(error);
         }
         output.publish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn streaming_crc_combine_matches_linear_file_checksum() -> Result<()> {
+        for body_len in [0, 17, WRITE_BUFFER_BYTES - 1, WRITE_BUFFER_BYTES, 110_000] {
+            let mut backing = Cursor::new(vec![0u8; SCOPE_HEADER_BYTES]);
+            backing.seek(SeekFrom::Start(SCOPE_HEADER_BYTES as u64))?;
+            let mut hashed = HashedOutput::new(backing, SCOPE_HEADER_BYTES as u64);
+            let mut remaining = body_len;
+            let mut seed = 0x5Au8;
+            while remaining > 0 {
+                let step = remaining.min(137);
+                let chunk: Vec<u8> = (0..step)
+                    .map(|i| seed.wrapping_add((i as u8).wrapping_mul(31)))
+                    .collect();
+                seed = seed.wrapping_add(13);
+                hashed.write_all(&chunk)?;
+                remaining -= step;
+            }
+            hashed.flush_buffer()?;
+            let (mut backing, body_crc, end) = (hashed.inner, hashed.crc, hashed.position);
+            assert_eq!(end, (SCOPE_HEADER_BYTES + body_len) as u64);
+            let mut header = [0u8; SCOPE_HEADER_BYTES];
+            header[..8].copy_from_slice(MAGIC);
+            header[8..16].copy_from_slice(&(body_len as u64).to_le_bytes());
+            backing.seek(SeekFrom::Start(0))?;
+            backing.write_all(&header)?;
+            let mut combined = crc32fast::Hasher::new();
+            combined.update(&header);
+            combined.combine(&body_crc);
+            let mut linear = crc32fast::Hasher::new();
+            linear.update(&backing.into_inner());
+            assert_eq!(
+                combined.finalize(),
+                linear.finalize(),
+                "body_len={body_len}"
+            );
+        }
+        Ok(())
     }
 }

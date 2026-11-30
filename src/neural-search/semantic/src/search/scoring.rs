@@ -197,7 +197,7 @@ impl Scorer {
                     deliver(
                         source,
                         DocumentVector::Code(&rounded),
-                        blink::cosine(&rounded, query),
+                        blink::cached_cosine(&rounded, query),
                         tokens,
                     )?;
                 }

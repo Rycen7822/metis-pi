@@ -205,7 +205,7 @@ fn search_once(args: &Args, resident: Option<&ResidentModels>) -> Result<Vec<Chu
     let work = scorer.work();
     diagnostics::check_scope(work, scope_chunks, extra_chunks)?;
     let exact = corpus.exact();
-    let mut reader = corpus::ChunkReader::default();
+    let mut reader = corpus::ChunkReader::for_ranking();
     let result = diagnostics::rank(
         ranking_options(args, kind, &path),
         ranking::Candidates {

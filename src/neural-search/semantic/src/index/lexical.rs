@@ -53,6 +53,7 @@ impl<'a> Statistics<'a> {
         }
     }
 
+    #[cfg(test)]
     pub fn push_counts(&mut self, length: usize, tf: impl Fn(&str) -> usize) -> Result<()> {
         self.push(length, self.words.iter().map(|word| tf(word)))
     }

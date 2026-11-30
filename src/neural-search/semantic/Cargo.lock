@@ -1580,11 +1580,14 @@ dependencies = [
 name = "sgrep"
 version = "0.3.0"
 dependencies = [
+ "aho-corasick",
  "base64 0.22.1",
  "chonkie",
  "clap",
  "crc32fast",
+ "foldhash",
  "half",
+ "hashbrown 0.15.5",
  "hf-hub",
  "libc",
  "memchr",

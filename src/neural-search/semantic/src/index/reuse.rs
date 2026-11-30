@@ -1,6 +1,6 @@
 //! Request-local reuse of one fully scored immutable Code/Format08 scope.
 //! Current source capture, corpus statistics and final ranking remain authoritative.
-use super::{CorruptRecord, MAGIC, Metadata, ScopeIndex, codec::Decoder, record};
+use super::{CorruptRecord, MAGIC, Metadata, ScopeIndex, codec, record};
 use crate::{Result, chunk::Chunk, models::ModelKind};
 use std::{
     collections::HashMap,
@@ -27,7 +27,7 @@ pub(crate) struct CheckedChunk {
 pub(crate) struct RebuildSource {
     previous: ScopeIndex,
     scores: Vec<f64>,
-    decoder: Decoder,
+    decoder: codec::Decoder,
     next_id: usize,
     pending: Option<CheckedChunk>,
     last_path: String,
@@ -90,7 +90,7 @@ impl RebuildSource {
         Ok(Some(Self {
             previous,
             scores,
-            decoder: Decoder::new()?,
+            decoder: codec::Decoder::new()?,
             next_id: 0,
             pending: None,
             last_path: String::new(),
@@ -161,14 +161,15 @@ impl RebuildSource {
             matches: None,
         })
     }
-    pub(super) fn copy(
+    pub(super) fn copy<C: serde::Serialize>(
         &self,
         record: ReusedRecord,
         output: &mut (impl std::io::Write + std::io::Seek),
-        relocated: Option<&Chunk>,
+        relocated: Option<(&Chunk, &C)>,
+        encoder: &mut codec::Encoder,
     ) -> Result<(u64, u64)> {
         let range = self.previous.record_range(record.record_id)?;
-        record::copy_checked(&self.previous.map[range], output, relocated)
+        record::copy_checked(&self.previous.map[range], output, relocated, encoder)
     }
 }
 
@@ -190,7 +191,7 @@ impl PreviousFile<'_> {
             Ok(None)
         }
     }
-    pub(crate) fn find(&mut self, chunk: &Chunk) -> Result<Option<ReusedRecord>> {
+    pub(crate) fn find(&mut self, content: &str) -> Result<Option<ReusedRecord>> {
         if self.matches.is_none() {
             let mut matches: HashMap<String, Vec<ReusedRecord>> = HashMap::new();
             let mut bytes = 0usize;
@@ -214,7 +215,7 @@ impl PreviousFile<'_> {
         Ok(self
             .matches
             .as_mut()
-            .and_then(|m| m.get_mut(&chunk.content))
+            .and_then(|m| m.get_mut(content))
             .and_then(Vec::pop))
     }
 }

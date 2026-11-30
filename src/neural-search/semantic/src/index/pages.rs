@@ -4,7 +4,7 @@
 use crate::Result;
 use memmap2::{Mmap, UncheckedAdvice};
 
-const WINDOW: usize = 8 << 20;
+pub(super) const WINDOW: usize = 8 << 20;
 
 /// Call after all byte slices/records from the consumed range have been dropped.
 pub(super) fn release(map: &Mmap, start: usize, end: usize) -> Result<()> {

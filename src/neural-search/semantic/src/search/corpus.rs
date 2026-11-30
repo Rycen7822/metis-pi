@@ -66,7 +66,8 @@ enum Origin {
 struct Capture<'a> {
     corpus: Corpus,
     terms: &'a [String],
-    pattern: Option<regex::Regex>,
+    matcher: lexical::QueryMatcher<'a>,
+    pattern: Option<lexical::ExactIdentifierMatcher>,
     files: HashMap<PathBuf, usize>,
     locations: HashMap<(String, usize, usize), usize>,
 }
@@ -92,6 +93,7 @@ impl Corpus {
                 source_snapshot: None,
             },
             terms,
+            matcher: lexical::QueryMatcher::new(terms),
             pattern: lexical::exact_identifier_pattern(query)?,
             files: HashMap::new(),
             locations: HashMap::new(),
@@ -152,23 +154,27 @@ impl Corpus {
                     .source_peak_bytes
                     .max(source.resident_bytes());
                 let ranges = splitter::ranges(&source.text, relative, &source.starts)?;
+                let display = relative.to_string_lossy();
                 for (start, end) in ranges {
                     let (start, end) = (start.max(1), end.min(source.lines()));
                     if start > end {
                         continue;
                     }
-                    let chunk = Chunk::new(
-                        relative.to_string_lossy().into(),
-                        start,
-                        end,
-                        source.part(start, end)?.into(),
-                    );
+                    let content = source.part(start, end)?;
                     let reused = previous
                         .as_mut()
-                        .map(|file| file.find(&chunk))
+                        .map(|file| file.find(content))
                         .transpose()?
                         .flatten();
-                    capture.add(path.clone(), digest, chunk, Origin::Scope(reused))?;
+                    capture.add_scanned(
+                        &path,
+                        digest,
+                        &display,
+                        start,
+                        end,
+                        content,
+                        Origin::Scope(reused),
+                    )?;
                 }
             }
             capture.corpus.source_snapshot = Some(source_snapshot);
@@ -259,38 +265,118 @@ impl Corpus {
 }
 
 impl Capture<'_> {
-    fn add(&mut self, path: PathBuf, digest: [u8; 32], chunk: Chunk, origin: Origin) -> Result<()> {
-        let in_snapshot = matches!(origin, Origin::Scope(_));
-        let supplied = matches!(origin, Origin::Supplement);
+    fn register_file(
+        &mut self,
+        path: &Path,
+        digest: [u8; 32],
+        display: &str,
+        in_snapshot: bool,
+    ) -> Result<usize> {
         let corpus = &mut self.corpus;
-        let file = if let Some(&id) = self.files.get(&path) {
+        if let Some(&id) = self.files.get(path) {
             if corpus.files[id].digest != digest {
                 return Err(SourceChanged.into());
             }
             corpus.files[id].in_snapshot |= in_snapshot;
-            id
+            Ok(id)
         } else {
             corpus.budget(
                 std::mem::size_of::<SourceFileEntry>()
                     + path.as_os_str().len() * 2
-                    + chunk.path.len()
+                    + display.len()
                     + FILE_ENTRY_OVERHEAD_BYTES,
             )?;
             let id = corpus.files.len();
             corpus.files.push(SourceFileEntry {
-                path: path.clone(),
-                display: chunk.path.clone(),
+                path: path.to_path_buf(),
+                display: display.to_owned(),
                 digest,
                 in_snapshot,
             });
-            self.files.insert(path, id);
-            id
-        };
-        let key = (chunk.path.clone(), chunk.start, chunk.end);
+            self.files.insert(path.to_path_buf(), id);
+            Ok(id)
+        }
+    }
+
+    fn finish_entry(
+        &mut self,
+        file: usize,
+        key: (String, usize, usize),
+        content: &str,
+        length: usize,
+        matches: Vec<(usize, usize)>,
+        origin: Origin,
+    ) -> Result<()> {
+        let in_snapshot = matches!(origin, Origin::Scope(_));
+        let supplied = matches!(origin, Origin::Supplement);
+        let corpus = &mut self.corpus;
+        corpus.budget(
+            std::mem::size_of::<ChunkEntry>()
+                + matches.capacity() * std::mem::size_of::<(usize, usize)>()
+                + key.0.len()
+                + CHUNK_ENTRY_OVERHEAD_BYTES,
+        )?;
+        let exact = self
+            .pattern
+            .as_ref()
+            .is_some_and(|pattern| pattern.is_match(content));
+        let document = corpus.documents.len();
+        corpus.documents.push(ChunkEntry {
+            file,
+            start: key.1,
+            end: key.2,
+            provided: !in_snapshot,
+            length,
+            matches,
+            exact,
+            reused: match origin {
+                Origin::Scope(record) => record,
+                _ => None,
+            },
+        });
+        corpus.prose_only &= source::is_prose(&key.0);
+        self.locations.insert(key, document);
+        if supplied {
+            corpus.supplied.push(document);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_scanned(
+        &mut self,
+        path: &Path,
+        digest: [u8; 32],
+        display: &str,
+        start: usize,
+        end: usize,
+        content: &str,
+        origin: Origin,
+    ) -> Result<()> {
+        let in_snapshot = matches!(origin, Origin::Scope(_));
+        let supplied = matches!(origin, Origin::Supplement);
+        let file = self.register_file(path, digest, display, in_snapshot)?;
+        let key = (display.to_owned(), start, end);
         if let Some(&id) = self.locations.get(&key) {
             if supplied {
-                corpus.budget(std::mem::size_of::<usize>())?;
-                corpus.supplied.push(id);
+                self.corpus.budget(std::mem::size_of::<usize>())?;
+                self.corpus.supplied.push(id);
+            }
+            return Ok(());
+        }
+        let (length, matches) = self.matcher.match_document(display, content);
+        self.finish_entry(file, key, content, length, matches, origin)
+    }
+
+    fn add(&mut self, path: PathBuf, digest: [u8; 32], chunk: Chunk, origin: Origin) -> Result<()> {
+        let in_snapshot = matches!(origin, Origin::Scope(_));
+        let supplied = matches!(origin, Origin::Supplement);
+        let file = self.register_file(&path, digest, &chunk.path, in_snapshot)?;
+        let key = (chunk.path, chunk.start, chunk.end);
+        if let Some(&id) = self.locations.get(&key) {
+            if supplied {
+                self.corpus.budget(std::mem::size_of::<usize>())?;
+                self.corpus.supplied.push(id);
             }
             return Ok(());
         }
@@ -300,36 +386,8 @@ impl Capture<'_> {
             .enumerate()
             .filter_map(|(id, term)| chunk.counts.get(term).map(|&count| (id, count)))
             .collect();
-        corpus.budget(
-            std::mem::size_of::<ChunkEntry>()
-                + matches.capacity() * std::mem::size_of::<(usize, usize)>()
-                + chunk.path.len()
-                + CHUNK_ENTRY_OVERHEAD_BYTES,
-        )?;
-        let exact = self
-            .pattern
-            .as_ref()
-            .is_some_and(|pattern| pattern.is_match(&chunk.content));
-        let document = corpus.documents.len();
-        corpus.documents.push(ChunkEntry {
-            file,
-            start: chunk.start,
-            end: chunk.end,
-            provided: !in_snapshot,
-            length: chunk.counts.values().sum(),
-            matches,
-            exact,
-            reused: match origin {
-                Origin::Scope(record) => record,
-                _ => None,
-            },
-        });
-        corpus.prose_only &= source::is_prose(&chunk.path);
-        self.locations.insert(key, document);
-        if supplied {
-            corpus.supplied.push(document);
-        }
-        Ok(())
+        let length = chunk.counts.values().sum();
+        self.finish_entry(file, key, &chunk.content, length, matches, origin)
     }
 }
 
@@ -343,16 +401,24 @@ fn source_read_error(error: crate::Error) -> crate::Error {
         error
     }
 }
+const RANK_READER_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
 #[derive(Default)]
 pub struct ChunkReader {
-    view: Option<(usize, bool, SourceContents)>,
+    views: Vec<(usize, bool, SourceContents)>,
+    retained: usize,
+    cache_limit: usize,
     pub peak: usize,
 }
 impl ChunkReader {
+    pub fn for_ranking() -> Self {
+        Self {
+            cache_limit: RANK_READER_CACHE_BYTES,
+            ..Self::default()
+        }
+    }
     pub fn retained_bytes(&self) -> usize {
-        self.view
-            .as_ref()
-            .map_or(0, |(_, _, source)| source.resident_bytes())
+        self.retained
     }
     pub fn chunk(&mut self, corpus: &Corpus, index: usize) -> Result<Chunk> {
         let doc = corpus
@@ -360,20 +426,35 @@ impl ChunkReader {
             .get(index)
             .ok_or("invalid source document id")?;
         let file = &corpus.files[doc.file];
-        if !self
-            .view
-            .as_ref()
-            .is_some_and(|(id, provided, _)| *id == doc.file && *provided == doc.provided)
+        let pos = if let Some(pos) = self
+            .views
+            .iter()
+            .position(|(id, provided, _)| *id == doc.file && *provided == doc.provided)
         {
-            drop(self.view.take()); // never retain the previous file during load
+            pos
+        } else {
+            if self.cache_limit == 0 {
+                // never retain the previous file during load
+                self.views.clear();
+                self.retained = 0;
+            }
             let source = SourceContents::read(&file.path).map_err(source_read_error)?;
             if source.digest != file.digest || source.binary {
                 return Err(SourceChanged.into());
             }
-            self.peak = self.peak.max(source.resident_bytes());
-            self.view = Some((doc.file, doc.provided, source));
-        }
-        let source = &self.view.as_ref().unwrap().2;
+            let resident = source.resident_bytes();
+            if self.cache_limit > 0 {
+                while !self.views.is_empty() && self.retained + resident > self.cache_limit {
+                    let (_, _, evicted) = self.views.remove(0);
+                    self.retained = self.retained.saturating_sub(evicted.resident_bytes());
+                }
+            }
+            self.retained += resident;
+            self.peak = self.peak.max(self.retained);
+            self.views.push((doc.file, doc.provided, source));
+            self.views.len() - 1
+        };
+        let source = &self.views[pos].2;
         Ok(Chunk {
             path: file.display.clone(),
             start: doc.start,

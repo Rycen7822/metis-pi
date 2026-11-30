@@ -108,9 +108,12 @@ fn sum_float(table: &[Row], ids: &[u32], unknown: u32) -> Result<([f32; DIMENSIO
 }
 
 pub fn stored(vector: &[f32; DIMENSIONS]) -> [f16; DIMENSIONS] {
-    vector.map(f16::from_f32)
+    let mut rounded = [f16::ZERO; DIMENSIONS];
+    rounded.convert_from_f32_slice(vector);
+    rounded
 }
 
+#[cfg(test)]
 pub fn cosine(values: &[f16; DIMENSIONS], query: &[f32; DIMENSIONS]) -> f64 {
     cosine_ordered(values.iter().map(|value| value.to_f32()), query)
 }
@@ -152,5 +155,53 @@ mod tests {
             assert_eq!(cached.to_bits(), expected.to_bits());
             assert_eq!(cosine(&values, &query).to_bits(), expected.to_bits());
         }
+    }
+
+    #[test]
+    fn stored_f16c_matches_scalar_rounding_bit_for_bit() {
+        let mut vector = [0.0_f32; DIMENSIONS];
+        let special = [
+            0.0_f32,
+            -0.0,
+            1.0,
+            -1.0,
+            65504.0,
+            -65504.0,
+            65519.0,
+            65520.0,
+            5.9604645e-8,
+            2.9802322e-8,
+            6.1035156e-5,
+            1.0 + 0.00048828125,
+            1.0009766 + 0.00048828125,
+            -1.0009766 - 0.00048828125,
+            0.70710677,
+            -0.33333334,
+        ];
+        for (i, slot) in vector.iter_mut().enumerate() {
+            *slot = if i < special.len() {
+                special[i]
+            } else {
+                ((i as f32 - 128.0) * 0.0078125) / ((i as f32 % 17.0) + 1.0)
+            };
+        }
+        let fast = stored(&vector);
+        let scalar = vector.map(f16::from_f32);
+        for (i, (a, b)) in fast.iter().zip(scalar.iter()).enumerate() {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "mismatch at lane {i} ({})",
+                vector[i]
+            );
+        }
+        let mut query = [0.0_f32; DIMENSIONS];
+        for (i, q) in query.iter_mut().enumerate() {
+            *q = ((i as f32 * 0.37).sin()) * 0.0625;
+        }
+        assert_eq!(
+            cached_cosine(&fast, &query).to_bits(),
+            cosine(&scalar, &query).to_bits()
+        );
     }
 }
