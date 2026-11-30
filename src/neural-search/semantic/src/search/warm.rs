@@ -69,8 +69,8 @@ pub(super) fn score(
             model_query_init_us: scan_started.duration_since(query_started).as_micros(),
             semantic_lexical_us: rank_started.duration_since(scan_started).as_micros(),
             rank_us: rank_started.elapsed().as_micros(),
-            scan_worker_limit: 1,
-            scan_batches: usize::from(index.len() > 0),
+            scan_worker_limit: scanned.workers,
+            scan_batches: scanned.batches,
         },
     })
 }

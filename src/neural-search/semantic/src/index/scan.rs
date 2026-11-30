@@ -1,3 +1,5 @@
+mod parallel;
+
 use super::{
     CorruptRecord, ScopeIndex,
     codec::Decoder,
@@ -19,6 +21,8 @@ pub(crate) struct ScopeScan<'a> {
     average_length: f64,
     released: usize,
     next_id: usize,
+    workers: usize,
+    batches: usize,
 }
 
 impl ScopeIndex {
@@ -41,6 +45,8 @@ impl ScopeIndex {
             average_length: (self.total_length as f64 / self.count.max(1) as f64).max(1.0),
             released: 0,
             next_id: 0,
+            workers: 1,
+            batches: usize::from(self.count > 0),
         })
     }
 
@@ -78,6 +84,8 @@ pub(crate) struct ScannedScope<'a> {
     pub lexical: Vec<f64>,
     pub exact: HashSet<usize>,
     pub chunks: ScopeChunks<'a>,
+    pub workers: usize,
+    pub batches: usize,
 }
 
 impl<'a> ScopeScan<'a> {
@@ -97,7 +105,7 @@ impl<'a> ScopeScan<'a> {
                 &index.map[range.clone()],
                 &mut self.decoder,
                 index.model,
-                statistics,
+                |length, tf| statistics.push_counts(length, tf),
             )
             .map_err(CorruptRecord::wrap)?;
             (record, range)
@@ -134,6 +142,8 @@ impl<'a> ScopeScan<'a> {
         Ok(ScannedScope {
             lexical: self.lexical,
             exact: self.exact,
+            workers: self.workers,
+            batches: self.batches,
             chunks: ScopeChunks {
                 index,
                 decoder: self.decoder,

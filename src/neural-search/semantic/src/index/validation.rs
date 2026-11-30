@@ -18,15 +18,15 @@ const MAPPED_BATCH: usize = 8 << 20;
 const METADATA_BATCH: usize = 1 << 20;
 const BYTES_PER_WORKER: usize = 64 << 10;
 
-fn workers(records: usize, bytes: usize, limit: usize) -> usize {
+pub(super) fn workers(records: usize, bytes: usize, limit: usize) -> usize {
     records.min(bytes / BYTES_PER_WORKER).min(limit).max(1)
 }
 impl ScopeIndex {
-    fn batch_end(&self, start: usize) -> Result<(usize, usize)> {
+    pub(super) fn batch_end(&self, start: usize, limit: usize) -> Result<(usize, usize)> {
         let mut end = start;
         let mut stored = 0usize;
         let mut metadata = 0usize;
-        while end < self.count {
+        while end < limit {
             let range = self.record_range(end)?;
             let bytes = range.len();
             if bytes < record::HEADER_BYTES {
@@ -127,7 +127,7 @@ impl ScopeIndex {
         };
         while start < self.count {
             crate::request::check()?;
-            let (end, raw_metadata) = self.batch_end(start)?;
+            let (end, raw_metadata) = self.batch_end(start, self.count)?;
             let next_boundary = if end == self.count {
                 self.record_table
             } else {

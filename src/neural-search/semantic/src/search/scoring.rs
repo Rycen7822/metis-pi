@@ -225,17 +225,13 @@ impl Scorer {
                 }
                 scan.finish()
             }
-            QueryModel::Code { query, .. } => (0..count)
-                .map(|_| {
-                    request::check()?;
-                    let score = source.next_vector(|vector| match vector {
-                        DocumentVector::Code(values) => Ok(blink::cached_cosine(values, query)),
-                        _ => Err("index model representation mismatch".into()),
-                    })?;
-                    self.work.scored();
-                    Ok(score)
-                })
-                .collect(),
+            QueryModel::Code { query, .. } => source.code_scores(
+                |vector| match vector {
+                    DocumentVector::Code(values) => Ok(blink::cached_cosine(values, query)),
+                    _ => Err("index model representation mismatch".into()),
+                },
+                || self.work.scored(),
+            ),
         }
     }
 }

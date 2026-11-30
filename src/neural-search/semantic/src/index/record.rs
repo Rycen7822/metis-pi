@@ -189,14 +189,14 @@ impl<'a> Record<'a> {
         data: &'a [u8],
         decoder: &mut codec::Decoder,
         expected: ModelKind,
-        statistics: &mut super::lexical::Statistics<'_>,
+        counts: impl FnOnce(usize, &dyn Fn(&str) -> usize) -> Result<()>,
     ) -> Result<Self> {
         Self::open_with(data, 0, decoder, |decoded, content_bytes, kind| {
             let (metadata, length) = Metadata::<Word<'_>>::decode(decoded, content_bytes)?;
             if kind != expected {
                 return Err(invalid("record/scope model mismatch"));
             }
-            statistics.push_counts(length, |word| {
+            counts(length, &|word| {
                 metadata.counts.get(word).copied().unwrap_or(0)
             })?;
             Ok((metadata.chunk, length))

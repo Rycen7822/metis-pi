@@ -8,6 +8,7 @@ const WIDE: u16 = u16::MAX;
 pub(super) struct Scratch {
     cells: usize,
     wide: usize,
+    pub(super) spare_bytes: usize,
 }
 
 impl Scratch {
@@ -27,7 +28,11 @@ impl Scratch {
                 word.capacity() + size_of::<String>() + size_of::<usize>() + size_of::<f64>(),
             )
         })?;
-        (bytes <= SCRATCH).then_some(Self { cells, wide })
+        Some(Self {
+            cells,
+            wide,
+            spare_bytes: SCRATCH.checked_sub(bytes)?,
+        })
     }
 }
 
@@ -49,13 +54,21 @@ impl<'a> Statistics<'a> {
     }
 
     pub fn push_counts(&mut self, length: usize, tf: impl Fn(&str) -> usize) -> Result<()> {
+        self.push(length, self.words.iter().map(|word| tf(word)))
+    }
+
+    pub(super) fn push(
+        &mut self,
+        length: usize,
+        counts: impl Iterator<Item = usize>,
+    ) -> Result<()> {
         self.remaining_length = self
             .remaining_length
             .checked_sub(length)
             .ok_or("inconsistent corpus length")?;
         self.push_cell(length);
-        for word in self.words {
-            self.push_cell(tf(word));
+        for value in counts {
+            self.push_cell(value);
         }
         Ok(())
     }
