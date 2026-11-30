@@ -16,19 +16,16 @@ const NEAR: f64 = 0.90;
 
 pub(super) fn order(chunks: &[Chunk], query: &str, root: &Path) -> Result<Vec<usize>> {
     let mut proofs = source::ExcerptProofs::new(root);
-    let priors = QueryPriors::new(query)?;
+    let mut priors = QueryPriors::new(query)?;
     let pool = &chunks[..chunks.len().min(POOL)];
     let mut paths = HashMap::new();
-    let scores: Vec<_> = pool
-        .iter()
-        .enumerate()
-        .map(|(i, chunk)| {
-            let path = paths
-                .entry(chunk.path.as_str())
-                .or_insert_with(|| priors.path_prior(&chunk.path));
-            priors.score(i, &chunk.content, path)
-        })
-        .collect();
+    let mut scores = Vec::with_capacity(pool.len());
+    for (i, chunk) in pool.iter().enumerate() {
+        let path = paths
+            .entry(chunk.path.as_str())
+            .or_insert_with(|| priors.path_prior(&chunk.path));
+        scores.push(priors.score(i, &chunk.content, path)?);
+    }
     let mut ranked: Vec<_> = (0..pool.len()).collect();
     ranked.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]));
     let head = &ranked[..ranked.len().min(HEAD)];
@@ -137,6 +134,34 @@ mod tests {
 
         std::fs::write(source, "first\r\nsecond\r\nthird\r\nfourth\r\n")?;
         assert!(order_at(&candidates)?[..10].contains(&9));
+        Ok(())
+    }
+
+    #[test]
+    fn definition_boost_requires_a_complete_case_sensitive_symbol() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let late = format!("{}\nfn FindUser(", "use FindUser; ".repeat(128));
+        for (content, boosted) in [
+            ("abstract class\u{00a0}Outer::FindUser(", true),
+            ("def def FindUser(", true),
+            ("  fn Outer::FindUser::Method(", true),
+            ("fn FindUser.other", false),
+            ("fn FindUsers(", false),
+            ("fn finduser(", false),
+            ("obj.def FindUser(", false),
+            ("let f = FindUser;", false),
+            (late.as_str(), true),
+        ] {
+            let candidates = [
+                chunk("src/first.rs", 1, 1, "helper()"),
+                chunk("src/second.rs", 1, 1, content),
+            ];
+            assert_eq!(
+                order(&candidates, "FindUser", fixture.path())?[0],
+                usize::from(boosted),
+                "{content}"
+            );
+        }
         Ok(())
     }
 

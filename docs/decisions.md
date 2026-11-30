@@ -15,6 +15,23 @@ Blink 加载一个已验证的 Safetensors 张量，表以外仅有文件头；�
 两个模型都只存一个定长向量。Blink 用新模型标记写入 256 个 FP16 值，既不保留旧多窗口解码器，也不让旧代码索引被当成新索引。
 Bekko 的磁盘表示不变。
 
+### Guarded A 定义匹配的工作上限
+
+[定义匹配快路径](../src/neural-search/semantic/src/ranking/guarded/priors.rs) 只在提取到一个简单 ASCII 标识符时使用：先找原样字面量，
+再检查定义关键字、可选限定符和结尾边界。这样普通符号查询不用每次编译一条动态正则。同一空白分隔的词只验一次，
+避免 `Foo::Foo::…` 里每个命中都重扫同一段限定符。
+
+| 常量 | 取值依据 |
+| --- | --- |
+| `MAX_FAST_DEFINITION_NAME_BYTES`（64 字节） | 保守的快路径适用范围：覆盖常见函数名和类型名，不替换长名、多个名字或限定查询已有的正则处理。 |
+| `MAX_FAST_DEFINITION_EXCERPT_BYTES`（4 KiB） | [切块器](../src/neural-search/semantic/src/source/splitter.rs) 以 2,048 字符为目标；4 KiB 是典型 ASCII 片段目标的两倍。行范围扩展和 UTF-8 都可能使片段更大，所以单独按字节限制快路径开销。 |
+| `FAST_DEFINITION_CHECKS_PER_QUERY`（96 次） | 一次重排最多处理 50 个候选，约留每个候选两次核验的空间，但额度全池共享，防止大量普通引用触发上千次结构核验。 |
+| `DEFINITION_HEAD_WINDOW_BYTES` | 由固定语法推导，不是调参：`DEFINITIONS.len()` 保守覆盖最长定义关键字序列，再留一个前导空白；每个 Unicode 字符最多占 4 字节。用 `find_at` 保留真实文本开头，不把窗口起点当成 `\A`。 |
+
+前三项是经验性的工作预算，不是搜索输入或返回上限。标识符不适用快路径时直接用原正则；
+单个片段超过字节预算或检查次数耗尽时，用原正则重新检查当前片段，并在本次重排内复用它处理后续片段。
+回退不截断输入、不跳过候选，也不改变加分、分数或同分顺序。若定义关键字语法引入可变长度匹配，须重新证明字节窗口的上界。
+
 ## Working 行与转录显示的所有权
 
 Working 状态是 `ctx.ui.setWidget` 的 above-editor widget。Widget 安装成功后，Metis 隐藏 Pi 的原生 loader；安装失败或宿主缺少接口时，原生 loader 继续显示。常规 token 和缓存统计归元数据和 footer，Working 行的 token 展示可选。转录叶组件消费宿主注入的布局和颜色能力；Pi 组件安装、事件适配和可卸载的包装归 `appearance`，宿主类绑定限定在适配层。

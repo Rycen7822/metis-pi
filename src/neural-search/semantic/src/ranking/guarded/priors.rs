@@ -174,27 +174,132 @@ const DEFINITIONS: &str = concat!(
     "|fn|fun|package|namespace|protocol|record|typedef|(?i:CREATE (?:TABLE|VIEW|PROCEDURE|FUNCTION))"
 );
 
-pub(super) struct QueryPriors {
+const MAX_FAST_DEFINITION_NAME_BYTES: usize = 64;
+const MAX_FAST_DEFINITION_EXCERPT_BYTES: usize = 4 * 1024;
+const FAST_DEFINITION_CHECKS_PER_QUERY: usize = 96;
+const DEFINITION_HEAD_WINDOW_BYTES: usize = 4 * (DEFINITIONS.len() + 1);
+static DEFINITION_TAIL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"(?:\A|\s)(?:{DEFINITIONS})\z")).unwrap());
+
+enum Definition<'q> {
+    NoSymbol,
+    Single { name: &'q str, checks_left: usize },
+    Pattern(Regex),
+}
+
+impl Definition<'_> {
+    fn matches(&mut self, content: &str) -> Result<bool> {
+        match self {
+            Self::NoSymbol => Ok(false),
+            Self::Pattern(pattern) => Ok(pattern.is_match(content)),
+            Self::Single { name, checks_left } => {
+                if let Some(found) = defines_single(content, name, checks_left) {
+                    return Ok(found);
+                }
+                let pattern = definition_pattern(&[name])?;
+                let found = pattern.is_match(content);
+                *self = Self::Pattern(pattern);
+                Ok(found)
+            }
+        }
+    }
+}
+
+fn definition_pattern(names: &[&str]) -> Result<Regex> {
+    let alternatives = names
+        .iter()
+        .map(|name| regex::escape(name))
+        .collect::<Vec<_>>()
+        .join("|");
+    Ok(Regex::new(&format!(
+        r"(?:\A|\s)(?:{DEFINITIONS})\s+(?:[A-Za-z_][A-Za-z0-9_]*(?:\.|::))*(?:{alternatives})(?:\s|[<({{:\[;]|\z)"
+    ))?)
+}
+
+fn after_qualifier(suffix: &str) -> Option<&str> {
+    let first = *suffix.as_bytes().first()?;
+    if !first.is_ascii_alphabetic() && first != b'_' {
+        return None;
+    }
+    let len = suffix
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    let rest = &suffix[len..];
+    rest.strip_prefix("::").or_else(|| rest.strip_prefix('.'))
+}
+
+fn definition_boundary(rest: &str) -> bool {
+    rest.chars()
+        .next()
+        .is_none_or(|c| c.is_whitespace() || matches!(c, '<' | '(' | '{' | ':' | '[' | ';'))
+}
+
+fn matches_definition_token(mut token: &str, name: &str) -> bool {
+    loop {
+        if token.strip_prefix(name).is_some_and(definition_boundary) {
+            return true;
+        }
+        let Some(next) = after_qualifier(token) else {
+            return false;
+        };
+        token = next;
+    }
+}
+
+fn defines_single(content: &str, name: &str, checks_left: &mut usize) -> Option<bool> {
+    if content.len() > MAX_FAST_DEFINITION_EXCERPT_BYTES {
+        return None;
+    }
+    let finder = memchr::memmem::Finder::new(name);
+    let mut cursor = 0;
+    while let Some(relative) = finder.find(&content.as_bytes()[cursor..]) {
+        let hit = cursor + relative;
+        cursor = hit + name.len();
+        let rest = &content[cursor..];
+        if !definition_boundary(rest) {
+            continue;
+        }
+        *checks_left = checks_left.checked_sub(1)?;
+        if let Some(space) = content[..hit].rfind(char::is_whitespace) {
+            let head = content[..space].trim_end_matches(char::is_whitespace);
+            let start = head.len().saturating_sub(DEFINITION_HEAD_WINDOW_BYTES);
+            if DEFINITION_TAIL.find_at(head, start).is_some()
+                && matches_definition_token(
+                    content[space..].trim_start_matches(char::is_whitespace),
+                    name,
+                )
+            {
+                return Some(true);
+            }
+        }
+        let Some(next_space) = rest.find(char::is_whitespace) else {
+            break;
+        };
+        cursor += next_space;
+    }
+    Some(false)
+}
+
+pub(super) struct QueryPriors<'q> {
     keywords: HashSet<String>,
-    definition: Option<Regex>,
+    definition: Definition<'q>,
     definition_names: Vec<String>,
     definition_unit: f64,
     test_intent: bool,
 }
 
-impl QueryPriors {
-    pub(super) fn new(query: &str) -> Result<Self> {
-        let bare = SYMBOL.is_match(query.trim());
+impl<'q> QueryPriors<'q> {
+    pub(super) fn new(query: &'q str) -> Result<Self> {
+        let trimmed = query.trim();
+        let bare = SYMBOL.is_match(trimmed);
         let names = if bare {
-            let full = query.trim();
             let short = ["::", "\\", "->", "."]
                 .iter()
-                .find_map(|separator| full.rsplit_once(separator).map(|(_, short)| short))
-                .unwrap_or(full);
-            if short == full {
-                vec![short]
-            } else {
-                vec![short, full]
+                .find_map(|separator| trimmed.rsplit_once(separator).map(|(_, short)| short));
+            match short {
+                Some(short) => vec![short, trimmed],
+                None => vec![trimmed],
             }
         } else {
             EMBEDDED
@@ -202,17 +307,18 @@ impl QueryPriors {
                 .map(|found| found.as_str())
                 .collect()
         };
-        let definition = if names.is_empty() {
-            None
-        } else {
-            let alternatives = names
-                .iter()
-                .map(|name| regex::escape(name))
-                .collect::<Vec<_>>()
-                .join("|");
-            Some(Regex::new(&format!(
-                r"(?:\A|\s)(?:{DEFINITIONS})\s+(?:[A-Za-z_][A-Za-z0-9_]*(?:\.|::))*(?:{alternatives})(?:\s|[<({{:\[;]|\z)"
-            ))?)
+        let definition = match names.as_slice() {
+            [] => Definition::NoSymbol,
+            [name]
+                if name.len() <= MAX_FAST_DEFINITION_NAME_BYTES
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+            {
+                Definition::Single {
+                    name,
+                    checks_left: FAST_DEFINITION_CHECKS_PER_QUERY,
+                }
+            }
+            _ => Definition::Pattern(definition_pattern(&names)?),
         };
         let keywords = if bare {
             HashSet::new()
@@ -243,23 +349,24 @@ impl QueryPriors {
             }
         }
         let mut definition_boost = self.definition_unit;
-        if self.definition.is_some() {
+        if !self.definition_names.is_empty() {
             let stem = path
                 .file_stem()
                 .and_then(|stem| stem.to_str())
                 .unwrap_or("")
                 .to_lowercase();
             let plain = stem.replace('_', "");
-            let matches = self.definition_names.iter().any(|name| {
-                [
-                    stem.as_str(),
-                    &plain,
-                    stem.trim_end_matches('s'),
-                    plain.trim_end_matches('s'),
-                ]
-                .contains(&name.as_str())
-            });
-            if matches {
+            let stems = [
+                stem.as_str(),
+                &plain,
+                stem.trim_end_matches('s'),
+                plain.trim_end_matches('s'),
+            ];
+            if self
+                .definition_names
+                .iter()
+                .any(|name| stems.contains(&name.as_str()))
+            {
                 definition_boost *= 1.5;
             }
         }
@@ -271,21 +378,21 @@ impl QueryPriors {
         }
     }
 
-    pub(super) fn score(&self, native_rank: usize, content: &str, path: &PathPrior) -> f64 {
-        let base = 1.0 / (RANK_OFFSET + native_rank) as f64 + path.stem_boost;
-        let score = if self
-            .definition
-            .as_ref()
-            .is_some_and(|pattern| pattern.is_match(content))
-        {
-            base + path.definition_boost
-        } else {
-            base
-        } * path.weight;
-        if path.lift_test_penalty {
+    pub(super) fn score(
+        &mut self,
+        native_rank: usize,
+        content: &str,
+        path: &PathPrior,
+    ) -> Result<f64> {
+        let mut score = 1.0 / (RANK_OFFSET + native_rank) as f64 + path.stem_boost;
+        if self.definition.matches(content)? {
+            score += path.definition_boost;
+        }
+        score *= path.weight;
+        Ok(if path.lift_test_penalty {
             score / STRONG_PENALTY
         } else {
             score
-        }
+        })
     }
 }
