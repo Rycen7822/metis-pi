@@ -1,8 +1,8 @@
+use super::{codec, model_tag, stored_model};
 use crate::{
-    Chunk, Result,
-    semantic::{
-        CODE_EMBEDDING_DIMENSION, DocumentVector, ModelKind, TEXT_EMBEDDING_DIMENSION, VectorSink,
-    },
+    Result,
+    chunk::Chunk,
+    models::{CODE_EMBEDDING_DIMENSION, DocumentVector, ModelKind, TEXT_EMBEDDING_DIMENSION},
 };
 use half::f16;
 use serde::{Deserialize, Serialize};
@@ -11,13 +11,11 @@ use std::{
     io::{Error, ErrorKind, Seek, Write},
 };
 
-pub(crate) mod codec;
-
 const MAGIC: &[u8; 8] = b"SGRPDOC2";
 // Record header: magic@0, byte length@8, encoded metadata bytes@16,
 // model tag@24, vector count@32, semantic bytes@40, source text bytes@48,
 // uncompressed metadata bytes@56. Fields after magic are little-endian u64.
-pub(crate) const HEADER_BYTES: usize = 64;
+pub(super) const HEADER_BYTES: usize = 64;
 const CODE_PAYLOAD_BYTES: usize = CODE_EMBEDDING_DIMENSION * size_of::<f16>();
 const TEXT_VECTOR_BYTES: usize = TEXT_EMBEDDING_DIMENSION * size_of::<f16>();
 // One rounded FP16 vector followed by its original FP32 inverse norm.
@@ -58,6 +56,12 @@ fn read_usize(data: &[u8], at: usize) -> Result<usize> {
         .ok_or_else(|| invalid("truncated record field"))?;
     Ok(usize::try_from(u64::from_le_bytes(bytes.try_into()?))?)
 }
+fn metadata_end(data: &[u8]) -> Result<usize> {
+    HEADER_BYTES
+        .checked_add(read_usize(data, 16)?)
+        .ok_or_else(|| invalid("metadata overflow"))
+}
+
 fn half_bytes(values: &[f16], output: &mut impl Write) -> Result<()> {
     let mut buffer = [0u8; CODE_PAYLOAD_BYTES];
     for (bytes, value) in buffer.chunks_exact_mut(2).zip(values) {
@@ -113,7 +117,7 @@ pub(super) fn write_record(
     let fields = [
         length,
         metadata.len(),
-        usize::from(kind.stored_tag()),
+        usize::from(model_tag(kind)),
         1,
         payload_bytes,
         chunk.content.len(),
@@ -154,11 +158,9 @@ impl<'a> Record<'a> {
             .get(..length)
             .filter(|d| d.len() >= HEADER_BYTES)
             .ok_or_else(|| invalid("incomplete/truncated record"))?;
-        let semantic = HEADER_BYTES
-            .checked_add(read_usize(data, 16)?)
-            .ok_or_else(|| invalid("metadata overflow"))?;
-        let kind = ModelKind::from_stored_tag(read_usize(data, 24)?)
-            .ok_or_else(|| invalid("unknown representation"))?;
+        let semantic = metadata_end(data)?;
+        let kind =
+            stored_model(read_usize(data, 24)?).ok_or_else(|| invalid("unknown representation"))?;
         let payload = match kind {
             ModelKind::Text => TEXT_PAYLOAD_BYTES,
             ModelKind::Code => CODE_PAYLOAD_BYTES,
@@ -201,7 +203,10 @@ impl<'a> Record<'a> {
     pub fn kind(&self) -> ModelKind {
         self.kind
     }
-    pub fn visit(&self, sink: &mut VectorSink<'_>) -> Result<()> {
+    pub fn with_vector<T>(
+        &self,
+        use_vector: impl FnOnce(DocumentVector<'_>) -> Result<T>,
+    ) -> Result<T> {
         let payload = &self.data[self.semantic..];
         match self.kind {
             ModelKind::Text => {
@@ -210,16 +215,40 @@ impl<'a> Record<'a> {
                 if !inverse_norm.is_finite() || inverse_norm < 0.0 {
                     return Err(invalid("invalid inverse norm"));
                 }
-                sink(DocumentVector::Text {
+                use_vector(DocumentVector::Text {
                     values: &values,
                     inverse_norm,
                 })
             }
             ModelKind::Code => {
                 let values = read_vector(payload)?;
-                sink(DocumentVector::Code(&values))
+                use_vector(DocumentVector::Code(&values))
             }
         }
+    }
+}
+
+pub(super) fn read_chunk(data: &[u8], decoder: &mut codec::Decoder) -> Result<Chunk> {
+    #[derive(Deserialize)]
+    struct Source {
+        chunk: Chunk,
+    }
+
+    let encoded = data
+        .get(HEADER_BYTES..metadata_end(data)?)
+        .ok_or_else(|| invalid("truncated ranked metadata"))?;
+    let decoded = codec::metadata(encoded, read_usize(data, 56)?, decoder)?;
+    Ok(serde_json::from_slice::<Source>(&decoded)?.chunk)
+}
+
+pub(super) fn stored_length(data: &[u8]) -> Result<usize> {
+    read_usize(data, 8)
+}
+
+pub(super) fn decoded_metadata_length(data: &[u8]) -> Result<usize> {
+    match read_usize(data, 56)? {
+        0 => read_usize(data, 16),
+        length => Ok(length),
     }
 }
 
@@ -243,11 +272,8 @@ pub(crate) fn copy_checked(
 ) -> Result<(u64, u64)> {
     let start = output.stream_position()?;
     let bytes = if let Some(chunk) = relocated {
-        let semantic = HEADER_BYTES
-            .checked_add(read_usize(data, 16)?)
-            .ok_or_else(|| invalid("metadata overflow"))?;
         let payload = data
-            .get(semantic..)
+            .get(metadata_end(data)?..)
             .ok_or_else(|| invalid("invalid semantic section"))?;
         let (raw_bytes, metadata) = codec::pack_metadata(serde_json::to_vec(&MetadataRef {
             chunk,
@@ -316,7 +342,7 @@ mod tests {
             assert_eq!(record.chunk.path, source.path);
             assert_eq!(record.chunk.content, source.content);
             assert_eq!(record.chunk.counts, source.counts);
-            record.visit(&mut |block| {
+            record.with_vector(|block| {
                 let DocumentVector::Code(restored) = block else {
                     panic!("code vector expected");
                 };

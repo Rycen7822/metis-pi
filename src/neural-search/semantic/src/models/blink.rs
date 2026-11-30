@@ -1,12 +1,9 @@
-use super::{DocumentVector, VectorSink};
+use super::wordpiece::AsciiWordPiece;
 use crate::Result;
 use half::{f16, slice::HalfFloatSliceExt};
 use safetensors::{Dtype, SafeTensors};
 use std::{fs, path::Path};
 use tokenizers::Tokenizer;
-
-mod wordpiece;
-use wordpiece::AsciiWordPiece;
 
 pub const DIMENSIONS: usize = 256;
 const ROWS: usize = 62_500;
@@ -101,24 +98,10 @@ fn cosine_ordered(values: impl Iterator<Item = f32>, query: &[f32; DIMENSIONS]) 
     }
 }
 
-pub fn score_cached(
-    query: &[f32; DIMENSIONS],
-    visit: impl FnOnce(&mut VectorSink<'_>) -> Result<()>,
-) -> Result<f64> {
-    let mut score = None;
-    visit(&mut |block| {
-        let DocumentVector::Code(values) = block else {
-            return Err("index model representation mismatch".into());
-        };
-        if score.is_some() {
-            return Err("duplicate Blink vector".into());
-        }
-        let mut decoded = [0.0_f32; DIMENSIONS];
-        values.convert_to_f32_slice(&mut decoded);
-        score = Some(cosine_ordered(decoded.into_iter(), query));
-        Ok(())
-    })?;
-    score.ok_or_else(|| "missing Blink vector".into())
+pub(crate) fn cached_cosine(values: &[f16; DIMENSIONS], query: &[f32; DIMENSIONS]) -> f64 {
+    let mut decoded = [0.0_f32; DIMENSIONS];
+    values.convert_to_f32_slice(&mut decoded);
+    cosine_ordered(decoded.into_iter(), query)
 }
 
 #[cfg(test)]
@@ -134,7 +117,7 @@ mod tests {
 
         for (last, expected) in [(f16::ONE, 0.0), (f16::ZERO, 0.70710677_f32 as f64)] {
             values[2] = last;
-            let cached = score_cached(&query, |sink| sink(DocumentVector::Code(&values))).unwrap();
+            let cached = cached_cosine(&values, &query);
             assert_eq!(cached.to_bits(), expected.to_bits());
             assert_eq!(cosine(&values, &query).to_bits(), expected.to_bits());
         }

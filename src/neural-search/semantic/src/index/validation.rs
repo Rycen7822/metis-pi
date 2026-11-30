@@ -1,6 +1,6 @@
 //! Layout validation and bounded metadata/DF fallback for legacy or wide scopes.
-use super::{RECORD_LOCATION_BYTES, SCOPE_HEADER_BYTES, ScopeIndex, pages, read_usize};
-use crate::{Result, record::codec::Decoder};
+use super::{CorruptRecord, SCOPE_HEADER_BYTES, ScopeIndex, codec::Decoder, pages, record};
+use crate::{Result, request};
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -22,26 +22,17 @@ fn workers(records: usize, bytes: usize, limit: usize) -> usize {
     records.min(bytes / BYTES_PER_WORKER).min(limit).max(1)
 }
 impl ScopeIndex {
-    fn batch_end(&self, start: usize) -> Result<(usize, usize, usize)> {
+    fn batch_end(&self, start: usize) -> Result<(usize, usize)> {
         let mut end = start;
         let mut stored = 0usize;
         let mut metadata = 0usize;
         while end < self.count {
-            let table = self.record_table + end * RECORD_LOCATION_BYTES;
-            let at = read_usize(&self.map, table)?;
-            let bytes = read_usize(&self.map, table + 8)?;
-            if at < SCOPE_HEADER_BYTES
-                || bytes < crate::record::HEADER_BYTES
-                || at.checked_add(bytes).is_none_or(|n| n > self.record_table)
-            {
+            let range = self.record_range(end)?;
+            let bytes = range.len();
+            if bytes < record::HEADER_BYTES {
                 return Err("invalid record boundary table".into());
             }
-            let raw = read_usize(&self.map, at + 56)?;
-            let raw = if raw == 0 {
-                read_usize(&self.map, at + 16)?
-            } else {
-                raw
-            };
+            let raw = record::decoded_metadata_length(&self.map[range])?;
             let next_stored = stored
                 .checked_add(bytes)
                 .ok_or("record batch size overflow")?;
@@ -55,25 +46,22 @@ impl ScopeIndex {
             metadata = next_metadata;
             end += 1;
         }
-        Ok((end, stored, metadata))
+        Ok((end, metadata))
     }
 
     pub(super) fn validate_layout(&self) -> Result<()> {
         let mut boundary = SCOPE_HEADER_BYTES;
         for id in 0..self.count {
             crate::request::check()?;
-            let at = read_usize(&self.map, self.record_table + id * RECORD_LOCATION_BYTES)?;
-            let bytes = read_usize(
-                &self.map,
-                self.record_table + id * RECORD_LOCATION_BYTES + 8,
-            )?;
-            if at != boundary || at.checked_add(bytes).is_none_or(|n| n > self.record_table) {
+            let range = self.record_range(id)?;
+            if range.start != boundary {
                 return Err("invalid record boundary table".into());
             }
-            if read_usize(&self.map, at + 8)? != bytes {
+            boundary = range.end;
+            let bytes = range.len();
+            if record::stored_length(&self.map[range])? != bytes {
                 return Err("record length disagrees with scope table".into());
             }
-            boundary = at + bytes;
         }
         if boundary != self.record_table {
             return Err("non-contiguous records".into());
@@ -98,7 +86,7 @@ impl ScopeIndex {
             if id >= end {
                 break;
             }
-            let record = self.record(id, &mut decoder)?;
+            let (record, _) = self.record(id, &mut decoder)?;
             part.length = part
                 .length
                 .checked_add(record.length)
@@ -125,6 +113,7 @@ impl ScopeIndex {
     ) -> Result<usize> {
         let mut length = 0usize;
         let mut start = 0;
+        let mut boundary = SCOPE_HEADER_BYTES;
         let mut decoder = Decoder::new()?;
         // Two usize slots per &str key, plus one usize per worker/term.
         let term_bytes = query_df
@@ -138,24 +127,20 @@ impl ScopeIndex {
         };
         while start < self.count {
             crate::request::check()?;
-            let (end, _, raw_metadata) = self.batch_end(start)?;
+            let (end, raw_metadata) = self.batch_end(start)?;
             let next_boundary = if end == self.count {
                 self.record_table
             } else {
-                read_usize(&self.map, self.record_table + end * RECORD_LOCATION_BYTES)?
+                self.record_range(end)?.start
             };
-            let count = workers(
-                end - start,
-                raw_metadata,
-                crate::semantic::computing_threads(),
-            )
-            .min(df_workers);
+            let count =
+                workers(end - start, raw_metadata, request::computing_threads()).min(df_workers);
             self.timings.validation_worker_limit = self.timings.validation_worker_limit.max(count);
             self.timings.validation_batches += 1;
             if count == 1 {
                 for id in start..end {
                     crate::request::check()?;
-                    let record = self.record(id, &mut decoder)?;
+                    let (record, _) = self.record(id, &mut decoder)?;
                     length = length
                         .checked_add(record.length)
                         .ok_or("corpus length overflow")?;
@@ -233,10 +218,7 @@ impl ScopeIndex {
                             }
                         }
                         Err(next) => {
-                            if error
-                                .as_ref()
-                                .is_none_or(|old| old.is::<crate::record::CorruptRecord>())
-                            {
+                            if error.as_ref().is_none_or(|old| old.is::<CorruptRecord>()) {
                                 error = Some(next);
                             }
                         }
@@ -247,15 +229,8 @@ impl ScopeIndex {
                 }
             }
             // No decoded record or worker borrows remain; only the owner releases.
-            pages::release(
-                &self.map,
-                if start == 0 {
-                    SCOPE_HEADER_BYTES
-                } else {
-                    read_usize(&self.map, self.record_table + start * RECORD_LOCATION_BYTES)?
-                },
-                next_boundary,
-            )?;
+            pages::release(&self.map, boundary, next_boundary)?;
+            boundary = next_boundary;
             start = end;
         }
         Ok(length)

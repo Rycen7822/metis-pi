@@ -1,7 +1,7 @@
 //! Request-local reuse of one fully scored immutable Code/Format08 scope.
 //! Current source capture, corpus statistics and final ranking remain authoritative.
-use super::{MAGIC, Metadata, ScopeIndex};
-use crate::{Chunk, Result, record::codec::Decoder, semantic::ModelKind};
+use super::{CorruptRecord, MAGIC, Metadata, ScopeIndex, codec::Decoder, record};
+use crate::{Result, chunk::Chunk, models::ModelKind};
 use std::{
     collections::HashMap,
     os::unix::ffi::OsStrExt,
@@ -82,7 +82,7 @@ fn unique_paths<'a>(
 impl RebuildSource {
     pub(crate) fn new(previous: ScopeIndex, scores: Vec<f64>) -> Result<Option<Self>> {
         if previous.map.get(..8) != Some(MAGIC)
-            || previous.metadata.kind != ModelKind::Code.stored_tag()
+            || previous.model() != ModelKind::Code
             || scores.len() != previous.len()
         {
             return Ok(None);
@@ -117,11 +117,9 @@ impl RebuildSource {
     fn peek(&mut self) -> Result<Option<&CheckedChunk>> {
         if self.pending.is_none() && self.next_id < self.previous.len() {
             crate::request::check()?;
-            let record = self.previous.record(self.next_id, &mut self.decoder)?;
+            let (record, _) = self.previous.record(self.next_id, &mut self.decoder)?;
             if record.chunk.path < self.last_path {
-                return Err(crate::record::CorruptRecord::wrap(
-                    "unordered reuse records".into(),
-                ));
+                return Err(CorruptRecord::wrap("unordered reuse records".into()));
             }
             self.last_path.clone_from(&record.chunk.path);
             let reused = ReusedRecord {
@@ -161,7 +159,6 @@ impl RebuildSource {
             name,
             unchanged,
             matches: None,
-            matching_disabled: false,
         })
     }
     pub(super) fn copy(
@@ -170,11 +167,8 @@ impl RebuildSource {
         output: &mut (impl std::io::Write + std::io::Seek),
         relocated: Option<&Chunk>,
     ) -> Result<(u64, u64)> {
-        crate::record::copy_checked(
-            self.previous.record_bytes(record.record_id)?,
-            output,
-            relocated,
-        )
+        let range = self.previous.record_range(record.record_id)?;
+        record::copy_checked(&self.previous.map[range], output, relocated)
     }
 }
 
@@ -183,7 +177,6 @@ pub(crate) struct PreviousFile<'a> {
     name: String,
     pub unchanged: bool,
     matches: Option<HashMap<String, Vec<ReusedRecord>>>,
-    matching_disabled: bool,
 }
 impl PreviousFile<'_> {
     pub(crate) fn next(&mut self) -> Result<Option<CheckedChunk>> {
@@ -198,9 +191,6 @@ impl PreviousFile<'_> {
         }
     }
     pub(crate) fn find(&mut self, chunk: &Chunk) -> Result<Option<ReusedRecord>> {
-        if self.matching_disabled {
-            return Ok(None);
-        }
         if self.matches.is_none() {
             let mut matches: HashMap<String, Vec<ReusedRecord>> = HashMap::new();
             let mut bytes = 0usize;
@@ -210,7 +200,7 @@ impl PreviousFile<'_> {
                     record.chunk.content.capacity() + 2 * size_of::<CheckedChunk>(),
                 );
                 if bytes > CHANGED_FILE_SCRATCH_BYTES {
-                    self.matching_disabled = true;
+                    self.matches = Some(HashMap::new());
                     return Ok(None);
                 }
                 matches

@@ -2,7 +2,7 @@
 //! The exclusive maintenance lock spans a writer, never an encoder worker.
 //! Readers lease the immutable inode; replacement retains a hardlink until the
 //! last lease is gone. Actual blocks, not logical lengths, govern admission.
-use crate::{ModelChoice, Result};
+use crate::{Result, models::ModelChoice};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
@@ -482,44 +482,25 @@ fn measure_usage_except(
         previous.charged = previous.charged.max(reserved);
         Ok(())
     };
-    let metadata = std::fs::metadata(ledger)?;
-    charge(
-        metadata.dev(),
-        metadata.ino(),
-        allocated(&metadata),
-        allocated(&metadata),
-    )?;
+    let mut charge_file = |metadata: std::fs::Metadata| {
+        let bytes = allocated(&metadata);
+        charge(metadata.dev(), metadata.ino(), bytes, bytes)
+    };
+    charge_file(std::fs::metadata(ledger)?)?;
     for root in roots {
         match std::fs::metadata(root) {
-            Ok(metadata) => charge(
-                metadata.dev(),
-                metadata.ino(),
-                allocated(&metadata),
-                allocated(&metadata),
-            )?,
+            Ok(metadata) => charge_file(metadata)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
     for (_, path, _) in entries(roots)? {
-        let metadata = regular(&path)?;
-        charge(
-            metadata.dev(),
-            metadata.ino(),
-            allocated(&metadata),
-            allocated(&metadata),
-        )?;
+        charge_file(regular(&path)?)?;
     }
     for entry in std::fs::read_dir(ledger)? {
         let entry = entry?;
         if entry.file_type()?.is_file() {
-            let metadata = regular(&entry.path())?;
-            charge(
-                metadata.dev(),
-                metadata.ino(),
-                allocated(&metadata),
-                allocated(&metadata),
-            )?;
+            charge_file(regular(&entry.path())?)?;
         }
     }
     // Immutable reader inodes may no longer have a live path; their actual bytes remain charged.

@@ -43,7 +43,7 @@ pub fn byte_ranges(source: &String, path: &Path) -> super::Result<Vec<(usize, us
         if source.len() <= max_bytes {
             return Ok(vec![(0, source.len())]);
         }
-        if super::cache::offline() && !tree_sitter_language_pack::has_parser(language) {
+        if crate::request::offline_assets() && !tree_sitter_language_pack::has_parser(language) {
             return Err(format!("The {language} parser is not cached; run once without HF_HUB_OFFLINE to download it").into());
         }
         PARSERS.with(|parsers| {

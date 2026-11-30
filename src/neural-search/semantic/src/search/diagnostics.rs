@@ -1,6 +1,11 @@
 //! Opt-in query diagnostics, not a retrieval stage or a latency oracle. Ranking
 //! traces are profiling work: keep them disabled for normal CLI timing samples.
-use crate::{Args, Chunk, Result, semantic::Work};
+use super::scoring::Work;
+use crate::{
+    Result,
+    chunk::Chunk,
+    ranking::{self, Candidates, RankOrder, RankingOptions},
+};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::fs;
@@ -18,12 +23,17 @@ pub fn check_scope(work: Work, scope: usize, extra: usize) -> Result<()> {
     Ok(())
 }
 
-pub fn stages(
-    value: impl FnOnce() -> serde_json::Value,
+pub(super) fn finish(
+    trace: Option<RetrievalTrace>,
     work: Work,
     scope: usize,
     extra: usize,
+    cache_hit: bool,
+    value: impl FnOnce() -> serde_json::Value,
 ) -> Result<()> {
+    if let Some(trace) = trace {
+        trace.commit(work, scope, extra, cache_hit)?;
+    }
     if let Some(context) = crate::request::current() {
         context.control.work(serde_json::to_value(work)?);
     }
@@ -36,6 +46,7 @@ pub fn stages(
             unreachable!()
         };
         object.extend(fields);
+        object.insert("cache_hit".into(), cache_hit.into());
         object.insert("scope_chunks".into(), scope.into());
         object.insert("supplied_extra_chunks".into(), extra.into());
         fs::write(path, format!("{value}\n"))?;
@@ -43,19 +54,35 @@ pub fn stages(
     Ok(())
 }
 
+pub(super) fn rank(
+    options: RankingOptions<'_>,
+    candidates: Candidates<'_>,
+    mut get_chunk: impl FnMut(usize) -> Result<Chunk>,
+    trace: Option<&mut RetrievalTrace>,
+) -> Result<Vec<Chunk>> {
+    let mut order = trace.is_some().then(RankOrder::default);
+    let results = ranking::rank(options, &candidates, &mut get_chunk, order.as_mut())?;
+    if let Some((trace, order)) = trace.zip(order) {
+        trace.capture(
+            candidates.lexical,
+            candidates.semantic,
+            &order,
+            candidates.exact,
+            get_chunk,
+        )?;
+    }
+    Ok(results)
+}
+
 /// The ranker supplies its actual lane/order IDs before fusion/containment.
 /// Candidate identities are serialized one at a time, not retained source text.
 /// Only commit after the normal source checks: a failed/retried request cannot
 /// publish a provisional trace as a successful retrieval observation.
-pub struct RetrievalTrace {
+pub(super) struct RetrievalTrace {
     destination: PathBuf,
     pending: tempfile::NamedTempFile,
     query: String,
     stdin: bool,
-    pub lexical: Vec<usize>,
-    pub semantic: Vec<usize>,
-    pub supplied: Vec<usize>,
-    pub exact: Vec<usize>,
     captured: bool,
 }
 
@@ -71,7 +98,7 @@ struct Candidate<'a> {
 }
 
 impl RetrievalTrace {
-    pub fn from_env(args: &Args) -> Result<Option<Self>> {
+    pub(super) fn from_env(query: &str, stdin: bool) -> Result<Option<Self>> {
         let Some(path) = crate::request::var_os("SGREP_RETRIEVAL_TRACE_PATH") else {
             return Ok(None);
         };
@@ -86,22 +113,17 @@ impl RetrievalTrace {
         Ok(Some(Self {
             destination,
             pending,
-            query: args.query.clone(),
-            stdin: args.stdin,
-            lexical: Vec::new(),
-            semantic: Vec::new(),
-            supplied: Vec::new(),
-            exact: Vec::new(),
+            query: query.to_owned(),
+            stdin,
             captured: false,
         }))
     }
 
-    pub fn capture(
+    fn capture(
         &mut self,
         lexical: &[f64],
         similarities: &[f64],
-        union: &[usize],
-        final_ids: &[usize],
+        order: &RankOrder,
         exact: &HashSet<usize>,
         mut get_chunk: impl FnMut(usize) -> Result<Chunk>,
     ) -> Result<()> {
@@ -111,18 +133,16 @@ impl RetrievalTrace {
         out.write_all(b",\"stdin\":")?;
         serde_json::to_writer(&mut out, &self.stdin)?;
         for (name, ids) in [
-            ("semantic_top200", &self.semantic),
-            ("bm25_top200", &self.lexical),
-            ("supplied", &self.supplied),
-            ("exact", &self.exact),
+            ("semantic_top200", &order.semantic),
+            ("bm25_top200", &order.lexical),
+            ("supplied", &order.supplied),
+            ("exact", &order.exact),
+            ("union", &order.union),
+            ("final", &order.final_ids),
         ] {
             write!(out, ",\"{name}\":")?;
             serde_json::to_writer(&mut out, ids)?;
         }
-        out.write_all(b",\"union\":")?;
-        serde_json::to_writer(&mut out, union)?;
-        out.write_all(b",\"final\":")?;
-        serde_json::to_writer(&mut out, final_ids)?;
         out.write_all(b",\"candidates\":[")?;
         for id in 0..similarities.len() {
             if id > 0 {
@@ -148,9 +168,9 @@ impl RetrievalTrace {
         Ok(())
     }
 
-    pub fn commit(mut self, work: Work, scope: usize, extra: usize, hit: bool) -> Result<()> {
+    fn commit(mut self, work: Work, scope: usize, extra: usize, hit: bool) -> Result<()> {
         if !self.captured {
-            self.capture(&[], &[], &[], &[], &HashSet::new(), |_| {
+            self.capture(&[], &[], &RankOrder::default(), &HashSet::new(), |_| {
                 Err("missing diagnostic candidate".into())
             })?;
         }

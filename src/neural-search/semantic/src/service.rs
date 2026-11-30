@@ -1,8 +1,10 @@
 //! Same-user model service: three searches, FIFO backpressure, idle teardown.
 use crate::{
     Args, Result,
+    index::storage,
+    models::ResidentModels,
     request::{self, Context, Control},
-    semantic::shared::Models,
+    search,
 };
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -251,7 +253,7 @@ struct Server {
     wake: UnixStream,
     state: Mutex<State>,
     changed: Condvar,
-    models: Arc<Models>,
+    models: ResidentModels,
     identity: Identity,
 }
 impl Server {
@@ -284,7 +286,7 @@ impl Server {
         serde_json::json!({
             "protocol": PROTOCOL, "pid": std::process::id(),
             "active": s.active, "queued": s.queue.len(), "max_active": MAX_ACTIVE_SEARCHES,
-            "computing_threads_per_request": crate::semantic::computing_threads(),
+            "computing_threads_per_request": request::computing_threads(),
             "peak_active": s.peak, "completed": s.finished, "cancelled": s.cancelled,
             "idle_timeout_seconds": s.idle.as_secs(), "draining": s.draining,
             "models": self.models.stats()
@@ -324,7 +326,7 @@ impl Server {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 request::enter(context.clone(), || -> Result<(String, u8)> {
                     request::check()?;
-                    let results = crate::search(&job.args)?;
+                    let results = search::run(&job.args, Some(&self.models))?;
                     request::check()?;
                     let exit = crate::result_exit(&job.args, &results);
                     Ok((crate::format_results(&job.args, &results)?, exit))
@@ -468,10 +470,9 @@ impl Server {
                 let context = Arc::new(Context {
                     vars: variables,
                     control: control.clone(),
-                    models: self.models.clone(),
                 });
                 // Validate the caller's fresh policy snapshot before changing idle settings.
-                request::enter(context.clone(), crate::storage::policy_check)?;
+                request::enter(context.clone(), storage::policy_check)?;
                 let (tx, rx) = mpsc::sync_channel(1);
                 let mut job = Some(Job {
                     args,
@@ -579,7 +580,7 @@ fn serve(mut startup: Option<UnixStream>) -> Result<()> {
     let server = Arc::new(Server {
         wake: wake_write,
         identity: Identity::current()?,
-        models: Arc::new(Models::default()),
+        models: ResidentModels::default(),
         changed: Condvar::new(),
         state: Mutex::new(State {
             queue: VecDeque::new(),

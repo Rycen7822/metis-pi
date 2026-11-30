@@ -27,7 +27,6 @@ pub(crate) const VARIABLES: &[&str] = &[
 pub(crate) struct Context {
     pub vars: BTreeMap<String, Option<String>>,
     pub control: Arc<Control>,
-    pub models: Arc<crate::semantic::shared::Models>,
 }
 #[derive(Debug)]
 struct Cancelled;
@@ -97,6 +96,20 @@ impl Control {
         self.metrics.lock().unwrap_or_else(|e| e.into_inner())["work"] = value;
     }
 }
+pub(crate) fn computing_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+}
+
+pub(crate) fn offline_assets() -> bool {
+    matches!(
+        std::env::var("HF_HUB_OFFLINE")
+            .unwrap_or_default()
+            .to_uppercase()
+            .as_str(),
+        "1" | "TRUE" | "YES" | "ON"
+    )
+}
+
 pub(crate) fn current() -> Option<Arc<Context>> {
     CURRENT.with(|c| c.borrow().clone())
 }

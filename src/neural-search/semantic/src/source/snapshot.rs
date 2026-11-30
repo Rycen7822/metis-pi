@@ -1,6 +1,6 @@
 //! Raw-byte source identity and request-owned, complete filesystem snapshots.
 //! Persistence stores this proof; source reconstruction does not depend on cache records.
-use crate::{Result, paths::path_from_bytes, request, storage};
+use crate::{Result, paths::path_from_bytes, request};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -72,7 +72,7 @@ fn capture_partition(root: &Path, files: &[PathBuf]) -> Result<Vec<SourceFileDig
 }
 
 fn capture_parallel(root: &Path, files: &[PathBuf]) -> Result<Vec<SourceFileDigest>> {
-    let workers = crate::semantic::computing_threads().min(files.len()).max(1);
+    let workers = request::computing_threads().min(files.len()).max(1);
     if workers == 1 {
         return capture_partition(root, files);
     }
@@ -116,8 +116,8 @@ fn capture_parallel(root: &Path, files: &[PathBuf]) -> Result<Vec<SourceFileDige
 }
 
 impl SourceSnapshot {
-    pub fn capture(scope: &Path, filter: &crate::storage::SourceFilter) -> Result<Self> {
-        let (root, files) = discover_files(scope, filter)?;
+    fn capture(scope: &Path, exclude: &impl Fn(&Path) -> bool) -> Result<Self> {
+        let (root, files) = discover_files(scope, exclude)?;
         // Amortize scoped thread startup without adding a persistent I/O pool.
         let stamps = if files.len() < PARALLEL_FILE_THRESHOLD {
             capture_partition(root, &files)?
@@ -129,9 +129,9 @@ impl SourceSnapshot {
             files: stamps,
         })
     }
-    pub fn verify(&self, scope: &Path, filter: &crate::storage::SourceFilter) -> Result<()> {
+    pub fn verify(&self, scope: &Path, exclude: &impl Fn(&Path) -> bool) -> Result<()> {
         crate::request::check()?;
-        match Self::capture(scope, filter) {
+        match Self::capture(scope, exclude) {
             Ok(now) if now == *self => Ok(()),
             Ok(_) => Err(SourceChanged.into()),
             Err(error)
@@ -148,7 +148,7 @@ impl SourceSnapshot {
 
 pub(crate) fn discover_files<'a>(
     path: &'a Path,
-    filter: &storage::SourceFilter,
+    exclude: &impl Fn(&Path) -> bool,
 ) -> Result<(&'a Path, Vec<PathBuf>)> {
     let root = if path.is_dir() {
         path
@@ -173,7 +173,7 @@ pub(crate) fn discover_files<'a>(
         .filter(|b| !b.is_empty())
         .map(path_from_bytes)
         .collect();
-    files.retain(|name| !filter.excludes(&root.join(name)));
+    files.retain(|name| !exclude(&root.join(name)));
     files.sort_unstable_by(|a, b| {
         a.as_os_str()
             .as_encoded_bytes()

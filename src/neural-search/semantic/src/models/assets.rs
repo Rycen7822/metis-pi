@@ -11,28 +11,23 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use super::Result;
+use super::ModelKind;
+use crate::{Result, request::offline_assets};
 mod temporary;
 use temporary::Temporary;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PreparedModel {
-    Bekko,
-    Blink,
-}
-
-impl PreparedModel {
-    pub fn name(self) -> &'static str {
+impl ModelKind {
+    pub(crate) fn asset_name(self) -> &'static str {
         match self {
-            Self::Bekko => "bekko128",
-            Self::Blink => "blink-code",
+            Self::Text => "bekko128",
+            Self::Code => "blink-code",
         }
     }
 
-    pub fn files(self) -> &'static [&'static str] {
+    pub(super) fn asset_files(self) -> &'static [&'static str] {
         match self {
-            Self::Bekko => &["manifest.json", "tokenizer.json", "bekko128.pack"],
-            Self::Blink => &[
+            Self::Text => &["manifest.json", "tokenizer.json", "bekko128.pack"],
+            Self::Code => &[
                 "manifest.json",
                 "tokenizer.json",
                 "model.safetensors",
@@ -42,7 +37,7 @@ impl PreparedModel {
     }
 }
 
-pub struct Cache {
+pub struct Assets {
     models: PathBuf,
     runtime: PathBuf,
     catalog: OnceCell<Result<Catalog>>,
@@ -139,16 +134,6 @@ struct VerifiedFile {
     changed_nanos: i64,
 }
 
-pub fn offline() -> bool {
-    matches!(
-        std::env::var("HF_HUB_OFFLINE")
-            .unwrap_or_default()
-            .to_uppercase()
-            .as_str(),
-        "1" | "TRUE" | "YES" | "ON"
-    )
-}
-
 fn hex(value: &str, length: usize) -> bool {
     value.len() == length
         && value
@@ -187,11 +172,11 @@ impl Catalog {
         if !valid_source || catalog.models.len() != 2 {
             return Err("ARTIFACT_MISMATCH: invalid prepared-asset catalog".into());
         }
-        for model in [PreparedModel::Bekko, PreparedModel::Blink] {
-            let files = model.files();
+        for model in [ModelKind::Text, ModelKind::Code] {
+            let files = model.asset_files();
             let entry = catalog
                 .models
-                .get(model.name())
+                .get(model.asset_name())
                 .ok_or("ARTIFACT_MISMATCH: missing model catalog entry")?;
             if !hex(&entry.revision, 40)
                 || entry.directory.as_ref().is_some_and(|directory| {
@@ -211,9 +196,9 @@ impl Catalog {
     }
 }
 
-impl Cache {
+impl Assets {
     pub fn new(directory: Option<&Path>, refresh: bool) -> Result<Self> {
-        if refresh && offline() {
+        if refresh && offline_assets() {
             return Err("--fresh-assets requires downloads; unset HF_HUB_OFFLINE first".into());
         }
         let runtime = if let Some(root) = std::env::var_os("SGREP_RUNTIME_DIR") {
@@ -256,21 +241,21 @@ impl Cache {
             .map_err(|e| e.to_string().into())
     }
 
-    pub fn model_directory(&self, model: PreparedModel) -> Result<&Path> {
+    pub(super) fn model_directory(&self, model: ModelKind) -> Result<&Path> {
         Ok(&self.prepared(model)?.directory)
     }
 
-    pub fn model_manifest(&self, model: PreparedModel) -> Result<&serde_json::Value> {
+    pub fn model_manifest(&self, model: ModelKind) -> Result<&serde_json::Value> {
         Ok(&self.prepared(model)?.manifest)
     }
 
-    fn prepared(&self, model: PreparedModel) -> Result<&PreparedLocation> {
+    fn prepared(&self, model: ModelKind) -> Result<&PreparedLocation> {
         let slot = match model {
-            PreparedModel::Bekko => 0,
-            PreparedModel::Blink => 1,
+            ModelKind::Text => 0,
+            ModelKind::Code => 1,
         };
         self.resolved[slot]
-            .get_or_init(|| self.resolve(model.name()))
+            .get_or_init(|| self.resolve(model.asset_name()))
             .as_ref()
             .map_err(|e| e.to_string().into())
     }
@@ -302,7 +287,7 @@ impl Cache {
                  Local bundles do not download assets or support --fresh-assets"
             ).into()),
         };
-        if offline() {
+        if offline_assets() {
             return Err(format!(
                 "ASSET_MISSING_OR_CORRUPT: prepared {model} at {} is not cached or failed integrity verification; \
                  offline acquisition is disabled", directory.display()
@@ -395,31 +380,44 @@ fn snapshot(directory: &Path, assets: &ModelAssets) -> Result<Option<Receipt>> {
     }))
 }
 
-fn file_matches(path: &Path, asset: &Asset) -> Result<bool> {
-    if identity(path, asset)?.is_none() {
-        return Ok(false);
-    }
-    let mut file = File::open(path)?;
+#[derive(PartialEq, Eq)]
+enum Payload {
+    Verified,
+    Mismatch,
+    Oversized,
+}
+
+fn verify_payload(mut input: impl Read, mut output: impl Write, asset: &Asset) -> Result<Payload> {
     let mut digest = Sha256::new();
     let mut buffer = [0_u8; 64 << 10];
     let mut bytes = 0;
     loop {
-        let count = file.read(&mut buffer)?;
+        let count = input.read(&mut buffer)?;
         if count == 0 {
             break;
         }
         bytes += count as u64;
         if bytes > asset.bytes {
-            return Ok(false);
+            return Ok(Payload::Oversized);
         }
         digest.update(&buffer[..count]);
+        output.write_all(&buffer[..count])?;
     }
     let checksum: String = digest
         .finalize()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    Ok(bytes == asset.bytes && checksum == asset.sha256)
+    Ok(if bytes == asset.bytes && checksum == asset.sha256 {
+        Payload::Verified
+    } else {
+        Payload::Mismatch
+    })
+}
+
+fn file_matches(path: &Path, asset: &Asset) -> Result<bool> {
+    Ok(identity(path, asset)?.is_some()
+        && verify_payload(File::open(path)?, std::io::sink(), asset)? == Payload::Verified)
 }
 
 fn verified(directory: &Path, assets: &ModelAssets) -> Result<bool> {
@@ -473,32 +471,16 @@ fn write_receipt(directory: &Path, receipt: &Receipt) -> Result<()> {
 }
 
 fn publish(source: &Path, target: &Path, asset: &Asset) -> Result<()> {
-    let mut input = File::open(source)?;
+    let input = File::open(source)?;
     let mut temporary = tempfile::Builder::new()
         .prefix(".download-")
         .tempfile_in(target.parent().ok_or("asset target has no parent")?)?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 64 << 10];
-    let mut bytes = 0;
-    loop {
-        let count = input.read(&mut buffer)?;
-        if count == 0 {
-            break;
+    match verify_payload(input, &mut temporary, asset)? {
+        Payload::Verified => {}
+        Payload::Mismatch => {
+            return Err("ARTIFACT_MISMATCH: downloaded asset failed integrity verification".into());
         }
-        bytes += count as u64;
-        if bytes > asset.bytes {
-            return Err("ARTIFACT_MISMATCH: oversized downloaded asset".into());
-        }
-        digest.update(&buffer[..count]);
-        temporary.write_all(&buffer[..count])?;
-    }
-    let checksum: String = digest
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if bytes != asset.bytes || checksum != asset.sha256 {
-        return Err("ARTIFACT_MISMATCH: downloaded asset failed integrity verification".into());
+        Payload::Oversized => return Err("ARTIFACT_MISMATCH: oversized downloaded asset".into()),
     }
     temporary
         .as_file()

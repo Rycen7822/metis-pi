@@ -7,8 +7,8 @@ const allowed = {
     "//! Query/path priors adapted from Semble (MIT); see ../../../notices/Semble-MIT.txt.",
   ],
   [`${rust}/ranking/guarded/source.rs`]: [],
-  [`${rust}/semantic/blink.rs`]: [],
-  [`${rust}/semantic/blink/wordpiece.rs`]: [],
+  [`${rust}/models/blink.rs`]: [],
+  [`${rust}/models/wordpiece.rs`]: [],
   "scripts/prepare-semantic-blink.mjs": [],
   "scripts/build-semantic-assets.mjs": [
     "// The Linux CLI links to GLIBC_2.39; lowering this requires a rebuilt and qualified binary.",

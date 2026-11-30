@@ -1,4 +1,5 @@
-use crate::{Chunk, Result, make_chunk, paths::path_from_bytes};
+use super::SourceContents;
+use crate::{Result, chunk::Chunk, paths::path_from_bytes};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::Value;
@@ -47,7 +48,7 @@ pub fn visit(
         scope.parent().unwrap()
     };
     let mut pending: Option<Group> = None;
-    let mut source: Option<(PathBuf, crate::corpus::SourceContents)> = None;
+    let mut source: Option<(PathBuf, SourceContents)> = None;
     let mut path_cache: Option<(Vec<u8>, PathBuf)> = None;
     for line in reader.lines() {
         let event: Event = serde_json::from_str(&line?)?;
@@ -91,12 +92,12 @@ pub fn visit(
             consume(
                 group.absolute,
                 group.digest,
-                make_chunk(group.path, group.start, group.end, group.content),
+                Chunk::new(group.path, group.start, group.end, group.content),
             )?;
         }
         if !source.as_ref().is_some_and(|(p, _)| p == &path) {
             drop(source.take());
-            source = Some((path.clone(), crate::corpus::SourceContents::read(&path)?));
+            source = Some((path.clone(), SourceContents::read(&path)?));
         }
         let view = &source.as_ref().unwrap().1;
         if view.binary {
@@ -124,7 +125,7 @@ pub fn visit(
         consume(
             group.absolute,
             group.digest,
-            make_chunk(group.path, group.start, group.end, group.content),
+            Chunk::new(group.path, group.start, group.end, group.content),
         )?;
     }
     Ok(())

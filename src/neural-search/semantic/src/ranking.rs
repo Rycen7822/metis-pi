@@ -1,11 +1,12 @@
 mod guarded;
 
-use crate::{Chunk, Result, Scores, diagnostics};
-use regex::Regex;
+use crate::{
+    Result,
+    chunk::{Chunk, Scores},
+};
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::LazyLock,
 };
 
 // Each retrieval lane supplies its best 200; exact/provided matches join later.
@@ -23,66 +24,22 @@ pub(crate) struct RankingOptions<'a> {
     pub guarded: Option<(&'a str, &'a Path)>,
 }
 
-static CAMEL_CASE_BOUNDARY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"([a-z0-9])([A-Z])").unwrap());
-static LEXICAL_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\p{L}\p{N}]+").unwrap());
-static STOP_WORDS: LazyLock<HashSet<&str>> = LazyLock::new(|| {
-    concat!(
-        "a an and are as at be been but by can do does for from had has have how i if in into is it its me not of on or our ",
-        "should so that the their them there these they this to use using was we what when where which who will with would ",
-        "you your function description purpose input output"
-    ).split_whitespace().collect()
-});
-
-pub(crate) fn exact_identifier_pattern(query: &str) -> Result<Option<(Regex, Vec<&str>)>> {
-    static IDENTIFIER: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"[\p{L}_$][\p{L}\p{M}\p{N}_$]*").unwrap());
-    let query = query.trim();
-    let literals: Vec<_> = IDENTIFIER
-        .find_iter(query)
-        .map(|m| m.as_str())
-        .filter(|word| {
-            *word == query
-                || word.contains(['_', '$'])
-                || CAMEL_CASE_BOUNDARY.is_match(word)
-                || word.chars().any(char::is_numeric)
-        })
-        .collect();
-    if literals.is_empty() {
-        return Ok(None);
-    }
-    let alternatives = literals
-        .iter()
-        .map(|s| regex::escape(s))
-        .collect::<Vec<_>>()
-        .join("|");
-    let pattern = Regex::new(&format!(
-        r"(?:^|[^\p{{L}}\p{{M}}\p{{N}}_$])(?:{alternatives})(?:$|[^\p{{L}}\p{{M}}\p{{N}}_$])"
-    ))?;
-    Ok(Some((pattern, literals)))
+pub(crate) struct Candidates<'a> {
+    pub corpus_len: usize,
+    pub lexical: &'a [f64],
+    pub semantic: &'a [f64],
+    pub supplied: &'a [usize],
+    pub exact: &'a HashSet<usize>,
 }
 
-pub(crate) fn lexical_terms(text: &str) -> Vec<String> {
-    let text = CAMEL_CASE_BOUNDARY
-        .replace_all(text, "${1} ${2}")
-        .to_lowercase();
-    LEXICAL_WORD
-        .find_iter(&text)
-        .map(|m| m.as_str())
-        .filter(|w| w.chars().count() > 1 && !STOP_WORDS.contains(w))
-        .map(str::to_owned)
-        .collect()
-}
-
-pub(crate) fn term_counts(path: &str, content: &str) -> HashMap<String, usize> {
-    let mut counts = HashMap::new();
-    for word in lexical_terms(content)
-        .into_iter()
-        .chain(lexical_terms(path))
-    {
-        *counts.entry(word).or_insert(0) += 1;
-    }
-    counts
+#[derive(Default)]
+pub(crate) struct RankOrder {
+    pub lexical: Vec<usize>,
+    pub semantic: Vec<usize>,
+    pub supplied: Vec<usize>,
+    pub exact: Vec<usize>,
+    pub union: Vec<usize>,
+    pub final_ids: Vec<usize>,
 }
 
 fn relative_scores(scores: &[f64]) -> Vec<f64> {
@@ -100,22 +57,6 @@ fn relative_scores(scores: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-pub(crate) fn inverse_document_frequency(corpus_len: usize, frequency: usize) -> f64 {
-    if frequency == 0 {
-        0.0
-    } else {
-        let df = frequency as f64;
-        (1.0 + (corpus_len as f64 - df + 0.5) / (df + 0.5)).ln()
-    }
-}
-
-// BM25 k1=1.5 and b=0.75; keep the existing evaluation order.
-// idf is inverse document frequency; count is the document's term frequency.
-pub(crate) fn bm25_term_score(idf: f64, count: usize, length: usize, average: f64) -> f64 {
-    let count = count as f64;
-    idf * count * 2.5 / (count + 1.5 * (0.25 + 0.75 * length as f64 / average))
-}
-
 fn top_lane_candidates(scores: &[f64], mut order: Vec<usize>) -> Vec<usize> {
     // Both input lanes have ascending IDs: preserve stable ties explicitly.
     let compare = |&a: &usize, &b: &usize| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b));
@@ -129,16 +70,19 @@ fn top_lane_candidates(scores: &[f64], mut order: Vec<usize>) -> Vec<usize> {
 
 pub(crate) fn rank(
     options: RankingOptions<'_>,
-    corpus_len: usize,
-    lexical: &[f64],
-    similarities: &[f64],
-    supplied: Vec<usize>,
-    exact: &HashSet<usize>,
+    candidates: &Candidates<'_>,
     mut get_chunk: impl FnMut(usize) -> Result<Chunk>,
-    mut trace: Option<&mut diagnostics::RetrievalTrace>,
+    mut trace: Option<&mut RankOrder>,
 ) -> Result<Vec<Chunk>> {
+    let &Candidates {
+        corpus_len,
+        lexical,
+        semantic: similarities,
+        supplied,
+        exact,
+    } = candidates;
     if let Some(trace) = trace.as_deref_mut() {
-        trace.supplied = supplied.clone();
+        trace.supplied = supplied.to_vec();
     }
     let mut order: Vec<_> = if options.provided_only {
         (0..lexical.len()).collect()
@@ -153,7 +97,7 @@ pub(crate) fn rank(
             trace.semantic = semantic_order.clone();
         }
         lexical_order.extend(semantic_order);
-        lexical_order.extend(supplied);
+        lexical_order.extend_from_slice(supplied);
         let mut exact_order: Vec<_> = exact.iter().copied().collect();
         exact_order.sort_unstable();
         if let Some(trace) = trace.as_deref_mut() {
@@ -249,14 +193,8 @@ pub(crate) fn rank(
         final_ids.truncate(options.result_limit);
     }
     if let Some(trace) = trace {
-        trace.capture(
-            lexical,
-            similarities,
-            &order,
-            &final_ids,
-            exact,
-            &mut get_chunk,
-        )?;
+        trace.union = order;
+        trace.final_ids = final_ids;
     }
     Ok(results)
 }

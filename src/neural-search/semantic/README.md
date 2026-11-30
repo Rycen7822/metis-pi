@@ -4,6 +4,19 @@ Metis owns this fork of [sgrep](https://github.com/context-dot-dev/sgrep). The e
 [MIT license](LICENSE) and third-party [notices](notices/) cover the ported code and models.
 The runtime targets Linux x64 with glibc 2.39+ and uses Rust plus prepared model and parser assets.
 
+## Code layout
+
+- [`main.rs`](src/main.rs) handles CLI arguments and output. [`service.rs`](src/service.rs) owns the
+  shared process, queue and resident encoders. [`request.rs`](src/request.rs) carries cancellation
+  and request-local settings, not models.
+- [`search.rs`](src/search.rs) coordinates cache hits, rebuilds, scoring, ranking and source checks.
+  The warm path treats results as provisional until the complete source snapshot matches. The cold
+  path can stop writing an index without restarting document scoring.
+- [`models/`](src/models/) contains asset verification and Blink inference; [`models.rs`](src/models.rs)
+  selects and loads Blink or Bekko. [`source/`](src/source/) owns discovery, chunking and source snapshots.
+- [`index.rs`](src/index.rs) and [`index/`](src/index/) own the on-disk format, scans, record reuse,
+  quota and publication. They do not load encoders, control ranking or parse CLI options.
+
 ## Retrieval
 
 `--model auto` uses Bekko128 for prose-only scopes, and Blink-Code-16M INT8 for code and mixed scopes.
@@ -67,8 +80,9 @@ per canonical HOME covers registered corpus cache roots; model assets are outsid
 Writers hold quota locks only for admission and publication, never for model encoding. Allocated
 blocks, reader leases and in-flight writes count toward the limit. Eviction reclaims idle indexes
 without waiting on readers. A recoverable writer failure stops publication and the same request
-continues scoring, without replaying its encodes. Formats and transactions are owned by
-`record.rs`, `scope_index.rs` and `storage.rs`; source proofs live in `source_snapshot.rs`.
+continues scoring, without replaying its encodes. Index headers, records and the storage
+transaction are defined in [`index/`](src/index/) and [`index.rs`](src/index.rs); source proofs live
+in [`source/snapshot.rs`](src/source/snapshot.rs).
 
 ## Prepared assets and maintainers
 

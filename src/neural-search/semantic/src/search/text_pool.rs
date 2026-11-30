@@ -1,6 +1,6 @@
 //! Request-owned document encoding. All lanes finish before sink/scoring resumes.
-use super::bekko;
-use crate::{Chunk, Result, request};
+use crate::{Result, chunk::Chunk, request};
+use metis_bekko as bekko;
 use std::{
     sync::{
         Arc,
@@ -13,7 +13,7 @@ type Encoded = Result<([f32; bekko::EMBEDDING_DIMENSION], usize)>;
 
 pub(super) fn encode(encoder: &bekko::Encoder, source: &Chunk) -> Encoded {
     request::check()?;
-    encoder.encode(&format!("{}\n{}", source.path, source.content))
+    encoder.encode(&source.encoder_input())
 }
 
 struct Worker {
