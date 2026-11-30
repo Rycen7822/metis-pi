@@ -91,12 +91,21 @@ impl<'a> ScopeScan<'a> {
     ) -> Result<T> {
         let id = self.next_id;
         let index = self.index;
-        let (record, range) = index.record(id, &mut self.decoder)?;
-        if let Some(statistics) = &mut self.statistics {
-            statistics.push(&record).map_err(CorruptRecord::wrap)?;
+        let (record, range) = if let Some(statistics) = &mut self.statistics {
+            let range = index.record_range(id)?;
+            let record = Record::open_packed(
+                &index.map[range.clone()],
+                &mut self.decoder,
+                index.model,
+                statistics,
+            )
+            .map_err(CorruptRecord::wrap)?;
+            (record, range)
         } else {
+            let (record, range) = index.record(id, &mut self.decoder)?;
             self.lexical[id] = index.lexical_score(&record, self.average_length);
-        }
+            (record, range)
+        };
         if self
             .exact_pattern
             .as_ref()

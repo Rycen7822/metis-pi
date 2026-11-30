@@ -7,7 +7,9 @@ use crate::{
 use half::f16;
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::{Borrow, Cow},
     collections::HashMap,
+    hash::Hash,
     io::{Error, ErrorKind, Seek, Write},
 };
 
@@ -76,9 +78,38 @@ struct MetadataRef<'a> {
     counts: &'a HashMap<String, usize>,
 }
 #[derive(Deserialize)]
-struct Metadata {
+struct Metadata<K: Eq + Hash> {
     chunk: Chunk,
-    counts: HashMap<String, usize>,
+    counts: HashMap<K, usize>,
+}
+
+impl<K: Eq + Hash> Metadata<K> {
+    fn decode<'de>(data: &'de [u8], content_bytes: usize) -> Result<(Self, usize)>
+    where
+        K: Deserialize<'de>,
+    {
+        let metadata: Self = serde_json::from_slice(data)?;
+        let chunk = &metadata.chunk;
+        if content_bytes != chunk.content.len() || chunk.start == 0 || chunk.end < chunk.start {
+            return Err(invalid("invalid chunk range/size"));
+        }
+        let length = metadata.counts.values().try_fold(0usize, |sum, &n| {
+            if n == 0 {
+                return Err(invalid("zero lexical frequency"));
+            }
+            sum.checked_add(n)
+                .ok_or_else(|| invalid("lexical length overflow"))
+        })?;
+        Ok((metadata, length))
+    }
+}
+
+#[derive(Deserialize, Hash, PartialEq, Eq)]
+struct Word<'a>(#[serde(borrow)] Cow<'a, str>);
+impl Borrow<str> for Word<'_> {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
 }
 
 pub(super) fn write_record(
@@ -147,6 +178,37 @@ pub struct Record<'a> {
 
 impl<'a> Record<'a> {
     pub fn open(data: &'a [u8], offset: usize, decoder: &mut codec::Decoder) -> Result<Self> {
+        Self::open_with(data, offset, decoder, |decoded, content_bytes, _| {
+            let (mut metadata, length) = Metadata::<String>::decode(decoded, content_bytes)?;
+            metadata.chunk.counts = metadata.counts;
+            Ok((metadata.chunk, length))
+        })
+    }
+
+    pub(super) fn open_packed(
+        data: &'a [u8],
+        decoder: &mut codec::Decoder,
+        expected: ModelKind,
+        statistics: &mut super::lexical::Statistics<'_>,
+    ) -> Result<Self> {
+        Self::open_with(data, 0, decoder, |decoded, content_bytes, kind| {
+            let (metadata, length) = Metadata::<Word<'_>>::decode(decoded, content_bytes)?;
+            if kind != expected {
+                return Err(invalid("record/scope model mismatch"));
+            }
+            statistics.push_counts(length, |word| {
+                metadata.counts.get(word).copied().unwrap_or(0)
+            })?;
+            Ok((metadata.chunk, length))
+        })
+    }
+
+    fn open_with(
+        data: &'a [u8],
+        offset: usize,
+        decoder: &mut codec::Decoder,
+        decode: impl FnOnce(&[u8], usize, ModelKind) -> Result<(Chunk, usize)>,
+    ) -> Result<Self> {
         let data = data
             .get(offset..)
             .ok_or_else(|| invalid("invalid record offset"))?;
@@ -176,25 +238,11 @@ impl<'a> Record<'a> {
             read_usize(data, 56)?,
             decoder,
         )?;
-        let mut metadata: Metadata = serde_json::from_slice(&decoded)?;
-        if read_usize(data, 48)? != metadata.chunk.content.len()
-            || metadata.chunk.start == 0
-            || metadata.chunk.end < metadata.chunk.start
-        {
-            return Err(invalid("invalid chunk range/size"));
-        }
-        let length = metadata.counts.values().try_fold(0usize, |sum, n| {
-            if *n == 0 {
-                return Err(invalid("zero lexical frequency"));
-            }
-            sum.checked_add(*n)
-                .ok_or_else(|| invalid("lexical length overflow"))
-        })?;
-        metadata.chunk.counts = metadata.counts;
-        metadata.chunk.scores = None;
+        let (mut chunk, length) = decode(&decoded, read_usize(data, 48)?, kind)?;
+        chunk.scores = None;
         Ok(Self {
             data,
-            chunk: metadata.chunk,
+            chunk,
             length,
             kind,
             semantic,
@@ -322,6 +370,25 @@ mod tests {
             counts: HashMap::from([("alpha".into(), 1)]),
             scores: None,
         }
+    }
+
+    #[test]
+    fn packed_map_retains_escaped_and_duplicate_key_semantics() -> Result<()> {
+        let json = br#"{"counts":{"alpha":0,"\u0061lpha":65535,"be\u0074a":7,"plain":1},
+            "chunk":{"path":"document.rs","start":1,"end":1,"content":"alpha\n"}}"#;
+        let (owned, owned_length) = Metadata::<String>::decode(json, 6)?;
+        let (packed, packed_length) = Metadata::<Word<'_>>::decode(json, 6)?;
+        assert_eq!(packed.counts.len(), 3);
+        assert_eq!((owned_length, packed_length), (65_543, 65_543));
+        for (key, tf) in [("alpha", 65535), ("beta", 7), ("plain", 1)] {
+            assert_eq!(owned.counts.get(key), Some(&tf));
+            assert_eq!(packed.counts.get(key), Some(&tf));
+        }
+        let plain = packed.counts.get_key_value("plain").expect("plain").0;
+        let escaped = packed.counts.get_key_value("beta").expect("escaped").0;
+        assert!(matches!(plain.0, Cow::Borrowed(_)));
+        assert!(matches!(escaped.0, Cow::Owned(_)));
+        Ok(())
     }
 
     #[test]

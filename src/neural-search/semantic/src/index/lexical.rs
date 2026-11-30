@@ -1,5 +1,4 @@
 //! Request-only query frequencies. Never retain decoded records or full counts.
-use super::record::Record;
 use crate::{Result, lexical};
 use std::collections::BTreeMap;
 
@@ -49,14 +48,14 @@ impl<'a> Statistics<'a> {
         }
     }
 
-    pub fn push(&mut self, record: &Record<'_>) -> Result<()> {
+    pub fn push_counts(&mut self, length: usize, tf: impl Fn(&str) -> usize) -> Result<()> {
         self.remaining_length = self
             .remaining_length
-            .checked_sub(record.length)
+            .checked_sub(length)
             .ok_or("inconsistent corpus length")?;
-        self.push_cell(record.length);
+        self.push_cell(length);
         for word in self.words {
-            self.push_cell(record.chunk.counts.get(word).copied().unwrap_or(0));
+            self.push_cell(tf(word));
         }
         Ok(())
     }
@@ -116,41 +115,30 @@ impl<'a> Statistics<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        chunk::Chunk,
-        index::{codec::Decoder, record::write_record},
-        models::{CODE_EMBEDDING_DIMENSION, DocumentVector},
-    };
-    use half::f16;
-    use std::{collections::HashMap, io::Cursor};
+    use std::collections::HashMap;
 
     #[test]
     fn wide_slots_preserve_counts_and_signed_zero() -> Result<()> {
         let words = ["alpha".to_owned(), "beta".to_owned()];
-        let vectors = [f16::ZERO; CODE_EMBEDDING_DIMENSION];
-        let mut output = Cursor::new(Vec::new());
         let wide = usize::from(WIDE);
         let rows = [
-            HashMap::from([("alpha".into(), wide - 1)]),
-            HashMap::from([("alpha".into(), wide), ("beta".into(), 1)]),
-            HashMap::from([("alpha".into(), wide + 1), ("beta".into(), wide + 2)]),
-            HashMap::from([("other".into(), wide + 1)]),
+            HashMap::from([("alpha", wide - 1)]),
+            HashMap::from([("alpha", wide), ("beta", 1)]),
+            HashMap::from([("alpha", wide + 1), ("beta", wide + 2)]),
+            HashMap::from([("other", wide + 1)]),
         ];
         let expected = 5 * wide + 4;
         let terms = words.iter().cloned().map(|word| (word, 0)).collect();
-        let mut decoder = Decoder::new()?;
         let scratch = Scratch::admit(rows.len(), expected, &terms).expect("fixture fits");
         let mut stats = Statistics::new(&scratch, &words, expected);
         for counts in rows {
-            let mut chunk = Chunk::new("document.rs".into(), 1, 1, "alpha\n".into());
-            chunk.counts = counts;
-            let (offset, _) = write_record(&mut output, &chunk, DocumentVector::Code(&vectors))?;
-            let record = Record::open(output.get_ref(), offset as usize, &mut decoder)?;
-            let too_short = record.length - 1;
+            let length = counts.values().sum::<usize>();
+            let frequency = |word: &str| counts.get(word).copied().unwrap_or(0);
+            let too_short = length - 1;
             let scratch = Scratch::admit(1, too_short, &terms).expect("fixture fits");
             let mut wrong_size = Statistics::new(&scratch, &words, too_short);
-            assert!(wrong_size.push(&record).is_err());
-            stats.push(&record)?;
+            assert!(wrong_size.push_counts(length, frequency).is_err());
+            stats.push_counts(length, frequency)?;
         }
         let mut scores = [0.0; 4];
         let avg = expected as f64 / 4.0;
