@@ -1,16 +1,14 @@
 {
   "format_version": 1,
-  "id": "semantic-cpu-linux-x64-20261105.1",
+  "id": "semantic-cpu-linux-x64-20261130.1",
   "minimum_glibc": "2.39",
   "engine": {
-    "id": "engine-linux-x64-de18f02c57832a648e7c617d7238f6998ad42aec36fa657cd089d8980e9a75fc",
-    "url": "https://github.com/Rycen7822/metis-pi/releases/download/semantic-cpu-linux-x64-20261105.1/engine-linux-x64.tar.gz",
-    "bytes": 14183923,
-    "sha256": "de18f02c57832a648e7c617d7238f6998ad42aec36fa657cd089d8980e9a75fc",
+    "id": "engine-linux-x64-ad99a9de557d97154cc7e292b2e5040343ffe84ca246812cce47f0879755de6a",
+    "url": "https://github.com/Rycen7822/metis-pi/releases/download/semantic-cpu-linux-x64-20261130.1/engine-linux-x64.tar.gz",
+    "bytes": 7713379,
+    "sha256": "ad99a9de557d97154cc7e292b2e5040343ffe84ca246812cce47f0879755de6a",
     "files": {
-      "bin/sgrep": 13676176,
-      "lib/libonnxruntime.so.1": 18146904,
-      "lib/libsgrep_cpu.so": 330512,
+      "bin/sgrep": 14686104,
       "parsers/tree-sitter-language-pack/v1.21.0/libs/libtree_sitter_c.so": 623280,
       "parsers/tree-sitter-language-pack/v1.21.0/libs/libtree_sitter_c_sharp.so": 6197080,
       "parsers/tree-sitter-language-pack/v1.21.0/libs/libtree_sitter_cpp.so": 5934016,
@@ -23,13 +21,12 @@
       "parsers/tree-sitter-language-pack/v1.21.0/libs/libtree_sitter_tsx.so": 1818232,
       "parsers/tree-sitter-language-pack/v1.21.0/libs/libtree_sitter_typescript.so": 1785432,
       "parsers/tree-sitter-language-pack/v1.21.0/manifest.json": 30054,
-      "notices/Apache-2.0.txt": 10847,
       "notices/Bekko-MIT.txt": 1351,
       "notices/Bekko-model-card.md": 22036,
-      "notices/LateOn-model-card.md": 135454,
-      "notices/ORT-LICENSE": 1073,
-      "notices/ORT-ThirdPartyNotices.txt": 338088,
-      "notices/Prepared-models-NOTICE.txt": 573,
+      "notices/Blink-MIT.txt": 1229,
+      "notices/Blink-model-card.md": 12489,
+      "notices/Prepared-models-NOTICE.txt": 402,
+      "notices/Semble-MIT.txt": 1074,
       "notices/sgrep-LICENSE": 1240
     }
   },
@@ -62,36 +59,36 @@
         "notices/Bekko-MIT.txt": 1351
       }
     },
-    "lateon-edge": {
-      "id": "model-lateon-edge-1c28ea9df1ec97f897f4666f4535023e5bae7d7d6d19ae9fab593456b9cf5017",
-      "url": "https://github.com/Rycen7822/metis-pi/releases/download/semantic-cpu-linux-x64-20261105.1/model-lateon-edge.tar.gz",
-      "bytes": 40096885,
-      "sha256": "1c28ea9df1ec97f897f4666f4535023e5bae7d7d6d19ae9fab593456b9cf5017",
+    "blink-code": {
+      "id": "model-blink-code-80ecbe28eb8cca36f4d05aa313aac4b98f154c0fa2a99f3f98bc9e901f00a4cf",
+      "url": "https://github.com/Rycen7822/metis-pi/releases/download/semantic-cpu-linux-x64-20261130.1/model-blink-code.tar.gz",
+      "bytes": 11568064,
+      "sha256": "80ecbe28eb8cca36f4d05aa313aac4b98f154c0fa2a99f3f98bc9e901f00a4cf",
       "catalog": {
-        "revision": "4bcdf5ed93f791259eb130b577a240f753d68dd8",
+        "revision": "fab6ed20c9564d7c2b285cabcb977b21544bcd2c",
         "files": {
-          "manifest.json": {
-            "bytes": 1741,
-            "sha256": "73a52a78ef558deacbca09673effeb50ce712408a41bb4b69d3ebf77ee423f76"
+          "config.json": {
+            "bytes": 86,
+            "sha256": "829feadfefd9a20c0b23995cbc0d946b49c9b52f055580576d9f305facc55280"
           },
           "tokenizer.json": {
-            "bytes": 3583847,
-            "sha256": "a388b94942e98e5c661c6c23f919842285738bfd123a0d148dea0c56287505d0"
+            "bytes": 1565224,
+            "sha256": "e045b2a8f3fefb32d2a3e3a0b50ef7c9bfa019387513d80cbb17bc4368d964d1"
           },
-          "embedding_preln_f16.pack": {
-            "bytes": 25789504,
-            "sha256": "a91f03608e49e815b4064ee6f00f32af12d07658354d726e1b71eb76ce3398f3"
+          "model.safetensors": {
+            "bytes": 16000088,
+            "sha256": "afaf3ca9c7b23fe7f15f2b815b3c506f2aa2440c0d0482a2d5c2e453c09aa625"
           },
-          "backbone.ort": {
-            "bytes": 16747000,
-            "sha256": "75b248b4ca2dd0c5286687399ca299734565e0cd8233a4ded72998416f232898"
+          "manifest.json": {
+            "bytes": 235,
+            "sha256": "ae4e522fcd1b7e9387fb5de1805e272f7a76ce86606849923e48f7abf81ae289"
           }
         }
       },
       "notices": {
-        "notices/Prepared-models-NOTICE.txt": 573,
-        "notices/LateOn-model-card.md": 135454,
-        "notices/Apache-2.0.txt": 10847
+        "notices/Prepared-models-NOTICE.txt": 402,
+        "notices/Blink-model-card.md": 12489,
+        "notices/Blink-MIT.txt": 1229
       }
     }
   }
