@@ -1,8 +1,10 @@
-//! Lexical scoring and deterministic lexical/semantic result fusion.
+mod guarded;
+
 use crate::{Chunk, Result, Scores, diagnostics};
 use regex::Regex;
 use std::{
     collections::{HashMap, HashSet},
+    path::Path,
     sync::LazyLock,
 };
 
@@ -14,10 +16,11 @@ const SEMANTIC_FUSION_WEIGHT: f64 = 0.75;
 // Retained text, paths and Chunk structs; not a process-wide RSS ceiling.
 const MAX_RETAINED_RESULT_BYTES: usize = 128 * 1024 * 1024;
 
-pub(crate) struct RankingOptions {
+pub(crate) struct RankingOptions<'a> {
     pub provided_only: bool,
     pub result_limit: usize,
     pub include_scores: bool,
+    pub guarded: Option<(&'a str, &'a Path)>,
 }
 
 static CAMEL_CASE_BOUNDARY: LazyLock<Regex> =
@@ -125,7 +128,7 @@ fn top_lane_candidates(scores: &[f64], mut order: Vec<usize>) -> Vec<usize> {
 }
 
 pub(crate) fn rank(
-    options: RankingOptions,
+    options: RankingOptions<'_>,
     corpus_len: usize,
     lexical: &[f64],
     similarities: &[f64],
@@ -176,9 +179,15 @@ pub(crate) fn rank(
             .then_with(|| score(b).total_cmp(&score(a)))
             .then_with(|| bm25_scores[b].total_cmp(&bm25_scores[a]))
     });
+    let candidates = if options.guarded.is_some() {
+        options.result_limit.max(guarded::POOL)
+    } else {
+        options.result_limit
+    };
     let mut results: Vec<Chunk> = Vec::new();
     let mut final_ids = Vec::new();
-    let mut output_bytes = 0usize;
+    let mut retained_bytes = 0usize;
+    let mut pool_exceeds_budget = false;
     for i in fused {
         let mut chunk = get_chunk(order[i])?;
         if options.include_scores {
@@ -197,24 +206,47 @@ pub(crate) fn rank(
         {
             continue;
         }
-        output_bytes = output_bytes
+        retained_bytes = retained_bytes
             .checked_add(
                 chunk.content.capacity() + chunk.path.capacity() + std::mem::size_of::<Chunk>(),
             )
             .ok_or("RAM_BUDGET: result size overflow")?;
-        if output_bytes > MAX_RETAINED_RESULT_BYTES {
+        if retained_bytes > MAX_RETAINED_RESULT_BYTES {
+            if results.len() >= options.result_limit {
+                pool_exceeds_budget = true;
+                break;
+            }
             return Err(
                 "RAM_BUDGET: result text exceeds 128MiB; no partial output returned".into(),
             );
         }
-        chunk.counts = HashMap::new(); // drop the table allocation as well as its keys
+        chunk.counts = HashMap::new();
         if trace.is_some() {
             final_ids.push(order[i]);
         }
         results.push(chunk);
-        if results.len() == options.result_limit {
+        if results.len() == candidates {
             break;
         }
+    }
+    if let Some((query, root)) = options.guarded.filter(|_| !pool_exceeds_budget) {
+        let preferences = guarded::order(&results, query, root)?;
+        let mut pool: Vec<_> = results.into_iter().map(Some).collect();
+        results = preferences
+            .iter()
+            .take(options.result_limit)
+            .map(|&i| pool[i].take().expect("Guarded A returns a permutation"))
+            .collect();
+        if trace.is_some() {
+            final_ids = preferences
+                .into_iter()
+                .take(options.result_limit)
+                .map(|i| final_ids[i])
+                .collect();
+        }
+    } else {
+        results.truncate(options.result_limit);
+        final_ids.truncate(options.result_limit);
     }
     if let Some(trace) = trace {
         trace.capture(

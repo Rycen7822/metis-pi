@@ -1587,7 +1587,6 @@ dependencies = [
  "half",
  "hf-hub",
  "libc",
- "libloading",
  "memchr",
  "memmap2",
  "metis-bekko",

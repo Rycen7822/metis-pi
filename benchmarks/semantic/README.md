@@ -152,7 +152,7 @@ uv run --no-project --python /usr/bin/python3.12 python -B benchmarks/semantic/b
 - `harness/`：本轮实际使用的 benchmark 源文件、固定 panel 与依赖说明副本，保留开发时的 dirty 版本。
 - `identity.json`：顺序、配置、系统、scope、bundle 路径/元数据、已有 catalog 与构建记录。
   源码 HEAD 属于 benchmark 仓库；bundle 的 SOURCE_COMMIT 及构建记录单独保留。
-  每个服务另保存真实 exe、映射库路径和状态，核对加载的是指定 Native/ORT。
+  每个服务另保存真实可执行文件、进程映射和状态，核对使用的是指定运行包与共享的 Blink 模型。
   编译器与 flags 由已有构建记录提供；省略构建记录时该项留空，正式采用前应补齐。
   工具复用既有模型身份，避免反复 hash 模型。
 - `runs/*/`：私有 profile、逐调用命令、stdout/stderr、阶段/发布诊断、质量 trace、服务退出记录。

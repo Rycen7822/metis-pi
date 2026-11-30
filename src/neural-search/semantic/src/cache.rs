@@ -15,21 +15,38 @@ use super::Result;
 mod temporary;
 use temporary::Temporary;
 
-const TEXT_REVISION: &str = "c18167b8f244c1bc6de21ce9b710bac8a29c4615";
-const CODE_REVISION: &str = "4bcdf5ed93f791259eb130b577a240f753d68dd8";
-const TEXT_FILES: &[&str] = &["manifest.json", "tokenizer.json", "bekko128.pack"];
-const CODE_FILES: &[&str] = &[
-    "manifest.json",
-    "tokenizer.json",
-    "embedding_preln_f16.pack",
-    "backbone.ort",
-];
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreparedModel {
+    Bekko,
+    Blink,
+}
+
+impl PreparedModel {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Bekko => "bekko128",
+            Self::Blink => "blink-code",
+        }
+    }
+
+    pub fn files(self) -> &'static [&'static str] {
+        match self {
+            Self::Bekko => &["manifest.json", "tokenizer.json", "bekko128.pack"],
+            Self::Blink => &[
+                "manifest.json",
+                "tokenizer.json",
+                "model.safetensors",
+                "config.json",
+            ],
+        }
+    }
+}
 
 pub struct Cache {
     models: PathBuf,
     runtime: PathBuf,
     catalog: OnceCell<Result<Catalog>>,
-    resolved: [OnceCell<Result<PathBuf>>; 2],
+    resolved: [OnceCell<Result<PreparedLocation>>; 2],
     _temporary: Option<Temporary>,
 }
 
@@ -55,6 +72,49 @@ struct ModelAssets {
 struct Asset {
     bytes: u64,
     sha256: String,
+}
+
+struct PreparedLocation {
+    directory: PathBuf,
+    manifest: serde_json::Value,
+}
+
+impl PreparedLocation {
+    fn open(directory: &Path, revision: &str) -> Result<Self> {
+        let manifest: serde_json::Value =
+            serde_json::from_reader(BufReader::new(File::open(directory.join("manifest.json"))?))?;
+        if manifest.get("revision").and_then(serde_json::Value::as_str) != Some(revision) {
+            return Err(
+                "ARTIFACT_MISMATCH: prepared model revision differs from the asset catalog".into(),
+            );
+        }
+        Ok(Self {
+            directory: directory.canonicalize()?,
+            manifest,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_revision_must_match_the_verified_model_manifest() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let revision = "a".repeat(40);
+        let manifest = serde_json::json!({ "revision": revision });
+        fs::write(
+            fixture.path().join("manifest.json"),
+            serde_json::to_vec(&manifest)?,
+        )?;
+        assert_eq!(
+            PreparedLocation::open(fixture.path(), &revision)?.manifest,
+            manifest
+        );
+        assert!(PreparedLocation::open(fixture.path(), &"b".repeat(40)).is_err());
+        Ok(())
+    }
 }
 
 // Only the read-only fallback is process-owned; normal installations use the
@@ -127,15 +187,13 @@ impl Catalog {
         if !valid_source || catalog.models.len() != 2 {
             return Err("ARTIFACT_MISMATCH: invalid prepared-asset catalog".into());
         }
-        for (name, revision, files) in [
-            ("bekko128", TEXT_REVISION, TEXT_FILES),
-            ("lateon-edge", CODE_REVISION, CODE_FILES),
-        ] {
+        for model in [PreparedModel::Bekko, PreparedModel::Blink] {
+            let files = model.files();
             let entry = catalog
                 .models
-                .get(name)
+                .get(model.name())
                 .ok_or("ARTIFACT_MISMATCH: missing model catalog entry")?;
-            if entry.revision != revision
+            if !hex(&entry.revision, 40)
                 || entry.directory.as_ref().is_some_and(|directory| {
                     catalog.format_version != 2 || !directory.is_absolute()
                 })
@@ -191,31 +249,34 @@ impl Cache {
         })
     }
 
-    pub fn native_library(&self) -> PathBuf {
-        self.runtime.join("lib/libsgrep_cpu.so")
-    }
-
-    pub fn model_directory(&self, model: &str) -> Result<PathBuf> {
-        let slot = match model {
-            "bekko128" => 0,
-            "lateon-edge" => 1,
-            _ => return Err("ARTIFACT_MISMATCH: unknown prepared model".into()),
-        };
-        // One query keeps one verified immutable asset snapshot, including when
-        // the index writer asks for its artifact identity after session creation.
-        self.resolved[slot]
-            .get_or_init(|| self.resolve(model))
+    fn catalog(&self) -> Result<&Catalog> {
+        self.catalog
+            .get_or_init(|| Catalog::open(&self.runtime.join("assets.json")))
             .as_ref()
-            .map(Clone::clone)
             .map_err(|e| e.to_string().into())
     }
 
-    fn resolve(&self, model: &str) -> Result<PathBuf> {
-        let catalog = self
-            .catalog
-            .get_or_init(|| Catalog::open(&self.runtime.join("assets.json")))
+    pub fn model_directory(&self, model: PreparedModel) -> Result<&Path> {
+        Ok(&self.prepared(model)?.directory)
+    }
+
+    pub fn model_manifest(&self, model: PreparedModel) -> Result<&serde_json::Value> {
+        Ok(&self.prepared(model)?.manifest)
+    }
+
+    fn prepared(&self, model: PreparedModel) -> Result<&PreparedLocation> {
+        let slot = match model {
+            PreparedModel::Bekko => 0,
+            PreparedModel::Blink => 1,
+        };
+        self.resolved[slot]
+            .get_or_init(|| self.resolve(model.name()))
             .as_ref()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string().into())
+    }
+
+    fn resolve(&self, model: &str) -> Result<PreparedLocation> {
+        let catalog = self.catalog()?;
         if catalog.format_version == 2 && self._temporary.is_some() {
             return Err("--fresh-assets is unavailable for a local bundle; reinstall its prepared runtime instead".into());
         }
@@ -232,7 +293,7 @@ impl Cache {
         let model_root = directory.parent().ok_or("invalid model directory")?;
         Temporary::reap(model_root, &format!("sgrep-assets-{model}"))?;
         if verified(&directory, assets)? {
-            return Ok(directory.canonicalize()?);
+            return PreparedLocation::open(&directory, &assets.revision);
         }
         let (repository, revision) = match (&catalog.repository, &catalog.revision) {
             (Some(repository), Some(revision)) => (repository, revision),
@@ -256,7 +317,7 @@ impl Cache {
             .open(self.models.join(format!(".{model}.assets.lock")))?;
         lock.lock()?;
         if verified(&directory, assets)? {
-            return Ok(directory.canonicalize()?);
+            return PreparedLocation::open(&directory, &assets.revision);
         }
         fs::create_dir_all(&directory)?;
         // A private Hub cache guarantees real fresh acquisition, avoids trusting
@@ -295,7 +356,7 @@ impl Cache {
             );
         }
         File::open(&directory)?.sync_all()?;
-        Ok(directory.canonicalize()?)
+        PreparedLocation::open(&directory, &assets.revision)
     }
 }
 

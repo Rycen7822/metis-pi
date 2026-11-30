@@ -83,11 +83,26 @@ struct Args {
 }
 
 impl Args {
-    fn ranking_options(&self) -> ranking::RankingOptions {
+    fn ranking_options<'a>(
+        &'a self,
+        scorer: &semantic::Scorer,
+        scope: &'a Path,
+    ) -> ranking::RankingOptions<'a> {
+        let guarded =
+            (scorer.kind() == semantic::ModelKind::Code && !self.stdin && self.rg_json.is_none())
+                .then(|| {
+                    let root = if scope.is_dir() {
+                        scope
+                    } else {
+                        scope.parent().unwrap_or(scope)
+                    };
+                    (self.query.as_str(), root)
+                });
         ranking::RankingOptions {
             provided_only: self.stdin,
             result_limit: self.count as usize,
             include_scores: self.explain,
+            guarded,
         }
     }
 }
@@ -126,7 +141,10 @@ fn score_pending(
     let chunks = std::mem::take(pending);
     let scores = match writer {
         Some(writer) => writer.score_chunks(scorer, chunks)?,
-        None => scorer.score_documents(chunks.into_iter().map(std::sync::Arc::new).collect())?,
+        None => {
+            let chunks: Vec<_> = chunks.into_iter().map(std::sync::Arc::new).collect();
+            scorer.score_documents_to(&chunks, None)?
+        }
     };
     similarities.extend(scores);
     Ok(())
@@ -211,7 +229,8 @@ fn search_once(args: &Args) -> Result<Vec<Chunk>> {
         let target = config.target(&path, args.model);
         match scope_index::ScopeIndex::open(config, &target, &path, &cache, args.model, &terms) {
             Ok(index) => {
-                let search_result = index.search(args, &cache, &mut cached_scorer, trace.as_mut());
+                let search_result =
+                    index.search(args, &path, &cache, &mut cached_scorer, trace.as_mut());
                 let complete = search_result.is_ok();
                 let mut previous_scores = Vec::new();
                 let verify_started = std::time::Instant::now();
@@ -223,11 +242,6 @@ fn search_once(args: &Args) -> Result<Vec<Chunk>> {
                             Err(error)
                         }
                     },
-                    // An obsolete auto/code snapshot must not reject a current
-                    // text scope by its different query-token budget.
-                    Err(error) if error.is::<semantic::QueryTooLong>() => {
-                        index.verify_source(&path, &filter).and(Err(error))
-                    }
                     Err(error) => Err(error),
                 };
                 let source_verify_us = verify_started.elapsed().as_micros();
@@ -353,7 +367,7 @@ fn search_once(args: &Args) -> Result<Vec<Chunk>> {
     let source_batch_size = match scorer.kind() {
         semantic::ModelKind::Text if batch_text => semantic::MAX_TEXT_BATCH_DOCUMENTS,
         semantic::ModelKind::Text => 1,
-        semantic::ModelKind::Code => semantic::MAX_BATCH_WINDOWS,
+        semantic::ModelKind::Code => semantic::MAX_TEXT_BATCH_DOCUMENTS,
     };
     let mut pending = Vec::with_capacity(source_batch_size);
     const MAX_TEXT_SOURCE_BYTES: usize = 64 * 1024;
@@ -441,7 +455,7 @@ fn search_once(args: &Args) -> Result<Vec<Chunk>> {
     let supplied = std::mem::take(&mut corpus.supplied);
     let mut reader = corpus::ChunkReader::default();
     let result = ranking::rank(
-        args.ranking_options(),
+        args.ranking_options(&scorer, &path),
         corpus.corpus_len,
         &lexical,
         &similarities,
@@ -499,7 +513,7 @@ fn check_runtime() -> Result<ExitCode> {
             "Prepared CPU model installation.".into(),
         ));
         let score = scorer
-            .score_documents(vec![document])?
+            .score_documents_to(&[document], None)?
             .pop()
             .ok_or("missing runtime check score")?;
         if !score.is_finite() {
@@ -508,7 +522,10 @@ fn check_runtime() -> Result<ExitCode> {
     }
     println!(
         "{}",
-        serde_json::json!({"runtime_check": 1, "models": ["bekko128", "lateon-edge"]})
+        serde_json::json!({
+            "runtime_check": 1,
+            "models": [cache::PreparedModel::Bekko.name(), cache::PreparedModel::Blink.name()]
+        })
     );
     Ok(ExitCode::SUCCESS)
 }

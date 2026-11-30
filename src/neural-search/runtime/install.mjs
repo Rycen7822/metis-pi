@@ -90,8 +90,9 @@ function copyPayload(source, target, asset) {
 
 function validateDistribution() {
   const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]+$/;
+  const names = Object.keys(distribution.models).sort().join(",");
   if (distribution.format_version !== 1 || !identifier.test(distribution.id)
-    || Object.keys(distribution.models).sort().join(",") !== "bekko128,lateon-edge") throw new Error("Invalid semantic distribution.");
+    || names !== "bekko128,blink-code") throw new Error("Invalid semantic distribution.");
   for (const asset of [distribution.engine, ...Object.values(distribution.models)]) {
     const url = new URL(asset.url);
     const transport = url.protocol === "https:" || (url.protocol === "http:" && ["127.0.0.1", "localhost"].includes(url.hostname));
@@ -226,8 +227,10 @@ async function checkRuntime(directory, signal) {
     });
   });
   const report = JSON.parse(stdout);
-  if (report.runtime_check !== 1 || JSON.stringify(report.models) !== JSON.stringify(["bekko128", "lateon-edge"])) {
-    throw new Error("Semantic setup did not execute both prepared models.");
+  const expected = Object.keys(distribution.models).sort();
+  if (report.runtime_check !== 1 || !Array.isArray(report.models)
+    || JSON.stringify([...report.models].sort()) !== JSON.stringify(expected)) {
+    throw new Error("Semantic setup did not execute the models pinned by the distribution.");
   }
 }
 

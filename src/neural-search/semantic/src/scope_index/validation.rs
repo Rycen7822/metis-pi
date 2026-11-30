@@ -1,5 +1,5 @@
 //! Layout validation and bounded metadata/DF fallback for legacy or wide scopes.
-use super::{RECORD_LOCATION_BYTES, SCOPE_HEADER_BYTES, ScopeIndex, pages, parallel, read_usize};
+use super::{RECORD_LOCATION_BYTES, SCOPE_HEADER_BYTES, ScopeIndex, pages, read_usize};
 use crate::{Result, record::codec::Decoder};
 use std::{
     collections::BTreeMap,
@@ -14,7 +14,50 @@ struct Summary {
     length: usize,
     df: Vec<usize>,
 }
+const MAPPED_BATCH: usize = 8 << 20;
+const METADATA_BATCH: usize = 1 << 20;
+const BYTES_PER_WORKER: usize = 64 << 10;
+
+fn workers(records: usize, bytes: usize, limit: usize) -> usize {
+    records.min(bytes / BYTES_PER_WORKER).min(limit).max(1)
+}
 impl ScopeIndex {
+    fn batch_end(&self, start: usize) -> Result<(usize, usize, usize)> {
+        let mut end = start;
+        let mut stored = 0usize;
+        let mut metadata = 0usize;
+        while end < self.count {
+            let table = self.record_table + end * RECORD_LOCATION_BYTES;
+            let at = read_usize(&self.map, table)?;
+            let bytes = read_usize(&self.map, table + 8)?;
+            if at < SCOPE_HEADER_BYTES
+                || bytes < crate::record::HEADER_BYTES
+                || at.checked_add(bytes).is_none_or(|n| n > self.record_table)
+            {
+                return Err("invalid record boundary table".into());
+            }
+            let raw = read_usize(&self.map, at + 56)?;
+            let raw = if raw == 0 {
+                read_usize(&self.map, at + 16)?
+            } else {
+                raw
+            };
+            let next_stored = stored
+                .checked_add(bytes)
+                .ok_or("record batch size overflow")?;
+            let next_metadata = metadata
+                .checked_add(raw)
+                .ok_or("metadata batch size overflow")?;
+            if end > start && (next_stored > MAPPED_BATCH || next_metadata > METADATA_BATCH) {
+                break;
+            }
+            stored = next_stored;
+            metadata = next_metadata;
+            end += 1;
+        }
+        Ok((end, stored, metadata))
+    }
+
     pub(super) fn validate_layout(&self) -> Result<()> {
         let mut boundary = SCOPE_HEADER_BYTES;
         for id in 0..self.count {
@@ -101,7 +144,7 @@ impl ScopeIndex {
             } else {
                 read_usize(&self.map, self.record_table + end * RECORD_LOCATION_BYTES)?
             };
-            let count = parallel::workers(
+            let count = workers(
                 end - start,
                 raw_metadata,
                 crate::semantic::computing_threads(),

@@ -579,7 +579,7 @@ fn serve(mut startup: Option<UnixStream>) -> Result<()> {
     let server = Arc::new(Server {
         wake: wake_write,
         identity: Identity::current()?,
-        models: Arc::new(Models::new()?),
+        models: Arc::new(Models::default()),
         changed: Condvar::new(),
         state: Mutex::new(State {
             queue: VecDeque::new(),

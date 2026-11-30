@@ -1,0 +1,7 @@
+Metis semantic prepared model representations
+
+Bekko uses a centered 128-dimensional int8 static table. Blink uses MinishLab's
+unmodified INT8 embedding table, tokenizer and configuration, with a Metis
+manifest describing the scoring and cache representation.
+The upstream model cards are reproduced unchanged; both declare MIT.
+The code reranker's query and path priors are adapted from Semble (MIT).

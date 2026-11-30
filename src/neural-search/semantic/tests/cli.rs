@@ -58,17 +58,17 @@ fn runtime_check_distinguishes_local_reinstall_from_remote_offline_acquisition()
         for (name, revision, files) in [
             (
                 "bekko128",
-                "c18167b8f244c1bc6de21ce9b710bac8a29c4615",
+                "1".repeat(40),
                 vec!["manifest.json", "tokenizer.json", "bekko128.pack"],
             ),
             (
-                "lateon-edge",
-                "4bcdf5ed93f791259eb130b577a240f753d68dd8",
+                "blink-code",
+                "2".repeat(40),
                 vec![
                     "manifest.json",
                     "tokenizer.json",
-                    "embedding_preln_f16.pack",
-                    "backbone.ort",
+                    "config.json",
+                    "model.safetensors",
                 ],
             ),
         ] {

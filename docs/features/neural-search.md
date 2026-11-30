@@ -34,11 +34,13 @@ text(await tools.neural_search({
 }));
 ```
 
-`path` 接受单个已有文件或目录，可相对当前目录、使用绝对路径或以 `~/` 开头；glob 与 `exclude` 由 `find`、`grep` 提供。检索对该范围内的全部片段评分，再结合语义和关键词排序。`model: "auto"` 对纯自然语言范围用 Bekko128，其他范围用 LateOn；也可指定 `"text"` 或 `"code"`。
+`path` 接受单个已有文件或目录，可相对当前目录、使用绝对路径或以 `~/` 开头；glob 与 `exclude` 由 `find`、`grep` 提供。检索对范围内的全部片段评分。`model: "auto"` 对纯自然语言范围用 Bekko128，对代码或混合范围用 Blink-Code-16M INT8。也可指定 `"text"` 或 `"code"`。
+
+代码检索用 Guarded A 从原生排序前 50 个候选重排前十，优先保留不同文件及同文件中不同的源码证据；只有明确查找测试时才取消测试路径降权。
 
 `limit` 默认 5，结果一次返回，最多 100 条。结果含相对 `root` 的路径、行范围、评分与原文。文本输出超过 50,000 字节时标记 `outputTruncated`；JSON 超过 16 MiB 时请求失败。`timeoutSeconds` 含排队和初始化，默认 1,800，范围 1–3,600；取消作用于本次请求，共享服务继续运行。
 
-Linux x64、glibc ≥ 2.39 时，安装或更新 Metis 可自动准备预编译运行包；安装钩子被跳过时，首次查询会尝试准备。`SGREP_RUNTIME_DIR` 可指定可信的独立运行包。模型资产可跨项目复用，源文件仅在本机参与检索。
+Linux x64、glibc ≥ 2.39 时，安装或更新 Metis 可自动准备预编译运行包；安装钩子被跳过时，首次查询会尝试准备。`SGREP_RUNTIME_DIR` 可指定可信的独立运行包。模型资产可跨项目复用，源文件仅在本机参与检索。切换代码模型后的第一次检索重建不兼容的旧索引；Bekko128 的文档资产和兼容索引仍可复用。旧共享进程如正在运行，应先按[服务文档](../../src/neural-search/semantic/README.md#cli-and-shared-service)正常排空。
 
 `[neuralSearch.semantic].cacheBudgetMiB` 可取 256、512 或 1024（默认 512 MiB），仅限制同一用户下共享的磁盘缓存；内存占用由服务运行时管理。索引超出磁盘预算时仍可以流式计算。`idleTimeoutSeconds` 默认 300，范围 1–86,400；两项均在下一次语义请求读取。服务管理见 [引擎文档](../../src/neural-search/semantic/README.md#cli-and-shared-service)。
 

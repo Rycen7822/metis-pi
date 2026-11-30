@@ -1,4 +1,3 @@
-// Maintainer packaging only; end users install/update through Pi.
 import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -15,15 +14,20 @@ if (!values.runtime || !/^[a-zA-Z0-9][a-zA-Z0-9._-]+$/.test(values.release ?? ""
 const root = fileURLToPath(new URL("../", import.meta.url));
 const runtime = path.resolve(values.runtime);
 const output = path.resolve(values.output ?? path.join(root, "external/semantic-release", values.release));
-const destination = path.join(root, "src/neural-search/runtime/distribution.json");
-const previous = fs.existsSync(destination) ? JSON.parse(fs.readFileSync(destination, "utf8")) : undefined;
+const activeManifest = path.join(root, "src/neural-search/runtime/distribution.json");
+const stagedManifest = path.join(output, "distribution.json");
+if (stagedManifest === activeManifest) throw new Error("The output must not overwrite the active semantic distribution.");
+const previous = JSON.parse(fs.readFileSync(activeManifest, "utf8"));
 const catalog = JSON.parse(fs.readFileSync(path.join(runtime, "assets.json"), "utf8"));
 const env = { ...process.env, SGREP_RUNTIME_DIR: runtime, HF_HUB_OFFLINE: "1" };
 delete env.LD_LIBRARY_PATH;
 delete env.LD_PRELOAD;
-const check = JSON.parse(execFileSync(path.join(runtime, "bin/sgrep"), ["--check-runtime"], { env, encoding: "utf8", timeout: 120_000 }));
-if (check.runtime_check !== 1 || !check.models.includes("bekko128") || !check.models.includes("lateon-edge")) {
-  throw new Error("Prepared runtime did not execute both models.");
+const modelNames = ["bekko128", "blink-code"];
+const check = JSON.parse(execFileSync(path.join(runtime, "bin/sgrep"), ["--check-runtime"], {
+  env, encoding: "utf8", timeout: 120_000,
+}));
+if (check.runtime_check !== 1 || !Array.isArray(check.models) || !isDeepStrictEqual([...check.models].sort(), modelNames)) {
+  throw new Error("Prepared runtime did not execute both Bekko128 and Blink INT8.");
 }
 fs.mkdirSync(output, { recursive: true });
 const download = `https://github.com/Rycen7822/metis-pi/releases/download/${values.release}`;
@@ -53,15 +57,15 @@ async function archive(name, directory, files, notices = []) {
   return { id: `${name}-${sha256}`, url: `${download}/${filename}`, bytes: fs.statSync(target).size, sha256 };
 }
 
-const engineFiles = inventory(runtime, ["bin", "lib", "parsers", "notices"]);
+const engineFiles = inventory(runtime, ["bin", "parsers", "notices"]);
 const engine = { ...await archive("engine-linux-x64", runtime, engineFiles), files: engineFiles };
 const models = {};
-for (const name of ["bekko128", "lateon-edge"]) {
+for (const name of modelNames) {
   const { revision, files } = catalog.models[name];
   const approved = { revision, files };
   const old = previous?.models?.[name];
   if (old?.notices && isDeepStrictEqual(old.catalog, approved)) {
-    models[name] = old; // Immutable model release URL stays unchanged when only the engine changes.
+    models[name] = old;
     continue;
   }
   const directory = catalog.models[name].directory ?? path.join(runtime, "models", name);
@@ -71,13 +75,11 @@ for (const name of ["bekko128", "lateon-edge"]) {
   }
   const notices = ["notices/Prepared-models-NOTICE.txt", ...(name === "bekko128"
     ? ["notices/Bekko-model-card.md", "notices/Bekko-MIT.txt"]
-    : ["notices/LateOn-model-card.md", "notices/Apache-2.0.txt"])];
+    : ["notices/Blink-model-card.md", "notices/Blink-MIT.txt"])];
   models[name] = { ...await archive(`model-${name}`, directory, sizes, notices), catalog: approved,
     notices: inventory(runtime, notices) };
 }
-// readelf: the current CLI requires GLIBC_2.39; native/ORT require 2.38. Lower only after rebuilding/requalification.
+// The Linux CLI links to GLIBC_2.39; lowering this requires a rebuilt and qualified binary.
 const distribution = { format_version: 1, id: values.release, minimum_glibc: "2.39", engine, models };
-fs.mkdirSync(path.dirname(destination), { recursive: true });
-fs.writeFileSync(destination, JSON.stringify(distribution, null, 2) + "\n");
-fs.writeFileSync(path.join(output, "distribution.json"), JSON.stringify(distribution, null, 2) + "\n");
-console.log(`Release assets: ${output}\nDistribution: ${destination}`);
+fs.writeFileSync(stagedManifest, JSON.stringify(distribution, null, 2) + "\n");
+console.log(`Release assets: ${output}\nStaged distribution: ${stagedManifest}`);

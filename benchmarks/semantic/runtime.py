@@ -46,9 +46,11 @@ def artifact(path):
 
 def bundle_identity(root, build_record=None):
     result = {"root": str(root), "artifacts": {}}
-    for name in ("bin/sgrep", "lib/libsgrep_cpu.so", "lib/libonnxruntime.so.1", "assets.json"):
+    for name in ("bin/sgrep", "assets.json"):
         result["artifacts"][name] = artifact(root / name)
-    result["catalog"] = read_json(root / "assets.json")  # Reuse the runtime's existing asset identities.
+    result["catalog"] = read_json(root / "assets.json")
+    if result["catalog"]["models"].keys() != {"bekko128", "blink-code"}:
+        raise ValueError("Expected a Bekko/Blink semantic bundle")
     for name in ("SOURCE_COMMIT", "QUALIFICATION.md"):
         if (root / name).is_file():
             result[name] = (root / name).read_text()
@@ -109,13 +111,12 @@ class Service:
         maps = (proc / "maps").read_text()
         (self.directory / "service.maps").write_text(maps)
         (self.directory / "service.status").write_text((proc / "status").read_text())
-        modules = {line.split()[-1] for line in maps.splitlines() if "/" in line}
-        for name in ("libsgrep_cpu.so", "libonnxruntime.so.1"):
-            if str(self.bundle / "lib" / name) not in modules:
-                raise RuntimeError(f"unexpected loaded {name}; see service.maps")
+        executable = Path(os.readlink(proc / "exe"))
+        if executable != self.binary or state["models"]["blink_loads"] != 1:
+            raise RuntimeError("private service did not use the selected executable and resident Blink model")
         if state.get("computing_threads_per_request") != 4 or state.get("active_limit") not in (None, 3):
             raise RuntimeError("unexpected service compute budget")
-        write_json(self.directory / "loaded.json", dict(state=state, executable=os.readlink(proc / "exe")))
+        write_json(self.directory / "loaded.json", dict(state=state, executable=str(executable)))
 
     def invoke(self, query, scope, label, *, trace=False):
         directory = self.directory / label

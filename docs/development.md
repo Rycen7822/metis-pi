@@ -11,13 +11,18 @@ npm run prepare:subagents
 `prepare:pi-sdk` 将仓库的 SDK 归档装入本项目的依赖，安装范围限于本项目。
 运行问卷测试、`npm test` 或 `npm run verify` 需把 Bun 1.4.0 加入 `PATH`；仍使用 Node/npm 安装依赖。Python 测试的依赖见 [requirements.txt](https://github.com/Rycen7822/metis-pi/blob/main/test/subagents/requirements.txt)；子代理运行时只使用标准库。
 
+## 子代理分工
+
+Flash 模型不得直接或间接修改本仓库的 Git 跟踪代码。对正式工作树只授予只读权限；有写入需求的 Flash 实验限在独立的
+`.work/` 子目录，不能暂存或提交文件。正式实现、审查后的补丁应用由主代理或获授权的非 Flash 模型负责。
+
 ## 选择检查
 
 | 改动 | 检查 |
 | --- | --- |
 | TypeScript 源码、测试或类型配置 | 见[类型检查与类型感知 lint](#类型检查与类型感知-lint) |
 | 测试同步规则 | `npm run lint:tests` |
-| Recall Query 源码注释 | `npm run lint:comments` |
+| 源码注释（扩展入口、Recall Query、Semantic 新模块） | `npm run lint:comments` |
 | 规则与渲染 | `npm run test:fast`、`npm run test:chrome` |
 | 宿主、包内容与协议 | `npm run test:host`、`npm run test:protocol` |
 | 存储与资源释放 | `npm run test:io`、`npm run test:resource` |
@@ -75,7 +80,8 @@ PTY 检查使用真实 Pi CLI、tmux、离线提供商和测试剪贴板，E1 �
 
 ### 源码注释基线
 
-`lint:comments` 检查 `extensions/` 下的 TypeScript 入口，以及 Recall Query 的 `context.ts`、`input-budget.ts`、`session-recall.ts` 和 `window.ts`。新增或改写的注释限于许可、必要的工具指令、对外契约和可核实的外部约束，并按 lint 提示更新 [保留清单](../config/lint/approved-comments.json)。删除注释时同时删除对应的批准记录；同一条注释的每次出现都要有对应记录。实现取舍见 [架构决策](decisions.md)。
+`lint:comments` 检查 `extensions/` 下的 TypeScript 入口，以及 Recall Query 的 `context.ts`、`input-budget.ts`、`session-recall.ts` 和 `window.ts`。新增或改写的注释限于许可、必要的工具指令、对外契约和可核实的外部约束，并按 lint 提示更新 [保留清单](../config/lint/approved-comments.json)。删除注释时同时删除对应的批准记录；同一条注释的每次出现都要有对应记录。Semantic 的新模块和打包入口使用
+[局部保留清单](../scripts/lint-semantic-comments.mjs)。实现取舍见 [架构决策](decisions.md)。
 
 ## 重建 Pi SDK
 

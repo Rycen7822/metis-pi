@@ -3,7 +3,7 @@
 更新：2026-11-09 16:27（UTC+08:00）。已采用共享缓存短事务，减少跨仓库检索等待；AST 直接分桶、Bekko 文档并行与 JSON 映射保持。发布资产和安装激活另行处理。
 Native 基线资产位于仓库根目录的 `external/semantic-engine-candidates/ae3f9ee/`。
 
-本文是纳入 Git 的优化历史唯一维护入口，运行契约以 [README](README.md) 和源码为准，可独立阅读。提交层面核对过 63 个相关路径提交和 9 个无文件变更的验证 checkpoint。
+本文保留历史性能证据；下文涉及 LateOn、Native/ORT 和多窗口表示的段落描述已移除的实现。运行契约以 [README](README.md) 和源码为准。提交层面核对过 63 个相关路径提交和 9 个无文件变更的验证 checkpoint。
 
 ## 维护纪律
 

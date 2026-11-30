@@ -156,8 +156,6 @@ pub(crate) fn discover_files<'a>(
         path.parent().unwrap()
     };
     let mut command = Command::new("rg");
-    // File discovery must not create a second CPU pool. The caller also reads
-    // stdout, and an existing native pool is asleep during final verification.
     command.args(["--no-config", "--threads", "1", "--files", "-0"]);
     let target = if path.is_dir() {
         Path::new(".")

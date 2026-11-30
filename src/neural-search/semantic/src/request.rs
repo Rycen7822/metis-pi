@@ -3,7 +3,7 @@ use crate::Result;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
-    ffi::{OsString, c_void},
+    ffi::OsString,
     fmt::{self, Write as _},
     io::Read,
     process::{Command, Output, Stdio},
@@ -38,20 +38,9 @@ impl fmt::Display for Cancelled {
 }
 impl std::error::Error for Cancelled {}
 
-type CancelFn = unsafe extern "C" fn(*mut c_void, u64) -> i32;
-struct NativeCancel {
-    handle: *mut c_void,
-    cancel: CancelFn,
-    id: u64,
-}
-// SAFETY: this capability can ONLY call the C ABI's synchronized cancel entry.
-// It cannot encode/inspect/destroy a runtime. Registration is removed under the
-// same mutex before encode returns and before the model owner can destroy it.
-unsafe impl Send for NativeCancel {}
 pub(crate) struct Control {
     cancelled: AtomicBool,
     deadline: Instant,
-    native: Mutex<Option<NativeCancel>>,
     log: Mutex<String>,
     metrics: Mutex<serde_json::Value>,
 }
@@ -60,27 +49,12 @@ impl Control {
         Self {
             cancelled: AtomicBool::new(false),
             deadline: Instant::now() + timeout,
-            native: Mutex::new(None),
             log: Mutex::new(String::new()),
-            metrics: Mutex::new(
-                serde_json::json!({"query_forward_count":0,"document_forward_count":0}),
-            ),
+            metrics: Mutex::new(serde_json::json!({})),
         }
     }
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        if let Ok(native) = self.native.lock() {
-            if let Some(n) = &*native {
-                // See NativeCancel's lifetime contract. Repeated cancellation also closes
-                // the race where the first signal preceded native active_request setup.
-                let status = unsafe { (n.cancel)(n.handle, n.id) };
-                if status != 0 {
-                    self.note(format_args!(
-                        "sgrep: native cancellation returned status {status}"
-                    ));
-                }
-            }
-        }
     }
     pub fn check(&self) -> Result<()> {
         if Instant::now() >= self.deadline {
@@ -164,53 +138,6 @@ pub(crate) fn diagnostic(args: fmt::Arguments<'_>) {
         eprintln!("{args}");
     }
 }
-pub(crate) struct Registration {
-    control: Arc<Control>,
-    models: Arc<crate::semantic::shared::Models>,
-}
-impl Drop for Registration {
-    fn drop(&mut self) {
-        *self
-            .control
-            .native
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-        self.models.encoding_finished();
-    }
-}
-// Only native::Runtime::encode may register, while it exclusively owns the
-// runtime for the entire returned guard's lifetime.
-pub(crate) unsafe fn register_native(
-    handle: *mut c_void,
-    cancel: CancelFn,
-    id: u64,
-) -> Option<Registration> {
-    let c = current()?;
-    *c.control.native.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some(NativeCancel { handle, cancel, id });
-    c.models.encoding_started();
-    Some(Registration {
-        control: c.control.clone(),
-        models: c.models.clone(),
-    })
-}
-pub(crate) fn encoded(query: bool, windows: usize) {
-    if let Some(c) = current() {
-        let mut m = c.control.metrics.lock().unwrap_or_else(|e| e.into_inner());
-        let key = if query {
-            "query_forward_count"
-        } else {
-            "document_forward_count"
-        };
-        let n = m[key].as_u64().unwrap_or(0);
-        m[key] = (n + windows as u64).into();
-        if !query {
-            let batches = m["document_batch_count"].as_u64().unwrap_or(0);
-            m["document_batch_count"] = (batches + 1).into();
-        }
-    }
-}
-
 /// Admission may wait for this user's writer; eviction probes must NOT use it.
 pub(crate) fn lock_exclusive(file: &std::fs::File) -> Result<()> {
     loop {

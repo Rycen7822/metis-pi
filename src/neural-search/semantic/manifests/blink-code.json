@@ -1,0 +1,24 @@
+{
+  "manifest": {
+    "model": "minishlab/blink-code-16M-int8",
+    "revision": "fab6ed20c9564d7c2b285cabcb977b21544bcd2c",
+    "dimensions": 256,
+    "document_input": "path-newline-content",
+    "score": "cosine-fp16-docs",
+    "storage": "fp16-dense-256-v1"
+  },
+  "files": {
+    "config.json": {
+      "bytes": 86,
+      "sha256": "829feadfefd9a20c0b23995cbc0d946b49c9b52f055580576d9f305facc55280"
+    },
+    "tokenizer.json": {
+      "bytes": 1565224,
+      "sha256": "e045b2a8f3fefb32d2a3e3a0b50ef7c9bfa019387513d80cbb17bc4368d964d1"
+    },
+    "model.safetensors": {
+      "bytes": 16000088,
+      "sha256": "afaf3ca9c7b23fe7f15f2b815b3c506f2aa2440c0d0482a2d5c2e453c09aa625"
+    }
+  }
+}

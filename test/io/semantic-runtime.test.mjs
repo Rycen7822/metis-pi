@@ -98,10 +98,10 @@ test("automatic setup reuses models across engine updates and preserves the old 
       sha256: createHash("sha256").update(body).digest("hex"), files: sizes };
   }
   // Only the verifier process boundary is substituted here; actual model ABI/inference is accepted separately in .work.
-  const verifier = '#!/bin/sh\nprintf \'{"runtime_check":1,"models":["bekko128","lateon-edge"]}\\n\'\n';
+  const verifier = '#!/bin/sh\nprintf \'{"runtime_check":1,"models":["bekko128","blink-code"]}\\n\'\n';
   const engine = await asset("engine-one", { "bin/sgrep": verifier, "lib/native": "native data" });
   const models = {};
-  for (const name of ["bekko128", "lateon-edge"]) {
+  for (const name of ["bekko128", "blink-code"]) {
     const body = `immutable ${name} weights`;
     const value = await asset(`model-${name}`, { "weights.bin": body });
     delete value.files;
@@ -134,6 +134,13 @@ test("automatic setup reuses models across engine updates and preserves the old 
   assert.deepEqual(modelPaths(), paths);
   assert.equal(counts["/engine-two.tar.gz"], 2);
   for (const name of Object.keys(models)) assert.equal(counts[`/model-${name}.tar.gz`], 1);
+  const incompatible = await asset("engine-incompatible", {
+    "bin/sgrep": verifier.replace("blink-code", "retired-code"),
+  });
+  const matched = selected();
+  distribution = { ...distribution, id: "runtime-incompatible", engine: incompatible };
+  await assert.rejects(setup(), /did not execute the models pinned/);
+  assert.equal(selected(), matched);
   const previous = selected();
   const failed = await asset("engine-broken", { "bin/sgrep": "#!/bin/sh\necho controlled-native-failure >&2\nexit 2\n" });
   distribution = { ...distribution, id: "runtime-broken", engine: failed };

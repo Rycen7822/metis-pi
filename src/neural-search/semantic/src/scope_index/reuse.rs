@@ -16,7 +16,6 @@ const CHANGED_FILE_SCRATCH_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) struct ReusedRecord {
     pub(super) record_id: usize,
     pub(super) score: f64,
-    pub(super) scored_rows: usize,
     pub(super) word_count: usize,
     pub(super) start: usize,
     pub(super) end: usize,
@@ -128,7 +127,6 @@ impl RebuildSource {
             let reused = ReusedRecord {
                 record_id: self.next_id,
                 score: self.scores[self.next_id],
-                scored_rows: record.scored_rows()?,
                 word_count: record.length,
                 start: record.chunk.start,
                 end: record.chunk.end,

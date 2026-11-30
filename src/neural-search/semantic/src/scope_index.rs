@@ -3,7 +3,7 @@
 use crate::{
     Args, Chunk, ModelChoice, Result,
     cache::Cache,
-    record::{Record, RecordWriter},
+    record::{Record, write_record},
     semantic::{ModelKind, Scorer},
     source_snapshot::SourceSnapshot,
     storage::{BudgetFile, IndexCache, IndexLease, MAX_BYTES},
@@ -11,14 +11,12 @@ use crate::{
 use memmap2::Mmap;
 mod lexical;
 mod pages;
-mod parallel;
 pub(crate) mod reuse;
 mod validation;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::File,
-    io::{self, BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::unix::ffi::OsStrExt,
     path::Path,
 };
@@ -36,12 +34,10 @@ const LEGACY_CONTRACT: &str = "cpu-semantic-record-v2-lossless-v1-query-policy-v
 
 fn artifact(assets: &Cache, kind: ModelKind) -> Result<serde_json::Value> {
     let model = match kind {
-        ModelKind::Text => "bekko128",
-        ModelKind::Code => "lateon-edge",
+        ModelKind::Text => crate::cache::PreparedModel::Bekko,
+        ModelKind::Code => crate::cache::PreparedModel::Blink,
     };
-    let model_manifest = serde_json::from_reader::<_, serde_json::Value>(BufReader::new(
-        File::open(assets.model_directory(model)?.join("manifest.json"))?,
-    ))?;
+    let model_manifest = assets.model_manifest(model)?;
     Ok(serde_json::json!({
         "contract": CONTRACT, "source_policy": "lf-crlf-cr-v1", "scope_codec": "zstd-v1", "manifest": model_manifest
     }))
@@ -160,7 +156,7 @@ impl ScopeIndexWriter {
                 }
             }
         }
-        scorer.accept_reused_score(record.scored_rows)?;
+        scorer.accept_reused_score()?;
         Ok(Some(record.score))
     }
     pub fn score_chunks(
@@ -170,108 +166,50 @@ impl ScopeIndexWriter {
     ) -> Result<Vec<f64>> {
         if self.output.is_some() {
             for chunk in &mut chunks {
-                // The source reader carries no counts; persist them once per new record.
                 chunk.counts = crate::ranking::term_counts(&chunk.path, &chunk.content);
             }
         }
         let chunks: Vec<_> = chunks.into_iter().map(std::sync::Arc::new).collect();
-        let Some(output) = self.output.take() else {
-            return scorer.score_documents(chunks);
-        };
-        let mut output = Some(output);
-        let kind = scorer.kind();
-        let mut active: Option<RecordWriter<'_>> = None;
-        let mut document = None;
-        let mut locations = Vec::with_capacity(chunks.len());
-        let mut write_error = None;
-        let scores = scorer.score_documents_with_completion(
-            chunks.clone(),
-            Some(&mut |index, block| {
-                let result = (|| -> Result<()> {
-                    let output = output.as_mut().ok_or("missing index output")?;
-                    let Some(block) = block else {
-                        // Text has one block; seal it before consuming the next result,
-                        // but after the scorer has counted this successful document.
-                        locations.push(
-                            active
-                                .take()
-                                .ok_or("missing text record writer")?
-                                .finish(output)?,
-                        );
-                        document = None;
-                        return Ok(());
-                    };
-                    if document != Some(index) {
-                        if index != locations.len() + usize::from(active.is_some()) {
-                            return Err("out-of-order encoded document".into());
-                        }
-                        if let Some(writer) = active.take() {
-                            locations.push(writer.finish(output)?);
-                        }
-                        let chunk = chunks
-                            .get(index)
-                            .ok_or("encoded document outside source batch")?;
-                        active = Some(RecordWriter::begin(output, chunk, kind)?);
-                        document = Some(index);
+        if self.output.is_none() {
+            return scorer.score_documents_to(&chunks, None);
+        }
+
+        let mut written = 0;
+        let scores = scorer.score_documents_to(
+            &chunks,
+            Some(&mut |index, vector| {
+                if written != index {
+                    return Err("out-of-order encoded document".into());
+                }
+                let output = self.output.as_mut().ok_or("missing index output")?;
+                let chunk = &chunks[index];
+                match write_record(output, chunk, vector) {
+                    Ok(location) => {
+                        self.offsets.push(location);
+                        self.total_length = self
+                            .total_length
+                            .checked_add(chunk.counts.values().sum())
+                            .ok_or("corpus length overflow")?;
+                        written += 1;
+                        Ok(crate::semantic::Delivery::Stored)
                     }
-                    active
-                        .as_mut()
-                        .ok_or("missing record writer")?
-                        .push(output, block)
-                })();
-                match result {
-                    Ok(()) => Ok(crate::semantic::Delivery::Blocks),
                     Err(error) if recoverable(error.as_ref()) => {
-                        if kind == ModelKind::Text {
-                            if let Some(mut output) = output.take() {
-                                output.failure(&error);
-                            }
-                            self.offsets.clear();
-                            crate::request::diagnostic(format_args!(
-                                "sgrep: cache write disabled; remaining scope still evaluated: {error}"
-                            ));
-                        }
-                        write_error = Some(error);
+                        crate::request::check()?;
+                        output.failure(&error);
+                        self.output = None;
+                        self.offsets.clear();
+                        crate::request::diagnostic(format_args!(
+                            "sgrep: cache write disabled; remaining scope still evaluated: {error}"
+                        ));
                         Ok(crate::semantic::Delivery::ScoreOnly)
                     }
                     Err(error) => Err(error),
                 }
             }),
         )?;
-        if kind == ModelKind::Text && write_error.is_some() {
-            return Ok(scores);
-        }
-        let mut output = output.ok_or("missing index output")?;
-        if kind != ModelKind::Text && write_error.is_none() {
-            let result = active
-                .take()
-                .ok_or("empty encoded document batch")?
-                .finish(&mut output);
-            match result {
-                Ok(location) => locations.push(location),
-                Err(error) if recoverable(error.as_ref()) => write_error = Some(error),
-                Err(error) => return Err(error),
-            }
-        }
-        if let Some(error) = write_error {
-            output.failure(&error);
-            self.offsets.clear();
-            crate::request::diagnostic(format_args!(
-                "sgrep: cache write disabled; remaining scope still evaluated: {error}"
-            ));
-            return Ok(scores);
-        }
-        if locations.len() != chunks.len() {
+        if self.output.is_some() && written != chunks.len() {
             return Err("incomplete encoded document batch".into());
         }
-        for chunk in &chunks {
-            self.total_length = self
-                .total_length
-                .checked_add(chunk.counts.values().sum::<usize>())
-                .ok_or("corpus length overflow")?;
-        }
-        self.offsets.extend(locations);
-        self.output = Some(output);
         Ok(scores)
     }
     pub fn finish(mut self) -> Result<()> {
@@ -620,6 +558,7 @@ impl ScopeIndex {
     pub fn search(
         &self,
         args: &Args,
+        scope: &Path,
         assets: &Cache,
         request_scorer: &mut Option<Scorer>,
         trace: Option<&mut crate::diagnostics::RetrievalTrace>,
@@ -654,50 +593,25 @@ impl ScopeIndex {
         let exact_pattern = crate::ranking::exact_identifier_pattern(&args.query)?;
         let mut exact = HashSet::new();
         let mut released = 0;
-        let similarities = if scorer.kind() == ModelKind::Code
-            && parallel::workers(
-                self.count,
-                self.record_table - SCOPE_HEADER_BYTES,
-                crate::semantic::computing_threads(),
-            ) > 1
-        {
-            let code = scorer
-                .code_scan()?
-                .ok_or("missing code scoring capability")?;
-            let outcome = self.parallel_code_scan(
-                &code,
-                avg,
-                exact_pattern.as_ref().map(|p| &p.0),
-                &mut lexical,
-                &mut exact,
-                statistics.as_mut(),
-                crate::semantic::computing_threads(),
-            );
-            timings.scan_worker_limit = outcome.worker_limit;
-            timings.scan_batches = outcome.batches;
-            scorer.merge_cached_work(outcome.work);
-            outcome.result.map_err(|error| scorer.cached_error(error))?
-        } else {
-            scorer.score_scope(self.count, |i, sink| {
-                let record = self.record(i, &mut decoder)?;
-                if let Some(statistics) = &mut statistics {
-                    statistics.rows[i] = lexical::Statistics::row(&record, statistics.words);
-                } else {
-                    lexical[i] = self.lexical_score(&record, avg);
-                }
-                if exact_pattern
-                    .as_ref()
-                    .is_some_and(|p| p.0.is_match(&record.chunk.content))
-                {
-                    exact.insert(i);
-                }
-                record.visit(&mut decoder, sink)?;
-                drop(record);
-                let at = self.record_table + i * RECORD_LOCATION_BYTES;
-                let consumed = read_usize(&self.map, at)? + read_usize(&self.map, at + 8)?;
-                pages::consumed(&self.map, &mut released, consumed)
-            })?
-        };
+        let similarities = scorer.score_scope(self.count, |i, sink| {
+            let record = self.record(i, &mut decoder)?;
+            if let Some(statistics) = &mut statistics {
+                statistics.rows[i] = lexical::Statistics::row(&record, statistics.words);
+            } else {
+                lexical[i] = self.lexical_score(&record, avg);
+            }
+            if exact_pattern
+                .as_ref()
+                .is_some_and(|p| p.0.is_match(&record.chunk.content))
+            {
+                exact.insert(i);
+            }
+            record.visit(sink)?;
+            drop(record);
+            let at = self.record_table + i * RECORD_LOCATION_BYTES;
+            let consumed = read_usize(&self.map, at)? + read_usize(&self.map, at + 8)?;
+            pages::consumed(&self.map, &mut released, consumed)
+        })?;
         if let Some(statistics) = statistics {
             statistics
                 .finish(self.total_length, &mut lexical)
@@ -707,7 +621,7 @@ impl ScopeIndex {
         timings.semantic_lexical_us = scan_started.elapsed().as_micros();
         let rank_started = std::time::Instant::now();
         let result = crate::ranking::rank(
-            args.ranking_options(),
+            args.ranking_options(scorer, scope),
             self.count,
             &lexical,
             &similarities,
