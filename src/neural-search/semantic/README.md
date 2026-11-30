@@ -11,6 +11,10 @@ Explicit `text` and `code` select the same engines regardless of scope. Every in
 with 75% semantic / 25% BM25 fusion, including exact identifier priority in the native candidate order.
 No ANN, FFF prefilter or frecency enters semantic search.
 
+Blink can tokenize plain ASCII directly for compatible BERT WordPiece assets. It uses the same
+vocabulary, segmentation and truncation; other inputs or tokenizer configurations use the full tokenizer.
+The optimization does not change vector arithmetic, cache format or ranking.
+
 Guarded A reranks the code head from the first 50 native candidates. It locks its first two, reserves
 one representative per file, and admits up to four similarly scored new files only when there is
 proof that a retained excerpt covers at least 80% of a displaced excerpt's bytes. Queries explicitly
@@ -46,6 +50,8 @@ Ordinary CLI JSON is a result array. `--json --metis-protocol 1` emits
 
 Complete indexes store file positions, source fragments, term counts and one FP16 vector per chunk.
 Blink stores 256 values without padding, while Bekko stores 128 values and its inverse norm.
+Cached Blink scoring expands FP16 values in batches and preserves the coordinate order of both
+floating-point accumulations. No cache migration is needed.
 The retired code representation has a different model tag; old code indexes are ignored and
 rebuilt on demand, while compatible Bekko indexes remain reusable. The Format08 envelope stores
 term counts once; Format07 text indexes retain their existing compatibility.

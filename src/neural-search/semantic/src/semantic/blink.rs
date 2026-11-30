@@ -1,9 +1,12 @@
 use super::{DocumentVector, VectorSink};
 use crate::Result;
-use half::f16;
+use half::{f16, slice::HalfFloatSliceExt};
 use safetensors::{Dtype, SafeTensors};
 use std::{fs, path::Path};
 use tokenizers::Tokenizer;
+
+mod wordpiece;
+use wordpiece::AsciiWordPiece;
 
 pub const DIMENSIONS: usize = 256;
 const ROWS: usize = 62_500;
@@ -13,6 +16,7 @@ pub struct Encoder {
     table_start: usize,
     tokenizer: Tokenizer,
     unknown: u32,
+    ascii: Option<AsciiWordPiece>,
 }
 
 impl Encoder {
@@ -33,20 +37,31 @@ impl Encoder {
         let unknown = tokenizer
             .token_to_id("[UNK]")
             .ok_or("ARTIFACT_MISMATCH: Blink tokenizer is missing [UNK]")?;
+        let ascii = AsciiWordPiece::for_tokenizer(&tokenizer);
         Ok(Self {
             weights,
             table_start,
             tokenizer,
             unknown,
+            ascii,
         })
     }
 
     pub fn encode(&self, text: &str) -> Result<([f32; DIMENSIONS], usize)> {
-        let tokenized = self.tokenizer.encode_fast(text, false)?;
+        if let Some(ascii) = &self.ascii
+            && let Some(ids) = ascii.encode(&self.tokenizer, text)?
+        {
+            return self.pool(&ids);
+        }
+        let encoding = self.tokenizer.encode_fast(text, false)?;
+        self.pool(encoding.get_ids())
+    }
+
+    fn pool(&self, ids: &[u32]) -> Result<([f32; DIMENSIONS], usize)> {
         let weights = &self.weights[self.table_start..];
         let mut sum = [0.0_f32; DIMENSIONS];
         let mut count = 0;
-        for &id in tokenized.get_ids().iter().filter(|&&id| id != self.unknown) {
+        for &id in ids.iter().filter(|&&id| id != self.unknown) {
             let start = id as usize * DIMENSIONS;
             let row = weights
                 .get(start..start + DIMENSIONS)
@@ -69,10 +84,13 @@ pub fn stored(vector: &[f32; DIMENSIONS]) -> [f16; DIMENSIONS] {
 }
 
 pub fn cosine(values: &[f16; DIMENSIONS], query: &[f32; DIMENSIONS]) -> f64 {
+    cosine_ordered(values.iter().map(|value| value.to_f32()), query)
+}
+
+fn cosine_ordered(values: impl Iterator<Item = f32>, query: &[f32; DIMENSIONS]) -> f64 {
     let mut dot = 0.0f32;
     let mut norm = 0.0f32;
-    for (stored, &q) in values.iter().zip(query) {
-        let d = stored.to_f32();
+    for (d, &q) in values.zip(query) {
         dot += d * q;
         norm += d * d;
     }
@@ -95,8 +113,30 @@ pub fn score_cached(
         if score.is_some() {
             return Err("duplicate Blink vector".into());
         }
-        score = Some(cosine(values, query));
+        let mut decoded = [0.0_f32; DIMENSIONS];
+        values.convert_to_f32_slice(&mut decoded);
+        score = Some(cosine_ordered(decoded.into_iter(), query));
         Ok(())
     })?;
     score.ok_or_else(|| "missing Blink vector".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_cosine_preserves_order_when_terms_cancel() {
+        let mut values = [f16::ZERO; DIMENSIONS];
+        values[..3].copy_from_slice(&[f16::ONE, f16::from_bits(1), f16::ONE]);
+        let mut query = [0.0; DIMENSIONS];
+        query[..3].copy_from_slice(&[0.70710677, 0.25, -0.70710677]);
+
+        for (last, expected) in [(f16::ONE, 0.0), (f16::ZERO, 0.70710677_f32 as f64)] {
+            values[2] = last;
+            let cached = score_cached(&query, |sink| sink(DocumentVector::Code(&values))).unwrap();
+            assert_eq!(cached.to_bits(), expected.to_bits());
+            assert_eq!(cosine(&values, &query).to_bits(), expected.to_bits());
+        }
+    }
 }
