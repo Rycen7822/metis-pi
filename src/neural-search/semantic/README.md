@@ -24,6 +24,10 @@ Explicit `text` and `code` select the same engines regardless of scope. Every in
 with 75% semantic / 25% BM25 fusion, including exact identifier priority in the native candidate order.
 No ANN, FFF prefilter or frecency enters semantic search.
 
+Lexical queries and document counts share the same term rules. ASCII inputs scan letter and digit
+runs directly while preserving CamelCase boundaries; non-ASCII inputs retain Unicode casing and
+word matching. Both paths apply the same stop words and keep path terms in document counts.
+
 Blink can tokenize plain ASCII directly for compatible BERT WordPiece assets. It uses the same
 vocabulary, segmentation and truncation; other inputs or tokenizer configurations use the full tokenizer.
 The optimization does not change vector arithmetic, cache format or ranking.
