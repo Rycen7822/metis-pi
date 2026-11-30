@@ -75,7 +75,9 @@ Cached Blink scoring expands FP16 values in batches and preserves the coordinate
 floating-point accumulations. No cache migration is needed.
 The retired code representation has a different model tag; old code indexes are ignored and
 rebuilt on demand, while compatible Bekko indexes remain reusable. The Format08 envelope stores
-term counts once; Format07 text indexes retain their existing compatibility.
+term counts once; Format07 text indexes retain their existing compatibility. Format08 warm reads
+can compute query frequencies and scores in one scan within the existing
+[lexical scratch budget](../../../docs/decisions.md#暖查词频统计的内存上限).
 
 Cache hits are provisional until the current complete source snapshot matches. When rebuilding a
 source-changed code scope, the request can reuse scores of unchanged records or records with the

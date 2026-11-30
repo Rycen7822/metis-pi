@@ -95,7 +95,7 @@ pub struct ScopeIndex {
     terms: usize,
     total_length: usize,
     query_idf: BTreeMap<String, f64>,
-    fused_words: Option<Vec<String>>,
+    fused_terms: Option<(Vec<String>, lexical::Scratch)>,
 }
 impl ScopeIndex {
     pub fn len(&self) -> usize {
@@ -197,13 +197,17 @@ impl ScopeIndex {
             terms,
             total_length,
             query_idf: BTreeMap::new(),
-            fused_words: None,
+            fused_terms: None,
         };
         let mut query_df: BTreeMap<_, usize> =
             query_words.iter().cloned().map(|word| (word, 0)).collect();
         index.validate_layout()?;
-        let fused = !legacy && lexical::Statistics::fits(count, &query_df);
-        if !fused {
+        let scratch = if legacy {
+            None
+        } else {
+            lexical::Scratch::admit(count, total_length, &query_df)
+        };
+        if scratch.is_none() {
             let lexical_length = index.validate_records(&mut query_df)?;
             if lexical_length != total_length {
                 return Err("inconsistent corpus length".into());
@@ -240,8 +244,8 @@ impl ScopeIndex {
             }
         }
         pages::release(&index.map, 0, index.map.len())?;
-        if fused {
-            index.fused_words = Some(query_df.into_keys().collect());
+        if let Some(scratch) = scratch {
+            index.fused_terms = Some((query_df.into_keys().collect(), scratch));
             index.timings.metadata_passes = 1;
         } else {
             index.query_idf = query_df

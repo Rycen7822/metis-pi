@@ -26,10 +26,10 @@ impl ScopeIndex {
         // Match the streaming lexical path's Sum<f64> identity, including signed zero.
         let lexical = vec![-0.0; self.count];
         let decoder = Decoder::new()?;
-        let statistics = self.fused_words.as_deref().map(|words| Statistics {
-            words,
-            rows: vec![Vec::new(); self.count],
-        });
+        let statistics = self
+            .fused_terms
+            .as_ref()
+            .map(|(words, scratch)| Statistics::new(scratch, words, self.total_length));
         let exact_pattern = exact_identifier_pattern(query)?;
         Ok(ScopeScan {
             index: self,
@@ -93,7 +93,7 @@ impl<'a> ScopeScan<'a> {
         let index = self.index;
         let (record, range) = index.record(id, &mut self.decoder)?;
         if let Some(statistics) = &mut self.statistics {
-            statistics.rows[id] = Statistics::row(&record, statistics.words);
+            statistics.push(&record).map_err(CorruptRecord::wrap)?;
         } else {
             self.lexical[id] = index.lexical_score(&record, self.average_length);
         }
@@ -118,7 +118,7 @@ impl<'a> ScopeScan<'a> {
         }
         if let Some(statistics) = self.statistics {
             statistics
-                .finish(index.total_length, &mut self.lexical)
+                .finish(self.average_length, &mut self.lexical)
                 .map_err(CorruptRecord::wrap)?;
         }
         pages::release(&index.map, 0, index.map.len())?;
