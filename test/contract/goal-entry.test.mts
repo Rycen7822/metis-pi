@@ -1613,6 +1613,35 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
   assert.ok(typeof deepMsg.details?.goalNestedResultDigests?.["cm-deep/1/1"] === "string",
     "recorded deep slot /1/1 must never be evicted by >4,096 subsequent nested-batch calls");
 
+  // Causal subtree pruning + non-codemode root exclusion:
+  // Once 256 calls complete, wrappers starting later (/2..10) block all 3-level descendants (/w/c/g);
+  // non-codemode extension roots are never buffered and never leak after completion or agent_end.
+  await h8.fire("tool_call", { toolName: "custom_ext", toolCallId: "ext-root", input: {} }, h8.ctx);
+  await h8.fire("tool_result", {
+    toolName: "read", toolCallId: "ext-root/1", isError: false, content: [{ type: "text", text: "ignored" }],
+  }, h8.ctx);
+  const extRes = await h8.fire("tool_result", {
+    toolName: "custom_ext", toolCallId: "ext-root", isError: false, content: [{ type: "text", text: "ok" }], details: {},
+  }, h8.ctx);
+  assert.equal(extRes, undefined, "non-codemode root must not attach or retain nested codemode metadata");
+
+  for (let i = 1; i <= 256; i++) {
+    await h8.fire("tool_execution_start", { toolName: "read", toolCallId: `cm-3l/1/${i}`, parentToolCallId: "cm-3l/1" }, h8.ctx);
+    await h8.fire("tool_result", {
+      toolName: "read", toolCallId: `cm-3l/1/${i}`, isError: false, content: [{ type: "text", text: `r${i}` }],
+    }, h8.ctx);
+  }
+  await h8.fire("tool_execution_start", { toolName: "codemode", toolCallId: "cm-3l/2", parentToolCallId: "cm-3l" }, h8.ctx);
+  await h8.fire("tool_result", {
+    toolName: "read", toolCallId: "cm-3l/2/1/1", isError: false, content: [{ type: "text", text: "pruned descendant" }],
+  }, h8.ctx);
+  const threeLevelRes = await h8.fire("tool_result", {
+    toolName: "codemode", toolCallId: "cm-3l", isError: false, content: [{ type: "text", text: "ok" }], details: {},
+  }, h8.ctx);
+  assert.equal(threeLevelRes?.details?.goalNestedResultDigests?.["cm-3l/2/1/1"], undefined,
+    "descendants of wrappers starting after 256 completions must not be buffered");
+  assert.ok(typeof threeLevelRes?.details?.goalNestedResultDigests?.["cm-3l/1/1"] === "string");
+
   // Direct and nested image reads persist bounded digests without journaling raw image data.
   const directImgRes = await h8.fire("tool_result", {
     toolName: "read", toolCallId: "direct-img-1", isError: false,

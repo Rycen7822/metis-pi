@@ -87,6 +87,18 @@ function nestedCallSequenceSum(callId: string): number | undefined {
   return sum;
 }
 
+function hasBlockedAncestor(callId: string, blocked: ReadonlySet<string>): boolean {
+  if (blocked.size === 0) return false;
+  let slash = callId.indexOf("/");
+  while (slash >= 0) {
+    const next = callId.indexOf("/", slash + 1);
+    if (next < 0) break;
+    if (blocked.has(callId.slice(0, next))) return true;
+    slash = next;
+  }
+  return false;
+}
+
 function escapeXmlText(input: string): string {
   return input.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
@@ -313,7 +325,12 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     let judgeAbortReason: "escape" | "input" | undefined;
     let gateAbort: AbortController | undefined;
     let gateVersion = 0;
-    const pendingNestedMeta = new Map<string, Map<string, { failed: boolean; digest: string }>>();
+    const pendingNestedMeta = new Map<string, {
+      completedCount: number;
+      blockedSubtrees: Set<string>;
+      entries: Map<string, { failed: boolean; digest: string }>;
+    }>();
+    const nonCodemodeRoots = new Set<string>();
     const sessionResultDigests = new Map<string, string>();
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     let parkedSubagentCount = 0;
@@ -826,6 +843,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       completionReportGoalId = undefined;
       requestInvalidated = false;
       pendingNestedMeta.clear();
+      nonCodemodeRoots.clear();
       sessionResultDigests.clear();
       loopGuard.reset();
     }
@@ -905,6 +923,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       requestInvalidated = false;
       parkedSubagentCount = 0;
       pendingNestedMeta.clear();
+      nonCodemodeRoots.clear();
       loopGuard.reset();
       let persistAccount = state.advanceOpenAISafetyRecoveryRequest(OPENAI_SAFETY_REQUEST_WINDOW);
       clearDeferredContinuation();
@@ -917,6 +936,30 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       state.startTurn();
     });
 
+    const ensureNestedMeta = (rootId: string) => {
+      let meta = pendingNestedMeta.get(rootId);
+      if (!meta) {
+        meta = { completedCount: 0, blockedSubtrees: new Set(), entries: new Map() };
+        pendingNestedMeta.set(rootId, meta);
+      }
+      return meta;
+    };
+
+    const noteToolStart = (toolName: string, callId: string) => {
+      if (!callId) return;
+      if (!callId.includes("/")) {
+        if (toolName !== "codemode") nonCodemodeRoots.add(callId);
+        return;
+      }
+      const rootId = callId.slice(0, callId.indexOf("/"));
+      if (nonCodemodeRoots.has(rootId)) return;
+      const meta = pendingNestedMeta.get(rootId);
+      // Causal bound: if >= 256 calls already completed before this call enters its tool body, no descendant can enter Pi's 256-call recorder.
+      if (meta && meta.completedCount >= MAX_NESTED_CALL_METADATA && !hasBlockedAncestor(callId, meta.blockedSubtrees)) {
+        meta.blockedSubtrees.add(callId);
+      }
+    };
+
     const attachRecordedNestedMetadata = (message: unknown): void => {
       if (!message || typeof message !== "object") return;
       const msg = message as {
@@ -924,8 +967,8 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         nestedCalls?: { calls?: Array<{ id?: unknown }> };
       };
       if (msg.role !== "toolResult" || msg.toolName !== "codemode" || typeof msg.toolCallId !== "string") return;
-      const entries = pendingNestedMeta.get(msg.toolCallId);
-      if (!entries) return;
+      const meta = pendingNestedMeta.get(msg.toolCallId);
+      if (!meta) return;
       pendingNestedMeta.delete(msg.toolCallId);
       const recordedCalls = Array.isArray(msg.nestedCalls?.calls) ? msg.nestedCalls.calls : [];
       if (recordedCalls.length === 0) return;
@@ -933,7 +976,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       const digests: Record<string, string> = {};
       for (const call of recordedCalls) {
         const id = typeof call?.id === "string" ? call.id : "";
-        const item = id ? entries.get(id) : undefined;
+        const item = id ? meta.entries.get(id) : undefined;
         if (!item) continue;
         if (item.failed) failedIds.push(id);
         digests[id] = item.digest;
@@ -959,8 +1002,14 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       attachRecordedNestedMetadata(event.message);
     });
 
+    pi.on("tool_execution_start", event => {
+      if (!inAgentTurn || state.current?.status !== "active") return;
+      noteToolStart(event.toolName, typeof event.toolCallId === "string" ? event.toolCallId : "");
+    });
+
     pi.on("tool_call", (event, ctx) => {
       if (!inAgentTurn || state.current?.status !== "active") return;
+      noteToolStart(event.toolName, typeof event.toolCallId === "string" ? event.toolCallId : "");
       const known = typeof pi.getAllTools === "function" ? new Set(pi.getAllTools().map(t => t.name)) : undefined;
       const decision = loopGuard.observe(event.toolName, event.input, known);
       if (decision.action === "steer") {
@@ -992,19 +1041,25 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       loopGuard.observeResult(event.toolName, event.isError === true, text, event.details, event.content);
       const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
       if (callId.includes("/")) {
+        const rootId = callId.slice(0, callId.indexOf("/"));
+        if (nonCodemodeRoots.has(rootId)) return;
+        const meta = ensureNestedMeta(rootId);
+        meta.completedCount += 1;
+        if (hasBlockedAncestor(callId, meta.blockedSubtrees)) return;
         const seqSum = nestedCallSequenceSum(callId);
         // Any nested call whose 1-based path indices sum past 256 cannot be admitted by Pi's 256-call NestedCallRecorder.
         if (seqSum !== undefined && seqSum > MAX_NESTED_CALL_METADATA) return;
-        const rootId = callId.slice(0, callId.indexOf("/"));
-        let entries = pendingNestedMeta.get(rootId);
-        if (!entries) { entries = new Map(); pendingNestedMeta.set(rootId, entries); }
         const failed = isToolResultFailed(event.toolName, event.isError === true, event.details, text);
         const digest = toolResultDigest(event.toolName, failed, text, event.details, event.content);
-        entries.set(callId, { failed, digest });
+        meta.entries.set(callId, { failed, digest });
         return;
       }
+      if (event.toolName !== "codemode" && callId) {
+        nonCodemodeRoots.delete(callId);
+        pendingNestedMeta.delete(callId);
+      }
       const hasMedia = hasNonTextContent(event.content);
-      const nestedEntries = event.toolName === "codemode" && callId ? pendingNestedMeta.get(callId) : undefined;
+      const nestedEntries = event.toolName === "codemode" && callId ? pendingNestedMeta.get(callId)?.entries : undefined;
       const inlineNested = Boolean(nestedEntries && nestedEntries.size > 0 && nestedEntries.size <= MAX_NESTED_CALL_METADATA);
       if (!inlineNested && !hasMedia) return;
       const base = event.details && typeof event.details === "object" && !Array.isArray(event.details)
@@ -1133,6 +1188,8 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
 
     pi.on("agent_end", async (event, ctx) => {
       inAgentTurn = false;
+      pendingNestedMeta.clear();
+      nonCodemodeRoots.clear();
       // Strict single-turn expiry for /goal agent-resume: if not consumed during this turn, revoke immediately.
       if (resumeGrant) resumeGrant = undefined;
 

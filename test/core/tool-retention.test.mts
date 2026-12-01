@@ -806,6 +806,33 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   assert.deepEqual(optsMutate.selectedTools, ["tool_search", "D", "mcp__Y"],
     "replacing selectedTools in a later start hook must preserve [tool_search, D], exclude unrelated Z, and flush late mcp__Y");
 
+  // 9d. Native Pi auto-activation of --tools +mcp__Y after a later start hook removes only `read` from selectedTools
+  const hNativeAuto = runHarness({
+    argv: ["--tools", "+mcp__Y"],
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: [],
+    prunedDeferred: ["mcp__Y"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): none. "
+      + "Pruned 1 idle deferred tool(s); use tool_search if needed.",
+  });
+  hNativeAuto.handlers.get("session_start")!({}, hNativeAuto.ctx);
+  const optsNative = { selectedTools: [...hNativeAuto.getActive()] };
+  hNativeAuto.handlers.get("before_agent_start")!({ systemPromptOptions: optsNative }, hNativeAuto.ctx);
+  // Later hook removes only `read` in place, then Pi itself auto-activates mcp__Y AND unrelated default-active mcp__Z!
+  optsNative.selectedTools.splice(optsNative.selectedTools.indexOf("read"), 1);
+  hNativeAuto.tools.push(
+    { name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
+    { name: "mcp__Z", exposure: "direct", sourceInfo: { path: "/mcp" }, parameters: {} },
+  );
+  hNativeAuto.setActive(["read", "tool_search", "mcp__Y", "mcp__Z"]);
+  assert.deepEqual(optsNative.selectedTools, ["tool_search", "mcp__Y"],
+    "native Pi auto-activation of +mcp__Y must be included in explicit selectedTools while excluding removed read and unrelated Z");
+
   // 10. Unfulfilled CLI override (--tools +mcp__Y while offline for Turn 1) must NOT be persisted as retention on next restart without +mcp__Y
   const hNoPersistCli = runHarness({
     argv: ["--tools", "+mcp__Y"],
