@@ -376,29 +376,56 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       if (pendingRetained.size === 0 && pendingPruned.size === 0 && pendingKeepAllowed.size === 0) return;
       const activeBeforeSet = new Set(activeBefore);
       const selectedBeforeSet = new Set(selectedBefore);
-      const earlierAdded = selectedBefore.filter(name => !activeBeforeSet.has(name));
-      const earlierRemoved = new Set(activeBefore.filter(name => !selectedBeforeSet.has(name)));
+      const handlerAdded = new Set(selectedBefore.filter(name => !activeBeforeSet.has(name)));
+      const handlerRemoved = new Set(activeBefore.filter(name => !selectedBeforeSet.has(name)));
+      const backing = pi.getActiveTools().filter(name => !handlerRemoved.has(name));
+      for (const name of handlerAdded) {
+        if (!backing.includes(name)) backing.push(name);
+      }
+      let lastSnapshot = [...backing];
       let inGetter = false;
+      const syncBacking = () => {
+        const snapSet = new Set(lastSnapshot);
+        const curSet = new Set(backing);
+        for (const name of backing) {
+          if (!snapSet.has(name)) { handlerAdded.add(name); handlerRemoved.delete(name); }
+        }
+        for (const name of lastSnapshot) {
+          if (!curSet.has(name)) { handlerRemoved.add(name); handlerAdded.delete(name); }
+        }
+        flushPendingRetained(ctx);
+        const live = pi.getActiveTools();
+        const liveSet = new Set(live);
+        const desired = backing.filter(name => (liveSet.has(name) && !handlerRemoved.has(name)) || handlerAdded.has(name));
+        for (const name of live) {
+          if (!handlerRemoved.has(name) && !desired.includes(name)) desired.push(name);
+        }
+        backing.splice(0, backing.length, ...desired);
+        lastSnapshot = [...backing];
+      };
       Object.defineProperty(opts, "selectedTools", {
         configurable: true,
         enumerable: true,
         get() {
           if (!inGetter) {
             inGetter = true;
-            try { flushPendingRetained(ctx); } finally { inGetter = false; }
+            try { syncBacking(); } finally { inGetter = false; }
           }
-          const live = pi.getActiveTools();
-          if (earlierAdded.length === 0 && earlierRemoved.size === 0) return live;
-          const merged = live.filter(name => !earlierRemoved.has(name));
-          for (const name of earlierAdded) {
-            if (!merged.includes(name)) merged.push(name);
-          }
-          return merged;
+          return backing;
         },
         set(next: string[]) {
-          Object.defineProperty(opts, "selectedTools", {
-            value: next, writable: true, enumerable: true, configurable: true,
-          });
+          const liveSet = new Set(pi.getActiveTools());
+          const nextSet = new Set(next);
+          handlerAdded.clear();
+          handlerRemoved.clear();
+          for (const name of liveSet) {
+            if (!nextSet.has(name)) handlerRemoved.add(name);
+          }
+          for (const name of next) {
+            if (!liveSet.has(name)) handlerAdded.add(name);
+          }
+          backing.splice(0, backing.length, ...next);
+          lastSnapshot = [...backing];
         },
       });
     });

@@ -1462,13 +1462,13 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
     content: [{ type: "text", text: "Process exited with code 0\nOutput:\nok" }],
     details: { exit_code: 0, output: "ok" },
   }, h8.ctx);
-  await h8.fire("tool_result", {
+  const raceToolRes = await h8.fire("tool_result", {
     toolName: "codemode", toolCallId: "cm-race", isError: false,
     content: [{ type: "text", text: "ok" }], details: { ok: true },
   }, h8.ctx);
   const raceMsg: any = {
     role: "toolResult", toolCallId: "cm-race", toolName: "codemode", isError: false,
-    content: [{ type: "text", text: "ok" }], details: { ok: true }, timestamp: 1050,
+    content: [{ type: "text", text: "ok" }], details: raceToolRes?.details ?? { ok: true }, timestamp: 1050,
     nestedCalls: {
       calls: Array.from({ length: 256 }, (_, k) => ({
         id: `cm-race/${k + 1}`, name: "exec_command", arguments: { cmd: `c${k + 1}` }, status: "ok",
@@ -1515,12 +1515,12 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
     content: [{ type: "text", text: "Process exited with code 1\nOutput:\nfail 1" }],
     details: { exit_code: 1, output: "fail 1" },
   }, h8.ctx);
-  await h8.fire("tool_result", {
+  const delayToolRes = await h8.fire("tool_result", {
     toolName: "codemode", toolCallId: "cm-delay", isError: false, content: [{ type: "text", text: "ok" }], details: {},
   }, h8.ctx);
   const delayMsg: any = {
     role: "toolResult", toolCallId: "cm-delay", toolName: "codemode", isError: false,
-    content: [{ type: "text", text: "ok" }], details: {}, timestamp: 2050,
+    content: [{ type: "text", text: "ok" }], details: delayToolRes?.details ?? {}, timestamp: 2050,
     nestedCalls: {
       calls: Array.from({ length: 256 }, (_, k) => ({
         id: `cm-delay/${k + 1}`, name: "exec_command", arguments: { cmd: `c${k + 1}` }, status: "ok",
@@ -1548,6 +1548,37 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
   ] as any);
   assert.equal(delayWin.latestTurn?.isOnlyFailedExec, true);
   assert.equal(delayWin.latestTurn?.hasRealProgress, false);
+
+  // Flood past 4,096 later short calls: slot #1 finishing LAST must still retain its failure marker and image digest.
+  for (let i = 2; i <= 4200; i++) {
+    await h8.fire("tool_result", {
+      toolName: "exec_command", toolCallId: `cm-flood/${i}`, isError: false,
+      content: [{ type: "text", text: "Process exited with code 1\nOutput:\nfail" }],
+      details: { exit_code: 1, output: "fail" },
+    }, h8.ctx);
+  }
+  await h8.fire("tool_result", {
+    toolName: "exec_command", toolCallId: "cm-flood/1", isError: false,
+    content: [{ type: "text", text: "Process exited with code 2\nOutput:\nfail 1" }, { type: "image", mimeType: "image/png", data: "SLOT1_PNG" }],
+    details: { exit_code: 2, output: "fail 1" },
+  }, h8.ctx);
+  const floodToolRes = await h8.fire("tool_result", {
+    toolName: "codemode", toolCallId: "cm-flood", isError: false, content: [{ type: "text", text: "ok" }], details: {},
+  }, h8.ctx);
+  const floodMsg: any = {
+    role: "toolResult", toolCallId: "cm-flood", toolName: "codemode", isError: false,
+    content: [{ type: "text", text: "ok" }], details: floodToolRes?.details ?? {}, timestamp: 3050,
+    nestedCalls: {
+      calls: Array.from({ length: 256 }, (_, k) => ({
+        id: `cm-flood/${k + 1}`, name: "exec_command", arguments: { cmd: `c${k + 1}` }, status: "ok",
+      })),
+    },
+  };
+  await h8.fire("message_start", { message: floodMsg }, h8.ctx);
+  assert.equal(floodMsg.details?.goalFailedNestedIds?.length, 256);
+  assert.ok(floodMsg.details?.goalFailedNestedIds?.includes("cm-flood/1"),
+    "slot #1 finishing after 4,200 later calls must never be dropped");
+  assert.ok(typeof floodMsg.details?.goalNestedResultDigests?.["cm-flood/1"] === "string");
 
   // Direct and nested image reads persist bounded digests without journaling raw image data.
   const directImgRes = await h8.fire("tool_result", {

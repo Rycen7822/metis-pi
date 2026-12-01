@@ -76,6 +76,17 @@ const GoalParams = Type.Object({
   reason: Type.Optional(Type.String({ description: "Optional factual reason for action=update or action=resume." })),
 });
 
+function nestedCallSequenceSum(callId: string): number | undefined {
+  const slash = callId.indexOf("/");
+  if (slash < 0) return undefined;
+  let sum = 0;
+  for (const part of callId.slice(slash + 1).split("/")) {
+    if (!/^[1-9]\d*$/.test(part)) return undefined;
+    sum += Number(part);
+  }
+  return sum;
+}
+
 function escapeXmlText(input: string): string {
   return input.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
@@ -982,10 +993,20 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       loopGuard.observeResult(event.toolName, event.isError === true, text, event.details, event.content);
       const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
       if (callId.includes("/")) {
+        const seqSum = nestedCallSequenceSum(callId);
+        // Any nested call whose 1-based path indices sum past 256 cannot be admitted by Pi's 256-call NestedCallRecorder.
+        if (seqSum !== undefined && seqSum > MAX_NESTED_CALL_METADATA) return;
         const rootId = callId.slice(0, callId.indexOf("/"));
         let entries = pendingNestedMeta.get(rootId);
         if (!entries) { entries = new Map(); pendingNestedMeta.set(rootId, entries); }
-        if (!entries.has(callId) && entries.size >= MAX_PENDING_NESTED_IN_MEMORY) return;
+        if (!entries.has(callId) && entries.size >= MAX_PENDING_NESTED_IN_MEMORY) {
+          // Never drop a depth-1 slot (at most 256 exist); evict a deeper entry if a pathological nested-of-nested burst fills the buffer.
+          const isDepthOne = callId.indexOf("/", rootId.length + 1) < 0;
+          if (!isDepthOne) return;
+          const victim = [...entries.keys()].find(key => key.indexOf("/", rootId.length + 1) >= 0);
+          if (!victim) return;
+          entries.delete(victim);
+        }
         const failed = isToolResultFailed(event.toolName, event.isError === true, event.details, text);
         const digest = toolResultDigest(event.toolName, failed, text, event.details, event.content);
         entries.set(callId, { failed, digest });

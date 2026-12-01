@@ -773,6 +773,34 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   assert.deepEqual(optsOfflineY.selectedTools, ["read", "tool_search", "mcp__Z"],
     "unrelated default-active mcp__Z registered by a later start handler must not be deactivated while mcp__Y is offline");
 
+  // 9c. Mutable selectedTools contract: in-place splice/push AND array replacement in later start hooks both survive AND still flush late mcp__Y
+  const hMutate = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "D", exposure: "direct", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__Y"],
+    prunedDeferred: [],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+  });
+  hMutate.handlers.get("session_start")!({}, hMutate.ctx);
+  const optsMutate = { selectedTools: [...hMutate.getActive()] };
+  hMutate.handlers.get("before_agent_start")!({ systemPromptOptions: optsMutate }, hMutate.ctx);
+  // Later hook mutates selectedTools in place (replace read with D) while mcp__Y is still offline
+  const idxRead = optsMutate.selectedTools.indexOf("read");
+  optsMutate.selectedTools.splice(idxRead, 1);
+  optsMutate.selectedTools.push("D");
+  assert.deepEqual(optsMutate.selectedTools, ["tool_search", "D"],
+    "in-place splice/push on systemPromptOptions.selectedTools must be preserved");
+  // Even later hook replaces selectedTools array AND THEN mcp__Y registers before Pi snapshots the request
+  optsMutate.selectedTools = ["tool_search", "D"];
+  hMutate.tools.push({ name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  assert.deepEqual(optsMutate.selectedTools, ["tool_search", "D", "mcp__Y"],
+    "replacing selectedTools in a later start hook must preserve [tool_search, D] AND still flush late-registering mcp__Y");
+
   // 10. Unfulfilled CLI override (--tools +mcp__Y while offline for Turn 1) must NOT be persisted as retention on next restart without +mcp__Y
   const hNoPersistCli = runHarness({
     argv: ["--tools", "+mcp__Y"],
