@@ -315,4 +315,50 @@ test("evaluateCrossTurnGuards distinguishes progressing write_stdin polls from s
   const persistedWin = extractEvidenceWindow(persistedEntries);
   assert.equal(dataReads, 1, "persisted goalResultDigest skips reading image payload completely");
   assert.equal(persistedWin.latestTurn?.tools[0]?.resultDigest, "abcd1234abcd1234");
+
+  // Mixed history (>512 results): 48 images interleaved with 12 text results each (624 results) must NOT thrash media cache.
+  let mixedMediaReads = 0;
+  const buildMixedHistory = (): SessionEntry[] => {
+    const out: unknown[] = [];
+    for (let i = 0; i < 48; i++) {
+      const imgBlock: Record<string, unknown> = { type: "image", mimeType: "image/png" };
+      Object.defineProperty(imgBlock, "data", {
+        enumerable: true,
+        get() { mixedMediaReads += 1; return `IMG_PAYLOAD_${i}`; },
+      });
+      out.push(
+        {
+          type: "message", id: `ma-${i}`, parentId: null, timestamp: new Date((i + 1) * 1000).toISOString(),
+          message: {
+            role: "assistant", api: "openai-responses", provider: "openai", model: "gpt-test",
+            stopReason: "toolUse", usage, timestamp: (i + 1) * 1000,
+            content: [{ type: "toolCall", id: `mi-${i}`, name: "read", arguments: { path: `img-${i}.png` } }],
+          },
+        },
+        {
+          type: "message", id: `mr-${i}`, parentId: `ma-${i}`, timestamp: new Date((i + 1) * 1000 + 10).toISOString(),
+          message: {
+            role: "toolResult", toolCallId: `mi-${i}`, toolName: "read", isError: false,
+            content: [{ type: "text", text: "Read image file [image/png]" }, imgBlock], timestamp: (i + 1) * 1000 + 10,
+          },
+        },
+      );
+      for (let j = 0; j < 12; j++) {
+        out.push({
+          type: "message", id: `mt-${i}-${j}`, parentId: `mr-${i}`, timestamp: new Date((i + 1) * 1000 + 20 + j).toISOString(),
+          message: {
+            role: "toolResult", toolCallId: `tx-${i}-${j}`, toolName: "read", isError: false,
+            content: [{ type: "text", text: `line ${i}-${j}` }], timestamp: (i + 1) * 1000 + 20 + j,
+          },
+        });
+      }
+    }
+    return out as SessionEntry[];
+  };
+  const mixedCache = new Map<string, string>();
+  extractEvidenceWindow(buildMixedHistory(), undefined, mixedCache);
+  assert.equal(mixedMediaReads, 48, "first mixed pass hashes each of 48 images once");
+  assert.equal(mixedCache.size, 48, "cheap text results must not consume media digestCache slots");
+  extractEvidenceWindow(buildMixedHistory(), undefined, mixedCache);
+  assert.equal(mixedMediaReads, 48, "second mixed pass over fresh objects reuses all 48 cached media digests without thrashing");
 });

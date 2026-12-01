@@ -1547,6 +1547,28 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
   assert.equal(delayWin.latestTurn?.isOnlyFailedExec, true);
   assert.equal(delayWin.latestTurn?.hasRealProgress, false);
 
+  // Nested-scope reservation order: /1 waits while /2../256 start, then /1/1 starts (slot 257 -> omitted by Pi recorder).
+  // tool_execution_start preserves /256 and drops /1/1 so changing /256's PNG is never evicted by late /1/1.
+  await h8.fire("tool_execution_start", { toolName: "codemode", toolCallId: "cm-scope/1", parentToolCallId: "cm-scope" }, h8.ctx);
+  for (let i = 2; i <= 256; i++) {
+    await h8.fire("tool_execution_start", { toolName: "read", toolCallId: `cm-scope/${i}`, parentToolCallId: "cm-scope" }, h8.ctx);
+  }
+  await h8.fire("tool_execution_start", { toolName: "read", toolCallId: "cm-scope/1/1", parentToolCallId: "cm-scope/1" }, h8.ctx);
+  await h8.fire("tool_result", {
+    toolName: "read", toolCallId: "cm-scope/1/1", isError: false, content: [{ type: "text", text: "late nested" }],
+  }, h8.ctx);
+  await h8.fire("tool_result", {
+    toolName: "read", toolCallId: "cm-scope/256", isError: false,
+    content: [{ type: "text", text: "Read image file [image/png]" }, { type: "image", mimeType: "image/png", data: "PNG_256_V1" }],
+  }, h8.ctx);
+  const scopeRes = await h8.fire("tool_result", {
+    toolName: "codemode", toolCallId: "cm-scope", isError: false, content: [{ type: "text", text: "ok" }], details: {},
+  }, h8.ctx);
+  assert.ok(typeof scopeRes?.details?.goalNestedResultDigests?.["cm-scope/256"] === "string",
+    "chronological reservation slot #256 must be preserved");
+  assert.equal(scopeRes?.details?.goalNestedResultDigests?.["cm-scope/1/1"], undefined,
+    "late nested-scope slot #257 (/1/1) must not evict slot #256");
+
   // Direct and nested image reads persist bounded digests without journaling raw image data.
   const directImgRes = await h8.fire("tool_result", {
     toolName: "read", toolCallId: "direct-img-1", isError: false,

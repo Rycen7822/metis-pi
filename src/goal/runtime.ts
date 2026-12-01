@@ -322,7 +322,10 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     let judgeAbortReason: "escape" | "input" | undefined;
     let gateAbort: AbortController | undefined;
     let gateVersion = 0;
-    const pendingNestedMeta = new Map<string, Map<string, { failed: boolean; digest: string; seq?: number[] }>>();
+    const pendingNestedMeta = new Map<string, {
+      reservedIds: Set<string>;
+      entries: Map<string, { failed: boolean; digest: string; seq?: number[] }>;
+    }>();
     const sessionResultDigests = new Map<string, string>();
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     let parkedSubagentCount = 0;
@@ -926,6 +929,24 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       state.startTurn();
     });
 
+    const ensureNestedMeta = (rootId: string) => {
+      let meta = pendingNestedMeta.get(rootId);
+      if (!meta) {
+        meta = { reservedIds: new Set(), entries: new Map() };
+        pendingNestedMeta.set(rootId, meta);
+      }
+      return meta;
+    };
+
+    pi.on("tool_execution_start", event => {
+      if (!inAgentTurn || state.current?.status !== "active") return;
+      const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
+      if (!callId.includes("/")) return;
+      const meta = ensureNestedMeta(callId.slice(0, callId.indexOf("/")));
+      // Pi emits tool_execution_start immediately after NestedCallRecorder.start(), matching exact 256-slot reservation order.
+      if (meta.reservedIds.size < MAX_NESTED_CALL_METADATA) meta.reservedIds.add(callId);
+    });
+
     pi.on("tool_call", (event, ctx) => {
       if (!inAgentTurn || state.current?.status !== "active") return;
       const known = typeof pi.getAllTools === "function" ? new Set(pi.getAllTools().map(t => t.name)) : undefined;
@@ -959,33 +980,36 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       loopGuard.observeResult(event.toolName, event.isError === true, text, event.details, event.content);
       const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
       if (callId.includes("/")) {
-        const seq = parseNestedCallSequence(callId);
-        // Pi's NestedCallRecorder reserves sequential 1-based IDs up to 256 before async hooks run.
-        if (seq && seq.reduce((sum, n) => sum + n, 0) > MAX_NESTED_CALL_METADATA) return;
         const rootId = callId.slice(0, callId.indexOf("/"));
-        let entries = pendingNestedMeta.get(rootId);
-        if (!entries) { entries = new Map(); pendingNestedMeta.set(rootId, entries); }
-        if (!entries.has(callId) && entries.size >= MAX_NESTED_CALL_METADATA) {
-          if (!seq) return;
-          let worstKey: string | undefined;
-          let worstSeq: number[] | undefined;
-          for (const [key, item] of entries) {
-            if (!item.seq) { worstKey = key; worstSeq = undefined; break; }
-            if (!worstSeq || compareNestedSequence(item.seq, worstSeq) > 0) {
-              worstKey = key;
-              worstSeq = item.seq;
+        const meta = ensureNestedMeta(rootId);
+        const seq = parseNestedCallSequence(callId);
+        if (meta.reservedIds.size > 0) {
+          if (!meta.reservedIds.has(callId)) return;
+        } else {
+          if (seq && seq.reduce((sum, n) => sum + n, 0) > MAX_NESTED_CALL_METADATA) return;
+          if (!meta.entries.has(callId) && meta.entries.size >= MAX_NESTED_CALL_METADATA) {
+            if (!seq) return;
+            let worstKey: string | undefined;
+            let worstSeq: number[] | undefined;
+            for (const [key, item] of meta.entries) {
+              if (!item.seq) { worstKey = key; worstSeq = undefined; break; }
+              if (!worstSeq || compareNestedSequence(item.seq, worstSeq) > 0) {
+                worstKey = key;
+                worstSeq = item.seq;
+              }
             }
+            if (!worstKey || (worstSeq && compareNestedSequence(seq, worstSeq) >= 0)) return;
+            meta.entries.delete(worstKey);
           }
-          if (!worstKey || (worstSeq && compareNestedSequence(seq, worstSeq) >= 0)) return;
-          entries.delete(worstKey);
         }
         const failed = isToolResultFailed(event.toolName, event.isError === true, event.details, text);
         const digest = toolResultDigest(event.toolName, failed, text, event.details, event.content);
-        entries.set(callId, { failed, digest, ...(seq ? { seq } : {}) });
+        meta.entries.set(callId, { failed, digest, ...(seq ? { seq } : {}) });
         return;
       }
       const hasMedia = hasNonTextContent(event.content);
-      const nestedEntries = event.toolName === "codemode" && callId ? pendingNestedMeta.get(callId) : undefined;
+      const nestedMeta = event.toolName === "codemode" && callId ? pendingNestedMeta.get(callId) : undefined;
+      const nestedEntries = nestedMeta?.entries;
       if (!nestedEntries?.size && !hasMedia) return;
       const base = event.details && typeof event.details === "object" && !Array.isArray(event.details)
         ? event.details as Record<string, unknown>

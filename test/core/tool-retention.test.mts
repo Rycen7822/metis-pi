@@ -721,23 +721,72 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
     if (sdkPending.delete(name) && !staggeredActive.includes(name)) staggeredActive.push(name);
   };
   staggeredHandlers.get("session_start")!({}, staggeredCtx);
-  // X registers first -> SDK activates X, then our hook prunes X (which clears sdkPending, wiping Y!).
+  // Real Pi hook order: X registers before prompt -> single before_agent_start runs -> Metis prunes X (clearing sdkPending)
+  // and projects +Y onto systemPromptOptions.selectedTools -> later before_agent_start handler registers Y ->
+  // Pi applies selectedTools BEFORE declareToolChanges -> context -> context_with_system.
   registerSdkMcp("mcp__X");
-  staggeredHandlers.get("before_agent_start")!({}, staggeredCtx);
+  const promptOptions = { selectedTools: [...staggeredActive] };
+  staggeredHandlers.get("before_agent_start")!({ systemPromptOptions: promptOptions }, staggeredCtx);
   assert.deepEqual(staggeredActive, ["read", "tool_search"]);
   assert.equal(sdkPending.size, 0);
-  // Y registers second -> SDK does NOT activate Y, so Metis must explicitly activate Y!
+  // Later before_agent_start handler awaits MCP server 2 and registers mcp__Y (sdkPending is empty so SDK doesn't activate Y).
   registerSdkMcp("mcp__Y");
-  staggeredHandlers.get("before_agent_start")!({}, staggeredCtx);
+  // Pi's _preparePromptAndToolLoadout applies edited systemPromptOptions.selectedTools against registered tools before declareToolChanges.
+  staggeredActive = promptOptions.selectedTools.filter(name => staggeredTools.some(t => t.name === name));
   assert.deepEqual(staggeredActive, ["read", "tool_search", "mcp__Y"],
-    "explicit +mcp__Y must still activate when pruning earlier-registering mcp__X cleared SDK pending tools");
+    "first provider request loadout must already include staggered +mcp__Y before declareToolChanges snapshots it");
+  // Pi appends Turn 1 user message and toolsRemoved:[mcp__X] (NOT mcp__Y!), then fires context -> context_with_system.
+  staggeredEntries.push({
+    id: "u1", type: "message", parentId: staggeredEntries.at(-1)?.id ?? null, timestamp: "2026-01-01T00:00:10Z",
+    message: { role: "user", content: "go", timestamp: 10 },
+  });
+  staggeredHandlers.get("context")!({ messages: [] }, staggeredCtx);
   const wireStaggered = staggeredHandlers.get("context_with_system")!({
     messages: [
       { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("mcp__X"), mkTool("mcp__Y")], timestamp: 1 },
       { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+      { role: "system", content: "", toolsRemoved: [{ name: "mcp__X" }], timestamp: 9 },
+      { role: "user", content: "go", timestamp: 10 },
     ],
   }, staggeredCtx);
   assert.deepEqual(wireStaggered.messages[0].toolsAdded.map((t: any) => t.name), ["read", "tool_search", "mcp__Y"]);
+
+  // 10. Unfulfilled CLI override (--tools +mcp__Y while offline for Turn 1) must NOT be persisted as retention on next restart without +mcp__Y
+  const hNoPersistCli = runHarness({
+    argv: ["--tools", "+mcp__Y"],
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: [],
+    prunedDeferred: ["mcp__Y"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): none. "
+      + "Pruned 1 idle deferred tool(s); use tool_search if needed.",
+  });
+  hNoPersistCli.handlers.get("session_start")!({}, hNoPersistCli.ctx);
+  // Turn 1 completes while mcp__Y stayed offline; now restart WITHOUT --tools +mcp__Y while mcp__Y IS online.
+  hNoPersistCli.entries.push({
+    id: "m1", type: "message", parentId: hNoPersistCli.entries.at(-1)?.id ?? null, timestamp: "2026-01-01T00:01:00Z",
+    message: { role: "user", content: "hi", timestamp: 20 },
+  });
+  const restartHandlers = new Map<string, (...args: any[]) => any>();
+  let restartActive = ["read", "tool_search"];
+  const restartTools = [
+    ...hNoPersistCli.tools,
+    { name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
+  ];
+  createToolSearchExtension({ getArgv: () => [] })({
+    on: (name: string, fn: any) => restartHandlers.set(name, fn),
+    registerTool() {},
+    getAllTools: () => [...restartTools],
+    getActiveTools: () => [...restartActive],
+    setActiveTools: (next: string[]) => { restartActive = [...next]; },
+  } as any);
+  restartHandlers.get("session_start")!({}, hNoPersistCli.ctx);
+  assert.deepEqual(restartActive, ["read", "tool_search"],
+    "unfulfilled one-time --tools +mcp__Y override must not persist into pendingRetained across a restart without +mcp__Y");
 
   // Direct unit check on parseResumeToolFlags (replacement semantics for repeated --tools / --exclude-tools)
   const flags = parseResumeToolFlags([

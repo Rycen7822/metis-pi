@@ -384,17 +384,22 @@ export function extractEvidenceWindow(
       let resultDigest: string;
       if (typeof detailRec["goalResultDigest"] === "string") {
         resultDigest = detailRec["goalResultDigest"];
-      } else if (digestCache?.has(entry.id)) {
-        resultDigest = digestCache.get(entry.id)!;
-      } else {
-        resultDigest = toolResultDigest(toolName, isError, rawText, details, message.content);
-        if (digestCache) {
-          if (digestCache.size >= MAX_RESULT_DIGEST_CACHE) {
-            const oldest = digestCache.keys().next().value;
-            if (oldest !== undefined) digestCache.delete(oldest);
+      } else if (hasNonTextContent(message.content)) {
+        const cached = digestCache?.get(entry.id);
+        if (cached !== undefined) {
+          resultDigest = cached;
+        } else {
+          resultDigest = toolResultDigest(toolName, isError, rawText, details, message.content);
+          if (digestCache) {
+            if (digestCache.size >= MAX_RESULT_DIGEST_CACHE) {
+              const oldest = digestCache.keys().next().value;
+              if (oldest !== undefined) digestCache.delete(oldest);
+            }
+            digestCache.set(entry.id, resultDigest);
           }
-          digestCache.set(entry.id, resultDigest);
         }
+      } else {
+        resultDigest = toolResultDigest(toolName, isError, rawText, details);
       }
       const callId = typeof message.toolCallId === "string" ? message.toolCallId : undefined;
       const idx = callId ? toolIndexById.get(callId) : undefined;
