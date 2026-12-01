@@ -85,14 +85,18 @@ export function createSearchActions(runtime: SearchRuntime, toolName: string): R
       try {
         signal?.throwIfAborted();
         runtime.assertCurrent(scope);
-        const notices = searchNotices(lease);
+        const notices = await searchNotices(lease);
+        signal?.throwIfAborted();
+        runtime.assertCurrent(scope);
         const pageSize = Math.min(positiveLimit(request.limit, DEFAULT_FIND_LIMIT), FIND_PAGE_SIZE_MAX);
         const pattern = request.pattern!;
         const pageIndex = resumed?.nextPageIndex ?? 0;
         let snapshot = resumed?.snapshot;
         if (!snapshot) {
           const query = buildQuery(lease.constraint, pattern, request.exclude, lease.root);
-          const searched = lease.finder.fileSearch(query, { offset: 0, pageSize });
+          const searched = await lease.finder.fileSearch(query, { offset: 0, pageSize });
+          signal?.throwIfAborted();
+          runtime.assertCurrent(scope);
           if (!searched.ok) throw new Error(searched.error);
           snapshot = searched.value;
           if (snapshot.totalMatched > FIND_SNAPSHOT_LIMIT)
@@ -100,7 +104,9 @@ export function createSearchActions(runtime: SearchRuntime, toolName: string): R
           if (snapshot.items.length < snapshot.totalMatched && !isWeakFind(snapshot, pattern)) {
             // Native offset queries can reorder ties. Even page one must come
             // from the same complete snapshot as every later page.
-            const captured = lease.finder.fileSearch(query, { offset: 0, pageSize: snapshot.totalMatched });
+            const captured = await lease.finder.fileSearch(query, { offset: 0, pageSize: snapshot.totalMatched });
+            signal?.throwIfAborted();
+            runtime.assertCurrent(scope);
             if (!captured.ok) throw new Error(captured.error);
             if (captured.value.totalMatched !== snapshot.totalMatched || captured.value.items.length !== snapshot.totalMatched)
               throw new Error("Find index changed during snapshot creation. Retry or narrow the query; no partial pagination was created.");
@@ -159,21 +165,27 @@ export function createSearchActions(runtime: SearchRuntime, toolName: string): R
       try {
         signal?.throwIfAborted();
         runtime.assertCurrent(scope);
-        const notices = searchNotices(lease);
+        const notices = await searchNotices(lease);
+        signal?.throwIfAborted();
+        runtime.assertCurrent(scope);
         const pageSize = Math.min(positiveLimit(request.limit, DEFAULT_GREP_LIMIT), GREP_PAGE_SIZE_MAX);
         const context = mode === "fuzzy" ? 0 : clampContext(request.context);
         const query = resumed?.query ?? buildQuery(lease.constraint, "", request.exclude, lease.root);
         const options = { mode, smartCase: request.caseSensitive !== true, maxMatchesPerFile: MATCHES_PER_FILE,
           pageSize, beforeContext: context, afterContext: context, timeBudgetMs: GREP_TIME_BUDGET_MS };
-        let page = contentPage(lease.finder, cursor => searchContent(lease.finder, pattern, query, { ...options, cursor }),
+        let page = await contentPage(lease.finder, cursor => searchContent(lease.finder, pattern, query, { ...options, cursor }),
           pageSize, resumed?.progress);
+        signal?.throwIfAborted();
+        runtime.assertCurrent(scope);
         // Fuzzy suggestions are optional; limit them to unambiguous identifiers,
         // rather than treating phrases or punctuation as typo candidates.
         if (!page.result.items.length && !page.progress && !resumed && mode === "plain" && /^[\p{L}\p{N}_-]+$/u.test(pattern)) {
-          const fuzzy = searchContent(lease.finder, pattern, query, { ...options,
+          const fuzzy = await searchContent(lease.finder, pattern, query, { ...options,
             mode: "fuzzy", cursor: null, beforeContext: 0, afterContext: 0 });
+          signal?.throwIfAborted();
+          runtime.assertCurrent(scope);
           if (fuzzy.ok && fuzzy.value.indexVersion === page.result.indexVersion && fuzzy.value.items.length) {
-            page = contentPage(lease.finder, () => fuzzy, pageSize);
+            page = await contentPage(lease.finder, async () => fuzzy, pageSize);
             mode = "fuzzy";
           }
         }
@@ -220,14 +232,18 @@ export function createSearchActions(runtime: SearchRuntime, toolName: string): R
       try {
         signal?.throwIfAborted();
         runtime.assertCurrent(scope);
-        const notices = searchNotices(lease);
+        const notices = await searchNotices(lease);
+        signal?.throwIfAborted();
+        runtime.assertCurrent(scope);
         const pageSize = Math.min(positiveLimit(request.limit, DEFAULT_GREP_LIMIT), GREP_PAGE_SIZE_MAX);
         const context = clampContext(request.context);
         const query = resumed?.query ?? [buildQuery(lease.constraint, "", request.exclude, lease.root), request.constraints].filter(Boolean).join(" ");
-        const page = contentPage(lease.finder, cursor => searchContent(lease.finder, request.patterns!, query, {
+        const page = await contentPage(lease.finder, cursor => searchContent(lease.finder, request.patterns!, query, {
           maxMatchesPerFile: MATCHES_PER_FILE, pageSize, smartCase: request.caseSensitive !== true, cursor,
           beforeContext: context, afterContext: context, timeBudgetMs: GREP_TIME_BUDGET_MS,
         }), pageSize, resumed?.progress);
+        signal?.throwIfAborted();
+        runtime.assertCurrent(scope);
         const formatted = contentPageResult(page, notices);
         let cursor: string | undefined;
         if (page.progress) {
@@ -254,9 +270,9 @@ export function createSearchActions(runtime: SearchRuntime, toolName: string): R
   return new Map<string, ActionTool>([["find", find], ["grep", grep], ["multi_grep", multi], ["semantic", createSemanticAction(runtime, toolName)]]);
 }
 
-function searchNotices(lease: SearchLease): string[] {
+async function searchNotices(lease: SearchLease): Promise<string[]> {
   const notices = lease.auxiliary ? [`Search root: ${lease.root}`] : [];
-  const progress = lease.finder.getScanProgress();
+  const progress = await lease.finder.getScanProgress();
   if (!progress.ok) throw new Error(progress.error);
   if (!progress.value.isScanning && progress.value.scanError) throw new Error(progress.value.scanError);
   if (!progress.value.isReady) {
@@ -270,7 +286,7 @@ function searchNotices(lease: SearchLease): string[] {
 }
 
 /** Both content actions expose the same collection limits and display status. */
-function contentPageResult(page: ReturnType<typeof contentPage>, notices: string[]) {
+function contentPageResult(page: Awaited<ReturnType<typeof contentPage>>, notices: string[]) {
   const { result, cappedFiles } = page;
   const nativeMultilineLimited = result.nativeMultilineLimited === true;
   const nativeOutputTruncated = result.nativeOutputTruncated === true;

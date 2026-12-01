@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { FileFinderApi, GrepMode, SearchResult } from "./native/binding/api.ts";
+import type { GrepMode, SearchResult } from "./native/binding/api.ts";
+import type { AsyncFileFinderApi } from "./native/daemon-client.ts";
 import type { ContentProgress } from "./native/content.ts";
 
 export const FIND_SNAPSHOT_LIMIT = 10_000;
@@ -20,7 +21,7 @@ interface BaseCursor {
   scope: string;
   root: string;
   auxiliary: boolean;
-  finder: FileFinderApi;
+  finder: AsyncFileFinderApi;
   request: SearchRequest;
 }
 export type SearchCursor = BaseCursor & (
