@@ -278,10 +278,8 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       cachedRetention = { sessionId, compactionId, record: reconciled, baseNotice };
     };
 
-    const flushPendingRetained = (ctx?: ExtensionContext): { readonly added: readonly string[]; readonly pruned: ReadonlySet<string> } => {
-      if (pendingRetained.size === 0 && pendingPruned.size === 0 && pendingKeepAllowed.size === 0) {
-        return { added: [], pruned: new Set() };
-      }
+    const flushPendingRetained = (ctx?: ExtensionContext): void => {
+      if (pendingRetained.size === 0 && pendingPruned.size === 0 && pendingKeepAllowed.size === 0) return;
       const tools = pi.getAllTools();
       const allByName = new Map(tools.map(tool => [tool.name, tool]));
       const deferredByName = deferredToolNames(tools);
@@ -309,7 +307,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         if (shouldActivate && info.exposure !== "hidden" && !currentSet.has(name)) ready.push(name);
         if (shouldActivate || currentSet.has(name)) keepChanged = true;
       }
-      if (ready.length === 0 && toPrune.size === 0 && !keepChanged) return { added: [], pruned: toPrune };
+      if (ready.length === 0 && toPrune.size === 0 && !keepChanged) return;
       if (ready.length > 0 || toPrune.size > 0) {
         const nextActive = [
           ...current.filter(name => !toPrune.has(name)),
@@ -342,7 +340,6 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
           );
         }
       }
-      return { added: ready, pruned: toPrune };
     };
 
     pi.on("session_start", (_event, ctx) => {
@@ -371,20 +368,39 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
 
     pi.on("before_agent_start", (event, ctx) => {
       if (!owned(pi.getAllTools().find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
-      const flushed = flushPendingRetained(ctx);
-      const selected = event?.systemPromptOptions?.selectedTools;
-      if (!Array.isArray(selected)) return;
-      const deferredAdds: string[] = [];
-      for (const name of pendingRetained) deferredAdds.push(name);
-      for (const [name, shouldActivate] of pendingKeepAllowed) {
-        if (shouldActivate) deferredAdds.push(name);
-      }
-      if (deferredAdds.length === 0 && pendingPruned.size === 0) return;
-      const nextSelected = selected.filter(name => !pendingPruned.has(name) && !flushed.pruned.has(name));
-      for (const name of [...flushed.added, ...deferredAdds]) {
-        if (!nextSelected.includes(name)) nextSelected.push(name);
-      }
-      event.systemPromptOptions.selectedTools = nextSelected;
+      const opts = event?.systemPromptOptions;
+      const selectedBefore = Array.isArray(opts?.selectedTools) ? [...opts.selectedTools] : undefined;
+      const activeBefore = pi.getActiveTools();
+      flushPendingRetained(ctx);
+      if (!opts || !selectedBefore) return;
+      if (pendingRetained.size === 0 && pendingPruned.size === 0 && pendingKeepAllowed.size === 0) return;
+      const activeBeforeSet = new Set(activeBefore);
+      const selectedBeforeSet = new Set(selectedBefore);
+      const earlierAdded = selectedBefore.filter(name => !activeBeforeSet.has(name));
+      const earlierRemoved = new Set(activeBefore.filter(name => !selectedBeforeSet.has(name)));
+      let inGetter = false;
+      Object.defineProperty(opts, "selectedTools", {
+        configurable: true,
+        enumerable: true,
+        get() {
+          if (!inGetter) {
+            inGetter = true;
+            try { flushPendingRetained(ctx); } finally { inGetter = false; }
+          }
+          const live = pi.getActiveTools();
+          if (earlierAdded.length === 0 && earlierRemoved.size === 0) return live;
+          const merged = live.filter(name => !earlierRemoved.has(name));
+          for (const name of earlierAdded) {
+            if (!merged.includes(name)) merged.push(name);
+          }
+          return merged;
+        },
+        set(next: string[]) {
+          Object.defineProperty(opts, "selectedTools", {
+            value: next, writable: true, enumerable: true, configurable: true,
+          });
+        },
+      });
     });
 
     pi.on("session_compact", (event, ctx) => {

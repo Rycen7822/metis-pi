@@ -729,12 +729,14 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   staggeredHandlers.get("before_agent_start")!({ systemPromptOptions: promptOptions }, staggeredCtx);
   assert.deepEqual(staggeredActive, ["read", "tool_search"]);
   assert.equal(sdkPending.size, 0);
-  // Later before_agent_start handler awaits MCP server 2 and registers mcp__Y (sdkPending is empty so SDK doesn't activate Y).
+  // Later before_agent_start handler registers BOTH staggered +mcp__Y AND unrelated default-active mcp__Z.
   registerSdkMcp("mcp__Y");
-  // Pi's _preparePromptAndToolLoadout applies edited systemPromptOptions.selectedTools against registered tools before declareToolChanges.
+  staggeredTools.push({ name: "mcp__Z", exposure: "direct", sourceInfo: { path: "/mcp" }, parameters: {} });
+  staggeredActive.push("mcp__Z");
+  // Pi reads systemPromptOptions.selectedTools AFTER all before_agent_start handlers finish, BEFORE declareToolChanges.
   staggeredActive = promptOptions.selectedTools.filter(name => staggeredTools.some(t => t.name === name));
-  assert.deepEqual(staggeredActive, ["read", "tool_search", "mcp__Y"],
-    "first provider request loadout must already include staggered +mcp__Y before declareToolChanges snapshots it");
+  assert.deepEqual(staggeredActive, ["read", "tool_search", "mcp__Z", "mcp__Y"],
+    "first provider request loadout must keep BOTH unrelated late default-active mcp__Z AND staggered +mcp__Y");
   // Pi appends Turn 1 user message and toolsRemoved:[mcp__X] (NOT mcp__Y!), then fires context -> context_with_system.
   staggeredEntries.push({
     id: "u1", type: "message", parentId: staggeredEntries.at(-1)?.id ?? null, timestamp: "2026-01-01T00:00:10Z",
@@ -745,11 +747,31 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
     messages: [
       { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("mcp__X"), mkTool("mcp__Y")], timestamp: 1 },
       { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
-      { role: "system", content: "", toolsRemoved: [{ name: "mcp__X" }], timestamp: 9 },
+      { role: "system", content: "", toolsAdded: [mkTool("mcp__Z")], toolsRemoved: [{ name: "mcp__X" }], timestamp: 9 },
       { role: "user", content: "go", timestamp: 10 },
     ],
   }, staggeredCtx);
   assert.deepEqual(wireStaggered.messages[0].toolsAdded.map((t: any) => t.name), ["read", "tool_search", "mcp__Y"]);
+
+  // 9b. Unrelated default-active mcp__Z survives even when retained mcp__Y stays offline during before_agent_start
+  const hOfflineY = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__Y"],
+    prunedDeferred: [],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+  });
+  hOfflineY.handlers.get("session_start")!({}, hOfflineY.ctx);
+  const optsOfflineY = { selectedTools: [...hOfflineY.getActive()] };
+  hOfflineY.handlers.get("before_agent_start")!({ systemPromptOptions: optsOfflineY }, hOfflineY.ctx);
+  hOfflineY.tools.push({ name: "mcp__Z", exposure: "direct", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hOfflineY.setActive(["read", "tool_search", "mcp__Z"]);
+  assert.deepEqual(optsOfflineY.selectedTools, ["read", "tool_search", "mcp__Z"],
+    "unrelated default-active mcp__Z registered by a later start handler must not be deactivated while mcp__Y is offline");
 
   // 10. Unfulfilled CLI override (--tools +mcp__Y while offline for Turn 1) must NOT be persisted as retention on next restart without +mcp__Y
   const hNoPersistCli = runHarness({

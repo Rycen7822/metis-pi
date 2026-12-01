@@ -76,26 +76,6 @@ const GoalParams = Type.Object({
   reason: Type.Optional(Type.String({ description: "Optional factual reason for action=update or action=resume." })),
 });
 
-function parseNestedCallSequence(callId: string): number[] | undefined {
-  const slash = callId.indexOf("/");
-  if (slash < 0) return undefined;
-  const parts = callId.slice(slash + 1).split("/");
-  const nums: number[] = [];
-  for (const part of parts) {
-    if (!/^[1-9]\d*$/.test(part)) return undefined;
-    nums.push(Number(part));
-  }
-  return nums;
-}
-
-function compareNestedSequence(a: readonly number[], b: readonly number[]): number {
-  const len = Math.min(a.length, b.length);
-  for (let i = 0; i < len; i++) {
-    if (a[i]! !== b[i]!) return a[i]! - b[i]!;
-  }
-  return a.length - b.length;
-}
-
 function escapeXmlText(input: string): string {
   return input.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
@@ -322,10 +302,8 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     let judgeAbortReason: "escape" | "input" | undefined;
     let gateAbort: AbortController | undefined;
     let gateVersion = 0;
-    const pendingNestedMeta = new Map<string, {
-      reservedIds: Set<string>;
-      entries: Map<string, { failed: boolean; digest: string; seq?: number[] }>;
-    }>();
+    const MAX_PENDING_NESTED_IN_MEMORY = 4096;
+    const pendingNestedMeta = new Map<string, Map<string, { failed: boolean; digest: string }>>();
     const sessionResultDigests = new Map<string, string>();
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     let parkedSubagentCount = 0;
@@ -929,22 +907,46 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       state.startTurn();
     });
 
-    const ensureNestedMeta = (rootId: string) => {
-      let meta = pendingNestedMeta.get(rootId);
-      if (!meta) {
-        meta = { reservedIds: new Set(), entries: new Map() };
-        pendingNestedMeta.set(rootId, meta);
+    const attachRecordedNestedMetadata = (message: unknown): void => {
+      if (!message || typeof message !== "object") return;
+      const msg = message as {
+        role?: unknown; toolName?: unknown; toolCallId?: unknown; details?: unknown;
+        nestedCalls?: { calls?: Array<{ id?: unknown }> };
+      };
+      if (msg.role !== "toolResult" || msg.toolName !== "codemode" || typeof msg.toolCallId !== "string") return;
+      const entries = pendingNestedMeta.get(msg.toolCallId);
+      if (!entries) return;
+      pendingNestedMeta.delete(msg.toolCallId);
+      const recordedCalls = Array.isArray(msg.nestedCalls?.calls) ? msg.nestedCalls.calls : [];
+      if (recordedCalls.length === 0) return;
+      const failedIds: string[] = [];
+      const digests: Record<string, string> = {};
+      for (const call of recordedCalls) {
+        const id = typeof call?.id === "string" ? call.id : "";
+        const item = id ? entries.get(id) : undefined;
+        if (!item) continue;
+        if (item.failed) failedIds.push(id);
+        digests[id] = item.digest;
       }
-      return meta;
+      if (failedIds.length === 0 && Object.keys(digests).length === 0) return;
+      const base = msg.details && typeof msg.details === "object" && !Array.isArray(msg.details)
+        ? msg.details as Record<string, unknown>
+        : {};
+      msg.details = {
+        ...base,
+        ...(failedIds.length > 0 ? { goalFailedNestedIds: failedIds } : {}),
+        ...(Object.keys(digests).length > 0 ? { goalNestedResultDigests: digests } : {}),
+      };
     };
 
-    pi.on("tool_execution_start", event => {
+    pi.on("message_start", event => {
       if (!inAgentTurn || state.current?.status !== "active") return;
-      const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
-      if (!callId.includes("/")) return;
-      const meta = ensureNestedMeta(callId.slice(0, callId.indexOf("/")));
-      // Pi emits tool_execution_start immediately after NestedCallRecorder.start(), matching exact 256-slot reservation order.
-      if (meta.reservedIds.size < MAX_NESTED_CALL_METADATA) meta.reservedIds.add(callId);
+      attachRecordedNestedMetadata(event.message);
+    });
+
+    pi.on("message_end", event => {
+      if (!inAgentTurn || state.current?.status !== "active") return;
+      attachRecordedNestedMetadata(event.message);
     });
 
     pi.on("tool_call", (event, ctx) => {
@@ -981,41 +983,23 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
       if (callId.includes("/")) {
         const rootId = callId.slice(0, callId.indexOf("/"));
-        const meta = ensureNestedMeta(rootId);
-        const seq = parseNestedCallSequence(callId);
-        if (meta.reservedIds.size > 0) {
-          if (!meta.reservedIds.has(callId)) return;
-        } else {
-          if (seq && seq.reduce((sum, n) => sum + n, 0) > MAX_NESTED_CALL_METADATA) return;
-          if (!meta.entries.has(callId) && meta.entries.size >= MAX_NESTED_CALL_METADATA) {
-            if (!seq) return;
-            let worstKey: string | undefined;
-            let worstSeq: number[] | undefined;
-            for (const [key, item] of meta.entries) {
-              if (!item.seq) { worstKey = key; worstSeq = undefined; break; }
-              if (!worstSeq || compareNestedSequence(item.seq, worstSeq) > 0) {
-                worstKey = key;
-                worstSeq = item.seq;
-              }
-            }
-            if (!worstKey || (worstSeq && compareNestedSequence(seq, worstSeq) >= 0)) return;
-            meta.entries.delete(worstKey);
-          }
-        }
+        let entries = pendingNestedMeta.get(rootId);
+        if (!entries) { entries = new Map(); pendingNestedMeta.set(rootId, entries); }
+        if (!entries.has(callId) && entries.size >= MAX_PENDING_NESTED_IN_MEMORY) return;
         const failed = isToolResultFailed(event.toolName, event.isError === true, event.details, text);
         const digest = toolResultDigest(event.toolName, failed, text, event.details, event.content);
-        meta.entries.set(callId, { failed, digest, ...(seq ? { seq } : {}) });
+        entries.set(callId, { failed, digest });
         return;
       }
       const hasMedia = hasNonTextContent(event.content);
-      const nestedMeta = event.toolName === "codemode" && callId ? pendingNestedMeta.get(callId) : undefined;
-      const nestedEntries = nestedMeta?.entries;
-      if (!nestedEntries?.size && !hasMedia) return;
+      const nestedEntries = event.toolName === "codemode" && callId ? pendingNestedMeta.get(callId) : undefined;
+      const inlineNested = Boolean(nestedEntries && nestedEntries.size > 0 && nestedEntries.size <= MAX_NESTED_CALL_METADATA);
+      if (!inlineNested && !hasMedia) return;
       const base = event.details && typeof event.details === "object" && !Array.isArray(event.details)
         ? event.details as Record<string, unknown>
         : {};
       const nextDetails: Record<string, unknown> = { ...base };
-      if (nestedEntries?.size) {
+      if (inlineNested && nestedEntries) {
         pendingNestedMeta.delete(callId);
         const failedIds: string[] = [];
         const digests: Record<string, string> = {};

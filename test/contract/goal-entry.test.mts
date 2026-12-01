@@ -1445,14 +1445,11 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
   assert.equal((await h7.tool("get")).details.goal.status, "complete",
     "adding passing --every-turn prerequisite during slow on_done must restart from every_turn without consuming a false failure");
 
-  // 8. Nested metadata tracks Pi's start-order 256-call window and hashes non-text image payloads without journaling raw bytes
+  // 8. Nested metadata filters against Pi's authoritative message.nestedCalls (even past 256 calls / reordered hooks)
   const h8 = makeHost(t, { runtime: { configOverride: { judge: judgeOff } } });
   await h8.command("track nested exec failure");
   await h8.fire("agent_start", {}, h8.ctx);
-  // Start cm-race/1 (slow success) first, then cm-race/2..258 (fast failures), finish 2..258 before 1.
-  for (let i = 1; i <= 258; i++) {
-    await h8.fire("tool_call", { toolName: "exec_command", toolCallId: `cm-race/${i}`, input: { cmd: `c${i}` } }, h8.ctx);
-  }
+  // Start cm-race/1 (slow success) first, finish 2..258 failing before 1 succeeds; Pi recorder keeps 1..256.
   for (let i = 2; i <= 258; i++) {
     await h8.fire("tool_result", {
       toolName: "exec_command", toolCallId: `cm-race/${i}`, isError: false,
@@ -1465,14 +1462,24 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
     content: [{ type: "text", text: "Process exited with code 0\nOutput:\nok" }],
     details: { exit_code: 0, output: "ok" },
   }, h8.ctx);
-  const cmRes = await h8.fire("tool_result", {
+  await h8.fire("tool_result", {
     toolName: "codemode", toolCallId: "cm-race", isError: false,
     content: [{ type: "text", text: "ok" }], details: { ok: true },
   }, h8.ctx);
-  assert.equal(cmRes?.details?.goalFailedNestedIds?.length, 255, "start-order 256 window keeps failures 2..256 and drops 257..258");
-  assert.ok(!cmRes?.details?.goalFailedNestedIds?.includes("cm-race/1"), "slow succeeding cm-race/1 must not be marked failed");
-  assert.equal(Object.keys(cmRes?.details?.goalNestedResultDigests ?? {}).length, 256);
-  assert.ok(typeof cmRes?.details?.goalNestedResultDigests?.["cm-race/1"] === "string");
+  const raceMsg: any = {
+    role: "toolResult", toolCallId: "cm-race", toolName: "codemode", isError: false,
+    content: [{ type: "text", text: "ok" }], details: { ok: true }, timestamp: 1050,
+    nestedCalls: {
+      calls: Array.from({ length: 256 }, (_, k) => ({
+        id: `cm-race/${k + 1}`, name: "exec_command", arguments: { cmd: `c${k + 1}` }, status: "ok",
+      })),
+    },
+  };
+  await h8.fire("message_start", { message: raceMsg }, h8.ctx);
+  assert.equal(raceMsg.details?.goalFailedNestedIds?.length, 255, "recorder-filtered metadata keeps failures 2..256 and drops 257..258");
+  assert.ok(!raceMsg.details?.goalFailedNestedIds?.includes("cm-race/1"), "slow succeeding cm-race/1 must not be marked failed");
+  assert.equal(Object.keys(raceMsg.details?.goalNestedResultDigests ?? {}).length, 256);
+  assert.ok(typeof raceMsg.details?.goalNestedResultDigests?.["cm-race/1"] === "string");
   const usage = {
     input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
@@ -1486,23 +1493,13 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
         content: [{ type: "toolCall", id: "cm-race", name: "codemode", arguments: { code: "run()" } }],
       },
     },
-    {
-      type: "message", id: "rr1", parentId: "ra1", timestamp: new Date(1050).toISOString(),
-      message: {
-        role: "toolResult", toolCallId: "cm-race", toolName: "codemode", isError: false,
-        content: [{ type: "text", text: "ok" }], details: cmRes?.details, timestamp: 1050,
-        nestedCalls: {
-          calls: Array.from({ length: 256 }, (_, k) => ({
-            id: `cm-race/${k + 1}`, name: "exec_command", arguments: { cmd: `c${k + 1}` }, status: "ok",
-          })),
-        },
-      },
-    },
+    { type: "message", id: "rr1", parentId: "ra1", timestamp: new Date(1050).toISOString(), message: raceMsg },
   ] as any);
   assert.equal(raceWin.latestTurn?.isOnlyFailedExec, false, "slow succeeding first call prevents false isOnlyFailedExec");
   assert.equal(raceWin.latestTurn?.hasRealProgress, true);
 
-  // Async hook delay: requests 2..258 arrive and fail BEFORE request 1 arrives and fails -> recorder slot 1 is still captured.
+  // Concurrent async listener delay + nested scope: Pi recorded 1..256 (omitting 257, 258, and late 1/1),
+  // even though 2..258 and 1/1 arrived before 1. message_start filters against authoritative message.nestedCalls!
   for (let i = 2; i <= 258; i++) {
     await h8.fire("tool_result", {
       toolName: "exec_command", toolCallId: `cm-delay/${i}`, isError: false,
@@ -1511,17 +1508,33 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
     }, h8.ctx);
   }
   await h8.fire("tool_result", {
+    toolName: "read", toolCallId: "cm-delay/1/1", isError: false, content: [{ type: "text", text: "late nested" }],
+  }, h8.ctx);
+  await h8.fire("tool_result", {
     toolName: "exec_command", toolCallId: "cm-delay/1", isError: false,
     content: [{ type: "text", text: "Process exited with code 1\nOutput:\nfail 1" }],
     details: { exit_code: 1, output: "fail 1" },
   }, h8.ctx);
-  const delayRes = await h8.fire("tool_result", {
-    toolName: "codemode", toolCallId: "cm-delay", isError: false,
-    content: [{ type: "text", text: "ok" }], details: {},
+  await h8.fire("tool_result", {
+    toolName: "codemode", toolCallId: "cm-delay", isError: false, content: [{ type: "text", text: "ok" }], details: {},
   }, h8.ctx);
-  assert.equal(delayRes?.details?.goalFailedNestedIds?.length, 256);
-  assert.ok(delayRes?.details?.goalFailedNestedIds?.includes("cm-delay/1"),
-    "delayed recorder slot #1 must still be captured even after 2..258 arrive first");
+  const delayMsg: any = {
+    role: "toolResult", toolCallId: "cm-delay", toolName: "codemode", isError: false,
+    content: [{ type: "text", text: "ok" }], details: {}, timestamp: 2050,
+    nestedCalls: {
+      calls: Array.from({ length: 256 }, (_, k) => ({
+        id: `cm-delay/${k + 1}`, name: "exec_command", arguments: { cmd: `c${k + 1}` }, status: "ok",
+      })),
+    },
+  };
+  await h8.fire("message_start", { message: delayMsg }, h8.ctx);
+  assert.equal(delayMsg.details?.goalFailedNestedIds?.length, 256);
+  assert.ok(delayMsg.details?.goalFailedNestedIds?.includes("cm-delay/1"),
+    "delayed recorder slot #1 must be preserved regardless of listener arrival order");
+  assert.equal(delayMsg.details?.goalNestedResultDigests?.["cm-delay/1/1"], undefined,
+    "unrecorded late nested-scope call /1/1 must not appear in persisted digests");
+  assert.ok(typeof delayMsg.details?.goalNestedResultDigests?.["cm-delay/256"] === "string",
+    "recorded slot #256 must not be evicted by late /1/1");
   const delayWin = extractEvidenceWindow([
     {
       type: "message", id: "da1", parentId: null, timestamp: new Date(2000).toISOString(),
@@ -1531,43 +1544,10 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
         content: [{ type: "toolCall", id: "cm-delay", name: "codemode", arguments: { code: "run()" } }],
       },
     },
-    {
-      type: "message", id: "dr1", parentId: "da1", timestamp: new Date(2050).toISOString(),
-      message: {
-        role: "toolResult", toolCallId: "cm-delay", toolName: "codemode", isError: false,
-        content: [{ type: "text", text: "ok" }], details: delayRes?.details, timestamp: 2050,
-        nestedCalls: {
-          calls: Array.from({ length: 256 }, (_, k) => ({
-            id: `cm-delay/${k + 1}`, name: "exec_command", arguments: { cmd: `c${k + 1}` }, status: "ok",
-          })),
-        },
-      },
-    },
+    { type: "message", id: "dr1", parentId: "da1", timestamp: new Date(2050).toISOString(), message: delayMsg },
   ] as any);
   assert.equal(delayWin.latestTurn?.isOnlyFailedExec, true);
   assert.equal(delayWin.latestTurn?.hasRealProgress, false);
-
-  // Nested-scope reservation order: /1 waits while /2../256 start, then /1/1 starts (slot 257 -> omitted by Pi recorder).
-  // tool_execution_start preserves /256 and drops /1/1 so changing /256's PNG is never evicted by late /1/1.
-  await h8.fire("tool_execution_start", { toolName: "codemode", toolCallId: "cm-scope/1", parentToolCallId: "cm-scope" }, h8.ctx);
-  for (let i = 2; i <= 256; i++) {
-    await h8.fire("tool_execution_start", { toolName: "read", toolCallId: `cm-scope/${i}`, parentToolCallId: "cm-scope" }, h8.ctx);
-  }
-  await h8.fire("tool_execution_start", { toolName: "read", toolCallId: "cm-scope/1/1", parentToolCallId: "cm-scope/1" }, h8.ctx);
-  await h8.fire("tool_result", {
-    toolName: "read", toolCallId: "cm-scope/1/1", isError: false, content: [{ type: "text", text: "late nested" }],
-  }, h8.ctx);
-  await h8.fire("tool_result", {
-    toolName: "read", toolCallId: "cm-scope/256", isError: false,
-    content: [{ type: "text", text: "Read image file [image/png]" }, { type: "image", mimeType: "image/png", data: "PNG_256_V1" }],
-  }, h8.ctx);
-  const scopeRes = await h8.fire("tool_result", {
-    toolName: "codemode", toolCallId: "cm-scope", isError: false, content: [{ type: "text", text: "ok" }], details: {},
-  }, h8.ctx);
-  assert.ok(typeof scopeRes?.details?.goalNestedResultDigests?.["cm-scope/256"] === "string",
-    "chronological reservation slot #256 must be preserved");
-  assert.equal(scopeRes?.details?.goalNestedResultDigests?.["cm-scope/1/1"], undefined,
-    "late nested-scope slot #257 (/1/1) must not evict slot #256");
 
   // Direct and nested image reads persist bounded digests without journaling raw image data.
   const directImgRes = await h8.fire("tool_result", {
