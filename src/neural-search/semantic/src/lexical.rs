@@ -1,6 +1,8 @@
 mod exact;
 
-pub(crate) use exact::{ExactIdentifierMatcher, exact_identifier_pattern};
+pub(crate) use exact::{
+    ExactIdentifierMatcher, exact_identifier_pattern, has_unicode_boundary_hazard,
+};
 
 use foldhash::fast::RandomState as FastHash;
 use regex::Regex;

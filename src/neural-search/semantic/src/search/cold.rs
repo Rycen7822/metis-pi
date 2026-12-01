@@ -1,3 +1,7 @@
+mod pipeline;
+
+pub(super) use pipeline::{PARALLEL_MIN_FILES, build_code_scope, probe_code_candidate, scan_scope};
+
 use super::{
     corpus::{ChunkReader, Corpus},
     scoring::{MAX_BATCH_DOCUMENTS, Scorer},

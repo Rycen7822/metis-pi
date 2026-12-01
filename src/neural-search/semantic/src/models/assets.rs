@@ -2,7 +2,6 @@
 //! The installed catalog is trusted like the runtime binary, never fetched from
 //! the model server. A runtime/catalog identifies one immutable artifact set.
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -12,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::ModelKind;
-use crate::{Result, request::offline_assets};
+use crate::{Result, digest::Sha256, request::offline_assets};
 mod temporary;
 use temporary::Temporary;
 
@@ -232,6 +231,17 @@ impl Assets {
             resolved: std::array::from_fn(|_| OnceCell::new()),
             _temporary: temporary,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_runtime_test(runtime: &Path) -> Self {
+        Self {
+            models: runtime.join("models"),
+            runtime: runtime.to_path_buf(),
+            catalog: OnceCell::new(),
+            resolved: std::array::from_fn(|_| OnceCell::new()),
+            _temporary: None,
+        }
     }
 
     fn catalog(&self) -> Result<&Catalog> {

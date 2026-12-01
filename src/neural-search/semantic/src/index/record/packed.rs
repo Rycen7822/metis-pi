@@ -415,7 +415,7 @@ fn decode_packed_metadata<'de>(
     scratch: &mut CountsScratch,
     exact: Option<&ExactIdentifierMatcher>,
 ) -> Result<(&'de str, usize, bool)> {
-    let text = std::str::from_utf8(data).map_err(|_| invalid("non-utf8 metadata"))?;
+    let text = simdutf8::basic::from_utf8(data).map_err(|_| invalid("non-utf8 metadata"))?;
     scratch.reset();
     let canonical = scan_canonical_chunk(text, content_bytes, &mut scratch.content, exact)
         .and_then(|(chunk, pos)| {
@@ -498,7 +498,7 @@ impl<'a> PackedRecord<'a> {
             read_usize(data, 56)?,
             decoder,
         )?;
-        let text = std::str::from_utf8(decoded).map_err(|_| invalid("non-utf8 metadata"))?;
+        let text = simdutf8::basic::from_utf8(decoded).map_err(|_| invalid("non-utf8 metadata"))?;
         if let Some((chunk, length)) =
             try_decode_canonical_query(text, content_bytes, scratch, exact, query, out_tfs)
         {

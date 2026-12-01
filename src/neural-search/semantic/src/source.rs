@@ -3,8 +3,7 @@ pub(crate) mod rg_input;
 pub(crate) mod snapshot;
 pub(crate) mod splitter;
 
-use crate::Result;
-use sha2::{Digest, Sha256};
+use crate::{Result, digest::sha256};
 use std::path::Path;
 
 pub struct SourceContents {
@@ -16,7 +15,7 @@ pub struct SourceContents {
 impl SourceContents {
     pub fn read(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)?;
-        let digest = Sha256::digest(&bytes).into();
+        let digest = sha256(&bytes);
         if bytes.contains(&0) {
             return Ok(Self {
                 text: String::new(),

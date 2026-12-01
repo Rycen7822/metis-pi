@@ -1,10 +1,12 @@
-//! Bounded ordered batches for fused Blink warm scans. Persistent scoped workers
-//! only decode and score; the caller commits rows, work and page release in order.
+//! Bounded ordered batches for Blink warm scans (fused 1-pass and 2-pass wide fallback).
+//! Persistent scoped workers only decode and score; the caller commits rows, work and
+//! page release in exact record order.
 use super::{
-    CorruptRecord, CountsScratch, Decoder, DocumentVector, ExactIdentifierMatcher, PackedRecord,
-    QueryTerms, Result, ScopeIndex, ScopeScan, pages, score_fused_one,
+    CorruptRecord, CountsScratch, Decoder, DocumentVector, ExactIdentifierMatcher, IndexFormat,
+    PackedRecord, QueryTerms, Result, ScopeIndex, ScopeScan, pages, score_fused_one,
+    score_two_pass_one,
 };
-use crate::{index::validation::workers, request};
+use crate::{index::validation::workers, request, source::snapshot::LaneBudget};
 use std::{
     mem::size_of,
     sync::{
@@ -23,15 +25,41 @@ fn lane_count(count: usize, per_lane: usize, lane: usize) -> usize {
     count.saturating_sub(lane * per_lane).min(per_lane)
 }
 
+#[derive(Clone, Copy)]
+enum Mode<'a> {
+    Fused {
+        query: &'a QueryTerms<'a>,
+        width: usize,
+    },
+    TwoPass {
+        average_length: f64,
+    },
+}
+
+impl Mode<'_> {
+    fn width(self) -> usize {
+        match self {
+            Mode::Fused { width, .. } => width,
+            Mode::TwoPass { .. } => 0,
+        }
+    }
+}
+
 #[derive(Default)]
 struct LaneBuf {
     cells: Vec<usize>,
+    lexical: Vec<f64>,
     points: Vec<Slot>,
 }
 impl LaneBuf {
     fn prepare(&mut self, count: usize, width: usize) {
         self.cells.clear();
-        self.cells.resize(count * width, 0);
+        self.lexical.clear();
+        if width > 0 {
+            self.cells.resize(count * width, 0);
+        } else {
+            self.lexical.resize(count, -0.0);
+        }
         self.points.clear();
         self.points.resize_with(count, || None);
     }
@@ -39,8 +67,12 @@ impl LaneBuf {
         if self.points.capacity() > max_rows {
             self.points = Vec::with_capacity(max_rows);
         }
-        if self.cells.capacity() > max_rows * width {
-            self.cells = Vec::with_capacity(max_rows * width);
+        if width > 0 {
+            if self.cells.capacity() > max_rows * width {
+                self.cells = Vec::with_capacity(max_rows * width);
+            }
+        } else if self.lexical.capacity() > max_rows {
+            self.lexical = Vec::with_capacity(max_rows);
         }
     }
 }
@@ -54,8 +86,7 @@ struct Worker<'scope> {
 
 struct Batch<'a, F> {
     index: &'a ScopeIndex,
-    query: &'a QueryTerms<'a>,
-    width: usize,
+    mode: Mode<'a>,
     exact: Option<&'a ExactIdentifierMatcher>,
     score: &'a F,
 }
@@ -63,32 +94,71 @@ impl<F: Fn(DocumentVector<'_>) -> Result<f64> + Sync> Batch<'_, F> {
     fn part(
         &self,
         start: usize,
-        rows: &mut [usize],
-        points: &mut [Slot],
+        buf: &mut LaneBuf,
         decoder: &mut Decoder,
         scratch: &mut CountsScratch,
     ) {
-        for (n, (row, point)) in rows.chunks_exact_mut(self.width).zip(points).enumerate() {
-            let result = (|| {
-                request::check()?;
-                let range = self.index.record_range(start + n)?;
-                let (record, length) = PackedRecord::open_for_query(
-                    &self.index.map[range],
-                    decoder,
-                    scratch,
-                    self.index.model,
-                    self.exact,
-                    self.query,
-                    &mut row[1..],
-                )
-                .map_err(CorruptRecord::wrap)?;
-                row[0] = length;
-                Ok((record.with_vector(self.score)?, record.exact_match))
-            })();
-            let failed = result.is_err();
-            *point = Some(result);
-            if failed {
-                break;
+        match self.mode {
+            Mode::Fused { query, width } => {
+                for (n, (row, point)) in buf
+                    .cells
+                    .chunks_exact_mut(width)
+                    .zip(&mut buf.points)
+                    .enumerate()
+                {
+                    let result = (|| {
+                        request::check()?;
+                        let range = self.index.record_range(start + n)?;
+                        let (record, length) = PackedRecord::open_for_query(
+                            &self.index.map[range],
+                            decoder,
+                            scratch,
+                            self.index.model,
+                            self.exact,
+                            query,
+                            &mut row[1..],
+                        )
+                        .map_err(CorruptRecord::wrap)?;
+                        row[0] = length;
+                        Ok((record.with_vector(self.score)?, record.exact_match))
+                    })();
+                    let failed = result.is_err();
+                    *point = Some(result);
+                    if failed {
+                        break;
+                    }
+                }
+            }
+            Mode::TwoPass { average_length } => {
+                for (n, (lex, point)) in
+                    buf.lexical.iter_mut().zip(&mut buf.points).enumerate()
+                {
+                    let result = (|| {
+                        request::check()?;
+                        let range = self.index.record_range(start + n)?;
+                        let mut score = -0.0;
+                        let record = PackedRecord::open(
+                            &self.index.map[range],
+                            decoder,
+                            scratch,
+                            self.index.model,
+                            self.exact,
+                            |length, counts| {
+                                score =
+                                    self.index.lexical_score_packed(counts, length, average_length);
+                                Ok(())
+                            },
+                        )
+                        .map_err(CorruptRecord::wrap)?;
+                        *lex = score;
+                        Ok((record.with_vector(self.score)?, record.exact_match))
+                    })();
+                    let failed = result.is_err();
+                    *point = Some(result);
+                    if failed {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -122,13 +192,7 @@ impl<'scope, 'env, F: Fn(DocumentVector<'_>) -> Result<f64> + Sync> Pool<'scope,
                                     None => decoder.insert(Decoder::new()?),
                                 };
                                 buf.prepare(count, width);
-                                batch.part(
-                                    start,
-                                    &mut buf.cells,
-                                    &mut buf.points,
-                                    dec,
-                                    &mut scratch,
-                                );
+                                batch.part(start, &mut buf, dec, &mut scratch);
                                 Ok(buf)
                             })();
                             let failed = res.is_err();
@@ -207,13 +271,8 @@ impl<'scope, 'env, F: Fn(DocumentVector<'_>) -> Result<f64> + Sync> Pool<'scope,
         }
         self.local
             .prepare(lane_count(count, per_lane, 0), self.width);
-        self.batch.part(
-            start,
-            &mut self.local.cells,
-            &mut self.local.points,
-            decoder,
-            scratch,
-        );
+        self.batch
+            .part(start, &mut self.local, decoder, scratch);
         for w in &mut self.workers[..dispatched] {
             match w.done.recv() {
                 Ok(Ok(buf)) => w.buf = Some(buf),
@@ -253,24 +312,38 @@ impl<F> Drop for Pool<'_, '_, F> {
 impl ScopeScan<'_> {
     pub(crate) fn code_scores(
         &mut self,
+        budget: &LaneBudget,
         score: impl Fn(DocumentVector<'_>) -> Result<f64> + Sync,
         mut accepted: impl FnMut(),
     ) -> Result<Vec<f64>> {
-        let mut scores = Vec::with_capacity(self.remaining());
-        let limit = request::computing_threads();
-        let staged = self
-            .index
-            .fused_terms
-            .as_ref()
-            .and_then(|(words, scratch)| {
-                let width = words.len() + 1;
-                let per_row = width
-                    .checked_mul(size_of::<usize>())?
-                    .checked_add(size_of::<Slot>())?;
+        if let IndexFormat::V09(v09) = &self.index.format {
+            let (scores, workers, batches) = v09.score_code_vectors(
+                &self.index.map,
+                self.index.count,
+                budget,
+                &score,
+                &mut accepted,
+            )?;
+            self.next_id = self.index.count;
+            self.workers = workers;
+            self.batches = batches;
+            return Ok(scores);
+        }
+        let remaining = self.remaining();
+        let mut scores = Vec::with_capacity(remaining);
+        let limit = budget.limit();
+        let staged = if let Some((words, scratch)) = self.index.legacy().fused_terms.as_ref() {
+            let width = words.len() + 1;
+            let per_row = width
+                .checked_mul(size_of::<usize>())
+                .and_then(|n| n.checked_add(size_of::<Slot>()));
+            per_row.and_then(|per_row| {
                 let rows = (scratch.spare_bytes / per_row).min(MAX_BATCH_ROWS);
-                (self.remaining() >= MIN_RECORDS && limit > 1 && rows >= MIN_ROWS)
-                    .then_some((width, rows))
-            });
+                (remaining >= MIN_RECORDS && limit > 1 && rows >= MIN_ROWS).then_some((width, rows))
+            })
+        } else {
+            (remaining >= MIN_RECORDS && limit > 1).then_some((0, MAX_BATCH_ROWS))
+        };
         let Some((width, rows)) = staged else {
             while self.remaining() != 0 {
                 request::check()?;
@@ -281,15 +354,23 @@ impl ScopeScan<'_> {
         };
         self.batches = 0;
         let index = self.index;
-        let query = self
-            .query_terms
-            .as_ref()
-            .expect("fused scan owns query terms");
+        let mode = if width > 0 {
+            Mode::Fused {
+                query: self
+                    .query_terms
+                    .as_ref()
+                    .expect("fused scan owns query terms"),
+                width,
+            }
+        } else {
+            Mode::TwoPass {
+                average_length: self.average_length,
+            }
+        };
         let exact_pattern = self.exact_pattern.as_ref();
         let batch = Batch {
             index,
-            query,
-            width,
+            mode,
             exact: exact_pattern,
             score: &score,
         };
@@ -298,18 +379,20 @@ impl ScopeScan<'_> {
             counts_scratch,
             statistics,
             query_tfs,
+            lexical_out,
+            average_length,
             exact_set,
             released,
             next_id,
             workers_used,
             batches,
         ) = (
-            &mut self.decoder,
+            self.decoder.as_mut().expect("legacy scan owns decoder"),
             &mut self.counts_scratch,
-            self.statistics
-                .as_mut()
-                .expect("fused scan owns statistics"),
+            &mut self.statistics,
             &mut self.query_tfs,
+            &mut self.lexical,
+            self.average_length,
             &mut self.exact,
             &mut self.released,
             &mut self.next_id,
@@ -321,7 +404,7 @@ impl ScopeScan<'_> {
                 scope,
                 batch: &batch,
                 context: request::current(),
-                width,
+                width: mode.width(),
                 max_rows: rows,
                 local: LaneBuf::default(),
                 workers: Vec::with_capacity(limit.saturating_sub(1)),
@@ -331,29 +414,46 @@ impl ScopeScan<'_> {
                     request::check()?;
                     let start = *next_id;
                     let stop = start + rows.min(index.count - start);
+                    let avail = budget.available();
                     // Lookahead is only for admission; read in order on failure.
                     let admitted = index
                         .batch_end(start, stop)
                         .ok()
-                        .map(|(end, bytes)| (end, workers(end - start, bytes, limit)));
+                        .map(|(end, bytes)| (end, workers(end - start, bytes, avail)));
                     *batches += usize::from(admitted.is_some());
                     let end = admitted.map_or(index.count, |(end, _)| end);
                     let Some((_, lanes)) = admitted.filter(|&(_, lanes)| lanes > 1) else {
                         for id in start..end {
                             request::check()?;
-                            let value = score_fused_one(
-                                index,
-                                id,
-                                decoder,
-                                counts_scratch,
-                                exact_pattern,
-                                query,
-                                query_tfs,
-                                statistics,
-                                exact_set,
-                                released,
-                                &score,
-                            )?;
+                            let value = match mode {
+                                Mode::Fused { query, .. } => score_fused_one(
+                                    index,
+                                    id,
+                                    decoder,
+                                    counts_scratch,
+                                    exact_pattern,
+                                    query,
+                                    query_tfs,
+                                    statistics
+                                        .as_mut()
+                                        .expect("fused scan owns statistics"),
+                                    exact_set,
+                                    released,
+                                    &score,
+                                )?,
+                                Mode::TwoPass { .. } => score_two_pass_one(
+                                    index,
+                                    id,
+                                    decoder,
+                                    counts_scratch,
+                                    exact_pattern,
+                                    average_length,
+                                    lexical_out,
+                                    exact_set,
+                                    released,
+                                    &score,
+                                )?,
+                            };
                             scores.push(value);
                             *next_id += 1;
                             accepted();
@@ -369,20 +469,44 @@ impl ScopeScan<'_> {
                         } else {
                             pool.workers[lane - 1].buf.as_mut().expect("completed lane")
                         };
-                        for (row, point) in buf.cells.chunks_exact(width).zip(buf.points.drain(..))
-                        {
-                            request::check()?;
-                            statistics
-                                .push(row[0], row[1..].iter().copied())
-                                .map_err(CorruptRecord::wrap)?;
-                            let (value, exact) =
-                                point.ok_or("incomplete semantic scan batch")??;
-                            if exact {
-                                exact_set.insert(*next_id);
+                        match mode {
+                            Mode::Fused { width, .. } => {
+                                let stats = statistics
+                                    .as_mut()
+                                    .expect("fused scan owns statistics");
+                                for (row, point) in
+                                    buf.cells.chunks_exact(width).zip(buf.points.drain(..))
+                                {
+                                    request::check()?;
+                                    let (value, exact) =
+                                        point.ok_or("incomplete semantic scan batch")??;
+                                    stats
+                                        .push(row[0], row[1..].iter().copied())
+                                        .map_err(CorruptRecord::wrap)?;
+                                    if exact {
+                                        exact_set.insert(*next_id);
+                                    }
+                                    scores.push(value);
+                                    *next_id += 1;
+                                    accepted();
+                                }
                             }
-                            scores.push(value);
-                            *next_id += 1;
-                            accepted();
+                            Mode::TwoPass { .. } => {
+                                for (lex, point) in
+                                    buf.lexical.drain(..).zip(buf.points.drain(..))
+                                {
+                                    request::check()?;
+                                    let (value, exact) =
+                                        point.ok_or("incomplete semantic scan batch")??;
+                                    lexical_out[*next_id] = lex;
+                                    if exact {
+                                        exact_set.insert(*next_id);
+                                    }
+                                    scores.push(value);
+                                    *next_id += 1;
+                                    accepted();
+                                }
+                            }
                         }
                     }
                     pages::consumed(&index.map, released, index.record_range(end - 1)?.end)?;

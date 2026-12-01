@@ -27,6 +27,20 @@ fn language(path: &Path) -> Option<&'static str> {
     )
 }
 
+pub(crate) fn is_code(path: &Path) -> bool {
+    language(path).is_some()
+}
+
+pub(crate) fn has_chunks(source: &str, path: &Path) -> bool {
+    if language(path).is_some() {
+        !source
+            .trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+            .is_empty()
+    } else {
+        !source.is_empty()
+    }
+}
+
 pub fn byte_ranges(source: &String, path: &Path) -> super::Result<Vec<(usize, usize)>> {
     if let Some(language) = language(path) {
         // Chonkie 1.7.0 CodeChunker.chunk(), character tokenizer. Python's strip()

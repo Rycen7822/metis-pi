@@ -1,4 +1,5 @@
 mod chunk;
+mod digest;
 mod index;
 mod lexical;
 mod models;

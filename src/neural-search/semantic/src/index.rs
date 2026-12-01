@@ -1,5 +1,6 @@
 //! Complete, versioned scope indexes. Only this module interprets the on-disk format.
 mod codec;
+mod format09;
 mod lexical;
 mod pages;
 mod record;
@@ -16,7 +17,7 @@ pub(crate) use writer::ScopeIndexWriter;
 use crate::{
     Result,
     models::{Assets, ModelChoice, ModelKind},
-    source::snapshot::SourceSnapshot,
+    source::snapshot::{LaneBudget, SourceSnapshot},
 };
 use memmap2::Mmap;
 use record::Record;
@@ -83,6 +84,19 @@ pub(crate) struct OpenTimings {
     validation_batches: usize,
 }
 
+struct LegacyIndex {
+    record_table: usize,
+    term_table: usize,
+    terms: usize,
+    query_idf: BTreeMap<String, f64>,
+    fused_terms: Option<(Vec<String>, lexical::Scratch)>,
+}
+
+enum IndexFormat {
+    Legacy(LegacyIndex),
+    V09(format09::Format09),
+}
+
 pub struct ScopeIndex {
     timings: OpenTimings,
     map: Mmap,
@@ -90,12 +104,8 @@ pub struct ScopeIndex {
     metadata: Metadata,
     model: ModelKind,
     count: usize,
-    record_table: usize,
-    term_table: usize,
-    terms: usize,
     total_length: usize,
-    query_idf: BTreeMap<String, f64>,
-    fused_terms: Option<(Vec<String>, lexical::Scratch)>,
+    format: IndexFormat,
 }
 impl ScopeIndex {
     pub fn len(&self) -> usize {
@@ -109,16 +119,33 @@ impl ScopeIndex {
         self.timings
     }
 
-    pub fn verify_source(&self, scope: &Path, exclude: &impl Fn(&Path) -> bool) -> Result<()> {
+    pub fn verify_source(
+        &self,
+        scope: &Path,
+        exclude: &(impl Fn(&Path) -> bool + Sync),
+    ) -> Result<()> {
         self.metadata.source_snapshot.verify(scope, exclude)
     }
-    pub fn open(
+
+    pub(crate) fn verify_captured(&self, captured: Result<SourceSnapshot>) -> Result<()> {
+        self.metadata.source_snapshot.verify_captured(captured)
+    }
+
+    fn legacy(&self) -> &LegacyIndex {
+        match &self.format {
+            IndexFormat::Legacy(legacy) => legacy,
+            IndexFormat::V09(_) => panic!("legacy helper called on format09 index"),
+        }
+    }
+
+    pub(crate) fn open(
         cache: &IndexCache,
         target: &Path,
         scope: &Path,
         assets: &Assets,
         choice: ModelChoice,
         query_words: &[String],
+        budget: &LaneBudget,
     ) -> Result<Self> {
         let started = std::time::Instant::now();
         let file = cache.read(target)?;
@@ -127,6 +154,9 @@ impl ScopeIndex {
             return Err("invalid scope index length".into());
         }
         let map = unsafe { Mmap::map(&*file)? };
+        if map.get(..8) == Some(format09::MAGIC09) {
+            return Self::open_v09(started, file, map, scope, assets, choice, query_words, budget);
+        }
         let legacy = map.get(..8) == Some(LEGACY_MAGIC);
         if (!legacy && map.get(..8) != Some(MAGIC))
             || read_usize(&map, 72)? != 1
@@ -155,12 +185,15 @@ impl ScopeIndex {
         {
             return Err("invalid scope index sections".into());
         }
+        let keep_mapped = map.len() <= pages::KEEP_MAPPED_LIMIT;
         let read_ready = std::time::Instant::now();
         let decoded_metadata =
             codec::scope_metadata(&map[metadata_start..end], read_usize(&map, 88)?)?;
         let metadata: Metadata = serde_json::from_slice(&decoded_metadata)?;
         drop(decoded_metadata);
-        pages::release(&map, metadata_start, end)?;
+        if !keep_mapped {
+            pages::release(&map, metadata_start, end)?;
+        }
         let kind =
             stored_model(usize::from(metadata.kind)).ok_or("unknown semantic representation")?;
         let selected = choice.resolve(metadata.prose_only);
@@ -176,8 +209,12 @@ impl ScopeIndex {
         }
         let metadata_ready = std::time::Instant::now();
         let expected = u32::from_le_bytes(map[end..].try_into()?);
-        if pages::checksum(&map, end)? != expected {
+        if pages::checksum_with_budget(&map, end, || budget.available(), !keep_mapped)? != expected
+        {
             return Err("scope index CRC mismatch".into());
+        }
+        if keep_mapped {
+            pages::release(&map, metadata_start, end)?;
         }
         let crc_ready = std::time::Instant::now();
         let mut index = Self {
@@ -192,12 +229,14 @@ impl ScopeIndex {
             metadata,
             model: kind,
             count,
-            record_table,
-            term_table,
-            terms,
             total_length,
-            query_idf: BTreeMap::new(),
-            fused_terms: None,
+            format: IndexFormat::Legacy(LegacyIndex {
+                record_table,
+                term_table,
+                terms,
+                query_idf: BTreeMap::new(),
+                fused_terms: None,
+            }),
         };
         let mut query_df: BTreeMap<_, usize> =
             query_words.iter().cloned().map(|word| (word, 0)).collect();
@@ -208,7 +247,7 @@ impl ScopeIndex {
             lexical::Scratch::admit(count, total_length, &query_df)
         };
         if scratch.is_none() {
-            let lexical_length = index.validate_records(&mut query_df)?;
+            let lexical_length = index.validate_records(&mut query_df, budget, keep_mapped)?;
             if lexical_length != total_length {
                 return Err("inconsistent corpus length".into());
             }
@@ -243,12 +282,17 @@ impl ScopeIndex {
                 pages::consumed(&index.map, &mut released, consumed)?;
             }
         }
-        pages::release(&index.map, 0, index.map.len())?;
+        if !keep_mapped || terms > 0 {
+            pages::release(&index.map, 0, index.map.len())?;
+        }
+        let IndexFormat::Legacy(legacy_index) = &mut index.format else {
+            unreachable!()
+        };
         if let Some(scratch) = scratch {
-            index.fused_terms = Some((query_df.into_keys().collect(), scratch));
+            legacy_index.fused_terms = Some((query_df.into_keys().collect(), scratch));
             index.timings.metadata_passes = 1;
         } else {
-            index.query_idf = query_df
+            legacy_index.query_idf = query_df
                 .into_iter()
                 .filter(|(_, df)| *df > 0)
                 .map(|(word, df)| (word, crate::lexical::inverse_document_frequency(count, df)))
@@ -258,15 +302,90 @@ impl ScopeIndex {
         index.timings.record_validation_us = crc_ready.elapsed().as_micros();
         Ok(index)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_v09(
+        started: std::time::Instant,
+        file: IndexLease,
+        map: Mmap,
+        scope: &Path,
+        assets: &Assets,
+        choice: ModelChoice,
+        query_words: &[String],
+        budget: &LaneBudget,
+    ) -> Result<Self> {
+        let parsed = format09::Format09::parse_header(&map, query_words)?;
+        let keep_mapped = map.len() <= pages::KEEP_MAPPED_LIMIT;
+        let read_ready = std::time::Instant::now();
+        let metadata = format09::decode_metadata(
+            &map[parsed.format.metadata_offset..parsed.format.payload_end],
+            parsed.metadata_raw_len,
+            parsed.meta_compressed,
+            parsed.kind_tag,
+            parsed.prose_only,
+        )?;
+        if !keep_mapped {
+            pages::release(&map, parsed.format.metadata_offset, parsed.format.payload_end)?;
+        }
+        let selected = choice.resolve(metadata.prose_only);
+        let expected_artifact = artifact(assets, parsed.kind)?;
+        if metadata.source_snapshot.scope != scope.as_os_str().as_bytes()
+            || parsed.kind != selected
+            || metadata.artifact != expected_artifact
+        {
+            return Err("stale scope/model/preprocessing manifest".into());
+        }
+        let metadata_ready = std::time::Instant::now();
+        let expected = u32::from_le_bytes(map[parsed.format.payload_end..].try_into()?);
+        if pages::checksum_with_budget(
+            &map,
+            parsed.format.payload_end,
+            || budget.available(),
+            !keep_mapped,
+        )? != expected
+        {
+            return Err("scope index CRC mismatch".into());
+        }
+        if keep_mapped {
+            pages::release(&map, parsed.format.metadata_offset, parsed.format.payload_end)?;
+        }
+        let crc_ready = std::time::Instant::now();
+        parsed
+            .format
+            .validate_structure(&map, parsed.count, parsed.total_length)?;
+        if !keep_mapped {
+            pages::release(&map, 0, map.len())?;
+        }
+        Ok(Self {
+            timings: OpenTimings {
+                read_crc_us: read_ready.duration_since(started).as_micros()
+                    + crc_ready.duration_since(metadata_ready).as_micros(),
+                metadata_us: metadata_ready.duration_since(read_ready).as_micros(),
+                record_validation_us: crc_ready.elapsed().as_micros(),
+                metadata_passes: 1,
+                validation_worker_limit: 0,
+                validation_batches: 0,
+            },
+            map,
+            _lease: file,
+            metadata,
+            model: parsed.kind,
+            count: parsed.count,
+            total_length: parsed.total_length,
+            format: IndexFormat::V09(parsed.format),
+        })
+    }
+
     fn record_range(&self, id: usize) -> Result<Range<usize>> {
         if id >= self.count {
             return Err("record ID outside scope".into());
         }
-        let entry = self.record_table + id * RECORD_LOCATION_BYTES;
+        let record_table = self.legacy().record_table;
+        let entry = record_table + id * RECORD_LOCATION_BYTES;
         let start = read_usize(&self.map, entry)?;
         let end = start
             .checked_add(read_usize(&self.map, entry + 8)?)
-            .filter(|&end| end <= self.record_table)
+            .filter(|&end| end <= record_table)
             .ok_or("invalid record boundary table")?;
         Ok(start..end)
     }
@@ -290,14 +409,15 @@ impl ScopeIndex {
         id: usize,
         decoder: &mut codec::Decoder,
     ) -> Result<(String, Vec<[usize; 3]>)> {
-        let start = read_usize(&self.map, self.term_table + id * 8)?;
-        let end = if id + 1 < self.terms {
-            read_usize(&self.map, self.term_table + (id + 1) * 8)?
+        let legacy = self.legacy();
+        let start = read_usize(&self.map, legacy.term_table + id * 8)?;
+        let end = if id + 1 < legacy.terms {
+            read_usize(&self.map, legacy.term_table + (id + 1) * 8)?
         } else {
-            self.term_table
+            legacy.term_table
         };
-        let minimum = self.record_table + self.count * RECORD_LOCATION_BYTES;
-        if start < minimum || start >= end || end > self.term_table {
+        let minimum = legacy.record_table + self.count * RECORD_LOCATION_BYTES;
+        if start < minimum || start >= end || end > legacy.term_table {
             return Err("invalid lexical boundary table".into());
         }
         let raw_length = read_usize(&self.map[..end], start)?;

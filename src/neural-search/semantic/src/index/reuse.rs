@@ -1,7 +1,12 @@
-//! Request-local reuse of one fully scored immutable Code/Format08 scope.
+//! Request-local reuse of one fully scored immutable Code Format08/Format09 scope.
 //! Current source capture, corpus statistics and final ranking remain authoritative.
-use super::{CorruptRecord, MAGIC, Metadata, ScopeIndex, codec, record};
-use crate::{Result, chunk::Chunk, models::ModelKind};
+use super::{CorruptRecord, IndexFormat, MAGIC, Metadata, ScopeIndex, codec, format09, record};
+use crate::{
+    Result,
+    chunk::Chunk,
+    models::{CODE_EMBEDDING_DIMENSION, ModelKind},
+};
+use half::f16;
 use std::{
     collections::HashMap,
     os::unix::ffi::OsStrExt,
@@ -27,7 +32,8 @@ pub(crate) struct CheckedChunk {
 pub(crate) struct RebuildSource {
     previous: ScopeIndex,
     scores: Vec<f64>,
-    decoder: codec::Decoder,
+    decoder: Option<codec::Decoder>,
+    block_cache: format09::BlockCache,
     next_id: usize,
     pending: Option<CheckedChunk>,
     last_path: String,
@@ -81,16 +87,15 @@ fn unique_paths<'a>(
 
 impl RebuildSource {
     pub(crate) fn new(previous: ScopeIndex, scores: Vec<f64>) -> Result<Option<Self>> {
-        if previous.map.get(..8) != Some(MAGIC)
-            || previous.model() != ModelKind::Code
-            || scores.len() != previous.len()
-        {
+        let supported = matches!(previous.map.get(..8), Some(m) if m == format09::MAGIC09 || m == MAGIC);
+        if !supported || previous.model() != ModelKind::Code || scores.len() != previous.len() {
             return Ok(None);
         }
         Ok(Some(Self {
             previous,
             scores,
-            decoder: codec::Decoder::new()?,
+            decoder: None,
+            block_cache: format09::BlockCache::new(),
             next_id: 0,
             pending: None,
             last_path: String::new(),
@@ -117,22 +122,32 @@ impl RebuildSource {
     fn peek(&mut self) -> Result<Option<&CheckedChunk>> {
         if self.pending.is_none() && self.next_id < self.previous.len() {
             crate::request::check()?;
-            let (record, _) = self.previous.record(self.next_id, &mut self.decoder)?;
-            if record.chunk.path < self.last_path {
+            let (chunk, word_count) = match &self.previous.format {
+                IndexFormat::V09(v09) => {
+                    v09.read_chunk_for_reuse(&self.previous.map, self.next_id, &mut self.block_cache)?
+                }
+                IndexFormat::Legacy(_) => {
+                    let id = self.next_id;
+                    let decoder = match &mut self.decoder {
+                        Some(d) => d,
+                        None => self.decoder.insert(codec::Decoder::new()?),
+                    };
+                    let (record, _) = self.previous.record(id, decoder)?;
+                    (record.chunk, record.length)
+                }
+            };
+            if chunk.path < self.last_path {
                 return Err(CorruptRecord::wrap("unordered reuse records".into()));
             }
-            self.last_path.clone_from(&record.chunk.path);
+            self.last_path.clone_from(&chunk.path);
             let reused = ReusedRecord {
                 record_id: self.next_id,
                 score: self.scores[self.next_id],
-                word_count: record.length,
-                start: record.chunk.start,
-                end: record.chunk.end,
+                word_count,
+                start: chunk.start,
+                end: chunk.end,
             };
-            self.pending = Some(CheckedChunk {
-                chunk: record.chunk,
-                reused,
-            });
+            self.pending = Some(CheckedChunk { chunk, reused });
             self.next_id += 1;
         }
         Ok(self.pending.as_ref())
@@ -161,15 +176,30 @@ impl RebuildSource {
             matches: None,
         })
     }
-    pub(super) fn copy<C: serde::Serialize>(
-        &self,
-        record: ReusedRecord,
-        output: &mut (impl std::io::Write + std::io::Seek),
-        relocated: Option<(&Chunk, &C)>,
-        encoder: &mut codec::Encoder,
-    ) -> Result<(u64, u64)> {
-        let range = self.previous.record_range(record.record_id)?;
-        record::copy_checked(&self.previous.map[range], output, relocated, encoder)
+    pub(super) fn read_chunk(&mut self, id: usize) -> Result<Chunk> {
+        match &self.previous.format {
+            IndexFormat::V09(v09) => Ok(v09
+                .read_chunk(&self.previous.map, id, &mut self.block_cache)?
+                .0),
+            IndexFormat::Legacy(_) => {
+                let range = self.previous.record_range(id)?;
+                let decoder = match &mut self.decoder {
+                    Some(d) => d,
+                    None => self.decoder.insert(codec::Decoder::new()?),
+                };
+                record::read_chunk(&self.previous.map[range], decoder)
+                    .map_err(CorruptRecord::wrap)
+            }
+        }
+    }
+    pub(super) fn read_code_vector(&self, id: usize) -> Result<[f16; CODE_EMBEDDING_DIMENSION]> {
+        match &self.previous.format {
+            IndexFormat::V09(v09) => v09.code_vector(&self.previous.map, id),
+            IndexFormat::Legacy(_) => {
+                let range = self.previous.record_range(id)?;
+                record::read_code_vector(&self.previous.map[range]).map_err(CorruptRecord::wrap)
+            }
+        }
     }
 }
 

@@ -9,6 +9,7 @@ use crate::{
     index::{OpenTimings, ScopeIndex},
     models::{Assets, ResidentModels},
     ranking,
+    source::snapshot::LaneBudget,
 };
 use serde::Serialize;
 use std::{path::Path, time::Instant};
@@ -31,6 +32,7 @@ pub(super) struct CachedSearch {
     pub similarities: Vec<f64>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn score(
     index: &ScopeIndex,
     args: &Args,
@@ -39,14 +41,15 @@ pub(super) fn score(
     resident: Option<&ResidentModels>,
     request_scorer: &mut Option<Scorer>,
     trace: Option<&mut RetrievalTrace>,
+    budget: &LaneBudget,
 ) -> Result<CachedSearch> {
     let query_started = Instant::now();
     let kind = index.model();
     let scorer = request_scorer.insert(Scorer::open(kind, &args.query, assets, resident)?);
     let scan_started = Instant::now();
     let mut scan = index.scan(&args.query)?;
-    let similarities = scorer.score_scope(&mut scan)?;
-    let mut scanned = scan.finish()?;
+    let similarities = scorer.score_scope(&mut scan, budget)?;
+    let mut scanned = scan.finish(budget)?;
     let rank_started = Instant::now();
     let results = diagnostics::rank(
         ranking_options(args, kind, scope),

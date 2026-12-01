@@ -7,6 +7,7 @@ use crate::{
         TEXT_EMBEDDING_DIMENSION, blink,
     },
     request,
+    source::snapshot::LaneBudget,
 };
 use metis_bekko as bekko;
 use std::{ops::ControlFlow, sync::Arc};
@@ -123,6 +124,32 @@ impl Scorer {
         self.work
     }
 
+    pub(super) fn code_parts(
+        &self,
+    ) -> Option<(Arc<blink::Encoder>, [f32; CODE_EMBEDDING_DIMENSION])> {
+        match &self.model {
+            QueryModel::Code { encoder, query } => Some((Arc::clone(encoder), **query)),
+            QueryModel::Text { .. } => None,
+        }
+    }
+
+    pub(super) fn record_encoded_score(&mut self, tokens: usize) {
+        self.work.encoded(tokens);
+        self.work.scored();
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_code_encoder(encoder: Arc<blink::Encoder>, query: &str) -> Result<Self> {
+        let (vec, tokens) = encoder.encode(query)?;
+        Ok(Self {
+            model: QueryModel::Code {
+                encoder,
+                query: Box::new(vec),
+            },
+            work: Work::query(ModelKind::Code, tokens),
+        })
+    }
+
     pub fn discard_cached_scores(&mut self) {
         self.work.discarded_cached_chunks += self.work.semantic_scored_chunks;
         self.work.discarded_cached_document_tokens += self.work.scored_document_tokens;
@@ -192,7 +219,7 @@ impl Scorer {
                     )?;
                 }
                 QueryModel::Code { encoder, query } => {
-                    let (vector, tokens) = encoder.encode(&source.encoder_input())?;
+                    let (vector, tokens) = encoder.encode_pair(&source.path, &source.content)?;
                     let rounded = blink::stored(&vector);
                     deliver(
                         source,
@@ -206,7 +233,11 @@ impl Scorer {
         Ok(scores)
     }
 
-    pub fn score_scope(&mut self, source: &mut ScopeScan<'_>) -> Result<Vec<f64>> {
+    pub fn score_scope(
+        &mut self,
+        source: &mut ScopeScan<'_>,
+        budget: &LaneBudget,
+    ) -> Result<Vec<f64>> {
         let count = source.remaining();
         match &self.model {
             QueryModel::Text { query, .. } => {
@@ -226,6 +257,7 @@ impl Scorer {
                 scan.finish()
             }
             QueryModel::Code { query, .. } => source.code_scores(
+                budget,
                 |vector| match vector {
                     DocumentVector::Code(values) => Ok(blink::cached_cosine(values, query)),
                     _ => Err("index model representation mismatch".into()),

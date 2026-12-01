@@ -69,21 +69,23 @@ Ordinary CLI JSON is a result array. `--json --metis-protocol 1` emits
 
 ## Corpus cache
 
-Complete indexes store file positions, source fragments, term counts and one FP16 vector per chunk.
-Blink stores 256 values without padding, while Bekko stores 128 values and its inverse norm.
+Complete indexes store file positions, source fragments, lexical statistics and one FP16 vector per
+chunk. Blink stores 256 values without padding, while Bekko stores 128 values and its inverse norm.
 Cached Blink scoring expands FP16 values in batches and preserves the coordinate order of both
-floating-point accumulations. No cache migration is needed.
-The retired code representation has a different model tag; old code indexes are ignored and
-rebuilt on demand, while compatible Bekko indexes remain reusable. The Format08 envelope stores
-term counts once; Format07 text indexes retain their existing compatibility. Format08 warm reads
-can compute query frequencies and scores in one scan within the existing
-[lexical scratch budget](../../../docs/decisions.md#暖查词频统计的内存上限).
+floating-point accumulations. Format09 (`SGREPS09`) stores contiguous 64-byte-aligned vectors, a
+compact binary inverted index with document lengths, binary source snapshots and 64 KiB Zstd cold
+chunk blocks; natural-language warm hits skip chunk decompression until top-ranked excerpts are
+read, while exact-identifier queries prefilter candidate blocks via a provably exact posting
+superset. Format07 and Format08 indexes remain directly readable, and source-changed Format08
+caches upgrade seamlessly to Format09 on rebuild.
 
-Cache hits are provisional until the current complete source snapshot matches. When rebuilding a
-source-changed code scope, the request can reuse scores of unchanged records or records with the
-same normalized content under the same raw path. This does not change current document statistics
-or ranking. Reuse never crosses a query, scope or verified artifact; ambiguous paths or corrupt
-records fall back to complete evaluation.
+Cache hits are provisional until the current complete source snapshot matches; within the request
+compute budget, in-process `ignore` discovery and SHA-256 verification overlap with index open and
+scoring. Cold Blink indexing uses a bounded single-pass parallel pipeline directly into Format09.
+When rebuilding a source-changed code scope, the request can reuse scores of unchanged records or
+records with the same normalized content under the same raw path. This does not change current
+document statistics or ranking. Reuse never crosses a query, scope or verified artifact; ambiguous
+paths or corrupt records fall back to complete evaluation.
 
 `[neuralSearch.semantic].cacheBudgetMiB` permits 256, 512 and 1024 (default 512). One private ledger
 per canonical HOME covers registered corpus cache roots; model assets are outside the corpus quota.

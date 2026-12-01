@@ -2,20 +2,26 @@ mod packed;
 
 pub(super) use packed::{CountsScratch, PackedCounts, PackedRecord, QueryTerms};
 
-use super::{codec, model_tag, stored_model};
+#[cfg(test)]
+use super::model_tag;
+use super::{codec, stored_model};
 use crate::{
     Result,
     chunk::Chunk,
     models::{CODE_EMBEDDING_DIMENSION, DocumentVector, ModelKind, TEXT_EMBEDDING_DIMENSION},
 };
 use half::f16;
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use serde::Serialize;
+use serde::Deserialize;
 use std::{
     borrow::Cow,
     collections::HashMap,
     hash::Hash,
-    io::{Error, ErrorKind, Seek, Write},
+    io::{Error, ErrorKind},
 };
+#[cfg(test)]
+use std::io::{Seek, Write};
 
 const MAGIC: &[u8; 8] = b"SGRPDOC2";
 // Record header: magic@0, byte length@8, encoded metadata bytes@16,
@@ -27,6 +33,7 @@ const TEXT_VECTOR_BYTES: usize = TEXT_EMBEDDING_DIMENSION * size_of::<f16>();
 // One rounded FP16 vector followed by its original FP32 inverse norm.
 const TEXT_PAYLOAD_BYTES: usize = TEXT_VECTOR_BYTES + size_of::<f32>();
 // Poll cancellation between bounded writes, including large source excerpts.
+#[cfg(test)]
 const COPY_IO_BYTES: usize = 64 * 1024;
 
 /// Errors originating in stored bytes, never errors returned by a score sink.
@@ -67,6 +74,7 @@ fn metadata_end(data: &[u8]) -> Result<usize> {
         .checked_add(read_usize(data, 16)?)
         .ok_or_else(|| invalid("metadata overflow"))
 }
+#[cfg(test)]
 fn half_bytes(values: &[f16], output: &mut impl Write) -> Result<()> {
     let mut buffer = [0u8; CODE_PAYLOAD_BYTES];
     for (bytes, value) in buffer.chunks_exact_mut(2).zip(values) {
@@ -76,6 +84,7 @@ fn half_bytes(values: &[f16], output: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 #[derive(Serialize)]
 struct MetadataRef<'a, C: Serialize> {
     chunk: &'a Chunk,
@@ -110,6 +119,7 @@ impl<K: Eq + Hash> Metadata<K> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn write_record(
     output: &mut (impl Write + Seek),
     chunk: &Chunk,
@@ -277,6 +287,13 @@ pub(super) fn read_chunk(data: &[u8], decoder: &mut codec::Decoder) -> Result<Ch
     let decoded = codec::metadata(encoded, read_usize(data, 56)?, decoder)?;
     Ok(serde_json::from_slice::<Source>(decoded)?.chunk)
 }
+pub(super) fn read_code_vector(data: &[u8]) -> Result<[f16; CODE_EMBEDDING_DIMENSION]> {
+    let (data, kind, semantic) = parse_header(data, 0)?;
+    if kind != ModelKind::Code {
+        return Err(invalid("expected code record vector"));
+    }
+    read_vector(&data[semantic..])
+}
 pub(super) fn stored_length(data: &[u8]) -> Result<usize> {
     read_usize(data, 8)
 }
@@ -300,6 +317,7 @@ fn read_vector<const N: usize>(bytes: &[u8]) -> Result<[f16; N]> {
 
 /// Copy only after complete scoring and current source identity checks. Relocated
 /// records keep identical encoder input/payload, but receive current line metadata.
+#[cfg(test)]
 pub(crate) fn copy_checked<C: Serialize>(
     data: &[u8],
     output: &mut (impl Write + Seek),

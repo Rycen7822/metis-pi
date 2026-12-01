@@ -3,6 +3,7 @@
 use crate::{
     Result,
     chunk::Chunk,
+    digest::sha256,
     index::reuse::{RebuildSource, ReusedRecord},
     lexical,
     source::{
@@ -11,7 +12,6 @@ use crate::{
         splitter,
     },
 };
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -72,114 +72,233 @@ struct Capture<'a> {
     locations: HashMap<(String, usize, usize), usize>,
 }
 
+pub(super) struct CorpusBuilder<'a> {
+    capture: Capture<'a>,
+    source_snapshot: SourceSnapshot,
+}
+
+impl<'a> CorpusBuilder<'a> {
+    pub(super) fn new(
+        query: &str,
+        terms: &'a [String],
+        scope: &Path,
+        file_count: usize,
+    ) -> Result<Self> {
+        let mut capture = Capture::new(query, terms)?;
+        let source_snapshot = SourceSnapshot {
+            scope: scope.as_os_str().as_encoded_bytes().to_vec(),
+            files: Vec::with_capacity(file_count),
+        };
+        capture.corpus.budget(
+            source_snapshot.scope.capacity()
+                + source_snapshot.files.capacity() * std::mem::size_of::<SourceFileDigest>(),
+        )?;
+        Ok(Self {
+            capture,
+            source_snapshot,
+        })
+    }
+
+    pub(super) fn take_pattern(&mut self) -> Option<lexical::ExactIdentifierMatcher> {
+        self.capture.pattern.take()
+    }
+
+    pub(super) fn restore_pattern(&mut self, pattern: Option<lexical::ExactIdentifierMatcher>) {
+        self.capture.pattern = pattern;
+    }
+
+    pub(super) fn push_snapshot_file(
+        &mut self,
+        name: &Path,
+        digest: [u8; 32],
+        peak_bytes: usize,
+    ) -> Result<()> {
+        let stamp = SourceFileDigest {
+            path: name.as_os_str().as_encoded_bytes().to_vec(),
+            digest,
+        };
+        self.capture.corpus.budget(stamp.path.capacity())?;
+        self.source_snapshot.files.push(stamp);
+        self.capture.corpus.source_peak_bytes =
+            self.capture.corpus.source_peak_bytes.max(peak_bytes);
+        Ok(())
+    }
+
+    pub(super) fn register_scope_file(
+        &mut self,
+        path: &Path,
+        digest: [u8; 32],
+        display: &str,
+    ) -> Result<usize> {
+        self.capture.register_file(path, digest, display, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_precomputed_chunk(
+        &mut self,
+        file: usize,
+        display: &str,
+        start: usize,
+        end: usize,
+        length: usize,
+        matches: Vec<(usize, usize)>,
+        exact: bool,
+    ) -> Result<bool> {
+        let key = (display.to_owned(), start, end);
+        if self.capture.locations.contains_key(&key) {
+            return Ok(false);
+        }
+        self.capture
+            .push_chunk_entry(file, key, length, matches, exact, Origin::Scope(None))?;
+        Ok(true)
+    }
+
+    pub(super) fn finish_scope(mut self) -> Corpus {
+        self.capture.corpus.source_snapshot = Some(self.source_snapshot);
+        self.capture.corpus.corpus_len = self.capture.corpus.len();
+        self.capture.corpus
+    }
+
+    fn into_capture(mut self) -> Capture<'a> {
+        self.capture.corpus.source_snapshot = Some(self.source_snapshot);
+        self.capture.corpus.corpus_len = self.capture.corpus.len();
+        self.capture
+    }
+}
+
 impl Corpus {
-    pub fn scan(
+    pub fn empty_scope(scope: &Path) -> Result<Self> {
+        let mut corpus = Self::empty();
+        let source_snapshot = SourceSnapshot {
+            scope: scope.as_os_str().as_encoded_bytes().to_vec(),
+            files: Vec::new(),
+        };
+        corpus.budget(source_snapshot.scope.capacity())?;
+        corpus.source_snapshot = Some(source_snapshot);
+        Ok(corpus)
+    }
+
+    fn empty() -> Self {
+        Self {
+            files: Vec::new(),
+            documents: Vec::new(),
+            corpus_len: 0,
+            supplied: Vec::new(),
+            prose_only: true,
+            metadata_bytes: 0,
+            source_peak_bytes: 0,
+            source_snapshot: None,
+        }
+    }
+
+    pub(super) fn scan(
         query: &str,
         provided: Provided<'_>,
         scope: &Path,
-        exclude: &impl Fn(&Path) -> bool,
+        exclude: &(impl Fn(&Path) -> bool + Sync),
         terms: &[String],
         reuse: &mut Option<RebuildSource>,
+        discovered: Option<(&Path, Vec<PathBuf>)>,
     ) -> Result<Self> {
-        let mut capture = Capture {
-            corpus: Self {
-                files: Vec::new(),
-                documents: Vec::new(),
-                corpus_len: 0,
-                supplied: Vec::new(),
-                prose_only: true,
-                metadata_bytes: 0,
-                source_peak_bytes: 0,
-                source_snapshot: None,
-            },
-            terms,
-            matcher: lexical::QueryMatcher::new(terms),
-            pattern: lexical::exact_identifier_pattern(query)?,
-            files: HashMap::new(),
-            locations: HashMap::new(),
-        };
-        if !matches!(provided, Provided::StdinOnly) {
-            let (root, names) = snapshot::discover_files(scope, exclude)?;
+        let mut capture = if !matches!(provided, Provided::StdinOnly) {
+            let (root, names) = match discovered {
+                Some(pair) => pair,
+                None => snapshot::discover_files(scope, exclude)?,
+            };
             if let Some(source) = reuse.as_ref()
                 && !source.compatible_paths(&names)?
             {
                 *reuse = None;
             }
-            let mut source_snapshot = SourceSnapshot {
-                scope: scope.as_os_str().as_encoded_bytes().to_vec(),
-                files: Vec::with_capacity(names.len()),
-            };
-            capture.corpus.budget(
-                source_snapshot.scope.capacity()
-                    + source_snapshot.files.capacity() * std::mem::size_of::<SourceFileDigest>(),
-            )?;
-            for name in names {
-                crate::request::check()?;
-                let relative = name.strip_prefix(".").unwrap_or(&name);
-                let path = root.join(relative);
-                let bytes =
-                    std::fs::read(&path).map_err(|error| source_read_error(error.into()))?;
-                let digest = Sha256::digest(&bytes).into();
-                let stamp = SourceFileDigest {
-                    path: name.as_os_str().as_encoded_bytes().to_vec(),
-                    digest,
+            if reuse.is_none()
+                && names.len() >= super::cold::PARALLEL_MIN_FILES
+                && crate::request::computing_threads() > 1
+            {
+                let mut builder = CorpusBuilder::new(query, terms, scope, names.len())?;
+                super::cold::scan_scope(root, &names, terms, &mut builder)?;
+                builder.into_capture()
+            } else {
+                let mut capture = Capture::new(query, terms)?;
+                let mut source_snapshot = SourceSnapshot {
+                    scope: scope.as_os_str().as_encoded_bytes().to_vec(),
+                    files: Vec::with_capacity(names.len()),
                 };
-                capture.corpus.budget(stamp.path.capacity())?;
-                source_snapshot.files.push(stamp);
-                capture.corpus.source_peak_bytes =
-                    capture.corpus.source_peak_bytes.max(bytes.capacity());
-                if bytes.contains(&0) {
-                    continue;
-                }
-                let mut previous = reuse
-                    .as_mut()
-                    .map(|source| source.file(name.as_os_str().as_encoded_bytes(), &digest))
-                    .transpose()?;
-                if let Some(previous) = &mut previous
-                    && previous.unchanged
-                {
-                    while let Some(record) = previous.next()? {
-                        capture.add(
-                            path.clone(),
-                            digest,
-                            record.chunk,
-                            Origin::Scope(Some(record.reused)),
-                        )?;
-                    }
-                    continue;
-                }
-                let source = SourceContents::from_text_bytes(bytes, digest);
-                capture.corpus.source_peak_bytes = capture
-                    .corpus
-                    .source_peak_bytes
-                    .max(source.resident_bytes());
-                let ranges = splitter::ranges(&source.text, relative, &source.starts)?;
-                let display = relative.to_string_lossy();
-                for (start, end) in ranges {
-                    let (start, end) = (start.max(1), end.min(source.lines()));
-                    if start > end {
+                capture.corpus.budget(
+                    source_snapshot.scope.capacity()
+                        + source_snapshot.files.capacity()
+                            * std::mem::size_of::<SourceFileDigest>(),
+                )?;
+                for name in names {
+                    crate::request::check()?;
+                    let relative = name.strip_prefix(".").unwrap_or(&name);
+                    let path = root.join(relative);
+                    let bytes =
+                        std::fs::read(&path).map_err(|error| source_read_error(error.into()))?;
+                    let digest = sha256(&bytes);
+                    let stamp = SourceFileDigest {
+                        path: name.as_os_str().as_encoded_bytes().to_vec(),
+                        digest,
+                    };
+                    capture.corpus.budget(stamp.path.capacity())?;
+                    source_snapshot.files.push(stamp);
+                    capture.corpus.source_peak_bytes =
+                        capture.corpus.source_peak_bytes.max(bytes.capacity());
+                    if bytes.contains(&0) {
                         continue;
                     }
-                    let content = source.part(start, end)?;
-                    let reused = previous
+                    let mut previous = reuse
                         .as_mut()
-                        .map(|file| file.find(content))
-                        .transpose()?
-                        .flatten();
-                    capture.add_scanned(
-                        &path,
-                        digest,
-                        &display,
-                        start,
-                        end,
-                        content,
-                        Origin::Scope(reused),
-                    )?;
+                        .map(|source| source.file(name.as_os_str().as_encoded_bytes(), &digest))
+                        .transpose()?;
+                    if let Some(previous) = &mut previous
+                        && previous.unchanged
+                    {
+                        while let Some(record) = previous.next()? {
+                            capture.add(
+                                path.clone(),
+                                digest,
+                                record.chunk,
+                                Origin::Scope(Some(record.reused)),
+                            )?;
+                        }
+                        continue;
+                    }
+                    let source = SourceContents::from_text_bytes(bytes, digest);
+                    capture.corpus.source_peak_bytes = capture
+                        .corpus
+                        .source_peak_bytes
+                        .max(source.resident_bytes());
+                    let ranges = splitter::ranges(&source.text, relative, &source.starts)?;
+                    let display = relative.to_string_lossy();
+                    for (start, end) in ranges {
+                        let (start, end) = (start.max(1), end.min(source.lines()));
+                        if start > end {
+                            continue;
+                        }
+                        let content = source.part(start, end)?;
+                        let reused = previous
+                            .as_mut()
+                            .map(|file| file.find(content))
+                            .transpose()?
+                            .flatten();
+                        capture.add_scanned(
+                            &path,
+                            digest,
+                            &display,
+                            start,
+                            end,
+                            content,
+                            Origin::Scope(reused),
+                        )?;
+                    }
                 }
+                capture.corpus.source_snapshot = Some(source_snapshot);
+                capture.corpus.corpus_len = capture.corpus.len();
+                capture
             }
-            capture.corpus.source_snapshot = Some(source_snapshot);
-            capture.corpus.corpus_len = capture.corpus.len();
-        }
+        } else {
+            Capture::new(query, terms)?
+        };
         let input = match provided {
             Provided::None => None,
             Provided::StdinOnly => Some((Path::new("-"), Origin::Stdin)),
@@ -251,7 +370,7 @@ impl Corpus {
         let doc = self.documents.get(index)?;
         doc.reused.map(|record| (record, (doc.start, doc.end)))
     }
-    pub fn verify(&self, scope: &Path, exclude: &impl Fn(&Path) -> bool) -> Result<()> {
+    pub fn verify(&self, scope: &Path, exclude: &(impl Fn(&Path) -> bool + Sync)) -> Result<()> {
         for file in self.files.iter().filter(|f| !f.in_snapshot) {
             if snapshot::file_sha256(&file.path).map_or(true, |d| d != file.digest) {
                 return Err(SourceChanged.into());
@@ -264,7 +383,18 @@ impl Corpus {
     }
 }
 
-impl Capture<'_> {
+impl<'a> Capture<'a> {
+    fn new(query: &str, terms: &'a [String]) -> Result<Self> {
+        Ok(Self {
+            corpus: Corpus::empty(),
+            terms,
+            matcher: lexical::QueryMatcher::new(terms),
+            pattern: lexical::exact_identifier_pattern(query)?,
+            files: HashMap::new(),
+            locations: HashMap::new(),
+        })
+    }
+
     fn register_file(
         &mut self,
         path: &Path,
@@ -298,13 +428,13 @@ impl Capture<'_> {
         }
     }
 
-    fn finish_entry(
+    fn push_chunk_entry(
         &mut self,
         file: usize,
         key: (String, usize, usize),
-        content: &str,
         length: usize,
         matches: Vec<(usize, usize)>,
+        exact: bool,
         origin: Origin,
     ) -> Result<()> {
         let in_snapshot = matches!(origin, Origin::Scope(_));
@@ -316,10 +446,6 @@ impl Capture<'_> {
                 + key.0.len()
                 + CHUNK_ENTRY_OVERHEAD_BYTES,
         )?;
-        let exact = self
-            .pattern
-            .as_ref()
-            .is_some_and(|pattern| pattern.is_match(content));
         let document = corpus.documents.len();
         corpus.documents.push(ChunkEntry {
             file,
@@ -340,6 +466,22 @@ impl Capture<'_> {
             corpus.supplied.push(document);
         }
         Ok(())
+    }
+
+    fn finish_entry(
+        &mut self,
+        file: usize,
+        key: (String, usize, usize),
+        content: &str,
+        length: usize,
+        matches: Vec<(usize, usize)>,
+        origin: Origin,
+    ) -> Result<()> {
+        let exact = self
+            .pattern
+            .as_ref()
+            .is_some_and(|pattern| pattern.is_match(content));
+        self.push_chunk_entry(file, key, length, matches, exact, origin)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -391,7 +533,7 @@ impl Capture<'_> {
     }
 }
 
-fn source_read_error(error: crate::Error) -> crate::Error {
+pub(super) fn source_read_error(error: crate::Error) -> crate::Error {
     if error
         .downcast_ref::<std::io::Error>()
         .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)

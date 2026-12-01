@@ -1,8 +1,9 @@
 mod parallel;
 
 use super::{
-    CorruptRecord, ScopeIndex,
+    CorruptRecord, IndexFormat, ScopeIndex,
     codec::Decoder,
+    format09,
     lexical::Statistics,
     pages,
     record::{self, CountsScratch, PackedCounts, PackedRecord, QueryTerms},
@@ -11,13 +12,14 @@ use crate::{
     Result,
     chunk::Chunk,
     lexical::{ExactIdentifierMatcher, exact_identifier_pattern},
-    models::DocumentVector,
+    models::{DocumentVector, ModelKind},
+    source::snapshot::LaneBudget,
 };
 use std::collections::HashSet;
 
 pub(crate) struct ScopeScan<'a> {
     index: &'a ScopeIndex,
-    decoder: Decoder,
+    decoder: Option<Decoder>,
     counts_scratch: CountsScratch,
     statistics: Option<Statistics<'a>>,
     query_terms: Option<QueryTerms<'a>>,
@@ -36,20 +38,26 @@ impl ScopeIndex {
     pub(crate) fn scan(&self, query: &str) -> Result<ScopeScan<'_>> {
         // Match the streaming lexical path's Sum<f64> identity, including signed zero.
         let lexical = vec![-0.0; self.count];
-        let decoder = Decoder::new()?;
-        let statistics = self
-            .fused_terms
-            .as_ref()
-            .map(|(words, scratch)| Statistics::new(scratch, words, self.total_length));
-        let query_terms = self
-            .fused_terms
-            .as_ref()
-            .map(|(words, _)| QueryTerms::new(words));
-        let query_tfs = self
-            .fused_terms
-            .as_ref()
-            .map_or_else(Vec::new, |(words, _)| vec![0; words.len()]);
         let exact_pattern = exact_identifier_pattern(query)?;
+        let (decoder, statistics, query_terms, query_tfs) = match &self.format {
+            IndexFormat::V09(_) => (None, None, None, Vec::new()),
+            IndexFormat::Legacy(legacy) => {
+                let decoder = Some(Decoder::new()?);
+                let statistics = legacy
+                    .fused_terms
+                    .as_ref()
+                    .map(|(words, scratch)| Statistics::new(scratch, words, self.total_length));
+                let query_terms = legacy
+                    .fused_terms
+                    .as_ref()
+                    .map(|(words, _)| QueryTerms::new(words));
+                let query_tfs = legacy
+                    .fused_terms
+                    .as_ref()
+                    .map_or_else(Vec::new, |(words, _)| vec![0; words.len()]);
+                (decoder, statistics, query_terms, query_tfs)
+            }
+        };
         Ok(ScopeScan {
             index: self,
             decoder,
@@ -69,8 +77,9 @@ impl ScopeIndex {
     }
 
     fn lexical_score_packed(&self, counts: &PackedCounts<'_>, length: usize, avg: f64) -> f64 {
-        if self.query_idf.len() <= counts.len() {
-            self.query_idf
+        let query_idf = &self.legacy().query_idf;
+        if query_idf.len() <= counts.len() {
+            query_idf
                 .iter()
                 .filter_map(|(word, &idf)| {
                     counts
@@ -83,7 +92,7 @@ impl ScopeIndex {
             // full-query scan. Sort only present terms to preserve FP64 order.
             let mut present: Vec<_> = counts
                 .iter()
-                .filter_map(|(word, tf)| self.query_idf.get(word).map(|&idf| (word, tf, idf)))
+                .filter_map(|(word, tf)| query_idf.get(word).map(|&idf| (word, tf, idf)))
                 .collect();
             present.sort_unstable_by(|a, b| a.0.cmp(b.0));
             present
@@ -138,6 +147,42 @@ fn score_fused_one<T>(
     Ok(result)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn score_two_pass_one<T>(
+    index: &ScopeIndex,
+    id: usize,
+    decoder: &mut Decoder,
+    counts_scratch: &mut CountsScratch,
+    exact_pattern: Option<&ExactIdentifierMatcher>,
+    average_length: f64,
+    lexical: &mut [f64],
+    exact: &mut HashSet<usize>,
+    released: &mut usize,
+    use_vector: impl FnOnce(DocumentVector<'_>) -> Result<T>,
+) -> Result<T> {
+    let range = index.record_range(id)?;
+    let mut score = -0.0;
+    let record = PackedRecord::open(
+        &index.map[range.clone()],
+        decoder,
+        counts_scratch,
+        index.model,
+        exact_pattern,
+        |length, counts| {
+            score = index.lexical_score_packed(counts, length, average_length);
+            Ok(())
+        },
+    )
+    .map_err(CorruptRecord::wrap)?;
+    lexical[id] = score;
+    if record.exact_match {
+        exact.insert(id);
+    }
+    let result = record.with_vector(use_vector)?;
+    pages::consumed(&index.map, released, range.end)?;
+    Ok(result)
+}
+
 impl<'a> ScopeScan<'a> {
     pub fn remaining(&self) -> usize {
         self.index.count - self.next_id
@@ -149,6 +194,28 @@ impl<'a> ScopeScan<'a> {
     ) -> Result<T> {
         let id = self.next_id;
         let index = self.index;
+        if let IndexFormat::V09(v09) = &index.format {
+            if id >= index.count {
+                return Err("record ID outside scope".into());
+            }
+            let result = match index.model {
+                ModelKind::Text => {
+                    let (values, inverse_norm) = v09.text_vector(&index.map, id)?;
+                    use_vector(DocumentVector::Text {
+                        values: &values,
+                        inverse_norm,
+                    })?
+                }
+                ModelKind::Code => {
+                    let values = v09.code_vector(&index.map, id)?;
+                    use_vector(DocumentVector::Code(&values))?
+                }
+            };
+            pages::consumed(&index.map, &mut self.released, v09.vector_end_offset(id))?;
+            self.next_id += 1;
+            return Ok(result);
+        }
+        let decoder = self.decoder.as_mut().expect("legacy scan owns decoder");
         let result = if let Some(statistics) = &mut self.statistics {
             let query = self
                 .query_terms
@@ -157,7 +224,7 @@ impl<'a> ScopeScan<'a> {
             score_fused_one(
                 index,
                 id,
-                &mut self.decoder,
+                decoder,
                 &mut self.counts_scratch,
                 self.exact_pattern.as_ref(),
                 query,
@@ -168,41 +235,47 @@ impl<'a> ScopeScan<'a> {
                 use_vector,
             )?
         } else {
-            let range = index.record_range(id)?;
-            let mut score = -0.0;
-            let record = PackedRecord::open(
-                &index.map[range.clone()],
-                &mut self.decoder,
+            score_two_pass_one(
+                index,
+                id,
+                decoder,
                 &mut self.counts_scratch,
-                index.model,
                 self.exact_pattern.as_ref(),
-                |length, counts| {
-                    score = index.lexical_score_packed(counts, length, self.average_length);
-                    Ok(())
-                },
-            )
-            .map_err(CorruptRecord::wrap)?;
-            self.lexical[id] = score;
-            if record.exact_match {
-                self.exact.insert(id);
-            }
-            let result = record.with_vector(use_vector)?;
-            pages::consumed(&index.map, &mut self.released, range.end)?;
-            result
+                self.average_length,
+                &mut self.lexical,
+                &mut self.exact,
+                &mut self.released,
+                use_vector,
+            )?
         };
         self.next_id += 1;
         Ok(result)
     }
 
-    pub fn finish(mut self) -> Result<ScannedScope<'a>> {
+    pub fn finish(mut self, budget: &LaneBudget) -> Result<ScannedScope<'a>> {
         let index = self.index;
         if self.remaining() != 0 {
             return Err("incomplete index scan".into());
         }
-        if let Some(statistics) = self.statistics {
-            statistics
-                .finish(self.average_length, &mut self.lexical)
-                .map_err(CorruptRecord::wrap)?;
+        match &index.format {
+            IndexFormat::V09(v09) => {
+                v09.score_lexical(
+                    &index.map,
+                    index.count,
+                    self.average_length,
+                    &mut self.lexical,
+                )?;
+                if let Some(matcher) = &self.exact_pattern {
+                    self.exact = v09.exact_matches(&index.map, index.count, matcher, budget)?;
+                }
+            }
+            IndexFormat::Legacy(_) => {
+                if let Some(statistics) = self.statistics {
+                    statistics
+                        .finish(self.average_length, &mut self.lexical)
+                        .map_err(CorruptRecord::wrap)?;
+                }
+            }
         }
         pages::release(&index.map, 0, index.map.len())?;
         Ok(ScannedScope {
@@ -213,6 +286,7 @@ impl<'a> ScopeScan<'a> {
             chunks: ScopeChunks {
                 index,
                 decoder: self.decoder,
+                block_cache: format09::BlockCache::new(),
                 touched: 0,
                 dirty: None,
             },
@@ -222,7 +296,8 @@ impl<'a> ScopeScan<'a> {
 
 pub(crate) struct ScopeChunks<'a> {
     index: &'a ScopeIndex,
-    decoder: Decoder,
+    decoder: Option<Decoder>,
+    block_cache: format09::BlockCache,
     touched: usize,
     dirty: Option<(usize, usize)>,
 }
@@ -230,9 +305,21 @@ pub(crate) struct ScopeChunks<'a> {
 impl ScopeChunks<'_> {
     pub fn read(&mut self, id: usize) -> Result<Chunk> {
         let index = self.index;
-        let range = index.record_range(id)?;
-        let chunk = record::read_chunk(&index.map[range.clone()], &mut self.decoder)
-            .map_err(CorruptRecord::wrap)?;
+        let (chunk, range) = match &index.format {
+            IndexFormat::V09(v09) => {
+                if id >= index.count {
+                    return Err("record ID outside scope".into());
+                }
+                v09.read_chunk(&index.map, id, &mut self.block_cache)?
+            }
+            IndexFormat::Legacy(_) => {
+                let range = index.record_range(id)?;
+                let decoder = self.decoder.as_mut().expect("legacy chunks own decoder");
+                let chunk = record::read_chunk(&index.map[range.clone()], decoder)
+                    .map_err(CorruptRecord::wrap)?;
+                (chunk, range)
+            }
+        };
         // Coalesce mapped-page releases across ranked reads while bounding resident views.
         let dirty = match self.dirty {
             Some((start, end)) => (start.min(range.start), end.max(range.end)),

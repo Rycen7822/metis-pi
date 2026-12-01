@@ -25,6 +25,7 @@
 | 暖查持久池、零分配解码与精确匹配 | [分批扫描](src/index/scan/parallel.rs) 在单次 `thread::scope` 内复用常驻 worker、`Decoder`、`CountsScratch` 及有界通道缓冲，合并 [ScopeChunks](src/index/scan.rs) 排名前 50 块读取的页释放；[PackedRecord](src/index/record/packed.rs) 复用 `foldhash`/`hashbrown` 缓冲并跳过未用的路径/正文分配，单遍扫描走 canonical JSON 快路径与 64 位 Bloom 过滤，异常/重复键/转义完整回退 `serde_json`；[精确标识符匹配](src/lexical/exact.rs) 对纯 ASCII 走 `memchr`/`aho-corasick`（AVX2 Teddy），非 ASCII 边界回退 Unicode 规则。 |
 | 首建流式词频、零回读 CRC 与写缓冲 | 首遍扫描 [Corpus](src/search/corpus.rs) 改用 [QueryMatcher](src/lexical.rs) 流式提取查询词频，省去整块 `HashMap` 构造；写盘阶段 [ScopeIndexWriter](src/index/writer.rs) 复用借用词频表、level-1 Zstd [Encoder](src/index/codec.rs)、32 KiB 写缓冲与 `crc32fast::Hasher::combine` 零回读校验；冷路复用 F16C 批量 FP16 转换与 4 MiB 有界排名读缓存。磁盘格式不变。 |
 | Guarded A 多符号定义匹配与覆盖缓存 | [priors](src/ranking/guarded/priors.rs) 复用单符号 `Finder`、归约限定名前缀，并对 2–16 个短 ASCII 符号/限定名新增 `aho-corasick` 快路径，沿用同一 96 次检查预算与正则回退；[ExcerptProofs](src/ranking/guarded/source.rs) 扩为最多 5 文件 / 8 MiB 有界 LRU。重排结果、分数与同分顺序不变。 |
+| Format09 列存索引、并发源校验与单遍冷建流水线 | [Format09](src/index/format09.rs)（`SGREPS09`，兼容读 Format07/08 并支持 08→09 增量复用）采用 64 B 对齐连续 FP16 向量列、紧凑二进制倒排与文档长度表（消除超宽查询双遍回退并保持精确排序词序 FP64 BM25）、二进制 `SourceSnapshot` 与 64 KiB Zstd 冷正文块（精确标识符走可证明无漏检的倒排交集超集预筛 + Unicode 边界隐患标记，普通查询扫描零正文解压），配合 `simdutf8`；[snapshot](src/source/snapshot.rs) 用进程内 `ignore` 替换外部 `rg` 子进程，并通过 `LaneBudget` 在既有 4 槽内将 `source_verify` 与 `open`/`warm::score` 并发重叠；[pages](src/index/pages.rs) 实现多线程 `crc32fast::Hasher::combine` 并行校验并在 `<= 64 MiB` 索引上消除 `open→validate→scan` 三重缺页；[cold/pipeline](src/search/cold/pipeline.rs) 与 [blink](src/models/blink.rs) `encode_pair` 实现有界 4 路单遍 Code 冷建直接流式写入 Format09（消除二次全仓读盘/SHA-256 与整串拼接）；[digest](src/digest.rs) 改用 `ring::digest::SHA256`（汇编 SHA-NI 隔离），彻底消除 `-C target-cpu=arrowlake` 的 LLVM `vzeroupper` 退化。 |
 
 另有三项结构调整不计作提速。Bekko 编码器移到与会话检索共用的库（`f0fbb1e`），安装器与会话检索共用运行包目录读取（`04ddd52`），检索协调、索引、模型和源文件处理分开维护（`9a48e45`）。计时未将这些调整单独归因。
 
@@ -41,7 +42,8 @@
 | 紧凑词频统计 | POI 元数据解码从两遍减为一遍。正式暖查 P50 从 479.19 ms 降至 390.43 ms，配对下降 19.2%，6/6 轮更快。CoSQA 对照无稳定变化，超宽查询仍走两遍。 |
 | 借用词频键 | 基线已含紧凑统计。POI 暖查 P50 从 358.13 ms 降至 307.75 ms，配对下降 13.68%。CoSQA 和 Flask 分别下降 4.83% 和 4.70%。三组均为 6/6 轮快于两份基线。Flask 和 CoSQA 的冷建差异、提交前精简后的暖查差异均在各自的 A/A 波动内。 |
 | 大范围 Blink 暖查分批并行（`0b69f21`） | 基线已经借用词频键。POI（30,964 块）P50 从 313.98 降至 125.65 ms，配对下降 60.34%；CoSQA（6,319 块）从 49.47 降至 32.11 ms，配对下降 34.42%。两组均为 8/8 轮快于两份基线。Flask 和超宽 CoSQA 保持串行。 |
-| 暖查持久池/解码、首建结构清理与 Guarded A 多符号合并版 | 基线 `0b69f21`，独占 vCPU 14–17。**暖查**（8 轮 A/A/B）：POI P50 145.57/142.37→99.32 ms（配对 +30.45%/+31.96%，8/8，A/A 2.40%）；超宽 CoSQA 67.63→50.42 ms（+25.18%，8/8）；Flask 多符号/限定名 11.05→8.75 ms（+20.17%，8/8，`rank_us` 1.089→0.504 ms）；Flask 符号 11.53→9.03 ms（+19.23%，7/8）；Flask 常规 10.48→9.50 ms（+7.42%，8/8）；CoSQA 36.07→33.75 ms（+6.35%/+13.24%，8/8）。**冷建**（空索引并发布）：POI（4 轮）4927.87→3912.61 ms（+23.14%，4/4）；CoSQA（6 轮）404.86→307.57 ms（+23.87%，6/6）；Flask（6 轮）73.71→64.05 ms（+8.47%，4/6 胜双基线）。 |
+| 暖查持久池/解码、首建结构清理与 Guarded A 多符号合并版（`cc0e7c9`） | 基线 `0b69f21`，独占 vCPU 14–17。**暖查**（8 轮 A/A/B）：POI P50 145.57/142.37→99.32 ms（配对 +30.45%/+31.96%，8/8，A/A 2.40%）；超宽 CoSQA 67.63→50.42 ms（+25.18%，8/8）；Flask 多符号/限定名 11.05→8.75 ms（+20.17%，8/8，`rank_us` 1.089→0.504 ms）；Flask 符号 11.53→9.03 ms（+19.23%，7/8）；Flask 常规 10.48→9.50 ms（+7.42%，8/8）；CoSQA 36.07→33.75 ms（+6.35%/+13.24%，8/8）。**冷建**（空索引并发布）：POI（4 轮）4927.87→3912.61 ms（+23.14%，4/4）；CoSQA（6 轮）404.86→307.57 ms（+23.87%，6/6）；Flask（6 轮）73.71→64.05 ms（+8.47%，4/6 胜双基线）。 |
+| Format09 + 并发源校验/`ignore`/并行 CRC + 单遍冷建流水线 + `ring` SHA-256 合并版 | 基线 `cc0e7c9`，独占 vCPU 12–15（6 轮 A/A/B，POI 冷建 4 轮）。**便携版暖查（Format09）**：POI P50 120.26/120.72→**28.55 ms**（+75.77%/+78.28%，6/6，`scan` 60.87→7.25 ms，`meta` 4.98→0.84 ms）；超宽 CoSQA 50.95/55.45→**18.24 ms**（+65.20%/+68.11%，6/6，`scan` 17.28→1.56 ms）；CoSQA 52.06/43.85→**23.08 ms**（+49.34%/+50.04%，6/6）；Flask 8.10/7.88→**5.08 ms**（+36.60%/+35.53%，6/6）；Flask 符号 8.73/9.00→**6.02 ms**（+32.24%/+39.09%，6/6）。**便携版暖查（旧 Format08 兼容）**：POI 136.87/121.04→92.58 ms（+32.05%/+30.43%，6/6）；CoSQA 37.23/43.10→29.13 ms（+23.55%/+30.99%，5/6）；Flask 8.66/8.69→6.71 ms（+20.91%/+23.08%，6/6）。**便携版冷建（发布 Format09，磁盘体积 POI 41.4→28.0 MB −32.3%）**：POI 4872.37/4707.22→**1618.34 ms**（+66.88%/+66.87%，4/4，`src+docs` 4027.8→853.8 ms）；CoSQA 459.28/434.64→**302.78 ms**（+37.06%/+30.03%，5/6）；Flask 92.78/73.15→**50.96 ms**（+49.73%/+28.91%，5/6）。**265K 原生构建（`-C target-cpu=arrowlake` + `CFLAGS="-O3 -march=native"`）**：POI 暖查 99.60/96.26→**24.38 ms**（+75.01%/+74.36%，6/6，A/A 3.19%）；Flask 8.23/8.41→**5.04 ms**（6/6）；Flask 符号 8.36/8.85→**5.59 ms**（6/6）；CoSQA 冷建 341.52/311.65→**177.14 ms**（+49.67%/+46.02%，6/6）。 |
 
 三个 POI 请求并发时，两个对照面板都观察到四路版更快。POI、CoSQA 和 Flask 混合并发时，首组的 CoSQA 和 Flask 变慢，复测未重现；
 限为两路也未稳定改善小查询。单请求收益不能外推到混合并发长尾。
@@ -56,7 +58,7 @@
 
 有界并行版与借用词频键基线的 2,421 题有序命中和逐题评分一致，73 项指标不变。定向检查另覆盖了并行中取消、损坏向量重建和超宽串行回退。
 
-本轮合并版（暖查持久池/零分配解码 + 首建结构清理 + Guarded A 多符号）通过 27 项 Rust 单测与 4 项 CLI 测试（含重复键/转义回退、ASCII/Unicode 精确标识符对拍、1024 层重复限定符线性对拍、流式 CRC 合并与 F16C 逐位对拍）、六范围 22 题暖查与三范围冷建的 stdout / `--explain` 完整 trace 对拍、规范化有序记录与 FP16 位值对拍、原版基线跨读新发布索引验证、POI 第 20,000 条损坏重建和三并发/扫描中取消验证。本轮尚未重跑 2,421 题全量统一检索套件，也未更新默认运行包或本机安装。
+本轮合并版（`cc0e7c9`）通过 27 项 Rust 单测与 4 项 CLI 测试。随后的 Format09 + 并发源校验 + 单遍冷建流水线 + `ring` SHA-256 合并版通过 **44 项 Rust 单测与 4 项 CLI 测试**（含 Format09 编解码/倒排/精确标识符对抗/Unicode 17 边界隐患/损坏回退、`ignore` vs `rg` 12 范围与本仓逐字节对拍、多线程 CRC 合并、`LaneBudget`、单遍冷建 vs 双遍对拍/取消/配额可恢复降级、`ring` FIPS/流式 SHA-256）以及便携版与 265K 原生版对基线 `cc0e7c9` 的六范围 Format08 兼容暖查、Format09 暖查与三范围冷建的 100% stdout / `--explain` trace 逐字节对拍。本轮尚未重跑 2,421 题全量统一检索套件，也未更新默认运行包或本机安装。
 
 ### Blink 版未采用的方案
 
@@ -65,7 +67,9 @@
 - 逐文件计算摘要时顺序比对，POI 终验 P50 为 22.139 ms 和 22.157 ms，未见下降。缓存写入游标的 POI 首建配对下降 3.15%，小于同批 6.60% 的 A/A 波动。两项都未合入。
 - 首建首遍只保留查询词频的原型，在 POI 和 Serde 上分别下降 4.3% 和 5.0%，各有 6/8 轮更快。CoSQA 和 Flask 没有稳定的整请求收益，未合入。
 - POI 四路试验把读取和切块阶段从 1.646 s 降至 0.520 s，30,964 个切块的范围一致。计时不含编码、索引发布或最终源码校验。端到端原型未验证内存上限、取消和并发尾延迟，未合入。第 2.7 节的 AST 深度分桶是另一项改动。
-- Rust 1.94 在 Core Ultra 7 265K 上开启 `-C target-cpu=arrowlake` 会导致严重的 SHA-256 性能退化：CoSQA 冷建从 349.19 慢至 614.07 ms（−78.91%，0/6），暖查从 32.83 慢至 38.50 ms（−17.63%，0/6）。采样与反汇编确认原因为 LLVM 在同时启用编译期 `avx2` 与 `sha` 时将 `x86_sha::compress` 内联入 `Sha256::digest`，用 `vmovdqu %ymm0` 弄脏 YMM 高半部后未插 `vzeroupper` 即进入传统编码的 `sha256rnds2` 循环（独立复现慢 27.9×）。关闭 `sha`（`-C target-feature=-sha`）消除了退化，但仍未超过便携基线且 POI 暖查略慢（−3.95%）；纯 `lto = "fat"` + `codegen-units = 1` 虽缩小体积 27.6%，但在冷建与暖查上收益不稳定。均未采用。
+- Rust 1.94 在 Core Ultra 7 265K 上开启 `-C target-cpu=arrowlake` 搭配 `sha2` crate 会导致严重的 SHA-256 性能退化：CoSQA 冷建从 349.19 慢至 614.07 ms（−78.91%，0/6），暖查从 32.83 慢至 38.50 ms（−17.63%，0/6）。采样与反汇编确认原因为 LLVM 在同时启用编译期 `avx2` 与 `sha` 时将 `x86_sha::compress` 内联入 `Sha256::digest`，用 `vmovdqu %ymm0` 弄脏 YMM 高半部后未插 `vzeroupper` 即进入传统编码的 `sha256rnds2` 循环（独立复现慢 27.9×）。关闭 `sha`（`-C target-feature=-sha`）虽消除了退化，却禁用了硬件 SHA-NI；纯 `lto = "fat"` + `codegen-units = 1` 虽缩小体积 27.6%，但在冷建与暖查上收益不稳定。后续改用 `ring::digest::SHA256`（外部汇编 SHA-NI + 正确 `vzeroupper`，独立实测 3.69–3.87 GiB/s）彻底修复了 `-C target-cpu=arrowlake` 退化，使其成为本机 265K 安全构建选项；默认便携发布仍保持通用 x86-64 目标。
+- `mimalloc 0.1.52` 全局分配器加 `tree_sitter::set_allocator`：虽让 POI 冷建提速约 11%–12%（4/4），但暖查在 POI（0/6）、CoSQA（0/6）、Flask（−4%～−5%，1/6）全面回退，且 50 次暖查常驻 RSS 因 32 MiB 段池缓存上升约 40–55 MiB（51→94–108 MiB）。未采用。
+- 运行时 `OnceLock` 懒建 3.80 MiB LinMaxMatch WordPiece Trie：虽在 POI 长仓 `documents_us` 内省去约 226 ms，但在每次新服务首建都会支付约 22–24 ms 建树税，导致 CoSQA（−4%～−6%，2/6）和 POI 整请求（−4%～−5%，1/4）未过门槛；仅保留无建树税的零拼接 `encode_pair` 与栈缓冲小写化。若未来需要 LinMaxMatch，需改在离线模型资产准备阶段预构建。
 
 ## 2. Blink 之前的实现与对照
 

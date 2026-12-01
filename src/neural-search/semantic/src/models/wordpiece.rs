@@ -47,6 +47,7 @@ impl AsciiWordPiece {
         let mut added = Vec::new();
         for (_, token) in tokenizer.get_added_tokens_decoder() {
             if !token.content.starts_with('[')
+                || token.content.contains('\n')
                 || token.normalized
                 || token.single_word
                 || token.lstrip
@@ -60,51 +61,92 @@ impl AsciiWordPiece {
     }
 
     pub(super) fn encode(&self, tokenizer: &Tokenizer, text: &str) -> Result<Option<Vec<u32>>> {
-        if !text
-            .bytes()
-            .all(|b| matches!(b, b' '..=b'~' | b'\t' | b'\r' | b'\n'))
-            || text
-                .match_indices('[')
-                .any(|(at, _)| self.added.iter().any(|token| text[at..].starts_with(token)))
-        {
-            return Ok(None);
+        self.encode_segments(tokenizer, &[text])
+    }
+
+    pub(super) fn encode_pair(
+        &self,
+        tokenizer: &Tokenizer,
+        path: &str,
+        content: &str,
+    ) -> Result<Option<Vec<u32>>> {
+        self.encode_segments(tokenizer, &[path, content])
+    }
+
+    fn encode_segments(
+        &self,
+        tokenizer: &Tokenizer,
+        segments: &[&str],
+    ) -> Result<Option<Vec<u32>>> {
+        let mut total_bytes = 0usize;
+        for &text in segments {
+            if !text
+                .bytes()
+                .all(|b| matches!(b, b' '..=b'~' | b'\t' | b'\r' | b'\n'))
+                || text
+                    .match_indices('[')
+                    .any(|(at, _)| self.added.iter().any(|token| text[at..].starts_with(token)))
+            {
+                return Ok(None);
+            }
+            total_bytes += text.len();
         }
         let ModelWrapper::WordPiece(model) = tokenizer.get_model() else {
             return Ok(None);
         };
-        let lower = text.to_ascii_lowercase();
-        let mut ids = Vec::with_capacity(self.limit.min(lower.len() / 3).min(8192));
-        let mut start = 0;
-        while start < lower.len() && ids.len() < self.limit {
-            let b = lower.as_bytes()[start];
-            if b.is_ascii_whitespace() {
-                start += 1;
-                continue;
-            }
-            let mut end = start + 1;
-            if !b.is_ascii_punctuation() {
-                while let Some(&next) = lower.as_bytes().get(end) {
-                    if next.is_ascii_whitespace() || next.is_ascii_punctuation() {
-                        break;
-                    }
-                    end += 1;
+        let mut ids = Vec::with_capacity(self.limit.min(total_bytes / 3).min(8192));
+        let mut stack = [0u8; 128];
+        for &text in segments {
+            let bytes = text.as_bytes();
+            let mut start = 0;
+            while start < bytes.len() && ids.len() < self.limit {
+                let b = bytes[start];
+                if b.is_ascii_whitespace() {
+                    start += 1;
+                    continue;
                 }
+                let mut end = start + 1;
+                let mut has_upper = b.is_ascii_uppercase();
+                if !b.is_ascii_punctuation() {
+                    while let Some(&next) = bytes.get(end) {
+                        if next.is_ascii_whitespace() || next.is_ascii_punctuation() {
+                            break;
+                        }
+                        has_upper |= next.is_ascii_uppercase();
+                        end += 1;
+                    }
+                }
+                let len = end - start;
+                let owned;
+                let word = if !has_upper {
+                    &text[start..end]
+                } else if len <= stack.len() {
+                    for (dst, &src) in stack[..len].iter_mut().zip(&bytes[start..end]) {
+                        *dst = src.to_ascii_lowercase();
+                    }
+                    std::str::from_utf8(&stack[..len]).expect("ascii")
+                } else {
+                    owned = text[start..end].to_ascii_lowercase();
+                    &owned
+                };
+                if word.len() <= model.max_input_chars_per_word
+                    && let Some(id) = model.token_to_id(word)
+                {
+                    ids.push(id);
+                } else {
+                    ids.extend(
+                        model
+                            .tokenize(word)?
+                            .into_iter()
+                            .take(self.limit - ids.len())
+                            .map(|t| t.id),
+                    );
+                }
+                start = end;
             }
-            let word = &lower[start..end];
-            if word.len() <= model.max_input_chars_per_word
-                && let Some(id) = model.token_to_id(word)
-            {
-                ids.push(id);
-            } else {
-                ids.extend(
-                    model
-                        .tokenize(word)?
-                        .into_iter()
-                        .take(self.limit - ids.len())
-                        .map(|t| t.id),
-                );
+            if ids.len() >= self.limit {
+                break;
             }
-            start = end;
         }
         Ok(Some(ids))
     }

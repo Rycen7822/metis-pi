@@ -5,8 +5,6 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     fmt::{self, Write as _},
-    io::Read,
-    process::{Command, Output, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -124,11 +122,10 @@ pub(crate) fn enter<T>(context: Arc<Context>, run: impl FnOnce() -> T) -> T {
     run()
 }
 pub(crate) fn check() -> Result<()> {
-    if let Some(c) = current() {
-        c.control.check()
-    } else {
-        Ok(())
-    }
+    CURRENT.with(|c| match c.borrow().as_deref() {
+        Some(ctx) => ctx.control.check(),
+        None => Ok(()),
+    })
 }
 pub(crate) fn var_os(name: &str) -> Option<OsString> {
     if let Some(c) = current() {
@@ -162,116 +159,5 @@ pub(crate) fn lock_exclusive(file: &std::fs::File) -> Result<()> {
             }
             Err(e) => return Err(e.into()),
         }
-    }
-}
-
-/// Cancellable owned discovery, without killing the shared process or peers.
-pub(crate) fn output(command: &mut Command) -> std::io::Result<Output> {
-    if current().is_none() {
-        return command.output();
-    }
-    use std::os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::process::CommandExt,
-    };
-    struct Child(std::process::Child);
-    impl Drop for Child {
-        fn drop(&mut self) {
-            if !matches!(self.0.try_wait(), Ok(Some(_))) {
-                unsafe {
-                    libc::kill(-(self.0.id() as i32), libc::SIGKILL);
-                };
-                let _ = self.0.wait();
-            }
-        }
-    }
-    let mut child = Child(
-        command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()?,
-    );
-    let mut stdout = child.0.stdout.take().expect("piped stdout");
-    let mut stderr = child.0.stderr.take().expect("piped stderr");
-    for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    // A child may close both pipes before exiting. pidfd avoids spinning on
-    // their EOF or adding a timer tick to the common short-lived rg path.
-    // SAFETY: pid is our live/reapable child; the returned fd is owned here.
-    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.0.id(), 0) };
-    let pidfd = if pidfd >= 0 {
-        Some(unsafe { OwnedFd::from_raw_fd(pidfd as i32) })
-    } else {
-        let error = std::io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::ENOSYS | libc::EINVAL | libc::EPERM) => None,
-            _ => return Err(error),
-        }
-    };
-    let mut a = Vec::new();
-    let mut b = Vec::new();
-    let mut closed = [false; 2];
-    let mut status = None;
-    loop {
-        check().map_err(std::io::Error::other)?;
-        for (i, stream, out) in [
-            (0, &mut stdout as &mut dyn Read, &mut a),
-            (1, &mut stderr as &mut dyn Read, &mut b),
-        ] {
-            if closed[i] {
-                continue;
-            }
-            let mut buf = [0; 65536];
-            loop {
-                match stream.read(&mut buf) {
-                    Ok(0) => {
-                        closed[i] = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        out.extend_from_slice(&buf[..n]);
-                        if out.len() > 64 << 20 {
-                            return Err(std::io::Error::other(
-                                "RAM_BUDGET: source discovery output exceeds64MiB",
-                            ));
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        if status.is_none() {
-            status = child.0.try_wait()?;
-        }
-        if let Some(status) = status {
-            if closed.iter().all(|v| *v) {
-                return Ok(Output {
-                    status,
-                    stdout: a,
-                    stderr: b,
-                });
-            }
-        }
-        let mut fds = Vec::with_capacity(3);
-        for (closed, fd) in closed.iter().zip([stdout.as_raw_fd(), stderr.as_raw_fd()]) {
-            if !closed {
-                fds.push(fd);
-            }
-        }
-        if status.is_none() {
-            if let Some(fd) = &pidfd {
-                fds.push(fd.as_raw_fd());
-            }
-        }
-        // Cancellation still has the old at-most5ms observation interval. If
-        // pidfd is unavailable, this also bounds waiting after both pipe EOFs.
-        crate::readiness::wait(&fds, Some(Duration::from_millis(5)))?;
     }
 }

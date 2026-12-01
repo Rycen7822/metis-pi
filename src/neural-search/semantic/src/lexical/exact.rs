@@ -9,10 +9,15 @@ use std::sync::LazyLock;
 static IDENTIFIER_CHAR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[\p{L}\p{M}\p{N}_$]").unwrap());
 
-pub(crate) enum ExactIdentifierMatcher {
+enum ExactKind {
     AsciiSingle(Finder<'static>),
     AsciiMulti(AhoCorasick),
     Unicode(Regex),
+}
+
+pub(crate) struct ExactIdentifierMatcher {
+    kind: ExactKind,
+    literals: Vec<String>,
 }
 
 #[inline]
@@ -51,19 +56,40 @@ fn has_identifier_boundaries(text: &str, start: usize, end: usize) -> bool {
 
 impl ExactIdentifierMatcher {
     pub(crate) fn is_match(&self, text: &str) -> bool {
-        match self {
-            Self::AsciiSingle(finder) => {
+        match &self.kind {
+            ExactKind::AsciiSingle(finder) => {
                 let len = finder.needle().len();
                 finder
                     .find_iter(text.as_bytes())
                     .any(|start| has_identifier_boundaries(text, start, start + len))
             }
-            Self::AsciiMulti(ac) => ac
+            ExactKind::AsciiMulti(ac) => ac
                 .find_iter(text)
                 .any(|mat| has_identifier_boundaries(text, mat.start(), mat.end())),
-            Self::Unicode(pattern) => pattern.is_match(text),
+            ExactKind::Unicode(pattern) => pattern.is_match(text),
         }
     }
+
+    pub(crate) fn literals(&self) -> &[String] {
+        &self.literals
+    }
+}
+
+pub(crate) fn has_unicode_boundary_hazard(text: &str) -> bool {
+    if text.is_ascii() {
+        return false;
+    }
+    let mut buf = [0u8; 4];
+    for c in text.chars() {
+        if c.is_ascii() {
+            continue;
+        }
+        let s = c.encode_utf8(&mut buf);
+        if !IDENTIFIER_CHAR.is_match(s) && super::LEXICAL_WORD.is_match(&s.to_lowercase()) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn exact_identifier_pattern(query: &str) -> Result<Option<ExactIdentifierMatcher>> {
@@ -88,16 +114,20 @@ pub(crate) fn exact_identifier_pattern(query: &str) -> Result<Option<ExactIdenti
     if literals.is_empty() {
         return Ok(None);
     }
+    let owned: Vec<String> = literals.iter().map(|&s| s.to_owned()).collect();
     if literals.iter().all(|s| s.is_ascii()) {
-        if literals.len() == 1 {
-            return Ok(Some(ExactIdentifierMatcher::AsciiSingle(
-                Finder::new(literals[0].as_bytes()).into_owned(),
-            )));
-        }
-        let ac = AhoCorasickBuilder::new()
-            .match_kind(MatchKind::LeftmostLongest)
-            .build(&literals)?;
-        return Ok(Some(ExactIdentifierMatcher::AsciiMulti(ac)));
+        let kind = if literals.len() == 1 {
+            ExactKind::AsciiSingle(Finder::new(literals[0].as_bytes()).into_owned())
+        } else {
+            let ac = AhoCorasickBuilder::new()
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(&literals)?;
+            ExactKind::AsciiMulti(ac)
+        };
+        return Ok(Some(ExactIdentifierMatcher {
+            kind,
+            literals: owned,
+        }));
     }
     let alternatives = literals
         .iter()
@@ -107,7 +137,10 @@ pub(crate) fn exact_identifier_pattern(query: &str) -> Result<Option<ExactIdenti
     let pattern = Regex::new(&format!(
         r"(?:^|[^\p{{L}}\p{{M}}\p{{N}}_$])(?:{alternatives})(?:$|[^\p{{L}}\p{{M}}\p{{N}}_$])"
     ))?;
-    Ok(Some(ExactIdentifierMatcher::Unicode(pattern)))
+    Ok(Some(ExactIdentifierMatcher {
+        kind: ExactKind::Unicode(pattern),
+        literals: owned,
+    }))
 }
 
 #[cfg(test)]
@@ -209,5 +242,19 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn boundary_hazard_catches_every_unicode_version_skew_char() {
+        assert!(!has_unicode_boundary_hazard("plain ASCII setActiveCell()"));
+        assert!(!has_unicode_boundary_hazard("// café 日本語 —（Blueprint）🚀"));
+        let mut buf = [0u8; 4];
+        for c in '\0'..=char::MAX {
+            let s = c.encode_utf8(&mut buf);
+            if !IDENTIFIER_CHAR.is_match(s) && super::super::LEXICAL_WORD.is_match(&s.to_lowercase())
+            {
+                assert!(has_unicode_boundary_hazard(s), "missed U+{:04X}", c as u32);
+            }
+        }
     }
 }

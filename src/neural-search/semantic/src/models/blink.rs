@@ -60,6 +60,17 @@ impl Encoder {
         self.pool(encoding.get_ids())
     }
 
+    pub fn encode_pair(&self, path: &str, content: &str) -> Result<([f32; DIMENSIONS], usize)> {
+        if let Some(ascii) = &self.ascii
+            && let Some(ids) = ascii.encode_pair(&self.tokenizer, path, content)?
+        {
+            return self.pool(&ids);
+        }
+        let text = format!("{path}\n{content}");
+        let encoding = self.tokenizer.encode_fast(text, false)?;
+        self.pool(encoding.get_ids())
+    }
+
     fn pool(&self, ids: &[u32]) -> Result<([f32; DIMENSIONS], usize)> {
         let (mut sum, count) = self.sum_rows(ids)?;
         let norm = sum.iter().map(|x| x * x).sum::<f32>().sqrt();

@@ -2,8 +2,7 @@
 //! The exclusive maintenance lock spans a writer, never an encoder worker.
 //! Readers lease the immutable inode; replacement retains a hardlink until the
 //! last lease is gone. Actual blocks, not logical lengths, govern admission.
-use crate::{Result, models::ModelChoice};
-use sha2::{Digest, Sha256};
+use crate::{Result, digest::Sha256, models::ModelChoice};
 use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
@@ -187,7 +186,7 @@ impl IndexCache {
     pub fn target(&self, scope: &Path, choice: ModelChoice) -> PathBuf {
         let mut digest = Sha256::new();
         digest.update(scope.as_os_str().as_bytes());
-        digest.update([match choice {
+        digest.update(&[match choice {
             ModelChoice::Auto => 0,
             ModelChoice::Text => 1,
             ModelChoice::Code => 2,

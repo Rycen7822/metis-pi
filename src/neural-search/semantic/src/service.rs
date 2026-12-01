@@ -159,12 +159,11 @@ struct Paths {
 }
 impl Paths {
     fn new() -> Result<Self> {
-        use sha2::{Digest, Sha256};
         use std::os::unix::ffi::OsStrExt;
         let home =
             PathBuf::from(std::env::var_os("HOME").ok_or("HOME is required for shared semantic")?)
                 .canonicalize()?;
-        let hash = Sha256::digest(home.as_os_str().as_bytes())
+        let hash = crate::digest::sha256(home.as_os_str().as_bytes())
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect::<String>();
