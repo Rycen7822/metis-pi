@@ -852,6 +852,69 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   assert.deepEqual(optsNative.selectedTools, ["tool_search", "mcp__Y"],
     "native Pi auto-activation of +mcp__Y must be included in explicit selectedTools while excluding removed read and unrelated Z");
 
+  // 9e. Earlier start hook removes `read` before Metis runs, while the last pending retained MCP tool registers just before Metis runs
+  const hEarlierFlush = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__Y"],
+    prunedDeferred: [],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+  });
+  hEarlierFlush.handlers.get("session_start")!({}, hEarlierFlush.ctx);
+  hEarlierFlush.tools.push({ name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  const optsEarlier = { selectedTools: ["tool_search"] };
+  hEarlierFlush.handlers.get("before_agent_start")!({ systemPromptOptions: optsEarlier }, hEarlierFlush.ctx);
+  assert.deepEqual(optsEarlier.selectedTools, ["tool_search", "mcp__Y"],
+    "flushing the last pending retained tool must project it onto earlier-edited selectedTools before returning");
+
+  // 9f. Late-activating pruned X is NOT restored by a replacement snapshot `selectedTools = active.filter(n => n !== 'read')`
+  const hPruneReplace = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__X"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: [],
+    prunedDeferred: ["mcp__X"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): none. "
+      + "Pruned 1 idle deferred tool(s); use tool_search if needed.",
+  });
+  hPruneReplace.handlers.get("session_start")!({}, hPruneReplace.ctx);
+  const optsPruneRep = { selectedTools: [...hPruneReplace.getActive()] };
+  hPruneReplace.handlers.get("before_agent_start")!({ systemPromptOptions: optsPruneRep }, hPruneReplace.ctx);
+  // Pi natively activates pruned X, then a later hook filters out only `read`
+  hPruneReplace.tools.push({ name: "mcp__X", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hPruneReplace.setActive(["read", "tool_search", "mcp__X"]);
+  optsPruneRep.selectedTools = hPruneReplace.getActive().filter(name => name !== "read");
+  assert.deepEqual(optsPruneRep.selectedTools, ["tool_search"],
+    "freshly pruned mcp__X must be filtered out of replacement snapshots that did not opt back into mcp__X");
+
+  // 9g. Explicit --tools +mcp__Y is classified as a CLI override even when mcp__Y was historically in retainedDeferred
+  const hCliRetained = runHarness({
+    argv: ["--tools", "+mcp__Y"],
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__Y"],
+    prunedDeferred: [],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+  });
+  hCliRetained.handlers.get("session_start")!({}, hCliRetained.ctx);
+  const optsCliRet = { selectedTools: [...hCliRetained.getActive()] };
+  hCliRetained.handlers.get("before_agent_start")!({ systemPromptOptions: optsCliRet }, hCliRetained.ctx);
+  optsCliRet.selectedTools = optsCliRet.selectedTools.filter(name => name !== "read");
+  hCliRetained.tools.push({ name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  assert.deepEqual(optsCliRet.selectedTools, ["tool_search", "mcp__Y"],
+    "explicit --tools +mcp__Y must be classified as CLI override regardless of whether mcp__Y was retained or pruned");
+
   // 10. Unfulfilled CLI override (--tools +mcp__Y while offline for Turn 1) must NOT be persisted as retention on next restart without +mcp__Y
   const hNoPersistCli = runHarness({
     argv: ["--tools", "+mcp__Y"],
