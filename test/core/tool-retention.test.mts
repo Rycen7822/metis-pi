@@ -1064,43 +1064,43 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   assert.deepEqual(optsCliRmw.selectedTools, ["tool_search", "mcp__Y"],
     "CLI +mcp__Y arrival flushed during getter read must survive a read-modify-write filter removing only read");
 
-  // 9h-image-await-fallback. Pi's own line-1607 fallback assignment (`opts.selectedTools = getActiveTools()`) stays live across image-await
-  const hImgAwait = runHarness({
-    initialActive: ["read", "tool_search"],
-    recordedTools: ["read", "tool_search", "mcp__X", "mcp__Y"],
-    tools: [
-      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
-      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
-    ],
-    retainedDeferred: ["mcp__Y"],
-    prunedDeferred: ["mcp__X"],
-    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
-  });
-  hImgAwait.handlers.get("session_start")!({}, hImgAwait.ctx);
-  // Late mcp__X registers before before_agent_start and is pruned by Metis while mcp__Y is still offline
-  hImgAwait.tools.push({ name: "mcp__X", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
-  hImgAwait.setActive(["read", "tool_search", "mcp__X"]);
-  hImgAwait.setIdle(false);
-  const startImg = [...hImgAwait.getActive()];
-  const optsImg = { selectedTools: [...startImg] };
-  hImgAwait.handlers.get("before_agent_start")!({ systemPromptOptions: optsImg }, hImgAwait.ctx);
-  // Pi line 1604-1607: checks for edits (false), assigns live fallback getActiveTools()
-  const afterStartImg = optsImg.selectedTools;
-  const editedImg = afterStartImg.length !== startImg.length || afterStartImg.some((n, i) => n !== startImg[i]);
-  assert.equal(editedImg, false);
-  optsImg.selectedTools = hImgAwait.getActive();
-  // During Pi line 1615 await _normalizePromptImages(), BOTH retained mcp__Y and direct mcp__Z register
-  hImgAwait.tools.push(
-    { name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
-    { name: "mcp__Z", exposure: "direct", sourceInfo: { path: "/mcp" }, parameters: {} },
-  );
-  hImgAwait.setActive([...hImgAwait.getActive(), "mcp__Z"]);
-  // Pi line 1637 -> 1431 reads optsImg.selectedTools for final loadout
-  assert.deepEqual(optsImg.selectedTools, ["read", "tool_search", "mcp__Z", "mcp__Y"],
-    "Pi's own live fallback assignment must stay live so retained Y and direct Z arriving during image normalization are declared");
+  // 9h-image-await-fallback. Both pruned-X and unpruned starts stay live across Pi line 1604-1607 + line 1615 image normalization
+  for (const withPrunedX of [true, false] as const) {
+    const hImgAwait = runHarness({
+      initialActive: ["read", "tool_search"],
+      recordedTools: withPrunedX ? ["read", "tool_search", "mcp__X", "mcp__Y"] : ["read", "tool_search", "mcp__Y"],
+      tools: [
+        { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+        { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      ],
+      retainedDeferred: ["mcp__Y"],
+      prunedDeferred: withPrunedX ? ["mcp__X"] : [],
+      notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+    });
+    hImgAwait.handlers.get("session_start")!({}, hImgAwait.ctx);
+    if (withPrunedX) {
+      hImgAwait.tools.push({ name: "mcp__X", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+      hImgAwait.setActive(["read", "tool_search", "mcp__X"]);
+    }
+    hImgAwait.setIdle(false);
+    const startImg = [...hImgAwait.getActive()];
+    const optsImg = { selectedTools: [...startImg] };
+    hImgAwait.handlers.get("before_agent_start")!({ systemPromptOptions: optsImg }, hImgAwait.ctx);
+    const afterStartImg = optsImg.selectedTools;
+    const editedImg = afterStartImg.length !== startImg.length || afterStartImg.some((n, i) => n !== startImg[i]);
+    if (!editedImg) optsImg.selectedTools = hImgAwait.getActive();
+    // During Pi line 1615 await _normalizePromptImages(), BOTH retained mcp__Y and direct mcp__Z register
+    hImgAwait.tools.push(
+      { name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
+      { name: "mcp__Z", exposure: "direct", sourceInfo: { path: "/mcp" }, parameters: {} },
+    );
+    hImgAwait.setActive([...hImgAwait.getActive(), "mcp__Z"]);
+    assert.deepEqual(optsImg.selectedTools, ["read", "tool_search", "mcp__Z", "mcp__Y"],
+      "live loadout must include retained Y and direct Z arriving during image normalization");
+  }
 
-  // 9i-explicit-matches-live. Earlier handler sets live list to [] (or ['read']), later handler explicitly sets selectedTools = [] (or ['read']);
-  // assigning the same content as liveNow WITHOUT Pi's fallback check must stay in replaced mode and NOT import late direct Z.
+  // 9i-explicit-matches-live. Earlier handler sets live list to [] (or ['read']), later handler calls Array.some((n, i) => ...)
+  // and explicitly sets selectedTools = [] (or ['read']); must stay in replaced mode and NOT import late direct Z.
   for (const explicitTarget of [[], ["read"]] as const) {
     const hExpMatch = runHarness({
       initialActive: ["read", "tool_search"],
@@ -1115,9 +1115,12 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
     });
     hExpMatch.handlers.get("session_start")!({}, hExpMatch.ctx);
     hExpMatch.setIdle(false);
-    const optsExpMatch = { selectedTools: ["read", "tool_search"] };
+    const expected = ["read", "tool_search"];
+    const optsExpMatch = { selectedTools: [...expected] };
     hExpMatch.setActive([...explicitTarget]);
     hExpMatch.handlers.get("before_agent_start")!({ systemPromptOptions: optsExpMatch }, hExpMatch.ctx);
+    const editedCheck = optsExpMatch.selectedTools.some((name, index) => name !== expected[index]);
+    assert.equal(typeof editedCheck, "boolean");
     optsExpMatch.selectedTools = [...explicitTarget];
     hExpMatch.tools.push(
       { name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
@@ -1125,13 +1128,48 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
     );
     hExpMatch.setActive([...explicitTarget, "mcp__Z"]);
     assert.deepEqual(optsExpMatch.selectedTools, [...explicitTarget],
-      `explicit selectedTools=${JSON.stringify(explicitTarget)} matching live list must NOT switch to live mode or import Z`);
+      `explicit selectedTools=${JSON.stringify(explicitTarget)} after Array.some must stay replaced and NOT import Z`);
     hExpMatch.setActive([...explicitTarget]);
     hExpMatch.handlers.get("agent_start")!({}, hExpMatch.ctx);
     hExpMatch.handlers.get("context")!({ messages: [] }, hExpMatch.ctx);
     assert.deepEqual(hExpMatch.getActive(), [...explicitTarget],
       "context refresh must NOT resurrect retired mcp__Y after explicit empty/subset replacement");
   }
+
+  // 9j-context-notice-aligned. Explicit selectedTools=[], mcp__Y offline at agent_start then registers before context:
+  // Turn 1 wire notice must stay aligned with finalized Turn 1 declarations ([]), never claiming mcp__Y is active.
+  const hLateCtxNotice = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__Y"],
+    prunedDeferred: [],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+  });
+  hLateCtxNotice.handlers.get("session_start")!({}, hLateCtxNotice.ctx);
+  hLateCtxNotice.setIdle(false);
+  const optsLateCtx = { selectedTools: ["read", "tool_search"] };
+  hLateCtxNotice.handlers.get("before_agent_start")!({ systemPromptOptions: optsLateCtx }, hLateCtxNotice.ctx);
+  optsLateCtx.selectedTools = [];
+  assert.deepEqual(optsLateCtx.selectedTools, []);
+  hLateCtxNotice.setActive([]);
+  hLateCtxNotice.handlers.get("agent_start")!({}, hLateCtxNotice.ctx);
+  // Now mcp__Y registers AFTER agent_start, BEFORE context
+  hLateCtxNotice.tools.push({ name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hLateCtxNotice.handlers.get("context")!({ messages: [] }, hLateCtxNotice.ctx);
+  assert.deepEqual(hLateCtxNotice.getActive(), [], "explicit empty run selection must not activate mcp__Y during context");
+  const lateCtxWire = hLateCtxNotice.handlers.get("context_with_system")!({
+    messages: [
+      { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("mcp__Y")], timestamp: 1 },
+      { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+    ],
+  }, hLateCtxNotice.ctx);
+  const lateCtxSummary = lateCtxWire?.messages[1]?.summary ?? "handoff";
+  assert.doesNotMatch(lateCtxSummary, /Active now.*mcp__Y/,
+    "Turn 1 retention notice must stay aligned with finalized [] declarations even when mcp__Y registers before context");
 
   // 10. Unfulfilled CLI override (--tools +mcp__Y while offline for Turn 1) must NOT be persisted as retention on next restart without +mcp__Y
   const hNoPersistCli = runHarness({

@@ -136,6 +136,9 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
     let baseline: CatalogSnapshot | undefined;
     let latestCtx: ExtensionContext | undefined;
     let lastActiveTools: string[] | undefined;
+    let inTurn = false;
+    let explicitReplacedThisRun = false;
+    let explicitEmptyThisRun = false;
     let pending: CatalogSnapshot | undefined;
     let pendingKeepTools: { sessionId: string | undefined; tools: string[] } | undefined;
     let cachedRetention: CachedRetention | undefined;
@@ -150,6 +153,9 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
 
     const resetTracking = () => {
       lastActiveTools = undefined;
+      inTurn = false;
+      explicitReplacedThisRun = false;
+      explicitEmptyThisRun = false;
       pending = undefined;
       pendingKeepTools = undefined;
       cachedRetention = undefined;
@@ -383,7 +389,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         if (isSessionIdle()) lastActiveTools = activeNow;
         baseline = snapshot(tools, activeNow);
       }
-      syncRetentionNoticeWithActive(ctx, tools);
+      if (!inTurn) syncRetentionNoticeWithActive(ctx, tools);
       return { arrivedRetained, arrivedCli, pruned: toPrune };
     };
 
@@ -424,6 +430,9 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
 
     pi.on("before_agent_start", (event, ctx) => {
       latestCtx = ctx;
+      inTurn = false;
+      explicitReplacedThisRun = false;
+      explicitEmptyThisRun = false;
       if (!owned(pi.getAllTools().find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
       const opts = event?.systemPromptOptions;
       const selectedBefore = Array.isArray(opts?.selectedTools) ? [...opts.selectedTools] : undefined;
@@ -435,8 +444,9 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       const selectedBeforeSet = new Set(selectedBefore);
       const differsFromLive = selectedBefore.length !== activeBefore.length
         || selectedBefore.some((name, idx) => name !== activeBefore[idx]);
+      const trustworthyStart = Boolean(startSelectedBefore) && activeBefore.includes(TOOL_SEARCH_NAME);
       const editedEarlier = differsFromLive
-        && (!startSelectedBefore || !sameToolList(selectedBefore, startSelectedBefore));
+        && (!trustworthyStart || !sameToolList(selectedBefore, startSelectedBefore));
       const handlerAdded = editedEarlier ? new Set(selectedBefore.filter(name => !activeBeforeSet.has(name))) : new Set<string>();
       const handlerRemoved = editedEarlier ? new Set(activeBefore.filter(name => !selectedBeforeSet.has(name))) : new Set<string>();
       const hasFlushedDelta = flushedNow.arrivedRetained.length > 0
@@ -444,10 +454,10 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         || flushedNow.pruned.size > 0;
       const hasRemainingPending = pendingRetained.size > 0 || pendingPruned.size > 0 || pendingKeepAllowed.size > 0;
       if (!hasRemainingPending && (!editedEarlier || !hasFlushedDelta)) return;
-      let selectionMode: "live" | "live_active" | "relative" | "replaced" = editedEarlier ? "relative" : "live";
+      let selectionMode: "live" | "relative" | "replaced" = editedEarlier ? "relative" : "live";
       const backing = editedEarlier
         ? selectedBefore.filter(name => !flushedNow.pruned.has(name) || handlerAdded.has(name))
-        : [...selectedBefore];
+        : pi.getActiveTools();
       if (editedEarlier && selectedBefore.length > 0) {
         for (const name of [...flushedNow.arrivedRetained, ...flushedNow.arrivedCli]) {
           if (!handlerRemoved.has(name) && !backing.includes(name)) backing.push(name);
@@ -457,37 +467,8 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         opts.selectedTools = [...backing];
         return;
       }
-      const deferredPruned = new Set<string>(editedEarlier ? [] : flushedNow.pruned);
-      const deferredArrivedRetained = editedEarlier ? [] : [...flushedNow.arrivedRetained];
-      const deferredArrivedCli = editedEarlier ? [] : [...flushedNow.arrivedCli];
-      const carriedPruned = new Set<string>();
-      const carriedRetained: string[] = [];
-      const carriedCli: string[] = [];
       let lastSnapshot = [...backing];
       let inGetter = false;
-      let someFallbackPending = false;
-      let tickResetScheduled = false;
-      const scheduleTickReset = () => {
-        if (tickResetScheduled) return;
-        tickResetScheduled = true;
-        queueMicrotask(() => {
-          tickResetScheduled = false;
-          someFallbackPending = false;
-        });
-      };
-      Object.defineProperty(backing, "some", {
-        configurable: true,
-        writable: true,
-        enumerable: false,
-        value(predicate: (value: string, index: number, array: string[]) => unknown, thisArg?: unknown) {
-          const matched = Array.prototype.some.call(this, predicate, thisArg);
-          if (selectionMode === "live" && !matched && typeof predicate === "function" && predicate.length >= 2) {
-            someFallbackPending = true;
-            scheduleTickReset();
-          }
-          return matched;
-        },
-      });
       const syncBacking = () => {
         const snapSet = new Set(lastSnapshot);
         const curSet = new Set(backing);
@@ -498,52 +479,27 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         for (const name of lastSnapshot) {
           if (!curSet.has(name)) { handlerRemoved.add(name); handlerAdded.delete(name); mutated = true; }
         }
-        if (mutated) someFallbackPending = false;
-        if (mutated && (selectionMode === "live" || selectionMode === "live_active")) {
-          selectionMode = "relative";
-          for (const name of deferredPruned) carriedPruned.add(name);
-          carriedRetained.push(...deferredArrivedRetained);
-          carriedCli.push(...deferredArrivedCli);
-          deferredPruned.clear();
-          deferredArrivedRetained.length = 0;
-          deferredArrivedCli.length = 0;
-        }
+        if (mutated && selectionMode === "live") selectionMode = "relative";
         const flushed = flushPendingRetained(
           ctx,
           selectionMode !== "replaced",
           selectionMode !== "replaced" || backing.length > 0,
         );
-        if (selectionMode === "live") {
-          for (const name of flushed.pruned) deferredPruned.add(name);
-          deferredArrivedRetained.push(...flushed.arrivedRetained);
-          deferredArrivedCli.push(...flushed.arrivedCli);
-          lastSnapshot = [...backing];
-          return;
-        }
-        if (selectionMode === "live_active") {
-          const desiredLive = pi.getActiveTools();
-          backing.splice(0, backing.length, ...desiredLive);
-          lastSnapshot = [...backing];
-          return;
-        }
         let desired: string[];
-        if (selectionMode === "replaced") {
-          desired = backing.filter(name => (!flushed.pruned.has(name) && !carriedPruned.has(name)) || handlerAdded.has(name));
-          carriedPruned.clear();
+        if (selectionMode === "live") {
+          desired = pi.getActiveTools();
+        } else if (selectionMode === "replaced") {
+          desired = backing.filter(name => !flushed.pruned.has(name) || handlerAdded.has(name));
           if (backing.length > 0) {
-            for (const name of [...carriedCli, ...flushed.arrivedCli]) {
+            for (const name of flushed.arrivedCli) {
               if (!handlerRemoved.has(name) && !desired.includes(name)) desired.push(name);
             }
           }
-          carriedCli.length = 0;
         } else {
-          desired = backing.filter(name => (!flushed.pruned.has(name) && !carriedPruned.has(name)) || handlerAdded.has(name));
-          carriedPruned.clear();
-          for (const name of [...carriedRetained, ...carriedCli, ...flushed.arrivedRetained, ...flushed.arrivedCli]) {
+          desired = backing.filter(name => !flushed.pruned.has(name) || handlerAdded.has(name));
+          for (const name of [...flushed.arrivedRetained, ...flushed.arrivedCli]) {
             if (!handlerRemoved.has(name) && !desired.includes(name)) desired.push(name);
           }
-          carriedRetained.length = 0;
-          carriedCli.length = 0;
         }
         backing.splice(0, backing.length, ...desired);
         lastSnapshot = [...backing];
@@ -559,52 +515,24 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
           return backing;
         },
         set(next: string[]) {
-          const prevSet = new Set(lastSnapshot);
           const liveNow = pi.getActiveTools();
-          const liveSet = new Set(liveNow);
-          const nextSet = new Set(next);
-          const wasLive = selectionMode === "live";
-          const allowLiveFallback = (wasLive && someFallbackPending) || selectionMode === "live_active";
-          someFallbackPending = false;
-          if (allowLiveFallback && sameToolList(next, liveNow)) {
-            selectionMode = "live_active";
-            handlerAdded.clear();
-            handlerRemoved.clear();
-            deferredPruned.clear();
-            deferredArrivedRetained.length = 0;
-            deferredArrivedCli.length = 0;
-            carriedPruned.clear();
-            carriedRetained.length = 0;
-            carriedCli.length = 0;
+          if (selectionMode === "live" && sameToolList(next, selectedBefore) && sameToolList(next, liveNow)) {
             backing.splice(0, backing.length, ...next);
             lastSnapshot = [...backing];
             return;
           }
+          const liveSet = new Set(liveNow);
+          const nextSet = new Set(next);
           selectionMode = "replaced";
+          explicitReplacedThisRun = true;
+          explicitEmptyThisRun = next.length === 0;
           handlerAdded.clear();
           handlerRemoved.clear();
-          carriedPruned.clear();
-          carriedRetained.length = 0;
-          carriedCli.length = 0;
-          const unseenCli = wasLive
-            ? new Set(deferredArrivedCli.filter(name => !prevSet.has(name) && !nextSet.has(name)))
-            : new Set<string>();
           for (const name of liveSet) {
-            if (!nextSet.has(name) && !unseenCli.has(name)) handlerRemoved.add(name);
+            if (!nextSet.has(name)) handlerRemoved.add(name);
           }
           for (const name of next) {
-            if (!liveSet.has(name) && !prevSet.has(name)) handlerAdded.add(name);
-          }
-          if (wasLive) {
-            for (const name of deferredPruned) {
-              if (prevSet.has(name)) carriedPruned.add(name);
-            }
-            for (const name of deferredArrivedCli) {
-              if (unseenCli.has(name)) carriedCli.push(name);
-            }
-            deferredPruned.clear();
-            deferredArrivedRetained.length = 0;
-            deferredArrivedCli.length = 0;
+            if (!liveSet.has(name)) handlerAdded.add(name);
           }
           backing.splice(0, backing.length, ...next);
           lastSnapshot = [...backing];
@@ -615,8 +543,10 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
     pi.on("agent_start", (_event, ctx) => {
       latestCtx = ctx;
       const tools = pi.getAllTools();
-      if (!owned(tools.find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
-      syncRetentionNoticeWithActive(ctx, tools);
+      if (owned(tools.find(candidate => candidate.name === TOOL_SEARCH_NAME))) {
+        syncRetentionNoticeWithActive(ctx, tools);
+      }
+      inTurn = true;
     });
 
     pi.on("session_compact", (event, ctx) => {
@@ -669,7 +599,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
     pi.on("context", (event, ctx) => {
       const tools = pi.getAllTools();
       if (!owned(tools.find(tool => tool.name === TOOL_SEARCH_NAME))) return;
-      flushPendingRetained(ctx);
+      flushPendingRetained(ctx, !explicitReplacedThisRun, !explicitEmptyThisRun);
       const previous = baseline;
       pending = undefined;
       if (!previous) return;
@@ -711,6 +641,9 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
     });
     pi.on("agent_end", (_event, ctx) => {
       latestCtx = ctx;
+      inTurn = false;
+      explicitReplacedThisRun = false;
+      explicitEmptyThisRun = false;
       if (!owned(pi.getAllTools().find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
       lastActiveTools = pi.getActiveTools();
     });
