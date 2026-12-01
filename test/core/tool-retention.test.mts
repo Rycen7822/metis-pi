@@ -308,6 +308,12 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
     const pi = {
       on: (name: string, fn: any) => handlers.set(name, fn),
       registerTool() {},
+      appendEntry: (customType: string, data: unknown) => {
+        entries.push({
+          id: `r-${entries.length}`, type: "custom", customType,
+          parentId: entries.at(-1)?.id ?? null, timestamp: `2026-01-01T00:00:0${entries.length}Z`, data,
+        });
+      },
       getAllTools: () => [...tools],
       getActiveTools: () => [...active],
       setActiveTools: (next: string[]) => { active = [...next]; },
@@ -457,7 +463,92 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   assert.deepEqual(afterDiscovery.slice(0, beforeDiscovery.length), beforeDiscovery,
     "tail tool_search discovery must leave the entire compaction-boundary message prefix byte-identical");
 
+  // 4. Reconciled boundary (+idle_a and unresolved mcp__late) persists across a second restart AFTER a message
+  const h4 = runHarness({
+    argv: ["--tools", "+idle_a"],
+    initialActive: ["read", "tool_search", "idle_a", "hot_b"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "idle_a", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+      { name: "hot_b", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["hot_b", "mcp__late"],
+    prunedDeferred: ["idle_a"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): hot_b, mcp__late. "
+      + "Pruned 1 idle deferred tool(s); use tool_search if needed.",
+  });
+  h4.handlers.get("session_start")!({}, h4.ctx);
+  const turn1Wire = h4.handlers.get("context_with_system")!({
+    messages: [
+      { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("idle_a"), mkTool("hot_b")], timestamp: 1 },
+      { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+    ],
+  }, h4.ctx).messages;
+  assert.ok(turn1Wire[0].toolsAdded.some((t: any) => t.name === "idle_a"));
+  // Append a post-compaction message, then simulate Restart #2 with the same flags while mcp__late is STILL absent.
+  h4.entries.push({
+    id: "m1", type: "message", parentId: h4.entries.at(-1)?.id ?? null, timestamp: "2026-01-01T00:01:00Z",
+    message: { role: "user", content: "continue", timestamp: 50 },
+  });
+  h4.handlers.get("session_start")!({}, h4.ctx);
+  const turn2Wire = h4.handlers.get("context_with_system")!({
+    messages: [
+      { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("idle_a"), mkTool("hot_b")], timestamp: 1 },
+      { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+      { role: "user", content: "continue", timestamp: 50 },
+    ],
+  }, h4.ctx).messages;
+  assert.deepEqual(turn2Wire.slice(0, turn1Wire.length), turn1Wire,
+    "second restart after a message must keep persisted keepLeadingTools and reconciled notice byte-identical");
+  // Slow MCP server registers only after Restart #2 -> must still activate!
+  h4.tools.push({ name: "mcp__late", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  h4.handlers.get("before_agent_start")!({}, h4.ctx);
+  assert.ok(h4.getActive().includes("mcp__late"), "unresolved late MCP tool persisted across second restart must still activate");
+
+  // 5. Wildcard allowlist (--tools read,tool_search,mcp__acme__*) preserves matching retained MCP tools on resume
+  const h5 = runHarness({
+    argv: ["--tools", "read,tool_search,mcp__acme__*", "--exclude-tools", "mcp__acme__noisy*"],
+    initialActive: ["read", "tool_search"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "mcp__acme__lookup", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
+      { name: "mcp__acme__noisy_log", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
+      { name: "other_deferred", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__acme__lookup", "mcp__acme__noisy_log", "other_deferred"],
+    prunedDeferred: [],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__acme__lookup.",
+  });
+  h5.handlers.get("session_start")!({}, h5.ctx);
+  assert.deepEqual(h5.getActive(), ["read", "tool_search", "mcp__acme__lookup"],
+    "wildcard allowlist preserves matching retained MCP tools while wildcard exclude suppresses denied tools");
+
+  // 6. Disabling and later re-adding a boundary-kept tool preserves leading declaration and toolsRemoved in append-only order
+  const keptRecord = {
+    retainedDeferred: ["Y"],
+    prunedDeferred: ["X"],
+    keepLeadingTools: ["X"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): X, Y.",
+  };
+  const prefixBeforeReAdd = projectPostCompactionMessages([
+    { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("X"), mkTool("Y")], timestamp: 1 },
+    { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+    { role: "system", content: "", toolsRemoved: [{ name: "X" }], timestamp: 3 },
+  ], keptRecord);
+  const afterReAdd = projectPostCompactionMessages([
+    { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("X"), mkTool("Y")], timestamp: 1 },
+    { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+    { role: "system", content: "", toolsRemoved: [{ name: "X" }], timestamp: 3 },
+    { role: "system", content: "", toolsAdded: [mkTool("X")], timestamp: 4 },
+  ], keptRecord);
+  assert.deepEqual(afterReAdd.slice(0, prefixBeforeReAdd.length), prefixBeforeReAdd,
+    "re-adding a boundary-kept tool after a real disable must never rewrite index 0 or drop the earlier toolsRemoved delta");
+
   // Direct unit check on parseResumeToolFlags
-  const flags = parseResumeToolFlags(["--tools=+a,-b", "--exclude-tools", "c"]);
+  const flags = parseResumeToolFlags(["--tools=+a,-b", "--exclude-tools", "c,mcp__noisy__*"]);
   assert.ok(flags.adds.has("a") && flags.removes.has("b") && flags.removes.has("c"));
+  assert.equal(flags.matchesExclude?.("mcp__noisy__foo"), true);
+  assert.equal(flags.matchesExclude?.("mcp__good__foo"), false);
 });

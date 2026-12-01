@@ -44,6 +44,34 @@ function terminateProcess(pid: number | undefined, signal: NodeJS.Signals): void
   }
 }
 
+function isProcessGroupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === "EPERM";
+  }
+}
+
+function waitForProcessGroupExit(pid: number, deadlineMs: number): Promise<void> {
+  if (!isProcessGroupAlive(pid)) return Promise.resolve();
+  return new Promise<void>(resolve => {
+    const check = () => {
+      if (!isProcessGroupAlive(pid)) { resolve(); return; }
+      const left = deadlineMs - Date.now();
+      if (left <= 0) {
+        terminateProcess(pid, "SIGKILL");
+        const finalTimer = setTimeout(() => resolve(), 50);
+        finalTimer.unref?.();
+        return;
+      }
+      const next = setTimeout(check, Math.min(25, left));
+      next.unref?.();
+    };
+    check();
+  });
+}
+
 export async function runQualityGate(
   gate: GoalGate,
   cwd: string,
@@ -76,10 +104,12 @@ export async function runQualityGate(
     let aborted = false;
     let settled = false;
     let killEscalation: ReturnType<typeof setTimeout> | undefined;
+    let escalationDeadlineMs = 0;
 
     const killChild = () => {
       terminateProcess(child.pid, "SIGTERM");
       if (killEscalation) return;
+      escalationDeadlineMs = Date.now() + 500;
       killEscalation = setTimeout(() => {
         killEscalation = undefined;
         terminateProcess(child.pid, "SIGKILL");
@@ -106,24 +136,30 @@ export async function runQualityGate(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      // Keep POSIX process-group SIGKILL escalation armed after timeout/abort even if the shell closes early.
-      if (killEscalation && !timedOut && !aborted) {
-        clearTimeout(killEscalation);
-        killEscalation = undefined;
-      }
       signal?.removeEventListener("abort", onAbort);
       const outputTail = errorText
         ? `${tail.toString("utf8")}${tail.length ? "\n" : ""}${errorText}`.slice(-GATE_OUTPUT_TAIL_BYTES)
         : tail.toString("utf8");
-      resolve({
-        gate,
-        passed: !timedOut && !aborted && exitCode === 0,
-        exitCode,
-        timedOut,
-        aborted,
-        durationMs: Math.max(0, Date.now() - startedAt),
-        outputTail: outputTail.trim(),
-      });
+      const deliver = () => {
+        if (killEscalation) {
+          clearTimeout(killEscalation);
+          killEscalation = undefined;
+        }
+        resolve({
+          gate,
+          passed: !timedOut && !aborted && exitCode === 0,
+          exitCode,
+          timedOut,
+          aborted,
+          durationMs: Math.max(0, Date.now() - startedAt),
+          outputTail: outputTail.trim(),
+        });
+      };
+      if ((timedOut || aborted) && process.platform !== "win32" && child.pid && isProcessGroupAlive(child.pid)) {
+        void waitForProcessGroupExit(child.pid, escalationDeadlineMs || Date.now() + 500).then(deliver);
+        return;
+      }
+      deliver();
     };
 
     child.stdout?.on("data", chunk => {

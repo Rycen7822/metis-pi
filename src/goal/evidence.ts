@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { UPDATE_PLAN_TOOL_NAME } from "./plan.ts";
 
@@ -9,6 +10,7 @@ export interface TurnToolCall {
   readonly normalizedKey: string;
   readonly proofKind: ProofKind;
   readonly isError: boolean;
+  readonly resultDigest?: string;
 }
 
 export interface EvidenceItem {
@@ -149,7 +151,57 @@ function execExitCode(details: unknown): number | undefined {
   return undefined;
 }
 
-function isToolResultFailed(toolName: string, isError: boolean, details: unknown, text: string): boolean {
+const UNIFIED_EXEC_TOOLS = new Set(["exec_command", "write_stdin"]);
+
+function normalizeUnifiedExecHeader(header: string): string {
+  return header
+    .replace(/^Chunk ID:.*$/gm, "")
+    .replace(/^Wall time:.*$/gm, "")
+    .replace(/^Captured output archive:.*$/gm, "")
+    .replace(/^Session \d+ still running\b/gm, "Session <id> still running")
+    .replace(/^Process running with session ID \d+\b/gm, "Process running with session ID <id>")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+export function normalizeToolResultSignature(
+  toolName: string,
+  isError: boolean,
+  resultText: string,
+  details?: unknown,
+): string {
+  if (!UNIFIED_EXEC_TOOLS.has(toolName)) {
+    return `${isError ? "1" : "0"}|${resultText.slice(0, 4096)}`;
+  }
+  const det = asRecord(details);
+  const exitCode = execExitCode(det);
+  const running = det["running"] === true || (det["session_id"] !== undefined && exitCode === undefined);
+  const state = exitCode !== undefined ? `exit:${exitCode}` : running ? "running" : "done";
+  const interrupted = det["interrupted"] === true ? "1" : "0";
+  if (typeof det["output"] === "string") {
+    return `${isError ? "1" : "0"}|${state}|${interrupted}|${det["output"].slice(0, 4096)}`;
+  }
+  const normalized = resultText.replace(/\r\n/g, "\n");
+  const splitIdx = normalized.indexOf("\nOutput:\n");
+  const stableText = splitIdx >= 0
+    ? `${normalizeUnifiedExecHeader(normalized.slice(0, splitIdx))}\nOutput:\n${normalized.slice(splitIdx + 9)}`
+    : normalizeUnifiedExecHeader(normalized);
+  return `${isError ? "1" : "0"}|${state}|${interrupted}|${stableText.slice(0, 4096)}`;
+}
+
+export function toolResultDigest(
+  toolName: string,
+  isError: boolean,
+  resultText: string,
+  details?: unknown,
+): string {
+  return createHash("sha256")
+    .update(normalizeToolResultSignature(toolName, isError, resultText, details))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+export function isToolResultFailed(toolName: string, isError: boolean, details: unknown, text: string): boolean {
   if (isError) return true;
   const det = asRecord(details);
   const code = execExitCode(det);
@@ -185,24 +237,27 @@ export function extractEvidenceWindow(
 
   let currentTurnEntries: string[] = [];
   let currentAssistantText: string[] = [];
-  let currentTools: TurnToolCall[] = [];
+  let currentTools: Array<{ id?: string; call: TurnToolCall }> = [];
   const toolIndexById = new Map<string, number>();
+  const nestedByToolCallId = new Map<string, TurnToolCall[]>();
 
   const flushTurn = () => {
     if (!currentTurnEntries.length) return;
     const text = currentAssistantText.join("\n").trim();
-    const hasRealTools = currentTools.some(tool => tool.proofKind !== "goal_runtime");
-    const isEmptyReply = !text && currentTools.length === 0;
-    const realTools = currentTools.filter(tool => tool.proofKind !== "goal_runtime");
+    const flattenedTools = currentTools.flatMap(entry =>
+      entry.id && nestedByToolCallId.has(entry.id) ? nestedByToolCallId.get(entry.id)! : [entry.call]);
+    const hasRealTools = flattenedTools.some(tool => tool.proofKind !== "goal_runtime");
+    const isEmptyReply = !text && flattenedTools.length === 0;
+    const realTools = flattenedTools.filter(tool => tool.proofKind !== "goal_runtime");
     const isOnlyFailedExec = realTools.length > 0
       && realTools.every(tool => EXEC_TOOLS.has(tool.name) && tool.isError);
     const hasRealProgress = hasRealTools && !isOnlyFailedExec
-      || (realTools.length === 0 && text.length > 0 && currentTools.length === 0);
+      || (realTools.length === 0 && text.length > 0 && flattenedTools.length === 0);
     turns.push({
       turnIndex: turns.length + 1,
       entryIds: [...currentTurnEntries],
       assistantText: compactText(text, 1_200),
-      tools: [...currentTools],
+      tools: flattenedTools,
       hasRealProgress,
       isEmptyReply,
       isOnlyFailedExec,
@@ -211,6 +266,7 @@ export function extractEvidenceWindow(
     currentAssistantText = [];
     currentTools = [];
     toolIndexById.clear();
+    nestedByToolCallId.clear();
   };
 
   for (const entry of slice) {
@@ -256,14 +312,18 @@ export function extractEvidenceWindow(
           const args = asRecord(block.arguments);
           const proofKind = classifyToolProofKind(block.name, args);
           const idx = currentTools.length;
+          const id = typeof block.id === "string" ? block.id : undefined;
           currentTools.push({
-            name: block.name,
-            argsPreview: summarizeArgs(args),
-            normalizedKey: `${block.name}:${stableNormalizeArgs(args)}`,
-            proofKind,
-            isError: false,
+            ...(id ? { id } : {}),
+            call: {
+              name: block.name,
+              argsPreview: summarizeArgs(args),
+              normalizedKey: `${block.name}:${stableNormalizeArgs(args)}`,
+              proofKind,
+              isError: false,
+            },
           });
-          if (typeof block.id === "string") toolIndexById.set(block.id, idx);
+          if (id) toolIndexById.set(id, idx);
         }
       }
       continue;
@@ -275,46 +335,57 @@ export function extractEvidenceWindow(
       const toolName = message.toolName || "tool";
       const details = (message as { details?: unknown }).details;
       const isError = isToolResultFailed(toolName, message.isError === true, details, rawText);
-      const idx = typeof message.toolCallId === "string" ? toolIndexById.get(message.toolCallId) : undefined;
+      const resultDigest = toolResultDigest(toolName, isError, rawText, details);
+      const callId = typeof message.toolCallId === "string" ? message.toolCallId : undefined;
+      const idx = callId ? toolIndexById.get(callId) : undefined;
       if (idx !== undefined && currentTools[idx]) {
         const existing = currentTools[idx]!;
-        currentTools[idx] = { ...existing, isError };
+        currentTools[idx] = { ...existing, call: { ...existing.call, isError, resultDigest } };
       }
+      const failedNestedIds = new Set(
+        Array.isArray(asRecord(details)["goalFailedNestedIds"])
+          ? (asRecord(details)["goalFailedNestedIds"] as unknown[]).filter((v): v is string => typeof v === "string")
+          : [],
+      );
       const nested = (message as {
         nestedCalls?: {
           calls?: Array<{
-            name?: unknown; arguments?: unknown; status?: unknown;
+            id?: unknown; name?: unknown; arguments?: unknown; status?: unknown;
             error?: unknown; details?: unknown; result?: unknown;
           }>;
         };
       }).nestedCalls;
       const nestedCalls = Array.isArray(nested?.calls) ? nested.calls : [];
-      if (nestedCalls.length > 0) {
-        // Replace generic codemode placeholder with concrete nested tool invocations for accurate progress & loop tracking.
-        if (idx !== undefined && currentTools[idx]?.name === "codemode") {
-          const nestedParsed: TurnToolCall[] = nestedCalls
-            .filter(call => typeof call?.name === "string")
-            .map(call => {
-              const name = call.name as string;
-              const args = asRecord(call.arguments);
-              const nestedFailed = isToolResultFailed(
+      if (nestedCalls.length > 0 && callId && idx !== undefined && currentTools[idx]?.call.name === "codemode") {
+        // Defer flattening until flushTurn() so sibling toolIndexById positions never shift mid-turn.
+        const nestedParsed: TurnToolCall[] = nestedCalls
+          .filter(call => typeof call?.name === "string")
+          .map(call => {
+            const name = call.name as string;
+            const args = asRecord(call.arguments);
+            const nestedId = typeof call.id === "string" ? call.id : "";
+            const nestedResultText = typeof call.result === "string" ? call.result : "";
+            const nestedDetails = call.details ?? call.result;
+            const nestedFailed = (nestedId !== "" && failedNestedIds.has(nestedId))
+              || isToolResultFailed(
                 name,
                 call.status === "error" || Boolean(call.error),
-                call.details ?? call.result,
-                typeof call.result === "string" ? call.result : "",
+                nestedDetails,
+                nestedResultText,
               );
-              return {
-                name,
-                argsPreview: summarizeArgs(args),
-                normalizedKey: `${name}:${stableNormalizeArgs(args)}`,
-                proofKind: classifyToolProofKind(name, args),
-                isError: nestedFailed,
-              };
-            });
-          if (nestedParsed.length > 0) {
-            currentTools.splice(idx, 1, ...nestedParsed);
-          }
-        }
+            const nestedDigest = (nestedResultText || call.details !== undefined || call.result !== undefined)
+              ? toolResultDigest(name, nestedFailed, nestedResultText, nestedDetails)
+              : resultDigest;
+            return {
+              name,
+              argsPreview: summarizeArgs(args),
+              normalizedKey: `${name}:${stableNormalizeArgs(args)}`,
+              proofKind: classifyToolProofKind(name, args),
+              isError: nestedFailed,
+              resultDigest: nestedDigest,
+            };
+          });
+        if (nestedParsed.length > 0) nestedByToolCallId.set(callId, nestedParsed);
       }
       const resultText = compactText(rawText, 900);
       const proofKind = toolName === "codemode" && nestedCalls.length > 0

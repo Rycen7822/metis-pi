@@ -1422,4 +1422,41 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
   await h6.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h6.ctx);
   assert.equal(modesAfterResume[0], "normal", "first turn after resume must not inherit pre-resume same_judge_reason streak");
   assert.equal((await h6.tool("get")).details.goal.status, "active");
+
+  // 7. Inverse gate reconfigure: adding a passing --every-turn prerequisite while slow on_done gate is failing restarts cleanly and completes
+  const markerDir = temporaryDirectory(t, "metis-gate-inv-");
+  const markerFile = join(markerDir, "ready.txt");
+  const checkCmd = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(
+    `const fs=require("node:fs");setTimeout(()=>process.exit(fs.existsSync(${JSON.stringify(markerFile)})?0:1),160)`,
+  )}`;
+  const prepCmd = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(
+    `require("node:fs").writeFileSync(${JSON.stringify(markerFile)},"ok")`,
+  )}`;
+  const h7 = makeHost(t, { runtime: { configOverride: { judge: judgeOff } } });
+  await h7.command("inverse gate reconfigure");
+  await h7.command(`gate add ${checkCmd}`);
+  await h7.fire("agent_start", {}, h7.ctx);
+  await h7.tool("update", { status: "complete" });
+  const end7 = h7.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h7.ctx);
+  await new Promise(r => setTimeout(r, 30));
+  await h7.command(`gate add --every-turn ${prepCmd}`);
+  await end7;
+  assert.equal((await h7.tool("get")).details.goal.status, "complete",
+    "adding passing --every-turn prerequisite during slow on_done must restart from every_turn without consuming a false failure");
+
+  // 8. Nested exec_command failure inside codemode is persisted onto parent codemode tool_result details.goalFailedNestedIds
+  const h8 = makeHost(t, { runtime: { configOverride: { judge: judgeOff } } });
+  await h8.command("track nested exec failure");
+  await h8.fire("agent_start", {}, h8.ctx);
+  await h8.fire("tool_result", {
+    toolName: "exec_command", toolCallId: "cm-9/1", isError: false,
+    content: [{ type: "text", text: "Process exited with code 127\nOutput:\nmissing" }],
+    details: { exit_code: 127, output: "missing" },
+  }, h8.ctx);
+  const cmRes = await h8.fire("tool_result", {
+    toolName: "codemode", toolCallId: "cm-9", isError: false,
+    content: [{ type: "text", text: "ok" }], details: { ok: true },
+  }, h8.ctx);
+  assert.deepEqual(cmRes?.details?.goalFailedNestedIds, ["cm-9/1"],
+    "parent codemode tool_result must carry bounded goalFailedNestedIds for failed nested exec calls");
 });

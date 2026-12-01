@@ -37,6 +37,8 @@ export interface ToolRetentionRecord {
   readonly compactionId: string;
   readonly retainedDeferred: readonly string[];
   readonly prunedDeferred: readonly string[];
+  readonly keepLeadingTools?: readonly string[];
+  readonly pendingRetained?: readonly string[];
   readonly notice?: string;
 }
 
@@ -49,18 +51,32 @@ export interface ToolRetentionDecision {
 export interface ResumeToolOverrides {
   readonly noTools: boolean;
   readonly allowlist?: ReadonlySet<string>;
+  readonly matchesAllowlist?: (name: string) => boolean;
   readonly adds: ReadonlySet<string>;
   readonly removes: ReadonlySet<string>;
+  readonly matchesExclude?: (name: string) => boolean;
 }
 
 function splitCsvTools(value: string): string[] {
   return value.split(",").map(item => item.trim()).filter(Boolean);
 }
 
+function toolPatternRegExp(pattern: string): RegExp {
+  const source = pattern.split("*").map(part => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*");
+  return new RegExp(`^${source}$`);
+}
+
+export function createToolNameMatcher(entries: readonly string[]): (name: string) => boolean {
+  const exact = new Set(entries.filter(entry => !entry.includes("*")));
+  const patterns = entries.filter(entry => entry.includes("*")).map(toolPatternRegExp);
+  return name => exact.has(name) || patterns.some(pattern => pattern.test(name));
+}
+
 /** Parse Pi CLI --tools/-t, --exclude-tools/-xt, and --no-tools/-nt overrides from argv. */
 export function parseResumeToolFlags(argv: readonly string[]): ResumeToolOverrides {
   let noTools = false;
-  let allowlist: Set<string> | undefined;
+  let allowlistEntries: string[] | undefined;
+  const excludeEntries: string[] = [];
   const adds = new Set<string>();
   const removes = new Set<string>();
   const applyToolsList = (entries: readonly string[]) => {
@@ -79,7 +95,16 @@ export function parseResumeToolFlags(argv: readonly string[]): ResumeToolOverrid
       }
       return;
     }
-    allowlist = new Set(entries);
+    allowlistEntries = [...entries];
+  };
+  const applyExcludes = (entries: readonly string[]) => {
+    for (const name of entries) {
+      excludeEntries.push(name);
+      if (!name.includes("*")) {
+        removes.add(name);
+        adds.delete(name);
+      }
+    }
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -92,14 +117,24 @@ export function parseResumeToolFlags(argv: readonly string[]): ResumeToolOverrid
     }
     if (arg.startsWith("--tools=")) { applyToolsList(splitCsvTools(arg.slice(8))); continue; }
     if ((arg === "--exclude-tools" || arg === "-xt") && i + 1 < argv.length) {
-      for (const name of splitCsvTools(argv[++i]!)) { removes.add(name); adds.delete(name); }
+      applyExcludes(splitCsvTools(argv[++i]!));
       continue;
     }
     if (arg.startsWith("--exclude-tools=")) {
-      for (const name of splitCsvTools(arg.slice(16))) { removes.add(name); adds.delete(name); }
+      applyExcludes(splitCsvTools(arg.slice(16)));
     }
   }
-  return { noTools, ...(allowlist ? { allowlist } : {}), adds, removes };
+  const allowlist = allowlistEntries ? new Set(allowlistEntries) : undefined;
+  const matchesAllowlist = allowlistEntries ? createToolNameMatcher(allowlistEntries) : undefined;
+  const matchesExclude = excludeEntries.length > 0 ? createToolNameMatcher(excludeEntries) : undefined;
+  return {
+    noTools,
+    ...(allowlist ? { allowlist } : {}),
+    ...(matchesAllowlist ? { matchesAllowlist } : {}),
+    adds,
+    removes,
+    ...(matchesExclude ? { matchesExclude } : {}),
+  };
 }
 
 function nonNegativeInt(value: unknown, fallback: number): number {
@@ -345,18 +380,12 @@ export function syncRetentionNotice(
 
 export function projectPostCompactionMessages(
   messages: readonly AgentMessage[],
-  record: Pick<ToolRetentionRecord, "prunedDeferred" | "notice"> & Partial<Pick<ToolRetentionRecord, "retainedDeferred">>,
+  record: Pick<ToolRetentionRecord, "prunedDeferred" | "notice">
+    & Partial<Pick<ToolRetentionRecord, "retainedDeferred" | "keepLeadingTools">>,
   options?: { readonly keepLeadingTools?: ReadonlySet<string>; readonly noticeOverride?: string | null },
 ): AgentMessage[] {
-  const reAddedLater = new Set<string>();
-  for (let i = 1; i < messages.length; i++) {
-    const message = messages[i]!;
-    if (message.role !== "system" || !message.toolsAdded) continue;
-    for (const tool of message.toolsAdded) reAddedLater.add(tool.name);
-  }
-  const pruned = new Set(
-    record.prunedDeferred.filter(name => !options?.keepLeadingTools?.has(name) || reAddedLater.has(name)),
-  );
+  const kept = options?.keepLeadingTools ?? (record.keepLeadingTools ? new Set(record.keepLeadingTools) : undefined);
+  const pruned = new Set(record.prunedDeferred.filter(name => !kept?.has(name)));
   let changed = false;
   const reAdded = new Set<string>();
   const out: AgentMessage[] = [];
@@ -414,10 +443,31 @@ export function projectPostCompactionMessages(
   return changed ? out : (messages as AgentMessage[]);
 }
 
+function isOptionalStringArray(value: unknown): boolean {
+  return value === undefined || (Array.isArray(value) && value.every(v => typeof v === "string"));
+}
+
+function sameStringList(a?: readonly string[], b?: readonly string[]): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  return left.length === right.length && left.every((value, idx) => value === right[idx]);
+}
+
+export function sameRetentionRecord(a: ToolRetentionRecord, b: ToolRetentionRecord): boolean {
+  return a.compactionId === b.compactionId
+    && a.notice === b.notice
+    && sameStringList(a.retainedDeferred, b.retainedDeferred)
+    && sameStringList(a.prunedDeferred, b.prunedDeferred)
+    && sameStringList(a.keepLeadingTools, b.keepLeadingTools)
+    && sameStringList(a.pendingRetained, b.pendingRetained);
+}
+
 export function isToolRetentionRecord(value: unknown): value is ToolRetentionRecord {
   const obj = recordObj(value);
   return typeof obj["compactionId"] === "string"
     && Array.isArray(obj["retainedDeferred"]) && obj["retainedDeferred"].every(v => typeof v === "string")
     && Array.isArray(obj["prunedDeferred"]) && obj["prunedDeferred"].every(v => typeof v === "string")
+    && isOptionalStringArray(obj["keepLeadingTools"])
+    && isOptionalStringArray(obj["pendingRetained"])
     && (obj["notice"] === undefined || typeof obj["notice"] === "string");
 }

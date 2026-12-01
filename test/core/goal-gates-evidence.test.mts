@@ -205,7 +205,9 @@ test("extractEvidenceWindow classifies nonzero exec_command details.exit_code as
   assert.ok(win.recentTurns.every(turn => turn.isOnlyFailedExec && !turn.hasRealProgress));
 });
 
-test("runQualityGates keeps POSIX process-group SIGKILL escalation after shell exits early", { skip: process.platform === "win32" }, async t => {
+test("runQualityGates awaits POSIX process-group cleanup before resolving so descendants cannot outlive resolution", {
+  skip: process.platform === "win32",
+}, async t => {
   const dir = mkdtempSync(join(tmpdir(), "metis-gate-pg-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const pidFile = join(dir, "child.pid");
@@ -226,11 +228,106 @@ test("runQualityGates keeps POSIX process-group SIGKILL escalation after shell e
   assert.equal(res.results[0]?.timedOut, true);
   const childPid = Number(readFileSync(pidFile, "utf8").trim());
   assert.ok(Number.isInteger(childPid) && childPid > 0);
-  await new Promise(r => setTimeout(r, 650));
+  // Check immediately on resolution (no sleep) — process group must already be reaped!
   let alive = true;
   try { process.kill(childPid, 0); } catch { alive = false; }
   if (alive) {
     try { process.kill(childPid, "SIGKILL"); } catch { /* cleanup */ }
   }
-  assert.equal(alive, false, "SIGTERM-ignoring descendant must be killed by process-group SIGKILL escalation");
+  assert.equal(alive, false, "SIGTERM-ignoring descendant must already be dead when runQualityGates resolves");
+});
+
+test("extractEvidenceWindow correlates sibling tool results before codemode expansion and tracks goalFailedNestedIds", () => {
+  const usage = {
+    input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+  const makeSiblingEntries = (codemodeResultFirst: boolean): SessionEntry[] => {
+    const cmResult = {
+      type: "message", id: "r-cm", parentId: "a1", timestamp: new Date(1010).toISOString(),
+      message: {
+        role: "toolResult", toolCallId: "cm1", toolName: "codemode", isError: false,
+        content: [{ type: "text", text: "ok" }], timestamp: 1010,
+        nestedCalls: {
+          calls: [
+            { id: "cm1/1", name: "read", arguments: { path: "a.ts" }, status: "ok" },
+            { id: "cm1/2", name: "read", arguments: { path: "b.ts" }, status: "ok" },
+          ],
+        },
+      },
+    };
+    const execResult = {
+      type: "message", id: "r-ex", parentId: "a1", timestamp: new Date(1020).toISOString(),
+      message: {
+        role: "toolResult", toolCallId: "ex1", toolName: "exec_command", isError: false,
+        content: [{ type: "text", text: "Process exited with code 1\nOutput:\nfail" }],
+        details: { exit_code: 1, output: "fail" }, timestamp: 1020,
+      },
+    };
+    return [
+      {
+        type: "message", id: "a1", parentId: null, timestamp: new Date(1000).toISOString(),
+        message: {
+          role: "assistant", api: "openai-responses", provider: "openai", model: "gpt-test",
+          stopReason: "toolUse", usage, timestamp: 1000,
+          content: [
+            { type: "toolCall", id: "cm1", name: "codemode", arguments: { code: "r()" } },
+            { type: "toolCall", id: "ex1", name: "exec_command", arguments: { cmd: "false" } },
+          ],
+        },
+      },
+      ...(codemodeResultFirst ? [cmResult, execResult] : [execResult, cmResult]),
+    ] as unknown as SessionEntry[];
+  };
+
+  for (const order of [true, false]) {
+    const turn = extractEvidenceWindow(makeSiblingEntries(order)).latestTurn!;
+    assert.deepEqual(
+      turn.tools.map(t => `${t.name}:${t.isError ? "err" : "ok"}`),
+      ["read:ok", "read:ok", "exec_command:err"],
+      `sibling correlation must be exact regardless of completion order (codemodeFirst=${order})`,
+    );
+  }
+
+  // Two sibling codemode calls whose Pi-1.7.0-shaped nested exec_command calls all failed via goalFailedNestedIds.
+  const doubleCm = [
+    {
+      type: "message", id: "a2", parentId: null, timestamp: new Date(2000).toISOString(),
+      message: {
+        role: "assistant", api: "openai-responses", provider: "openai", model: "gpt-test",
+        stopReason: "toolUse", usage, timestamp: 2000,
+        content: [
+          { type: "toolCall", id: "cmA", name: "codemode", arguments: { code: "a()" } },
+          { type: "toolCall", id: "cmB", name: "codemode", arguments: { code: "b()" } },
+        ],
+      },
+    },
+    {
+      type: "message", id: "rA", parentId: "a2", timestamp: new Date(2010).toISOString(),
+      message: {
+        role: "toolResult", toolCallId: "cmA", toolName: "codemode", isError: false,
+        content: [{ type: "text", text: "done" }], details: { goalFailedNestedIds: ["cmA/1", "cmA/2"] }, timestamp: 2010,
+        nestedCalls: {
+          calls: [
+            { id: "cmA/1", name: "exec_command", arguments: { cmd: "bad1" }, status: "ok" },
+            { id: "cmA/2", name: "exec_command", arguments: { cmd: "bad2" }, status: "ok" },
+          ],
+        },
+      },
+    },
+    {
+      type: "message", id: "rB", parentId: "rA", timestamp: new Date(2020).toISOString(),
+      message: {
+        role: "toolResult", toolCallId: "cmB", toolName: "codemode", isError: false,
+        content: [{ type: "text", text: "done" }], details: { goalFailedNestedIds: ["cmB/1"] }, timestamp: 2020,
+        nestedCalls: {
+          calls: [{ id: "cmB/1", name: "exec_command", arguments: { cmd: "bad3" }, status: "ok" }],
+        },
+      },
+    },
+  ] as unknown as SessionEntry[];
+  const turn2 = extractEvidenceWindow(doubleCm).latestTurn!;
+  assert.equal(turn2.tools.length, 3);
+  assert.equal(turn2.isOnlyFailedExec, true);
+  assert.equal(turn2.hasRealProgress, false);
 });

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { TurnEvidence } from "../../src/goal/evidence.ts";
+import { extractEvidenceWindow, type TurnEvidence } from "../../src/goal/evidence.ts";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { ToolCallLoopGuard, evaluateCrossTurnGuards } from "../../src/goal/guards.ts";
 
 function makeTurn(partial: Partial<TurnEvidence> & { turnIndex: number }): TurnEvidence {
@@ -176,4 +177,52 @@ test("evaluateCrossTurnGuards pauses on noProgressTurns>=3, maxRounds, failed-ex
   assert.equal(failedExec.disposition, "breakout");
   assert.ok(failedExec.triggers.includes("consecutive_failed_exec"));
   assert.ok(failedExec.triggers.includes("same_judge_reason"));
+});
+
+test("evaluateCrossTurnGuards distinguishes progressing write_stdin polls from stalled identical polls", () => {
+  const usage = {
+    input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+  const buildPollEntries = (outputs: readonly string[]): SessionEntry[] =>
+    outputs.flatMap((out, idx) => [
+      {
+        type: "message", id: `a${idx}`, parentId: null, timestamp: new Date((idx + 1) * 1000).toISOString(),
+        message: {
+          role: "assistant", api: "openai-responses", provider: "openai", model: "gpt-test",
+          stopReason: "toolUse", usage, timestamp: (idx + 1) * 1000,
+          content: [{ type: "toolCall", id: `tc${idx}`, name: "write_stdin", arguments: { session_id: 7, chars: "" } }],
+        },
+      },
+      {
+        type: "message", id: `r${idx}`, parentId: `a${idx}`, timestamp: new Date((idx + 1) * 1000 + 50).toISOString(),
+        message: {
+          role: "toolResult", toolCallId: `tc${idx}`, toolName: "write_stdin", isError: false,
+          content: [{ type: "text", text: `Chunk ID: c${idx}\nWall time: ${(idx + 1) * 1.5} seconds\nSession 7 still running\nOutput:\n${out}` }],
+          details: { session_id: 7, running: true, chunk_id: `c${idx}`, wall_time_seconds: (idx + 1) * 1.5 },
+          timestamp: (idx + 1) * 1000 + 50,
+        },
+      },
+      {
+        type: "custom_message", id: `c${idx}`, parentId: `r${idx}`, timestamp: new Date((idx + 1) * 1000 + 100).toISOString(),
+        customType: "goal-continuation", content: "Continue.", display: true,
+      },
+    ]) as unknown as SessionEntry[];
+
+  const progressing = extractEvidenceWindow(buildPollEntries(["Progress: 10%", "Progress: 20%", "Progress: 30%"]));
+  assert.equal(progressing.recentTurns.length, 3);
+  const decProgress = evaluateCrossTurnGuards({
+    rounds: 3, maxRounds: 50, previousNoProgressTurns: 0, previousStallStreak: 0, breakoutUsed: false,
+    recentTurns: progressing.recentTurns, recentJudgeContinueReasons: [],
+  });
+  assert.equal(decProgress.disposition, "normal", "progressing write_stdin polls must not trigger identical_activity_digest");
+  assert.deepEqual(decProgress.triggers, []);
+
+  const stalled = extractEvidenceWindow(buildPollEntries(["Still waiting...", "Still waiting..."]));
+  const decStalled = evaluateCrossTurnGuards({
+    rounds: 2, maxRounds: 50, previousNoProgressTurns: 0, previousStallStreak: 0, breakoutUsed: false,
+    recentTurns: stalled.recentTurns, recentJudgeContinueReasons: [],
+  });
+  assert.equal(decStalled.disposition, "breakout", "identical write_stdin polls differing only in volatile headers still trigger stall");
+  assert.deepEqual(decStalled.triggers, ["identical_activity_digest"]);
 });

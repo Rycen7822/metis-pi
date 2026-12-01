@@ -19,7 +19,7 @@ import { isOpenAICybersecurityRefusal, type OpenAISafetyMessage } from "../opena
 import { hasMetisHostSDK } from "../pi-sdk/host.ts";
 import { readHistoryEntries } from "../session-history.ts";
 import { readGoalConfig, type GoalConfig } from "./config.ts";
-import { extractEvidenceWindow } from "./evidence.ts";
+import { extractEvidenceWindow, isToolResultFailed } from "./evidence.ts";
 import { DEFAULT_GATE_MAX_RETRIES, formatGateFailureFeedback, runQualityGates, type QualityGatesRun } from "./gates.ts";
 import { ToolCallLoopGuard, evaluateCrossTurnGuards, normalizeReasonKey } from "./guards.ts";
 import {
@@ -300,6 +300,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     let judgeAbortReason: "escape" | "input" | undefined;
     let gateAbort: AbortController | undefined;
     let gateVersion = 0;
+    const pendingNestedFailures = new Map<string, Set<string>>();
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     let parkedSubagentCount = 0;
     let statusTimer: ReturnType<typeof setInterval> | undefined;
@@ -810,6 +811,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       inAgentTurn = false;
       completionReportGoalId = undefined;
       requestInvalidated = false;
+      pendingNestedFailures.clear();
       loopGuard.reset();
     }
 
@@ -887,6 +889,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       inAgentTurn = true;
       requestInvalidated = false;
       parkedSubagentCount = 0;
+      pendingNestedFailures.clear();
       loopGuard.reset();
       let persistAccount = state.advanceOpenAISafetyRecoveryRequest(OPENAI_SAFETY_REQUEST_WINDOW);
       clearDeferredContinuation();
@@ -930,36 +933,55 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           .join("\n")
         : "";
       loopGuard.observeResult(event.toolName, event.isError === true, text, event.details);
+      const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
+      if (callId.includes("/")) {
+        if (isToolResultFailed(event.toolName, event.isError === true, event.details, text)) {
+          const rootId = callId.slice(0, callId.indexOf("/"));
+          let set = pendingNestedFailures.get(rootId);
+          if (!set) { set = new Set(); pendingNestedFailures.set(rootId, set); }
+          if (set.size < 64) set.add(callId);
+        }
+        return;
+      }
+      if (event.toolName === "codemode" && callId) {
+        const failed = pendingNestedFailures.get(callId);
+        if (failed && failed.size > 0) {
+          pendingNestedFailures.delete(callId);
+          const base = event.details && typeof event.details === "object" && !Array.isArray(event.details)
+            ? event.details as Record<string, unknown>
+            : {};
+          return { details: { ...base, goalFailedNestedIds: [...failed] } };
+        }
+      }
     });
 
-    async function runGatesChecked(
+    async function runGateModeOnce(
       mode: GoalGateMode,
       cwd: string,
       expectedGoalId: string,
       expectedRevision: number,
       expectedInput: number,
-    ): Promise<QualityGatesRun | "stale"> {
+      expectedGateVersion: number,
+    ): Promise<QualityGatesRun | "stale" | "reconfigured"> {
       const isCurrent = () => state.current?.id === expectedGoalId && state.current.status === "active"
         && revision === expectedRevision && inputGeneration === expectedInput;
-      while (true) {
-        if (!isCurrent()) return "stale";
-        const gates = state.current?.gates ?? [];
-        if (!gates.some(gate => gate.mode === mode)) return { passed: true, aborted: false, results: [] };
-        const startedVersion = gateVersion;
-        abortRunningGates();
-        const ac = new AbortController();
-        gateAbort = ac;
-        let run: QualityGatesRun;
-        try {
-          run = await runQualityGates(gates, mode, cwd, ac.signal);
-        } finally {
-          if (gateAbort === ac) gateAbort = undefined;
-        }
-        if (!isCurrent()) return "stale";
-        if (gateVersion !== startedVersion) continue;
-        if (run.aborted) return "stale";
-        return run;
+      if (!isCurrent()) return "stale";
+      if (gateVersion !== expectedGateVersion) return "reconfigured";
+      const gates = state.current?.gates ?? [];
+      if (!gates.some(gate => gate.mode === mode)) return { passed: true, aborted: false, results: [] };
+      abortRunningGates();
+      const ac = new AbortController();
+      gateAbort = ac;
+      let run: QualityGatesRun;
+      try {
+        run = await runQualityGates(gates, mode, cwd, ac.signal);
+      } finally {
+        if (gateAbort === ac) gateAbort = undefined;
       }
+      if (!isCurrent()) return "stale";
+      if (gateVersion !== expectedGateVersion) return "reconfigured";
+      if (run.aborted) return "stale";
+      return run;
     }
 
     async function runCompletionGatesChecked(
@@ -977,17 +999,21 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       while (true) {
         const targetVersion = gateVersion;
         if (checkedEveryVersion !== targetVersion && state.current?.gates?.some(gate => gate.mode === "every_turn")) {
-          const everyRun = await runGatesChecked("every_turn", cwd, expectedGoalId, expectedRevision, expectedInput);
+          const everyRun = await runGateModeOnce(
+            "every_turn", cwd, expectedGoalId, expectedRevision, expectedInput, targetVersion,
+          );
           if (everyRun === "stale") return { status: "stale" };
+          if (everyRun === "reconfigured") continue;
           if (!everyRun.passed) return { status: "failed", mode: "every_turn", results: everyRun.results };
-          if (gateVersion !== targetVersion) continue;
           state.recordGateResult("every_turn", true);
           checkedEveryVersion = targetVersion;
         }
-        const doneRun = await runGatesChecked("on_done", cwd, expectedGoalId, expectedRevision, expectedInput);
+        const doneRun = await runGateModeOnce(
+          "on_done", cwd, expectedGoalId, expectedRevision, expectedInput, targetVersion,
+        );
         if (doneRun === "stale") return { status: "stale" };
+        if (doneRun === "reconfigured") continue;
         if (!doneRun.passed) return { status: "failed", mode: "on_done", results: doneRun.results };
-        if (gateVersion !== targetVersion) continue;
         if (state.current?.gates?.some(gate => gate.mode === "on_done")) state.recordGateResult("on_done", true);
         return { status: "passed" };
       }
@@ -1120,17 +1146,20 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
 
       // 2. Run --every-turn Quality Gates (short-circuit Judge on red).
       let everyTurnCheckedVersion = gateVersion;
-      if (state.current?.gates?.some(gate => gate.mode === "every_turn")) {
-        const everyRun = await runGatesChecked("every_turn", cwd, expectedGoalId, expectedRevision, expectedInput);
+      while (state.current?.gates?.some(gate => gate.mode === "every_turn")) {
+        const targetVersion = gateVersion;
+        const everyRun = await runGateModeOnce(
+          "every_turn", cwd, expectedGoalId, expectedRevision, expectedInput, targetVersion,
+        );
         if (everyRun === "stale") return;
+        if (everyRun === "reconfigured") continue;
         if (!everyRun.passed) {
           handleGateFailure(ctx, "every_turn", everyRun.results);
           return;
         }
-        everyTurnCheckedVersion = gateVersion;
-        if (state.current?.gates?.some(gate => gate.mode === "every_turn")) {
-          state.recordGateResult("every_turn", true);
-        }
+        everyTurnCheckedVersion = targetVersion;
+        state.recordGateResult("every_turn", true);
+        break;
       }
 
       // 3. Extract post-evidenceCursor provenance window & evaluate cross-turn anti-loop guards.
