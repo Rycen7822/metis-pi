@@ -871,6 +871,51 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   assert.deepEqual(optsEarlier.selectedTools, ["tool_search", "mcp__Y"],
     "flushing the last pending retained tool must project it onto earlier-edited selectedTools before returning");
 
+  // 9e-shared. Assigning a reusable shared array in an earlier hook must NOT be mutated in place by Metis's final flush
+  const hSharedArr = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__Y"],
+    prunedDeferred: [],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+  });
+  hSharedArr.handlers.get("session_start")!({}, hSharedArr.ctx);
+  hSharedArr.tools.push({ name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  const sharedArr = ["tool_search"];
+  const optsShared = { selectedTools: sharedArr };
+  hSharedArr.handlers.get("before_agent_start")!({ systemPromptOptions: optsShared }, hSharedArr.ctx);
+  assert.deepEqual(optsShared.selectedTools, ["tool_search", "mcp__Y"]);
+  assert.deepEqual(sharedArr, ["tool_search"], "final flush must assign a new array rather than mutating a reusable caller array");
+
+  // 9e-live. Earlier start hook calling ONLY pi.setActiveTools(['tool_search', 'D']) without editing selectedTools must preserve D
+  const hEarlierLive = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "D", exposure: "direct", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__Y"],
+    prunedDeferred: [],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+  });
+  hEarlierLive.handlers.get("session_start")!({}, hEarlierLive.ctx);
+  // Pi snapshots selectedToolsBefore = ['read', 'tool_search']; earlier hook calls ONLY setActiveTools(['tool_search', 'D']),
+  // and last retained mcp__Y registers before Metis runs.
+  const optsEarlierLive = { selectedTools: ["read", "tool_search"] };
+  hEarlierLive.setActive(["tool_search", "D"]);
+  hEarlierLive.tools.push({ name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hEarlierLive.handlers.get("before_agent_start")!({ systemPromptOptions: optsEarlierLive }, hEarlierLive.ctx);
+  assert.deepEqual(hEarlierLive.getActive(), ["tool_search", "D", "mcp__Y"],
+    "live active tools must preserve earlier setActiveTools D alongside flushed mcp__Y");
+  assert.deepEqual(optsEarlierLive.selectedTools, ["read", "tool_search"],
+    "selectedTools must remain untouched so Pi detects no options edit and uses the live loadout [tool_search, D, mcp__Y]");
+
   // 9f. Late-activating pruned X is NOT restored by a replacement snapshot `selectedTools = active.filter(n => n !== 'read')`
   const hPruneReplace = runHarness({
     initialActive: ["read", "tool_search"],

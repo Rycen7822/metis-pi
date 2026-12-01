@@ -1088,6 +1088,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     });
 
     async function runGateModeOnce(
+      ctx: ExtensionContext,
       mode: GoalGateMode,
       cwd: string,
       expectedGoalId: string,
@@ -1099,16 +1100,40 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         && revision === expectedRevision && inputGeneration === expectedInput;
       if (!isCurrent()) return "stale";
       if (gateVersion !== expectedGateVersion) return "reconfigured";
+      const hostSignal = ctx.signal;
+      if (hostSignal?.aborted) {
+        finalizeStopped(ctx, "paused", "Quality gate interrupted; Goal paused.");
+        return "stale";
+      }
       const gates = state.current?.gates ?? [];
       if (!gates.some(gate => gate.mode === mode)) return { passed: true, aborted: false, results: [] };
       abortRunningGates();
       const ac = new AbortController();
       gateAbort = ac;
+      let cancelledByUser = false;
+      const onHostAbort = () => { cancelledByUser = true; ac.abort(); };
+      hostSignal?.addEventListener("abort", onHostAbort, { once: true });
+      const offTerminalInput = ctx.hasUI && typeof ctx.ui.onTerminalInput === "function"
+        ? ctx.ui.onTerminalInput(data => {
+            if (matchesKey(data, "escape") || data === "\x1b") {
+              cancelledByUser = true;
+              ac.abort();
+              return { consume: true };
+            }
+            return undefined;
+          })
+        : undefined;
       let run: QualityGatesRun;
       try {
         run = await runQualityGates(gates, mode, cwd, ac.signal);
       } finally {
+        offTerminalInput?.();
+        hostSignal?.removeEventListener("abort", onHostAbort);
         if (gateAbort === ac) gateAbort = undefined;
+      }
+      if (cancelledByUser || hostSignal?.aborted) {
+        if (isCurrent()) finalizeStopped(ctx, "paused", "Quality gate interrupted with Esc; Goal paused.");
+        return "stale";
       }
       if (!isCurrent()) return "stale";
       if (gateVersion !== expectedGateVersion) return "reconfigured";
@@ -1117,6 +1142,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     }
 
     async function runCompletionGatesChecked(
+      ctx: ExtensionContext,
       cwd: string,
       expectedGoalId: string,
       expectedRevision: number,
@@ -1132,7 +1158,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         const targetVersion = gateVersion;
         if (checkedEveryVersion !== targetVersion && state.current?.gates?.some(gate => gate.mode === "every_turn")) {
           const everyRun = await runGateModeOnce(
-            "every_turn", cwd, expectedGoalId, expectedRevision, expectedInput, targetVersion,
+            ctx, "every_turn", cwd, expectedGoalId, expectedRevision, expectedInput, targetVersion,
           );
           if (everyRun === "stale") return { status: "stale" };
           if (everyRun === "reconfigured") continue;
@@ -1141,7 +1167,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           checkedEveryVersion = targetVersion;
         }
         const doneRun = await runGateModeOnce(
-          "on_done", cwd, expectedGoalId, expectedRevision, expectedInput, targetVersion,
+          ctx, "on_done", cwd, expectedGoalId, expectedRevision, expectedInput, targetVersion,
         );
         if (doneRun === "stale") return { status: "stale" };
         if (doneRun === "reconfigured") continue;
@@ -1283,7 +1309,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       while (state.current?.gates?.some(gate => gate.mode === "every_turn")) {
         const targetVersion = gateVersion;
         const everyRun = await runGateModeOnce(
-          "every_turn", cwd, expectedGoalId, expectedRevision, expectedInput, targetVersion,
+          ctx, "every_turn", cwd, expectedGoalId, expectedRevision, expectedInput, targetVersion,
         );
         if (everyRun === "stale") return;
         if (everyRun === "reconfigured") continue;
@@ -1340,7 +1366,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         const proposal = state.current?.pendingProposal;
         if (proposal?.status === "complete") {
           const check = await runCompletionGatesChecked(
-            cwd, expectedGoalId, expectedRevision, expectedInput, everyTurnCheckedVersion,
+            ctx, cwd, expectedGoalId, expectedRevision, expectedInput, everyTurnCheckedVersion,
           );
           if (check.status === "stale") return;
           if (check.status === "failed") { handleGateFailure(ctx, check.mode, check.results); return; }
@@ -1403,6 +1429,10 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       judgeRunning = true;
       updateStatus(ctx);
 
+      const hostSignal = ctx.signal;
+      const onHostAbort = () => abortRunningJudge("escape");
+      if (hostSignal?.aborted) abortRunningJudge("escape");
+      else hostSignal?.addEventListener("abort", onHostAbort, { once: true });
       const offTerminalInput = ctx.hasUI && typeof ctx.ui.onTerminalInput === "function"
         ? ctx.ui.onTerminalInput(data => {
             if (matchesKey(data, "escape") || data === "\x1b") {
@@ -1449,6 +1479,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         });
       } finally {
         offTerminalInput?.();
+        hostSignal?.removeEventListener("abort", onHostAbort);
         if (judgeAbort === ac) judgeAbort = undefined;
         judgeRunning = false;
         updateStatus(ctx);
@@ -1465,16 +1496,15 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         }
       }
 
-      if (result.aborted) {
-        if (judgeAbortReason === "escape" && state.current?.id === expectedGoalId && state.current.status === "active") {
+      const judgeIsCurrent = state.current?.id === expectedGoalId && state.current.status === "active"
+        && revision === expectedRevision && inputGeneration === expectedInput;
+      if (result.aborted || judgeAbortReason === "escape" || hostSignal?.aborted) {
+        if ((judgeAbortReason === "escape" || hostSignal?.aborted) && judgeIsCurrent) {
           finalizeStopped(ctx, "paused", "Judge interrupted with Esc; Goal paused.");
         }
         return;
       }
-      if (state.current?.id !== expectedGoalId || state.current.status !== "active"
-        || revision !== expectedRevision || inputGeneration !== expectedInput) {
-        return;
-      }
+      if (!judgeIsCurrent) return;
 
       if (!result.ok || !result.record) {
         handleJudgeFailure(ctx, result.failureKind ?? "transport", result.error ?? "transient error");
@@ -1496,7 +1526,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
 
       if (verdict === "done") {
         const check = await runCompletionGatesChecked(
-          cwd, expectedGoalId, expectedRevision, expectedInput, everyTurnCheckedVersion,
+          ctx, cwd, expectedGoalId, expectedRevision, expectedInput, everyTurnCheckedVersion,
         );
         if (check.status === "stale") return;
         if (check.status === "failed") { handleGateFailure(ctx, check.mode, check.results); return; }

@@ -1644,6 +1644,39 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
     "descendants of wrappers starting after 256 completions must not be buffered");
   assert.ok(typeof threeLevelRes?.details?.goalNestedResultDigests?.["cm-3l/1/1"] === "string");
 
+  // 9. Escape (onTerminalInput) AND native session.abort() (ctx.signal) cancel running gates and prevent terminal completion
+  let termListener: ((data: string) => unknown) | undefined;
+  const hGateEsc = makeHost(t, { runtime: { configOverride: { judge: judgeOff } } });
+  hGateEsc.ctx.ui.onTerminalInput = (fn: (data: string) => unknown) => {
+    termListener = fn;
+    return () => { if (termListener === fn) termListener = undefined; };
+  };
+  await hGateEsc.command("cancel gate with esc");
+  await hGateEsc.command('gate add node -e "setTimeout(()=>process.exit(0),400)"');
+  await hGateEsc.fire("agent_start", {}, hGateEsc.ctx);
+  await hGateEsc.tool("update", { status: "complete" });
+  const endGateEsc = hGateEsc.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, hGateEsc.ctx);
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(termListener, "gate execution must register terminal Esc listener");
+  termListener!("\x1b");
+  await endGateEsc;
+  assert.equal((await hGateEsc.tool("get")).details.goal.status, "paused",
+    "pressing Esc while a passing completion gate runs must cancel it and pause instead of completing");
+
+  const hostAc = new AbortController();
+  const hGateAbort = makeHost(t, { runtime: { configOverride: { judge: judgeOff } } });
+  (hGateAbort.ctx as any).signal = hostAc.signal;
+  await hGateAbort.command("cancel gate via host abort signal");
+  await hGateAbort.command('gate add node -e "setTimeout(()=>process.exit(0),400)"');
+  await hGateAbort.fire("agent_start", {}, hGateAbort.ctx);
+  await hGateAbort.tool("update", { status: "complete" });
+  const endGateAbort = hGateAbort.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, hGateAbort.ctx);
+  await new Promise(r => setTimeout(r, 30));
+  hostAc.abort();
+  await endGateAbort;
+  assert.equal((await hGateAbort.tool("get")).details.goal.status, "paused",
+    "native session.abort() signal during a passing completion gate must cancel it and pause instead of completing");
+
   // Direct and nested image reads persist bounded digests without journaling raw image data.
   const directImgRes = await h8.fire("tool_result", {
     toolName: "read", toolCallId: "direct-img-1", isError: false,

@@ -111,6 +111,10 @@ function postCompactionAcknowledgedTools(
   return ack;
 }
 
+function sameToolList(a: readonly string[], b: readonly string[] | undefined): boolean {
+  return Boolean(b) && a.length === b!.length && a.every((name, idx) => name === b![idx]);
+}
+
 function deferredToolNames(tools: readonly ToolInfo[]): Set<string> {
   return new Set(tools.filter(tool => tool.exposure === "deferred").map(tool => tool.name));
 }
@@ -130,6 +134,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
   const getArgv = options.getArgv ?? (() => process.argv.slice(2));
   return function toolSearch(pi: ExtensionAPI): void {
     let baseline: CatalogSnapshot | undefined;
+    let lastActiveTools: string[] | undefined;
     let pending: CatalogSnapshot | undefined;
     let pendingKeepTools: { sessionId: string | undefined; tools: string[] } | undefined;
     let cachedRetention: CachedRetention | undefined;
@@ -139,6 +144,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
     const pendingCliAdds = new Set<string>();
 
     const resetTracking = () => {
+      lastActiveTools = undefined;
       pending = undefined;
       pendingKeepTools = undefined;
       cachedRetention = undefined;
@@ -338,7 +344,8 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
           ...ready,
         ];
         pi.setActiveTools(nextActive);
-        baseline = snapshot(tools, pi.getActiveTools());
+        lastActiveTools = pi.getActiveTools();
+        baseline = snapshot(tools, lastActiveTools);
       }
       if (cachedRetention?.record && ctx?.sessionManager) {
         const branch = ctx.sessionManager.getBranchMetadata();
@@ -380,7 +387,8 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       if (!pi.getActiveTools().includes(TOOL_SEARCH_NAME))
         pi.setActiveTools([...pi.getActiveTools(), TOOL_SEARCH_NAME]);
       reconcilePostCompactionTools(ctx, tools);
-      baseline = snapshot(tools, pi.getActiveTools());
+      lastActiveTools = pi.getActiveTools();
+      baseline = snapshot(tools, lastActiveTools);
     });
 
     pi.on("session_tree", (_event, ctx) => {
@@ -388,7 +396,14 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       const tools = pi.getAllTools();
       if (!owned(tools.find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
       reconcilePostCompactionTools(ctx, tools);
-      baseline = snapshot(tools, pi.getActiveTools());
+      lastActiveTools = pi.getActiveTools();
+      baseline = snapshot(tools, lastActiveTools);
+    });
+
+    pi.on("input", () => {
+      if (!owned(pi.getAllTools().find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
+      lastActiveTools = pi.getActiveTools();
+      return { action: "continue" as const };
     });
 
     pi.on("before_agent_start", (event, ctx) => {
@@ -396,13 +411,16 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       const opts = event?.systemPromptOptions;
       const selectedBefore = Array.isArray(opts?.selectedTools) ? [...opts.selectedTools] : undefined;
       const activeBefore = pi.getActiveTools();
+      const lastActiveBefore = lastActiveTools;
       const flushedNow = flushPendingRetained(ctx);
       if (!opts || !selectedBefore) return;
       const activeBeforeSet = new Set(activeBefore);
       const selectedBeforeSet = new Set(selectedBefore);
-      const handlerAdded = new Set(selectedBefore.filter(name => !activeBeforeSet.has(name)));
-      const handlerRemoved = new Set(activeBefore.filter(name => !selectedBeforeSet.has(name)));
-      const editedEarlier = handlerAdded.size > 0 || handlerRemoved.size > 0;
+      const differsFromLive = selectedBefore.length !== activeBefore.length
+        || selectedBefore.some((name, idx) => name !== activeBefore[idx]);
+      const editedEarlier = differsFromLive && !sameToolList(selectedBefore, lastActiveBefore);
+      const handlerAdded = editedEarlier ? new Set(selectedBefore.filter(name => !activeBeforeSet.has(name))) : new Set<string>();
+      const handlerRemoved = editedEarlier ? new Set(activeBefore.filter(name => !selectedBeforeSet.has(name))) : new Set<string>();
       const hasFlushedDelta = flushedNow.arrivedRetained.length > 0
         || flushedNow.arrivedCli.length > 0
         || flushedNow.pruned.size > 0;
@@ -418,7 +436,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         }
       }
       if (!hasRemainingPending) {
-        opts.selectedTools.splice(0, opts.selectedTools.length, ...backing);
+        opts.selectedTools = [...backing];
         return;
       }
       let lastSnapshot = [...backing];
@@ -517,7 +535,8 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       };
       pi.appendEntry?.(TOOL_RETENTION_ENTRY, record);
       cachedRetention = { sessionId, compactionId: record.compactionId, record };
-      baseline = snapshot(tools, pi.getActiveTools());
+      lastActiveTools = pi.getActiveTools();
+      baseline = snapshot(tools, lastActiveTools);
       pending = undefined;
     });
 
@@ -562,7 +581,12 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       // A prepared request can fail before the model sees it; keep its delta for a retry.
       if (message.role !== "assistant") return;
       if (pending && message.stopReason !== "error" && message.stopReason !== "aborted") baseline = pending;
+      lastActiveTools = pi.getActiveTools();
       pending = undefined;
+    });
+    pi.on("agent_end", () => {
+      if (!owned(pi.getAllTools().find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
+      lastActiveTools = pi.getActiveTools();
     });
     pi.on("session_shutdown", () => {
       offRetention?.();
