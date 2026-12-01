@@ -48,10 +48,12 @@ export default function neuralSearch(pi: ExtensionAPI): void {
     diagnose(ctx, ready ? undefined : "Metis Neural Search needs tool_search enabled for discovery.");
     const unified = pi.getAllTools().some(tool => isToolSearch(tool) && tool.sourceInfo.path === OWNED_TOOL_SEARCH_ENTRY);
     const hint = unified
-      ? "Use tool_search action=describe, name=neural_search; in codemode call tools.tool_search with the same arguments."
-      : "If not already active, load it with tool_search; otherwise call it directly. In codemode use describeTool('neural_search').";
+      ? "If neural_search is already active, call it directly without repeating tool_search; " +
+        "otherwise load it once via tool_search action=describe, name=neural_search."
+      : "If neural_search is already active, call it directly; " +
+        "otherwise load it once with tool_search (or describeTool('neural_search') in codemode).";
     event.systemPromptOptions.sections.metis_neural_search = ready
-      ? `${name}: ${description} ${hint} Use neural_search action=describe for an action's detailed parameters.`
+      ? `${name}: ${description} ${hint} Only call neural_search action=describe when an action's parameters are not yet in context.`
       : `${name}: ${description} Enable tool_search to discover it before direct calls.`;
   });
 }

@@ -158,6 +158,9 @@ export function registerTextCompaction(pi: ExtensionAPI) {
       const result = fitHandoff(output, fits);
       signal.throwIfAborted();
       if (source(pi, ctx) !== before) throw new Error("History, model or tools changed while summarizing");
+      if (result.keepTools.length > 0) {
+        pi.events.emit(METIS_EVENTS.compactionToolRetention, { sessionId: id, keepTools: result.keepTools });
+      }
       return { compaction: { summary: result.summary, firstKeptEntryId,
         tokensBefore: preparation.tokensBefore, usage: result.usage, details: localDetails(prefix, result.keyFiles) } };
     } catch (error) {

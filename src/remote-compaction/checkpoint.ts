@@ -52,10 +52,17 @@ export function checkpoint(entry: CompactionEntry): Checkpoint | undefined {
   if (JSON.stringify(data.history).length > MAX_BYTES) return;
   if (data.protocol === "responses") return responsesHistory(data.history) ? data as Checkpoint : undefined;
   if (data.protocol !== undefined) return;
-  const last = record(data.history.at(-1));
-  if (last.type !== "compaction" || typeof last.encrypted_content !== "string" || !last.encrypted_content) return;
-  if (!data.history.slice(0, -1).every((item: unknown) => record(item).role === "user"
-    && (!record(item).type || record(item).type === "message"))) return;
+  let compactionCount = 0;
+  for (const item of data.history) {
+    const entryItem = record(item);
+    if (entryItem.type === "compaction") {
+      if (typeof entryItem.encrypted_content !== "string" || !entryItem.encrypted_content) return;
+      compactionCount++;
+      continue;
+    }
+    if (entryItem.role !== "user" || (entryItem.type && entryItem.type !== "message")) return;
+  }
+  if (compactionCount !== 1) return;
   return data as Checkpoint;
 }
 

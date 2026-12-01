@@ -1,4 +1,4 @@
-import { validateToolArguments } from "@earendil-works/pi-ai";
+import { normalizeContext, validateToolArguments } from "@earendil-works/pi-ai";
 import { convertToLlm, createEventBus, initTheme, InteractiveMode } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, Input, KeybindingsManager, TUI_KEYBINDINGS, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -7,6 +7,10 @@ import { sgr } from "../helpers/terminal.mjs";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import goalExtension from "../../extensions/goal.ts";
+import { createGoalExtension, type GoalRuntimeOptions } from "../../src/goal/runtime.ts";
+import { MAX_JUDGE_VIEWER_LINES, formatJudgeViewerLines } from "../../src/goal/view.ts";
+import { comparePrefixes, observePrefix } from "../../src/cache-prefix.ts";
+import { modelNamed } from "../helpers/native-provider.mjs";
 import { temporaryDirectory } from "../helpers/temp-dir.mjs";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -15,12 +19,18 @@ test.beforeEach((t) => {
   (t as TestContext).mock.timers.enable({ apis: ["setInterval", "Date"], now: 1_700_000_000_000 });
 });
 
-function makeHost(t: TestContext, options: { autoCompactOnOpenAISafetyRefusal?: boolean } = {}) {
+function makeHost(
+  t: TestContext,
+  options: { autoCompactOnOpenAISafetyRefusal?: boolean; runtime?: GoalRuntimeOptions } = {},
+) {
   const statusCalls: { key: string; text: string | undefined }[] = [];
   const entries: { type: string; data: any }[] = [];
   const handlers = new Map<string, (...args: any[]) => any>();
   const commands = new Map<string, any>();
   const tools = new Map<string, any>();
+  const renderers = new Map<string, any>();
+  const terminalInputHandlers = new Set<(data: string) => any>();
+  let activeTools: string[] = ["read", "goal"];
   const sent: unknown[] = [];
   const sentOptions: unknown[] = [];
   const userMessages: unknown[] = [];
@@ -33,26 +43,35 @@ function makeHost(t: TestContext, options: { autoCompactOnOpenAISafetyRefusal?: 
     on: (event: string, handler: (...args: any[]) => any) => handlers.set(event, handler),
     registerCommand: (name: string, definition: unknown) => commands.set(name, definition),
     registerTool: (definition: { name: string }) => tools.set(definition.name, definition),
-    registerMessageRenderer() {},
+    registerMessageRenderer: (type: string, renderer: unknown) => renderers.set(type, renderer),
+    getAllTools: () => [...tools.values()],
+    getActiveTools: () => [...activeTools],
+    setActiveTools: (names: string[]) => { activeTools = [...names]; },
     sendMessage: (message: unknown, options: unknown) => { sent.push(message); sentOptions.push(options); },
     sendUserMessage: (message: unknown) => userMessages.push(message),
   };
 
   const ctx = {
     mode: "rpc" as "rpc" | "tui",
+    cwd: process.cwd(),
     hasUI: true,
     sessionManager: {
-      getBranchMetadata: (): Array<{ type: string; customType?: string; data?: unknown }> => [],
+      getBranchMetadata: (): Array<{ id?: string; type: string; customType?: string; data?: unknown }> => [],
       getEntry() { return this.getBranchMetadata()[0]; },
       getSessionId: () => "goal-test-session",
     },
     hasPendingMessages: () => false,
     isIdle: () => true,
+    abort: () => {},
     compact: (options: any) => { compactions.push(options); options.onComplete({}); },
     ui: {
       theme: { fg: (_key: string, text: string) => text },
       setStatus: (key: string, text: string | undefined) => statusCalls.push({ key, text }),
       notify: (message: string) => { notifications.push(message); },
+      onTerminalInput: (handler: (data: string) => any) => {
+        terminalInputHandlers.add(handler);
+        return () => { terminalInputHandlers.delete(handler); };
+      },
       confirm: async () => false,
       editor: async (): Promise<string | undefined> => undefined,
       custom: async (..._args: any[]): Promise<any> => undefined,
@@ -66,7 +85,10 @@ function makeHost(t: TestContext, options: { autoCompactOnOpenAISafetyRefusal?: 
   }
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = agentDir;
-  try { goalExtension(pi as never); }
+  try {
+    const ext = options.runtime ? createGoalExtension(options.runtime) : goalExtension;
+    ext(pi as never);
+  }
   finally {
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
@@ -83,6 +105,11 @@ function makeHost(t: TestContext, options: { autoCompactOnOpenAISafetyRefusal?: 
     userMessages,
     notifications,
     compactions,
+    renderers,
+    activeTools: () => [...activeTools],
+    sendTerminalInput: (data: string) => {
+      for (const handler of [...terminalInputHandlers]) handler(data);
+    },
     command: async (args: string) => await commands.get("goal")!.handler(args, ctx),
     tools,
     tool: async (action: string, params: Record<string, unknown> = {}) =>
@@ -343,17 +370,18 @@ test("agent editing requires a one-shot grant and preserves accounting and histo
   await h.fire("agent_start", {}, h.ctx);
   const after = (await h.tool("edit", params)).details;
   assert.equal(after.agentEditToken, null);
-  assert.deepEqual(after.goal, { ...before.goal, objective: params.objective });
+  assert.deepEqual(after.goal, { ...before.goal, objective: params.objective, revision: before.goal.revision + 1 });
   assert.equal(h.entries.at(-1)!.data.goal.id, id);
   assert.equal(h.entries.at(-1)!.data.action, "edit");
   assert.equal(h.sent.filter((m: any) => m.customType === "goal-continuation").length, continuations, "editing does not queue a turn");
   await assert.rejects(() => h.tool("edit", { ...params, objective: "second edit" }), /authoriz/i);
   const user = { role: "user", content: "preserve this queued instruction verbatim" };
   const projected = (await h.fire("context", { messages: [permission, oldContinuation, user] }, h.ctx)).messages;
-  assert.equal(projected.length, 2);
+  assert.equal(projected.length, 3);
   assert.deepEqual(projected[0], oldContinuation, "an edited objective must not rewrite an earlier continuation");
   assert.match(projected[0].content, /original full scope/);
   assert.equal(projected[1], user);
+  assert.equal(projected[2].customType, "goal-live-context", "live token budget is appended non-persistently at tail");
   const systemPromptOptions = { sections: {} as Record<string, string> };
   await h.fire("before_agent_start", { systemPromptOptions }, h.ctx);
   assert.match(systemPromptOptions.sections.metis_goal, /updated full scope/, "the new run uses the authorized objective");
@@ -449,7 +477,8 @@ test("a pending human editor cannot overwrite an authorized agent edit", async t
 
 test("goal validates action-specific fields without mutating state on invalid requests", async (t) => {
   const h = makeHost(t);
-  assert.deepEqual([...h.tools.keys()], ["goal"]);
+  assert.deepEqual([...h.tools.keys()], ["update_plan", "goal"]);
+  assert.equal(h.tools.get("update_plan").exposure, "hidden", "update_plan stays hidden outside active Goal");
   assert.equal((await h.tool("get")).details.goal, null);
   for (const [action, params, error] of [
     ["create", {}, /requires objective/],
@@ -483,14 +512,14 @@ test("goal keeps unfinished targets, permits completed replacement and guides co
   const systemPromptOptions = { sections: {} as Record<string, string> };
   await h.fire("before_agent_start", { systemPrompt: "BASE", systemPromptOptions }, h.ctx);
   const prompt = systemPromptOptions.sections.metis_goal;
-  assert.match(prompt, /call goal with action "update" and status "complete"/);
-  assert.match(prompt, /at least three consecutive goal turns/);
+  assert.match(prompt, /action="update" and status="complete" or "blocked"/);
+  assert.match(prompt, /update_plan/);
   await h.fire("agent_start", {}, h.ctx);
   await h.fire("agent_end", { messages: [] }, h.ctx);
   const continuation = h.sent.at(-1) as { content: string; display: boolean };
   assert.equal(continuation.display, true, "automatic continuation is visible between assistant stages");
-  assert.match(continuation.content, /call goal with action "update" and status "complete"/);
-  assert.match(continuation.content, /goal with action "update" and status "blocked"/);
+  assert.match(continuation.content, /goal\(action="update", status="complete"\|"blocked"/);
+  assert.doesNotMatch(continuation.content, /Completion audit:/);
   await h.tool("update", { status: "blocked" });
   assert.equal((await h.tool("get")).details.goal.status, "blocked");
   await assert.rejects(() => h.tool("create", { objective: "must not replace blocked" }), /unfinished goal/);
@@ -615,7 +644,7 @@ test("settled errors stop continuation without removing historical continuation 
   assert.match(systemPromptOptions.sections.metis_goal, /usageLimited/);
 });
 
-test("Goal refreshes the full audit periodically without repeating it on ordinary continuations", async t => {
+test("Goal v2 keeps continuations concise across turns and compaction without legacy FULL_AUDIT", async t => {
   const h = makeHost(t);
   const objective = "verify the public behavior <against the spec>";
   await h.command(objective);
@@ -626,32 +655,19 @@ test("Goal refreshes the full audit periodically without repeating it on ordinar
   };
   const audit = /Completion audit:/;
   const initial = h.sent.at(-1) as { content: string };
-  assert.match(initial.content, audit);
-  for (let i = 1; i <= 4; i++) {
+  assert.doesNotMatch(initial.content, audit);
+  assert.ok(initial.content.split("\n").length <= 12);
+  for (let i = 1; i <= 6; i++) {
     const followUp = await next();
     assert.equal(followUp.customType, "goal-continuation");
     assert.doesNotMatch(followUp.content, audit);
     assert.match(followUp.content, /verify the public behavior &lt;against the spec&gt;/);
-    assert.match(followUp.content, new RegExp(`Tokens used: ${i * 5}\\b`));
-    assert.match(followUp.content, /no required work remains/);
-    assert.match(followUp.content, /three consecutive goal turns/);
+    assert.ok(followUp.content.split("\n").length <= 12);
   }
-  assert.match((await next()).content, audit);
-  assert.doesNotMatch((await next()).content, audit);
   await h.fire("session_compact", {}, h.ctx);
-  assert.match((await next()).content, audit, "the previous full audit may have been compacted away");
-  assert.doesNotMatch((await next()).content, audit);
-  h.ctx.ui.editor = async () => "verified revised requirements";
-  await h.command("edit");
-  const edited = await next();
-  assert.match(edited.content, audit);
-  assert.match(edited.content, /verified revised requirements/);
-  assert.doesNotMatch((await next()).content, audit);
-  await h.tool("update", { status: "blocked" });
-  await h.command("resume");
-  assert.match((h.sent.at(-1) as { content: string }).content, audit, "resuming a blocked goal starts a fresh audit");
-  assert.match(initial.content, /against the spec/);
-  assert.doesNotMatch(initial.content, /revised requirements/);
+  const afterCompact = await next();
+  assert.doesNotMatch(afterCompact.content, audit, "compaction must never re-inject 6KB FULL_AUDIT");
+  assert.ok(afterCompact.content.split("\n").length <= 12);
 });
 
 test("Goal accounting and lifecycle changes preserve the model-facing continuation prefix", async t => {
@@ -666,8 +682,12 @@ test("Goal accounting and lifecycle changes preserve the model-facing continuati
   const next = { role: "custom" as const, timestamp: 3, ...structuredClone(h.sent.at(-1) as any) };
   const after = (await h.fire("context", { messages: [...history, next] })).messages;
   assert.deepEqual(convertToLlm(after).slice(0, before.length), convertToLlm(before));
-  assert.match(next.content, /Tokens used: 5/);
-  assert.match(first.content, /Tokens used: 0/);
+  const cacheModel = modelNamed("gpt-6-astra");
+  const emptyCtx = normalizeContext({ messages: [] });
+  const p1 = observePrefix({ model: cacheModel.id, instructions: "sys", input: convertToLlm(before) }, cacheModel, emptyCtx);
+  const p2 = observePrefix({ model: cacheModel.id, instructions: "sys", input: convertToLlm(after) }, cacheModel, emptyCtx);
+  assert.deepEqual(comparePrefixes(p1, p2), ["Input only appended: 1 new item(s) after 2 unchanged."]);
+  assert.doesNotMatch(next.content, /Tokens used:/, "volatile token counts stay out of persisted continuations");
   for (const command of ["pause", "clear", "a replacement objective"]) {
     await h.command(command);
     assert.deepEqual((await h.fire("context", { messages: after })).messages, after, command);
@@ -876,3 +896,213 @@ for (const action of ["pause", "replace", "restore", "abort"] as const) {
     assert.equal((await h.tool("get")).details.goal.status, action === "pause" ? "paused" : "active");
   });
 }
+
+test("agent-resume grants single-turn authorization and immediately expires if unused at turn end", async t => {
+  const h = makeHost(t);
+  await h.command("ship feature");
+  await h.command("pause");
+  assert.equal((await h.tool("get")).details.goal.status, "paused");
+  assert.equal((await h.tool("get")).details.agentResumeToken, null);
+  await assert.rejects(() => h.tool("resume", { resume_token: "bad" }), /agent-resume/i);
+
+  // Grant for this turn, but agent ends turn without calling goal(action="resume") -> immediately expires!
+  await h.command("agent-resume Resume if tests are ready");
+  const expiredToken = (await h.tool("get")).details.agentResumeToken;
+  assert.equal(typeof expiredToken, "string");
+  await h.fire("agent_start", {}, h.ctx);
+  await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h.ctx);
+  assert.equal((await h.tool("get")).details.agentResumeToken, null, "unused grant must expire at turn end");
+  await assert.rejects(() => h.tool("resume", { resume_token: expiredToken }), /agent-resume/i);
+
+  // Re-grant and consume within the turn -> activates Goal and resets counters!
+  await h.command("agent-resume Dependencies are installed, resume now");
+  const token = (await h.tool("get")).details.agentResumeToken;
+  assert.equal(typeof token, "string");
+  await h.fire("agent_start", {}, h.ctx);
+  const resumed = (await h.tool("resume", { resume_token: token, reason: "deps ready" })).details;
+  assert.equal(resumed.goal.status, "active");
+  assert.equal(resumed.agentResumeToken, null);
+  await assert.rejects(() => h.tool("resume", { resume_token: token }), /agent-resume/i);
+});
+
+test("update_plan is hidden outside active Goal, live-injected at tail while active, and archived on completion", async t => {
+  const h = makeHost(t);
+  assert.equal(h.tools.get("update_plan").exposure, "hidden");
+  assert.ok(!h.activeTools().includes("update_plan"));
+
+  await h.command("implement feature");
+  assert.equal(h.tools.get("update_plan").exposure, "direct");
+  assert.ok(h.activeTools().includes("update_plan"));
+
+  await h.tools.get("update_plan").execute("p1", {
+    steps: [
+      { id: "1", step: "Write module", status: "completed" },
+      { id: "2", step: "Verify tests", status: "in_progress" },
+    ],
+  }, undefined, undefined, h.ctx);
+
+  const projected = (await h.fire("context", { messages: [{ role: "user", content: "go" }] }, h.ctx)).messages;
+  assert.equal(projected.at(-1).customType, "goal-live-context");
+  assert.match(projected.at(-1).content, /Goal plan \(1\/2 completed\)/);
+
+  await h.command("pause");
+  assert.equal(h.tools.get("update_plan").exposure, "hidden");
+  assert.ok(!h.activeTools().includes("update_plan"));
+
+  await h.command("resume");
+  assert.equal(h.tools.get("update_plan").exposure, "direct");
+  await h.tool("update", { status: "complete" });
+  assert.equal(h.tools.get("update_plan").exposure, "hidden");
+  assert.ok(!h.activeTools().includes("update_plan"));
+  assert.ok(h.entries.some(e => e.type === "goal-plan" && e.data.action === "archive"));
+});
+
+test("active subagents deterministically park Goal and skip Judge", async t => {
+  let judgeCalls = 0;
+  const h = makeHost(t, {
+    runtime: {
+      judgeRunner: async () => {
+        judgeCalls++;
+        return {
+          text: '{"verdict":"continue","reason":"ok","next_step":"go"}',
+          toolTrace: [],
+          tokensUsed: 10,
+          durationMs: 5,
+          modelId: "m",
+          aborted: false,
+        };
+      },
+    },
+  });
+  h.events.on("metis:subagents-status", (req: any) => { req.activeCount = 2; req.activeIds.push("a1", "a2"); });
+  await h.command("coordinate subagents");
+  const sentBefore = h.sent.length;
+  await h.fire("agent_start", {}, h.ctx);
+  await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h.ctx);
+  assert.equal(judgeCalls, 0, "Judge must be skipped while direct subagents are active");
+  assert.equal(h.sent.length, sentBefore, "no competing continuation queued while subagents run");
+  assert.match(h.lastStatus() ?? "", /2 subagent/);
+});
+
+test("Goal Judge rules proposals, runs on_done gates, supports wait/unwait, Esc pause, and parse breaker", async t => {
+  const verdicts: Array<string | (() => Promise<any>)> = [];
+  const h = makeHost(t, {
+    runtime: {
+      judgeRunner: async req => {
+        const next = verdicts.shift()!;
+        if (typeof next === "function") return next();
+        if (req.signal?.aborted) {
+          return { text: "", toolTrace: [], tokensUsed: 0, durationMs: 1, modelId: "m", aborted: true };
+        }
+        return { text: next, toolTrace: [], tokensUsed: 15, durationMs: 20, modelId: "openai/judge", aborted: false };
+      },
+    },
+  });
+  await h.command("deliver tested code");
+  await h.command("gate add node -e 'process.exit(1)'");
+
+  // 1. Worker proposes complete -> Judge rejects with continue + next_step
+  verdicts.push('{"verdict":"continue","reason":"Tests not run yet","next_step":"Run the test suite"}');
+  await h.fire("agent_start", {}, h.ctx);
+  const prop = (await h.tool("update", { status: "complete", reason: "looks done" })).details;
+  assert.equal(prop.proposalRecorded, true);
+  assert.equal(prop.goal.status, "active", "proposal does not immediately complete goal");
+  await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h.ctx);
+  assert.equal((await h.tool("get")).details.goal.status, "active");
+  assert.match((h.sent.at(-1) as any).content, /Run the test suite/);
+  assert.ok(h.sent.some((m: any) => m.customType === "goal-judge-summary"), "emits clickable 1-line Judge summary");
+
+  // 2. Judge returns done -> failing on_done gate blocks completion and sends feedback
+  verdicts.push('{"verdict":"done","reason":"Looks complete"}');
+  await h.fire("agent_start", {}, h.ctx);
+  await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h.ctx);
+  assert.equal((await h.tool("get")).details.goal.status, "active");
+  assert.match((h.sent.at(-1) as any).content, /Quality gate failed/);
+
+  // 3. Judge returns wait -> /goal unwait resumes immediately
+  verdicts.push('{"verdict":"wait","reason":"Build running","wait_seconds":120}');
+  await h.fire("agent_start", {}, h.ctx);
+  await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h.ctx);
+  assert.match(h.lastStatus() ?? "", /Goal waiting/);
+  await h.command("unwait");
+  assert.match((h.sent.at(-1) as any).content, /unwait/);
+
+  // 4. Esc while Judge is running immediately aborts Judge and pauses Goal
+  verdicts.push(() => new Promise(resolve => {
+    setTimeout(() => resolve({ text: "", toolTrace: [], tokensUsed: 0, durationMs: 5, modelId: "m", aborted: true }), 10);
+  }));
+  await h.fire("agent_start", {}, h.ctx);
+  const escTurn = h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h.ctx);
+  await nextTurn();
+  assert.equal(h.lastStatus(), "Judging goal…");
+  h.sendTerminalInput("\x1b");
+  await escTurn;
+  assert.equal((await h.tool("get")).details.goal.status, "paused");
+
+  // 5. Replace failing gate with passing gate, resume, and approve done -> completes!
+  await h.command("gate clear");
+  await h.command("gate add node -e 'process.exit(0)'");
+  await h.command("resume");
+  verdicts.push('{"verdict":"done","reason":"All checks green"}');
+  await h.fire("agent_start", {}, h.ctx);
+  await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h.ctx);
+  assert.equal((await h.tool("get")).details.goal.status, "complete");
+
+  // 6. Dual fault breaker: 3 consecutive parse failures auto-pause
+  await h.command("test parse breaker");
+  verdicts.push("bad-json-1", "bad-json-2", "bad-json-3");
+  for (let i = 0; i < 3; i++) {
+    await h.fire("agent_start", {}, h.ctx);
+    await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h.ctx);
+  }
+  assert.equal((await h.tool("get")).details.goal.status, "paused");
+});
+
+test("GoalJudgeViewer caps output at 500 lines and opens from clickable 1-line Judge summary", async t => {
+  const bigTurns = Array.from({ length: 40 }, (_, i) => ({
+    id: `t-${i}`,
+    goalId: "g1",
+    revision: 1,
+    round: i + 1,
+    mode: "normal" as const,
+    timestamp: 1000 + i,
+    packet: Array.from({ length: 25 }, (_, l) => `packet line ${i}-${l}`).join("\n"),
+    rawResponse: '{"verdict":"continue","reason":"keep going","next_step":"next"}',
+    verdict: { verdict: "continue" as const, reason: `reason ${i}`, next_step: `step ${i}` },
+    toolTrace: [{ toolName: "read", argsPreview: '{"path":"a.ts"}' }],
+    durationMs: 120,
+    tokensUsed: 40,
+    modelId: "openai/judge",
+  }));
+  const lines = formatJudgeViewerLines(bigTurns, "t-39", "/tmp/archive.jsonl", MAX_JUDGE_VIEWER_LINES);
+  assert.equal(lines.length, 500);
+  assert.match(lines.at(-1)!, /truncated at 500 lines.*\/tmp\/archive\.jsonl/);
+
+  const h = makeHost(t, {
+    runtime: {
+      judgeRunner: async () => ({
+        text: '{"verdict":"continue","reason":"Checked file","next_step":"Edit parser"}',
+        toolTrace: [{ toolName: "read", argsPreview: '{"path":"src/parser.ts"}' }],
+        tokensUsed: 55,
+        durationMs: 80,
+        modelId: "openai/judge",
+        aborted: false,
+      }),
+    },
+  });
+  const ui = popupHost(h);
+  await h.command("verify clickable judge viewer");
+  await h.fire("agent_start", {}, h.ctx);
+  await h.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h.ctx);
+  const summaryMsg = h.sent.find((m: any) => m.customType === "goal-judge-summary") as any;
+  assert.ok(summaryMsg);
+  const renderer = h.renderers.get("goal-judge-summary");
+  const comp = renderer(summaryMsg, { outputPad: 0 }, h.ctx.ui.theme);
+  comp.handleMouse({ type: "click", button: "left", x: 1, y: 0 });
+  const frame = await ui.ready();
+  assert.match(frame, /Goal Judge/);
+  assert.match(frame, /Checked file/);
+  assert.match(frame, /Edit parser/);
+  ui.click("[X]");
+  assert.equal(ui.tui.hasOverlay(), false);
+});

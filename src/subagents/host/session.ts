@@ -818,6 +818,11 @@ export class SubagentSession {
     const agent = agents[entries.indexOf(selected ?? "")];
     if (agent) await this.openViewer(agent.id, isActiveAgent(agent) ? undefined : agent);
   }
+  activeSummary(): { count: number; ids: string[] } {
+    if (this.closed) return { count: 0, ids: [] };
+    const active = activeAgents(this.agents);
+    return { count: active.length, ids: active.map(agent => agent.id) };
+  }
   async close() {
     if (this.closed) return;
     this.closed = true; this.releaseSampling?.(); this.watchAbort.abort();

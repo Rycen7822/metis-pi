@@ -1448,3 +1448,33 @@ test("context-overflow recovery also compacts remotely before retrying ordinary 
   assert.equal(h.bodies.filter(body => body.input.at(-1)?.type === "compaction_trigger").length, 1);
   assert.ok(h.bodies.at(-1).input.some(item => item.type === "compaction"));
 });
+
+test("remote compaction filters Codex contextual user messages and positions summary before unsampled pending input", async t => {
+  const h = await host(t);
+  h.sm.appendMessage(user("<SUBAGENT_NOTIFICATION>{\"done\":true}</SUBAGENT_NOTIFICATION>"));
+  h.sm.appendMessage(user("<goal_context>\nContinue working.\n</goal_context>"));
+  h.sm.appendMessage(user("<codex_internal_context source=\"extension\">\nSteering\n</codex_internal_context>"));
+  h.sm.appendMessage(user("# AGENTS.md instructions for /tmp\n\n<INSTRUCTIONS>body</INSTRUCTIONS>"));
+  h.sm.appendMessage(user("<permissions instructions>\nallow\n</permissions instructions>"));
+  h.sm.appendMessage(user("REAL SAMPLED QUESTION"));
+  h.sm.appendMessage(assistant("sampled answer ".repeat(40)));
+  h.sm.appendMessage(user("PENDING UNANSWERED INPUT"));
+  h.sm.appendMessage(user("KEPT FINAL TAIL"));
+  await h.session.compact();
+  const cp = compactions(h).at(-1).details[key];
+  const texts = cp.history.map(item => item.type === "compaction"
+    ? "__COMPACTION__"
+    : (typeof item.content === "string" ? item.content : item.content.map(part => part.text).join("")));
+  assert.ok(texts.includes("REAL SAMPLED QUESTION"), "real sampled user message is retained");
+  assert.ok(!texts.some(text => /SUBAGENT_NOTIFICATION|goal_context|codex_internal_context|AGENTS\.md|permissions instructions/.test(text)),
+    "Codex contextual and synthetic user wrappers are excluded");
+  const compactIndex = texts.indexOf("__COMPACTION__");
+  const pendingIndex = texts.indexOf("PENDING UNANSWERED INPUT");
+  assert.ok(compactIndex >= 0 && pendingIndex > compactIndex,
+    `compaction item must precede unsampled pending input: ${JSON.stringify(texts)}`);
+  await h.session.prompt("CONTINUE AFTER PENDING");
+  const replay = h.bodies.at(-1).input;
+  const replayCompact = replay.findIndex(item => item.type === "compaction");
+  const replayPending = replay.findIndex(item => JSON.stringify(item).includes("PENDING UNANSWERED INPUT"));
+  assert.ok(replayCompact >= 0 && replayPending > replayCompact, "replay preserves summary-before-pending order");
+});

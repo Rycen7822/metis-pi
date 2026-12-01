@@ -259,3 +259,29 @@ test("branch handoff does not erase third-party summary labels", async t => {
   assert.equal(entry.summary, summary);
   assert.deepEqual(entry.details.readFiles, []);
 });
+
+test("text compaction extracts optional <metis-keep-tools> and ignores malformed blocks", async t => {
+  const summary = handoff("Keep working on tests.");
+  const emitted = [];
+  const h = await host(t, {
+    textCompaction: true, remoteCompaction: false, oauth: false, routeModel: responsesModel,
+    normalResponse: ({ body }) => JSON.stringify(body).includes("Write a concise handoff")
+      ? replies(summary + '\n<metis-keep-tools>["exec_command","neural_search","bad tool name"]</metis-keep-tools>')
+      : replies("continue"),
+  });
+  t.after(h.eventBus.on("metis:compaction-tool-retention", req => emitted.push(req)));
+  await h.session.compact();
+  assert.equal(compactions(h).at(-1).summary, summary);
+  assert.equal(emitted.length, 1);
+  assert.deepEqual(emitted[0].keepTools, ["exec_command", "neural_search"]);
+
+  const hInvalid = await host(t, {
+    textCompaction: true, remoteCompaction: false, oauth: false, routeModel: responsesModel,
+    normalResponse: () => replies(summary + "\n<metis-keep-tools>{not-json</metis-keep-tools>"),
+  });
+  const invalidEmitted = [];
+  t.after(hInvalid.eventBus.on("metis:compaction-tool-retention", req => invalidEmitted.push(req)));
+  await hInvalid.session.compact();
+  assert.equal(compactions(hInvalid).at(-1).summary, summary);
+  assert.deepEqual(invalidEmitted, []);
+});

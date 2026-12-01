@@ -171,3 +171,19 @@ test("initialization leaves existing TOML preferences unchanged", t => {
     assert.equal(readFileSync(configPath, "utf8"), original);
   }
 });
+
+test("default config exposes [toolRetention] global defaults", () => {
+  const retention = table(defaultMetisConfig().toolRetention);
+  assert.equal(retention.enabled, true);
+  assert.equal(retention.topK, 5);
+  assert.equal(retention.recencyTurns, 2);
+  assert.equal(retention.maxRetained, 8);
+  const goal = table(defaultMetisConfig().goal);
+  assert.equal(goal.maxRounds, 50);
+  const judge = table(goal.judge);
+  assert.equal(judge.enabled, true);
+  assert.equal(judge.maxToolCalls, 6);
+  assert.equal(judge.timeoutMs, 60000);
+  assert.equal(judge.maxParseFailures, 3);
+  assert.equal(judge.maxTransportFailures, 5);
+});

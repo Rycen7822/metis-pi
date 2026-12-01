@@ -6,11 +6,71 @@ import { Type } from "typebox";
 
 export type ActionTool = ToolDefinition<any, any>;
 
+const registeredActionSignatures = new Map<string, Map<string, string>>();
+
+function compactSchemaType(schema: unknown): string {
+  if (!schema || typeof schema !== "object") return "any";
+  const record = schema as Record<string, unknown>;
+  if (typeof record.const === "string" || typeof record.const === "number" || typeof record.const === "boolean") {
+    return String(record.const);
+  }
+  if (Array.isArray(record.enum) && record.enum.length > 0 && record.enum.length <= 4) {
+    const vals = record.enum.filter(v => typeof v === "string" || typeof v === "number" || typeof v === "boolean");
+    if (vals.length === record.enum.length) return vals.join("|");
+  }
+  if (Array.isArray(record.anyOf) && record.anyOf.length > 0) {
+    const parts = record.anyOf.map(compactSchemaType).filter((v, i, arr) => arr.indexOf(v) === i);
+    return parts.slice(0, 3).join("|");
+  }
+  if (record.type === "array") return `${compactSchemaType(record.items)}[]`;
+  if (typeof record.type === "string") return record.type;
+  return "any";
+}
+
+export function formatActionSignature(toolName: string, actionName: string, parameters: unknown): string {
+  const schema = parameters && typeof parameters === "object" ? parameters as Record<string, unknown> : {};
+  const properties = schema.properties && typeof schema.properties === "object"
+    ? schema.properties as Record<string, unknown>
+    : {};
+  const required = new Set(Array.isArray(schema.required) ? schema.required.filter((v): v is string => typeof v === "string") : []);
+  const fields = Object.entries(properties).slice(0, 10).map(([key, prop]) =>
+    `${key}${required.has(key) ? "*" : "?"}:${compactSchemaType(prop)}`);
+  const suffix = Object.keys(properties).length > 10 ? ", …" : "";
+  return `- ${toolName}(action="${actionName}", params={${fields.join(", ")}${suffix}})`;
+}
+
+export function formatDeferredActionSignatures(
+  hotActions: ReadonlyMap<string, readonly string[]>,
+  maxBytes = 1500,
+): string {
+  if (maxBytes <= 0 || !hotActions.size) return "";
+  const lines: string[] = [];
+  let bytes = 0;
+  for (const [toolName, actions] of hotActions) {
+    const catalog = registeredActionSignatures.get(toolName);
+    if (!catalog) continue;
+    for (const action of actions) {
+      const line = catalog.get(action);
+      if (!line) continue;
+      const cost = Buffer.byteLength(line) + (lines.length ? 1 : 0);
+      if (bytes + cost > maxBytes) return lines.join("\n");
+      lines.push(line);
+      bytes += cost;
+    }
+  }
+  return lines.join("\n");
+}
+
 export function createDeferredActionTool(
   name: string,
   description: string,
   actions: ReadonlyMap<string, ActionTool>,
 ) {
+  const signatures = new Map<string, string>();
+  for (const [actionName, definition] of actions) {
+    signatures.set(actionName, formatActionSignature(name, actionName, definition.parameters));
+  }
+  registeredActionSignatures.set(name, signatures);
   const names = [...actions.keys()];
   const parameters = Type.Object({
     action: Type.Unsafe<string>({ type: "string", enum: ["describe", ...names] }),

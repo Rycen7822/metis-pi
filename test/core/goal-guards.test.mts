@@ -1,0 +1,117 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { TurnEvidence } from "../../src/goal/evidence.ts";
+import { ToolCallLoopGuard, evaluateCrossTurnGuards } from "../../src/goal/guards.ts";
+
+function makeTurn(partial: Partial<TurnEvidence> & { turnIndex: number }): TurnEvidence {
+  return {
+    entryIds: [`e-${partial.turnIndex}`],
+    assistantText: "",
+    tools: [],
+    hasRealProgress: true,
+    isEmptyReply: false,
+    isOnlyFailedExec: false,
+    ...partial,
+  };
+}
+
+test("ToolCallLoopGuard steers on first repeated-call breach and aborts on second breach", () => {
+  const guard = new ToolCallLoopGuard(3, 3);
+  const known = new Set(["read", "exec_command"]);
+  assert.equal(guard.observe("read", { path: "a.ts", b: 1, a: 2 }, known).action, "ok");
+  assert.equal(guard.observe("read", { a: 2, path: "a.ts", b: 1 }, known).action, "ok");
+  const first = guard.observe("read", { path: "a.ts", a: 2, b: 1 }, known);
+  assert.equal(first.action, "steer");
+  const second = guard.observe("read", { path: "a.ts", a: 2, b: 1 }, known);
+  assert.equal(second.action, "abort");
+  assert.ok(guard.abortedReason);
+
+  guard.reset();
+  assert.equal(guard.observe("missing_tool", {}, known).action, "ok");
+  assert.equal(guard.observe("missing_tool", {}, known).action, "ok");
+  assert.equal(guard.observe("missing_tool", {}, known).action, "steer");
+  assert.equal(guard.observe("missing_tool", {}, known).action, "abort");
+});
+
+test("evaluateCrossTurnGuards escalates first stall to Judge breakout and pauses on second stall", () => {
+  const repeatedTool = {
+    name: "read",
+    argsPreview: '{"path":"a.ts"}',
+    normalizedKey: 'read:{"path":"a.ts"}',
+    proofKind: "external_fact" as const,
+    isError: false,
+  };
+  const turns = [
+    makeTurn({ turnIndex: 1, tools: [repeatedTool] }),
+    makeTurn({ turnIndex: 2, tools: [repeatedTool] }),
+  ];
+  const first = evaluateCrossTurnGuards({
+    rounds: 2,
+    maxRounds: 50,
+    previousNoProgressTurns: 0,
+    previousStallStreak: 0,
+    breakoutUsed: false,
+    recentTurns: turns,
+    recentJudgeContinueReasons: [],
+  });
+  assert.equal(first.disposition, "breakout");
+  assert.deepEqual(first.triggers, ["identical_activity_digest"]);
+  assert.equal(first.nextBreakoutUsed, true);
+
+  const second = evaluateCrossTurnGuards({
+    rounds: 3,
+    maxRounds: 50,
+    previousNoProgressTurns: first.nextNoProgressTurns,
+    previousStallStreak: first.nextStallStreak,
+    breakoutUsed: first.nextBreakoutUsed,
+    recentTurns: [...turns, makeTurn({ turnIndex: 3, tools: [repeatedTool] })],
+    recentJudgeContinueReasons: [],
+  });
+  assert.equal(second.disposition, "pause");
+  assert.deepEqual(second.triggers, ["identical_activity_digest"]);
+});
+
+test("evaluateCrossTurnGuards pauses on noProgressTurns>=3, maxRounds, failed-exec streak, and sameReason", () => {
+  const noProg = evaluateCrossTurnGuards({
+    rounds: 3,
+    maxRounds: 50,
+    previousNoProgressTurns: 2,
+    previousStallStreak: 0,
+    breakoutUsed: false,
+    recentTurns: [makeTurn({ turnIndex: 3, hasRealProgress: false })],
+    recentJudgeContinueReasons: [],
+  });
+  assert.equal(noProg.disposition, "pause");
+  assert.ok(noProg.triggers.includes("no_progress_turns"));
+
+  const maxR = evaluateCrossTurnGuards({
+    rounds: 50,
+    maxRounds: 50,
+    previousNoProgressTurns: 0,
+    previousStallStreak: 0,
+    breakoutUsed: false,
+    recentTurns: [makeTurn({ turnIndex: 50 })],
+    recentJudgeContinueReasons: [],
+  });
+  assert.equal(maxR.disposition, "pause");
+  assert.deepEqual(maxR.triggers, ["max_rounds"]);
+
+  const failedExecTurns = [1, 2, 3].map(i => makeTurn({
+    turnIndex: i,
+    hasRealProgress: false,
+    isOnlyFailedExec: true,
+    tools: [{ name: "exec_command", argsPreview: `{"cmd":"test ${i}"}`, normalizedKey: `exec:${i}`, proofKind: "execution_output", isError: true }],
+  }));
+  const failedExec = evaluateCrossTurnGuards({
+    rounds: 3,
+    maxRounds: 50,
+    previousNoProgressTurns: 1,
+    previousStallStreak: 0,
+    breakoutUsed: false,
+    recentTurns: failedExecTurns,
+    recentJudgeContinueReasons: ["Waiting on unit test fix.", "waiting on unit test fix!"],
+  });
+  assert.equal(failedExec.disposition, "breakout");
+  assert.ok(failedExec.triggers.includes("consecutive_failed_exec"));
+  assert.ok(failedExec.triggers.includes("same_judge_reason"));
+});

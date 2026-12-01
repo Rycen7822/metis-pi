@@ -11,7 +11,7 @@
 | `/cache-prefix [on / off / status]` | 临时采集或查看[请求前缀诊断](diagnostics.md#请求前缀诊断)。 |
 | `/execution` | 修改[执行设置](execution.md)。 |
 | `/pruner` | 管理[历史整理](features/condense.md)。常用子命令：`status`、`settings`、`on`、`off`、`now`、`compact`。 |
-| `/goal [objective]` | 查看、创建或管理[目标](features/goal.md)。 |
+| `/goal [objective]` | 查看、创建或管理[目标](features/goal.md)（含 `show`、`draft`、`gate`、`judge`、`unwait`、`agent-edit`、`agent-resume`）。 |
 | `/dynamic-agents [reload]` | 查看[指令](features/dynamic-agents.md)；在下一次运行时刷新。 |
 | `/metis-subagents` | 查看[子代理](subagents/native.md)；管理运行时或回答待处理的问题。 |
 | `/neural-search health`、`/neural-search rescan` | 查看[本地索引](features/neural-search.md)状态或请求重扫。 |
@@ -30,7 +30,7 @@
 | `exec_command`、`write_stdin`、`change_reasoning` | [执行与会话](execution.md) |
 | `edit`、`write` 的 `then_run` | [修改后执行命令](features/action-fusion.md) |
 | `context_tree_query` | [原文查询](features/condense.md#原文与分页恢复) |
-| `goal`、`subagents_*`、`ask_user_question` | [目标](features/goal.md)、[委派](subagents/native.md)、[提问](features/ask-user-question.md) |
+| `goal`、`update_plan`、`subagents_*`、`ask_user_question` | [目标](features/goal.md)、[委派](subagents/native.md)、[提问](features/ask-user-question.md) |
 | `lsp`、`neural_search` | [诊断与修复](features/lsp.md)、[本地搜索](features/neural-search.md) |
 | `web_access`、`session_recall` | [网页访问与会话检索](features/managed-plugins.md) |
 
