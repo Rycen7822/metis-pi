@@ -310,7 +310,9 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
     let registeredToolSearch: any;
     let idle = true;
     const notifyLoadout = () => {
-      registeredToolSearch?.prepareLoadout?.({ declared: active.map(name => ({ name })) });
+      if (active.includes("tool_search")) {
+        registeredToolSearch?.prepareLoadout?.({ declared: active.map(name => ({ name })) });
+      }
     };
     const pi = {
       on: (name: string, fn: any) => handlers.set(name, fn),
@@ -736,7 +738,8 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   // and projects +Y onto systemPromptOptions.selectedTools -> later before_agent_start handler registers Y ->
   // Pi applies selectedTools BEFORE declareToolChanges -> context -> context_with_system.
   registerSdkMcp("mcp__X");
-  const promptOptions = { selectedTools: [...staggeredActive] };
+  const selectedToolsBefore = [...staggeredActive];
+  const promptOptions = { selectedTools: [...selectedToolsBefore] };
   staggeredHandlers.get("before_agent_start")!({ systemPromptOptions: promptOptions }, staggeredCtx);
   assert.deepEqual(staggeredActive, ["read", "tool_search"]);
   assert.equal(sdkPending.size, 0);
@@ -744,7 +747,11 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   registerSdkMcp("mcp__Y");
   staggeredTools.push({ name: "mcp__Z", exposure: "direct", sourceInfo: { path: "/mcp" }, parameters: {} });
   staggeredActive.push("mcp__Z");
-  // Pi reads systemPromptOptions.selectedTools AFTER all before_agent_start handlers finish, BEFORE declareToolChanges.
+  // Simulate Pi 1.7 _prepareRun lines 1604-1607: reading selectedTools triggers late flush; if unchanged vs selectedToolsBefore, live loadout wins.
+  const selectedAfter = promptOptions.selectedTools;
+  const handlerEditedTools = selectedAfter.length !== selectedToolsBefore.length
+    || selectedAfter.some((name, idx) => name !== selectedToolsBefore[idx]);
+  if (!handlerEditedTools) promptOptions.selectedTools = [...staggeredActive];
   staggeredActive = promptOptions.selectedTools.filter(name => staggeredTools.some(t => t.name === name));
   assert.deepEqual(staggeredActive, ["read", "tool_search", "mcp__Z", "mcp__Y"],
     "first provider request loadout must keep BOTH unrelated late default-active mcp__Z AND staggered +mcp__Y");
@@ -777,11 +784,17 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
     notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
   });
   hOfflineY.handlers.get("session_start")!({}, hOfflineY.ctx);
-  const optsOfflineY = { selectedTools: [...hOfflineY.getActive()] };
+  hOfflineY.setIdle(false);
+  const startOfflineY = [...hOfflineY.getActive()];
+  const optsOfflineY = { selectedTools: [...startOfflineY] };
   hOfflineY.handlers.get("before_agent_start")!({ systemPromptOptions: optsOfflineY }, hOfflineY.ctx);
   hOfflineY.tools.push({ name: "mcp__Z", exposure: "direct", sourceInfo: { path: "/mcp" }, parameters: {} });
   hOfflineY.setActive(["read", "tool_search", "mcp__Z"]);
-  assert.deepEqual(optsOfflineY.selectedTools, ["read", "tool_search", "mcp__Z"],
+  const afterOfflineY = optsOfflineY.selectedTools;
+  const editedOfflineY = afterOfflineY.length !== startOfflineY.length
+    || afterOfflineY.some((name, idx) => name !== startOfflineY[idx]);
+  const finalOfflineY = editedOfflineY ? afterOfflineY : hOfflineY.getActive();
+  assert.deepEqual(finalOfflineY, ["read", "tool_search", "mcp__Z"],
     "unrelated default-active mcp__Z registered by a later start handler must not be deactivated while mcp__Y is offline");
 
   // 9c. Mutable selectedTools contract: relative in-place edit merges retained mcp__Y, while full explicit replacement is authoritative
@@ -952,6 +965,37 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   hAsyncInputZ.handlers.get("before_agent_start")!({ systemPromptOptions: optsRemovedZ }, hAsyncInputZ.ctx);
   assert.deepEqual(optsRemovedZ.selectedTools, ["read", "tool_search"],
     "explicit removal of direct MCP tool Z added after Metis input hook must not reintroduce Z while mcp__Y is pending");
+
+  // 9e-inactive-ts. Idle deselection of tool_search after Z registers makes Pi start with [read, Z] without firing prepareLoadout;
+  // an earlier before_agent_start handler restoring [read, tool_search, Z] while mcp__Y is pending must NOT be overwritten by live [read, Z].
+  const hInactiveTs = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__Y"],
+    prunedDeferred: [],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+  });
+  hInactiveTs.handlers.get("session_start")!({}, hInactiveTs.ctx);
+  hInactiveTs.handlers.get("input")!({}, hInactiveTs.ctx);
+  hInactiveTs.tools.push({ name: "mcp__direct_Z", exposure: "direct", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hInactiveTs.setActive(["read", "tool_search", "mcp__direct_Z"]);
+  // Idle handler deselects tool_search; Pi does NOT call tool_search.prepareLoadout because tool_search is no longer active.
+  hInactiveTs.setActive(["read", "mcp__direct_Z"]);
+  // Pi starts run (!isIdle) with selectedToolsBefore = ['read', 'mcp__direct_Z']; earlier start hook explicitly restores tool_search.
+  hInactiveTs.setIdle(false);
+  const startBeforeInactive = ["read", "mcp__direct_Z"];
+  const optsRestoredTs = { selectedTools: ["read", "tool_search", "mcp__direct_Z"] };
+  hInactiveTs.handlers.get("before_agent_start")!({ systemPromptOptions: optsRestoredTs }, hInactiveTs.ctx);
+  const afterInactive = optsRestoredTs.selectedTools;
+  const editedInactive = afterInactive.length !== startBeforeInactive.length
+    || afterInactive.some((name, idx) => name !== startBeforeInactive[idx]);
+  assert.equal(editedInactive, true, "Pi must see opts.selectedTools as edited against its true start loadout [read, Z]");
+  assert.deepEqual(afterInactive, ["read", "tool_search", "mcp__direct_Z"],
+    "restoring tool_search in before_agent_start after idle deselection must keep [read, tool_search, Z]");
 
   // 9f. Late-activating pruned X is NOT restored by a replacement snapshot `selectedTools = active.filter(n => n !== 'read')`
   const hPruneReplace = runHarness({

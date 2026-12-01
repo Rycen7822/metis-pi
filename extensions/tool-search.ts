@@ -442,7 +442,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       let selectionMode: "live" | "relative" | "replaced" = editedEarlier ? "relative" : "live";
       const backing = editedEarlier
         ? selectedBefore.filter(name => !flushedNow.pruned.has(name) || handlerAdded.has(name))
-        : pi.getActiveTools();
+        : [...selectedBefore];
       if (editedEarlier && selectedBefore.length > 0) {
         for (const name of [...flushedNow.arrivedRetained, ...flushedNow.arrivedCli]) {
           if (!handlerRemoved.has(name) && !backing.includes(name)) backing.push(name);
@@ -452,6 +452,10 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         opts.selectedTools = [...backing];
         return;
       }
+      const deferredPruned = new Set<string>(editedEarlier ? [] : flushedNow.pruned);
+      const deferredArrived = editedEarlier ? [] : [...flushedNow.arrivedRetained, ...flushedNow.arrivedCli];
+      const carriedPruned = new Set<string>();
+      const carriedArrived: string[] = [];
       let lastSnapshot = [...backing];
       let inGetter = false;
       const syncBacking = () => {
@@ -464,23 +468,36 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         for (const name of lastSnapshot) {
           if (!curSet.has(name)) { handlerRemoved.add(name); handlerAdded.delete(name); mutated = true; }
         }
-        if (mutated && selectionMode === "live") selectionMode = "relative";
+        if (mutated && selectionMode === "live") {
+          selectionMode = "relative";
+          for (const name of deferredPruned) carriedPruned.add(name);
+          carriedArrived.push(...deferredArrived);
+          deferredPruned.clear();
+          deferredArrived.length = 0;
+        }
         const flushed = flushPendingRetained(ctx);
-        let desired: string[];
         if (selectionMode === "live") {
-          desired = pi.getActiveTools();
-        } else if (selectionMode === "replaced") {
-          desired = backing.filter(name => !flushed.pruned.has(name) || handlerAdded.has(name));
+          for (const name of flushed.pruned) deferredPruned.add(name);
+          deferredArrived.push(...flushed.arrivedRetained, ...flushed.arrivedCli);
+          lastSnapshot = [...backing];
+          return;
+        }
+        let desired: string[];
+        if (selectionMode === "replaced") {
+          desired = backing.filter(name => (!flushed.pruned.has(name) && !carriedPruned.has(name)) || handlerAdded.has(name));
+          carriedPruned.clear();
           if (backing.length > 0) {
             for (const name of flushed.arrivedCli) {
               if (!handlerRemoved.has(name) && !desired.includes(name)) desired.push(name);
             }
           }
         } else {
-          desired = backing.filter(name => !flushed.pruned.has(name) || handlerAdded.has(name));
-          for (const name of [...flushed.arrivedRetained, ...flushed.arrivedCli]) {
+          desired = backing.filter(name => (!flushed.pruned.has(name) && !carriedPruned.has(name)) || handlerAdded.has(name));
+          carriedPruned.clear();
+          for (const name of [...carriedArrived, ...flushed.arrivedRetained, ...flushed.arrivedCli]) {
             if (!handlerRemoved.has(name) && !desired.includes(name)) desired.push(name);
           }
+          carriedArrived.length = 0;
         }
         backing.splice(0, backing.length, ...desired);
         lastSnapshot = [...backing];
@@ -496,16 +513,27 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
           return backing;
         },
         set(next: string[]) {
+          const prevSet = new Set(lastSnapshot);
           const liveSet = new Set(pi.getActiveTools());
           const nextSet = new Set(next);
+          const wasLive = selectionMode === "live";
           selectionMode = "replaced";
           handlerAdded.clear();
           handlerRemoved.clear();
+          carriedPruned.clear();
+          carriedArrived.length = 0;
           for (const name of liveSet) {
             if (!nextSet.has(name)) handlerRemoved.add(name);
           }
           for (const name of next) {
-            if (!liveSet.has(name)) handlerAdded.add(name);
+            if (!liveSet.has(name) && !prevSet.has(name)) handlerAdded.add(name);
+          }
+          if (wasLive) {
+            for (const name of deferredPruned) {
+              if (prevSet.has(name)) carriedPruned.add(name);
+            }
+            deferredPruned.clear();
+            deferredArrived.length = 0;
           }
           backing.splice(0, backing.length, ...next);
           lastSnapshot = [...backing];
