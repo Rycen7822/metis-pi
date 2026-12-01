@@ -1041,6 +1041,64 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   assert.deepEqual(optsCliRet.selectedTools, ["tool_search", "mcp__Y"],
     "explicit --tools +mcp__Y must be classified as CLI override regardless of whether mcp__Y was retained or pruned");
 
+  // 9g-rmw-cli. --tools +mcp__Y registering right BEFORE a later hook's `opts.selectedTools = opts.selectedTools.filter(n => n !== 'read')`
+  const hCliRmw = runHarness({
+    argv: ["--tools", "+mcp__Y"],
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__Y"],
+    prunedDeferred: [],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+  });
+  hCliRmw.handlers.get("session_start")!({}, hCliRmw.ctx);
+  hCliRmw.setIdle(false);
+  const optsCliRmw = { selectedTools: [...hCliRmw.getActive()] };
+  hCliRmw.handlers.get("before_agent_start")!({ systemPromptOptions: optsCliRmw }, hCliRmw.ctx);
+  // Y registers BEFORE the later hook reads and filters opts.selectedTools
+  hCliRmw.tools.push({ name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  optsCliRmw.selectedTools = optsCliRmw.selectedTools.filter(name => name !== "read");
+  assert.deepEqual(optsCliRmw.selectedTools, ["tool_search", "mcp__Y"],
+    "CLI +mcp__Y arrival flushed during getter read must survive a read-modify-write filter removing only read");
+
+  // 9h-image-await-fallback. Pi's own line-1607 fallback assignment (`opts.selectedTools = getActiveTools()`) stays live across image-await
+  const hImgAwait = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__X", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__Y"],
+    prunedDeferred: ["mcp__X"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+  });
+  hImgAwait.handlers.get("session_start")!({}, hImgAwait.ctx);
+  // Late mcp__X registers before before_agent_start and is pruned by Metis while mcp__Y is still offline
+  hImgAwait.tools.push({ name: "mcp__X", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hImgAwait.setActive(["read", "tool_search", "mcp__X"]);
+  hImgAwait.setIdle(false);
+  const startImg = [...hImgAwait.getActive()];
+  const optsImg = { selectedTools: [...startImg] };
+  hImgAwait.handlers.get("before_agent_start")!({ systemPromptOptions: optsImg }, hImgAwait.ctx);
+  // Pi line 1604-1607: checks for edits (false), assigns live fallback getActiveTools()
+  const afterStartImg = optsImg.selectedTools;
+  const editedImg = afterStartImg.length !== startImg.length || afterStartImg.some((n, i) => n !== startImg[i]);
+  assert.equal(editedImg, false);
+  optsImg.selectedTools = hImgAwait.getActive();
+  // During Pi line 1615 await _normalizePromptImages(), BOTH retained mcp__Y and direct mcp__Z register
+  hImgAwait.tools.push(
+    { name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
+    { name: "mcp__Z", exposure: "direct", sourceInfo: { path: "/mcp" }, parameters: {} },
+  );
+  hImgAwait.setActive([...hImgAwait.getActive(), "mcp__Z"]);
+  // Pi line 1637 -> 1431 reads optsImg.selectedTools for final loadout
+  assert.deepEqual(optsImg.selectedTools, ["read", "tool_search", "mcp__Z", "mcp__Y"],
+    "Pi's own live fallback assignment must stay live so retained Y and direct Z arriving during image normalization are declared");
+
   // 10. Unfulfilled CLI override (--tools +mcp__Y while offline for Turn 1) must NOT be persisted as retention on next restart without +mcp__Y
   const hNoPersistCli = runHarness({
     argv: ["--tools", "+mcp__Y"],
