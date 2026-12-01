@@ -134,12 +134,16 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
     let pendingKeepTools: { sessionId: string | undefined; tools: string[] } | undefined;
     let cachedRetention: CachedRetention | undefined;
     const pendingRetained = new Set<string>();
+    const pendingPruned = new Set<string>();
+    const pendingKeepAllowed = new Set<string>();
 
     const resetTracking = () => {
       pending = undefined;
       pendingKeepTools = undefined;
       cachedRetention = undefined;
       pendingRetained.clear();
+      pendingPruned.clear();
+      pendingKeepAllowed.clear();
     };
 
     const offRetention = pi.events?.on(METIS_EVENTS.compactionToolRetention, request => {
@@ -149,6 +153,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
 
     pi.registerTool(createToolSearchDefinition(pi, tool => {
       // A nested describe observes a definition; it does not acknowledge that a change notice reached the model.
+      pendingPruned.delete(tool.name);
       if (!baseline || baseline.parameters.has(tool.name)) return;
       const parameters = JSON.stringify(tool.parameters);
       baseline.parameters.set(tool.name, parameters);
@@ -163,6 +168,8 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
 
     const reconcilePostCompactionTools = (ctx: ExtensionContext | undefined, tools: readonly ToolInfo[]) => {
       pendingRetained.clear();
+      pendingPruned.clear();
+      pendingKeepAllowed.clear();
       if (!ctx?.sessionManager) return;
       const branch = ctx.sessionManager.getBranchMetadata();
       const compactIdx = branch.findLastIndex(entry => entry.type === "compaction");
@@ -226,6 +233,12 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         next.push(name);
       }
       if (!cli.noTools) {
+        for (const name of found.record.prunedDeferred) {
+          if (allByName.has(name)) continue;
+          const explicitlyAllowed = Boolean(cli.matchesAllowlist?.(name)) || adds.has(name);
+          if (explicitlyAllowed) pendingKeepAllowed.add(name);
+          else pendingPruned.add(name);
+        }
         for (const name of found.record.retainedDeferred) {
           if (isExcluded(name) || !isAllowedByAllowlist(name)) continue;
           if (!allByName.has(name)) {
@@ -263,39 +276,61 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
     };
 
     const flushPendingRetained = (ctx?: ExtensionContext) => {
-      if (pendingRetained.size === 0) return;
+      if (pendingRetained.size === 0 && pendingPruned.size === 0 && pendingKeepAllowed.size === 0) return;
       const tools = pi.getAllTools();
       const allByName = new Map(tools.map(tool => [tool.name, tool]));
+      const deferredByName = deferredToolNames(tools);
       const current = pi.getActiveTools();
       const currentSet = new Set(current);
       const ready: string[] = [];
+      const toPrune = new Set<string>();
       for (const name of [...pendingRetained]) {
         const info = allByName.get(name);
         if (!info || info.exposure === "hidden") continue;
         pendingRetained.delete(name);
         if (!currentSet.has(name)) ready.push(name);
       }
-      if (ready.length === 0) return;
-      pi.setActiveTools([...current, ...ready]);
-      baseline = snapshot(tools, pi.getActiveTools());
+      for (const name of [...pendingPruned]) {
+        const info = allByName.get(name);
+        if (!info) continue;
+        pendingPruned.delete(name);
+        if (deferredByName.has(name) && currentSet.has(name)) toPrune.add(name);
+      }
+      let keepChanged = false;
+      for (const name of [...pendingKeepAllowed]) {
+        if (!allByName.has(name)) continue;
+        pendingKeepAllowed.delete(name);
+        if (currentSet.has(name)) keepChanged = true;
+      }
+      if (ready.length === 0 && toPrune.size === 0 && !keepChanged) return;
+      if (ready.length > 0 || toPrune.size > 0) {
+        const nextActive = [
+          ...current.filter(name => !toPrune.has(name)),
+          ...ready,
+        ];
+        pi.setActiveTools(nextActive);
+        baseline = snapshot(tools, pi.getActiveTools());
+      }
       if (cachedRetention?.record && ctx?.sessionManager) {
         const branch = ctx.sessionManager.getBranchMetadata();
         const compactIdx = branch.findLastIndex(entry => entry.id === cachedRetention!.compactionId);
         const hasLaterMessage = compactIdx >= 0 && branch.slice(compactIdx + 1).some(entry => entry.type === "message");
         if (!hasLaterMessage) {
           const prevRecord = cachedRetention.record;
+          const activeAfter = new Set(pi.getActiveTools());
+          const keepLeadingTools = prevRecord.prunedDeferred.filter(name => activeAfter.has(name));
           const notice = syncRetentionNotice(
             {
               retainedDeferred: prevRecord.retainedDeferred,
               prunedDeferred: prevRecord.prunedDeferred,
               notice: cachedRetention.baseNotice ?? prevRecord.notice,
             },
-            new Set(pi.getActiveTools()),
-            deferredToolNames(tools),
+            activeAfter,
+            deferredByName,
           );
           cachedRetention.record = persistRetentionUpdate(
             prevRecord,
-            buildRetentionRecord(prevRecord, prevRecord.keepLeadingTools ?? [], prevRecord.pendingRetained ?? [], notice),
+            buildRetentionRecord(prevRecord, keepLeadingTools, prevRecord.pendingRetained ?? [], notice),
           );
         }
       }
@@ -333,6 +368,8 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
     pi.on("session_compact", (event, ctx) => {
       cachedRetention = undefined;
       pendingRetained.clear();
+      pendingPruned.clear();
+      pendingKeepAllowed.clear();
       const tools = pi.getAllTools();
       if (!owned(tools.find(tool => tool.name === TOOL_SEARCH_NAME)) || !ctx?.sessionManager) return;
       const config = readToolRetentionConfig(getAgentDir());

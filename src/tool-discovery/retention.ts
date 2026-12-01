@@ -86,14 +86,33 @@ export function createToolNameMatcher(entries: readonly string[]): (name: string
 /** Parse Pi CLI --tools/-t, --exclude-tools/-xt, and --no-tools/-nt overrides from argv. */
 export function parseResumeToolFlags(argv: readonly string[]): ResumeToolOverrides {
   let noTools = false;
+  let toolsEntries: string[] | undefined;
+  let excludeEntries: string[] | undefined;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--") break;
+    if (arg === "--no-tools" || arg === "-nt") { noTools = true; continue; }
+    if ((arg === "--tools" || arg === "-t") && i + 1 < argv.length) {
+      toolsEntries = splitCsvTools(argv[++i]!);
+      continue;
+    }
+    if (arg.startsWith("--tools=")) { toolsEntries = splitCsvTools(arg.slice(8)); continue; }
+    if ((arg === "--exclude-tools" || arg === "-xt") && i + 1 < argv.length) {
+      excludeEntries = splitCsvTools(argv[++i]!);
+      continue;
+    }
+    if (arg.startsWith("--exclude-tools=")) {
+      excludeEntries = splitCsvTools(arg.slice(16));
+    }
+  }
+
   let allowlistEntries: string[] | undefined;
-  const excludeEntries: string[] = [];
   const adds = new Set<string>();
   const removes = new Set<string>();
-  const applyToolsList = (entries: readonly string[]) => {
-    if (entries.length === 0) return;
-    if (entries.some(entry => entry.startsWith("+") || entry.startsWith("-"))) {
-      for (const entry of entries) {
+  if (toolsEntries && toolsEntries.length > 0) {
+    if (toolsEntries.some(entry => entry.startsWith("+") || entry.startsWith("-"))) {
+      for (const entry of toolsEntries) {
         if (entry.startsWith("+") && entry.length > 1) {
           const name = entry.slice(1);
           adds.add(name);
@@ -104,42 +123,23 @@ export function parseResumeToolFlags(argv: readonly string[]): ResumeToolOverrid
           adds.delete(name);
         }
       }
-      return;
+    } else {
+      allowlistEntries = [...toolsEntries];
     }
-    allowlistEntries = [...entries];
-  };
-  const applyExcludes = (entries: readonly string[]) => {
-    for (const name of entries) {
-      excludeEntries.push(name);
+  }
+  if (excludeEntries && excludeEntries.length > 0) {
+    for (const name of excludeEntries) {
       if (!name.includes("*")) {
         removes.add(name);
         adds.delete(name);
       }
-    }
-  };
-
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i]!;
-    if (arg === "--") break;
-    if (arg === "--no-tools" || arg === "-nt") { noTools = true; continue; }
-    if ((arg === "--tools" || arg === "-t") && i + 1 < argv.length) {
-      applyToolsList(splitCsvTools(argv[++i]!));
-      continue;
-    }
-    if (arg.startsWith("--tools=")) { applyToolsList(splitCsvTools(arg.slice(8))); continue; }
-    if ((arg === "--exclude-tools" || arg === "-xt") && i + 1 < argv.length) {
-      applyExcludes(splitCsvTools(argv[++i]!));
-      continue;
-    }
-    if (arg.startsWith("--exclude-tools=")) {
-      applyExcludes(splitCsvTools(arg.slice(16)));
     }
   }
   const allowlist = allowlistEntries ? new Set(allowlistEntries) : undefined;
   const matchesAllowlist = allowlistEntries ? createToolNameMatcher(allowlistEntries) : undefined;
   const allowlistFiltersMcp = allowlistEntries !== undefined
     && (allowlistEntries.length === 0 || allowlistEntries.some(entry => entry.startsWith("mcp__")));
-  const matchesExclude = excludeEntries.length > 0 ? createToolNameMatcher(excludeEntries) : undefined;
+  const matchesExclude = excludeEntries && excludeEntries.length > 0 ? createToolNameMatcher(excludeEntries) : undefined;
   return {
     noTools,
     ...(allowlist ? { allowlist } : {}),

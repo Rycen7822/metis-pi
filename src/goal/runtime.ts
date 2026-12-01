@@ -301,8 +301,8 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     let gateAbort: AbortController | undefined;
     let gateVersion = 0;
     const pendingNestedMeta = new Map<string, {
+      recordedIds: Set<string>;
       failedIds: Set<string>;
-      failedOverflow: boolean;
       digests: Record<string, string>;
       digestCount: number;
     }>();
@@ -907,8 +907,22 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       state.startTurn();
     });
 
+    const ensureNestedMeta = (rootId: string) => {
+      let meta = pendingNestedMeta.get(rootId);
+      if (!meta) {
+        meta = { recordedIds: new Set(), failedIds: new Set(), digests: {}, digestCount: 0 };
+        pendingNestedMeta.set(rootId, meta);
+      }
+      return meta;
+    };
+
     pi.on("tool_call", (event, ctx) => {
       if (!inAgentTurn || state.current?.status !== "active") return;
+      const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
+      if (callId.includes("/")) {
+        const meta = ensureNestedMeta(callId.slice(0, callId.indexOf("/")));
+        if (meta.recordedIds.size < MAX_NESTED_CALL_METADATA) meta.recordedIds.add(callId);
+      }
       const known = typeof pi.getAllTools === "function" ? new Set(pi.getAllTools().map(t => t.name)) : undefined;
       const decision = loopGuard.observe(event.toolName, event.input, known);
       if (decision.action === "steer") {
@@ -937,29 +951,25 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           .map(part => part.text)
           .join("\n")
         : "";
-      loopGuard.observeResult(event.toolName, event.isError === true, text, event.details);
+      loopGuard.observeResult(event.toolName, event.isError === true, text, event.details, event.content);
       const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
       if (callId.includes("/")) {
-        const rootId = callId.slice(0, callId.indexOf("/"));
-        let meta = pendingNestedMeta.get(rootId);
-        if (!meta) {
-          meta = { failedIds: new Set(), failedOverflow: false, digests: {}, digestCount: 0 };
-          pendingNestedMeta.set(rootId, meta);
-        }
+        const meta = ensureNestedMeta(callId.slice(0, callId.indexOf("/")));
+        const trackCall = meta.recordedIds.size > 0
+          ? meta.recordedIds.has(callId)
+          : meta.digestCount < MAX_NESTED_CALL_METADATA;
+        if (!trackCall) return;
         const failed = isToolResultFailed(event.toolName, event.isError === true, event.details, text);
-        if (failed) {
-          if (meta.failedIds.size < MAX_NESTED_CALL_METADATA) meta.failedIds.add(callId);
-          else meta.failedOverflow = true;
-        }
-        if (meta.digestCount < MAX_NESTED_CALL_METADATA && !(callId in meta.digests)) {
-          meta.digests[callId] = toolResultDigest(event.toolName, failed, text, event.details);
+        if (failed) meta.failedIds.add(callId);
+        if (!(callId in meta.digests)) {
+          meta.digests[callId] = toolResultDigest(event.toolName, failed, text, event.details, event.content);
           meta.digestCount += 1;
         }
         return;
       }
       if (event.toolName === "codemode" && callId) {
         const meta = pendingNestedMeta.get(callId);
-        if (meta && (meta.failedIds.size > 0 || meta.failedOverflow || meta.digestCount > 0)) {
+        if (meta && (meta.failedIds.size > 0 || meta.digestCount > 0)) {
           pendingNestedMeta.delete(callId);
           const base = event.details && typeof event.details === "object" && !Array.isArray(event.details)
             ? event.details as Record<string, unknown>
@@ -968,7 +978,6 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
             details: {
               ...base,
               ...(meta.failedIds.size > 0 ? { goalFailedNestedIds: [...meta.failedIds] } : {}),
-              ...(meta.failedOverflow ? { goalFailedNestedOverflow: true } : {}),
               ...(meta.digestCount > 0 ? { goalNestedResultDigests: meta.digests } : {}),
             },
           };

@@ -225,4 +225,46 @@ test("evaluateCrossTurnGuards distinguishes progressing write_stdin polls from s
   });
   assert.equal(decStalled.disposition, "breakout", "identical write_stdin polls differing only in volatile headers still trigger stall");
   assert.deepEqual(decStalled.triggers, ["identical_activity_digest"]);
+
+  // Direct read of changing image bytes at the same path must not stall, while identical PNG bytes still stall.
+  const buildImageReadEntries = (images: readonly string[]): SessionEntry[] =>
+    images.flatMap((b64, idx) => [
+      {
+        type: "message", id: `ia${idx}`, parentId: null, timestamp: new Date((idx + 1) * 1000).toISOString(),
+        message: {
+          role: "assistant", api: "openai-responses", provider: "openai", model: "gpt-test",
+          stopReason: "toolUse", usage, timestamp: (idx + 1) * 1000,
+          content: [{ type: "toolCall", id: `itc${idx}`, name: "read", arguments: { path: "screen.png" } }],
+        },
+      },
+      {
+        type: "message", id: `ir${idx}`, parentId: `ia${idx}`, timestamp: new Date((idx + 1) * 1000 + 50).toISOString(),
+        message: {
+          role: "toolResult", toolCallId: `itc${idx}`, toolName: "read", isError: false,
+          content: [
+            { type: "text", text: "Read image file [image/png]" },
+            { type: "image", mimeType: "image/png", data: b64 },
+          ],
+          timestamp: (idx + 1) * 1000 + 50,
+        },
+      },
+      {
+        type: "custom_message", id: `ic${idx}`, parentId: `ir${idx}`, timestamp: new Date((idx + 1) * 1000 + 100).toISOString(),
+        customType: "goal-continuation", content: "Continue.", display: true,
+      },
+    ]) as unknown as SessionEntry[];
+
+  const changingImgs = extractEvidenceWindow(buildImageReadEntries(["iVBORw0KGgoAAA1", "iVBORw0KGgoAAA2", "iVBORw0KGgoAAA3"]));
+  const decImgChange = evaluateCrossTurnGuards({
+    rounds: 3, maxRounds: 50, previousNoProgressTurns: 0, previousStallStreak: 0, breakoutUsed: false,
+    recentTurns: changingImgs.recentTurns, recentJudgeContinueReasons: [],
+  });
+  assert.equal(decImgChange.disposition, "normal", "changing image bytes at same path must produce distinct activity digests");
+
+  const sameImgs = extractEvidenceWindow(buildImageReadEntries(["iVBORw0KGgoAAA1", "iVBORw0KGgoAAA1"]));
+  const decImgSame = evaluateCrossTurnGuards({
+    rounds: 2, maxRounds: 50, previousNoProgressTurns: 0, previousStallStreak: 0, breakoutUsed: false,
+    recentTurns: sameImgs.recentTurns, recentJudgeContinueReasons: [],
+  });
+  assert.equal(decImgSame.disposition, "breakout", "identical image bytes across turns still trigger identical_activity_digest");
 });

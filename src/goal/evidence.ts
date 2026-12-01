@@ -191,14 +191,40 @@ export function normalizeToolResultSignature(
   return `${isError ? "1" : "0"}|${state}|${interrupted}|${stableText.slice(0, 4096)}`;
 }
 
+function hashNonTextContent(content: unknown): string {
+  if (!Array.isArray(content)) return "";
+  let hash: ReturnType<typeof createHash> | undefined;
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    const rec = part as Record<string, unknown>;
+    if (rec["type"] === "text") continue;
+    hash ??= createHash("sha256");
+    hash.update(String(rec["type"] ?? ""));
+    hash.update("|");
+    hash.update(String(rec["mimeType"] ?? rec["mediaType"] ?? ""));
+    hash.update("|");
+    if (typeof rec["data"] === "string") {
+      hash.update(rec["data"]);
+    } else {
+      hash.update(stableNormalizeArgs(rec));
+    }
+    hash.update("\n");
+  }
+  return hash ? hash.digest("hex").slice(0, 16) : "";
+}
+
 export function toolResultDigest(
   toolName: string,
   isError: boolean,
   resultText: string,
   details?: unknown,
+  content?: unknown,
 ): string {
+  const sig = normalizeToolResultSignature(toolName, isError, resultText, details);
+  const mediaDigest = hashNonTextContent(content);
+  const input = mediaDigest ? `${sig}|media:${mediaDigest}` : sig;
   return createHash("sha256")
-    .update(normalizeToolResultSignature(toolName, isError, resultText, details))
+    .update(input)
     .digest("hex")
     .slice(0, 16);
 }
@@ -337,7 +363,7 @@ export function extractEvidenceWindow(
       const toolName = message.toolName || "tool";
       const details = (message as { details?: unknown }).details;
       const isError = isToolResultFailed(toolName, message.isError === true, details, rawText);
-      const resultDigest = toolResultDigest(toolName, isError, rawText, details);
+      const resultDigest = toolResultDigest(toolName, isError, rawText, details, message.content);
       const callId = typeof message.toolCallId === "string" ? message.toolCallId : undefined;
       const idx = callId ? toolIndexById.get(callId) : undefined;
       if (idx !== undefined && currentTools[idx]) {
@@ -350,7 +376,6 @@ export function extractEvidenceWindow(
           ? (detailRec["goalFailedNestedIds"] as unknown[]).filter((v): v is string => typeof v === "string")
           : [],
       );
-      const failedNestedOverflow = detailRec["goalFailedNestedOverflow"] === true;
       const nestedDigests = asRecord(detailRec["goalNestedResultDigests"]);
       const nested = (message as {
         nestedCalls?: {
@@ -375,7 +400,6 @@ export function extractEvidenceWindow(
               ? nestedDigests[nestedId] as string
               : undefined;
             const nestedFailed = (nestedId !== "" && failedNestedIds.has(nestedId))
-              || (failedNestedOverflow && EXEC_TOOLS.has(name) && recordedDigest === undefined)
               || isToolResultFailed(
                 name,
                 call.status === "error" || Boolean(call.error),

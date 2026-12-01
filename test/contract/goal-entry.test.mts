@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import goalExtension from "../../extensions/goal.ts";
 import { createGoalExtension, type GoalRuntimeOptions } from "../../src/goal/runtime.ts";
+import { extractEvidenceWindow } from "../../src/goal/evidence.ts";
 import { MAX_JUDGE_VIEWER_LINES, formatJudgeViewerLines } from "../../src/goal/view.ts";
 import { comparePrefixes, observePrefix } from "../../src/cache-prefix.ts";
 import { modelNamed } from "../helpers/native-provider.mjs";
@@ -1444,39 +1445,78 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
   assert.equal((await h7.tool("get")).details.goal.status, "complete",
     "adding passing --every-turn prerequisite during slow on_done must restart from every_turn without consuming a false failure");
 
-  // 8. Nested exec_command failures (>64 up to 256 + overflow signal) persist onto parent codemode tool_result details
+  // 8. Nested metadata tracks Pi's start-order 256-call window and hashes non-text image payloads without journaling raw bytes
   const h8 = makeHost(t, { runtime: { configOverride: { judge: judgeOff } } });
   await h8.command("track nested exec failure");
   await h8.fire("agent_start", {}, h8.ctx);
-  for (let i = 1; i <= 70; i++) {
+  // Start cm-race/1 (slow success) first, then cm-race/2..258 (fast failures), finish 2..258 before 1.
+  for (let i = 1; i <= 258; i++) {
+    await h8.fire("tool_call", { toolName: "exec_command", toolCallId: `cm-race/${i}`, input: { cmd: `c${i}` } }, h8.ctx);
+  }
+  for (let i = 2; i <= 258; i++) {
     await h8.fire("tool_result", {
-      toolName: "exec_command", toolCallId: `cm-9/${i}`, isError: false,
+      toolName: "exec_command", toolCallId: `cm-race/${i}`, isError: false,
       content: [{ type: "text", text: `Process exited with code 127\nOutput:\nmissing ${i}` }],
       details: { exit_code: 127, output: `missing ${i}` },
     }, h8.ctx);
   }
+  await h8.fire("tool_result", {
+    toolName: "exec_command", toolCallId: "cm-race/1", isError: false,
+    content: [{ type: "text", text: "Process exited with code 0\nOutput:\nok" }],
+    details: { exit_code: 0, output: "ok" },
+  }, h8.ctx);
   const cmRes = await h8.fire("tool_result", {
-    toolName: "codemode", toolCallId: "cm-9", isError: false,
+    toolName: "codemode", toolCallId: "cm-race", isError: false,
     content: [{ type: "text", text: "ok" }], details: { ok: true },
   }, h8.ctx);
-  assert.equal(cmRes?.details?.goalFailedNestedIds?.length, 70,
-    "parent codemode tool_result must preserve all 70 failed nested IDs up to Pi's 256-call recorder limit");
-  assert.equal(Object.keys(cmRes?.details?.goalNestedResultDigests ?? {}).length, 70,
-    "parent codemode tool_result must carry bounded per-child normalized result digests");
-  assert.equal(cmRes?.details?.goalFailedNestedOverflow, undefined);
+  assert.equal(cmRes?.details?.goalFailedNestedIds?.length, 255, "start-order 256 window keeps failures 2..256 and drops 257..258");
+  assert.ok(!cmRes?.details?.goalFailedNestedIds?.includes("cm-race/1"), "slow succeeding cm-race/1 must not be marked failed");
+  assert.equal(Object.keys(cmRes?.details?.goalNestedResultDigests ?? {}).length, 256);
+  assert.ok(typeof cmRes?.details?.goalNestedResultDigests?.["cm-race/1"] === "string");
+  const usage = {
+    input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+  const raceWin = extractEvidenceWindow([
+    {
+      type: "message", id: "ra1", parentId: null, timestamp: new Date(1000).toISOString(),
+      message: {
+        role: "assistant", api: "openai-responses", provider: "openai", model: "gpt-test",
+        stopReason: "toolUse", usage, timestamp: 1000,
+        content: [{ type: "toolCall", id: "cm-race", name: "codemode", arguments: { code: "run()" } }],
+      },
+    },
+    {
+      type: "message", id: "rr1", parentId: "ra1", timestamp: new Date(1050).toISOString(),
+      message: {
+        role: "toolResult", toolCallId: "cm-race", toolName: "codemode", isError: false,
+        content: [{ type: "text", text: "ok" }], details: cmRes?.details, timestamp: 1050,
+        nestedCalls: {
+          calls: Array.from({ length: 256 }, (_, k) => ({
+            id: `cm-race/${k + 1}`, name: "exec_command", arguments: { cmd: `c${k + 1}` }, status: "ok",
+          })),
+        },
+      },
+    },
+  ] as any);
+  assert.equal(raceWin.latestTurn?.isOnlyFailedExec, false, "slow succeeding first call prevents false isOnlyFailedExec");
+  assert.equal(raceWin.latestTurn?.hasRealProgress, true);
 
-  // Overflow past 256 records explicit goalFailedNestedOverflow so missing IDs are never treated as success.
-  for (let i = 1; i <= 260; i++) {
+  // Nested image reads at same path produce distinct digests without journaling raw image data.
+  const imgDigests: string[] = [];
+  for (const [idx, b64] of ["IMG_BYTES_ONE", "IMG_BYTES_TWO"].entries()) {
+    const root = `cm-img-${idx}`;
+    await h8.fire("tool_call", { toolName: "read", toolCallId: `${root}/1`, input: { path: "shot.png" } }, h8.ctx);
     await h8.fire("tool_result", {
-      toolName: "exec_command", toolCallId: `cm-ov/${i}`, isError: false,
-      content: [{ type: "text", text: "Process exited with code 1\nOutput:\nfail" }],
-      details: { exit_code: 1, output: "fail" },
+      toolName: "read", toolCallId: `${root}/1`, isError: false,
+      content: [{ type: "text", text: "Read image file [image/png]" }, { type: "image", mimeType: "image/png", data: b64 }],
     }, h8.ctx);
+    const res = await h8.fire("tool_result", {
+      toolName: "codemode", toolCallId: root, isError: false, content: [{ type: "text", text: "done" }], details: {},
+    }, h8.ctx);
+    const digest = res?.details?.goalNestedResultDigests?.[`${root}/1`];
+    assert.ok(typeof digest === "string" && !JSON.stringify(res?.details).includes(b64));
+    imgDigests.push(digest);
   }
-  const ovRes = await h8.fire("tool_result", {
-    toolName: "codemode", toolCallId: "cm-ov", isError: false,
-    content: [{ type: "text", text: "ok" }], details: { ok: true },
-  }, h8.ctx);
-  assert.equal(ovRes?.details?.goalFailedNestedIds?.length, 256);
-  assert.equal(ovRes?.details?.goalFailedNestedOverflow, true);
+  assert.notEqual(imgDigests[0], imgDigests[1], "nested reads returning different PNG bytes must have distinct digests");
 });

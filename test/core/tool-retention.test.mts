@@ -587,9 +587,88 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   assert.deepEqual(afterReAdd.slice(0, prefixBeforeReAdd.length), prefixBeforeReAdd,
     "re-adding a boundary-kept tool after a real disable must never rewrite index 0 or drop the earlier toolsRemoved delta");
 
-  // Direct unit check on parseResumeToolFlags
-  const flags = parseResumeToolFlags(["--tools=+a,-b", "--exclude-tools", "c,mcp__noisy__*"]);
+  // 7. Last --tools / --exclude-tools occurrence replaces earlier launcher defaults (Pi CLI parity)
+  const hReplace = runHarness({
+    argv: ["--tools", "read,tool_search", "--tools", "-idle_a"],
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "idle_a", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+      { name: "hot_b", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["hot_b"],
+    prunedDeferred: ["idle_a"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): hot_b.",
+  });
+  hReplace.handlers.get("session_start")!({}, hReplace.ctx);
+  assert.deepEqual(hReplace.getActive(), ["read", "tool_search", "hot_b"],
+    "later --tools -idle_a replaces earlier --tools allowlist so retained hot_b is restored");
+
+  // 8. Pruned MCP tool absent at startup stays inactive when Pi reconnects before first prompt (runtime matches wire)
+  const hLatePrune = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__old"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: [],
+    prunedDeferred: ["mcp__old"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): none. "
+      + "Pruned 1 idle deferred tool(s); use tool_search if needed.",
+  });
+  hLatePrune.handlers.get("session_start")!({}, hLatePrune.ctx);
+  // Simulate slow MCP server reconnecting and Pi activating historical pending mcp__old before Turn 1
+  hLatePrune.tools.push({ name: "mcp__old", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hLatePrune.setActive(["read", "tool_search", "mcp__old"]);
+  hLatePrune.handlers.get("before_agent_start")!({}, hLatePrune.ctx);
+  assert.deepEqual(hLatePrune.getActive(), ["read", "tool_search"],
+    "late-reconnecting pruned MCP tool must be deactivated before Turn 1 to match projected wire");
+  const wireLatePrune = hLatePrune.handlers.get("context_with_system")!({
+    messages: [
+      { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("mcp__old")], timestamp: 1 },
+      { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+    ],
+  }, hLatePrune.ctx);
+  assert.deepEqual(wireLatePrune.messages[0].toolsAdded.map((t: any) => t.name), ["read", "tool_search"]);
+
+  // Explicit --tools +mcp__old overrides late prune so BOTH runtime and wire keep mcp__old
+  const hLateKeep = runHarness({
+    argv: ["--tools", "+mcp__old"],
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__old"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: [],
+    prunedDeferred: ["mcp__old"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): none. "
+      + "Pruned 1 idle deferred tool(s); use tool_search if needed.",
+  });
+  hLateKeep.handlers.get("session_start")!({}, hLateKeep.ctx);
+  hLateKeep.tools.push({ name: "mcp__old", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hLateKeep.setActive(["read", "tool_search", "mcp__old"]);
+  hLateKeep.handlers.get("before_agent_start")!({}, hLateKeep.ctx);
+  assert.deepEqual(hLateKeep.getActive(), ["read", "tool_search", "mcp__old"]);
+  const wireLateKeep = hLateKeep.handlers.get("context_with_system")!({
+    messages: [
+      { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("mcp__old")], timestamp: 1 },
+      { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+    ],
+  }, hLateKeep.ctx);
+  assert.deepEqual(wireLateKeep.messages[0].toolsAdded.map((t: any) => t.name), ["read", "tool_search", "mcp__old"]);
+
+  // Direct unit check on parseResumeToolFlags (replacement semantics for repeated --tools / --exclude-tools)
+  const flags = parseResumeToolFlags([
+    "--tools", "read,tool_search", "--tools=+a,-b", "--exclude-tools", "x,y", "--exclude-tools", "c,mcp__noisy__*",
+  ]);
+  assert.equal(flags.allowlist, undefined);
   assert.ok(flags.adds.has("a") && flags.removes.has("b") && flags.removes.has("c"));
+  assert.equal(flags.removes.has("x"), false);
+  assert.equal(flags.matchesExclude?.("x"), false);
   assert.equal(flags.matchesExclude?.("mcp__noisy__foo"), true);
   assert.equal(flags.matchesExclude?.("mcp__good__foo"), false);
 });

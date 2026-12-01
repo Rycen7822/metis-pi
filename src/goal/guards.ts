@@ -67,9 +67,9 @@ export class ToolCallLoopGuard {
     return { action: "ok" };
   }
 
-  observeResult(toolName: string, isError: boolean, resultText: string, details?: unknown): void {
+  observeResult(toolName: string, isError: boolean, resultText: string, details?: unknown, content?: unknown): void {
     if (!this.#lastKey) return;
-    const digest = toolResultDigest(toolName, isError, resultText, details);
+    const digest = toolResultDigest(toolName, isError, resultText, details, content);
     if (this.#lastResultDigest !== undefined && digest !== this.#lastResultDigest) {
       this.#consecutiveCount = 1;
     }
