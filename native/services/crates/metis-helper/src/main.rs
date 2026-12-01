@@ -1,5 +1,6 @@
 mod bash_parse;
 mod bpe;
+mod condense_blob;
 mod git_exec;
 
 use std::env;
@@ -261,11 +262,21 @@ fn run_ndjson_server() -> Result<()> {
                 });
             }
             other => {
-                let resp = RpcResponse::err_code(req.id, format!("unknown op: {other}"), "UNSUPPORTED_OP");
+                let resp = match condense_blob::dispatch_op(other, req.payload) {
+                    Some(Ok(result)) => RpcResponse::ok(req.id, result),
+                    Some(Err(err)) => match err.code {
+                        Some(code) => RpcResponse::err_code(req.id, err.message, code),
+                        None => RpcResponse::err(req.id, err.message),
+                    },
+                    None => RpcResponse::err_code(req.id, format!("unknown op: {other}"), "UNSUPPORTED_OP"),
+                };
                 if !write_response(&writer, &resp) {
                     break;
                 }
             }
+        }
+        if line.capacity() > 64 * 1024 {
+            line = String::new();
         }
     }
 
