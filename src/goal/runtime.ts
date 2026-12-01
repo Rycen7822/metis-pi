@@ -313,7 +313,6 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     let judgeAbortReason: "escape" | "input" | undefined;
     let gateAbort: AbortController | undefined;
     let gateVersion = 0;
-    const MAX_PENDING_NESTED_IN_MEMORY = 4096;
     const pendingNestedMeta = new Map<string, Map<string, { failed: boolean; digest: string }>>();
     const sessionResultDigests = new Map<string, string>();
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -999,14 +998,6 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         const rootId = callId.slice(0, callId.indexOf("/"));
         let entries = pendingNestedMeta.get(rootId);
         if (!entries) { entries = new Map(); pendingNestedMeta.set(rootId, entries); }
-        if (!entries.has(callId) && entries.size >= MAX_PENDING_NESTED_IN_MEMORY) {
-          // Never drop a depth-1 slot (at most 256 exist); evict a deeper entry if a pathological nested-of-nested burst fills the buffer.
-          const isDepthOne = callId.indexOf("/", rootId.length + 1) < 0;
-          if (!isDepthOne) return;
-          const victim = [...entries.keys()].find(key => key.indexOf("/", rootId.length + 1) >= 0);
-          if (!victim) return;
-          entries.delete(victim);
-        }
         const failed = isToolResultFailed(event.toolName, event.isError === true, event.details, text);
         const digest = toolResultDigest(event.toolName, failed, text, event.details, event.content);
         entries.set(callId, { failed, digest });

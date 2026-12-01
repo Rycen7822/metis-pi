@@ -278,8 +278,10 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       cachedRetention = { sessionId, compactionId, record: reconciled, baseNotice };
     };
 
-    const flushPendingRetained = (ctx?: ExtensionContext): void => {
-      if (pendingRetained.size === 0 && pendingPruned.size === 0 && pendingKeepAllowed.size === 0) return;
+    const flushPendingRetained = (ctx?: ExtensionContext): { readonly added: readonly string[]; readonly pruned: ReadonlySet<string> } => {
+      if (pendingRetained.size === 0 && pendingPruned.size === 0 && pendingKeepAllowed.size === 0) {
+        return { added: [], pruned: new Set() };
+      }
       const tools = pi.getAllTools();
       const allByName = new Map(tools.map(tool => [tool.name, tool]));
       const deferredByName = deferredToolNames(tools);
@@ -307,7 +309,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         if (shouldActivate && info.exposure !== "hidden" && !currentSet.has(name)) ready.push(name);
         if (shouldActivate || currentSet.has(name)) keepChanged = true;
       }
-      if (ready.length === 0 && toPrune.size === 0 && !keepChanged) return;
+      if (ready.length === 0 && toPrune.size === 0 && !keepChanged) return { added: [], pruned: toPrune };
       if (ready.length > 0 || toPrune.size > 0) {
         const nextActive = [
           ...current.filter(name => !toPrune.has(name)),
@@ -340,6 +342,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
           );
         }
       }
+      return { added: ready, pruned: toPrune };
     };
 
     pi.on("session_start", (_event, ctx) => {
@@ -378,6 +381,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       const selectedBeforeSet = new Set(selectedBefore);
       const handlerAdded = new Set(selectedBefore.filter(name => !activeBeforeSet.has(name)));
       const handlerRemoved = new Set(activeBefore.filter(name => !selectedBeforeSet.has(name)));
+      let explicitSelection = handlerAdded.size > 0 || handlerRemoved.size > 0;
       const backing = pi.getActiveTools().filter(name => !handlerRemoved.has(name));
       for (const name of handlerAdded) {
         if (!backing.includes(name)) backing.push(name);
@@ -387,18 +391,23 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       const syncBacking = () => {
         const snapSet = new Set(lastSnapshot);
         const curSet = new Set(backing);
+        let mutated = false;
         for (const name of backing) {
-          if (!snapSet.has(name)) { handlerAdded.add(name); handlerRemoved.delete(name); }
+          if (!snapSet.has(name)) { handlerAdded.add(name); handlerRemoved.delete(name); mutated = true; }
         }
         for (const name of lastSnapshot) {
-          if (!curSet.has(name)) { handlerRemoved.add(name); handlerAdded.delete(name); }
+          if (!curSet.has(name)) { handlerRemoved.add(name); handlerAdded.delete(name); mutated = true; }
         }
-        flushPendingRetained(ctx);
-        const live = pi.getActiveTools();
-        const liveSet = new Set(live);
-        const desired = backing.filter(name => (liveSet.has(name) && !handlerRemoved.has(name)) || handlerAdded.has(name));
-        for (const name of live) {
-          if (!handlerRemoved.has(name) && !desired.includes(name)) desired.push(name);
+        if (mutated) explicitSelection = true;
+        const flushed = flushPendingRetained(ctx);
+        let desired: string[];
+        if (!explicitSelection) {
+          desired = pi.getActiveTools();
+        } else {
+          desired = backing.filter(name => !flushed.pruned.has(name) || handlerAdded.has(name));
+          for (const name of flushed.added) {
+            if (!handlerRemoved.has(name) && !desired.includes(name)) desired.push(name);
+          }
         }
         backing.splice(0, backing.length, ...desired);
         lastSnapshot = [...backing];
@@ -416,6 +425,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         set(next: string[]) {
           const liveSet = new Set(pi.getActiveTools());
           const nextSet = new Set(next);
+          explicitSelection = true;
           handlerAdded.clear();
           handlerRemoved.clear();
           for (const name of liveSet) {

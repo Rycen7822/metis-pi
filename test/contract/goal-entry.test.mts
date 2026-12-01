@@ -1580,6 +1580,39 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
     "slot #1 finishing after 4,200 later calls must never be dropped");
   assert.ok(typeof floodMsg.details?.goalNestedResultDigests?.["cm-flood/1"] === "string");
 
+  // Nested-batch flood: /1/1 (SDK slot 2) completes first, followed by 25 wrappers x 200 children (>5,000 calls).
+  // Already-buffered /1/1 must NEVER be evicted by unrecorded outer wrappers!
+  await h8.fire("tool_result", {
+    toolName: "read", toolCallId: "cm-deep/1/1", isError: false,
+    content: [{ type: "text", text: "Read image file [image/png]" }, { type: "image", mimeType: "image/png", data: "DEEP_SLOT2_PNG" }],
+  }, h8.ctx);
+  for (let w = 2; w <= 26; w++) {
+    for (let c = 1; c <= 200; c++) {
+      await h8.fire("tool_result", {
+        toolName: "read", toolCallId: `cm-deep/${w}/${c}`, isError: false, content: [{ type: "text", text: "ok" }],
+      }, h8.ctx);
+    }
+    await h8.fire("tool_result", {
+      toolName: "codemode", toolCallId: `cm-deep/${w}`, isError: false, content: [{ type: "text", text: "ok" }],
+    }, h8.ctx);
+  }
+  const deepToolRes = await h8.fire("tool_result", {
+    toolName: "codemode", toolCallId: "cm-deep", isError: false, content: [{ type: "text", text: "ok" }], details: {},
+  }, h8.ctx);
+  const deepMsg: any = {
+    role: "toolResult", toolCallId: "cm-deep", toolName: "codemode", isError: false,
+    content: [{ type: "text", text: "ok" }], details: deepToolRes?.details ?? {}, timestamp: 4050,
+    nestedCalls: {
+      calls: [
+        { id: "cm-deep/1", name: "codemode", arguments: {}, status: "ok" },
+        { id: "cm-deep/1/1", name: "read", arguments: { path: "s.png" }, status: "ok" },
+      ],
+    },
+  };
+  await h8.fire("message_start", { message: deepMsg }, h8.ctx);
+  assert.ok(typeof deepMsg.details?.goalNestedResultDigests?.["cm-deep/1/1"] === "string",
+    "recorded deep slot /1/1 must never be evicted by >4,096 subsequent nested-batch calls");
+
   // Direct and nested image reads persist bounded digests without journaling raw image data.
   const directImgRes = await h8.fire("tool_result", {
     toolName: "read", toolCallId: "direct-img-1", isError: false,

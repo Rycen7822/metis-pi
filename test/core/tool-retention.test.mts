@@ -795,11 +795,16 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   optsMutate.selectedTools.push("D");
   assert.deepEqual(optsMutate.selectedTools, ["tool_search", "D"],
     "in-place splice/push on systemPromptOptions.selectedTools must be preserved");
-  // Even later hook replaces selectedTools array AND THEN mcp__Y registers before Pi snapshots the request
+  // Even later hook replaces selectedTools array -> explicit replacement is authoritative (does NOT import unrelated live Z!)
   optsMutate.selectedTools = ["tool_search", "D"];
+  hMutate.tools.push({ name: "mcp__Z", exposure: "direct", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hMutate.setActive(["read", "tool_search", "mcp__Z"]);
+  assert.deepEqual(optsMutate.selectedTools, ["tool_search", "D"],
+    "explicit selectedTools replacement must stay authoritative and NOT import unrelated late default-active mcp__Z");
+  // When retained mcp__Y subsequently registers, ONLY the intended retention delta (+mcp__Y) is applied!
   hMutate.tools.push({ name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
   assert.deepEqual(optsMutate.selectedTools, ["tool_search", "D", "mcp__Y"],
-    "replacing selectedTools in a later start hook must preserve [tool_search, D] AND still flush late-registering mcp__Y");
+    "replacing selectedTools in a later start hook must preserve [tool_search, D], exclude unrelated Z, and flush late mcp__Y");
 
   // 10. Unfulfilled CLI override (--tools +mcp__Y while offline for Turn 1) must NOT be persisted as retention on next restart without +mcp__Y
   const hNoPersistCli = runHarness({
