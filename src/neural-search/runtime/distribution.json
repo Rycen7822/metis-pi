@@ -1,14 +1,14 @@
 {
   "format_version": 1,
-  "id": "semantic-cpu-linux-x64-20261130.1",
+  "id": "semantic-cpu-linux-x64-20261201.1",
   "minimum_glibc": "2.39",
   "engine": {
-    "id": "engine-linux-x64-ad99a9de557d97154cc7e292b2e5040343ffe84ca246812cce47f0879755de6a",
-    "url": "https://github.com/Rycen7822/metis-pi/releases/download/semantic-cpu-linux-x64-20261130.1/engine-linux-x64.tar.gz",
-    "bytes": 7713379,
-    "sha256": "ad99a9de557d97154cc7e292b2e5040343ffe84ca246812cce47f0879755de6a",
+    "id": "engine-linux-x64-dc45b41f83a11200895be24859c82a0772040c638e88b77cffb6bc540aeeb570",
+    "url": "https://github.com/Rycen7822/metis-pi/releases/download/semantic-cpu-linux-x64-20261201.1/engine-linux-x64.tar.gz",
+    "bytes": 8204195,
+    "sha256": "dc45b41f83a11200895be24859c82a0772040c638e88b77cffb6bc540aeeb570",
     "files": {
-      "bin/sgrep": 14686104,
+      "bin/sgrep": 16020800,
       "parsers/tree-sitter-language-pack/v1.21.0/libs/libtree_sitter_c.so": 623280,
       "parsers/tree-sitter-language-pack/v1.21.0/libs/libtree_sitter_c_sharp.so": 6197080,
       "parsers/tree-sitter-language-pack/v1.21.0/libs/libtree_sitter_cpp.so": 5934016,

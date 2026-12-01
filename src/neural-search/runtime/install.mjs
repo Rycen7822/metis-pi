@@ -10,6 +10,7 @@ import { readJSON, selectedRuntime, SEMANTIC_RUNTIME_PATH } from "./catalog.mts"
 
 const DOWNLOAD_TIMEOUT_MS = 180_000;
 const INSTALL_WAIT_MS = 600_000;
+const SERVICE_STOP_TIMEOUT_MS = 5_000;
 const checkedAgents = new Set();
 const distribution = JSON.parse(fs.readFileSync(new URL("./distribution.json", import.meta.url), "utf8"));
 
@@ -244,6 +245,43 @@ async function legacyModel(directory, asset, name) {
   if (physicalFiles(source, asset)) return source;
 }
 
+async function drainPreviousService(runtimeDir, signal) {
+  if (signal?.aborted) return;
+  const env = { ...process.env, SGREP_RUNTIME_DIR: runtimeDir, HF_HUB_OFFLINE: "1" };
+  delete env.LD_LIBRARY_PATH;
+  delete env.LD_PRELOAD;
+  await new Promise(resolve => {
+    const child = spawn(path.join(runtimeDir, "bin/sgrep"), ["--service-control", "stop"], { env, stdio: "ignore" });
+    const stop = () => { try { child.kill("SIGKILL"); } catch {} };
+    const timer = setTimeout(stop, SERVICE_STOP_TIMEOUT_MS);
+    signal?.addEventListener("abort", stop, { once: true });
+    child.on("error", () => { clearTimeout(timer); signal?.removeEventListener("abort", stop); resolve(); });
+    child.once("close", () => { clearTimeout(timer); signal?.removeEventListener("abort", stop); resolve(); });
+  });
+}
+
+function reclaimRetired(base, objects, activeRuntime, keptIds, keptDirs) {
+  const activeName = path.basename(activeRuntime);
+  try {
+    for (const entry of fs.readdirSync(base)) {
+      if (entry !== activeName && /^runtime-[A-Za-z0-9]+$/.test(entry)) {
+        fs.rmSync(path.join(base, entry), { recursive: true, force: true });
+      }
+    }
+    sync(base);
+  } catch {}
+  try {
+    for (const entry of fs.readdirSync(objects)) {
+      if (entry.endsWith(".json") && !keptIds.has(entry.slice(0, -5))) {
+        fs.rmSync(path.join(objects, entry), { force: true });
+      } else if (/^asset-[A-Za-z0-9]+$/.test(entry) && !keptDirs.has(entry)) {
+        fs.rmSync(path.join(objects, entry), { recursive: true, force: true });
+      }
+    }
+    sync(objects);
+  } catch {}
+}
+
 async function install(base, signal) {
   const release = await installationLock(base, signal);
   const context = { signal };
@@ -293,9 +331,16 @@ async function install(base, signal) {
       engine: distribution.engine.id, models: Object.fromEntries(models.map(model => [model.name, model.asset.id])) }) + "\n");
     sync(stagedRuntime);
     signal?.throwIfAborted();
-    publish(path.join(base, "current"), path.basename(stagedRuntime) + "\n");
+    const activeRuntime = stagedRuntime;
+    publish(path.join(base, "current"), path.basename(activeRuntime) + "\n");
     stagedRuntime = undefined;
     sync(base);
+    if (previous && previous !== activeRuntime) {
+      await drainPreviousService(activeRuntime, signal);
+    }
+    const keptIds = new Set([distribution.engine.id, ...models.map(model => model.asset.id)]);
+    const keptDirs = new Set([path.basename(engine), ...models.map(model => path.basename(model.directory))]);
+    reclaimRetired(base, objects, activeRuntime, keptIds, keptDirs);
   } finally {
     if (stagedRuntime) fs.rmSync(stagedRuntime, { recursive: true, force: true });
     for (const directory of adopted) fs.rmSync(directory, { recursive: true, force: true });

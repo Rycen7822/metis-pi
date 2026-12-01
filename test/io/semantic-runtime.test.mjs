@@ -124,6 +124,7 @@ test("automatic setup reuses models across engine updates and preserves the old 
     return Object.fromEntries(Object.entries(catalog.models).map(([name, value]) => [name, value.directory]));
   };
   await setup();
+  const firstRuntime = selected();
   const paths = modelPaths();
   assert.deepEqual(Object.values(counts), [1, 1, 1]);
   await setup();
@@ -131,6 +132,11 @@ test("automatic setup reuses models across engine updates and preserves the old 
   const nextEngine = await asset("engine-two", { "bin/sgrep": verifier + "# second engine\n", "lib/native": "new native data" });
   distribution = { ...distribution, id: "runtime-two", engine: nextEngine };
   await setup();
+  const secondRuntime = selected();
+  assert.notEqual(secondRuntime, firstRuntime);
+  assert.equal(fs.existsSync(firstRuntime), false, "old runtime directory should be reclaimed after upgrade");
+  assert.equal(fs.existsSync(path.join(base, "objects", `${engine.id}.json`)), false, "old engine object index should be reclaimed");
+  assert.deepEqual(fs.readdirSync(base).filter(name => name.startsWith("runtime-")), [path.basename(secondRuntime)]);
   assert.deepEqual(modelPaths(), paths);
   assert.equal(counts["/engine-two.tar.gz"], 2);
   for (const name of Object.keys(models)) assert.equal(counts[`/model-${name}.tar.gz`], 1);
