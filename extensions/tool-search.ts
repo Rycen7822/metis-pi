@@ -134,6 +134,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
   const getArgv = options.getArgv ?? (() => process.argv.slice(2));
   return function toolSearch(pi: ExtensionAPI): void {
     let baseline: CatalogSnapshot | undefined;
+    let latestCtx: ExtensionContext | undefined;
     let lastActiveTools: string[] | undefined;
     let pending: CatalogSnapshot | undefined;
     let pendingKeepTools: { sessionId: string | undefined; tools: string[] } | undefined;
@@ -142,6 +143,10 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
     const pendingPruned = new Set<string>();
     const pendingKeepAllowed = new Map<string, boolean>();
     const pendingCliAdds = new Set<string>();
+
+    const isSessionIdle = (): boolean => {
+      try { return Boolean(latestCtx?.isIdle?.()); } catch { return false; }
+    };
 
     const resetTracking = () => {
       lastActiveTools = undefined;
@@ -166,6 +171,8 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       const parameters = JSON.stringify(tool.parameters);
       baseline.parameters.set(tool.name, parameters);
       if (pending && !pending.parameters.has(tool.name)) pending.parameters.set(tool.name, parameters);
+    }, declared => {
+      if (isSessionIdle()) lastActiveTools = [...declared];
     }));
     const owned = (tool: ToolInfo | undefined) => tool?.sourceInfo.path === OWNED_TOOL_SEARCH_ENTRY;
 
@@ -344,8 +351,9 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
           ...ready,
         ];
         pi.setActiveTools(nextActive);
-        lastActiveTools = pi.getActiveTools();
-        baseline = snapshot(tools, lastActiveTools);
+        const activeNow = pi.getActiveTools();
+        if (isSessionIdle()) lastActiveTools = activeNow;
+        baseline = snapshot(tools, activeNow);
       }
       if (cachedRetention?.record && ctx?.sessionManager) {
         const branch = ctx.sessionManager.getBranchMetadata();
@@ -375,6 +383,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
     };
 
     pi.on("session_start", (_event, ctx) => {
+      latestCtx = ctx;
       const tools = pi.getAllTools();
       const tool = tools.find(candidate => candidate.name === TOOL_SEARCH_NAME);
       resetTracking();
@@ -392,6 +401,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
     });
 
     pi.on("session_tree", (_event, ctx) => {
+      latestCtx = ctx;
       resetTracking();
       const tools = pi.getAllTools();
       if (!owned(tools.find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
@@ -400,25 +410,28 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       baseline = snapshot(tools, lastActiveTools);
     });
 
-    pi.on("input", () => {
+    pi.on("input", (_event, ctx) => {
+      latestCtx = ctx;
       if (!owned(pi.getAllTools().find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
       lastActiveTools = pi.getActiveTools();
       return { action: "continue" as const };
     });
 
     pi.on("before_agent_start", (event, ctx) => {
+      latestCtx = ctx;
       if (!owned(pi.getAllTools().find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
       const opts = event?.systemPromptOptions;
       const selectedBefore = Array.isArray(opts?.selectedTools) ? [...opts.selectedTools] : undefined;
       const activeBefore = pi.getActiveTools();
-      const lastActiveBefore = lastActiveTools;
+      const startSelectedBefore = lastActiveTools;
       const flushedNow = flushPendingRetained(ctx);
       if (!opts || !selectedBefore) return;
       const activeBeforeSet = new Set(activeBefore);
       const selectedBeforeSet = new Set(selectedBefore);
       const differsFromLive = selectedBefore.length !== activeBefore.length
         || selectedBefore.some((name, idx) => name !== activeBefore[idx]);
-      const editedEarlier = differsFromLive && !sameToolList(selectedBefore, lastActiveBefore);
+      const editedEarlier = differsFromLive
+        && (!startSelectedBefore || !sameToolList(selectedBefore, startSelectedBefore));
       const handlerAdded = editedEarlier ? new Set(selectedBefore.filter(name => !activeBeforeSet.has(name))) : new Set<string>();
       const handlerRemoved = editedEarlier ? new Set(activeBefore.filter(name => !selectedBeforeSet.has(name))) : new Set<string>();
       const hasFlushedDelta = flushedNow.arrivedRetained.length > 0
@@ -535,9 +548,16 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       };
       pi.appendEntry?.(TOOL_RETENTION_ENTRY, record);
       cachedRetention = { sessionId, compactionId: record.compactionId, record };
+      latestCtx = ctx;
       lastActiveTools = pi.getActiveTools();
       baseline = snapshot(tools, lastActiveTools);
       pending = undefined;
+    });
+
+    pi.on("session_compact_failed", (_event, ctx) => {
+      latestCtx = ctx;
+      if (!owned(pi.getAllTools().find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
+      lastActiveTools = pi.getActiveTools();
     });
 
     pi.on("context", (event, ctx) => {
@@ -581,15 +601,21 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       // A prepared request can fail before the model sees it; keep its delta for a retry.
       if (message.role !== "assistant") return;
       if (pending && message.stopReason !== "error" && message.stopReason !== "aborted") baseline = pending;
-      lastActiveTools = pi.getActiveTools();
       pending = undefined;
     });
-    pi.on("agent_end", () => {
+    pi.on("agent_end", (_event, ctx) => {
+      latestCtx = ctx;
+      if (!owned(pi.getAllTools().find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
+      lastActiveTools = pi.getActiveTools();
+    });
+    pi.on("agent_settled", (_event, ctx) => {
+      latestCtx = ctx;
       if (!owned(pi.getAllTools().find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
       lastActiveTools = pi.getActiveTools();
     });
     pi.on("session_shutdown", () => {
       offRetention?.();
+      latestCtx = undefined;
       baseline = undefined;
       resetTracking();
     });

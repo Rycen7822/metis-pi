@@ -1677,6 +1677,86 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
   assert.equal((await hGateAbort.tool("get")).details.goal.status, "paused",
     "native session.abort() signal during a passing completion gate must cancel it and pause instead of completing");
 
+  // 10. Goal's own intra-turn loop-guard ctx.abort() pre-aborts ctx.signal, but must NOT pause before gates or label Judge as Esc;
+  //     live terminal Esc during Judge after a loop-guard abort STILL cancels Judge and pauses the Goal.
+  const guardAc = new AbortController();
+  const judgeModes: string[] = [];
+  const hGuardSelfAbort = makeHost(t, {
+    runtime: {
+      judgeRunner: async ({ prompt }) => {
+        const modeMatch = prompt.match(/Mode: (\S+)/);
+        judgeModes.push(modeMatch?.[1] ?? "unknown");
+        return {
+          text: JSON.stringify({ verdict: "continue", reason: "Try another path", next_step: "Inspect logs" }),
+          toolTrace: [],
+          tokensUsed: 12,
+          durationMs: 1,
+          modelId: "m",
+          aborted: false,
+        };
+      },
+    },
+  });
+  (hGuardSelfAbort.ctx as any).signal = guardAc.signal;
+  (hGuardSelfAbort.ctx as any).abort = () => guardAc.abort();
+  await hGuardSelfAbort.command("break out after first loop-guard self-abort");
+  await hGuardSelfAbort.command('gate add --every-turn node -e "process.exit(0)"');
+  await hGuardSelfAbort.fire("agent_start", {}, hGuardSelfAbort.ctx);
+  for (let i = 0; i < 4; i++) {
+    await hGuardSelfAbort.fire("tool_call", { toolName: "bash", toolCallId: `lg-${i}`, input: { command: "false" } }, hGuardSelfAbort.ctx);
+    await hGuardSelfAbort.fire("tool_result", {
+      toolName: "bash", toolCallId: `lg-${i}`, isError: true, content: [{ type: "text", text: "exit 1" }],
+    }, hGuardSelfAbort.ctx);
+  }
+  assert.equal(guardAc.signal.aborted, true, "loop guard 4th identical failing call must trigger ctx.abort()");
+  await hGuardSelfAbort.fire("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] }, hGuardSelfAbort.ctx);
+  assert.equal((await hGuardSelfAbort.tool("get")).details.goal.status, "active",
+    "loop-guard self-abort must pass through every-turn gate and Judge breakout without prematurely pausing");
+  assert.deepEqual(judgeModes, ["breakout"], "first loop-guard self-abort must reach Judge in breakout mode");
+
+  const guardEscAc = new AbortController();
+  let guardEscTerm: ((data: string) => unknown) | undefined;
+  const hGuardEsc = makeHost(t, {
+    runtime: {
+      judgeRunner: async ({ signal }) => new Promise((resolve) => {
+        const timer = setTimeout(() => resolve({
+          text: JSON.stringify({ verdict: "continue", reason: "late", next_step: "next" }),
+          toolTrace: [],
+          tokensUsed: 5,
+          durationMs: 1,
+          modelId: "m",
+          aborted: false,
+        }), 400);
+        signal?.addEventListener("abort", () => {
+          clearTimeout(timer);
+          resolve({ text: "", toolTrace: [], tokensUsed: 0, durationMs: 1, modelId: "m", aborted: true });
+        }, { once: true });
+      }),
+    },
+  });
+  (hGuardEsc.ctx as any).signal = guardEscAc.signal;
+  (hGuardEsc.ctx as any).abort = () => guardEscAc.abort();
+  hGuardEsc.ctx.ui.onTerminalInput = (fn: (data: string) => unknown) => {
+    guardEscTerm = fn;
+    return () => { if (guardEscTerm === fn) guardEscTerm = undefined; };
+  };
+  await hGuardEsc.command("esc cancels judge after loop-guard self-abort");
+  await hGuardEsc.fire("agent_start", {}, hGuardEsc.ctx);
+  for (let i = 0; i < 4; i++) {
+    await hGuardEsc.fire("tool_call", { toolName: "bash", toolCallId: `lge-${i}`, input: { command: "false" } }, hGuardEsc.ctx);
+    await hGuardEsc.fire("tool_result", {
+      toolName: "bash", toolCallId: `lge-${i}`, isError: true, content: [{ type: "text", text: "exit 1" }],
+    }, hGuardEsc.ctx);
+  }
+  assert.equal(guardEscAc.signal.aborted, true);
+  const endGuardEsc = hGuardEsc.fire("agent_end", { messages: [{ role: "assistant", stopReason: "aborted" }] }, hGuardEsc.ctx);
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(guardEscTerm, "Judge must still register terminal Esc listener after loop-guard self-abort");
+  guardEscTerm!("\x1b");
+  await endGuardEsc;
+  assert.equal((await hGuardEsc.tool("get")).details.goal.status, "paused",
+    "pressing Esc during Judge after loop-guard self-abort must cancel Judge and pause Goal");
+
   // Direct and nested image reads persist bounded digests without journaling raw image data.
   const directImgRes = await h8.fire("tool_result", {
     toolName: "read", toolCallId: "direct-img-1", isError: false,

@@ -307,9 +307,14 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
         },
       },
     ];
+    let registeredToolSearch: any;
+    let idle = true;
+    const notifyLoadout = () => {
+      registeredToolSearch?.prepareLoadout?.({ declared: active.map(name => ({ name })) });
+    };
     const pi = {
       on: (name: string, fn: any) => handlers.set(name, fn),
-      registerTool() {},
+      registerTool(def: any) { registeredToolSearch = def; },
       appendEntry: (customType: string, data: unknown) => {
         entries.push({
           id: `r-${entries.length}`, type: "custom", customType,
@@ -318,11 +323,12 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
       },
       getAllTools: () => [...tools],
       getActiveTools: () => [...active],
-      setActiveTools: (next: string[]) => { active = [...next]; },
+      setActiveTools: (next: string[]) => { active = [...next]; notifyLoadout(); },
     };
     const ext = opts.argv ? createToolSearchExtension({ getArgv: () => opts.argv! }) : toolSearch;
     ext(pi as any);
     const ctx = {
+      isIdle: () => idle,
       ui: { notify() {} },
       sessionManager: {
         getSessionId: () => "sess-override",
@@ -334,7 +340,12 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
         getEntryForScan: (id: string) => entries.find(e => e.id === id),
       },
     };
-    return { handlers, ctx, tools, entries, setActive: (next: string[]) => { active = [...next]; }, getActive: () => [...active] };
+    return {
+      handlers, ctx, tools, entries,
+      setIdle: (next: boolean) => { idle = next; },
+      setActive: (next: string[]) => { active = [...next]; notifyLoadout(); },
+      getActive: () => [...active],
+    };
   };
 
   // 1a. Standalone --tools +idle_a alone keeps idle_a active and declared on the wire
@@ -905,8 +916,9 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
     notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
   });
   hEarlierLive.handlers.get("session_start")!({}, hEarlierLive.ctx);
-  // Pi snapshots selectedToolsBefore = ['read', 'tool_search']; earlier hook calls ONLY setActiveTools(['tool_search', 'D']),
-  // and last retained mcp__Y registers before Metis runs.
+  // Pi snapshots selectedToolsBefore = ['read', 'tool_search'] when run becomes active (!isIdle);
+  // earlier start hook calls ONLY setActiveTools(['tool_search', 'D']), and last retained mcp__Y registers before Metis runs.
+  hEarlierLive.setIdle(false);
   const optsEarlierLive = { selectedTools: ["read", "tool_search"] };
   hEarlierLive.setActive(["tool_search", "D"]);
   hEarlierLive.tools.push({ name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
@@ -915,6 +927,31 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
     "live active tools must preserve earlier setActiveTools D alongside flushed mcp__Y");
   assert.deepEqual(optsEarlierLive.selectedTools, ["read", "tool_search"],
     "selectedTools must remain untouched so Pi detects no options edit and uses the live loadout [tool_search, D, mcp__Y]");
+
+  // 9e-async-input-z. Direct MCP tool Z registering during a later async input handler updates the pre-start loadout;
+  // an earlier start hook explicitly removing Z must NOT be misclassified as unedited when mcp__Y is still pending.
+  const hAsyncInputZ = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__Y"],
+    prunedDeferred: [],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+  });
+  hAsyncInputZ.handlers.get("session_start")!({}, hAsyncInputZ.ctx);
+  // Metis input handler runs while idle; then a later async input handler awaits while direct MCP tool Z registers & activates.
+  hAsyncInputZ.handlers.get("input")!({}, hAsyncInputZ.ctx);
+  hAsyncInputZ.tools.push({ name: "mcp__direct_Z", exposure: "direct", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hAsyncInputZ.setActive(["read", "tool_search", "mcp__direct_Z"]);
+  // Pi starts run (!isIdle) with selectedToolsBefore = ['read', 'tool_search', 'mcp__direct_Z']; earlier hook removes Z.
+  hAsyncInputZ.setIdle(false);
+  const optsRemovedZ = { selectedTools: ["read", "tool_search"] };
+  hAsyncInputZ.handlers.get("before_agent_start")!({ systemPromptOptions: optsRemovedZ }, hAsyncInputZ.ctx);
+  assert.deepEqual(optsRemovedZ.selectedTools, ["read", "tool_search"],
+    "explicit removal of direct MCP tool Z added after Metis input hook must not reintroduce Z while mcp__Y is pending");
 
   // 9f. Late-activating pruned X is NOT restored by a replacement snapshot `selectedTools = active.filter(n => n !== 'read')`
   const hPruneReplace = runHarness({
