@@ -285,6 +285,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     let judgeStream: JudgeStreamState = { turns: [], allTurns: [] };
     let revision = 0;
     let inputGeneration = 0;
+    let turnGeneration = 0;
     let pendingError: OpenAISafetyMessage | undefined;
     let inAgentTurn = false;
     let completionReportGoalId: string | undefined;
@@ -433,7 +434,6 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     pi.on("input", () => {
       inputGeneration++;
       clearDeferredContinuation();
-      clearWaitTimer();
       parkedSubagentCount = 0;
       if (resumeGrant) resumeGrant = undefined;
       abortRunningJudge("input");
@@ -715,13 +715,13 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       const goalId = state.current?.id;
       if (!goalId || state.current?.status !== "active") return;
       const expectedRevision = revision;
-      const expectedInput = inputGeneration;
+      const expectedTurn = turnGeneration;
       const remainingMs = barrier.untilMs - Date.now();
       const totalSeconds = Math.max(1, Math.round((barrier.untilMs - barrier.createdAtMs) / 1000));
       const expireBarrier = () => {
         waitTimer = undefined;
         if (state.current?.id !== goalId || state.current?.status !== "active"
-          || revision !== expectedRevision || inputGeneration !== expectedInput) return;
+          || revision !== expectedRevision || turnGeneration !== expectedTurn) return;
         state.setWaitBarrier(undefined);
         persist("account");
         updateStatus(ctx);
@@ -882,6 +882,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     });
 
     pi.on("agent_start", async () => {
+      turnGeneration++;
       pendingError = undefined;
       inAgentTurn = true;
       requestInvalidated = false;
@@ -928,7 +929,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           .map(part => part.text)
           .join("\n")
         : "";
-      loopGuard.observeResult(event.isError === true, text, event.details);
+      loopGuard.observeResult(event.toolName, event.isError === true, text, event.details);
     });
 
     async function runGatesChecked(
@@ -958,6 +959,37 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         if (gateVersion !== startedVersion) continue;
         if (run.aborted) return "stale";
         return run;
+      }
+    }
+
+    async function runCompletionGatesChecked(
+      cwd: string,
+      expectedGoalId: string,
+      expectedRevision: number,
+      expectedInput: number,
+      everyTurnCheckedVersion: number,
+    ): Promise<
+      | { readonly status: "stale" }
+      | { readonly status: "passed" }
+      | { readonly status: "failed"; readonly mode: GoalGateMode; readonly results: QualityGatesRun["results"] }
+    > {
+      let checkedEveryVersion = everyTurnCheckedVersion;
+      while (true) {
+        const targetVersion = gateVersion;
+        if (checkedEveryVersion !== targetVersion && state.current?.gates?.some(gate => gate.mode === "every_turn")) {
+          const everyRun = await runGatesChecked("every_turn", cwd, expectedGoalId, expectedRevision, expectedInput);
+          if (everyRun === "stale") return { status: "stale" };
+          if (!everyRun.passed) return { status: "failed", mode: "every_turn", results: everyRun.results };
+          if (gateVersion !== targetVersion) continue;
+          state.recordGateResult("every_turn", true);
+          checkedEveryVersion = targetVersion;
+        }
+        const doneRun = await runGatesChecked("on_done", cwd, expectedGoalId, expectedRevision, expectedInput);
+        if (doneRun === "stale") return { status: "stale" };
+        if (!doneRun.passed) return { status: "failed", mode: "on_done", results: doneRun.results };
+        if (gateVersion !== targetVersion) continue;
+        if (state.current?.gates?.some(gate => gate.mode === "on_done")) state.recordGateResult("on_done", true);
+        return { status: "passed" };
       }
     }
 
@@ -1087,6 +1119,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       needsAccountPersist = true;
 
       // 2. Run --every-turn Quality Gates (short-circuit Judge on red).
+      let everyTurnCheckedVersion = gateVersion;
       if (state.current?.gates?.some(gate => gate.mode === "every_turn")) {
         const everyRun = await runGatesChecked("every_turn", cwd, expectedGoalId, expectedRevision, expectedInput);
         if (everyRun === "stale") return;
@@ -1094,6 +1127,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           handleGateFailure(ctx, "every_turn", everyRun.results);
           return;
         }
+        everyTurnCheckedVersion = gateVersion;
         if (state.current?.gates?.some(gate => gate.mode === "every_turn")) {
           state.recordGateResult("every_turn", true);
         }
@@ -1105,6 +1139,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       const recentContinueReasons: string[] = [];
       for (let i = judgeStream.turns.length - 1; i >= 0; i--) {
         const turn = judgeStream.turns[i]!;
+        if ((turn.cycle ?? 1) !== goal.cycle) break;
         if (turn.verdict.verdict !== "continue") break;
         recentContinueReasons.unshift(turn.verdict.reason);
       }
@@ -1141,10 +1176,11 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       if (!config.judge.enabled || !runner || (!judgeModel && !options.judgeRunner)) {
         const proposal = state.current?.pendingProposal;
         if (proposal?.status === "complete") {
-          const doneRun = await runGatesChecked("on_done", cwd, expectedGoalId, expectedRevision, expectedInput);
-          if (doneRun === "stale") return;
-          if (!doneRun.passed) { handleGateFailure(ctx, "on_done", doneRun.results); return; }
-          if (state.current?.gates?.some(g => g.mode === "on_done")) state.recordGateResult("on_done", true);
+          const check = await runCompletionGatesChecked(
+            cwd, expectedGoalId, expectedRevision, expectedInput, everyTurnCheckedVersion,
+          );
+          if (check.status === "stale") return;
+          if (check.status === "failed") { handleGateFailure(ctx, check.mode, check.results); return; }
           finalizeComplete(ctx);
           return;
         }
@@ -1159,7 +1195,9 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         return;
       }
 
-      await runSupervisorJudge(ctx, goal, round, cwd, evidence.renderedPacket, guardDecision, judgeModel, runner);
+      await runSupervisorJudge(
+        ctx, goal, round, cwd, evidence.renderedPacket, guardDecision, judgeModel, runner, everyTurnCheckedVersion,
+      );
     });
 
     async function runSupervisorJudge(
@@ -1171,6 +1209,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       guardDecision: ReturnType<typeof evaluateCrossTurnGuards>,
       judgeModel: Model<Api> | undefined,
       runner: JudgeSessionRunner,
+      everyTurnCheckedVersion: number,
     ): Promise<void> {
       const execStatus: ExecutionStatusRequest = { busy: false, sessions: [] };
       pi.events.emit(METIS_EVENTS.executionStatus, execStatus);
@@ -1293,10 +1332,11 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       state.recordJudgeOutcome(verdict, reason, nextStep);
 
       if (verdict === "done") {
-        const doneRun = await runGatesChecked("on_done", cwd, expectedGoalId, expectedRevision, expectedInput);
-        if (doneRun === "stale") return;
-        if (!doneRun.passed) { handleGateFailure(ctx, "on_done", doneRun.results); return; }
-        if (state.current.gates?.some(g => g.mode === "on_done")) state.recordGateResult("on_done", true);
+        const check = await runCompletionGatesChecked(
+          cwd, expectedGoalId, expectedRevision, expectedInput, everyTurnCheckedVersion,
+        );
+        if (check.status === "stale") return;
+        if (check.status === "failed") { handleGateFailure(ctx, check.mode, check.results); return; }
         finalizeComplete(ctx);
         return;
       }
@@ -1846,19 +1886,19 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
               const goalId = state.current.id;
               const expectedRevision = revision;
               const cwd = ctx.cwd ?? process.cwd();
-              for (const mode of ["every_turn", "on_done"] as const) {
-                while (true) {
-                  const startedVersion = gateVersion;
+              outer: while (true) {
+                const targetVersion = gateVersion;
+                for (const mode of ["every_turn", "on_done"] as const) {
                   const run = await runQualityGates(state.current?.gates ?? [], mode, cwd);
                   if (state.current?.id !== goalId || revision !== expectedRevision) {
                     throw new Error("Goal changed while running quality gates.");
                   }
-                  if (gateVersion !== startedVersion) continue;
+                  if (gateVersion !== targetVersion) continue outer;
                   if (!run.passed) {
                     throw new Error(formatGateFailureFeedback(run.results, 1, DEFAULT_GATE_MAX_RETRIES));
                   }
-                  break;
                 }
+                break;
               }
             }
             state.setPendingProposal(undefined);

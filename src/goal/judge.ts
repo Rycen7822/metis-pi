@@ -38,6 +38,7 @@ export interface JudgeTurnRecord {
   readonly id: string;
   readonly goalId: string;
   readonly revision: number;
+  readonly cycle?: number;
   readonly round: number;
   readonly mode: JudgeTurnMode;
   readonly timestamp: number;
@@ -607,6 +608,7 @@ export async function evaluateGoalJudge(params: EvaluateJudgeParams): Promise<Ju
     id: randomUUID(),
     goalId: params.goal.id,
     revision: params.goal.revision,
+    cycle: params.goal.cycle,
     round: params.goal.rounds,
     mode: params.mode,
     timestamp: Date.now(),

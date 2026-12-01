@@ -142,6 +142,28 @@ function summarizeArgs(args: Record<string, unknown>): string {
   return raw.length > 180 ? `${raw.slice(0, 177)}…` : raw;
 }
 
+function execExitCode(details: unknown): number | undefined {
+  const det = asRecord(details);
+  if (typeof det["exit_code"] === "number") return det["exit_code"];
+  if (typeof det["exitCode"] === "number") return det["exitCode"];
+  return undefined;
+}
+
+function isToolResultFailed(toolName: string, isError: boolean, details: unknown, text: string): boolean {
+  if (isError) return true;
+  const det = asRecord(details);
+  const code = execExitCode(det);
+  if (code !== undefined) return code !== 0;
+  if (det["interrupted"] === true) return true;
+  if (EXEC_TOOLS.has(toolName)) {
+    const outIdx = text.indexOf("\nOutput:\n");
+    const header = outIdx >= 0 ? text.slice(0, outIdx) : text.slice(0, 512);
+    const match = header.match(/^Process exited with code (-?\d+)$/m);
+    if (match?.[1]) return Number(match[1]) !== 0;
+  }
+  return false;
+}
+
 export function extractEvidenceWindow(
   entries: readonly SessionEntry[],
   evidenceCursor?: string,
@@ -249,14 +271,22 @@ export function extractEvidenceWindow(
 
     if (message.role === "toolResult") {
       currentTurnEntries.push(entry.id);
-      const isError = message.isError === true;
+      const rawText = extractContentText(message.content);
+      const toolName = message.toolName || "tool";
+      const details = (message as { details?: unknown }).details;
+      const isError = isToolResultFailed(toolName, message.isError === true, details, rawText);
       const idx = typeof message.toolCallId === "string" ? toolIndexById.get(message.toolCallId) : undefined;
       if (idx !== undefined && currentTools[idx]) {
         const existing = currentTools[idx]!;
         currentTools[idx] = { ...existing, isError };
       }
       const nested = (message as {
-        nestedCalls?: { calls?: Array<{ name?: unknown; arguments?: unknown; status?: unknown; error?: unknown }> };
+        nestedCalls?: {
+          calls?: Array<{
+            name?: unknown; arguments?: unknown; status?: unknown;
+            error?: unknown; details?: unknown; result?: unknown;
+          }>;
+        };
       }).nestedCalls;
       const nestedCalls = Array.isArray(nested?.calls) ? nested.calls : [];
       if (nestedCalls.length > 0) {
@@ -267,12 +297,18 @@ export function extractEvidenceWindow(
             .map(call => {
               const name = call.name as string;
               const args = asRecord(call.arguments);
+              const nestedFailed = isToolResultFailed(
+                name,
+                call.status === "error" || Boolean(call.error),
+                call.details ?? call.result,
+                typeof call.result === "string" ? call.result : "",
+              );
               return {
                 name,
                 argsPreview: summarizeArgs(args),
                 normalizedKey: `${name}:${stableNormalizeArgs(args)}`,
                 proofKind: classifyToolProofKind(name, args),
-                isError: call.status === "error" || Boolean(call.error),
+                isError: nestedFailed,
               };
             });
           if (nestedParsed.length > 0) {
@@ -280,8 +316,7 @@ export function extractEvidenceWindow(
           }
         }
       }
-      const resultText = compactText(extractContentText(message.content), 900);
-      const toolName = message.toolName || "tool";
+      const resultText = compactText(rawText, 900);
       const proofKind = toolName === "codemode" && nestedCalls.length > 0
         ? (nestedCalls.every(call => typeof call?.name === "string"
             && classifyToolProofKind(call.name, asRecord(call.arguments)) === "goal_runtime")

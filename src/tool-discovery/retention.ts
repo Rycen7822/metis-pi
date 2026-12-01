@@ -46,6 +46,62 @@ export interface ToolRetentionDecision {
   readonly prunedDeferred: string[];
 }
 
+export interface ResumeToolOverrides {
+  readonly noTools: boolean;
+  readonly allowlist?: ReadonlySet<string>;
+  readonly adds: ReadonlySet<string>;
+  readonly removes: ReadonlySet<string>;
+}
+
+function splitCsvTools(value: string): string[] {
+  return value.split(",").map(item => item.trim()).filter(Boolean);
+}
+
+/** Parse Pi CLI --tools/-t, --exclude-tools/-xt, and --no-tools/-nt overrides from argv. */
+export function parseResumeToolFlags(argv: readonly string[]): ResumeToolOverrides {
+  let noTools = false;
+  let allowlist: Set<string> | undefined;
+  const adds = new Set<string>();
+  const removes = new Set<string>();
+  const applyToolsList = (entries: readonly string[]) => {
+    if (entries.length === 0) return;
+    if (entries.some(entry => entry.startsWith("+") || entry.startsWith("-"))) {
+      for (const entry of entries) {
+        if (entry.startsWith("+") && entry.length > 1) {
+          const name = entry.slice(1);
+          adds.add(name);
+          removes.delete(name);
+        } else if (entry.startsWith("-") && entry.length > 1) {
+          const name = entry.slice(1);
+          removes.add(name);
+          adds.delete(name);
+        }
+      }
+      return;
+    }
+    allowlist = new Set(entries);
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--") break;
+    if (arg === "--no-tools" || arg === "-nt") { noTools = true; continue; }
+    if ((arg === "--tools" || arg === "-t") && i + 1 < argv.length) {
+      applyToolsList(splitCsvTools(argv[++i]!));
+      continue;
+    }
+    if (arg.startsWith("--tools=")) { applyToolsList(splitCsvTools(arg.slice(8))); continue; }
+    if ((arg === "--exclude-tools" || arg === "-xt") && i + 1 < argv.length) {
+      for (const name of splitCsvTools(argv[++i]!)) { removes.add(name); adds.delete(name); }
+      continue;
+    }
+    if (arg.startsWith("--exclude-tools=")) {
+      for (const name of splitCsvTools(arg.slice(16))) { removes.add(name); adds.delete(name); }
+    }
+  }
+  return { noTools, ...(allowlist ? { allowlist } : {}), adds, removes };
+}
+
 function nonNegativeInt(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : fallback;
 }
@@ -260,7 +316,7 @@ function isEmptySystemDelta(message: SystemMessage): boolean {
   return !hasContent && !hasSections && !message.toolsAdded?.length && !message.toolsRemoved?.length;
 }
 
-function syncRetentionNotice(
+export function syncRetentionNotice(
   record: Pick<ToolRetentionRecord, "retainedDeferred" | "prunedDeferred" | "notice">,
   activeTools: ReadonlySet<string> | undefined,
   deferredNames: ReadonlySet<string> | undefined,
@@ -290,7 +346,7 @@ function syncRetentionNotice(
 export function projectPostCompactionMessages(
   messages: readonly AgentMessage[],
   record: Pick<ToolRetentionRecord, "prunedDeferred" | "notice"> & Partial<Pick<ToolRetentionRecord, "retainedDeferred">>,
-  options?: { readonly activeTools?: ReadonlySet<string>; readonly deferredNames?: ReadonlySet<string> },
+  options?: { readonly keepLeadingTools?: ReadonlySet<string>; readonly noticeOverride?: string | null },
 ): AgentMessage[] {
   const reAddedLater = new Set<string>();
   for (let i = 1; i < messages.length; i++) {
@@ -299,7 +355,7 @@ export function projectPostCompactionMessages(
     for (const tool of message.toolsAdded) reAddedLater.add(tool.name);
   }
   const pruned = new Set(
-    record.prunedDeferred.filter(name => !options?.activeTools || !options.activeTools.has(name) || reAddedLater.has(name)),
+    record.prunedDeferred.filter(name => !options?.keepLeadingTools?.has(name) || reAddedLater.has(name)),
   );
   let changed = false;
   const reAdded = new Set<string>();
@@ -338,11 +394,9 @@ export function projectPostCompactionMessages(
     out.push(message);
   }
 
-  const notice = syncRetentionNotice(
-    { retainedDeferred: record.retainedDeferred ?? [], prunedDeferred: record.prunedDeferred, notice: record.notice },
-    options?.activeTools,
-    options?.deferredNames,
-  );
+  const notice = options && "noticeOverride" in options
+    ? (options.noticeOverride ?? undefined)
+    : record.notice;
   if (notice && !out.some(m => m.role === "custom" && m.customType === TOOL_RETENTION_MESSAGE)) {
     const summaryIdx = out.findIndex(m => m.role === "compactionSummary");
     const insertAt = summaryIdx >= 0 ? summaryIdx + 1 : (out[0]?.role === "system" ? 1 : 0);

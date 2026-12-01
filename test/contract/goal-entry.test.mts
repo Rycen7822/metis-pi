@@ -1357,4 +1357,69 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
   releaseJudge();
   await judgePromise;
   assert.match((h3.sent.at(-1) as any).content, /Finish task/, "in-flight Judge completes normally after rejected edit");
+
+  // 4. Adding a failing --every-turn gate while on_done gate is running revalidates every_turn and blocks completion
+  const h4 = makeHost(t, { runtime: { configOverride: { judge: judgeOff } } });
+  await h4.command("revalidate both modes");
+  await h4.command('gate add node -e "setTimeout(()=>process.exit(0),180)"');
+  await h4.fire("agent_start", {}, h4.ctx);
+  await h4.tool("update", { status: "complete" });
+  const end4 = h4.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h4.ctx);
+  await new Promise(r => setTimeout(r, 30));
+  await h4.command('gate add --every-turn node -e "process.exit(1)"');
+  await end4;
+  assert.equal((await h4.tool("get")).details.goal.status, "active", "new --every-turn gate added during on_done must block completion");
+
+  // 5. Rejected input before agent_start must NOT cancel the live wait timer (no stranded wait)
+  const h5 = makeHost(t, {
+    runtime: {
+      judgeRunner: async () => ({
+        text: '{"verdict":"wait","reason":"Waiting for build","wait_seconds":5}',
+        toolTrace: [], tokensUsed: 5, durationMs: 5, modelId: "m", aborted: false,
+      }),
+    },
+  });
+  await h5.command("wait survives rejected input");
+  await h5.fire("agent_start", {}, h5.ctx);
+  await h5.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h5.ctx);
+  const sentAfterWait = h5.sent.length;
+  // Simulate input rejected before agent_start (e.g., auth failure or another input hook)
+  await h5.fire("input", {}, h5.ctx);
+  const branchWait = h5.entries.map((entry, idx) => ({
+    id: `w-${idx}`, type: "custom", customType: entry.type, data: entry.data,
+  }));
+  h5.ctx.sessionManager.getBranchMetadata = () => branchWait;
+  h5.ctx.sessionManager.getEntry = ((id?: string) => branchWait.find(e => e.id === id) ?? branchWait[0]) as any;
+  assert.ok(h5.entries.findLast(e => e.type === "goal")?.data.goal.waitBarrier, "barrier stays persisted when no turn started");
+  tick(t, 6);
+  await h5.fire("session_start", {}, h5.ctx);
+  assert.ok(h5.sent.length > sentAfterWait, "un-superseded wait barrier expires cleanly into continuation");
+
+  // 6. Judge same_judge_reason streak is bounded to the current resume cycle (does not leak across /goal resume)
+  const modesAfterResume: string[] = [];
+  const h6 = makeHost(t, {
+    runtime: {
+      judgeRunner: async req => {
+        const m = req.prompt.match(/Mode: (\w+)/);
+        if (m?.[1]) modesAfterResume.push(m[1]);
+        return {
+          text: '{"verdict":"continue","reason":"Still waiting on integration tests","next_step":"Run tests"}',
+          toolTrace: [], tokensUsed: 10, durationMs: 5, modelId: "m", aborted: false,
+        };
+      },
+    },
+  });
+  await h6.command("cycle bounded reason streak");
+  for (let i = 0; i < 4; i++) {
+    if ((await h6.tool("get")).details.goal.status !== "active") break;
+    await h6.fire("agent_start", {}, h6.ctx);
+    await h6.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h6.ctx);
+  }
+  assert.equal((await h6.tool("get")).details.goal.status, "paused", "repeated reason pauses old cycle");
+  await h6.command("resume");
+  modesAfterResume.length = 0;
+  await h6.fire("agent_start", {}, h6.ctx);
+  await h6.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h6.ctx);
+  assert.equal(modesAfterResume[0], "normal", "first turn after resume must not inherit pre-resume same_judge_reason streak");
+  assert.equal((await h6.tool("get")).details.goal.status, "active");
 });

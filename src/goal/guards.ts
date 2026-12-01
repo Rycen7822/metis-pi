@@ -13,27 +13,47 @@ export type IntraTurnLoopAction =
   | { readonly action: "steer"; readonly reason: string; readonly steerMessage: string }
   | { readonly action: "abort"; readonly reason: string };
 
-function normalizeLoopResultSignature(isError: boolean, resultText: string, details?: unknown): string {
-  const det = details && typeof details === "object" && !Array.isArray(details)
-    ? details as Record<string, unknown>
-    : undefined;
-  const exitCode = typeof det?.["exitCode"] === "number"
-    ? det["exitCode"]
-    : typeof det?.["exit_code"] === "number"
-      ? det["exit_code"]
-      : undefined;
-  const running = det?.["running"] === true || (det?.["session_id"] !== undefined && exitCode === undefined);
-  const stableText = resultText
-    .replace(/\r\n/g, "\n")
+const UNIFIED_EXEC_TOOLS = new Set(["exec_command", "write_stdin"]);
+
+function normalizeUnifiedExecHeader(header: string): string {
+  return header
     .replace(/^Chunk ID:.*$/gm, "")
     .replace(/^Wall time:.*$/gm, "")
     .replace(/^Captured output archive:.*$/gm, "")
     .replace(/^Session \d+ still running\b/gm, "Session <id> still running")
     .replace(/\n{3,}/g, "\n\n")
-    .trim()
-    .slice(0, 4096);
+    .trim();
+}
+
+function normalizeLoopResultSignature(
+  toolName: string,
+  isError: boolean,
+  resultText: string,
+  details?: unknown,
+): string {
+  if (!UNIFIED_EXEC_TOOLS.has(toolName)) {
+    return `${isError ? "1" : "0"}|${resultText.slice(0, 4096)}`;
+  }
+  const det = details && typeof details === "object" && !Array.isArray(details)
+    ? details as Record<string, unknown>
+    : undefined;
+  const exitCode = typeof det?.["exit_code"] === "number"
+    ? det["exit_code"]
+    : typeof det?.["exitCode"] === "number"
+      ? det["exitCode"]
+      : undefined;
+  const running = det?.["running"] === true || (det?.["session_id"] !== undefined && exitCode === undefined);
   const state = exitCode !== undefined ? `exit:${exitCode}` : running ? "running" : "done";
-  return `${isError ? "1" : "0"}|${state}|${stableText}`;
+  const interrupted = det?.["interrupted"] === true ? "1" : "0";
+  if (typeof det?.["output"] === "string") {
+    return `${isError ? "1" : "0"}|${state}|${interrupted}|${det["output"].slice(0, 4096)}`;
+  }
+  const normalized = resultText.replace(/\r\n/g, "\n");
+  const splitIdx = normalized.indexOf("\nOutput:\n");
+  const stableText = splitIdx >= 0
+    ? `${normalizeUnifiedExecHeader(normalized.slice(0, splitIdx))}\nOutput:\n${normalized.slice(splitIdx + 9)}`
+    : normalizeUnifiedExecHeader(normalized);
+  return `${isError ? "1" : "0"}|${state}|${interrupted}|${stableText.slice(0, 4096)}`;
 }
 
 /** OMP-inspired intra-turn tool call loop guard: first hit steers once, second hit aborts the turn. */
@@ -90,10 +110,10 @@ export class ToolCallLoopGuard {
     return { action: "ok" };
   }
 
-  observeResult(isError: boolean, resultText: string, details?: unknown): void {
+  observeResult(toolName: string, isError: boolean, resultText: string, details?: unknown): void {
     if (!this.#lastKey) return;
     const digest = createHash("sha256")
-      .update(normalizeLoopResultSignature(isError, resultText, details))
+      .update(normalizeLoopResultSignature(toolName, isError, resultText, details))
       .digest("hex")
       .slice(0, 16);
     if (this.#lastResultDigest !== undefined && digest !== this.#lastResultDigest) {

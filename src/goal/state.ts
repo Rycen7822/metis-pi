@@ -40,6 +40,7 @@ export interface GoalPendingProposal {
 export interface Goal {
   id: string;
   revision: number;
+  cycle: number;
   objective: string;
   status: GoalStatus;
   contract?: GoalContract;
@@ -277,6 +278,7 @@ function normalizeGoal(value: unknown): Goal | null {
   return {
     id: typeof raw.id === "string" && raw.id ? raw.id : randomUUID(),
     revision: Math.max(1, normalizeNonNegativeInteger(raw.revision, 1)),
+    cycle: Math.max(1, normalizeNonNegativeInteger(raw.cycle, 1)),
     objective,
     status: normalizeStatus(raw.status),
     ...(contract ? { contract } : {}),
@@ -373,6 +375,7 @@ export class GoalState {
     this.#goal = {
       id: randomUUID(),
       revision: 1,
+      cycle: 1,
       objective,
       status: "active",
       ...(contract ? { contract } : {}),
@@ -562,6 +565,7 @@ export class GoalState {
 
   resetCycleCounters(evidenceCursor?: string): void {
     if (!this.#goal) return;
+    this.#goal.cycle += 1;
     this.#goal.rounds = 0;
     this.#goal.noProgressTurns = 0;
     this.#goal.stallStreak = 0;

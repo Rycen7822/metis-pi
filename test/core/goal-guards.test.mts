@@ -45,38 +45,54 @@ test("ToolCallLoopGuard tracks consecutive repeats so interleaved edit/test cycl
   guard.reset();
   for (let i = 0; i < 6; i++) {
     assert.equal(guard.observe("read", { path: "work.txt" }, known).action, "ok");
-    guard.observeResult(false, `changed content v${i}`);
+    guard.observeResult("read", false, `changed content v${i}`);
+  }
+  assert.equal(guard.abortedReason, undefined);
+
+  // Repeated read of a build log containing changing "Wall time:" lines must NOT strip file contents.
+  guard.reset();
+  for (let i = 1; i <= 4; i++) {
+    assert.equal(guard.observe("read", { path: "build.log" }, known).action, "ok");
+    guard.observeResult("read", false, `Wall time: ${i} seconds`);
   }
   assert.equal(guard.abortedReason, undefined);
 
   // Identical repeated outputs still steer at 3 and abort at 4.
   guard.reset();
   assert.equal(guard.observe("read", { path: "same.txt" }, known).action, "ok");
-  guard.observeResult(false, "stale output");
+  guard.observeResult("read", false, "stale output");
   assert.equal(guard.observe("read", { path: "same.txt" }, known).action, "ok");
-  guard.observeResult(false, "stale output");
+  guard.observeResult("read", false, "stale output");
   assert.equal(guard.observe("read", { path: "same.txt" }, known).action, "steer");
-  guard.observeResult(false, "stale output");
+  guard.observeResult("read", false, "stale output");
   assert.equal(guard.observe("read", { path: "same.txt" }, known).action, "abort");
 
-  // Volatile exec_command metadata (Chunk ID, Wall time, archive path) must not reset identical failing loops.
+  // Unified exec structured details.output ignores volatile chunk_id/wall_time_seconds without altering stdout.
   guard.reset();
-  const execOut = (chunk: string, wall: string) => [
+  const execOut = (chunk: string, wall: string, body = "AssertionError: expected 1 to equal 2") => [
     "Command: npm test",
     `Chunk ID: ${chunk}`,
     `Wall time: ${wall} seconds`,
     "Process exited with code 1",
     `Captured output archive: /tmp/exec-${chunk}.log (120 bytes)`,
     "Output:",
-    "AssertionError: expected 1 to equal 2",
+    body,
   ].join("\n");
   assert.equal(guard.observe("exec_command", { cmd: "npm test" }, known).action, "ok");
-  guard.observeResult(true, execOut("c1", "0.1011"), { exit_code: 1 });
+  guard.observeResult("exec_command", false, execOut("c1", "0.10"), { output: "err", chunk_id: "c1", wall_time_seconds: 0.1, exit_code: 1 });
   assert.equal(guard.observe("exec_command", { cmd: "npm test" }, known).action, "ok");
-  guard.observeResult(true, execOut("c2", "0.2450"), { exit_code: 1 });
+  guard.observeResult("exec_command", false, execOut("c2", "0.24"), { output: "err", chunk_id: "c2", wall_time_seconds: 0.24, exit_code: 1 });
   assert.equal(guard.observe("exec_command", { cmd: "npm test" }, known).action, "steer");
-  guard.observeResult(true, execOut("c3", "0.3189"), { exit_code: 1 });
+  guard.observeResult("exec_command", false, execOut("c3", "0.31"), { output: "err", chunk_id: "c3", wall_time_seconds: 0.31, exit_code: 1 });
   assert.equal(guard.observe("exec_command", { cmd: "npm test" }, known).action, "abort");
+
+  // Text fallback for exec_command strips wrapper header only, never stdout lines.
+  guard.reset();
+  for (let i = 1; i <= 4; i++) {
+    assert.equal(guard.observe("exec_command", { cmd: "cat build.log" }, known).action, "ok");
+    guard.observeResult("exec_command", false, execOut(`c${i}`, "0.10", `Wall time: ${i} seconds`));
+  }
+  assert.equal(guard.abortedReason, undefined);
 });
 
 test("evaluateCrossTurnGuards escalates first stall to Judge breakout and pauses on second stall", () => {

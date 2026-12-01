@@ -79,7 +79,9 @@ export async function runQualityGate(
 
     const killChild = () => {
       terminateProcess(child.pid, "SIGTERM");
+      if (killEscalation) return;
       killEscalation = setTimeout(() => {
+        killEscalation = undefined;
         terminateProcess(child.pid, "SIGKILL");
         child.stdout?.destroy();
         child.stderr?.destroy();
@@ -104,7 +106,11 @@ export async function runQualityGate(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      if (killEscalation) clearTimeout(killEscalation);
+      // Keep POSIX process-group SIGKILL escalation armed after timeout/abort even if the shell closes early.
+      if (killEscalation && !timedOut && !aborted) {
+        clearTimeout(killEscalation);
+        killEscalation = undefined;
+      }
       signal?.removeEventListener("abort", onAbort);
       const outputTail = errorText
         ? `${tail.toString("utf8")}${tail.length ? "\n" : ""}${errorText}`.slice(-GATE_OUTPUT_TAIL_BYTES)

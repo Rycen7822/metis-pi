@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { extractEvidenceWindow } from "../../src/goal/evidence.ts";
@@ -166,4 +169,68 @@ test("extractEvidenceWindow flushes turns on goal-continuation custom messages s
   assert.equal(window.recentTurns[0]?.tools.length, 1);
   assert.equal(window.recentTurns[1]?.tools.length, 1);
   assert.equal(window.recentTurns[2]?.isEmptyReply, true);
+});
+
+test("extractEvidenceWindow classifies nonzero exec_command details.exit_code as failed exec even when isError is false", () => {
+  const usage = {
+    input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  };
+  const entries = [1, 2, 3].flatMap(i => [
+    {
+      type: "message", id: `a${i}`, parentId: null, timestamp: new Date(i * 1000).toISOString(),
+      message: {
+        role: "assistant", api: "openai-responses", provider: "openai", model: "gpt-test",
+        stopReason: "toolUse", usage, timestamp: i * 1000,
+        content: [{ type: "toolCall", id: `tc${i}`, name: "exec_command", arguments: { cmd: `missing_${i}` } }],
+      },
+    },
+    {
+      type: "message", id: `r${i}`, parentId: `a${i}`, timestamp: new Date(i * 1000 + 50).toISOString(),
+      message: {
+        role: "toolResult", toolCallId: `tc${i}`, toolName: "exec_command", isError: false,
+        content: [{ type: "text", text: "Process exited with code 127\nOutput:\nnot found" }],
+        details: { output: "not found", exit_code: 127, chunk_id: `c${i}`, wall_time_seconds: 0.01 },
+        timestamp: i * 1000 + 50,
+      },
+    },
+    {
+      type: "custom_message", id: `c${i}`, parentId: `r${i}`, timestamp: new Date(i * 1000 + 100).toISOString(),
+      customType: "goal-continuation", content: "Continue.", display: true,
+    },
+  ]) as unknown as SessionEntry[];
+
+  const win = extractEvidenceWindow(entries);
+  assert.equal(win.recentTurns.length, 3);
+  assert.ok(win.recentTurns.every(turn => turn.isOnlyFailedExec && !turn.hasRealProgress));
+});
+
+test("runQualityGates keeps POSIX process-group SIGKILL escalation after shell exits early", { skip: process.platform === "win32" }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), "metis-gate-pg-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pidFile = join(dir, "child.pid");
+  const script = [
+    'const { spawn } = require("node:child_process");',
+    'const fs = require("node:fs");',
+    'const c = spawn(process.execPath, ["-e", "process.on(String.fromCharCode(83,73,71,84,69,82,77),()=>{});setInterval(()=>{},1000)"],',
+    '  { stdio: "ignore" });',
+    `fs.writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));`,
+    "setInterval(() => {}, 1000);",
+  ].join(" ");
+  const res = await runQualityGates(
+    [{ id: "pg", command: `${JSON.stringify(process.execPath)} -e ${JSON.stringify(script)}`, mode: "on_done", timeoutMs: 250 }],
+    "on_done",
+    dir,
+  );
+  assert.equal(res.passed, false);
+  assert.equal(res.results[0]?.timedOut, true);
+  const childPid = Number(readFileSync(pidFile, "utf8").trim());
+  assert.ok(Number.isInteger(childPid) && childPid > 0);
+  await new Promise(r => setTimeout(r, 650));
+  let alive = true;
+  try { process.kill(childPid, 0); } catch { alive = false; }
+  if (alive) {
+    try { process.kill(childPid, "SIGKILL"); } catch { /* cleanup */ }
+  }
+  assert.equal(alive, false, "SIGTERM-ignoring descendant must be killed by process-group SIGKILL escalation");
 });
