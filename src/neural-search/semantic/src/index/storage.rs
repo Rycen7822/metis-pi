@@ -21,8 +21,9 @@ mod writer_reservation;
 pub use policy::MAX_BYTES;
 use writer_reservation::WriterReservation;
 const QUANTUM: u64 = 64 << 10;
-// Reuse durable credit for a 1MiB growth estimate, only when spare quota is already available.
+// Reuse durable credit and batch preallocation when spare quota is already available.
 const WRITER_GRANT: u64 = 1 << 20;
+const MAX_WRITER_GRANT: u64 = 4 << 20;
 const CONTROL_RESERVE: u64 = 64 << 10;
 const MAX_ROOTS_JSON: u64 = 1 << 20;
 // Reader/writer control JSON stays small even when corpus payloads grow.
@@ -160,6 +161,9 @@ impl IndexCache {
             max_bytes,
             selection,
         }))
+    }
+    pub(crate) fn ledger(&self) -> &Path {
+        &self.ledger
     }
     fn select_policy(&self) -> Result<()> {
         let _maintenance = lock_quota(&self.ledger)?;
@@ -353,18 +357,28 @@ impl IndexCache {
             peak: usage.allocated.max(allocated_peak),
             reservation_peak: usage.charged.max(before.charged + registry_reserve),
             reason: None,
+            #[cfg(test)]
+            ensure_ops: 0,
+            #[cfg(test)]
+            reservation_updates: 0,
+            #[cfg(test)]
+            preallocate_ops: 0,
         };
-        value.file().try_lock()?;
-        value.reservation = Some(WriterReservation::new(
-            &value.ledger,
-            &value.temp,
-            &value.target,
-            &value.file().metadata()?,
-        )?);
-        value.reservation.as_mut().unwrap().update(0)?;
+        let init = (|| -> Result<()> {
+            value.file().try_lock()?;
+            value.reservation = Some(WriterReservation::new(
+                &value.ledger,
+                &value.temp,
+                &value.target,
+                &value.file().metadata()?,
+            )?);
+            value
+                .ensure_locked(&mut policy, Some(CONTROL_RESERVE), CONTROL_RESERVE)
+                .map_err(Into::into)
+        })();
         drop(policy);
         drop(maintenance);
-        value.ensure(CONTROL_RESERVE)?;
+        init?;
         Ok(value)
     }
 }
@@ -687,16 +701,50 @@ pub struct BudgetFile {
     peak: u64,
     reservation_peak: u64,
     reason: Option<String>,
+    #[cfg(test)]
+    ensure_ops: usize,
+    #[cfg(test)]
+    reservation_updates: usize,
+    #[cfg(test)]
+    preallocate_ops: usize,
 }
 impl BudgetFile {
+    /// Pre-reserves space for a known final output size when spare quota allows.
+    /// Tight budgets fall back to smaller allocations rather than failing early.
+    pub fn reserve_exact(&mut self, total_bytes: u64) -> io::Result<()> {
+        self.ensure_internal(None, total_bytes)
+    }
+
     fn ensure(&mut self, end: u64) -> io::Result<()> {
-        if end <= self.reserved_end {
+        self.ensure_internal(Some(end), end)
+    }
+
+    fn ensure_internal(&mut self, required_end: Option<u64>, desired_end: u64) -> io::Result<()> {
+        let target_end = required_end.map_or(desired_end, |end| end.max(desired_end));
+        if target_end <= self.reserved_end {
             return Ok(());
         }
         let _maintenance = lock_quota(&self.ledger).map_err(policy::into_io)?;
         let mut policy = policy::Locked::open(&self.ledger).map_err(policy::into_io)?;
         self.roots = read_roots(&self.ledger).map_err(policy::into_io)?;
         writer_reservation::recover(&self.roots, &self.ledger).map_err(policy::into_io)?;
+        self.ensure_locked(&mut policy, required_end, desired_end)
+    }
+
+    fn ensure_locked(
+        &mut self,
+        policy: &mut policy::Locked,
+        required_end: Option<u64>,
+        desired_end: u64,
+    ) -> io::Result<()> {
+        let target_end = required_end.map_or(desired_end, |end| end.max(desired_end));
+        if target_end <= self.reserved_end {
+            return Ok(());
+        }
+        #[cfg(test)]
+        {
+            self.ensure_ops += 1;
+        }
         let metadata = self.file().metadata()?;
         let current = allocated(&metadata);
         if policy.state.pending() {
@@ -710,6 +758,10 @@ impl BudgetFile {
                     .unwrap()
                     .update(bound)
                     .map_err(policy::into_io)?;
+                #[cfg(test)]
+                {
+                    self.reservation_updates += 1;
+                }
             }
         }
         policy.settle(&self.roots).map_err(policy::into_io)?;
@@ -718,8 +770,12 @@ impl BudgetFile {
             .limit(self.local_limit)
             .map_err(policy::into_io)?;
         let identity = Some((metadata.dev(), metadata.ino()));
-        let next = rounded(end)?;
-        let growth = next - self.reserved_end;
+        let required_growth = match required_end {
+            Some(end) => rounded(end)?.saturating_sub(self.reserved_end),
+            None => 0,
+        };
+        let desired_next = rounded(target_end)?;
+        let desired_growth = desired_next - self.reserved_end;
         // Retain the qualified 2×growth + control bound for transient filesystem allocation.
         let bound_for = |growth: u64| {
             growth
@@ -728,47 +784,95 @@ impl BudgetFile {
                 .and_then(|n| n.checked_add(CONTROL_RESERVE))
                 .ok_or_else(|| unavailable("cache reservation overflow"))
         };
-        let required = bound_for(growth)?;
-        let ceiling = self
-            .cap
-            .checked_sub(required)
-            .and_then(|n| n.checked_sub(CONTROL_RESERVE))
-            .ok_or_else(|| unavailable("complete index/update peak exceeds shared cache budget"))?;
         let previous = self.reservation.as_ref().unwrap().record.charge.bytes;
         let mut usage =
             measure_usage_except(&self.roots, &self.ledger, identity).map_err(policy::into_io)?;
-        if usage.charged > ceiling {
-            // prune measures the whole ledger; this inode is excluded only from our base.
-            prune(
-                &self.roots,
-                &self.ledger,
-                &self.target,
-                ceiling.saturating_add(current.max(previous)),
-            )
-            .map_err(policy::into_io)?;
-            usage = measure_usage_except(&self.roots, &self.ledger, identity)
+        if required_end.is_some() {
+            let required = bound_for(required_growth)?;
+            let ceiling = self
+                .cap
+                .checked_sub(required)
+                .and_then(|n| n.checked_sub(CONTROL_RESERVE))
+                .ok_or_else(|| {
+                    unavailable("complete index/update peak exceeds shared cache budget")
+                })?;
+            if usage.charged > ceiling {
+                // prune measures the whole ledger; this inode is excluded only from our base.
+                prune(
+                    &self.roots,
+                    &self.ledger,
+                    &self.target,
+                    ceiling.saturating_add(current.max(previous)),
+                )
                 .map_err(policy::into_io)?;
+                usage = measure_usage_except(&self.roots, &self.ledger, identity)
+                    .map_err(policy::into_io)?;
+            }
+            let available = self
+                .cap
+                .saturating_sub(CONTROL_RESERVE)
+                .saturating_sub(usage.charged);
+            if required > available {
+                return Err(unavailable(
+                    "complete index/update peak exceeds shared cache budget",
+                ));
+            }
+        } else {
+            // Pre-reservation prunes only when the final file cannot coexist with existing caches.
+            let must_evict = usage
+                .charged
+                .saturating_add(current.max(desired_next))
+                .saturating_add(CONTROL_RESERVE.saturating_mul(2))
+                > self.cap;
+            if must_evict {
+                let desired_bound = bound_for(desired_growth)?;
+                let ceiling = self
+                    .cap
+                    .saturating_sub(desired_bound)
+                    .saturating_sub(CONTROL_RESERVE);
+                prune(
+                    &self.roots,
+                    &self.ledger,
+                    &self.target,
+                    ceiling.saturating_add(current.max(previous)),
+                )
+                .map_err(policy::into_io)?;
+                usage = measure_usage_except(&self.roots, &self.ledger, identity)
+                    .map_err(policy::into_io)?;
+            }
         }
         let available = self
             .cap
             .saturating_sub(CONTROL_RESERVE)
             .saturating_sub(usage.charged);
-        if required > available {
-            return Err(unavailable(
-                "complete index/update peak exceeds shared cache budget",
-            ));
-        }
-        let preferred = if self.logical_end >= QUANTUM {
-            bound_for(growth.max(WRITER_GRANT))?
+        let grant_growth = if required_end.is_some() {
+            if self.reserved_end >= QUANTUM {
+                let adaptive = rounded(self.reserved_end)?.clamp(WRITER_GRANT, MAX_WRITER_GRANT);
+                desired_growth.max(adaptive)
+            } else {
+                desired_growth
+            }
         } else {
-            required
+            desired_growth
         };
-        let bound = if previous >= required && previous <= available {
-            previous
-        } else if preferred <= available {
-            preferred
+        let max_growth = available
+            .saturating_sub(current)
+            .saturating_sub(CONTROL_RESERVE)
+            / 2;
+        let max_growth = (max_growth / QUANTUM) * QUANTUM;
+        let alloc_growth = if required_end.is_some() {
+            grant_growth.min(max_growth).max(required_growth)
         } else {
-            required
+            grant_growth.min(max_growth)
+        };
+        if alloc_growth == 0 {
+            return Ok(());
+        }
+        let desired_bound = bound_for(alloc_growth)?;
+        let bound = if previous >= desired_bound && previous <= available {
+            previous
+        } else {
+            desired_bound
         };
         // Every growth still checks current roots/policy. Persist only a changed reservation.
         if bound != previous || !self.reservation.as_ref().unwrap().durable {
@@ -777,14 +881,26 @@ impl BudgetFile {
                 .unwrap()
                 .update(bound)
                 .map_err(policy::into_io)?;
+            #[cfg(test)]
+            {
+                self.reservation_updates += 1;
+            }
         }
+        let next_reserved = self
+            .reserved_end
+            .checked_add(alloc_growth)
+            .ok_or_else(|| unavailable("cache offset overflow"))?;
         self.base_allocated = usage.allocated;
         self.reservation_peak = self
             .reservation_peak
             .max(usage.charged + bound + CONTROL_RESERVE);
-        preallocate(self.file(), self.reserved_end, growth)?;
+        preallocate(self.file(), self.reserved_end, alloc_growth)?;
+        #[cfg(test)]
+        {
+            self.preallocate_ops += 1;
+        }
         self.verify()?;
-        self.reserved_end = next;
+        self.reserved_end = next_reserved;
         Ok(())
     }
     fn verify(&mut self) -> io::Result<()> {
@@ -945,5 +1061,204 @@ impl Drop for BudgetFile {
                 ));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_cache(dir: &Path, max_bytes: u64) -> IndexCache {
+        IndexCache {
+            directory: dir.join("cache"),
+            ledger: dir.join("ledger"),
+            max_bytes,
+            selection: None,
+        }
+    }
+
+    fn write_chunks(writer: &mut BudgetFile, total: usize, seed: u8) -> io::Result<()> {
+        let mut remaining = total;
+        let mut block = vec![seed; 32 * 1024];
+        let mut idx = 0u8;
+        while remaining > 0 {
+            let n = remaining.min(block.len());
+            block[0] = seed.wrapping_add(idx);
+            writer.write_all(&block[..n])?;
+            remaining -= n;
+            idx = idx.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_mib_writes_batch_prealloc_and_reserve_exact_minimizes_ensure_and_fsync() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cap = 64 << 20;
+        let cache = test_cache(tmp.path(), cap);
+
+        // 1. Streaming 10 MiB in 32 KiB chunks uses adaptive batch grants, not 64 KiB steps.
+        let target_a = cache.target(Path::new("/scope/stream"), ModelChoice::Code);
+        let mut writer = cache.begin(&target_a)?;
+        let stream_bytes = 10 << 20;
+        write_chunks(&mut writer, stream_bytes, 0x3a)?;
+        assert!(writer.ensure_ops <= 8, "ensure_ops={}", writer.ensure_ops);
+        assert!(
+            writer.preallocate_ops <= 8,
+            "preallocate_ops={}",
+            writer.preallocate_ops
+        );
+        assert!(
+            writer.reservation_updates <= 8,
+            "reservation_updates={}",
+            writer.reservation_updates
+        );
+        assert!(writer.peak <= cap);
+        assert!(writer.reservation_peak <= cap);
+        writer.publish()?;
+        assert_eq!(std::fs::metadata(&target_a)?.len(), stream_bytes as u64);
+
+        // 2. reserve_exact() covers an entire 10+ MiB body + header backpatch + 4B CRC in 1 ensure.
+        let target_b = cache.target(Path::new("/scope/exact"), ModelChoice::Code);
+        let mut writer = cache.begin(&target_b)?;
+        let prefix_bytes = 2 << 20;
+        let body_bytes = (10 << 20) + 119;
+        let total_bytes = (prefix_bytes + body_bytes + 4) as u64;
+        write_chunks(&mut writer, prefix_bytes, 0x5c)?;
+        let ops_before = (
+            writer.ensure_ops,
+            writer.preallocate_ops,
+            writer.reservation_updates,
+        );
+        writer.reserve_exact(total_bytes)?;
+        assert_eq!(writer.ensure_ops, ops_before.0 + 1);
+        assert_eq!(writer.preallocate_ops, ops_before.1 + 1);
+        assert!(writer.reservation_updates <= ops_before.2 + 1);
+        let ops_after = (
+            writer.ensure_ops,
+            writer.preallocate_ops,
+            writer.reservation_updates,
+        );
+        write_chunks(&mut writer, body_bytes, 0x7e)?;
+        writer.seek(SeekFrom::Start(0))?;
+        writer.write_all(&[0xaa; 128])?;
+        writer.seek(SeekFrom::Start((prefix_bytes + body_bytes) as u64))?;
+        writer.write_all(&0x1234_5678u32.to_le_bytes())?;
+        writer.truncate(total_bytes)?;
+        assert_eq!(
+            (
+                writer.ensure_ops,
+                writer.preallocate_ops,
+                writer.reservation_updates
+            ),
+            ops_after,
+            "reserve_exact must avoid extra ensure/fallocate/fsync during body writes"
+        );
+        assert!(writer.peak <= cap);
+        assert!(writer.reservation_peak <= cap);
+        writer.publish()?;
+        assert_eq!(std::fs::metadata(&target_b)?.len(), total_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn tight_quota_fallback_preserves_coexisting_cache_and_enforces_hard_cap() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cap = 5 << 20;
+        let cache = test_cache(tmp.path(), cap);
+
+        // Publish a 2 MiB index that can coexist with a second 2 MiB index under a 5 MiB cap.
+        let target_a = cache.target(Path::new("/scope/coexist-a"), ModelChoice::Code);
+        let mut writer_a = cache.begin(&target_a)?;
+        write_chunks(&mut writer_a, 2 << 20, 0x11)?;
+        writer_a.publish()?;
+        assert!(target_a.exists());
+
+        // reserve_exact(2 MiB) needs 4+ MiB under the 2x bound (> 3 MiB free), so it must
+        // fall back to smaller fitting grants instead of failing or evicting target_a.
+        let target_b = cache.target(Path::new("/scope/coexist-b"), ModelChoice::Code);
+        let mut writer_b = cache.begin(&target_b)?;
+        writer_b.reserve_exact(2 << 20)?;
+        write_chunks(&mut writer_b, 2 << 20, 0x22)?;
+        assert!(writer_b.peak <= cap);
+        assert!(writer_b.reservation_peak <= cap);
+        writer_b.publish()?;
+        assert!(target_a.exists(), "coexisting cache should not be evicted");
+        assert!(target_b.exists());
+        assert_eq!(std::fs::metadata(&target_b)?.len(), 2 << 20);
+
+        // Writing beyond a hard 1 MiB cap must still fail with StorageFull and clean up.
+        let tight = test_cache(&tmp.path().join("hard-cap"), 1 << 20);
+        let target_c = tight.target(Path::new("/scope/over"), ModelChoice::Code);
+        let mut writer_c = tight.begin(&target_c)?;
+        writer_c.reserve_exact(1536 << 10)?;
+        let err = write_chunks(&mut writer_c, 1536 << 10, 0x33).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        let temp_path = writer_c.temp.clone();
+        drop(writer_c);
+        assert!(!temp_path.exists());
+        assert!(!target_c.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn pending_downgrade_settles_or_blocks_during_reserve_exact() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = test_cache(tmp.path(), MAX_BYTES);
+        let target = cache.target(Path::new("/scope/downgrade"), ModelChoice::Code);
+        let mut writer = cache.begin(&target)?;
+        write_chunks(&mut writer, 256 << 10, 0x44)?;
+        assert!(writer.reserved_end >= WRITER_GRANT);
+
+        // Request a 512 -> 256 MiB downgrade while the writer holds >2 MiB of reservation.
+        {
+            let _q = lock_quota(&cache.ledger)?;
+            let mut pol = policy::Locked::open(&cache.ledger)?;
+            pol.state.active_mib = 512;
+            pol.state.target_mib = 256;
+            pol.state.generation += 1;
+            let raw = serde_json::to_vec(&pol.state)?;
+            std::fs::write(cache.ledger.join("budget.json"), raw)?;
+        }
+
+        writer.reserve_exact(2 << 20)?;
+        assert_eq!(writer.cap, 256 << 20);
+        {
+            let _q = lock_quota(&cache.ledger)?;
+            let pol = policy::Locked::open(&cache.ledger)?;
+            assert!(!pol.state.pending());
+            assert_eq!(pol.state.active_mib, 256);
+        }
+
+        // Now pin a live 256 MiB reader lease and request a 512 -> 256 downgrade that cannot settle.
+        let pid = std::process::id();
+        let start_time = process_state(pid)?.1;
+        let lease_path = cache.ledger.join("lease-test-block.json");
+        let mut lease = open(&lease_path, true, true)?;
+        lease.try_lock()?;
+        let charge = serde_json::to_vec(&InodeCharge {
+            device: 999_999,
+            inode: 999_999,
+            bytes: 256 << 20,
+            process: pid,
+            start_time,
+        })?;
+        lease.write_all(&charge)?;
+        {
+            let _q = lock_quota(&cache.ledger)?;
+            let mut pol = policy::Locked::open(&cache.ledger)?;
+            pol.state.active_mib = 512;
+            pol.state.target_mib = 256;
+            pol.state.generation += 1;
+            let raw = serde_json::to_vec(&pol.state)?;
+            std::fs::write(cache.ledger.join("budget.json"), raw)?;
+        }
+
+        let err = writer.reserve_exact(4 << 20).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        assert!(err.to_string().contains("downgrade pending"), "got {err}");
+        drop(lease);
+        let _ = std::fs::remove_file(&lease_path);
+        Ok(())
     }
 }

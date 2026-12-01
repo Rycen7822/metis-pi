@@ -1,10 +1,11 @@
 //! Same-user model service: three searches, FIFO backpressure, idle teardown.
 use crate::{
     Args, Result,
-    index::storage,
+    index::{VerifiedHandleCache, storage},
     models::ResidentModels,
     request::{self, Context, Control},
     search,
+    source::watch::{LedgerWatcher, ScopeWatchCache},
 };
 use clap::Parser;
 use serde::{Deserialize, Serialize};
@@ -248,11 +249,25 @@ impl Drop for ConnectionDone {
         self.server.notify();
     }
 }
+#[derive(Default)]
+pub(crate) struct ResidentState {
+    pub(crate) models: ResidentModels,
+    pub(crate) handles: VerifiedHandleCache,
+    pub(crate) watches: ScopeWatchCache,
+}
+
+impl ResidentState {
+    pub(crate) fn clear_caches(&self) {
+        self.handles.clear();
+        self.watches.clear();
+    }
+}
+
 struct Server {
     wake: UnixStream,
     state: Mutex<State>,
     changed: Condvar,
-    models: ResidentModels,
+    resident: ResidentState,
     identity: Identity,
 }
 impl Server {
@@ -288,7 +303,7 @@ impl Server {
             "computing_threads_per_request": request::computing_threads(),
             "peak_active": s.peak, "completed": s.finished, "cancelled": s.cancelled,
             "idle_timeout_seconds": s.idle.as_secs(), "draining": s.draining,
-            "models": self.models.stats()
+            "models": self.resident.models.stats()
         })
     }
     fn worker(&self) {
@@ -325,7 +340,7 @@ impl Server {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 request::enter(context.clone(), || -> Result<(String, u8)> {
                     request::check()?;
-                    let results = search::run(&job.args, Some(&self.models))?;
+                    let results = search::run(&job.args, Some(&self.resident))?;
                     request::check()?;
                     let exit = crate::result_exit(&job.args, &results);
                     Ok((crate::format_results(&job.args, &results)?, exit))
@@ -357,7 +372,7 @@ impl Server {
             response.service = serde_json::json!({
                 "pid": std::process::id(), "queue_wait_ms": queued.as_secs_f64() * 1000.0,
                 "execution_ms": begin.elapsed().as_secs_f64() * 1000.0,
-                "request": context.control.metrics(), "models": self.models.stats()
+                "request": context.control.metrics(), "models": self.resident.models.stats()
             });
             let (completed, delivered) = mpsc::channel();
             let _ = job.reply.send(Delivery {
@@ -397,6 +412,7 @@ impl Server {
                 ..Response::default()
             },
             Message::Stop {} => {
+                self.resident.clear_caches();
                 self.state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -470,6 +486,18 @@ impl Server {
                     vars: variables,
                     control: control.clone(),
                 });
+                let policy_req = context
+                    .vars
+                    .get("SGREP_CACHE_POLICY_REQUEST")
+                    .and_then(Option::as_deref);
+                let max_bytes = context
+                    .vars
+                    .get("SGREP_CACHE_MAX_BYTES")
+                    .and_then(Option::as_deref)
+                    .and_then(|v| v.parse::<u64>().ok());
+                self.resident
+                    .handles
+                    .evict_on_request_policy(policy_req, max_bytes);
                 // Validate the caller's fresh policy snapshot before changing idle settings.
                 request::enter(context.clone(), storage::policy_check)?;
                 let (tx, rx) = mpsc::sync_channel(1);
@@ -579,7 +607,7 @@ fn serve(mut startup: Option<UnixStream>) -> Result<()> {
     let server = Arc::new(Server {
         wake: wake_write,
         identity: Identity::current()?,
-        models: ResidentModels::default(),
+        resident: ResidentState::default(),
         changed: Condvar::new(),
         state: Mutex::new(State {
             queue: VecDeque::new(),
@@ -610,11 +638,14 @@ fn serve(mut startup: Option<UnixStream>) -> Result<()> {
             .write_all(b"R")
             .map_err(|e| format!("semantic startup notification failed: {e}"))?;
     }
+    let ledger_dir = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/sgrep-cpu-quota"));
+    let mut ledger_watch = ledger_dir.as_deref().and_then(LedgerWatcher::try_open);
     let mut connections: Vec<Connection> = Vec::new();
     loop {
         {
             let mut s = server.state.lock().unwrap_or_else(|e| e.into_inner());
             if s.active == 0 && s.queue.is_empty() && (s.draining || s.last.elapsed() >= s.idle) {
+                server.resident.clear_caches();
                 s.draining = true;
                 server.notify();
                 break;
@@ -664,11 +695,26 @@ fn serve(mut startup: Option<UnixStream>) -> Result<()> {
             (state.active == 0 && state.queue.is_empty())
                 .then(|| state.idle.saturating_sub(state.last.elapsed()))
         };
+        if ledger_watch.is_none() {
+            ledger_watch = ledger_dir.as_deref().and_then(LedgerWatcher::try_open);
+        }
         let mut fds = vec![wake_read.as_raw_fd()];
         if connections.len() < MAX_ACTIVE_SEARCHES + MAX_QUEUED_SEARCHES + 4 {
             fds.push(listener.as_raw_fd());
         }
+        if let Some(lw) = &ledger_watch {
+            fds.push(lw.raw_fd());
+        }
         crate::readiness::wait(&fds, timeout)?;
+        if let Some(lw) = &ledger_watch {
+            let (changed, valid) = lw.poll_budget_changed();
+            if changed {
+                server.resident.handles.clear();
+            }
+            if !valid {
+                ledger_watch = None;
+            }
+        }
         let mut wake = &wake_read;
         let mut bytes = [0u8; 256];
         loop {

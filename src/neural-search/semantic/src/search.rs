@@ -9,19 +9,27 @@ use crate::{
     Args, Result,
     chunk::Chunk,
     index::{
-        CorruptRecord, ScopeIndex, ScopeIndexWriter, reuse::RebuildSource, storage::IndexCache,
+        CorruptRecord, PolicyContext, ScopeIndex, ScopeIndexWriter, reuse::RebuildSource,
+        storage::IndexCache,
     },
     lexical,
-    models::{Assets, ModelChoice, ModelKind, ResidentModels},
+    models::{Assets, ModelChoice, ModelKind},
     ranking,
-    source::snapshot::{LaneBudget, SourceChanged, SourceSnapshot},
+    service::ResidentState,
+    source::{
+        snapshot::{LaneBudget, SourceChanged, SourceSnapshot},
+        watch::{PendingWatch, WatchOutcome},
+    },
 };
 use corpus::{Corpus, Provided};
 use scoring::Scorer;
 use std::{
     io::Read,
-    path::Path,
-    sync::atomic::{AtomicBool, Ordering},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 fn ranking_options<'a>(
@@ -45,7 +53,7 @@ fn ranking_options<'a>(
     }
 }
 
-pub(crate) fn run(args: &Args, resident: Option<&ResidentModels>) -> Result<Vec<Chunk>> {
+pub(crate) fn run(args: &Args, resident: Option<&ResidentState>) -> Result<Vec<Chunk>> {
     match search_once(args, resident) {
         Err(error) if error.is::<SourceChanged>() && !args.stdin => {
             crate::request::diagnostic(format_args!(
@@ -65,6 +73,20 @@ enum WarmOutcome {
     },
 }
 
+fn warm_verify_lanes_from(len: u64, is_v09: bool, limit: usize) -> usize {
+    if limit <= 1 {
+        return 0;
+    }
+    if len < 1 << 20 {
+        return 1;
+    }
+    if is_v09 {
+        // Format09 scans vectors in a few ms while source verify dominates.
+        return (limit - 1).max(1);
+    }
+    (limit / 2).max(1)
+}
+
 fn warm_verify_lanes(target: &Path, limit: usize) -> usize {
     if limit <= 1 {
         return 0;
@@ -75,15 +97,216 @@ fn warm_verify_lanes(target: &Path, limit: usize) -> usize {
     let Ok(meta) = file.metadata() else {
         return 0;
     };
-    if meta.len() < 1 << 20 {
-        return 1;
-    }
     let mut magic = [0u8; 8];
-    if file.read_exact(&mut magic).is_ok() && &magic == b"SGREPS09" {
-        // Format09 scans vectors in a few ms while source verify dominates.
-        return (limit - 1).max(1);
+    let is_v09 = meta.len() >= 1 << 20
+        && file.read_exact(&mut magic).is_ok()
+        && &magic == b"SGREPS09";
+    warm_verify_lanes_from(meta.len(), is_v09, limit)
+}
+
+fn warm_verify_lanes_for_index(index: &ScopeIndex, limit: usize) -> usize {
+    warm_verify_lanes_from(index.mapped_len() as u64, index.is_v09(), limit)
+}
+
+fn finish_warm_hit(
+    index: &ScopeIndex,
+    hit: warm::CachedSearch,
+    source_verify_us: u128,
+    trace: &mut Option<diagnostics::RetrievalTrace>,
+    started: std::time::Instant,
+) -> Result<WarmOutcome> {
+    diagnostics::check_scope(hit.work, index.len(), 0)?;
+    diagnostics::finish(trace.take(), hit.work, index.len(), 0, true, || {
+        serde_json::json!({
+            "kind": "development_cli_stages_not_quality_or_cold_page_acceptance",
+            "chunks": index.len(),
+            "manifest_capture_us": 0,
+            "source_snapshot_passes": 1,
+            "cache_phases": hit.timings,
+            "source_verify_us": source_verify_us,
+            "search_total_us": started.elapsed().as_micros()
+        })
+    })?;
+    Ok(WarmOutcome::Hit(hit.results))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_warm_error(
+    error: crate::Error,
+    index: ScopeIndex,
+    previous_scores: Option<Vec<f64>>,
+    cached_scorer: &mut Option<Scorer>,
+    resident: Option<&ResidentState>,
+    target: &Path,
+    path: &Path,
+) -> Result<WarmOutcome> {
+    if !error.is::<CorruptRecord>() && !error.is::<SourceChanged>() {
+        return Err(error);
     }
-    (limit / 2).max(1)
+    if let Some(res) = resident {
+        res.watches.invalidate_scope(path);
+        res.handles.evict_target(target);
+    }
+    crate::request::diagnostic(format_args!(
+        "sgrep: cache miss during score consumption: {error}"
+    ));
+    if let Some(scorer) = cached_scorer {
+        scorer.discard_cached_scores();
+    }
+    let previous_source = if error.is::<SourceChanged>()
+        && let Some(scores) = previous_scores
+    {
+        RebuildSource::new(index, scores)?
+    } else {
+        None
+    };
+    Ok(WarmOutcome::Miss {
+        previous_source,
+        reset_trace: true,
+    })
+}
+
+fn cache_verified_state(
+    resident: Option<&ResidentState>,
+    config: &IndexCache,
+    target: &Path,
+    path: &Path,
+    choice: ModelChoice,
+    index: &ScopeIndex,
+    from_handle_cache: bool,
+    pending_watch: Option<PendingWatch>,
+    captured_dirs: Option<Vec<PathBuf>>,
+) {
+    let Some(res) = resident else {
+        return;
+    };
+    let Ok(Some(post_ctx)) = PolicyContext::capture(config) else {
+        return;
+    };
+    if !from_handle_cache {
+        res.handles.insert(target, path, choice, index, &post_ctx);
+    }
+    if let (Some(pending), Some(dirs)) = (pending_watch, captured_dirs)
+        && let Some(watcher) = pending.finish(
+            &dirs,
+            post_ctx.exclude_key(),
+            Arc::new(index.source_snapshot().clone()),
+            index.snapshot_gen(),
+        )
+    {
+        res.watches.insert(watcher);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_watched_warm_hit(
+    index: ScopeIndex,
+    args: &Args,
+    path: &Path,
+    target: &Path,
+    assets: &Assets,
+    res: &ResidentState,
+    exclude_key: &crate::source::watch::ExcludeKey,
+    exclude: &(impl Fn(&Path) -> bool + Sync),
+    cached_scorer: &mut Option<Scorer>,
+    trace: &mut Option<diagnostics::RetrievalTrace>,
+    limit: usize,
+    started: std::time::Instant,
+) -> Result<std::result::Result<WarmOutcome, ScopeIndex>> {
+    let pre_started = std::time::Instant::now();
+    match res
+        .watches
+        .verify(path, exclude_key, index.source_snapshot(), index.snapshot_gen())?
+    {
+        WatchOutcome::Verified => {
+            let pre_us = pre_started.elapsed().as_micros();
+            let budget = LaneBudget::new(limit, 0);
+            let outcome = match warm::score(
+                &index,
+                args,
+                path,
+                assets,
+                Some(&res.models),
+                cached_scorer,
+                trace.as_mut(),
+                &budget,
+            ) {
+                Ok(hit) => {
+                    let post_started = std::time::Instant::now();
+                    let verified = match res.watches.verify(
+                        path,
+                        exclude_key,
+                        index.source_snapshot(),
+                        index.snapshot_gen(),
+                    )? {
+                        WatchOutcome::Verified => Ok(()),
+                        WatchOutcome::Changed => Err(SourceChanged.into()),
+                        WatchOutcome::Fallback => index.verify_source(path, exclude),
+                    };
+                    match verified {
+                        Ok(()) => finish_warm_hit(
+                            &index,
+                            hit,
+                            pre_us + post_started.elapsed().as_micros(),
+                            trace,
+                            started,
+                        ),
+                        Err(error) => handle_warm_error(
+                            error,
+                            index,
+                            Some(hit.similarities),
+                            cached_scorer,
+                            Some(res),
+                            target,
+                            path,
+                        ),
+                    }
+                }
+                Err(error) => handle_warm_error(
+                    error,
+                    index,
+                    None,
+                    cached_scorer,
+                    Some(res),
+                    target,
+                    path,
+                ),
+            }?;
+            Ok(Ok(outcome))
+        }
+        WatchOutcome::Changed => {
+            let budget = LaneBudget::new(limit, 0);
+            let outcome = match warm::score_for_rebuild(
+                &index,
+                args,
+                assets,
+                Some(&res.models),
+                cached_scorer,
+                &budget,
+            ) {
+                Ok(similarities) => handle_warm_error(
+                    SourceChanged.into(),
+                    index,
+                    similarities,
+                    cached_scorer,
+                    Some(res),
+                    target,
+                    path,
+                ),
+                Err(error) => handle_warm_error(
+                    error,
+                    index,
+                    None,
+                    cached_scorer,
+                    Some(res),
+                    target,
+                    path,
+                ),
+            }?;
+            Ok(Ok(outcome))
+        }
+        WatchOutcome::Fallback => Ok(Err(index)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -92,7 +315,8 @@ fn try_warm_cache(
     args: &Args,
     path: &Path,
     assets: &Assets,
-    resident: Option<&ResidentModels>,
+    resident: Option<&ResidentState>,
+    policy_ctx: Option<&PolicyContext>,
     terms: &[String],
     exclude: &(impl Fn(&Path) -> bool + Sync),
     cached_scorer: &mut Option<Scorer>,
@@ -101,17 +325,80 @@ fn try_warm_cache(
 ) -> Result<WarmOutcome> {
     let target = config.target(path, args.model);
     let limit = crate::request::computing_threads();
-    let bg_lanes = warm_verify_lanes(&target, limit);
+    let resident_models = resident.map(|r| &r.models);
+    let exclude_key = policy_ctx.map(PolicyContext::exclude_key);
+
+    let mut cached_index = match (resident, policy_ctx) {
+        (Some(res), Some(ctx)) => match res
+            .handles
+            .try_open(&target, path, assets, args.model, terms, ctx)
+        {
+            Ok(index) => index,
+            Err(error) => {
+                crate::request::check()?;
+                res.handles.evict_target(&target);
+                crate::request::diagnostic(format_args!("sgrep: cache miss: {error}"));
+                None
+            }
+        },
+        _ => None,
+    };
+
+    // Fast daemon path: verified handle + armed inotify watcher -> all lanes score immediately.
+    if let (Some(res), Some(ek), Some(index)) = (resident, exclude_key.as_ref(), cached_index.take())
+    {
+        match try_watched_warm_hit(
+            index,
+            args,
+            path,
+            &target,
+            assets,
+            res,
+            ek,
+            exclude,
+            cached_scorer,
+            trace,
+            limit,
+            started,
+        )? {
+            Ok(outcome) => return Ok(outcome),
+            Err(index) => cached_index = Some(index),
+        }
+    }
+
+    let bg_lanes = match &cached_index {
+        Some(index) => warm_verify_lanes_for_index(index, limit),
+        None => warm_verify_lanes(&target, limit),
+    };
     let budget = LaneBudget::new(limit, bg_lanes);
     let abort = AtomicBool::new(false);
     let context = crate::request::current();
+    let arm_watch = resident.is_some();
     std::thread::scope(|scope| {
         let mut bg_verify = if bg_lanes > 0 {
             match std::thread::Builder::new()
                 .name("semantic-verify".into())
                 .spawn_scoped(scope, || {
                     let run = || {
-                        SourceSnapshot::capture_budgeted(path, exclude, bg_lanes, Some(&abort))
+                        if arm_watch {
+                            let pending = PendingWatch::begin(path, exclude, Some(&abort));
+                            let captured = SourceSnapshot::capture_budgeted_with_dirs(
+                                path,
+                                exclude,
+                                bg_lanes,
+                                Some(&abort),
+                            );
+                            (pending, captured)
+                        } else {
+                            let captured = SourceSnapshot::capture_budgeted(
+                                path,
+                                exclude,
+                                bg_lanes,
+                                Some(&abort),
+                            )
+                            .map(|snap| (snap, Vec::new()));
+                            (None, captured)
+                        }
                     };
                     let result = match context {
                         Some(ctx) => crate::request::enter(ctx, run),
@@ -129,30 +416,33 @@ fn try_warm_cache(
         } else {
             None
         };
-        let index = match ScopeIndex::open(
-            config, &target, path, assets, args.model, terms, &budget,
-        ) {
-            Ok(index) => index,
-            Err(error) => {
-                if let Some(handle) = bg_verify.take() {
-                    abort.store(true, Ordering::Release);
-                    let _ = handle.join();
+        let (index, from_handle_cache) = match cached_index {
+            Some(index) => (index, true),
+            None => match ScopeIndex::open(
+                config, &target, path, assets, args.model, terms, &budget,
+            ) {
+                Ok(index) => (index, false),
+                Err(error) => {
+                    if let Some(handle) = bg_verify.take() {
+                        abort.store(true, Ordering::Release);
+                        let _ = handle.join();
+                    }
+                    if target.exists() {
+                        crate::request::diagnostic(format_args!("sgrep: cache miss: {error}"));
+                    }
+                    return Ok(WarmOutcome::Miss {
+                        previous_source: None,
+                        reset_trace: false,
+                    });
                 }
-                if target.exists() {
-                    crate::request::diagnostic(format_args!("sgrep: cache miss: {error}"));
-                }
-                return Ok(WarmOutcome::Miss {
-                    previous_source: None,
-                    reset_trace: false,
-                });
-            }
+            },
         };
         let (error, previous_scores) = match warm::score(
             &index,
             args,
             path,
             assets,
-            resident,
+            resident_models,
             cached_scorer,
             trace.as_mut(),
             &budget,
@@ -160,29 +450,40 @@ fn try_warm_cache(
             Ok(hit) => {
                 // Scores and trace stay provisional until the complete source snapshot matches.
                 let verify_started = std::time::Instant::now();
-                let verified = match bg_verify.take() {
+                let (pending_watch, dirs_out, verified) = match bg_verify.take() {
                     Some(handle) => match handle.join() {
-                        Ok(captured) => index.verify_captured(captured),
-                        Err(_) => Err("source verify worker panicked".into()),
+                        Ok((pending, Ok((snap, dirs)))) => {
+                            (pending, Some(dirs), index.verify_captured(Ok(snap)))
+                        }
+                        Ok((_, Err(err))) => (None, None, index.verify_captured(Err(err))),
+                        Err(_) => (None, None, Err("source verify worker panicked".into())),
                     },
-                    None => index.verify_source(path, exclude),
+                    None if arm_watch => {
+                        let pending = PendingWatch::begin(path, exclude, None);
+                        match SourceSnapshot::capture_budgeted_with_dirs(path, exclude, 1, None) {
+                            Ok((snap, dirs)) => {
+                                (pending, Some(dirs), index.verify_captured(Ok(snap)))
+                            }
+                            Err(err) => (None, None, index.verify_captured(Err(err))),
+                        }
+                    }
+                    None => (None, None, index.verify_source(path, exclude)),
                 };
                 match verified {
                     Ok(()) => {
                         let source_verify_us = verify_started.elapsed().as_micros();
-                        diagnostics::check_scope(hit.work, index.len(), 0)?;
-                        diagnostics::finish(trace.take(), hit.work, index.len(), 0, true, || {
-                            serde_json::json!({
-                                "kind": "development_cli_stages_not_quality_or_cold_page_acceptance",
-                                "chunks": index.len(),
-                                "manifest_capture_us": 0,
-                                "source_snapshot_passes": 1,
-                                "cache_phases": hit.timings,
-                                "source_verify_us": source_verify_us,
-                                "search_total_us": started.elapsed().as_micros()
-                            })
-                        })?;
-                        return Ok(WarmOutcome::Hit(hit.results));
+                        cache_verified_state(
+                            resident,
+                            config,
+                            &target,
+                            path,
+                            args.model,
+                            &index,
+                            from_handle_cache,
+                            pending_watch,
+                            dirs_out,
+                        );
+                        return finish_warm_hit(&index, hit, source_verify_us, trace, started);
                     }
                     Err(error) => (error, Some(hit.similarities)),
                 }
@@ -195,26 +496,15 @@ fn try_warm_cache(
                 (error, None)
             }
         };
-        if !error.is::<CorruptRecord>() && !error.is::<SourceChanged>() {
-            return Err(error);
-        }
-        crate::request::diagnostic(format_args!(
-            "sgrep: cache miss during score consumption: {error}"
-        ));
-        if let Some(scorer) = cached_scorer {
-            scorer.discard_cached_scores();
-        }
-        let previous_source = if error.is::<SourceChanged>()
-            && let Some(scores) = previous_scores
-        {
-            RebuildSource::new(index, scores)?
-        } else {
-            None
-        };
-        Ok(WarmOutcome::Miss {
-            previous_source,
-            reset_trace: true,
-        })
+        handle_warm_error(
+            error,
+            index,
+            previous_scores,
+            cached_scorer,
+            resident,
+            &target,
+            path,
+        )
     })
 }
 
@@ -243,8 +533,9 @@ fn finish_empty_scope(
     Ok(Vec::new())
 }
 
-fn search_once(args: &Args, resident: Option<&ResidentModels>) -> Result<Vec<Chunk>> {
+fn search_once(args: &Args, resident: Option<&ResidentState>) -> Result<Vec<Chunk>> {
     let started = std::time::Instant::now();
+    let resident_models = resident.map(|r| &r.models);
     let mut terms = lexical::lexical_terms(&args.query);
     terms.sort();
     terms.dedup();
@@ -258,6 +549,13 @@ fn search_once(args: &Args, resident: Option<&ResidentModels>) -> Result<Vec<Chu
     let assets = Assets::new(args.cache_dir.as_deref(), args.fresh_assets)?;
     let mut trace = diagnostics::RetrievalTrace::from_env(&args.query, args.stdin)?;
     let index_cache = IndexCache::new(args.cache_dir.as_deref())?;
+    let policy_ctx = match (resident, index_cache.as_ref()) {
+        (Some(_), Some(ic)) => PolicyContext::capture(ic)?,
+        _ => None,
+    };
+    if let (Some(res), Some(ctx)) = (resident, policy_ctx.as_ref()) {
+        res.handles.check_policy(ctx);
+    }
     let filter = index_cache
         .as_ref()
         .map(IndexCache::source_filter)
@@ -270,6 +568,14 @@ fn search_once(args: &Args, resident: Option<&ResidentModels>) -> Result<Vec<Chu
             && !args.stdin
             && args.rg_json.is_none()
     });
+    if let Some(res) = resident
+        && args.refresh_cache
+    {
+        if let Some(config) = cache {
+            res.handles.evict_target(&config.target(&path, args.model));
+        }
+        res.watches.invalidate_scope(&path);
+    }
     let mut cached_scorer = None;
     let mut previous_source = None;
     if let Some(config) = cache
@@ -281,6 +587,7 @@ fn search_once(args: &Args, resident: Option<&ResidentModels>) -> Result<Vec<Chu
             &path,
             &assets,
             resident,
+            policy_ctx.as_ref(),
             &terms,
             &exclude,
             &mut cached_scorer,
@@ -325,10 +632,14 @@ fn search_once(args: &Args, resident: Option<&ResidentModels>) -> Result<Vec<Chu
         let kind = ModelKind::Code;
         let mut scorer = match cached_scorer {
             Some(scorer) if scorer.kind() == kind => scorer,
-            _ => Scorer::open(kind, &args.query, &assets, resident)?,
+            _ => Scorer::open(kind, &args.query, &assets, resident_models)?,
         };
         let model_ready = std::time::Instant::now();
         let mut index_writer = if let Some(config) = cache {
+            if let Some(res) = resident {
+                res.handles.clear();
+                res.watches.invalidate_scope(&path);
+            }
             let empty_snapshot = SourceSnapshot {
                 scope: Vec::new(),
                 files: Vec::new(),
@@ -405,11 +716,15 @@ fn search_once(args: &Args, resident: Option<&ResidentModels>) -> Result<Vec<Chu
         let kind = args.model.resolve(corpus.prose_only);
         let mut scorer = match cached_scorer {
             Some(scorer) if scorer.kind() == kind => scorer,
-            _ => Scorer::open(kind, &args.query, &assets, resident)?,
+            _ => Scorer::open(kind, &args.query, &assets, resident_models)?,
         };
         let model_ready = std::time::Instant::now();
         let mut index_writer =
             if let (Some(config), Some(source_snapshot)) = (cache, source_snapshot) {
+                if let Some(res) = resident {
+                    res.handles.clear();
+                    res.watches.invalidate_scope(&path);
+                }
                 let mut index_writer = ScopeIndexWriter::begin(
                     config,
                     &config.target(&path, args.model),

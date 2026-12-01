@@ -86,9 +86,12 @@ fn unique_paths<'a>(
 }
 
 impl RebuildSource {
+    pub(crate) fn supports(index: &ScopeIndex) -> bool {
+        matches!(index.map.get(..8), Some(m) if m == format09::MAGIC09 || m == MAGIC)
+            && index.model() == ModelKind::Code
+    }
     pub(crate) fn new(previous: ScopeIndex, scores: Vec<f64>) -> Result<Option<Self>> {
-        let supported = matches!(previous.map.get(..8), Some(m) if m == format09::MAGIC09 || m == MAGIC);
-        if !supported || previous.model() != ModelKind::Code || scores.len() != previous.len() {
+        if !Self::supports(&previous) || scores.len() != previous.len() {
             return Ok(None);
         }
         Ok(Some(Self {

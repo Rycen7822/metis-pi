@@ -4,6 +4,7 @@ mod format09;
 mod lexical;
 mod pages;
 mod record;
+mod resident;
 pub(crate) mod reuse;
 mod scan;
 pub(crate) mod storage;
@@ -11,19 +12,33 @@ mod validation;
 mod writer;
 
 pub(crate) use record::CorruptRecord;
+pub(crate) use resident::{PolicyContext, VerifiedHandleCache};
 pub(crate) use scan::ScopeScan;
 pub(crate) use writer::ScopeIndexWriter;
 
 use crate::{
     Result,
     models::{Assets, ModelChoice, ModelKind},
-    source::snapshot::{LaneBudget, SourceSnapshot},
+    source::{
+        snapshot::{LaneBudget, SourceSnapshot},
+        watch::FileStamp,
+    },
 };
 use memmap2::Mmap;
 use record::Record;
+use resident::MappedLease;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, ops::Range, os::unix::ffi::OsStrExt, path::Path};
-use storage::{IndexCache, IndexLease, MAX_BYTES};
+use std::{
+    collections::BTreeMap,
+    ops::Range,
+    os::unix::ffi::OsStrExt,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use storage::{IndexCache, MAX_BYTES};
 
 // Format07/08 header: 8-byte magic followed by little-endian u64 fields.
 // Offsets: records@8, metadata(offset,len)@16/24, record/term tables@32/40,
@@ -97,11 +112,14 @@ enum IndexFormat {
     V09(format09::Format09),
 }
 
+static NEXT_SNAPSHOT_GEN: AtomicU64 = AtomicU64::new(1);
+
 pub struct ScopeIndex {
     timings: OpenTimings,
-    map: Mmap,
-    _lease: IndexLease,
-    metadata: Metadata,
+    map: MappedLease,
+    metadata: Arc<Metadata>,
+    snapshot_gen: u64,
+    file_stamp: FileStamp,
     model: ModelKind,
     count: usize,
     total_length: usize,
@@ -117,6 +135,22 @@ impl ScopeIndex {
 
     pub fn open_timings(&self) -> OpenTimings {
         self.timings
+    }
+
+    pub(crate) fn is_v09(&self) -> bool {
+        matches!(self.format, IndexFormat::V09(_))
+    }
+
+    pub(crate) fn mapped_len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub(crate) fn source_snapshot(&self) -> &SourceSnapshot {
+        &self.metadata.source_snapshot
+    }
+
+    pub(crate) fn snapshot_gen(&self) -> u64 {
+        self.snapshot_gen
     }
 
     pub fn verify_source(
@@ -149,13 +183,25 @@ impl ScopeIndex {
     ) -> Result<Self> {
         let started = std::time::Instant::now();
         let file = cache.read(target)?;
-        let size = file.metadata()?.len();
+        let meta = file.metadata()?;
+        let size = meta.len();
+        let file_stamp = FileStamp::from_metadata(&meta);
         if size < (SCOPE_HEADER_BYTES + 4) as u64 || size > MAX_BYTES {
             return Err("invalid scope index length".into());
         }
         let map = unsafe { Mmap::map(&*file)? };
+        let map = MappedLease::new(map, file);
         if map.get(..8) == Some(format09::MAGIC09) {
-            return Self::open_v09(started, file, map, scope, assets, choice, query_words, budget);
+            return Self::open_v09(
+                started,
+                map,
+                file_stamp,
+                scope,
+                assets,
+                choice,
+                query_words,
+                budget,
+            );
         }
         let legacy = map.get(..8) == Some(LEGACY_MAGIC);
         if (!legacy && map.get(..8) != Some(MAGIC))
@@ -225,8 +271,9 @@ impl ScopeIndex {
                 ..OpenTimings::default()
             },
             map,
-            _lease: file,
-            metadata,
+            metadata: Arc::new(metadata),
+            snapshot_gen: NEXT_SNAPSHOT_GEN.fetch_add(1, Ordering::Relaxed),
+            file_stamp,
             model: kind,
             count,
             total_length,
@@ -306,8 +353,8 @@ impl ScopeIndex {
     #[allow(clippy::too_many_arguments)]
     fn open_v09(
         started: std::time::Instant,
-        file: IndexLease,
-        map: Mmap,
+        map: MappedLease,
+        file_stamp: FileStamp,
         scope: &Path,
         assets: &Assets,
         choice: ModelChoice,
@@ -367,8 +414,9 @@ impl ScopeIndex {
                 validation_batches: 0,
             },
             map,
-            _lease: file,
-            metadata,
+            metadata: Arc::new(metadata),
+            snapshot_gen: NEXT_SNAPSHOT_GEN.fetch_add(1, Ordering::Relaxed),
+            file_stamp,
             model: parsed.kind,
             count: parsed.count,
             total_length: parsed.total_length,

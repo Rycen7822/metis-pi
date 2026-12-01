@@ -233,11 +233,22 @@ impl Scorer {
         Ok(scores)
     }
 
+    #[cfg(test)]
     pub fn score_scope(
         &mut self,
         source: &mut ScopeScan<'_>,
         budget: &LaneBudget,
     ) -> Result<Vec<f64>> {
+        self.score_scope_for_ranking(source, budget, true)
+            .map(|(scores, _)| scores)
+    }
+
+    pub fn score_scope_for_ranking(
+        &mut self,
+        source: &mut ScopeScan<'_>,
+        budget: &LaneBudget,
+        exact_all: bool,
+    ) -> Result<(Vec<f64>, bool)> {
         let count = source.remaining();
         match &self.model {
             QueryModel::Text { query, .. } => {
@@ -254,16 +265,11 @@ impl Scorer {
                     scan.push(document)?;
                     self.work.scored();
                 }
-                scan.finish()
+                Ok((scan.finish()?, false))
             }
-            QueryModel::Code { query, .. } => source.code_scores(
-                budget,
-                |vector| match vector {
-                    DocumentVector::Code(values) => Ok(blink::cached_cosine(values, query)),
-                    _ => Err("index model representation mismatch".into()),
-                },
-                || self.work.scored(),
-            ),
+            QueryModel::Code { query, .. } => {
+                source.code_scores_for_ranking(query, budget, exact_all, || self.work.scored())
+            }
         }
     }
 }

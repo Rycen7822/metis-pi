@@ -48,7 +48,8 @@ pub(super) fn score(
     let scorer = request_scorer.insert(Scorer::open(kind, &args.query, assets, resident)?);
     let scan_started = Instant::now();
     let mut scan = index.scan(&args.query)?;
-    let similarities = scorer.score_scope(&mut scan, budget)?;
+    let exact_all = trace.is_some() || args.stdin || args.rg_json.is_some();
+    let (similarities, pruned) = scorer.score_scope_for_ranking(&mut scan, budget, exact_all)?;
     let mut scanned = scan.finish(budget)?;
     let rank_started = Instant::now();
     let results = diagnostics::rank(
@@ -64,10 +65,13 @@ pub(super) fn score(
         trace,
     )?;
     scanned.chunks.release()?;
+    // Pruned scans omit non-candidate exact scores; clear similarities so SourceChanged
+    // rebuilds never consume unverified scores in RebuildSource.
+    let reusable_similarities = if pruned { Vec::new() } else { similarities };
     Ok(CachedSearch {
         results,
         work: scorer.work(),
-        similarities,
+        similarities: reusable_similarities,
         timings: HitTimings {
             open: index.open_timings(),
             model_query_init_us: scan_started.duration_since(query_started).as_micros(),
@@ -77,4 +81,21 @@ pub(super) fn score(
             scan_batches: scanned.batches,
         },
     })
+}
+
+pub(super) fn score_for_rebuild(
+    index: &ScopeIndex,
+    args: &Args,
+    assets: &Assets,
+    resident: Option<&ResidentModels>,
+    request_scorer: &mut Option<Scorer>,
+    budget: &LaneBudget,
+) -> Result<Option<Vec<f64>>> {
+    if !crate::index::reuse::RebuildSource::supports(index) {
+        return Ok(None);
+    }
+    let scorer = request_scorer.insert(Scorer::open(index.model(), &args.query, assets, resident)?);
+    let mut scan = index.scan(&args.query)?;
+    let (similarities, _) = scorer.score_scope_for_ranking(&mut scan, budget, true)?;
+    Ok(Some(similarities))
 }

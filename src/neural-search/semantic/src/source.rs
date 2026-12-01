@@ -2,6 +2,7 @@ mod codechunker;
 pub(crate) mod rg_input;
 pub(crate) mod snapshot;
 pub(crate) mod splitter;
+pub(crate) mod watch;
 
 use crate::{Result, digest::sha256};
 use std::path::Path;

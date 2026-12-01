@@ -19,21 +19,46 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
 };
 
 pub(in crate::search) const PARALLEL_MIN_FILES: usize = 4;
+const PARALLEL_STAT_MIN_FILES: usize = 128;
+const STAT_CHUNK_FILES: usize = 64;
+const SMALL_SCOPE_MAX_FILES: usize = 128;
+const MEDIUM_SCOPE_MAX_FILES: usize = 256;
 const MAX_INFLIGHT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_INFLIGHT_BYTES_CAP: usize = 8 * 1024 * 1024;
 const OVERSIZED_FILE_BYTES: usize = 1024 * 1024;
 const BATCH_MAX_FILES: usize = 16;
 const BATCH_MAX_BYTES: usize = 256 * 1024;
+const BATCH_MAX_BYTES_WIDE: usize = 128 * 1024;
 const WINDOW_BATCHES_PER_LANE: usize = 4;
+const ARENA_RETAIN_STR_BYTES: usize = 512 * 1024;
+const ARENA_RETAIN_POSTINGS: usize = 16_384;
+const ARENA_RETAIN_VECTORS: usize = 1024;
+const ARENA_RETAIN_CHUNKS: usize = 1024;
+const ARENA_RETAIN_FILES: usize = 64;
 const PROBE_SMALL_MAX_BYTES: u64 = 64 * 1024;
 const PROBE_SMALL_LIMIT: usize = 64;
 const PROBE_LARGE_LIMIT: usize = 4;
+
+fn desired_lanes_for(file_count: usize, max_threads: usize) -> usize {
+    if file_count < PARALLEL_MIN_FILES || max_threads <= 1 {
+        return 1;
+    }
+    let scope_cap = if file_count <= SMALL_SCOPE_MAX_FILES {
+        4
+    } else if file_count <= MEDIUM_SCOPE_MAX_FILES {
+        8
+    } else {
+        max_threads
+    };
+    max_threads.min(scope_cap).min(file_count).max(1)
+}
 
 fn probe_one(root: &Path, name: &Path) -> Result<Option<bool>> {
     request::check()?;
@@ -132,6 +157,8 @@ struct BatchArena {
     content: String,
     terms: String,
     postings: Vec<(u32, u32, usize)>,
+    vectors: Vec<[f16; CODE_EMBEDDING_DIMENSION]>,
+    chunks: Vec<ChunkWork>,
 }
 
 impl BatchArena {
@@ -139,6 +166,8 @@ impl BatchArena {
         self.content.clear();
         self.terms.clear();
         self.postings.clear();
+        self.vectors.clear();
+        self.chunks.clear();
     }
 }
 
@@ -147,7 +176,7 @@ struct Precounted {
     content_len: usize,
     postings_start: usize,
     postings_len: usize,
-    vector: [f16; CODE_EMBEDDING_DIMENSION],
+    vector_idx: usize,
     hazard: bool,
 }
 
@@ -166,7 +195,8 @@ struct FileWork {
     digest: [u8; 32],
     peak_bytes: usize,
     binary: bool,
-    chunks: Vec<ChunkWork>,
+    chunks_start: usize,
+    chunks_len: usize,
 }
 
 struct BatchJob {
@@ -208,14 +238,16 @@ fn process_file(
             digest,
             peak_bytes,
             binary: true,
-            chunks: Vec::new(),
+            chunks_start: arena.chunks.len(),
+            chunks_len: 0,
         });
     }
     let source = SourceContents::from_text_bytes(bytes, digest);
     peak_bytes = peak_bytes.max(source.resident_bytes());
     let ranges = splitter::ranges(&source.text, relative, &source.starts)?;
     let display = relative.to_string_lossy();
-    let mut chunks = Vec::with_capacity(ranges.len());
+    let chunks_start = arena.chunks.len();
+    arena.chunks.reserve(ranges.len());
     let mut prev_range = None;
     for (start, end) in ranges {
         request::check()?;
@@ -255,12 +287,14 @@ fn process_file(
                         (words, matches)
                     },
                 );
+                let vector_idx = arena.vectors.len();
+                arena.vectors.push(rounded);
                 let pre = Precounted {
                     content_start,
                     content_len: content.len(),
                     postings_start,
                     postings_len: arena.postings.len() - postings_start,
-                    vector: rounded,
+                    vector_idx,
                     hazard: has_unicode_boundary_hazard(content),
                 };
                 (length, matches, score, tokens, Some(pre))
@@ -272,7 +306,7 @@ fn process_file(
             let (length, matches) = matcher.match_document(&display, content);
             (length, matches, 0.0, 0, None)
         };
-        chunks.push(ChunkWork {
+        arena.chunks.push(ChunkWork {
             start,
             end,
             length,
@@ -283,11 +317,13 @@ fn process_file(
             precounted,
         });
     }
+    let chunks_len = arena.chunks.len() - chunks_start;
     Ok(FileWork {
         digest,
         peak_bytes,
         binary: false,
-        chunks,
+        chunks_start,
+        chunks_len,
     })
 }
 
@@ -366,15 +402,117 @@ impl Drop for JobGuard<'_> {
     }
 }
 
+struct ArenaPool {
+    free: Mutex<Vec<(BatchArena, Vec<Result<FileWork>>)>>,
+    max_cached: usize,
+}
+
+impl ArenaPool {
+    fn new(max_cached: usize) -> Self {
+        Self {
+            free: Mutex::new(Vec::with_capacity(max_cached)),
+            max_cached,
+        }
+    }
+
+    fn take(&self, files_cap: usize) -> (BatchArena, Vec<Result<FileWork>>) {
+        match self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            Some(pair) => pair,
+            None => (BatchArena::default(), Vec::with_capacity(files_cap)),
+        }
+    }
+
+    fn recycle(&self, mut arena: BatchArena, mut files: Vec<Result<FileWork>>) {
+        if arena.content.capacity() > ARENA_RETAIN_STR_BYTES
+            || arena.terms.capacity() > ARENA_RETAIN_STR_BYTES
+            || arena.postings.capacity() > ARENA_RETAIN_POSTINGS
+            || arena.vectors.capacity() > ARENA_RETAIN_VECTORS
+            || arena.chunks.capacity() > ARENA_RETAIN_CHUNKS
+            || files.capacity() > ARENA_RETAIN_FILES
+        {
+            return;
+        }
+        arena.clear();
+        files.clear();
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < self.max_cached {
+            free.push((arena, files));
+        }
+    }
+}
+
+struct StatPhase {
+    sizes: Vec<AtomicUsize>,
+    next: AtomicUsize,
+    aborted: AtomicBool,
+    remaining: Mutex<usize>,
+    done: Condvar,
+}
+
+impl StatPhase {
+    fn new(file_count: usize, participants: usize) -> Self {
+        Self {
+            sizes: (0..file_count).map(|_| AtomicUsize::new(0)).collect(),
+            next: AtomicUsize::new(0),
+            aborted: AtomicBool::new(false),
+            remaining: Mutex::new(participants),
+            done: Condvar::new(),
+        }
+    }
+
+    fn run_worker(&self, root: &Path, names: &[PathBuf], path_buf: &mut PathBuf) {
+        struct DoneGuard<'a>(&'a StatPhase);
+        impl Drop for DoneGuard<'_> {
+            fn drop(&mut self) {
+                let mut rem = self.0.remaining.lock().unwrap_or_else(|e| e.into_inner());
+                *rem = rem.saturating_sub(1);
+                if *rem == 0 {
+                    self.0.done.notify_all();
+                }
+            }
+        }
+        let _guard = DoneGuard(self);
+        loop {
+            if self.aborted.load(Ordering::Relaxed) || request::check().is_err() {
+                self.aborted.store(true, Ordering::Relaxed);
+                return;
+            }
+            let start = self.next.fetch_add(STAT_CHUNK_FILES, Ordering::Relaxed);
+            if start >= names.len() {
+                return;
+            }
+            let end = (start + STAT_CHUNK_FILES).min(names.len());
+            for (idx, name) in names[start..end].iter().enumerate() {
+                let relative = name.strip_prefix(".").unwrap_or(name);
+                path_buf.clear();
+                path_buf.push(root);
+                path_buf.push(relative);
+                let sz = match std::fs::metadata(&*path_buf) {
+                    Ok(meta) => usize::try_from(meta.len()).unwrap_or(usize::MAX),
+                    Err(_) => 0,
+                };
+                self.sizes[start + idx].store(sz, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn wait(&self) {
+        let mut rem = self.remaining.lock().unwrap_or_else(|e| e.into_inner());
+        while *rem > 0 {
+            rem = self.done.wait(rem).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 fn stream_scope(
     root: &Path,
     names: &[PathBuf],
     terms: &[String],
     pattern: Option<&ExactIdentifierMatcher>,
     code: Option<CodeTarget<'_>>,
-    mut on_file: impl FnMut(usize, FileWork, &BatchArena) -> Result<()>,
+    mut on_file: impl FnMut(usize, FileWork, &mut BatchArena) -> Result<()>,
 ) -> Result<usize> {
-    let lanes = request::computing_threads().min(names.len()).max(1);
+    let lanes = desired_lanes_for(names.len(), request::cold_computing_threads());
     if lanes <= 1 || names.len() < PARALLEL_MIN_FILES {
         let mut path_buf = PathBuf::new();
         let mut matcher = lexical::QueryMatcher::new(terms);
@@ -395,12 +533,15 @@ fn stream_scope(
                 &mut arena,
             )?;
             live_peak = live_peak.max(work.peak_bytes);
-            on_file(index, work, &arena)?;
+            on_file(index, work, &mut arena)?;
         }
         return Ok(live_peak);
     }
 
     let queue = JobQueue::new();
+    let arenas = ArenaPool::new(lanes * 2);
+    let stat_phase = (names.len() >= PARALLEL_STAT_MIN_FILES)
+        .then(|| StatPhase::new(names.len(), lanes));
     let (done_tx, done_rx) = mpsc::channel::<CompletedBatch>();
     let context = request::current();
 
@@ -408,13 +549,18 @@ fn stream_scope(
         let mut handles = Vec::with_capacity(lanes);
         for _ in 0..lanes {
             let queue = &queue;
+            let arenas = &arenas;
+            let stat_phase = stat_phase.as_ref();
             let done_tx = done_tx.clone();
             let context = context.clone();
-            let handle = thread::Builder::new()
+            let handle = match thread::Builder::new()
                 .name("semantic-cold".into())
                 .spawn_scoped(scope, move || {
                     let run = || {
                         let mut path_buf = PathBuf::new();
+                        if let Some(stat) = stat_phase {
+                            stat.run_worker(root, names, &mut path_buf);
+                        }
                         let mut matcher = lexical::QueryMatcher::new(terms);
                         let mut text_scratch = String::new();
                         while let Some(job) = queue.pop() {
@@ -424,8 +570,7 @@ fn stream_scope(
                                 queue,
                                 job: Some(job),
                             };
-                            let mut files = Vec::with_capacity(range.len());
-                            let mut arena = BatchArena::default();
+                            let (mut arena, mut files) = arenas.take(range.len());
                             for index in range {
                                 let outcome = process_file(
                                     root,
@@ -463,12 +608,27 @@ fn stream_scope(
                         Some(ctx) => request::enter(ctx, run),
                         None => run(),
                     }
-                })?;
+                }) {
+                Ok(handle) => handle,
+                Err(error) => {
+                    if let Some(stat) = stat_phase.as_ref() {
+                        stat.aborted.store(true, Ordering::Relaxed);
+                    }
+                    queue.abort();
+                    return Err(error.into());
+                }
+            };
             handles.push(handle);
         }
         drop(done_tx);
 
         let batch_max_files = (names.len() / (lanes * 4)).clamp(1, BATCH_MAX_FILES);
+        let batch_max_bytes = if lanes > 4 {
+            BATCH_MAX_BYTES_WIDE
+        } else {
+            BATCH_MAX_BYTES
+        };
+        let max_inflight_bytes = (lanes * 512 * 1024).clamp(MAX_INFLIGHT_BYTES, MAX_INFLIGHT_BYTES_CAP);
         let window_cap = lanes * WINDOW_BATCHES_PER_LANE;
         struct CommitWindow {
             reorder: Vec<Option<CompletedBatch>>,
@@ -478,30 +638,54 @@ fn stream_scope(
             live_peak: usize,
         }
         impl CommitWindow {
-            fn receive(
-                &mut self,
-                done_rx: &mpsc::Receiver<CompletedBatch>,
-                on_file: &mut impl FnMut(usize, FileWork, &BatchArena) -> Result<()>,
-            ) -> Result<()> {
+            fn drain_ready(&mut self, done_rx: &mpsc::Receiver<CompletedBatch>) {
                 let cap = self.reorder.len();
-                let first = done_rx.recv().map_err(|_| "cold indexing worker stopped")?;
-                let slot = first.batch_id % cap;
-                self.reorder[slot] = Some(first);
                 while let Ok(more) = done_rx.try_recv() {
                     let slot = more.batch_id % cap;
                     self.reorder[slot] = Some(more);
                 }
+            }
+            fn commit_one(
+                &mut self,
+                arenas: &ArenaPool,
+                on_file: &mut impl FnMut(usize, FileWork, &mut BatchArena) -> Result<()>,
+            ) -> Result<bool> {
+                let cap = self.reorder.len();
+                let Some(mut batch) = self.reorder[self.next_commit % cap].take() else {
+                    return Ok(false);
+                };
+                self.in_flight_batches -= 1;
+                self.in_flight_bytes = self.in_flight_bytes.saturating_sub(batch.estimated_bytes);
+                for (offset, outcome) in batch.files.drain(..).enumerate() {
+                    request::check()?;
+                    let work = outcome?;
+                    self.live_peak = self.live_peak.max(work.peak_bytes);
+                    on_file(batch.range.start + offset, work, &mut batch.arena)?;
+                }
+                arenas.recycle(batch.arena, batch.files);
+                self.next_commit += 1;
+                Ok(true)
+            }
+            fn receive(
+                &mut self,
+                done_rx: &mpsc::Receiver<CompletedBatch>,
+                arenas: &ArenaPool,
+                on_file: &mut impl FnMut(usize, FileWork, &mut BatchArena) -> Result<()>,
+                drain_all_contiguous: bool,
+            ) -> Result<()> {
+                let cap = self.reorder.len();
+                self.drain_ready(done_rx);
+                if self.reorder[self.next_commit % cap].is_none() {
+                    let first = done_rx.recv().map_err(|_| "cold indexing worker stopped")?;
+                    let slot = first.batch_id % cap;
+                    self.reorder[slot] = Some(first);
+                    self.drain_ready(done_rx);
+                }
                 request::check()?;
-                while let Some(batch) = self.reorder[self.next_commit % cap].take() {
-                    self.in_flight_batches -= 1;
-                    self.in_flight_bytes = self.in_flight_bytes.saturating_sub(batch.estimated_bytes);
-                    for (offset, outcome) in batch.files.into_iter().enumerate() {
-                        request::check()?;
-                        let work = outcome?;
-                        self.live_peak = self.live_peak.max(work.peak_bytes);
-                        on_file(batch.range.start + offset, work, &batch.arena)?;
-                    }
-                    self.next_commit += 1;
+                if drain_all_contiguous {
+                    while self.commit_one(arenas, on_file)? {}
+                } else {
+                    self.commit_one(arenas, on_file)?;
                 }
                 Ok(())
             }
@@ -524,7 +708,14 @@ fn stream_scope(
         let mut next_size: Option<usize> = None;
 
         let run = (|| -> Result<usize> {
+            if let Some(stat) = stat_phase.as_ref() {
+                stat.wait();
+                request::check()?;
+            }
             let mut file_size = |idx: usize| -> usize {
+                if let Some(stat) = stat_phase.as_ref() {
+                    return stat.sizes[idx].load(Ordering::Relaxed);
+                }
                 let relative = names[idx].strip_prefix(".").unwrap_or(&names[idx]);
                 stat_path.clear();
                 stat_path.push(root);
@@ -540,7 +731,7 @@ fn stream_scope(
                 let first_size = next_size.take().unwrap_or_else(|| file_size(next_dispatch));
                 if first_size > OVERSIZED_FILE_BYTES {
                     while window.in_flight_batches > 0 {
-                        window.receive(&done_rx, &mut on_file)?;
+                        window.receive(&done_rx, &arenas, &mut on_file, true)?;
                     }
                     queue.push(BatchJob {
                         batch_id: next_batch_id,
@@ -551,7 +742,7 @@ fn stream_scope(
                     next_dispatch += 1;
                     window.push_in_flight(first_size);
                     while window.in_flight_batches > 0 {
-                        window.receive(&done_rx, &mut on_file)?;
+                        window.receive(&done_rx, &arenas, &mut on_file, true)?;
                     }
                     continue;
                 }
@@ -561,7 +752,7 @@ fn stream_scope(
                 while end < names.len() && end - start < batch_max_files {
                     let sz = file_size(end);
                     if sz > OVERSIZED_FILE_BYTES
-                        || batch_bytes.saturating_add(sz) > BATCH_MAX_BYTES
+                        || batch_bytes.saturating_add(sz) > batch_max_bytes
                     {
                         next_size = Some(sz);
                         break;
@@ -571,9 +762,9 @@ fn stream_scope(
                 }
                 while window.in_flight_batches >= window_cap
                     || (window.in_flight_batches > 0
-                        && window.in_flight_bytes.saturating_add(batch_bytes) > MAX_INFLIGHT_BYTES)
+                        && window.in_flight_bytes.saturating_add(batch_bytes) > max_inflight_bytes)
                 {
-                    window.receive(&done_rx, &mut on_file)?;
+                    window.receive(&done_rx, &arenas, &mut on_file, false)?;
                 }
                 queue.push(BatchJob {
                     batch_id: next_batch_id,
@@ -586,7 +777,7 @@ fn stream_scope(
             }
             queue.finish();
             while window.in_flight_batches > 0 {
-                window.receive(&done_rx, &mut on_file)?;
+                window.receive(&done_rx, &arenas, &mut on_file, true)?;
             }
             Ok(window.live_peak)
         })();
@@ -618,10 +809,10 @@ pub(in crate::search) fn scan_scope(
         terms,
         pattern.as_ref(),
         None,
-        |index, work, _| {
+        |index, work, arena| {
             let name = &names[index];
             builder.push_snapshot_file(name, work.digest, work.peak_bytes)?;
-            if work.binary || work.chunks.is_empty() {
+            if work.binary || work.chunks_len == 0 {
                 return Ok(());
             }
             let relative = name.strip_prefix(".").unwrap_or(name);
@@ -630,14 +821,15 @@ pub(in crate::search) fn scan_scope(
             path_buf.push(relative);
             let display = relative.to_string_lossy();
             let file = builder.register_scope_file(&path_buf, work.digest, &display)?;
-            for chunk in work.chunks {
+            let chunks = &mut arena.chunks[work.chunks_start..work.chunks_start + work.chunks_len];
+            for chunk in chunks {
                 builder.push_precomputed_chunk(
                     file,
                     &display,
                     chunk.start,
                     chunk.end,
                     chunk.length,
-                    chunk.matches,
+                    std::mem::take(&mut chunk.matches),
                     chunk.exact,
                 )?;
             }
@@ -685,7 +877,7 @@ pub(in crate::search) fn build_code_scope(
         |index, work, arena| {
             let name = &names[index];
             builder.push_snapshot_file(name, work.digest, work.peak_bytes)?;
-            if work.binary || work.chunks.is_empty() {
+            if work.binary || work.chunks_len == 0 {
                 return Ok(());
             }
             let relative = name.strip_prefix(".").unwrap_or(name);
@@ -694,24 +886,31 @@ pub(in crate::search) fn build_code_scope(
             path_buf.push(relative);
             let display = relative.to_string_lossy();
             let file = builder.register_scope_file(&path_buf, work.digest, &display)?;
-            for chunk in work.chunks {
+            let chunks_end = work.chunks_start + work.chunks_len;
+            for chunk_idx in work.chunks_start..chunks_end {
+                let (start, end, length, exact, score, tokens, matches, precounted) = {
+                    let chunk = &mut arena.chunks[chunk_idx];
+                    (
+                        chunk.start,
+                        chunk.end,
+                        chunk.length,
+                        chunk.exact,
+                        chunk.score,
+                        chunk.tokens,
+                        std::mem::take(&mut chunk.matches),
+                        chunk.precounted.take(),
+                    )
+                };
                 let inserted = builder.push_precomputed_chunk(
-                    file,
-                    &display,
-                    chunk.start,
-                    chunk.end,
-                    chunk.length,
-                    chunk.matches,
-                    chunk.exact,
+                    file, &display, start, end, length, matches, exact,
                 )?;
                 if !inserted {
                     continue;
                 }
-                similarities.push(chunk.score);
-                scorer.record_encoded_score(chunk.tokens);
+                similarities.push(score);
+                scorer.record_encoded_score(tokens);
                 if let Some(writer) = index_writer.as_mut().and_then(ScopeIndexWriter::active) {
-                    let pre = chunk
-                        .precounted
+                    let pre = precounted
                         .ok_or("missing precounted chunk for active index writer")?;
                     let content = &arena.content[pre.content_start..pre.content_start + pre.content_len];
                     let postings = &arena.postings[pre.postings_start..pre.postings_start + pre.postings_len];
@@ -720,11 +919,11 @@ pub(in crate::search) fn build_code_scope(
                     });
                     let flow = writer.append_code_precounted(
                         &display,
-                        chunk.start,
-                        chunk.end,
+                        start,
+                        end,
                         content,
-                        &pre.vector,
-                        chunk.length,
+                        &arena.vectors[pre.vector_idx],
+                        length,
                         counts,
                         pre.hazard,
                     )?;
@@ -1189,6 +1388,76 @@ mod tests {
         assert_eq!(
             recovered_scores.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             expected_scores.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn desired_lanes_scales_with_scope_size_and_thread_budget() {
+        assert_eq!(desired_lanes_for(0, 16), 1);
+        assert_eq!(desired_lanes_for(3, 16), 1);
+        assert_eq!(desired_lanes_for(26, 16), 4);
+        assert_eq!(desired_lanes_for(128, 16), 4);
+        assert_eq!(desired_lanes_for(200, 16), 8);
+        assert_eq!(desired_lanes_for(500, 16), 16);
+        assert_eq!(desired_lanes_for(500, 4), 4);
+        assert_eq!(desired_lanes_for(500, 1), 1);
+    }
+
+    #[test]
+    fn parallel_stat_and_wide_pipeline_match_two_pass_on_large_scope() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let model_dir = dir.path().join("model");
+        let scope_dir = dir.path().join("scope");
+        fs::create_dir_all(&model_dir)?;
+        fs::create_dir_all(&scope_dir)?;
+        let encoder = synthetic_blink_encoder(&model_dir)?;
+
+        for i in 0..160usize {
+            let content = format!(
+                "pub fn sheet_fn_{i}(cell: usize) -> usize {{\n    let v = setActiveCell(cell + {i});\n    v + cache\n}}\n"
+            );
+            fs::write(scope_dir.join(format!("mod_{i:03}.rs")), content)?;
+        }
+
+        let query = "setActiveCell sheet cache";
+        let mut terms = lexical::lexical_terms(query);
+        terms.sort();
+        terms.dedup();
+        let exclude = |_: &Path| false;
+        let (root, names) = crate::source::snapshot::discover_files(&scope_dir, &exclude)?;
+        assert!(names.len() >= PARALLEL_STAT_MIN_FILES);
+
+        let mut single_scorer = Scorer::from_code_encoder(Arc::clone(&encoder), query)?;
+        let mut no_writer = None;
+        let (single_corpus, single_scores, _) = build_code_scope(
+            root,
+            &names,
+            query,
+            &scope_dir,
+            &terms,
+            &mut single_scorer,
+            &mut no_writer,
+        )?;
+
+        let mut reuse = None;
+        let two_corpus = Corpus::scan(
+            query,
+            Provided::None,
+            &scope_dir,
+            &exclude,
+            &terms,
+            &mut reuse,
+            Some((root, names)),
+        )?;
+        let mut two_scorer = Scorer::from_code_encoder(Arc::clone(&encoder), query)?;
+        let (two_scores, _) = cold::score(&two_corpus, &mut two_scorer, &mut None)?;
+
+        assert_eq!(single_corpus.len(), two_corpus.len());
+        assert!(single_corpus.source_snapshot == two_corpus.source_snapshot);
+        assert_eq!(
+            single_scores.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            two_scores.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
         );
         Ok(())
     }

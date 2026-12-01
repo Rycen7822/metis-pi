@@ -10,10 +10,9 @@ import { HOME_DIR, scanOptOutReason } from "../native/paths.ts";
 import type { SearchRuntime } from "../session.ts";
 import { safeText, toolBullet } from "../../presentation/terminal-text.ts";
 import { CollapsedText, renderTextResult } from "../ui/render.ts";
+import { DIAGNOSTIC_BYTES, runSemanticRpcWithFallback, WIRE_BYTES, type SemanticWireResult } from "./semantic-client.ts";
 
 const OUTPUT_BYTES = 50_000;
-const WIRE_BYTES = 16 << 20;
-const DIAGNOSTIC_BYTES = 16 << 10;
 export const semanticSchema = Type.Object({
   query: Type.String({ minLength: 1,
     description: "Natural-language description or concept to locate. "
@@ -68,14 +67,15 @@ export function createSemanticAction(runtime: SearchRuntime, toolName: string): 
       )), timeoutSeconds * 1000);
       const requestSignal = AbortSignal.any([combined, deadline.signal]);
       try {
-        await ensureSemanticRuntime(path.resolve(getAgentDir()), requestSignal);
+        const agentDir = path.resolve(getAgentDir());
+        await ensureSemanticRuntime(agentDir, requestSignal);
         runtime.assertCurrent(scope);
         requestSignal.throwIfAborted();
         // Automatic first-time setup can be long; read mutable budget policy only when dispatching.
         const { selection, idleTimeoutSeconds } = loadSemanticRequestSettings();
         const model = params.model ?? "auto", limit = params.limit ?? 5;
-        const wire = await runSemanticCli(root, scope.cwd, params.query, model, limit,
-          timeoutSeconds, JSON.stringify(selection), idleTimeoutSeconds, requestSignal);
+        const wire = await runSemanticSearch(root, scope.cwd, params.query, model, limit,
+          timeoutSeconds, JSON.stringify(selection), idleTimeoutSeconds, agentDir, requestSignal);
         runtime.assertCurrent(scope);
         requestSignal.throwIfAborted();
         const chunks = parseChunks(wire.stdout, limit);
@@ -116,10 +116,24 @@ export function createSemanticAction(runtime: SearchRuntime, toolName: string): 
   };
 }
 
+async function runSemanticSearch(root: string, cwd: string, query: string, model: string, limit: number,
+  timeoutSeconds: number, policy: string, idleTimeoutSeconds: number,
+  agentDir: string, signal: AbortSignal): Promise<SemanticWireResult> {
+  signal.throwIfAborted();
+  if (process.platform !== "linux" || process.arch !== "x64") {
+    throw new Error("The semantic CPU runtime currently requires Linux x64; no alternate backend is selected.");
+  }
+  return runSemanticRpcWithFallback(
+    { root, cwd, query, model, limit, timeoutSeconds, policy, idleTimeoutSeconds, agentDir, signal },
+    () => runSemanticCli(root, cwd, query, model, limit, timeoutSeconds, policy, idleTimeoutSeconds, agentDir, signal),
+  );
+}
+
 /** Own only the IPC client's process group. Its disconnect cancels its request;
  * the detached same-user service and other clients are never killed here. */
 function runSemanticCli(root: string, cwd: string, query: string, model: string, limit: number,
-  timeoutSeconds: number, policy: string, idleTimeoutSeconds: number, signal: AbortSignal): Promise<{ stdout: string; stderr: string }> {
+  timeoutSeconds: number, policy: string, idleTimeoutSeconds: number,
+  agentDir: string, signal: AbortSignal): Promise<SemanticWireResult> {
   signal.throwIfAborted();
   if (process.platform !== "linux" || process.arch !== "x64") {
     throw new Error("The semantic CPU runtime currently requires Linux x64; no alternate backend is selected.");
@@ -136,7 +150,7 @@ function runSemanticCli(root: string, cwd: string, query: string, model: string,
     ], {
       cwd, detached: true, stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, SGREP_RUNTIME_DIR: runtimeDir, SGREP_CACHE_POLICY_REQUEST: policy,
-        METIS_SEMANTIC_AGENT_DIR: path.resolve(getAgentDir()) },
+        METIS_SEMANTIC_AGENT_DIR: agentDir },
     });
     const output: Buffer[] = [], errors: Buffer[] = [];
     let size = 0, errorSize = 0, failure: unknown, killTimer: ReturnType<typeof setTimeout> | undefined;

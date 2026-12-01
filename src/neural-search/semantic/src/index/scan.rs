@@ -1,3 +1,4 @@
+mod bnb;
 mod parallel;
 
 use super::{
@@ -12,7 +13,7 @@ use crate::{
     Result,
     chunk::Chunk,
     lexical::{ExactIdentifierMatcher, exact_identifier_pattern},
-    models::{DocumentVector, ModelKind},
+    models::{CODE_EMBEDDING_DIMENSION, DocumentVector, ModelKind, blink},
     source::snapshot::LaneBudget,
 };
 use std::collections::HashSet;
@@ -27,6 +28,7 @@ pub(crate) struct ScopeScan<'a> {
     lexical: Vec<f64>,
     exact_pattern: Option<ExactIdentifierMatcher>,
     exact: HashSet<usize>,
+    v09_lexical_done: bool,
     average_length: f64,
     released: usize,
     next_id: usize,
@@ -68,6 +70,7 @@ impl ScopeIndex {
             lexical,
             exact_pattern,
             exact: HashSet::new(),
+            v09_lexical_done: false,
             average_length: (self.total_length as f64 / self.count.max(1) as f64).max(1.0),
             released: 0,
             next_id: 0,
@@ -188,6 +191,24 @@ impl<'a> ScopeScan<'a> {
         self.index.count - self.next_id
     }
 
+    fn ensure_v09_lexical(&mut self, v09: &format09::Format09, budget: &LaneBudget) -> Result<()> {
+        if self.v09_lexical_done {
+            return Ok(());
+        }
+        let count = self.index.count;
+        v09.score_lexical(
+            &self.index.map,
+            count,
+            self.average_length,
+            &mut self.lexical,
+        )?;
+        if let Some(matcher) = &self.exact_pattern {
+            self.exact = v09.exact_matches(&self.index.map, count, matcher, budget)?;
+        }
+        self.v09_lexical_done = true;
+        Ok(())
+    }
+
     pub fn next_vector<T>(
         &mut self,
         use_vector: impl FnOnce(DocumentVector<'_>) -> Result<T>,
@@ -252,23 +273,72 @@ impl<'a> ScopeScan<'a> {
         Ok(result)
     }
 
+    pub(crate) fn code_scores_for_ranking(
+        &mut self,
+        query: &[f32; CODE_EMBEDDING_DIMENSION],
+        budget: &LaneBudget,
+        exact_all: bool,
+        mut accepted: impl FnMut(),
+    ) -> Result<(Vec<f64>, bool)> {
+        if self.index.model != ModelKind::Code {
+            return Err("index model representation mismatch".into());
+        }
+        let use_bnb = matches!(self.index.format, IndexFormat::V09(_))
+            && !exact_all
+            && self.index.count > bnb::TOP_K
+            && blink::has_fast_cosine();
+        let eps = use_bnb
+            .then(|| blink::approx_error_bound(query))
+            .flatten();
+        let (IndexFormat::V09(v09), Some(eps)) = (&self.index.format, eps) else {
+            let scores = self.code_scores(
+                budget,
+                |vector| match vector {
+                    DocumentVector::Code(values) => Ok(blink::cached_cosine(values, query)),
+                    _ => Err("index model representation mismatch".into()),
+                },
+                accepted,
+            )?;
+            return Ok((scores, false));
+        };
+        self.ensure_v09_lexical(v09, budget)?;
+        let count = self.index.count;
+        let vectors_offset = v09.vector_end_offset(0) - format09::CODE_VECTOR_BYTES;
+        let vectors =
+            &self.index.map[vectors_offset..vectors_offset + count * format09::CODE_VECTOR_BYTES];
+        let mut released = vectors_offset;
+        let (scores, pruned, workers, batches) = bnb::branch_and_bound_code_vectors(
+            vectors,
+            count,
+            query,
+            eps,
+            &self.lexical,
+            &self.exact,
+            budget,
+            |end_id| {
+                pages::consumed(
+                    &self.index.map,
+                    &mut released,
+                    vectors_offset + end_id * format09::CODE_VECTOR_BYTES,
+                )
+            },
+        )?;
+        for _ in 0..count {
+            accepted();
+        }
+        self.next_id = count;
+        self.workers = workers;
+        self.batches = batches;
+        Ok((scores, pruned))
+    }
+
     pub fn finish(mut self, budget: &LaneBudget) -> Result<ScannedScope<'a>> {
         let index = self.index;
         if self.remaining() != 0 {
             return Err("incomplete index scan".into());
         }
         match &index.format {
-            IndexFormat::V09(v09) => {
-                v09.score_lexical(
-                    &index.map,
-                    index.count,
-                    self.average_length,
-                    &mut self.lexical,
-                )?;
-                if let Some(matcher) = &self.exact_pattern {
-                    self.exact = v09.exact_matches(&index.map, index.count, matcher, budget)?;
-                }
-            }
+            IndexFormat::V09(v09) => self.ensure_v09_lexical(v09, budget)?,
             IndexFormat::Legacy(_) => {
                 if let Some(statistics) = self.statistics {
                     statistics
@@ -277,7 +347,7 @@ impl<'a> ScopeScan<'a> {
                 }
             }
         }
-        pages::release(&index.map, 0, index.map.len())?;
+        pages::release_if_large(&index.map, 0, index.map.len())?;
         Ok(ScannedScope {
             lexical: self.lexical,
             exact: self.exact,
@@ -320,18 +390,20 @@ impl ScopeChunks<'_> {
                 (chunk, range)
             }
         };
-        // Coalesce mapped-page releases across ranked reads while bounding resident views.
-        let dirty = match self.dirty {
-            Some((start, end)) => (start.min(range.start), end.max(range.end)),
-            None => (range.start, range.end),
-        };
-        self.touched = self.touched.saturating_add(range.len());
-        if self.touched >= pages::WINDOW {
-            pages::release(&index.map, dirty.0, dirty.1)?;
-            self.dirty = None;
-            self.touched = 0;
-        } else {
-            self.dirty = Some(dirty);
+        // Coalesce mapped-page releases across ranked reads for large (>KEEP_MAPPED_LIMIT) maps.
+        if index.map.len() > pages::KEEP_MAPPED_LIMIT {
+            let dirty = match self.dirty {
+                Some((start, end)) => (start.min(range.start), end.max(range.end)),
+                None => (range.start, range.end),
+            };
+            self.touched = self.touched.saturating_add(range.len());
+            if self.touched >= pages::WINDOW {
+                pages::release(&index.map, dirty.0, dirty.1)?;
+                self.dirty = None;
+                self.touched = 0;
+            } else {
+                self.dirty = Some(dirty);
+            }
         }
         Ok(chunk)
     }
@@ -339,7 +411,7 @@ impl ScopeChunks<'_> {
     pub fn release(&mut self) -> Result<()> {
         if self.dirty.take().is_some() {
             self.touched = 0;
-            pages::release(&self.index.map, 0, self.index.map.len())?;
+            pages::release_if_large(&self.index.map, 0, self.index.map.len())?;
         }
         Ok(())
     }

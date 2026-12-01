@@ -1236,6 +1236,21 @@ impl BlockCache {
     }
 }
 
+trait ReserveOutput {
+    fn reserve_exact(&mut self, _total_bytes: u64) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl ReserveOutput for BudgetFile {
+    fn reserve_exact(&mut self, total_bytes: u64) -> io::Result<()> {
+        BudgetFile::reserve_exact(self, total_bytes)
+    }
+}
+
+#[cfg(test)]
+impl ReserveOutput for std::io::Cursor<Vec<u8>> {}
+
 struct TermBuilder {
     term: String,
     last_doc: u32,
@@ -1534,14 +1549,46 @@ impl Writer09 {
         self.push_counts(doc_id, words, counts)
     }
 
-    fn write_body<W: Write>(
+    fn exact_total_bytes(&self, pos: u64, pad: usize, meta_len: usize) -> Result<u64> {
+        let add = |acc: u64, n: u64| -> Result<u64> {
+            acc.checked_add(n)
+                .ok_or_else(|| scratch_limit("format09 output size overflow"))
+        };
+        let mul = |count: usize, stride: usize| -> Result<u64> {
+            (count as u64)
+                .checked_mul(stride as u64)
+                .ok_or_else(|| scratch_limit("format09 output size overflow"))
+        };
+        let mut total = add(pos, pad as u64)?;
+        total = add(total, self.vectors.len() as u64)?;
+        total = add(total, mul(self.doc_lens.len(), 4)?)?;
+        for tb in &self.terms {
+            total = add(total, tb.term.len() as u64)?;
+            total = add(total, tb.postings.len() as u64)?;
+        }
+        total = add(total, mul(self.terms.len(), TERM_ENTRY_BYTES)?)?;
+        total = add(total, mul(self.paths.len(), 4)?)?;
+        for path in &self.paths {
+            total = add(total, path.len() as u64)?;
+        }
+        total = add(total, mul(self.blocks.len(), BLOCK_ENTRY_BYTES)?)?;
+        total = add(total, mul(self.chunk_locs.len(), CHUNK_LOC_BYTES)?)?;
+        total = add(total, meta_len as u64)?;
+        add(total, 4)
+    }
+
+    fn write_body<W: Write + ReserveOutput>(
         &mut self,
         hashed: &mut HashedOutput<W>,
         metadata: &Metadata,
     ) -> Result<[u64; 13]> {
         self.flush_block(hashed)?;
+        let (meta_compressed, meta_raw_len, meta_bytes) =
+            encode_metadata(metadata, &mut self.zstd)?;
         let pos = hashed.stream_position()?;
         let pad = ((64 - (pos % 64)) % 64) as usize;
+        let total_bytes = self.exact_total_bytes(pos, pad, meta_bytes.len())?;
+        hashed.inner.reserve_exact(total_bytes)?;
         if pad > 0 {
             hashed.write_all(&[0u8; 64][..pad])?;
         }
@@ -1630,11 +1677,10 @@ impl Writer09 {
             hashed.write_all(&entry)?;
         }
 
-        let (meta_compressed, meta_raw_len, meta_bytes) =
-            encode_metadata(metadata, &mut self.zstd)?;
         write_chunked(hashed, &meta_bytes)?;
         hashed.flush_buffer()?;
         let payload_end = hashed.stream_position()?;
+        debug_assert_eq!(payload_end + 4, total_bytes);
 
         let flags = u64::from(model_tag(self.kind))
             | (u64::from(metadata.prose_only) << 8)
@@ -2037,6 +2083,86 @@ mod tests {
         bad_hdr[120] = 1;
         assert!(Format09::parse_header(&bad_hdr, &[]).is_err());
 
+        Ok(())
+    }
+
+    struct RecordingReserveCursor {
+        inner: Cursor<Vec<u8>>,
+        reserved: Vec<u64>,
+    }
+
+    impl Write for RecordingReserveCursor {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl ReserveOutput for RecordingReserveCursor {
+        fn reserve_exact(&mut self, total_bytes: u64) -> io::Result<()> {
+            self.reserved.push(total_bytes);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_body_prereserves_exact_final_file_size_once() -> Result<()> {
+        let chunks = vec![
+            Chunk::new("src/a.rs".into(), 1, 5, "fn alpha_beta() { gamma(); }".into()),
+            Chunk::new("src/b.rs".into(), 6, 12, "fn gamma_delta() { alpha(); }".into()),
+        ];
+        let code_vecs = vec![[f16::from_f32(0.25); CODE_EMBEDDING_DIMENSION]; chunks.len()];
+        let text_vecs = vec![([f16::from_f32(0.5); TEXT_EMBEDDING_DIMENSION], 1.5); chunks.len()];
+
+        for (kind, count) in [
+            (ModelKind::Code, 0usize),
+            (ModelKind::Code, chunks.len()),
+            (ModelKind::Text, chunks.len()),
+        ] {
+            let mut backing = RecordingReserveCursor {
+                inner: Cursor::new(vec![0u8; SCOPE_HEADER_BYTES]),
+                reserved: Vec::new(),
+            };
+            backing.inner.seek(SeekFrom::Start(SCOPE_HEADER_BYTES as u64))?;
+            let mut hashed = HashedOutput::new(backing, SCOPE_HEADER_BYTES as u64);
+            let mut writer = Writer09::new(kind)?;
+            for i in 0..count {
+                match kind {
+                    ModelKind::Code => {
+                        writer.append(&mut hashed, &chunks[i], DocumentVector::Code(&code_vecs[i]))?;
+                    }
+                    ModelKind::Text => {
+                        let (ref v, inv) = text_vecs[i];
+                        writer.append(
+                            &mut hashed,
+                            &chunks[i],
+                            DocumentVector::Text {
+                                values: v,
+                                inverse_norm: inv,
+                            },
+                        )?;
+                    }
+                }
+            }
+            let metadata = Metadata {
+                source_snapshot: SourceSnapshot {
+                    scope: b"/tmp/exact-reserve".to_vec(),
+                    files: vec![SourceFileDigest {
+                        path: b"src/a.rs".to_vec(),
+                        digest: [0x33; 32],
+                    }],
+                },
+                artifact: serde_json::json!({"contract": "test"}),
+                kind: model_tag(kind),
+                prose_only: kind == ModelKind::Text,
+            };
+            let fields = writer.write_body(&mut hashed, &metadata)?;
+            let expected_final = fields[9] + 4;
+            assert_eq!(hashed.inner.reserved, vec![expected_final]);
+            assert_eq!(hashed.position + 4, expected_final);
+        }
         Ok(())
     }
 }

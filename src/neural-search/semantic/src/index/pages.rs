@@ -6,8 +6,9 @@ use memmap2::{Mmap, UncheckedAdvice};
 use std::thread;
 
 pub(super) const WINDOW: usize = 8 << 20;
-// Indexes within this limit stay mapped across open -> validate -> scan so pages
-// fault once; ScopeScan still releases incrementally via `consumed` and `finish`.
+// Indexes within this limit stay mapped across open -> validate -> scan and across
+// daemon VerifiedHandleCache hits so resident PTEs fault once; larger indexes release
+// pages incrementally via `consumed` and `release_if_large`.
 pub(super) const KEEP_MAPPED_LIMIT: usize = 64 << 20;
 const PARALLEL_CRC_MIN_BYTES: usize = 1 << 20;
 const CRC_STEP: usize = 4 << 20;
@@ -33,15 +34,158 @@ pub(super) fn release(map: &Mmap, start: usize, end: usize) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn release_if_large(map: &Mmap, start: usize, end: usize) -> Result<()> {
+    if map.len() > KEEP_MAPPED_LIMIT {
+        release(map, start, end)?;
+    }
+    Ok(())
+}
+
 pub(super) fn consumed(map: &Mmap, cursor: &mut usize, end: usize) -> Result<()> {
-    if end.saturating_sub(*cursor) >= WINDOW {
+    if map.len() > KEEP_MAPPED_LIMIT && end.saturating_sub(*cursor) >= WINDOW {
         release(map, *cursor, end)?;
         *cursor = end;
     }
     Ok(())
 }
 
+#[cfg(target_arch = "x86_64")]
+fn has_vpclmulqdq() -> bool {
+    is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("vpclmulqdq")
+        && is_x86_feature_detected!("pclmulqdq")
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,vpclmulqdq,pclmulqdq")]
+unsafe fn crc32_vpclmulqdq(initial: u32, data: &[u8]) -> u32 {
+    use std::arch::x86_64::{
+        __m256i, _mm_and_si128, _mm_clmulepi64_si128, _mm_extract_epi32, _mm_set_epi32,
+        _mm_set_epi64x, _mm_srli_si128, _mm_xor_si128, _mm256_castsi256_si128,
+        _mm256_clmulepi64_epi128, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set_epi32,
+        _mm256_set_epi64x, _mm256_xor_si256,
+    };
+
+    #[target_feature(enable = "avx2,vpclmulqdq")]
+    unsafe fn fold_ymm(acc: __m256i, next: __m256i, rk: __m256i) -> __m256i {
+        let lo = _mm256_clmulepi64_epi128::<0x00>(acc, rk);
+        let hi = _mm256_clmulepi64_epi128::<0x11>(acc, rk);
+        _mm256_xor_si256(_mm256_xor_si256(lo, hi), next)
+    }
+
+    debug_assert!(data.len() >= 256 && data.len().is_multiple_of(256));
+    let mut ptr = data.as_ptr();
+    let end = unsafe { ptr.add(data.len()) };
+
+    let init = _mm256_set_epi32(0, 0, 0, 0, 0, 0, 0, (!initial) as i32);
+    let mut x0 = _mm256_xor_si256(unsafe { _mm256_loadu_si256(ptr.cast()) }, init);
+    let mut x1 = unsafe { _mm256_loadu_si256(ptr.add(32).cast()) };
+    let mut x2 = unsafe { _mm256_loadu_si256(ptr.add(64).cast()) };
+    let mut x3 = unsafe { _mm256_loadu_si256(ptr.add(96).cast()) };
+    let mut x4 = unsafe { _mm256_loadu_si256(ptr.add(128).cast()) };
+    let mut x5 = unsafe { _mm256_loadu_si256(ptr.add(160).cast()) };
+    let mut x6 = unsafe { _mm256_loadu_si256(ptr.add(192).cast()) };
+    let mut x7 = unsafe { _mm256_loadu_si256(ptr.add(224).cast()) };
+    ptr = unsafe { ptr.add(256) };
+
+    let rk_2048 = _mm256_set_epi64x(
+        0x1322d1430_u64 as i64,
+        0x11542778a_u64 as i64,
+        0x1322d1430_u64 as i64,
+        0x11542778a_u64 as i64,
+    );
+    while ptr < end {
+        x0 = unsafe { fold_ymm(x0, _mm256_loadu_si256(ptr.cast()), rk_2048) };
+        x1 = unsafe { fold_ymm(x1, _mm256_loadu_si256(ptr.add(32).cast()), rk_2048) };
+        x2 = unsafe { fold_ymm(x2, _mm256_loadu_si256(ptr.add(64).cast()), rk_2048) };
+        x3 = unsafe { fold_ymm(x3, _mm256_loadu_si256(ptr.add(96).cast()), rk_2048) };
+        x4 = unsafe { fold_ymm(x4, _mm256_loadu_si256(ptr.add(128).cast()), rk_2048) };
+        x5 = unsafe { fold_ymm(x5, _mm256_loadu_si256(ptr.add(160).cast()), rk_2048) };
+        x6 = unsafe { fold_ymm(x6, _mm256_loadu_si256(ptr.add(192).cast()), rk_2048) };
+        x7 = unsafe { fold_ymm(x7, _mm256_loadu_si256(ptr.add(224).cast()), rk_2048) };
+        ptr = unsafe { ptr.add(256) };
+    }
+
+    let rk_1024 = _mm256_set_epi64x(
+        0x14a7fe880_u64 as i64,
+        0x1e88ef372_u64 as i64,
+        0x14a7fe880_u64 as i64,
+        0x1e88ef372_u64 as i64,
+    );
+    x4 = unsafe { fold_ymm(x0, x4, rk_1024) };
+    x5 = unsafe { fold_ymm(x1, x5, rk_1024) };
+    x6 = unsafe { fold_ymm(x2, x6, rk_1024) };
+    x7 = unsafe { fold_ymm(x3, x7, rk_1024) };
+
+    let rk_512 = _mm256_set_epi64x(
+        0x1c6e41596_u64 as i64,
+        0x154442bd4_u64 as i64,
+        0x1c6e41596_u64 as i64,
+        0x154442bd4_u64 as i64,
+    );
+    x6 = unsafe { fold_ymm(x4, x6, rk_512) };
+    x7 = unsafe { fold_ymm(x5, x7, rk_512) };
+
+    let rk_256 = _mm256_set_epi64x(
+        0x15a546366_u64 as i64,
+        0x0f1da05aa_u64 as i64,
+        0x15a546366_u64 as i64,
+        0x0f1da05aa_u64 as i64,
+    );
+    let y = unsafe { fold_ymm(x6, x7, rk_256) };
+
+    let lo128 = _mm256_castsi256_si128(y);
+    let hi128 = _mm256_extracti128_si256::<1>(y);
+    let rk_128 = _mm_set_epi64x(0x0ccaa009e_u64 as i64, 0x1751997d0_u64 as i64);
+    let x = _mm_xor_si128(
+        _mm_xor_si128(
+            _mm_clmulepi64_si128::<0x00>(lo128, rk_128),
+            _mm_clmulepi64_si128::<0x11>(lo128, rk_128),
+        ),
+        hi128,
+    );
+
+    let low32_mask = _mm_set_epi32(0, 0, 0, -1);
+    let x64 = _mm_xor_si128(
+        _mm_clmulepi64_si128::<0x10>(x, rk_128),
+        _mm_srli_si128::<8>(x),
+    );
+    let k5 = _mm_set_epi64x(0, 0x163cd6124_u64 as i64);
+    let x64 = _mm_xor_si128(
+        _mm_clmulepi64_si128::<0x00>(_mm_and_si128(x64, low32_mask), k5),
+        _mm_srli_si128::<4>(x64),
+    );
+
+    let barrett = _mm_set_epi64x(0x1db710641_u64 as i64, 0x1f7011641_u64 as i64);
+    let q = _mm_clmulepi64_si128::<0x00>(_mm_and_si128(x64, low32_mask), barrett);
+    let p = _mm_clmulepi64_si128::<0x10>(_mm_and_si128(q, low32_mask), barrett);
+    let state = _mm_extract_epi32::<1>(_mm_xor_si128(x64, p)) as u32;
+    !state
+}
+
 fn hash_serial(data: &[u8]) -> Result<crc32fast::Hasher> {
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 256 && has_vpclmulqdq() {
+        let mut crc = 0u32;
+        let mut total_len = 0u64;
+        for chunk in data.chunks(CRC_STEP) {
+            request::check()?;
+            let processed = (chunk.len() / 256) * 256;
+            if processed >= 256 {
+                // SAFETY: has_vpclmulqdq() verified AVX2 + VPCLMULQDQ + PCLMULQDQ,
+                // and processed is a non-zero multiple of 256 within chunk.
+                crc = unsafe { crc32_vpclmulqdq(crc, &chunk[..processed]) };
+                total_len += processed as u64;
+            }
+            if processed < chunk.len() {
+                let mut tail = crc32fast::Hasher::new_with_initial(crc);
+                tail.update(&chunk[processed..]);
+                crc = tail.finalize();
+                total_len += (chunk.len() - processed) as u64;
+            }
+        }
+        return Ok(crc32fast::Hasher::new_with_initial_len(crc, total_len));
+    }
     let mut hasher = crc32fast::Hasher::new();
     for chunk in data.chunks(CRC_STEP) {
         request::check()?;
@@ -157,6 +301,40 @@ mod tests {
         let mut combined = hash_slice(&data[..CRC_STEP], 1)?;
         combined.combine(&hash_slice(&data[CRC_STEP..], 4)?);
         assert_eq!(combined.finalize(), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn vpclmulqdq_crc32_matches_crc32fast_exhaustively() -> Result<()> {
+        let max_len = 2048 + 64;
+        let data: Vec<u8> = (0usize..max_len)
+            .map(|i| ((i.wrapping_mul(197) ^ (i >> 3) ^ 0x5a) & 0xff) as u8)
+            .collect();
+        for len in 0..=1030 {
+            let expected = crc32fast::hash(&data[..len]);
+            let actual = hash_serial(&data[..len])?.finalize();
+            assert_eq!(actual, expected, "len={len}");
+        }
+        // Test unaligned starts and non-zero initial CRCs directly.
+        #[cfg(target_arch = "x86_64")]
+        if has_vpclmulqdq() {
+            for offset in 0..64 {
+                for blocks in [1usize, 2, 3, 4, 7] {
+                    let len = blocks * 256;
+                    let slice = &data[offset..offset + len];
+                    for initial in [0u32, 1, 0x1234_5678, 0xffff_ffff] {
+                        let mut ref_h = crc32fast::Hasher::new_with_initial(initial);
+                        ref_h.update(slice);
+                        let actual = unsafe { crc32_vpclmulqdq(initial, slice) };
+                        assert_eq!(
+                            actual,
+                            ref_h.finalize(),
+                            "offset={offset} len={len} initial={initial:#x}"
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -186,8 +186,30 @@ impl SourceSnapshot {
         max_workers: usize,
         abort: Option<&AtomicBool>,
     ) -> Result<Self> {
+        Self::capture_budgeted_inner(scope, exclude, max_workers, abort, None)
+    }
+
+    pub(crate) fn capture_budgeted_with_dirs(
+        scope: &Path,
+        exclude: &(impl Fn(&Path) -> bool + Sync),
+        max_workers: usize,
+        abort: Option<&AtomicBool>,
+    ) -> Result<(Self, Vec<PathBuf>)> {
+        let mut dirs = Vec::new();
+        let snapshot =
+            Self::capture_budgeted_inner(scope, exclude, max_workers, abort, Some(&mut dirs))?;
+        Ok((snapshot, dirs))
+    }
+
+    fn capture_budgeted_inner(
+        scope: &Path,
+        exclude: &(impl Fn(&Path) -> bool + Sync),
+        max_workers: usize,
+        abort: Option<&AtomicBool>,
+        dirs: Option<&mut Vec<PathBuf>>,
+    ) -> Result<Self> {
         let workers = max_workers.max(1);
-        let (root, files) = discover_files_budgeted(scope, exclude, workers, abort)?;
+        let (root, files) = discover_files_budgeted_inner(scope, exclude, workers, abort, dirs)?;
         // Amortize scoped thread startup without adding a persistent I/O pool.
         let stamps = if files.len() < PARALLEL_FILE_THRESHOLD || workers == 1 {
             capture_partition(root, &files, abort)?
@@ -257,6 +279,7 @@ struct WalkCollector<'a, F> {
     control: Option<Arc<request::Control>>,
     abort: Option<&'a AtomicBool>,
     files: &'a Mutex<Vec<PathBuf>>,
+    dirs: Option<&'a Mutex<Vec<PathBuf>>>,
     error: &'a Mutex<Option<Box<dyn std::error::Error + Send + Sync>>>,
 }
 
@@ -266,8 +289,10 @@ struct WalkLane<'a, F> {
     control: Option<Arc<request::Control>>,
     abort: Option<&'a AtomicBool>,
     files: &'a Mutex<Vec<PathBuf>>,
+    dirs: Option<&'a Mutex<Vec<PathBuf>>>,
     error: &'a Mutex<Option<Box<dyn std::error::Error + Send + Sync>>>,
     local: Vec<PathBuf>,
+    local_dirs: Vec<PathBuf>,
 }
 
 impl<'s, F: Fn(&Path) -> bool + Sync> ParallelVisitorBuilder<'s> for WalkCollector<'s, F> {
@@ -278,8 +303,10 @@ impl<'s, F: Fn(&Path) -> bool + Sync> ParallelVisitorBuilder<'s> for WalkCollect
             control: self.control.clone(),
             abort: self.abort,
             files: self.files,
+            dirs: self.dirs,
             error: self.error,
             local: Vec::new(),
+            local_dirs: Vec::new(),
         })
     }
 }
@@ -306,7 +333,12 @@ impl<F: Fn(&Path) -> bool + Sync> ParallelVisitor for WalkLane<'_, F> {
         }
         match entry {
             Ok(entry) => {
-                if let Some(rel) = entry_relative(self.root, &entry)
+                if self.dirs.is_some()
+                    && entry.file_type().is_some_and(|ft| ft.is_dir())
+                    && !(self.exclude)(entry.path())
+                {
+                    self.local_dirs.push(entry.path().to_path_buf());
+                } else if let Some(rel) = entry_relative(self.root, &entry)
                     && !(self.exclude)(entry.path())
                 {
                     self.local.push(rel);
@@ -325,14 +357,31 @@ impl<F> Drop for WalkLane<'_, F> {
             let mut out = self.files.lock().unwrap_or_else(|e| e.into_inner());
             out.append(&mut self.local);
         }
+        if !self.local_dirs.is_empty()
+            && let Some(dirs) = self.dirs
+        {
+            let mut out = dirs.lock().unwrap_or_else(|e| e.into_inner());
+            out.append(&mut self.local_dirs);
+        }
     }
 }
 
+#[cfg(test)]
 fn discover_files_budgeted<'a>(
     path: &'a Path,
     exclude: &(impl Fn(&Path) -> bool + Sync),
     workers: usize,
     abort: Option<&AtomicBool>,
+) -> Result<(&'a Path, Vec<PathBuf>)> {
+    discover_files_budgeted_inner(path, exclude, workers, abort, None)
+}
+
+fn discover_files_budgeted_inner<'a>(
+    path: &'a Path,
+    exclude: &(impl Fn(&Path) -> bool + Sync),
+    workers: usize,
+    abort: Option<&AtomicBool>,
+    mut dirs: Option<&mut Vec<PathBuf>>,
 ) -> Result<(&'a Path, Vec<PathBuf>)> {
     check_active(abort)?;
     if !path.is_dir() {
@@ -354,7 +403,12 @@ fn discover_files_budgeted<'a>(
             check_active(abort)?;
             match entry {
                 Ok(entry) => {
-                    if let Some(rel) = entry_relative(root, &entry)
+                    if let Some(dir_out) = dirs.as_deref_mut()
+                        && entry.file_type().is_some_and(|ft| ft.is_dir())
+                        && !exclude(entry.path())
+                    {
+                        dir_out.push(entry.path().to_path_buf());
+                    } else if let Some(rel) = entry_relative(root, &entry)
                         && !exclude(entry.path())
                     {
                         collected.push(rel);
@@ -367,6 +421,7 @@ fn discover_files_budgeted<'a>(
         collected
     } else {
         let collected = Mutex::new(Vec::new());
+        let collected_dirs = dirs.as_ref().map(|_| Mutex::new(Vec::new()));
         let error = Mutex::new(None);
         let control = request::current().map(|ctx| ctx.control.clone());
         let mut collector = WalkCollector {
@@ -375,6 +430,7 @@ fn discover_files_budgeted<'a>(
             control,
             abort,
             files: &collected,
+            dirs: collected_dirs.as_ref(),
             error: &error,
         };
         let mut builder = walk_builder(root);
@@ -382,6 +438,9 @@ fn discover_files_budgeted<'a>(
         builder.build_parallel().visit(&mut collector);
         if let Some(err) = error.into_inner().unwrap_or_else(|e| e.into_inner()) {
             return Err(err);
+        }
+        if let (Some(dir_out), Some(found)) = (dirs, collected_dirs) {
+            dir_out.append(&mut found.into_inner().unwrap_or_else(|e| e.into_inner()));
         }
         collected.into_inner().unwrap_or_else(|e| e.into_inner())
     };
@@ -393,11 +452,40 @@ fn discover_files_budgeted<'a>(
     Ok((root, files))
 }
 
+pub(crate) fn discover_dirs(
+    path: &Path,
+    exclude: &(impl Fn(&Path) -> bool + Sync),
+    max_dirs: usize,
+    abort: Option<&AtomicBool>,
+) -> Result<Option<Vec<PathBuf>>> {
+    check_active(abort)?;
+    if !path.is_dir() {
+        return Ok(Some(Vec::new()));
+    }
+    let mut dirs = Vec::new();
+    for entry in walk_builder(path).build() {
+        check_active(abort)?;
+        match entry {
+            Ok(entry) => {
+                if entry.file_type().is_some_and(|ft| ft.is_dir()) && !exclude(entry.path()) {
+                    if dirs.len() >= max_dirs {
+                        return Ok(None);
+                    }
+                    dirs.push(entry.path().to_path_buf());
+                }
+            }
+            Err(err) if err.is_partial() => continue,
+            Err(err) => return Err(walk_error(err)),
+        }
+    }
+    Ok(Some(dirs))
+}
+
 pub(crate) fn discover_files<'a>(
     path: &'a Path,
     exclude: &(impl Fn(&Path) -> bool + Sync),
 ) -> Result<(&'a Path, Vec<PathBuf>)> {
-    discover_files_budgeted(path, exclude, 1, None)
+    discover_files_budgeted_inner(path, exclude, 1, None, None)
 }
 
 #[cfg(test)]

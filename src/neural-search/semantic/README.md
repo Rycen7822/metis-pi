@@ -13,9 +13,12 @@ The runtime targets Linux x64 with glibc 2.39+ and uses Rust plus prepared model
   The warm path treats results as provisional until the complete source snapshot matches. The cold
   path can stop writing an index without restarting document scoring.
 - [`models/`](src/models/) contains asset verification and Blink inference; [`models.rs`](src/models.rs)
-  selects and loads Blink or Bekko. [`source/`](src/source/) owns discovery, chunking and source snapshots.
-- [`index.rs`](src/index.rs) and [`index/`](src/index/) own the on-disk format, scans, record reuse,
-  quota and publication. They do not load encoders, control ranking or parse CLI options.
+  selects and loads Blink or Bekko. [`source/`](src/source/) owns discovery, chunking, source snapshots
+  and Linux `inotify` scope/ledger watchers ([`source/watch.rs`](src/source/watch.rs)).
+- [`index.rs`](src/index.rs) and [`index/`](src/index/) own the on-disk format, resident verified handle
+  caching ([`index/resident.rs`](src/index/resident.rs)), scans (including exact Top-200 branch-and-bound
+  in [`index/scan/bnb.rs`](src/index/scan/bnb.rs)), record reuse, quota and publication. They do not load
+  encoders, control ranking or parse CLI options.
 
 ## Retrieval
 
@@ -56,9 +59,14 @@ models offline before a new installation is selected. On unsupported platforms o
 "$SGREP_RUNTIME_DIR/bin/sgrep" --service-control stop
 ```
 
-One private Unix-socket service per UID/canonical HOME lazily keeps the two encoders resident.
-At most three searches run at once, each with up to four compute lanes; extras wait in a bounded FIFO.
-The shared mode rejects stdin, rg-json, fresh-assets and explicit cache-directory requests.
+One private Unix-socket service per UID/canonical HOME lazily keeps the two encoders, a bounded LRU
+of verified read-only index leases (up to four scopes and 64 MiB mapped bytes), and Linux `inotify`
+scope watchers resident. At most three searches run at once; warm scoring and status keep up to four
+compute lanes per request, while large cold Code builds adaptively scale up to 16 worker lanes divided
+across active requests. Excess requests wait in a bounded FIFO. The Node.js host client connects
+directly over Protocol v2 Unix-domain RPC after verifying socket ownership, permissions and binary
+environment identity, and falls back transparently to spawning the CLI when no matching daemon is
+running. The shared mode rejects stdin, rg-json, fresh-assets and explicit cache-directory requests.
 Per-request cancellation stops discovery, encoding/scanning and publication without stopping peers.
 Idle shutdown starts after the queue and active work drain. After a bundle update, if a prior process
 reports a version mismatch, drain it with `--service-control stop` before retrying.
@@ -72,20 +80,28 @@ Ordinary CLI JSON is a result array. `--json --metis-protocol 1` emits
 Complete indexes store file positions, source fragments, lexical statistics and one FP16 vector per
 chunk. Blink stores 256 values without padding, while Bekko stores 128 values and its inverse norm.
 Cached Blink scoring expands FP16 values in batches and preserves the coordinate order of both
-floating-point accumulations. Format09 (`SGREPS09`) stores contiguous 64-byte-aligned vectors, a
-compact binary inverted index with document lengths, binary source snapshots and 64 KiB Zstd cold
-chunk blocks; natural-language warm hits skip chunk decompression until top-ranked excerpts are
-read, while exact-identifier queries prefilter candidate blocks via a provably exact posting
-superset. Format07 and Format08 indexes remain directly readable, and source-changed Format08
-caches upgrade seamlessly to Format09 on rebuild.
+floating-point accumulations. On x86-64 with AVX2, F16C and FMA, untraced Format09 Code warm scans
+use a provably exact Top-200 branch-and-bound filter with a conservative FP32 reordering error bound
+so every candidate in the ranking union receives its exact ordered FP32 cosine score; traced, stdin
+and ripgrep-augmented requests evaluate exact scores for every chunk. Format09 (`SGREPS09`) stores
+contiguous 64-byte-aligned vectors, a compact binary inverted index with document lengths, binary
+source snapshots and 64 KiB Zstd cold chunk blocks; natural-language warm hits skip chunk
+decompression until top-ranked excerpts are read, while exact-identifier queries prefilter candidate
+blocks via a provably exact posting superset. Indexes up to 64 MiB stay mapped across resident hits;
+larger indexes release consumed pages incrementally. Format07 and Format08 indexes remain directly
+readable, and source-changed Format08 caches upgrade seamlessly to Format09 on rebuild.
 
-Cache hits are provisional until the current complete source snapshot matches; within the request
-compute budget, in-process `ignore` discovery and SHA-256 verification overlap with index open and
-scoring. Cold Blink indexing uses a bounded single-pass parallel pipeline directly into Format09.
-When rebuilding a source-changed code scope, the request can reuse scores of unchanged records or
-records with the same normalized content under the same raw path. This does not change current
-document statistics or ranking. Reuse never crosses a query, scope or verified artifact; ambiguous
-paths or corrupt records fall back to complete evaluation.
+Cache hits are provisional until the current complete source snapshot matches. In the shared daemon,
+Linux `inotify` watchers armed before a full verified snapshot validate unchanged scopes incrementally
+(re-hashing only modified regular files on in-place writes and falling back to full SHA-256 on
+directory, ignore-file, overflow or cap events); standalone CLI runs and watcher fallbacks overlap
+in-process `ignore` discovery and SHA-256 verification with index open and scoring. Cold Blink
+indexing uses a bounded single-pass parallel pipeline (with adaptive lane scaling, parallel metadata
+stat and single exact-size reservation) directly into Format09. When rebuilding a source-changed code
+scope, the request can reuse scores of unchanged records or records with the same normalized content
+under the same raw path. This does not change current document statistics or ranking. Reuse never
+crosses a query, scope or verified artifact; ambiguous paths or corrupt records fall back to complete
+evaluation.
 
 `[neuralSearch.semantic].cacheBudgetMiB` permits 256, 512 and 1024 (default 512). One private ledger
 per canonical HOME covers registered corpus cache roots; model assets are outside the corpus quota.
