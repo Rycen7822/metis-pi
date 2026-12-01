@@ -52,6 +52,8 @@ export interface Goal {
   noProgressTurns: number;
   stallStreak: number;
   gateFailureStreak: number;
+  everyTurnGateFailureStreak: number;
+  onDoneGateFailureStreak: number;
   breakoutUsed: boolean;
   lastBlockedReason?: string;
   lastJudgeVerdict?: GoalJudgeVerdict;
@@ -269,6 +271,9 @@ function normalizeGoal(value: unknown): Goal | null {
     ? raw.lastJudgeReason.trim() : undefined;
   const lastJudgeNextStep = typeof raw.lastJudgeNextStep === "string" && raw.lastJudgeNextStep.trim()
     ? raw.lastJudgeNextStep.trim() : undefined;
+  const legacyGateStreak = normalizeNonNegativeInteger(raw.gateFailureStreak);
+  const everyTurnGateFailureStreak = normalizeNonNegativeInteger(raw.everyTurnGateFailureStreak);
+  const onDoneGateFailureStreak = normalizeNonNegativeInteger(raw.onDoneGateFailureStreak, legacyGateStreak);
   return {
     id: typeof raw.id === "string" && raw.id ? raw.id : randomUUID(),
     revision: Math.max(1, normalizeNonNegativeInteger(raw.revision, 1)),
@@ -283,7 +288,9 @@ function normalizeGoal(value: unknown): Goal | null {
     rounds: normalizeNonNegativeInteger(raw.rounds),
     noProgressTurns: normalizeNonNegativeInteger(raw.noProgressTurns),
     stallStreak: normalizeNonNegativeInteger(raw.stallStreak),
-    gateFailureStreak: normalizeNonNegativeInteger(raw.gateFailureStreak),
+    gateFailureStreak: Math.max(everyTurnGateFailureStreak, onDoneGateFailureStreak),
+    everyTurnGateFailureStreak,
+    onDoneGateFailureStreak,
     breakoutUsed: raw.breakoutUsed === true,
     ...(lastBlockedReason ? { lastBlockedReason } : {}),
     ...(lastJudgeVerdict ? { lastJudgeVerdict } : {}),
@@ -378,6 +385,8 @@ export class GoalState {
       noProgressTurns: 0,
       stallStreak: 0,
       gateFailureStreak: 0,
+      everyTurnGateFailureStreak: 0,
+      onDoneGateFailureStreak: 0,
       breakoutUsed: false,
       judgeParseFailures: 0,
       judgeTransportFailures: 0,
@@ -408,6 +417,8 @@ export class GoalState {
     this.#goal.noProgressTurns = 0;
     this.#goal.stallStreak = 0;
     this.#goal.gateFailureStreak = 0;
+    this.#goal.everyTurnGateFailureStreak = 0;
+    this.#goal.onDoneGateFailureStreak = 0;
     this.#goal.breakoutUsed = false;
     this.#goal.updatedAt = nowSeconds();
   }
@@ -458,6 +469,8 @@ export class GoalState {
     const count = this.#goal.gates.length;
     delete this.#goal.gates;
     this.#goal.gateFailureStreak = 0;
+    this.#goal.everyTurnGateFailureStreak = 0;
+    this.#goal.onDoneGateFailureStreak = 0;
     this.#goal.updatedAt = nowSeconds();
     return count;
   }
@@ -530,12 +543,31 @@ export class GoalState {
     return this.#goal.judgeTransportFailures;
   }
 
+  recordGateResult(mode: GoalGateMode, passed: boolean): number {
+    if (!this.#goal) return 0;
+    if (mode === "every_turn") {
+      this.#goal.everyTurnGateFailureStreak = passed ? 0 : this.#goal.everyTurnGateFailureStreak + 1;
+    } else {
+      this.#goal.onDoneGateFailureStreak = passed ? 0 : this.#goal.onDoneGateFailureStreak + 1;
+    }
+    this.#goal.gateFailureStreak = Math.max(
+      this.#goal.everyTurnGateFailureStreak,
+      this.#goal.onDoneGateFailureStreak,
+    );
+    this.#goal.updatedAt = nowSeconds();
+    return mode === "every_turn"
+      ? this.#goal.everyTurnGateFailureStreak
+      : this.#goal.onDoneGateFailureStreak;
+  }
+
   resetCycleCounters(evidenceCursor?: string): void {
     if (!this.#goal) return;
     this.#goal.rounds = 0;
     this.#goal.noProgressTurns = 0;
     this.#goal.stallStreak = 0;
     this.#goal.gateFailureStreak = 0;
+    this.#goal.everyTurnGateFailureStreak = 0;
+    this.#goal.onDoneGateFailureStreak = 0;
     this.#goal.breakoutUsed = false;
     this.#goal.judgeParseFailures = 0;
     this.#goal.judgeTransportFailures = 0;

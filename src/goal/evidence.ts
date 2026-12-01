@@ -55,6 +55,12 @@ const GOAL_RUNTIME_CUSTOM_TYPES = new Set([
   "metis-tool-catalog",
 ]);
 
+const TURN_BOUNDARY_CUSTOM_TYPES = new Set([
+  "goal-continuation",
+  "goal-agent-edit",
+  "goal-agent-resume",
+]);
+
 const EXTERNAL_FACT_TOOLS = new Set([
   "read",
   "grep",
@@ -188,6 +194,9 @@ export function extractEvidenceWindow(
   for (const entry of slice) {
     const ts = Date.parse(entry.timestamp) || 0;
     if (entry.type === "custom_message") {
+      if (TURN_BOUNDARY_CUSTOM_TYPES.has(entry.customType)) {
+        flushTurn();
+      }
       if (GOAL_RUNTIME_CUSTOM_TYPES.has(entry.customType)) {
         const text = compactText(extractContentText(entry.content), 400);
         if (text) {

@@ -554,7 +554,25 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
       };
       const messages = prefix.filter(m => m.role !== "system");
       const compactedEntries = projected.entries.slice(0, cut);
-      const lastAssistantIdx = compactedEntries.findLastIndex(entry => entry.messages.some(message => message.role === "assistant"));
+      const isSampledAssistant = (message: { role?: unknown; stopReason?: unknown; content?: unknown; usage?: { output?: number } }): boolean => {
+        if (message.role !== "assistant") return false;
+        const stopReason = message.stopReason;
+        if (stopReason !== "error" && stopReason !== "aborted") return true;
+        const content = message.content;
+        const hasContent = Array.isArray(content) && content.some(block =>
+          Boolean(block && typeof block === "object" && (
+            ((block as { type?: unknown; text?: unknown }).type === "text"
+              && typeof (block as { text?: unknown }).text === "string"
+              && (block as { text: string }).text.trim().length > 0)
+            || (block as { type?: unknown }).type === "toolCall"
+            || ((block as { type?: unknown; thinking?: unknown }).type === "thinking"
+              && typeof (block as { thinking?: unknown }).thinking === "string"
+              && (block as { thinking: string }).thinking.trim().length > 0)
+          )));
+        const outputTokens = message.usage?.output ?? 0;
+        return hasContent || outputTokens > 0;
+      };
+      const lastAssistantIdx = compactedEntries.findLastIndex(entry => entry.messages.some(isSampledAssistant));
       const extractUsers = (slice: typeof compactedEntries) => slice.flatMap(entry =>
         entry.sourceEntry.type === "message" && entry.sourceEntry.message.role === "user"
           ? entry.messages.filter(message => message.role === "user") : []);

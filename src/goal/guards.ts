@@ -17,7 +17,9 @@ export type IntraTurnLoopAction =
 export class ToolCallLoopGuard {
   readonly #repeatThreshold: number;
   readonly #invalidToolThreshold: number;
-  #counts = new Map<string, number>();
+  #lastKey: string | undefined;
+  #lastResultDigest: string | undefined;
+  #consecutiveCount = 0;
   #invalidStreak = 0;
   #steered = false;
   #abortedReason: string | undefined;
@@ -28,7 +30,9 @@ export class ToolCallLoopGuard {
   }
 
   reset(): void {
-    this.#counts.clear();
+    this.#lastKey = undefined;
+    this.#lastResultDigest = undefined;
+    this.#consecutiveCount = 0;
     this.#invalidStreak = 0;
     this.#steered = false;
     this.#abortedReason = undefined;
@@ -38,6 +42,9 @@ export class ToolCallLoopGuard {
 
   observe(toolName: string, args: unknown, knownTools?: ReadonlySet<string>): IntraTurnLoopAction {
     if (knownTools && !knownTools.has(toolName)) {
+      this.#lastKey = undefined;
+      this.#lastResultDigest = undefined;
+      this.#consecutiveCount = 0;
       this.#invalidStreak += 1;
       if (this.#invalidStreak >= this.#invalidToolThreshold) {
         return this.#escalate(`repeated unknown/unavailable tool "${toolName}" (${this.#invalidStreak}x in one turn)`);
@@ -47,12 +54,30 @@ export class ToolCallLoopGuard {
     this.#invalidStreak = 0;
 
     const key = `${toolName}:${stableNormalizeArgs(args)}`;
-    const count = (this.#counts.get(key) ?? 0) + 1;
-    this.#counts.set(key, count);
-    if (count >= this.#repeatThreshold) {
-      return this.#escalate(`repeated identical tool call "${toolName}" (${count}x in one turn)`);
+    if (key === this.#lastKey) {
+      this.#consecutiveCount += 1;
+    } else {
+      this.#lastKey = key;
+      this.#lastResultDigest = undefined;
+      this.#consecutiveCount = 1;
+    }
+    if (this.#consecutiveCount >= this.#repeatThreshold) {
+      return this.#escalate(`repeated consecutive identical tool call "${toolName}" (${this.#consecutiveCount}x in one turn)`);
     }
     return { action: "ok" };
+  }
+
+  observeResult(isError: boolean, resultText: string): void {
+    if (!this.#lastKey) return;
+    const digest = createHash("sha256")
+      .update(isError ? "1:" : "0:")
+      .update(resultText.slice(0, 4096))
+      .digest("hex")
+      .slice(0, 16);
+    if (this.#lastResultDigest !== undefined && digest !== this.#lastResultDigest) {
+      this.#consecutiveCount = 1;
+    }
+    this.#lastResultDigest = digest;
   }
 
   #escalate(reason: string): IntraTurnLoopAction {

@@ -91,7 +91,14 @@ export interface JudgeRunnerResult {
   readonly durationMs: number;
   readonly modelId: string;
   readonly aborted: boolean;
+  readonly timedOut?: boolean;
+  readonly transportError?: string;
 }
+
+export type ResolvedJudgeModel =
+  | { readonly status: "ok"; readonly model: Model<Api> }
+  | { readonly status: "none" }
+  | { readonly status: "error"; readonly error: string };
 
 export type JudgeSessionRunner = (request: JudgeRunnerRequest) => Promise<JudgeRunnerResult>;
 
@@ -323,12 +330,24 @@ export function buildSeedHistory(stream: JudgeStreamState): JudgeSeedExchange[] 
   return seed;
 }
 
-export function resolveJudgeModel(ctx: ExtensionContext, config: GoalJudgeConfig): Model<Api> | undefined {
-  if (config.provider && config.model) {
-    const found = ctx.modelRegistry.find(config.provider, config.model);
-    if (found) return found;
+export function resolveJudgeModel(ctx: ExtensionContext, config: GoalJudgeConfig): ResolvedJudgeModel {
+  const provider = config.provider?.trim() ?? "";
+  const model = config.model?.trim() ?? "";
+  if (provider || model) {
+    if (!provider || !model) {
+      return {
+        status: "error",
+        error: "Incomplete [goal.judge] model config: both provider and model must be set together.",
+      };
+    }
+    const found = ctx.modelRegistry?.find?.(provider, model);
+    if (found) return { status: "ok", model: found };
+    return {
+      status: "error",
+      error: `Configured [goal.judge] model "${provider}/${model}" was not found; refusing to fall back to the worker model.`,
+    };
   }
-  return ctx.model;
+  return ctx.model ? { status: "ok", model: ctx.model } : { status: "none" };
 }
 
 function parentModelRuntime(ctx: ExtensionContext): ModelRuntime {
@@ -432,33 +451,58 @@ export function createPiJudgeRunner(ctx: ExtensionContext): JudgeSessionRunner {
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
       if (event.type === "message_end" && event.message.role === "assistant") {
         tokensUsed += usageTokens(event.message);
-        const text = extractAssistantText(event.message);
-        if (text) lastText = text;
+        lastText = extractAssistantText(event.message);
       }
     });
 
     try {
       if (combined.aborted) {
+        const externallyAborted = Boolean(request.signal?.aborted);
+        const timedOut = !externallyAborted && timeoutController.signal.aborted;
         return {
           text: "",
           toolTrace,
           tokensUsed: 0,
           durationMs: Math.max(0, Date.now() - startedAt),
           modelId: `${request.model.provider}/${request.model.id}`,
-          aborted: true,
+          aborted: externallyAborted,
+          timedOut,
         };
       }
       await session.prompt(request.prompt);
+      const externallyAborted = Boolean(request.signal?.aborted);
+      const timedOut = !externallyAborted && timeoutController.signal.aborted;
       const last = session.state.messages.findLast((m): m is AssistantMessage => m.role === "assistant");
-      if (last && !lastText) lastText = extractAssistantText(last);
-      const aborted = combined.aborted || last?.stopReason === "aborted";
+      const modelId = `${request.model.provider}/${request.model.id}`;
+      const durationMs = Math.max(0, Date.now() - startedAt);
+      if (externallyAborted || (!timedOut && last?.stopReason === "aborted")) {
+        return { text: "", toolTrace, tokensUsed, durationMs, modelId, aborted: true, timedOut: false };
+      }
+      if (timedOut) {
+        return { text: "", toolTrace, tokensUsed, durationMs, modelId, aborted: false, timedOut: true };
+      }
+      if (last?.stopReason === "error") {
+        const err = (last as AssistantMessage & { errorMessage?: string }).errorMessage?.trim();
+        return {
+          text: "",
+          toolTrace,
+          tokensUsed,
+          durationMs,
+          modelId,
+          aborted: false,
+          timedOut: false,
+          transportError: err || "Judge provider returned stopReason=error",
+        };
+      }
+      const finalText = last ? extractAssistantText(last) : lastText;
       return {
-        text: lastText,
+        text: finalText,
         toolTrace,
         tokensUsed,
-        durationMs: Math.max(0, Date.now() - startedAt),
-        modelId: `${request.model.provider}/${request.model.id}`,
-        aborted,
+        durationMs,
+        modelId,
+        aborted: false,
+        timedOut: false,
       };
     } finally {
       clearTimeout(timer);
@@ -528,6 +572,26 @@ export async function evaluateGoalJudge(params: EvaluateJudgeParams): Promise<Ju
   if (run.aborted || params.signal?.aborted) {
     return { ok: false, aborted: true, tokensUsed: run.tokensUsed, durationMs: run.durationMs };
   }
+  if (run.timedOut) {
+    return {
+      ok: false,
+      aborted: false,
+      failureKind: "transport",
+      error: `Goal Judge timed out after ${params.config.timeoutMs}ms`,
+      tokensUsed: run.tokensUsed,
+      durationMs: run.durationMs,
+    };
+  }
+  if (run.transportError) {
+    return {
+      ok: false,
+      aborted: false,
+      failureKind: "transport",
+      error: run.transportError,
+      tokensUsed: run.tokensUsed,
+      durationMs: run.durationMs,
+    };
+  }
   const parsed = parseJudgeVerdict(run.text);
   if (!parsed.ok) {
     return {
@@ -594,6 +658,8 @@ export async function draftGoalContract(params: {
     signal: params.signal,
   });
   if (run.aborted) throw new Error("Goal draft cancelled");
+  if (run.timedOut) throw new Error(`Goal draft timed out after ${params.config.timeoutMs}ms`);
+  if (run.transportError) throw new Error(run.transportError);
   const raw = JSON.parse(extractJsonCandidate(run.text)) as Record<string, unknown>;
   const objective = typeof raw["objective"] === "string" && raw["objective"].trim()
     ? raw["objective"].trim()

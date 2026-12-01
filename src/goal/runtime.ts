@@ -7,7 +7,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { StringEnum } from "@earendil-works/pi-ai";
+import { StringEnum, type Api, type Model } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Text, matchesKey } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -20,7 +20,7 @@ import { hasMetisHostSDK } from "../pi-sdk/host.ts";
 import { readHistoryEntries } from "../session-history.ts";
 import { readGoalConfig, type GoalConfig } from "./config.ts";
 import { extractEvidenceWindow } from "./evidence.ts";
-import { DEFAULT_GATE_MAX_RETRIES, formatGateFailureFeedback, runQualityGates } from "./gates.ts";
+import { DEFAULT_GATE_MAX_RETRIES, formatGateFailureFeedback, runQualityGates, type QualityGatesRun } from "./gates.ts";
 import { ToolCallLoopGuard, evaluateCrossTurnGuards, normalizeReasonKey } from "./guards.ts";
 import {
   GOAL_JUDGE_FOLD_ENTRY, GOAL_JUDGE_TURN_ENTRY, JUDGE_FOLD_KEEP_RECENT, MAX_WAIT_SECONDS, createPiJudgeRunner,
@@ -33,7 +33,8 @@ import {
 } from "./plan.ts";
 import {
   GoalState, formatElapsedSeconds, formatGoalContract, parseInlineGoalContract, validateObjective,
-  type Goal, type GoalContract, type GoalControlAction, type GoalGateMode, type GoalStatus,
+  type Goal, type GoalContract, type GoalControlAction, type GoalGate, type GoalGateMode, type GoalStatus,
+  type GoalWaitBarrier,
 } from "./state.ts";
 import { ClickableJudgeSummary, type GoalPopup } from "./view.ts";
 
@@ -296,6 +297,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     let judgeRunning = false;
     let judgeAbort: AbortController | undefined;
     let judgeAbortReason: "escape" | "input" | undefined;
+    let gateAbort: AbortController | undefined;
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     let parkedSubagentCount = 0;
     let statusTimer: ReturnType<typeof setInterval> | undefined;
@@ -312,9 +314,29 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       }
     }
 
-    function readBranchEntries(ctx: ExtensionContext): SessionEntry[] {
+    function readPostCursorBranchEntries(ctx: ExtensionContext, evidenceCursor?: string): SessionEntry[] {
       try {
-        return [...readHistoryEntries(ctx.sessionManager, "branch", () => true)];
+        const refs = ctx.sessionManager.getBranchMetadata();
+        let startIndex = 0;
+        if (evidenceCursor) {
+          const idx = refs.findIndex(ref => ref.id === evidenceCursor);
+          if (idx >= 0) startIndex = idx + 1;
+        }
+        const sm = ctx.sessionManager as unknown as {
+          getEntryForScan?: (id: string) => SessionEntry | undefined;
+          getEntry?: (id: string) => SessionEntry | undefined;
+        };
+        const readEntry = typeof sm.getEntryForScan === "function"
+          ? (id: string) => sm.getEntryForScan!(id)
+          : (id: string) => sm.getEntry?.(id);
+        const entries: SessionEntry[] = [];
+        for (let i = startIndex; i < refs.length; i++) {
+          const ref = refs[i]!;
+          if (ref.type !== "message" && ref.type !== "custom_message") continue;
+          const entry = readEntry(ref.id);
+          if (entry) entries.push(entry);
+        }
+        return entries;
       } catch {
         return [];
       }
@@ -392,6 +414,12 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       judgeAbort.abort(new Error(`Judge aborted by ${reason}`));
     }
 
+    function abortRunningGates(): void {
+      if (!gateAbort) return;
+      gateAbort.abort(new Error("Quality gates aborted"));
+      gateAbort = undefined;
+    }
+
     const clearDeferredContinuation = () => {
       if (nextContinuation !== "fresh") nextContinuation = undefined;
     };
@@ -403,6 +431,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       parkedSubagentCount = 0;
       if (resumeGrant) resumeGrant = undefined;
       abortRunningJudge("input");
+      abortRunningGates();
     });
 
     const stopGoalSnapshot = pi.events.on(METIS_EVENTS.goalSnapshot, request => {
@@ -485,6 +514,8 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     }
 
     function editGoal(objective: string, ctx: ExtensionContext): void {
+      abortRunningGates();
+      abortRunningJudge("input");
       const parsed = parseInlineGoalContract(objective);
       state.edit(parsed.objective, {
         ...(parsed.contract ? { contract: parsed.contract } : {}),
@@ -500,6 +531,8 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
 
     function controlGoal(action: GoalControlAction, ctx: ExtensionContext): void {
       clearWaitTimer();
+      abortRunningGates();
+      abortRunningJudge("input");
       parkedSubagentCount = 0;
       if (action === "clear") {
         const oldId = state.current?.id;
@@ -670,23 +703,15 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       pi.sendUserMessage(`/goal ${ticket}`, { expandPromptTemplates: true });
     }
 
-    function scheduleWaitBarrier(ctx: ExtensionContext, waitSeconds: number, reason: string, sessionIds?: number[]): void {
+    function armWaitBarrierTimer(ctx: ExtensionContext, barrier: GoalWaitBarrier): void {
       clearWaitTimer();
-      const clamped = Math.max(5, Math.min(MAX_WAIT_SECONDS, Math.round(waitSeconds)));
-      const now = Date.now();
+      const goalId = state.current?.id;
+      if (!goalId || state.current?.status !== "active") return;
       const expectedRevision = revision;
       const expectedInput = inputGeneration;
-      const goalId = state.current?.id;
-      state.setWaitBarrier({
-        kind: sessionIds?.length ? "shell" : "timer",
-        reason,
-        createdAtMs: now,
-        untilMs: now + clamped * 1000,
-        ...(sessionIds?.length ? { sessionIds } : {}),
-      });
-      persist("account");
-      updateStatus(ctx);
-      waitTimer = setTimeout(() => {
+      const remainingMs = barrier.untilMs - Date.now();
+      const totalSeconds = Math.max(1, Math.round((barrier.untilMs - barrier.createdAtMs) / 1000));
+      const expireBarrier = () => {
         waitTimer = undefined;
         if (state.current?.id !== goalId || state.current?.status !== "active"
           || revision !== expectedRevision || inputGeneration !== expectedInput) return;
@@ -694,11 +719,33 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         persist("account");
         updateStatus(ctx);
         queueContinuation(ctx, {
-          reason: `Wait barrier elapsed (${clamped}s): ${reason}`,
+          reason: `Wait barrier elapsed (${totalSeconds}s): ${barrier.reason}`,
           nextStep: "Inspect the background command or awaited condition and continue.",
         });
-      }, clamped * 1000);
+      };
+      if (remainingMs <= 0) {
+        expireBarrier();
+        return;
+      }
+      waitTimer = setTimeout(expireBarrier, remainingMs);
       (waitTimer as unknown as { unref?: () => void }).unref?.();
+    }
+
+    function scheduleWaitBarrier(ctx: ExtensionContext, waitSeconds: number, reason: string, sessionIds?: number[]): void {
+      clearWaitTimer();
+      const clamped = Math.max(5, Math.min(MAX_WAIT_SECONDS, Math.round(waitSeconds)));
+      const now = Date.now();
+      const barrier: GoalWaitBarrier = {
+        kind: sessionIds?.length ? "shell" : "timer",
+        reason,
+        createdAtMs: now,
+        untilMs: now + clamped * 1000,
+        ...(sessionIds?.length ? { sessionIds } : {}),
+      };
+      state.setWaitBarrier(barrier);
+      persist("account");
+      updateStatus(ctx);
+      armWaitBarrierTimer(ctx, barrier);
     }
 
     function startNewGoal(
@@ -706,6 +753,9 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       ctx: ExtensionContext,
       opts?: { tokenBudget?: number; contract?: GoalContract },
     ): void {
+      abortRunningGates();
+      abortRunningJudge("input");
+      clearWaitTimer();
       archiveGoalPlan(state.current?.id);
       state.create(objective, opts?.tokenBudget, {
         contract: opts?.contract,
@@ -743,6 +793,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       resumeGrant = undefined;
       clearWaitTimer();
       abortRunningJudge("input");
+      abortRunningGates();
       parkedSubagentCount = 0;
       viewAbort?.abort();
       judgeViewAbort?.abort();
@@ -764,6 +815,9 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         : { turns: [], allTurns: [] };
       syncUpdatePlanVisibility();
       updateStatus(ctx);
+      if (state.current?.status === "active" && state.current.waitBarrier) {
+        armWaitBarrierTimer(ctx, state.current.waitBarrier);
+      }
     }
 
     pi.on("session_start", async (_event, ctx) => reconstructState(ctx));
@@ -802,6 +856,21 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       } else {
         event.systemPromptOptions.sections.metis_goal = prompt;
       }
+      if (!snapshot || snapshot.status !== "active") return;
+      const remaining = snapshot.tokenBudget === undefined
+        ? "unbounded"
+        : Math.max(0, snapshot.tokenBudget - snapshot.tokensUsed);
+      return {
+        message: {
+          customType: "metis-goal-budget",
+          content: `Goal status: ${snapshot.status}\n`
+            + `Time spent: ${snapshot.timeUsedSeconds} seconds\n`
+            + `Tokens used: ${snapshot.tokensUsed}\n`
+            + `Token budget: ${snapshot.tokenBudget ?? "none"}\n`
+            + `Tokens remaining: ${remaining}`,
+          display: false,
+        },
+      };
     });
 
     pi.on("agent_start", async () => {
@@ -836,12 +905,50 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       }
     });
 
+    pi.on("tool_result", event => {
+      if (!inAgentTurn || state.current?.status !== "active") return;
+      const text = Array.isArray(event.content)
+        ? event.content
+          .filter((part): part is { type: "text"; text: string } =>
+            Boolean(part && typeof part === "object" && (part as { type?: unknown }).type === "text"
+              && typeof (part as { text?: unknown }).text === "string"))
+          .map(part => part.text)
+          .join("\n")
+        : "";
+      loopGuard.observeResult(event.isError === true, text);
+    });
+
+    async function runGatesChecked(
+      gates: readonly GoalGate[],
+      mode: GoalGateMode,
+      cwd: string,
+      expectedGoalId: string,
+      expectedRevision: number,
+      expectedInput: number,
+    ): Promise<QualityGatesRun | "stale"> {
+      if (!gates.some(gate => gate.mode === mode)) return { passed: true, aborted: false, results: [] };
+      abortRunningGates();
+      const ac = new AbortController();
+      gateAbort = ac;
+      let run: QualityGatesRun;
+      try {
+        run = await runQualityGates(gates, mode, cwd, ac.signal);
+      } finally {
+        if (gateAbort === ac) gateAbort = undefined;
+      }
+      if (run.aborted || state.current?.id !== expectedGoalId || state.current.status !== "active"
+        || revision !== expectedRevision || inputGeneration !== expectedInput) {
+        return "stale";
+      }
+      return run;
+    }
+
     function handleGateFailure(
       ctx: ExtensionContext,
+      mode: GoalGateMode,
       results: Awaited<ReturnType<typeof runQualityGates>>["results"],
     ): void {
-      const streak = (state.current?.gateFailureStreak ?? 0) + 1;
-      state.updateGuards({ gateFailureStreak: streak });
+      const streak = state.recordGateResult(mode, false);
       const feedback = formatGateFailureFeedback(results, streak, DEFAULT_GATE_MAX_RETRIES);
       if (streak >= DEFAULT_GATE_MAX_RETRIES) {
         finalizeStopped(ctx, "paused", `${feedback}\n\nAuto-paused after ${streak} consecutive gate failures.`);
@@ -853,6 +960,24 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         gateFeedback: feedback,
         reason: `Quality gate failed (${streak}/${DEFAULT_GATE_MAX_RETRIES}).`,
         nextStep: "Fix the failing quality gate command shown above and verify it passes.",
+      });
+    }
+
+    function handleJudgeFailure(ctx: ExtensionContext, kind: "parse" | "transport", errorText: string): void {
+      const count = state.recordJudgeFailure(kind);
+      const limit = kind === "parse" ? config.judge.maxParseFailures : config.judge.maxTransportFailures;
+      if (count >= limit) {
+        finalizeStopped(
+          ctx,
+          "paused",
+          `Goal Judge ${kind} failed ${count}/${limit} consecutive times (${errorText}); auto-paused.`,
+        );
+        return;
+      }
+      persist("account");
+      queueContinuation(ctx, {
+        reason: `Judge ${kind} error (${count}/${limit}, fail-open): ${errorText}`,
+        nextStep: "Continue making concrete verified progress toward the objective.",
       });
     }
 
@@ -936,27 +1061,33 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       }
 
       const goal = state.snapshot()!;
+      const expectedGoalId = goal.id;
+      const expectedRevision = revision;
+      const expectedInput = inputGeneration;
       const cwd = ctx.cwd ?? process.cwd();
       const round = state.recordRound();
       needsAccountPersist = true;
 
       // 2. Run --every-turn Quality Gates (short-circuit Judge on red).
       if (goal.gates?.some(gate => gate.mode === "every_turn")) {
-        const everyRun = await runQualityGates(goal.gates, "every_turn", cwd);
-        if (everyRun.aborted) return;
+        const everyRun = await runGatesChecked(goal.gates, "every_turn", cwd, expectedGoalId, expectedRevision, expectedInput);
+        if (everyRun === "stale") return;
         if (!everyRun.passed) {
-          handleGateFailure(ctx, everyRun.results);
+          handleGateFailure(ctx, "every_turn", everyRun.results);
           return;
         }
-        state.updateGuards({ gateFailureStreak: 0 });
+        state.recordGateResult("every_turn", true);
       }
 
       // 3. Extract post-evidenceCursor provenance window & evaluate cross-turn anti-loop guards.
-      const branchEntries = readBranchEntries(ctx);
-      const evidence = extractEvidenceWindow(branchEntries, goal.evidenceCursor);
-      const recentContinueReasons = judgeStream.turns
-        .filter(turn => turn.verdict.verdict === "continue")
-        .map(turn => turn.verdict.reason);
+      const postCursorEntries = readPostCursorBranchEntries(ctx, goal.evidenceCursor);
+      const evidence = extractEvidenceWindow(postCursorEntries);
+      const recentContinueReasons: string[] = [];
+      for (let i = judgeStream.turns.length - 1; i >= 0; i--) {
+        const turn = judgeStream.turns[i]!;
+        if (turn.verdict.verdict !== "continue") break;
+        recentContinueReasons.unshift(turn.verdict.reason);
+      }
       const guardDecision = evaluateCrossTurnGuards({
         rounds: round,
         maxRounds: config.maxRounds,
@@ -979,14 +1110,28 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       }
 
       // 4. Check whether read-only supervisor Judge is enabled and resolvable.
-      const judgeModel = config.judge.enabled ? resolveJudgeModel(ctx, config.judge) : undefined;
+      const resolvedModel = config.judge.enabled ? resolveJudgeModel(ctx, config.judge) : { status: "none" as const };
+      if (config.judge.enabled && !options.judgeRunner && resolvedModel.status === "error") {
+        handleJudgeFailure(ctx, "transport", resolvedModel.error);
+        return;
+      }
+      const judgeModel = resolvedModel.status === "ok" ? resolvedModel.model : undefined;
       const runner = options.judgeRunner ?? (judgeModel ? createPiJudgeRunner(ctx) : undefined);
 
       if (!config.judge.enabled || !runner || (!judgeModel && !options.judgeRunner)) {
         const proposal = state.current?.pendingProposal;
         if (proposal?.status === "complete") {
-          const doneRun = await runQualityGates(goal.gates ?? [], "on_done", cwd);
-          if (!doneRun.passed) { handleGateFailure(ctx, doneRun.results); return; }
+          const doneRun = await runGatesChecked(
+            state.current?.gates ?? [],
+            "on_done",
+            cwd,
+            expectedGoalId,
+            expectedRevision,
+            expectedInput,
+          );
+          if (doneRun === "stale") return;
+          if (!doneRun.passed) { handleGateFailure(ctx, "on_done", doneRun.results); return; }
+          if (state.current?.gates?.some(g => g.mode === "on_done")) state.recordGateResult("on_done", true);
           finalizeComplete(ctx);
           return;
         }
@@ -1011,7 +1156,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       cwd: string,
       evidencePacket: string,
       guardDecision: ReturnType<typeof evaluateCrossTurnGuards>,
-      judgeModel: ReturnType<typeof resolveJudgeModel>,
+      judgeModel: Model<Api> | undefined,
       runner: JudgeSessionRunner,
     ): Promise<void> {
       const execStatus: ExecutionStatusRequest = { busy: false, sessions: [] };
@@ -1117,22 +1262,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       }
 
       if (!result.ok || !result.record) {
-        const kind = result.failureKind ?? "transport";
-        const count = state.recordJudgeFailure(kind);
-        const limit = kind === "parse" ? config.judge.maxParseFailures : config.judge.maxTransportFailures;
-        if (count >= limit) {
-          finalizeStopped(
-            ctx,
-            "paused",
-            `Goal Judge ${kind} failed ${count}/${limit} consecutive times (${result.error ?? "unknown error"}); auto-paused.`,
-          );
-          return;
-        }
-        persist("account");
-        queueContinuation(ctx, {
-          reason: `Judge ${kind} error (${count}/${limit}, fail-open): ${result.error ?? "transient error"}`,
-          nextStep: "Continue making concrete verified progress toward the objective.",
-        });
+        handleJudgeFailure(ctx, result.failureKind ?? "transport", result.error ?? "transient error");
         return;
       }
 
@@ -1150,9 +1280,17 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       state.recordJudgeOutcome(verdict, reason, nextStep);
 
       if (verdict === "done") {
-        const doneRun = await runQualityGates(state.current.gates ?? [], "on_done", cwd);
-        if (doneRun.aborted) return;
-        if (!doneRun.passed) { handleGateFailure(ctx, doneRun.results); return; }
+        const doneRun = await runGatesChecked(
+          state.current.gates ?? [],
+          "on_done",
+          cwd,
+          expectedGoalId,
+          expectedRevision,
+          expectedInput,
+        );
+        if (doneRun === "stale") return;
+        if (!doneRun.passed) { handleGateFailure(ctx, "on_done", doneRun.results); return; }
+        if (state.current.gates?.some(g => g.mode === "on_done")) state.recordGateResult("on_done", true);
         finalizeComplete(ctx);
         return;
       }
@@ -1434,7 +1572,12 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         if (/^draft(?:\s|$)/.test(command)) {
           const rawInput = trimmed.slice("draft".length).trim();
           if (!rawInput) { showGoalMessage("Usage: /goal draft <rough objective description>"); return; }
-          const judgeModel = resolveJudgeModel(ctx, config.judge);
+          const resolvedModel = resolveJudgeModel(ctx, config.judge);
+          if (!options.judgeRunner && resolvedModel.status === "error") {
+            showGoalMessage(resolvedModel.error);
+            return;
+          }
+          const judgeModel = resolvedModel.status === "ok" ? resolvedModel.model : undefined;
           const runner = options.judgeRunner ?? (judgeModel ? createPiJudgeRunner(ctx) : undefined);
           if (!runner || (!judgeModel && !options.judgeRunner)) {
             showGoalMessage("Goal draft requires an active model.");
@@ -1454,7 +1597,19 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
               `Objective: ${drafted.objective}`,
               ...(drafted.contract ? ["", "Contract:", formatGoalContract(drafted.contract)] : []),
             ].join("\n");
-            if (ctx.hasUI && !await ctx.ui.confirm("Activate drafted goal?", preview)) {
+            if (!ctx.hasUI) {
+              showGoalMessage(
+                `Goal draft preview (not activated in headless mode):\n\n${preview}\n\n`
+                  + "Use `/goal <objective>` (with optional contract lines) to activate.",
+              );
+              return;
+            }
+            const hasUnfinished = Boolean(state.current && isUnfinishedGoal(state.current));
+            const title = hasUnfinished ? "Replace unfinished goal with draft?" : "Activate drafted goal?";
+            const body = hasUnfinished
+              ? `This will replace the current unfinished goal (${state.current!.status}).\n\n${preview}`
+              : preview;
+            if (!await ctx.ui.confirm(title, body)) {
               showGoalMessage(`Draft cancelled.\n\n${preview}`);
               return;
             }
@@ -1665,9 +1820,10 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
             }
             if (!state.current) throw new Error("cannot update goal because no goal exists");
             const reason = typeof params.reason === "string" && params.reason.trim() ? params.reason.trim() : undefined;
-            const judgeActive = config.judge.enabled && Boolean(options.judgeRunner || resolveJudgeModel(ctx, config.judge));
-            const hasOnDoneGates = Boolean(state.current.gates?.some(gate => gate.mode === "on_done"));
-            if (inAgentTurn && (judgeActive || hasOnDoneGates)) {
+            const judgeActive = config.judge.enabled
+              && (Boolean(options.judgeRunner) || resolveJudgeModel(ctx, config.judge).status !== "none");
+            const hasGates = Boolean(state.current.gates?.length);
+            if (inAgentTurn && (judgeActive || hasGates)) {
               state.setPendingProposal({ status: params.status, ...(reason ? { reason } : {}) });
               persist("account");
               updateStatus(ctx);
@@ -1678,9 +1834,18 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
               });
             }
             if (params.status === "complete") {
-              const doneRun = await runQualityGates(state.current.gates ?? [], "on_done", ctx.cwd ?? process.cwd());
-              if (!doneRun.passed) {
-                throw new Error(formatGateFailureFeedback(doneRun.results, 1, DEFAULT_GATE_MAX_RETRIES));
+              const goalId = state.current.id;
+              const expectedRevision = revision;
+              const cwd = ctx.cwd ?? process.cwd();
+              const gates = state.current.gates ?? [];
+              for (const mode of ["every_turn", "on_done"] as const) {
+                const run = await runQualityGates(gates, mode, cwd);
+                if (state.current?.id !== goalId || revision !== expectedRevision) {
+                  throw new Error("Goal changed while running quality gates.");
+                }
+                if (!run.passed) {
+                  throw new Error(formatGateFailureFeedback(run.results, 1, DEFAULT_GATE_MAX_RETRIES));
+                }
               }
             }
             state.setPendingProposal(undefined);

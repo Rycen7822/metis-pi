@@ -3,10 +3,12 @@ import { readFileSync, rmSync } from "node:fs";
 import test from "node:test";
 import { DEFAULT_GOAL_JUDGE_CONFIG } from "../../src/goal/config.ts";
 import {
-  GOAL_JUDGE_FOLD_ENTRY, GOAL_JUDGE_TURN_ENTRY, draftGoalContract, evaluateGoalJudge,
-  judgeArchivePath, maybeFoldJudgeStream, parseJudgeVerdict, restoreJudgeStream,
+  GOAL_JUDGE_FOLD_ENTRY, GOAL_JUDGE_TURN_ENTRY, createPiJudgeRunner, draftGoalContract, evaluateGoalJudge,
+  judgeArchivePath, maybeFoldJudgeStream, parseJudgeVerdict, resolveJudgeModel, restoreJudgeStream,
   type JudgeRunnerRequest, type JudgeSessionRunner, type JudgeTurnRecord,
 } from "../../src/goal/judge.ts";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { GoalState } from "../../src/goal/state.ts";
 import { createWorkDirectory } from "../helpers/temp-dir.mjs";
 import { modelNamed } from "../helpers/native-provider.mjs";
@@ -188,4 +190,107 @@ test("evaluateGoalJudge persists JSONL archive, handles abort, parse/transport f
   assert.equal(drafted.objective, "Refactor authentication module");
   assert.equal(drafted.contract?.verification, "npm test");
   assert.equal(drafted.tokensUsed, 44);
+});
+
+test("evaluateGoalJudge maps timeout and stopReason=error to transport failure, and resolveJudgeModel avoids silent fallback", async t => {
+  const dir = createWorkDirectory("goal-judge-edge-");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const state = new GoalState();
+  state.create("Verify judge edge cases");
+  state.recordRound();
+  const goal = state.snapshot()!;
+  const archive = judgeArchivePath(dir, "sess-edge", goal.id);
+
+  // 1. Runner timeout -> transport failure with preserved tokensUsed (never aborted=true)
+  const timedOut = await evaluateGoalJudge({
+    goal,
+    stream: { turns: [], allTurns: [] },
+    packet: "packet",
+    mode: "normal",
+    archivePath: archive,
+    cwd: dir,
+    config: { ...DEFAULT_GOAL_JUDGE_CONFIG, timeoutMs: 250 },
+    model: testModel,
+    thinkingLevel: "off",
+    runner: async () => ({
+      text: "", toolTrace: [], tokensUsed: 37, durationMs: 255, modelId: "openai/gpt-6-astra",
+      aborted: false, timedOut: true,
+    }),
+  });
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.aborted, false);
+  assert.equal(timedOut.failureKind, "transport");
+  assert.equal(timedOut.tokensUsed, 37);
+
+  // 2. Real createPiJudgeRunner with resolved stopReason="error" after an earlier tool-call assistant turn
+  const runtime = await ModelRuntime.create({
+    authPath: `${dir}/auth.json`,
+    modelsPath: null,
+    modelsStorePath: `${dir}/models.json`,
+    refreshOnCreate: false,
+  });
+  const fakeModel = {
+    id: "judge-err", name: "Judge Err", provider: "judge-err-provider", api: "openai-completions" as const,
+    baseUrl: "http://invalid", reasoning: false, input: ["text" as const], contextWindow: 100_000, maxTokens: 1000,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  };
+  let turn = 0;
+  runtime.registerProvider(fakeModel.provider, {
+    api: fakeModel.api,
+    apiKey: "offline",
+    models: [fakeModel],
+    streamSimple: (m) => {
+      const stream = createAssistantMessageEventStream();
+      turn += 1;
+      const usage = { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+      if (turn === 1) {
+        const msg = {
+          role: "assistant" as const, api: m.api, provider: m.provider, model: m.id, timestamp: Date.now(), usage,
+          stopReason: "toolUse" as const,
+          content: [
+            { type: "text" as const, text: '{"verdict":"done","reason":"stale pre-error text"}' },
+            { type: "toolCall" as const, id: "tc-1", name: "ls", arguments: { path: "." } },
+          ],
+        };
+        stream.push({ type: "done", reason: "toolUse", message: msg });
+        stream.end(msg);
+      } else {
+        const msg = {
+          role: "assistant" as const, api: m.api, provider: m.provider, model: m.id, timestamp: Date.now(), usage,
+          stopReason: "error" as const, errorMessage: "upstream 503", content: [],
+        };
+        stream.push({ type: "error", reason: "error", error: msg });
+        stream.end(msg);
+      }
+      return stream;
+    },
+  });
+  const ctxMock = { model: fakeModel, modelRegistry: { runtime, find: () => undefined } } as any;
+  const runner = createPiJudgeRunner(ctxMock);
+  const errEval = await evaluateGoalJudge({
+    goal,
+    stream: { turns: [], allTurns: [] },
+    packet: "packet",
+    mode: "normal",
+    archivePath: archive,
+    cwd: dir,
+    config: DEFAULT_GOAL_JUDGE_CONFIG,
+    model: fakeModel,
+    thinkingLevel: "off",
+    runner,
+  });
+  assert.equal(errEval.ok, false);
+  assert.equal(errEval.aborted, false);
+  assert.equal(errEval.failureKind, "transport", "terminal stopReason=error must not parse stale tool-turn text");
+  assert.match(errEval.error ?? "", /upstream 503/);
+  assert.ok(errEval.tokensUsed >= 15);
+
+  // 3. resolveJudgeModel: empty inherits worker model; explicit unavailable errors without falling back
+  const inherited = resolveJudgeModel(ctxMock, { ...DEFAULT_GOAL_JUDGE_CONFIG, provider: "", model: "" });
+  assert.equal(inherited.status, "ok");
+  if (inherited.status === "ok") assert.equal(inherited.model, fakeModel);
+
+  const missing = resolveJudgeModel(ctxMock, { ...DEFAULT_GOAL_JUDGE_CONFIG, provider: "other", model: "missing" });
+  assert.equal(missing.status, "error", "explicitly configured unavailable model must never silently fall back");
 });

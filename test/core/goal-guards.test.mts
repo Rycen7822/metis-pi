@@ -33,6 +33,33 @@ test("ToolCallLoopGuard steers on first repeated-call breach and aborts on secon
   assert.equal(guard.observe("missing_tool", {}, known).action, "abort");
 });
 
+test("ToolCallLoopGuard tracks consecutive repeats so interleaved edit/test cycles and changing outputs never trigger", () => {
+  const guard = new ToolCallLoopGuard(3, 3);
+  const known = new Set(["edit", "exec_command", "read"]);
+  for (let i = 0; i < 6; i++) {
+    assert.equal(guard.observe("edit", { path: "app.ts", text: `v${i}` }, known).action, "ok");
+    assert.equal(guard.observe("exec_command", { cmd: "npm test" }, known).action, "ok");
+  }
+  assert.equal(guard.abortedReason, undefined);
+
+  guard.reset();
+  for (let i = 0; i < 6; i++) {
+    assert.equal(guard.observe("read", { path: "work.txt" }, known).action, "ok");
+    guard.observeResult(false, `changed content v${i}`);
+  }
+  assert.equal(guard.abortedReason, undefined);
+
+  // Identical repeated outputs still steer at 3 and abort at 4.
+  guard.reset();
+  assert.equal(guard.observe("read", { path: "same.txt" }, known).action, "ok");
+  guard.observeResult(false, "stale output");
+  assert.equal(guard.observe("read", { path: "same.txt" }, known).action, "ok");
+  guard.observeResult(false, "stale output");
+  assert.equal(guard.observe("read", { path: "same.txt" }, known).action, "steer");
+  guard.observeResult(false, "stale output");
+  assert.equal(guard.observe("read", { path: "same.txt" }, known).action, "abort");
+});
+
 test("evaluateCrossTurnGuards escalates first stall to Judge breakout and pauses on second stall", () => {
   const repeatedTool = {
     name: "read",

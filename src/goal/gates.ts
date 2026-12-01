@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import type { GoalGate, GoalGateMode } from "./state.ts";
 
 export const DEFAULT_GATE_TIMEOUT_MS = 60_000;
@@ -28,9 +28,17 @@ function appendTail(current: Buffer, chunk: Buffer, limitBytes: number): Buffer 
 
 function terminateProcess(pid: number | undefined, signal: NodeJS.Signals): void {
   if (!pid) return;
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/pid", String(pid), "/t", "/f"], {
+      stdio: "ignore",
+      timeout: 2_000,
+      windowsHide: true,
+    });
+    try { process.kill(pid, "SIGKILL"); } catch { /* Process tree already terminated. */ }
+    return;
+  }
   try {
-    if (process.platform !== "win32") process.kill(-pid, signal);
-    else process.kill(pid, signal);
+    process.kill(-pid, signal);
   } catch {
     try { process.kill(pid, signal); } catch { /* Process already exited. */ }
   }
@@ -59,6 +67,7 @@ export async function runQualityGate(
       cwd,
       shell: true,
       detached: process.platform !== "win32",
+      windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
       env: process.env,
     });
@@ -70,7 +79,12 @@ export async function runQualityGate(
 
     const killChild = () => {
       terminateProcess(child.pid, "SIGTERM");
-      killEscalation = setTimeout(() => terminateProcess(child.pid, "SIGKILL"), 500);
+      killEscalation = setTimeout(() => {
+        terminateProcess(child.pid, "SIGKILL");
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        if (!settled) finish(null);
+      }, 500);
       killEscalation.unref?.();
     };
 

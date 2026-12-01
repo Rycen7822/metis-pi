@@ -1478,3 +1478,32 @@ test("remote compaction filters Codex contextual user messages and positions sum
   const replayPending = replay.findIndex(item => JSON.stringify(item).includes("PENDING UNANSWERED INPUT"));
   assert.ok(replayCompact >= 0 && replayPending > replayCompact, "replay preserves summary-before-pending order");
 });
+
+test("remote compaction does not treat a pre-inference error assistant row as sampling proof for pending user input", async t => {
+  const h = await host(t);
+  h.sm.appendMessage(user("SAMPLED QUESTION"));
+  h.sm.appendMessage(assistant("sampled answer ".repeat(40)));
+  h.sm.appendMessage(user("UNANSWERED BEFORE AUTH FAILURE"));
+  h.sm.appendMessage({
+    role: "assistant",
+    content: [],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    stopReason: "error",
+    errorMessage: "auth refresh failed before send",
+    timestamp: Date.now(),
+  });
+  h.sm.appendMessage(user("KEPT TAIL"));
+  await h.session.compact();
+  const cp = compactions(h).at(-1).details[key];
+  const texts = cp.history.map(item => item.type === "compaction"
+    ? "__COMPACTION__"
+    : (typeof item.content === "string" ? item.content : item.content.map(part => part.text).join("")));
+  const compactIndex = texts.indexOf("__COMPACTION__");
+  const pendingIndex = texts.indexOf("UNANSWERED BEFORE AUTH FAILURE");
+  assert.ok(compactIndex >= 0 && pendingIndex > compactIndex,
+    `compaction item must precede unanswered user even after a pre-send error assistant row: ${JSON.stringify(texts)}`);
+});

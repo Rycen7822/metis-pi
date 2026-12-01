@@ -6,9 +6,11 @@ import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { createDeferredActionTool, type ActionTool } from "../../src/deferred-action-tool.ts";
 import {
-  DEFAULT_TOOL_RETENTION_CONFIG, TOOL_RETENTION_MESSAGE, buildPostCompactionNotice,
+  DEFAULT_TOOL_RETENTION_CONFIG, TOOL_RETENTION_ENTRY, TOOL_RETENTION_MESSAGE, buildPostCompactionNotice,
   collectWindowToolStats, projectPostCompactionMessages, readToolRetentionConfig, selectRetainedTools,
 } from "../../src/tool-discovery/retention.ts";
+import toolSearch from "../../extensions/tool-search.ts";
+import { OWNED_TOOL_SEARCH_ENTRY } from "../../src/presentation/tool-source.mjs";
 
 function assistantCall(id: string, calls: Array<{ id?: string; name: string; arguments: JsonObject }>): SessionEntry {
   return {
@@ -210,4 +212,63 @@ test("hot deferred-action signatures respect byte budget and omit pruned tools",
 test("readToolRetentionConfig parses valid TOML overrides and falls back on invalid fields", () => {
   const loaded = readToolRetentionConfig("/agent", () => `[toolRetention]\nenabled = false\ntopK = 3\nrecencyTurns = -1\nmaxRetained = 6\n`);
   assert.deepEqual(loaded, { enabled: false, topK: 3, recencyTurns: 2, maxRetained: 6 });
+});
+
+test("legacy codemode fallback never overwrites a newer turn's lastTurn and supports streaming iterables", () => {
+  const deferred = new Set(["exec_command"]);
+  function* streamEntries(): IterableIterator<SessionEntry> {
+    yield assistantCall("a1", [
+      { id: "cm-legacy", name: "codemode", arguments: { code: "await tools.exec_command({ cmd: 'echo 1' })" } },
+    ]);
+    yield assistantCall("a2", []);
+    yield assistantCall("a3", [{ name: "exec_command", arguments: { cmd: "npm test" } }]);
+  }
+  const stats = collectWindowToolStats(streamEntries(), deferred);
+  assert.equal(stats.totalTurns, 3);
+  assert.equal(stats.counts.get("exec_command"), 2);
+  assert.equal(stats.lastTurn.get("exec_command"), 3, "turn-1 codemode fallback must not clobber turn-3 direct call");
+});
+
+test("toolSearch reconciles persisted metis-tool-retention active tools on restart right after compaction", () => {
+  const handlers = new Map<string, (...args: any[]) => any>();
+  let active = ["read", "tool_search", "idle_a", "hot_b"];
+  const allTools = [
+    { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+    { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    { name: "idle_a", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    { name: "hot_b", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    { name: "keep_c", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+  ];
+  const entries = [
+    { id: "c1", type: "compaction", parentId: null, timestamp: "2026-01-01T00:00:00Z" },
+    {
+      id: "r1", type: "custom", customType: TOOL_RETENTION_ENTRY, parentId: "c1", timestamp: "2026-01-01T00:00:01Z",
+      data: {
+        compactionId: "c1",
+        retainedDeferred: ["hot_b", "keep_c"],
+        prunedDeferred: ["idle_a"],
+        notice: "[active deferred tools] Active now (call directly, no tool_search needed): hot_b, keep_c.",
+      },
+    },
+  ];
+  const pi = {
+    on: (name: string, fn: any) => handlers.set(name, fn),
+    registerTool() {},
+    getAllTools: () => allTools,
+    getActiveTools: () => [...active],
+    setActiveTools: (next: string[]) => { active = [...next]; },
+  };
+  toolSearch(pi as any);
+  const ctx = {
+    ui: { notify() {} },
+    sessionManager: {
+      getSessionId: () => "sess-restart",
+      getBranchMetadata: () => entries.map(e => ({ id: e.id, type: e.type, customType: (e as any).customType })),
+      getEntry: (id: string) => entries.find(e => e.id === id),
+      getEntryForScan: (id: string) => entries.find(e => e.id === id),
+    },
+  };
+  handlers.get("session_start")!({}, ctx);
+  assert.deepEqual(active, ["read", "tool_search", "hot_b", "keep_c"],
+    "restart right after compaction prunes idle_a and activates model-recommended keep_c to match projected notice");
 });

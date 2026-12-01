@@ -999,7 +999,7 @@ test("Goal Judge rules proposals, runs on_done gates, supports wait/unwait, Esc 
     },
   });
   await h.command("deliver tested code");
-  await h.command("gate add node -e 'process.exit(1)'");
+  await h.command('gate add node -e "process.exit(1)"');
 
   // 1. Worker proposes complete -> Judge rejects with continue + next_step
   verdicts.push('{"verdict":"continue","reason":"Tests not run yet","next_step":"Run the test suite"}');
@@ -1041,7 +1041,7 @@ test("Goal Judge rules proposals, runs on_done gates, supports wait/unwait, Esc 
 
   // 5. Replace failing gate with passing gate, resume, and approve done -> completes!
   await h.command("gate clear");
-  await h.command("gate add node -e 'process.exit(0)'");
+  await h.command('gate add node -e "process.exit(0)"');
   await h.command("resume");
   verdicts.push('{"verdict":"done","reason":"All checks green"}');
   await h.fire("agent_start", {}, h.ctx);
@@ -1105,4 +1105,160 @@ test("GoalJudgeViewer caps output at 500 lines and opens from clickable 1-line J
   assert.match(frame, /Edit parser/);
   ui.click("[X]");
   assert.equal(ui.tui.hasOverlay(), false);
+});
+
+test("Goal v2 regressions: gates, races, streaks, headless draft, waitBarrier reload, cursor scan, verdict streak, timeout", async t => {
+  const judgeOff = {
+    enabled: false, provider: "", model: "", thinking: "" as const, timeoutMs: 30_000,
+    maxToolCalls: 4, maxParseFailures: 3, maxTransportFailures: 3,
+  };
+  // 1. --every-turn-only gate cannot be bypassed by update(complete) when Judge is disabled
+  const h1 = makeHost(t, { runtime: { configOverride: { judge: judgeOff } } });
+  await h1.command("ship feature");
+  await h1.command('gate add --every-turn node -e "process.exit(1)"');
+  await h1.fire("agent_start", {}, h1.ctx);
+  const prop1 = (await h1.tool("update", { status: "complete" })).details;
+  assert.equal(prop1.proposalRecorded, true, "--every-turn gate must defer completion proposal");
+  assert.equal(prop1.goal.status, "active");
+  await h1.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h1.ctx);
+  assert.equal((await h1.tool("get")).details.goal.status, "active");
+  assert.match((h1.sent.at(-1) as any).content, /Quality gate failed/);
+
+  // 2. Pausing while async on_done gate is running discards stale completion
+  const h2 = makeHost(t, { runtime: { configOverride: { judge: judgeOff } } });
+  await h2.command("async gate race");
+  await h2.command('gate add node -e "setTimeout(()=>process.exit(0),200)"');
+  await h2.fire("agent_start", {}, h2.ctx);
+  await h2.tool("update", { status: "complete" });
+  const endPromise = h2.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h2.ctx);
+  await new Promise(r => setTimeout(r, 30));
+  await h2.command("pause");
+  await endPromise;
+  assert.equal((await h2.tool("get")).details.goal.status, "paused", "user pause during gate must not be overwritten");
+
+  // 3. Passing --every-turn gate must NOT clear failing on_done gate retry streak (exhausts 3/3 -> paused)
+  const h3 = makeHost(t, { runtime: { configOverride: { judge: judgeOff } } });
+  await h3.command("per-mode streaks");
+  await h3.command('gate add --every-turn node -e "process.exit(0)"');
+  await h3.command('gate add node -e "process.exit(1)"');
+  for (let i = 0; i < 3; i++) {
+    await h3.fire("agent_start", {}, h3.ctx);
+    await h3.tool("update", { status: "complete" });
+    await h3.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h3.ctx);
+  }
+  assert.equal((await h3.tool("get")).details.goal.status, "paused", "3 on_done failures must auto-pause even when every_turn passes");
+
+  // 4. Headless /goal draft previews without replacing unfinished goal
+  const h4 = makeHost(t, {
+    runtime: {
+      judgeRunner: async () => ({
+        text: JSON.stringify({ objective: "New Drafted Goal", outcome: "Done" }),
+        toolTrace: [], tokensUsed: 10, durationMs: 5, modelId: "m", aborted: false,
+      }),
+    },
+  });
+  h4.ctx.hasUI = false;
+  await h4.command("existing unfinished goal");
+  await h4.command("draft something else");
+  assert.equal((await h4.tool("get")).details.goal.objective, "existing unfinished goal");
+  assert.match((h4.sent.at(-1) as any).content, /not activated in headless mode/i);
+
+  // 5. Restored waitBarrier after session_start expires cleanly into continuation
+  const h5 = makeHost(t);
+  const now = Date.now();
+  const waitBranch = [{
+    id: "g-wait",
+    type: "custom",
+    customType: "goal",
+    data: {
+      version: 2,
+      action: "account",
+      goal: {
+        id: "goal-wait-reload",
+        revision: 1,
+        objective: "Resume after wait",
+        status: "active",
+        tokensUsed: 0,
+        timeUsedSeconds: 0,
+        rounds: 1,
+        noProgressTurns: 0,
+        stallStreak: 0,
+        gateFailureStreak: 0,
+        everyTurnGateFailureStreak: 0,
+        onDoneGateFailureStreak: 0,
+        breakoutUsed: false,
+        judgeParseFailures: 0,
+        judgeTransportFailures: 0,
+        waitBarrier: { kind: "timer", reason: "Build running", createdAtMs: now - 5000, untilMs: now + 35 },
+        createdAt: Math.floor(now / 1000),
+        updatedAt: Math.floor(now / 1000),
+      },
+    },
+  }];
+  h5.ctx.sessionManager.getBranchMetadata = () => waitBranch;
+  h5.ctx.sessionManager.getEntry = () => waitBranch[0];
+  await h5.fire("session_start", {}, h5.ctx);
+  await new Promise(r => setTimeout(r, 80));
+  assert.ok(h5.sent.some((m: any) => m.customType === "goal-continuation" && /Wait barrier elapsed/.test(m.content)),
+    "restored waitBarrier rearms timer and queues continuation upon expiry");
+
+  // 6. evidenceCursor skips decoding pre-cursor entries, non-continue verdict breaks same_judge_reason, and timeout triggers fail-open transport
+  const modesSeen: string[] = [];
+  let callNum = 0;
+  const h6 = makeHost(t, {
+    runtime: {
+      judgeRunner: async req => {
+        callNum += 1;
+        const m = req.prompt.match(/Mode: (\w+)/);
+        if (m?.[1]) modesSeen.push(m[1]);
+        const reply = (text: string) => ({ text, toolTrace: [], tokensUsed: 10, durationMs: 5, modelId: "m", aborted: false });
+        if (callNum === 1) return reply('{"verdict":"continue","reason":"Check build","next_step":"Run build"}');
+        if (callNum === 2) return reply('{"verdict":"wait","reason":"Waiting for build","wait_seconds":60}');
+        if (callNum === 3) return reply('{"verdict":"continue","reason":"Check build","next_step":"Inspect output"}');
+        return { text: "", toolTrace: [], tokensUsed: 12, durationMs: 100, modelId: "m", aborted: false, timedOut: true };
+      },
+    },
+  });
+  const preCursorId = "pre-cursor-entry";
+  const cursorBranch: Array<Record<string, any>> = [
+    {
+      id: preCursorId,
+      type: "message",
+      timestamp: new Date(1000).toISOString(),
+      message: { role: "user", content: "old pre-cursor body", timestamp: 1000 },
+    },
+    { id: "cursor-anchor", type: "custom", customType: "goal", data: {} },
+  ];
+  h6.ctx.sessionManager.getBranchMetadata = () => cursorBranch as any;
+  const decodedIds: string[] = [];
+  (h6.ctx.sessionManager as any).getEntryForScan = (id: string) => {
+    decodedIds.push(id);
+    return cursorBranch.find(entry => entry.id === id);
+  };
+  await h6.command("cursor and verdict checks");
+  cursorBranch.push({
+    id: "post-cursor-msg",
+    type: "message",
+    timestamp: new Date(2000).toISOString(),
+    message: { role: "user", content: "fresh post-cursor progress", timestamp: 2000 },
+  });
+  await h6.fire("agent_start", {}, h6.ctx);
+  await h6.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h6.ctx);
+  assert.ok(!decodedIds.includes(preCursorId), "pre-cursor entries must never be decoded");
+  assert.ok(decodedIds.includes("post-cursor-msg"), "post-cursor entries are scanned via getEntryForScan");
+
+  await h6.fire("agent_start", {}, h6.ctx);
+  await h6.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h6.ctx);
+  await h6.command("unwait");
+  await h6.fire("agent_start", {}, h6.ctx);
+  await h6.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h6.ctx);
+  assert.equal(modesSeen[2], "normal", "intervening wait verdict must break same_judge_reason streak");
+
+  // Timeout routes to fail-open continuation (not stranded active idle)
+  const sentBeforeTimeout = h6.sent.length;
+  await h6.fire("agent_start", {}, h6.ctx);
+  await h6.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h6.ctx);
+  assert.equal((await h6.tool("get")).details.goal.status, "active");
+  assert.ok(h6.sent.length > sentBeforeTimeout, "Judge timeout must fail-open and queue continuation instead of stranding Goal");
+  assert.match((h6.sent.at(-1) as any).content, /Judge transport error/);
 });

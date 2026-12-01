@@ -11,25 +11,31 @@ import { TOOL_SEARCH_NAME } from "../src/tool-discovery/search.ts";
 
 const CATALOG_MESSAGE = "metis-tool-catalog";
 
-function previousWindowEntries(manager: ExtensionContext["sessionManager"], compactionId: string): SessionEntry[] {
+function* iterPreviousWindowEntries(
+  manager: ExtensionContext["sessionManager"],
+  compactionId: string,
+): IterableIterator<SessionEntry> {
   const branch = manager.getBranchMetadata();
   const compactIdx = branch.findLastIndex(entry => entry.id === compactionId);
-  if (compactIdx <= 0) return [];
+  if (compactIdx <= 0) return;
   let start = 0;
   for (let i = compactIdx - 1; i >= 0; i--) {
     if (branch[i]!.type === "compaction") { start = i + 1; break; }
   }
-  const entries: SessionEntry[] = [];
   for (let i = start; i < compactIdx; i++) {
     const ref = branch[i]!;
     if (ref.type !== "message") continue;
+    const role = (ref as { message?: { role?: string } }).message?.role;
+    if (role !== undefined && role !== "assistant" && role !== "toolResult") continue;
     const body = manager.getEntryForScan(ref.id);
-    if (body) entries.push(body);
+    if (body) yield body;
   }
-  return entries;
 }
 
-function findRetentionRecord(manager: ExtensionContext["sessionManager"], compactionId: string): ToolRetentionRecord | undefined {
+function findRetentionRecord(
+  manager: ExtensionContext["sessionManager"],
+  compactionId: string,
+): { readonly record: ToolRetentionRecord; readonly index: number } | undefined {
   const branch = manager.getBranchMetadata();
   for (let i = branch.length - 1; i >= 0; i--) {
     const ref = branch[i]!;
@@ -37,7 +43,7 @@ function findRetentionRecord(manager: ExtensionContext["sessionManager"], compac
     if (ref.type !== "custom" || ref.customType !== TOOL_RETENTION_ENTRY) continue;
     const entry = manager.getEntry(ref.id);
     if (entry?.type === "custom" && isToolRetentionRecord(entry.data) && entry.data.compactionId === compactionId) {
-      return entry.data;
+      return { record: entry.data, index: i };
     }
   }
   return undefined;
@@ -63,6 +69,38 @@ export default function toolSearch(pi: ExtensionAPI): void {
   }));
   const owned = (tool: ToolInfo | undefined) => tool?.sourceInfo.path === OWNED_TOOL_SEARCH_ENTRY;
 
+  const reconcilePostCompactionTools = (ctx: ExtensionContext | undefined, tools: readonly ToolInfo[]) => {
+    if (!ctx?.sessionManager) return;
+    const branch = ctx.sessionManager.getBranchMetadata();
+    const compactIdx = branch.findLastIndex(entry => entry.type === "compaction");
+    if (compactIdx < 0) return;
+    const compactionId = branch[compactIdx]!.id;
+    const found = findRetentionRecord(ctx.sessionManager, compactionId);
+    if (!found) return;
+    cachedRetention = { sessionId: ctx.sessionManager.getSessionId(), compactionId, record: found.record };
+    for (let i = found.index + 1; i < branch.length; i++) {
+      if (branch[i]!.type === "message") return;
+    }
+    const deferredByName = new Set(tools.filter(tool => tool.exposure === "deferred").map(tool => tool.name));
+    const prunedSet = new Set(found.record.prunedDeferred);
+    const current = pi.getActiveTools();
+    const next: string[] = [];
+    const seen = new Set<string>();
+    for (const name of current) {
+      if (prunedSet.has(name) || seen.has(name)) continue;
+      seen.add(name);
+      next.push(name);
+    }
+    for (const name of found.record.retainedDeferred) {
+      if (!deferredByName.has(name) || seen.has(name)) continue;
+      seen.add(name);
+      next.push(name);
+    }
+    if (next.length !== current.length || next.some((name, idx) => name !== current[idx])) {
+      pi.setActiveTools(next);
+    }
+  };
+
   pi.on("session_start", (_event, ctx) => {
     const tools = pi.getAllTools();
     const tool = tools.find(candidate => candidate.name === TOOL_SEARCH_NAME);
@@ -77,12 +115,18 @@ export default function toolSearch(pi: ExtensionAPI): void {
     // Registered inactive for codemode exposure; direct calls need activation in every codemode mode.
     if (!pi.getActiveTools().includes(TOOL_SEARCH_NAME))
       pi.setActiveTools([...pi.getActiveTools(), TOOL_SEARCH_NAME]);
+    reconcilePostCompactionTools(ctx, tools);
     baseline = snapshot(tools, pi.getActiveTools());
   });
 
-  pi.on("session_tree", () => {
+  pi.on("session_tree", (_event, ctx) => {
     pendingKeepTools = undefined;
     cachedRetention = undefined;
+    const tools = pi.getAllTools();
+    if (!owned(tools.find(candidate => candidate.name === TOOL_SEARCH_NAME))) return;
+    reconcilePostCompactionTools(ctx, tools);
+    baseline = snapshot(tools, pi.getActiveTools());
+    pending = undefined;
   });
 
   pi.on("session_compact", (event, ctx) => {
@@ -96,8 +140,7 @@ export default function toolSearch(pi: ExtensionAPI): void {
     if (!config.enabled) return;
 
     const deferredNames = new Set(tools.filter(tool => tool.exposure === "deferred").map(tool => tool.name));
-    const entries = previousWindowEntries(ctx.sessionManager, event.compactionEntry.id);
-    const stats = collectWindowToolStats(entries, deferredNames);
+    const stats = collectWindowToolStats(iterPreviousWindowEntries(ctx.sessionManager, event.compactionEntry.id), deferredNames);
     const decision = selectRetainedTools({
       allTools: tools,
       activeTools: pi.getActiveTools(),
@@ -144,7 +187,7 @@ export default function toolSearch(pi: ExtensionAPI): void {
       cachedRetention = {
         sessionId,
         compactionId: latestCompaction.id,
-        record: findRetentionRecord(ctx.sessionManager, latestCompaction.id),
+        record: findRetentionRecord(ctx.sessionManager, latestCompaction.id)?.record,
       };
     }
     const record = cachedRetention.record;

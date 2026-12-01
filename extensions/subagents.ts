@@ -17,7 +17,7 @@ const namespace = {
 };
 const searchGuidance = "If a subagents_<operation> tool is already active, call it directly (or tools.subagents_<operation>(args) in codemode) " +
   "without repeating tool_search. Only use tool_search with namespace=subagents or action=describe for inactive tools. ";
-const lookupGuidance = "If a subagents_<operation> tool is already active, call tools.subagents_<operation>(args) directly; " +
+const lookupGuidance = "In codemode, if a subagents_<operation> tool is already active, call tools.subagents_<operation>(args) directly; " +
   "otherwise discover it once with describeNamespace('subagents') or describeTool(name). ";
 const guidance = "Use the subagent-delegation skill before spawning or assigning work. " +
   "Check result.isError and preserve IDs, request_id, errors, questions and not_consumed inputs in output. " +
@@ -39,7 +39,7 @@ export default function subagents(pi: ExtensionAPI) {
     pi.on("session_start", (_event, ctx) => { ctx.ui.notify(`Metis subagents unavailable: ${String(error)}`, "warning"); }); return;
   }
   let owner: SubagentSession | undefined, blocked = false;
-  const offStatus = pi.events.on(METIS_EVENTS.subagentsStatus, request => {
+  const offStatus = pi.events?.on(METIS_EVENTS.subagentsStatus, request => {
     if (!isSubagentsStatusRequest(request) || !owner || blocked) return;
     const summary = owner.activeSummary();
     request.activeCount += summary.count;
@@ -123,7 +123,7 @@ export default function subagents(pi: ExtensionAPI) {
     }
   });
   pi.on("session_shutdown", async () => {
-    offStatus();
+    offStatus?.();
     await owner?.close();
     owner = undefined;
   });

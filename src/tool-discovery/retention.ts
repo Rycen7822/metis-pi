@@ -78,11 +78,11 @@ function recordSubAction(hot: Map<string, Map<string, { count: number; lastTurn:
   let actions = hot.get(toolName);
   if (!actions) { actions = new Map(); hot.set(toolName, actions); }
   const prev = actions.get(action);
-  actions.set(action, { count: (prev?.count ?? 0) + 1, lastTurn: turn });
+  actions.set(action, { count: (prev?.count ?? 0) + 1, lastTurn: Math.max(prev?.lastTurn ?? 0, turn) });
 }
 
 export function collectWindowToolStats(
-  entries: readonly SessionEntry[],
+  entries: Iterable<SessionEntry>,
   deferredNames: ReadonlySet<string>,
 ): WindowToolStats {
   const counts = new Map<string, number>();
@@ -93,7 +93,7 @@ export function collectWindowToolStats(
   const touch = (name: string, countCall: boolean, args?: Record<string, unknown>) => {
     if (!deferredNames.has(name) || EXEMPT_TOOLS.has(name)) return;
     if (countCall) counts.set(name, (counts.get(name) ?? 0) + 1);
-    lastTurn.set(name, turn);
+    lastTurn.set(name, Math.max(lastTurn.get(name) ?? 0, turn));
     if (args) recordSubAction(subActionMap, name, args["action"], turn);
   };
 
