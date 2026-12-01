@@ -1043,10 +1043,10 @@ function extractRSCContent(html) {
 }
 
 // src/pi-web-access/pdf-extract.ts
-import { writeFile, mkdir } from "node:fs/promises";
+import { writeFile as writeFile2, mkdir } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { join as join2, basename as basename2 } from "node:path";
-import { tmpdir } from "node:os";
+import { join as join3, basename as basename2 } from "node:path";
+import { tmpdir as tmpdir2 } from "node:os";
 
 // src/pi-web-access/datalab-pdf-extract.ts
 var DEFAULT_API_HOST = "https://www.datalab.to";
@@ -1496,6 +1496,422 @@ function normalizeTitle(value) {
   return value.normalize("NFKC").toLocaleLowerCase().replace(/[`*_~]/g, "").replace(/[\p{P}\p{S}\s]+/gu, "");
 }
 
+// src/pi-web-access/native-worker.ts
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { accessSync, constants as fsConstants, existsSync as existsSync2 } from "node:fs";
+import { unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join as join2 } from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
+var DEFAULT_IDLE_MS = 6e4;
+var MIN_IDLE_MS = 25;
+var MAX_IDLE_MS = 6e5;
+var MAX_RESPONSE_LINE_BYTES = 32 * 1024 * 1024;
+var MAX_STDERR_BYTES = 4096;
+var PDF_INLINE_MAX_BYTES = 8 * 1024 * 1024;
+var DISABLED_ENV_VALUES = /* @__PURE__ */ new Set(["", "0", "false", "off", "none", "disabled"]);
+var activeWorker = null;
+var nextRequestId = 1;
+var exitHookRegistered = false;
+function isExecutableFile(path) {
+  if (!existsSync2(path)) return false;
+  if (process.platform === "win32") return true;
+  try {
+    accessSync(path, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function bundledBinaryCandidates() {
+  const platformDir = `${process.platform}-${process.arch}`;
+  const binName = process.platform === "win32" ? "metis_web_worker.exe" : "metis_web_worker";
+  const rel = `assets/native-tools/web/${platformDir}/${binName}`;
+  return [
+    fileURLToPath2(new URL(`../../${rel}`, import.meta.url)),
+    fileURLToPath2(new URL(`../../../${rel}`, import.meta.url))
+  ];
+}
+function resolveNativeWebWorkerBin() {
+  const envValue = process.env.METIS_WEB_WORKER_BIN;
+  if (envValue !== void 0) {
+    const trimmed = envValue.trim();
+    if (DISABLED_ENV_VALUES.has(trimmed.toLowerCase())) return null;
+    return isExecutableFile(trimmed) ? trimmed : null;
+  }
+  for (const candidate of bundledBinaryCandidates()) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return null;
+}
+function isNativeWebWorkerAvailable() {
+  return resolveNativeWebWorkerBin() !== null;
+}
+function resolveIdleMs() {
+  const raw = process.env.METIS_WEB_WORKER_IDLE_MS;
+  if (raw === void 0 || !raw.trim()) return DEFAULT_IDLE_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_IDLE_MS;
+  return Math.min(MAX_IDLE_MS, Math.max(MIN_IDLE_MS, Math.floor(parsed)));
+}
+function createAbortError(message = "Aborted") {
+  return new DOMException(message, "AbortError");
+}
+function isAbortErr(err) {
+  return err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError") || err instanceof Error && err.name === "AbortError";
+}
+function setHandleRef(handle, active) {
+  if (!handle || typeof handle !== "object") return;
+  const method = active ? "ref" : "unref";
+  const fn = handle[method];
+  if (typeof fn === "function") fn.call(handle);
+}
+function updateWorkerRefs(worker) {
+  const active = worker.pending.size > 0;
+  setHandleRef(worker.child, active);
+  setHandleRef(worker.child.stdin, active);
+  setHandleRef(worker.child.stdout, active);
+  setHandleRef(worker.child.stderr, active);
+}
+function clearIdleTimer(worker) {
+  if (worker.idleTimer !== null) {
+    clearTimeout(worker.idleTimer);
+    worker.idleTimer = null;
+  }
+}
+function scheduleIdleShutdown(worker) {
+  clearIdleTimer(worker);
+  if (worker.closed || worker.pending.size > 0) return;
+  worker.idleTimer = setTimeout(() => {
+    worker.idleTimer = null;
+    if (!worker.closed && worker.pending.size === 0) {
+      terminateWorker(worker, false);
+    }
+  }, worker.idleMs);
+  worker.idleTimer.unref();
+}
+function failAllPending(worker, err) {
+  const entries = [...worker.pending.values()];
+  worker.pending.clear();
+  for (const entry of entries) {
+    entry.cleanup();
+    entry.reject(err);
+  }
+}
+function terminateWorker(worker, forceKill, reason) {
+  if (worker.closed) return;
+  worker.closed = true;
+  clearIdleTimer(worker);
+  if (activeWorker === worker) activeWorker = null;
+  failAllPending(worker, reason ?? new Error("Native web worker closed"));
+  updateWorkerRefs(worker);
+  try {
+    if (!worker.child.stdin.destroyed) worker.child.stdin.end();
+  } catch {
+  }
+  if (forceKill) {
+    try {
+      worker.child.kill("SIGKILL");
+    } catch {
+    }
+    return;
+  }
+  const killTimer = setTimeout(() => {
+    try {
+      if (worker.child.exitCode === null && worker.child.signalCode === null) {
+        worker.child.kill("SIGKILL");
+      }
+    } catch {
+    }
+  }, 1e3);
+  killTimer.unref();
+}
+function ensureExitHook() {
+  if (exitHookRegistered) return;
+  exitHookRegistered = true;
+  process.once("exit", () => {
+    if (activeWorker && !activeWorker.closed) {
+      try {
+        activeWorker.child.kill("SIGKILL");
+      } catch {
+      }
+    }
+  });
+}
+function handleStdoutData(worker, chunk) {
+  if (worker.closed) return;
+  let offset = 0;
+  while (offset < chunk.length) {
+    const nlIndex = chunk.indexOf(10, offset);
+    if (nlIndex === -1) {
+      const tail = offset === 0 ? chunk : chunk.subarray(offset);
+      worker.stdoutBytes += tail.length;
+      if (worker.stdoutBytes > MAX_RESPONSE_LINE_BYTES) {
+        terminateWorker(
+          worker,
+          true,
+          new Error(`Native web worker response exceeded ${MAX_RESPONSE_LINE_BYTES} bytes`)
+        );
+        return;
+      }
+      worker.stdoutChunks.push(tail);
+      return;
+    }
+    const part = chunk.subarray(offset, nlIndex);
+    worker.stdoutBytes += part.length;
+    if (worker.stdoutBytes > MAX_RESPONSE_LINE_BYTES) {
+      terminateWorker(
+        worker,
+        true,
+        new Error(`Native web worker response exceeded ${MAX_RESPONSE_LINE_BYTES} bytes`)
+      );
+      return;
+    }
+    worker.stdoutChunks.push(part);
+    const lineBuf = worker.stdoutChunks.length === 1 ? worker.stdoutChunks[0] : Buffer.concat(worker.stdoutChunks, worker.stdoutBytes);
+    worker.stdoutChunks = [];
+    worker.stdoutBytes = 0;
+    offset = nlIndex + 1;
+    processResponseLine(worker, lineBuf.toString("utf8").trim());
+  }
+}
+function processResponseLine(worker, line) {
+  if (!line) return;
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch (err) {
+    terminateWorker(
+      worker,
+      true,
+      new Error(`Native web worker returned malformed JSON: ${err instanceof Error ? err.message : String(err)}`)
+    );
+    return;
+  }
+  if (typeof parsed.id !== "number") return;
+  const pending = worker.pending.get(parsed.id);
+  if (!pending) return;
+  worker.pending.delete(parsed.id);
+  pending.cleanup();
+  updateWorkerRefs(worker);
+  if (worker.pending.size === 0) scheduleIdleShutdown(worker);
+  if (parsed.ok) {
+    pending.resolve(parsed.result);
+  } else {
+    pending.reject(new Error(parsed.error || "Native web worker operation failed"));
+  }
+}
+function spawnWorker(binPath, idleMs) {
+  ensureExitHook();
+  const child = spawn(binPath, ["--idle-ms", String(idleMs)], {
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true
+  });
+  const worker = {
+    binPath,
+    idleMs,
+    child,
+    pending: /* @__PURE__ */ new Map(),
+    stdoutChunks: [],
+    stdoutBytes: 0,
+    stderrTail: "",
+    idleTimer: null,
+    closed: false
+  };
+  child.stdout.on("data", (chunk) => {
+    handleStdoutData(worker, chunk);
+  });
+  child.stderr.on("data", (chunk) => {
+    const combined = worker.stderrTail + chunk.toString("utf8");
+    worker.stderrTail = combined.length > MAX_STDERR_BYTES ? combined.slice(-MAX_STDERR_BYTES) : combined;
+  });
+  child.stdin.on("error", (err) => {
+    terminateWorker(worker, true, new Error(`Native web worker stdin error: ${err.message}`));
+  });
+  child.on("error", (err) => {
+    terminateWorker(worker, true, new Error(`Native web worker spawn error: ${err.message}`));
+  });
+  child.on("exit", (code, sig) => {
+    const detail = worker.stderrTail.trim();
+    const msg = `Native web worker exited (code=${code ?? "null"}, signal=${sig ?? "null"})${detail ? `: ${detail}` : ""}`;
+    terminateWorker(worker, false, new Error(msg));
+  });
+  updateWorkerRefs(worker);
+  return worker;
+}
+function getOrSpawnWorker() {
+  const binPath = resolveNativeWebWorkerBin();
+  if (!binPath) {
+    if (activeWorker) terminateWorker(activeWorker, false);
+    return null;
+  }
+  const idleMs = resolveIdleMs();
+  if (activeWorker && !activeWorker.closed) {
+    if (activeWorker.binPath === binPath && activeWorker.idleMs === idleMs) {
+      return activeWorker;
+    }
+    terminateWorker(activeWorker, false);
+  }
+  activeWorker = spawnWorker(binPath, idleMs);
+  return activeWorker;
+}
+async function sendWorkerRequest(op, payload, options) {
+  const signal = options?.signal;
+  if (signal?.aborted) throw createAbortError();
+  const worker = getOrSpawnWorker();
+  if (!worker) return null;
+  const id = nextRequestId++;
+  const serialized = `${JSON.stringify({ id, op, ...payload })}
+`;
+  return await new Promise((resolve2, reject) => {
+    let settled = false;
+    let timeoutTimer = null;
+    const cleanup = () => {
+      if (timeoutTimer !== null) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      worker.pending.delete(id);
+      cleanup();
+      if (worker.pending.size === 0) {
+        terminateWorker(worker, true, createAbortError());
+      } else {
+        updateWorkerRefs(worker);
+      }
+      reject(createAbortError());
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (options?.timeoutMs !== void 0 && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        worker.pending.delete(id);
+        cleanup();
+        if (worker.pending.size === 0) {
+          terminateWorker(worker, true, new Error("Native web worker request timed out"));
+        } else {
+          updateWorkerRefs(worker);
+        }
+        reject(new Error("Native web worker request timed out"));
+      }, Math.ceil(options.timeoutMs));
+      timeoutTimer.unref();
+    }
+    clearIdleTimer(worker);
+    worker.pending.set(id, {
+      resolve: (val) => {
+        if (settled) return;
+        settled = true;
+        resolve2(val);
+      },
+      reject: (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      },
+      cleanup
+    });
+    updateWorkerRefs(worker);
+    try {
+      worker.child.stdin.write(serialized, "utf8", (err) => {
+        if (err && !settled) {
+          settled = true;
+          worker.pending.delete(id);
+          cleanup();
+          updateWorkerRefs(worker);
+          reject(err);
+        }
+      });
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        worker.pending.delete(id);
+        cleanup();
+        updateWorkerRefs(worker);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+  });
+}
+function isValidDeclaredLinks(value) {
+  if (!Array.isArray(value)) return false;
+  return value.every((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const e = entry;
+    return typeof e.url === "string" && Array.isArray(e.relations) && e.relations.every((r) => typeof r === "string") && (e.type === void 0 || typeof e.type === "string");
+  });
+}
+async function extractHtmlWithNativeWorker(html, url, options) {
+  if (options?.signal?.aborted) throw createAbortError();
+  try {
+    const payload = { html, url };
+    if (options?.linkHeader) payload.link_header = options.linkHeader;
+    const raw = await sendWorkerRequest("extract_html", payload, options);
+    if (!raw || typeof raw !== "object") return null;
+    const obj = raw;
+    if (typeof obj.title !== "string" || typeof obj.content !== "string" || typeof obj.useful !== "boolean") {
+      return null;
+    }
+    return {
+      title: obj.title,
+      content: obj.content,
+      declaredLinks: isValidDeclaredLinks(obj.declaredLinks) ? obj.declaredLinks : [],
+      useful: obj.useful
+    };
+  } catch (err) {
+    if (options?.signal?.aborted || isAbortErr(err)) throw err;
+    return null;
+  }
+}
+async function extractPdfWithNativeWorker(buffer, maxPages, options) {
+  if (options?.signal?.aborted) throw createAbortError();
+  if (!isNativeWebWorkerAvailable()) return null;
+  let tempPath = null;
+  try {
+    const payload = {
+      max_pages: Math.max(1, Math.floor(maxPages))
+    };
+    if (buffer.byteLength <= PDF_INLINE_MAX_BYTES) {
+      payload.bytes_base64 = Buffer.from(buffer).toString("base64");
+    } else {
+      tempPath = join2(tmpdir(), `metis-pdf-${process.pid}-${randomBytes(12).toString("hex")}.pdf`);
+      await writeFile(tempPath, new Uint8Array(buffer), { mode: 384 });
+      if (options?.signal?.aborted) throw createAbortError();
+      payload.path = tempPath;
+    }
+    const raw = await sendWorkerRequest("extract_pdf", payload, options);
+    if (!raw || typeof raw !== "object") return null;
+    const obj = raw;
+    if (typeof obj.supported !== "boolean" || typeof obj.text !== "string" || typeof obj.totalPages !== "number") {
+      return null;
+    }
+    return {
+      text: obj.text,
+      pages: Array.isArray(obj.pages) ? obj.pages : [],
+      pagesExtracted: typeof obj.pagesExtracted === "number" ? obj.pagesExtracted : 0,
+      totalPages: obj.totalPages,
+      ...typeof obj.title === "string" ? { title: obj.title } : {},
+      ...typeof obj.author === "string" ? { author: obj.author } : {},
+      supported: obj.supported
+    };
+  } catch (err) {
+    if (options?.signal?.aborted || isAbortErr(err)) throw err;
+    return null;
+  } finally {
+    if (tempPath) {
+      await unlink(tempPath).catch(() => {
+      });
+    }
+  }
+}
+
 // src/pi-web-access/pdf-extract.ts
 var PDF_PROVIDER_VALUES = /* @__PURE__ */ new Set([
   "auto",
@@ -1507,7 +1923,7 @@ var DEFAULT_PDF_MAX_SIZE_MB = 20;
 var MAX_PDF_MAX_SIZE_MB = 50;
 var MAX_DATALAB_TIMEOUT_MS = 3e5;
 var DEFAULT_MAX_PAGES = 100;
-var DEFAULT_OUTPUT_DIR = join2(tmpdir(), "pi-web-pdf");
+var DEFAULT_OUTPUT_DIR = join3(tmpdir2(), "pi-web-pdf");
 var PAGE_MARKER_PATTERN2 = /^<!-- Page (\d+) -->$/gm;
 function loadPDFConfig() {
   const root = loadWebAccessConfig();
@@ -1599,6 +2015,30 @@ async function extractPDFToMarkdown(buffer, url, options = {}) {
       if (shouldRethrowExtractionError(err, signal)) throw err;
     }
   }
+  if (signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+  const nativePdf = await extractPdfWithNativeWorker(buffer, safeMaxPages, { signal });
+  if (signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+  if (nativePdf && nativePdf.supported) {
+    const title2 = nativePdf.title?.trim() || urlTitle;
+    const metaAuthor2 = nativePdf.author?.trim() || void 0;
+    const pagesToExtract2 = Math.min(nativePdf.totalPages, safeMaxPages);
+    const truncated2 = nativePdf.totalPages > safeMaxPages;
+    return writeMarkdownResult({
+      markdownBody: nativePdf.text,
+      title: title2,
+      pages: nativePdf.totalPages,
+      outputDir,
+      filename,
+      url,
+      metaAuthor: metaAuthor2,
+      truncated: truncated2,
+      pagesToExtract: pagesToExtract2
+    });
+  }
   const { getDocumentProxy, VerbosityLevel } = await getUnpdf();
   const pdf = await getDocumentProxy(new Uint8Array(buffer), {
     verbosity: VerbosityLevel.ERRORS
@@ -1666,9 +2106,9 @@ async function writeMarkdownResult(options) {
   }
   const content = lines.join("\n");
   const outputFilename = options.filename || `${sanitizeFilename(options.title)}-${createHash("sha256").update(JSON.stringify([options.url, content])).digest("hex")}.md`;
-  const outputPath = join2(options.outputDir, outputFilename);
+  const outputPath = join3(options.outputDir, outputFilename);
   await mkdir(options.outputDir, { recursive: true });
-  await writeFile(outputPath, content, "utf-8");
+  await writeFile2(outputPath, content, "utf-8");
   return {
     title: options.title,
     content,
@@ -4070,13 +4510,44 @@ Characters: ${result.chars}`,
 Browser retry failed: ${normal.error}` : "")
       };
     }
+    const responseUrl = response.url || url;
+    const linkHeader = response.headers.get("link");
+    const nativeResult = await extractHtmlWithNativeWorker(text, responseUrl, {
+      linkHeader,
+      signal: controller.signal
+    });
+    controller.signal.throwIfAborted();
+    if (nativeResult) {
+      const declaredLinks2 = nativeResult.declaredLinks;
+      if (nativeResult.useful && nativeResult.content.length >= MIN_USEFUL_CONTENT) {
+        activityMonitor.logComplete(activityId, response.status);
+        return {
+          url,
+          title: nativeResult.title,
+          content: appendDeclaredWebLinks(nativeResult.content, declaredLinks2),
+          error: null,
+          declaredLinks: declaredLinks2
+        };
+      }
+      const rscResult2 = extractRSCContent(text);
+      if (rscResult2 && rscResult2.content.length >= MIN_USEFUL_CONTENT) {
+        activityMonitor.logComplete(activityId, response.status);
+        return {
+          url,
+          title: rscResult2.title || nativeResult.title,
+          content: appendDeclaredWebLinks(rscResult2.content, declaredLinks2),
+          error: null,
+          declaredLinks: declaredLinks2
+        };
+      }
+    }
     const { parseHTML } = await import("linkedom");
     const { document } = parseHTML(text);
     const documentTitle = document.title?.trim() ?? "";
     const declaredLinks = discoverDeclaredWebLinks(
       document,
-      response.headers.get("link"),
-      response.url || url
+      linkHeader,
+      responseUrl
     );
     const { Readability } = await import("@mozilla/readability");
     const reader = new Readability(document);

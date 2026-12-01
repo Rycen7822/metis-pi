@@ -25,6 +25,8 @@ for (const scenario of ["import-timer", "import-elapsed", "html-processing", "im
 		`;
 		const child = spawnSync(process.execPath, ["--input-type=module"], {
 			encoding: "utf8", timeout: 10_000,
+			// Exercise the JS linkedom/turndown fallback deadline guard even when METIS_WEB_WORKER_BIN is set.
+			env: { ...process.env, METIS_WEB_WORKER_BIN: "" },
 			input: `import { stringify } from "smol-toml";
 
 				import assert from "node:assert/strict";
