@@ -13,6 +13,29 @@ export type IntraTurnLoopAction =
   | { readonly action: "steer"; readonly reason: string; readonly steerMessage: string }
   | { readonly action: "abort"; readonly reason: string };
 
+function normalizeLoopResultSignature(isError: boolean, resultText: string, details?: unknown): string {
+  const det = details && typeof details === "object" && !Array.isArray(details)
+    ? details as Record<string, unknown>
+    : undefined;
+  const exitCode = typeof det?.["exitCode"] === "number"
+    ? det["exitCode"]
+    : typeof det?.["exit_code"] === "number"
+      ? det["exit_code"]
+      : undefined;
+  const running = det?.["running"] === true || (det?.["session_id"] !== undefined && exitCode === undefined);
+  const stableText = resultText
+    .replace(/\r\n/g, "\n")
+    .replace(/^Chunk ID:.*$/gm, "")
+    .replace(/^Wall time:.*$/gm, "")
+    .replace(/^Captured output archive:.*$/gm, "")
+    .replace(/^Session \d+ still running\b/gm, "Session <id> still running")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+    .slice(0, 4096);
+  const state = exitCode !== undefined ? `exit:${exitCode}` : running ? "running" : "done";
+  return `${isError ? "1" : "0"}|${state}|${stableText}`;
+}
+
 /** OMP-inspired intra-turn tool call loop guard: first hit steers once, second hit aborts the turn. */
 export class ToolCallLoopGuard {
   readonly #repeatThreshold: number;
@@ -67,11 +90,10 @@ export class ToolCallLoopGuard {
     return { action: "ok" };
   }
 
-  observeResult(isError: boolean, resultText: string): void {
+  observeResult(isError: boolean, resultText: string, details?: unknown): void {
     if (!this.#lastKey) return;
     const digest = createHash("sha256")
-      .update(isError ? "1:" : "0:")
-      .update(resultText.slice(0, 4096))
+      .update(normalizeLoopResultSignature(isError, resultText, details))
       .digest("hex")
       .slice(0, 16);
     if (this.#lastResultDigest !== undefined && digest !== this.#lastResultDigest) {

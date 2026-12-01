@@ -228,16 +228,21 @@ export function selectRetainedTools(params: {
   };
 }
 
+function formatRetentionHeader(activeTools: readonly string[], prunedCount: number): string | undefined {
+  if (activeTools.length === 0 && prunedCount === 0) return undefined;
+  const activeList = activeTools.length > 0 ? activeTools.join(", ") : "none";
+  const prunedText = prunedCount > 0 ? ` Pruned ${prunedCount} idle deferred tool(s); use tool_search if needed.` : "";
+  return `[active deferred tools] Active now (call directly, no tool_search needed): ${activeList}.${prunedText}`;
+}
+
 export function buildPostCompactionNotice(
   retainedDeferred: readonly string[],
   prunedCount: number,
   hotSubActions: ReadonlyMap<string, readonly string[]>,
   maxSigBytes = MAX_HOT_SIGNATURE_BYTES,
 ): string | undefined {
-  if (retainedDeferred.length === 0 && prunedCount === 0) return undefined;
-  const activeList = retainedDeferred.length > 0 ? retainedDeferred.join(", ") : "none";
-  const prunedText = prunedCount > 0 ? ` Pruned ${prunedCount} idle deferred tool(s); use tool_search if needed.` : "";
-  const header = `[active deferred tools] Active now (call directly, no tool_search needed): ${activeList}.${prunedText}`;
+  const header = formatRetentionHeader(retainedDeferred, prunedCount);
+  if (!header) return undefined;
   const retainedSet = new Set(retainedDeferred);
   const filteredHot = new Map<string, readonly string[]>();
   for (const [toolName, actions] of hotSubActions) {
@@ -255,11 +260,47 @@ function isEmptySystemDelta(message: SystemMessage): boolean {
   return !hasContent && !hasSections && !message.toolsAdded?.length && !message.toolsRemoved?.length;
 }
 
+function syncRetentionNotice(
+  record: Pick<ToolRetentionRecord, "retainedDeferred" | "prunedDeferred" | "notice">,
+  activeTools: ReadonlySet<string> | undefined,
+  deferredNames: ReadonlySet<string> | undefined,
+): string | undefined {
+  if (!record.notice || !activeTools || !deferredNames) return record.notice;
+  const liveActive = [...activeTools].filter(name => deferredNames.has(name) && !EXEMPT_TOOLS.has(name));
+  const sameAsRecorded = liveActive.length === record.retainedDeferred.length
+    && liveActive.every(name => record.retainedDeferred.includes(name));
+  if (sameAsRecorded) return record.notice;
+  const livePruned = record.prunedDeferred.filter(name => deferredNames.has(name) && !activeTools.has(name));
+  const header = formatRetentionHeader(liveActive, livePruned.length);
+  if (!header) return undefined;
+  const sigMarker = "\nRecent action signatures:\n";
+  const sigIdx = record.notice.indexOf(sigMarker);
+  if (sigIdx < 0) return header;
+  const liveSet = new Set(liveActive);
+  const keptSigs = record.notice
+    .slice(sigIdx + sigMarker.length)
+    .split("\n")
+    .filter(line => {
+      const match = line.match(/^-\s*([A-Za-z0-9_]+)\(/);
+      return Boolean(match?.[1] && liveSet.has(match[1]));
+    });
+  return keptSigs.length > 0 ? `${header}${sigMarker}${keptSigs.join("\n")}` : header;
+}
+
 export function projectPostCompactionMessages(
   messages: readonly AgentMessage[],
-  record: Pick<ToolRetentionRecord, "prunedDeferred" | "notice">,
+  record: Pick<ToolRetentionRecord, "prunedDeferred" | "notice"> & Partial<Pick<ToolRetentionRecord, "retainedDeferred">>,
+  options?: { readonly activeTools?: ReadonlySet<string>; readonly deferredNames?: ReadonlySet<string> },
 ): AgentMessage[] {
-  const pruned = new Set(record.prunedDeferred);
+  const reAddedLater = new Set<string>();
+  for (let i = 1; i < messages.length; i++) {
+    const message = messages[i]!;
+    if (message.role !== "system" || !message.toolsAdded) continue;
+    for (const tool of message.toolsAdded) reAddedLater.add(tool.name);
+  }
+  const pruned = new Set(
+    record.prunedDeferred.filter(name => !options?.activeTools || !options.activeTools.has(name) || reAddedLater.has(name)),
+  );
   let changed = false;
   const reAdded = new Set<string>();
   const out: AgentMessage[] = [];
@@ -297,14 +338,19 @@ export function projectPostCompactionMessages(
     out.push(message);
   }
 
-  if (record.notice && !out.some(m => m.role === "custom" && m.customType === TOOL_RETENTION_MESSAGE)) {
+  const notice = syncRetentionNotice(
+    { retainedDeferred: record.retainedDeferred ?? [], prunedDeferred: record.prunedDeferred, notice: record.notice },
+    options?.activeTools,
+    options?.deferredNames,
+  );
+  if (notice && !out.some(m => m.role === "custom" && m.customType === TOOL_RETENTION_MESSAGE)) {
     const summaryIdx = out.findIndex(m => m.role === "compactionSummary");
     const insertAt = summaryIdx >= 0 ? summaryIdx + 1 : (out[0]?.role === "system" ? 1 : 0);
     const ts = summaryIdx >= 0 ? out[summaryIdx]!.timestamp : (out[0]?.timestamp ?? 0);
     out.splice(insertAt, 0, {
       role: "custom",
       customType: TOOL_RETENTION_MESSAGE,
-      content: record.notice,
+      content: notice,
       display: false,
       timestamp: ts,
     });

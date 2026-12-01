@@ -33,7 +33,7 @@ import {
 } from "./plan.ts";
 import {
   GoalState, formatElapsedSeconds, formatGoalContract, parseInlineGoalContract, validateObjective,
-  type Goal, type GoalContract, type GoalControlAction, type GoalGate, type GoalGateMode, type GoalStatus,
+  type Goal, type GoalContract, type GoalControlAction, type GoalGateMode, type GoalStatus,
   type GoalWaitBarrier,
 } from "./state.ts";
 import { ClickableJudgeSummary, type GoalPopup } from "./view.ts";
@@ -298,6 +298,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     let judgeAbort: AbortController | undefined;
     let judgeAbortReason: "escape" | "input" | undefined;
     let gateAbort: AbortController | undefined;
+    let gateVersion = 0;
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     let parkedSubagentCount = 0;
     let statusTimer: ReturnType<typeof setInterval> | undefined;
@@ -420,6 +421,11 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       gateAbort = undefined;
     }
 
+    function invalidateGateConfig(): void {
+      gateVersion++;
+      abortRunningGates();
+    }
+
     const clearDeferredContinuation = () => {
       if (nextContinuation !== "fresh") nextContinuation = undefined;
     };
@@ -514,13 +520,14 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     }
 
     function editGoal(objective: string, ctx: ExtensionContext): void {
-      abortRunningGates();
-      abortRunningJudge("input");
       const parsed = parseInlineGoalContract(objective);
+      validateObjective(parsed.objective);
       state.edit(parsed.objective, {
         ...(parsed.contract ? { contract: parsed.contract } : {}),
         evidenceCursor: latestBranchEntryId(ctx),
       });
+      abortRunningGates();
+      abortRunningJudge("input");
       judgeStream = { turns: [], allTurns: [] };
       persist("edit");
       syncUpdatePlanVisibility();
@@ -753,6 +760,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       ctx: ExtensionContext,
       opts?: { tokenBudget?: number; contract?: GoalContract },
     ): void {
+      validateObjective(objective);
       abortRunningGates();
       abortRunningJudge("input");
       clearWaitTimer();
@@ -879,9 +887,14 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       requestInvalidated = false;
       parkedSubagentCount = 0;
       loopGuard.reset();
-      if (state.advanceOpenAISafetyRecoveryRequest(OPENAI_SAFETY_REQUEST_WINDOW)) persist("account");
+      let persistAccount = state.advanceOpenAISafetyRecoveryRequest(OPENAI_SAFETY_REQUEST_WINDOW);
       clearDeferredContinuation();
       clearWaitTimer();
+      if (state.current?.waitBarrier) {
+        state.setWaitBarrier(undefined);
+        persistAccount = true;
+      }
+      if (persistAccount) persist("account");
       state.startTurn();
     });
 
@@ -915,32 +928,37 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           .map(part => part.text)
           .join("\n")
         : "";
-      loopGuard.observeResult(event.isError === true, text);
+      loopGuard.observeResult(event.isError === true, text, event.details);
     });
 
     async function runGatesChecked(
-      gates: readonly GoalGate[],
       mode: GoalGateMode,
       cwd: string,
       expectedGoalId: string,
       expectedRevision: number,
       expectedInput: number,
     ): Promise<QualityGatesRun | "stale"> {
-      if (!gates.some(gate => gate.mode === mode)) return { passed: true, aborted: false, results: [] };
-      abortRunningGates();
-      const ac = new AbortController();
-      gateAbort = ac;
-      let run: QualityGatesRun;
-      try {
-        run = await runQualityGates(gates, mode, cwd, ac.signal);
-      } finally {
-        if (gateAbort === ac) gateAbort = undefined;
+      const isCurrent = () => state.current?.id === expectedGoalId && state.current.status === "active"
+        && revision === expectedRevision && inputGeneration === expectedInput;
+      while (true) {
+        if (!isCurrent()) return "stale";
+        const gates = state.current?.gates ?? [];
+        if (!gates.some(gate => gate.mode === mode)) return { passed: true, aborted: false, results: [] };
+        const startedVersion = gateVersion;
+        abortRunningGates();
+        const ac = new AbortController();
+        gateAbort = ac;
+        let run: QualityGatesRun;
+        try {
+          run = await runQualityGates(gates, mode, cwd, ac.signal);
+        } finally {
+          if (gateAbort === ac) gateAbort = undefined;
+        }
+        if (!isCurrent()) return "stale";
+        if (gateVersion !== startedVersion) continue;
+        if (run.aborted) return "stale";
+        return run;
       }
-      if (run.aborted || state.current?.id !== expectedGoalId || state.current.status !== "active"
-        || revision !== expectedRevision || inputGeneration !== expectedInput) {
-        return "stale";
-      }
-      return run;
     }
 
     function handleGateFailure(
@@ -1069,14 +1087,16 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       needsAccountPersist = true;
 
       // 2. Run --every-turn Quality Gates (short-circuit Judge on red).
-      if (goal.gates?.some(gate => gate.mode === "every_turn")) {
-        const everyRun = await runGatesChecked(goal.gates, "every_turn", cwd, expectedGoalId, expectedRevision, expectedInput);
+      if (state.current?.gates?.some(gate => gate.mode === "every_turn")) {
+        const everyRun = await runGatesChecked("every_turn", cwd, expectedGoalId, expectedRevision, expectedInput);
         if (everyRun === "stale") return;
         if (!everyRun.passed) {
           handleGateFailure(ctx, "every_turn", everyRun.results);
           return;
         }
-        state.recordGateResult("every_turn", true);
+        if (state.current?.gates?.some(gate => gate.mode === "every_turn")) {
+          state.recordGateResult("every_turn", true);
+        }
       }
 
       // 3. Extract post-evidenceCursor provenance window & evaluate cross-turn anti-loop guards.
@@ -1121,14 +1141,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       if (!config.judge.enabled || !runner || (!judgeModel && !options.judgeRunner)) {
         const proposal = state.current?.pendingProposal;
         if (proposal?.status === "complete") {
-          const doneRun = await runGatesChecked(
-            state.current?.gates ?? [],
-            "on_done",
-            cwd,
-            expectedGoalId,
-            expectedRevision,
-            expectedInput,
-          );
+          const doneRun = await runGatesChecked("on_done", cwd, expectedGoalId, expectedRevision, expectedInput);
           if (doneRun === "stale") return;
           if (!doneRun.passed) { handleGateFailure(ctx, "on_done", doneRun.results); return; }
           if (state.current?.gates?.some(g => g.mode === "on_done")) state.recordGateResult("on_done", true);
@@ -1280,14 +1293,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       state.recordJudgeOutcome(verdict, reason, nextStep);
 
       if (verdict === "done") {
-        const doneRun = await runGatesChecked(
-          state.current.gates ?? [],
-          "on_done",
-          cwd,
-          expectedGoalId,
-          expectedRevision,
-          expectedInput,
-        );
+        const doneRun = await runGatesChecked("on_done", cwd, expectedGoalId, expectedRevision, expectedInput);
         if (doneRun === "stale") return;
         if (!doneRun.passed) { handleGateFailure(ctx, "on_done", doneRun.results); return; }
         if (state.current.gates?.some(g => g.mode === "on_done")) state.recordGateResult("on_done", true);
@@ -1540,6 +1546,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
               return;
             }
             const gate = state.addGate(cmd, mode);
+            invalidateGateConfig();
             persist("account");
             showGoalMessage(`Added quality gate [${gate.mode}]: ${gate.command}`);
             updateStatus(ctx);
@@ -1553,6 +1560,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
               showGoalMessage(`Quality gate not found: ${target || "(missing index)"}`);
               return;
             }
+            invalidateGateConfig();
             persist("account");
             showGoalMessage(`Removed quality gate: ${removed.command}`);
             updateStatus(ctx);
@@ -1560,6 +1568,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           }
           if (rest.toLowerCase() === "clear") {
             const count = state.clearGates();
+            if (count > 0) invalidateGateConfig();
             persist("account");
             showGoalMessage(count ? `Cleared ${count} quality gate(s).` : "No quality gates to clear.");
             updateStatus(ctx);
@@ -1837,14 +1846,18 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
               const goalId = state.current.id;
               const expectedRevision = revision;
               const cwd = ctx.cwd ?? process.cwd();
-              const gates = state.current.gates ?? [];
               for (const mode of ["every_turn", "on_done"] as const) {
-                const run = await runQualityGates(gates, mode, cwd);
-                if (state.current?.id !== goalId || revision !== expectedRevision) {
-                  throw new Error("Goal changed while running quality gates.");
-                }
-                if (!run.passed) {
-                  throw new Error(formatGateFailureFeedback(run.results, 1, DEFAULT_GATE_MAX_RETRIES));
+                while (true) {
+                  const startedVersion = gateVersion;
+                  const run = await runQualityGates(state.current?.gates ?? [], mode, cwd);
+                  if (state.current?.id !== goalId || revision !== expectedRevision) {
+                    throw new Error("Goal changed while running quality gates.");
+                  }
+                  if (gateVersion !== startedVersion) continue;
+                  if (!run.passed) {
+                    throw new Error(formatGateFailureFeedback(run.results, 1, DEFAULT_GATE_MAX_RETRIES));
+                  }
+                  break;
                 }
               }
             }

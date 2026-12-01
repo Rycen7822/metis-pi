@@ -58,6 +58,25 @@ test("ToolCallLoopGuard tracks consecutive repeats so interleaved edit/test cycl
   assert.equal(guard.observe("read", { path: "same.txt" }, known).action, "steer");
   guard.observeResult(false, "stale output");
   assert.equal(guard.observe("read", { path: "same.txt" }, known).action, "abort");
+
+  // Volatile exec_command metadata (Chunk ID, Wall time, archive path) must not reset identical failing loops.
+  guard.reset();
+  const execOut = (chunk: string, wall: string) => [
+    "Command: npm test",
+    `Chunk ID: ${chunk}`,
+    `Wall time: ${wall} seconds`,
+    "Process exited with code 1",
+    `Captured output archive: /tmp/exec-${chunk}.log (120 bytes)`,
+    "Output:",
+    "AssertionError: expected 1 to equal 2",
+  ].join("\n");
+  assert.equal(guard.observe("exec_command", { cmd: "npm test" }, known).action, "ok");
+  guard.observeResult(true, execOut("c1", "0.1011"), { exit_code: 1 });
+  assert.equal(guard.observe("exec_command", { cmd: "npm test" }, known).action, "ok");
+  guard.observeResult(true, execOut("c2", "0.2450"), { exit_code: 1 });
+  assert.equal(guard.observe("exec_command", { cmd: "npm test" }, known).action, "steer");
+  guard.observeResult(true, execOut("c3", "0.3189"), { exit_code: 1 });
+  assert.equal(guard.observe("exec_command", { cmd: "npm test" }, known).action, "abort");
 });
 
 test("evaluateCrossTurnGuards escalates first stall to Judge breakout and pauses on second stall", () => {

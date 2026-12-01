@@ -272,3 +272,108 @@ test("toolSearch reconciles persisted metis-tool-retention active tools on resta
   assert.deepEqual(active, ["read", "tool_search", "hot_b", "keep_c"],
     "restart right after compaction prunes idle_a and activates model-recommended keep_c to match projected notice");
 });
+
+test("toolSearch honors explicit --tools overrides, preserves non-deferred tools, and activates late MCP tools on restart", () => {
+  const mkTool = (name: string) => ({ name, description: name, parameters: { type: "object", properties: {} } as never });
+  const runHarness = (opts: {
+    initialActive: string[];
+    tools: Array<{ name: string; exposure: string; sourceInfo: { path: string }; parameters: Record<string, unknown> }>;
+    retainedDeferred: string[];
+    prunedDeferred: string[];
+    notice: string;
+  }) => {
+    const handlers = new Map<string, (...args: any[]) => any>();
+    let active = [...opts.initialActive];
+    const tools = [...opts.tools];
+    const entries: any[] = [
+      {
+        id: "sys1", type: "message", parentId: null, timestamp: "2026-01-01T00:00:00Z",
+        message: {
+          role: "system", content: "base", timestamp: 1,
+          toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("idle_a"), mkTool("hot_b")],
+        },
+      },
+      { id: "c1", type: "compaction", parentId: "sys1", timestamp: "2026-01-01T00:00:01Z" },
+      {
+        id: "r1", type: "custom", customType: TOOL_RETENTION_ENTRY, parentId: "c1", timestamp: "2026-01-01T00:00:02Z",
+        data: {
+          compactionId: "c1",
+          retainedDeferred: opts.retainedDeferred,
+          prunedDeferred: opts.prunedDeferred,
+          notice: opts.notice,
+        },
+      },
+    ];
+    const pi = {
+      on: (name: string, fn: any) => handlers.set(name, fn),
+      registerTool() {},
+      getAllTools: () => [...tools],
+      getActiveTools: () => [...active],
+      setActiveTools: (next: string[]) => { active = [...next]; },
+    };
+    toolSearch(pi as any);
+    const ctx = {
+      ui: { notify() {} },
+      sessionManager: {
+        getSessionId: () => "sess-override",
+        getBranchMetadata: () => entries.map(e => ({
+          id: e.id, type: e.type, customType: e.customType,
+          ...(e.message ? { message: { role: e.message.role } } : {}),
+        })),
+        getEntry: (id: string) => entries.find(e => e.id === id),
+        getEntryForScan: (id: string) => entries.find(e => e.id === id),
+      },
+    };
+    return { handlers, ctx, tools, getActive: () => [...active] };
+  };
+
+  // 1. Resume with --tools +idle_a,-hot_b: keep idle_a, do NOT re-add hot_b, keep idle_a in wire declarations
+  const h1 = runHarness({
+    initialActive: ["read", "tool_search", "idle_a"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "idle_a", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+      { name: "hot_b", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["hot_b"],
+    prunedDeferred: ["idle_a"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): hot_b. "
+      + "Pruned 1 idle deferred tool(s); use tool_search if needed.",
+  });
+  h1.handlers.get("session_start")!({}, h1.ctx);
+  assert.deepEqual(h1.getActive(), ["read", "tool_search", "idle_a"], "explicit +idle_a,-hot_b override must survive session_start");
+  const wireRes = h1.handlers.get("context_with_system")!({
+    messages: [
+      { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("idle_a"), mkTool("hot_b")], timestamp: 1 },
+      { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+      { role: "system", content: "", toolsRemoved: [{ name: "hot_b" }], timestamp: 3 },
+    ],
+  }, h1.ctx);
+  const wireAdded = wireRes.messages[0].toolsAdded.map((t: any) => t.name);
+  assert.ok(wireAdded.includes("idle_a"), "explicitly re-enabled idle_a stays declared on the wire");
+  const noticeMsg = wireRes.messages.find((m: any) => m.role === "custom" && m.customType === TOOL_RETENTION_MESSAGE);
+  assert.match(noticeMsg.content, /Active now.*idle_a/);
+  assert.doesNotMatch(noticeMsg.content, /hot_b/);
+
+  // 2. Non-deferred tool in prunedDeferred is not pruned on resume, and late MCP tool activates before turn
+  const h2 = runHarness({
+    initialActive: ["read", "tool_search", "idle_a", "hot_b"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "idle_a", exposure: "direct", sourceInfo: { path: "/ext" }, parameters: {} },
+      { name: "hot_b", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["hot_b", "mcp__late_tool"],
+    prunedDeferred: ["idle_a"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): hot_b, mcp__late_tool.",
+  });
+  h2.handlers.get("session_start")!({}, h2.ctx);
+  assert.ok(h2.getActive().includes("idle_a"), "tool promoted to direct exposure is not pruned");
+  assert.ok(!h2.getActive().includes("mcp__late_tool"), "unregistered late tool is pending");
+  // Late MCP tool finishes registering asynchronously after session_start
+  h2.tools.push({ name: "mcp__late_tool", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  h2.handlers.get("before_agent_start")!({}, h2.ctx);
+  assert.ok(h2.getActive().includes("mcp__late_tool"), "late-registered kept MCP tool activates before the next turn");
+});

@@ -258,7 +258,7 @@ test("evaluateGoalJudge maps timeout and stopReason=error to transport failure, 
       } else {
         const msg = {
           role: "assistant" as const, api: m.api, provider: m.provider, model: m.id, timestamp: Date.now(), usage,
-          stopReason: "error" as const, errorMessage: "upstream 503", content: [],
+          stopReason: "error" as const, errorMessage: "upstream provider auth rejected", content: [],
         };
         stream.push({ type: "error", reason: "error", error: msg });
         stream.end(msg);
@@ -283,7 +283,7 @@ test("evaluateGoalJudge maps timeout and stopReason=error to transport failure, 
   assert.equal(errEval.ok, false);
   assert.equal(errEval.aborted, false);
   assert.equal(errEval.failureKind, "transport", "terminal stopReason=error must not parse stale tool-turn text");
-  assert.match(errEval.error ?? "", /upstream 503/);
+  assert.match(errEval.error ?? "", /upstream provider auth rejected/);
   assert.ok(errEval.tokensUsed >= 15);
 
   // 3. resolveJudgeModel: empty inherits worker model; explicit unavailable errors without falling back

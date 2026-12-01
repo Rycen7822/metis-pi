@@ -1262,3 +1262,99 @@ test("Goal v2 regressions: gates, races, streaks, headless draft, waitBarrier re
   assert.ok(h6.sent.length > sentBeforeTimeout, "Judge timeout must fail-open and queue continuation instead of stranding Goal");
   assert.match((h6.sent.at(-1) as any).content, /Judge transport error/);
 });
+
+test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, superseded wait cleared, invalid edit preserves Judge", async t => {
+  const judgeOff = {
+    enabled: false, provider: "", model: "", thinking: "" as const, timeoutMs: 30_000,
+    maxToolCalls: 4, maxParseFailures: 3, maxTransportFailures: 3,
+  };
+
+  // 1. Adding a failing on_done gate while an on_done gate is in flight invalidates and restarts so completion is blocked
+  const h1 = makeHost(t, { runtime: { configOverride: { judge: judgeOff } } });
+  await h1.command("reconfigure gate add");
+  await h1.command('gate add node -e "setTimeout(()=>process.exit(0),180)"');
+  await h1.fire("agent_start", {}, h1.ctx);
+  await h1.tool("update", { status: "complete" });
+  const end1 = h1.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h1.ctx);
+  await new Promise(r => setTimeout(r, 30));
+  await h1.command('gate add node -e "process.exit(1)"');
+  await end1;
+  assert.equal((await h1.tool("get")).details.goal.status, "active", "new failing gate added mid-check must block completion");
+  assert.match((h1.sent.at(-1) as any).content, /Quality gate failed/);
+
+  // 1b. Clearing a slow failing on_done gate mid-flight restarts and completes immediately
+  const h1b = makeHost(t, { runtime: { configOverride: { judge: judgeOff } } });
+  await h1b.command("reconfigure gate clear");
+  await h1b.command('gate add node -e "setTimeout(()=>process.exit(1),500)"');
+  await h1b.fire("agent_start", {}, h1b.ctx);
+  await h1b.tool("update", { status: "complete" });
+  const end1b = h1b.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h1b.ctx);
+  await new Promise(r => setTimeout(r, 30));
+  await h1b.command("gate clear");
+  await end1b;
+  assert.equal((await h1b.tool("get")).details.goal.status, "complete", "clearing gate mid-flight restarts and completes");
+
+  // 2. wait -> input -> agent_start -> Judge continue -> reload past deadline must NOT restore old waitBarrier
+  let turnNum = 0;
+  const h2 = makeHost(t, {
+    runtime: {
+      judgeRunner: async () => {
+        turnNum += 1;
+        if (turnNum === 1) {
+          return {
+            text: '{"verdict":"wait","reason":"Waiting on build","wait_seconds":5}',
+            toolTrace: [], tokensUsed: 5, durationMs: 5, modelId: "m", aborted: false,
+          };
+        }
+        return {
+          text: '{"verdict":"continue","reason":"Keep going","next_step":"Inspect logs"}',
+          toolTrace: [], tokensUsed: 5, durationMs: 5, modelId: "m", aborted: false,
+        };
+      },
+    },
+  });
+  await h2.command("wait supersede check");
+  await h2.fire("agent_start", {}, h2.ctx);
+  await h2.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h2.ctx);
+  const persistedGoal = () => h2.entries.findLast(e => e.type === "goal")?.data.goal;
+  assert.ok(persistedGoal()?.waitBarrier, "wait verdict persists waitBarrier");
+  await h2.fire("input", {}, h2.ctx);
+  await h2.fire("agent_start", {}, h2.ctx);
+  await h2.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h2.ctx);
+  assert.equal(persistedGoal()?.waitBarrier, undefined, "subsequent turn clears persisted waitBarrier");
+  const branchEntries = h2.entries.map((entry, idx) => ({
+    id: `e-${idx}`, type: "custom", customType: entry.type, data: entry.data,
+  }));
+  h2.ctx.sessionManager.getBranchMetadata = () => branchEntries;
+  h2.ctx.sessionManager.getEntry = ((id?: string) => branchEntries.find(e => e.id === id) ?? branchEntries[0]) as any;
+  const sentBeforeReload = h2.sent.length;
+  tick(t, 30);
+  await h2.fire("session_start", {}, h2.ctx);
+  assert.equal(h2.sent.length, sentBeforeReload, "reload past old wait deadline must not queue a stale wait continuation");
+
+  // 3. Invalid objective edit while Judge is in flight must NOT abort the running Judge
+  let releaseJudge!: () => void;
+  let sawAbort = false;
+  const h3 = makeHost(t, {
+    runtime: {
+      judgeRunner: async req => {
+        req.signal?.addEventListener("abort", () => { sawAbort = true; });
+        await new Promise<void>(resolve => { releaseJudge = resolve; });
+        return {
+          text: '{"verdict":"continue","reason":"Still active","next_step":"Finish task"}',
+          toolTrace: [], tokensUsed: 10, durationMs: 10, modelId: "m", aborted: Boolean(req.signal?.aborted),
+        };
+      },
+    },
+  });
+  await h3.command("keep active judge");
+  await h3.fire("agent_start", {}, h3.ctx);
+  const judgePromise = h3.fire("agent_end", { messages: [{ role: "assistant", stopReason: "stop" }] }, h3.ctx);
+  await nextTurn();
+  h3.ctx.ui.editor = async () => "   ";
+  await h3.command("edit");
+  assert.equal(sawAbort, false, "rejected empty edit must not abort an in-flight Judge");
+  releaseJudge();
+  await judgePromise;
+  assert.match((h3.sent.at(-1) as any).content, /Finish task/, "in-flight Judge completes normally after rejected edit");
+});
