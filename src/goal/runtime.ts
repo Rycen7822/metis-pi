@@ -951,6 +951,9 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         if (toolName !== "codemode") nonCodemodeRoots.add(callId);
         return;
       }
+      const seqSum = nestedCallSequenceSum(callId);
+      // Paths summing past 256 (and all their descendants) are already rejected by seqSum without needing blockedSubtrees entries.
+      if (seqSum !== undefined && seqSum > MAX_NESTED_CALL_METADATA) return;
       const rootId = callId.slice(0, callId.indexOf("/"));
       if (nonCodemodeRoots.has(rootId)) return;
       const meta = pendingNestedMeta.get(rootId);

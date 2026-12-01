@@ -773,7 +773,7 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   assert.deepEqual(optsOfflineY.selectedTools, ["read", "tool_search", "mcp__Z"],
     "unrelated default-active mcp__Z registered by a later start handler must not be deactivated while mcp__Y is offline");
 
-  // 9c. Mutable selectedTools contract: in-place splice/push AND array replacement in later start hooks both survive AND still flush late mcp__Y
+  // 9c. Mutable selectedTools contract: relative in-place edit merges retained mcp__Y, while full explicit replacement is authoritative
   const hMutate = runHarness({
     initialActive: ["read", "tool_search"],
     recordedTools: ["read", "tool_search", "mcp__Y"],
@@ -795,16 +795,35 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   optsMutate.selectedTools.push("D");
   assert.deepEqual(optsMutate.selectedTools, ["tool_search", "D"],
     "in-place splice/push on systemPromptOptions.selectedTools must be preserved");
-  // Even later hook replaces selectedTools array -> explicit replacement is authoritative (does NOT import unrelated live Z!)
-  optsMutate.selectedTools = ["tool_search", "D"];
-  hMutate.tools.push({ name: "mcp__Z", exposure: "direct", sourceInfo: { path: "/mcp" }, parameters: {} });
+  // Unrelated live Z is NOT imported after relative edit, while retained mcp__Y IS merged when it arrives
+  hMutate.tools.push(
+    { name: "mcp__Z", exposure: "direct", sourceInfo: { path: "/mcp" }, parameters: {} },
+    { name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
+  );
   hMutate.setActive(["read", "tool_search", "mcp__Z"]);
-  assert.deepEqual(optsMutate.selectedTools, ["tool_search", "D"],
-    "explicit selectedTools replacement must stay authoritative and NOT import unrelated late default-active mcp__Z");
-  // When retained mcp__Y subsequently registers, ONLY the intended retention delta (+mcp__Y) is applied!
-  hMutate.tools.push({ name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
   assert.deepEqual(optsMutate.selectedTools, ["tool_search", "D", "mcp__Y"],
-    "replacing selectedTools in a later start hook must preserve [tool_search, D], exclude unrelated Z, and flush late mcp__Y");
+    "relative in-place edit preserves [tool_search, D], excludes unrelated Z, and merges late retained mcp__Y");
+
+  // 9c-empty. Explicit full replacement `selectedTools = []` stays authoritative over historical retained mcp__Y
+  const hEmptyReplace = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__Y"],
+    prunedDeferred: [],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+  });
+  hEmptyReplace.handlers.get("session_start")!({}, hEmptyReplace.ctx);
+  const optsEmpty = { selectedTools: [...hEmptyReplace.getActive()] };
+  hEmptyReplace.handlers.get("before_agent_start")!({ systemPromptOptions: optsEmpty }, hEmptyReplace.ctx);
+  optsEmpty.selectedTools = [];
+  hEmptyReplace.tools.push({ name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hEmptyReplace.setActive(["read", "tool_search", "mcp__Y"]);
+  assert.deepEqual(optsEmpty.selectedTools, [],
+    "explicit empty replacement selectedTools=[] must stay [] even when historical retained mcp__Y arrives later");
 
   // 9d. Native Pi auto-activation of --tools +mcp__Y after a later start hook removes only `read` from selectedTools
   const hNativeAuto = runHarness({

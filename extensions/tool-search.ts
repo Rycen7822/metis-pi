@@ -278,9 +278,11 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       cachedRetention = { sessionId, compactionId, record: reconciled, baseNotice };
     };
 
-    const flushPendingRetained = (ctx?: ExtensionContext): { readonly arrived: readonly string[]; readonly pruned: ReadonlySet<string> } => {
+    const flushPendingRetained = (
+      ctx?: ExtensionContext,
+    ): { readonly arrivedRetained: readonly string[]; readonly arrivedCli: readonly string[]; readonly pruned: ReadonlySet<string> } => {
       if (pendingRetained.size === 0 && pendingPruned.size === 0 && pendingKeepAllowed.size === 0) {
-        return { arrived: [], pruned: new Set() };
+        return { arrivedRetained: [], arrivedCli: [], pruned: new Set() };
       }
       const tools = pi.getAllTools();
       const allByName = new Map(tools.map(tool => [tool.name, tool]));
@@ -288,13 +290,14 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       const current = pi.getActiveTools();
       const currentSet = new Set(current);
       const ready: string[] = [];
-      const arrived: string[] = [];
+      const arrivedRetained: string[] = [];
+      const arrivedCli: string[] = [];
       const toPrune = new Set<string>();
       for (const name of [...pendingRetained]) {
         const info = allByName.get(name);
         if (!info || info.exposure === "hidden") continue;
         pendingRetained.delete(name);
-        arrived.push(name);
+        arrivedRetained.push(name);
         if (!currentSet.has(name)) ready.push(name);
       }
       for (const name of [...pendingPruned]) {
@@ -309,12 +312,12 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         if (!info) continue;
         pendingKeepAllowed.delete(name);
         if (shouldActivate && info.exposure !== "hidden") {
-          arrived.push(name);
+          arrivedCli.push(name);
           if (!currentSet.has(name)) ready.push(name);
         }
         if (shouldActivate || currentSet.has(name)) keepChanged = true;
       }
-      if (ready.length === 0 && toPrune.size === 0 && !keepChanged) return { arrived, pruned: toPrune };
+      if (ready.length === 0 && toPrune.size === 0 && !keepChanged) return { arrivedRetained, arrivedCli, pruned: toPrune };
       if (ready.length > 0 || toPrune.size > 0) {
         const nextActive = [
           ...current.filter(name => !toPrune.has(name)),
@@ -347,7 +350,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
           );
         }
       }
-      return { arrived, pruned: toPrune };
+      return { arrivedRetained, arrivedCli, pruned: toPrune };
     };
 
     pi.on("session_start", (_event, ctx) => {
@@ -386,7 +389,8 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       const selectedBeforeSet = new Set(selectedBefore);
       const handlerAdded = new Set(selectedBefore.filter(name => !activeBeforeSet.has(name)));
       const handlerRemoved = new Set(activeBefore.filter(name => !selectedBeforeSet.has(name)));
-      let explicitSelection = handlerAdded.size > 0 || handlerRemoved.size > 0;
+      let selectionMode: "live" | "relative" | "replaced" =
+        handlerAdded.size > 0 || handlerRemoved.size > 0 ? "relative" : "live";
       const backing = pi.getActiveTools().filter(name => !handlerRemoved.has(name));
       for (const name of handlerAdded) {
         if (!backing.includes(name)) backing.push(name);
@@ -403,14 +407,21 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         for (const name of lastSnapshot) {
           if (!curSet.has(name)) { handlerRemoved.add(name); handlerAdded.delete(name); mutated = true; }
         }
-        if (mutated) explicitSelection = true;
+        if (mutated && selectionMode === "live") selectionMode = "relative";
         const flushed = flushPendingRetained(ctx);
         let desired: string[];
-        if (!explicitSelection) {
+        if (selectionMode === "live") {
           desired = pi.getActiveTools();
+        } else if (selectionMode === "replaced") {
+          desired = [...backing];
+          if (desired.length > 0) {
+            for (const name of flushed.arrivedCli) {
+              if (!handlerRemoved.has(name) && !desired.includes(name)) desired.push(name);
+            }
+          }
         } else {
           desired = backing.filter(name => !flushed.pruned.has(name) || handlerAdded.has(name));
-          for (const name of flushed.arrived) {
+          for (const name of [...flushed.arrivedRetained, ...flushed.arrivedCli]) {
             if (!handlerRemoved.has(name) && !desired.includes(name)) desired.push(name);
           }
         }
@@ -430,7 +441,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         set(next: string[]) {
           const liveSet = new Set(pi.getActiveTools());
           const nextSet = new Set(next);
-          explicitSelection = true;
+          selectionMode = "replaced";
           handlerAdded.clear();
           handlerRemoved.clear();
           for (const name of liveSet) {

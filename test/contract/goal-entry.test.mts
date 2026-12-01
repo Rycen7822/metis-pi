@@ -1549,8 +1549,10 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
   assert.equal(delayWin.latestTurn?.isOnlyFailedExec, true);
   assert.equal(delayWin.latestTurn?.hasRealProgress, false);
 
-  // Flood past 4,096 later short calls: slot #1 finishing LAST must still retain its failure marker and image digest.
+  // Flood past 4,096 later short calls (firing both tool_execution_start and tool_result):
+  // slot #1 finishing LAST must still retain its failure marker and image digest, and seqSum>256 skips blockedSubtrees.
   for (let i = 2; i <= 4200; i++) {
+    await h8.fire("tool_execution_start", { toolName: "exec_command", toolCallId: `cm-flood/${i}`, parentToolCallId: "cm-flood" }, h8.ctx);
     await h8.fire("tool_result", {
       toolName: "exec_command", toolCallId: `cm-flood/${i}`, isError: false,
       content: [{ type: "text", text: "Process exited with code 1\nOutput:\nfail" }],
