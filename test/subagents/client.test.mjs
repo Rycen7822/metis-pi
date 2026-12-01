@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import childProcess from 'node:child_process';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { syncBuiltinESMExports } from 'node:module';
 import { EventEmitter, once } from 'node:events';
 import { PassThrough } from 'node:stream';
@@ -117,4 +120,69 @@ test('the response byte limit includes LF and rejects an unfinished oversized fr
   await Promise.all(rejected);
   f.child.stdout.emit('data', large.subarray(-1));
   await assert.rejects(f.client.call('after-failure', {}), /frontend closed/);
+});
+
+test('linux x64 resolves METIS_SUBAGENT_BRIDGE_BIN, bundled bridge, and explicit Python fallback', async t => {
+  if (process.platform !== 'linux' || process.arch !== 'x64') return;
+  const dir = mkdtempSync(join(tmpdir(), 'metis-bridge-client-'));
+  const fakeBin = join(dir, 'metis_subagent_bridge');
+  writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n');
+  chmodSync(fakeBin, 0o755);
+  const previous = process.env.METIS_SUBAGENT_BRIDGE_BIN;
+  t.after(() => {
+    if (previous === undefined) delete process.env.METIS_SUBAGENT_BRIDGE_BIN;
+    else process.env.METIS_SUBAGENT_BRIDGE_BIN = previous;
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  const calls = [];
+  const makeChild = () => {
+    const child = new EventEmitter();
+    child.exitCode = child.signalCode = null;
+    for (const pipe of ['stdin', 'stdout', 'stderr']) child[pipe] = new PassThrough();
+    const exit = () => { if (child.exitCode === null) { child.exitCode = 0; child.emit('exit', 0, null); } };
+    child.stdin.on('data', chunk => {
+      const request = JSON.parse(chunk.toString('utf8'));
+      const res = request.operation === 'initialize' ? { scope: 'offline-scope', boot_timeout: 1 } : { ok: true };
+      queueMicrotask(() => child.stdout.emit('data', frame(request, res)));
+    });
+    child.stdin.on('finish', exit).on('close', exit);
+    return child;
+  };
+  const spawn = t.mock.method(childProcess, 'spawn', (cmd, args) => {
+    calls.push({ cmd, args });
+    return makeChild();
+  });
+  syncBuiltinESMExports();
+  t.after(() => { spawn.mock.restore(); syncBuiltinESMExports(); });
+
+  const ctx = {
+    cwd: root, isProjectTrusted: () => false,
+    sessionManager: { getSessionId: () => 's1', getSessionFile: () => undefined },
+  };
+
+  process.env.METIS_SUBAGENT_BRIDGE_BIN = fakeBin;
+  const rustClient = new SubagentClient({ root, tools: [], scopeEnvKeys: [], maxFrame: 1024 }, ctx, root, undefined, () => {});
+  await rustClient.call('work', {});
+  await rustClient.close();
+  assert.equal(calls[0].cmd, fakeBin);
+  assert.deepEqual(calls[0].args, [
+    '--home', join(root, 'metis', 'subagent'),
+    '--python', 'python3',
+    '--backend-main', join(root, 'main.py'),
+    'pi-host',
+  ]);
+
+  delete process.env.METIS_SUBAGENT_BRIDGE_BIN;
+  const bundledClient = new SubagentClient({ root, tools: [], scopeEnvKeys: [], maxFrame: 1024 }, ctx, root, undefined, () => {});
+  await bundledClient.call('work', {});
+  await bundledClient.close();
+  assert.ok(calls[1].cmd.endsWith('/assets/native-tools/subagent/linux-x64/metis_subagent_bridge'));
+
+  process.env.METIS_SUBAGENT_BRIDGE_BIN = '';
+  const pyClient = new SubagentClient({ root, tools: [], scopeEnvKeys: [], maxFrame: 1024 }, ctx, root, undefined, () => {});
+  await pyClient.call('work', {});
+  await pyClient.close();
+  assert.equal(calls[2].cmd, 'python3');
+  assert.deepEqual(calls[2].args, [join(root, 'main.py'), '--home', join(root, 'metis', 'subagent'), 'pi-host']);
 });
