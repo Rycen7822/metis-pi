@@ -45,8 +45,11 @@ export interface EvidenceWindow {
 const MAX_EXCERPT_CHARS = 1_000;
 const MAX_PACKET_CHARS = 12_000;
 const MAX_RECENT_TURNS = 8;
+const MAX_RESULT_DIGEST_CACHE = 512;
 /** Matches Pi SDK's NESTED_CALL_LIMITS.maxCalls so nested metadata never silently drops recorded calls. */
 export const MAX_NESTED_CALL_METADATA = 256;
+
+const contentMediaDigestCache = new WeakMap<object, string>();
 
 const GOAL_RUNTIME_CUSTOM_TYPES = new Set([
   "goal-continuation",
@@ -191,8 +194,18 @@ export function normalizeToolResultSignature(
   return `${isError ? "1" : "0"}|${state}|${interrupted}|${stableText.slice(0, 4096)}`;
 }
 
+export function hasNonTextContent(content: unknown): boolean {
+  if (!Array.isArray(content)) return false;
+  for (const part of content) {
+    if (part && typeof part === "object" && (part as { type?: unknown }).type !== "text") return true;
+  }
+  return false;
+}
+
 function hashNonTextContent(content: unknown): string {
   if (!Array.isArray(content)) return "";
+  const cached = contentMediaDigestCache.get(content);
+  if (cached !== undefined) return cached;
   let hash: ReturnType<typeof createHash> | undefined;
   for (const part of content) {
     if (!part || typeof part !== "object") continue;
@@ -203,14 +216,17 @@ function hashNonTextContent(content: unknown): string {
     hash.update("|");
     hash.update(String(rec["mimeType"] ?? rec["mediaType"] ?? ""));
     hash.update("|");
-    if (typeof rec["data"] === "string") {
-      hash.update(rec["data"]);
+    const data = rec["data"];
+    if (typeof data === "string") {
+      hash.update(data);
     } else {
       hash.update(stableNormalizeArgs(rec));
     }
     hash.update("\n");
   }
-  return hash ? hash.digest("hex").slice(0, 16) : "";
+  const digest = hash ? hash.digest("hex").slice(0, 16) : "";
+  contentMediaDigestCache.set(content, digest);
+  return digest;
 }
 
 export function toolResultDigest(
@@ -247,6 +263,7 @@ export function isToolResultFailed(toolName: string, isError: boolean, details: 
 export function extractEvidenceWindow(
   entries: readonly SessionEntry[],
   evidenceCursor?: string,
+  digestCache?: Map<string, string>,
 ): EvidenceWindow {
   let startIndex = 0;
   let cursorFound = !evidenceCursor;
@@ -363,14 +380,28 @@ export function extractEvidenceWindow(
       const toolName = message.toolName || "tool";
       const details = (message as { details?: unknown }).details;
       const isError = isToolResultFailed(toolName, message.isError === true, details, rawText);
-      const resultDigest = toolResultDigest(toolName, isError, rawText, details, message.content);
+      const detailRec = asRecord(details);
+      let resultDigest: string;
+      if (typeof detailRec["goalResultDigest"] === "string") {
+        resultDigest = detailRec["goalResultDigest"];
+      } else if (digestCache?.has(entry.id)) {
+        resultDigest = digestCache.get(entry.id)!;
+      } else {
+        resultDigest = toolResultDigest(toolName, isError, rawText, details, message.content);
+        if (digestCache) {
+          if (digestCache.size >= MAX_RESULT_DIGEST_CACHE) {
+            const oldest = digestCache.keys().next().value;
+            if (oldest !== undefined) digestCache.delete(oldest);
+          }
+          digestCache.set(entry.id, resultDigest);
+        }
+      }
       const callId = typeof message.toolCallId === "string" ? message.toolCallId : undefined;
       const idx = callId ? toolIndexById.get(callId) : undefined;
       if (idx !== undefined && currentTools[idx]) {
         const existing = currentTools[idx]!;
         currentTools[idx] = { ...existing, call: { ...existing.call, isError, resultDigest } };
       }
-      const detailRec = asRecord(details);
       const failedNestedIds = new Set(
         Array.isArray(detailRec["goalFailedNestedIds"])
           ? (detailRec["goalFailedNestedIds"] as unknown[]).filter((v): v is string => typeof v === "string")
@@ -402,7 +433,7 @@ export function extractEvidenceWindow(
             const nestedFailed = (nestedId !== "" && failedNestedIds.has(nestedId))
               || isToolResultFailed(
                 name,
-                call.status === "error" || Boolean(call.error),
+                call.status === "error" || call.status === "unfinished" || Boolean(call.error),
                 nestedDetails,
                 nestedResultText,
               );

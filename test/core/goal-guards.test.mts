@@ -267,4 +267,52 @@ test("evaluateCrossTurnGuards distinguishes progressing write_stdin polls from s
     recentTurns: sameImgs.recentTurns, recentJudgeContinueReasons: [],
   });
   assert.equal(decImgSame.disposition, "breakout", "identical image bytes across turns still trigger identical_activity_digest");
+
+  // Re-running evidence extraction must NOT revisit historical image payloads (WeakMap, session digestCache, and goalResultDigest).
+  let dataReads = 0;
+  const makeInstrumentedEntries = (id: string, persistedDigest?: string): SessionEntry[] => {
+    const imgBlock: Record<string, unknown> = { type: "image", mimeType: "image/png" };
+    Object.defineProperty(imgBlock, "data", {
+      enumerable: true,
+      get() { dataReads += 1; return "LARGE_BASE64_PAYLOAD"; },
+    });
+    return [
+      {
+        type: "message", id: `a-${id}`, parentId: null, timestamp: new Date(1000).toISOString(),
+        message: {
+          role: "assistant", api: "openai-responses", provider: "openai", model: "gpt-test",
+          stopReason: "toolUse", usage, timestamp: 1000,
+          content: [{ type: "toolCall", id: `tc-${id}`, name: "read", arguments: { path: "shot.png" } }],
+        },
+      },
+      {
+        type: "message", id: `r-${id}`, parentId: `a-${id}`, timestamp: new Date(1050).toISOString(),
+        message: {
+          role: "toolResult", toolCallId: `tc-${id}`, toolName: "read", isError: false,
+          content: [{ type: "text", text: "Read image file [image/png]" }, imgBlock],
+          ...(persistedDigest ? { details: { goalResultDigest: persistedDigest } } : {}),
+          timestamp: 1050,
+        },
+      },
+    ] as unknown as SessionEntry[];
+  };
+
+  const cachedEntries = makeInstrumentedEntries("w1");
+  const digestCache = new Map<string, string>();
+  const firstPass = extractEvidenceWindow(cachedEntries, undefined, digestCache);
+  assert.equal(dataReads, 1, "first extraction hashes image payload once");
+  const secondPass = extractEvidenceWindow(cachedEntries);
+  assert.equal(dataReads, 1, "repeated extraction on same entries reuses WeakMap digest without reading image data");
+  assert.equal(secondPass.latestTurn?.tools[0]?.resultDigest, firstPass.latestTurn?.tools[0]?.resultDigest);
+
+  // Freshly deserialized objects for the same entry ID reuse the bounded session digestCache.
+  const freshEntries = makeInstrumentedEntries("w1");
+  extractEvidenceWindow(freshEntries, undefined, digestCache);
+  assert.equal(dataReads, 1, "fresh entry objects with cached entry.id reuse session digestCache without reading image data");
+
+  // Entries carrying persisted goalResultDigest never touch image payloads at all.
+  const persistedEntries = makeInstrumentedEntries("p1", "abcd1234abcd1234");
+  const persistedWin = extractEvidenceWindow(persistedEntries);
+  assert.equal(dataReads, 1, "persisted goalResultDigest skips reading image payload completely");
+  assert.equal(persistedWin.latestTurn?.tools[0]?.resultDigest, "abcd1234abcd1234");
 });

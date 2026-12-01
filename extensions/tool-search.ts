@@ -236,8 +236,12 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         for (const name of found.record.prunedDeferred) {
           if (allByName.has(name)) continue;
           const explicitlyAllowed = Boolean(cli.matchesAllowlist?.(name)) || adds.has(name);
-          if (explicitlyAllowed) pendingKeepAllowed.add(name);
-          else pendingPruned.add(name);
+          if (explicitlyAllowed) {
+            if (adds.has(name) || recorded?.has(name)) pendingRetained.add(name);
+            pendingKeepAllowed.add(name);
+          } else {
+            pendingPruned.add(name);
+          }
         }
         for (const name of found.record.retainedDeferred) {
           if (isExcluded(name) || !isAllowedByAllowlist(name)) continue;

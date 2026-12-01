@@ -661,6 +661,84 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   }, hLateKeep.ctx);
   assert.deepEqual(wireLateKeep.messages[0].toolsAdded.map((t: any) => t.name), ["read", "tool_search", "mcp__old"]);
 
+  // 9. Staggered MCP registration with SDK pending-clearing setter: pruning X must not lose explicit +Y
+  const sdkPending = new Set(["mcp__X", "mcp__Y"]);
+  let staggeredActive = ["read", "tool_search"];
+  const staggeredTools: Array<{ name: string; exposure: string; sourceInfo: { path: string }; parameters: Record<string, unknown> }> = [
+    { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+    { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+  ];
+  const staggeredHandlers = new Map<string, (...args: any[]) => any>();
+  const staggeredEntries: any[] = [
+    {
+      id: "sys1", type: "message", parentId: null, timestamp: "2026-01-01T00:00:00Z",
+      message: {
+        role: "system", content: "base", timestamp: 1,
+        toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("mcp__X"), mkTool("mcp__Y")],
+      },
+    },
+    { id: "c1", type: "compaction", parentId: "sys1", timestamp: "2026-01-01T00:00:01Z" },
+    {
+      id: "r1", type: "custom", customType: TOOL_RETENTION_ENTRY, parentId: "c1", timestamp: "2026-01-01T00:00:02Z",
+      data: {
+        compactionId: "c1",
+        retainedDeferred: [],
+        prunedDeferred: ["mcp__X", "mcp__Y"],
+        notice: "[active deferred tools] Active now (call directly, no tool_search needed): none. "
+          + "Pruned 2 idle deferred tool(s); use tool_search if needed.",
+      },
+    },
+  ];
+  const staggeredExt = createToolSearchExtension({ getArgv: () => ["--tools", "+mcp__Y"] });
+  staggeredExt({
+    on: (name: string, fn: any) => staggeredHandlers.set(name, fn),
+    registerTool() {},
+    appendEntry: (customType: string, data: unknown) => {
+      staggeredEntries.push({
+        id: `r-${staggeredEntries.length}`, type: "custom", customType,
+        parentId: staggeredEntries.at(-1)?.id ?? null, timestamp: "2026-01-01T00:00:03Z", data,
+      });
+    },
+    getAllTools: () => [...staggeredTools],
+    getActiveTools: () => [...staggeredActive],
+    // Mirrors Pi 1.7.0 AgentSession._setActiveTools clearing _pendingToolNames on any explicit setActiveTools call.
+    setActiveTools: (next: string[]) => { sdkPending.clear(); staggeredActive = [...next]; },
+  } as any);
+  const staggeredCtx = {
+    ui: { notify() {} },
+    sessionManager: {
+      getSessionId: () => "sess-staggered",
+      getBranchMetadata: () => staggeredEntries.map(e => ({
+        id: e.id, type: e.type, customType: e.customType,
+        ...(e.message ? { message: { role: e.message.role } } : {}),
+      })),
+      getEntry: (id: string) => staggeredEntries.find(e => e.id === id),
+      getEntryForScan: (id: string) => staggeredEntries.find(e => e.id === id),
+    },
+  };
+  const registerSdkMcp = (name: string) => {
+    staggeredTools.push({ name, exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+    if (sdkPending.delete(name) && !staggeredActive.includes(name)) staggeredActive.push(name);
+  };
+  staggeredHandlers.get("session_start")!({}, staggeredCtx);
+  // X registers first -> SDK activates X, then our hook prunes X (which clears sdkPending, wiping Y!).
+  registerSdkMcp("mcp__X");
+  staggeredHandlers.get("before_agent_start")!({}, staggeredCtx);
+  assert.deepEqual(staggeredActive, ["read", "tool_search"]);
+  assert.equal(sdkPending.size, 0);
+  // Y registers second -> SDK does NOT activate Y, so Metis must explicitly activate Y!
+  registerSdkMcp("mcp__Y");
+  staggeredHandlers.get("before_agent_start")!({}, staggeredCtx);
+  assert.deepEqual(staggeredActive, ["read", "tool_search", "mcp__Y"],
+    "explicit +mcp__Y must still activate when pruning earlier-registering mcp__X cleared SDK pending tools");
+  const wireStaggered = staggeredHandlers.get("context_with_system")!({
+    messages: [
+      { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("mcp__X"), mkTool("mcp__Y")], timestamp: 1 },
+      { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+    ],
+  }, staggeredCtx);
+  assert.deepEqual(wireStaggered.messages[0].toolsAdded.map((t: any) => t.name), ["read", "tool_search", "mcp__Y"]);
+
   // Direct unit check on parseResumeToolFlags (replacement semantics for repeated --tools / --exclude-tools)
   const flags = parseResumeToolFlags([
     "--tools", "read,tool_search", "--tools=+a,-b", "--exclude-tools", "x,y", "--exclude-tools", "c,mcp__noisy__*",

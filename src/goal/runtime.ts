@@ -19,7 +19,9 @@ import { isOpenAICybersecurityRefusal, type OpenAISafetyMessage } from "../opena
 import { hasMetisHostSDK } from "../pi-sdk/host.ts";
 import { readHistoryEntries } from "../session-history.ts";
 import { readGoalConfig, type GoalConfig } from "./config.ts";
-import { MAX_NESTED_CALL_METADATA, extractEvidenceWindow, isToolResultFailed, toolResultDigest } from "./evidence.ts";
+import {
+  MAX_NESTED_CALL_METADATA, extractEvidenceWindow, hasNonTextContent, isToolResultFailed, toolResultDigest,
+} from "./evidence.ts";
 import { DEFAULT_GATE_MAX_RETRIES, formatGateFailureFeedback, runQualityGates, type QualityGatesRun } from "./gates.ts";
 import { ToolCallLoopGuard, evaluateCrossTurnGuards, normalizeReasonKey } from "./guards.ts";
 import {
@@ -73,6 +75,26 @@ const GoalParams = Type.Object({
   status: Type.Optional(StringEnum(["complete", "blocked"] as const, { description: "Required for action=update." })),
   reason: Type.Optional(Type.String({ description: "Optional factual reason for action=update or action=resume." })),
 });
+
+function parseNestedCallSequence(callId: string): number[] | undefined {
+  const slash = callId.indexOf("/");
+  if (slash < 0) return undefined;
+  const parts = callId.slice(slash + 1).split("/");
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^[1-9]\d*$/.test(part)) return undefined;
+    nums.push(Number(part));
+  }
+  return nums;
+}
+
+function compareNestedSequence(a: readonly number[], b: readonly number[]): number {
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    if (a[i]! !== b[i]!) return a[i]! - b[i]!;
+  }
+  return a.length - b.length;
+}
 
 function escapeXmlText(input: string): string {
   return input.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -300,12 +322,8 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     let judgeAbortReason: "escape" | "input" | undefined;
     let gateAbort: AbortController | undefined;
     let gateVersion = 0;
-    const pendingNestedMeta = new Map<string, {
-      recordedIds: Set<string>;
-      failedIds: Set<string>;
-      digests: Record<string, string>;
-      digestCount: number;
-    }>();
+    const pendingNestedMeta = new Map<string, Map<string, { failed: boolean; digest: string; seq?: number[] }>>();
+    const sessionResultDigests = new Map<string, string>();
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     let parkedSubagentCount = 0;
     let statusTimer: ReturnType<typeof setInterval> | undefined;
@@ -817,6 +835,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       completionReportGoalId = undefined;
       requestInvalidated = false;
       pendingNestedMeta.clear();
+      sessionResultDigests.clear();
       loopGuard.reset();
     }
 
@@ -907,22 +926,8 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       state.startTurn();
     });
 
-    const ensureNestedMeta = (rootId: string) => {
-      let meta = pendingNestedMeta.get(rootId);
-      if (!meta) {
-        meta = { recordedIds: new Set(), failedIds: new Set(), digests: {}, digestCount: 0 };
-        pendingNestedMeta.set(rootId, meta);
-      }
-      return meta;
-    };
-
     pi.on("tool_call", (event, ctx) => {
       if (!inAgentTurn || state.current?.status !== "active") return;
-      const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
-      if (callId.includes("/")) {
-        const meta = ensureNestedMeta(callId.slice(0, callId.indexOf("/")));
-        if (meta.recordedIds.size < MAX_NESTED_CALL_METADATA) meta.recordedIds.add(callId);
-      }
       const known = typeof pi.getAllTools === "function" ? new Set(pi.getAllTools().map(t => t.name)) : undefined;
       const decision = loopGuard.observe(event.toolName, event.input, known);
       if (decision.action === "steer") {
@@ -954,35 +959,54 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       loopGuard.observeResult(event.toolName, event.isError === true, text, event.details, event.content);
       const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
       if (callId.includes("/")) {
-        const meta = ensureNestedMeta(callId.slice(0, callId.indexOf("/")));
-        const trackCall = meta.recordedIds.size > 0
-          ? meta.recordedIds.has(callId)
-          : meta.digestCount < MAX_NESTED_CALL_METADATA;
-        if (!trackCall) return;
-        const failed = isToolResultFailed(event.toolName, event.isError === true, event.details, text);
-        if (failed) meta.failedIds.add(callId);
-        if (!(callId in meta.digests)) {
-          meta.digests[callId] = toolResultDigest(event.toolName, failed, text, event.details, event.content);
-          meta.digestCount += 1;
+        const seq = parseNestedCallSequence(callId);
+        // Pi's NestedCallRecorder reserves sequential 1-based IDs up to 256 before async hooks run.
+        if (seq && seq.reduce((sum, n) => sum + n, 0) > MAX_NESTED_CALL_METADATA) return;
+        const rootId = callId.slice(0, callId.indexOf("/"));
+        let entries = pendingNestedMeta.get(rootId);
+        if (!entries) { entries = new Map(); pendingNestedMeta.set(rootId, entries); }
+        if (!entries.has(callId) && entries.size >= MAX_NESTED_CALL_METADATA) {
+          if (!seq) return;
+          let worstKey: string | undefined;
+          let worstSeq: number[] | undefined;
+          for (const [key, item] of entries) {
+            if (!item.seq) { worstKey = key; worstSeq = undefined; break; }
+            if (!worstSeq || compareNestedSequence(item.seq, worstSeq) > 0) {
+              worstKey = key;
+              worstSeq = item.seq;
+            }
+          }
+          if (!worstKey || (worstSeq && compareNestedSequence(seq, worstSeq) >= 0)) return;
+          entries.delete(worstKey);
         }
+        const failed = isToolResultFailed(event.toolName, event.isError === true, event.details, text);
+        const digest = toolResultDigest(event.toolName, failed, text, event.details, event.content);
+        entries.set(callId, { failed, digest, ...(seq ? { seq } : {}) });
         return;
       }
-      if (event.toolName === "codemode" && callId) {
-        const meta = pendingNestedMeta.get(callId);
-        if (meta && (meta.failedIds.size > 0 || meta.digestCount > 0)) {
-          pendingNestedMeta.delete(callId);
-          const base = event.details && typeof event.details === "object" && !Array.isArray(event.details)
-            ? event.details as Record<string, unknown>
-            : {};
-          return {
-            details: {
-              ...base,
-              ...(meta.failedIds.size > 0 ? { goalFailedNestedIds: [...meta.failedIds] } : {}),
-              ...(meta.digestCount > 0 ? { goalNestedResultDigests: meta.digests } : {}),
-            },
-          };
+      const hasMedia = hasNonTextContent(event.content);
+      const nestedEntries = event.toolName === "codemode" && callId ? pendingNestedMeta.get(callId) : undefined;
+      if (!nestedEntries?.size && !hasMedia) return;
+      const base = event.details && typeof event.details === "object" && !Array.isArray(event.details)
+        ? event.details as Record<string, unknown>
+        : {};
+      const nextDetails: Record<string, unknown> = { ...base };
+      if (nestedEntries?.size) {
+        pendingNestedMeta.delete(callId);
+        const failedIds: string[] = [];
+        const digests: Record<string, string> = {};
+        for (const [nestedId, item] of nestedEntries) {
+          if (item.failed) failedIds.push(nestedId);
+          digests[nestedId] = item.digest;
         }
+        if (failedIds.length > 0) nextDetails["goalFailedNestedIds"] = failedIds;
+        nextDetails["goalNestedResultDigests"] = digests;
       }
+      if (hasMedia) {
+        const failed = isToolResultFailed(event.toolName, event.isError === true, event.details, text);
+        nextDetails["goalResultDigest"] = toolResultDigest(event.toolName, failed, text, event.details, event.content);
+      }
+      return { details: nextDetails };
     });
 
     async function runGateModeOnce(
@@ -1194,7 +1218,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
 
       // 3. Extract post-evidenceCursor provenance window & evaluate cross-turn anti-loop guards.
       const postCursorEntries = readPostCursorBranchEntries(ctx, goal.evidenceCursor);
-      const evidence = extractEvidenceWindow(postCursorEntries);
+      const evidence = extractEvidenceWindow(postCursorEntries, undefined, sessionResultDigests);
       const recentContinueReasons: string[] = [];
       for (let i = judgeStream.turns.length - 1; i >= 0; i--) {
         const turn = judgeStream.turns[i]!;

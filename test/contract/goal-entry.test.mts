@@ -1502,7 +1502,60 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
   assert.equal(raceWin.latestTurn?.isOnlyFailedExec, false, "slow succeeding first call prevents false isOnlyFailedExec");
   assert.equal(raceWin.latestTurn?.hasRealProgress, true);
 
-  // Nested image reads at same path produce distinct digests without journaling raw image data.
+  // Async hook delay: requests 2..258 arrive and fail BEFORE request 1 arrives and fails -> recorder slot 1 is still captured.
+  for (let i = 2; i <= 258; i++) {
+    await h8.fire("tool_result", {
+      toolName: "exec_command", toolCallId: `cm-delay/${i}`, isError: false,
+      content: [{ type: "text", text: "Process exited with code 1\nOutput:\nfail" }],
+      details: { exit_code: 1, output: "fail" },
+    }, h8.ctx);
+  }
+  await h8.fire("tool_result", {
+    toolName: "exec_command", toolCallId: "cm-delay/1", isError: false,
+    content: [{ type: "text", text: "Process exited with code 1\nOutput:\nfail 1" }],
+    details: { exit_code: 1, output: "fail 1" },
+  }, h8.ctx);
+  const delayRes = await h8.fire("tool_result", {
+    toolName: "codemode", toolCallId: "cm-delay", isError: false,
+    content: [{ type: "text", text: "ok" }], details: {},
+  }, h8.ctx);
+  assert.equal(delayRes?.details?.goalFailedNestedIds?.length, 256);
+  assert.ok(delayRes?.details?.goalFailedNestedIds?.includes("cm-delay/1"),
+    "delayed recorder slot #1 must still be captured even after 2..258 arrive first");
+  const delayWin = extractEvidenceWindow([
+    {
+      type: "message", id: "da1", parentId: null, timestamp: new Date(2000).toISOString(),
+      message: {
+        role: "assistant", api: "openai-responses", provider: "openai", model: "gpt-test",
+        stopReason: "toolUse", usage, timestamp: 2000,
+        content: [{ type: "toolCall", id: "cm-delay", name: "codemode", arguments: { code: "run()" } }],
+      },
+    },
+    {
+      type: "message", id: "dr1", parentId: "da1", timestamp: new Date(2050).toISOString(),
+      message: {
+        role: "toolResult", toolCallId: "cm-delay", toolName: "codemode", isError: false,
+        content: [{ type: "text", text: "ok" }], details: delayRes?.details, timestamp: 2050,
+        nestedCalls: {
+          calls: Array.from({ length: 256 }, (_, k) => ({
+            id: `cm-delay/${k + 1}`, name: "exec_command", arguments: { cmd: `c${k + 1}` }, status: "ok",
+          })),
+        },
+      },
+    },
+  ] as any);
+  assert.equal(delayWin.latestTurn?.isOnlyFailedExec, true);
+  assert.equal(delayWin.latestTurn?.hasRealProgress, false);
+
+  // Direct and nested image reads persist bounded digests without journaling raw image data.
+  const directImgRes = await h8.fire("tool_result", {
+    toolName: "read", toolCallId: "direct-img-1", isError: false,
+    content: [{ type: "text", text: "Read image file [image/png]" }, { type: "image", mimeType: "image/png", data: "DIRECT_PNG_B64" }],
+    details: {},
+  }, h8.ctx);
+  assert.ok(typeof directImgRes?.details?.goalResultDigest === "string");
+  assert.ok(!JSON.stringify(directImgRes?.details).includes("DIRECT_PNG_B64"));
+
   const imgDigests: string[] = [];
   for (const [idx, b64] of ["IMG_BYTES_ONE", "IMG_BYTES_TWO"].entries()) {
     const root = `cm-img-${idx}`;
