@@ -5,7 +5,7 @@ import { OWNED_TOOL_SEARCH_ENTRY } from "../src/presentation/tool-source.mjs";
 import { catalogNotice, snapshot, type CatalogSnapshot } from "../src/tool-discovery/context.ts";
 import { createToolSearchDefinition } from "../src/tool-discovery/definition.ts";
 import {
-  TOOL_RETENTION_ENTRY, buildPostCompactionNotice, collectWindowToolStats, isToolRetentionRecord,
+  TOOL_RETENTION_ENTRY, buildPostCompactionNotice, collectWindowToolStats, isMcpToolName, isToolRetentionRecord,
   parseResumeToolFlags, projectPostCompactionMessages, readToolRetentionConfig, sameRetentionRecord,
   selectRetainedTools, syncRetentionNotice, type ToolRetentionRecord,
 } from "../src/tool-discovery/retention.ts";
@@ -86,6 +86,31 @@ function recordedTranscriptTools(manager: ExtensionContext["sessionManager"]): S
     : undefined;
 }
 
+function postCompactionAcknowledgedTools(
+  manager: ExtensionContext["sessionManager"],
+  compactIdx: number,
+): Set<string> {
+  const ack = new Set<string>();
+  const branch = manager.getBranchMetadata();
+  let sawAssistant = false;
+  for (let i = compactIdx + 1; i < branch.length; i++) {
+    const ref = branch[i]!;
+    if (ref.type !== "message") continue;
+    const role = (ref as { message?: { role?: string } }).message?.role;
+    if (role === "assistant") { sawAssistant = true; continue; }
+    if (role !== undefined && role !== "system") continue;
+    const entry = manager.getEntry(ref.id);
+    if (entry?.type !== "message") continue;
+    if (entry.message.role === "assistant") { sawAssistant = true; continue; }
+    if (entry.message.role !== "system") continue;
+    for (const tool of entry.message.toolsAdded ?? []) ack.add(tool.name);
+    if (sawAssistant) {
+      for (const tool of entry.message.toolsRemoved ?? []) ack.add(tool.name);
+    }
+  }
+  return ack;
+}
+
 function deferredToolNames(tools: readonly ToolInfo[]): Set<string> {
   return new Set(tools.filter(tool => tool.exposure === "deferred").map(tool => tool.name));
 }
@@ -152,15 +177,18 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       const currentSet = new Set(current);
       const cli = parseResumeToolFlags(getArgv());
       const isCliExcluded = (name: string) => cli.removes.has(name) || Boolean(cli.matchesExclude?.(name));
+      const isAllowedByAllowlist = (name: string) =>
+        !cli.matchesAllowlist
+        || cli.matchesAllowlist(name)
+        || (!cli.allowlistFiltersMcp && isMcpToolName(name));
       const hasLaterMessage = branch.slice(compactIdx + 1).some(entry => entry.type === "message");
 
       if (hasLaterMessage) {
-        let activeRecord = found.record;
         if (found.record.pendingRetained?.length && !cli.noTools) {
+          const ack = postCompactionAcknowledgedTools(ctx.sessionManager, compactIdx);
           const ready: string[] = [];
           for (const name of found.record.pendingRetained) {
-            if (isCliExcluded(name)) continue;
-            if (cli.matchesAllowlist && !cli.matchesAllowlist(name)) continue;
+            if (ack.has(name) || isCliExcluded(name) || !isAllowedByAllowlist(name)) continue;
             if (currentSet.has(name)) continue;
             if (!allByName.has(name)) {
               pendingRetained.add(name);
@@ -168,20 +196,9 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
             }
             if (deferredByName.has(name)) ready.push(name);
           }
-          if (ready.length > 0) {
-            pi.setActiveTools([...current, ...ready]);
-            activeRecord = persistRetentionUpdate(
-              found.record,
-              buildRetentionRecord(
-                found.record,
-                found.record.keepLeadingTools ?? [],
-                [...pendingRetained],
-                found.record.notice,
-              ),
-            );
-          }
+          if (ready.length > 0) pi.setActiveTools([...current, ...ready]);
         }
-        cachedRetention = { sessionId, compactionId, record: activeRecord, baseNotice: found.baseNotice };
+        cachedRetention = { sessionId, compactionId, record: found.record, baseNotice: found.baseNotice };
         return;
       }
 
@@ -202,16 +219,15 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       const seen = new Set<string>();
       for (const name of current) {
         if (seen.has(name)) continue;
-        const shouldPrune = !cli.noTools && !cli.matchesAllowlist && prunedSet.has(name)
-          && deferredByName.has(name) && !adds.has(name);
+        const shouldPrune = !cli.noTools && (!cli.matchesAllowlist || !cli.matchesAllowlist(name))
+          && prunedSet.has(name) && deferredByName.has(name) && !adds.has(name);
         if (shouldPrune) continue;
         seen.add(name);
         next.push(name);
       }
       if (!cli.noTools) {
         for (const name of found.record.retainedDeferred) {
-          if (isExcluded(name)) continue;
-          if (cli.matchesAllowlist && !cli.matchesAllowlist(name)) continue;
+          if (isExcluded(name) || !isAllowedByAllowlist(name)) continue;
           if (!allByName.has(name)) {
             pendingRetained.add(name);
             continue;
@@ -224,8 +240,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       if (next.length !== current.length || next.some((name, idx) => name !== current[idx])) {
         if (recorded && !cli.noTools) {
           for (const name of recorded) {
-            if (!allByName.has(name) && !prunedSet.has(name) && !isExcluded(name)
-              && (!cli.matchesAllowlist || cli.matchesAllowlist(name))) {
+            if (!allByName.has(name) && !prunedSet.has(name) && !isExcluded(name) && isAllowedByAllowlist(name)) {
               pendingRetained.add(name);
             }
           }
@@ -267,22 +282,22 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         const branch = ctx.sessionManager.getBranchMetadata();
         const compactIdx = branch.findLastIndex(entry => entry.id === cachedRetention!.compactionId);
         const hasLaterMessage = compactIdx >= 0 && branch.slice(compactIdx + 1).some(entry => entry.type === "message");
-        const prevRecord = cachedRetention.record;
-        const notice = hasLaterMessage
-          ? prevRecord.notice
-          : syncRetentionNotice(
-              {
-                retainedDeferred: prevRecord.retainedDeferred,
-                prunedDeferred: prevRecord.prunedDeferred,
-                notice: cachedRetention.baseNotice ?? prevRecord.notice,
-              },
-              new Set(pi.getActiveTools()),
-              deferredToolNames(tools),
-            );
-        cachedRetention.record = persistRetentionUpdate(
-          prevRecord,
-          buildRetentionRecord(prevRecord, prevRecord.keepLeadingTools ?? [], [...pendingRetained], notice),
-        );
+        if (!hasLaterMessage) {
+          const prevRecord = cachedRetention.record;
+          const notice = syncRetentionNotice(
+            {
+              retainedDeferred: prevRecord.retainedDeferred,
+              prunedDeferred: prevRecord.prunedDeferred,
+              notice: cachedRetention.baseNotice ?? prevRecord.notice,
+            },
+            new Set(pi.getActiveTools()),
+            deferredToolNames(tools),
+          );
+          cachedRetention.record = persistRetentionUpdate(
+            prevRecord,
+            buildRetentionRecord(prevRecord, prevRecord.keepLeadingTools ?? [], prevRecord.pendingRetained ?? [], notice),
+          );
+        }
       }
     };
 

@@ -45,6 +45,8 @@ export interface EvidenceWindow {
 const MAX_EXCERPT_CHARS = 1_000;
 const MAX_PACKET_CHARS = 12_000;
 const MAX_RECENT_TURNS = 8;
+/** Matches Pi SDK's NESTED_CALL_LIMITS.maxCalls so nested metadata never silently drops recorded calls. */
+export const MAX_NESTED_CALL_METADATA = 256;
 
 const GOAL_RUNTIME_CUSTOM_TYPES = new Set([
   "goal-continuation",
@@ -342,11 +344,14 @@ export function extractEvidenceWindow(
         const existing = currentTools[idx]!;
         currentTools[idx] = { ...existing, call: { ...existing.call, isError, resultDigest } };
       }
+      const detailRec = asRecord(details);
       const failedNestedIds = new Set(
-        Array.isArray(asRecord(details)["goalFailedNestedIds"])
-          ? (asRecord(details)["goalFailedNestedIds"] as unknown[]).filter((v): v is string => typeof v === "string")
+        Array.isArray(detailRec["goalFailedNestedIds"])
+          ? (detailRec["goalFailedNestedIds"] as unknown[]).filter((v): v is string => typeof v === "string")
           : [],
       );
+      const failedNestedOverflow = detailRec["goalFailedNestedOverflow"] === true;
+      const nestedDigests = asRecord(detailRec["goalNestedResultDigests"]);
       const nested = (message as {
         nestedCalls?: {
           calls?: Array<{
@@ -366,23 +371,30 @@ export function extractEvidenceWindow(
             const nestedId = typeof call.id === "string" ? call.id : "";
             const nestedResultText = typeof call.result === "string" ? call.result : "";
             const nestedDetails = call.details ?? call.result;
+            const recordedDigest = nestedId && typeof nestedDigests[nestedId] === "string"
+              ? nestedDigests[nestedId] as string
+              : undefined;
             const nestedFailed = (nestedId !== "" && failedNestedIds.has(nestedId))
+              || (failedNestedOverflow && EXEC_TOOLS.has(name) && recordedDigest === undefined)
               || isToolResultFailed(
                 name,
                 call.status === "error" || Boolean(call.error),
                 nestedDetails,
                 nestedResultText,
               );
-            const nestedDigest = (nestedResultText || call.details !== undefined || call.result !== undefined)
-              ? toolResultDigest(name, nestedFailed, nestedResultText, nestedDetails)
-              : resultDigest;
+            // Never fall back to the parent codemode wrapper digest (which includes volatile Wall time).
+            const nestedDigest = recordedDigest ?? (
+              (nestedResultText || call.details !== undefined || call.result !== undefined)
+                ? toolResultDigest(name, nestedFailed, nestedResultText, nestedDetails)
+                : undefined
+            );
             return {
               name,
               argsPreview: summarizeArgs(args),
               normalizedKey: `${name}:${stableNormalizeArgs(args)}`,
               proofKind: classifyToolProofKind(name, args),
               isError: nestedFailed,
-              resultDigest: nestedDigest,
+              ...(nestedDigest !== undefined ? { resultDigest: nestedDigest } : {}),
             };
           });
         if (nestedParsed.length > 0) nestedByToolCallId.set(callId, nestedParsed);

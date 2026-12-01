@@ -19,7 +19,7 @@ import { isOpenAICybersecurityRefusal, type OpenAISafetyMessage } from "../opena
 import { hasMetisHostSDK } from "../pi-sdk/host.ts";
 import { readHistoryEntries } from "../session-history.ts";
 import { readGoalConfig, type GoalConfig } from "./config.ts";
-import { extractEvidenceWindow, isToolResultFailed } from "./evidence.ts";
+import { MAX_NESTED_CALL_METADATA, extractEvidenceWindow, isToolResultFailed, toolResultDigest } from "./evidence.ts";
 import { DEFAULT_GATE_MAX_RETRIES, formatGateFailureFeedback, runQualityGates, type QualityGatesRun } from "./gates.ts";
 import { ToolCallLoopGuard, evaluateCrossTurnGuards, normalizeReasonKey } from "./guards.ts";
 import {
@@ -300,7 +300,12 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     let judgeAbortReason: "escape" | "input" | undefined;
     let gateAbort: AbortController | undefined;
     let gateVersion = 0;
-    const pendingNestedFailures = new Map<string, Set<string>>();
+    const pendingNestedMeta = new Map<string, {
+      failedIds: Set<string>;
+      failedOverflow: boolean;
+      digests: Record<string, string>;
+      digestCount: number;
+    }>();
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     let parkedSubagentCount = 0;
     let statusTimer: ReturnType<typeof setInterval> | undefined;
@@ -811,7 +816,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       inAgentTurn = false;
       completionReportGoalId = undefined;
       requestInvalidated = false;
-      pendingNestedFailures.clear();
+      pendingNestedMeta.clear();
       loopGuard.reset();
     }
 
@@ -889,7 +894,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       inAgentTurn = true;
       requestInvalidated = false;
       parkedSubagentCount = 0;
-      pendingNestedFailures.clear();
+      pendingNestedMeta.clear();
       loopGuard.reset();
       let persistAccount = state.advanceOpenAISafetyRecoveryRequest(OPENAI_SAFETY_REQUEST_WINDOW);
       clearDeferredContinuation();
@@ -935,22 +940,38 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       loopGuard.observeResult(event.toolName, event.isError === true, text, event.details);
       const callId = typeof event.toolCallId === "string" ? event.toolCallId : "";
       if (callId.includes("/")) {
-        if (isToolResultFailed(event.toolName, event.isError === true, event.details, text)) {
-          const rootId = callId.slice(0, callId.indexOf("/"));
-          let set = pendingNestedFailures.get(rootId);
-          if (!set) { set = new Set(); pendingNestedFailures.set(rootId, set); }
-          if (set.size < 64) set.add(callId);
+        const rootId = callId.slice(0, callId.indexOf("/"));
+        let meta = pendingNestedMeta.get(rootId);
+        if (!meta) {
+          meta = { failedIds: new Set(), failedOverflow: false, digests: {}, digestCount: 0 };
+          pendingNestedMeta.set(rootId, meta);
+        }
+        const failed = isToolResultFailed(event.toolName, event.isError === true, event.details, text);
+        if (failed) {
+          if (meta.failedIds.size < MAX_NESTED_CALL_METADATA) meta.failedIds.add(callId);
+          else meta.failedOverflow = true;
+        }
+        if (meta.digestCount < MAX_NESTED_CALL_METADATA && !(callId in meta.digests)) {
+          meta.digests[callId] = toolResultDigest(event.toolName, failed, text, event.details);
+          meta.digestCount += 1;
         }
         return;
       }
       if (event.toolName === "codemode" && callId) {
-        const failed = pendingNestedFailures.get(callId);
-        if (failed && failed.size > 0) {
-          pendingNestedFailures.delete(callId);
+        const meta = pendingNestedMeta.get(callId);
+        if (meta && (meta.failedIds.size > 0 || meta.failedOverflow || meta.digestCount > 0)) {
+          pendingNestedMeta.delete(callId);
           const base = event.details && typeof event.details === "object" && !Array.isArray(event.details)
             ? event.details as Record<string, unknown>
             : {};
-          return { details: { ...base, goalFailedNestedIds: [...failed] } };
+          return {
+            details: {
+              ...base,
+              ...(meta.failedIds.size > 0 ? { goalFailedNestedIds: [...meta.failedIds] } : {}),
+              ...(meta.failedOverflow ? { goalFailedNestedOverflow: true } : {}),
+              ...(meta.digestCount > 0 ? { goalNestedResultDigests: meta.digests } : {}),
+            },
+          };
         }
       }
     });

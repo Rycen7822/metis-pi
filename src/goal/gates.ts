@@ -61,12 +61,10 @@ function waitForProcessGroupExit(pid: number, deadlineMs: number): Promise<void>
       const left = deadlineMs - Date.now();
       if (left <= 0) {
         terminateProcess(pid, "SIGKILL");
-        const finalTimer = setTimeout(() => resolve(), 50);
-        finalTimer.unref?.();
+        setTimeout(() => resolve(), 50);
         return;
       }
-      const next = setTimeout(check, Math.min(25, left));
-      next.unref?.();
+      setTimeout(check, Math.min(25, left));
     };
     check();
   });
@@ -117,7 +115,6 @@ export async function runQualityGate(
         child.stderr?.destroy();
         if (!settled) finish(null);
       }, 500);
-      killEscalation.unref?.();
     };
 
     const timer = setTimeout(() => {

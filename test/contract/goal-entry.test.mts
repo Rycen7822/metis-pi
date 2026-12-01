@@ -1444,19 +1444,39 @@ test("Goal v2 follow-up: gate reconfigure invalidates in-flight check, supersede
   assert.equal((await h7.tool("get")).details.goal.status, "complete",
     "adding passing --every-turn prerequisite during slow on_done must restart from every_turn without consuming a false failure");
 
-  // 8. Nested exec_command failure inside codemode is persisted onto parent codemode tool_result details.goalFailedNestedIds
+  // 8. Nested exec_command failures (>64 up to 256 + overflow signal) persist onto parent codemode tool_result details
   const h8 = makeHost(t, { runtime: { configOverride: { judge: judgeOff } } });
   await h8.command("track nested exec failure");
   await h8.fire("agent_start", {}, h8.ctx);
-  await h8.fire("tool_result", {
-    toolName: "exec_command", toolCallId: "cm-9/1", isError: false,
-    content: [{ type: "text", text: "Process exited with code 127\nOutput:\nmissing" }],
-    details: { exit_code: 127, output: "missing" },
-  }, h8.ctx);
+  for (let i = 1; i <= 70; i++) {
+    await h8.fire("tool_result", {
+      toolName: "exec_command", toolCallId: `cm-9/${i}`, isError: false,
+      content: [{ type: "text", text: `Process exited with code 127\nOutput:\nmissing ${i}` }],
+      details: { exit_code: 127, output: `missing ${i}` },
+    }, h8.ctx);
+  }
   const cmRes = await h8.fire("tool_result", {
     toolName: "codemode", toolCallId: "cm-9", isError: false,
     content: [{ type: "text", text: "ok" }], details: { ok: true },
   }, h8.ctx);
-  assert.deepEqual(cmRes?.details?.goalFailedNestedIds, ["cm-9/1"],
-    "parent codemode tool_result must carry bounded goalFailedNestedIds for failed nested exec calls");
+  assert.equal(cmRes?.details?.goalFailedNestedIds?.length, 70,
+    "parent codemode tool_result must preserve all 70 failed nested IDs up to Pi's 256-call recorder limit");
+  assert.equal(Object.keys(cmRes?.details?.goalNestedResultDigests ?? {}).length, 70,
+    "parent codemode tool_result must carry bounded per-child normalized result digests");
+  assert.equal(cmRes?.details?.goalFailedNestedOverflow, undefined);
+
+  // Overflow past 256 records explicit goalFailedNestedOverflow so missing IDs are never treated as success.
+  for (let i = 1; i <= 260; i++) {
+    await h8.fire("tool_result", {
+      toolName: "exec_command", toolCallId: `cm-ov/${i}`, isError: false,
+      content: [{ type: "text", text: "Process exited with code 1\nOutput:\nfail" }],
+      details: { exit_code: 1, output: "fail" },
+    }, h8.ctx);
+  }
+  const ovRes = await h8.fire("tool_result", {
+    toolName: "codemode", toolCallId: "cm-ov", isError: false,
+    content: [{ type: "text", text: "ok" }], details: { ok: true },
+  }, h8.ctx);
+  assert.equal(ovRes?.details?.goalFailedNestedIds?.length, 256);
+  assert.equal(ovRes?.details?.goalFailedNestedOverflow, true);
 });

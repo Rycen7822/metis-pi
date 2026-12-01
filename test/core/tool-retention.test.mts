@@ -278,6 +278,7 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   const runHarness = (opts: {
     argv?: string[];
     initialActive: string[];
+    recordedTools?: string[];
     tools: Array<{ name: string; exposure: string; sourceInfo: { path: string }; parameters: Record<string, unknown> }>;
     retainedDeferred: string[];
     prunedDeferred: string[];
@@ -286,12 +287,13 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
     const handlers = new Map<string, (...args: any[]) => any>();
     let active = [...opts.initialActive];
     const tools = [...opts.tools];
+    const recordedNames = opts.recordedTools ?? ["read", "tool_search", "idle_a", "hot_b"];
     const entries: any[] = [
       {
         id: "sys1", type: "message", parentId: null, timestamp: "2026-01-01T00:00:00Z",
         message: {
           role: "system", content: "base", timestamp: 1,
-          toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("idle_a"), mkTool("hot_b")],
+          toolsAdded: recordedNames.map(mkTool),
         },
       },
       { id: "c1", type: "compaction", parentId: "sys1", timestamp: "2026-01-01T00:00:01Z" },
@@ -501,12 +503,31 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   }, h4.ctx).messages;
   assert.deepEqual(turn2Wire.slice(0, turn1Wire.length), turn1Wire,
     "second restart after a message must keep persisted keepLeadingTools and reconciled notice byte-identical");
-  // Slow MCP server registers only after Restart #2 -> must still activate!
+  // Slow MCP server registers only after Restart #2 -> activates in memory, and if process exits BEFORE any request,
+  // Restart #3 STILL restores mcp__late (not prematurely acknowledged before a durable transcript transition!).
   h4.tools.push({ name: "mcp__late", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
-  h4.handlers.get("before_agent_start")!({}, h4.ctx);
-  assert.ok(h4.getActive().includes("mcp__late"), "unresolved late MCP tool persisted across second restart must still activate");
+  h4.handlers.get("session_start")!({}, h4.ctx);
+  assert.ok(h4.getActive().includes("mcp__late"), "mcp__late activates on Restart #2 once registered");
+  // Simulate exiting before any request: Pi restores active tools from saved transcript (still without mcp__late).
+  h4.setActive(["read", "tool_search", "idle_a", "hot_b"]);
+  h4.handlers.get("session_start")!({}, h4.ctx);
+  assert.ok(h4.getActive().includes("mcp__late"), "exiting before a request must not lose pending mcp__late on Restart #3");
+  // Once Pi durably saves toolsAdded:[mcp__late] and user later removes it (toolsRemoved:[mcp__late]), replay stops!
+  h4.entries.push(
+    {
+      id: "sys-add", type: "message", parentId: h4.entries.at(-1)?.id ?? null, timestamp: "2026-01-01T00:02:00Z",
+      message: { role: "system", content: "", toolsAdded: [mkTool("mcp__late")], timestamp: 60 },
+    },
+    {
+      id: "sys-rem", type: "message", parentId: "sys-add", timestamp: "2026-01-01T00:03:00Z",
+      message: { role: "system", content: "", toolsRemoved: [{ name: "mcp__late" }], timestamp: 70 },
+    },
+  );
+  h4.setActive(["read", "tool_search", "idle_a", "hot_b"]);
+  h4.handlers.get("session_start")!({}, h4.ctx);
+  assert.ok(!h4.getActive().includes("mcp__late"), "durable post-compaction add+remove must retire pending replay");
 
-  // 5. Wildcard allowlist (--tools read,tool_search,mcp__acme__*) preserves matching retained MCP tools on resume
+  // 5. Wildcard allowlist AND non-MCP allowlist (--tools read,tool_search) honor Pi's deferred-MCP admission & excludes
   const h5 = runHarness({
     argv: ["--tools", "read,tool_search,mcp__acme__*", "--exclude-tools", "mcp__acme__noisy*"],
     initialActive: ["read", "tool_search"],
@@ -524,6 +545,26 @@ test("toolSearch honors explicit --tools overrides, preserves non-deferred tools
   h5.handlers.get("session_start")!({}, h5.ctx);
   assert.deepEqual(h5.getActive(), ["read", "tool_search", "mcp__acme__lookup"],
     "wildcard allowlist preserves matching retained MCP tools while wildcard exclude suppresses denied tools");
+
+  const h5NonMcp = runHarness({
+    argv: ["--tools", "read,tool_search", "--exclude-tools", "mcp__acme__noisy*"],
+    initialActive: ["read", "tool_search", "mcp__acme__idle"],
+    recordedTools: ["read", "tool_search", "mcp__acme__idle"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "mcp__acme__lookup", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
+      { name: "mcp__acme__idle", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
+      { name: "mcp__acme__noisy_log", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
+      { name: "other_deferred", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__acme__lookup", "mcp__acme__noisy_log", "other_deferred"],
+    prunedDeferred: ["mcp__acme__idle"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__acme__lookup.",
+  });
+  h5NonMcp.handlers.get("session_start")!({}, h5NonMcp.ctx);
+  assert.deepEqual(h5NonMcp.getActive(), ["read", "tool_search", "mcp__acme__lookup"],
+    "non-MCP allowlist (--tools read,tool_search) keeps deferred MCP eligible, prunes idle MCP, and honors excludes");
 
   // 6. Disabling and later re-adding a boundary-kept tool preserves leading declaration and toolsRemoved in append-only order
   const keptRecord = {

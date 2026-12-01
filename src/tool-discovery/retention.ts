@@ -48,10 +48,21 @@ export interface ToolRetentionDecision {
   readonly prunedDeferred: string[];
 }
 
+const MCP_RESOURCE_TOOLS = new Set([
+  "list_mcp_resources",
+  "list_mcp_resource_templates",
+  "read_mcp_resource",
+]);
+
+export function isMcpToolName(name: string): boolean {
+  return name.startsWith("mcp__") || MCP_RESOURCE_TOOLS.has(name);
+}
+
 export interface ResumeToolOverrides {
   readonly noTools: boolean;
   readonly allowlist?: ReadonlySet<string>;
   readonly matchesAllowlist?: (name: string) => boolean;
+  readonly allowlistFiltersMcp: boolean;
   readonly adds: ReadonlySet<string>;
   readonly removes: ReadonlySet<string>;
   readonly matchesExclude?: (name: string) => boolean;
@@ -126,11 +137,14 @@ export function parseResumeToolFlags(argv: readonly string[]): ResumeToolOverrid
   }
   const allowlist = allowlistEntries ? new Set(allowlistEntries) : undefined;
   const matchesAllowlist = allowlistEntries ? createToolNameMatcher(allowlistEntries) : undefined;
+  const allowlistFiltersMcp = allowlistEntries !== undefined
+    && (allowlistEntries.length === 0 || allowlistEntries.some(entry => entry.startsWith("mcp__")));
   const matchesExclude = excludeEntries.length > 0 ? createToolNameMatcher(excludeEntries) : undefined;
   return {
     noTools,
     ...(allowlist ? { allowlist } : {}),
     ...(matchesAllowlist ? { matchesAllowlist } : {}),
+    allowlistFiltersMcp,
     adds,
     removes,
     ...(matchesExclude ? { matchesExclude } : {}),

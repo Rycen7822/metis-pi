@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { extractEvidenceWindow } from "../../src/goal/evidence.ts";
 import { GATE_OUTPUT_TAIL_BYTES, formatGateFailureFeedback, runQualityGates } from "../../src/goal/gates.ts";
+import { turnActivityDigest } from "../../src/goal/guards.ts";
 import type { GoalGate } from "../../src/goal/state.ts";
 
 test("runQualityGates executes matching mode, captures 3KB tail on failure, and enforces timeout", async () => {
@@ -235,6 +238,36 @@ test("runQualityGates awaits POSIX process-group cleanup before resolving so des
     try { process.kill(childPid, "SIGKILL"); } catch { /* cleanup */ }
   }
   assert.equal(alive, false, "SIGTERM-ignoring descendant must already be dead when runQualityGates resolves");
+
+  // Isolated headless Node process with ZERO other referenced handles must exit 0 (not 13) after full cleanup.
+  const markerFile = join(dir, "leaked.marker");
+  const childFile = join(dir, "spawn-descendant.cjs");
+  writeFileSync(
+    childFile,
+    [
+      'const { spawn } = require("node:child_process");',
+      'const grandchild = \'process.on("SIGTERM",()=>{});\'',
+      `  + 'setTimeout(()=>require("node:fs").writeFileSync(${JSON.stringify(markerFile)},"leaked"),750)';`,
+      'spawn(process.execPath, ["-e", grandchild], { stdio: "ignore" });',
+      "setInterval(() => {}, 1000);",
+    ].join("\n"),
+  );
+  const gatesUrl = pathToFileURL(join(process.cwd(), "src/goal/gates.ts")).href;
+  const probeScript = [
+    `import { runQualityGates } from ${JSON.stringify(gatesUrl)};`,
+    `const cmd = ${JSON.stringify(`${JSON.stringify(process.execPath)} ${JSON.stringify(childFile)}`)};`,
+    `const run = await runQualityGates([{ id: "hl", command: cmd, mode: "on_done", timeoutMs: 150 }], "on_done", ${JSON.stringify(dir)});`,
+    `console.log(JSON.stringify({ passed: run.passed, timedOut: run.results[0]?.timedOut }));`,
+  ].join("\n");
+  const probe = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+    cwd: process.cwd(),
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.equal(probe.status, 0, `headless gate cleanup must settle with exit 0, got ${probe.status}: ${probe.stderr}`);
+  assert.match(probe.stdout, /"timedOut":true/);
+  await new Promise(r => setTimeout(r, 200));
+  assert.equal(existsSync(markerFile), false, "reaped descendant must not write marker after headless probe exits");
 });
 
 test("extractEvidenceWindow correlates sibling tool results before codemode expansion and tracks goalFailedNestedIds", () => {
@@ -330,4 +363,47 @@ test("extractEvidenceWindow correlates sibling tool results before codemode expa
   assert.equal(turn2.tools.length, 3);
   assert.equal(turn2.isOnlyFailedExec, true);
   assert.equal(turn2.hasRealProgress, false);
+
+  // Real recorder shape with changing Codemode wrapper Wall time must NOT suppress identical-activity detection,
+  // while changing per-child goalNestedResultDigests MUST distinguish progressing turns even with identical wrapper output.
+  const makeCmTurn = (idx: number, wall: string, nestedDigests?: Record<string, string>): SessionEntry[] => [
+    {
+      type: "message", id: `ca${idx}`, parentId: null, timestamp: new Date(idx * 1000).toISOString(),
+      message: {
+        role: "assistant", api: "openai-responses", provider: "openai", model: "gpt-test",
+        stopReason: "toolUse", usage, timestamp: idx * 1000,
+        content: [{ type: "toolCall", id: `cm${idx}`, name: "codemode", arguments: { code: "poll()" } }],
+      },
+    },
+    {
+      type: "message", id: `cr${idx}`, parentId: `ca${idx}`, timestamp: new Date(idx * 1000 + 50).toISOString(),
+      message: {
+        role: "toolResult", toolCallId: `cm${idx}`, toolName: "codemode", isError: false,
+        content: [{ type: "text", text: `Wall time: ${wall}\nOutput:\nok` }],
+        ...(nestedDigests ? { details: { goalNestedResultDigests: nestedDigests } } : {}),
+        timestamp: idx * 1000 + 50,
+        nestedCalls: { calls: [{ id: `cm${idx}/1`, name: "read", arguments: { path: "a.ts" }, status: "ok" }] },
+      },
+    },
+    {
+      type: "custom_message", id: `cc${idx}`, parentId: `cr${idx}`, timestamp: new Date(idx * 1000 + 100).toISOString(),
+      customType: "goal-continuation", content: "Continue.", display: true,
+    },
+  ] as unknown as SessionEntry[];
+
+  const wallDiffWin = extractEvidenceWindow([...makeCmTurn(1, "0.1s"), ...makeCmTurn(2, "0.2s")]);
+  assert.equal(
+    turnActivityDigest(wallDiffWin.recentTurns[0]!),
+    turnActivityDigest(wallDiffWin.recentTurns[1]!),
+    "changing Codemode wrapper Wall time must not alter nested call activity digest when recorder omits details",
+  );
+  const childDiffWin = extractEvidenceWindow([
+    ...makeCmTurn(1, "0.1s", { "cm1/1": "digest-10pct" }),
+    ...makeCmTurn(2, "0.1s", { "cm2/1": "digest-20pct" }),
+  ]);
+  assert.notEqual(
+    turnActivityDigest(childDiffWin.recentTurns[0]!),
+    turnActivityDigest(childDiffWin.recentTurns[1]!),
+    "distinct per-child goalNestedResultDigests must produce distinct activity digests even if wrapper text is identical",
+  );
 });
