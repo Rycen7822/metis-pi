@@ -7,6 +7,8 @@ const MAX_STREAM_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TOTAL_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 const MAX_RECURSION: usize = 64;
 const MAX_FORM_DEPTH: usize = 8;
+const MAX_FORM_INVOCATIONS: usize = 4_096;
+const MAX_CONTENT_OPS: usize = 500_000;
 const MAX_CMAP_RANGE: u32 = 65_536;
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,6 +124,8 @@ struct PdfDoc<'a> {
     trailer: BTreeMap<Vec<u8>, PdfObj>,
     objstm_cache: HashMap<u32, HashMap<u32, PdfObj>>,
     total_decompressed: usize,
+    form_invocations: usize,
+    content_ops: usize,
     saw_unsupported_filter: bool,
     saw_stream_error: bool,
 }
@@ -139,6 +143,8 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
         trailer: BTreeMap::new(),
         objstm_cache: HashMap::new(),
         total_decompressed: 0,
+        form_invocations: 0,
+        content_ops: 0,
         saw_unsupported_filter: false,
         saw_stream_error: false,
     };
@@ -200,17 +206,25 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
             continue;
         };
         let stream_bytes = doc.collect_content_streams(&contents_obj);
+        if doc.saw_unsupported_filter || doc.saw_stream_error {
+            break;
+        }
         if !stream_bytes.is_empty() {
             had_any_content_stream = true;
             let font_scope = ScopeMap::root(&fonts);
             let xobject_scope = ScopeMap::root(&xobjects);
+            let mut active_forms = Vec::new();
             let raw_text = doc.interpret_content_stream(
                 &stream_bytes,
                 &font_scope,
                 &xobject_scope,
                 0,
                 None,
+                &mut active_forms,
             );
+            if doc.saw_unsupported_filter || doc.saw_stream_error {
+                break;
+            }
             let normalized = collapse_page_text(&raw_text);
             if !normalized.is_empty() {
                 extracted_pages.push(ExtractedPage {
@@ -1007,6 +1021,7 @@ impl<'a> PdfDoc<'a> {
         xobjects: &ScopeMap<'_, PdfObj>,
         form_depth: usize,
         initial_font: Option<FontInfo>,
+        active_forms: &mut Vec<u32>,
     ) -> String {
         let mut out = String::new();
         let mut operands: Vec<PdfObj> = Vec::new();
@@ -1018,6 +1033,9 @@ impl<'a> PdfDoc<'a> {
 
         let mut p = Parser::new(stream, 0);
         while let Some(tok) = p.next_content_token() {
+            if self.saw_stream_error || self.saw_unsupported_filter {
+                break;
+            }
             match tok {
                 ContentToken::Obj(obj) => {
                     if operands.len() < 256 {
@@ -1025,6 +1043,11 @@ impl<'a> PdfDoc<'a> {
                     }
                 }
                 ContentToken::Op(op) => {
+                    self.content_ops += 1;
+                    if self.content_ops > MAX_CONTENT_OPS {
+                        self.saw_stream_error = true;
+                        break;
+                    }
                     match op.as_slice() {
                         b"BI" => {
                             // Inline-image binary payloads can contain arbitrary bytes; fall back to unpdf.
@@ -1162,6 +1185,17 @@ impl<'a> PdfDoc<'a> {
                                                 .and_then(PdfObj::as_name)
                                                 == Some(b"Form")
                                             {
+                                                let form_obj_num = match xo_ref {
+                                                    PdfObj::Ref(num, _) => Some(num),
+                                                    _ => None,
+                                                };
+                                                if self.form_invocations >= MAX_FORM_INVOCATIONS
+                                                    || form_obj_num.is_some_and(|n| active_forms.contains(&n))
+                                                {
+                                                    self.saw_stream_error = true;
+                                                    break;
+                                                }
+                                                self.form_invocations += 1;
                                                 if let Some(form_bytes) =
                                                     self.decode_stream_bytes(&dict, data_start, data_end)
                                                 {
@@ -1187,13 +1221,20 @@ impl<'a> PdfDoc<'a> {
                                                         (!local_fonts.is_empty()).then(|| fonts.overlay(&local_fonts));
                                                     let form_xobjects_overlay = (!local_xobjects.is_empty())
                                                         .then(|| xobjects.overlay(&local_xobjects));
+                                                    if let Some(num) = form_obj_num {
+                                                        active_forms.push(num);
+                                                    }
                                                     let sub = self.interpret_content_stream(
                                                         &form_bytes,
                                                         form_fonts_overlay.as_ref().unwrap_or(fonts),
                                                         form_xobjects_overlay.as_ref().unwrap_or(xobjects),
                                                         form_depth + 1,
                                                         current_font.clone(),
+                                                        active_forms,
                                                     );
+                                                    if form_obj_num.is_some() {
+                                                        active_forms.pop();
+                                                    }
                                                     if !sub.is_empty() {
                                                         push_break(&mut out, '\n');
                                                         out.push_str(&sub);
@@ -1521,9 +1562,9 @@ const MAC_ROMAN_HIGH: [char; 128] = [
     '\u{221E}', '\u{00B1}', '\u{2264}', '\u{2265}', '\u{00A5}', '\u{00B5}', '\u{2202}', '\u{2211}',
     '\u{220F}', '\u{03C0}', '\u{222B}', '\u{00AA}', '\u{00BA}', '\u{03A9}', '\u{00E6}', '\u{00F8}',
     '\u{00BF}', '\u{00A1}', '\u{00AC}', '\u{221A}', '\u{0192}', '\u{2248}', '\u{2206}', '\u{00AB}',
-    '\u{00BB}', '\u{2026}', '\u{00A0}', '\u{00C0}', '\u{00C3}', '\u{00D5}', '\u{0152}', '\u{0153}',
+    '\u{00BB}', '\u{2026}', ' ',        '\u{00C0}', '\u{00C3}', '\u{00D5}', '\u{0152}', '\u{0153}',
     '\u{2013}', '\u{2014}', '\u{201C}', '\u{201D}', '\u{2018}', '\u{2019}', '\u{00F7}', '\u{25CA}',
-    '\u{00FF}', '\u{0178}', '\u{2044}', '\u{20AC}', '\u{2039}', '\u{203A}', '\u{FB01}', '\u{FB02}',
+    '\u{00FF}', '\u{0178}', '\u{2044}', '\u{00A4}', '\u{2039}', '\u{203A}', '\u{FB01}', '\u{FB02}',
     '\u{2021}', '\u{00B7}', '\u{201A}', '\u{201E}', '\u{2030}', '\u{00C2}', '\u{00CA}', '\u{00C1}',
     '\u{00CB}', '\u{00C8}', '\u{00CD}', '\u{00CE}', '\u{00CF}', '\u{00CC}', '\u{00D3}', '\u{00D4}',
     '\u{F8FF}', '\u{00D2}', '\u{00DA}', '\u{00DB}', '\u{00D9}', '\u{0131}', '\u{02C6}', '\u{02DC}',
@@ -2943,7 +2984,8 @@ mod tests {
         );
         let res_mac = extract_pdf(&pdf_mac, 10);
         assert!(res_mac.supported);
-        assert_eq!(res_mac.text, "Price: \u{20AC}10 Pi: \u{03C0}");
+        // ISO 32000-1 Annex D MacRomanEncoding maps 0xDB (\333) to currency (U+00A4), 0xB9 (\271) to pi (U+03C0).
+        assert_eq!(res_mac.text, "Price: \u{00A4}10 Pi: \u{03C0}");
 
         let diff_stream = b"BT /F1 12 Tf (Letter: A) Tj ET";
         let mut obj4_diff = format!("<< /Length {} >>\nstream\n", diff_stream.len()).into_bytes();
@@ -2966,5 +3008,52 @@ mod tests {
         );
         let res_diff = extract_pdf(&pdf_diff, 10);
         assert!(!res_diff.supported, "unmapped /Differences glyph must trigger unpdf fallback");
+    }
+
+    #[test]
+    fn bounds_recursive_and_exponential_form_xobject_expansion() {
+        let stream_obj = |header: &str, body: &[u8]| {
+            let mut v = format!("{header} /Length {} >>\nstream\n", body.len()).into_bytes();
+            v.extend_from_slice(body);
+            v.extend_from_slice(b"\nendstream");
+            v
+        };
+
+        // 1. Direct self-recursive Form XObject invoking itself 10 times.
+        let self_form = b"/Fm0 Do /Fm0 Do /Fm0 Do /Fm0 Do /Fm0 Do /Fm0 Do /Fm0 Do /Fm0 Do /Fm0 Do /Fm0 Do";
+        let pdf_cycle = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm0 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+                stream_obj("<<", b"/Fm0 Do"),
+                stream_obj("<< /Type /XObject /Subtype /Form /BBox [0 0 10 10]", self_form),
+            ],
+            None,
+        );
+        let res_cycle = extract_pdf(&pdf_cycle, 10);
+        assert!(!res_cycle.supported, "cyclic Form XObject must bail out immediately");
+
+        // 2. Acyclic 8-level branching-10 DAG (10^7 = 10M leaf paths without invocation budget).
+        let mut objs = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            concat!(
+                "<< /Type /Page /Parent 2 0 R /Resources << /XObject << ",
+                "/L0 5 0 R /L1 6 0 R /L2 7 0 R /L3 8 0 R /L4 9 0 R /L5 10 0 R /L6 11 0 R /L7 12 0 R ",
+                ">> >> /Contents 4 0 R >>"
+            )
+            .as_bytes()
+            .to_vec(),
+            stream_obj("<<", b"/L0 Do"),
+        ];
+        for level in 0..7 {
+            let body = format!("/L{} Do ", level + 1).repeat(10);
+            objs.push(stream_obj("<< /Type /XObject /Subtype /Form /BBox [0 0 10 10]", body.as_bytes()));
+        }
+        objs.push(stream_obj("<< /Type /XObject /Subtype /Form /BBox [0 0 10 10]", b"BT (x) Tj ET"));
+        let pdf_dag = build_pdf(&objs, None);
+        let res_dag = extract_pdf(&pdf_dag, 10);
+        assert!(!res_dag.supported, "exponential Form XObject DAG must hit budget and fall back");
     }
 }

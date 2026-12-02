@@ -1257,13 +1257,42 @@ fn is_boilerplate_element(dom: &Dom, id: usize, selected_root: usize) -> bool {
     }
 
     // Page-level <header> with high link density and no long paragraphs is usually site chrome.
+    // Semantic headers inside a selected <main>/<article> (or containing a heading) are kept
+    // while their nested <nav> elements are filtered separately.
     if tag == "header" {
+        let inside_article = matches!(dom.tag(selected_root), Some("main" | "article"))
+            || dom
+                .attr(selected_root, "role")
+                .is_some_and(|r| r.trim().eq_ignore_ascii_case("main"));
+        if inside_article || has_heading_descendant(dom, id, 0) {
+            return false;
+        }
         let (text_len, link_len) = measure_text_and_links(dom, id, id, false, 0);
         if text_len == 0 || (text_len < 300 && (link_len as f64 / text_len as f64) > 0.45) {
             return true;
         }
     }
 
+    false
+}
+
+fn has_heading_descendant(dom: &Dom, id: usize, depth: usize) -> bool {
+    if depth >= MAX_DEPTH || is_explicitly_hidden(dom, id) {
+        return false;
+    }
+    for &child in &dom.nodes[id].children {
+        if let Some(tag) = dom.tag(child) {
+            if matches!(tag, "nav" | "footer" | "aside") {
+                continue;
+            }
+            if matches!(tag, "h1" | "h2" | "h3") {
+                return true;
+            }
+        }
+        if has_heading_descendant(dom, child, depth + 1) {
+            return true;
+        }
+    }
     false
 }
 
@@ -2528,8 +2557,11 @@ nested fence
             concat!(
                 "<!doctype html><html><head><title>Header Test</title></head><body>",
                 "<main>",
-                "<header><h1>Article Heading</h1></header>",
-                "<header><nav><a href=\"/\">Home</a> <a href=\"/docs\">Docs</a></nav></header>",
+                "<header>",
+                "<h1><a href=\"#top\">Article Heading</a></h1>",
+                "<p>Subtitle deck summary.</p>",
+                "<nav><a href=\"/\">Home</a> <a href=\"/docs\">Docs</a></nav>",
+                "</header>",
                 "<p>{}</p>",
                 "</main></body></html>"
             ),
@@ -2537,7 +2569,8 @@ nested fence
         );
         let res = extract_html(&html, "https://example.com/article", None);
         assert!(res.useful);
-        assert!(res.content.contains("# Article Heading"));
+        assert!(res.content.contains("Article Heading"));
+        assert!(res.content.contains("Subtitle deck summary."));
         assert!(!res.content.contains("[Home](https://example.com/)"));
     }
 }
