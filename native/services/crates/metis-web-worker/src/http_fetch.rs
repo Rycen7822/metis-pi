@@ -350,6 +350,35 @@ pub fn fetch_and_extract(payload: FetchAndExtractPayload) -> Result<FetchAndExtr
         .and_then(|s| s.trim().parse::<usize>().ok());
 
     let final_url = current_url.to_string();
+    let is_html = mime_type == "text/html" || mime_type == "application/xhtml+xml";
+    let is_pdf =
+        is_pdf_content(&payload.url, &mime_type) || is_pdf_content(&final_url, &mime_type);
+
+    // When the caller defers PDF extraction to the JS pipeline, hand off 2xx PDF responses
+    // before the generic 5 MiB limit and `application/octet-stream` rejection so the PDF
+    // pipeline enforces its own size limit and configuration.
+    if (200..300).contains(&status) && is_pdf && !extract_pdf {
+        return Ok(FetchAndExtractResult {
+            status,
+            status_text,
+            final_url,
+            content_type,
+            mime_type,
+            link_header,
+            kind: "pdf".to_string(),
+            title: None,
+            content: None,
+            declared_links: None,
+            useful: Some(false),
+            is_cloudflare: false,
+            is_js_rendered: false,
+            rsc_html: None,
+            pdf: None,
+            body_text: None,
+            error: None,
+            failure: None,
+        });
+    }
 
     if let Some(len) = content_length {
         if len > max_bytes {
@@ -377,14 +406,12 @@ pub fn fetch_and_extract(payload: FetchAndExtractPayload) -> Result<FetchAndExtr
         }
     }
 
-    let is_html = mime_type == "text/html" || mime_type == "application/xhtml+xml";
-    let is_pdf = is_pdf_content(&final_url, &mime_type);
-
-    if mime_type.starts_with("image/")
-        || mime_type.starts_with("audio/")
-        || mime_type.starts_with("video/")
-        || mime_type == "application/octet-stream"
-        || mime_type == "application/zip"
+    if !is_pdf
+        && (mime_type.starts_with("image/")
+            || mime_type.starts_with("audio/")
+            || mime_type.starts_with("video/")
+            || mime_type == "application/octet-stream"
+            || mime_type == "application/zip")
     {
         let kind = if mime_type_is_image(&content_type) {
             "image"
@@ -403,29 +430,6 @@ pub fn fetch_and_extract(payload: FetchAndExtractPayload) -> Result<FetchAndExtr
             content: None,
             declared_links: None,
             useful: None,
-            is_cloudflare: false,
-            is_js_rendered: false,
-            rsc_html: None,
-            pdf: None,
-            body_text: None,
-            error: None,
-            failure: None,
-        });
-    }
-
-    if is_pdf && !extract_pdf {
-        return Ok(FetchAndExtractResult {
-            status,
-            status_text,
-            final_url,
-            content_type,
-            mime_type,
-            link_header,
-            kind: "pdf".to_string(),
-            title: None,
-            content: None,
-            declared_links: None,
-            useful: Some(false),
             is_cloudflare: false,
             is_js_rendered: false,
             rsc_html: None,
@@ -742,6 +746,70 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("Blocked internal hostname"));
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn deferred_pdf_handoff_runs_before_generic_size_and_octet_stream_checks() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for i in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = stream.read(&mut req_buf);
+                    let resp = if i == 0 {
+                        // 6 MiB application/pdf > default 5 MiB generic max_bytes
+                        concat!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\n",
+                            "Content-Length: 6291456\r\nConnection: close\r\n\r\n"
+                        )
+                    } else {
+                        // .pdf URL served with generic octet-stream MIME
+                        concat!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n",
+                            "Content-Length: 16\r\nConnection: close\r\n\r\n%PDF-1.4\n%%EOF\n"
+                        )
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        let large_pdf = fetch_and_extract(FetchAndExtractPayload {
+            url: format!("http://{addr}/large-report"),
+            headers: HashMap::new(),
+            timeout_ms: Some(3_000),
+            max_bytes: Some(5 * 1024 * 1024),
+            max_redirects: None,
+            allow_ranges: vec!["127.0.0.0/8".to_string()],
+            proxy_url: None,
+            extract_html: Some(true),
+            extract_pdf: Some(false),
+            max_pdf_pages: None,
+        })
+        .unwrap();
+        assert_eq!(large_pdf.status, 200);
+        assert_eq!(large_pdf.kind, "pdf");
+        assert!(large_pdf.error.is_none());
+
+        let octet_pdf = fetch_and_extract(FetchAndExtractPayload {
+            url: format!("http://{addr}/paper.pdf"),
+            headers: HashMap::new(),
+            timeout_ms: Some(3_000),
+            max_bytes: Some(5 * 1024 * 1024),
+            max_redirects: None,
+            allow_ranges: vec!["127.0.0.0/8".to_string()],
+            proxy_url: None,
+            extract_html: Some(true),
+            extract_pdf: Some(false),
+            max_pdf_pages: None,
+        })
+        .unwrap();
+        assert_eq!(octet_pdf.status, 200);
+        assert_eq!(octet_pdf.kind, "pdf");
+        assert!(octet_pdf.error.is_none());
         let _ = handle.join();
     }
 }
