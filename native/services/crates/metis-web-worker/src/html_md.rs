@@ -2153,6 +2153,30 @@ impl<'a> RenderCtx<'a> {
     }
 }
 
+const MAX_TABLE_COLS: usize = 128;
+
+fn parse_table_span(raw: Option<&str>, allow_zero: bool) -> usize {
+    let Some(s) = raw else {
+        return 1;
+    };
+    let trimmed = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return 1;
+    }
+    let val = digits.parse::<usize>().unwrap_or(1);
+    if val == 0 {
+        return if allow_zero { usize::MAX } else { 1 };
+    }
+    val.min(if allow_zero { 1024 } else { MAX_TABLE_COLS })
+}
+
+fn dec_rowspan(remaining: &mut usize) {
+    if *remaining > 0 && *remaining != usize::MAX {
+        *remaining -= 1;
+    }
+}
+
 fn collect_table_rows(
     ctx: &mut RenderCtx<'_>,
     id: usize,
@@ -2167,6 +2191,7 @@ fn collect_table_rows(
         }
         return;
     }
+    let mut active_rowspans: Vec<usize> = Vec::new();
     for &child in &ctx.dom.nodes[id].children {
         if is_explicitly_hidden(ctx.dom, child) {
             continue;
@@ -2181,27 +2206,82 @@ fn collect_table_rows(
                 }
             }
             Some("thead") | Some("tbody") | Some("tfoot") => {
+                active_rowspans.clear();
                 collect_table_rows(ctx, child, rows, caption, has_nested_table, depth + 1);
             }
             Some("tr") => {
                 let mut cells = Vec::new();
+                let mut col = 0usize;
                 let mut all_th = true;
+                let mut saw_cell = false;
                 for &cell_id in &ctx.dom.nodes[child].children {
                     if is_explicitly_hidden(ctx.dom, cell_id) {
                         continue;
                     }
                     let tag = ctx.dom.tag(cell_id);
                     if tag == Some("td") || tag == Some("th") {
+                        saw_cell = true;
                         if tag == Some("td") {
                             all_th = false;
                         }
                         if subtree_contains_tag(ctx.dom, cell_id, "table") {
                             *has_nested_table = true;
                         }
+                        while col < active_rowspans.len()
+                            && active_rowspans[col] > 0
+                            && col < MAX_TABLE_COLS
+                        {
+                            cells.push(String::new());
+                            dec_rowspan(&mut active_rowspans[col]);
+                            col += 1;
+                        }
+                        let colspan = parse_table_span(ctx.dom.attr(cell_id, "colspan"), false);
+                        let rowspan = parse_table_span(ctx.dom.attr(cell_id, "rowspan"), true);
                         let mut cell_buf = String::new();
                         ctx.render_inline_children(cell_id, &mut cell_buf, depth + 2);
                         let clean = collapse_ws(&cell_buf).replace('|', "\\|");
-                        cells.push(clean);
+                        for span_idx in 0..colspan {
+                            if col >= MAX_TABLE_COLS {
+                                break;
+                            }
+                            if col < active_rowspans.len() && active_rowspans[col] > 0 {
+                                dec_rowspan(&mut active_rowspans[col]);
+                            }
+                            cells.push(if span_idx == 0 {
+                                clean.clone()
+                            } else {
+                                String::new()
+                            });
+                            if rowspan > 1 {
+                                if col >= active_rowspans.len() {
+                                    active_rowspans.resize(col + 1, 0);
+                                }
+                                let rem = if rowspan == usize::MAX {
+                                    usize::MAX
+                                } else {
+                                    rowspan - 1
+                                };
+                                active_rowspans[col] = active_rowspans[col].max(rem);
+                            }
+                            col += 1;
+                        }
+                    }
+                }
+                if saw_cell {
+                    while col < active_rowspans.len() && col < MAX_TABLE_COLS {
+                        if active_rowspans[col] > 0 {
+                            cells.push(String::new());
+                            dec_rowspan(&mut active_rowspans[col]);
+                        } else if active_rowspans[col..].iter().any(|&r| r > 0) {
+                            cells.push(String::new());
+                        } else {
+                            break;
+                        }
+                        col += 1;
+                    }
+                } else {
+                    for rem in &mut active_rowspans {
+                        dec_rowspan(rem);
                     }
                 }
                 if !cells.is_empty() {
@@ -2712,5 +2792,29 @@ nested fence
         assert!(res.content.contains("Nest ***deep*** end"));
         assert!(res.content.contains("Alpha `code` tail"));
         assert!(res.content.contains("Gap keep."));
+    }
+
+    #[test]
+    fn preserves_table_columns_across_rowspan_and_colspan() {
+        let intro = "Regional quarterly financial breakdown with spanning cells. ".repeat(10);
+        let html = format!(
+            concat!(
+                "<!doctype html><html><head><title>Spans</title></head><body><main>",
+                "<p>{}</p>",
+                "<table>",
+                "<thead><tr><th>Region</th><th colspan=\"2\">Performance</th></tr></thead>",
+                "<tbody>",
+                "<tr><td rowspan=\"2\">Europe</td><td>Q1</td><td>$100</td></tr>",
+                "<tr><td>Q2</td><td>$200</td></tr>",
+                "</tbody></table></main></body></html>"
+            ),
+            intro
+        );
+        let res = extract_html(&html, "https://example.com/spans", None);
+        assert!(res.useful);
+        assert!(res.content.contains("| Region | Performance |  |"));
+        assert!(res.content.contains("| Europe | Q1 | $100 |"));
+        assert!(res.content.contains("\n|  | Q2 | $200 |"));
+        assert!(!res.content.contains("\n| Q2 | $200 |"));
     }
 }
