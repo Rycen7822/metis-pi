@@ -43,7 +43,9 @@ export interface CondenseSyncJsonlResponse {
   bytesRead: number;
   totalOffset: number;
   entriesTailed: number;
+  skippedLines: number;
   branchEntries: number;
+  branchComplete: boolean;
   hasUnindexedLegacyAliases: boolean;
   records?: CompactRecordSnapshot[];
   refs?: SummaryToolCallRef[];

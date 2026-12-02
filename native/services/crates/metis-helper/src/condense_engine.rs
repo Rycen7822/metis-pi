@@ -106,6 +106,7 @@ struct ParsedDedupAlias {
 struct SessionState {
     jsonl_path: String,
     byte_offset: u64,
+    skipped_lines: usize,
     tree: FxHashMap<String, TreeNode>,
     index_entries: FxHashMap<String, ParsedIndexEntry>,
     chain_entries: FxHashMap<String, Value>,
@@ -121,6 +122,7 @@ impl SessionState {
     fn reset(&mut self, jsonl_path: String) {
         self.jsonl_path = jsonl_path;
         self.byte_offset = 0;
+        self.skipped_lines = 0;
         self.tree.clear();
         self.index_entries.clear();
         self.chain_entries.clear();
@@ -163,9 +165,16 @@ impl SessionState {
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(val) = serde_json::from_slice::<Value>(trimmed) {
-                self.ingest_entry(&val);
-                lines_parsed += 1;
+            match serde_json::from_slice::<Value>(trimmed) {
+                Ok(val) => {
+                    self.ingest_entry(&val);
+                    lines_parsed += 1;
+                }
+                Err(_) => {
+                    // Record unparseable lines (e.g. JS unpaired UTF-16 surrogates)
+                    // so callers fall back to JS replay instead of accepting a broken branch.
+                    self.skipped_lines += 1;
+                }
             }
         }
         self.byte_offset += bytes_read;
@@ -222,22 +231,26 @@ impl SessionState {
         }
     }
 
-    fn collect_branch(&self, leaf_id: &str) -> Vec<String> {
+    fn collect_branch(&self, leaf_id: &str) -> (Vec<String>, bool) {
         let mut branch = Vec::new();
         let mut seen = FxHashSet::default();
         let mut cur = Some(leaf_id.to_owned());
+        let mut complete = true;
         while let Some(id) = cur {
             if !seen.insert(id.clone()) {
+                complete = false;
                 break;
             }
             let Some(node) = self.tree.get(&id) else {
+                complete = false;
                 break;
             };
             branch.push(id);
             cur = node.parent_id.clone();
         }
         branch.reverse();
-        branch
+        let complete = complete && !branch.is_empty();
+        (branch, complete)
     }
 }
 
@@ -260,7 +273,9 @@ pub struct CondenseSyncJsonlResponse {
     pub bytes_read: u64,
     pub total_offset: u64,
     pub entries_tailed: usize,
+    pub skipped_lines: usize,
     pub branch_entries: usize,
+    pub branch_complete: bool,
     pub has_unindexed_legacy_aliases: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub records: Option<Vec<CompactRecordSnapshot>>,
@@ -403,9 +418,9 @@ impl CondenseEngine {
         }
         let (bytes_read, entries_tailed) = state.tail_from_disk()?;
 
-        let branch_ids = match req.leaf_id.as_deref() {
+        let (branch_ids, branch_complete) = match req.leaf_id.as_deref() {
             Some(leaf) if !leaf.is_empty() => state.collect_branch(leaf),
-            _ => Vec::new(),
+            _ => (Vec::new(), false),
         };
 
         let mut records = Vec::new();
@@ -486,7 +501,9 @@ impl CondenseEngine {
             bytes_read,
             total_offset: state.byte_offset,
             entries_tailed,
+            skipped_lines: state.skipped_lines,
             branch_entries: branch_ids.len(),
+            branch_complete,
             has_unindexed_legacy_aliases,
             records: req.include_snapshot.then_some(records),
             refs: req.include_snapshot.then_some(refs),
@@ -1118,6 +1135,60 @@ mod tests {
         assert!(engine.close_session(CondenseCloseSessionRequest {
             session_key: "s1".into(),
         }));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reports_skipped_lines_and_incomplete_branch_on_unpaired_surrogate() {
+        let dir = std::env::temp_dir().join(format!(
+            "metis-condense-surrogate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("session.jsonl");
+        let e1 = json!({
+            "id": "e1",
+            "parentId": null,
+            "type": "custom",
+            "customType": CUSTOM_TYPE_INDEX,
+            "data": {
+                "toolCalls": [{
+                    "toolCallId": "tc1",
+                    "resultTimestamp": 1000,
+                    "toolName": "read",
+                    "args": { "path": "a.ts" },
+                    "resultText": "hello world",
+                    "isError": false
+                }]
+            }
+        });
+        // Unpaired UTF-16 high surrogate as JS JSON.stringify emits it.
+        let e2_raw = r#"{"id":"e2","parentId":"e1","type":"message","message":{"role":"user","content":"bad \uD800 surrogate"}}"#;
+        let e3 = json!({
+            "id": "e3",
+            "parentId": "e2",
+            "type": "message",
+            "message": { "role": "assistant", "content": "ok" }
+        });
+        let mut f = File::create(&path).unwrap();
+        writeln!(f, "{e1}").unwrap();
+        writeln!(f, "{e2_raw}").unwrap();
+        writeln!(f, "{e3}").unwrap();
+        f.flush().unwrap();
+
+        let mut engine = CondenseEngine::new();
+        let snap = engine
+            .sync_jsonl(CondenseSyncJsonlRequest {
+                session_key: "s-surrogate".into(),
+                jsonl_path: path.to_string_lossy().into_owned(),
+                leaf_id: Some("e3".into()),
+                reset: false,
+                include_snapshot: true,
+            })
+            .unwrap();
+        assert_eq!(snap.skipped_lines, 1);
+        assert_eq!(snap.branch_complete, false);
+        assert_eq!(snap.branch_entries, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

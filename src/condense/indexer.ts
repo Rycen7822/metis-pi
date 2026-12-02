@@ -123,7 +123,13 @@ export class ToolCallIndexer {
         includeSnapshot: true,
       });
       assertValid();
-      if (snap && snap.branchEntries > 0 && !snap.hasUnindexedLegacyAliases) {
+      if (
+        snap &&
+        snap.branchEntries > 0 &&
+        snap.branchComplete === true &&
+        snap.skippedLines === 0 &&
+        !snap.hasUnindexedLegacyAliases
+      ) {
         next.hydrateFromNativeSnapshot(ctx.sessionManager, sessionFile, leafId, snap);
         assertValid();
         this.adopt(next);

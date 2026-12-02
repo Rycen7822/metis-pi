@@ -263,3 +263,64 @@ test(
     assert.equal(plans[1]!.admitted, false);
   },
 );
+
+test(
+  "reconstructFromSessionAsync falls back to JS when native JSONL sync skips an unpaired UTF-16 surrogate line",
+  { skip: !helperBin },
+  async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "metis-condense-surrogate-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const jsonlPath = path.join(dir, "session.jsonl");
+    t.after(() => closeCondenseSession(jsonlPath));
+
+    const e1 = {
+      id: "e1",
+      parentId: null,
+      type: "custom",
+      customType: CUSTOM_TYPE_INDEX,
+      data: {
+        toolCalls: [{
+          toolCallId: "tc-keep",
+          resultTimestamp: 1001,
+          toolName: "read",
+          args: { path: "keep.ts" },
+          resultText: "archived payload",
+          isError: false,
+        }],
+      },
+    };
+    const e2 = {
+      id: "e2",
+      parentId: "e1",
+      type: "message",
+      message: { role: "user", content: "unpaired \uD800 surrogate" },
+    };
+    const e3 = {
+      id: "e3",
+      parentId: "e2",
+      type: "message",
+      message: { role: "assistant", content: "leaf" },
+    };
+    const entries = [e1, e2, e3];
+    fs.writeFileSync(jsonlPath, entries.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
+
+    const snap = await syncCondenseJsonl({
+      sessionKey: jsonlPath,
+      jsonlPath,
+      leafId: "e3",
+      reset: true,
+      includeSnapshot: true,
+    });
+    assert.ok(snap);
+    assert.equal(snap.skippedLines, 1);
+    assert.equal(snap.branchComplete, false);
+
+    const ctx = { sessionManager: buildFakeSessionManager(jsonlPath, entries, "e3") } as any;
+    const indexer = new ToolCallIndexer();
+    await indexer.reconstructFromSessionAsync(ctx, () => {});
+    t.after(() => indexer.releaseNativeState());
+
+    assert.equal([...indexer.directory()].length, 1);
+    assert.equal(indexer.lookupByContent("read", "archived payload"), "tc-keep@1001");
+  },
+);
