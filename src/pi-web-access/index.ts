@@ -779,7 +779,12 @@ export default function (pi: ExtensionAPI, options: {
 		// Unsubscribe before clear() to avoid callback with stale ctx
 		widgetUnsubscribe?.();
 		widgetUnsubscribe = null;
-		if (liveInstances.size === 0) activityMonitor.clear();
+		if (liveInstances.size === 0) {
+			activityMonitor.clear();
+			void import("./native-worker.ts")
+				.then(({ shutdownNativeWebWorker }) => shutdownNativeWebWorker())
+				.catch(() => {});
+		}
 		widgetVisible = false;
 	});
 

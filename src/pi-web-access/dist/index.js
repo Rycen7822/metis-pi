@@ -5874,7 +5874,8 @@ function* readHistoryEntries(reader, scope, select, options) {
   const references = scope === "branch" ? reader.getBranchMetadata() : reader.getEntriesMetadata();
   for (const reference of references) {
     if (!select(reference)) continue;
-    const entry = options?.cacheAdmission === "bypass" ? reader.getEntryForScan(reference.id) : reader.getEntry(reference.id);
+    const useScan = options?.cacheAdmission === "bypass" && typeof reader.getEntryForScan === "function";
+    const entry = useScan ? reader.getEntryForScan(reference.id) : reader.getEntry(reference.id);
     if (!entry) throw new Error(`Session entry not found: ${reference.id}`);
     yield entry;
   }
@@ -5889,6 +5890,8 @@ var CACHE_KEY_PATTERN = /^[A-Za-z0-9_-]+\.json$/;
 var CACHE_TMP_PATTERN = /^[A-Za-z0-9_-]+\.json\.\d+\.\d+(?:\.[a-f0-9]{32})?\.tmp$/;
 var CACHE_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 var MAX_METADATA_TEXT = 8192;
+var MAX_RAM_FETCH_RESULTS = 16;
+var MAX_RAM_FETCH_BYTES = 8 * 1024 * 1024;
 var DEFAULT_CACHE_LIMITS = { maxEntries: 128, maxBytes: 128 * 1024 * 1024 };
 var O_DIRECTORY = process.platform === "win32" ? 0 : constants.O_DIRECTORY ?? 0;
 var O_NOFOLLOW = process.platform === "win32" ? 0 : constants.O_NOFOLLOW ?? 0;
@@ -6206,7 +6209,36 @@ function pruneExpiredFetchCache(now = Date.now(), requestedLimits) {
   } catch {
   }
 }
+function estimateInlineFetchBytes(data) {
+  if (data.type !== "fetch" || !Array.isArray(data.urls)) return 0;
+  let bytes = 0;
+  for (const url of data.urls) {
+    bytes += (url.content.length + url.title.length + url.url.length + (url.error?.length ?? 0)) * 2;
+  }
+  return bytes;
+}
+function enforceFetchRamBudget(protectedId) {
+  const hotDiskBacked = [];
+  let totalBytes = 0;
+  for (const [id, data] of storedResults) {
+    if (data.type !== "fetch" || !data.fetchCache || !Array.isArray(data.urls)) continue;
+    const bytes = estimateInlineFetchBytes(data);
+    totalBytes += bytes;
+    hotDiskBacked.push({ id, data, bytes });
+  }
+  if (hotDiskBacked.length <= MAX_RAM_FETCH_RESULTS && totalBytes <= MAX_RAM_FETCH_BYTES) return;
+  let count = hotDiskBacked.length;
+  for (const entry of hotDiskBacked) {
+    if (count <= MAX_RAM_FETCH_RESULTS && totalBytes <= MAX_RAM_FETCH_BYTES) break;
+    if (entry.id === protectedId) continue;
+    const { urls: _dropped, ...dehydrated } = entry.data;
+    storedResults.set(entry.id, dehydrated);
+    count--;
+    totalBytes -= entry.bytes;
+  }
+}
 function storeResult(id, data) {
+  storedResults.delete(id);
   storedResults.set(id, data);
 }
 function storeFetchedContentResult(id, data) {
@@ -6218,14 +6250,18 @@ function storeFetchedContentResult(id, data) {
   } catch (err) {
     cacheError = `Failed to write fetched content cache: ${err instanceof Error ? err.message : String(err)}`;
   }
+  storedResults.delete(id);
   storedResults.set(id, ref ? { ...data, fetchCache: ref, urlMetadata: metadataForUrls(data.urls) } : { ...data, fetchCacheError: cacheError });
+  enforceFetchRamBudget(id);
   return createFetchSessionData(data, ref, cacheError);
 }
 function getResult(id) {
   const data = storedResults.get(id);
   if (!data) return null;
   const loaded = readCachedFetchData(data);
-  if (loaded !== data) storedResults.set(id, loaded);
+  storedResults.delete(id);
+  storedResults.set(id, loaded);
+  if (loaded !== data) enforceFetchRamBudget(id);
   return loaded;
 }
 function getAllResults() {
@@ -6286,7 +6322,7 @@ function loadSessionResults(ctx) {
   const now = Date.now();
   pruneExpiredFetchCache(now);
   const loaded = [];
-  for (const entry of readHistoryEntries(ctx.sessionManager, "branch", (reference) => reference.type === "custom" && reference.customType === "web-search-results")) {
+  for (const entry of readHistoryEntries(ctx.sessionManager, "branch", (reference) => reference.type === "custom" && reference.customType === "web-search-results", { cacheAdmission: "bypass" })) {
     if (entry.type === "custom" && entry.customType === "web-search-results") {
       const data = entry.data;
       if (isValidStoredData(data) && now - data.timestamp < CACHE_TTL_MS) {
@@ -7603,7 +7639,7 @@ function expandQueryString(query) {
 }
 var extractModulePromise;
 async function fetchAllContent(urls, signal, options) {
-  const extractModule = await (extractModulePromise ??= import("./chunk-4PDJIO6P.js"));
+  const extractModule = await (extractModulePromise ??= import("./chunk-75CEZJSK.js"));
   return extractModule.fetchAllContent(urls, signal, options);
 }
 async function fetchUncoveredContent(urls, provided, fetchPages) {
@@ -9606,7 +9642,11 @@ Open manually: ${handle.url}` }],
     endSession();
     widgetUnsubscribe?.();
     widgetUnsubscribe = null;
-    if (liveInstances.size === 0) activityMonitor.clear();
+    if (liveInstances.size === 0) {
+      activityMonitor.clear();
+      void import("./chunk-ZWOD66MK.js").then(({ shutdownNativeWebWorker }) => shutdownNativeWebWorker()).catch(() => {
+      });
+    }
     widgetVisible = false;
   });
   if (webSearchEnabled) registerTool("search", {

@@ -7,6 +7,7 @@ type HelperChildProcess = ChildProcessByStdio<Writable, Readable, null>;
 
 const MAX_STDOUT_LINE_BYTES = 32 * 1024 * 1024;
 const SHUTDOWN_KILL_GRACE_MS = 1_000;
+const DEFAULT_SHARED_IDLE_TIMEOUT_MS = 60_000;
 
 interface Refable {
 	ref?: () => void;
@@ -125,6 +126,8 @@ export class NativeHelperClient {
 	private readonly configuredBinaryPath: string | undefined;
 	private readonly idleTimeoutMs: number;
 	private readonly onExitCallback: (() => void) | undefined;
+	private readonly exitListeners = new Set<() => void>();
+	private readonly retireListeners = new Set<() => void>();
 	private child: HelperChildProcess | undefined;
 	private exitPromise: Promise<void> | undefined;
 	private stdoutBuffer = "";
@@ -148,6 +151,24 @@ export class NativeHelperClient {
 
 	get pid(): number | undefined {
 		return this.isRunning ? this.child?.pid : undefined;
+	}
+
+	get pendingCount(): number {
+		return this.pending.size;
+	}
+
+	onExit(listener: () => void): () => void {
+		this.exitListeners.add(listener);
+		return () => {
+			this.exitListeners.delete(listener);
+		};
+	}
+
+	onRetire(listener: () => void): () => void {
+		this.retireListeners.add(listener);
+		return () => {
+			this.retireListeners.delete(listener);
+		};
 	}
 
 	ref(): void {
@@ -237,6 +258,7 @@ export class NativeHelperClient {
 		this.exitPromise = undefined;
 		this.stdoutBuffer = "";
 		this.rejectAllPending(new Error("metis_helper retired"));
+		for (const listener of [...this.retireListeners]) listener();
 
 		if (!current || !exit) {
 			return Promise.resolve();
@@ -379,6 +401,7 @@ export class NativeHelperClient {
 		this.stdoutBuffer = "";
 		this.rejectAllPending(error);
 		this.onExitCallback?.();
+		for (const listener of [...this.exitListeners]) listener();
 	}
 
 	private rejectAllPending(error: Error): void {
@@ -412,4 +435,34 @@ export class NativeHelperClient {
 		}, this.idleTimeoutMs);
 		(this.idleTimer as unknown as Refable).unref?.();
 	}
+}
+
+const sharedHelperClients = new Map<string, NativeHelperClient>();
+
+/** Returns one process-wide shared `NativeHelperClient` per binary path with unified idle retirement. */
+export function getSharedHelperClient(
+	binaryPath?: string,
+	idleTimeoutMs = DEFAULT_SHARED_IDLE_TIMEOUT_MS,
+): NativeHelperClient | undefined {
+	const resolved = binaryPath ?? resolveHelperBinary();
+	if (!resolved) return undefined;
+	const existing = sharedHelperClients.get(resolved);
+	if (existing) return existing;
+	const client = new NativeHelperClient({ binaryPath: resolved, idleTimeoutMs });
+	const evict = () => {
+		if (sharedHelperClients.get(resolved) === client) {
+			sharedHelperClients.delete(resolved);
+		}
+	};
+	client.onRetire(evict);
+	client.onExit(evict);
+	sharedHelperClients.set(resolved, client);
+	return client;
+}
+
+/** Retires all process-wide shared `NativeHelperClient` instances (for clean shutdown/tests). */
+export async function disposeSharedHelperClients(): Promise<void> {
+	const clients = [...sharedHelperClients.values()];
+	sharedHelperClients.clear();
+	await Promise.allSettled(clients.map((client) => client.retire()));
 }

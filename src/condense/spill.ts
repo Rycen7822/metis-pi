@@ -11,6 +11,7 @@ import { occKey } from "./occurrence-key.ts";
 import { packToolResult } from "./packing.ts";
 import { detachString } from "../detach-string.ts";
 import {
+  getSharedHelperClient,
   NativeHelperClient,
   NativeHelperRpcError,
   resolveHelperBinary,
@@ -92,7 +93,9 @@ export function closeCondenseBlobClient(): void {
   const current = activeBlobClient;
   activeBlobClient = undefined;
   unsupportedBlobBin = undefined;
-  if (current) void current.client.dispose().catch(() => {});
+  if (current && current.client.pendingCount === 0) {
+    void current.client.dispose().catch(() => {});
+  }
 }
 
 async function requestBlobHelper<T>(
@@ -103,18 +106,17 @@ async function requestBlobHelper<T>(
   signal?.throwIfAborted();
   const binary = resolveCondenseBlobHelperBin();
   if (!binary || unsupportedBlobBin === binary) return undefined;
-  if (activeBlobClient && activeBlobClient.binary !== binary) {
-    void activeBlobClient.client.dispose().catch(() => {});
+  const shared = getSharedHelperClient(binary, BLOB_HELPER_IDLE_MS);
+  if (!shared) return undefined;
+  if (activeBlobClient && activeBlobClient.client !== shared && activeBlobClient.binary !== binary) {
+    if (activeBlobClient.client.pendingCount === 0) {
+      void activeBlobClient.client.dispose().catch(() => {});
+    }
     activeBlobClient = undefined;
   }
-  if (!activeBlobClient) {
-    activeBlobClient = {
-      binary,
-      client: new NativeHelperClient({ binaryPath: binary, idleTimeoutMs: BLOB_HELPER_IDLE_MS }),
-    };
-  }
+  activeBlobClient = { binary, client: shared };
   try {
-    return await activeBlobClient.client.request<T>(op, params, signal);
+    return await shared.request<T>(op, params, signal);
   } catch (error) {
     if (signal?.aborted) throw error;
     if (error instanceof NativeHelperRpcError) {

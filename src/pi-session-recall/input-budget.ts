@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import modelEncodings from "tiktoken/model_to_encoding.json" with { type: "json" };
-import { NativeHelperClient, resolveHelperBinary, toWellFormedUtf8 } from "../native-helper/client.ts";
+import { getSharedHelperClient, resolveHelperBinary, toWellFormedUtf8 } from "../native-helper/client.ts";
 
 const encodings = new Map(Object.entries(modelEncodings));
 const MAX_BPE_RUN = 8192;
@@ -34,10 +34,11 @@ export async function queryInputBudget(model: Model<Api>, system: string, inputT
 	// Neither pre-tokenizer can join a newline to a following '[' or '#'. Keep trailing newlines on the left.
 	const splitPieces = (text: string) => text.split(/(?<=\n\n)(?=\[|#)/u);
 	const helperBin = resolveHelperBinary();
-	if (helperBin) {
+	const sharedClient = helperBin ? getSharedHelperClient(helperBin) : undefined;
+	if (sharedClient) {
 		const encoderPath = require.resolve(`tiktoken/encoders/${name}.json`);
-		const client = new NativeHelperClient({ binaryPath: helperBin, idleTimeoutMs: 0 });
 		const countPieces = async (texts: string[], stopAfter?: number): Promise<number> => {
+			const client = getSharedHelperClient(helperBin) ?? sharedClient;
 			const response = await client.request<{ total: number; counts: number[] }>("token_count", {
 				encoder_path: encoderPath,
 				texts: texts.map(toWellFormedUtf8),
@@ -53,10 +54,9 @@ export async function queryInputBudget(model: Model<Api>, system: string, inputT
 				limit: inputTokens - fixed,
 				unitsPerToken: 1,
 				measure: (text, stopAfter = Infinity) => countPieces(splitPieces(text), stopAfter),
-				close: () => client.dispose(),
+				close: () => {},
 			};
 		} catch {
-			await client.dispose().catch(() => {});
 		}
 	}
 

@@ -20089,6 +20089,8 @@ var FETCH_CACHE_DIR = "web-search-cache";
 var FETCH_CACHE_VERSION = 1;
 var CACHE_KEY_PATTERN = /^[A-Za-z0-9_-]+\.json$/;
 var MAX_METADATA_TEXT = 8192;
+var MAX_RAM_FETCH_RESULTS = 16;
+var MAX_RAM_FETCH_BYTES = 8 * 1024 * 1024;
 var DEFAULT_CACHE_LIMITS = { maxEntries: 128, maxBytes: 128 * 1024 * 1024 };
 var O_DIRECTORY = process.platform === "win32" ? 0 : constants.O_DIRECTORY ?? 0;
 var O_NOFOLLOW = process.platform === "win32" ? 0 : constants.O_NOFOLLOW ?? 0;
@@ -20264,14 +20266,45 @@ function readCachedFetchData(data) {
     }
   }
 }
+function estimateInlineFetchBytes(data) {
+  if (data.type !== "fetch" || !Array.isArray(data.urls)) return 0;
+  let bytes = 0;
+  for (const url of data.urls) {
+    bytes += (url.content.length + url.title.length + url.url.length + (url.error?.length ?? 0)) * 2;
+  }
+  return bytes;
+}
+function enforceFetchRamBudget(protectedId) {
+  const hotDiskBacked = [];
+  let totalBytes = 0;
+  for (const [id, data] of storedResults) {
+    if (data.type !== "fetch" || !data.fetchCache || !Array.isArray(data.urls)) continue;
+    const bytes = estimateInlineFetchBytes(data);
+    totalBytes += bytes;
+    hotDiskBacked.push({ id, data, bytes });
+  }
+  if (hotDiskBacked.length <= MAX_RAM_FETCH_RESULTS && totalBytes <= MAX_RAM_FETCH_BYTES) return;
+  let count = hotDiskBacked.length;
+  for (const entry of hotDiskBacked) {
+    if (count <= MAX_RAM_FETCH_RESULTS && totalBytes <= MAX_RAM_FETCH_BYTES) break;
+    if (entry.id === protectedId) continue;
+    const { urls: _dropped, ...dehydrated } = entry.data;
+    storedResults.set(entry.id, dehydrated);
+    count--;
+    totalBytes -= entry.bytes;
+  }
+}
 function storeResult(id, data) {
+  storedResults.delete(id);
   storedResults.set(id, data);
 }
 function getResult(id) {
   const data = storedResults.get(id);
   if (!data) return null;
   const loaded = readCachedFetchData(data);
-  if (loaded !== data) storedResults.set(id, loaded);
+  storedResults.delete(id);
+  storedResults.set(id, loaded);
+  if (loaded !== data) enforceFetchRamBudget(id);
   return loaded;
 }
 function deleteResult(id) {
