@@ -149,3 +149,29 @@ test("RSC specialized blocks preserve code, escaped cells, shared refs and cycle
 		"\n\n`$undefined`\n\n```\nconst alpha = 1;\n```\n\n" +
 		"| Left | Right |\n| --- | --- |\n| a\\|b | c\\\\d |\n\nShared passage.\n\nShared passage." });
 });
+
+test("HTML extraction still succeeds via lazy JS fallback when native worker is unavailable", async (t) => {
+	const prevBin = process.env.METIS_WEB_WORKER_BIN;
+	t.after(() => {
+		globalThis.fetch = originalFetch;
+		if (prevBin === undefined) delete process.env.METIS_WEB_WORKER_BIN;
+		else process.env.METIS_WEB_WORKER_BIN = prevBin;
+	});
+	process.env.METIS_WEB_WORKER_BIN = "0";
+	const body = "Lazy fallback keeps Apple Silicon and Linux arm64 HTML extraction working. ".repeat(20);
+	globalThis.fetch = async () => new Response(
+		`<!doctype html><html><head><title>Arm64 Fallback</title></head><body><article><h1>Arm64 Fallback</h1><p>${body}</p></article></body></html>`,
+		{
+			status: 200,
+			headers: {
+				"content-type": "text/html",
+				link: '</openapi.json>; rel="service-desc"',
+			},
+		},
+	);
+	const result = await extractContent("https://example.com/arm64-page", undefined, { fetch: globalThis.fetch, lookup });
+	assert.equal(result.error, null);
+	assert.equal(result.title, "Arm64 Fallback");
+	assert.match(result.content, /Lazy fallback keeps Apple Silicon and Linux arm64 HTML extraction working/);
+	assert.match(result.content, /https:\/\/example\.com\/openapi\.json/);
+});

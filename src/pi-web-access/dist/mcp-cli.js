@@ -10287,6 +10287,30 @@ async function readResponseBufferWithLimit(response, maxBytes, buildError) {
 function responseSizeLimitError(maxBytes) {
   return new Error(`Response too large (${Math.round(maxBytes / 1024 / 1024)}MB)`);
 }
+async function extractHtmlWithoutNativeWorker(html, responseUrl, linkHeader) {
+  try {
+    const [{ parseHTML }, { Readability }, { default: TurndownService }] = await Promise.all([
+      import("linkedom"),
+      import("@mozilla/readability"),
+      import("turndown")
+    ]);
+    const { document } = parseHTML(html);
+    const declaredLinks = discoverDeclaredWebLinks(document, linkHeader, responseUrl);
+    const title = document.title?.trim() || "";
+    const article = new Readability(document).parse();
+    const turndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced" });
+    const bodyHtml = article?.content || document.querySelector("article, main")?.innerHTML || document.body?.innerHTML || "";
+    const content = bodyHtml ? turndown.turndown(bodyHtml).trim() : "";
+    return {
+      title: article?.title?.trim() || title,
+      content,
+      useful: content.length >= MIN_USEFUL_CONTENT2,
+      declaredLinks
+    };
+  } catch {
+    return null;
+  }
+}
 async function extractViaHttp(url, timeoutMs, signal, options, preferMarkdown = options?.mode !== "raw") {
   const activityId = activityMonitor.logStart({ type: "fetch", url });
   const controller = new AbortController();
@@ -10611,7 +10635,7 @@ Browser retry failed: ${normal.error}` : "")
     const nativeResult = await extractHtmlWithNativeWorker(text, responseUrl, {
       linkHeader,
       signal: controller.signal
-    });
+    }) ?? await extractHtmlWithoutNativeWorker(text, responseUrl, linkHeader);
     controller.signal.throwIfAborted();
     if (!nativeResult) {
       activityMonitor.logComplete(activityId, response.status);

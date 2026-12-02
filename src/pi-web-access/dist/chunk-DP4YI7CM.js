@@ -3835,6 +3835,30 @@ function responseSizeLimitError(maxBytes) {
 }
 var BROWSER_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8";
 var MARKDOWN_FIRST_ACCEPT = "text/markdown,text/html;q=0.9,application/xhtml+xml;q=0.9,application/xml;q=0.8,image/avif;q=0.9,image/webp;q=0.9,image/apng;q=0.9,*/*;q=0.7";
+async function extractHtmlWithoutNativeWorker(html, responseUrl, linkHeader) {
+  try {
+    const [{ parseHTML }, { Readability }, { default: TurndownService }] = await Promise.all([
+      import("linkedom"),
+      import("@mozilla/readability"),
+      import("turndown")
+    ]);
+    const { document } = parseHTML(html);
+    const declaredLinks = discoverDeclaredWebLinks(document, linkHeader, responseUrl);
+    const title = document.title?.trim() || "";
+    const article = new Readability(document).parse();
+    const turndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced" });
+    const bodyHtml = article?.content || document.querySelector("article, main")?.innerHTML || document.body?.innerHTML || "";
+    const content = bodyHtml ? turndown.turndown(bodyHtml).trim() : "";
+    return {
+      title: article?.title?.trim() || title,
+      content,
+      useful: content.length >= MIN_USEFUL_CONTENT,
+      declaredLinks
+    };
+  } catch {
+    return null;
+  }
+}
 async function extractViaHttp(url, timeoutMs, signal, options, preferMarkdown = options?.mode !== "raw") {
   const activityId = activityMonitor.logStart({ type: "fetch", url });
   const controller = new AbortController();
@@ -4159,7 +4183,7 @@ Browser retry failed: ${normal.error}` : "")
     const nativeResult = await extractHtmlWithNativeWorker(text, responseUrl, {
       linkHeader,
       signal: controller.signal
-    });
+    }) ?? await extractHtmlWithoutNativeWorker(text, responseUrl, linkHeader);
     controller.signal.throwIfAborted();
     if (!nativeResult) {
       activityMonitor.logComplete(activityId, response.status);

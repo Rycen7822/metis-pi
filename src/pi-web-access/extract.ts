@@ -895,6 +895,35 @@ const BROWSER_ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9,im
 // returns the server's normal representation.
 const MARKDOWN_FIRST_ACCEPT = "text/markdown,text/html;q=0.9,application/xhtml+xml;q=0.9,application/xml;q=0.8,image/avif;q=0.9,image/webp;q=0.9,image/apng;q=0.9,*/*;q=0.7";
 
+async function extractHtmlWithoutNativeWorker(
+	html: string,
+	responseUrl: string,
+	linkHeader: string | null,
+): Promise<{ title: string; content: string; useful: boolean; declaredLinks: DeclaredWebLink[] } | null> {
+	try {
+		const [{ parseHTML }, { Readability }, { default: TurndownService }] = await Promise.all([
+			import("linkedom"),
+			import("@mozilla/readability"),
+			import("turndown"),
+		]);
+		const { document } = parseHTML(html);
+		const declaredLinks = discoverDeclaredWebLinks(document as unknown as Document, linkHeader, responseUrl);
+		const title = document.title?.trim() || "";
+		const article = new Readability(document as unknown as Document).parse();
+		const turndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced" });
+		const bodyHtml = article?.content || document.querySelector("article, main")?.innerHTML || document.body?.innerHTML || "";
+		const content = bodyHtml ? turndown.turndown(bodyHtml).trim() : "";
+		return {
+			title: article?.title?.trim() || title,
+			content,
+			useful: content.length >= MIN_USEFUL_CONTENT,
+			declaredLinks,
+		};
+	} catch {
+		return null;
+	}
+}
+
 async function extractViaHttp(
 	url: string,
 	timeoutMs: number,
@@ -1255,10 +1284,11 @@ async function extractViaHttp(
 
 		const responseUrl = response.url || url;
 		const linkHeader = response.headers.get("link");
-		const nativeResult = await extractHtmlWithNativeWorker(text, responseUrl, {
-			linkHeader,
-			signal: controller.signal,
-		});
+		const nativeResult =
+			(await extractHtmlWithNativeWorker(text, responseUrl, {
+				linkHeader,
+				signal: controller.signal,
+			})) ?? (await extractHtmlWithoutNativeWorker(text, responseUrl, linkHeader));
 		controller.signal.throwIfAborted();
 		if (!nativeResult) {
 			activityMonitor.logComplete(activityId, response.status);

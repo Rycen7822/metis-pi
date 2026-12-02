@@ -247,6 +247,9 @@ pub fn fetch_and_extract(payload: FetchAndExtractPayload) -> Result<FetchAndExtr
         cfg_builder = cfg_builder.proxy(Some(proxy));
         Agent::new_with_config(cfg_builder.build())
     } else {
+        // Explicitly disable ureq's automatic environment-proxy selection so
+        // SsrfResolver validates the destination rather than an untrusted env proxy.
+        cfg_builder = cfg_builder.proxy(None);
         let resolver = SsrfResolver {
             allow_ranges: payload.allow_ranges.clone(),
             last_error: Arc::clone(&ssrf_err),
@@ -405,9 +408,32 @@ pub fn fetch_and_extract(payload: FetchAndExtractPayload) -> Result<FetchAndExtr
         });
     }
 
+    if is_pdf && !extract_pdf {
+        return Ok(FetchAndExtractResult {
+            status,
+            status_text,
+            final_url,
+            content_type,
+            mime_type,
+            link_header,
+            kind: "pdf".to_string(),
+            title: None,
+            content: None,
+            declared_links: None,
+            useful: Some(false),
+            is_cloudflare: false,
+            is_js_rendered: false,
+            rsc_html: None,
+            pdf: None,
+            body_text: None,
+            error: None,
+            failure: None,
+        });
+    }
+
     let bytes = read_body_bounded(response.into_body().into_reader(), max_bytes)?;
 
-    if is_pdf && extract_pdf {
+    if is_pdf {
         let extracted = pdf::extract_pdf(&bytes, max_pdf_pages);
         return Ok(FetchAndExtractResult {
             status,
@@ -596,6 +622,89 @@ mod tests {
         assert_eq!(allowed.title.as_deref(), Some("Rust Fetch"));
         assert_eq!(allowed.useful, Some(true));
         assert!(allowed.content.unwrap().contains("Pure Rust ureq + rustls"));
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn preserves_pdf_kind_when_extract_pdf_is_disabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = b"%PDF-1.7\n1 0 obj <<>> endobj\n%%EOF";
+        let resp_head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(resp_head.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+            }
+        });
+
+        let res = fetch_and_extract(FetchAndExtractPayload {
+            url: format!("http://{addr}/doc.pdf"),
+            headers: HashMap::new(),
+            timeout_ms: Some(3_000),
+            max_bytes: None,
+            max_redirects: None,
+            allow_ranges: vec!["127.0.0.0/8".to_string()],
+            proxy_url: None,
+            extract_html: Some(true),
+            extract_pdf: Some(false),
+            max_pdf_pages: None,
+        })
+        .unwrap();
+        assert_eq!(res.status, 200);
+        assert_eq!(res.kind, "pdf");
+        assert_eq!(res.useful, Some(false));
+        assert!(res.body_text.is_none());
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn strict_resolver_ignores_implicit_env_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = "hello direct without env proxy";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        // Point HTTP_PROXY at an unallowed private IP; strict branch with proxy_url=None must ignore it.
+        let prev = std::env::var_os("HTTP_PROXY");
+        unsafe { std::env::set_var("HTTP_PROXY", "http://10.255.255.1:8080") };
+        let res = fetch_and_extract(FetchAndExtractPayload {
+            url: format!("http://{addr}/plain"),
+            headers: HashMap::new(),
+            timeout_ms: Some(3_000),
+            max_bytes: None,
+            max_redirects: None,
+            allow_ranges: vec!["127.0.0.0/8".to_string()],
+            proxy_url: None,
+            extract_html: Some(false),
+            extract_pdf: Some(false),
+            max_pdf_pages: None,
+        });
+        match prev {
+            Some(v) => unsafe { std::env::set_var("HTTP_PROXY", v) },
+            None => unsafe { std::env::remove_var("HTTP_PROXY") },
+        }
+        let ok = res.expect("strict resolver must ignore untrusted env HTTP_PROXY");
+        assert_eq!(ok.kind, "text");
+        assert_eq!(ok.body_text.as_deref(), Some(body));
         let _ = handle.join();
     }
 }

@@ -212,7 +212,7 @@ test("native worker exits cleanly on idle timeout and does not keep parent Node 
 	assert.ok(Date.now() - startedAt < 4_500, "parent hung waiting for idle worker");
 });
 
-test("returns clear error without loading JS fallbacks when worker binary is unavailable", async () => {
+test("falls back lazily for HTML and reports unavailable worker for PDF when binary is missing", async () => {
 	const root = await mkdtemp(join(tmpdir(), "pi-native-fallback-"));
 	const brokenBin = join(root, "broken-worker");
 	await writeFile(brokenBin, "#!/bin/sh\necho 'not-json'\nexit 1\n", { mode: 0o755 });
@@ -234,14 +234,16 @@ test("returns clear error without loading JS fallbacks when worker binary is una
 					const { extractContent } = await import(${JSON.stringify(extractUrl)});
 					const { extractPDFToMarkdown } = await import(${JSON.stringify(pdfExtractUrl)});
 					const { makePdf } = await import(${JSON.stringify(pdfFixtureUrl)});
-					const article = "Rust worker is required and JS DOM fallbacks are removed. ".repeat(14);
-					const html = \`<!doctype html><html><head><title>No Fallback</title></head>\`
-						+ \`<body><article><h1>No Fallback</h1><p>\${article}</p></article></body></html>\`;
+					const article = "Lazy JS fallback preserves HTML extraction on unsupported platforms. ".repeat(14);
+					const html = \`<!doctype html><html><head><title>Lazy Fallback</title></head>\`
+						+ \`<body><article><h1>Lazy Fallback</h1><p>\${article}</p></article></body></html>\`;
 					const htmlRes = await extractContent("https://example.com/fallback", undefined, {
 						lookup: async () => [{ address: "93.184.216.34", family: 4 }],
 						fetch: async () => new Response(html, { headers: { "content-type": "text/html" } }),
 					});
-					assert.match(htmlRes.error ?? "", /metis_web_worker.*unavailable/i);
+					assert.equal(htmlRes.error, null);
+					assert.equal(htmlRes.title, "Lazy Fallback");
+					assert.match(htmlRes.content, /Lazy JS fallback preserves HTML extraction/);
 
 					await assert.rejects(
 						extractPDFToMarkdown(makePdf("Native PDF only"), "https://example.test/fb.pdf", {

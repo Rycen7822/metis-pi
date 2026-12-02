@@ -10,7 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::{
-    MAX_REQUEST_LINE_BYTES, StdinEvent, process_line, read_line_bounded, write_json_line,
+    ConcurrentDispatcher, MAX_REQUEST_LINE_BYTES, StdinEvent, WORKER_CONCURRENCY,
+    read_line_bounded, write_json_line,
 };
 
 struct IpcTracker {
@@ -45,16 +46,24 @@ impl IpcTracker {
     }
 }
 
-fn serve_connection<R: BufRead, W: Write>(
+fn serve_connection<R: BufRead, W: Write + Send + 'static>(
     mut reader: R,
-    mut writer: W,
+    writer: W,
     tracker: &Arc<IpcTracker>,
 ) {
     tracker.active_conns.fetch_add(1, Ordering::AcqRel);
     tracker.touch();
 
+    let shared_writer = Arc::new(Mutex::new(writer));
+    let on_done_tracker = Arc::clone(tracker);
+    let dispatcher = ConcurrentDispatcher::new(
+        Arc::clone(&shared_writer),
+        WORKER_CONCURRENCY,
+        Some(Arc::new(move || on_done_tracker.touch())),
+    );
+
     loop {
-        if tracker.shutdown.load(Ordering::Acquire) {
+        if tracker.shutdown.load(Ordering::Acquire) || dispatcher.should_stop() {
             break;
         }
         match read_line_bounded(&mut reader, MAX_REQUEST_LINE_BYTES) {
@@ -68,27 +77,28 @@ fn serve_connection<R: BufRead, W: Write>(
                         "Request exceeds maximum line limit ({MAX_REQUEST_LINE_BYTES} bytes)"
                     ),
                 });
-                if write_json_line(&mut writer, &resp).is_err() {
+                let failed = match shared_writer.lock() {
+                    Ok(mut w) => write_json_line(&mut *w, &resp).is_err(),
+                    Err(_) => true,
+                };
+                if failed {
                     break;
                 }
             }
             Ok(StdinEvent::Line(line)) => {
                 tracker.touch();
-                let (resp_opt, should_exit) = process_line(&line);
-                tracker.touch();
-                if let Some(resp) = resp_opt {
-                    if write_json_line(&mut writer, &resp).is_err() {
-                        break;
-                    }
-                }
-                if should_exit {
-                    tracker.shutdown.store(true, Ordering::Release);
+                if !dispatcher.submit(line) {
                     break;
                 }
             }
         }
     }
 
+    let shutdown_req = dispatcher.shutdown_requested();
+    dispatcher.finish();
+    if shutdown_req {
+        tracker.shutdown.store(true, Ordering::Release);
+    }
     tracker.touch();
     tracker.active_conns.fetch_sub(1, Ordering::AcqRel);
 }
