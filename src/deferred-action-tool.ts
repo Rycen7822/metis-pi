@@ -13,6 +13,7 @@ interface ActionSignatureEntry {
 }
 
 interface RegistrationSignatures {
+  readonly name: string;
   readonly signatures: Map<string, ActionSignatureEntry>;
   hydrated: boolean;
 }
@@ -62,7 +63,8 @@ export function updateDeferredActionSignatures(
   registrationParameters?: object,
 ): void {
   const globalNext = new Map<string, ActionSignatureEntry>(registeredActionSignatures.get(name));
-  const registration = registrationParameters ? registrationByParameters.get(registrationParameters) : undefined;
+  const candidate = registrationParameters ? registrationByParameters.get(registrationParameters) : undefined;
+  const registration = candidate && candidate.name === name ? candidate : undefined;
   if (registration) registration.signatures.clear();
   let sawNonPlaceholder = false;
   for (const [actionName, definition] of actions) {
@@ -100,7 +102,7 @@ export function formatDeferredActionSignatures(
       const params = liveByName.get(toolName);
       if (!params || typeof params !== "object") continue;
       registration = registrationByParameters.get(params);
-      if (!registration) continue;
+      if (!registration || registration.name !== toolName) continue;
     } else if (!globalCatalog) {
       continue;
     }
@@ -131,7 +133,7 @@ export function createDeferredActionTool(
     target: Type.Optional(Type.Unsafe<string>({ type: "string", enum: names })),
     params: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
   });
-  registrationByParameters.set(parameters, { signatures: new Map(), hydrated: false });
+  registrationByParameters.set(parameters, { name, signatures: new Map(), hydrated: false });
   updateDeferredActionSignatures(name, actions, parameters);
   const tool: ToolDefinition<typeof parameters, Record<string, unknown>> = {
     name,

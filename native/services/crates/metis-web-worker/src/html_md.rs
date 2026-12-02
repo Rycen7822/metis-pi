@@ -1258,7 +1258,7 @@ fn is_boilerplate_element(dom: &Dom, id: usize, selected_root: usize) -> bool {
 
     // Page-level <header> with high link density and no long paragraphs is usually site chrome.
     if tag == "header" {
-        let (text_len, link_len) = text_and_link_lengths(dom, id, selected_root, 0);
+        let (text_len, link_len) = measure_text_and_links(dom, id, id, false, 0);
         if text_len == 0 || (text_len < 300 && (link_len as f64 / text_len as f64) > 0.45) {
             return true;
         }
@@ -1495,15 +1495,16 @@ fn score_subtree(
     }
 }
 
-fn text_and_link_lengths(
+fn measure_text_and_links(
     dom: &Dom,
     id: usize,
     selected_root: usize,
+    check_boilerplate: bool,
     depth: usize,
 ) -> (usize, usize) {
     if depth >= MAX_DEPTH
         || is_explicitly_hidden(dom, id)
-        || is_boilerplate_element(dom, id, selected_root)
+        || (check_boilerplate && is_boilerplate_element(dom, id, selected_root))
     {
         return (0, 0);
     }
@@ -1516,7 +1517,8 @@ fn text_and_link_lengths(
             let mut total = 0usize;
             let mut link = 0usize;
             for &child in &dom.nodes[id].children {
-                let (ct, cl) = text_and_link_lengths(dom, child, selected_root, depth + 1);
+                let (ct, cl) =
+                    measure_text_and_links(dom, child, selected_root, check_boilerplate, depth + 1);
                 total += ct;
                 link += cl;
             }
@@ -1529,13 +1531,23 @@ fn text_and_link_lengths(
             let mut total = 0usize;
             let mut link = 0usize;
             for &child in &dom.nodes[id].children {
-                let (ct, cl) = text_and_link_lengths(dom, child, selected_root, depth + 1);
+                let (ct, cl) =
+                    measure_text_and_links(dom, child, selected_root, check_boilerplate, depth + 1);
                 total += ct;
                 link += cl;
             }
             (total, link)
         }
     }
+}
+
+fn text_and_link_lengths(
+    dom: &Dom,
+    id: usize,
+    selected_root: usize,
+    depth: usize,
+) -> (usize, usize) {
+    measure_text_and_links(dom, id, selected_root, true, depth)
 }
 
 fn collect_raw_text(dom: &Dom, id: usize) -> String {
@@ -2507,5 +2519,25 @@ nested fence
         assert!(res.content.contains("````md\n```\nnested fence\n```\n````"));
         assert!(res.content.contains("- Outer"));
         assert!(res.content.contains("  - Inner item"));
+    }
+
+    #[test]
+    fn handles_header_inside_main_without_recursive_stack_overflow() {
+        let body = "This paragraph contains substantial technical prose for the article body. ".repeat(10);
+        let html = format!(
+            concat!(
+                "<!doctype html><html><head><title>Header Test</title></head><body>",
+                "<main>",
+                "<header><h1>Article Heading</h1></header>",
+                "<header><nav><a href=\"/\">Home</a> <a href=\"/docs\">Docs</a></nav></header>",
+                "<p>{}</p>",
+                "</main></body></html>"
+            ),
+            body
+        );
+        let res = extract_html(&html, "https://example.com/article", None);
+        assert!(res.useful);
+        assert!(res.content.contains("# Article Heading"));
+        assert!(!res.content.contains("[Home](https://example.com/)"));
     }
 }

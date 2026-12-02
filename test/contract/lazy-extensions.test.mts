@@ -515,6 +515,7 @@ test("lazy hydration refreshes compaction signatures and disabled dynamic-agents
     sessionBNotice: string | undefined;
     sessionCHydratedNotice: string | undefined;
     replacementNotice: string | undefined;
+    aliasNotice: string | undefined;
     branchScans: number;
   }>(`
     const { Type } = await import("typebox");
@@ -566,11 +567,16 @@ test("lazy hydration refreshes compaction signatures and disabled dynamic-agents
       sourceInfo: { path: "/custom" },
     };
 
+    // Compatibility alias sharing toolA.parameters under another declared name must not emit toolA's name.
+    const aliasTool = { ...toolA, name: "legacy_lazy_demo" };
+
     const hot = new Map([["lazy_demo", ["fetch", "search"]]]);
+    const aliasHot = new Map([["legacy_lazy_demo", ["fetch"]]]);
     const sessionANotice = buildPostCompactionNotice(["lazy_demo"], 0, hot, undefined, [toolA]);
     const sessionBNotice = buildPostCompactionNotice(["lazy_demo"], 0, hot, undefined, [toolB]);
     const sessionCHydratedNotice = buildPostCompactionNotice(["lazy_demo"], 0, hot, undefined, [toolC]);
     const replacementNotice = buildPostCompactionNotice(["lazy_demo"], 0, hot, undefined, [replacementTool]);
+    const aliasNotice = buildPostCompactionNotice(["legacy_lazy_demo"], 0, aliasHot, undefined, [aliasTool]);
 
     const handlers = new Map();
     const pi = {
@@ -588,7 +594,7 @@ test("lazy hydration refreshes compaction signatures and disabled dynamic-agents
     for (let i = 0; i < 5; i++) {
       for (const fn of handlers.get("before_agent_start") ?? []) await fn({ type: "before_agent_start" }, ctx);
     }
-    return { sessionANotice, sessionBNotice, sessionCHydratedNotice, replacementNotice, branchScans };
+    return { sessionANotice, sessionBNotice, sessionCHydratedNotice, replacementNotice, aliasNotice, branchScans };
   `, { PI_CODING_AGENT_DIR: agentDir });
 
   assert.match(result.data.sessionANotice ?? "", /- lazy_demo\(action="fetch", params=\{url\*:string\}\)/);
@@ -596,5 +602,6 @@ test("lazy hydration refreshes compaction signatures and disabled dynamic-agents
   assert.doesNotMatch(result.data.sessionCHydratedNotice ?? "", /action="fetch"/);
   assert.match(result.data.sessionCHydratedNotice ?? "", /- lazy_demo\(action="search", params=\{q\*:string\}\)/);
   assert.doesNotMatch(result.data.replacementNotice ?? "", /Recent action signatures:/);
+  assert.doesNotMatch(result.data.aliasNotice ?? "", /Recent action signatures:/);
   assert.equal(result.data.branchScans, 1);
 });

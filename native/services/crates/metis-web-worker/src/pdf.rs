@@ -202,7 +202,15 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
         let stream_bytes = doc.collect_content_streams(&contents_obj);
         if !stream_bytes.is_empty() {
             had_any_content_stream = true;
-            let raw_text = doc.interpret_content_stream(&stream_bytes, &fonts, &xobjects, 0, None);
+            let font_scope = ScopeMap::root(&fonts);
+            let xobject_scope = ScopeMap::root(&xobjects);
+            let raw_text = doc.interpret_content_stream(
+                &stream_bytes,
+                &font_scope,
+                &xobject_scope,
+                0,
+                None,
+            );
             let normalized = collapse_page_text(&raw_text);
             if !normalized.is_empty() {
                 extracted_pages.push(ExtractedPage {
@@ -967,9 +975,7 @@ impl<'a> PdfDoc<'a> {
                                         PdfObj::Int(n) => code = n,
                                         PdfObj::Name(gname) => {
                                             if (0..=255).contains(&code) {
-                                                if let Some(s) = glyph_name_to_str(&gname) {
-                                                    info.differences.insert(code as u8, s);
-                                                }
+                                                info.differences.insert(code as u8, glyph_name_to_str(&gname));
                                             }
                                             code += 1;
                                         }
@@ -997,8 +1003,8 @@ impl<'a> PdfDoc<'a> {
     fn interpret_content_stream(
         &mut self,
         stream: &[u8],
-        fonts: &HashMap<Vec<u8>, FontInfo>,
-        xobjects: &HashMap<Vec<u8>, PdfObj>,
+        fonts: &ScopeMap<'_, FontInfo>,
+        xobjects: &ScopeMap<'_, PdfObj>,
         form_depth: usize,
         initial_font: Option<FontInfo>,
     ) -> String {
@@ -1169,18 +1175,22 @@ impl<'a> PdfDoc<'a> {
                                                         },
                                                         None => None,
                                                     };
-                                                    let mut form_fonts = fonts.clone();
-                                                    for (k, v) in self.load_page_fonts(form_res.as_ref()) {
-                                                        form_fonts.insert(k, v);
-                                                    }
-                                                    let mut form_xobjects = xobjects.clone();
-                                                    for (k, v) in self.load_page_xobjects(form_res.as_ref()) {
-                                                        form_xobjects.insert(k, v);
-                                                    }
+                                                    let local_fonts = form_res
+                                                        .as_ref()
+                                                        .map(|res| self.load_page_fonts(Some(res)))
+                                                        .unwrap_or_default();
+                                                    let local_xobjects = form_res
+                                                        .as_ref()
+                                                        .map(|res| self.load_page_xobjects(Some(res)))
+                                                        .unwrap_or_default();
+                                                    let form_fonts_overlay =
+                                                        (!local_fonts.is_empty()).then(|| fonts.overlay(&local_fonts));
+                                                    let form_xobjects_overlay = (!local_xobjects.is_empty())
+                                                        .then(|| xobjects.overlay(&local_xobjects));
                                                     let sub = self.interpret_content_stream(
                                                         &form_bytes,
-                                                        &form_fonts,
-                                                        &form_xobjects,
+                                                        form_fonts_overlay.as_ref().unwrap_or(fonts),
+                                                        form_xobjects_overlay.as_ref().unwrap_or(xobjects),
                                                         form_depth + 1,
                                                         current_font.clone(),
                                                     );
@@ -1217,6 +1227,32 @@ impl<'a> PdfDoc<'a> {
 fn push_break(out: &mut String, ch: char) {
     if !out.is_empty() && !out.ends_with(char::is_whitespace) {
         out.push(ch);
+    }
+}
+
+struct ScopeMap<'a, V> {
+    local: &'a HashMap<Vec<u8>, V>,
+    parent: Option<&'a ScopeMap<'a, V>>,
+}
+
+impl<'a, V> ScopeMap<'a, V> {
+    fn root(local: &'a HashMap<Vec<u8>, V>) -> Self {
+        Self { local, parent: None }
+    }
+
+    fn overlay(&'a self, local: &'a HashMap<Vec<u8>, V>) -> Self {
+        Self { local, parent: Some(self) }
+    }
+
+    fn get(&self, key: &[u8]) -> Option<&'a V> {
+        let mut cur = Some(self);
+        while let Some(scope) = cur {
+            if let Some(val) = scope.local.get(key) {
+                return Some(val);
+            }
+            cur = scope.parent;
+        }
+        None
     }
 }
 
@@ -1276,7 +1312,7 @@ struct ToUnicodeCMap {
 struct FontInfo {
     to_unicode: Option<ToUnicodeCMap>,
     base_encoding: BaseEncoding,
-    differences: HashMap<u8, String>,
+    differences: HashMap<u8, Option<String>>,
     is_type0: bool,
     unsupported_encoding: bool,
 }
@@ -1318,6 +1354,12 @@ fn decode_font_bytes(bytes: &[u8], font: Option<&FontInfo>, out: &mut String) ->
                         }
                     }
                     i += 2;
+                } else if let Some(diff) = f.differences.get(&bytes[i]) {
+                    match diff {
+                        Some(s) => out.push_str(s),
+                        None => return false,
+                    }
+                    i += 1;
                 } else {
                     out.push(decode_single_byte(bytes[i], f));
                     i += 1;
@@ -1345,7 +1387,10 @@ fn decode_font_bytes(bytes: &[u8], font: Option<&FontInfo>, out: &mut String) ->
 
         for &b in bytes {
             if let Some(diff) = f.differences.get(&b) {
-                out.push_str(diff);
+                match diff {
+                    Some(s) => out.push_str(s),
+                    None => return false,
+                }
             } else if f.unsupported_encoding {
                 return false;
             } else {
@@ -1466,54 +1511,43 @@ fn decode_winansi_byte(b: u8) -> char {
     }
 }
 
+const MAC_ROMAN_HIGH: [char; 128] = [
+    '\u{00C4}', '\u{00C5}', '\u{00C7}', '\u{00C9}', '\u{00D1}', '\u{00D6}', '\u{00DC}', '\u{00E1}',
+    '\u{00E0}', '\u{00E2}', '\u{00E4}', '\u{00E3}', '\u{00E5}', '\u{00E7}', '\u{00E9}', '\u{00E8}',
+    '\u{00EA}', '\u{00EB}', '\u{00ED}', '\u{00EC}', '\u{00EE}', '\u{00EF}', '\u{00F1}', '\u{00F3}',
+    '\u{00F2}', '\u{00F4}', '\u{00F6}', '\u{00F5}', '\u{00FA}', '\u{00F9}', '\u{00FB}', '\u{00FC}',
+    '\u{2020}', '\u{00B0}', '\u{00A2}', '\u{00A3}', '\u{00A7}', '\u{2022}', '\u{00B6}', '\u{00DF}',
+    '\u{00AE}', '\u{00A9}', '\u{2122}', '\u{00B4}', '\u{00A8}', '\u{2260}', '\u{00C6}', '\u{00D8}',
+    '\u{221E}', '\u{00B1}', '\u{2264}', '\u{2265}', '\u{00A5}', '\u{00B5}', '\u{2202}', '\u{2211}',
+    '\u{220F}', '\u{03C0}', '\u{222B}', '\u{00AA}', '\u{00BA}', '\u{03A9}', '\u{00E6}', '\u{00F8}',
+    '\u{00BF}', '\u{00A1}', '\u{00AC}', '\u{221A}', '\u{0192}', '\u{2248}', '\u{2206}', '\u{00AB}',
+    '\u{00BB}', '\u{2026}', '\u{00A0}', '\u{00C0}', '\u{00C3}', '\u{00D5}', '\u{0152}', '\u{0153}',
+    '\u{2013}', '\u{2014}', '\u{201C}', '\u{201D}', '\u{2018}', '\u{2019}', '\u{00F7}', '\u{25CA}',
+    '\u{00FF}', '\u{0178}', '\u{2044}', '\u{20AC}', '\u{2039}', '\u{203A}', '\u{FB01}', '\u{FB02}',
+    '\u{2021}', '\u{00B7}', '\u{201A}', '\u{201E}', '\u{2030}', '\u{00C2}', '\u{00CA}', '\u{00C1}',
+    '\u{00CB}', '\u{00C8}', '\u{00CD}', '\u{00CE}', '\u{00CF}', '\u{00CC}', '\u{00D3}', '\u{00D4}',
+    '\u{F8FF}', '\u{00D2}', '\u{00DA}', '\u{00DB}', '\u{00D9}', '\u{0131}', '\u{02C6}', '\u{02DC}',
+    '\u{00AF}', '\u{02D8}', '\u{02D9}', '\u{02DA}', '\u{00B8}', '\u{02DD}', '\u{02DB}', '\u{02C7}',
+];
+
 fn decode_macroman_byte(b: u8) -> char {
-    match b {
-        0x00..=0x7F => b as char,
-        0x80 => '\u{00C4}',
-        0x81 => '\u{00C5}',
-        0x82 => '\u{00C7}',
-        0x83 => '\u{00C9}',
-        0x84 => '\u{00D1}',
-        0x85 => '\u{00D6}',
-        0x86 => '\u{00DC}',
-        0x87 => '\u{00E1}',
-        0x88 => '\u{00E0}',
-        0x89 => '\u{00E2}',
-        0x8A => '\u{00E4}',
-        0x8B => '\u{00E3}',
-        0x8C => '\u{00E5}',
-        0x8D => '\u{00E7}',
-        0x8E => '\u{00E9}',
-        0x8F => '\u{00E8}',
-        0x90 => '\u{00EA}',
-        0x91 => '\u{00EB}',
-        0x92 => '\u{00ED}',
-        0x93 => '\u{00EC}',
-        0x94 => '\u{00EE}',
-        0x95 => '\u{00EF}',
-        0x96 => '\u{00F1}',
-        0x97 => '\u{00F3}',
-        0x98 => '\u{00F2}',
-        0x99 => '\u{00F4}',
-        0x9A => '\u{00F6}',
-        0x9B => '\u{00F5}',
-        0x9C => '\u{00FA}',
-        0x9D => '\u{00F9}',
-        0x9E => '\u{00FB}',
-        0x9F => '\u{00FC}',
-        0xA5 => '\u{2022}',
-        0xD0 => '\u{2013}',
-        0xD1 => '\u{2014}',
-        0xD2 => '\u{201C}',
-        0xD3 => '\u{201D}',
-        0xD4 => '\u{2018}',
-        0xD5 => '\u{2019}',
-        other => other as char,
+    if b < 0x80 {
+        b as char
+    } else {
+        MAC_ROMAN_HIGH[(b - 0x80) as usize]
     }
 }
 
 fn decode_pdfdoc_byte(b: u8) -> char {
     match b {
+        0x18 => '\u{02D8}',
+        0x19 => '\u{02C7}',
+        0x1A => '\u{02C6}',
+        0x1B => '\u{02D9}',
+        0x1C => '\u{02DD}',
+        0x1D => '\u{02DB}',
+        0x1E => '\u{02DA}',
+        0x1F => '\u{02DC}',
         0x80 => '\u{2022}',
         0x81 => '\u{2020}',
         0x82 => '\u{2021}',
@@ -1533,6 +1567,18 @@ fn decode_pdfdoc_byte(b: u8) -> char {
         0x90 => '\u{2019}',
         0x91 => '\u{201A}',
         0x92 => '\u{2122}',
+        0x93 => '\u{FB01}',
+        0x94 => '\u{FB02}',
+        0x95 => '\u{0141}',
+        0x96 => '\u{0152}',
+        0x97 => '\u{0160}',
+        0x98 => '\u{0178}',
+        0x99 => '\u{017D}',
+        0x9A => '\u{0131}',
+        0x9B => '\u{0142}',
+        0x9C => '\u{0153}',
+        0x9D => '\u{0161}',
+        0x9E => '\u{017E}',
         0xA0 => '\u{20AC}',
         other => other as char,
     }
@@ -2877,5 +2923,48 @@ mod tests {
         assert!(res.text.contains("PageText"));
         assert!(res.text.contains("OuterText"));
         assert!(res.text.contains("InnerSentinel"));
+    }
+
+    #[test]
+    fn decodes_full_macroman_and_falls_back_on_unmapped_differences_glyph() {
+        let mac_stream = b"BT /F1 12 Tf (Price: \\33310 Pi: \\271) Tj ET";
+        let mut obj4 = format!("<< /Length {} >>\nstream\n", mac_stream.len()).into_bytes();
+        obj4.extend_from_slice(mac_stream);
+        obj4.extend_from_slice(b"\nendstream");
+        let pdf_mac = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+                obj4,
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacRomanEncoding >>".to_vec(),
+            ],
+            None,
+        );
+        let res_mac = extract_pdf(&pdf_mac, 10);
+        assert!(res_mac.supported);
+        assert_eq!(res_mac.text, "Price: \u{20AC}10 Pi: \u{03C0}");
+
+        let diff_stream = b"BT /F1 12 Tf (Letter: A) Tj ET";
+        let mut obj4_diff = format!("<< /Length {} >>\nstream\n", diff_stream.len()).into_bytes();
+        obj4_diff.extend_from_slice(diff_stream);
+        obj4_diff.extend_from_slice(b"\nendstream");
+        let pdf_diff = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+                obj4_diff,
+                concat!(
+                    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica ",
+                    "/Encoding << /Type /Encoding /BaseEncoding /WinAnsiEncoding /Differences [65 /Aacute] >> >>"
+                )
+                .as_bytes()
+                .to_vec(),
+            ],
+            None,
+        );
+        let res_diff = extract_pdf(&pdf_diff, 10);
+        assert!(!res_diff.supported, "unmapped /Differences glyph must trigger unpdf fallback");
     }
 }
