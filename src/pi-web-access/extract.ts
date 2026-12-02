@@ -1,6 +1,6 @@
 import { errorMessage } from "./search-error-redaction.ts";
 import { extractHeadingTitle, type ExtractedContent, type ExtractOptions, type RegisteredToolNames } from "./content.ts";
-import { webFetch as fetch, type ProxiedRequestInit } from "./proxy-transport.ts";
+import { resolveWebProxy, webFetch as fetch, type ProxiedRequestInit } from "./proxy-transport.ts";
 import { extractMediaFrames } from "./media-frames.ts";
 import { webCredentialsPath, loadWebAccessConfig, webPreferencesPath } from "./config.ts";
 import pLimit from "p-limit";
@@ -232,13 +232,30 @@ function isUnpatchedGlobalFetch(): boolean {
 	return src.includes("internal/deps/undici") || src.includes("[native code]");
 }
 
-function resolveEnvProxyForUrl(targetUrl: string, trustEnvProxy: boolean): string | null {
-	if (!trustEnvProxy) return null;
-	const isHttps = targetUrl.startsWith("https:");
-	const raw = isHttps
-		? (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy)
-		: (process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy);
-	return raw?.trim() || null;
+function resolveNativeHttpProxy(
+	targetUrl: string,
+	explicitProxy: string | undefined,
+	trustEnvProxy: boolean,
+): { supported: true; proxyUrl: string | null } | { supported: false } {
+	let parsed: URL;
+	try {
+		parsed = new URL(targetUrl);
+	} catch {
+		return { supported: false };
+	}
+	let route: ReturnType<typeof resolveWebProxy>;
+	try {
+		route = resolveWebProxy(parsed, explicitProxy);
+	} catch {
+		return { supported: false };
+	}
+	if (route.proxy === null) return { supported: true, proxyUrl: null };
+	// Only forward through ureq's proxy when the operator's HTTP(S) proxy is
+	// trusted for remote DNS; otherwise keep JS fetchRemoteUrl's DNS-validated route.
+	if (trustEnvProxy && route.operatorControlled && route.remoteDns && /^https?:/i.test(route.proxy)) {
+		return { supported: true, proxyUrl: route.proxy };
+	}
+	return { supported: false };
 }
 
 const fetchLimit = pLimit(CONCURRENT_LIMIT);
@@ -955,15 +972,16 @@ async function extractViaHttp(
 			"Sec-Fetch-User": "?1",
 			"Upgrade-Insecure-Requests": "1",
 		};
-		const canUseNativeHttp = !authProfile
+		const nativeRoute = !authProfile
 			&& !options?.fetch
 			&& !options?.lookup
-			&& !options?.proxy
 			&& !domainPolicy
 			&& options?.mode !== "raw"
 			&& isUnpatchedGlobalFetch()
-			&& isNativeWebWorkerAvailable();
-		if (canUseNativeHttp) {
+			&& isNativeWebWorkerAvailable()
+			? resolveNativeHttpProxy(url, options?.proxy, ssrf.trustEnvProxy)
+			: { supported: false as const };
+		if (nativeRoute.supported) {
 			const nativeFetch = await fetchAndExtractWithNativeWorker(
 				{
 					url,
@@ -971,7 +989,7 @@ async function extractViaHttp(
 					timeoutMs: Math.max(100, timeoutMs - (Date.now() - startedAt)),
 					maxBytes: 5 * 1024 * 1024,
 					allowRanges: ssrf.allowRanges,
-					proxyUrl: resolveEnvProxyForUrl(url, ssrf.trustEnvProxy),
+					proxyUrl: nativeRoute.proxyUrl,
 					extractHtml: true,
 					extractPdf: false,
 				},

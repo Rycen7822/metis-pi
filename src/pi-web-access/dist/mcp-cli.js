@@ -9758,11 +9758,24 @@ function isUnpatchedGlobalFetch() {
   const src = Function.prototype.toString.call(globalThis.fetch);
   return src.includes("internal/deps/undici") || src.includes("[native code]");
 }
-function resolveEnvProxyForUrl(targetUrl, trustEnvProxy) {
-  if (!trustEnvProxy) return null;
-  const isHttps = targetUrl.startsWith("https:");
-  const raw = isHttps ? process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy : process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy;
-  return raw?.trim() || null;
+function resolveNativeHttpProxy(targetUrl, explicitProxy, trustEnvProxy) {
+  let parsed;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    return { supported: false };
+  }
+  let route;
+  try {
+    route = resolveWebProxy(parsed, explicitProxy);
+  } catch {
+    return { supported: false };
+  }
+  if (route.proxy === null) return { supported: true, proxyUrl: null };
+  if (trustEnvProxy && route.operatorControlled && route.remoteDns && /^https?:/i.test(route.proxy)) {
+    return { supported: true, proxyUrl: route.proxy };
+  }
+  return { supported: false };
 }
 function resolveFetchTimeoutMs(options) {
   return options?.timeoutMs ?? loadFetchTimeoutMs();
@@ -10333,8 +10346,8 @@ async function extractViaHttp(url, timeoutMs, signal, options, preferMarkdown = 
       "Sec-Fetch-User": "?1",
       "Upgrade-Insecure-Requests": "1"
     };
-    const canUseNativeHttp = !authProfile && !options?.fetch && !options?.lookup && !options?.proxy && !domainPolicy && options?.mode !== "raw" && isUnpatchedGlobalFetch() && isNativeWebWorkerAvailable();
-    if (canUseNativeHttp) {
+    const nativeRoute = !authProfile && !options?.fetch && !options?.lookup && !domainPolicy && options?.mode !== "raw" && isUnpatchedGlobalFetch() && isNativeWebWorkerAvailable() ? resolveNativeHttpProxy(url, options?.proxy, ssrf.trustEnvProxy) : { supported: false };
+    if (nativeRoute.supported) {
       const nativeFetch = await fetchAndExtractWithNativeWorker(
         {
           url,
@@ -10342,7 +10355,7 @@ async function extractViaHttp(url, timeoutMs, signal, options, preferMarkdown = 
           timeoutMs: Math.max(100, timeoutMs - (Date.now() - startedAt)),
           maxBytes: 5 * 1024 * 1024,
           allowRanges: ssrf.allowRanges,
-          proxyUrl: resolveEnvProxyForUrl(url, ssrf.trustEnvProxy),
+          proxyUrl: nativeRoute.proxyUrl,
           extractHtml: true,
           extractPdf: false
         },

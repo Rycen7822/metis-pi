@@ -132,15 +132,20 @@ fn validate_url_scheme_and_ip(raw_url: &str, allow_ranges: &[String]) -> Result<
         "http" | "https" => {}
         other => return Err(format!("Unsupported URL protocol: {other}:")),
     }
-    if let Some(host) = parsed.host_str() {
-        let normalized = ssrf::normalize_ip_input(host);
-        if normalized.parse::<std::net::IpAddr>().is_ok() {
-            let check = ssrf::check_ssrf_ip(&normalized, allow_ranges)?;
-            if !check.allowed {
-                return Err(check
-                    .reason
-                    .unwrap_or_else(|| format!("Blocked internal address: {normalized}")));
-            }
+    let Some(host) = parsed.host_str() else {
+        return Err("URL must include a hostname".to_string());
+    };
+    let normalized = ssrf::normalize_ip_input(host);
+    let lowered = normalized.trim_end_matches('.').to_ascii_lowercase();
+    if lowered == "localhost" || lowered.ends_with(".localhost") {
+        return Err(format!("Blocked internal hostname: {lowered}"));
+    }
+    if normalized.parse::<std::net::IpAddr>().is_ok() {
+        let check = ssrf::check_ssrf_ip(&normalized, allow_ranges)?;
+        if !check.allowed {
+            return Err(check
+                .reason
+                .unwrap_or_else(|| format!("Blocked internal address: {normalized}")));
         }
     }
     Ok(parsed)
@@ -705,6 +710,38 @@ mod tests {
         let ok = res.expect("strict resolver must ignore untrusted env HTTP_PROXY");
         assert_eq!(ok.kind, "text");
         assert_eq!(ok.body_text.as_deref(), Some(body));
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn rejects_localhost_and_dot_localhost_redirects() {
+        assert!(validate_url_scheme_and_ip("http://localhost:8080/secret", &[]).is_err());
+        assert!(validate_url_scheme_and_ip("http://sub.localhost./secret", &[]).is_err());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let resp = "HTTP/1.1 302 Found\r\nLocation: http://localhost:1/internal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let err = fetch_and_extract(FetchAndExtractPayload {
+            url: format!("http://{addr}/start"),
+            headers: HashMap::new(),
+            timeout_ms: Some(3_000),
+            max_bytes: None,
+            max_redirects: None,
+            allow_ranges: vec!["127.0.0.0/8".to_string()],
+            proxy_url: None,
+            extract_html: Some(false),
+            extract_pdf: Some(false),
+            max_pdf_pages: None,
+        })
+        .unwrap_err();
+        assert!(err.contains("Blocked internal hostname"));
         let _ = handle.join();
     }
 }

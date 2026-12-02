@@ -5662,6 +5662,7 @@ export {
   isLoopbackHostname,
   normalizeProxyUrl,
   runWithProxy,
+  resolveWebProxy,
   webFetch,
   formatSeconds,
   readExecError,

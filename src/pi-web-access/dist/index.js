@@ -68,7 +68,7 @@ import {
   toRequestHeaders,
   touchClones,
   webFetch
-} from "./chunk-K7TPGNKG.js";
+} from "./chunk-K2LBCV6M.js";
 import {
   ALL_SEARCH_PROVIDERS,
   AmbiguousModelError,
@@ -7667,7 +7667,7 @@ function expandQueryString(query) {
 }
 var extractModulePromise;
 async function fetchAllContent(urls, signal, options) {
-  const extractModule = await (extractModulePromise ??= import("./chunk-DP4YI7CM.js"));
+  const extractModule = await (extractModulePromise ??= import("./chunk-RKZMHGMG.js"));
   return extractModule.fetchAllContent(urls, signal, options);
 }
 async function fetchUncoveredContent(urls, provided, fetchPages) {
