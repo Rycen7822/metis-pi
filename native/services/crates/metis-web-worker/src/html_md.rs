@@ -410,18 +410,18 @@ fn parse_html(input: &str) -> Dom {
                     if let Some(q_rel) = memchr(quote, &bytes[i..]) {
                         let raw_val = &input[val_start..i + q_rel];
                         i = i + q_rel + 1;
-                        decode_entities(raw_val)
+                        decode_entities_attr(raw_val)
                     } else {
                         let raw_val = &input[val_start..];
                         i = len;
-                        decode_entities(raw_val)
+                        decode_entities_attr(raw_val)
                     }
                 } else {
                     let val_start = i;
                     while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
                         i += 1;
                     }
-                    decode_entities(&input[val_start..i])
+                    decode_entities_attr(&input[val_start..i])
                 }
             } else {
                 String::new()
@@ -752,6 +752,14 @@ fn pop_matching_tag(dom: &Dom, stack: &mut Vec<usize>, tag: &str) {
 // ---------------------------------------------------------------------------
 
 pub fn decode_entities(input: &str) -> String {
+    decode_entities_with_mode(input, false)
+}
+
+fn decode_entities_attr(input: &str) -> String {
+    decode_entities_with_mode(input, true)
+}
+
+fn decode_entities_with_mode(input: &str, in_attribute: bool) -> String {
     if !input.contains('&') {
         return input.to_string();
     }
@@ -767,15 +775,85 @@ pub fn decode_entities(input: &str) -> String {
         };
         out.push_str(&input[pos..pos + rel]);
         let amp = pos + rel;
-        let search_end = (amp + 32).min(len);
-        if let Some(semi_rel) = memchr(b';', &bytes[amp + 1..search_end]) {
-            let entity = &input[amp + 1..amp + 1 + semi_rel];
-            if let Some(decoded) = decode_single_entity(entity) {
-                out.push_str(&decoded);
-                pos = amp + 1 + semi_rel + 1;
+
+        // 1. Numeric character reference: &#... or &#x... (semicolon optional per HTML5)
+        if amp + 1 < len && bytes[amp + 1] == b'#' {
+            let (is_hex, digit_start) =
+                if amp + 2 < len && matches!(bytes[amp + 2], b'x' | b'X') {
+                    (true, amp + 3)
+                } else {
+                    (false, amp + 2)
+                };
+            let mut idx = digit_start;
+            let mut code: u32 = 0;
+            while idx < len {
+                let b = bytes[idx];
+                let digit = if is_hex {
+                    match b {
+                        b'0'..=b'9' => Some((b - b'0') as u32),
+                        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+                        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+                        _ => None,
+                    }
+                } else if b.is_ascii_digit() {
+                    Some((b - b'0') as u32)
+                } else {
+                    None
+                };
+                let Some(d) = digit else {
+                    break;
+                };
+                let radix = if is_hex { 16 } else { 10 };
+                code = code.saturating_mul(radix).saturating_add(d).min(0x11_0000);
+                idx += 1;
+            }
+            if idx > digit_start {
+                out.push(map_numeric_entity(code, in_attribute));
+                pos = if idx < len && bytes[idx] == b';' {
+                    idx + 1
+                } else {
+                    idx
+                };
+                continue;
+            }
+        } else if amp + 1 < len && bytes[amp + 1].is_ascii_alphabetic() {
+            // 2. Named character reference: try full ';'-terminated match first, then legacy prefix
+            let max_end = (amp + 1 + 32).min(len);
+            let mut name_end = amp + 1;
+            while name_end < max_end && bytes[name_end].is_ascii_alphanumeric() {
+                name_end += 1;
+            }
+            let name = &input[amp + 1..name_end];
+            if name_end < len && bytes[name_end] == b';' {
+                if let Some(decoded) = lookup_named_entity(name, in_attribute) {
+                    out.push_str(decoded);
+                    pos = name_end + 1;
+                    continue;
+                }
+            }
+            let max_legacy = name.len().min(6);
+            let mut matched = None;
+            for plen in (2..=max_legacy).rev() {
+                let prefix = &name[..plen];
+                if crate::entities::is_legacy_html5_entity(prefix) {
+                    let next_byte = bytes.get(amp + 1 + plen).copied();
+                    let blocked_in_attr = in_attribute
+                        && next_byte.is_some_and(|b| b == b'=' || b.is_ascii_alphanumeric());
+                    if !blocked_in_attr {
+                        if let Some(decoded) = lookup_named_entity(prefix, in_attribute) {
+                            matched = Some((plen, decoded));
+                        }
+                    }
+                    break;
+                }
+            }
+            if let Some((plen, decoded)) = matched {
+                out.push_str(decoded);
+                pos = amp + 1 + plen;
                 continue;
             }
         }
+
         out.push('&');
         pos = amp + 1;
     }
@@ -783,35 +861,18 @@ pub fn decode_entities(input: &str) -> String {
     out
 }
 
-fn decode_single_entity(entity: &str) -> Option<String> {
-    if entity.is_empty() {
-        return None;
+fn lookup_named_entity(entity: &str, in_attribute: bool) -> Option<&'static str> {
+    if !in_attribute {
+        match entity {
+            "nbsp" | "ensp" | "emsp" | "thinsp" => return Some(" "),
+            "shy" => return Some(""),
+            _ => {}
+        }
     }
-    if let Some(num) = entity.strip_prefix('#') {
-        let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X')) {
-            if hex.is_empty() || hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return None;
-            }
-            u32::from_str_radix(hex, 16).ok()?
-        } else {
-            if num.is_empty() || num.len() > 7 || !num.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            num.parse::<u32>().ok()?
-        };
-        let ch = map_numeric_entity(code);
-        return Some(ch.to_string());
-    }
-
-    let s = match entity {
-        "nbsp" | "ensp" | "emsp" | "thinsp" => " ",
-        "shy" => "",
-        _ => crate::entities::lookup_html5_entity(entity)?,
-    };
-    Some(s.to_string())
+    crate::entities::lookup_html5_entity(entity)
 }
 
-fn map_numeric_entity(code: u32) -> char {
+fn map_numeric_entity(code: u32, in_attribute: bool) -> char {
     match code {
         0x00 => '\u{FFFD}',
         0x80 => '\u{20AC}',
@@ -841,7 +902,7 @@ fn map_numeric_entity(code: u32) -> char {
         0x9C => '\u{0153}',
         0x9E => '\u{017E}',
         0x9F => '\u{0178}',
-        0x00A0 => ' ',
+        0x00A0 if !in_attribute => ' ',
         other => char::from_u32(other).unwrap_or('\u{FFFD}'),
     }
 }
@@ -2752,19 +2813,34 @@ mod tests {
             decode_entities("می&zwnj;روم 👩&zwj;💻 soft&shy;hyphen"),
             "می\u{200C}روم 👩\u{200D}💻 softhyphen"
         );
+        assert_eq!(
+            decode_entities("Brand: AT&ampT. Copyright: &copy 2026. Price: &#36 100. &notin; &notit;"),
+            "Brand: AT&T. Copyright: \u{00A9} 2026. Price: $ 100. \u{2209} \u{00AC}it;"
+        );
+        assert_eq!(
+            decode_entities_attr("/search?a=1&copy=2&ampb=3&amp;c=4&reg 5&#36 6"),
+            "/search?a=1&copy=2&ampb=3&c=4\u{00AE} 5$ 6"
+        );
         let prose = concat!(
             "Measurements of 10 &micro;m with a &equiv; b and joiners می&zwnj;روم 👩&zwj;💻 ",
-            "appear in technical articles. "
+            "Brand: AT&ampT. Copyright: &copy 2026. Price: &#36 100. "
         )
         .repeat(12);
         let html = format!(
-            "<!doctype html><html><head><title>Units</title></head><body><main><article><p>{prose}</p></article></main></body></html>"
+            concat!(
+                "<!doctype html><html><head><title>Units</title></head><body><main><article>",
+                "<p>{} <a href=\"/search?a=1&copy=2&amp;b=3\">Search</a></p>",
+                "</article></main></body></html>"
+            ),
+            prose
         );
         let res = extract_html(&html, "https://example.com/units", None);
         assert!(res.useful);
         assert!(res.content.contains("10 \u{00B5}m"));
         assert!(res.content.contains("a \u{2261} b"));
         assert!(res.content.contains("می\u{200C}روم 👩\u{200D}💻"));
+        assert!(res.content.contains("Brand: AT&T. Copyright: \u{00A9} 2026. Price: $ 100."));
+        assert!(res.content.contains("[Search](https://example.com/search?a=1&copy=2&b=3)"));
         assert!(!res.content.contains("&micro;"));
         assert!(!res.content.contains("&equiv;"));
         assert!(!res.content.contains("&zwj;"));
