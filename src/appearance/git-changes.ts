@@ -280,10 +280,20 @@ function createGitWorker(): { exec: GitExec; dispose(): Promise<void> } {
         const current = client;
         const signal = clientAbort?.signal;
         try {
+          const callerEnv: Record<string, string> = {};
+          for (const [key, value] of Object.entries(process.env)) {
+            if (typeof value === "string") callerEnv[key] = value;
+          }
+          if (env) {
+            for (const [key, value] of Object.entries(env)) {
+              if (typeof value === "string") callerEnv[key] = value;
+            }
+          }
           const result = await current.request<GitExecResult>("git_exec", {
             args: [...args],
             cwd,
-            ...(env ? { env } : {}),
+            env: callerEnv,
+            replace_env: true,
             timeout_ms: GIT_EXEC_TIMEOUT_MS,
             max_buffer: 8 * 1024 * 1024,
           }, signal);

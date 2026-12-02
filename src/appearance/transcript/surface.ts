@@ -19,7 +19,11 @@ function writeDiffBytes(change: WriteDiff): number {
 }
 
 /** Main and embedded transcripts share the event rules, never their state. */
-export function createTranscriptSurface(colorLevel: ColorLevel, sourceInfoFor: (name: string) => unknown) {
+export function createTranscriptSurface(
+  colorLevel: ColorLevel,
+  sourceInfoFor: (name: string) => unknown,
+  onWriteChange?: (toolCallId: string) => void,
+) {
   const transcript = new TranscriptState();
   const tracker = new WriteDiffTracker();
   const codemodeViews = new CodemodeViewStore();
@@ -81,7 +85,10 @@ export function createTranscriptSurface(colorLevel: ColorLevel, sourceInfoFor: (
           sourceInfoFor(event.toolName),
           event.isError,
           asyncChange => {
-            if (gen === sessionGeneration) recordWriteChange(event.toolCallId, asyncChange);
+            if (gen === sessionGeneration) {
+              recordWriteChange(event.toolCallId, asyncChange);
+              onWriteChange?.(event.toolCallId);
+            }
           },
         );
         if (change) recordWriteChange(event.toolCallId, change);

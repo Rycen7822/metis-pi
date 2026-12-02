@@ -2,6 +2,7 @@
 use std::collections::HashSet;
 use std::collections::HashMap;
 use std::io::Read;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -15,6 +16,8 @@ pub struct GitExecRequest {
     pub cwd: String,
     #[serde(default)]
     pub env: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub replace_env: bool,
     pub timeout_ms: u64,
     pub max_buffer: usize,
 }
@@ -232,8 +235,63 @@ fn kill_and_reap(child: &mut Child, pid: u32) {
     let _ = child.wait();
 }
 
+fn resolve_git_from_env(env_map: &HashMap<String, String>) -> PathBuf {
+    let path_val = env_map
+        .iter()
+        .find(|(k, _)| {
+            #[cfg(windows)]
+            {
+                k.eq_ignore_ascii_case("PATH")
+            }
+            #[cfg(not(windows))]
+            {
+                k.as_str() == "PATH"
+            }
+        })
+        .map(|(_, v)| v.as_str());
+    let Some(path_str) = path_val else {
+        return PathBuf::from("git");
+    };
+    #[cfg(windows)]
+    let candidates = ["git.exe", "git.cmd", "git.bat", "git"];
+    #[cfg(not(windows))]
+    let candidates = ["git"];
+    for dir in std::env::split_paths(path_str) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in candidates {
+            let full = dir.join(name);
+            if full.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(meta) = std::fs::metadata(&full) {
+                        if meta.permissions().mode() & 0o111 != 0 {
+                            return full;
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    return full;
+                }
+            }
+        }
+    }
+    PathBuf::from("git")
+}
+
 pub fn run_git_exec(req: GitExecRequest, active: &Arc<ActiveChildren>) -> GitExecResult {
-    let mut cmd = Command::new("git");
+    let program = if req.replace_env {
+        req.env
+            .as_ref()
+            .map(resolve_git_from_env)
+            .unwrap_or_else(|| PathBuf::from("git"))
+    } else {
+        PathBuf::from("git")
+    };
+    let mut cmd = Command::new(&program);
     cmd.arg("--no-optional-locks")
         .args(&req.args)
         .current_dir(&req.cwd)
@@ -241,6 +299,9 @@ pub fn run_git_exec(req: GitExecRequest, active: &Arc<ActiveChildren>) -> GitExe
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
 
+    if req.replace_env {
+        cmd.env_clear();
+    }
     if let Some(ref env_map) = req.env {
         cmd.envs(env_map);
     }
@@ -431,6 +492,7 @@ mod tests {
                 args: vec!["init".into(), "-q".into()],
                 cwd: dir.to_string_lossy().into_owned(),
                 env: None,
+                replace_env: false,
                 timeout_ms: 5_000,
                 max_buffer: 1024 * 1024,
             },
@@ -450,6 +512,7 @@ mod tests {
                 ],
                 cwd: dir.to_string_lossy().into_owned(),
                 env: None,
+                replace_env: false,
                 timeout_ms: 5_000,
                 max_buffer: 1024 * 1024,
             },
@@ -473,6 +536,7 @@ mod tests {
                 args: vec!["--version".into()],
                 cwd: cwd.clone(),
                 env: None,
+                replace_env: false,
                 timeout_ms: 5_000,
                 max_buffer: 4,
             },
@@ -488,6 +552,7 @@ mod tests {
                 args: vec!["status".into()],
                 cwd: "/nonexistent/metis-helper-missing-dir".into(),
                 env: None,
+                replace_env: false,
                 timeout_ms: 5_000,
                 max_buffer: 1024,
             },
@@ -507,6 +572,7 @@ mod tests {
                 ],
                 cwd,
                 env: None,
+                replace_env: false,
                 timeout_ms: 150,
                 max_buffer: 1024,
             },
@@ -515,5 +581,42 @@ mod tests {
         assert!(!timed.ok);
         assert_eq!(timed.code, None);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_env_uses_caller_path_and_clears_inherited_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let active = Arc::new(ActiveChildren::default());
+        let dir = std::env::temp_dir().join(format!(
+            "metis-helper-git-env-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wrapper = dir.join("git");
+        fs::write(&wrapper, "#!/bin/sh\nprintf 'wrapper:%s:%s' \"$CALLER_TAG\" \"$DAEMON_ONLY\"\n").unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+        unsafe { std::env::set_var("DAEMON_ONLY", "leaked") };
+        let mut caller_env = HashMap::new();
+        caller_env.insert("PATH".into(), dir.to_string_lossy().into_owned());
+        caller_env.insert("CALLER_TAG".into(), "second-process".into());
+        let res = run_git_exec(
+            GitExecRequest {
+                args: vec!["status".into()],
+                cwd: dir.to_string_lossy().into_owned(),
+                env: Some(caller_env),
+                replace_env: true,
+                timeout_ms: 5_000,
+                max_buffer: 1024,
+            },
+            &active,
+        );
+        unsafe { std::env::remove_var("DAEMON_ONLY") };
+        let _ = fs::remove_dir_all(&dir);
+        assert!(res.ok);
+        assert_eq!(res.stdout, "wrapper:second-process:");
     }
 }

@@ -79,7 +79,14 @@ export function activate(pi: AppearanceAPI, bindings: Bindings): { whenReady(): 
   let replyEndedAt: number | undefined;
   let pendingSafetyNotice: string | undefined;
   const replyTimes = new WeakMap<object, number>();
-  const surface = createTranscriptSurface(bindings.colorLevel ?? detectColorLevel(), sourceInfoFor);
+  const surface = createTranscriptSurface(
+    bindings.colorLevel ?? detectColorLevel(),
+    sourceInfoFor,
+    toolCallId => {
+      handle?.refreshToolCall?.(toolCallId);
+      requestRender();
+    },
+  );
   const { transcript, codemodeViews, session } = surface;
 
   const hostData = new HostData();
