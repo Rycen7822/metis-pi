@@ -27,6 +27,7 @@ pub enum Operation {
     Progress(HandleParams),
     WaitForScan(WaitForScanParams),
     Health(HealthParams),
+    Ping,
     Shutdown,
 }
 
@@ -74,6 +75,7 @@ impl Request {
             "progress" => Operation::Progress(decode(request_id, &raw.op, params)?),
             "wait_for_scan" => Operation::WaitForScan(decode(request_id, &raw.op, params)?),
             "health" => Operation::Health(decode(request_id, &raw.op, params)?),
+            "ping" => Operation::Ping,
             "shutdown" => Operation::Shutdown,
             other => return Err((request_id, format!("Unknown search daemon op: {other}"))),
         };
@@ -262,6 +264,15 @@ impl Response {
 #[serde(rename_all = "camelCase")]
 pub struct CreateData {
     pub handle: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PingData {
+    pub pid: u32,
+    pub active_handles: usize,
+    pub shared_workspaces: usize,
+    pub cache_budget_mb: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

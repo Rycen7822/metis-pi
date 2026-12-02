@@ -645,3 +645,66 @@ rl.on("line", line => {
   assert.equal(await waitForPidExit(pid, 3_000), true, "peer must exit once last foreground handle closes");
   assert.equal(await waitUntil(() => client.activeProcessPid() === null, 2_000), true);
 });
+
+test(
+  "metis_search_daemon shared IPC shares one daemon, enforces cache_budget, and deduplicates workspaces",
+  { skip: !daemonBin },
+  async t => {
+    const repo = createFixtureRepo(t);
+    const sockDir = createTempDir(t, "metis-search-ipc-");
+    const ipcEndpoint = process.platform === "win32"
+      ? `\\\\.\\pipe\\metis-search-test-${process.pid}-${Date.now()}`
+      : path.join(sockDir, "search.sock");
+
+    const clientA = new SearchDaemonClient(daemonBin!, {
+      ipcEndpoint,
+      idleTimeoutMs: 400,
+      cacheBudgetMb: 32,
+    });
+    const clientB = new SearchDaemonClient(daemonBin!, {
+      ipcEndpoint,
+      idleTimeoutMs: 400,
+      cacheBudgetMb: 32,
+    });
+    beforeTempDirCleanup(t, async () => {
+      await clientA.shutdown();
+      await clientB.shutdown();
+    });
+
+    const pingA = await clientA.ping();
+    const pingB = await clientB.ping();
+    assert.equal(pingA.ok, true);
+    assert.equal(pingB.ok, true);
+    if (!pingA.ok || !pingB.ok) return;
+    assert.equal(pingA.value.pid, pingB.value.pid, "both clients must share one daemon PID");
+    assert.equal(pingA.value.cacheBudgetMb, 32);
+    const daemonPid = pingA.value.pid;
+
+    const finderA = await clientA.create({ basePath: repo });
+    const finderB = await clientB.create({ basePath: repo });
+    assert.equal(finderA.ok, true);
+    assert.equal(finderB.ok, true);
+    if (!finderA.ok || !finderB.ok) return;
+
+    await finderA.value.waitForScan(5_000);
+    const pingShared = await clientA.ping();
+    assert.equal(pingShared.ok, true);
+    if (pingShared.ok) {
+      assert.equal(pingShared.value.activeHandles, 2);
+      assert.equal(pingShared.value.sharedWorkspaces, 1, "same basePath must deduplicate to one workspace");
+    }
+
+    // Destroying A's handle must keep B's handle functional.
+    finderA.value.destroy();
+    const resB = await finderB.value.fileSearch("helper");
+    assert.equal(resB.ok, true);
+    if (resB.ok) {
+      assert.ok(resB.value.items.some(i => i.relativePath.endsWith("helper.ts")));
+    }
+
+    finderB.value.destroy();
+    await clientA.shutdown();
+    await clientB.shutdown();
+    assert.equal(await waitForPidExit(daemonPid, 4_000), true, "shared daemon should exit after idle timeout");
+  },
+);

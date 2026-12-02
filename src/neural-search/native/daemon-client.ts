@@ -1,7 +1,10 @@
 // Out-of-process async client for `metis_search_daemon` (NDJSON over stdio),
 // plus an async adapter around the legacy synchronous FFI finder.
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
+import { createConnection, type Socket } from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -22,7 +25,9 @@ import {
 export const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 export const MAX_REQUEST_FRAME_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
+export const DEFAULT_CACHE_BUDGET_MB = 32;
 export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
+const DAEMON_READY_TIMEOUT_MS = 5_000;
 const MAX_STDERR_BYTES = 8 * 1024;
 const SHUTDOWN_SIGTERM_MS = 1_500;
 const SHUTDOWN_SIGKILL_MS = 500;
@@ -49,6 +54,8 @@ export interface DaemonClientOptions {
   maxFrameBytes?: number;
   handshakeTimeoutMs?: number;
   cleanupTimeoutMs?: number;
+  ipcEndpoint?: string;
+  cacheBudgetMb?: number;
 }
 
 export interface SendOptions {
@@ -75,8 +82,19 @@ interface PendingCall {
   cleanup?: () => void;
 }
 
+interface DaemonTransport {
+  readonly kind: "stdio" | "ipc";
+  readonly pid: number | null;
+  readonly writable: boolean;
+  write(chunk: string, cb: (error?: Error | null) => void): void;
+  end(chunk?: string): void;
+  destroy(): void;
+  kill?(signal: NodeJS.Signals): void;
+  setRef(keepAlive: boolean): void;
+}
+
 interface DaemonProcess {
-  readonly child: ChildProcessWithoutNullStreams;
+  readonly transport: DaemonTransport;
   readonly pending: Map<number, PendingCall>;
   readonly abandonedCreates: Set<number>;
   readonly exitPromise: Promise<void>;
@@ -130,6 +148,101 @@ export function resolveDaemonBinaryPath(): string | null {
   if (!relative) return null;
   const candidate = fileURLToPath(new URL(relative, import.meta.url));
   return isExistingFile(candidate) ? candidate : null;
+}
+
+/** Computes a per-user, version-hash-isolated IPC endpoint for the shared `metis_search_daemon`. */
+export function resolveSharedSearchEndpoint(binaryPath: string): string {
+  let versionTag = binaryPath;
+  try {
+    const st = statSync(binaryPath);
+    versionTag = `${binaryPath}:${st.size}:${Math.trunc(st.mtimeMs)}`;
+  } catch {
+    // Fall back to path-only identity if stat fails.
+  }
+  const hash = createHash("sha256").update(versionTag).digest("hex").slice(0, 12);
+  if (process.platform === "win32") {
+    const user = process.env.USERNAME || process.env.USER || "user";
+    const userHash = createHash("sha256").update(user).digest("hex").slice(0, 8);
+    return `\\\\.\\pipe\\metis-pi-search-${userHash}-${hash}`;
+  }
+  const runtimeDir = process.env.XDG_RUNTIME_DIR;
+  const baseDir = runtimeDir
+    ? path.join(runtimeDir, "metis-pi")
+    : path.join(os.tmpdir(), `metis-pi-${typeof process.getuid === "function" ? process.getuid() : "user"}`);
+  return path.join(baseDir, `search-${hash}.sock`);
+}
+
+function connectSocketOnce(endpoint: string): Promise<Socket> {
+  return new Promise<Socket>((resolve, reject) => {
+    const socket = createConnection(endpoint);
+    const onConnect = () => {
+      socket.off("error", onError);
+      resolve(socket);
+    };
+    const onError = (error: Error) => {
+      socket.off("connect", onConnect);
+      socket.destroy();
+      reject(error);
+    };
+    socket.once("connect", onConnect);
+    socket.once("error", onError);
+  });
+}
+
+function spawnDetachedSearchIpcDaemon(
+  binaryPath: string,
+  endpoint: string,
+  idleTimeoutMs: number,
+  cacheBudgetMb: number,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve();
+    };
+    const child = spawn(
+      binaryPath,
+      [
+        "--serve-ipc", endpoint,
+        "--idle-timeout-ms", String(idleTimeoutMs),
+        "--cache-budget-mb", String(cacheBudgetMb),
+        "--notify-ready",
+      ],
+      { detached: true, stdio: ["ignore", "pipe", "ignore"], windowsHide: true },
+    );
+    const timer = setTimeout(() => {
+      child.stdout?.destroy();
+      child.unref();
+      finish(new Error("Timed out waiting for metis_search_daemon IPC startup"));
+    }, DAEMON_READY_TIMEOUT_MS);
+    timer.unref();
+    child.once("error", error => {
+      child.stdout?.destroy();
+      finish(error);
+    });
+    let buf = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      buf += chunk;
+      if (buf.includes("READY")) {
+        child.stdout.destroy();
+        child.unref();
+        finish();
+      }
+    });
+    child.stdout.once("end", () => {
+      child.unref();
+      finish();
+    });
+    child.once("exit", () => {
+      child.stdout?.destroy();
+      finish();
+    });
+  });
 }
 
 /** Wrap a synchronous legacy FFI finder behind the async interface. */
@@ -238,6 +351,10 @@ export class SearchDaemonClient {
   private readonly maxFrameBytes: number;
   private readonly handshakeTimeoutMs: number;
   private readonly cleanupTimeoutMs: number;
+  private readonly ipcEndpoint: string | undefined;
+  private readonly cacheBudgetMb: number;
+  private ipcDisabled = false;
+  private connectingIpc: Promise<DaemonProcess> | null = null;
   private current: DaemonProcess | null = null;
   private readonly retiring = new Set<DaemonProcess>();
   private nextRequestId = 1;
@@ -247,6 +364,8 @@ export class SearchDaemonClient {
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.maxFrameBytes = options.maxFrameBytes ?? MAX_FRAME_BYTES;
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    this.ipcEndpoint = options.ipcEndpoint;
+    this.cacheBudgetMb = options.cacheBudgetMb ?? DEFAULT_CACHE_BUDGET_MB;
     const defaultCleanupMs = this.handshakeTimeoutMs > 0
       ? Math.min(this.handshakeTimeoutMs, SHUTDOWN_SIGTERM_MS)
       : SHUTDOWN_SIGTERM_MS;
@@ -256,8 +375,22 @@ export class SearchDaemonClient {
   /** PID of the currently live daemon process, or null when idle/not spawned. */
   activeProcessPid(): number | null {
     return this.current && !this.current.exited && !this.current.shuttingDown
-      ? (this.current.child.pid ?? null)
+      ? this.current.transport.pid
       : null;
+  }
+
+  async ping(): Promise<Result<{ pid: number; activeHandles: number; sharedWorkspaces: number; cacheBudgetMb: number }>> {
+    try {
+      const proc = await this.ensureProcessAsync();
+      const outcome = await this.send(proc, "ping", {});
+      if (!outcome.ok) return err(outcome.error);
+      return {
+        ok: true,
+        value: outcome.data as { pid: number; activeHandles: number; sharedWorkspaces: number; cacheBudgetMb: number },
+      };
+    } catch (error) {
+      return err(error instanceof Error ? error.message : String(error));
+    }
   }
 
   async create(options: InitOptions): Promise<Result<AsyncFileFinderApi>> {
@@ -275,7 +408,7 @@ export class SearchDaemonClient {
     }
     let proc: DaemonProcess;
     try {
-      proc = this.ensureProcess();
+      proc = await this.ensureProcessAsync();
     } catch (error) {
       return { result: err(error instanceof Error ? error.message : String(error)), startupFailed: true };
     }
@@ -359,7 +492,7 @@ export class SearchDaemonClient {
     if (Buffer.byteLength(payload, "utf8") > maxRequestBytes) {
       return Promise.reject(new Error("Search request exceeds maximum transport frame size."));
     }
-    if (!proc.child.stdin.writable) {
+    if (!proc.transport.writable) {
       return Promise.reject(new Error("Search daemon stdin is closed."));
     }
     return new Promise<RpcOutcome>((resolve, reject) => {
@@ -377,7 +510,7 @@ export class SearchDaemonClient {
       proc.pending.set(requestId, entry);
       this.updateRef(proc);
       try {
-        proc.child.stdin.write(payload, "utf8", writeError => {
+        proc.transport.write(payload, writeError => {
           if (!writeError) return;
           const pending = proc.pending.get(requestId);
           if (!pending) return;
@@ -444,18 +577,117 @@ export class SearchDaemonClient {
     }));
   }
 
-  private ensureProcess(): DaemonProcess {
+  private async ensureProcessAsync(): Promise<DaemonProcess> {
     if (this.current && !this.current.exited && !this.current.shuttingDown) {
       return this.current;
     }
-    const child = spawn(this.binaryPath, ["--idle-timeout-ms", String(this.idleTimeoutMs)], {
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
+    if (this.ipcEndpoint && !this.ipcDisabled) {
+      if (this.connectingIpc) return this.connectingIpc;
+      const endpoint = this.ipcEndpoint;
+      const connecting = (async () => {
+        try {
+          let socket: Socket;
+          try {
+            socket = await connectSocketOnce(endpoint);
+          } catch {
+            await spawnDetachedSearchIpcDaemon(this.binaryPath, endpoint, this.idleTimeoutMs, this.cacheBudgetMb);
+            socket = await connectSocketOnce(endpoint);
+          }
+          return this.wrapIpcSocket(socket);
+        } catch {
+          this.ipcDisabled = true;
+          return this.ensureStdioProcess();
+        }
+      })();
+      this.connectingIpc = connecting;
+      try {
+        return await connecting;
+      } finally {
+        if (this.connectingIpc === connecting) this.connectingIpc = null;
+      }
+    }
+    return this.ensureStdioProcess();
+  }
+
+  private wrapIpcSocket(socket: Socket): DaemonProcess {
     let resolveExit!: () => void;
     const exitPromise = new Promise<void>(resolve => { resolveExit = resolve; });
+    const transport: DaemonTransport = {
+      kind: "ipc",
+      pid: null,
+      get writable() { return !socket.destroyed && socket.writable; },
+      write(chunk, cb) { socket.write(chunk, "utf8", cb); },
+      end(chunk) {
+        if (chunk !== undefined) socket.end(chunk, "utf8");
+        else socket.end();
+      },
+      destroy() { socket.destroy(); },
+      setRef(keepAlive) {
+        if (socket.destroyed) return;
+        if (keepAlive) socket.ref();
+        else socket.unref();
+      },
+    };
     const proc: DaemonProcess = {
-      child,
+      transport,
+      pending: new Map(),
+      abandonedCreates: new Set(),
+      exitPromise,
+      resolveExit,
+      lineChunks: [],
+      lineBytes: 0,
+      stderrChunks: [],
+      stderrBytes: 0,
+      activeHandles: 0,
+      inFlightCreates: 0,
+      shutdownWaiters: 0,
+      handshakeSucceeded: false,
+      shutdownWhenDrained: false,
+      shuttingDown: false,
+      exited: false,
+      closed: false,
+    };
+    this.current = proc;
+    socket.on("data", (chunk: Buffer) => this.onStdoutChunk(proc, chunk));
+    socket.on("error", error => {
+      if (!proc.shuttingDown && !proc.exited) {
+        this.failProcess(proc, new Error(`Search daemon IPC error: ${error.message}`, { cause: error }));
+      }
+    });
+    socket.once("close", () => this.onProcessExit(proc, 0, null));
+    this.updateRef(proc);
+    return proc;
+  }
+
+  private ensureStdioProcess(): DaemonProcess {
+    if (this.current && !this.current.exited && !this.current.shuttingDown) {
+      return this.current;
+    }
+    const child = spawn(
+      this.binaryPath,
+      ["--idle-timeout-ms", String(this.idleTimeoutMs), "--cache-budget-mb", String(this.cacheBudgetMb)],
+      {
+        stdio: ["pipe", "pipe", "pipe"],
+        windowsHide: true,
+      },
+    );
+    let resolveExit!: () => void;
+    const exitPromise = new Promise<void>(resolve => { resolveExit = resolve; });
+    const transport: DaemonTransport = {
+      kind: "stdio",
+      get pid() { return child.pid ?? null; },
+      get writable() { return child.stdin.writable; },
+      write(chunk, cb) { child.stdin.write(chunk, "utf8", cb); },
+      end(chunk) {
+        if (chunk !== undefined) child.stdin.end(chunk, "utf8");
+        else child.stdin.end();
+      },
+      destroy() { child.stdin.destroy(); },
+      kill(signal) { child.kill(signal); },
+      setRef(keepAlive) { setProcessRef(child, keepAlive); },
+    };
+    const proc: DaemonProcess = {
+      transport,
       pending: new Map(),
       abandonedCreates: new Set(),
       exitPromise,
@@ -527,7 +759,7 @@ export class SearchDaemonClient {
     const keepAlive = !proc.closed
       && (proc.shutdownWaiters > 0
         || (!proc.exited && !proc.shuttingDown && (proc.inFlightCreates > 0 || this.hasForegroundPending(proc))));
-    setProcessRef(proc.child, keepAlive);
+    proc.transport.setRef(keepAlive);
   }
 
   private onStdoutChunk(proc: DaemonProcess, chunk: Buffer): void {
@@ -617,7 +849,10 @@ export class SearchDaemonClient {
   private terminateFailedProcess(proc: DaemonProcess, reason: Error): void {
     if (!proc.closed) this.retiring.add(proc);
     this.failProcess(proc, reason);
-    try { proc.child.kill("SIGKILL"); } catch { /* already exited */ }
+    try {
+      if (proc.transport.kill) proc.transport.kill("SIGKILL");
+      else proc.transport.destroy();
+    } catch { /* already exited */ }
   }
 
   private failProcess(proc: DaemonProcess, reason: Error): void {
@@ -652,19 +887,28 @@ export class SearchDaemonClient {
     if (this.current === proc) this.current = null;
     this.updateRef(proc);
     try {
-      if (proc.child.stdin.writable) {
+      if (proc.transport.writable) {
         const payload = `${JSON.stringify({ request_id: this.nextRequestId++, op: "shutdown" })}\n`;
-        proc.child.stdin.end(payload, "utf8");
+        proc.transport.end(payload);
+      } else {
+        proc.transport.destroy();
       }
     } catch {
-      /* Stdin may already be closed. */
+      /* Transport may already be closed. */
+    }
+    if (proc.transport.kind === "ipc") {
+      proc.termTimer = setTimeout(() => {
+        if (!proc.closed) proc.transport.destroy();
+      }, SHUTDOWN_SIGKILL_MS);
+      proc.termTimer.unref();
+      return;
     }
     proc.termTimer = setTimeout(() => {
       if (proc.exited) return;
-      try { proc.child.kill("SIGTERM"); } catch { /* already exited */ }
+      try { proc.transport.kill?.("SIGTERM"); } catch { /* already exited */ }
       proc.killTimer = setTimeout(() => {
         if (proc.exited) return;
-        try { proc.child.kill("SIGKILL"); } catch { /* already exited */ }
+        try { proc.transport.kill?.("SIGKILL"); } catch { /* already exited */ }
       }, SHUTDOWN_SIGKILL_MS);
       proc.killTimer.unref();
     }, SHUTDOWN_SIGTERM_MS);
@@ -812,7 +1056,13 @@ export function isDaemonBinaryFailed(binaryPath: string): boolean {
 export function getSharedDaemonClient(binaryPath: string): SearchDaemonClient {
   let client = sharedClients.get(binaryPath);
   if (!client) {
-    client = new SearchDaemonClient(binaryPath);
+    const useIpc =
+      process.env.METIS_SEARCH_NO_DAEMON !== "1" &&
+      process.env.METIS_SEARCH_DAEMON_BIN === undefined;
+    client = new SearchDaemonClient(
+      binaryPath,
+      useIpc ? { ipcEndpoint: resolveSharedSearchEndpoint(binaryPath) } : {},
+    );
     sharedClients.set(binaryPath, client);
   }
   return client;
