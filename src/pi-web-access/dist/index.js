@@ -3106,6 +3106,40 @@ function decodeResultUrl(href) {
 function isDuckDuckGoAvailable() {
   return true;
 }
+function decodeHtmlEntities(text) {
+  return text.replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16))).replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number.parseInt(dec, 10))).replace(/&quot;/g, '"').replace(/&apos;|&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&");
+}
+function stripHtmlTags(html) {
+  return decodeHtmlEntities(html.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
+}
+function parseDuckDuckGoHtml(html) {
+  const results = [];
+  const containerRe = /<div\b([^>]*\bclass\s*=\s*["'][^"']*\bresult\b[^"']*["'][^>]*)>/gi;
+  const starts = [];
+  let m;
+  while ((m = containerRe.exec(html)) !== null) {
+    const attrs = m[1] ?? "";
+    const classMatch = /\bclass\s*=\s*["']([^"']*)["']/i.exec(attrs);
+    const classes = (classMatch?.[1] ?? "").split(/\s+/);
+    if (!classes.includes("result")) continue;
+    starts.push({ index: m.index, isAd: classes.includes("result--ad") });
+  }
+  for (let i = 0; i < starts.length; i++) {
+    if (starts[i].isAd) continue;
+    const block = html.slice(starts[i].index, starts[i + 1]?.index ?? html.length);
+    const anchorMatch = /<a\b([^>]*\bclass\s*=\s*["'][^"']*\bresult__a\b[^"']*["'][^>]*)>([\s\S]*?)<\/a>/i.exec(block);
+    if (!anchorMatch) continue;
+    const hrefMatch = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(anchorMatch[1] ?? "");
+    const href = decodeHtmlEntities((hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3] ?? "").trim());
+    const title = stripHtmlTags(anchorMatch[2] ?? "");
+    const snippetMatch = /<(?:a|div|span)\b[^>]*\bclass\s*=\s*["'][^"']*\bresult__snippet\b[^"']*["'][^>]*>([\s\S]*?)<\/(?:a|div|span)>/i.exec(
+      block
+    );
+    const snippet = snippetMatch ? stripHtmlTags(snippetMatch[1] ?? "") : "";
+    results.push({ title, href, snippet });
+  }
+  return results;
+}
 async function searchWithDuckDuckGo(query, options = {}) {
   if (options.recencyFilter) throw new SearchUnsupportedFilterError("DuckDuckGo HTML adapter does not support recencyFilter");
   const url = new URL(SEARCH_URL);
@@ -3124,23 +3158,17 @@ async function searchWithDuckDuckGo(query, options = {}) {
       const body = await response.text();
       throw new SearchHttpError(response.status, `DuckDuckGo search error ${response.status}: ${body.slice(0, 300)}`);
     }
-    const { parseHTML } = await import("linkedom");
-    const { document } = parseHTML(await response.text());
+    const parsed = parseDuckDuckGoHtml(await response.text());
     const filters = normalizeDomainFilters(options.domainFilter);
     const results = [];
     const numResults = normalizeSearchResultCount(options.numResults);
     let parseableResults = 0;
-    for (const container of document.querySelectorAll(".result")) {
-      if (container.classList.contains("result--ad")) continue;
-      const anchor = container.querySelector(".result__a");
-      const title = anchor?.textContent?.trim() ?? "";
-      const href = anchor?.getAttribute("href")?.trim() ?? "";
-      const resultUrl = href ? decodeResultUrl(href) : null;
-      if (!title || !resultUrl) continue;
+    for (const item of parsed) {
+      const resultUrl = item.href ? decodeResultUrl(item.href) : null;
+      if (!item.title || !resultUrl) continue;
       parseableResults++;
       if (!matchesDomainFilter(resultUrl, filters)) continue;
-      const snippet = container.querySelector(".result__snippet")?.textContent?.trim() ?? "";
-      results.push({ title, url: resultUrl, snippet });
+      results.push({ title: item.title, url: resultUrl, snippet: item.snippet });
       if (results.length >= numResults) break;
     }
     if (parseableResults === 0) {
@@ -7639,7 +7667,7 @@ function expandQueryString(query) {
 }
 var extractModulePromise;
 async function fetchAllContent(urls, signal, options) {
-  const extractModule = await (extractModulePromise ??= import("./chunk-75CEZJSK.js"));
+  const extractModule = await (extractModulePromise ??= import("./chunk-W6AQFTY5.js"));
   return extractModule.fetchAllContent(urls, signal, options);
 }
 async function fetchUncoveredContent(urls, provided, fetchPages) {
@@ -9644,7 +9672,7 @@ Open manually: ${handle.url}` }],
     widgetUnsubscribe = null;
     if (liveInstances.size === 0) {
       activityMonitor.clear();
-      void import("./chunk-ZWOD66MK.js").then(({ shutdownNativeWebWorker }) => shutdownNativeWebWorker()).catch(() => {
+      void import("./chunk-AYTRXGY5.js").then(({ shutdownNativeWebWorker }) => shutdownNativeWebWorker()).catch(() => {
       });
     }
     widgetVisible = false;

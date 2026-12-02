@@ -131,33 +131,26 @@ test("extractPDFToMarkdown preserves caller cancellation without local fallback"
 	assert.doesNotMatch(child.stdout, /Hello PDF/);
 });
 
-test("extractPDFToMarkdown passes PDF.js errors-only verbosity", () => {
+test("extractPDFToMarkdown fails clearly without loading unpdf when native worker is disabled", () => {
 	const loaderDir = mkdtempSync(join(tmpdir(), "pi-web-access-pdf-loader-"));
-	const loaderPath = join(loaderDir, "unpdf-loader.mjs");
-	writeFileSync(loaderPath, buildUnpdfLoader());
+	const loaderPath = join(loaderDir, "block-unpdf-loader.mjs");
+	writeFileSync(loaderPath, buildBlockUnpdfLoader());
 
 	try {
 		const child = spawnSync(
 			process.execPath,
 			["--experimental-loader", pathToFileURL(loaderPath).href, "--input-type=module"],
 			{
-				input: buildChildScript(extractorUrl, true),
+				input: buildChildScript(extractorUrl, false),
 				encoding: "utf8",
 				maxBuffer: 2 * 1024 * 1024,
-				// Exercise the unpdf fallback specifically to verify PDF.js verbosity options.
 				env: { ...process.env, METIS_WEB_WORKER_BIN: "" },
 			},
 		);
 
-		assert.equal(
-			child.status,
-			0,
-			"PDF verbosity assertion failed in a child process. stderr summary:\n" +
-				errorSummary(child.stderr),
-		);
-
-		const options = JSON.parse(child.stdout.trim().split("\n").at(-1));
-		assert.equal(options.verbosity, 0);
+		assert.notEqual(child.status, 0, "expected failure when native worker is disabled");
+		assert.match(child.stderr, /metis_web_worker.*unavailable/i);
+		assert.doesNotMatch(child.stderr, /unpdf should not load/i);
 	} finally {
 		rmSync(loaderDir, { recursive: true, force: true });
 	}
@@ -170,36 +163,6 @@ function buildBlockUnpdfLoader() {
         throw new Error("unpdf should not load before successful Gemini PDF extraction");
       }
       return nextResolve(specifier, context);
-    }
-  `;
-}
-
-function buildUnpdfLoader() {
-	const unpdfUrl = pathToFileURL(require.resolve("unpdf")).href;
-	return `
-    const unpdfUrl = ${JSON.stringify(unpdfUrl)};
-
-    export function resolve(specifier, context, nextResolve) {
-      if (specifier === "unpdf") {
-        return { url: "pi-web-access:test-unpdf", shortCircuit: true };
-      }
-      return nextResolve(specifier, context);
-    }
-
-    export async function load(url, context, nextLoad) {
-      if (url === "pi-web-access:test-unpdf") {
-        return {
-          format: "module",
-          shortCircuit: true,
-          source:
-            "import * as unpdf from " + JSON.stringify(unpdfUrl) + ";" +
-            "export const getDocumentProxy = (...args) => {" +
-            "  globalThis.__piWebAccessUnpdfOptions = args[1];" +
-            "  return unpdf.getDocumentProxy(...args);" +
-            "};",
-        };
-      }
-      return nextLoad(url, context);
     }
   `;
 }

@@ -2,17 +2,23 @@ import {
   checkSsrfIpWithNativeWorker,
   extractHtmlWithNativeWorker,
   extractPdfWithNativeWorker,
+  fetchAndExtractWithNativeWorker,
   getActiveNativeWebWorkerPid,
   isNativeWebWorkerAvailable,
+  pingSharedWebWorker,
   resolveNativeWebWorkerBin,
+  resolveSharedWebWorkerEndpoint,
   shutdownNativeWebWorker
-} from "./chunk-A2O7737Y.js";
+} from "./chunk-QYMCYJQR.js";
 export {
   checkSsrfIpWithNativeWorker,
   extractHtmlWithNativeWorker,
   extractPdfWithNativeWorker,
+  fetchAndExtractWithNativeWorker,
   getActiveNativeWebWorkerPid,
   isNativeWebWorkerAvailable,
+  pingSharedWebWorker,
   resolveNativeWebWorkerBin,
+  resolveSharedWebWorkerEndpoint,
   shutdownNativeWebWorker
 };

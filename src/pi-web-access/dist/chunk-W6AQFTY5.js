@@ -56,8 +56,10 @@ import {
 } from "./chunk-K7TPGNKG.js";
 import {
   extractHtmlWithNativeWorker,
-  extractPdfWithNativeWorker
-} from "./chunk-A2O7737Y.js";
+  extractPdfWithNativeWorker,
+  fetchAndExtractWithNativeWorker,
+  isNativeWebWorkerAvailable
+} from "./chunk-QYMCYJQR.js";
 import {
   loadWebAccessConfig,
   webCredentialsPath,
@@ -1534,18 +1536,6 @@ function loadPDFConfig() {
     datalabTimeoutMs
   };
 }
-async function getUnpdf() {
-  if (typeof Promise.try !== "function") {
-    const { default: promiseTry } = await import("promise.try");
-    promiseTry.shim();
-  }
-  const [unpdf, pdfjs] = await Promise.all([
-    import("unpdf"),
-    import("unpdf/pdfjs")
-  ]);
-  const { VerbosityLevel } = pdfjs;
-  return { getDocumentProxy: unpdf.getDocumentProxy, VerbosityLevel };
-}
 async function extractPDFToMarkdown(buffer, url, options = {}) {
   const {
     maxPages,
@@ -1610,59 +1600,20 @@ async function extractPDFToMarkdown(buffer, url, options = {}) {
   if (signal?.aborted) {
     throw new DOMException("Aborted", "AbortError");
   }
-  if (nativePdf && nativePdf.supported) {
-    const title2 = nativePdf.title?.trim() || urlTitle;
-    const metaAuthor2 = nativePdf.author?.trim() || void 0;
-    const pagesToExtract2 = Math.min(nativePdf.totalPages, safeMaxPages);
-    const truncated2 = nativePdf.totalPages > safeMaxPages;
-    return writeMarkdownResult({
-      markdownBody: nativePdf.text,
-      title: title2,
-      pages: nativePdf.totalPages,
-      outputDir,
-      filename,
-      url,
-      metaAuthor: metaAuthor2,
-      truncated: truncated2,
-      pagesToExtract: pagesToExtract2
-    });
+  if (!nativePdf) {
+    throw new Error("Native PDF extraction worker (metis_web_worker) is unavailable");
   }
-  const { getDocumentProxy, VerbosityLevel } = await getUnpdf();
-  const pdf = await getDocumentProxy(new Uint8Array(buffer), {
-    verbosity: VerbosityLevel.ERRORS
-  });
-  const metadata = await pdf.getMetadata();
-  const metadataInfo = metadata.info && typeof metadata.info === "object" ? metadata.info : null;
-  const metaTitle = typeof metadataInfo?.Title === "string" ? metadataInfo.Title : void 0;
-  const metaAuthor = typeof metadataInfo?.Author === "string" ? metadataInfo.Author : void 0;
-  const title = metaTitle?.trim() || urlTitle;
-  const pagesToExtract = Math.min(pdf.numPages, safeMaxPages);
-  const truncated = pdf.numPages > safeMaxPages;
-  const pages = [];
-  for (let i = 1; i <= pagesToExtract; i++) {
-    const page = await pdf.getPage(i);
-    const textContent = await page.getTextContent();
-    const pageText = textContent.items.map((item) => {
-      const textItem = item;
-      return textItem.str || "";
-    }).join(" ").replace(/\s+/g, " ").trim();
-    if (pageText) {
-      pages.push({ pageNum: i, text: pageText });
-    }
+  if (!nativePdf.supported) {
+    throw new Error("PDF format is encrypted or unsupported by native local extraction");
   }
-  const bodyLines = [];
-  for (let i = 0; i < pages.length; i++) {
-    if (i > 0) {
-      bodyLines.push("");
-      bodyLines.push(`<!-- Page ${pages[i].pageNum} -->`);
-      bodyLines.push("");
-    }
-    bodyLines.push(pages[i].text);
-  }
+  const title = nativePdf.title?.trim() || urlTitle;
+  const metaAuthor = nativePdf.author?.trim() || void 0;
+  const pagesToExtract = Math.min(nativePdf.totalPages, safeMaxPages);
+  const truncated = nativePdf.totalPages > safeMaxPages;
   return writeMarkdownResult({
-    markdownBody: bodyLines.join("\n"),
+    markdownBody: nativePdf.text,
     title,
-    pages: pdf.numPages,
+    pages: nativePdf.totalPages,
     outputDir,
     filename,
     url,
@@ -3225,41 +3176,6 @@ var SUPPORTED_IMAGE_TYPES = /* @__PURE__ */ new Set(["image/png", "image/jpeg", 
 var FETCH_PROVIDERS = ["http", "firecrawl", "crawl4ai", "jina", "tinyfish", "search1api", "querit", "kagi", "ollama", "parallel", "parallel-mcp", "brightdata", "gemini"];
 var DEFAULT_FETCH_PROVIDER_ORDER = ["http", "firecrawl", "crawl4ai", "jina", "tinyfish", "search1api", "querit", "kagi", "ollama", "parallel", "brightdata", "gemini"];
 var REMOTE_HOSTED_FETCH_PROVIDERS = /* @__PURE__ */ new Set(["jina", "tinyfish", "search1api", "querit", "kagi", "ollama", "parallel", "parallel-mcp", "brightdata", "gemini"]);
-function isDefuddleConsoleError(args) {
-  const prefix = args[0];
-  return prefix === "Defuddle" || typeof prefix === "string" && /^Defuddle(?:\s|:)/.test(prefix);
-}
-async function extractWithDefuddle(text, url) {
-  const { Defuddle } = await import("defuddle/node");
-  const { parseHTML } = await import("linkedom");
-  const { document } = parseHTML(text);
-  Object.defineProperty(document, "location", {
-    value: new URL(url),
-    configurable: true
-  });
-  let processingError;
-  const originalConsoleError = console.error;
-  console.error = (...args) => {
-    if (isDefuddleConsoleError(args)) {
-      if (args[0] === "Defuddle" && args[1] === "Error processing document:") {
-        processingError = args[2];
-      }
-      return;
-    }
-    originalConsoleError(...args);
-  };
-  let resultPromise;
-  try {
-    resultPromise = Defuddle(document, url, { markdown: true, useAsync: false });
-  } finally {
-    console.error = originalConsoleError;
-  }
-  const result = await resultPromise;
-  if (processingError !== void 0) {
-    throw new Error(`Defuddle failed to process document: ${errorMessage(processingError)}`);
-  }
-  return typeof result.content === "string" ? { title: result.title, content: result.content } : null;
-}
 function loadSsrfAllowRanges() {
   return loadSsrfConfig().allowRanges;
 }
@@ -3374,17 +3290,15 @@ function jinaReaderGuidance(routing, providerOrder, needsRemoteOptIn) {
 function abortedResult(url) {
   return { url, title: "", content: "", error: "Aborted" };
 }
-var turndownInstance;
-async function loadTurndown() {
-  const { default: TurndownService } = await import("turndown");
-  return new TurndownService({
-    headingStyle: "atx",
-    codeBlockStyle: "fenced"
-  });
+function isUnpatchedGlobalFetch() {
+  const src = Function.prototype.toString.call(globalThis.fetch);
+  return src.includes("internal/deps/undici") || src.includes("[native code]");
 }
-function getTurndown() {
-  turndownInstance ??= loadTurndown();
-  return turndownInstance;
+function resolveEnvProxyForUrl(targetUrl, trustEnvProxy) {
+  if (!trustEnvProxy) return null;
+  const isHttps = targetUrl.startsWith("https:");
+  const raw = isHttps ? process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy : process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy;
+  return raw?.trim() || null;
 }
 var fetchLimit = pLimit(CONCURRENT_LIMIT);
 var PDFSizeLimitError = class extends Error {
@@ -3932,20 +3846,162 @@ async function extractViaHttp(url, timeoutMs, signal, options, preferMarkdown = 
     const ssrf = loadSsrfConfig();
     const domainPolicy = loadFetchContentDomainPolicy();
     const authProfile = options?.authFetchProfile;
+    const requestHeaders = {
+      "User-Agent": "OpenAI File Downloader, XaiImageApiFetch/1.0",
+      "Accept": preferMarkdown ? MARKDOWN_FIRST_ACCEPT : BROWSER_ACCEPT,
+      "Accept-Language": "en-US,en;q=0.9",
+      "Cache-Control": "no-cache",
+      "Sec-Fetch-Dest": "document",
+      "Sec-Fetch-Mode": "navigate",
+      "Sec-Fetch-Site": "none",
+      "Sec-Fetch-User": "?1",
+      "Upgrade-Insecure-Requests": "1"
+    };
+    const canUseNativeHttp = !authProfile && !options?.fetch && !options?.lookup && !options?.proxy && !domainPolicy && options?.mode !== "raw" && isUnpatchedGlobalFetch() && isNativeWebWorkerAvailable();
+    if (canUseNativeHttp) {
+      const nativeFetch = await fetchAndExtractWithNativeWorker(
+        {
+          url,
+          headers: requestHeaders,
+          timeoutMs: Math.max(100, timeoutMs - (Date.now() - startedAt)),
+          maxBytes: 5 * 1024 * 1024,
+          allowRanges: ssrf.allowRanges,
+          proxyUrl: resolveEnvProxyForUrl(url, ssrf.trustEnvProxy),
+          extractHtml: true,
+          extractPdf: false
+        },
+        { signal: controller.signal }
+      );
+      controller.signal.throwIfAborted();
+      if (nativeFetch && nativeFetch.kind !== "image" && nativeFetch.kind !== "pdf") {
+        if (nativeFetch.status < 200 || nativeFetch.status >= 300) {
+          activityMonitor.logComplete(activityId, nativeFetch.status);
+          if (nativeFetch.isCloudflare) {
+            return {
+              url,
+              title: "",
+              content: "",
+              error: `HTTP ${nativeFetch.status}: Blocked by Cloudflare challenge page`,
+              status: nativeFetch.status
+            };
+          }
+          return {
+            url,
+            title: "",
+            content: "",
+            error: `HTTP ${nativeFetch.status}: ${nativeFetch.statusText}`,
+            status: nativeFetch.status
+          };
+        }
+        if (nativeFetch.kind === "error") {
+          activityMonitor.logComplete(activityId, nativeFetch.status);
+          return {
+            url,
+            title: "",
+            content: "",
+            error: nativeFetch.error ?? "Native HTTP fetch failed"
+          };
+        }
+        if (nativeFetch.kind === "unsupported") {
+          activityMonitor.logComplete(activityId, nativeFetch.status);
+          return {
+            url,
+            title: "",
+            content: "",
+            error: `Unsupported content type: ${nativeFetch.mimeType || nativeFetch.contentType}`
+          };
+        }
+        if (nativeFetch.kind === "html") {
+          if (nativeFetch.isCloudflare) {
+            activityMonitor.logComplete(activityId, nativeFetch.status);
+            return {
+              url,
+              title: "",
+              content: "",
+              error: `HTTP ${nativeFetch.status}: Blocked by Cloudflare challenge page`,
+              status: nativeFetch.status
+            };
+          }
+          const declaredLinks2 = nativeFetch.declaredLinks ?? [];
+          const extractedContent = nativeFetch.content ?? "";
+          const extractedTitle = nativeFetch.title ?? "";
+          if (nativeFetch.useful && extractedContent.length >= MIN_USEFUL_CONTENT) {
+            activityMonitor.logComplete(activityId, nativeFetch.status);
+            return {
+              url,
+              title: extractedTitle,
+              content: appendDeclaredWebLinks(extractedContent, declaredLinks2),
+              error: null,
+              declaredLinks: declaredLinks2
+            };
+          }
+          if (nativeFetch.rscHtml) {
+            const rscResult2 = extractRSCContent(nativeFetch.rscHtml);
+            if (rscResult2 && rscResult2.content.length >= MIN_USEFUL_CONTENT) {
+              activityMonitor.logComplete(activityId, nativeFetch.status);
+              return {
+                url,
+                title: rscResult2.title || extractedTitle,
+                content: appendDeclaredWebLinks(rscResult2.content, declaredLinks2),
+                error: null,
+                declaredLinks: declaredLinks2
+              };
+            }
+          }
+          activityMonitor.logComplete(activityId, nativeFetch.status);
+          return {
+            url,
+            title: extractedTitle,
+            content: appendDeclaredWebLinks("", declaredLinks2),
+            error: nativeFetch.isJsRendered ? "Page appears to be JavaScript-rendered (content loads dynamically)" : extractedContent ? "Extracted content appears incomplete" : "Could not extract readable content from HTML structure",
+            declaredLinks: declaredLinks2
+          };
+        }
+        if (nativeFetch.kind === "text" && nativeFetch.bodyText !== void 0) {
+          activityMonitor.logComplete(activityId, nativeFetch.status);
+          const text2 = nativeFetch.bodyText;
+          const title = extractTextTitle(text2, url);
+          if (nativeFetch.mimeType !== "text/markdown" && nativeFetch.mimeType !== "text/x-markdown") {
+            return { url, title, content: text2, error: null };
+          }
+          const declaredLinks2 = discoverDeclaredWebLinks(
+            null,
+            nativeFetch.linkHeader ?? null,
+            nativeFetch.finalUrl || url
+          );
+          const markdown = {
+            url,
+            title,
+            content: appendDeclaredWebLinks(text2, declaredLinks2),
+            error: null,
+            declaredLinks: declaredLinks2
+          };
+          if (!preferMarkdown || text2.trim().length >= MIN_USEFUL_CONTENT) return markdown;
+          const normal = await extractViaHttp(
+            url,
+            Math.max(1, timeoutMs - (Date.now() - startedAt)),
+            signal,
+            options,
+            false
+          );
+          if (signal?.aborted || isNonRecoverableHttpError(normal.error) || normal.status === 404 || normal.status === 410 || isAbortError3(normal.error)) {
+            return normal;
+          }
+          const normalHasBody = normal.content.trim() !== appendDeclaredWebLinks("", normal.declaredLinks ?? []).trim();
+          if (normalHasBody || !markdown.content.trim()) return normal;
+          return {
+            ...normal,
+            ...markdown,
+            error: "Extracted content appears incomplete" + (normal.error ? `
+Browser retry failed: ${normal.error}` : "")
+          };
+        }
+      }
+    }
     const requestInit = {
       signal: controller.signal,
       __proxy: options?.proxy,
-      headers: {
-        "User-Agent": "OpenAI File Downloader, XaiImageApiFetch/1.0",
-        "Accept": preferMarkdown ? MARKDOWN_FIRST_ACCEPT : BROWSER_ACCEPT,
-        "Accept-Language": "en-US,en;q=0.9",
-        "Cache-Control": "no-cache",
-        "Sec-Fetch-Dest": "document",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Site": "none",
-        "Sec-Fetch-User": "?1",
-        "Upgrade-Insecure-Requests": "1"
-      }
+      headers: requestHeaders
     };
     const response = authProfile ? await fetchAuthenticatedRemoteUrl(url, requestInit, { ssrf, domainPolicy, proxy: options?.proxy, fetch: options?.fetch, ...options?.lookup ? { lookup: options.lookup } : {} }, authProfile) : await fetchRemoteUrl(
       url,
@@ -4085,15 +4141,15 @@ Characters: ${result.chars}`,
       const title = extractTextTitle(text, url);
       if (mimeType !== "text/markdown" && mimeType !== "text/x-markdown") return { url, title, content: text, error: null };
       const declaredLinks2 = discoverDeclaredWebLinks(null, response.headers.get("link"), response.url || url);
-      const markdown2 = { url, title, content: appendDeclaredWebLinks(text, declaredLinks2), error: null, declaredLinks: declaredLinks2 };
-      if (!preferMarkdown || text.trim().length >= MIN_USEFUL_CONTENT) return markdown2;
+      const markdown = { url, title, content: appendDeclaredWebLinks(text, declaredLinks2), error: null, declaredLinks: declaredLinks2 };
+      if (!preferMarkdown || text.trim().length >= MIN_USEFUL_CONTENT) return markdown;
       const normal = await extractViaHttp(url, Math.max(1, timeoutMs - (Date.now() - startedAt)), signal, options, false);
       if (signal?.aborted || isNonRecoverableHttpError(normal.error) || normal.status === 404 || normal.status === 410 || isAbortError3(normal.error)) return normal;
       const normalHasBody = normal.content.trim() !== appendDeclaredWebLinks("", normal.declaredLinks ?? []).trim();
-      if (normalHasBody || !markdown2.content.trim()) return normal;
+      if (normalHasBody || !markdown.content.trim()) return normal;
       return {
         ...normal,
-        ...markdown2,
+        ...markdown,
         error: "Extracted content appears incomplete" + (normal.error ? `
 Browser retry failed: ${normal.error}` : "")
       };
@@ -4105,86 +4161,43 @@ Browser retry failed: ${normal.error}` : "")
       signal: controller.signal
     });
     controller.signal.throwIfAborted();
-    if (nativeResult) {
-      const declaredLinks2 = nativeResult.declaredLinks;
-      if (nativeResult.useful && nativeResult.content.length >= MIN_USEFUL_CONTENT) {
-        activityMonitor.logComplete(activityId, response.status);
-        return {
-          url,
-          title: nativeResult.title,
-          content: appendDeclaredWebLinks(nativeResult.content, declaredLinks2),
-          error: null,
-          declaredLinks: declaredLinks2
-        };
-      }
-      const rscResult2 = extractRSCContent(text);
-      if (rscResult2 && rscResult2.content.length >= MIN_USEFUL_CONTENT) {
-        activityMonitor.logComplete(activityId, response.status);
-        return {
-          url,
-          title: rscResult2.title || nativeResult.title,
-          content: appendDeclaredWebLinks(rscResult2.content, declaredLinks2),
-          error: null,
-          declaredLinks: declaredLinks2
-        };
-      }
-    }
-    const { parseHTML } = await import("linkedom");
-    const { document } = parseHTML(text);
-    const documentTitle = document.title?.trim() ?? "";
-    const declaredLinks = discoverDeclaredWebLinks(
-      document,
-      linkHeader,
-      responseUrl
-    );
-    const { Readability } = await import("@mozilla/readability");
-    const reader = new Readability(document);
-    const article = reader.parse();
-    let markdown = "";
-    if (article) {
-      if (typeof article.content !== "string") throw new Error("Readability returned invalid article content");
-      markdown = (await getTurndown()).turndown(article.content);
+    if (!nativeResult) {
       activityMonitor.logComplete(activityId, response.status);
-      if (markdown.length >= MIN_USEFUL_CONTENT) {
-        return {
-          url,
-          title: article.title || documentTitle,
-          content: appendDeclaredWebLinks(markdown, declaredLinks),
-          error: null,
-          declaredLinks
-        };
-      }
+      return {
+        url,
+        title: "",
+        content: "",
+        error: "Native web worker (metis_web_worker) is unavailable for HTML extraction"
+      };
+    }
+    const declaredLinks = nativeResult.declaredLinks;
+    if (nativeResult.useful && nativeResult.content.length >= MIN_USEFUL_CONTENT) {
+      activityMonitor.logComplete(activityId, response.status);
+      return {
+        url,
+        title: nativeResult.title,
+        content: appendDeclaredWebLinks(nativeResult.content, declaredLinks),
+        error: null,
+        declaredLinks
+      };
     }
     const rscResult = extractRSCContent(text);
     if (rscResult && rscResult.content.length >= MIN_USEFUL_CONTENT) {
-      if (!article) activityMonitor.logComplete(activityId, response.status);
+      activityMonitor.logComplete(activityId, response.status);
       return {
         url,
-        title: rscResult.title,
+        title: rscResult.title || nativeResult.title,
         content: appendDeclaredWebLinks(rscResult.content, declaredLinks),
         error: null,
         declaredLinks
       };
     }
-    controller.signal.throwIfAborted();
-    const defuddleResult = await extractWithDefuddle(text, response.url || url);
-    controller.signal.throwIfAborted();
-    if (defuddleResult && defuddleResult.content.length >= MIN_USEFUL_CONTENT) {
-      if (!article) activityMonitor.logComplete(activityId, response.status);
-      return {
-        url,
-        title: article?.title || documentTitle || defuddleResult.title,
-        content: appendDeclaredWebLinks(defuddleResult.content, declaredLinks),
-        error: null,
-        declaredLinks
-      };
-    }
-    if (!article) activityMonitor.logComplete(activityId, response.status);
+    activityMonitor.logComplete(activityId, response.status);
     return {
       url,
-      title: article?.title || documentTitle,
-      content: appendDeclaredWebLinks(markdown, declaredLinks),
-      error: isLikelyJSRendered(text) ? "Page appears to be JavaScript-rendered (content loads dynamically)" : article ? "Extracted content appears incomplete" : "Could not extract readable content from HTML structure",
+      title: nativeResult.title,
+      content: appendDeclaredWebLinks("", declaredLinks),
+      error: isLikelyJSRendered(text) ? "Page appears to be JavaScript-rendered (content loads dynamically)" : nativeResult.content ? "Extracted content appears incomplete" : "Could not extract readable content from HTML structure",
       declaredLinks
     };
   } catch (err) {

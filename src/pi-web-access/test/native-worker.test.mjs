@@ -11,9 +11,12 @@ import {
 	checkSsrfIpWithNativeWorker,
 	extractHtmlWithNativeWorker,
 	extractPdfWithNativeWorker,
+	fetchAndExtractWithNativeWorker,
+	pingSharedWebWorker,
 	resolveNativeWebWorkerBin,
 	shutdownNativeWebWorker,
 } from "../native-worker.ts";
+import http from "node:http";
 
 const nativeBin = resolveNativeWebWorkerBin();
 const extractUrl = new URL("../extract.ts", import.meta.url).href;
@@ -209,7 +212,7 @@ test("native worker exits cleanly on idle timeout and does not keep parent Node 
 	assert.ok(Date.now() - startedAt < 4_500, "parent hung waiting for idle worker");
 });
 
-test("falls back cleanly to JS extraction when worker binary is unavailable or fails", async () => {
+test("returns clear error without loading JS fallbacks when worker binary is unavailable", async () => {
 	const root = await mkdtemp(join(tmpdir(), "pi-native-fallback-"));
 	const brokenBin = join(root, "broken-worker");
 	await writeFile(brokenBin, "#!/bin/sh\necho 'not-json'\nexit 1\n", { mode: 0o755 });
@@ -231,20 +234,21 @@ test("falls back cleanly to JS extraction when worker binary is unavailable or f
 					const { extractContent } = await import(${JSON.stringify(extractUrl)});
 					const { extractPDFToMarkdown } = await import(${JSON.stringify(pdfExtractUrl)});
 					const { makePdf } = await import(${JSON.stringify(pdfFixtureUrl)});
-					const article = "Fallback JavaScript extraction continues to work seamlessly when native worker is absent. ".repeat(14);
-					const html = \`<!doctype html><html><head><title>Fallback HTML</title></head>\`
-						+ \`<body><article><h1>Fallback HTML</h1><p>\${article}</p></article></body></html>\`;
+					const article = "Rust worker is required and JS DOM fallbacks are removed. ".repeat(14);
+					const html = \`<!doctype html><html><head><title>No Fallback</title></head>\`
+						+ \`<body><article><h1>No Fallback</h1><p>\${article}</p></article></body></html>\`;
 					const htmlRes = await extractContent("https://example.com/fallback", undefined, {
 						lookup: async () => [{ address: "93.184.216.34", family: 4 }],
 						fetch: async () => new Response(html, { headers: { "content-type": "text/html" } }),
 					});
-					assert.equal(htmlRes.error, null);
-					assert.match(htmlRes.content, /Fallback JavaScript extraction/);
+					assert.match(htmlRes.error ?? "", /metis_web_worker.*unavailable/i);
 
-					const pdfRes = await extractPDFToMarkdown(makePdf("Fallback PDF text"), "https://example.test/fb.pdf", {
-						outputDir: ${JSON.stringify(join(root, "pdf-out"))},
-					});
-					assert.match(pdfRes.content, /Fallback PDF text/);
+					await assert.rejects(
+						extractPDFToMarkdown(makePdf("Native PDF only"), "https://example.test/fb.pdf", {
+							outputDir: ${JSON.stringify(join(root, "pdf-out"))},
+						}),
+						/metis_web_worker.*unavailable/i,
+					);
 				`,
 			});
 			assert.equal(child.status, 0, `binEnv=${binEnv}\n${child.stderr}`);
@@ -252,6 +256,59 @@ test("falls back cleanly to JS extraction when worker binary is unavailable or f
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}
+});
+
+test("native worker fetch_and_extract enforces SSRF, extracts HTML in Rust, and supports shared IPC", {
+	skip: !nativeBin && "metis_web_worker binary not configured via METIS_WEB_WORKER_BIN",
+}, async (t) => {
+	const body = `<!doctype html><html><head><title>Rust HTTP</title></head><body><article><h1>Rust HTTP</h1><p>${
+		"Direct ureq + rustls fetch and Markdown extraction in metis_web_worker. ".repeat(12)
+	}</p></article></body></html>`;
+	const server = http.createServer((_req, res) => {
+		res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+		res.end(body);
+	});
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => server.close());
+	const addr = server.address();
+	const url = `http://127.0.0.1:${addr.port}/article`;
+
+	await assert.rejects(
+		fetchAndExtractWithNativeWorker({ url, timeoutMs: 3_000 }),
+		/Blocked internal address/,
+	);
+
+	const ok = await fetchAndExtractWithNativeWorker({
+		url,
+		timeoutMs: 3_000,
+		allowRanges: ["127.0.0.0/8"],
+	});
+	assert.equal(ok?.status, 200);
+	assert.equal(ok?.kind, "html");
+	assert.equal(ok?.title, "Rust HTTP");
+	assert.equal(ok?.useful, true);
+	assert.match(ok?.content ?? "", /Direct ureq \+ rustls/);
+
+	const sockDir = await mkdtemp(join(tmpdir(), "pi-web-ipc-"));
+	t.after(() => rm(sockDir, { recursive: true, force: true }));
+	const endpoint = process.platform === "win32"
+		? `\\\\.\\pipe\\metis-web-test-${process.pid}-${Date.now()}`
+		: join(sockDir, "web.sock");
+	const daemon = spawn(nativeBin, ["--serve-ipc", endpoint, "--idle-ms", "400", "--notify-ready"], {
+		stdio: ["ignore", "pipe", "ignore"],
+	});
+	t.after(() => { try { daemon.kill(); } catch {} });
+	await new Promise((resolve, reject) => {
+		let out = "";
+		daemon.once("error", reject);
+		daemon.stdout.on("data", (d) => {
+			out += d.toString("utf8");
+			if (out.includes("READY")) resolve();
+		});
+	});
+	const ping1 = await pingSharedWebWorker(endpoint);
+	const ping2 = await pingSharedWebWorker(endpoint);
+	assert.ok(ping1 && ping2 && ping1.pid === ping2.pid);
 });
 
 test("AbortSignal cancels stalled native worker requests cleanly", {

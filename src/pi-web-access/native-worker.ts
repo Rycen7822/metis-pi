@@ -1,8 +1,9 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { accessSync, constants as fsConstants, existsSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { accessSync, constants as fsConstants, existsSync, statSync } from "node:fs";
 import { unlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import net from "node:net";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -44,6 +45,40 @@ export interface NativeSsrfCheckResult {
 	family: 4 | 6;
 	reason?: string;
 	fakeIpHint?: boolean;
+}
+
+export interface NativeFetchExtractParams {
+	url: string;
+	headers?: Record<string, string>;
+	timeoutMs?: number;
+	maxBytes?: number;
+	maxRedirects?: number;
+	allowRanges?: string[];
+	proxyUrl?: string | null;
+	extractHtml?: boolean;
+	extractPdf?: boolean;
+	maxPdfPages?: number;
+}
+
+export interface NativeFetchExtractResult {
+	status: number;
+	statusText: string;
+	finalUrl: string;
+	contentType: string;
+	mimeType: string;
+	linkHeader?: string;
+	kind: "html" | "pdf" | "text" | "image" | "unsupported" | "error";
+	title?: string;
+	content?: string;
+	declaredLinks?: DeclaredWebLink[];
+	useful?: boolean;
+	isCloudflare?: boolean;
+	isJsRendered?: boolean;
+	rscHtml?: string;
+	pdf?: NativePdfExtractResult;
+	bodyText?: string;
+	error?: string;
+	failure?: string;
 }
 
 export interface NativeWorkerCallOptions {
@@ -581,6 +616,105 @@ export async function checkSsrfIpWithNativeWorker(
 		if (options?.signal?.aborted || isAbortErr(err)) throw err;
 		return null;
 	}
+}
+
+export async function fetchAndExtractWithNativeWorker(
+	params: NativeFetchExtractParams,
+	options?: NativeWorkerCallOptions,
+): Promise<NativeFetchExtractResult | null> {
+	if (options?.signal?.aborted) throw createAbortError();
+	try {
+		const payload: Record<string, unknown> = {
+			url: params.url,
+			...(params.headers ? { headers: params.headers } : {}),
+			...(params.timeoutMs !== undefined ? { timeout_ms: Math.ceil(params.timeoutMs) } : {}),
+			...(params.maxBytes !== undefined ? { max_bytes: Math.floor(params.maxBytes) } : {}),
+			...(params.maxRedirects !== undefined ? { max_redirects: params.maxRedirects } : {}),
+			...(params.allowRanges ? { allow_ranges: params.allowRanges } : {}),
+			...(params.proxyUrl ? { proxy_url: params.proxyUrl } : {}),
+			...(params.extractHtml !== undefined ? { extract_html: params.extractHtml } : {}),
+			...(params.extractPdf !== undefined ? { extract_pdf: params.extractPdf } : {}),
+			...(params.maxPdfPages !== undefined ? { max_pdf_pages: params.maxPdfPages } : {}),
+		};
+		const raw = await sendWorkerRequest<unknown>("fetch_and_extract", payload, options);
+		if (!raw || typeof raw !== "object") return null;
+		const obj = raw as Record<string, unknown>;
+		if (typeof obj.status !== "number" || typeof obj.kind !== "string") return null;
+		return {
+			status: obj.status,
+			statusText: typeof obj.statusText === "string" ? obj.statusText : "",
+			finalUrl: typeof obj.finalUrl === "string" ? obj.finalUrl : params.url,
+			contentType: typeof obj.contentType === "string" ? obj.contentType : "",
+			mimeType: typeof obj.mimeType === "string" ? obj.mimeType : "",
+			...(typeof obj.linkHeader === "string" ? { linkHeader: obj.linkHeader } : {}),
+			kind: obj.kind as NativeFetchExtractResult["kind"],
+			...(typeof obj.title === "string" ? { title: obj.title } : {}),
+			...(typeof obj.content === "string" ? { content: obj.content } : {}),
+			...(isValidDeclaredLinks(obj.declaredLinks) ? { declaredLinks: obj.declaredLinks } : {}),
+			...(typeof obj.useful === "boolean" ? { useful: obj.useful } : {}),
+			...(obj.isCloudflare === true ? { isCloudflare: true } : {}),
+			...(obj.isJsRendered === true ? { isJsRendered: true } : {}),
+			...(typeof obj.rscHtml === "string" ? { rscHtml: obj.rscHtml } : {}),
+			...(obj.pdf && typeof obj.pdf === "object" ? { pdf: obj.pdf as NativePdfExtractResult } : {}),
+			...(typeof obj.bodyText === "string" ? { bodyText: obj.bodyText } : {}),
+			...(typeof obj.error === "string" ? { error: obj.error } : {}),
+			...(typeof obj.failure === "string" ? { failure: obj.failure } : {}),
+		};
+	} catch (err) {
+		if (options?.signal?.aborted || isAbortErr(err)) throw err;
+		if (err instanceof Error && err.message.startsWith("Blocked internal address:")) throw err;
+		return null;
+	}
+}
+
+export function resolveSharedWebWorkerEndpoint(binPath: string): string {
+	let fingerprint = binPath;
+	try {
+		const st = statSync(binPath);
+		fingerprint = `${binPath}:${st.size}:${Math.trunc(st.mtimeMs)}`;
+	} catch {
+		// fall back to path hash
+	}
+	const hash = createHash("sha256").update(fingerprint).digest("hex").slice(0, 12);
+	if (process.platform === "win32") {
+		const user = (process.env.USERNAME || "user").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24);
+		return `\\\\.\\pipe\\metis-web-${user}-${hash}`;
+	}
+	const uid = typeof process.getuid === "function" ? String(process.getuid()) : userInfo().username;
+	return join(tmpdir(), `metis-web-${uid}`, `worker-${hash}.sock`);
+}
+
+export async function pingSharedWebWorker(endpoint: string, timeoutMs = 1_500): Promise<{ pid: number } | null> {
+	return await new Promise((resolve) => {
+		const socket = net.createConnection(endpoint);
+		let buf = "";
+		let done = false;
+		const finish = (val: { pid: number } | null) => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			socket.destroy();
+			resolve(val);
+		};
+		const timer = setTimeout(() => finish(null), timeoutMs);
+		timer.unref();
+		socket.on("connect", () => {
+			socket.write('{"id":1,"op":"ping"}\n');
+		});
+		socket.on("data", (chunk: Buffer) => {
+			buf += chunk.toString("utf8");
+			const nl = buf.indexOf("\n");
+			if (nl < 0) return;
+			try {
+				const parsed = JSON.parse(buf.slice(0, nl)) as WorkerResponseEnvelope;
+				const pid = (parsed.result as { pid?: unknown } | undefined)?.pid;
+				finish(parsed.ok && typeof pid === "number" ? { pid } : null);
+			} catch {
+				finish(null);
+			}
+		});
+		socket.on("error", () => finish(null));
+	});
 }
 
 export function getActiveNativeWebWorkerPid(): number | null {

@@ -1,0 +1,601 @@
+use crate::html_md::{self, DeclaredWebLink};
+use crate::pdf::{self, PdfExtractResult};
+use crate::ssrf;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::io::Read;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use ureq::config::Config;
+use ureq::http::Uri;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::NextTimeout;
+use ureq::{Agent, Error as UreqError, Proxy};
+use url::Url;
+
+const DEFAULT_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_MAX_BYTES: usize = 5 * 1024 * 1024;
+const MAX_ALLOWED_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_MAX_REDIRECTS: usize = 5;
+const DEFAULT_MAX_PDF_PAGES: usize = 100;
+const MAX_RSC_HTML_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+pub struct FetchAndExtractPayload {
+    pub url: String,
+    #[serde(default)]
+    pub headers: HashMap<String, String>,
+    #[serde(default, alias = "timeoutMs")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, alias = "maxBytes")]
+    pub max_bytes: Option<usize>,
+    #[serde(default, alias = "maxRedirects")]
+    pub max_redirects: Option<usize>,
+    #[serde(default, alias = "allowRanges")]
+    pub allow_ranges: Vec<String>,
+    #[serde(default, alias = "proxyUrl")]
+    pub proxy_url: Option<String>,
+    #[serde(default, alias = "extractHtml")]
+    pub extract_html: Option<bool>,
+    #[serde(default, alias = "extractPdf")]
+    pub extract_pdf: Option<bool>,
+    #[serde(default, alias = "maxPdfPages")]
+    pub max_pdf_pages: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FetchAndExtractResult {
+    pub status: u16,
+    pub status_text: String,
+    pub final_url: String,
+    pub content_type: String,
+    pub mime_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link_header: Option<String>,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declared_links: Option<Vec<DeclaredWebLink>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub useful: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_cloudflare: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_js_rendered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rsc_html: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdf: Option<PdfExtractResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+}
+
+#[derive(Debug)]
+struct SsrfResolver {
+    allow_ranges: Vec<String>,
+    last_error: Arc<Mutex<Option<String>>>,
+}
+
+impl Resolver for SsrfResolver {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, UreqError> {
+        let default = DefaultResolver::default();
+        let addrs = default.resolve(uri, config, timeout)?;
+        for addr in addrs.iter() {
+            let ip_str = addr.ip().to_string();
+            match ssrf::check_ssrf_ip(&ip_str, &self.allow_ranges) {
+                Ok(res) if res.allowed => {}
+                Ok(res) => {
+                    let msg = res
+                        .reason
+                        .unwrap_or_else(|| format!("Blocked internal address: {ip_str}"));
+                    if let Ok(mut slot) = self.last_error.lock() {
+                        *slot = Some(msg.clone());
+                    }
+                    return Err(UreqError::Other(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        msg,
+                    )
+                    .into()));
+                }
+                Err(msg) => {
+                    if let Ok(mut slot) = self.last_error.lock() {
+                        *slot = Some(msg.clone());
+                    }
+                    return Err(UreqError::Other(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        msg,
+                    )
+                    .into()));
+                }
+            }
+        }
+        Ok(addrs)
+    }
+}
+
+fn validate_url_scheme_and_ip(raw_url: &str, allow_ranges: &[String]) -> Result<Url, String> {
+    let parsed = Url::parse(raw_url).map_err(|e| format!("Invalid URL: {e}"))?;
+    match parsed.scheme() {
+        "http" | "https" => {}
+        other => return Err(format!("Unsupported URL protocol: {other}:")),
+    }
+    if let Some(host) = parsed.host_str() {
+        let normalized = ssrf::normalize_ip_input(host);
+        if normalized.parse::<std::net::IpAddr>().is_ok() {
+            let check = ssrf::check_ssrf_ip(&normalized, allow_ranges)?;
+            if !check.allowed {
+                return Err(check
+                    .reason
+                    .unwrap_or_else(|| format!("Blocked internal address: {normalized}")));
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn extract_charset(content_type: &str) -> Option<String> {
+    for part in content_type.split(';').skip(1) {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed.strip_prefix("charset=").or_else(|| {
+            trimmed
+                .get(..8)
+                .filter(|p| p.eq_ignore_ascii_case("charset="))
+                .map(|_| &trimmed[8..])
+        }) {
+            let val = rest.trim().trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_cloudflare_challenge(status: u16, cf_mitigated: Option<&str>, server: Option<&str>, body: &str, is_html: bool) -> bool {
+    if let Some(v) = cf_mitigated {
+        if v.to_ascii_lowercase().contains("challenge") {
+            return true;
+        }
+    }
+    if !is_html || (status != 403 && status != 503) {
+        return false;
+    }
+    let srv_cf = server
+        .map(|s| s.to_ascii_lowercase().contains("cloudflare"))
+        .unwrap_or(false);
+    let lower = body.get(..8192).unwrap_or(body).to_ascii_lowercase();
+    (srv_cf && (lower.contains("just a moment...") || lower.contains("cf-browser-verification")))
+        || lower.contains("challenge-platform")
+        || lower.contains("_cf_chl_opt")
+}
+
+fn is_likely_js_rendered(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    lower.contains("id=\"__next\"")
+        || lower.contains("id=\"root\"")
+        || lower.contains("id=\"app\"")
+        || lower.contains("enable javascript")
+        || lower.contains("javascript is required")
+        || lower.contains("noscript")
+}
+
+fn is_pdf_content(url: &str, mime_type: &str) -> bool {
+    if mime_type == "application/pdf" {
+        return true;
+    }
+    Url::parse(url)
+        .ok()
+        .map(|u| u.path().to_ascii_lowercase().ends_with(".pdf"))
+        .unwrap_or(false)
+}
+
+fn read_body_bounded(reader: impl Read, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_bytes as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Failed to read HTTP response body: {e}"))?;
+    if buf.len() > max_bytes {
+        let mb = (max_bytes / (1024 * 1024)).max(1);
+        return Err(format!("Response too large (>{mb}MB)"));
+    }
+    Ok(buf)
+}
+
+pub fn fetch_and_extract(payload: FetchAndExtractPayload) -> Result<FetchAndExtractResult, String> {
+    ssrf::parse_allow_ranges(&payload.allow_ranges)?;
+
+    let timeout_ms = payload.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).clamp(100, 300_000);
+    let max_bytes = payload
+        .max_bytes
+        .unwrap_or(DEFAULT_MAX_BYTES)
+        .clamp(1024, MAX_ALLOWED_BYTES);
+    let max_redirects = payload.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS).min(10);
+    let extract_html = payload.extract_html.unwrap_or(true);
+    let extract_pdf = payload.extract_pdf.unwrap_or(false);
+    let max_pdf_pages = payload.max_pdf_pages.unwrap_or(DEFAULT_MAX_PDF_PAGES).max(1);
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let ssrf_err = Arc::new(Mutex::new(None::<String>));
+
+    let mut cfg_builder = Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(Duration::from_millis(timeout_ms)));
+
+    let use_proxy = payload
+        .proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let agent = if let Some(proxy_str) = use_proxy {
+        let proxy = Proxy::new(proxy_str).map_err(|e| format!("Invalid proxy URL: {e}"))?;
+        cfg_builder = cfg_builder.proxy(Some(proxy));
+        Agent::new_with_config(cfg_builder.build())
+    } else {
+        let resolver = SsrfResolver {
+            allow_ranges: payload.allow_ranges.clone(),
+            last_error: Arc::clone(&ssrf_err),
+        };
+        Agent::with_parts(
+            cfg_builder.build(),
+            ureq::unversioned::transport::DefaultConnector::default(),
+            resolver,
+        )
+    };
+
+    let mut current_url = validate_url_scheme_and_ip(&payload.url, &payload.allow_ranges)?;
+    let mut redirects = 0usize;
+
+    let response = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("The operation was aborted.".to_string());
+        }
+        let mut req = agent.get(current_url.as_str());
+        for (k, v) in &payload.headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let resp = match req.call() {
+            Ok(r) => r,
+            Err(err) => {
+                if let Ok(guard) = ssrf_err.lock() {
+                    if let Some(msg) = guard.as_ref() {
+                        return Err(msg.clone());
+                    }
+                }
+                return Err(match err {
+                    UreqError::Timeout(_) => "The operation was aborted.".to_string(),
+                    other => format!("HTTP fetch failed: {other}"),
+                });
+            }
+        };
+
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok()) {
+                if redirects >= max_redirects {
+                    return Err(format!("Too many redirects (max {max_redirects})"));
+                }
+                redirects += 1;
+                let next_url = current_url
+                    .join(loc.trim())
+                    .map_err(|e| format!("Invalid redirect location: {e}"))?;
+                current_url = validate_url_scheme_and_ip(next_url.as_str(), &payload.allow_ranges)?;
+                continue;
+            }
+        }
+        break resp;
+    };
+
+    let status = response.status().as_u16();
+    let status_text = response
+        .status()
+        .canonical_reason()
+        .unwrap_or("")
+        .to_string();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let mime_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let link_header = response
+        .headers()
+        .get("link")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let cf_mitigated = response
+        .headers()
+        .get("cf-mitigated")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let server_hdr = response
+        .headers()
+        .get("server")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let content_length = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok());
+
+    let final_url = current_url.to_string();
+
+    if let Some(len) = content_length {
+        if len > max_bytes {
+            let mb = (len / (1024 * 1024)).max(1);
+            return Ok(FetchAndExtractResult {
+                status,
+                status_text,
+                final_url,
+                content_type,
+                mime_type,
+                link_header,
+                kind: "error".to_string(),
+                title: None,
+                content: None,
+                declared_links: None,
+                useful: None,
+                is_cloudflare: false,
+                is_js_rendered: false,
+                rsc_html: None,
+                pdf: None,
+                body_text: None,
+                error: Some(format!("Response too large ({mb}MB)")),
+                failure: Some("size-limit".to_string()),
+            });
+        }
+    }
+
+    let is_html = mime_type == "text/html" || mime_type == "application/xhtml+xml";
+    let is_pdf = is_pdf_content(&final_url, &mime_type);
+
+    if mime_type.starts_with("image/")
+        || mime_type.starts_with("audio/")
+        || mime_type.starts_with("video/")
+        || mime_type == "application/octet-stream"
+        || mime_type == "application/zip"
+    {
+        let kind = if mime_type_is_image(&content_type) {
+            "image"
+        } else {
+            "unsupported"
+        };
+        return Ok(FetchAndExtractResult {
+            status,
+            status_text,
+            final_url,
+            content_type,
+            mime_type,
+            link_header,
+            kind: kind.to_string(),
+            title: None,
+            content: None,
+            declared_links: None,
+            useful: None,
+            is_cloudflare: false,
+            is_js_rendered: false,
+            rsc_html: None,
+            pdf: None,
+            body_text: None,
+            error: None,
+            failure: None,
+        });
+    }
+
+    let bytes = read_body_bounded(response.into_body().into_reader(), max_bytes)?;
+
+    if is_pdf && extract_pdf {
+        let extracted = pdf::extract_pdf(&bytes, max_pdf_pages);
+        return Ok(FetchAndExtractResult {
+            status,
+            status_text,
+            final_url,
+            content_type,
+            mime_type,
+            link_header,
+            kind: "pdf".to_string(),
+            title: extracted.title.clone(),
+            content: Some(extracted.text.clone()),
+            declared_links: None,
+            useful: Some(extracted.supported),
+            is_cloudflare: false,
+            is_js_rendered: false,
+            rsc_html: None,
+            pdf: Some(extracted),
+            body_text: None,
+            error: None,
+            failure: None,
+        });
+    }
+
+    let charset = extract_charset(&content_type);
+    let text = crate::decode_html_bytes(&bytes, charset.as_deref());
+    let cf = is_cloudflare_challenge(
+        status,
+        cf_mitigated.as_deref(),
+        server_hdr.as_deref(),
+        &text,
+        is_html,
+    );
+
+    if is_html && extract_html {
+        if cf {
+            return Ok(FetchAndExtractResult {
+                status,
+                status_text,
+                final_url,
+                content_type,
+                mime_type,
+                link_header,
+                kind: "html".to_string(),
+                title: None,
+                content: None,
+                declared_links: None,
+                useful: Some(false),
+                is_cloudflare: true,
+                is_js_rendered: false,
+                rsc_html: None,
+                pdf: None,
+                body_text: None,
+                error: Some(format!("HTTP {status}: Blocked by Cloudflare challenge page")),
+                failure: None,
+            });
+        }
+        let extracted = html_md::extract_html(&text, &final_url, link_header.as_deref());
+        let js_rendered = !extracted.useful && is_likely_js_rendered(&text);
+        let rsc_html = if !extracted.useful
+            && text.len() <= MAX_RSC_HTML_BYTES
+            && text.contains("__next_f")
+        {
+            Some(text)
+        } else {
+            None
+        };
+        return Ok(FetchAndExtractResult {
+            status,
+            status_text,
+            final_url,
+            content_type,
+            mime_type,
+            link_header,
+            kind: "html".to_string(),
+            title: Some(extracted.title),
+            content: Some(extracted.content),
+            declared_links: Some(extracted.declared_links),
+            useful: Some(extracted.useful),
+            is_cloudflare: false,
+            is_js_rendered: js_rendered,
+            rsc_html,
+            pdf: None,
+            body_text: None,
+            error: None,
+            failure: None,
+        });
+    }
+
+    Ok(FetchAndExtractResult {
+        status,
+        status_text,
+        final_url,
+        content_type,
+        mime_type,
+        link_header,
+        kind: "text".to_string(),
+        title: None,
+        content: None,
+        declared_links: None,
+        useful: None,
+        is_cloudflare: cf,
+        is_js_rendered: false,
+        rsc_html: None,
+        pdf: None,
+        body_text: Some(text),
+        error: None,
+        failure: None,
+    })
+}
+
+fn mime_type_is_image(content_type: &str) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        mime.as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn blocks_loopback_by_default_and_extracts_html_when_allowed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = format!(
+            "<!doctype html><html><head><title>Rust Fetch</title></head><body><article><h1>Hello</h1><p>{}</p></article></body></html>",
+            "Pure Rust ureq + rustls extraction keeps raw HTML out of Node V8 heap. ".repeat(12)
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let url = format!("http://{addr}/page");
+        // 1. Blocked by default SSRF rules (127.0.0.1)
+        let blocked = fetch_and_extract(FetchAndExtractPayload {
+            url: url.clone(),
+            headers: HashMap::new(),
+            timeout_ms: Some(3_000),
+            max_bytes: None,
+            max_redirects: None,
+            allow_ranges: vec![],
+            proxy_url: None,
+            extract_html: Some(true),
+            extract_pdf: Some(false),
+            max_pdf_pages: None,
+        });
+        assert!(blocked.is_err());
+        assert!(blocked.unwrap_err().contains("Blocked internal address"));
+
+        // 2. Allowed when 127.0.0.0/8 is explicitly permitted
+        let allowed = fetch_and_extract(FetchAndExtractPayload {
+            url,
+            headers: HashMap::new(),
+            timeout_ms: Some(3_000),
+            max_bytes: None,
+            max_redirects: None,
+            allow_ranges: vec!["127.0.0.0/8".to_string()],
+            proxy_url: None,
+            extract_html: Some(true),
+            extract_pdf: Some(false),
+            max_pdf_pages: None,
+        })
+        .unwrap();
+        assert_eq!(allowed.status, 200);
+        assert_eq!(allowed.kind, "html");
+        assert_eq!(allowed.title.as_deref(), Some("Rust Fetch"));
+        assert_eq!(allowed.useful, Some(true));
+        assert!(allowed.content.unwrap().contains("Pure Rust ureq + rustls"));
+        let _ = handle.join();
+    }
+}

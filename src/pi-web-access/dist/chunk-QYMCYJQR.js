@@ -1,9 +1,10 @@
 // src/pi-web-access/native-worker.ts
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { accessSync, constants as fsConstants, existsSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { accessSync, constants as fsConstants, existsSync, statSync } from "node:fs";
 import { unlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import net from "node:net";
+import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 var DEFAULT_IDLE_MS = 6e4;
@@ -439,6 +440,98 @@ async function checkSsrfIpWithNativeWorker(ip, allowRanges, options) {
     return null;
   }
 }
+async function fetchAndExtractWithNativeWorker(params, options) {
+  if (options?.signal?.aborted) throw createAbortError();
+  try {
+    const payload = {
+      url: params.url,
+      ...params.headers ? { headers: params.headers } : {},
+      ...params.timeoutMs !== void 0 ? { timeout_ms: Math.ceil(params.timeoutMs) } : {},
+      ...params.maxBytes !== void 0 ? { max_bytes: Math.floor(params.maxBytes) } : {},
+      ...params.maxRedirects !== void 0 ? { max_redirects: params.maxRedirects } : {},
+      ...params.allowRanges ? { allow_ranges: params.allowRanges } : {},
+      ...params.proxyUrl ? { proxy_url: params.proxyUrl } : {},
+      ...params.extractHtml !== void 0 ? { extract_html: params.extractHtml } : {},
+      ...params.extractPdf !== void 0 ? { extract_pdf: params.extractPdf } : {},
+      ...params.maxPdfPages !== void 0 ? { max_pdf_pages: params.maxPdfPages } : {}
+    };
+    const raw = await sendWorkerRequest("fetch_and_extract", payload, options);
+    if (!raw || typeof raw !== "object") return null;
+    const obj = raw;
+    if (typeof obj.status !== "number" || typeof obj.kind !== "string") return null;
+    return {
+      status: obj.status,
+      statusText: typeof obj.statusText === "string" ? obj.statusText : "",
+      finalUrl: typeof obj.finalUrl === "string" ? obj.finalUrl : params.url,
+      contentType: typeof obj.contentType === "string" ? obj.contentType : "",
+      mimeType: typeof obj.mimeType === "string" ? obj.mimeType : "",
+      ...typeof obj.linkHeader === "string" ? { linkHeader: obj.linkHeader } : {},
+      kind: obj.kind,
+      ...typeof obj.title === "string" ? { title: obj.title } : {},
+      ...typeof obj.content === "string" ? { content: obj.content } : {},
+      ...isValidDeclaredLinks(obj.declaredLinks) ? { declaredLinks: obj.declaredLinks } : {},
+      ...typeof obj.useful === "boolean" ? { useful: obj.useful } : {},
+      ...obj.isCloudflare === true ? { isCloudflare: true } : {},
+      ...obj.isJsRendered === true ? { isJsRendered: true } : {},
+      ...typeof obj.rscHtml === "string" ? { rscHtml: obj.rscHtml } : {},
+      ...obj.pdf && typeof obj.pdf === "object" ? { pdf: obj.pdf } : {},
+      ...typeof obj.bodyText === "string" ? { bodyText: obj.bodyText } : {},
+      ...typeof obj.error === "string" ? { error: obj.error } : {},
+      ...typeof obj.failure === "string" ? { failure: obj.failure } : {}
+    };
+  } catch (err) {
+    if (options?.signal?.aborted || isAbortErr(err)) throw err;
+    if (err instanceof Error && err.message.startsWith("Blocked internal address:")) throw err;
+    return null;
+  }
+}
+function resolveSharedWebWorkerEndpoint(binPath) {
+  let fingerprint = binPath;
+  try {
+    const st = statSync(binPath);
+    fingerprint = `${binPath}:${st.size}:${Math.trunc(st.mtimeMs)}`;
+  } catch {
+  }
+  const hash = createHash("sha256").update(fingerprint).digest("hex").slice(0, 12);
+  if (process.platform === "win32") {
+    const user = (process.env.USERNAME || "user").replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24);
+    return `\\\\.\\pipe\\metis-web-${user}-${hash}`;
+  }
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : userInfo().username;
+  return join(tmpdir(), `metis-web-${uid}`, `worker-${hash}.sock`);
+}
+async function pingSharedWebWorker(endpoint, timeoutMs = 1500) {
+  return await new Promise((resolve) => {
+    const socket = net.createConnection(endpoint);
+    let buf = "";
+    let done = false;
+    const finish = (val) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(val);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    timer.unref();
+    socket.on("connect", () => {
+      socket.write('{"id":1,"op":"ping"}\n');
+    });
+    socket.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      const nl = buf.indexOf("\n");
+      if (nl < 0) return;
+      try {
+        const parsed = JSON.parse(buf.slice(0, nl));
+        const pid = parsed.result?.pid;
+        finish(parsed.ok && typeof pid === "number" ? { pid } : null);
+      } catch {
+        finish(null);
+      }
+    });
+    socket.on("error", () => finish(null));
+  });
+}
 function getActiveNativeWebWorkerPid() {
   if (!activeWorker || activeWorker.closed) return null;
   return activeWorker.child.pid ?? null;
@@ -468,6 +561,9 @@ export {
   extractHtmlWithNativeWorker,
   extractPdfWithNativeWorker,
   checkSsrfIpWithNativeWorker,
+  fetchAndExtractWithNativeWorker,
+  resolveSharedWebWorkerEndpoint,
+  pingSharedWebWorker,
   getActiveNativeWebWorkerPid,
   shutdownNativeWebWorker
 };

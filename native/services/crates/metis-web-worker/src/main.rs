@@ -1,5 +1,7 @@
 mod entities;
 mod html_md;
+mod http_fetch;
+mod ipc;
 mod pdf;
 mod ssrf;
 
@@ -13,7 +15,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
-const MAX_REQUEST_LINE_BYTES: usize = 80 * 1024 * 1024;
+pub(crate) const MAX_REQUEST_LINE_BYTES: usize = 80 * 1024 * 1024;
 const MAX_PDF_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_MAX_PDF_PAGES: usize = 100;
 
@@ -70,32 +72,57 @@ struct ErrResponse {
     error: String,
 }
 
-enum StdinEvent {
+pub(crate) enum StdinEvent {
     Line(Vec<u8>),
     TooLong,
     Eof,
     IoError,
 }
 
-fn parse_idle_ms() -> u64 {
+struct CliConfig {
+    idle_ms: u64,
+    serve_ipc: Option<String>,
+    notify_ready: bool,
+}
+
+fn parse_cli_config() -> CliConfig {
+    let mut idle_ms = 0u64;
+    let mut serve_ipc = None;
+    let mut notify_ready = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--idle-ms" {
             if let Some(val) = args.next() {
                 if let Ok(ms) = val.parse::<u64>() {
-                    return ms;
+                    idle_ms = ms;
                 }
             }
         } else if let Some(val) = arg.strip_prefix("--idle-ms=") {
             if let Ok(ms) = val.parse::<u64>() {
-                return ms;
+                idle_ms = ms;
             }
+        } else if arg == "--serve-ipc" {
+            if let Some(val) = args.next() {
+                if !val.trim().is_empty() {
+                    serve_ipc = Some(val);
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--serve-ipc=") {
+            if !val.trim().is_empty() {
+                serve_ipc = Some(val.to_string());
+            }
+        } else if arg == "--notify-ready" {
+            notify_ready = true;
         }
     }
-    0
+    CliConfig {
+        idle_ms,
+        serve_ipc,
+        notify_ready,
+    }
 }
 
-fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<StdinEvent> {
+pub(crate) fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<StdinEvent> {
     let mut buf = Vec::new();
     let mut exceeded = false;
     loop {
@@ -142,14 +169,14 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Std
     }
 }
 
-fn write_json_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
+pub(crate) fn write_json_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
     serde_json::to_writer(&mut *writer, value)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     writer.write_all(b"\n")?;
     writer.flush()
 }
 
-fn decode_html_bytes(bytes: &[u8], charset: Option<&str>) -> String {
+pub(crate) fn decode_html_bytes(bytes: &[u8], charset: Option<&str>) -> String {
     if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
         let (decoded, _, _) = enc.decode(&bytes[bom_len..]);
         return decoded.into_owned();
@@ -193,6 +220,7 @@ fn handle_request(req: RequestEnvelope) -> (Result<Value, String>, bool) {
         "ping" => (
             Ok(serde_json::json!({
                 "pong": true,
+                "pid": std::process::id(),
                 "version": env!("CARGO_PKG_VERSION"),
             })),
             false,
@@ -274,11 +302,27 @@ fn handle_request(req: RequestEnvelope) -> (Result<Value, String>, bool) {
                 Err(e) => (Err(format!("Invalid check_ssrf_ip payload: {e}")), false),
             }
         }
+        "fetch_and_extract" => {
+            let parsed: Result<http_fetch::FetchAndExtractPayload, _> =
+                serde_json::from_value(req.payload);
+            match parsed {
+                Ok(p) => match http_fetch::fetch_and_extract(p) {
+                    Ok(res) => (
+                        serde_json::to_value(res).map_err(|e| {
+                            format!("Failed to serialize fetch_and_extract result: {e}")
+                        }),
+                        false,
+                    ),
+                    Err(e) => (Err(e), false),
+                },
+                Err(e) => (Err(format!("Invalid fetch_and_extract payload: {e}")), false),
+            }
+        }
         other => (Err(format!("Unknown op: {other}")), false),
     }
 }
 
-fn process_line(line: &[u8]) -> (Option<Value>, bool) {
+pub(crate) fn process_line(line: &[u8]) -> (Option<Value>, bool) {
     let trimmed = trim_ascii_ws(line);
     if trimmed.is_empty() {
         return (None, false);
@@ -349,7 +393,16 @@ fn trim_ascii_ws(mut s: &[u8]) -> &[u8] {
 }
 
 fn main() {
-    let idle_ms = parse_idle_ms();
+    let cfg = parse_cli_config();
+    if let Some(endpoint) = cfg.serve_ipc.as_deref() {
+        let idle = if cfg.idle_ms > 0 { cfg.idle_ms } else { 60_000 };
+        if let Err(err) = ipc::serve_ipc(endpoint, idle, cfg.notify_ready) {
+            eprintln!("metis_web_worker IPC server error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let idle_ms = cfg.idle_ms;
     let (tx, rx) = mpsc::sync_channel::<StdinEvent>(4);
 
     thread::spawn(move || {

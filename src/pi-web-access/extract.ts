@@ -3,7 +3,6 @@ import { extractHeadingTitle, type ExtractedContent, type ExtractOptions, type R
 import { webFetch as fetch, type ProxiedRequestInit } from "./proxy-transport.ts";
 import { extractMediaFrames } from "./media-frames.ts";
 import { webCredentialsPath, loadWebAccessConfig, webPreferencesPath } from "./config.ts";
-import type TurndownService from "turndown";
 import pLimit from "p-limit";
 import { activityMonitor } from "./activity.ts";
 import { extractRSCContent } from "./rsc-extract.ts";
@@ -30,7 +29,11 @@ import { isImageEnabled } from "./feature-config.ts";
 import { assertAuthFetchUrl, authFetchRedirectGuard, type AuthFetchProfile } from "./auth-fetch.ts";
 import { getBrowserCookiesForHosts } from "./chrome-cookies.ts";
 import { sanitizeInlineDataUris } from "./data-uri-sanitize.ts";
-import { extractHtmlWithNativeWorker } from "./native-worker.ts";
+import {
+	extractHtmlWithNativeWorker,
+	fetchAndExtractWithNativeWorker,
+	isNativeWebWorkerAvailable,
+} from "./native-worker.ts";
 
 const DEFAULT_TIMEOUT_MS = 30000;
 const MAX_CONFIGURED_TIMEOUT_MS = 2_147_483_647;
@@ -66,48 +69,6 @@ type FetchProvider = typeof FETCH_PROVIDERS[number];
 type FetchRouting = { providers: FetchProvider[]; allowRemoteHostedProviders: boolean };
 const DEFAULT_FETCH_PROVIDER_ORDER: FetchProvider[] = ["http", "firecrawl", "crawl4ai", "jina", "tinyfish", "search1api", "querit", "kagi", "ollama", "parallel", "brightdata", "gemini"];
 const REMOTE_HOSTED_FETCH_PROVIDERS = new Set<FetchProvider>(["jina", "tinyfish", "search1api", "querit", "kagi", "ollama", "parallel", "parallel-mcp", "brightdata", "gemini"]);
-
-function isDefuddleConsoleError(args: Parameters<typeof console.error>): boolean {
-	const prefix = args[0];
-	return prefix === "Defuddle" || (typeof prefix === "string" && /^Defuddle(?:\s|:)/.test(prefix));
-}
-
-async function extractWithDefuddle(text: string, url: string): Promise<{ title: string; content: string } | null> {
-	const { Defuddle } = await import("defuddle/node");
-	const { parseHTML } = await import("linkedom");
-	const { document } = parseHTML(text);
-	Object.defineProperty(document, "location", {
-		value: new URL(url),
-		configurable: true,
-	});
-	let processingError: unknown;
-	const originalConsoleError = console.error;
-	console.error = (...args) => {
-		if (isDefuddleConsoleError(args)) {
-			if (args[0] === "Defuddle" && args[1] === "Error processing document:") {
-				processingError = args[2];
-			}
-			return;
-		}
-		originalConsoleError(...args);
-	};
-
-	let resultPromise: ReturnType<typeof Defuddle>;
-	try {
-		// With useAsync:false, Defuddle parses synchronously before returning its promise.
-		// Keep the console interception limited to that call so unrelated Pi output is
-		// never routed through this fallback's handler.
-		resultPromise = Defuddle(document as unknown as Document, url, { markdown: true, useAsync: false });
-	} finally {
-		console.error = originalConsoleError;
-	}
-
-	const result = await resultPromise;
-	if (processingError !== undefined) {
-		throw new Error(`Defuddle failed to process document: ${errorMessage(processingError)}`);
-	}
-	return typeof result.content === "string" ? { title: result.title, content: result.content } : null;
-}
 
 export { loadSsrfConfig } from "./ssrf-protection.ts";
 
@@ -266,18 +227,18 @@ function abortedResult(url: string): ExtractedContent {
 	return { url, title: "", content: "", error: "Aborted" };
 }
 
-// Share first-use initialization without loading Turndown at extension startup.
-let turndownInstance: Promise<TurndownService> | undefined;
-async function loadTurndown(): Promise<TurndownService> {
-	const { default: TurndownService } = await import("turndown");
-	return new TurndownService({
-		headingStyle: "atx",
-		codeBlockStyle: "fenced",
-	});
+function isUnpatchedGlobalFetch(): boolean {
+	const src = Function.prototype.toString.call(globalThis.fetch);
+	return src.includes("internal/deps/undici") || src.includes("[native code]");
 }
-function getTurndown(): Promise<TurndownService> {
-	turndownInstance ??= loadTurndown();
-	return turndownInstance;
+
+function resolveEnvProxyForUrl(targetUrl: string, trustEnvProxy: boolean): string | null {
+	if (!trustEnvProxy) return null;
+	const isHttps = targetUrl.startsWith("https:");
+	const raw = isHttps
+		? (process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy)
+		: (process.env.HTTP_PROXY || process.env.http_proxy || process.env.ALL_PROXY || process.env.all_proxy);
+	return raw?.trim() || null;
 }
 
 const fetchLimit = pLimit(CONCURRENT_LIMIT);
@@ -954,20 +915,176 @@ async function extractViaHttp(
 		const ssrf = loadSsrfConfig();
 		const domainPolicy = loadFetchContentDomainPolicy();
 		const authProfile = options?.authFetchProfile;
+		const requestHeaders: Record<string, string> = {
+			"User-Agent": "OpenAI File Downloader, XaiImageApiFetch/1.0",
+			"Accept": preferMarkdown ? MARKDOWN_FIRST_ACCEPT : BROWSER_ACCEPT,
+			"Accept-Language": "en-US,en;q=0.9",
+			"Cache-Control": "no-cache",
+			"Sec-Fetch-Dest": "document",
+			"Sec-Fetch-Mode": "navigate",
+			"Sec-Fetch-Site": "none",
+			"Sec-Fetch-User": "?1",
+			"Upgrade-Insecure-Requests": "1",
+		};
+		const canUseNativeHttp = !authProfile
+			&& !options?.fetch
+			&& !options?.lookup
+			&& !options?.proxy
+			&& !domainPolicy
+			&& options?.mode !== "raw"
+			&& isUnpatchedGlobalFetch()
+			&& isNativeWebWorkerAvailable();
+		if (canUseNativeHttp) {
+			const nativeFetch = await fetchAndExtractWithNativeWorker(
+				{
+					url,
+					headers: requestHeaders,
+					timeoutMs: Math.max(100, timeoutMs - (Date.now() - startedAt)),
+					maxBytes: 5 * 1024 * 1024,
+					allowRanges: ssrf.allowRanges,
+					proxyUrl: resolveEnvProxyForUrl(url, ssrf.trustEnvProxy),
+					extractHtml: true,
+					extractPdf: false,
+				},
+				{ signal: controller.signal },
+			);
+			controller.signal.throwIfAborted();
+			if (nativeFetch && nativeFetch.kind !== "image" && nativeFetch.kind !== "pdf") {
+				if (nativeFetch.status < 200 || nativeFetch.status >= 300) {
+					activityMonitor.logComplete(activityId, nativeFetch.status);
+					if (nativeFetch.isCloudflare) {
+						return {
+							url,
+							title: "",
+							content: "",
+							error: `HTTP ${nativeFetch.status}: Blocked by Cloudflare challenge page`,
+							status: nativeFetch.status,
+						};
+					}
+					return {
+						url,
+						title: "",
+						content: "",
+						error: `HTTP ${nativeFetch.status}: ${nativeFetch.statusText}`,
+						status: nativeFetch.status,
+					};
+				}
+				if (nativeFetch.kind === "error") {
+					activityMonitor.logComplete(activityId, nativeFetch.status);
+					return {
+						url,
+						title: "",
+						content: "",
+						error: nativeFetch.error ?? "Native HTTP fetch failed",
+					};
+				}
+				if (nativeFetch.kind === "unsupported") {
+					activityMonitor.logComplete(activityId, nativeFetch.status);
+					return {
+						url,
+						title: "",
+						content: "",
+						error: `Unsupported content type: ${nativeFetch.mimeType || nativeFetch.contentType}`,
+					};
+				}
+				if (nativeFetch.kind === "html") {
+					if (nativeFetch.isCloudflare) {
+						activityMonitor.logComplete(activityId, nativeFetch.status);
+						return {
+							url,
+							title: "",
+							content: "",
+							error: `HTTP ${nativeFetch.status}: Blocked by Cloudflare challenge page`,
+							status: nativeFetch.status,
+						};
+					}
+					const declaredLinks = nativeFetch.declaredLinks ?? [];
+					const extractedContent = nativeFetch.content ?? "";
+					const extractedTitle = nativeFetch.title ?? "";
+					if (nativeFetch.useful && extractedContent.length >= MIN_USEFUL_CONTENT) {
+						activityMonitor.logComplete(activityId, nativeFetch.status);
+						return {
+							url,
+							title: extractedTitle,
+							content: appendDeclaredWebLinks(extractedContent, declaredLinks),
+							error: null,
+							declaredLinks,
+						};
+					}
+					if (nativeFetch.rscHtml) {
+						const rscResult = extractRSCContent(nativeFetch.rscHtml);
+						if (rscResult && rscResult.content.length >= MIN_USEFUL_CONTENT) {
+							activityMonitor.logComplete(activityId, nativeFetch.status);
+							return {
+								url,
+								title: rscResult.title || extractedTitle,
+								content: appendDeclaredWebLinks(rscResult.content, declaredLinks),
+								error: null,
+								declaredLinks,
+							};
+						}
+					}
+					activityMonitor.logComplete(activityId, nativeFetch.status);
+					return {
+						url,
+						title: extractedTitle,
+						content: appendDeclaredWebLinks("", declaredLinks),
+						error: nativeFetch.isJsRendered
+							? "Page appears to be JavaScript-rendered (content loads dynamically)"
+							: extractedContent
+								? "Extracted content appears incomplete"
+								: "Could not extract readable content from HTML structure",
+						declaredLinks,
+					};
+				}
+				if (nativeFetch.kind === "text" && nativeFetch.bodyText !== undefined) {
+					activityMonitor.logComplete(activityId, nativeFetch.status);
+					const text = nativeFetch.bodyText;
+					const title = extractTextTitle(text, url);
+					if (nativeFetch.mimeType !== "text/markdown" && nativeFetch.mimeType !== "text/x-markdown") {
+						return { url, title, content: text, error: null };
+					}
+					const declaredLinks = discoverDeclaredWebLinks(
+						null,
+						nativeFetch.linkHeader ?? null,
+						nativeFetch.finalUrl || url,
+					);
+					const markdown = {
+						url,
+						title,
+						content: appendDeclaredWebLinks(text, declaredLinks),
+						error: null,
+						declaredLinks,
+					};
+					if (!preferMarkdown || text.trim().length >= MIN_USEFUL_CONTENT) return markdown;
+					const normal = await extractViaHttp(
+						url,
+						Math.max(1, timeoutMs - (Date.now() - startedAt)),
+						signal,
+						options,
+						false,
+					);
+					if (signal?.aborted || isNonRecoverableHttpError(normal.error)
+						|| normal.status === 404 || normal.status === 410 || isAbortError(normal.error)) {
+						return normal;
+					}
+					const normalHasBody = normal.content.trim()
+						!== appendDeclaredWebLinks("", normal.declaredLinks ?? []).trim();
+					if (normalHasBody || !markdown.content.trim()) return normal;
+					return {
+						...normal,
+						...markdown,
+						error: "Extracted content appears incomplete"
+							+ (normal.error ? `\nBrowser retry failed: ${normal.error}` : ""),
+					};
+				}
+			}
+		}
+
 		const requestInit: ProxiedRequestInit = {
 			signal: controller.signal,
 			__proxy: options?.proxy,
-			headers: {
-				"User-Agent": "OpenAI File Downloader, XaiImageApiFetch/1.0",
-				"Accept": preferMarkdown ? MARKDOWN_FIRST_ACCEPT : BROWSER_ACCEPT,
-				"Accept-Language": "en-US,en;q=0.9",
-				"Cache-Control": "no-cache",
-				"Sec-Fetch-Dest": "document",
-				"Sec-Fetch-Mode": "navigate",
-				"Sec-Fetch-Site": "none",
-				"Sec-Fetch-User": "?1",
-				"Upgrade-Insecure-Requests": "1",
-			},
+			headers: requestHeaders,
 		};
 		const response = authProfile
 			? await fetchAuthenticatedRemoteUrl(url, requestInit, { ssrf, domainPolicy, proxy: options?.proxy, fetch: options?.fetch, ...(options?.lookup ? { lookup: options.lookup } : {}) }, authProfile)
@@ -1143,74 +1260,49 @@ async function extractViaHttp(
 			signal: controller.signal,
 		});
 		controller.signal.throwIfAborted();
-		if (nativeResult) {
-			const declaredLinks = nativeResult.declaredLinks;
-			if (nativeResult.useful && nativeResult.content.length >= MIN_USEFUL_CONTENT) {
-				activityMonitor.logComplete(activityId, response.status);
-				return {
-					url,
-					title: nativeResult.title,
-					content: appendDeclaredWebLinks(nativeResult.content, declaredLinks),
-					error: null,
-					declaredLinks,
-				};
-			}
-			const rscResult = extractRSCContent(text);
-			if (rscResult && rscResult.content.length >= MIN_USEFUL_CONTENT) {
-				activityMonitor.logComplete(activityId, response.status);
-				return {
-					url,
-					title: rscResult.title || nativeResult.title,
-					content: appendDeclaredWebLinks(rscResult.content, declaredLinks),
-					error: null,
-					declaredLinks,
-				};
-			}
-		}
-
-		const { parseHTML } = await import("linkedom");
-		const { document } = parseHTML(text);
-		const documentTitle = document.title?.trim() ?? "";
-		const declaredLinks = discoverDeclaredWebLinks(
-			document as unknown as Document,
-			linkHeader,
-			responseUrl,
-		);
-		const { Readability } = await import("@mozilla/readability");
-		const reader = new Readability(document as unknown as Document);
-		const article = reader.parse();
-
-		let markdown = "";
-		if (article) {
-			if (typeof article.content !== "string") throw new Error("Readability returned invalid article content");
-			markdown = (await getTurndown()).turndown(article.content);
+		if (!nativeResult) {
 			activityMonitor.logComplete(activityId, response.status);
-			if (markdown.length >= MIN_USEFUL_CONTENT) {
-				return { url, title: article.title || documentTitle,
-					content: appendDeclaredWebLinks(markdown, declaredLinks), error: null, declaredLinks };
-			}
+			return {
+				url,
+				title: "",
+				content: "",
+				error: "Native web worker (metis_web_worker) is unavailable for HTML extraction",
+			};
+		}
+		const declaredLinks = nativeResult.declaredLinks;
+		if (nativeResult.useful && nativeResult.content.length >= MIN_USEFUL_CONTENT) {
+			activityMonitor.logComplete(activityId, response.status);
+			return {
+				url,
+				title: nativeResult.title,
+				content: appendDeclaredWebLinks(nativeResult.content, declaredLinks),
+				error: null,
+				declaredLinks,
+			};
 		}
 		const rscResult = extractRSCContent(text);
 		if (rscResult && rscResult.content.length >= MIN_USEFUL_CONTENT) {
-			if (!article) activityMonitor.logComplete(activityId, response.status);
-			return { url, title: rscResult.title,
-				content: appendDeclaredWebLinks(rscResult.content, declaredLinks), error: null, declaredLinks };
+			activityMonitor.logComplete(activityId, response.status);
+			return {
+				url,
+				title: rscResult.title || nativeResult.title,
+				content: appendDeclaredWebLinks(rscResult.content, declaredLinks),
+				error: null,
+				declaredLinks,
+			};
 		}
-		controller.signal.throwIfAborted();
-		const defuddleResult = await extractWithDefuddle(text, response.url || url);
-		controller.signal.throwIfAborted();
-		if (defuddleResult && defuddleResult.content.length >= MIN_USEFUL_CONTENT) {
-			if (!article) activityMonitor.logComplete(activityId, response.status);
-			return { url, title: article?.title || documentTitle || defuddleResult.title,
-				content: appendDeclaredWebLinks(defuddleResult.content, declaredLinks), error: null, declaredLinks };
-		}
-		if (!article) activityMonitor.logComplete(activityId, response.status);
-		return { url, title: article?.title || documentTitle,
-			content: appendDeclaredWebLinks(markdown, declaredLinks),
+		activityMonitor.logComplete(activityId, response.status);
+		return {
+			url,
+			title: nativeResult.title,
+			content: appendDeclaredWebLinks("", declaredLinks),
 			error: isLikelyJSRendered(text)
 				? "Page appears to be JavaScript-rendered (content loads dynamically)"
-				: article ? "Extracted content appears incomplete" : "Could not extract readable content from HTML structure",
-			declaredLinks };
+				: nativeResult.content
+					? "Extracted content appears incomplete"
+					: "Could not extract readable content from HTML structure",
+			declaredLinks,
+		};
 
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);

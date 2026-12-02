@@ -117,26 +117,6 @@ export function loadPDFConfig(): PDFConfig {
 	};
 }
 
-async function getUnpdf() {
-	if (
-		typeof (Promise as PromiseConstructor & { try?: unknown }).try !==
-		"function"
-	) {
-		const { default: promiseTry } = await import("promise.try");
-		promiseTry.shim();
-	}
-
-	const [unpdf, pdfjs] = await Promise.all([
-		import("unpdf"),
-		import("unpdf/pdfjs"),
-	]);
-	const { VerbosityLevel } = pdfjs as typeof pdfjs & {
-		VerbosityLevel: { ERRORS: number };
-	};
-
-	return { getDocumentProxy: unpdf.getDocumentProxy, VerbosityLevel };
-}
-
 /**
  * Extract text from a PDF buffer and save it to a Markdown file.
  */
@@ -220,74 +200,20 @@ export async function extractPDFToMarkdown(
 	if (signal?.aborted) {
 		throw new DOMException("Aborted", "AbortError");
 	}
-	if (nativePdf && nativePdf.supported) {
-		const title = nativePdf.title?.trim() || urlTitle;
-		const metaAuthor = nativePdf.author?.trim() || undefined;
-		const pagesToExtract = Math.min(nativePdf.totalPages, safeMaxPages);
-		const truncated = nativePdf.totalPages > safeMaxPages;
-		return writeMarkdownResult({
-			markdownBody: nativePdf.text,
-			title,
-			pages: nativePdf.totalPages,
-			outputDir,
-			filename,
-			url,
-			metaAuthor,
-			truncated,
-			pagesToExtract,
-		});
+	if (!nativePdf) {
+		throw new Error("Native PDF extraction worker (metis_web_worker) is unavailable");
 	}
-
-	const { getDocumentProxy, VerbosityLevel } = await getUnpdf();
-	const pdf = await getDocumentProxy(new Uint8Array(buffer), {
-		verbosity: VerbosityLevel.ERRORS,
-	});
-	const metadata = await pdf.getMetadata();
-	const metadataInfo =
-		metadata.info && typeof metadata.info === "object"
-			? (metadata.info as Record<string, unknown>)
-			: null;
-
-	const metaTitle =
-		typeof metadataInfo?.Title === "string" ? metadataInfo.Title : undefined;
-	const metaAuthor =
-		typeof metadataInfo?.Author === "string" ? metadataInfo.Author : undefined;
-	const title = metaTitle?.trim() || urlTitle;
-	const pagesToExtract = Math.min(pdf.numPages, safeMaxPages);
-	const truncated = pdf.numPages > safeMaxPages;
-	const pages: { pageNum: number; text: string }[] = [];
-
-	for (let i = 1; i <= pagesToExtract; i++) {
-		const page = await pdf.getPage(i);
-		const textContent = await page.getTextContent();
-		const pageText = textContent.items
-			.map((item: unknown) => {
-				const textItem = item as { str?: string };
-				return textItem.str || "";
-			})
-			.join(" ")
-			.replace(/\s+/g, " ")
-			.trim();
-
-		if (pageText) {
-			pages.push({ pageNum: i, text: pageText });
-		}
+	if (!nativePdf.supported) {
+		throw new Error("PDF format is encrypted or unsupported by native local extraction");
 	}
-
-	const bodyLines: string[] = [];
-	for (let i = 0; i < pages.length; i++) {
-		if (i > 0) {
-			bodyLines.push("");
-			bodyLines.push(`<!-- Page ${pages[i].pageNum} -->`);
-			bodyLines.push("");
-		}
-		bodyLines.push(pages[i].text);
-	}
-
+	const title = nativePdf.title?.trim() || urlTitle;
+	const metaAuthor = nativePdf.author?.trim() || undefined;
+	const pagesToExtract = Math.min(nativePdf.totalPages, safeMaxPages);
+	const truncated = nativePdf.totalPages > safeMaxPages;
 	return writeMarkdownResult({
-		markdownBody: bodyLines.join("\n"),
+		markdownBody: nativePdf.text,
 		title,
-		pages: pdf.numPages,
+		pages: nativePdf.totalPages,
 		outputDir,
 		filename,
 		url,
