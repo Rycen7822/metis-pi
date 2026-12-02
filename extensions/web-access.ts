@@ -79,6 +79,7 @@ export default function webAccess(pi: ExtensionAPI): void {
   });
   let initialized = false;
   let initPromise: Promise<void> | undefined;
+  let toolParameters: object | undefined;
   let generation = 0;
   let pendingSession: { type: "session_start" | "session_tree"; event: unknown; ctx: ExtensionContext } | undefined;
   const pendingToolCalls: Array<{ event: unknown; ctx: ExtensionContext }> = [];
@@ -99,7 +100,7 @@ export default function webAccess(pi: ExtensionAPI): void {
         });
         actions.clear();
         for (const [key, value] of loadedActions) actions.set(key, value);
-        updateDeferredActionSignatures("web_access", actions);
+        updateDeferredActionSignatures("web_access", actions, toolParameters);
         try {
           if (pendingSession && generation === startEpoch) {
             const session = pendingSession;
@@ -229,6 +230,7 @@ export default function webAccess(pi: ExtensionAPI): void {
       actions.has("content") && "retrieve stored content",
     ].filter(Boolean).join(", ");
     const definition = createDeferredActionTool("web_access", `Web access: ${capabilities}.`, actions);
+    toolParameters = definition.parameters;
     pi.registerTool({
       ...definition,
       async execute(id, input, signal, onUpdate, ctx) {

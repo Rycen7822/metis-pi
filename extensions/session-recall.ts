@@ -17,6 +17,7 @@ export default function sessionRecall(pi: ExtensionAPI): void {
   ]);
   let toolsLoaded = false;
   let toolsPromise: Promise<void> | undefined;
+  let toolParameters: object | undefined;
 
   const ensureToolsLoaded = async (): Promise<void> => {
     if (toolsLoaded) return;
@@ -30,7 +31,7 @@ export default function sessionRecall(pi: ExtensionAPI): void {
         });
         actions.clear();
         for (const [key, value] of loaded) actions.set(key, value);
-        updateDeferredActionSignatures("session_recall", actions);
+        updateDeferredActionSignatures("session_recall", actions, toolParameters);
         toolsLoaded = true;
       })
       .catch((error) => {
@@ -45,6 +46,7 @@ export default function sessionRecall(pi: ExtensionAPI): void {
     "Search past sessions by literal or local hybrid retrieval, or ask an LLM about one session.",
     actions,
   );
+  toolParameters = definition.parameters;
   pi.registerTool({
     ...definition,
     async execute(id, input, signal, onUpdate, ctx) {

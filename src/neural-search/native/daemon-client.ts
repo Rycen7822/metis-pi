@@ -48,6 +48,13 @@ export interface DaemonClientOptions {
   idleTimeoutMs?: number;
   maxFrameBytes?: number;
   handshakeTimeoutMs?: number;
+  cleanupTimeoutMs?: number;
+}
+
+export interface SendOptions {
+  readonly signal?: AbortSignal;
+  readonly trackAbandonedCreate?: boolean;
+  readonly background?: boolean;
 }
 
 type Refable = { ref?: () => void; unref?: () => void };
@@ -64,6 +71,7 @@ type RpcOutcome = { ok: true; data: unknown } | { ok: false; error: string };
 interface PendingCall {
   resolve: (outcome: RpcOutcome) => void;
   reject: (error: Error) => void;
+  readonly background?: boolean;
   cleanup?: () => void;
 }
 
@@ -229,6 +237,7 @@ export class SearchDaemonClient {
   private readonly idleTimeoutMs: number;
   private readonly maxFrameBytes: number;
   private readonly handshakeTimeoutMs: number;
+  private readonly cleanupTimeoutMs: number;
   private current: DaemonProcess | null = null;
   private readonly retiring = new Set<DaemonProcess>();
   private nextRequestId = 1;
@@ -238,6 +247,10 @@ export class SearchDaemonClient {
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.maxFrameBytes = options.maxFrameBytes ?? MAX_FRAME_BYTES;
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    const defaultCleanupMs = this.handshakeTimeoutMs > 0
+      ? Math.min(this.handshakeTimeoutMs, SHUTDOWN_SIGTERM_MS)
+      : SHUTDOWN_SIGTERM_MS;
+    this.cleanupTimeoutMs = options.cleanupTimeoutMs ?? defaultCleanupMs;
   }
 
   /** PID of the currently live daemon process, or null when idle/not spawned. */
@@ -289,7 +302,7 @@ export class SearchDaemonClient {
         enableFsRootScanning: Boolean(options.enableFsRootScanning),
         enableHomeDirScanning: Boolean(options.enableHomeDirScanning),
         followSymlinks: Boolean(options.followSymlinks),
-      }, callController?.signal, true);
+      }, { signal: callController?.signal, trackAbandonedCreate: true });
       if (!outcome.ok) {
         proc.handshakeSucceeded = true;
         return { result: err(outcome.error), startupFailed: false };
@@ -328,9 +341,9 @@ export class SearchDaemonClient {
     proc: DaemonProcess,
     op: string,
     params: Record<string, unknown>,
-    signal?: AbortSignal,
-    trackAbandonedCreate = false,
+    options: SendOptions = {},
   ): Promise<RpcOutcome> {
+    const { signal, trackAbandonedCreate = false, background = false } = options;
     if (proc.exited) {
       return Promise.reject(new Error("Search daemon process is not running."));
     }
@@ -347,7 +360,7 @@ export class SearchDaemonClient {
       return Promise.reject(new Error("Search daemon stdin is closed."));
     }
     return new Promise<RpcOutcome>((resolve, reject) => {
-      const entry: PendingCall = { resolve, reject };
+      const entry: PendingCall = { resolve, reject, background };
       if (signal) {
         const onAbort = () => {
           if (!proc.pending.delete(requestId)) return;
@@ -387,11 +400,26 @@ export class SearchDaemonClient {
       this.updateRef(proc);
       return;
     }
-    void this.send(proc, "destroy", { handle }).catch(() => {
-      /* Best-effort teardown; process exit cleans up all handles. */
-    }).finally(() => {
-      this.maybeShutdownIfDrained(proc);
-    });
+    this.destroyHandleBestEffort(proc, handle);
+  }
+
+  private destroyHandleBestEffort(proc: DaemonProcess, handle: number): void {
+    const controller = this.cleanupTimeoutMs > 0 ? new AbortController() : undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (controller) {
+      timer = setTimeout(() => {
+        controller.abort(new Error("Search daemon handle cleanup timed out."));
+      }, this.cleanupTimeoutMs);
+      timer.unref();
+    }
+    void this.send(proc, "destroy", { handle }, { signal: controller?.signal, background: true })
+      .catch(() => {
+        /* Best-effort teardown; process exit cleans up all handles. */
+      })
+      .finally(() => {
+        if (timer) clearTimeout(timer);
+        this.maybeShutdownIfDrained(proc);
+      });
   }
 
   /** Cleanly shut down the currently active and retiring daemon processes, if any. */
@@ -485,10 +513,17 @@ export class SearchDaemonClient {
     }
   }
 
+  private hasForegroundPending(proc: DaemonProcess): boolean {
+    for (const call of proc.pending.values()) {
+      if (!call.background) return true;
+    }
+    return false;
+  }
+
   private updateRef(proc: DaemonProcess): void {
     const keepAlive = !proc.closed
       && (proc.shutdownWaiters > 0
-        || (!proc.exited && !proc.shuttingDown && (proc.inFlightCreates > 0 || proc.pending.size > 0)));
+        || (!proc.exited && !proc.shuttingDown && (proc.inFlightCreates > 0 || this.hasForegroundPending(proc))));
     setProcessRef(proc.child, keepAlive);
   }
 
@@ -561,7 +596,7 @@ export class SearchDaemonClient {
       if (proc.abandonedCreates.delete(parsed.request_id) && parsed.ok && !proc.exited && !proc.shuttingDown) {
         const handle = (parsed.data as { handle?: unknown } | undefined)?.handle;
         if (typeof handle === "number" && Number.isSafeInteger(handle) && handle > 0) {
-          void this.send(proc, "destroy", { handle }).catch(() => {});
+          this.destroyHandleBestEffort(proc, handle);
         }
       }
       return;

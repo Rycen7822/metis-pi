@@ -513,6 +513,8 @@ test("lazy hydration refreshes compaction signatures and disabled dynamic-agents
   const result = runLoaderProbe<{
     sessionANotice: string | undefined;
     sessionBNotice: string | undefined;
+    sessionCHydratedNotice: string | undefined;
+    replacementNotice: string | undefined;
     branchScans: number;
   }>(`
     const { Type } = await import("typebox");
@@ -532,14 +534,43 @@ test("lazy hydration refreshes compaction signatures and disabled dynamic-agents
       parameters: Type.Object({ url: Type.String() }),
       async execute() { return { content: [], details: {} }; },
     });
-    updateDeferredActionSignatures("lazy_demo", actionsA);
+    updateDeferredActionSignatures("lazy_demo", actionsA, toolA.parameters);
 
     // Session B opens cold without "fetch": must not prune Session A's hydrated signature,
-    // while Session B's own compaction notice filters by Session B's declared action enum.
+    // while Session B's own compaction notice omits "fetch".
     const toolB = createDeferredActionTool("lazy_demo", "Demo", new Map([["search", placeholderAction("lazy_demo", "search")]]));
-    const hot = new Map([["lazy_demo", ["fetch"]]]);
+
+    // Session C opens cold WITH "fetch" in its initial enum, then hydration drops "fetch" (config changed):
+    // Session C must omit "fetch" while Session A still retains it.
+    const actionsC = new Map([
+      ["search", placeholderAction("lazy_demo", "search")],
+      ["fetch", placeholderAction("lazy_demo", "fetch")],
+    ]);
+    const toolC = createDeferredActionTool("lazy_demo", "Demo", actionsC);
+    actionsC.clear();
+    actionsC.set("search", {
+      name: "search",
+      label: "search",
+      description: "Search",
+      parameters: Type.Object({ q: Type.String() }),
+      async execute() { return { content: [], details: {} }; },
+    });
+    updateDeferredActionSignatures("lazy_demo", actionsC, toolC.parameters);
+
+    // Same-name non-deferred-action replacement with literal action schema must not admit stale hints.
+    const replacementTool = {
+      name: "lazy_demo",
+      description: "Custom replacement",
+      parameters: Type.Object({ action: Type.Literal("fetch") }),
+      exposure: "deferred",
+      sourceInfo: { path: "/custom" },
+    };
+
+    const hot = new Map([["lazy_demo", ["fetch", "search"]]]);
     const sessionANotice = buildPostCompactionNotice(["lazy_demo"], 0, hot, undefined, [toolA]);
     const sessionBNotice = buildPostCompactionNotice(["lazy_demo"], 0, hot, undefined, [toolB]);
+    const sessionCHydratedNotice = buildPostCompactionNotice(["lazy_demo"], 0, hot, undefined, [toolC]);
+    const replacementNotice = buildPostCompactionNotice(["lazy_demo"], 0, hot, undefined, [replacementTool]);
 
     const handlers = new Map();
     const pi = {
@@ -557,10 +588,13 @@ test("lazy hydration refreshes compaction signatures and disabled dynamic-agents
     for (let i = 0; i < 5; i++) {
       for (const fn of handlers.get("before_agent_start") ?? []) await fn({ type: "before_agent_start" }, ctx);
     }
-    return { sessionANotice, sessionBNotice, branchScans };
+    return { sessionANotice, sessionBNotice, sessionCHydratedNotice, replacementNotice, branchScans };
   `, { PI_CODING_AGENT_DIR: agentDir });
 
   assert.match(result.data.sessionANotice ?? "", /- lazy_demo\(action="fetch", params=\{url\*:string\}\)/);
   assert.doesNotMatch(result.data.sessionBNotice ?? "", /action="fetch"/);
+  assert.doesNotMatch(result.data.sessionCHydratedNotice ?? "", /action="fetch"/);
+  assert.match(result.data.sessionCHydratedNotice ?? "", /- lazy_demo\(action="search", params=\{q\*:string\}\)/);
+  assert.doesNotMatch(result.data.replacementNotice ?? "", /Recent action signatures:/);
   assert.equal(result.data.branchScans, 1);
 });

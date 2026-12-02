@@ -12,7 +12,18 @@ interface ActionSignatureEntry {
   readonly placeholder: boolean;
 }
 
+interface RegistrationSignatures {
+  readonly signatures: Map<string, ActionSignatureEntry>;
+  hydrated: boolean;
+}
+
+export interface ToolParameterRef {
+  readonly name: string;
+  readonly parameters?: unknown;
+}
+
 const registeredActionSignatures = new Map<string, Map<string, ActionSignatureEntry>>();
+const registrationByParameters = new WeakMap<object, RegistrationSignatures>();
 
 function compactSchemaType(schema: unknown): string {
   if (!schema || typeof schema !== "object") return "any";
@@ -48,37 +59,58 @@ export function formatActionSignature(toolName: string, actionName: string, para
 export function updateDeferredActionSignatures(
   name: string,
   actions: ReadonlyMap<string, ActionTool>,
+  registrationParameters?: object,
 ): void {
-  const next = new Map<string, ActionSignatureEntry>(registeredActionSignatures.get(name));
+  const globalNext = new Map<string, ActionSignatureEntry>(registeredActionSignatures.get(name));
+  const registration = registrationParameters ? registrationByParameters.get(registrationParameters) : undefined;
+  if (registration) registration.signatures.clear();
+  let sawNonPlaceholder = false;
   for (const [actionName, definition] of actions) {
     const placeholder = isPlaceholderAction(definition);
-    const prev = next.get(actionName);
-    if (placeholder && prev && !prev.placeholder) continue;
-    next.set(actionName, {
+    if (!placeholder) sawNonPlaceholder = true;
+    const entry: ActionSignatureEntry = {
       line: formatActionSignature(name, actionName, definition.parameters),
       placeholder,
-    });
+    };
+    registration?.signatures.set(actionName, entry);
+    const prevGlobal = globalNext.get(actionName);
+    if (!placeholder || !prevGlobal || prevGlobal.placeholder) {
+      globalNext.set(actionName, entry);
+    }
   }
-  registeredActionSignatures.set(name, next);
+  if (registration && (sawNonPlaceholder || actions.size === 0)) {
+    registration.hydrated = true;
+  }
+  registeredActionSignatures.set(name, globalNext);
 }
 
 export function formatDeferredActionSignatures(
   hotActions: ReadonlyMap<string, readonly string[]>,
   maxBytes = 1500,
-  allowedActionsByTool?: ReadonlyMap<string, ReadonlySet<string>>,
+  liveTools?: readonly ToolParameterRef[],
 ): string {
   if (maxBytes <= 0 || !hotActions.size) return "";
+  const liveByName = liveTools ? new Map(liveTools.map(tool => [tool.name, tool.parameters])) : undefined;
   const lines: string[] = [];
   let bytes = 0;
   for (const [toolName, actions] of hotActions) {
-    const catalog = registeredActionSignatures.get(toolName);
-    if (!catalog) continue;
-    const allowed = allowedActionsByTool?.get(toolName);
+    const globalCatalog = registeredActionSignatures.get(toolName);
+    let registration: RegistrationSignatures | undefined;
+    if (liveByName) {
+      const params = liveByName.get(toolName);
+      if (!params || typeof params !== "object") continue;
+      registration = registrationByParameters.get(params);
+      if (!registration) continue;
+    } else if (!globalCatalog) {
+      continue;
+    }
     for (const action of actions) {
-      if (allowed && !allowed.has(action)) continue;
-      const entry = catalog.get(action);
+      const entry = registration ? registration.signatures.get(action) : globalCatalog?.get(action);
       if (!entry) continue;
-      const line = entry.line;
+      const cached = entry.placeholder && (!registration || !registration.hydrated)
+        ? globalCatalog?.get(action)
+        : undefined;
+      const line = cached && !cached.placeholder ? cached.line : entry.line;
       const cost = Buffer.byteLength(line) + (lines.length ? 1 : 0);
       if (bytes + cost > maxBytes) return lines.join("\n");
       lines.push(line);
@@ -93,13 +125,14 @@ export function createDeferredActionTool(
   description: string,
   actions: ReadonlyMap<string, ActionTool>,
 ) {
-  updateDeferredActionSignatures(name, actions);
   const names = [...actions.keys()];
   const parameters = Type.Object({
     action: Type.Unsafe<string>({ type: "string", enum: ["describe", ...names] }),
     target: Type.Optional(Type.Unsafe<string>({ type: "string", enum: names })),
     params: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
   });
+  registrationByParameters.set(parameters, { signatures: new Map(), hydrated: false });
+  updateDeferredActionSignatures(name, actions, parameters);
   const tool: ToolDefinition<typeof parameters, Record<string, unknown>> = {
     name,
     label: name,
@@ -112,7 +145,7 @@ export function createDeferredActionTool(
     async execute(id, input, signal, onUpdate, ctx) {
       const action = input.action === "describe" ? input.target : input.action;
       const definition = action ? actions.get(action) : undefined;
-      if (!definition) throw new Error(`Choose an available action: ${names.join(", ")}`);
+      if (!definition) throw new Error(`Choose an available action: ${[...actions.keys()].join(", ")}`);
       if (input.action === "describe") {
         const text = JSON.stringify({
           action, description: definition.description, parameters: definition.parameters,

@@ -516,3 +516,96 @@ test("daemon client rejects >16 MiB requests locally and falls back to FFI on st
     }
   }
 });
+
+test("late abandoned create cleanup is bounded and drains without explicit shutdown", { skip: process.platform === "win32" }, async t => {
+  const dir = createTempDir(t, "metis-search-daemon-late-cleanup-");
+  const peerScript = path.join(dir, "fake_peer.mjs");
+  const logFile = path.join(dir, "ops.log");
+  fs.writeFileSync(
+    peerScript,
+    `#!${process.execPath}
+import fs from "node:fs";
+import readline from "node:readline";
+const logPath = ${JSON.stringify(logFile)};
+let nextHandle = 1;
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", line => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  fs.appendFileSync(logPath, JSON.stringify({ op: req.op, params: req.params }) + "\\n");
+  if (req.op === "create") {
+    const handle = nextHandle++;
+    if (req.params?.basePath?.endsWith("/slow")) {
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({ request_id: req.request_id, ok: true, data: { handle } }) + "\\n");
+      }, 160);
+      return;
+    }
+    process.stdout.write(JSON.stringify({ request_id: req.request_id, ok: true, data: { handle } }) + "\\n");
+    return;
+  }
+  if (req.op === "files") {
+    process.stdout.write(JSON.stringify({
+      request_id: req.request_id,
+      ok: true,
+      data: { items: [], totalMatched: 0, totalFiles: 0, topScore: 0 },
+    }) + "\\n");
+    return;
+  }
+  if (req.op === "destroy") {
+    // Ack handle 1 promptly; intentionally never ack handle 2 (late abandoned create).
+    if (req.params?.handle === 1) {
+      process.stdout.write(JSON.stringify({ request_id: req.request_id, ok: true, data: {} }) + "\\n");
+    }
+    return;
+  }
+  if (req.op === "shutdown") {
+    process.stdout.write(JSON.stringify({ request_id: req.request_id, ok: true, data: {} }) + "\\n");
+    process.exit(0);
+  }
+});
+`,
+    { mode: 0o755 },
+  );
+
+  const client = new SearchDaemonClient(peerScript, {
+    idleTimeoutMs: 30_000,
+    handshakeTimeoutMs: 80,
+    cleanupTimeoutMs: 120,
+  });
+  t.after(async () => { await client.shutdown(); });
+
+  const healthy = await client.create({ basePath: `${dir}/ok` });
+  assert.equal(healthy.ok, true);
+  if (!healthy.ok) return;
+  const pid = client.activeProcessPid();
+  assert.ok(pid !== null && pidAlive(pid));
+
+  const timedOut = await client.create({ basePath: `${dir}/slow` });
+  assert.equal(timedOut.ok, false);
+
+  // Wait for the late create reply to trigger background destroy of handle 2.
+  assert.equal(
+    await waitUntil(() => fs.existsSync(logFile) && fs.readFileSync(logFile, "utf8").includes('"handle":2'), 2_000),
+    true,
+    "expected background destroy for late abandoned handle 2",
+  );
+
+  // Wait past cleanupTimeoutMs: healthy finder must remain alive and functional.
+  await new Promise(resolve => setTimeout(resolve, 180));
+  assert.equal(healthy.value.isDestroyed, false);
+  const search = await healthy.value.fileSearch("anything");
+  assert.equal(search.ok, true);
+
+  // Trigger a second late abandoned handle (3) and close the last foreground handle while cleanup is still pending.
+  const timedOut2 = await client.create({ basePath: `${dir}/slow` });
+  assert.equal(timedOut2.ok, false);
+  assert.equal(
+    await waitUntil(() => fs.readFileSync(logFile, "utf8").includes('"handle":3'), 2_000),
+    true,
+    "expected background destroy for late abandoned handle 3",
+  );
+  healthy.value.destroy();
+  assert.equal(await waitForPidExit(pid, 3_000), true, "peer must exit once last foreground handle closes");
+  assert.equal(await waitUntil(() => client.activeProcessPid() === null, 2_000), true);
+});

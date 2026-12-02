@@ -1159,16 +1159,24 @@ impl<'a> PdfDoc<'a> {
                                                 if let Some(form_bytes) =
                                                     self.decode_stream_bytes(&dict, data_start, data_end)
                                                 {
-                                                    let form_res = dict
-                                                        .get(b"Resources".as_slice())
-                                                        .cloned()
-                                                        .and_then(|r| self.resolve(&r, 0));
+                                                    let form_res = match dict.get(b"Resources".as_slice()).cloned() {
+                                                        Some(res_ref) => match self.resolve(&res_ref, 0) {
+                                                            Some(resolved) => Some(resolved),
+                                                            None => {
+                                                                self.saw_stream_error = true;
+                                                                None
+                                                            }
+                                                        },
+                                                        None => None,
+                                                    };
                                                     let mut form_fonts = fonts.clone();
                                                     for (k, v) in self.load_page_fonts(form_res.as_ref()) {
                                                         form_fonts.insert(k, v);
                                                     }
-                                                    let form_xobjects =
-                                                        self.load_page_xobjects(form_res.as_ref());
+                                                    let mut form_xobjects = xobjects.clone();
+                                                    for (k, v) in self.load_page_xobjects(form_res.as_ref()) {
+                                                        form_xobjects.insert(k, v);
+                                                    }
                                                     let sub = self.interpret_content_stream(
                                                         &form_bytes,
                                                         &form_fonts,
@@ -1184,7 +1192,11 @@ impl<'a> PdfDoc<'a> {
                                                     self.saw_stream_error = true;
                                                 }
                                             }
+                                        } else {
+                                            self.saw_stream_error = true;
                                         }
+                                    } else {
+                                        self.saw_stream_error = true;
                                     }
                                 }
                             } else {
@@ -2829,5 +2841,41 @@ mod tests {
         assert!(res.text.contains("Before: of\u{FB01}ce"));
         assert!(res.text.contains("Form: of\u{FB01}ce"));
         assert!(res.text.contains("After: of\u{FB01}ce"));
+    }
+
+    #[test]
+    fn preserves_inherited_xobjects_when_outer_form_omits_resources() {
+        let page_stream = b"BT /F1 12 Tf (PageText) Tj ET /Outer Do";
+        let outer_stream = b"BT (OuterText) Tj ET /Inner Do";
+        let inner_stream = b"BT (InnerSentinel) Tj ET";
+        let stream_obj = |header: &str, body: &[u8]| {
+            let mut v = format!("{header} /Length {} >>\nstream\n", body.len()).into_bytes();
+            v.extend_from_slice(body);
+            v.extend_from_slice(b"\nendstream");
+            v
+        };
+        let pdf = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                concat!(
+                    "<< /Type /Page /Parent 2 0 R ",
+                    "/Resources << /Font << /F1 5 0 R >> /XObject << /Outer 6 0 R /Inner 7 0 R >> >> ",
+                    "/Contents 4 0 R >>"
+                )
+                .as_bytes()
+                .to_vec(),
+                stream_obj("<<", page_stream),
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+                stream_obj("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100]", outer_stream),
+                stream_obj("<< /Type /XObject /Subtype /Form /BBox [0 0 100 100]", inner_stream),
+            ],
+            None,
+        );
+        let res = extract_pdf(&pdf, 10);
+        assert!(res.supported);
+        assert!(res.text.contains("PageText"));
+        assert!(res.text.contains("OuterText"));
+        assert!(res.text.contains("InnerSentinel"));
     }
 }
