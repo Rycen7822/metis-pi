@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import { test } from "node:test";
 import * as tar from "tar";
 import { digest, sdkPackages, sdkRuntimePackages, sdkFiles, sdkPatchCount, sdkVersion, sdkUpstreamCommit } from "../../src/pi-sdk/artifact.mjs";
-import { mockWindowsSdkProcessList } from "../helpers/windows-sdk-process-list.mjs";
+import { filterWindowsSdkProcessList, mockWindowsSdkProcessList } from "../helpers/windows-sdk-process-list.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const run = promisify(execFile);
@@ -19,7 +19,7 @@ const releaseVersion = sdkVersion, releaseCommit = sdkUpstreamCommit;
 const futureVersion = "99.0.0", legacyVersion = "1.6.1", archiveName = `pi-${releaseVersion}.tgz`;
 const managedMarker = { kind: "pi-managed-install", schemaVersion: 1, layout: "releases-v1" };
 
-async function fixture(t, { version = releaseVersion, cliVersion = releaseVersion, windowsProcesses } = {}) {
+async function fixture(t, { version = releaseVersion, cliVersion = releaseVersion, windowsProcesses, filterWindowsProcesses } = {}) {
   const work = path.join(root, ".work");
   await mkdir(work, { recursive: true });
   const dir = await mkdtemp(path.join(work, "sdk-install-"));
@@ -69,7 +69,11 @@ async function fixture(t, { version = releaseVersion, cliVersion = releaseVersio
     return { archive, manifest };
   }
   await payload();
-  const restore = process.platform === "win32" && windowsProcesses ? mockWindowsSdkProcessList(windowsProcesses) : undefined;
+  let restore;
+  if (process.platform === "win32") {
+    if (windowsProcesses) restore = mockWindowsSdkProcessList(windowsProcesses);
+    else if (filterWindowsProcesses) restore = filterWindowsSdkProcessList(filterWindowsProcesses);
+  }
   const { ensureSDK } = await import(pathToFileURL(path.join(pkg, "src/pi-sdk/install.mjs"))).finally(() => restore?.());
   const active = async () => (await readFile(path.join(managedRoot, "current-version"), "utf8")).trim();
   const preserved = async () => {
@@ -181,7 +185,8 @@ test("package postinstall keeps only the immediate Metis rollback and leaves oth
 });
 
 test("a running older release survives an upgrade and is retired on the next idle startup", async t => {
-  const h = await fixture(t);
+  // Ignore transient CommandLine-less processes from parallel CI tests; fail-closed null handling is tested below.
+  const h = await fixture(t, { filterWindowsProcesses: processes => processes.filter(entry => Boolean(entry.CommandLine)) });
   const releases = path.dirname(h.source);
   await h.ensureSDK({ managedRoot: h.managedRoot });
   const oldest = await h.active();
@@ -205,7 +210,8 @@ test("a running older release survives an upgrade and is retired on the next idl
     try {
       const [ready] = await once(child.stdout, "data", { signal: AbortSignal.timeout(5000) });
       assert.equal(ready.toString().trim(), "ready");
-      await h.ensureSDK({ managedRoot: h.managedRoot, runningPackageDir: installed.packageDir });
+      const live = await h.ensureSDK({ managedRoot: h.managedRoot, runningPackageDir: installed.packageDir });
+      assert.equal(live.cleanupWarning, undefined);
       assert.equal(await readFile(path.join(h.sdkDir(path.join(releases, oldest), "ai"), "dist/owner.txt"), "utf8"), "new-sdk");
     } finally {
       child.kill();

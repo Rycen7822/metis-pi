@@ -50,7 +50,7 @@ async function windowsInUse(obsolete) {
     "Select-Object ProcessId, CommandLine); ConvertTo-Json -InputObject $p -Compress";
   const shell = path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const { stdout } = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", script],
-    { timeout: 5000, windowsHide: true });
+    { timeout: 20_000, windowsHide: true });
   const paths = obsolete.map(directory => normalize(directory) + "/");
   return JSON.parse(stdout).some(({ ProcessId, CommandLine }) => {
     if (ProcessId === process.pid) return false;
