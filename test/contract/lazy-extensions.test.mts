@@ -511,37 +511,35 @@ test("lazy hydration refreshes compaction signatures and disabled dynamic-agents
   writeFileSync(join(agentDir, "metis-pi.toml"), "[dynamicAgents]\nenabled = false\n");
 
   const result = runLoaderProbe<{
-    hydratedSignature: string;
-    afterSecondColdSignature: string;
-    afterDisableColdSignature: string;
+    sessionANotice: string | undefined;
+    sessionBNotice: string | undefined;
     branchScans: number;
   }>(`
     const { Type } = await import("typebox");
     const {
       createDeferredActionTool,
-      formatDeferredActionSignatures,
       updateDeferredActionSignatures,
     } = await import(new URL("src/deferred-action-tool.ts", rootUrl).href);
+    const { buildPostCompactionNotice } = await import(new URL("src/tool-discovery/retention.ts", rootUrl).href);
     const { placeholderAction } = await import(new URL("src/lazy-extension.ts", rootUrl).href);
 
-    const actions = new Map([["fetch", placeholderAction("lazy_demo", "fetch")]]);
-    createDeferredActionTool("lazy_demo", "Demo", actions);
-    actions.set("fetch", {
+    const actionsA = new Map([["fetch", placeholderAction("lazy_demo", "fetch")]]);
+    const toolA = createDeferredActionTool("lazy_demo", "Demo", actionsA);
+    actionsA.set("fetch", {
       name: "fetch",
       label: "fetch",
       description: "Fetch URL",
       parameters: Type.Object({ url: Type.String() }),
       async execute() { return { content: [], details: {} }; },
     });
-    updateDeferredActionSignatures("lazy_demo", actions);
-    const hydratedSignature = formatDeferredActionSignatures(new Map([["lazy_demo", ["fetch"]]]));
+    updateDeferredActionSignatures("lazy_demo", actionsA);
 
-    // A second cold instance registering placeholders must not clobber live hydrated signatures,
-    // while removing actions disabled after reload.
-    createDeferredActionTool("lazy_demo", "Demo", new Map([["fetch", placeholderAction("lazy_demo", "fetch")]]));
-    const afterSecondColdSignature = formatDeferredActionSignatures(new Map([["lazy_demo", ["fetch"]]]));
-    createDeferredActionTool("lazy_demo", "Demo", new Map([["search", placeholderAction("lazy_demo", "search")]]));
-    const afterDisableColdSignature = formatDeferredActionSignatures(new Map([["lazy_demo", ["fetch"]]]));
+    // Session B opens cold without "fetch": must not prune Session A's hydrated signature,
+    // while Session B's own compaction notice filters by Session B's declared action enum.
+    const toolB = createDeferredActionTool("lazy_demo", "Demo", new Map([["search", placeholderAction("lazy_demo", "search")]]));
+    const hot = new Map([["lazy_demo", ["fetch"]]]);
+    const sessionANotice = buildPostCompactionNotice(["lazy_demo"], 0, hot, undefined, [toolA]);
+    const sessionBNotice = buildPostCompactionNotice(["lazy_demo"], 0, hot, undefined, [toolB]);
 
     const handlers = new Map();
     const pi = {
@@ -559,11 +557,10 @@ test("lazy hydration refreshes compaction signatures and disabled dynamic-agents
     for (let i = 0; i < 5; i++) {
       for (const fn of handlers.get("before_agent_start") ?? []) await fn({ type: "before_agent_start" }, ctx);
     }
-    return { hydratedSignature, afterSecondColdSignature, afterDisableColdSignature, branchScans };
+    return { sessionANotice, sessionBNotice, branchScans };
   `, { PI_CODING_AGENT_DIR: agentDir });
 
-  assert.equal(result.data.hydratedSignature, '- lazy_demo(action="fetch", params={url*:string})');
-  assert.equal(result.data.afterSecondColdSignature, '- lazy_demo(action="fetch", params={url*:string})');
-  assert.equal(result.data.afterDisableColdSignature, "");
+  assert.match(result.data.sessionANotice ?? "", /- lazy_demo\(action="fetch", params=\{url\*:string\}\)/);
+  assert.doesNotMatch(result.data.sessionBNotice ?? "", /action="fetch"/);
   assert.equal(result.data.branchScans, 1);
 });

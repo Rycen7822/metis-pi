@@ -49,15 +49,11 @@ export function updateDeferredActionSignatures(
   name: string,
   actions: ReadonlyMap<string, ActionTool>,
 ): void {
-  const existing = registeredActionSignatures.get(name);
-  const next = new Map<string, ActionSignatureEntry>();
+  const next = new Map<string, ActionSignatureEntry>(registeredActionSignatures.get(name));
   for (const [actionName, definition] of actions) {
     const placeholder = isPlaceholderAction(definition);
-    const prev = existing?.get(actionName);
-    if (placeholder && prev && !prev.placeholder) {
-      next.set(actionName, prev);
-      continue;
-    }
+    const prev = next.get(actionName);
+    if (placeholder && prev && !prev.placeholder) continue;
     next.set(actionName, {
       line: formatActionSignature(name, actionName, definition.parameters),
       placeholder,
@@ -69,6 +65,7 @@ export function updateDeferredActionSignatures(
 export function formatDeferredActionSignatures(
   hotActions: ReadonlyMap<string, readonly string[]>,
   maxBytes = 1500,
+  allowedActionsByTool?: ReadonlyMap<string, ReadonlySet<string>>,
 ): string {
   if (maxBytes <= 0 || !hotActions.size) return "";
   const lines: string[] = [];
@@ -76,7 +73,9 @@ export function formatDeferredActionSignatures(
   for (const [toolName, actions] of hotActions) {
     const catalog = registeredActionSignatures.get(toolName);
     if (!catalog) continue;
+    const allowed = allowedActionsByTool?.get(toolName);
     for (const action of actions) {
+      if (allowed && !allowed.has(action)) continue;
       const entry = catalog.get(action);
       if (!entry) continue;
       const line = entry.line;

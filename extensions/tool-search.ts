@@ -441,7 +441,9 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       if (decision.prunedDeferred.length > 0 || decision.nextActive.length !== pi.getActiveTools().length) {
         pi.setActiveTools(decision.nextActive);
       }
-      const notice = buildPostCompactionNotice(decision.retainedDeferred, decision.prunedDeferred.length, stats.hotSubActions);
+      const notice = buildPostCompactionNotice(
+        decision.retainedDeferred, decision.prunedDeferred.length, stats.hotSubActions, undefined, tools,
+      );
       const record: ToolRetentionRecord = {
         compactionId: event.compactionEntry.id,
         retainedDeferred: decision.retainedDeferred,

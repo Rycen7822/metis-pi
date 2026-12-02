@@ -202,7 +202,7 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
         let stream_bytes = doc.collect_content_streams(&contents_obj);
         if !stream_bytes.is_empty() {
             had_any_content_stream = true;
-            let raw_text = doc.interpret_content_stream(&stream_bytes, &fonts, &xobjects, 0);
+            let raw_text = doc.interpret_content_stream(&stream_bytes, &fonts, &xobjects, 0, None);
             let normalized = collapse_page_text(&raw_text);
             if !normalized.is_empty() {
                 extracted_pages.push(ExtractedPage {
@@ -1000,11 +1000,12 @@ impl<'a> PdfDoc<'a> {
         fonts: &HashMap<Vec<u8>, FontInfo>,
         xobjects: &HashMap<Vec<u8>, PdfObj>,
         form_depth: usize,
+        initial_font: Option<FontInfo>,
     ) -> String {
         let mut out = String::new();
         let mut operands: Vec<PdfObj> = Vec::new();
-        let mut current_font: Option<Vec<u8>> = None;
-        let mut font_stack: Vec<Option<Vec<u8>>> = Vec::new();
+        let mut current_font: Option<FontInfo> = initial_font;
+        let mut font_stack: Vec<Option<FontInfo>> = Vec::new();
         let mut in_text = false;
         let mut last_y: Option<f64> = None;
         let mut cur_y: f64 = 0.0;
@@ -1052,7 +1053,7 @@ impl<'a> PdfDoc<'a> {
                         b"Tf" => {
                             if operands.len() >= 2 {
                                 if let Some(fname) = operands[operands.len() - 2].as_name() {
-                                    current_font = Some(fname.to_vec());
+                                    current_font = fonts.get(fname).cloned();
                                 }
                             }
                         }
@@ -1090,8 +1091,7 @@ impl<'a> PdfDoc<'a> {
                             if in_text {
                                 if let Some(bytes) = operands.last().and_then(PdfObj::as_str_bytes)
                                 {
-                                    let font = current_font.as_ref().and_then(|n| fonts.get(n));
-                                    if !decode_font_bytes(bytes, font, &mut out) {
+                                    if !decode_font_bytes(bytes, current_font.as_ref(), &mut out) {
                                         self.saw_stream_error = true;
                                     }
                                 }
@@ -1102,8 +1102,7 @@ impl<'a> PdfDoc<'a> {
                                 push_break(&mut out, '\n');
                                 if let Some(bytes) = operands.last().and_then(PdfObj::as_str_bytes)
                                 {
-                                    let font = current_font.as_ref().and_then(|n| fonts.get(n));
-                                    if !decode_font_bytes(bytes, font, &mut out) {
+                                    if !decode_font_bytes(bytes, current_font.as_ref(), &mut out) {
                                         self.saw_stream_error = true;
                                     }
                                 }
@@ -1114,8 +1113,7 @@ impl<'a> PdfDoc<'a> {
                                 push_break(&mut out, '\n');
                                 if let Some(bytes) = operands.last().and_then(PdfObj::as_str_bytes)
                                 {
-                                    let font = current_font.as_ref().and_then(|n| fonts.get(n));
-                                    if !decode_font_bytes(bytes, font, &mut out) {
+                                    if !decode_font_bytes(bytes, current_font.as_ref(), &mut out) {
                                         self.saw_stream_error = true;
                                     }
                                 }
@@ -1124,11 +1122,10 @@ impl<'a> PdfDoc<'a> {
                         b"TJ" => {
                             if in_text {
                                 if let Some(arr) = operands.last().and_then(PdfObj::as_array) {
-                                    let font = current_font.as_ref().and_then(|n| fonts.get(n));
                                     for item in arr {
                                         match item {
                                             PdfObj::Str(bytes) => {
-                                                if !decode_font_bytes(bytes, font, &mut out) {
+                                                if !decode_font_bytes(bytes, current_font.as_ref(), &mut out) {
                                                     self.saw_stream_error = true;
                                                 }
                                             }
@@ -1177,6 +1174,7 @@ impl<'a> PdfDoc<'a> {
                                                         &form_fonts,
                                                         &form_xobjects,
                                                         form_depth + 1,
+                                                        current_font.clone(),
                                                     );
                                                     if !sub.is_empty() {
                                                         push_break(&mut out, '\n');
@@ -1189,6 +1187,8 @@ impl<'a> PdfDoc<'a> {
                                         }
                                     }
                                 }
+                            } else {
+                                self.saw_stream_error = true;
                             }
                         }
                         _ => {}
@@ -2791,5 +2791,43 @@ mod tests {
         );
         let res_bi = extract_pdf(&pdf_bi, 10);
         assert!(!res_bi.supported, "inline-image streams must fall back to unpdf");
+    }
+
+    #[test]
+    fn preserves_inherited_font_across_form_xobject() {
+        let page_stream = b"BT /F1 12 Tf (Before: of\\256ce) Tj ET /Fm1 Do BT (After: of\\256ce) Tj ET";
+        let form_stream = b"BT (Form: of\\256ce) Tj ET";
+        let mut obj4 = format!("<< /Length {} >>\nstream\n", page_stream.len()).into_bytes();
+        obj4.extend_from_slice(page_stream);
+        obj4.extend_from_slice(b"\nendstream");
+        let mut obj6 = format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Length {} >>\nstream\n",
+            form_stream.len()
+        )
+        .into_bytes();
+        obj6.extend_from_slice(form_stream);
+        obj6.extend_from_slice(b"\nendstream");
+        let pdf = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                concat!(
+                    "<< /Type /Page /Parent 2 0 R ",
+                    "/Resources << /Font << /F1 5 0 R >> /XObject << /Fm1 6 0 R >> >> ",
+                    "/Contents 4 0 R >>"
+                )
+                .as_bytes()
+                .to_vec(),
+                obj4,
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+                obj6,
+            ],
+            None,
+        );
+        let res = extract_pdf(&pdf, 10);
+        assert!(res.supported);
+        assert!(res.text.contains("Before: of\u{FB01}ce"));
+        assert!(res.text.contains("Form: of\u{FB01}ce"));
+        assert!(res.text.contains("After: of\u{FB01}ce"));
     }
 }

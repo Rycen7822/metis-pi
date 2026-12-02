@@ -340,11 +340,24 @@ function formatRetentionHeader(activeTools: readonly string[], prunedCount: numb
   return `[active deferred tools] Active now (call directly, no tool_search needed): ${activeList}.${prunedText}`;
 }
 
+function declaredActionEnums(allTools: readonly ToolInfo[]): Map<string, Set<string>> {
+  const allowed = new Map<string, Set<string>>();
+  for (const tool of allTools) {
+    const params = tool.parameters as { properties?: { action?: { enum?: unknown } } } | undefined;
+    const values = params?.properties?.action?.enum;
+    if (!Array.isArray(values)) continue;
+    const actions = new Set(values.filter((v): v is string => typeof v === "string" && v !== "describe"));
+    allowed.set(tool.name, actions);
+  }
+  return allowed;
+}
+
 export function buildPostCompactionNotice(
   retainedDeferred: readonly string[],
   prunedCount: number,
   hotSubActions: ReadonlyMap<string, readonly string[]>,
   maxSigBytes = MAX_HOT_SIGNATURE_BYTES,
+  allTools?: readonly ToolInfo[],
 ): string | undefined {
   const header = formatRetentionHeader(retainedDeferred, prunedCount);
   if (!header) return undefined;
@@ -353,7 +366,8 @@ export function buildPostCompactionNotice(
   for (const [toolName, actions] of hotSubActions) {
     if (retainedSet.has(toolName) && actions.length > 0) filteredHot.set(toolName, actions);
   }
-  const signatures = formatDeferredActionSignatures(filteredHot, maxSigBytes);
+  const allowed = allTools ? declaredActionEnums(allTools) : undefined;
+  const signatures = formatDeferredActionSignatures(filteredHot, maxSigBytes, allowed);
   return signatures ? `${header}\nRecent action signatures:\n${signatures}` : header;
 }
 

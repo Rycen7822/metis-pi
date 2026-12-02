@@ -70,6 +70,7 @@ interface PendingCall {
 interface DaemonProcess {
   readonly child: ChildProcessWithoutNullStreams;
   readonly pending: Map<number, PendingCall>;
+  readonly abandonedCreates: Set<number>;
   readonly exitPromise: Promise<void>;
   resolveExit: () => void;
   lineChunks: Buffer[];
@@ -84,7 +85,6 @@ interface DaemonProcess {
   shuttingDown: boolean;
   exited: boolean;
   closed: boolean;
-  handshakeTimer?: ReturnType<typeof setTimeout>;
   termTimer?: ReturnType<typeof setTimeout>;
   killTimer?: ReturnType<typeof setTimeout>;
 }
@@ -269,13 +269,17 @@ export class SearchDaemonClient {
     proc.inFlightCreates++;
     proc.shutdownWhenDrained = false;
     this.updateRef(proc);
-    if (!proc.handshakeSucceeded && !proc.handshakeTimer && this.handshakeTimeoutMs > 0) {
-      proc.handshakeTimer = setTimeout(() => {
-        proc.handshakeTimer = undefined;
-        if (proc.handshakeSucceeded || proc.exited) return;
-        this.terminateFailedProcess(proc, new Error("Search daemon create handshake timed out."));
+    const callController = this.handshakeTimeoutMs > 0 ? new AbortController() : undefined;
+    let callTimer: ReturnType<typeof setTimeout> | undefined;
+    if (callController) {
+      callTimer = setTimeout(() => {
+        if (!proc.handshakeSucceeded && !proc.exited) {
+          this.terminateFailedProcess(proc, new Error("Search daemon create handshake timed out."));
+        } else {
+          callController.abort(new Error("Search daemon index creation timed out."));
+        }
       }, this.handshakeTimeoutMs);
-      proc.handshakeTimer.unref();
+      callTimer.unref();
     }
     try {
       const outcome = await this.send(proc, "create", {
@@ -285,9 +289,9 @@ export class SearchDaemonClient {
         enableFsRootScanning: Boolean(options.enableFsRootScanning),
         enableHomeDirScanning: Boolean(options.enableHomeDirScanning),
         followSymlinks: Boolean(options.followSymlinks),
-      });
+      }, callController?.signal, true);
       if (!outcome.ok) {
-        this.markHandshakeReady(proc);
+        proc.handshakeSucceeded = true;
         return { result: err(outcome.error), startupFailed: false };
       }
       const handle = (outcome.data as { handle?: unknown } | undefined)?.handle;
@@ -303,7 +307,7 @@ export class SearchDaemonClient {
           startupFailed: !proc.handshakeSucceeded,
         };
       }
-      this.markHandshakeReady(proc);
+      proc.handshakeSucceeded = true;
       proc.activeHandles++;
       this.updateRef(proc);
       return { result: { ok: true, value: new DaemonFileFinder(this, proc, handle) }, startupFailed: false };
@@ -313,13 +317,20 @@ export class SearchDaemonClient {
         startupFailed: !proc.handshakeSucceeded,
       };
     } finally {
+      if (callTimer) clearTimeout(callTimer);
       proc.inFlightCreates = Math.max(0, proc.inFlightCreates - 1);
       this.maybeShutdownIfDrained(proc);
     }
   }
 
   /** Send an RPC to a specific daemon process instance. Rejects on crash/EOF/frame overflow/abort. */
-  send(proc: DaemonProcess, op: string, params: Record<string, unknown>, signal?: AbortSignal): Promise<RpcOutcome> {
+  send(
+    proc: DaemonProcess,
+    op: string,
+    params: Record<string, unknown>,
+    signal?: AbortSignal,
+    trackAbandonedCreate = false,
+  ): Promise<RpcOutcome> {
     if (proc.exited) {
       return Promise.reject(new Error("Search daemon process is not running."));
     }
@@ -340,6 +351,7 @@ export class SearchDaemonClient {
       if (signal) {
         const onAbort = () => {
           if (!proc.pending.delete(requestId)) return;
+          if (trackAbandonedCreate && !proc.exited) proc.abandonedCreates.add(requestId);
           this.maybeShutdownIfDrained(proc);
           reject(signal.reason instanceof Error ? signal.reason : new Error("Search request aborted."));
         };
@@ -414,6 +426,7 @@ export class SearchDaemonClient {
     const proc: DaemonProcess = {
       child,
       pending: new Map(),
+      abandonedCreates: new Set(),
       exitPromise,
       resolveExit,
       lineChunks: [],
@@ -469,14 +482,6 @@ export class SearchDaemonClient {
       && proc.pending.size === 0
     ) {
       this.initiateShutdown(proc);
-    }
-  }
-
-  private markHandshakeReady(proc: DaemonProcess): void {
-    proc.handshakeSucceeded = true;
-    if (proc.handshakeTimer) {
-      clearTimeout(proc.handshakeTimer);
-      proc.handshakeTimer = undefined;
     }
   }
 
@@ -552,7 +557,15 @@ export class SearchDaemonClient {
       return;
     }
     const pending = proc.pending.get(parsed.request_id);
-    if (!pending) return;
+    if (!pending) {
+      if (proc.abandonedCreates.delete(parsed.request_id) && parsed.ok && !proc.exited && !proc.shuttingDown) {
+        const handle = (parsed.data as { handle?: unknown } | undefined)?.handle;
+        if (typeof handle === "number" && Number.isSafeInteger(handle) && handle > 0) {
+          void this.send(proc, "destroy", { handle }).catch(() => {});
+        }
+      }
+      return;
+    }
     proc.pending.delete(parsed.request_id);
     pending.cleanup?.();
     this.maybeShutdownIfDrained(proc);
@@ -574,6 +587,7 @@ export class SearchDaemonClient {
     if (this.current === proc) this.current = null;
     this.clearTimers(proc);
     this.updateRef(proc);
+    proc.abandonedCreates.clear();
     const calls = [...proc.pending.values()];
     proc.pending.clear();
     for (const call of calls) {
@@ -620,7 +634,6 @@ export class SearchDaemonClient {
   }
 
   private clearTimers(proc: DaemonProcess): void {
-    if (proc.handshakeTimer) { clearTimeout(proc.handshakeTimer); proc.handshakeTimer = undefined; }
     if (proc.termTimer) { clearTimeout(proc.termTimer); proc.termTimer = undefined; }
     if (proc.killTimer) { clearTimeout(proc.killTimer); proc.killTimer = undefined; }
   }
