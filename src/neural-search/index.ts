@@ -53,13 +53,19 @@ export default function createNeuralSearch(pi: ExtensionAPI, isAvailable?: () =>
         if (!isActive()) return;
         runtime.assertCurrent(scope);
         if (action === "rescan") {
-          const result = finder.scanFiles();
+          const result = await finder.scanFiles();
+          signal?.throwIfAborted();
+          if (!isActive()) return;
+          runtime.assertCurrent(scope);
           if (!result.ok) throw new Error(result.error);
           runtime.cursors.clear();
           ctx.ui.notify("Neural-search rescan triggered; existing pagination cursors are now stale.", "info");
           return;
         }
-        const health = finder.healthCheck(scope.cwd);
+        const health = await finder.healthCheck(scope.cwd);
+        signal?.throwIfAborted();
+        if (!isActive()) return;
+        runtime.assertCurrent(scope);
         if (!health.ok) throw new Error(health.error);
         const value = health.value;
         const lines = [
@@ -70,7 +76,10 @@ export default function createNeuralSearch(pi: ExtensionAPI, isAvailable?: () =>
           `Frecency: ${databaseState(value.frecency)}`,
           `Query history: ${databaseState(value.queryTracker)}`,
         ];
-        const progress = finder.getScanProgress();
+        const progress = await finder.getScanProgress();
+        signal?.throwIfAborted();
+        if (!isActive()) return;
+        runtime.assertCurrent(scope);
         if (progress.ok) {
           lines.push(`Index ready: ${progress.value.isReady ? "yes" : "no"}; scanning: ${progress.value.isScanning ? "yes" : "no"} (${progress.value.scannedFilesCount} files); watcher: ${progress.value.isWatcherReady ? "ready" : "unavailable"}`);
           if (progress.value.gitStatusError) lines.push(`Index Git metadata error: ${progress.value.gitStatusError}`);

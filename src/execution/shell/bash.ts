@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import type { Node, Parser, Tree } from "web-tree-sitter";
+import { execHelperSyncJson, resolveHelperBinary, toWellFormedUtf8 } from "../../native-helper/client.ts";
 
 const allowedKinds = new Set([
 	"program",
@@ -15,11 +16,35 @@ const allowedKinds = new Set([
 	"concatenation",
 ]);
 const allowedPunctuation = new Set(["&&", "||", ";", "|", '"', "'"]);
+const MAX_BASH_PARSE_CACHE = 512;
 
 let parser: Parser | undefined;
 let parserPromise: Promise<void> | undefined;
+const bashParseCache = new Map<string, string[][] | undefined>();
+
+function cloneCommands(commands: string[][] | undefined): string[][] | undefined {
+	return commands?.map((command) => [...command]);
+}
+
+function getCachedBashParse(script: string): { hit: true; value: string[][] | undefined } | { hit: false } {
+	if (!bashParseCache.has(script)) return { hit: false };
+	const cached = bashParseCache.get(script);
+	bashParseCache.delete(script);
+	bashParseCache.set(script, cached);
+	return { hit: true, value: cloneCommands(cached) };
+}
+
+function setCachedBashParse(script: string, commands: string[][] | undefined): void {
+	bashParseCache.delete(script);
+	if (bashParseCache.size >= MAX_BASH_PARSE_CACHE) {
+		const oldest = bashParseCache.keys().next().value;
+		if (oldest !== undefined) bashParseCache.delete(oldest);
+	}
+	bashParseCache.set(script, cloneCommands(commands));
+}
 
 export function initializeBashParser(): void {
+	if (resolveHelperBinary()) return;
 	parserPromise ??= createBashParser().then((created) => {
 		parser = created;
 	});
@@ -73,6 +98,21 @@ export function tryParseWordOnlyCommandsSequence(tree: Tree): string[][] | undef
 }
 
 export function parseBashPlainCommands(script: string): string[][] | undefined {
+	const helperBin = resolveHelperBinary();
+	if (helperBin) {
+		const cached = getCachedBashParse(script);
+		if (cached.hit) return cached.value;
+		const parsed = execHelperSyncJson<string[][] | null>(
+			["--parse-bash"],
+			toWellFormedUtf8(script),
+			{ binaryPath: helperBin },
+		);
+		if (parsed.ok) {
+			const commands = parsed.value ?? undefined;
+			setCachedBashParse(script, commands);
+			return cloneCommands(commands);
+		}
+	}
 	const tree = tryParseShell(script);
 	return tree ? tryParseWordOnlyCommandsSequence(tree) : undefined;
 }

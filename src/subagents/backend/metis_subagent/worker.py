@@ -6,13 +6,15 @@ import contextlib
 from dataclasses import dataclass, field
 import json
 import os
+import platform
 import re
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import time
 
-from .paths import SURFACE_EXTENSION, WORKER_DIR
+from .paths import PACKAGE_DIR, SURFACE_EXTENSION, WORKER_DIR
 from . import locks
 from .common import (BASE_ENV_KEYS, IS_WINDOWS, MAX_FRAME, AgentError, atomic_json, crop, dumps,
     group_members, live_identity, new_id, now, owner_from_previous_boot, private_dir, python_executable, read_frame)
@@ -338,11 +340,30 @@ def guard_environment(child_env):
     return {**{k: os.environ[k] for k in BASE_ENV_KEYS if k in os.environ}, **child_env}
 
 
+def resolve_subagent_bridge_bin() -> Path | None:
+    if sys.platform != 'linux' or platform.machine().lower() not in ('x86_64', 'amd64'):
+        return None
+    if 'METIS_SUBAGENT_BRIDGE_BIN' in os.environ:
+        override = os.environ['METIS_SUBAGENT_BRIDGE_BIN'].strip()
+        if not override:
+            return None
+        candidate = Path(override)
+        return candidate if candidate.is_file() and os.access(candidate, os.X_OK) else None
+    bundled = PACKAGE_DIR / 'assets' / 'native-tools' / 'subagent' / 'linux-x64' / 'metis_subagent_bridge'
+    if bundled.is_file() and os.access(bundled, os.X_OK):
+        return bundled
+    return None
+
+
 async def start_guard(directory, spec, guard_env, before_spawn):
     before_spawn()
     options = {'creationflags': subprocess.CREATE_NO_WINDOW} if IS_WINDOWS else {'start_new_session': True}
-    return await asyncio.create_subprocess_exec(python_executable(),str(Path(__file__).with_name('worker_guard.py')),
-        str(directory/'launch.json'),stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,
+    bridge = resolve_subagent_bridge_bin()
+    cmd = ((str(bridge), 'worker-guard', str(directory / 'launch.json'))
+           if bridge is not None
+           else (python_executable(), str(Path(__file__).with_name('worker_guard.py')), str(directory / 'launch.json')))
+    return await asyncio.create_subprocess_exec(*cmd,
+        stdin=asyncio.subprocess.PIPE,stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,limit=MAX_FRAME,cwd=spec['cwd'],env=guard_environment(guard_env),
         **options)
 

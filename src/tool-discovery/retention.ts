@@ -345,6 +345,7 @@ export function buildPostCompactionNotice(
   prunedCount: number,
   hotSubActions: ReadonlyMap<string, readonly string[]>,
   maxSigBytes = MAX_HOT_SIGNATURE_BYTES,
+  allTools?: readonly ToolInfo[],
 ): string | undefined {
   const header = formatRetentionHeader(retainedDeferred, prunedCount);
   if (!header) return undefined;
@@ -353,7 +354,7 @@ export function buildPostCompactionNotice(
   for (const [toolName, actions] of hotSubActions) {
     if (retainedSet.has(toolName) && actions.length > 0) filteredHot.set(toolName, actions);
   }
-  const signatures = formatDeferredActionSignatures(filteredHot, maxSigBytes);
+  const signatures = formatDeferredActionSignatures(filteredHot, maxSigBytes, allTools);
   return signatures ? `${header}\nRecent action signatures:\n${signatures}` : header;
 }
 

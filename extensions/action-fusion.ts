@@ -7,11 +7,27 @@ import {
   type ExtensionAPI,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { executeFusion, fusionFailed, THEN_RUN_SCHEMA } from "../src/execution/action-fusion.ts";
-import { runNativeFusionCommand } from "../src/execution/action-fusion-command.ts";
-import { snapshotFile, computeWriteDiff } from "../src/file-changes/diff.ts";
 import { resolveNativeMutationPath } from "../src/file-changes/path.ts";
 export { resolveNativeMutationPath } from "../src/file-changes/path.ts";
+import { lazyModule } from "../src/lazy-extension.ts";
+
+const loadActionFusion = lazyModule(() => import("../src/execution/action-fusion.ts"));
+const loadActionFusionCommand = lazyModule(() => import("../src/execution/action-fusion-command.ts"));
+const loadFileDiff = lazyModule(() => import("../src/file-changes/diff.ts"));
+
+const THEN_RUN_SCHEMA = Type.Optional(
+  Type.Object(
+    {
+      command: Type.String({ description: "Already-chosen command to run after the entire mutation succeeds" }),
+      timeout: Type.Optional(Type.Number({ description: "Execution timeout in seconds; no default timeout" })),
+    },
+    {
+      additionalProperties: false,
+      description:
+        "Fuse a known follow-up command. Failure keeps the mutation. Omit when the next command requires inspecting the mutation result.",
+    },
+  ),
+);
 
 function wrapNative<P extends TProperties, D, S>(base: ToolDefinition<TObject<P>, D, S>) {
   const parameters = Type.Object({ ...base.parameters.properties, then_run: THEN_RUN_SCHEMA });
@@ -27,12 +43,14 @@ function wrapNative<P extends TProperties, D, S>(base: ToolDefinition<TObject<P>
       const raw = params as Record<string, unknown>;
       if (typeof raw.path !== "string") throw new Error("Mutation requires a path");
       const path = resolveNativeMutationPath(ctx.cwd, raw.path);
+      const { executeFusion } = await loadActionFusion();
       return executeFusion({
         paths: [path],
         thenRun: raw.then_run,
         signal,
         async mutate() {
-          const before = base.name === "write" ? snapshotFile(path) : undefined;
+          const diff = base.name === "write" ? await loadFileDiff() : undefined;
+          const before = diff ? diff.snapshotFile(path) : undefined;
           const result = await base.execute(
             id,
             params as Static<TObject<P>>,
@@ -40,16 +58,19 @@ function wrapNative<P extends TProperties, D, S>(base: ToolDefinition<TObject<P>
             raw.then_run === undefined ? onUpdate : undefined,
             ctx,
           );
-          if (!before || typeof raw.content !== "string") return result;
+          if (!before || !diff || typeof raw.content !== "string") return result;
           return {
             ...result,
             details: {
               ...(result.details && typeof result.details === "object" ? result.details : {}),
-              metisWriteDiff: computeWriteDiff(before, snapshotFile(path), raw.content),
+              metisWriteDiff: diff.computeWriteDiff(before, diff.snapshotFile(path), raw.content),
             },
           };
         },
-        run: (input, abort, update) => runNativeFusionCommand(input, ctx, abort, update),
+        run: async (input, abort, update) => {
+          const { runNativeFusionCommand } = await loadActionFusionCommand();
+          return runNativeFusionCommand(input, ctx, abort, update);
+        },
         onUpdate,
       });
     },
@@ -89,8 +110,12 @@ export default function actionFusion(pi: ExtensionAPI): void {
       owned.add(name);
     }
   });
-  pi.on("tool_result", event => {
-    if (owned.has(event.toolName) && fusionFailed(event.details)) return { isError: true };
+  pi.on("tool_result", async event => {
+    if (!owned.has(event.toolName) || !event.details || typeof event.details !== "object" || !("metisActionFusion" in event.details)) {
+      return undefined;
+    }
+    const { fusionFailed } = await loadActionFusion();
+    if (fusionFailed(event.details)) return { isError: true };
     return undefined;
   });
   pi.on("session_shutdown", () => { for (const controller of active) controller.abort(); });

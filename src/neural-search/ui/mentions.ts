@@ -19,7 +19,10 @@ export function createMentionWrapper(runtime: SearchRuntime, isActive: () => boo
           runtime.assertCurrent(scope);
           if (options.signal.aborted) return null;
           if (!isActive()) return current.getSuggestions(lines, cursorLine, cursorCol, options);
-          const result = finder.mixedSearch(query, { pageSize: 20 });
+          const result = await finder.mixedSearch(query, { pageSize: 20 });
+          runtime.assertCurrent(scope);
+          if (options.signal.aborted) return null;
+          if (!isActive()) return current.getSuggestions(lines, cursorLine, cursorCol, options);
           if (result.ok && result.value.items.length) {
             const items: AutocompleteItem[] = result.value.items.slice(0, 20).map(mixed => {
               const item = mixed.item;

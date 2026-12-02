@@ -1,4 +1,4 @@
-import { createReadStream, createWriteStream } from "node:fs";
+import { accessSync, constants as fsConstants, createReadStream, createWriteStream, statSync } from "node:fs";
 import { mkdir, stat, unlink, writeFile } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
 import { createHash } from "node:crypto";
@@ -9,6 +9,174 @@ import type { ToolCallIndexer } from "./indexer.ts";
 import { hashToolResult } from "./content-hash.ts";
 import { occKey } from "./occurrence-key.ts";
 import { packToolResult } from "./packing.ts";
+import {
+  NativeHelperClient,
+  NativeHelperRpcError,
+  resolveHelperBinary,
+  toWellFormedUtf8,
+} from "../native-helper/client.ts";
+
+export interface NativeCopyArchiveParams {
+  source_path: string;
+  target_path: string;
+  expected_bytes: number;
+  preview_max_bytes: number;
+}
+
+export interface NativeCopyArchiveResult {
+  bytes_written: number;
+  sha256: string;
+  head_preview: string;
+}
+
+export interface NativeWriteBlobParams {
+  target_path: string;
+  text: string;
+  preview_max_bytes: number;
+  tool_name?: string;
+}
+
+export interface NativeWriteBlobResult {
+  bytes_written: number;
+  sha256: string;
+  head_preview: string;
+  content_hash?: string;
+}
+
+export interface NativeReadPageParams {
+  path: string;
+  prefix: string;
+  offset: number;
+  budget: number;
+  snapshot_bytes?: number;
+}
+
+export interface NativeReadPageResult {
+  text: string;
+  bytes_consumed: number;
+  raw_bytes_base64?: string;
+  total: number;
+  ino: number;
+  size: number;
+  mtime_ms: number;
+}
+
+const MAX_NATIVE_WRITE_BLOB_CHARS = 4 * 1024 * 1024;
+const BLOB_HELPER_IDLE_MS = 15_000;
+
+let activeBlobClient: { binary: string; client: NativeHelperClient } | undefined;
+let unsupportedBlobBin: string | undefined;
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    if (!statSync(filePath).isFile()) return false;
+    accessSync(filePath, process.platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveCondenseBlobHelperBin(): string | undefined {
+  const override = process.env.METIS_CONDENSE_BLOB_BIN;
+  if (override !== undefined) {
+    const trimmed = override.trim();
+    return trimmed && isExecutableFile(trimmed) ? trimmed : undefined;
+  }
+  const helper = resolveHelperBinary();
+  return helper && isExecutableFile(helper) ? helper : undefined;
+}
+
+export function closeCondenseBlobClient(): void {
+  const current = activeBlobClient;
+  activeBlobClient = undefined;
+  unsupportedBlobBin = undefined;
+  if (current) void current.client.dispose().catch(() => {});
+}
+
+async function requestBlobHelper<T>(
+  op: string,
+  params: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<T | undefined> {
+  signal?.throwIfAborted();
+  const binary = resolveCondenseBlobHelperBin();
+  if (!binary || unsupportedBlobBin === binary) return undefined;
+  if (activeBlobClient && activeBlobClient.binary !== binary) {
+    void activeBlobClient.client.dispose().catch(() => {});
+    activeBlobClient = undefined;
+  }
+  if (!activeBlobClient) {
+    activeBlobClient = {
+      binary,
+      client: new NativeHelperClient({ binaryPath: binary, idleTimeoutMs: BLOB_HELPER_IDLE_MS }),
+    };
+  }
+  try {
+    return await activeBlobClient.client.request<T>(op, params, signal);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    if (error instanceof NativeHelperRpcError) {
+      if (error.code === "UNSUPPORTED_OP") {
+        unsupportedBlobBin = binary;
+        return undefined;
+      }
+      const wrapped = new Error(error.message) as NodeJS.ErrnoException;
+      if (error.code) wrapped.code = error.code;
+      throw wrapped;
+    }
+    return undefined;
+  }
+}
+
+export function copyArchiveNative(
+  params: NativeCopyArchiveParams,
+  signal?: AbortSignal,
+): Promise<NativeCopyArchiveResult | undefined> {
+  return requestBlobHelper<NativeCopyArchiveResult>(
+    "condense_copy_archive",
+    {
+      source_path: params.source_path,
+      target_path: params.target_path,
+      expected_bytes: params.expected_bytes,
+      preview_max_bytes: params.preview_max_bytes,
+    },
+    signal,
+  );
+}
+
+export function writeBlobNative(
+  params: NativeWriteBlobParams,
+  signal?: AbortSignal,
+): Promise<NativeWriteBlobResult | undefined> {
+  return requestBlobHelper<NativeWriteBlobResult>(
+    "condense_write_blob",
+    {
+      target_path: params.target_path,
+      text: toWellFormedUtf8(params.text),
+      preview_max_bytes: params.preview_max_bytes,
+      ...(params.tool_name !== undefined ? { tool_name: toWellFormedUtf8(params.tool_name) } : {}),
+    },
+    signal,
+  );
+}
+
+export function readArchivePageNative(
+  params: NativeReadPageParams,
+  signal?: AbortSignal,
+): Promise<NativeReadPageResult | undefined> {
+  return requestBlobHelper<NativeReadPageResult>(
+    "condense_read_page",
+    {
+      path: params.path,
+      prefix: toWellFormedUtf8(params.prefix),
+      offset: params.offset,
+      budget: params.budget,
+      ...(params.snapshot_bytes !== undefined ? { snapshot_bytes: params.snapshot_bytes } : {}),
+    },
+    signal,
+  );
+}
 
 /** Import the execution layer's full output, not its truncated display text. */
 export async function importOutputArchive(call: CapturedToolCall, sessionDir: string, sessionId: string): Promise<boolean> {
@@ -30,14 +198,22 @@ export async function importOutputArchive(call: CapturedToolCall, sessionDir: st
   const appendOnly = source.appendOnly === true && /^exec-[a-f0-9-]+\.log$/.test(local);
   const target = appendOnly ? source.path : blobPathFor(sessionDir, sessionId, `output-${call.toolCallId}@${call.resultTimestamp}`);
   if (!appendOnly) {
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    try {
-      if (bytes === 0) await writeFile(target, "", { mode: 0o600 });
-      else await pipeline(createReadStream(source.path, { start: 0, end: bytes - 1 }), createWriteStream(target, { mode: 0o600 }));
-      if ((await stat(target)).size !== bytes) throw new Error("Output archive changed during capture");
-    } catch (error) {
-      await unlink(target).catch(() => {});
-      throw error;
+    const copied = await copyArchiveNative({
+      source_path: source.path,
+      target_path: target,
+      expected_bytes: bytes,
+      preview_max_bytes: 2048,
+    });
+    if (!copied) {
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      try {
+        if (bytes === 0) await writeFile(target, "", { mode: 0o600 });
+        else await pipeline(createReadStream(source.path, { start: 0, end: bytes - 1 }), createWriteStream(target, { mode: 0o600 }));
+        if ((await stat(target)).size !== bytes) throw new Error("Output archive changed during capture");
+      } catch (error) {
+        await unlink(target).catch(() => {});
+        throw error;
+      }
     }
   }
   call.spillPath = target;
@@ -190,15 +366,34 @@ export async function spillOversizedBatch(args: {
     }
 
     const path = blobPathFor(sessionDir, sessionId, key);
+    let spilledNative: NativeWriteBlobResult | undefined;
     try {
-      await mkdir(blobDirFor(sessionDir, sessionId), { recursive: true });
-      await writeFile(path, tc.resultText, "utf-8");
+      if (tc.resultText.length <= MAX_NATIVE_WRITE_BLOB_CHARS) {
+        spilledNative = await writeBlobNative({
+          target_path: path,
+          text: tc.resultText,
+          preview_max_bytes: config.spillPreviewBytes,
+          tool_name: tc.toolName,
+        });
+      }
+      if (!spilledNative) {
+        await mkdir(blobDirFor(sessionDir, sessionId), { recursive: true });
+        await writeFile(path, tc.resultText, "utf-8");
+      }
     } catch (err) {
       console.error(`spill: failed to write sidecar for ${tc.toolCallId} at ${path}:`, err);
       continue;
     }
 
-    applySpill(tc, path, config.spillPreviewBytes);
+    if (spilledNative?.content_hash !== undefined) {
+      tc.spillBytes = spilledNative.bytes_written;
+      tc.resultPreview = spilledNative.head_preview;
+      tc.spillPath = path;
+      tc.contentHash = spilledNative.content_hash;
+      tc.resultText = "";
+    } else {
+      applySpill(tc, path, config.spillPreviewBytes);
+    }
     toIndex.push(tc);
     handled.add(tc.toolCallId);
   }

@@ -30,6 +30,7 @@ import { isImageEnabled } from "./feature-config.ts";
 import { assertAuthFetchUrl, authFetchRedirectGuard, type AuthFetchProfile } from "./auth-fetch.ts";
 import { getBrowserCookiesForHosts } from "./chrome-cookies.ts";
 import { sanitizeInlineDataUris } from "./data-uri-sanitize.ts";
+import { extractHtmlWithNativeWorker } from "./native-worker.ts";
 
 const DEFAULT_TIMEOUT_MS = 30000;
 const MAX_CONFIGURED_TIMEOUT_MS = 2_147_483_647;
@@ -1135,13 +1136,45 @@ async function extractViaHttp(
 			};
 		}
 
+		const responseUrl = response.url || url;
+		const linkHeader = response.headers.get("link");
+		const nativeResult = await extractHtmlWithNativeWorker(text, responseUrl, {
+			linkHeader,
+			signal: controller.signal,
+		});
+		controller.signal.throwIfAborted();
+		if (nativeResult) {
+			const declaredLinks = nativeResult.declaredLinks;
+			if (nativeResult.useful && nativeResult.content.length >= MIN_USEFUL_CONTENT) {
+				activityMonitor.logComplete(activityId, response.status);
+				return {
+					url,
+					title: nativeResult.title,
+					content: appendDeclaredWebLinks(nativeResult.content, declaredLinks),
+					error: null,
+					declaredLinks,
+				};
+			}
+			const rscResult = extractRSCContent(text);
+			if (rscResult && rscResult.content.length >= MIN_USEFUL_CONTENT) {
+				activityMonitor.logComplete(activityId, response.status);
+				return {
+					url,
+					title: rscResult.title || nativeResult.title,
+					content: appendDeclaredWebLinks(rscResult.content, declaredLinks),
+					error: null,
+					declaredLinks,
+				};
+			}
+		}
+
 		const { parseHTML } = await import("linkedom");
 		const { document } = parseHTML(text);
 		const documentTitle = document.title?.trim() ?? "";
 		const declaredLinks = discoverDeclaredWebLinks(
 			document as unknown as Document,
-			response.headers.get("link"),
-			response.url || url,
+			linkHeader,
+			responseUrl,
 		);
 		const { Readability } = await import("@mozilla/readability");
 		const reader = new Readability(document as unknown as Document);

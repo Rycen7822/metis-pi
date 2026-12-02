@@ -3,13 +3,39 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ToolDefinit
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { isMetisConfigTable, readMetisConfig } from "../src/configuration/store.ts";
-import { loadConfig } from "../src/appearance/config.ts";
-import { runtimePackage } from "../src/subagents/host/runtime-package.ts";
-import { subagentAttentionRenderer, subagentToolRenderers } from "../src/subagents/ui/rendering.ts";
-import { SubagentSession } from "../src/subagents/host/session.ts";
+import type { RuntimePackage } from "../src/subagents/host/runtime-package.ts";
+import type { SubagentSession } from "../src/subagents/host/session.ts";
 import { OWNED_TOOL_SEARCH_ENTRY } from "../src/extension-paths.ts";
 import { commandChoices } from "../src/command-completions.ts";
-import { METIS_EVENTS, isSubagentsStatusRequest } from "../src/collaboration.ts";
+import { lazyModule } from "../src/lazy-extension.ts";
+
+type SubagentModules = {
+  loadConfig: (typeof import("../src/appearance/config.ts"))["loadConfig"];
+  runtimePackage: (typeof import("../src/subagents/host/runtime-package.ts"))["runtimePackage"];
+  subagentAttentionRenderer: (typeof import("../src/subagents/ui/rendering.ts"))["subagentAttentionRenderer"];
+  subagentToolRenderers: (typeof import("../src/subagents/ui/rendering.ts"))["subagentToolRenderers"];
+  SubagentSession: (typeof import("../src/subagents/host/session.ts"))["SubagentSession"];
+  METIS_EVENTS: (typeof import("../src/collaboration.ts"))["METIS_EVENTS"];
+  isSubagentsStatusRequest: (typeof import("../src/collaboration.ts"))["isSubagentsStatusRequest"];
+};
+
+const loadSubagentModules = lazyModule<SubagentModules>(() =>
+  Promise.all([
+    import("../src/appearance/config.ts"),
+    import("../src/subagents/host/runtime-package.ts"),
+    import("../src/subagents/ui/rendering.ts"),
+    import("../src/subagents/host/session.ts"),
+    import("../src/collaboration.ts"),
+  ]).then(([appearance, pkg, rendering, session, collaboration]) => ({
+    loadConfig: appearance.loadConfig,
+    runtimePackage: pkg.runtimePackage,
+    subagentAttentionRenderer: rendering.subagentAttentionRenderer,
+    subagentToolRenderers: rendering.subagentToolRenderers,
+    SubagentSession: session.SubagentSession,
+    METIS_EVENTS: collaboration.METIS_EVENTS,
+    isSubagentsStatusRequest: collaboration.isSubagentsStatusRequest,
+  })),
+);
 
 const namespace = {
   name: "subagents",
@@ -27,40 +53,27 @@ export default function subagents(pi: ExtensionAPI) {
   if (!hasMetisHostSDK()) return;
   if (process.env.PI_AGENTS_MANAGED_CHILD === "1" || (process.platform !== "linux" && process.platform !== "win32")) return;
   const agentDir = getAgentDir();
-  let runtime: ReturnType<typeof runtimePackage>;
   try {
     const section = readMetisConfig(agentDir).config["subagents"];
     const enabled = isMetisConfigTable(section) ? section["enabled"] : undefined;
     if (typeof enabled !== "boolean") throw new Error("subagents.enabled must be a boolean");
     if (!enabled) return;
-    pi.registerMessageRenderer("metis-subagent-attention", subagentAttentionRenderer);
-    runtime = runtimePackage();
   } catch (error) {
     pi.on("session_start", (_event, ctx) => { ctx.ui.notify(`Metis subagents unavailable: ${String(error)}`, "warning"); }); return;
   }
   let owner: SubagentSession | undefined, blocked = false;
-  const offStatus = pi.events?.on(METIS_EVENTS.subagentsStatus, request => {
-    if (!isSubagentsStatusRequest(request) || !owner || blocked) return;
-    const summary = owner.activeSummary();
-    request.activeCount += summary.count;
-    request.activeIds.push(...summary.ids);
-  });
-  // Appearance preferences are re-read per use, never cached at session start:
-  // the next widget render or viewer open sees a mid-session config edit. An
-  // absent or unreadable file still degrades to defaults inside loadConfig.
-  const readAppearance = () =>
-    loadConfig(agentDir, (path) => {
-      try {
-        return readFileSync(path, "utf8");
-      } catch {
-        return undefined;
-      }
-    }).config;
+  let offStatus: (() => void) | undefined;
+  let runtime: RuntimePackage | undefined;
+  let ownNames = new Set<string>();
+  let definitions: ToolDefinition[] = [];
+  let rendererRegistered = false;
+  let active = false;
+  let generation = 0;
   let warnedCodemode = false;
   const codemodeReady = (ctx: ExtensionContext, activate = false) => {
-    const active = pi.getActiveTools();
+    const activeTools = pi.getActiveTools();
     const native = pi.getAllTools().some(tool => tool.name === "codemode" && tool.sourceInfo.path === "builtin:codemode");
-    if (native && activate && !active.includes("codemode")) pi.setActiveTools([...active, "codemode"]);
+    if (native && activate && !activeTools.includes("codemode")) pi.setActiveTools([...activeTools, "codemode"]);
     const ready = native && pi.getActiveTools().includes("codemode");
     if (!ready && !warnedCodemode) {
       ctx.ui.notify("Metis subagents use deferred tools and need native codemode. Enable builtin:codemode and allow the codemode tool.", "warning");
@@ -68,7 +81,6 @@ export default function subagents(pi: ExtensionAPI) {
     }
     return ready;
   };
-  const ownNames = new Set(runtime.tools.map(tool => tool.name));
   const ownPath = fileURLToPath(import.meta.url);
   const hasTools = () => pi.getAllTools().some(tool => ownNames.has(tool.name) && tool.sourceInfo.path === ownPath && tool.exposure === "deferred");
   const conflict = () =>
@@ -80,28 +92,60 @@ export default function subagents(pi: ExtensionAPI) {
           ["Agent", "SubagentWorkflow", "subagent"].includes(tool.name) ||
           (ownNames.has(tool.name.replace(/^pi_/, "subagents_")) && tool.sourceInfo.path !== ownPath),
       );
-  const definitions: ToolDefinition[] = runtime.tools.map((tool) => ({
-    name: tool.name,
-    label: tool.name,
-    description: tool.description,
-    parameters: tool.inputSchema,
-    outputSchema: tool.outputSchema,
-    annotations: tool.annotations,
-    namespace,
-    exposure: "deferred",
-    executionMode: "parallel",
-    ...subagentToolRenderers(tool.name),
-    execute: async (id, args, signal, _update, ctx) => {
-      if (blocked || conflict())
-        throw new Error("Another subagent provider is enabled; choose one in pi config and reload");
-      if (!owner) throw new Error("Subagent parent session is not attached");
-      return owner.execute(tool.name, args as Record<string, unknown>, id, ctx, signal);
-    },
-  }));
   pi.on("session_start", async (_event, ctx) => {
+    active = true;
+    const epoch = ++generation;
     await owner?.close();
     owner = undefined;
     warnedCodemode = false;
+    let mods: SubagentModules;
+    try {
+      mods = await loadSubagentModules();
+      if (!active || epoch !== generation) return;
+      if (!runtime) {
+        runtime = mods.runtimePackage();
+        ownNames = new Set(runtime.tools.map(tool => tool.name));
+        definitions = runtime.tools.map((tool) => ({
+          name: tool.name,
+          label: tool.name,
+          description: tool.description,
+          parameters: tool.inputSchema,
+          outputSchema: tool.outputSchema,
+          annotations: tool.annotations,
+          namespace,
+          exposure: "deferred",
+          executionMode: "parallel",
+          ...mods.subagentToolRenderers(tool.name),
+          execute: async (id, args, signal, _update, callCtx) => {
+            if (blocked || conflict())
+              throw new Error("Another subagent provider is enabled; choose one in pi config and reload");
+            if (!owner) throw new Error("Subagent parent session is not attached");
+            return owner.execute(tool.name, args as Record<string, unknown>, id, callCtx, signal);
+          },
+        }));
+      }
+      if (!rendererRegistered) {
+        pi.registerMessageRenderer("metis-subagent-attention", mods.subagentAttentionRenderer);
+        rendererRegistered = true;
+      }
+    } catch (error) {
+      if (active && epoch === generation) {
+        ctx.ui.notify(`Metis subagents unavailable: ${String(error)}`, "warning");
+      }
+      return;
+    }
+    if (!active || epoch !== generation) return;
+    // Appearance preferences are re-read per use, never cached at session start:
+    // the next widget render or viewer open sees a mid-session config edit. An
+    // absent or unreadable file still degrades to defaults inside loadConfig.
+    const readAppearance = () =>
+      mods.loadConfig(agentDir, (path) => {
+        try {
+          return readFileSync(path, "utf8");
+        } catch {
+          return undefined;
+        }
+      }).config;
     blocked = conflict();
     if (blocked) {
       for (const definition of definitions)
@@ -114,7 +158,14 @@ export default function subagents(pi: ExtensionAPI) {
       return;
     }
     for (const definition of definitions) pi.registerTool(definition);
-    owner = new SubagentSession(pi, runtime, ctx, agentDir, readAppearance);
+    offStatus?.();
+    offStatus = pi.events?.on(mods.METIS_EVENTS.subagentsStatus, request => {
+      if (!mods.isSubagentsStatusRequest(request) || !owner || blocked) return;
+      const summary = owner.activeSummary();
+      request.activeCount += summary.count;
+      request.activeIds.push(...summary.ids);
+    });
+    owner = new mods.SubagentSession(pi, runtime, ctx, agentDir, readAppearance);
     if (hasTools()) codemodeReady(ctx, true);
   });
   pi.on("resources_discover", () => {
@@ -124,6 +175,9 @@ export default function subagents(pi: ExtensionAPI) {
   });
   pi.on("session_shutdown", async () => {
     offStatus?.();
+    offStatus = undefined;
+    active = false;
+    generation++;
     await owner?.close();
     owner = undefined;
   });

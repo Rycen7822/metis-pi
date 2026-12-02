@@ -1,11 +1,34 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { accessSync, constants, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { getPackageDir, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { metisConfigPath } from "../../configuration/store.ts";
 import type { RuntimePackage } from "./runtime-package.ts";
 import { getPythonCommand } from "./python.ts";
+
+function isExecutableFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveSubagentBridgeBin(): string | undefined {
+  if (process.platform !== "linux" || process.arch !== "x64") return undefined;
+  if (process.env.METIS_SUBAGENT_BRIDGE_BIN !== undefined) {
+    const override = process.env.METIS_SUBAGENT_BRIDGE_BIN.trim();
+    return override && isExecutableFile(override) ? override : undefined;
+  }
+  const bundled = fileURLToPath(
+    new URL("../../../assets/native-tools/subagent/linux-x64/metis_subagent_bridge", import.meta.url),
+  );
+  return isExecutableFile(bundled) ? bundled : undefined;
+}
 export class RuntimeError extends Error {
   readonly code: string;
   readonly agent_id?: string;
@@ -129,9 +152,16 @@ export class SubagentClient {
     if (this.parking) await this.parking;
     if (this.ended) throw new Error("Subagent frontend closed; reload to reconnect");
     if (!this.bridge) {
+      const mainPy = join(this.runtime.root, "main.py");
+      const home = join(this.agentDir, "metis", "subagent");
+      const python = getPythonCommand();
+      const bridgeBin = resolveSubagentBridgeBin();
+      const [command, args] = bridgeBin
+        ? [bridgeBin, ["--home", home, "--python", python, "--backend-main", mainPy, "pi-host"]]
+        : [python, [mainPy, "--home", home, "pi-host"]];
       const child = spawn(
-        getPythonCommand(),
-        [join(this.runtime.root, "main.py"), "--home", join(this.agentDir, "metis", "subagent"), "pi-host"],
+        command,
+        args,
         { cwd: this.ctx.cwd, stdio: "pipe", windowsHide: true,
           env: { ...process.env, PYTHONUTF8: "1", METIS_PI_CONFIG: metisConfigPath(this.agentDir) } },
       );
@@ -141,7 +171,14 @@ export class SubagentClient {
         bridge.stderr = (bridge.stderr + chunk.toString("utf8")).slice(-2048);
       });
       child.on("error", (error) =>
-        this.fail(bridge, new Error(`Subagents require Python 3.11+: ${error.message}`)),
+        this.fail(
+          bridge,
+          new Error(
+            bridgeBin
+              ? `Subagent bridge failed to start: ${error.message}`
+              : `Subagents require Python 3.11+: ${error.message}`,
+          ),
+        ),
       );
       child.on("exit", () =>
         this.fail(bridge, new Error(`Subagent bridge exited; inspect mutations before retrying. ${bridge.stderr}`)),

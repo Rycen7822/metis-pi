@@ -4,13 +4,17 @@ import { Worker } from "node:worker_threads";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import { buildSyntheticChainMessage } from "../../src/condense/chain-range-prune.ts";
 import { TokenEstimator, unchangedPrefixTokens } from "../../src/condense/token-estimator.ts";
+import { NativeHelperClient, resolveHelperBinary } from "../../src/native-helper/client.ts";
 
 const messages = content => [{ role: "user", content, timestamp: 1 }];
 
 function fixture(t) {
   const estimator = new TokenEstimator();
+  const useHelper = resolveHelperBinary() !== undefined;
   const workers = new Set();
+  const helpers = new Set();
   const retirements = new Map();
+
   const postMessage = Worker.prototype.postMessage;
   const terminate = Worker.prototype.terminate;
   t.mock.method(Worker.prototype, "postMessage", function (...args) {
@@ -22,12 +26,29 @@ function fixture(t) {
     retirements.set(this, retired);
     return retired;
   });
+
+  const request = NativeHelperClient.prototype.request;
+  const retire = NativeHelperClient.prototype.retire;
+  t.mock.method(NativeHelperClient.prototype, "request", function (...args) {
+    if (args[0] === "token_compare") helpers.add(this);
+    return Reflect.apply(request, this, args);
+  });
+  t.mock.method(NativeHelperClient.prototype, "retire", function (...args) {
+    const retired = Reflect.apply(retire, this, args);
+    retirements.set(this, retired);
+    return retired;
+  });
+
+  const encoders = useHelper ? helpers : workers;
+  const isExited = encoder => (useHelper ? !encoder.isRunning : encoder.threadId === -1);
+
   t.after(async () => {
     estimator.clear();
     await Promise.all(retirements.values());
-    assert.ok([...workers].every(worker => worker.threadId === -1), "all owned encoders must exit");
+    if (useHelper) assert.equal(workers.size, 0, "native helper mode must not spawn worker_threads");
+    assert.ok([...encoders].every(isExited), "all owned encoders must exit");
   });
-  return { estimator, workers, retirements };
+  return { estimator, encoders, workers, retirements, isExited, useHelper };
 }
 
 test("rebuilt chain messages preserve the cached prefix until model-facing content changes", () => {
@@ -49,26 +70,26 @@ test("rebuilt chain messages preserve the cached prefix until model-facing conte
 
 test("idle encoder retires without discarding counts or being kept alive by cache lookups", { timeout: 15_000 }, async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const { estimator, workers, retirements } = fixture(t);
+  const { estimator, encoders, retirements, isExited } = fixture(t);
   const input = messages("Stable evidence for an exact token count.");
   const first = await estimator.measure(input, []);
   assert.ok(first && first.before > 0);
-  assert.equal(workers.size, 1);
-  const [worker] = workers;
+  assert.equal(encoders.size, 1);
+  const [encoder] = encoders;
 
   t.mock.timers.tick(50_000);
   assert.deepEqual(await estimator.measure(input, []), first);
   assert.equal(retirements.size, 0, "short idle pauses keep the encoder warm");
   t.mock.timers.tick(10_000);
-  assert.ok(retirements.has(worker), "one minute without actual encoding must retire the worker");
-  await retirements.get(worker);
-  assert.equal(worker.threadId, -1);
+  assert.ok(retirements.has(encoder), "one minute without actual encoding must retire the encoder");
+  await retirements.get(encoder);
+  assert.ok(isExited(encoder));
 
   assert.deepEqual(await estimator.measure(input, []), first);
-  assert.equal(workers.size, 1, "cached counts do not restart an idle worker");
+  assert.equal(encoders.size, 1, "cached counts do not restart an idle encoder");
   const next = await estimator.measure(messages("Different evidence starts the encoder again."), []);
   assert.ok(next && next.before > 0);
-  assert.equal(workers.size, 2);
+  assert.equal(encoders.size, 2);
   estimator.clear();
   assert.deepEqual(await estimator.measure(input, []), first, "clear permits a clean encoder generation");
 });
@@ -95,13 +116,13 @@ test("queued token comparisons retain request-time contents and FIFO completion"
 });
 
 test("abort settles queued jobs and a retiring encoder cannot clear the replacement", { timeout: 15_000 }, async t => {
-  const { estimator, workers, retirements } = fixture(t);
+  const { estimator, encoders, retirements, isExited } = fixture(t);
   const controller = new AbortController();
   const first = estimator.measure(messages("Cancelled work."), [], controller.signal);
   const queued = estimator.measure(messages("Queued cancellation."), []);
   controller.abort();
   assert.deepEqual(await Promise.all([first, queued]), [null, null]);
-  const replacement = messages("New generation survives the previous worker's exit.");
+  const replacement = messages("New generation survives the previous encoder's exit.");
   const expected = structuredClone(replacement);
   const next = estimator.measure(replacement, []);
   replacement[0].content = "Changed while the previous encoder terminates.";
@@ -110,5 +131,5 @@ test("abort settles queued jobs and a retiring encoder cannot clear the replacem
   estimator.clear();
   assert.deepEqual(result, await estimator.measure(expected, []));
   await Promise.all(retirements.values());
-  assert.equal([...workers].filter(worker => worker.threadId !== -1).length, 1);
+  assert.equal([...encoders].filter(encoder => !isExited(encoder)).length, 1);
 });

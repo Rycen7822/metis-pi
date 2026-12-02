@@ -1,6 +1,8 @@
 import { getPackageDir, VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { lazyModule } from "../src/lazy-extension.ts";
 import { sdkVersion } from "../src/pi-sdk/artifact.mjs";
-import { ensureSDK } from "../src/pi-sdk/install.mjs";
+
+const loadInstaller = lazyModule(() => import("../src/pi-sdk/install.mjs"));
 
 export default function installPiSDK(pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
@@ -9,6 +11,7 @@ export default function installPiSDK(pi: ExtensionAPI) {
       return;
     }
     try {
+      const { ensureSDK } = await loadInstaller();
       const result = await ensureSDK({ runningPackageDir: getPackageDir() });
       if (result.status === "unmanaged") {
         ctx.ui.notify("Metis SDK 补丁需要 Pi managed 安装布局；当前宿主未修改。", "warning");

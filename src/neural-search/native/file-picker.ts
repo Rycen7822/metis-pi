@@ -1,4 +1,5 @@
-import type { FileFinderApi, InitOptions, Result } from "./binding/api.ts";
+import type { InitOptions, Result } from "./binding/api.ts";
+import type { AsyncFileFinderApi } from "./daemon-client.ts";
 import { loadSdk, SCAN_TIMEOUT_MS, type FileFinderStatic } from "./sdk.ts";
 
 type PickerOptions = Required<Pick<InitOptions, "enableHomeDirScanning" | "enableFsRootScanning" | "followSymlinks" | "frecencyDbPath" | "historyDbPath">>;
@@ -8,11 +9,32 @@ export class FilePickerFactory {
   constructor(private readonly options: PickerOptions & { onDbFailure?: (error: string) => void }) {}
 
 
-  async create(basePath: string, signal?: AbortSignal, persistent = true): Promise<FileFinderApi> {
+  async create(basePath: string, signal?: AbortSignal, persistent = true): Promise<AsyncFileFinderApi> {
     signal?.throwIfAborted();
     const { FileFinder } = await loadSdk();
     signal?.throwIfAborted();
-    const result = this.open(FileFinder, basePath, persistent);
+    const openWork = this.open(FileFinder, basePath, persistent, signal);
+    let result: Result<AsyncFileFinderApi>;
+    if (signal) {
+      let onOpenAbort: (() => void) | undefined;
+      const openAborted = new Promise<never>((_resolve, reject) => {
+        onOpenAbort = () => reject(new Error("Neural-search lifecycle ended during index creation."));
+        signal.addEventListener("abort", onOpenAbort, { once: true });
+        if (signal.aborted) onOpenAbort();
+      });
+      const guardedOpen = openWork.then(opened => {
+        if (signal.aborted && opened.ok && !opened.value.isDestroyed) opened.value.destroy();
+        return opened;
+      });
+      void guardedOpen.catch(() => {});
+      try {
+        result = await Promise.race([guardedOpen, openAborted]);
+      } finally {
+        if (onOpenAbort) signal.removeEventListener("abort", onOpenAbort);
+      }
+    } else {
+      result = await openWork;
+    }
     if (!result.ok) throw new Error(`Failed to create neural-search index for ${basePath}: ${result.error}`);
     const finder = result.value;
     let onAbort: (() => void) | undefined;
@@ -39,16 +61,16 @@ export class FilePickerFactory {
     }
   }
 
-  private open(FileFinder: FileFinderStatic, basePath: string, persistent: boolean): Result<FileFinderApi> {
+  private async open(FileFinder: FileFinderStatic, basePath: string, persistent: boolean, signal?: AbortSignal): Promise<Result<AsyncFileFinderApi>> {
     // Explicit fields keep database paths out of auxiliary and fallback indexes.
     const { enableHomeDirScanning, enableFsRootScanning, followSymlinks } = this.options;
     const init = { basePath, enableHomeDirScanning, enableFsRootScanning, followSymlinks };
     if (!persistent || this.dbDisabled) return FileFinder.create(init);
-    const result = FileFinder.create({ ...init,
+    const result = await FileFinder.create({ ...init,
       frecencyDbPath: this.options.frecencyDbPath, historyDbPath: this.options.historyDbPath,
     });
-    if (result.ok) return result;
-    const dbLess = FileFinder.create(init);
+    if (result.ok || signal?.aborted) return result;
+    const dbLess = await FileFinder.create(init);
     if (!dbLess.ok) return result;
     this.dbDisabled = true;
     try { this.options.onDbFailure?.(result.error); }

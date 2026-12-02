@@ -1,12 +1,12 @@
 import path from "node:path";
-import type { FileFinderApi } from "./binding/api.ts";
+import type { AsyncFileFinderApi } from "./daemon-client.ts";
 import type { FilePickerFactory } from "./file-picker.ts";
 import { coversHomeDir, scanOptOutReason } from "./paths.ts";
 
 export const MAX_AUX = 3;
 export const IDLE_TTL_MS = 5 * 60 * 1000;
-interface Entry { root: string; promise: Promise<FileFinderApi>; finder?: FileFinderApi; users: number; lastUsed: number; }
-export interface FinderLease { finder: FileFinderApi; root: string; release(): void; }
+interface Entry { root: string; promise: Promise<AsyncFileFinderApi>; finder?: AsyncFileFinderApi; users: number; lastUsed: number; }
+export interface FinderLease { finder: AsyncFileFinderApi; root: string; release(): void; }
 
 /** One record owns an index from initialization through its final lease. */
 export class AuxFinderPool {
@@ -44,7 +44,7 @@ export class AuxFinderPool {
   }
 
   /** Continuations can only lease their original live finder, never create one. */
-  leaseExisting(root: string, finder: FileFinderApi): FinderLease | undefined {
+  leaseExisting(root: string, finder: AsyncFileFinderApi): FinderLease | undefined {
     this.sweep();
     const entry = this.entries.get(root);
     if (!entry || entry.finder !== finder || finder.isDestroyed) return;
@@ -63,7 +63,7 @@ export class AuxFinderPool {
     for (const entry of this.entries.values()) this.remove(entry);
   }
 
-  private async create(entry: Entry): Promise<FileFinderApi> {
+  private async create(entry: Entry): Promise<AsyncFileFinderApi> {
     if (this.controller.signal.aborted) throw new Error("Neural-search auxiliary index pool is closed.");
     this.trim(MAX_AUX - 1);
     if (this.options.enableHomeDirScanning && coversHomeDir(entry.root)) this.options.onHomeDirScan?.(entry.root);
