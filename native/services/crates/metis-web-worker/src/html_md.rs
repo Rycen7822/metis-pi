@@ -1726,7 +1726,7 @@ impl<'a> RenderCtx<'a> {
                 self.render_block_children(id, out, list_depth, depth);
             }
             NodeKind::Text(text) => {
-                push_collapsed_inline_text(out, text);
+                push_collapsed_inline_text(out, text, in_inline);
             }
             NodeKind::Element { tag, .. } => match tag.as_str() {
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
@@ -1792,23 +1792,35 @@ impl<'a> RenderCtx<'a> {
                     self.render_table(id, out, list_depth, depth + 1);
                 }
                 "strong" | "b" => {
-                    self.render_emphasis(id, "**", out, depth + 1);
+                    self.render_emphasis(id, "**", out, depth + 1, in_inline);
                 }
                 "em" | "i" => {
-                    self.render_emphasis(id, "*", out, depth + 1);
+                    self.render_emphasis(id, "*", out, depth + 1, in_inline);
                 }
                 "del" | "s" | "strike" => {
-                    self.render_emphasis(id, "~~", out, depth + 1);
+                    self.render_emphasis(id, "~~", out, depth + 1, in_inline);
                 }
                 "code" | "kbd" | "samp" | "tt" => {
                     let raw = collect_visible_text(self.dom, id);
+                    let leading_space = raw.chars().next().is_some_and(char::is_whitespace);
+                    let trailing_space = raw.chars().next_back().is_some_and(char::is_whitespace);
                     let text = collapse_ws(&raw);
-                    if !text.is_empty() {
+                    if text.is_empty() {
+                        if leading_space || trailing_space {
+                            push_inline_space(out, in_inline);
+                        }
+                    } else {
+                        if leading_space {
+                            push_inline_space(out, in_inline);
+                        }
                         push_inline_code(out, &text);
+                        if trailing_space {
+                            out.push(' ');
+                        }
                     }
                 }
                 "a" => {
-                    self.render_link(id, out, depth + 1);
+                    self.render_link(id, out, depth + 1, in_inline);
                 }
                 "img" => {
                     self.render_image(id, out);
@@ -1850,17 +1862,27 @@ impl<'a> RenderCtx<'a> {
         }
     }
 
-    fn render_emphasis(&mut self, id: usize, marker: &str, out: &mut String, depth: usize) {
+    fn render_emphasis(
+        &mut self,
+        id: usize,
+        marker: &str,
+        out: &mut String,
+        depth: usize,
+        in_inline: bool,
+    ) {
         let mut inner = String::new();
         self.render_inline_children(id, &mut inner, depth);
         let leading_space = inner.starts_with(char::is_whitespace);
         let trailing_space = inner.ends_with(char::is_whitespace);
         let core = inner.trim();
         if core.is_empty() {
+            if leading_space || trailing_space {
+                push_inline_space(out, in_inline);
+            }
             return;
         }
-        if leading_space && !out.is_empty() && !out.ends_with(char::is_whitespace) {
-            out.push(' ');
+        if leading_space {
+            push_inline_space(out, in_inline);
         }
         out.push_str(marker);
         out.push_str(core);
@@ -1870,7 +1892,7 @@ impl<'a> RenderCtx<'a> {
         }
     }
 
-    fn render_link(&mut self, id: usize, out: &mut String, depth: usize) {
+    fn render_link(&mut self, id: usize, out: &mut String, depth: usize, in_inline: bool) {
         let mut inner = String::new();
         self.render_inline_children(id, &mut inner, depth);
         let leading_space = inner.starts_with(char::is_whitespace);
@@ -1879,10 +1901,13 @@ impl<'a> RenderCtx<'a> {
         let href = self.dom.attr(id, "href").and_then(|h| self.resolve_url(h));
 
         if label.is_empty() {
+            if leading_space || trailing_space {
+                push_inline_space(out, in_inline);
+            }
             return;
         }
-        if leading_space && !out.is_empty() && !out.ends_with(char::is_whitespace) {
-            out.push(' ');
+        if leading_space {
+            push_inline_space(out, in_inline);
         }
         match href {
             Some(url) => {
@@ -2284,8 +2309,18 @@ fn push_inline_code(out: &mut String, code: &str) {
     out.push_str(&delim);
 }
 
-fn push_collapsed_inline_text(out: &mut String, text: &str) {
-    let mut prev_ws = out.is_empty() || out.ends_with(char::is_whitespace);
+fn push_inline_space(out: &mut String, in_inline: bool) {
+    if (in_inline || !out.is_empty()) && !out.ends_with(char::is_whitespace) {
+        out.push(' ');
+    }
+}
+
+fn push_collapsed_inline_text(out: &mut String, text: &str, preserve_leading: bool) {
+    let mut prev_ws = if preserve_leading {
+        out.ends_with(char::is_whitespace)
+    } else {
+        out.is_empty() || out.ends_with(char::is_whitespace)
+    };
     for ch in text.chars() {
         if ch.is_whitespace() {
             if !prev_ws {
@@ -2653,5 +2688,29 @@ nested fence
         assert!(res.content.contains("| Metric | Value |"));
         assert!(res.content.contains("| Revenue | $100 |"));
         assert!(res.content.contains("| Expenses | $70 |"));
+    }
+
+    #[test]
+    fn preserves_leading_whitespace_inside_inline_buffers_and_trims_block_edges() {
+        let filler = "Detailed technical documentation paragraph with sufficient content. ".repeat(10);
+        let html = format!(
+            concat!(
+                "<!doctype html><html><head><title>Inline</title></head><body><main>",
+                "<p><strong> Lead</strong> start.</p>",
+                "<p>Alpha<strong> beta</strong> gamma and Alpha<a href=\"/x\"> beta</a> gamma.</p>",
+                "<p>Nest<strong><em> deep</em></strong> end, Alpha<code> code</code> tail, ",
+                "Gap<strong> </strong>keep.</p>",
+                "<p>{}</p></main></body></html>"
+            ),
+            filler
+        );
+        let res = extract_html(&html, "https://example.com/inline", None);
+        assert!(res.useful);
+        assert!(res.content.starts_with("**Lead** start."));
+        assert!(res.content.contains("Alpha **beta** gamma"));
+        assert!(res.content.contains("Alpha [beta](https://example.com/x) gamma."));
+        assert!(res.content.contains("Nest ***deep*** end"));
+        assert!(res.content.contains("Alpha `code` tail"));
+        assert!(res.content.contains("Gap keep."));
     }
 }
