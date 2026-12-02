@@ -378,7 +378,12 @@ async function sendWorkerRequest<T>(
 	if (!worker) return null;
 
 	const id = nextRequestId++;
-	const serialized = `${JSON.stringify({ id, op, ...payload })}\n`;
+	const serialized = `${JSON.stringify(
+		{ id, op, ...payload },
+		(_key, value) => (typeof value === "string" && /[\uD800-\uDFFF]/.test(value)
+			? Buffer.from(value, "utf8").toString("utf8")
+			: value),
+	)}\n`;
 
 	return await new Promise<T>((resolve, reject) => {
 		let settled = false;

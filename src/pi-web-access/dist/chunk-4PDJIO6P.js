@@ -1762,7 +1762,10 @@ async function sendWorkerRequest(op, payload, options) {
   const worker = getOrSpawnWorker();
   if (!worker) return null;
   const id = nextRequestId++;
-  const serialized = `${JSON.stringify({ id, op, ...payload })}
+  const serialized = `${JSON.stringify(
+    { id, op, ...payload },
+    (_key, value) => typeof value === "string" && /[\uD800-\uDFFF]/.test(value) ? Buffer.from(value, "utf8").toString("utf8") : value
+  )}
 `;
   return await new Promise((resolve2, reject) => {
     let settled = false;

@@ -204,6 +204,7 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
         let fonts = doc.load_page_fonts(resources.as_ref());
         let xobjects = doc.load_page_xobjects(resources.as_ref());
         let properties = doc.load_page_properties(resources.as_ref());
+        let extgstates = doc.load_page_extgstates(resources.as_ref());
 
         let Some(contents_obj) = page_dict.get(b"Contents".as_slice()).cloned() else {
             continue;
@@ -217,12 +218,14 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
             let font_scope = ScopeMap::root(&fonts);
             let xobject_scope = ScopeMap::root(&xobjects);
             let prop_scope = ScopeMap::root(&properties);
+            let gs_scope = ScopeMap::root(&extgstates);
             let mut active_forms = Vec::new();
             let raw_text = doc.interpret_content_stream(
                 &stream_bytes,
                 &font_scope,
                 &xobject_scope,
                 &prop_scope,
+                &gs_scope,
                 0,
                 None,
                 &mut active_forms,
@@ -975,6 +978,46 @@ impl<'a> PdfDoc<'a> {
         out
     }
 
+    fn load_page_extgstates(&mut self, resources: Option<&PdfObj>) -> HashMap<Vec<u8>, FontInfo> {
+        let mut out = HashMap::new();
+        let Some(res_dict) = resources.and_then(PdfObj::as_dict) else {
+            return out;
+        };
+        let Some(gs_entry) = res_dict.get(b"ExtGState".as_slice()).cloned() else {
+            return out;
+        };
+        let Some(gs_obj) = self.resolve(&gs_entry, 0) else {
+            self.saw_stream_error = true;
+            return out;
+        };
+        let Some(gs_dict) = gs_obj.as_dict().cloned() else {
+            return out;
+        };
+        for (name, val) in gs_dict {
+            let Some(entry_obj) = self.resolve(&val, 0) else {
+                self.saw_stream_error = true;
+                continue;
+            };
+            let Some(entry_dict) = entry_obj.as_dict().cloned() else {
+                continue;
+            };
+            if let Some(font_entry) = entry_dict.get(b"Font".as_slice()).cloned() {
+                if let Some(PdfObj::Array(arr)) = self.resolve(&font_entry, 0) {
+                    if let Some(font_ref) = arr.first() {
+                        if let Some(font_obj) = self.resolve(font_ref, 0) {
+                            if let Some(fdict) = font_obj.as_dict().cloned() {
+                                out.insert(name, self.parse_font_info(&fdict));
+                                continue;
+                            }
+                        }
+                    }
+                }
+                self.saw_stream_error = true;
+            }
+        }
+        out
+    }
+
     fn parse_font_info(&mut self, fdict: &BTreeMap<Vec<u8>, PdfObj>) -> FontInfo {
         let mut info = FontInfo::default();
 
@@ -1063,6 +1106,7 @@ impl<'a> PdfDoc<'a> {
         fonts: &ScopeMap<'_, FontInfo>,
         xobjects: &ScopeMap<'_, PdfObj>,
         properties: &ScopeMap<'_, PdfObj>,
+        extgstates: &ScopeMap<'_, FontInfo>,
         form_depth: usize,
         initial_font: Option<FontInfo>,
         active_forms: &mut Vec<u32>,
@@ -1174,14 +1218,20 @@ impl<'a> PdfDoc<'a> {
                         }
                         b"Tj" => {
                             if in_text {
-                                if actual_text_depth > 0 {
-                                    if let Some(text) = pending_actual_text.take() {
-                                        out.push_str(&text);
-                                    }
-                                } else if let Some(bytes) =
+                                if let Some(bytes) =
                                     operands.last().and_then(PdfObj::as_str_bytes)
                                 {
-                                    if !decode_font_bytes(bytes, current_font.as_ref(), &mut out) {
+                                    if actual_text_depth > 0 {
+                                        if !bytes.is_empty() {
+                                            if let Some(text) = pending_actual_text.take() {
+                                                out.push_str(&text);
+                                            }
+                                        }
+                                    } else if !decode_font_bytes(
+                                        bytes,
+                                        current_font.as_ref(),
+                                        &mut out,
+                                    ) {
                                         self.saw_stream_error = true;
                                     }
                                 }
@@ -1230,30 +1280,38 @@ impl<'a> PdfDoc<'a> {
                         b"TJ" => {
                             if in_text {
                                 if let Some(arr) = operands.last().and_then(PdfObj::as_array) {
+                                    let mut net_adj = 0.0_f64;
                                     if actual_text_depth > 0 {
                                         for item in arr {
                                             if pending_actual_text.is_none() {
                                                 break;
                                             }
                                             match item {
-                                                PdfObj::Str(_) => {
+                                                PdfObj::Str(bytes) if !bytes.is_empty() => {
+                                                    if net_adj < -120.0 {
+                                                        push_break(&mut out, ' ');
+                                                    }
+                                                    net_adj = 0.0;
                                                     if let Some(text) = pending_actual_text.take() {
                                                         out.push_str(&text);
                                                     }
                                                 }
-                                                PdfObj::Int(n) if *n < -120 => {
-                                                    push_break(&mut out, ' ');
-                                                }
-                                                PdfObj::Real(f) if *f < -120.0 => {
-                                                    push_break(&mut out, ' ');
-                                                }
+                                                PdfObj::Int(n) => net_adj += *n as f64,
+                                                PdfObj::Real(f) => net_adj += *f,
                                                 _ => {}
                                             }
+                                        }
+                                        if pending_actual_text.is_some() && net_adj < -120.0 {
+                                            push_break(&mut out, ' ');
                                         }
                                     } else {
                                         for item in arr {
                                             match item {
-                                                PdfObj::Str(bytes) => {
+                                                PdfObj::Str(bytes) if !bytes.is_empty() => {
+                                                    if net_adj < -120.0 {
+                                                        push_break(&mut out, ' ');
+                                                    }
+                                                    net_adj = 0.0;
                                                     if !decode_font_bytes(
                                                         bytes,
                                                         current_font.as_ref(),
@@ -1262,14 +1320,13 @@ impl<'a> PdfDoc<'a> {
                                                         self.saw_stream_error = true;
                                                     }
                                                 }
-                                                PdfObj::Int(n) if *n < -120 => {
-                                                    push_break(&mut out, ' ');
-                                                }
-                                                PdfObj::Real(f) if *f < -120.0 => {
-                                                    push_break(&mut out, ' ');
-                                                }
+                                                PdfObj::Int(n) => net_adj += *n as f64,
+                                                PdfObj::Real(f) => net_adj += *f,
                                                 _ => {}
                                             }
+                                        }
+                                        if net_adj < -120.0 {
+                                            push_break(&mut out, ' ');
                                         }
                                     }
                                 }
@@ -1330,12 +1387,18 @@ impl<'a> PdfDoc<'a> {
                                                         .as_ref()
                                                         .map(|res| self.load_page_properties(Some(res)))
                                                         .unwrap_or_default();
+                                                    let local_gs = form_res
+                                                        .as_ref()
+                                                        .map(|res| self.load_page_extgstates(Some(res)))
+                                                        .unwrap_or_default();
                                                     let form_fonts_overlay =
                                                         (!local_fonts.is_empty()).then(|| fonts.overlay(&local_fonts));
                                                     let form_xobjects_overlay = (!local_xobjects.is_empty())
                                                         .then(|| xobjects.overlay(&local_xobjects));
                                                     let form_props_overlay = (!local_props.is_empty())
                                                         .then(|| properties.overlay(&local_props));
+                                                    let form_gs_overlay = (!local_gs.is_empty())
+                                                        .then(|| extgstates.overlay(&local_gs));
                                                     if let Some(num) = form_obj_num {
                                                         active_forms.push(num);
                                                     }
@@ -1344,6 +1407,7 @@ impl<'a> PdfDoc<'a> {
                                                         form_fonts_overlay.as_ref().unwrap_or(fonts),
                                                         form_xobjects_overlay.as_ref().unwrap_or(xobjects),
                                                         form_props_overlay.as_ref().unwrap_or(properties),
+                                                        form_gs_overlay.as_ref().unwrap_or(extgstates),
                                                         form_depth + 1,
                                                         current_font.clone(),
                                                         active_forms,
@@ -1368,6 +1432,13 @@ impl<'a> PdfDoc<'a> {
                                 }
                             } else {
                                 self.saw_stream_error = true;
+                            }
+                        }
+                        b"gs" => {
+                            if let Some(gs_name) = operands.last().and_then(PdfObj::as_name) {
+                                if let Some(font) = extgstates.get(gs_name) {
+                                    current_font = Some(font.clone());
+                                }
                             }
                         }
                         b"BMC" => {
@@ -3301,6 +3372,47 @@ mod tests {
         let res_tj = extract_pdf(&pdf_tj, 10);
         assert!(res_tj.supported);
         assert_eq!(res_tj.text, "First line Second line");
+
+        // Cancelling TJ offsets produce zero net displacement; empty () must not consume ActualText early.
+        let tj_net_stream = concat!(
+            "BT /F1 12 Tf (He) Tj /Span << /ActualText (llo) >> BDC [-600 600 (llo)] TJ EMC ",
+            "/Span << /ActualText (World) >> BDC [() -600 (painted)] TJ EMC ET"
+        );
+        let pdf_tj_net = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+                stream_obj(tj_net_stream.as_bytes()),
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            ],
+            None,
+        );
+        let res_tj_net = extract_pdf(&pdf_tj_net, 10);
+        assert!(res_tj_net.supported);
+        assert_eq!(res_tj_net.text, "Hello World");
+
+        // /ExtGState /Font selection via `gs` operator updates current_font.
+        let gs_stream = b"BT /GS1 gs (Office: of\\256ce) Tj ET";
+        let pdf_gs = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                concat!(
+                    "<< /Type /Page /Parent 2 0 R ",
+                    "/Resources << /ExtGState << /GS1 6 0 R >> >> /Contents 4 0 R >>"
+                )
+                .as_bytes()
+                .to_vec(),
+                stream_obj(gs_stream),
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+                b"<< /Type /ExtGState /Font [5 0 R 12] >>".to_vec(),
+            ],
+            None,
+        );
+        let res_gs = extract_pdf(&pdf_gs, 10);
+        assert!(res_gs.supported);
+        assert_eq!(res_gs.text, "Office: of\u{FB01}ce");
 
         // Deeply nested page-tree branch reaching MAX_RECURSION must trigger fallback instead of dropping pages.
         let mut deep_objs = vec![

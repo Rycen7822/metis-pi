@@ -351,7 +351,10 @@ export class SearchDaemonClient {
       return Promise.reject(signal.reason instanceof Error ? signal.reason : new Error("Search request aborted."));
     }
     const requestId = this.nextRequestId++;
-    const payload = `${JSON.stringify({ request_id: requestId, op, params })}\n`;
+    const payload = `${JSON.stringify(
+      { request_id: requestId, op, params },
+      (_key, value) => (typeof value === "string" ? value.toWellFormed() : value),
+    )}\n`;
     const maxRequestBytes = Math.min(this.maxFrameBytes, MAX_REQUEST_FRAME_BYTES);
     if (Buffer.byteLength(payload, "utf8") > maxRequestBytes) {
       return Promise.reject(new Error("Search request exceeds maximum transport frame size."));

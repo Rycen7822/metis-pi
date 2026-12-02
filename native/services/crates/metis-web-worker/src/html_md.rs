@@ -648,11 +648,16 @@ fn apply_implicit_closes(dom: &Dom, stack: &mut Vec<usize>, new_tag: &str) {
         "tr" => pop_until_barrier(
             dom,
             stack,
-            &["tr", "td", "th"],
+            &["tr", "td", "th", "caption", "colgroup"],
             &["thead", "tbody", "tfoot", "table"],
         ),
         "thead" | "tbody" | "tfoot" => {
-            pop_until_barrier(dom, stack, &["thead", "tbody", "tfoot", "tr", "td", "th"], &["table"]);
+            pop_until_barrier(
+                dom,
+                stack,
+                &["thead", "tbody", "tfoot", "tr", "td", "th", "caption", "colgroup"],
+                &["table"],
+            );
         }
         "body" => pop_matching_tag(dom, stack, "head"),
         _ => {}
@@ -660,6 +665,7 @@ fn apply_implicit_closes(dom: &Dom, stack: &mut Vec<usize>, new_tag: &str) {
 }
 
 fn pop_until_barrier(dom: &Dom, stack: &mut Vec<usize>, close_tags: &[&str], barriers: &[&str]) {
+    let mut cut = None;
     for idx in (1..stack.len()).rev() {
         let Some(tag) = dom.tag(stack[idx]) else {
             break;
@@ -668,9 +674,11 @@ fn pop_until_barrier(dom: &Dom, stack: &mut Vec<usize>, close_tags: &[&str], bar
             break;
         }
         if close_tags.contains(&tag) {
-            stack.truncate(idx);
-            break;
+            cut = Some(idx);
         }
+    }
+    if let Some(idx) = cut {
+        stack.truncate(idx);
     }
 }
 
@@ -2615,5 +2623,24 @@ nested fence
         );
         let res = extract_html(&html, "https://example.com/deep", None);
         assert!(!res.useful, "render depth cap exhaustion must fall back to JS extractor");
+    }
+
+    #[test]
+    fn closes_previous_table_row_and_cell_when_optional_end_tags_are_omitted() {
+        let intro = "Detailed financial overview paragraph with enough prose to pass readability checks. ".repeat(8);
+        let html = format!(
+            concat!(
+                "<!doctype html><html><head><title>Table</title></head><body><main>",
+                "<p>{}</p>",
+                "<table><tr><th>Metric<th>Value<tr><td>Revenue<td>$100<tr><td>Expenses<td>$70</table>",
+                "</main></body></html>"
+            ),
+            intro
+        );
+        let res = extract_html(&html, "https://example.com/table", None);
+        assert!(res.useful);
+        assert!(res.content.contains("| Metric | Value |"));
+        assert!(res.content.contains("| Revenue | $100 |"));
+        assert!(res.content.contains("| Expenses | $70 |"));
     }
 }

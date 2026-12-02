@@ -513,6 +513,10 @@ test("daemon client rejects >16 MiB requests locally and falls back to FFI on st
       const res = await created.value.fileSearch(oversized);
       assert.equal(res.ok, false);
       if (!res.ok) assert.match(res.error, /maximum transport frame size/);
+
+      // Unpaired UTF-16 surrogates must be normalized before JSON serialization instead of hanging.
+      const loneSurrogate = await created.value.fileSearch("\ud800");
+      assert.equal(loneSurrogate.ok, true);
     }
   }
 });
