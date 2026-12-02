@@ -38,10 +38,16 @@ function pruneSpilledBlocks(blocks: ContentBlock[], fullOutputPath: string): Con
         /^text\/|^application\/json$|\+json$|\+xml$/.test(mime) &&
         block.resource.blob.length > MAX_SPILL_BLOCK_CHARS
       ) {
-        return {
-          ...block,
-          resource: { ...block.resource, blob: pruneTextForSpill(block.resource.blob, fullOutputPath) },
-        };
+        // Never write plain-text truncation notices into a Base64 `blob` field;
+        // omit `blob` and expose the decoded preview + archive path in `text`.
+        const { blob, ...rest } = block.resource;
+        const decoded = Buffer.from(blob, "base64").toString("utf8");
+        if (decoded.length > MAX_SPILL_BLOCK_CHARS) {
+          return {
+            ...block,
+            resource: { ...rest, text: pruneTextForSpill(decoded, fullOutputPath) },
+          };
+        }
       }
       return block;
     }
