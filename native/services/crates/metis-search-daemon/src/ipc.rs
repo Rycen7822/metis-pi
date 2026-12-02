@@ -124,8 +124,9 @@ fn serve_ipc_connection<R, W>(
         }
     }
 
-    // Release any handles still owned by this disconnected client.
-    let leaked = conn_ctx.drain_handles();
+    // Atomically mark this connection closed and release any owned handles so
+    // an in-flight `Create` finishing later will immediately detach its handle.
+    let leaked = conn_ctx.close_and_drain();
     for handle in leaked {
         if let Some(instance) = state.detach_instance(handle) {
             instance.close_resources();

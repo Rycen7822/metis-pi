@@ -151,27 +151,48 @@ impl WorkspaceKey {
     }
 }
 
+struct ConnHandles {
+    closed: bool,
+    handles: HashSet<u64>,
+}
+
 pub(crate) struct ConnContext {
-    handles: Mutex<HashSet<u64>>,
+    inner: Mutex<ConnHandles>,
 }
 
 impl ConnContext {
     pub(crate) fn new_ipc() -> Self {
         Self {
-            handles: Mutex::new(HashSet::new()),
+            inner: Mutex::new(ConnHandles {
+                closed: false,
+                handles: HashSet::new(),
+            }),
         }
     }
 
-    fn track_handle(&self, handle: u64) {
-        self.handles.lock().insert(handle);
+    fn is_closed(&self) -> bool {
+        self.inner.lock().closed
+    }
+
+    /// Registers a handle under this connection, returning `false` if the
+    /// connection has already closed so the caller can detach it immediately.
+    fn try_track_handle(&self, handle: u64) -> bool {
+        let mut guard = self.inner.lock();
+        if guard.closed {
+            return false;
+        }
+        guard.handles.insert(handle);
+        true
     }
 
     fn untrack_handle(&self, handle: u64) {
-        self.handles.lock().remove(&handle);
+        self.inner.lock().handles.remove(&handle);
     }
 
-    pub(crate) fn drain_handles(&self) -> Vec<u64> {
-        self.handles.lock().drain().collect()
+    pub(crate) fn close_and_drain(&self) -> Vec<u64> {
+        let mut guard = self.inner.lock();
+        guard.closed = true;
+        guard.handles.drain().collect()
     }
 }
 
@@ -565,12 +586,21 @@ fn handle_create(
         return Response::err(request_id, "Base path is empty or invalid UTF-8");
     }
 
+    if conn_ctx.is_some_and(ConnContext::is_closed) {
+        return Response::err(request_id, "Client disconnected");
+    }
+
     let ws_key = WorkspaceKey::from_params(&params);
     if let Some(reused) = state.try_reuse_workspace(&ws_key) {
         return match reused {
             Ok(handle) => {
-                if let Some(ctx) = conn_ctx {
-                    ctx.track_handle(handle);
+                if let Some(ctx) = conn_ctx
+                    && !ctx.try_track_handle(handle)
+                {
+                    if let Some(detached) = state.detach_instance(handle) {
+                        detached.close_resources();
+                    }
+                    return Response::err(request_id, "Client disconnected");
                 }
                 Response::ok(request_id, CreateData { handle })
             }
@@ -620,8 +650,13 @@ fn handle_create(
     let instance = Arc::new(Instance::new(picker, frecency, query_tracker));
     match state.insert_instance(ws_key, instance) {
         Ok(handle) => {
-            if let Some(ctx) = conn_ctx {
-                ctx.track_handle(handle);
+            if let Some(ctx) = conn_ctx
+                && !ctx.try_track_handle(handle)
+            {
+                if let Some(detached) = state.detach_instance(handle) {
+                    detached.close_resources();
+                }
+                return Response::err(request_id, "Client disconnected");
             }
             Response::ok(request_id, CreateData { handle })
         }
@@ -1875,5 +1910,31 @@ mod tests {
         assert!(client.send("shutdown", serde_json::json!({})).ok);
         drop(client);
         assert_eq!(server.join().unwrap(), ExitReason::ShutdownOp);
+    }
+
+    #[test]
+    fn closed_conn_context_rejects_late_handle_registration_and_keeps_daemon_quiescent() {
+        let dir = TempDir::new().unwrap();
+        let state = DaemonState::new(32);
+        let conn = ConnContext::new_ipc();
+        assert!(conn.try_track_handle(99));
+        assert_eq!(conn.close_and_drain(), vec![99]);
+        assert!(!conn.try_track_handle(100));
+
+        let resp = handle_create(
+            &state,
+            1,
+            CreateParams {
+                base_path: dir.path().to_string_lossy().into_owned(),
+                frecency_db_path: String::new(),
+                history_db_path: String::new(),
+                follow_symlinks: false,
+                enable_fs_root_scanning: false,
+                enable_home_dir_scanning: false,
+            },
+            Some(&conn),
+        );
+        assert!(!resp.ok);
+        assert!(state.is_quiescent());
     }
 }
