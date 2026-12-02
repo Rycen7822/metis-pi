@@ -7,7 +7,7 @@
     "baseRef": "semantic-cpu-linux-x64-20261201.1-19-gffad129",
     "modified": true,
     "verification": "Requires a Git checkout containing native/tools; installed packages contain helper bytes only.",
-    "sha256": "e296430681b26648f6737f6ea0375c3cfc10a573ab947eb7a49cbfb9ac8928be",
+    "sha256": "b6d895885ce4dab56eb57cb3dc3550419e45428f05ce59b61277e5bd68bc2edf",
     "inputs": [
       {
         "path": "native/tools/Cargo.lock",
@@ -20,6 +20,10 @@
       {
         "path": "native/tools/build-linux-x64.mjs",
         "sha256": "f8a40031d6cf74abeee959690a7967e5c290e54fb085a613ba4f8ca8f7e8895e"
+      },
+      {
+        "path": "native/tools/build-win32-x64.mjs",
+        "sha256": "1e0ba916fa85f192b1875039a2110c56c5b21ffdd846d41f463d6d1948f094b4"
       },
       {
         "path": "native/tools/crates/codex-utils-pty/Cargo.toml",
