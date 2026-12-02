@@ -181,8 +181,8 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
     doc.collect_pages(&pages_ref, None, &mut page_nodes, &mut visited, 0);
 
     let total_pages = page_nodes.len();
-    if total_pages == 0 {
-        return PdfExtractResult::unsupported(0);
+    if total_pages == 0 || doc.saw_unsupported_filter || doc.saw_stream_error {
+        return PdfExtractResult::unsupported(total_pages);
     }
 
     let pages_to_extract = total_pages.min(max_pages);
@@ -799,17 +799,21 @@ impl<'a> PdfDoc<'a> {
         depth: usize,
     ) {
         if depth >= MAX_RECURSION {
+            self.saw_stream_error = true;
             return;
         }
         if let PdfObj::Ref(num, _) = node_ref {
             if !visited.insert(*num) {
+                self.saw_stream_error = true;
                 return;
             }
         }
         let Some(node) = self.resolve(node_ref, 0) else {
+            self.saw_stream_error = true;
             return;
         };
         let Some(dict) = node.as_dict().cloned() else {
+            self.saw_stream_error = true;
             return;
         };
         let node_resources = dict
@@ -827,7 +831,12 @@ impl<'a> PdfDoc<'a> {
                     if let Some(PdfObj::Array(kids)) = self.resolve(&kids_obj, 0) {
                         for kid in kids {
                             self.collect_pages(&kid, node_resources.clone(), out, visited, depth + 1);
+                            if self.saw_stream_error || self.saw_unsupported_filter {
+                                return;
+                            }
                         }
+                    } else {
+                        self.saw_stream_error = true;
                     }
                 }
             }
@@ -836,7 +845,12 @@ impl<'a> PdfDoc<'a> {
                     if let Some(PdfObj::Array(kids)) = self.resolve(&kids_obj, 0) {
                         for kid in kids {
                             self.collect_pages(&kid, node_resources.clone(), out, visited, depth + 1);
+                            if self.saw_stream_error || self.saw_unsupported_filter {
+                                return;
+                            }
                         }
+                    } else {
+                        self.saw_stream_error = true;
                     }
                 } else if dict.contains_key(b"Contents".as_slice()) {
                     out.push((node, node_resources));
@@ -1215,30 +1229,47 @@ impl<'a> PdfDoc<'a> {
                         }
                         b"TJ" => {
                             if in_text {
-                                if actual_text_depth > 0 {
-                                    if let Some(text) = pending_actual_text.take() {
-                                        out.push_str(&text);
-                                    }
-                                } else if let Some(arr) = operands.last().and_then(PdfObj::as_array)
-                                {
-                                    for item in arr {
-                                        match item {
-                                            PdfObj::Str(bytes) => {
-                                                if !decode_font_bytes(
-                                                    bytes,
-                                                    current_font.as_ref(),
-                                                    &mut out,
-                                                ) {
-                                                    self.saw_stream_error = true;
+                                if let Some(arr) = operands.last().and_then(PdfObj::as_array) {
+                                    if actual_text_depth > 0 {
+                                        for item in arr {
+                                            if pending_actual_text.is_none() {
+                                                break;
+                                            }
+                                            match item {
+                                                PdfObj::Str(_) => {
+                                                    if let Some(text) = pending_actual_text.take() {
+                                                        out.push_str(&text);
+                                                    }
                                                 }
+                                                PdfObj::Int(n) if *n < -120 => {
+                                                    push_break(&mut out, ' ');
+                                                }
+                                                PdfObj::Real(f) if *f < -120.0 => {
+                                                    push_break(&mut out, ' ');
+                                                }
+                                                _ => {}
                                             }
-                                            PdfObj::Int(n) if *n < -120 => {
-                                                push_break(&mut out, ' ');
+                                        }
+                                    } else {
+                                        for item in arr {
+                                            match item {
+                                                PdfObj::Str(bytes) => {
+                                                    if !decode_font_bytes(
+                                                        bytes,
+                                                        current_font.as_ref(),
+                                                        &mut out,
+                                                    ) {
+                                                        self.saw_stream_error = true;
+                                                    }
+                                                }
+                                                PdfObj::Int(n) if *n < -120 => {
+                                                    push_break(&mut out, ' ');
+                                                }
+                                                PdfObj::Real(f) if *f < -120.0 => {
+                                                    push_break(&mut out, ' ');
+                                                }
+                                                _ => {}
                                             }
-                                            PdfObj::Real(f) if *f < -120.0 => {
-                                                push_break(&mut out, ' ');
-                                            }
-                                            _ => {}
                                         }
                                     }
                                 }
@@ -3251,6 +3282,49 @@ mod tests {
         let res_pos = extract_pdf(&pdf_pos, 10);
         assert!(res_pos.supported);
         assert_eq!(res_pos.text, "First line Second line Third line");
+
+        // Leading TJ spacing before first replaced glyph must preserve word boundary, then suppress internal TJ gaps.
+        let tj_stream = concat!(
+            "BT /F1 12 Tf (First line) Tj ",
+            "/Span << /ActualText (Second line) >> BDC [-600 (painted) -600 (ignored)] TJ EMC ET"
+        );
+        let pdf_tj = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+                stream_obj(tj_stream.as_bytes()),
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            ],
+            None,
+        );
+        let res_tj = extract_pdf(&pdf_tj, 10);
+        assert!(res_tj.supported);
+        assert_eq!(res_tj.text, "First line Second line");
+
+        // Deeply nested page-tree branch reaching MAX_RECURSION must trigger fallback instead of dropping pages.
+        let mut deep_objs = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream_obj(b"BT /F1 12 Tf (First page) Tj ET"),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ];
+        // Chain of 65 intermediate /Pages nodes (objs 6..=70), leaf /Page at obj 71, stream at obj 72.
+        for idx in 0..65usize {
+            let obj_num = 6 + idx;
+            let parent = if idx == 0 { 2 } else { obj_num - 1 };
+            let child = obj_num + 1;
+            deep_objs.push(
+                format!("<< /Type /Pages /Parent {parent} 0 R /Kids [{child} 0 R] /Count 1 >>").into_bytes(),
+            );
+        }
+        deep_objs.push(
+            b"<< /Type /Page /Parent 70 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 72 0 R >>".to_vec(),
+        );
+        deep_objs.push(stream_obj(b"BT /F1 12 Tf (Deep page) Tj ET"));
+        let pdf_deep = build_pdf(&deep_objs, None);
+        assert!(!extract_pdf(&pdf_deep, 10).supported, "deep page-tree cutoff must fall back to unpdf");
 
         // Deliberate empty ActualText suppression must stay supported=true with empty text.
         let empty_stream = b"BT /F1 12 Tf /Span << /ActualText () >> BDC (Painted label) Tj EMC ET";
