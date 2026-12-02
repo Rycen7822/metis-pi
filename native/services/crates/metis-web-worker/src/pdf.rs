@@ -14,6 +14,38 @@ const MAX_CMAP_RANGE: u32 = 65_536;
 const MAX_FONT_CACHE_ENTRIES: usize = 128;
 const MAX_TOUNICODE_CACHE_ENTRIES: usize = 64;
 const MAX_CMAP_CACHE_MAPPINGS: usize = 131_072;
+const IDENTITY_MATRIX: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+fn mat_mul(m1: [f64; 6], m2: [f64; 6]) -> [f64; 6] {
+    [
+        m1[0] * m2[0] + m1[1] * m2[2],
+        m1[0] * m2[1] + m1[1] * m2[3],
+        m1[2] * m2[0] + m1[3] * m2[2],
+        m1[2] * m2[1] + m1[3] * m2[3],
+        m1[4] * m2[0] + m1[5] * m2[2] + m2[4],
+        m1[4] * m2[1] + m1[5] * m2[3] + m2[5],
+    ]
+}
+
+fn parse_pdf_matrix(obj: Option<&PdfObj>) -> [f64; 6] {
+    let Some(arr) = obj.and_then(PdfObj::as_array) else {
+        return IDENTITY_MATRIX;
+    };
+    if arr.len() < 6 {
+        return IDENTITY_MATRIX;
+    }
+    let mut m = IDENTITY_MATRIX;
+    for (i, item) in arr.iter().take(6).enumerate() {
+        let Some(v) = item.as_f64() else {
+            return IDENTITY_MATRIX;
+        };
+        if !v.is_finite() {
+            return IDENTITY_MATRIX;
+        }
+        m[i] = v;
+    }
+    m
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -307,6 +339,7 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
                 &gs_scope,
                 0,
                 None,
+                IDENTITY_MATRIX,
                 &mut active_forms,
             );
             if doc.saw_unsupported_filter || doc.saw_stream_error {
@@ -1155,17 +1188,22 @@ impl<'a> PdfDoc<'a> {
         extgstates: &ScopeMap<'_, PdfObj>,
         form_depth: usize,
         initial_font: Option<Arc<FontInfo>>,
+        initial_ctm: [f64; 6],
         active_forms: &mut Vec<u32>,
     ) -> String {
         let mut out = String::new();
         let mut operands: Vec<PdfObj> = Vec::new();
         let mut current_font: Option<Arc<FontInfo>> = initial_font;
-        let mut font_stack: Vec<Option<Arc<FontInfo>>> = Vec::new();
+        let mut ctm: [f64; 6] = initial_ctm;
+        let mut tm: [f64; 6] = IDENTITY_MATRIX;
+        let mut tlm: [f64; 6] = IDENTITY_MATRIX;
+        let mut gstate_stack: Vec<(Option<Arc<FontInfo>>, [f64; 6])> = Vec::new();
         let mut direct_font_cache: HashMap<(usize, Vec<u8>), Arc<FontInfo>> = HashMap::new();
         let mut mc_actual_stack: Vec<bool> = Vec::new();
         let mut actual_text_depth: usize = 0;
         let mut pending_actual_text: Option<String> = None;
         let mut in_text = false;
+        let mut cur_x: f64 = 0.0;
         let mut cur_y: f64 = 0.0;
         let mut has_explicit_y = false;
         let mut last_emitted_y: Option<f64> = None;
@@ -1197,23 +1235,46 @@ impl<'a> PdfDoc<'a> {
                             break;
                         }
                         b"q" => {
-                            if font_stack.len() >= 128 {
+                            if gstate_stack.len() >= 128 {
                                 self.saw_stream_error = true;
                                 break;
                             }
-                            font_stack.push(current_font.clone());
+                            gstate_stack.push((current_font.clone(), ctm));
                         }
                         b"Q" => {
-                            if let Some(saved) = font_stack.pop() {
-                                current_font = saved;
+                            if let Some((saved_font, saved_ctm)) = gstate_stack.pop() {
+                                current_font = saved_font;
+                                ctm = saved_ctm;
+                            }
+                        }
+                        b"cm" => {
+                            if operands.len() >= 6 {
+                                let m = [
+                                    operands[operands.len() - 6].as_f64().unwrap_or(1.0),
+                                    operands[operands.len() - 5].as_f64().unwrap_or(0.0),
+                                    operands[operands.len() - 4].as_f64().unwrap_or(0.0),
+                                    operands[operands.len() - 3].as_f64().unwrap_or(1.0),
+                                    operands[operands.len() - 2].as_f64().unwrap_or(0.0),
+                                    operands[operands.len() - 1].as_f64().unwrap_or(0.0),
+                                ];
+                                if m.iter().all(|v| v.is_finite()) {
+                                    ctm = mat_mul(m, ctm);
+                                }
                             }
                         }
                         b"BT" => {
                             in_text = true;
-                            cur_y = 0.0;
-                            has_explicit_y = false;
+                            tm = IDENTITY_MATRIX;
+                            tlm = IDENTITY_MATRIX;
+                            let trm = mat_mul(tm, ctm);
+                            let rotated = trm[1].abs() > 1e-3 || trm[2].abs() > 1e-3;
+                            cur_x = trm[4];
+                            cur_y = trm[5];
+                            has_explicit_y = !rotated && ctm != IDENTITY_MATRIX;
                             line_has_text = false;
-                            pending_same_baseline_reposition = false;
+                            pending_same_baseline_reposition = has_explicit_y
+                                && !last_text_ended_ws
+                                && last_emitted_y.is_some_and(|prev_y| (cur_y - prev_y).abs() <= 1.5);
                             if (actual_text_depth == 0 || pending_actual_text.is_some())
                                 && !out.is_empty()
                                 && !out.ends_with(char::is_whitespace)
@@ -1255,46 +1316,74 @@ impl<'a> PdfDoc<'a> {
                             if operands.len() >= 2 {
                                 let tx = operands[operands.len() - 2].as_f64().unwrap_or(0.0);
                                 let ty = operands[operands.len() - 1].as_f64().unwrap_or(0.0);
-                                cur_y += ty;
-                                has_explicit_y = true;
+                                tlm = mat_mul([1.0, 0.0, 0.0, 1.0, tx, ty], tlm);
+                                tm = tlm;
+                                let trm = mat_mul(tm, ctm);
+                                let rotated = trm[1].abs() > 1e-3 || trm[2].abs() > 1e-3;
+                                let page_x = trm[4];
+                                let page_y = trm[5];
+                                let moved_page_x = (page_x - cur_x).abs();
+                                let moved_page_y = (page_y - cur_y).abs();
                                 if actual_text_depth == 0 || pending_actual_text.is_some() {
                                     let same_prev_baseline = last_emitted_y
-                                        .is_some_and(|prev_y| (cur_y - prev_y).abs() <= 1.5);
-                                    if ty.abs() > 0.5 && (!same_prev_baseline || last_text_ended_ws)
+                                        .is_some_and(|prev_y| (page_y - prev_y).abs() <= 1.5);
+                                    if !rotated
+                                        && (moved_page_y > 1.5
+                                            || (ty.abs() > 0.5 && !same_prev_baseline))
+                                        && (!same_prev_baseline || last_text_ended_ws)
                                     {
                                         push_break(&mut out, '\n');
                                         line_has_text = false;
                                         pending_same_baseline_reposition = false;
                                     } else if (line_has_text || same_prev_baseline)
                                         && !last_text_ended_ws
-                                        && (tx.abs() > 0.5 || ty.abs() > 0.5)
+                                        && (moved_page_x > 0.5
+                                            || moved_page_y > 0.5
+                                            || tx.abs() > 0.5
+                                            || ty.abs() > 0.5)
                                     {
                                         pending_same_baseline_reposition = true;
                                     }
                                 }
+                                cur_x = page_x;
+                                cur_y = page_y;
+                                has_explicit_y = !rotated;
                             }
                         }
                         b"Tm" => {
                             if operands.len() >= 6 {
-                                let b = operands[operands.len() - 5].as_f64().unwrap_or(0.0);
-                                let c = operands[operands.len() - 4].as_f64().unwrap_or(0.0);
-                                let y = operands[operands.len() - 1].as_f64().unwrap_or(0.0);
-                                let rotated = b.abs() > 1e-3 || c.abs() > 1e-3;
-                                if actual_text_depth == 0 || pending_actual_text.is_some() {
-                                    if let Some(prev_y) = last_emitted_y {
-                                        if !rotated && (y - prev_y).abs() > 1.5 {
-                                            push_break(&mut out, '\n');
-                                            line_has_text = false;
-                                            pending_same_baseline_reposition = false;
-                                        } else if !last_text_ended_ws {
+                                let m = [
+                                    operands[operands.len() - 6].as_f64().unwrap_or(1.0),
+                                    operands[operands.len() - 5].as_f64().unwrap_or(0.0),
+                                    operands[operands.len() - 4].as_f64().unwrap_or(0.0),
+                                    operands[operands.len() - 3].as_f64().unwrap_or(1.0),
+                                    operands[operands.len() - 2].as_f64().unwrap_or(0.0),
+                                    operands[operands.len() - 1].as_f64().unwrap_or(0.0),
+                                ];
+                                if m.iter().all(|v| v.is_finite()) {
+                                    tm = m;
+                                    tlm = m;
+                                    let trm = mat_mul(tm, ctm);
+                                    let rotated = trm[1].abs() > 1e-3 || trm[2].abs() > 1e-3;
+                                    let page_x = trm[4];
+                                    let page_y = trm[5];
+                                    if actual_text_depth == 0 || pending_actual_text.is_some() {
+                                        if let Some(prev_y) = last_emitted_y {
+                                            if !rotated && (page_y - prev_y).abs() > 1.5 {
+                                                push_break(&mut out, '\n');
+                                                line_has_text = false;
+                                                pending_same_baseline_reposition = false;
+                                            } else if !last_text_ended_ws {
+                                                pending_same_baseline_reposition = true;
+                                            }
+                                        } else if rotated && line_has_text && !last_text_ended_ws {
                                             pending_same_baseline_reposition = true;
                                         }
-                                    } else if rotated && line_has_text && !last_text_ended_ws {
-                                        pending_same_baseline_reposition = true;
                                     }
+                                    cur_x = page_x;
+                                    cur_y = page_y;
+                                    has_explicit_y = !rotated;
                                 }
-                                cur_y = y;
-                                has_explicit_y = !rotated;
                             }
                         }
                         b"T*" => {
@@ -1569,6 +1658,14 @@ impl<'a> PdfDoc<'a> {
                                                     if let Some(num) = form_obj_num {
                                                         active_forms.push(num);
                                                     }
+                                                    let form_matrix = dict
+                                                        .get(b"Matrix".as_slice())
+                                                        .cloned()
+                                                        .and_then(|m| self.resolve(&m, 0));
+                                                    let form_ctm = mat_mul(
+                                                        parse_pdf_matrix(form_matrix.as_ref()),
+                                                        ctm,
+                                                    );
                                                     let sub = self.interpret_content_stream(
                                                         &form_bytes,
                                                         form_fonts_overlay.as_ref().unwrap_or(fonts),
@@ -1577,6 +1674,7 @@ impl<'a> PdfDoc<'a> {
                                                         form_gs_overlay.as_ref().unwrap_or(extgstates),
                                                         form_depth + 1,
                                                         current_font.clone(),
+                                                        form_ctm,
                                                         active_forms,
                                                     );
                                                     if form_obj_num.is_some() {
@@ -3738,6 +3836,7 @@ mod tests {
             &ScopeMap::root(&empty),
             0,
             None,
+            IDENTITY_MATRIX,
             &mut active,
         );
         assert_eq!(out.trim(), "XXX");
@@ -3874,5 +3973,25 @@ mod tests {
         let res_multi = extract_pdf(&tm_multiline, 10);
         assert!(res_multi.supported);
         assert_eq!(res_multi.text, "Hello world Second line");
+
+        // ReportLab-style rows using Tm Y=0 under distinct q/cm/Q page translations must stay supported.
+        let cm_rows = make_courier_pdf(concat!(
+            "q 1 0 0 1 72 735 cm BT /F1 12 Tf 1 0 0 1 0 0 Tm (Header) Tj ET Q\n",
+            "q 1 0 0 1 72 705 cm BT /F1 12 Tf 1 0 0 1 0 0 Tm ",
+            "/Span << /ActualText (Accessible delivery address) >> BDC (Delivery address) Tj EMC ET Q\n",
+            "q 1 0 0 1 72 675 cm BT /F1 12 Tf 1 0 0 1 0 0 Tm (Footer) Tj ET Q"
+        ).as_bytes());
+        let res_cm_rows = extract_pdf(&cm_rows, 10);
+        assert!(res_cm_rows.supported);
+        assert_eq!(res_cm_rows.text, "Header Accessible delivery address Footer");
+
+        let cm_same_baseline = make_courier_pdf(concat!(
+            "q 1 0 0 1 72 735 cm BT /F1 12 Tf 1 0 0 1 0 0 Tm (H) Tj ET Q\n",
+            "q 1 0 0 1 79.2 735 cm BT /F1 12 Tf 1 0 0 1 0 0 Tm (E) Tj ET Q"
+        ).as_bytes());
+        assert!(
+            !extract_pdf(&cm_same_baseline, 10).supported,
+            "same page-Y cm-translated glyphs must still fall back"
+        );
     }
 }
