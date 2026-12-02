@@ -50,17 +50,14 @@ export function updateDeferredActionSignatures(
   actions: ReadonlyMap<string, ActionTool>,
 ): void {
   const existing = registeredActionSignatures.get(name);
-  const next = new Map<string, ActionSignatureEntry>(existing);
-  const hasReal = [...actions.values()].some(def => !isPlaceholderAction(def));
-  if (hasReal) {
-    for (const key of next.keys()) {
-      if (!actions.has(key)) next.delete(key);
-    }
-  }
+  const next = new Map<string, ActionSignatureEntry>();
   for (const [actionName, definition] of actions) {
     const placeholder = isPlaceholderAction(definition);
-    const prev = next.get(actionName);
-    if (placeholder && prev && !prev.placeholder) continue;
+    const prev = existing?.get(actionName);
+    if (placeholder && prev && !prev.placeholder) {
+      next.set(actionName, prev);
+      continue;
+    }
     next.set(actionName, {
       line: formatActionSignature(name, actionName, definition.parameters),
       placeholder,

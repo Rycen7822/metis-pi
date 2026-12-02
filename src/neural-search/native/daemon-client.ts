@@ -83,6 +83,8 @@ interface DaemonProcess {
   shutdownWhenDrained: boolean;
   shuttingDown: boolean;
   exited: boolean;
+  closed: boolean;
+  handshakeTimer?: ReturnType<typeof setTimeout>;
   termTimer?: ReturnType<typeof setTimeout>;
   killTimer?: ReturnType<typeof setTimeout>;
 }
@@ -267,18 +269,13 @@ export class SearchDaemonClient {
     proc.inFlightCreates++;
     proc.shutdownWhenDrained = false;
     this.updateRef(proc);
-    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-    let timedOut = false;
-    let handshakeSignal: AbortSignal | undefined;
-    if (!proc.handshakeSucceeded && this.handshakeTimeoutMs > 0) {
-      const controller = new AbortController();
-      handshakeSignal = controller.signal;
-      timeoutHandle = setTimeout(() => {
-        timedOut = true;
-        controller.abort(new Error("Search daemon create handshake timed out."));
-        this.failProcess(proc, new Error("Search daemon create handshake timed out."));
+    if (!proc.handshakeSucceeded && !proc.handshakeTimer && this.handshakeTimeoutMs > 0) {
+      proc.handshakeTimer = setTimeout(() => {
+        proc.handshakeTimer = undefined;
+        if (proc.handshakeSucceeded || proc.exited) return;
+        this.terminateFailedProcess(proc, new Error("Search daemon create handshake timed out."));
       }, this.handshakeTimeoutMs);
-      timeoutHandle.unref();
+      proc.handshakeTimer.unref();
     }
     try {
       const outcome = await this.send(proc, "create", {
@@ -288,16 +285,16 @@ export class SearchDaemonClient {
         enableFsRootScanning: Boolean(options.enableFsRootScanning),
         enableHomeDirScanning: Boolean(options.enableHomeDirScanning),
         followSymlinks: Boolean(options.followSymlinks),
-      }, handshakeSignal);
+      });
       if (!outcome.ok) {
-        proc.handshakeSucceeded = true;
+        this.markHandshakeReady(proc);
         return { result: err(outcome.error), startupFailed: false };
       }
       const handle = (outcome.data as { handle?: unknown } | undefined)?.handle;
       if (typeof handle !== "number" || !Number.isSafeInteger(handle) || handle <= 0) {
         const reason = "Native index creation returned an invalid handle.";
         const wasReady = proc.handshakeSucceeded;
-        if (!wasReady) this.failProcess(proc, new Error(reason));
+        if (!wasReady) this.terminateFailedProcess(proc, new Error(reason));
         return { result: err(reason), startupFailed: !wasReady };
       }
       if (proc.exited || proc.shuttingDown) {
@@ -306,17 +303,16 @@ export class SearchDaemonClient {
           startupFailed: !proc.handshakeSucceeded,
         };
       }
-      proc.handshakeSucceeded = true;
+      this.markHandshakeReady(proc);
       proc.activeHandles++;
       this.updateRef(proc);
       return { result: { ok: true, value: new DaemonFileFinder(this, proc, handle) }, startupFailed: false };
     } catch (error) {
       return {
         result: err(error instanceof Error ? error.message : String(error)),
-        startupFailed: timedOut || !proc.handshakeSucceeded,
+        startupFailed: !proc.handshakeSucceeded,
       };
     } finally {
-      if (timeoutHandle) clearTimeout(timeoutHandle);
       proc.inFlightCreates = Math.max(0, proc.inFlightCreates - 1);
       this.maybeShutdownIfDrained(proc);
     }
@@ -392,8 +388,8 @@ export class SearchDaemonClient {
     if (this.current) procs.add(this.current);
     if (procs.size === 0) return;
     await Promise.all([...procs].map(async proc => {
-      this.initiateShutdown(proc);
-      if (proc.exited) return;
+      if (!proc.exited && !proc.shuttingDown) this.initiateShutdown(proc);
+      if (proc.closed) return;
       proc.shutdownWaiters++;
       this.updateRef(proc);
       try {
@@ -431,6 +427,7 @@ export class SearchDaemonClient {
       shutdownWhenDrained: false,
       shuttingDown: false,
       exited: false,
+      closed: false,
     };
     this.current = proc;
 
@@ -475,9 +472,18 @@ export class SearchDaemonClient {
     }
   }
 
+  private markHandshakeReady(proc: DaemonProcess): void {
+    proc.handshakeSucceeded = true;
+    if (proc.handshakeTimer) {
+      clearTimeout(proc.handshakeTimer);
+      proc.handshakeTimer = undefined;
+    }
+  }
+
   private updateRef(proc: DaemonProcess): void {
-    const keepAlive = !proc.exited
-      && (proc.shutdownWaiters > 0 || (!proc.shuttingDown && (proc.inFlightCreates > 0 || proc.pending.size > 0)));
+    const keepAlive = !proc.closed
+      && (proc.shutdownWaiters > 0
+        || (!proc.exited && !proc.shuttingDown && (proc.inFlightCreates > 0 || proc.pending.size > 0)));
     setProcessRef(proc.child, keepAlive);
   }
 
@@ -524,8 +530,10 @@ export class SearchDaemonClient {
   private abortOversizedFrame(proc: DaemonProcess): void {
     proc.lineChunks = [];
     proc.lineBytes = 0;
-    this.failProcess(proc, new Error(`Search daemon response exceeded maximum frame size (${this.maxFrameBytes} bytes).`));
-    try { proc.child.kill("SIGKILL"); } catch { /* already exited */ }
+    this.terminateFailedProcess(
+      proc,
+      new Error(`Search daemon response exceeded maximum frame size (${this.maxFrameBytes} bytes).`),
+    );
   }
 
   private handleResponseLine(proc: DaemonProcess, text: string): void {
@@ -533,13 +541,14 @@ export class SearchDaemonClient {
     try {
       parsed = JSON.parse(text) as WireResponse;
     } catch (error) {
-      this.failProcess(proc, new Error(`Search daemon returned malformed JSON: ${error instanceof Error ? error.message : String(error)}`));
-      try { proc.child.kill("SIGKILL"); } catch { /* already exited */ }
+      this.terminateFailedProcess(
+        proc,
+        new Error(`Search daemon returned malformed JSON: ${error instanceof Error ? error.message : String(error)}`),
+      );
       return;
     }
     if (!parsed || typeof parsed !== "object" || typeof parsed.request_id !== "number") {
-      this.failProcess(proc, new Error("Search daemon returned an invalid response envelope."));
-      try { proc.child.kill("SIGKILL"); } catch { /* already exited */ }
+      this.terminateFailedProcess(proc, new Error("Search daemon returned an invalid response envelope."));
       return;
     }
     const pending = proc.pending.get(parsed.request_id);
@@ -554,11 +563,17 @@ export class SearchDaemonClient {
     }
   }
 
+  private terminateFailedProcess(proc: DaemonProcess, reason: Error): void {
+    if (!proc.closed) this.retiring.add(proc);
+    this.failProcess(proc, reason);
+    try { proc.child.kill("SIGKILL"); } catch { /* already exited */ }
+  }
+
   private failProcess(proc: DaemonProcess, reason: Error): void {
     proc.exited = true;
     if (this.current === proc) this.current = null;
     this.clearTimers(proc);
-    setProcessRef(proc.child, false);
+    this.updateRef(proc);
     const calls = [...proc.pending.values()];
     proc.pending.clear();
     for (const call of calls) {
@@ -568,6 +583,7 @@ export class SearchDaemonClient {
   }
 
   private onProcessExit(proc: DaemonProcess, code: number | null, signal: NodeJS.Signals | null): void {
+    proc.closed = true;
     this.retiring.delete(proc);
     const stderr = Buffer.concat(proc.stderrChunks).toString("utf8").trim();
     const detail = signal ? `signal ${signal}` : `code ${code ?? "unknown"}`;
@@ -604,6 +620,7 @@ export class SearchDaemonClient {
   }
 
   private clearTimers(proc: DaemonProcess): void {
+    if (proc.handshakeTimer) { clearTimeout(proc.handshakeTimer); proc.handshakeTimer = undefined; }
     if (proc.termTimer) { clearTimeout(proc.termTimer); proc.termTimer = undefined; }
     if (proc.killTimer) { clearTimeout(proc.killTimer); proc.killTimer = undefined; }
   }

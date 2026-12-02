@@ -1004,6 +1004,7 @@ impl<'a> PdfDoc<'a> {
         let mut out = String::new();
         let mut operands: Vec<PdfObj> = Vec::new();
         let mut current_font: Option<Vec<u8>> = None;
+        let mut font_stack: Vec<Option<Vec<u8>>> = Vec::new();
         let mut in_text = false;
         let mut last_y: Option<f64> = None;
         let mut cur_y: f64 = 0.0;
@@ -1018,6 +1019,23 @@ impl<'a> PdfDoc<'a> {
                 }
                 ContentToken::Op(op) => {
                     match op.as_slice() {
+                        b"BI" => {
+                            // Inline-image binary payloads can contain arbitrary bytes; fall back to unpdf.
+                            self.saw_stream_error = true;
+                            break;
+                        }
+                        b"q" => {
+                            if font_stack.len() >= 128 {
+                                self.saw_stream_error = true;
+                                break;
+                            }
+                            font_stack.push(current_font.clone());
+                        }
+                        b"Q" => {
+                            if let Some(saved) = font_stack.pop() {
+                                current_font = saved;
+                            }
+                        }
                         b"BT" => {
                             in_text = true;
                             cur_y = 0.0;
@@ -2734,5 +2752,44 @@ mod tests {
         );
         let res_sym = extract_pdf(&pdf_sym, 10);
         assert!(!res_sym.supported, "Symbol font without ToUnicode must fall back to unpdf");
+    }
+
+    #[test]
+    fn restores_font_across_graphics_state_and_falls_back_on_inline_images() {
+        let s_qq = b"BT /F1 12 Tf (Office: of\\256ce ) Tj q /F2 12 Tf (Inner: \\256 ) Tj Q (Office: of\\256ce) Tj ET";
+        let mut obj4 = format!("<< /Length {} >>\nstream\n", s_qq.len()).into_bytes();
+        obj4.extend_from_slice(s_qq);
+        obj4.extend_from_slice(b"\nendstream");
+        let pdf_qq = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R /F2 6 0 R >> >> /Contents 4 0 R >>".to_vec(),
+                obj4,
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+            ],
+            None,
+        );
+        let res_qq = extract_pdf(&pdf_qq, 10);
+        assert!(res_qq.supported);
+        assert_eq!(res_qq.text, "Office: of\u{FB01}ce Inner: \u{00AE} Office: of\u{FB01}ce");
+
+        let s_bi = b"BT /F1 12 Tf (Before) Tj ET BI /W 1 /H 1 /CS /G /BPC 8 ID ( EI BT /F1 12 Tf (After) Tj ET";
+        let mut obj4_bi = format!("<< /Length {} >>\nstream\n", s_bi.len()).into_bytes();
+        obj4_bi.extend_from_slice(s_bi);
+        obj4_bi.extend_from_slice(b"\nendstream");
+        let pdf_bi = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+                obj4_bi,
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            ],
+            None,
+        );
+        let res_bi = extract_pdf(&pdf_bi, 10);
+        assert!(!res_bi.supported, "inline-image streams must fall back to unpdf");
     }
 }
