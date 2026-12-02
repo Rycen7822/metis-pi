@@ -244,6 +244,19 @@ impl LocalProcess {
                         break;
                     }
                 }
+                let archive = process.archive.as_ref().and_then(|arch| {
+                    let snap = arch.snapshot();
+                    if process.closed || process.exit_code.is_some() || snap.path.is_some() || snap.error.is_some() {
+                        Some(ArchiveResponse {
+                            path: snap.path,
+                            bytes: snap.bytes,
+                            complete: snap.complete,
+                            error: snap.error,
+                        })
+                    } else {
+                        None
+                    }
+                });
                 (
                     ReadResponse {
                         chunks,
@@ -256,6 +269,7 @@ impl LocalProcess {
                         }),
                         sanitized: process.sanitize_pipe,
                         native_archive: process.archive.is_some(),
+                        archive,
                     },
                     Arc::clone(&process.output_notify),
                 )
@@ -355,6 +369,9 @@ impl LocalProcess {
             ArchiveAction::Preserve => {
                 archive.preserve();
                 archive.close();
+            }
+            ArchiveAction::PreserveOpen => {
+                archive.preserve();
             }
             ArchiveAction::Close => {
                 archive.close();
@@ -503,6 +520,9 @@ async fn maybe_emit_closed(process_id: ProcessId, inner: Arc<Inner>) {
         };
         if process.closed || process.open_streams != 0 || process.exit_code.is_none() {
             return;
+        }
+        if let Some(archive) = process.archive.as_mut() {
+            archive.flush_if_open();
         }
         process.closed = true;
         process.next_seq += 1;
@@ -811,6 +831,105 @@ mod tests {
         assert_eq!(arch.path.as_deref(), Some(archive_path.to_string_lossy().as_ref()));
         assert!(arch.complete);
         assert_eq!(std::fs::read_to_string(&archive_path).unwrap(), "A\r\n\x1b[31mRED\x1b[0m\r\n");
+        backend.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn preserve_open_flushes_below_threshold_and_keeps_appending() {
+        let dir = std::env::temp_dir().join(format!(
+            "exec-bridge-preserve-open-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let archive_path = dir.join("live.log");
+        let backend = LocalProcess::default();
+        let process_id = ProcessId::from("live-preserve");
+        backend
+            .exec(ExecParams {
+                process_id: process_id.clone(),
+                argv: vec![
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "printf 'FIRST_CHUNK\\n'; sleep 0.25; printf 'SECOND_CHUNK\\n'".to_string(),
+                ],
+                cwd: std::env::current_dir().unwrap(),
+                env: HashMap::new(),
+                tty: false,
+                pipe_stdin: false,
+                arg0: None,
+                sanitize_pipe: true,
+                archive_path: Some(archive_path.clone()),
+                archive_threshold_bytes: Some(32_768),
+            })
+            .await
+            .unwrap();
+
+        // Wait until first chunk arrives while process is still running.
+        let mut cursor = 0;
+        let mut saw_first = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !saw_first {
+                let resp = backend
+                    .exec_read(ReadParams {
+                        process_id: process_id.clone(),
+                        after_seq: Some(cursor),
+                        max_bytes: None,
+                        wait_ms: Some(100),
+                    })
+                    .await
+                    .unwrap();
+                for c in resp.chunks {
+                    if String::from_utf8_lossy(&c.chunk.0).contains("FIRST_CHUNK") {
+                        saw_first = true;
+                    }
+                }
+                cursor = resp.next_seq.saturating_sub(1);
+            }
+        })
+        .await
+        .unwrap();
+
+        let live = backend
+            .exec_archive(ArchiveParams {
+                process_id: process_id.clone(),
+                action: ArchiveAction::PreserveOpen,
+                incomplete_reason: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(live.path.as_deref(), Some(archive_path.to_string_lossy().as_ref()));
+
+        // Wait for process exit and verify ReadResponse carries cached archive receipt.
+        let mut exit_archive = None;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let resp = backend
+                    .exec_read(ReadParams {
+                        process_id: process_id.clone(),
+                        after_seq: Some(cursor),
+                        max_bytes: None,
+                        wait_ms: Some(100),
+                    })
+                    .await
+                    .unwrap();
+                cursor = resp.next_seq.saturating_sub(1);
+                if resp.closed {
+                    exit_archive = resp.archive;
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let receipt = exit_archive.expect("closed ReadResponse must carry archive receipt");
+        assert_eq!(receipt.path.as_deref(), Some(archive_path.to_string_lossy().as_ref()));
+        assert!(receipt.complete);
+        assert_eq!(
+            std::fs::read_to_string(&archive_path).unwrap(),
+            "FIRST_CHUNK\nSECOND_CHUNK\n"
+        );
         backend.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

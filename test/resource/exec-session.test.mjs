@@ -605,4 +605,46 @@ createInterface({ input: process.stdin }).on("line", line => {
       for (const id of sessions) assert.equal(manager.hasSession(id), false);
     },
   );
+
+  test(
+    "live write_stdin truncation below launch archive threshold preserves full archive through exit",
+    { timeout: 15_000 },
+    async (t) => {
+      const archiveDir = temporaryDirectory(t);
+      const { manager } = nativeExec(t);
+      const payload = "A".repeat(20_000) + "\n";
+      const script = [
+        "process.stdin.resume();",
+        "process.stdin.on('data', (d) => {",
+        "  const s = d.toString();",
+        "  if (s.includes('go')) process.stdout.write('A'.repeat(20000) + '\\n');",
+        "  if (s.includes('bye')) process.exit(0);",
+        "});",
+      ].join(" ");
+      const started = await manager.exec(
+        command(script, { tty: true, yield_time_ms: 250, max_output_tokens: 10_000, archiveDirectory: archiveDir }),
+        process.cwd(),
+      );
+      assert.equal(typeof started.session_id, "number");
+      const polled = await manager.write({
+        session_id: started.session_id,
+        chars: "go\n",
+        yield_time_ms: 1_000,
+        max_output_tokens: 100,
+      });
+      assert.ok(polled.output.length < payload.length, "live poll must truncate output");
+      assert.ok(polled.fullOutputPath, "live truncated poll must return fullOutputPath");
+      assert.equal(fs.existsSync(polled.fullOutputPath), true);
+      const exited = await manager.write({
+        session_id: started.session_id,
+        chars: "bye\n",
+        yield_time_ms: 2_000,
+        max_output_tokens: 10_000,
+      });
+      assert.equal(exited.exit_code, 0);
+      assert.equal(exited.fullOutputPath, polled.fullOutputPath);
+      const archived = fs.readFileSync(exited.fullOutputPath, "utf8");
+      assert.ok(archived.includes("A".repeat(20_000)), "archive must retain full omitted live output");
+    },
+  );
 });

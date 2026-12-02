@@ -66,12 +66,15 @@ pub struct ReadResponse {
     pub failure: Option<String>,
     pub sanitized: bool,
     pub native_archive: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive: Option<ArchiveResponse>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ArchiveAction {
     Preserve,
+    PreserveOpen,
     Close,
     Status,
 }

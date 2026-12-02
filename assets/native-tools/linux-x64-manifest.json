@@ -3,11 +3,11 @@
   "target": "x86_64-unknown-linux-musl",
   "source": {
     "root": "native/tools",
-    "baseRevision": "d33d95f473a70d3e47c154646c725f523abb746d",
-    "baseRef": "semantic-cpu-linux-x64-20261201.1-13-gd33d95f",
+    "baseRevision": "ffad129078031268b040538f43edcad57b8ffb8d",
+    "baseRef": "semantic-cpu-linux-x64-20261201.1-19-gffad129",
     "modified": true,
     "verification": "Requires a Git checkout containing native/tools; installed packages contain helper bytes only.",
-    "sha256": "307438e7fc08ada43b31cc638016c1fba8c3a3fa8ad1abd1f4b36ae27fef040c",
+    "sha256": "e296430681b26648f6737f6ea0375c3cfc10a573ab947eb7a49cbfb9ac8928be",
     "inputs": [
       {
         "path": "native/tools/Cargo.lock",
@@ -95,7 +95,7 @@
       },
       {
         "path": "native/tools/exec/local_process.rs",
-        "sha256": "65deadab86f8c6414f466c6b6e91a91651bc10623156e32689c4c3ff50d8e520"
+        "sha256": "b388aad41331365d527dfbc25e1103cccd92efb2e32faef797e2bd40b0fe40bc"
       },
       {
         "path": "native/tools/exec/main.rs",
@@ -103,11 +103,11 @@
       },
       {
         "path": "native/tools/exec/output.rs",
-        "sha256": "af484595ae74da4b3bd4372c388dfa65fa8bbfe6cb307e3a91473c3bef7372c4"
+        "sha256": "9187da1aa48c0f20960a370b5673c8f6d20238047b2978bf46fb728caf9f8d12"
       },
       {
         "path": "native/tools/exec/protocol.rs",
-        "sha256": "9431d0828c05288ee64d2ad21c3026188235b6c83872144377eeb003359cbc91"
+        "sha256": "64f21a671fa0381e01d216cd4d5346b02124d82e39e68a3353193faffe22cf1b"
       },
       {
         "path": "scripts/lib/native-assets.mjs",
@@ -143,7 +143,7 @@
   "assets": [
     {
       "path": "assets/native-tools/exec/linux-x64/exec_bridge",
-      "sha256": "635bb1ed008aca9f4e3a7c2b2bfdc9c5cbf853c18656dbf09b8528ff45068f67",
+      "sha256": "aa35d1539846d28d7638f55d35c90b15193252f797a2a27221c149a713a6bc1f",
       "bytes": 1270608,
       "abi": {
         "machine": "x86-64",

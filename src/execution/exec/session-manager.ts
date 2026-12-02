@@ -91,6 +91,7 @@ interface ExecSession {
   updatedAt: number;
   finalized: boolean;
   exposed: boolean;
+  nativeArchivePreserved: boolean;
   readonly exitCode: number | undefined;
   readonly terminating: boolean;
   readonly outputError: string | undefined;
@@ -192,6 +193,18 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     };
   }
 
+  function applyArchiveInfo(
+    target: UnifiedExecResult,
+    archive: ReturnType<ExecOutputArchive["info"]>,
+    outputError: string | undefined,
+  ): void {
+    if (!archive) return;
+    if ("fullOutputPath" in archive && archive.fullOutputPath && archive.fullOutputComplete && !outputError) {
+      delete target.fullOutputError;
+    }
+    Object.assign(target, archive);
+  }
+
   async function finishResult(
     session: ExecSession,
     waitMs: number,
@@ -203,6 +216,16 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
       ? Math.max(maxOutputTokens ?? 0, MAX_COMPLETED_SESSION_OUTPUT_TOKENS)
       : maxOutputTokens);
     if (!completed) {
+      const liveTruncated = result.output.length < originalChars;
+      if (session.process.usesNativeArchive && (liveTruncated || session.nativeArchivePreserved || session.process.cachedArchive?.path)) {
+        if (liveTruncated) {
+          session.nativeArchivePreserved = true;
+          const preserved = await session.process.preserveArchive(session.outputError).catch(() => undefined);
+          applyArchiveInfo(result, archiveInfoFromNative(preserved ?? session.process.cachedArchive), session.outputError);
+        } else {
+          applyArchiveInfo(result, archiveInfoFromNative(session.process.cachedArchive), session.outputError);
+        }
+      }
       exposeSession(session);
       return result;
     }
@@ -221,9 +244,10 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     if (session.emittedOffset === session.buffer.endOffset) {
       let archive: ReturnType<ExecOutputArchive["info"]>;
       if (session.process.usesNativeArchive) {
+        const shouldPreserve = truncated || session.nativeArchivePreserved;
         const nativeArch = await session.process
-          .finalizeArchive(truncated ? "preserve" : "close", session.outputError)
-          .catch(() => undefined);
+          .finalizeArchive(shouldPreserve ? "preserve" : "close", session.outputError)
+          .catch(() => session.process.cachedArchive);
         archive = archiveInfoFromNative(nativeArch);
         deleteSession(session);
       } else {
@@ -232,11 +256,17 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
         deleteSession(session);
         archive = session.buffer.archive?.info();
       }
-      Object.assign(result, archive);
-      Object.assign(replaySnapshot, archive);
+      applyArchiveInfo(result, archive, session.outputError);
+      applyArchiveInfo(replaySnapshot, archive, session.outputError);
       rememberCompletedResult(session.id, replaySnapshot);
-    } else if (truncated && !session.process.usesNativeArchive) {
-      session.buffer.archive?.preserve();
+    } else if (truncated) {
+      if (session.process.usesNativeArchive) {
+        session.nativeArchivePreserved = true;
+        const preserved = await session.process.preserveArchive(session.outputError).catch(() => undefined);
+        applyArchiveInfo(result, archiveInfoFromNative(preserved ?? session.process.cachedArchive), session.outputError);
+      } else {
+        session.buffer.archive?.preserve();
+      }
     }
     return result;
   }
@@ -342,6 +372,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
         updatedAt: startedAt,
         finalized: false,
         exposed: false,
+        nativeArchivePreserved: false,
         get exitCode() { return processHandle.exitCode; },
         get terminating() { return processHandle.terminating; },
         get outputError() { return processHandle.outputError; },

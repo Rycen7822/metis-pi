@@ -374,16 +374,27 @@ impl NativeOutputArchive {
     }
 
     pub fn preserve(&mut self) {
-        if self.closed || self.failed || self.pending.is_empty() {
+        if self.closed || self.failed {
             return;
         }
-        if self.file.is_none() {
-            if let Err(()) = self.open_file() {
-                return;
+        if !self.pending.is_empty() {
+            if self.file.is_none() {
+                if let Err(()) = self.open_file() {
+                    return;
+                }
+            }
+            let pending = std::mem::take(&mut self.pending);
+            self.write_to_file(&pending);
+        }
+        self.flush_if_open();
+    }
+
+    pub fn flush_if_open(&mut self) {
+        if let Some(file) = self.file.as_mut() {
+            if file.flush().is_err() {
+                self.failed = true;
             }
         }
-        let pending = std::mem::take(&mut self.pending);
-        self.write_to_file(&pending);
     }
 
     pub fn mark_incomplete(&mut self, reason: String) {

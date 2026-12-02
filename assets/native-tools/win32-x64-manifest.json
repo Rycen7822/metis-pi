@@ -3,11 +3,11 @@
   "target": "x86_64-pc-windows-msvc",
   "source": {
     "root": "native/tools",
-    "baseRevision": "d33d95f473a70d3e47c154646c725f523abb746d",
-    "baseRef": "semantic-cpu-linux-x64-20261201.1-13-gd33d95f",
+    "baseRevision": "ffad129078031268b040538f43edcad57b8ffb8d",
+    "baseRef": "semantic-cpu-linux-x64-20261201.1-19-gffad129",
     "modified": true,
     "verification": "Requires a Git checkout containing native/tools; installed packages contain helper bytes only.",
-    "sha256": "e9095f786e9e54413722e97811f75aac35f58c56455b3148a19aae188e2cced7",
+    "sha256": "e296430681b26648f6737f6ea0375c3cfc10a573ab947eb7a49cbfb9ac8928be",
     "inputs": [
       {
         "path": "native/tools/Cargo.lock",
@@ -20,10 +20,6 @@
       {
         "path": "native/tools/build-linux-x64.mjs",
         "sha256": "f8a40031d6cf74abeee959690a7967e5c290e54fb085a613ba4f8ca8f7e8895e"
-      },
-      {
-        "path": "native/tools/build-win32-x64.mjs",
-        "sha256": "1e0ba916fa85f192b1875039a2110c56c5b21ffdd846d41f463d6d1948f094b4"
       },
       {
         "path": "native/tools/crates/codex-utils-pty/Cargo.toml",
@@ -99,7 +95,7 @@
       },
       {
         "path": "native/tools/exec/local_process.rs",
-        "sha256": "65deadab86f8c6414f466c6b6e91a91651bc10623156e32689c4c3ff50d8e520"
+        "sha256": "b388aad41331365d527dfbc25e1103cccd92efb2e32faef797e2bd40b0fe40bc"
       },
       {
         "path": "native/tools/exec/main.rs",
@@ -107,11 +103,11 @@
       },
       {
         "path": "native/tools/exec/output.rs",
-        "sha256": "af484595ae74da4b3bd4372c388dfa65fa8bbfe6cb307e3a91473c3bef7372c4"
+        "sha256": "9187da1aa48c0f20960a370b5673c8f6d20238047b2978bf46fb728caf9f8d12"
       },
       {
         "path": "native/tools/exec/protocol.rs",
-        "sha256": "9431d0828c05288ee64d2ad21c3026188235b6c83872144377eeb003359cbc91"
+        "sha256": "64f21a671fa0381e01d216cd4d5346b02124d82e39e68a3353193faffe22cf1b"
       },
       {
         "path": "scripts/lib/native-assets.mjs",
@@ -145,8 +141,8 @@
   "assets": [
     {
       "path": "assets/native-tools/exec/win32-x64/exec_bridge.exe",
-      "sha256": "2b68fda37ee879dec5ef63dfd59c11e84f3a77af4185c9faafaba6cb3b846eaa",
-      "bytes": 1280000,
+      "sha256": "d57325560ee80504442a7cb59e34f49771c2d3df2d7c36172dadc5485daa8254",
+      "bytes": 1280512,
       "abi": {
         "machine": "x86-64",
         "crt": "static",

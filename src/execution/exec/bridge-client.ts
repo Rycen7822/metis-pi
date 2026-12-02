@@ -19,6 +19,7 @@ export interface BridgeReadResponse {
 	failure?: string | null | undefined;
 	sanitized?: boolean | undefined;
 	nativeArchive?: boolean | undefined;
+	archive?: BridgeArchiveResponse | null | undefined;
 }
 
 export interface BridgeArchiveResponse {

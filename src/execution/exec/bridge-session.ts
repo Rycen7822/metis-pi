@@ -31,10 +31,12 @@ export interface BridgeExecProcess {
 	readonly terminating: boolean;
 	readonly outputError: string | undefined;
 	readonly usesNativeArchive: boolean;
+	readonly cachedArchive: BridgeArchiveResponse | undefined;
 	poll(waitMs?: number): Promise<void>;
 	waitForStartup(signal?: AbortSignal): Promise<void>;
 	write(chars: string): Promise<void>;
 	terminate(): Promise<void>;
+	preserveArchive(incompleteReason?: string): Promise<BridgeArchiveResponse | undefined>;
 	finalizeArchive(action: "preserve" | "close", incompleteReason?: string): Promise<BridgeArchiveResponse | undefined>;
 }
 
@@ -74,6 +76,7 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 		let usesNativeArchive = false;
 		let usesNativeUtf8 = false;
 		let archiveFinalized = false;
+		let cachedArchive: BridgeArchiveResponse | undefined;
 		const outputDecoders = {
 			stdout: new StringDecoder("utf8"),
 			stderr: new StringDecoder("utf8"),
@@ -103,6 +106,9 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 			const nativeArchive = response.nativeArchive === true;
 			if (nativeArchive) usesNativeArchive = true;
 			if (sanitized || nativeArchive) usesNativeUtf8 = true;
+			if (response.archive && (response.archive.path || response.archive.error || !cachedArchive?.path)) {
+				cachedArchive = response.archive;
+			}
 			const meta: BridgeOutputMeta = { sanitized, nativeArchive };
 			if (response.failure) {
 				outputFailure ??= response.failure;
@@ -223,6 +229,7 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 					: undefined);
 			},
 			get usesNativeArchive() { return usesNativeArchive; },
+			get cachedArchive() { return cachedArchive; },
 			poll,
 			waitForStartup,
 			write: async (chars) => {
@@ -237,15 +244,40 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 				await startup;
 				if (started && exitCode === undefined) await bridge.request({ op: "terminate", process_id: processId });
 			},
+			preserveArchive: async (incompleteReason) => {
+				if (!usesNativeArchive) return undefined;
+				const resp = await bridge.request<BridgeArchiveResponse>({
+					op: "archive",
+					process_id: processId,
+					action: "preserve_open",
+					...(incompleteReason ? { incomplete_reason: incompleteReason } : {}),
+				});
+				if (resp.path || resp.error) {
+					cachedArchive = resp;
+					return resp;
+				}
+				return cachedArchive ?? resp;
+			},
 			finalizeArchive: async (action, incompleteReason) => {
-				if (!usesNativeArchive || archiveFinalized) return undefined;
+				if (!usesNativeArchive) return undefined;
+				if (archiveFinalized) return cachedArchive;
 				archiveFinalized = true;
-				return bridge.request<BridgeArchiveResponse>({
+				const resp = await bridge.request<BridgeArchiveResponse>({
 					op: "archive",
 					process_id: processId,
 					action,
 					...(incompleteReason ? { incomplete_reason: incompleteReason } : {}),
 				});
+				if (resp.path || resp.error) {
+					cachedArchive = resp;
+					return resp;
+				}
+				if (cachedArchive?.path) {
+					return incompleteReason && !cachedArchive.error
+						? { ...cachedArchive, complete: false, error: incompleteReason }
+						: cachedArchive;
+				}
+				return resp;
 			},
 		};
 	}
