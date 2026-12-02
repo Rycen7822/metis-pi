@@ -1266,32 +1266,30 @@ fn is_boilerplate_element(dom: &Dom, id: usize, selected_root: usize) -> bool {
     }
     // Preserve headers carrying a visible article heading or substantive non-nav prose;
     // nested <nav> chrome inside a kept header is still filtered separately during traversal.
-    if has_visible_heading(dom, id, 0) {
+    if has_visible_heading(dom, id, selected_root, 0) {
         return false;
     }
     let (text_len, link_len) = measure_text_and_links(dom, id, id, false, 0);
     text_len == 0 || (text_len < 300 && (link_len as f64 / text_len as f64) > 0.45)
 }
 
-fn has_visible_heading(dom: &Dom, id: usize, depth: usize) -> bool {
+fn has_visible_heading(dom: &Dom, id: usize, selected_root: usize, depth: usize) -> bool {
     if depth >= MAX_DEPTH || is_explicitly_hidden(dom, id) {
         return false;
     }
     for &child in &dom.nodes[id].children {
-        if is_explicitly_hidden(dom, child) {
+        if is_explicitly_hidden(dom, child) || is_non_header_boilerplate(dom, child, selected_root)
+        {
             continue;
         }
         if let Some(tag) = dom.tag(child) {
-            if matches!(tag, "nav" | "footer" | "aside") {
-                continue;
-            }
             if matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
                 && !collect_visible_text(dom, child).trim().is_empty()
             {
                 return true;
             }
         }
-        if has_visible_heading(dom, child, depth + 1) {
+        if has_visible_heading(dom, child, selected_root, depth + 1) {
             return true;
         }
     }
@@ -2584,6 +2582,7 @@ nested fence
                 "</header>",
                 "<header><h4><a href=\"#sec\">Section Four</a></h4><p>Short deck.</p></header>",
                 "<header><a href=\"/p1\">BannerOne</a> <a href=\"/p2\">BannerTwo</a> <a href=\"/p3\">BannerThree</a></header>",
+                "<header><div role=\"navigation\"><h4>Reference directory</h4></div><a href=\"/r1\">RefLink</a></header>",
                 "<header><h1 hidden>HiddenTitle</h1><a href=\"/h1\">HiddenLinkA</a> <a href=\"/h2\">HiddenLinkB</a></header>",
                 "<p>{}</p>",
                 "</main></body></html>"
@@ -2598,6 +2597,7 @@ nested fence
         assert!(res.content.contains("Short deck."));
         assert!(!res.content.contains("[Home](https://example.com/)"));
         assert!(!res.content.contains("BannerOne"));
+        assert!(!res.content.contains("RefLink"));
         assert!(!res.content.contains("HiddenLinkA"));
     }
 
