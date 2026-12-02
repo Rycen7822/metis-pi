@@ -20,39 +20,62 @@ function pruneTextForSpill(value: string, fullOutputPath: string): string {
   return detachString(value.slice(0, SPILL_BLOCK_PREVIEW_CHARS)) + suffix;
 }
 
-function pruneSpilledBlocks(blocks: ContentBlock[], fullOutputPath: string): ContentBlock[] {
-  return blocks.map((block) => {
+function isTextLikeResourceMime(mime: string): boolean {
+  return !mime.startsWith("image/") && /^text\/|^application\/json$|\+json$|\+xml$/.test(mime);
+}
+
+function resourceExtension(uri: string | undefined, mime: string): string {
+  const fromUri = /\.[A-Za-z0-9]{1,8}$/.exec(uri ?? "")?.[0];
+  if (fromUri) return fromUri;
+  if (mime === "application/json" || mime.endsWith("+json")) return ".json";
+  if (mime.endsWith("+xml") || mime === "text/xml") return ".xml";
+  return ".txt";
+}
+
+async function pruneSpilledBlocks(blocks: ContentBlock[], fullOutputPath: string): Promise<ContentBlock[]> {
+  return Promise.all(blocks.map(async (block) => {
     if (block.type === "text" && block.text.length > MAX_SPILL_BLOCK_CHARS) {
       return { ...block, text: pruneTextForSpill(block.text, fullOutputPath) };
     }
     if (block.type === "resource") {
-      if ("text" in block.resource && block.resource.text.length > MAX_SPILL_BLOCK_CHARS) {
-        return {
-          ...block,
-          resource: { ...block.resource, text: pruneTextForSpill(block.resource.text, fullOutputPath) },
-        };
-      }
       const mime = block.resource.mimeType?.split(";")[0] ?? "";
-      if (
-        "blob" in block.resource &&
-        /^text\/|^application\/json$|\+json$|\+xml$/.test(mime) &&
-        block.resource.blob.length > MAX_SPILL_BLOCK_CHARS
-      ) {
-        // Never write plain-text truncation notices into a Base64 `blob` field;
-        // omit `blob` and expose the decoded preview + archive path in `text`.
-        const { blob, ...rest } = block.resource;
-        const decoded = Buffer.from(blob, "base64").toString("utf8");
-        if (decoded.length > MAX_SPILL_BLOCK_CHARS) {
+      if ("text" in block.resource && block.resource.text.length > MAX_SPILL_BLOCK_CHARS) {
+        try {
+          const resourcePath = await save(block.resource.text, resourceExtension(block.resource.uri, mime));
           return {
             ...block,
-            resource: { ...rest, text: pruneTextForSpill(decoded, fullOutputPath) },
+            resource: { ...block.resource, text: pruneTextForSpill(block.resource.text, resourcePath) },
           };
+        } catch {
+          return block;
+        }
+      }
+      if (
+        "blob" in block.resource &&
+        isTextLikeResourceMime(mime) &&
+        block.resource.blob.length > MAX_SPILL_BLOCK_CHARS
+      ) {
+        // Save the resource's own raw bytes separately before omitting `blob`,
+        // so callers reading the cited path get the standalone resource payload.
+        const { blob, ...rest } = block.resource;
+        const data = Buffer.from(blob, "base64");
+        const decoded = data.toString("utf8");
+        if (decoded.length > MAX_SPILL_BLOCK_CHARS) {
+          try {
+            const resourcePath = await save(data, resourceExtension(block.resource.uri, mime));
+            return {
+              ...block,
+              resource: { ...rest, text: pruneTextForSpill(decoded, resourcePath) },
+            };
+          } catch {
+            return block;
+          }
         }
       }
       return block;
     }
     return block;
-  });
+  }));
 }
 
 export function isUiResource(item: { uri?: string; uriTemplate?: string; mimeType?: string }): boolean {
@@ -73,7 +96,7 @@ export async function convertResult(server: string, tool: string, result: CallTo
       const resource = block.resource,
         data = Buffer.from(resource.blob, "base64"),
         mime = resource.mimeType?.split(";")[0] ?? "";
-      if (/^text\/|^application\/json$|\+json$|\+xml$/.test(mime))
+      if (isTextLikeResourceMime(mime))
         content.push({ type: "text", text: data.toString("utf8") });
       else {
         const extension = /\.[A-Za-z0-9]{1,8}$/.exec(resource.uri)?.[0] ?? ".bin";
@@ -121,7 +144,7 @@ export async function convertResult(server: string, tool: string, result: CallTo
   const structuredPayload = truncated && fullOutputPath
     ? {
         ...raw,
-        content: pruneSpilledBlocks(blocks, fullOutputPath),
+        content: await pruneSpilledBlocks(blocks, fullOutputPath),
         fullOutputPath,
       }
     : { ...raw, content: blocks };

@@ -373,17 +373,30 @@ test("convertResult spills huge text blocks without truncating separate structur
   assert.ok(converted.structuredContent.content[0].text.length < bigNarrative.length);
 });
 
-test("convertResult spills large JSON resource blobs into text preview without corrupting base64 blob", async (t) => {
+test("convertResult spills large JSON resource blobs to standalone files and preserves image/svg+xml blobs", async (t) => {
   const payload = JSON.stringify({ rows: Array.from({ length: 400 }, (_, i) => ({ id: i, text: "x".repeat(64) })) });
   const blob = Buffer.from(payload, "utf8").toString("base64");
+  const svgBlob = Buffer.from(`<svg>${"<rect/>".repeat(700)}</svg>`, "utf8").toString("base64");
   const converted = await convertResult("report", "json_blob", {
-    content: [{ type: "resource", resource: { uri: "report://data.json", mimeType: "application/json", blob } }],
+    content: [
+      { type: "text", text: "Monthly report summary" },
+      { type: "resource", resource: { uri: "report://data.json", mimeType: "application/json", blob } },
+      { type: "resource", resource: { uri: "chart://plot.svg", mimeType: "image/svg+xml", blob: svgBlob } },
+    ],
   });
   const spillPath = converted.details.fullOutputPath;
   assert.ok(spillPath, "expected spill file path for >20 KiB decoded JSON blob");
   t.after(() => rmSync(spillPath, { force: true }));
-  assert.deepEqual(JSON.parse(readFileSync(spillPath, "utf8")), JSON.parse(payload));
-  const resource = converted.structuredContent.content[0].resource;
-  assert.equal("blob" in resource, false, "must not place plain-text truncation placeholder inside base64 blob");
-  assert.match(resource.text, /full output:/);
+
+  const jsonResource = converted.structuredContent.content[1].resource;
+  assert.equal("blob" in jsonResource, false, "must not place plain-text truncation placeholder inside base64 blob");
+  const match = /full output: ([^\]]+)\]/.exec(jsonResource.text);
+  assert.ok(match, "expected standalone resource archive path in resource.text");
+  const resourcePath = match[1];
+  t.after(() => rmSync(resourcePath, { force: true }));
+  assert.notEqual(resourcePath, spillPath, "resource archive path must be standalone, not the combined text spill");
+  assert.deepEqual(JSON.parse(readFileSync(resourcePath, "utf8")), JSON.parse(payload));
+
+  const svgResource = converted.structuredContent.content[2].resource;
+  assert.equal(svgResource.blob, svgBlob, "image/svg+xml blob must remain untouched");
 });
