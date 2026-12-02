@@ -1,6 +1,7 @@
 mod bash_parse;
 mod bpe;
 mod condense_blob;
+mod condense_engine;
 mod git_exec;
 mod ipc;
 mod write_diff;
@@ -16,6 +17,11 @@ use serde_json::{Value, json};
 
 use crate::bash_parse::BashParser;
 use crate::bpe::{BpeService, TokenCompareRequest, TokenCountRequest};
+use crate::condense_engine::{
+    CondenseCloseSessionRequest, CondenseDedupLookupRequest, CondenseEngine,
+    CondensePlanRewriteRequest, CondenseSummaryLookupRequest, CondenseSyncJsonlRequest,
+    plan_rewrite,
+};
 use crate::git_exec::{ActiveChildren, GitExecRequest, run_git_exec};
 
 const MAX_CONCURRENT_GIT_JOBS: usize = 16;
@@ -102,6 +108,7 @@ impl JobLimiter {
 pub struct HelperRuntime {
     pub bpe: Mutex<BpeService>,
     pub bash_parser: Mutex<Option<BashParser>>,
+    pub condense: Mutex<CondenseEngine>,
     pub active_children: Arc<ActiveChildren>,
     pub git_limiter: Arc<JobLimiter>,
 }
@@ -111,6 +118,7 @@ impl HelperRuntime {
         Self {
             bpe: Mutex::new(BpeService::new()),
             bash_parser: Mutex::new(None),
+            condense: Mutex::new(CondenseEngine::new()),
             active_children: Arc::new(ActiveChildren::default()),
             git_limiter: Arc::new(JobLimiter::new(MAX_CONCURRENT_GIT_JOBS)),
         }
@@ -305,6 +313,76 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
                     let resp = RpcResponse::ok(req_id, serde_json::to_value(result).unwrap_or(Value::Null));
                     let _ = write_response(&writer_clone, &resp);
                 });
+            }
+            "condense_sync_jsonl" => {
+                let resp = match serde_json::from_value::<CondenseSyncJsonlRequest>(req.payload) {
+                    Ok(params) => {
+                        let mut eng = runtime.condense.lock().unwrap_or_else(|e| e.into_inner());
+                        match eng.sync_jsonl(params) {
+                            Ok(result) => RpcResponse::ok(req.id, serde_json::to_value(result)?),
+                            Err(err) => RpcResponse::err(req.id, err.to_string()),
+                        }
+                    }
+                    Err(err) => RpcResponse::err(req.id, format!("invalid condense_sync_jsonl params: {err}")),
+                };
+                if !write_response(&writer, &resp) {
+                    break;
+                }
+            }
+            "condense_summary_lookup" => {
+                let resp = match serde_json::from_value::<CondenseSummaryLookupRequest>(req.payload) {
+                    Ok(params) => {
+                        let eng = runtime.condense.lock().unwrap_or_else(|e| e.into_inner());
+                        match eng.summary_lookup(params) {
+                            Ok(result) => RpcResponse::ok(req.id, result),
+                            Err(err) => RpcResponse::err(req.id, err.to_string()),
+                        }
+                    }
+                    Err(err) => RpcResponse::err(req.id, format!("invalid condense_summary_lookup params: {err}")),
+                };
+                if !write_response(&writer, &resp) {
+                    break;
+                }
+            }
+            "condense_dedup_lookup" => {
+                let resp = match serde_json::from_value::<CondenseDedupLookupRequest>(req.payload) {
+                    Ok(params) => {
+                        let eng = runtime.condense.lock().unwrap_or_else(|e| e.into_inner());
+                        let matches = eng.dedup_lookup(params);
+                        RpcResponse::ok(req.id, serde_json::to_value(matches)?)
+                    }
+                    Err(err) => RpcResponse::err(req.id, format!("invalid condense_dedup_lookup params: {err}")),
+                };
+                if !write_response(&writer, &resp) {
+                    break;
+                }
+            }
+            "condense_plan_rewrite" => {
+                let resp = match serde_json::from_value::<CondensePlanRewriteRequest>(req.payload) {
+                    Ok(params) => {
+                        let mut bpe = runtime.bpe.lock().unwrap_or_else(|e| e.into_inner());
+                        match plan_rewrite(&mut bpe, params) {
+                            Ok(result) => RpcResponse::ok(req.id, serde_json::to_value(result)?),
+                            Err(err) => RpcResponse::err(req.id, err.to_string()),
+                        }
+                    }
+                    Err(err) => RpcResponse::err(req.id, format!("invalid condense_plan_rewrite params: {err}")),
+                };
+                if !write_response(&writer, &resp) {
+                    break;
+                }
+            }
+            "condense_close_session" => {
+                let resp = match serde_json::from_value::<CondenseCloseSessionRequest>(req.payload) {
+                    Ok(params) => {
+                        let mut eng = runtime.condense.lock().unwrap_or_else(|e| e.into_inner());
+                        RpcResponse::ok(req.id, json!({ "closed": eng.close_session(params) }))
+                    }
+                    Err(err) => RpcResponse::err(req.id, format!("invalid condense_close_session params: {err}")),
+                };
+                if !write_response(&writer, &resp) {
+                    break;
+                }
             }
             other => {
                 let resp = if let Some(res) = write_diff::dispatch_op(other, req.payload.clone()) {
