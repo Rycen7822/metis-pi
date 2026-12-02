@@ -124,6 +124,7 @@ struct PdfDoc<'a> {
     trailer: BTreeMap<Vec<u8>, PdfObj>,
     objstm_cache: HashMap<u32, HashMap<u32, PdfObj>>,
     font_cache: HashMap<u32, FontInfo>,
+    tounicode_cache: HashMap<u32, ToUnicodeCMap>,
     total_decompressed: usize,
     form_invocations: usize,
     content_ops: usize,
@@ -145,6 +146,7 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
         trailer: BTreeMap::new(),
         objstm_cache: HashMap::new(),
         font_cache: HashMap::new(),
+        tounicode_cache: HashMap::new(),
         total_decompressed: 0,
         form_invocations: 0,
         content_ops: 0,
@@ -961,14 +963,24 @@ impl<'a> PdfDoc<'a> {
 
         // 1. ToUnicode CMap
         if let Some(tu_ref) = fdict.get(b"ToUnicode".as_slice()).cloned() {
-            if let Some(PdfObj::Stream {
+            let cached = match &tu_ref {
+                PdfObj::Ref(num, _) => self.tounicode_cache.get(num).cloned(),
+                _ => None,
+            };
+            if let Some(cmap) = cached {
+                info.to_unicode = Some(cmap);
+            } else if let Some(PdfObj::Stream {
                 dict,
                 data_start,
                 data_end,
             }) = self.resolve(&tu_ref, 0)
             {
                 if let Some(cmap_bytes) = self.decode_stream_bytes(&dict, data_start, data_end) {
-                    info.to_unicode = Some(parse_tounicode_cmap(&cmap_bytes));
+                    let cmap = parse_tounicode_cmap(&cmap_bytes);
+                    if let PdfObj::Ref(num, _) = tu_ref {
+                        self.tounicode_cache.insert(num, cmap.clone());
+                    }
+                    info.to_unicode = Some(cmap);
                 } else {
                     self.saw_stream_error = true;
                 }
@@ -1053,6 +1065,7 @@ impl<'a> PdfDoc<'a> {
         let mut operands: Vec<PdfObj> = Vec::new();
         let mut current_font: Option<FontInfo> = initial_font;
         let mut font_stack: Vec<Option<FontInfo>> = Vec::new();
+        let mut direct_font_cache: HashMap<(usize, Vec<u8>), FontInfo> = HashMap::new();
         let mut mc_actual_stack: Vec<bool> = Vec::new();
         let mut actual_text_depth: usize = 0;
         let mut pending_actual_text: Option<String> = None;
@@ -1114,10 +1127,22 @@ impl<'a> PdfDoc<'a> {
                         b"Tf" => {
                             if operands.len() >= 2 {
                                 if let Some(fname) = operands[operands.len() - 2].as_name() {
-                                    current_font = fonts
-                                        .get(fname)
-                                        .cloned()
-                                        .and_then(|fref| self.resolve_font_ref(&fref));
+                                    current_font =
+                                        fonts.get_with_scope_id(fname).and_then(|(scope_id, fref)| {
+                                            if matches!(fref, PdfObj::Ref(_, _)) {
+                                                let cloned = fref.clone();
+                                                self.resolve_font_ref(&cloned)
+                                            } else {
+                                                let key = (scope_id, fname.to_vec());
+                                                if let Some(cached) = direct_font_cache.get(&key) {
+                                                    return Some(cached.clone());
+                                                }
+                                                let cloned = fref.clone();
+                                                let parsed = self.resolve_font_ref(&cloned)?;
+                                                direct_font_cache.insert(key, parsed.clone());
+                                                Some(parsed)
+                                            }
+                                        });
                                 }
                             }
                         }
@@ -1497,10 +1522,14 @@ impl<'a, V> ScopeMap<'a, V> {
     }
 
     fn get(&self, key: &[u8]) -> Option<&'a V> {
+        self.get_with_scope_id(key).map(|(_, val)| val)
+    }
+
+    fn get_with_scope_id(&self, key: &[u8]) -> Option<(usize, &'a V)> {
         let mut cur = Some(self);
         while let Some(scope) = cur {
             if let Some(val) = scope.local.get(key) {
-                return Some(val);
+                return Some((scope.local as *const HashMap<Vec<u8>, V> as usize, val));
             }
             cur = scope.parent;
         }
@@ -3451,6 +3480,72 @@ mod tests {
         let res_unused_gs = extract_pdf(&pdf_unused_gs, 10);
         assert!(res_unused_gs.supported);
         assert_eq!(res_unused_gs.text, "Accessible label");
+
+        // Direct font dict with indirect compressed ToUnicode stream selected 3x must inflate CMap only once.
+        let cmap = concat!(
+            "1 begincodespacerange\n<00> <FF>\nendcodespacerange\n",
+            "1 beginbfchar\n<01> <0058>\nendbfchar\n"
+        );
+        let cmap_z = zlib_compress(cmap.as_bytes());
+        let mut cmap_obj = format!(
+            "<< /Filter /FlateDecode /Length {} >>\nstream\n",
+            cmap_z.len()
+        )
+        .into_bytes();
+        cmap_obj.extend_from_slice(&cmap_z);
+        cmap_obj.extend_from_slice(b"\nendstream");
+        let pdf_direct_font = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                concat!(
+                    "<< /Type /Page /Parent 2 0 R /Resources << /Font << ",
+                    "/F1 << /Type /Font /Subtype /Type1 /BaseFont /Custom /ToUnicode 5 0 R >> ",
+                    ">> >> /Contents 4 0 R >>"
+                )
+                .as_bytes()
+                .to_vec(),
+                stream_obj(b"BT /F1 12 Tf <01> Tj /F1 12 Tf <01> Tj /F1 12 Tf <01> Tj ET"),
+                cmap_obj,
+            ],
+            None,
+        );
+        let mut doc = PdfDoc {
+            data: &pdf_direct_font,
+            base_offset: 0,
+            xref: HashMap::new(),
+            trailer: BTreeMap::new(),
+            objstm_cache: HashMap::new(),
+            font_cache: HashMap::new(),
+            tounicode_cache: HashMap::new(),
+            total_decompressed: 0,
+            form_invocations: 0,
+            content_ops: 0,
+            saw_actual_text_replacement: false,
+            saw_unsupported_filter: false,
+            saw_stream_error: false,
+        };
+        doc.load_xref_and_trailer();
+        let page_obj = doc.resolve(&PdfObj::Ref(3, 0), 0).unwrap();
+        let page_dict = page_obj.as_dict().cloned().unwrap();
+        let res = page_dict.get(b"Resources".as_slice()).cloned().and_then(|r| doc.resolve(&r, 0));
+        let fonts = doc.load_resource_subdict(res.as_ref(), b"Font", false);
+        let empty = HashMap::new();
+        let bytes = doc.collect_content_streams(page_dict.get(b"Contents".as_slice()).unwrap());
+        let mut active = Vec::new();
+        let out = doc.interpret_content_stream(
+            &bytes,
+            &ScopeMap::root(&fonts),
+            &ScopeMap::root(&empty),
+            &ScopeMap::root(&empty),
+            &ScopeMap::root(&empty),
+            0,
+            None,
+            &mut active,
+        );
+        assert_eq!(out.trim(), "XXX");
+        assert_eq!(doc.tounicode_cache.len(), 1);
+        assert_eq!(doc.total_decompressed, cmap.len());
 
         // Deeply nested page-tree branch reaching MAX_RECURSION must trigger fallback instead of dropping pages.
         let mut deep_objs = vec![

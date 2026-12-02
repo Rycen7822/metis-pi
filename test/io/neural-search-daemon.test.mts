@@ -41,10 +41,38 @@ function locateDaemonBinary(): { path: string | null; explicit: boolean } {
   return { path: null, explicit: false };
 }
 
+interface OrderedCleanup {
+  readonly beforeRm: Array<() => Promise<void> | void>;
+  readonly dirs: string[];
+}
+
+const testCleanups = new WeakMap<test.TestContext, OrderedCleanup>();
+
+function getOrderedCleanup(t: test.TestContext): OrderedCleanup {
+  let entry = testCleanups.get(t);
+  if (!entry) {
+    entry = { beforeRm: [], dirs: [] };
+    testCleanups.set(t, entry);
+    t.after(async () => {
+      for (const fn of entry!.beforeRm) {
+        try { await fn(); } catch { /* best-effort teardown */ }
+      }
+      for (const dir of entry!.dirs) {
+        fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      }
+    });
+  }
+  return entry;
+}
+
 function createTempDir(t: test.TestContext, prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
+  getOrderedCleanup(t).dirs.push(dir);
   return dir;
+}
+
+function beforeTempDirCleanup(t: test.TestContext, fn: () => Promise<void> | void): void {
+  getOrderedCleanup(t).beforeRm.push(fn);
 }
 
 function createFixtureRepo(t: test.TestContext): string {
@@ -233,7 +261,7 @@ test(
   });
   assert.equal(created.ok, true, created.ok ? undefined : created.error);
   const finder = created.value;
-  t.after(async () => {
+  beforeTempDirCleanup(t, async () => {
     if (!finder.isDestroyed) finder.destroy();
     await getSharedDaemonClient(daemonBin!).shutdown();
   });
@@ -354,12 +382,12 @@ test("metis_search_daemon keeps Node event loop non-blocking during concurrent s
   }
 
   const client = new SearchDaemonClient(daemonBin!, { idleTimeoutMs: 10_000 });
-  t.after(async () => { await client.shutdown(); });
+  beforeTempDirCleanup(t, async () => { await client.shutdown(); });
 
   const created = await client.create({ basePath: repo });
   assert.equal(created.ok, true);
   const finder = created.value;
-  t.after(() => { if (!finder.isDestroyed) finder.destroy(); });
+  beforeTempDirCleanup(t, () => { if (!finder.isDestroyed) finder.destroy(); });
 
   const waited = await finder.waitForScan(10_000);
   assert.deepEqual(waited, { ok: true, value: true });
@@ -404,7 +432,7 @@ test("SearchDaemonClient shares one daemon, recovers from crash, and shuts down 
   fs.writeFileSync(path.join(repoB, "only_b.txt"), "TOKEN_ONLY_IN_B\n");
 
   const client = new SearchDaemonClient(daemonBin!, { idleTimeoutMs: 10_000 });
-  t.after(async () => { await client.shutdown(); });
+  beforeTempDirCleanup(t, async () => { await client.shutdown(); });
 
   // Lazy spawn: no daemon process before first create.
   assert.equal(client.activeProcessPid(), null);
@@ -508,11 +536,11 @@ test("daemon client rejects >16 MiB requests locally and falls back to FFI on st
 
   if (daemonBin) {
     const client = new SearchDaemonClient(daemonBin, { idleTimeoutMs: 5_000 });
-    t.after(async () => { await client.shutdown(); });
+    beforeTempDirCleanup(t, async () => { await client.shutdown(); });
     const created = await client.create({ basePath: dir });
     assert.equal(created.ok, true);
     if (created.ok) {
-      t.after(() => created.value.destroy());
+      beforeTempDirCleanup(t, () => created.value.destroy());
       const oversized = "a".repeat(MAX_REQUEST_FRAME_BYTES + 1024);
       const res = await created.value.fileSearch(oversized);
       assert.equal(res.ok, false);
@@ -581,7 +609,7 @@ rl.on("line", line => {
     handshakeTimeoutMs: 80,
     cleanupTimeoutMs: 120,
   });
-  t.after(async () => { await client.shutdown(); });
+  beforeTempDirCleanup(t, async () => { await client.shutdown(); });
 
   const healthy = await client.create({ basePath: `${dir}/ok` });
   assert.equal(healthy.ok, true);
