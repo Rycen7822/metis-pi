@@ -3,9 +3,12 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 export const METIS_EVENTS = {
   embeddedTranscript: "metis-pi:embedded-transcript",
   executionStatus: "metis:execution-status",
+  subagentsStatus: "metis:subagents-status",
   goalSnapshot: "metis:goal-snapshot",
   goalOpen: "metis:goal-open",
+  goalJudgeOpen: "metis:goal-judge-open",
   goalProject: "metis:goal-project",
+  compactionToolRetention: "metis:compaction-tool-retention",
   occStatus: "metis:occ-status",
   occFinished: "metis:occ-finished",
   checkpointRequestCancelled: "metis:checkpoint-request-cancelled",
@@ -22,9 +25,16 @@ export const METIS_STATUS_IDS = { goal: "goal", condense: "context-prune" } as c
 
 // Queries are synchronous: listeners fill response fields on the original object
 // before emit returns. Inputs are readonly; response fields remain mutable.
-export interface ExecutionStatusRequest { busy: boolean }
+export interface ExecutionSessionInfo { readonly id: number; readonly command: string; readonly startedAt: number }
+export interface ExecutionStatusRequest { busy: boolean; sessions?: ExecutionSessionInfo[] }
+export interface SubagentsStatusRequest { activeCount: number; activeIds: string[] }
 export interface GoalSnapshotRequest { snapshot: unknown }
+export interface GoalJudgeOpenRequest { readonly turnId?: string }
 export interface GoalProjectRequest { messages: unknown[] }
+export interface CompactionToolRetentionRequest {
+  readonly sessionId: string | undefined;
+  readonly keepTools?: readonly string[];
+}
 export interface OccStatusRequest { deferGoal: boolean; running?: boolean }
 export interface OccFinished { readonly cancelled: boolean }
 export interface BeforeRemoteCompactRequest {
@@ -75,13 +85,26 @@ const record = (value: unknown): value is Record<string, unknown> =>
 const optionalBoolean = (value: unknown): boolean => value === undefined || typeof value === "boolean";
 
 export function isExecutionStatusRequest(value: unknown): value is ExecutionStatusRequest {
-  return record(value) && typeof value["busy"] === "boolean";
+  return record(value) && typeof value["busy"] === "boolean"
+    && (value["sessions"] === undefined || Array.isArray(value["sessions"]));
+}
+export function isSubagentsStatusRequest(value: unknown): value is SubagentsStatusRequest {
+  return record(value) && typeof value["activeCount"] === "number" && Number.isFinite(value["activeCount"])
+    && Array.isArray(value["activeIds"]);
 }
 export function isGoalSnapshotRequest(value: unknown): value is GoalSnapshotRequest {
   return record(value) && Object.hasOwn(value, "snapshot");
 }
+export function isGoalJudgeOpenRequest(value: unknown): value is GoalJudgeOpenRequest {
+  return record(value) && (value["turnId"] === undefined || typeof value["turnId"] === "string");
+}
 export function isGoalProjectRequest(value: unknown): value is GoalProjectRequest {
   return record(value) && Array.isArray(value["messages"]);
+}
+export function isCompactionToolRetentionRequest(value: unknown): value is CompactionToolRetentionRequest {
+  return record(value) && (value["sessionId"] === undefined || typeof value["sessionId"] === "string")
+    && (value["keepTools"] === undefined
+      || (Array.isArray(value["keepTools"]) && value["keepTools"].every(item => typeof item === "string")));
 }
 export function isOccStatusRequest(value: unknown): value is OccStatusRequest {
   return record(value) && typeof value["deferGoal"] === "boolean" && optionalBoolean(value["running"]);

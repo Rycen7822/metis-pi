@@ -1,13 +1,22 @@
 interface Handoff {
   summary: string;
   keyFiles: string[];
+  keepTools?: string[];
+}
+
+export interface DecodedHandoff extends Handoff {
+  keepTools: string[];
 }
 
 const keyFilesTag = "metis-key-files";
 const openKeyFiles = `<${keyFilesTag}>`;
 const closeKeyFiles = `</${keyFilesTag}>`;
+const keepToolsTag = "metis-keep-tools";
+const openKeepTools = `<${keepToolsTag}>`;
+const closeKeepTools = `</${keepToolsTag}>`;
 const keyFilesHeading = "\n\n## Key files\n";
 const maxKeyFiles = 15;
+const maxKeepTools = 5;
 const maxAppendixBytes = 512;
 
 const sections = [
@@ -24,6 +33,8 @@ export const handoffPrompt = [
   ...sections.map(([title, guidance]) => `## ${title}\n${guidance}`),
   `Optionally end with ${openKeyFiles} on a new line, a JSON array of up to ${maxKeyFiles} paths present in the source, `
     + `then ${closeKeyFiles}. Rank by usefulness for the next step. Do not include explanations in the array.`,
+  `Optionally also end with ${openKeepTools} on a new line, a JSON array of up to ${maxKeepTools} deferred tool names `
+    + `needed next, then ${closeKeepTools}.`,
 ].join("\n\n");
 
 export function boundedKeyFiles(paths: readonly string[], budget = maxAppendixBytes): string[] {
@@ -63,10 +74,45 @@ function parseKeyFiles(raw: string, source: string, outputTokens: number): strin
   return boundedKeyFiles(candidates, Math.min(maxAppendixBytes, Math.floor(outputTokens / 2)));
 }
 
-export function decodeHandoff(text: string, source: string, outputTokens: number): Handoff {
+function parseKeepTools(raw: string): string[] {
+  if (Buffer.byteLength(raw) > 4 * 1024) return [];
+  let names: unknown;
+  try { names = JSON.parse(raw); } catch { return []; }
+  if (!Array.isArray(names) || !names.every(name => typeof name === "string")) return [];
+  const result: string[] = [];
+  for (const name of names) {
+    if (!/^[A-Za-z0-9_.:-]{1,100}$/.test(name) || result.includes(name)) continue;
+    result.push(name);
+    if (result.length === maxKeepTools) break;
+  }
+  return result;
+}
+
+function stripTrailingTag(text: string, open: string, close: string): { rest: string; raw?: string } {
   const trimmed = text.trimEnd();
-  const marker = trimmed.lastIndexOf("\n" + openKeyFiles);
-  const summary = (marker < 0 ? trimmed : trimmed.slice(0, marker)).trim();
+  if (!trimmed.endsWith(close)) return { rest: trimmed };
+  const marker = trimmed.lastIndexOf("\n" + open);
+  if (marker < 0) return { rest: trimmed };
+  const raw = trimmed.slice(marker + 1 + open.length, -close.length).trim();
+  return { rest: trimmed.slice(0, marker).trimEnd(), raw };
+}
+
+export function decodeHandoff(text: string, source: string, outputTokens: number): DecodedHandoff {
+  let body = text.trimEnd();
+  let keyFilesRaw: string | undefined;
+  let keepToolsRaw: string | undefined;
+  for (let pass = 0; pass < 2; pass++) {
+    if (keepToolsRaw === undefined) {
+      const stripped = stripTrailingTag(body, openKeepTools, closeKeepTools);
+      if (stripped.raw !== undefined) { keepToolsRaw = stripped.raw; body = stripped.rest; continue; }
+    }
+    if (keyFilesRaw === undefined) {
+      const stripped = stripTrailingTag(body, openKeyFiles, closeKeyFiles);
+      if (stripped.raw !== undefined) { keyFilesRaw = stripped.raw; body = stripped.rest; continue; }
+    }
+    break;
+  }
+  const summary = body.trim();
   if (!summary) throw new Error("Metis compaction returned no handoff");
   if (Buffer.byteLength(summary) > outputTokens * 4) throw new Error("Metis compaction returned an oversized handoff");
 
@@ -75,9 +121,11 @@ export function decodeHandoff(text: string, source: string, outputTokens: number
     || sections.some(([title], i) => fields[2 * i]?.trimEnd() !== title || !fields[2 * i + 1]?.trim())) {
     throw new Error("Metis compaction returned an incomplete handoff structure");
   }
-  if (marker < 0 || !trimmed.endsWith(closeKeyFiles)) return { summary, keyFiles: [] };
-  const raw = trimmed.slice(marker + 1 + openKeyFiles.length, -closeKeyFiles.length).trim();
-  return { summary, keyFiles: parseKeyFiles(raw, source, outputTokens) };
+  return {
+    summary,
+    keyFiles: keyFilesRaw !== undefined ? parseKeyFiles(keyFilesRaw, source, outputTokens) : [],
+    keepTools: keepToolsRaw !== undefined ? parseKeepTools(keepToolsRaw) : [],
+  };
 }
 
 export function fitHandoff<T extends Handoff>(output: T, fits: (text: string) => boolean): T {

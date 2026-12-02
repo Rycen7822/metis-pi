@@ -9,15 +9,16 @@ import { subagentAttentionRenderer, subagentToolRenderers } from "../src/subagen
 import { SubagentSession } from "../src/subagents/host/session.ts";
 import { OWNED_TOOL_SEARCH_ENTRY } from "../src/extension-paths.ts";
 import { commandChoices } from "../src/command-completions.ts";
+import { METIS_EVENTS, isSubagentsStatusRequest } from "../src/collaboration.ts";
 
 const namespace = {
   name: "subagents",
   description: "Create, observe, message, answer and interrupt persistent Pi subagents in this parent session.",
 };
-const searchGuidance = "Use tool_search with namespace=subagents to list candidates, or action=describe and name=subagents_<operation> " +
-  "to read its parameters and activate it. In codemode use tools.tool_search with the same arguments. ";
-const lookupGuidance = "In codemode discover with describeNamespace('subagents') and describeTool(name), " +
-  "then call tools.subagents_<operation>(args). ";
+const searchGuidance = "If a subagents_<operation> tool is already active, call it directly (or tools.subagents_<operation>(args) in codemode) " +
+  "without repeating tool_search. Only use tool_search with namespace=subagents or action=describe for inactive tools. ";
+const lookupGuidance = "In codemode, if a subagents_<operation> tool is already active, call tools.subagents_<operation>(args) directly; " +
+  "otherwise discover it once with describeNamespace('subagents') or describeTool(name). ";
 const guidance = "Use the subagent-delegation skill before spawning or assigning work. " +
   "Check result.isError and preserve IDs, request_id, errors, questions and not_consumed inputs in output. " +
   "Partial script success is not rolled back; do not blindly rerun mutations.";
@@ -38,6 +39,12 @@ export default function subagents(pi: ExtensionAPI) {
     pi.on("session_start", (_event, ctx) => { ctx.ui.notify(`Metis subagents unavailable: ${String(error)}`, "warning"); }); return;
   }
   let owner: SubagentSession | undefined, blocked = false;
+  const offStatus = pi.events?.on(METIS_EVENTS.subagentsStatus, request => {
+    if (!isSubagentsStatusRequest(request) || !owner || blocked) return;
+    const summary = owner.activeSummary();
+    request.activeCount += summary.count;
+    request.activeIds.push(...summary.ids);
+  });
   // Appearance preferences are re-read per use, never cached at session start:
   // the next widget render or viewer open sees a mid-session config edit. An
   // absent or unreadable file still degrades to defaults inside loadConfig.
@@ -116,6 +123,7 @@ export default function subagents(pi: ExtensionAPI) {
     }
   });
   pi.on("session_shutdown", async () => {
+    offStatus?.();
     await owner?.close();
     owner = undefined;
   });

@@ -106,23 +106,82 @@ async function authoredUserInput(request: Awaited<ReturnType<typeof resolveReque
   return body.input.filter((item: unknown) => record(item).role === "user");
 }
 
-// OMP/Codex retain the newest real user messages alongside the encrypted item.
-// Keep a chronological suffix within the same 64k estimated-token budget.
-function retainedUsers(input: Item[]): Item[] {
-  const contextual = ["<environment_context>", "<user_instructions>", "<additional_context>", "<skills", "<token_budget>", "<model_switch>"];
-  const result: Item[] = []; let tokens = 0;
-  for (let i = input.length - 1; i >= 0; i--) {
-    const item = input[i];
-    if (item.role !== "user" || item.type && item.type !== "message") continue;
+// Aligned with Codex event_mapping.rs + contextual_user_message.rs.
+const CONTEXTUAL_PREFIXES = [
+  "<environment_context>",
+  "<user_instructions>",
+  "<additional_context>",
+  "<external_",
+  "<skill>",
+  "<skills",
+  "<permissions instructions>",
+  "approved command prefix saved:",
+  "<model_switch>",
+  "<managed_developer_instructions>",
+  "<persistent_mode>",
+  "<apps_instructions>",
+  "<catalog_apps_instructions>",
+  "<collaboration_mode>",
+  "<multi_agent_role>",
+  "<multi_agent_mode>",
+  "<environments_instructions>",
+  "<git_attribution>",
+  "<plugins_instructions>",
+  "<realtime_conversation>",
+  "<skills_instructions>",
+  "<tools>",
+  "<personality_spec>",
+  "<token_budget>",
+  "<context_window>",
+  "<context_window_guidance>",
+  "<rollout_budget>",
+  "<user_shell_command>",
+  "<turn_aborted>",
+  "<subagent_notification>",
+  "<agent_message_board_notification>",
+  "<codex_internal_context",
+  "<goal_context>",
+  "<recommended_plugins>",
+  "<hook_prompt",
+  "# agents.md instructions",
+  "warning: the maximum number of unified exec processes you can keep open is",
+  "warning: apply_patch was requested via ",
+  "warning: your account was flagged for potentially high-risk cyber activity",
+];
+
+function isContextualUserText(text: string): boolean {
+  const lower = text.trimStart().toLowerCase();
+  return CONTEXTUAL_PREFIXES.some(prefix => lower.startsWith(prefix));
+}
+
+interface TaggedRetainedItem {
+  readonly item: Item;
+  readonly pending: boolean;
+}
+
+// Codex retains the newest real user messages within a 64k estimated-token budget
+// and inserts the compaction summary before any unsampled pending input.
+function buildRetainedHistory(entries: readonly TaggedRetainedItem[], compactionItem: Item): Item[] {
+  const kept: TaggedRetainedItem[] = [];
+  let tokens = 0;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i]!;
+    const { item } = entry;
+    if (item.role !== "user" || (item.type && item.type !== "message")) continue;
     const parts = typeof item.content === "string" ? [{ type: "input_text", text: item.content }] : item.content;
     if (!Array.isArray(parts)) continue;
-    const text = parts.filter(p => p.type === "input_text").map(p => p.text).join("\n");
-    if (contextual.some(prefix => text.trimStart().startsWith(prefix))) continue;
+    const texts = parts.filter(p => p.type === "input_text").map(p => String(p.text ?? ""));
+    if (texts.some(isContextualUserText)) continue;
+    const text = texts.join("\n");
     const cost = Math.ceil(Buffer.byteLength(text) / 4) + parts.filter(p => p.type === "input_image").length * 765;
     if (tokens + cost > 64_000) break;
-    tokens += cost; result.unshift(item);
+    tokens += cost;
+    kept.unshift(entry);
   }
-  return result;
+  const insertIndex = kept.findIndex(entry => entry.pending);
+  const items = kept.map(entry => entry.item);
+  items.splice(insertIndex < 0 ? items.length : insertIndex, 0, compactionItem);
+  return items;
 }
 
 export function registerCodexCompaction(pi: ExtensionAPI) {
@@ -494,13 +553,53 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
         return response;
       };
       const messages = prefix.filter(m => m.role !== "system");
-      const authored = projected.entries.slice(0, cut).flatMap(entry =>
+      const compactedEntries = projected.entries.slice(0, cut);
+      const isSampledAssistant = (message: { role?: unknown; stopReason?: unknown; content?: unknown; usage?: { output?: number } }): boolean => {
+        if (message.role !== "assistant") return false;
+        const stopReason = message.stopReason;
+        if (stopReason !== "error" && stopReason !== "aborted") return true;
+        const content = message.content;
+        const hasContent = Array.isArray(content) && content.some(block =>
+          Boolean(block && typeof block === "object" && (
+            ((block as { type?: unknown; text?: unknown }).type === "text"
+              && typeof (block as { text?: unknown }).text === "string"
+              && (block as { text: string }).text.trim().length > 0)
+            || (block as { type?: unknown }).type === "toolCall"
+            || ((block as { type?: unknown; thinking?: unknown }).type === "thinking"
+              && typeof (block as { thinking?: unknown }).thinking === "string"
+              && (block as { thinking: string }).thinking.trim().length > 0)
+          )));
+        const outputTokens = message.usage?.output ?? 0;
+        return hasContent || outputTokens > 0;
+      };
+      const lastAssistantIdx = compactedEntries.findLastIndex(entry => entry.messages.some(isSampledAssistant));
+      const extractUsers = (slice: typeof compactedEntries) => slice.flatMap(entry =>
         entry.sourceEntry.type === "message" && entry.sourceEntry.message.role === "user"
           ? entry.messages.filter(message => message.role === "user") : []);
-      const retainedInput = responses ? [] : [
-        ...(reusable && previous?.data ? previous.data.history.slice(0, -1) : []),
-        ...await authoredUserInput(request, authored, signal),
-      ];
+      let retainedEntries: TaggedRetainedItem[] = [];
+      if (!responses) {
+        const priorHistory = reusable && previous?.data ? previous.data.history : [];
+        const priorCut = priorHistory.findIndex(item => item.type === "compaction");
+        const priorBefore = priorCut >= 0 ? priorHistory.slice(0, priorCut) : priorHistory;
+        const priorAfter = priorCut >= 0 ? priorHistory.slice(priorCut + 1) : [];
+        if (lastAssistantIdx >= 0) {
+          const sampled = await authoredUserInput(request, extractUsers(compactedEntries.slice(0, lastAssistantIdx + 1)), signal);
+          const pendingUsers = await authoredUserInput(request, extractUsers(compactedEntries.slice(lastAssistantIdx + 1)), signal);
+          retainedEntries = [
+            ...priorBefore.map(item => ({ item, pending: false })),
+            ...priorAfter.map(item => ({ item, pending: false })),
+            ...sampled.map(item => ({ item, pending: false })),
+            ...pendingUsers.map(item => ({ item, pending: true })),
+          ];
+        } else {
+          const pendingUsers = await authoredUserInput(request, extractUsers(compactedEntries), signal);
+          retainedEntries = [
+            ...priorBefore.map(item => ({ item, pending: false })),
+            ...priorAfter.map(item => ({ item, pending: true })),
+            ...pendingUsers.map(item => ({ item, pending: true })),
+          ];
+        }
+      }
       const system = getCurrentSystemMessage(projected.messages);
       const context = normalizeContext(hybrid ? { messages: convertToLlm(prefix) } : system
         ? { messages: convertToLlm([system, ...messages]) }
@@ -581,7 +680,7 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
         if (items.length !== 1 || typeof items[0].encrypted_content !== "string" || !items[0].encrypted_content)
           throw new Error("Codex did not complete exactly one encrypted checkpoint");
         const { status: _status, ...compactionItem } = items[0];
-        history = [...retainedUsers(retainedInput), compactionItem];
+        history = buildRetainedHistory(retainedEntries, compactionItem);
       }
       if (JSON.stringify(history).length > MAX_BYTES) throw new Error("Codex checkpoint too large");
       const finalRequest = await resolveRequest(ctx, model);

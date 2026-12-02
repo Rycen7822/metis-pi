@@ -189,8 +189,8 @@ test("identity, variables, runtime resolution, and 64-bit BigInt serialization m
   );
   assert.deepEqual(Object.keys(vars), [...REQUEST_VARIABLE_KEYS]);
   assert.equal(vars.SGREP_CACHE_POLICY_REQUEST, '{"budget_mib":512}');
-  assert.equal(vars.SGREP_CACHE_DIR, "/work/proj/rel-cache");
-  assert.equal(vars.SGREP_DIAGNOSTICS_PATH, "/work/proj/diag.json");
+  assert.equal(vars.SGREP_CACHE_DIR, path.resolve("/work/proj", "rel-cache"));
+  assert.equal(vars.SGREP_DIAGNOSTICS_PATH, path.resolve("/work/proj", "diag.json"));
   assert.equal(vars.SGREP_CACHE_MAX_BYTES, "1024");
   assert.equal(vars.SGREP_RETRIEVAL_TRACE_PATH, null);
 

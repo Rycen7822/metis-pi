@@ -1,0 +1,964 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { JsonObject } from "@earendil-works/pi-ai";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { createDeferredActionTool, type ActionTool } from "../../src/deferred-action-tool.ts";
+import {
+  DEFAULT_TOOL_RETENTION_CONFIG, TOOL_RETENTION_ENTRY, TOOL_RETENTION_MESSAGE, buildPostCompactionNotice,
+  collectWindowToolStats, parseResumeToolFlags, projectPostCompactionMessages, readToolRetentionConfig, selectRetainedTools,
+} from "../../src/tool-discovery/retention.ts";
+import toolSearch, { createToolSearchExtension } from "../../extensions/tool-search.ts";
+import { OWNED_TOOL_SEARCH_ENTRY } from "../../src/presentation/tool-source.mjs";
+
+function assistantCall(id: string, calls: Array<{ id?: string; name: string; arguments: JsonObject }>): SessionEntry {
+  return {
+    type: "message",
+    id,
+    parentId: null,
+    timestamp: new Date(1000).toISOString(),
+    message: {
+      role: "assistant",
+      content: calls.map((call, index) => ({
+        type: "toolCall" as const,
+        id: call.id ?? `${id}-${index}`,
+        name: call.name,
+        arguments: call.arguments,
+      })),
+      api: "openai-responses",
+      provider: "openai",
+      model: "gpt-test",
+      usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: "toolUse",
+      timestamp: 1000,
+    },
+  };
+}
+
+function codemodeResult(id: string, toolCallId: string, calls: Array<{ name: string; arguments: Record<string, unknown> }>): SessionEntry {
+  return {
+    type: "message",
+    id,
+    parentId: null,
+    timestamp: new Date(1000).toISOString(),
+    message: {
+      role: "toolResult",
+      toolCallId,
+      toolName: "codemode",
+      content: [{ type: "text", text: "ok" }],
+      isError: false,
+      timestamp: 1000,
+      nestedCalls: { calls },
+    } as AgentMessage,
+  } as SessionEntry;
+}
+
+test("tool retention counts direct, codemode nested, codemode fallback, and tool_search describe recency", () => {
+  const deferred = new Set(["exec_command", "neural_search", "subagents_spawn_agent", "mcp__docs__get", "lsp"]);
+  const entries: SessionEntry[] = [
+    assistantCall("a1", [
+      { name: "exec_command", arguments: { cmd: "npm test" } },
+      { name: "exec_command", arguments: { cmd: "git status" } },
+    ]),
+    assistantCall("a2", [
+      { id: "cm1", name: "codemode", arguments: { code: "await tools.neural_search({ action: 'grep' })" } },
+    ]),
+    codemodeResult("r2", "cm1", [
+      { name: "neural_search", arguments: { action: "grep", params: { query: "goal" } } },
+      { name: "subagents_spawn_agent", arguments: { task: "check" } },
+    ]),
+    assistantCall("a3", [
+      { id: "cm2", name: "codemode", arguments: { code: "await tools.mcp__docs__get({ id: '1' })" } },
+      { name: "tool_search", arguments: { action: "describe", name: "lsp" } },
+    ]),
+  ];
+  const stats = collectWindowToolStats(entries, deferred);
+  assert.equal(stats.totalTurns, 3);
+  assert.equal(stats.counts.get("exec_command"), 2);
+  assert.equal(stats.counts.get("neural_search"), 1);
+  assert.equal(stats.counts.get("subagents_spawn_agent"), 1);
+  assert.equal(stats.counts.get("mcp__docs__get"), 1);
+  assert.equal(stats.counts.get("lsp"), undefined);
+  assert.equal(stats.lastTurn.get("lsp"), 3);
+  assert.deepEqual(stats.hotSubActions.get("neural_search"), ["grep"]);
+});
+
+test("selectRetainedTools merges recency, Top-K frequency and whitelisted model picks under maxRetained cap", () => {
+  const deferredNames = Array.from({ length: 12 }, (_, i) => `tool_${i}`);
+  const allTools = [
+    { name: "read", exposure: "direct" as const },
+    { name: "tool_search", exposure: "direct" as const },
+    { name: "codemode", exposure: "direct" as const },
+    { name: "update_plan", exposure: "direct" as const },
+    ...deferredNames.map(name => ({ name, exposure: "deferred" as const })),
+    { name: "hidden_secret", exposure: "hidden" as const },
+  ];
+  const counts = new Map<string, number>([
+    ["tool_0", 20], ["tool_1", 15], ["tool_2", 12], ["tool_3", 10], ["tool_4", 9],
+    ["tool_5", 8], ["tool_6", 1], ["tool_7", 1],
+  ]);
+  const lastTurn = new Map<string, number>([
+    ["tool_0", 1], ["tool_1", 2], ["tool_2", 2], ["tool_3", 3], ["tool_4", 3],
+    ["tool_5", 4], ["tool_6", 9], ["tool_7", 10],
+  ]);
+  const decision = selectRetainedTools({
+    allTools,
+    activeTools: ["read", "tool_search", "codemode", "update_plan", ...deferredNames],
+    stats: { counts, lastTurn, totalTurns: 10, hotSubActions: new Map() },
+    modelKeepTools: ["tool_8", "hidden_secret", "nonexistent_tool", "tool_9", "tool_10"],
+    config: DEFAULT_TOOL_RETENTION_CONFIG,
+  });
+
+  // Recency (turns 9-10): tool_7, tool_6 (2)
+  // Top-5 frequency: tool_0, tool_1, tool_2, tool_3, tool_4 (5)
+  // Remaining cap (8 - 7 = 1): first valid modelKeepTool -> tool_8
+  assert.deepEqual(decision.retainedDeferred, ["tool_7", "tool_6", "tool_0", "tool_1", "tool_2", "tool_3", "tool_4", "tool_8"]);
+  assert.equal(decision.retainedDeferred.length, 8);
+  assert.ok(!decision.retainedDeferred.includes("hidden_secret"));
+  assert.ok(!decision.retainedDeferred.includes("nonexistent_tool"));
+  assert.deepEqual(decision.prunedDeferred, ["tool_5", "tool_9", "tool_10", "tool_11"]);
+  assert.deepEqual(decision.nextActive.slice(0, 4), ["read", "tool_search", "codemode", "update_plan"]);
+});
+
+test("projectPostCompactionMessages prunes leading toolsAdded, cleans redundant toolsRemoved, and keeps re-added tools", () => {
+  const mkTool = (name: string) => ({ name, description: name, parameters: { type: "object", properties: {} } as never });
+  const messages: AgentMessage[] = [
+    {
+      role: "system",
+      content: "base prompt",
+      toolsAdded: [mkTool("read"), mkTool("exec_command"), mkTool("idle_a"), mkTool("idle_b")],
+      timestamp: 10,
+    },
+    { role: "compactionSummary", summary: "handoff", tokensBefore: 1000, timestamp: 20 },
+    {
+      role: "system",
+      content: "",
+      toolsRemoved: [{ name: "idle_a" }, { name: "idle_b" }],
+      timestamp: 21,
+    },
+    { role: "user", content: "continue", timestamp: 30 },
+    {
+      role: "system",
+      content: "",
+      toolsAdded: [mkTool("idle_a")],
+      timestamp: 40,
+    },
+    {
+      role: "system",
+      content: "",
+      toolsRemoved: [{ name: "idle_a" }],
+      timestamp: 50,
+    },
+  ];
+  const projected = projectPostCompactionMessages(messages, {
+    prunedDeferred: ["idle_a", "idle_b"],
+    notice: "[active deferred tools] Active now: exec_command.",
+  });
+  const leading = projected[0];
+  assert.equal(leading?.role, "system");
+  assert.deepEqual(leading.toolsAdded?.map(t => t.name), ["read", "exec_command"]);
+  assert.equal(projected[1]?.role, "compactionSummary");
+  assert.equal(projected[2]?.role, "custom");
+  if (projected[2]?.role === "custom") {
+    assert.equal(projected[2].customType, TOOL_RETENTION_MESSAGE);
+    assert.match(String(projected[2].content), /exec_command/);
+  }
+  // Empty redundant toolsRemoved delta at t=21 was dropped.
+  assert.equal(projected.filter(m => m.role === "system").length, 3);
+  // Later re-activation and subsequent removal of idle_a are preserved.
+  const lastSystem = projected.at(-1);
+  assert.equal(lastSystem?.role, "system");
+  assert.deepEqual(lastSystem.toolsRemoved?.map(ref => ref.name), ["idle_a"]);
+});
+
+test("hot deferred-action signatures respect byte budget and omit pruned tools", () => {
+  const actions = new Map<string, ActionTool>([
+    ["grep", {
+      name: "grep",
+      label: "grep",
+      description: "grep files",
+      parameters: Type.Object({
+        query: Type.String(),
+        mode: Type.Optional(Type.Union([Type.Literal("plain"), Type.Literal("regex")])),
+      }),
+      execute: async () => ({ content: [{ type: "text", text: "" }], details: {} }),
+    }],
+    ["huge_action", {
+      name: "huge_action",
+      label: "huge_action",
+      description: "huge",
+      parameters: Type.Object({
+        very_long_parameter_name_alpha: Type.String(),
+        very_long_parameter_name_beta: Type.String(),
+        very_long_parameter_name_gamma: Type.String(),
+      }),
+      execute: async () => ({ content: [{ type: "text", text: "" }], details: {} }),
+    }],
+  ]);
+  createDeferredActionTool("test_deferred_action", "Test deferred action", actions);
+  const hot = new Map<string, string[]>([
+    ["test_deferred_action", ["grep", "huge_action"]],
+    ["pruned_tool", ["grep"]],
+  ]);
+  const notice = buildPostCompactionNotice(["test_deferred_action"], 2, hot, 90);
+  assert.ok(notice);
+  assert.match(notice, /test_deferred_action\(action="grep", params=\{query\*:string, mode\?:plain\|regex\}\)/);
+  assert.doesNotMatch(notice, /huge_action/);
+  assert.doesNotMatch(notice, /pruned_tool/);
+});
+
+test("readToolRetentionConfig parses valid TOML overrides and falls back on invalid fields", () => {
+  const loaded = readToolRetentionConfig("/agent", () => `[toolRetention]\nenabled = false\ntopK = 3\nrecencyTurns = -1\nmaxRetained = 6\n`);
+  assert.deepEqual(loaded, { enabled: false, topK: 3, recencyTurns: 2, maxRetained: 6 });
+});
+
+test("legacy codemode fallback never overwrites a newer turn's lastTurn and supports streaming iterables", () => {
+  const deferred = new Set(["exec_command"]);
+  function* streamEntries(): IterableIterator<SessionEntry> {
+    yield assistantCall("a1", [
+      { id: "cm-legacy", name: "codemode", arguments: { code: "await tools.exec_command({ cmd: 'echo 1' })" } },
+    ]);
+    yield assistantCall("a2", []);
+    yield assistantCall("a3", [{ name: "exec_command", arguments: { cmd: "npm test" } }]);
+  }
+  const stats = collectWindowToolStats(streamEntries(), deferred);
+  assert.equal(stats.totalTurns, 3);
+  assert.equal(stats.counts.get("exec_command"), 2);
+  assert.equal(stats.lastTurn.get("exec_command"), 3, "turn-1 codemode fallback must not clobber turn-3 direct call");
+});
+
+test("toolSearch reconciles persisted metis-tool-retention active tools on restart right after compaction", () => {
+  const handlers = new Map<string, (...args: any[]) => any>();
+  let active = ["read", "tool_search", "idle_a", "hot_b"];
+  const allTools = [
+    { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+    { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    { name: "idle_a", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    { name: "hot_b", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    { name: "keep_c", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+  ];
+  const entries = [
+    { id: "c1", type: "compaction", parentId: null, timestamp: "2026-01-01T00:00:00Z" },
+    {
+      id: "r1", type: "custom", customType: TOOL_RETENTION_ENTRY, parentId: "c1", timestamp: "2026-01-01T00:00:01Z",
+      data: {
+        compactionId: "c1",
+        retainedDeferred: ["hot_b", "keep_c"],
+        prunedDeferred: ["idle_a"],
+        notice: "[active deferred tools] Active now (call directly, no tool_search needed): hot_b, keep_c.",
+      },
+    },
+  ];
+  const pi = {
+    on: (name: string, fn: any) => handlers.set(name, fn),
+    registerTool() {},
+    getAllTools: () => allTools,
+    getActiveTools: () => [...active],
+    setActiveTools: (next: string[]) => { active = [...next]; },
+  };
+  toolSearch(pi as any);
+  const ctx = {
+    ui: { notify() {} },
+    sessionManager: {
+      getSessionId: () => "sess-restart",
+      getBranchMetadata: () => entries.map(e => ({ id: e.id, type: e.type, customType: (e as any).customType })),
+      getEntry: (id: string) => entries.find(e => e.id === id),
+      getEntryForScan: (id: string) => entries.find(e => e.id === id),
+    },
+  };
+  handlers.get("session_start")!({}, ctx);
+  assert.deepEqual(active, ["read", "tool_search", "hot_b", "keep_c"],
+    "restart right after compaction prunes idle_a and activates model-recommended keep_c to match projected notice");
+});
+
+test("toolSearch honors explicit --tools overrides, preserves non-deferred tools, and activates late MCP tools on restart", async () => {
+  const mkTool = (name: string) => ({ name, description: name, parameters: { type: "object", properties: {} } as never });
+  const runHarness = (opts: {
+    argv?: string[];
+    initialActive: string[];
+    recordedTools?: string[];
+    tools: Array<{ name: string; exposure: string; sourceInfo: { path: string }; parameters: Record<string, unknown> }>;
+    retainedDeferred: string[];
+    prunedDeferred: string[];
+    notice: string;
+  }) => {
+    const handlers = new Map<string, (...args: any[]) => any>();
+    let active = [...opts.initialActive];
+    const tools = [...opts.tools];
+    const recordedNames = opts.recordedTools ?? ["read", "tool_search", "idle_a", "hot_b"];
+    const entries: any[] = [
+      {
+        id: "sys1", type: "message", parentId: null, timestamp: "2026-01-01T00:00:00Z",
+        message: {
+          role: "system", content: "base", timestamp: 1,
+          toolsAdded: recordedNames.map(mkTool),
+        },
+      },
+      { id: "c1", type: "compaction", parentId: "sys1", timestamp: "2026-01-01T00:00:01Z" },
+      {
+        id: "r1", type: "custom", customType: TOOL_RETENTION_ENTRY, parentId: "c1", timestamp: "2026-01-01T00:00:02Z",
+        data: {
+          compactionId: "c1",
+          retainedDeferred: opts.retainedDeferred,
+          prunedDeferred: opts.prunedDeferred,
+          notice: opts.notice,
+        },
+      },
+    ];
+    let registeredToolSearch: any;
+    let idle = true;
+    const notifyLoadout = () => {
+      if (active.includes("tool_search")) {
+        registeredToolSearch?.prepareLoadout?.({
+          declared: active.map(name => ({ name })),
+          registered: tools.map(t => ({ name: t.name })),
+        });
+      }
+    };
+    const pi = {
+      on: (name: string, fn: any) => handlers.set(name, fn),
+      registerTool(def: any) { registeredToolSearch = def; },
+      appendEntry: (customType: string, data: unknown) => {
+        entries.push({
+          id: `r-${entries.length}`, type: "custom", customType,
+          parentId: entries.at(-1)?.id ?? null, timestamp: `2026-01-01T00:00:0${entries.length}Z`, data,
+        });
+      },
+      getAllTools: () => [...tools],
+      getActiveTools: () => [...active],
+      setActiveTools: (next: string[]) => { active = [...next]; notifyLoadout(); },
+    };
+    const ext = opts.argv ? createToolSearchExtension({ getArgv: () => opts.argv! }) : toolSearch;
+    ext(pi as any);
+    const ctx = {
+      isIdle: () => idle,
+      ui: { notify() {} },
+      sessionManager: {
+        getSessionId: () => "sess-override",
+        getBranchMetadata: () => entries.map(e => ({
+          id: e.id, type: e.type, customType: e.customType,
+          ...(e.message ? { message: { role: e.message.role } } : {}),
+        })),
+        getEntry: (id: string) => entries.find(e => e.id === id),
+        getEntryForScan: (id: string) => entries.find(e => e.id === id),
+      },
+    };
+    return {
+      handlers, ctx, tools, entries,
+      setIdle: (next: boolean) => { idle = next; },
+      setActive: (next: string[]) => { active = [...next]; notifyLoadout(); },
+      getActive: () => [...active],
+    };
+  };
+
+  // 1a. Standalone --tools +idle_a alone keeps idle_a active and declared on the wire
+  const hAddOnly = runHarness({
+    argv: ["--tools", "+idle_a"],
+    initialActive: ["read", "tool_search", "idle_a", "hot_b"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "idle_a", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+      { name: "hot_b", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["hot_b"],
+    prunedDeferred: ["idle_a"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): hot_b. "
+      + "Pruned 1 idle deferred tool(s); use tool_search if needed.",
+  });
+  hAddOnly.handlers.get("session_start")!({}, hAddOnly.ctx);
+  assert.deepEqual(hAddOnly.getActive(), ["read", "tool_search", "idle_a", "hot_b"],
+    "standalone --tools +idle_a must survive session_start even with no transcript set difference");
+  const wireAddOnly = hAddOnly.handlers.get("context_with_system")!({
+    messages: [
+      { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("idle_a"), mkTool("hot_b")], timestamp: 1 },
+      { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+    ],
+  }, hAddOnly.ctx);
+  assert.ok(wireAddOnly.messages[0].toolsAdded.some((t: any) => t.name === "idle_a"),
+    "standalone +idle_a stays declared on the wire");
+
+  // 1b. Standalone --tools -keep_new alone suppresses a newly retained tool absent from transcript and initial active set
+  const hRemOnly = runHarness({
+    argv: ["--tools", "-keep_new"],
+    initialActive: ["read", "tool_search", "idle_a", "hot_b"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "idle_a", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+      { name: "hot_b", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+      { name: "keep_new", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["hot_b", "keep_new"],
+    prunedDeferred: ["idle_a"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): hot_b, keep_new.",
+  });
+  hRemOnly.handlers.get("session_start")!({}, hRemOnly.ctx);
+  assert.deepEqual(hRemOnly.getActive(), ["read", "tool_search", "hot_b"],
+    "standalone --tools -keep_new suppresses newly retained tool while still pruning idle_a");
+
+  // 1c. Combined --tools +idle_a,-hot_b keeps idle_a, omits hot_b, and aligns wire & notice
+  const h1 = runHarness({
+    argv: ["--tools", "+idle_a,-hot_b"],
+    initialActive: ["read", "tool_search", "idle_a"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "idle_a", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+      { name: "hot_b", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["hot_b"],
+    prunedDeferred: ["idle_a"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): hot_b. "
+      + "Pruned 1 idle deferred tool(s); use tool_search if needed.",
+  });
+  h1.handlers.get("session_start")!({}, h1.ctx);
+  assert.deepEqual(h1.getActive(), ["read", "tool_search", "idle_a"], "explicit +idle_a,-hot_b override must survive session_start");
+  const wireRes = h1.handlers.get("context_with_system")!({
+    messages: [
+      { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("idle_a"), mkTool("hot_b")], timestamp: 1 },
+      { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+      { role: "system", content: "", toolsRemoved: [{ name: "hot_b" }], timestamp: 3 },
+    ],
+  }, h1.ctx);
+  const wireAdded = wireRes.messages[0].toolsAdded.map((t: any) => t.name);
+  assert.ok(wireAdded.includes("idle_a"), "explicitly re-enabled idle_a stays declared on the wire");
+  const noticeMsg = wireRes.messages.find((m: any) => m.role === "custom" && m.customType === TOOL_RETENTION_MESSAGE);
+  assert.match(noticeMsg.content, /Active now.*idle_a/);
+  assert.doesNotMatch(noticeMsg.content, /hot_b/);
+
+  // 2. Non-deferred tool in prunedDeferred is not pruned, and late MCP tool registering AFTER first before_agent_start still activates
+  const h2 = runHarness({
+    initialActive: ["read", "tool_search", "idle_a", "hot_b"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "idle_a", exposure: "direct", sourceInfo: { path: "/ext" }, parameters: {} },
+      { name: "hot_b", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["hot_b", "mcp__late_tool"],
+    prunedDeferred: ["idle_a"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): hot_b, mcp__late_tool.",
+  });
+  h2.handlers.get("session_start")!({}, h2.ctx);
+  assert.ok(h2.getActive().includes("idle_a"), "tool promoted to direct exposure is not pruned");
+  // First prompt fires BEFORE MCP finishes connecting -> must NOT discard mcp__late_tool
+  h2.handlers.get("before_agent_start")!({}, h2.ctx);
+  assert.ok(!h2.getActive().includes("mcp__late_tool"));
+  // Late MCP tool registers after first before_agent_start -> activates on next prompt/context
+  h2.tools.push({ name: "mcp__late_tool", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  h2.handlers.get("before_agent_start")!({}, h2.ctx);
+  assert.ok(h2.getActive().includes("mcp__late_tool"), "late MCP tool registering after first turn still activates");
+
+  // 3. Compaction-boundary notice stays immutable after subsequent tool_search discovery (preserves prompt cache prefix)
+  const h3 = runHarness({
+    initialActive: ["read", "tool_search", "hot_b"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "hot_b", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+      { name: "discovered_z", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["hot_b"],
+    prunedDeferred: ["idle_a"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): hot_b.",
+  });
+  h3.handlers.get("session_start")!({}, h3.ctx);
+  const history = Array.from({ length: 10 }, (_, i) => ({ role: "user" as const, content: `turn ${i}`, timestamp: 10 + i }));
+  const baseMsgs = [
+    { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("hot_b")], timestamp: 1 },
+    { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+    ...history,
+  ];
+  const beforeDiscovery = h3.handlers.get("context_with_system")!({ messages: baseMsgs }, h3.ctx).messages;
+  // Ordinary tool_search activates discovered_z and appends a tail system delta
+  h3.setActive(["read", "tool_search", "hot_b", "discovered_z"]);
+  const afterDiscovery = h3.handlers.get("context_with_system")!({
+    messages: [...baseMsgs, { role: "system", content: "", toolsAdded: [mkTool("discovered_z")], timestamp: 99 }],
+  }, h3.ctx).messages;
+  assert.deepEqual(afterDiscovery.slice(0, beforeDiscovery.length), beforeDiscovery,
+    "tail tool_search discovery must leave the entire compaction-boundary message prefix byte-identical");
+
+  // 4. Reconciled boundary (+idle_a and unresolved mcp__late) persists across a second restart AFTER a message
+  const h4 = runHarness({
+    argv: ["--tools", "+idle_a"],
+    initialActive: ["read", "tool_search", "idle_a", "hot_b"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "idle_a", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+      { name: "hot_b", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["hot_b", "mcp__late"],
+    prunedDeferred: ["idle_a"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): hot_b, mcp__late. "
+      + "Pruned 1 idle deferred tool(s); use tool_search if needed.",
+  });
+  h4.handlers.get("session_start")!({}, h4.ctx);
+  const turn1Wire = h4.handlers.get("context_with_system")!({
+    messages: [
+      { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("idle_a"), mkTool("hot_b")], timestamp: 1 },
+      { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+    ],
+  }, h4.ctx).messages;
+  assert.ok(turn1Wire[0].toolsAdded.some((t: any) => t.name === "idle_a"));
+  // Append a post-compaction message, then simulate Restart #2 with the same flags while mcp__late is STILL absent.
+  h4.entries.push({
+    id: "m1", type: "message", parentId: h4.entries.at(-1)?.id ?? null, timestamp: "2026-01-01T00:01:00Z",
+    message: { role: "user", content: "continue", timestamp: 50 },
+  });
+  h4.handlers.get("session_start")!({}, h4.ctx);
+  const turn2Wire = h4.handlers.get("context_with_system")!({
+    messages: [
+      { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("idle_a"), mkTool("hot_b")], timestamp: 1 },
+      { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+      { role: "user", content: "continue", timestamp: 50 },
+    ],
+  }, h4.ctx).messages;
+  assert.deepEqual(turn2Wire.slice(0, turn1Wire.length), turn1Wire,
+    "second restart after a message must keep persisted keepLeadingTools and reconciled notice byte-identical");
+  // Slow MCP server registers only after Restart #2 -> activates in memory, and if process exits BEFORE any request,
+  // Restart #3 STILL restores mcp__late (not prematurely acknowledged before a durable transcript transition!).
+  h4.tools.push({ name: "mcp__late", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  h4.handlers.get("session_start")!({}, h4.ctx);
+  assert.ok(h4.getActive().includes("mcp__late"), "mcp__late activates on Restart #2 once registered");
+  // Simulate exiting before any request: Pi restores active tools from saved transcript (still without mcp__late).
+  h4.setActive(["read", "tool_search", "idle_a", "hot_b"]);
+  h4.handlers.get("session_start")!({}, h4.ctx);
+  assert.ok(h4.getActive().includes("mcp__late"), "exiting before a request must not lose pending mcp__late on Restart #3");
+  // Once Pi durably saves toolsAdded:[mcp__late] and user later removes it (toolsRemoved:[mcp__late]), replay stops!
+  h4.entries.push(
+    {
+      id: "sys-add", type: "message", parentId: h4.entries.at(-1)?.id ?? null, timestamp: "2026-01-01T00:02:00Z",
+      message: { role: "system", content: "", toolsAdded: [mkTool("mcp__late")], timestamp: 60 },
+    },
+    {
+      id: "sys-rem", type: "message", parentId: "sys-add", timestamp: "2026-01-01T00:03:00Z",
+      message: { role: "system", content: "", toolsRemoved: [{ name: "mcp__late" }], timestamp: 70 },
+    },
+  );
+  h4.setActive(["read", "tool_search", "idle_a", "hot_b"]);
+  h4.handlers.get("session_start")!({}, h4.ctx);
+  assert.ok(!h4.getActive().includes("mcp__late"), "durable post-compaction add+remove must retire pending replay");
+
+  // 5. Wildcard allowlist AND non-MCP allowlist (--tools read,tool_search) honor Pi's deferred-MCP admission & excludes
+  const h5 = runHarness({
+    argv: ["--tools", "read,tool_search,mcp__acme__*", "--exclude-tools", "mcp__acme__noisy*"],
+    initialActive: ["read", "tool_search"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "mcp__acme__lookup", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
+      { name: "mcp__acme__noisy_log", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
+      { name: "other_deferred", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__acme__lookup", "mcp__acme__noisy_log", "other_deferred"],
+    prunedDeferred: [],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__acme__lookup.",
+  });
+  h5.handlers.get("session_start")!({}, h5.ctx);
+  assert.deepEqual(h5.getActive(), ["read", "tool_search", "mcp__acme__lookup"],
+    "wildcard allowlist preserves matching retained MCP tools while wildcard exclude suppresses denied tools");
+
+  const h5NonMcp = runHarness({
+    argv: ["--tools", "read,tool_search", "--exclude-tools", "mcp__acme__noisy*"],
+    initialActive: ["read", "tool_search", "mcp__acme__idle"],
+    recordedTools: ["read", "tool_search", "mcp__acme__idle"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "mcp__acme__lookup", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
+      { name: "mcp__acme__idle", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
+      { name: "mcp__acme__noisy_log", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
+      { name: "other_deferred", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__acme__lookup", "mcp__acme__noisy_log", "other_deferred"],
+    prunedDeferred: ["mcp__acme__idle"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__acme__lookup.",
+  });
+  h5NonMcp.handlers.get("session_start")!({}, h5NonMcp.ctx);
+  assert.deepEqual(h5NonMcp.getActive(), ["read", "tool_search", "mcp__acme__lookup"],
+    "non-MCP allowlist (--tools read,tool_search) keeps deferred MCP eligible, prunes idle MCP, and honors excludes");
+
+  // 6. Disabling and later re-adding a boundary-kept tool preserves leading declaration and toolsRemoved in append-only order
+  const keptRecord = {
+    retainedDeferred: ["Y"],
+    prunedDeferred: ["X"],
+    keepLeadingTools: ["X"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): X, Y.",
+  };
+  const prefixBeforeReAdd = projectPostCompactionMessages([
+    { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("X"), mkTool("Y")], timestamp: 1 },
+    { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+    { role: "system", content: "", toolsRemoved: [{ name: "X" }], timestamp: 3 },
+  ], keptRecord);
+  const afterReAdd = projectPostCompactionMessages([
+    { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("X"), mkTool("Y")], timestamp: 1 },
+    { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+    { role: "system", content: "", toolsRemoved: [{ name: "X" }], timestamp: 3 },
+    { role: "system", content: "", toolsAdded: [mkTool("X")], timestamp: 4 },
+  ], keptRecord);
+  assert.deepEqual(afterReAdd.slice(0, prefixBeforeReAdd.length), prefixBeforeReAdd,
+    "re-adding a boundary-kept tool after a real disable must never rewrite index 0 or drop the earlier toolsRemoved delta");
+
+  // 7. Last --tools / --exclude-tools occurrence replaces earlier launcher defaults (Pi CLI parity)
+  const hReplace = runHarness({
+    argv: ["--tools", "read,tool_search", "--tools", "-idle_a"],
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "idle_a", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+      { name: "hot_b", exposure: "deferred", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["hot_b"],
+    prunedDeferred: ["idle_a"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): hot_b.",
+  });
+  hReplace.handlers.get("session_start")!({}, hReplace.ctx);
+  assert.deepEqual(hReplace.getActive(), ["read", "tool_search", "hot_b"],
+    "later --tools -idle_a replaces earlier --tools allowlist so retained hot_b is restored");
+
+  // 8. Pruned MCP tool absent at startup stays inactive when Pi reconnects before first prompt (runtime matches wire)
+  const hLatePrune = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__old"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: [],
+    prunedDeferred: ["mcp__old"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): none. "
+      + "Pruned 1 idle deferred tool(s); use tool_search if needed.",
+  });
+  hLatePrune.handlers.get("session_start")!({}, hLatePrune.ctx);
+  // Simulate slow MCP server reconnecting and Pi activating historical pending mcp__old before Turn 1
+  hLatePrune.tools.push({ name: "mcp__old", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hLatePrune.setActive(["read", "tool_search", "mcp__old"]);
+  hLatePrune.handlers.get("before_agent_start")!({}, hLatePrune.ctx);
+  assert.deepEqual(hLatePrune.getActive(), ["read", "tool_search"],
+    "late-reconnecting pruned MCP tool must be deactivated before Turn 1 to match projected wire");
+  const wireLatePrune = hLatePrune.handlers.get("context_with_system")!({
+    messages: [
+      { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("mcp__old")], timestamp: 1 },
+      { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+    ],
+  }, hLatePrune.ctx);
+  assert.deepEqual(wireLatePrune.messages[0].toolsAdded.map((t: any) => t.name), ["read", "tool_search"]);
+
+  // Explicit --tools +mcp__old overrides late prune so BOTH runtime and wire keep mcp__old
+  const hLateKeep = runHarness({
+    argv: ["--tools", "+mcp__old"],
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__old"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: [],
+    prunedDeferred: ["mcp__old"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): none. "
+      + "Pruned 1 idle deferred tool(s); use tool_search if needed.",
+  });
+  hLateKeep.handlers.get("session_start")!({}, hLateKeep.ctx);
+  hLateKeep.tools.push({ name: "mcp__old", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hLateKeep.setActive(["read", "tool_search", "mcp__old"]);
+  hLateKeep.handlers.get("before_agent_start")!({}, hLateKeep.ctx);
+  assert.deepEqual(hLateKeep.getActive(), ["read", "tool_search", "mcp__old"]);
+  const wireLateKeep = hLateKeep.handlers.get("context_with_system")!({
+    messages: [
+      { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("mcp__old")], timestamp: 1 },
+      { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+    ],
+  }, hLateKeep.ctx);
+  assert.deepEqual(wireLateKeep.messages[0].toolsAdded.map((t: any) => t.name), ["read", "tool_search", "mcp__old"]);
+
+  // 9. Staggered MCP registration with SDK pending-clearing setter: pruning X must not lose explicit +Y
+  const sdkPending = new Set(["mcp__X", "mcp__Y"]);
+  let staggeredActive = ["read", "tool_search"];
+  const staggeredTools: Array<{ name: string; exposure: string; sourceInfo: { path: string }; parameters: Record<string, unknown> }> = [
+    { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+    { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+  ];
+  const staggeredHandlers = new Map<string, (...args: any[]) => any>();
+  const staggeredEntries: any[] = [
+    {
+      id: "sys1", type: "message", parentId: null, timestamp: "2026-01-01T00:00:00Z",
+      message: {
+        role: "system", content: "base", timestamp: 1,
+        toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("mcp__X"), mkTool("mcp__Y")],
+      },
+    },
+    { id: "c1", type: "compaction", parentId: "sys1", timestamp: "2026-01-01T00:00:01Z" },
+    {
+      id: "r1", type: "custom", customType: TOOL_RETENTION_ENTRY, parentId: "c1", timestamp: "2026-01-01T00:00:02Z",
+      data: {
+        compactionId: "c1",
+        retainedDeferred: [],
+        prunedDeferred: ["mcp__X", "mcp__Y"],
+        notice: "[active deferred tools] Active now (call directly, no tool_search needed): none. "
+          + "Pruned 2 idle deferred tool(s); use tool_search if needed.",
+      },
+    },
+  ];
+  const staggeredExt = createToolSearchExtension({ getArgv: () => ["--tools", "+mcp__Y"] });
+  let staggeredToolSearch: any;
+  const notifyStaggeredLoadout = () => {
+    if (staggeredActive.includes("tool_search")) {
+      staggeredToolSearch?.prepareLoadout?.({
+        declared: staggeredActive.map(name => ({ name })),
+        registered: staggeredTools.map(t => ({ name: t.name })),
+      });
+    }
+  };
+  staggeredExt({
+    on: (name: string, fn: any) => staggeredHandlers.set(name, fn),
+    registerTool(def: any) { staggeredToolSearch = def; },
+    appendEntry: (customType: string, data: unknown) => {
+      staggeredEntries.push({
+        id: `r-${staggeredEntries.length}`, type: "custom", customType,
+        parentId: staggeredEntries.at(-1)?.id ?? null, timestamp: "2026-01-01T00:00:03Z", data,
+      });
+    },
+    getAllTools: () => [...staggeredTools],
+    getActiveTools: () => [...staggeredActive],
+    // Mirrors Pi 1.7.0 AgentSession._setActiveTools clearing _pendingToolNames on any explicit setActiveTools call.
+    setActiveTools: (next: string[]) => { sdkPending.clear(); staggeredActive = [...next]; notifyStaggeredLoadout(); },
+  } as any);
+  const staggeredCtx = {
+    ui: { notify() {} },
+    sessionManager: {
+      getSessionId: () => "sess-staggered",
+      getBranchMetadata: () => staggeredEntries.map(e => ({
+        id: e.id, type: e.type, customType: e.customType,
+        ...(e.message ? { message: { role: e.message.role } } : {}),
+      })),
+      getEntry: (id: string) => staggeredEntries.find(e => e.id === id),
+      getEntryForScan: (id: string) => staggeredEntries.find(e => e.id === id),
+    },
+  };
+  const registerSdkMcp = (name: string, exposure: "deferred" | "direct" = "deferred") => {
+    staggeredTools.push({ name, exposure, sourceInfo: { path: "/mcp" }, parameters: {} });
+    if ((exposure === "direct" || sdkPending.delete(name)) && !staggeredActive.includes(name)) staggeredActive.push(name);
+    notifyStaggeredLoadout();
+  };
+  staggeredHandlers.get("session_start")!({}, staggeredCtx);
+  // Real Pi hook order: X registers before prompt -> before_agent_start runs -> Metis prunes X (clearing sdkPending) ->
+  // later before_agent_start handler registers Y and Z -> prepareLoadout microtask flushes +Y before await handler() resumes ->
+  // Pi compares untouched selectedTools against selectedToolsBefore and applies live getActiveToolNames().
+  registerSdkMcp("mcp__X");
+  const selectedToolsBefore = [...staggeredActive];
+  const promptOptions = { selectedTools: [...selectedToolsBefore] };
+  staggeredHandlers.get("before_agent_start")!({ systemPromptOptions: promptOptions }, staggeredCtx);
+  assert.deepEqual(staggeredActive, ["read", "tool_search"]);
+  assert.equal(sdkPending.size, 0);
+  // Later before_agent_start handler registers BOTH staggered +mcp__Y AND unrelated default-active mcp__Z.
+  registerSdkMcp("mcp__Y", "deferred");
+  registerSdkMcp("mcp__Z", "direct");
+  // Pi's emitBeforeAgentStart awaits every handler (yielding to microtasks before line 1604).
+  await Promise.resolve();
+  const selectedAfter = promptOptions.selectedTools;
+  const handlerEditedTools = selectedAfter.length !== selectedToolsBefore.length
+    || selectedAfter.some((name, idx) => name !== selectedToolsBefore[idx]);
+  if (!handlerEditedTools) promptOptions.selectedTools = [...staggeredActive];
+  staggeredActive = promptOptions.selectedTools.filter(name => staggeredTools.some(t => t.name === name));
+  assert.deepEqual(staggeredActive, ["read", "tool_search", "mcp__Z", "mcp__Y"],
+    "first provider request loadout must keep BOTH unrelated late default-active mcp__Z AND staggered +mcp__Y");
+  staggeredHandlers.get("agent_start")!({}, staggeredCtx);
+  // Pi appends Turn 1 user message and toolsRemoved:[mcp__X] (NOT mcp__Y!), then fires context -> context_with_system.
+  staggeredEntries.push({
+    id: "u1", type: "message", parentId: staggeredEntries.at(-1)?.id ?? null, timestamp: "2026-01-01T00:00:10Z",
+    message: { role: "user", content: "go", timestamp: 10 },
+  });
+  staggeredHandlers.get("context")!({ messages: [] }, staggeredCtx);
+  const wireStaggered = staggeredHandlers.get("context_with_system")!({
+    messages: [
+      { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("mcp__X"), mkTool("mcp__Y")], timestamp: 1 },
+      { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+      { role: "system", content: "", toolsAdded: [mkTool("mcp__Z")], toolsRemoved: [{ name: "mcp__X" }], timestamp: 9 },
+      { role: "user", content: "go", timestamp: 10 },
+    ],
+  }, staggeredCtx);
+  assert.deepEqual(wireStaggered.messages[0].toolsAdded.map((t: any) => t.name), ["read", "tool_search", "mcp__Y"]);
+
+  // 9b. Metis never mutates or proxies event.systemPromptOptions.selectedTools:
+  //     - unrelated default-active Z survives while Y is offline
+  //     - explicit selectedTools edits ([], shared arrays, removing Z, restoring tool_search) remain authoritative in Pi
+  //     - earlier setActiveTools(['tool_search', 'D']) preserves D alongside flushed Y
+  const hPiContract = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+      { name: "D", exposure: "direct", sourceInfo: { path: "/ext" }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__Y"],
+    prunedDeferred: [],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+  });
+  hPiContract.handlers.get("session_start")!({}, hPiContract.ctx);
+  const sharedArr = ["tool_search"];
+  const optsShared = { selectedTools: sharedArr };
+  hPiContract.setActive(["tool_search", "D"]);
+  hPiContract.tools.push({ name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hPiContract.handlers.get("before_agent_start")!({ systemPromptOptions: optsShared }, hPiContract.ctx);
+  assert.deepEqual(hPiContract.getActive(), ["tool_search", "D", "mcp__Y"],
+    "live active tools must preserve earlier setActiveTools D alongside flushed mcp__Y");
+  assert.equal(optsShared.selectedTools, sharedArr, "Metis must never replace or proxy systemPromptOptions.selectedTools");
+  assert.deepEqual(sharedArr, ["tool_search"], "Metis must never mutate caller-owned selectedTools arrays");
+
+  // 9c. Earlier setActiveTools([]) + later explicit selectedTools=[] + late direct Z keeps [] authoritative (Pi compares vs selectedToolsBefore)
+  const hEmptyExplicit = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__Y"],
+    prunedDeferred: [],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+  });
+  hEmptyExplicit.handlers.get("session_start")!({}, hEmptyExplicit.ctx);
+  const startEmpty = [...hEmptyExplicit.getActive()];
+  const optsEmpty = { selectedTools: [...startEmpty] };
+  hEmptyExplicit.setActive([]);
+  hEmptyExplicit.handlers.get("before_agent_start")!({ systemPromptOptions: optsEmpty }, hEmptyExplicit.ctx);
+  optsEmpty.selectedTools = [];
+  hEmptyExplicit.tools.push({ name: "mcp__Z", exposure: "direct", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hEmptyExplicit.setActive(["mcp__Z"]);
+  const editedEmpty = optsEmpty.selectedTools.length !== startEmpty.length
+    || optsEmpty.selectedTools.some((n, i) => n !== startEmpty[i]);
+  assert.equal(editedEmpty, true);
+  assert.deepEqual(optsEmpty.selectedTools, [], "explicit selectedTools=[] must remain [] even when live tools matched [] then added Z");
+
+  // 9d. Late-activating pruned X is pruned by prepareLoadout microtask before a later hook snapshots active tools
+  const hPruneMicro = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__X"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: [],
+    prunedDeferred: ["mcp__X"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): none. "
+      + "Pruned 1 idle deferred tool(s); use tool_search if needed.",
+  });
+  hPruneMicro.handlers.get("session_start")!({}, hPruneMicro.ctx);
+  hPruneMicro.handlers.get("before_agent_start")!({ systemPromptOptions: { selectedTools: [...hPruneMicro.getActive()] } }, hPruneMicro.ctx);
+  hPruneMicro.tools.push({ name: "mcp__X", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hPruneMicro.setActive(["read", "tool_search", "mcp__X"]);
+  await Promise.resolve();
+  assert.deepEqual(hPruneMicro.getActive(), ["read", "tool_search"],
+    "prepareLoadout microtask must prune late-activating pruned mcp__X before subsequent hooks or loadout snapshot");
+
+  // 9e. agent_start reconciles the persisted retention notice against the actual declared active tools
+  const hNoticeSync = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__Y"],
+    prunedDeferred: [],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+  });
+  hNoticeSync.handlers.get("session_start")!({}, hNoticeSync.ctx);
+  hNoticeSync.tools.push({ name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hNoticeSync.handlers.get("before_agent_start")!({ systemPromptOptions: { selectedTools: ["read", "tool_search"] } }, hNoticeSync.ctx);
+  // Suppose Pi's final loadout omitted mcp__Y (e.g. explicit selectedTools or image-await snapshot)
+  hNoticeSync.setActive(["read", "tool_search"]);
+  hNoticeSync.handlers.get("agent_start")!({}, hNoticeSync.ctx);
+  const syncedWire = hNoticeSync.handlers.get("context_with_system")!({
+    messages: [
+      { role: "system", content: "base", toolsAdded: [mkTool("read"), mkTool("tool_search"), mkTool("mcp__Y")], timestamp: 1 },
+      { role: "compactionSummary", summary: "handoff", tokensBefore: 100, timestamp: 2 },
+    ],
+  }, hNoticeSync.ctx);
+  const syncedSummary = syncedWire?.messages[1]?.summary ?? "handoff";
+  assert.doesNotMatch(syncedSummary, /Active now.*mcp__Y/,
+    "agent_start notice sync must ensure the post-compaction notice never claims mcp__Y is active when Turn 1 omitted it");
+
+  // 9f. Tool-free run (active=[]) skips context activation & preserves Turn-1 notice; unallowed pruned X is never kept in keepLeadingTools
+  const hToolFree = runHarness({
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__X", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: ["mcp__Y"],
+    prunedDeferred: ["mcp__X"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): mcp__Y.",
+  });
+  hToolFree.handlers.get("session_start")!({}, hToolFree.ctx);
+  hToolFree.handlers.get("before_agent_start")!({ systemPromptOptions: { selectedTools: [] } }, hToolFree.ctx);
+  hToolFree.setActive([]);
+  hToolFree.handlers.get("agent_start")!({}, hToolFree.ctx);
+  hToolFree.tools.push({ name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hToolFree.handlers.get("context")!({ messages: [] }, hToolFree.ctx);
+  assert.deepEqual(hToolFree.getActive(), [], "context must not activate mcp__Y during an explicitly tool-free turn");
+  // Unallowed pruned X accidentally active at agent_start must NOT be persisted into keepLeadingTools
+  hToolFree.handlers.get("agent_end")!({}, hToolFree.ctx);
+  hToolFree.tools.push({ name: "mcp__X", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} });
+  hToolFree.setActive(["tool_search", "mcp__X"]);
+  hToolFree.handlers.get("agent_start")!({}, hToolFree.ctx);
+  const latestRetention = hToolFree.entries.filter(e => e.customType === TOOL_RETENTION_ENTRY).at(-1)?.data;
+  assert.ok(!latestRetention?.keepLeadingTools?.includes("mcp__X"),
+    "pruned mcp__X without an explicit override must never be persisted into keepLeadingTools");
+
+  // 10. Unfulfilled CLI override (--tools +mcp__Y while offline for Turn 1) must NOT be persisted as retention on next restart without +mcp__Y
+  const hNoPersistCli = runHarness({
+    argv: ["--tools", "+mcp__Y"],
+    initialActive: ["read", "tool_search"],
+    recordedTools: ["read", "tool_search", "mcp__Y"],
+    tools: [
+      { name: "read", exposure: "direct", sourceInfo: { path: "/builtin" }, parameters: {} },
+      { name: "tool_search", exposure: "direct", sourceInfo: { path: OWNED_TOOL_SEARCH_ENTRY }, parameters: {} },
+    ],
+    retainedDeferred: [],
+    prunedDeferred: ["mcp__Y"],
+    notice: "[active deferred tools] Active now (call directly, no tool_search needed): none. "
+      + "Pruned 1 idle deferred tool(s); use tool_search if needed.",
+  });
+  hNoPersistCli.handlers.get("session_start")!({}, hNoPersistCli.ctx);
+  // Turn 1 completes while mcp__Y stayed offline; now restart WITHOUT --tools +mcp__Y while mcp__Y IS online.
+  hNoPersistCli.entries.push({
+    id: "m1", type: "message", parentId: hNoPersistCli.entries.at(-1)?.id ?? null, timestamp: "2026-01-01T00:01:00Z",
+    message: { role: "user", content: "hi", timestamp: 20 },
+  });
+  const restartHandlers = new Map<string, (...args: any[]) => any>();
+  let restartActive = ["read", "tool_search"];
+  const restartTools = [
+    ...hNoPersistCli.tools,
+    { name: "mcp__Y", exposure: "deferred", sourceInfo: { path: "/mcp" }, parameters: {} },
+  ];
+  createToolSearchExtension({ getArgv: () => [] })({
+    on: (name: string, fn: any) => restartHandlers.set(name, fn),
+    registerTool() {},
+    getAllTools: () => [...restartTools],
+    getActiveTools: () => [...restartActive],
+    setActiveTools: (next: string[]) => { restartActive = [...next]; },
+  } as any);
+  restartHandlers.get("session_start")!({}, hNoPersistCli.ctx);
+  assert.deepEqual(restartActive, ["read", "tool_search"],
+    "unfulfilled one-time --tools +mcp__Y override must not persist into pendingRetained across a restart without +mcp__Y");
+
+  // Direct unit check on parseResumeToolFlags (replacement semantics for repeated --tools / --exclude-tools)
+  const flags = parseResumeToolFlags([
+    "--tools", "read,tool_search", "--tools=+a,-b", "--exclude-tools", "x,y", "--exclude-tools", "c,mcp__noisy__*",
+  ]);
+  assert.equal(flags.allowlist, undefined);
+  assert.ok(flags.adds.has("a") && flags.removes.has("b") && flags.removes.has("c"));
+  assert.equal(flags.removes.has("x"), false);
+  assert.equal(flags.matchesExclude?.("x"), false);
+  assert.equal(flags.matchesExclude?.("mcp__noisy__foo"), true);
+  assert.equal(flags.matchesExclude?.("mcp__good__foo"), false);
+});

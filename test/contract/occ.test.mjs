@@ -60,7 +60,10 @@ async function host(
   const installedSettings = installed ? JSON.parse(readFileSync(join(installed, "settings.json"), "utf8")) : {};
   if (installed) installedSettings.packages = installedSettings.packages.map(source => resolve(installed, source));
   writeFileSync(join(dir, "settings.json"), JSON.stringify(installedSettings));
-  writeFileSync(join(dir, "metis-pi.toml"), stringify({ ContextCompaction: { enabled: textCompaction }, contextPrune: encodePruneConfig({
+  writeFileSync(join(dir, "metis-pi.toml"), stringify({
+    ContextCompaction: { enabled: textCompaction },
+    goal: { judge: { enabled: false } },
+    contextPrune: encodePruneConfig({
     enabled: true, opportunisticCompaction: true, minBatchChars: 5000, pruneOn,
     // Isolate native/OCC ownership unless this fixture explicitly supplies a
     // local-summary provider; the shipped pressure default now admits it.

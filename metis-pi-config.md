@@ -11,13 +11,30 @@ Metis 偏好只存全局 `<agentDir>/metis-pi.toml`（默认 `~/.pi/agent`，跟
 - 显示/快捷键/入口变更重载或重启；执行在 run 边界、LSP 每次调用、MCP `/mcp reload`、动态指令下一正式 run 生效，后端设置须安全重启 daemon。`/execution`、`/pruner settings`、`/websearch`、`/curator` 保存同一个全局文件。
 - TOML 没有 null；autoBudgetThreshold/budgetTurnDelta/frontierGapThresholdTokens 用布尔 false 表示关闭，maxImagesPerRequest=false 表示采用 API 默认。其他类型错误由各模块回退或报错，配置文件保持原样。
 
-## `[goal]`
+## `[goal]` 与 `[goal.judge]`
 
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
 | `autoCompactOnOpenAISafetyRefusal` | `true` | Goal 活跃且 OpenAI 最终返回明确网络安全风险错误时，自动压缩上下文并提示 Agent 用更安全的方式续跑。连续三次恢复都在随后五个请求内再次被拦截后，下一次命中将 Goal 标记为 `blocked`。 |
+| `maxRounds` | `50` | 单次 Goal 启动或 `/goal resume` 后的最大自动续跑轮次；`0` 表示不限制轮次，达上限自动 `pause`。 |
+| `judge.enabled` | `true` | 启用独立持久只读监督 Judge，每轮给出结构化 `verdict` / `reason` / `next_step`。 |
+| `judge.provider` / `judge.model` | `""` / `""` | 指定 Judge 使用的 provider 与模型 ID；任一项为空时回退当前会话主模型。 |
+| `judge.thinking` | `""` | Judge 推理等级（`""` / `off` / `minimal` / `low` / `medium` / `high` / `xhigh`）；空字符串沿用会话设置。 |
+| `judge.maxToolCalls` | `6` | 单次 Judge 裁决最多可执行的只读工具（`read`/`grep`/`find`/`ls`）调用次数。 |
+| `judge.timeoutMs` | `60000` | 单次 Judge 裁决超时上限（毫秒，最小 `1000`）。 |
+| `judge.maxParseFailures` | `3` | Judge 连续 JSON 解析失败达到该次数时自动 `pause`。 |
+| `judge.maxTransportFailures` | `5` | Judge 连续 API/传输失败达到该次数时自动 `pause`。 |
 
-只识别 `openai` / `openai-codex` 的明确错误，不把网络错误或超时当作安全拦截。原生重试尚未结束或用户中止时不触发；暂停、替换、清除目标会重置恢复计数。修改后 `/reload` 生效，失败处理见 [Goal 文档](docs/features/goal.md#openai-安全拦截恢复)。
+只识别 `openai` / `openai-codex` 的明确错误，不把网络错误或超时当作安全拦截。原生重试尚未结束或用户中止时不触发；暂停、替换、清除目标会重置恢复计数。修改后 `/reload` 生效，失败处理见 [Goal 文档](docs/features/goal.md#openai-安全拦截后的恢复)。
+
+## `[toolRetention]`
+
+| 字段 | 默认值 | 含义 |
+| --- | --- | --- |
+| `enabled` | `true` | 全局启用压缩边界 deferred 工具（含 MCP）保留与僵尸 schema 裁剪；覆盖普通会话与 Goal 会话。 |
+| `topK` | `5` | 保留上轮压缩窗口内调用频次最高的 `N` 个 deferred 工具（非负整数）。 |
+| `recencyTurns` | `2` | 额外保留压缩前最后 `N` 个回复轮次内刚调用或刚 `describe` 过的 deferred 工具（非负整数）。 |
+| `maxRetained` | `8` | 压缩后最多保留的 deferred 工具总数上限（合并频次、近轮与文本压缩 `<metis-keep-tools>` 推荐；常驻基础工具、`tool_search`、`codemode` 及活跃 Goal 的 `update_plan` 豁免）。 |
 
 ## `[appearance]` 及其子表
 

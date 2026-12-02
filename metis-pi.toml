@@ -20,6 +20,34 @@
 # OpenAI 明确返回网络安全风险拦截时，自动压缩上下文并提示 Agent 安全续跑。
 # 连续三次恢复均在随后五个请求内再次被拦截后，下一次命中将 Goal 标记为 blocked。
 autoCompactOnOpenAISafetyRefusal = true
+# 单次启动或 /goal resume 后的最大自动续跑轮次；0 表示不限轮次。
+maxRounds = 50
+
+# Goal 外部只读监督 Judge 配置；provider/model/thinking 为空字符串时自动回退当前会话模型。
+[goal.judge]
+enabled = true
+provider = ""
+model = ""
+thinking = ""
+# 每轮裁决允许 Judge 调用只读工具（read/grep/find/ls）的上限与单次超时（ms）。
+maxToolCalls = 6
+timeoutMs = 60000
+# 连续解析失败或 API 传输失败达到阈值时自动 pause，避免静默空转。
+maxParseFailures = 3
+maxTransportFailures = 5
+
+# =============================================================================
+# 压缩边界工具保留 / Tool retention
+# =============================================================================
+[toolRetention]
+# 全局默认启用（覆盖普通会话与 Goal 会话）；压缩后裁剪闲置 deferred 工具（含 MCP）。
+enabled = true
+# 保留上轮窗口调用频次最高的 N 个 deferred 工具（整数 >= 0）。
+topK = 5
+# 保留压缩前最后 N 个回复轮次内刚用过的 deferred 工具（整数 >= 0）。
+recencyTurns = 2
+# 压缩后最多保留的 deferred 工具总数上限（含文本压缩模型推荐；整数 >= 0）。
+maxRetained = 8
 
 # =============================================================================
 # 结构化提问 / Ask user question

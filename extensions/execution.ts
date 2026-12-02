@@ -29,9 +29,15 @@ export default function execution(pi: ExtensionAPI): void {
   const reasoning = createAutoReasoning(pi, () => runtime.config.tools.autoReasoning);
   pi.registerTool(reasoning.tool);
 
-  const offBusy = pi.events.on(METIS_EVENTS.executionStatus, (request) => {
+  const offBusy = pi.events?.on(METIS_EVENTS.executionStatus, (request) => {
     if (!isExecutionStatusRequest(request)) return;
-    request.busy ||= runtime.sessions.listSessions(0).some((session) => session.running);
+    const running = runtime.sessions.listSessions(0).filter((session) => session.running);
+    request.busy ||= running.length > 0;
+    if (Array.isArray(request.sessions)) {
+      for (const session of running) {
+        request.sessions.push({ id: session.id, command: session.command, startedAt: session.startedAt });
+      }
+    }
   });
   const refresh = (_event: unknown, ctx: ExtensionContext, forceCore = false) => {
     const config = readExecutionConfig();
@@ -46,7 +52,7 @@ export default function execution(pi: ExtensionAPI): void {
   pi.on("before_agent_start", (event, ctx) => { refresh(event, ctx); reasoning.begin(ctx); });
   pi.on("agent_end", (_event, ctx) => reasoning.settle(ctx));
   pi.on("session_shutdown", async (_event, ctx) => {
-    reasoning.settle(ctx); widget.shutdown(); offBusy();
+    reasoning.settle(ctx); widget.shutdown(); offBusy?.();
     await runtime.sessions.shutdown();
   });
   pi.registerCommand("execution", { description: "Configure metis execution tools", async handler(args, ctx) {

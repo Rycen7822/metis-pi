@@ -37,7 +37,9 @@ async function host(t, converted, reverse = false, wholePackage = false, lifecyc
   const config = { version: 1, notify: false, groups: [
     { id: "a", file: "A.md", include: ["a"] }, { id: "b", file: "B.md", include: ["b"] },
   ] };
-  writeFileSync(join(agentDir, "metis-pi.toml"), stringify({ dynamicAgents: { ...config, enabled: true },
+  writeFileSync(join(agentDir, "metis-pi.toml"), stringify({
+    dynamicAgents: { ...config, enabled: true },
+    ...(lifecycle.goal ? { goal: { judge: { enabled: false } } } : {}),
     ...(lifecycle.web ? { webAccess: {
       workflow: "summary-review", autoOpenBrowser: false, webSearch: { allowedProviders: ["exa"] },
     } } : {}),

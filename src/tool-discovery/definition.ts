@@ -128,7 +128,9 @@ function renderSummary(result: ToolSearchResult): string {
 }
 
 export function createToolSearchDefinition(
-  tools: SessionTools, onDescribe?: (tool: ToolInfo) => void,
+  tools: SessionTools,
+  onDescribe?: (tool: ToolInfo) => void,
+  onLoadout?: (registered: readonly string[]) => void,
 ): ToolDefinition<typeof parameters, ToolSearchResult> {
   return {
     name: TOOL_SEARCH_NAME,
@@ -147,6 +149,10 @@ export function createToolSearchDefinition(
     renderShell: "self",
     reachesTools: () => "all",
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    prepareLoadout(loadout) {
+      onLoadout?.(loadout.registered.map(tool => tool.name));
+      return undefined;
+    },
     async execute(_id, input) {
       return toolResult(discoveryResult(tools, input, onDescribe));
     },
