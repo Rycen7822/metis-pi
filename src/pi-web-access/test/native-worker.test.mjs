@@ -296,7 +296,7 @@ test("native worker fetch_and_extract enforces SSRF, extracts HTML in Rust, and 
 	const endpoint = process.platform === "win32"
 		? `\\\\.\\pipe\\metis-web-test-${process.pid}-${Date.now()}`
 		: join(sockDir, "web.sock");
-	const daemon = spawn(nativeBin, ["--serve-ipc", endpoint, "--idle-ms", "400", "--notify-ready"], {
+	const daemon = spawn(nativeBin, ["--serve-ipc", endpoint, "--idle-ms", "2000", "--notify-ready"], {
 		stdio: ["ignore", "pipe", "ignore"],
 	});
 	t.after(() => { try { daemon.kill(); } catch {} });

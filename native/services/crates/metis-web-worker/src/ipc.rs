@@ -212,17 +212,21 @@ fn verify_peer_uid(fd: std::os::unix::io::RawFd, expected_uid: libc::uid_t) -> b
 #[cfg(windows)]
 pub fn serve_ipc(endpoint: &str, idle_ms: u64, notify_ready: bool) -> io::Result<()> {
     use std::ffi::c_void;
+    use std::io::Read;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::io::{FromRawHandle, RawHandle};
     use std::ptr;
 
     const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
     const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
     const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
     const PIPE_WAIT: u32 = 0x0000_0000;
     const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
     const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_BROKEN_PIPE: u32 = 109;
+    const ERROR_NO_DATA: u32 = 232;
     const ERROR_IO_PENDING: u32 = 997;
     const ERROR_PIPE_CONNECTED: u32 = 535;
     const WAIT_OBJECT_0: u32 = 0;
@@ -258,9 +262,149 @@ pub fn serve_ipc(endpoint: &str, idle_ms: u64, notify_ready: bool) -> io::Result
             initial_state: i32,
             name: *const u16,
         ) -> *mut c_void;
+        fn ResetEvent(handle: *mut c_void) -> i32;
         fn WaitForSingleObject(handle: *mut c_void, ms: u32) -> u32;
+        fn ReadFile(
+            handle: *mut c_void,
+            buf: *mut u8,
+            len: u32,
+            read: *mut u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn WriteFile(
+            handle: *mut c_void,
+            buf: *const u8,
+            len: u32,
+            written: *mut u32,
+            overlapped: *mut Overlapped,
+        ) -> i32;
+        fn GetOverlappedResult(
+            handle: *mut c_void,
+            overlapped: *mut Overlapped,
+            transferred: *mut u32,
+            wait: i32,
+        ) -> i32;
         fn GetLastError() -> u32;
         fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    struct SharedPipeHandle {
+        handle: *mut c_void,
+    }
+    unsafe impl Send for SharedPipeHandle {}
+    unsafe impl Sync for SharedPipeHandle {}
+    impl Drop for SharedPipeHandle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+
+    struct OverlappedPipeIo {
+        pipe: Arc<SharedPipeHandle>,
+        event: *mut c_void,
+    }
+    unsafe impl Send for OverlappedPipeIo {}
+    impl OverlappedPipeIo {
+        fn new(pipe: Arc<SharedPipeHandle>) -> io::Result<Self> {
+            let event = unsafe { CreateEventW(ptr::null_mut(), 1, 0, ptr::null()) };
+            if event.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { pipe, event })
+        }
+    }
+    impl Drop for OverlappedPipeIo {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.event);
+            }
+        }
+    }
+
+    impl Read for OverlappedPipeIo {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let to_read = buf.len().min(u32::MAX as usize) as u32;
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: self.event,
+            };
+            let mut transferred: u32 = 0;
+            unsafe {
+                ResetEvent(self.event);
+                if ReadFile(
+                    self.pipe.handle,
+                    buf.as_mut_ptr(),
+                    to_read,
+                    &mut transferred,
+                    &mut ov,
+                ) != 0
+                {
+                    return Ok(transferred as usize);
+                }
+                let err = GetLastError();
+                if err == ERROR_BROKEN_PIPE || err == ERROR_NO_DATA {
+                    return Ok(0);
+                }
+                if err != ERROR_IO_PENDING {
+                    return Err(io::Error::from_raw_os_error(err as i32));
+                }
+                if GetOverlappedResult(self.pipe.handle, &mut ov, &mut transferred, 1) != 0 {
+                    Ok(transferred as usize)
+                } else {
+                    let gerr = GetLastError();
+                    if gerr == ERROR_BROKEN_PIPE || gerr == ERROR_NO_DATA {
+                        Ok(0)
+                    } else {
+                        Err(io::Error::from_raw_os_error(gerr as i32))
+                    }
+                }
+            }
+        }
+    }
+
+    impl Write for OverlappedPipeIo {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let to_write = buf.len().min(u32::MAX as usize) as u32;
+            let mut ov = Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: self.event,
+            };
+            let mut transferred: u32 = 0;
+            unsafe {
+                ResetEvent(self.event);
+                if WriteFile(
+                    self.pipe.handle,
+                    buf.as_ptr(),
+                    to_write,
+                    &mut transferred,
+                    &mut ov,
+                ) != 0
+                {
+                    return Ok(transferred as usize);
+                }
+                let err = GetLastError();
+                if err != ERROR_IO_PENDING {
+                    return Err(io::Error::from_raw_os_error(err as i32));
+                }
+                if GetOverlappedResult(self.pipe.handle, &mut ov, &mut transferred, 1) != 0 {
+                    Ok(transferred as usize)
+                } else {
+                    Err(io::Error::from_raw_os_error(GetLastError() as i32))
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     let wide_name: Vec<u16> = std::ffi::OsStr::new(endpoint)
@@ -268,11 +412,18 @@ pub fn serve_ipc(endpoint: &str, idle_ms: u64, notify_ready: bool) -> io::Result
         .chain(std::iter::once(0))
         .collect();
 
-    let create_pipe = || -> io::Result<*mut c_void> {
+    let create_pipe = |first: bool| -> io::Result<*mut c_void> {
+        let open_mode = PIPE_ACCESS_DUPLEX
+            | FILE_FLAG_OVERLAPPED
+            | if first {
+                FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                0
+            };
         let h = unsafe {
             CreateNamedPipeW(
                 wide_name.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                open_mode,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 64 * 1024,
@@ -282,13 +433,20 @@ pub fn serve_ipc(endpoint: &str, idle_ms: u64, notify_ready: bool) -> io::Result
             )
         };
         if h.is_null() || h as isize == INVALID_HANDLE_VALUE {
-            Err(io::Error::last_os_error())
+            let err = unsafe { GetLastError() };
+            if first && err == ERROR_ACCESS_DENIED {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("another metis_web_worker daemon is already serving {endpoint}"),
+                ));
+            }
+            Err(io::Error::from_raw_os_error(err as i32))
         } else {
             Ok(h)
         }
     };
 
-    let mut next_pipe = create_pipe()?;
+    let mut next_pipe = create_pipe(true)?;
     if notify_ready {
         let mut stdout = io::stdout().lock();
         let _ = writeln!(stdout, "READY {}", std::process::id());
@@ -333,16 +491,24 @@ pub fn serve_ipc(endpoint: &str, idle_ms: u64, notify_ready: bool) -> io::Result
                     {
                         unsafe {
                             CancelIo(next_pipe);
+                            let mut ignored = 0u32;
+                            GetOverlappedResult(next_pipe, &mut ov, &mut ignored, 1);
                         }
                         break false;
                     }
                     let wait = unsafe { WaitForSingleObject(event, 50) };
                     if wait == WAIT_OBJECT_0 {
-                        break true;
+                        let mut ignored = 0u32;
+                        let done = unsafe {
+                            GetOverlappedResult(next_pipe, &mut ov, &mut ignored, 0) != 0
+                        };
+                        break done;
                     }
                     if wait != WAIT_TIMEOUT {
                         unsafe {
                             CancelIo(next_pipe);
+                            let mut ignored = 0u32;
+                            GetOverlappedResult(next_pipe, &mut ov, &mut ignored, 1);
                         }
                         break false;
                     }
@@ -361,28 +527,27 @@ pub fn serve_ipc(endpoint: &str, idle_ms: u64, notify_ready: bool) -> io::Result
             break;
         }
 
-        let client_pipe = next_pipe;
-        next_pipe = match create_pipe() {
+        let client_pipe = Arc::new(SharedPipeHandle { handle: next_pipe });
+        next_pipe = match create_pipe(false) {
             Ok(h) => h,
             Err(_) => {
-                unsafe {
-                    CloseHandle(client_pipe);
-                }
+                drop(client_pipe);
                 break;
             }
         };
 
-        let file = unsafe { std::fs::File::from_raw_handle(client_pipe as RawHandle) };
-        let writer_file = match file.try_clone() {
-            Ok(f) => f,
-            Err(_) => continue,
+        let Ok(pipe_reader) = OverlappedPipeIo::new(Arc::clone(&client_pipe)) else {
+            continue;
+        };
+        let Ok(pipe_writer) = OverlappedPipeIo::new(client_pipe) else {
+            continue;
         };
         let conn_tracker = Arc::clone(&tracker);
         let _ = thread::Builder::new()
             .name("web-ipc-conn".into())
             .spawn(move || {
-                let reader = BufReader::with_capacity(64 * 1024, file);
-                let writer = BufWriter::with_capacity(64 * 1024, writer_file);
+                let reader = BufReader::with_capacity(64 * 1024, pipe_reader);
+                let writer = BufWriter::with_capacity(64 * 1024, pipe_writer);
                 serve_connection(reader, writer, &conn_tracker);
             });
     }
