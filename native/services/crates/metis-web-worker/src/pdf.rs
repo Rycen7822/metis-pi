@@ -201,6 +201,7 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
 
         let fonts = doc.load_page_fonts(resources.as_ref());
         let xobjects = doc.load_page_xobjects(resources.as_ref());
+        let has_actual_text_props = doc.resources_have_actual_text(resources.as_ref());
 
         let Some(contents_obj) = page_dict.get(b"Contents".as_slice()).cloned() else {
             continue;
@@ -221,6 +222,7 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
                 0,
                 None,
                 &mut active_forms,
+                has_actual_text_props,
             );
             if doc.saw_unsupported_filter || doc.saw_stream_error {
                 break;
@@ -932,6 +934,29 @@ impl<'a> PdfDoc<'a> {
         out
     }
 
+    fn resources_have_actual_text(&mut self, resources: Option<&PdfObj>) -> bool {
+        let Some(res_dict) = resources.and_then(PdfObj::as_dict) else {
+            return false;
+        };
+        let Some(props_entry) = res_dict.get(b"Properties".as_slice()).cloned() else {
+            return false;
+        };
+        let Some(props_obj) = self.resolve(&props_entry, 0) else {
+            return true;
+        };
+        let Some(props_dict) = props_obj.as_dict().cloned() else {
+            return false;
+        };
+        for (_, val) in props_dict {
+            match self.resolve(&val, 0) {
+                Some(PdfObj::Dict(d)) if d.contains_key(b"ActualText".as_slice()) => return true,
+                None => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn parse_font_info(&mut self, fdict: &BTreeMap<Vec<u8>, PdfObj>) -> FontInfo {
         let mut info = FontInfo::default();
 
@@ -1022,6 +1047,7 @@ impl<'a> PdfDoc<'a> {
         form_depth: usize,
         initial_font: Option<FontInfo>,
         active_forms: &mut Vec<u32>,
+        has_actual_text_props: bool,
     ) -> String {
         let mut out = String::new();
         let mut operands: Vec<PdfObj> = Vec::new();
@@ -1221,6 +1247,8 @@ impl<'a> PdfDoc<'a> {
                                                         (!local_fonts.is_empty()).then(|| fonts.overlay(&local_fonts));
                                                     let form_xobjects_overlay = (!local_xobjects.is_empty())
                                                         .then(|| xobjects.overlay(&local_xobjects));
+                                                    let form_has_actual_text = has_actual_text_props
+                                                        || self.resources_have_actual_text(form_res.as_ref());
                                                     if let Some(num) = form_obj_num {
                                                         active_forms.push(num);
                                                     }
@@ -1231,6 +1259,7 @@ impl<'a> PdfDoc<'a> {
                                                         form_depth + 1,
                                                         current_font.clone(),
                                                         active_forms,
+                                                        form_has_actual_text,
                                                     );
                                                     if form_obj_num.is_some() {
                                                         active_forms.pop();
@@ -1252,6 +1281,17 @@ impl<'a> PdfDoc<'a> {
                                 }
                             } else {
                                 self.saw_stream_error = true;
+                            }
+                        }
+                        b"BDC" => {
+                            let uses_actual_text = match operands.last() {
+                                Some(PdfObj::Dict(d)) => d.contains_key(b"ActualText".as_slice()),
+                                Some(PdfObj::Name(_)) => has_actual_text_props,
+                                _ => false,
+                            };
+                            if uses_actual_text {
+                                self.saw_stream_error = true;
+                                break;
                             }
                         }
                         _ => {}
@@ -1552,6 +1592,8 @@ fn decode_winansi_byte(b: u8) -> char {
     }
 }
 
+// Matches PDF.js / unpdf MacRomanEncoding: ISO 32000-1 Annex D (0xDB = currency, 0xCA = space)
+// plus the 15 Mac OS Roman additions (ISO 32000-1 Table 115, e.g. 0xB9 = pi) for reader parity.
 const MAC_ROMAN_HIGH: [char; 128] = [
     '\u{00C4}', '\u{00C5}', '\u{00C7}', '\u{00C9}', '\u{00D1}', '\u{00D6}', '\u{00DC}', '\u{00E1}',
     '\u{00E0}', '\u{00E2}', '\u{00E4}', '\u{00E3}', '\u{00E5}', '\u{00E7}', '\u{00E9}', '\u{00E8}',
@@ -2984,7 +3026,8 @@ mod tests {
         );
         let res_mac = extract_pdf(&pdf_mac, 10);
         assert!(res_mac.supported);
-        // ISO 32000-1 Annex D MacRomanEncoding maps 0xDB (\333) to currency (U+00A4), 0xB9 (\271) to pi (U+03C0).
+        // 0xDB (\333) follows ISO 32000-1 Annex D currency (U+00A4);
+        // 0xB9 (\271) follows the PDF.js / Mac OS Roman Table 115 addition pi (U+03C0).
         assert_eq!(res_mac.text, "Price: \u{00A4}10 Pi: \u{03C0}");
 
         let diff_stream = b"BT /F1 12 Tf (Letter: A) Tj ET";
@@ -3055,5 +3098,45 @@ mod tests {
         let pdf_dag = build_pdf(&objs, None);
         let res_dag = extract_pdf(&pdf_dag, 10);
         assert!(!res_dag.supported, "exponential Form XObject DAG must hit budget and fall back");
+    }
+
+    #[test]
+    fn falls_back_on_marked_content_actual_text_replacements() {
+        let stream_obj = |body: &[u8]| {
+            let mut v = format!("<< /Length {} >>\nstream\n", body.len()).into_bytes();
+            v.extend_from_slice(body);
+            v.extend_from_slice(b"\nendstream");
+            v
+        };
+        let inline_stream = b"BT /F1 12 Tf /Span << /ActualText (correct) >> BDC (wrong) Tj EMC ET";
+        let pdf_inline = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+                stream_obj(inline_stream),
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            ],
+            None,
+        );
+        assert!(!extract_pdf(&pdf_inline, 10).supported);
+
+        let named_stream = b"BT /F1 12 Tf /Span /MC0 BDC (wrong) Tj EMC ET";
+        let pdf_named = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                concat!(
+                    "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> ",
+                    "/Properties << /MC0 << /ActualText (correct) >> >> >> /Contents 4 0 R >>"
+                )
+                .as_bytes()
+                .to_vec(),
+                stream_obj(named_stream),
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            ],
+            None,
+        );
+        assert!(!extract_pdf(&pdf_named, 10).supported);
     }
 }

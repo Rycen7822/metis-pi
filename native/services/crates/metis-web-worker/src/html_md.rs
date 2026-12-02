@@ -129,6 +129,7 @@ pub fn extract_html(html: &str, base_url: &str, link_header: Option<&str>) -> Ht
         dom: &dom,
         base_url: document_base.as_ref(),
         selected_root: root,
+        depth_exceeded: false,
     };
     ctx.render_block_children(root, &mut rendered, 0, 0);
 
@@ -142,7 +143,8 @@ pub fn extract_html(html: &str, base_url: &str, link_header: Option<&str>) -> Ht
     };
 
     let utf16_len = content.encode_utf16().count();
-    let useful = utf16_len >= MIN_USEFUL_CONTENT && !is_placeholder_content(&content);
+    let useful =
+        !ctx.depth_exceeded && utf16_len >= MIN_USEFUL_CONTENT && !is_placeholder_content(&content);
 
     HtmlExtractResult {
         title,
@@ -1219,7 +1221,7 @@ fn has_hidden_inline_style(style: &str) -> bool {
     false
 }
 
-fn is_boilerplate_element(dom: &Dom, id: usize, selected_root: usize) -> bool {
+fn is_non_header_boilerplate(dom: &Dom, id: usize, selected_root: usize) -> bool {
     if id == selected_root {
         return false;
     }
@@ -1252,44 +1254,44 @@ fn is_boilerplate_element(dom: &Dom, id: usize, selected_root: usize) -> bool {
     }
 
     let class_id = combined_class_id(dom, id);
-    if !class_id.is_empty() && looks_like_boilerplate(&class_id) && !looks_like_content(&class_id) {
-        return true;
-    }
-
-    // Page-level <header> with high link density and no long paragraphs is usually site chrome.
-    // Semantic headers inside a selected <main>/<article> (or containing a heading) are kept
-    // while their nested <nav> elements are filtered separately.
-    if tag == "header" {
-        let inside_article = matches!(dom.tag(selected_root), Some("main" | "article"))
-            || dom
-                .attr(selected_root, "role")
-                .is_some_and(|r| r.trim().eq_ignore_ascii_case("main"));
-        if inside_article || has_heading_descendant(dom, id, 0) {
-            return false;
-        }
-        let (text_len, link_len) = measure_text_and_links(dom, id, id, false, 0);
-        if text_len == 0 || (text_len < 300 && (link_len as f64 / text_len as f64) > 0.45) {
-            return true;
-        }
-    }
-
-    false
+    !class_id.is_empty() && looks_like_boilerplate(&class_id) && !looks_like_content(&class_id)
 }
 
-fn has_heading_descendant(dom: &Dom, id: usize, depth: usize) -> bool {
+fn is_boilerplate_element(dom: &Dom, id: usize, selected_root: usize) -> bool {
+    if is_non_header_boilerplate(dom, id, selected_root) {
+        return true;
+    }
+    if id == selected_root || dom.tag(id) != Some("header") {
+        return false;
+    }
+    // Preserve headers carrying a visible article heading or substantive non-nav prose;
+    // nested <nav> chrome inside a kept header is still filtered separately during traversal.
+    if has_visible_heading(dom, id, 0) {
+        return false;
+    }
+    let (text_len, link_len) = measure_text_and_links(dom, id, id, false, 0);
+    text_len == 0 || (text_len < 300 && (link_len as f64 / text_len as f64) > 0.45)
+}
+
+fn has_visible_heading(dom: &Dom, id: usize, depth: usize) -> bool {
     if depth >= MAX_DEPTH || is_explicitly_hidden(dom, id) {
         return false;
     }
     for &child in &dom.nodes[id].children {
+        if is_explicitly_hidden(dom, child) {
+            continue;
+        }
         if let Some(tag) = dom.tag(child) {
             if matches!(tag, "nav" | "footer" | "aside") {
                 continue;
             }
-            if matches!(tag, "h1" | "h2" | "h3") {
+            if matches!(tag, "h1" | "h2" | "h3")
+                && !collect_visible_text(dom, child).trim().is_empty()
+            {
                 return true;
             }
         }
-        if has_heading_descendant(dom, child, depth + 1) {
+        if has_visible_heading(dom, child, depth + 1) {
             return true;
         }
     }
@@ -1531,10 +1533,12 @@ fn measure_text_and_links(
     check_boilerplate: bool,
     depth: usize,
 ) -> (usize, usize) {
-    if depth >= MAX_DEPTH
-        || is_explicitly_hidden(dom, id)
-        || (check_boilerplate && is_boilerplate_element(dom, id, selected_root))
-    {
+    let skip_boilerplate = if check_boilerplate {
+        is_boilerplate_element(dom, id, selected_root)
+    } else {
+        is_non_header_boilerplate(dom, id, selected_root)
+    };
+    if depth >= MAX_DEPTH || is_explicitly_hidden(dom, id) || skip_boilerplate {
         return (0, 0);
     }
     match &dom.nodes[id].kind {
@@ -1642,6 +1646,7 @@ struct RenderCtx<'a> {
     dom: &'a Dom,
     base_url: Option<&'a Url>,
     selected_root: usize,
+    depth_exceeded: bool,
 }
 
 impl<'a> RenderCtx<'a> {
@@ -1682,6 +1687,9 @@ impl<'a> RenderCtx<'a> {
         depth: usize,
     ) {
         if depth >= MAX_DEPTH {
+            if !self.dom.nodes[id].children.is_empty() {
+                self.depth_exceeded = true;
+            }
             return;
         }
         for &child in &self.dom.nodes[id].children {
@@ -1697,10 +1705,13 @@ impl<'a> RenderCtx<'a> {
         depth: usize,
         in_inline: bool,
     ) {
-        if depth >= MAX_DEPTH
-            || is_explicitly_hidden(self.dom, id)
+        if is_explicitly_hidden(self.dom, id)
             || is_boilerplate_element(self.dom, id, self.selected_root)
         {
+            return;
+        }
+        if depth >= MAX_DEPTH {
+            self.depth_exceeded = true;
             return;
         }
 
@@ -1823,6 +1834,9 @@ impl<'a> RenderCtx<'a> {
 
     fn render_inline_children(&mut self, id: usize, out: &mut String, depth: usize) {
         if depth >= MAX_DEPTH {
+            if !self.dom.nodes[id].children.is_empty() {
+                self.depth_exceeded = true;
+            }
             return;
         }
         for &child in &self.dom.nodes[id].children {
@@ -1952,6 +1966,9 @@ impl<'a> RenderCtx<'a> {
         depth: usize,
     ) {
         if depth >= MAX_DEPTH {
+            if !self.dom.nodes[id].children.is_empty() {
+                self.depth_exceeded = true;
+            }
             return;
         }
         let mut num: i64 = if ordered {
@@ -2114,6 +2131,9 @@ fn collect_table_rows(
     depth: usize,
 ) {
     if depth >= MAX_DEPTH {
+        if !ctx.dom.nodes[id].children.is_empty() {
+            ctx.depth_exceeded = true;
+        }
         return;
     }
     for &child in &ctx.dom.nodes[id].children {
@@ -2562,6 +2582,8 @@ nested fence
                 "<p>Subtitle deck summary.</p>",
                 "<nav><a href=\"/\">Home</a> <a href=\"/docs\">Docs</a></nav>",
                 "</header>",
+                "<header><a href=\"/p1\">BannerOne</a> <a href=\"/p2\">BannerTwo</a> <a href=\"/p3\">BannerThree</a></header>",
+                "<header><h1 hidden>HiddenTitle</h1><a href=\"/h1\">HiddenLinkA</a> <a href=\"/h2\">HiddenLinkB</a></header>",
                 "<p>{}</p>",
                 "</main></body></html>"
             ),
@@ -2572,5 +2594,23 @@ nested fence
         assert!(res.content.contains("Article Heading"));
         assert!(res.content.contains("Subtitle deck summary."));
         assert!(!res.content.contains("[Home](https://example.com/)"));
+        assert!(!res.content.contains("BannerOne"));
+        assert!(!res.content.contains("HiddenLinkA"));
+    }
+
+    #[test]
+    fn marks_html_unsuccessful_when_render_depth_cap_is_reached() {
+        let intro = "Substantial introductory technical paragraph text for testing depth caps. ".repeat(14);
+        let deep_open = "<div>".repeat(130);
+        let deep_close = "</div>".repeat(130);
+        let html = format!(
+            concat!(
+                "<!doctype html><html><head><title>Deep</title></head><body>",
+                "<main><p>{}</p>{}<p>FINAL_TAIL</p>{}</main></body></html>"
+            ),
+            intro, deep_open, deep_close
+        );
+        let res = extract_html(&html, "https://example.com/deep", None);
+        assert!(!res.useful, "render depth cap exhaustion must fall back to JS extractor");
     }
 }
