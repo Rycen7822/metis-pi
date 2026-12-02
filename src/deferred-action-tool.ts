@@ -6,7 +6,7 @@ import { Type } from "typebox";
 
 export type ActionTool = ToolDefinition<any, any>;
 
-const registeredActionSignatures = new Map<string, Map<string, string>>();
+const registeredActionMaps = new Map<string, ReadonlyMap<string, ActionTool>>();
 
 function compactSchemaType(schema: unknown): string {
   if (!schema || typeof schema !== "object") return "any";
@@ -47,11 +47,12 @@ export function formatDeferredActionSignatures(
   const lines: string[] = [];
   let bytes = 0;
   for (const [toolName, actions] of hotActions) {
-    const catalog = registeredActionSignatures.get(toolName);
+    const catalog = registeredActionMaps.get(toolName);
     if (!catalog) continue;
     for (const action of actions) {
-      const line = catalog.get(action);
-      if (!line) continue;
+      const definition = catalog.get(action);
+      if (!definition) continue;
+      const line = formatActionSignature(toolName, action, definition.parameters);
       const cost = Buffer.byteLength(line) + (lines.length ? 1 : 0);
       if (bytes + cost > maxBytes) return lines.join("\n");
       lines.push(line);
@@ -66,11 +67,7 @@ export function createDeferredActionTool(
   description: string,
   actions: ReadonlyMap<string, ActionTool>,
 ) {
-  const signatures = new Map<string, string>();
-  for (const [actionName, definition] of actions) {
-    signatures.set(actionName, formatActionSignature(name, actionName, definition.parameters));
-  }
-  registeredActionSignatures.set(name, signatures);
+  registeredActionMaps.set(name, actions);
   const names = [...actions.keys()];
   const parameters = Type.Object({
     action: Type.Unsafe<string>({ type: "string", enum: ["describe", ...names] }),

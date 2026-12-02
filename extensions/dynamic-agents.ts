@@ -35,6 +35,7 @@ export default function dynamicAgents(pi: ExtensionAPI): void {
   let initialized = false;
   let initPromise: Promise<void> | undefined;
   let generation = 0;
+  let branchHasState: boolean | undefined;
   let pendingSession: { type: "session_start" | "session_tree"; event: unknown; ctx: ExtensionContext } | undefined;
 
   const runHandlers = proxy.run;
@@ -67,7 +68,8 @@ export default function dynamicAgents(pi: ExtensionAPI): void {
       return;
     }
     pendingSession = { type: "session_start", event, ctx };
-    if (isConfigured() || hasBranchState(ctx)) {
+    branchHasState = hasBranchState(ctx);
+    if (isConfigured() || branchHasState) {
       await ensureInitialized();
     }
   });
@@ -78,13 +80,15 @@ export default function dynamicAgents(pi: ExtensionAPI): void {
       return;
     }
     pendingSession = { type: "session_tree", event, ctx };
-    if (isConfigured() || hasBranchState(ctx)) {
+    branchHasState = hasBranchState(ctx);
+    if (isConfigured() || branchHasState) {
       await ensureInitialized();
     }
   });
   pi.on("before_agent_start", async (event, ctx) => {
     if (!initialized) {
-      if (!isConfigured() && !hasBranchState(ctx)) return;
+      const hasState = branchHasState ?? (branchHasState = hasBranchState(ctx));
+      if (!isConfigured() && !hasState) return;
       await ensureInitialized();
     }
     await runHandlers("before_agent_start", event, ctx);
@@ -98,6 +102,7 @@ export default function dynamicAgents(pi: ExtensionAPI): void {
   });
   pi.on("session_shutdown", () => {
     generation++;
+    branchHasState = undefined;
     pendingSession = undefined;
   });
 

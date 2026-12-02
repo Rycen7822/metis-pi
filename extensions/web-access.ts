@@ -95,13 +95,20 @@ export default function webAccess(pi: ExtensionAPI): void {
         });
         actions.clear();
         for (const [key, value] of loadedActions) actions.set(key, value);
-        initialized = true;
-        if (pendingSession && generation === startEpoch) {
-          const session = pendingSession;
-          pendingSession = undefined;
-          await runHandlers(session.type, session.event, session.ctx);
-          const calls = pendingToolCalls.splice(0);
-          for (const call of calls) await runHandlers("tool_call", call.event, call.ctx);
+        try {
+          if (pendingSession && generation === startEpoch) {
+            const session = pendingSession;
+            pendingSession = undefined;
+            await runHandlers(session.type, session.event, session.ctx);
+          }
+          if (generation === startEpoch) {
+            while (pendingToolCalls.length > 0) {
+              const calls = pendingToolCalls.splice(0);
+              for (const call of calls) await runHandlers("tool_call", call.event, call.ctx);
+            }
+          }
+        } finally {
+          initialized = true;
         }
       })
       .catch((error) => {

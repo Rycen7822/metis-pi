@@ -1,3 +1,4 @@
+mod entities;
 mod html_md;
 mod pdf;
 mod ssrf;

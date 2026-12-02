@@ -20,6 +20,7 @@ import {
 } from "./binding/api.ts";
 
 export const MAX_FRAME_BYTES = 32 * 1024 * 1024;
+export const MAX_REQUEST_FRAME_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
 const MAX_STDERR_BYTES = 8 * 1024;
 const SHUTDOWN_SIGTERM_MS = 1_500;
@@ -75,6 +76,7 @@ interface DaemonProcess {
   stderrBytes: number;
   activeHandles: number;
   inFlightCreates: number;
+  shutdownWaiters: number;
   shutdownWhenDrained: boolean;
   shuttingDown: boolean;
   exited: boolean;
@@ -222,12 +224,19 @@ export class SearchDaemonClient {
   private readonly idleTimeoutMs: number;
   private readonly maxFrameBytes: number;
   private current: DaemonProcess | null = null;
+  private readonly retiring = new Set<DaemonProcess>();
   private nextRequestId = 1;
+  private handshakeSucceeded = false;
+  private startupFailed = false;
 
   constructor(binaryPath: string, options: DaemonClientOptions = {}) {
     this.binaryPath = binaryPath;
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.maxFrameBytes = options.maxFrameBytes ?? MAX_FRAME_BYTES;
+  }
+
+  get hasStartupFailed(): boolean {
+    return this.startupFailed && !this.handshakeSucceeded;
   }
 
   /** PID of the currently live daemon process, or null when idle/not spawned. */
@@ -248,6 +257,7 @@ export class SearchDaemonClient {
     try {
       proc = this.ensureProcess();
     } catch (error) {
+      if (!this.handshakeSucceeded) this.startupFailed = true;
       return err(error instanceof Error ? error.message : String(error));
     }
     proc.inFlightCreates++;
@@ -262,6 +272,7 @@ export class SearchDaemonClient {
         enableHomeDirScanning: Boolean(options.enableHomeDirScanning),
         followSymlinks: Boolean(options.followSymlinks),
       });
+      this.handshakeSucceeded = true;
       if (!outcome.ok) return err(outcome.error);
       const handle = (outcome.data as { handle?: unknown } | undefined)?.handle;
       if (typeof handle !== "number" || !Number.isSafeInteger(handle) || handle <= 0) {
@@ -274,6 +285,7 @@ export class SearchDaemonClient {
       this.updateRef(proc);
       return { ok: true, value: new DaemonFileFinder(this, proc, handle) };
     } catch (error) {
+      if (!this.handshakeSucceeded) this.startupFailed = true;
       return err(error instanceof Error ? error.message : String(error));
     } finally {
       proc.inFlightCreates = Math.max(0, proc.inFlightCreates - 1);
@@ -291,7 +303,8 @@ export class SearchDaemonClient {
     }
     const requestId = this.nextRequestId++;
     const payload = `${JSON.stringify({ request_id: requestId, op, params })}\n`;
-    if (Buffer.byteLength(payload, "utf8") > this.maxFrameBytes) {
+    const maxRequestBytes = Math.min(this.maxFrameBytes, MAX_REQUEST_FRAME_BYTES);
+    if (Buffer.byteLength(payload, "utf8") > maxRequestBytes) {
       return Promise.reject(new Error("Search request exceeds maximum transport frame size."));
     }
     if (!proc.child.stdin.writable) {
@@ -344,12 +357,23 @@ export class SearchDaemonClient {
     });
   }
 
-  /** Cleanly shut down the currently active daemon process, if any. */
+  /** Cleanly shut down the currently active and retiring daemon processes, if any. */
   async shutdown(): Promise<void> {
-    const proc = this.current;
-    if (!proc) return;
-    this.initiateShutdown(proc);
-    await proc.exitPromise;
+    const procs = new Set<DaemonProcess>(this.retiring);
+    if (this.current) procs.add(this.current);
+    if (procs.size === 0) return;
+    await Promise.all([...procs].map(async proc => {
+      this.initiateShutdown(proc);
+      if (proc.exited) return;
+      proc.shutdownWaiters++;
+      this.updateRef(proc);
+      try {
+        await proc.exitPromise;
+      } finally {
+        proc.shutdownWaiters = Math.max(0, proc.shutdownWaiters - 1);
+        this.updateRef(proc);
+      }
+    }));
   }
 
   private ensureProcess(): DaemonProcess {
@@ -373,6 +397,7 @@ export class SearchDaemonClient {
       stderrBytes: 0,
       activeHandles: 0,
       inFlightCreates: 0,
+      shutdownWaiters: 0,
       shutdownWhenDrained: false,
       shuttingDown: false,
       exited: false,
@@ -422,8 +447,7 @@ export class SearchDaemonClient {
 
   private updateRef(proc: DaemonProcess): void {
     const keepAlive = !proc.exited
-      && !proc.shuttingDown
-      && (proc.inFlightCreates > 0 || proc.pending.size > 0);
+      && (proc.shutdownWaiters > 0 || (!proc.shuttingDown && (proc.inFlightCreates > 0 || proc.pending.size > 0)));
     setProcessRef(proc.child, keepAlive);
   }
 
@@ -514,6 +538,7 @@ export class SearchDaemonClient {
   }
 
   private onProcessExit(proc: DaemonProcess, code: number | null, signal: NodeJS.Signals | null): void {
+    this.retiring.delete(proc);
     const stderr = Buffer.concat(proc.stderrChunks).toString("utf8").trim();
     const detail = signal ? `signal ${signal}` : `code ${code ?? "unknown"}`;
     const suffix = stderr ? `: ${stderr}` : "";
@@ -525,8 +550,9 @@ export class SearchDaemonClient {
   private initiateShutdown(proc: DaemonProcess): void {
     if (proc.exited || proc.shuttingDown) return;
     proc.shuttingDown = true;
+    this.retiring.add(proc);
     if (this.current === proc) this.current = null;
-    setProcessRef(proc.child, false);
+    this.updateRef(proc);
     try {
       if (proc.child.stdin.writable) {
         const payload = `${JSON.stringify({ request_id: this.nextRequestId++, op: "shutdown" })}\n`;
@@ -676,8 +702,14 @@ class DaemonFileFinder implements AsyncFileFinderApi {
 
 const clientGlobal = globalThis as typeof globalThis & {
   __metisSearchDaemonClientsV1?: Map<string, SearchDaemonClient>;
+  __metisSearchDaemonFailedBinsV1?: Set<string>;
 };
 const sharedClients = clientGlobal.__metisSearchDaemonClientsV1 ??= new Map<string, SearchDaemonClient>();
+const failedDaemonBins = clientGlobal.__metisSearchDaemonFailedBinsV1 ??= new Set<string>();
+
+export function isDaemonBinaryFailed(binaryPath: string): boolean {
+  return failedDaemonBins.has(binaryPath);
+}
 
 export function getSharedDaemonClient(binaryPath: string): SearchDaemonClient {
   let client = sharedClients.get(binaryPath);
@@ -688,11 +720,24 @@ export function getSharedDaemonClient(binaryPath: string): SearchDaemonClient {
   return client;
 }
 
-export function createDaemonFileFinderStatic(binaryPath: string): AsyncFileFinderStatic {
+export function createDaemonFileFinderStatic(
+  binaryPath: string,
+  loadFallback?: () => Promise<AsyncFileFinderStatic>,
+): AsyncFileFinderStatic {
   const client = getSharedDaemonClient(binaryPath);
   return {
-    create(options: InitOptions): Promise<Result<AsyncFileFinderApi>> {
-      return client.create(options);
+    async create(options: InitOptions): Promise<Result<AsyncFileFinderApi>> {
+      if (loadFallback && failedDaemonBins.has(binaryPath)) {
+        return (await loadFallback()).create(options);
+      }
+      const res = await client.create(options);
+      if (res.ok || !client.hasStartupFailed || !loadFallback) return res;
+      failedDaemonBins.add(binaryPath);
+      try {
+        return await (await loadFallback()).create(options);
+      } catch {
+        return res;
+      }
     },
   };
 }

@@ -13,8 +13,58 @@ use sha2::{Digest, Sha256};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(not(unix))]
 use std::io::{Seek, SeekFrom};
-#[cfg(not(unix))]
+#[cfg(all(not(unix), not(windows)))]
 use std::time::UNIX_EPOCH;
+
+#[cfg(windows)]
+fn windows_file_ino_and_mtime_ms(file: &File) -> io::Result<(u64, f64)> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        dw_file_attributes: u32,
+        ft_creation_time: FileTime,
+        ft_last_access_time: FileTime,
+        ft_last_write_time: FileTime,
+        dw_volume_serial_number: u32,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(handle: *mut c_void, info: *mut ByHandleFileInformation) -> i32;
+    }
+
+    let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle().cast::<c_void>(), &mut info) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let ino = ((info.n_file_index_high as u64) << 32) | (info.n_file_index_low as u64);
+    let ft = ((info.ft_last_write_time.dw_high_date_time as u64) << 32)
+        | (info.ft_last_write_time.dw_low_date_time as u64);
+    const WINDOWS_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    let mtime_ms = if ft >= WINDOWS_EPOCH_DIFF_100NS {
+        let delta = ft - WINDOWS_EPOCH_DIFF_100NS;
+        let sec = delta / 10_000_000;
+        let nsec = (delta % 10_000_000) * 100;
+        (sec as f64) * 1000.0 + (nsec as f64) / 1_000_000.0
+    } else {
+        0.0
+    };
+    Ok((ino, mtime_ms))
+}
 
 const STREAM_BUF_BYTES: usize = 64 * 1024;
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
@@ -429,7 +479,9 @@ pub fn condense_read_page(req: &ReadPageRequest) -> Result<ReadPageResult, BlobE
         meta.ino(),
         (meta.mtime() as f64) * 1000.0 + (meta.mtime_nsec() as f64) / 1_000_000.0,
     );
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let (ino, mtime_ms) = windows_file_ino_and_mtime_ms(&file)?;
+    #[cfg(all(not(unix), not(windows)))]
     let (ino, mtime_ms) = (
         0u64,
         meta.modified()

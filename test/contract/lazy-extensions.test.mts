@@ -505,3 +505,51 @@ test("concurrent session_start deduplicates condense init and shutdown-during-lo
   assert.equal(race.data.executionAfterShutdownTools, 0);
   assert.equal(race.data.retryAfterShutdownRestored, true);
 });
+
+test("lazy hydration refreshes compaction signatures and disabled dynamic-agents caches branch scan", (t) => {
+  const agentDir = temporaryDirectory(t, "metis-lazy-regress-");
+  writeFileSync(join(agentDir, "metis-pi.toml"), "[dynamicAgents]\nenabled = false\n");
+
+  const result = runLoaderProbe<{
+    hydratedSignature: string;
+    branchScans: number;
+  }>(`
+    const { Type } = await import("typebox");
+    const { createDeferredActionTool, formatDeferredActionSignatures } = await import(
+      new URL("src/deferred-action-tool.ts", rootUrl).href
+    );
+    const { placeholderAction } = await import(new URL("src/lazy-extension.ts", rootUrl).href);
+
+    const actions = new Map([["fetch", placeholderAction("lazy_demo", "fetch")]]);
+    createDeferredActionTool("lazy_demo", "Demo", actions);
+    actions.set("fetch", {
+      name: "fetch",
+      label: "fetch",
+      description: "Fetch URL",
+      parameters: Type.Object({ url: Type.String() }),
+      async execute() { return { content: [], details: {} }; },
+    });
+    const hydratedSignature = formatDeferredActionSignatures(new Map([["lazy_demo", ["fetch"]]]));
+
+    const handlers = new Map();
+    const pi = {
+      on(name, fn) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); return () => {}; },
+      registerCommand() {},
+    };
+    (await import(new URL("extensions/dynamic-agents.ts", rootUrl).href)).default(pi);
+    let branchScans = 0;
+    const ctx = {
+      sessionManager: {
+        getBranchMetadata() { branchScans++; return []; },
+      },
+    };
+    for (const fn of handlers.get("session_start") ?? []) await fn({ type: "session_start" }, ctx);
+    for (let i = 0; i < 5; i++) {
+      for (const fn of handlers.get("before_agent_start") ?? []) await fn({ type: "before_agent_start" }, ctx);
+    }
+    return { hydratedSignature, branchScans };
+  `, { PI_CODING_AGENT_DIR: agentDir });
+
+  assert.equal(result.data.hydratedSignature, '- lazy_demo(action="fetch", params={url*:string})');
+  assert.equal(result.data.branchScans, 1);
+});

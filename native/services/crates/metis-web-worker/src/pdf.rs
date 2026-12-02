@@ -123,6 +123,7 @@ struct PdfDoc<'a> {
     objstm_cache: HashMap<u32, HashMap<u32, PdfObj>>,
     total_decompressed: usize,
     saw_unsupported_filter: bool,
+    saw_stream_error: bool,
 }
 
 pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
@@ -139,6 +140,7 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
         objstm_cache: HashMap::new(),
         total_decompressed: 0,
         saw_unsupported_filter: false,
+        saw_stream_error: false,
     };
 
     doc.load_xref_and_trailer();
@@ -211,11 +213,9 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
         }
     }
 
-    if extracted_pages.is_empty() {
-        // Scanned PDF, unsupported font/filter, or unreadable stream -> let TS fall back to unpdf.
-        if had_any_content_stream || doc.saw_unsupported_filter {
-            return PdfExtractResult::unsupported(total_pages);
-        }
+    if doc.saw_unsupported_filter || doc.saw_stream_error || extracted_pages.is_empty() {
+        // Unsupported filter, undecodable stream, or scanned PDF -> let TS fall back to unpdf.
+        let _ = had_any_content_stream;
         return PdfExtractResult::unsupported(total_pages);
     }
 
@@ -817,6 +817,7 @@ impl<'a> PdfDoc<'a> {
 
     fn collect_content_streams(&mut self, contents_obj: &PdfObj) -> Vec<u8> {
         let Some(resolved) = self.resolve(contents_obj, 0) else {
+            self.saw_stream_error = true;
             return Vec::new();
         };
         match resolved {
@@ -824,9 +825,13 @@ impl<'a> PdfDoc<'a> {
                 dict,
                 data_start,
                 data_end,
-            } => self
-                .decode_stream_bytes(&dict, data_start, data_end)
-                .unwrap_or_default(),
+            } => match self.decode_stream_bytes(&dict, data_start, data_end) {
+                Some(decoded) => decoded,
+                None => {
+                    self.saw_stream_error = true;
+                    Vec::new()
+                }
+            },
             PdfObj::Array(items) => {
                 let mut combined = Vec::new();
                 for item in items {
@@ -842,12 +847,20 @@ impl<'a> PdfDoc<'a> {
                                 combined.push(b'\n');
                             }
                             combined.extend_from_slice(&decoded);
+                        } else {
+                            self.saw_stream_error = true;
                         }
+                    } else {
+                        self.saw_stream_error = true;
                     }
                 }
                 combined
             }
-            _ => Vec::new(),
+            PdfObj::Null => Vec::new(),
+            _ => {
+                self.saw_stream_error = true;
+                Vec::new()
+            }
         }
     }
 
@@ -910,6 +923,8 @@ impl<'a> PdfDoc<'a> {
             {
                 if let Some(cmap_bytes) = self.decode_stream_bytes(&dict, data_start, data_end) {
                     info.to_unicode = Some(parse_tounicode_cmap(&cmap_bytes));
+                } else {
+                    self.saw_stream_error = true;
                 }
             }
         }
@@ -1121,6 +1136,8 @@ impl<'a> PdfDoc<'a> {
                                                         push_break(&mut out, '\n');
                                                         out.push_str(&sub);
                                                     }
+                                                } else {
+                                                    self.saw_stream_error = true;
                                                 }
                                             }
                                         }
@@ -2535,5 +2552,33 @@ mod tests {
         assert!(res.supported);
         assert_eq!(res.total_pages, 1);
         assert_eq!(res.text, "Compressed XRef Stream Works");
+    }
+
+    #[test]
+    fn mixed_supported_and_unsupported_stream_filters_falls_back() {
+        let s1 = b"BT /F1 12 Tf (Page One Readable) Tj ET";
+        let s2 = b"\x05dummy\x80";
+        let mut obj5 = format!("<< /Length {} >>\nstream\n", s1.len()).into_bytes();
+        obj5.extend_from_slice(s1);
+        obj5.extend_from_slice(b"\nendstream");
+        let mut obj6 = format!("<< /Filter /RunLengthDecode /Length {} >>\nstream\n", s2.len()).into_bytes();
+        obj6.extend_from_slice(s2);
+        obj6.extend_from_slice(b"\nendstream");
+        let pdf = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 7 0 R >> >> /Contents 5 0 R >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 7 0 R >> >> /Contents 6 0 R >>".to_vec(),
+                obj5,
+                obj6,
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            ],
+            None,
+        );
+
+        let res = extract_pdf(&pdf, 10);
+        assert!(!res.supported, "mixed filter PDF must fall back instead of dropping page 2");
+        assert_eq!(res.total_pages, 2);
     }
 }

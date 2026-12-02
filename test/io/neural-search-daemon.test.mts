@@ -5,7 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  MAX_REQUEST_FRAME_BYTES,
   SearchDaemonClient,
+  createDaemonFileFinderStatic,
+  isDaemonBinaryFailed,
   resolveDaemonBinaryPath,
   wrapSyncFinder,
 } from "../../src/neural-search/native/daemon-client.ts";
@@ -455,4 +458,57 @@ test("metis_search_daemon exits automatically when idle with no active handles",
     assert.equal(await waitForPidExit(pid, 3_000), true, "idle daemon should exit after --idle-timeout-ms");
   }
   assert.equal(client.activeProcessPid(), null);
+});
+
+test("daemon client rejects >16 MiB requests locally and falls back to FFI on startup failure", async t => {
+  const dir = createTempDir(t, "metis-search-daemon-fallback-");
+  const badBin = path.join(dir, process.platform === "win32" ? "broken.exe" : "broken_daemon");
+  fs.writeFileSync(badBin, "not-a-valid-binary");
+
+  let fallbackCalls = 0;
+  const fallbackStatic = {
+    async create() {
+      fallbackCalls++;
+      return {
+        ok: true as const,
+        value: wrapSyncFinder({
+          isDestroyed: false,
+          destroy() {},
+          fileSearch: () => ({ ok: true, value: { items: [], totalMatched: 0, totalFiles: 0, topScore: 0 } }),
+          mixedSearch: () => ({ ok: true, value: { items: [] } }),
+          grep: () => ({ ok: false, error: "unused" }),
+          multiGrep: () => ({ ok: false, error: "unused" }),
+          scanFiles: () => ({ ok: true, value: undefined }),
+          getScanProgress: () => ({
+            ok: true,
+            value: { scannedFilesCount: 0, isScanning: false, isWatcherReady: true, isReady: true, indexVersion: 1 },
+          }),
+          waitForScan: async () => ({ ok: true, value: true }),
+          healthCheck: () => ({ ok: false, error: "unused" }),
+        }),
+      };
+    },
+  };
+
+  const finderStatic = createDaemonFileFinderStatic(badBin, async () => fallbackStatic);
+  const first = await finderStatic.create({ basePath: dir });
+  assert.equal(first.ok, true);
+  assert.equal(isDaemonBinaryFailed(badBin), true);
+  const second = await finderStatic.create({ basePath: dir });
+  assert.equal(second.ok, true);
+  assert.equal(fallbackCalls, 2);
+
+  if (daemonBin) {
+    const client = new SearchDaemonClient(daemonBin, { idleTimeoutMs: 5_000 });
+    t.after(async () => { await client.shutdown(); });
+    const created = await client.create({ basePath: dir });
+    assert.equal(created.ok, true);
+    if (created.ok) {
+      t.after(() => created.value.destroy());
+      const oversized = "a".repeat(MAX_REQUEST_FRAME_BYTES + 1024);
+      const res = await created.value.fileSearch(oversized);
+      assert.equal(res.ok, false);
+      if (!res.ok) assert.match(res.error, /maximum transport frame size/);
+    }
+  }
 });
