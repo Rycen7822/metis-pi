@@ -138,13 +138,21 @@
     {
       "file": "0034-share-session-metadata-strings.patch",
       "sha256": "b1fb42ccaba40dc25c681cc49fa94a5574fd176aa3b63f60d50cc23f571311ea"
+    },
+    {
+      "file": "0035-dehydrate-offscreen-transcript-cards.patch",
+      "sha256": "79321967c0f5b00bcd90a327e83b37a05687c9c72e0d41eaf8aaa97887d7c763"
+    },
+    {
+      "file": "0036-release-archived-tool-results-in-agent-state.patch",
+      "sha256": "7a77f2684c376372cf618a06f7e67e35bdd78ab6a81667e64ecccca66da993cc"
     }
   ],
-  "patchSet": "757b843f8f320eff407a20a1903c51a8c367ee8f2c9898ec1111991504e7e195",
+  "patchSet": "fe80e0882ed6509b5e1ef315c7fdaeaa2f67c0c688870c08009958a103e58b9a",
   "archive": {
     "file": "pi-1.7.0.tgz",
-    "sha256": "df7d6a1e8dbf5080fb2176167af10cf234a641dc3b1fef0cc6fb094ce180b52e",
-    "bytes": 6211887,
-    "unpackedBytes": 27668009
+    "sha256": "5a45176ee5e88f96aa4fd7f1268617e7ac6a8128619a18a021114ece828cfd51",
+    "bytes": 6217816,
+    "unpackedBytes": 27709088
   }
 }

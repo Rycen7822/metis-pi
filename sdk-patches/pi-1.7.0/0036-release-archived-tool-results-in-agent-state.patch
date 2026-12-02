@@ -1,0 +1,128 @@
+diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+index 5b50cea..1333085 100644
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -841,6 +841,60 @@ export class AgentSession {
+ 		return settings;
+ 	}
+ 
++	/**
++	 * Replace durably archived toolResult bodies in `agent.state.messages` with compact
++	 * text stubs so large outputs can be garbage-collected while disk JSONL retains
++	 * the unmodified originals for recall and tree operations.
++	 */
++	releaseArchivedToolResults(
++		replacements: readonly { toolCallId: string; timestamp?: number; stubText: string }[],
++	): number {
++		if (replacements.length === 0) return 0;
++		const byExact = new Map<string, string>();
++		const byBare = new Map<string, string>();
++		for (const item of replacements) {
++			if (!item.toolCallId) continue;
++			if (typeof item.timestamp === "number" && Number.isFinite(item.timestamp)) {
++				byExact.set(`${item.toolCallId}@${item.timestamp}`, item.stubText);
++			} else {
++				byBare.set(item.toolCallId, item.stubText);
++			}
++		}
++		const messages = this.agent.state.messages;
++		let released = 0;
++		for (let i = 0; i < messages.length; i++) {
++			const msg = messages[i];
++			if (!msg || msg.role !== "toolResult") continue;
++			const exactKey =
++				typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp)
++					? `${msg.toolCallId}@${msg.timestamp}`
++					: undefined;
++			const stubText = (exactKey ? byExact.get(exactKey) : undefined) ?? byBare.get(msg.toolCallId);
++			if (stubText === undefined) continue;
++			if (
++				msg.content.length === 1 &&
++				msg.content[0]?.type === "text" &&
++				msg.content[0].text === stubText &&
++				msg.details === undefined
++			) {
++				continue;
++			}
++			const next: AgentMessage = {
++				role: "toolResult",
++				toolCallId: msg.toolCallId,
++				toolName: msg.toolName,
++				content: [{ type: "text", text: stubText }],
++				isError: msg.isError,
++				timestamp: msg.timestamp,
++			};
++			const entryId = this._entryIdsByMessage.get(msg);
++			if (entryId !== undefined) this._entryIdsByMessage.set(next, entryId);
++			messages[i] = next;
++			released++;
++		}
++		return released;
++	}
++
+ 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
+ 	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection): boolean {
+ 		if (model.contextWindow <= 0) return false;
+@@ -3674,6 +3728,7 @@ export class AgentSession {
+ 				getAllTools: () => this.getAllTools(),
+ 				getSettings: () => this.settingsManager.getSettings(),
+ 				getCompactionSettings: () => this._getCompactionSettings(),
++				releaseArchivedToolResults: (replacements) => this.releaseArchivedToolResults(replacements),
+ 				setActiveTools: (toolNames) => this.setActiveToolsByName(toolNames),
+ 				refreshTools: () => this._refreshToolRegistry(),
+ 				getCommands,
+diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
+index c8f8a3c..839caac 100644
+--- a/packages/coding-agent/src/core/extensions/loader.ts
++++ b/packages/coding-agent/src/core/extensions/loader.ts
+@@ -463,6 +463,11 @@ function createExtensionAPI(
+ 			return runtime.getCompactionSettings();
+ 		},
+ 
++		releaseArchivedToolResults(replacements) {
++			assertActive();
++			return runtime.releaseArchivedToolResults ? runtime.releaseArchivedToolResults(replacements) : 0;
++		},
++
+ 		setActiveTools(toolNames: string[]): void {
+ 			assertActive();
+ 			runtime.setActiveTools(toolNames);
+diff --git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
+index 4ca85a5..9df6ff0 100644
+--- a/packages/coding-agent/src/core/extensions/runner.ts
++++ b/packages/coding-agent/src/core/extensions/runner.ts
+@@ -441,6 +441,7 @@ export class ExtensionRunner {
+ 		this.runtime.getAllTools = actions.getAllTools;
+ 		this.runtime.getSettings = actions.getSettings;
+ 		this.runtime.getCompactionSettings = actions.getCompactionSettings;
++		this.runtime.releaseArchivedToolResults = actions.releaseArchivedToolResults;
+ 		this.runtime.setActiveTools = actions.setActiveTools;
+ 		this.runtime.refreshTools = actions.refreshTools;
+ 		this.runtime.getCommands = actions.getCommands;
+diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
+index 96806c4..3b464d0 100644
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -1848,6 +1848,14 @@ export interface ExtensionAPI {
+ 	/** Native compaction settings for the current model, including extension limits. */
+ 	getCompactionSettings?(): { enabled: boolean; reserveTokens: number; keepRecentTokens: number };
+ 
++	/**
++	 * Release raw archived toolResult bodies from in-memory Agent.state.messages
++	 * after durable archival, without mutating disk session JSONL.
++	 */
++	releaseArchivedToolResults?(
++		replacements: readonly { toolCallId: string; timestamp?: number; stubText: string }[],
++	): number;
++
+ 	/**
+ 	 * Set the active tools by name. Unknown and `hidden` tools are ignored. Tools with `codemode` or
+ 	 * `deferred` exposure stay callable from codemode scripts whether active or not.
+@@ -2279,6 +2287,7 @@ export interface ExtensionActions {
+ 	getAllTools: GetAllToolsHandler;
+ 	getSettings: GetSettingsHandler;
+ 	getCompactionSettings?: NonNullable<ExtensionAPI["getCompactionSettings"]>;
++	releaseArchivedToolResults?: NonNullable<ExtensionAPI["releaseArchivedToolResults"]>;
+ 	setActiveTools: SetActiveToolsHandler;
+ 	refreshTools: RefreshToolsHandler;
+ 	getCommands: GetCommandsHandler;
