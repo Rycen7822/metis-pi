@@ -228,7 +228,7 @@ export function activate(pi: AppearanceAPI, bindings: Bindings): { whenReady(): 
   };
 
   pi.on("session_start", (_event, ctx) => {
-    codemodeViews.clear();
+    surface.reset();
     chrome.invalidate();
     chrome.restore();
     hostData.bind(ctx);

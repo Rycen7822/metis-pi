@@ -167,10 +167,13 @@ export function renderDiffLines(input: DiffRenderInput): string[] {
   const usable = Math.max(1, Math.floor(input.width));
   if (!rows.length) return [];
 
-  const maxNew = Math.max(0, ...rows.map((row) => row.newNumber ?? 0));
-  const maxOld = Math.max(0, ...rows.map((row) => row.oldNumber ?? 0));
-  const maxSingle = Math.max(0, ...rows.map((row) => row.lineNumber ?? 0));
-  const numberWidth = lineNumberWidth(Math.max(maxNew, maxOld, maxSingle));
+  let maxLine = 0;
+  for (const row of rows) {
+    if ((row.newNumber ?? 0) > maxLine) maxLine = row.newNumber!;
+    if ((row.oldNumber ?? 0) > maxLine) maxLine = row.oldNumber!;
+    if ((row.lineNumber ?? 0) > maxLine) maxLine = row.lineNumber!;
+  }
+  const numberWidth = lineNumberWidth(maxLine);
   // Codex prefix: left inset + gutter(number + space) + sign char.
   const signCell = DIFF_LEFT_INSET + numberWidth + 1;
   const prefixCols = signCell + 1;

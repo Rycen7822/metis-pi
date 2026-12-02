@@ -9,6 +9,7 @@ import { highlightBashScript } from "./bash-lexer.ts";
 import type { CopyRow } from "../selection-copy/model.ts";
 import { stripAnsi, styledParts, wrapWithProvenance } from "../selection-copy/wrap.ts";
 import { truncateToWidth as truncateStyled } from "@earendil-works/pi-tui";
+import { detachString as detach } from "../detach-string.ts";
 
 export const COMMAND_CONTINUATION_MAX_ROWS = 2;
 export const OUTPUT_MAX_ROWS = 5;
@@ -42,7 +43,6 @@ export interface VisualRow {
 
 const MAX_LOGICAL_LINE_CHARS = 1200;
 const COPY_GRAPHEMES = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-const detach = (text: string) => text ? Buffer.from(text, "utf16le").toString("utf16le") : "";
 
 /** The Pi layout binding can bulk-wrap long printable ASCII without the host's
  * per-grapheme long-word allocations. Keep its word/space boundary rules; all
@@ -195,8 +195,28 @@ export interface ShellLayoutInput {
   readonly copyOut?: CopyRow[];
 }
 
+function splitLeadingLines(text: string, maxLines: number): string[] {
+  const lines: string[] = [];
+  let start = 0;
+  while (lines.length < maxLines) {
+    const nl = text.indexOf("\n", start);
+    if (nl < 0) {
+      lines.push(text.slice(start));
+      return lines;
+    }
+    lines.push(text.slice(start, nl));
+    start = nl + 1;
+  }
+  return lines;
+}
+
 function highlightCommandLines(row: ExecRowModel, colorLevel: ColorLevel): string[] {
-  const logical = row.command ? row.command.split("\n") : [];
+  if (!row.command) return [];
+  // Collapsed call shows line 0 + at most COMMAND_CONTINUATION_MAX_ROWS continuation rows
+  // plus a generic ellipsis (no exact count). Only highlight enough leading lines to trigger it.
+  const logical = row.expanded
+    ? row.command.split("\n")
+    : splitLeadingLines(row.command, COMMAND_CONTINUATION_MAX_ROWS + 2);
   if (!logical.length) return [];
   if (row.language === "bash") {
     return highlightBashScript(logical, colorLevel).map(shorten);
@@ -408,18 +428,18 @@ export function renderShellResult(input: ShellLayoutInput): string[] {
   // survive, internal resets re-acquire DIM, and our DIM never leaks out.
   const dimPolicy = { dim: true, colorLevel: input.colorLevel };
   const wrapped: OutputRow[] = [];
-  // Native wrapping still decides the exact row count/hint. Defer styling and
-  // provenance for hidden middle lines until after the physical-row budget.
-  const measured = raw.map(logical => {
-    const chunks = layout.wrap(logical, outputWidth);
-    return chunks.length ? chunks : [""];
-  });
-  measured.forEach((segments, lineIndex) => {
-    segments.forEach((text, segmentIndex) => {
-      wrapped.push({ text, sourceLineIndex: lineIndex, segmentIndex,
+  // Streaming collapsed output only renders the last OUTPUT_MAX_ROWS physical rows (no hidden-line count).
+  const startLine = !row.expanded && row.isPartial ? Math.max(0, raw.length - OUTPUT_MAX_ROWS) : 0;
+  const measured = new Array<string[]>(raw.length);
+  for (let lineIndex = startLine; lineIndex < raw.length; lineIndex++) {
+    const chunks = layout.wrap(raw[lineIndex]!, outputWidth);
+    const segments = chunks.length ? chunks : [""];
+    measured[lineIndex] = segments;
+    for (let segmentIndex = 0; segmentIndex < segments.length; segmentIndex++) {
+      wrapped.push({ text: segments[segmentIndex]!, sourceLineIndex: lineIndex, segmentIndex,
         continuation: lineIndex !== 0 || segmentIndex !== 0 });
-    });
-  });
+    }
+  }
 
   const kept = row.expanded ? wrapped : row.isPartial
     ? wrapped.slice(-OUTPUT_MAX_ROWS)

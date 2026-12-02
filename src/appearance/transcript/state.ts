@@ -106,18 +106,20 @@ export function normalizeMessageBlocks(blocks: unknown): MessageBlock[] {
   });
 }
 
+const hasNonWhitespace = (text: unknown): boolean => typeof text === "string" && /\S/.test(text);
+
 /**
  * True when a message contains NON-EMPTY visible TEXT (thinking does not
  * count: thinking must not steal the separator's text qualification).
  */
 export function assistantHasVisibleText(message: TranscriptEvent["message"]): boolean {
   if (!message || message.role !== "assistant") return false;
-  return message.content.some((block) => block.type === "text" && !!block.text?.trim());
+  return message.content.some((block) => block.type === "text" && hasNonWhitespace(block.text));
 }
 
 export function assistantHasVisibleThinking(message: TranscriptEvent["message"]): boolean {
   if (!message || message.role !== "assistant") return false;
-  return message.content.some((block) => block.type === "thinking" && !!block.thinking?.trim());
+  return message.content.some((block) => block.type === "thinking" && hasNonWhitespace(block.thinking));
 }
 
 export interface ThinkingRunSlot {
@@ -174,9 +176,7 @@ export function semanticRuns(content: ReadonlyArray<ContentBlockLike>): Semantic
       runs.push({ kind: "text", firstContentIndex: i, nonEmpty: false, barrier: true });
       continue;
     }
-    const nonEmpty = kind === "text"
-      ? (typeof block.text === "string" ? !!block.text.trim() : false)
-      : (typeof block.thinking === "string" ? !!block.thinking.trim() : false);
+    const nonEmpty = kind === "text" ? hasNonWhitespace(block.text) : hasNonWhitespace(block.thinking);
     if (kind === "text") {
       // Every text block (even empty) breaks a thinking run; only non-empty
       // ones create a run of their own.

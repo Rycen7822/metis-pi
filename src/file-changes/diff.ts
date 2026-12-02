@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import { isUtf8 } from "node:buffer";
+import { detachString } from "../detach-string.ts";
 export type DiffRowKind = "add" | "remove" | "context" | "separator" | "metadata";
 
 export interface DiffRow {
@@ -32,7 +33,7 @@ export interface WriteDiff {
   readonly reason?: string;
 }
 
-const MAX_SNAPSHOT_BYTES = 512 * 1024;
+export const MAX_SNAPSHOT_BYTES = 512 * 1024;
 const BINARY_PROBE_BYTES = 8 * 1024;
 const MAX_DIFF_LINES = 10_000;
 const MAX_DIFF_TRACE_BYTES = 4 * 1024 * 1024;
@@ -83,8 +84,10 @@ function readBounded(absolutePath: string, limit: number): Buffer {
   const fd = fs.openSync(absolutePath, "r");
   try {
     // One extra byte detects growth between stat and read.
-    const buffer = Buffer.alloc(limit + 1);
-    const read = fs.readSync(fd, buffer, 0, limit + 1, 0);
+    const stats = fs.fstatSync(fd);
+    const alloc = Math.min(Math.max(0, stats.size), limit) + 1;
+    const buffer = Buffer.allocUnsafe(alloc);
+    const read = fs.readSync(fd, buffer, 0, alloc, 0);
     return buffer.subarray(0, read);
   } finally {
     fs.closeSync(fd);
@@ -262,12 +265,13 @@ export function buildDiffRows(beforeText: string, afterText: string): { rows: Di
     }
     for (let index = start; index <= end; index++) {
       const op = ops[index]!;
+      const content = detachString(op.text);
       if (op.sign === " ") {
-        rows.push({ kind: "context", newNumber: op.newLine, lineNumber: op.newLine, content: op.text });
+        rows.push({ kind: "context", newNumber: op.newLine, lineNumber: op.newLine, content });
       } else if (op.sign === "-") {
-        rows.push({ kind: "remove", oldNumber: op.oldLine, lineNumber: op.oldLine, content: op.text });
+        rows.push({ kind: "remove", oldNumber: op.oldLine, lineNumber: op.oldLine, content });
       } else {
-        rows.push({ kind: "add", newNumber: op.newLine, lineNumber: op.newLine, content: op.text });
+        rows.push({ kind: "add", newNumber: op.newLine, lineNumber: op.newLine, content });
       }
     }
     previousEnd = end;
@@ -281,7 +285,7 @@ export function buildDiffRows(beforeText: string, afterText: string): { rows: Di
 
 export function buildAddRows(content: string): readonly DiffRow[] {
   const lines = toLines(normalizeLf(content));
-  return lines.map((text, index) => ({ kind: "add" as const, newNumber: index + 1, lineNumber: index + 1, content: text }));
+  return lines.map((text, index) => ({ kind: "add" as const, newNumber: index + 1, lineNumber: index + 1, content: detachString(text) }));
 }
 
 /**
