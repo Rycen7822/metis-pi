@@ -978,7 +978,10 @@ impl<'a> PdfDoc<'a> {
         out
     }
 
-    fn load_page_extgstates(&mut self, resources: Option<&PdfObj>) -> HashMap<Vec<u8>, FontInfo> {
+    fn load_page_extgstates(
+        &mut self,
+        resources: Option<&PdfObj>,
+    ) -> HashMap<Vec<u8>, Option<FontInfo>> {
         let mut out = HashMap::new();
         let Some(res_dict) = resources.and_then(PdfObj::as_dict) else {
             return out;
@@ -1006,13 +1009,16 @@ impl<'a> PdfDoc<'a> {
                     if let Some(font_ref) = arr.first() {
                         if let Some(font_obj) = self.resolve(font_ref, 0) {
                             if let Some(fdict) = font_obj.as_dict().cloned() {
-                                out.insert(name, self.parse_font_info(&fdict));
+                                out.insert(name, Some(self.parse_font_info(&fdict)));
                                 continue;
                             }
                         }
                     }
                 }
                 self.saw_stream_error = true;
+            } else {
+                // Keep fontless local ExtGState entries so they shadow same-named page states.
+                out.insert(name, None);
             }
         }
         out
@@ -1106,7 +1112,7 @@ impl<'a> PdfDoc<'a> {
         fonts: &ScopeMap<'_, FontInfo>,
         xobjects: &ScopeMap<'_, PdfObj>,
         properties: &ScopeMap<'_, PdfObj>,
-        extgstates: &ScopeMap<'_, FontInfo>,
+        extgstates: &ScopeMap<'_, Option<FontInfo>>,
         form_depth: usize,
         initial_font: Option<FontInfo>,
         active_forms: &mut Vec<u32>,
@@ -1436,7 +1442,7 @@ impl<'a> PdfDoc<'a> {
                         }
                         b"gs" => {
                             if let Some(gs_name) = operands.last().and_then(PdfObj::as_name) {
-                                if let Some(font) = extgstates.get(gs_name) {
+                                if let Some(Some(font)) = extgstates.get(gs_name) {
                                     current_font = Some(font.clone());
                                 }
                             }
@@ -3413,6 +3419,41 @@ mod tests {
         let res_gs = extract_pdf(&pdf_gs, 10);
         assert!(res_gs.supported);
         assert_eq!(res_gs.text, "Office: of\u{FB01}ce");
+
+        // Fontless Form /ExtGState /GS1 must shadow a page /GS1 that sets a different font.
+        let form_body = b"BT /F1 12 Tf /GS1 gs (Release \\200) Tj ET";
+        let mut form_obj = format!(
+            concat!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] ",
+                "/Resources << /Font << /F1 7 0 R >> /ExtGState << /GS1 8 0 R >> >> /Length {} >>\nstream\n"
+            ),
+            form_body.len()
+        )
+        .into_bytes();
+        form_obj.extend_from_slice(form_body);
+        form_obj.extend_from_slice(b"\nendstream");
+        let pdf_gs_shadow = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                concat!(
+                    "<< /Type /Page /Parent 2 0 R ",
+                    "/Resources << /ExtGState << /GS1 6 0 R >> /XObject << /Fm1 9 0 R >> >> /Contents 4 0 R >>"
+                )
+                .as_bytes()
+                .to_vec(),
+                stream_obj(b"/Fm1 Do"),
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /MacRomanEncoding >>".to_vec(),
+                b"<< /Type /ExtGState /Font [5 0 R 12] >>".to_vec(),
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+                b"<< /Type /ExtGState /ca 0.5 >>".to_vec(),
+                form_obj,
+            ],
+            None,
+        );
+        let res_gs_shadow = extract_pdf(&pdf_gs_shadow, 10);
+        assert!(res_gs_shadow.supported);
+        assert_eq!(res_gs_shadow.text, "Release \u{20AC}");
 
         // Deeply nested page-tree branch reaching MAX_RECURSION must trigger fallback instead of dropping pages.
         let mut deep_objs = vec![
