@@ -1285,7 +1285,7 @@ fn has_visible_heading(dom: &Dom, id: usize, depth: usize) -> bool {
             if matches!(tag, "nav" | "footer" | "aside") {
                 continue;
             }
-            if matches!(tag, "h1" | "h2" | "h3")
+            if matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
                 && !collect_visible_text(dom, child).trim().is_empty()
             {
                 return true;
@@ -2582,6 +2582,7 @@ nested fence
                 "<p>Subtitle deck summary.</p>",
                 "<nav><a href=\"/\">Home</a> <a href=\"/docs\">Docs</a></nav>",
                 "</header>",
+                "<header><h4><a href=\"#sec\">Section Four</a></h4><p>Short deck.</p></header>",
                 "<header><a href=\"/p1\">BannerOne</a> <a href=\"/p2\">BannerTwo</a> <a href=\"/p3\">BannerThree</a></header>",
                 "<header><h1 hidden>HiddenTitle</h1><a href=\"/h1\">HiddenLinkA</a> <a href=\"/h2\">HiddenLinkB</a></header>",
                 "<p>{}</p>",
@@ -2593,6 +2594,8 @@ nested fence
         assert!(res.useful);
         assert!(res.content.contains("Article Heading"));
         assert!(res.content.contains("Subtitle deck summary."));
+        assert!(res.content.contains("Section Four"));
+        assert!(res.content.contains("Short deck."));
         assert!(!res.content.contains("[Home](https://example.com/)"));
         assert!(!res.content.contains("BannerOne"));
         assert!(!res.content.contains("HiddenLinkA"));

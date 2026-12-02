@@ -201,7 +201,7 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
 
         let fonts = doc.load_page_fonts(resources.as_ref());
         let xobjects = doc.load_page_xobjects(resources.as_ref());
-        let has_actual_text_props = doc.resources_have_actual_text(resources.as_ref());
+        let properties = doc.load_page_properties(resources.as_ref());
 
         let Some(contents_obj) = page_dict.get(b"Contents".as_slice()).cloned() else {
             continue;
@@ -214,15 +214,16 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
             had_any_content_stream = true;
             let font_scope = ScopeMap::root(&fonts);
             let xobject_scope = ScopeMap::root(&xobjects);
+            let prop_scope = ScopeMap::root(&properties);
             let mut active_forms = Vec::new();
             let raw_text = doc.interpret_content_stream(
                 &stream_bytes,
                 &font_scope,
                 &xobject_scope,
+                &prop_scope,
                 0,
                 None,
                 &mut active_forms,
-                has_actual_text_props,
             );
             if doc.saw_unsupported_filter || doc.saw_stream_error {
                 break;
@@ -934,27 +935,25 @@ impl<'a> PdfDoc<'a> {
         out
     }
 
-    fn resources_have_actual_text(&mut self, resources: Option<&PdfObj>) -> bool {
+    fn load_page_properties(&mut self, resources: Option<&PdfObj>) -> HashMap<Vec<u8>, PdfObj> {
+        let mut out = HashMap::new();
         let Some(res_dict) = resources.and_then(PdfObj::as_dict) else {
-            return false;
+            return out;
         };
         let Some(props_entry) = res_dict.get(b"Properties".as_slice()).cloned() else {
-            return false;
+            return out;
         };
         let Some(props_obj) = self.resolve(&props_entry, 0) else {
-            return true;
+            self.saw_stream_error = true;
+            return out;
         };
         let Some(props_dict) = props_obj.as_dict().cloned() else {
-            return false;
+            return out;
         };
-        for (_, val) in props_dict {
-            match self.resolve(&val, 0) {
-                Some(PdfObj::Dict(d)) if d.contains_key(b"ActualText".as_slice()) => return true,
-                None => return true,
-                _ => {}
-            }
+        for (name, val) in props_dict {
+            out.insert(name, val);
         }
-        false
+        out
     }
 
     fn parse_font_info(&mut self, fdict: &BTreeMap<Vec<u8>, PdfObj>) -> FontInfo {
@@ -1044,15 +1043,17 @@ impl<'a> PdfDoc<'a> {
         stream: &[u8],
         fonts: &ScopeMap<'_, FontInfo>,
         xobjects: &ScopeMap<'_, PdfObj>,
+        properties: &ScopeMap<'_, PdfObj>,
         form_depth: usize,
         initial_font: Option<FontInfo>,
         active_forms: &mut Vec<u32>,
-        has_actual_text_props: bool,
     ) -> String {
         let mut out = String::new();
         let mut operands: Vec<PdfObj> = Vec::new();
         let mut current_font: Option<FontInfo> = initial_font;
         let mut font_stack: Vec<Option<FontInfo>> = Vec::new();
+        let mut mc_actual_stack: Vec<bool> = Vec::new();
+        let mut actual_text_depth: usize = 0;
         let mut in_text = false;
         let mut last_y: Option<f64> = None;
         let mut cur_y: f64 = 0.0;
@@ -1095,13 +1096,16 @@ impl<'a> PdfDoc<'a> {
                         b"BT" => {
                             in_text = true;
                             cur_y = 0.0;
-                            if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+                            if actual_text_depth == 0
+                                && !out.is_empty()
+                                && !out.ends_with(char::is_whitespace)
+                            {
                                 out.push(' ');
                             }
                         }
                         b"ET" => {
                             in_text = false;
-                            if !out.is_empty() && !out.ends_with('\n') {
+                            if actual_text_depth == 0 && !out.is_empty() && !out.ends_with('\n') {
                                 out.push('\n');
                             }
                         }
@@ -1117,21 +1121,25 @@ impl<'a> PdfDoc<'a> {
                                 let tx = operands[operands.len() - 2].as_f64().unwrap_or(0.0);
                                 let ty = operands[operands.len() - 1].as_f64().unwrap_or(0.0);
                                 cur_y += ty;
-                                if ty.abs() > 0.5 {
-                                    push_break(&mut out, '\n');
-                                } else if tx > 1.0 {
-                                    push_break(&mut out, ' ');
+                                if actual_text_depth == 0 {
+                                    if ty.abs() > 0.5 {
+                                        push_break(&mut out, '\n');
+                                    } else if tx > 1.0 {
+                                        push_break(&mut out, ' ');
+                                    }
                                 }
                             }
                         }
                         b"Tm" => {
                             if operands.len() >= 6 {
                                 let y = operands[operands.len() - 1].as_f64().unwrap_or(0.0);
-                                if let Some(prev_y) = last_y {
-                                    if (y - prev_y).abs() > 1.5 {
-                                        push_break(&mut out, '\n');
-                                    } else {
-                                        push_break(&mut out, ' ');
+                                if actual_text_depth == 0 {
+                                    if let Some(prev_y) = last_y {
+                                        if (y - prev_y).abs() > 1.5 {
+                                            push_break(&mut out, '\n');
+                                        } else {
+                                            push_break(&mut out, ' ');
+                                        }
                                     }
                                 }
                                 last_y = Some(y);
@@ -1140,10 +1148,12 @@ impl<'a> PdfDoc<'a> {
                         }
                         b"T*" => {
                             let _ = cur_y;
-                            push_break(&mut out, '\n');
+                            if actual_text_depth == 0 {
+                                push_break(&mut out, '\n');
+                            }
                         }
                         b"Tj" => {
-                            if in_text {
+                            if in_text && actual_text_depth == 0 {
                                 if let Some(bytes) = operands.last().and_then(PdfObj::as_str_bytes)
                                 {
                                     if !decode_font_bytes(bytes, current_font.as_ref(), &mut out) {
@@ -1153,7 +1163,7 @@ impl<'a> PdfDoc<'a> {
                             }
                         }
                         b"'" => {
-                            if in_text {
+                            if in_text && actual_text_depth == 0 {
                                 push_break(&mut out, '\n');
                                 if let Some(bytes) = operands.last().and_then(PdfObj::as_str_bytes)
                                 {
@@ -1164,7 +1174,7 @@ impl<'a> PdfDoc<'a> {
                             }
                         }
                         b"\"" => {
-                            if in_text {
+                            if in_text && actual_text_depth == 0 {
                                 push_break(&mut out, '\n');
                                 if let Some(bytes) = operands.last().and_then(PdfObj::as_str_bytes)
                                 {
@@ -1175,7 +1185,7 @@ impl<'a> PdfDoc<'a> {
                             }
                         }
                         b"TJ" => {
-                            if in_text {
+                            if in_text && actual_text_depth == 0 {
                                 if let Some(arr) = operands.last().and_then(PdfObj::as_array) {
                                     for item in arr {
                                         match item {
@@ -1197,7 +1207,9 @@ impl<'a> PdfDoc<'a> {
                             }
                         }
                         b"Do" => {
-                            if form_depth < MAX_FORM_DEPTH {
+                            if actual_text_depth > 0 {
+                                // Outer /ActualText span replaces painted content inside it.
+                            } else if form_depth < MAX_FORM_DEPTH {
                                 if let Some(name) = operands.last().and_then(PdfObj::as_name) {
                                     if let Some(xo_ref) = xobjects.get(name).cloned() {
                                         if let Some(PdfObj::Stream {
@@ -1243,12 +1255,16 @@ impl<'a> PdfDoc<'a> {
                                                         .as_ref()
                                                         .map(|res| self.load_page_xobjects(Some(res)))
                                                         .unwrap_or_default();
+                                                    let local_props = form_res
+                                                        .as_ref()
+                                                        .map(|res| self.load_page_properties(Some(res)))
+                                                        .unwrap_or_default();
                                                     let form_fonts_overlay =
                                                         (!local_fonts.is_empty()).then(|| fonts.overlay(&local_fonts));
                                                     let form_xobjects_overlay = (!local_xobjects.is_empty())
                                                         .then(|| xobjects.overlay(&local_xobjects));
-                                                    let form_has_actual_text = has_actual_text_props
-                                                        || self.resources_have_actual_text(form_res.as_ref());
+                                                    let form_props_overlay = (!local_props.is_empty())
+                                                        .then(|| properties.overlay(&local_props));
                                                     if let Some(num) = form_obj_num {
                                                         active_forms.push(num);
                                                     }
@@ -1256,10 +1272,10 @@ impl<'a> PdfDoc<'a> {
                                                         &form_bytes,
                                                         form_fonts_overlay.as_ref().unwrap_or(fonts),
                                                         form_xobjects_overlay.as_ref().unwrap_or(xobjects),
+                                                        form_props_overlay.as_ref().unwrap_or(properties),
                                                         form_depth + 1,
                                                         current_font.clone(),
                                                         active_forms,
-                                                        form_has_actual_text,
                                                     );
                                                     if form_obj_num.is_some() {
                                                         active_forms.pop();
@@ -1283,15 +1299,49 @@ impl<'a> PdfDoc<'a> {
                                 self.saw_stream_error = true;
                             }
                         }
+                        b"BMC" => {
+                            mc_actual_stack.push(false);
+                        }
                         b"BDC" => {
-                            let uses_actual_text = match operands.last() {
-                                Some(PdfObj::Dict(d)) => d.contains_key(b"ActualText".as_slice()),
-                                Some(PdfObj::Name(_)) => has_actual_text_props,
-                                _ => false,
+                            let resolved_prop = match operands.last() {
+                                Some(PdfObj::Dict(d)) => Some(PdfObj::Dict(d.clone())),
+                                Some(PdfObj::Name(name)) => match properties.get(name).cloned() {
+                                    Some(prop_ref) => match self.resolve(&prop_ref, 0) {
+                                        Some(resolved) => Some(resolved),
+                                        None => {
+                                            self.saw_stream_error = true;
+                                            break;
+                                        }
+                                    },
+                                    None => None,
+                                },
+                                _ => None,
                             };
-                            if uses_actual_text {
-                                self.saw_stream_error = true;
-                                break;
+                            if let Some(PdfObj::Dict(d)) = resolved_prop {
+                                if let Some(val) = d.get(b"ActualText".as_slice()).cloned() {
+                                    match self.resolve(&val, 0) {
+                                        Some(PdfObj::Str(bytes)) => {
+                                            if actual_text_depth == 0 {
+                                                out.push_str(&decode_pdf_text_string(&bytes));
+                                            }
+                                            mc_actual_stack.push(true);
+                                            actual_text_depth += 1;
+                                        }
+                                        _ => {
+                                            self.saw_stream_error = true;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    mc_actual_stack.push(false);
+                                }
+                            } else {
+                                mc_actual_stack.push(false);
+                            }
+                        }
+                        b"EMC" => {
+                            if mc_actual_stack.pop() == Some(true) {
+                                actual_text_depth = actual_text_depth.saturating_sub(1);
                             }
                         }
                         _ => {}
@@ -1428,6 +1478,9 @@ fn decode_font_bytes(bytes: &[u8], font: Option<&FontInfo>, out: &mut String) ->
                     }
                 }
                 if prefer_two && i + 1 < bytes.len() {
+                    if f.is_type0 {
+                        return false;
+                    }
                     let code2 = u16::from_be_bytes([bytes[i], bytes[i + 1]]);
                     if let Some(ch) = char::from_u32(code2 as u32) {
                         if !ch.is_control() {
@@ -1441,6 +1494,8 @@ fn decode_font_bytes(bytes: &[u8], font: Option<&FontInfo>, out: &mut String) ->
                         None => return false,
                     }
                     i += 1;
+                } else if f.is_type0 {
+                    return false;
                 } else {
                     out.push(decode_single_byte(bytes[i], f));
                     i += 1;
@@ -1449,21 +1504,8 @@ fn decode_font_bytes(bytes: &[u8], font: Option<&FontInfo>, out: &mut String) ->
             return true;
         }
 
-        if f.is_type0 && matches!(f.base_encoding, BaseEncoding::Identity) {
-            // Identity-H without ToUnicode: try UTF-16BE if printable, otherwise emit U+FFFD so quality check catches unmapped CIDs.
-            let mut i = 0;
-            while i + 1 < bytes.len() {
-                let code = u16::from_be_bytes([bytes[i], bytes[i + 1]]);
-                if (0x20..=0x7E).contains(&code) || (0x00A0..=0xD7FF).contains(&code) {
-                    if let Some(ch) = char::from_u32(code as u32) {
-                        out.push(ch);
-                    }
-                } else {
-                    out.push('\u{FFFD}');
-                }
-                i += 2;
-            }
-            return true;
+        if f.is_type0 || matches!(f.base_encoding, BaseEncoding::Identity) {
+            return false;
         }
 
         for &b in bytes {
@@ -3101,14 +3143,14 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_on_marked_content_actual_text_replacements() {
+    fn honors_actual_text_replacements_and_rejects_unmapped_identity_cids() {
         let stream_obj = |body: &[u8]| {
             let mut v = format!("<< /Length {} >>\nstream\n", body.len()).into_bytes();
             v.extend_from_slice(body);
             v.extend_from_slice(b"\nendstream");
             v
         };
-        let inline_stream = b"BT /F1 12 Tf /Span << /ActualText (correct) >> BDC (wrong) Tj EMC ET";
+        let inline_stream = b"BT /F1 12 Tf /Span << /ActualText (correct replacement) >> BDC (wrong glyphs) Tj EMC ET";
         let pdf_inline = build_pdf(
             &[
                 b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -3119,16 +3161,18 @@ mod tests {
             ],
             None,
         );
-        assert!(!extract_pdf(&pdf_inline, 10).supported);
+        let res_inline = extract_pdf(&pdf_inline, 10);
+        assert!(res_inline.supported);
+        assert_eq!(res_inline.text, "correct replacement");
 
-        let named_stream = b"BT /F1 12 Tf /Span /MC0 BDC (wrong) Tj EMC ET";
+        let named_stream = b"BT /F1 12 Tf (Before ) Tj /Span /MC0 BDC (wrong) Tj EMC ( After) Tj ET";
         let pdf_named = build_pdf(
             &[
                 b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
                 b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
                 concat!(
                     "<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> ",
-                    "/Properties << /MC0 << /ActualText (correct) >> >> >> /Contents 4 0 R >>"
+                    "/Properties << /MC0 << /ActualText (replaced) >> >> >> /Contents 4 0 R >>"
                 )
                 .as_bytes()
                 .to_vec(),
@@ -3137,6 +3181,22 @@ mod tests {
             ],
             None,
         );
-        assert!(!extract_pdf(&pdf_named, 10).supported);
+        let res_named = extract_pdf(&pdf_named, 10);
+        assert!(res_named.supported);
+        assert_eq!(res_named.text, "Before replaced After");
+
+        // Type0 Identity-H without ToUnicode carries CIDs (e.g. GIDs 43,72,79,79,82), not Unicode.
+        let cid_stream = b"BT /F1 12 Tf <002B0048004F004F0052> Tj ET";
+        let pdf_cid = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+                stream_obj(cid_stream),
+                b"<< /Type /Font /Subtype /Type0 /BaseFont /DejaVuSans /Encoding /Identity-H >>".to_vec(),
+            ],
+            None,
+        );
+        assert!(!extract_pdf(&pdf_cid, 10).supported, "Identity-H Type0 without ToUnicode must fall back");
     }
 }
