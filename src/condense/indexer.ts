@@ -25,9 +25,15 @@ import { captureUnindexedBatchesFromSession } from "./batch-capture.ts";
 import { setImmediate } from "node:timers/promises";
 import { hashToolResult } from "./content-hash.ts";
 import { occKey, parseOccKey } from "./occurrence-key.ts";
+import { existsSync } from "node:fs";
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import { applySpill, blobDirFor, blobPathFor } from "./spill.ts";
 import { detachString } from "../detach-string.ts";
+import {
+  closeCondenseSession,
+  syncCondenseJsonl,
+  type CondenseSyncJsonlResponse,
+} from "./native-engine.ts";
 
 type DirectoryMetadata = Pick<ToolCallRecord, "toolCallId" | "resultTimestamp" | "archiveOnly" | "contentHash"
   | "toolName" | "parentToolCallId" | "isError" | "metadataUnavailable" | "spillPath" | "archiveComplete" | "archiveSource">;
@@ -93,6 +99,7 @@ export class ToolCallIndexer {
   private seenSummaryEntries = new Set<string>();
   private summaryCursor?: SessionEntryReference;
   private chainRegistry = new Map<string, ChainCompressionEntry>();
+  private nativeSessionKey?: string;
 
   /** Rebuild a directory, never retain all historical args/results in the extension. */
   reconstructFromSession(ctx: ExtensionContext): void {
@@ -103,6 +110,26 @@ export class ToolCallIndexer {
 
   async reconstructFromSessionAsync(ctx: ExtensionContext, assertValid: () => void): Promise<void> {
     const next = new ToolCallIndexer();
+    const sessionFile = typeof ctx.sessionManager.getSessionFile === "function"
+      ? ctx.sessionManager.getSessionFile()
+      : undefined;
+    const leafId = ctx.sessionManager.getLeafId();
+    const isOverriddenScan = Object.prototype.hasOwnProperty.call(ctx.sessionManager, "getEntryForScan");
+    if (sessionFile && leafId && !isOverriddenScan && existsSync(sessionFile)) {
+      const snap = await syncCondenseJsonl({
+        sessionKey: sessionFile,
+        jsonlPath: sessionFile,
+        leafId,
+        includeSnapshot: true,
+      });
+      assertValid();
+      if (snap && snap.branchEntries > 0 && !snap.hasUnindexedLegacyAliases) {
+        next.hydrateFromNativeSnapshot(ctx.sessionManager, sessionFile, leafId, snap);
+        assertValid();
+        this.adopt(next);
+        return;
+      }
+    }
     let slice = performance.now();
     await setImmediate();
     assertValid();
@@ -116,7 +143,65 @@ export class ToolCallIndexer {
     this.adopt(next); // No half-restored state can escape an aborted or superseded replay.
   }
 
+  releaseNativeState(): void {
+    const key = this.nativeSessionKey;
+    if (!key) return;
+    this.nativeSessionKey = undefined;
+    void closeCondenseSession(key);
+  }
+
+  private hydrateFromNativeSnapshot(
+    reader: RecordReader,
+    sessionKey: string,
+    leafId: string,
+    snap: CondenseSyncJsonlResponse,
+  ): void {
+    this.sourceReader = reader;
+    this.nativeSessionKey = sessionKey;
+    for (const rec of snap.records ?? []) {
+      const stored: StoredRecord = {
+        toolCallId: rec.toolCallId,
+        ...(rec.resultTimestamp !== undefined ? { resultTimestamp: rec.resultTimestamp } : {}),
+        ...(rec.archiveOnly !== undefined ? { archiveOnly: rec.archiveOnly } : {}),
+        ...(rec.contentHash !== undefined ? { contentHash: rec.contentHash } : {}),
+        toolName: rec.toolName,
+        ...(rec.parentToolCallId !== undefined ? { parentToolCallId: rec.parentToolCallId } : {}),
+        isError: rec.isError,
+        ...(rec.metadataUnavailable !== undefined ? { metadataUnavailable: rec.metadataUnavailable } : {}),
+        ...(rec.spillPath !== undefined ? { spillPath: rec.spillPath } : {}),
+        ...(rec.spillBytes !== undefined ? { spillBytes: rec.spillBytes } : {}),
+        ...(rec.archiveComplete !== undefined ? { archiveComplete: rec.archiveComplete } : {}),
+        ...(rec.archiveSource !== undefined ? { archiveSource: rec.archiveSource } : {}),
+        ...(rec.argumentPath !== undefined ? { argumentPath: rec.argumentPath } : {}),
+        argsPreview: rec.argsPreview,
+        entryId: rec.entryId,
+        position: rec.position,
+        resultPreview: rec.coldPreview ? null : rec.resultPreview,
+      };
+      this.index.set(rec.key, stored);
+      if (rec.dedupSource && rec.contentHash !== undefined && !this.contentHashToOriginal.has(rec.contentHash)) {
+        this.contentHashToOriginal.set(rec.contentHash, rec.key);
+      }
+      const known = this.bareIdToKeys.get(rec.toolCallId);
+      if (known === undefined) this.bareIdToKeys.set(rec.toolCallId, rec.key);
+      else if (typeof known === "string") {
+        if (known !== rec.key) this.bareIdToKeys.set(rec.toolCallId, [known, rec.key]);
+      } else if (!known.includes(rec.key)) known.push(rec.key);
+    }
+    if (snap.refs?.length) this.registerSummaryRefs(snap.refs);
+    for (const chain of snap.chains ?? []) this.registerChain(chain);
+    for (const body of snap.summaryBodies ?? []) {
+      this.registerSummaryBody(body.toolCallIds, body.text);
+    }
+    for (const id of snap.seenSummaryEntryIds ?? []) this.seenSummaryEntries.add(id);
+    this.summaryCursor = reader.getEntryMetadata?.(leafId);
+  }
+
   private adopt(next: ToolCallIndexer): void {
+    const prevKey = this.nativeSessionKey;
+    if (prevKey && prevKey !== next.nativeSessionKey) {
+      void closeCondenseSession(prevKey);
+    }
     this.index = next.index;
     this.sourceReader = next.sourceReader;
     this.bareIdToKeys = next.bareIdToKeys;
@@ -129,6 +214,7 @@ export class ToolCallIndexer {
     this.seenSummaryEntries = next.seenSummaryEntries;
     this.summaryCursor = next.summaryCursor;
     this.chainRegistry = next.chainRegistry;
+    this.nativeSessionKey = next.nativeSessionKey;
   }
 
   private *reconstruction(ctx: ExtensionContext): Generator<void> {

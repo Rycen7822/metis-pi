@@ -3007,6 +3007,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       contextMetrics.clear();
       jsonSizes.clear();
       maintenanceNext = undefined; maintenanceAbort?.abort(); tokenEstimator.clear(); sharedValidations.clear();
+      indexer.releaseNativeState();
       activeFlushAbort?.abort();
       clearBoot();
       resetNested();
