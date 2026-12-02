@@ -12,6 +12,8 @@ const MAX_FORM_DEPTH: usize = 8;
 const MAX_FORM_INVOCATIONS: usize = 4_096;
 const MAX_CONTENT_OPS: usize = 500_000;
 const MAX_CMAP_RANGE: u32 = 65_536;
+const MAX_CMAP_STREAM_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CMAP_TOKENS: usize = 500_000;
 const MAX_CMAP_EXPANDED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TOTAL_CMAP_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FONT_CACHE_ENTRIES: usize = 128;
@@ -850,6 +852,23 @@ impl<'a> PdfDoc<'a> {
         data_end: usize,
         depth: usize,
     ) -> Option<Vec<u8>> {
+        self.decode_stream_bytes_capped(
+            dict,
+            data_start,
+            data_end,
+            depth,
+            MAX_STREAM_DECOMPRESSED_BYTES,
+        )
+    }
+
+    fn decode_stream_bytes_capped(
+        &mut self,
+        dict: &BTreeMap<Vec<u8>, PdfObj>,
+        data_start: usize,
+        data_end: usize,
+        depth: usize,
+        max_out_bytes: usize,
+    ) -> Option<Vec<u8>> {
         if depth >= MAX_RECURSION {
             self.saw_stream_error = true;
             return None;
@@ -857,10 +876,10 @@ impl<'a> PdfDoc<'a> {
         if data_start > data_end || data_end > self.data.len() {
             return None;
         }
+        let max_out_bytes = max_out_bytes.min(MAX_STREAM_DECOMPRESSED_BYTES);
         if data_end - data_start > MAX_STREAM_DECOMPRESSED_BYTES {
             return None;
         }
-        let mut current = self.data[data_start..data_end].to_vec();
 
         let filters: Vec<Vec<u8>> = match dict.get(b"Filter".as_slice()).cloned() {
             None => Vec::new(),
@@ -877,6 +896,11 @@ impl<'a> PdfDoc<'a> {
                 }
             }
         };
+
+        if filters.is_empty() && data_end - data_start > max_out_bytes {
+            return None;
+        }
+        let mut current = self.data[data_start..data_end].to_vec();
 
         let decode_parms: Vec<Option<BTreeMap<Vec<u8>, PdfObj>>> =
             match dict.get(b"DecodeParms".as_slice()).cloned() {
@@ -900,7 +924,7 @@ impl<'a> PdfDoc<'a> {
                 b"FlateDecode" | b"Fl" => {
                     let remaining = MAX_TOTAL_DECOMPRESSED_BYTES
                         .saturating_sub(self.total_decompressed)
-                        .min(MAX_STREAM_DECOMPRESSED_BYTES);
+                        .min(max_out_bytes);
                     let mut out = decompress_flate(&current, remaining)?;
                     self.total_decompressed = self.total_decompressed.saturating_add(out.len());
                     if let Some(pdict) = parms {
@@ -919,6 +943,10 @@ impl<'a> PdfDoc<'a> {
                     return None;
                 }
             }
+        }
+
+        if current.len() > max_out_bytes {
+            return None;
         }
 
         Some(current)
@@ -1168,7 +1196,13 @@ impl<'a> PdfDoc<'a> {
                 data_end,
             }) = self.resolve(&tu_ref, 0)
             {
-                if let Some(cmap_bytes) = self.decode_stream_bytes(&dict, data_start, data_end, 0) {
+                if let Some(cmap_bytes) = self.decode_stream_bytes_capped(
+                    &dict,
+                    data_start,
+                    data_end,
+                    0,
+                    MAX_CMAP_STREAM_BYTES,
+                ) {
                     let remaining =
                         MAX_TOTAL_CMAP_EXPANDED_BYTES.saturating_sub(self.total_cmap_bytes);
                     if let Some(cmap) = parse_tounicode_cmap(&cmap_bytes, remaining) {
@@ -2274,146 +2308,154 @@ fn parse_tounicode_cmap(data: &[u8], remaining_budget: usize) -> Option<ToUnicod
     let budget = remaining_budget.min(MAX_CMAP_EXPANDED_BYTES);
     let mut cmap = ToUnicodeCMap::default();
     let mut p = Parser::new(data, 0);
-    let mut tokens: Vec<ContentToken> = Vec::new();
-    while let Some(tok) = p.next_content_token() {
-        tokens.push(tok);
-    }
+    let mut token_count = 0usize;
+    let next_tok = |parser: &mut Parser<'_>, count: &mut usize| -> Option<Result<ContentToken, ()>> {
+        let tok = parser.next_content_token()?;
+        *count += 1;
+        if *count > MAX_CMAP_TOKENS {
+            Some(Err(()))
+        } else {
+            Some(Ok(tok))
+        }
+    };
 
-    let mut i = 0usize;
-    while i < tokens.len() {
-        if let ContentToken::Op(op) = &tokens[i] {
-            match op.as_slice() {
-                b"begincodespacerange" => {
-                    i += 1;
-                    while i < tokens.len() {
-                        if matches!(&tokens[i], ContentToken::Op(o) if o == b"endcodespacerange") {
-                            break;
-                        }
-                        if i + 1 < tokens.len() {
-                            if let (
-                                ContentToken::Obj(PdfObj::Str(lo)),
-                                ContentToken::Obj(PdfObj::Str(_hi)),
-                            ) = (&tokens[i], &tokens[i + 1])
-                            {
-                                if !cmap.code_lengths.contains(&lo.len()) {
-                                    cmap.code_lengths.push(lo.len());
+    while let Some(res) = next_tok(&mut p, &mut token_count) {
+        let Ok(tok) = res else {
+            return None;
+        };
+        let ContentToken::Op(op) = tok else {
+            continue;
+        };
+        match op.as_slice() {
+            b"begincodespacerange" => {
+                let mut first_len: Option<usize> = None;
+                while let Some(r) = next_tok(&mut p, &mut token_count) {
+                    let Ok(t) = r else {
+                        return None;
+                    };
+                    match t {
+                        ContentToken::Op(o) if o == b"endcodespacerange" => break,
+                        ContentToken::Obj(PdfObj::Str(s)) => {
+                            if let Some(lo_len) = first_len.take() {
+                                if !cmap.code_lengths.contains(&lo_len) {
+                                    cmap.code_lengths.push(lo_len);
                                 }
-                                i += 2;
-                                continue;
+                            } else {
+                                first_len = Some(s.len());
                             }
                         }
-                        i += 1;
+                        _ => first_len = None,
                     }
                 }
-                b"beginbfchar" => {
-                    i += 1;
-                    while i < tokens.len() {
-                        if matches!(&tokens[i], ContentToken::Op(o) if o == b"endbfchar") {
-                            break;
-                        }
-                        if i + 1 < tokens.len() {
-                            if let (
-                                ContentToken::Obj(PdfObj::Str(src)),
-                                ContentToken::Obj(PdfObj::Str(dst)),
-                            ) = (&tokens[i], &tokens[i + 1])
-                            {
-                                let dst_str = decode_cmap_dest(dst);
-                                if !insert_cmap_entry(&mut cmap, src, dst_str, budget) {
+            }
+            b"beginbfchar" => {
+                let mut pending_src: Option<Vec<u8>> = None;
+                while let Some(r) = next_tok(&mut p, &mut token_count) {
+                    let Ok(t) = r else {
+                        return None;
+                    };
+                    match t {
+                        ContentToken::Op(o) if o == b"endbfchar" => break,
+                        ContentToken::Obj(PdfObj::Str(bytes)) => {
+                            if let Some(src) = pending_src.take() {
+                                let dst_str = decode_cmap_dest(&bytes);
+                                if !insert_cmap_entry(&mut cmap, &src, dst_str, budget) {
                                     return None;
                                 }
-                                i += 2;
-                                continue;
+                            } else {
+                                pending_src = Some(bytes);
                             }
                         }
-                        i += 1;
+                        _ => pending_src = None,
                     }
                 }
-                b"beginbfrange" => {
-                    i += 1;
-                    while i < tokens.len() {
-                        if matches!(&tokens[i], ContentToken::Op(o) if o == b"endbfrange") {
-                            break;
+            }
+            b"beginbfrange" => {
+                let mut start_opt: Option<Vec<u8>> = None;
+                let mut end_opt: Option<Vec<u8>> = None;
+                while let Some(r) = next_tok(&mut p, &mut token_count) {
+                    let Ok(t) = r else {
+                        return None;
+                    };
+                    if matches!(&t, ContentToken::Op(o) if o == b"endbfrange") {
+                        break;
+                    }
+                    if start_opt.is_none() {
+                        if let ContentToken::Obj(PdfObj::Str(s)) = t {
+                            start_opt = Some(s);
                         }
-                        if i + 2 < tokens.len() {
-                            if let (
-                                ContentToken::Obj(PdfObj::Str(start_bytes)),
-                                ContentToken::Obj(PdfObj::Str(end_bytes)),
-                                third,
-                            ) = (&tokens[i], &tokens[i + 1], &tokens[i + 2])
-                            {
-                                let code_len = start_bytes.len();
-                                let start_code = read_be_uint(start_bytes) as u32;
-                                let end_code = read_be_uint(end_bytes) as u32;
-                                if end_code >= start_code && (end_code - start_code) <= MAX_CMAP_RANGE
-                                {
-                                    match third {
-                                        ContentToken::Obj(PdfObj::Str(dst_start)) => {
-                                            let mut dst_units: Vec<u16> = if dst_start.len() >= 2
-                                                && dst_start.len() % 2 == 0
-                                            {
-                                                dst_start
-                                                    .chunks_exact(2)
-                                                    .map(|c| u16::from_be_bytes([c[0], c[1]]))
-                                                    .collect()
-                                            } else if dst_start.len() == 1 {
-                                                vec![dst_start[0] as u16]
-                                            } else {
-                                                Vec::new()
-                                            };
-                                            if !dst_units.is_empty() {
-                                                let count = (end_code - start_code) as usize + 1;
-                                                let est_entry =
-                                                    dst_units.len().saturating_mul(2).saturating_add(32);
-                                                if cmap
-                                                    .expanded_bytes
-                                                    .saturating_add(count.saturating_mul(est_entry))
-                                                    > budget
-                                                {
-                                                    return None;
-                                                }
-                                                for code in start_code..=end_code {
-                                                    let s = String::from_utf16_lossy(&dst_units);
-                                                    if !insert_cmap_code(
-                                                        &mut cmap, code_len, code, s, budget,
-                                                    ) {
-                                                        return None;
-                                                    }
-                                                    if let Some(last) = dst_units.last_mut() {
-                                                        *last = last.wrapping_add(1);
-                                                    }
-                                                }
-                                            }
+                        continue;
+                    }
+                    if end_opt.is_none() {
+                        if let ContentToken::Obj(PdfObj::Str(s)) = t {
+                            end_opt = Some(s);
+                        } else {
+                            start_opt = None;
+                        }
+                        continue;
+                    }
+                    let start_bytes = start_opt.take().unwrap();
+                    let end_bytes = end_opt.take().unwrap();
+                    let code_len = start_bytes.len();
+                    let start_code = read_be_uint(&start_bytes) as u32;
+                    let end_code = read_be_uint(&end_bytes) as u32;
+                    if end_code >= start_code && (end_code - start_code) <= MAX_CMAP_RANGE {
+                        match t {
+                            ContentToken::Obj(PdfObj::Str(dst_start)) => {
+                                let mut dst_units: Vec<u16> =
+                                    if dst_start.len() >= 2 && dst_start.len() % 2 == 0 {
+                                        dst_start
+                                            .chunks_exact(2)
+                                            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                                            .collect()
+                                    } else if dst_start.len() == 1 {
+                                        vec![dst_start[0] as u16]
+                                    } else {
+                                        Vec::new()
+                                    };
+                                if !dst_units.is_empty() {
+                                    let count = (end_code - start_code) as usize + 1;
+                                    let est_entry =
+                                        dst_units.len().saturating_mul(2).saturating_add(32);
+                                    if cmap
+                                        .expanded_bytes
+                                        .saturating_add(count.saturating_mul(est_entry))
+                                        > budget
+                                    {
+                                        return None;
+                                    }
+                                    for code in start_code..=end_code {
+                                        let s = String::from_utf16_lossy(&dst_units);
+                                        if !insert_cmap_code(&mut cmap, code_len, code, s, budget) {
+                                            return None;
                                         }
-                                        ContentToken::Obj(PdfObj::Array(arr)) => {
-                                            for (offset, entry) in arr.iter().enumerate() {
-                                                let code = start_code.saturating_add(offset as u32);
-                                                if code > end_code {
-                                                    break;
-                                                }
-                                                if let PdfObj::Str(dst_bytes) = entry {
-                                                    let s = decode_cmap_dest(dst_bytes);
-                                                    if !insert_cmap_code(
-                                                        &mut cmap, code_len, code, s, budget,
-                                                    ) {
-                                                        return None;
-                                                    }
-                                                }
-                                            }
+                                        if let Some(last) = dst_units.last_mut() {
+                                            *last = last.wrapping_add(1);
                                         }
-                                        _ => {}
                                     }
                                 }
-                                i += 3;
-                                continue;
                             }
+                            ContentToken::Obj(PdfObj::Array(arr)) => {
+                                for (offset, entry) in arr.iter().enumerate() {
+                                    let code = start_code.saturating_add(offset as u32);
+                                    if code > end_code {
+                                        break;
+                                    }
+                                    if let PdfObj::Str(dst_bytes) = entry {
+                                        let s = decode_cmap_dest(dst_bytes);
+                                        if !insert_cmap_code(&mut cmap, code_len, code, s, budget) {
+                                            return None;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                        i += 1;
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
-        i += 1;
     }
 
     Some(cmap)
@@ -4167,6 +4209,37 @@ mod tests {
         assert!(
             !extract_pdf(&pdf_cmap_bomb, 10).supported,
             "oversized expanded ToUnicode bfrange must fall back without allocating 100+ MiB"
+        );
+
+        // Large compressed ToUnicode stream (> MAX_CMAP_STREAM_BYTES) must abort during decompression.
+        let mut huge_bfchar = String::from("1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n");
+        let block = "100 beginbfchar\n".to_string() + &"<0001> <0041>\n".repeat(100) + "endbfchar\n";
+        while huge_bfchar.len() < 5 * 1024 * 1024 {
+            huge_bfchar.push_str(&block);
+        }
+        let huge_z = zlib_compress(huge_bfchar.as_bytes());
+        let mut huge_obj = format!(
+            "<< /Filter /FlateDecode /Length {} >>\nstream\n",
+            huge_z.len()
+        )
+        .into_bytes();
+        huge_obj.extend_from_slice(&huge_z);
+        huge_obj.extend_from_slice(b"\nendstream");
+        let pdf_huge_cmap = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+                stream_obj(b"BT /F1 12 Tf <0001> Tj ET"),
+                b"<< /Type /Font /Subtype /Type0 /BaseFont /Custom /ToUnicode 6 0 R >>".to_vec(),
+                huge_obj,
+            ],
+            None,
+        );
+        assert!(
+            !extract_pdf(&pdf_huge_cmap, 10).supported,
+            "oversized compressed ToUnicode stream must be rejected before materializing tokens"
         );
     }
 }

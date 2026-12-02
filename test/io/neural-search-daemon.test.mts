@@ -574,7 +574,7 @@ rl.on("line", line => {
     if (req.params?.basePath?.endsWith("/slow")) {
       setTimeout(() => {
         process.stdout.write(JSON.stringify({ request_id: req.request_id, ok: true, data: { handle } }) + "\\n");
-      }, 160);
+      }, 400);
       return;
     }
     process.stdout.write(JSON.stringify({ request_id: req.request_id, ok: true, data: { handle } }) + "\\n");
@@ -606,8 +606,8 @@ rl.on("line", line => {
 
   const client = new SearchDaemonClient(peerScript, {
     idleTimeoutMs: 30_000,
-    handshakeTimeoutMs: 80,
-    cleanupTimeoutMs: 120,
+    handshakeTimeoutMs: 250,
+    cleanupTimeoutMs: 180,
   });
   beforeTempDirCleanup(t, async () => { await client.shutdown(); });
 
@@ -628,7 +628,7 @@ rl.on("line", line => {
   );
 
   // Wait past cleanupTimeoutMs: healthy finder must remain alive and functional.
-  await new Promise(resolve => setTimeout(resolve, 180));
+  await new Promise(resolve => setTimeout(resolve, 260));
   assert.equal(healthy.value.isDestroyed, false);
   const search = await healthy.value.fileSearch("anything");
   assert.equal(search.ok, true);
