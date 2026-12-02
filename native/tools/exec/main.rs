@@ -20,6 +20,12 @@ enum Request {
         tty: bool,
         pipe_stdin: bool,
         arg0: Option<String>,
+        #[serde(default)]
+        sanitize_pipe: bool,
+        #[serde(default)]
+        archive_path: Option<String>,
+        #[serde(default)]
+        archive_threshold_bytes: Option<usize>,
     },
     Read {
         request_id: u64,
@@ -36,6 +42,13 @@ enum Request {
     Terminate {
         request_id: u64,
         process_id: String,
+    },
+    Archive {
+        request_id: u64,
+        process_id: String,
+        action: ArchiveAction,
+        #[serde(default)]
+        incomplete_reason: Option<String>,
     },
     Shutdown {
         request_id: u64,
@@ -95,6 +108,9 @@ async fn main() -> anyhow::Result<()> {
                 tty,
                 pipe_stdin,
                 arg0,
+                sanitize_pipe,
+                archive_path,
+                archive_threshold_bytes,
             } => {
                 let result = backend
                     .exec(ExecParams {
@@ -105,6 +121,9 @@ async fn main() -> anyhow::Result<()> {
                         tty,
                         pipe_stdin,
                         arg0,
+                        sanitize_pipe,
+                        archive_path: archive_path.map(PathBuf::from),
+                        archive_threshold_bytes,
                     })
                     .await
                     .map_err(|e| e.to_string());
@@ -146,6 +165,22 @@ async fn main() -> anyhow::Result<()> {
                 let result = backend
                     .terminate_process(TerminateParams {
                         process_id: ProcessId::from(process_id),
+                    })
+                    .await
+                    .map_err(|e| e.to_string());
+                print_response(request_id, result);
+            }
+            Request::Archive {
+                request_id,
+                process_id,
+                action,
+                incomplete_reason,
+            } => {
+                let result = backend
+                    .exec_archive(ArchiveParams {
+                        process_id: ProcessId::from(process_id),
+                        action,
+                        incomplete_reason,
                     })
                     .await
                     .map_err(|e| e.to_string());

@@ -3,11 +3,11 @@
   "target": "x86_64-pc-windows-msvc",
   "source": {
     "root": "native/tools",
-    "baseRevision": "90aef0f2419368df2ea5c004fae55e55040d85c6",
-    "baseRef": "v0.21.0-67-g90aef0f",
+    "baseRevision": "d33d95f473a70d3e47c154646c725f523abb746d",
+    "baseRef": "semantic-cpu-linux-x64-20261201.1-13-gd33d95f",
     "modified": true,
     "verification": "Requires a Git checkout containing native/tools; installed packages contain helper bytes only.",
-    "sha256": "d5852fc3b10c04dc817aa70ced000089fd90151f5925655f2481aca7852726fd",
+    "sha256": "e9095f786e9e54413722e97811f75aac35f58c56455b3148a19aae188e2cced7",
     "inputs": [
       {
         "path": "native/tools/Cargo.lock",
@@ -95,19 +95,23 @@
       },
       {
         "path": "native/tools/exec/lib.rs",
-        "sha256": "d1e16b97c5c3cd36fb949964a5d721ac90c251f62d32014c396e1f518bd618fc"
+        "sha256": "52943b18ad314d89b954cc58cf92b28613db286dc232ed3a3279f40135e2b93f"
       },
       {
         "path": "native/tools/exec/local_process.rs",
-        "sha256": "c34f2616952dbd0763af4514d9678dab582545d275de42b4b30689f5e1f7cbbc"
+        "sha256": "65deadab86f8c6414f466c6b6e91a91651bc10623156e32689c4c3ff50d8e520"
       },
       {
         "path": "native/tools/exec/main.rs",
-        "sha256": "65981cac5d7a67d46dd3c1bfe023ccdbf07964c47844257ec205d5aeb0546b3f"
+        "sha256": "2425835623e530c79cada5a450d59bd61f825a15d28a062594cf4c49305a1ca9"
+      },
+      {
+        "path": "native/tools/exec/output.rs",
+        "sha256": "af484595ae74da4b3bd4372c388dfa65fa8bbfe6cb307e3a91473c3bef7372c4"
       },
       {
         "path": "native/tools/exec/protocol.rs",
-        "sha256": "37fc86765b99eacf60fe781d357742eddb5a345fefba13948097cccf37646966"
+        "sha256": "9431d0828c05288ee64d2ad21c3026188235b6c83872144377eeb003359cbc91"
       },
       {
         "path": "scripts/lib/native-assets.mjs",
@@ -128,9 +132,9 @@
       "--bin",
       "exec_bridge"
     ],
-    "rustc": "rustc 1.94.0 (4a4ef493e 2026-03-02)",
-    "cargo": "cargo 1.94.0 (85eff7c80 2026-01-15)",
-    "linker": "rust-lld",
+    "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
+    "cargo": "cargo 1.98.0 (797e8a9bc 2026-08-05)",
+    "linker": "link.exe",
     "rustFlags": [
       "-C",
       "target-feature=+crt-static",
@@ -141,8 +145,8 @@
   "assets": [
     {
       "path": "assets/native-tools/exec/win32-x64/exec_bridge.exe",
-      "sha256": "e88d9c47dfac99ccb1e5abaf50208fb146a59df21686c93bb0dc92f2ba76da08",
-      "bytes": 1263616,
+      "sha256": "2b68fda37ee879dec5ef63dfd59c11e84f3a77af4185c9faafaba6cb3b846eaa",
+      "bytes": 1280000,
       "abi": {
         "machine": "x86-64",
         "crt": "static",
@@ -151,6 +155,7 @@
           "advapi32.dll",
           "api-ms-win-core-synch-l1-2-0.dll",
           "bcryptprimitives.dll",
+          "kernel32.dll",
           "ntdll.dll",
           "ws2_32.dll"
         ]

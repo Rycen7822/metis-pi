@@ -17,6 +17,15 @@ export interface BridgeReadResponse {
 	exitCode?: number | null | undefined;
 	closed: boolean;
 	failure?: string | null | undefined;
+	sanitized?: boolean | undefined;
+	nativeArchive?: boolean | undefined;
+}
+
+export interface BridgeArchiveResponse {
+	path?: string | null | undefined;
+	bytes: number;
+	complete: boolean;
+	error?: string | null | undefined;
 }
 
 export interface ExecBridgeClient {

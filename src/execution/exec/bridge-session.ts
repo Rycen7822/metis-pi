@@ -1,6 +1,11 @@
 import { StringDecoder } from "node:string_decoder";
 import { getCodexShellArgs } from "../runtime-shell.ts";
-import { chunkToBytes, createExecBridgeClient, type BridgeReadResponse } from "./bridge-client.ts";
+import {
+	chunkToBytes,
+	createExecBridgeClient,
+	type BridgeArchiveResponse,
+	type BridgeReadResponse,
+} from "./bridge-client.ts";
 
 const EXIT_OUTPUT_GRACE_MS = 100;
 
@@ -9,6 +14,14 @@ export interface BridgeExecInput {
 	executionEnv: NodeJS.ProcessEnv;
 	tty?: boolean | undefined;
 	login?: boolean | undefined;
+	sanitizePipe?: boolean | undefined;
+	archivePath?: string | undefined;
+	archiveThresholdBytes?: number | undefined;
+}
+
+export interface BridgeOutputMeta {
+	sanitized: boolean;
+	nativeArchive: boolean;
 }
 
 /** A process handle; delivery, waits, retention and public IDs belong to its manager. */
@@ -17,15 +30,17 @@ export interface BridgeExecProcess {
 	readonly exitCode: number | undefined;
 	readonly terminating: boolean;
 	readonly outputError: string | undefined;
+	readonly usesNativeArchive: boolean;
 	poll(waitMs?: number): Promise<void>;
 	waitForStartup(signal?: AbortSignal): Promise<void>;
 	write(chars: string): Promise<void>;
 	terminate(): Promise<void>;
+	finalizeArchive(action: "preserve" | "close", incompleteReason?: string): Promise<BridgeArchiveResponse | undefined>;
 }
 
 export interface BridgeSessionHooks {
 	isOwned(): boolean;
-	onOutput(text: string): void;
+	onOutput(text: string, meta?: BridgeOutputMeta): void;
 	onExit(): void;
 }
 
@@ -56,6 +71,9 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 		let observedExitCode: number | null | undefined;
 		let outputDecodersFlushed = false;
 		let outputFailure: string | undefined;
+		let usesNativeArchive = false;
+		let usesNativeUtf8 = false;
+		let archiveFinalized = false;
 		const outputDecoders = {
 			stdout: new StringDecoder("utf8"),
 			stderr: new StringDecoder("utf8"),
@@ -81,16 +99,22 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 				wait_ms: waitMs,
 			});
 			if (!hooks.isOwned()) return;
+			const sanitized = response.sanitized === true;
+			const nativeArchive = response.nativeArchive === true;
+			if (nativeArchive) usesNativeArchive = true;
+			if (sanitized || nativeArchive) usesNativeUtf8 = true;
+			const meta: BridgeOutputMeta = { sanitized, nativeArchive };
 			if (response.failure) {
 				outputFailure ??= response.failure;
-				hooks.onOutput("");
+				hooks.onOutput("", meta);
 			}
 			let receivedOutput = false;
 			for (const chunk of response.chunks ?? []) {
 				if (chunk.seq <= lastSeq) continue;
-				const text = outputDecoders[chunk.stream].write(chunkToBytes(chunk.chunk));
+				const bytes = chunkToBytes(chunk.chunk);
+				const text = usesNativeUtf8 ? bytes.toString("utf8") : outputDecoders[chunk.stream].write(bytes);
 				lastSeq = chunk.seq;
-				hooks.onOutput(text);
+				hooks.onOutput(text, meta);
 				receivedOutput = true;
 			}
 			lastSeq = Math.max(lastSeq, response.nextSeq - 1);
@@ -102,7 +126,9 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 				&& Date.now() - postExitIdleSince >= EXIT_OUTPUT_GRACE_MS;
 			if (response.closed && !outputDecodersFlushed) {
 				outputDecodersFlushed = true;
-				for (const decoder of Object.values(outputDecoders)) hooks.onOutput(decoder.end());
+				if (!usesNativeUtf8) {
+					for (const decoder of Object.values(outputDecoders)) hooks.onOutput(decoder.end(), meta);
+				}
 			}
 			if (response.closed || postExitIdle) {
 				// Descendants can keep pipes open after the main process exits. The host's
@@ -154,6 +180,11 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 					tty: Boolean(input.tty),
 					pipe_stdin: Boolean(input.tty),
 					arg0: null,
+					...(input.sanitizePipe ? { sanitize_pipe: true } : {}),
+					...(input.archivePath ? { archive_path: input.archivePath } : {}),
+					...(input.archiveThresholdBytes !== undefined
+						? { archive_threshold_bytes: input.archiveThresholdBytes }
+						: {}),
 				});
 				started = true;
 				if (signal?.aborted) {
@@ -191,6 +222,7 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 					? "Output capture ended before all output streams closed; later output may be omitted."
 					: undefined);
 			},
+			get usesNativeArchive() { return usesNativeArchive; },
 			poll,
 			waitForStartup,
 			write: async (chars) => {
@@ -204,6 +236,16 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 				terminating = true;
 				await startup;
 				if (started && exitCode === undefined) await bridge.request({ op: "terminate", process_id: processId });
+			},
+			finalizeArchive: async (action, incompleteReason) => {
+				if (!usesNativeArchive || archiveFinalized) return undefined;
+				archiveFinalized = true;
+				return bridge.request<BridgeArchiveResponse>({
+					op: "archive",
+					process_id: processId,
+					action,
+					...(incompleteReason ? { incomplete_reason: incompleteReason } : {}),
+				});
 			},
 		};
 	}

@@ -25,6 +25,12 @@ pub struct ExecParams {
     #[serde(default)]
     pub pipe_stdin: bool,
     pub arg0: Option<String>,
+    #[serde(default)]
+    pub sanitize_pipe: bool,
+    #[serde(default)]
+    pub archive_path: Option<PathBuf>,
+    #[serde(default)]
+    pub archive_threshold_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +64,34 @@ pub struct ReadResponse {
     pub closed: bool,
     /// Output capture failure does not change the process exit status.
     pub failure: Option<String>,
+    pub sanitized: bool,
+    pub native_archive: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveAction {
+    Preserve,
+    Close,
+    Status,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveParams {
+    pub process_id: ProcessId,
+    pub action: ArchiveAction,
+    #[serde(default)]
+    pub incomplete_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveResponse {
+    pub path: Option<String>,
+    pub bytes: u64,
+    pub complete: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

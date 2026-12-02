@@ -5,11 +5,15 @@ use std::time::Duration;
 use codex_utils_pty::{ProcessHandle, TerminalSize};
 use tokio::sync::{Mutex, Notify};
 
+use crate::output::{NativeOutputArchive, PipeSanitizer, Utf8StreamDecoder};
 use crate::protocol::{
-    ExecOutputStream, ExecParams, ExecResponse, ProcessOutputChunk, ReadParams, ReadResponse,
-    TerminateParams, TerminateResponse, WriteParams, WriteResponse, WriteStatus,
+    ArchiveAction, ArchiveParams, ArchiveResponse, ExecOutputStream, ExecParams, ExecResponse,
+    ProcessOutputChunk, ReadParams, ReadResponse, TerminateParams, TerminateResponse, WriteParams,
+    WriteResponse, WriteStatus,
 };
 use crate::{ExecServerError, ProcessId};
+
+const DEFAULT_ARCHIVE_THRESHOLD_BYTES: usize = 32 * 1024;
 
 const RETAINED_OUTPUT_BYTES_PER_PROCESS: usize = 8 * 1024 * 1024;
 #[cfg(test)]
@@ -27,6 +31,8 @@ struct RunningProcess {
     session: ProcessHandle,
     tty: bool,
     pipe_stdin: bool,
+    sanitize_pipe: bool,
+    archive: Option<NativeOutputArchive>,
     output: VecDeque<RetainedOutputChunk>,
     retained_bytes: usize,
     evicted_through_seq: u64,
@@ -133,6 +139,17 @@ impl LocalProcess {
             }
         };
 
+        let sanitize_pipe = params.sanitize_pipe && !params.tty;
+        let has_native_archive = params.archive_path.is_some();
+        let archive = params.archive_path.map(|path| {
+            NativeOutputArchive::new(
+                path,
+                params
+                    .archive_threshold_bytes
+                    .unwrap_or(DEFAULT_ARCHIVE_THRESHOLD_BYTES),
+            )
+        });
+
         let output_notify = Arc::new(Notify::new());
         {
             let mut process_map = self.inner.processes.lock().await;
@@ -142,6 +159,8 @@ impl LocalProcess {
                     session: spawned.session,
                     tty: params.tty,
                     pipe_stdin: params.pipe_stdin,
+                    sanitize_pipe,
+                    archive,
                     output: VecDeque::new(),
                     retained_bytes: 0,
                     evicted_through_seq: 0,
@@ -161,6 +180,8 @@ impl LocalProcess {
             } else {
                 ExecOutputStream::Stdout
             },
+            sanitize_pipe,
+            has_native_archive,
             spawned.stdout_rx,
             Arc::clone(&self.inner),
             Arc::clone(&output_notify),
@@ -169,6 +190,8 @@ impl LocalProcess {
             tokio::spawn(stream_output(
                 process_id.clone(),
                 ExecOutputStream::Stderr,
+                sanitize_pipe,
+                has_native_archive,
                 spawned.stderr_rx,
                 Arc::clone(&self.inner),
                 Arc::clone(&output_notify),
@@ -231,6 +254,8 @@ impl LocalProcess {
                         failure: (after_seq < process.evicted_through_seq).then(|| {
                             "Earlier output was omitted because the output retention limit was exceeded.".to_string()
                         }),
+                        sanitized: process.sanitize_pipe,
+                        native_archive: process.archive.is_some(),
                     },
                     Arc::clone(&process.output_notify),
                 )
@@ -302,37 +327,140 @@ impl LocalProcess {
         };
         Ok(TerminateResponse { running })
     }
+    pub async fn exec_archive(
+        &self,
+        params: ArchiveParams,
+    ) -> Result<ArchiveResponse, ExecServerError> {
+        let mut process_map = self.inner.processes.lock().await;
+        let Some(ProcessEntry::Running(process)) = process_map.get_mut(&params.process_id) else {
+            return Ok(ArchiveResponse {
+                path: None,
+                bytes: 0,
+                complete: true,
+                error: None,
+            });
+        };
+        let Some(archive) = process.archive.as_mut() else {
+            return Ok(ArchiveResponse {
+                path: None,
+                bytes: 0,
+                complete: true,
+                error: None,
+            });
+        };
+        if let Some(reason) = params.incomplete_reason {
+            archive.mark_incomplete(reason);
+        }
+        match params.action {
+            ArchiveAction::Preserve => {
+                archive.preserve();
+                archive.close();
+            }
+            ArchiveAction::Close => {
+                archive.close();
+            }
+            ArchiveAction::Status => {}
+        }
+        let snap = archive.snapshot();
+        Ok(ArchiveResponse {
+            path: snap.path,
+            bytes: snap.bytes,
+            complete: snap.complete,
+            error: snap.error,
+        })
+    }
+}
+
+fn push_retained_chunk(process: &mut RunningProcess, stream: ExecOutputStream, chunk: Vec<u8>) {
+    let seq = process.next_seq;
+    process.next_seq += 1;
+    process.retained_bytes += chunk.len();
+    process
+        .output
+        .push_back(RetainedOutputChunk { seq, stream, chunk });
+    while process.retained_bytes > RETAINED_OUTPUT_BYTES_PER_PROCESS {
+        let Some(evicted) = process.output.pop_front() else {
+            break;
+        };
+        process.retained_bytes = process.retained_bytes.saturating_sub(evicted.chunk.len());
+        process.evicted_through_seq = evicted.seq;
+    }
 }
 
 async fn stream_output(
     process_id: ProcessId,
     stream: ExecOutputStream,
+    sanitize_pipe: bool,
+    has_native_archive: bool,
     mut receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
     inner: Arc<Inner>,
     output_notify: Arc<Notify>,
 ) {
+    let decode_utf8 = sanitize_pipe || has_native_archive;
+    let mut decoder = Utf8StreamDecoder::default();
+    let mut sanitizer = PipeSanitizer::default();
+
     while let Some(chunk) = receiver.recv().await {
+        let (raw_decoded, out_bytes) = if decode_utf8 {
+            let decoded = decoder.push(&chunk);
+            let out = if sanitize_pipe {
+                sanitizer.push(&decoded).into_bytes()
+            } else {
+                decoded.as_bytes().to_vec()
+            };
+            (Some(decoded), out)
+        } else {
+            (None, chunk)
+        };
+        let mut notified = false;
         {
             let mut processes = inner.processes.lock().await;
             let Some(ProcessEntry::Running(process)) = processes.get_mut(&process_id) else {
                 break;
             };
-            let seq = process.next_seq;
-            process.next_seq += 1;
-            process.retained_bytes += chunk.len();
-            process
-                .output
-                .push_back(RetainedOutputChunk { seq, stream, chunk });
-            while process.retained_bytes > RETAINED_OUTPUT_BYTES_PER_PROCESS {
-                let Some(evicted) = process.output.pop_front() else {
-                    break;
-                };
-                process.retained_bytes = process.retained_bytes.saturating_sub(evicted.chunk.len());
-                process.evicted_through_seq = evicted.seq;
+            if let (Some(decoded), Some(archive)) = (raw_decoded.as_deref(), process.archive.as_mut())
+            {
+                archive.append(decoded);
+            }
+            if !out_bytes.is_empty() {
+                push_retained_chunk(process, stream, out_bytes);
+                notified = true;
             }
         }
-        output_notify.notify_waiters();
+        if notified {
+            output_notify.notify_waiters();
+        }
     }
+
+    if decode_utf8 {
+        let tail_raw = decoder.finish();
+        let tail_out = if sanitize_pipe {
+            let mut s = sanitizer.push(&tail_raw);
+            s.push_str(&sanitizer.finish());
+            s.into_bytes()
+        } else {
+            tail_raw.as_bytes().to_vec()
+        };
+        let mut notified = false;
+        if !tail_raw.is_empty() || !tail_out.is_empty() {
+            let mut processes = inner.processes.lock().await;
+            if let Some(ProcessEntry::Running(process)) = processes.get_mut(&process_id) {
+                if !tail_raw.is_empty() {
+                    if let Some(archive) = process.archive.as_mut() {
+                        archive.append(&tail_raw);
+                    }
+                }
+                if !tail_out.is_empty() {
+                    push_retained_chunk(process, stream, tail_out);
+                    notified = true;
+                }
+            }
+        }
+        if notified {
+            output_notify.notify_waiters();
+        }
+    }
+
     finish_output_stream(process_id, inner).await;
 }
 
@@ -417,6 +545,9 @@ mod tests {
                 tty: false,
                 pipe_stdin: false,
                 arg0: None,
+                sanitize_pipe: false,
+                archive_path: None,
+                archive_threshold_bytes: None,
             })
             .await
             .unwrap();
@@ -455,6 +586,9 @@ mod tests {
                 tty: false,
                 pipe_stdin: true,
                 arg0: None,
+                sanitize_pipe: false,
+                archive_path: None,
+                archive_threshold_bytes: None,
             })
             .await
             .unwrap();
@@ -525,6 +659,7 @@ mod tests {
                 argv: vec!["sh".into(), "-c".into(), format!("head -c {bytes} /dev/zero")],
                 cwd: std::env::current_dir().unwrap(), env: HashMap::new(),
                 tty: false, pipe_stdin: false, arg0: None,
+                sanitize_pipe: false, archive_path: None, archive_threshold_bytes: None,
             }).await.unwrap();
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
@@ -573,6 +708,9 @@ mod tests {
                 tty: false,
                 pipe_stdin: true,
                 arg0: None,
+                sanitize_pipe: false,
+                archive_path: None,
+                archive_threshold_bytes: None,
             })
             .await
             .unwrap();
@@ -601,5 +739,79 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(String::from_utf8(output).unwrap(), "ping");
         backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn native_sanitize_and_archive_separates_raw_from_clean() {
+        let dir = std::env::temp_dir().join(format!("metis-exec-native-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let archive_path = dir.join("exec-native.log");
+        let backend = LocalProcess::default();
+        let process_id = ProcessId::from("native-san");
+        backend
+            .exec(ExecParams {
+                process_id: process_id.clone(),
+                argv: vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "printf 'A\\r\\n\\033[31mRED\\033[0m\\r\\n'".into(),
+                ],
+                cwd: std::env::current_dir().unwrap(),
+                env: HashMap::new(),
+                tty: false,
+                pipe_stdin: false,
+                arg0: None,
+                sanitize_pipe: true,
+                archive_path: Some(archive_path.clone()),
+                archive_threshold_bytes: Some(4),
+            })
+            .await
+            .unwrap();
+
+        let mut cursor = 0;
+        let mut clean = Vec::new();
+        let mut saw_sanitized = false;
+        let mut saw_archive = false;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let resp = backend
+                    .exec_read(ReadParams {
+                        process_id: process_id.clone(),
+                        after_seq: Some(cursor),
+                        max_bytes: None,
+                        wait_ms: Some(100),
+                    })
+                    .await
+                    .unwrap();
+                saw_sanitized |= resp.sanitized;
+                saw_archive |= resp.native_archive;
+                for c in resp.chunks {
+                    clean.extend_from_slice(&c.chunk.0);
+                }
+                cursor = resp.next_seq.saturating_sub(1);
+                if resp.closed {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let arch = backend
+            .exec_archive(ArchiveParams {
+                process_id,
+                action: ArchiveAction::Close,
+                incomplete_reason: None,
+            })
+            .await
+            .unwrap();
+        assert!(saw_sanitized);
+        assert!(saw_archive);
+        assert_eq!(String::from_utf8(clean).unwrap(), "A\nRED\n");
+        assert_eq!(arch.path.as_deref(), Some(archive_path.to_string_lossy().as_ref()));
+        assert!(arch.complete);
+        assert_eq!(std::fs::read_to_string(&archive_path).unwrap(), "A\r\n\x1b[31mRED\x1b[0m\r\n");
+        backend.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
