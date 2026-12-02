@@ -144,6 +144,8 @@ test("extractPDFToMarkdown passes PDF.js errors-only verbosity", () => {
 				input: buildChildScript(extractorUrl, true),
 				encoding: "utf8",
 				maxBuffer: 2 * 1024 * 1024,
+				// Exercise the unpdf fallback specifically to verify PDF.js verbosity options.
+				env: { ...process.env, METIS_WEB_WORKER_BIN: "" },
 			},
 		);
 

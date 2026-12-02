@@ -12,20 +12,20 @@ interface Excerpt {
 }
 
 /** Entries and gaps start with '['; the footer starts with '#'. Their left-hand separator makes their costs additive. */
-export function createWindow(total: number, budget: number, measure: QueryInputBudget["measure"]) {
+export async function createWindow(total: number, budget: number, measure: QueryInputBudget["measure"]) {
 	const entries: Array<Excerpt & { index: number }> = [];
 	const gapCosts = new Map<number, number>();
-	function gapCost(count: number): number {
+	async function gapCost(count: number): Promise<number> {
 		if (count === 0) return 0;
 		const cached = gapCosts.get(count);
 		if (cached !== undefined) return cached;
-		const cost = measure(omitted(count) + WINDOW_SEPARATOR);
+		const cost = await measure(omitted(count) + WINDOW_SEPARATOR);
 		gapCosts.set(count, cost);
 		return cost;
 	}
-	let remaining = budget - gapCost(total);
+	let remaining = budget - await gapCost(total);
 	return {
-		at(index: number) {
+		async at(index: number) {
 			let start = 0, end = entries.length;
 			while (start < end) {
 				const mid = Math.floor((start + end) / 2);
@@ -39,7 +39,7 @@ export function createWindow(total: number, budget: number, measure: QueryInputB
 			} else {
 				const before = entries[start - 1]?.index ?? -1;
 				const after = entries[start]?.index ?? total;
-				available += gapCost(after - before - 1) - gapCost(index - before - 1) - gapCost(after - index - 1);
+				available += await gapCost(after - before - 1) - await gapCost(index - before - 1) - await gapCost(after - index - 1);
 			}
 			return {
 				available,

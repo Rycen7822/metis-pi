@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
 import { isDeepStrictEqual } from "node:util";
 import { convertToLlm, estimateTokens, type SessionProjection } from "@earendil-works/pi-coding-agent";
+import { NativeHelperClient, resolveHelperBinary, toWellFormedUtf8 } from "../native-helper/client.ts";
 
 export interface TokenComparison {
   piBefore: number;
@@ -41,6 +43,17 @@ const MAX_CACHED_COMPARISONS = 64;
 type ProxyCounts = Pick<TokenComparison, "proxyDelta" | "proxyBefore" | "proxyAfter">;
 type RewriteMessage = Extract<SessionProjection["messages"][number], { role: "toolResult" | "custom" | "user" }>;
 type RewriteCount = { before: number; after: number; piBefore: number; piAfter: number };
+type EncoderBackend =
+  | { readonly kind: "helper"; readonly client: NativeHelperClient }
+  | { readonly kind: "worker"; readonly worker: Worker };
+type BackendCompareResult = { delta?: number; before?: number; after?: number; error?: boolean };
+
+const require = createRequire(import.meta.url);
+let o200kEncoderPath: string | undefined;
+function getO200kEncoderPath(): string {
+  o200kEncoderPath ??= require.resolve("tiktoken/encoders/o200k_base.json");
+  return o200kEncoderPath;
+}
 
 function rewriteFields(message: RewriteMessage) {
   return message.role === "toolResult"
@@ -50,8 +63,8 @@ function rewriteFields(message: RewriteMessage) {
 
 /** One lazy encoder; FIFO keeps concurrent summary validations from displacing each other. */
 export class TokenEstimator {
-  private worker?: Worker;
-  private retiring?: Promise<number>;
+  private backend?: EncoderBackend;
+  private retiring?: Promise<void>;
   private idleTimer?: ReturnType<typeof setTimeout>;
   private active?: Job;
   private pending: Job[] = [];
@@ -153,35 +166,68 @@ export class TokenEstimator {
     this.cancelIdleTimer();
     this.active = job;
     try {
-      if (!this.worker) {
-        const worker = new Worker(new URL("./token-worker.mjs", import.meta.url));
-        this.worker = worker;
-        worker.on("message", result => {
-          const current = this.active;
-          if (this.worker !== worker || !current || current.id !== result.id) return;
-          if (result.error || !Number.isFinite(result.delta)) { this.clear(); return; }
-          const measured: TokenComparison = { piBefore: current.piBefore, piAfter: current.piAfter,
-            proxyDelta: result.delta, proxyBefore: result.before, proxyAfter: result.after };
-          this.cache.delete(current.cacheKey);
-          this.cache.set(current.cacheKey, {
-            proxyDelta: measured.proxyDelta, proxyBefore: measured.proxyBefore, proxyAfter: measured.proxyAfter,
+      if (!this.backend) {
+        const helperBin = resolveHelperBinary();
+        if (helperBin) {
+          const client = new NativeHelperClient({
+            binaryPath: helperBin,
+            onExit: () => {
+              if (this.backend?.kind === "helper" && this.backend.client === client) this.clear();
+            },
           });
-          if (this.cache.size > MAX_CACHED_COMPARISONS) {
-            const oldest = this.cache.keys().next().value;
-            if (oldest !== undefined) this.cache.delete(oldest);
-          }
-          this.active = undefined;
-          this.finish(current, measured);
-          const next = this.pending.shift();
-          if (next) this.start(next);
-          else this.scheduleIdleRelease(worker);
-        });
-        worker.on("error", () => { if (this.worker === worker) this.clear(); });
-        worker.on("exit", () => { if (this.worker === worker) this.clear(); });
+          this.backend = { kind: "helper", client };
+        } else {
+          const worker = new Worker(new URL("./token-worker.mjs", import.meta.url));
+          const backend: EncoderBackend = { kind: "worker", worker };
+          this.backend = backend;
+          worker.on("message", (result: BackendCompareResult & { id?: number }) => {
+            if (typeof result.id !== "number") return;
+            this.onBackendResult(backend, result.id, result);
+          });
+          worker.on("error", () => { if (this.backend === backend) this.clear(); });
+          worker.on("exit", () => { if (this.backend === backend) this.clear(); });
+        }
       }
-      this.worker.ref();
-      this.worker.postMessage({ id: job.id, before: job.before, after: job.after, absolute: job.absolute });
+      const backend = this.backend;
+      if (backend.kind === "helper") {
+        backend.client.ref();
+        void backend.client.request<BackendCompareResult>("token_compare", {
+          encoder_path: getO200kEncoderPath(),
+          before: job.before.map(toWellFormedUtf8),
+          after: job.after.map(toWellFormedUtf8),
+          absolute: job.absolute,
+        }).then(
+          result => this.onBackendResult(backend, job.id, result),
+          () => { if (this.backend === backend) this.clear(); },
+        );
+      } else {
+        backend.worker.ref();
+        backend.worker.postMessage({ id: job.id, before: job.before, after: job.after, absolute: job.absolute });
+      }
     } catch { this.clear(); }
+  }
+
+  private onBackendResult(backend: EncoderBackend, jobId: number, result: BackendCompareResult) {
+    const current = this.active;
+    if (this.backend !== backend || !current || current.id !== jobId) return;
+    if (result.error || typeof result.delta !== "number" || !Number.isFinite(result.delta)) { this.clear(); return; }
+    const measured: TokenComparison = {
+      piBefore: current.piBefore, piAfter: current.piAfter,
+      proxyDelta: result.delta, proxyBefore: result.before, proxyAfter: result.after,
+    };
+    this.cache.delete(current.cacheKey);
+    this.cache.set(current.cacheKey, {
+      proxyDelta: measured.proxyDelta, proxyBefore: measured.proxyBefore, proxyAfter: measured.proxyAfter,
+    });
+    if (this.cache.size > MAX_CACHED_COMPARISONS) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest !== undefined) this.cache.delete(oldest);
+    }
+    this.active = undefined;
+    this.finish(current, measured);
+    const next = this.pending.shift();
+    if (next) this.start(next);
+    else this.scheduleIdleRelease(backend);
   }
 
   private cancelIdleTimer() {
@@ -189,21 +235,27 @@ export class TokenEstimator {
     this.idleTimer = undefined;
   }
 
-  private scheduleIdleRelease(worker: Worker) {
-    worker.unref();
+  private scheduleIdleRelease(backend: EncoderBackend) {
+    if (backend.kind === "helper") backend.client.unref();
+    else backend.worker.unref();
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined;
-      if (this.worker === worker && !this.active && !this.pending.length) this.retireWorker();
+      if (this.backend === backend && !this.active && !this.pending.length) this.retireBackend();
     }, WORKER_IDLE_TIMEOUT_MS);
     this.idleTimer.unref();
   }
 
-  private retireWorker() {
-    const worker = this.worker;
-    this.worker = undefined;
-    if (!worker) return;
-    worker.unref();
-    const retiring = worker.terminate();
+  private retireBackend() {
+    const backend = this.backend;
+    this.backend = undefined;
+    if (!backend) return;
+    let retiring: Promise<void>;
+    if (backend.kind === "helper") {
+      retiring = backend.client.retire();
+    } else {
+      backend.worker.unref();
+      retiring = backend.worker.terminate().then(() => {});
+    }
     this.retiring = retiring;
     void retiring.then(() => {
       if (this.retiring !== retiring) return;
@@ -225,6 +277,6 @@ export class TokenEstimator {
     for (const job of this.pending) this.finish(job, null);
     this.active = undefined;
     this.pending = [];
-    this.retireWorker();
+    this.retireBackend();
   }
 }

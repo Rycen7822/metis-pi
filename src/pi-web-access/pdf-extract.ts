@@ -23,6 +23,7 @@ import {
 } from "./datalab-pdf-extract.ts";
 import { isGeminiApiAvailable } from "./gemini-api.ts";
 import { extractPDFViaGemini } from "./gemini-pdf-extract.ts";
+import { extractPdfWithNativeWorker } from "./native-worker.ts";
 
 export interface PDFExtractResult {
 	title: string;
@@ -209,6 +210,32 @@ export async function extractPDFToMarkdown(
 		} catch (err) {
 			if (shouldRethrowExtractionError(err, signal)) throw err;
 		}
+	}
+
+	if (signal?.aborted) {
+		throw new DOMException("Aborted", "AbortError");
+	}
+
+	const nativePdf = await extractPdfWithNativeWorker(buffer, safeMaxPages, { signal });
+	if (signal?.aborted) {
+		throw new DOMException("Aborted", "AbortError");
+	}
+	if (nativePdf && nativePdf.supported) {
+		const title = nativePdf.title?.trim() || urlTitle;
+		const metaAuthor = nativePdf.author?.trim() || undefined;
+		const pagesToExtract = Math.min(nativePdf.totalPages, safeMaxPages);
+		const truncated = nativePdf.totalPages > safeMaxPages;
+		return writeMarkdownResult({
+			markdownBody: nativePdf.text,
+			title,
+			pages: nativePdf.totalPages,
+			outputDir,
+			filename,
+			url,
+			metaAuthor,
+			truncated,
+			pagesToExtract,
+		});
 	}
 
 	const { getDocumentProxy, VerbosityLevel } = await getUnpdf();

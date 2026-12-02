@@ -35,6 +35,7 @@ import { Worker } from "node:worker_threads";
 import { existsSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { NativeHelperClient, resolveHelperBinary } from "../native-helper/client.ts";
 
 export interface GitChangeStat {
   readonly additions: number;
@@ -233,8 +234,9 @@ async function defaultExec(args: readonly string[], cwd: string, env?: Record<st
   });
 }
 
-/** One lazily owned worker keeps fork/exec and its bounded wait off the UI thread. */
+/** One lazily owned helper (or fallback worker) keeps fork/exec and its bounded wait off the UI thread. */
 function createGitWorker(): { exec: GitExec; dispose(): Promise<void> } {
+  let client: NativeHelperClient | undefined;
   let worker: Worker | undefined, next = 0, generation = 0;
   let retiring = Promise.resolve();
   const pending = new Map<number, (result: GitExecResult) => void>();
@@ -247,26 +249,53 @@ function createGitWorker(): { exec: GitExec; dispose(): Promise<void> } {
       const version = generation;
       await retiring;
       if (version !== generation) return { ok: false, stdout: "", code: null };
-      if (!worker) {
-        const current = new Worker(new URL("./git-worker.mjs", import.meta.url), {
-          execArgv: [], workerData: { timeout: GIT_EXEC_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 },
-        });
-        worker = current;
-        current.on("message", ({ id, result }: { id: number; result: GitExecResult }) => {
-          if (worker !== current) return;
-          pending.get(id)?.(result); pending.delete(id);
-          if (!pending.size) current.unref();
-        });
-        current.on("error", error => {
-          if (worker !== current) return;
-          console.warn("Metis Git change worker failed:", error.message);
-          worker = undefined; failPending();
-        });
-        current.on("exit", () => {
-          if (worker === current) { worker = undefined; failPending(); }
-        });
+      if (!client && !worker) {
+        const helperBin = resolveHelperBinary();
+        if (helperBin) {
+          const current = new NativeHelperClient({
+            binaryPath: helperBin,
+            idleTimeoutMs: 60_000,
+            onExit: () => {
+              if (client === current) { client = undefined; failPending(); }
+            },
+          });
+          client = current;
+        } else {
+          const current = new Worker(new URL("./git-worker.mjs", import.meta.url), {
+            execArgv: [], workerData: { timeout: GIT_EXEC_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 },
+          });
+          worker = current;
+          current.on("message", ({ id, result }: { id: number; result: GitExecResult }) => {
+            if (worker !== current) return;
+            pending.get(id)?.(result); pending.delete(id);
+            if (!pending.size) current.unref();
+          });
+          current.on("error", error => {
+            if (worker !== current) return;
+            console.warn("Metis Git change worker failed:", error.message);
+            worker = undefined; failPending();
+          });
+          current.on("exit", () => {
+            if (worker === current) { worker = undefined; failPending(); }
+          });
+        }
       }
-      const current = worker, id = ++next;
+      if (client) {
+        const current = client;
+        try {
+          const result = await current.request<GitExecResult>("git_exec", {
+            args: [...args],
+            cwd,
+            ...(env ? { env } : {}),
+            timeout_ms: GIT_EXEC_TIMEOUT_MS,
+            max_buffer: 8 * 1024 * 1024,
+          });
+          return client === current ? result : { ok: false, stdout: "", code: null };
+        } catch {
+          return { ok: false, stdout: "", code: null };
+        }
+      }
+      const current = worker!, id = ++next;
       current.ref();
       return new Promise(resolve => {
         pending.set(id, resolve);
@@ -275,9 +304,13 @@ function createGitWorker(): { exec: GitExec; dispose(): Promise<void> } {
     },
     dispose() {
       generation++;
-      const current = worker;
-      worker = undefined; failPending();
-      if (current) retiring = current.terminate().then(() => {});
+      const currentClient = client;
+      const currentWorker = worker;
+      client = undefined;
+      worker = undefined;
+      failPending();
+      if (currentClient) retiring = currentClient.dispose().catch(() => {});
+      else if (currentWorker) retiring = currentWorker.terminate().then(() => {});
       return retiring;
     },
   };

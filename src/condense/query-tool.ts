@@ -7,6 +7,7 @@ import { auxiliaryToolRenderers, displayRecord } from "../execution/ui/auxiliary
 import type { ToolCallIndexer } from "./indexer.ts";
 import { QUERY_TOOL_NAME, type ToolCallRecord } from "./types.ts";
 import { occKey } from "./occurrence-key.ts";
+import { readArchivePageNative } from "./spill.ts";
 
 const MAX_BYTES = 32768;
 interface Cursor { selection: string; index: number; offset: number; version?: string }
@@ -123,10 +124,32 @@ function selectionIdentity(material: Selection, component: "output" | "arguments
     record.spillPath];
 }
 
-async function readPage(source: ByteSource, offset: number, budget: number): Promise<BytePage> {
+async function readPage(source: ByteSource, offset: number, budget: number, signal?: AbortSignal): Promise<BytePage> {
   if (source.kind === "text") {
     const bytes = Buffer.from(source.text, "utf8");
     return { bytes: bytes.subarray(offset, offset + budget + 4), total: bytes.length, version: digest(source.text) };
+  }
+  const native = await readArchivePageNative(
+    {
+      path: source.path,
+      prefix: source.prefix,
+      offset,
+      budget,
+      ...(source.snapshot ? { snapshot_bytes: source.snapshot.bytes } : {}),
+    },
+    signal,
+  );
+  if (native) {
+    const bytes = native.raw_bytes_base64 !== undefined
+      ? Buffer.from(native.raw_bytes_base64, "base64")
+      : Buffer.from(native.text, "utf8");
+    return {
+      bytes,
+      total: native.total,
+      version: source.snapshot
+        ? `${native.total}:${native.ino}`
+        : `${native.size}:${native.mtime_ms}:${native.ino}`,
+    };
   }
   const file = await open(source.path, "r");
   try {
@@ -340,8 +363,9 @@ export function registerQueryTool(pi: ExtensionAPI, indexer: ToolCallIndexer,
           }
           let chunk: BytePage | undefined;
           try {
-            chunk = "bytes" in source ? source : await readPage(source, current.offset, budget);
+            chunk = "bytes" in source ? source : await readPage(source, current.offset, budget, signal);
           } catch (error) {
+            if (signal?.aborted) throw error;
             page.error = `Archive unavailable (${(error as NodeJS.ErrnoException).code ?? "read failed"}); preview is not the original output.`;
           }
           signal?.throwIfAborted();

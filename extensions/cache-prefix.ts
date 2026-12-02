@@ -1,6 +1,9 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { comparePrefixes, observePrefix } from "../src/cache-prefix.ts";
+import type { observePrefix } from "../src/cache-prefix.ts";
 import { commandChoices } from "../src/command-completions.ts";
+import { lazyModule } from "../src/lazy-extension.ts";
+
+const loadCachePrefix = lazyModule(() => import("../src/cache-prefix.ts"));
 
 interface Attempt {
   started: number;
@@ -18,8 +21,9 @@ export default function cachePrefix(pi: ExtensionAPI): void {
   let pending: Attempt | undefined;
   let previous: Reply | undefined;
   let latest: Reply | undefined;
+  let generation = 0;
   const reset = () => { pending = previous = latest = undefined; };
-  const stop = () => { unsubscribe?.(); unsubscribe = undefined; reset(); };
+  const stop = () => { generation++; unsubscribe?.(); unsubscribe = undefined; reset(); };
   pi.on("session_start", stop);
   pi.on("session_tree", reset);
   pi.on("session_shutdown", stop);
@@ -46,9 +50,12 @@ export default function cachePrefix(pi: ExtensionAPI): void {
         return;
       }
       if (action === "on") {
+        const epoch = generation;
+        const { observePrefix: observe } = await loadCachePrefix();
+        if (epoch !== generation) return;
         unsubscribe ??= pi.onProviderRequestPrepared(({ payload, model, context }) => {
           pending = { started: performance.now(), provider: model.provider, api: model.api, model: model.id,
-            observation: observePrefix(payload, model, context) };
+            observation: observe(payload, model, context) };
         });
         ctx.ui.notify("Cache prefix diagnostics on. It takes two successful requests in this branch to compare.", "info");
       } else if (action === "off") {
@@ -61,6 +68,8 @@ export default function cachePrefix(pi: ExtensionAPI): void {
       } else if (!previous || !latest) {
         ctx.ui.notify(`Cache prefix diagnostics on. Captured ${latest ? 1 : 0} of 2 successful requests.`, "info");
       } else {
+        const { comparePrefixes } = await loadCachePrefix();
+        if (!previous || !latest) return;
         const formatUsage = ({ usage }: Reply) => usage ? `${usage.cached}/${usage.total} cached input tokens` : "usage unavailable";
         const seconds = ((latest.started - previous.started) / 1000).toFixed(1);
         ctx.ui.notify([

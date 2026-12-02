@@ -1,7 +1,9 @@
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
-import { initializeMetisConfig, metisConfigPath, METIS_CONFIG_GUIDE } from "../src/configuration/store.ts";
 import { commandChoices } from "../src/command-completions.ts";
+import { lazyModule } from "../src/lazy-extension.ts";
+
+const loadConfigStore = lazyModule(() => import("../src/configuration/store.ts"));
 
 export default function config(pi: ExtensionAPI): void {
   pi.registerCommand("metis-config", {
@@ -10,6 +12,7 @@ export default function config(pi: ExtensionAPI): void {
     async handler(args, ctx) {
       const agentDir = getAgentDir(),
         action = args.trim();
+      const { initializeMetisConfig, metisConfigPath, METIS_CONFIG_GUIDE } = await loadConfigStore();
       if (!action) {
         ctx.ui.notify(
           "Config: " +

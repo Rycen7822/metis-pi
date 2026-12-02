@@ -1,0 +1,603 @@
+import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { accessSync, constants as fsConstants, existsSync } from "node:fs";
+import { unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Readable, Writable } from "node:stream";
+import { fileURLToPath } from "node:url";
+import type { DeclaredWebLink } from "./declared-web-links.ts";
+
+const DEFAULT_IDLE_MS = 60_000;
+const MIN_IDLE_MS = 25;
+const MAX_IDLE_MS = 600_000;
+const MAX_RESPONSE_LINE_BYTES = 32 * 1024 * 1024;
+const MAX_STDERR_BYTES = 4096;
+const PDF_INLINE_MAX_BYTES = 8 * 1024 * 1024;
+const DISABLED_ENV_VALUES = new Set(["", "0", "false", "off", "none", "disabled"]);
+
+export interface NativeHtmlExtractResult {
+	title: string;
+	content: string;
+	declaredLinks: DeclaredWebLink[];
+	useful: boolean;
+}
+
+export interface NativePdfPage {
+	pageNum: number;
+	text: string;
+}
+
+export interface NativePdfExtractResult {
+	text: string;
+	pages: NativePdfPage[];
+	pagesExtracted: number;
+	totalPages: number;
+	title?: string;
+	author?: string;
+	supported: boolean;
+}
+
+export interface NativeSsrfCheckResult {
+	allowed: boolean;
+	normalizedIp: string;
+	family: 4 | 6;
+	reason?: string;
+	fakeIpHint?: boolean;
+}
+
+export interface NativeWorkerCallOptions {
+	signal?: AbortSignal;
+	timeoutMs?: number;
+}
+
+export interface NativeHtmlExtractOptions extends NativeWorkerCallOptions {
+	linkHeader?: string | null;
+}
+
+interface WorkerResponseEnvelope {
+	id: unknown;
+	ok: boolean;
+	result?: unknown;
+	error?: string;
+}
+
+interface PendingRequest {
+	resolve: (value: unknown) => void;
+	reject: (error: Error) => void;
+	cleanup: () => void;
+}
+
+type WorkerChild = ChildProcessByStdio<Writable, Readable, Readable>;
+
+interface WorkerInstance {
+	binPath: string;
+	idleMs: number;
+	child: WorkerChild;
+	pending: Map<number, PendingRequest>;
+	stdoutChunks: Buffer[];
+	stdoutBytes: number;
+	stderrTail: string;
+	idleTimer: ReturnType<typeof setTimeout> | null;
+	closed: boolean;
+}
+
+let activeWorker: WorkerInstance | null = null;
+let nextRequestId = 1;
+let exitHookRegistered = false;
+
+function isExecutableFile(path: string): boolean {
+	if (!existsSync(path)) return false;
+	if (process.platform === "win32") return true;
+	try {
+		accessSync(path, fsConstants.X_OK);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function bundledBinaryCandidates(): string[] {
+	const platformDir = `${process.platform}-${process.arch}`;
+	const binName = process.platform === "win32" ? "metis_web_worker.exe" : "metis_web_worker";
+	const rel = `assets/native-tools/web/${platformDir}/${binName}`;
+	return [
+		fileURLToPath(new URL(`../../${rel}`, import.meta.url)),
+		fileURLToPath(new URL(`../../../${rel}`, import.meta.url)),
+	];
+}
+
+export function resolveNativeWebWorkerBin(): string | null {
+	const envValue = process.env.METIS_WEB_WORKER_BIN;
+	if (envValue !== undefined) {
+		const trimmed = envValue.trim();
+		if (DISABLED_ENV_VALUES.has(trimmed.toLowerCase())) return null;
+		return isExecutableFile(trimmed) ? trimmed : null;
+	}
+	for (const candidate of bundledBinaryCandidates()) {
+		if (isExecutableFile(candidate)) return candidate;
+	}
+	return null;
+}
+
+export function isNativeWebWorkerAvailable(): boolean {
+	return resolveNativeWebWorkerBin() !== null;
+}
+
+function resolveIdleMs(): number {
+	const raw = process.env.METIS_WEB_WORKER_IDLE_MS;
+	if (raw === undefined || !raw.trim()) return DEFAULT_IDLE_MS;
+	const parsed = Number(raw);
+	if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_IDLE_MS;
+	return Math.min(MAX_IDLE_MS, Math.max(MIN_IDLE_MS, Math.floor(parsed)));
+}
+
+function createAbortError(message = "Aborted"): Error {
+	return new DOMException(message, "AbortError");
+}
+
+function isAbortErr(err: unknown): boolean {
+	return (err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError")) ||
+		(err instanceof Error && err.name === "AbortError");
+}
+
+function setHandleRef(handle: unknown, active: boolean): void {
+	if (!handle || typeof handle !== "object") return;
+	const method = active ? "ref" : "unref";
+	const fn = (handle as Record<string, unknown>)[method];
+	if (typeof fn === "function") fn.call(handle);
+}
+
+function updateWorkerRefs(worker: WorkerInstance): void {
+	const active = worker.pending.size > 0;
+	setHandleRef(worker.child, active);
+	setHandleRef(worker.child.stdin, active);
+	setHandleRef(worker.child.stdout, active);
+	setHandleRef(worker.child.stderr, active);
+}
+
+function clearIdleTimer(worker: WorkerInstance): void {
+	if (worker.idleTimer !== null) {
+		clearTimeout(worker.idleTimer);
+		worker.idleTimer = null;
+	}
+}
+
+function scheduleIdleShutdown(worker: WorkerInstance): void {
+	clearIdleTimer(worker);
+	if (worker.closed || worker.pending.size > 0) return;
+	worker.idleTimer = setTimeout(() => {
+		worker.idleTimer = null;
+		if (!worker.closed && worker.pending.size === 0) {
+			terminateWorker(worker, false);
+		}
+	}, worker.idleMs);
+	worker.idleTimer.unref();
+}
+
+function failAllPending(worker: WorkerInstance, err: Error): void {
+	const entries = [...worker.pending.values()];
+	worker.pending.clear();
+	for (const entry of entries) {
+		entry.cleanup();
+		entry.reject(err);
+	}
+}
+
+function terminateWorker(worker: WorkerInstance, forceKill: boolean, reason?: Error): void {
+	if (worker.closed) return;
+	worker.closed = true;
+	clearIdleTimer(worker);
+	if (activeWorker === worker) activeWorker = null;
+	failAllPending(worker, reason ?? new Error("Native web worker closed"));
+	updateWorkerRefs(worker);
+
+	try {
+		if (!worker.child.stdin.destroyed) worker.child.stdin.end();
+	} catch {
+	}
+
+	if (forceKill) {
+		try {
+			worker.child.kill("SIGKILL");
+		} catch {
+		}
+		return;
+	}
+
+	const killTimer = setTimeout(() => {
+		try {
+			if (worker.child.exitCode === null && worker.child.signalCode === null) {
+				worker.child.kill("SIGKILL");
+			}
+		} catch {
+		}
+	}, 1000);
+	killTimer.unref();
+}
+
+function ensureExitHook(): void {
+	if (exitHookRegistered) return;
+	exitHookRegistered = true;
+	process.once("exit", () => {
+		if (activeWorker && !activeWorker.closed) {
+			try {
+				activeWorker.child.kill("SIGKILL");
+			} catch {
+			}
+		}
+	});
+}
+
+function handleStdoutData(worker: WorkerInstance, chunk: Buffer): void {
+	if (worker.closed) return;
+
+	let offset = 0;
+	while (offset < chunk.length) {
+		const nlIndex = chunk.indexOf(0x0a, offset);
+		if (nlIndex === -1) {
+			const tail = offset === 0 ? chunk : chunk.subarray(offset);
+			worker.stdoutBytes += tail.length;
+			if (worker.stdoutBytes > MAX_RESPONSE_LINE_BYTES) {
+				terminateWorker(
+					worker,
+					true,
+					new Error(`Native web worker response exceeded ${MAX_RESPONSE_LINE_BYTES} bytes`),
+				);
+				return;
+			}
+			worker.stdoutChunks.push(tail);
+			return;
+		}
+
+		const part = chunk.subarray(offset, nlIndex);
+		worker.stdoutBytes += part.length;
+		if (worker.stdoutBytes > MAX_RESPONSE_LINE_BYTES) {
+			terminateWorker(
+				worker,
+				true,
+				new Error(`Native web worker response exceeded ${MAX_RESPONSE_LINE_BYTES} bytes`),
+			);
+			return;
+		}
+		worker.stdoutChunks.push(part);
+		const lineBuf = worker.stdoutChunks.length === 1
+			? worker.stdoutChunks[0]
+			: Buffer.concat(worker.stdoutChunks, worker.stdoutBytes);
+		worker.stdoutChunks = [];
+		worker.stdoutBytes = 0;
+		offset = nlIndex + 1;
+
+		processResponseLine(worker, lineBuf.toString("utf8").trim());
+	}
+}
+
+function processResponseLine(worker: WorkerInstance, line: string): void {
+	if (!line) return;
+	let parsed: WorkerResponseEnvelope;
+	try {
+		parsed = JSON.parse(line) as WorkerResponseEnvelope;
+	} catch (err) {
+		terminateWorker(
+			worker,
+			true,
+			new Error(`Native web worker returned malformed JSON: ${err instanceof Error ? err.message : String(err)}`),
+		);
+		return;
+	}
+
+	if (typeof parsed.id !== "number") return;
+	const pending = worker.pending.get(parsed.id);
+	if (!pending) return;
+	worker.pending.delete(parsed.id);
+	pending.cleanup();
+	updateWorkerRefs(worker);
+	if (worker.pending.size === 0) scheduleIdleShutdown(worker);
+
+	if (parsed.ok) {
+		pending.resolve(parsed.result);
+	} else {
+		pending.reject(new Error(parsed.error || "Native web worker operation failed"));
+	}
+}
+
+function spawnWorker(binPath: string, idleMs: number): WorkerInstance {
+	ensureExitHook();
+	const child = spawn(binPath, ["--idle-ms", String(idleMs)], {
+		stdio: ["pipe", "pipe", "pipe"],
+		windowsHide: true,
+	});
+
+	const worker: WorkerInstance = {
+		binPath,
+		idleMs,
+		child,
+		pending: new Map(),
+		stdoutChunks: [],
+		stdoutBytes: 0,
+		stderrTail: "",
+		idleTimer: null,
+		closed: false,
+	};
+
+	child.stdout.on("data", (chunk: Buffer) => {
+		handleStdoutData(worker, chunk);
+	});
+
+	child.stderr.on("data", (chunk: Buffer) => {
+		const combined = worker.stderrTail + chunk.toString("utf8");
+		worker.stderrTail = combined.length > MAX_STDERR_BYTES
+			? combined.slice(-MAX_STDERR_BYTES)
+			: combined;
+	});
+
+	child.stdin.on("error", (err) => {
+		terminateWorker(worker, true, new Error(`Native web worker stdin error: ${err.message}`));
+	});
+
+	child.on("error", (err) => {
+		terminateWorker(worker, true, new Error(`Native web worker spawn error: ${err.message}`));
+	});
+
+	child.on("exit", (code, sig) => {
+		const detail = worker.stderrTail.trim();
+		const msg = `Native web worker exited (code=${code ?? "null"}, signal=${sig ?? "null"})${detail ? `: ${detail}` : ""}`;
+		terminateWorker(worker, false, new Error(msg));
+	});
+
+	updateWorkerRefs(worker);
+	return worker;
+}
+
+function getOrSpawnWorker(): WorkerInstance | null {
+	const binPath = resolveNativeWebWorkerBin();
+	if (!binPath) {
+		if (activeWorker) terminateWorker(activeWorker, false);
+		return null;
+	}
+	const idleMs = resolveIdleMs();
+	if (activeWorker && !activeWorker.closed) {
+		if (activeWorker.binPath === binPath && activeWorker.idleMs === idleMs) {
+			return activeWorker;
+		}
+		terminateWorker(activeWorker, false);
+	}
+	activeWorker = spawnWorker(binPath, idleMs);
+	return activeWorker;
+}
+
+async function sendWorkerRequest<T>(
+	op: string,
+	payload: Record<string, unknown>,
+	options?: NativeWorkerCallOptions,
+): Promise<T | null> {
+	const signal = options?.signal;
+	if (signal?.aborted) throw createAbortError();
+
+	const worker = getOrSpawnWorker();
+	if (!worker) return null;
+
+	const id = nextRequestId++;
+	const serialized = `${JSON.stringify({ id, op, ...payload })}\n`;
+
+	return await new Promise<T>((resolve, reject) => {
+		let settled = false;
+		let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+
+		const cleanup = () => {
+			if (timeoutTimer !== null) {
+				clearTimeout(timeoutTimer);
+				timeoutTimer = null;
+			}
+			signal?.removeEventListener("abort", onAbort);
+		};
+
+		const onAbort = () => {
+			if (settled) return;
+			settled = true;
+			worker.pending.delete(id);
+			cleanup();
+			// If no other request shares this worker, kill immediately to stop CPU work.
+			if (worker.pending.size === 0) {
+				terminateWorker(worker, true, createAbortError());
+			} else {
+				updateWorkerRefs(worker);
+			}
+			reject(createAbortError());
+		};
+
+		if (signal) {
+			signal.addEventListener("abort", onAbort, { once: true });
+		}
+
+		if (options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0) {
+			timeoutTimer = setTimeout(() => {
+				if (settled) return;
+				settled = true;
+				worker.pending.delete(id);
+				cleanup();
+				if (worker.pending.size === 0) {
+					terminateWorker(worker, true, new Error("Native web worker request timed out"));
+				} else {
+					updateWorkerRefs(worker);
+				}
+				reject(new Error("Native web worker request timed out"));
+			}, Math.ceil(options.timeoutMs));
+			timeoutTimer.unref();
+		}
+
+		clearIdleTimer(worker);
+		worker.pending.set(id, {
+			resolve: (val) => {
+				if (settled) return;
+				settled = true;
+				resolve(val as T);
+			},
+			reject: (err) => {
+				if (settled) return;
+				settled = true;
+				reject(err);
+			},
+			cleanup,
+		});
+		updateWorkerRefs(worker);
+
+		try {
+			worker.child.stdin.write(serialized, "utf8", (err) => {
+				if (err && !settled) {
+					settled = true;
+					worker.pending.delete(id);
+					cleanup();
+					updateWorkerRefs(worker);
+					reject(err);
+				}
+			});
+		} catch (err) {
+			if (!settled) {
+				settled = true;
+				worker.pending.delete(id);
+				cleanup();
+				updateWorkerRefs(worker);
+				reject(err instanceof Error ? err : new Error(String(err)));
+			}
+		}
+	});
+}
+
+function isValidDeclaredLinks(value: unknown): value is DeclaredWebLink[] {
+	if (!Array.isArray(value)) return false;
+	return value.every((entry) => {
+		if (!entry || typeof entry !== "object") return false;
+		const e = entry as Record<string, unknown>;
+		return typeof e.url === "string" &&
+			Array.isArray(e.relations) &&
+			e.relations.every((r) => typeof r === "string") &&
+			(e.type === undefined || typeof e.type === "string");
+	});
+}
+
+export async function extractHtmlWithNativeWorker(
+	html: string,
+	url: string,
+	options?: NativeHtmlExtractOptions,
+): Promise<NativeHtmlExtractResult | null> {
+	if (options?.signal?.aborted) throw createAbortError();
+	try {
+		const payload: Record<string, unknown> = { html, url };
+		if (options?.linkHeader) payload.link_header = options.linkHeader;
+		const raw = await sendWorkerRequest<unknown>("extract_html", payload, options);
+		if (!raw || typeof raw !== "object") return null;
+		const obj = raw as Record<string, unknown>;
+		if (typeof obj.title !== "string" || typeof obj.content !== "string" || typeof obj.useful !== "boolean") {
+			return null;
+		}
+		return {
+			title: obj.title,
+			content: obj.content,
+			declaredLinks: isValidDeclaredLinks(obj.declaredLinks) ? obj.declaredLinks : [],
+			useful: obj.useful,
+		};
+	} catch (err) {
+		if (options?.signal?.aborted || isAbortErr(err)) throw err;
+		return null;
+	}
+}
+
+export async function extractPdfWithNativeWorker(
+	buffer: ArrayBuffer,
+	maxPages: number,
+	options?: NativeWorkerCallOptions,
+): Promise<NativePdfExtractResult | null> {
+	if (options?.signal?.aborted) throw createAbortError();
+	if (!isNativeWebWorkerAvailable()) return null;
+
+	let tempPath: string | null = null;
+	try {
+		const payload: Record<string, unknown> = {
+			max_pages: Math.max(1, Math.floor(maxPages)),
+		};
+		if (buffer.byteLength <= PDF_INLINE_MAX_BYTES) {
+			payload.bytes_base64 = Buffer.from(buffer).toString("base64");
+		} else {
+			tempPath = join(tmpdir(), `metis-pdf-${process.pid}-${randomBytes(12).toString("hex")}.pdf`);
+			await writeFile(tempPath, new Uint8Array(buffer), { mode: 0o600 });
+			if (options?.signal?.aborted) throw createAbortError();
+			payload.path = tempPath;
+		}
+
+		const raw = await sendWorkerRequest<unknown>("extract_pdf", payload, options);
+		if (!raw || typeof raw !== "object") return null;
+		const obj = raw as Record<string, unknown>;
+		if (typeof obj.supported !== "boolean" || typeof obj.text !== "string" || typeof obj.totalPages !== "number") {
+			return null;
+		}
+		return {
+			text: obj.text,
+			pages: Array.isArray(obj.pages) ? (obj.pages as NativePdfPage[]) : [],
+			pagesExtracted: typeof obj.pagesExtracted === "number" ? obj.pagesExtracted : 0,
+			totalPages: obj.totalPages,
+			...(typeof obj.title === "string" ? { title: obj.title } : {}),
+			...(typeof obj.author === "string" ? { author: obj.author } : {}),
+			supported: obj.supported,
+		};
+	} catch (err) {
+		if (options?.signal?.aborted || isAbortErr(err)) throw err;
+		return null;
+	} finally {
+		if (tempPath) {
+			await unlink(tempPath).catch(() => {});
+		}
+	}
+}
+
+export async function checkSsrfIpWithNativeWorker(
+	ip: string,
+	allowRanges?: string[],
+	options?: NativeWorkerCallOptions,
+): Promise<NativeSsrfCheckResult | null> {
+	if (options?.signal?.aborted) throw createAbortError();
+	try {
+		const raw = await sendWorkerRequest<unknown>(
+			"check_ssrf_ip",
+			{ ip, ...(allowRanges ? { allow_ranges: allowRanges } : {}) },
+			options,
+		);
+		if (!raw || typeof raw !== "object") return null;
+		const obj = raw as Record<string, unknown>;
+		if (typeof obj.allowed !== "boolean" || typeof obj.normalizedIp !== "string") return null;
+		return {
+			allowed: obj.allowed,
+			normalizedIp: obj.normalizedIp,
+			family: obj.family === 6 ? 6 : 4,
+			...(typeof obj.reason === "string" ? { reason: obj.reason } : {}),
+			...(obj.fakeIpHint === true ? { fakeIpHint: true } : {}),
+		};
+	} catch (err) {
+		if (options?.signal?.aborted || isAbortErr(err)) throw err;
+		return null;
+	}
+}
+
+export function getActiveNativeWebWorkerPid(): number | null {
+	if (!activeWorker || activeWorker.closed) return null;
+	return activeWorker.child.pid ?? null;
+}
+
+export async function shutdownNativeWebWorker(): Promise<void> {
+	const worker = activeWorker;
+	if (!worker || worker.closed) return;
+	const exitPromise = new Promise<void>((resolve) => {
+		if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
+			resolve();
+			return;
+		}
+		worker.child.once("exit", () => resolve());
+	});
+	terminateWorker(worker, false);
+	setHandleRef(worker.child, true);
+	try {
+		await exitPromise;
+	} finally {
+		setHandleRef(worker.child, false);
+	}
+}

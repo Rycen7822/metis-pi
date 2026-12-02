@@ -1,0 +1,27 @@
+[package]
+name = "metis-search-daemon"
+version = "0.11.0"
+edition = "2024"
+description = "Out-of-process async NDJSON search daemon wrapping fff-core for Metis Neural Search"
+license = "MIT"
+
+[[bin]]
+name = "metis_search_daemon"
+path = "src/main.rs"
+
+[dependencies]
+fff = { package = "fff-search", path = "../../../../src/neural-search/engine/crates/fff-core", version = "0.11.0" }
+fff-query-parser = { path = "../../../../src/neural-search/engine/crates/fff-query-parser", version = "0.11.0" }
+git2 = { version = "0.21.0", default-features = false, features = ["vendored-libgit2"] }
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+tempfile = "3.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

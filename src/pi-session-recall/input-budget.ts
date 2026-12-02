@@ -1,9 +1,12 @@
+import { createRequire } from "node:module";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import modelEncodings from "tiktoken/model_to_encoding.json" with { type: "json" };
+import { NativeHelperClient, resolveHelperBinary, toWellFormedUtf8 } from "../native-helper/client.ts";
 
 const encodings = new Map(Object.entries(modelEncodings));
 const MAX_BPE_RUN = 8192;
+const require = createRequire(import.meta.url);
 type CounterName = "cl100k_base" | "o200k_base" | "pi-estimate";
 
 export interface QueryInputBudget {
@@ -11,8 +14,8 @@ export interface QueryInputBudget {
 	limit: number;
 	unitsPerToken: number;
 	/** Exact size in this counter's units, or a partial sum already above stopAfter. */
-	measure(text: string, stopAfter?: number): number;
-	close?(): void;
+	measure(text: string, stopAfter?: number): Promise<number>;
+	close?(): Promise<void> | void;
 }
 
 /** Budget Recall's single system and user messages. No tools, provider wrappers or billable usage. */
@@ -23,7 +26,38 @@ export async function queryInputBudget(model: Model<Api>, system: string, inputT
 	if (name !== "cl100k_base" && name !== "o200k_base") {
 		const fixed = estimateTokens({ role: "system", content: system, timestamp: 0 });
 		// Pi rounds each message's UTF-16 length up to a whole token at 4 units per token.
-		return { name: "pi-estimate", limit: 4 * (inputTokens - fixed), unitsPerToken: 4, measure: text => text.length };
+		return { name: "pi-estimate", limit: 4 * (inputTokens - fixed), unitsPerToken: 4, measure: async text => text.length };
+	}
+
+	// Plain chat framing reference, not a server usage receipt.
+	const perMessage = model.id === "gpt-3.5-turbo-0301" ? 4 : 3;
+	// Neither pre-tokenizer can join a newline to a following '[' or '#'. Keep trailing newlines on the left.
+	const splitPieces = (text: string) => text.split(/(?<=\n\n)(?=\[|#)/u);
+	const helperBin = resolveHelperBinary();
+	if (helperBin) {
+		const encoderPath = require.resolve(`tiktoken/encoders/${name}.json`);
+		const client = new NativeHelperClient({ binaryPath: helperBin, idleTimeoutMs: 0 });
+		const countPieces = async (texts: string[], stopAfter?: number): Promise<number> => {
+			const response = await client.request<{ total: number; counts: number[] }>("token_count", {
+				encoder_path: encoderPath,
+				texts: texts.map(toWellFormedUtf8),
+				...(stopAfter !== undefined && Number.isFinite(stopAfter) ? { stop_after: stopAfter } : {}),
+				max_bpe_run: MAX_BPE_RUN,
+			});
+			return response.total;
+		};
+		try {
+			const fixed = 3 + 2 * perMessage + await countPieces(["system", "user", system]);
+			return {
+				name,
+				limit: inputTokens - fixed,
+				unitsPerToken: 1,
+				measure: (text, stopAfter = Infinity) => countPieces(splitPieces(text), stopAfter),
+				close: () => client.dispose(),
+			};
+		} catch {
+			await client.dispose().catch(() => {});
+		}
 	}
 
 	const { get_encoding } = await import("tiktoken");
@@ -38,17 +72,14 @@ export async function queryInputBudget(model: Model<Api>, system: string, inputT
 		}
 		return encoder.encode_ordinary(text).length;
 	};
-	// Plain chat framing reference, not a server usage receipt.
-	const perMessage = model.id === "gpt-3.5-turbo-0301" ? 4 : 3;
 	const fixed = 3 + 2 * perMessage + length("system") + length("user") + length(system);
 	return {
 		name,
 		limit: inputTokens - fixed,
 		unitsPerToken: 1,
-		measure(text, stopAfter = Infinity) {
+		async measure(text, stopAfter = Infinity) {
 			let tokens = 0;
-			// Neither pre-tokenizer can join a newline to a following '[' or '#'. Keep trailing newlines on the left.
-			for (const piece of text.split(/(?<=\n\n)(?=\[|#)/u)) {
+			for (const piece of splitPieces(text)) {
 				tokens += length(piece);
 				if (tokens > stopAfter) break;
 			}

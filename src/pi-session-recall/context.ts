@@ -62,10 +62,10 @@ async function selectPrompt(messages: Message[], question: string, counter: Quer
 	const prepared = prepareMessages(messages);
 	const footer = `## Question${SEP}${question}`;
 	const full = HEADER + SEP + serializeConversation(prepared) + SEP + footer;
-	if (measure(full, limit) <= limit) return { text: full, wasWindowed: false };
+	if (await measure(full, limit) <= limit) return { text: full, wasWindowed: false };
 	const prefix = HEADER + WINDOW_NOTE + SEP;
 	const instructionsLimit = limit - counter.unitsPerToken;
-	if (measure(prefix + SEP + footer, instructionsLimit) > instructionsLimit) {
+	if (await measure(prefix + SEP + footer, instructionsLimit) > instructionsLimit) {
 		throw new Error("The recall question and instructions exceed the selected model's input budget.");
 	}
 
@@ -81,26 +81,26 @@ async function selectPrompt(messages: Message[], question: string, counter: Quer
 	const priority = [...new Set([...matches.map(match => match.index), ...bookends,
 		...matches.flatMap(match => [match.index - 1, match.index + 1]).filter(index => index >= 0 && index < texts.length),
 		...texts.map((_, index) => index)])];
-	const window = createWindow(texts.length, limit - measure(prefix) - measure(footer), measure);
+	const window = await createWindow(texts.length, limit - await measure(prefix) - await measure(footer), measure);
 	const excerptCost = (text: string, available: number) => measure(text + SEP, available);
 	// The marker starts after a newline, so its suffix cannot merge with the preceding excerpt.
 	// Its cost is a lower bound even when BPE does not grow monotonically with prefix length.
-	const truncationFloor = excerptCost(TRUNCATION_MARKER, Infinity);
+	const truncationFloor = await excerptCost(TRUNCATION_MARKER, Infinity);
 	for (const index of bookends) {
 		const text = texts[index]!;
 		const excerpt = text.length <= 2 * BOOKEND_CHARS ? text
 			: safePrefix(text, BOOKEND_CHARS) + TRUNCATED + "\n" + text.slice(tailStart(text));
-		const { available, put } = window.at(index);
-		const cost = excerptCost(excerpt, available);
+		const { available, put } = await window.at(index);
+		const cost = await excerptCost(excerpt, available);
 		if (cost <= available) put({ text: excerpt, cost });
 	}
 	for (let position = 0; position < priority.length; position++) {
 		const index = priority[position]!;
 		if (position % 32 === 0) await setImmediate(undefined, { signal });
 		const text = texts[index]!;
-		const { available, replacing, put } = window.at(index);
+		const { available, replacing, put } = await window.at(index);
 		if (available < 1) continue;
-		const cost = excerptCost(text, available);
+		const cost = await excerptCost(text, available);
 		if (cost <= available) {
 			put({ text, cost });
 			continue;
@@ -109,7 +109,7 @@ async function selectPrompt(messages: Message[], question: string, counter: Quer
 		const keepTail = replacing && bookends.includes(index);
 		const end = keepTail ? tailStart(text) : text.length;
 		const tail = keepTail ? "\n" + text.slice(end) : "";
-		if ((keepTail ? excerptCost(TRUNCATION_MARKER + tail, available) : truncationFloor) > available) continue;
+		if ((keepTail ? await excerptCost(TRUNCATION_MARKER + tail, available) : truncationFloor) > available) continue;
 
 		const lower = text.toLowerCase();
 		const hit = keywords.map(word => lower.indexOf(word)).filter(at => at >= 0).sort((a, b) => a - b)[0];
@@ -122,7 +122,7 @@ async function selectPrompt(messages: Message[], question: string, counter: Quer
 		while (low < high) {
 			const middle = Math.ceil((low + high) / 2);
 			const excerpt = head + safePrefix(rest, middle) + TRUNCATED + tail;
-			const cost = excerptCost(excerpt, available);
+			const cost = await excerptCost(excerpt, available);
 			if (cost <= available) {
 				best = { text: excerpt, cost };
 				low = middle;
@@ -132,7 +132,7 @@ async function selectPrompt(messages: Message[], question: string, counter: Quer
 	}
 	signal?.throwIfAborted();
 	const text = prefix + window.render() + SEP + footer;
-	if (measure(text, limit) > limit) throw new Error("Recall context exceeds the selected model's input budget.");
+	if (await measure(text, limit) > limit) throw new Error("Recall context exceeds the selected model's input budget.");
 	return { text, wasWindowed: true };
 }
 
@@ -148,6 +148,6 @@ export async function createRecallRequest(messages: Message[], question: string,
 		const maxTokens = Math.min(Math.max(1, Math.floor(model.contextWindow * 0.2)), model.maxTokens || Infinity);
 		return { context, maxTokens, wasWindowed, inputTokenCounter: counter.name };
 	} finally {
-		counter.close?.();
+		await counter.close?.();
 	}
 }

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { FileFinderApi } from "./native/binding/api.ts";
+import type { AsyncFileFinderApi } from "./native/daemon-client.ts";
 import { AuxFinderPool, type FinderLease } from "./native/aux-finders.ts";
 import type { NeuralSearchConfig } from "./config.ts";
 import { CursorStore, type SearchCursor } from "./cursors.ts";
@@ -16,8 +16,8 @@ export interface SearchScope {
   readonly pickers: FilePickerFactory;
   readonly pool: AuxFinderPool;
   ui?: ExtensionContext["ui"];
-  main?: FileFinderApi;
-  pending?: Promise<FileFinderApi>;
+  main?: AsyncFileFinderApi;
+  pending?: Promise<AsyncFileFinderApi>;
 }
 export type SearchLease = FinderLease & { constraint?: string; auxiliary: boolean };
 const STATUS_KEY = "neural-search";
@@ -75,7 +75,7 @@ export class SearchRuntime {
 
   shutdown(): void { this.closed = true; this.disposeScope(); }
 
-  async ensureMain(scope: SearchScope, signal?: AbortSignal): Promise<FileFinderApi> {
+  async ensureMain(scope: SearchScope, signal?: AbortSignal): Promise<AsyncFileFinderApi> {
     signal?.throwIfAborted();
     this.assertCurrent(scope);
     const refusal = scanOptOutReason(scope.cwd, this.config);
@@ -158,10 +158,20 @@ export class SearchRuntime {
 
   private trackHomeScan(scope: SearchScope): void {
     this.stopHomeStatus();
+    let inFlight = false;
     const tick = () => {
-      const progress = scope.main?.getScanProgress();
-      if (!this.isCurrent(scope) || !progress?.ok || !progress.value.isScanning) { this.stopHomeStatus(); return; }
-      scope.ui?.setStatus(STATUS_KEY, `Agent is indexing $HOME (${progress.value.scannedFilesCount} files); this can lead to high CPU`);
+      if (inFlight) return;
+      const main = scope.main;
+      if (!main || !this.isCurrent(scope)) { this.stopHomeStatus(); return; }
+      inFlight = true;
+      void main.getScanProgress().then(progress => {
+        inFlight = false;
+        if (!this.isCurrent(scope) || !progress.ok || !progress.value.isScanning) { this.stopHomeStatus(); return; }
+        scope.ui?.setStatus(STATUS_KEY, `Agent is indexing $HOME (${progress.value.scannedFilesCount} files); this can lead to high CPU`);
+      }, () => {
+        inFlight = false;
+        this.stopHomeStatus();
+      });
     };
     this.homeTimer = setInterval(tick, 1_000);
     this.homeTimer.unref();
