@@ -10,6 +10,7 @@ import { projectionFingerprint } from "./token-estimator.ts";
 import { setImmediate } from "node:timers/promises";
 import type { SharedChainCompressionEntry, SharedChainMember } from "./types.ts";
 import { extractToolResultText } from "./batch-capture.ts";
+import { detachString } from "../detach-string.ts";
 
 /** Text archives cannot replace incomplete replies or recover tool attachments. */
 export function findCompressibleRange(chain: ChainBounds, messages: any[], resolve = createRangeResolver(messages)) {
@@ -197,7 +198,7 @@ export function extractChainRecords(
 const EXCERPT_CAP = 200;
 function excerpt(args: unknown): string {
   const s = JSON.stringify(args) ?? "";
-  return s.length <= EXCERPT_CAP ? s : s.slice(0, EXCERPT_CAP) + "...";
+  return s.length <= EXCERPT_CAP ? s : detachString(s.slice(0, EXCERPT_CAP)) + "...";
 }
 
 /** Deterministic zero-LLM body. Grammar pinned by tests - change both together. */

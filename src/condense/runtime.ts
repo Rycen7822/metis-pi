@@ -663,7 +663,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       messages, diagnostics, select: async entry => {
         const keys = entry.droppedOccurrenceKeys ?? entry.droppedToolCallIds;
         if (indexer.getOwnedSummaryText(keys) === null || !singleSummaryCurrent(entry, ctx)) return;
-        if (keys.some(key => { const record = indexer.getRecord(key);
+        if (keys.some(key => { const record = indexer.getProjectionEvidence(key);
           return !record || record.metadataUnavailable || record.archiveComplete === false; })) return;
         const raw = ctx.sessionManager.buildSessionProjection(MESSAGE_SOURCES).messages;
         if (!resolveRange(entry, raw)) return; // A preview final is not a persistence receipt.
@@ -2111,7 +2111,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
           const deferred = occ.deferLocal(ctx) || nativeDeferred;
           if (nativeDeferred || occ.isCapacityWaiting()) {
             for (const call of capturedBatch.toolCalls) {
-              if (!call.outputArchive || indexer.getRecord(occKey(call.toolCallId, call.resultTimestamp))) continue;
+              if (!call.outputArchive || indexer.hasRecord(occKey(call.toolCallId, call.resultTimestamp))) continue;
               const archive = { sessionDir: ctx.sessionManager.getSessionDir(), sessionId: ctx.sessionManager.getSessionId(),
                 appendEntry: appendArchive };
               await archiveToolOutput(call, archive);

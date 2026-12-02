@@ -9,6 +9,7 @@ import type { ToolCallIndexer } from "./indexer.ts";
 import { hashToolResult } from "./content-hash.ts";
 import { occKey } from "./occurrence-key.ts";
 import { packToolResult } from "./packing.ts";
+import { detachString } from "../detach-string.ts";
 import {
   NativeHelperClient,
   NativeHelperRpcError,
@@ -290,7 +291,7 @@ export function headPreview(text: string, maxBytes: number): string {
   while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
   let slice = buf.subarray(0, end).toString("utf8");
   const lastNl = slice.lastIndexOf("\n");
-  if (lastNl > 0) slice = slice.slice(0, lastNl);
+  if (lastNl > 0) slice = detachString(slice.slice(0, lastNl));
   return slice;
 }
 

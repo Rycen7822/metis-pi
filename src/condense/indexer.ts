@@ -27,13 +27,14 @@ import { hashToolResult } from "./content-hash.ts";
 import { occKey, parseOccKey } from "./occurrence-key.ts";
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import { applySpill, blobDirFor, blobPathFor } from "./spill.ts";
+import { detachString } from "../detach-string.ts";
 
 type DirectoryMetadata = Pick<ToolCallRecord, "toolCallId" | "resultTimestamp" | "archiveOnly" | "contentHash"
   | "toolName" | "parentToolCallId" | "isError" | "metadataUnavailable" | "spillPath" | "archiveComplete" | "archiveSource">;
 function argumentPreview(args: unknown): string {
   const json = JSON.stringify(args) ?? "";
   // Copy bounded UTF-16 units: a sliced preview must not retain its large backing string.
-  return json.length <= 256 ? json : Buffer.from(json.slice(0, 256), "utf16le").toString("utf16le");
+  return json.length <= 256 ? json : detachString(json.slice(0, 256));
 }
 function directoryMetadata(record: DirectoryMetadata): DirectoryMetadata {
   const { toolCallId, resultTimestamp, archiveOnly, contentHash, toolName, parentToolCallId,
@@ -88,6 +89,7 @@ export class ToolCallIndexer {
    * `registerSummaryBody` after a successful flush.
    */
   private summaryBodies: Array<{ toolCallIds: string[]; text: string }> = [];
+  private summaryIndicesByKey = new Map<string, number[]>();
   private seenSummaryEntries = new Set<string>();
   private summaryCursor?: SessionEntryReference;
   private chainRegistry = new Map<string, ChainCompressionEntry>();
@@ -123,6 +125,7 @@ export class ToolCallIndexer {
     this.contentHashToOriginal = next.contentHashToOriginal;
     this.nextShortAliasNumber = next.nextShortAliasNumber;
     this.summaryBodies = next.summaryBodies;
+    this.summaryIndicesByKey = next.summaryIndicesByKey;
     this.seenSummaryEntries = next.seenSummaryEntries;
     this.summaryCursor = next.summaryCursor;
     this.chainRegistry = next.chainRegistry;
@@ -520,7 +523,8 @@ export class ToolCallIndexer {
       const members = summaryGroupMembers(entry);
       if (members) {
         for (const member of members) this.registerSummaryBody(
-          member.toolCallRefs.map(ref => occKey(ref.toolCallId, ref.resultTimestamp)), text.slice(member.bodyStart, member.bodyEnd));
+          member.toolCallRefs.map(ref => occKey(ref.toolCallId, ref.resultTimestamp)),
+          detachString(text.slice(member.bodyStart, member.bodyEnd)));
       } else this.registerSummaryBody(refs.map(ref => occKey(ref.toolCallId, ref.resultTimestamp)), text);
       this.seenSummaryEntries.add(entry.id);
     }
@@ -529,8 +533,13 @@ export class ToolCallIndexer {
   private registerSummaryBody(toolCallIds: string[], text: string): void {
     if (!text || toolCallIds.length === 0) return;
     const previews = this.readColdPreviews(toolCallIds);
+    const bodyIndex = this.summaryBodies.length;
     this.summaryBodies.push({ toolCallIds, text });
     for (const key of toolCallIds) {
+      const indices = this.summaryIndicesByKey.get(key);
+      if (indices) {
+        if (indices.at(-1) !== bodyIndex) indices.push(bodyIndex);
+      } else this.summaryIndicesByKey.set(key, [bodyIndex]);
       const item = this.index.get(key);
       if (!item) continue;
       const record = "record" in item ? item.record : item;
@@ -548,10 +557,21 @@ export class ToolCallIndexer {
     }
   }
 
+  private matchingSummaryIndices(toolCallIds: string[]): number[] {
+    if (toolCallIds.length === 0) return [];
+    const seen = new Set<number>();
+    for (const id of toolCallIds) {
+      const indices = this.summaryIndicesByKey.get(id);
+      if (indices) for (const idx of indices) seen.add(idx);
+    }
+    return seen.size <= 1 ? [...seen] : [...seen].sort((a, b) => a - b);
+  }
+
   hasPerBatchSummaryCoveringAny(toolCallIds: string[]): boolean {
-    if (toolCallIds.length === 0) return false;
-    const idSet = new Set(toolCallIds);
-    return this.summaryBodies.some((s) => s.toolCallIds.some((id) => idSet.has(id)));
+    for (const id of toolCallIds) {
+      if (this.summaryIndicesByKey.has(id)) return true;
+    }
+    return false;
   }
 
   /**
@@ -560,12 +580,10 @@ export class ToolCallIndexer {
    * the fusion input for the range summarizer; the >= 2 count gates fusion.
    */
   getPerBatchSummariesForToolCallIds(toolCallIds: string[]): string[] {
-    if (toolCallIds.length === 0) return [];
-    const idSet = new Set(toolCallIds);
+    const indices = this.matchingSummaryIndices(toolCallIds);
+    if (indices.length === 0) return [];
     const texts = new Set<string>();
-    for (const summary of this.summaryBodies) {
-      if (summary.toolCallIds.some(id => idSet.has(id))) texts.add(summary.text);
-    }
+    for (const idx of indices) texts.add(this.summaryBodies[idx]!.text);
     return [...texts];
   }
 
@@ -575,10 +593,16 @@ export class ToolCallIndexer {
 
   /** A mixed semantic summary cannot be split by guessing from its refs. */
   getOwnedSummaryText(toolCallIds: string[]): string | null {
+    const indices = this.matchingSummaryIndices(toolCallIds);
+    if (indices.length === 0) return "";
     const own = new Set(toolCallIds);
-    const summaries = this.summaryBodies.filter(s => s.toolCallIds.some(id => own.has(id)));
-    if (summaries.some(s => s.toolCallIds.some(id => !own.has(id)))) return null;
-    return [...new Set(summaries.map(s => s.text))].join("\n\n");
+    const texts = new Set<string>();
+    for (const idx of indices) {
+      const summary = this.summaryBodies[idx]!;
+      if (summary.toolCallIds.some(id => !own.has(id))) return null;
+      texts.add(summary.text);
+    }
+    return [...texts].join("\n\n");
   }
 
   getToolRefsForToolCallIds(toolCallIds: string[]): string[] {

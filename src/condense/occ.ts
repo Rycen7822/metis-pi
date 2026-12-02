@@ -372,7 +372,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       // Archive original source separately from the effective projection. Archive
       // records do not authorize pruning and cannot resurrect context edits.
       await archiveBatches(captureUnindexedBatchesFromSession(readMessageBranch(ctx.sessionManager),
-        { isSummarized: key => !!indexer.getRecord(key) }), { indexer,
+        { isSummarized: key => indexer.hasRecord(key) }), { indexer,
         spillThreshold: config.value.spillThreshold, spillPreviewBytes: config.value.spillPreviewBytes,
         sessionDir: ctx.sessionManager.getSessionDir(), sessionId: ctx.sessionManager.getSessionId(),
         appendEntry: (type, data) => {

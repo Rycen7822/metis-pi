@@ -1,5 +1,25 @@
+import { createHash } from "node:crypto";
 import { normalizePath } from "./protected.ts";
 import { occKey, resultTimestampOf } from "./occurrence-key.ts";
+
+const contentDigestCache = new WeakMap<object, { texts: string[]; digest: string }>();
+
+function protectedReadContentDigest(content: Array<{ type: string; text?: unknown }>): string {
+  const cached = contentDigestCache.get(content);
+  if (
+    cached &&
+    cached.texts.length === content.length &&
+    cached.texts.every((text, index) => content[index]?.text === text)
+  ) {
+    return cached.digest;
+  }
+  const hash = createHash("sha256").update(JSON.stringify(content)).digest("hex");
+  const texts = content.map(part => (typeof part.text === "string" ? part.text : ""));
+  if (content.every(part => typeof part.text === "string" && Object.keys(part).length === 2)) {
+    contentDigestCache.set(content, { texts, digest: hash });
+  }
+  return hash;
+}
 
 /**
  * Protected reads are never indexed, so nothing else in the pipeline ever
@@ -78,7 +98,7 @@ export function findSuperseded(messages: any[], isProtected: IsProtectedFn): Sup
         path,
         timestamp: resultTimestampOf(m.timestamp),
         resultIndex: i,
-        identity: JSON.stringify([args, m.content]),
+        identity: `${JSON.stringify(args)}:${protectedReadContentDigest(m.content)}`,
       };
       const list = byPath.get(path);
       if (list) list.push(cand);
