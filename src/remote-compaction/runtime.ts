@@ -43,23 +43,55 @@ function isRemoteModel(model: CodexCompactionOwnerRequest["model"]): boolean {
     && (model.provider === "openai" || model.provider === "openai-codex");
 }
 
-function active({ sessionManager }: { sessionManager: CodexCompactionOwnerRequest["sessionManager"] }) {
+const checkpointCache = new WeakMap<object, Checkpoint | undefined>();
+const portableHashCache = new WeakMap<object, { data: Checkpoint | undefined; hash: string }>();
+
+function cachedCheckpoint(entry: Parameters<typeof checkpoint>[0]): Checkpoint | undefined {
+  if (checkpointCache.has(entry)) return checkpointCache.get(entry);
+  const parsed = checkpoint(entry);
+  checkpointCache.set(entry, parsed);
+  return parsed;
+}
+
+type ActiveResult = {
+  entry: NonNullable<ReturnType<CodexCompactionOwnerRequest["sessionManager"]["getEntry"]>> & { type: "compaction" };
+  origin: (ReturnType<CodexCompactionOwnerRequest["sessionManager"]["getBranchMetadata"]>[number] & { type: "model_change" }) | undefined;
+  data: Checkpoint | undefined;
+};
+const activeCache = new WeakMap<object, { compactionId: string; editSig: string; entry: object; result: ActiveResult | undefined }>();
+
+function active({ sessionManager }: { sessionManager: CodexCompactionOwnerRequest["sessionManager"] }): ActiveResult | undefined {
   const branch = sessionManager.getBranchMetadata();
   const entryIndex = branch.findLastIndex(e => e.type === "compaction");
   if (entryIndex < 0) return;
-  const entry = sessionManager.getEntry(branch[entryIndex]!.id);
+  const compactionId = branch[entryIndex]!.id;
+  const entry = sessionManager.getEntry(compactionId);
   if (!entry || !ours(entry)) return;
+  let editSig = "";
+  for (let i = entryIndex + 1; i < branch.length; i++) {
+    const item = branch[i]!;
+    if (item.type === "context_edit" || item.type === "branch_summary") editSig += `${item.id},`;
+  }
+  const cached = activeCache.get(sessionManager);
+  if (cached && cached.compactionId === compactionId && cached.editSig === editSig && cached.entry === entry) {
+    return cached.result;
+  }
   const projection = sessionManager.buildSessionProjection({ entries: "message-sources" });
   const wrapper = projection.entries.find(e => e.sourceEntry.id === entry.id && e.messages.length);
-  if (!wrapper) return;
-  const data = checkpoint(entry);
+  if (!wrapper) {
+    activeCache.set(sessionManager, { compactionId, editSig, entry, result: undefined });
+    return;
+  }
+  const data = cachedCheckpoint(entry);
   // A context edit of the summary invalidates its opaque history.
   const message = wrapper.messages.find(m => m.role === "compactionSummary");
   const covered = new Set(branch.slice(0, branch.findIndex(e => e.id === entry.firstKeptEntryId)).map(e => e.id));
   const edited = branch.slice(entryIndex + 1).some(e => e.type === "context_edit" && covered.has(e.targetId));
   const origin = branch.slice(0, entryIndex).findLast(e => e.type === "model_change");
-  return { entry, origin: origin?.type === "model_change" ? origin : undefined,
+  const result: ActiveResult = { entry, origin: origin?.type === "model_change" ? origin : undefined,
     data: !edited && message?.role === "compactionSummary" && message.summary === entry.summary ? data : undefined };
+  activeCache.set(sessionManager, { compactionId, editSig, entry, result });
+  return result;
 }
 function responsesCompactionFetch(capture: (output: unknown) => void, fetcher: typeof fetch): typeof fetch {
   return async (input, init) => {
@@ -264,13 +296,18 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
       ...(Array.isArray(body.contents) ? { contents: [] } : {}) };
   };
 
-  const portableHash = (current: NonNullable<ReturnType<typeof active>>) => hash([
-    current.entry.id, current.entry.firstKeptEntryId, current.data,
-  ]);
+  const portableHash = (current: NonNullable<ReturnType<typeof active>>) => {
+    const cached = portableHashCache.get(current.entry);
+    if (cached && cached.data === current.data) return cached.hash;
+    const computed = hash([current.entry.id, current.entry.firstKeptEntryId, current.data]);
+    portableHashCache.set(current.entry, { data: current.data, hash: computed });
+    return computed;
+  };
   const savedPortable = (current: NonNullable<ReturnType<typeof active>>, ctx: ExtensionContext): string | undefined => {
     if (!current.data) return;
     const fingerprint = portableHash(current);
-    const entries = [...readHistoryEntries(ctx.sessionManager, "branch", entry => entry.type === "custom" && entry.customType === PORTABLE_ENTRY)];
+    const entries = [...readHistoryEntries(ctx.sessionManager, "branch",
+      entry => entry.type === "custom" && entry.customType === PORTABLE_ENTRY, { cacheAdmission: "bypass" })];
     const entry = entries.findLast(entry => entry.type === "custom"
       && record(entry.data).checkpoint === current.entry.id && record(entry.data).fingerprint === fingerprint);
     const summary = entry?.type === "custom" ? record(entry.data).summary : undefined;
