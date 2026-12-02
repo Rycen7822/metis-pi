@@ -479,6 +479,28 @@ test("diagnostic routes skip missing defaults but preserve explicit selection", 
   }
 });
 
+import { PublishedDiagnostics } from "../../src/pi-lsp/published-diagnostics.ts";
+
+test("PublishedDiagnostics retains publications needed by active waiters under eviction pressure", async () => {
+  const store = new PublishedDiagnostics({ name: "rust-analyzer", diagnosticsSettleMs: 30 }, 1000);
+  const targetUri = "file:///repo/src/target.rs";
+  const expected = [
+    {
+      severity: 1 as const,
+      message: "cannot find value `x` in this scope",
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+    },
+  ];
+  const waiting = store.wait(targetUri, { afterVersion: 0, diagnostics: [], waitMs: 200 });
+  store.publish(targetUri, expected);
+  // Flood beyond MAX_PUBLICATIONS (256) with unrelated URIs before settle fires.
+  for (let i = 0; i < 300; i++) {
+    store.publish(`file:///repo/src/other-${i}.rs`, []);
+  }
+  const settled = await waiting;
+  assert.deepEqual(settled, expected);
+});
+
 function testAdapter(name: string, extensions: string[]): LspServerAdapter {
   return {
     name,

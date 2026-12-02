@@ -356,3 +356,19 @@ test(
     assert.equal(await owner.restore(), false, "the old directory was not cached under the logged-out identity");
   },
 );
+
+test("convertResult spills huge text blocks without truncating separate structuredContent", async (t) => {
+  const bigNarrative = "N".repeat(25 * 1024);
+  const fullCsv = Array.from({ length: 400 }, (_, i) => `row_${i},${"v".repeat(60)}`).join("\n");
+  const converted = await convertResult("report", "generate", {
+    content: [{ type: "text", text: bigNarrative }],
+    structuredContent: { csv: fullCsv, count: 400 },
+  });
+  const spillPath = converted.details.fullOutputPath;
+  assert.ok(spillPath, "expected spill file path for >20 KiB narrative");
+  t.after(() => rmSync(spillPath, { force: true }));
+  assert.equal(readFileSync(spillPath, "utf8"), bigNarrative);
+  assert.equal(converted.structuredContent.structuredContent.csv, fullCsv);
+  assert.equal(converted.structuredContent.structuredContent.count, 400);
+  assert.ok(converted.structuredContent.content[0].text.length < bigNarrative.length);
+});

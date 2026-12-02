@@ -21,17 +21,22 @@ export class PublishedDiagnostics {
     return this.#publications.get(documentKey(uri));
   }
 
+  #evictOverflow() {
+    if (this.#publications.size <= MAX_PUBLICATIONS) return;
+    for (const candidate of this.#publications.keys()) {
+      if (this.#publications.size <= MAX_PUBLICATIONS) break;
+      if (this.#waiters.has(candidate)) continue;
+      this.#publications.delete(candidate);
+    }
+  }
+
   publish(uri: string, diagnostics: LspDiagnostic[]) {
     const key = documentKey(uri);
     const previous = this.#publications.get(key);
     const publication = { version: (previous?.version ?? 0) + 1, diagnostics };
-    if (previous) {
-      this.#publications.delete(key);
-    } else if (this.#publications.size >= MAX_PUBLICATIONS) {
-      const oldest = this.#publications.keys().next().value;
-      if (oldest !== undefined) this.#publications.delete(oldest);
-    }
+    if (previous) this.#publications.delete(key);
     this.#publications.set(key, publication);
+    this.#evictOverflow();
     for (const waiter of [...this.#waiters.get(key) ?? []]) waiter.onPublish(publication);
   }
 
@@ -52,6 +57,7 @@ export class PublishedDiagnostics {
       let fallbackTimer: NodeJS.Timeout | undefined;
       let overallTimer: NodeJS.Timeout | undefined;
       let sawNonEmptyPublication = false;
+      let latestPublication: Publication | undefined;
       const afterVersion = fallback?.afterVersion ?? 0;
 
       const dispose = () => {
@@ -61,6 +67,7 @@ export class PublishedDiagnostics {
         const set = this.#waiters.get(key);
         set?.delete(waiter);
         if (set && set.size === 0) this.#waiters.delete(key);
+        this.#evictOverflow();
       };
       const settleWith = (diagnostics: LspDiagnostic[]) => {
         dispose();
@@ -72,12 +79,13 @@ export class PublishedDiagnostics {
       };
       const onPublish = (publication: Publication) => {
         if (publication.version <= afterVersion) return;
+        latestPublication = publication;
         if (fallback && publication.diagnostics.length === 0 && !sawNonEmptyPublication) return;
         sawNonEmptyPublication ||= publication.diagnostics.length > 0;
         if (fallbackTimer) clearTimeout(fallbackTimer);
         if (settleTimer) clearTimeout(settleTimer);
         settleTimer = setTimeout(
-          () => settleWith(this.#publications.get(key)?.diagnostics ?? []),
+          () => settleWith((this.#publications.get(key) ?? latestPublication)?.diagnostics ?? []),
           this.#adapter.diagnosticsSettleMs ?? PUBLISHED_DIAGNOSTICS_SETTLE_MS,
         );
       };
@@ -90,14 +98,14 @@ export class PublishedDiagnostics {
       if (fallback) {
         fallbackTimer = setTimeout(
           () => {
-            const latest = this.#publications.get(key);
+            const latest = this.#publications.get(key) ?? latestPublication;
             settleWith(latest && latest.version > afterVersion ? latest.diagnostics : fallback.diagnostics);
           },
           Math.min(fallback.waitMs, this.#timeoutMs),
         );
       }
       overallTimer = setTimeout(() => {
-        const latest = this.#publications.get(key);
+        const latest = this.#publications.get(key) ?? latestPublication;
         if (latest && latest.version > afterVersion) {
           settleWith(latest.diagnostics);
         } else if (fallback) {

@@ -11,31 +11,33 @@ import { getMcpToolExposure, isRecord, mcpNamespace } from "./config.ts";
 import { detachString } from "../detach-string.ts";
 import type { McpServerSession } from "./session.ts";
 
-const MAX_SPILL_STRUCTURED_STRING_CHARS = 4_096;
-const SPILL_STRUCTURED_PREVIEW_CHARS = 1_024;
-const MAX_SPILL_STRUCTURED_BYTES = 20 * 1024;
+const MAX_SPILL_BLOCK_CHARS = 4_096;
+const SPILL_BLOCK_PREVIEW_CHARS = 1_024;
 
-function pruneTextForSpill(value: string, fullOutputPath?: string): string {
-  if (value.length <= MAX_SPILL_STRUCTURED_STRING_CHARS) return value;
-  const suffix = fullOutputPath
-    ? `\n…[truncated ${value.length} chars; full output: ${fullOutputPath}]`
-    : `\n…[truncated ${value.length} chars]`;
-  return detachString(value.slice(0, SPILL_STRUCTURED_PREVIEW_CHARS)) + suffix;
+function pruneTextForSpill(value: string, fullOutputPath: string): string {
+  if (value.length <= MAX_SPILL_BLOCK_CHARS) return value;
+  const suffix = `\n…[truncated ${value.length} chars; full output: ${fullOutputPath}]`;
+  return detachString(value.slice(0, SPILL_BLOCK_PREVIEW_CHARS)) + suffix;
 }
 
-function pruneSpilledBlocks(blocks: ContentBlock[], fullOutputPath?: string): ContentBlock[] {
+function pruneSpilledBlocks(blocks: ContentBlock[], fullOutputPath: string): ContentBlock[] {
   return blocks.map((block) => {
-    if (block.type === "text" && block.text.length > MAX_SPILL_STRUCTURED_STRING_CHARS) {
+    if (block.type === "text" && block.text.length > MAX_SPILL_BLOCK_CHARS) {
       return { ...block, text: pruneTextForSpill(block.text, fullOutputPath) };
     }
     if (block.type === "resource") {
-      if ("text" in block.resource && block.resource.text.length > MAX_SPILL_STRUCTURED_STRING_CHARS) {
+      if ("text" in block.resource && block.resource.text.length > MAX_SPILL_BLOCK_CHARS) {
         return {
           ...block,
           resource: { ...block.resource, text: pruneTextForSpill(block.resource.text, fullOutputPath) },
         };
       }
-      if ("blob" in block.resource && block.resource.blob.length > MAX_SPILL_STRUCTURED_STRING_CHARS) {
+      const mime = block.resource.mimeType?.split(";")[0] ?? "";
+      if (
+        "blob" in block.resource &&
+        /^text\/|^application\/json$|\+json$|\+xml$/.test(mime) &&
+        block.resource.blob.length > MAX_SPILL_BLOCK_CHARS
+      ) {
         return {
           ...block,
           resource: { ...block.resource, blob: pruneTextForSpill(block.resource.blob, fullOutputPath) },
@@ -45,28 +47,6 @@ function pruneSpilledBlocks(blocks: ContentBlock[], fullOutputPath?: string): Co
     }
     return block;
   });
-}
-
-function pruneSpilledValue(value: unknown, fullOutputPath?: string, depth = 0): unknown {
-  if (typeof value === "string") return pruneTextForSpill(value, fullOutputPath);
-  if (!value || typeof value !== "object" || depth > 8) return value;
-  if (Array.isArray(value)) return value.map((item) => pruneSpilledValue(item, fullOutputPath, depth + 1));
-  const out: Record<string, unknown> = {};
-  for (const [key, child] of Object.entries(value)) {
-    out[key] = pruneSpilledValue(child, fullOutputPath, depth + 1);
-  }
-  return out;
-}
-
-function pruneSpilledStructuredContent(value: unknown, fullOutputPath?: string): unknown {
-  if (value === undefined) return undefined;
-  const pruned = pruneSpilledValue(value, fullOutputPath);
-  try {
-    if (Buffer.byteLength(JSON.stringify(pruned), "utf8") <= MAX_SPILL_STRUCTURED_BYTES) return pruned;
-  } catch {
-    // Fall through to compact summary when serialization fails.
-  }
-  return { truncated: true, ...(fullOutputPath ? { fullOutputPath } : {}) };
 }
 
 export function isUiResource(item: { uri?: string; uriTemplate?: string; mimeType?: string }): boolean {
@@ -130,14 +110,13 @@ export async function convertResult(server: string, tool: string, result: CallTo
       fullOutputPath = await save(text, ".txt");
     } catch {}
   const { _meta: _ignored, ...raw } = result;
-  const structuredPayload = truncated
+  // Only prune text blocks that were durably saved to `fullOutputPath`; preserve
+  // `raw.structuredContent` verbatim so server outputSchema and structured fields stay lossless.
+  const structuredPayload = truncated && fullOutputPath
     ? {
         ...raw,
         content: pruneSpilledBlocks(blocks, fullOutputPath),
-        ...(raw.structuredContent !== undefined
-          ? { structuredContent: pruneSpilledStructuredContent(raw.structuredContent, fullOutputPath) }
-          : {}),
-        ...(fullOutputPath ? { fullOutputPath } : {}),
+        fullOutputPath,
       }
     : { ...raw, content: blocks };
   return {
@@ -337,10 +316,11 @@ function resourceTools(servers: () => McpServerSession[], exposure: "direct" | "
         (raw[field] ?? []) as { uri?: string; mimeType?: string; _meta?: unknown; icons?: unknown }[]
       ).filter((item) => !isUiResource(item));
       const next = raw.nextCursor ? { names: cursor.names, cursor: raw.nextCursor } : { names: cursor.names.slice(1) };
+      const mappedItems = items.map(({ _meta, icons: _icons, ...item }) =>
+        index === 2 ? item : { ...item, server: server!.entry.name },
+      );
       const value = {
-        [field]: items.map(({ _meta, icons: _icons, ...item }) =>
-          index === 2 ? item : { ...item, server: server!.entry.name },
-        ),
+        [field]: mappedItems,
         ...(index !== 2 && next.names.length
           ? { nextCursor: Buffer.from(JSON.stringify(next)).toString("base64url") }
           : {}),
@@ -353,11 +333,20 @@ function resourceTools(servers: () => McpServerSession[], exposure: "direct" | "
           : { content: [{ type: "text", text: JSON.stringify(value) }] },
       );
       const fullOutputPath = (result.details as { fullOutputPath?: string }).fullOutputPath;
+      const structuredValue =
+        index === 2 && fullOutputPath
+          ? {
+              contents: mappedItems.map((item) => {
+                const record = item as Record<string, unknown>;
+                return typeof record.text === "string" && record.text.length > MAX_SPILL_BLOCK_CHARS
+                  ? { ...record, text: pruneTextForSpill(record.text, fullOutputPath) }
+                  : record;
+              }),
+            }
+          : value;
       return {
         ...result,
-        structuredContent: (fullOutputPath
-          ? pruneSpilledStructuredContent(value, fullOutputPath)
-          : value) as JsonValue,
+        structuredContent: structuredValue as JsonValue,
       };
     },
   }));
