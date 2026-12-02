@@ -1,12 +1,18 @@
 import { validateToolArguments, type JsonObject } from "@earendil-works/pi-ai";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { isPlaceholderAction } from "./lazy-extension.ts";
 import { toolCall, toolResultBody } from "./presentation/components/tool-layout.ts";
 import { safeText } from "./presentation/terminal-text.ts";
 import { Type } from "typebox";
 
 export type ActionTool = ToolDefinition<any, any>;
 
-const registeredActionMaps = new Map<string, ReadonlyMap<string, ActionTool>>();
+interface ActionSignatureEntry {
+  readonly line: string;
+  readonly placeholder: boolean;
+}
+
+const registeredActionSignatures = new Map<string, Map<string, ActionSignatureEntry>>();
 
 function compactSchemaType(schema: unknown): string {
   if (!schema || typeof schema !== "object") return "any";
@@ -39,6 +45,30 @@ export function formatActionSignature(toolName: string, actionName: string, para
   return `- ${toolName}(action="${actionName}", params={${fields.join(", ")}${suffix}})`;
 }
 
+export function updateDeferredActionSignatures(
+  name: string,
+  actions: ReadonlyMap<string, ActionTool>,
+): void {
+  const existing = registeredActionSignatures.get(name);
+  const next = new Map<string, ActionSignatureEntry>(existing);
+  const hasReal = [...actions.values()].some(def => !isPlaceholderAction(def));
+  if (hasReal) {
+    for (const key of next.keys()) {
+      if (!actions.has(key)) next.delete(key);
+    }
+  }
+  for (const [actionName, definition] of actions) {
+    const placeholder = isPlaceholderAction(definition);
+    const prev = next.get(actionName);
+    if (placeholder && prev && !prev.placeholder) continue;
+    next.set(actionName, {
+      line: formatActionSignature(name, actionName, definition.parameters),
+      placeholder,
+    });
+  }
+  registeredActionSignatures.set(name, next);
+}
+
 export function formatDeferredActionSignatures(
   hotActions: ReadonlyMap<string, readonly string[]>,
   maxBytes = 1500,
@@ -47,12 +77,12 @@ export function formatDeferredActionSignatures(
   const lines: string[] = [];
   let bytes = 0;
   for (const [toolName, actions] of hotActions) {
-    const catalog = registeredActionMaps.get(toolName);
+    const catalog = registeredActionSignatures.get(toolName);
     if (!catalog) continue;
     for (const action of actions) {
-      const definition = catalog.get(action);
-      if (!definition) continue;
-      const line = formatActionSignature(toolName, action, definition.parameters);
+      const entry = catalog.get(action);
+      if (!entry) continue;
+      const line = entry.line;
       const cost = Buffer.byteLength(line) + (lines.length ? 1 : 0);
       if (bytes + cost > maxBytes) return lines.join("\n");
       lines.push(line);
@@ -67,7 +97,7 @@ export function createDeferredActionTool(
   description: string,
   actions: ReadonlyMap<string, ActionTool>,
 ) {
-  registeredActionMaps.set(name, actions);
+  updateDeferredActionSignatures(name, actions);
   const names = [...actions.keys()];
   const parameters = Type.Object({
     action: Type.Unsafe<string>({ type: "string", enum: ["describe", ...names] }),

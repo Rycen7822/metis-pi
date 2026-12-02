@@ -930,17 +930,34 @@ impl<'a> PdfDoc<'a> {
         }
 
         // 2. Encoding / Differences
+        let base_font = fdict.get(b"BaseFont".as_slice()).and_then(PdfObj::as_name);
+        let is_standard_latin = base_font.is_some_and(is_standard_latin_font);
+        let mut has_known_encoding = false;
+        if is_standard_latin {
+            info.base_encoding = BaseEncoding::Standard;
+            has_known_encoding = true;
+        }
         if let Some(enc_ref) = fdict.get(b"Encoding".as_slice()).cloned() {
             if let Some(enc_obj) = self.resolve(&enc_ref, 0) {
                 match enc_obj {
                     PdfObj::Name(name) => {
-                        info.base_encoding = BaseEncoding::from_name(&name);
+                        if let Some(enc) = BaseEncoding::from_name(&name) {
+                            info.base_encoding = enc;
+                            has_known_encoding = true;
+                        } else {
+                            has_known_encoding = false;
+                        }
                     }
                     PdfObj::Dict(edict) => {
                         if let Some(base_name) =
                             edict.get(b"BaseEncoding".as_slice()).and_then(PdfObj::as_name)
                         {
-                            info.base_encoding = BaseEncoding::from_name(base_name);
+                            if let Some(enc) = BaseEncoding::from_name(base_name) {
+                                info.base_encoding = enc;
+                                has_known_encoding = true;
+                            } else {
+                                has_known_encoding = false;
+                            }
                         }
                         if let Some(diffs_ref) = edict.get(b"Differences".as_slice()).cloned() {
                             if let Some(PdfObj::Array(diffs)) = self.resolve(&diffs_ref, 0) {
@@ -969,6 +986,9 @@ impl<'a> PdfDoc<'a> {
 
         if fdict.get(b"Subtype".as_slice()).and_then(PdfObj::as_name) == Some(b"Type0") {
             info.is_type0 = true;
+        }
+        if info.to_unicode.is_none() && !has_known_encoding {
+            info.unsupported_encoding = true;
         }
 
         info
@@ -1053,7 +1073,9 @@ impl<'a> PdfDoc<'a> {
                                 if let Some(bytes) = operands.last().and_then(PdfObj::as_str_bytes)
                                 {
                                     let font = current_font.as_ref().and_then(|n| fonts.get(n));
-                                    decode_font_bytes(bytes, font, &mut out);
+                                    if !decode_font_bytes(bytes, font, &mut out) {
+                                        self.saw_stream_error = true;
+                                    }
                                 }
                             }
                         }
@@ -1063,7 +1085,9 @@ impl<'a> PdfDoc<'a> {
                                 if let Some(bytes) = operands.last().and_then(PdfObj::as_str_bytes)
                                 {
                                     let font = current_font.as_ref().and_then(|n| fonts.get(n));
-                                    decode_font_bytes(bytes, font, &mut out);
+                                    if !decode_font_bytes(bytes, font, &mut out) {
+                                        self.saw_stream_error = true;
+                                    }
                                 }
                             }
                         }
@@ -1073,7 +1097,9 @@ impl<'a> PdfDoc<'a> {
                                 if let Some(bytes) = operands.last().and_then(PdfObj::as_str_bytes)
                                 {
                                     let font = current_font.as_ref().and_then(|n| fonts.get(n));
-                                    decode_font_bytes(bytes, font, &mut out);
+                                    if !decode_font_bytes(bytes, font, &mut out) {
+                                        self.saw_stream_error = true;
+                                    }
                                 }
                             }
                         }
@@ -1084,7 +1110,9 @@ impl<'a> PdfDoc<'a> {
                                     for item in arr {
                                         match item {
                                             PdfObj::Str(bytes) => {
-                                                decode_font_bytes(bytes, font, &mut out);
+                                                if !decode_font_bytes(bytes, font, &mut out) {
+                                                    self.saw_stream_error = true;
+                                                }
                                             }
                                             PdfObj::Int(n) if *n < -120 => {
                                                 push_break(&mut out, ' ');
@@ -1170,21 +1198,41 @@ fn push_break(out: &mut String, ch: char) {
 enum BaseEncoding {
     #[default]
     WinAnsi,
+    Standard,
     MacRoman,
     PdfDoc,
     Identity,
 }
 
 impl BaseEncoding {
-    fn from_name(name: &[u8]) -> Self {
+    fn from_name(name: &[u8]) -> Option<Self> {
         match name {
-            b"WinAnsiEncoding" => BaseEncoding::WinAnsi,
-            b"MacRomanEncoding" => BaseEncoding::MacRoman,
-            b"PDFDocEncoding" => BaseEncoding::PdfDoc,
-            b"Identity-H" | b"Identity-V" => BaseEncoding::Identity,
-            _ => BaseEncoding::WinAnsi,
+            b"WinAnsiEncoding" => Some(BaseEncoding::WinAnsi),
+            b"StandardEncoding" => Some(BaseEncoding::Standard),
+            b"MacRomanEncoding" => Some(BaseEncoding::MacRoman),
+            b"PDFDocEncoding" => Some(BaseEncoding::PdfDoc),
+            b"Identity-H" | b"Identity-V" => Some(BaseEncoding::Identity),
+            _ => None,
         }
     }
+}
+
+fn is_standard_latin_font(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"Courier"
+            | b"Courier-Bold"
+            | b"Courier-Oblique"
+            | b"Courier-BoldOblique"
+            | b"Helvetica"
+            | b"Helvetica-Bold"
+            | b"Helvetica-Oblique"
+            | b"Helvetica-BoldOblique"
+            | b"Times-Roman"
+            | b"Times-Bold"
+            | b"Times-Italic"
+            | b"Times-BoldItalic"
+    )
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1200,9 +1248,10 @@ struct FontInfo {
     base_encoding: BaseEncoding,
     differences: HashMap<u8, String>,
     is_type0: bool,
+    unsupported_encoding: bool,
 }
 
-fn decode_font_bytes(bytes: &[u8], font: Option<&FontInfo>, out: &mut String) {
+fn decode_font_bytes(bytes: &[u8], font: Option<&FontInfo>, out: &mut String) -> bool {
     if let Some(f) = font {
         if let Some(cmap) = &f.to_unicode {
             let prefer_two = cmap.code_lengths.contains(&2)
@@ -1244,7 +1293,7 @@ fn decode_font_bytes(bytes: &[u8], font: Option<&FontInfo>, out: &mut String) {
                     i += 1;
                 }
             }
-            return;
+            return true;
         }
 
         if f.is_type0 && matches!(f.base_encoding, BaseEncoding::Identity) {
@@ -1261,29 +1310,96 @@ fn decode_font_bytes(bytes: &[u8], font: Option<&FontInfo>, out: &mut String) {
                 }
                 i += 2;
             }
-            return;
+            return true;
         }
 
         for &b in bytes {
             if let Some(diff) = f.differences.get(&b) {
                 out.push_str(diff);
+            } else if f.unsupported_encoding {
+                return false;
             } else {
                 out.push(decode_single_byte(b, f));
             }
         }
-        return;
+        return true;
     }
 
     for &b in bytes {
         out.push(decode_winansi_byte(b));
     }
+    true
 }
 
 fn decode_single_byte(b: u8, font: &FontInfo) -> char {
     match font.base_encoding {
         BaseEncoding::WinAnsi | BaseEncoding::Identity => decode_winansi_byte(b),
+        BaseEncoding::Standard => decode_standard_byte(b),
         BaseEncoding::MacRoman => decode_macroman_byte(b),
         BaseEncoding::PdfDoc => decode_pdfdoc_byte(b),
+    }
+}
+
+fn decode_standard_byte(b: u8) -> char {
+    match b {
+        0x27 => '\u{2019}',
+        0x60 => '\u{2018}',
+        0xA1 => '\u{00A1}',
+        0xA2 => '\u{00A2}',
+        0xA3 => '\u{00A3}',
+        0xA4 => '\u{2044}',
+        0xA5 => '\u{00A5}',
+        0xA6 => '\u{0192}',
+        0xA7 => '\u{00A7}',
+        0xA8 => '\u{00A4}',
+        0xA9 => '\'',
+        0xAA => '\u{201C}',
+        0xAB => '\u{00AB}',
+        0xAC => '\u{2039}',
+        0xAD => '\u{203A}',
+        0xAE => '\u{FB01}',
+        0xAF => '\u{FB02}',
+        0xB1 => '\u{2013}',
+        0xB2 => '\u{2020}',
+        0xB3 => '\u{2021}',
+        0xB4 => '\u{00B7}',
+        0xB6 => '\u{00B6}',
+        0xB7 => '\u{2022}',
+        0xB8 => '\u{201A}',
+        0xB9 => '\u{201E}',
+        0xBA => '\u{201D}',
+        0xBB => '\u{00BB}',
+        0xBC => '\u{2026}',
+        0xBD => '\u{2030}',
+        0xBF => '\u{00BF}',
+        0xC1 => '`',
+        0xC2 => '\u{00B4}',
+        0xC3 => '\u{02C6}',
+        0xC4 => '\u{02DC}',
+        0xC5 => '\u{00AF}',
+        0xC6 => '\u{02D8}',
+        0xC7 => '\u{02D9}',
+        0xC8 => '\u{00A8}',
+        0xCA => '\u{02DA}',
+        0xCB => '\u{00B8}',
+        0xCD => '\u{02DD}',
+        0xCE => '\u{02DB}',
+        0xCF => '\u{02C7}',
+        0xD0 => '\u{2014}',
+        0xE1 => '\u{00C6}',
+        0xE3 => '\u{00AA}',
+        0xE8 => '\u{0141}',
+        0xE9 => '\u{00D8}',
+        0xEA => '\u{0152}',
+        0xEB => '\u{00BA}',
+        0xF1 => '\u{00E6}',
+        0xF5 => '\u{0131}',
+        0xF8 => '\u{0142}',
+        0xF9 => '\u{00F8}',
+        0xFA => '\u{0153}',
+        0xFB => '\u{00DF}',
+        0x20..=0x7E => b as char,
+        _ => '\u{FFFD}',
     }
 }
 
@@ -2580,5 +2696,43 @@ mod tests {
         let res = extract_pdf(&pdf, 10);
         assert!(!res.supported, "mixed filter PDF must fall back instead of dropping page 2");
         assert_eq!(res.total_pages, 2);
+    }
+
+    #[test]
+    fn respects_builtin_standard_encoding_and_falls_back_on_symbol_font() {
+        let s1 = b"BT /F1 12 Tf (of\\256ce) Tj ET";
+        let mut obj4 = format!("<< /Length {} >>\nstream\n", s1.len()).into_bytes();
+        obj4.extend_from_slice(s1);
+        obj4.extend_from_slice(b"\nendstream");
+        let pdf_std = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+                obj4,
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            ],
+            None,
+        );
+        let res_std = extract_pdf(&pdf_std, 10);
+        assert!(res_std.supported);
+        assert_eq!(res_std.text, "of\u{FB01}ce");
+
+        let s2 = b"BT /F1 12 Tf (abc) Tj ET";
+        let mut obj4_sym = format!("<< /Length {} >>\nstream\n", s2.len()).into_bytes();
+        obj4_sym.extend_from_slice(s2);
+        obj4_sym.extend_from_slice(b"\nendstream");
+        let pdf_sym = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+                obj4_sym,
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Symbol >>".to_vec(),
+            ],
+            None,
+        );
+        let res_sym = extract_pdf(&pdf_sym, 10);
+        assert!(!res_sym.supported, "Symbol font without ToUnicode must fall back to unpdf");
     }
 }

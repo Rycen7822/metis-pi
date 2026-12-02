@@ -1,6 +1,10 @@
 // Upstream: https://github.com/ogulcancelik/pi-extensions/tree/main/packages/pi-session-recall.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { createDeferredActionTool, type ActionTool } from "../src/deferred-action-tool.ts";
+import {
+  createDeferredActionTool,
+  updateDeferredActionSignatures,
+  type ActionTool,
+} from "../src/deferred-action-tool.ts";
 import { createEventProxy, lazyModule, placeholderAction } from "../src/lazy-extension.ts";
 
 const loadRecallModule = lazyModule(() => import("../src/pi-session-recall/session-recall.ts"));
@@ -26,6 +30,7 @@ export default function sessionRecall(pi: ExtensionAPI): void {
         });
         actions.clear();
         for (const [key, value] of loaded) actions.set(key, value);
+        updateDeferredActionSignatures("session_recall", actions);
         toolsLoaded = true;
       })
       .catch((error) => {

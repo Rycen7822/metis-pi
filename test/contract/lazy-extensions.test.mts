@@ -512,12 +512,15 @@ test("lazy hydration refreshes compaction signatures and disabled dynamic-agents
 
   const result = runLoaderProbe<{
     hydratedSignature: string;
+    afterSecondColdSignature: string;
     branchScans: number;
   }>(`
     const { Type } = await import("typebox");
-    const { createDeferredActionTool, formatDeferredActionSignatures } = await import(
-      new URL("src/deferred-action-tool.ts", rootUrl).href
-    );
+    const {
+      createDeferredActionTool,
+      formatDeferredActionSignatures,
+      updateDeferredActionSignatures,
+    } = await import(new URL("src/deferred-action-tool.ts", rootUrl).href);
     const { placeholderAction } = await import(new URL("src/lazy-extension.ts", rootUrl).href);
 
     const actions = new Map([["fetch", placeholderAction("lazy_demo", "fetch")]]);
@@ -529,7 +532,12 @@ test("lazy hydration refreshes compaction signatures and disabled dynamic-agents
       parameters: Type.Object({ url: Type.String() }),
       async execute() { return { content: [], details: {} }; },
     });
+    updateDeferredActionSignatures("lazy_demo", actions);
     const hydratedSignature = formatDeferredActionSignatures(new Map([["lazy_demo", ["fetch"]]]));
+
+    // A second cold instance registering placeholders must not clobber live hydrated signatures.
+    createDeferredActionTool("lazy_demo", "Demo", new Map([["fetch", placeholderAction("lazy_demo", "fetch")]]));
+    const afterSecondColdSignature = formatDeferredActionSignatures(new Map([["lazy_demo", ["fetch"]]]));
 
     const handlers = new Map();
     const pi = {
@@ -547,9 +555,10 @@ test("lazy hydration refreshes compaction signatures and disabled dynamic-agents
     for (let i = 0; i < 5; i++) {
       for (const fn of handlers.get("before_agent_start") ?? []) await fn({ type: "before_agent_start" }, ctx);
     }
-    return { hydratedSignature, branchScans };
+    return { hydratedSignature, afterSecondColdSignature, branchScans };
   `, { PI_CODING_AGENT_DIR: agentDir });
 
   assert.equal(result.data.hydratedSignature, '- lazy_demo(action="fetch", params={url*:string})');
+  assert.equal(result.data.afterSecondColdSignature, '- lazy_demo(action="fetch", params={url*:string})');
   assert.equal(result.data.branchScans, 1);
 });

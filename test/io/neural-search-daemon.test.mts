@@ -99,13 +99,17 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-async function waitForPidExit(pid: number, timeoutMs = 3_000): Promise<boolean> {
+async function waitUntil(predicate: () => boolean, timeoutMs = 3_000): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (!pidAlive(pid)) return true;
-    await new Promise(resolve => setTimeout(resolve, 25));
+    if (predicate()) return true;
+    await new Promise(resolve => setTimeout(resolve, 20));
   }
-  return !pidAlive(pid);
+  return predicate();
+}
+
+async function waitForPidExit(pid: number, timeoutMs = 3_000): Promise<boolean> {
+  return waitUntil(() => !pidAlive(pid), timeoutMs);
 }
 
 const located = locateDaemonBinary();
@@ -425,7 +429,7 @@ test("SearchDaemonClient shares one daemon, recovers from crash, and shuts down 
   // Crash the daemon with SIGKILL: finder B becomes destroyed, client recovers automatically.
   process.kill(pid1!, "SIGKILL");
   assert.equal(await waitForPidExit(pid1!), true, "killed daemon should exit");
-  assert.equal(finderB.isDestroyed, true, "finder owned by crashed daemon should report isDestroyed");
+  assert.equal(await waitUntil(() => finderB.isDestroyed, 2_000), true, "finder owned by crashed daemon should report isDestroyed");
   const afterCrash = await finderB.fileSearch("only_b");
   assert.equal(afterCrash.ok, false);
 
@@ -442,7 +446,7 @@ test("SearchDaemonClient shares one daemon, recovers from crash, and shuts down 
   // Destroying the last active finder shuts down the daemon cleanly.
   finderC.destroy();
   assert.equal(await waitForPidExit(pid2!, 3_000), true, "daemon should exit cleanly after last finder closes");
-  assert.equal(client.activeProcessPid(), null);
+  assert.equal(await waitUntil(() => client.activeProcessPid() === null, 2_000), true);
 });
 
 test("metis_search_daemon exits automatically when idle with no active handles", { skip: !daemonBin }, async t => {
@@ -457,7 +461,7 @@ test("metis_search_daemon exits automatically when idle with no active handles",
   if (pid !== null) {
     assert.equal(await waitForPidExit(pid, 3_000), true, "idle daemon should exit after --idle-timeout-ms");
   }
-  assert.equal(client.activeProcessPid(), null);
+  assert.equal(await waitUntil(() => client.activeProcessPid() === null, 2_000), true);
 });
 
 test("daemon client rejects >16 MiB requests locally and falls back to FFI on startup failure", async t => {

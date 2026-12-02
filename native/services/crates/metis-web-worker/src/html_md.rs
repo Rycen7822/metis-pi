@@ -46,6 +46,7 @@ struct Node {
 
 struct Dom {
     nodes: Vec<Node>,
+    truncated: bool,
 }
 
 impl Dom {
@@ -56,11 +57,13 @@ impl Dom {
                 parent: None,
                 children: Vec::new(),
             }],
+            truncated: false,
         }
     }
 
     fn push_child(&mut self, parent: usize, kind: NodeKind) -> Option<usize> {
         if self.nodes.len() >= MAX_NODES {
+            self.truncated = true;
             return None;
         }
         let id = self.nodes.len();
@@ -98,6 +101,7 @@ impl Dom {
 pub fn extract_html(html: &str, base_url: &str, link_header: Option<&str>) -> HtmlExtractResult {
     let trimmed_html = html.strip_prefix('\u{feff}').unwrap_or(html);
     let bounded_html = truncate_utf8(trimmed_html, MAX_HTML_BYTES);
+    let input_truncated = bounded_html.len() < trimmed_html.len();
 
     let dom = parse_html(bounded_html);
     let parsed_base = Url::parse(base_url).ok();
@@ -109,6 +113,15 @@ pub fn extract_html(html: &str, base_url: &str, link_header: Option<&str>) -> Ht
 
     let declared_links = discover_declared_links(&dom, link_header, base_url, &document_base_str);
     let doc_title = extract_document_title(&dom);
+
+    if dom.truncated || input_truncated {
+        return HtmlExtractResult {
+            title: doc_title,
+            content: String::new(),
+            declared_links,
+            useful: false,
+        };
+    }
 
     let root = select_main_root(&dom);
     let mut rendered = String::new();
@@ -2452,6 +2465,19 @@ mod tests {
         assert!(res.useful);
         assert_eq!(res.title, "Nested");
         assert!(res.content.contains("Useful nested main content"));
+    }
+
+    #[test]
+    fn marks_html_unsuccessful_when_dom_node_limit_is_reached() {
+        let mut html = String::from(
+            "<!doctype html><html><head><title>Huge</title></head><body><main><article><p>",
+        );
+        for _ in 0..130_000 {
+            html.push_str("<span>x</span>");
+        }
+        html.push_str("SENTINEL_TAIL</p></article></main></body></html>");
+        let res = extract_html(&html, "https://example.com/huge", None);
+        assert!(!res.useful, "truncated DOM must fall back to JS extractor");
     }
 
     #[test]

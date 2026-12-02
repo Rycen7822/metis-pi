@@ -67,9 +67,16 @@ export function createEventProxy(
   };
 }
 
+const PLACEHOLDER_ACTION = Symbol.for("metis.placeholderAction");
+
+export function isPlaceholderAction(value: unknown): boolean {
+  return Boolean(value && typeof value === "object" && (value as Record<PropertyKey, unknown>)[PLACEHOLDER_ACTION]);
+}
+
 /** Placeholder action for deferred grouped tools hydrated on first execution. */
 export function placeholderAction<T>(toolName: string, action: string): T {
   return {
+    [PLACEHOLDER_ACTION]: true,
     name: action,
     label: action,
     description: "",

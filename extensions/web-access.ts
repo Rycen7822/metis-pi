@@ -4,7 +4,11 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import type { KeyId } from "@earendil-works/pi-tui";
 import { commandChoices } from "../src/command-completions.ts";
 import { readWebAccessConfig, webAccessAgentDir } from "../src/configuration/web-access.ts";
-import { createDeferredActionTool, type ActionTool } from "../src/deferred-action-tool.ts";
+import {
+  createDeferredActionTool,
+  updateDeferredActionSignatures,
+  type ActionTool,
+} from "../src/deferred-action-tool.ts";
 import {
   createEventProxy,
   lazyModule,
@@ -95,6 +99,7 @@ export default function webAccess(pi: ExtensionAPI): void {
         });
         actions.clear();
         for (const [key, value] of loadedActions) actions.set(key, value);
+        updateDeferredActionSignatures("web_access", actions);
         try {
           if (pendingSession && generation === startEpoch) {
             const session = pendingSession;

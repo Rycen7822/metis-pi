@@ -22,6 +22,7 @@ import {
 export const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 export const MAX_REQUEST_FRAME_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_IDLE_TIMEOUT_MS = 300_000;
+export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;
 const MAX_STDERR_BYTES = 8 * 1024;
 const SHUTDOWN_SIGTERM_MS = 1_500;
 const SHUTDOWN_SIGKILL_MS = 500;
@@ -46,6 +47,7 @@ export type AsyncFileFinderStatic = {
 export interface DaemonClientOptions {
   idleTimeoutMs?: number;
   maxFrameBytes?: number;
+  handshakeTimeoutMs?: number;
 }
 
 type Refable = { ref?: () => void; unref?: () => void };
@@ -77,6 +79,7 @@ interface DaemonProcess {
   activeHandles: number;
   inFlightCreates: number;
   shutdownWaiters: number;
+  handshakeSucceeded: boolean;
   shutdownWhenDrained: boolean;
   shuttingDown: boolean;
   exited: boolean;
@@ -223,20 +226,16 @@ export class SearchDaemonClient {
   private readonly binaryPath: string;
   private readonly idleTimeoutMs: number;
   private readonly maxFrameBytes: number;
+  private readonly handshakeTimeoutMs: number;
   private current: DaemonProcess | null = null;
   private readonly retiring = new Set<DaemonProcess>();
   private nextRequestId = 1;
-  private handshakeSucceeded = false;
-  private startupFailed = false;
 
   constructor(binaryPath: string, options: DaemonClientOptions = {}) {
     this.binaryPath = binaryPath;
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.maxFrameBytes = options.maxFrameBytes ?? MAX_FRAME_BYTES;
-  }
-
-  get hasStartupFailed(): boolean {
-    return this.startupFailed && !this.handshakeSucceeded;
+    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
   }
 
   /** PID of the currently live daemon process, or null when idle/not spawned. */
@@ -247,22 +246,40 @@ export class SearchDaemonClient {
   }
 
   async create(options: InitOptions): Promise<Result<AsyncFileFinderApi>> {
+    return (await this.createWithDiagnostics(options)).result;
+  }
+
+  async createWithDiagnostics(
+    options: InitOptions,
+  ): Promise<{ result: Result<AsyncFileFinderApi>; startupFailed: boolean }> {
     if (Object.values(options).some(value => typeof value === "string" && value.includes("\0"))) {
-      return err("NUL is not supported in an index path.");
+      return { result: err("NUL is not supported in an index path."), startupFailed: false };
     }
     if (!options.basePath) {
-      return err("Base path is empty or invalid UTF-8");
+      return { result: err("Base path is empty or invalid UTF-8"), startupFailed: false };
     }
     let proc: DaemonProcess;
     try {
       proc = this.ensureProcess();
     } catch (error) {
-      if (!this.handshakeSucceeded) this.startupFailed = true;
-      return err(error instanceof Error ? error.message : String(error));
+      return { result: err(error instanceof Error ? error.message : String(error)), startupFailed: true };
     }
     proc.inFlightCreates++;
     proc.shutdownWhenDrained = false;
     this.updateRef(proc);
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    let handshakeSignal: AbortSignal | undefined;
+    if (!proc.handshakeSucceeded && this.handshakeTimeoutMs > 0) {
+      const controller = new AbortController();
+      handshakeSignal = controller.signal;
+      timeoutHandle = setTimeout(() => {
+        timedOut = true;
+        controller.abort(new Error("Search daemon create handshake timed out."));
+        this.failProcess(proc, new Error("Search daemon create handshake timed out."));
+      }, this.handshakeTimeoutMs);
+      timeoutHandle.unref();
+    }
     try {
       const outcome = await this.send(proc, "create", {
         basePath: options.basePath,
@@ -271,23 +288,35 @@ export class SearchDaemonClient {
         enableFsRootScanning: Boolean(options.enableFsRootScanning),
         enableHomeDirScanning: Boolean(options.enableHomeDirScanning),
         followSymlinks: Boolean(options.followSymlinks),
-      });
-      this.handshakeSucceeded = true;
-      if (!outcome.ok) return err(outcome.error);
+      }, handshakeSignal);
+      if (!outcome.ok) {
+        proc.handshakeSucceeded = true;
+        return { result: err(outcome.error), startupFailed: false };
+      }
       const handle = (outcome.data as { handle?: unknown } | undefined)?.handle;
       if (typeof handle !== "number" || !Number.isSafeInteger(handle) || handle <= 0) {
-        return err("Native index creation returned an invalid handle.");
+        const reason = "Native index creation returned an invalid handle.";
+        const wasReady = proc.handshakeSucceeded;
+        if (!wasReady) this.failProcess(proc, new Error(reason));
+        return { result: err(reason), startupFailed: !wasReady };
       }
       if (proc.exited || proc.shuttingDown) {
-        return err("Search daemon exited during index creation.");
+        return {
+          result: err("Search daemon exited during index creation."),
+          startupFailed: !proc.handshakeSucceeded,
+        };
       }
+      proc.handshakeSucceeded = true;
       proc.activeHandles++;
       this.updateRef(proc);
-      return { ok: true, value: new DaemonFileFinder(this, proc, handle) };
+      return { result: { ok: true, value: new DaemonFileFinder(this, proc, handle) }, startupFailed: false };
     } catch (error) {
-      if (!this.handshakeSucceeded) this.startupFailed = true;
-      return err(error instanceof Error ? error.message : String(error));
+      return {
+        result: err(error instanceof Error ? error.message : String(error)),
+        startupFailed: timedOut || !proc.handshakeSucceeded,
+      };
     } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle);
       proc.inFlightCreates = Math.max(0, proc.inFlightCreates - 1);
       this.maybeShutdownIfDrained(proc);
     }
@@ -398,6 +427,7 @@ export class SearchDaemonClient {
       activeHandles: 0,
       inFlightCreates: 0,
       shutdownWaiters: 0,
+      handshakeSucceeded: false,
       shutdownWhenDrained: false,
       shuttingDown: false,
       exited: false,
@@ -730,13 +760,13 @@ export function createDaemonFileFinderStatic(
       if (loadFallback && failedDaemonBins.has(binaryPath)) {
         return (await loadFallback()).create(options);
       }
-      const res = await client.create(options);
-      if (res.ok || !client.hasStartupFailed || !loadFallback) return res;
+      const { result, startupFailed } = await client.createWithDiagnostics(options);
+      if (result.ok || !startupFailed || !loadFallback) return result;
       failedDaemonBins.add(binaryPath);
       try {
         return await (await loadFallback()).create(options);
       } catch {
-        return res;
+        return result;
       }
     },
   };
