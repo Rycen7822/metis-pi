@@ -141,18 +141,18 @@
     },
     {
       "file": "0035-dehydrate-offscreen-transcript-cards.patch",
-      "sha256": "79321967c0f5b00bcd90a327e83b37a05687c9c72e0d41eaf8aaa97887d7c763"
+      "sha256": "08d91028edc84acfb1dd6a149786ed86bf2ae31a5e91015362fc41872343ccde"
     },
     {
       "file": "0036-release-archived-tool-results-in-agent-state.patch",
-      "sha256": "7a77f2684c376372cf618a06f7e67e35bdd78ab6a81667e64ecccca66da993cc"
+      "sha256": "8185ad671004ccea9f16a3d2ab3e5b73479d144aee057becfedb7bb5befb2290"
     }
   ],
-  "patchSet": "fe80e0882ed6509b5e1ef315c7fdaeaa2f67c0c688870c08009958a103e58b9a",
+  "patchSet": "704b67f0d440149aed3b0dd11717084b6f5848e3fd336cd831695bd65eeb1a21",
   "archive": {
     "file": "pi-1.7.0.tgz",
-    "sha256": "5a45176ee5e88f96aa4fd7f1268617e7ac6a8128619a18a021114ece828cfd51",
-    "bytes": 6217816,
-    "unpackedBytes": 27709088
+    "sha256": "631f8b1882636ee584202317fa8e46fb26b9c91c6f8ebd4f7fca9392a39d48c0",
+    "bytes": 6219749,
+    "unpackedBytes": 27723148
   }
 }

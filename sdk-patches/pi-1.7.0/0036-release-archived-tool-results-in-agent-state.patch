@@ -1,8 +1,8 @@
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index 5b50cea..1333085 100644
+index 5b50cea..327e55b 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
-@@ -841,6 +841,60 @@ export class AgentSession {
+@@ -841,6 +841,98 @@ export class AgentSession {
  		return settings;
  	}
  
@@ -60,22 +60,61 @@ index 5b50cea..1333085 100644
 +		return released;
 +	}
 +
++	/**
++	 * Restore previously released toolResult messages back into `agent.state.messages`
++	 * (e.g. when `/pruner off` or `protectedPaths` stops pruning them) while preserving
++	 * `_entryIdsByMessage`.
++	 */
++	restoreArchivedToolResults(
++		restorations: readonly { toolCallId: string; timestamp?: number; message: AgentMessage }[],
++	): number {
++		if (restorations.length === 0) return 0;
++		const byExact = new Map<string, AgentMessage>();
++		const byBare = new Map<string, AgentMessage>();
++		for (const item of restorations) {
++			if (!item.toolCallId || !item.message) continue;
++			if (typeof item.timestamp === "number" && Number.isFinite(item.timestamp)) {
++				byExact.set(`${item.toolCallId}@${item.timestamp}`, item.message);
++			} else {
++				byBare.set(item.toolCallId, item.message);
++			}
++		}
++		const messages = this.agent.state.messages;
++		let restored = 0;
++		for (let i = 0; i < messages.length; i++) {
++			const msg = messages[i];
++			if (!msg || msg.role !== "toolResult") continue;
++			const exactKey =
++				typeof msg.timestamp === "number" && Number.isFinite(msg.timestamp)
++					? `${msg.toolCallId}@${msg.timestamp}`
++					: undefined;
++			const original = (exactKey ? byExact.get(exactKey) : undefined) ?? byBare.get(msg.toolCallId);
++			if (!original || original === msg) continue;
++			const entryId = this._entryIdsByMessage.get(msg);
++			if (entryId !== undefined) this._entryIdsByMessage.set(original, entryId);
++			messages[i] = original;
++			restored++;
++		}
++		return restored;
++	}
++
  	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
  	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection): boolean {
  		if (model.contextWindow <= 0) return false;
-@@ -3674,6 +3728,7 @@ export class AgentSession {
+@@ -3674,6 +3766,8 @@ export class AgentSession {
  				getAllTools: () => this.getAllTools(),
  				getSettings: () => this.settingsManager.getSettings(),
  				getCompactionSettings: () => this._getCompactionSettings(),
 +				releaseArchivedToolResults: (replacements) => this.releaseArchivedToolResults(replacements),
++				restoreArchivedToolResults: (restorations) => this.restoreArchivedToolResults(restorations),
  				setActiveTools: (toolNames) => this.setActiveToolsByName(toolNames),
  				refreshTools: () => this._refreshToolRegistry(),
  				getCommands,
 diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
-index c8f8a3c..839caac 100644
+index c8f8a3c..ca8deeb 100644
 --- a/packages/coding-agent/src/core/extensions/loader.ts
 +++ b/packages/coding-agent/src/core/extensions/loader.ts
-@@ -463,6 +463,11 @@ function createExtensionAPI(
+@@ -463,6 +463,16 @@ function createExtensionAPI(
  			return runtime.getCompactionSettings();
  		},
  
@@ -84,26 +123,32 @@ index c8f8a3c..839caac 100644
 +			return runtime.releaseArchivedToolResults ? runtime.releaseArchivedToolResults(replacements) : 0;
 +		},
 +
++		restoreArchivedToolResults(restorations) {
++			assertActive();
++			return runtime.restoreArchivedToolResults ? runtime.restoreArchivedToolResults(restorations) : 0;
++		},
++
  		setActiveTools(toolNames: string[]): void {
  			assertActive();
  			runtime.setActiveTools(toolNames);
 diff --git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
-index 4ca85a5..9df6ff0 100644
+index 4ca85a5..db0812d 100644
 --- a/packages/coding-agent/src/core/extensions/runner.ts
 +++ b/packages/coding-agent/src/core/extensions/runner.ts
-@@ -441,6 +441,7 @@ export class ExtensionRunner {
+@@ -441,6 +441,8 @@ export class ExtensionRunner {
  		this.runtime.getAllTools = actions.getAllTools;
  		this.runtime.getSettings = actions.getSettings;
  		this.runtime.getCompactionSettings = actions.getCompactionSettings;
 +		this.runtime.releaseArchivedToolResults = actions.releaseArchivedToolResults;
++		this.runtime.restoreArchivedToolResults = actions.restoreArchivedToolResults;
  		this.runtime.setActiveTools = actions.setActiveTools;
  		this.runtime.refreshTools = actions.refreshTools;
  		this.runtime.getCommands = actions.getCommands;
 diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
-index 96806c4..3b464d0 100644
+index 96806c4..2b8eaa2 100644
 --- a/packages/coding-agent/src/core/extensions/types.ts
 +++ b/packages/coding-agent/src/core/extensions/types.ts
-@@ -1848,6 +1848,14 @@ export interface ExtensionAPI {
+@@ -1848,6 +1848,22 @@ export interface ExtensionAPI {
  	/** Native compaction settings for the current model, including extension limits. */
  	getCompactionSettings?(): { enabled: boolean; reserveTokens: number; keepRecentTokens: number };
  
@@ -115,14 +160,23 @@ index 96806c4..3b464d0 100644
 +		replacements: readonly { toolCallId: string; timestamp?: number; stubText: string }[],
 +	): number;
 +
++	/**
++	 * Restore previously released toolResult bodies back into Agent.state.messages
++	 * when policy changes (such as `/pruner off` or `protectedPaths`) restore them.
++	 */
++	restoreArchivedToolResults?(
++		restorations: readonly { toolCallId: string; timestamp?: number; message: AgentMessage }[],
++	): number;
++
  	/**
  	 * Set the active tools by name. Unknown and `hidden` tools are ignored. Tools with `codemode` or
  	 * `deferred` exposure stay callable from codemode scripts whether active or not.
-@@ -2279,6 +2287,7 @@ export interface ExtensionActions {
+@@ -2279,6 +2295,8 @@ export interface ExtensionActions {
  	getAllTools: GetAllToolsHandler;
  	getSettings: GetSettingsHandler;
  	getCompactionSettings?: NonNullable<ExtensionAPI["getCompactionSettings"]>;
 +	releaseArchivedToolResults?: NonNullable<ExtensionAPI["releaseArchivedToolResults"]>;
++	restoreArchivedToolResults?: NonNullable<ExtensionAPI["restoreArchivedToolResults"]>;
  	setActiveTools: SetActiveToolsHandler;
  	refreshTools: RefreshToolsHandler;
  	getCommands: GetCommandsHandler;

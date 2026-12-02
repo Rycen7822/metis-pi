@@ -1,9 +1,9 @@
 diff --git a/packages/coding-agent/src/modes/interactive/components/virtual-transcript-card.ts b/packages/coding-agent/src/modes/interactive/components/virtual-transcript-card.ts
 new file mode 100644
-index 0000000..e1626cf
+index 0000000..59f6a31
 --- /dev/null
 +++ b/packages/coding-agent/src/modes/interactive/components/virtual-transcript-card.ts
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,164 @@
 +import {
 +	type Component,
 +	Container,
@@ -15,6 +15,7 @@ index 0000000..e1626cf
 +	readonly scrollTop: number;
 +	readonly viewportHeight: number;
 +	readonly searchActive: boolean;
++	readonly selectionRange?: { readonly startRow: number; readonly endRow: number } | undefined;
 +}
 +
 +const DEFAULT_ACTIVE_HYDRATED_TAIL = 48;
@@ -132,6 +133,10 @@ index 0000000..e1626cf
 +				const overscan = Math.max(viewport.viewportHeight * 2, MIN_OVERSCAN_LINES);
 +				const winTop = Math.max(0, viewport.scrollTop - overscan);
 +				const winBottom = viewport.scrollTop + viewport.viewportHeight + overscan;
++				const selRange = viewport.selectionRange;
++				const selMargin = Math.max(overscan, 128);
++				const selTop = selRange ? Math.max(0, selRange.startRow - selMargin) : -1;
++				const selBottom = selRange ? selRange.endRow + selMargin : -1;
 +				const tailStart = this.children.length - this.activeTailCount;
 +
 +				let y = 0;
@@ -142,7 +147,9 @@ index 0000000..e1626cf
 +							? child.estimatedHeight
 +							: (this.lastChildHeights.get(child) ?? 1);
 +					if (child instanceof VirtualTranscriptCard) {
-+						const inWindow = i >= tailStart || (y + height > winTop && y < winBottom);
++						const inViewport = y + height > winTop && y < winBottom;
++						const inSelection = selRange !== undefined && y + height > selTop && y < selBottom;
++						const inWindow = i >= tailStart || inViewport || inSelection;
 +						if (inWindow) child.ensureHydrated();
 +						else child.dehydrate();
 +					}
@@ -162,7 +169,7 @@ index 0000000..e1626cf
 +	}
 +}
 diff --git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
-index 39553f1..af5a151 100644
+index 39553f1..e2d418d 100644
 --- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
 +++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
 @@ -189,6 +189,7 @@ import {
@@ -173,26 +180,32 @@ index 39553f1..af5a151 100644
  import { TreeSelectorComponent } from "./components/tree-selector.ts";
  import { TrustSelectorComponent } from "./components/trust-selector.ts";
  import { UserMessageComponent } from "./components/user-message.ts";
-@@ -760,7 +761,7 @@ export class InteractiveMode {
+@@ -760,8 +761,11 @@ export class InteractiveMode {
  		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
  		this.headerContainer = new Container();
  		this.loadedResourcesContainer = new Container();
 -		this.chatContainer = new Container();
 +		this.chatContainer = new VirtualTranscriptContainer(() => this.getTranscriptViewport());
  		this.documentContainer = new Container();
++		// Propagate viewport dependency to the ScrollView's direct document child so
++		// view-only scroll redraws re-invoke VirtualTranscriptContainer.render().
++		Object.assign(this.documentContainer, { viewportDependent: true });
  		this.documentContainer.addChild(this.headerContainer);
  		this.documentContainer.addChild(this.loadedResourcesContainer);
-@@ -2603,11 +2604,26 @@ export class InteractiveMode {
+ 		this.documentContainer.addChild(this.chatContainer);
+@@ -2603,11 +2607,28 @@ export class InteractiveMode {
  		this.ui.requestRender();
  	}
  
 +	private getTranscriptViewport() {
 +		const scrollView = this.transcriptScrollView;
 +		if (!scrollView || scrollView.viewportHeight <= 0) return undefined;
++		const altScreen = this.renderer instanceof TuiAltScreen ? this.renderer : undefined;
 +		return {
 +			scrollTop: scrollView.scrollTop,
 +			viewportHeight: scrollView.viewportHeight,
-+			searchActive: this.renderer instanceof TuiAltScreen && this.renderer.isSearchActive,
++			searchActive: altScreen?.isSearchActive ?? false,
++			selectionRange: altScreen?.getSelectionRowRange(scrollView),
 +		};
 +	}
 +
@@ -211,7 +224,7 @@ index 39553f1..af5a151 100644
  			}
  		}
  		if (this.streamingComponent) {
-@@ -4240,7 +4256,17 @@ export class InteractiveMode {
+@@ -4240,7 +4261,17 @@ export class InteractiveMode {
  					options?.messageId,
  					options?.timestamp,
  				);
@@ -230,7 +243,7 @@ index 39553f1..af5a151 100644
  				break;
  			}
  			case "toolResult": {
-@@ -4253,13 +4279,65 @@ export class InteractiveMode {
+@@ -4253,13 +4284,65 @@ export class InteractiveMode {
  		}
  	}
  
@@ -297,7 +310,7 @@ index 39553f1..af5a151 100644
  		// Cache misses are not persisted, unlike successful cache-warming usage.
  		// Re-derive them and inject them after the assistant messages that paid for them.
  		const cacheMisses = this.settingsManager.getNotices().cacheMisses
-@@ -4325,7 +4403,7 @@ export class InteractiveMode {
+@@ -4325,7 +4408,7 @@ export class InteractiveMode {
  							}
  							component.updateResult({ content: [{ type: "text", text: errorMessage }], isError: true });
  						} else {
@@ -306,7 +319,7 @@ index 39553f1..af5a151 100644
  						}
  					}
  				}
-@@ -4336,10 +4414,28 @@ export class InteractiveMode {
+@@ -4336,10 +4419,28 @@ export class InteractiveMode {
  				}
  			} else if (message.role === "toolResult") {
  				// Match tool results to pending tool components
@@ -338,7 +351,7 @@ index 39553f1..af5a151 100644
  				}
  			} else {
  				// All other messages use standard rendering
-@@ -4352,8 +4448,8 @@ export class InteractiveMode {
+@@ -4352,8 +4453,8 @@ export class InteractiveMode {
  			}
  		}
  
@@ -349,7 +362,7 @@ index 39553f1..af5a151 100644
  		}
  		this.ui.requestRender();
  	}
-@@ -4874,8 +4970,9 @@ export class InteractiveMode {
+@@ -4874,8 +4975,9 @@ export class InteractiveMode {
  	/** Update rendered assistant messages without rebuilding live tool components. */
  	private updateThinkingBlockVisibility(): void {
  		for (const child of this.chatContainer.children) {
@@ -361,7 +374,7 @@ index 39553f1..af5a151 100644
  			}
  		}
  		this.ui.requestRender();
-@@ -5263,16 +5360,18 @@ export class InteractiveMode {
+@@ -5263,16 +5365,18 @@ export class InteractiveMode {
  					onShowImagesChange: (enabled) => {
  						this.settingsManager.setShowImages(enabled);
  						for (const child of this.chatContainer.children) {
@@ -385,15 +398,25 @@ index 39553f1..af5a151 100644
  						}
  					},
 diff --git a/packages/tui/src/tui-alt-screen.ts b/packages/tui/src/tui-alt-screen.ts
-index 0b0d139..54f2e78 100644
+index 0b0d139..0706d01 100644
 --- a/packages/tui/src/tui-alt-screen.ts
 +++ b/packages/tui/src/tui-alt-screen.ts
-@@ -574,6 +574,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
+@@ -574,6 +574,20 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
  		}
  	}
  
 +	get isSearchActive(): boolean {
 +		return this.activeSearch !== undefined;
++	}
++
++	getSelectionRowRange(scrollView?: ScrollView): { startRow: number; endRow: number } | undefined {
++		if (!this.selectionAnchor || !this.selectionFocus) return undefined;
++		if (this.selectionAnchor.scrollView !== this.selectionFocus.scrollView) return undefined;
++		if (scrollView !== undefined && this.selectionAnchor.scrollView !== scrollView) return undefined;
++		return {
++			startRow: Math.min(this.selectionAnchor.row, this.selectionFocus.row),
++			endRow: Math.max(this.selectionAnchor.row, this.selectionFocus.row),
++		};
 +	}
 +
  	private toggleSearch(): void {
