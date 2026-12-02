@@ -750,7 +750,7 @@ fn decode_single_entity(entity: &str) -> Option<String> {
 
     let s = match entity {
         "nbsp" | "ensp" | "emsp" | "thinsp" => " ",
-        "shy" | "zwj" | "zwnj" => "",
+        "shy" => "",
         _ => crate::entities::lookup_html5_entity(entity)?,
     };
     Some(s.to_string())
@@ -2506,7 +2506,15 @@ mod tests {
             decode_entities("A &amp; B &lt;3&gt; &#39;hi&#39; &#x1F680; &nbsp;&mdash; &micro;m &equiv; &unknown;"),
             "A & B <3> 'hi' \u{1F680}  \u{2014} \u{00B5}m \u{2261} &unknown;"
         );
-        let prose = "Measurements of 10 &micro;m with a &equiv; b appear in technical articles. ".repeat(12);
+        assert_eq!(
+            decode_entities("می&zwnj;روم 👩&zwj;💻 soft&shy;hyphen"),
+            "می\u{200C}روم 👩\u{200D}💻 softhyphen"
+        );
+        let prose = concat!(
+            "Measurements of 10 &micro;m with a &equiv; b and joiners می&zwnj;روم 👩&zwj;💻 ",
+            "appear in technical articles. "
+        )
+        .repeat(12);
         let html = format!(
             "<!doctype html><html><head><title>Units</title></head><body><main><article><p>{prose}</p></article></main></body></html>"
         );
@@ -2514,8 +2522,11 @@ mod tests {
         assert!(res.useful);
         assert!(res.content.contains("10 \u{00B5}m"));
         assert!(res.content.contains("a \u{2261} b"));
+        assert!(res.content.contains("می\u{200C}روم 👩\u{200D}💻"));
         assert!(!res.content.contains("&micro;"));
         assert!(!res.content.contains("&equiv;"));
+        assert!(!res.content.contains("&zwj;"));
+        assert!(!res.content.contains("&zwnj;"));
     }
 
     #[test]
