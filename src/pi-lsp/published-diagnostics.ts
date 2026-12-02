@@ -2,6 +2,7 @@ import { documentKey } from "./files.ts";
 import type { LspDiagnostic, LspServerAdapter } from "./types.ts";
 
 const PUBLISHED_DIAGNOSTICS_SETTLE_MS = 800;
+const MAX_PUBLICATIONS = 256;
 type Publication = { version: number; diagnostics: LspDiagnostic[] };
 
 /** Owns publication versions, waiters and grace/settle timers, independent of JSON-RPC requests. */
@@ -22,7 +23,14 @@ export class PublishedDiagnostics {
 
   publish(uri: string, diagnostics: LspDiagnostic[]) {
     const key = documentKey(uri);
-    const publication = { version: (this.#publications.get(key)?.version ?? 0) + 1, diagnostics };
+    const previous = this.#publications.get(key);
+    const publication = { version: (previous?.version ?? 0) + 1, diagnostics };
+    if (previous) {
+      this.#publications.delete(key);
+    } else if (this.#publications.size >= MAX_PUBLICATIONS) {
+      const oldest = this.#publications.keys().next().value;
+      if (oldest !== undefined) this.#publications.delete(oldest);
+    }
     this.#publications.set(key, publication);
     for (const waiter of [...this.#waiters.get(key) ?? []]) waiter.onPublish(publication);
   }

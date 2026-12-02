@@ -6,9 +6,13 @@ import { commandPathValue, mergeEnvironment, resolveCommandPath, resolveSpawnCom
 import { directoryUri } from "./files.ts";
 import { positionAt } from "./text-edits.ts";
 import { isCodeAction, type CodeActionResult } from "./code-actions.ts";
+import { detachString } from "../detach-string.ts";
 import type { JsonRpcMessage, LspDiagnostic, LspServerAdapter, ServerCommand } from "./types.ts";
 
 const PROCESS_EXIT_GRACE_MS = 500;
+const MAX_STDERR_CHARS = 16 * 1024;
+const MAX_HEADER_BYTES = 16 * 1024;
+const MAX_FRAME_BYTES = 32 * 1024 * 1024;
 const FRAME_SEPARATOR = Buffer.from("\r\n\r\n", "latin1");
 
 export class LspClient {
@@ -16,6 +20,7 @@ export class LspClient {
   #process?: ChildProcessWithoutNullStreams;
   #processExit?: Promise<void>;
   #frameChunks: Buffer[] = [];
+  #frameBytes = 0;
   #headerMatch = 0;
   #bodyRemaining: number | undefined;
   #nextId = 1;
@@ -83,7 +88,10 @@ export class LspClient {
       }
     });
     child.stderr.on("data", (chunk) => {
-      this.#stderr += chunk.toString();
+      const next = this.#stderr + chunk.toString();
+      this.#stderr = next.length > MAX_STDERR_CHARS
+        ? detachString(next.slice(-MAX_STDERR_CHARS))
+        : next;
     });
     child.stdin.on("error", (error) => {
       this.#fail(`${this.#adapter.name} LSP stdin write failed: ${formatErrorMessage(error)}.${this.#formatStderr()}`);
@@ -263,6 +271,7 @@ export class LspClient {
   #fail(message: string) {
     // A failed server never delivers the rest of a frame; drop its partial bytes.
     this.#frameChunks = [];
+    this.#frameBytes = 0;
     this.#headerMatch = 0;
     this.#bodyRemaining = undefined;
     this.#rejectPending(message);
@@ -323,17 +332,29 @@ export class LspClient {
           if (byte === FRAME_SEPARATOR[this.#headerMatch]) this.#headerMatch++;
           else this.#headerMatch = byte === FRAME_SEPARATOR[0] ? 1 : 0;
         }
-        this.#frameChunks.push(chunk.subarray(start, offset));
+        const slice = chunk.subarray(start, offset);
+        this.#frameChunks.push(slice);
+        this.#frameBytes += slice.length;
+        if (this.#frameBytes > MAX_HEADER_BYTES) {
+          throw new Error(`LSP response header exceeded ${MAX_HEADER_BYTES} bytes`);
+        }
         if (this.#headerMatch < FRAME_SEPARATOR.length) return;
 
         const header = this.#takeFrameBytes().subarray(0, -FRAME_SEPARATOR.length).toString("utf8");
         this.#headerMatch = 0;
         const contentLength = /Content-Length:\s*(\d+)/i.exec(header)?.[1];
         if (!contentLength) throw new Error(`Invalid LSP response header: ${header}`);
-        this.#bodyRemaining = Number(contentLength);
+        const bodyLength = Number(contentLength);
+        if (!Number.isSafeInteger(bodyLength) || bodyLength > MAX_FRAME_BYTES) {
+          throw new Error(`LSP response Content-Length ${contentLength} exceeded ${MAX_FRAME_BYTES} bytes`);
+        }
+        this.#bodyRemaining = bodyLength;
       } else {
         const take = Math.min(this.#bodyRemaining, chunk.length - offset);
-        if (take > 0) this.#frameChunks.push(chunk.subarray(offset, offset + take));
+        if (take > 0) {
+          this.#frameChunks.push(chunk.subarray(offset, offset + take));
+          this.#frameBytes += take;
+        }
         offset += take;
         this.#bodyRemaining -= take;
         if (this.#bodyRemaining !== 0) return;
@@ -348,6 +369,7 @@ export class LspClient {
   #takeFrameBytes() {
     const bytes = this.#frameChunks.length === 1 ? this.#frameChunks[0]! : Buffer.concat(this.#frameChunks);
     this.#frameChunks = [];
+    this.#frameBytes = 0;
     return bytes;
   }
 

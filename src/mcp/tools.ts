@@ -8,7 +8,66 @@ import type { ImageContent, TextContent, JsonValue } from "@earendil-works/pi-ai
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
 import { getMcpToolExposure, isRecord, mcpNamespace } from "./config.ts";
+import { detachString } from "../detach-string.ts";
 import type { McpServerSession } from "./session.ts";
+
+const MAX_SPILL_STRUCTURED_STRING_CHARS = 4_096;
+const SPILL_STRUCTURED_PREVIEW_CHARS = 1_024;
+const MAX_SPILL_STRUCTURED_BYTES = 20 * 1024;
+
+function pruneTextForSpill(value: string, fullOutputPath?: string): string {
+  if (value.length <= MAX_SPILL_STRUCTURED_STRING_CHARS) return value;
+  const suffix = fullOutputPath
+    ? `\n…[truncated ${value.length} chars; full output: ${fullOutputPath}]`
+    : `\n…[truncated ${value.length} chars]`;
+  return detachString(value.slice(0, SPILL_STRUCTURED_PREVIEW_CHARS)) + suffix;
+}
+
+function pruneSpilledBlocks(blocks: ContentBlock[], fullOutputPath?: string): ContentBlock[] {
+  return blocks.map((block) => {
+    if (block.type === "text" && block.text.length > MAX_SPILL_STRUCTURED_STRING_CHARS) {
+      return { ...block, text: pruneTextForSpill(block.text, fullOutputPath) };
+    }
+    if (block.type === "resource") {
+      if ("text" in block.resource && block.resource.text.length > MAX_SPILL_STRUCTURED_STRING_CHARS) {
+        return {
+          ...block,
+          resource: { ...block.resource, text: pruneTextForSpill(block.resource.text, fullOutputPath) },
+        };
+      }
+      if ("blob" in block.resource && block.resource.blob.length > MAX_SPILL_STRUCTURED_STRING_CHARS) {
+        return {
+          ...block,
+          resource: { ...block.resource, blob: pruneTextForSpill(block.resource.blob, fullOutputPath) },
+        };
+      }
+      return block;
+    }
+    return block;
+  });
+}
+
+function pruneSpilledValue(value: unknown, fullOutputPath?: string, depth = 0): unknown {
+  if (typeof value === "string") return pruneTextForSpill(value, fullOutputPath);
+  if (!value || typeof value !== "object" || depth > 8) return value;
+  if (Array.isArray(value)) return value.map((item) => pruneSpilledValue(item, fullOutputPath, depth + 1));
+  const out: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    out[key] = pruneSpilledValue(child, fullOutputPath, depth + 1);
+  }
+  return out;
+}
+
+function pruneSpilledStructuredContent(value: unknown, fullOutputPath?: string): unknown {
+  if (value === undefined) return undefined;
+  const pruned = pruneSpilledValue(value, fullOutputPath);
+  try {
+    if (Buffer.byteLength(JSON.stringify(pruned), "utf8") <= MAX_SPILL_STRUCTURED_BYTES) return pruned;
+  } catch {
+    // Fall through to compact summary when serialization fails.
+  }
+  return { truncated: true, ...(fullOutputPath ? { fullOutputPath } : {}) };
+}
 
 export function isUiResource(item: { uri?: string; uriTemplate?: string; mimeType?: string }): boolean {
   return (item.uri ?? item.uriTemplate ?? "").startsWith("ui://") || /;\s*profile\s*=\s*"?mcp-app"?/i.test(item.mimeType ?? "");
@@ -71,17 +130,27 @@ export async function convertResult(server: string, tool: string, result: CallTo
       fullOutputPath = await save(text, ".txt");
     } catch {}
   const { _meta: _ignored, ...raw } = result;
+  const structuredPayload = truncated
+    ? {
+        ...raw,
+        content: pruneSpilledBlocks(blocks, fullOutputPath),
+        ...(raw.structuredContent !== undefined
+          ? { structuredContent: pruneSpilledStructuredContent(raw.structuredContent, fullOutputPath) }
+          : {}),
+        ...(fullOutputPath ? { fullOutputPath } : {}),
+      }
+    : { ...raw, content: blocks };
   return {
     content: truncated
       ? [
           {
             type: "text" as const,
-            text: `${preview}\n${fullOutputPath ? `Full output: ${fullOutputPath}` : "Full output could not be saved"}`,
+            text: `${detachString(preview)}\n${fullOutputPath ? `Full output: ${fullOutputPath}` : "Full output could not be saved"}`,
           },
           ...content.filter((block) => block.type !== "text"),
         ]
       : content,
-    structuredContent: { ...raw, content: blocks } as unknown as JsonValue,
+    structuredContent: structuredPayload as unknown as JsonValue,
     details: { server, tool, ...(fullOutputPath ? { fullOutputPath } : {}) },
     ...(result.isError ? { isError: true } : {}),
   };
@@ -283,7 +352,13 @@ function resourceTools(servers: () => McpServerSession[], exposure: "direct" | "
           ? { content: items.map((resource) => ({ type: "resource", resource }) as ContentBlock) }
           : { content: [{ type: "text", text: JSON.stringify(value) }] },
       );
-      return { ...result, structuredContent: value as JsonValue };
+      const fullOutputPath = (result.details as { fullOutputPath?: string }).fullOutputPath;
+      return {
+        ...result,
+        structuredContent: (fullOutputPath
+          ? pruneSpilledStructuredContent(value, fullOutputPath)
+          : value) as JsonValue,
+      };
     },
   }));
 }

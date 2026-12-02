@@ -1,5 +1,6 @@
 // Upstream: https://github.com/ogulcancelik/pi-extensions/tree/main/packages/pi-session-recall.
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { readMetisConfig } from "../src/configuration/store.ts";
 import {
   createDeferredActionTool,
   updateDeferredActionSignatures,
@@ -9,6 +10,17 @@ import { createEventProxy, lazyModule, placeholderAction } from "../src/lazy-ext
 
 const loadRecallModule = lazyModule(() => import("../src/pi-session-recall/session-recall.ts"));
 const loadBackgroundModule = lazyModule(() => import("../src/pi-session-recall/background.ts"));
+
+function isBackgroundRecallConfigured(): boolean {
+  try {
+    const { config } = readMetisConfig(getAgentDir());
+    const section = config.sessionRecall;
+    return Boolean(section && typeof section === "object" && !Array.isArray(section)
+      && (section as Record<string, unknown>).backgroundIndex === true);
+  } catch {
+    return false;
+  }
+}
 
 export default function sessionRecall(pi: ExtensionAPI): void {
   const actions = new Map<string, ActionTool>([
@@ -76,11 +88,12 @@ export default function sessionRecall(pi: ExtensionAPI): void {
       runBg(eventName, event, ctx);
       return;
     }
+    if (!isBackgroundRecallConfigured()) return;
     if (bootTimer) clearTimeout(bootTimer);
     const epoch = generation;
     bootTimer = setTimeout(() => {
       bootTimer = undefined;
-      if (epoch !== generation) return;
+      if (epoch !== generation || !isBackgroundRecallConfigured()) return;
       void Promise.all([loadBackgroundModule(), loadRecallModule()])
         .then(([{ wireRecallBackground }, { getSessionsDir }]) => {
           if (epoch !== generation) return;

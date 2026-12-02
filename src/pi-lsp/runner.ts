@@ -1,7 +1,7 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { collectSupportedFiles, resolveRoot, resolveSupportedFile } from "./files.ts";
+import { collectSupportedFilesAsync, resolveRoot, resolveSupportedFileAsync } from "./files.ts";
 import { LspClient } from "./lsp-client.ts";
 import { isCodeAction, selectCodeActions } from "./code-actions.ts";
 import { applyTextEdits, collectWorkspaceEdits, hasOverlappingTextEdits } from "./text-edits.ts";
@@ -20,7 +20,13 @@ export async function runDiagnostics(
   throwIfAborted(signal, adapter);
   const root = resolveRoot(params.root);
   const command = adapter.defaultCommand;
-  const files = params.files ?? collectSupportedFiles(adapter, root, params.paths, params.limit ?? DEFAULT_FILE_LIMIT);
+  const files = params.files ?? await collectSupportedFilesAsync(
+    adapter,
+    root,
+    params.paths,
+    params.limit ?? DEFAULT_FILE_LIMIT,
+    signal,
+  );
   if (files.length === 0) {
     return textResult(`${adapter.name} LSP found no supported files to check.`, {
       root,
@@ -33,7 +39,10 @@ export async function runDiagnostics(
   return withLspClient(adapter, root, timeoutMs, signal, ctx, statusKey, "diagnostics", client =>
     withLspDocuments(client, adapter, signal, async open => {
       // Open every selected document before awaiting a server publication.
-      const openedFiles = files.map(file => ({ file, uri: open(file).uri }));
+      const openedFiles: Array<{ file: string; uri: string }> = [];
+      for (const file of files) {
+        openedFiles.push({ file, uri: (await open(file)).uri });
+      }
       const entries: DiagnosticEntry[] = await Promise.all(openedFiles.map(async ({ file, uri }) => ({
         path: path.relative(root, file) || file,
         uri,
@@ -55,13 +64,13 @@ export async function runFix(
   statusKey: string,
 ) {
   const root = resolveRoot(params.root);
-  const file = resolveSupportedFile(adapter, root, params.path);
+  const file = await resolveSupportedFileAsync(adapter, root, params.path);
   const actionKind = params.kind?.trim() || "source.fixAll";
 
   return withLspClient(adapter, root, timeoutMs, signal, ctx, statusKey, "fix", async (client) => {
     const { uri, text, newText, resolvedActions, selectedActions, edits } = await withLspDocuments(
       client, adapter, signal, async open => {
-        const { uri, text } = open(file);
+        const { uri, text } = await open(file);
         const diagnostics = await client.diagnostics(uri);
         throwIfAborted(signal, adapter);
         const actions = await client.codeActions(uri, text, diagnostics, actionKind);
@@ -80,7 +89,7 @@ export async function runFix(
     const changed = newText !== text;
 
     throwIfAborted(signal, adapter);
-    if (params.write && changed) writeFileSync(file, newText);
+    if (params.write && changed) await writeFile(file, newText);
 
     return textResult(formatEditSummary(adapter, root, file, changed, params.write, newText), {
       path: path.relative(root, file) || file,
@@ -101,13 +110,14 @@ async function withLspDocuments<T>(
   client: LspClient,
   adapter: LspServerAdapter,
   signal: AbortSignal | undefined,
-  operation: (open: (file: string) => { uri: string; text: string }) => Promise<T>,
+  operation: (open: (file: string) => Promise<{ uri: string; text: string }>) => Promise<T>,
 ): Promise<T> {
   const openedUris: string[] = [];
-  const open = (file: string) => {
+  const open = async (file: string) => {
     throwIfAborted(signal, adapter);
     const uri = pathToFileURL(file).href;
-    const text = readFileSync(file, "utf8");
+    const text = await readFile(file, "utf8");
+    throwIfAborted(signal, adapter);
     client.didOpen(uri, text, adapter.languageIdFor(file));
     openedUris.push(uri);
     return { uri, text };

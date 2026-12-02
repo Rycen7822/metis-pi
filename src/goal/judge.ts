@@ -15,6 +15,7 @@ export const JUDGE_READ_ONLY_TOOLS = ["read", "grep", "find", "ls"] as const;
 export const JUDGE_FOLD_MAX_TURNS = 24;
 export const JUDGE_FOLD_KEEP_RECENT = 6;
 export const JUDGE_FOLD_MAX_TOKENS = 48_000;
+export const MAX_JUDGE_TURNS_IN_MEMORY = 100;
 export const MAX_WAIT_SECONDS = 1_800;
 
 export type JudgeTurnMode = "normal" | "final_review" | "breakout";
@@ -305,7 +306,10 @@ export function restoreJudgeStream(
     const idx = allTurns.findIndex(turn => turn.id === fold!.foldedThroughTurnId);
     turns = idx >= 0 ? allTurns.slice(idx + 1) : [];
   }
-  return { ...(fold ? { fold } : {}), turns: [...turns], allTurns };
+  const keptAllTurns = allTurns.length > MAX_JUDGE_TURNS_IN_MEMORY
+    ? allTurns.slice(-MAX_JUDGE_TURNS_IN_MEMORY)
+    : allTurns;
+  return { ...(fold ? { fold } : {}), turns: [...turns], allTurns: keptAllTurns };
 }
 
 export function buildSeedHistory(stream: JudgeStreamState): JudgeSeedExchange[] {

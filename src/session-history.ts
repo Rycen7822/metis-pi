@@ -34,7 +34,8 @@ export function* readHistoryEntries(
   const references = scope === "branch" ? reader.getBranchMetadata() : reader.getEntriesMetadata();
   for (const reference of references) {
     if (!select(reference)) continue;
-    const entry = options?.cacheAdmission === "bypass" ? reader.getEntryForScan(reference.id) : reader.getEntry(reference.id);
+    const useScan = options?.cacheAdmission === "bypass" && typeof reader.getEntryForScan === "function";
+    const entry = useScan ? reader.getEntryForScan(reference.id) : reader.getEntry(reference.id);
     if (!entry) throw new Error(`Session entry not found: ${reference.id}`);
     yield entry;
   }
