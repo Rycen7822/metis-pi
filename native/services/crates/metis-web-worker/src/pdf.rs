@@ -1,7 +1,8 @@
 use flate2::read::{DeflateDecoder, ZlibDecoder};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
+use std::sync::Arc;
 
 const MAX_STREAM_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TOTAL_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
@@ -10,6 +11,9 @@ const MAX_FORM_DEPTH: usize = 8;
 const MAX_FORM_INVOCATIONS: usize = 4_096;
 const MAX_CONTENT_OPS: usize = 500_000;
 const MAX_CMAP_RANGE: u32 = 65_536;
+const MAX_FONT_CACHE_ENTRIES: usize = 128;
+const MAX_TOUNICODE_CACHE_ENTRIES: usize = 64;
+const MAX_CMAP_CACHE_MAPPINGS: usize = 131_072;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -117,14 +121,75 @@ enum XrefLoc {
     Compressed { objstm: u32 },
 }
 
+struct BoundedCache<K, V> {
+    entries: HashMap<K, (V, usize)>,
+    order: VecDeque<K>,
+    total_weight: usize,
+    max_entries: usize,
+    max_weight: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedCache<K, V> {
+    fn new(max_entries: usize, max_weight: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_weight: 0,
+            max_entries,
+            max_weight,
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        let val = self.entries.get(key)?.0.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(key.clone());
+        }
+        Some(val)
+    }
+
+    fn insert(&mut self, key: K, val: V, weight: usize) {
+        if weight > self.max_weight || self.max_entries == 0 {
+            return;
+        }
+        if let Some((_, old_weight)) = self.entries.remove(&key) {
+            self.total_weight = self.total_weight.saturating_sub(old_weight);
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+        while self.entries.len() >= self.max_entries
+            || (self.total_weight.saturating_add(weight) > self.max_weight
+                && !self.entries.is_empty())
+        {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if let Some((_, old_weight)) = self.entries.remove(&evicted) {
+                self.total_weight = self.total_weight.saturating_sub(old_weight);
+            }
+        }
+        self.total_weight = self.total_weight.saturating_add(weight);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, (val, weight));
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 struct PdfDoc<'a> {
     data: &'a [u8],
     base_offset: usize,
     xref: HashMap<u32, XrefLoc>,
     trailer: BTreeMap<Vec<u8>, PdfObj>,
     objstm_cache: HashMap<u32, HashMap<u32, PdfObj>>,
-    font_cache: HashMap<u32, FontInfo>,
-    tounicode_cache: HashMap<u32, ToUnicodeCMap>,
+    font_cache: BoundedCache<u32, Arc<FontInfo>>,
+    tounicode_cache: BoundedCache<u32, Arc<ToUnicodeCMap>>,
+    active_objects: Vec<u32>,
     total_decompressed: usize,
     form_invocations: usize,
     content_ops: usize,
@@ -133,27 +198,37 @@ struct PdfDoc<'a> {
     saw_stream_error: bool,
 }
 
+impl<'a> PdfDoc<'a> {
+    fn new(data: &'a [u8], base_offset: usize) -> Self {
+        Self {
+            data,
+            base_offset,
+            xref: HashMap::new(),
+            trailer: BTreeMap::new(),
+            objstm_cache: HashMap::new(),
+            font_cache: BoundedCache::new(MAX_FONT_CACHE_ENTRIES, MAX_CMAP_CACHE_MAPPINGS),
+            tounicode_cache: BoundedCache::new(
+                MAX_TOUNICODE_CACHE_ENTRIES,
+                MAX_CMAP_CACHE_MAPPINGS,
+            ),
+            active_objects: Vec::new(),
+            total_decompressed: 0,
+            form_invocations: 0,
+            content_ops: 0,
+            saw_actual_text_replacement: false,
+            saw_unsupported_filter: false,
+            saw_stream_error: false,
+        }
+    }
+}
+
 pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
     let max_pages = max_pages.max(1);
     let Some(base_offset) = find_pdf_header(bytes) else {
         return PdfExtractResult::unsupported(0);
     };
 
-    let mut doc = PdfDoc {
-        data: bytes,
-        base_offset,
-        xref: HashMap::new(),
-        trailer: BTreeMap::new(),
-        objstm_cache: HashMap::new(),
-        font_cache: HashMap::new(),
-        tounicode_cache: HashMap::new(),
-        total_decompressed: 0,
-        form_invocations: 0,
-        content_ops: 0,
-        saw_actual_text_replacement: false,
-        saw_unsupported_filter: false,
-        saw_stream_error: false,
-    };
+    let mut doc = PdfDoc::new(bytes, base_offset);
 
     doc.load_xref_and_trailer();
 
@@ -409,7 +484,7 @@ impl<'a> PdfDoc<'a> {
     }
 
     fn parse_xref_stream_at(&mut self, offset: usize) -> Option<usize> {
-        let obj = self.parse_indirect_object_at(offset)?;
+        let obj = self.parse_indirect_object_at(offset, 0)?;
         let (dict, data_start, data_end) = match obj {
             PdfObj::Stream {
                 dict,
@@ -466,7 +541,7 @@ impl<'a> PdfDoc<'a> {
             vec![(0, size)]
         };
 
-        let Some(decoded) = self.decode_stream_bytes(&dict, data_start, data_end) else {
+        let Some(decoded) = self.decode_stream_bytes(&dict, data_start, data_end, 0) else {
             return prev;
         };
 
@@ -558,6 +633,7 @@ impl<'a> PdfDoc<'a> {
 
     fn resolve(&mut self, obj: &PdfObj, depth: usize) -> Option<PdfObj> {
         if depth >= MAX_RECURSION {
+            self.saw_stream_error = true;
             return None;
         }
         match obj {
@@ -570,12 +646,14 @@ impl<'a> PdfDoc<'a> {
     }
 
     fn get_object(&mut self, obj_num: u32, depth: usize) -> Option<PdfObj> {
-        if depth >= MAX_RECURSION {
+        if depth >= MAX_RECURSION || self.active_objects.contains(&obj_num) {
+            self.saw_stream_error = true;
             return None;
         }
         let loc = *self.xref.get(&obj_num)?;
-        match loc {
-            XrefLoc::Direct(offset) => self.parse_indirect_object_at(offset),
+        self.active_objects.push(obj_num);
+        let result = match loc {
+            XrefLoc::Direct(offset) => self.parse_indirect_object_at(offset, depth + 1),
             XrefLoc::Compressed { objstm } => {
                 if !self.objstm_cache.contains_key(&objstm) {
                     let parsed = self.load_objstm(objstm, depth + 1).unwrap_or_default();
@@ -586,11 +664,14 @@ impl<'a> PdfDoc<'a> {
                     .and_then(|m| m.get(&obj_num))
                     .cloned()
             }
-        }
+        };
+        self.active_objects.pop();
+        result
     }
 
     fn load_objstm(&mut self, objstm_num: u32, depth: usize) -> Option<HashMap<u32, PdfObj>> {
-        if depth >= MAX_RECURSION {
+        if depth >= MAX_RECURSION || self.active_objects.contains(&objstm_num) {
+            self.saw_stream_error = true;
             return None;
         }
         let obj = self.get_object(objstm_num, depth + 1)?;
@@ -604,7 +685,10 @@ impl<'a> PdfDoc<'a> {
         };
         let n = usize::try_from(dict.get(b"N".as_slice())?.as_int()?).ok()?;
         let first = usize::try_from(dict.get(b"First".as_slice())?.as_int()?).ok()?;
-        let decoded = self.decode_stream_bytes(&dict, data_start, data_end)?;
+        self.active_objects.push(objstm_num);
+        let decoded = self.decode_stream_bytes(&dict, data_start, data_end, depth + 1);
+        self.active_objects.pop();
+        let decoded = decoded?;
         if first > decoded.len() {
             return None;
         }
@@ -636,7 +720,11 @@ impl<'a> PdfDoc<'a> {
         Some(map)
     }
 
-    fn parse_indirect_object_at(&mut self, offset: usize) -> Option<PdfObj> {
+    fn parse_indirect_object_at(&mut self, offset: usize, depth: usize) -> Option<PdfObj> {
+        if depth >= MAX_RECURSION {
+            self.saw_stream_error = true;
+            return None;
+        }
         if offset >= self.data.len() {
             return None;
         }
@@ -670,8 +758,8 @@ impl<'a> PdfDoc<'a> {
                     .cloned()
                     .and_then(|v| match v {
                         PdfObj::Int(n) => usize::try_from(n).ok(),
-                        PdfObj::Ref(rnum, _) => self
-                            .get_object(rnum, 1)
+                        PdfObj::Ref(_, _) => self
+                            .resolve(&v, depth + 1)
                             .and_then(|o| o.as_int())
                             .and_then(|n| usize::try_from(n).ok()),
                         _ => None,
@@ -704,7 +792,12 @@ impl<'a> PdfDoc<'a> {
         dict: &BTreeMap<Vec<u8>, PdfObj>,
         data_start: usize,
         data_end: usize,
+        depth: usize,
     ) -> Option<Vec<u8>> {
+        if depth >= MAX_RECURSION {
+            self.saw_stream_error = true;
+            return None;
+        }
         if data_start > data_end || data_end > self.data.len() {
             return None;
         }
@@ -713,12 +806,12 @@ impl<'a> PdfDoc<'a> {
         let filters: Vec<Vec<u8>> = match dict.get(b"Filter".as_slice()).cloned() {
             None => Vec::new(),
             Some(f) => {
-                let resolved = self.resolve(&f, 0)?;
+                let resolved = self.resolve(&f, depth + 1)?;
                 match resolved {
                     PdfObj::Name(n) => vec![n],
                     PdfObj::Array(arr) => arr
                         .into_iter()
-                        .filter_map(|item| self.resolve(&item, 0))
+                        .filter_map(|item| self.resolve(&item, depth + 1))
                         .filter_map(|o| o.as_name().map(|s| s.to_vec()))
                         .collect(),
                     _ => Vec::new(),
@@ -729,12 +822,12 @@ impl<'a> PdfDoc<'a> {
         let decode_parms: Vec<Option<BTreeMap<Vec<u8>, PdfObj>>> =
             match dict.get(b"DecodeParms".as_slice()).cloned() {
                 None => Vec::new(),
-                Some(dp) => match self.resolve(&dp, 0) {
+                Some(dp) => match self.resolve(&dp, depth + 1) {
                     Some(PdfObj::Dict(d)) => vec![Some(d)],
                     Some(PdfObj::Array(arr)) => arr
                         .into_iter()
                         .map(|item| {
-                            self.resolve(&item, 0)
+                            self.resolve(&item, depth + 1)
                                 .and_then(|o| o.as_dict().cloned())
                         })
                         .collect(),
@@ -876,7 +969,7 @@ impl<'a> PdfDoc<'a> {
                 dict,
                 data_start,
                 data_end,
-            } => match self.decode_stream_bytes(&dict, data_start, data_end) {
+            } => match self.decode_stream_bytes(&dict, data_start, data_end, 0) {
                 Some(decoded) => decoded,
                 None => {
                     self.saw_stream_error = true;
@@ -892,7 +985,8 @@ impl<'a> PdfDoc<'a> {
                         data_end,
                     }) = self.resolve(&item, 0)
                     {
-                        if let Some(decoded) = self.decode_stream_bytes(&dict, data_start, data_end)
+                        if let Some(decoded) =
+                            self.decode_stream_bytes(&dict, data_start, data_end, 0)
                         {
                             if !combined.is_empty() {
                                 combined.push(b'\n');
@@ -943,19 +1037,20 @@ impl<'a> PdfDoc<'a> {
         out
     }
 
-    fn resolve_font_ref(&mut self, font_ref: &PdfObj) -> Option<FontInfo> {
+    fn resolve_font_ref(&mut self, font_ref: &PdfObj) -> Option<Arc<FontInfo>> {
         if let PdfObj::Ref(num, _) = font_ref {
             if let Some(cached) = self.font_cache.get(num) {
-                return Some(cached.clone());
+                return Some(cached);
             }
             let font_obj = self.resolve(font_ref, 0)?;
             let fdict = font_obj.as_dict()?.clone();
-            let info = self.parse_font_info(&fdict);
-            self.font_cache.insert(*num, info.clone());
+            let info = Arc::new(self.parse_font_info(&fdict));
+            let weight = info.cache_weight();
+            self.font_cache.insert(*num, Arc::clone(&info), weight);
             return Some(info);
         }
         let fdict = font_ref.as_dict()?.clone();
-        Some(self.parse_font_info(&fdict))
+        Some(Arc::new(self.parse_font_info(&fdict)))
     }
 
     fn parse_font_info(&mut self, fdict: &BTreeMap<Vec<u8>, PdfObj>) -> FontInfo {
@@ -964,7 +1059,7 @@ impl<'a> PdfDoc<'a> {
         // 1. ToUnicode CMap
         if let Some(tu_ref) = fdict.get(b"ToUnicode".as_slice()).cloned() {
             let cached = match &tu_ref {
-                PdfObj::Ref(num, _) => self.tounicode_cache.get(num).cloned(),
+                PdfObj::Ref(num, _) => self.tounicode_cache.get(num),
                 _ => None,
             };
             if let Some(cmap) = cached {
@@ -975,10 +1070,11 @@ impl<'a> PdfDoc<'a> {
                 data_end,
             }) = self.resolve(&tu_ref, 0)
             {
-                if let Some(cmap_bytes) = self.decode_stream_bytes(&dict, data_start, data_end) {
-                    let cmap = parse_tounicode_cmap(&cmap_bytes);
+                if let Some(cmap_bytes) = self.decode_stream_bytes(&dict, data_start, data_end, 0) {
+                    let cmap = Arc::new(parse_tounicode_cmap(&cmap_bytes));
                     if let PdfObj::Ref(num, _) = tu_ref {
-                        self.tounicode_cache.insert(num, cmap.clone());
+                        let weight = cmap.entry_count().max(1);
+                        self.tounicode_cache.insert(num, Arc::clone(&cmap), weight);
                     }
                     info.to_unicode = Some(cmap);
                 } else {
@@ -1058,14 +1154,14 @@ impl<'a> PdfDoc<'a> {
         properties: &ScopeMap<'_, PdfObj>,
         extgstates: &ScopeMap<'_, PdfObj>,
         form_depth: usize,
-        initial_font: Option<FontInfo>,
+        initial_font: Option<Arc<FontInfo>>,
         active_forms: &mut Vec<u32>,
     ) -> String {
         let mut out = String::new();
         let mut operands: Vec<PdfObj> = Vec::new();
-        let mut current_font: Option<FontInfo> = initial_font;
-        let mut font_stack: Vec<Option<FontInfo>> = Vec::new();
-        let mut direct_font_cache: HashMap<(usize, Vec<u8>), FontInfo> = HashMap::new();
+        let mut current_font: Option<Arc<FontInfo>> = initial_font;
+        let mut font_stack: Vec<Option<Arc<FontInfo>>> = Vec::new();
+        let mut direct_font_cache: HashMap<(usize, Vec<u8>), Arc<FontInfo>> = HashMap::new();
         let mut mc_actual_stack: Vec<bool> = Vec::new();
         let mut actual_text_depth: usize = 0;
         let mut pending_actual_text: Option<String> = None;
@@ -1195,7 +1291,7 @@ impl<'a> PdfDoc<'a> {
                                         }
                                     } else if !decode_font_bytes(
                                         bytes,
-                                        current_font.as_ref(),
+                                        current_font.as_deref(),
                                         &mut out,
                                     ) {
                                         self.saw_stream_error = true;
@@ -1215,8 +1311,11 @@ impl<'a> PdfDoc<'a> {
                                     if let Some(bytes) =
                                         operands.last().and_then(PdfObj::as_str_bytes)
                                     {
-                                        if !decode_font_bytes(bytes, current_font.as_ref(), &mut out)
-                                        {
+                                        if !decode_font_bytes(
+                                            bytes,
+                                            current_font.as_deref(),
+                                            &mut out,
+                                        ) {
                                             self.saw_stream_error = true;
                                         }
                                     }
@@ -1235,8 +1334,11 @@ impl<'a> PdfDoc<'a> {
                                     if let Some(bytes) =
                                         operands.last().and_then(PdfObj::as_str_bytes)
                                     {
-                                        if !decode_font_bytes(bytes, current_font.as_ref(), &mut out)
-                                        {
+                                        if !decode_font_bytes(
+                                            bytes,
+                                            current_font.as_deref(),
+                                            &mut out,
+                                        ) {
                                             self.saw_stream_error = true;
                                         }
                                     }
@@ -1280,7 +1382,7 @@ impl<'a> PdfDoc<'a> {
                                                     net_adj = 0.0;
                                                     if !decode_font_bytes(
                                                         bytes,
-                                                        current_font.as_ref(),
+                                                        current_font.as_deref(),
                                                         &mut out,
                                                     ) {
                                                         self.saw_stream_error = true;
@@ -1329,7 +1431,7 @@ impl<'a> PdfDoc<'a> {
                                                 }
                                                 self.form_invocations += 1;
                                                 if let Some(form_bytes) =
-                                                    self.decode_stream_bytes(&dict, data_start, data_end)
+                                                    self.decode_stream_bytes(&dict, data_start, data_end, 0)
                                                 {
                                                     let form_res = match dict.get(b"Resources".as_slice()).cloned() {
                                                         Some(res_ref) => match self.resolve(&res_ref, 0) {
@@ -1582,20 +1684,36 @@ fn is_standard_latin_font(name: &[u8]) -> bool {
     )
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct ToUnicodeCMap {
     map_1: HashMap<u8, String>,
     map_2: HashMap<u16, String>,
     code_lengths: Vec<usize>,
 }
 
-#[derive(Debug, Clone, Default)]
+impl ToUnicodeCMap {
+    fn entry_count(&self) -> usize {
+        self.map_1.len() + self.map_2.len()
+    }
+}
+
+#[derive(Debug, Default)]
 struct FontInfo {
-    to_unicode: Option<ToUnicodeCMap>,
+    to_unicode: Option<Arc<ToUnicodeCMap>>,
     base_encoding: BaseEncoding,
     differences: HashMap<u8, Option<String>>,
     is_type0: bool,
     unsupported_encoding: bool,
+}
+
+impl FontInfo {
+    fn cache_weight(&self) -> usize {
+        self.to_unicode
+            .as_ref()
+            .map_or(0, |c| c.entry_count())
+            .saturating_add(self.differences.len())
+            .saturating_add(1)
+    }
 }
 
 fn decode_font_bytes(bytes: &[u8], font: Option<&FontInfo>, out: &mut String) -> bool {
@@ -3510,21 +3628,7 @@ mod tests {
             ],
             None,
         );
-        let mut doc = PdfDoc {
-            data: &pdf_direct_font,
-            base_offset: 0,
-            xref: HashMap::new(),
-            trailer: BTreeMap::new(),
-            objstm_cache: HashMap::new(),
-            font_cache: HashMap::new(),
-            tounicode_cache: HashMap::new(),
-            total_decompressed: 0,
-            form_invocations: 0,
-            content_ops: 0,
-            saw_actual_text_replacement: false,
-            saw_unsupported_filter: false,
-            saw_stream_error: false,
-        };
+        let mut doc = PdfDoc::new(&pdf_direct_font, 0);
         doc.load_xref_and_trailer();
         let page_obj = doc.resolve(&PdfObj::Ref(3, 0), 0).unwrap();
         let page_dict = page_obj.as_dict().cloned().unwrap();
@@ -3546,6 +3650,43 @@ mod tests {
         assert_eq!(out.trim(), "XXX");
         assert_eq!(doc.tounicode_cache.len(), 1);
         assert_eq!(doc.total_decompressed, cmap.len());
+        // Verify cache shares the exact Arc<ToUnicodeCMap> and evicts beyond its bound.
+        let f1 = doc.resolve_font_ref(fonts.get(b"F1".as_slice()).unwrap()).unwrap();
+        let cached_cmap = doc.tounicode_cache.get(&5).unwrap();
+        assert!(Arc::ptr_eq(f1.to_unicode.as_ref().unwrap(), &cached_cmap));
+        let mut bounded = BoundedCache::new(2, 10);
+        bounded.insert(1u32, Arc::new(ToUnicodeCMap::default()), 4);
+        bounded.insert(2u32, Arc::new(ToUnicodeCMap::default()), 4);
+        assert!(bounded.get(&1).is_some()); // 1 is now MRU; 2 is LRU
+        bounded.insert(3u32, Arc::new(ToUnicodeCMap::default()), 4);
+        assert_eq!(bounded.len(), 2);
+        assert!(bounded.get(&2).is_none());
+        assert!(bounded.get(&1).is_some());
+        assert!(bounded.get(&3).is_some());
+
+        // Self-referential and cyclic indirect stream /Length must not stack-overflow.
+        let pdf_self_len = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+                b"<< /Length 4 0 R >>\nstream\nBT (Hi) Tj ET\nendstream".to_vec(),
+            ],
+            None,
+        );
+        assert!(!extract_pdf(&pdf_self_len, 10).supported, "self-referential /Length must fall back");
+
+        let pdf_cycle_len = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".to_vec(),
+                b"<< /Length 5 0 R >>\nstream\nBT (Hi) Tj ET\nendstream".to_vec(),
+                b"<< /Length 4 0 R >>\nstream\n12\nendstream".to_vec(),
+            ],
+            None,
+        );
+        assert!(!extract_pdf(&pdf_cycle_len, 10).supported, "cyclic /Length must fall back");
 
         // Deeply nested page-tree branch reaching MAX_RECURSION must trigger fallback instead of dropping pages.
         let mut deep_objs = vec![
