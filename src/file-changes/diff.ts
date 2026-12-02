@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { isUtf8 } from "node:buffer";
 import { detachString } from "../detach-string.ts";
+import { getSharedHelperClient, toWellFormedUtf8 } from "../native-helper/client.ts";
 export type DiffRowKind = "add" | "remove" | "context" | "separator" | "metadata";
 
 export interface DiffRow {
@@ -326,4 +327,67 @@ export function computeWriteDiff(
     return { kind: "unavailable", added: 0, removed: 0, reason: "diff budget exceeded" };
   }
   return { kind: "update", rows: built.rows, added: built.added, removed: built.removed };
+}
+
+/** Offloads heavy Myers line diffs to the shared `metis_helper` daemon, falling back to JS if unavailable. */
+export async function buildDiffRowsAsync(
+  beforeText: string,
+  afterText: string,
+): Promise<{ rows: DiffRow[]; added: number; removed: number } | undefined> {
+  const client = getSharedHelperClient();
+  if (client) {
+    try {
+      const res = await client.request<{
+        ok: boolean;
+        rows?: DiffRow[];
+        added?: number;
+        removed?: number;
+      }>("write_diff_rows", {
+        before: toWellFormedUtf8(beforeText),
+        after: toWellFormedUtf8(afterText),
+      });
+      if (!res.ok) return undefined;
+      return { rows: res.rows ?? [], added: res.added ?? 0, removed: res.removed ?? 0 };
+    } catch {
+      // Fall back to in-process diff below.
+    }
+  }
+  return buildDiffRows(beforeText, afterText);
+}
+
+/** Offloads post-write file snapshot + Myers diff to `metis_helper` off the Node event loop. */
+export async function computeWriteDiffFileAsync(
+  pre: WriteSnapshot | undefined,
+  absolutePath: string,
+  expectedContent: string | undefined,
+  oversizedExpected = false,
+): Promise<WriteDiff> {
+  if (!pre) return { kind: "unavailable", added: 0, removed: 0, reason: "no pre-image captured" };
+  const client = getSharedHelperClient();
+  if (client) {
+    try {
+      return await client.request<WriteDiff>("write_diff_file", {
+        preExisted: pre.existed,
+        ...(pre.content !== null ? { preContent: toWellFormedUtf8(pre.content) } : {}),
+        preBinary: pre.binary,
+        preTruncated: pre.truncated,
+        ...(pre.error !== undefined ? { preError: pre.error } : {}),
+        path: absolutePath,
+        ...(expectedContent !== undefined ? { expectedContent: toWellFormedUtf8(expectedContent) } : {}),
+        oversizedExpected,
+      });
+    } catch {
+      // Fall back to in-process diff below.
+    }
+  }
+  let post: WriteSnapshot;
+  try {
+    post = snapshotFile(absolutePath);
+  } catch {
+    post = { existed: false, content: null, binary: false, truncated: false, error: "unreadable" };
+  }
+  if (oversizedExpected && !post.error && !post.binary && !post.truncated && post.existed && post.content !== null) {
+    return { kind: "unavailable", added: 0, removed: 0, reason: "post-write mismatch (content changed by another writer)" };
+  }
+  return computeWriteDiff(pre, post, expectedContent);
 }

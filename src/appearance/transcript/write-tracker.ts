@@ -1,4 +1,13 @@
-import { MAX_SNAPSHOT_BYTES, snapshotFile, computeWriteDiff, type WriteSnapshot, type WriteDiff } from "../../file-changes/diff.ts";
+import {
+  MAX_SNAPSHOT_BYTES,
+  snapshotFile,
+  computeWriteDiff,
+  computeWriteDiffFileAsync,
+  type WriteSnapshot,
+  type WriteDiff,
+} from "../../file-changes/diff.ts";
+
+const ASYNC_DIFF_THRESHOLD_BYTES = 64 * 1024;
 
 /**
  * Exact builtin write ownership. The tool entry must carry Pi's builtin
@@ -59,14 +68,25 @@ export class WriteDiffTracker {
     }
   }
 
-  /** Consume the pre-image and diff against the written content. */
-  trackEnd(toolCallId: string, toolName: string, sourceInfo: unknown, isError: boolean): WriteDiff | undefined {
+  /** Consume the pre-image and diff against the written content (sync for small files, optional async offload for >=64 KiB). */
+  trackEnd(
+    toolCallId: string,
+    toolName: string,
+    sourceInfo: unknown,
+    isError: boolean,
+    onAsyncDiff?: (diff: WriteDiff) => void,
+  ): WriteDiff | undefined {
     const entry = this.#pending.get(toolCallId);
     this.#pending.delete(toolCallId);
     if (entry) this.#pendingBytes -= entry.bytes;
     if (!entry || toolName !== "write") return undefined;
     if (!isTrackableWrite(toolName, { path: "x", content: "" }, sourceInfo)) return undefined;
     if (isError) return { kind: "failed", added: 0, removed: 0, reason: "write failed" };
+    if (onAsyncDiff && entry.bytes >= ASYNC_DIFF_THRESHOLD_BYTES) {
+      void computeWriteDiffFileAsync(entry.pre, entry.absolutePath, entry.expectedContent, entry.oversizedExpected)
+        .then(onAsyncDiff, () => {});
+      return undefined;
+    }
     let post: WriteSnapshot;
     try {
       post = snapshotFile(entry.absolutePath);

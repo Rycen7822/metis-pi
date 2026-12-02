@@ -3,6 +3,7 @@ mod bpe;
 mod condense_blob;
 mod git_exec;
 mod ipc;
+mod write_diff;
 
 use std::env;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
@@ -306,13 +307,20 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
                 });
             }
             other => {
-                let resp = match condense_blob::dispatch_op(other, req.payload) {
-                    Some(Ok(result)) => RpcResponse::ok(req.id, result),
-                    Some(Err(err)) => match err.code {
-                        Some(code) => RpcResponse::err_code(req.id, err.message, code),
-                        None => RpcResponse::err(req.id, err.message),
-                    },
-                    None => RpcResponse::err_code(req.id, format!("unknown op: {other}"), "UNSUPPORTED_OP"),
+                let resp = if let Some(res) = write_diff::dispatch_op(other, req.payload.clone()) {
+                    match res {
+                        Ok(result) => RpcResponse::ok(req.id, result),
+                        Err(err) => RpcResponse::err(req.id, err),
+                    }
+                } else {
+                    match condense_blob::dispatch_op(other, req.payload) {
+                        Some(Ok(result)) => RpcResponse::ok(req.id, result),
+                        Some(Err(err)) => match err.code {
+                            Some(code) => RpcResponse::err_code(req.id, err.message, code),
+                            None => RpcResponse::err(req.id, err.message),
+                        },
+                        None => RpcResponse::err_code(req.id, format!("unknown op: {other}"), "UNSUPPORTED_OP"),
+                    }
                 };
                 if !write_response(&writer, &resp) {
                     break;
