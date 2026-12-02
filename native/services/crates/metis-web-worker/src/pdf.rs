@@ -12,9 +12,11 @@ const MAX_FORM_DEPTH: usize = 8;
 const MAX_FORM_INVOCATIONS: usize = 4_096;
 const MAX_CONTENT_OPS: usize = 500_000;
 const MAX_CMAP_RANGE: u32 = 65_536;
+const MAX_CMAP_EXPANDED_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TOTAL_CMAP_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FONT_CACHE_ENTRIES: usize = 128;
 const MAX_TOUNICODE_CACHE_ENTRIES: usize = 64;
-const MAX_CMAP_CACHE_MAPPINGS: usize = 131_072;
+const MAX_CMAP_CACHE_BYTES: usize = 8 * 1024 * 1024;
 const IDENTITY_MATRIX: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 fn mat_mul(m1: [f64; 6], m2: [f64; 6]) -> [f64; 6] {
@@ -241,6 +243,7 @@ struct PdfDoc<'a> {
     active_objects: Vec<u32>,
     total_decompressed: usize,
     total_content_bytes: usize,
+    total_cmap_bytes: usize,
     form_invocations: usize,
     content_ops: usize,
     saw_actual_text_replacement: bool,
@@ -256,14 +259,15 @@ impl<'a> PdfDoc<'a> {
             xref: HashMap::new(),
             trailer: BTreeMap::new(),
             objstm_cache: HashMap::new(),
-            font_cache: BoundedCache::new(MAX_FONT_CACHE_ENTRIES, MAX_CMAP_CACHE_MAPPINGS),
+            font_cache: BoundedCache::new(MAX_FONT_CACHE_ENTRIES, MAX_CMAP_CACHE_BYTES),
             tounicode_cache: BoundedCache::new(
                 MAX_TOUNICODE_CACHE_ENTRIES,
-                MAX_CMAP_CACHE_MAPPINGS,
+                MAX_CMAP_CACHE_BYTES,
             ),
             active_objects: Vec::new(),
             total_decompressed: 0,
             total_content_bytes: 0,
+            total_cmap_bytes: 0,
             form_invocations: 0,
             content_ops: 0,
             saw_actual_text_replacement: false,
@@ -1165,12 +1169,20 @@ impl<'a> PdfDoc<'a> {
             }) = self.resolve(&tu_ref, 0)
             {
                 if let Some(cmap_bytes) = self.decode_stream_bytes(&dict, data_start, data_end, 0) {
-                    let cmap = Arc::new(parse_tounicode_cmap(&cmap_bytes));
-                    if let PdfObj::Ref(num, _) = tu_ref {
-                        let weight = cmap.entry_count().max(1);
-                        self.tounicode_cache.insert(num, Arc::clone(&cmap), weight);
+                    let remaining =
+                        MAX_TOTAL_CMAP_EXPANDED_BYTES.saturating_sub(self.total_cmap_bytes);
+                    if let Some(cmap) = parse_tounicode_cmap(&cmap_bytes, remaining) {
+                        self.total_cmap_bytes =
+                            self.total_cmap_bytes.saturating_add(cmap.expanded_bytes);
+                        let weight = cmap.expanded_bytes.max(1);
+                        let cmap = Arc::new(cmap);
+                        if let PdfObj::Ref(num, _) = tu_ref {
+                            self.tounicode_cache.insert(num, Arc::clone(&cmap), weight);
+                        }
+                        info.to_unicode = Some(cmap);
+                    } else {
+                        self.saw_stream_error = true;
                     }
-                    info.to_unicode = Some(cmap);
                 } else {
                     self.saw_stream_error = true;
                 }
@@ -1957,12 +1969,7 @@ struct ToUnicodeCMap {
     map_1: HashMap<u8, String>,
     map_2: HashMap<u16, String>,
     code_lengths: Vec<usize>,
-}
-
-impl ToUnicodeCMap {
-    fn entry_count(&self) -> usize {
-        self.map_1.len() + self.map_2.len()
-    }
+    expanded_bytes: usize,
 }
 
 #[derive(Debug, Default)]
@@ -1978,9 +1985,9 @@ impl FontInfo {
     fn cache_weight(&self) -> usize {
         self.to_unicode
             .as_ref()
-            .map_or(0, |c| c.entry_count())
-            .saturating_add(self.differences.len())
-            .saturating_add(1)
+            .map_or(0, |c| c.expanded_bytes)
+            .saturating_add(self.differences.len().saturating_mul(32))
+            .saturating_add(32)
     }
 }
 
@@ -2263,7 +2270,8 @@ fn decode_utf16be(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
-fn parse_tounicode_cmap(data: &[u8]) -> ToUnicodeCMap {
+fn parse_tounicode_cmap(data: &[u8], remaining_budget: usize) -> Option<ToUnicodeCMap> {
+    let budget = remaining_budget.min(MAX_CMAP_EXPANDED_BYTES);
     let mut cmap = ToUnicodeCMap::default();
     let mut p = Parser::new(data, 0);
     let mut tokens: Vec<ContentToken> = Vec::new();
@@ -2310,7 +2318,9 @@ fn parse_tounicode_cmap(data: &[u8]) -> ToUnicodeCMap {
                             ) = (&tokens[i], &tokens[i + 1])
                             {
                                 let dst_str = decode_cmap_dest(dst);
-                                insert_cmap_entry(&mut cmap, src, dst_str);
+                                if !insert_cmap_entry(&mut cmap, src, dst_str, budget) {
+                                    return None;
+                                }
                                 i += 2;
                                 continue;
                             }
@@ -2351,9 +2361,23 @@ fn parse_tounicode_cmap(data: &[u8]) -> ToUnicodeCMap {
                                                 Vec::new()
                                             };
                                             if !dst_units.is_empty() {
+                                                let count = (end_code - start_code) as usize + 1;
+                                                let est_entry =
+                                                    dst_units.len().saturating_mul(2).saturating_add(32);
+                                                if cmap
+                                                    .expanded_bytes
+                                                    .saturating_add(count.saturating_mul(est_entry))
+                                                    > budget
+                                                {
+                                                    return None;
+                                                }
                                                 for code in start_code..=end_code {
                                                     let s = String::from_utf16_lossy(&dst_units);
-                                                    insert_cmap_code(&mut cmap, code_len, code, s);
+                                                    if !insert_cmap_code(
+                                                        &mut cmap, code_len, code, s, budget,
+                                                    ) {
+                                                        return None;
+                                                    }
                                                     if let Some(last) = dst_units.last_mut() {
                                                         *last = last.wrapping_add(1);
                                                     }
@@ -2368,7 +2392,11 @@ fn parse_tounicode_cmap(data: &[u8]) -> ToUnicodeCMap {
                                                 }
                                                 if let PdfObj::Str(dst_bytes) = entry {
                                                     let s = decode_cmap_dest(dst_bytes);
-                                                    insert_cmap_code(&mut cmap, code_len, code, s);
+                                                    if !insert_cmap_code(
+                                                        &mut cmap, code_len, code, s, budget,
+                                                    ) {
+                                                        return None;
+                                                    }
                                                 }
                                             }
                                         }
@@ -2388,7 +2416,7 @@ fn parse_tounicode_cmap(data: &[u8]) -> ToUnicodeCMap {
         i += 1;
     }
 
-    cmap
+    Some(cmap)
 }
 
 fn decode_cmap_dest(bytes: &[u8]) -> String {
@@ -2401,17 +2429,30 @@ fn decode_cmap_dest(bytes: &[u8]) -> String {
     }
 }
 
-fn insert_cmap_entry(cmap: &mut ToUnicodeCMap, src: &[u8], dst: String) {
+fn insert_cmap_entry(cmap: &mut ToUnicodeCMap, src: &[u8], dst: String, budget: usize) -> bool {
     let code = read_be_uint(src) as u32;
-    insert_cmap_code(cmap, src.len(), code, dst);
+    insert_cmap_code(cmap, src.len(), code, dst, budget)
 }
 
-fn insert_cmap_code(cmap: &mut ToUnicodeCMap, code_len: usize, code: u32, dst: String) {
+fn insert_cmap_code(
+    cmap: &mut ToUnicodeCMap,
+    code_len: usize,
+    code: u32,
+    dst: String,
+    budget: usize,
+) -> bool {
+    let cost = dst.len().saturating_add(32);
+    if cmap.expanded_bytes.saturating_add(cost) > budget {
+        return false;
+    }
     if code_len == 1 {
+        cmap.expanded_bytes += cost;
         cmap.map_1.insert(code as u8, dst);
     } else if code_len == 2 {
+        cmap.expanded_bytes += cost;
         cmap.map_2.insert(code as u16, dst);
     }
+    true
 }
 
 fn glyph_name_to_str(name: &[u8]) -> Option<String> {
@@ -4104,6 +4145,28 @@ mod tests {
         assert!(
             !extract_pdf(&pdf_repeat_contents, 10).supported,
             "oversized combined /Contents array must fall back without OOM"
+        );
+
+        // bfrange mapping 32,768 codes to a long Unicode sequence must trip expanded CMap byte budget.
+        let long_hex = "0041".repeat(2048);
+        let bomb_cmap = format!(
+            "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 beginbfrange\n<0000> <7FFF> <{long_hex}>\nendbfrange\n"
+        );
+        let pdf_cmap_bomb = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                    .to_vec(),
+                stream_obj(b"BT /F1 12 Tf <0001> Tj ET"),
+                b"<< /Type /Font /Subtype /Type0 /BaseFont /Custom /ToUnicode 6 0 R >>".to_vec(),
+                stream_obj(bomb_cmap.as_bytes()),
+            ],
+            None,
+        );
+        assert!(
+            !extract_pdf(&pdf_cmap_bomb, 10).supported,
+            "oversized expanded ToUnicode bfrange must fall back without allocating 100+ MiB"
         );
     }
 }

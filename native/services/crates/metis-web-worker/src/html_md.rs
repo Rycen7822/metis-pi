@@ -130,6 +130,7 @@ pub fn extract_html(html: &str, base_url: &str, link_header: Option<&str>) -> Ht
         base_url: document_base.as_ref(),
         selected_root: root,
         depth_exceeded: false,
+        table_overflow: false,
     };
     ctx.render_block_children(root, &mut rendered, 0, 0);
 
@@ -143,8 +144,10 @@ pub fn extract_html(html: &str, base_url: &str, link_header: Option<&str>) -> Ht
     };
 
     let utf16_len = content.encode_utf16().count();
-    let useful =
-        !ctx.depth_exceeded && utf16_len >= MIN_USEFUL_CONTENT && !is_placeholder_content(&content);
+    let useful = !ctx.depth_exceeded
+        && !ctx.table_overflow
+        && utf16_len >= MIN_USEFUL_CONTENT
+        && !is_placeholder_content(&content);
 
     HtmlExtractResult {
         title,
@@ -199,15 +202,7 @@ fn is_void_tag(tag: &str) -> bool {
 fn is_skip_raw_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "script"
-            | "style"
-            | "noscript"
-            | "template"
-            | "textarea"
-            | "iframe"
-            | "noembed"
-            | "noframes"
-            | "xmp"
+        "script" | "style" | "noscript" | "textarea" | "iframe" | "noembed" | "noframes" | "xmp"
     )
 }
 
@@ -446,10 +441,10 @@ fn parse_html(input: &str) -> Dom {
             continue;
         }
 
-        // Skip <svg> completely (tracking nested <svg>)
-        if tag == "svg" {
-            if !self_closing {
-                pos = skip_nested_tag(bytes, pos, b"svg");
+        // Skip <svg> and <template> completely while tracking nested subtrees
+        if tag == "svg" || tag == "template" {
+            if tag == "template" || !self_closing {
+                pos = skip_nested_tag(bytes, pos, tag.as_bytes());
             }
             continue;
         }
@@ -588,6 +583,7 @@ fn extract_before_closing_tag<'a>(
 fn skip_nested_tag(bytes: &[u8], mut pos: usize, tag: &[u8]) -> usize {
     let len = bytes.len();
     let mut depth = 1usize;
+    let is_template = tag.eq_ignore_ascii_case(b"template");
     while pos < len && depth > 0 {
         let Some(rel) = memchr(b'<', &bytes[pos..]) else {
             return len;
@@ -595,6 +591,14 @@ fn skip_nested_tag(bytes: &[u8], mut pos: usize, tag: &[u8]) -> usize {
         let lt = pos + rel;
         if lt + 1 >= len {
             return len;
+        }
+        // Skip HTML comments inside nested subtrees so commented tags cannot break nesting.
+        if bytes[lt..].starts_with(b"<!--") {
+            pos = match find_bytes(&bytes[lt + 4..], b"-->") {
+                Some(end) => lt + 4 + end + 3,
+                None => len,
+            };
+            continue;
         }
         if bytes[lt + 1] == b'/' {
             if lt + 2 + tag.len() <= len
@@ -610,14 +614,46 @@ fn skip_nested_tag(bytes: &[u8], mut pos: usize, tag: &[u8]) -> usize {
                     continue;
                 }
             }
-        } else if lt + 1 + tag.len() <= len
+        } else if is_template {
+            // Skip raw-text <script>/<style> blocks inside <template> so string literals don't close it.
+            let mut skipped_raw = false;
+            for raw_tag in [b"script".as_slice(), b"style".as_slice()] {
+                if lt + 1 + raw_tag.len() <= len
+                    && bytes[lt + 1..lt + 1 + raw_tag.len()].eq_ignore_ascii_case(raw_tag)
+                {
+                    let after = lt + 1 + raw_tag.len();
+                    if after < len
+                        && (bytes[after] == b'>'
+                            || bytes[after].is_ascii_whitespace()
+                            || bytes[after] == b'/')
+                    {
+                        let end = find_tag_close(bytes, after);
+                        pos = if end < len {
+                            skip_until_end_tag(bytes, end + 1, raw_tag)
+                        } else {
+                            len
+                        };
+                        skipped_raw = true;
+                        break;
+                    }
+                }
+            }
+            if skipped_raw {
+                continue;
+            }
+        }
+        if lt + 1 + tag.len() <= len
             && bytes[lt + 1..lt + 1 + tag.len()].eq_ignore_ascii_case(tag)
         {
             let after = lt + 1 + tag.len();
-            if after < len && (bytes[after] == b'>' || bytes[after].is_ascii_whitespace() || bytes[after] == b'/') {
-                if let Some(gt) = memchr(b'>', &bytes[after..]) {
-                    let end = after + gt;
-                    let self_close = end > after && bytes[end - 1] == b'/';
+            if after < len
+                && (bytes[after] == b'>'
+                    || bytes[after].is_ascii_whitespace()
+                    || bytes[after] == b'/')
+            {
+                let end = find_tag_close(bytes, after);
+                if end < len {
+                    let self_close = !is_template && end > after && bytes[end - 1] == b'/';
                     if !self_close {
                         depth += 1;
                     }
@@ -631,6 +667,25 @@ fn skip_nested_tag(bytes: &[u8], mut pos: usize, tag: &[u8]) -> usize {
         pos = lt + 1;
     }
     pos
+}
+
+fn find_tag_close(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    let mut quote: u8 = 0;
+    while i < len {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return i;
+        }
+        i += 1;
+    }
+    len
 }
 
 fn apply_implicit_closes(dom: &Dom, stack: &mut Vec<usize>, new_tag: &str) {
@@ -1653,6 +1708,7 @@ struct RenderCtx<'a> {
     base_url: Option<&'a Url>,
     selected_root: usize,
     depth_exceeded: bool,
+    table_overflow: bool,
 }
 
 impl<'a> RenderCtx<'a> {
@@ -2114,7 +2170,15 @@ impl<'a> RenderCtx<'a> {
             depth,
         );
 
+        if self.table_overflow {
+            return;
+        }
+
         let max_cols = rows.iter().map(|(r, _)| r.len()).max().unwrap_or(0);
+        if rows.len().saturating_mul(max_cols) > 262_144 {
+            self.table_overflow = true;
+            return;
+        }
         // Unwrap layout tables (nested tables or single-column wrapper tables with huge text)
         if has_nested_table
             || max_cols == 0
@@ -2153,22 +2217,29 @@ impl<'a> RenderCtx<'a> {
     }
 }
 
-const MAX_TABLE_COLS: usize = 128;
+const MAX_TABLE_SPAN_COL: usize = 128;
+const MAX_TABLE_SPAN_ROW: usize = 1024;
+const MAX_TABLE_EXPANDED_CELLS: usize = 65_536;
 
-fn parse_table_span(raw: Option<&str>, allow_zero: bool) -> usize {
+fn parse_table_span(raw: Option<&str>, allow_zero: bool) -> Option<usize> {
     let Some(s) = raw else {
-        return 1;
+        return Some(1);
     };
     let trimmed = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
-        return 1;
+        return Some(1);
     }
-    let val = digits.parse::<usize>().unwrap_or(1);
+    let val = digits.parse::<usize>().ok()?;
     if val == 0 {
-        return if allow_zero { usize::MAX } else { 1 };
+        return Some(if allow_zero { usize::MAX } else { 1 });
     }
-    val.min(if allow_zero { 1024 } else { MAX_TABLE_COLS })
+    let cap = if allow_zero {
+        MAX_TABLE_SPAN_ROW
+    } else {
+        MAX_TABLE_SPAN_COL
+    };
+    (val <= cap).then_some(val)
 }
 
 fn dec_rowspan(remaining: &mut usize) {
@@ -2185,6 +2256,30 @@ fn collect_table_rows(
     has_nested_table: &mut bool,
     depth: usize,
 ) {
+    let mut expanded_cells = 0usize;
+    collect_table_rows_inner(
+        ctx,
+        id,
+        rows,
+        caption,
+        has_nested_table,
+        &mut expanded_cells,
+        depth,
+    );
+}
+
+fn collect_table_rows_inner(
+    ctx: &mut RenderCtx<'_>,
+    id: usize,
+    rows: &mut Vec<(Vec<String>, bool)>,
+    caption: &mut Option<String>,
+    has_nested_table: &mut bool,
+    expanded_cells: &mut usize,
+    depth: usize,
+) {
+    if ctx.table_overflow {
+        return;
+    }
     if depth >= MAX_DEPTH {
         if !ctx.dom.nodes[id].children.is_empty() {
             ctx.depth_exceeded = true;
@@ -2193,6 +2288,9 @@ fn collect_table_rows(
     }
     let mut active_rowspans: Vec<usize> = Vec::new();
     for &child in &ctx.dom.nodes[id].children {
+        if ctx.table_overflow {
+            return;
+        }
         if is_explicitly_hidden(ctx.dom, child) {
             continue;
         }
@@ -2207,7 +2305,15 @@ fn collect_table_rows(
             }
             Some("thead") | Some("tbody") | Some("tfoot") => {
                 active_rowspans.clear();
-                collect_table_rows(ctx, child, rows, caption, has_nested_table, depth + 1);
+                collect_table_rows_inner(
+                    ctx,
+                    child,
+                    rows,
+                    caption,
+                    has_nested_table,
+                    expanded_cells,
+                    depth + 1,
+                );
             }
             Some("tr") => {
                 let mut cells = Vec::new();
@@ -2227,22 +2333,38 @@ fn collect_table_rows(
                         if subtree_contains_tag(ctx.dom, cell_id, "table") {
                             *has_nested_table = true;
                         }
-                        while col < active_rowspans.len()
-                            && active_rowspans[col] > 0
-                            && col < MAX_TABLE_COLS
-                        {
+                        while col < active_rowspans.len() && active_rowspans[col] > 0 {
+                            *expanded_cells += 1;
+                            if *expanded_cells > MAX_TABLE_EXPANDED_CELLS {
+                                ctx.table_overflow = true;
+                                return;
+                            }
                             cells.push(String::new());
                             dec_rowspan(&mut active_rowspans[col]);
                             col += 1;
                         }
-                        let colspan = parse_table_span(ctx.dom.attr(cell_id, "colspan"), false);
-                        let rowspan = parse_table_span(ctx.dom.attr(cell_id, "rowspan"), true);
+                        let Some(colspan) =
+                            parse_table_span(ctx.dom.attr(cell_id, "colspan"), false)
+                        else {
+                            ctx.table_overflow = true;
+                            return;
+                        };
+                        let Some(rowspan) =
+                            parse_table_span(ctx.dom.attr(cell_id, "rowspan"), true)
+                        else {
+                            ctx.table_overflow = true;
+                            return;
+                        };
                         let mut cell_buf = String::new();
                         ctx.render_inline_children(cell_id, &mut cell_buf, depth + 2);
                         let clean = collapse_ws(&cell_buf).replace('|', "\\|");
                         for span_idx in 0..colspan {
-                            if col >= MAX_TABLE_COLS {
-                                break;
+                            if span_idx > 0 {
+                                *expanded_cells += 1;
+                                if *expanded_cells > MAX_TABLE_EXPANDED_CELLS {
+                                    ctx.table_overflow = true;
+                                    return;
+                                }
                             }
                             if col < active_rowspans.len() && active_rowspans[col] > 0 {
                                 dec_rowspan(&mut active_rowspans[col]);
@@ -2268,8 +2390,13 @@ fn collect_table_rows(
                     }
                 }
                 if saw_cell {
-                    while col < active_rowspans.len() && col < MAX_TABLE_COLS {
+                    while col < active_rowspans.len() {
                         if active_rowspans[col] > 0 {
+                            *expanded_cells += 1;
+                            if *expanded_cells > MAX_TABLE_EXPANDED_CELLS {
+                                ctx.table_overflow = true;
+                                return;
+                            }
                             cells.push(String::new());
                             dec_rowspan(&mut active_rowspans[col]);
                         } else if active_rowspans[col..].iter().any(|&r| r > 0) {
@@ -2816,5 +2943,55 @@ nested fence
         assert!(res.content.contains("| Europe | Q1 | $100 |"));
         assert!(res.content.contains("\n|  | Q2 | $200 |"));
         assert!(!res.content.contains("\n| Q2 | $200 |"));
+
+        // Wide DataFrame-style table (>128 explicit columns) must preserve every column without truncation.
+        let mut wide_headers = String::from("<th>Index</th>");
+        let mut wide_vals = String::from("<td>MetricA</td>");
+        for col in 1..=132 {
+            wide_headers.push_str(&format!("<th>D{col}</th>"));
+            wide_vals.push_str(&format!("<td>V{col}</td>"));
+        }
+        let wide_html = format!(
+            concat!(
+                "<!doctype html><html><head><title>Wide</title></head><body><main>",
+                "<p>{}</p><table><tr>{}</tr><tr>{}</tr></table></main></body></html>"
+            ),
+            intro, wide_headers, wide_vals
+        );
+        let wide_res = extract_html(&wide_html, "https://example.com/wide", None);
+        assert!(wide_res.useful);
+        assert!(wide_res.content.contains("D132"));
+        assert!(wide_res.content.contains("V132"));
+
+        // Adversarial oversized colspan must fall back instead of truncating silently.
+        let overflow_html = format!(
+            concat!(
+                "<!doctype html><html><head><title>Overflow</title></head><body><main>",
+                "<p>{}</p><table><tr><td colspan=\"500\">Huge</td><td>Tail</td></tr></table>",
+                "</main></body></html>"
+            ),
+            intro
+        );
+        assert!(!extract_html(&overflow_html, "https://example.com/overflow", None).useful);
+    }
+
+    #[test]
+    fn skips_nested_template_subtrees_completely() {
+        let prose = "Published documentation article with accurate current pricing details. ".repeat(12);
+        let html = format!(
+            concat!(
+                "<!doctype html><html><head><title>Pricing</title></head><body><main><article>",
+                "<p>{}</p>",
+                "<template><template><p>inner hidden</p></template>",
+                "<!-- </template> --><script>var s = \"</template>\";</script>",
+                "<p>TEMPLATE_SENTINEL: stale unpublished pricing is $9999.</p></template>",
+                "</article></main></body></html>"
+            ),
+            prose
+        );
+        let res = extract_html(&html, "https://example.com/pricing", None);
+        assert!(res.useful);
+        assert!(!res.content.contains("TEMPLATE_SENTINEL"));
+        assert!(!res.content.contains("inner hidden"));
     }
 }
