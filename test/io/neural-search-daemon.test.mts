@@ -8,6 +8,7 @@ import {
   MAX_REQUEST_FRAME_BYTES,
   SearchDaemonClient,
   createDaemonFileFinderStatic,
+  getSharedDaemonClient,
   isDaemonBinaryFailed,
   resolveDaemonBinaryPath,
   wrapSyncFinder,
@@ -42,7 +43,7 @@ function locateDaemonBinary(): { path: string | null; explicit: boolean } {
 
 function createTempDir(t: test.TestContext, prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return dir;
 }
 
@@ -232,7 +233,10 @@ test(
   });
   assert.equal(created.ok, true, created.ok ? undefined : created.error);
   const finder = created.value;
-  t.after(() => { if (!finder.isDestroyed) finder.destroy(); });
+  t.after(async () => {
+    if (!finder.isDestroyed) finder.destroy();
+    await getSharedDaemonClient(daemonBin!).shutdown();
+  });
 
   const ready = await finder.waitForScan(10_000);
   assert.deepEqual(ready, { ok: true, value: true });

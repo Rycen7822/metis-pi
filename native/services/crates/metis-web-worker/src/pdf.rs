@@ -123,6 +123,7 @@ struct PdfDoc<'a> {
     xref: HashMap<u32, XrefLoc>,
     trailer: BTreeMap<Vec<u8>, PdfObj>,
     objstm_cache: HashMap<u32, HashMap<u32, PdfObj>>,
+    font_cache: HashMap<u32, FontInfo>,
     total_decompressed: usize,
     form_invocations: usize,
     content_ops: usize,
@@ -143,6 +144,7 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
         xref: HashMap::new(),
         trailer: BTreeMap::new(),
         objstm_cache: HashMap::new(),
+        font_cache: HashMap::new(),
         total_decompressed: 0,
         form_invocations: 0,
         content_ops: 0,
@@ -201,10 +203,10 @@ pub fn extract_pdf(bytes: &[u8], max_pages: usize) -> PdfExtractResult {
             .and_then(|r| doc.resolve(&r, 0))
             .or(inherited_resources);
 
-        let fonts = doc.load_page_fonts(resources.as_ref());
-        let xobjects = doc.load_page_xobjects(resources.as_ref());
-        let properties = doc.load_page_properties(resources.as_ref());
-        let extgstates = doc.load_page_extgstates(resources.as_ref());
+        let fonts = doc.load_resource_subdict(resources.as_ref(), b"Font", false);
+        let xobjects = doc.load_resource_subdict(resources.as_ref(), b"XObject", false);
+        let properties = doc.load_resource_subdict(resources.as_ref(), b"Properties", true);
+        let extgstates = doc.load_resource_subdict(resources.as_ref(), b"ExtGState", false);
 
         let Some(contents_obj) = page_dict.get(b"Contents".as_slice()).cloned() else {
             continue;
@@ -911,117 +913,47 @@ impl<'a> PdfDoc<'a> {
         }
     }
 
-    fn load_page_fonts(&mut self, resources: Option<&PdfObj>) -> HashMap<Vec<u8>, FontInfo> {
-        let mut fonts = HashMap::new();
-        let Some(res_dict) = resources.and_then(PdfObj::as_dict) else {
-            return fonts;
-        };
-        let Some(font_entry) = res_dict.get(b"Font".as_slice()).cloned() else {
-            return fonts;
-        };
-        let Some(font_dict_obj) = self.resolve(&font_entry, 0) else {
-            return fonts;
-        };
-        let Some(font_dict) = font_dict_obj.as_dict().cloned() else {
-            return fonts;
-        };
-
-        for (name, font_ref) in font_dict {
-            if let Some(font_obj) = self.resolve(&font_ref, 0) {
-                if let Some(fdict) = font_obj.as_dict().cloned() {
-                    let info = self.parse_font_info(&fdict);
-                    fonts.insert(name, info);
-                }
-            }
-        }
-        fonts
-    }
-
-    fn load_page_xobjects(&mut self, resources: Option<&PdfObj>) -> HashMap<Vec<u8>, PdfObj> {
-        let mut out = HashMap::new();
-        let Some(res_dict) = resources.and_then(PdfObj::as_dict) else {
-            return out;
-        };
-        let Some(xo_entry) = res_dict.get(b"XObject".as_slice()).cloned() else {
-            return out;
-        };
-        let Some(xo_obj) = self.resolve(&xo_entry, 0) else {
-            return out;
-        };
-        let Some(xo_dict) = xo_obj.as_dict().cloned() else {
-            return out;
-        };
-        for (name, val) in xo_dict {
-            out.insert(name, val);
-        }
-        out
-    }
-
-    fn load_page_properties(&mut self, resources: Option<&PdfObj>) -> HashMap<Vec<u8>, PdfObj> {
-        let mut out = HashMap::new();
-        let Some(res_dict) = resources.and_then(PdfObj::as_dict) else {
-            return out;
-        };
-        let Some(props_entry) = res_dict.get(b"Properties".as_slice()).cloned() else {
-            return out;
-        };
-        let Some(props_obj) = self.resolve(&props_entry, 0) else {
-            self.saw_stream_error = true;
-            return out;
-        };
-        let Some(props_dict) = props_obj.as_dict().cloned() else {
-            return out;
-        };
-        for (name, val) in props_dict {
-            out.insert(name, val);
-        }
-        out
-    }
-
-    fn load_page_extgstates(
+    fn load_resource_subdict(
         &mut self,
         resources: Option<&PdfObj>,
-    ) -> HashMap<Vec<u8>, Option<FontInfo>> {
+        key: &[u8],
+        error_on_unresolved: bool,
+    ) -> HashMap<Vec<u8>, PdfObj> {
         let mut out = HashMap::new();
         let Some(res_dict) = resources.and_then(PdfObj::as_dict) else {
             return out;
         };
-        let Some(gs_entry) = res_dict.get(b"ExtGState".as_slice()).cloned() else {
+        let Some(entry) = res_dict.get(key).cloned() else {
             return out;
         };
-        let Some(gs_obj) = self.resolve(&gs_entry, 0) else {
-            self.saw_stream_error = true;
-            return out;
-        };
-        let Some(gs_dict) = gs_obj.as_dict().cloned() else {
-            return out;
-        };
-        for (name, val) in gs_dict {
-            let Some(entry_obj) = self.resolve(&val, 0) else {
+        let Some(obj) = self.resolve(&entry, 0) else {
+            if error_on_unresolved {
                 self.saw_stream_error = true;
-                continue;
-            };
-            let Some(entry_dict) = entry_obj.as_dict().cloned() else {
-                continue;
-            };
-            if let Some(font_entry) = entry_dict.get(b"Font".as_slice()).cloned() {
-                if let Some(PdfObj::Array(arr)) = self.resolve(&font_entry, 0) {
-                    if let Some(font_ref) = arr.first() {
-                        if let Some(font_obj) = self.resolve(font_ref, 0) {
-                            if let Some(fdict) = font_obj.as_dict().cloned() {
-                                out.insert(name, Some(self.parse_font_info(&fdict)));
-                                continue;
-                            }
-                        }
-                    }
-                }
-                self.saw_stream_error = true;
-            } else {
-                // Keep fontless local ExtGState entries so they shadow same-named page states.
-                out.insert(name, None);
             }
+            return out;
+        };
+        let Some(dict) = obj.as_dict().cloned() else {
+            return out;
+        };
+        for (name, val) in dict {
+            out.insert(name, val);
         }
         out
+    }
+
+    fn resolve_font_ref(&mut self, font_ref: &PdfObj) -> Option<FontInfo> {
+        if let PdfObj::Ref(num, _) = font_ref {
+            if let Some(cached) = self.font_cache.get(num) {
+                return Some(cached.clone());
+            }
+            let font_obj = self.resolve(font_ref, 0)?;
+            let fdict = font_obj.as_dict()?.clone();
+            let info = self.parse_font_info(&fdict);
+            self.font_cache.insert(*num, info.clone());
+            return Some(info);
+        }
+        let fdict = font_ref.as_dict()?.clone();
+        Some(self.parse_font_info(&fdict))
     }
 
     fn parse_font_info(&mut self, fdict: &BTreeMap<Vec<u8>, PdfObj>) -> FontInfo {
@@ -1109,10 +1041,10 @@ impl<'a> PdfDoc<'a> {
     fn interpret_content_stream(
         &mut self,
         stream: &[u8],
-        fonts: &ScopeMap<'_, FontInfo>,
+        fonts: &ScopeMap<'_, PdfObj>,
         xobjects: &ScopeMap<'_, PdfObj>,
         properties: &ScopeMap<'_, PdfObj>,
-        extgstates: &ScopeMap<'_, Option<FontInfo>>,
+        extgstates: &ScopeMap<'_, PdfObj>,
         form_depth: usize,
         initial_font: Option<FontInfo>,
         active_forms: &mut Vec<u32>,
@@ -1182,7 +1114,10 @@ impl<'a> PdfDoc<'a> {
                         b"Tf" => {
                             if operands.len() >= 2 {
                                 if let Some(fname) = operands[operands.len() - 2].as_name() {
-                                    current_font = fonts.get(fname).cloned();
+                                    current_font = fonts
+                                        .get(fname)
+                                        .cloned()
+                                        .and_then(|fref| self.resolve_font_ref(&fref));
                                 }
                             }
                         }
@@ -1383,19 +1318,25 @@ impl<'a> PdfDoc<'a> {
                                                     };
                                                     let local_fonts = form_res
                                                         .as_ref()
-                                                        .map(|res| self.load_page_fonts(Some(res)))
+                                                        .map(|res| self.load_resource_subdict(Some(res), b"Font", false))
                                                         .unwrap_or_default();
                                                     let local_xobjects = form_res
                                                         .as_ref()
-                                                        .map(|res| self.load_page_xobjects(Some(res)))
+                                                        .map(|res| {
+                                                            self.load_resource_subdict(Some(res), b"XObject", false)
+                                                        })
                                                         .unwrap_or_default();
                                                     let local_props = form_res
                                                         .as_ref()
-                                                        .map(|res| self.load_page_properties(Some(res)))
+                                                        .map(|res| {
+                                                            self.load_resource_subdict(Some(res), b"Properties", true)
+                                                        })
                                                         .unwrap_or_default();
                                                     let local_gs = form_res
                                                         .as_ref()
-                                                        .map(|res| self.load_page_extgstates(Some(res)))
+                                                        .map(|res| {
+                                                            self.load_resource_subdict(Some(res), b"ExtGState", false)
+                                                        })
                                                         .unwrap_or_default();
                                                     let form_fonts_overlay =
                                                         (!local_fonts.is_empty()).then(|| fonts.overlay(&local_fonts));
@@ -1442,8 +1383,33 @@ impl<'a> PdfDoc<'a> {
                         }
                         b"gs" => {
                             if let Some(gs_name) = operands.last().and_then(PdfObj::as_name) {
-                                if let Some(Some(font)) = extgstates.get(gs_name) {
-                                    current_font = Some(font.clone());
+                                if let Some(gs_ref) = extgstates.get(gs_name).cloned() {
+                                    match self.resolve(&gs_ref, 0) {
+                                        Some(PdfObj::Dict(entry_dict)) => {
+                                            if let Some(font_entry) =
+                                                entry_dict.get(b"Font".as_slice()).cloned()
+                                            {
+                                                let resolved_font = match self.resolve(&font_entry, 0)
+                                                {
+                                                    Some(PdfObj::Array(arr)) => arr
+                                                        .first()
+                                                        .and_then(|fref| self.resolve_font_ref(fref)),
+                                                    _ => None,
+                                                };
+                                                if let Some(font) = resolved_font {
+                                                    current_font = Some(font);
+                                                } else {
+                                                    self.saw_stream_error = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            self.saw_stream_error = true;
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
                         }
@@ -3454,6 +3420,37 @@ mod tests {
         let res_gs_shadow = extract_pdf(&pdf_gs_shadow, 10);
         assert!(res_gs_shadow.supported);
         assert_eq!(res_gs_shadow.text, "Release \u{20AC}");
+
+        // Unused ExtGState font referencing an unsupported filter must not poison the page.
+        let rle_cmap = b"\x00A\x80";
+        let mut rle_obj = format!(
+            "<< /Filter /RunLengthDecode /Length {} >>\nstream\n",
+            rle_cmap.len()
+        )
+        .into_bytes();
+        rle_obj.extend_from_slice(rle_cmap);
+        rle_obj.extend_from_slice(b"\nendstream");
+        let pdf_unused_gs = build_pdf(
+            &[
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+                concat!(
+                    "<< /Type /Page /Parent 2 0 R ",
+                    "/Resources << /Font << /F1 5 0 R >> /ExtGState << /GSUnused 8 0 R >> >> /Contents 4 0 R >>"
+                )
+                .as_bytes()
+                .to_vec(),
+                stream_obj(b"BT /F1 12 Tf /Span << /ActualText (Accessible label) >> BDC (Painted label) Tj EMC ET"),
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+                rle_obj,
+                b"<< /Type /Font /Subtype /Type1 /BaseFont /Custom /ToUnicode 6 0 R >>".to_vec(),
+                b"<< /Type /ExtGState /Font [7 0 R 12] >>".to_vec(),
+            ],
+            None,
+        );
+        let res_unused_gs = extract_pdf(&pdf_unused_gs, 10);
+        assert!(res_unused_gs.supported);
+        assert_eq!(res_unused_gs.text, "Accessible label");
 
         // Deeply nested page-tree branch reaching MAX_RECURSION must trigger fallback instead of dropping pages.
         let mut deep_objs = vec![
