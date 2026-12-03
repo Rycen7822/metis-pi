@@ -186,20 +186,25 @@ export class LspClient {
           : undefined,
       );
     }
-    const published = this.#publications.get(uri);
-    // Ignore a provisional empty publish, but preserve diagnostics that arrived before the pull.
-    const afterVersion = published?.diagnostics.length ? published.version - 1 : (published?.version ?? 0);
-    const response = await this.request("textDocument/diagnostic", {
-      textDocument: { uri },
-    });
-    const result = response.result as { items?: LspDiagnostic[] } | undefined;
-    const diagnostics = result?.items ?? [];
-    if (diagnostics.length > 0 || !this.#adapter.pullDiagnosticsGraceMs) return diagnostics;
-    return this.#publications.wait(uri, {
-      afterVersion,
-      diagnostics,
-      waitMs: this.#adapter.pullDiagnosticsGraceMs,
-    });
+    const unpin = this.#publications.pin(uri);
+    try {
+      const published = this.#publications.get(uri);
+      // Ignore a provisional empty publish, but preserve diagnostics that arrived before the pull.
+      const afterVersion = published?.diagnostics.length ? published.version - 1 : (published?.version ?? 0);
+      const response = await this.request("textDocument/diagnostic", {
+        textDocument: { uri },
+      });
+      const result = response.result as { items?: LspDiagnostic[] } | undefined;
+      const diagnostics = result?.items ?? [];
+      if (diagnostics.length > 0 || !this.#adapter.pullDiagnosticsGraceMs) return diagnostics;
+      return await this.#publications.wait(uri, {
+        afterVersion,
+        diagnostics,
+        waitMs: this.#adapter.pullDiagnosticsGraceMs,
+      });
+    } finally {
+      unpin();
+    }
   }
 
   async codeActions(uri: string, text: string, diagnostics: LspDiagnostic[], kind: string) {
