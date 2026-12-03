@@ -3,11 +3,11 @@
   "target": "x86_64-unknown-linux-musl",
   "source": {
     "root": "native/tools",
-    "baseRevision": "ffad129078031268b040538f43edcad57b8ffb8d",
-    "baseRef": "semantic-cpu-linux-x64-20261201.1-19-gffad129",
+    "baseRevision": "87d0b103fcf592f951305fef1700f5fe1a23076f",
+    "baseRef": "semantic-cpu-linux-x64-20261201.1-31-g87d0b10",
     "modified": true,
     "verification": "Requires a Git checkout containing native/tools; installed packages contain helper bytes only.",
-    "sha256": "e296430681b26648f6737f6ea0375c3cfc10a573ab947eb7a49cbfb9ac8928be",
+    "sha256": "2d27382dfef040f14074c5bd0a94bd028b3652a5c3119b4d1eff9a04a7cf31d2",
     "inputs": [
       {
         "path": "native/tools/Cargo.lock",
@@ -103,7 +103,7 @@
       },
       {
         "path": "native/tools/exec/output.rs",
-        "sha256": "9187da1aa48c0f20960a370b5673c8f6d20238047b2978bf46fb728caf9f8d12"
+        "sha256": "095a7ce16e4db52d65a74f5ec1726c2e93fdcfd16aa1aae3be0fcd240a6a23e5"
       },
       {
         "path": "native/tools/exec/protocol.rs",
@@ -143,7 +143,7 @@
   "assets": [
     {
       "path": "assets/native-tools/exec/linux-x64/exec_bridge",
-      "sha256": "aa35d1539846d28d7638f55d35c90b15193252f797a2a27221c149a713a6bc1f",
+      "sha256": "9d4cfec935ca161fb0ed407861e5d38c34c5d40cfa1d7212e4fe17bb5bcb6d28",
       "bytes": 1270608,
       "abi": {
         "machine": "x86-64",

@@ -84,7 +84,7 @@ enum SanitizerState {
 pub struct PipeSanitizer {
     state: SanitizerState,
     buf: String,
-    pending_cr: bool,
+    suppress_next_lf: bool,
 }
 
 impl Default for PipeSanitizer {
@@ -92,7 +92,7 @@ impl Default for PipeSanitizer {
         Self {
             state: SanitizerState::Normal,
             buf: String::new(),
-            pending_cr: false,
+            suppress_next_lf: false,
         }
     }
 }
@@ -129,10 +129,7 @@ impl PipeSanitizer {
             }
         }
         self.state = SanitizerState::Normal;
-        if self.pending_cr {
-            self.pending_cr = false;
-            out.push('\n');
-        }
+        self.suppress_next_lf = false;
         out
     }
 
@@ -291,21 +288,21 @@ impl PipeSanitizer {
             return;
         }
         if ch == '\r' {
-            if self.pending_cr {
-                out.push('\n');
-            }
-            self.pending_cr = true;
+            // Emit the normalized newline immediately so interleaved output on
+            // another stream (e.g. stderr) cannot overtake a trailing `\r`.
+            out.push('\n');
+            self.suppress_next_lf = true;
             return;
         }
         if ch == '\n' {
-            self.pending_cr = false;
+            if self.suppress_next_lf {
+                self.suppress_next_lf = false;
+                return;
+            }
             out.push('\n');
             return;
         }
-        if self.pending_cr {
-            self.pending_cr = false;
-            out.push('\n');
-        }
+        self.suppress_next_lf = false;
         out.push(ch);
     }
 }
@@ -517,13 +514,24 @@ mod tests {
     #[test]
     fn pipe_sanitizer_strips_ansi_control_and_normalizes_crlf_across_chunks() {
         let mut san = PipeSanitizer::default();
-        let mut out = String::new();
-        out.push_str(&san.push("FIRST\r"));
+        let first = san.push("FIRST\r");
+        assert_eq!(first, "FIRST\n", "trailing CR must emit newline immediately");
+        let mut out = first;
         out.push_str(&san.push("\n\x1b[31;1mRED\x1b[0m"));
         out.push_str(&san.push("\x1b]0;title\x07\x1b]8;;https://ex\x1b\\link"));
         out.push_str(&san.push("\x1bP1$rfoo\x1b\\ok\x00\x07\u{FFFA}\rbar\r"));
         out.push_str(&san.finish());
         assert_eq!(out, "FIRST\nREDlinkok\nbar\n");
+
+        // Interleaved stdout trailing CR + stderr line must preserve separate lines.
+        let mut stdout_san = PipeSanitizer::default();
+        let mut stderr_san = PipeSanitizer::default();
+        let mut merged = String::new();
+        merged.push_str(&stdout_san.push("OUT\r"));
+        merged.push_str(&stderr_san.push("ERR\n"));
+        merged.push_str(&stdout_san.finish());
+        merged.push_str(&stderr_san.finish());
+        assert_eq!(merged, "OUT\nERR\n");
     }
 
     #[test]

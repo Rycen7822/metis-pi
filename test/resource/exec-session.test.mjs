@@ -647,4 +647,25 @@ createInterface({ input: process.stdin }).on("line", line => {
       assert.ok(archived.includes("A".repeat(20_000)), "archive must retain full omitted live output");
     },
   );
+
+  test(
+    "trailing stdout carriage return emits newline before interleaved stderr arrives",
+    { timeout: 15_000 },
+    async (t) => {
+      const { manager } = nativeExec(t);
+      const script = [
+        "process.stdout.write('OUT\\r');",
+        "setTimeout(() => {",
+        "  process.stderr.write('ERR\\n');",
+        "  setTimeout(() => process.exit(0), 150);",
+        "}, 150);",
+      ].join(" ");
+      const result = await manager.exec(
+        command(script, { tty: false, yield_time_ms: 5_000 }),
+        process.cwd(),
+      );
+      assert.equal(result.exit_code, 0);
+      assert.equal(result.output, "OUT\nERR\n");
+    },
+  );
 });
