@@ -972,10 +972,11 @@ async function extractViaHttp(
 			"Sec-Fetch-User": "?1",
 			"Upgrade-Insecure-Requests": "1",
 		};
+		const hasDomainPolicy = domainPolicy.allow.length > 0 || domainPolicy.deny.length > 0;
 		const nativeRoute = !authProfile
 			&& !options?.fetch
 			&& !options?.lookup
-			&& !domainPolicy
+			&& !hasDomainPolicy
 			&& options?.mode !== "raw"
 			&& isUnpatchedGlobalFetch()
 			&& isNativeWebWorkerAvailable()

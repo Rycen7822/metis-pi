@@ -7667,7 +7667,7 @@ function expandQueryString(query) {
 }
 var extractModulePromise;
 async function fetchAllContent(urls, signal, options) {
-  const extractModule = await (extractModulePromise ??= import("./chunk-RKZMHGMG.js"));
+  const extractModule = await (extractModulePromise ??= import("./chunk-VQAZ4QBB.js"));
   return extractModule.fetchAllContent(urls, signal, options);
 }
 async function fetchUncoveredContent(urls, provided, fetchPages) {

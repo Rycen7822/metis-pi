@@ -348,3 +348,74 @@ test("AbortSignal cancels stalled native worker requests cleanly", {
 		await rm(root, { recursive: true, force: true });
 	}
 });
+
+test("extractContent uses native HTTP fetch when domainPolicy is empty and falls back to JS when rules are set", {
+	skip: !nativeBin && "metis_web_worker binary not configured via METIS_WEB_WORKER_BIN",
+}, async (t) => {
+	const body = `<!doctype html><html><head><title>Default Native Route</title></head><body><article><h1>Default Native Route</h1><p>${
+		"Native HTTP offload keeps response bodies out of Node heap when no domain policy rules apply. ".repeat(8)
+	}</p></article></body></html>`;
+	let serverHits = 0;
+	const server = http.createServer((_req, res) => {
+		serverHits += 1;
+		res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+		res.end(body);
+	});
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => server.close());
+	const url = `http://127.0.0.1:${server.address().port}/article`;
+
+	const runCase = async (config) => {
+		const root = await mkdtemp(join(tmpdir(), "pi-native-route-"));
+		await writeFile(join(root, "metis-pi.toml"), stringify({ webAccess: config }));
+		try {
+			const cleanEnv = { ...process.env };
+			for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"]) {
+				delete cleanEnv[k];
+			}
+			const child = spawn(process.execPath, ["--input-type=module"], {
+				stdio: ["pipe", "pipe", "pipe"],
+				env: {
+					...cleanEnv,
+					HOME: root,
+					USERPROFILE: root,
+					PI_CODING_AGENT_DIR: root,
+					METIS_WEB_WORKER_BIN: nativeBin,
+				},
+			});
+			let stdout = "";
+			let stderr = "";
+			child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
+			child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+			child.stdin.end(`
+				import dc from "node:diagnostics_channel";
+				let undiciRequests = 0;
+				dc.subscribe("undici:request:create", () => { undiciRequests += 1; });
+				const { extractContent } = await import(${JSON.stringify(extractUrl)});
+				const res = await extractContent(${JSON.stringify(url)});
+				console.log(JSON.stringify({ title: res.title, error: res.error, undiciRequests }));
+			`);
+			const [status] = await once(child, "exit");
+			return { status, stdout, stderr };
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	};
+
+	const openChild = await runCase({ ssrf: { allowRanges: ["127.0.0.0/8"] } });
+	assert.equal(openChild.status, 0, openChild.stderr || openChild.stdout);
+	const openOut = JSON.parse(openChild.stdout.trim().split("\n").pop());
+	assert.equal(openOut.error, null);
+	assert.equal(openOut.title, "Default Native Route");
+	assert.equal(openOut.undiciRequests, 0, "default empty domainPolicy must offload HTTP fetch to metis_web_worker");
+	assert.equal(serverHits, 1);
+
+	const restrictedChild = await runCase({
+		ssrf: { allowRanges: ["127.0.0.0/8"] },
+		fetchContent: { domainPolicy: { allow: ["example.com"] } },
+	});
+	assert.equal(restrictedChild.status, 0, restrictedChild.stderr || restrictedChild.stdout);
+	const restrictedOut = JSON.parse(restrictedChild.stdout.trim().split("\n").pop());
+	assert.match(restrictedOut.error ?? "", /allowlist|domain|not allowed/i);
+	assert.equal(serverHits, 1, "restricted domainPolicy must stay on JS path and block before contacting server");
+});

@@ -10346,7 +10346,8 @@ async function extractViaHttp(url, timeoutMs, signal, options, preferMarkdown = 
       "Sec-Fetch-User": "?1",
       "Upgrade-Insecure-Requests": "1"
     };
-    const nativeRoute = !authProfile && !options?.fetch && !options?.lookup && !domainPolicy && options?.mode !== "raw" && isUnpatchedGlobalFetch() && isNativeWebWorkerAvailable() ? resolveNativeHttpProxy(url, options?.proxy, ssrf.trustEnvProxy) : { supported: false };
+    const hasDomainPolicy = domainPolicy.allow.length > 0 || domainPolicy.deny.length > 0;
+    const nativeRoute = !authProfile && !options?.fetch && !options?.lookup && !hasDomainPolicy && options?.mode !== "raw" && isUnpatchedGlobalFetch() && isNativeWebWorkerAvailable() ? resolveNativeHttpProxy(url, options?.proxy, ssrf.trustEnvProxy) : { supported: false };
     if (nativeRoute.supported) {
       const nativeFetch = await fetchAndExtractWithNativeWorker(
         {
