@@ -411,6 +411,10 @@ impl NativeOutputArchive {
         self.pending.shrink_to_fit();
     }
 
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     pub fn snapshot(&self) -> ArchiveSnapshot {
         let error = if self.failed {
             Some(if self.created_path.is_some() {

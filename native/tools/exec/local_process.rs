@@ -14,6 +14,7 @@ use crate::protocol::{
 use crate::{ExecServerError, ProcessId};
 
 const DEFAULT_ARCHIVE_THRESHOLD_BYTES: usize = 32 * 1024;
+const MAX_EXITED_ARCHIVES: usize = 512;
 
 const RETAINED_OUTPUT_BYTES_PER_PROCESS: usize = 8 * 1024 * 1024;
 #[cfg(test)]
@@ -48,8 +49,59 @@ enum ProcessEntry {
     Running(Box<RunningProcess>),
 }
 
+struct ExitedArchives {
+    entries: HashMap<ProcessId, NativeOutputArchive>,
+    order: VecDeque<ProcessId>,
+}
+
+impl Default for ExitedArchives {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+}
+
+impl ExitedArchives {
+    fn insert(&mut self, process_id: ProcessId, archive: NativeOutputArchive) {
+        if self.entries.insert(process_id.clone(), archive).is_some() {
+            self.order.retain(|id| id != &process_id);
+        }
+        self.order.push_back(process_id);
+        while self.entries.len() > MAX_EXITED_ARCHIVES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(mut evicted) = self.entries.remove(&oldest) {
+                evicted.close();
+            }
+        }
+    }
+
+    fn get_mut(&mut self, process_id: &ProcessId) -> Option<&mut NativeOutputArchive> {
+        self.entries.get_mut(process_id)
+    }
+
+    fn remove(&mut self, process_id: &ProcessId) -> Option<NativeOutputArchive> {
+        let removed = self.entries.remove(process_id);
+        if removed.is_some() {
+            self.order.retain(|id| id != process_id);
+        }
+        removed
+    }
+
+    fn clear(&mut self) {
+        for (_, mut archive) in self.entries.drain() {
+            archive.close();
+        }
+        self.order.clear();
+    }
+}
+
 struct Inner {
     processes: Mutex<HashMap<ProcessId, ProcessEntry>>,
+    exited_archives: Mutex<ExitedArchives>,
 }
 
 #[derive(Clone, Default)]
@@ -61,6 +113,7 @@ impl Default for Inner {
     fn default() -> Self {
         Self {
             processes: Mutex::new(HashMap::new()),
+            exited_archives: Mutex::new(ExitedArchives::default()),
         }
     }
 }
@@ -69,6 +122,7 @@ impl LocalProcess {
     pub async fn shutdown(&self) {
         let remaining = {
             let mut processes = self.inner.processes.lock().await;
+            self.inner.exited_archives.lock().await.clear();
             processes
                 .drain()
                 .filter_map(|(_, process)| match process {
@@ -92,6 +146,9 @@ impl LocalProcess {
                 return Err(ExecServerError::Message(format!(
                     "process {process_id} already exists"
                 )));
+            }
+            if let Some(mut stale) = self.inner.exited_archives.lock().await.remove(&process_id) {
+                stale.close();
             }
             process_map.insert(process_id.clone(), ProcessEntry::Starting);
         }
@@ -345,45 +402,72 @@ impl LocalProcess {
         &self,
         params: ArchiveParams,
     ) -> Result<ArchiveResponse, ExecServerError> {
+        let apply_action = |archive: &mut NativeOutputArchive,
+                            action: ArchiveAction,
+                            incomplete_reason: Option<String>| {
+            if let Some(reason) = incomplete_reason {
+                archive.mark_incomplete(reason);
+            }
+            match action {
+                ArchiveAction::Preserve => {
+                    archive.preserve();
+                    archive.close();
+                }
+                ArchiveAction::PreserveOpen => {
+                    archive.preserve();
+                }
+                ArchiveAction::Close => {
+                    archive.close();
+                }
+                ArchiveAction::Status => {}
+            }
+            let snap = archive.snapshot();
+            ArchiveResponse {
+                path: snap.path,
+                bytes: snap.bytes,
+                complete: snap.complete,
+                error: snap.error,
+            }
+        };
+
+        // Hold `processes` while checking `exited_archives` (matching eviction's lock order)
+        // so a concurrent eviction cannot move the archive between the two lookups.
         let mut process_map = self.inner.processes.lock().await;
-        let Some(ProcessEntry::Running(process)) = process_map.get_mut(&params.process_id) else {
-            return Ok(ArchiveResponse {
-                path: None,
-                bytes: 0,
-                complete: true,
-                error: None,
-            });
-        };
-        let Some(archive) = process.archive.as_mut() else {
-            return Ok(ArchiveResponse {
-                path: None,
-                bytes: 0,
-                complete: true,
-                error: None,
-            });
-        };
-        if let Some(reason) = params.incomplete_reason {
-            archive.mark_incomplete(reason);
+        if let Some(ProcessEntry::Running(process)) = process_map.get_mut(&params.process_id) {
+            let Some(archive) = process.archive.as_mut() else {
+                return Ok(ArchiveResponse {
+                    path: None,
+                    bytes: 0,
+                    complete: true,
+                    error: None,
+                });
+            };
+            return Ok(apply_action(archive, params.action, params.incomplete_reason));
         }
+
+        let mut exited = self.inner.exited_archives.lock().await;
+        drop(process_map);
         match params.action {
-            ArchiveAction::Preserve => {
-                archive.preserve();
-                archive.close();
+            ArchiveAction::Preserve | ArchiveAction::Close => {
+                if let Some(mut archive) = exited.remove(&params.process_id) {
+                    return Ok(apply_action(
+                        &mut archive,
+                        params.action,
+                        params.incomplete_reason,
+                    ));
+                }
             }
-            ArchiveAction::PreserveOpen => {
-                archive.preserve();
+            ArchiveAction::PreserveOpen | ArchiveAction::Status => {
+                if let Some(archive) = exited.get_mut(&params.process_id) {
+                    return Ok(apply_action(archive, params.action, params.incomplete_reason));
+                }
             }
-            ArchiveAction::Close => {
-                archive.close();
-            }
-            ArchiveAction::Status => {}
         }
-        let snap = archive.snapshot();
         Ok(ArchiveResponse {
-            path: snap.path,
-            bytes: snap.bytes,
-            complete: snap.complete,
-            error: snap.error,
+            path: None,
+            bytes: 0,
+            complete: true,
+            error: None,
         })
     }
 }
@@ -532,13 +616,28 @@ async fn maybe_emit_closed(process_id: ProcessId, inner: Arc<Inner>) {
     tokio::spawn(async move {
         tokio::time::sleep(EXITED_PROCESS_RETENTION).await;
         let mut processes = inner.processes.lock().await;
-        match processes.entry(process_id) {
+        let retained_archive = match processes.entry(process_id.clone()) {
             Entry::Occupied(entry) => {
                 if matches!(entry.get(), ProcessEntry::Running(process) if process.closed) {
-                    entry.remove();
+                    match entry.remove() {
+                        ProcessEntry::Running(mut process) => process
+                            .archive
+                            .take()
+                            .filter(|archive| !archive.is_closed()),
+                        ProcessEntry::Starting => None,
+                    }
+                } else {
+                    None
                 }
             }
-            Entry::Vacant(_) => {}
+            Entry::Vacant(_) => None,
+        };
+        if let Some(archive) = retained_archive {
+            inner
+                .exited_archives
+                .lock()
+                .await
+                .insert(process_id, archive);
         }
     });
 }
@@ -930,6 +1029,120 @@ mod tests {
             std::fs::read_to_string(&archive_path).unwrap(),
             "FIRST_CHUNK\nSECOND_CHUNK\n"
         );
+        backend.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn retains_pending_archive_past_exited_process_eviction_until_finalized() {
+        let dir = std::env::temp_dir().join(format!(
+            "exec-bridge-evicted-archive-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let preserve_path = dir.join("preserved.log");
+        let close_path = dir.join("closed.log");
+        let backend = LocalProcess::default();
+        let chunk = "0123456789abcdef".repeat(12) + "ABCDEFGH"; // 200 bytes
+        let expected = chunk.repeat(100); // 20_000 bytes (< 40_000 threshold)
+        let cmd = concat!(
+            "s=\"$CHUNK$CHUNK$CHUNK$CHUNK$CHUNK$CHUNK$CHUNK$CHUNK$CHUNK$CHUNK\"; ",
+            "printf '%s%s%s%s%s%s%s%s%s%s' ",
+            "\"$s\" \"$s\" \"$s\" \"$s\" \"$s\" \"$s\" \"$s\" \"$s\" \"$s\" \"$s\""
+        );
+        let mut env = HashMap::new();
+        env.insert("CHUNK".to_string(), chunk);
+
+        for (id, path) in [
+            ("evicted-preserve", &preserve_path),
+            ("evicted-close", &close_path),
+        ] {
+            let process_id = ProcessId::from(id);
+            backend
+                .exec(ExecParams {
+                    process_id: process_id.clone(),
+                    argv: vec!["sh".to_string(), "-c".to_string(), cmd.to_string()],
+                    cwd: std::env::current_dir().unwrap(),
+                    env: env.clone(),
+                    tty: false,
+                    pipe_stdin: false,
+                    arg0: None,
+                    sanitize_pipe: true,
+                    archive_path: Some(path.clone()),
+                    archive_threshold_bytes: Some(40_000),
+                })
+                .await
+                .unwrap();
+
+            let mut cursor = 0;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let resp = backend
+                        .exec_read(ReadParams {
+                            process_id: process_id.clone(),
+                            after_seq: Some(cursor),
+                            max_bytes: None,
+                            wait_ms: Some(100),
+                        })
+                        .await
+                        .unwrap();
+                    cursor = resp.next_seq.saturating_sub(1);
+                    if resp.closed {
+                        break;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        // Wait past EXITED_PROCESS_RETENTION (25ms in tests) until both processes are evicted.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if backend.inner.processes.lock().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!preserve_path.exists());
+        assert!(!close_path.exists());
+
+        let preserved = backend
+            .exec_archive(ArchiveParams {
+                process_id: ProcessId::from("evicted-preserve"),
+                action: ArchiveAction::Preserve,
+                incomplete_reason: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            preserved.path.as_deref(),
+            Some(preserve_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(preserved.bytes, expected.len() as u64);
+        assert!(preserved.complete);
+        assert_eq!(std::fs::read_to_string(&preserve_path).unwrap(), expected);
+
+        let closed = backend
+            .exec_archive(ArchiveParams {
+                process_id: ProcessId::from("evicted-close"),
+                action: ArchiveAction::Close,
+                incomplete_reason: None,
+            })
+            .await
+            .unwrap();
+        assert!(closed.path.is_none());
+        assert!(!close_path.exists());
+
+        {
+            let exited = backend.inner.exited_archives.lock().await;
+            assert!(exited.entries.is_empty());
+            assert!(exited.order.is_empty());
+        }
+
         backend.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
