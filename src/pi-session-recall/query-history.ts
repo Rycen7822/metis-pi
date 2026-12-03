@@ -7,6 +7,8 @@ import { readSessionLines } from "./session-file.ts";
 const INDEXED_SESSION_VERSION = 3;
 const INDEX_THRESHOLD = 1024 * 1024;
 const BLOCK_BYTES = 1024 * 1024;
+// Pi's default inline image cap is 4.5 MiB of base64; leave room for the JSONL wrapper.
+const MAX_RECORD_BYTES = 5 * 1024 * 1024;
 const MAX_RECORDS = 100_000;
 const MAX_ID_UNITS = 128;
 const CONTEXT_TYPES = new Set(["compaction", "branch_summary", "custom_message"]);
@@ -57,15 +59,20 @@ function recordKind(type: string, message: unknown): RecordRef["kind"] | undefin
 	throw new UnsupportedHistory();
 }
 
-/** Carry the unfinished record in the same buffer; one extra byte admits LF after an exact-limit record. */
 async function* readRecords(file: FileHandle, size: number, signal?: AbortSignal) {
-	const buffer = Buffer.allocUnsafe(BLOCK_BYTES + 1);
+	let buffer = Buffer.allocUnsafe(BLOCK_BYTES);
 	let offset = 0;
 	let pending = 0;
 	while (offset + pending < size) {
 		signal?.throwIfAborted();
+		if (pending === buffer.length) {
+			// Grow only for a single long record. Reserve one extra byte for its LF.
+			const expanded = Buffer.allocUnsafe(Math.min(buffer.length * 2, MAX_RECORD_BYTES + 1));
+			buffer.copy(expanded);
+			buffer = expanded;
+		}
 		const position = offset + pending;
-		const length = Math.min(buffer.length - pending, size - position);
+		const length = Math.min(BLOCK_BYTES, buffer.length - pending, size - position);
 		const { bytesRead } = await file.read(buffer, pending, length, position);
 		signal?.throwIfAborted();
 		if (!bytesRead) throw new UnsupportedHistory();
@@ -76,7 +83,7 @@ async function* readRecords(file: FileHandle, size: number, signal?: AbortSignal
 			start = lf + 1;
 		}
 		pending = chunk.length - start;
-		if (pending > BLOCK_BYTES) throw new UnsupportedHistory();
+		if (pending > MAX_RECORD_BYTES) throw new UnsupportedHistory();
 		if (start && pending) chunk.copyWithin(0, start);
 		offset += start;
 	}
@@ -120,7 +127,7 @@ async function indexBranch(file: FileHandle, size: number, signal?: AbortSignal)
 
 /** Project only selected offsets. Reuse read-ahead for adjacent branch records. */
 async function readBranch(file: FileHandle, branch: RecordRef[], size: number, signal?: AbortSignal): Promise<QueryHistory> {
-	const buffer = Buffer.allocUnsafe(BLOCK_BYTES);
+	let buffer = Buffer.allocUnsafe(BLOCK_BYTES);
 	let bufferStart = -1;
 	let bytesRead = 0;
 	let messageCount = 0;
@@ -131,11 +138,12 @@ async function readBranch(file: FileHandle, branch: RecordRef[], size: number, s
 		if (ref.kind === "toolResult") continue;
 		const { offset, length } = ref;
 		if (offset < bufferStart || offset + length > bufferStart + bytesRead) {
+			if (length > buffer.length) buffer = Buffer.allocUnsafe(length);
 			bufferStart = offset;
 			bytesRead = 0;
 			while (bytesRead < length) {
 				const position = offset + bytesRead;
-				const count = Math.min(buffer.length - bytesRead, size - position);
+				const count = Math.min(BLOCK_BYTES, buffer.length - bytesRead, size - position);
 				const read = await file.read(buffer, bytesRead, count, position);
 				signal?.throwIfAborted();
 				if (!read.bytesRead) throw new UnsupportedHistory();

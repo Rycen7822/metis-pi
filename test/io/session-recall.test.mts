@@ -482,8 +482,15 @@ test("a large historical query keeps branch order, tool calls and pre-compaction
       { type: "toolCall", id: "call-1", name: "read", arguments: { path: "evidence.txt" } },
     ],
   });
-  manager.appendMessage({ role: "toolResult", toolCallId: "call-1", toolName: "read", isError: false, timestamp: 0,
-    content: [{ type: "text", text: "TOOL_BODY ñ\n" + '"\\\t\n'.repeat(87_500) }] });
+  const screenshot = Buffer.alloc(800 * 1024, 123).toString("base64");
+  assert.ok(screenshot.length > 1024 * 1024);
+  manager.appendMessage({
+    role: "toolResult", toolCallId: "call-1", toolName: "read", isError: false, timestamp: 0,
+    content: [
+      { type: "text", text: 'TOOL_BODY ñ\n"\\t\n' },
+      { type: "image", mimeType: "image/png", data: screenshot },
+    ],
+  });
   manager.appendCompaction("NATIVE_SUMMARY", kept, 12345);
   for (const excludeFromContext of [false, true]) {
     manager.appendMessage({
@@ -500,10 +507,11 @@ test("a large historical query keeps branch order, tool calls and pre-compaction
   assert.ok(original.length > 1024 * 1024);
   assert.notEqual(original.at(-1), 10, "opening with the writable SDK loader could append a newline");
   if (process.platform === "linux") {
-    t.mock.method(SessionManager, "inMemory", () => assert.fail("ordinary shell messages must not trigger full history loading"));
+    t.mock.method(SessionManager, "inMemory", () => assert.fail("ordinary shell and image records must not trigger full history loading"));
   }
   const result = await tool.execute("large", { action: "query", params: { sessionPath, question: "What changed?" } },
     undefined, undefined, ctx);
+  assert.equal(result.details.error, undefined);
   assert.equal(result.details.messageCount, 6, "the branch count includes tool and shell messages but not summaries");
   assert.equal(result.details.wasWindowed, false, "discarded bodies must not consume provider input budget");
   assert.equal(captured.length, 1);
@@ -511,6 +519,7 @@ test("a large historical query keeps branch order, tool calls and pre-compaction
   assert.match(text, /SHARED_ORIGINAL 𠮷🙂[\s\S]+BRANCH_SUMMARY[\s\S]+VISIBLE_ASSISTANT[\s\S]+read\(path="evidence\.txt"\)/);
   assert.match(text, /evidence\.txt[\s\S]+NATIVE_SUMMARY[\s\S]+VISIBLE_SHELL[\s\S]+LATEST_STATE[\s\S]+CUSTOM_TEXT/);
   assert.doesNotMatch(text, /ABANDONED_BODY|PRIVATE_THOUGHT|PRIVATE_SHELL|TOOL_BODY/);
+  assert.ok(!text.includes(screenshot.slice(0, 64)), "the image does not leak into the model prompt");
   assert.deepEqual(readFileSync(sessionPath), original);
 });
 
