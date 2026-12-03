@@ -362,14 +362,20 @@ function resourceTools(servers: () => McpServerSession[], exposure: "direct" | "
           : { content: [{ type: "text", text: JSON.stringify(value) }] },
       );
       const fullOutputPath = (result.details as { fullOutputPath?: string }).fullOutputPath;
+      const prunedBlocks = ((result.structuredContent as { content?: ContentBlock[] }).content ?? []);
       const structuredValue =
         index === 2 && fullOutputPath
           ? {
-              contents: mappedItems.map((item) => {
-                const record = item as Record<string, unknown>;
-                return typeof record.text === "string" && record.text.length > MAX_SPILL_BLOCK_CHARS
-                  ? { ...record, text: pruneTextForSpill(record.text, fullOutputPath) }
-                  : record;
+              contents: mappedItems.map((item, i) => {
+                const block = prunedBlocks[i];
+                if (block?.type === "resource") {
+                  const { _meta, icons: _icons, ...resource } = block.resource as typeof block.resource & {
+                    _meta?: unknown;
+                    icons?: unknown;
+                  };
+                  return resource;
+                }
+                return item;
               }),
             }
           : value;

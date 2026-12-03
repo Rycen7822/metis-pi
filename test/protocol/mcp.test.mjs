@@ -400,3 +400,70 @@ test("convertResult spills large JSON resource blobs to standalone files and pre
   const svgResource = converted.structuredContent.content[2].resource;
   assert.equal(svgResource.blob, svgBlob, "image/svg+xml blob must remain untouched");
 });
+
+test("read_mcp_resource preserves per-resource standalone archive paths and strips metadata", async (t) => {
+  const firstJson = JSON.stringify({ part: 1, rows: Array.from({ length: 240 }, (_, i) => ({ id: i, v: "a".repeat(64) })) });
+  const secondJson = JSON.stringify({ part: 2, rows: Array.from({ length: 240 }, (_, i) => ({ id: i, v: "b".repeat(64) })) });
+  const blobJson = JSON.stringify({ part: 3, rows: Array.from({ length: 240 }, (_, i) => ({ id: i, v: "c".repeat(64) })) });
+  const jsonBlob = Buffer.from(blobJson, "utf8").toString("base64");
+  const svgBlob = Buffer.from(`<svg>${"<rect/>".repeat(700)}</svg>`, "utf8").toString("base64");
+
+  const registered = new Map();
+  let active = [];
+  const fakePi = {
+    getAllTools: () => [...registered.values()],
+    registerTool: (def) => registered.set(def.name, def),
+    getActiveTools: () => active,
+    setActiveTools: (names) => {
+      active = names;
+    },
+  };
+  const fakeServer = {
+    closed: false,
+    cached: false,
+    scope: "global",
+    entry: { name: "docs", config: { exposure: "direct" } },
+    catalog: { tools: [], hasResources: true, resources: [] },
+    resource: async (method) => {
+      assert.equal(method, "resources/read");
+      return {
+        contents: [
+          { uri: "docs://one.json", mimeType: "application/json", text: firstJson, _meta: { hidden: true }, icons: [] },
+          { uri: "docs://two.json", mimeType: "application/json", text: secondJson, _meta: { hidden: true } },
+          { uri: "docs://three.json", mimeType: "application/json", blob: jsonBlob, icons: [] },
+          { uri: "docs://plot.svg", mimeType: "image/svg+xml", blob: svgBlob },
+        ],
+      };
+    },
+  };
+
+  syncTools(fakePi, [fakeServer], new Map());
+  const readTool = registered.get("read_mcp_resource");
+  assert.ok(readTool, "expected read_mcp_resource to be registered");
+
+  const res = await readTool.execute("call-1", { server: "docs", uri: "docs://bundle" });
+  const fullOutputPath = res.details.fullOutputPath;
+  assert.ok(fullOutputPath, "expected combined fullOutputPath for >20 KiB resource read");
+  t.after(() => rmSync(fullOutputPath, { force: true }));
+
+  const contents = res.structuredContent.contents;
+  assert.equal(contents.length, 4);
+
+  const expectedPayloads = [firstJson, secondJson, blobJson];
+  const seenPaths = new Set([fullOutputPath]);
+  for (let i = 0; i < 3; i++) {
+    const item = contents[i];
+    assert.equal("_meta" in item, false, "must strip _meta from structured resource");
+    assert.equal("icons" in item, false, "must strip icons from structured resource");
+    assert.equal("blob" in item, false, "pruned text-like resource must not keep raw blob");
+    const match = /full output: ([^\]]+)\]/.exec(item.text);
+    assert.ok(match, `expected standalone archive path in contents[${i}].text`);
+    const resourcePath = match[1];
+    t.after(() => rmSync(resourcePath, { force: true }));
+    assert.equal(seenPaths.has(resourcePath), false, `contents[${i}] must have a distinct standalone archive path`);
+    seenPaths.add(resourcePath);
+    assert.deepEqual(JSON.parse(readFileSync(resourcePath, "utf8")), JSON.parse(expectedPayloads[i]));
+  }
+
+  assert.equal(contents[3].blob, svgBlob, "image/svg+xml blob must remain untouched in read_mcp_resource");
+});
