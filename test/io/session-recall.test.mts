@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { existsSync, mkdirSync, readFileSync, ReadStream, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, ReadStream, writeFileSync } from "node:fs";
+import { open, type FileHandle } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -465,4 +466,100 @@ test("historical Recall follows the original current leaf instead of mixing aban
   assert.match(text, /SHARED_SETUP/);
   assert.match(text, /CURRENT_BRANCH_RECORD/);
   assert.doesNotMatch(text, /ABANDONED_BRANCH_RECORD/);
+});
+
+test("a large historical query keeps branch order, tool calls and pre-compaction evidence but omits unused bodies", async t => {
+  const { sessions, tool, ctx, captured } = await queryFixture(t, 4096);
+  const manager = SessionManager.inMemory(sessions);
+  const shared = manager.appendMessage({ role: "user", content: "SHARED_ORIGINAL 𠮷🙂", timestamp: 0 });
+  manager.appendMessage({ role: "user", content: "ABANDONED_BODY " + "x".repeat(450_000), timestamp: 0 });
+  manager.branchWithSummary(shared, "BRANCH_SUMMARY");
+  const kept = manager.appendMessage({
+    ...assistant(ctx.model!, "VISIBLE_ASSISTANT"),
+    content: [
+      { type: "thinking", thinking: "PRIVATE_THOUGHT " + "x".repeat(200_000) },
+      { type: "text", text: "VISIBLE_ASSISTANT" },
+      { type: "toolCall", id: "call-1", name: "read", arguments: { path: "evidence.txt" } },
+    ],
+  });
+  manager.appendMessage({ role: "toolResult", toolCallId: "call-1", toolName: "read", isError: false, timestamp: 0,
+    content: [{ type: "text", text: "TOOL_BODY ñ\n" + '"\\\t\n'.repeat(87_500) }] });
+  manager.appendCompaction("NATIVE_SUMMARY", kept, 12345);
+  manager.appendMessage({ role: "user", content: "LATEST_STATE", timestamp: 0 });
+  manager.appendCustomMessageEntry("test-message", "CUSTOM_TEXT", true);
+  manager.appendCustomEntry("test-tail", { displayOnly: true });
+
+  const sessionPath = saveSession(sessions, "large-branch-query", manager);
+  const original = readFileSync(sessionPath);
+  assert.ok(original.length > 1024 * 1024);
+  assert.notEqual(original.at(-1), 10, "opening with the writable SDK loader could append a newline");
+  const result = await tool.execute("large", { action: "query", params: { sessionPath, question: "What changed?" } },
+    undefined, undefined, ctx);
+  assert.equal(result.details.messageCount, 4, "the branch count includes the tool result but not the summary");
+  assert.equal(result.details.wasWindowed, false, "discarded bodies must not consume provider input budget");
+  assert.equal(captured.length, 1);
+  const text = messageText(captured[0]!.context.messages.find(message => message.role === "user")!);
+  assert.match(text, /SHARED_ORIGINAL 𠮷🙂[\s\S]+BRANCH_SUMMARY[\s\S]+VISIBLE_ASSISTANT[\s\S]+read\(path="evidence\.txt"\)/);
+  assert.match(text, /evidence\.txt[\s\S]+NATIVE_SUMMARY[\s\S]+LATEST_STATE[\s\S]+CUSTOM_TEXT/);
+  assert.doesNotMatch(text, /ABANDONED_BODY|PRIVATE_THOUGHT|TOOL_BODY/);
+  assert.deepEqual(readFileSync(sessionPath), original);
+});
+
+test("cancelling a large Recall query during a positional read closes its file without any provider call", async t => {
+  if (process.platform !== "linux") return t.skip("positional query reader is Linux-only");
+  const { sessions, tool, ctx, captured } = await queryFixture(t);
+  const sessionPath = sessionFile(sessions, "large-cancel-query", ["a".repeat(600_000), "b".repeat(600_000)]);
+  const controller = new AbortController();
+  const sample = await open(sessionPath, "r");
+  await sample.close();
+  const files: FileHandle = Object.getPrototypeOf(sample);
+  const read = files.read;
+  let opened: FileHandle | undefined;
+  t.mock.method(files, "read", async function (this: FileHandle, ...args: unknown[]) {
+    opened = this;
+    controller.abort(new Error("cancel during the positional query read"));
+    return Reflect.apply(read, this, args);
+  });
+  const result = await tool.execute("large-cancel", { action: "query", params: { sessionPath, question: "What changed?" } },
+    controller.signal, undefined, ctx);
+  assert.equal(result.details.cancelled, true);
+  assert.ok(opened, "the large-reader arm actually reached file I/O");
+  assert.equal(opened.fd, -1);
+  assert.equal(captured.length, 0);
+});
+
+test("a large query whose file is appended during indexing falls back to the latest branch", async t => {
+  if (process.platform !== "linux") return t.skip("positional query reader is Linux-only");
+  const { sessions, tool, ctx, captured } = await queryFixture(t, 4096);
+  const manager = SessionManager.inMemory(sessions);
+  const shared = manager.appendMessage({ role: "user", content: "SHARED_ROOT", timestamp: 0 });
+  manager.appendMessage({ role: "user", content: "STALE_LEAF " + "x".repeat(600_000), timestamp: 0 });
+  manager.appendMessage({ role: "user", content: "STALE_TAIL " + "x".repeat(600_000), timestamp: 0 });
+  const sessionPath = saveSession(sessions, "large-changing-query", manager);
+  const original = readFileSync(sessionPath, "utf8");
+  manager.branch(shared);
+  manager.appendMessage({ role: "user", content: "APPENDED_LEAF", timestamp: 0 });
+  const append = "\n" + JSON.stringify(manager.getEntries().at(-1));
+  const sample = await open(sessionPath, "r");
+  await sample.close();
+  const files: FileHandle = Object.getPrototypeOf(sample);
+  const read = files.read;
+  let changed = false;
+  t.mock.method(files, "read", async function (this: FileHandle, ...args: unknown[]) {
+    const result = await Reflect.apply(read, this, args);
+    if (!changed) {
+      appendFileSync(sessionPath, append);
+      changed = true;
+    }
+    return result;
+  });
+  const result = await tool.execute("read-changing", { action: "query", params: { sessionPath, question: "What changed?" } },
+    undefined, undefined, ctx);
+  assert.ok(changed, "append occurred during positional I/O, not before query");
+  assert.equal(result.details.messageCount, 2);
+  assert.equal(captured.length, 1);
+  const text = messageText(captured[0]!.context.messages.find(message => message.role === "user")!);
+  assert.match(text, /SHARED_ROOT[\s\S]+APPENDED_LEAF/);
+  assert.doesNotMatch(text, /STALE_LEAF|STALE_TAIL/);
+  assert.equal(readFileSync(sessionPath, "utf8"), original + append);
 });

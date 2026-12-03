@@ -46,7 +46,7 @@ function stubTracker(t: TestContext, lines: Record<string, number> = {}, interva
 }
 
 for (const [name, rev, format, expectedRev] of [
-  ["resolved HEAD", "abc123", undefined, "abc123"],
+  ["resolved HEAD", "abc123", undefined, "abc123^{commit}"],
   ["unborn SHA-1", undefined, "sha1", "4b825dc642cb6eb9a060e54bf8d69288fbee4904"],
   ["unborn SHA-256", undefined, "sha256", "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321"],
   ["failed format query", undefined, undefined, undefined],
@@ -67,7 +67,7 @@ for (const [name, rev, format, expectedRev] of [
   assert.equal(result.kind, expectedRev ? "sample" : "error");
   assert.deepEqual(seen, [
     ...(rev ? [] : ["rev-parse --show-object-format"]),
-    ...(expectedRev ? [`diff --numstat -z --no-ext-diff --no-textconv ${expectedRev}`, "ls-files --others --exclude-standard -z"] : []),
+    ...(expectedRev ? [`diff --numstat -z --no-ext-diff --no-textconv ${expectedRev} --`, "ls-files --others --exclude-standard -z"] : []),
   ], "unresolved formats never guess an algorithm or run diff");
   if (result.kind === "sample") {
     assert.deepEqual([...result.sample.tracked], [

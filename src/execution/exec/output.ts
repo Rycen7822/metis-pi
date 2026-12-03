@@ -98,12 +98,16 @@ function outputSince(
   const endOffset = session.buffer.endOffset;
   const retainedStart = Math.max(offset, session.buffer.startOffset);
   // Include one extra code unit so truncateOutput preserves its surrogate boundary rule.
-  const startOffset = Math.max(retainedStart, endOffset - maxCharsForTokens(maxOutputTokens) - 1);
+  const startOffset = Math.max(retainedStart, session.buffer.retainedEndOffset - maxCharsForTokens(maxOutputTokens) - 1);
   const text = session.buffer.slice(startOffset - session.buffer.startOffset);
   const result: ExecOutputDelivery = truncateOutput(text, maxOutputTokens, Math.max(0, endOffset - offset));
   const fallbackStart = session.buffer.fallbackStartOffset;
   if (fallbackStart !== undefined && fallbackStart > offset) {
     result.outputOmitted = `Output spool unavailable; UTF-16 offsets [${offset}, ${fallbackStart}) omitted from the retained tail`;
+  }
+  const unavailableTail = Math.max(offset, session.buffer.retainedEndOffset);
+  if (unavailableTail < endOffset) {
+    result.outputOmitted = `Cleaned output spool incomplete; UTF-16 offsets [${unavailableTail}, ${endOffset}) omitted`;
   }
   return result;
 }

@@ -2,6 +2,7 @@ import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:chil
 import { StringDecoder } from "node:string_decoder";
 import { formatNativeBinaryError } from "../native/error.ts";
 import { getBundledToolBinaryPath } from "../native/binary.ts";
+import type { NativeOutputView } from "./native-output.ts";
 
 interface BridgeResponse<T = unknown> {
 	request_id: number;
@@ -20,6 +21,7 @@ export interface BridgeReadResponse {
 	sanitized?: boolean | undefined;
 	nativeArchive?: boolean | undefined;
 	archive?: BridgeArchiveResponse | null | undefined;
+	delivery?: NativeOutputView | undefined;
 }
 
 export interface BridgeArchiveResponse {

@@ -65,6 +65,19 @@ test("findContent preserves document order and formatting when all excerpts fit"
 	].join("\n\n"));
 });
 
+test("findContent preserves sparse fuzzy paragraph witnesses with duplicate and accented query tokens", () => {
+	const text = " \tCafé 𝗔\n   noon\u2028\n\nOnly cafe here.\n\nNothing else.";
+	const result = findContent(text, ["absent cafe cafe noon", " missing "], "fuzzy");
+
+	assert.deepEqual(result.queryResults, [
+		{ query: "absent cafe cafe noon", matchCount: 1 },
+		{ query: "missing", matchCount: 0 },
+	]);
+	assert.equal(result.returnedMatches, 1);
+	assert.equal(result.text, 'Text matches (fuzzy)\n\n1. "absent cafe cafe noon" ×1\n'
+		+ 'Café 𝗔 noon Only cafe here. Nothing else.\n\nNo matches: "missing"');
+});
+
 test("findContent measures formatted output rather than raw whitespace", () => {
 	const text = ("common" + " ".repeat(500)).repeat(99) + "common";
 	const result = findContent(text, ["common"], "exact");

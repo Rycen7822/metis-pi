@@ -24,9 +24,9 @@
 //     a failed HEAD lookup is not "no commits": only a HEAD that is still a
 //     live symbolic ref without commits diffs against the empty tree.
 //
-// Bounded by design: two or three git processes per read (HEAD, diff, untracked
-// list), ≤200 untracked files, ≤256 KiB streamed from each untracked file
-// (counted in chunks, cached by size+mtime so an unchanged tree is not
+// Usually three git processes per read (HEAD, diff, untracked list), aggregated
+// by the helper when available. ≤200 untracked files, ≤256 KiB from each untracked file
+// (counted in chunks, cached by file metadata so an unchanged tree is not
 // re-read), a 5s timeout on every git call, and a cwd without git metadata
 // clears the stat without spawning git at all.
 
@@ -35,7 +35,8 @@ import { Worker } from "node:worker_threads";
 import { existsSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { getSharedHelperClient, NativeHelperClient, resolveHelperBinary } from "../native-helper/client.ts";
+import { getSharedHelperClient, type NativeHelperClient, resolveHelperBinary } from "../native-helper/client.ts";
+import { createNativeGitChangesReader, gitCallerEnv, type NativeChangeRead } from "./git-changes-native.ts";
 
 export interface GitChangeStat {
   readonly additions: number;
@@ -158,14 +159,14 @@ export async function readLineCount(path: string): Promise<LineCount | undefined
 }
 
 export interface LineCountCache {
-  /** Cached count, re-read only when size or mtime moved. */
+  /** Cached count, re-read when file metadata changes. */
   count(path: string): Promise<LineCount | undefined>;
   clear(): void;
 }
 
 export function createLineCountCache(deps: { read?: ReadLineCount } = {}): LineCountCache {
   const read = deps.read ?? readLineCount;
-  const cache = new Map<string, LineCount>();
+  const cache = new Map<string, { count: LineCount; ctimeMs: number }>();
   return {
     async count(path: string): Promise<LineCount | undefined> {
       let info;
@@ -180,11 +181,14 @@ export function createLineCountCache(deps: { read?: ReadLineCount } = {}): LineC
         return undefined;
       }
       const cached = cache.get(path);
-      if (cached && cached.size === info.size && cached.mtimeMs === info.mtimeMs) return cached;
+      // Permission changes can invalidate a successful read without changing size or mtime.
+      if (cached && cached.count.size === info.size && cached.count.mtimeMs === info.mtimeMs && cached.ctimeMs === info.ctimeMs) {
+        return cached.count;
+      }
       const next = await read(path);
       if (next) {
         if (cache.size >= MAX_CACHE_ENTRIES) cache.clear();
-        cache.set(path, next);
+        cache.set(path, { count: next, ctimeMs: info.ctimeMs });
       } else {
         cache.delete(path);
       }
@@ -280,19 +284,10 @@ function createGitWorker(): { exec: GitExec; dispose(): Promise<void> } {
         const current = client;
         const signal = clientAbort?.signal;
         try {
-          const callerEnv: Record<string, string> = {};
-          for (const [key, value] of Object.entries(process.env)) {
-            if (typeof value === "string") callerEnv[key] = value;
-          }
-          if (env) {
-            for (const [key, value] of Object.entries(env)) {
-              if (typeof value === "string") callerEnv[key] = value;
-            }
-          }
           const result = await current.request<GitExecResult>("git_exec", {
             args: [...args],
             cwd,
-            env: callerEnv,
+            env: gitCallerEnv(env),
             replace_env: true,
             timeout_ms: GIT_EXEC_TIMEOUT_MS,
             max_buffer: 8 * 1024 * 1024,
@@ -402,7 +397,8 @@ export async function readChangeSample(cwd: string, deps: ChangeReadDeps = {}): 
 
   let rev: string;
   if (typeof deps.rev === "string" && deps.rev !== "") {
-    rev = deps.rev;
+    // A broken HEAD can resolve to a tree ID; only a commit is a valid HEAD baseline.
+    rev = `${deps.rev}^{commit}`;
   } else if (deps.unborn === true) {
     const emptyTree = await emptyTreeRev(exec, cwd);
     if (emptyTree === undefined) return { kind: "error" };
@@ -410,7 +406,7 @@ export async function readChangeSample(cwd: string, deps: ChangeReadDeps = {}): 
   } else {
     return { kind: "error" };
   }
-  const tracked = await exec(["diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv", rev], root);
+  const tracked = await exec(["diff", "--numstat", "-z", "--no-ext-diff", "--no-textconv", rev, "--"], root);
   if (!tracked.ok) return { kind: "error" };
   const untracked = await exec(["ls-files", "--others", "--exclude-standard", "-z"], root);
   if (!untracked.ok) return { kind: "error" };
@@ -461,6 +457,20 @@ function statOf(sample: ChangeSample): GitChangeStat {
   return { additions, deletions, files: sample.tracked.size + sample.untracked.size };
 }
 
+async function readFooterFallback(
+  cwd: string, exec: GitExec, lineCounts: LineCountCache,
+): Promise<NativeChangeRead | { kind: "no-repo" }> {
+  const head = await resolveHead(cwd, { exec });
+  if (head.kind === "error") return head;
+  const result = await readChangeSample(cwd, {
+    exec,
+    lineCounts,
+    ...(head.kind === "head" ? { rev: head.rev } : { unborn: true }),
+  });
+  if (result.kind !== "sample") return result;
+  return { kind: "sample", rev: head.kind === "head" ? head.rev : null, stat: statOf(result.sample) };
+}
+
 export function createGitChangesTracker(deps: {
   getCwd: () => string;
   onUpdate?: () => void;
@@ -474,6 +484,7 @@ export function createGitChangesTracker(deps: {
   const debounceMs = deps.debounceMs ?? GIT_CHANGES_DEBOUNCE_MS;
   const now = deps.now ?? (() => Date.now());
   const lineCounts = deps.lineCounts ?? createLineCountCache();
+  const native = deps.exec || deps.lineCounts ? undefined : createNativeGitChangesReader();
   const gitWorker = createGitWorker();
   const exec = deps.exec ?? gitWorker.exec;
 
@@ -512,46 +523,43 @@ export function createGitChangesTracker(deps: {
     }
 
     const started = now();
-    if (!findGitDir(cwd)) {
+    const gitDir = findGitDir(cwd);
+    if (!gitDir) {
       // Not a repo: nothing to show, and no git process to spawn.
       lastReadMs = now() - started;
       lastReadAt = now();
       resetSample();
       clearSnapshot();
+      await native?.dispose();
       return;
     }
 
-    const head = await resolveHead(cwd, { exec });
-    if (gen !== generation) return;
-    if (head.kind === "error") {
-      // A failed HEAD lookup is not "no commits": keep the last good sample.
-      lastReadMs = now() - started;
-      lastReadAt = now();
-      return;
-    }
-
-    const result = await readChangeSample(cwd, {
-      exec,
-      lineCounts,
-      ...(head.kind === "head" ? { rev: head.rev } : { unborn: true }),
-    });
-    if (gen !== generation) return;
+    const isCurrent = () => gen === generation && cwd === deps.getCwd();
+    if (!isCurrent()) return;
+    const result = await native?.sample(cwd, dirname(gitDir));
+    if (!isCurrent()) return;
+    const read = result ?? await readFooterFallback(cwd, async (...args) => {
+      if (!isCurrent()) return { ok: false, stdout: "" };
+      return exec(...args);
+    }, lineCounts);
+    if (!isCurrent()) return;
 
     lastReadMs = now() - started;
     lastReadAt = now();
 
-    if (result.kind === "error") return;
-    if (result.kind === "no-repo") {
+    if (read.kind === "no-repo" || findGitDir(cwd) !== gitDir) {
       resetSample();
       clearSnapshot();
+      await native?.dispose();
       return;
     }
+    if (read.kind === "error") return;
 
-    rev = head.kind === "head" ? head.rev : undefined;
+    rev = read.rev ?? undefined;
     observations += 1;
     // Publish only real changes: an unchanged tree must not wake the renderer
     // (or anything else counting updates) once per poll.
-    const next = statOf(result.sample);
+    const next = read.stat;
     if (!sameStat(current, next)) {
       current = next;
       deps.onUpdate?.();
@@ -589,7 +597,7 @@ export function createGitChangesTracker(deps: {
       timer = setInterval(() => void refresh(), intervalMs);
       (timer as unknown as { unref?: () => void }).unref?.();
     },
-    dispose: () => {
+    dispose: async () => {
       generation += 1;
       if (timer !== undefined) {
         clearInterval(timer);
@@ -604,7 +612,7 @@ export function createGitChangesTracker(deps: {
       revCwd = undefined;
       observations = 0;
       lineCounts.clear();
-      return gitWorker.dispose();
+      await Promise.all([native?.dispose(), gitWorker.dispose()]);
     },
     session: () => ({ rev, observations }),
     get running() {

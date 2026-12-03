@@ -2,12 +2,14 @@ mod bash_parse;
 mod bpe;
 mod condense_blob;
 mod condense_engine;
+mod git_changes;
 mod git_exec;
 mod ipc;
 mod write_diff;
 
 use std::env;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -22,6 +24,7 @@ use crate::condense_engine::{
     CondensePlanRewriteRequest, CondenseSummaryLookupRequest, CondenseSyncJsonlRequest,
     plan_rewrite,
 };
+use crate::git_changes::{GitChangesCache, GitChangesRequest, GitChangesResult};
 use crate::git_exec::{ActiveChildren, GitExecRequest, run_git_exec};
 
 const MAX_CONCURRENT_GIT_JOBS: usize = 16;
@@ -98,10 +101,67 @@ impl JobLimiter {
         *guard += 1;
     }
 
+    fn try_acquire(self: &Arc<Self>) -> Option<GitJobPermit> {
+        let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard >= self.limit {
+            return None;
+        }
+        *guard += 1;
+        Some(GitJobPermit(Arc::clone(self)))
+    }
+
     fn release(&self) {
         let mut guard = self.active.lock().unwrap_or_else(|e| e.into_inner());
         *guard = guard.saturating_sub(1);
         self.cv.notify_one();
+    }
+}
+
+struct GitJobPermit(Arc<JobLimiter>);
+
+impl Drop for GitJobPermit {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+// Footer clients own their connection, not the whole daemon. Never share their
+// cached paths or cancellation across streams, even for the same repository.
+#[derive(Default)]
+struct FooterJobs {
+    cache: Arc<Mutex<GitChangesCache>>,
+    cancelled: Arc<AtomicBool>,
+    jobs: Vec<thread::JoinHandle<()>>,
+}
+
+impl FooterJobs {
+    fn submit(&mut self, params: GitChangesRequest, permit: GitJobPermit, respond: impl FnOnce(GitChangesResult) + Send + 'static) {
+        self.jobs.retain(|job| !job.is_finished());
+        let cache = Arc::clone(&self.cache);
+        let cancelled = Arc::clone(&self.cancelled);
+        self.jobs.push(thread::spawn(move || {
+            let result = match cache.try_lock() {
+                Ok(mut cache) => cache.sample(params, &cancelled),
+                Err(_) => GitChangesResult::Error,
+            };
+            drop(permit);
+            if !cancelled.load(Ordering::Relaxed) {
+                respond(result);
+            }
+        }));
+    }
+
+    fn stop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        for job in self.jobs.drain(..) {
+            let _ = job.join();
+        }
+    }
+}
+
+impl Drop for FooterJobs {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -183,6 +243,7 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
     on_activity: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<()> {
     let mut line = String::new();
+    let mut footer_jobs = FooterJobs::default();
     loop {
         line.clear();
         let read = match reader.read_line(&mut line) {
@@ -221,6 +282,7 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
                 }
             }
             "shutdown" => {
+                footer_jobs.stop();
                 if kill_children_on_shutdown {
                     runtime.active_children.kill_all();
                 }
@@ -313,6 +375,29 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
                     let resp = RpcResponse::ok(req_id, serde_json::to_value(result).unwrap_or(Value::Null));
                     let _ = write_response(&writer_clone, &resp);
                 });
+            }
+            "git_changes" => {
+                let params = match serde_json::from_value::<GitChangesRequest>(req.payload) {
+                    Ok(params) => params,
+                    Err(err) => {
+                        if !write_response(&writer, &RpcResponse::err(req.id, format!("invalid git_changes params: {err}"))) {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                if let Some(permit) = runtime.git_limiter.try_acquire() {
+                    let writer = Arc::clone(&writer);
+                    footer_jobs.submit(params, permit, move |result| {
+                        let resp = match serde_json::to_value(result) {
+                            Ok(value) => RpcResponse::ok(req.id, value),
+                            Err(err) => RpcResponse::err(req.id, err.to_string()),
+                        };
+                        let _ = write_response(&writer, &resp);
+                    });
+                } else if !write_response(&writer, &RpcResponse::ok(req.id, json!({ "kind": "error" }))) {
+                    break;
+                }
             }
             "condense_sync_jsonl" => {
                 let resp = match serde_json::from_value::<CondenseSyncJsonlRequest>(req.payload) {

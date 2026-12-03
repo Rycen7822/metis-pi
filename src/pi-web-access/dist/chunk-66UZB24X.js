@@ -415,6 +415,23 @@ async function sendWorkerRequest(op, payload, options) {
     }
   });
 }
+async function readFetchCachePageWithNativeWorker(request, options) {
+  try {
+    const raw = await sendWorkerRequest("read_fetch_cache_page", { ...request }, options);
+    if (!raw || typeof raw !== "object") return null;
+    const { url, title, contentLength, text, utf16Le } = raw;
+    if (typeof url !== "string" || url.length > 8192 || typeof title !== "string" || title.length > 8192 || typeof contentLength !== "number" || !Number.isSafeInteger(contentLength) || contentLength < request.offset || contentLength > request.size) return null;
+    const length = Math.min(request.limit, contentLength - request.offset);
+    if (typeof text === "string" && text.length === length) return { url, title, contentLength, text };
+    if (typeof utf16Le !== "string" || utf16Le.length !== 4 * Math.ceil(length * 2 / 3)) return null;
+    const bytes = Buffer.from(utf16Le, "base64");
+    if (bytes.length !== length * 2) return null;
+    return { url, title, contentLength, text: bytes.toString("utf16le") };
+  } catch {
+    options.signal?.throwIfAborted();
+    return null;
+  }
+}
 function isValidDeclaredLinks(value) {
   if (!Array.isArray(value)) return false;
   return value.every((entry) => {
@@ -648,6 +665,7 @@ async function shutdownNativeWebWorker() {
 export {
   resolveNativeWebWorkerBin,
   isNativeWebWorkerAvailable,
+  readFetchCachePageWithNativeWorker,
   extractHtmlWithNativeWorker,
   extractPdfWithNativeWorker,
   checkSsrfIpWithNativeWorker,

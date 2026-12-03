@@ -3,11 +3,11 @@
   "target": "x86_64-unknown-linux-musl",
   "source": {
     "root": "native/tools",
-    "baseRevision": "3b678e099d018afdadae61636050899515859a5c",
-    "baseRef": "semantic-cpu-linux-x64-20261201.1-36-g3b678e0",
+    "baseRevision": "1330a50bdda73266403c4e848daf934367d345dd",
+    "baseRef": "semantic-cpu-linux-x64-20261201.1-42-g1330a50",
     "modified": true,
     "verification": "Requires a Git checkout containing native/tools; installed packages contain helper bytes only.",
-    "sha256": "ddc0b1aaefa313495cb174be63acc783eb4beb8bd3ae6667047a8db58e0cb88b",
+    "sha256": "3bf18bd3465c7c260dc0f764faa81e198ee9d2c2efd5cc95c17c85cea9369576",
     "inputs": [
       {
         "path": "native/tools/Cargo.lock",
@@ -90,16 +90,20 @@
         "sha256": "0fbda3c7e138172a7f29cd65a69e6b7fa5161837c1eb44172c87e77535773b54"
       },
       {
+        "path": "native/tools/exec/delivery.rs",
+        "sha256": "4897f6f1b280614f80105b1ed5488caef9ffa5bd43cafcb7bceb1e5cf7c83f1d"
+      },
+      {
         "path": "native/tools/exec/lib.rs",
-        "sha256": "52943b18ad314d89b954cc58cf92b28613db286dc232ed3a3279f40135e2b93f"
+        "sha256": "d801908023256261eacef2495cc962f64def5c30c97005486f0e0173638c8ac8"
       },
       {
         "path": "native/tools/exec/local_process.rs",
-        "sha256": "b94d4aa2ff1fcfa27c35274d5fe0fd95be3dbb1dfbb08bfba52defdbbb0dadea"
+        "sha256": "13a4935296abd2c624a31e70cac7f47f6aad7c6e8545fdc74a4f9d1b513e75eb"
       },
       {
         "path": "native/tools/exec/main.rs",
-        "sha256": "2425835623e530c79cada5a450d59bd61f825a15d28a062594cf4c49305a1ca9"
+        "sha256": "b1c01a9b2d118d3edd1a21d3921fd59b505161f0a46f18a95a2a76b78dcc2304"
       },
       {
         "path": "native/tools/exec/output.rs",
@@ -107,7 +111,7 @@
       },
       {
         "path": "native/tools/exec/protocol.rs",
-        "sha256": "64f21a671fa0381e01d216cd4d5346b02124d82e39e68a3353193faffe22cf1b"
+        "sha256": "fd1630f983809c7c5935db8042fa1418b27f93b86871323d5482dbcbfa5e87cb"
       },
       {
         "path": "scripts/lib/native-assets.mjs",
@@ -143,8 +147,8 @@
   "assets": [
     {
       "path": "assets/native-tools/exec/linux-x64/exec_bridge",
-      "sha256": "5bcd2f7f0f07e7b1035f29d9c8d49d1fc436cfa65168ac2d31578460f3364544",
-      "bytes": 1291088,
+      "sha256": "6b32654392832b8247b0ca332a373030c1b4c2b7d206771a985f269b3382c914",
+      "bytes": 1311568,
       "abi": {
         "machine": "x86-64",
         "interpreter": null,

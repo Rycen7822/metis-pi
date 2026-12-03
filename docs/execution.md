@@ -23,6 +23,7 @@ text(await tools.write_stdin({ session_id: 123, chars: "exit\n" }));
 
 - `/execution` 保存全局 [执行设置](configuration.md#执行字段)。模型支持推理时，`autoReasoning` 可提供 `change_reasoning`；运行内的推理级别以起始级别为下限，结束时恢复。
 - 大命令输出可归档到会话旁的 `<sessionId>-blobs/`。输出是否完整以回执为准；启用 Condense 时，可按父调用 ID [读取嵌套结果](features/condense.md#原文与分页恢复)。
+- Linux 非交互管道已启用原始归档时，清洗后的大输出可由 bridge 分段保存；Pi 按本次输出预算读片段。分段文件不是原始归档，TTY 不走这条路径。
 - 显示用的临时文件写入失败时，内存只保留最新输出尾部：每路最多 2 MiB，所有降级缓冲合计最多 16 MiB，按 UTF-16 计。回执注明省略的偏移范围；独立归档可用时，仍可读取完整输出。
 - 修改成功后立即执行命令，使用 edit 或 write 的 [`then_run`](features/action-fusion.md)。
 - 使用 Codemode 返回图片时，将读取结果交给 `image()`：`image(await tools.read({ path: "image.png" }))`。

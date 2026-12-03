@@ -203,6 +203,25 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
       delete target.fullOutputError;
     }
     Object.assign(target, archive);
+    if (outputError) {
+      target.fullOutputComplete = false;
+      target.fullOutputError ??= outputError;
+    }
+  }
+
+  function uncertainNativeArchive(session: ExecSession): BridgeArchiveResponse {
+    return {
+      ...session.process.cachedArchive,
+      bytes: session.process.cachedArchive?.bytes ?? 0,
+      complete: false,
+      error: session.process.cachedArchive?.error ?? "Could not confirm the full output archive",
+    };
+  }
+
+  async function preserveNativeArchive(session: ExecSession) {
+    session.nativeArchivePreserved = true;
+    const receipt = await session.process.preserveArchive(session.outputError).catch(() => uncertainNativeArchive(session));
+    return archiveInfoFromNative(receipt ?? session.process.cachedArchive);
   }
 
   async function finishResult(
@@ -215,16 +234,12 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     const result = makeExecResult(session, waitMs, completed
       ? Math.max(maxOutputTokens ?? 0, MAX_COMPLETED_SESSION_OUTPUT_TOKENS)
       : maxOutputTokens);
+    const usesNativeArchive = session.process.usesNativeArchive;
     if (!completed) {
       const liveTruncated = result.output.length < originalChars;
-      if (session.process.usesNativeArchive && (liveTruncated || session.nativeArchivePreserved || session.process.cachedArchive?.path)) {
-        if (liveTruncated) {
-          session.nativeArchivePreserved = true;
-          const preserved = await session.process.preserveArchive(session.outputError).catch(() => undefined);
-          applyArchiveInfo(result, archiveInfoFromNative(preserved ?? session.process.cachedArchive), session.outputError);
-        } else {
-          applyArchiveInfo(result, archiveInfoFromNative(session.process.cachedArchive), session.outputError);
-        }
+      if (usesNativeArchive && (liveTruncated || session.nativeArchivePreserved || session.process.cachedArchive?.path)) {
+        const archive = liveTruncated ? await preserveNativeArchive(session) : archiveInfoFromNative(session.process.cachedArchive);
+        applyArchiveInfo(result, archive, session.outputError);
       }
       exposeSession(session);
       return result;
@@ -241,33 +256,23 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     // Keep the bounded replay independent of a possibly much larger delivery string.
     replaySnapshot.output = Buffer.from(replaySnapshot.output, "utf16le").toString("utf16le");
     const truncated = result.output.length < originalChars || replaySnapshot.output.length < originalChars;
-    if (session.emittedOffset === session.buffer.endOffset) {
-      let archive: ReturnType<ExecOutputArchive["info"]>;
-      if (session.process.usesNativeArchive) {
-        const shouldPreserve = truncated || session.nativeArchivePreserved;
-        const nativeArch = await session.process
-          .finalizeArchive(shouldPreserve ? "preserve" : "close", session.outputError)
-          .catch(() => session.process.cachedArchive);
-        archive = archiveInfoFromNative(nativeArch);
-        deleteSession(session);
-      } else {
-        if (truncated) session.buffer.archive?.preserve();
-        // Release only after successful consumption; publish replay last.
-        deleteSession(session);
-        archive = session.buffer.archive?.info();
-      }
-      applyArchiveInfo(result, archive, session.outputError);
-      applyArchiveInfo(replaySnapshot, archive, session.outputError);
-      rememberCompletedResult(session.id, replaySnapshot);
-    } else if (truncated) {
-      if (session.process.usesNativeArchive) {
-        session.nativeArchivePreserved = true;
-        const preserved = await session.process.preserveArchive(session.outputError).catch(() => undefined);
-        applyArchiveInfo(result, archiveInfoFromNative(preserved ?? session.process.cachedArchive), session.outputError);
-      } else {
-        session.buffer.archive?.preserve();
-      }
+    const localArchive = usesNativeArchive ? undefined : session.buffer.archive;
+    if (truncated) localArchive?.preserve();
+    if (session.emittedOffset !== session.buffer.endOffset) {
+      if (usesNativeArchive && truncated) applyArchiveInfo(result, await preserveNativeArchive(session), session.outputError);
+      return result;
     }
+
+    const archiveAction = truncated || session.nativeArchivePreserved ? "preserve" : "close";
+    const receipt = usesNativeArchive
+      ? await session.process.finalizeArchive(archiveAction, session.outputError).catch(() => uncertainNativeArchive(session))
+      : undefined;
+    // Close the local archive before reading its receipt; publish replay only after cleanup.
+    deleteSession(session);
+    const archive = usesNativeArchive ? archiveInfoFromNative(receipt) : localArchive?.info();
+    applyArchiveInfo(result, archive, session.outputError);
+    applyArchiveInfo(replaySnapshot, archive, session.outputError);
+    rememberCompletedResult(session.id, replaySnapshot);
     return result;
   }
 
@@ -332,6 +337,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
         configuredMaxSessionBufferChars ??
           (input.tty ? DEFAULT_MAX_TTY_SESSION_BUFFER_CHARS : DEFAULT_MAX_PIPE_SESSION_BUFFER_CHARS),
         input.archiveDirectory ? new ExecOutputArchive(input.archiveDirectory, archiveThreshold) : undefined,
+        Boolean(archivePath && !input.tty),
       );
       const processHandle = bridgeSessions.create({
         processId: `pi-${id}`,
@@ -342,6 +348,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
           ...(input.login === undefined ? {} : { login: input.login }),
           sanitizePipe: !input.tty,
           ...(archivePath ? { archivePath, archiveThresholdBytes: archiveThreshold } : {}),
+          ...(buffer.nativeDirectory ? { delivery: buffer.nativeDirectory } : {}),
         },
         workdir,
         shell: execution.shell,
@@ -351,6 +358,13 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
           onOutput: (text, meta) => {
             const session = sessions.get(id);
             if (session) appendOutput(session, text, meta);
+          },
+          onDelivery: (view) => {
+            const session = sessions.get(id);
+            if (!session) return;
+            session.buffer.adoptNativeView(view);
+            session.outputVersion++;
+            notify(session);
           },
           onExit: () => {
             const session = sessions.get(id);

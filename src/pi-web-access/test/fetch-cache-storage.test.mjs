@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, afterEach, test } from "node:test";
 import { injectExtractFetch } from "./extract-fetch-fixture.mjs";
+import { isNativeWebWorkerAvailable, shutdownNativeWebWorker } from "../native-worker.ts";
 
 const unexpectedFetch = async () => { throw new Error("Unexpected fetch in cache storage test"); };
 const fetchFixture = injectExtractFetch(unexpectedFetch);
@@ -34,7 +35,8 @@ afterEach(() => {
 	clearResults();
 });
 
-after(() => {
+after(async () => {
+	await shutdownNativeWebWorker();
 	fetchFixture.dispose();
 	if (originalAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 	else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
@@ -112,6 +114,52 @@ test("fetch_content stores full content in cache and writes a bounded session en
 	});
 	assert.equal(restored.details.returnedChars, 21);
 	assert.match(restored.content[0].text, /Cached page content\./);
+});
+
+test("large cold fetch pages preserve UTF-16 offsets without retaining the full body", {
+	skip: (process.platform !== "linux" || !isNativeWebWorkerAvailable()) && "requires the Linux web worker",
+}, async () => {
+	await useTempAgentDir();
+	const { getContentTool } = registerTools();
+	const padding = "x".repeat(512 * 1024);
+	const body = padding + '"\\\né💡尾';
+	const id = "large-cold";
+	const entry = storeFetchedContentResult(id, fetchedData(id, body));
+	assert.ok(entry.fetchCache);
+	clearResults();
+	restoreEntry(entry);
+
+	const offset = padding.length + 4;
+	const first = await getContentTool.execute("call", { responseId: id, offset, limit: 1 });
+	const second = await getContentTool.execute("call", {
+		responseId: id, url: entry.urlMetadata[0].url, offset: first.details.nextOffset, limit: 2,
+	});
+	assert.equal(first.content[0].text.split("\n\n")[1], "\uD83D");
+	assert.equal(first.details.contentLength, padding.length + 7);
+	assert.equal(first.details.nextOffset, offset + 1);
+	assert.equal(second.content[0].text.split("\n\n")[1], "\uDCA1尾");
+	assert.equal(second.details.nextOffset, null);
+	assert.equal(getAllResults().find(result => result.id === id)?.urls, undefined);
+
+	Date.now = () => entry.timestamp + 60 * 60 * 1000;
+	const expired = await getContentTool.execute("call", { responseId: id, offset, limit: 1 });
+	assert.equal(expired.details.error, "Cached fetched content is missing or expired");
+});
+
+test("cold fetch cache pages fall back losslessly for a lone surrogate in the JSON body", async () => {
+	await useTempAgentDir();
+	const { getContentTool } = registerTools();
+	const id = "escaped-surrogate";
+	const padding = "x".repeat(512 * 1024);
+	const entry = storeFetchedContentResult(id, fetchedData(id, padding + "\uD800!"));
+	assert.ok(entry.fetchCache);
+	clearResults();
+	restoreEntry(entry);
+
+	const page = await getContentTool.execute("call", { responseId: id, offset: padding.length, limit: 2 });
+	assert.equal(page.content[0].text.split("\n\n")[1], "\uD800!");
+	assert.equal(page.details.contentLength, padding.length + 2);
+	assert.equal(page.details.nextOffset, null);
 });
 
 test("legacy inline fetched session entries remain readable", async () => {

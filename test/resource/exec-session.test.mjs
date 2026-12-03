@@ -17,7 +17,7 @@ import { trackExecSpools } from "../helpers/exec.mjs";
 import { getShellConfig } from "@earendil-works/pi-coding-agent";
 
 const Mi = 1024 * 1024;
-const binary = fileURLToPath(new URL(process.platform === "win32"
+const binary = process.env.METIS_TEST_EXEC_BRIDGE ?? fileURLToPath(new URL(process.platform === "win32"
   ? "../../assets/native-tools/exec/win32-x64/exec_bridge.exe"
   : "../../assets/native-tools/exec/linux-x64/exec_bridge", import.meta.url));
 const nativeTest = ["linux", "win32"].includes(process.platform) && process.arch === "x64" && fs.existsSync(binary);
@@ -498,17 +498,73 @@ createInterface({ input: process.stdin }).on("line", line => {
     await assert.rejects(manager.write({ session_id: running.session_id }), /shut down/);
   });
 
+  test("large archived pipe output preserves live cursors, raw receipts, delivery and bounded replay", { timeout: 15_000 }, async t => {
+    const directory = temporaryDirectory(t);
+    const firstGate = join(directory, "first"), secondGate = join(directory, "second");
+    const cap = Mi + 17;
+    const rightOfPair = cap - 1 - 257;
+    const leftOfPair = 2 * Mi - rightOfPair;
+    const { manager, exec } = nativeExec(t, { maxSessionBufferChars: cap });
+    const script = `const fs = require('node:fs');
+      const gates = ${JSON.stringify([firstGate, secondGate])};
+      process.stdout.write('first\\r\\n');
+      const timer = setInterval(() => {
+        if (!fs.existsSync(gates[0])) return;
+        if (gates.length === 2) {
+          gates.shift();
+          process.stdout.write('head' + 'x'.repeat(${leftOfPair}) + '💡' + 'x'.repeat(${rightOfPair})
+            + '\\x1b[31m' + '🙂'.repeat(128) + '\\x1b[0mZ');
+        } else {
+          clearInterval(timer);
+          process.stderr.write('é'.repeat(150000) + '🙂end\\r\\n');
+        }
+      }, 10);`;
+    const first = await exec(script, { archiveDirectory: directory, yield_time_ms: 250, max_output_tokens: 64 });
+    assert.equal(first.output, "first\n");
+    assert.ok(first.session_id);
+    fs.writeFileSync(firstGate, "");
+    const deadline = Date.now() + 5000;
+    while (manager.listSessions(1)[0]?.outputTail !== "Z" && Date.now() < deadline) await delay(10);
+    const expectedLiveTail = "x".repeat(100_000 - 257) + "🙂".repeat(128) + "Z";
+    assert.equal(manager.listSessions(100_000)[0]?.outputTail, expectedLiveTail);
+    assert.equal(manager.listSessions(cap)[0]?.outputTail, "x".repeat(rightOfPair) + "🙂".repeat(128) + "Z",
+      "the retention window skips a low surrogate at its start");
+    const poll = (max_output_tokens) => manager.write({ session_id: first.session_id, max_output_tokens, yield_time_ms: 250 });
+    const live = await poll(64);
+    assert.equal(live.session_id, first.session_id);
+    assert.equal(live.output, "🙂".repeat(127) + "Z", "do not cut a surrogate pair at the call's budget boundary");
+    assert.equal(live.original_token_count, Math.ceil((4 + 2 * Mi + 2 + 257) / 4));
+    assert.ok(live.fullOutputPath);
+    assert.equal((await poll(64)).output, "", "an idle poll does not redeliver the previous range");
+    fs.writeFileSync(secondGate, "");
+    const done = await poll(80_000);
+    assert.equal(done.exit_code, 0);
+    assert.equal(done.output, "é".repeat(150000) + "🙂end\n");
+    assert.equal(done.original_token_count, Math.ceil(done.output.length / 4));
+    assert.equal(done.fullOutputPath, live.fullOutputPath);
+    assert.equal(done.fullOutputComplete, true);
+    const raw = "first\r\nhead" + "x".repeat(leftOfPair) + "💡" + "x".repeat(rightOfPair)
+      + "\x1b[31m" + "🙂".repeat(128) + "\x1b[0mZ"
+      + "é".repeat(150000) + "🙂end\r\n";
+    assert.equal(done.fullOutputBytes, Buffer.byteLength(raw));
+    assert.equal(fs.readFileSync(done.fullOutputPath, "utf8"), raw);
+    const replay = await poll(80_000);
+    assert.equal(replay.output, "é".repeat(64 * 1024 - 6) + "🙂end\n");
+    assert.equal(replay.fullOutputPath, done.fullOutputPath);
+    assert.equal(replay.original_token_count, done.original_token_count);
+  });
+
   test("post-exit idle cutoff retires dangling streams without flushing incomplete UTF-8", { timeout: 15000 }, async t => {
     const directory = fs.mkdtempSync(join(tmpdir(), "metis-exec-late-tail-"));
     const release = join(directory, "release"), emitted = join(directory, "emitted"), rootExit = join(directory, "root-exit");
-    const prefix = "captured-prefix-".repeat(4000);
+    const prefix = "captured-prefix-".repeat(140_000);
     const { manager, exec } = nativeExec(t, { maxSessionBufferChars: 1024 });
     let exits = 0;
     manager.onSessionChange(reason => { if (reason === "exit") exits++; });
     const child = `
       const fs = require("node:fs");
       process.stdout.on("error", () => {});
-      process.stdout.write(${JSON.stringify(prefix)}, () =>
+      process.stdout.write('captured-prefix-'.repeat(140_000), () =>
         process.stdout.write(Buffer.from([0xf0, 0x9f]), () => process.send("ready")));
       const deadline = Date.now() + 5000;
       const timer = setInterval(() => {

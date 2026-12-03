@@ -1,4 +1,5 @@
 import type { ExecOutputArchive } from "./output-archive.ts";
+import { NativeOutputDirectory, type NativeOutputView } from "./native-output.ts";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,15 +22,55 @@ export class ExecOutputBuffer {
 	private failure: Error | undefined;
 	private disposed = false;
 	private readonly maxChars: number;
+	private nativeEnd: number | undefined;
+	readonly nativeDirectory: NativeOutputDirectory | undefined;
 
 	readonly archive: ExecOutputArchive | undefined;
-	constructor(maxChars: number, archive?: ExecOutputArchive) {
+	constructor(maxChars: number, archive?: ExecOutputArchive, nativeDelivery = false) {
 		this.archive = archive;
 		this.maxChars = Math.max(1, Math.floor(maxChars));
+		if (nativeDelivery) this.nativeDirectory = NativeOutputDirectory.create(this.maxChars);
+	}
+
+	get retainedEndOffset(): number {
+		return this.nativeEnd ?? this.endOffset;
 	}
 
 	get length(): number {
-		return this.endOffset - this.startOffset;
+		return this.retainedEndOffset - this.startOffset;
+	}
+
+	adoptNativeView(view: NativeOutputView): void {
+		const directory = this.nativeDirectory;
+		if (!directory) throw new Error("Unexpected native exec output view");
+		let { startOffset, availableEndOffset } = view;
+		const { endOffset } = view;
+		if (
+			![startOffset, availableEndOffset, endOffset].every(Number.isSafeInteger)
+			|| startOffset < 0 || startOffset > availableEndOffset || availableEndOffset > endOffset
+			|| endOffset < this.endOffset || availableEndOffset - startOffset > this.maxChars
+		) throw new Error("Invalid native exec output offsets");
+		this.endOffset = endOffset;
+		if (this.failure) return;
+		this.nativeEnd = availableEndOffset;
+		try {
+			// The producer pins even the segment containing the unaligned boundary.
+			if (startOffset > 0 && startOffset < availableEndOffset && /[\uDC00-\uDFFF]/.test(directory.read(startOffset, startOffset + 1))) {
+				startOffset++;
+			}
+			if (availableEndOffset < endOffset && startOffset < availableEndOffset
+				&& /[\uD800-\uDBFF]/.test(directory.read(availableEndOffset - 1, availableEndOffset))) {
+				availableEndOffset--;
+			}
+		} catch (error) {
+			this.fail(error);
+			return;
+		}
+		this.closeSpool();
+		this.setMemory("");
+		this.fallbackOmitted = false;
+		this.startOffset = startOffset;
+		this.nativeEnd = availableEndOffset;
 	}
 
 	get fallbackStartOffset(): number | undefined {
@@ -37,7 +78,7 @@ export class ExecOutputBuffer {
 	}
 
 	append(text: string): void {
-		if (this.disposed || this.failure || text.length === 0) return;
+		if (this.disposed || this.failure || this.nativeEnd !== undefined || text.length === 0) return;
 		const end = this.endOffset + text.length;
 		const start = Math.max(this.startOffset, end - this.maxChars);
 		if (!this.spool && this.fallbackLength === undefined && end - start > MAX_RESIDENT_CHARS) this.openSpool();
@@ -108,7 +149,8 @@ export class ExecOutputBuffer {
 		this.disposed = true;
 		this.archive?.close();
 		this.setMemory("");
-		this.closeSpool();
+		try { this.closeSpool(); }
+		finally { this.nativeDirectory?.dispose(); }
 	}
 
 	private openSpool(): void {
@@ -141,6 +183,7 @@ export class ExecOutputBuffer {
 	}
 
 	private readRange(start: number, end: number): string {
+		if (this.nativeEnd !== undefined && this.nativeDirectory) return this.nativeDirectory.read(start, end);
 		if (!this.spool) {
 			const text = this.memory.slice(start - this.startOffset, end - this.startOffset);
 			// Detach small results/replay tails from a potentially large backing string.
@@ -161,6 +204,7 @@ export class ExecOutputBuffer {
 		this.failure ??= new Error("Cannot recover exec output from its temporary spool", { cause: error });
 		this.setMemory("");
 		this.closeSpool();
+		if (this.nativeEnd !== undefined) this.nativeDirectory?.dispose();
 	}
 
 	private closeSpool(): void {

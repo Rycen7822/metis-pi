@@ -1,15 +1,16 @@
 import {
-	closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
+	type BigIntStats, closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync,
 	readFileSync, readdirSync, renameSync, type Stats, unlinkSync, writeFileSync,
 } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readHistoryEntries } from "../session-history.ts";
 import type { ExtractedContent } from "./content.ts";
 import type { QueryResultData } from "./search-types.ts";
 import { webAccessAgentDir } from "../configuration/web-access.ts";
 import { loadWebAccessConfig } from "./config.ts";
+import { isNativeWebWorkerAvailable, readFetchCachePageWithNativeWorker, type FetchCachePage } from "./native-worker.ts";
 
 const CACHE_TTL_MS = 60 * 60 * 1000;
 const FETCH_CACHE_DIR = "web-search-cache";
@@ -21,6 +22,9 @@ const MAX_METADATA_TEXT = 8192;
 const MAX_RAM_FETCH_RESULTS = 16;
 const MAX_RAM_FETCH_BYTES = 8 * 1024 * 1024;
 const DEFAULT_CACHE_LIMITS = { maxEntries: 128, maxBytes: 128 * 1024 * 1024 };
+const MIN_NATIVE_PAGE_BODY_CHARS = 512 * 1024;
+const MAX_NATIVE_PAGE_FILE_BYTES = 32 * 1024 * 1024;
+const NATIVE_PAGE_TIMEOUT_MS = 500;
 const O_DIRECTORY = process.platform === "win32" ? 0 : (constants.O_DIRECTORY ?? 0);
 const O_NOFOLLOW = process.platform === "win32" ? 0 : (constants.O_NOFOLLOW ?? 0);
 
@@ -202,7 +206,7 @@ function safeFetchCacheDir(create: boolean): string | null {
 function openRegularFile(path: string): { fd: number; info: Stats } {
 	const before = lstatSync(path);
 	if (before.isSymbolicLink() || !before.isFile()) throw new Error("Fetched content cache entry is not a regular file");
-	const fd = openSync(path, constants.O_RDONLY | O_NOFOLLOW);
+	const fd = openSync(path, constants.O_RDONLY | O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
 	try {
 		const info = fstatSync(fd);
 		if (!info.isFile() || info.dev !== before.dev || info.ino !== before.ino) {
@@ -468,6 +472,87 @@ export function storeFetchedContentResult(id: string, data: StoredSearchData & {
 	storedResults.set(id, ref ? { ...data, fetchCache: ref, urlMetadata: metadataForUrls(data.urls) } : { ...data, fetchCacheError: cacheError });
 	enforceFetchRamBudget(id);
 	return createFetchSessionData(data, ref, cacheError);
+}
+
+interface CachePageSelection {
+	url?: string;
+	urlIndex?: number;
+	offset: number;
+	limit: number;
+}
+
+function sameCacheFile(before: BigIntStats, after: BigIntStats): boolean {
+	return after.isFile() && before.dev === after.dev && before.ino === after.ino
+		&& before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
+}
+
+/** Only cold, large single-URL successes. A decline leaves the regular cache read responsible for all errors and legacy data. */
+export function getLargeCachedFetchPage(
+	id: string,
+	selection: CachePageSelection,
+	signal?: AbortSignal,
+): Promise<FetchCachePage | null> | null {
+	if (process.platform !== "linux") return null;
+	const data = storedResults.get(id);
+	if (!data || data.type !== "fetch" || data.urls || !isFetchCacheRef(data.fetchCache)
+		|| !CACHE_ID_PATTERN.test(id) || data.fetchCache.key !== cacheKeyForId(id)
+		|| Date.now() - data.timestamp >= CACHE_TTL_MS || data.urlMetadata?.length !== 1) return null;
+	const [meta] = data.urlMetadata;
+	if (meta.error !== null || meta.contentLength < MIN_NATIVE_PAGE_BODY_CHARS || selection.offset > meta.contentLength
+		|| (selection.url !== undefined ? selection.url !== meta.url : selection.urlIndex !== undefined && selection.urlIndex !== 0)
+		|| !isNativeWebWorkerAvailable()) return null;
+
+	return readCachedFetchPage(data, data.fetchCache, meta, selection, signal);
+}
+
+async function readCachedFetchPage(
+	data: StoredSearchData,
+	ref: FetchCacheRef,
+	meta: StoredFetchUrlMetadata,
+	selection: CachePageSelection,
+	signal?: AbortSignal,
+): Promise<FetchCachePage | null> {
+	signal?.throwIfAborted();
+	let fd: number | undefined;
+	try {
+		const cacheDir = safeFetchCacheDir(false);
+		if (!cacheDir) return null;
+		const dir = resolve(cacheDir);
+		const directory = lstatSync(dir, { bigint: true });
+		if (!directory.isDirectory()) return null;
+		const path = join(dir, ref.key);
+		const opened = openRegularFile(path);
+		fd = opened.fd;
+		if (opened.info.size > MAX_NATIVE_PAGE_FILE_BYTES || opened.info.size < meta.contentLength) return null;
+		if ((opened.info.mode & 0o777) !== 0o600) enforceMode(fd, 0o600);
+		// Keep the checked inode alive across IPC; the worker must reopen that exact inode.
+		const info = fstatSync(fd, { bigint: true });
+		const page = await readFetchCachePageWithNativeWorker({
+			path,
+			resultId: data.id,
+			timestamp: data.timestamp,
+			dev: String(info.dev),
+			ino: String(info.ino),
+			size: Number(info.size),
+			offset: selection.offset,
+			limit: selection.limit,
+		}, { signal, timeoutMs: NATIVE_PAGE_TIMEOUT_MS });
+		signal?.throwIfAborted();
+
+		if (!page || page.url !== meta.url || page.contentLength !== meta.contentLength
+			|| Date.now() - data.timestamp >= CACHE_TTL_MS || storedResults.get(data.id) !== data
+			|| resolve(getFetchCacheDir()) !== dir) return null;
+		const currentDir = lstatSync(dir, { bigint: true });
+		if (!currentDir.isDirectory() || currentDir.dev !== directory.dev || currentDir.ino !== directory.ino
+			|| !sameCacheFile(info, lstatSync(path, { bigint: true }))) return null;
+		// Do not hydrate the result into the RAM cache just to serve this page.
+		return page;
+	} catch {
+		signal?.throwIfAborted();
+		return null;
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
 }
 
 export function getResult(id: string): StoredSearchData | null {

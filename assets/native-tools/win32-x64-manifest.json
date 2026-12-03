@@ -3,11 +3,11 @@
   "target": "x86_64-pc-windows-msvc",
   "source": {
     "root": "native/tools",
-    "baseRevision": "3b678e099d018afdadae61636050899515859a5c",
-    "baseRef": "semantic-cpu-linux-x64-20261201.1-36-g3b678e0",
+    "baseRevision": "1330a50bdda73266403c4e848daf934367d345dd",
+    "baseRef": "semantic-cpu-linux-x64-20261201.1-42-g1330a50",
     "modified": true,
     "verification": "Requires a Git checkout containing native/tools; installed packages contain helper bytes only.",
-    "sha256": "76b4cf50beab0b097958461a058c5333ba68aa7cd622243ed57b9fd6a78b56fd",
+    "sha256": "1654eb028ec3803035ac356c4591bf2d54e478feabb623a8cd6ddc9e582f3bad",
     "inputs": [
       {
         "path": "native/tools/Cargo.lock",
@@ -94,16 +94,20 @@
         "sha256": "0fbda3c7e138172a7f29cd65a69e6b7fa5161837c1eb44172c87e77535773b54"
       },
       {
+        "path": "native/tools/exec/delivery.rs",
+        "sha256": "4897f6f1b280614f80105b1ed5488caef9ffa5bd43cafcb7bceb1e5cf7c83f1d"
+      },
+      {
         "path": "native/tools/exec/lib.rs",
-        "sha256": "52943b18ad314d89b954cc58cf92b28613db286dc232ed3a3279f40135e2b93f"
+        "sha256": "d801908023256261eacef2495cc962f64def5c30c97005486f0e0173638c8ac8"
       },
       {
         "path": "native/tools/exec/local_process.rs",
-        "sha256": "b94d4aa2ff1fcfa27c35274d5fe0fd95be3dbb1dfbb08bfba52defdbbb0dadea"
+        "sha256": "13a4935296abd2c624a31e70cac7f47f6aad7c6e8545fdc74a4f9d1b513e75eb"
       },
       {
         "path": "native/tools/exec/main.rs",
-        "sha256": "2425835623e530c79cada5a450d59bd61f825a15d28a062594cf4c49305a1ca9"
+        "sha256": "b1c01a9b2d118d3edd1a21d3921fd59b505161f0a46f18a95a2a76b78dcc2304"
       },
       {
         "path": "native/tools/exec/output.rs",
@@ -111,7 +115,7 @@
       },
       {
         "path": "native/tools/exec/protocol.rs",
-        "sha256": "64f21a671fa0381e01d216cd4d5346b02124d82e39e68a3353193faffe22cf1b"
+        "sha256": "fd1630f983809c7c5935db8042fa1418b27f93b86871323d5482dbcbfa5e87cb"
       },
       {
         "path": "scripts/lib/native-assets.mjs",
@@ -132,9 +136,9 @@
       "--bin",
       "exec_bridge"
     ],
-    "rustc": "rustc 1.98.0 (88d9e12ae 2026-08-18)",
-    "cargo": "cargo 1.98.0 (797e8a9bc 2026-08-05)",
-    "linker": "link.exe",
+    "rustc": "rustc 1.94.0 (4a4ef493e 2026-03-02)",
+    "cargo": "cargo 1.94.0 (85eff7c80 2026-01-15)",
+    "linker": "rust-lld",
     "rustFlags": [
       "-C",
       "target-feature=+crt-static",
@@ -145,8 +149,8 @@
   "assets": [
     {
       "path": "assets/native-tools/exec/win32-x64/exec_bridge.exe",
-      "sha256": "175a528a557daedf3b7a765407795ac0c720841d916eb64d6af98ed02d97f0f6",
-      "bytes": 1296896,
+      "sha256": "04295c61fb10418592c5f4a3e0db50126686d9c484883fd3d0011f970d862281",
+      "bytes": 1370624,
       "abi": {
         "machine": "x86-64",
         "crt": "static",
@@ -155,7 +159,6 @@
           "advapi32.dll",
           "api-ms-win-core-synch-l1-2-0.dll",
           "bcryptprimitives.dll",
-          "kernel32.dll",
           "ntdll.dll",
           "ws2_32.dll"
         ]

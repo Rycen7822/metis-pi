@@ -1440,8 +1440,8 @@ export default function (pi: ExtensionAPI, options: {
 			findMode: Type.Optional(StringEnum(["exact", "case-insensitive", "fuzzy"], { description: "Matching mode for findText (default: case-insensitive). Requires findText." })),
 		}),
 
-		async execute(_toolCallId, rawParams): Promise<AgentToolResult<Record<string, unknown>>> {
-			return markToolError(await core.getSearchContent(rawParams));
+		async execute(_toolCallId, rawParams, signal): Promise<AgentToolResult<Record<string, unknown>>> {
+			return markToolError(await core.getSearchContent(rawParams, signal));
 		},
 
 		renderCall(args, theme, context) {

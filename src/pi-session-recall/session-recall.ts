@@ -7,11 +7,8 @@ import type { Model, Api } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
 	getAgentDir,
-	SessionManager,
 	convertToLlm,
 	getMarkdownTheme,
-	sessionEntryToContextMessages,
-	parseSessionEntries,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type, type TSchema } from "typebox";
@@ -22,7 +19,7 @@ import { isMetisConfigTable, readMetisConfig } from "../configuration/store.ts";
 import { toolGutter } from "../presentation/components/tool-layout.ts";
 import { createRecallRequest } from "./context.ts";
 import { searchFiles, searchLines } from "./search.ts";
-import { readSessionLines } from "./session-file.ts";
+import { loadQueryHistory } from "./query-history.ts";
 import { recallScope, searchRecall } from "./runtime.ts";
 import { safeText } from "../presentation/terminal-text.ts";
 
@@ -386,12 +383,10 @@ export default function sessionRecallExtension(pi: ExtensionAPI, options: {
 				details: { status: "loading", question },
 			});
 
-			let sessionManager: SessionManager;
+			let projectHistory: Awaited<ReturnType<typeof loadQueryHistory>>;
 			try {
-				const entries: ReturnType<typeof parseSessionEntries> = [];
-				for await (const line of readSessionLines(sessionPath, signal)) entries.push(...parseSessionEntries(line));
+				projectHistory = await loadQueryHistory(sessionPath, ctx.cwd, signal);
 				signal?.throwIfAborted();
-				sessionManager = SessionManager.inMemory(ctx.cwd, undefined, entries);
 			} catch (err) {
 				if (signal?.aborted) return { content: [{ type: "text" as const, text: "Query was cancelled." }], details: { cancelled: true } };
 				return errorResult(`Error loading session: ${err}`);
@@ -399,11 +394,8 @@ export default function sessionRecallExtension(pi: ExtensionAPI, options: {
 
 			// Recall reads the historical branch, including messages summarized by
 			// compaction. The live request projection would discard that evidence.
-			const branch = sessionManager.getBranch();
-			const messageCount = branch.filter(entry => entry.type === "message").length;
-			const messages = branch.flatMap(sessionEntryToContextMessages);
-
-			if (messages.length === 0) {
+			const history = projectHistory();
+			if (history.messageCount === 0 && history.messages.length === 0) {
 				return {
 					content: [
 						{ type: "text" as const, text: "Session is empty - no messages found." },
@@ -427,7 +419,7 @@ export default function sessionRecallExtension(pi: ExtensionAPI, options: {
 
 			try {
 				const { context, maxTokens, wasWindowed, inputTokenCounter } =
-					await createRecallRequest(convertToLlm(messages), question, queryModel, signal);
+					await createRecallRequest(convertToLlm(history.messages), question, queryModel, signal);
 				signal?.throwIfAborted();
 				const response = await ctx.modelRegistry.streamSimple(queryModel, context, { signal, maxTokens }).result();
 				signal?.throwIfAborted();
@@ -473,7 +465,7 @@ export default function sessionRecallExtension(pi: ExtensionAPI, options: {
 					details: {
 						sessionPath,
 						question,
-						messageCount,
+						messageCount: history.messageCount,
 						wasWindowed,
 						inputTokenCounter,
 					},

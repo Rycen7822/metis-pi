@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod delivery;
 pub mod local_process;
 pub mod output;
 pub mod protocol;
