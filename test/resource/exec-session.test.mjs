@@ -554,6 +554,61 @@ createInterface({ input: process.stdin }).on("line", line => {
     assert.equal(replay.original_token_count, done.original_token_count);
   });
 
+  test("a failed native display spool preserves the latest output and the independent archive", { timeout: 15000 }, async t => {
+    const directory = temporaryDirectory(t);
+    const gate = join(directory, "spool-blocked");
+    const initial = "A".repeat(Mi + Mi / 2) + "ready";
+    const diagnostic = "final error 🙂\n";
+    const rawDiagnostic = "\x1b[31mfinal error 🙂\x1b[0m\r\n";
+    let spool;
+    const mkdtemp = fs.mkdtempSync;
+    t.mock.method(fs, "mkdtempSync", (prefix, ...args) => {
+      const path = mkdtemp(prefix, ...args);
+      if (String(prefix).endsWith("pi-exec-clean-")) spool = path;
+      return path;
+    });
+    const manager = createExecSessionManager({ bridgeBinaryPath: () => binary });
+    t.after(() => manager.shutdown());
+    const script = `const fs = require("node:fs");
+      process.stdout.write("A".repeat(${initial.length - 5}) + "ready");
+      const timer = setInterval(() => {
+        if (!fs.existsSync(${JSON.stringify(gate)})) return;
+        clearInterval(timer);
+        process.stdout.write("B".repeat(${2 * Mi}) + ${JSON.stringify(rawDiagnostic)});
+        process.exitCode = 7;
+      }, 10);`;
+    const running = await manager.exec(command(script, { archiveDirectory: directory, yield_time_ms: 1000 }), directory);
+    assert.ok(running.session_id);
+    const deadline = Date.now() + 5000;
+    while (manager.listSessions(5)[0]?.outputTail !== "ready" && Date.now() < deadline) await delay(10);
+    assert.equal(manager.listSessions(5)[0]?.outputTail, "ready");
+    assert.ok(spool && fs.existsSync(join(spool, "1")), "delivery already promoted to the segmented spool");
+    if (!running.output.endsWith("ready")) {
+      const live = await manager.write({ session_id: running.session_id, yield_time_ms: 250 });
+      assert.ok(live.output.endsWith("ready"));
+    }
+
+    fs.mkdirSync(join(spool, "2")); // The next segment cannot be created; the raw archive stays writable.
+    fs.writeFileSync(gate, "");
+    const poll = () => manager.write({ session_id: running.session_id, max_output_tokens: 20_000, yield_time_ms: 1000 });
+    const result = await poll();
+    assert.equal(result.exit_code, 7);
+    assert.ok(result.output.endsWith(diagnostic), "the final diagnostic survives the spool failure");
+    const cleanedLength = 2 * Mi + diagnostic.length;
+    const tailStart = initial.length + cleanedLength - result.output.length;
+    assert.ok(result.output.length <= 64 * 1024);
+    assert.ok(result.outputOmitted.includes(`[${initial.length}, ${tailStart})`));
+    assert.equal(result.original_token_count, Math.ceil(cleanedLength / 4));
+    assert.equal(result.fullOutputComplete, true);
+    assert.equal(result.fullOutputError, undefined);
+    assert.equal(fs.readFileSync(result.fullOutputPath, "utf8"), initial + "B".repeat(2 * Mi) + rawDiagnostic);
+    const replay = await poll();
+    assert.equal(replay.output, result.output);
+    assert.equal(replay.outputOmitted, result.outputOmitted);
+    assert.equal(replay.fullOutputComplete, true);
+    assert.equal(fs.existsSync(spool), false);
+  });
+
   test("post-exit idle cutoff retires dangling streams without flushing incomplete UTF-8", { timeout: 15000 }, async t => {
     const directory = fs.mkdtempSync(join(tmpdir(), "metis-exec-late-tail-"));
     const release = join(directory, "release"), emitted = join(directory, "emitted"), rootExit = join(directory, "root-exit");

@@ -336,13 +336,8 @@ impl LocalProcess {
                     || (new_event && (process.exit_code.is_some() || process.delivery.is_some()))
                     || tokio::time::Instant::now() >= deadline
                 {
-                    let delivery = process.delivery.as_mut().map(|delivery| {
-                        delivery.publish();
-                        delivery.snapshot()
-                    });
-                    let failure = if process.delivery.as_ref().is_some_and(CleanDelivery::failed) {
-                        Some("Cleaned output delivery spool is incomplete.".to_string())
-                    } else if after_seq < process.evicted_through_seq {
+                    let delivery = process.delivery.as_mut().filter(|_| new_event).map(CleanDelivery::publish);
+                    let failure = if after_seq < process.evicted_through_seq {
                         Some("Earlier output was omitted because the output retention limit was exceeded.".to_string())
                     } else {
                         None
@@ -532,7 +527,7 @@ fn push_decoded_output(process: &mut RunningProcess, stream: ExecOutputStream, t
     for chunk in &process.output {
         let text = std::str::from_utf8(&chunk.chunk).expect("decoded output");
         delivery.append(text);
-        if delivery.failed() {
+        if delivery.in_memory() {
             // No view has been published: the legacy chunks still cover this output.
             return;
         }

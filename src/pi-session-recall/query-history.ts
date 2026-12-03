@@ -13,7 +13,7 @@ const CONTEXT_TYPES = new Set(["compaction", "branch_summary", "custom_message"]
 const OTHER_TYPES = new Set([
 	"model_change", "thinking_level_change", "usage", "custom", "context_edit", "label", "session_info",
 ]);
-const ROLES = new Set(["user", "assistant", "toolResult", "system"]);
+const ROLES = new Set(["user", "assistant", "toolResult", "system", "bashExecution"]);
 
 class UnsupportedHistory extends Error {}
 

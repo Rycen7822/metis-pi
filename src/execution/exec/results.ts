@@ -23,6 +23,7 @@ export interface ExecResultSessionState extends ExecOutputSessionState {
 	updatedAt: number;
 	terminating: boolean;
 	outputError?: string | undefined;
+	process: { readonly usesNativeArchive: boolean };
 }
 
 function fromSnapshot(
@@ -41,7 +42,7 @@ function fromSnapshot(
   else result.exit_code = session.exitCode;
   if (snapshot.output.length < originalChars) session.buffer.archive?.preserve();
   Object.assign(result, session.buffer.archive?.info());
-  if (session.outputError || (result.outputOmitted && !result.fullOutputPath)) {
+  if (session.outputError || (result.outputOmitted && !result.fullOutputPath && !session.process.usesNativeArchive)) {
     result.fullOutputComplete = false;
     result.fullOutputError ??= session.outputError ?? "Full output archive unavailable";
   }

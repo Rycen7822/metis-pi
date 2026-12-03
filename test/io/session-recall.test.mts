@@ -485,6 +485,12 @@ test("a large historical query keeps branch order, tool calls and pre-compaction
   manager.appendMessage({ role: "toolResult", toolCallId: "call-1", toolName: "read", isError: false, timestamp: 0,
     content: [{ type: "text", text: "TOOL_BODY ñ\n" + '"\\\t\n'.repeat(87_500) }] });
   manager.appendCompaction("NATIVE_SUMMARY", kept, 12345);
+  for (const excludeFromContext of [false, true]) {
+    manager.appendMessage({
+      role: "bashExecution", command: "printf session", output: excludeFromContext ? "PRIVATE_SHELL" : "VISIBLE_SHELL",
+      exitCode: 0, cancelled: false, truncated: false, timestamp: 0, excludeFromContext,
+    });
+  }
   manager.appendMessage({ role: "user", content: "LATEST_STATE", timestamp: 0 });
   manager.appendCustomMessageEntry("test-message", "CUSTOM_TEXT", true);
   manager.appendCustomEntry("test-tail", { displayOnly: true });
@@ -493,15 +499,18 @@ test("a large historical query keeps branch order, tool calls and pre-compaction
   const original = readFileSync(sessionPath);
   assert.ok(original.length > 1024 * 1024);
   assert.notEqual(original.at(-1), 10, "opening with the writable SDK loader could append a newline");
+  if (process.platform === "linux") {
+    t.mock.method(SessionManager, "inMemory", () => assert.fail("ordinary shell messages must not trigger full history loading"));
+  }
   const result = await tool.execute("large", { action: "query", params: { sessionPath, question: "What changed?" } },
     undefined, undefined, ctx);
-  assert.equal(result.details.messageCount, 4, "the branch count includes the tool result but not the summary");
+  assert.equal(result.details.messageCount, 6, "the branch count includes tool and shell messages but not summaries");
   assert.equal(result.details.wasWindowed, false, "discarded bodies must not consume provider input budget");
   assert.equal(captured.length, 1);
   const text = messageText(captured[0]!.context.messages.find(message => message.role === "user")!);
   assert.match(text, /SHARED_ORIGINAL 𠮷🙂[\s\S]+BRANCH_SUMMARY[\s\S]+VISIBLE_ASSISTANT[\s\S]+read\(path="evidence\.txt"\)/);
-  assert.match(text, /evidence\.txt[\s\S]+NATIVE_SUMMARY[\s\S]+LATEST_STATE[\s\S]+CUSTOM_TEXT/);
-  assert.doesNotMatch(text, /ABANDONED_BODY|PRIVATE_THOUGHT|TOOL_BODY/);
+  assert.match(text, /evidence\.txt[\s\S]+NATIVE_SUMMARY[\s\S]+VISIBLE_SHELL[\s\S]+LATEST_STATE[\s\S]+CUSTOM_TEXT/);
+  assert.doesNotMatch(text, /ABANDONED_BODY|PRIVATE_THOUGHT|PRIVATE_SHELL|TOOL_BODY/);
   assert.deepEqual(readFileSync(sessionPath), original);
 });
 

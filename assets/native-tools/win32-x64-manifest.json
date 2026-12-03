@@ -3,11 +3,11 @@
   "target": "x86_64-pc-windows-msvc",
   "source": {
     "root": "native/tools",
-    "baseRevision": "1330a50bdda73266403c4e848daf934367d345dd",
-    "baseRef": "semantic-cpu-linux-x64-20261201.1-42-g1330a50",
+    "baseRevision": "9c32725c9e29b3926b412f5c86c6fe11d081d761",
+    "baseRef": "semantic-cpu-linux-x64-20261201.1-43-g9c32725",
     "modified": true,
     "verification": "Requires a Git checkout containing native/tools; installed packages contain helper bytes only.",
-    "sha256": "1654eb028ec3803035ac356c4591bf2d54e478feabb623a8cd6ddc9e582f3bad",
+    "sha256": "2a2d4b271def9d339c3e94ae17de19fd736631e86f5bee0292fb009eab08f3ff",
     "inputs": [
       {
         "path": "native/tools/Cargo.lock",
@@ -95,7 +95,7 @@
       },
       {
         "path": "native/tools/exec/delivery.rs",
-        "sha256": "4897f6f1b280614f80105b1ed5488caef9ffa5bd43cafcb7bceb1e5cf7c83f1d"
+        "sha256": "1deda23f33058d794c6f50c56b3da6cda938d1b452cb6a293a550c0ea81082d1"
       },
       {
         "path": "native/tools/exec/lib.rs",
@@ -103,7 +103,7 @@
       },
       {
         "path": "native/tools/exec/local_process.rs",
-        "sha256": "13a4935296abd2c624a31e70cac7f47f6aad7c6e8545fdc74a4f9d1b513e75eb"
+        "sha256": "577777288eb1913ee003f94a4c68a26b9e0e2719b51856ef48390a6e9d176484"
       },
       {
         "path": "native/tools/exec/main.rs",
@@ -115,7 +115,7 @@
       },
       {
         "path": "native/tools/exec/protocol.rs",
-        "sha256": "fd1630f983809c7c5935db8042fa1418b27f93b86871323d5482dbcbfa5e87cb"
+        "sha256": "845d9b155e1c3da3ae0d414e819cc4ae2e2b0a63cdee19353f59650c74126d6b"
       },
       {
         "path": "scripts/lib/native-assets.mjs",
@@ -149,8 +149,8 @@
   "assets": [
     {
       "path": "assets/native-tools/exec/win32-x64/exec_bridge.exe",
-      "sha256": "04295c61fb10418592c5f4a3e0db50126686d9c484883fd3d0011f970d862281",
-      "bytes": 1370624,
+      "sha256": "f5cb28f858e5cea08633fd650c465cd3db599bfa115ef0fbea8ac3f2b0b93f27",
+      "bytes": 1377280,
       "abi": {
         "machine": "x86-64",
         "crt": "static",

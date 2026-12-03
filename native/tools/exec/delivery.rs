@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::ops::RangeInclusive;
@@ -9,6 +9,7 @@ use crate::protocol::DeliverySnapshot;
 // Also used by the bridge client to address the little-endian UTF-16 files.
 const SEGMENT_CHARS: u64 = 1024 * 1024;
 pub(crate) const PROMOTION_CHARS: u64 = SEGMENT_CHARS;
+const FALLBACK_CHARS: u64 = 64 * 1024;
 
 /// The host owns the private directory. The producer appends to immutable
 /// offsets and only reclaims segments outside the rolling window and both
@@ -18,10 +19,9 @@ pub(crate) struct CleanDelivery {
     max_chars: u64,
     segments: BTreeSet<u64>,
     file: Option<File>,
-    written: u64,
-    observed: u64,
+    end_offset: u64,
     published: [Option<RangeInclusive<u64>>; 2],
-    failed: bool,
+    tail: Option<VecDeque<u16>>,
 }
 
 impl CleanDelivery {
@@ -31,32 +31,45 @@ impl CleanDelivery {
             max_chars,
             segments: BTreeSet::new(),
             file: None,
-            written: 0,
-            observed: 0,
+            end_offset: 0,
             published: [None, None],
-            failed: false,
+            tail: None,
         }
     }
 
     pub(crate) fn append(&mut self, text: &str) {
-        let before = self.written / SEGMENT_CHARS;
-        if self.failed {
-            self.observed += text.encode_utf16().count() as u64;
-            return;
+        if self.tail.is_none() {
+            let bytes: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let end = self.end_offset + (bytes.len() / 2) as u64;
+            if self.write_segments(&bytes).is_ok()
+                && (self.end_offset / SEGMENT_CHARS == end / SEGMENT_CHARS
+                    || self.prune(Some(end.saturating_sub(self.max_chars) / SEGMENT_CHARS)))
+            {
+                self.end_offset = end;
+                return;
+            }
+            self.file = None;
+            // Existing readers can still hold a disk view, but new output stays in memory.
+            self.prune(None);
         }
-        let bytes = text.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
-        self.observed += (bytes.len() / 2) as u64;
-        self.failed = self.write_segments(&bytes).is_err();
-        if self.written / SEGMENT_CHARS != before {
-            self.prune();
+
+        let tail = self.tail.get_or_insert_with(VecDeque::new);
+        let before = tail.len();
+        tail.extend(text.encode_utf16());
+        self.end_offset += (tail.len() - before) as u64;
+        let limit = self.max_chars.min(FALLBACK_CHARS) as usize;
+        tail.drain(..tail.len().saturating_sub(limit));
+        if matches!(tail.front(), Some(0xdc00..=0xdfff)) {
+            tail.pop_front();
         }
     }
 
     fn write_segments(&mut self, mut bytes: &[u8]) -> io::Result<()> {
+        let mut position = self.end_offset;
         while !bytes.is_empty() {
-            let offset = self.written % SEGMENT_CHARS;
+            let offset = position % SEGMENT_CHARS;
             if offset == 0 {
-                let index = self.written / SEGMENT_CHARS;
+                let index = position / SEGMENT_CHARS;
                 let mut options = OpenOptions::new();
                 options.write(true).create_new(true);
                 #[cfg(unix)]
@@ -68,47 +81,60 @@ impl CleanDelivery {
                 self.segments.insert(index);
             }
             let count = bytes.len().min(((SEGMENT_CHARS - offset) * 2) as usize);
-            self.file.as_mut().expect("active segment").write_all(&bytes[..count])?;
-            self.written += (count / 2) as u64;
+            let file = self.file.as_mut().expect("active segment");
+            file.write_all(&bytes[..count])?;
+            position += (count / 2) as u64;
             bytes = &bytes[count..];
         }
         Ok(())
     }
 
-    pub(crate) fn failed(&self) -> bool {
-        self.failed
+    pub(crate) fn in_memory(&self) -> bool {
+        self.tail.is_some()
     }
 
-    pub(crate) fn snapshot(&self) -> DeliverySnapshot {
-        DeliverySnapshot {
-            start_offset: self.written.saturating_sub(self.max_chars),
-            available_end_offset: self.written,
-            end_offset: self.observed,
-        }
-    }
-
-    pub(crate) fn publish(&mut self) {
-        let view = self.snapshot();
-        let segments = (view.start_offset < view.available_end_offset).then(|| {
-            view.start_offset / SEGMENT_CHARS..=(view.available_end_offset - 1) / SEGMENT_CHARS
-        });
-        if self.published[0] != segments {
+    pub(crate) fn publish(&mut self) -> DeliverySnapshot {
+        let end = self.end_offset;
+        let (start, tail) = match self.tail.as_mut() {
+            Some(tail) => (
+                end - tail.len() as u64,
+                Some(String::from_utf16(tail.make_contiguous()).expect("whole UTF-16 characters")),
+            ),
+            None => (end.saturating_sub(self.max_chars), None),
+        };
+        let segments = (tail.is_none() && start < end)
+            .then(|| start / SEGMENT_CHARS..=(end - 1) / SEGMENT_CHARS);
+        if self.published[0] != segments || tail.is_some() {
             self.published[1] = std::mem::replace(&mut self.published[0], segments);
-            self.prune();
+            if tail.is_some() {
+                self.prune(None);
+            }
+        }
+        DeliverySnapshot {
+            start_offset: start,
+            available_end_offset: end,
+            end_offset: end,
+            tail,
         }
     }
 
-    fn prune(&mut self) {
-        let first_live = self.snapshot().start_offset / SEGMENT_CHARS;
+    // If the filesystem won't reclaim old segments, stop growing the spool.
+    fn prune(&mut self, first_live: Option<u64>) -> bool {
+        let mut reclaimed = true;
         self.segments.retain(|index| {
-            if *index >= first_live || self.published.iter().flatten().any(|range| range.contains(index)) {
+            let pinned = self
+                .published
+                .iter()
+                .flatten()
+                .any(|range| range.contains(index));
+            if pinned || first_live.is_some_and(|first| *index >= first) {
                 return true;
             }
             let keep = fs::remove_file(self.directory.join(index.to_string()))
                 .is_err_and(|error| error.kind() != io::ErrorKind::NotFound);
-            // A filesystem that won't reclaim old segments must not grow the spool.
-            self.failed |= keep;
+            reclaimed &= !keep;
             keep
         });
+        reclaimed
     }
 }

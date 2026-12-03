@@ -9,6 +9,8 @@ export interface NativeOutputView {
 	startOffset: number;
 	availableEndOffset: number;
 	endOffset: number;
+	/** In-memory tail after a disk failure, covering exactly the published range. */
+	tail?: string;
 }
 
 export class NativeOutputDirectory {

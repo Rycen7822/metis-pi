@@ -45,6 +45,8 @@ pub struct DeliverySnapshot {
     pub start_offset: u64,
     pub available_end_offset: u64,
     pub end_offset: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

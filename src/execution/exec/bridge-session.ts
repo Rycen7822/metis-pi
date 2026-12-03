@@ -114,7 +114,8 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 				cachedArchive = response.archive;
 			}
 			const meta: BridgeOutputMeta = { sanitized, nativeArchive };
-			if (response.failure) {
+			// Older bridges reported a segmented display failure here too. It cannot lose raw bytes.
+			if (response.failure && !response.delivery) {
 				outputFailure ??= response.failure;
 				hooks.onOutput("", meta);
 			}
