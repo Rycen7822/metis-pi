@@ -1,8 +1,8 @@
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index f7c5db92889e24387df8cd0b20ae5dd08319d104..80779a7d5dd120ba2927f198b5985d729d7fc014 100644
+index 02f204658b44584cd97a8adb139daed1d2659d91..e1cb9c73abb68d3bb70ec90727f1d71948719bd7 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
-@@ -1533,6 +1533,7 @@ export class AgentSession {
+@@ -1544,6 +1544,7 @@ export class AgentSession {
  	 * Call this when completely done with the session.
  	 */
  	dispose(): void {
@@ -24,7 +24,7 @@ index 92bd8d133b647dc30c9cc97b77295bdfe6529fb6..2e46352286e7c3ea6f72f3c6a745047d
  	const hasThinkingEntry = sessionManager.getBranchMetadata().some((entry) => entry.type === "thinking_level_change");
  
 diff --git a/packages/coding-agent/src/core/session-entry-store.ts b/packages/coding-agent/src/core/session-entry-store.ts
-index 42061121872503703a462cd646c81ff777e77c63..0c905a8aa60e9280522be57534253b50a7dd0bb6 100644
+index 20503f49c4c3acd690e089fa65d72b2910e0cd21..5684ee11f121efb9aceedb0e3e002b3fe0d8f2d3 100644
 --- a/packages/coding-agent/src/core/session-entry-store.ts
 +++ b/packages/coding-agent/src/core/session-entry-store.ts
 @@ -35,6 +35,7 @@ export class SessionEntryStore {
@@ -35,7 +35,33 @@ index 42061121872503703a462cd646c81ff777e77c63..0c905a8aa60e9280522be57534253b50
  	private entryReadBuffer?: Buffer;
  	private rewriteEpoch = 0;
  	private sourceIsCurrent?: () => boolean;
-@@ -183,6 +184,7 @@ export class SessionEntryStore {
+@@ -172,11 +173,23 @@ export class SessionEntryStore {
+ 		)
+ 			return this.readEntries(metadata);
+ 		const admitted = this.projectionWindow(metadata, path);
+-		return metadata.map((entry) => {
++		const entries = metadata.map((entry) => {
+ 			const record = this.byId.get(entry.id);
+ 			if (!record) throw new Error(`Session entry not found: ${entry.id}`);
+-			return this.read(record, admitted.has(record) ? "retain" : "transient");
++			return this.read(record, "transient");
+ 		});
++		this.publishProjectionCache(entries, admitted);
++		return entries;
++	}
++
++	private publishProjectionCache(entries: readonly SessionEntry[], admitted: ReadonlySet<StoredSessionEntry>): void {
++		// A miss must not evict a still-unread hit from this same projection.
++		for (const entry of entries) {
++			const record = this.byId.get(entry.id);
++			if (record?.location && admitted.has(record) && !this.cachedEntry(record)) {
++				this.remember(record, entry, record.location.length);
++			}
++		}
+ 	}
+ 
+ 	/** Full bodies, one owned descriptor/buffer, and cooperative work slices, including cache-only reads. */
+@@ -187,6 +200,7 @@ export class SessionEntryStore {
  		isCurrent?: () => boolean,
  	): Promise<SessionEntry[]> {
  		const epoch = this.rewriteEpoch;
@@ -43,17 +69,33 @@ index 42061121872503703a462cd646c81ff777e77c63..0c905a8aa60e9280522be57534253b50
  		const assertCurrent = () => {
  			signal?.throwIfAborted();
  			if (epoch !== this.rewriteEpoch || (isCurrent && !isCurrent())) throw new SessionEntryStoreChangedError();
-@@ -232,7 +234,8 @@ export class SessionEntryStore {
+@@ -194,6 +208,7 @@ export class SessionEntryStore {
+ 		assertCurrent();
+ 		const admitted = this.projectionWindow(metadata, path);
+ 		const entries: SessionEntry[] = [];
++		let admitMisses = false;
+ 		let file: FileHandle | undefined, buffer: Buffer | undefined;
+ 		let bufferedOffset = -1,
+ 			bufferedBytes = 0;
+@@ -236,7 +251,8 @@ export class SessionEntryStore {
  							bufferedBytes = read;
  						}
  					}
 -					entries.push(this.decode(record, bytes, length, admitted.has(record) ? "retain" : "transient"));
-+					const retain = admission === this.cacheEpoch && admitted.has(record);
-+					entries.push(this.decode(record, bytes, length, retain ? "retain" : "transient"));
++					admitMisses ||= admitted.has(record);
++					entries.push(this.decode(record, bytes, length, "transient"));
  				}
  				if (performance.now() - sliceStarted >= 8) {
  					await setImmediate(undefined, { signal });
-@@ -341,6 +344,19 @@ export class SessionEntryStore {
+@@ -248,6 +264,7 @@ export class SessionEntryStore {
+ 			await file?.close();
+ 		}
+ 		assertCurrent();
++		if (admitMisses && admission === this.cacheEpoch) this.publishProjectionCache(entries, admitted);
+ 		return entries;
+ 	}
+ 
+@@ -345,6 +362,19 @@ export class SessionEntryStore {
  		return entry;
  	}
  
@@ -74,10 +116,10 @@ index 42061121872503703a462cd646c81ff777e77c63..0c905a8aa60e9280522be57534253b50
  		const previous = this.cache.get(record);
  		if (previous) {
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index 4363a65e43f6cb37918a638a55943545a7f6eee9..c95d231c385d017134580def7f7331fa2eb74e99 100644
+index dda808a352fe891dbd6d273ca44099d0e73c41f9..abb202cc181a4ffd9dfebd759df5f7e926f38c2d 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
-@@ -816,6 +816,8 @@ export class SessionManager {
+@@ -831,6 +831,8 @@ export class SessionManager {
  	private labelsById: Map<string, string> = new Map();
  	private labelTimestampsById: Map<string, string> = new Map();
  	private leafId: string | null = null;
@@ -86,7 +128,7 @@ index 4363a65e43f6cb37918a638a55943545a7f6eee9..c95d231c385d017134580def7f7331fa
  
  	/**
  	 * @param customSessionDir Custom session directory, or undefined for the cwd's default directory.
-@@ -854,6 +856,7 @@ export class SessionManager {
+@@ -869,6 +871,7 @@ export class SessionManager {
  	}
  
  	private _setSessionFile(sessionFile: string, preloadedFileEntries?: FileEntry[]): void {
@@ -94,7 +136,7 @@ index 4363a65e43f6cb37918a638a55943545a7f6eee9..c95d231c385d017134580def7f7331fa
  		this.sessionFile = resolvePath(sessionFile);
  		if (existsSync(this.sessionFile)) {
  			const store = preloadedFileEntries
-@@ -884,6 +887,7 @@ export class SessionManager {
+@@ -899,6 +902,7 @@ export class SessionManager {
  	}
  
  	newSession(options?: NewSessionOptions): string | undefined {
@@ -102,7 +144,7 @@ index 4363a65e43f6cb37918a638a55943545a7f6eee9..c95d231c385d017134580def7f7331fa
  		if (options?.id !== undefined) {
  			assertValidSessionId(options.id);
  		}
-@@ -1008,6 +1012,7 @@ export class SessionManager {
+@@ -1023,6 +1027,7 @@ export class SessionManager {
  	}
  
  	private _appendEntry(entry: SessionEntry): void {
@@ -110,7 +152,7 @@ index 4363a65e43f6cb37918a638a55943545a7f6eee9..c95d231c385d017134580def7f7331fa
  		const previousLeafId = this.leafId;
  		this.store.append(entry);
  		this.leafId = entry.id;
-@@ -1110,6 +1115,8 @@ export class SessionManager {
+@@ -1125,6 +1130,8 @@ export class SessionManager {
  			...(systemMessage ? { systemMessage: { ...systemMessage, timestamp: new Date(timestamp).getTime() } } : {}),
  		};
  		this._appendEntry(entry);
@@ -119,7 +161,7 @@ index 4363a65e43f6cb37918a638a55943545a7f6eee9..c95d231c385d017134580def7f7331fa
  		return entry.id;
  	}
  
-@@ -1392,7 +1399,11 @@ export class SessionManager {
+@@ -1465,7 +1472,11 @@ export class SessionManager {
  		}
  	}
  
@@ -132,7 +174,7 @@ index 4363a65e43f6cb37918a638a55943545a7f6eee9..c95d231c385d017134580def7f7331fa
  		const selected = selectContextEntries(path);
  		const sources = new Set<string>();
  		for (const [index, entry] of selected.entries()) {
-@@ -1410,7 +1421,52 @@ export class SessionManager {
+@@ -1483,7 +1494,55 @@ export class SessionManager {
  		);
  		const entries = this.store.readProjectionEntries(needed, path);
  		const edits = contextEdits(entries);
@@ -164,13 +206,16 @@ index 4363a65e43f6cb37918a638a55943545a7f6eee9..c95d231c385d017134580def7f7331fa
 +		return context ?? this.buildSessionContext();
 +	}
 +
-+	/** @internal First render only; source selection, including edited and display-only rows, remains authoritative. */
-+	consumeInitialDisplayEntries(): SessionEntry[] {
++	/** @internal Read display sources, consuming the prepared first-frame bodies if present. */
++	consumeInitialDisplayEntries(hasCustomRenderer?: (customType: string) => boolean): SessionEntry[] {
 +		const display = this.restoreDisplay;
 +		this.restoreDisplay = undefined;
-+		if (!display?.size) return this.buildContextEntries();
 +		const path = this.getBranchMetadata();
-+		const selected = selectContextEntries(path);
++		const context = selectContextEntries(path);
++		const selected = hasCustomRenderer
++			? context.filter((entry) => entry.type !== "custom" || hasCustomRenderer(entry.customType))
++			: context;
++		if (!display?.size) return this.store.readProjectionEntries(selected, path);
 +		const missing = this.store.readProjectionEntries(
 +			selected.filter((entry) => !display.has(entry.id)),
 +			path,
@@ -186,7 +231,7 @@ index 4363a65e43f6cb37918a638a55943545a7f6eee9..c95d231c385d017134580def7f7331fa
  	}
  
  	buildSessionContext(): SessionContext {
-@@ -1515,6 +1571,7 @@ export class SessionManager {
+@@ -1588,6 +1647,7 @@ export class SessionManager {
  		if (!this.store.has(branchFromId)) {
  			throw new Error(`Entry ${branchFromId} not found`);
  		}
@@ -194,7 +239,7 @@ index 4363a65e43f6cb37918a638a55943545a7f6eee9..c95d231c385d017134580def7f7331fa
  		this.leafId = branchFromId;
  	}
  
-@@ -1524,6 +1581,7 @@ export class SessionManager {
+@@ -1597,6 +1657,7 @@ export class SessionManager {
  	 * Use this when navigating to re-edit the first user message.
  	 */
  	resetLeaf(): void {
@@ -224,23 +269,40 @@ index dbd72f52bf1341e02da397a12a9948f28f211cb0..101e68609f3040c8632c3dd37961fd4c
  	}
  	if (hasRuntimeErrors) {
 diff --git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
-index fe001852b102e44def057591af03f6fd693fbd37..afe60be720f1536a31ae1269df6bc1ce4da6c66c 100644
+index fe001852b102e44def057591af03f6fd693fbd37..ee0dd14d965c1cd9ac739263452810ddd108fff0 100644
 --- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
 +++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
-@@ -4505,7 +4505,7 @@ export class InteractiveMode {
+@@ -4504,9 +4504,14 @@ export class InteractiveMode {
+ 		this.chatContainer.addChild(new ThemedText(() => theme.fg("warning", `${label}: ${reBilled}`), 1, 0));
  	}
  
++	private readDisplayEntries(): SessionEntry[] {
++		return this.sessionManager.consumeInitialDisplayEntries(
++			(type) => this.session.extensionRunner.getEntryRenderer(type) !== undefined,
++		);
++	}
++
  	renderInitialMessages(): void {
 -		const entries = this.sessionManager.buildContextEntries();
-+		const entries = this.sessionManager.consumeInitialDisplayEntries();
- 		this.renderSessionEntries(entries, {
+-		this.renderSessionEntries(entries, {
++		this.renderSessionEntries(this.readDisplayEntries(), {
  			updateFooter: true,
  			populateHistory: true,
+ 		});
+@@ -4559,7 +4564,7 @@ export class InteractiveMode {
+ 
+ 	private rebuildChatFromMessages(): void {
+ 		this.chatContainer.clear();
+-		this.renderSessionEntries(this.sessionManager.buildContextEntries());
++		this.renderSessionEntries(this.readDisplayEntries());
+ 	}
+ 
+ 	// =========================================================================
 diff --git a/packages/coding-agent/test/session-manager/lazy-body-cache.test.ts b/packages/coding-agent/test/session-manager/lazy-body-cache.test.ts
-index ce8a51cf0fc9c027120901460011a085a6503ffd..4630352150225909e12dff02b3ccdd784c3cbe3b 100644
+index 58f639da7d073e7889c767e79cb84b1f2a8218e5..e2f57de241b1c2c4152bd9f27701d970c08e2845 100644
 --- a/packages/coding-agent/test/session-manager/lazy-body-cache.test.ts
 +++ b/packages/coding-agent/test/session-manager/lazy-body-cache.test.ts
-@@ -62,6 +62,53 @@ describe("persisted session body cache", () => {
+@@ -80,6 +80,53 @@ describe("persisted session body cache", () => {
  		]);
  	});
  

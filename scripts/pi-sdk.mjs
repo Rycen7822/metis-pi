@@ -9,9 +9,11 @@ import { digest, readDistribution, replaceSdkPayload, sdkPackageDir, sdkPackages
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const patches = path.join(root, "sdk-patches", `pi-${sdkVersion}`);
+const patchNames = async () => (await readdir(patches)).filter(name => name.endsWith(".patch")).sort();
+
 async function patchIdentity() {
   const entries = [];
-  for (const name of (await readdir(patches)).filter(name => name.endsWith(".patch")).sort())
+  for (const name of await patchNames())
     entries.push({ file: name, sha256: digest(await readFile(path.join(patches, name))) });
   return { patches: entries, patchSet: digest(JSON.stringify(entries)) };
 }
@@ -37,7 +39,7 @@ async function verifySource(sdk) {
     await tar.x({ file: archive, cwd: expected, strict: true });
     execFileSync("git", ["init", "-q", expected]);
     const changed = new Set();
-    for (const file of (await readdir(patches)).filter(file => file.endsWith(".patch")).sort()) {
+    for (const file of await patchNames()) {
       const patch = path.join(patches, file), body = await readFile(patch, "utf8");
       execFileSync("git", ["-C", expected, "apply", "--check", patch]);
       execFileSync("git", ["-C", expected, "apply", patch]);
@@ -61,14 +63,12 @@ async function packageSDK(sdk) {
   for (const name of sdkPackages)
     assert.equal(JSON.parse(await readFile(path.join(sdk, "packages", name, "package.json"), "utf8")).version, version);
   const build = (name, script) => execFileSync("npm", ["--prefix", `packages/${name}`, "run", script], { cwd: sdk, stdio: "inherit" });
-  build("ai", "build:offline");
-  await cp(path.join(sdk, "packages/ai/dist"), path.join(sdk, "node_modules/@earendil-works/pi-ai/dist"), { recursive: true });
-  build("tui", "build");
-  await cp(path.join(sdk, "packages/tui/dist"), path.join(sdk, "node_modules/@earendil-works/pi-tui/dist"), { recursive: true });
-  build("codemode", "build");
-  await cp(path.join(sdk, "packages/codemode/dist"), path.join(sdk, "node_modules/@earendil-works/pi-codemode/dist"),
-    { recursive: true });
-  build("coding-agent", "build");
+  for (const name of sdkPackages) {
+    build(name, name === "ai" ? "build:offline" : "build");
+    // Later builds resolve the earlier packages through node_modules.
+    if (name !== "coding-agent")
+      await cp(path.join(sdk, "packages", name, "dist"), path.join(sdkPackageDir(sdk, name), "dist"), { recursive: true });
+  }
   const assets = path.join(root, "assets/pi-sdk");
   await mkdir(assets, { recursive: true });
   const staging = await mkdtemp(path.join(root, ".work/pi-sdk-build-"));

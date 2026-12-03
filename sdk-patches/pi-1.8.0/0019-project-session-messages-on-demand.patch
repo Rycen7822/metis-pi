@@ -1,5 +1,5 @@
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
-index e028b6e2e2053c5711f59c4b17df82606f93266e..f7c5db92889e24387df8cd0b20ae5dd08319d104 100644
+index e028b6e2e2053c5711f59c4b17df82606f93266e..02f204658b44584cd97a8adb139daed1d2659d91 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
 +++ b/packages/coding-agent/src/core/agent-session.ts
 @@ -73,6 +73,7 @@ import {
@@ -22,7 +22,7 @@ index e028b6e2e2053c5711f59c4b17df82606f93266e..f7c5db92889e24387df8cd0b20ae5dd0
  		}
  		return settings;
  	}
-@@ -870,14 +874,22 @@ export class AgentSession {
+@@ -870,14 +874,23 @@ export class AgentSession {
  	}
  
  	private async _compactBeforeNextAssistantResponse(context: AgentContext): Promise<AgentContext> {
@@ -34,7 +34,8 @@ index e028b6e2e2053c5711f59c4b17df82606f93266e..f7c5db92889e24387df8cd0b20ae5dd0
 -			return { ...context, messages: projection.messages };
 +		if (model && !isVirtualModel(model) && model.contextWindow > 0) {
 +			const fast = estimateContextUsageFromTail(session);
-+			const projection = fast === undefined ? session.buildSessionProjection() : undefined;
++			const projection =
++				fast === undefined ? session.buildSessionProjection({ entries: "message-sources" }) : undefined;
 +			const tokens = projection
 +				? estimateProjectedContextTokens(projection, session.getBranchMetadata()).tokens
 +				: fast;
@@ -50,7 +51,7 @@ index e028b6e2e2053c5711f59c4b17df82606f93266e..f7c5db92889e24387df8cd0b20ae5dd0
  	}
  
  	private _installAgentRequestProjection(): void {
-@@ -886,10 +898,15 @@ export class AgentSession {
+@@ -886,10 +899,15 @@ export class AgentSession {
  			const failed = this._failedResponse;
  			this._failedResponse = undefined;
  			const prepare = async () => {
@@ -59,7 +60,7 @@ index e028b6e2e2053c5711f59c4b17df82606f93266e..f7c5db92889e24387df8cd0b20ae5dd0
 +				const model = this.agent.state.model;
 +				const projection =
 +					(model && isVirtualModel(model)) || previousPrepareRequest
-+						? this.sessionManager.buildSessionProjection()
++						? this.sessionManager.buildSessionProjection({ entries: "message-sources" })
 +						: undefined;
  				const canonicalContext = {
  					...request.context,
@@ -68,18 +69,98 @@ index e028b6e2e2053c5711f59c4b17df82606f93266e..f7c5db92889e24387df8cd0b20ae5dd0
  					// Messages declare the provider-visible loadout; context.tools keeps executable implementations.
  					tools: this.agent.state.tools.slice(),
  				};
-@@ -933,7 +950,9 @@ export class AgentSession {
+@@ -933,7 +951,12 @@ export class AgentSession {
  			}
  			// The route stands: the router already decided this request. The state entry does not change
  			// the projection.
 -			if (this._exceedsCompactionThreshold(route.model, projection)) {
 +			if (
-+				this._exceedsCompactionThreshold(route.model, projection ?? this.sessionManager.buildSessionProjection())
++				this._exceedsCompactionThreshold(
++					route.model,
++					projection ?? this.sessionManager.buildSessionProjection({ entries: "message-sources" }),
++				)
 +			) {
  				await this._runAutoCompaction("threshold", false);
  				({ previous, context } = await prepare());
  			}
-@@ -4506,6 +4525,9 @@ export class AgentSession {
+@@ -1034,7 +1057,7 @@ export class AgentSession {
+ 	// =========================================================================
+ 
+ 	private _refreshFinalizedContext(): void {
+-		const projection = this.sessionManager.buildSessionProjection();
++		const projection = this.sessionManager.buildSessionProjection({ entries: "message-sources" });
+ 		for (const entry of projection.entries) {
+ 			for (const message of entry.messages) this._entryIdsByMessage.set(message, entry.sourceEntry.id);
+ 		}
+@@ -1098,24 +1121,31 @@ export class AgentSession {
+ 	): BoundaryContextPreview {
+ 		const projection = drafts.length
+ 			? this._createBoundaryPreviewManager(drafts).buildSessionProjection()
+-			: this.sessionManager.buildSessionProjection();
++			: this.sessionManager.captureBoundaryProjection();
+ 		const pendingMessages = this._getPendingBoundaryMessages();
+-		const llmMessages = convertToLlm(projection.messages);
+-		const finalRole = llmMessages[llmMessages.length - 1]?.role;
+-		const hasNonSystemContext = llmMessages.some((message) => message.role !== "system");
+-		const contextCanContinue = hasNonSystemContext && finalRole !== "assistant";
+-		const pendingCustomContext = this._pendingCustomMessages.length > 0;
++		const queued = this.agent.hasQueuedMessages();
++		const pendingCustom = this._pendingCustomMessages.length > 0;
++		let llmMessages = drafts.length ? convertToLlm(projection.messages) : undefined;
++		const llm = () => (llmMessages ??= convertToLlm(projection.messages));
+ 		return {
+-			contextEntries: projection.entries,
+-			contextMessages: projection.messages,
+-			llmMessages,
++			get contextEntries() {
++				return projection.entries;
++			},
++			get contextMessages() {
++				return projection.messages;
++			},
++			get llmMessages() {
++				return llm();
++			},
+ 			pendingMessages,
+-			canContinue:
+-				contextCanContinue ||
+-				pendingCustomContext ||
+-				(boundary === "turn_end"
+-					? this.agent.hasQueuedMessages()
+-					: finalRole === "assistant" && this.agent.hasQueuedMessages()),
++			get canContinue() {
++				if (pendingCustom || (boundary === "turn_end" && queued)) return true;
++				const messages = llm();
++				const finalRole = messages.at(-1)?.role;
++				return finalRole === "assistant"
++					? boundary === "agent_before_settle" && queued
++					: messages.some((message) => message.role !== "system");
++			},
+ 		};
+ 	}
+ 
+@@ -1326,7 +1356,7 @@ export class AgentSession {
+ 
+ 		const messageIndex = this.agent.state.messages.indexOf(message);
+ 		if (messageIndex < 0) return undefined;
+-		const projection = this.sessionManager.buildSessionProjection();
++		const projection = this.sessionManager.buildSessionProjection({ entries: "message-sources" });
+ 		let projectedIndex = 0;
+ 		for (const entry of projection.entries) {
+ 			for (let i = 0; i < entry.messages.length; i++) {
+@@ -2151,10 +2181,9 @@ export class AgentSession {
+ 			);
+ 			this._commitBoundaryDrafts(result.entries);
+ 			this._flushPendingCustomMessages();
+-			const finalContext = this._buildBoundaryContext([], "agent_before_settle");
+ 			if (this._abortDuringBeforeSettle) return false;
+ 			const shouldContinue = result.continue || this.agent.hasQueuedMessages();
+-			if (shouldContinue && !finalContext.canContinue) {
++			if (shouldContinue && !this._buildBoundaryContext([], "agent_before_settle").canContinue) {
+ 				if (result.continue) this._reportInvalidBoundaryContinuation("agent_before_settle");
+ 				return false;
+ 			}
+@@ -4506,10 +4535,13 @@ export class AgentSession {
  		const contextWindow = model.contextWindow ?? 0;
  		if (contextWindow <= 0) return undefined;
  
@@ -89,6 +170,11 @@ index e028b6e2e2053c5711f59c4b17df82606f93266e..f7c5db92889e24387df8cd0b20ae5dd0
  		// After compaction, the last assistant usage reflects pre-compaction context size.
  		// We can only trust usage from an assistant that responded after the latest compaction.
  		// If no such assistant exists, context token count is unknown until the next LLM response.
+-		const projection = this.sessionManager.buildSessionProjection();
++		const projection = this.sessionManager.buildSessionProjection({ entries: "message-sources" });
+ 		const branch = this.sessionManager.getBranchMetadata();
+ 		const latestCompaction = getLatestCompactionEntry(branch);
+ 
 diff --git a/packages/coding-agent/src/core/compaction/compaction.ts b/packages/coding-agent/src/core/compaction/compaction.ts
 index feec0188b6c41640492daff95c6bcda575217430..a9578a15a8d966277e1d52c56fcef784827ff2bc 100644
 --- a/packages/coding-agent/src/core/compaction/compaction.ts
@@ -169,11 +255,38 @@ index feec0188b6c41640492daff95c6bcda575217430..a9578a15a8d966277e1d52c56fcef784
  	}
  	return undefined;
  }
+diff --git a/packages/coding-agent/src/core/session-entry-store.ts b/packages/coding-agent/src/core/session-entry-store.ts
+index 42061121872503703a462cd646c81ff777e77c63..20503f49c4c3acd690e089fa65d72b2910e0cd21 100644
+--- a/packages/coding-agent/src/core/session-entry-store.ts
++++ b/packages/coding-agent/src/core/session-entry-store.ts
+@@ -68,6 +68,10 @@ export class SessionEntryStore {
+ 		this.byId.set(entry.id, record);
+ 	}
+ 
++	get projectionEpoch(): number {
++		return this.rewriteEpoch;
++	}
++
+ 	get size(): number {
+ 		return this.byId.size;
+ 	}
 diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
-index 19c3c6cbe2012f5f195ce43d02cb563dcdd2e5f7..4363a65e43f6cb37918a638a55943545a7f6eee9 100644
+index 19c3c6cbe2012f5f195ce43d02cb563dcdd2e5f7..dda808a352fe891dbd6d273ca44099d0e73c41f9 100644
 --- a/packages/coding-agent/src/core/session-manager.ts
 +++ b/packages/coding-agent/src/core/session-manager.ts
-@@ -395,25 +395,36 @@ export function buildSessionProjection(
+@@ -93,6 +93,11 @@ export type ReadonlySessionManager = Pick<
+ 	| "getSessionName"
+ >;
+ 
++interface SessionProjectionOptions {
++	/** Omit unrelated entries when the caller only needs message provenance and edits. Defaults to the complete view. */
++	entries?: "all" | "message-sources";
++}
++
+ /** A body-free tree snapshot; complete entries are read explicitly from its original store. */
+ export interface SessionTreeSource {
+ 	roots: SessionTreeNode<SessionEntryMetadata>[];
+@@ -395,25 +400,46 @@ export function buildSessionProjection(
  	return projectContextEntries(selectContextEntries(path), getSessionContextSettings(path));
  }
  
@@ -193,6 +306,16 @@ index 19c3c6cbe2012f5f195ce43d02cb563dcdd2e5f7..4363a65e43f6cb37918a638a55943545
 +		entry.type === "branch_summary" ||
 +		(entry.type === "compaction" && index === 0)
 +	);
++}
++
++function selectProjectionEntries(
++	path: SessionEntryMetadata[],
++	entries: SessionProjectionOptions["entries"],
++): SessionEntryMetadata[] {
++	const selected = selectContextEntries(path);
++	return entries === "message-sources"
++		? selected.filter((entry, index) => projectsMessages(entry, index) || entry.type === "context_edit")
++		: selected;
 +}
 +
  function projectContextEntries(
@@ -221,7 +344,7 @@ index 19c3c6cbe2012f5f195ce43d02cb563dcdd2e5f7..4363a65e43f6cb37918a638a55943545
  		}),
  	);
  	return {
-@@ -1083,7 +1094,7 @@ export class SessionManager {
+@@ -1083,7 +1109,7 @@ export class SessionManager {
  		usage?: Usage,
  	): string {
  		const timestamp = new Date().toISOString();
@@ -230,7 +353,117 @@ index 19c3c6cbe2012f5f195ce43d02cb563dcdd2e5f7..4363a65e43f6cb37918a638a55943545
  		const id = generateId(this.store);
  		const entry: CompactionEntry<T> = {
  			type: "compaction",
-@@ -1381,9 +1392,30 @@ export class SessionManager {
+@@ -1240,12 +1266,15 @@ export class SessionManager {
+ 
+ 	/** Facts on the requested branch, in root-to-leaf order. */
+ 	getBranchMetadata(fromId?: string): SessionEntryMetadata[] {
++		return this.branchMetadata(this.store, fromId ?? this.leafId);
++	}
++
++	private branchMetadata(store: SessionEntryStore, startId: string | null): SessionEntryMetadata[] {
+ 		const path: SessionEntryMetadata[] = [];
+-		const startId = fromId ?? this.leafId;
+-		let current = startId ? this.store.getMetadata(startId) : undefined;
++		let current = startId ? store.getMetadata(startId) : undefined;
+ 		while (current) {
+ 			path.push(current);
+-			current = current.parentId ? this.store.getMetadata(current.parentId) : undefined;
++			current = current.parentId ? store.getMetadata(current.parentId) : undefined;
+ 		}
+ 		path.reverse();
+ 		return path;
+@@ -1351,39 +1380,115 @@ export class SessionManager {
+ 	 * Build the session context (what gets sent to the LLM).
+ 	 * Uses tree traversal from current leaf.
+ 	 */
+-	buildSessionProjection(): SessionProjection {
++	buildSessionProjection(options: SessionProjectionOptions = {}): SessionProjection {
+ 		const path = this.getBranchMetadata();
+ 		return projectContextEntries(
+-			this.store.readProjectionEntries(selectContextEntries(path), path),
++			this.store.readProjectionEntries(selectProjectionEntries(path, options.entries), path),
+ 			getSessionContextSettings(path),
+ 		);
+ 	}
+ 
++	/** Capture a boundary view without reading bodies or adopting later branch appends. */
++	captureBoundaryProjection(): Pick<SessionProjection, "entries" | "messages"> {
++		const store = this.store,
++			leaf = this.leafId,
++			epoch = store.projectionEpoch,
++			source = this.sessionFile;
++		let path: SessionEntryMetadata[] | undefined;
++		let scoped: SessionProjection | undefined;
++		let entries: ProjectedSessionEntry[] | undefined;
++		const capturedPath = () => {
++			if (store.projectionEpoch !== epoch || (this.store !== store && this.sessionFile === source)) {
++				throw new SessionEntryStoreChangedError();
++			}
++			return (path ??= this.branchMetadata(store, leaf));
++		};
++		const messageProjection = () => {
++			if (scoped) return scoped;
++			const branch = capturedPath();
++			return (scoped = projectContextEntries(
++				store.readProjectionEntries(selectProjectionEntries(branch, "message-sources"), branch),
++				getSessionContextSettings(branch),
++			));
++		};
++		return {
++			get messages() {
++				return messageProjection().messages;
++			},
++			get entries() {
++				if (entries) return entries;
++				const branch = capturedPath();
++				if (!scoped) {
++					scoped = projectContextEntries(
++						store.readProjectionEntries(selectContextEntries(branch), branch),
++						getSessionContextSettings(branch),
++					);
++					return (entries = scoped.entries);
++				}
++				const selected = selectContextEntries(branch);
++				const existing = new Map(scoped.entries.map((entry) => [entry.sourceEntry.id, entry]));
++				const missing = store.readProjectionEntries(
++					selected.filter((entry) => !existing.has(entry.id)),
++					branch,
++				);
++				for (const sourceEntry of missing) existing.set(sourceEntry.id, { sourceEntry, messages: [] });
++				return (entries = selected.map((entry) => existing.get(entry.id)!));
++			},
++		};
++	}
++
+ 	/** Cooperative body loading with the same projection rules; callers still revalidate source content after awaits. */
+-	async buildSessionProjectionAsync(options: { signal?: AbortSignal } = {}): Promise<SessionProjection> {
++	async buildSessionProjectionAsync(
++		options: SessionProjectionOptions & { signal?: AbortSignal } = {},
++	): Promise<SessionProjection> {
+ 		const { signal } = options;
+ 		signal?.throwIfAborted();
+ 		const store = this.store;
+ 		const leaf = this.leafId;
+ 		const path = this.getBranchMetadata();
+ 		try {
+-			const entries = await store.readProjectionEntriesAsync(selectContextEntries(path), path, signal);
++			const entries = await store.readProjectionEntriesAsync(
++				selectProjectionEntries(path, options.entries),
++				path,
++				signal,
++			);
+ 			signal?.throwIfAborted();
+-			if (store !== this.store || leaf !== this.leafId) return this.buildSessionProjection();
++			if (store !== this.store || leaf !== this.leafId) return this.buildSessionProjection(options);
+ 			return projectContextEntries(entries, getSessionContextSettings(path));
+ 		} catch (error) {
+ 			signal?.throwIfAborted();
+ 			// A concurrent rewrite/reload must not publish a torn set of locations.
+ 			// Complete against the current source synchronously rather than introducing a new failure mode.
+ 			if (store !== this.store || leaf !== this.leafId || error instanceof SessionEntryStoreChangedError)
+-				return this.buildSessionProjection();
++				return this.buildSessionProjection(options);
+ 			throw error;
  		}
  	}
  
@@ -298,25 +531,40 @@ index 50e705e816239d9df24ccb8432d8c9e1b25d235c..c9c4da967064f9a332adc72559df8c4b
  		const { session, sessionManager } = await createSession();
  
 diff --git a/packages/coding-agent/test/session-manager/lazy-body-cache.test.ts b/packages/coding-agent/test/session-manager/lazy-body-cache.test.ts
-index 57977b072a711a30065fe3628e8b868915b35642..ce8a51cf0fc9c027120901460011a085a6503ffd 100644
+index 57977b072a711a30065fe3628e8b868915b35642..58f639da7d073e7889c767e79cb84b1f2a8218e5 100644
 --- a/packages/coding-agent/test/session-manager/lazy-body-cache.test.ts
 +++ b/packages/coding-agent/test/session-manager/lazy-body-cache.test.ts
-@@ -32,6 +32,36 @@ describe("persisted session body cache", () => {
+@@ -32,6 +32,54 @@ describe("persisted session body cache", () => {
  		expect(readFileSync(file, "utf8").endsWith("\n")).toBe(true);
  	});
  
-+	it("keeps the compacted message view and full provenance consistent after edits and a reopen", () => {
++	it("keeps scoped and full model provenance consistent after edits, compaction, and a branch change", async () => {
 +		const seed = SessionManager.create(directory, directory);
 +		seed.appendMessage({ role: "system", content: "original prompt", timestamp: 1 });
-+		const user = seed.appendMessage(userMsg("original"));
 +		const archive = seed.appendCustomEntry("archive", { body: "not a conversation message" });
++		const user = seed.appendMessage(userMsg("original"));
 +		const visible = seed.appendCustomMessageEntry("note", "visible to the model", false);
-+		seed.appendContextEdit(user, { content: "replacement" });
-+		seed.appendContextEdit(visible, null);
-+		seed.appendCompaction("older", user, 100);
-+		seed.appendCompaction("newest", user, 90);
++		const replace = seed.appendContextEdit(user, { content: "replacement" });
++		const hide = seed.appendContextEdit(visible, null);
++		seed.appendCompaction("older", archive, 100);
++		const checkpoint = seed.appendCompaction("newest", archive, 90);
++		seed.appendThinkingLevelChange("high");
 +		const session = SessionManager.open(seed.getSessionFile()!);
 +		const full = session.buildSessionProjection();
++		const options = { entries: "message-sources" } as const;
++		const scoped = session.buildSessionProjection(options);
++		expect(scoped).toMatchObject({ messages: full.messages, model: full.model, thinkingLevel: "high" });
++		expect(scoped.entries.map(({ sourceEntry }) => sourceEntry.id)).toEqual([
++			checkpoint,
++			user,
++			visible,
++			replace,
++			hide,
++		]);
++		expect(scoped.entries.find(({ sourceEntry }) => sourceEntry.id === user)?.sourceEntry).toMatchObject({
++			message: { content: "original" },
++		});
++		expect(await session.buildSessionProjectionAsync(options)).toEqual(scoped);
 +		const actual = session.buildSessionContext();
 +		expect(actual.messages).toEqual(full.messages);
 +		expect(actual.messages).toMatchObject([
@@ -327,8 +575,11 @@ index 57977b072a711a30065fe3628e8b868915b35642..ce8a51cf0fc9c027120901460011a085
 +		expect(full.entries.find((entry) => entry.sourceEntry.id === archive)?.sourceEntry).toMatchObject({
 +			data: { body: "not a conversation message" },
 +		});
-+		session.branch(visible);
-+		expect(session.buildSessionContext().messages).toMatchObject([
++		const cold = SessionManager.open(seed.getSessionFile()!);
++		const loading = cold.buildSessionProjectionAsync(options);
++		cold.branch(visible);
++		expect((await loading).entries.some(({ sourceEntry }) => sourceEntry.id === archive)).toBe(false);
++		expect((await loading).messages).toMatchObject([
 +			{ role: "system", content: "original prompt" },
 +			{ role: "user", content: "original" },
 +			{ role: "custom", content: "visible to the model" },
