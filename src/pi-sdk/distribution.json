@@ -9,7 +9,7 @@
     },
     {
       "file": "0001-reuse-visible-row-composition.patch",
-      "sha256": "f2351afa14d96624e9c27d5996b9817da8b2a30f04db87512c351b3615ab265a"
+      "sha256": "3973f18535f9e8bee221c2c61b4c8017687b76a44d66d30763294eed5a35368c"
     },
     {
       "file": "0003-load-session-bodies-on-demand.patch",
@@ -85,7 +85,7 @@
     },
     {
       "file": "0023-share-restored-history-and-retire-cold-bodies.patch",
-      "sha256": "963cb5f33f25a72e2888ceee14860193d9d1d1692061fccf1bdc1b529e92c957"
+      "sha256": "fc60a52afd19f6aecfb33e2ec0d538501601055b4a86b3c3ff2d1f73a9e5d463"
     },
     {
       "file": "0024-bound-unknown-tool-previews.patch",
@@ -112,10 +112,6 @@
       "sha256": "e1543de357748ed2ce6e4f75cbc371f1f2723fa6fefeaa403dc2c55909931998"
     },
     {
-      "file": "0034-share-session-metadata-strings.patch",
-      "sha256": "2a3ee4252405347c6d348ee1a18e935140339e18f50498119ee229feadfb076a"
-    },
-    {
       "file": "0035-dehydrate-offscreen-transcript-cards.patch",
       "sha256": "6c5f5e232447a6933843d7366d52737a0b79952d13668494359d0afc0bbdbb56"
     },
@@ -124,11 +120,11 @@
       "sha256": "d52ea56f8135ae1ff03fe9ede3a64b30a57673683417469e63ace37131bd7758"
     }
   ],
-  "patchSet": "0cbefb73b22ae7874e3875e376689177fc30503dd2d4d51c88e2a17218586ed2",
+  "patchSet": "bb7d119630952d7ad20cc047eb07e03c0414905dd62b7e9356a5512f96468172",
   "archive": {
     "file": "pi-1.8.0.tgz",
-    "sha256": "a3a2ba51c642380bf79613fd57aba5115f576f833bc50864b94d79b1a82eb980",
-    "bytes": 6251959,
-    "unpackedBytes": 27826963
+    "sha256": "446d4756133de9b9002befb45d2e65475cfd135b10450a45386c43851cc7b719",
+    "bytes": 6251568,
+    "unpackedBytes": 27824285
   }
 }
