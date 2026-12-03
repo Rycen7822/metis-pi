@@ -6,6 +6,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 export const image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==";
+// A credential command large enough to require native Git Bash's env transport on Windows.
+export const longCredentialCommand = script => `!# ${"x".repeat(9_000)}\n${script}`;
+const statelessVersion = "2026-07-28";
 const tools = (type, annotations = { readOnlyHint: true }) => [
   {
     name: "echo",
@@ -42,6 +45,12 @@ async function rpc(message, state) {
       capabilities: { tools: { listChanged: true }, resources: {} },
       serverInfo: { name: "fixture", version: "1" },
     };
+  }
+  if (method === "server/discover" && state.stateless) {
+    state.record?.(method);
+    if (params._meta?.["io.modelcontextprotocol/protocolVersion"] !== statelessVersion)
+      throw new Error("Missing stateless request metadata");
+    return { supportedVersions: [statelessVersion], capabilities: { tools: { listChanged: state.listChanged === true } } };
   }
   if (method === "tools/list") {
     const configured = state.schema ? JSON.parse(readFileSync(state.schema, "utf8")) : state;
@@ -100,9 +109,12 @@ async function rpc(message, state) {
   if (method === "ping") return {};
   throw new Error(`Unsupported fixture method: ${method}`);
 }
-export async function startHttp({ oauth = false } = {}) {
+export async function startHttp({ oauth = false, stateless = false } = {}) {
   const state = {
     type: "integer",
+    stateless,
+    listenCount: 0,
+    maxListeners: 0,
     starts: 0,
     calls: 0,
     refreshes: 0,
@@ -111,7 +123,9 @@ export async function startHttp({ oauth = false } = {}) {
     expire: false,
     fail: false,
   };
-  const streams = new Set();
+  const streams = new Set(), subscriptions = new Map();
+  const sse = (res, message) => res.write(`data: ${JSON.stringify({ jsonrpc: "2.0", ...message })}\n\n`);
+  const subscriptionMeta = id => ({ "io.modelcontextprotocol/subscriptionId": id });
   let base;
   const server = createServer(async (req, res) => {
     try {
@@ -185,7 +199,21 @@ export async function startHttp({ oauth = false } = {}) {
         state.expire = false;
         return json({}, 404);
       }
+      if (stateless && message.method === "subscriptions/listen") {
+        state.listenCount++;
+        if (!state.listChanged || message.params.notifications.toolsListChanged !== true)
+          return json({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "unsupported" } });
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        subscriptions.set(res, message.id);
+        state.maxListeners = Math.max(state.maxListeners, subscriptions.size);
+        res.on("close", () => subscriptions.delete(res));
+        sse(res, { method: "notifications/subscriptions/acknowledged",
+          params: { _meta: subscriptionMeta(message.id), notifications: { toolsListChanged: true } } });
+        return;
+      }
       const result = await rpc(message, state);
+      if (stateless && state.rejectInitialize && message.method === "initialize")
+        return json({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "unsupported" } }, 400);
       if (state.reply && await state.reply(message, result, res)) return;
       if (message.method === "tools/call" && state.fail) return json({ error: "after-side-effect" }, 502);
       return json(
@@ -203,9 +231,12 @@ export async function startHttp({ oauth = false } = {}) {
   return {
     url: base + "/mcp",
     state,
+    get listeners() { return subscriptions.size; },
+    endSubscriptions: () => { for (const stream of subscriptions.keys()) stream.end(); },
     notify: () => {
-      for (const stream of streams)
-        stream.write('data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n');
+      for (const stream of streams) sse(stream, { method: "notifications/tools/list_changed" });
+      for (const [stream, id] of subscriptions)
+        sse(stream, { method: "notifications/tools/list_changed", params: { _meta: subscriptionMeta(id) } });
     },
     close: async () => {
       for (const stream of streams) stream.destroy();
@@ -221,6 +252,7 @@ if (process.argv[2] === "stdio" && import.meta.url === pathToFileURL(process.arg
       starts: 0,
       calls: 0,
       schema: process.argv[4],
+      stateless: Boolean(process.env.MCP_FIXTURE_STATELESS),
       initializeDelay: Number(process.argv[5] ?? 0),
       failResources: process.env.MCP_FIXTURE_FAIL_RESOURCES === "1",
       record: (line) => appendFileSync(log, line + "\n"),
@@ -241,9 +273,20 @@ if (process.argv[2] === "stdio" && import.meta.url === pathToFileURL(process.arg
   lines.on("close", () => {
     if (!state.initializeDelay) process.exit();
   });
+  const mode = process.env.MCP_FIXTURE_STATELESS;
+  let rejectedInitialize = false;
   lines.on("line", async (line) => {
     const message = JSON.parse(line);
-    if (message.id === undefined) return;
+    if (message.id === undefined || rejectedInitialize) return;
+    if (mode && message.method === "initialize") {
+      rejectedInitialize = true; // Never answer discovery on this process.
+      state.record("rejected initialize");
+      const rejection = { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "unsupported" } };
+      process.stdout.write(JSON.stringify(rejection) + "\n", () => {
+        if (mode === "strict") process.exit(0);
+      });
+      return;
+    }
     try {
       process.stdout.write(
         JSON.stringify({ jsonrpc: "2.0", id: message.id, result: await rpc(message, state) }) + "\n",

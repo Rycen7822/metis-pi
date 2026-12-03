@@ -78,9 +78,15 @@ Metis 使用 Pi 的 `<agentDir>/mcp.json` 和可信项目的 `<cwd>/.pi/mcp.json
 | `idleTimeoutSeconds` | 正数，单位秒。没有调用或等待中的操作时，按空闲时间回收连接。 |
 | `keepAliveServers` | 指定服务器按需连接，连接后保留到重载或会话关闭。 |
 | `exposure` / `toolExposure` | Pi 服务器字段：`codemode`（默认）、`deferred`、`direct` 或 `hidden`。 |
+| `protocol` | 服务器字段，支持 `auto`（先尝试旧握手）或 `2026-07-28`（直接使用无状态 MCP）。 |
 | `autoEnableCodemode` | 在 `mcp.json` 中设为 `false`，关闭自动激活 Codemode。 |
 
-支持 stdio 和 Streamable HTTP。发现结果缓存在 `<agentDir>/cache/metis-mcp/`，其中只存目录信息；实际调用经过 Pi 的权限检查。显式会话过期可重连重试一次，其他失败按原样返回。
+支持 stdio 和 Streamable HTTP。未指定 `protocol` 时先尝试旧握手，被拒绝后在同一连接上尝试无状态发现。
+仅未指定协议的 stdio 服务器可在明确拒绝且同连接发现失败（非超时）后，以无状态协议重新启动一次。
+无状态服务器声明支持工具变更时，Metis 在连接存续期间监听并刷新工具目录；监听断开后有限次重开，补刷错过的变更。
+
+发现结果缓存在 `<agentDir>/cache/metis-mcp/`，其中只存目录信息；实际调用经过 Pi 的权限检查。
+显式会话过期可重连重试一次，其他调用失败按原样返回。
 
 HTTP JSON 回复及单个 SSE 事件最多 16 MiB。传输超限会终止结果接收；请使用服务器分页或资源链接。调用成功后的模型输出截断采用另一套限制。
 

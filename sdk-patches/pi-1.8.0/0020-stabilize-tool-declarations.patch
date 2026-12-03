@@ -1,0 +1,85 @@
+diff --git a/packages/ai/src/utils/transcript.ts b/packages/ai/src/utils/transcript.ts
+index e9bec79f8c23b422b8baa542d126e1431c03b0cb..e43cbb54a86290f7d7b80332d4771c1a1c3b580c 100644
+--- a/packages/ai/src/utils/transcript.ts
++++ b/packages/ai/src/utils/transcript.ts
+@@ -150,18 +150,26 @@ export interface ToolStateChanges {
+ export function getToolStateChanges(previous: readonly Tool[], current: readonly Tool[]): ToolStateChanges {
+ 	const previousTools = new Map(previous.map((tool) => [tool.name, tool]));
+ 	const currentTools = new Map(current.map((tool) => [tool.name, tool]));
++	const canonical = new Map<Tool, { declaration: Tool; serialized: string }>();
++	function normalize(tool: Tool) {
++		let entry = canonical.get(tool);
++		if (!entry) {
++			const declaration = toToolDeclaration(tool);
++			entry = { declaration, serialized: JSON.stringify(declaration) };
++			canonical.set(tool, entry);
++		}
++		return entry;
++	}
++	function changed(tool: Tool, other: Tool | undefined): boolean {
++		return other === undefined || normalize(tool).serialized !== normalize(other).serialized;
++	}
+ 	return {
+-		toolsAdded: current
+-			.filter((tool) => {
+-				const previousTool = previousTools.get(tool.name);
+-				return previousTool === undefined || !declarationsEqual(previousTool, tool);
+-			})
+-			.map(toToolDeclaration),
++		toolsAdded: current.flatMap((tool) => {
++			if (!changed(tool, previousTools.get(tool.name))) return [];
++			return [normalize(tool).declaration];
++		}),
+ 		toolsRemoved: previous
+-			.filter((tool) => {
+-				const currentTool = currentTools.get(tool.name);
+-				return currentTool === undefined || !declarationsEqual(tool, currentTool);
+-			})
++			.filter((tool) => changed(tool, currentTools.get(tool.name)))
+ 			.map((tool) => ({ name: tool.name })),
+ 	};
+ }
+diff --git a/packages/coding-agent/src/extensions/codemode/tool.ts b/packages/coding-agent/src/extensions/codemode/tool.ts
+index aec781d6a012224c05865ee95f93c401b56e2ddd..ae8f771ed43efd5607d5bff1fd25c485e15c886b 100644
+--- a/packages/coding-agent/src/extensions/codemode/tool.ts
++++ b/packages/coding-agent/src/extensions/codemode/tool.ts
+@@ -164,7 +164,9 @@ function describeGlobals(models: boolean, discovery: CodemodeDiscovery): string
+ 		lines.push(`- \`ALL_TOOLS\`, ${search}, ${lookups}: find unlisted tools, such as MCP tools.`);
+ 	}
+ 	if (models) {
+-		lines.push(`- \`models\`: classifiers and image generation. Read ${CODEMODE_DOCS_PATH} first.`);
++		lines.push(
++			"- `models`: classifiers and image generation. Read `docs/codemode.md` in the Pi documentation first.",
++		);
+ 	}
+ 	return lines.join("\n");
+ }
+diff --git a/packages/coding-agent/test/suite/agent-session-codemode.test.ts b/packages/coding-agent/test/suite/agent-session-codemode.test.ts
+index 862b6fb7b5f9ed5107ac3b7354c910a20baaa6ff..2d37d092a81fb2aa09c013ae1d97cdc4ccd73def 100644
+--- a/packages/coding-agent/test/suite/agent-session-codemode.test.ts
++++ b/packages/coding-agent/test/suite/agent-session-codemode.test.ts
+@@ -1059,7 +1059,8 @@ describe("codemode models", () => {
+ 		const codemode = harness.session.agent.state.tools.find((tool) => tool.name === "codemode");
+ 		// The description names the models globals and points to the docs for the API.
+ 		expect(codemode?.description).toContain("`models`: classifiers and image generation");
+-		expect(codemode?.description).toContain(CODEMODE_DOCS_PATH);
++		expect(codemode?.description).toContain("docs/codemode.md");
++		expect(codemode?.description).not.toContain(CODEMODE_DOCS_PATH);
+ 
+ 		const overridden = await createHarness({ tools: [createCodemodeTool() as AgentTool] });
+ 		harnesses.push(overridden);
+diff --git a/packages/coding-agent/test/tool-search.test.ts b/packages/coding-agent/test/tool-search.test.ts
+index 0af75c630d48876ba14bec17eec6d3afebe30716..88c1df8daf07db7010a10622875d43b3972c9ffe 100644
+--- a/packages/coding-agent/test/tool-search.test.ts
++++ b/packages/coding-agent/test/tool-search.test.ts
+@@ -251,6 +251,10 @@ describe("schema references in the search text", () => {
+ });
+ 
+ describe("codemode description catalog", () => {
++	it("points at Pi documentation without putting an installation path into tool declarations", () => {
++		const description = createCodemodeDescription([], { models: true });
++		expect(description).toMatch(/Read `docs\/codemode\.md` in the Pi documentation/);
++	});
+ 	const plain = tool("read_notes", "Read notes.");
+ 	const github = ["a", "b", "c"].map((suffix) => tool(`mcp__github__${suffix}`, `GitHub ${suffix}.`));
+ 	const docs = [tool("mcp__docs__search", "Search docs."), tool("mcp__docs__long", "Long ".repeat(200))];

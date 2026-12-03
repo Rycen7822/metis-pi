@@ -1,0 +1,108 @@
+diff --git a/packages/coding-agent/src/core/export-html/index.ts b/packages/coding-agent/src/core/export-html/index.ts
+index ad9b40e7cd13f30352e32eac0db4c08154b50931..523aaa59519c0eebdb495ba37000aff9f5ee315a 100644
+--- a/packages/coding-agent/src/core/export-html/index.ts
++++ b/packages/coding-agent/src/core/export-html/index.ts
+@@ -170,13 +170,14 @@ function generateHtml(sessionData: SessionData, themeName?: string): string {
+ 		.replace("{{CONTAINER_BG}}", () => containerBg)
+ 		.replace("{{INFO_BG}}", () => infoBg);
+ 
++	// Insert the large payload last so the other template substitutions never scan it.
+ 	return template
+ 		.replace("{{CSS}}", () => css)
+ 		.replace("{{JS}}", () => templateJs)
+-		.replace("{{SESSION_DATA}}", () => sessionDataBase64)
+ 		.replace("{{MARKED_JS}}", () => markedJs)
+ 		.replace("{{MARKED_CJK_FRIENDLY_JS}}", () => markedCjkFriendlyJs)
+-		.replace("{{HIGHLIGHT_JS}}", () => hljsJs);
++		.replace("{{HIGHLIGHT_JS}}", () => hljsJs)
++		.replace("{{SESSION_DATA}}", () => sessionDataBase64);
+ }
+ 
+ /** Tools rendered directly by the HTML template (not pre-rendered via TUI→ANSI→HTML pipeline) */
+diff --git a/packages/coding-agent/test/export-html-embedded-scripts.test.ts b/packages/coding-agent/test/export-html-embedded-scripts.test.ts
+index 82722e7c0ab87d41b0de007ada09bdc6f652bf74..be15c1a1f9223341891e80a3d988976b7bb28bfa 100644
+--- a/packages/coding-agent/test/export-html-embedded-scripts.test.ts
++++ b/packages/coding-agent/test/export-html-embedded-scripts.test.ts
+@@ -1,9 +1,9 @@
+-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
++import { appendFileSync, cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+-import { afterAll, beforeAll, describe, expect, it } from "vitest";
++import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+ import { exportFromFile } from "../src/core/export-html/index.ts";
+-import { CURRENT_SESSION_VERSION, type SessionHeader } from "../src/core/session-manager.ts";
++import { CURRENT_SESSION_VERSION, type SessionHeader, type SessionMessageEntry } from "../src/core/session-manager.ts";
+ import { initTheme } from "../src/modes/interactive/theme/theme.ts";
+ 
+ const templateDir = new URL("../src/core/export-html/", import.meta.url);
+@@ -12,21 +12,43 @@ const readTemplateFile = (path: string) => readFileSync(new URL(path, templateDi
+ // #12608
+ describe("HTML export embedded scripts", () => {
+ 	let tempDir: string;
++	let header: SessionHeader;
+ 	let html: string;
++	const css = '.literal::before { content: "$$ $&"; }';
++	const js = 'globalThis.piExportLiteral = "$$ $&";';
++	const entry = {
++		type: "message",
++		id: "01234567",
++		parentId: null,
++		timestamp: new Date(0).toISOString(),
++		message: { role: "user", content: "会话 $$ $& {{SESSION_DATA}} </script>", timestamp: 0 },
++	} satisfies SessionMessageEntry;
+ 
+ 	beforeAll(async () => {
+ 		initTheme("dark");
+ 		tempDir = mkdtempSync(join(tmpdir(), "pi-export-scripts-"));
+-		const header = {
++		header = {
+ 			type: "session",
+ 			version: CURRENT_SESSION_VERSION,
+ 			id: "embedded-scripts-test",
+ 			timestamp: new Date(0).toISOString(),
+ 			cwd: tempDir,
+-		} satisfies SessionHeader;
++		};
+ 		const sessionPath = join(tempDir, "session.jsonl");
+-		writeFileSync(sessionPath, `${JSON.stringify(header)}\n`);
+-		html = readFileSync(await exportFromFile(sessionPath, join(tempDir, "out.html")), "utf8");
++		writeFileSync(sessionPath, `${JSON.stringify(header)}\n${JSON.stringify(entry)}\n`);
++		const packageDir = join(tempDir, "fixture");
++		const exportDir = join(packageDir, "src", "core", "export-html");
++		cpSync(templateDir, exportDir, { recursive: true });
++		appendFileSync(join(exportDir, "template.css"), `\n${css}\n`);
++		appendFileSync(join(exportDir, "template.js"), `\n${js}\n`);
++		vi.stubEnv("PI_PACKAGE_DIR", packageDir);
++		try {
++			const outputPath = join(tempDir, "out.html");
++			const output = await exportFromFile(sessionPath, { outputPath, themeName: "system" });
++			html = readFileSync(output, "utf8");
++		} finally {
++			vi.unstubAllEnvs();
++		}
+ 	});
+ 
+ 	afterAll(() => {
+@@ -43,4 +65,21 @@ describe("HTML export embedded scripts", () => {
+ 			expect(html).toContain(readTemplateFile(path));
+ 		},
+ 	);
++
++	// Metis #75: the viewer must find the full session data without raw text leaking into its markup.
++	it("round-trips the embedded session data and fills the template", () => {
++		const encoded = html.match(/<script id="session-data" type="application\/json">([A-Za-z0-9+/=]+)<\/script>/)?.[1];
++		if (!encoded) throw new Error("Missing base64 session data");
++		expect(JSON.parse(Buffer.from(encoded, "base64").toString("utf8"))).toEqual({
++			header,
++			entries: [entry],
++			leafId: entry.id,
++		});
++		expect(html).not.toMatch(/\{\{[A-Z_]+\}\}/);
++	});
++
++	it("embeds dollar replacement patterns literally in stylesheet and script assets", () => {
++		expect(html).toContain(css);
++		expect(html).toContain(js);
++	});
+ });

@@ -871,6 +871,95 @@ class LivePiLifecycleTests(IpcHarness, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(close['cleanup'],'verified')
 
 
+    async def test_native_respawn_keeps_private_session_storage(self):
+        self.write_config(PI_MOCK_BLOCK_INPUT='"BLOCK_STORAGE"', PI_MOCK_BLOCK_MS='"60000"')
+        settings = self.pi_agent/'settings.json'
+        config = json.loads(settings.read_text())
+        config['extensions'].append(str(TEST_ROOT/'pi_mock_session_storage.ts'))
+        settings.write_text(json.dumps(config))
+        cwd = self.workspace/'delegated cwd'
+        cwd.mkdir()
+        default = self.pi_agent/'sessions'/'--unrelated--'/'unrelated.jsonl'
+        default.parent.mkdir(parents=True)
+        timestamp = '2026-01-01T00:00:00.000Z'
+        default.write_text('\n'.join(map(json.dumps, [
+            {'type':'session', 'version':3, 'id':'unrelated', 'timestamp':timestamp, 'cwd':str(self.workspace)},
+            {'type':'message', 'id':'foreign1', 'parentId':None, 'timestamp':timestamp,
+             'message':{'role':'user', 'content':'PRIVATE_RESUME_CANARY in unrelated history', 'timestamp':0}},
+        ])) + '\n')
+        await self.initialize()
+        spawned = await self.call('spawn', {'cwd':str(cwd), 'access':'read', 'request_id':'private-spawn',
+            'task':'PRIVATE_RESUME_CANARY in managed history'})
+        aid = spawned['agent_id']
+        agent_dir = self.home/'agents'/aid
+        session_dir = (agent_dir/'sessions').resolve()
+        done = await self.call('wait', {'run_ids':[spawned['run_id']], 'timeout_seconds':8})
+        self.assertEqual(done['reason'], 'completed', done)
+        conversation = await self.call('pi_view', {'agent_id':aid})
+        session = Path(conversation['session_file'])
+        self.assertEqual(session.parent, session_dir)
+        self.assertIn(b'PRIVATE_RESUME_CANARY in managed history', session.read_bytes())
+
+        def assert_storage(matches):
+            probe = session_dir/'storage-probe.json'
+            report = json.loads(probe.read_text())
+            probe.unlink()  # Each generation must write its own report in the private directory.
+            self.assertEqual(Path(report['cwd']), cwd.resolve(), report)
+            self.assertEqual(Path(report['sessionFile']), session, report)
+            self.assertEqual(Path(report['sessionDir']), session_dir, report)
+            self.assertEqual([Path(path) for path in report['matches']], matches, report)
+
+        assert_storage([])
+        closed = await self.call('close', {'agent_id':aid, 'request_id':'private-close'})
+        self.assertEqual(closed['cleanup'], 'verified')
+        revived = await self.call('respawn', {'agent_id':aid, 'request_id':'private-resume', 'message':'BLOCK_STORAGE'})
+        self.assertEqual(revived['generation'], 2)
+        assert_storage([session])
+        await self.wait_marker(agent_dir/'stderr.log', 'PI_MOCK_INPUT_BLOCKED_START')
+        closed = await self.call('close', {'agent_id':aid, 'request_id':'private-interrupt'})
+        self.assertEqual(closed['cleanup'], 'verified')
+        interrupted = await self.call('wait', {'run_ids':[revived['run_id']], 'timeout_seconds':8})
+        self.assertEqual([run['state'] for run in interrupted['runs']], ['interrupted'], interrupted)
+
+        revived = await self.call('respawn', {'agent_id':aid, 'request_id':'private-resume-again', 'message':'Continue privately'})
+        self.assertEqual(revived['generation'], 3)
+        assert_storage([session])
+        done = await self.call('wait', {'run_ids':[revived['run_id']], 'timeout_seconds':8})
+        self.assertEqual(done['reason'], 'completed', done)
+        self.assertIn(b'Continue privately', session.read_bytes())
+        self.assertEqual(list(session_dir.glob('*.jsonl')), [session])
+        self.assertEqual(list((self.pi_agent/'sessions').rglob('*.jsonl')), [default])
+
+    async def test_native_respawn_rejects_missing_and_foreign_session_files(self):
+        import sqlite3
+
+        self.write_config()
+        _, spawned, _ = await self.start_case('Seed a private session', access='read')
+        aid = spawned['agent_id']
+        done = await self.call('wait', {'run_ids':[spawned['run_id']], 'timeout_seconds':8})
+        self.assertEqual(done['reason'], 'completed', done)
+        closed = await self.call('close', {'agent_id':aid, 'request_id':'seed-close'})
+        self.assertEqual(closed['cleanup'], 'verified')
+        session = Path((await self.call('pi_view', {'agent_id':aid}))['session_file'])
+
+        # A sibling directory with a similar prefix is not the managed root.
+        outside = session.parent.with_name('sessions-other')/session.name
+        outside.parent.mkdir()
+        session.rename(outside)
+        with self.assertRaises(AgentError) as missing:
+            await self.call('respawn', {'agent_id':aid, 'request_id':'missing'})
+        self.assertEqual(missing.exception.code, 'session_unavailable')
+
+        # Emulate a stale ledger referencing a transcript outside the worker's root.
+        with contextlib.closing(sqlite3.connect(self.home/'registry.sqlite')) as db:
+            with db:
+                db.execute('UPDATE agents SET session_file=? WHERE id=?', (str(outside), aid))
+        with self.assertRaises(AgentError) as foreign:
+            await self.call('respawn', {'agent_id':aid, 'request_id':'foreign'})
+        self.assertEqual(foreign.exception.code, 'unsafe_session')
+        inspected = await self.call('inspect', {'agent_id':aid})
+        self.assertEqual(inspected['agent']['generation'], 1)
+
     async def test_sdk_default_and_reader_complete_tool_roundtrip(self):
         file=self.workspace/'sdk-roundtrip.txt'
         file.write_text('MANAGED_READ_ROUNDTRIP', encoding='utf-8')

@@ -1,0 +1,59 @@
+diff --git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+index 4536a6c091b655840a8550089cf1c7c8802d427a..fe001852b102e44def057591af03f6fd693fbd37 100644
+--- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+@@ -629,9 +629,7 @@ export class InteractiveMode {
+ 	private anthropicSubscriptionWarningShown = false;
+ 
+ 	// Status line tracking (for mutating immediately-sequential status updates)
+-	private lastStatusSpacer: Spacer | undefined = undefined;
+-	private lastStatusText: ThemedText | undefined = undefined;
+-	private lastStatusMessage = "";
++	private lastStatus: { spacer: Spacer; text: ThemedText; update: (message: string) => void } | undefined;
+ 	private managedToolStatusStarted = false;
+ 
+ 	// Streaming message tracking
+@@ -4071,8 +4069,7 @@ export class InteractiveMode {
+ 		const message = status.type === "warning" ? `Warning: ${status.message}` : status.message;
+ 		const color = status.type === "warning" ? "warning" : "dim";
+ 		this.chatContainer.addChild(new ThemedText(() => theme.fg(color, message), 1, 0));
+-		this.lastStatusSpacer = undefined;
+-		this.lastStatusText = undefined;
++		this.lastStatus = undefined;
+ 		this.ui.requestRender();
+ 	}
+ 
+@@ -4087,20 +4084,26 @@ export class InteractiveMode {
+ 		const last = children.length > 0 ? children[children.length - 1] : undefined;
+ 		const secondLast = children.length > 1 ? children[children.length - 2] : undefined;
+ 
+-		if (last && secondLast && last === this.lastStatusText && secondLast === this.lastStatusSpacer) {
+-			this.lastStatusMessage = message;
+-			this.lastStatusText.invalidate();
++		const status = this.lastStatus;
++		if (status && last === status.text && secondLast === status.spacer) {
++			status.update(message);
+ 			this.ui.requestRender();
+ 			return;
+ 		}
+ 
+ 		const spacer = new Spacer(1);
+-		this.lastStatusMessage = message;
+-		const text = new ThemedText(() => theme.fg("dim", this.lastStatusMessage), 1, 0);
++		let rowMessage = message;
++		const text = new ThemedText(() => theme.fg("dim", rowMessage), 1, 0);
+ 		this.chatContainer.addChild(spacer);
+ 		this.chatContainer.addChild(text);
+-		this.lastStatusSpacer = spacer;
+-		this.lastStatusText = text;
++		this.lastStatus = {
++			spacer,
++			text,
++			update(message) {
++				rowMessage = message;
++				text.invalidate();
++			},
++		};
+ 		this.ui.requestRender();
+ 	}
+ 

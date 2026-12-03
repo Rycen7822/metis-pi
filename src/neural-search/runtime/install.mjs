@@ -6,7 +6,7 @@ import { spawn } from "node:child_process";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { readJSON, selectedRuntime, SEMANTIC_RUNTIME_PATH } from "./catalog.mts";
+import { readJSON, selectedRuntime, SEMANTIC_RUNTIME_PATH } from "./catalog.mjs";
 
 const DOWNLOAD_TIMEOUT_MS = 180_000;
 const INSTALL_WAIT_MS = 600_000;

@@ -1,0 +1,626 @@
+diff --git a/packages/coding-agent/src/cli/session-picker.ts b/packages/coding-agent/src/cli/session-picker.ts
+index 2c889322ce29792a63a812dc45bd633134681bfd..91c2f342582acebb9b36e8451de5bb9db1b370bd 100644
+--- a/packages/coding-agent/src/cli/session-picker.ts
++++ b/packages/coding-agent/src/cli/session-picker.ts
+@@ -4,18 +4,16 @@
+ 
+ import { setKeybindings } from "@earendil-works/pi-tui";
+ import { KeybindingsManager } from "../core/keybindings.ts";
+-import type { SessionInfo, SessionListProgress } from "../core/session-manager.ts";
++import { SessionManager } from "../core/session-manager.ts";
+ import type { SettingsManager } from "../core/settings-manager.ts";
+ import { SessionSelectorComponent } from "../modes/interactive/components/session-selector.ts";
+ import { flushStdout } from "../utils/flush-stdout.ts";
+ import { createStartupTui, startStartupTui } from "./startup-ui.ts";
+ 
+-type SessionsLoader = (onProgress?: SessionListProgress, signal?: AbortSignal) => Promise<SessionInfo[]>;
+-
+ /** Show TUI session selector and return selected session path or null if cancelled */
+ export async function selectSession(
+-	currentSessionsLoader: SessionsLoader,
+-	allSessionsLoader: SessionsLoader,
++	cwd: string,
++	sessionDir: string | undefined,
+ 	settingsManager: SettingsManager,
+ ): Promise<string | null> {
+ 	const ui = await createStartupTui(settingsManager);
+@@ -29,9 +27,10 @@ export async function selectSession(
+ 			return flushStdout();
+ 		};
+ 
++		const listOptions = { includeMessageText: false };
+ 		const selector = new SessionSelectorComponent(
+-			currentSessionsLoader,
+-			allSessionsLoader,
++			(onProgress, signal) => SessionManager.list(cwd, sessionDir, onProgress, signal, listOptions),
++			(onProgress, signal) => SessionManager.listAll(sessionDir, onProgress, signal, listOptions),
+ 			(path: string) => {
+ 				if (!resolved) {
+ 					resolved = true;
+@@ -48,7 +47,7 @@ export async function selectSession(
+ 				void stopUi().then(() => process.exit(0));
+ 			},
+ 			() => ui.requestRender(),
+-			{ showRenameHint: false, keybindings },
++			{ showRenameHint: false, keybindings, readSearchText: SessionManager.readSearchText },
+ 		);
+ 
+ 		ui.addChild(selector);
+diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
+index bfb132e9ffe12a38147b3856257466b6413a7a73..d83c5350cc6e52e0821c6c8ad9197de49dbb8f49 100644
+--- a/packages/coding-agent/src/core/session-manager.ts
++++ b/packages/coding-agent/src/core/session-manager.ts
+@@ -624,10 +624,16 @@ function getMessageActivityTime(entry: SessionMessageEntry): number | undefined
+ 	return Number.isNaN(t) ? undefined : t;
+ }
+ 
++interface SessionListOptions {
++	/** Keep the first user message for the preview, without retaining the complete search text. */
++	includeMessageText?: boolean;
++}
++
+ async function buildSessionInfo(
+ 	filePath: string,
+ 	signal?: AbortSignal,
+ 	fileStats?: Stats,
++	includeMessageText = true,
+ ): Promise<SessionInfo | null> {
+ 	try {
+ 		const stats = fileStats ?? (await stat(filePath));
+@@ -672,10 +678,12 @@ async function buildSessionInfo(
+ 				if (!isMessageWithContent(message)) continue;
+ 				if (message.role !== "user" && message.role !== "assistant") continue;
+ 
++				if (!includeMessageText && (firstMessage || message.role !== "user")) continue;
++
+ 				const textContent = extractTextContent(message);
+ 				if (!textContent) continue;
+ 
+-				allMessages.push(textContent);
++				if (includeMessageText) allMessages.push(textContent);
+ 				if (!firstMessage && message.role === "user") {
+ 					firstMessage = textContent;
+ 				}
+@@ -760,12 +768,13 @@ function buildSessionInfosWithConcurrency(
+ 	files: SessionFileCandidate[],
+ 	onLoaded: (info: SessionInfo | null, index: number) => void,
+ 	signal?: AbortSignal,
++	options?: SessionListOptions,
+ ): Promise<(SessionInfo | null)[]> {
+ 	return mapWithConcurrency(
+ 		files,
+ 		MAX_CONCURRENT_SESSION_INFO_LOADS,
+ 		async (file, index) => {
+-			const info = await buildSessionInfo(file.path, signal, file.stats);
++			const info = await buildSessionInfo(file.path, signal, file.stats, options?.includeMessageText);
+ 			onLoaded(info, index);
+ 			return info;
+ 		},
+@@ -777,6 +786,7 @@ async function listSessionsFromDir(
+ 	dir: string,
+ 	onProgress?: SessionListProgress,
+ 	signal?: AbortSignal,
++	options?: SessionListOptions,
+ ): Promise<SessionInfo[]> {
+ 	signal?.throwIfAborted();
+ 	if (!existsSync(dir)) return [];
+@@ -800,6 +810,7 @@ async function listSessionsFromDir(
+ 				onProgress?.(loaded, total, publishPartial ? sortSessionInfos([...partialSessions]) : undefined);
+ 			},
+ 			signal,
++			options,
+ 		);
+ 		return results.filter((info): info is SessionInfo => info !== null);
+ 	} catch {
+@@ -1908,6 +1919,12 @@ export class SessionManager {
+ 		return undefined;
+ 	}
+ 
++	/** Read the same searchable message text as list(), without retaining a directory of session bodies. */
++	static async readSearchText(filePath: string, signal: AbortSignal): Promise<string | undefined> {
++		signal.throwIfAborted();
++		return (await buildSessionInfo(filePath, signal))?.allMessagesText;
++	}
++
+ 	/**
+ 	 * List all sessions for a directory.
+ 	 * @param cwd Working directory (used to compute default session directory)
+@@ -1919,6 +1936,7 @@ export class SessionManager {
+ 		sessionDir?: string,
+ 		onProgress?: SessionListProgress,
+ 		signal?: AbortSignal,
++		options?: SessionListOptions,
+ 	): Promise<SessionInfo[]> {
+ 		const dir = sessionDir ? normalizePath(sessionDir) : getDefaultSessionDir(cwd);
+ 		const filterCwd = sessionDir !== undefined && !pathsEqual(dir, getDefaultSessionDirPath(cwd));
+@@ -1927,7 +1945,7 @@ export class SessionManager {
+ 		const progress: SessionListProgress | undefined = onProgress
+ 			? (loaded, total, partialSessions) => onProgress(loaded, total, partialSessions?.filter(includeSession))
+ 			: undefined;
+-		const sessions = (await listSessionsFromDir(dir, progress, signal)).filter(includeSession);
++		const sessions = (await listSessionsFromDir(dir, progress, signal, options)).filter(includeSession);
+ 		return sortSessionInfos(sessions);
+ 	}
+ 
+@@ -1940,11 +1958,13 @@ export class SessionManager {
+ 		sessionDir?: string,
+ 		onProgress?: SessionListProgress,
+ 		signal?: AbortSignal,
++		options?: SessionListOptions,
+ 	): Promise<SessionInfo[]>;
+ 	static async listAll(
+ 		sessionDirOrOnProgress?: string | SessionListProgress,
+ 		onProgressOrSignal?: SessionListProgress | AbortSignal,
+ 		signal?: AbortSignal,
++		options?: SessionListOptions,
+ 	): Promise<SessionInfo[]> {
+ 		const customSessionDir =
+ 			typeof sessionDirOrOnProgress === "string" ? normalizePath(sessionDirOrOnProgress) : undefined;
+@@ -1960,7 +1980,7 @@ export class SessionManager {
+ 				: (onProgressOrSignal ?? signal);
+ 		abortSignal?.throwIfAborted();
+ 		if (customSessionDir) {
+-			return sortSessionInfos(await listSessionsFromDir(customSessionDir, progress, abortSignal));
++			return sortSessionInfos(await listSessionsFromDir(customSessionDir, progress, abortSignal, options));
+ 		}
+ 
+ 		const sessionsDir = getSessionsDir();
+@@ -2019,6 +2039,7 @@ export class SessionManager {
+ 					progress?.(loaded, totalFiles, publishPartial ? sortSessionInfos([...partialSessions]) : undefined);
+ 				},
+ 				abortSignal,
++				options,
+ 			);
+ 
+ 			return sortSessionInfos(results.filter((info): info is SessionInfo => info !== null));
+diff --git a/packages/coding-agent/src/main.ts b/packages/coding-agent/src/main.ts
+index 101e68609f3040c8632c3dd37961fd4cea5347e8..60b8c2d286382b7b189d38c26b8dbbd2b8d5ac43 100644
+--- a/packages/coding-agent/src/main.ts
++++ b/packages/coding-agent/src/main.ts
+@@ -456,11 +456,7 @@ export async function createSessionManager(
+ 
+ 	if (parsed.resume) {
+ 		try {
+-			const selectedPath = await selectSession(
+-				(onProgress, signal) => SessionManager.list(cwd, sessionDir, onProgress, signal),
+-				(onProgress, signal) => SessionManager.listAll(sessionDir, onProgress, signal),
+-				settingsManager,
+-			);
++			const selectedPath = await selectSession(cwd, sessionDir, settingsManager);
+ 			if (!selectedPath) {
+ 				console.log(chalk.dim("No session selected"));
+ 				process.exit(0);
+diff --git a/packages/coding-agent/src/modes/interactive/components/session-selector-search.ts b/packages/coding-agent/src/modes/interactive/components/session-selector-search.ts
+index 5b3317faac6e7c31283ee22b1ce85225abb1ada8..138a3a8ebf9fb2fb72ca260ca7820b88076c3c48 100644
+--- a/packages/coding-agent/src/modes/interactive/components/session-selector-search.ts
++++ b/packages/coding-agent/src/modes/interactive/components/session-selector-search.ts
+@@ -233,28 +233,43 @@ export function filterAndSortSessions(
+ 	const parsed = parseSearchQuery(query);
+ 	if (parsed.error) return [];
+ 
+-	// Recent mode: filter only, keep incoming order.
+-	if (sortMode === "recent") {
+-		const filtered: SessionInfo[] = [];
+-		for (const s of nameFiltered) {
+-			const res = matchSession(s, parsed);
+-			if (res.matches) filtered.push(s);
+-		}
+-		return filtered;
++	const scored: ScoredSession[] = [];
++	for (const session of nameFiltered) {
++		const result = matchSession(session, parsed);
++		if (result.matches) scored.push({ session, score: result.score });
+ 	}
++	return orderMatches(scored, sortMode);
++}
+ 
+-	// Relevance mode: sort by score, tie-break by modified desc.
+-	const scored: { session: SessionInfo; score: number }[] = [];
+-	for (const s of nameFiltered) {
+-		const res = matchSession(s, parsed);
+-		if (!res.matches) continue;
+-		scored.push({ session: s, score: res.score });
+-	}
++export type SessionSearchReader = (path: string, signal: AbortSignal) => Promise<string | undefined>;
+ 
+-	scored.sort((a, b) => {
+-		if (a.score !== b.score) return a.score - b.score;
+-		return b.session.modified.getTime() - a.session.modified.getTime();
+-	});
++type ScoredSession = { session: SessionInfo; score: number };
++
++function orderMatches(scored: ScoredSession[], sortMode: SortMode): SessionInfo[] {
++	if (sortMode !== "recent") {
++		scored.sort((a, b) => a.score - b.score || b.session.modified.getTime() - a.session.modified.getTime());
++	}
++	return scored.map(({ session }) => session);
++}
+ 
+-	return scored.map((r) => r.session);
++/** Score one complete session at a time. Return the original previews, never the temporary bodies. */
++export async function searchSessionFiles(
++	sessions: SessionInfo[],
++	query: string,
++	sortMode: SortMode,
++	readText: SessionSearchReader,
++	signal: AbortSignal,
++): Promise<SessionInfo[]> {
++	const parsed = parseSearchQuery(query);
++	if (parsed.error) return [];
++	const scored: ScoredSession[] = [];
++	for (const session of sessions) {
++		signal.throwIfAborted();
++		const allMessagesText = await readText(session.path, signal);
++		signal.throwIfAborted();
++		if (allMessagesText === undefined) continue;
++		const result = matchSession({ ...session, allMessagesText }, parsed);
++		if (result.matches) scored.push({ session, score: result.score });
++	}
++	return orderMatches(scored, sortMode);
+ }
+diff --git a/packages/coding-agent/src/modes/interactive/components/session-selector.ts b/packages/coding-agent/src/modes/interactive/components/session-selector.ts
+index 1b23c833e882a319e24cbbeff09dcd9380028bcf..aebad7d98729b65ebf4ac03a90ea7540ba761bb7 100644
+--- a/packages/coding-agent/src/modes/interactive/components/session-selector.ts
++++ b/packages/coding-agent/src/modes/interactive/components/session-selector.ts
+@@ -18,7 +18,14 @@ import { canonicalizePath, getPathComparisonKey, shortenHomePath } from "../../.
+ import { theme } from "../theme/theme.ts";
+ import { DynamicBorder } from "./dynamic-border.ts";
+ import { keyHint, keyText } from "./keybinding-hints.ts";
+-import { filterAndSortSessions, hasSessionName, type NameFilter, type SortMode } from "./session-selector-search.ts";
++import {
++	filterAndSortSessions,
++	hasSessionName,
++	type NameFilter,
++	type SessionSearchReader,
++	type SortMode,
++	searchSessionFiles,
++} from "./session-selector-search.ts";
+ 
+ type SessionScope = "current" | "all";
+ 
+@@ -267,6 +274,13 @@ function flattenSessionTree(roots: SessionTreeNode[]): FlatSessionNode[] {
+ 	return result;
+ }
+ 
++interface SessionSearch {
++	controller: AbortController;
++	sessions: SessionInfo[];
++	query: string;
++	selectedPath?: string;
++}
++
+ /**
+  * Custom session list component with multi-line items and search
+  */
+@@ -282,6 +296,10 @@ class SessionList implements Component, Focusable {
+ 	// Session to select once it appears, while a progressive reload has not yet delivered it
+ 	private pendingSelectedPath?: string;
+ 	private searchInput: Input;
++	private search?: SessionSearch;
++	private searchRunning = false;
++	private sessionsComplete = false;
++	private readSearchText?: SessionSearchReader;
+ 	private showCwd = false;
+ 	private sortMode: SortMode = "threaded";
+ 	private nameFilter: NameFilter = "all";
+@@ -300,6 +318,7 @@ class SessionList implements Component, Focusable {
+ 	public onDeleteSession?: (sessionPath: string) => Promise<void>;
+ 	public onRenameSession?: (sessionPath: string) => void;
+ 	public onError?: (message: string) => void;
++	public onSearchUpdate?: () => void;
+ 	private maxVisible: number = 10; // Max sessions visible (one line each)
+ 
+ 	// Focusable implementation - propagate to searchInput for IME cursor positioning
+@@ -319,7 +338,9 @@ class SessionList implements Component, Focusable {
+ 		nameFilter: NameFilter,
+ 		keybindings: KeybindingsManager,
+ 		currentSessionFilePath?: string,
++		readSearchText?: SessionSearchReader,
+ 	) {
++		this.readSearchText = readSearchText;
+ 		this.allSessions = sessions;
+ 		this.filteredSessions = [];
+ 		this.searchInput = new Input();
+@@ -351,53 +372,84 @@ class SessionList implements Component, Focusable {
+ 		this.filterSessions(this.searchInput.getValue());
+ 	}
+ 
+-	/**
+-	 * @param partial true when more sessions are still loading; a selected session missing from a
+-	 * partial list stays the selection target until it arrives
+-	 */
+-	setSessions(sessions: SessionInfo[], showCwd: boolean, partial = false): void {
+-		const pendingPath = this.selectionTouched ? this.pendingSelectedPath : undefined;
+-		const selectedPath = this.selectionTouched ? (pendingPath ?? this.getSelectedSessionPath()) : undefined;
++	setSessions(sessions: SessionInfo[], showCwd: boolean, complete = true): void {
++		const selectedPath = this.selectionTouched
++			? (this.pendingSelectedPath ?? this.getSelectedSessionPath())
++			: undefined;
++		this.pendingSelectedPath = !complete ? selectedPath : undefined;
+ 		this.allSessions = sessions;
+ 		this.showCwd = showCwd;
+-		this.filterSessions(this.searchInput.getValue());
+-		if (!this.selectionTouched) {
+-			this.selectedIndex = 0;
+-		} else if (selectedPath) {
+-			const selectedIndex = this.filteredSessions.findIndex((node) => node.session.path === selectedPath);
+-			if (selectedIndex >= 0) {
+-				this.selectedIndex = selectedIndex;
+-				this.pendingSelectedPath = undefined;
+-			} else if (partial) {
+-				// The selected session may not have loaded yet: keep it as the target instead of
+-				// adopting whichever session the index now points to.
+-				this.pendingSelectedPath = selectedPath;
+-			} else {
+-				this.pendingSelectedPath = undefined;
+-			}
+-		}
++		this.sessionsComplete = complete;
++		if (!this.selectionTouched) this.selectedIndex = 0;
++		this.filterSessions(this.searchInput.getValue(), selectedPath);
++	}
++
++	cancelSearch(): void {
++		this.search?.controller.abort();
++		this.search = undefined;
+ 	}
+ 
+-	private filterSessions(query: string): void {
++	private filterSessions(query: string, selectedPath?: string): void {
++		this.cancelSearch();
+ 		const trimmed = query.trim();
+ 		const nameFiltered =
+ 			this.nameFilter === "all" ? this.allSessions : this.allSessions.filter((session) => hasSessionName(session));
+ 
++		if (trimmed && this.readSearchText) {
++			// Don't allow selection from a previous query or scope while scanning.
++			this.filteredSessions = [];
++			if (!this.sessionsComplete || !nameFiltered.length) return;
++			this.search = { controller: new AbortController(), sessions: nameFiltered, query: trimmed, selectedPath };
++			if (!this.searchRunning) void this.runSearch(this.readSearchText);
++			return;
++		}
++
+ 		if (this.sortMode === "threaded" && !trimmed) {
+-			// Threaded mode without search: show tree structure
+-			const roots = buildSessionTree(nameFiltered);
+-			this.filteredSessions = flattenSessionTree(roots);
++			this.filteredSessions = flattenSessionTree(buildSessionTree(nameFiltered));
+ 		} else {
+-			// Other modes or with search: flat list
+-			const filtered = filterAndSortSessions(nameFiltered, query, this.sortMode, "all");
+-			this.filteredSessions = filtered.map((session) => ({
+-				session,
+-				depth: 0,
+-				isLast: true,
+-				ancestorContinues: [],
+-			}));
++			this.setFlatResults(filterAndSortSessions(nameFiltered, query, this.sortMode));
+ 		}
+-		this.selectedIndex = Math.min(this.selectedIndex, Math.max(0, this.filteredSessions.length - 1));
++		this.updateSelection(selectedPath);
++	}
++
++	private async runSearch(readText: SessionSearchReader): Promise<void> {
++		// Finish closing the previous reader before opening one for the latest query.
++		this.searchRunning = true;
++		try {
++			while (this.search) {
++				const request = this.search;
++				try {
++					const results = await searchSessionFiles(
++						request.sessions,
++						request.query,
++						this.sortMode,
++						readText,
++						request.controller.signal,
++					);
++					if (this.search !== request) continue;
++					this.setFlatResults(results);
++					this.updateSelection(request.selectedPath);
++				} catch (error) {
++					if (this.search !== request) continue;
++					this.onError?.(error instanceof Error ? error.message : String(error));
++				}
++				this.search = undefined;
++				this.onSearchUpdate?.();
++			}
++		} finally {
++			this.searchRunning = false;
++		}
++	}
++
++	private setFlatResults(sessions: SessionInfo[]): void {
++		this.filteredSessions = sessions.map((session) => ({ session, depth: 0, isLast: true, ancestorContinues: [] }));
++	}
++
++	private updateSelection(selectedPath?: string): void {
++		const index = selectedPath ? this.filteredSessions.findIndex(({ session }) => session.path === selectedPath) : -1;
++		if (index >= 0) this.pendingSelectedPath = undefined;
++		this.selectedIndex =
++			index >= 0 ? index : Math.max(0, Math.min(this.selectedIndex, this.filteredSessions.length - 1));
+ 	}
+ 
+ 	private setConfirmingDeletePath(path: string | null): void {
+@@ -434,7 +486,11 @@ class SessionList implements Component, Focusable {
+ 
+ 		if (this.filteredSessions.length === 0) {
+ 			let emptyMessage: string;
+-			if (this.nameFilter === "named") {
++			if (this.search) {
++				emptyMessage = "  Searching session messages…";
++			} else if (!this.sessionsComplete && this.searchInput.getValue().trim()) {
++				emptyMessage = "  Waiting for the session list…";
++			} else if (this.nameFilter === "named") {
+ 				const toggleKey = keyText("app.session.toggleNamedFilter");
+ 				if (this.showCwd) {
+ 					emptyMessage = `  No named sessions found. Press ${toggleKey} to show all.`;
+@@ -789,6 +845,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
+ 			renameSession?: (sessionPath: string, currentName: string | undefined) => Promise<void>;
+ 			showRenameHint?: boolean;
+ 			keybindings?: KeybindingsManager;
++			readSearchText?: SessionSearchReader;
+ 		},
+ 		currentSessionFilePath?: string,
+ 	) {
+@@ -811,7 +868,9 @@ export class SessionSelectorComponent extends Container implements Focusable {
+ 			this.nameFilter,
+ 			this.keybindings,
+ 			currentSessionFilePath,
++			options?.readSearchText,
+ 		);
++		this.sessionList.onSearchUpdate = requestRender;
+ 
+ 		this.buildBaseLayout(this.sessionList);
+ 
+@@ -894,6 +953,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
+ 	}
+ 
+ 	private cancelLoads(): void {
++		this.sessionList.cancelSearch();
+ 		if (this.currentLoad) {
+ 			this.currentLoad.abort();
+ 			this.currentLoad = null;
+@@ -986,7 +1046,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
+ 				} else {
+ 					this.allSessions = sessions;
+ 				}
+-				if (scope === this.scope) this.sessionList.setSessions(sessions, showCwd, true);
++				if (scope === this.scope) this.sessionList.setSessions(sessions, showCwd, false);
+ 			}
+ 			if (scope !== this.scope) return;
+ 			this.header.setProgress(loaded, total);
+@@ -1058,7 +1118,7 @@ export class SessionSelectorComponent extends Container implements Focusable {
+ 		const loading = (this.scope === "current" ? this.currentLoad : this.allLoad) !== null;
+ 		this.header.setScope(this.scope);
+ 		this.header.setLoading(loading);
+-		this.sessionList.setSessions(sessions ?? [], this.scope === "all", loading || sessions === null);
++		this.sessionList.setSessions(sessions ?? [], this.scope === "all", !loading && sessions !== null);
+ 		this.requestRender();
+ 		if (sessions === null && !loading) void this.loadScope(this.scope);
+ 	}
+diff --git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+index afe60be720f1536a31ae1269df6bc1ce4da6c66c..49e06176b07eb6abe4dc4209f1e2f8f2a8c04a02 100644
+--- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+@@ -6050,6 +6050,7 @@ export class InteractiveMode {
+ 
+ 	private showSessionSelector(): void {
+ 		this.showSelector((done) => {
++			const listOptions = { includeMessageText: false };
+ 			const selector = new SessionSelectorComponent(
+ 				(onProgress, signal) =>
+ 					SessionManager.list(
+@@ -6057,9 +6058,10 @@ export class InteractiveMode {
+ 						this.sessionManager.getCustomSessionDir(),
+ 						onProgress,
+ 						signal,
++						listOptions,
+ 					),
+ 				(onProgress, signal) =>
+-					SessionManager.listAll(this.sessionManager.getCustomSessionDir(), onProgress, signal),
++					SessionManager.listAll(this.sessionManager.getCustomSessionDir(), onProgress, signal, listOptions),
+ 				async (sessionPath) => {
+ 					done();
+ 					await this.handleResumeSession(sessionPath);
+@@ -6081,6 +6083,7 @@ export class InteractiveMode {
+ 					},
+ 					showRenameHint: true,
+ 					keybindings: this.keybindings,
++					readSearchText: SessionManager.readSearchText,
+ 				},
+ 
+ 				this.sessionManager.getSessionFile(),
+diff --git a/packages/coding-agent/test/session-manager/file-operations.test.ts b/packages/coding-agent/test/session-manager/file-operations.test.ts
+index 3ea3c64614616d33282dbb91692c6a14635887cc..0ca4ace06b6a876c994daffc143571893bf4e2c0 100644
+--- a/packages/coding-agent/test/session-manager/file-operations.test.ts
++++ b/packages/coding-agent/test/session-manager/file-operations.test.ts
+@@ -432,6 +432,22 @@ describe("SessionManager custom flat session directory", () => {
+ 		expect(continuedA.getSessionFile()).toBe(sessionA);
+ 	});
+ 
++	it("lists previews without retaining message bodies, but reads the original searchable text on demand", async () => {
++		const file = createPersistedSession(projectA, "from A");
++		const options = { includeMessageText: false };
++		const [preview] = await SessionManager.list(projectA, tempDir, undefined, undefined, options);
++		const [full] = await SessionManager.list(projectA, tempDir);
++		expect(preview).toEqual({ ...full, path: file, firstMessage: "from A", allMessagesText: "" });
++		await expect(SessionManager.listAll(tempDir, undefined, undefined, options)).resolves.toEqual([preview]);
++		expect(full?.allMessagesText).toBe("from A reply to from A");
++		const controller = new AbortController();
++		await expect(SessionManager.readSearchText(file, controller.signal)).resolves.toBe("from A reply to from A");
++
++		const reading = SessionManager.readSearchText(file, controller.signal);
++		controller.abort();
++		await expect(reading).rejects.toMatchObject({ name: "AbortError" });
++	});
++
+ 	it("rejects a cancelled session listing", async () => {
+ 		createPersistedSession(projectA, "from A");
+ 		createPersistedSession(projectB, "from B");
+@@ -529,6 +545,17 @@ describe("SessionManager session directory", () => {
+ 		expect(session.usesDefaultSessionDir()).toBe(true);
+ 	});
+ 
++	it("lists previews from the default session root without picking up external histories", async () => {
++		const file = createSessionFile(projectA);
++		const external = createSessionFile(projectB, join(tempDir, "external"));
++		const reopened = SessionManager.open(external);
++		const previews = await SessionManager.listAll(reopened.getCustomSessionDir(), undefined, undefined, {
++			includeMessageText: false,
++		});
++
++		expect(previews).toMatchObject([{ path: file, firstMessage: "hello", allMessagesText: "" }]);
++	});
++
+ 	it("creates the session directory only when the first session file is written", () => {
+ 		const file = createSessionFile(projectA);
+ 		const header = JSON.parse(readFileSync(file, "utf8").split("\n")[0]);
+diff --git a/packages/coding-agent/test/session-selector-rename.test.ts b/packages/coding-agent/test/session-selector-rename.test.ts
+index da0044dbedeae22edcb840201d778a1b132563b0..d626017a49fbef173a8a57ce9cf5d055a0bcbe0c 100644
+--- a/packages/coding-agent/test/session-selector-rename.test.ts
++++ b/packages/coding-agent/test/session-selector-rename.test.ts
+@@ -76,6 +76,43 @@ describe("session selector rename", () => {
+ 		expect(output).not.toContain("rename");
+ 	});
+ 
++	it("only lets the latest search select a session, after the previous reader has closed", async () => {
++		const current = makeSession({ id: "current", allMessagesText: "" });
++		const global = makeSession({ id: "global", allMessagesText: "" });
++		const selection = vi.fn();
++		let releaseCurrent!: (text: string) => void;
++		const currentRead = new Promise<string>((resolve) => {
++			releaseCurrent = resolve;
++		});
++		const readText = vi.fn((path: string, _signal: AbortSignal) =>
++			path === current.path ? currentRead : Promise.resolve("some rare\n phrase"),
++		);
++		const selector = new SessionSelectorComponent(
++			async () => [current],
++			async () => [global],
++			selection,
++			() => {},
++			() => {},
++			() => {},
++			{ readSearchText: readText },
++		);
++		await flushPromises();
++
++		selector.handleInput('\x1b[200~"rare phrase"\x1b[201~');
++		await vi.waitFor(() => expect(readText).toHaveBeenCalledWith(current.path, expect.any(AbortSignal)));
++		selector.handleInput("\t");
++		await flushPromises();
++		expect(readText.mock.calls[0]?.[1].aborted).toBe(true);
++		expect(readText).toHaveBeenCalledTimes(1);
++		selector.handleInput("\r");
++		expect(selection).not.toHaveBeenCalled();
++
++		releaseCurrent("old rare phrase");
++		await vi.waitFor(() => expect(selector.getSessionList().getSelectedSessionPath()).toBe(global.path));
++		selector.handleInput("\r");
++		expect(selection.mock.calls).toEqual([[global.path]]);
++	});
++
+ 	it("enters rename mode on Ctrl+R and submits with Enter", async () => {
+ 		const sessions = [makeSession({ id: "a", name: "Old" })];
+ 		const renameSession = vi.fn(async () => {});

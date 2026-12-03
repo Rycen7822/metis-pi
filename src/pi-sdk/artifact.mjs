@@ -3,8 +3,8 @@ import { cp, lstat, mkdir, readFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const sdkVersion = "1.7.0";
-export const sdkUpstreamCommit = "fb0fe823539f6d04850f6e34748c01f01f212e1f";
+export const sdkVersion = "1.8.0";
+export const sdkUpstreamCommit = "867444aa64f64a5dd69efe74a620530fa5fd37ea";
 export const sdkPatchCount = 36;
 export const sdkPackages = ["ai", "tui", "codemode", "coding-agent"];
 export const sdkRuntimePackages = [...sdkPackages, "agent-core", "mcp", "schema", "telemetry"];

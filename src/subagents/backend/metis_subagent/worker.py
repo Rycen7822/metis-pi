@@ -35,7 +35,7 @@ SURFACE_PREFIX = 'metis-subagent-surface '
 # Maintenance gets one finite window, at least the shipped 30-minute idle
 # budget. Retries share that deadline rather than extending it.
 MAINTENANCE_MIN_SECONDS = 1800.0
-SUPPORTED_PI_VERSION = '1.7.0'
+SUPPORTED_PI_VERSION = '1.8.0'
 
 def message_text(message):
     content = message.get('content',[])
@@ -309,11 +309,23 @@ def managed_command(argv, sdk_path=None):
 
 def session_argv(home, a, spec):
     directory=home/'agents'/a['id']
+    session_dir=directory/'sessions'
+    native_resume=a['generation'] and spec.get('sdk_path')
+    # The daemon home is canonical. Do not follow a redirected worker directory.
+    if native_resume and session_dir.resolve()!=session_dir:
+        raise AgentError('unsafe_session','Managed session directory must not be redirected')
     private_dir(directory)
     session=Path(a['session_file'])
     if session.is_symlink(): raise AgentError('unsafe_session','Managed session path must not be a symlink')
-    if a['generation'] and (not session.exists() or session.stat().st_size==0):
-        raise AgentError('session_unavailable','Previous Pi session is missing or empty; use subagents_spawn_agent to create a new agent explicitly')
+    if a['generation']:
+        present=session.is_file() if native_resume else session.exists()
+        if not present or session.stat().st_size==0:
+            raise AgentError('session_unavailable',
+                'Previous Pi session is missing or empty; use subagents_spawn_agent to create a new agent explicitly')
+        if native_resume:
+            session=session.resolve()
+            if session_dir not in session.parents:
+                raise AgentError('unsafe_session','Previous Pi session is outside its managed session directory')
     argv=list(spec['argv'])
     if spec.get('surface'):
         # launch_spec owns the first extension slot. Rebind only that asset when
@@ -322,10 +334,11 @@ def session_argv(home, a, spec):
             argv[argv.index('--extension')+1]=str(SURFACE_EXTENSION)
         except (ValueError, IndexError):
             raise AgentError('invalid_config','Managed launch is missing its built-in surface extension') from None
-    if not a['generation']:
-        private_dir(directory/'sessions')
-        argv += ['--session-dir',str(directory/'sessions')]
-    else: argv += ['--session',str(session)]
+    if a['generation']:
+        argv += ['--session',str(session)]
+    if not a['generation'] or native_resume:
+        private_dir(session_dir)
+        argv += ['--session-dir',str(session_dir)]
     return directory,argv
 
 def write_launch(directory, spec, argv, generation):

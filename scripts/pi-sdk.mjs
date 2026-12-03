@@ -33,7 +33,7 @@ async function verifySource(sdk) {
   try {
     const archive = path.join(temporary, "upstream.tar"), expected = path.join(temporary, "source");
     await mkdir(expected);
-    await writeFile(archive, execFileSync("git", ["-C", sdk, "archive", baseline], { maxBuffer: 64 * 1024 * 1024 }));
+    execFileSync("git", ["-C", sdk, "archive", `--output=${archive}`, baseline]);
     await tar.x({ file: archive, cwd: expected, strict: true });
     execFileSync("git", ["init", "-q", expected]);
     const changed = new Set();

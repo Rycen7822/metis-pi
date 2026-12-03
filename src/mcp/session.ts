@@ -1,9 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { McpClient, StdioTransport, StreamableHttpTransport, McpSessionExpiredError, McpError, McpAuthRequiredError,
-  type McpRequestOptions, type Tool, type McpTransport } from "@earendil-works/pi-mcp";
+import {
+  McpAbortError, McpAuthRequiredError, McpClient, McpError, McpInitializeRejectedError,
+  McpSessionExpiredError, McpTimeoutError, STATELESS_PROTOCOL_VERSION, StdioTransport, StreamableHttpTransport,
+  type McpProtocolMode, type McpRequestOptions, type Tool,
+} from "@earendil-works/pi-mcp";
 import { McpOAuthAuthorizationRequiredError } from "@earendil-works/pi-mcp/oauth";
 import { validateToolArguments, type JsonObject } from "@earendil-works/pi-ai";
 import { VERSION, type ExtensionContext, type McpServerEntry } from "@earendil-works/pi-coding-agent";
@@ -12,6 +16,8 @@ import { CatalogCache, emptyCatalog, type Catalog } from "./catalog.ts";
 import { McpCredentials, createAuth } from "./auth.ts";
 import { canonical, expandHome, resolveValues, serverCwd, type McpPolicy } from "./config.ts";
 
+const RESTART_CONNECT_TIMEOUT_MS = 10_000;
+const LISTEN_RETRY_DELAYS_MS = [1_000, 5_000, 30_000] as const;
 const canonicalObjectCache = new WeakMap<object, string>();
 
 function cachedCanonical(value: unknown): string {
@@ -46,6 +52,7 @@ export class McpServerSession {
   private key?: string;
   private commandIdentity?: string;
   private client?: McpClient;
+  private catalogEvents?: AbortController;
   private connecting?: McpClient;
   private opening?: Promise<McpClient>;
   private closing?: Promise<void>;
@@ -159,44 +166,80 @@ export class McpServerSession {
     finally { if (this.opening === opening) this.opening = undefined; }
   }
   private async open(): Promise<McpClient> {
+    this.state = "connecting";
     const config = this.entry.config;
-    const client = new McpClient({ name: "pi", version: VERSION, requestTimeoutMs: (config.timeout ?? 60) * 1000,
-      roots: [{ uri: pathToFileURL(this.cwd).href, name: basename(this.cwd) }] });
-    this.connecting = client; this.state = "connecting";
-    const abort = () => { void this.closeClient(client).catch(() => {}); };
-    this.lifetime.signal.addEventListener("abort", abort, { once: true });
-    let ready = false, directoryChanged = false, refreshing = false;
-    const refresh = () => {
-      if (this.client !== client && this.connecting !== client) return;
-      directoryChanged = true;
-      this.discovery++;
-      if (!ready || refreshing) return;
+    try {
+      try { return await this.connectOnce(config.protocol ?? "auto"); }
+      catch (error) {
+        // The SDK already tried discovery on the original connection and closed it.
+        if (this.closed || "url" in config || config.protocol !== undefined || !(error instanceof McpInitializeRejectedError))
+          throw error;
+        const cause = error.discoverError;
+        if (cause instanceof McpTimeoutError || cause instanceof McpAbortError) throw error;
+        if (cause instanceof McpAuthRequiredError || cause instanceof McpOAuthAuthorizationRequiredError) throw cause;
+        this.assertCurrent();
+        try { return await this.connectOnce(STATELESS_PROTOCOL_VERSION, RESTART_CONNECT_TIMEOUT_MS); }
+        catch { throw error; } // As in Pi, report the original rejection if the fallback also fails.
+      }
+    } catch (error) {
+      this.state = this.closed
+        ? "closed"
+        : error instanceof McpAuthRequiredError || error instanceof McpOAuthAuthorizationRequiredError
+          ? "needs-auth"
+          : "failed";
+      this.error =
+        this.state === "needs-auth"
+          ? `Sign in with pi mcp login ${this.entry.name}`
+          : `MCP ${this.entry.name}: ${(error as Error).message}`;
+      this.changed();
+      throw new Error(this.error);
+    }
+  }
+  private async connectOnce(protocol: McpProtocolMode, restartTimeoutMs?: number): Promise<McpClient> {
+    const config = this.entry.config, requestTimeoutMs = (config.timeout ?? 60) * 1000;
+    const client = new McpClient({
+      name: "pi", version: VERSION, protocol, requestTimeoutMs,
+      ...(restartTimeoutMs === undefined ? {} : { connectTimeoutMs: Math.min(restartTimeoutMs, requestTimeoutMs) }),
+      roots: [{ uri: pathToFileURL(this.cwd).href, name: basename(this.cwd) }],
+    });
+    this.connecting = client;
+    const events = new AbortController();
+    let readyScope: string | undefined;
+    let directoryChanged = false, refreshing = false;
+    const drainChanges = () => {
+      const scope = readyScope;
+      if (scope === undefined || !directoryChanged || refreshing) return;
       refreshing = true;
       void (async () => {
         try {
           while (directoryChanged && !this.closed && this.client === client) {
-            directoryChanged = false; await this.discover();
+            directoryChanged = false;
+            await this.lease(events.signal, () => this.updateCatalog(client, { signal: events.signal, scope }));
           }
-        } catch { /* Discovery errors are reflected by the session; a later notification can retry. */ }
+        } catch { /* Do not reconnect for a notification; the next request or notification can retry. */ }
         finally { refreshing = false; }
       })();
     };
+    const refresh = () => {
+      if (events.signal.aborted || (this.client !== client && this.connecting !== client)) return;
+      directoryChanged = true;
+      this.discovery++;
+      drainChanges();
+    };
     client.onNotification("notifications/tools/list_changed", refresh);
     client.onClose(() => {
-      if (this.client !== client) return;
-      this.client = undefined;
+      if (!this.detachClient(client)) return;
       this.cached = true;
       this.state = "disconnected";
       this.changed();
     });
-    let transport: McpTransport | undefined;
     try {
       const configuredValues = "url" in config ? config.headers : config.env;
       const values = resolveValues(configuredValues);
       const nativeFetch = globalThis.fetch;
       this.commandIdentity = Object.values(configuredValues ?? {}).some(value => value.startsWith("!"))
         ? createHash("sha256").update(canonical(values)).digest("hex") : undefined;
-      transport =
+      const transport =
         "url" in config
           ? new StreamableHttpTransport({
               url: config.url,
@@ -225,51 +268,73 @@ export class McpServerSession {
       await client.connect(transport);
       this.assertCurrent();
       this.client = client;
+      this.catalogEvents = events;
       directoryChanged = false;
-      await this.updateCatalog(client);
+      let scope = await this.updateCatalog(client);
       if (directoryChanged) {
         directoryChanged = false;
-        await this.updateCatalog(client);
+        scope = await this.updateCatalog(client);
       }
       this.assertCurrent();
-      ready = true;
-      if (directoryChanged) refresh();
+      readyScope = scope;
+      drainChanges();
       this.state = "connected";
       this.error = undefined;
       this.scheduleIdle();
+      if (client.protocolVersion === STATELESS_PROTOCOL_VERSION && client.serverCapabilities?.tools?.listChanged)
+        void this.watchToolChanges(client, events.signal, refresh);
       return client;
     } catch (error) {
-      if (this.client === client) this.client = undefined;
+      this.detachClient(client);
       await this.closeClient(client).catch(() => {});
-      this.state = this.closed
-        ? "closed"
-        : error instanceof McpAuthRequiredError || error instanceof McpOAuthAuthorizationRequiredError
-          ? "needs-auth"
-          : "failed";
-      this.error =
-        this.state === "needs-auth"
-          ? `Sign in with pi mcp login ${this.entry.name}`
-          : `MCP ${this.entry.name}: ${(error as Error).message}`;
-      this.changed();
-      throw new Error(this.error);
+      throw error;
     } finally {
       if (this.connecting === client) this.connecting = undefined;
-      this.lifetime.signal.removeEventListener("abort", abort);
     }
   }
-  private async updateCatalog(client: McpClient) {
+  private async watchToolChanges(client: McpClient, signal: AbortSignal, refresh: () => void): Promise<void> {
+    const current = () => !signal.aborted && this.client === client && client.connectionState === "connected";
+    const stableMs = LISTEN_RETRY_DELAYS_MS.at(-1) ?? 0;
+    let retry = 0;
+    while (current()) {
+      try { this.assertCurrent(); } catch { return; }
+      let acknowledgedAt: number | undefined;
+      try {
+        const subscription = await client.listen({ toolsListChanged: true }, { signal });
+        if (!subscription.notifications.toolsListChanged) {
+          subscription.close();
+          await subscription.closed.catch(() => {});
+          return;
+        }
+        acknowledgedAt = performance.now();
+        if (retry > 0) refresh(); // Every reopen has already consumed a retry delay.
+        await subscription.closed;
+      } catch { /* Reopen a failed stream with the same bounded backoff as an ended stream. */ }
+      if (acknowledgedAt !== undefined && performance.now() - acknowledgedAt > stableMs) retry = 0;
+      const wait = LISTEN_RETRY_DELAYS_MS[retry++];
+      if (wait === undefined || !current()) return;
+      await delay(wait, undefined, { signal, ref: false }).catch(() => {});
+    }
+  }
+  private async updateCatalog(client: McpClient, notification?: { signal: AbortSignal; scope: string }) {
     const revision = ++this.discovery;
     const before = await this.identity();
-    const observedAt = Date.now();
-    const options = { signal: this.lifetime.signal };
-    const hasResources = client.serverCapabilities?.resources !== undefined;
-    const tools = client.serverCapabilities?.tools ? await client.listTools(options) : [];
-    const identity = await this.identity();
+    const signal = notification?.signal ?? this.lifetime.signal;
+    signal.throwIfAborted();
     this.assertCurrent();
     if (this.client !== client) throw new Error("MCP connection changed while discovering tools");
-    if (revision !== this.discovery) return;
+    if (notification && before.scope !== notification.scope)
+      throw new Error("MCP authorization or environment changed; refresh the directory");
+    const observedAt = Date.now();
+    const hasResources = client.serverCapabilities?.resources !== undefined;
+    const tools = client.serverCapabilities?.tools ? await client.listTools({ signal }) : [];
+    const identity = await this.identity();
+    signal.throwIfAborted();
+    this.assertCurrent();
+    if (this.client !== client) throw new Error("MCP connection changed while discovering tools");
     if (before.scope !== identity.scope)
       throw new Error("MCP authorization or environment changed during discovery; refresh the directory");
+    if (revision !== this.discovery) return identity.scope;
     this.catalog = { tools, resources: [], resourceTemplates: [], hasResources, instructions: client.instructions };
     this.catalogRevision = revision;
     this.scope = identity.scope;
@@ -280,8 +345,9 @@ export class McpServerSession {
       this.key,
       this.catalog,
       observedAt,
-      () => !this.closed && this.client === client && this.scope === identity.scope && this.discovery === revision,
+      () => !signal.aborted && this.client === client && this.scope === identity.scope && this.discovery === revision,
     );
+    return identity.scope;
   }
   async discover(suspend = false): Promise<void> {
     await this.lease(undefined, async () => {
@@ -299,7 +365,7 @@ export class McpServerSession {
     this.assertCurrent();
     const client = this.client;
     if (client) {
-      this.client = undefined;
+      this.detachClient(client);
       this.cached = true; this.state = "disconnected";
       this.retiring.add(client);
       this.changed();
@@ -323,7 +389,7 @@ export class McpServerSession {
           this.error = `Sign in with pi mcp login ${this.entry.name}`; this.changed(); throw new Error(this.error);
         }
         if (!(error instanceof McpSessionExpiredError) || attempt > 0) throw error;
-        if (this.client === client) this.client = undefined;
+        this.detachClient(client);
         // Do not fail other requests sharing the expired session; close after their uses finish.
         this.retiring.add(client);
       } finally {
@@ -383,7 +449,7 @@ export class McpServerSession {
     if (this.closing) return this.closing;
     clearTimeout(this.timer);
     const client = this.client;
-    this.client = undefined;
+    if (client) this.detachClient(client);
     this.cached = true;
     if (!this.closed) this.state = "disconnected";
     this.changed();
@@ -394,6 +460,13 @@ export class McpServerSession {
     } finally {
       if (this.closing === close) this.closing = undefined;
     }
+  }
+  private detachClient(client: McpClient): boolean {
+    if (this.client !== client) return false;
+    this.client = undefined;
+    this.catalogEvents?.abort();
+    this.catalogEvents = undefined;
+    return true;
   }
   private closeClient(client: McpClient): Promise<void> {
     let close = this.closes.get(client);

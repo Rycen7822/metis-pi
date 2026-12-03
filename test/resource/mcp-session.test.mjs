@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { McpServerSession } from "../../src/mcp/session.ts";
 import { CatalogCache } from "../../src/mcp/catalog.ts";
-import { startHttp } from "../helpers/mcp-server.mjs";
+import { longCredentialCommand, startHttp } from "../helpers/mcp-server.mjs";
 
 test("HTTP rechecks the approved tool after asynchronous auth headers and before dispatch", async t => {
   for (const change of ["unchanged", "schema", "annotations", "scope", "cancel", "session", "pending", "notice", "failure"]) await t.test(change, async () => {
@@ -99,13 +99,15 @@ test("HTTP rechecks the approved tool after asynchronous auth headers and before
   });
 });
 
-test("command credentials renew on refresh and reconnect while old requests finish", { skip: process.platform === "win32" }, async t => {
+test("command credentials renew on refresh and reconnect while old requests finish", async t => {
   const fixture = await startHttp(), dir = mkdtempSync(join(tmpdir(), "metis-mcp-command-"));
   const token = join(dir, "token"), resolver = join(dir, "resolve.cjs"), log = join(dir, "resolutions");
   writeFileSync(token, "Bearer synthetic-one");
   writeFileSync(resolver, 'const fs = require("node:fs"); fs.appendFileSync(process.argv[3], "resolved\\n"); process.stdout.write(fs.readFileSync(process.argv[2], "utf8"));');
   const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
-  const command = "!" + [process.execPath, resolver, token, log].map(quote).join(" ");
+  const args = [process.execPath, resolver, token, log].map(file =>
+    quote(process.platform === "win32" ? file.replaceAll("\\", "/") : file));
+  const command = longCredentialCommand(args.join(" "));
   const originalFetch = globalThis.fetch, observed = [];
   globalThis.fetch = async (input, init) => {
     if (String(input) === fixture.url && typeof init?.body === "string" && JSON.parse(init.body).method === "initialize")
@@ -223,6 +225,98 @@ test("real stdio catalog stays lazy, shares connection, survives idle, and rejec
   await Promise.all([slow.shutdown(), slow.shutdown()]); await rejected;
   const pid = Number(events().filter(line => line.startsWith("start:")).at(-1).slice(6));
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" }, "shutdown awaits the first transport close and actual child exit");
+});
+
+test("stateless stdio opens a fresh process only after eligible initialize rejection", async t => {
+  for (const [protocol, mode, expected] of [
+    [undefined, "strict", ["start", "rejected initialize", "closed", "start", "server/discover", "tools/list", "closed"]],
+    ["2026-07-28", "strict", ["start", "server/discover", "tools/list", "closed"]],
+    ["auto", "strict", ["start", "rejected initialize", "closed"]],
+    [undefined, "ignore-discover", ["start", "rejected initialize", "closed"]],
+  ]) {
+    await t.test(`protocol=${protocol}, fixture=${mode}`, { timeout: 10_000 }, async t => {
+      const dir = mkdtempSync(join(tmpdir(), "metis-mcp-stateless-")), log = join(dir, "wire.log"), schema = join(dir, "schema.json");
+      writeFileSync(schema, '{"type":"integer"}');
+      const config = {
+        command: process.execPath, timeout: 1,
+        args: [fileURLToPath(new URL("../helpers/mcp-server.mjs", import.meta.url)), "stdio", log, schema],
+        env: { MCP_FIXTURE_STATELESS: mode },
+        ...(protocol && { protocol }),
+      };
+      const owner = new McpServerSession({ name: "fixture", scope: "global", source: "fixture", config }, dir, dir,
+        { enabled: true, idleTimeoutSeconds: 600, keepAliveServers: [] }, new CatalogCache(dir),
+        () => ({ cwd: dir, isIdle: () => true, isProjectTrusted: () => true }), () => {});
+      t.after(async () => { await owner.shutdown(); rmSync(dir, { recursive: true, force: true }); });
+      if (expected.includes("tools/list")) {
+        await owner.discover();
+        assert.deepEqual(owner.catalog.tools.map(tool => tool.name), ["echo"]);
+      } else {
+        await assert.rejects(owner.discover(), /unsupported/);
+        assert.deepEqual(owner.catalog.tools, []);
+      }
+      await owner.shutdown();
+      const events = readFileSync(log, "utf8").trim().split("\n");
+      assert.deepEqual(events.map(event => event.replace(/:\d+$/, "")), expected);
+      for (const event of events.filter(event => event.startsWith("start:")))
+        assert.throws(() => process.kill(Number(event.slice(6)), 0), { code: "ESRCH" });
+    });
+  }
+});
+
+test("stateless subscriptions follow the current client through stream drops, idle and refresh", { timeout: 12_000 }, async t => {
+  const fixture = await startHttp({ stateless: true }), dir = mkdtempSync(join(tmpdir(), "metis-mcp-subscription-"));
+  fixture.state.listChanged = true;
+  let idle = false;
+  const config = { url: fixture.url, protocol: "2026-07-28" };
+  const owner = new McpServerSession({ name: "fixture", scope: "global", source: "fixture", config }, dir, dir,
+    { enabled: true, idleTimeoutSeconds: 0.1, keepAliveServers: [] }, new CatalogCache(dir),
+    () => ({ cwd: dir, isIdle: () => idle, isProjectTrusted: () => true }), () => {});
+  t.after(async () => { await owner.shutdown(); await fixture.close(); rmSync(dir, { recursive: true, force: true }); });
+  const waitUntil = async (check, message) => {
+    const deadline = Date.now() + 3_000;
+    while (!check() && Date.now() < deadline) await delay(10);
+    assert.ok(check(), `${message} (session=${owner.state}, opened=${fixture.state.listenCount}, live=${fixture.listeners})`);
+  };
+  const toolType = () => owner.catalog.tools[0]?.inputSchema.properties.value.type;
+  await owner.discover();
+  assert.equal(toolType(), "integer");
+  const old = owner.catalog.tools[0], scope = owner.scope;
+  await waitUntil(() => fixture.listeners === 1, "initial listener");
+  fixture.state.type = "string";
+  fixture.notify();
+  await waitUntil(() => toolType() === "string", "notification refreshes the directory");
+  await assert.rejects(owner.callTool(old, scope, { value: 3 }, {}), /directory changed/);
+  assert.equal(fixture.state.calls, 0);
+
+  fixture.endSubscriptions();
+  await waitUntil(() => fixture.listeners === 0, "old stream ended");
+  fixture.state.type = "boolean"; // No notification while disconnected.
+  await waitUntil(() => fixture.state.listenCount === 2 && fixture.listeners === 1, "one replacement listener");
+  await waitUntil(() => toolType() === "boolean", "reopen refreshes missed changes");
+  idle = true;
+  await waitUntil(() => owner.state === "disconnected" && fixture.listeners === 0, "idle closes the listener and connection");
+
+  idle = false;
+  await owner.discover();
+  await waitUntil(() => fixture.state.listenCount === 3 && fixture.listeners === 1, "new client has its own listener");
+
+  const release = Promise.withResolvers();
+  fixture.state.reply = async message => { if (message.method === "tools/call") await release.promise; };
+  const previousCall = owner.callTool(owner.catalog.tools[0], owner.scope, { value: true }, {});
+  void previousCall.catch(() => {}); // Its result is asserted after the refresh.
+  try {
+    await waitUntil(() => fixture.state.calls === 1, "old client has dispatched a tool call");
+    await owner.refresh();
+    await waitUntil(() => fixture.state.listenCount === 4 && fixture.listeners === 1, "refresh retires the leased client's listener");
+    assert.equal(fixture.state.maxListeners, 1, "refresh must not overlap subscriptions");
+  } finally { release.resolve(); }
+  assert.equal((await previousCall).structuredContent.value, true, "retiring the listener does not cancel an in-flight tool");
+
+  fixture.endSubscriptions();
+  await waitUntil(() => fixture.listeners === 0, "drop the current client's stream before shutdown");
+  await owner.shutdown();
+  await delay(1_100); // Observe through the first retry window after shutdown.
+  assert.deepEqual([fixture.state.listenCount, owner.state], [4, "closed"]);
 });
 
 test("cancelled initialization becomes idle and shutdown cannot publish a late catalog", async t => {

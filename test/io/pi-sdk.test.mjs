@@ -16,7 +16,7 @@ import { filterWindowsSdkProcessList, mockWindowsSdkProcessList } from "../helpe
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const run = promisify(execFile);
 const releaseVersion = sdkVersion, releaseCommit = sdkUpstreamCommit;
-const futureVersion = "99.0.0", legacyVersion = "1.6.1", archiveName = `pi-${releaseVersion}.tgz`;
+const futureVersion = "99.0.0", legacyVersion = "1.7.0", archiveName = `pi-${releaseVersion}.tgz`;
 const managedMarker = { kind: "pi-managed-install", schemaVersion: 1, layout: "releases-v1" };
 
 async function fixture(t, { version = releaseVersion, cliVersion = releaseVersion, windowsProcesses, filterWindowsProcesses } = {}) {
@@ -24,7 +24,7 @@ async function fixture(t, { version = releaseVersion, cliVersion = releaseVersio
   await mkdir(work, { recursive: true });
   const dir = await mkdtemp(path.join(work, "sdk-install-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const pkg = path.join(dir, "metis"), managedRoot = path.join(dir, "agent/install");
+  const pkg = path.join(dir, "node_modules", "metis"), managedRoot = path.join(dir, "agent/install");
   const source = path.join(managedRoot, "releases", version);
   const sdkDir = (release, name) => path.join(release, "node_modules/@earendil-works", `pi-${name}`);
   await cp(path.join(root, "src/pi-sdk"), path.join(pkg, "src/pi-sdk"), { recursive: true });

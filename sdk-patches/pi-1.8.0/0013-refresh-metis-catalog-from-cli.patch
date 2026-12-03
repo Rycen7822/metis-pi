@@ -1,0 +1,101 @@
+diff --git a/packages/coding-agent/src/core/model-runtime.ts b/packages/coding-agent/src/core/model-runtime.ts
+index 7ac69992dc3a12813bffe7da07387c3c85a53a48..b56f1a0c8be6f5c559b1a46bb6b4e895c7e56ca8 100644
+--- a/packages/coding-agent/src/core/model-runtime.ts
++++ b/packages/coding-agent/src/core/model-runtime.ts
+@@ -930,7 +930,8 @@ export class ModelRuntime implements Models {
+ 		return { aborted: result.aborted || (options.signal?.aborted ?? false), errors };
+ 	}
+ 
+-	registerNativeProvider(provider: Provider): void {
++	/** Pass refresh: false when the caller owns the next refresh. */
++	registerNativeProvider(provider: Provider, options?: { refresh?: boolean }): void {
+ 		if (!provider.id.trim()) throw new Error("Provider id must not be empty.");
+ 		this.extensionProviders.delete(provider.id);
+ 		this.nativeExtensionProviders.set(provider.id, provider);
+@@ -941,7 +942,7 @@ export class ModelRuntime implements Models {
+ 			configuredRequestAuthStatus(this.config.getProvider(provider.id), undefined),
+ 			provider.auth.oauth && !provider.auth.apiKey ? "oauth" : "api_key",
+ 		);
+-		void this.refresh({ allowNetwork: false });
++		if (options?.refresh !== false) void this.refresh({ allowNetwork: false });
+ 	}
+ 
+ 	/**
+diff --git a/packages/coding-agent/src/package-manager-cli.ts b/packages/coding-agent/src/package-manager-cli.ts
+index da947754457723e907a32386c11bad8d254605dc..1f1bd491d15d1c96e98ee7536a2f9fb3925bd388 100644
+--- a/packages/coding-agent/src/package-manager-cli.ts
++++ b/packages/coding-agent/src/package-manager-cli.ts
+@@ -31,6 +31,7 @@ import {
+ 	type SelfUpdatePackageTarget,
+ 	VERSION,
+ } from "./config.ts";
++import { loadExtensions } from "./core/extensions/loader.ts";
+ import type { InlineExtension } from "./core/extensions/types.ts";
+ import { ModelRuntime } from "./core/model-runtime.ts";
+ import { DefaultPackageManager, isOfflineModeEnabled } from "./core/package-manager.ts";
+@@ -632,7 +633,47 @@ function updateTargetIncludesExtensions(target: UpdateTarget): boolean {
+ 	return target.type === "all" || target.type === "extensions";
+ }
+ 
+-async function refreshModelCatalogs(agentDir: string): Promise<void> {
++async function registerMetisModelCatalog(
++	modelRuntime: ModelRuntime,
++	agentDir: string,
++	projectTrustOverride: boolean | undefined,
++): Promise<void> {
++	const cwd = process.cwd();
++	const { settingsManager } = await createCommandSettingsManager({
++		cwd,
++		agentDir,
++		projectTrustOverride,
++		useSavedProjectTrustOnly: true,
++	});
++	const manager = new DefaultPackageManager({ cwd, agentDir, settingsManager });
++	const { extensions } = await manager.resolve(async () => "skip");
++	const paths = extensions
++		.filter(({ enabled, path, metadata }) => {
++			const root = metadata.packageRoot;
++			if (!enabled || !root || path !== join(root, "extensions", "model-catalog.ts")) return false;
++			try {
++				return (
++					JSON.parse(stripBom(readFileSync(join(root, "package.json"), "utf8")))?.name === "@rycen7822/metis-pi"
++				);
++			} catch {
++				return false;
++			}
++		})
++		.map((extension) => extension.path);
++	if (paths.length === 0) return;
++
++	// A catalog-only command must not execute unrelated extension factories.
++	const { runtime, errors } = await loadExtensions(paths, cwd);
++	if (errors.length > 0) {
++		throw new Error(`Could not load Metis model catalog: ${errors.map((error) => error.error).join("; ")}`);
++	}
++	for (const { provider } of runtime.pendingNativeProviderRegistrations) {
++		// The awaited CLI refresh must not race with a background restore.
++		modelRuntime.registerNativeProvider(provider, { refresh: false });
++	}
++}
++
++async function refreshModelCatalogs(agentDir: string, projectTrustOverride: boolean | undefined): Promise<void> {
+ 	const controller = new AbortController();
+ 	const timeout = setTimeout(() => controller.abort(), 15_000);
+ 	try {
+@@ -642,6 +683,7 @@ async function refreshModelCatalogs(agentDir: string): Promise<void> {
+ 			allowModelNetwork: false,
+ 			signal: controller.signal,
+ 		});
++		await registerMetisModelCatalog(modelRuntime, agentDir, projectTrustOverride);
+ 		const result = await modelRuntime.refresh({
+ 			allowNetwork: true,
+ 			force: true,
+@@ -1034,7 +1076,7 @@ export async function handlePackageCommand(
+ 
+ 	if (options.command === "update" && options.updateTarget?.type === "models") {
+ 		try {
+-			await refreshModelCatalogs(getAgentDir());
++			await refreshModelCatalogs(getAgentDir(), options.projectTrustOverride);
+ 		} catch (error: unknown) {
+ 			const message = error instanceof Error ? error.message : "Unknown model catalog refresh error";
+ 			console.error(chalk.red(`Error: ${message}`));

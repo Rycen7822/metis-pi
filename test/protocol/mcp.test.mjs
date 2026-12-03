@@ -11,7 +11,7 @@ import { readMcpConfiguration, validateMcpServerConfig } from "../../src/mcp/con
 import { CatalogCache } from "../../src/mcp/catalog.ts";
 import { McpCredentials, createAuth } from "../../src/mcp/auth.ts";
 import { convertResult, syncTools } from "../../src/mcp/tools.ts";
-import { startHttp, image } from "../helpers/mcp-server.mjs";
+import { startHttp, image, longCredentialCommand } from "../helpers/mcp-server.mjs";
 const run = promisify(execFile), cli = join(getPackageDir(), "dist/bundle/cli.js");
 const withBom = (value) => `\uFEFF${JSON.stringify(value)}`;
 const serverEntries = (result) => result.servers.map((entry) => [entry.name, entry.scope]);
@@ -37,6 +37,46 @@ test("MCP policy is global-only while BOM-prefixed global and trusted project de
   }
   const shared = readMcpConfiguration(dir, cwd, true).servers.find(entry => entry.name === "shared");
   assert.equal(shared.config.url, "http://localhost:1234/project-shared");
+});
+
+test("HTTP MCP protocol selection preserves legacy and opts dual-protocol servers into stateless", async t => {
+  for (const [protocol, rejected, methods] of [
+    [undefined, false, ["initialize", "tools/list"]],
+    ["auto", false, ["initialize", "tools/list"]],
+    ["2026-07-28", false, ["server/discover", "tools/list"]],
+    [undefined, true, ["initialize", "server/discover", "tools/list"]],
+  ]) {
+    await t.test(`protocol=${protocol}, rejected initialize=${rejected}`, async t => {
+      const fixture = await startHttp({ stateless: true }), dir = mkdtempSync(join(tmpdir(), "metis-mcp-protocol-"));
+      fixture.state.rejectInitialize = rejected;
+      const config = { url: fixture.url, ...(protocol && { protocol }) };
+      const entry = { name: "fixture", scope: "global", source: "fixture", config };
+      const cache = new CatalogCache(dir);
+      const make = config => new McpServerSession(
+        { ...entry, config }, dir, dir, { enabled: true, idleTimeoutSeconds: 600, keepAliveServers: [] },
+        cache, () => ({ cwd: dir, isIdle: () => true, isProjectTrusted: () => true }), () => {},
+      );
+      const owner = make(config);
+      t.after(async () => { await owner.shutdown(); await fixture.close(); rmSync(dir, { recursive: true, force: true }); });
+      await owner.discover();
+      assert.deepEqual(fixture.state.methods, methods);
+      assert.deepEqual(owner.catalog.tools.map(tool => tool.name), ["echo"]);
+      assert.equal(fixture.state.listenCount, 0, "no subscription without a stateless listChanged capability");
+      if (protocol === undefined) {
+        assert.equal(await make(config).restore(), true);
+        assert.equal(await make({ ...config, protocol: "2026-07-28" }).restore(), false);
+      }
+    });
+  }
+});
+
+test("HTTP and stdio MCP configuration reject unknown protocol values", () => {
+  for (const transport of [{ url: "http://127.0.0.1/mcp" }, { command: "fixture" }]) {
+    for (const protocol of ["auto", "2026-07-28"])
+      assert.equal(validateMcpServerConfig("fixture", { ...transport, protocol }).protocol, protocol);
+    for (const protocol of [null, "", "2025-11-25", true])
+      assert.match(validateMcpServerConfig("fixture", { ...transport, protocol }), /protocol.*auto.*2026-07-28/);
+  }
 });
 
 test("HTTP preserves result/images, filters Apps, retries only expired sessions and observes live catalog changes", async (t) => {
@@ -188,6 +228,8 @@ test("MCP refresh keeps the native document or registered client identity", asyn
     { name: "auto keeps DCR", iss: true, clientId: "registered" },
     { name: "explicit dcr", iss: true, clientId: "registered", oauth: { clientRegistration: "dcr" } },
     { name: "explicit client", iss: true, oauth: { clientId: "configured" } },
+    { name: "explicit client with a command secret", iss: true,
+      oauth: { clientId: "configured", clientSecret: longCredentialCommand("printf ' fixture-secret \\n'") } },
     { name: "unsupported explicit cimd", iss: true, unsupported: true, oauth: { clientRegistration: "cimd" } },
   ];
   for (const scenario of cases) await t.test(scenario.name, async t => {
@@ -197,7 +239,8 @@ test("MCP refresh keeps the native document or registered client identity", asyn
     const credentials = new McpCredentials(dir, entry);
     const metadata = { issuer, authorization_endpoint: issuer + "/authorize", token_endpoint: issuer + "/token",
       registration_endpoint: issuer + "/register", response_types_supported: ["code"],
-      token_endpoint_auth_methods_supported: ["none"], client_id_metadata_document_supported: !scenario.unsupported,
+      token_endpoint_auth_methods_supported: [scenario.oauth?.clientSecret ? "client_secret_post" : "none"],
+      client_id_metadata_document_supported: !scenario.unsupported,
       authorization_response_iss_parameter_supported: scenario.iss };
     const state = { serverUrl, tokens: { access_token: "old", refresh_token: "refresh", token_type: "Bearer" },
       discovery: { authorizationServerUrl: issuer, authorizationServerMetadata: metadata } };
@@ -214,6 +257,7 @@ test("MCP refresh keeps the native document or registered client identity", asyn
         else if (scenario.iss) assert.equal(id, "https://pi.dev/oauth/client.json");
         else assert.match(id, /^https:\/\/pi\.dev\/oauth\/[A-Za-z0-9_-]{12}\/client\.json$/);
         assert.equal(params.get("refresh_token"), "refresh");
+        assert.equal(params.get("client_secret"), scenario.oauth?.clientSecret ? "fixture-secret" : null);
         return Response.json({ access_token: "new", refresh_token: "rotated", token_type: "Bearer" });
       } });
     if (scenario.unsupported) {

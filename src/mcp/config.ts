@@ -7,16 +7,15 @@ import { join, resolve } from "node:path";
 import {
   CONFIG_DIR_NAME,
   getShellConfig,
+  SHELL_COMMAND_ENV_VAR,
   type McpExposure,
   type McpServerConfig,
   type McpServerEntry,
   type RegisteredMcpServer,
 } from "@earendil-works/pi-coding-agent";
+import { validateMcpServerConfig as validateServerFields } from "@earendil-works/pi-mcp";
 const MCP_EXPOSURES: readonly string[] = ["codemode", "deferred", "direct", "hidden"];
 const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
-const SERVER_NAME = /^[A-Za-z0-9_-]+$/;
-type McpHttpServerConfig = Extract<McpServerConfig, { url: string }>;
-type McpStdioServerConfig = Extract<McpServerConfig, { command: string }>;
 export interface McpPolicy { enabled: boolean; idleTimeoutSeconds: number; keepAliveServers: string[] }
 export interface McpConfiguration { servers: McpServerEntry[]; errors: string[]; autoEnableCodemode: boolean; policy: McpPolicy }
 function readObject(path: string): Record<string, unknown> {
@@ -79,17 +78,21 @@ export function readMcpConfiguration(agentDir: string, cwd: string, trusted: boo
 export function resolveValue(value: string, field: string, commands = true): string {
   if (value.startsWith("!")) {
     if (!commands) throw new Error("Dynamic credentials require discovery");
+    const command = value.slice(1);
     let result: string;
     try {
       if (process.platform === "win32") {
-        const shell = getShellConfig(), stdin = shell.commandTransport === "stdin";
-        const child = spawnSync(shell.shell, stdin ? shell.args : [...shell.args, value.slice(1)], {
-          input: stdin ? value.slice(1) : undefined, encoding: "utf8", timeout: 10_000,
+        const { shell, args, commandTransport = "argv" } = getShellConfig();
+        const stdin = commandTransport === "stdin";
+        const child = spawnSync(shell, commandTransport === "argv" ? [...args, command] : args, {
+          input: stdin ? command : undefined,
+          env: commandTransport === "env" ? { ...process.env, [SHELL_COMMAND_ENV_VAR]: command } : undefined,
+          encoding: "utf8", timeout: 10_000,
           stdio: [stdin ? "pipe" : "ignore", "pipe", "ignore"], windowsHide: true,
         });
         if (child.error || child.status !== 0) throw new Error("command failed");
         result = child.stdout.trim();
-      } else result = execSync(value.slice(1), { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] }).trim();
+      } else result = execSync(command, { encoding: "utf8", timeout: 10_000, stdio: ["ignore", "pipe", "ignore"] }).trim();
     } catch { throw new Error(`Cannot resolve ${field}; credential command failed`); }
     if (!result) throw new Error(`Cannot resolve ${field}; credential command returned no value`);
     return result;
@@ -127,64 +130,11 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function isStringRecord(value: unknown): value is Record<string, string> {
-	return isRecord(value) && Object.values(value).every((entry) => typeof entry === "string");
-}
-
-function isLoopbackRedirectUri(value: string): boolean {
-	if (!URL.canParse(value)) return false;
-	const url = new URL(value);
-	return url.protocol === "http:" && LOOPBACK_HOSTS.includes(url.hostname) && url.search === "" && url.hash === "";
-}
-
 // Public-client documents list only these native Pi loopback callback paths.
 export function isClientMetadataDocumentCallback(callbackUrl: string | undefined): boolean {
   if (callbackUrl === undefined) return true;
   const url = new URL(callbackUrl);
   return url.hostname !== "[::1]" && url.pathname === "/callback";
-}
-
-function validateOAuth(value: unknown): string | undefined {
-	if (value === undefined) return undefined;
-	if (!isRecord(value)) return "oauth must be an object";
-	if (value.clientId !== undefined && typeof value.clientId !== "string") return "oauth.clientId must be a string";
-	if (value.clientSecret !== undefined && typeof value.clientSecret !== "string") {
-		return "oauth.clientSecret must be a string";
-	}
-	const port = value.callbackPort;
-	if (port !== undefined && (typeof port !== "number" || !Number.isInteger(port) || port < 1 || port > 65535)) {
-		return "oauth.callbackPort must be a port number";
-	}
-	if (value.callbackUrl !== undefined) {
-		if (typeof value.callbackUrl !== "string" || !isLoopbackRedirectUri(value.callbackUrl)) {
-			return "oauth.callbackUrl must be an http URI on localhost, 127.0.0.1, or [::1] without query or fragment";
-		}
-		const urlPort = new URL(value.callbackUrl).port;
-		if (urlPort && port !== undefined && Number(urlPort) !== port) {
-			return "oauth.callbackUrl and oauth.callbackPort name different ports";
-		}
-	}
-	if (value.scope !== undefined && typeof value.scope !== "string") return "oauth.scope must be a string";
-	if (value.clientName !== undefined && (typeof value.clientName !== "string" || !value.clientName.trim())) {
-		return "oauth.clientName must be a non-empty string";
-	}
-	const registration = value.clientRegistration;
-	if (registration !== undefined && registration !== "auto" && registration !== "dcr" && registration !== "cimd")
-		return 'oauth.clientRegistration must be "auto", "dcr", or "cimd"';
-	if (registration === "cimd") {
-		if (value.clientId !== undefined || value.clientName !== undefined)
-			return 'oauth.clientRegistration "cimd" cannot be combined with oauth.clientId or oauth.clientName';
-		if (!isClientMetadataDocumentCallback(typeof value.callbackUrl === "string" ? value.callbackUrl : undefined))
-			return 'oauth.clientRegistration "cimd" requires a native Pi loopback /callback URI';
-	}
-	const metadataUrl = value.authServerMetadataUrl;
-	if (metadataUrl !== undefined) {
-		const url = typeof metadataUrl === "string" && URL.canParse(metadataUrl) ? new URL(metadataUrl) : undefined;
-		if (!url || !(url.protocol === "https:" || (url.protocol === "http:" && LOOPBACK_HOSTS.includes(url.hostname)))) {
-			return "oauth.authServerMetadataUrl must be an https URL, or http on localhost, 127.0.0.1, or [::1]";
-		}
-	}
-	return undefined;
 }
 
 function isExposure(value: unknown): value is McpExposure {
@@ -210,10 +160,13 @@ export function getMcpToolExposure(config: McpServerConfig, toolName: string): M
 }
 
 export function validateMcpServerConfig(name: string, raw: unknown): McpServerConfig | string {
-	if (!SERVER_NAME.test(name)) return `invalid server name "${name}" (use letters, digits, "_" and "-")`;
-	if (!isRecord(raw)) return `server "${name}" must be an object`;
-	const value = raw;
-	const { type, exposure, enabled, timeout, toolExposure, description } = value;
+	const result = validateServerFields(name, raw, {
+		checkMetadataDocumentCallback: callbackUrl => isClientMetadataDocumentCallback(callbackUrl)
+			? undefined : 'oauth.clientRegistration "cimd" requires a native Pi loopback /callback URI',
+	});
+	if (result.kind === "invalid") return result.error;
+
+	const { exposure, toolExposure, auth } = result.config;
 	const exposures = MCP_EXPOSURES.map((value) => `"${value}"`).join(", ");
 	if (exposure !== undefined && !isExposure(exposure)) {
 		return `server "${name}": exposure must be one of ${exposures}`;
@@ -224,46 +177,14 @@ export function validateMcpServerConfig(name: string, raw: unknown): McpServerCo
 			if (!isExposure(value)) return `server "${name}": toolExposure "${tool}" must be one of ${exposures}`;
 		}
 	}
-	if (enabled !== undefined && typeof enabled !== "boolean") return `server "${name}": enabled must be a boolean`;
-	if (description !== undefined && typeof description !== "string") {
-		return `server "${name}": description must be a string`;
-	}
-	if (timeout !== undefined && (typeof timeout !== "number" || !(timeout > 0))) {
-		return `server "${name}": timeout must be a positive number of seconds`;
-	}
-	if (type === "sse") return `server "${name}": legacy SSE transport is not supported; use the streamable HTTP URL`;
-
-	if (typeof value.url === "string" && (type === undefined || type === "http" || type === "streamable-http")) {
-		if (!URL.canParse(value.url) || !/^https?:$/.test(new URL(value.url).protocol)) {
-			return `server "${name}": url must be an http or https URL`;
+	if (result.kind === "http" && auth !== undefined) {
+		if (!isRecord(auth) || typeof auth.provider !== "string" || !auth.provider) {
+			return `server "${name}": auth.provider must be a provider name`;
 		}
-		if (value.headers !== undefined && !isStringRecord(value.headers)) {
-			return `server "${name}": headers must map names to strings`;
+		const url = new URL(result.config.url);
+		if (url.protocol !== "https:" && !LOOPBACK_HOSTS.includes(url.hostname)) {
+			return `server "${name}": auth requires an https URL, or http on localhost, 127.0.0.1, or [::1]`;
 		}
-		const oauthError = validateOAuth(value.oauth);
-		if (oauthError) return `server "${name}": ${oauthError}`;
-		if (value.auth !== undefined) {
-			if (!isRecord(value.auth) || typeof value.auth.provider !== "string" || !value.auth.provider) {
-				return `server "${name}": auth.provider must be a provider name`;
-			}
-			const url = new URL(value.url);
-			if (url.protocol !== "https:" && !LOOPBACK_HOSTS.includes(url.hostname)) {
-				return `server "${name}": auth requires an https URL, or http on localhost, 127.0.0.1, or [::1]`;
-			}
-		}
-		return value as unknown as McpHttpServerConfig;
 	}
-	if (typeof value.command === "string" && (type === undefined || type === "stdio")) {
-		if (
-			value.args !== undefined &&
-			!(Array.isArray(value.args) && value.args.every((arg) => typeof arg === "string"))
-		) {
-			return `server "${name}": args must be an array of strings`;
-		}
-		if (value.env !== undefined && !isStringRecord(value.env))
-			return `server "${name}": env must map names to strings`;
-		if (value.cwd !== undefined && typeof value.cwd !== "string") return `server "${name}": cwd must be a string`;
-		return value as unknown as McpStdioServerConfig;
-	}
-	return `server "${name}" needs either "command" (stdio) or "url" (streamable HTTP)`;
+	return result.config;
 }

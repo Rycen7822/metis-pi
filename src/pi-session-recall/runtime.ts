@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { isMetisConfigTable, metisConfigPath, readMetisConfig, readOptionalConfigFile } from "../configuration/store.ts";
-import { readJSON, selectedRuntime, SEMANTIC_RUNTIME_PATH } from "../neural-search/runtime/catalog.mts";
+import { readJSON, selectedRuntime, SEMANTIC_RUNTIME_PATH } from "../neural-search/runtime/catalog.mjs";
 
 export const recallScope = Type.Union([
   Type.Object({ kind: Type.Literal("all") }, { additionalProperties: false }),

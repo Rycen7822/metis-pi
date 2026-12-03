@@ -255,7 +255,7 @@ if (resources.errors.length) throw new Error(resources.errors.map((e) => `${e.pa
 const errors = services.diagnostics.filter((d) => d.type === "error");
 if (errors.length) throw new Error(errors.map((d) => d.message).join("\n"));
 const sessionManager = args.session
-  ? sdk.SessionManager.open(args.session)
+  ? sdk.SessionManager.open(args.session, args.sessionDir)
   : sdk.SessionManager.create(
       cwd,
       args.sessionDir,

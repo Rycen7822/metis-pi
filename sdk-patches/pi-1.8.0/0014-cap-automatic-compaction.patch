@@ -1,0 +1,176 @@
+diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+index 58b5c6fd64ce3eb9b197048a65cd97808b270ff7..454407845196593e52baa64d502a3e305533a744 100644
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -851,13 +851,21 @@ export class AgentSession {
+ 		return this._nestedToolCalls.execute(parentToolCallId, name, args, options);
+ 	}
+ 
++	private _getCompactionSettings(model = this.model) {
++		const settings = this.settingsManager.getCompactionSettings(this.model);
++		if (model && model.contextWindow > 0 && settings.enabled) {
++			settings.reserveTokens = this._extensionRunner.getCompactionReserve(model.contextWindow, settings.reserveTokens);
++		}
++		return settings;
++	}
++
+ 	/** Whether `projection`, the current session projection, exceeds the compaction threshold of `model`. */
+ 	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection): boolean {
+ 		if (model.contextWindow <= 0) return false;
+ 		return shouldCompact(
+ 			estimateProjectedContextTokens(projection, this.sessionManager.getBranchMetadata()).tokens,
+ 			model.contextWindow,
+-			this.settingsManager.getCompactionSettings(this.model),
++			this._getCompactionSettings(model),
+ 		);
+ 	}
+ 
+@@ -3213,8 +3221,7 @@ export class AgentSession {
+ 	 * @returns Whether the post-run loop should call `agent.continue()` for overflow recovery or queued messages
+ 	 */
+ 	private async _checkCompaction(assistantMessage: AssistantMessage, skipAbortedCheck = true): Promise<boolean> {
+-		const settings = this.settingsManager.getCompactionSettings(this.model);
+-		if (!settings.enabled) return false;
++		if (!this.settingsManager.getCompactionEnabled()) return false;
+ 
+ 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
+ 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return false;
+@@ -3227,6 +3234,7 @@ export class AgentSession {
+ 		const messageModel = this._modelForMessage(assistantMessage);
+ 		const sameModel = messageModel !== undefined;
+ 		const contextWindow = (messageModel ?? this.model)?.contextWindow ?? 0;
++		const settings = this._getCompactionSettings(messageModel);
+ 
+ 		// Skip compaction checks if this assistant message is older than the latest
+ 		// compaction boundary. This prevents a stale pre-compaction usage/error
+@@ -3361,7 +3369,7 @@ export class AgentSession {
+ 	 */
+ 	private async _runAutoCompaction(reason: "overflow" | "threshold", willRetry: boolean): Promise<boolean> {
+ 		const model = this.model;
+-		const settings = this.settingsManager.getCompactionSettings(model);
++		const settings = this._getCompactionSettings(model);
+ 		let abortController: AbortController | undefined;
+ 		let started = false;
+ 		let fromExtension = false;
+@@ -3686,6 +3694,7 @@ export class AgentSession {
+ 				getActiveTools: () => this.getActiveToolNames(),
+ 				getAllTools: () => this.getAllTools(),
+ 				getSettings: () => this.settingsManager.getSettings(),
++				getCompactionSettings: () => this._getCompactionSettings(),
+ 				setActiveTools: (toolNames) => this.setActiveToolsByName(toolNames),
+ 				refreshTools: () => this._refreshToolRegistry(),
+ 				getCommands,
+diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
+index 5cdf352c1eb3200bfb23a6f943ccabbfb8572c6b..5bcd43b5eb593e28f23092a56eecb41c312e759f 100644
+--- a/packages/coding-agent/src/core/extensions/loader.ts
++++ b/packages/coding-agent/src/core/extensions/loader.ts
+@@ -386,6 +386,15 @@ function createExtensionAPI(
+ 			extension.toolRenderers.push(resolver);
+ 		},
+ 
++		registerCompactionLimit({ contextWindowAbove, autoCompactTokenLimit }) {
++			assertActive();
++			for (const tokens of [contextWindowAbove, autoCompactTokenLimit]) {
++				if (!Number.isSafeInteger(tokens) || tokens <= 0)
++					throw new Error("Compaction limits must be positive integers");
++			}
++			extension.compactionLimit = { contextWindowAbove, autoCompactTokenLimit };
++		},
++
+ 		// Flag access - checks extension registered it, reads from runtime
+ 		getFlag(name: string): boolean | string | undefined {
+ 			assertActive();
+@@ -449,6 +458,13 @@ function createExtensionAPI(
+ 			return runtime.getSettings();
+ 		},
+ 
++		getCompactionSettings() {
++			assertActive();
++			if (!runtime.getCompactionSettings)
++				throw new Error("Compaction settings are not available before session binding");
++			return runtime.getCompactionSettings();
++		},
++
+ 		setActiveTools(toolNames: string[]): void {
+ 			assertActive();
+ 			runtime.setActiveTools(toolNames);
+diff --git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
+index 0d034ceefa14d8273b6e435bf25ccdb41d46932f..71f46d73e23dde8bf4d64d9221f83f8a1be2883c 100644
+--- a/packages/coding-agent/src/core/extensions/runner.ts
++++ b/packages/coding-agent/src/core/extensions/runner.ts
+@@ -441,6 +441,7 @@ export class ExtensionRunner {
+ 		this.runtime.getActiveTools = actions.getActiveTools;
+ 		this.runtime.getAllTools = actions.getAllTools;
+ 		this.runtime.getSettings = actions.getSettings;
++		this.runtime.getCompactionSettings = actions.getCompactionSettings;
+ 		this.runtime.setActiveTools = actions.setActiveTools;
+ 		this.runtime.refreshTools = actions.refreshTools;
+ 		this.runtime.getCommands = actions.getCommands;
+@@ -814,6 +815,16 @@ export class ExtensionRunner {
+ 		return resolve(0);
+ 	}
+ 
++	/** Cap the native threshold, never replace it with a later one. */
++	getCompactionReserve(contextWindow: number, reserveTokens: number): number {
++		for (const { compactionLimit } of this.extensions) {
++			if (compactionLimit && contextWindow > compactionLimit.contextWindowAbove) {
++				reserveTokens = Math.max(reserveTokens, contextWindow - compactionLimit.autoCompactTokenLimit);
++			}
++		}
++		return reserveTokens;
++	}
++
+ 	getEntryRenderer(customType: string): EntryRenderer | undefined {
+ 		for (const ext of this.extensions) {
+ 			const renderer = ext.entryRenderers?.get(customType);
+diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
+index 1012e42db467de4f4247907b5df88f5d1b53b494..b590f87def1d14c7022118d8dc91964f0ce61d9a 100644
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -1782,6 +1782,9 @@ export interface ExtensionAPI {
+ 	/** Choose how tool calls are drawn. Resolvers run in extension load order. */
+ 	registerToolRenderer(resolver: ToolRendererResolver): void;
+ 
++	/** Cap this session’s native automatic compaction line for windows strictly above the cutoff, in tokens. */
++	registerCompactionLimit?(limit: CompactionLimit): void;
++
+ 	// =========================================================================
+ 	// Actions
+ 	// =========================================================================
+@@ -1835,6 +1838,8 @@ export interface ExtensionAPI {
+ 
+ 	/** Get a copy of the effective settings (global and project settings merged, with overrides). */
+ 	getSettings(): Settings;
++	/** Native compaction settings for the current model, including extension limits. */
++	getCompactionSettings?(): { enabled: boolean; reserveTokens: number; keepRecentTokens: number };
+ 
+ 	/**
+ 	 * Set the active tools by name. Unknown and `hidden` tools are ignored. Tools with `codemode` or
+@@ -2272,6 +2277,7 @@ export interface ExtensionActions {
+ 	getActiveTools: GetActiveToolsHandler;
+ 	getAllTools: GetAllToolsHandler;
+ 	getSettings: GetSettingsHandler;
++	getCompactionSettings?: NonNullable<ExtensionAPI["getCompactionSettings"]>;
+ 	setActiveTools: SetActiveToolsHandler;
+ 	refreshTools: RefreshToolsHandler;
+ 	getCommands: GetCommandsHandler;
+@@ -2340,6 +2346,11 @@ export interface ExtensionCommandContextActions {
+  */
+ export interface ExtensionRuntime extends ExtensionRuntimeState, ExtensionActions {}
+ 
++interface CompactionLimit {
++	contextWindowAbove: number;
++	autoCompactTokenLimit: number;
++}
++
+ /** Loaded extension with all registered items. */
+ export interface Extension {
+ 	path: string;
+@@ -2352,6 +2363,7 @@ export interface Extension {
+ 	tools: Map<string, RegisteredTool>;
+ 	messageRenderers: Map<string, MessageRenderer>;
+ 	toolRenderers?: ToolRendererResolver[];
++	compactionLimit?: CompactionLimit;
+ 	markdownTransformer?: MarkdownTransformerRegistration;
+ 	entryRenderers?: Map<string, EntryRenderer>;
+ 	commands: Map<string, RegisteredCommand>;
