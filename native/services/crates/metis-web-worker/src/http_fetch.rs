@@ -49,6 +49,8 @@ pub struct FetchAndExtractPayload {
     pub pdf_max_bytes: Option<usize>,
     #[serde(default, alias = "imageMaxBytes")]
     pub image_max_bytes: Option<usize>,
+    #[serde(default, alias = "spillPath")]
+    pub spill_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -280,6 +282,17 @@ fn read_body_bounded(reader: impl Read, max_bytes: usize) -> Result<Result<Vec<u
     Ok(Ok(buf))
 }
 
+fn open_private_new_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
 fn create_private_temp_file(ext: &str) -> Result<(std::path::PathBuf, std::fs::File), String> {
     let dir = std::env::temp_dir();
     let pid = std::process::id();
@@ -290,14 +303,7 @@ fn create_private_temp_file(ext: &str) -> Result<(std::path::PathBuf, std::fs::F
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let path = dir.join(format!("metis-web-{pid}-{seq}-{nanos}.{ext}"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&path) {
+        match open_private_new_file(&path) {
             Ok(file) => return Ok((path, file)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => return Err(format!("Failed to create temp spill file: {err}")),
@@ -309,9 +315,18 @@ fn create_private_temp_file(ext: &str) -> Result<(std::path::PathBuf, std::fs::F
 fn stream_body_to_temp_file(
     mut reader: impl Read,
     max_bytes: usize,
+    spill_path: Option<&str>,
     ext: &str,
 ) -> Result<Result<String, usize>, String> {
-    let (path, mut file) = create_private_temp_file(ext)?;
+    let (path, mut file) = match spill_path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => {
+            let p = std::path::PathBuf::from(custom);
+            let f = open_private_new_file(&p)
+                .map_err(|err| format!("Failed to create temp spill file: {err}"))?;
+            (p, f)
+        }
+        None => create_private_temp_file(ext)?,
+    };
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0usize;
     loop {
@@ -516,7 +531,12 @@ pub fn fetch_and_extract(payload: FetchAndExtractPayload) -> Result<FetchAndExtr
                 res.failure = Some("pdf-size-limit".to_string());
                 return Ok(res);
             }
-            match stream_body_to_temp_file(response.into_body().into_reader(), limit, "pdf")? {
+            match stream_body_to_temp_file(
+                response.into_body().into_reader(),
+                limit,
+                payload.spill_path.as_deref(),
+                "pdf",
+            )? {
                 Ok(path) => res.body_path = Some(path),
                 Err(_) => res.failure = Some("pdf-size-limit".to_string()),
             }
@@ -540,7 +560,12 @@ pub fn fetch_and_extract(payload: FetchAndExtractPayload) -> Result<FetchAndExtr
                     return Ok(err_res);
                 }
             }
-            match stream_body_to_temp_file(response.into_body().into_reader(), limit, "img")? {
+            match stream_body_to_temp_file(
+                response.into_body().into_reader(),
+                limit,
+                payload.spill_path.as_deref(),
+                "img",
+            )? {
                 Ok(path) => res.body_path = Some(path),
                 Err(_) => {
                     let mb = (limit / (1024 * 1024)).max(1);
@@ -684,6 +709,7 @@ mod tests {
             max_pdf_pages: None,
             pdf_max_bytes: None,
             image_max_bytes: None,
+            spill_path: None,
         });
         assert!(blocked.is_err());
         assert!(blocked.unwrap_err().contains("Blocked internal address"));
@@ -702,6 +728,7 @@ mod tests {
             max_pdf_pages: None,
             pdf_max_bytes: None,
             image_max_bytes: None,
+            spill_path: None,
         })
         .unwrap();
         assert_eq!(allowed.status, 200);
@@ -744,6 +771,7 @@ mod tests {
             max_pdf_pages: None,
             pdf_max_bytes: None,
             image_max_bytes: None,
+            spill_path: None,
         })
         .unwrap();
         assert_eq!(res.status, 200);
@@ -788,6 +816,7 @@ mod tests {
             max_pdf_pages: None,
             pdf_max_bytes: None,
             image_max_bytes: None,
+            spill_path: None,
         });
         match prev {
             Some(v) => unsafe { std::env::set_var("HTTP_PROXY", v) },
@@ -827,6 +856,7 @@ mod tests {
             max_pdf_pages: None,
             pdf_max_bytes: None,
             image_max_bytes: None,
+            spill_path: None,
         })
         .unwrap_err();
         assert!(err.contains("Blocked internal hostname"));
@@ -874,6 +904,7 @@ mod tests {
             max_pdf_pages: None,
             pdf_max_bytes: None,
             image_max_bytes: None,
+            spill_path: None,
         })
         .unwrap();
         assert_eq!(large_pdf.status, 200);
@@ -893,6 +924,7 @@ mod tests {
             max_pdf_pages: None,
             pdf_max_bytes: None,
             image_max_bytes: None,
+            spill_path: None,
         })
         .unwrap();
         assert_eq!(octet_pdf.status, 200);
@@ -968,6 +1000,7 @@ mod tests {
             max_pdf_pages: None,
             pdf_max_bytes: Some(1024 * 1024),
             image_max_bytes: Some(1024 * 1024),
+            spill_path: None,
         })
         .unwrap();
         assert_eq!(pdf_res.kind, "pdf");
@@ -988,6 +1021,7 @@ mod tests {
             max_pdf_pages: None,
             pdf_max_bytes: Some(1024 * 1024),
             image_max_bytes: Some(1024 * 1024),
+            spill_path: None,
         })
         .unwrap();
         assert_eq!(img_res.kind, "image");
@@ -1008,6 +1042,7 @@ mod tests {
             max_pdf_pages: None,
             pdf_max_bytes: None,
             image_max_bytes: None,
+            spill_path: None,
         })
         .unwrap();
         assert_eq!(cf_res.status, 200);
@@ -1026,6 +1061,7 @@ mod tests {
             max_pdf_pages: None,
             pdf_max_bytes: None,
             image_max_bytes: None,
+            spill_path: None,
         })
         .unwrap();
         assert_eq!(not_found.status, 404);

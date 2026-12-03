@@ -1,7 +1,7 @@
 // src/pi-web-access/native-worker.ts
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, constants as fsConstants, existsSync, statSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, statSync, unlinkSync } from "node:fs";
 import { unlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir, userInfo } from "node:os";
@@ -94,10 +94,33 @@ function scheduleIdleShutdown(worker) {
   }, worker.idleMs);
   worker.idleTimer.unref();
 }
+async function sweepDiscardedSpillPaths(worker) {
+  if (worker.discardedSpillPaths.size === 0) return;
+  const paths = [...new Set(worker.discardedSpillPaths.values())];
+  worker.discardedSpillPaths.clear();
+  await Promise.all(paths.map((p) => unlink(p).catch(() => {
+  })));
+}
+function waitWorkerExitBounded(worker, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    setHandleRef(worker.child, true);
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      setHandleRef(worker.child, false);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    void worker.exitPromise.then(finish, finish);
+  });
+}
 function failAllPending(worker, err) {
-  const entries = [...worker.pending.values()];
+  const entries = [...worker.pending.entries()];
   worker.pending.clear();
-  for (const entry of entries) {
+  for (const [id, entry] of entries) {
+    if (entry.spillPath) worker.discardedSpillPaths.set(id, entry.spillPath);
     entry.cleanup();
     entry.reject(err);
   }
@@ -134,10 +157,26 @@ function ensureExitHook() {
   if (exitHookRegistered) return;
   exitHookRegistered = true;
   process.once("exit", () => {
-    if (activeWorker && !activeWorker.closed) {
-      try {
-        activeWorker.child.kill("SIGKILL");
-      } catch {
+    if (activeWorker) {
+      if (!activeWorker.closed) {
+        try {
+          activeWorker.child.kill("SIGKILL");
+        } catch {
+        }
+      }
+      for (const p of activeWorker.discardedSpillPaths.values()) {
+        try {
+          unlinkSync(p);
+        } catch {
+        }
+      }
+      for (const entry of activeWorker.pending.values()) {
+        if (entry.spillPath) {
+          try {
+            unlinkSync(entry.spillPath);
+          } catch {
+          }
+        }
       }
     }
   });
@@ -194,8 +233,23 @@ function processResponseLine(worker, line) {
   }
   if (typeof parsed.id !== "number") return;
   const pending = worker.pending.get(parsed.id);
-  if (!pending) return;
+  if (!pending) {
+    const paths = /* @__PURE__ */ new Set();
+    const tracked = worker.discardedSpillPaths.get(parsed.id);
+    if (tracked) {
+      worker.discardedSpillPaths.delete(parsed.id);
+      paths.add(tracked);
+    }
+    if (parsed.ok && parsed.result && typeof parsed.result === "object") {
+      const bodyPath = parsed.result.bodyPath;
+      if (typeof bodyPath === "string") paths.add(bodyPath);
+    }
+    for (const p of paths) void unlink(p).catch(() => {
+    });
+    return;
+  }
   worker.pending.delete(parsed.id);
+  worker.discardedSpillPaths.delete(parsed.id);
   pending.cleanup();
   updateWorkerRefs(worker);
   if (worker.pending.size === 0) scheduleIdleShutdown(worker);
@@ -211,11 +265,17 @@ function spawnWorker(binPath, idleMs) {
     stdio: ["pipe", "pipe", "pipe"],
     windowsHide: true
   });
+  let resolveExit;
+  const exitPromise = new Promise((resolve) => {
+    resolveExit = resolve;
+  });
   const worker = {
     binPath,
     idleMs,
     child,
     pending: /* @__PURE__ */ new Map(),
+    discardedSpillPaths: /* @__PURE__ */ new Map(),
+    exitPromise,
     stdoutChunks: [],
     stdoutBytes: 0,
     stderrTail: "",
@@ -234,11 +294,13 @@ function spawnWorker(binPath, idleMs) {
   });
   child.on("error", (err) => {
     terminateWorker(worker, true, new Error(`Native web worker spawn error: ${err.message}`));
+    void sweepDiscardedSpillPaths(worker).finally(resolveExit);
   });
   child.on("exit", (code, sig) => {
     const detail = worker.stderrTail.trim();
     const msg = `Native web worker exited (code=${code ?? "null"}, signal=${sig ?? "null"})${detail ? `: ${detail}` : ""}`;
     terminateWorker(worker, false, new Error(msg));
+    void sweepDiscardedSpillPaths(worker).finally(resolveExit);
   });
   updateWorkerRefs(worker);
   return worker;
@@ -265,6 +327,7 @@ async function sendWorkerRequest(op, payload, options) {
   const worker = getOrSpawnWorker();
   if (!worker) return null;
   const id = nextRequestId++;
+  const spillPath = options?.spillPath;
   const serialized = `${JSON.stringify(
     { id, op, ...payload },
     (_key, value) => typeof value === "string" && /[\uD800-\uDFFF]/.test(value) ? Buffer.from(value, "utf8").toString("utf8") : value
@@ -280,33 +343,34 @@ async function sendWorkerRequest(op, payload, options) {
       }
       signal?.removeEventListener("abort", onAbort);
     };
-    const onAbort = () => {
+    const abandonPending = (err) => {
       if (settled) return;
       settled = true;
       worker.pending.delete(id);
       cleanup();
+      if (spillPath) worker.discardedSpillPaths.set(id, spillPath);
       if (worker.pending.size === 0) {
-        terminateWorker(worker, true, createAbortError());
+        terminateWorker(worker, true, err);
+        if (spillPath) {
+          void waitWorkerExitBounded(worker, 500).then(async () => {
+            worker.discardedSpillPaths.delete(id);
+            await unlink(spillPath).catch(() => {
+            });
+          }).finally(() => reject(err));
+          return;
+        }
       } else {
         updateWorkerRefs(worker);
       }
-      reject(createAbortError());
+      reject(err);
     };
+    const onAbort = () => abandonPending(createAbortError());
     if (signal) {
       signal.addEventListener("abort", onAbort, { once: true });
     }
     if (options?.timeoutMs !== void 0 && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0) {
       timeoutTimer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        worker.pending.delete(id);
-        cleanup();
-        if (worker.pending.size === 0) {
-          terminateWorker(worker, true, new Error("Native web worker request timed out"));
-        } else {
-          updateWorkerRefs(worker);
-        }
-        reject(new Error("Native web worker request timed out"));
+        abandonPending(new Error("Native web worker request timed out"));
       }, Math.ceil(options.timeoutMs));
       timeoutTimer.unref();
     }
@@ -322,7 +386,8 @@ async function sendWorkerRequest(op, payload, options) {
         settled = true;
         reject(err);
       },
-      cleanup
+      cleanup,
+      ...spillPath ? { spillPath } : {}
     });
     updateWorkerRefs(worker);
     try {
@@ -332,6 +397,8 @@ async function sendWorkerRequest(op, payload, options) {
           worker.pending.delete(id);
           cleanup();
           updateWorkerRefs(worker);
+          if (spillPath) void unlink(spillPath).catch(() => {
+          });
           reject(err);
         }
       });
@@ -341,6 +408,8 @@ async function sendWorkerRequest(op, payload, options) {
         worker.pending.delete(id);
         cleanup();
         updateWorkerRefs(worker);
+        if (spillPath) void unlink(spillPath).catch(() => {
+        });
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     }
@@ -442,6 +511,8 @@ async function checkSsrfIpWithNativeWorker(ip, allowRanges, options) {
 }
 async function fetchAndExtractWithNativeWorker(params, options) {
   if (options?.signal?.aborted) throw createAbortError();
+  const wantsSpill = (params.pdfMaxBytes ?? 0) > 0 || (params.imageMaxBytes ?? 0) > 0;
+  const spillPath = wantsSpill ? join(tmpdir(), `metis-web-spill-${process.pid}-${randomBytes(12).toString("hex")}.bin`) : void 0;
   try {
     const payload = {
       url: params.url,
@@ -455,19 +526,32 @@ async function fetchAndExtractWithNativeWorker(params, options) {
       ...params.extractPdf !== void 0 ? { extract_pdf: params.extractPdf } : {},
       ...params.maxPdfPages !== void 0 ? { max_pdf_pages: params.maxPdfPages } : {},
       ...params.pdfMaxBytes !== void 0 ? { pdf_max_bytes: Math.max(0, Math.floor(params.pdfMaxBytes)) } : {},
-      ...params.imageMaxBytes !== void 0 ? { image_max_bytes: Math.max(0, Math.floor(params.imageMaxBytes)) } : {}
+      ...params.imageMaxBytes !== void 0 ? { image_max_bytes: Math.max(0, Math.floor(params.imageMaxBytes)) } : {},
+      ...spillPath ? { spill_path: spillPath } : {}
     };
-    const raw = await sendWorkerRequest("fetch_and_extract", payload, options);
-    if (!raw || typeof raw !== "object") return null;
+    const raw = await sendWorkerRequest(
+      "fetch_and_extract",
+      payload,
+      spillPath ? { ...options, spillPath } : options
+    );
+    if (!raw || typeof raw !== "object") {
+      if (spillPath) await unlink(spillPath).catch(() => {
+      });
+      return null;
+    }
     const obj = raw;
     const bodyPath = typeof obj.bodyPath === "string" ? obj.bodyPath : void 0;
     if (options?.signal?.aborted) {
       if (bodyPath) await unlink(bodyPath).catch(() => {
       });
+      if (spillPath && spillPath !== bodyPath) await unlink(spillPath).catch(() => {
+      });
       throw createAbortError();
     }
     if (typeof obj.status !== "number" || typeof obj.kind !== "string") {
       if (bodyPath) await unlink(bodyPath).catch(() => {
+      });
+      if (spillPath && spillPath !== bodyPath) await unlink(spillPath).catch(() => {
       });
       return null;
     }
@@ -552,17 +636,10 @@ function getActiveNativeWebWorkerPid() {
 async function shutdownNativeWebWorker() {
   const worker = activeWorker;
   if (!worker || worker.closed) return;
-  const exitPromise = new Promise((resolve) => {
-    if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
-      resolve();
-      return;
-    }
-    worker.child.once("exit", () => resolve());
-  });
   terminateWorker(worker, false);
   setHandleRef(worker.child, true);
   try {
-    await exitPromise;
+    await worker.exitPromise;
   } finally {
     setHandleRef(worker.child, false);
   }

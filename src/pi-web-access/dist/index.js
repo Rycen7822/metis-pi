@@ -7667,7 +7667,7 @@ function expandQueryString(query) {
 }
 var extractModulePromise;
 async function fetchAllContent(urls, signal, options) {
-  const extractModule = await (extractModulePromise ??= import("./chunk-MNX3TWAR.js"));
+  const extractModule = await (extractModulePromise ??= import("./chunk-VD3C6JDQ.js"));
   return extractModule.fetchAllContent(urls, signal, options);
 }
 async function fetchUncoveredContent(urls, provided, fetchPages) {
@@ -9672,7 +9672,7 @@ Open manually: ${handle.url}` }],
     widgetUnsubscribe = null;
     if (liveInstances.size === 0) {
       activityMonitor.clear();
-      void import("./chunk-A55ICKXS.js").then(({ shutdownNativeWebWorker }) => shutdownNativeWebWorker()).catch(() => {
+      void import("./chunk-AZREMYIM.js").then(({ shutdownNativeWebWorker }) => shutdownNativeWebWorker()).catch(() => {
       });
     }
     widgetVisible = false;

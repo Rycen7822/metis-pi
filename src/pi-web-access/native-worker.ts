@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, constants as fsConstants, existsSync, statSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, statSync, unlinkSync } from "node:fs";
 import { unlink, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir, userInfo } from "node:os";
@@ -100,10 +100,15 @@ interface WorkerResponseEnvelope {
 	error?: string;
 }
 
+interface SendWorkerRequestOptions extends NativeWorkerCallOptions {
+	spillPath?: string;
+}
+
 interface PendingRequest {
 	resolve: (value: unknown) => void;
 	reject: (error: Error) => void;
 	cleanup: () => void;
+	spillPath?: string;
 }
 
 type WorkerChild = ChildProcessByStdio<Writable, Readable, Readable>;
@@ -113,6 +118,8 @@ interface WorkerInstance {
 	idleMs: number;
 	child: WorkerChild;
 	pending: Map<number, PendingRequest>;
+	discardedSpillPaths: Map<number, string>;
+	exitPromise: Promise<void>;
 	stdoutChunks: Buffer[];
 	stdoutBytes: number;
 	stderrTail: string;
@@ -213,10 +220,34 @@ function scheduleIdleShutdown(worker: WorkerInstance): void {
 	worker.idleTimer.unref();
 }
 
+async function sweepDiscardedSpillPaths(worker: WorkerInstance): Promise<void> {
+	if (worker.discardedSpillPaths.size === 0) return;
+	const paths = [...new Set(worker.discardedSpillPaths.values())];
+	worker.discardedSpillPaths.clear();
+	await Promise.all(paths.map((p) => unlink(p).catch(() => {})));
+}
+
+function waitWorkerExitBounded(worker: WorkerInstance, timeoutMs: number): Promise<void> {
+	return new Promise((resolve) => {
+		let done = false;
+		setHandleRef(worker.child, true);
+		const finish = () => {
+			if (done) return;
+			done = true;
+			clearTimeout(timer);
+			setHandleRef(worker.child, false);
+			resolve();
+		};
+		const timer = setTimeout(finish, timeoutMs);
+		void worker.exitPromise.then(finish, finish);
+	});
+}
+
 function failAllPending(worker: WorkerInstance, err: Error): void {
-	const entries = [...worker.pending.values()];
+	const entries = [...worker.pending.entries()];
 	worker.pending.clear();
-	for (const entry of entries) {
+	for (const [id, entry] of entries) {
+		if (entry.spillPath) worker.discardedSpillPaths.set(id, entry.spillPath);
 		entry.cleanup();
 		entry.reject(err);
 	}
@@ -258,10 +289,20 @@ function ensureExitHook(): void {
 	if (exitHookRegistered) return;
 	exitHookRegistered = true;
 	process.once("exit", () => {
-		if (activeWorker && !activeWorker.closed) {
-			try {
-				activeWorker.child.kill("SIGKILL");
-			} catch {
+		if (activeWorker) {
+			if (!activeWorker.closed) {
+				try {
+					activeWorker.child.kill("SIGKILL");
+				} catch {
+				}
+			}
+			for (const p of activeWorker.discardedSpillPaths.values()) {
+				try { unlinkSync(p); } catch {}
+			}
+			for (const entry of activeWorker.pending.values()) {
+				if (entry.spillPath) {
+					try { unlinkSync(entry.spillPath); } catch {}
+				}
 			}
 		}
 	});
@@ -326,8 +367,22 @@ function processResponseLine(worker: WorkerInstance, line: string): void {
 
 	if (typeof parsed.id !== "number") return;
 	const pending = worker.pending.get(parsed.id);
-	if (!pending) return;
+	if (!pending) {
+		const paths = new Set<string>();
+		const tracked = worker.discardedSpillPaths.get(parsed.id);
+		if (tracked) {
+			worker.discardedSpillPaths.delete(parsed.id);
+			paths.add(tracked);
+		}
+		if (parsed.ok && parsed.result && typeof parsed.result === "object") {
+			const bodyPath = (parsed.result as Record<string, unknown>).bodyPath;
+			if (typeof bodyPath === "string") paths.add(bodyPath);
+		}
+		for (const p of paths) void unlink(p).catch(() => {});
+		return;
+	}
 	worker.pending.delete(parsed.id);
+	worker.discardedSpillPaths.delete(parsed.id);
 	pending.cleanup();
 	updateWorkerRefs(worker);
 	if (worker.pending.size === 0) scheduleIdleShutdown(worker);
@@ -346,11 +401,18 @@ function spawnWorker(binPath: string, idleMs: number): WorkerInstance {
 		windowsHide: true,
 	});
 
+	let resolveExit!: () => void;
+	const exitPromise = new Promise<void>((resolve) => {
+		resolveExit = resolve;
+	});
+
 	const worker: WorkerInstance = {
 		binPath,
 		idleMs,
 		child,
 		pending: new Map(),
+		discardedSpillPaths: new Map(),
+		exitPromise,
 		stdoutChunks: [],
 		stdoutBytes: 0,
 		stderrTail: "",
@@ -375,12 +437,14 @@ function spawnWorker(binPath: string, idleMs: number): WorkerInstance {
 
 	child.on("error", (err) => {
 		terminateWorker(worker, true, new Error(`Native web worker spawn error: ${err.message}`));
+		void sweepDiscardedSpillPaths(worker).finally(resolveExit);
 	});
 
 	child.on("exit", (code, sig) => {
 		const detail = worker.stderrTail.trim();
 		const msg = `Native web worker exited (code=${code ?? "null"}, signal=${sig ?? "null"})${detail ? `: ${detail}` : ""}`;
 		terminateWorker(worker, false, new Error(msg));
+		void sweepDiscardedSpillPaths(worker).finally(resolveExit);
 	});
 
 	updateWorkerRefs(worker);
@@ -407,7 +471,7 @@ function getOrSpawnWorker(): WorkerInstance | null {
 async function sendWorkerRequest<T>(
 	op: string,
 	payload: Record<string, unknown>,
-	options?: NativeWorkerCallOptions,
+	options?: SendWorkerRequestOptions,
 ): Promise<T | null> {
 	const signal = options?.signal;
 	if (signal?.aborted) throw createAbortError();
@@ -416,6 +480,7 @@ async function sendWorkerRequest<T>(
 	if (!worker) return null;
 
 	const id = nextRequestId++;
+	const spillPath = options?.spillPath;
 	const serialized = `${JSON.stringify(
 		{ id, op, ...payload },
 		(_key, value) => (typeof value === "string" && /[\uD800-\uDFFF]/.test(value)
@@ -435,19 +500,32 @@ async function sendWorkerRequest<T>(
 			signal?.removeEventListener("abort", onAbort);
 		};
 
-		const onAbort = () => {
+		const abandonPending = (err: Error) => {
 			if (settled) return;
 			settled = true;
 			worker.pending.delete(id);
 			cleanup();
-			// If no other request shares this worker, kill immediately to stop CPU work.
+			if (spillPath) worker.discardedSpillPaths.set(id, spillPath);
+			// If no other request shares this worker, kill immediately so it stops
+			// writing and releases any file handle before we unlink the partial spill.
 			if (worker.pending.size === 0) {
-				terminateWorker(worker, true, createAbortError());
+				terminateWorker(worker, true, err);
+				if (spillPath) {
+					void waitWorkerExitBounded(worker, 500)
+						.then(async () => {
+							worker.discardedSpillPaths.delete(id);
+							await unlink(spillPath).catch(() => {});
+						})
+						.finally(() => reject(err));
+					return;
+				}
 			} else {
 				updateWorkerRefs(worker);
 			}
-			reject(createAbortError());
+			reject(err);
 		};
+
+		const onAbort = () => abandonPending(createAbortError());
 
 		if (signal) {
 			signal.addEventListener("abort", onAbort, { once: true });
@@ -455,16 +533,7 @@ async function sendWorkerRequest<T>(
 
 		if (options?.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0) {
 			timeoutTimer = setTimeout(() => {
-				if (settled) return;
-				settled = true;
-				worker.pending.delete(id);
-				cleanup();
-				if (worker.pending.size === 0) {
-					terminateWorker(worker, true, new Error("Native web worker request timed out"));
-				} else {
-					updateWorkerRefs(worker);
-				}
-				reject(new Error("Native web worker request timed out"));
+				abandonPending(new Error("Native web worker request timed out"));
 			}, Math.ceil(options.timeoutMs));
 			timeoutTimer.unref();
 		}
@@ -482,6 +551,7 @@ async function sendWorkerRequest<T>(
 				reject(err);
 			},
 			cleanup,
+			...(spillPath ? { spillPath } : {}),
 		});
 		updateWorkerRefs(worker);
 
@@ -492,6 +562,7 @@ async function sendWorkerRequest<T>(
 					worker.pending.delete(id);
 					cleanup();
 					updateWorkerRefs(worker);
+					if (spillPath) void unlink(spillPath).catch(() => {});
 					reject(err);
 				}
 			});
@@ -501,6 +572,7 @@ async function sendWorkerRequest<T>(
 				worker.pending.delete(id);
 				cleanup();
 				updateWorkerRefs(worker);
+				if (spillPath) void unlink(spillPath).catch(() => {});
 				reject(err instanceof Error ? err : new Error(String(err)));
 			}
 		}
@@ -626,6 +698,10 @@ export async function fetchAndExtractWithNativeWorker(
 	options?: NativeWorkerCallOptions,
 ): Promise<NativeFetchExtractResult | null> {
 	if (options?.signal?.aborted) throw createAbortError();
+	const wantsSpill = (params.pdfMaxBytes ?? 0) > 0 || (params.imageMaxBytes ?? 0) > 0;
+	const spillPath = wantsSpill
+		? join(tmpdir(), `metis-web-spill-${process.pid}-${randomBytes(12).toString("hex")}.bin`)
+		: undefined;
 	try {
 		const payload: Record<string, unknown> = {
 			url: params.url,
@@ -640,17 +716,27 @@ export async function fetchAndExtractWithNativeWorker(
 			...(params.maxPdfPages !== undefined ? { max_pdf_pages: params.maxPdfPages } : {}),
 			...(params.pdfMaxBytes !== undefined ? { pdf_max_bytes: Math.max(0, Math.floor(params.pdfMaxBytes)) } : {}),
 			...(params.imageMaxBytes !== undefined ? { image_max_bytes: Math.max(0, Math.floor(params.imageMaxBytes)) } : {}),
+			...(spillPath ? { spill_path: spillPath } : {}),
 		};
-		const raw = await sendWorkerRequest<unknown>("fetch_and_extract", payload, options);
-		if (!raw || typeof raw !== "object") return null;
+		const raw = await sendWorkerRequest<unknown>(
+			"fetch_and_extract",
+			payload,
+			spillPath ? { ...options, spillPath } : options,
+		);
+		if (!raw || typeof raw !== "object") {
+			if (spillPath) await unlink(spillPath).catch(() => {});
+			return null;
+		}
 		const obj = raw as Record<string, unknown>;
 		const bodyPath = typeof obj.bodyPath === "string" ? obj.bodyPath : undefined;
 		if (options?.signal?.aborted) {
 			if (bodyPath) await unlink(bodyPath).catch(() => {});
+			if (spillPath && spillPath !== bodyPath) await unlink(spillPath).catch(() => {});
 			throw createAbortError();
 		}
 		if (typeof obj.status !== "number" || typeof obj.kind !== "string") {
 			if (bodyPath) await unlink(bodyPath).catch(() => {});
+			if (spillPath && spillPath !== bodyPath) await unlink(spillPath).catch(() => {});
 			return null;
 		}
 		return {
@@ -739,17 +825,10 @@ export function getActiveNativeWebWorkerPid(): number | null {
 export async function shutdownNativeWebWorker(): Promise<void> {
 	const worker = activeWorker;
 	if (!worker || worker.closed) return;
-	const exitPromise = new Promise<void>((resolve) => {
-		if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
-			resolve();
-			return;
-		}
-		worker.child.once("exit", () => resolve());
-	});
 	terminateWorker(worker, false);
 	setHandleRef(worker.child, true);
 	try {
-		await exitPromise;
+		await worker.exitPromise;
 	} finally {
 		setHandleRef(worker.child, false);
 	}

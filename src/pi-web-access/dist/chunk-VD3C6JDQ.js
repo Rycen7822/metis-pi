@@ -63,7 +63,7 @@ import {
   extractPdfWithNativeWorker,
   fetchAndExtractWithNativeWorker,
   isNativeWebWorkerAvailable
-} from "./chunk-F7FVQ3XY.js";
+} from "./chunk-6T4MGPG6.js";
 import {
   loadWebAccessConfig,
   webCredentialsPath,

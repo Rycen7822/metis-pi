@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -531,4 +531,104 @@ test("extractContent avoids double GET for PDFs and images and keeps JS per-hop 
 	assert.equal(proxied.title, "Proxy Hop");
 	assert.ok(proxied.undiciRequests >= 1, "env proxy + NO_PROXY must stay on JS per-hop proxy selection path");
 	assert.equal(hits.noProxy, 1);
+});
+
+test("cancelled mid-stream native spill downloads leave no orphaned temp files (solo kill and concurrent discard)", {
+	skip: !nativeBin && "metis_web_worker binary not configured via METIS_WEB_WORKER_BIN",
+}, async (t) => {
+	const chunk64k = Buffer.alloc(64 * 1024, 0x41);
+	const pendingRes = [];
+	const server = http.createServer((req, res) => {
+		if (req.url === "/slow-solo") {
+			res.writeHead(200, { "content-type": "image/png", "content-length": String(512 * 1024) });
+			res.write(chunk64k);
+			pendingRes.push(res);
+			return;
+		}
+		if (req.url === "/slow-concurrent") {
+			res.writeHead(200, { "content-type": "image/png", "content-length": String(128 * 1024) });
+			res.write(chunk64k);
+			setTimeout(() => {
+				if (!res.destroyed) {
+					res.write(chunk64k);
+					res.end();
+				}
+			}, 250);
+			return;
+		}
+		setTimeout(() => {
+			res.writeHead(200, { "content-type": "text/plain" });
+			res.end("concurrent sibling ok");
+		}, 180);
+	});
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => {
+		for (const r of pendingRes) { try { r.destroy(); } catch {} }
+		server.close();
+	});
+	const base = `http://127.0.0.1:${server.address().port}`;
+	const spillTmp = await mkdtemp(join(tmpdir(), "pi-spill-cancel-"));
+	t.after(() => rm(spillTmp, { recursive: true, force: true }));
+
+	const child = spawn(process.execPath, ["--input-type=module"], {
+		stdio: ["pipe", "pipe", "pipe"],
+		env: {
+			...process.env,
+			TMPDIR: spillTmp,
+			TEMP: spillTmp,
+			TMP: spillTmp,
+			METIS_WEB_WORKER_BIN: nativeBin,
+		},
+	});
+	let stdout = "";
+	let stderr = "";
+	child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
+	child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+	child.stdin.end(`
+		import assert from "node:assert/strict";
+		import { readdir } from "node:fs/promises";
+		const {
+			fetchAndExtractWithNativeWorker,
+			getActiveNativeWebWorkerPid,
+			shutdownNativeWebWorker,
+		} = await import(${JSON.stringify(nativeWorkerUrl)});
+
+		// Case 1: solo slow image download aborted mid-stream -> worker killed, spill deleted before reject settles.
+		const c1 = new AbortController();
+		const p1 = fetchAndExtractWithNativeWorker(
+			{ url: ${JSON.stringify(`${base}/slow-solo`)}, allowRanges: ["127.0.0.0/8"], imageMaxBytes: 1024 * 1024 },
+			{ signal: c1.signal },
+		);
+		await new Promise((r) => setTimeout(r, 120));
+		c1.abort();
+		await assert.rejects(p1, (e) => e?.name === "AbortError");
+		const afterSolo = (await readdir(${JSON.stringify(spillTmp)})).filter((f) => f.startsWith("metis-web-"));
+		assert.deepEqual(afterSolo, [], "solo cancel must not leave partial spill file");
+
+		// Case 2: concurrent sibling keeps worker alive while slow download aborts -> late response spill cleaned up.
+		const c2 = new AbortController();
+		const pSlow = fetchAndExtractWithNativeWorker(
+			{ url: ${JSON.stringify(`${base}/slow-concurrent`)}, allowRanges: ["127.0.0.0/8"], imageMaxBytes: 1024 * 1024 },
+			{ signal: c2.signal },
+		);
+		const pSibling = fetchAndExtractWithNativeWorker(
+			{ url: ${JSON.stringify(`${base}/sibling`)}, allowRanges: ["127.0.0.0/8"] },
+		);
+		const pidBefore = getActiveNativeWebWorkerPid();
+		await new Promise((r) => setTimeout(r, 80));
+		c2.abort();
+		await assert.rejects(pSlow, (e) => e?.name === "AbortError");
+		const sibRes = await pSibling;
+		assert.equal(sibRes?.bodyText, "concurrent sibling ok");
+		assert.equal(getActiveNativeWebWorkerPid(), pidBefore, "sibling must keep worker alive");
+		// Wait past late response arrival (250ms) and verify discarded spill file is deleted.
+		await new Promise((r) => setTimeout(r, 320));
+		const afterConcurrent = (await readdir(${JSON.stringify(spillTmp)})).filter((f) => f.startsWith("metis-web-"));
+		assert.deepEqual(afterConcurrent, [], "discarded concurrent response must clean up spill file");
+		await shutdownNativeWebWorker();
+	`);
+	const [status] = await once(child, "exit");
+	assert.equal(status, 0, stderr || stdout);
+	const remaining = (await readdir(spillTmp)).filter((f) => f.startsWith("metis-web-"));
+	assert.deepEqual(remaining, []);
 });
