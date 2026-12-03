@@ -68,7 +68,7 @@ import {
   toRequestHeaders,
   touchClones,
   webFetch
-} from "./chunk-K2LBCV6M.js";
+} from "./chunk-NR5N65QC.js";
 import {
   ALL_SEARCH_PROVIDERS,
   AmbiguousModelError,
@@ -7667,7 +7667,7 @@ function expandQueryString(query) {
 }
 var extractModulePromise;
 async function fetchAllContent(urls, signal, options) {
-  const extractModule = await (extractModulePromise ??= import("./chunk-VQAZ4QBB.js"));
+  const extractModule = await (extractModulePromise ??= import("./chunk-MNX3TWAR.js"));
   return extractModule.fetchAllContent(urls, signal, options);
 }
 async function fetchUncoveredContent(urls, provided, fetchPages) {
@@ -9672,7 +9672,7 @@ Open manually: ${handle.url}` }],
     widgetUnsubscribe = null;
     if (liveInstances.size === 0) {
       activityMonitor.clear();
-      void import("./chunk-AYTRXGY5.js").then(({ shutdownNativeWebWorker }) => shutdownNativeWebWorker()).catch(() => {
+      void import("./chunk-A55ICKXS.js").then(({ shutdownNativeWebWorker }) => shutdownNativeWebWorker()).catch(() => {
       });
     }
     widgetVisible = false;

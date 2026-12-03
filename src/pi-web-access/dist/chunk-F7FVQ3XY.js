@@ -453,12 +453,24 @@ async function fetchAndExtractWithNativeWorker(params, options) {
       ...params.proxyUrl ? { proxy_url: params.proxyUrl } : {},
       ...params.extractHtml !== void 0 ? { extract_html: params.extractHtml } : {},
       ...params.extractPdf !== void 0 ? { extract_pdf: params.extractPdf } : {},
-      ...params.maxPdfPages !== void 0 ? { max_pdf_pages: params.maxPdfPages } : {}
+      ...params.maxPdfPages !== void 0 ? { max_pdf_pages: params.maxPdfPages } : {},
+      ...params.pdfMaxBytes !== void 0 ? { pdf_max_bytes: Math.max(0, Math.floor(params.pdfMaxBytes)) } : {},
+      ...params.imageMaxBytes !== void 0 ? { image_max_bytes: Math.max(0, Math.floor(params.imageMaxBytes)) } : {}
     };
     const raw = await sendWorkerRequest("fetch_and_extract", payload, options);
     if (!raw || typeof raw !== "object") return null;
     const obj = raw;
-    if (typeof obj.status !== "number" || typeof obj.kind !== "string") return null;
+    const bodyPath = typeof obj.bodyPath === "string" ? obj.bodyPath : void 0;
+    if (options?.signal?.aborted) {
+      if (bodyPath) await unlink(bodyPath).catch(() => {
+      });
+      throw createAbortError();
+    }
+    if (typeof obj.status !== "number" || typeof obj.kind !== "string") {
+      if (bodyPath) await unlink(bodyPath).catch(() => {
+      });
+      return null;
+    }
     return {
       status: obj.status,
       statusText: typeof obj.statusText === "string" ? obj.statusText : "",
@@ -476,12 +488,13 @@ async function fetchAndExtractWithNativeWorker(params, options) {
       ...typeof obj.rscHtml === "string" ? { rscHtml: obj.rscHtml } : {},
       ...obj.pdf && typeof obj.pdf === "object" ? { pdf: obj.pdf } : {},
       ...typeof obj.bodyText === "string" ? { bodyText: obj.bodyText } : {},
+      ...bodyPath ? { bodyPath } : {},
       ...typeof obj.error === "string" ? { error: obj.error } : {},
       ...typeof obj.failure === "string" ? { failure: obj.failure } : {}
     };
   } catch (err) {
     if (options?.signal?.aborted || isAbortErr(err)) throw err;
-    if (err instanceof Error && err.message.startsWith("Blocked internal address:")) throw err;
+    if (err instanceof Error && err.message.startsWith("Blocked internal ")) throw err;
     return null;
   }
 }

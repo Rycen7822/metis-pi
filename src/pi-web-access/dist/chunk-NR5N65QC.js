@@ -63,6 +63,12 @@ function runWithProxy(proxy, fn) {
   const normalized = normalizeProxyUrl(proxy, "proxy");
   return proxyStorage.run(normalized, fn);
 }
+function getActiveProxy() {
+  return proxyStorage.getStore() ?? null;
+}
+function hasScopedProxyDecision() {
+  return proxyStorage.getStore() !== void 0;
+}
 function noProxyEntryMatches(hostname, port, entry) {
   const trimmed = entry.trim();
   if (!trimmed) return false;
@@ -5661,8 +5667,10 @@ async function askPerplexity(prompt, options = {}) {
 export {
   isLoopbackHostname,
   normalizeProxyUrl,
+  loadConfiguredProxy,
   runWithProxy,
-  resolveWebProxy,
+  getActiveProxy,
+  hasScopedProxyDecision,
   webFetch,
   formatSeconds,
   readExecError,

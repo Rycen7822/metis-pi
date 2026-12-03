@@ -58,6 +58,8 @@ export interface NativeFetchExtractParams {
 	extractHtml?: boolean;
 	extractPdf?: boolean;
 	maxPdfPages?: number;
+	pdfMaxBytes?: number;
+	imageMaxBytes?: number;
 }
 
 export interface NativeFetchExtractResult {
@@ -77,6 +79,7 @@ export interface NativeFetchExtractResult {
 	rscHtml?: string;
 	pdf?: NativePdfExtractResult;
 	bodyText?: string;
+	bodyPath?: string;
 	error?: string;
 	failure?: string;
 }
@@ -635,11 +638,21 @@ export async function fetchAndExtractWithNativeWorker(
 			...(params.extractHtml !== undefined ? { extract_html: params.extractHtml } : {}),
 			...(params.extractPdf !== undefined ? { extract_pdf: params.extractPdf } : {}),
 			...(params.maxPdfPages !== undefined ? { max_pdf_pages: params.maxPdfPages } : {}),
+			...(params.pdfMaxBytes !== undefined ? { pdf_max_bytes: Math.max(0, Math.floor(params.pdfMaxBytes)) } : {}),
+			...(params.imageMaxBytes !== undefined ? { image_max_bytes: Math.max(0, Math.floor(params.imageMaxBytes)) } : {}),
 		};
 		const raw = await sendWorkerRequest<unknown>("fetch_and_extract", payload, options);
 		if (!raw || typeof raw !== "object") return null;
 		const obj = raw as Record<string, unknown>;
-		if (typeof obj.status !== "number" || typeof obj.kind !== "string") return null;
+		const bodyPath = typeof obj.bodyPath === "string" ? obj.bodyPath : undefined;
+		if (options?.signal?.aborted) {
+			if (bodyPath) await unlink(bodyPath).catch(() => {});
+			throw createAbortError();
+		}
+		if (typeof obj.status !== "number" || typeof obj.kind !== "string") {
+			if (bodyPath) await unlink(bodyPath).catch(() => {});
+			return null;
+		}
 		return {
 			status: obj.status,
 			statusText: typeof obj.statusText === "string" ? obj.statusText : "",
@@ -657,12 +670,13 @@ export async function fetchAndExtractWithNativeWorker(
 			...(typeof obj.rscHtml === "string" ? { rscHtml: obj.rscHtml } : {}),
 			...(obj.pdf && typeof obj.pdf === "object" ? { pdf: obj.pdf as NativePdfExtractResult } : {}),
 			...(typeof obj.bodyText === "string" ? { bodyText: obj.bodyText } : {}),
+			...(bodyPath ? { bodyPath } : {}),
 			...(typeof obj.error === "string" ? { error: obj.error } : {}),
 			...(typeof obj.failure === "string" ? { failure: obj.failure } : {}),
 		};
 	} catch (err) {
 		if (options?.signal?.aborted || isAbortErr(err)) throw err;
-		if (err instanceof Error && err.message.startsWith("Blocked internal address:")) throw err;
+		if (err instanceof Error && err.message.startsWith("Blocked internal ")) throw err;
 		return null;
 	}
 }

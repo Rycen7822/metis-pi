@@ -9,7 +9,7 @@ import {
   resolveNativeWebWorkerBin,
   resolveSharedWebWorkerEndpoint,
   shutdownNativeWebWorker
-} from "./chunk-QYMCYJQR.js";
+} from "./chunk-F7FVQ3XY.js";
 export {
   checkSsrfIpWithNativeWorker,
   extractHtmlWithNativeWorker,

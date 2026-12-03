@@ -1,6 +1,14 @@
+import { readFile, unlink } from "node:fs/promises";
 import { errorMessage } from "./search-error-redaction.ts";
 import { extractHeadingTitle, type ExtractedContent, type ExtractOptions, type RegisteredToolNames } from "./content.ts";
-import { resolveWebProxy, webFetch as fetch, type ProxiedRequestInit } from "./proxy-transport.ts";
+import {
+	getActiveProxy,
+	hasScopedProxyDecision,
+	loadConfiguredProxy,
+	normalizeProxyUrl,
+	webFetch as fetch,
+	type ProxiedRequestInit,
+} from "./proxy-transport.ts";
 import { extractMediaFrames } from "./media-frames.ts";
 import { webCredentialsPath, loadWebAccessConfig, webPreferencesPath } from "./config.ts";
 import pLimit from "p-limit";
@@ -232,30 +240,48 @@ function isUnpatchedGlobalFetch(): boolean {
 	return src.includes("internal/deps/undici") || src.includes("[native code]");
 }
 
-function resolveNativeHttpProxy(
-	targetUrl: string,
-	explicitProxy: string | undefined,
-	trustEnvProxy: boolean,
-): { supported: true; proxyUrl: string | null } | { supported: false } {
-	let parsed: URL;
+function hasAnyEnvProxy(): boolean {
+	for (const candidate of [
+		process.env.HTTPS_PROXY, process.env.https_proxy,
+		process.env.HTTP_PROXY, process.env.http_proxy,
+		process.env.ALL_PROXY, process.env.all_proxy,
+	]) {
+		if (!candidate?.trim()) continue;
+		try {
+			if (normalizeProxyUrl(candidate, "proxy environment")) return true;
+		} catch {
+			continue;
+		}
+	}
+	return false;
+}
+
+/** Native HTTP follows redirects inside one direct Rust agent; only use it when
+ * every redirect hop is guaranteed to be direct without per-hop proxy selection. */
+function canUseDirectNativeHttp(targetUrl: string, explicitProxy: string | undefined): boolean {
 	try {
-		parsed = new URL(targetUrl);
+		const parsed = new URL(targetUrl);
+		if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
 	} catch {
-		return { supported: false };
+		return false;
 	}
-	let route: ReturnType<typeof resolveWebProxy>;
 	try {
-		route = resolveWebProxy(parsed, explicitProxy);
+		if (explicitProxy !== undefined) return normalizeProxyUrl(explicitProxy, "proxy") === null;
+		if (hasScopedProxyDecision()) return getActiveProxy() === null;
+		if (loadConfiguredProxy() !== null) return false;
 	} catch {
-		return { supported: false };
+		return false;
 	}
-	if (route.proxy === null) return { supported: true, proxyUrl: null };
-	// Only forward through ureq's proxy when the operator's HTTP(S) proxy is
-	// trusted for remote DNS; otherwise keep JS fetchRemoteUrl's DNS-validated route.
-	if (trustEnvProxy && route.operatorControlled && route.remoteDns && /^https?:/i.test(route.proxy)) {
-		return { supported: true, proxyUrl: route.proxy };
+	return !hasAnyEnvProxy();
+}
+
+function safeNativePdfMaxBytes(): number {
+	try {
+		const cfg = loadPDFConfig();
+		return cfg.enabled ? cfg.maxSizeMB * 1024 * 1024 : 0;
+	} catch {
+		return 0;
 	}
-	return { supported: false };
 }
 
 const fetchLimit = pLimit(CONCURRENT_LIMIT);
@@ -973,16 +999,18 @@ async function extractViaHttp(
 			"Upgrade-Insecure-Requests": "1",
 		};
 		const hasDomainPolicy = domainPolicy.allow.length > 0 || domainPolicy.deny.length > 0;
-		const nativeRoute = !authProfile
+		const useNativeHttp = !authProfile
 			&& !options?.fetch
 			&& !options?.lookup
 			&& !hasDomainPolicy
 			&& options?.mode !== "raw"
+			&& !isPDF(url)
 			&& isUnpatchedGlobalFetch()
 			&& isNativeWebWorkerAvailable()
-			? resolveNativeHttpProxy(url, options?.proxy, ssrf.trustEnvProxy)
-			: { supported: false as const };
-		if (nativeRoute.supported) {
+			&& canUseDirectNativeHttp(url, options?.proxy);
+		if (useNativeHttp) {
+			const hostImageRejection = options?.textOnly?.image;
+			const imageRejection = hostImageRejection ?? imageGateError();
 			const nativeFetch = await fetchAndExtractWithNativeWorker(
 				{
 					url,
@@ -990,141 +1018,241 @@ async function extractViaHttp(
 					timeoutMs: Math.max(100, timeoutMs - (Date.now() - startedAt)),
 					maxBytes: 5 * 1024 * 1024,
 					allowRanges: ssrf.allowRanges,
-					proxyUrl: nativeRoute.proxyUrl,
+					proxyUrl: null,
 					extractHtml: true,
 					extractPdf: false,
+					pdfMaxBytes: safeNativePdfMaxBytes(),
+					imageMaxBytes: imageRejection ? 0 : 5 * 1024 * 1024,
 				},
 				{ signal: controller.signal },
 			);
-			controller.signal.throwIfAborted();
-			if (nativeFetch && nativeFetch.kind !== "image" && nativeFetch.kind !== "pdf") {
-				if (nativeFetch.status < 200 || nativeFetch.status >= 300) {
-					activityMonitor.logComplete(activityId, nativeFetch.status);
-					if (nativeFetch.isCloudflare) {
-						return {
-							url,
-							title: "",
-							content: "",
-							error: `HTTP ${nativeFetch.status}: Blocked by Cloudflare challenge page`,
-							status: nativeFetch.status,
-						};
-					}
-					return {
-						url,
-						title: "",
-						content: "",
-						error: `HTTP ${nativeFetch.status}: ${nativeFetch.statusText}`,
-						status: nativeFetch.status,
-					};
-				}
-				if (nativeFetch.kind === "error") {
-					activityMonitor.logComplete(activityId, nativeFetch.status);
-					return {
-						url,
-						title: "",
-						content: "",
-						error: nativeFetch.error ?? "Native HTTP fetch failed",
-					};
-				}
-				if (nativeFetch.kind === "unsupported") {
-					activityMonitor.logComplete(activityId, nativeFetch.status);
-					return {
-						url,
-						title: "",
-						content: "",
-						error: `Unsupported content type: ${nativeFetch.mimeType || nativeFetch.contentType}`,
-					};
-				}
-				if (nativeFetch.kind === "html") {
-					if (nativeFetch.isCloudflare) {
+			try {
+				controller.signal.throwIfAborted();
+				if (nativeFetch) {
+					if (nativeFetch.status < 200 || nativeFetch.status >= 300) {
 						activityMonitor.logComplete(activityId, nativeFetch.status);
 						return {
 							url,
 							title: "",
 							content: "",
-							error: `HTTP ${nativeFetch.status}: Blocked by Cloudflare challenge page`,
+							error: `HTTP ${nativeFetch.status}: ${nativeFetch.statusText}`,
 							status: nativeFetch.status,
 						};
 					}
-					const declaredLinks = nativeFetch.declaredLinks ?? [];
-					const extractedContent = nativeFetch.content ?? "";
-					const extractedTitle = nativeFetch.title ?? "";
-					if (nativeFetch.useful && extractedContent.length >= MIN_USEFUL_CONTENT) {
-						activityMonitor.logComplete(activityId, nativeFetch.status);
-						return {
-							url,
-							title: extractedTitle,
-							content: appendDeclaredWebLinks(extractedContent, declaredLinks),
-							error: null,
-							declaredLinks,
-						};
-					}
-					if (nativeFetch.rscHtml) {
-						const rscResult = extractRSCContent(nativeFetch.rscHtml);
-						if (rscResult && rscResult.content.length >= MIN_USEFUL_CONTENT) {
+					if (nativeFetch.kind === "pdf") {
+						const pdfConfig = loadPDFConfig();
+						if (!pdfConfig.enabled) {
 							activityMonitor.logComplete(activityId, nativeFetch.status);
 							return {
 								url,
-								title: rscResult.title || extractedTitle,
-								content: appendDeclaredWebLinks(rscResult.content, declaredLinks),
+								title: "",
+								content: "",
+								error: "PDF extraction is disabled by pdf.enabled",
+								mimeType: nativeFetch.mimeType,
+								status: nativeFetch.status,
+							};
+						}
+						if (nativeFetch.failure === "pdf-size-limit") {
+							activityMonitor.logComplete(activityId, nativeFetch.status);
+							return {
+								url,
+								title: "",
+								content: "",
+								error: new PDFSizeLimitError(pdfConfig.maxSizeMB).message,
+								failure: "pdf-size-limit",
+							};
+						}
+						if (nativeFetch.bodyPath) {
+							try {
+								const fileBytes = await readFile(nativeFetch.bodyPath);
+								if (signal?.aborted) return abortedResult(url);
+								const buffer = fileBytes.buffer.slice(
+									fileBytes.byteOffset,
+									fileBytes.byteOffset + fileBytes.byteLength,
+								);
+								const result = await extractPDFToMarkdown(buffer, url, { signal });
+								activityMonitor.logComplete(activityId, nativeFetch.status);
+								return {
+									url,
+									title: result.title,
+									content: options?.mode === "answer"
+										? result.content
+										: `PDF extracted and saved to: ${result.outputPath}\n\nPages: ${result.pages}\nCharacters: ${result.chars}`,
+									error: null,
+								};
+							} catch (err) {
+								const message = err instanceof Error ? err.message : String(err);
+								activityMonitor.logError(activityId, message);
+								if (err instanceof CredentialResolutionError || isConfigParseError(err)) {
+									return { url, title: "", content: "", error: message };
+								}
+								return { url, title: "", content: "", error: `PDF extraction failed: ${message}` };
+							}
+						}
+					}
+					if (nativeFetch.kind === "image") {
+						if (imageRejection) {
+							activityMonitor.logComplete(activityId, nativeFetch.status);
+							return {
+								url,
+								title: "",
+								content: "",
+								error: imageRejection,
+								mimeType: nativeFetch.mimeType,
+								status: nativeFetch.status,
+								failure: hostImageRejection ? "host-rejected" : undefined,
+							};
+						}
+						if (nativeFetch.bodyPath) {
+							try {
+								const fileBytes = await readFile(nativeFetch.bodyPath);
+								const { resizeImage } = await import("@earendil-works/pi-coding-agent");
+								const resized = await resizeImage(
+									new Uint8Array(fileBytes.buffer, fileBytes.byteOffset, fileBytes.byteLength),
+									nativeFetch.mimeType,
+									{ maxWidth: 2000, maxHeight: 2000 },
+								);
+								activityMonitor.logComplete(activityId, nativeFetch.status);
+								if (!resized) {
+									return {
+										url,
+										title: "",
+										content: "",
+										error: `Could not decode image: ${nativeFetch.mimeType}`,
+										mimeType: nativeFetch.mimeType,
+										status: nativeFetch.status,
+									};
+								}
+								const title = new URL(nativeFetch.finalUrl || url).pathname.split("/").pop() || url;
+								return {
+									url,
+									title,
+									content: `Image fetched (${resized.width}×${resized.height}, ${resized.mimeType})`,
+									error: null,
+									thumbnail: { data: resized.data, mimeType: resized.mimeType },
+									mimeType: resized.mimeType,
+									status: nativeFetch.status,
+								};
+							} catch (err) {
+								const message = errorMessage(err);
+								activityMonitor.logError(activityId, message);
+								return { url, title: "", content: "", error: message, mimeType: nativeFetch.mimeType, status: nativeFetch.status };
+							}
+						}
+					}
+					if (nativeFetch.kind === "error") {
+						activityMonitor.logComplete(activityId, nativeFetch.status);
+						return {
+							url,
+							title: "",
+							content: "",
+							error: nativeFetch.error ?? "Native HTTP fetch failed",
+						};
+					}
+					if (nativeFetch.kind === "unsupported") {
+						activityMonitor.logComplete(activityId, nativeFetch.status);
+						return {
+							url,
+							title: "",
+							content: "",
+							error: `Unsupported content type: ${nativeFetch.mimeType || nativeFetch.contentType}`,
+						};
+					}
+					if (nativeFetch.isCloudflare) {
+						activityMonitor.logComplete(activityId, nativeFetch.status);
+						return {
+							url,
+							title: "",
+							content: "",
+							error: `HTTP ${nativeFetch.status}: Blocked by Cloudflare challenge page`,
+							status: nativeFetch.status,
+						};
+					}
+					if (nativeFetch.kind === "html") {
+						const declaredLinks = nativeFetch.declaredLinks ?? [];
+						const extractedContent = nativeFetch.content ?? "";
+						const extractedTitle = nativeFetch.title ?? "";
+						if (nativeFetch.useful && extractedContent.length >= MIN_USEFUL_CONTENT) {
+							activityMonitor.logComplete(activityId, nativeFetch.status);
+							return {
+								url,
+								title: extractedTitle,
+								content: appendDeclaredWebLinks(extractedContent, declaredLinks),
 								error: null,
 								declaredLinks,
 							};
 						}
+						if (nativeFetch.rscHtml) {
+							const rscResult = extractRSCContent(nativeFetch.rscHtml);
+							if (rscResult && rscResult.content.length >= MIN_USEFUL_CONTENT) {
+								activityMonitor.logComplete(activityId, nativeFetch.status);
+								return {
+									url,
+									title: rscResult.title || extractedTitle,
+									content: appendDeclaredWebLinks(rscResult.content, declaredLinks),
+									error: null,
+									declaredLinks,
+								};
+							}
+						}
+						activityMonitor.logComplete(activityId, nativeFetch.status);
+						return {
+							url,
+							title: extractedTitle,
+							content: appendDeclaredWebLinks("", declaredLinks),
+							error: nativeFetch.isJsRendered
+								? "Page appears to be JavaScript-rendered (content loads dynamically)"
+								: extractedContent
+									? "Extracted content appears incomplete"
+									: "Could not extract readable content from HTML structure",
+							declaredLinks,
+						};
 					}
-					activityMonitor.logComplete(activityId, nativeFetch.status);
-					return {
-						url,
-						title: extractedTitle,
-						content: appendDeclaredWebLinks("", declaredLinks),
-						error: nativeFetch.isJsRendered
-							? "Page appears to be JavaScript-rendered (content loads dynamically)"
-							: extractedContent
-								? "Extracted content appears incomplete"
-								: "Could not extract readable content from HTML structure",
-						declaredLinks,
-					};
+					if (nativeFetch.kind === "text" && nativeFetch.bodyText !== undefined) {
+						activityMonitor.logComplete(activityId, nativeFetch.status);
+						const text = nativeFetch.bodyText;
+						const title = extractTextTitle(text, url);
+						if (nativeFetch.mimeType !== "text/markdown" && nativeFetch.mimeType !== "text/x-markdown") {
+							return { url, title, content: text, error: null };
+						}
+						const declaredLinks = discoverDeclaredWebLinks(
+							null,
+							nativeFetch.linkHeader ?? null,
+							nativeFetch.finalUrl || url,
+						);
+						const markdown = {
+							url,
+							title,
+							content: appendDeclaredWebLinks(text, declaredLinks),
+							error: null,
+							declaredLinks,
+						};
+						if (!preferMarkdown || text.trim().length >= MIN_USEFUL_CONTENT) return markdown;
+						const normal = await extractViaHttp(
+							url,
+							Math.max(1, timeoutMs - (Date.now() - startedAt)),
+							signal,
+							options,
+							false,
+						);
+						if (signal?.aborted || isNonRecoverableHttpError(normal.error)
+							|| normal.status === 404 || normal.status === 410 || isAbortError(normal.error)) {
+							return normal;
+						}
+						const normalHasBody = normal.content.trim()
+							!== appendDeclaredWebLinks("", normal.declaredLinks ?? []).trim();
+						if (normalHasBody || !markdown.content.trim()) return normal;
+						return {
+							...normal,
+							...markdown,
+							error: "Extracted content appears incomplete"
+								+ (normal.error ? `\nBrowser retry failed: ${normal.error}` : ""),
+						};
+					}
 				}
-				if (nativeFetch.kind === "text" && nativeFetch.bodyText !== undefined) {
-					activityMonitor.logComplete(activityId, nativeFetch.status);
-					const text = nativeFetch.bodyText;
-					const title = extractTextTitle(text, url);
-					if (nativeFetch.mimeType !== "text/markdown" && nativeFetch.mimeType !== "text/x-markdown") {
-						return { url, title, content: text, error: null };
-					}
-					const declaredLinks = discoverDeclaredWebLinks(
-						null,
-						nativeFetch.linkHeader ?? null,
-						nativeFetch.finalUrl || url,
-					);
-					const markdown = {
-						url,
-						title,
-						content: appendDeclaredWebLinks(text, declaredLinks),
-						error: null,
-						declaredLinks,
-					};
-					if (!preferMarkdown || text.trim().length >= MIN_USEFUL_CONTENT) return markdown;
-					const normal = await extractViaHttp(
-						url,
-						Math.max(1, timeoutMs - (Date.now() - startedAt)),
-						signal,
-						options,
-						false,
-					);
-					if (signal?.aborted || isNonRecoverableHttpError(normal.error)
-						|| normal.status === 404 || normal.status === 410 || isAbortError(normal.error)) {
-						return normal;
-					}
-					const normalHasBody = normal.content.trim()
-						!== appendDeclaredWebLinks("", normal.declaredLinks ?? []).trim();
-					if (normalHasBody || !markdown.content.trim()) return normal;
-					return {
-						...normal,
-						...markdown,
-						error: "Extracted content appears incomplete"
-							+ (normal.error ? `\nBrowser retry failed: ${normal.error}` : ""),
-					};
+			} finally {
+				if (nativeFetch?.bodyPath) {
+					await unlink(nativeFetch.bodyPath).catch(() => {});
 				}
 			}
 		}

@@ -419,3 +419,116 @@ test("extractContent uses native HTTP fetch when domainPolicy is empty and falls
 	assert.match(restrictedOut.error ?? "", /allowlist|domain|not allowed/i);
 	assert.equal(serverHits, 1, "restricted domainPolicy must stay on JS path and block before contacting server");
 });
+
+test("extractContent avoids double GET for PDFs and images and keeps JS per-hop routing when env proxy is set", {
+	skip: !nativeBin && "metis_web_worker binary not configured via METIS_WEB_WORKER_BIN",
+}, async (t) => {
+	const pdfBytes = Buffer.from(makePdf("Single-GET PDF from header"));
+	// Minimal 1x1 PNG
+	const pngBytes = Buffer.from(
+		"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+		"base64",
+	);
+	const hits = { headerPdf: 0, urlPdf: 0, headerImg: 0, noProxy: 0 };
+	const server = http.createServer((req, res) => {
+		if (req.url === "/download") {
+			hits.headerPdf += 1;
+			res.writeHead(200, { "content-type": "application/pdf", "content-length": String(pdfBytes.length) });
+			res.end(pdfBytes);
+			return;
+		}
+		if (req.url === "/paper.pdf") {
+			hits.urlPdf += 1;
+			res.writeHead(200, { "content-type": "application/pdf", "content-length": String(pdfBytes.length) });
+			res.end(pdfBytes);
+			return;
+		}
+		if (req.url === "/photo") {
+			hits.headerImg += 1;
+			res.writeHead(200, { "content-type": "image/png", "content-length": String(pngBytes.length) });
+			res.end(pngBytes);
+			return;
+		}
+		hits.noProxy += 1;
+		const html = `<!doctype html><html><head><title>Proxy Hop</title></head><body><article><p>${
+			"Per-hop proxy selection stays on JS when env proxy and NO_PROXY are configured. ".repeat(8)
+		}</p></article></body></html>`;
+		res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+		res.end(html);
+	});
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => server.close());
+	const base = `http://127.0.0.1:${server.address().port}`;
+
+	const runInChild = async (targetUrl, extraEnv = {}, extractOpts = {}) => {
+		const root = await mkdtemp(join(tmpdir(), "pi-single-get-"));
+		await writeFile(join(root, "metis-pi.toml"), stringify({
+			webAccess: { ssrf: { allowRanges: ["127.0.0.0/8"] }, pdf: { provider: "unpdf" } },
+		}));
+		try {
+			const cleanEnv = { ...process.env };
+			for (const k of ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"]) {
+				delete cleanEnv[k];
+			}
+			const child = spawn(process.execPath, ["--input-type=module"], {
+				stdio: ["pipe", "pipe", "pipe"],
+				env: {
+					...cleanEnv,
+					...extraEnv,
+					HOME: root,
+					USERPROFILE: root,
+					PI_CODING_AGENT_DIR: root,
+					METIS_WEB_WORKER_BIN: nativeBin,
+				},
+			});
+			let stdout = "";
+			let stderr = "";
+			child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
+			child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+			child.stdin.end(`
+				import dc from "node:diagnostics_channel";
+				let undiciRequests = 0;
+				dc.subscribe("undici:request:create", () => { undiciRequests += 1; });
+				const { extractContent } = await import(${JSON.stringify(extractUrl)});
+				const res = await extractContent(${JSON.stringify(targetUrl)}, undefined, ${JSON.stringify(extractOpts)});
+				console.log(JSON.stringify({
+					title: res.title,
+					content: res.content,
+					error: res.error,
+					mimeType: res.mimeType,
+					undiciRequests,
+				}));
+			`);
+			const [status] = await once(child, "exit");
+			assert.equal(status, 0, stderr || stdout);
+			return JSON.parse(stdout.trim().split("\n").pop());
+		} finally {
+			await rm(root, { recursive: true, force: true });
+		}
+	};
+
+	const headerPdf = await runInChild(`${base}/download`, {}, { mode: "answer" });
+	assert.equal(headerPdf.error, null);
+	assert.match(headerPdf.content, /Single-GET PDF from header/);
+	assert.equal(headerPdf.undiciRequests, 0, "header-determined PDF must spill from native worker without JS re-fetch");
+	assert.equal(hits.headerPdf, 1, "header-determined PDF must issue exactly one GET");
+
+	const urlPdf = await runInChild(`${base}/paper.pdf`, {}, { mode: "answer" });
+	assert.equal(urlPdf.error, null);
+	assert.match(urlPdf.content, /Single-GET PDF from header/);
+	assert.equal(hits.urlPdf, 1, "URL-identifiable PDF must issue exactly one GET");
+
+	const headerImg = await runInChild(`${base}/photo`, {}, { textOnly: { image: "Images disabled" } });
+	assert.match(headerImg.error ?? "", /Images disabled/);
+	assert.equal(headerImg.undiciRequests, 0, "gated image must return directly from native response without JS re-fetch");
+	assert.equal(hits.headerImg, 1, "header-determined image must issue exactly one GET");
+
+	const proxied = await runInChild(`${base}/page`, {
+		HTTP_PROXY: "http://127.0.0.1:9",
+		NO_PROXY: "127.0.0.1",
+	});
+	assert.equal(proxied.error, null);
+	assert.equal(proxied.title, "Proxy Hop");
+	assert.ok(proxied.undiciRequests >= 1, "env proxy + NO_PROXY must stay on JS per-hop proxy selection path");
+	assert.equal(hits.noProxy, 1);
+});
