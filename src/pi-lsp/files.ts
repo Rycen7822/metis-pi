@@ -1,4 +1,5 @@
 import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { readdir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -125,4 +126,115 @@ function resolveWorkspacePath(root: string, inputPath: string, label: string) {
 function isInsidePath(parent: string, child: string) {
   const relativePath = path.relative(parent, child);
   return relativePath === "" || (!relativePath.startsWith("..") && !path.isAbsolute(relativePath));
+}
+
+async function resolveWorkspacePathAsync(root: string, inputPath: string, label: string, realRoot: string) {
+  const resolvedPath = path.resolve(root, inputPath);
+  const isLexicallyInsideRoot = isInsidePath(root, resolvedPath);
+
+  const realResolvedPath = await realpath(resolvedPath).catch(() => undefined);
+  if (realResolvedPath !== undefined) {
+    if (!isInsidePath(realRoot, realResolvedPath)) {
+      throw new Error(`${label} resolves outside workspace root: ${resolvedPath}`);
+    }
+    return isLexicallyInsideRoot ? resolvedPath : path.join(root, path.relative(realRoot, realResolvedPath));
+  }
+
+  if (!isLexicallyInsideRoot && !isInsidePath(realRoot, resolvedPath)) {
+    throw new Error(`${label} escapes workspace root: ${resolvedPath}`);
+  }
+  return resolvedPath;
+}
+
+export async function resolveSupportedFileAsync(adapter: LspServerAdapter, root: string, filePath: string) {
+  const realRoot = await realpath(root);
+  const resolvedPath = await resolveWorkspacePathAsync(root, filePath, "File path", realRoot);
+  const realResolved = await realpath(resolvedPath).catch(() => undefined);
+  if (!realResolved) throw new Error(`${adapter.name} file does not exist: ${resolvedPath}`);
+  if (!isInsidePath(realRoot, realResolved)) {
+    throw new Error(`File resolves outside workspace root: ${resolvedPath}`);
+  }
+  const stats = await stat(resolvedPath);
+  if (!stats.isFile()) throw new Error(`Expected a file: ${resolvedPath}`);
+  if (!adapter.isSupportedFile(resolvedPath)) {
+    throw new Error(`Expected a ${adapter.name} supported file: ${resolvedPath}`);
+  }
+  return resolvedPath;
+}
+
+export async function collectSupportedFilesAsync(
+  adapter: LspServerAdapter,
+  root: string,
+  requestedPaths: string[] | undefined,
+  limit: number,
+  signal?: AbortSignal,
+) {
+  const cappedLimit = Math.max(1, Math.floor(limit));
+  const files: string[] = [];
+  const seen = new Set<string>();
+  const visitedDirectories = new Set<string>();
+  const realRoot = await realpath(root);
+  const inputs = requestedPaths?.length ? requestedPaths : [root];
+
+  for (const input of inputs) {
+    signal?.throwIfAborted();
+    const targetPath = await resolveWorkspacePathAsync(root, input, "Requested path", realRoot);
+    const realTarget = await realpath(targetPath).catch(() => undefined);
+    if (!realTarget) throw new Error(`Requested path does not exist: ${targetPath}`);
+    if (!isInsidePath(realRoot, realTarget)) {
+      throw new Error(`Requested path resolves outside workspace root: ${targetPath}`);
+    }
+    await collectPathAsync(adapter, targetPath, files, seen, visitedDirectories, realRoot, cappedLimit, signal);
+    if (files.length >= cappedLimit) break;
+  }
+
+  return files;
+}
+
+async function collectPathAsync(
+  adapter: LspServerAdapter,
+  targetPath: string,
+  files: string[],
+  seen: Set<string>,
+  visitedDirectories: Set<string>,
+  realRoot: string,
+  limit: number,
+  signal?: AbortSignal,
+) {
+  if (files.length >= limit) return;
+  signal?.throwIfAborted();
+  const realTarget = await realpath(targetPath).catch(() => undefined);
+  if (!realTarget || !isInsidePath(realRoot, realTarget)) return;
+
+  const stats = await stat(targetPath).catch(() => undefined);
+  if (!stats) return;
+  if (stats.isFile()) {
+    if (adapter.isSupportedFile(targetPath) && !seen.has(targetPath)) {
+      seen.add(targetPath);
+      files.push(targetPath);
+    }
+    return;
+  }
+
+  if (!stats.isDirectory()) return;
+  if (visitedDirectories.has(realTarget)) return;
+  visitedDirectories.add(realTarget);
+
+  const entries = (await readdir(targetPath, { withFileTypes: true })).sort((left, right) =>
+    left.name.localeCompare(right.name),
+  );
+  for (const entry of entries) {
+    if (files.length >= limit) break;
+    if ((entry.isDirectory() || entry.isSymbolicLink()) && adapter.skipDirectories.has(entry.name)) continue;
+    await collectPathAsync(
+      adapter,
+      path.join(targetPath, entry.name),
+      files,
+      seen,
+      visitedDirectories,
+      realRoot,
+      limit,
+      signal,
+    );
+  }
 }

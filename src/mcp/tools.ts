@@ -8,7 +8,75 @@ import type { ImageContent, TextContent, JsonValue } from "@earendil-works/pi-ai
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { TSchema } from "typebox";
 import { getMcpToolExposure, isRecord, mcpNamespace } from "./config.ts";
+import { detachString } from "../detach-string.ts";
 import type { McpServerSession } from "./session.ts";
+
+const MAX_SPILL_BLOCK_CHARS = 4_096;
+const SPILL_BLOCK_PREVIEW_CHARS = 1_024;
+
+function pruneTextForSpill(value: string, fullOutputPath: string): string {
+  if (value.length <= MAX_SPILL_BLOCK_CHARS) return value;
+  const suffix = `\n…[truncated ${value.length} chars; full output: ${fullOutputPath}]`;
+  return detachString(value.slice(0, SPILL_BLOCK_PREVIEW_CHARS)) + suffix;
+}
+
+function isTextLikeResourceMime(mime: string): boolean {
+  return !mime.startsWith("image/") && /^text\/|^application\/json$|\+json$|\+xml$/.test(mime);
+}
+
+function resourceExtension(uri: string | undefined, mime: string): string {
+  const fromUri = /\.[A-Za-z0-9]{1,8}$/.exec(uri ?? "")?.[0];
+  if (fromUri) return fromUri;
+  if (mime === "application/json" || mime.endsWith("+json")) return ".json";
+  if (mime.endsWith("+xml") || mime === "text/xml") return ".xml";
+  return ".txt";
+}
+
+async function pruneSpilledBlocks(blocks: ContentBlock[], fullOutputPath: string): Promise<ContentBlock[]> {
+  return Promise.all(blocks.map(async (block) => {
+    if (block.type === "text" && block.text.length > MAX_SPILL_BLOCK_CHARS) {
+      return { ...block, text: pruneTextForSpill(block.text, fullOutputPath) };
+    }
+    if (block.type === "resource") {
+      const mime = block.resource.mimeType?.split(";")[0] ?? "";
+      if ("text" in block.resource && block.resource.text.length > MAX_SPILL_BLOCK_CHARS) {
+        try {
+          const resourcePath = await save(block.resource.text, resourceExtension(block.resource.uri, mime));
+          return {
+            ...block,
+            resource: { ...block.resource, text: pruneTextForSpill(block.resource.text, resourcePath) },
+          };
+        } catch {
+          return block;
+        }
+      }
+      if (
+        "blob" in block.resource &&
+        isTextLikeResourceMime(mime) &&
+        block.resource.blob.length > MAX_SPILL_BLOCK_CHARS
+      ) {
+        // Save the resource's own raw bytes separately before omitting `blob`,
+        // so callers reading the cited path get the standalone resource payload.
+        const { blob, ...rest } = block.resource;
+        const data = Buffer.from(blob, "base64");
+        const decoded = data.toString("utf8");
+        if (decoded.length > MAX_SPILL_BLOCK_CHARS) {
+          try {
+            const resourcePath = await save(data, resourceExtension(block.resource.uri, mime));
+            return {
+              ...block,
+              resource: { ...rest, text: pruneTextForSpill(decoded, resourcePath) },
+            };
+          } catch {
+            return block;
+          }
+        }
+      }
+      return block;
+    }
+    return block;
+  }));
+}
 
 export function isUiResource(item: { uri?: string; uriTemplate?: string; mimeType?: string }): boolean {
   return (item.uri ?? item.uriTemplate ?? "").startsWith("ui://") || /;\s*profile\s*=\s*"?mcp-app"?/i.test(item.mimeType ?? "");
@@ -28,7 +96,7 @@ export async function convertResult(server: string, tool: string, result: CallTo
       const resource = block.resource,
         data = Buffer.from(resource.blob, "base64"),
         mime = resource.mimeType?.split(";")[0] ?? "";
-      if (/^text\/|^application\/json$|\+json$|\+xml$/.test(mime))
+      if (isTextLikeResourceMime(mime))
         content.push({ type: "text", text: data.toString("utf8") });
       else {
         const extension = /\.[A-Za-z0-9]{1,8}$/.exec(resource.uri)?.[0] ?? ".bin";
@@ -71,17 +139,26 @@ export async function convertResult(server: string, tool: string, result: CallTo
       fullOutputPath = await save(text, ".txt");
     } catch {}
   const { _meta: _ignored, ...raw } = result;
+  // Only prune text blocks that were durably saved to `fullOutputPath`; preserve
+  // `raw.structuredContent` verbatim so server outputSchema and structured fields stay lossless.
+  const structuredPayload = truncated && fullOutputPath
+    ? {
+        ...raw,
+        content: await pruneSpilledBlocks(blocks, fullOutputPath),
+        fullOutputPath,
+      }
+    : { ...raw, content: blocks };
   return {
     content: truncated
       ? [
           {
             type: "text" as const,
-            text: `${preview}\n${fullOutputPath ? `Full output: ${fullOutputPath}` : "Full output could not be saved"}`,
+            text: `${detachString(preview)}\n${fullOutputPath ? `Full output: ${fullOutputPath}` : "Full output could not be saved"}`,
           },
           ...content.filter((block) => block.type !== "text"),
         ]
       : content,
-    structuredContent: { ...raw, content: blocks } as unknown as JsonValue,
+    structuredContent: structuredPayload as unknown as JsonValue,
     details: { server, tool, ...(fullOutputPath ? { fullOutputPath } : {}) },
     ...(result.isError ? { isError: true } : {}),
   };
@@ -268,10 +345,11 @@ function resourceTools(servers: () => McpServerSession[], exposure: "direct" | "
         (raw[field] ?? []) as { uri?: string; mimeType?: string; _meta?: unknown; icons?: unknown }[]
       ).filter((item) => !isUiResource(item));
       const next = raw.nextCursor ? { names: cursor.names, cursor: raw.nextCursor } : { names: cursor.names.slice(1) };
+      const mappedItems = items.map(({ _meta, icons: _icons, ...item }) =>
+        index === 2 ? item : { ...item, server: server!.entry.name },
+      );
       const value = {
-        [field]: items.map(({ _meta, icons: _icons, ...item }) =>
-          index === 2 ? item : { ...item, server: server!.entry.name },
-        ),
+        [field]: mappedItems,
         ...(index !== 2 && next.names.length
           ? { nextCursor: Buffer.from(JSON.stringify(next)).toString("base64url") }
           : {}),
@@ -283,7 +361,28 @@ function resourceTools(servers: () => McpServerSession[], exposure: "direct" | "
           ? { content: items.map((resource) => ({ type: "resource", resource }) as ContentBlock) }
           : { content: [{ type: "text", text: JSON.stringify(value) }] },
       );
-      return { ...result, structuredContent: value as JsonValue };
+      const fullOutputPath = (result.details as { fullOutputPath?: string }).fullOutputPath;
+      const prunedBlocks = ((result.structuredContent as { content?: ContentBlock[] }).content ?? []);
+      const structuredValue =
+        index === 2 && fullOutputPath
+          ? {
+              contents: mappedItems.map((item, i) => {
+                const block = prunedBlocks[i];
+                if (block?.type === "resource") {
+                  const { _meta, icons: _icons, ...resource } = block.resource as typeof block.resource & {
+                    _meta?: unknown;
+                    icons?: unknown;
+                  };
+                  return resource;
+                }
+                return item;
+              }),
+            }
+          : value;
+      return {
+        ...result,
+        structuredContent: structuredValue as JsonValue,
+      };
     },
   }));
 }

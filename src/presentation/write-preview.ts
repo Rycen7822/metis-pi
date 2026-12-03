@@ -32,7 +32,22 @@ export function stageLabel(stage: WriteStage): string {
   }
 }
 
-/** Cut a raw in-flight string to whole UTF-16 code points: a lone trailing surrogate (from a malformed provider chunk) is dropped. */
+function tailLogicalLines(normalized: string, maxLines: number): { totalLines: number; startIndex: number; lines: string[] } {
+  if (!normalized) return { totalLines: 0, startIndex: 0, lines: [] };
+  let totalLines = 1;
+  for (let pos = normalized.indexOf("\n"); pos >= 0; pos = normalized.indexOf("\n", pos + 1)) totalLines += 1;
+  const keep = Math.min(totalLines, Math.max(0, maxLines));
+  const startIndex = totalLines - keep;
+  if (keep === 0) return { totalLines, startIndex, lines: [] };
+  let cut = normalized.length;
+  for (let count = 0; count < keep; count++) {
+    const nl = normalized.lastIndexOf("\n", cut - 1);
+    if (nl < 0) { cut = -1; break; }
+    cut = nl;
+  }
+  const slice = cut < 0 ? normalized : normalized.slice(cut + 1);
+  return { totalLines, startIndex, lines: slice.split("\n").map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line)) };
+}
 export function safePrefix(text: string): string {
   if (!text) return "";
   const last = text.charCodeAt(text.length - 1);
@@ -79,8 +94,10 @@ export function renderWritePreview(
   // Number width from the ACTUAL last line number, not the total — they differ once truncation starts.
   const raw = safePrefix(contentPrefix);
   const normalized = raw ? (raw.endsWith("\n") ? raw.slice(0, -1) : raw) : "";
-  const allLines = totalBudget > 0 && normalized ? normalized.split("\n").map((line) => line.replace(/\r$/, "")) : [];
-  const numberWidth = Math.min(maxNumber, Math.max(1, String(allLines.length).length));
+  const { totalLines, startIndex, lines: tailLines } = totalBudget > 0 && normalized
+    ? tailLogicalLines(normalized, bodyBudget * 4)
+    : { totalLines: 0, startIndex: 0, lines: [] };
+  const numberWidth = Math.min(maxNumber, Math.max(1, String(totalLines).length));
   const bodyWidth = Math.max(1, width - gutterWidth - numberWidth - 1);
 
   const dim = colorLevel.kind === "none" ? "" : "\x1b[2m";
@@ -91,7 +108,7 @@ export function renderWritePreview(
   const copyStart = copy?.length ?? 0;
   const prefixWidth = gutterWidth + numberWidth + 1;
 
-  if (!allLines.length) {
+  if (!totalLines) {
     copy?.push({ spans: [{ colStart: 0, colEnd: width, kind: "decoration" }], breakBefore: "hard" });
     return [stageRow];
   }
@@ -106,13 +123,12 @@ export function renderWritePreview(
   interface RenderedLogical { number: number; segments: string[] }
   const rendered: RenderedLogical[] = [];
   let used = 0;
-  const startIndex = Math.max(0, allLines.length - bodyBudget * 4); // sane upper bound for the backward walk
-  for (let i = allLines.length - 1; i >= startIndex && used < bodyBudget; i--) {
-    const segments = wrapOne(allLines[i]!);
-    rendered.unshift({ number: i + 1, segments });
+  for (let i = tailLines.length - 1; i >= 0 && used < bodyBudget; i--) {
+    const segments = wrapOne(tailLines[i]!);
+    rendered.unshift({ number: startIndex + i + 1, segments });
     used += segments.length;
   }
-  const truncated = startIndex > 0 || allLines.length > bodyBudget;
+  const truncated = startIndex > 0 || totalLines > bodyBudget;
 
   // Keep only the LAST bodyBudget physical rows — the newest content (open tail line, latest chars) is always included.
   const rows: string[] = [];

@@ -1,6 +1,6 @@
 import path from "node:path";
 import { commandExists, commandPathValue } from "./command.ts";
-import { collectSupportedFiles, resolveRoot } from "./files.ts";
+import { collectSupportedFiles, collectSupportedFilesAsync, resolveRoot } from "./files.ts";
 import type { LspServerAdapter } from "./types.ts";
 
 export interface DiagnosticRoute {
@@ -55,6 +55,48 @@ export function selectDiagnosticRoutes(
       return { adapter, reason: `${adapter.name} diagnostics`, files };
     })
     .filter((route) => route.files.length > 0);
+
+  if (routes.length === 0 && skipped.length === 0) {
+    const scope = params.paths?.length ? ` in requested paths: ${params.paths.join(", ")}` : "";
+    throw new Error(`No supported files found${scope}. ${SUPPORTED_SERVER_DESCRIPTION}`);
+  }
+
+  return { root, routes, skipped };
+}
+
+export async function selectDiagnosticRoutesAsync(
+  adapters: LspServerAdapter[],
+  params: DiagnosticRouteParams,
+  defaultLimit: number,
+  signal?: AbortSignal,
+) {
+  const root = resolveRoot(params.root);
+  const candidates = filterAdapters(adapters, params.server);
+  const skipped: DiagnosticRoute[] = [];
+  const runnableCandidates = params.server
+    ? candidates
+    : candidates.filter((adapter) => {
+        if (!adapter.isDefault) return true;
+        const command = adapter.defaultCommand;
+        if (commandExists(command.command, root, commandPathValue(adapter.env))) return true;
+        skipped.push({ adapter, reason: `${adapter.name} command missing`, files: [] });
+        return false;
+      });
+
+  const filesByPolicy = new Map<string, string[]>();
+  const routes: DiagnosticRoute[] = [];
+  for (const adapter of runnableCandidates) {
+    signal?.throwIfAborted();
+    const key = diagnosticFilePolicyKey(adapter);
+    let files = filesByPolicy.get(key);
+    if (!files) {
+      files = await collectSupportedFilesAsync(adapter, root, params.paths, params.limit ?? defaultLimit, signal);
+      filesByPolicy.set(key, files);
+    }
+    if (files.length > 0) {
+      routes.push({ adapter, reason: `${adapter.name} diagnostics`, files });
+    }
+  }
 
   if (routes.length === 0 && skipped.length === 0) {
     const scope = params.paths?.length ? ` in requested paths: ${params.paths.join(", ")}` : "";

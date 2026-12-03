@@ -17,30 +17,78 @@ const allowedKinds = new Set([
 ]);
 const allowedPunctuation = new Set(["&&", "||", ";", "|", '"', "'"]);
 const MAX_BASH_PARSE_CACHE = 512;
+const MAX_BASH_PARSE_SCRIPT_CHARS = 4_096;
+const MAX_BASH_PARSE_SYNC_CHARS = 16_384;
+const MAX_BASH_PARSE_CACHE_BYTES = 256 * 1024;
+const SIMPLE_ASCII_TOKEN_RE = /^[A-Za-z0-9._/@:+-]+$/;
+const SHELL_RESERVED_WORDS = new Set([
+	"if", "then", "else", "elif", "fi", "for", "in", "do", "done",
+	"while", "until", "case", "esac", "select", "function", "time", "coproc",
+]);
 
 let parser: Parser | undefined;
 let parserPromise: Promise<void> | undefined;
-const bashParseCache = new Map<string, string[][] | undefined>();
+const bashParseCache = new Map<string, { commands: string[][] | undefined; bytes: number }>();
+let bashParseCacheBytes = 0;
 
 function cloneCommands(commands: string[][] | undefined): string[][] | undefined {
 	return commands?.map((command) => [...command]);
 }
 
+function estimateBashCacheEntryBytes(script: string, commands: string[][] | undefined): number {
+	let bytes = script.length * 2;
+	if (commands) {
+		for (const cmd of commands) {
+			for (const word of cmd) bytes += word.length * 2;
+		}
+	}
+	return bytes;
+}
+
 function getCachedBashParse(script: string): { hit: true; value: string[][] | undefined } | { hit: false } {
-	if (!bashParseCache.has(script)) return { hit: false };
 	const cached = bashParseCache.get(script);
+	if (!cached) return { hit: false };
 	bashParseCache.delete(script);
 	bashParseCache.set(script, cached);
-	return { hit: true, value: cloneCommands(cached) };
+	return { hit: true, value: cloneCommands(cached.commands) };
 }
 
 function setCachedBashParse(script: string, commands: string[][] | undefined): void {
-	bashParseCache.delete(script);
-	if (bashParseCache.size >= MAX_BASH_PARSE_CACHE) {
-		const oldest = bashParseCache.keys().next().value;
-		if (oldest !== undefined) bashParseCache.delete(oldest);
+	if (script.length > MAX_BASH_PARSE_SCRIPT_CHARS) return;
+	const existing = bashParseCache.get(script);
+	if (existing) {
+		bashParseCache.delete(script);
+		bashParseCacheBytes -= existing.bytes;
 	}
-	bashParseCache.set(script, cloneCommands(commands));
+	const cloned = cloneCommands(commands);
+	const bytes = estimateBashCacheEntryBytes(script, cloned);
+	if (bytes > MAX_BASH_PARSE_CACHE_BYTES) return;
+	while (
+		bashParseCache.size >= MAX_BASH_PARSE_CACHE ||
+		(bashParseCache.size > 0 && bashParseCacheBytes + bytes > MAX_BASH_PARSE_CACHE_BYTES)
+	) {
+		const oldest = bashParseCache.keys().next().value;
+		if (oldest === undefined) break;
+		const evicted = bashParseCache.get(oldest);
+		bashParseCache.delete(oldest);
+		if (evicted) bashParseCacheBytes -= evicted.bytes;
+	}
+	bashParseCache.set(script, { commands: cloned, bytes });
+	bashParseCacheBytes += bytes;
+}
+
+/** Fast path for trivial unquoted single commands (e.g. `git status -sb`) to avoid spawnSync on UI render. */
+function tryParseSimpleAsciiCommand(script: string): string[][] | null {
+	const trimmed = script.trim();
+	if (trimmed.length === 0) return [];
+	if (/[\r\n]/.test(trimmed)) return null;
+	const tokens = trimmed.split(/[ \t]+/);
+	const first = tokens[0];
+	if (!first || SHELL_RESERVED_WORDS.has(first) || /^\d+$/.test(first)) return null;
+	for (const token of tokens) {
+		if (!SIMPLE_ASCII_TOKEN_RE.test(token)) return null;
+	}
+	return [tokens];
 }
 
 export function initializeBashParser(): void {
@@ -98,6 +146,9 @@ export function tryParseWordOnlyCommandsSequence(tree: Tree): string[][] | undef
 }
 
 export function parseBashPlainCommands(script: string): string[][] | undefined {
+	if (script.length > MAX_BASH_PARSE_SYNC_CHARS) return undefined;
+	const fast = tryParseSimpleAsciiCommand(script);
+	if (fast !== null) return cloneCommands(fast);
 	const helperBin = resolveHelperBinary();
 	if (helperBin) {
 		const cached = getCachedBashParse(script);

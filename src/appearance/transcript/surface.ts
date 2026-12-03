@@ -8,12 +8,50 @@ import { CodemodeViewStore } from "./codemode-view.ts";
 import { WriteDiffTracker } from "./write-tracker.ts";
 import { TranscriptState, toTranscriptMessage, type TranscriptEvent } from "./state.ts";
 
+const MAX_WRITE_CHANGES = 64;
+const MAX_WRITE_CHANGE_BYTES = 4 * 1024 * 1024;
+
+function writeDiffBytes(change: WriteDiff): number {
+  if (!change.rows) return 64;
+  let bytes = 64;
+  for (const row of change.rows) bytes += row.content.length * 2 + 48;
+  return bytes;
+}
+
 /** Main and embedded transcripts share the event rules, never their state. */
-export function createTranscriptSurface(colorLevel: ColorLevel, sourceInfoFor: (name: string) => unknown) {
+export function createTranscriptSurface(
+  colorLevel: ColorLevel,
+  sourceInfoFor: (name: string) => unknown,
+  onWriteChange?: (toolCallId: string) => void,
+) {
   const transcript = new TranscriptState();
   const tracker = new WriteDiffTracker();
   const codemodeViews = new CodemodeViewStore();
+  const writeChangeSizes = new Map<string, number>();
+  let writeChangeTotalBytes = 0;
+  let sessionGeneration = 0;
   const session = { colorLevel, writeChanges: new Map<string, WriteDiff>(), transcript };
+
+  function recordWriteChange(toolCallId: string, change: WriteDiff): void {
+    const prevBytes = writeChangeSizes.get(toolCallId);
+    if (prevBytes !== undefined) {
+      writeChangeTotalBytes -= prevBytes;
+      session.writeChanges.delete(toolCallId);
+      writeChangeSizes.delete(toolCallId);
+    }
+    const bytes = writeDiffBytes(change);
+    session.writeChanges.set(toolCallId, change);
+    writeChangeSizes.set(toolCallId, bytes);
+    writeChangeTotalBytes += bytes;
+    while (session.writeChanges.size > MAX_WRITE_CHANGES
+      || (session.writeChanges.size > 1 && writeChangeTotalBytes > MAX_WRITE_CHANGE_BYTES)) {
+      const oldest = session.writeChanges.keys().next().value;
+      if (oldest === undefined) break;
+      session.writeChanges.delete(oldest);
+      writeChangeTotalBytes -= writeChangeSizes.get(oldest) ?? 0;
+      writeChangeSizes.delete(oldest);
+    }
+  }
 
   function observe(event: AgentSessionEvent, cwd: string): TranscriptEvent["message"] {
     switch (event.type) {
@@ -40,14 +78,20 @@ export function createTranscriptSurface(colorLevel: ColorLevel, sourceInfoFor: (
       }
       case "tool_execution_end": {
         codemodeViews.finish(event);
-        const change = tracker.trackEnd(event.toolCallId, event.toolName, sourceInfoFor(event.toolName), event.isError);
-        if (change) {
-          session.writeChanges.set(event.toolCallId, change);
-          if (session.writeChanges.size > 64) {
-            const oldest = session.writeChanges.keys().next().value;
-            if (oldest !== undefined) session.writeChanges.delete(oldest);
-          }
-        }
+        const gen = sessionGeneration;
+        const change = tracker.trackEnd(
+          event.toolCallId,
+          event.toolName,
+          sourceInfoFor(event.toolName),
+          event.isError,
+          asyncChange => {
+            if (gen === sessionGeneration) {
+              recordWriteChange(event.toolCallId, asyncChange);
+              onWriteChange?.(event.toolCallId);
+            }
+          },
+        );
+        if (change) recordWriteChange(event.toolCallId, change);
         if (!event.parentToolCallId) transcript.apply({
           type: event.type, toolCallId: event.toolCallId, toolName: event.toolName,
           isError: event.isError === true, imageCount: imageCount(event.result),
@@ -58,7 +102,11 @@ export function createTranscriptSurface(colorLevel: ColorLevel, sourceInfoFor: (
   }
 
   function reset(): void {
+    sessionGeneration++;
     session.writeChanges.clear();
+    writeChangeSizes.clear();
+    writeChangeTotalBytes = 0;
+    tracker.clear();
     codemodeViews.clear();
     transcript.resetSession();
   }

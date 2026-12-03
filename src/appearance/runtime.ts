@@ -79,7 +79,14 @@ export function activate(pi: AppearanceAPI, bindings: Bindings): { whenReady(): 
   let replyEndedAt: number | undefined;
   let pendingSafetyNotice: string | undefined;
   const replyTimes = new WeakMap<object, number>();
-  const surface = createTranscriptSurface(bindings.colorLevel ?? detectColorLevel(), sourceInfoFor);
+  const surface = createTranscriptSurface(
+    bindings.colorLevel ?? detectColorLevel(),
+    sourceInfoFor,
+    toolCallId => {
+      handle?.refreshToolCall?.(toolCallId);
+      requestRender();
+    },
+  );
   const { transcript, codemodeViews, session } = surface;
 
   const hostData = new HostData();
@@ -228,7 +235,7 @@ export function activate(pi: AppearanceAPI, bindings: Bindings): { whenReady(): 
   };
 
   pi.on("session_start", (_event, ctx) => {
-    codemodeViews.clear();
+    surface.reset();
     chrome.invalidate();
     chrome.restore();
     hostData.bind(ctx);

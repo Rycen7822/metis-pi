@@ -280,7 +280,9 @@ export default function (pi: ExtensionAPI) {
 		const active = new Set(branch.slice(lastResetIndex + 1)
 			.filter(entry => entry.type === "custom" && entry.customType === BTW_ENTRY_TYPE).map(entry => entry.id));
 
-		for (const entry of readHistoryEntries(ctx.sessionManager, "branch", reference => active.has(reference.id))) {
+		for (const entry of readHistoryEntries(ctx.sessionManager, "branch", reference => active.has(reference.id), {
+			cacheAdmission: "bypass",
+		})) {
 			if (entry.type !== "custom" || entry.customType !== BTW_ENTRY_TYPE) {
 				continue;
 			}
@@ -472,16 +474,21 @@ export default function (pi: ExtensionAPI) {
 	async function closeOverlayFlow(ctx: ExtensionContext): Promise<void> {
 		dismissOverlay();
 		if (!ctx.hasUI) {
+			await disposeSideSession();
 			return;
 		}
 
 		if (thread.length === 0) {
+			await disposeSideSession();
 			return;
 		}
 
 		const choice = await ctx.ui.select("Close BTW:", ["Keep side thread", "Inject summary into main chat"]);
 		if (choice === "Inject summary into main chat") {
 			await injectSummaryIntoMain(ctx);
+		}
+		if (!overlayRuntime) {
+			await disposeSideSession();
 		}
 	}
 

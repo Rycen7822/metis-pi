@@ -28,15 +28,10 @@ function stripTerminalControlSequences(text: string): string {
 		.replaceAll("\u001B", "");
 }
 
+const DISALLOWED_OUTPUT_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f\ufff9-\ufffb]/g;
+
 function sanitizeBinaryOutput(text: string): string {
-	return Array.from(text).filter((char) => {
-		const code = char.codePointAt(0);
-		if (code === undefined) return false;
-		if (code === 0x09 || code === 0x0a || code === 0x0d) return true;
-		if (code <= 0x1f) return false;
-		if (code >= 0xfff9 && code <= 0xfffb) return false;
-		return true;
-	}).join("");
+	return text.replace(DISALLOWED_OUTPUT_CHARS, "");
 }
 
 export function normalizePipeOutput(text: string): string {

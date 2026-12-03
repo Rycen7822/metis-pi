@@ -31,6 +31,7 @@ export interface AdapterOptions extends OwnedCommandStyle {
 export interface AdapterHandle {
   readonly installed: boolean;
   readonly reason: string;
+  refreshToolCall?(toolCallId: string): void;
   dispose(): void;
 }
 function skipped(reason: string): AdapterHandle { return { installed: false, reason, dispose() {} }; }
@@ -374,6 +375,24 @@ export function installAdapter(prototype: object, options: AdapterOptions): Adap
   return {
     installed: true,
     reason: "Codex-style compact tool transcript enabled; third-party renderers preserved",
+    refreshToolCall(toolCallId: string) {
+      if (!active) return;
+      for (const ref of rows) {
+        const row = ref.deref();
+        if (!row) { rows.delete(ref); continue; }
+        if (asRecord(row).toolCallId !== toolCallId) continue;
+        try {
+          const refresh = asRecord(row).updateDisplay;
+          if (typeof refresh === "function") refresh.call(row);
+          else {
+            const invalidate = asRecord(row).invalidate;
+            if (typeof invalidate === "function") invalidate.call(row);
+          }
+          const request = asRecord(asRecord(row).ui).requestRender;
+          if (typeof request === "function") request.call(asRecord(row).ui);
+        } catch { /* Best-effort repaint after async diff arrival. */ }
+      }
+    },
     dispose() {
       active = false;
       codemodeObserver.dispose();

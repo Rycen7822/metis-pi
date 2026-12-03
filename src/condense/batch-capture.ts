@@ -6,6 +6,7 @@ import { occKey, resultTimestampOf } from "./occurrence-key.ts";
 import { isConversationBoundary } from "./chain-detector.ts";
 import { hasProtectedNestedResults } from "./protected.ts";
 import { prepareBatch } from "./packing.ts";
+import { detachString } from "../detach-string.ts";
 
 /**
  * Unwraps a SessionEntry[] branch into AgentMessage-like objects, including
@@ -255,8 +256,8 @@ function excerpt(text: string, budget: number, diagnostics = false): string {
   const headEnd = Math.floor((room - selected.length) / 2);
   const tailStart = text.length - (room - selected.length - headEnd);
   // Keep UTF-16 surrogate pairs intact; the output is later encoded as UTF-8.
-  const head = text.slice(0, headEnd).replace(/[\uD800-\uDBFF]$/, "");
-  const tail = text.slice(tailStart).replace(/^[\uDC00-\uDFFF]/, "");
+  const head = detachString(text.slice(0, headEnd).replace(/[\uD800-\uDBFF]$/, ""));
+  const tail = detachString(text.slice(tailStart).replace(/^[\uDC00-\uDFFF]/, ""));
   return head + marker + selected + marker + tail;
 }
 

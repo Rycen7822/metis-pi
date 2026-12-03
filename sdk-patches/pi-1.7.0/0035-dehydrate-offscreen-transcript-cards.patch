@@ -1,0 +1,424 @@
+diff --git a/packages/coding-agent/src/modes/interactive/components/virtual-transcript-card.ts b/packages/coding-agent/src/modes/interactive/components/virtual-transcript-card.ts
+new file mode 100644
+index 0000000..59f6a31
+--- /dev/null
++++ b/packages/coding-agent/src/modes/interactive/components/virtual-transcript-card.ts
+@@ -0,0 +1,164 @@
++import {
++	type Component,
++	Container,
++	type TuiMouseEvent,
++	type TuiMouseEventResult,
++} from "@earendil-works/pi-tui";
++
++export interface TranscriptViewportWindow {
++	readonly scrollTop: number;
++	readonly viewportHeight: number;
++	readonly searchActive: boolean;
++	readonly selectionRange?: { readonly startRow: number; readonly endRow: number } | undefined;
++}
++
++const DEFAULT_ACTIVE_HYDRATED_TAIL = 48;
++const MIN_OVERSCAN_LINES = 80;
++
++/**
++ * Lightweight transcript card placeholder that dehydrates offscreen historical
++ * components down to `{ entryId, cachedHeight }` and rehydrates them lazily
++ * when scrolled back into view or searched.
++ */
++export class VirtualTranscriptCard implements Component {
++	readonly entryId: string;
++	private inner: Component | undefined;
++	private readonly rehydrate: () => Component | undefined;
++	private cachedHeight: number;
++	private cachedWidth = 0;
++	private placeholderLines: readonly string[] | undefined;
++
++	constructor(entryId: string, initial: Component, rehydrate: () => Component | undefined, initialHeight = 1) {
++		this.entryId = entryId;
++		this.inner = initial;
++		this.rehydrate = rehydrate;
++		this.cachedHeight = Math.max(1, initialHeight);
++	}
++
++	get isDehydrated(): boolean {
++		return this.inner === undefined;
++	}
++
++	get hydratedComponent(): Component | undefined {
++		return this.inner;
++	}
++
++	get estimatedHeight(): number {
++		return this.cachedHeight;
++	}
++
++	dehydrate(): boolean {
++		if (this.inner === undefined) return false;
++		this.inner = undefined;
++		this.placeholderLines = undefined;
++		return true;
++	}
++
++	ensureHydrated(): Component | undefined {
++		if (this.inner === undefined) {
++			this.inner = this.rehydrate();
++			this.placeholderLines = undefined;
++		}
++		return this.inner;
++	}
++
++	setExpanded(expanded: boolean): void {
++		const target = this.inner as (Component & { setExpanded?: (value: boolean) => void }) | undefined;
++		if (target && typeof target.setExpanded === "function") {
++			target.setExpanded(expanded);
++		}
++	}
++
++	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
++		const target = this.ensureHydrated();
++		return target?.handleMouse?.(event);
++	}
++
++	invalidate(): void {
++		this.placeholderLines = undefined;
++		this.inner?.invalidate();
++	}
++
++	render(width: number): readonly string[] {
++		if (this.inner !== undefined) {
++			const lines = this.inner.render(width);
++			this.cachedWidth = width;
++			this.cachedHeight = lines.length;
++			return lines;
++		}
++		if (this.cachedWidth !== width) {
++			this.cachedWidth = width;
++			this.placeholderLines = undefined;
++		}
++		if (!this.placeholderLines || this.placeholderLines.length !== this.cachedHeight) {
++			this.placeholderLines = Array.from({ length: this.cachedHeight }, () => "");
++		}
++		return this.placeholderLines;
++	}
++}
++
++/**
++ * Transcript container that keeps the active tail and visible overscan window
++ * hydrated while dehydrating far-offscreen historical cards to placeholders.
++ */
++export class VirtualTranscriptContainer extends Container {
++	readonly viewportDependent = true;
++	private readonly getViewport: () => TranscriptViewportWindow | undefined;
++	private readonly activeTailCount: number;
++	private lastChildHeights = new WeakMap<Component, number>();
++
++	constructor(
++		getViewport: () => TranscriptViewportWindow | undefined,
++		activeTailCount = DEFAULT_ACTIVE_HYDRATED_TAIL,
++	) {
++		super();
++		this.getViewport = getViewport;
++		this.activeTailCount = Math.max(8, activeTailCount);
++	}
++
++	override render(width: number): readonly string[] {
++		const viewport = this.getViewport();
++		if (viewport) {
++			if (viewport.searchActive) {
++				for (const child of this.children) {
++					if (child instanceof VirtualTranscriptCard) child.ensureHydrated();
++				}
++			} else if (this.children.length > this.activeTailCount && viewport.viewportHeight > 0) {
++				const overscan = Math.max(viewport.viewportHeight * 2, MIN_OVERSCAN_LINES);
++				const winTop = Math.max(0, viewport.scrollTop - overscan);
++				const winBottom = viewport.scrollTop + viewport.viewportHeight + overscan;
++				const selRange = viewport.selectionRange;
++				const selMargin = Math.max(overscan, 128);
++				const selTop = selRange ? Math.max(0, selRange.startRow - selMargin) : -1;
++				const selBottom = selRange ? selRange.endRow + selMargin : -1;
++				const tailStart = this.children.length - this.activeTailCount;
++
++				let y = 0;
++				for (let i = 0; i < this.children.length; i++) {
++					const child = this.children[i]!;
++					const height =
++						child instanceof VirtualTranscriptCard
++							? child.estimatedHeight
++							: (this.lastChildHeights.get(child) ?? 1);
++					if (child instanceof VirtualTranscriptCard) {
++						const inViewport = y + height > winTop && y < winBottom;
++						const inSelection = selRange !== undefined && y + height > selTop && y < selBottom;
++						const inWindow = i >= tailStart || inViewport || inSelection;
++						if (inWindow) child.ensureHydrated();
++						else child.dehydrate();
++					}
++					y += height;
++				}
++			}
++		}
++
++		const lines = super.render(width);
++		// Record non-virtual child heights from rendered parts for accurate scroll offsets.
++		for (const child of this.children) {
++			if (!(child instanceof VirtualTranscriptCard)) {
++				this.lastChildHeights.set(child, child.render(width).length);
++			}
++		}
++		return lines;
++	}
++}
+diff --git a/packages/coding-agent/src/modes/interactive/interactive-mode.ts b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+index 39553f1..e2d418d 100644
+--- a/packages/coding-agent/src/modes/interactive/interactive-mode.ts
++++ b/packages/coding-agent/src/modes/interactive/interactive-mode.ts
+@@ -189,6 +189,7 @@ import {
+ import { ThemedText } from "./components/themed-text.ts";
+ import { ThinkingSelectorComponent } from "./components/thinking-selector.ts";
+ import { ToolExecutionComponent } from "./components/tool-execution.ts";
++import { VirtualTranscriptCard, VirtualTranscriptContainer } from "./components/virtual-transcript-card.ts";
+ import { TreeSelectorComponent } from "./components/tree-selector.ts";
+ import { TrustSelectorComponent } from "./components/trust-selector.ts";
+ import { UserMessageComponent } from "./components/user-message.ts";
+@@ -760,8 +761,11 @@ export class InteractiveMode {
+ 		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
+ 		this.headerContainer = new Container();
+ 		this.loadedResourcesContainer = new Container();
+-		this.chatContainer = new Container();
++		this.chatContainer = new VirtualTranscriptContainer(() => this.getTranscriptViewport());
+ 		this.documentContainer = new Container();
++		// Propagate viewport dependency to the ScrollView's direct document child so
++		// view-only scroll redraws re-invoke VirtualTranscriptContainer.render().
++		Object.assign(this.documentContainer, { viewportDependent: true });
+ 		this.documentContainer.addChild(this.headerContainer);
+ 		this.documentContainer.addChild(this.loadedResourcesContainer);
+ 		this.documentContainer.addChild(this.chatContainer);
+@@ -2603,11 +2607,28 @@ export class InteractiveMode {
+ 		this.ui.requestRender();
+ 	}
+ 
++	private getTranscriptViewport() {
++		const scrollView = this.transcriptScrollView;
++		if (!scrollView || scrollView.viewportHeight <= 0) return undefined;
++		const altScreen = this.renderer instanceof TuiAltScreen ? this.renderer : undefined;
++		return {
++			scrollTop: scrollView.scrollTop,
++			viewportHeight: scrollView.viewportHeight,
++			searchActive: altScreen?.isSearchActive ?? false,
++			selectionRange: altScreen?.getSelectionRowRange(scrollView),
++		};
++	}
++
++	private unwrapTranscriptChild(child: Component): Component | undefined {
++		return child instanceof VirtualTranscriptCard ? child.hydratedComponent : child;
++	}
++
+ 	private setHiddenThinkingLabel(label?: string): void {
+ 		this.hiddenThinkingLabel = label ?? this.defaultHiddenThinkingLabel;
+ 		for (const child of this.chatContainer.children) {
+-			if (child instanceof AssistantMessageComponent) {
+-				child.setHiddenThinkingLabel(this.hiddenThinkingLabel);
++			const target = this.unwrapTranscriptChild(child);
++			if (target instanceof AssistantMessageComponent) {
++				target.setHiddenThinkingLabel(this.hiddenThinkingLabel);
+ 			}
+ 		}
+ 		if (this.streamingComponent) {
+@@ -4240,7 +4261,17 @@ export class InteractiveMode {
+ 					options?.messageId,
+ 					options?.timestamp,
+ 				);
+-				this.chatContainer.addChild(assistantComponent);
++				const entryId = options?.messageId;
++				const ts = options?.timestamp;
++				if (entryId && this.sessionManager.getEntryMetadata(entryId)) {
++					this.chatContainer.addChild(
++						new VirtualTranscriptCard(entryId, assistantComponent, () =>
++							this.rehydrateAssistantMessage(entryId, ts),
++						),
++					);
++				} else {
++					this.chatContainer.addChild(assistantComponent);
++				}
+ 				break;
+ 			}
+ 			case "toolResult": {
+@@ -4253,13 +4284,65 @@ export class InteractiveMode {
+ 		}
+ 	}
+ 
++	private rehydrateAssistantMessage(entryId: string, timestamp?: string): Component | undefined {
++		const entry = this.sessionManager.getEntryForScan(entryId);
++		if (!entry) return undefined;
++		const message = sessionEntryToContextMessages(entry).find((m) => m.role === "assistant");
++		if (!message || message.role !== "assistant") return undefined;
++		return new AssistantMessageComponent(
++			message,
++			this.hideThinkingBlock,
++			this.getMarkdownThemeWithSettings(),
++			this.hiddenThinkingLabel,
++			this.outputPad,
++			this.getMarkdownTransformers(),
++			entryId,
++			timestamp ?? entry.timestamp,
++		);
++	}
++
++	private rehydrateToolExecution(
++		callEntryId: string,
++		toolCallId: string,
++		resultEntryId: string,
++	): Component | undefined {
++		const callEntry = this.sessionManager.getEntryForScan(callEntryId);
++		const resultEntry = this.sessionManager.getEntryForScan(resultEntryId);
++		if (!callEntry || !resultEntry) return undefined;
++		const assistant = sessionEntryToContextMessages(callEntry).find((m) => m.role === "assistant");
++		const toolResult = sessionEntryToContextMessages(resultEntry).find(
++			(m) => m.role === "toolResult" && m.toolCallId === toolCallId,
++		);
++		if (!assistant || assistant.role !== "assistant" || !toolResult || toolResult.role !== "toolResult") {
++			return undefined;
++		}
++		const callBlock = assistant.content.find((c) => c.type === "toolCall" && c.id === toolCallId);
++		if (!callBlock || callBlock.type !== "toolCall") return undefined;
++		const component = new ToolExecutionComponent(
++			callBlock.name,
++			callBlock.id,
++			callBlock.arguments,
++			{
++				showImages: this.settingsManager.getShowImages(),
++				imageWidthCells: this.settingsManager.getImageWidthCells(),
++				outputPad: this.outputPad,
++			},
++			this.getRegisteredToolDefinition(callBlock.name),
++			this.ui,
++			this.sessionManager.getCwd(),
++		);
++		component.setExpanded(this.toolOutputExpanded);
++		component.updateResult(toolResult);
++		return component;
++	}
++
+ 	private renderSessionItems(
+ 		items: readonly RenderSessionItem[],
+ 		messageMeta?: Map<AgentMessage, { id: string; timestamp: string }>,
+ 		options: { updateFooter?: boolean; populateHistory?: boolean } = {},
+ 	): void {
+ 		this.pendingTools.clear();
+-		const renderedPendingTools = new Map<string, ToolExecutionComponent>();
++		const renderedPendingTools = new Map<string, { component: ToolExecutionComponent; callEntryId?: string }>();
+ 		// Cache misses are not persisted, unlike successful cache-warming usage.
+ 		// Re-derive them and inject them after the assistant messages that paid for them.
+ 		const cacheMisses = this.settingsManager.getNotices().cacheMisses
+@@ -4325,7 +4408,7 @@ export class InteractiveMode {
+ 							}
+ 							component.updateResult({ content: [{ type: "text", text: errorMessage }], isError: true });
+ 						} else {
+-							renderedPendingTools.set(content.id, component);
++							renderedPendingTools.set(content.id, { component, callEntryId: meta?.id });
+ 						}
+ 					}
+ 				}
+@@ -4336,10 +4419,28 @@ export class InteractiveMode {
+ 				}
+ 			} else if (message.role === "toolResult") {
+ 				// Match tool results to pending tool components
+-				const component = renderedPendingTools.get(message.toolCallId);
+-				if (component) {
+-					component.updateResult(message);
++				const pending = renderedPendingTools.get(message.toolCallId);
++				if (pending) {
++					pending.component.updateResult(message);
+ 					renderedPendingTools.delete(message.toolCallId);
++					const resultEntryId = messageMeta?.get(message)?.id;
++					const callEntryId = pending.callEntryId;
++					if (
++						callEntryId &&
++						resultEntryId &&
++						this.sessionManager.getEntryMetadata(callEntryId) &&
++						this.sessionManager.getEntryMetadata(resultEntryId)
++					) {
++						const idx = this.chatContainer.children.indexOf(pending.component);
++						if (idx >= 0) {
++							const toolCallId = message.toolCallId;
++							this.chatContainer.children[idx] = new VirtualTranscriptCard(
++								resultEntryId,
++								pending.component,
++								() => this.rehydrateToolExecution(callEntryId, toolCallId, resultEntryId),
++							);
++						}
++					}
+ 				}
+ 			} else {
+ 				// All other messages use standard rendering
+@@ -4352,8 +4453,8 @@ export class InteractiveMode {
+ 			}
+ 		}
+ 
+-		for (const [toolCallId, component] of renderedPendingTools) {
+-			this.pendingTools.set(toolCallId, component);
++		for (const [toolCallId, pending] of renderedPendingTools) {
++			this.pendingTools.set(toolCallId, pending.component);
+ 		}
+ 		this.ui.requestRender();
+ 	}
+@@ -4874,8 +4975,9 @@ export class InteractiveMode {
+ 	/** Update rendered assistant messages without rebuilding live tool components. */
+ 	private updateThinkingBlockVisibility(): void {
+ 		for (const child of this.chatContainer.children) {
+-			if (child instanceof AssistantMessageComponent) {
+-				child.setHideThinkingBlock(this.hideThinkingBlock);
++			const target = this.unwrapTranscriptChild(child);
++			if (target instanceof AssistantMessageComponent) {
++				target.setHideThinkingBlock(this.hideThinkingBlock);
+ 			}
+ 		}
+ 		this.ui.requestRender();
+@@ -5263,16 +5365,18 @@ export class InteractiveMode {
+ 					onShowImagesChange: (enabled) => {
+ 						this.settingsManager.setShowImages(enabled);
+ 						for (const child of this.chatContainer.children) {
+-							if (child instanceof ToolExecutionComponent) {
+-								child.setShowImages(enabled);
++							const target = this.unwrapTranscriptChild(child);
++							if (target instanceof ToolExecutionComponent) {
++								target.setShowImages(enabled);
+ 							}
+ 						}
+ 					},
+ 					onImageWidthCellsChange: (width) => {
+ 						this.settingsManager.setImageWidthCells(width);
+ 						for (const child of this.chatContainer.children) {
+-							if (child instanceof ToolExecutionComponent) {
+-								child.setImageWidthCells(width);
++							const target = this.unwrapTranscriptChild(child);
++							if (target instanceof ToolExecutionComponent) {
++								target.setImageWidthCells(width);
+ 							}
+ 						}
+ 					},
+diff --git a/packages/tui/src/tui-alt-screen.ts b/packages/tui/src/tui-alt-screen.ts
+index 0b0d139..0706d01 100644
+--- a/packages/tui/src/tui-alt-screen.ts
++++ b/packages/tui/src/tui-alt-screen.ts
+@@ -574,6 +574,20 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
+ 		}
+ 	}
+ 
++	get isSearchActive(): boolean {
++		return this.activeSearch !== undefined;
++	}
++
++	getSelectionRowRange(scrollView?: ScrollView): { startRow: number; endRow: number } | undefined {
++		if (!this.selectionAnchor || !this.selectionFocus) return undefined;
++		if (this.selectionAnchor.scrollView !== this.selectionFocus.scrollView) return undefined;
++		if (scrollView !== undefined && this.selectionAnchor.scrollView !== scrollView) return undefined;
++		return {
++			startRow: Math.min(this.selectionAnchor.row, this.selectionFocus.row),
++			endRow: Math.max(this.selectionAnchor.row, this.selectionFocus.row),
++		};
++	}
++
+ 	private toggleSearch(): void {
+ 		if (this.activeSearch) {
+ 			this.closeSearch();

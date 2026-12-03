@@ -14,6 +14,9 @@ interface Component {
   children?: Component[];
   child?: Component;
   selfRenderContainer?: Component;
+  hydratedComponent?: Component | undefined;
+  ensureHydrated?(): Component | undefined;
+  dehydrate?(): boolean;
   isStreaming?: boolean;
 }
 interface Scroll extends Component {
@@ -60,6 +63,7 @@ function descendants(root: Component): Component[] {
     for (const child of node.children ?? []) visit(child);
     if (node.child) visit(node.child);
     if (node.selfRenderContainer) visit(node.selfRenderContainer);
+    if (node.hydratedComponent) visit(node.hydratedComponent);
   };
   visit(root);
   return result;
@@ -159,8 +163,17 @@ export class HistoryWindow {
     this.#prompts = [];
     const promptTypes = [this.promptHost?.UserMessageComponent, this.promptHost?.SkillInvocationMessageComponent]
       .filter(Type => typeof Type === "function");
+    const isTransparentContainer = (node: Component): boolean => {
+      if (node.constructor === this.container) return true;
+      return (
+        typeof this.container === "function" &&
+        node instanceof (this.container as new (...args: any[]) => Component) &&
+        Array.isArray(node.children) &&
+        node.viewportDependent === true
+      );
+    };
     const walk = (node: Component) => {
-      if (node.constructor !== this.container) {
+      if (!isTransparentContainer(node)) {
         if (promptTypes.some(Type => node instanceof Type)) this.#prompts.push({ component: node, index: this.#items.length });
         this.#items.push(node);
         return;
@@ -209,6 +222,7 @@ export class HistoryWindow {
     this.#blocks.delete(component);
     block.unwatch();
     releaseBlock(component);
+    component.dehydrate?.();
     this.#evictedBlocks++;
   }
 
@@ -231,6 +245,7 @@ export class HistoryWindow {
         return { rows: cached.rows, offset: cached.offset, height: cached.height, ...bounds };
     }
     cached?.unwatch();
+    component.ensureHydrated?.();
     const rows = component.render(width);
     this.#renderedBlocks++;
     Object.assign(this.#watch(component), { rows, offset: 0, height: rows.length });

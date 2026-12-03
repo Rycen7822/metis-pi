@@ -20,13 +20,14 @@ import { hasMetisHostSDK } from "../pi-sdk/host.ts";
 import { readHistoryEntries } from "../session-history.ts";
 import { readGoalConfig, type GoalConfig } from "./config.ts";
 import {
-  MAX_NESTED_CALL_METADATA, extractEvidenceWindow, hasNonTextContent, isToolResultFailed, toolResultDigest,
+  MAX_NESTED_CALL_METADATA, MAX_RECENT_TURNS, extractEvidenceWindow, hasNonTextContent, isToolResultFailed,
+  renderEvidencePacket, toolResultDigest, type EvidenceItem, type EvidenceWindow, type TurnEvidence,
 } from "./evidence.ts";
 import { DEFAULT_GATE_MAX_RETRIES, formatGateFailureFeedback, runQualityGates, type QualityGatesRun } from "./gates.ts";
 import { ToolCallLoopGuard, evaluateCrossTurnGuards, normalizeReasonKey } from "./guards.ts";
 import {
-  GOAL_JUDGE_FOLD_ENTRY, GOAL_JUDGE_TURN_ENTRY, JUDGE_FOLD_KEEP_RECENT, MAX_WAIT_SECONDS, createPiJudgeRunner,
-  draftGoalContract, evaluateGoalJudge, judgeArchivePath, resolveJudgeModel, restoreJudgeStream,
+  GOAL_JUDGE_FOLD_ENTRY, GOAL_JUDGE_TURN_ENTRY, JUDGE_FOLD_KEEP_RECENT, MAX_JUDGE_TURNS_IN_MEMORY, MAX_WAIT_SECONDS,
+  createPiJudgeRunner, draftGoalContract, evaluateGoalJudge, judgeArchivePath, resolveJudgeModel, restoreJudgeStream,
   type JudgeSessionRunner, type JudgeStreamState, type JudgeTurnMode, type JudgeTurnRecord,
 } from "./judge.ts";
 import {
@@ -62,6 +63,7 @@ interface PersistedGoalState {
 export interface GoalRuntimeOptions {
   readonly judgeRunner?: JudgeSessionRunner;
   readonly configOverride?: Partial<GoalConfig>;
+  readonly agentDir?: string;
 }
 
 const GoalParams = Type.Object({
@@ -278,7 +280,7 @@ function formatJudgeCompactLine(record: JudgeTurnRecord): string {
 export function createGoalExtension(options: GoalRuntimeOptions = {}) {
   return function goalExtension(pi: ExtensionAPI) {
     if (!hasMetisHostSDK()) return;
-    const baseConfig = readGoalConfig(getAgentDir());
+    const baseConfig = readGoalConfig(options.agentDir ?? getAgentDir());
     const config: GoalConfig = {
       ...baseConfig,
       ...options.configOverride,
@@ -334,6 +336,15 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     }>();
     const nonCodemodeRoots = new Set<string>();
     const sessionResultDigests = new Map<string, string>();
+    let evidenceScanCache: {
+      evidenceCursor: string | undefined;
+      lastRefIndex: number;
+      lastRefId: string | undefined;
+      totalTurns: number;
+      latestUserMessage?: string;
+      recentTurns: TurnEvidence[];
+      recentItems: EvidenceItem[];
+    } | undefined;
     let waitTimer: ReturnType<typeof setTimeout> | undefined;
     let parkedSubagentCount = 0;
     let statusTimer: ReturnType<typeof setInterval> | undefined;
@@ -350,31 +361,93 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       }
     }
 
-    function readPostCursorBranchEntries(ctx: ExtensionContext, evidenceCursor?: string): SessionEntry[] {
+    function readBranchEntriesFrom(
+      ctx: ExtensionContext,
+      refs: ReturnType<ExtensionContext["sessionManager"]["getBranchMetadata"]>,
+      startIndex: number,
+    ): SessionEntry[] {
+      const sm = ctx.sessionManager as unknown as {
+        getEntryForScan?: (id: string) => SessionEntry | undefined;
+        getEntry?: (id: string) => SessionEntry | undefined;
+      };
+      const readEntry = typeof sm.getEntryForScan === "function"
+        ? (id: string) => sm.getEntryForScan!(id)
+        : (id: string) => sm.getEntry?.(id);
+      const entries: SessionEntry[] = [];
+      for (let i = startIndex; i < refs.length; i++) {
+        const ref = refs[i]!;
+        if (ref.type !== "message" && ref.type !== "custom_message") continue;
+        const entry = readEntry(ref.id);
+        if (entry) entries.push(entry);
+      }
+      return entries;
+    }
+
+    function readEvidenceWindow(ctx: ExtensionContext, evidenceCursor?: string): EvidenceWindow {
       try {
         const refs = ctx.sessionManager.getBranchMetadata();
+        const cache = evidenceScanCache;
+        const canIncremental = cache !== undefined
+          && cache.evidenceCursor === evidenceCursor
+          && cache.lastRefIndex >= 0
+          && cache.lastRefIndex < refs.length
+          && refs[cache.lastRefIndex]?.id === cache.lastRefId;
+        if (canIncremental) {
+          const deltaEntries = readBranchEntriesFrom(ctx, refs, cache.lastRefIndex + 1);
+          const firstMessageRole = deltaEntries[0]?.type === "message"
+            ? (deltaEntries[0].message as { role?: string } | undefined)?.role
+            : undefined;
+          if (firstMessageRole !== "toolResult") {
+            const delta = extractEvidenceWindow(deltaEntries, undefined, sessionResultDigests, cache.totalTurns);
+            const recentTurns = [...cache.recentTurns, ...delta.recentTurns].slice(-MAX_RECENT_TURNS);
+            const deltaItems = delta.items.filter(item => item.proofKind !== "goal_runtime");
+            const recentItems = [...cache.recentItems, ...deltaItems].slice(-10);
+            const latestUserMessage = delta.latestUserMessage ?? cache.latestUserMessage;
+            const latestTurn = recentTurns.at(-1);
+            const totalTurns = delta.recentTurns.length > 0
+              ? delta.recentTurns.at(-1)!.turnIndex
+              : cache.totalTurns;
+            evidenceScanCache = {
+              evidenceCursor,
+              lastRefIndex: refs.length - 1,
+              lastRefId: refs.at(-1)?.id,
+              totalTurns,
+              latestUserMessage,
+              recentTurns,
+              recentItems,
+            };
+            return {
+              cursorFound: true,
+              latestEntryId: refs.at(-1)?.id,
+              latestUserMessage,
+              recentTurns,
+              latestTurn,
+              items: recentItems,
+              renderedPacket: renderEvidencePacket({ latestUserMessage, recentTurns, latestTurn, items: recentItems }),
+            };
+          }
+        }
         let startIndex = 0;
         if (evidenceCursor) {
           const idx = refs.findIndex(ref => ref.id === evidenceCursor);
           if (idx >= 0) startIndex = idx + 1;
         }
-        const sm = ctx.sessionManager as unknown as {
-          getEntryForScan?: (id: string) => SessionEntry | undefined;
-          getEntry?: (id: string) => SessionEntry | undefined;
+        const entries = readBranchEntriesFrom(ctx, refs, startIndex);
+        const full = extractEvidenceWindow(entries, undefined, sessionResultDigests);
+        const recentItems = full.items.filter(item => item.proofKind !== "goal_runtime").slice(-10);
+        evidenceScanCache = {
+          evidenceCursor,
+          lastRefIndex: refs.length - 1,
+          lastRefId: refs.at(-1)?.id,
+          totalTurns: full.recentTurns.at(-1)?.turnIndex ?? 0,
+          latestUserMessage: full.latestUserMessage,
+          recentTurns: [...full.recentTurns],
+          recentItems,
         };
-        const readEntry = typeof sm.getEntryForScan === "function"
-          ? (id: string) => sm.getEntryForScan!(id)
-          : (id: string) => sm.getEntry?.(id);
-        const entries: SessionEntry[] = [];
-        for (let i = startIndex; i < refs.length; i++) {
-          const ref = refs[i]!;
-          if (ref.type !== "message" && ref.type !== "custom_message") continue;
-          const entry = readEntry(ref.id);
-          if (entry) entries.push(entry);
-        }
-        return entries;
+        return full;
       } catch {
-        return [];
+        evidenceScanCache = undefined;
+        return extractEvidenceWindow([], undefined, sessionResultDigests);
       }
     }
 
@@ -849,12 +922,17 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       pendingNestedMeta.clear();
       nonCodemodeRoots.clear();
       sessionResultDigests.clear();
+      evidenceScanCache = undefined;
       loopGuard.reset();
     }
 
     function reconstructState(ctx: ExtensionContext): void {
       resetRuntimeState();
-      const customEntries = [...readHistoryEntries(ctx.sessionManager, "branch", entry => entry.type === "custom")];
+      const customEntries = [
+        ...readHistoryEntries(ctx.sessionManager, "branch", entry => entry.type === "custom", {
+          cacheAdmission: "bypass",
+        }),
+      ];
       state.restore(customEntries);
       planStore.restore(customEntries, state.current?.id);
       judgeStream = state.current
@@ -1341,8 +1419,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       }
 
       // 3. Extract post-evidenceCursor provenance window & evaluate cross-turn anti-loop guards.
-      const postCursorEntries = readPostCursorBranchEntries(ctx, goal.evidenceCursor);
-      const evidence = extractEvidenceWindow(postCursorEntries, undefined, sessionResultDigests);
+      const evidence = readEvidenceWindow(ctx, goal.evidenceCursor);
       const recentContinueReasons: string[] = [];
       for (let i = judgeStream.turns.length - 1; i >= 0; i--) {
         const turn = judgeStream.turns[i]!;
@@ -1536,6 +1613,9 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       }
       judgeStream.turns.push(result.record);
       judgeStream.allTurns.push(result.record);
+      if (judgeStream.allTurns.length > MAX_JUDGE_TURNS_IN_MEMORY) {
+        judgeStream.allTurns.splice(0, judgeStream.allTurns.length - MAX_JUDGE_TURNS_IN_MEMORY);
+      }
       pi.appendEntry(GOAL_JUDGE_TURN_ENTRY, result.record);
       emitJudgeSummaryMessage(result.record);
 
@@ -1655,8 +1735,20 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       flushFreshContinuation(ctx);
     });
 
+    const isGoalProjectedMessage = (message: unknown): boolean => {
+      const customType = (message as { customType?: string }).customType;
+      return customType === UI_MESSAGE_TYPE
+        || customType === JUDGE_SUMMARY_MESSAGE_TYPE
+        || customType === LIVE_CONTEXT_MESSAGE_TYPE
+        || customType === EDIT_AUTHORIZATION_MESSAGE_TYPE
+        || customType === RESUME_AUTHORIZATION_MESSAGE_TYPE;
+    };
+
     const projectMessages = <T>(messages: T[], appendLiveTail: boolean): T[] => {
       const goal = state.current;
+      if (!messages.some(isGoalProjectedMessage)) {
+        if (!appendLiveTail || goal?.status !== "active") return messages;
+      }
       const filtered = messages.filter(message => {
         const msg = message as {
           customType?: string;

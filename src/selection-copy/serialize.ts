@@ -95,13 +95,17 @@ export class SelectionSerializer {
   serialize(frame: LayoutFrameLike, selection: SelectionSpec): SerializeResult {
     const anchor = this.#anchorFor(frame, selection.scrollView);
     if (anchor === undefined) return { text: "", mappedRows: 0, nativeRows: 1 };
+    const contentSpace = selection.scrollView !== undefined;
+    const minSubtreeRow = contentSpace ? selection.startRow + anchor.y : selection.startRow;
+    const maxSubtreeRow = contentSpace ? selection.endRow + anchor.y : selection.endRow;
+    const leafBoxes = this.#collectLeafBoxes(frame.root, minSubtreeRow, maxSubtreeRow);
     const parts: string[] = [];
     let previousHadText = false;
     let mappedRows = 0;
     let nativeRows = 0;
     for (let row = selection.startRow; row <= selection.endRow; row++) {
       const columns = selection.columnsFor(row);
-      const { pieces, soft, bridge, native } = this.#rowPieces(frame, row, columns, selection, anchor);
+      const { pieces, soft, bridge, native } = this.#rowPieces(leafBoxes, row, columns, selection, anchor);
       const text = pieces.join("");
       if (text.length > 0) {
         // Soft join decided by THIS row's product; the bridge is the
@@ -131,7 +135,7 @@ export class SelectionSerializer {
   }
 
   #rowPieces(
-    frame: LayoutFrameLike,
+    leafBoxes: readonly LayoutBoxLike[],
     row: number,
     columns: { start: number; end: number },
     selection: SelectionSpec,
@@ -140,7 +144,7 @@ export class SelectionSerializer {
     const pieces: string[] = [];
     let soft = true;
     let bridge = "";
-    const owners = this.#ownershipFor(frame, row, anchor, selection.scrollView !== undefined, columns.end);
+    const owners = this.#ownershipFor(leafBoxes, row, anchor, selection.scrollView !== undefined, columns.end);
     let native = false;
     let runStart = columns.start;
     let runHit = owners[columns.start];
@@ -221,12 +225,30 @@ export class SelectionSerializer {
     return undefined;
   }
 
+  #collectLeafBoxes(root: LayoutBoxLike, minRow: number, maxRow: number): LayoutBoxLike[] {
+    const boxes: LayoutBoxLike[] = [];
+    const visit = (box: LayoutBoxLike): void => {
+      if (
+        box.lines !== undefined &&
+        box.rect.y <= maxRow &&
+        box.rect.y + box.rect.height > minRow &&
+        box.clip.y <= maxRow &&
+        box.clip.y + box.clip.height > minRow
+      ) {
+        boxes.push(box);
+      }
+      for (const child of box.children) visit(child);
+    };
+    visit(root);
+    return boxes;
+  }
+
   /** Which leaf owns each column (compositor semantics: later paints win).
    * Box rects/clips are screen-space even inside a scrolled subtree, so the
    * content origin's x/y come out when converting the content-space row and
    * clip range. */
   #ownershipFor(
-    frame: LayoutFrameLike,
+    leafBoxes: readonly LayoutBoxLike[],
     row: number,
     anchor: { x: number; y: number },
     contentSpace: boolean,
@@ -234,7 +256,7 @@ export class SelectionSerializer {
   ): (LeafHit | undefined)[] {
     const cells: (LeafHit | undefined)[] = new Array(maxCol).fill(undefined);
     const subtreeRow = contentSpace ? row + anchor.y : row;
-    const visit = (box: LayoutBoxLike): void => {
+    for (const box of leafBoxes) {
       if (
         box.lines !== undefined &&
         subtreeRow >= box.rect.y &&
@@ -250,9 +272,7 @@ export class SelectionSerializer {
           for (let col = from; col < to; col++) cells[col] = hit;
         }
       }
-      for (const child of box.children) visit(child);
-    };
-    visit(frame.root);
+    }
     return cells;
   }
 

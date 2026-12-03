@@ -478,7 +478,7 @@ function wrapSubLine(
       bridgeAccum += token.graphemes.map(g => g.text).join("");
     } else {
       styled += token.styled;
-      graphemes = graphemes.concat(token.graphemes);
+      graphemes.push(...token.graphemes);
       widthSoFar += token.width;
     }
     for (const code of codes) tracker.process(code);

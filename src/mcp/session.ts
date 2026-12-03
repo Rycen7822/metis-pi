@@ -12,6 +12,30 @@ import { CatalogCache, emptyCatalog, type Catalog } from "./catalog.ts";
 import { McpCredentials, createAuth } from "./auth.ts";
 import { canonical, expandHome, resolveValues, serverCwd, type McpPolicy } from "./config.ts";
 
+const canonicalObjectCache = new WeakMap<object, string>();
+
+function cachedCanonical(value: unknown): string {
+  if (!value || typeof value !== "object") return canonical(value);
+  let cached = canonicalObjectCache.get(value);
+  if (cached === undefined) {
+    cached = canonical(value);
+    canonicalObjectCache.set(value, cached);
+  }
+  return cached;
+}
+
+function hashProcessEnv(hash: ReturnType<typeof createHash>): void {
+  const keys = Object.keys(process.env).sort();
+  for (const key of keys) {
+    const val = process.env[key];
+    if (val === undefined) continue;
+    hash.update(key);
+    hash.update("=");
+    hash.update(val);
+    hash.update("\0");
+  }
+}
+
 export class McpServerSession {
   catalog: Catalog = emptyCatalog();
   cached = false;
@@ -67,8 +91,11 @@ export class McpServerSession {
     let values: unknown;
     try { values = resolveValues("url" in config ? config.headers : config.env, false); }
     catch { values = "dynamic"; }
-    const scope = createHash("sha256").update(canonical({ authorization, values, commandIdentity: this.commandIdentity,
-      environment: process.env })).digest("hex");
+    const scopeHash = createHash("sha256")
+      .update(canonical({ authorization, values, commandIdentity: this.commandIdentity }))
+      .update("\0");
+    hashProcessEnv(scopeHash);
+    const scope = scopeHash.digest("hex");
     return { scope, key: this.cache.fingerprint(this.entry, this.cwd, this.context().isProjectTrusted(), authorization) };
   }
   async restore(): Promise<boolean> {
@@ -318,8 +345,8 @@ export class McpServerSession {
           if (
             !live || this.client !== client || this.catalogRevision !== this.discovery ||
             scope !== this.scope ||
-            canonical(live.inputSchema) !== canonical(tool.inputSchema) ||
-            canonical(live.annotations) !== canonical(tool.annotations)
+            (live.inputSchema !== tool.inputSchema && cachedCanonical(live.inputSchema) !== cachedCanonical(tool.inputSchema)) ||
+            (live.annotations !== tool.annotations && cachedCanonical(live.annotations) !== cachedCanonical(tool.annotations))
           )
             throw new Error("MCP directory changed; use the updated tool definition and retry");
           return live;

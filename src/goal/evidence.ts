@@ -44,7 +44,7 @@ export interface EvidenceWindow {
 
 const MAX_EXCERPT_CHARS = 1_000;
 const MAX_PACKET_CHARS = 12_000;
-const MAX_RECENT_TURNS = 8;
+export const MAX_RECENT_TURNS = 8;
 const MAX_RESULT_DIGEST_CACHE = 512;
 /** Matches Pi SDK's NESTED_CALL_LIMITS.maxCalls so nested metadata never silently drops recorded calls. */
 export const MAX_NESTED_CALL_METADATA = 256;
@@ -264,6 +264,7 @@ export function extractEvidenceWindow(
   entries: readonly SessionEntry[],
   evidenceCursor?: string,
   digestCache?: Map<string, string>,
+  turnIndexOffset = 0,
 ): EvidenceWindow {
   let startIndex = 0;
   let cursorFound = !evidenceCursor;
@@ -299,7 +300,7 @@ export function extractEvidenceWindow(
     const hasRealProgress = hasRealTools && !isOnlyFailedExec
       || (realTools.length === 0 && text.length > 0 && flattenedTools.length === 0);
     turns.push({
-      turnIndex: turns.length + 1,
+      turnIndex: turnIndexOffset + turns.length + 1,
       entryIds: [...currentTurnEntries],
       assistantText: compactText(text, 1_200),
       tools: flattenedTools,
@@ -495,7 +496,7 @@ export function extractEvidenceWindow(
   };
 }
 
-function renderEvidencePacket(data: {
+export function renderEvidencePacket(data: {
   readonly latestUserMessage?: string;
   readonly recentTurns: readonly TurnEvidence[];
   readonly latestTurn?: TurnEvidence;

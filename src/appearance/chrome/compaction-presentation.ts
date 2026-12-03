@@ -1,10 +1,12 @@
+import { createHash } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readHistoryEntries } from "../../session-history.ts";
 import { patchHostPrototype, type HostPatch } from "../../presentation/host-patch.ts";
 
 interface Summary { summary: string; tokensBefore: number; timestamp: number }
 interface Header { title: string; subtitle?: string }
-interface Entry extends Summary { id: string; input: number | undefined }
+interface Entry { id: string; summaryHash: string; summaryLength: number; tokensBefore: number; timestamp: number; input: number | undefined }
+const hashSummary = (text: string) => createHash("sha256").update(text).digest("hex");
 
 /** Pi input excludes cached input. All-zero normalized usage may mean it was omitted. */
 function requestInput(usage: unknown): number | undefined {
@@ -49,15 +51,20 @@ export function registerCompactionPresentation(pi: Pick<ExtensionAPI, "on">, opt
     entries = [];
     live = undefined;
     try {
-      for (const entry of readHistoryEntries(ctx.sessionManager, "branch", reference => reference.type === "compaction")) {
+      for (const entry of readHistoryEntries(ctx.sessionManager, "branch",
+        reference => reference.type === "compaction", { cacheAdmission: "bypass" })) {
         if (entry.type !== "compaction") continue;
-        entries.push({ id: entry.id, summary: entry.summary, tokensBefore: entry.tokensBefore,
-          timestamp: Date.parse(entry.timestamp), input: requestInput(entry.usage) });
+        entries.push({ id: entry.id, summaryHash: hashSummary(entry.summary), summaryLength: entry.summary.length,
+          tokensBefore: entry.tokensBefore, timestamp: Date.parse(entry.timestamp), input: requestInput(entry.usage) });
       }
     } catch { /* Missing metadata never turns an estimate into reported usage. */ }
   };
   const inputFor = (message: Summary): number | undefined => {
-    const matches = entries.filter(e => e.summary === message.summary && e.tokensBefore === message.tokensBefore);
+    const length = message.summary.length;
+    const candidates = entries.filter(e => e.summaryLength === length && e.tokensBefore === message.tokensBefore);
+    if (!candidates.length) return undefined;
+    const digest = hashSummary(message.summary);
+    const matches = candidates.filter(e => e.summaryHash === digest);
     const exact = matches.filter(e => e.timestamp === message.timestamp);
     if (exact.length) return exact.length === 1 ? exact[0]?.input : undefined;
     // The native live card has a fresh timestamp. Only a unique freshly observed

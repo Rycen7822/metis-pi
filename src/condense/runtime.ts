@@ -87,6 +87,21 @@ import {
   METIS_EVENTS, isBeforeRemoteCompactRequest, isCondenseMaintenanceRequest, isCondenseProjectRequest, type CondenseContextUsage,
 } from "../collaboration.ts";
 
+const ARCHIVED_RELEASE_MIN_CHARS = 4096;
+
+function estimateToolResultChars(msg: any): number {
+  let total = 0;
+  if (Array.isArray(msg.content)) {
+    for (const block of msg.content) {
+      if (!block || typeof block !== "object") continue;
+      if (typeof block.text === "string") total += block.text.length;
+      else if (typeof block.data === "string") total += block.data.length;
+    }
+  }
+  if (msg.details !== undefined) total += 1024;
+  return total;
+}
+
 const EMPTY_METRICS_SNAPSHOT: ContextMetricsSnapshot = { openCycleThinkingTokens: 0, largestChainSharePct: 0, frontierGapTokens: 0 };
 type NativeProjection = ReturnType<ExtensionContext["sessionManager"]["buildSessionProjection"]>;
 const MESSAGE_SOURCES = { entries: "message-sources" } as const;
@@ -663,7 +678,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       messages, diagnostics, select: async entry => {
         const keys = entry.droppedOccurrenceKeys ?? entry.droppedToolCallIds;
         if (indexer.getOwnedSummaryText(keys) === null || !singleSummaryCurrent(entry, ctx)) return;
-        if (keys.some(key => { const record = indexer.getRecord(key);
+        if (keys.some(key => { const record = indexer.getProjectionEvidence(key);
           return !record || record.metadataUnavailable || record.archiveComplete === false; })) return;
         const raw = ctx.sessionManager.buildSessionProjection(MESSAGE_SOURCES).messages;
         if (!resolveRange(entry, raw)) return; // A preview final is not a persistence receipt.
@@ -1874,10 +1889,12 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     bootTimer = undefined;
     try { projectionContext?.ui.setWidget("pruner-boot", undefined); } catch { /* Previous UI may be gone. */ }
   };
+  const releasedToolResults = new Map<string, { deltaChars: number; stubText: string; entryId?: string }>();
   const restore = (ctx: ExtensionContext) => {
     resetProjectedUsage();
     journalManager = ctx.sessionManager;
     jsonSizes.clear();
+    releasedToolResults.clear();
     resetNested();
     occ.restore(ctx);
     restoreArguments(ctx);
@@ -2029,6 +2046,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     // Late flushes must not rearm work for the discarded window.
     pendingCount = 0;
     jsonSizes.clear();
+    releasedToolResults.clear();
     queuedSummaryKeys.clear();
     tokenEstimator.clear();
     deferredFinal = undefined;
@@ -2111,7 +2129,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
           const deferred = occ.deferLocal(ctx) || nativeDeferred;
           if (nativeDeferred || occ.isCapacityWaiting()) {
             for (const call of capturedBatch.toolCalls) {
-              if (!call.outputArchive || indexer.getRecord(occKey(call.toolCallId, call.resultTimestamp))) continue;
+              if (!call.outputArchive || indexer.hasRecord(occKey(call.toolCallId, call.resultTimestamp))) continue;
               const archive = { sessionDir: ctx.sessionManager.getSessionDir(), sessionId: ctx.sessionManager.getSessionId(),
                 appendEntry: appendArchive };
               await archiveToolOutput(call, archive);
@@ -2924,7 +2942,94 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     assertCurrent(version);
     if (signal?.aborted) return;
     const source = readSourceEdits(ctx, projection);
-    const messages = withDurableSummaries(event.messages, ctx, ctx.model?.api, false, source);
+    let baseMessages: any[] = event.messages;
+    if (releasedToolResults.size > 0) {
+      const enabled = currentConfig.value.enabled;
+      const protection = effectiveProtection();
+      const inGrace = enabled ? inGraceRecoveryToolCallIds(event.messages, currentConfig.value.recoveryGraceTurns) : undefined;
+      const keysToRestore = new Set<string>();
+      for (const key of releasedToolResults.keys()) {
+        if (!enabled) {
+          keysToRestore.add(key);
+          continue;
+        }
+        const bareId = bareToolCallId(key);
+        if (source.editedToolIds.has(bareId) || inGrace?.has(key)) {
+          keysToRestore.add(key);
+          continue;
+        }
+        const lookupKey = indexer.isSummarized(key)
+          ? key
+          : indexer.hasLegacyBareRecord(bareId) ? bareId : undefined;
+        const record = lookupKey !== undefined ? indexer.getProjectionEvidence(lookupKey) : undefined;
+        if (
+          !record || record.archiveOnly || record.metadataUnavailable ||
+          isProtected(record.toolName, { path: record.argumentPath }, protection)
+        ) {
+          keysToRestore.add(key);
+        }
+      }
+      if (keysToRestore.size > 0) {
+        const restoredByKey = new Map<string, any>();
+        for (const candidate of projection.messages as any[]) {
+          if (candidate?.role !== "toolResult") continue;
+          const candKey = typeof candidate.timestamp === "number"
+            ? occKey(candidate.toolCallId, candidate.timestamp)
+            : candidate.toolCallId;
+          if (keysToRestore.has(candKey) && !restoredByKey.has(candKey)) {
+            restoredByKey.set(candKey, candidate);
+          }
+        }
+        if (restoredByKey.size < keysToRestore.size) {
+          for (const key of keysToRestore) {
+            if (restoredByKey.has(key)) continue;
+            const entryId = releasedToolResults.get(key)?.entryId;
+            if (!entryId) continue;
+            const entry = ctx.sessionManager.getEntryForScan(entryId);
+            if (!entry) continue;
+            for (const candidate of projectBranchMessages([entry]) as any[]) {
+              if (candidate?.role !== "toolResult") continue;
+              const candKey = typeof candidate.timestamp === "number"
+                ? occKey(candidate.toolCallId, candidate.timestamp)
+                : candidate.toolCallId;
+              if (candKey === key) {
+                restoredByKey.set(key, candidate);
+                break;
+              }
+            }
+          }
+        }
+        if (restoredByKey.size > 0) {
+          const restorations: { toolCallId: string; timestamp?: number; message: any }[] = [];
+          baseMessages = (event.messages as any[]).map((msg) => {
+            if (msg?.role !== "toolResult") return msg;
+            const key = typeof msg.timestamp === "number" ? occKey(msg.toolCallId, msg.timestamp) : msg.toolCallId;
+            const released = releasedToolResults.get(key);
+            if (!released || !keysToRestore.has(key)) return msg;
+            releasedToolResults.delete(key);
+            // Only overwrite if `event.messages` still holds our stub; keep newer edits intact.
+            const stillStub =
+              Array.isArray(msg.content) &&
+              msg.content.length === 1 &&
+              msg.content[0]?.type === "text" &&
+              msg.content[0].text === released.stubText;
+            if (!stillStub) return msg;
+            const original = restoredByKey.get(key);
+            if (!original) return msg;
+            restorations.push({
+              toolCallId: msg.toolCallId,
+              timestamp: typeof msg.timestamp === "number" ? msg.timestamp : undefined,
+              message: original,
+            });
+            return original;
+          });
+          if (restorations.length > 0) {
+            pi.restoreArchivedToolResults?.(restorations);
+          }
+        }
+      }
+    }
+    const messages = withDurableSummaries(baseMessages, ctx, ctx.model?.api, false, source);
     const result = projectContext(messages, ctx.model?.api, { ctx, source });
     if (messages !== event.messages) result.changed = true;
     requestRevision = revision;
@@ -2935,7 +3040,66 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     } : undefined;
     occ.observeRequest(result.messages);
     const measured = result.measure?.();
-    if (measured) statsAccum.setLiveReclaim(measured.beforeChars, measured.afterChars);
+    if (measured) {
+      let releasedDelta = 0;
+      if (releasedToolResults.size > 0) {
+        for (const msg of baseMessages as any[]) {
+          if (msg?.role !== "toolResult") continue;
+          const key = typeof msg.timestamp === "number" ? occKey(msg.toolCallId, msg.timestamp) : msg.toolCallId;
+          releasedDelta += releasedToolResults.get(key)?.deltaChars ?? 0;
+        }
+      }
+      statsAccum.setLiveReclaim(measured.beforeChars + releasedDelta, measured.afterChars);
+    }
+    if (currentConfig.value.enabled && typeof pi.releaseArchivedToolResults === "function") {
+      const keptRefs = new Set<unknown>(result.messages);
+      const projectedStubByKey = new Map<string, string | null>();
+      for (const msg of result.messages as any[]) {
+        if (msg?.role !== "toolResult") continue;
+        const key = typeof msg.timestamp === "number" ? occKey(msg.toolCallId, msg.timestamp) : msg.toolCallId;
+        const stub = Array.isArray(msg.content) && msg.content.length === 1 && msg.content[0]?.type === "text"
+          && typeof msg.content[0].text === "string" && msg.content[0].text.length < 2048
+          ? msg.content[0].text : null;
+        projectedStubByKey.set(key, stub);
+      }
+      const protection = effectiveProtection();
+      const replacements: { toolCallId: string; timestamp?: number; stubText: string }[] = [];
+      let entryIdByKey: Map<string, string> | undefined;
+      for (const msg of baseMessages as any[]) {
+        if (msg?.role !== "toolResult" || keptRefs.has(msg)) continue;
+        const rawChars = estimateToolResultChars(msg);
+        if (rawChars < ARCHIVED_RELEASE_MIN_CHARS) continue;
+        const key = typeof msg.timestamp === "number" ? occKey(msg.toolCallId, msg.timestamp) : msg.toolCallId;
+        if (projectedStubByKey.get(key) === null) continue;
+        const lookupKey = indexer.isSummarized(key)
+          ? key
+          : indexer.hasLegacyBareRecord(msg.toolCallId) ? msg.toolCallId : undefined;
+        if (lookupKey === undefined) continue;
+        const record = indexer.getProjectionEvidence(lookupKey);
+        if (!record || record.archiveOnly || record.metadataUnavailable || record.archiveComplete === false) continue;
+        if (isProtected(record.toolName, { path: record.argumentPath }, protection)) continue;
+        const ref = indexer.getShortRefForToolCallId(lookupKey) ?? lookupKey;
+        const stubText = projectedStubByKey.get(key) ?? toolResultStub(msg, record, ref).content?.[0]?.text;
+        if (typeof stubText !== "string" || stubText.length >= rawChars) continue;
+        if (!entryIdByKey) {
+          entryIdByKey = new Map<string, string>();
+          for (const entry of projection.entries) {
+            for (const em of entry.messages as any[]) {
+              if (em?.role !== "toolResult") continue;
+              const ek = typeof em.timestamp === "number" ? occKey(em.toolCallId, em.timestamp) : em.toolCallId;
+              entryIdByKey.set(ek, entry.sourceEntry.id);
+            }
+          }
+        }
+        replacements.push({
+          toolCallId: msg.toolCallId,
+          timestamp: typeof msg.timestamp === "number" ? msg.timestamp : undefined,
+          stubText,
+        });
+        releasedToolResults.set(key, { deltaChars: rawChars - stubText.length, stubText, entryId: entryIdByKey.get(key) });
+      }
+      if (replacements.length > 0) pi.releaseArchivedToolResults(replacements);
+    }
     updatePruneStatus(ctx);
     return result.changed ? { messages: result.messages } : undefined;
   });
@@ -3007,6 +3171,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       contextMetrics.clear();
       jsonSizes.clear();
       maintenanceNext = undefined; maintenanceAbort?.abort(); tokenEstimator.clear(); sharedValidations.clear();
+      indexer.releaseNativeState();
       activeFlushAbort?.abort();
       clearBoot();
       resetNested();

@@ -25,15 +25,22 @@ import { captureUnindexedBatchesFromSession } from "./batch-capture.ts";
 import { setImmediate } from "node:timers/promises";
 import { hashToolResult } from "./content-hash.ts";
 import { occKey, parseOccKey } from "./occurrence-key.ts";
+import { existsSync } from "node:fs";
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import { applySpill, blobDirFor, blobPathFor } from "./spill.ts";
+import { detachString } from "../detach-string.ts";
+import {
+  closeCondenseSession,
+  syncCondenseJsonl,
+  type CondenseSyncJsonlResponse,
+} from "./native-engine.ts";
 
 type DirectoryMetadata = Pick<ToolCallRecord, "toolCallId" | "resultTimestamp" | "archiveOnly" | "contentHash"
   | "toolName" | "parentToolCallId" | "isError" | "metadataUnavailable" | "spillPath" | "archiveComplete" | "archiveSource">;
 function argumentPreview(args: unknown): string {
   const json = JSON.stringify(args) ?? "";
   // Copy bounded UTF-16 units: a sliced preview must not retain its large backing string.
-  return json.length <= 256 ? json : Buffer.from(json.slice(0, 256), "utf16le").toString("utf16le");
+  return json.length <= 256 ? json : detachString(json.slice(0, 256));
 }
 function directoryMetadata(record: DirectoryMetadata): DirectoryMetadata {
   const { toolCallId, resultTimestamp, archiveOnly, contentHash, toolName, parentToolCallId,
@@ -88,9 +95,11 @@ export class ToolCallIndexer {
    * `registerSummaryBody` after a successful flush.
    */
   private summaryBodies: Array<{ toolCallIds: string[]; text: string }> = [];
+  private summaryIndicesByKey = new Map<string, number[]>();
   private seenSummaryEntries = new Set<string>();
   private summaryCursor?: SessionEntryReference;
   private chainRegistry = new Map<string, ChainCompressionEntry>();
+  private nativeSessionKey?: string;
 
   /** Rebuild a directory, never retain all historical args/results in the extension. */
   reconstructFromSession(ctx: ExtensionContext): void {
@@ -101,6 +110,32 @@ export class ToolCallIndexer {
 
   async reconstructFromSessionAsync(ctx: ExtensionContext, assertValid: () => void): Promise<void> {
     const next = new ToolCallIndexer();
+    const sessionFile = typeof ctx.sessionManager.getSessionFile === "function"
+      ? ctx.sessionManager.getSessionFile()
+      : undefined;
+    const leafId = ctx.sessionManager.getLeafId();
+    const isOverriddenScan = Object.prototype.hasOwnProperty.call(ctx.sessionManager, "getEntryForScan");
+    if (sessionFile && leafId && !isOverriddenScan && existsSync(sessionFile)) {
+      const snap = await syncCondenseJsonl({
+        sessionKey: sessionFile,
+        jsonlPath: sessionFile,
+        leafId,
+        includeSnapshot: true,
+      });
+      assertValid();
+      if (
+        snap &&
+        snap.branchEntries > 0 &&
+        snap.branchComplete === true &&
+        snap.skippedLines === 0 &&
+        !snap.hasUnindexedLegacyAliases
+      ) {
+        next.hydrateFromNativeSnapshot(ctx.sessionManager, sessionFile, leafId, snap);
+        assertValid();
+        this.adopt(next);
+        return;
+      }
+    }
     let slice = performance.now();
     await setImmediate();
     assertValid();
@@ -114,7 +149,65 @@ export class ToolCallIndexer {
     this.adopt(next); // No half-restored state can escape an aborted or superseded replay.
   }
 
+  releaseNativeState(): void {
+    const key = this.nativeSessionKey;
+    if (!key) return;
+    this.nativeSessionKey = undefined;
+    void closeCondenseSession(key);
+  }
+
+  private hydrateFromNativeSnapshot(
+    reader: RecordReader,
+    sessionKey: string,
+    leafId: string,
+    snap: CondenseSyncJsonlResponse,
+  ): void {
+    this.sourceReader = reader;
+    this.nativeSessionKey = sessionKey;
+    for (const rec of snap.records ?? []) {
+      const stored: StoredRecord = {
+        toolCallId: rec.toolCallId,
+        ...(rec.resultTimestamp !== undefined ? { resultTimestamp: rec.resultTimestamp } : {}),
+        ...(rec.archiveOnly !== undefined ? { archiveOnly: rec.archiveOnly } : {}),
+        ...(rec.contentHash !== undefined ? { contentHash: rec.contentHash } : {}),
+        toolName: rec.toolName,
+        ...(rec.parentToolCallId !== undefined ? { parentToolCallId: rec.parentToolCallId } : {}),
+        isError: rec.isError,
+        ...(rec.metadataUnavailable !== undefined ? { metadataUnavailable: rec.metadataUnavailable } : {}),
+        ...(rec.spillPath !== undefined ? { spillPath: rec.spillPath } : {}),
+        ...(rec.spillBytes !== undefined ? { spillBytes: rec.spillBytes } : {}),
+        ...(rec.archiveComplete !== undefined ? { archiveComplete: rec.archiveComplete } : {}),
+        ...(rec.archiveSource !== undefined ? { archiveSource: rec.archiveSource } : {}),
+        ...(rec.argumentPath !== undefined ? { argumentPath: rec.argumentPath } : {}),
+        argsPreview: rec.argsPreview,
+        entryId: rec.entryId,
+        position: rec.position,
+        resultPreview: rec.coldPreview ? null : rec.resultPreview,
+      };
+      this.index.set(rec.key, stored);
+      if (rec.dedupSource && rec.contentHash !== undefined && !this.contentHashToOriginal.has(rec.contentHash)) {
+        this.contentHashToOriginal.set(rec.contentHash, rec.key);
+      }
+      const known = this.bareIdToKeys.get(rec.toolCallId);
+      if (known === undefined) this.bareIdToKeys.set(rec.toolCallId, rec.key);
+      else if (typeof known === "string") {
+        if (known !== rec.key) this.bareIdToKeys.set(rec.toolCallId, [known, rec.key]);
+      } else if (!known.includes(rec.key)) known.push(rec.key);
+    }
+    if (snap.refs?.length) this.registerSummaryRefs(snap.refs);
+    for (const chain of snap.chains ?? []) this.registerChain(chain);
+    for (const body of snap.summaryBodies ?? []) {
+      this.registerSummaryBody(body.toolCallIds, body.text);
+    }
+    for (const id of snap.seenSummaryEntryIds ?? []) this.seenSummaryEntries.add(id);
+    this.summaryCursor = reader.getEntryMetadata?.(leafId);
+  }
+
   private adopt(next: ToolCallIndexer): void {
+    const prevKey = this.nativeSessionKey;
+    if (prevKey && prevKey !== next.nativeSessionKey) {
+      void closeCondenseSession(prevKey);
+    }
     this.index = next.index;
     this.sourceReader = next.sourceReader;
     this.bareIdToKeys = next.bareIdToKeys;
@@ -123,9 +216,11 @@ export class ToolCallIndexer {
     this.contentHashToOriginal = next.contentHashToOriginal;
     this.nextShortAliasNumber = next.nextShortAliasNumber;
     this.summaryBodies = next.summaryBodies;
+    this.summaryIndicesByKey = next.summaryIndicesByKey;
     this.seenSummaryEntries = next.seenSummaryEntries;
     this.summaryCursor = next.summaryCursor;
     this.chainRegistry = next.chainRegistry;
+    this.nativeSessionKey = next.nativeSessionKey;
   }
 
   private *reconstruction(ctx: ExtensionContext): Generator<void> {
@@ -520,7 +615,8 @@ export class ToolCallIndexer {
       const members = summaryGroupMembers(entry);
       if (members) {
         for (const member of members) this.registerSummaryBody(
-          member.toolCallRefs.map(ref => occKey(ref.toolCallId, ref.resultTimestamp)), text.slice(member.bodyStart, member.bodyEnd));
+          member.toolCallRefs.map(ref => occKey(ref.toolCallId, ref.resultTimestamp)),
+          detachString(text.slice(member.bodyStart, member.bodyEnd)));
       } else this.registerSummaryBody(refs.map(ref => occKey(ref.toolCallId, ref.resultTimestamp)), text);
       this.seenSummaryEntries.add(entry.id);
     }
@@ -529,8 +625,13 @@ export class ToolCallIndexer {
   private registerSummaryBody(toolCallIds: string[], text: string): void {
     if (!text || toolCallIds.length === 0) return;
     const previews = this.readColdPreviews(toolCallIds);
+    const bodyIndex = this.summaryBodies.length;
     this.summaryBodies.push({ toolCallIds, text });
     for (const key of toolCallIds) {
+      const indices = this.summaryIndicesByKey.get(key);
+      if (indices) {
+        if (indices.at(-1) !== bodyIndex) indices.push(bodyIndex);
+      } else this.summaryIndicesByKey.set(key, [bodyIndex]);
       const item = this.index.get(key);
       if (!item) continue;
       const record = "record" in item ? item.record : item;
@@ -548,10 +649,21 @@ export class ToolCallIndexer {
     }
   }
 
+  private matchingSummaryIndices(toolCallIds: string[]): number[] {
+    if (toolCallIds.length === 0) return [];
+    const seen = new Set<number>();
+    for (const id of toolCallIds) {
+      const indices = this.summaryIndicesByKey.get(id);
+      if (indices) for (const idx of indices) seen.add(idx);
+    }
+    return seen.size <= 1 ? [...seen] : [...seen].sort((a, b) => a - b);
+  }
+
   hasPerBatchSummaryCoveringAny(toolCallIds: string[]): boolean {
-    if (toolCallIds.length === 0) return false;
-    const idSet = new Set(toolCallIds);
-    return this.summaryBodies.some((s) => s.toolCallIds.some((id) => idSet.has(id)));
+    for (const id of toolCallIds) {
+      if (this.summaryIndicesByKey.has(id)) return true;
+    }
+    return false;
   }
 
   /**
@@ -560,12 +672,10 @@ export class ToolCallIndexer {
    * the fusion input for the range summarizer; the >= 2 count gates fusion.
    */
   getPerBatchSummariesForToolCallIds(toolCallIds: string[]): string[] {
-    if (toolCallIds.length === 0) return [];
-    const idSet = new Set(toolCallIds);
+    const indices = this.matchingSummaryIndices(toolCallIds);
+    if (indices.length === 0) return [];
     const texts = new Set<string>();
-    for (const summary of this.summaryBodies) {
-      if (summary.toolCallIds.some(id => idSet.has(id))) texts.add(summary.text);
-    }
+    for (const idx of indices) texts.add(this.summaryBodies[idx]!.text);
     return [...texts];
   }
 
@@ -575,10 +685,16 @@ export class ToolCallIndexer {
 
   /** A mixed semantic summary cannot be split by guessing from its refs. */
   getOwnedSummaryText(toolCallIds: string[]): string | null {
+    const indices = this.matchingSummaryIndices(toolCallIds);
+    if (indices.length === 0) return "";
     const own = new Set(toolCallIds);
-    const summaries = this.summaryBodies.filter(s => s.toolCallIds.some(id => own.has(id)));
-    if (summaries.some(s => s.toolCallIds.some(id => !own.has(id)))) return null;
-    return [...new Set(summaries.map(s => s.text))].join("\n\n");
+    const texts = new Set<string>();
+    for (const idx of indices) {
+      const summary = this.summaryBodies[idx]!;
+      if (summary.toolCallIds.some(id => !own.has(id))) return null;
+      texts.add(summary.text);
+    }
+    return [...texts].join("\n\n");
   }
 
   getToolRefsForToolCallIds(toolCallIds: string[]): string[] {

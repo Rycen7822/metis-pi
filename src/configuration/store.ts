@@ -86,16 +86,57 @@ export function readMetisConfigText(agentDir: string, read: ReadConfigFile = rea
   try { return read(path); }
   catch (error) { throw new MetisConfigError(path, (error as NodeJS.ErrnoException).code ?? String(error)); }
 }
+function cloneConfigValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(cloneConfigValue);
+  if (!isMetisConfigTable(value)) return value;
+  const copy: MetisConfig = {};
+  for (const [key, entry] of Object.entries(value)) {
+    const cloned = cloneConfigValue(entry);
+    if (key === "__proto__") Object.defineProperty(copy, key, { value: cloned, enumerable: true, writable: true, configurable: true });
+    else copy[key] = cloned;
+  }
+  return copy;
+}
+
+const MAX_CACHED_CONFIG_PATHS = 16;
+const configReadCache = new Map<string, { stamp: string; config: MetisConfig; present: boolean }>();
+
+function stampKey(stamp: MetisConfigStamp | null): string {
+  return stamp ? `${stamp.device}:${stamp.inode}:${stamp.length}:${stamp.modified_ns}:${stamp.changed_ns}` : "ENOENT";
+}
+
 /** Read the single global TOML, or defaults when it is absent. */
 export function readMetisConfig(
   agentDir: string,
   read: ReadConfigFile = readOptionalConfigFile,
 ): { config: MetisConfig; present: boolean } {
-  const path = metisConfigPath(agentDir), text = readMetisConfigText(agentDir, read);
-  return {
-    config: text === undefined ? defaultMetisConfig() : mergeMetisConfig(defaultMetisConfig(), parseMetisConfig(text, path)),
-    present: text !== undefined,
-  };
+  const path = metisConfigPath(agentDir);
+  if (read !== readOptionalConfigFile) {
+    const text = readMetisConfigText(agentDir, read);
+    return {
+      config: text === undefined ? defaultMetisConfig() : mergeMetisConfig(defaultMetisConfig(), parseMetisConfig(text, path)),
+      present: text !== undefined,
+    };
+  }
+  const resolved = resolve(path);
+  const stamp = stampKey(configStamp(resolved));
+  const cached = configReadCache.get(resolved);
+  if (cached && cached.stamp === stamp) {
+    return { config: cloneConfigValue(cached.config) as MetisConfig, present: cached.present };
+  }
+  const text = readMetisConfigText(agentDir, read);
+  const afterStamp = stampKey(configStamp(resolved));
+  const merged = text === undefined ? defaultMetisConfig() : mergeMetisConfig(defaultMetisConfig(), parseMetisConfig(text, path));
+  const present = text !== undefined;
+  if (afterStamp === stamp) {
+    if (configReadCache.size >= MAX_CACHED_CONFIG_PATHS && !configReadCache.has(resolved)) {
+      const oldest = configReadCache.keys().next().value;
+      if (oldest !== undefined) configReadCache.delete(oldest);
+    }
+    configReadCache.set(resolved, { stamp, config: merged, present });
+    return { config: cloneConfigValue(merged) as MetisConfig, present };
+  }
+  return { config: merged, present };
 }
 
 export interface MetisConfigStamp {
@@ -162,6 +203,7 @@ function atomicWrite(path: string, text: string, exclusive = false): boolean {
       try { linkSync(temp, path); }
       catch (error) { if ((error as NodeJS.ErrnoException).code === "EEXIST") return false; throw error; }
     } else renameSync(temp, path);
+    configReadCache.delete(resolve(path));
     return true;
   }
   finally { try { unlinkSync(temp); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; } }

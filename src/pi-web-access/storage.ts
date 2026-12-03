@@ -18,6 +18,8 @@ const CACHE_KEY_PATTERN = /^[A-Za-z0-9_-]+\.json$/;
 const CACHE_TMP_PATTERN = /^[A-Za-z0-9_-]+\.json\.\d+\.\d+(?:\.[a-f0-9]{32})?\.tmp$/;
 const CACHE_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 const MAX_METADATA_TEXT = 8192;
+const MAX_RAM_FETCH_RESULTS = 16;
+const MAX_RAM_FETCH_BYTES = 8 * 1024 * 1024;
 const DEFAULT_CACHE_LIMITS = { maxEntries: 128, maxBytes: 128 * 1024 * 1024 };
 const O_DIRECTORY = process.platform === "win32" ? 0 : (constants.O_DIRECTORY ?? 0);
 const O_NOFOLLOW = process.platform === "win32" ? 0 : (constants.O_NOFOLLOW ?? 0);
@@ -416,7 +418,40 @@ export function pruneExpiredFetchCache(now = Date.now(), requestedLimits?: Parti
 	try { pruneFetchCache(now, limits); } catch {}
 }
 
+function estimateInlineFetchBytes(data: StoredSearchData): number {
+	if (data.type !== "fetch" || !Array.isArray(data.urls)) return 0;
+	let bytes = 0;
+	for (const url of data.urls) {
+		bytes += (url.content.length + url.title.length + url.url.length + (url.error?.length ?? 0)) * 2;
+	}
+	return bytes;
+}
+
+/** Dehydrate oldest disk-backed fetch bodies so long sessions cannot pin unbounded HTML/PDF text in RAM. */
+function enforceFetchRamBudget(protectedId?: string): void {
+	const hotDiskBacked: Array<{ id: string; data: StoredSearchData; bytes: number }> = [];
+	let totalBytes = 0;
+	for (const [id, data] of storedResults) {
+		if (data.type !== "fetch" || !data.fetchCache || !Array.isArray(data.urls)) continue;
+		const bytes = estimateInlineFetchBytes(data);
+		totalBytes += bytes;
+		hotDiskBacked.push({ id, data, bytes });
+	}
+	if (hotDiskBacked.length <= MAX_RAM_FETCH_RESULTS && totalBytes <= MAX_RAM_FETCH_BYTES) return;
+
+	let count = hotDiskBacked.length;
+	for (const entry of hotDiskBacked) {
+		if (count <= MAX_RAM_FETCH_RESULTS && totalBytes <= MAX_RAM_FETCH_BYTES) break;
+		if (entry.id === protectedId) continue;
+		const { urls: _dropped, ...dehydrated } = entry.data;
+		storedResults.set(entry.id, dehydrated);
+		count--;
+		totalBytes -= entry.bytes;
+	}
+}
+
 export function storeResult(id: string, data: StoredSearchData): void {
+	storedResults.delete(id);
 	storedResults.set(id, data);
 }
 
@@ -429,7 +464,9 @@ export function storeFetchedContentResult(id: string, data: StoredSearchData & {
 	} catch (err) {
 		cacheError = `Failed to write fetched content cache: ${err instanceof Error ? err.message : String(err)}`;
 	}
+	storedResults.delete(id);
 	storedResults.set(id, ref ? { ...data, fetchCache: ref, urlMetadata: metadataForUrls(data.urls) } : { ...data, fetchCacheError: cacheError });
+	enforceFetchRamBudget(id);
 	return createFetchSessionData(data, ref, cacheError);
 }
 
@@ -437,7 +474,9 @@ export function getResult(id: string): StoredSearchData | null {
 	const data = storedResults.get(id);
 	if (!data) return null;
 	const loaded = readCachedFetchData(data);
-	if (loaded !== data) storedResults.set(id, loaded);
+	storedResults.delete(id);
+	storedResults.set(id, loaded);
+	if (loaded !== data) enforceFetchRamBudget(id);
 	return loaded;
 }
 
@@ -525,7 +564,7 @@ export function loadSessionResults(ctx: ExtensionContext): StoredSearchData[] {
 
 	const loaded: StoredSearchData[] = [];
 	for (const entry of readHistoryEntries(ctx.sessionManager, "branch", reference => reference.type === "custom"
-		&& reference.customType === "web-search-results")) {
+		&& reference.customType === "web-search-results", { cacheAdmission: "bypass" })) {
 		if (entry.type === "custom" && entry.customType === "web-search-results") {
 			const data = entry.data;
 			if (isValidStoredData(data) && now - data.timestamp < CACHE_TTL_MS) {

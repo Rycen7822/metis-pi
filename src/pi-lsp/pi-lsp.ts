@@ -4,7 +4,7 @@ import { Type } from "typebox";
 import { loadRuntime } from "./adapters.ts";
 import { commandExists, commandPathValue } from "./command.ts";
 import { resolveRoot } from "./files.ts";
-import { selectDiagnosticRoutes, selectFixRoute } from "./routes.ts";
+import { selectDiagnosticRoutesAsync, selectFixRoute } from "./routes.ts";
 import { clearStatus, DEFAULT_FILE_LIMIT, runDiagnostics, runFix, textResult } from "./runner.ts";
 import { LspSessionScope } from "./session-lifecycle.ts";
 
@@ -47,7 +47,12 @@ const lspTool = defineTool({
       const { root, adapter } = selectFixRoute(adapters, { root: requestedRoot, path: params.path!, server: params.server as string | undefined });
       return runFix(adapter, { root, path: params.path!, kind: params.kind, write: params.write }, timeoutMs, signal, ctx, STATUS_KEY);
     }
-    const { root, routes, skipped } = selectDiagnosticRoutes(adapters, { ...params, root: requestedRoot }, DEFAULT_FILE_LIMIT);
+    const { root, routes, skipped } = await selectDiagnosticRoutesAsync(
+      adapters,
+      { ...params, root: requestedRoot },
+      DEFAULT_FILE_LIMIT,
+      signal,
+    );
     const results = [];
     for (const route of routes) {
       signal?.throwIfAborted();

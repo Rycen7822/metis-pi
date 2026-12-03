@@ -105,29 +105,27 @@ export function createGlyphPresenter(include: readonly string[] = []): GlyphPres
       if (!guard || !guard.test(text)) return text;
       let out = "";
       let at = 0;
+      let runStart = 0;
       while (at < text.length) {
         const code = text.charCodeAt(at);
         if (code === ESC) {
-          const end = escapeSequenceEnd(text, at);
-          out += text.slice(at, end);
-          at = end;
+          at = escapeSequenceEnd(text, at);
           continue;
         }
         if (code < 0x80) {
-          out += text[at];
           at += 1;
           continue;
         }
         const cp = text.codePointAt(at) as number;
         const size = cp > 0xffff ? 2 : 1;
-        out += text.slice(at, at + size);
         at += size;
         if (!codes.has(cp)) continue;
         const after = text[at];
         if (after === VS15 || after === VS16) continue; // explicit presentation wins
-        out += VS15;
+        out += text.slice(runStart, at) + VS15;
+        runStart = at;
       }
-      return out;
+      return runStart === 0 ? text : out + text.slice(runStart);
     },
   };
 }

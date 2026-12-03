@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -18,6 +18,13 @@ import {
 	tryParseWordOnlyCommandsSequence,
 } from "../../src/execution/shell/bash.ts";
 import { queryInputBudget } from "../../src/pi-session-recall/input-budget.ts";
+import {
+	buildDiffRows,
+	buildDiffRowsAsync,
+	computeWriteDiff,
+	computeWriteDiffFileAsync,
+	snapshotFile,
+} from "../../src/file-changes/diff.ts";
 import { committedRepository, git, refreshAndExpectSample, trackedRepo } from "../helpers/git.mts";
 import { temporaryDirectory } from "../helpers/temp-dir.mjs";
 
@@ -350,4 +357,82 @@ test("git tracker and recall input-budget use metis_helper without spawning work
 		await budget.close?.();
 	}
 	assert.equal(workerMessages, 0);
+});
+
+test("metis_helper shared IPC daemon serves multiple clients on one process and exits on idle", async (t) => {
+	const bin = helperBinaryOrSkip(t);
+	if (!bin) return;
+
+	const dir = temporaryDirectory(t, "metis-helper-ipc-");
+	const endpoint =
+		process.platform === "win32"
+			? `\\\\.\\pipe\\metis-helper-test-${process.pid}-${Date.now()}`
+			: join(dir, "helper.sock");
+
+	const clientA = new NativeHelperClient({ binaryPath: bin, ipcEndpoint: endpoint, daemonIdleMs: 300 });
+	const clientB = new NativeHelperClient({ binaryPath: bin, ipcEndpoint: endpoint, daemonIdleMs: 300 });
+	t.after(async () => {
+		await clientA.dispose();
+		await clientB.dispose();
+	});
+
+	const pingA = await clientA.request<{ ok: boolean; pid: number }>("ping");
+	const pingB = await clientB.request<{ ok: boolean; pid: number }>("ping");
+	assert.equal(pingA.ok, true);
+	assert.equal(pingB.ok, true);
+	assert.equal(pingA.pid, pingB.pid, "both clients must share the same daemon process");
+
+	// Disposing clientA must keep the daemon alive for clientB.
+	await clientA.dispose();
+	const bashRes = await clientB.request<{ commands: string[][] | null }>("parse_bash", {
+		script: "git status -sb",
+	});
+	assert.deepEqual(bashRes.commands, [["git", "status", "-sb"]]);
+
+	// Disposing the last client lets the daemon exit cleanly after daemonIdleMs.
+	await clientB.dispose();
+	const deadline = Date.now() + 4_000;
+	let exited = false;
+	while (Date.now() < deadline) {
+		try {
+			process.kill(pingA.pid, 0);
+		} catch {
+			exited = true;
+			break;
+		}
+		await new Promise((resolve) => setTimeout(resolve, 50));
+	}
+	assert.equal(exited, true, `shared IPC daemon pid=${pingA.pid} did not exit after idle timeout`);
+	if (process.platform !== "win32") {
+		assert.equal(existsSync(endpoint), false, "UDS socket file must be removed on idle shutdown");
+	}
+});
+
+test("metis_helper write_diff matches JS Myers diff across edits, CRLF, separators, and files", async (t) => {
+	const bin = helperBinaryOrSkip(t);
+	if (!bin) return;
+
+	const pairs: Array<[string, string]> = [
+		["a\nb\nc\n", "a\nB\nc\n"],
+		["1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9\r\n10\r\n", "1\nX\n3\n4\n5\n6\n7\n8\n9\nY\n"],
+		["only-old-1\nonly-old-2\n", "only-new-1\nonly-new-2\nonly-new-3\n"],
+		["same\n", "same\n"],
+		["", "line1\nline2\n"],
+	];
+	for (const [before, after] of pairs) {
+		const expected = buildDiffRows(before, after);
+		const actual = await buildDiffRowsAsync(before, after);
+		assert.deepEqual(actual, expected);
+	}
+
+	const dir = temporaryDirectory(t, "metis-helper-diff-");
+	const filePath = join(dir, "sample.txt");
+	writeFileSync(filePath, "alpha\nbeta\ngamma\n");
+	const pre = snapshotFile(filePath);
+	const nextContent = "alpha\nbeta-updated\ngamma\ndelta\n";
+	writeFileSync(filePath, nextContent);
+	const post = snapshotFile(filePath);
+	const expectedDiff = computeWriteDiff(pre, post, nextContent);
+	const actualDiff = await computeWriteDiffFileAsync(pre, filePath, nextContent, false);
+	assert.deepEqual(actualDiff, expectedDiff);
 });

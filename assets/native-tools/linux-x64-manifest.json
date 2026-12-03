@@ -3,11 +3,11 @@
   "target": "x86_64-unknown-linux-musl",
   "source": {
     "root": "native/tools",
-    "baseRevision": "90aef0f2419368df2ea5c004fae55e55040d85c6",
-    "baseRef": "v0.21.0-67-g90aef0f",
+    "baseRevision": "3b678e099d018afdadae61636050899515859a5c",
+    "baseRef": "semantic-cpu-linux-x64-20261201.1-36-g3b678e0",
     "modified": true,
     "verification": "Requires a Git checkout containing native/tools; installed packages contain helper bytes only.",
-    "sha256": "3154df2a6722e20693f9a5531142253f9d1e6f6135f47004c63ab071fec89b30",
+    "sha256": "ddc0b1aaefa313495cb174be63acc783eb4beb8bd3ae6667047a8db58e0cb88b",
     "inputs": [
       {
         "path": "native/tools/Cargo.lock",
@@ -91,19 +91,23 @@
       },
       {
         "path": "native/tools/exec/lib.rs",
-        "sha256": "d1e16b97c5c3cd36fb949964a5d721ac90c251f62d32014c396e1f518bd618fc"
+        "sha256": "52943b18ad314d89b954cc58cf92b28613db286dc232ed3a3279f40135e2b93f"
       },
       {
         "path": "native/tools/exec/local_process.rs",
-        "sha256": "c34f2616952dbd0763af4514d9678dab582545d275de42b4b30689f5e1f7cbbc"
+        "sha256": "b94d4aa2ff1fcfa27c35274d5fe0fd95be3dbb1dfbb08bfba52defdbbb0dadea"
       },
       {
         "path": "native/tools/exec/main.rs",
-        "sha256": "65981cac5d7a67d46dd3c1bfe023ccdbf07964c47844257ec205d5aeb0546b3f"
+        "sha256": "2425835623e530c79cada5a450d59bd61f825a15d28a062594cf4c49305a1ca9"
+      },
+      {
+        "path": "native/tools/exec/output.rs",
+        "sha256": "00f52edf5a7ec978f78324f057aeb1818051eeca4d9db6e6ddfb96bf60d72746"
       },
       {
         "path": "native/tools/exec/protocol.rs",
-        "sha256": "37fc86765b99eacf60fe781d357742eddb5a345fefba13948097cccf37646966"
+        "sha256": "64f21a671fa0381e01d216cd4d5346b02124d82e39e68a3353193faffe22cf1b"
       },
       {
         "path": "scripts/lib/native-assets.mjs",
@@ -139,8 +143,8 @@
   "assets": [
     {
       "path": "assets/native-tools/exec/linux-x64/exec_bridge",
-      "sha256": "60f593999bb138f18c653e5f0d3672bbc99bd4f1a97b90481db62ae3367f73db",
-      "bytes": 1237840,
+      "sha256": "5bcd2f7f0f07e7b1035f29d9c8d49d1fc436cfa65168ac2d31578460f3364544",
+      "bytes": 1291088,
       "abi": {
         "machine": "x86-64",
         "interpreter": null,

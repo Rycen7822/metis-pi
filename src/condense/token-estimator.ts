@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
 import { isDeepStrictEqual } from "node:util";
 import { convertToLlm, estimateTokens, type SessionProjection } from "@earendil-works/pi-coding-agent";
-import { NativeHelperClient, resolveHelperBinary, toWellFormedUtf8 } from "../native-helper/client.ts";
+import { getSharedHelperClient, NativeHelperClient, resolveHelperBinary, toWellFormedUtf8 } from "../native-helper/client.ts";
 
 export interface TokenComparison {
   piBefore: number;
@@ -44,7 +44,7 @@ type ProxyCounts = Pick<TokenComparison, "proxyDelta" | "proxyBefore" | "proxyAf
 type RewriteMessage = Extract<SessionProjection["messages"][number], { role: "toolResult" | "custom" | "user" }>;
 type RewriteCount = { before: number; after: number; piBefore: number; piAfter: number };
 type EncoderBackend =
-  | { readonly kind: "helper"; readonly client: NativeHelperClient }
+  | { readonly kind: "helper"; readonly client: NativeHelperClient; readonly unsubscribe: () => void }
   | { readonly kind: "worker"; readonly worker: Worker };
 type BackendCompareResult = { delta?: number; before?: number; after?: number; error?: boolean };
 
@@ -67,6 +67,7 @@ export class TokenEstimator {
   private retiring?: Promise<void>;
   private idleTimer?: ReturnType<typeof setTimeout>;
   private active?: Job;
+  private activeAbort?: AbortController;
   private pending: Job[] = [];
   private nextId = 0;
   private cache = new Map<string, ProxyCounts>();
@@ -168,14 +169,27 @@ export class TokenEstimator {
     try {
       if (!this.backend) {
         const helperBin = resolveHelperBinary();
-        if (helperBin) {
-          const client = new NativeHelperClient({
-            binaryPath: helperBin,
-            onExit: () => {
-              if (this.backend?.kind === "helper" && this.backend.client === client) this.clear();
-            },
+        const shared = helperBin ? getSharedHelperClient(helperBin, WORKER_IDLE_TIMEOUT_MS) : undefined;
+        if (shared) {
+          let backend!: EncoderBackend;
+          const offExit = shared.onExit(() => {
+            if (this.backend === backend) this.clear();
           });
-          this.backend = { kind: "helper", client };
+          const offRetire = shared.onRetire(() => {
+            if (this.backend === backend) {
+              this.backend = undefined;
+              backend.kind === "helper" && backend.unsubscribe();
+            }
+          });
+          backend = {
+            kind: "helper",
+            client: shared,
+            unsubscribe: () => {
+              offExit();
+              offRetire();
+            },
+          };
+          this.backend = backend;
         } else {
           const worker = new Worker(new URL("./token-worker.mjs", import.meta.url));
           const backend: EncoderBackend = { kind: "worker", worker };
@@ -190,15 +204,17 @@ export class TokenEstimator {
       }
       const backend = this.backend;
       if (backend.kind === "helper") {
+        const abort = new AbortController();
+        this.activeAbort = abort;
         backend.client.ref();
         void backend.client.request<BackendCompareResult>("token_compare", {
           encoder_path: getO200kEncoderPath(),
           before: job.before.map(toWellFormedUtf8),
           after: job.after.map(toWellFormedUtf8),
           absolute: job.absolute,
-        }).then(
+        }, abort.signal).then(
           result => this.onBackendResult(backend, job.id, result),
-          () => { if (this.backend === backend) this.clear(); },
+          () => { if (this.backend === backend && this.active?.id === job.id) this.clear(); },
         );
       } else {
         backend.worker.ref();
@@ -224,6 +240,7 @@ export class TokenEstimator {
       if (oldest !== undefined) this.cache.delete(oldest);
     }
     this.active = undefined;
+    this.activeAbort = undefined;
     this.finish(current, measured);
     const next = this.pending.shift();
     if (next) this.start(next);
@@ -236,8 +253,11 @@ export class TokenEstimator {
   }
 
   private scheduleIdleRelease(backend: EncoderBackend) {
-    if (backend.kind === "helper") backend.client.unref();
-    else backend.worker.unref();
+    if (backend.kind === "helper") {
+      // Shared helper owns its own unified idle timer across subsystems.
+      return;
+    }
+    backend.worker.unref();
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined;
       if (this.backend === backend && !this.active && !this.pending.length) this.retireBackend();
@@ -248,10 +268,13 @@ export class TokenEstimator {
   private retireBackend() {
     const backend = this.backend;
     this.backend = undefined;
+    this.activeAbort?.abort();
+    this.activeAbort = undefined;
     if (!backend) return;
     let retiring: Promise<void>;
     if (backend.kind === "helper") {
-      retiring = backend.client.retire();
+      backend.unsubscribe();
+      retiring = backend.client.pendingCount === 0 ? backend.client.retire() : Promise.resolve();
     } else {
       backend.worker.unref();
       retiring = backend.worker.terminate().then(() => {});

@@ -1,6 +1,13 @@
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { ExecOutputArchive } from "./output-archive.ts";
 import { normalizePipeOutput, truncateOutput, truncateToTail } from "./output.ts";
-import { createBridgeSessionRuntime, type BridgeExecProcess } from "./bridge-session.ts";
+import type { BridgeArchiveResponse } from "./bridge-client.ts";
+import {
+  createBridgeSessionRuntime,
+  type BridgeExecProcess,
+  type BridgeOutputMeta,
+} from "./bridge-session.ts";
 import {
   DEFAULT_EXEC_YIELD_TIME_MS,
   DEFAULT_MAX_EMPTY_WRITE_YIELD_TIME_MS,
@@ -84,6 +91,7 @@ interface ExecSession {
   updatedAt: number;
   finalized: boolean;
   exposed: boolean;
+  nativeArchivePreserved: boolean;
   readonly exitCode: number | undefined;
   readonly terminating: boolean;
   readonly outputError: string | undefined;
@@ -172,13 +180,52 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     return { ...result, ...truncateOutput(result.output, maxOutputTokens, originalCharCount) };
   }
 
-  function finishResult(session: ExecSession, waitMs: number, maxOutputTokens?: number): UnifiedExecResult {
+  function archiveInfoFromNative(resp: BridgeArchiveResponse | undefined) {
+    if (!resp) return undefined;
+    const error = resp.error ?? undefined;
+    if (!resp.path) return error ? { fullOutputComplete: false, fullOutputError: error } : undefined;
+    return {
+      fullOutputPath: resp.path,
+      fullOutputBytes: resp.bytes,
+      fullOutputComplete: resp.complete && !error,
+      fullOutputAppendOnly: true,
+      ...(error ? { fullOutputError: error } : {}),
+    };
+  }
+
+  function applyArchiveInfo(
+    target: UnifiedExecResult,
+    archive: ReturnType<ExecOutputArchive["info"]>,
+    outputError: string | undefined,
+  ): void {
+    if (!archive) return;
+    if ("fullOutputPath" in archive && archive.fullOutputPath && archive.fullOutputComplete && !outputError) {
+      delete target.fullOutputError;
+    }
+    Object.assign(target, archive);
+  }
+
+  async function finishResult(
+    session: ExecSession,
+    waitMs: number,
+    maxOutputTokens?: number,
+  ): Promise<UnifiedExecResult> {
     const completed = session.exitCode !== undefined;
     const originalChars = session.buffer.endOffset - session.emittedOffset;
     const result = makeExecResult(session, waitMs, completed
       ? Math.max(maxOutputTokens ?? 0, MAX_COMPLETED_SESSION_OUTPUT_TOKENS)
       : maxOutputTokens);
     if (!completed) {
+      const liveTruncated = result.output.length < originalChars;
+      if (session.process.usesNativeArchive && (liveTruncated || session.nativeArchivePreserved || session.process.cachedArchive?.path)) {
+        if (liveTruncated) {
+          session.nativeArchivePreserved = true;
+          const preserved = await session.process.preserveArchive(session.outputError).catch(() => undefined);
+          applyArchiveInfo(result, archiveInfoFromNative(preserved ?? session.process.cachedArchive), session.outputError);
+        } else {
+          applyArchiveInfo(result, archiveInfoFromNative(session.process.cachedArchive), session.outputError);
+        }
+      }
       exposeSession(session);
       return result;
     }
@@ -193,22 +240,42 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     Object.assign(result, delivery);
     // Keep the bounded replay independent of a possibly much larger delivery string.
     replaySnapshot.output = Buffer.from(replaySnapshot.output, "utf16le").toString("utf16le");
-    if (result.output.length < originalChars || replaySnapshot.output.length < originalChars) {
-      session.buffer.archive?.preserve();
-    }
+    const truncated = result.output.length < originalChars || replaySnapshot.output.length < originalChars;
     if (session.emittedOffset === session.buffer.endOffset) {
-      // Release only after successful consumption; publish replay last.
-      deleteSession(session);
-      const archive = session.buffer.archive?.info();
-      Object.assign(result, archive);
-      Object.assign(replaySnapshot, archive);
+      let archive: ReturnType<ExecOutputArchive["info"]>;
+      if (session.process.usesNativeArchive) {
+        const shouldPreserve = truncated || session.nativeArchivePreserved;
+        const nativeArch = await session.process
+          .finalizeArchive(shouldPreserve ? "preserve" : "close", session.outputError)
+          .catch(() => session.process.cachedArchive);
+        archive = archiveInfoFromNative(nativeArch);
+        deleteSession(session);
+      } else {
+        if (truncated) session.buffer.archive?.preserve();
+        // Release only after successful consumption; publish replay last.
+        deleteSession(session);
+        archive = session.buffer.archive?.info();
+      }
+      applyArchiveInfo(result, archive, session.outputError);
+      applyArchiveInfo(replaySnapshot, archive, session.outputError);
       rememberCompletedResult(session.id, replaySnapshot);
+    } else if (truncated) {
+      if (session.process.usesNativeArchive) {
+        session.nativeArchivePreserved = true;
+        const preserved = await session.process.preserveArchive(session.outputError).catch(() => undefined);
+        applyArchiveInfo(result, archiveInfoFromNative(preserved ?? session.process.cachedArchive), session.outputError);
+      } else {
+        session.buffer.archive?.preserve();
+      }
     }
     return result;
   }
 
   function deleteSession(session: ExecSession): void {
     sessions.delete(session.id);
+    if (session.process.usesNativeArchive) {
+      void session.process.finalizeArchive("close", session.outputError).catch(() => {});
+    }
     session.buffer.dispose();
   }
 
@@ -239,11 +306,11 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     notifyChanged("start");
   }
 
-  function appendOutput(session: ExecSession, text: string): void {
-    if (session.outputError) session.buffer.archive?.markIncomplete(session.outputError);
+  function appendOutput(session: ExecSession, text: string, meta?: BridgeOutputMeta): void {
+    if (session.outputError && !meta?.nativeArchive) session.buffer.archive?.markIncomplete(session.outputError);
     if (text.length === 0) return;
-    session.buffer.archive?.append(text);
-    const output = session.tty ? text : normalizePipeOutput(text);
+    if (!meta?.nativeArchive) session.buffer.archive?.append(text);
+    const output = session.tty || meta?.sanitized ? text : normalizePipeOutput(text);
     session.buffer.append(output);
     session.outputVersion += 1;
     notify(session);
@@ -257,15 +324,14 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
       const workdir = resolveWorkdir(cwd, input.workdir);
       const id = nextSessionId++;
       const startedAt = Date.now();
+      const archiveThreshold = Math.min(32768, Math.max(256, (input.max_output_tokens ?? 10000) * 4));
+      const archivePath = input.archiveDirectory
+        ? join(input.archiveDirectory, `exec-${randomUUID()}.log`)
+        : undefined;
       const buffer = new ExecOutputBuffer(
         configuredMaxSessionBufferChars ??
           (input.tty ? DEFAULT_MAX_TTY_SESSION_BUFFER_CHARS : DEFAULT_MAX_PIPE_SESSION_BUFFER_CHARS),
-        input.archiveDirectory
-          ? new ExecOutputArchive(
-              input.archiveDirectory,
-              Math.min(32768, Math.max(256, (input.max_output_tokens ?? 10000) * 4)),
-            )
-          : undefined,
+        input.archiveDirectory ? new ExecOutputArchive(input.archiveDirectory, archiveThreshold) : undefined,
       );
       const processHandle = bridgeSessions.create({
         processId: `pi-${id}`,
@@ -274,15 +340,17 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
           executionEnv: execution.env,
           ...(input.tty === undefined ? {} : { tty: input.tty }),
           ...(input.login === undefined ? {} : { login: input.login }),
+          sanitizePipe: !input.tty,
+          ...(archivePath ? { archivePath, archiveThresholdBytes: archiveThreshold } : {}),
         },
         workdir,
         shell: execution.shell,
         ...(signal ? { signal } : {}),
         hooks: {
           isOwned: () => !shuttingDown && sessions.get(id)?.process === processHandle,
-          onOutput: (text) => {
+          onOutput: (text, meta) => {
             const session = sessions.get(id);
-            if (session) appendOutput(session, text);
+            if (session) appendOutput(session, text, meta);
           },
           onExit: () => {
             const session = sessions.get(id);
@@ -304,6 +372,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
         updatedAt: startedAt,
         finalized: false,
         exposed: false,
+        nativeArchivePreserved: false,
         get exitCode() { return processHandle.exitCode; },
         get terminating() { return processHandle.terminating; },
         get outputError() { return processHandle.outputError; },
@@ -340,7 +409,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
         if (session.process.started && !session.finalized) await session.process.poll(0);
         if (session.exitCode === undefined)
           session.nextEmptyPollYieldMs = growEmptyPollYield(Math.max(execYieldMs, waitedMs), maxEmptyWriteYieldTimeMs);
-        return finishResult(session, waitedMs, input.max_output_tokens);
+        return await finishResult(session, waitedMs, input.max_output_tokens);
       } catch (error) {
         if (!signal?.aborted) void session.process.terminate().catch(() => {});
         try { deleteSession(session); } catch { /* Preserve the execution failure if cleanup also fails. */ }
@@ -406,7 +475,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
       if (session.process.started && !session.finalized) await session.process.poll(0);
       if (isEmptyPoll && session.exitCode === undefined)
         session.nextEmptyPollYieldMs = growEmptyPollYield(effectiveYieldMs, maxEmptyWriteYieldTimeMs);
-      return finishResult(session, waitedMs, input.max_output_tokens);
+      return await finishResult(session, waitedMs, input.max_output_tokens);
     },
     hasSession: (sessionId) => sessions.has(sessionId),
     getSessionCommand: (sessionId) => sessions.get(sessionId)?.command ?? commandHistory.get(sessionId),

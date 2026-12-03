@@ -251,14 +251,17 @@ export interface CopyLexer {
 }
 
 export function createCopyLexer(): CopyLexer {
-  const parser = new Marked();
-  parser.setOptions({ tokenizer: new MarkdownTokenizer() as never });
-  parser.use({
-    tokenizer: { emStrong: markedCjkFriendly().tokenizer?.emStrong },
-    extensions: [...LATEX_MARKDOWN_EXTENSIONS] as never,
-  });
+  let parser: Marked | undefined;
   return {
     lexer(text: string): MarkdownToken[] {
+      if (!parser) {
+        parser = new Marked();
+        parser.setOptions({ tokenizer: new MarkdownTokenizer() as never });
+        parser.use({
+          tokenizer: { emStrong: markedCjkFriendly().tokenizer?.emStrong },
+          extensions: [...LATEX_MARKDOWN_EXTENSIONS] as never,
+        });
+      }
       const tokens = parser.lexer(text) as unknown as MarkdownToken[];
       trimPartialClosingFences(tokens);
       removeHtmlCommentBlocks(tokens);

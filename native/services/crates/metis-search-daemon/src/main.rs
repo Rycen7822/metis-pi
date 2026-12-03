@@ -5,9 +5,10 @@
 //! NDJSON responses atomically to stdout. Cleanly drops all handles and exits
 //! on `shutdown`, stdin EOF, broken stdout pipe, or idle timeout.
 
+mod ipc;
 mod protocol;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use fff::file_picker::FilePicker;
 use fff::frecency::FrecencyTracker;
 use fff::query_tracker::QueryTracker;
 use fff::shared::SharedQueryTracker;
+use fff::types::ContentCacheBudget;
 use fff::{
     DbHealthChecker, FuzzySearchOptions, PaginationArgs, QueryParser, SharedFilePicker,
     SharedFrecency,
@@ -28,11 +30,14 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::protocol::{
     CreateData, CreateParams, FilesParams, GrepModeWire, GrepParams, GrepResultData, HealthParams,
-    MAX_LINE_BYTES, MixedParams, MixedSearchResultData, MultiGrepParams, Operation, ProgressData,
-    Request, Response, SearchResultData, WaitForScanData, WaitForScanParams,
+    MAX_LINE_BYTES, MixedParams, MixedSearchResultData, MultiGrepParams, Operation, PingData,
+    ProgressData, Request, Response, SearchResultData, WaitForScanData, WaitForScanParams,
 };
 
 const DEFAULT_IDLE_TIMEOUT_MS: u64 = 300_000;
+const DEFAULT_CACHE_BUDGET_MB: u64 = 32;
+const DEFAULT_CACHE_MAX_FILES: usize = 4_000;
+const DEFAULT_CACHE_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CONCURRENT_WAITERS: usize = 64;
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -120,8 +125,86 @@ struct Lifecycle {
     stdin_eof: bool,
 }
 
-struct DaemonState {
-    handles: Mutex<HashMap<u64, Arc<Instance>>>,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct WorkspaceKey {
+    base_path: String,
+    frecency_db_path: String,
+    history_db_path: String,
+    follow_symlinks: bool,
+    enable_fs_root_scanning: bool,
+    enable_home_dir_scanning: bool,
+}
+
+impl WorkspaceKey {
+    fn from_params(params: &CreateParams) -> Self {
+        let canonical_base = std::fs::canonicalize(&params.base_path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| params.base_path.clone());
+        Self {
+            base_path: canonical_base,
+            frecency_db_path: params.frecency_db_path.clone(),
+            history_db_path: params.history_db_path.clone(),
+            follow_symlinks: params.follow_symlinks,
+            enable_fs_root_scanning: params.enable_fs_root_scanning,
+            enable_home_dir_scanning: params.enable_home_dir_scanning,
+        }
+    }
+}
+
+struct ConnHandles {
+    closed: bool,
+    handles: HashSet<u64>,
+}
+
+pub(crate) struct ConnContext {
+    inner: Mutex<ConnHandles>,
+}
+
+impl ConnContext {
+    pub(crate) fn new_ipc() -> Self {
+        Self {
+            inner: Mutex::new(ConnHandles {
+                closed: false,
+                handles: HashSet::new(),
+            }),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.lock().closed
+    }
+
+    /// Registers a handle under this connection, returning `false` if the
+    /// connection has already closed so the caller can detach it immediately.
+    fn try_track_handle(&self, handle: u64) -> bool {
+        let mut guard = self.inner.lock();
+        if guard.closed {
+            return false;
+        }
+        guard.handles.insert(handle);
+        true
+    }
+
+    fn untrack_handle(&self, handle: u64) {
+        self.inner.lock().handles.remove(&handle);
+    }
+
+    pub(crate) fn close_and_drain(&self) -> Vec<u64> {
+        let mut guard = self.inner.lock();
+        guard.closed = true;
+        guard.handles.drain().collect()
+    }
+}
+
+struct SharedWorkspace {
+    instance: Arc<Instance>,
+    ref_count: usize,
+}
+
+pub(crate) struct DaemonState {
+    handles: Mutex<HashMap<u64, (WorkspaceKey, Arc<Instance>)>>,
+    workspaces: Mutex<HashMap<WorkspaceKey, SharedWorkspace>>,
+    cache_budget_mb: u64,
     next_handle: AtomicU64,
     lifecycle_mu: Mutex<Lifecycle>,
     lifecycle_cv: Condvar,
@@ -129,9 +212,11 @@ struct DaemonState {
 }
 
 impl DaemonState {
-    fn new() -> Self {
+    pub(crate) fn new(cache_budget_mb: u64) -> Self {
         Self {
             handles: Mutex::new(HashMap::new()),
+            workspaces: Mutex::new(HashMap::new()),
+            cache_budget_mb,
             next_handle: AtomicU64::new(1),
             lifecycle_mu: Mutex::new(Lifecycle {
                 active_handles: 0,
@@ -143,6 +228,33 @@ impl DaemonState {
             }),
             lifecycle_cv: Condvar::new(),
             active_waiters: AtomicUsize::new(0),
+        }
+    }
+
+    fn content_cache_budget(&self) -> Option<ContentCacheBudget> {
+        if self.cache_budget_mb == 0 {
+            return None;
+        }
+        ContentCacheBudget::from_overrides(
+            DEFAULT_CACHE_MAX_FILES,
+            self.cache_budget_mb.saturating_mul(1024 * 1024),
+            DEFAULT_CACHE_MAX_FILE_BYTES,
+        )
+    }
+
+    pub(crate) fn is_quiescent(&self) -> bool {
+        let lc = self.lifecycle_mu.lock();
+        lc.active_handles == 0 && lc.in_flight == 0
+    }
+
+    fn ping_data(&self) -> PingData {
+        let active_handles = self.handles.lock().len();
+        let shared_workspaces = self.workspaces.lock().len();
+        PingData {
+            pid: std::process::id(),
+            active_handles,
+            shared_workspaces,
+            cache_budget_mb: self.cache_budget_mb,
         }
     }
 
@@ -159,17 +271,66 @@ impl DaemonState {
         })
     }
 
-    fn insert_instance(&self, instance: Arc<Instance>) -> Result<u64, String> {
+    fn try_reuse_workspace(&self, key: &WorkspaceKey) -> Option<Result<u64, String>> {
+        let mut workspaces = self.workspaces.lock();
+        let entry = workspaces.get_mut(key)?;
+        if entry.instance.is_closed() {
+            return None;
+        }
+        let mut handles = self.handles.lock();
+        let mut lc = self.lifecycle_mu.lock();
+        if lc.shutting_down {
+            return Some(Err("Search daemon is shutting down.".to_owned()));
+        }
+        entry.ref_count += 1;
+        let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+        handles.insert(handle, (key.clone(), Arc::clone(&entry.instance)));
+        lc.active_handles = handles.len();
+        lc.last_activity = Instant::now();
+        self.lifecycle_cv.notify_all();
+        Some(Ok(handle))
+    }
+
+    fn insert_instance(&self, key: WorkspaceKey, instance: Arc<Instance>) -> Result<u64, String> {
+        let mut workspaces = self.workspaces.lock();
         let mut handles = self.handles.lock();
         let mut lc = self.lifecycle_mu.lock();
         if lc.shutting_down {
             drop(lc);
             drop(handles);
+            drop(workspaces);
             instance.close_resources();
             return Err("Search daemon is shutting down.".to_owned());
         }
+        let chosen = if let Some(existing) = workspaces.get_mut(&key)
+            && !existing.instance.is_closed()
+        {
+            existing.ref_count += 1;
+            let reuse = Arc::clone(&existing.instance);
+            drop(lc);
+            drop(handles);
+            drop(workspaces);
+            instance.close_resources();
+            let mut handles = self.handles.lock();
+            let mut lc = self.lifecycle_mu.lock();
+            let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+            handles.insert(handle, (key, reuse));
+            lc.active_handles = handles.len();
+            lc.last_activity = Instant::now();
+            self.lifecycle_cv.notify_all();
+            return Ok(handle);
+        } else {
+            workspaces.insert(
+                key.clone(),
+                SharedWorkspace {
+                    instance: Arc::clone(&instance),
+                    ref_count: 1,
+                },
+            );
+            instance
+        };
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
-        handles.insert(handle, instance);
+        handles.insert(handle, (key, chosen));
         lc.active_handles = handles.len();
         lc.last_activity = Instant::now();
         self.lifecycle_cv.notify_all();
@@ -177,36 +338,62 @@ impl DaemonState {
     }
 
     fn get_instance(&self, handle: u64) -> Option<Arc<Instance>> {
-        self.handles.lock().get(&handle).cloned()
+        self.handles.lock().get(&handle).map(|(_, inst)| Arc::clone(inst))
     }
 
-    /// Immediately detach the handle and signal close so any concurrent
-    /// `wait_for_scan` wakes up without waiting on the worker queue.
-    fn detach_instance(&self, handle: u64) -> Option<Arc<Instance>> {
-        let removed = {
+    /// Detach the client handle immediately. Only signals close and returns the
+    /// underlying `Instance` when the last shared handle referencing that
+    /// workspace is released.
+    pub(crate) fn detach_instance(&self, handle: u64) -> Option<Arc<Instance>> {
+        let closed_instance = {
+            let mut workspaces = self.workspaces.lock();
             let mut handles = self.handles.lock();
             let removed = handles.remove(&handle);
             let mut lc = self.lifecycle_mu.lock();
             lc.active_handles = handles.len();
             lc.last_activity = Instant::now();
             self.lifecycle_cv.notify_all();
-            removed
+            if let Some((key, inst)) = removed {
+                let mut should_close = true;
+                if let Some(ws) = workspaces.get_mut(&key)
+                    && Arc::ptr_eq(&ws.instance, &inst)
+                {
+                    ws.ref_count = ws.ref_count.saturating_sub(1);
+                    if ws.ref_count > 0 {
+                        should_close = false;
+                    } else {
+                        workspaces.remove(&key);
+                    }
+                }
+                if should_close { Some(inst) } else { None }
+            } else {
+                None
+            }
         };
-        if let Some(ref instance) = removed {
+        if let Some(ref instance) = closed_instance {
             instance.signal_close();
         }
-        removed
+        closed_instance
     }
 
-    fn close_all_handles(&self) {
+    pub(crate) fn close_all_handles(&self) {
         let drained: Vec<Arc<Instance>> = {
+            let mut workspaces = self.workspaces.lock();
             let mut handles = self.handles.lock();
-            let drained = handles.drain().map(|(_, inst)| inst).collect();
+            let mut unique: Vec<Arc<Instance>> = workspaces
+                .drain()
+                .map(|(_, ws)| ws.instance)
+                .collect();
+            for (_, (_, inst)) in handles.drain() {
+                if !unique.iter().any(|existing| Arc::ptr_eq(existing, &inst)) {
+                    unique.push(inst);
+                }
+            }
             let mut lc = self.lifecycle_mu.lock();
             lc.active_handles = 0;
             lc.last_activity = Instant::now();
             self.lifecycle_cv.notify_all();
-            drained
+            unique
         };
         for instance in &drained {
             instance.signal_close();
@@ -216,7 +403,7 @@ impl DaemonState {
         }
     }
 
-    fn request_shutdown(&self, request_id: Option<u64>) {
+    pub(crate) fn request_shutdown(&self, request_id: Option<u64>) {
         let mut lc = self.lifecycle_mu.lock();
         lc.shutting_down = true;
         if lc.shutdown_request_id.is_none() {
@@ -232,7 +419,7 @@ impl DaemonState {
         self.lifecycle_cv.notify_all();
     }
 
-    fn wait_for_in_flight_zero(&self, max_wait: Duration) {
+    pub(crate) fn wait_for_in_flight_zero(&self, max_wait: Duration) {
         let deadline = Instant::now() + max_wait;
         let mut lc = self.lifecycle_mu.lock();
         while lc.in_flight > 0 {
@@ -269,13 +456,13 @@ impl Drop for WaiterGuard {
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
-struct WorkQueue {
+pub(crate) struct WorkQueue {
     mu: Mutex<(VecDeque<Job>, bool)>,
     cv: Condvar,
 }
 
 impl WorkQueue {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             mu: Mutex::new((VecDeque::new(), false)),
             cv: Condvar::new(),
@@ -305,16 +492,21 @@ impl WorkQueue {
         }
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         let mut guard = self.mu.lock();
         guard.1 = true;
         self.cv.notify_all();
     }
 }
 
-type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+pub(crate) type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
 
-fn send_response(writer: &SharedWriter, state: &DaemonState, response: &Response) {
+pub(crate) fn send_response(
+    writer: &SharedWriter,
+    state: &DaemonState,
+    response: &Response,
+    shutdown_on_write_error: bool,
+) {
     let mut line = match serde_json::to_string(response) {
         Ok(json) => json,
         Err(error) => {
@@ -332,7 +524,9 @@ fn send_response(writer: &SharedWriter, state: &DaemonState, response: &Response
     };
     line.push('\n');
     let mut guard = writer.lock();
-    if guard.write_all(line.as_bytes()).is_err() || guard.flush().is_err() {
+    if (guard.write_all(line.as_bytes()).is_err() || guard.flush().is_err())
+        && shutdown_on_write_error
+    {
         state.request_shutdown(None);
     }
 }
@@ -376,7 +570,12 @@ fn guarded_response(request_id: u64, action: impl FnOnce() -> Response) -> Respo
         .unwrap_or_else(|_| Response::err(request_id, "Neural Search operation panicked"))
 }
 
-fn handle_create(state: &DaemonState, request_id: u64, params: CreateParams) -> Response {
+fn handle_create(
+    state: &DaemonState,
+    request_id: u64,
+    params: CreateParams,
+    conn_ctx: Option<&ConnContext>,
+) -> Response {
     if contains_nul(&params.base_path)
         || contains_nul(&params.frecency_db_path)
         || contains_nul(&params.history_db_path)
@@ -385,6 +584,28 @@ fn handle_create(state: &DaemonState, request_id: u64, params: CreateParams) -> 
     }
     if params.base_path.is_empty() {
         return Response::err(request_id, "Base path is empty or invalid UTF-8");
+    }
+
+    if conn_ctx.is_some_and(ConnContext::is_closed) {
+        return Response::err(request_id, "Client disconnected");
+    }
+
+    let ws_key = WorkspaceKey::from_params(&params);
+    if let Some(reused) = state.try_reuse_workspace(&ws_key) {
+        return match reused {
+            Ok(handle) => {
+                if let Some(ctx) = conn_ctx
+                    && !ctx.try_track_handle(handle)
+                {
+                    if let Some(detached) = state.detach_instance(handle) {
+                        detached.close_resources();
+                    }
+                    return Response::err(request_id, "Client disconnected");
+                }
+                Response::ok(request_id, CreateData { handle })
+            }
+            Err(error) => Response::err(request_id, error),
+        };
     }
 
     let picker = SharedFilePicker::default();
@@ -416,7 +637,7 @@ fn handle_create(state: &DaemonState, request_id: u64, params: CreateParams) -> 
         fff::FilePickerOptions {
             base_path: params.base_path,
             watch: true,
-            cache_budget: None,
+            cache_budget: state.content_cache_budget(),
             follow_symlinks: params.follow_symlinks,
             enable_fs_root_scanning: params.enable_fs_root_scanning,
             enable_home_dir_scanning: params.enable_home_dir_scanning,
@@ -427,8 +648,18 @@ fn handle_create(state: &DaemonState, request_id: u64, params: CreateParams) -> 
     }
 
     let instance = Arc::new(Instance::new(picker, frecency, query_tracker));
-    match state.insert_instance(instance) {
-        Ok(handle) => Response::ok(request_id, CreateData { handle }),
+    match state.insert_instance(ws_key, instance) {
+        Ok(handle) => {
+            if let Some(ctx) = conn_ctx
+                && !ctx.try_track_handle(handle)
+            {
+                if let Some(detached) = state.detach_instance(handle) {
+                    detached.close_resources();
+                }
+                return Response::err(request_id, "Client disconnected");
+            }
+            Response::ok(request_id, CreateData { handle })
+        }
         Err(error) => Response::err(request_id, error),
     }
 }
@@ -757,13 +988,13 @@ fn handle_health(state: &DaemonState, request_id: u64, params: HealthParams) -> 
     }
 }
 
-enum ReadLineStatus {
+pub(crate) enum ReadLineStatus {
     Line(String),
     TooLong,
     Eof,
 }
 
-fn read_bounded_line<R: BufRead>(
+pub(crate) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
 ) -> io::Result<ReadLineStatus> {
@@ -815,19 +1046,37 @@ fn read_bounded_line<R: BufRead>(
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Request line is not valid UTF-8"))
 }
 
-fn dispatch_request(
+pub(crate) fn dispatch_request(
     request: Request,
     state: &Arc<DaemonState>,
     queue: &Arc<WorkQueue>,
     writer: &SharedWriter,
+    conn_ctx: Option<&Arc<ConnContext>>,
 ) -> bool {
     let request_id = request.request_id;
+    let shutdown_on_write_error = conn_ctx.is_none();
     match request.op {
+        Operation::Ping => {
+            send_response(
+                writer,
+                state,
+                &Response::ok(request_id, state.ping_data()),
+                shutdown_on_write_error,
+            );
+            return true;
+        }
         Operation::Shutdown => {
+            if conn_ctx.is_some() {
+                send_response(writer, state, &Response::ok_empty(request_id), false);
+                return false;
+            }
             state.request_shutdown(Some(request_id));
             return false;
         }
         Operation::Destroy(params) => {
+            if let Some(ctx) = conn_ctx {
+                ctx.untrack_handle(params.handle);
+            }
             // Detach and signal close immediately on the reader loop so any
             // blocked `wait_for_scan` unblocks even under heavy search load.
             let detached = state.detach_instance(params.handle);
@@ -837,6 +1086,7 @@ fn dispatch_request(
                     writer,
                     state,
                     &Response::err(request_id, "Search daemon is shutting down."),
+                    shutdown_on_write_error,
                 );
                 return false;
             };
@@ -850,13 +1100,14 @@ fn dispatch_request(
                     }
                     Response::ok_empty(request_id)
                 });
-                send_response(&writer_cl, &state_cl, &response);
+                send_response(&writer_cl, &state_cl, &response, shutdown_on_write_error);
             }));
             if !pushed {
                 send_response(
                     writer,
                     state,
                     &Response::err(request_id, "Search daemon is shutting down."),
+                    shutdown_on_write_error,
                 );
                 return false;
             }
@@ -869,6 +1120,7 @@ fn dispatch_request(
                     writer,
                     state,
                     &Response::err(request_id, "Search daemon is shutting down."),
+                    shutdown_on_write_error,
                 );
                 return false;
             };
@@ -880,6 +1132,7 @@ fn dispatch_request(
                     writer,
                     state,
                     &Response::err(request_id, "Too many concurrent wait_for_scan operations."),
+                    shutdown_on_write_error,
                 );
                 return true;
             }
@@ -896,7 +1149,7 @@ fn dispatch_request(
                     let response = guarded_response(request_id, || {
                         handle_wait_for_scan(&state_cl, request_id, params)
                     });
-                    send_response(&writer_cl, &state_cl, &response);
+                    send_response(&writer_cl, &state_cl, &response, shutdown_on_write_error);
                 });
             if let Err(error) = spawn_res {
                 send_response(
@@ -906,6 +1159,7 @@ fn dispatch_request(
                         request_id,
                         format!("Failed to spawn wait_for_scan thread: {error}"),
                     ),
+                    shutdown_on_write_error,
                 );
             }
         }
@@ -915,15 +1169,19 @@ fn dispatch_request(
                     writer,
                     state,
                     &Response::err(request_id, "Search daemon is shutting down."),
+                    shutdown_on_write_error,
                 );
                 return false;
             };
             let state_cl = Arc::clone(state);
             let writer_cl = Arc::clone(writer);
+            let conn_cl = conn_ctx.cloned();
             let pushed = queue.push(Box::new(move || {
                 let _guard = work_guard;
                 let response = guarded_response(request_id, || match op {
-                    Operation::Create(params) => handle_create(&state_cl, request_id, params),
+                    Operation::Create(params) => {
+                        handle_create(&state_cl, request_id, params, conn_cl.as_deref())
+                    }
                     Operation::Files(params) => handle_files(&state_cl, request_id, params),
                     Operation::Mixed(params) => handle_mixed(&state_cl, request_id, params),
                     Operation::Grep(params) => handle_grep(&state_cl, request_id, params),
@@ -935,17 +1193,21 @@ fn dispatch_request(
                         handle_progress(&state_cl, request_id, params.handle)
                     }
                     Operation::Health(params) => handle_health(&state_cl, request_id, params),
-                    Operation::Destroy(_) | Operation::WaitForScan(_) | Operation::Shutdown => {
+                    Operation::Destroy(_)
+                    | Operation::WaitForScan(_)
+                    | Operation::Ping
+                    | Operation::Shutdown => {
                         unreachable!()
                     }
                 });
-                send_response(&writer_cl, &state_cl, &response);
+                send_response(&writer_cl, &state_cl, &response, shutdown_on_write_error);
             }));
             if !pushed {
                 send_response(
                     writer,
                     state,
                     &Response::err(request_id, "Search daemon is shutting down."),
+                    shutdown_on_write_error,
                 );
                 return false;
             }
@@ -954,29 +1216,14 @@ fn dispatch_request(
     true
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ExitReason {
-    StdinEof,
-    ShutdownOp,
-    IdleTimeout,
-}
-
-fn run_server<R, W>(reader: R, writer: W, idle_timeout_ms: u64) -> ExitReason
-where
-    R: BufRead + Send + 'static,
-    W: Write + Send + 'static,
-{
-    let state = Arc::new(DaemonState::new());
-    let queue = Arc::new(WorkQueue::new());
-    let shared_writer: SharedWriter = Arc::new(Mutex::new(Box::new(writer)));
-
+pub(crate) fn spawn_workers(queue: &Arc<WorkQueue>) -> Vec<thread::JoinHandle<()>> {
     let num_workers = thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
         .clamp(4, 16);
     let mut workers = Vec::with_capacity(num_workers);
     for idx in 0..num_workers {
-        let q = Arc::clone(&queue);
+        let q = Arc::clone(queue);
         let handle = thread::Builder::new()
             .name(format!("search-worker-{idx}"))
             .spawn(move || {
@@ -987,6 +1234,39 @@ where
             .expect("spawn search worker thread");
         workers.push(handle);
     }
+    workers
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExitReason {
+    StdinEof,
+    ShutdownOp,
+    IdleTimeout,
+}
+
+#[cfg(test)]
+fn run_server<R, W>(reader: R, writer: W, idle_timeout_ms: u64) -> ExitReason
+where
+    R: BufRead + Send + 'static,
+    W: Write + Send + 'static,
+{
+    run_server_with_budget(reader, writer, idle_timeout_ms, DEFAULT_CACHE_BUDGET_MB)
+}
+
+fn run_server_with_budget<R, W>(
+    reader: R,
+    writer: W,
+    idle_timeout_ms: u64,
+    cache_budget_mb: u64,
+) -> ExitReason
+where
+    R: BufRead + Send + 'static,
+    W: Write + Send + 'static,
+{
+    let state = Arc::new(DaemonState::new(cache_budget_mb));
+    let queue = Arc::new(WorkQueue::new());
+    let shared_writer: SharedWriter = Arc::new(Mutex::new(Box::new(writer)));
+    let workers = spawn_workers(&queue);
 
     let reader_state = Arc::clone(&state);
     let reader_queue = Arc::clone(&queue);
@@ -1006,6 +1286,7 @@ where
                             &reader_writer,
                             &reader_state,
                             &Response::err(0, "Request exceeds maximum frame size"),
+                            true,
                         );
                     }
                     Ok(ReadLineStatus::Line(line)) => {
@@ -1020,6 +1301,7 @@ where
                                     &reader_state,
                                     &reader_queue,
                                     &reader_writer,
+                                    None,
                                 ) {
                                     break;
                                 }
@@ -1029,6 +1311,7 @@ where
                                     &reader_writer,
                                     &reader_state,
                                     &Response::err(request_id, error),
+                                    true,
                                 );
                             }
                         }
@@ -1039,6 +1322,7 @@ where
                                 &reader_writer,
                                 &reader_state,
                                 &Response::err(0, error.to_string()),
+                                true,
                             );
                             continue;
                         }
@@ -1093,7 +1377,7 @@ where
     state.wait_for_in_flight_zero(Duration::from_secs(2));
 
     if let Some(req_id) = shutdown_request_id {
-        send_response(&shared_writer, &state, &Response::ok_empty(req_id));
+        send_response(&shared_writer, &state, &Response::ok_empty(req_id), true);
     }
     let _ = shared_writer.lock().flush();
 
@@ -1104,8 +1388,18 @@ where
     exit_reason
 }
 
-fn parse_args() -> Result<u64, String> {
+struct CliArgs {
+    idle_timeout_ms: u64,
+    cache_budget_mb: u64,
+    serve_ipc: Option<String>,
+    notify_ready: bool,
+}
+
+fn parse_args() -> Result<CliArgs, String> {
     let mut idle_timeout_ms = DEFAULT_IDLE_TIMEOUT_MS;
+    let mut cache_budget_mb = DEFAULT_CACHE_BUDGET_MB;
+    let mut serve_ipc = None;
+    let mut notify_ready = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--idle-timeout-ms" {
@@ -1119,15 +1413,40 @@ fn parse_args() -> Result<u64, String> {
             idle_timeout_ms = value
                 .parse::<u64>()
                 .map_err(|_| format!("Invalid --idle-timeout-ms value: {value}"))?;
+        } else if arg == "--cache-budget-mb" {
+            let value = args
+                .next()
+                .ok_or_else(|| "Missing value for --cache-budget-mb".to_owned())?;
+            cache_budget_mb = value
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid --cache-budget-mb value: {value}"))?;
+        } else if let Some(value) = arg.strip_prefix("--cache-budget-mb=") {
+            cache_budget_mb = value
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid --cache-budget-mb value: {value}"))?;
+        } else if arg == "--serve-ipc" {
+            let value = args
+                .next()
+                .ok_or_else(|| "Missing value for --serve-ipc".to_owned())?;
+            serve_ipc = Some(value);
+        } else if let Some(value) = arg.strip_prefix("--serve-ipc=") {
+            serve_ipc = Some(value.to_owned());
+        } else if arg == "--notify-ready" {
+            notify_ready = true;
         } else {
             return Err(format!("Unknown argument: {arg}"));
         }
     }
-    Ok(idle_timeout_ms)
+    Ok(CliArgs {
+        idle_timeout_ms,
+        cache_budget_mb,
+        serve_ipc,
+        notify_ready,
+    })
 }
 
 fn main() {
-    let idle_timeout_ms = match parse_args() {
+    let cli = match parse_args() {
         Ok(value) => value,
         Err(error) => {
             eprintln!("metis_search_daemon: {error}");
@@ -1135,9 +1454,22 @@ fn main() {
         }
     };
 
+    if let Some(endpoint) = cli.serve_ipc {
+        if let Err(error) = ipc::run_ipc_server(
+            &endpoint,
+            cli.idle_timeout_ms,
+            cli.cache_budget_mb,
+            cli.notify_ready,
+        ) {
+            eprintln!("metis_search_daemon: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let reader = BufReader::new(io::stdin());
     let writer = BufWriter::new(io::stdout());
-    let reason = run_server(reader, writer, idle_timeout_ms);
+    let reason = run_server_with_budget(reader, writer, cli.idle_timeout_ms, cli.cache_budget_mb);
     // On ShutdownOp or IdleTimeout, the stdin reader thread may still be
     // blocked in read(0). All handles/workers/stdout are already cleanly
     // flushed and dropped, so exit cleanly now.
@@ -1578,5 +1910,31 @@ mod tests {
         assert!(client.send("shutdown", serde_json::json!({})).ok);
         drop(client);
         assert_eq!(server.join().unwrap(), ExitReason::ShutdownOp);
+    }
+
+    #[test]
+    fn closed_conn_context_rejects_late_handle_registration_and_keeps_daemon_quiescent() {
+        let dir = TempDir::new().unwrap();
+        let state = DaemonState::new(32);
+        let conn = ConnContext::new_ipc();
+        assert!(conn.try_track_handle(99));
+        assert_eq!(conn.close_and_drain(), vec![99]);
+        assert!(!conn.try_track_handle(100));
+
+        let resp = handle_create(
+            &state,
+            1,
+            CreateParams {
+                base_path: dir.path().to_string_lossy().into_owned(),
+                frecency_db_path: String::new(),
+                history_db_path: String::new(),
+                follow_symlinks: false,
+                enable_fs_root_scanning: false,
+                enable_home_dir_scanning: false,
+            },
+            Some(&conn),
+        );
+        assert!(!resp.ok);
+        assert!(state.is_quiescent());
     }
 }

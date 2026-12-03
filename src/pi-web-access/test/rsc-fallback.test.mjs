@@ -89,7 +89,7 @@ test("short Readability output falls back to useful Defuddle content", async (t)
 	assert.match(result.content, /Useful Defuddle content after the short Readability article/);
 });
 
-test("Defuddle processing failures stay contained and do not return the fallback body", async (t) => {
+test("hidden template HTML without useful body stays contained and does not return footer boilerplate", async (t) => {
 	const originalConsoleError = console.error;
 	t.after(() => {
 		globalThis.fetch = originalFetch;
@@ -107,7 +107,7 @@ test("Defuddle processing failures stay contained and do not return the fallback
 	const result = await extractContent("https://example.com/defuddle-selector-failure", undefined, { fetch: globalThis.fetch, lookup });
 
 	assert.equal(consoleErrors.length, 0);
-	assert.match(result.error, /Defuddle failed to process document: Unknown pseudo-class :a/);
+	assert.match(result.error ?? "", /Could not extract readable content from HTML structure/);
 	assert.doesNotMatch(result.content, /Copyright 2026/);
 });
 
@@ -148,4 +148,30 @@ test("RSC specialized blocks preserve code, escaped cells, shared refs and cycle
 	assert.deepEqual(extractRSCContent(html), { title: "Blocks", content: intro.trim() +
 		"\n\n`$undefined`\n\n```\nconst alpha = 1;\n```\n\n" +
 		"| Left | Right |\n| --- | --- |\n| a\\|b | c\\\\d |\n\nShared passage.\n\nShared passage." });
+});
+
+test("HTML extraction still succeeds via lazy JS fallback when native worker is unavailable", async (t) => {
+	const prevBin = process.env.METIS_WEB_WORKER_BIN;
+	t.after(() => {
+		globalThis.fetch = originalFetch;
+		if (prevBin === undefined) delete process.env.METIS_WEB_WORKER_BIN;
+		else process.env.METIS_WEB_WORKER_BIN = prevBin;
+	});
+	process.env.METIS_WEB_WORKER_BIN = "0";
+	const body = "Lazy fallback keeps Apple Silicon and Linux arm64 HTML extraction working. ".repeat(20);
+	globalThis.fetch = async () => new Response(
+		`<!doctype html><html><head><title>Arm64 Fallback</title></head><body><article><h1>Arm64 Fallback</h1><p>${body}</p></article></body></html>`,
+		{
+			status: 200,
+			headers: {
+				"content-type": "text/html",
+				link: '</openapi.json>; rel="service-desc"',
+			},
+		},
+	);
+	const result = await extractContent("https://example.com/arm64-page", undefined, { fetch: globalThis.fetch, lookup });
+	assert.equal(result.error, null);
+	assert.equal(result.title, "Arm64 Fallback");
+	assert.match(result.content, /Lazy fallback keeps Apple Silicon and Linux arm64 HTML extraction working/);
+	assert.match(result.content, /https:\/\/example\.com\/openapi\.json/);
 });

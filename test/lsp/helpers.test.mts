@@ -479,6 +479,65 @@ test("diagnostic routes skip missing defaults but preserve explicit selection", 
   }
 });
 
+import { PublishedDiagnostics } from "../../src/pi-lsp/published-diagnostics.ts";
+
+test("PublishedDiagnostics retains publications needed by active waiters under eviction pressure", async () => {
+  const store = new PublishedDiagnostics({ name: "rust-analyzer", diagnosticsSettleMs: 30 }, 1000);
+  const targetUri = "file:///repo/src/target.rs";
+  const expected = [
+    {
+      severity: 1 as const,
+      message: "cannot find value `x` in this scope",
+      range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+    },
+  ];
+  const waiting = store.wait(targetUri, { afterVersion: 0, diagnostics: [], waitMs: 200 });
+  store.publish(targetUri, expected);
+  // Flood beyond MAX_PUBLICATIONS (256) with unrelated URIs before settle fires.
+  for (let i = 0; i < 300; i++) {
+    store.publish(`file:///repo/src/other-${i}.rs`, []);
+  }
+  const settled = await waiting;
+  assert.deepEqual(settled, expected);
+});
+
+test("PublishedDiagnostics keeps versions monotonic across eviction and pins URIs across in-flight pulls", async () => {
+  const store = new PublishedDiagnostics({ name: "rust-analyzer", diagnosticsSettleMs: 25 }, 1000);
+  const targetUri = "file:///repo/src/evicted.rs";
+  const expected = [
+    {
+      severity: 1 as const,
+      message: "mismatched types",
+      range: { start: { line: 1, character: 0 }, end: { line: 1, character: 4 } },
+    },
+  ];
+  // Initial empty publish, then evict before wait() registers (no waiter/pin active).
+  store.publish(targetUri, []);
+  const afterVersion = store.get(targetUri)!.version;
+  for (let i = 0; i < 300; i++) {
+    store.publish(`file:///repo/src/flood-${i}.rs`, []);
+  }
+  assert.equal(store.get(targetUri), undefined);
+  const waiting = store.wait(targetUri, { afterVersion, diagnostics: [], waitMs: 200 });
+  store.publish(targetUri, expected);
+  assert.deepEqual(await waiting, expected);
+
+  // Pin protects pre-pull non-empty diagnostics from eviction while pull is in flight.
+  const pinnedUri = "file:///repo/src/pinned.rs";
+  const unpin = store.pin(pinnedUri);
+  store.publish(pinnedUri, expected);
+  const pinnedAfterVersion = store.get(pinnedUri)!.version - 1;
+  for (let i = 0; i < 300; i++) {
+    store.publish(`file:///repo/src/flood2-${i}.rs`, []);
+  }
+  try {
+    const resolved = await store.wait(pinnedUri, { afterVersion: pinnedAfterVersion, diagnostics: [], waitMs: 100 });
+    assert.deepEqual(resolved, expected);
+  } finally {
+    unpin();
+  }
+});
+
 function testAdapter(name: string, extensions: string[]): LspServerAdapter {
   return {
     name,

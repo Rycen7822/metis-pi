@@ -1,5 +1,7 @@
 mod entities;
 mod html_md;
+mod http_fetch;
+mod ipc;
 mod pdf;
 mod ssrf;
 
@@ -9,11 +11,14 @@ use serde_json::Value;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-const MAX_REQUEST_LINE_BYTES: usize = 80 * 1024 * 1024;
+pub(crate) const MAX_REQUEST_LINE_BYTES: usize = 80 * 1024 * 1024;
+pub(crate) const WORKER_CONCURRENCY: usize = 6;
 const MAX_PDF_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const DEFAULT_MAX_PDF_PAGES: usize = 100;
 
@@ -70,32 +75,57 @@ struct ErrResponse {
     error: String,
 }
 
-enum StdinEvent {
+pub(crate) enum StdinEvent {
     Line(Vec<u8>),
     TooLong,
     Eof,
     IoError,
 }
 
-fn parse_idle_ms() -> u64 {
+struct CliConfig {
+    idle_ms: u64,
+    serve_ipc: Option<String>,
+    notify_ready: bool,
+}
+
+fn parse_cli_config() -> CliConfig {
+    let mut idle_ms = 0u64;
+    let mut serve_ipc = None;
+    let mut notify_ready = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--idle-ms" {
             if let Some(val) = args.next() {
                 if let Ok(ms) = val.parse::<u64>() {
-                    return ms;
+                    idle_ms = ms;
                 }
             }
         } else if let Some(val) = arg.strip_prefix("--idle-ms=") {
             if let Ok(ms) = val.parse::<u64>() {
-                return ms;
+                idle_ms = ms;
             }
+        } else if arg == "--serve-ipc" {
+            if let Some(val) = args.next() {
+                if !val.trim().is_empty() {
+                    serve_ipc = Some(val);
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--serve-ipc=") {
+            if !val.trim().is_empty() {
+                serve_ipc = Some(val.to_string());
+            }
+        } else if arg == "--notify-ready" {
+            notify_ready = true;
         }
     }
-    0
+    CliConfig {
+        idle_ms,
+        serve_ipc,
+        notify_ready,
+    }
 }
 
-fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<StdinEvent> {
+pub(crate) fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<StdinEvent> {
     let mut buf = Vec::new();
     let mut exceeded = false;
     loop {
@@ -142,14 +172,14 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Std
     }
 }
 
-fn write_json_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
+pub(crate) fn write_json_line<W: Write, T: Serialize>(writer: &mut W, value: &T) -> io::Result<()> {
     serde_json::to_writer(&mut *writer, value)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     writer.write_all(b"\n")?;
     writer.flush()
 }
 
-fn decode_html_bytes(bytes: &[u8], charset: Option<&str>) -> String {
+pub(crate) fn decode_html_bytes(bytes: &[u8], charset: Option<&str>) -> String {
     if let Some((enc, bom_len)) = encoding_rs::Encoding::for_bom(bytes) {
         let (decoded, _, _) = enc.decode(&bytes[bom_len..]);
         return decoded.into_owned();
@@ -193,6 +223,7 @@ fn handle_request(req: RequestEnvelope) -> (Result<Value, String>, bool) {
         "ping" => (
             Ok(serde_json::json!({
                 "pong": true,
+                "pid": std::process::id(),
                 "version": env!("CARGO_PKG_VERSION"),
             })),
             false,
@@ -274,11 +305,27 @@ fn handle_request(req: RequestEnvelope) -> (Result<Value, String>, bool) {
                 Err(e) => (Err(format!("Invalid check_ssrf_ip payload: {e}")), false),
             }
         }
+        "fetch_and_extract" => {
+            let parsed: Result<http_fetch::FetchAndExtractPayload, _> =
+                serde_json::from_value(req.payload);
+            match parsed {
+                Ok(p) => match http_fetch::fetch_and_extract(p) {
+                    Ok(res) => (
+                        serde_json::to_value(res).map_err(|e| {
+                            format!("Failed to serialize fetch_and_extract result: {e}")
+                        }),
+                        false,
+                    ),
+                    Err(e) => (Err(e), false),
+                },
+                Err(e) => (Err(format!("Invalid fetch_and_extract payload: {e}")), false),
+            }
+        }
         other => (Err(format!("Unknown op: {other}")), false),
     }
 }
 
-fn process_line(line: &[u8]) -> (Option<Value>, bool) {
+pub(crate) fn process_line(line: &[u8]) -> (Option<Value>, bool) {
     let trimmed = trim_ascii_ws(line);
     if trimmed.is_empty() {
         return (None, false);
@@ -348,9 +395,120 @@ fn trim_ascii_ws(mut s: &[u8]) -> &[u8] {
     s
 }
 
+pub(crate) struct ConcurrentDispatcher {
+    tx: Option<mpsc::SyncSender<Vec<u8>>>,
+    workers: Vec<thread::JoinHandle<()>>,
+    in_flight: Arc<AtomicUsize>,
+    shutdown: Arc<AtomicBool>,
+    write_failed: Arc<AtomicBool>,
+}
+
+impl ConcurrentDispatcher {
+    pub(crate) fn new<W: Write + Send + 'static>(
+        writer: Arc<Mutex<W>>,
+        concurrency: usize,
+        on_done: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        let count = concurrency.max(1);
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(count * 2);
+        let rx = Arc::new(Mutex::new(rx));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let write_failed = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::with_capacity(count);
+        for idx in 0..count {
+            let rx = Arc::clone(&rx);
+            let writer = Arc::clone(&writer);
+            let in_flight = Arc::clone(&in_flight);
+            let shutdown = Arc::clone(&shutdown);
+            let write_failed = Arc::clone(&write_failed);
+            let on_done = on_done.clone();
+            let handle = thread::Builder::new()
+                .name(format!("web-worker-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let line = match rx.lock() {
+                            Ok(guard) => match guard.recv() {
+                                Ok(line) => line,
+                                Err(_) => break,
+                            },
+                            Err(_) => break,
+                        };
+                        let (resp_opt, should_exit) = process_line(&line);
+                        if let Some(resp) = resp_opt {
+                            let failed = match writer.lock() {
+                                Ok(mut w) => write_json_line(&mut *w, &resp).is_err(),
+                                Err(_) => true,
+                            };
+                            if failed {
+                                write_failed.store(true, Ordering::Release);
+                            }
+                        }
+                        if should_exit {
+                            shutdown.store(true, Ordering::Release);
+                        }
+                        in_flight.fetch_sub(1, Ordering::AcqRel);
+                        if let Some(cb) = on_done.as_ref() {
+                            cb();
+                        }
+                    }
+                })
+                .expect("spawn web worker thread");
+            workers.push(handle);
+        }
+        Self {
+            tx: Some(tx),
+            workers,
+            in_flight,
+            shutdown,
+            write_failed,
+        }
+    }
+
+    pub(crate) fn submit(&self, line: Vec<u8>) -> bool {
+        let Some(tx) = self.tx.as_ref() else {
+            return false;
+        };
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        if tx.send(line).is_err() {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn should_stop(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire) || self.write_failed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn shutdown_requested(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn finish(mut self) {
+        self.tx.take();
+        for w in self.workers {
+            let _ = w.join();
+        }
+    }
+}
+
 fn main() {
-    let idle_ms = parse_idle_ms();
-    let (tx, rx) = mpsc::sync_channel::<StdinEvent>(4);
+    let cfg = parse_cli_config();
+    if let Some(endpoint) = cfg.serve_ipc.as_deref() {
+        let idle = if cfg.idle_ms > 0 { cfg.idle_ms } else { 60_000 };
+        if let Err(err) = ipc::serve_ipc(endpoint, idle, cfg.notify_ready) {
+            eprintln!("metis_web_worker IPC server error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let idle_ms = cfg.idle_ms;
+    let (tx, rx) = mpsc::sync_channel::<StdinEvent>(WORKER_CONCURRENCY * 2);
 
     thread::spawn(move || {
         let stdin = io::stdin();
@@ -374,14 +532,23 @@ fn main() {
         }
     });
 
-    let stdout = io::stdout();
-    let mut writer = BufWriter::with_capacity(64 * 1024, stdout.lock());
+    let writer = Arc::new(Mutex::new(BufWriter::with_capacity(64 * 1024, io::stdout())));
+    let dispatcher = ConcurrentDispatcher::new(Arc::clone(&writer), WORKER_CONCURRENCY, None);
 
     loop {
+        if dispatcher.should_stop() {
+            break;
+        }
         let ev = if idle_ms > 0 {
             match rx.recv_timeout(Duration::from_millis(idle_ms)) {
                 Ok(ev) => ev,
-                Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    if dispatcher.in_flight() == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         } else {
             match rx.recv() {
@@ -391,8 +558,7 @@ fn main() {
         };
 
         match ev {
-            StdinEvent::Eof => break,
-            StdinEvent::IoError => break,
+            StdinEvent::Eof | StdinEvent::IoError => break,
             StdinEvent::TooLong => {
                 let resp = ErrResponse {
                     id: Value::Null,
@@ -401,23 +567,22 @@ fn main() {
                         "Request exceeds maximum line limit ({MAX_REQUEST_LINE_BYTES} bytes)"
                     ),
                 };
-                if write_json_line(&mut writer, &resp).is_err() {
+                let failed = match writer.lock() {
+                    Ok(mut w) => write_json_line(&mut *w, &resp).is_err(),
+                    Err(_) => true,
+                };
+                if failed {
                     break;
                 }
             }
             StdinEvent::Line(line) => {
-                let (resp_opt, should_exit) = process_line(&line);
-                if let Some(resp) = resp_opt {
-                    if write_json_line(&mut writer, &resp).is_err() {
-                        break;
-                    }
-                }
-                if should_exit {
+                if !dispatcher.submit(line) {
                     break;
                 }
             }
         }
     }
+    dispatcher.finish();
 }
 
 #[cfg(test)]
@@ -486,5 +651,71 @@ mod tests {
             StdinEvent::Line(l) => assert_eq!(l, b"short"),
             _ => panic!("expected short line"),
         }
+    }
+
+    #[test]
+    fn concurrent_dispatcher_completes_fast_url_before_slow_url() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    handles.push(thread::spawn(move || {
+                        let mut buf = [0u8; 512];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        if req.contains("GET /slow") {
+                            thread::sleep(Duration::from_millis(350));
+                        }
+                        let body = if req.contains("GET /slow") { "slow-body" } else { "fast-body" };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }));
+                }
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let out = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let dispatcher = ConcurrentDispatcher::new(Arc::clone(&out), 3, None);
+        let slow_req = serde_json::json!({
+            "id": "slow",
+            "op": "fetch_and_extract",
+            "url": format!("http://{addr}/slow"),
+            "allow_ranges": ["127.0.0.0/8"],
+            "timeout_ms": 3000,
+            "extract_html": false,
+            "extract_pdf": false
+        });
+        let fast_req = serde_json::json!({
+            "id": "fast",
+            "op": "fetch_and_extract",
+            "url": format!("http://{addr}/fast"),
+            "allow_ranges": ["127.0.0.0/8"],
+            "timeout_ms": 3000,
+            "extract_html": false,
+            "extract_pdf": false
+        });
+        assert!(dispatcher.submit(slow_req.to_string().into_bytes()));
+        assert!(dispatcher.submit(fast_req.to_string().into_bytes()));
+        dispatcher.finish();
+        let _ = server.join();
+
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        let ids: Vec<String> = text
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap()["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids, vec!["fast".to_string(), "slow".to_string()]);
     }
 }

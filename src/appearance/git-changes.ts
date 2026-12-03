@@ -35,7 +35,7 @@ import { Worker } from "node:worker_threads";
 import { existsSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { NativeHelperClient, resolveHelperBinary } from "../native-helper/client.ts";
+import { getSharedHelperClient, NativeHelperClient, resolveHelperBinary } from "../native-helper/client.ts";
 
 export interface GitChangeStat {
   readonly additions: number;
@@ -237,6 +237,7 @@ async function defaultExec(args: readonly string[], cwd: string, env?: Record<st
 /** One lazily owned helper (or fallback worker) keeps fork/exec and its bounded wait off the UI thread. */
 function createGitWorker(): { exec: GitExec; dispose(): Promise<void> } {
   let client: NativeHelperClient | undefined;
+  let clientAbort: AbortController | undefined;
   let worker: Worker | undefined, next = 0, generation = 0;
   let retiring = Promise.resolve();
   const pending = new Map<number, (result: GitExecResult) => void>();
@@ -249,18 +250,13 @@ function createGitWorker(): { exec: GitExec; dispose(): Promise<void> } {
       const version = generation;
       await retiring;
       if (version !== generation) return { ok: false, stdout: "", code: null };
-      if (!client && !worker) {
+      if (!worker) {
         const helperBin = resolveHelperBinary();
-        if (helperBin) {
-          const current = new NativeHelperClient({
-            binaryPath: helperBin,
-            idleTimeoutMs: 60_000,
-            onExit: () => {
-              if (client === current) { client = undefined; failPending(); }
-            },
-          });
-          client = current;
-        } else {
+        const shared = helperBin ? getSharedHelperClient(helperBin, 60_000) : undefined;
+        if (shared) {
+          client = shared;
+          clientAbort ??= new AbortController();
+        } else if (!client) {
           const current = new Worker(new URL("./git-worker.mjs", import.meta.url), {
             execArgv: [], workerData: { timeout: GIT_EXEC_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 },
           });
@@ -282,15 +278,26 @@ function createGitWorker(): { exec: GitExec; dispose(): Promise<void> } {
       }
       if (client) {
         const current = client;
+        const signal = clientAbort?.signal;
         try {
+          const callerEnv: Record<string, string> = {};
+          for (const [key, value] of Object.entries(process.env)) {
+            if (typeof value === "string") callerEnv[key] = value;
+          }
+          if (env) {
+            for (const [key, value] of Object.entries(env)) {
+              if (typeof value === "string") callerEnv[key] = value;
+            }
+          }
           const result = await current.request<GitExecResult>("git_exec", {
             args: [...args],
             cwd,
-            ...(env ? { env } : {}),
+            env: callerEnv,
+            replace_env: true,
             timeout_ms: GIT_EXEC_TIMEOUT_MS,
             max_buffer: 8 * 1024 * 1024,
-          });
-          return client === current ? result : { ok: false, stdout: "", code: null };
+          }, signal);
+          return version === generation ? result : { ok: false, stdout: "", code: null };
         } catch {
           return { ok: false, stdout: "", code: null };
         }
@@ -305,12 +312,20 @@ function createGitWorker(): { exec: GitExec; dispose(): Promise<void> } {
     dispose() {
       generation++;
       const currentClient = client;
+      const currentAbort = clientAbort;
       const currentWorker = worker;
       client = undefined;
+      clientAbort = undefined;
       worker = undefined;
+      currentAbort?.abort();
       failPending();
-      if (currentClient) retiring = currentClient.dispose().catch(() => {});
-      else if (currentWorker) retiring = currentWorker.terminate().then(() => {});
+      if (currentClient && currentClient.pendingCount === 0) {
+        retiring = currentClient.dispose().catch(() => {});
+      } else if (currentWorker) {
+        retiring = currentWorker.terminate().then(() => {});
+      } else {
+        retiring = Promise.resolve();
+      }
       return retiring;
     },
   };

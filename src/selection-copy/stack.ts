@@ -27,6 +27,6 @@ export function stackComponents(components: Component[]): Component {
       return lines;
     },
     handleMouse(event) { return container.handleMouse(event); },
-    invalidate() { container.invalidate(); releaseCopyCache(this); },
+    invalidate() { snapshots.length = 0; container.invalidate(); releaseCopyCache(this); },
   };
 }

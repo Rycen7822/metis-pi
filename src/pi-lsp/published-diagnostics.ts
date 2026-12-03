@@ -2,12 +2,15 @@ import { documentKey } from "./files.ts";
 import type { LspDiagnostic, LspServerAdapter } from "./types.ts";
 
 const PUBLISHED_DIAGNOSTICS_SETTLE_MS = 800;
+const MAX_PUBLICATIONS = 256;
 type Publication = { version: number; diagnostics: LspDiagnostic[] };
 
 /** Owns publication versions, waiters and grace/settle timers, independent of JSON-RPC requests. */
 export class PublishedDiagnostics {
   #publications = new Map<string, Publication>();
   #waiters = new Map<string, Set<{ onPublish: (publication: Publication) => void; reject: (reason: unknown) => void }>>();
+  #pins = new Map<string, number>();
+  #nextVersion = 0;
   #adapter: Pick<LspServerAdapter, "name" | "diagnosticsSettleMs">;
   #timeoutMs: number;
 
@@ -20,10 +23,36 @@ export class PublishedDiagnostics {
     return this.#publications.get(documentKey(uri));
   }
 
+  pin(uri: string): () => void {
+    const key = documentKey(uri);
+    this.#pins.set(key, (this.#pins.get(key) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const count = (this.#pins.get(key) ?? 0) - 1;
+      if (count > 0) this.#pins.set(key, count);
+      else this.#pins.delete(key);
+      this.#evictOverflow();
+    };
+  }
+
+  #evictOverflow() {
+    if (this.#publications.size <= MAX_PUBLICATIONS) return;
+    for (const candidate of this.#publications.keys()) {
+      if (this.#publications.size <= MAX_PUBLICATIONS) break;
+      if (this.#waiters.has(candidate) || this.#pins.has(candidate)) continue;
+      this.#publications.delete(candidate);
+    }
+  }
+
   publish(uri: string, diagnostics: LspDiagnostic[]) {
     const key = documentKey(uri);
-    const publication = { version: (this.#publications.get(key)?.version ?? 0) + 1, diagnostics };
+    const previous = this.#publications.get(key);
+    const publication = { version: ++this.#nextVersion, diagnostics };
+    if (previous) this.#publications.delete(key);
     this.#publications.set(key, publication);
+    this.#evictOverflow();
     for (const waiter of [...this.#waiters.get(key) ?? []]) waiter.onPublish(publication);
   }
 
@@ -44,6 +73,7 @@ export class PublishedDiagnostics {
       let fallbackTimer: NodeJS.Timeout | undefined;
       let overallTimer: NodeJS.Timeout | undefined;
       let sawNonEmptyPublication = false;
+      let latestPublication: Publication | undefined;
       const afterVersion = fallback?.afterVersion ?? 0;
 
       const dispose = () => {
@@ -53,6 +83,7 @@ export class PublishedDiagnostics {
         const set = this.#waiters.get(key);
         set?.delete(waiter);
         if (set && set.size === 0) this.#waiters.delete(key);
+        this.#evictOverflow();
       };
       const settleWith = (diagnostics: LspDiagnostic[]) => {
         dispose();
@@ -64,12 +95,13 @@ export class PublishedDiagnostics {
       };
       const onPublish = (publication: Publication) => {
         if (publication.version <= afterVersion) return;
+        latestPublication = publication;
         if (fallback && publication.diagnostics.length === 0 && !sawNonEmptyPublication) return;
         sawNonEmptyPublication ||= publication.diagnostics.length > 0;
         if (fallbackTimer) clearTimeout(fallbackTimer);
         if (settleTimer) clearTimeout(settleTimer);
         settleTimer = setTimeout(
-          () => settleWith(this.#publications.get(key)?.diagnostics ?? []),
+          () => settleWith((this.#publications.get(key) ?? latestPublication)?.diagnostics ?? []),
           this.#adapter.diagnosticsSettleMs ?? PUBLISHED_DIAGNOSTICS_SETTLE_MS,
         );
       };
@@ -82,14 +114,14 @@ export class PublishedDiagnostics {
       if (fallback) {
         fallbackTimer = setTimeout(
           () => {
-            const latest = this.#publications.get(key);
+            const latest = this.#publications.get(key) ?? latestPublication;
             settleWith(latest && latest.version > afterVersion ? latest.diagnostics : fallback.diagnostics);
           },
           Math.min(fallback.waitMs, this.#timeoutMs),
         );
       }
       overallTimer = setTimeout(() => {
-        const latest = this.#publications.get(key);
+        const latest = this.#publications.get(key) ?? latestPublication;
         if (latest && latest.version > afterVersion) {
           settleWith(latest.diagnostics);
         } else if (fallback) {

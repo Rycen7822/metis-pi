@@ -68,7 +68,7 @@ import {
   toRequestHeaders,
   touchClones,
   webFetch
-} from "./chunk-K7TPGNKG.js";
+} from "./chunk-NR5N65QC.js";
 import {
   ALL_SEARCH_PROVIDERS,
   AmbiguousModelError,
@@ -3106,6 +3106,40 @@ function decodeResultUrl(href) {
 function isDuckDuckGoAvailable() {
   return true;
 }
+function decodeHtmlEntities(text) {
+  return text.replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(Number.parseInt(hex, 16))).replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number.parseInt(dec, 10))).replace(/&quot;/g, '"').replace(/&apos;|&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&");
+}
+function stripHtmlTags(html) {
+  return decodeHtmlEntities(html.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
+}
+function parseDuckDuckGoHtml(html) {
+  const results = [];
+  const containerRe = /<div\b([^>]*\bclass\s*=\s*["'][^"']*\bresult\b[^"']*["'][^>]*)>/gi;
+  const starts = [];
+  let m;
+  while ((m = containerRe.exec(html)) !== null) {
+    const attrs = m[1] ?? "";
+    const classMatch = /\bclass\s*=\s*["']([^"']*)["']/i.exec(attrs);
+    const classes = (classMatch?.[1] ?? "").split(/\s+/);
+    if (!classes.includes("result")) continue;
+    starts.push({ index: m.index, isAd: classes.includes("result--ad") });
+  }
+  for (let i = 0; i < starts.length; i++) {
+    if (starts[i].isAd) continue;
+    const block = html.slice(starts[i].index, starts[i + 1]?.index ?? html.length);
+    const anchorMatch = /<a\b([^>]*\bclass\s*=\s*["'][^"']*\bresult__a\b[^"']*["'][^>]*)>([\s\S]*?)<\/a>/i.exec(block);
+    if (!anchorMatch) continue;
+    const hrefMatch = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(anchorMatch[1] ?? "");
+    const href = decodeHtmlEntities((hrefMatch?.[1] ?? hrefMatch?.[2] ?? hrefMatch?.[3] ?? "").trim());
+    const title = stripHtmlTags(anchorMatch[2] ?? "");
+    const snippetMatch = /<(?:a|div|span)\b[^>]*\bclass\s*=\s*["'][^"']*\bresult__snippet\b[^"']*["'][^>]*>([\s\S]*?)<\/(?:a|div|span)>/i.exec(
+      block
+    );
+    const snippet = snippetMatch ? stripHtmlTags(snippetMatch[1] ?? "") : "";
+    results.push({ title, href, snippet });
+  }
+  return results;
+}
 async function searchWithDuckDuckGo(query, options = {}) {
   if (options.recencyFilter) throw new SearchUnsupportedFilterError("DuckDuckGo HTML adapter does not support recencyFilter");
   const url = new URL(SEARCH_URL);
@@ -3124,23 +3158,17 @@ async function searchWithDuckDuckGo(query, options = {}) {
       const body = await response.text();
       throw new SearchHttpError(response.status, `DuckDuckGo search error ${response.status}: ${body.slice(0, 300)}`);
     }
-    const { parseHTML } = await import("linkedom");
-    const { document } = parseHTML(await response.text());
+    const parsed = parseDuckDuckGoHtml(await response.text());
     const filters = normalizeDomainFilters(options.domainFilter);
     const results = [];
     const numResults = normalizeSearchResultCount(options.numResults);
     let parseableResults = 0;
-    for (const container of document.querySelectorAll(".result")) {
-      if (container.classList.contains("result--ad")) continue;
-      const anchor = container.querySelector(".result__a");
-      const title = anchor?.textContent?.trim() ?? "";
-      const href = anchor?.getAttribute("href")?.trim() ?? "";
-      const resultUrl = href ? decodeResultUrl(href) : null;
-      if (!title || !resultUrl) continue;
+    for (const item of parsed) {
+      const resultUrl = item.href ? decodeResultUrl(item.href) : null;
+      if (!item.title || !resultUrl) continue;
       parseableResults++;
       if (!matchesDomainFilter(resultUrl, filters)) continue;
-      const snippet = container.querySelector(".result__snippet")?.textContent?.trim() ?? "";
-      results.push({ title, url: resultUrl, snippet });
+      results.push({ title: item.title, url: resultUrl, snippet: item.snippet });
       if (results.length >= numResults) break;
     }
     if (parseableResults === 0) {
@@ -5874,7 +5902,8 @@ function* readHistoryEntries(reader, scope, select, options) {
   const references = scope === "branch" ? reader.getBranchMetadata() : reader.getEntriesMetadata();
   for (const reference of references) {
     if (!select(reference)) continue;
-    const entry = options?.cacheAdmission === "bypass" ? reader.getEntryForScan(reference.id) : reader.getEntry(reference.id);
+    const useScan = options?.cacheAdmission === "bypass" && typeof reader.getEntryForScan === "function";
+    const entry = useScan ? reader.getEntryForScan(reference.id) : reader.getEntry(reference.id);
     if (!entry) throw new Error(`Session entry not found: ${reference.id}`);
     yield entry;
   }
@@ -5889,6 +5918,8 @@ var CACHE_KEY_PATTERN = /^[A-Za-z0-9_-]+\.json$/;
 var CACHE_TMP_PATTERN = /^[A-Za-z0-9_-]+\.json\.\d+\.\d+(?:\.[a-f0-9]{32})?\.tmp$/;
 var CACHE_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 var MAX_METADATA_TEXT = 8192;
+var MAX_RAM_FETCH_RESULTS = 16;
+var MAX_RAM_FETCH_BYTES = 8 * 1024 * 1024;
 var DEFAULT_CACHE_LIMITS = { maxEntries: 128, maxBytes: 128 * 1024 * 1024 };
 var O_DIRECTORY = process.platform === "win32" ? 0 : constants.O_DIRECTORY ?? 0;
 var O_NOFOLLOW = process.platform === "win32" ? 0 : constants.O_NOFOLLOW ?? 0;
@@ -6206,7 +6237,36 @@ function pruneExpiredFetchCache(now = Date.now(), requestedLimits) {
   } catch {
   }
 }
+function estimateInlineFetchBytes(data) {
+  if (data.type !== "fetch" || !Array.isArray(data.urls)) return 0;
+  let bytes = 0;
+  for (const url of data.urls) {
+    bytes += (url.content.length + url.title.length + url.url.length + (url.error?.length ?? 0)) * 2;
+  }
+  return bytes;
+}
+function enforceFetchRamBudget(protectedId) {
+  const hotDiskBacked = [];
+  let totalBytes = 0;
+  for (const [id, data] of storedResults) {
+    if (data.type !== "fetch" || !data.fetchCache || !Array.isArray(data.urls)) continue;
+    const bytes = estimateInlineFetchBytes(data);
+    totalBytes += bytes;
+    hotDiskBacked.push({ id, data, bytes });
+  }
+  if (hotDiskBacked.length <= MAX_RAM_FETCH_RESULTS && totalBytes <= MAX_RAM_FETCH_BYTES) return;
+  let count = hotDiskBacked.length;
+  for (const entry of hotDiskBacked) {
+    if (count <= MAX_RAM_FETCH_RESULTS && totalBytes <= MAX_RAM_FETCH_BYTES) break;
+    if (entry.id === protectedId) continue;
+    const { urls: _dropped, ...dehydrated } = entry.data;
+    storedResults.set(entry.id, dehydrated);
+    count--;
+    totalBytes -= entry.bytes;
+  }
+}
 function storeResult(id, data) {
+  storedResults.delete(id);
   storedResults.set(id, data);
 }
 function storeFetchedContentResult(id, data) {
@@ -6218,14 +6278,18 @@ function storeFetchedContentResult(id, data) {
   } catch (err) {
     cacheError = `Failed to write fetched content cache: ${err instanceof Error ? err.message : String(err)}`;
   }
+  storedResults.delete(id);
   storedResults.set(id, ref ? { ...data, fetchCache: ref, urlMetadata: metadataForUrls(data.urls) } : { ...data, fetchCacheError: cacheError });
+  enforceFetchRamBudget(id);
   return createFetchSessionData(data, ref, cacheError);
 }
 function getResult(id) {
   const data = storedResults.get(id);
   if (!data) return null;
   const loaded = readCachedFetchData(data);
-  if (loaded !== data) storedResults.set(id, loaded);
+  storedResults.delete(id);
+  storedResults.set(id, loaded);
+  if (loaded !== data) enforceFetchRamBudget(id);
   return loaded;
 }
 function getAllResults() {
@@ -6286,7 +6350,7 @@ function loadSessionResults(ctx) {
   const now = Date.now();
   pruneExpiredFetchCache(now);
   const loaded = [];
-  for (const entry of readHistoryEntries(ctx.sessionManager, "branch", (reference) => reference.type === "custom" && reference.customType === "web-search-results")) {
+  for (const entry of readHistoryEntries(ctx.sessionManager, "branch", (reference) => reference.type === "custom" && reference.customType === "web-search-results", { cacheAdmission: "bypass" })) {
     if (entry.type === "custom" && entry.customType === "web-search-results") {
       const data = entry.data;
       if (isValidStoredData(data) && now - data.timestamp < CACHE_TTL_MS) {
@@ -7603,7 +7667,7 @@ function expandQueryString(query) {
 }
 var extractModulePromise;
 async function fetchAllContent(urls, signal, options) {
-  const extractModule = await (extractModulePromise ??= import("./chunk-4PDJIO6P.js"));
+  const extractModule = await (extractModulePromise ??= import("./chunk-VD3C6JDQ.js"));
   return extractModule.fetchAllContent(urls, signal, options);
 }
 async function fetchUncoveredContent(urls, provided, fetchPages) {
@@ -9606,7 +9670,11 @@ Open manually: ${handle.url}` }],
     endSession();
     widgetUnsubscribe?.();
     widgetUnsubscribe = null;
-    if (liveInstances.size === 0) activityMonitor.clear();
+    if (liveInstances.size === 0) {
+      activityMonitor.clear();
+      void import("./chunk-AZREMYIM.js").then(({ shutdownNativeWebWorker }) => shutdownNativeWebWorker()).catch(() => {
+      });
+    }
     widgetVisible = false;
   });
   if (webSearchEnabled) registerTool("search", {
