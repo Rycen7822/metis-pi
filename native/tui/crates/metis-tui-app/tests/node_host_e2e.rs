@@ -18,7 +18,10 @@ use metis_tui_app::app::{AppCommand, AppState};
 use metis_tui_app::backend::{BackendLaunchConfig, BackendSupervisor};
 use metis_tui_app::cli::PairedCommand;
 use metis_tui_app::ipc::{IpcClient, IpcEndpoint, IpcEvent};
+use metis_tui_app::modals::ActiveSelector;
+use metis_tui_app::panels::ActiveMetisPanel;
 use metis_tui_protocol::{BodyPartRequestPayload, Message};
+use metis_tui_render::{DiffEmitter, DiffOptions};
 use metis_tui_tty::keys::KeyContext;
 use metis_tui_tty::writer::PROGRAM_RESUME_TOKEN_ENV;
 
@@ -556,4 +559,310 @@ async fn unexpected_node_host_crash_enters_read_only_disconnected_state() {
     assert!(app.handle_key_sequence("\r", ctx, Instant::now()).is_empty());
 
     let _ = supervisor.graceful_shutdown(None, "cleanup").await;
+}
+
+fn write_panels_e2e_harness(dir: &Path) -> PathBuf {
+    let entry_ts = repo_root().join("src").join("tui-host").join("entry.ts");
+    let entry_url = format!("file://{}", entry_ts.display());
+    let script_path = dir.join("e2e-panels-host.mjs");
+    let script = format!(
+        r##"
+import {{ startNativeHost, parseNativeHostArgs }} from {entry_url:?};
+
+const cliArgs = parseNativeHostArgs(process.argv.slice(2));
+const entries = [
+  {{
+    id: "e-root-1",
+    parentId: null,
+    type: "message",
+    timestamp: "2026-01-01T00:00:00.000Z",
+    message: {{ role: "user", content: "Explain architecture" }},
+  }},
+];
+const sm = {{
+  getSessionId: () => "sess-panels-1",
+  getLeafId: () => entries[entries.length - 1].id,
+  onEntryAppended: () => () => {{}},
+  getEntryMetadata: (id) => entries.find((e) => e.id === id),
+  getEntriesMetadata: () => entries,
+  getBranchMetadata: () => entries,
+  getEntryForScan: (id) => entries.find((e) => e.id === id),
+  getEntry: (id) => entries.find((e) => e.id === id),
+}};
+
+const listeners = new Set();
+const emitEvent = (ev) => {{ for (const fn of listeners) fn(ev); }};
+const received = {{ modelSet: null, btwSubmitted: null, mcpReconnect: null, qAnswer: null }};
+let uiCtx = null;
+
+const {{ transport, server }} = await startNativeHost(cliArgs, async () => ({{
+  sessionManager: sm,
+  hasModel: true,
+  projectTrusted: true,
+  subscribe(fn) {{
+    listeners.add(fn);
+    return () => listeners.delete(fn);
+  }},
+  async bindExtensions(ui) {{
+    uiCtx = ui;
+  }},
+  async prompt(req) {{
+    if (req.text.includes("VISUAL_MATH_MERMAID")) {{
+      const runId = "run-vis-1";
+      emitEvent({{ type: "agent_start", runId }});
+      emitEvent({{
+        type: "message_update",
+        runId,
+        liveId: "live-vis-1",
+        partId: "0",
+        blockKind: "text",
+        delta: "Math:\n\n$$\\frac{{x+1}}{{y}}$$\n\n```mermaid\ngraph LR\n  Alpha --> Beta\n```\n",
+      }});
+      emitEvent({{ type: "agent_settled", runId, aborted: false, stopReason: "stop" }});
+      return {{ disposition: "started", runId }};
+    }}
+    if (req.text.includes("OPEN_QUESTIONNAIRE")) {{
+      const qParams = {{
+        questions: [{{
+          question: "Target runtime?",
+          header: "Runtime",
+          options: [
+            {{ label: "Rust", description: "Native binary" }},
+            {{ label: "Node", description: "Headless host" }},
+          ],
+          multiSelect: false,
+        }}],
+        mode: "blocking",
+      }};
+      void uiCtx.openDecision({{
+        kind: "questionnaire",
+        title: "Select runtime",
+        fields: [
+          {{
+            id: "q:0",
+            label: "Target runtime?",
+            kind: "single_select",
+            required: false,
+            defaultValue: {{ header: "Runtime", multiSelect: false, allowCustom: true }},
+            options: [
+              {{ id: "Rust", label: "Rust", description: "Native binary" }},
+              {{ id: "Node", label: "Node", description: "Headless host" }},
+            ],
+          }},
+          {{
+            id: "global_note",
+            label: "Global note",
+            kind: "text",
+            required: false,
+            options: [],
+          }},
+        ],
+        blockedKind: "question",
+        cancellable: true,
+      }}).then((reply) => {{
+        received.qAnswer = reply.values?.["q:0"]?.answer ?? null;
+        transport.sendEnvelope({{
+          v: 1,
+          lane: "control",
+          type: "notify",
+          payload: {{ level: "info", message: `Q_REPLY:${{received.qAnswer}}` }},
+        }});
+      }});
+      return {{ disposition: "handled" }};
+    }}
+    if (req.text.includes("OPEN_PANELS")) {{
+      transport.sendEnvelope({{
+        v: 1,
+        lane: "control",
+        type: "view.open",
+        payload: {{
+          viewId: "btw-e2e",
+          kind: "btw",
+          title: "BTW",
+          generation: 1,
+          state: {{ access: "read-only", status: "idle", lines: ["Side channel ready"] }},
+        }},
+      }});
+      return {{ disposition: "handled" }};
+    }}
+    if (req.text.includes("OPEN_MCP")) {{
+      transport.sendEnvelope({{
+        v: 1,
+        lane: "control",
+        type: "view.open",
+        payload: {{
+          viewId: "mcp-e2e",
+          kind: "mcp",
+          title: "MCP",
+          generation: 1,
+          state: {{ servers: [{{ name: "linear", transport: "stdio", status: "connected", tools: ["get_issue"] }}] }},
+        }},
+      }});
+      return {{ disposition: "handled" }};
+    }}
+    return {{ disposition: "handled" }};
+  }},
+  async handleControlOp(type, payload) {{
+    if (type === "models.list") {{
+      return {{
+        models: [
+          {{ provider: "anthropic", modelId: "claude-opus-4", displayName: "Claude Opus 4" }},
+          {{ provider: "openai", modelId: "gpt-5", displayName: "GPT-5" }},
+        ],
+      }};
+    }}
+    if (type === "model.set") {{
+      received.modelSet = `${{payload.provider}}/${{payload.modelId}}`;
+      return {{ provider: payload.provider, modelId: payload.modelId }};
+    }}
+    if (type === "action") {{
+      if (payload.target === "btw" && payload.kind === "prompt") {{
+        received.btwSubmitted = payload.payload?.text ?? null;
+        transport.sendEnvelope({{
+          v: 1,
+          lane: "control",
+          type: "view.state_patch",
+          payload: {{
+            viewId: "btw-e2e",
+            generation: 2,
+            patch: {{ status: "done", thread: [{{ question: received.btwSubmitted, answer: `BTW_ACK:${{received.btwSubmitted}}` }}] }},
+          }},
+        }});
+      }}
+      if (payload.target === "mcp" && payload.kind === "reconnect") {{
+        received.mcpReconnect = payload.payload?.server ?? null;
+        transport.sendEnvelope({{
+          v: 1,
+          lane: "control",
+          type: "notify",
+          payload: {{ level: "info", message: `MCP_RECONNECT:${{received.mcpReconnect}}` }},
+        }});
+      }}
+      return {{ ok: true }};
+    }}
+    return {{ ok: true }};
+  }},
+  async dispose() {{}},
+}}));
+void server;
+"##
+    );
+    fs::write(&script_path, script).expect("write panels e2e harness");
+    script_path
+}
+
+#[tokio::test]
+async fn real_rust_to_node_visual_panels_and_selectors_e2e() {
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let tmp = std::env::temp_dir().join(format!("metis-node-panels-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&tmp).unwrap();
+    let _guard = TempDirGuard(tmp.clone());
+
+    let script = write_panels_e2e_harness(&tmp);
+    let endpoint = IpcEndpoint::for_invocation().expect("allocate UDS");
+    let cfg = BackendLaunchConfig::new(
+        PairedCommand {
+            program: PathBuf::from("node"),
+            prefix_args: vec![script.into_os_string()],
+        },
+        endpoint,
+        "0.25.0-panels".into(),
+        repo_root(),
+        Vec::new(),
+    );
+    let (mut supervisor, mut ipc) = BackendSupervisor::spawn_and_connect(cfg)
+        .await
+        .expect("spawn panels host");
+
+    let mut app = AppState::new(tmp.display().to_string(), false);
+    let hello = app.build_hello_envelope("0.25.0-panels".into());
+    ipc.send_control(hello.id, hello.message).await.unwrap();
+    let ctx = KeyContext::new(false, false);
+    let emitter = DiffEmitter::new(DiffOptions::default());
+
+    pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| {
+        a.store.connection.is_ready() && !a.store.doc.is_empty()
+    })
+    .await;
+
+    // 1. Stream LaTeX 2D + Mermaid from real Node host and render through vt100!
+    app.composer.set_text("VISUAL_MATH_MERMAID".into());
+    send_cmds(&ipc, app.handle_key_sequence("\r", ctx, Instant::now())).await;
+    pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| {
+        a.store.active_run_id.is_none()
+            && a.store.doc.latest_assistant_text().is_some_and(|t| t.contains("Alpha"))
+    })
+    .await;
+    let (_, ansi_vis) = app.render_ansi(None, 100, 30, &emitter);
+    let mut vt = vt100::Parser::new(30, 100, 0);
+    vt.process(ansi_vis.as_bytes());
+    let screen = vt.screen().contents();
+    assert!(screen.contains("x+1") || screen.contains("x + 1"), "real Node LaTeX rendered");
+    assert!(screen.contains("Alpha") && screen.contains("Beta"), "real Node Mermaid rendered");
+
+    // 2. Real Node `decision.open` (Questionnaire) -> user picks option 0 -> Node receives reply!
+    app.composer.set_text("OPEN_QUESTIONNAIRE".into());
+    send_cmds(&ipc, app.handle_key_sequence("\r", ctx, Instant::now())).await;
+    pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| a.modals.questionnaire.is_some()).await;
+    let q_reply_cmds = app.handle_key_sequence("\r", ctx, Instant::now());
+    send_cmds(&ipc, q_reply_cmds).await;
+    pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| {
+        a.store.notifications.iter().any(|n| n.message == "Q_REPLY:Rust")
+    })
+    .await;
+
+    // 3. Real Node `view.open` (BtwPanel) -> submit prompt -> Node patches state back!
+    app.composer.set_text("OPEN_PANELS".into());
+    send_cmds(&ipc, app.handle_key_sequence("\r", ctx, Instant::now())).await;
+    pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| {
+        matches!(a.modals.overlays.last().map(|o| &o.panel), Some(ActiveMetisPanel::Btw(_)))
+    })
+    .await;
+    for ch in "ping".chars() {
+        let _ = app.handle_key_sequence(&ch.to_string(), ctx, Instant::now());
+    }
+    send_cmds(&ipc, app.handle_key_sequence("\r", ctx, Instant::now())).await;
+    pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| {
+        matches!(
+            a.modals.overlays.last().map(|o| &o.panel),
+            Some(ActiveMetisPanel::Btw(b)) if b.rows.iter().any(|r| r.plain_text().contains("BTW_ACK:ping"))
+        )
+    })
+    .await;
+    send_cmds(&ipc, app.handle_key_sequence("\x1b", ctx, Instant::now())).await;
+
+    // 4. Real Node `view.open` (McpPanel) -> `r` triggers reconnect -> Node confirms!
+    app.composer.set_text("OPEN_MCP".into());
+    send_cmds(&ipc, app.handle_key_sequence("\r", ctx, Instant::now())).await;
+    pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| {
+        matches!(a.modals.overlays.last().map(|o| &o.panel), Some(ActiveMetisPanel::Mcp(_)))
+    })
+    .await;
+    send_cmds(&ipc, app.handle_key_sequence("r", ctx, Instant::now())).await;
+    pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| {
+        a.store.notifications.iter().any(|n| n.message == "MCP_RECONNECT:linear")
+    })
+    .await;
+    send_cmds(&ipc, app.handle_key_sequence("\x1b", ctx, Instant::now())).await;
+
+    // 5. Real Node `/model` (`models.list` -> `ModelSelector` -> `model.set`) and `/tree` (`tree.children`)!
+    send_cmds(&ipc, app.handle_key_sequence("\x0c", ctx, Instant::now())).await; // Ctrl+L
+    pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| {
+        matches!(&a.modals.selector, Some(ActiveSelector::Model(m)) if m.items.len() == 2)
+    })
+    .await;
+    send_cmds(&ipc, app.handle_key_sequence("\r", ctx, Instant::now())).await;
+    pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| {
+        a.store.footer_snapshot.model_id.as_deref() == Some("claude-opus-4")
+    })
+    .await;
+
+    app.composer.set_text("/tree".into());
+    send_cmds(&ipc, app.handle_key_sequence("\r", ctx, Instant::now())).await;
+    pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| {
+        matches!(&a.modals.selector, Some(ActiveSelector::Tree(t)) if !t.nodes.is_empty())
+    })
+    .await;
+
+    let _ = supervisor.graceful_shutdown(Some(&ipc), "e2e_panels_done").await;
 }

@@ -5,9 +5,11 @@
 use std::collections::VecDeque;
 
 use metis_tui_protocol::{
-    CompletionItem, CompletionQueryPayload, CompletionResultPayload, CompletionTrigger, CoordUnit,
+    AttachmentRef, CompletionItem, CompletionQueryPayload, CompletionResultPayload,
+    CompletionTrigger, CoordUnit,
 };
 use metis_tui_render::display_width;
+use metis_tui_visual::PastedImageFile;
 use unicode_segmentation::UnicodeSegmentation;
 
 pub const LARGE_PASTE_MAX_LINES: usize = 10;
@@ -142,6 +144,7 @@ pub struct Composer {
     history: VecDeque<String>,
     history_cursor: Option<usize>,
     saved_draft: Option<UndoSnapshot>,
+    attached_images: Vec<PastedImageFile>,
 
     pub autocomplete: Option<AutocompleteMenu>,
 }
@@ -168,6 +171,7 @@ impl Composer {
             history: VecDeque::new(),
             history_cursor: None,
             saved_draft: None,
+            attached_images: Vec::new(),
             autocomplete: None,
         }
     }
@@ -181,7 +185,43 @@ impl Composer {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.buffer.is_empty()
+        self.buffer.is_empty() && self.attached_images.is_empty()
+    }
+
+    pub fn attached_images(&self) -> &[PastedImageFile] {
+        &self.attached_images
+    }
+
+    pub fn attach_image(&mut self, image: PastedImageFile) {
+        self.attached_images.push(image);
+        self.bump_rev();
+    }
+
+    pub fn clear_attached_images(&mut self) {
+        if !self.attached_images.is_empty() {
+            self.attached_images.clear();
+            self.bump_rev();
+        }
+    }
+
+    /// Build protocol `AttachmentRef`s for all currently attached pasted images.
+    pub fn build_attachment_refs(&self) -> Vec<AttachmentRef> {
+        self.attached_images
+            .iter()
+            .enumerate()
+            .map(|(idx, img)| AttachmentRef {
+                id: format!("paste-img-{}", idx + 1),
+                mime_type: "image/png".to_string(),
+                byte_len: img.byte_len as u64,
+                blob_id: None,
+                path: Some(img.path.display().to_string()),
+            })
+            .collect()
+    }
+
+    /// Take attached pasted images upon accepted submission.
+    pub fn take_attached_images(&mut self) -> Vec<PastedImageFile> {
+        std::mem::take(&mut self.attached_images)
     }
 
     pub fn draft_rev(&self) -> u64 {
@@ -229,13 +269,14 @@ impl Composer {
 
     /// Clear the draft and paste registry (records undo snapshot unless empty).
     pub fn clear(&mut self) {
-        if self.buffer.is_empty() && self.pastes.is_empty() {
+        if self.buffer.is_empty() && self.pastes.is_empty() && self.attached_images.is_empty() {
             return;
         }
         self.push_undo_snapshot();
         self.buffer.clear();
         self.cursor = 0;
         self.pastes.clear();
+        self.attached_images.clear();
         self.preferred_col = None;
         self.coalesce_kind = EditCoalesceKind::None;
         self.last_action = LastAction::Other;
@@ -251,6 +292,7 @@ impl Composer {
         self.buffer.clear();
         self.cursor = 0;
         self.pastes.clear();
+        self.attached_images.clear();
         self.preferred_col = None;
         self.undo_stack.clear();
         self.redo_stack.clear();

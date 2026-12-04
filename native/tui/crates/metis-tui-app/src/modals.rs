@@ -12,17 +12,47 @@ use metis_tui_protocol::{
     DecisionOpenPayload, DecisionReplyPayload, NativeViewKind, ViewOpenPayload,
     ViewStatePatchPayload,
 };
+use metis_tui_render::Theme;
+use metis_tui_widgets::{
+    AuthLoginModal, HotkeysModal, LogoutSelector, ModelSelector, QuestionnaireModal,
+    ResumeSelector, ScopedModelsSelector, SearchOverlay, SessionStatsModal, SettingsSelector,
+    ThinkingSelector, TreeSelector,
+};
 use serde_json::{Map, Value};
+
+use crate::panels::MetisOverlayEntry;
 
 /// Strict UI focus hierarchy (higher variants always preempt lower variants).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FocusTarget {
     Composer,
     Autocomplete,
+    SearchOverlay,
     OverlayView,
+    SelectorModal,
     DecisionModal,
     LoginModal,
     BootModal,
+}
+
+/// Active Pi built-in interactive selector / modal rendered centered over the workspace.
+#[derive(Debug, Clone)]
+pub enum ActiveSelector {
+    Model(ModelSelector),
+    Thinking(ThinkingSelector),
+    ScopedModels(ScopedModelsSelector),
+    Tree(TreeSelector),
+    Resume(ResumeSelector),
+    Settings(SettingsSelector),
+    AuthLogin(AuthLoginModal),
+    Logout(LogoutSelector),
+    Hotkeys(HotkeysModal),
+    SessionStats(SessionStatsModal),
+    Changelog {
+        title: String,
+        lines: Vec<String>,
+        scroll: usize,
+    },
 }
 
 /// Startup pre-session `boot.decision` modal bound to `(request_id, boot_id, canonical_cwd)`.
@@ -541,8 +571,11 @@ impl NativeOverlayView {
 pub struct ModalStack {
     pub boot: Option<BootDecisionModal>,
     pub login: Option<LoginModal>,
+    pub questionnaire: Option<QuestionnaireModal>,
     pub decisions: Vec<DecisionModal>,
-    pub overlays: Vec<NativeOverlayView>,
+    pub selector: Option<ActiveSelector>,
+    pub overlays: Vec<MetisOverlayEntry>,
+    pub search: Option<SearchOverlay>,
 }
 
 impl ModalStack {
@@ -551,10 +584,16 @@ impl ModalStack {
             FocusTarget::BootModal
         } else if self.login.is_some() {
             FocusTarget::LoginModal
-        } else if !self.decisions.is_empty() {
+        } else if self.questionnaire.as_ref().is_some_and(|q| !q.collapsed)
+            || !self.decisions.is_empty()
+        {
             FocusTarget::DecisionModal
+        } else if self.selector.is_some() {
+            FocusTarget::SelectorModal
         } else if !self.overlays.is_empty() {
             FocusTarget::OverlayView
+        } else if self.search.is_some() {
+            FocusTarget::SearchOverlay
         } else if autocomplete_open {
             FocusTarget::Autocomplete
         } else {
@@ -563,7 +602,11 @@ impl ModalStack {
     }
 
     pub fn has_blocking_modal(&self) -> bool {
-        self.boot.is_some() || self.login.is_some() || !self.decisions.is_empty()
+        self.boot.is_some()
+            || self.login.is_some()
+            || self.questionnaire.as_ref().is_some_and(|q| !q.collapsed)
+            || !self.decisions.is_empty()
+            || self.selector.is_some()
     }
 
     pub fn active_decision(&self) -> Option<&DecisionModal> {
@@ -575,22 +618,49 @@ impl ModalStack {
     }
 
     pub fn close_decision(&mut self, request_id: &str) -> bool {
+        let mut closed = false;
+        if self
+            .questionnaire
+            .as_ref()
+            .is_some_and(|q| q.request_id == request_id)
+        {
+            self.questionnaire = None;
+            closed = true;
+        }
+        let ov_before = self.overlays.len();
+        self.overlays.retain(|ov| {
+            !matches!(
+                &ov.panel,
+                crate::panels::ActiveMetisPanel::CondenseForm {
+                    decision_request_id: Some(id),
+                    ..
+                } if id == request_id
+            )
+        });
+        if self.overlays.len() != ov_before {
+            closed = true;
+        }
         let before = self.decisions.len();
         self.decisions.retain(|d| d.request_id() != request_id);
-        self.decisions.len() != before
+        closed || self.decisions.len() != before
     }
 
-    pub fn open_overlay(&mut self, payload: ViewOpenPayload) {
-        if let Some(existing) = self.overlays.iter_mut().find(|v| v.view_id == payload.view_id) {
-            *existing = NativeOverlayView::from_open(payload);
+    pub fn open_overlay(&mut self, payload: ViewOpenPayload, theme: &Theme) {
+        let entry = MetisOverlayEntry::from_view_open(payload, theme);
+        self.open_metis_overlay(entry);
+    }
+
+    pub fn open_metis_overlay(&mut self, entry: MetisOverlayEntry) {
+        if let Some(existing) = self.overlays.iter_mut().find(|v| v.view_id == entry.view_id) {
+            *existing = entry;
         } else {
-            self.overlays.push(NativeOverlayView::from_open(payload));
+            self.overlays.push(entry);
         }
     }
 
-    pub fn patch_overlay(&mut self, patch: ViewStatePatchPayload) {
+    pub fn patch_overlay(&mut self, patch: ViewStatePatchPayload, theme: &Theme) {
         if let Some(existing) = self.overlays.iter_mut().find(|v| v.view_id == patch.view_id) {
-            existing.apply_patch(patch);
+            existing.apply_patch(patch, theme);
         }
     }
 
@@ -606,8 +676,11 @@ impl ModalStack {
         if let Some(mut login) = self.login.take() {
             login.wipe_secret();
         }
+        self.questionnaire = None;
         self.decisions.clear();
+        self.selector = None;
         self.overlays.clear();
+        // Keep `search` available so transcript remains copyable & searchable.
     }
 }
 
@@ -622,13 +695,16 @@ mod tests {
         assert_eq!(stack.active_focus(false), FocusTarget::Composer);
         assert_eq!(stack.active_focus(true), FocusTarget::Autocomplete);
 
-        stack.open_overlay(ViewOpenPayload {
-            view_id: "v1".into(),
-            kind: NativeViewKind::Btw,
-            title: "BTW".into(),
-            generation: 1,
-            state: Value::Null,
-        });
+        stack.open_overlay(
+            ViewOpenPayload {
+                view_id: "v1".into(),
+                kind: NativeViewKind::Btw,
+                title: "BTW".into(),
+                generation: 1,
+                state: Value::Null,
+            },
+            &Theme::metis_default(),
+        );
         assert_eq!(stack.active_focus(true), FocusTarget::OverlayView);
 
         stack.decisions.push(DecisionModal::new(DecisionOpenPayload {

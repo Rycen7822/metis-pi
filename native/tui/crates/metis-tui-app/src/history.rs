@@ -2,16 +2,28 @@
 //! scroll anchoring `(entry_id, row_offset)`, `entry.link` live binding, and tool execution cards.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
+use base64::Engine as _;
 use metis_tui_protocol::{
     BlockDeltaPayload, BodyPartResultPayload, BodyRef, Durability, EntryLinkPayload, HistoryItem,
     HistoryPagePayload, HistoryViewKind, SnapshotKey, ToolFinishedPayload, ToolPhase,
     ToolPreviewPayload, ToolStartedPayload, WireEnvelope,
 };
 use metis_tui_render::{
-    CopySpan, CopySpanKind, MarkdownOptions, NoopMarkdownHooks, RowBreakKind, StyledRow,
-    StyledSpan, Theme, ThemeToken, WrapInputSpan, WrapOptions, render_markdown, wrap_spans,
+    ColorCapability, CopySpan, CopySpanKind, MarkdownOptions, RowBreakKind, StreamingMarkdown,
+    StyledRow, StyledSpan, Theme, ThemeToken, WrapInputSpan, WrapOptions, wrap_spans,
+};
+use metis_tui_visual::{
+    CellDimensions, ImageCellSize, ImageDecodeLimits, ImageDimensions, ImageFormatKind,
+    KittyIdAllocator, VisualMarkdownHooks, calculate_image_cell_size, image_fallback_row,
+    parse_image_dimensions, transcode_to_png,
+};
+use metis_tui_widgets::{
+    BashExecutionCard, CodemodeTreeCard, CompactToolCard, ThinkingBlockCard, ThinkingDisplayMode,
+    ToolCardStatus, ToolDiffPayload,
 };
 use serde_json::Value;
 
@@ -20,7 +32,6 @@ pub const DEFAULT_DOC_BUDGET_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_CONCURRENT_PAGE_REQUESTS: usize = 2;
 pub const DEFAULT_OVERSCAN_ENTRIES: usize = 4;
 const MAX_PENDING_LIVE_BUFFER: usize = 512;
-const COLLAPSED_TOOL_PREVIEW_LINES: usize = 5;
 
 /// Semantic kind of a transcript entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +42,7 @@ pub enum EntryKind {
     ToolResult,
     Compaction,
     BranchSummary,
+    Bash,
     Custom(String),
     Notice,
 }
@@ -49,8 +61,13 @@ pub struct ToolCardData {
     pub tool_call_id: String,
     pub parent_tool_call_id: Option<String>,
     pub tool_name: String,
+    pub args_summary: Option<String>,
     pub status: ToolStatus,
     pub preview_text: String,
+    pub diff: Option<ToolDiffPayload>,
+    pub language: Option<String>,
+    pub exit_code: Option<i32>,
+    pub total_lines: Option<usize>,
     pub truncated: bool,
     pub body_ref: Option<BodyRef>,
     pub fetched_text: Option<String>,
@@ -61,15 +78,22 @@ impl ToolCardData {
         self.tool_call_id.capacity()
             + self.parent_tool_call_id.as_ref().map_or(0, String::capacity)
             + self.tool_name.capacity()
+            + self.args_summary.as_ref().map_or(0, String::capacity)
             + self.preview_text.capacity()
+            + self.language.as_ref().map_or(0, String::capacity)
             + self.fetched_text.as_ref().map_or(0, String::capacity)
+            + match &self.diff {
+                Some(ToolDiffPayload::BeforeAfter { old, new, .. }) => old.capacity() + new.capacity(),
+                Some(ToolDiffPayload::Unified { diff, .. }) => diff.capacity(),
+                None => 0,
+            }
             + match &self.status {
                 ToolStatus::ArgsReceived { args_summary } => {
                     args_summary.as_ref().map_or(0, String::capacity)
                 }
                 _ => 0,
             }
-            + 128
+            + 160
     }
 }
 
@@ -88,12 +112,61 @@ impl ContentBlock {
     }
 }
 
+/// An inline image attached to a transcript entry (user paste or assistant/tool output).
+#[derive(Debug, Clone)]
+pub struct EntryImage {
+    pub image_id: u32,
+    pub generation: u64,
+    pub mime_type: String,
+    pub path: Option<String>,
+    pub png_bytes: Option<Arc<Vec<u8>>>,
+    pub dims: Option<ImageDimensions>,
+    pub accounted_bytes: usize,
+}
+
+impl EntryImage {
+    pub fn from_raw(
+        image_id: u32,
+        mime_type: String,
+        path: Option<String>,
+        raw_bytes: Option<&[u8]>,
+    ) -> Self {
+        let limits = ImageDecodeLimits::default();
+        let hint = ImageFormatKind::from_mime(&mime_type);
+        let (png_bytes, dims): (Option<Arc<Vec<u8>>>, Option<ImageDimensions>) = match raw_bytes {
+            Some(raw) if !raw.is_empty() => {
+                if let Ok((png, d)) = transcode_to_png(raw, hint, &limits) {
+                    (Some(Arc::new(png)), Some(d))
+                } else {
+                    (None, parse_image_dimensions(raw, hint).map(|(_, d)| d))
+                }
+            }
+            _ => (None, None),
+        };
+        let png_len = png_bytes.as_ref().map_or(0, |b| b.len());
+        let decoded = dims.map_or(0, |d| d.decoded_rgba_bytes().min(usize::MAX as u64) as usize);
+        let accounted_bytes = png_len.saturating_add(decoded).saturating_add(128);
+        Self {
+            image_id,
+            generation: 1,
+            mime_type,
+            path,
+            png_bytes,
+            dims,
+            accounted_bytes,
+        }
+    }
+}
+
 /// Hydrated entry payload kept inside `DocStore`'s unified byte budget.
 #[derive(Debug, Clone)]
 pub struct HydratedBody {
     pub blocks: Vec<ContentBlock>,
+    pub images: Vec<EntryImage>,
     pub tool_card: Option<ToolCardData>,
     pub child_tools: Vec<ToolCardData>,
+    pub bash_card: Option<BashExecutionCard>,
+    pub custom_payload: Option<Value>,
     pub fetched_body: Option<String>,
     pub accounted_bytes: usize,
 }
@@ -104,11 +177,17 @@ impl HydratedBody {
         for b in &self.blocks {
             total += b.accounted_bytes();
         }
+        for img in &self.images {
+            total += img.accounted_bytes;
+        }
         if let Some(card) = &self.tool_card {
             total += card.accounted_bytes();
         }
         for child in &self.child_tools {
             total += child.accounted_bytes();
+        }
+        if let Some(bash) = &self.bash_card {
+            total += bash.command.capacity() + bash.output.capacity() + 96;
         }
         if let Some(fetched) = &self.fetched_body {
             total += fetched.capacity();
@@ -118,32 +197,77 @@ impl HydratedBody {
     }
 }
 
-/// Cached rendered `StyledRow`s + semantic `CopySpan` provenance for one entry.
+/// Positioned Kitty image placement cached alongside an entry's rendered rows.
+#[derive(Debug, Clone)]
+pub struct RenderedImagePlacement {
+    pub image_id: u32,
+    pub generation: u64,
+    pub local_start_row: usize,
+    pub cell_size: ImageCellSize,
+    pub dims: ImageDimensions,
+    pub png_bytes: Arc<Vec<u8>>,
+}
+
+/// Positioned Kitty image placement in absolute transcript row coordinates for the active viewport.
+#[derive(Debug, Clone)]
+pub struct ViewportImagePlacement {
+    pub image_id: u32,
+    pub generation: u64,
+    pub abs_start_row: usize,
+    pub cell_size: ImageCellSize,
+    pub dims: ImageDimensions,
+    pub png_bytes: Arc<Vec<u8>>,
+}
+
+/// Cached rendered `StyledRow`s + semantic `CopySpan` provenance + image anchors for one entry.
 #[derive(Debug, Clone)]
 pub struct RenderedEntryCache {
     pub width: u16,
     pub tools_expanded: bool,
-    pub thinking_visible: bool,
+    pub thinking_mode: ThinkingDisplayMode,
+    pub kitty_graphics: bool,
+    pub cell_dims: CellDimensions,
     pub rows: Vec<StyledRow>,
+    pub images: Vec<RenderedImagePlacement>,
     pub accounted_bytes: usize,
 }
 
 impl RenderedEntryCache {
-    fn new(width: u16, tools_expanded: bool, thinking_visible: bool, rows: Vec<StyledRow>) -> Self {
-        let accounted_bytes = estimate_rows_bytes(&rows);
+    fn new(
+        width: u16,
+        tools_expanded: bool,
+        thinking_mode: ThinkingDisplayMode,
+        kitty_graphics: bool,
+        cell_dims: CellDimensions,
+        rows: Vec<StyledRow>,
+        images: Vec<RenderedImagePlacement>,
+    ) -> Self {
+        let accounted_bytes = estimate_rows_bytes(&rows) + images.len() * 96;
         Self {
             width,
             tools_expanded,
-            thinking_visible,
+            thinking_mode,
+            kitty_graphics,
+            cell_dims,
             rows,
+            images,
             accounted_bytes,
         }
     }
 
-    fn matches(&self, width: u16, tools_expanded: bool, thinking_visible: bool) -> bool {
+    fn matches(
+        &self,
+        width: u16,
+        tools_expanded: bool,
+        thinking_mode: ThinkingDisplayMode,
+        kitty_graphics: bool,
+        cell_dims: CellDimensions,
+    ) -> bool {
         self.width == width
             && self.tools_expanded == tools_expanded
-            && self.thinking_visible == thinking_visible
+            && self.thinking_mode == thinking_mode
+            && self.kitty_graphics == kitty_graphics
+            && self.cell_dims == cell_dims
     }
 }
 
@@ -233,6 +357,15 @@ pub enum PageApplyOutcome {
     StaleNeedReopen,
 }
 
+/// Visible clickable custom transcript card (e.g. `goal-judge-summary`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClickableTranscriptCard {
+    pub entry_id: String,
+    pub custom_type: String,
+    pub start_row_in_viewport: usize,
+    pub end_row_in_viewport: usize,
+}
+
 /// Slice of rendered rows ready for painting into a viewport along with row-to-entry mapping.
 #[derive(Debug, Clone)]
 pub struct RenderedTranscriptView {
@@ -241,10 +374,11 @@ pub struct RenderedTranscriptView {
     pub scroll_top: usize,
     pub visible_entry_range: Range<usize>,
     pub sticky_prompt: Option<String>,
+    pub images: Vec<ViewportImagePlacement>,
+    pub clickable_cards: Vec<ClickableTranscriptCard>,
 }
 
 /// Unified bounded display cache and pagination store.
-#[derive(Debug)]
 pub struct DocStore {
     max_budget_bytes: usize,
     cached_bytes: usize,
@@ -272,8 +406,28 @@ pub struct DocStore {
     unread_count: usize,
     last_render_width: u16,
     last_tools_expanded: bool,
-    last_thinking_visible: bool,
+    last_thinking_mode: ThinkingDisplayMode,
     eviction_count: u64,
+
+    // Visual pipeline state (StreamingMarkdown + VisualMarkdownHooks + Kitty image layout).
+    streaming_md: StreamingMarkdown,
+    streaming_md_key: Option<(String, String)>,
+    image_ids: KittyIdAllocator,
+    kitty_graphics: bool,
+    cell_dims: CellDimensions,
+    home_dir: Option<String>,
+}
+
+impl fmt::Debug for DocStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DocStore")
+            .field("entries", &self.entries.len())
+            .field("cached_bytes", &self.cached_bytes)
+            .field("max_budget_bytes", &self.max_budget_bytes)
+            .field("kitty_graphics", &self.kitty_graphics)
+            .field("cell_dims", &self.cell_dims)
+            .finish()
+    }
 }
 
 impl Default for DocStore {
@@ -284,6 +438,9 @@ impl Default for DocStore {
 
 impl DocStore {
     pub fn new(max_budget_bytes: usize) -> Self {
+        let home_dir = std::env::var("HOME")
+            .ok()
+            .or_else(|| std::env::var("USERPROFILE").ok());
         Self {
             max_budget_bytes: max_budget_bytes.max(1024),
             cached_bytes: 0,
@@ -307,9 +464,37 @@ impl DocStore {
             unread_count: 0,
             last_render_width: 80,
             last_tools_expanded: false,
-            last_thinking_visible: false,
+            last_thinking_mode: ThinkingDisplayMode::Hidden,
             eviction_count: 0,
+            streaming_md: StreamingMarkdown::new(MarkdownOptions::default()),
+            streaming_md_key: None,
+            image_ids: KittyIdAllocator::default(),
+            kitty_graphics: false,
+            cell_dims: CellDimensions::default(),
+            home_dir,
         }
+    }
+
+    pub fn kitty_graphics(&self) -> bool {
+        self.kitty_graphics
+    }
+
+    pub fn set_kitty_graphics(&mut self, enabled: bool) {
+        self.kitty_graphics = enabled;
+    }
+
+    pub fn cell_dims(&self) -> CellDimensions {
+        self.cell_dims
+    }
+
+    pub fn set_cell_dims(&mut self, dims: CellDimensions) {
+        if dims.width_px > 0 && dims.height_px > 0 {
+            self.cell_dims = dims;
+        }
+    }
+
+    pub fn allocate_image_id(&mut self) -> u32 {
+        self.image_ids.allocate()
     }
 
     pub fn max_budget_bytes(&self) -> usize {
@@ -411,6 +596,8 @@ impl DocStore {
         self.follow_tail = true;
         self.anchor = None;
         self.unread_count = 0;
+        self.streaming_md.invalidate();
+        self.streaming_md_key = None;
         cancelled
     }
 
@@ -573,6 +760,18 @@ impl DocStore {
 
     /// Push a local user prompt entry immediately (or notice entry) onto the transcript tail.
     pub fn push_local_entry(&mut self, id: String, kind: EntryKind, text: String, is_live: bool) {
+        self.push_local_entry_with_images(id, kind, text, Vec::new(), is_live);
+    }
+
+    /// Push a local transcript entry with optional attached inline images.
+    pub fn push_local_entry_with_images(
+        &mut self,
+        id: String,
+        kind: EntryKind,
+        text: String,
+        images: Vec<EntryImage>,
+        is_live: bool,
+    ) {
         if self.id_to_index.contains_key(&id) {
             return;
         }
@@ -584,8 +783,11 @@ impl DocStore {
                 text,
                 next_byte_offset: 0,
             }],
+            images,
             tool_card: None,
             child_tools: Vec::new(),
+            bash_card: None,
+            custom_payload: None,
             fetched_body: None,
             accounted_bytes: 0,
         };
@@ -620,6 +822,34 @@ impl DocStore {
         }
     }
 
+    /// Attach an inline image (raw PNG/JPEG/GIF/WebP bytes) to an existing entry by ID or live ID.
+    pub fn attach_image_to_entry(
+        &mut self,
+        entry_id: &str,
+        mime_type: String,
+        path: Option<String>,
+        raw_bytes: Option<&[u8]>,
+    ) -> Option<u32> {
+        let idx = self
+            .id_to_index
+            .get(entry_id)
+            .or_else(|| self.live_id_to_index.get(entry_id))
+            .copied()?;
+        let image_id = self.image_ids.allocate();
+        let img = EntryImage::from_raw(image_id, mime_type, path, raw_bytes);
+        let touch = self.next_touch();
+        let entry = &mut self.entries[idx];
+        let old_bytes = entry.cached_bytes();
+        entry.last_touch = touch;
+        let body = entry.hydrated.get_or_insert_with(empty_hydrated_body);
+        body.images.push(img);
+        body.recompute_bytes();
+        entry.rendered = None;
+        let new_bytes = entry.cached_bytes();
+        self.cached_bytes = self.cached_bytes.saturating_sub(old_bytes) + new_bytes;
+        Some(image_id)
+    }
+
     /// Apply a streaming `block.delta` frame, respecting byte offsets to avoid duplicate writes.
     pub fn apply_block_delta(&mut self, payload: BlockDeltaPayload) {
         let touch = self.next_touch();
@@ -628,13 +858,7 @@ impl DocStore {
         } else if let Some(&i) = self.id_to_index.get(&payload.live_id) {
             i
         } else {
-            let mut body = HydratedBody {
-                blocks: Vec::new(),
-                tool_card: None,
-                child_tools: Vec::new(),
-                fetched_body: None,
-                accounted_bytes: 0,
-            };
+            let mut body = empty_hydrated_body();
             body.recompute_bytes();
             let entry = DocEntry {
                 id: payload.live_id.clone(),
@@ -668,13 +892,7 @@ impl DocStore {
         let old_bytes = entry.cached_bytes();
         entry.last_touch = touch;
         entry.is_live = true;
-        let body = entry.hydrated.get_or_insert_with(|| HydratedBody {
-            blocks: Vec::new(),
-            tool_card: None,
-            child_tools: Vec::new(),
-            fetched_body: None,
-            accounted_bytes: 0,
-        });
+        let body = entry.hydrated.get_or_insert_with(empty_hydrated_body);
         let block = if let Some(b) = body
             .blocks
             .iter_mut()
@@ -701,15 +919,157 @@ impl DocStore {
         self.cached_bytes = self.cached_bytes.saturating_sub(old_bytes) + new_bytes;
     }
 
+    /// Push a live `!` / `!!` `BashExecutionCard` entry onto the transcript tail.
+    pub fn push_bash_entry(&mut self, id: String, command: String, exclude_from_context: bool) {
+        if self.id_to_index.contains_key(&id) {
+            return;
+        }
+        let touch = self.next_touch();
+        let mut body = empty_hydrated_body();
+        body.bash_card = Some(BashExecutionCard::new(command, exclude_from_context));
+        body.recompute_bytes();
+        let entry = DocEntry {
+            id: id.clone(),
+            live_id: Some(id),
+            parent_id: self.entries.last().map(|e| e.id.clone()),
+            kind: EntryKind::Bash,
+            timestamp: String::new(),
+            durability: None,
+            raw_bytes: body.accounted_bytes as u64,
+            oversized: false,
+            truncated: false,
+            body_ref: None,
+            last_touch: touch,
+            estimated_rows: 2,
+            is_live: true,
+            hydrated: Some(body),
+            rendered: None,
+        };
+        self.cached_bytes += entry.cached_bytes();
+        let idx = self.entries.len();
+        self.id_to_index.insert(entry.id.clone(), idx);
+        if let Some(lid) = &entry.live_id {
+            self.live_id_to_index.insert(lid.clone(), idx);
+        }
+        self.entries.push(entry);
+        self.jump_to_bottom();
+    }
+
+    /// Update a live `!`/`!!` `BashExecutionCard` entry once execution finishes or aborts.
+    pub fn finish_bash_entry(
+        &mut self,
+        id: &str,
+        output: String,
+        exit_code: Option<i32>,
+        duration_ms: Option<u64>,
+    ) {
+        let Some(&idx) = self.id_to_index.get(id).or_else(|| self.live_id_to_index.get(id)) else {
+            return;
+        };
+        let touch = self.next_touch();
+        let entry = &mut self.entries[idx];
+        let old_bytes = entry.cached_bytes();
+        entry.last_touch = touch;
+        entry.is_live = false;
+        if let Some(body) = &mut entry.hydrated {
+            if let Some(card) = &mut body.bash_card {
+                card.running = false;
+                card.output = output;
+                card.exit_code = exit_code;
+                card.duration_ms = duration_ms;
+            }
+            body.recompute_bytes();
+        }
+        entry.rendered = None;
+        let new_bytes = entry.cached_bytes();
+        self.cached_bytes = self.cached_bytes.saturating_sub(old_bytes) + new_bytes;
+    }
+
+    /// Extract the latest assistant message plain text (used by `/copy` and `Ctrl+X`).
+    pub fn latest_assistant_text(&self) -> Option<String> {
+        for entry in self.entries.iter().rev() {
+            if entry.kind != EntryKind::Assistant {
+                continue;
+            }
+            if let Some(body) = &entry.hydrated {
+                let text = join_text_blocks(&body.blocks);
+                if !text.trim().is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        None
+    }
+
+    /// Jump scroll position to the previous (`direction < 0`) or next (`direction > 0`)
+    /// `EntryKind::User` prompt (OSC 133 `Ctrl+Up` / `Ctrl+Down` prompt navigation).
+    pub fn jump_to_prompt(&mut self, direction: i8, viewport_height: usize) -> Option<String> {
+        let (starts, total_rows) = self.compute_entry_row_starts();
+        let max_top = total_rows.saturating_sub(viewport_height);
+        let current = self.resolve_scroll_top_with_starts(&starts, total_rows, viewport_height);
+
+        let user_indices: Vec<(usize, usize)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind == EntryKind::User)
+            .map(|(i, _)| (i, starts[i]))
+            .collect();
+        if user_indices.is_empty() {
+            return None;
+        }
+
+        let target = if direction < 0 {
+            user_indices.iter().rev().find(|(_, row)| *row < current).copied()
+        } else {
+            user_indices.iter().find(|(_, row)| *row > current).copied()
+        };
+
+        let (entry_idx, target_row) = target?;
+        if target_row >= max_top {
+            self.jump_to_bottom();
+        } else {
+            self.follow_tail = false;
+            self.anchor = Some(ScrollAnchor {
+                entry_id: self.entries[entry_idx].id.clone(),
+                row_offset: 0,
+            });
+        }
+        Some(self.entries[entry_idx].id.clone())
+    }
+
+    /// Jump scroll position directly to a rendered row index (used by `SearchOverlay`).
+    pub fn jump_to_viewport_row(&mut self, abs_row: usize, viewport_height: usize) {
+        let (starts, total_rows) = self.compute_entry_row_starts();
+        let max_top = total_rows.saturating_sub(viewport_height);
+        self.set_scroll_top_from_starts(&starts, abs_row.min(max_top), max_top);
+    }
+
+    /// Collect all currently rendered transcript rows (for `SearchOverlay` search across loaded history).
+    pub fn all_rendered_rows(&self) -> Vec<(usize, StyledRow)> {
+        let (starts, _) = self.compute_entry_row_starts();
+        let mut out = Vec::new();
+        for (idx, &start) in starts.iter().enumerate() {
+            if let Some(rendered) = &self.entries[idx].rendered {
+                for (local, row) in rendered.rows.iter().enumerate() {
+                    out.push((start + local, row.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// Apply `tool.started` distinguishing `args_received` vs `executing` and grouping nested tools.
     pub fn apply_tool_started(&mut self, payload: ToolStartedPayload) {
         let touch = self.next_touch();
+        let args_summary = payload.args_summary.clone();
         let status = match payload.phase {
             ToolPhase::ArgsReceived => ToolStatus::ArgsReceived {
                 args_summary: payload.args_summary.clone(),
             },
             ToolPhase::Executing | ToolPhase::Unknown(_) => ToolStatus::Executing,
         };
+        let language = args_summary.as_deref().and_then(infer_language_from_summary);
 
         // Nested tool call: attach under parent tool card if present.
         if let Some(parent_id) = &payload.parent_tool_call_id
@@ -725,6 +1085,12 @@ impl DocStore {
                 .find(|c| c.tool_call_id == payload.tool_call_id)
             {
                 child.status = status;
+                if args_summary.is_some() {
+                    child.args_summary = args_summary;
+                }
+                if language.is_some() {
+                    child.language = language;
+                }
                 if !payload.tool_name.is_empty() {
                     child.tool_name = payload.tool_name;
                 }
@@ -733,8 +1099,13 @@ impl DocStore {
                     tool_call_id: payload.tool_call_id.clone(),
                     parent_tool_call_id: Some(parent_id.clone()),
                     tool_name: payload.tool_name,
+                    args_summary,
                     status,
                     preview_text: String::new(),
+                    diff: None,
+                    language,
+                    exit_code: None,
+                    total_lines: None,
                     truncated: false,
                     body_ref: None,
                     fetched_text: None,
@@ -756,6 +1127,12 @@ impl DocStore {
             let body = entry.hydrated.get_or_insert_with(empty_hydrated_body);
             if let Some(card) = &mut body.tool_card {
                 card.status = status;
+                if args_summary.is_some() {
+                    card.args_summary = args_summary;
+                }
+                if language.is_some() {
+                    card.language = language;
+                }
             }
             body.recompute_bytes();
             entry.rendered = None;
@@ -768,8 +1145,13 @@ impl DocStore {
             tool_call_id: payload.tool_call_id.clone(),
             parent_tool_call_id: payload.parent_tool_call_id.clone(),
             tool_name: payload.tool_name,
+            args_summary,
             status,
             preview_text: String::new(),
+            diff: None,
+            language,
+            exit_code: None,
+            total_lines: None,
             truncated: false,
             body_ref: None,
             fetched_text: None,
@@ -946,7 +1328,7 @@ impl DocStore {
         self.cached_bytes = self.cached_bytes.saturating_sub(old_bytes) + new_bytes;
     }
 
-    /// Render entries as needed for `(width, tools_expanded, thinking_visible)`, enforce the
+    /// Render entries as needed for `(width, tools_expanded, thinking_mode)`, enforce the
     /// unified byte budget by evicting offscreen LRU entries + derived rows together, and build
     /// the current viewport transcript view while preserving the content-relative scroll anchor.
     pub fn build_viewport(
@@ -955,14 +1337,14 @@ impl DocStore {
         viewport_height: usize,
         theme: &Theme,
         tools_expanded: bool,
-        thinking_visible: bool,
+        thinking_mode: ThinkingDisplayMode,
         pinned_ids: &HashSet<String>,
     ) -> RenderedTranscriptView {
         let width = width.max(8);
         let width_changed = width != self.last_render_width;
         self.last_render_width = width;
         self.last_tools_expanded = tools_expanded;
-        self.last_thinking_visible = thinking_visible;
+        self.last_thinking_mode = thinking_mode;
 
         if self.entries.is_empty() {
             return RenderedTranscriptView {
@@ -971,6 +1353,8 @@ impl DocStore {
                 scroll_top: 0,
                 visible_entry_range: 0..0,
                 sticky_prompt: None,
+                images: Vec::new(),
+                clickable_cards: Vec::new(),
             };
         }
 
@@ -978,7 +1362,7 @@ impl DocStore {
         if let Some(anchor) = self.anchor.clone()
             && let Some(&anchor_idx) = self.id_to_index.get(&anchor.entry_id)
         {
-            self.ensure_entry_rendered(anchor_idx, width, theme, tools_expanded, thinking_visible);
+            self.ensure_entry_rendered(anchor_idx, width, theme, tools_expanded, thinking_mode);
             if width_changed {
                 let max_off = self.entries[anchor_idx].row_count().saturating_sub(1);
                 if let Some(a) = &mut self.anchor {
@@ -997,11 +1381,11 @@ impl DocStore {
         let lazy_start = rough_vis_start.saturating_sub(DEFAULT_OVERSCAN_ENTRIES);
         let lazy_end = (rough_vis_end + DEFAULT_OVERSCAN_ENTRIES).min(count);
         for idx in lazy_start..lazy_end {
-            self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_visible);
+            self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_mode);
         }
         for idx in 0..count {
             if self.entries[idx].is_live {
-                self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_visible);
+                self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_mode);
             }
         }
 
@@ -1012,13 +1396,13 @@ impl DocStore {
         let (mut vis_start, mut vis_end) = self.find_visible_entry_range(&entry_starts, scroll_top, view_end);
 
         let mut rendered_extra = false;
+        let kitty_graphics = self.kitty_graphics;
+        let cell_dims = self.cell_dims;
         for idx in vis_start..vis_end {
-            if self.entries[idx]
-                .rendered
-                .as_ref()
-                .is_none_or(|r| !r.matches(width, tools_expanded, thinking_visible))
-            {
-                self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_visible);
+            if self.entries[idx].rendered.as_ref().is_none_or(|r| {
+                !r.matches(width, tools_expanded, thinking_mode, kitty_graphics, cell_dims)
+            }) {
+                self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_mode);
                 rendered_extra = true;
             }
         }
@@ -1036,14 +1420,43 @@ impl DocStore {
             self.entries[idx].last_touch = touch;
         }
 
-        // Collect rendered rows for the visible window BEFORE evicting offscreen entries.
+        // Collect rendered rows, visible Kitty image placements, and clickable custom cards.
         let mut visible_rows = Vec::with_capacity(viewport_height);
+        let mut visible_images = Vec::new();
+        let mut clickable_cards = Vec::new();
         for (idx, &r_start) in entry_starts.iter().enumerate().take(vis_end).skip(vis_start) {
             if let Some(rendered) = &self.entries[idx].rendered {
+                let first_vp_row = visible_rows.len();
                 for (local_row, row) in rendered.rows.iter().enumerate() {
                     let abs_row = r_start + local_row;
                     if abs_row >= scroll_top && abs_row < view_end {
                         visible_rows.push(row.clone());
+                    }
+                }
+                let end_vp_row = visible_rows.len();
+                if end_vp_row > first_vp_row
+                    && let EntryKind::Custom(ref custom_type) = self.entries[idx].kind
+                    && custom_type == "goal-judge-summary"
+                {
+                    clickable_cards.push(ClickableTranscriptCard {
+                        entry_id: self.entries[idx].id.clone(),
+                        custom_type: custom_type.clone(),
+                        start_row_in_viewport: first_vp_row,
+                        end_row_in_viewport: end_vp_row,
+                    });
+                }
+                for img in &rendered.images {
+                    let abs_start_row = r_start + img.local_start_row;
+                    let abs_end_row = abs_start_row + usize::from(img.cell_size.rows);
+                    if abs_end_row > scroll_top && abs_start_row < view_end {
+                        visible_images.push(ViewportImagePlacement {
+                            image_id: img.image_id,
+                            generation: img.generation,
+                            abs_start_row,
+                            cell_size: img.cell_size,
+                            dims: img.dims,
+                            png_bytes: Arc::clone(&img.png_bytes),
+                        });
                     }
                 }
             }
@@ -1060,6 +1473,8 @@ impl DocStore {
             scroll_top,
             visible_entry_range: vis_start..vis_end,
             sticky_prompt,
+            images: visible_images,
+            clickable_cards,
         }
     }
 
@@ -1125,7 +1540,7 @@ impl DocStore {
                 }
             } else if let Some(body) = &entry.hydrated {
                 for b in &body.blocks {
-                    if b.block_kind != "thinking" || self.last_thinking_visible {
+                    if b.block_kind != "thinking" || self.last_thinking_mode == ThinkingDisplayMode::Expanded {
                         lines.extend(b.text.lines().map(ToString::to_string));
                     }
                 }
@@ -1293,18 +1708,38 @@ impl DocStore {
         width: u16,
         theme: &Theme,
         tools_expanded: bool,
-        thinking_visible: bool,
+        thinking_mode: ThinkingDisplayMode,
     ) {
-        let needs_render = self.entries[idx]
-            .rendered
-            .as_ref()
-            .is_none_or(|r| !r.matches(width, tools_expanded, thinking_visible));
+        let kitty_graphics = self.kitty_graphics;
+        let cell_dims = self.cell_dims;
+        let needs_render = self.entries[idx].rendered.as_ref().is_none_or(|r| {
+            !r.matches(width, tools_expanded, thinking_mode, kitty_graphics, cell_dims)
+        });
         if !needs_render {
             return;
         }
         let old_row_bytes = self.entries[idx].rendered.as_ref().map_or(0, |r| r.accounted_bytes);
-        let rows = render_doc_entry(&self.entries[idx], usize::from(width), theme, tools_expanded, thinking_visible);
-        let cache = RenderedEntryCache::new(width, tools_expanded, thinking_visible, rows);
+        let (rows, images) = render_doc_entry(
+            &self.entries[idx],
+            usize::from(width),
+            theme,
+            tools_expanded,
+            thinking_mode,
+            kitty_graphics,
+            cell_dims,
+            self.home_dir.as_deref(),
+            &mut self.streaming_md,
+            &mut self.streaming_md_key,
+        );
+        let cache = RenderedEntryCache::new(
+            width,
+            tools_expanded,
+            thinking_mode,
+            kitty_graphics,
+            cell_dims,
+            rows,
+            images,
+        );
         let new_row_bytes = cache.accounted_bytes;
         // Preserve hydrated row estimate when rendering a temporary dehydrated stub.
         if self.entries[idx].hydrated.is_some() {
@@ -1317,7 +1752,7 @@ impl DocStore {
     fn entry_from_history_item(&mut self, item: HistoryItem) -> DocEntry {
         let touch = self.next_touch();
         let kind = classify_entry_kind(&item);
-        let hydrated = hydrate_from_history_item(&item, &kind);
+        let hydrated = hydrate_from_history_item(&item, &kind, &mut self.image_ids);
         let estimated_rows = hydrated
             .as_ref()
             .map_or(1, |h| h.blocks.iter().map(|b| b.text.lines().count().max(1)).sum::<usize>().max(2));
@@ -1344,8 +1779,11 @@ impl DocStore {
 fn empty_hydrated_body() -> HydratedBody {
     HydratedBody {
         blocks: Vec::new(),
+        images: Vec::new(),
         tool_card: None,
         child_tools: Vec::new(),
+        bash_card: None,
+        custom_payload: None,
         fetched_body: None,
         accounted_bytes: 64,
     }
@@ -1379,7 +1817,11 @@ fn classify_entry_kind(item: &HistoryItem) -> EntryKind {
     }
 }
 
-fn hydrate_from_history_item(item: &HistoryItem, kind: &EntryKind) -> Option<HydratedBody> {
+fn hydrate_from_history_item(
+    item: &HistoryItem,
+    kind: &EntryKind,
+    image_ids: &mut KittyIdAllocator,
+) -> Option<HydratedBody> {
     let mut body = empty_hydrated_body();
 
     if *kind == EntryKind::ToolResult || item.tool_call_id.is_some() {
@@ -1399,15 +1841,38 @@ fn hydrate_from_history_item(item: &HistoryItem, kind: &EntryKind) -> Option<Hyd
             .and_then(|m| m.get("isError"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let args_summary = item
+            .body
+            .as_ref()
+            .and_then(|v| v.get("message"))
+            .and_then(|m| m.get("details"))
+            .and_then(|d| d.get("path").or_else(|| d.get("command")).or_else(|| d.get("summary")))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let language = args_summary.as_deref().and_then(infer_language_from_summary);
+        let diff = extract_tool_diff(item.body.as_ref(), language.clone());
+        let exit_code = item
+            .body
+            .as_ref()
+            .and_then(|v| v.get("message"))
+            .and_then(|m| m.get("details"))
+            .and_then(|d| d.get("exitCode"))
+            .and_then(Value::as_i64)
+            .map(|c| c as i32);
         body.tool_card = Some(ToolCardData {
             tool_call_id: item.tool_call_id.clone().unwrap_or_else(|| item.entry_id.clone()),
             parent_tool_call_id: item.parent_tool_call_id.clone(),
             tool_name,
+            args_summary,
             status: ToolStatus::Finished {
                 is_error,
                 duration_ms: None,
             },
             preview_text: preview,
+            diff,
+            language,
+            exit_code,
+            total_lines: None,
             truncated: item.truncated,
             body_ref: item.body_ref.clone(),
             fetched_text: None,
@@ -1454,19 +1919,49 @@ fn hydrate_from_history_item(item: &HistoryItem, kind: &EntryKind) -> Option<Hyd
                     "toolCall" => {
                         let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
                         let id = block.get("id").and_then(Value::as_str).unwrap_or("");
+                        let args_summary = block
+                            .get("arguments")
+                            .and_then(|a| {
+                                a.get("path")
+                                    .or_else(|| a.get("command"))
+                                    .or_else(|| a.get("pattern"))
+                                    .and_then(Value::as_str)
+                            })
+                            .map(ToString::to_string);
+                        let language = args_summary.as_deref().and_then(infer_language_from_summary);
                         body.child_tools.push(ToolCardData {
                             tool_call_id: id.to_string(),
                             parent_tool_call_id: None,
                             tool_name: name.to_string(),
+                            args_summary,
                             status: ToolStatus::Finished {
                                 is_error: false,
                                 duration_ms: None,
                             },
                             preview_text: String::new(),
+                            diff: None,
+                            language,
+                            exit_code: None,
+                            total_lines: None,
                             truncated: false,
                             body_ref: None,
                             fetched_text: None,
                         });
+                    }
+                    "image" => {
+                        let mime = block
+                            .get("mimeType")
+                            .or_else(|| block.get("mime_type"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("image/png")
+                            .to_string();
+                        let path = block.get("path").and_then(Value::as_str).map(ToString::to_string);
+                        let raw = block
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok());
+                        let id = image_ids.allocate();
+                        body.images.push(EntryImage::from_raw(id, mime, path, raw.as_deref()));
                     }
                     _ => {}
                 }
@@ -1486,8 +1981,59 @@ fn hydrate_from_history_item(item: &HistoryItem, kind: &EntryKind) -> Option<Hyd
         }
     }
 
+    if matches!(kind, EntryKind::Custom(_)) {
+        body.custom_payload = item.body.clone();
+    }
+
     body.recompute_bytes();
     Some(body)
+}
+
+fn infer_language_from_summary(summary: &str) -> Option<String> {
+    let token = summary.split_whitespace().next()?;
+    let ext = token.rsplit('.').next()?;
+    if ext == token {
+        return None;
+    }
+    let lang = match ext.to_ascii_lowercase().as_str() {
+        "rs" => "rs",
+        "ts" | "mts" | "cts" | "tsx" => "ts",
+        "js" | "mjs" | "cjs" | "jsx" => "js",
+        "py" => "py",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" => "md",
+        "sh" | "bash" => "sh",
+        "go" => "go",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "hpp" => "cpp",
+        _ => return None,
+    };
+    Some(lang.to_string())
+}
+
+fn extract_tool_diff(body: Option<&Value>, language: Option<String>) -> Option<ToolDiffPayload> {
+    let details = body?.get("message")?.get("details")?;
+    if let Some(unified) = details.get("diff").and_then(Value::as_str)
+        && !unified.trim().is_empty()
+    {
+        return Some(ToolDiffPayload::Unified {
+            diff: unified.to_string(),
+            language,
+        });
+    }
+    if let (Some(old), Some(new)) = (
+        details.get("oldText").or_else(|| details.get("old")).and_then(Value::as_str),
+        details.get("newText").or_else(|| details.get("new")).and_then(Value::as_str),
+    ) {
+        return Some(ToolDiffPayload::BeforeAfter {
+            old: old.to_string(),
+            new: new.to_string(),
+            language,
+        });
+    }
+    None
 }
 
 fn extract_text_from_item(item: &HistoryItem) -> String {
@@ -1509,16 +2055,24 @@ fn extract_text_from_item(item: &HistoryItem) -> String {
     }
 }
 
-/// Render a `DocEntry` into `Vec<StyledRow>` with full copy provenance (decorations never copied).
+/// Render a `DocEntry` into `(Vec<StyledRow>, Vec<RenderedImagePlacement>)` using `StreamingMarkdown`
+/// + `VisualMarkdownHooks` (LaTeX 2D + Mermaid), `CompactToolCard`/`CodemodeTreeCard`, and `ThinkingBlockCard`.
+#[allow(clippy::too_many_arguments)]
 fn render_doc_entry(
     entry: &DocEntry,
     width: usize,
     theme: &Theme,
     tools_expanded: bool,
-    thinking_visible: bool,
-) -> Vec<StyledRow> {
+    thinking_mode: ThinkingDisplayMode,
+    kitty_graphics: bool,
+    cell_dims: CellDimensions,
+    home_dir: Option<&str>,
+    streaming_md: &mut StreamingMarkdown,
+    streaming_md_key: &mut Option<(String, String)>,
+) -> (Vec<StyledRow>, Vec<RenderedImagePlacement>) {
     let width = width.max(8);
     let mut rows = Vec::new();
+    let mut images = Vec::new();
 
     let Some(body) = &entry.hydrated else {
         let label = format!("⋯ [{} dehydrated, {} bytes]", entry.id, entry.raw_bytes);
@@ -1526,7 +2080,7 @@ fn render_doc_entry(
             vec![StyledSpan::new(label, theme.fg(ThemeToken::Dim))],
             RowBreakKind::BlockBoundary,
         ));
-        return rows;
+        return (rows, images);
     };
 
     match &entry.kind {
@@ -1554,44 +2108,42 @@ fn render_doc_entry(
             let md_opts = MarkdownOptions::default();
             for block in &body.blocks {
                 if block.block_kind == "thinking" {
-                    if !thinking_visible {
-                        rows.push(StyledRow::decoration(
-                            vec![StyledSpan::new(
-                                "  ▸ Thinking hidden (Ctrl+T to toggle)",
-                                theme.fg(ThemeToken::Dim).italic(),
-                            )],
-                            RowBreakKind::BlockBoundary,
-                        ));
-                    } else {
-                        let style = theme.fg(ThemeToken::ThinkingText).italic();
-                        let opts = WrapOptions {
-                            first_prefix: vec![(
-                                StyledSpan::new("  │ ", theme.fg(ThemeToken::BorderMuted)),
-                                CopySpanKind::Decoration,
-                            )],
-                            continuation_prefix: vec![(
-                                StyledSpan::new("  │ ", theme.fg(ThemeToken::BorderMuted)),
-                                CopySpanKind::Decoration,
-                            )],
-                            final_break: RowBreakKind::BlockBoundary,
-                            preserve_whitespace: false,
-                        };
-                        rows.extend(wrap_spans(&[WrapInputSpan::content(block.text.clone(), style)], width, &opts));
-                    }
+                    let card = ThinkingBlockCard::new(&block.text, None);
+                    rows.extend(card.render_rows(width, theme, thinking_mode));
                 } else if !block.text.is_empty() {
-                    rows.extend(render_markdown(&block.text, width, theme, &md_opts, &NoopMarkdownHooks));
+                    let hooks = VisualMarkdownHooks::enabled().with_streaming(entry.is_live);
+                    if entry.is_live {
+                        let key = (entry.id.clone(), block.part_id.clone());
+                        if streaming_md_key.as_ref() != Some(&key) {
+                            streaming_md.invalidate();
+                            *streaming_md_key = Some(key);
+                        }
+                        rows.extend(streaming_md.render(&block.text, width, theme, &hooks, false));
+                    } else {
+                        let mut md = StreamingMarkdown::new(md_opts.clone());
+                        rows.extend(md.render(&block.text, width, theme, &hooks, true));
+                    }
                 }
             }
-            for child in &body.child_tools {
-                rows.extend(render_tool_card(child, width, theme, tools_expanded, 0));
+            if !body.child_tools.is_empty() {
+                rows.extend(render_tool_tree(&body.child_tools, width, theme, tools_expanded));
             }
         }
         EntryKind::ToolCall | EntryKind::ToolResult => {
+            let mut flat = Vec::with_capacity(1 + body.child_tools.len());
             if let Some(card) = &body.tool_card {
-                rows.extend(render_tool_card(card, width, theme, tools_expanded, 0));
+                flat.push(card.clone());
             }
-            for child in &body.child_tools {
-                rows.extend(render_tool_card(child, width, theme, tools_expanded, 1));
+            flat.extend(body.child_tools.iter().cloned());
+            rows.extend(render_tool_tree(&flat, width, theme, tools_expanded));
+        }
+        EntryKind::Bash => {
+            if let Some(card) = &body.bash_card {
+                let mut view_card = card.clone();
+                if tools_expanded {
+                    view_card.expanded = true;
+                }
+                rows.extend(view_card.render_rows(width, theme));
             }
         }
         EntryKind::Compaction | EntryKind::BranchSummary => {
@@ -1624,11 +2176,18 @@ fn render_doc_entry(
             ));
         }
         EntryKind::Custom(label) => {
+            let header_text = if label == "goal-judge-summary" {
+                "▸ Goal Judge Summary (click to inspect)".to_string()
+            } else {
+                format!("[{label}]")
+            };
+            let header_tok = if label == "goal-judge-summary" {
+                ThemeToken::Accent
+            } else {
+                ThemeToken::CustomMessageLabel
+            };
             rows.push(StyledRow::decoration(
-                vec![StyledSpan::new(
-                    format!("[{label}]"),
-                    theme.fg(ThemeToken::CustomMessageLabel).bold(),
-                )],
+                vec![StyledSpan::new(header_text, theme.fg(header_tok).bold())],
                 RowBreakKind::HardNewline,
             ));
             let text = body
@@ -1682,97 +2241,97 @@ fn render_doc_entry(
         ));
     }
 
+    // Render attached inline images (Kitty graphics slots + placeholder rows, or OSC 8 fallback).
+    for img in &body.images {
+        if kitty_graphics
+            && let (Some(png), Some(dims)) = (&img.png_bytes, img.dims)
+        {
+            let cell_size = calculate_image_cell_size(
+                dims,
+                width.min(u16::MAX as usize) as u16,
+                Some(24),
+                cell_dims,
+                true,
+            );
+            let local_start_row = rows.len();
+            images.push(RenderedImagePlacement {
+                image_id: img.image_id,
+                generation: img.generation,
+                local_start_row,
+                cell_size,
+                dims,
+                png_bytes: Arc::clone(png),
+            });
+            for _ in 0..usize::from(cell_size.rows.max(1)) {
+                rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::HardNewline));
+            }
+        } else {
+            rows.push(image_fallback_row(
+                &img.mime_type,
+                img.dims,
+                img.path.as_deref(),
+                true,
+                home_dir,
+                theme,
+            ));
+        }
+    }
+
     // Add a 1-row visual spacer between entries (pure decoration).
     rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::BlockBoundary));
-    rows
+    (rows, images)
 }
 
-fn render_tool_card(
-    card: &ToolCardData,
+fn to_compact_tool_card(card: &ToolCardData) -> CompactToolCard {
+    let status = match &card.status {
+        ToolStatus::ArgsReceived { .. } => ToolCardStatus::Pending,
+        ToolStatus::Executing => ToolCardStatus::Running,
+        ToolStatus::Finished { is_error: false, duration_ms } => ToolCardStatus::Succeeded {
+            duration_ms: *duration_ms,
+        },
+        ToolStatus::Finished { is_error: true, duration_ms } => ToolCardStatus::Failed {
+            duration_ms: *duration_ms,
+            exit_code: card.exit_code,
+        },
+    };
+    let args_summary = card.args_summary.clone().or_else(|| match &card.status {
+        ToolStatus::ArgsReceived { args_summary } => args_summary.clone(),
+        _ => None,
+    });
+    let output_preview = card
+        .fetched_text
+        .as_deref()
+        .unwrap_or(&card.preview_text)
+        .to_string();
+    CompactToolCard {
+        tool_call_id: card.tool_call_id.clone(),
+        parent_tool_call_id: card.parent_tool_call_id.clone(),
+        tool_name: card.tool_name.clone(),
+        args_summary,
+        status,
+        output_preview,
+        diff: card.diff.clone(),
+        language: card.language.clone(),
+        truncated: card.truncated,
+        total_lines: card.total_lines,
+        expanded_override: None,
+    }
+}
+
+fn render_tool_tree(
+    cards: &[ToolCardData],
     width: usize,
     theme: &Theme,
     expanded: bool,
-    depth: usize,
 ) -> Vec<StyledRow> {
+    if cards.is_empty() {
+        return Vec::new();
+    }
+    let compact: Vec<CompactToolCard> = cards.iter().map(to_compact_tool_card).collect();
+    let trees = CodemodeTreeCard::from_flat_calls(compact);
     let mut rows = Vec::new();
-    let indent = "  ".repeat(depth);
-    let (badge, badge_style, status_note) = match &card.status {
-        ToolStatus::ArgsReceived { args_summary } => (
-            "◌ ",
-            theme.fg(ThemeToken::Warning),
-            args_summary
-                .as_deref()
-                .map(|s| format!(" ({s})"))
-                .unwrap_or_else(|| " (receiving args…)".to_string()),
-        ),
-        ToolStatus::Executing => ("● ", theme.fg(ThemeToken::Accent), " (running…)".to_string()),
-        ToolStatus::Finished { is_error: true, duration_ms } => (
-            "✗ ",
-            theme.fg(ThemeToken::Error),
-            duration_ms.map(|d| format!(" ({d}ms)")).unwrap_or_default(),
-        ),
-        ToolStatus::Finished { is_error: false, duration_ms } => (
-            "✓ ",
-            theme.fg(ThemeToken::Success),
-            duration_ms.map(|d| format!(" ({d}ms)")).unwrap_or_default(),
-        ),
-    };
-
-    let header = StyledRow::from_parts(
-        vec![
-            (StyledSpan::new(format!("{indent}{badge}"), badge_style.bold()), CopySpanKind::Decoration),
-            (
-                StyledSpan::new(card.tool_name.clone(), theme.fg(ThemeToken::ToolTitle).bold()),
-                CopySpanKind::Literal(card.tool_name.clone()),
-            ),
-            (
-                StyledSpan::new(status_note, theme.fg(ThemeToken::Dim)),
-                CopySpanKind::Decoration,
-            ),
-        ],
-        RowBreakKind::HardNewline,
-    );
-    rows.push(header);
-
-    let body_text = card.fetched_text.as_deref().unwrap_or(&card.preview_text);
-    if !body_text.is_empty() {
-        let all_lines: Vec<&str> = body_text.lines().collect();
-        let limit = if expanded {
-            all_lines.len()
-        } else {
-            all_lines.len().min(COLLAPSED_TOOL_PREVIEW_LINES)
-        };
-        let shown = all_lines[..limit].join("\n");
-        let rail = format!("{indent}  │ ");
-        let opts = WrapOptions {
-            first_prefix: vec![(
-                StyledSpan::new(rail.clone(), theme.fg(ThemeToken::BorderMuted)),
-                CopySpanKind::Decoration,
-            )],
-            continuation_prefix: vec![(
-                StyledSpan::new(rail, theme.fg(ThemeToken::BorderMuted)),
-                CopySpanKind::Decoration,
-            )],
-            final_break: RowBreakKind::HardNewline,
-            preserve_whitespace: true,
-        };
-        rows.extend(wrap_spans(
-            &[WrapInputSpan::content(shown, theme.fg(ThemeToken::ToolOutput))],
-            width,
-            &opts,
-        ));
-        if !expanded && (all_lines.len() > limit || card.truncated) {
-            let omitted = all_lines.len().saturating_sub(limit);
-            let note = if omitted > 0 {
-                format!("{indent}  └ … {omitted} more lines (Ctrl+O to expand)")
-            } else {
-                format!("{indent}  └ … output truncated (Ctrl+O to expand)")
-            };
-            rows.push(StyledRow::decoration(
-                vec![StyledSpan::new(note, theme.fg(ThemeToken::Dim))],
-                RowBreakKind::BlockBoundary,
-            ));
-        }
+    for tree in trees {
+        rows.extend(tree.render_rows(width, theme, expanded, ColorCapability::TrueColor));
     }
     rows
 }
@@ -1896,7 +2455,7 @@ mod tests {
         assert!(matches!(outcome, PageApplyOutcome::Applied { added_entries: 40, .. }));
 
         let pinned = HashSet::new();
-        let view = store.build_viewport(80, 12, &theme, false, false, &pinned);
+        let view = store.build_viewport(80, 12, &theme, false, ThinkingDisplayMode::Hidden, &pinned);
         assert!(store.eviction_count() > 0, "must evict offscreen entries under tight budget");
         assert!(
             store.cached_bytes() <= store.max_budget_bytes() + 16 * 1024,
@@ -1914,7 +2473,7 @@ mod tests {
         // Regression test (#55.1): repeated build_viewport() calls must NOT re-render evicted
         // offscreen entries, clobber their preserved estimated_rows, or thrash eviction_count!
         for _ in 0..5 {
-            let _ = store.build_viewport(80, 12, &theme, false, false, &pinned);
+            let _ = store.build_viewport(80, 12, &theme, false, ThinkingDisplayMode::Hidden, &pinned);
             assert!(store.entries()[0].is_dehydrated());
             assert!(store.entries()[0].rendered.is_none());
             assert_eq!(store.entries()[0].estimated_rows, evicted_est_rows);
@@ -1957,12 +2516,12 @@ mod tests {
                 viewport_generation: g1,
             },
         );
-        let _ = store.build_viewport(80, 10, &theme, false, false, &pinned);
+        let _ = store.build_viewport(80, 10, &theme, false, ThinkingDisplayMode::Hidden, &pinned);
         // Scroll up to anchor on an interior entry.
         store.scroll_by(-12, 10);
         assert!(!store.follow_tail());
         let anchor_before = store.anchor().cloned().expect("must have content-relative anchor");
-        let view_before = store.build_viewport(80, 10, &theme, false, false, &pinned);
+        let view_before = store.build_viewport(80, 10, &theme, false, ThinkingDisplayMode::Hidden, &pinned);
         let top_text_before = view_before.rows[0].plain_text();
 
         // Prepend 20 older entries (e030..e050).
@@ -1989,7 +2548,7 @@ mod tests {
             },
         );
 
-        let view_after_prepend = store.build_viewport(80, 10, &theme, false, false, &pinned);
+        let view_after_prepend = store.build_viewport(80, 10, &theme, false, ThinkingDisplayMode::Hidden, &pinned);
         assert_eq!(store.anchor(), Some(&anchor_before));
         assert!(
             view_after_prepend.scroll_top > view_before.scroll_top,
@@ -2002,7 +2561,7 @@ mod tests {
         );
 
         // Resize width from 80 -> 42: anchor stays pinned to the same entry_id!
-        let _view_after_resize = store.build_viewport(42, 10, &theme, false, false, &pinned);
+        let _view_after_resize = store.build_viewport(42, 10, &theme, false, ThinkingDisplayMode::Hidden, &pinned);
         assert_eq!(
             store.anchor().map(|a| a.entry_id.as_str()),
             Some(anchor_before.entry_id.as_str())

@@ -4,6 +4,8 @@ members = [
     "crates/metis-tui-protocol",
     "crates/metis-tui-tty",
     "crates/metis-tui-render",
+    "crates/metis-tui-visual",
+    "crates/metis-tui-widgets",
     "crates/metis-tui-app",
 ]
 

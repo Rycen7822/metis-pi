@@ -128,6 +128,14 @@ impl<B: TtyBackend> TtySession<B> {
         res
     }
 
+    /// Write raw terminal control bytes (e.g. CSI 16 t query, BEL, OSC 52, Kitty delete) directly.
+    pub fn write_raw(&mut self, bytes: &[u8]) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.guard.backend_mut().write_sync(bytes)
+    }
+
     pub fn set_title(&mut self, title: &str) -> io::Result<()> {
         let seq = format_osc_title(title);
         self.guard.backend_mut().write_sync(seq.as_bytes())
