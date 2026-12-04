@@ -4,10 +4,17 @@
 //! - Kitty graphics protocol, image header parsing, transcoding, cropping, and LRU (`kitty_image`)
 //! - Cross-platform clipboard copy/paste & WSL/Win32 bridges (`clipboard`)
 
+pub mod clipboard;
 pub mod kitty_image;
 pub mod latex;
 pub mod mermaid;
 
+pub use clipboard::{
+    CLIPBOARD_SINK_ENV, ClipboardEnv, ClipboardError, ClipboardSession, CopyBackend, CopyOutcome,
+    CopyTransports, MAX_PASTED_IMAGE_BYTES, OSC52_MAX_RAW_BYTES, Osc52Target, PastedImageFile,
+    PastedImageStore, dib_to_png, encode_powershell_command, format_osc52, prepare_clip_exe_input,
+    route_copy_with, wrap_screen_dcs, wrap_tmux_dcs, write_atomic_sink, write_osc52_terminal,
+};
 pub use kitty_image::{
     CellDimensions, ImageCellSize, ImageDecodeLimits, ImageDimensions, ImageError, ImageFormatKind,
     KITTY_CHUNK_SIZE, KITTY_DELETE_ALL_IMAGES, KITTY_DELETE_PLACEMENTS, KITTY_MAX_IMAGE_ID,
