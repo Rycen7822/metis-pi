@@ -3,6 +3,7 @@
 
 pub mod chrome;
 pub mod input;
+pub mod tool_cards;
 pub mod ui;
 
 pub use chrome::{
@@ -13,6 +14,11 @@ pub use chrome::{
     WorkingSnapshot, shimmer_cell_color, shimmer_phase,
 };
 pub use input::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseKind, TextField};
+pub use tool_cards::{
+    COLLAPSED_PREVIEW_LINES, CardDisplayState, CodemodeTreeCard, CompactToolCard,
+    EXPANDED_MAX_LINES, GENERIC_FALLBACK_MAX_LINES, KnownToolKind, THINKING_PEEK_LINES,
+    ThinkingBlockCard, ThinkingDisplayMode, ToolCardStatus, ToolDiffPayload,
+};
 pub use ui::{
     CODEX_ORANGE, CODEX_SURFACE_BG, HitTarget, centered_percent_rect, centered_rect,
     decoration_row, draw_codex_rail_surface, draw_panel_box, format_duration_ms, format_pct,
