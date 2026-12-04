@@ -1,5 +1,3 @@
-//! Settings, authentication login, and logout modals (`/settings`, `/login`, `/logout`).
-
 use metis_tui_render::{CellBuffer, Rect, Theme, ThemeToken};
 use serde_json::{Value, json};
 

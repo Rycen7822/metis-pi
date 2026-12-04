@@ -1,5 +1,3 @@
-//! Fullscreen TUI state machine (`AppState`) and asynchronous terminal + backend event loop (`run_tui`).
-
 mod runtime;
 mod state;
 

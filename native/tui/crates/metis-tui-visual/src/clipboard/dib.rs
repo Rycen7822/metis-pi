@@ -1,5 +1,3 @@
-//! Pure-Rust Windows `CF_DIB` / `CF_DIBV5` -> PNG decoder (tested on Linux & Win32).
-
 use std::io::Cursor;
 
 use image::{ImageBuffer, ImageFormat, Rgba};

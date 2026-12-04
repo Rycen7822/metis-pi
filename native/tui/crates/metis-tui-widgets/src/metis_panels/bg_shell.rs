@@ -1,5 +1,3 @@
-//! Collapsible bottom background shell tail panel (`BackgroundShellWidget`).
-
 use metis_tui_render::{
     CellBuffer, Rect, RowBreakKind, SanitizeMode, StyledRow, StyledSpan, Theme, ThemeToken,
     sanitize_untrusted, truncate_to_width,
@@ -26,7 +24,6 @@ pub enum BgShellAction {
     CloseSession(u32),
 }
 
-/// Collapsible bottom background shell tail panel with `alt+w/q/e/r` and click toggle.
 #[derive(Debug, Clone)]
 pub struct BackgroundShellWidget {
     pub sessions: Vec<BgShellSession>,

@@ -1,6 +1,3 @@
-//! Bounded `DocStore` display cache, composite `SnapshotKey` pagination, content-relative
-//! scroll anchoring `(entry_id, row_offset)`, `entry.link` live binding, and tool execution cards.
-
 mod hydrate;
 mod render;
 mod store;

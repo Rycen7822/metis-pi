@@ -1,5 +1,3 @@
-// 1:1 TypeScript mirror of native/tui/crates/metis-tui-protocol (zero pi-tui imports).
-
 export const PROTOCOL_MAJOR = 1;
 export const PROTOCOL_MINOR = 0;
 

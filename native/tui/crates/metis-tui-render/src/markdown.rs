@@ -1,10 +1,3 @@
-//! Streaming Markdown renderer powered by `pulldown-cmark`:
-//! - Block-level stable-prefix caching so streaming tokens only re-render the active tail;
-//! - Incremental `TableHoldbackScanner` + streaming partial closing-fence trimmer;
-//! - GFM tables with proportional min-word-width column layout and cell wrapping;
-//! - Pluggable `MathBlock`/`InlineMath` and `MermaidBlock` hooks for Wave 2 `metis-tui-visual`;
-//! - Emits `Vec<StyledRow>` with full first-class semantic `CopySpan` provenance.
-
 use crate::highlight::highlight_code;
 use crate::provenance::{
     CopySpan, CopySpanKind, RowBreakKind, StyledRow, StyledSpan, WrapInputSpan, WrapOptions,
@@ -18,10 +11,6 @@ use pulldown_cmark::{
 use std::collections::HashMap;
 
 const MAX_UNBROKEN_WORD_WIDTH: usize = 30;
-
-// ---------------------------------------------------------------------------
-// Pluggable hooks for Wave 2 (`metis-tui-visual`: LaTeX math & Mermaid)
-// ---------------------------------------------------------------------------
 
 /// Pluggable hooks allowing external renderers (LaTeX 2D math, Mermaid diagrams)
 /// to render specialized Markdown blocks without creating circular crate dependencies.
@@ -57,17 +46,11 @@ pub trait MarkdownHooks {
     }
 }
 
-/// Default no-op hooks implementation.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoopMarkdownHooks;
 
 impl MarkdownHooks for NoopMarkdownHooks {}
 
-// ---------------------------------------------------------------------------
-// Pipe-table holdback scanner & fence tracker (aligned with Codex tui)
-// ---------------------------------------------------------------------------
-
-/// Where a raw Markdown line sits relative to fenced code blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FenceKind {
     Outside,
@@ -120,7 +103,6 @@ impl Fence {
     }
 }
 
-/// Tracks fenced code block context across raw Markdown lines.
 #[derive(Clone, Debug, Default)]
 pub struct FenceTracker {
     state: Option<Fence>,
@@ -148,7 +130,6 @@ impl FenceTracker {
     }
 }
 
-/// Result of scanning accumulated raw Markdown for active streaming pipe-tables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TableHoldbackState {
     /// No active streaming table; completed prefix blocks can stay cached.
@@ -166,7 +147,6 @@ struct PreviousLineState {
     is_header: bool,
 }
 
-/// Incremental pipe-table holdback scanner preventing streaming table flicker.
 #[derive(Clone, Debug, Default)]
 pub struct TableHoldbackScanner {
     source_offset: usize,
@@ -298,7 +278,6 @@ fn parse_fence_marker(line: &str) -> Option<(char, usize)> {
     (len >= 3).then_some((first as char, len))
 }
 
-/// Strip leading `>` blockquote markers from a raw Markdown line.
 pub fn strip_blockquote_prefix(line: &str) -> &str {
     let mut rest = line.trim_start();
     loop {
@@ -370,7 +349,6 @@ pub fn trim_partial_closing_fence(source: &str) -> &str {
     for segment in source.split_inclusive('\n') {
         last_line_start = offset;
         let line = segment.strip_suffix('\n').unwrap_or(segment);
-        // Only advance tracker on lines before the final potentially partial line.
         if offset + segment.len() < source.len() {
             tracker.advance(line);
         }
@@ -397,18 +375,12 @@ pub fn trim_partial_closing_fence(source: &str) -> &str {
     source
 }
 
-// ---------------------------------------------------------------------------
-// Options & Streaming Renderer with Block-Level Stable-Prefix Caching
-// ---------------------------------------------------------------------------
-
-/// Rendering options for Markdown output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkdownOptions {
     /// Emit OSC 8 hyperlink metadata on link spans (`true`) or inline ` (url)` fallback (`false`).
     pub enable_osc8_links: bool,
     /// Decorative left indent prepended to code block lines (default: `"  "`).
     pub code_block_indent: String,
-    /// Base style applied to normal body text.
     pub base_style: Style,
 }
 
@@ -429,8 +401,6 @@ struct BlockCacheKey {
     has_next_block: bool,
 }
 
-/// Stateful streaming Markdown renderer with block-level stable-prefix caching
-/// and `TableHoldbackScanner` integration.
 pub struct StreamingMarkdown {
     options: MarkdownOptions,
     scanner: TableHoldbackScanner,
@@ -470,12 +440,10 @@ impl StreamingMarkdown {
         self.stable_block_count = 0;
     }
 
-    /// Number of top-level blocks retained in the stable prefix on the last render.
     pub fn stable_block_count(&self) -> usize {
         self.stable_block_count
     }
 
-    /// Total cached block reuses across streaming renders.
     pub fn cache_hits(&self) -> usize {
         self.cache_hits
     }
@@ -485,7 +453,6 @@ impl StreamingMarkdown {
         self.block_renders
     }
 
-    /// Current pipe-table holdback state.
     pub fn holdback_state(&self) -> TableHoldbackState {
         self.scanner.state()
     }
@@ -522,14 +489,12 @@ impl StreamingMarkdown {
             return Vec::new();
         }
 
-        // Split into top-level block byte ranges via pulldown-cmark.
         let blocks = split_top_level_blocks(prepared);
         if blocks.is_empty() {
             self.stable_block_count = 0;
             return Vec::new();
         }
 
-        // Compute completed prefix byte length before the final block and update table holdback.
         let completed_len = if is_final {
             prepared.len()
         } else if blocks.len() > 1 {
@@ -585,7 +550,6 @@ impl StreamingMarkdown {
                 output.extend(rendered.iter().cloned());
                 next_cache.insert(key, rendered);
             } else {
-                // Active mutable tail block (or held-back streaming table): render fresh.
                 self.block_renders += 1;
                 let rendered = render_block_markdown(
                     block_src,
@@ -605,7 +569,6 @@ impl StreamingMarkdown {
     }
 }
 
-/// One-shot convenience renderer for complete Markdown documents (direct uncached path).
 pub fn render_markdown(
     markdown: &str,
     width: usize,
@@ -628,10 +591,6 @@ pub fn render_markdown(
     }
     output
 }
-
-// ---------------------------------------------------------------------------
-// Top-level block splitter & HTML comment stripper
-// ---------------------------------------------------------------------------
 
 fn parser_options() -> Options {
     Options::ENABLE_TABLES
@@ -699,17 +658,12 @@ fn strip_html_comments(input: &str) -> String {
         if let Some(end) = after.find("-->") {
             rest = &after[end + 3..];
         } else {
-            // Unclosed streaming comment stays hidden to end of input.
             return out;
         }
     }
     out.push_str(rest);
     out
 }
-
-// ---------------------------------------------------------------------------
-// Block & Inline Renderer emitting Vec<StyledRow>
-// ---------------------------------------------------------------------------
 
 type PrefixList = Vec<(StyledSpan, CopySpanKind)>;
 
@@ -719,23 +673,17 @@ struct BlockRenderer<'a> {
     opts: &'a MarkdownOptions,
     hooks: &'a dyn MarkdownHooks,
     rows: Vec<StyledRow>,
-    // Context stacks
     style_stack: Vec<Style>,
     link_url: Option<String>,
     link_label_buf: String,
     blockquote_depth: usize,
     list_stack: Vec<ListState>,
-    // Inline accumulation for current paragraph / heading / list item text
     inline_buf: Vec<WrapInputSpan>,
-    // Code block state
     in_code_block: bool,
     code_lang: Option<String>,
     code_buf: String,
-    // Heading state
     heading_level: Option<HeadingLevel>,
-    // Table state
     table: Option<TableBuilder>,
-    // Drop leading horizontal space on next text run after a stripped inline HTML comment.
     drop_leading_space: bool,
 }
 
@@ -809,7 +757,6 @@ impl<'a> BlockRenderer<'a> {
     fn quote_prefix(&self) -> PrefixList {
         let mut p = Vec::new();
         let border_style = self.theme.fg(ThemeToken::MdQuoteBorder);
-        // Cap borders when width is ultra-narrow (matching pi markdown.ts:702).
         let max_depth = if self.width >= 3 {
             self.blockquote_depth.min((self.width - 1) / 2)
         } else {
@@ -953,7 +900,6 @@ impl<'a> BlockRenderer<'a> {
             Event::InlineHtml(html) => {
                 let stripped = strip_html_comments(&html);
                 if stripped.is_empty() {
-                    // Pure inline comment stripped: collapse adjacent double space ("a <!-- c --> b" -> "a b").
                     let prev_ended_space = self
                         .inline_buf
                         .last()
@@ -1236,7 +1182,6 @@ impl<'a> BlockRenderer<'a> {
         let quote_p = self.quote_prefix();
         let avail = self.width.saturating_sub(quote_p.len() * 2).max(1);
 
-        // Pluggable Mermaid hook for Wave 2 `metis-tui-visual`.
         if lang.is_some_and(|l| l.eq_ignore_ascii_case("mermaid"))
             && let Some(mut mermaid_rows) = self.hooks.render_mermaid_block(code, avail, self.theme)
         {
@@ -1308,13 +1253,11 @@ impl<'a> BlockRenderer<'a> {
         let avail_width = self.width.saturating_sub(quote_p.len() * 2);
         let border_overhead = 3 * num_cols + 1;
         if avail_width < border_overhead + num_cols {
-            // Too narrow for box table; render simple pipe fallback.
             self.emit_narrow_table_fallback(&table, &quote_p);
             return;
         }
         let available_for_cells = avail_width - border_overhead;
 
-        // Compute natural width and capped longest-word width for every column.
         let mut natural = vec![1usize; num_cols];
         let mut min_word = vec![1usize; num_cols];
         for row in std::iter::once(&table.header).chain(table.rows.iter()) {
@@ -1336,10 +1279,8 @@ impl<'a> BlockRenderer<'a> {
             row
         };
 
-        // Top border
         self.rows.push(make_border("┌─", "─┬─", "─┐", RowBreakKind::HardNewline));
 
-        // Header row (bold)
         let bold_header: Vec<Vec<WrapInputSpan>> = table
             .header
             .iter()
@@ -1355,10 +1296,8 @@ impl<'a> BlockRenderer<'a> {
             .collect();
         self.emit_table_row(&bold_header, &col_widths, &table.alignments, border_style, &quote_p);
 
-        // Header separator
         self.rows.push(make_border("├─", "─┼─", "─┤", RowBreakKind::HardNewline));
 
-        // Body rows
         for (idx, row) in table.rows.iter().enumerate() {
             self.emit_table_row(row, &col_widths, &table.alignments, border_style, &quote_p);
             if idx + 1 < table.rows.len() {
@@ -1366,7 +1305,6 @@ impl<'a> BlockRenderer<'a> {
             }
         }
 
-        // Bottom border
         self.rows.push(make_border("└─", "─┴─", "─┘", RowBreakKind::BlockBoundary));
     }
 
@@ -1515,7 +1453,6 @@ fn longest_word_width(text: &str, cap: usize) -> usize {
     longest.min(cap).max(1)
 }
 
-/// Proportional min-word-width column allocation matching `pi/components/markdown.ts:1049-1117`.
 fn compute_table_column_widths(
     natural: &[usize],
     min_word: &[usize],
@@ -1606,7 +1543,6 @@ mod tests {
         let hooks = NoopMarkdownHooks;
         let mut md = StreamingMarkdown::default();
 
-        // First chunk: one complete paragraph + start of second paragraph.
         let step1 = "First stable paragraph.\n\nSecond streaming";
         let rows1 = md.render(step1, 60, &theme, &hooks, false);
         assert!(!rows1.is_empty());
@@ -1614,14 +1550,12 @@ mod tests {
         assert_eq!(md.cache_hits(), 0);
         let renders_after_1 = md.block_renders();
 
-        // Second chunk: append tokens to second paragraph — block 0 MUST hit cache!
         let step2 = "First stable paragraph.\n\nSecond streaming paragraph grows.";
         let _rows2 = md.render(step2, 60, &theme, &hooks, false);
         assert_eq!(md.stable_block_count(), 1);
         assert_eq!(md.cache_hits(), 1);
         assert_eq!(md.block_renders(), renders_after_1 + 1);
 
-        // Third chunk: start a third block; block 0 stays cached, block 1 stabilizes.
         let step3 = "First stable paragraph.\n\nSecond streaming paragraph grows.\n\nThird block";
         let _rows3 = md.render(step3, 60, &theme, &hooks, false);
         assert_eq!(md.stable_block_count(), 2);
@@ -1632,19 +1566,16 @@ mod tests {
     fn table_holdback_scanner_holds_pending_header_and_confirmed_table_but_ignores_code_fences() {
         let mut scanner = TableHoldbackScanner::new();
 
-        // Pipes inside a rust fence must NOT trigger table holdback.
         let in_code = "```rust\n| a | b |\n| --- | --- |\n```\n";
         scanner.scan(in_code, 0);
         assert_eq!(scanner.state(), TableHoldbackState::None);
 
-        // Pending header row triggers PendingHeader holdback.
         scanner.reset();
         let pending = "Intro line.\n\n| Name | Value |\n";
         scanner.scan(pending, 0);
         assert!(matches!(scanner.state(), TableHoldbackState::PendingHeader { .. }));
         assert!(!scanner.allows_prose_preview());
 
-        // Delimiter row confirms table from the header start.
         let confirmed = "Intro line.\n\n| Name | Value |\n| --- | --- |\n| foo | bar |\n";
         scanner.scan(confirmed, 0);
         assert_eq!(
@@ -1654,11 +1585,10 @@ mod tests {
             }
         );
 
-        // Inside StreamingMarkdown, stable prefix stops before the held-back table.
         let theme = Theme::metis_default();
         let mut md = StreamingMarkdown::default();
         let rows = md.render(confirmed, 50, &theme, &NoopMarkdownHooks, false);
-        assert_eq!(md.stable_block_count(), 1); // Only "Intro line." is stable while table streams.
+        assert_eq!(md.stable_block_count(), 1);
         assert!(rows.iter().any(|r| r.plain_text().contains('┌')));
     }
 
@@ -1683,19 +1613,15 @@ mod tests {
         let rows = render_markdown(src, 36, &theme, &MarkdownOptions::default(), &NoopMarkdownHooks);
 
         assert!(rows.iter().all(|r| r.display_width() <= 36));
-        // Top border row is pure decoration -> selecting it returns None.
         assert_eq!(SelectionExtractor::extract(&rows, SelectionRange::new(0, 0, 0, 36)), None);
-        // Header row full copy separates adjacent cells with `\t` and excludes box borders `│`.
         let header_copy = SelectionExtractor::extract(&rows, SelectionRange::new(1, 0, 1, 36))
             .expect("header row has copyable text");
         assert_eq!(header_copy, "Column\tDescription");
 
-        // Selecting a single cell (including its borders) returns just that cell with no stray tab.
         assert_eq!(
             SelectionExtractor::extract(&rows, SelectionRange::new(1, 0, 1, 9)).as_deref(),
             Some("Column")
         );
-        // Selecting ONLY the center divider ` │ ` returns None.
         let div_col = rows[1].plain_text().find(" │ ").map(|b| display_width(&rows[1].plain_text()[..b])).unwrap();
         assert_eq!(
             SelectionExtractor::extract(&rows, SelectionRange::new(1, div_col, 1, div_col + 3)),
@@ -1727,7 +1653,6 @@ mod tests {
         let mut scanner = TableHoldbackScanner::new();
         let prefix = "Intro\n\n";
 
-        // Chunk 1 ends mid-line in the middle of the delimiter row.
         scanner.scan("Intro\n\n| A | B |\n| ---", 0);
         assert_eq!(
             scanner.state(),
@@ -1736,7 +1661,6 @@ mod tests {
             }
         );
 
-        // Chunk 2 finishes the delimiter line -> MUST transition to Confirmed!
         scanner.scan("Intro\n\n| A | B |\n| --- | --- |\n", 0);
         assert_eq!(
             scanner.state(),
@@ -1745,7 +1669,6 @@ mod tests {
             }
         );
 
-        // Split code fence across chunks must still be recognized as FenceKind::Other.
         scanner.reset();
         scanner.scan("``", 0);
         scanner.scan("```rust\n| a | b |\n| --- | --- |\n", 0);
@@ -1773,7 +1696,6 @@ mod tests {
         let theme = Theme::metis_default();
         let src = "```rust\nfn main() {\n    let x = 1;\n}\n```\n";
         let rows = render_markdown(src, 60, &theme, &MarkdownOptions::default(), &NoopMarkdownHooks);
-        // Row 0 is opening fence ```rust (Decoration), last row is closing fence ``` (Decoration).
         assert_eq!(SelectionExtractor::extract(&rows, SelectionRange::new(0, 0, 0, 20)), None);
         let copied = SelectionExtractor::extract(&rows, SelectionRange::new(0, 0, rows.len() - 1, 60));
         assert_eq!(copied.as_deref(), Some("fn main() {\n    let x = 1;\n}"));
@@ -1826,14 +1748,12 @@ mod tests {
         let rows = render_markdown(src, 60, &theme, &MarkdownOptions::default(), &NoopMarkdownHooks);
         let joined: String = rows.iter().map(StyledRow::plain_text).collect::<Vec<_>>().join("\n");
 
-        // Zero raw escape chars in any rendered text or hyperlink.
         assert!(!joined.contains('\x1b'));
         assert!(!joined.contains("hidden comment"));
         assert!(joined.contains("│ Quoted red text"));
         assert!(joined.contains("- [x] Done"));
         assert!(joined.contains("- [ ] Next site"));
 
-        // Hyperlink URL was sanitized against OSC 52 breakout.
         let link_span = rows
             .iter()
             .flat_map(|r| r.cells.iter())
@@ -1841,13 +1761,11 @@ mod tests {
             .expect("link span present");
         assert_eq!(link_span.hyperlink.as_deref(), Some("https://example.com/ok"));
 
-        // Selecting the quoted row skips the decorative `│ ` rail.
         assert_eq!(
             SelectionExtractor::extract(&rows, SelectionRange::new(0, 0, 0, 60)).as_deref(),
             Some("Quoted red text")
         );
 
-        // Fallback link mode prints `(url)` when OSC 8 is disabled.
         let no_osc8 = MarkdownOptions {
             enable_osc8_links: false,
             ..Default::default()

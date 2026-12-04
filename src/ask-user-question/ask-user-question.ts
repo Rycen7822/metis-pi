@@ -490,7 +490,6 @@ export function registerAskUserQuestionTool(
 				return runQuestionnaireWait(pi, typed, signal, waitingSignal => runRpcQuestionnaire(ctx.ui, typed, waitingSignal));
 			}
 
-			// Native Rust UI renders structured `decision.open { kind: "questionnaire" }` without pi-tui.
 			if (isNativeUiMode(ctx)) {
 				const nativeUi = ctx.ui as unknown as NativeExtensionUIContext;
 				return runQuestionnaireWait(pi, typed, signal, waitingSignal =>

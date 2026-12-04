@@ -31,7 +31,6 @@ const CREDIT_REPLENISH_THRESHOLD: usize = 64 * 1024;
 
 static ENDPOINT_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Private per-invocation IPC endpoint between Rust frontend and Node headless host.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IpcEndpoint {
     Unix(PathBuf),
@@ -39,7 +38,6 @@ pub enum IpcEndpoint {
 }
 
 impl IpcEndpoint {
-    /// Allocate a fresh, private per-invocation endpoint path/name.
     pub fn for_invocation() -> io::Result<Self> {
         let pid = std::process::id();
         let seq = ENDPOINT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -92,7 +90,6 @@ impl IpcEndpoint {
     }
 }
 
-/// Events delivered from the IPC reader task to the TUI application loop.
 #[derive(Debug, Clone)]
 pub enum IpcEvent {
     Envelope(Box<WireEnvelope>),
@@ -101,7 +98,6 @@ pub enum IpcEvent {
     Disconnected { reason: String },
 }
 
-/// Errors returned by IPC connect or send operations.
 #[derive(Debug)]
 pub enum IpcError {
     Io(io::Error),
@@ -147,12 +143,10 @@ impl DeltaCoalescer {
         Self { window, pending: None }
     }
 
-    /// Earliest instant at which a buffered delta should be flushed.
     pub fn next_deadline(&self) -> Option<Instant> {
         self.pending.as_ref().map(|(_, since)| *since + self.window)
     }
 
-    /// Push an incoming envelope, returning zero, one, or two envelopes ready for immediate delivery.
     pub fn push(&mut self, env: WireEnvelope, now: Instant) -> Vec<WireEnvelope> {
         let mut out = Vec::new();
         if env.lane == Lane::Data
@@ -173,7 +167,6 @@ impl DeltaCoalescer {
             return out;
         }
 
-        // Control messages and non-delta structural frames flush pending deltas first so ordering holds.
         if let Some((prev_env, _)) = self.pending.take() {
             out.push(prev_env);
         }
@@ -181,7 +174,6 @@ impl DeltaCoalescer {
         out
     }
 
-    /// Flush the pending delta if its coalescing window has elapsed.
     pub fn flush_if_due(&mut self, now: Instant) -> Option<WireEnvelope> {
         let (_, since) = self.pending.as_ref()?;
         if now.duration_since(*since) >= self.window {
@@ -191,7 +183,6 @@ impl DeltaCoalescer {
         }
     }
 
-    /// Force-flush any buffered delta immediately (e.g. before binary frame or disconnect).
     pub fn flush(&mut self) -> Option<WireEnvelope> {
         self.pending.take().map(|(env, _)| env)
     }
@@ -999,7 +990,6 @@ mod tests {
         assert!(c.push(delta_env(3, 6, "world"), t0 + Duration::from_millis(4)).is_empty());
         assert!(c.flush_if_due(t0 + Duration::from_millis(5)).is_none());
 
-        // Control frame immediately flushes pending coalesced delta ahead of itself.
         let abort = WireEnvelope::control(
             Some("a1".into()),
             Some(4),

@@ -1,5 +1,3 @@
-//! Recursive-descent LaTeX math parser emitting Unicode text + 2D `LayoutNode` placeholders.
-
 use super::layout::{
     LAYOUT_MARKER_END, LAYOUT_MARKER_START, LayoutNode, MAX_LATEX_DEPTH, NAMED_OPERATOR_END,
     NAMED_OPERATOR_START, NEGATIVE_SPACE, PROTECTED_SPACE_STR, ScriptKind, format_fraction,
@@ -258,7 +256,7 @@ impl<'a> LatexParser<'a> {
     }
 
     fn parse_command(&mut self) -> String {
-        self.bump(); // consume '\'
+        self.bump();
         let Some(first) = self.peek() else {
             self.supported = false;
             return String::new();
@@ -800,7 +798,6 @@ fn split_environment_rows(body: &str) -> Vec<&str> {
         if bytes[i] == b'\\' && bytes[i + 1] == b'\\' {
             rows.push(&body[start..i]);
             i += 2;
-            // Skip optional spacing argument like \\[4pt] on the same line.
             if i < bytes.len() && bytes[i] == b'[' {
                 let mut j = i + 1;
                 while j < bytes.len() && bytes[j] != b']' && bytes[j] != b'\n' {

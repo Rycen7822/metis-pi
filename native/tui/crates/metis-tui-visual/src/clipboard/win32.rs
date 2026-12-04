@@ -1,5 +1,3 @@
-//! Native Windows raw Win32 FFI clipboard backend (zero external crates).
-
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 

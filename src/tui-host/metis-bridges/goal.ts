@@ -22,7 +22,6 @@ export interface GoalJudgeSummaryActionMeta {
 	};
 }
 
-/** Pure-data clickable action descriptor emitted for `goal-judge-summary` cards in `mode: "native-ui"`. */
 export function buildGoalJudgeSummaryActionMeta(details: {
 	turnId?: string;
 	verdict?: string;
@@ -119,11 +118,6 @@ interface ActiveOpEntry {
 	abort: () => void;
 }
 
-/**
- * Pure-data Goal & Judge bridge for `mode: "native-ui"`.
- * Exposes `view.open("goal" | "goal_judge")`, clickable `goal-judge-summary` actions, and
- * cancellable `op_id` handles for quality gates & Judge evaluations (replacing `onTerminalInput`).
- */
 export class GoalBridge implements MetisBridge {
 	readonly id = GOAL_BRIDGE_ID;
 
@@ -237,12 +231,10 @@ export class GoalBridge implements MetisBridge {
 		};
 	}
 
-	/** Registers an active quality-gate evaluation cancellable via protocol `op.cancel` (zero `onTerminalInput`). */
 	beginGateOperation(controller: AbortController, label = "Running goal quality gates..."): ActiveGoalOpHandle {
 		return this.beginOperation("gate", controller, "user_cancel", label);
 	}
 
-	/** Registers an active Judge evaluation cancellable via protocol `op.cancel` (zero `onTerminalInput`). */
 	beginJudgeOperation(
 		controller: AbortController,
 		onCancel?: (reason: string) => void,

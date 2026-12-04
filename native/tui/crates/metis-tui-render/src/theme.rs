@@ -1,6 +1,3 @@
-//! Theme engine, color representation, perceptual ANSI-256 / ANSI-16 downgrade,
-//! and Pi/Metis JSON theme loader with `vars` indirection and token fallbacks.
-
 use crate::oklab::{Okhsl, Oklch, mix_rgb_oklch, okhsl_to_rgb, oklab_distance_sq, oklch_to_rgb, rgb_to_oklab};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -8,7 +5,6 @@ use std::fmt;
 use std::path::Path;
 use std::sync::OnceLock;
 
-/// Terminal color capability level.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ColorCapability {
     #[default]
@@ -18,7 +14,6 @@ pub enum ColorCapability {
     Mono,
 }
 
-/// Concrete terminal color value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Color {
     #[default]
@@ -122,7 +117,6 @@ pub fn rgb_to_ansi16(r: u8, g: u8, b: u8) -> u8 {
         let dl = target[0] - entry[0];
         let da = target[1] - entry[1];
         let db = target[2] - entry[2];
-        // Weight chroma/hue stronger than lightness for chromatic ANSI-16 matching.
         let d = if chroma <= 0.04 {
             dl * dl
         } else {
@@ -137,7 +131,6 @@ pub fn rgb_to_ansi16(r: u8, g: u8, b: u8) -> u8 {
 }
 
 impl Color {
-    /// Convert concrete color to sRGB if non-default.
     pub fn to_rgb(self) -> Option<(u8, u8, u8)> {
         match self {
             Color::Default => None,
@@ -147,7 +140,6 @@ impl Color {
         }
     }
 
-    /// Downgrade color perceptually to fit `cap`.
     pub fn downgrade(self, cap: ColorCapability) -> Color {
         match (self, cap) {
             (Color::Default, _) | (_, ColorCapability::Mono) => Color::Default,
@@ -196,7 +188,6 @@ impl Color {
     }
 }
 
-/// Compact bitflags for SGR text modifiers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Modifiers(u8);
 
@@ -232,7 +223,6 @@ impl Modifiers {
     }
 }
 
-/// Visual style of a span or terminal cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Style {
     pub fg: Color,
@@ -305,7 +295,6 @@ impl Style {
         }
     }
 
-    /// Downgrade fg and bg colors to `cap`.
     pub fn downgrade(self, cap: ColorCapability) -> Self {
         Self {
             fg: self.fg.downgrade(cap),
@@ -315,7 +304,6 @@ impl Style {
     }
 }
 
-/// Theme dark/light polarity.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ThemeAppearance {
     #[default]
@@ -323,7 +311,6 @@ pub enum ThemeAppearance {
     Light,
 }
 
-/// Optional HTML-export background hints from theme JSON.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ExportColors {
     pub page_bg: Option<Color>,
@@ -333,7 +320,6 @@ pub struct ExportColors {
 
 macro_rules! define_theme_tokens {
     ($( $variant:ident => $name:literal ),+ $(,)?) => {
-        /// All 56 Pi 1.8.0 / Metis semantic theme tokens (`theme-tokens.ts`).
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[repr(u8)]
         pub enum ThemeToken {
@@ -341,12 +327,10 @@ macro_rules! define_theme_tokens {
         }
 
         impl ThemeToken {
-            /// All tokens paired with their canonical JSON key name.
             pub const ALL: &[(ThemeToken, &'static str)] = &[
                 $((Self::$variant, $name),)+
             ];
 
-            /// Total number of semantic tokens.
             pub const COUNT: usize = Self::ALL.len();
         }
     };
@@ -413,7 +397,6 @@ define_theme_tokens! {
 
 impl ThemeToken {
 
-    /// Optional fallback token per `theme-tokens.ts`.
     pub const fn fallback(self) -> Option<ThemeToken> {
         match self {
             Self::ScrollbarTrack => Some(Self::Muted),
@@ -426,7 +409,6 @@ impl ThemeToken {
     }
 }
 
-/// Errors encountered while loading or resolving a theme JSON.
 #[derive(Debug)]
 pub enum ThemeError {
     Io(std::io::Error),
@@ -454,7 +436,6 @@ impl fmt::Display for ThemeError {
 
 impl std::error::Error for ThemeError {}
 
-/// Resolved Pi/Metis theme ready for zero-allocation O(1) token lookup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Theme {
     pub name: String,
@@ -464,7 +445,6 @@ pub struct Theme {
 }
 
 impl Theme {
-    /// Load and resolve a Pi/Metis theme from a JSON string.
     pub fn from_json_str(json: &str) -> Result<Self, ThemeError> {
         let root: Value = serde_json::from_str(json).map_err(ThemeError::Json)?;
         let name = root
@@ -496,7 +476,6 @@ impl Theme {
             }
         }
 
-        // Fill optional fallbacks after primary resolution.
         let mut colors = [Color::Default; ThemeToken::COUNT];
         for &(token, key) in ThemeToken::ALL {
             let color = if let Some(c) = resolved[token as usize] {
@@ -536,7 +515,6 @@ impl Theme {
         })
     }
 
-    /// Load and resolve a Pi/Metis theme JSON file from disk.
     pub fn from_json_file(path: &Path) -> Result<Self, ThemeError> {
         let content = std::fs::read_to_string(path).map_err(ThemeError::Io)?;
         Self::from_json_str(&content)
@@ -553,27 +531,22 @@ impl Theme {
             .clone()
     }
 
-    /// Look up the concrete color for `token`.
     pub const fn color(&self, token: ThemeToken) -> Color {
         self.colors[token as usize]
     }
 
-    /// Look up the color downgraded for `cap`.
     pub fn color_for(&self, token: ThemeToken, cap: ColorCapability) -> Color {
         self.colors[token as usize].downgrade(cap)
     }
 
-    /// Convenience foreground `Style` for `token`.
     pub const fn fg(&self, token: ThemeToken) -> Style {
         Style::new().fg(self.colors[token as usize])
     }
 
-    /// Convenience background `Style` for `token`.
     pub const fn bg(&self, token: ThemeToken) -> Style {
         Style::new().bg(self.colors[token as usize])
     }
 
-    /// Return a copy of this theme with every token downgraded to `cap`.
     pub fn downgrade(&self, cap: ColorCapability) -> Self {
         let mut colors = self.colors;
         for c in &mut colors {
@@ -806,7 +779,6 @@ mod tests {
 
         assert_eq!(theme.name, "metis-pi");
         assert_eq!(theme.color(ThemeToken::Accent), Color::Rgb(0x3a, 0x96, 0xdd));
-        // Regression: non-ASCII input whose byte offset lands mid-char must not panic.
         assert!(Color::parse_str("中文(1 2 3)").is_err());
         assert_eq!(theme.color(ThemeToken::SelectedBg), Color::Rgb(0x30, 0x30, 0x30));
         assert_eq!(theme.color(ThemeToken::UserMessageBg), Color::Rgb(0x29, 0x29, 0x29));
@@ -889,7 +861,6 @@ mod tests {
         assert_eq!(theme.appearance, ThemeAppearance::Light);
         assert_eq!(theme.color(ThemeToken::BorderMuted), Color::Indexed256(240));
         assert_eq!(theme.color(ThemeToken::Success), Color::Rgb(0, 255, 0));
-        // Fallbacks filled automatically.
         assert_eq!(theme.color(ThemeToken::ScrollbarTrack), theme.color(ThemeToken::Muted));
         assert_eq!(theme.color(ThemeToken::ScrollbarThumb), theme.color(ThemeToken::Text));
         assert_eq!(theme.color(ThemeToken::SearchMatchBg), theme.color(ThemeToken::SelectedBg));
@@ -907,12 +878,11 @@ mod tests {
     #[test]
     fn perceptual_downgrade_to_ansi256_and_ansi16() {
         let theme = Theme::metis_default();
-        let accent = theme.color(ThemeToken::Accent); // #3a96dd (blue)
+        let accent = theme.color(ThemeToken::Accent);
         let d256 = accent.downgrade(ColorCapability::Ansi256);
         assert!(matches!(d256, Color::Indexed256(idx) if idx >= 16));
 
         let d16 = accent.downgrade(ColorCapability::Ansi16);
-        // #3a96dd should map to blue/cyan/bright-blue/bright-cyan (4, 6, 12, or 14)
         assert!(matches!(d16, Color::Ansi16(4 | 6 | 12 | 14)), "unexpected ansi16 for #3a96dd: {d16:?}");
 
         let red = Color::Rgb(220, 20, 30);

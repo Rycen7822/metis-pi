@@ -83,10 +83,6 @@ function toBgShellSessionState(session: BgShellSessionSnapshot): BgShellSessionS
 	};
 }
 
-/**
- * Pure-data Background Shell panel bridge (`view.open("bg_shell")`, `view.state_patch`, `view.close`).
- * Supports `toggle`, `prev`, `next`, `select`, and `close` actions without `pi-tui` widgets.
- */
 export class BgShellBridge {
 	readonly id = BG_SHELL_BRIDGE_ID;
 

@@ -1,5 +1,3 @@
-//! ConPTY 16 KiB chunking, DEC 2026, OSCs, TTY state machine, and `vt100` terminal verification.
-
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -116,7 +114,6 @@ impl TtyBackend for MockTty {
 
 #[test]
 fn conpty_chunker_enforces_16kib_cap_on_row_crlf_utf8_and_escape_boundaries() {
-    // 1. Multi-line payload > 40 KiB splits strictly on row boundaries (`\n`).
     let mut rows = String::new();
     for i in 0..800 {
         rows.push_str(&format!("row-{i:04}: the quick brown fox jumps over the lazy dog\r\n"));
@@ -132,7 +129,6 @@ fn conpty_chunker_enforces_16kib_cap_on_row_crlf_utf8_and_escape_boundaries() {
     }
     assert_eq!(chunks.concat(), rows.as_bytes());
 
-    // 2. `\r\n` landing directly across byte 16_384 is never split.
     let mut crlf_edge = vec![b'x'; MAX_CONPTY_WRITE_CHUNK_BYTES - 1];
     crlf_edge.extend_from_slice(b"\r\ntail");
     let crlf_chunks: Vec<&[u8]> = split_conpty_chunks(&crlf_edge).collect();
@@ -140,7 +136,6 @@ fn conpty_chunker_enforces_16kib_cap_on_row_crlf_utf8_and_escape_boundaries() {
     assert_eq!(crlf_chunks[0].len(), MAX_CONPTY_WRITE_CHUNK_BYTES - 1);
     assert_eq!(crlf_chunks[1], b"\r\ntail");
 
-    // 3. Single > 32 KiB line filled with 3-byte CJK and 4-byte emoji never splits a UTF-8 char.
     let big_utf8 = "中🎉".repeat(6000);
     assert!(big_utf8.len() > MAX_CONPTY_WRITE_CHUNK_BYTES * 2);
     let utf8_chunks: Vec<&[u8]> = split_conpty_chunks(big_utf8.as_bytes()).collect();
@@ -151,7 +146,6 @@ fn conpty_chunker_enforces_16kib_cap_on_row_crlf_utf8_and_escape_boundaries() {
     }
     assert_eq!(utf8_chunks.concat(), big_utf8.as_bytes());
 
-    // 4. Single line with ANSI CSI crossing the 16 KiB boundary steps back before ESC.
     let mut ansi_line = vec![b'a'; MAX_CONPTY_WRITE_CHUNK_BYTES - 3];
     ansi_line.extend_from_slice(b"\x1b[38;2;255;128;0mhello\x1b[0m");
     let ansi_chunks: Vec<&[u8]> = split_conpty_chunks(&ansi_line).collect();
@@ -164,7 +158,6 @@ fn conpty_chunker_enforces_16kib_cap_on_row_crlf_utf8_and_escape_boundaries() {
 fn dec_2026_policies_tmux_renewal_and_mouse_1003_gating() {
     let big_frame = "line\n".repeat(5000);
 
-    // Enabled: begins with ?2026h, ends with ?2026l, every sink chunk <= 16 KiB.
     let enabled = TerminalWriter::new(SyncOutputPolicy::Enabled);
     let mut chunks = Vec::new();
     enabled
@@ -178,7 +171,6 @@ fn dec_2026_policies_tmux_renewal_and_mouse_1003_gating() {
     assert!(combined.starts_with(BEGIN_SYNCHRONIZED_OUTPUT.as_bytes()));
     assert!(combined.ends_with(END_SYNCHRONIZED_OUTPUT.as_bytes()));
 
-    // TmuxRenew with zero interval renews ?2026h across chunked writes.
     let tmux = TerminalWriter::new(SyncOutputPolicy::TmuxRenew)
         .with_tmux_renew_interval(Duration::ZERO);
     let mut tmux_chunks = Vec::new();
@@ -195,7 +187,6 @@ fn dec_2026_policies_tmux_renewal_and_mouse_1003_gating() {
     assert!(begin_count >= 2, "expected tmux sync renewal across chunks, got {begin_count}");
     assert_eq!(tmux_chunks.last().map(Vec::as_slice), Some(END_SYNCHRONIZED_OUTPUT.as_bytes()));
 
-    // Disabled policy (e.g. screen or opt-out) emits zero ?2026 markers.
     assert_eq!(
         SyncOutputPolicy::detect(&MapEnv::from_pairs(&[("TERM", "screen-256color")])),
         SyncOutputPolicy::Disabled
@@ -218,7 +209,6 @@ fn dec_2026_policies_tmux_renewal_and_mouse_1003_gating() {
         .expect("write disabled");
     assert_eq!(raw, b"hello");
 
-    // Mouse ?1003h gated outside tmux/zellij/screen.
     assert_eq!(mouse_enable_sequence(&MapEnv::from_pairs(&[("TERM", "xterm-256color")])), ENABLE_ALL_MOTION_MOUSE);
     for env in [
         MapEnv::from_pairs(&[("TMUX", "1")]),
@@ -233,16 +223,13 @@ fn dec_2026_policies_tmux_renewal_and_mouse_1003_gating() {
 
 #[test]
 fn osc_title_progress_program_status_and_private_osc_7577_resume() {
-    // OSC 0 sanitizes C0/BEL/ESC/C1 so untrusted titles cannot break out of OSC 0.
     let title = format_osc_title("repo\x07\x1b[2J\u{9b}name\r\n");
     assert_eq!(title, "\x1b]0;repo [2J name \x07");
 
-    // OSC 9;4 progress
     assert_eq!(format_progress(ProgressState::Indeterminate), "\x1b]9;4;3\x07");
     assert_eq!(format_progress(ProgressState::Clear), "\x1b]9;4;0\x07");
     assert_eq!(format_progress(ProgressState::Normal(150)), "\x1b]9;4;1;100\x07");
 
-    // OSC 7501 program status
     let status = format_program_status(&ProgramStatus {
         state: ProgramStatusState::Blocked,
         app: Some("metis".to_string()),
@@ -251,7 +238,6 @@ fn osc_title_progress_program_status_and_private_osc_7577_resume() {
     });
     assert_eq!(status, "\x1b]7501;state=blocked:app=metis:kind=permission:msg=QXBwcm92ZSBjbWQ=\x1b\\");
 
-    // Invalid app is omitted, kind is omitted when not blocked.
     let filtered = format_program_status(&ProgramStatus {
         state: ProgramStatusState::Working,
         app: Some("bad app!".to_string()),
@@ -260,7 +246,6 @@ fn osc_title_progress_program_status_and_private_osc_7577_resume() {
     });
     assert_eq!(filtered, "\x1b]7501;state=working\x1b\\");
 
-    // OSC 7577 program resume keeps token private (Debug redacted) and computes exact SHA-256 MAC.
     let token = ProgramResumeToken::new("super-secret-token".to_string()).expect("non-empty token");
     assert_eq!(format!("{token:?}"), "ProgramResumeToken([REDACTED])");
     assert!(!format!("{token:?}").contains("super-secret-token"));
@@ -274,7 +259,6 @@ fn osc_title_progress_program_status_and_private_osc_7577_resume() {
     assert!(seq.starts_with("\x1b]7577;pid=42:time=1700000000:argv="));
     assert!(seq.ends_with("\x1b\\"));
     assert!(!seq.contains("super-secret-token"));
-    // Rejects relative program paths and control characters.
     assert!(format_program_resume(
         &ProgramResumeCommand { argv: vec!["./metis".to_string()], cwd: None },
         &sender
@@ -291,7 +275,6 @@ fn tty_state_machine_transitions_idempotent_restore_and_editor_argv() {
     let mut guard = TerminalGuard::new(MockTty::new(100, 40));
     assert_eq!(guard.state(), TtyState::Normal);
 
-    // Invalid transitions before acquire
     assert!(matches!(
         guard.suspend_and_resume(),
         Err(TtyError::InvalidTransition { from: TtyState::Normal, .. })
@@ -301,7 +284,6 @@ fn tty_state_machine_transitions_idempotent_restore_and_editor_argv() {
         Err(TtyError::InvalidTransition { from: TtyState::Normal, .. })
     ));
 
-    // Normal -> Acquired
     guard.acquire().expect("acquire");
     assert_eq!(guard.state(), TtyState::Acquired);
     assert!(guard.backend().raw_mode);
@@ -317,7 +299,6 @@ fn tty_state_machine_transitions_idempotent_restore_and_editor_argv() {
         Err(TtyError::InvalidTransition { from: TtyState::Acquired, .. })
     ));
 
-    // Acquired -> Lent -> Acquired via run_editor_command (strict argv, drains first)
     let active_modes = ModeFlags::ALT_SCREEN
         .union(ModeFlags::MOUSE)
         .union(ModeFlags::BRACKETED_PASTE)
@@ -338,7 +319,6 @@ fn tty_state_machine_transitions_idempotent_restore_and_editor_argv() {
         Some((OsString::from("nvim"), vec![OsString::from("+10"), OsString::from("a b.rs")]))
     );
 
-    // Caller re-enters modes after editor, then Acquired -> Suspended -> Acquired.
     guard.add_modes(active_modes);
     let resume = guard.suspend_and_resume().expect("suspend/resume");
     assert!(resume.needs_full_redraw);
@@ -346,7 +326,6 @@ fn tty_state_machine_transitions_idempotent_restore_and_editor_argv() {
     assert_eq!(guard.modes(), ModeFlags::NONE, "modes cleared when torn down for suspend");
     assert_eq!(guard.backend().suspend_calls, 1);
 
-    // Caller re-enters modes after resume; teardown pops Kitty BEFORE leaving alt-screen.
     guard.add_modes(active_modes);
     let mut stack = [0u8; 256];
     let teardown = std::str::from_utf8(format_teardown_sequence(guard.modes(), &mut stack)).unwrap();
@@ -354,7 +333,6 @@ fn tty_state_machine_transitions_idempotent_restore_and_editor_argv() {
     let exit_alt = teardown.find("\x1b[?1049l").expect("exit alt");
     assert!(kitty_pop < exit_alt, "Kitty keyboard stack must pop before exiting alt-screen");
 
-    // Acquired -> Restored, and second restore() is strictly idempotent.
     let leaves_before = guard.backend().leave_raw_calls;
     let writes_before = guard.backend().writes.len();
     guard.restore().expect("first restore");
@@ -367,7 +345,6 @@ fn tty_state_machine_transitions_idempotent_restore_and_editor_argv() {
     assert_eq!(guard.backend().leave_raw_calls, leaves_before + 1);
     assert_eq!(guard.backend().writes.len(), writes_before + 1);
 
-    // Editor argv parser avoids shell execution.
     assert_eq!(
         parse_editor_argv(r#""/usr/local/bin/my editor" --wait -n"#),
         Some((
@@ -384,7 +361,6 @@ fn vt100_verifies_alt_screen_dec_2026_cursor_mouse_title_and_clean_teardown() {
     let env = MapEnv::from_pairs(&[("TERM", "xterm-256color")]);
     let mut parser = vt100::Parser::new(24, 80, 0);
 
-    // Pre-populate main screen to ensure alt-screen preserves it intact.
     parser.process(b"main shell prompt $ ");
     assert!(!parser.screen().alternate_screen());
     assert_eq!(parser.screen().contents().trim(), "main shell prompt $");
@@ -405,7 +381,6 @@ fn vt100_verifies_alt_screen_dec_2026_cursor_mouse_title_and_clean_teardown() {
         .write_frame(b"\x1b[1;1HHello Metis TUI\x1b[2;1HStatus: OK")
         .expect("write frame");
 
-    // Feed all bytes emitted so far into vt100.
     let active_bytes = session.guard().backend().all_output();
     parser.process(&active_bytes);
 
@@ -425,7 +400,6 @@ fn vt100_verifies_alt_screen_dec_2026_cursor_mouse_title_and_clean_teardown() {
     assert!(parser.screen().contents().contains("Status: OK"));
     assert!(!parser.screen().contents().contains("main shell prompt"));
 
-    // Clean stop tears down all modes and restores main screen + visible cursor.
     let active_len = active_bytes.len();
     session.stop().expect("session stop");
     let all_bytes = session.guard().backend().all_output();
@@ -485,7 +459,6 @@ fn terminal_guard_drop_teardown_and_session_suspend_editor_vt100_roundtrip() {
         }
     }
 
-    // 1. Dropping TerminalGuard without calling restore() performs full RAII teardown.
     let shared = SharedMock(Arc::new(Mutex::new(MockTty::new(80, 24))));
     {
         let mut guard = TerminalGuard::new(shared.clone());
@@ -506,7 +479,6 @@ fn terminal_guard_drop_teardown_and_session_suspend_editor_vt100_roundtrip() {
         assert!(!parser.screen().hide_cursor());
     }
 
-    // 2. Full TtySession input routing, negotiation, suspend, and external editor round-trip.
     let env = MapEnv::from_pairs(&[("TERM", "xterm-256color")]);
     let mut session = TtySession::new(MockTty::new(80, 24), &env, SessionOptions::default());
     let t0 = Instant::now();
@@ -564,7 +536,6 @@ fn failed_suspend_and_editor_drop_never_double_emits_kitty_pop_or_alt_exit() {
         std::str::from_utf8(haystack).unwrap().matches(needle).count()
     };
 
-    // Case A: suspend_and_resume fails, then guard drops -> must emit each teardown marker ONCE.
     let shared_suspend = SharedMock(Arc::new(Mutex::new(MockTty {
         fail_suspend: true,
         ..MockTty::new(80, 24)
@@ -585,7 +556,6 @@ fn failed_suspend_and_editor_drop_never_double_emits_kitty_pop_or_alt_exit() {
     assert_eq!(count_substr(&out, "\x1b[?1049l"), 1, "must not double-exit alt screen");
     assert_eq!(count_substr(&out, "\x1b[>4;0m"), 1, "must not double-disable modifyOtherKeys");
 
-    // Case B: with_restored closure returns Err, then guard drops -> no duplicate teardown.
     let shared_err = SharedMock(Arc::new(Mutex::new(MockTty::new(80, 24))));
     {
         let mut guard = TerminalGuard::new(shared_err.clone());
@@ -600,7 +570,6 @@ fn failed_suspend_and_editor_drop_never_double_emits_kitty_pop_or_alt_exit() {
     assert_eq!(count_substr(&out_err, "\x1b[<u"), 1);
     assert_eq!(count_substr(&out_err, "\x1b[?1049l"), 1);
 
-    // Case C: with_restored closure panics and unwinds -> Drop emits zero duplicate teardown.
     let shared_panic = SharedMock(Arc::new(Mutex::new(MockTty::new(80, 24))));
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut guard = TerminalGuard::new(shared_panic.clone());
@@ -628,13 +597,11 @@ fn session_re_enables_modify_other_keys_after_suspend_and_editor_lease() {
         std::str::from_utf8(&bytes).unwrap().matches(needle).count()
     };
 
-    // Initial startup: DA1 without Kitty activates modifyOtherKeys (\x1b[>4;2m).
     session.start(&env).expect("start");
     assert!(session.feed_bytes(b"\x1b[?62;4;52c", t0).expect("initial DA1").is_empty());
     assert!(session.negotiator().modify_other_keys_active());
     assert_eq!(count_in_output(&session, "\x1b[>4;2m"), 1);
 
-    // Suspend/resume tears down (\x1b[>4;0m), resets negotiator, re-probes, and re-enables on DA1.
     session.suspend_and_resume(&env).expect("suspend/resume");
     assert!(!session.negotiator().modify_other_keys_active());
     assert_eq!(count_in_output(&session, "\x1b[>4;0m"), 1);
@@ -642,7 +609,6 @@ fn session_re_enables_modify_other_keys_after_suspend_and_editor_lease() {
     assert!(session.negotiator().modify_other_keys_active());
     assert_eq!(count_in_output(&session, "\x1b[>4;2m"), 2);
 
-    // External $EDITOR lease similarly re-enables modifyOtherKeys on DA1 after return.
     session
         .run_editor_command(&env, OsStr::new("vim"), &[OsString::from("draft.txt")])
         .expect("editor lease");
@@ -665,7 +631,6 @@ fn unix_real_pty_termios_winsize_write_read_and_drain() {
 
     use metis_tui_tty::platform::unix::UnixTty;
 
-    // Open a real kernel PTY master/slave pair (no external crates).
     let master_raw = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
     assert!(master_raw >= 0, "posix_openpt failed");
     let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
@@ -678,12 +643,10 @@ fn unix_real_pty_termios_winsize_write_read_and_drain() {
     assert!(slave_raw >= 0, "open PTY slave failed");
     let slave = unsafe { OwnedFd::from_raw_fd(slave_raw) };
 
-    // Capture exact initial termios flags on slave.
     let mut initial = MaybeUninit::<libc::termios>::uninit();
     assert_eq!(unsafe { libc::tcgetattr(slave.as_raw_fd(), initial.as_mut_ptr()) }, 0);
     let initial = unsafe { initial.assume_init() };
 
-    // Set explicit window size on PTY and verify TIOCGWINSZ query.
     let ws = libc::winsize { ws_row: 37, ws_col: 123, ws_xpixel: 0, ws_ypixel: 0 };
     assert_eq!(unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &ws) }, 0);
 
@@ -694,13 +657,11 @@ fn unix_real_pty_termios_winsize_write_read_and_drain() {
     let mut guard = TerminalGuard::new(tty);
     guard.acquire().expect("enter raw mode on real PTY");
 
-    // Verify raw mode cleared ICANON and ECHO.
     let mut raw_t = MaybeUninit::<libc::termios>::uninit();
     assert_eq!(unsafe { libc::tcgetattr(slave.as_raw_fd(), raw_t.as_mut_ptr()) }, 0);
     let raw_t = unsafe { raw_t.assume_init() };
     assert_eq!(raw_t.c_lflag & (libc::ICANON | libc::ECHO), 0);
 
-    // Write synchronously from slave and verify master receives the exact bytes.
     guard.backend_mut().write_sync(b"\x1b[?1049hhi").expect("sync write");
     let mut master_buf = [0u8; 64];
     let n = unsafe {
@@ -709,7 +670,6 @@ fn unix_real_pty_termios_winsize_write_read_and_drain() {
     assert!(n > 0);
     assert_eq!(&master_buf[..n as usize], b"\x1b[?1049hhi");
 
-    // Send input from master and verify read_bytes + drain_input work without O_NONBLOCK leaks.
     let input = b"\x1b[A";
     assert_eq!(
         unsafe { libc::write(master.as_raw_fd(), input.as_ptr().cast(), input.len()) },
@@ -722,7 +682,6 @@ fn unix_real_pty_termios_winsize_write_read_and_drain() {
         .expect("read_bytes");
     assert_eq!(&read_buf[..got], input);
 
-    // Queue late Kitty key-release bytes and verify drain_input clears them cleanly.
     let late = b"\x1b[97;1:3u";
     assert_eq!(
         unsafe { libc::write(master.as_raw_fd(), late.as_ptr().cast(), late.len()) },
@@ -737,7 +696,6 @@ fn unix_real_pty_termios_winsize_write_read_and_drain() {
         0
     );
 
-    // Restore and confirm exact original termios flags are restored bit-for-bit.
     guard.restore().expect("restore real PTY");
     let mut restored = MaybeUninit::<libc::termios>::uninit();
     assert_eq!(unsafe { libc::tcgetattr(slave.as_raw_fd(), restored.as_mut_ptr()) }, 0);

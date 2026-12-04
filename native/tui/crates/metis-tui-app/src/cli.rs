@@ -18,7 +18,6 @@ pub const ENV_METIS_NODE_BIN: &str = "METIS_NODE_BIN";
 pub const ENV_METIS_EXIT_DUMP: &str = "METIS_EXIT_DUMP";
 pub const ENV_METIS_RELEASE: &str = "METIS_RELEASE";
 
-/// Reason why a `metis` invocation routed to non-interactive Node Pi passthrough.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassthroughReason {
     PrintFlag,
@@ -29,7 +28,6 @@ pub enum PassthroughReason {
     NonTty,
 }
 
-/// Top-level routing decision for `metis`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliRoute {
     Interactive {
@@ -41,14 +39,12 @@ pub enum CliRoute {
     },
 }
 
-/// Resolved command invocation (program + leading arguments before user argv).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairedCommand {
     pub program: PathBuf,
     pub prefix_args: Vec<OsString>,
 }
 
-/// Errors from CLI resolution or non-interactive passthrough execution.
 #[derive(Debug)]
 pub enum CliError {
     MissingPairedPiCli { searched: Vec<PathBuf> },
@@ -363,7 +359,6 @@ pub fn resolve_paired_pi_cli(exe_path: Option<&Path>, env: &impl EnvLookup) -> R
     )
 }
 
-/// Resolve the paired Node headless host entry (`METIS_TUI_HOST_ENTRY` or release-paired paths).
 pub fn resolve_paired_host_entry(
     exe_path: Option<&Path>,
     env: &impl EnvLookup,
@@ -396,7 +391,6 @@ pub fn resolve_paired_host_entry(
     )
 }
 
-/// True if clean-quit transcript exit dump is enabled via `METIS_EXIT_DUMP=1|true|yes`.
 pub fn exit_dump_enabled(env: &impl EnvLookup) -> bool {
     env.get(ENV_METIS_EXIT_DUMP)
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
@@ -539,18 +533,15 @@ mod tests {
         let exe_path = bin_dir.join("metis");
         let empty_env = MapEnv(HashMap::new());
 
-        // Missing release files -> must fail instead of falling back to PATH.
         let err = resolve_paired_pi_cli(Some(&exe_path), &empty_env).expect_err("must fail closed");
         assert!(matches!(err, CliError::MissingPairedPiCli { .. }));
 
-        // Release-paired cli.js resolves via node without PATH search for `pi`.
         let cli_js = bundle_dir.join("cli.js");
         fs::write(&cli_js, "console.log('ok');\n").unwrap();
         let resolved = resolve_paired_pi_cli(Some(&exe_path), &empty_env).expect("resolve cli.js");
         assert_eq!(resolved.program, PathBuf::from("node"));
         assert_eq!(resolved.prefix_args, vec![cli_js.clone().into_os_string()]);
 
-        // Explicit METIS_PI_CLI override takes precedence.
         let override_js = dir.join("custom-pi.mjs");
         fs::write(&override_js, "export {};\n").unwrap();
         let mut map = HashMap::new();

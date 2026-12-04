@@ -1,8 +1,3 @@
-//! Kitty graphics protocol encoder, binary image header parsers (PNG/JPEG/GIF/WebP),
-//! decompression-bomb pixel budget enforcement, bounded PNG transcoding LRU cache,
-//! offscreen Kitty image LRU eviction, vertical viewport cropping, overlay occlusion
-//! stripping, cell-dimension aspect sizing, and OSC 8 `file://` text fallback.
-
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::io::Cursor;
@@ -29,7 +24,6 @@ pub use metis_tui_render::KITTY_DELETE_PLACEMENTS;
 /// Delete all visible Kitty graphics placements AND free uploaded image data.
 pub const KITTY_DELETE_ALL_IMAGES: &str = "\x1b_Ga=d,d=A,q=2\x1b\\";
 
-/// Supported image container formats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ImageFormatKind {
     Png,
@@ -58,7 +52,6 @@ impl ImageFormatKind {
         }
     }
 
-    /// Detect image format from magic header bytes.
     pub fn detect(bytes: &[u8]) -> Option<Self> {
         if bytes.len() >= 8 && bytes[..8] == [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A] {
             return Some(Self::Png);
@@ -85,7 +78,6 @@ impl ImageFormatKind {
     }
 }
 
-/// Image pixel dimensions parsed from container headers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageDimensions {
     pub width_px: u32,
@@ -93,12 +85,10 @@ pub struct ImageDimensions {
 }
 
 impl ImageDimensions {
-    /// Total pixel count (`width * height`) using widening arithmetic.
     pub const fn pixel_count(self) -> u64 {
         (self.width_px as u64) * (self.height_px as u64)
     }
 
-    /// Estimated decoded 8-bit RGBA byte footprint (`width * height * 4`).
     pub const fn decoded_rgba_bytes(self) -> u64 {
         self.pixel_count().saturating_mul(4)
     }
@@ -120,7 +110,6 @@ impl Default for CellDimensions {
     }
 }
 
-/// Target terminal cell dimensions for placing an image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageCellSize {
     pub columns: u16,
@@ -147,7 +136,6 @@ impl Default for ImageDecodeLimits {
     }
 }
 
-/// Errors encountered while inspecting, validating, or transcoding an image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImageError {
     UnsupportedFormat,
@@ -190,11 +178,6 @@ impl fmt::Display for ImageError {
 
 impl std::error::Error for ImageError {}
 
-// ---------------------------------------------------------------------------
-// Binary Header Parsers (zero full-frame allocation)
-// ---------------------------------------------------------------------------
-
-/// Parse PNG dimensions directly from the IHDR header.
 pub fn parse_png_dimensions(bytes: &[u8]) -> Option<ImageDimensions> {
     if bytes.len() < 24 {
         return None;
@@ -221,7 +204,6 @@ pub fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<ImageDimensions> {
             offset += 1;
             continue;
         }
-        // Skip padding 0xFF bytes.
         while offset < bytes.len() && bytes[offset] == 0xFF {
             offset += 1;
         }
@@ -266,7 +248,6 @@ pub fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<ImageDimensions> {
     None
 }
 
-/// Parse GIF dimensions from the logical screen descriptor (`GIF87a` / `GIF89a`).
 pub fn parse_gif_dimensions(bytes: &[u8]) -> Option<ImageDimensions> {
     if bytes.len() < 10 {
         return None;
@@ -317,7 +298,6 @@ pub fn parse_webp_dimensions(bytes: &[u8]) -> Option<ImageDimensions> {
     (width_px > 0 && height_px > 0).then_some(ImageDimensions { width_px, height_px })
 }
 
-/// Auto-detect format (or use `format_hint`) and parse binary container dimensions.
 pub fn parse_image_dimensions(
     bytes: &[u8],
     format_hint: Option<ImageFormatKind>,
@@ -332,7 +312,6 @@ pub fn parse_image_dimensions(
     Some((format, dims))
 }
 
-/// Validate parsed image dimensions against pixel and decoded-byte budgets.
 pub(crate) fn validate_dimensions_budget(
     dims: ImageDimensions,
     limits: &ImageDecodeLimits,
@@ -426,10 +405,6 @@ pub fn transcode_to_png(
     transcode_validated_to_png(bytes, format, dims, limits)
 }
 
-// ---------------------------------------------------------------------------
-// Bounded LRU Cache for Non-PNG -> PNG Transcoding (default: 32 entries)
-// ---------------------------------------------------------------------------
-
 struct PngCacheEntry {
     key_format: ImageFormatKind,
     key_bytes: Vec<u8>,
@@ -476,7 +451,6 @@ impl PngTranscodeCache {
         self.total_bytes = 0;
     }
 
-    /// Return cached PNG payload and dimensions, or transcode and insert into the LRU cache.
     pub fn get_or_transcode(
         &mut self,
         source_bytes: &[u8],
@@ -517,10 +491,6 @@ impl PngTranscodeCache {
         Ok((png_bytes, dims))
     }
 }
-
-// ---------------------------------------------------------------------------
-// Cell-Dimension Aspect-Ratio Sizing (`CSI 16 t`)
-// ---------------------------------------------------------------------------
 
 /// Parse a `CSI 16 t` terminal response (`\x1b[6;<height_px>;<width_px>t`).
 pub fn parse_csi_16t_response(response: &str) -> Option<CellDimensions> {
@@ -601,10 +571,6 @@ pub fn calculate_image_cell_size(
     ImageCellSize { columns, rows }
 }
 
-// ---------------------------------------------------------------------------
-// Kitty Graphics Protocol Encoder & Viewport Cropping
-// ---------------------------------------------------------------------------
-
 /// Allocates signed-i32-safe Kitty image IDs strictly within `1..=0x7FFF_FFFF`.
 #[derive(Clone, Debug)]
 pub struct KittyIdAllocator {
@@ -665,7 +631,6 @@ pub fn compute_vertical_crop(
     })
 }
 
-/// Options for encoding a Kitty graphics transmit-and-display (`a=T`) sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KittyTransmitOptions {
     pub image_id: u32,
@@ -690,7 +655,6 @@ impl KittyTransmitOptions {
     }
 }
 
-/// Options for encoding a Kitty placement-only (`a=p`) reuse sequence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KittyPlacementOptions {
     pub placement_id: Option<u32>,
@@ -728,7 +692,6 @@ pub fn encode_kitty_transmit(png_bytes: &[u8], opts: &KittyTransmitOptions) -> S
     encode_kitty_transmit_base64(&b64, opts)
 }
 
-/// Encode pre-base64-encoded PNG bytes into a Kitty graphics APC sequence.
 pub fn encode_kitty_transmit_base64(base64_png: &str, opts: &KittyTransmitOptions) -> String {
     let safe_id = opts.image_id.clamp(1, KITTY_MAX_IMAGE_ID);
     let mut params = vec!["a=T".to_string(), "f=100".to_string(), "q=2".to_string()];
@@ -771,7 +734,6 @@ pub fn encode_kitty_transmit_base64(base64_png: &str, opts: &KittyTransmitOption
     out
 }
 
-/// Encode a Kitty placement-only (`a=p`) command reusing an already-uploaded image ID.
 pub fn encode_kitty_placement(image_id: u32, opts: &KittyPlacementOptions) -> String {
     let safe_id = image_id.clamp(1, KITTY_MAX_IMAGE_ID);
     let mut params = vec!["a=p".to_string(), "q=2".to_string(), format!("i={safe_id}")];
@@ -829,11 +791,6 @@ pub fn crop_kitty_sequence(
     Some(out)
 }
 
-// ---------------------------------------------------------------------------
-// Offscreen Kitty Image LRU Cache (`a=p` reuse + `d=I` eviction)
-// ---------------------------------------------------------------------------
-
-/// Metadata tracked for an uploaded Kitty image in terminal RAM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UploadedKittyImage {
     pub image_id: u32,
@@ -843,7 +800,6 @@ pub struct UploadedKittyImage {
     pub decoded_bytes: u64,
 }
 
-/// Input parameters for [`KittyImageCache::prepare_slot`].
 #[derive(Clone, Copy, Debug)]
 pub struct KittySlotRequest<'a> {
     pub image_id: u32,
@@ -855,7 +811,6 @@ pub struct KittySlotRequest<'a> {
     pub crop: Option<KittyVerticalCrop>,
 }
 
-/// Result of preparing a Kitty image placement through [`KittyImageCache`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedKittySlot {
     pub slot: KittyImageSlot,
@@ -934,7 +889,6 @@ impl KittyImageCache {
                     reused_upload: true,
                 };
             }
-            // Same ID replaced by newer generation: remove old accounting before re-uploading.
             let removed = self.entries.remove(pos).unwrap();
             self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(removed.decoded_bytes);
         }
@@ -994,10 +948,6 @@ impl KittyImageCache {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Overlay Occlusion Stripping (integrates with `metis_tui_render::CellBuffer`)
-// ---------------------------------------------------------------------------
-
 fn is_slot_occluded(slot: &KittyImageSlot, overlays: &[Rect]) -> bool {
     overlays
         .iter()
@@ -1023,7 +973,6 @@ pub fn strip_occluded_kitty_slots(
     removed
 }
 
-/// Register all non-occluded, in-bounds `KittyImageSlot`s onto `buffer` for 3-pass emission.
 pub fn apply_kitty_slots_with_occlusion(
     buffer: &mut CellBuffer,
     slots: &[KittyImageSlot],
@@ -1037,11 +986,6 @@ pub fn apply_kitty_slots_with_occlusion(
     }
 }
 
-// ---------------------------------------------------------------------------
-// OSC 8 `file://` Text Fallback
-// ---------------------------------------------------------------------------
-
-/// Shorten a leading home-directory path prefix to `~/...` for compact display.
 pub fn shorten_home_path(path: &str, home: Option<&str>) -> String {
     let Some(home) = home.filter(|h| !h.is_empty()) else {
         return path.to_string();
@@ -1137,7 +1081,6 @@ fn prepare_fallback_parts(
     ImageFallbackParts { display_name, meta_tail }
 }
 
-/// Build the plain/OSC 8 fallback label when inline Kitty images are unavailable.
 pub fn format_image_fallback(
     mime_type: &str,
     dims: Option<ImageDimensions>,
@@ -1155,7 +1098,6 @@ pub fn format_image_fallback(
     }
 }
 
-/// Build a themed `StyledRow` fallback with native `CellBuffer` OSC 8 hyperlink metadata.
 pub fn image_fallback_row(
     mime_type: &str,
     dims: Option<ImageDimensions>,
@@ -1225,7 +1167,6 @@ mod tests {
             Some(ImageDimensions { width_px: 288, height_px: 144 })
         );
 
-        // WebP VP8L header (width=300, height=200 => stored as w-1=299, h-1=199)
         let mut webp_l = vec![0u8; 25];
         webp_l[..4].copy_from_slice(b"RIFF");
         webp_l[8..12].copy_from_slice(b"WEBP");
@@ -1238,7 +1179,6 @@ mod tests {
             Some(ImageDimensions { width_px: 300, height_px: 200 })
         );
 
-        // WebP VP8X header (width=640, height=480 => 639, 479)
         let mut webp_x = vec![0u8; 30];
         webp_x[..4].copy_from_slice(b"RIFF");
         webp_x[8..12].copy_from_slice(b"WEBP");
@@ -1253,7 +1193,6 @@ mod tests {
 
     #[test]
     fn rejects_decompression_bomb_before_decoding() {
-        // Craft a tiny 24-byte forged PNG header claiming 50000 x 50000 pixels (~10 GiB RGBA!).
         let mut bomb = vec![0u8; 24];
         bomb[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
         bomb[12..16].copy_from_slice(b"IHDR");
@@ -1264,10 +1203,9 @@ mod tests {
         let err = validate_image_budget(&bomb, None, &limits).unwrap_err();
         assert!(matches!(err, ImageError::DimensionExceeded { .. }), "unexpected: {err:?}");
 
-        // Also test pixel budget exceeded while each dimension is under max_dimension.
         let mut wide_bomb = bomb.clone();
         wide_bomb[16..20].copy_from_slice(&8000u32.to_be_bytes());
-        wide_bomb[20..24].copy_from_slice(&8000u32.to_be_bytes()); // 64M pixels > 16M cap
+        wide_bomb[20..24].copy_from_slice(&8000u32.to_be_bytes());
         let err2 = validate_image_budget(&wide_bomb, None, &limits).unwrap_err();
         assert!(matches!(err2, ImageError::PixelBudgetExceeded { .. }), "unexpected: {err2:?}");
     }
@@ -1284,7 +1222,6 @@ mod tests {
         assert_eq!(d1, ImageDimensions { width_px: 8, height_px: 8 });
 
         let _ = cache.get_or_transcode(&j2, None).unwrap();
-        // Touch j1 so j2 becomes LRU, then insert j3 -> j2 evicted, len stays 2.
         let _ = cache.get_or_transcode(&j1, None).unwrap();
         let _ = cache.get_or_transcode(&j3, None).unwrap();
         assert_eq!(cache.len(), 2);
@@ -1296,22 +1233,18 @@ mod tests {
         assert_eq!(alloc.allocate(), KITTY_MAX_IMAGE_ID);
         assert_eq!(alloc.allocate(), 1);
 
-        // Large payload (> 4096 base64 chars) splits cleanly into m=1 .. m=0 chunks.
         let big_payload = vec![0xABu8; 7000];
         let seq = encode_kitty_transmit(&big_payload, &KittyTransmitOptions::new(42, 20, 10));
         assert!(seq.starts_with("\x1b_Ga=T,f=100,q=2,C=1,i=42,c=20,r=10,m=1;"));
         assert!(seq.contains("\x1b\\\x1b_Gm=1;"));
         assert!(seq.contains("\x1b\\\x1b_Gm=0;"));
 
-        // Vertical cropping updates y/h/r accurately.
         let cropped = crop_kitty_sequence(&seq, 200, 10, 3, 4).unwrap();
         assert!(cropped.contains(",y=60,h=80,r=4;"), "{cropped}");
 
-        // LRU placement reuse & offscreen eviction.
         let png = make_png_bytes(100, 100);
         let dims = ImageDimensions { width_px: 100, height_px: 100 };
         let cell_sz = ImageCellSize { columns: 10, rows: 5 };
-        // Budget fits 1 image (100*100*4 = 40,000 bytes).
         let mut cache = KittyImageCache::new(4, 45_000);
         let first = cache.prepare_slot(KittySlotRequest {
             image_id: 1,
@@ -1337,7 +1270,6 @@ mod tests {
         assert!(second.reused_upload);
         assert_eq!(second.slot.sequence, "\x1b_Ga=p,q=2,i=1,C=1,c=10,r=5\x1b\\");
 
-        // Upload second image (id=2); image 1 is offscreen -> evicted with d=I!
         let _ = cache.prepare_slot(KittySlotRequest {
             image_id: 2,
             generation: 1,
@@ -1374,14 +1306,12 @@ mod tests {
         assert_eq!(slots.len(), 1);
         assert_eq!(slots[0].image_id, 2);
 
-        // Verify integration with metis_tui_render::CellBuffer 3-pass DiffEmitter!
         let mut buf = CellBuffer::new(30, 16);
         apply_kitty_slots_with_occlusion(&mut buf, &slots, &[modal]);
         let ansi = DiffEmitter::default().emit(None, &buf);
         assert!(ansi.contains(RENDER_KITTY_DEL));
         assert!(ansi.contains("\x1b_Ga=p,q=2,i=2\x1b\\"));
 
-        // Cell aspect sizing + CSI 16t response parser (rejects signed/malformed params).
         let cell = parse_csi_16t_response("\x1b[6;20;10t").unwrap();
         assert_eq!(cell, CellDimensions { width_px: 10, height_px: 20 });
         assert_eq!(parse_csi_16t_response("\x1b[6;+20;10t"), None);
@@ -1394,7 +1324,6 @@ mod tests {
         );
         assert_eq!(sz, ImageCellSize { columns: 20, rows: 10 });
 
-        // OSC 8 file:// fallback with home shortening & space percent-encoding.
         let fb = format_image_fallback(
             "image/png",
             Some(ImageDimensions { width_px: 640, height_px: 480 }),
@@ -1416,7 +1345,6 @@ mod tests {
         assert!(plain.contains("/tmp/pic") && plain.contains("[image/png]"), "{plain:?}");
 
         let linked = format_image_fallback(evil_mime, None, Some(evil_name), true, None);
-        // Only the two OSC 8 delimiters may contain ESC; no CSI/BEL/title injection survives.
         assert!(!linked.contains("\x1b[31m") && !linked.contains("\x1b[2J") && !linked.contains('\x07'), "{linked:?}");
 
         let theme = Theme::metis_default();

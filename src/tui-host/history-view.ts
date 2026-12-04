@@ -92,7 +92,7 @@ function decodeCursor(token: string): EncodedCursor | undefined {
 }
 
 /**
- * Authoritative compaction-aware selection matching Pi 1.8.0 SessionManager.selectContextEntries().
+ * Authoritative compaction-aware selection matching Pi 1.8.0 `session-manager.ts` `selectContextEntries()`.
  * Returns ordered metadata from root/compaction to leaf.
  */
 export function selectCompactionAwareBranch(
@@ -122,7 +122,6 @@ export function selectCompactionAwareBranch(
 	return out;
 }
 
-/** Authoritative display visibility rule for chat view projection. */
 export function isChatVisibleMetadata(
 	meta: HistoryEntryMetadata,
 	index: number,
@@ -148,7 +147,6 @@ function estimateUtf8Bytes(value: unknown): number {
 	return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
 
-/** Trims trailing partial UTF-8 bytes when not at EOF so segmented reads never emit U+FFFD. */
 export function trimIncompleteUtf8Tail(buf: Buffer, rawEof: boolean): Buffer {
 	if (rawEof || buf.length === 0) return buf;
 	let i = buf.length - 1;
@@ -257,11 +255,6 @@ function extractBodyText(entry: unknown, blockId?: string): string {
 	return JSON.stringify(entry);
 }
 
-/**
- * Host-side bounded history projection and pagination engine.
- * Enforces composite SnapshotKey K, tail-first doubly-bounded pages, hidden-walk step budget,
- * and raw-line byte-size pre-check before decoding cold entries.
- */
 export class HistoryViewService {
 	private source: HistorySessionSource;
 	private readonly connectionId: string;
@@ -362,7 +355,6 @@ export class HistoryViewService {
 	private materializeItem(meta: HistoryEntryMetadata): { item: HistoryItem; itemBytes: number } {
 		const rawBytes = this.source.getRawLineByteLength?.(meta.id);
 		if (rawBytes !== undefined && rawBytes > this.maxInlineEntryBytes) {
-			// Pre-check caught oversized cold entry BEFORE full JSON decode!
 			const item: HistoryItem = {
 				entryId: meta.id,
 				parentId: meta.parentId,
@@ -572,7 +564,6 @@ export class HistoryViewService {
 		const byteOffset = Math.max(0, Math.floor(req.byteOffset));
 		const rawBytes = this.source.getRawLineByteLength?.(req.entryId);
 
-		// Oversized cold entry with raw file slice support: avoid full JSON.parse of multi-MB line.
 		if (!req.blockId && rawBytes !== undefined && rawBytes > this.maxInlineEntryBytes && this.source.readRawLineSlice) {
 			const slice = this.source.readRawLineSlice(req.entryId, byteOffset, maxBytes);
 			if (slice) {

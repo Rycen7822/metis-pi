@@ -80,7 +80,6 @@ export interface SessionAppendNotification {
 	message?: unknown;
 }
 
-/** Minimal headless session event shape (strictly stripped of large payload arrays before wire emission). */
 export type HeadlessSessionEvent =
 	| { type: "agent_start"; runId?: string }
 	| {
@@ -290,7 +289,6 @@ export class NativeHostServer {
 			this.bridges.register(bridge);
 		}
 
-		// Attach IPC reader/cancel/disconnect callbacks IMMEDIATELY before any bootstrap or session_start hook.
 		this.attachTransport();
 	}
 
@@ -376,7 +374,6 @@ export class NativeHostServer {
 				entry.timer = setTimeout(() => {
 					if (!this.pendingBootDecisions.delete(requestId)) return;
 					this.consumedBootRequestIds.add(requestId);
-					// Fail-closed: timeout NEVER approves trust or destructive options.
 					resolve({ accepted: false, cancelled: true, timedOut: true, reason: "timeout" });
 				}, req.timeoutMs);
 			}
@@ -401,7 +398,6 @@ export class NativeHostServer {
 		if (!pending) return;
 		const replyCwd = path.resolve(reply.canonicalCwd);
 		if (reply.bootId !== pending.bootId || replyCwd !== pending.canonicalCwd) {
-			// Mismatched binding fails closed instead of accepting a misrouted reply.
 			this.pendingBootDecisions.delete(reply.requestId);
 			this.consumedBootRequestIds.add(reply.requestId);
 			if (pending.timer) clearTimeout(pending.timer);
@@ -432,12 +428,10 @@ export class NativeHostServer {
 		if (frame.kind === "binary") return;
 		const env = frame.envelope;
 
-		// Control fast-path replies & flow control NEVER wait behind bootstrap or awaited turns.
 		switch (env.type) {
 			case "credit": {
 				const p = env.payload as CreditPayload;
 				this.transport.grantCredit(p.lane, p.bytes);
-				// Routine credit NEVER unlatches dataInReset (prevents in-flight credit from resuming gapped deltas).
 				return;
 			}
 			case "ack": {
@@ -604,7 +598,6 @@ export class NativeHostServer {
 			this.historyView.replaceSessionSource(session.sessionManager);
 		}
 
-		// Subscribe to SessionManager post-append AND AgentSession events BEFORE bindExtensions/session_start.
 		this.unsubscribeEntryLink = session.sessionManager.onEntryAppended?.((info) => {
 			this.handleEntryAppended(info);
 		});
@@ -768,14 +761,12 @@ export class NativeHostServer {
 				return;
 			}
 			case "turn_end": {
-				// Strip messages[] and toolResults[] — count only.
 				this.activeRunTurns += 1;
 				if (Array.isArray(event.messages)) this.activeRunMessages += event.messages.length;
 				if (Array.isArray(event.toolResults)) this.activeRunToolResults = Math.max(this.activeRunToolResults, event.toolResults.length);
 				return;
 			}
 			case "agent_end": {
-				// Strip full messages[] array — keep counts only until agent_settled.
 				if (Array.isArray(event.messages)) {
 					this.activeRunMessages = Math.max(this.activeRunMessages, event.messages.length);
 				}
@@ -805,7 +796,6 @@ export class NativeHostServer {
 		const history = this.historyView!;
 		switch (env.type) {
 			case "history.open": {
-				// Explicit client snapshot re-open resynchronizes the data lane after slow-consumer reset.
 				this.transport.clearDataReset();
 				const page = history.open(env.payload as HistoryOpenPayload);
 				this.emit("data", "history.page", page, env.id);
@@ -948,7 +938,6 @@ export class NativeHostServer {
 		if (this.disposed) return;
 		this.disposed = true;
 
-		// Fail-closed cancellation of all pre-session boot decisions & runtime extension dialogs.
 		for (const [requestId, pending] of this.pendingBootDecisions) {
 			this.consumedBootRequestIds.add(requestId);
 			if (pending.timer) clearTimeout(pending.timer);

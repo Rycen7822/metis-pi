@@ -849,8 +849,6 @@ impl DocStore {
             }
         }
 
-        // Lazily render only the visible + overscan window and live tail entries so evicted
-        // offscreen entries keep their preserved `estimated_rows` without re-allocating.
         let count = self.entries.len();
         let (rough_starts, rough_total) = self.compute_entry_row_starts();
         let rough_top = self.resolve_scroll_top_with_starts(&rough_starts, rough_total, viewport_height);

@@ -1,12 +1,3 @@
-//! Real Rust <-> Node `src/tui-host/` end-to-end integration test over a private UDS socket.
-//!
-//! Spawns a real Node process importing `src/tui-host/entry.ts` via `BackendSupervisor`, verifying:
-//! 1. OS isolation (`0o600` UDS, `SO_PEERCRED`, `OSC7577_TOKEN` stripped, zero `pi-tui` loaded)
-//! 2. `hello` -> `negotiated` -> `boot.decision` (trust fail-closed reject AND trust approve)
-//! 3. `history.open` / `history.before` / `body.part` across 1,050+ entries with zero anchor jump
-//! 4. `turn.prompt` streaming + `tool.*` + `entry.link` + `Esc` `turn.abort` + `run.settled`
-//! 5. Graceful exit on EOF lease AND unexpected disconnect read-only recovery
-
 #![cfg(unix)]
 
 use std::fs;
@@ -34,7 +25,6 @@ impl Drop for TempDirGuard {
 }
 
 fn repo_root() -> PathBuf {
-    // CARGO_MANIFEST_DIR = <repo>/native/tui/crates/metis-tui-app
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
@@ -130,7 +120,6 @@ class InMemorySessionManager {{
 }}
 
 const sm = new InMemorySessionManager();
-// Seed 1,050 entries (including one oversized cold entry for body.part verification).
 for (let i = 1; i <= 1049; i++) {{
   sm.append(
     {{
@@ -160,11 +149,9 @@ const listeners = new Set();
 const emitEvent = (ev) => {{ for (const fn of listeners) fn(ev); }};
 
 const {{ transport, server }} = await startNativeHost(cliArgs, async (ctx) => {{
-  // Assert OSC7577_TOKEN was stripped by Rust before spawning host!
   if (process.env.OSC7577_TOKEN !== undefined) {{
     throw new Error("OSC7577_TOKEN leaked into host process!");
   }}
-  // 1. First boot decision: fail-closed reject expected.
   const firstTrust = await ctx.requestBootDecision({{
     kind: "trust",
     cwd: projectCwd,
@@ -178,7 +165,6 @@ const {{ transport, server }} = await startNativeHost(cliArgs, async (ctx) => {{
     throw new Error("Expected step 1 trust to fail closed");
   }}
 
-  // 2. Second boot decision: explicit approve expected.
   const secondTrust = await ctx.requestBootDecision({{
     kind: "trust",
     cwd: projectCwd,
@@ -346,13 +332,11 @@ async fn real_rust_to_node_tui_host_full_lifecycle_trust_1050_history_stream_abo
         vec!["--offline".into()],
     );
     cfg.extra_env.push(("E2E_PROJECT_CWD".into(), tmp.clone().into_os_string()));
-    // Defense-in-depth: even if injected in extra_env, BackendSupervisor strips OSC7577_TOKEN!
     cfg.extra_env.push((PROGRAM_RESUME_TOKEN_ENV.into(), "secret-resume-token".into()));
     let (mut supervisor, mut ipc) = BackendSupervisor::spawn_and_connect(cfg)
         .await
         .expect("spawn and connect to real Node tui-host");
 
-    // Parent IPC directory must be strictly private 0o700 owned by current UID.
     let parent_mode = fs::metadata(sock_path.parent().unwrap())
         .expect("stat ipc dir")
         .permissions()
@@ -367,7 +351,6 @@ async fn real_rust_to_node_tui_host_full_lifecycle_trust_1050_history_stream_abo
 
     let ctx = KeyContext::new(false, false);
 
-    // 1. Boot decision step 1: fail-closed reject via Esc.
     pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| a.modals.boot.is_some()).await;
     // Once transport.listen() has completed and host responds, socket permissions are strictly 0o600.
     let sock_mode = fs::metadata(&sock_path).expect("stat socket").permissions().mode() & 0o777;
@@ -379,12 +362,10 @@ async fn real_rust_to_node_tui_host_full_lifecycle_trust_1050_history_stream_abo
     let reject_cmds = app.handle_key_sequence("\x1b", ctx, Instant::now());
     send_cmds(&ipc, reject_cmds).await;
 
-    // 2. Boot decision step 2: explicit approve via Enter (option 0 = "trust_once").
     pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| a.modals.boot.is_some()).await;
     let approve_cmds = app.handle_key_sequence("\r", ctx, Instant::now());
     send_cmds(&ipc, approve_cmds).await;
 
-    // 3. Wait for host.ready + initial bounded tail page (from 1,050 entries!).
     pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| {
         a.store.connection.is_ready() && !a.store.doc.is_empty()
     })
@@ -397,7 +378,6 @@ async fn real_rust_to_node_tui_host_full_lifecycle_trust_1050_history_stream_abo
         "cold oversized entry must be metadata-only with body_ref"
     );
 
-    // Verify segmented body.part fetch on the oversized cold entry!
     let snap = app.store.doc.snapshot().cloned().expect("snapshot key");
     ipc.send_control(
         Some("part-1".into()),
@@ -422,11 +402,9 @@ async fn real_rust_to_node_tui_host_full_lifecycle_trust_1050_history_stream_abo
     })
     .await;
 
-    // Scroll up and fetch an older page via PageUp -> verify zero scroll-anchor jump!
     let _ = app.render_frame(90, 24);
     let page_up_cmds = app.handle_key_sequence("\x1b[5~", ctx, Instant::now());
     send_cmds(&ipc, page_up_cmds).await;
-    // Scroll further up until prefetch triggers if needed.
     for _ in 0..8 {
         let cmds = app.handle_key_sequence("\x1b[5~", ctx, Instant::now());
         if !cmds.is_empty() {
@@ -447,7 +425,6 @@ async fn real_rust_to_node_tui_host_full_lifecycle_trust_1050_history_stream_abo
         "prepending older pages from real Node host must preserve exact scroll anchor"
     );
 
-    // 4. Submit turn.prompt -> streaming block.delta + tool preview replace + entry.link + run.settled!
     app.store.doc.jump_to_bottom();
     app.composer.set_text("hello node host".into());
     let prompt_cmds = app.handle_key_sequence("\r", ctx, Instant::now());
@@ -470,7 +447,6 @@ async fn real_rust_to_node_tui_host_full_lifecycle_trust_1050_history_stream_abo
     assert_eq!(joined_text, "Hello from real Node host!");
     assert!(app.store.doc.get_entry("tc-live-1").is_some());
 
-    // 5. Start long run -> press Esc -> high-priority turn.abort -> host emits run.settled(aborted=true)!
     app.composer.set_text("LONG_RUN please".into());
     let long_cmds = app.handle_key_sequence("\r", ctx, Instant::now());
     send_cmds(&ipc, long_cmds).await;
@@ -487,7 +463,6 @@ async fn real_rust_to_node_tui_host_full_lifecycle_trust_1050_history_stream_abo
     })
     .await;
 
-    // 5b. Trigger reset_required -> Rust sends ack + credit + history.open and cleanly resyncs!
     let prev_gen = app.store.doc.viewport_generation();
     app.composer.set_text("TRIGGER_RESET".into());
     send_cmds(&ipc, app.handle_key_sequence("\r", ctx, Instant::now())).await;
@@ -497,7 +472,6 @@ async fn real_rust_to_node_tui_host_full_lifecycle_trust_1050_history_stream_abo
     .await;
     assert!(!app.store.doc.is_empty());
 
-    // 6. Graceful shutdown via EOF stdin lease -> host exits cleanly without forced kill!
     let report = supervisor.graceful_shutdown(Some(&ipc), "e2e_complete").await;
     assert!(report.clean_exit, "host must exit cleanly on EOF lease: {report:?}");
     assert!(!report.forced_kill);
@@ -538,14 +512,12 @@ async fn unexpected_node_host_crash_enters_read_only_disconnected_state() {
     ipc.send_control(hello.id, hello.message).await.unwrap();
     let ctx = KeyContext::new(false, false);
 
-    // Complete boot trust handshake.
     pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| a.modals.boot.is_some()).await;
     send_cmds(&ipc, app.handle_key_sequence("\x1b", ctx, Instant::now())).await;
     pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| a.modals.boot.is_some()).await;
     send_cmds(&ipc, app.handle_key_sequence("\r", ctx, Instant::now())).await;
     pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| a.store.connection.is_ready()).await;
 
-    // Trigger abrupt host crash mid-run.
     app.composer.set_text("CRASH_NOW".into());
     send_cmds(&ipc, app.handle_key_sequence("\r", ctx, Instant::now())).await;
 
@@ -554,7 +526,6 @@ async fn unexpected_node_host_crash_enters_read_only_disconnected_state() {
     })
     .await;
 
-    // In disconnected read-only mode, Enter MUST NOT send any prompt!
     app.composer.set_text("do not replay".into());
     assert!(app.handle_key_sequence("\r", ctx, Instant::now()).is_empty());
 
@@ -785,7 +756,6 @@ async fn real_rust_to_node_visual_panels_and_selectors_e2e() {
     })
     .await;
 
-    // 1. Stream LaTeX 2D + Mermaid from real Node host and render through vt100!
     app.composer.set_text("VISUAL_MATH_MERMAID".into());
     send_cmds(&ipc, app.handle_key_sequence("\r", ctx, Instant::now())).await;
     pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| {
@@ -800,7 +770,6 @@ async fn real_rust_to_node_visual_panels_and_selectors_e2e() {
     assert!(screen.contains("x+1") || screen.contains("x + 1"), "real Node LaTeX rendered");
     assert!(screen.contains("Alpha") && screen.contains("Beta"), "real Node Mermaid rendered");
 
-    // 2. Real Node `decision.open` (Questionnaire) -> user picks option 0 -> Node receives reply!
     app.composer.set_text("OPEN_QUESTIONNAIRE".into());
     send_cmds(&ipc, app.handle_key_sequence("\r", ctx, Instant::now())).await;
     pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| a.modals.questionnaire.is_some()).await;
@@ -811,7 +780,6 @@ async fn real_rust_to_node_visual_panels_and_selectors_e2e() {
     })
     .await;
 
-    // 3. Real Node `view.open` (BtwPanel) -> submit prompt -> Node patches state back!
     app.composer.set_text("OPEN_PANELS".into());
     send_cmds(&ipc, app.handle_key_sequence("\r", ctx, Instant::now())).await;
     pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| {
@@ -831,7 +799,6 @@ async fn real_rust_to_node_visual_panels_and_selectors_e2e() {
     .await;
     send_cmds(&ipc, app.handle_key_sequence("\x1b", ctx, Instant::now())).await;
 
-    // 4. Real Node `view.open` (McpPanel) -> `r` triggers reconnect -> Node confirms!
     app.composer.set_text("OPEN_MCP".into());
     send_cmds(&ipc, app.handle_key_sequence("\r", ctx, Instant::now())).await;
     pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| {
@@ -845,8 +812,7 @@ async fn real_rust_to_node_visual_panels_and_selectors_e2e() {
     .await;
     send_cmds(&ipc, app.handle_key_sequence("\x1b", ctx, Instant::now())).await;
 
-    // 5. Real Node `/model` (`models.list` -> `ModelSelector` -> `model.set`) and `/tree` (`tree.children`)!
-    send_cmds(&ipc, app.handle_key_sequence("\x0c", ctx, Instant::now())).await; // Ctrl+L
+    send_cmds(&ipc, app.handle_key_sequence("\x0c", ctx, Instant::now())).await;
     pump_until(&mut ipc, &mut app, Duration::from_secs(5), |a| {
         matches!(&a.modals.selector, Some(ActiveSelector::Model(m)) if m.items.len() == 2)
     })

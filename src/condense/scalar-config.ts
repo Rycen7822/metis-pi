@@ -17,10 +17,10 @@ export function decodePruneConfig(config: MetisConfig): MetisConfig {
 }
 
 const bundledDefaults = defaultMetisConfig().contextPrune;
-// The bundled table is the domain's defaults; user tables still go through normalize.
-export const DEFAULT_CONFIG = decodePruneConfig(
-	isMetisConfigTable(bundledDefaults) ? bundledDefaults : {},
-) as unknown as ContextPruneConfig;
+if (!isMetisConfigTable(bundledDefaults)) {
+	throw new Error("bundled defaultMetisConfig().contextPrune must be a config table");
+}
+export const DEFAULT_CONFIG = decodePruneConfig(bundledDefaults) as unknown as ContextPruneConfig;
 
 export const booleanOrDefault = (value: unknown, fallback: boolean) =>
 	typeof value === "boolean" ? value : fallback;

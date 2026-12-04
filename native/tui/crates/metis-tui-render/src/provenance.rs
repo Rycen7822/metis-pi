@@ -1,11 +1,7 @@
-//! First-class semantic copy provenance, grapheme-safe styled span wrapping,
-//! and logical text extraction (`SelectionExtractor`).
-
 use crate::text::{display_width, grapheme_width, is_cjk_breakable, slice_by_column};
 use crate::theme::Style;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// A styled text fragment on a rendered row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StyledSpan {
     pub text: String,
@@ -35,7 +31,6 @@ impl StyledSpan {
     }
 }
 
-/// How a rendered `StyledRow` transitions into the next row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RowBreakKind {
     /// Row wrapped visually within the same logical line (join without `\n`).
@@ -46,10 +41,8 @@ pub enum RowBreakKind {
     BlockBoundary,
 }
 
-/// Provenance classification for a column range on a `StyledRow`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CopySpanKind {
-    /// Backed by logical document text (with source byte offsets when known).
     LogicalRange {
         text: String,
         byte_start: usize,
@@ -65,7 +58,6 @@ pub enum CopySpanKind {
     Decoration,
 }
 
-/// Column-aligned copy metadata attached to a `StyledRow`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CopySpan {
     pub col_start: usize,
@@ -73,7 +65,6 @@ pub struct CopySpan {
     pub kind: CopySpanKind,
 }
 
-/// A single visual terminal row paired with first-class semantic copy provenance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StyledRow {
     pub cells: Vec<StyledSpan>,
@@ -85,7 +76,6 @@ pub struct StyledRow {
 }
 
 impl StyledRow {
-    /// Build a row consisting purely of non-copyable decoration spans.
     pub fn decoration(cells: Vec<StyledSpan>, line_break: RowBreakKind) -> Self {
         let width: usize = cells.iter().map(StyledSpan::display_width).sum();
         let copy_spans = if width > 0 {
@@ -105,7 +95,6 @@ impl StyledRow {
         }
     }
 
-    /// Build an empty logical row (preserving blank-line copy provenance) with optional prefix.
     pub fn empty_logical(line_break: RowBreakKind) -> Self {
         Self {
             cells: Vec::new(),
@@ -123,7 +112,6 @@ impl StyledRow {
         }
     }
 
-    /// Build a row from `(StyledSpan, CopySpanKind)` segments, computing column bounds automatically.
     pub fn from_parts(parts: Vec<(StyledSpan, CopySpanKind)>, line_break: RowBreakKind) -> Self {
         let mut cells = Vec::with_capacity(parts.len());
         let mut copy_spans = Vec::with_capacity(parts.len());
@@ -137,12 +125,10 @@ impl StyledRow {
         }
     }
 
-    /// Total visible display width of the row in terminal columns.
     pub fn display_width(&self) -> usize {
         self.cells.iter().map(StyledSpan::display_width).sum()
     }
 
-    /// Plain visible text of all cells concatenated (for debugging/tests).
     pub fn plain_text(&self) -> String {
         let mut out = String::new();
         for span in &self.cells {
@@ -170,7 +156,6 @@ impl StyledRow {
         self.copy_spans = new_copy;
     }
 
-    /// Append decorative or copyable suffix spans to this row.
     pub fn append(&mut self, suffixes: &[(StyledSpan, CopySpanKind)]) {
         let mut col = self.display_width();
         push_segments(suffixes.iter().cloned(), &mut self.cells, &mut self.copy_spans, &mut col);
@@ -224,7 +209,6 @@ pub fn clip_styled_spans(spans: &[StyledSpan], max_width: usize) -> Vec<StyledSp
     out
 }
 
-/// An input span annotated with whether it is copyable content or decoration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WrapInputSpan {
     pub span: StyledSpan,
@@ -264,14 +248,10 @@ impl WrapInputSpan {
     }
 }
 
-/// Options controlling styled span wrapping (`wrap_spans`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WrapOptions {
-    /// Prefixes placed at the start of the first wrapped row of each logical line.
     pub first_prefix: Vec<(StyledSpan, CopySpanKind)>,
-    /// Prefixes placed at the start of continuation rows after soft wraps.
     pub continuation_prefix: Vec<(StyledSpan, CopySpanKind)>,
-    /// Break kind attached to the final visual row.
     pub final_break: RowBreakKind,
     /// When `true` (code/diff lines), wrap strictly by column width without
     /// collapsing whitespace or word-trimming leading indentation.
@@ -487,7 +467,6 @@ fn wrap_prose_line(
     for token in tokens {
         let avail = acc.avail();
 
-        // Oversized non-space token: flush existing line, then break grapheme by grapheme.
         if !token.is_space && token.width > avail {
             if !acc.cur.is_empty() {
                 let bridge = pop_trailing_spaces(&mut acc.cur, &mut acc.cur_w);
@@ -591,7 +570,6 @@ fn build_row_from_atoms(atoms: &[Atom<'_>], line_break: RowBreakKind, soft_wrap_
     let mut col = 0usize;
 
     for atom in atoms {
-        // Coalesce adjacent cells with identical style and hyperlink.
         if let Some(last) = cells.last_mut()
             && last.style == atom.style
             && last.hyperlink.as_deref() == atom.hyperlink
@@ -605,7 +583,6 @@ fn build_row_from_atoms(atoms: &[Atom<'_>], line_break: RowBreakKind, soft_wrap_
             });
         }
 
-        // Coalesce adjacent copy spans of compatible provenance.
         let atom_end = col + atom.width;
         if atom.is_decoration {
             if let Some(last) = copy_spans.last_mut()
@@ -769,17 +746,12 @@ impl SelectionExtractor {
                     RowBreakKind::HardNewline | RowBreakKind::BlockBoundary => PendingBreak::Hard(1),
                 });
             } else if had_empty_logical && has_copyable {
-                // Preserve intentional empty logical lines (e.g. blank lines inside code blocks).
                 pending = match pending {
                     Some(PendingBreak::Hard(n)) => Some(PendingBreak::Hard(n + 1)),
                     Some(PendingBreak::Soft(_)) | None => Some(PendingBreak::Hard(1)),
                 };
-            } else if has_copyable {
-                // Pure decoration row (fence, table separator, hunk divider) breaks softness
-                // without injecting spurious extra blank lines.
-                if matches!(pending, Some(PendingBreak::Soft(_))) {
-                    pending = Some(PendingBreak::Hard(1));
-                }
+            } else if has_copyable && matches!(pending, Some(PendingBreak::Soft(_))) {
+                pending = Some(PendingBreak::Hard(1));
             }
         }
 
@@ -895,11 +867,8 @@ mod tests {
             ),
         ];
 
-        // Selecting only the horizontal rule decoration row -> None.
         assert_eq!(SelectionExtractor::extract(&rows, SelectionRange::new(0, 0, 0, 12)), None);
-        // Selecting only the blockquote rail "│ " on row 1 -> None.
         assert_eq!(SelectionExtractor::extract(&rows, SelectionRange::new(1, 0, 1, 2)), None);
-        // Selecting across the decoration rail into text excludes "│ ".
         assert_eq!(
             SelectionExtractor::extract(&rows, SelectionRange::new(1, 0, 1, 8)).as_deref(),
             Some("quoted")
@@ -930,12 +899,10 @@ mod tests {
             )],
             RowBreakKind::HardNewline,
         )];
-        // Reverse order (end before start): cols 1..4 covers "漢b".
         assert_eq!(
             SelectionExtractor::extract(&rows, SelectionRange::new(0, 4, 0, 1)).as_deref(),
             Some("漢b")
         );
-        // Selecting only the continuation cell (col 2..3) of '漢' matches visual snap highlight.
         assert_eq!(
             SelectionExtractor::extract(&rows, SelectionRange::new(0, 2, 0, 3)).as_deref(),
             Some("漢")
@@ -954,7 +921,6 @@ mod tests {
         assert_eq!(rows[0].line_break, RowBreakKind::HardNewline);
         assert_eq!(rows[0].soft_wrap_bridge, "");
 
-        // Decorative trailing space must not be stolen into soft_wrap_bridge.
         let dec_rows = wrap_spans(
             &[
                 WrapInputSpan::content("abc", Style::new()),

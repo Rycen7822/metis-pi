@@ -1,9 +1,3 @@
-//! Keyboard input parsing & matching ported from `pi-tui`'s `keys.ts`.
-//!
-//! Supports Kitty keyboard protocol (flags 1/2/4/7), xterm `modifyOtherKeys` level 2,
-//! legacy terminal sequences, non-Latin `baseLayoutKey` fallback, Kitty PUA keypad normalization,
-//! logical shifted symbols, and Windows Terminal `0x08` heuristics.
-
 use crate::writer::{EnvLookup, ProcessEnv};
 
 pub const MOD_SHIFT: u32 = 1;
@@ -13,41 +7,33 @@ pub const MOD_SUPER: u32 = 8;
 pub const LOCK_MASK: u32 = 64 | 128; // Caps Lock + Num Lock
 const SUPPORTED_MOD_MASK: u32 = MOD_SHIFT | MOD_ALT | MOD_CTRL | MOD_SUPER;
 
-const CP_ESCAPE: i32 = 27;
-const CP_TAB: i32 = 9;
-const CP_ENTER: i32 = 13;
-const CP_SPACE: i32 = 32;
-const CP_BACKSPACE: i32 = 127;
-const CP_KP_ENTER: i32 = 57414;
+const CP_ESCAPE: u32 = 27;
+const CP_TAB: u32 = 9;
+const CP_ENTER: u32 = 13;
+const CP_SPACE: u32 = 32;
+const CP_BACKSPACE: u32 = 127;
+const CP_KP_ENTER: u32 = 57414;
 
-const CP_UP: i32 = -1;
-const CP_DOWN: i32 = -2;
-const CP_RIGHT: i32 = -3;
-const CP_LEFT: i32 = -4;
-
-const CP_DELETE: i32 = -10;
-const CP_INSERT: i32 = -11;
-const CP_PAGE_UP: i32 = -12;
-const CP_PAGE_DOWN: i32 = -13;
-const CP_HOME: i32 = -14;
-const CP_END: i32 = -15;
-const CP_F1: i32 = -21;
-const CP_F2: i32 = -22;
-const CP_F3: i32 = -23;
-const CP_F4: i32 = -24;
-const CP_F5: i32 = -25;
-const CP_F6: i32 = -26;
-const CP_F7: i32 = -27;
-const CP_F8: i32 = -28;
-const CP_F9: i32 = -29;
-const CP_F10: i32 = -30;
-const CP_F11: i32 = -31;
-const CP_F12: i32 = -32;
-
-const KITTY_FUNCTIONAL_PUA_START: i32 = 57344;
-const KITTY_FUNCTIONAL_PUA_END: i32 = 63743;
+const KITTY_FUNCTIONAL_PUA_START: u32 = 57344;
+const KITTY_FUNCTIONAL_PUA_END: u32 = 63743;
 
 pub const NATIVE_SHIFT_ENTER_SEQUENCE: &str = "\x1b[13;2u";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KittyKey {
+    Codepoint(u32),
+    Up,
+    Down,
+    Right,
+    Left,
+    Delete,
+    Insert,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    F(u8),
+}
 
 /// Kitty keyboard event type (flag 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +43,6 @@ pub enum KeyEventType {
     Release,
 }
 
-/// Terminal mode context for key parsing/matching (thread-safe alternative to global state).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KeyContext {
     pub kitty_active: bool,
@@ -161,72 +146,78 @@ fn is_shifted_symbol_char(ch: char) -> bool {
     )
 }
 
-fn is_symbol_codepoint(cp: i32) -> bool {
-    u32::try_from(cp).ok().and_then(char::from_u32).is_some_and(is_symbol_char)
+fn is_symbol_codepoint(cp: u32) -> bool {
+    char::from_u32(cp).is_some_and(is_symbol_char)
 }
 
-fn is_shifted_symbol_codepoint(cp: i32) -> bool {
-    u32::try_from(cp).ok().and_then(char::from_u32).is_some_and(is_shifted_symbol_char)
+fn is_shifted_symbol_codepoint(cp: u32) -> bool {
+    char::from_u32(cp).is_some_and(is_shifted_symbol_char)
 }
 
-fn is_control_codepoint(cp: i32) -> bool {
+fn is_control_codepoint(cp: u32) -> bool {
     cp < 32 || cp == 0x7f || (0x80..=0x9f).contains(&cp)
 }
 
-/// Normalize Kitty PUA keypad codepoints (`57399..=57426`) to logical ASCII/functional codepoints.
-pub fn normalize_kitty_functional_codepoint(cp: i32) -> i32 {
+/// Normalize Kitty PUA keypad codepoints (`57399..=57426`) to logical ASCII/functional keys.
+pub fn normalize_kitty_functional_codepoint(key: KittyKey) -> KittyKey {
+    let KittyKey::Codepoint(cp) = key else {
+        return key;
+    };
     match cp {
-        57399 => b'0' as i32,
-        57400 => b'1' as i32,
-        57401 => b'2' as i32,
-        57402 => b'3' as i32,
-        57403 => b'4' as i32,
-        57404 => b'5' as i32,
-        57405 => b'6' as i32,
-        57406 => b'7' as i32,
-        57407 => b'8' as i32,
-        57408 => b'9' as i32,
-        57409 => b'.' as i32,
-        57410 => b'/' as i32,
-        57411 => b'*' as i32,
-        57412 => b'-' as i32,
-        57413 => b'+' as i32,
-        57415 => b'=' as i32,
-        57416 => b',' as i32,
-        57417 => CP_LEFT,
-        57418 => CP_RIGHT,
-        57419 => CP_UP,
-        57420 => CP_DOWN,
-        57421 => CP_PAGE_UP,
-        57422 => CP_PAGE_DOWN,
-        57423 => CP_HOME,
-        57424 => CP_END,
-        57425 => CP_INSERT,
-        57426 => CP_DELETE,
-        _ => cp,
+        57399 => KittyKey::Codepoint(u32::from(b'0')),
+        57400 => KittyKey::Codepoint(u32::from(b'1')),
+        57401 => KittyKey::Codepoint(u32::from(b'2')),
+        57402 => KittyKey::Codepoint(u32::from(b'3')),
+        57403 => KittyKey::Codepoint(u32::from(b'4')),
+        57404 => KittyKey::Codepoint(u32::from(b'5')),
+        57405 => KittyKey::Codepoint(u32::from(b'6')),
+        57406 => KittyKey::Codepoint(u32::from(b'7')),
+        57407 => KittyKey::Codepoint(u32::from(b'8')),
+        57408 => KittyKey::Codepoint(u32::from(b'9')),
+        57409 => KittyKey::Codepoint(u32::from(b'.')),
+        57410 => KittyKey::Codepoint(u32::from(b'/')),
+        57411 => KittyKey::Codepoint(u32::from(b'*')),
+        57412 => KittyKey::Codepoint(u32::from(b'-')),
+        57413 => KittyKey::Codepoint(u32::from(b'+')),
+        57415 => KittyKey::Codepoint(u32::from(b'=')),
+        57416 => KittyKey::Codepoint(u32::from(b',')),
+        57417 => KittyKey::Left,
+        57418 => KittyKey::Right,
+        57419 => KittyKey::Up,
+        57420 => KittyKey::Down,
+        57421 => KittyKey::PageUp,
+        57422 => KittyKey::PageDown,
+        57423 => KittyKey::Home,
+        57424 => KittyKey::End,
+        57425 => KittyKey::Insert,
+        57426 => KittyKey::Delete,
+        _ => key,
     }
 }
 
-fn normalize_shifted_letter_identity(cp: i32, modifier: u32) -> i32 {
+fn normalize_shifted_letter_identity(key: KittyKey, modifier: u32) -> KittyKey {
     let eff = modifier & !LOCK_MASK;
-    if (eff & MOD_SHIFT) != 0 && (65..=90).contains(&cp) {
-        cp + 32
-    } else {
-        cp
+    match key {
+        KittyKey::Codepoint(cp) if (eff & MOD_SHIFT) != 0 && (65..=90).contains(&cp) => {
+            KittyKey::Codepoint(cp + 32)
+        }
+        other => other,
     }
 }
 
 fn get_logical_shifted_symbol(
-    cp: Option<i32>,
+    cp: Option<u32>,
     modifier: u32,
-    predicate: fn(i32) -> bool,
-) -> Option<(i32, u32)> {
+    predicate: fn(u32) -> bool,
+) -> Option<(KittyKey, u32)> {
     let cp = cp?;
     if (modifier & MOD_SHIFT) == 0 {
         return None;
     }
-    let norm = normalize_kitty_functional_codepoint(cp);
-    predicate(norm).then_some((norm, modifier & !MOD_SHIFT))
+    let KittyKey::Codepoint(norm) = normalize_kitty_functional_codepoint(KittyKey::Codepoint(cp)) else {
+        return None;
+    };
+    predicate(norm).then_some((KittyKey::Codepoint(norm), modifier & !MOD_SHIFT))
 }
 
 fn has_kitty_event_suffix(data: &str, event_digit: u8) -> bool {
@@ -250,19 +241,18 @@ pub fn is_key_repeat(data: &str) -> bool {
     has_kitty_event_suffix(data, b'2')
 }
 
-/// Parsed Kitty keyboard protocol sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedKittySequence {
-    pub codepoint: i32,
-    pub shifted_key: Option<i32>,
-    pub base_layout_key: Option<i32>,
+    pub key: KittyKey,
+    pub shifted_key: Option<u32>,
+    pub base_layout_key: Option<u32>,
     pub modifier: u32,
     pub event_type: KeyEventType,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ParsedModifyOtherKeys {
-    codepoint: i32,
+    codepoint: u32,
     modifier: u32,
 }
 
@@ -284,11 +274,9 @@ fn parse_u32_digits(s: &str) -> Option<u32> {
     (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u32>().ok())?
 }
 
-/// Parse a Unicode scalar / Kitty codepoint (`<= 0x10_FFFF`) so values can never wrap negative
-/// when converted to `i32` and collide with internal negative functional-key sentinels.
-fn parse_codepoint_digits(s: &str) -> Option<i32> {
+fn parse_codepoint_digits(s: &str) -> Option<u32> {
     let val = parse_u32_digits(s)?;
-    (val <= 0x10_FFFF).then_some(val as i32)
+    (val <= 0x10_FFFF).then_some(val)
 }
 
 fn parse_mod_and_event(part: &str) -> Option<(u32, KeyEventType)> {
@@ -335,7 +323,7 @@ pub fn parse_kitty_sequence(data: &str) -> Option<ParsedKittySequence> {
                 Some(m) => parse_mod_and_event(m)?,
             };
             Some(ParsedKittySequence {
-                codepoint,
+                key: KittyKey::Codepoint(codepoint),
                 shifted_key,
                 base_layout_key,
                 modifier,
@@ -345,14 +333,14 @@ pub fn parse_kitty_sequence(data: &str) -> Option<ParsedKittySequence> {
         b'A' | b'B' | b'C' | b'D' => {
             let mod_part = body.strip_prefix("1;")?;
             let (modifier, event_type) = parse_mod_and_event(mod_part)?;
-            let codepoint = match last {
-                b'A' => CP_UP,
-                b'B' => CP_DOWN,
-                b'C' => CP_RIGHT,
-                _ => CP_LEFT,
+            let key = match last {
+                b'A' => KittyKey::Up,
+                b'B' => KittyKey::Down,
+                b'C' => KittyKey::Right,
+                _ => KittyKey::Left,
             };
             Some(ParsedKittySequence {
-                codepoint,
+                key,
                 shifted_key: None,
                 base_layout_key: None,
                 modifier,
@@ -365,25 +353,25 @@ pub fn parse_kitty_sequence(data: &str) -> Option<ParsedKittySequence> {
                 None => (body, None),
             };
             let key_num = parse_u32_digits(num_str)?;
-            let codepoint = match key_num {
-                2 => CP_INSERT,
-                3 => CP_DELETE,
-                5 => CP_PAGE_UP,
-                6 => CP_PAGE_DOWN,
-                7 => CP_HOME,
-                8 => CP_END,
-                11 => CP_F1,
-                12 => CP_F2,
-                13 => CP_F3,
-                14 => CP_F4,
-                15 => CP_F5,
-                17 => CP_F6,
-                18 => CP_F7,
-                19 => CP_F8,
-                20 => CP_F9,
-                21 => CP_F10,
-                23 => CP_F11,
-                24 => CP_F12,
+            let key = match key_num {
+                2 => KittyKey::Insert,
+                3 => KittyKey::Delete,
+                5 => KittyKey::PageUp,
+                6 => KittyKey::PageDown,
+                7 => KittyKey::Home,
+                8 => KittyKey::End,
+                11 => KittyKey::F(1),
+                12 => KittyKey::F(2),
+                13 => KittyKey::F(3),
+                14 => KittyKey::F(4),
+                15 => KittyKey::F(5),
+                17 => KittyKey::F(6),
+                18 => KittyKey::F(7),
+                19 => KittyKey::F(8),
+                20 => KittyKey::F(9),
+                21 => KittyKey::F(10),
+                23 => KittyKey::F(11),
+                24 => KittyKey::F(12),
                 _ => return None,
             };
             let (modifier, event_type) = match mod_part {
@@ -391,7 +379,7 @@ pub fn parse_kitty_sequence(data: &str) -> Option<ParsedKittySequence> {
                 Some(m) => parse_mod_and_event(m)?,
             };
             Some(ParsedKittySequence {
-                codepoint,
+                key,
                 shifted_key: None,
                 base_layout_key: None,
                 modifier,
@@ -401,9 +389,9 @@ pub fn parse_kitty_sequence(data: &str) -> Option<ParsedKittySequence> {
         b'H' | b'F' => {
             let mod_part = body.strip_prefix("1;")?;
             let (modifier, event_type) = parse_mod_and_event(mod_part)?;
-            let codepoint = if last == b'H' { CP_HOME } else { CP_END };
+            let key = if last == b'H' { KittyKey::Home } else { KittyKey::End };
             Some(ParsedKittySequence {
-                codepoint,
+                key,
                 shifted_key: None,
                 base_layout_key: None,
                 modifier,
@@ -416,13 +404,13 @@ pub fn parse_kitty_sequence(data: &str) -> Option<ParsedKittySequence> {
             } else {
                 parse_mod_and_event(body.strip_prefix("1;")?)?
             };
-            let codepoint = match last {
-                b'P' => CP_F1,
-                b'Q' => CP_F2,
-                _ => CP_F4,
+            let key = match last {
+                b'P' => KittyKey::F(1),
+                b'Q' => KittyKey::F(2),
+                _ => KittyKey::F(4),
             };
             Some(ParsedKittySequence {
-                codepoint,
+                key,
                 shifted_key: None,
                 base_layout_key: None,
                 modifier,
@@ -444,32 +432,30 @@ fn parse_modify_other_keys(data: &str) -> Option<ParsedModifyOtherKeys> {
     })
 }
 
-fn matches_kitty(data: &str, expected_cp: i32, expected_mod: u32) -> bool {
+fn matches_kitty(data: &str, expected_key: KittyKey, expected_mod: u32) -> bool {
     let Some(parsed) = parse_kitty_sequence(data) else {
         return false;
     };
     let actual_mod = parsed.modifier & !LOCK_MASK;
     let exp_mod = expected_mod & !LOCK_MASK;
 
-    let norm_cp = normalize_shifted_letter_identity(
-        normalize_kitty_functional_codepoint(parsed.codepoint),
+    let norm_key = normalize_shifted_letter_identity(
+        normalize_kitty_functional_codepoint(parsed.key),
         parsed.modifier,
     );
     let norm_exp = normalize_shifted_letter_identity(
-        normalize_kitty_functional_codepoint(expected_cp),
+        normalize_kitty_functional_codepoint(expected_key),
         expected_mod,
     );
 
-    // Physical match
-    if actual_mod == exp_mod && norm_cp == norm_exp {
+    if actual_mod == exp_mod && norm_key == norm_exp {
         return true;
     }
 
-    // Logical shifted symbol match (e.g. "+" vs "shift+=")
-    if let Some((sym_cp, sym_mod)) =
+    if let Some((sym_key, sym_mod)) =
         get_logical_shifted_symbol(parsed.shifted_key, actual_mod, is_symbol_codepoint)
         && (sym_mod & !LOCK_MASK) == exp_mod
-        && sym_cp == normalize_kitty_functional_codepoint(expected_cp)
+        && sym_key == normalize_kitty_functional_codepoint(expected_key)
     {
         return true;
     }
@@ -479,11 +465,15 @@ fn matches_kitty(data: &str, expected_cp: i32, expected_mod: u32) -> bool {
     }
 
     // Non-Latin baseLayoutKey fallback ONLY when primary codepoint is NOT Latin/digit/known symbol.
-    if parsed.base_layout_key == Some(expected_cp) {
-        let is_latin = (97..=122).contains(&norm_cp);
-        let is_digit = (48..=57).contains(&norm_cp);
-        let is_symbol = is_symbol_codepoint(norm_cp);
-        if !is_latin && !is_digit && !is_symbol {
+    if let (Some(base), KittyKey::Codepoint(exp_cp)) = (parsed.base_layout_key, expected_key)
+        && base == exp_cp
+    {
+        let is_authoritative = matches!(
+            norm_key,
+            KittyKey::Codepoint(cp)
+                if (97..=122).contains(&cp) || (48..=57).contains(&cp) || is_symbol_codepoint(cp)
+        );
+        if !is_authoritative {
             return true;
         }
     }
@@ -491,23 +481,23 @@ fn matches_kitty(data: &str, expected_cp: i32, expected_mod: u32) -> bool {
     false
 }
 
-fn matches_modify_other_keys(data: &str, expected_cp: i32, expected_mod: u32) -> bool {
+fn matches_modify_other_keys(data: &str, expected_cp: u32, expected_mod: u32) -> bool {
     parse_modify_other_keys(data)
         .is_some_and(|p| p.codepoint == expected_cp && p.modifier == expected_mod)
 }
 
-fn matches_printable_modify_other_keys(data: &str, expected_cp: i32, expected_mod: u32) -> bool {
+fn matches_printable_modify_other_keys(data: &str, expected_cp: u32, expected_mod: u32) -> bool {
     let Some(p) = parse_modify_other_keys(data) else {
         return false;
     };
     let physical = p.modifier == expected_mod
-        && normalize_shifted_letter_identity(p.codepoint, p.modifier)
-            == normalize_shifted_letter_identity(expected_cp, expected_mod);
+        && normalize_shifted_letter_identity(KittyKey::Codepoint(p.codepoint), p.modifier)
+            == normalize_shifted_letter_identity(KittyKey::Codepoint(expected_cp), expected_mod);
     if physical {
         return true;
     }
     get_logical_shifted_symbol(Some(p.codepoint), p.modifier, is_shifted_symbol_codepoint)
-        .is_some_and(|(cp, m)| m == expected_mod && cp == expected_cp)
+        .is_some_and(|(k, m)| m == expected_mod && k == KittyKey::Codepoint(expected_cp))
 }
 
 fn matches_raw_backspace(data: &str, expected_mod: u32, ctx: KeyContext) -> bool {
@@ -536,7 +526,6 @@ fn raw_ctrl_char(ch: char) -> Option<char> {
     None
 }
 
-/// Authoritative legacy escape sequence table: `(sequence, lowercase_key, modifier, canonical_id)`.
 const LEGACY_KEYS: &[(&str, &str, u32, &str)] = &[
     ("\x1b[A", "up", 0, "up"),
     ("\x1bOA", "up", 0, "up"),
@@ -620,34 +609,33 @@ fn matches_legacy_key(data: &str, key: &str, modifier: u32) -> bool {
 }
 
 fn legacy_sequence_key_id(data: &str) -> Option<&'static str> {
-    // Keep xterm CSI 1;5D / 1;3D parsed via `parse_kitty_sequence` when possible, matching prior order.
     LEGACY_KEYS.iter().find_map(|&(seq, _, _, id)| (seq == data).then_some(id))
 }
 
-fn nav_or_fn_codepoint(key: &str) -> Option<i32> {
+fn nav_or_fn_key(key: &str) -> Option<KittyKey> {
     Some(match key {
-        "insert" => CP_INSERT,
-        "delete" => CP_DELETE,
-        "home" => CP_HOME,
-        "end" => CP_END,
-        "pageup" => CP_PAGE_UP,
-        "pagedown" => CP_PAGE_DOWN,
-        "up" => CP_UP,
-        "down" => CP_DOWN,
-        "left" => CP_LEFT,
-        "right" => CP_RIGHT,
-        "f1" => CP_F1,
-        "f2" => CP_F2,
-        "f3" => CP_F3,
-        "f4" => CP_F4,
-        "f5" => CP_F5,
-        "f6" => CP_F6,
-        "f7" => CP_F7,
-        "f8" => CP_F8,
-        "f9" => CP_F9,
-        "f10" => CP_F10,
-        "f11" => CP_F11,
-        "f12" => CP_F12,
+        "insert" => KittyKey::Insert,
+        "delete" => KittyKey::Delete,
+        "home" => KittyKey::Home,
+        "end" => KittyKey::End,
+        "pageup" => KittyKey::PageUp,
+        "pagedown" => KittyKey::PageDown,
+        "up" => KittyKey::Up,
+        "down" => KittyKey::Down,
+        "left" => KittyKey::Left,
+        "right" => KittyKey::Right,
+        "f1" => KittyKey::F(1),
+        "f2" => KittyKey::F(2),
+        "f3" => KittyKey::F(3),
+        "f4" => KittyKey::F(4),
+        "f5" => KittyKey::F(5),
+        "f6" => KittyKey::F(6),
+        "f7" => KittyKey::F(7),
+        "f8" => KittyKey::F(8),
+        "f9" => KittyKey::F(9),
+        "f10" => KittyKey::F(10),
+        "f11" => KittyKey::F(11),
+        "f12" => KittyKey::F(12),
         _ => return None,
     })
 }
@@ -696,7 +684,7 @@ pub fn matches_key(data: &str, key_id: &str, ctx: KeyContext) -> bool {
         "escape" | "esc" => {
             modifier == 0
                 && (data == "\x1b"
-                    || matches_kitty(data, CP_ESCAPE, 0)
+                    || matches_kitty(data, KittyKey::Codepoint(CP_ESCAPE), 0)
                     || matches_modify_other_keys(data, CP_ESCAPE, 0))
         }
         "space" => {
@@ -706,13 +694,14 @@ pub fn matches_key(data: &str, key_id: &str, ctx: KeyContext) -> bool {
             {
                 return true;
             }
-            matches_kitty(data, CP_SPACE, modifier) || matches_modify_other_keys(data, CP_SPACE, modifier)
+            matches_kitty(data, KittyKey::Codepoint(CP_SPACE), modifier)
+                || matches_modify_other_keys(data, CP_SPACE, modifier)
         }
         "tab" => {
             if (modifier == MOD_SHIFT && data == "\x1b[Z") || (modifier == 0 && data == "\t") {
                 return true;
             }
-            matches_kitty(data, CP_TAB, modifier)
+            matches_kitty(data, KittyKey::Codepoint(CP_TAB), modifier)
                 || (modifier != 0 && matches_modify_other_keys(data, CP_TAB, modifier))
         }
         "enter" | "return" => {
@@ -723,8 +712,8 @@ pub fn matches_key(data: &str, key_id: &str, ctx: KeyContext) -> bool {
             {
                 return true;
             }
-            matches_kitty(data, CP_ENTER, modifier)
-                || matches_kitty(data, CP_KP_ENTER, modifier)
+            matches_kitty(data, KittyKey::Codepoint(CP_ENTER), modifier)
+                || matches_kitty(data, KittyKey::Codepoint(CP_KP_ENTER), modifier)
                 || (modifier != 0 && matches_modify_other_keys(data, CP_ENTER, modifier))
         }
         "backspace" => {
@@ -733,16 +722,16 @@ pub fn matches_key(data: &str, key_id: &str, ctx: KeyContext) -> bool {
             {
                 return true;
             }
-            matches_kitty(data, CP_BACKSPACE, modifier)
+            matches_kitty(data, KittyKey::Codepoint(CP_BACKSPACE), modifier)
                 || matches_modify_other_keys(data, CP_BACKSPACE, modifier)
         }
         "clear" => matches_legacy_key(data, "clear", modifier),
-        k if nav_or_fn_codepoint(k).is_some() => {
-            let cp = nav_or_fn_codepoint(k).unwrap();
+        k if nav_or_fn_key(k).is_some() => {
+            let kitty_key = nav_or_fn_key(k).unwrap();
             let extra_alt = !ctx.kitty_active
                 && modifier == MOD_ALT
                 && ((k == "left" && data == "\x1bB") || (k == "right" && data == "\x1bF"));
-            extra_alt || matches_legacy_key(data, k, modifier) || matches_kitty(data, cp, modifier)
+            extra_alt || matches_legacy_key(data, k, modifier) || matches_kitty(data, kitty_key, modifier)
         }
         single => {
             let mut chars = single.chars();
@@ -755,7 +744,7 @@ pub fn matches_key(data: &str, key_id: &str, ctx: KeyContext) -> bool {
             if !(is_letter || is_digit || is_sym) {
                 return false;
             }
-            let cp = ch as i32;
+            let cp = ch as u32;
             let raw_ctrl = raw_ctrl_char(ch);
 
             if modifier == (MOD_CTRL | MOD_ALT)
@@ -792,7 +781,8 @@ pub fn matches_key(data: &str, key_id: &str, ctx: KeyContext) -> bool {
             if modifier == 0 && data == single {
                 return true;
             }
-            matches_kitty(data, cp, modifier) || matches_printable_modify_other_keys(data, cp, modifier)
+            matches_kitty(data, KittyKey::Codepoint(cp), modifier)
+                || matches_printable_modify_other_keys(data, cp, modifier)
         }
     }
 }
@@ -819,42 +809,43 @@ fn format_key_name_with_modifiers(key_name: &str, modifier: u32) -> Option<Strin
     Some(parts.join("+"))
 }
 
-fn format_parsed_key(cp: i32, modifier: u32, base_layout_key: Option<i32>) -> Option<String> {
-    let norm = normalize_kitty_functional_codepoint(cp);
+fn format_parsed_key(key: KittyKey, modifier: u32, base_layout_key: Option<u32>) -> Option<String> {
+    let norm = normalize_kitty_functional_codepoint(key);
     let identity = normalize_shifted_letter_identity(norm, modifier);
 
-    let is_latin = (97..=122).contains(&identity);
-    let is_digit = (48..=57).contains(&identity);
-    let is_symbol = is_symbol_codepoint(identity);
-    let effective = if is_latin || is_digit || is_symbol {
-        identity
-    } else {
-        base_layout_key.unwrap_or(identity)
+    let effective = match identity {
+        KittyKey::Codepoint(cp)
+            if (97..=122).contains(&cp) || (48..=57).contains(&cp) || is_symbol_codepoint(cp) =>
+        {
+            identity
+        }
+        KittyKey::Codepoint(_) => base_layout_key.map_or(identity, KittyKey::Codepoint),
+        other => other,
     };
 
     let owned_name: String;
     let key_name: &str = match effective {
-        CP_ESCAPE => "escape",
-        CP_TAB => "tab",
-        CP_ENTER | CP_KP_ENTER => "enter",
-        CP_SPACE => "space",
-        CP_BACKSPACE => "backspace",
-        CP_DELETE => "delete",
-        CP_INSERT => "insert",
-        CP_HOME => "home",
-        CP_END => "end",
-        CP_PAGE_UP => "pageUp",
-        CP_PAGE_DOWN => "pageDown",
-        CP_UP => "up",
-        CP_DOWN => "down",
-        CP_LEFT => "left",
-        CP_RIGHT => "right",
-        c if (CP_F12..=CP_F1).contains(&c) => {
-            owned_name = format!("f{}", CP_F1 - c + 1);
+        KittyKey::Codepoint(CP_ESCAPE) => "escape",
+        KittyKey::Codepoint(CP_TAB) => "tab",
+        KittyKey::Codepoint(CP_ENTER | CP_KP_ENTER) => "enter",
+        KittyKey::Codepoint(CP_SPACE) => "space",
+        KittyKey::Codepoint(CP_BACKSPACE) => "backspace",
+        KittyKey::Delete => "delete",
+        KittyKey::Insert => "insert",
+        KittyKey::Home => "home",
+        KittyKey::End => "end",
+        KittyKey::PageUp => "pageUp",
+        KittyKey::PageDown => "pageDown",
+        KittyKey::Up => "up",
+        KittyKey::Down => "down",
+        KittyKey::Left => "left",
+        KittyKey::Right => "right",
+        KittyKey::F(n) if (1..=12).contains(&n) => {
+            owned_name = format!("f{n}");
             &owned_name
         }
-        c if (48..=57).contains(&c) || (97..=122).contains(&c) || is_symbol_codepoint(c) => {
-            let ch = char::from_u32(c as u32)?;
+        KittyKey::Codepoint(c) if (48..=57).contains(&c) || (97..=122).contains(&c) || is_symbol_codepoint(c) => {
+            let ch = char::from_u32(c)?;
             owned_name = ch.to_string();
             &owned_name
         }
@@ -867,14 +858,14 @@ fn format_parsed_key(cp: i32, modifier: u32, base_layout_key: Option<i32>) -> Op
 pub fn parse_key(data: &str, ctx: KeyContext) -> Option<String> {
     if let Some(kitty) = parse_kitty_sequence(data) {
         let logical = get_logical_shifted_symbol(kitty.shifted_key, kitty.modifier, is_symbol_codepoint);
-        let (cp, modifier) = logical.unwrap_or((kitty.codepoint, kitty.modifier));
-        return format_parsed_key(cp, modifier, kitty.base_layout_key);
+        let (key, modifier) = logical.unwrap_or((kitty.key, kitty.modifier));
+        return format_parsed_key(key, modifier, kitty.base_layout_key);
     }
     if let Some(mok) = parse_modify_other_keys(data) {
         let logical =
             get_logical_shifted_symbol(Some(mok.codepoint), mok.modifier, is_shifted_symbol_codepoint);
-        let (cp, modifier) = logical.unwrap_or((mok.codepoint, mok.modifier));
-        return format_parsed_key(cp, modifier, None);
+        let (key, modifier) = logical.unwrap_or((KittyKey::Codepoint(mok.codepoint), mok.modifier));
+        return format_parsed_key(key, modifier, None);
     }
 
     if ctx.kitty_active && matches!(data, "\x1b\r" | "\n") {
@@ -949,20 +940,19 @@ pub fn decode_kitty_printable(data: &str) -> Option<char> {
     if (parsed.modifier & !ALLOWED) != 0 {
         return None;
     }
-    let mut effective = parsed.codepoint;
+    let mut effective = parsed.key;
     if (parsed.modifier & MOD_SHIFT) != 0
         && let Some(shifted) = parsed.shifted_key
     {
-        effective = shifted;
+        effective = KittyKey::Codepoint(shifted);
     }
-    effective = normalize_kitty_functional_codepoint(effective);
-    if effective < 0 || is_control_codepoint(effective) {
+    let KittyKey::Codepoint(cp) = normalize_kitty_functional_codepoint(effective) else {
+        return None;
+    };
+    if is_control_codepoint(cp) || (KITTY_FUNCTIONAL_PUA_START..=KITTY_FUNCTIONAL_PUA_END).contains(&cp) {
         return None;
     }
-    if (KITTY_FUNCTIONAL_PUA_START..=KITTY_FUNCTIONAL_PUA_END).contains(&effective) {
-        return None;
-    }
-    char::from_u32(effective as u32)
+    char::from_u32(cp)
 }
 
 /// Decode a plain or Shift-modified `modifyOtherKeys` sequence into a printable Unicode character.
@@ -972,13 +962,12 @@ pub fn decode_modify_other_keys_printable(data: &str) -> Option<char> {
     if (modifier & !MOD_SHIFT) != 0 {
         return None;
     }
-    if parsed.codepoint < 0 || is_control_codepoint(parsed.codepoint) {
+    if is_control_codepoint(parsed.codepoint) {
         return None;
     }
-    char::from_u32(parsed.codepoint as u32)
+    char::from_u32(parsed.codepoint)
 }
 
-/// Decode either a Kitty CSI-u or `modifyOtherKeys` printable character sequence.
 pub fn decode_printable_key(data: &str) -> Option<char> {
     decode_kitty_printable(data).or_else(|| decode_modify_other_keys_printable(data))
 }

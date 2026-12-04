@@ -1,5 +1,3 @@
-//! `/btw` 90%x70% centered side-session modal (`BtwPanel`).
-
 use metis_tui_render::{CellBuffer, Rect, SanitizeMode, StyledRow, Theme, ThemeToken, sanitize_untrusted};
 
 use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
@@ -48,7 +46,6 @@ enum BtwHit {
     Close,
 }
 
-/// Centered 90%x70% side-session modal with transcript rows, access badge, and prompt draft.
 #[derive(Debug, Clone)]
 pub struct BtwPanel {
     pub access: BtwAccess,

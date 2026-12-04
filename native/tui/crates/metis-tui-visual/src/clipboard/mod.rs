@@ -1,13 +1,3 @@
-//! Cross-platform clipboard copy/paste and image paste for Metis TUI:
-//! - Deterministic `METIS_CLIPBOARD_SINK` atomic file sink (highest priority for PTY tests)
-//! - Native Windows raw Win32 FFI (`OpenClipboard` retry 10x5ms, `HWND_MESSAGE` owner,
-//!   `CF_UNICODETEXT`, `PNG` / `CF_DIBV5` / `CF_DIB` -> PNG)
-//! - WSL reusable warmed PowerShell STA bridge + `clip.exe` / PowerShell fallbacks
-//! - Linux Wayland (`wl-copy`/`wl-paste`) and X11 (`xclip`/`xsel`) non-blocking tools
-//! - tmux buffer (`tmux load-buffer -w -`) and OSC 52 fallback (100 KiB raw cap +
-//!   tmux/screen DCS passthrough)
-//! - Session-managed pasted image temp file store with explicit cleanup (`PastedImageStore`)
-
 mod dib;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -41,7 +31,6 @@ pub const MAX_PASTED_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// OSC 52 framing target for direct terminals, tmux passthrough, or GNU screen chunked DCS.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Osc52Target {
     /// Emit `\x1b]52;c;<base64>\x07` directly.
@@ -52,7 +41,6 @@ pub enum Osc52Target {
     ScreenPassthrough,
 }
 
-/// Which clipboard backend handled a copy operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyBackend {
     FileSink,
@@ -64,7 +52,6 @@ pub enum CopyBackend {
     Osc52,
 }
 
-/// Delivery confirmation status for a clipboard copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyOutcome {
     /// Confirmed written to a local file sink or OS clipboard.
@@ -73,7 +60,6 @@ pub enum CopyOutcome {
     Unconfirmed(CopyBackend),
 }
 
-/// Errors returned by clipboard copy and paste operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClipboardError {
     EmptySelection,
@@ -101,7 +87,6 @@ impl fmt::Display for ClipboardError {
 
 impl std::error::Error for ClipboardError {}
 
-/// Detected runtime environment influencing clipboard routing.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClipboardEnv {
     pub sink_path: Option<PathBuf>,
@@ -116,7 +101,6 @@ pub struct ClipboardEnv {
 }
 
 impl ClipboardEnv {
-    /// Inspect current process environment variables and OS markers.
     pub fn detect() -> Self {
         let sink_path = std::env::var_os(CLIPBOARD_SINK_ENV)
             .filter(|v| !v.is_empty())
@@ -174,10 +158,6 @@ fn detect_wsl() -> bool {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Atomic File Sink (`METIS_CLIPBOARD_SINK`)
-// ---------------------------------------------------------------------------
-
 /// Atomically write UTF-8 clipboard text to `sink_path` via sibling temp file + sync + rename.
 pub fn write_atomic_sink(sink_path: &Path, text: &str) -> Result<(), ClipboardError> {
     let parent = sink_path
@@ -220,10 +200,6 @@ pub fn write_atomic_sink(sink_path: &Path, text: &str) -> Result<(), ClipboardEr
     }
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// OSC 52 Formatting & Delivery (100 KiB cap + tmux/screen DCS passthrough)
-// ---------------------------------------------------------------------------
 
 /// Format an OSC 52 clipboard sequence with a 100 KiB raw byte cap and optional DCS passthrough.
 pub fn format_osc52(text: &str, target: Osc52Target) -> Result<String, ClipboardError> {
@@ -284,11 +260,6 @@ pub fn write_osc52_terminal(sequence: &str) -> Result<(), ClipboardError> {
         .map_err(|e| ClipboardError::Io(format!("OSC 52 write failed: {e}")))
 }
 
-// ---------------------------------------------------------------------------
-// Pure Dependency-Injectable Routing Engine (unit-testable across all modes)
-// ---------------------------------------------------------------------------
-
-/// Abstract copy transport hooks for testing deterministic routing across all backends.
 pub trait CopyTransports {
     fn write_sink(&mut self, path: &Path, text: &str) -> Result<(), ClipboardError>;
     fn copy_win32(&mut self, text: &str) -> Result<(), ClipboardError>;
@@ -339,13 +310,11 @@ pub fn route_copy_with(
         return Err(ClipboardError::EmptySelection);
     }
 
-    // 1. Deterministic file sink always wins when configured.
     if let Some(sink) = &env.sink_path {
         transports.write_sink(sink, text)?;
         return Ok(CopyOutcome::Confirmed(CopyBackend::FileSink));
     }
 
-    // 2. Explicit OSC 52 override.
     if env.force_osc52 {
         transports.copy_osc52(text, env.osc52_target())?;
         return Ok(CopyOutcome::Unconfirmed(CopyBackend::Osc52));
@@ -354,7 +323,6 @@ pub fn route_copy_with(
     let mut errors: Vec<String> = Vec::new();
     let mut native_ok: Option<CopyBackend> = None;
 
-    // 3. Native / WSL clipboard backends.
     if env.is_windows {
         match transports.copy_win32(text) {
             Ok(()) => native_ok = Some(CopyBackend::Win32Native),
@@ -407,11 +375,6 @@ pub fn route_copy_with(
     Err(ClipboardError::Unavailable(errors.join("; ")))
 }
 
-// ---------------------------------------------------------------------------
-// Session-Managed Clipboard & Pasted Image Temp File Store
-// ---------------------------------------------------------------------------
-
-/// Metadata returned when an image is pasted from the clipboard and stored on disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PastedImageFile {
     pub path: PathBuf,
@@ -419,7 +382,6 @@ pub struct PastedImageFile {
     pub byte_len: usize,
 }
 
-/// Manages temporary PNG files written from clipboard image pastes with explicit cleanup.
 #[derive(Debug)]
 pub struct PastedImageStore {
     base_dir: PathBuf,
@@ -503,7 +465,6 @@ impl PastedImageStore {
             .remove(path)
     }
 
-    /// Number of temp files currently tracked for cleanup.
     pub fn tracked_count(&self) -> usize {
         self.files
             .lock()
@@ -535,7 +496,6 @@ impl Drop for PastedImageStore {
     }
 }
 
-/// Stateful session clipboard handle retaining any warmed WSL helper and pasted image store.
 pub struct ClipboardSession {
     env: ClipboardEnv,
     limits: ImageDecodeLimits,
@@ -575,7 +535,6 @@ impl ClipboardSession {
         &self.pasted_images
     }
 
-    /// Copy UTF-8 text using the platform routing chain.
     pub fn copy_text(&mut self, text: &str) -> Result<CopyOutcome, ClipboardError> {
         let env = self.env.clone();
         route_copy_with(text, &env, self)
@@ -656,7 +615,6 @@ impl CopyTransports for ClipboardSession {
                 if bridge.copy(_text, Duration::from_secs(5)).is_ok() {
                     return Ok(());
                 }
-                // Warmed bridge failed or timed out; reap cleanly before falling back.
                 self.wsl_bridge = None;
             }
             linux::wsl_copy_fallback(_text, Duration::from_secs(5))
@@ -729,10 +687,6 @@ pub fn encode_powershell_command(script: &str) -> String {
     }
     base64::engine::general_purpose::STANDARD.encode(utf16_bytes)
 }
-
-// ---------------------------------------------------------------------------
-// Shared bounded CLI execution helpers (Unix)
-// ---------------------------------------------------------------------------
 
 #[cfg(unix)]
 fn wait_child_with_timeout(

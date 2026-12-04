@@ -22,21 +22,15 @@ fn buf_text(buf: &CellBuffer) -> String {
     out
 }
 
-// ===========================================================================
-// 1. Codex Chrome Tests (WorkingIndicator, CodexHeader, CodexFooter)
-// ===========================================================================
-
 #[test]
 fn working_indicator_shimmer_ticks_reduced_motion_and_zero_idle_timers() {
     let theme = Theme::metis_default();
     let mut w = WorkingIndicator::new();
 
-    // Idle => zero timers, tick is a no-op, renders nothing.
     assert_eq!(w.next_tick_interval(), None);
     assert!(!w.tick());
     assert!(w.render_row(80, &theme).is_none());
 
-    // Active TrueColor => 32ms comet shimmer.
     w.set_snapshot(WorkingSnapshot {
         active: true,
         phase: ActivityPhase::Writing,
@@ -60,13 +54,11 @@ fn working_indicator_shimmer_ticks_reduced_motion_and_zero_idle_timers() {
     assert!(plain.contains("bash +2"), "{plain}");
     assert!(plain.contains(INTERRUPT_HINT), "{plain}");
 
-    // Pure Decoration: spinner never leaks into clipboard copy!
     assert_eq!(
         SelectionExtractor::extract(std::slice::from_ref(&row0), SelectionRange::new(0, 0, 0, 120)),
         None
     );
 
-    // Ticking advances comet phase and changes per-char foreground colors.
     for _ in 0..8 {
         assert!(w.tick());
     }
@@ -76,14 +68,12 @@ fn working_indicator_shimmer_ticks_reduced_motion_and_zero_idle_timers() {
     assert!(shimmer_cell_color(5.5).is_none());
     assert!(shimmer_phase(10, 7).head > shimmer_phase(0, 7).head);
 
-    // Reduced-motion disables timers & static fallback renders single message span.
     w.reduced_motion = true;
     assert_eq!(w.next_tick_interval(), None);
     assert!(!w.tick());
     let static_row = w.render_row(120, &theme).expect("static row");
     assert!(static_row.plain_text().contains("Writing"));
 
-    // Waiting for input label + returning to idle cancels timers.
     w.reduced_motion = false;
     w.set_snapshot(WorkingSnapshot {
         active: true,
@@ -121,7 +111,6 @@ fn codex_header_and_footer_disclosures_speed_and_goal_click() {
     assert!(hrows[1].plain_text().contains("claude-sonnet-4 → claude-opus-4 (sub)"));
     assert!(hrows[1].plain_text().contains("~/repo (feat/rust-tui) +42 -7 ~3"));
 
-    // Output speed tracker: live estimate then calibrated rate.
     let mut tracker = OutputSpeedTracker::default();
     tracker.record(1_000, 10);
     tracker.record(2_000, 60);
@@ -177,9 +166,8 @@ fn codex_header_and_footer_disclosures_speed_and_goal_click() {
     assert!(rendered.contains("cache 91.2%"), "{rendered}");
     assert!(rendered.contains("60.0 tok/s"), "{rendered}");
     assert!(rendered.contains("+15 -4 ~2"), "{rendered}");
-    assert!(!rendered.contains("~/repo (main)")); // collapsed by default
+    assert!(!rendered.contains("~/repo (main)"));
 
-    // Click location disclosure -> expands cwd + branch.
     let loc_rect = footer
         .hit_targets()
         .iter()
@@ -194,7 +182,6 @@ fn codex_header_and_footer_disclosures_speed_and_goal_click() {
     footer.render(&mut buf, bounds, &snap, &theme);
     assert!(buf_text(&buf).contains("~/repo (main)"));
 
-    // Press + drag cancels activation.
     let goal_rect = footer
         .hit_targets()
         .iter()
@@ -208,14 +195,12 @@ fn codex_header_and_footer_disclosures_speed_and_goal_click() {
     );
     assert_eq!(footer.handle_mouse(MouseEvent::left_release(goal_rect.x, goal_rect.y)), None);
 
-    // Clean press + release on Goal emits OpenGoal.
     assert_eq!(footer.handle_mouse(MouseEvent::left_press(goal_rect.x, goal_rect.y)), None);
     assert_eq!(
         footer.handle_mouse(MouseEvent::left_release(goal_rect.x, goal_rect.y)),
         Some(FooterAction::OpenGoal)
     );
 
-    // Click prune disclosure expands detail line.
     let prune_rect = footer
         .hit_targets()
         .iter()
@@ -231,10 +216,6 @@ fn codex_header_and_footer_disclosures_speed_and_goal_click() {
     assert!(buf_text(&buf).contains("Saved 14.2k tokens"));
 }
 
-// ===========================================================================
-// 2. Tool Cards, Codemode Tree, Diff Provenance & Hidden Thinking Copy Guard
-// ===========================================================================
-
 #[test]
 fn tool_cards_all_builtin_verbs_generic_cap_and_nested_codemode_tree() {
     let theme = Theme::metis_default();
@@ -247,7 +228,6 @@ fn tool_cards_all_builtin_verbs_generic_cap_and_nested_codemode_tree() {
     }
     assert_eq!(KnownToolKind::classify("third_party_magic"), KnownToolKind::Generic);
 
-    // Third-party fallback card is strictly bounded and strips untrusted ANSI escapes.
     let mut generic = CompactToolCard::new("t-ext", "custom_ext");
     generic.status = ToolCardStatus::Succeeded { duration_ms: Some(250) };
     generic.output_preview = (0..120)
@@ -261,7 +241,6 @@ fn tool_cards_all_builtin_verbs_generic_cap_and_nested_codemode_tree() {
     assert!(expanded.len() <= GENERIC_FALLBACK_MAX_LINES + 3);
     assert!(!expanded[1].plain_text().contains('\x1b'));
 
-    // Nested parent_tool_call_id tree (including cycle guard!).
     let mut root = CompactToolCard::new("cm-1", "codemode");
     root.args_summary = Some("batch inspect".into());
     root.status = ToolCardStatus::Succeeded { duration_ms: Some(400) };
@@ -302,11 +281,9 @@ fn diff_card_and_thinking_block_copy_provenance_exclude_gutters_and_hidden_text(
     let copied = SelectionExtractor::extract(&rows, SelectionRange::new(0, 0, rows.len() - 1, 90))
         .expect("diff body copyable");
     assert!(copied.contains("println!(\"new\");"), "{copied}");
-    // Diff gutters (`+`, `-`, line numbers) and card rail (`│`) MUST NOT leak into copied code!
     assert!(!copied.contains("│"), "{copied}");
     assert!(!copied.contains("Edited src/main.rs"), "{copied}");
 
-    // Ctrl+O & Ctrl+T state toggles.
     let mut state = CardDisplayState::default();
     assert!(state.handle_key(KeyEvent::ctrl('o')));
     assert!(state.tools_expanded);
@@ -317,7 +294,6 @@ fn diff_card_and_thinking_block_copy_provenance_exclude_gutters_and_hidden_text(
     assert!(state.handle_key(KeyEvent::ctrl('t')));
     assert_eq!(state.thinking_mode, ThinkingDisplayMode::Hidden);
 
-    // Hidden & Peek thinking NEVER leak secret reasoning into copy_spans!
     let thinking = ThinkingBlockCard::new("SECRET_CHAIN_OF_THOUGHT_LINE", Some(3200));
     let hidden_rows = thinking.render_rows(80, &theme, ThinkingDisplayMode::Hidden);
     assert!(!hidden_rows[0].plain_text().contains("SECRET_CHAIN_OF_THOUGHT"));
@@ -339,13 +315,8 @@ fn diff_card_and_thinking_block_copy_provenance_exclude_gutters_and_hidden_text(
     assert_eq!(exp_copied, "SECRET_CHAIN_OF_THOUGHT_LINE");
 }
 
-// ===========================================================================
-// 3. Fuzzy Matching & All Pi Selectors / SearchOverlay / BashExecutionCard
-// ===========================================================================
-
 #[test]
 fn fuzzy_matching_matches_pi_tui_contiguous_and_alpha_digit_swap() {
-    // Exact beats partial; contiguous match at word boundary beats scattered prefix.
     let exact = fuzzy_match("opus", "opus");
     let contig = fuzzy_match("opus", "openrouter/anthropic/claude-opus");
     let scattered = fuzzy_match("opus", "openrouter/anthropic/claude-oxpxuxs");
@@ -353,10 +324,8 @@ fn fuzzy_matching_matches_pi_tui_contiguous_and_alpha_digit_swap() {
     assert!(exact.score < contig.score);
     assert!(contig.score < scattered.score);
 
-    // Non-matching returns matches: false.
     assert!(!fuzzy_match("zzz", "claude-opus").matches);
 
-    // Alpha/digit swap: "4o" <-> "o4" with +5 swap penalty.
     let direct = fuzzy_match("o4", "openai/o4-mini");
     let swapped = fuzzy_match("4o", "openai/o4-mini");
     assert!(direct.matches && swapped.matches);
@@ -365,7 +334,6 @@ fn fuzzy_matching_matches_pi_tui_contiguous_and_alpha_digit_swap() {
     let swap_rev = fuzzy_match("o4", "openai/gpt-4o");
     assert!(swap_rev.matches);
 
-    // Multi-token whitespace / slash filter.
     let models = vec![
         "anthropic/claude-opus-4".to_string(),
         "openai/gpt-4o".to_string(),
@@ -377,7 +345,6 @@ fn fuzzy_matching_matches_pi_tui_contiguous_and_alpha_digit_swap() {
 
 #[test]
 fn pi_selectors_state_transitions_and_host_actions() {
-    // ModelSelector: fuzzy filter + Ctrl+S persist.
     let mut ms = ModelSelector::new(vec![
         ModelChoice {
             provider: "anthropic".into(),
@@ -413,7 +380,6 @@ fn pi_selectors_state_transitions_and_host_actions() {
         })
     );
 
-    // ThinkingSelector: Down + Ctrl+S.
     let mut ts = ThinkingSelector::default_levels("medium");
     ts.handle_key(KeyEvent::named(KeyCode::Down));
     assert_eq!(
@@ -424,15 +390,14 @@ fn pi_selectors_state_transitions_and_host_actions() {
         })
     );
 
-    // ScopedModelsSelector: toggle, provider group toggle, reorder, save.
     let mut sm = ScopedModelsSelector::new(vec![
         ScopedModelEntry { provider: "anthropic".into(), model_id: "sonnet".into(), enabled: true },
         ScopedModelEntry { provider: "anthropic".into(), model_id: "opus".into(), enabled: false },
         ScopedModelEntry { provider: "openai".into(), model_id: "o4-mini".into(), enabled: false },
     ]);
-    sm.handle_key(KeyEvent::ctrl('p')); // enables all anthropic models
+    sm.handle_key(KeyEvent::ctrl('p'));
     assert_eq!(sm.enabled_models(), vec!["anthropic/sonnet", "anthropic/opus"]);
-    sm.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)); // swaps sonnet <-> opus
+    sm.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
     assert_eq!(sm.enabled_models(), vec!["anthropic/opus", "anthropic/sonnet"]);
     assert_eq!(
         sm.handle_key(KeyEvent::ctrl('s')),
@@ -441,7 +406,6 @@ fn pi_selectors_state_transitions_and_host_actions() {
         })
     );
 
-    // TreeSelector: filter modes, fold/unfold, Shift+L label, Shift+T timestamps, summarize choice.
     let mut tree = TreeSelector::new(vec![
         TreeNode {
             entry_id: "e1".into(),
@@ -468,19 +432,19 @@ fn pi_selectors_state_transitions_and_host_actions() {
             has_children: false,
         },
     ]);
-    tree.handle_key(KeyEvent::named(KeyCode::Left)); // fold e1
+    tree.handle_key(KeyEvent::named(KeyCode::Left));
     assert_eq!(tree.visible_indices(), vec![0]);
-    tree.handle_key(KeyEvent::named(KeyCode::Right)); // unfold e1
+    tree.handle_key(KeyEvent::named(KeyCode::Right));
     assert_eq!(tree.visible_indices(), vec![0, 1]);
-    tree.handle_key(KeyEvent::ctrl('l')); // labeled-only
+    tree.handle_key(KeyEvent::ctrl('l'));
     assert_eq!(tree.visible_indices(), vec![1]);
-    tree.handle_key(KeyEvent::ctrl('u')); // user-only
+    tree.handle_key(KeyEvent::ctrl('u'));
     assert_eq!(tree.visible_indices(), vec![0]);
-    tree.handle_key(KeyEvent::ctrl('o')); // active-branch
+    tree.handle_key(KeyEvent::ctrl('o'));
     assert_eq!(tree.visible_indices(), vec![0]);
-    tree.handle_key(KeyEvent::ctrl('t')); // no-tools
+    tree.handle_key(KeyEvent::ctrl('t'));
     assert_eq!(tree.visible_indices(), vec![0]);
-    tree.handle_key(KeyEvent::ctrl('a')); // all
+    tree.handle_key(KeyEvent::ctrl('a'));
     assert_eq!(tree.visible_indices(), vec![0, 1]);
     tree.handle_key(KeyEvent::shift('T'));
     assert!(tree.show_timestamps);
@@ -496,7 +460,7 @@ fn pi_selectors_state_transitions_and_host_actions() {
             label: Some("main".into()),
         })
     );
-    tree.handle_key(KeyEvent::named(KeyCode::Enter)); // open summarize prompt
+    tree.handle_key(KeyEvent::named(KeyCode::Enter));
     assert!(tree.is_prompting_summarize());
     assert_eq!(
         tree.handle_key(KeyEvent::named(KeyCode::Enter)),
@@ -506,7 +470,6 @@ fn pi_selectors_state_transitions_and_host_actions() {
         })
     );
 
-    // ResumeSelector: scope, sort, named-only, path, rename, delete confirm.
     let mut rs = ResumeSelector::new(vec![
         ResumeSessionItem {
             session_id: "s1".into(),
@@ -530,9 +493,9 @@ fn pi_selectors_state_transitions_and_host_actions() {
         },
     ]);
     assert_eq!(rs.visible_indices().len(), 1);
-    rs.handle_key(KeyEvent::named(KeyCode::Tab)); // Global
+    rs.handle_key(KeyEvent::named(KeyCode::Tab));
     assert_eq!(rs.visible_indices().len(), 2);
-    rs.handle_key(KeyEvent::ctrl('n')); // named only
+    rs.handle_key(KeyEvent::ctrl('n'));
     assert_eq!(rs.visible_indices(), vec![0]);
     rs.handle_key(KeyEvent::ctrl('p'));
     assert!(rs.show_paths);
@@ -552,7 +515,6 @@ fn pi_selectors_state_transitions_and_host_actions() {
         SelectorOutcome::Action(ResumeSelectorAction::Delete { session_id: "s1".into() })
     );
 
-    // SettingsSelector: cycle bool + drill into submenu + pop back.
     let mut ss = SettingsSelector::new(vec![
         SettingItem {
             id: "compact".into(),
@@ -580,7 +542,7 @@ fn pi_selectors_state_transitions_and_host_actions() {
         SelectorOutcome::Action(SettingsAction::Update { id: "compact".into(), value: json!(true) })
     );
     ss.handle_key(KeyEvent::named(KeyCode::Down));
-    ss.handle_key(KeyEvent::named(KeyCode::Enter)); // enter submenu
+    ss.handle_key(KeyEvent::named(KeyCode::Enter));
     assert_eq!(ss.depth(), 1);
     assert_eq!(
         ss.handle_key(KeyEvent::named(KeyCode::Enter)),
@@ -593,7 +555,6 @@ fn pi_selectors_state_transitions_and_host_actions() {
     assert_eq!(ss.depth(), 0);
     assert_eq!(ss.handle_key(KeyEvent::named(KeyCode::Esc)), SelectorOutcome::Closed);
 
-    // AuthLoginModal: API key masked & never leaked to buffer/Debug!
     let mut auth = AuthLoginModal::api_key("openai", "Enter OPENAI_API_KEY");
     for ch in "sk-secret-999".chars() {
         auth.handle_key(KeyEvent::char(ch));
@@ -613,7 +574,6 @@ fn pi_selectors_state_transitions_and_host_actions() {
         })
     );
 
-    // SearchOverlay: whitespace-normalized search + clickable ↑/↓/× buttons.
     let theme = Theme::metis_default();
     let rows = vec![
         StyledRow::decoration(vec![StyledSpan::new("hello    world   again", Style::new())], RowBreakKind::HardNewline),
@@ -644,7 +604,6 @@ fn pi_selectors_state_transitions_and_host_actions() {
         SelectorOutcome::Closed
     );
 
-    // BashExecutionCard: `!` vs `!!` + Ctrl+O + copy provenance.
     let mut bash = BashExecutionCard::new("ls -la", true);
     bash.running = false;
     bash.exit_code = Some(0);
@@ -655,10 +614,6 @@ fn pi_selectors_state_transitions_and_host_actions() {
     let copied = SelectionExtractor::extract(&brows, SelectionRange::new(0, 0, brows.len() - 1, 80)).unwrap();
     assert_eq!(copied, "file1.rs\nfile2.rs");
 }
-
-// ===========================================================================
-// 4. QuestionnaireModal Byte-Level JSON Contract & Full Interactive Flow
-// ===========================================================================
 
 fn sample_two_questions(mode: QuestionMode) -> QuestionParams {
     QuestionParams {
@@ -711,20 +666,18 @@ fn questionnaire_byte_exact_json_contract_preview_notes_and_global_note_omission
     assert!(q.take_bell_flag());
     assert!(!q.take_bell_flag());
 
-    // Tab 0: select first option (carries preview), add per-question note, hide & reopen without losing state.
     q.handle_key(KeyEvent::char('n'));
     for ch in "prefer PKCE".chars() {
         q.handle_key(KeyEvent::char(ch));
     }
-    q.handle_key(KeyEvent::named(KeyCode::Enter)); // save note
+    q.handle_key(KeyEvent::named(KeyCode::Enter));
     assert_eq!(q.toggle_collapsed(), QuestionnaireOutcome::CollapsedChanged(true));
     assert_eq!(q.toggle_collapsed(), QuestionnaireOutcome::CollapsedChanged(false));
-    assert_eq!(q.handle_key(KeyEvent::named(KeyCode::Enter)), QuestionnaireOutcome::Handled); // confirm tab 0 -> moves to tab 1
+    assert_eq!(q.handle_key(KeyEvent::named(KeyCode::Enter)), QuestionnaireOutcome::Handled);
 
-    // Tab 1 (multi-select): toggle option 0 ("LaTeX"), move to "Type something.", type custom note via $EDITOR.
-    q.handle_key(KeyEvent::char(' ')); // check LaTeX
-    q.handle_key(KeyEvent::named(KeyCode::Down)); // option 1
-    q.handle_key(KeyEvent::named(KeyCode::Down)); // "Type something."
+    q.handle_key(KeyEvent::char(' '));
+    q.handle_key(KeyEvent::named(KeyCode::Down));
+    q.handle_key(KeyEvent::named(KeyCode::Down));
     assert!(q.input_mode);
     match q.handle_key(KeyEvent::ctrl('g')) {
         QuestionnaireOutcome::OpenExternalEditor { target, .. } => {
@@ -732,10 +685,9 @@ fn questionnaire_byte_exact_json_contract_preview_notes_and_global_note_omission
         }
         other => panic!("expected external editor handoff, got {other:?}"),
     }
-    q.handle_key(KeyEvent::named(KeyCode::Enter)); // confirm tab 1 -> moves to Submit tab
+    q.handle_key(KeyEvent::named(KeyCode::Enter));
     assert!(q.is_on_submit_tab());
 
-    // Submit WITHOUT a global note -> verify `globalNote`, `timedOut`, `unanswered`, `error` are ALL absent!
     let result = match q.handle_key(KeyEvent::named(KeyCode::Enter)) {
         QuestionnaireOutcome::Done(r) => r,
         other => panic!("expected Done, got {other:?}"),
@@ -750,14 +702,12 @@ fn questionnaire_byte_exact_json_contract_preview_notes_and_global_note_omission
 
     let answers = val["answers"].as_array().unwrap();
     assert_eq!(answers.len(), 2);
-    // Single-select option echoes `preview` and `notes`, omits `selected`.
     assert_eq!(answers[0]["kind"], json!("option"));
     assert_eq!(answers[0]["answer"], json!("OAuth (Recommended)"));
     assert_eq!(answers[0]["notes"], json!("prefer PKCE"));
     assert_eq!(answers[0]["preview"], json!("```ts\nloginWithOAuth()\n```"));
     assert!(answers[0].as_object().unwrap().get("selected").is_none());
 
-    // Multi-select carries `selected` + `answer`, NEVER echoes `preview`!
     assert_eq!(answers[1]["kind"], json!("multi"));
     assert_eq!(answers[1]["selected"], json!(["LaTeX"]));
     assert_eq!(answers[1]["answer"], json!("also Kitty"));
@@ -766,7 +716,6 @@ fn questionnaire_byte_exact_json_contract_preview_notes_and_global_note_omission
 
 #[test]
 fn questionnaire_skip_timeout_is_never_approval_and_cancel_preserves_global_note() {
-    // 1. Skip mode 10-minute deadline => cancelled: true, timedOut: true (NEVER approval!).
     let mut skip_q = QuestionnaireModal::new("req-skip", sample_two_questions(QuestionMode::Skip));
     assert_eq!(skip_q.remaining_skip_ms(), Some(SKIP_TIMEOUT_MS));
     assert_eq!(skip_q.tick(Duration::from_secs(300)), QuestionnaireOutcome::Handled);
@@ -781,16 +730,15 @@ fn questionnaire_skip_timeout_is_never_approval_and_cancel_preserves_global_note
     assert_eq!(val["timedOut"], json!(true));
     assert_eq!(val["unanswered"], json!([0, 1]));
 
-    // 2. User decline (`Esc`) with globalNote on Submit tab => cancelled: true, NO timedOut, globalNote preserved!
     let mut cancel_q = QuestionnaireModal::new("req-cancel", sample_two_questions(QuestionMode::Skip));
     cancel_q.handle_key(KeyEvent::named(KeyCode::Tab));
-    cancel_q.handle_key(KeyEvent::named(KeyCode::Tab)); // Submit tab
+    cancel_q.handle_key(KeyEvent::named(KeyCode::Tab));
     assert!(cancel_q.is_on_submit_tab());
     cancel_q.handle_key(KeyEvent::char('n'));
     for ch in "need more context".chars() {
         cancel_q.handle_key(KeyEvent::char(ch));
     }
-    cancel_q.handle_key(KeyEvent::named(KeyCode::Enter)); // commit global note
+    cancel_q.handle_key(KeyEvent::named(KeyCode::Enter));
     let cancel_res = match cancel_q.handle_key(KeyEvent::named(KeyCode::Esc)) {
         QuestionnaireOutcome::Done(r) => r,
         other => panic!("expected cancel Done, got {other:?}"),
@@ -801,14 +749,13 @@ fn questionnaire_skip_timeout_is_never_approval_and_cancel_preserves_global_note
     assert!(cval.as_object().unwrap().get("unanswered").is_none());
     assert_eq!(cval["globalNote"], json!("need more context"));
 
-    // 3. Single-select custom empty answer serializes explicit `"answer": null` and omits preview.
     let single = QuestionParams {
         mode: QuestionMode::Blocking,
         questions: vec![sample_two_questions(QuestionMode::Blocking).questions[0].clone()],
     };
     let mut custom_q = QuestionnaireModal::new("req-custom", single);
-    custom_q.handle_key(KeyEvent::named(KeyCode::Down)); // option 1
-    custom_q.handle_key(KeyEvent::named(KeyCode::Down)); // "Type something."
+    custom_q.handle_key(KeyEvent::named(KeyCode::Down));
+    custom_q.handle_key(KeyEvent::named(KeyCode::Down));
     let empty_custom = match custom_q.handle_key(KeyEvent::named(KeyCode::Enter)) {
         QuestionnaireOutcome::Done(r) => r,
         other => panic!("expected Done, got {other:?}"),
@@ -819,15 +766,10 @@ fn questionnaire_skip_timeout_is_never_approval_and_cancel_preserves_global_note
     assert!(ev["answers"][0].as_object().unwrap().get("preview").is_none());
 }
 
-// ===========================================================================
-// 5. Metis Feature Panels (BTW, Goal/Judge, Subagents, BgShell, Condense, MCP)
-// ===========================================================================
-
 #[test]
 fn metis_feature_panels_key_and_mouse_interactions() {
     let theme = Theme::metis_default();
 
-    // BtwPanel: 90%x70% geometry, access toggle, submit, reset, handoff.
     let mut btw = BtwPanel::new();
     let r = BtwPanel::modal_rect(Rect::new(0, 0, 100, 40));
     assert_eq!((r.width, r.height), (90, 28));
@@ -845,7 +787,6 @@ fn metis_feature_panels_key_and_mouse_interactions() {
     assert_eq!(btw.handle_key(KeyEvent::ctrl('r')), SelectorOutcome::Action(BtwAction::Reset));
     assert_eq!(btw.handle_key(KeyEvent::ctrl('h')), SelectorOutcome::Action(BtwAction::Handoff));
 
-    // GoalPopup: Esc emits op.cancel(op_id) when active op exists, else Close!
     let mut goal = GoalPopup::new(GoalSnapshot {
         id: "g1".into(),
         objective: "Ship Rust TUI".into(),
@@ -877,7 +818,6 @@ fn metis_feature_panels_key_and_mouse_interactions() {
     );
     assert_eq!(goal.handle_key(KeyEvent::named(KeyCode::Esc)), SelectorOutcome::Action(GoalAction::Close));
 
-    // GoalJudgeViewer: Esc -> CancelOp when running.
     let mut jv = GoalJudgeViewer::new(
         "Judge",
         vec![JudgeTurnView {
@@ -893,7 +833,6 @@ fn metis_feature_panels_key_and_mouse_interactions() {
         SelectorOutcome::Action(GoalJudgeAction::CancelOp { op_id: "op-j1".into() })
     );
 
-    // SubagentWidget: needs_input sorted first + click opens agent ID; SubagentViewer actions.
     let mut sw = SubagentWidget::new();
     sw.agents = vec![
         SubagentSummary {
@@ -974,7 +913,6 @@ fn metis_feature_panels_key_and_mouse_interactions() {
         })
     );
 
-    // BackgroundShellWidget: alt+w/q/e/r + mouse click.
     let mut bg = BackgroundShellWidget::new();
     bg.sessions = vec![
         BgShellSession {
@@ -1005,9 +943,8 @@ fn metis_feature_panels_key_and_mouse_interactions() {
     assert_eq!(bg.handle_key(KeyEvent::alt('r')), Some(BgShellAction::CloseSession(1)));
     assert_eq!(bg.handle_mouse(MouseEvent::left_click(2, 0)), Some(BgShellAction::ToggledFold(true)));
 
-    // CondenseFormModal & McpPanel.
     let mut cf = CondenseFormModal::default_pruner_form();
-    cf.handle_key(KeyEvent::named(KeyCode::Enter)); // agent-message -> on-demand
+    cf.handle_key(KeyEvent::named(KeyCode::Enter));
     match cf.handle_key(KeyEvent::ctrl('s')) {
         SelectorOutcome::Action(CondenseFormAction::Save(map)) => {
             assert_eq!(map.get("pruneOn"), Some(&json!("on-demand")));
@@ -1042,7 +979,6 @@ fn metis_feature_panels_key_and_mouse_interactions() {
 fn additional_edge_cases_cycles_validation_oauth_stats_and_overflow() {
     let theme = Theme::metis_default();
 
-    // 1. CodemodeTreeCard breaks cyclic parent_tool_call_id safely without losing nodes.
     let mut a = CompactToolCard::new("a", "codemode");
     a.parent_tool_call_id = Some("b".into());
     let mut b = CompactToolCard::new("b", "read");
@@ -1051,7 +987,6 @@ fn additional_edge_cases_cycles_validation_oauth_stats_and_overflow() {
     assert_eq!(trees.len(), 1);
     assert_eq!(trees[0].children.len(), 1);
 
-    // 2. Questionnaire validation catches schema violations.
     assert_eq!(
         validate_question_params(&QuestionParams { questions: vec![], mode: QuestionMode::Blocking }),
         Err(QuestionnaireValidationError::NoQuestions)
@@ -1069,10 +1004,9 @@ fn additional_edge_cases_cycles_validation_oauth_stats_and_overflow() {
         Err(QuestionnaireValidationError::DuplicateOptionLabel)
     );
 
-    // 3. Questionnaire partial submit populates `unanswered` with skipped indices.
     let mut partial = QuestionnaireModal::new("req-p", sample_two_questions(QuestionMode::Blocking));
-    partial.handle_key(KeyEvent::named(KeyCode::Enter)); // answer tab 0 -> moves to tab 1
-    partial.handle_key(KeyEvent::named(KeyCode::Tab)); // skip tab 1 -> Submit tab
+    partial.handle_key(KeyEvent::named(KeyCode::Enter));
+    partial.handle_key(KeyEvent::named(KeyCode::Tab));
     let pres = match partial.handle_key(KeyEvent::named(KeyCode::Enter)) {
         QuestionnaireOutcome::Done(r) => r,
         other => panic!("expected Done, got {other:?}"),
@@ -1082,7 +1016,6 @@ fn additional_edge_cases_cycles_validation_oauth_stats_and_overflow() {
     assert_eq!(pval["unanswered"], json!([1]));
     assert!(pval.as_object().unwrap().get("timedOut").is_none());
 
-    // 4. AuthLoginModal OAuth + DeviceCode + LogoutSelector.
     let mut oauth = AuthLoginModal::oauth("anthropic", "l-42", "https://auth.example", "Paste code");
     for ch in "code-xyz".chars() {
         oauth.handle_key(KeyEvent::char(ch));
@@ -1108,7 +1041,6 @@ fn additional_edge_cases_cycles_validation_oauth_stats_and_overflow() {
         SelectorOutcome::Action(LogoutAction::Logout { provider: "openai".into() })
     );
 
-    // 5. HotkeysModal + SessionStatsModal.
     let mut hk = HotkeysModal::new(vec![
         HotkeyEntry { category: "View".into(), shortcut: "Ctrl+O".into(), description: "Expand tools".into() },
         HotkeyEntry { category: "Search".into(), shortcut: "Ctrl+Shift+F".into(), description: "Find in chat".into() },
@@ -1131,7 +1063,6 @@ fn additional_edge_cases_cycles_validation_oauth_stats_and_overflow() {
     assert_eq!(stats.data.total_wasted_tokens(), 6_500);
     assert!(stats.lines().iter().any(|l| l.contains("6.5k tokens")));
 
-    // 6. SubagentWidget overflow (+2 more active) & reduced-motion zero timers.
     let mut sw = SubagentWidget::new();
     sw.reduced_motion = true;
     for i in 0..7 {
@@ -1151,7 +1082,6 @@ fn additional_edge_cases_cycles_validation_oauth_stats_and_overflow() {
     let rows = sw.render_rows_at(0, 0, 80, &theme);
     assert!(rows.last().unwrap().plain_text().contains("+2 more active"));
 
-    // 7. CondenseProgressWidget inactive vs active + CondenseFormModal reset.
     let inactive = CondenseProgressWidget {
         active: false,
         phase: "idle".into(),
@@ -1166,7 +1096,6 @@ fn additional_edge_cases_cycles_validation_oauth_stats_and_overflow() {
     cf.handle_key(KeyEvent::ctrl('r'));
     assert_eq!(cf.values_map().get("pruneOn"), Some(&json!("agent-message")));
 
-    // 8. GoalPopup Paused/Complete status controls.
     assert_eq!(GoalStatus::Active.controls(), &[GoalControlKind::Pause]);
     assert_eq!(GoalStatus::Paused.controls(), &[GoalControlKind::Resume, GoalControlKind::Clear]);
     assert_eq!(GoalStatus::Complete.controls(), &[GoalControlKind::Clear]);
@@ -1174,24 +1103,21 @@ fn additional_edge_cases_cycles_validation_oauth_stats_and_overflow() {
 
 #[test]
 fn regressions_for_verifier_60_utf8_head_single_tab_input_and_int_clamp() {
-    // 1. Non-ASCII UTF-8 bytes crossing byte offset 7 in `.git/HEAD` must never panic.
     let tmp = std::env::temp_dir().join(format!("metis-utf8-head-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join(".git")).unwrap();
-    // "abcdef" (6 ASCII bytes) + "中" (3 bytes, crosses byte 7!) + "xyz"
     std::fs::write(tmp.join(".git/HEAD"), "abcdef中xyz\n").unwrap();
     let (_, branch) = find_git_root_and_branch(&tmp).expect("git root");
     assert_eq!(branch.as_deref(), Some("abcdef中"));
     let _ = std::fs::remove_dir_all(&tmp);
 
-    // 2. Single-question modal in `input_mode`: Tab/BackTab must NOT exit `input_mode`.
     let single = QuestionParams {
         mode: QuestionMode::Blocking,
         questions: vec![sample_two_questions(QuestionMode::Blocking).questions[0].clone()],
     };
     let mut q = QuestionnaireModal::new("req-single-tab", single);
-    q.handle_key(KeyEvent::named(KeyCode::Down)); // option 1
-    q.handle_key(KeyEvent::named(KeyCode::Down)); // "Type something."
+    q.handle_key(KeyEvent::named(KeyCode::Down));
+    q.handle_key(KeyEvent::named(KeyCode::Down));
     assert!(q.input_mode);
     q.handle_key(KeyEvent::char('x'));
     assert_eq!(q.handle_key(KeyEvent::named(KeyCode::Tab)), QuestionnaireOutcome::Ignored);
@@ -1204,7 +1130,6 @@ fn regressions_for_verifier_60_utf8_head_single_tab_input_and_int_clamp() {
     };
     assert_eq!(res.answers[0].answer.as_deref(), Some("x"));
 
-    // 3. SettingsSelector Int: extreme step overflow & inverted min > max must never panic.
     let mut ss = SettingsSelector::new(vec![
         SettingItem {
             id: "max_overflow".into(),

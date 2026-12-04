@@ -10,7 +10,13 @@
       "files": [
         "extensions/**/*.ts",
         "src/pi-session-recall/context.ts", "src/pi-session-recall/input-budget.ts",
-        "src/pi-session-recall/session-recall.ts", "src/pi-session-recall/window.ts"
+        "src/pi-session-recall/session-recall.ts", "src/pi-session-recall/window.ts",
+        "src/tui-host/*.ts", "src/tui-host/metis-bridges/*.ts",
+        "src/btw/access-policy.ts", "src/condense/scalar-config.ts",
+        "native/tui/*.mjs", "scripts/build-tui-host.mjs", "scripts/lint-tui-comments.mjs",
+        "scripts/pty-verify-metis.mjs", "src/pi-sdk/metis-launcher.mjs",
+        "test/protocol/headless-imports.test.mjs", "test/protocol/metis-bridges.test.mjs",
+        "test/protocol/tui-host.test.mjs"
       ],
       "rules": { "approved-comments/ratchet": "error" }
     },

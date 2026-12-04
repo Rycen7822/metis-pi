@@ -1,5 +1,3 @@
-//! LaTeX symbol, operator, accent, and script lookup tables.
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SymbolKind {
     Plain,
@@ -10,7 +8,6 @@ pub(super) enum SymbolKind {
 pub(super) fn lookup_symbol(cmd: &str) -> Option<(&'static str, SymbolKind)> {
     use SymbolKind::{DisplayLimit, Plain, Spaced};
     Some(match cmd {
-        // Greek letters
         "alpha" => ("α", Plain),
         "beta" => ("β", Plain),
         "gamma" => ("γ", Plain),
@@ -52,7 +49,6 @@ pub(super) fn lookup_symbol(cmd: &str) -> Option<(&'static str, SymbolKind)> {
         "Phi" => ("Φ", Plain),
         "Psi" => ("Ψ", Plain),
         "Omega" => ("Ω", Plain),
-        // Binary operators
         "pm" => ("±", Plain),
         "mp" => ("∓", Plain),
         "times" => ("×", Spaced),
@@ -86,7 +82,6 @@ pub(super) fn lookup_symbol(cmd: &str) -> Option<(&'static str, SymbolKind)> {
         "cap" => ("∩", Plain),
         "cup" => ("∪", Plain),
         "setminus" => ("∖", Plain),
-        // Display-limit large operators
         "bigcap" => ("⋂", DisplayLimit),
         "bigcup" => ("⋃", DisplayLimit),
         "bigwedge" => ("⋀", DisplayLimit),
@@ -103,7 +98,6 @@ pub(super) fn lookup_symbol(cmd: &str) -> Option<(&'static str, SymbolKind)> {
         "sum" => ("∑", DisplayLimit),
         "prod" => ("∏", DisplayLimit),
         "coprod" => ("∐", DisplayLimit),
-        // Relations & arrows
         "in" => ("∈", Spaced),
         "notin" => ("∉", Spaced),
         "ni" => ("∋", Spaced),
@@ -173,7 +167,6 @@ pub(super) fn lookup_symbol(cmd: &str) -> Option<(&'static str, SymbolKind)> {
         "mapsto" | "longmapsto" => ("↦", Spaced),
         "uparrow" => ("↑", Spaced),
         "downarrow" => ("↓", Spaced),
-        // Miscellaneous symbols & delimiters
         "partial" => ("∂", Plain),
         "nabla" => ("∇", Plain),
         "infty" => ("∞", Plain),

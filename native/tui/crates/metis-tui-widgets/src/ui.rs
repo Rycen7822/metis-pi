@@ -1,16 +1,12 @@
-//! Shared layout geometry, Codex panel framing, formatting, list/scroll navigation, and hit-test utilities.
-
 use metis_tui_render::{
     CellBuffer, Color, Rect, Style, StyledRow, Theme, ThemeToken, display_width, truncate_to_width,
 };
 
 use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind};
 
-/// Codex signature rail accent (`#E57E46`) and dark surface tint matching `presentation/palette.ts`.
 pub const CODEX_ORANGE: Color = Color::Rgb(229, 126, 70);
 pub const CODEX_SURFACE_BG: Color = Color::Rgb(30, 32, 42);
 
-/// Standard return envelope for all selectors, modals, and interactive overlays.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SelectorOutcome<A> {
     Ignored,
@@ -19,7 +15,6 @@ pub enum SelectorOutcome<A> {
     Closed,
 }
 
-/// Clickable rectangular region bound to a typed target value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HitTarget<T> {
     pub rect: Rect,
@@ -32,12 +27,10 @@ impl<T> HitTarget<T> {
     }
 }
 
-/// Find the first hit target containing terminal cell `(x, y)`.
 pub fn hit_test<T>(targets: &[HitTarget<T>], x: u16, y: u16) -> Option<&T> {
     targets.iter().find(|t| t.rect.contains(x, y)).map(|t| &t.value)
 }
 
-/// Center a fixed `width x height` rectangle inside `area`, clamped to `area`.
 pub fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     if area.is_empty() {
         return Rect::new(area.x, area.y, 0, 0);
@@ -49,7 +42,6 @@ pub fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-/// Center a percentage-sized rectangle inside `area` (e.g. 90% x 70% for BTW modal).
 pub fn centered_percent_rect(area: Rect, width_pct: u16, height_pct: u16) -> Rect {
     if area.is_empty() {
         return Rect::new(area.x, area.y, 0, 0);
@@ -162,7 +154,6 @@ pub fn paint_clipped(
     buf.write_str(x, y, right, &clipped, style, None)
 }
 
-/// Paint a single selectable list row with full-width highlight background when `selected` is true.
 pub fn paint_selectable_row(
     buf: &mut CellBuffer,
     rect: Rect,
@@ -307,7 +298,6 @@ pub fn handle_scroll_key(key: KeyEvent, scroll: &mut usize, max_scroll: usize, p
     true
 }
 
-/// Handle mouse wheel scroll clamped to `0..=max_scroll`.
 pub fn handle_wheel_scroll(
     event: MouseEvent,
     scroll: &mut usize,
@@ -395,7 +385,6 @@ pub fn shorten_home(path: &str) -> String {
     path.to_string()
 }
 
-/// Compute a scrolling viewport window start keeping `selected` visible.
 pub fn scroll_window(total: usize, selected: usize, visible: usize, prev_scroll: usize) -> usize {
     if visible == 0 || total <= visible {
         return 0;

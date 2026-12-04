@@ -1,9 +1,3 @@
-//! Paste-burst detection for terminals without bracketed paste (ported from Codex `paste_burst.rs`).
-//!
-//! ASCII input briefly holds the first fast char to suppress flicker before a burst is classified,
-//! while non-ASCII / CJK IME input uses [`PasteBurst::on_plain_char_no_hold`] so the first character
-//! is NEVER held.
-
 use std::time::{Duration, Instant};
 
 pub const PASTE_BURST_MIN_CHARS: u16 = 3;
@@ -15,7 +9,6 @@ pub const PASTE_BURST_ACTIVE_IDLE_TIMEOUT: Duration = Duration::from_millis(8);
 #[cfg(windows)]
 pub const PASTE_BURST_ACTIVE_IDLE_TIMEOUT: Duration = Duration::from_millis(60);
 
-/// Decision returned when classifying a plain character against burst heuristics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CharDecision {
     /// Start buffering and retroactively capture `retro_chars` already-inserted characters.
@@ -35,7 +28,6 @@ pub struct RetroGrab {
     pub grabbed: String,
 }
 
-/// Output of [`PasteBurst::flush_if_due`] or [`PasteBurst::flush_pending`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FlushResult {
     Paste(String),
@@ -43,7 +35,6 @@ pub enum FlushResult {
     None,
 }
 
-/// Pure paste-burst state machine with non-blocking CJK/IME support.
 #[derive(Debug, Clone, Default)]
 pub struct PasteBurst {
     last_plain_char_time: Option<Instant>,
@@ -173,7 +164,6 @@ impl PasteBurst {
         true
     }
 
-    /// Returns `true` if Enter should insert a newline rather than submit.
     pub fn newline_should_insert_instead_of_submit(&self, now: Instant) -> bool {
         self.is_active() || self.in_burst_window(now)
     }
@@ -261,7 +251,6 @@ impl PasteBurst {
         Some(out)
     }
 
-    /// Clear timing/classification window after non-character input.
     pub fn clear_window_after_non_char(&mut self) {
         self.consecutive_plain_char_burst = 0;
         self.last_plain_char_time = None;

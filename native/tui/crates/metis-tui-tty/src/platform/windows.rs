@@ -1,5 +1,3 @@
-//! Windows Console TTY backend using minimal raw Win32 `kernel32` FFI (zero C/external crates).
-
 use std::ffi::c_void;
 use std::io;
 use std::sync::Mutex;
@@ -148,8 +146,6 @@ pub fn ensure_utf8_code_pages() {
     }
 }
 
-/// Synchronously write `data` via Win32 `WriteFile` in ConPTY-safe chunks (`<= 16 KiB` on row/UTF-8
-/// boundaries), re-asserting UTF-8 code pages before each write.
 pub(crate) fn write_all_console(handle: Handle, data: &[u8]) -> io::Result<()> {
     for chunk in crate::writer::split_conpty_chunks(data) {
         let mut offset = 0usize;
@@ -182,7 +178,6 @@ pub(crate) fn write_all_console(handle: Handle, data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Called from the panic hook to synchronously emit teardown bytes and restore Win32 console state.
 pub(crate) fn emergency_restore_raw(teardown_seq: &[u8]) {
     let saved = EMERGENCY_STATE.try_lock().ok().and_then(|mut g| g.take());
     let out_handle = saved
@@ -207,7 +202,6 @@ pub(crate) fn emergency_restore_raw(teardown_seq: &[u8]) {
     }
 }
 
-/// Thin Windows Console TTY backend using `ENABLE_VIRTUAL_TERMINAL_INPUT` and VT output.
 pub struct WindowsTty {
     in_handle: Handle,
     out_handle: Handle,
@@ -218,7 +212,6 @@ pub struct WindowsTty {
 unsafe impl Send for WindowsTty {}
 
 impl WindowsTty {
-    /// Open standard console input and output handles.
     pub fn stdio() -> io::Result<Self> {
         // SAFETY: plain standard handle queries.
         let in_handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
@@ -401,7 +394,6 @@ impl TtyBackend for WindowsTty {
     }
 
     fn suspend_process(&mut self) -> io::Result<()> {
-        // Windows does not have POSIX SIGTSTP job control.
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "SIGTSTP suspend is not supported on Windows consoles",

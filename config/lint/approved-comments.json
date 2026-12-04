@@ -1,7 +1,4 @@
 {
-  "extensions/appearance.ts": [
-    "10e588ca6a08492e885e9845adfb6d6ab5119fdfc97829646821d8b8f44e710c"
-  ],
   "extensions/ask-user-question.ts": [
     "34bd2895d6a6598177e5f1dd7381152d25cefe2e65076c8c301a8015eb71a366"
   ],
@@ -56,6 +53,13 @@
   "extensions/web-access.ts": [
     "90367692dad1aa7b88b5d629bcf889c13b16e5235ffc514c9df1b3c40b1b1d54"
   ],
+  "native/tui/build-win32-x64.mjs": [
+    "9bb90e03bd3cb1128f3d67cf8b83230a04e9e892be125b5d12aee6298b87c6db",
+    "def0fa3b168a402f4acd85456851920a8bc50a583913da573e6a66e002e41ba1"
+  ],
+  "scripts/pty-verify-metis.mjs": [
+    "db25d5d1ceb09a69d6a0df4dd4b828ff3a0a8a596e4433e388274b2b0e73db87"
+  ],
   "src/pi-session-recall/context.ts": [
     "2f055a8c5bf9c05df95f727ca16594f4783c9853c3197224e27d56ca3097d4de",
     "f86cd0c92b683693af54e95a0f2730661e56bc946478e4657bb2767f563b8818"
@@ -82,5 +86,32 @@
   "src/pi-session-recall/window.ts": [
     "343da168228af6f22b1d06d946336d87bd16a582516874fe7000d392af014a13",
     "8361cc6f77ddae9935290515ceec77f53f9b82c187efb1399ed85eb9dd6abd3b"
+  ],
+  "src/tui-host/history-view.ts": [
+    "12a614918df179f6a182aef1c22158803c909f9707e1f45604d1299143b4c5e4",
+    "50af0b6421d2790369a811a65fb24b541c10f415d631138fdfde1930f23b382a"
+  ],
+  "src/tui-host/host-server.ts": [
+    "2f682415790a17edd1570c4dcdf09ed20d2f9e5c4cce26a7677e236798c05683",
+    "9003263806fc2ea2605b34d635a35862dfffb89c8fceff87e0a719aec21173bd"
+  ],
+  "src/tui-host/metis-bridges/bridge-helpers.ts": [
+    "10421fbc386f87734189a4f5b4a9191e1430dea5d5c0330fdf5d1a2d698cc0e9"
+  ],
+  "src/tui-host/metis-bridges/native-hook.ts": [
+    "1d51f675b665ffdddbbb1ce0effeccccb5275ad1749471d25ad84b1b88909a7d",
+    "3c3d6386977216c0ebaddd13a387884c72842fac595e54a5657afbdf37457e82"
+  ],
+  "src/tui-host/metis-bridges/subagents.ts": [
+    "1f4698fc528e1816f6678cf97a47137b1b3ab57d8020f3bff5be68934aeff838",
+    "b2338497571f8c57176e4d935fc5301c9171105b6169bfd88c34a5661e895d40",
+    "cc771ba40aed8000d00e62b40e59c748209c79d7eec1a49d7250b80e120b64c6"
+  ],
+  "src/tui-host/protocol-types.ts": [
+    "23956aadffedb4cb9594cef607ae2db6cb2bd1d8d37627781ba414a9e0261881"
+  ],
+  "src/tui-host/transport.ts": [
+    "3f61d90cf23961021824710bd482a2e7e0d48235a2c1b8d9cd03c11e76ae7063",
+    "6d4368e254b9601144c75e065c053e1ffd484efa341920b3d3819f55e948abf6"
   ]
 }

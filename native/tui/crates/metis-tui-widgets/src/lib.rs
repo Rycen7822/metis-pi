@@ -1,6 +1,3 @@
-//! Pure-Rust Codex chrome, compact tool/codemode cards, Pi selectors, Metis feature panels,
-//! and non-blocking native service clients for Metis TUI.
-
 pub mod chrome;
 pub mod input;
 pub mod metis_panels;

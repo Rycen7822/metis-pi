@@ -1,11 +1,8 @@
-//! Coalescing frame pacer (120 FPS / 8.33ms) with an explicit immediate fast path for keystrokes.
-
 use std::time::{Duration, Instant};
 
 /// 120 FPS minimum frame interval (`1s / 120 ≈ 8.333334ms`).
 pub const MIN_FRAME_INTERVAL: Duration = Duration::from_nanos(8_333_334);
 
-/// Urgency of a due frame returned by [`FramePacer::take_due`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameUrgency {
     /// Normal redraw coalesced and rate-limited to `<= 120 FPS`.
@@ -14,7 +11,6 @@ pub enum FrameUrgency {
     Immediate,
 }
 
-/// Coalesces redraw requests up to `120 FPS` while letting keyboard input bypass throttling.
 #[derive(Debug, Clone)]
 pub struct FramePacer {
     min_interval: Duration,
@@ -104,7 +100,6 @@ impl FramePacer {
 
     fn schedule_at(&mut self, requested: Instant) {
         if self.pending_immediate {
-            // An immediate frame is already queued; do not downgrade it.
             return;
         }
         let clamped = self.clamp_deadline(requested);

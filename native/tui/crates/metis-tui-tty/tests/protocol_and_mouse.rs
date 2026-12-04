@@ -1,5 +1,3 @@
-//! Unit tests for keyboard negotiation, terminal replies, mouse, PasteBurst, and FramePacer.
-
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -37,7 +35,6 @@ fn negotiation_activates_kitty_or_falls_back_to_modify_other_keys() {
     let t0 = Instant::now();
     let env = MapEnv::from_pairs(&[]);
 
-    // Path 1: Kitty flags 7 confirmed -> no modifyOtherKeys, DA1 consumed, next DA1 forwarded.
     let mut neg = KeyboardProtocolNegotiator::new();
     assert_eq!(neg.begin_negotiation(&env), "\x1b[>7u\x1b[?u\x1b]7501;?\x1b\\\x1b[c");
     assert!(!neg.kitty_active());
@@ -48,12 +45,10 @@ fn negotiation_activates_kitty_or_falls_back_to_modify_other_keys() {
     assert!(neg.kitty_active());
     assert!(!neg.modify_other_keys_active());
 
-    // First DA1 answers our query and is consumed; second DA1 belongs to another query (forwarded).
     assert!(neg.feed("\x1b[?62;4;52c", t0).forward.is_empty());
     assert_eq!(neg.feed("\x1b[?62;4;52c", t0).forward, vec!["\x1b[?62;4;52c"]);
     assert_eq!(neg.stop_sequences(), "\x1b[<u");
 
-    // Path 2: DA1 arrives with no Kitty flags -> enables modifyOtherKeys level 2.
     let mut legacy = KeyboardProtocolNegotiator::new();
     legacy.begin_negotiation(&env);
     let fallback = legacy.feed("\x1b[?62;4;52c", t0);
@@ -63,7 +58,6 @@ fn negotiation_activates_kitty_or_falls_back_to_modify_other_keys() {
     assert!(legacy.modify_other_keys_active());
     assert_eq!(legacy.stop_sequences(), "\x1b[<u\x1b[>4;0m");
 
-    // Path 3: Zero Kitty flags -> enables modifyOtherKeys level 2.
     let mut zero = KeyboardProtocolNegotiator::new();
     zero.begin_negotiation(&env);
     let step = zero.feed("\x1b[?0u", t0);
@@ -77,7 +71,6 @@ fn negotiation_handles_split_fragments_and_osc_7501_across_restarts() {
     let t0 = Instant::now();
     let env = MapEnv::from_pairs(&[]);
 
-    // Split Kitty reply across chunks
     let mut neg = KeyboardProtocolNegotiator::new();
     neg.begin_negotiation(&env);
     assert!(neg.feed("\x1b[?7", t0).forward.is_empty());
@@ -86,14 +79,12 @@ fn negotiation_handles_split_fragments_and_osc_7501_across_restarts() {
     assert!(done.forward.is_empty());
     assert!(neg.kitty_active());
 
-    // Non-reply CSI prefix replays after 150ms fragment timeout
     let mut frag = KeyboardProtocolNegotiator::new();
     frag.begin_negotiation(&env);
     assert!(frag.feed("\x1b[", t0).forward.is_empty());
     assert!(frag.flush_if_due(t0 + Duration::from_millis(149)).forward.is_empty());
     assert_eq!(frag.flush_if_due(t0 + Duration::from_millis(150)).forward, vec!["\x1b["]);
 
-    // OSC 7501 across restart: stale DA1 from first start must NOT cancel second start's probe.
     let mut ps = KeyboardProtocolNegotiator::new();
     ps.begin_negotiation(&env);
     assert!(ps.set_program_status(ProgramStatus {
@@ -104,11 +95,11 @@ fn negotiation_handles_split_fragments_and_osc_7501_across_restarts() {
     }).is_none());
     let _ = ps.stop_sequences();
     ps.begin_negotiation(&env);
-    assert!(ps.feed("\x1b[?62;4;52c", t0).forward.is_empty()); // stale DA1 from first start
+    assert!(ps.feed("\x1b[?62;4;52c", t0).forward.is_empty());
     let confirmed = ps.feed("\x1b]7501;?\x1b\\", t0);
     assert!(ps.program_status_supported());
     assert_eq!(confirmed.write_out, vec!["\x1b]7501;state=working:app=metis\x1b\\"]);
-    assert!(ps.feed("\x1b[?62;4;52c", t0).forward.is_empty()); // second start DA1
+    assert!(ps.feed("\x1b[?62;4;52c", t0).forward.is_empty());
 }
 
 #[test]
@@ -150,7 +141,6 @@ fn terminal_reply_parsers_decode_osc_colors_scheme_cell_size_kitty_and_da1() {
 
 #[test]
 fn mouse_parsing_and_wheel_scroll_acceleration() {
-    // SGR press, release, drag, move, wheel with modifiers
     let press = parse_mouse_event("\x1b[<0;10;5M").expect("SGR press");
     assert_eq!(press.action, MouseAction::Press);
     assert_eq!(press.button, MouseButton::Left);
@@ -172,20 +162,17 @@ fn mouse_parsing_and_wheel_scroll_acceleration() {
     assert!(alt_wheel_up.modifiers.alt);
     assert!(is_mouse_sequence("\x1b[<72;15;8M"));
 
-    // Legacy X10 mouse: button=0 (0+32=' '), x=1 (1+32='!'), y=2 (2+32='"')
     let legacy = parse_mouse_event("\x1b[M !\"").expect("legacy press");
     assert_eq!(legacy.action, MouseAction::Press);
     assert_eq!(legacy.button, MouseButton::Left);
     assert_eq!((legacy.x, legacy.y), (0, 1));
 
-    // Wheel scroll acceleration
     let mut accel = WheelScrollAccelerator::new(WheelScrollLines::Auto, true);
-    assert_eq!(accel.next(1, 0.0), 1); // first event starts gesture
-    assert_eq!(accel.next(1, 20.0), 5); // 20ms gap -> 100/20 = 5 lines
-    assert_eq!(accel.next(1, 22.0), 1); // < 5ms burst notch stays 1
-    assert_eq!(accel.next(1, 250.0), 1); // > 200ms resets gesture
+    assert_eq!(accel.next(1, 0.0), 1);
+    assert_eq!(accel.next(1, 20.0), 5);
+    assert_eq!(accel.next(1, 22.0), 1);
+    assert_eq!(accel.next(1, 250.0), 1);
 
-    // Alt multiplier applies 5x on signed delta
     let mut alt_accel = WheelScrollAccelerator::new(WheelScrollLines::Fixed(2), true);
     assert_eq!(alt_accel.signed_delta(&alt_wheel_up, 0.0), Some(-10));
 }
@@ -194,7 +181,6 @@ fn mouse_parsing_and_wheel_scroll_acceleration() {
 fn paste_burst_holds_ascii_but_never_holds_cjk_ime_input() {
     let t0 = Instant::now();
 
-    // ASCII holds first fast char, flushes as Typed when no burst follows.
     let mut ascii = PasteBurst::new();
     assert_eq!(ascii.on_char('a', t0), Some(CharDecision::RetainFirstChar));
     assert!(ascii.is_active());
@@ -202,7 +188,6 @@ fn paste_burst_holds_ascii_but_never_holds_cjk_ime_input() {
     assert_eq!(ascii.flush_if_due(t_flush), FlushResult::Typed('a'));
     assert!(!ascii.is_active());
 
-    // Fast ASCII burst promotes held first char into Paste and keeps Enter suppression window.
     let mut burst = PasteBurst::new();
     assert_eq!(burst.on_plain_char('a', t0), CharDecision::RetainFirstChar);
     let t1 = t0 + Duration::from_millis(1);
@@ -213,20 +198,16 @@ fn paste_burst_holds_ascii_but_never_holds_cjk_ime_input() {
     assert!(burst.newline_should_insert_instead_of_submit(t2));
     assert!(!burst.newline_should_insert_instead_of_submit(t1 + PASTE_ENTER_SUPPRESS_WINDOW + Duration::from_millis(1)));
 
-    // CJK / non-ASCII IME: NEVER holds first (or second) char!
     let mut ime = PasteBurst::new();
     assert_eq!(ime.on_char('你', t0), None);
     assert!(!ime.is_active());
     assert_eq!(ime.on_char('好', t0 + Duration::from_millis(1)), None);
     assert!(!ime.is_active());
-    // 3rd rapid CJK char suggests BeginBuffer retro-capture, but short non-whitespace IME word
-    // does NOT trigger retro-grab!
     let d3 = ime.on_char('世', t0 + Duration::from_millis(2));
     assert_eq!(d3, Some(CharDecision::BeginBuffer { retro_chars: 2 }));
     assert!(ime.decide_begin_buffer(t0 + Duration::from_millis(2), "你好", 2).is_none());
     assert!(!ime.is_active());
 
-    // Paste-like CJK prefix with whitespace DOES retro-grab cleanly on UTF-8 char boundary.
     let grab = ime
         .decide_begin_buffer(t0 + Duration::from_millis(2), "你好 世界", 3)
         .expect("whitespace CJK prefix is paste-like");
@@ -240,12 +221,10 @@ fn frame_pacer_coalesces_at_120fps_and_immediate_fast_path_bypasses_throttle() {
     let t0 = Instant::now();
     let mut pacer = FramePacer::default();
 
-    // First frame fires immediately as Coalesced.
     pacer.schedule(t0);
     assert_eq!(pacer.next_deadline(), Some(t0));
     assert_eq!(pacer.take_due(t0), Some(FrameUrgency::Coalesced));
 
-    // Multiple rapid normal redraws coalesce and clamp to t0 + MIN_FRAME_INTERVAL (8.33ms).
     let t1 = t0 + Duration::from_millis(1);
     let t2 = t0 + Duration::from_millis(3);
     pacer.schedule(t1);
@@ -254,10 +233,8 @@ fn frame_pacer_coalesces_at_120fps_and_immediate_fast_path_bypasses_throttle() {
     assert_eq!(pacer.take_due(t2), None);
     assert_eq!(pacer.take_due(t0 + MIN_FRAME_INTERVAL), Some(FrameUrgency::Coalesced));
 
-    // Explicit immediate fast path (keyboard input) bypasses the 120 FPS throttle right after draw!
     let t_key = t0 + MIN_FRAME_INTERVAL + Duration::from_millis(1);
     pacer.request_immediate(t_key);
-    // Subsequent normal schedule must NOT downgrade the pending Immediate urgency.
     pacer.schedule(t_key + Duration::from_micros(100));
     assert_eq!(pacer.next_deadline(), Some(t_key));
     assert_eq!(pacer.take_due(t_key), Some(FrameUrgency::Immediate));

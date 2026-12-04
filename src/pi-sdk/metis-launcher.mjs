@@ -46,10 +46,6 @@ async function assertPhysicalFile(filePath, label) {
 	return stat;
 }
 
-/**
- * Compute deterministic identity hash for the release-paired `metis` launcher & host payload
- * on the target platform so binary/host updates trigger a fresh managed release.
- */
 export async function metisReleasePayloadHash({ platform = process.platform, arch = process.arch } = {}) {
 	const hostPath = packagedHostEntryPath();
 	await assertPhysicalFile(hostPath, "Metis headless host bundle");
@@ -63,11 +59,6 @@ export async function metisReleasePayloadHash({ platform = process.platform, arc
 	return digest(JSON.stringify({ platform, arch, supported: true, binHash, hostHash }));
 }
 
-/**
- * Materialize standalone physical `metis` (or `metis.exe`) and paired `metis-tui-host.mjs`
- * inside `<releaseDir>/node_modules/.bin/` without modifying `pi` or `pi.cmd`.
- * Unsupported platforms receive an explicit fail-closed error stub (never silently running JS TUI).
- */
 export async function materializeMetisReleaseBin(
 	releaseDir,
 	{ platform = process.platform, arch = process.arch } = {},

@@ -71,7 +71,6 @@ export type BtwSideSessionEvent =
 			isError?: boolean;
 	  };
 
-/** Structural contract matching Pi's real in-memory side `AgentSession`. */
 export interface BtwSideSession {
 	readonly sessionId?: string;
 	readonly model?: { provider: string; id: string; api?: string };
@@ -108,12 +107,6 @@ function extractTextFromContent(content: unknown): string {
 	return parts.join("\n").trim();
 }
 
-/**
- * Pure-data BTW side-session bridge for `mode: "native-ui"`.
- * Exposes `view.open("btw")` / `view.state_patch` / `view.close` and isolated `stream_id`
- * streaming backed by the real in-memory side `AgentSession` + `access.ts` read/write policy,
- * without ever constructing `BtwOverlay` or `EmbeddedView`.
- */
 export class BtwBridge implements MetisBridge {
 	readonly id = BTW_BRIDGE_ID;
 

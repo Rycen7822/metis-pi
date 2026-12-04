@@ -1,8 +1,3 @@
-//! Pure-Rust clean-room Mermaid terminal diagram renderer supporting
-//! `flowchart`/`graph` (TD/TB/LR/RL/BT, shapes, labels, edges, subgraphs),
-//! `sequenceDiagram`, `stateDiagram`, `classDiagram`, and `erDiagram`,
-//! with graceful width-overflow & warning fallback and `MarkdownHooks` integration.
-
 pub mod canvas;
 mod class_er;
 mod flowchart;
@@ -19,7 +14,6 @@ use metis_tui_render::{
 use crate::attach_source_copy_spans;
 pub use canvas::{CellRole, FrameStyle, LineStyle, MermaidArt, NodeShape};
 
-/// Supported Mermaid diagram kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DiagramKind {
     Flowchart,
@@ -29,7 +23,6 @@ pub enum DiagramKind {
     Er,
 }
 
-/// Layout direction for flowcharts and state diagrams.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Direction {
     #[default]
@@ -53,7 +46,6 @@ impl Direction {
     }
 }
 
-/// Error returned when a Mermaid diagram source cannot be parsed or is empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MermaidError {
     EmptyDiagram,
@@ -73,16 +65,11 @@ impl fmt::Display for MermaidError {
 
 impl std::error::Error for MermaidError {}
 
-/// Rendering options for Mermaid ASCII/Unicode terminal output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MermaidConfig {
-    /// Emit pure ASCII (`+-|>`) instead of Unicode box-drawing glyphs.
     pub use_ascii: bool,
-    /// Minimum horizontal gap between nodes/participants.
     pub padding_x: usize,
-    /// Minimum vertical gap between layers.
     pub padding_y: usize,
-    /// Optional direction override for flowchart / state diagrams.
     pub direction: Option<Direction>,
 }
 
@@ -97,7 +84,6 @@ impl Default for MermaidConfig {
     }
 }
 
-/// Rendering mode matching `pi` `MermaidRenderingMode`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MermaidRenderMode {
     /// Do not render diagrams; keep raw fenced code blocks.
@@ -109,7 +95,6 @@ pub enum MermaidRenderMode {
     Streaming,
 }
 
-/// Copy provenance mode for rendered Mermaid diagrams.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MermaidCopyMode {
     /// Selecting a rendered diagram copies its original Mermaid source (zero box-drawing artifacts).
@@ -119,7 +104,6 @@ pub enum MermaidCopyMode {
     RenderedDiagram,
 }
 
-/// Configuration for `MermaidMarkdownHooks`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MermaidHookConfig {
     pub mode: MermaidRenderMode,
@@ -141,7 +125,6 @@ impl Default for MermaidHookConfig {
     }
 }
 
-/// Strip a Mermaid `%%` line comment outside double-quoted strings.
 pub(super) fn strip_comment(line: &str) -> &str {
     let mut in_quote = false;
     let bytes = line.as_bytes();
@@ -157,7 +140,6 @@ pub(super) fn strip_comment(line: &str) -> &str {
     line
 }
 
-/// Case-insensitively strip an ASCII prefix (UTF-8 safe because `head` is validated ASCII).
 pub(super) fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     let head = s.as_bytes().get(..prefix.len())?;
     if !head.eq_ignore_ascii_case(prefix.as_bytes()) {
@@ -166,7 +148,6 @@ pub(super) fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     Some(&s[prefix.len()..])
 }
 
-/// Case-insensitively strip a leading ASCII keyword followed by EOF or whitespace.
 pub(super) fn strip_ci_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
     let tail = strip_prefix_ci(s, word)?;
     if tail.is_empty() || tail.starts_with(char::is_whitespace) {
@@ -176,7 +157,6 @@ pub(super) fn strip_ci_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
     }
 }
 
-/// Strip optional YAML frontmatter (`---\n...\n---`) and leading `%%` comments to find the header line.
 fn strip_frontmatter(source: &str) -> &str {
     let trimmed = source.trim_start();
     if let Some(after_open) = trimmed.strip_prefix("---\n").or_else(|| trimmed.strip_prefix("---\r\n"))
@@ -188,7 +168,6 @@ fn strip_frontmatter(source: &str) -> &str {
     trimmed
 }
 
-/// Detect the Mermaid diagram kind from the first non-comment, non-blank header line.
 pub fn detect_diagram_kind(source: &str) -> Option<DiagramKind> {
     let body = strip_frontmatter(source);
     let first = body
@@ -207,7 +186,6 @@ pub fn detect_diagram_kind(source: &str) -> Option<DiagramKind> {
     }
 }
 
-/// Render a Mermaid diagram source into `MermaidArt`.
 pub fn render_mermaid(source: &str, config: &MermaidConfig) -> Result<MermaidArt, MermaidError> {
     let body = strip_frontmatter(source);
     let first = body
@@ -225,7 +203,6 @@ pub fn render_mermaid(source: &str, config: &MermaidConfig) -> Result<MermaidArt
     }
 }
 
-/// Standalone `MarkdownHooks` adapter rendering ` ```mermaid ` blocks into themed `StyledRow`s.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MermaidMarkdownHooks {
     pub config: MermaidHookConfig,
@@ -255,7 +232,6 @@ pub fn render_mermaid_rows(
         Err(_) => return None,
     };
 
-    // Warnings come first: a diagram with warnings stays unrendered once finalized.
     if !cfg.is_streaming && !art.warnings.is_empty() {
         let suffix = if art.warnings.len() > 1 {
             format!(" (+{} more)", art.warnings.len() - 1)
@@ -266,7 +242,6 @@ pub fn render_mermaid_rows(
         return Some(render_fallback_with_warning(source, avail_width, theme, &cfg.code_indent, &warning));
     }
 
-    // Width overflow check: show raw source + warning when finalized, or raw source while streaming.
     if art.width > avail_width {
         if cfg.is_streaming {
             return None;
@@ -368,7 +343,6 @@ fn render_fallback_with_warning(
         RowBreakKind::HardNewline,
     ));
 
-    // Warning line is decorative so copying the code block never includes the warning banner.
     let warn_opts = WrapOptions {
         first_prefix: Vec::new(),
         continuation_prefix: Vec::new(),
@@ -404,7 +378,6 @@ flowchart TD
         assert!(text.contains("HTTP") && text.contains("Yes") && text.contains("No"), "{text}");
         assert!(text.contains('▼'), "expected downward arrows:\n{text}");
 
-        // Verify LR, RL, and BT all render cleanly without panics.
         for dir in [Direction::Lr, Direction::Rl, Direction::Bt] {
             let cfg = MermaidConfig {
                 direction: Some(dir),
@@ -495,7 +468,6 @@ erDiagram
         let src = "graph LR\n  Alpha[First Step] --> Beta[Second Step]\n";
         let md = format!("Intro\n\n```mermaid\n{src}```\n\nOutro\n");
 
-        // Wide viewport renders diagram and copies clean original Mermaid source without box chars!
         let wide_rows = render_markdown(&md, 80, &theme, &MarkdownOptions::default(), &hooks);
         let wide_plain: String = wide_rows.iter().map(StyledRow::plain_text).collect::<Vec<_>>().join("\n");
         assert!(wide_plain.contains("First Step") && wide_plain.contains("┌"), "{wide_plain}");
@@ -504,7 +476,6 @@ erDiagram
         assert!(copied.contains("Alpha[First Step] --> Beta[Second Step]"), "{copied}");
         assert!(!copied.contains('┌') && !copied.contains('│'), "box chrome leaked into copy: {copied:?}");
 
-        // Narrow viewport triggers graceful width-overflow fallback + warning banner (excluded from copy!).
         let narrow_rows = render_markdown(&md, 20, &theme, &MarkdownOptions::default(), &hooks);
         let narrow_plain: String = narrow_rows.iter().map(StyledRow::plain_text).collect::<Vec<_>>().join(" ");
         assert!(narrow_plain.contains("Mermaid diagram not") && narrow_plain.contains("needs"), "{narrow_plain}");
@@ -516,7 +487,6 @@ erDiagram
 
     #[test]
     fn non_ascii_cjk_node_and_participant_ids_never_panic_on_utf8_boundaries() {
-        // 3-byte UTF-8 CJK IDs hit byte lengths 5/6/8/9 in keyword checks (class/style/note /title /etc.).
         let flow = "flowchart LR\n用户[客户端] -->|请求| 服务[后端]\n服务 -->|响应| 数据库\n";
         let f_art = render_mermaid(flow, &MermaidConfig::default()).unwrap();
         let f_txt = f_art.plain.join("\n");

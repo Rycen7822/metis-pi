@@ -1,6 +1,3 @@
-//! Translation bridge between `metis-tui-tty` terminal sequences/mouse events and
-//! `metis-tui-widgets` normalized `KeyEvent`/`MouseEvent` types.
-
 use metis_tui_tty::keys::{KeyContext, decode_printable_key, parse_key};
 use metis_tui_tty::mouse::{MouseAction, MouseButton as TtyMouseButton, MouseEvent as TtyMouseEvent};
 use metis_tui_widgets::{
@@ -19,7 +16,6 @@ pub fn extract_plain_char(seq: &str) -> Option<char> {
     if ch.is_control() { None } else { Some(ch) }
 }
 
-/// Convert a decoded `metis-tui-tty` input sequence into a `metis-tui-widgets::KeyEvent`.
 pub fn tty_seq_to_widget_key(seq: &str, ctx: KeyContext) -> Option<KeyEvent> {
     if seq.is_empty() {
         return None;
@@ -113,7 +109,6 @@ fn parse_key_id_to_widget_key(id: &str, raw_seq: &str) -> Option<KeyEvent> {
     Some(KeyEvent::new(code, modifiers))
 }
 
-/// Convert a `metis-tui-tty` mouse event into a `metis-tui-widgets::MouseEvent`.
 pub fn tty_mouse_to_widget_mouse(
     ev: TtyMouseEvent,
     kind_override: Option<MouseKind>,

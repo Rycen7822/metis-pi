@@ -185,11 +185,6 @@ function toContextUsage(raw: unknown): ContextUsageTelemetry | undefined {
 	return { tokens, contextWindow, percent, source: "host" };
 }
 
-/**
- * Pure-data Appearance & Activity telemetry bridge for `mode: "native-ui"`.
- * Emits footer telemetry, working phase, interaction summaries, safety notices, and tool/codemode
- * metadata WITHOUT importing `@earendil-works/pi-tui` or installing ANY prototype monkey-patches.
- */
 export class AppearanceMetricsBridge implements MetisBridge {
 	readonly id = APPEARANCE_BRIDGE_ID;
 
@@ -386,7 +381,6 @@ export class AppearanceMetricsBridge implements MetisBridge {
 			this.metrics.recordUsage(key, sanitized, identified ? identified.identified : false);
 			this.ledger.confirm(key, usage);
 
-			// Pure event-driven throughput estimate without AssistantMessageEventStream prototype hook.
 			const explicitDuration = finitePositive(message.durationMs);
 			const elapsed = explicitDuration ?? (this.turnStartedAt !== undefined ? this.now() - this.turnStartedAt : undefined);
 			const outputTokens = sanitized.output;

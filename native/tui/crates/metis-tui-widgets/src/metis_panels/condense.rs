@@ -1,5 +1,3 @@
-//! `/pruner` structured form modal (`CondenseFormModal`) and live progress widget (`CondenseProgressWidget`).
-
 use metis_tui_render::{
     CellBuffer, Rect, RowBreakKind, SanitizeMode, StyledRow, StyledSpan, Theme, ThemeToken,
     sanitize_untrusted, truncate_to_width,
@@ -228,7 +226,6 @@ impl CondenseFormModal {
     }
 }
 
-/// Live compact progress widget for active `/pruner` condensing operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CondenseProgressWidget {
     pub active: bool,

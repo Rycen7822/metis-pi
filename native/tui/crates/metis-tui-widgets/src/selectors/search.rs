@@ -1,5 +1,3 @@
-//! Whitespace-normalized transcript search (`Ctrl+Shift+F` `SearchOverlay`).
-
 use metis_tui_render::{CellBuffer, Rect, SearchMatch, StyledRow, Theme, ThemeToken, display_width};
 
 use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
@@ -28,7 +26,6 @@ pub fn normalize_search_whitespace(input: &str) -> String {
     out
 }
 
-/// Find whitespace-normalized matches across rendered `StyledRow`s with exact column spans.
 pub fn find_normalized_matches(rows: &[StyledRow], query: &str) -> Vec<SearchMatch> {
     let norm_query = normalize_search_whitespace(query);
     if norm_query.is_empty() {
@@ -121,7 +118,6 @@ impl SearchOverlay {
         }
     }
 
-    /// Re-run whitespace-normalized search against `rows`.
     pub fn update_matches(&mut self, rows: &[StyledRow]) {
         self.matches = find_normalized_matches(rows, self.query.text());
         if self.matches.is_empty() || self.current_index >= self.matches.len() {

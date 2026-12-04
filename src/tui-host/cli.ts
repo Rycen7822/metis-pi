@@ -1,12 +1,4 @@
 #!/usr/bin/env node
-/**
- * Standalone release-paired Node headless host CLI entrypoint (`metis-tui-host.mjs`).
- *
- * Resolves the paired `@earendil-works/pi-coding-agent` native-host module strictly from
- * the same release directory first (zero `@earendil-works/pi-tui` loaded), routes all
- * pre-session trust/fork/cwd/resume prompts over IPC fail-closed, and adapts
- * `AgentSessionRuntime` to `NativeHostServer`.
- */
 import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -127,7 +119,6 @@ class UnsupportedControlOpError extends Error {
 	}
 }
 
-/** Resolve the paired Pi SDK native-host module strictly from the release layout first. */
 export function resolvePairedPiNativeHostUrl(baseUrl: string = import.meta.url): string | undefined {
 	const candidates = [
 		new URL("../@earendil-works/pi-coding-agent/dist/modes/native-host/index.js", baseUrl),
@@ -444,7 +435,6 @@ export function adaptRuntimeToAdapter(
 			};
 			void session.prompt(req.text, Object.keys(promptOptions).length > 0 ? promptOptions : undefined).catch(
 				(error: unknown) => {
-					// Emit terminal error settle if prompt rejected before agent_end so TUI never hangs.
 					if (currentRunId !== runId) return;
 					currentRunId = undefined;
 					emitEvent({

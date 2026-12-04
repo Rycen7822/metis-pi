@@ -1,5 +1,3 @@
-//! Clean-room parsers and box-drawing renderers for Mermaid `classDiagram` and `erDiagram`.
-
 use std::collections::HashMap;
 
 use metis_tui_render::display_width;
@@ -7,10 +5,6 @@ use metis_tui_render::display_width;
 use super::canvas::{ArrowHead, CellRole, DiagramCanvas, FrameStyle, LineStyle, MermaidArt, normalize_label};
 use super::graph_layout::{PlacedBox, assign_layers, outer_right_route, vertical_adjacent_route};
 use super::{DiagramKind, MermaidConfig, MermaidError, strip_prefix_ci};
-
-// ---------------------------------------------------------------------------
-// Shared Compartmented Box Graph (used by Class & ER diagrams)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 struct BoxEntity {
@@ -35,7 +29,7 @@ fn measure_box(e: &BoxEntity) -> (usize, usize) {
     let mut rows = e.header_lines.len().max(1);
     for sec in &e.sections {
         if !sec.is_empty() {
-            rows += 1 + sec.len(); // divider + rows
+            rows += 1 + sec.len();
             for line in sec {
                 max_w = max_w.max(display_width(line));
             }
@@ -175,10 +169,6 @@ fn layout_and_render_boxes(
     canvas.to_art(kind, warnings)
 }
 
-// ---------------------------------------------------------------------------
-// Class Diagram Parser
-// ---------------------------------------------------------------------------
-
 struct ClassDef {
     name: String,
     stereotype: Option<String>,
@@ -201,7 +191,6 @@ fn ensure_class(classes: &mut Vec<ClassDef>, map: &mut HashMap<String, usize>, n
     idx
 }
 
-/// Render a `classDiagram` Mermaid source.
 pub fn render_class(source: &str, config: &MermaidConfig) -> Result<MermaidArt, MermaidError> {
     let mut classes: Vec<ClassDef> = Vec::new();
     let mut map: HashMap<String, usize> = HashMap::new();
@@ -245,7 +234,6 @@ pub fn render_class(source: &str, config: &MermaidConfig) -> Result<MermaidArt, 
             continue;
         }
 
-        // Annotation: `<<interface>> Foo`
         if line.starts_with("<<")
             && let Some(end_ann) = line.find(">>")
         {
@@ -258,7 +246,6 @@ pub fn render_class(source: &str, config: &MermaidConfig) -> Result<MermaidArt, 
             continue;
         }
 
-        // Class declaration: `class Foo {` or `class Foo`
         if let Some(rest) = strip_prefix_ci(line, "class ") {
             let opens_block = rest.ends_with('{');
             let body = rest.trim_end_matches('{').trim();
@@ -272,13 +259,11 @@ pub fn render_class(source: &str, config: &MermaidConfig) -> Result<MermaidArt, 
             continue;
         }
 
-        // Relationship line.
         if let Some(rel) = parse_class_relation(line, &mut classes, &mut map) {
             relations.push(rel);
             continue;
         }
 
-        // Inline member: `ClassName : +int id`
         if let Some(colon) = line.find(':') {
             let lhs = line[..colon].trim();
             let member = line[colon + 1..].trim();
@@ -422,10 +407,6 @@ fn split_class_card(side: &str, card_on_right: bool) -> (&str, Option<String>) {
     (side.trim(), None)
 }
 
-// ---------------------------------------------------------------------------
-// ER Diagram Parser
-// ---------------------------------------------------------------------------
-
 fn ensure_entity(
     entities: &mut Vec<BoxEntity>,
     map: &mut HashMap<String, usize>,
@@ -443,7 +424,6 @@ fn ensure_entity(
     idx
 }
 
-/// Render an `erDiagram` Mermaid source.
 pub fn render_er(source: &str, config: &MermaidConfig) -> Result<MermaidArt, MermaidError> {
     let mut entities: Vec<BoxEntity> = Vec::new();
     let mut map: HashMap<String, usize> = HashMap::new();
@@ -484,7 +464,6 @@ pub fn render_er(source: &str, config: &MermaidConfig) -> Result<MermaidArt, Mer
             relations.push(rel);
             continue;
         }
-        // Bare entity declaration (single identifier).
         if !line.contains(char::is_whitespace) && !line.contains(':') {
             ensure_entity(&mut entities, &mut map, line.trim_matches('"'));
             continue;

@@ -1,6 +1,3 @@
-//! Top-level application state reducer connecting wire protocol envelopes to `DocStore`,
-//! session lifecycle epochs, chrome indicators, and modal/overlay side effects.
-
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -25,7 +22,6 @@ use crate::panels::{
 
 const MAX_NOTIFICATIONS: usize = 8;
 
-/// Backend lifecycle state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
     Connecting,
@@ -57,7 +53,6 @@ impl ConnectionState {
     }
 }
 
-/// Toast notification shown above footer / dock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToastNotification {
     pub level: NotifyLevel,
@@ -70,7 +65,6 @@ pub struct WorkingState {
     pub message: Option<String>,
 }
 
-/// Side effects emitted by `AppStore::reduce_envelope` for the app shell to execute.
 #[derive(Debug, Clone)]
 pub enum StoreEffect {
     OpenBootDecision(BootDecisionPayload),
@@ -94,7 +88,6 @@ pub enum StoreEffect {
     SetTerminalTitle(String),
 }
 
-/// Pure application reducer state (independent of TTY/socket I/O).
 #[derive(Debug)]
 pub struct AppStore {
     pub doc: DocStore,
@@ -281,7 +274,6 @@ impl AppStore {
         self.working_indicator.tick()
     }
 
-    /// Transition into disconnected read-only copyable mode on unexpected host EOF.
     pub fn mark_disconnected(&mut self, reason: String, diagnostics: String) {
         self.active_run_id = None;
         self.stopping_run = false;
@@ -297,12 +289,10 @@ impl AppStore {
         );
     }
 
-    /// Reduce an incoming host protocol envelope into state updates and emitted side effects.
     pub fn reduce_envelope(&mut self, env: WireEnvelope) -> Vec<StoreEffect> {
         let mut effects = Vec::new();
         let req_id = env.id.clone();
 
-        // Buffer live tail data events while initial history.open is in flight so zero events drop.
         if self.doc.awaiting_initial_open()
             && env.lane == Lane::Data
             && matches!(
@@ -380,7 +370,6 @@ impl AppStore {
                 effects.push(StoreEffect::HandleTreeChildren(tree));
             }
             Message::RunStarted(p) => {
-                // Reject stale RunStarted from a previous session after SessionReplaced (#55.5).
                 if let Some(snap) = self.doc.snapshot()
                     && snap.session_id != p.session_id
                 {
@@ -643,7 +632,6 @@ impl AppStore {
         effects
     }
 
-    /// Record a user-submitted prompt locally as a visible transcript entry once accepted.
     pub fn record_user_prompt(&mut self, id: String, text: String) {
         self.doc.push_local_entry(id, EntryKind::User, text, false);
         self.doc.jump_to_bottom();
@@ -813,7 +801,6 @@ mod tests {
         assert!(reset_fx.iter().any(|e| matches!(e, StoreEffect::AckDataReset { through_seq: Some(42) })));
         assert!(reset_fx.iter().any(|e| matches!(e, StoreEffect::RequestHistoryOpen { .. })));
 
-        // Session replacement bumps epoch and clears queues.
         store.pending_steering.push("steer".into());
         let rep_fx = store.reduce_envelope(WireEnvelope::control(
             None,
@@ -828,7 +815,6 @@ mod tests {
         assert!(store.pending_steering.is_empty());
         assert!(rep_fx.iter().any(|e| matches!(e, StoreEffect::RequestHistoryOpen { .. })));
 
-        // Regression test (#55.5): stale RunStarted and Before page for old session s1 are rejected!
         let open_req = "hopen-s2".to_string();
         let _ = store.doc.register_page_request(open_req.clone(), crate::history::PageDirection::Initial);
         let _ = store.reduce_envelope(WireEnvelope::data(

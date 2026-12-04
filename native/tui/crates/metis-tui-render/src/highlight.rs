@@ -1,14 +1,9 @@
-//! Pure-Rust syntax highlighting powered by `syntect` (`default-fancy`,
-//! zero C/oniguruma dependencies), mapping TextMate scopes directly onto
-//! active Metis theme `syntax*` semantic tokens.
-
 use crate::provenance::StyledSpan;
 use crate::text::{SanitizeMode, sanitize_untrusted};
 use crate::theme::{Style, Theme, ThemeToken};
 use std::sync::OnceLock;
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
-/// Guardrails preventing pathological CPU/memory use on huge generated files.
 pub const MAX_HIGHLIGHT_BYTES: usize = 512 * 1024;
 pub const MAX_HIGHLIGHT_LINES: usize = 10_000;
 pub const MAX_HIGHLIGHT_LINE_BYTES: usize = 4 * 1024;
@@ -29,7 +24,6 @@ pub fn find_syntax(lang: &str) -> Option<&'static SyntaxReference> {
     if let Some(syn) = ss.find_syntax_by_token(trimmed) {
         return Some(syn);
     }
-    // Common fence/extension aliases mapped onto syntect's default grammar set.
     let lower = trimmed.to_ascii_lowercase();
     let alias = match lower.as_str() {
         "rs" | "rust" => "rs",
@@ -49,7 +43,6 @@ pub fn find_syntax(lang: &str) -> Option<&'static SyntaxReference> {
     ss.find_syntax_by_token(alias)
 }
 
-/// Return true if input exceeds safe highlighting guardrails.
 pub fn exceeds_highlight_limits(lines: &[&str]) -> bool {
     if lines.len() > MAX_HIGHLIGHT_LINES {
         return true;
@@ -170,7 +163,6 @@ fn push_merged_span(spans: &mut Vec<StyledSpan>, text: &str, style: Style) {
     }
 }
 
-/// Map the active TextMate `ScopeStack` (innermost scope first) to Metis `syntax*` theme colors.
 fn style_for_scopes(scopes: &[Scope], theme: &Theme, base_style: Style) -> Style {
     for scope in scopes.iter().rev() {
         let name = scope.build_string();
@@ -245,12 +237,10 @@ mod tests {
         let lines = highlight_code(code, Some("rust"), &theme, Style::new());
         assert_eq!(lines.len(), 6);
 
-        // Both lines of the multiline block comment must carry SyntaxComment color.
         let comment_color = theme.color(ThemeToken::SyntaxComment);
         assert!(lines[0].iter().any(|s| s.text.contains("block") && s.style.fg == comment_color));
         assert!(lines[1].iter().any(|s| s.text.contains("comment") && s.style.fg == comment_color));
 
-        // Keyword `fn` / `let` and string `"hi"` and number `42` map to theme tokens.
         assert!(lines[2]
             .iter()
             .any(|s| s.text.contains("fn") && s.style.fg == theme.color(ThemeToken::SyntaxKeyword)));

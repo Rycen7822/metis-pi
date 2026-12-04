@@ -1,6 +1,3 @@
-//! Core terminal rendering, text layout, semantic copy provenance, theme,
-//! streaming Markdown, syntax highlighting, and diff crate for Metis TUI.
-
 pub mod canvas;
 pub mod diff;
 pub mod highlight;
@@ -58,18 +55,15 @@ mod integration_tests {
 
         let emitter = DiffEmitter::default();
         let ansi = emitter.emit(None, &buf);
-        // Terminal output gets U+FE0E for ✔ and ⚠ so emoji fonts don't overlap adjacent cells.
         assert!(ansi.contains("✔\u{FE0E}"));
         assert!(ansi.contains("⚠\u{FE0E}"));
 
-        // Semantic copy stays byte-exact WITHOUT U+FE0E and WITHOUT code fences/margins!
         let copied_status = SelectionExtractor::extract(&rows, SelectionRange::new(0, 0, 0, 40));
         assert_eq!(copied_status.as_deref(), Some("Status: ✔ ok and ⚠ warn"));
 
         let copied_code = SelectionExtractor::extract(&rows, SelectionRange::new(2, 0, rows.len() - 1, 40));
         assert_eq!(copied_code.as_deref(), Some("fn hi() {\n    println!(\"ok\");\n}"));
 
-        // Verify emitted ANSI renders cleanly through vt100 virtual terminal.
         let mut vt = vt100::Parser::new(rows.len() as u16, 40, 0);
         vt.process(ansi.as_bytes());
         let screen_contents = vt.screen().contents();

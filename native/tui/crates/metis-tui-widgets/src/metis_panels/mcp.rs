@@ -1,5 +1,3 @@
-//! Pi built-in `/mcp` native management overlay (`McpPanel`).
-
 use metis_tui_render::{CellBuffer, Rect, SanitizeMode, Theme, ThemeToken, display_width, sanitize_untrusted};
 
 use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind};
@@ -58,7 +56,6 @@ enum McpHit {
     Refresh,
 }
 
-/// Pi built-in `/mcp` native management overlay.
 #[derive(Debug, Clone)]
 pub struct McpPanel {
     pub servers: Vec<McpServerItem>,

@@ -1,6 +1,3 @@
-//! Floating modal and overlay stack with strict focus priority:
-//! `BootDecision / Login / DecisionModal > OverlayView > ActiveSelection > Autocomplete > Composer`.
-//!
 //! Enforces fail-closed semantics on security/trust/permission decisions and masks secret inputs
 //! from display, debug logs, and composer history.
 
@@ -35,7 +32,6 @@ pub enum FocusTarget {
     BootModal,
 }
 
-/// Active Pi built-in interactive selector / modal rendered centered over the workspace.
 #[derive(Debug, Clone)]
 pub enum ActiveSelector {
     Model(ModelSelector),
@@ -171,7 +167,6 @@ impl LoginModal {
         self.secret_buf.is_empty()
     }
 
-    /// Take the secret value for secure transmission to the host and wipe the local buffer.
     pub fn take_secret(&mut self) -> String {
         std::mem::take(&mut self.secret_buf)
     }
@@ -181,8 +176,6 @@ impl LoginModal {
     }
 }
 
-/// Interactive runtime `decision.open` modal covering `permission`, `select`, `confirm`,
-/// `input`, `editor`, `form`, and `questionnaire`.
 #[derive(Clone)]
 pub struct DecisionModal {
     pub payload: DecisionOpenPayload,
@@ -257,7 +250,6 @@ impl DecisionModal {
         Self {
             payload,
             selected_option: 0,
-            // Always default permission/confirm dialogs to false (fail-closed!).
             confirm_yes: false,
             text_input,
             active_field: 0,
@@ -374,7 +366,6 @@ impl DecisionModal {
         }
     }
 
-    /// Submit the modal decision, returning `Ok(reply)` or `Err(validation_message)`.
     pub fn submit(&mut self) -> Result<DecisionReplyPayload, String> {
         if self.is_form_like() {
             let mut map = Map::new();
@@ -460,7 +451,6 @@ impl DecisionModal {
     }
 }
 
-/// Floating native overlay view (`btw`, `agents`, `goal`, `bg_shell`, `mcp`).
 #[derive(Debug, Clone)]
 pub struct NativeOverlayView {
     pub view_id: String,
@@ -511,7 +501,6 @@ impl NativeOverlayView {
     }
 }
 
-/// Coordinated modal & overlay stack providing deterministic focus resolution.
 #[derive(Debug, Default)]
 pub struct ModalStack {
     pub boot: Option<BootDecisionModal>,
@@ -625,7 +614,6 @@ impl ModalStack {
         self.decisions.clear();
         self.selector = None;
         self.overlays.clear();
-        // Keep `search` available so transcript remains copyable & searchable.
     }
 }
 
@@ -785,14 +773,62 @@ mod tests {
             cancellable: true,
         });
 
-        // Required secret field empty -> validation error.
         assert!(modal.submit().is_err());
         modal.push_char('a');
         modal.push_char('b');
         assert_eq!(modal.display_value_for_field(0, &modal.payload.fields[0]), "••");
         modal.next_field();
-        modal.move_down(); // select "safe"
+        modal.move_down();
         let reply = modal.submit().expect("valid form");
         assert_eq!(reply.values.unwrap(), serde_json::json!({"token": "ab", "mode": "safe"}));
+    }
+
+    #[test]
+    fn permission_and_confirm_modals_default_fail_closed_false() {
+        for kind in [DecisionKind::Permission, DecisionKind::Confirm] {
+            let mut modal = DecisionModal::new(DecisionOpenPayload {
+                request_id: "d-confirm".into(),
+                kind,
+                title: "Approve?".into(),
+                message: None,
+                options: Vec::new(),
+                fields: Vec::new(),
+                prefill: None,
+                placeholder: None,
+                deadline_ms: None,
+                blocked_kind: BlockedKind::Permission,
+                cancellable: true,
+            });
+            assert!(!modal.confirm_yes);
+            let reply = modal.submit().expect("confirm submit");
+            assert_eq!(reply.confirmed, Some(false));
+        }
+    }
+
+    #[test]
+    fn clear_on_disconnect_clears_interactive_modals_but_keeps_search() {
+        let mut stack = ModalStack::default();
+        stack.decisions.push(DecisionModal::new(DecisionOpenPayload {
+            request_id: "d-1".into(),
+            kind: DecisionKind::Confirm,
+            title: "Continue".into(),
+            message: None,
+            options: Vec::new(),
+            fields: Vec::new(),
+            prefill: None,
+            placeholder: None,
+            deadline_ms: None,
+            blocked_kind: BlockedKind::Permission,
+            cancellable: true,
+        }));
+        stack.search = Some(SearchOverlay::default());
+
+        stack.clear_on_disconnect();
+        assert!(stack.decisions.is_empty());
+        assert!(stack.boot.is_none());
+        assert!(stack.login.is_none());
+        assert!(stack.selector.is_none());
+        assert!(stack.overlays.is_empty());
+        assert!(stack.search.is_some());
     }
 }

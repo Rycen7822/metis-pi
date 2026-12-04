@@ -1,7 +1,3 @@
-//! Multi-line `Composer` with grapheme cursor, word navigation, large-paste folding + atomic
-//! backspace renumbering, fish-style undo stack, Emacs kill ring, 100-entry history, sticky
-//! column vertical navigation, `\`+Enter newlines, and `/` + `@` autocomplete UTF-16 bridge.
-
 use std::collections::VecDeque;
 
 use metis_tui_protocol::{
@@ -18,7 +14,6 @@ pub const MAX_HISTORY_ENTRIES: usize = 100;
 pub const MAX_KILL_RING_ENTRIES: usize = 32;
 const MAX_UNDO_ENTRIES: usize = 200;
 
-/// Stored original payload behind a folded `[paste #N +L lines]` marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoldedPaste {
     pub id: usize,
@@ -62,14 +57,12 @@ enum LastAction {
     Yank { start: usize, end: usize, ring_index: usize },
 }
 
-/// Result of pressing plain `Enter` in the composer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnterOutcome {
     InsertedNewline,
     Submit(String),
 }
 
-/// Active `/` or `@` autocomplete popup menu bound to `draft_rev`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutocompleteMenu {
     pub draft_rev: u64,
@@ -104,7 +97,6 @@ impl AutocompleteMenu {
     }
 }
 
-/// Convert a UTF-8 byte offset within `line` into a UTF-16 code unit column (matching JS strings).
 pub fn utf8_byte_to_utf16_col(line: &str, byte_offset: usize) -> u32 {
     let mut clamped = byte_offset.min(line.len());
     while clamped > 0 && !line.is_char_boundary(clamped) {
@@ -113,7 +105,6 @@ pub fn utf8_byte_to_utf16_col(line: &str, byte_offset: usize) -> u32 {
     line[..clamped].encode_utf16().count() as u32
 }
 
-/// Convert a UTF-16 code unit column within `line` back into a valid UTF-8 byte offset.
 pub fn utf16_col_to_utf8_byte(line: &str, utf16_col: u32) -> usize {
     let mut units = 0u32;
     for (byte_idx, ch) in line.char_indices() {
@@ -125,7 +116,6 @@ pub fn utf16_col_to_utf8_byte(line: &str, utf16_col: u32) -> usize {
     line.len()
 }
 
-/// Pure multi-line prompt composer with Emacs kill ring, fish-style undo, paste folding, and history.
 #[derive(Debug, Clone)]
 pub struct Composer {
     buffer: String,
@@ -204,7 +194,6 @@ impl Composer {
         }
     }
 
-    /// Build protocol `AttachmentRef`s for all currently attached pasted images.
     pub fn build_attachment_refs(&self) -> Vec<AttachmentRef> {
         self.attached_images
             .iter()
@@ -219,7 +208,6 @@ impl Composer {
             .collect()
     }
 
-    /// Take attached pasted images upon accepted submission.
     pub fn take_attached_images(&mut self) -> Vec<PastedImageFile> {
         std::mem::take(&mut self.attached_images)
     }
@@ -263,7 +251,6 @@ impl Composer {
         self.bump_rev();
     }
 
-    /// Replace the entire draft (e.g. after external `$EDITOR` or host `editor.set_text`).
     pub fn set_text(&mut self, text: String) {
         self.push_undo_snapshot();
         self.buffer = text;
@@ -283,7 +270,6 @@ impl Composer {
         self.reset_transient_edit_state();
     }
 
-    /// Clear the draft after submitting without pushing an undo frame.
     pub fn reset_after_submit(&mut self, submitted_text: &str) {
         self.record_history(submitted_text);
         self.buffer.clear();
@@ -294,7 +280,6 @@ impl Composer {
         self.reset_transient_edit_state();
     }
 
-    /// Insert a single typed character or grapheme (coalesced in fish-style undo).
     pub fn insert_char(&mut self, ch: char) {
         let next_kind = if ch.is_whitespace() {
             EditCoalesceKind::SpaceChar
@@ -314,7 +299,6 @@ impl Composer {
         self.bump_rev();
     }
 
-    /// Insert an explicit newline (`Shift+Enter`, `Alt+Enter`, `Ctrl+J`).
     pub fn insert_newline(&mut self) {
         self.push_undo_snapshot();
         self.coalesce_kind = EditCoalesceKind::None;
@@ -459,7 +443,6 @@ impl Composer {
         }
     }
 
-    /// Move cursor to start of current logical line (`Ctrl+A` / `Home`).
     pub fn move_line_start(&mut self) {
         self.coalesce_kind = EditCoalesceKind::None;
         self.last_action = LastAction::Other;
@@ -467,7 +450,6 @@ impl Composer {
         self.cursor = self.current_line_start();
     }
 
-    /// Move cursor to end of current logical line (`Ctrl+E` / `End`).
     pub fn move_line_end(&mut self) {
         self.coalesce_kind = EditCoalesceKind::None;
         self.last_action = LastAction::Other;
@@ -475,7 +457,6 @@ impl Composer {
         self.cursor = self.current_line_end();
     }
 
-    /// Move cursor backward by one word (`Alt+B` / `Ctrl+Left`).
     pub fn move_word_left(&mut self) {
         self.coalesce_kind = EditCoalesceKind::None;
         self.last_action = LastAction::Other;
@@ -484,7 +465,6 @@ impl Composer {
         self.snap_cursor_out_of_marker(false);
     }
 
-    /// Move cursor forward by one word (`Alt+F` / `Ctrl+Right`).
     pub fn move_word_right(&mut self) {
         self.coalesce_kind = EditCoalesceKind::None;
         self.last_action = LastAction::Other;
@@ -568,7 +548,6 @@ impl Composer {
         self.kill_range(start, self.cursor, false);
     }
 
-    /// Emacs `Ctrl+W` / `Alt+Backspace`: kill previous word into kill ring.
     pub fn kill_word_backward(&mut self) {
         if self.cursor == 0 {
             return;
@@ -584,7 +563,6 @@ impl Composer {
         }
     }
 
-    /// Emacs `Alt+D`: kill next word into kill ring.
     pub fn kill_word_forward(&mut self) {
         if self.cursor >= self.buffer.len() {
             return;
@@ -600,7 +578,6 @@ impl Composer {
         }
     }
 
-    /// Emacs `Ctrl+Y`: yank most recent kill-ring entry at cursor.
     pub fn yank(&mut self) {
         let Some(text) = self.kill_ring.front().cloned() else {
             return;
@@ -643,7 +620,6 @@ impl Composer {
         true
     }
 
-    /// Fish-style undo (`Ctrl+_` / `Ctrl+-`).
     pub fn undo(&mut self) -> bool {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
@@ -658,7 +634,6 @@ impl Composer {
         true
     }
 
-    /// Redo the last undone edit.
     pub fn redo(&mut self) -> bool {
         let Some(next) = self.redo_stack.pop() else {
             return false;
@@ -673,7 +648,6 @@ impl Composer {
         true
     }
 
-    /// Record a submitted prompt into the bounded 100-entry history ring.
     pub fn record_history(&mut self, text: &str) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -688,7 +662,6 @@ impl Composer {
         self.history.push_back(text.to_string());
     }
 
-    /// Navigate to an older prompt in history.
     pub fn history_prev(&mut self) -> bool {
         if self.history.is_empty() {
             return false;
@@ -711,7 +684,6 @@ impl Composer {
         true
     }
 
-    /// Navigate forward in history back toward the live draft.
     pub fn history_next(&mut self) -> bool {
         let Some(cur) = self.history_cursor else {
             return false;
@@ -750,7 +722,6 @@ impl Composer {
         }
     }
 
-    /// Build a `CompletionQueryPayload` if the cursor sits on a `/` command or `@mention` trigger.
     pub fn detect_completion_query(&self, session_epoch: u64) -> Option<CompletionQueryPayload> {
         let line_start = self.current_line_start();
         let line_end = self.current_line_end();
@@ -759,7 +730,6 @@ impl Composer {
         let before = &line[..cursor_in_line];
         let utf16_cursor = utf8_byte_to_utf16_col(line, cursor_in_line);
 
-        // Leading `/` slash command on line 0.
         if line_start == 0 && before.starts_with('/') {
             let (trigger, prefix) = if let Some(space_pos) = before.find(char::is_whitespace) {
                 let ws_len = before[space_pos..].chars().next().map_or(1, char::len_utf8);
@@ -782,7 +752,6 @@ impl Composer {
             });
         }
 
-        // `@mention` token immediately before cursor.
         let token_start = before
             .rfind(char::is_whitespace)
             .map_or(0, |ws| ws + before[ws..].chars().next().map_or(1, char::len_utf8));
@@ -823,7 +792,6 @@ impl Composer {
         true
     }
 
-    /// Accept the currently selected autocomplete item, translating UTF-16 or UTF-8 column bounds.
     pub fn accept_completion(&mut self) -> bool {
         let Some(menu) = self.autocomplete.take() else {
             return false;
@@ -871,7 +839,7 @@ impl Composer {
 
         for (line_idx, logical) in self.buffer.split('\n').enumerate() {
             if line_idx > 0 {
-                offset += 1; // '\n'
+                offset += 1;
             }
             let line_end = offset + logical.len();
             let mut cur_line = String::new();
@@ -923,7 +891,6 @@ impl Composer {
         (visual_lines, cursor_row, cursor_col)
     }
 
-    /// Locate all active paste marker byte spans in `self.buffer`.
     pub fn marker_spans(&self) -> Vec<MarkerSpan> {
         let mut spans = Vec::new();
         let mut search_from = 0usize;
@@ -965,9 +932,7 @@ impl Composer {
         }
     }
 
-    /// Renumber surviving paste markers sequentially `#1, #2, ...` in buffer order, keeping cursor aligned.
     fn renumber_pastes(&mut self) {
-        // Order stored pastes by their current appearance in the buffer.
         let mut positioned: Vec<(usize, usize, FoldedPaste)> = Vec::new();
         for paste in self.pastes.drain(..) {
             let marker = paste.marker();
@@ -1112,7 +1077,6 @@ impl Composer {
             iter.next();
         }
         if start == pos {
-            // Only non-word characters preceded cursor: jump to start of that run.
             slice
                 .char_indices()
                 .rev()
@@ -1182,10 +1146,9 @@ mod tests {
         assert_eq!(c.text(), "[paste #1 +12 lines] [paste #2 +1 lines]");
         assert_eq!(c.expand_text(), format!("{big1} {big2}"));
 
-        // Move left across marker #2 atomically, then delete marker #1 -> marker #2 renumbers to #1!
-        c.move_left(); // jumps to start of [paste #2 +1 lines]
-        c.move_left(); // before space
-        c.backspace(); // atomically deletes [paste #1 +12 lines] and renumbers remaining marker!
+        c.move_left();
+        c.move_left();
+        c.backspace();
         assert_eq!(c.text(), " [paste #1 +1 lines]");
         assert_eq!(c.expand_text(), format!(" {big2}"));
     }
@@ -1196,13 +1159,11 @@ mod tests {
         for ch in "hello world".chars() {
             c.insert_char(ch);
         }
-        // Undo coalesced word "world".
         assert!(c.undo());
         assert_eq!(c.text(), "hello ");
         assert!(c.redo());
         assert_eq!(c.text(), "hello world");
 
-        // Kill word backward ("world"), move to start, kill to line end ("hello "), then yank + yank_pop.
         c.kill_word_backward();
         assert_eq!(c.text(), "hello ");
         c.move_line_start();
@@ -1213,7 +1174,6 @@ mod tests {
         assert!(c.yank_pop());
         assert_eq!(c.text(), "world");
 
-        // Backslash + Enter inserts newline instead of submitting.
         c.insert_char('\\');
         assert_eq!(c.handle_enter(), EnterOutcome::InsertedNewline);
         assert_eq!(c.text(), "world\n");
@@ -1239,14 +1199,13 @@ mod tests {
         assert!(c.move_down());
         assert_eq!(c.text(), "unsent");
 
-        // Sticky column across short middle line.
         c.set_text("abcdef\nx\n123456".into());
         c.move_line_start();
         for _ in 0..4 {
             c.move_right();
         }
-        assert!(c.move_up()); // moves onto "x" (col 1)
-        assert!(c.move_up()); // restores sticky col 4 on "abcdef" -> index 4 ('e')
+        assert!(c.move_up());
+        assert!(c.move_up());
         assert_eq!(c.cursor(), 4);
     }
 
@@ -1258,10 +1217,8 @@ mod tests {
         assert_eq!(query.trigger, CompletionTrigger::Mention);
         assert_eq!(query.coord_unit, CoordUnit::Utf16CodeUnit);
         assert_eq!(query.prefix, "src/li");
-        // "hi " (3) + "😀" (2 UTF-16 units) + " @src/li" (8) = 13 UTF-16 units.
         assert_eq!(query.cursor, 13);
 
-        // Stale draft_rev must be ignored.
         assert!(!c.apply_completion_result(CompletionResultPayload {
             draft_rev: query.draft_rev - 1,
             coord_unit: CoordUnit::Utf16CodeUnit,
@@ -1276,7 +1233,6 @@ mod tests {
         }));
         assert!(c.autocomplete.is_none());
 
-        // Matching draft_rev applies and replaces exact UTF-16 span.
         assert!(c.apply_completion_result(CompletionResultPayload {
             draft_rev: query.draft_rev,
             coord_unit: CoordUnit::Utf16CodeUnit,
@@ -1292,7 +1248,6 @@ mod tests {
         assert!(c.accept_completion());
         assert_eq!(c.text(), "hi 😀 @src/lib.rs");
 
-        // Regression test (#55.2): multi-byte whitespace (U+3000) after `/` must never panic!
         c.set_text("/cmd\u{3000}arg".into());
         let slash_q = c.detect_completion_query(3).expect("detect slash argument after U+3000");
         assert_eq!(slash_q.trigger, CompletionTrigger::Argument);

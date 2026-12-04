@@ -1,5 +1,3 @@
-//! Thin platform TTY backend, lifecycle state machine, and synchronous RAII teardown.
-
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::process::{Command, ExitStatus};
@@ -25,7 +23,6 @@ impl Default for TerminalSize {
     }
 }
 
-/// Lifecycle state of a managed TTY session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TtyState {
     Normal,
@@ -74,14 +71,12 @@ impl ModeFlags {
     }
 }
 
-/// Result returned when returning from suspend (`SIGCONT`) or an external `$EDITOR` lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResumeOutcome {
     pub needs_full_redraw: bool,
     pub size: TerminalSize,
 }
 
-/// Error returned on invalid [`TtyState`] transitions or OS TTY operations.
 #[derive(Debug)]
 pub enum TtyError {
     InvalidTransition { from: TtyState, action: &'static str },
@@ -165,7 +160,6 @@ pub fn format_teardown_sequence(flags: ModeFlags, buf: &mut [u8; 256]) -> &[u8] 
     &buf[..len]
 }
 
-/// Platform-independent low-level TTY operations implemented by Unix, Windows, and test doubles.
 pub trait TtyBackend {
     fn enter_raw_mode(&mut self) -> io::Result<()>;
     fn leave_raw_mode(&mut self) -> io::Result<()>;
@@ -197,7 +191,6 @@ pub trait TtyBackend {
     }
 }
 
-/// Active global guard state for synchronous panic-hook recovery without allocations or locks.
 static GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static GUARD_MODES: AtomicU32 = AtomicU32::new(0);
 static PANIC_HOOK_ONCE: Once = Once::new();
@@ -229,7 +222,6 @@ pub fn emergency_sync_restore() {
     let _ = seq;
 }
 
-/// RAII terminal guard wrapping any [`TtyBackend`] with the `TtyState` lifecycle machine.
 pub struct TerminalGuard<B: TtyBackend> {
     backend: B,
     state: TtyState,
@@ -351,7 +343,6 @@ impl<B: TtyBackend> TerminalGuard<B> {
         if !teardown.is_empty() {
             self.backend.write_sync(teardown)?;
         }
-        // Modes have now been torn down on the terminal; clear tracking before yielding.
         self.modes = ModeFlags::NONE;
         if self.sync_global {
             GUARD_MODES.store(0, Ordering::Release);
@@ -363,7 +354,6 @@ impl<B: TtyBackend> TerminalGuard<B> {
         }
 
         let suspend_res = self.backend.suspend_process();
-        // Always attempt to reclaim raw mode on return before surfacing any suspend error.
         let reacquire_res = self.reacquire_after_yield();
         suspend_res?;
         reacquire_res?;
@@ -528,15 +518,12 @@ pub fn parse_editor_argv(editor: &str) -> Option<(OsString, Vec<OsString>)> {
     Some((OsString::from(program), iter.map(OsString::from).collect()))
 }
 
-/// Default native platform TTY backend for the current OS.
 #[cfg(unix)]
 pub type NativeTty = unix::UnixTty;
 
-/// Default native platform TTY backend for the current OS.
 #[cfg(windows)]
 pub type NativeTty = windows::WindowsTty;
 
-/// Parse fallback terminal dimensions from `COLUMNS` / `LINES` environment variables.
 pub(crate) fn env_fallback_size() -> TerminalSize {
     let cols = std::env::var("COLUMNS").ok().and_then(|s| s.parse::<u16>().ok()).filter(|&n| n > 0).unwrap_or(80);
     let rows = std::env::var("LINES").ok().and_then(|s| s.parse::<u16>().ok()).filter(|&n| n > 0).unwrap_or(24);

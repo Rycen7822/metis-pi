@@ -1,5 +1,3 @@
-//! Standalone `metis` CLI binary entrypoint.
-
 use std::ffi::OsString;
 use std::process::ExitCode;
 
@@ -11,8 +9,9 @@ use metis_tui_app::cli::{
 use metis_tui_tty::writer::{ProcessEnv, take_program_resume_token_from_process_env};
 
 fn main() -> ExitCode {
-    // Strip OSC 7577 resume token from process env before spawning any threads or child processes.
-    let _private_resume_token = take_program_resume_token_from_process_env();
+    // SAFETY: Runs at the very start of `main` while single-threaded, before spawning any threads
+    // or child processes, so stripping `OSC7577_TOKEN` from the process env is data-race-free.
+    let _private_resume_token = unsafe { take_program_resume_token_from_process_env() };
 
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let (stdin_is_tty, stdout_is_tty) = stdio_tty_state();

@@ -1,11 +1,8 @@
-//! Pure-Rust keyboard/mouse input models and reusable grapheme-safe `TextField`.
-
 use std::fmt;
 
 use metis_tui_render::display_width;
 use unicode_segmentation::UnicodeSegmentation;
 
-/// Keyboard modifier flags.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct KeyModifiers {
     pub ctrl: bool,
@@ -25,7 +22,6 @@ impl KeyModifiers {
     }
 }
 
-/// Logical key code routed to widgets, selectors, and modal panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyCode {
     Char(char),
@@ -45,7 +41,6 @@ pub enum KeyCode {
     PageDown,
 }
 
-/// Normalized keyboard event consumed by widgets and selectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KeyEvent {
     pub code: KeyCode,
@@ -117,7 +112,6 @@ impl KeyEvent {
         }
     }
 
-    /// True for an unmodified plain character match (or Shift+uppercase when `ch` is uppercase).
     pub fn is_plain_char(&self, ch: char) -> bool {
         !self.modifiers.ctrl
             && !self.modifiers.alt
@@ -137,7 +131,6 @@ impl KeyEvent {
     }
 }
 
-/// Mouse button identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MouseButton {
     Left,
@@ -146,7 +139,6 @@ pub enum MouseButton {
     None,
 }
 
-/// Normalized mouse event kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MouseKind {
     Press,
@@ -198,7 +190,6 @@ impl MouseEvent {
     }
 }
 
-/// Outcome of a single-line inline edit key event (Esc cancels, Enter submits trimmed value).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InlineEditEvent {
     Continue,
@@ -279,7 +270,6 @@ impl TextField {
         }
     }
 
-    /// Visual cursor column within the displayed text.
     pub fn cursor_display_col(&self) -> usize {
         let prefix = &self.value[..self.cursor.min(self.value.len())];
         if self.secret {
@@ -306,7 +296,6 @@ impl TextField {
         self.cursor = 0;
     }
 
-    /// Take the owned string (zeroizing any leftover capacity on secrets).
     pub fn take(&mut self) -> String {
         self.cursor = 0;
         std::mem::take(&mut self.value)

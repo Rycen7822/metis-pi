@@ -1,5 +1,3 @@
-//! Informational modals: `/hotkeys` (`HotkeysModal`) and `/session` (`SessionStatsModal`).
-
 use metis_tui_render::{CellBuffer, Rect, Theme, ThemeToken};
 
 use crate::input::{KeyCode, KeyEvent, TextField};

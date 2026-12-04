@@ -5,7 +5,6 @@ export type LazyHandler = (...args: unknown[]) => unknown;
 export type CapturedCommand = { handler: (args: string, ctx: unknown) => Promise<void> | void };
 export type CapturedShortcut = { handler: (ctx: unknown) => Promise<void> | void };
 
-/** Cache a synchronous `createRequire(metaUrl)(specifier)` loader for lazy TUI-only modules. */
 export function lazyRequireSync<T>(metaUrl: string, specifier: string): () => T {
   let cached: T | undefined;
   return () => (cached ??= createRequire(metaUrl)(specifier) as T);

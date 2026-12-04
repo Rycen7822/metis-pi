@@ -34,7 +34,6 @@ pub const RESERVED_LABELS: [&str; 3] = ["Other", SENTINEL_OTHER, SENTINEL_NEXT];
 /// 10-minute shared deadline across the entire questionnaire in `skip` mode (`wait.ts`).
 pub const SKIP_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 
-/// Waiting policy for `ask_user_question`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum QuestionMode {
@@ -43,7 +42,6 @@ pub enum QuestionMode {
     Skip,
 }
 
-/// Author-defined choice inside a question.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuestionOption {
@@ -53,7 +51,6 @@ pub struct QuestionOption {
     pub preview: Option<String>,
 }
 
-/// One question tab specification (1–4 per questionnaire).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuestionData {
@@ -143,7 +140,6 @@ impl QuestionnaireValidationError {
     }
 }
 
-/// Validate `QuestionParams` against schema invariants before mounting the modal.
 pub fn validate_question_params(params: &QuestionParams) -> Result<(), QuestionnaireValidationError> {
     if params.questions.is_empty() {
         return Err(QuestionnaireValidationError::NoQuestions);
@@ -175,7 +171,6 @@ pub fn validate_question_params(params: &QuestionParams) -> Result<(), Questionn
     Ok(())
 }
 
-/// Row target inside a question tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuestionRowKind {
     Option(usize),
@@ -183,14 +178,12 @@ pub enum QuestionRowKind {
     Next,
 }
 
-/// Which buffer requested external `$EDITOR` handoff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternalEditTarget {
     CustomInput { tab: usize },
     Notes { tab: usize },
 }
 
-/// Side effect / lifecycle outcome emitted by `QuestionnaireModal`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuestionnaireOutcome {
     Ignored,
@@ -211,7 +204,6 @@ enum ModalHit {
     ToggleCollapse,
 }
 
-/// Full-featured native `ask_user_question` modal.
 #[derive(Debug, Clone)]
 pub struct QuestionnaireModal {
     pub request_id: String,
@@ -230,7 +222,8 @@ pub struct QuestionnaireModal {
     answers: BTreeMap<usize, QuestionAnswer>,
     multi_checked: BTreeSet<usize>,
     custom_drafts_by_tab: BTreeMap<usize, String>,
-    notes_by_tab: BTreeMap<usize, String>,
+    question_notes: BTreeMap<usize, String>,
+    global_note: Option<String>,
 
     inline_input: TextField,
     notes_input: TextField,
@@ -255,7 +248,8 @@ impl QuestionnaireModal {
             answers: BTreeMap::new(),
             multi_checked: BTreeSet::new(),
             custom_drafts_by_tab: BTreeMap::new(),
-            notes_by_tab: BTreeMap::new(),
+            question_notes: BTreeMap::new(),
+            global_note: None,
             inline_input: TextField::single_line(),
             notes_input: TextField::single_line(),
             hits: Vec::new(),
@@ -365,7 +359,6 @@ impl QuestionnaireModal {
         }
     }
 
-    /// Enumerate interactive rows for question tab `tab`.
     pub fn rows_for_tab(&self, tab: usize) -> Vec<QuestionRowKind> {
         let Some(q) = self.params.questions.get(tab) else {
             return Vec::new();
@@ -406,7 +399,6 @@ impl QuestionnaireModal {
         if self.closed {
             return QuestionnaireOutcome::Ignored;
         }
-        // Collapse / reopen shortcut (`Ctrl+]`) works even while collapsed!
         if key.is_ctrl(']') {
             return self.toggle_collapsed();
         }
@@ -418,7 +410,6 @@ impl QuestionnaireModal {
             return QuestionnaireOutcome::Ignored;
         }
 
-        // 1. Notes editor active (works on both question tabs and Submit tab!).
         if self.notes_visible {
             if key.is_ctrl('g') {
                 return QuestionnaireOutcome::OpenExternalEditor {
@@ -435,12 +426,10 @@ impl QuestionnaireModal {
             return QuestionnaireOutcome::Handled;
         }
 
-        // 2. Submit review tab.
         if self.is_on_submit_tab() {
             return self.handle_submit_tab_key(key);
         }
 
-        // 3. Inline `"Type something."` custom text input mode.
         if self.input_mode {
             if key.is_ctrl('g') {
                 return QuestionnaireOutcome::OpenExternalEditor {
@@ -486,7 +475,6 @@ impl QuestionnaireModal {
             return QuestionnaireOutcome::Ignored;
         }
 
-        // 4. Question tab normal navigation.
         if key.code == KeyCode::Esc && key.modifiers.is_empty() {
             self.closed = true;
             return QuestionnaireOutcome::Done(self.build_result(true, false));
@@ -672,7 +660,7 @@ impl QuestionnaireModal {
         let Some(q) = self.params.questions.get(tab).cloned() else {
             return QuestionnaireOutcome::Ignored;
         };
-        let notes = self.notes_by_tab.get(&tab).cloned();
+        let notes = self.question_notes.get(&tab).cloned();
         let answer = if q.multi_select {
             let custom_val = self.custom_draft_for(tab);
             let selected = self.selected_labels_for(&q);
@@ -683,7 +671,6 @@ impl QuestionnaireModal {
                 answer: if custom_val.trim().is_empty() { None } else { Some(custom_val) },
                 selected: Some(selected),
                 notes,
-                // Preview is NEVER echoed on multi-select answers!
                 preview: None,
             }
         } else if self.input_mode {
@@ -695,7 +682,6 @@ impl QuestionnaireModal {
                 answer: if val.is_empty() { None } else { Some(val) },
                 selected: None,
                 notes,
-                // Preview is NEVER echoed on custom-text answers!
                 preview: None,
             }
         } else {
@@ -767,7 +753,7 @@ impl QuestionnaireModal {
                     kind: AnswerKind::Multi,
                     answer: answer_text,
                     selected: Some(selected),
-                    notes: self.notes_by_tab.get(&tab).cloned(),
+                    notes: self.question_notes.get(&tab).cloned(),
                     preview: None,
                 },
             );
@@ -822,7 +808,10 @@ impl QuestionnaireModal {
     }
 
     fn current_tab_note(&self, tab: usize) -> String {
-        self.notes_by_tab
+        if tab == self.params.questions.len() {
+            return self.global_note.clone().unwrap_or_default();
+        }
+        self.question_notes
             .get(&tab)
             .cloned()
             .or_else(|| self.answers.get(&tab).and_then(|a| a.notes.clone()))
@@ -831,13 +820,17 @@ impl QuestionnaireModal {
 
     fn set_tab_note(&mut self, tab: usize, value: &str) -> String {
         let trimmed = value.trim().to_string();
+        if tab == self.params.questions.len() {
+            self.global_note = (!trimmed.is_empty()).then(|| trimmed.clone());
+            return trimmed;
+        }
         if trimmed.is_empty() {
-            self.notes_by_tab.remove(&tab);
+            self.question_notes.remove(&tab);
             if let Some(ans) = self.answers.get_mut(&tab) {
                 ans.notes = None;
             }
         } else {
-            self.notes_by_tab.insert(tab, trimmed.clone());
+            self.question_notes.insert(tab, trimmed.clone());
             if let Some(ans) = self.answers.get_mut(&tab) {
                 ans.notes = Some(trimmed.clone());
             }
@@ -866,14 +859,8 @@ impl QuestionnaireModal {
                 missing.push(idx);
             }
         }
-        // Global note lives at the `questions.len()` pseudo-index (Submit tab slot).
-        let global_note = self
-            .notes_by_tab
-            .get(&self.params.questions.len())
-            .filter(|s| !s.trim().is_empty())
-            .cloned();
+        let global_note = self.global_note.as_ref().filter(|s| !s.trim().is_empty()).cloned();
 
-        // Unanswered is included on partial submit OR timeout; absent on full submit or user decline.
         let unanswered = if (!cancelled || timed_out) && !missing.is_empty() {
             Some(missing)
         } else {
@@ -890,7 +877,6 @@ impl QuestionnaireModal {
         }
     }
 
-    /// Paint the questionnaire (or its 1-line collapsed bar) into `area`.
     pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
         self.hits.clear();
         if area.is_empty() {
@@ -930,7 +916,6 @@ impl QuestionnaireModal {
 
         let mut cur_y = inner.y;
 
-        // Multi-tab header bar.
         if self.is_multi_question() && cur_y < inner.bottom() {
             let mut cx = inner.x;
             for idx in 0..self.total_tabs() {
@@ -968,7 +953,6 @@ impl QuestionnaireModal {
             return;
         };
 
-        // Question title line.
         let q_title = sanitize_untrusted(&q.question, SanitizeMode::SingleLine);
         paint_clipped(buf, inner.x, cur_y, inner.width, &q_title, text_s.bold());
         cur_y = cur_y.saturating_add(1);
@@ -976,12 +960,10 @@ impl QuestionnaireModal {
             return;
         }
 
-        // Reserve bottom 1–2 rows for notes editor or footer hint.
         let footer_rows: u16 = if self.notes_visible { 2 } else { 1 };
         let body_h = inner.bottom().saturating_sub(cur_y).saturating_sub(footer_rows).max(1);
         let body_rect = Rect::new(inner.x, cur_y, inner.width, body_h);
 
-        // Side-by-side preview pane on single-select when options carry previews & not typing custom text.
         let use_split_preview = self.active_tab_has_preview() && !self.input_mode && body_rect.width >= 52;
         let (options_rect, preview_rect) = if use_split_preview {
             let left_w = (body_rect.width * 45 / 100).max(20);
@@ -1001,7 +983,6 @@ impl QuestionnaireModal {
             (body_rect, None)
         };
 
-        // Paint options + "Type something." + optional "Next".
         let rows = self.rows_for_tab(self.current_tab);
         let mut oy = options_rect.y;
         for (row_idx, row_kind) in rows.iter().enumerate() {
@@ -1039,7 +1020,6 @@ impl QuestionnaireModal {
             self.hits.push(HitTarget::new(row_rect, ModalHit::Row(row_idx)));
             oy += 1;
 
-            // Show option description on the line beneath when focused and space permits.
             if is_sel
                 && let QuestionRowKind::Option(opt_i) = *row_kind
                 && oy < options_rect.bottom()
@@ -1052,7 +1032,6 @@ impl QuestionnaireModal {
             }
         }
 
-        // Paint split Markdown preview pane if enabled.
         if let Some(prect) = preview_rect
             && !prect.is_empty()
         {
@@ -1079,13 +1058,12 @@ impl QuestionnaireModal {
             }
         }
 
-        // Notes / footer bar at bottom of modal.
         let fy = inner.bottom().saturating_sub(footer_rows);
         if self.notes_visible {
             let nline = format!("Note: {} (Enter/Esc save · Ctrl+G $EDITOR)", self.notes_input.display_text());
             paint_clipped(buf, inner.x, fy, inner.width, &nline, accent);
         } else {
-            let has_note = self.notes_by_tab.contains_key(&self.current_tab);
+            let has_note = self.question_notes.contains_key(&self.current_tab);
             let note_hint = if has_note { "n edit note" } else { "n add note" };
             let mode_hint = if self.input_mode {
                 "Enter confirm · Ctrl+G $EDITOR · Esc clear"
@@ -1140,7 +1118,7 @@ impl QuestionnaireModal {
             y += 1;
         }
 
-        if let Some(gnote) = self.notes_by_tab.get(&self.params.questions.len())
+        if let Some(gnote) = self.global_note.as_deref()
             && y + 2 < area.bottom()
         {
             paint_clipped(buf, area.x, y, area.width, &format!("Global note: {gnote}"), dim);

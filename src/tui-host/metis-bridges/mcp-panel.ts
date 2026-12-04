@@ -41,10 +41,6 @@ export interface McpPanelController {
 	reload?(signal?: AbortSignal): Promise<void>;
 }
 
-/**
- * Pure-data `/mcp` structured panel bridge (`view.open("mcp")` / `view.state_patch` / `view.close`).
- * Powers native Rust `/mcp` server management without loading `extensions/mcp/ui.ts` or `@earendil-works/pi-tui`.
- */
 export class McpPanelBridge implements MetisBridge {
 	readonly id = MCP_BRIDGE_ID;
 

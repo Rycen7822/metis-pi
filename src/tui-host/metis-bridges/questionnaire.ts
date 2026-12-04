@@ -28,10 +28,6 @@ export interface BuildQuestionnaireDecisionOptions {
 	skipTimeoutMs?: number;
 }
 
-/**
- * Translates validated `ask_user_question` params into a declarative `decision.open` payload
- * (`kind: "questionnaire"`) for the native Rust UI without loading any `pi-tui` code.
- */
 export function buildQuestionnaireDecisionPayload(
 	params: QuestionParams,
 	options: BuildQuestionnaireDecisionOptions = {},
@@ -145,7 +141,6 @@ function mapSingleQuestionAnswer(question: QuestionData, questionIndex: number, 
 		return undefined;
 	}
 
-	// Single-select question.
 	const resolveSingleAnswer = (answerText: string, notes?: string): QuestionAnswer => {
 		const matched = matchOption(answerText);
 		if (matched) {
@@ -158,7 +153,6 @@ function mapSingleQuestionAnswer(question: QuestionData, questionIndex: number, 
 				...(notes ? { notes } : {}),
 			};
 		}
-		// Non-matching string degrades cleanly to custom text without fabricating option preview.
 		return {
 			questionIndex,
 			question: question.question,
@@ -192,10 +186,6 @@ function mapSingleQuestionAnswer(question: QuestionData, questionIndex: number, 
 	return undefined;
 }
 
-/**
- * Maps a native `decision.reply` envelope back to the canonical `QuestionnaireResult`.
- * Fail-closed guarantee: `timedOut` or `cancelled` NEVER produces a non-cancelled approval result.
- */
 export function mapDecisionReplyToQuestionnaireResult(
 	params: QuestionParams,
 	reply: DecisionReplyPayload | undefined,
@@ -218,7 +208,6 @@ export function mapDecisionReplyToQuestionnaireResult(
 
 	const globalNote = cleanOptionalNote(values?.[QUESTIONNAIRE_GLOBAL_NOTE_FIELD_ID] ?? values?.globalNote);
 
-	// Fail-closed: timeout NEVER equals user approval or a normal submission.
 	if (reply.timedOut === true) {
 		return {
 			answers,
@@ -247,10 +236,6 @@ export function mapDecisionReplyToQuestionnaireResult(
 	};
 }
 
-/**
- * Runs a questionnaire directly against a `NativeExtensionUIContext` (using `decision.open`).
- * Respects `AbortSignal` and `wait.ts`'s `QUESTIONNAIRE_TIMEOUT` abort reason.
- */
 export async function runNativeQuestionnaire(
 	ui: Pick<NativeExtensionUIContext, "openDecision">,
 	params: QuestionParams,
@@ -277,10 +262,6 @@ export async function runNativeQuestionnaire(
 	return mapDecisionReplyToQuestionnaireResult(params, reply);
 }
 
-/**
- * High-level AskUserQuestion bridge implementing full parameter normalization, validation,
- * shared 10-minute `skip` deadline (`wait.ts`), native `decision.open`, and canonical response building.
- */
 export class QuestionnaireBridge implements MetisBridge {
 	readonly id = QUESTIONNAIRE_BRIDGE_ID;
 	private host: MetisBridgeHost | undefined;

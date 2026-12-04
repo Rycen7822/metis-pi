@@ -59,7 +59,6 @@ export interface SubagentInspectionState {
 	loading: boolean;
 	error?: string;
 	lastUpdatedAt: number;
-	/** Invariant: viewing/inspecting NEVER acknowledges or consumes delivery receipts. */
 	readDoesNotConsume: true;
 }
 
@@ -117,12 +116,6 @@ function formatCompactWidgetLines(agents: readonly WidgetAgent[]): string[] {
 	return lines;
 }
 
-/**
- * Pure-data Subagents bridge for `mode: "native-ui"`.
- * Exposes `view.open("agents")` / `view.state_patch` / `view.close` with incremental
- * `pi_view(agent_id, after)` streaming and `inspect`/`answer`/`interrupt`/`close` actions
- * without `SubagentViewer` or `EmbeddedView`, strictly preserving read-does-not-consume semantics.
- */
 export class SubagentsBridge implements MetisBridge {
 	readonly id = SUBAGENTS_BRIDGE_ID;
 
@@ -154,7 +147,6 @@ export class SubagentsBridge implements MetisBridge {
 		this.controller = controller;
 	}
 
-	/** Pushes live tree & attention notice snapshots from `SubagentSession` without any `pi-tui` widget. */
 	updateSnapshot(update: {
 		agents?: WidgetAgent[];
 		notices?: SubagentAttentionNotice[];
@@ -204,10 +196,6 @@ export class SubagentsBridge implements MetisBridge {
 		return this.controller;
 	}
 
-	/**
-	 * Performs a read-only incremental `pi_view(agent_id, after)` poll.
-	 * Preserves read-does-not-consume receipt semantics: never acknowledges delivery tickets.
-	 */
 	async inspect(agentId: string, options: { reset?: boolean } = {}): Promise<SubagentsViewState> {
 		const controller = this.requireController(agentId, "inspect");
 		if (!this.view.isOpen) {

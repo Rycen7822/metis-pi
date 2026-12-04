@@ -1,7 +1,3 @@
-//! Unified Pi fuzzy matcher (`fuzzy.ts` parity), built-in selectors/modals
-//! (`/model`, `/thinking`, `/scoped-models`, `/tree`, `/resume`, `/settings`,
-//! `/login`, `/logout`, `/hotkeys`, `/session`), and `Ctrl+Shift+F` `SearchOverlay`.
-
 mod fuzzy;
 mod info;
 mod model;

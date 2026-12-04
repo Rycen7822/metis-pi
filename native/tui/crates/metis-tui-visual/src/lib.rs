@@ -1,10 +1,3 @@
-//! Pure-Rust visual and clipboard engines for Metis TUI:
-//! - LaTeX 2D Unicode/ASCII math renderer (`latex`)
-//! - Mermaid terminal diagram renderer (`mermaid`)
-//! - Kitty graphics protocol, image header parsing, transcoding, cropping, and LRU (`kitty_image`)
-//! - Cross-platform clipboard copy/paste & WSL/Win32 bridges (`clipboard`)
-//! - Combined [`VisualMarkdownHooks`] adapter integrating LaTeX & Mermaid with `metis-tui-render`
-
 pub mod clipboard;
 pub mod kitty_image;
 pub mod latex;
@@ -66,7 +59,6 @@ pub use mermaid::{
     render_mermaid, render_mermaid_rows,
 };
 
-/// Unified `metis_tui_render::MarkdownHooks` combining LaTeX 2D math and Mermaid diagrams.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VisualMarkdownHooks {
     pub latex: LatexMarkdownHooks,
@@ -76,7 +68,6 @@ pub struct VisualMarkdownHooks {
 }
 
 impl VisualMarkdownHooks {
-    /// Construct hooks with both LaTeX and Mermaid enabled using default settings.
     pub fn enabled() -> Self {
         Self {
             latex: LatexMarkdownHooks::default(),
@@ -168,13 +159,11 @@ mod integration_tests {
         assert!(plain.contains('∫') && plain.contains("√π"), "{plain}");
         assert!(plain.contains("Input") && plain.contains("Parse") && plain.contains("Render"), "{plain}");
 
-        // Paint into CellBuffer and ensure DiffEmitter produces clean ANSI with no panics.
         let mut buf = CellBuffer::new(80, rows.len() as u16);
         buf.paint_rows(&rows, buf.bounds(), 0);
         let ansi = DiffEmitter::default().emit(None, &buf);
         assert!(ansi.contains("Input"));
 
-        // Semantic copy extracts exact math & mermaid sources without box/fraction chrome.
         let copied =
             SelectionExtractor::extract(&rows, SelectionRange::new(0, 0, rows.len() - 1, 80))
                 .unwrap();
@@ -197,7 +186,6 @@ mod integration_tests {
         .unwrap();
         assert_eq!(aligned, "a = 1 + 2\nb = 3");
 
-        // Ultra-narrow width (width == 2) still produces selectable source copy spans.
         let theme = Theme::metis_default();
         let hooks = LatexMarkdownHooks::default();
         let rows = hooks.render_math_block(r"\frac{a}{b}", 2, &theme).unwrap();
@@ -207,7 +195,6 @@ mod integration_tests {
                 .unwrap();
         assert_eq!(copied, r"\frac{a}{b}");
 
-        // RenderedUnicode copy mode copies rendered Unicode lines without decorative indent.
         let uni_hooks = LatexMarkdownHooks {
             copy_mode: MathCopyMode::RenderedUnicode,
             ..LatexMarkdownHooks::default()
@@ -219,7 +206,6 @@ mod integration_tests {
 
     #[test]
     fn mermaid_cycles_cjk_ascii_streaming_and_multi_warning_fallback() {
-        // Cycles + multi-target + CJK + ASCII mode.
         let cfg = MermaidConfig {
             use_ascii: true,
             ..MermaidConfig::default()
@@ -229,7 +215,6 @@ mod integration_tests {
         assert!(txt.contains("开始") && txt.contains("输入") && txt.contains("处理"), "{txt}");
         assert!(txt.contains('+') && txt.contains('-'), "{txt}");
 
-        // Multi-warning fallback displays `(+1 more)` matching pi mermaid.ts.
         let theme = Theme::metis_default();
         let hook_cfg = MermaidHookConfig::default();
         let bad = "flowchart TD\nA --> B\n@invalid1\n@invalid2";
@@ -237,7 +222,6 @@ mod integration_tests {
         let plain: String = rows.iter().map(StyledRow::plain_text).collect::<Vec<_>>().join("\n");
         assert!(plain.contains("Mermaid diagram not rendered:") && plain.contains("(+1 more)"), "{plain}");
 
-        // While streaming in Streaming mode, partial diagrams with warnings render instead of warning.
         let stream_cfg = MermaidHookConfig {
             mode: MermaidRenderMode::Streaming,
             is_streaming: true,
@@ -251,7 +235,6 @@ mod integration_tests {
 
     #[test]
     fn kitty_cropping_placement_lru_generation_bump_and_fallback_row() {
-        // Cropping both transmit and placement-only sequences (top, bottom, and both).
         let placement = encode_kitty_placement(
             9,
             &KittyPlacementOptions {
@@ -266,8 +249,7 @@ mod integration_tests {
         let mid_crop = crop_kitty_sequence(&bot_crop, 200, 10, 2, 3).unwrap();
         assert_eq!(mid_crop, "\x1b_Ga=p,q=2,i=9,C=1,c=20,y=40,h=60,r=3\x1b\\");
 
-        // Cache generation replacement & visible-ID protection.
-        let png = make_png(50, 50); // 10_000 decoded bytes
+        let png = make_png(50, 50);
         let dims = ImageDimensions { width_px: 50, height_px: 50 };
         let sz = ImageCellSize { columns: 10, rows: 5 };
         let mut cache = KittyImageCache::new(2, 15_000);
@@ -302,10 +284,8 @@ mod integration_tests {
             area: Rect::new(0, 6, 10, 5),
             crop: None,
         });
-        // Both IDs are visible -> neither may be evicted even though decoded bytes > 15_000.
         assert_eq!(cache.evict_offscreen(&[1, 2]), "");
         assert_eq!(cache.len(), 2);
-        // Touch ID 1 so ID 2 becomes LRU; when neither is visible, ID 2 evicts first.
         let _ = cache.prepare_slot(KittySlotRequest {
             image_id: 1,
             generation: 2,
@@ -318,7 +298,6 @@ mod integration_tests {
         assert_eq!(cache.evict_offscreen(&[]), "\x1b_Ga=d,d=I,i=2,q=2\x1b\\");
         assert!(cache.contains(1) && !cache.contains(2));
 
-        // Windows path -> file:// URL and StyledRow fallback with OSC 8 hyperlink.
         assert_eq!(
             path_to_file_url(r"D:\dev\temp\shot 1.png").as_deref(),
             Some("file:///D:/dev/temp/shot%201.png")
@@ -360,14 +339,13 @@ mod integration_tests {
         assert_eq!(session.paste_text().unwrap(), "alpha β γ\nline2");
         let _ = std::fs::remove_dir_all(&dir);
 
-        // 24-bit BI_RGB bottom-up DIB with width=3 (9 bytes -> padded to 12-byte stride).
         let mut dib24 = vec![0u8; 40 + 12];
         dib24[0..4].copy_from_slice(&40u32.to_le_bytes());
         dib24[4..8].copy_from_slice(&3i32.to_le_bytes());
         dib24[8..12].copy_from_slice(&1i32.to_le_bytes());
         dib24[12..14].copy_from_slice(&1u16.to_le_bytes());
         dib24[14..16].copy_from_slice(&24u16.to_le_bytes());
-        dib24[40..49].copy_from_slice(&[0, 0, 255, 0, 255, 0, 255, 0, 0]); // R, G, B
+        dib24[40..49].copy_from_slice(&[0, 0, 255, 0, 255, 0, 255, 0, 0]);
         let (png24, d24) = dib_to_png(&dib24, &ImageDecodeLimits::default()).unwrap();
         assert_eq!(d24, ImageDimensions { width_px: 3, height_px: 1 });
         let img24 = image::load_from_memory(&png24).unwrap().to_rgba8();
@@ -375,14 +353,13 @@ mod integration_tests {
         assert_eq!(*img24.get_pixel(1, 0), Rgba([0, 255, 0, 255]));
         assert_eq!(*img24.get_pixel(2, 0), Rgba([0, 0, 255, 255]));
 
-        // 32-bit CF_DIBV5 (124-byte header) top-down BI_BITFIELDS with redundant 12-byte masks & real alpha.
         let mut dibv5 = vec![0u8; 124 + 12 + 4];
         dibv5[0..4].copy_from_slice(&124u32.to_le_bytes());
         dibv5[4..8].copy_from_slice(&1i32.to_le_bytes());
-        dibv5[8..12].copy_from_slice(&(-1i32).to_le_bytes()); // top-down
+        dibv5[8..12].copy_from_slice(&(-1i32).to_le_bytes());
         dibv5[12..14].copy_from_slice(&1u16.to_le_bytes());
         dibv5[14..16].copy_from_slice(&32u16.to_le_bytes());
-        dibv5[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dibv5[16..20].copy_from_slice(&3u32.to_le_bytes());
         dibv5[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
         dibv5[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
         dibv5[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
@@ -391,14 +368,12 @@ mod integration_tests {
         dibv5[124..128].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
         dibv5[128..132].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
         dibv5[132..136].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
-        // Single pixel ARGB = 0x80_11_22_33
         dibv5[136..140].copy_from_slice(&0x8011_2233u32.to_le_bytes());
         let (pngv5, dv5) = dib_to_png(&dibv5, &ImageDecodeLimits::default()).unwrap();
         assert_eq!(dv5, ImageDimensions { width_px: 1, height_px: 1 });
         let imgv5 = image::load_from_memory(&pngv5).unwrap().to_rgba8();
         assert_eq!(*imgv5.get_pixel(0, 0), Rgba([0x11, 0x22, 0x33, 0x80]));
 
-        // PowerShell -EncodedCommand produces valid UTF-16LE base64.
         let b64 = encode_powershell_command("OK");
         let raw = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
         assert_eq!(raw, [b'O', 0, b'K', 0]);

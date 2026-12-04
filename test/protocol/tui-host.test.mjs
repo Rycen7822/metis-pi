@@ -30,7 +30,6 @@ import {
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const protocolManifestPath = path.join(repoRoot, "native", "tui", "crates", "metis-tui-protocol", "Cargo.toml");
 
-/** Creates an isolated UDS/pipe client-server pair using NativeHostTransport.listen(). */
 async function createIpcHarness(t, serverFactory, transportOptions = {}) {
 	const dir = mkdtempSync(path.join(os.tmpdir(), "metis-tui-host-test-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -95,7 +94,6 @@ async function createIpcHarness(t, serverFactory, transportOptions = {}) {
 	return { endpoint, dir, transport, server, socket, send, nextFrame };
 }
 
-/** In-memory HistorySessionSource supporting cold-size pre-check, raw slices, and append hooks. */
 class FakeSessionManager {
 	constructor(sessionId = "sess-1") {
 		this.sessionId = sessionId;
@@ -241,11 +239,9 @@ test("wire framing enforces pre-parse byte cap, strict LF, UTF-8 surrogate clean
 	assert.equal(decoded.payload.message, toWellFormedUtf8("hello\uD800world"));
 	assert.equal(decoded.payload.message, "hello\uFFFDworld");
 
-	// Strict LF rejects CRLF.
 	const crlf = Buffer.concat([encoded.subarray(0, encoded.length - 1), Buffer.from("\r\n")]);
 	assert.throws(() => decodeJsonLine(crlf, 4096), (err) => err instanceof WireFrameError && err.code === "CR_NOT_ALLOWED");
 
-	// Pre-parse size cap rejects oversized line without accumulating or calling JSON.parse.
 	const capped = new WireStreamDecoder(48, 64);
 	assert.throws(
 		() => capped.push(Buffer.from("{" + "a".repeat(60))),
@@ -253,7 +249,6 @@ test("wire framing enforces pre-parse byte cap, strict LF, UTF-8 surrogate clean
 	);
 	assert.equal(capped.bufferedBytes, 0);
 
-	// Binary blob frame [u32 LE len][u8 kind][payload] standalone + multiplexed chunk reassembly.
 	const blob = { kind: BINARY_BLOB_KIND.IMAGE, payload: Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x7b]) };
 	const rawBin = encodeBinaryFrame(blob, 1024);
 	assert.equal(rawBin.readUInt32LE(0), blob.payload.length);
@@ -262,7 +257,6 @@ test("wire framing enforces pre-parse byte cap, strict LF, UTF-8 surrogate clean
 	assert.equal(parsedBin.consumed, rawBin.length);
 	assert.deepEqual(Array.from(parsedBin.frame.payload), Array.from(blob.payload));
 
-	// Multiplexed stream split into 2-byte chunks.
 	const stream = Buffer.concat([
 		encodeWireFrame({ kind: "json", envelope: env }, 4096, 4096),
 		encodeWireFrame({ kind: "binary", frame: blob }, 4096, 4096),
@@ -278,7 +272,6 @@ test("wire framing enforces pre-parse byte cap, strict LF, UTF-8 surrogate clean
 	assert.equal(out[1].frame.kind, BINARY_BLOB_KIND.IMAGE);
 	assert.deepEqual(Array.from(out[1].frame.payload), Array.from(blob.payload));
 
-	// Oversized binary header rejected immediately before payload arrives.
 	const badBin = Buffer.alloc(6);
 	badBin[0] = 0x00;
 	badBin.writeUInt32LE(999, 1);
@@ -329,17 +322,15 @@ test("dual-lane scheduler prioritizes control over data, coalesces block.delta, 
 
 	assert.equal(scheduler.enqueue(d1, snapshot), "enqueued");
 	assert.equal(scheduler.enqueue(d2, snapshot), "enqueued");
-	assert.equal(scheduler.pendingDataCount, 1); // Coalesced contiguous deltas into one frame!
+	assert.equal(scheduler.pendingDataCount, 1);
 	assert.equal(scheduler.enqueue(ctrl, snapshot), "enqueued");
 
-	// Control frame preempts earlier data frames.
 	const first = scheduler.popNext();
 	assert.equal(first?.envelope.type, "turn.abort");
 	const second = scheduler.popNext();
 	assert.equal(second?.envelope.type, "block.delta");
 	assert.equal(second?.envelope.payload.delta, "hello");
 
-	// Overflowing data queue emits explicit reset_required on control lane.
 	const hugeData = {
 		v: PROTOCOL_MAJOR,
 		lane: "data",
@@ -355,9 +346,8 @@ test("dual-lane scheduler prioritizes control over data, coalesces block.delta, 
 	assert.equal(reset?.envelope.payload.droppedThroughSeq, 9);
 	assert.deepEqual(reset?.envelope.payload.latestSnapshot, snapshot);
 
-	// Data lane stays latched in reset until explicitly cleared (no torn gapped deltas!).
 	assert.equal(scheduler.isDataInReset, true);
-	assert.equal(scheduler.ackDataReset(5), false); // Stale ack below droppedThroughSeq=9 must not unlatch.
+	assert.equal(scheduler.ackDataReset(5), false);
 	const smallAfterReset = {
 		v: PROTOCOL_MAJOR,
 		lane: "data",
@@ -372,7 +362,6 @@ test("dual-lane scheduler prioritizes control over data, coalesces block.delta, 
 	assert.equal(scheduler.enqueue(smallAfterReset, snapshot), "enqueued");
 	assert.equal(scheduler.popNext()?.envelope.seq, 10);
 
-	// Coalescing two valid block.delta frames whose sum exceeds maxLineBytes must NOT throw; keep separate.
 	const tight = new DualLaneScheduler({
 		controlCreditBytes: 4096,
 		dataCreditBytes: 4096,
@@ -399,7 +388,6 @@ test("dual-lane scheduler prioritizes control over data, coalesces block.delta, 
 	assert.equal(tight.popNext()?.envelope.payload.delta, "A".repeat(70));
 	assert.equal(tight.popNext()?.envelope.payload.delta, "B".repeat(70));
 
-	// Binary frames queue on data lane so control always preempts them and credit applies.
 	const binSched = new DualLaneScheduler({ controlCreditBytes: 4096, dataCreditBytes: 1024, maxDataQueueBytes: 4096 });
 	assert.equal(
 		binSched.enqueueBinary({ kind: BINARY_BLOB_KIND.IMAGE, payload: Uint8Array.from([1, 2, 3, 4]) }, snapshot),
@@ -425,11 +413,9 @@ test("pre-trust fail-closed sequencing, canonical cwd binding, anti-deadlock ses
 			release: "0.25.0",
 			transport,
 			bootstrap: async (ctx) => {
-				// Reader MUST already be attached before pre-trust decision runs!
 				assert.equal(host.isReaderAttached, true);
 				observed.push("bootstrap_start");
 
-				// 1. Mismatched canonical cwd fails closed.
 				const mismatch = await ctx.requestBootDecision({
 					kind: "trust",
 					cwd: projectCwd,
@@ -441,7 +427,6 @@ test("pre-trust fail-closed sequencing, canonical cwd binding, anti-deadlock ses
 				});
 				observed.push({ step: "mismatch", outcome: mismatch });
 
-				// 2. Timeout fails closed.
 				const timedOut = await ctx.requestBootDecision({
 					kind: "trust",
 					cwd: projectCwd,
@@ -451,7 +436,6 @@ test("pre-trust fail-closed sequencing, canonical cwd binding, anti-deadlock ses
 				});
 				observed.push({ step: "timeout", outcome: timedOut });
 
-				// 2b. Unknown choiceId fails closed with reason "invalid_choice".
 				const invalidChoice = await ctx.requestBootDecision({
 					kind: "trust",
 					cwd: projectCwd,
@@ -463,7 +447,6 @@ test("pre-trust fail-closed sequencing, canonical cwd binding, anti-deadlock ses
 				});
 				observed.push({ step: "invalid_choice", outcome: invalidChoice });
 
-				// 3. Valid canonical cwd + matching bootId + one-shot requestId succeeds.
 				const approved = await ctx.requestBootDecision({
 					kind: "trust",
 					cwd: projectCwd,
@@ -482,7 +465,6 @@ test("pre-trust fail-closed sequencing, canonical cwd binding, anti-deadlock ses
 					subscribe: () => () => {},
 					bindExtensions: async (uiContext, mode) => {
 						assert.equal(mode, "native-ui");
-						// Regression test for rpc-mode.ts:397 deadlock: session_start opens a dialog during bindExtensions!
 						sessionStartConfirmResult = await uiContext.confirm("Session start check", "Allow hook?");
 					},
 					prompt: async () => ({ disposition: "started", runId: "run-1" }),
@@ -498,7 +480,6 @@ test("pre-trust fail-closed sequencing, canonical cwd binding, anti-deadlock ses
 		assert.equal(mode, 0o600, "Unix domain socket must be private 0o600");
 	}
 
-	// Send handshake.
 	harness.send({
 		v: PROTOCOL_MAJOR,
 		lane: "control",
@@ -509,7 +490,6 @@ test("pre-trust fail-closed sequencing, canonical cwd binding, anti-deadlock ses
 	const negotiated = await harness.nextFrame((f) => f.type === "negotiated");
 	assert.equal(negotiated.payload.mode, "native-ui");
 
-	// Decision 1: send reply with wrong cwd -> host must reject (fail closed).
 	const boot1 = await harness.nextFrame((f) => f.type === "boot.decision");
 	assert.equal(boot1.payload.canonicalCwd, projectCwd);
 	harness.send({
@@ -524,11 +504,9 @@ test("pre-trust fail-closed sequencing, canonical cwd binding, anti-deadlock ses
 		},
 	});
 
-	// Decision 2: let it time out without replying -> must fail closed.
 	const boot2 = await harness.nextFrame((f) => f.type === "boot.decision");
 	assert.equal(boot2.payload.title, "Trust project timeout?");
 
-	// Decision 2b: unknown choiceId not in offered options -> must fail closed.
 	const boot2b = await harness.nextFrame((f) => f.type === "boot.decision");
 	harness.send({
 		v: PROTOCOL_MAJOR,
@@ -542,7 +520,6 @@ test("pre-trust fail-closed sequencing, canonical cwd binding, anti-deadlock ses
 		},
 	});
 
-	// Decision 3: reply with exact canonicalCwd + bootId + requestId.
 	const boot3 = await harness.nextFrame((f) => f.type === "boot.decision");
 	harness.send({
 		v: PROTOCOL_MAJOR,
@@ -555,7 +532,6 @@ test("pre-trust fail-closed sequencing, canonical cwd binding, anti-deadlock ses
 			choiceId: "trust_once",
 		},
 	});
-	// Replay same requestId with "deny" -> must be ignored because one-shot!
 	harness.send({
 		v: PROTOCOL_MAJOR,
 		lane: "control",
@@ -568,7 +544,6 @@ test("pre-trust fail-closed sequencing, canonical cwd binding, anti-deadlock ses
 		},
 	});
 
-	// session_start confirm dialog arrives BEFORE host.ready without deadlocking!
 	const dec = await harness.nextFrame((f) => f.type === "decision.open");
 	assert.equal(dec.payload.kind, "confirm");
 	assert.equal(dec.payload.blockedKind, "permission");
@@ -630,7 +605,6 @@ test("stdin EOF lease shuts down host and fails closed on pending pre-trust deci
 	});
 	await harness.nextFrame((f) => f.type === "boot.decision");
 
-	// Parent dies -> stdin EOF lease closes.
 	lease.end();
 	const result = await outcomePromise;
 	assert.equal(result.accepted, false);
@@ -670,7 +644,6 @@ test("native-ui ExtensionUIContext supports standard dialogs/widgets/async edito
 	});
 	await harness.nextFrame((f) => f.type === "host.ready");
 
-	// Unsupported JS-TUI methods fail closed explicitly (NEVER return fake success).
 	await assert.rejects(
 		() => capturedUi.custom(() => ({ render: () => [] })),
 		(err) => err instanceof NativeUiUnsupportedError && err.code === "NATIVE_UI_UNSUPPORTED" && err.method === "custom",
@@ -696,12 +669,10 @@ test("native-ui ExtensionUIContext supports standard dialogs/widgets/async edito
 		(err) => err instanceof NativeUiUnsupportedError && err.method === "setWidget(component)",
 	);
 
-	// String[] widget succeeds.
 	capturedUi.setWidget("progress", ["line 1", "line 2"], { placement: "belowEditor" });
 	const widgetMsg = await harness.nextFrame((f) => f.type === "widget");
 	assert.deepEqual(widgetMsg.payload, { key: "progress", lines: ["line 1", "line 2"], placement: "below_editor" });
 
-	// Explicit async editor.read_text (no per-keystroke mirroring).
 	assert.equal(capturedUi.getEditorText(), "");
 	const readPromise = capturedUi.readEditorText();
 	const readReq = await harness.nextFrame((f) => f.type === "editor.read_text");
@@ -715,7 +686,6 @@ test("native-ui ExtensionUIContext supports standard dialogs/widgets/async edito
 	assert.equal(readReply.text, "current draft");
 	assert.equal(readReply.draftRev, 7);
 
-	// Confirm timeout returns false (never true).
 	const timedConfirm = await capturedUi.confirm("Approve?", "Run rm?", { timeout: 25 });
 	assert.equal(timedConfirm, false);
 });
@@ -727,12 +697,10 @@ test("history-view enforces K invalidation, tail-first doubly-bounded paging, hi
 	sm.append({ id: "sys1", type: "message", message: { role: "system", content: "system prompt hidden" } });
 	sm.append({ id: "c1", type: "compaction", firstKeptEntryId: "m2", summary: "compacted summary" });
 
-	// Insert 12 consecutive hidden entries to exercise step budget advancement.
 	for (let i = 0; i < 12; i++) {
 		sm.append({ id: `hid-${i}`, type: "usage" });
 	}
 
-	// Oversized cold entry (raw size 500 KiB > 8 KiB inline cap) must NOT call getEntryForScan during paging!
 	const coldRaw = JSON.stringify({
 		id: "cold-huge",
 		type: "message",
@@ -758,7 +726,6 @@ test("history-view enforces K invalidation, tail-first doubly-bounded paging, hi
 		maxInlineEntryBytes: 8192,
 	});
 
-	// Tail-first open (maxItems=2) returns cold-huge (metadata-only!) + m3.
 	const p1 = view.open({ viewKind: "chat", maxItems: 2, maxBytes: 128 * 1024, viewportGeneration: 1 });
 	assert.equal(p1.stale, false);
 	assert.deepEqual(
@@ -768,10 +735,8 @@ test("history-view enforces K invalidation, tail-first doubly-bounded paging, hi
 	assert.equal(p1.items[0].oversized, true);
 	assert.equal(p1.items[0].truncated, true);
 	assert.equal(p1.items[0].bodyRef?.totalBytes, 512 * 1024);
-	// Critical check: oversized cold entry was NEVER decoded via getEntryForScan!
 	assert.equal(sm.decodedIds.includes("cold-huge"), false);
 
-	// Segmented body.part reads directly from raw slice without decoding full JSON!
 	const part = view.readBodyPart({
 		snapshot: p1.snapshot,
 		entryId: "cold-huge",
@@ -782,18 +747,15 @@ test("history-view enforces K invalidation, tail-first doubly-bounded paging, hi
 	assert.equal(part.eof, false);
 	assert.equal(sm.decodedIds.includes("cold-huge"), false);
 
-	// Pure tail append MUST NOT invalidate older frozen snapshot K!
 	sm.append({ id: "m4-live", type: "message", message: { role: "user", content: "new tail append" } });
 	assert.equal(view.isSnapshotValid(p1.snapshot), true);
 
-	// Step-budgeted backward walk over 12 hidden entries advances cursor cleanly without stalling.
 	const p2 = view.before({ snapshot: p1.snapshot, cursor: p1.olderCursor, maxItems: 4, maxBytes: 128 * 1024 });
 	assert.equal(p2.stale, false);
 	assert.equal(p2.budgetExhausted, true);
 	assert.equal(p2.skippedHidden, 6);
 	assert.ok(p2.olderCursor);
 
-	// Continue walking backward past remaining hidden entries -> reaches compaction c1 + kept m2 (omitting m1 & sys1!).
 	const p3 = view.before({ snapshot: p1.snapshot, cursor: p2.olderCursor, maxItems: 4, maxBytes: 128 * 1024 });
 	const p4 = p3.hasMoreOlder
 		? view.before({ snapshot: p1.snapshot, cursor: p3.olderCursor, maxItems: 4, maxBytes: 128 * 1024 })
@@ -801,13 +763,11 @@ test("history-view enforces K invalidation, tail-first doubly-bounded paging, hi
 	const olderIds = [...p4.items, ...p3.items].map((it) => it.entryId);
 	assert.deepEqual(olderIds, ["c1", "m2"]);
 
-	// Branch switch invalidates old K!
 	sm.branchTo("m2");
 	const stalePage = view.before({ snapshot: p1.snapshot, cursor: p1.olderCursor, maxItems: 2, maxBytes: 128 * 1024 });
 	assert.equal(stalePage.stale, true);
 	assert.deepEqual(stalePage.items, []);
 
-	// Forward paging (after) and tree.children pagination on fresh snapshot.
 	const fresh = view.open({ viewKind: "tree", maxItems: 2, maxBytes: 128 * 1024 });
 	assert.equal(fresh.hasMoreOlder, true);
 	const prevTree = view.before({ snapshot: fresh.snapshot, cursor: fresh.olderCursor, maxItems: 2, maxBytes: 128 * 1024 });
@@ -830,7 +790,6 @@ test("history-view preserves multi-byte UTF-8 CJK/emoji boundaries in body.part 
 		{ id: "mb-cold", type: "message", message: { role: "user", content: multiByteText } },
 		{ rawBytes: 20_000, rawPayload: multiByteText },
 	);
-	// Two ordinary 2.5 KiB messages (well below maxInlineEntryBytes=8192) on a tight 4 KiB page budget.
 	sm.append({ id: "normal-1", type: "message", message: { role: "user", content: "X".repeat(2500) } });
 	sm.append({ id: "normal-2", type: "message", message: { role: "assistant", content: [{ type: "text", text: "Y".repeat(2500) }] } });
 
@@ -840,7 +799,6 @@ test("history-view preserves multi-byte UTF-8 CJK/emoji boundaries in body.part 
 		maxPreviewChars: 4096,
 	});
 
-	// Tight 4 KiB page budget must deliver normal-2 intact and defer normal-1 intact to next page (NO truncation stub!).
 	const page1 = view.open({ viewKind: "chat", maxItems: 10, maxBytes: 4096 });
 	assert.deepEqual(
 		page1.items.map((it) => it.entryId),
@@ -857,7 +815,6 @@ test("history-view preserves multi-byte UTF-8 CJK/emoji boundaries in body.part 
 	assert.equal(page2.items[0].truncated, false);
 	assert.ok(page2.items[0].body);
 
-	// Reconstruct multi-byte UTF-8 cold entry with tiny maxBytes=5 straddling 3-byte CJK & 4-byte emoji boundaries.
 	let reconstructed = "";
 	let offset = 0;
 	for (let guard = 0; guard < 32; guard++) {
@@ -876,7 +833,6 @@ test("history-view preserves multi-byte UTF-8 CJK/emoji boundaries in body.part 
 	}
 	assert.equal(reconstructed, multiByteText);
 
-	// Also verify in-memory block body.part UTF-8 boundary snapping.
 	sm.append({ id: "mb-mem", type: "message", message: { role: "assistant", content: [{ type: "text", text: multiByteText }] } });
 	const memSnap = view.currentSnapshotKey("chat");
 	let memReconstructed = "";
@@ -934,21 +890,18 @@ test("host keeps data lane latched in reset across routine credit until explicit
 	});
 	await harness.nextFrame((f) => f.type === "host.ready");
 
-	// Overflow data lane queue (dataCreditBytes=0, maxDataQueueBytes=512) -> emits reset_required.
 	sessionListener({ type: "agent_start", runId: "r-rst" });
 	sessionListener({ type: "message_update", runId: "r-rst", liveId: "l1", partId: "0", delta: "X".repeat(600) });
 	const reset = await harness.nextFrame((f) => f.type === "reset_required");
 	assert.equal(reset.payload.reason, "slow_consumer");
 	assert.equal(harness.transport.isDataInReset, true);
 
-	// In-flight routine credit must NOT prematurely unlatch dataInReset!
 	harness.send({
 		v: PROTOCOL_MAJOR,
 		lane: "control",
 		type: "credit",
 		payload: { lane: "data", bytes: 65_536 },
 	});
-	// Synchronize with an op.cancel ping on control lane so we know credit was processed.
 	harness.send({
 		v: PROTOCOL_MAJOR,
 		lane: "control",
@@ -959,7 +912,6 @@ test("host keeps data lane latched in reset across routine credit until explicit
 	await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "sync-1");
 	assert.equal(harness.transport.isDataInReset, true);
 
-	// Explicit history.open resync clears dataInReset and delivers fresh history.page.
 	harness.send({
 		v: PROTOCOL_MAJOR,
 		lane: "control",
@@ -1004,7 +956,6 @@ test("single-owner UDS rejects second client and abrupt disconnect fails closed 
 	});
 	await harness.nextFrame((f) => f.type === "host.ready");
 
-	// A second client connecting to the same private socket must be rejected immediately.
 	const secondClosed = await new Promise((resolve) => {
 		const intruder = net.createConnection(harness.endpoint);
 		intruder.once("close", () => resolve(true));
@@ -1012,12 +963,10 @@ test("single-owner UDS rejects second client and abrupt disconnect fails closed 
 	});
 	assert.equal(secondClosed, true);
 
-	// Compaction append emits live view.invalidated event on control lane.
 	sm.append({ id: "cmp-live", type: "compaction", firstKeptEntryId: "cmp-live", summary: "sum" });
 	const inv = await harness.nextFrame((f) => f.type === "view.invalidated");
 	assert.equal(inv.payload.reason, "compaction");
 
-	// Pending permission confirm must return false (fail closed) on abrupt socket disconnect.
 	const pendingConfirm = capturedUi.confirm("Danger", "Delete production?");
 	await harness.nextFrame((f) => f.type === "decision.open");
 	harness.socket.destroy();
@@ -1079,7 +1028,6 @@ test("host strips messages/toolResults from agent_end/turn_end, emits post-appen
 	});
 	await harness.nextFrame((f) => f.type === "host.ready");
 
-	// Start a slow prompt, then cancel it concurrently via op.cancel!
 	harness.send({
 		v: PROTOCOL_MAJOR,
 		lane: "control",
@@ -1099,7 +1047,6 @@ test("host strips messages/toolResults from agent_end/turn_end, emits post-appen
 	await harness.nextFrame((f) => f.type === "turn.ack" && f.id === "prompt-1");
 	assert.equal(promptAborted, true);
 
-	// Emit streaming events + post-append entry.link + stripped turn_end/agent_end.
 	sessionListener({ type: "agent_start", runId: "run-42" });
 	sessionListener({
 		type: "tool_execution_update",
@@ -1139,7 +1086,6 @@ test("host strips messages/toolResults from agent_end/turn_end, emits post-appen
 	assert.equal("messages" in settled.payload, false);
 	assert.equal("toolResults" in settled.payload, false);
 
-	// Completion query echoes draftRev and explicit coordUnit.
 	harness.send({
 		v: PROTOCOL_MAJOR,
 		lane: "control",
@@ -1219,7 +1165,6 @@ test("cli host adapter models.list, models.refresh, and model.set use Pi 1.8.0 M
 	let activeModel = catalog[0];
 	const setCalls = [];
 
-	// Real Pi 1.8.0 ModelRuntime shape (getAvailable / getAvailableSnapshot / getAllModels / getModel / refresh; NO getAvailableModels).
 	const modelRuntime = {
 		async getAvailable() {
 			getAvailableCalls++;
@@ -1267,7 +1212,6 @@ test("cli host adapter models.list, models.refresh, and model.set use Pi 1.8.0 M
 
 	const adapter = adaptRuntimeToAdapter(runtime, []);
 
-	// 1. models.list uses getAvailable() and returns rich ModelChoice metadata.
 	const listed = await adapter.handleControlOp("models.list", {});
 	assert.equal(getAvailableCalls, 1);
 	assert.equal(listed.models.length, 2);
@@ -1282,18 +1226,15 @@ test("cli host adapter models.list, models.refresh, and model.set use Pi 1.8.0 M
 	assert.equal(listed.models[0].isCurrent, true);
 	assert.equal(listed.models[1].isCurrent, false);
 
-	// 2. Transient getAvailable() error falls back to getAvailableSnapshot().
 	failAvailable = true;
 	const fallbackList = await adapter.handleControlOp("models.list", {});
 	assert.equal(fallbackList.models.length, 2);
 	failAvailable = false;
 
-	// 3. models.refresh invokes modelRuntime.refresh() and returns fresh list.
 	const refreshed = await adapter.handleControlOp("models.refresh", {});
 	assert.equal(refreshCalls, 1);
 	assert.equal(refreshed.models.length, 2);
 
-	// 4. model.set resolves the real model object and passes it to session.setModel().
 	const selected = await adapter.handleControlOp("model.set", {
 		provider: "anthropic",
 		modelId: "claude-sonnet-4-6",
@@ -1305,9 +1246,51 @@ test("cli host adapter models.list, models.refresh, and model.set use Pi 1.8.0 M
 	assert.equal(selected.contextWindow, 1_000_000);
 	assert.equal(selected.isCurrent, true);
 
-	// 5. Unknown model fails with explicit error.
 	await assert.rejects(
 		() => adapter.handleControlOp("model.set", { provider: "openai", modelId: "does-not-exist" }),
 		/Model not found: openai\/does-not-exist/,
 	);
+});
+
+test("NativeHostServer subscribes to SessionManager and session events before bindExtensions runs", async (t) => {
+	const sm = new FakeSessionManager("sess-order");
+	let sessionListener = null;
+	let hadListenersDuringBind = false;
+
+	const harness = await createIpcHarness(t, (transport) => {
+		return new NativeHostServer({
+			transport,
+			release: "0.25.0",
+			bootstrap: async () => ({
+				sessionManager: sm,
+				hasModel: true,
+				projectTrusted: true,
+				subscribe: (fn) => {
+					sessionListener = fn;
+					return () => {
+						sessionListener = null;
+					};
+				},
+				bindExtensions: async () => {
+					hadListenersDuringBind = sm.listeners.size > 0 && typeof sessionListener === "function";
+					sm.append({ id: "e-bind", type: "custom", customType: "init" });
+				},
+				prompt: async () => ({ disposition: "started", runId: "r-bind" }),
+				abort: async () => {},
+			}),
+		});
+	});
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "hello-order",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+	});
+	await harness.nextFrame((f) => f.type === "negotiated");
+	const link = await harness.nextFrame((f) => f.type === "entry.link");
+	await harness.nextFrame((f) => f.type === "host.ready");
+	assert.equal(hadListenersDuringBind, true);
+	assert.equal(link.payload.entryId, "e-bind");
 });

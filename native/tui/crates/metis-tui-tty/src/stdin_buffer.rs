@@ -1,5 +1,3 @@
-//! Chunk-safe UTF-8 and escape sequence reassembler ported from `pi-tui`'s `StdinBuffer`.
-
 use std::time::{Duration, Instant};
 
 use crate::writer::EnvLookup;
@@ -13,7 +11,6 @@ const ESC_STR: &str = "\x1b";
 const BRACKETED_PASTE_START: &str = "\x1b[200~";
 const BRACKETED_PASTE_END: &str = "\x1b[201~";
 
-/// Event emitted by [`StdinBuffer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StdinEvent {
     /// Complete single keypress, escape sequence, mouse sequence, or terminal reply.
@@ -22,7 +19,6 @@ pub enum StdinEvent {
     Paste(String),
 }
 
-/// Timeout configuration for [`StdinBuffer`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StdinBufferConfig {
     /// Timeout for incomplete keyboard/mouse CSI or ambiguous control strings (default: 50ms).
@@ -143,7 +139,6 @@ fn parse_unmodified_kitty_printable_codepoint(sequence: &str) -> Option<u32> {
     let cp: u32 = inner[..cp_end].parse().ok()?;
     let rest = &inner[cp_end..];
     if !rest.is_empty() {
-        // Optional `:<digits>*` then optional `:<digits>+`, and NO `;modifier` part.
         let mut parts = rest.strip_prefix(':')?.split(':');
         let first = parts.next()?;
         if !first.bytes().all(|b| b.is_ascii_digit()) {
@@ -207,7 +202,6 @@ fn scan_control_string(remaining: &str, allow_bel: bool, terminal_reply: bool) -
                     if bytes[i + 1] == b'\\' {
                         return ControlScan::Complete(i + 2);
                     }
-                    // A new escape sequence aborts an unterminated reply.
                     return ControlScan::AbortedAtEsc(i);
                 }
                 // Trailing ESC may still be the start of ST (`\x1b\\`).
@@ -257,7 +251,6 @@ fn extract_complete_sequences(buffer: &str) -> (Vec<String>, String) {
                     }
                     return (sequences, remaining.to_string());
                 }
-                // CSI: ESC [ ... final byte (0x40..=0x7E)
                 if remaining.len() < 3 {
                     return (sequences, remaining.to_string());
                 }
@@ -318,7 +311,6 @@ fn extract_complete_sequences(buffer: &str) -> (Vec<String>, String) {
                 }
             }
             _ => {
-                // Meta key: ESC + single char.
                 let ch = remaining[1..].chars().next().expect("remaining len >= 2");
                 let seq_len = 1 + ch.len_utf8();
                 let candidate = &remaining[..seq_len];
@@ -449,7 +441,6 @@ impl StdinBuffer {
                 Err(err) => {
                     let valid_up_to = err.valid_up_to();
                     if valid_up_to > 0 {
-                        // SAFETY: `valid_up_to` is guaranteed valid UTF-8 by `Utf8Error`.
                         let prefix = std::str::from_utf8(&self.utf8_pending[..valid_up_to])
                             .expect("validated UTF-8 prefix");
                         decoded.push_str(prefix);
@@ -457,7 +448,6 @@ impl StdinBuffer {
                     }
                     match err.error_len() {
                         Some(invalid_len) => {
-                            // Single invalid high byte followed by non-continuation -> legacy Meta.
                             if invalid_len == 1 && self.utf8_pending[0] > 127 {
                                 let b = self.utf8_pending.remove(0);
                                 decoded.push(ESC);
@@ -484,7 +474,6 @@ impl StdinBuffer {
         events
     }
 
-    /// Feed an already-decoded UTF-8 string chunk.
     pub fn push_str(&mut self, data: &str, now: Instant) -> Vec<StdinEvent> {
         let mut events = Vec::new();
         self.process_str_into(data, now, &mut events);
@@ -502,7 +491,6 @@ impl StdinBuffer {
         self.buffer.push_str(data);
 
         if self.paste_mode {
-            // Search only `paste_tail + buffer` so large chunked pastes remain O(chunk).
             let mut searched = String::with_capacity(self.paste_tail.len() + self.buffer.len());
             searched.push_str(&self.paste_tail);
             searched.push_str(&self.buffer);
@@ -631,7 +619,6 @@ impl StdinBuffer {
         vec![std::mem::take(&mut self.buffer)]
     }
 
-    /// Clear all buffered state without emitting anything.
     pub fn clear(&mut self) {
         self.utf8_pending.clear();
         self.utf8_deadline = None;

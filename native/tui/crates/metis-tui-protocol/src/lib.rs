@@ -88,12 +88,10 @@ mod tests {
         let decoded = decode_json_line(&encoded, 4096).expect("decode hello");
         assert_eq!(decoded, env);
 
-        // Strict LF rejects CRLF.
         let mut crlf = encoded[..encoded.len() - 1].to_vec();
         crlf.extend_from_slice(b"\r\n");
         assert_eq!(decode_json_line(&crlf, 4096), Err(FrameError::CarriageReturnNotAllowed));
 
-        // Pre-parse size cap triggers before parsing malformed/oversized data.
         let mut decoder = WireDecoder::new(64, 1024);
         let oversized = vec![b'{'; 80];
         let err = decoder.push(&oversized).expect_err("must reject oversized chunk");
@@ -115,7 +113,6 @@ mod tests {
         assert_eq!(consumed, raw.len());
         assert_eq!(parsed, blob);
 
-        // Reject oversized binary header immediately before body arrives.
         let mut decoder = WireDecoder::new(1024, 16);
         let mut bad_header = vec![BINARY_FRAME_SENTINEL];
         bad_header.extend_from_slice(&32u32.to_le_bytes());
@@ -125,7 +122,6 @@ mod tests {
             Err(FrameError::BinaryTooLarge { limit: 16, declared: 32 })
         );
 
-        // Multiplexed JSON + binary split across tiny 3-byte chunks.
         let json_env = WireEnvelope::data(
             None,
             Some(7),
@@ -207,7 +203,6 @@ mod tests {
         let raw = encode_json_line(&query, 4096).unwrap();
         assert_eq!(decode_json_line(&raw, 4096).unwrap(), query);
 
-        // Dual-lane priority: control preempts queued data; slow data consumer gets resetRequired.
         let mut sched = DualLaneScheduler::new(1024, 100, 120);
         let d1 = WireEnvelope::data(
             None,
@@ -228,11 +223,9 @@ mod tests {
         );
         assert_eq!(sched.enqueue(d1.clone(), 80, Some(key.clone())), EnqueueOutcome::Enqueued);
         assert_eq!(sched.enqueue(c1.clone(), 60, Some(key.clone())), EnqueueOutcome::Enqueued);
-        // Control pops first even though data was enqueued earlier!
         assert_eq!(sched.pop_next(), Some(c1));
         assert_eq!(sched.pop_next(), Some(d1));
 
-        // Exhaust data queue budget -> ResetRequired emitted on control lane.
         let d2 = WireEnvelope::data(
             None,
             Some(2),
@@ -260,7 +253,6 @@ mod tests {
                 dropped_through_seq: Some(2),
             })
         );
-        // Subsequent data stays latched in reset until client explicitly clears reset!
         assert!(sched.is_data_in_reset());
         let d3 = WireEnvelope::data(
             None,

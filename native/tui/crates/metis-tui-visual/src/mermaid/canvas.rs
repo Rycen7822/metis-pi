@@ -1,10 +1,6 @@
-//! 2D Unicode/ASCII terminal canvas with grapheme/wide-char support,
-//! semantic `CellRole` coloring, and automatic box-drawing junction merging.
-
 use metis_tui_render::{display_width, grapheme_width};
 use unicode_segmentation::UnicodeSegmentation;
 
-/// Semantic role of a cell on the Mermaid diagram canvas, mapped to `ThemeToken`s.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CellRole {
     #[default]
@@ -17,7 +13,6 @@ pub enum CellRole {
     Title,
 }
 
-/// Line stroke style for edges and boxes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LineStyle {
     #[default]
@@ -26,7 +21,6 @@ pub enum LineStyle {
     Thick,
 }
 
-/// Visual styling options for [`DiagramCanvas::draw_frame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameStyle {
     pub rounded: bool,
@@ -52,7 +46,6 @@ impl FrameStyle {
     }
 }
 
-/// Node visual shape on flowchart / state diagrams.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NodeShape {
     #[default]
@@ -69,7 +62,6 @@ pub enum NodeShape {
     StartEnd,
 }
 
-/// Arrowhead direction or marker at an edge endpoint.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArrowHead {
     Up,
@@ -89,11 +81,27 @@ const DIR_RIGHT: u8 = 1 << 1;
 const DIR_DOWN: u8 = 1 << 2;
 const DIR_LEFT: u8 = 1 << 3;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CellWidth {
+    Continuation,
+    Normal,
+    WideLead,
+}
+
+impl CellWidth {
+    const fn columns(self) -> usize {
+        match self {
+            Self::Continuation => 0,
+            Self::Normal => 1,
+            Self::WideLead => 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CanvasCell {
     grapheme: String,
-    /// `1` normal, `2` wide lead, `0` wide continuation.
-    width: u8,
+    width: CellWidth,
     role: CellRole,
     line_mask: u8,
     line_style: LineStyle,
@@ -104,7 +112,7 @@ impl Default for CanvasCell {
     fn default() -> Self {
         Self {
             grapheme: " ".to_string(),
-            width: 1,
+            width: CellWidth::Normal,
             role: CellRole::Space,
             line_mask: 0,
             line_style: LineStyle::Solid,
@@ -113,7 +121,6 @@ impl Default for CanvasCell {
     }
 }
 
-/// Rendered Mermaid diagram art with both plain text and role-annotated spans.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MermaidArt {
     pub width: usize,
@@ -124,7 +131,6 @@ pub struct MermaidArt {
     pub kind: super::DiagramKind,
 }
 
-/// Growable 2D terminal cell canvas for drawing box-drawing diagrams.
 #[derive(Clone, Debug)]
 pub struct DiagramCanvas {
     width: usize,
@@ -182,27 +188,26 @@ impl DiagramCanvas {
         }
         let idx = self.idx(x, y);
         let w = self.cells[idx].width;
-        if w == 0 && x > 0 {
+        if w == CellWidth::Continuation && x > 0 {
             let lead = self.idx(x - 1, y);
-            if self.cells[lead].width == 2 {
+            if self.cells[lead].width == CellWidth::WideLead {
                 self.cells[lead] = CanvasCell::default();
             }
-        } else if w == 2 && x + 1 < self.width {
+        } else if w == CellWidth::WideLead && x + 1 < self.width {
             let cont = self.idx(x + 1, y);
-            if self.cells[cont].width == 0 {
+            if self.cells[cont].width == CellWidth::Continuation {
                 self.cells[cont] = CanvasCell::default();
             }
         }
     }
 
-    /// Place a single character (width 1) at `(x, y)` with `role`.
     pub fn set_char(&mut self, x: usize, y: usize, ch: char, role: CellRole) {
         self.ensure_size(x + 1, y + 1);
         self.clear_wide_overlap(x, y);
         let idx = self.idx(x, y);
         self.cells[idx] = CanvasCell {
             grapheme: ch.to_string(),
-            width: 1,
+            width: CellWidth::Normal,
             role,
             line_mask: char_to_mask(ch),
             line_style: LineStyle::Solid,
@@ -210,17 +215,15 @@ impl DiagramCanvas {
         };
     }
 
-    /// Merge directional line bits into cell `(x, y)` to form crisp corners and junctions.
     pub fn merge_line(&mut self, x: usize, y: usize, mask: u8, style: LineStyle, role: CellRole, rounded: bool) {
         self.ensure_size(x + 1, y + 1);
         let idx = self.idx(x, y);
-        // Never overwrite text or edge labels with edge lines.
         if matches!(self.cells[idx].role, CellRole::Text | CellRole::Title | CellRole::EdgeLabel)
             && role == CellRole::Edge
         {
             return;
         }
-        if self.cells[idx].width != 1 {
+        if self.cells[idx].width != CellWidth::Normal {
             self.clear_wide_overlap(x, y);
         }
         let combined_mask = self.cells[idx].line_mask | mask;
@@ -238,7 +241,7 @@ impl DiagramCanvas {
         };
         self.cells[idx] = CanvasCell {
             grapheme: ch.to_string(),
-            width: 1,
+            width: CellWidth::Normal,
             role: next_role,
             line_mask: combined_mask,
             line_style: effective_style,
@@ -284,7 +287,6 @@ impl DiagramCanvas {
         }
     }
 
-    /// Draw a multi-point orthogonal polyline with automatic corners and optional arrowheads.
     pub fn draw_polyline(
         &mut self,
         points: &[(usize, usize)],
@@ -307,7 +309,6 @@ impl DiagramCanvas {
             } else if x1 == x2 {
                 self.draw_vline(x1, y1, y2, style, role);
             } else {
-                // Fallback L-bend if non-orthogonal points were passed.
                 self.draw_hline(x1, x2, y1, style, role);
                 self.draw_vline(x2, y1, y2, style, role);
             }
@@ -324,7 +325,6 @@ impl DiagramCanvas {
         }
     }
 
-    /// Draw grapheme-safe text starting at `(x, y)` (preserving wide-char pairs).
     pub fn draw_text(&mut self, x: usize, y: usize, text: &str, role: CellRole) {
         let mut col = x;
         for g in text.graphemes(true) {
@@ -332,10 +332,11 @@ impl DiagramCanvas {
             if w == 0 {
                 continue;
             }
-            let cell_w = w.min(2) as u8;
-            self.ensure_size(col + usize::from(cell_w), y + 1);
+            let cell_w = if w >= 2 { CellWidth::WideLead } else { CellWidth::Normal };
+            let cols = cell_w.columns();
+            self.ensure_size(col + cols, y + 1);
             self.clear_wide_overlap(col, y);
-            if cell_w == 2 {
+            if cell_w == CellWidth::WideLead {
                 self.clear_wide_overlap(col + 1, y);
             }
             let idx = self.idx(col, y);
@@ -347,18 +348,18 @@ impl DiagramCanvas {
                 line_style: LineStyle::Solid,
                 rounded: false,
             };
-            if cell_w == 2 {
+            if cell_w == CellWidth::WideLead {
                 let cont = self.idx(col + 1, y);
                 self.cells[cont] = CanvasCell {
                     grapheme: String::new(),
-                    width: 0,
+                    width: CellWidth::Continuation,
                     role,
                     line_mask: 0,
                     line_style: LineStyle::Solid,
                     rounded: false,
                 };
             }
-            col += usize::from(cell_w);
+            col += cols;
         }
     }
 
@@ -378,7 +379,6 @@ impl DiagramCanvas {
         let w = display_width(clean);
         let half = w / 2;
         let base_x = cx.saturating_sub(half);
-        // Probe candidate offsets to avoid colliding with boxes/labels.
         let candidates: [(isize, isize); 7] = [(0, 0), (0, -1), (0, 1), (2, 0), (-2, 0), (0, -2), (0, 2)];
         for (dx, dy) in candidates {
             let tx = (base_x as isize + dx).max(0) as usize;
@@ -416,7 +416,6 @@ impl DiagramCanvas {
         true
     }
 
-    /// Draw a rectangular border box (optionally rounded or dashed) with an optional top title.
     pub fn draw_frame(
         &mut self,
         x: usize,
@@ -458,7 +457,6 @@ impl DiagramCanvas {
         }
     }
 
-    /// Draw a styled node box matching `shape` with centered multi-line label text.
     pub fn draw_node(&mut self, x: usize, y: usize, w: usize, h: usize, shape: NodeShape, lines: &[String]) {
         if w < 3 || h < 3 {
             return;
@@ -531,12 +529,11 @@ impl DiagramCanvas {
         }
     }
 
-    /// Finalize canvas into trimmed `MermaidArt` with coalesced styled spans.
     pub fn to_art(&self, kind: super::DiagramKind, warnings: Vec<String>) -> MermaidArt {
         let mut last_non_empty_row = None;
         for y in (0..self.height).rev() {
             let row = &self.cells[y * self.width..(y + 1) * self.width];
-            if row.iter().any(|c| c.width > 0 && c.grapheme != " ") {
+            if row.iter().any(|c| c.width != CellWidth::Continuation && c.grapheme != " ") {
                 last_non_empty_row = Some(y);
                 break;
             }
@@ -561,7 +558,7 @@ impl DiagramCanvas {
             let mut end_x = self.width;
             while end_x > 0 {
                 let c = &row[end_x - 1];
-                if c.width == 1 && c.grapheme == " " {
+                if c.width == CellWidth::Normal && c.grapheme == " " {
                     end_x -= 1;
                 } else {
                     break;
@@ -571,11 +568,11 @@ impl DiagramCanvas {
             let mut spans: Vec<(String, CellRole)> = Vec::new();
             let mut line_w = 0usize;
             for c in &row[..end_x] {
-                if c.width == 0 {
+                if c.width == CellWidth::Continuation {
                     continue;
                 }
                 plain_line.push_str(&c.grapheme);
-                line_w += usize::from(c.width);
+                line_w += c.width.columns();
                 if let Some(last) = spans.last_mut()
                     && last.1 == c.role
                 {

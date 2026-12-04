@@ -25,7 +25,6 @@ use crate::chrome::GitChangeSummary;
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_millis(800);
 const MAX_RESPONSE_LINE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Computes lowercase hex SHA-256 truncated to `hex_len` characters.
 fn sha256_hex_prefix(input: &str, hex_len: usize) -> String {
     let digest = Sha256::digest(input.as_bytes());
     let mut out = String::with_capacity(hex_len);
@@ -101,7 +100,6 @@ fn shared_endpoint_from_env(service: &str, binary_path: &str) -> String {
     )
 }
 
-/// Deterministic endpoint hashing for `metis_serve_ipc` (testable across platforms).
 pub fn shared_serve_ipc_endpoint_for(
     version_tag: &str,
     is_windows: bool,
@@ -113,7 +111,6 @@ pub fn shared_serve_ipc_endpoint_for(
     shared_endpoint_for("serve-ipc", version_tag, is_windows, xdg_runtime_dir, username, uid, tmp_dir)
 }
 
-/// Deterministic endpoint hashing for `metis_search_daemon` (testable across platforms).
 pub fn shared_search_daemon_endpoint_for(
     version_tag: &str,
     is_windows: bool,
@@ -125,7 +122,6 @@ pub fn shared_search_daemon_endpoint_for(
     shared_endpoint_for("search", version_tag, is_windows, xdg_runtime_dir, username, uid, tmp_dir)
 }
 
-/// Compute the shared `metis_serve_ipc` endpoint for the current OS & user.
 pub fn shared_serve_ipc_endpoint(binary_path: &str) -> Option<String> {
     if std::env::var("METIS_SERVE_IPC_NO_DAEMON").ok().as_deref() == Some("1")
         || std::env::var_os("METIS_SERVE_IPC_BIN").is_some()
@@ -135,7 +131,6 @@ pub fn shared_serve_ipc_endpoint(binary_path: &str) -> Option<String> {
     Some(shared_endpoint_from_env("serve-ipc", binary_path))
 }
 
-/// Compute the shared `metis_search_daemon` endpoint for the current OS & user.
 pub fn shared_search_daemon_endpoint(binary_path: &str) -> String {
     shared_endpoint_from_env("search", binary_path)
 }
@@ -201,7 +196,6 @@ fn read_head_branch(git_dir: &Path) -> Option<String> {
     None
 }
 
-/// Outcome returned asynchronously from native daemon services.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServiceOutcome<T> {
     Ready(T),
@@ -235,7 +229,6 @@ struct HelperRpcResponse {
     error: Option<String>,
 }
 
-/// One fuzzy file autocomplete candidate returned by `metis_search_daemon`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchFileCandidate {
@@ -246,7 +239,6 @@ pub struct SearchFileCandidate {
     pub total_frecency_score: i64,
 }
 
-/// Result batch for instant `@` fuzzy file autocomplete.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileAutocompleteResult {
     pub generation: u64,
@@ -281,7 +273,6 @@ struct SearchFilesData {
     total_files: u32,
 }
 
-/// Minimal cross-platform IPC byte stream (UDS on Unix, local Named Pipe on Windows).
 enum IpcStream {
     #[cfg(unix)]
     Unix(std::os::unix::net::UnixStream),
@@ -451,7 +442,6 @@ pub fn fetch_git_changes_once(
     }
 }
 
-/// Latest-wins non-blocking background worker with clean shutdown on `Drop`.
 struct CoalescingWorker<Req: Send + 'static, Res: Send + 'static> {
     slot: Arc<(Mutex<Option<Req>>, Condvar)>,
     stop: Arc<AtomicBool>,

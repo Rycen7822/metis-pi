@@ -161,10 +161,6 @@ export function encodeWireFrame(
 	return out;
 }
 
-/**
- * Incremental bounded decoder for multiplexed strict-LF JSONL and binary blob frames.
- * Enforces line/binary caps before accumulating unbounded data or calling JSON.parse.
- */
 export class WireStreamDecoder {
 	private readonly maxLineBytes: number;
 	private readonly maxBinaryBytes: number;
@@ -330,7 +326,6 @@ export class DualLaneScheduler {
 		this.pendingReset = undefined;
 	}
 
-	/** Clears latched data reset only once client explicitly acknowledges through droppedThroughSeq. */
 	ackDataReset(throughSeq: number): boolean {
 		if (!this.dataInReset) return false;
 		if (this.resetDroppedSeq !== undefined && throughSeq < this.resetDroppedSeq) return false;
@@ -369,7 +364,6 @@ export class DualLaneScheduler {
 			return "enqueued";
 		}
 
-		// Coalesce contiguous block.delta frames waiting in the data queue only when within maxLineBytes.
 		if (!this.dataInReset && envelope.type === "block.delta" && this.dataQueue.length > 0) {
 			const last = this.dataQueue[this.dataQueue.length - 1]!;
 			if (last.kind === "json" && last.envelope?.type === "block.delta") {
@@ -470,10 +464,6 @@ export interface NativeHostTransportOptions extends DualLaneOptions {
 	stdinLease?: Readable | null;
 }
 
-/**
- * Full-duplex IPC transport separating control/data framing from Node fd 0/1/2.
- * Supports Unix Domain Sockets (`0o600`), Windows Named Pipes, or direct Duplex streams.
- */
 export class NativeHostTransport {
 	private server: Server | undefined;
 	private stream: Duplex | undefined;
@@ -495,7 +485,6 @@ export class NativeHostTransport {
 		}
 	}
 
-	/** Watches an explicit stdin EOF lease stream so host shuts down if parent dies. */
 	attachStdinLease(stdinStream: Readable): void {
 		this.leaseCleanup?.();
 		const onLeaseLost = () => {
@@ -514,7 +503,6 @@ export class NativeHostTransport {
 		this.callbacks = callbacks;
 	}
 
-	/** Binds a private Unix socket (`0o600`) or Windows named pipe (`\\.\pipe\...`). */
 	async listen(endpoint: string): Promise<string> {
 		const isWinPipe = endpoint.startsWith("\\\\.\\pipe\\") || endpoint.startsWith("//./pipe/");
 		if (!isWinPipe) {
@@ -524,7 +512,6 @@ export class NativeHostTransport {
 				try {
 					chmodSync(dir, 0o700);
 				} catch {
-					// Best-effort permission hardening on existing directories.
 				}
 			}
 			if (existsSync(endpoint)) unlinkSync(endpoint);
@@ -554,7 +541,6 @@ export class NativeHostTransport {
 		return endpoint;
 	}
 
-	/** Attaches an already-open Duplex stream (accepted socket or socketpair) and starts reading immediately. */
 	attachStream(stream: Duplex): void {
 		if (this.closed) {
 			stream.destroy();
@@ -575,11 +561,9 @@ export class NativeHostTransport {
 				void this.close(`protocol_error:${frameErr.code}`);
 				return;
 			}
-			// Dispatch each frame asynchronously without blocking the reader loop.
 			for (const frame of frames) {
 				queueMicrotask(() => {
 					void Promise.resolve(this.callbacks?.onFrame(frame)).catch(() => {
-						// Handler errors are surfaced through protocol responses.
 					});
 				});
 			}
@@ -671,7 +655,6 @@ export class NativeHostTransport {
 			try {
 				unlinkSync(this.socketPath);
 			} catch {
-				// Already removed.
 			}
 		}
 		this.socketPath = undefined;

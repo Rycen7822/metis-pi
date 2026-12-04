@@ -87,7 +87,6 @@ function resolveWslWindowsTool(envName, exeName) {
 			if (wslPath && existsSync(wslPath)) return wslPath;
 		}
 	} catch {
-		// Fall through to explicit error below.
 	}
 	return undefined;
 }
@@ -173,7 +172,6 @@ function buildFromWslOnDriveD(inputsBefore) {
 				stdio: ["ignore", "pipe", "pipe"],
 			});
 		} catch {
-			// Best-effort Windows directory cleanup; caller verifies D:\dev\temp is clean.
 		}
 	}
 }

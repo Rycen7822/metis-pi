@@ -1,6 +1,3 @@
-//! Integration tests for `AppState` focus priority, Esc/Ctrl+C routing, semantic copy,
-//! `vt100` full-frame terminal rendering, and standalone `metis` CLI passthrough binary.
-
 use std::fs;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -61,7 +58,6 @@ fn ready_app() -> AppState {
             diagnostics: Vec::new(),
         }),
     ));
-    // Complete initial history.open with an empty page so live events aren't buffered.
     let _ = app.handle_host_envelope(WireEnvelope::data(
         Some("hopen-1".into()),
         Some(2),
@@ -89,7 +85,6 @@ fn esc_focus_priority_routes_modal_overlay_selection_autocomplete_then_abort() {
     let ctx = KeyContext::new(false, false);
     let now = Instant::now();
 
-    // Put active run, autocomplete, overlay, decision modal, and boot modal simultaneously.
     let _ = app.handle_host_envelope(WireEnvelope::data(
         None,
         Some(3),
@@ -161,12 +156,10 @@ fn esc_focus_priority_routes_modal_overlay_selection_autocomplete_then_abort() {
         }),
     ));
 
-    // 1. Esc closes BootDecision fail-closed first.
     assert_eq!(app.focus_target(), FocusTarget::BootModal);
     let c1 = app.handle_key_sequence("\x1b", ctx, now);
     assert!(matches!(c1.as_slice(), [AppCommand::SendEnvelope(e)] if matches!(&e.message, Message::BootReply(r) if r.cancelled)));
 
-    // 2. Next Esc closes DecisionModal fail-closed (confirmed == Some(false), cancelled == true).
     assert_eq!(app.focus_target(), FocusTarget::DecisionModal);
     let c2 = app.handle_key_sequence("\x1b", ctx, now);
     assert!(matches!(
@@ -175,7 +168,6 @@ fn esc_focus_priority_routes_modal_overlay_selection_autocomplete_then_abort() {
             if matches!(&e.message, Message::DecisionReply(r) if r.cancelled && r.confirmed == Some(false))
     ));
 
-    // 3. Next Esc closes OverlayView (sending panel close action) without aborting run!
     assert_eq!(app.focus_target(), FocusTarget::OverlayView);
     let c3 = app.handle_key_sequence("\x1b", ctx, now);
     assert!(!app.store.stopping_run);
@@ -186,13 +178,11 @@ fn esc_focus_priority_routes_modal_overlay_selection_autocomplete_then_abort() {
     ));
     assert!(app.modals.overlays.is_empty());
 
-    // 4. Next Esc closes Autocomplete without aborting run!
     assert_eq!(app.focus_target(), FocusTarget::Autocomplete);
     let c4 = app.handle_key_sequence("\x1b", ctx, now);
     assert!(c4.is_empty());
     assert!(app.composer.autocomplete.is_none());
 
-    // 5. Final Esc aborts active run on control lane!
     assert_eq!(app.focus_target(), FocusTarget::Composer);
     let c5 = app.handle_key_sequence("\x1b", ctx, now);
     assert!(app.store.stopping_run);
@@ -227,14 +217,12 @@ fn active_selection_ctrl_c_copies_semantic_text_and_preserves_composer_draft() {
 
     let frame = app.render_frame(80, 20);
     let tx = frame.geometry.transcript;
-    // Locate the row containing "Rust ownership".
     let row_idx = app
         .last_transcript_rows
         .iter()
         .position(|r| r.plain_text().contains("Rust ownership"))
         .expect("assistant row visible");
 
-    // Double-click on "ownership" to select the word semantically, or triple-click for full line.
     let y = tx.y + row_idx as u16;
     let x = tx.x + 6;
     let click = MouseEvent {
@@ -250,7 +238,6 @@ fn active_selection_ctrl_c_copies_semantic_text_and_preserves_composer_draft() {
     app.handle_mouse(click, &mut wheel, now + Duration::from_millis(100));
     assert!(app.selection.has_selection());
 
-    // Ctrl+C copies the semantic text AND preserves the unsent Composer draft!
     let cmds = app.handle_key_sequence("\x03", ctx, now + Duration::from_millis(150));
     assert_eq!(
         cmds,
@@ -273,11 +260,9 @@ fn disconnected_state_is_read_only_wipes_secrets_and_double_ctrl_c_exits() {
     assert!(app.store.connection.is_disconnected());
     assert!(app.modals.login.is_none(), "secret modal must close on disconnect");
 
-    // Pressing Enter in disconnected state MUST NOT send turn.prompt!
     let submit_cmds = app.handle_key_sequence("\r", ctx, now);
     assert!(submit_cmds.is_empty());
 
-    // First Ctrl+C clears draft & arms exit; second Ctrl+C within 1.5s quits cleanly.
     let c1 = app.handle_key_sequence("\x03", ctx, now);
     assert!(c1.is_empty());
     assert!(app.composer.is_empty());
@@ -372,14 +357,12 @@ fn vt100_full_frame_snapshots_render_transcript_tools_modals_and_mask_secrets() 
     assert!(screen1.contains("42 passed"));
     assert!(screen1.contains("/repo/metis"));
 
-    // Toggle Ctrl+T -> thinking becomes visible on incremental diff!
     app.store.toggle_thinking_visible();
     let (buf2, ansi2) = app.render_ansi(Some(&buf1), 90, 26, &emitter);
     vt.process(ansi2.as_bytes());
     let screen2 = vt.screen().contents();
     assert!(screen2.contains("Secret internal reasoning chain"));
 
-    // Open restricted Login modal and type secret -> screen MUST display bullets and NEVER raw secret!
     let mut login = metis_tui_app::modals::LoginModal::restricted_default();
     for ch in "sk-live-TOPSECRET-999".chars() {
         login.push_char(ch);
@@ -392,7 +375,6 @@ fn vt100_full_frame_snapshots_render_transcript_tools_modals_and_mask_secrets() 
     assert!(screen3.contains("•••••"));
     assert!(!screen3.contains("sk-live-TOPSECRET-999"));
 
-    // Open Form decision modal with options and verify compositing cleanly replaces modal area.
     app.modals.login = None;
     app.modals.decisions.push(metis_tui_app::modals::DecisionModal::new(DecisionOpenPayload {
         request_id: "form-1".into(),
@@ -427,7 +409,6 @@ fn vt100_full_frame_snapshots_render_transcript_tools_modals_and_mask_secrets() 
     assert!(screen4.contains("Deploy Config"));
     assert!(screen4.contains("Staging"));
 
-    // Verify TurnAck clears composer on Started disposition.
     app.modals.decisions.clear();
     let ctx = KeyContext::new(false, false);
     app.composer.set_text("hello world".into());
@@ -489,7 +470,6 @@ fn paste_burst_has_zero_typing_hold_and_captures_unbracketed_multiline_paste_wit
     let mut burst = PasteBurst::new();
     let t0 = Instant::now();
 
-    // 1. Single typed ASCII char must appear immediately (zero 8ms RetainFirstChar hold!).
     let cmds = process_stdin_events(
         &mut app,
         vec![StdinEvent::Data("a".into())],
@@ -502,7 +482,6 @@ fn paste_burst_has_zero_typing_hold_and_captures_unbracketed_multiline_paste_wit
     assert_eq!(app.composer.text(), "a", "single typed ASCII char must never be held 8ms");
     app.composer.clear();
 
-    // 2. Rapid unbracketed multi-line paste triggers BeginBuffer + captures \r without submitting!
     let mut ts = t0 + Duration::from_millis(50);
     let payload = "hello world\rsecond line\rthird line";
     for ch in payload.chars() {
@@ -521,7 +500,6 @@ fn paste_burst_has_zero_typing_hold_and_captures_unbracketed_multiline_paste_wit
         );
     }
 
-    // Flush active burst after idle timeout and apply as paste.
     let flush_at = ts + PasteBurst::recommended_active_flush_delay() + Duration::from_millis(2);
     match burst.flush_if_due(flush_at) {
         FlushResult::Paste(pasted) => {
@@ -532,7 +510,6 @@ fn paste_burst_has_zero_typing_hold_and_captures_unbracketed_multiline_paste_wit
     }
     assert_eq!(app.composer.text(), "hello world\nsecond line\nthird line");
 
-    // Trailing Enter inside the 120ms burst suppression window inserts newline instead of submitting.
     let trailing_cmds = process_stdin_events(
         &mut app,
         vec![StdinEvent::Data("\r".into())],
@@ -576,12 +553,10 @@ fn clipboard_sink_writes_atomically_and_osc52_enforces_100kib_cap() {
     })
     .expect("atomic sink write");
     assert_eq!(fs::read_to_string(&sink_file).unwrap(), "atomic clipboard text");
-    // No leftover temp sibling files in directory.
     let entries: Vec<_> = fs::read_dir(&tmp_dir).unwrap().collect();
     assert_eq!(entries.len(), 1);
     let _ = fs::remove_dir_all(&tmp_dir);
 
-    // Without sink, OSC 52 succeeds within 100 KiB and rejects > 100 KiB cleanly without writing.
     let no_env = SingleEnv(None);
     copy_to_clipboard("hi", &no_env, &mut |b| {
         written_raw.extend_from_slice(b);
@@ -602,7 +577,6 @@ fn clipboard_sink_writes_atomically_and_osc52_enforces_100kib_cap() {
 }
 
 fn minimal_1x1_png() -> Vec<u8> {
-    // Valid 1x1 red RGBA PNG generated once for deterministic image tests.
     vec![
         0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
         0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
@@ -621,7 +595,6 @@ fn visual_pipeline_renders_latex_mermaid_kitty_image_with_occlusion_and_paste_cl
     let mut burst = PasteBurst::new();
     let now = Instant::now();
 
-    // CSI 16 t cell pixel size response updates DocStore cell dimensions cleanly.
     let _ = process_stdin_events(
         &mut app,
         vec![StdinEvent::Data("\x1b[6;18;9t".into())],
@@ -632,7 +605,6 @@ fn visual_pipeline_renders_latex_mermaid_kitty_image_with_occlusion_and_paste_cl
     );
     assert_eq!(app.store.doc.cell_dims(), CellDimensions { width_px: 9, height_px: 18 });
 
-    // Stream LaTeX 2D math + Mermaid flowchart + hidden thinking into assistant entry.
     let _ = app.handle_host_envelope(WireEnvelope::data(
         None,
         Some(1),
@@ -682,7 +654,6 @@ fn visual_pipeline_renders_latex_mermaid_kitty_image_with_occlusion_and_paste_cl
         }),
     ));
 
-    // Attach inline PNG image to an entry and verify Kitty APC placement + overlay occlusion!
     let png = minimal_1x1_png();
     let img_id = app.store.doc.allocate_image_id();
     let entry_img = EntryImage::from_raw(img_id, "image/png".into(), Some("shot.png".into()), Some(&png));
@@ -704,7 +675,6 @@ fn visual_pipeline_renders_latex_mermaid_kitty_image_with_occlusion_and_paste_cl
     assert!(screen1.contains("Client") && screen1.contains("Host"), "Mermaid nodes rendered");
     assert!(ansi1.contains("\x1b_G"), "Kitty graphics APC sequence emitted when unoccluded");
 
-    // Semantic copy over transcript excludes hidden thinking text!
     let copied = SelectionExtractor::extract(
         &app.last_transcript_rows,
         SelectionRange::new(0, 0, app.last_transcript_rows.len().saturating_sub(1), 100),
@@ -713,7 +683,6 @@ fn visual_pipeline_renders_latex_mermaid_kitty_image_with_occlusion_and_paste_cl
     assert!(copied.contains("Equation:"));
     assert!(!copied.contains("Hidden chain that must NEVER copy"));
 
-    // Open a large centered modal (`BtwPanel`) over the image -> occlusion strips Kitty slot!
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,
         Some(5),
@@ -732,7 +701,6 @@ fn visual_pipeline_renders_latex_mermaid_kitty_image_with_occlusion_and_paste_cl
     );
     let _ = buf1;
 
-    // PastedImageStore persists pasted PNG, attaches to composer, and cleans up temp file on exit.
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let paste_dir = std::env::temp_dir().join(format!("metis-paste-test-{}-{nanos}", std::process::id()));
     let store = PastedImageStore::new(paste_dir.clone(), true);
@@ -755,10 +723,8 @@ fn codex_footer_working_shimmer_zero_idle_and_native_search_fallback() {
     let mut wheel = WheelScrollAccelerator::default();
     let t0 = Instant::now();
 
-    // Idle state MUST schedule zero animation timers!
     assert_eq!(app.next_animation_interval(), None, "idle app must have ZERO timers");
 
-    // Start run -> 32ms shimmer timer activates and advances on tick_animations.
     let _ = app.handle_host_envelope(WireEnvelope::data(
         None,
         Some(1),
@@ -773,7 +739,6 @@ fn codex_footer_working_shimmer_zero_idle_and_native_search_fallback() {
     assert!(dirty);
     assert!(cmds.is_empty());
 
-    // Settle run -> returns to zero idle timers.
     let _ = app.handle_host_envelope(WireEnvelope::data(
         None,
         Some(2),
@@ -790,7 +755,6 @@ fn codex_footer_working_shimmer_zero_idle_and_native_search_fallback() {
     ));
     assert_eq!(app.next_animation_interval(), None, "settled run must stop shimmer timer");
 
-    // Feed live git summary + Goal status into CodexFooter and click Goal hit target!
     app.apply_git_changes(ServiceOutcome::Ready(GitChangeSummary {
         branch: Some("feat/rust-tui".into()),
         additions: 42,
@@ -841,7 +805,6 @@ fn codex_footer_working_shimmer_zero_idle_and_native_search_fallback() {
             if matches!(&e.message, Message::Action(a) if a.target == "goal" && a.kind == "open")
     ));
 
-    // Native search daemon for `@` mentions with seamless fallback to host `completion.query`.
     app.search_daemon_enabled = true;
     let _ = app.handle_key_sequence("@", ctx, t0);
     let q_cmds = app.handle_key_sequence("m", ctx, t0);
@@ -867,7 +830,6 @@ fn codex_footer_working_shimmer_zero_idle_and_native_search_fallback() {
         "src/main.rs"
     );
 
-    // When daemon is unavailable, automatically falls back to host `completion.query`!
     let _ = app.handle_key_sequence("a", ctx, t0);
     let fb_cmd = app.apply_search_daemon_result(ServiceOutcome::Unavailable("offline".into()));
     assert!(matches!(
@@ -882,7 +844,6 @@ fn pi_selectors_slash_commands_bash_search_and_prompt_jumps() {
     let ctx = KeyContext::new(false, false);
     let t0 = Instant::now();
 
-    // Seed two prompts + assistant replies for OSC 133 jump, /copy, and Ctrl+Shift+F search.
     app.store.doc.push_local_entry("u1".into(), EntryKind::User, "First prompt alpha".into(), false);
     app.store.doc.push_local_entry(
         "a1".into(),
@@ -894,7 +855,6 @@ fn pi_selectors_slash_commands_bash_search_and_prompt_jumps() {
     app.store.doc.push_local_entry("a2".into(), EntryKind::Assistant, "Latest assistant answer".into(), false);
     let _ = app.render_frame(90, 24);
 
-    // 1. Ctrl+L opens ModelSelector + sends models.list; host response hydrates choices; Enter sends model.set!
     let m_cmds = app.handle_key_sequence("\x0c", ctx, t0);
     let req_id = match m_cmds.as_slice() {
         [AppCommand::SendEnvelope(e)] if matches!(&e.message, Message::ModelsList(_)) => {
@@ -918,7 +878,7 @@ fn pi_selectors_slash_commands_bash_search_and_prompt_jumps() {
         }),
     ));
     assert!(matches!(app.modals.selector, Some(ActiveSelector::Model(_))));
-    let _ = app.handle_key_sequence("\x1b[B", ctx, t0); // down -> gpt-5
+    let _ = app.handle_key_sequence("\x1b[B", ctx, t0);
     let sel_cmds = app.handle_key_sequence("\r", ctx, t0);
     assert!(matches!(
         sel_cmds.as_slice(),
@@ -927,7 +887,6 @@ fn pi_selectors_slash_commands_bash_search_and_prompt_jumps() {
     ));
     assert!(app.modals.selector.is_none());
 
-    // 2. Ctrl+P cycles model forward; Shift+Tab cycles thinking level.
     let cyc = app.handle_key_sequence("\x10", ctx, t0);
     assert!(matches!(
         cyc.as_slice(),
@@ -940,7 +899,6 @@ fn pi_selectors_slash_commands_bash_search_and_prompt_jumps() {
         [AppCommand::SendEnvelope(e)] if matches!(&e.message, Message::ThinkingCycle(_))
     ));
 
-    // 3. Double-Esc opens `/tree`, hydrates TreeChildrenResult, and Esc closes cleanly.
     assert!(app.handle_key_sequence("\x1b", ctx, t0).is_empty());
     let tree_cmds = app.handle_key_sequence("\x1b", ctx, t0 + Duration::from_millis(120));
     assert!(matches!(app.modals.selector, Some(ActiveSelector::Tree(_))));
@@ -970,14 +928,12 @@ fn pi_selectors_slash_commands_bash_search_and_prompt_jumps() {
     let _ = app.handle_key_sequence("\x1b", ctx, t0 + Duration::from_millis(200));
     assert!(app.modals.selector.is_none());
 
-    // 4. Ctrl+X copies latest assistant message cleanly.
     let cp_cmds = app.handle_key_sequence("\x18", ctx, t0);
     assert!(matches!(
         cp_cmds.as_slice(),
         [AppCommand::CopyToClipboard(txt)] if txt.contains("Latest assistant answer")
     ));
 
-    // 5. `!echo hi` & `!!secret` send Bash control ops and render BashExecutionCard.
     app.composer.set_text("!!echo hidden".into());
     let bash_cmds = app.handle_key_sequence("\r", ctx, t0);
     let bash_req = match bash_cmds.as_slice() {
@@ -1000,7 +956,6 @@ fn pi_selectors_slash_commands_bash_search_and_prompt_jumps() {
     ));
     assert!(app.active_bash_entry_id.is_none());
 
-    // 6. Ctrl+Shift+F opens SearchOverlay, finds whitespace-normalized match, and renders highlights!
     let _ = app.handle_key_sequence("\x1b[70;6u", KeyContext::new(true, false), t0);
     assert!(app.modals.search.is_some());
     for ch in "unique needle".chars() {
@@ -1015,7 +970,6 @@ fn pi_selectors_slash_commands_bash_search_and_prompt_jumps() {
     let _ = app.handle_key_sequence("\x1b", ctx, t0);
     assert!(app.modals.search.is_none());
 
-    // 7. Ctrl+Up / Ctrl+Down OSC 133 prompt jumps do not panic and update viewport cleanly.
     let _ = app.handle_key_sequence("\x1b[1;5A", ctx, t0);
     let _ = app.handle_key_sequence("\x1b[1;5B", ctx, t0);
 }
@@ -1026,8 +980,6 @@ fn metis_panels_questionnaire_btw_goal_judge_subagents_bgshell_condense_and_mcp(
     let ctx = KeyContext::new(false, false);
     let t0 = Instant::now();
 
-    // 1. QuestionnaireModal (`ask_user_question` in `skip` mode): BEL, Ctrl+] collapse/reopen,
-    //    $EDITOR handoff, and 10-minute fail-closed timeout (NEVER approval!).
     let q_params = QuestionParams {
         questions: vec![QuestionData {
             question: "Pick database?".into(),
@@ -1061,7 +1013,6 @@ fn metis_panels_questionnaire_btw_goal_judge_subagents_bgshell_condense_and_mcp(
     assert!(app.modals.questionnaire.is_some());
     assert_eq!(app.next_animation_interval(), Some(Duration::from_secs(1)));
 
-    // Open notes (`n`), request external `$EDITOR` (`Ctrl+G`), and verify command emitted!
     let _ = app.handle_key_sequence("n", ctx, t0);
     let _ = app.handle_key_sequence("h", ctx, t0);
     let _ = app.handle_key_sequence("i", ctx, t0);
@@ -1071,14 +1022,12 @@ fn metis_panels_questionnaire_btw_goal_judge_subagents_bgshell_condense_and_mcp(
         [AppCommand::OpenExternalEditorForQuestionnaire { initial_value, .. }] if initial_value == "hi"
     ));
 
-    // Ctrl+] hides without losing draft, and second Ctrl+] reopens cleanly!
     let _ = app.handle_key_sequence("\x1d", ctx, t0);
     assert!(app.modals.questionnaire.as_ref().unwrap().collapsed);
-    let _ = app.render_frame(100, 26); // renders collapsed banner cleanly
+    let _ = app.render_frame(100, 26);
     let _ = app.handle_key_sequence("\x1d", ctx, t0);
     assert!(!app.modals.questionnaire.as_ref().unwrap().collapsed);
 
-    // 10-minute skip timeout MUST emit fail-closed DecisionReply (`cancelled: true, timed_out: true, confirmed: Some(false)`).
     let (_, timeout_cmds) = app.tick_animations(t0 + Duration::from_millis(SKIP_TIMEOUT_MS + 1000));
     assert!(app.modals.questionnaire.is_none());
     assert!(matches!(
@@ -1091,7 +1040,6 @@ fn metis_panels_questionnaire_btw_goal_judge_subagents_bgshell_condense_and_mcp(
             )
     ));
 
-    // 2. BtwPanel (`view.open` + `view.state_patch` + submit action).
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,
         Some(2),
@@ -1124,9 +1072,8 @@ fn metis_panels_questionnaire_btw_goal_judge_subagents_bgshell_condense_and_mcp(
                 Message::Action(a) if a.target == "btw" && a.kind == "prompt" && a.payload["text"] == "check logs"
             )
     ));
-    let _ = app.handle_key_sequence("\x1b", ctx, t0); // close BTW
+    let _ = app.handle_key_sequence("\x1b", ctx, t0);
 
-    // 3. GoalPopup with active judge op: Esc emits `op.cancel` and NEVER aborts main run!
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,
         Some(4),
@@ -1147,7 +1094,6 @@ fn metis_panels_questionnaire_btw_goal_judge_subagents_bgshell_condense_and_mcp(
     assert!(!app.store.stopping_run);
     app.modals.overlays.clear();
 
-    // 4. SubagentWidget + BackgroundShellWidget + CondenseProgressWidget + McpPanel.
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,
         Some(5),
@@ -1172,7 +1118,7 @@ fn metis_panels_questionnaire_btw_goal_judge_subagents_bgshell_condense_and_mcp(
             placement: WidgetPlacement::AboveEditor,
         }),
     ));
-    let bg_cmds = app.handle_key_sequence("\x1bw", ctx, t0); // Alt+W toggle fold
+    let bg_cmds = app.handle_key_sequence("\x1bw", ctx, t0);
     assert!(matches!(
         bg_cmds.as_slice(),
         [AppCommand::SendEnvelope(e)]
@@ -1190,7 +1136,6 @@ fn metis_panels_questionnaire_btw_goal_judge_subagents_bgshell_condense_and_mcp(
     ));
     assert!(app.store.condense_progress.active);
 
-    // McpPanel via ViewOpen -> `r` triggers reconnect action!
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,
         Some(8),
@@ -1218,12 +1163,10 @@ fn metis_panels_questionnaire_btw_goal_judge_subagents_bgshell_condense_and_mcp(
 #[test]
 fn regression_idle_delta_epoch_deadline_and_animation_deadline_clamp() {
     let mut app = ready_app();
-    // Simulate a previous tick far in the past, then returning to idle.
     let past = Instant::now() - Duration::from_secs(900);
     app.reset_animation_clock(past);
     assert_eq!(app.next_animation_interval(), None);
 
-    // Open a `skip` questionnaire with an epoch deadline (`now + 45s`).
     let now_epoch_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1261,7 +1204,6 @@ fn regression_idle_delta_epoch_deadline_and_animation_deadline_clamp() {
     let rem_init = app.modals.questionnaire.as_ref().unwrap().remaining_skip_ms().unwrap();
     assert!((40_000..=45_000).contains(&rem_init), "epoch deadline respected: {rem_init}ms");
 
-    // First 1s tick after 15m idle MUST NOT time out immediately!
     let t_now = Instant::now();
     let (_, cmds) = app.tick_animations(t_now + Duration::from_secs(1));
     assert!(cmds.is_empty(), "questionnaire must NOT time out on first tick after long idle");
@@ -1269,7 +1211,6 @@ fn regression_idle_delta_epoch_deadline_and_animation_deadline_clamp() {
     let rem_after = app.modals.questionnaire.as_ref().unwrap().remaining_skip_ms().unwrap();
     assert!((39_000..rem_init).contains(&rem_after));
 
-    // Verify `clamp_animation_deadline` shortens a 1s deadline when a 32ms shimmer starts.
     let dl_1s = clamp_animation_deadline(None, t_now, Some(Duration::from_secs(1))).unwrap();
     let dl_32ms = clamp_animation_deadline(Some(dl_1s), t_now, Some(Duration::from_millis(32))).unwrap();
     assert_eq!(dl_32ms, t_now + Duration::from_millis(32));
@@ -1320,7 +1261,6 @@ fn regression_metis_telemetry_populates_chrome_without_leaking_json() {
         }),
     ));
 
-    // Must NEVER store raw telemetry JSON in `statuses` or `footer_snapshot.extension_statuses`!
     assert!(app.store.statuses.iter().all(|(k, _)| k != "metis:telemetry"));
     assert!(app.store.footer_snapshot.extension_statuses.is_empty());
     assert_eq!(app.store.footer_snapshot.model_id.as_deref(), Some("claude-sonnet-4"));
@@ -1347,7 +1287,6 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
     let ctx = KeyContext::new(false, false);
     let t0 = Instant::now();
 
-    // 1. Questionnaire: exact `questionnaire.ts` fields (q:0 + global_note with 0 options!) -> mounts QuestionnaireModal!
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,
         Some(1),
@@ -1402,9 +1341,6 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
             )
     ));
 
-    // 2. BTW: `/btw ask` routes via `turn.prompt` (no local generation:0 placeholder), then
-    //    host `view.open("btw", gen=1)` mounts BtwPanel, renders `thread` + `pendingQuestion`,
-    //    and Alt+P emits `set_access` { access: "write" } with host generation 1.
     app.composer.set_text("/btw inspect logs".into());
     let btw_open = app.handle_key_sequence("\r", ctx, t0);
     let btw_req_id = match btw_open.as_slice() {
@@ -1453,7 +1389,7 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
     } else {
         panic!("expected BtwPanel");
     }
-    let acc_cmds = app.handle_key_sequence("\x1bp", ctx, t0); // Alt+P
+    let acc_cmds = app.handle_key_sequence("\x1bp", ctx, t0);
     assert!(matches!(
         acc_cmds.as_slice(),
         [AppCommand::SendEnvelope(e)]
@@ -1468,7 +1404,6 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
     ));
     let _ = app.handle_key_sequence("\x1b", ctx, t0);
 
-    // 3. BgShell: `status` + `tailLines` + `folded` + `activeSessionId` + `CloseView("bg_shell")` clear!
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,
         Some(3),
@@ -1502,7 +1437,6 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
     ));
     assert!(app.store.bg_shell.sessions.is_empty());
 
-    // 4. Subagents: widget header/overflow filter + `agents` target + `inspection` + `answer` with `uiRequestId`!
     let parsed_lines = parse_subagent_widget_lines(&[
         "Subagents · 2 active".into(),
         "  worker-a · running · bash…".into(),
@@ -1547,7 +1481,6 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
     ));
     let _ = app.handle_key_sequence("\x1b", ctx, t0);
 
-    // 5. Goal nested `state.goal` + `goal_judge` close target!
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,
         Some(6),
@@ -1592,7 +1525,6 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
             if matches!(&e.message, Message::Action(a) if a.target == "goal_judge" && a.kind == "close")
     ));
 
-    // 6. MCP `toolsCount` + `a` -> `auth` action!
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,
         Some(8),
@@ -1617,7 +1549,6 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
     ));
     let _ = app.handle_key_sequence("\x1b", ctx, t0);
 
-    // 7. Condense `/pruner` form preserves `kind: "text"` fields as strings and closes on `CloseDecision`!
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,
         Some(9),
@@ -1644,7 +1575,7 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
             cancellable: true,
         }),
     ));
-    let save_cmds = app.handle_key_sequence("\x13", ctx, t0); // Ctrl+S
+    let save_cmds = app.handle_key_sequence("\x13", ctx, t0);
     assert!(matches!(
         save_cmds.as_slice(),
         [AppCommand::SendEnvelope(e)]
@@ -1654,7 +1585,6 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
                     if r.values.as_ref().and_then(|v| v["protectedTools"].as_str()) == Some("bash, edit")
             )
     ));
-    // Re-open and verify CloseDecision closes ActiveMetisPanel::CondenseForm cleanly.
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,
         Some(10),
@@ -1683,7 +1613,6 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
     ));
     assert!(app.modals.overlays.is_empty());
 
-    // 8. Text paste `@main` with search_daemon_enabled emits QuerySearchDaemon follow-up command.
     app.search_daemon_enabled = true;
     let paste_cmds = app.handle_paste("@main");
     assert!(matches!(
@@ -1700,8 +1629,6 @@ fn regression_extension_slash_commands_route_through_turn_prompt() {
     let t0 = Instant::now();
     let mut seq = 1u64;
 
-    // 1. All Metis extension slash commands flow through `turn.prompt` into Pi's dispatcher
-    //    (NEVER premature local `generation: 0` placeholders or direct `action { kind: "open" }`).
     let commands = [
         "/btw",
         "/btw summarize diff",
@@ -1742,7 +1669,6 @@ fn regression_extension_slash_commands_route_through_turn_prompt() {
         assert!(app.composer.is_empty(), "composer should clear on TurnAck::Handled for {cmd}");
     }
 
-    // 2. Host-pushed `view.open` and `decision.open` mount all 5 panels with host generation.
     let cases = [
         ("btw", NativeViewKind::Btw, "BTW Side Chat", 3u64, json!({ "open": true, "access": "read", "status": "Ready" })),
         (
@@ -1802,7 +1728,6 @@ fn regression_extension_slash_commands_route_through_turn_prompt() {
         assert!(app.modals.overlays.is_empty());
     }
 
-    // CondenseFormModal via host `decision.open { kind: Form }`.
     seq += 1;
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,
@@ -1836,7 +1761,6 @@ fn regression_extension_slash_commands_route_through_turn_prompt() {
     ));
     assert!(app.modals.overlays.is_empty());
 
-    // 3. Non-slash interactive triggers (`SubagentWidget` click) continue working cleanly.
     seq += 1;
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,

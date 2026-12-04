@@ -86,7 +86,6 @@ class MinimalSessionManager {
 	}
 }
 
-/** Creates an isolated UDS/pipe NativeHostServer test harness and completes hello/host.ready handshake. */
 async function createBridgeHarness(t, options = {}) {
 	const dir = mkdtempSync(path.join(os.tmpdir(), "metis-bridges-test-"));
 	t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -222,7 +221,6 @@ test("Bridge registry enforces view generation staleness, op.cancel, and session
 	const openFrame = await harness.nextFrame((f) => f.type === "view.open" && f.payload.viewId === "demo-view");
 	assert.equal(openFrame.payload.generation, viewGeneration);
 
-	// Matching generation succeeds.
 	const okResp = await harness.request("action", {
 		target: "demo-view",
 		kind: "ping",
@@ -231,7 +229,6 @@ test("Bridge registry enforces view generation staleness, op.cancel, and session
 	assert.equal(okResp.payload.ok, true);
 	assert.deepEqual(okResp.payload.result, { kind: "ping", hits: 1 });
 
-	// Stale generation fails closed with STALE_GENERATION without invoking handler.
 	const staleResp = await harness.request("action", {
 		target: "demo-view",
 		kind: "ping",
@@ -241,7 +238,6 @@ test("Bridge registry enforces view generation staleness, op.cancel, and session
 	assert.equal(staleResp.payload.error.code, "STALE_GENERATION");
 	assert.equal(actionHits, 1);
 
-	// Wire op.cancel reaches bridge-registered cancellable op.
 	const cancelResp = await harness.request("op.cancel", {
 		targetRequestId: "bridge-op-1",
 		reason: "user_esc",
@@ -249,7 +245,6 @@ test("Bridge registry enforces view generation staleness, op.cancel, and session
 	assert.equal(cancelResp.payload.ok, true);
 	assert.equal(cancelledReason, "user_esc");
 
-	// Reload triggers bridge session transition cleanup.
 	const reloadResp = await harness.request("session.reload", {});
 	assert.equal(reloadResp.payload.ok, true);
 	assert.ok(transitions.includes("session_transition:session.reload"));
@@ -297,7 +292,6 @@ test("AppearanceMetricsBridge + extensions/appearance.ts emit pure-data telemetr
 		getContextUsage: () => ({ tokens: 40_000, contextWindow: 200_000, percent: 20 }),
 		sessionManager: {
 			getSessionId: () => "sess-appearance-1",
-			// Intentionally omit getEntriesMetadata to verify fallback to getEntries() rebuilds UsageLedger.
 			getEntries: () => [
 				{
 					id: "entry-rebuilt-1",
@@ -314,15 +308,12 @@ test("AppearanceMetricsBridge + extensions/appearance.ts emit pure-data telemetr
 		ui: harness.ui,
 	};
 
-	// Activate extension under mode: "native-ui" — zero pi-tui / zero prototype patches!
 	handlers.get("session_start")({}, ctx);
 	const bridge = harness.server.bridges.get("appearance");
 	assert.ok(bridge instanceof AppearanceMetricsBridge);
-	// UsageLedger rebuilt via getEntries() fallback on session_start.
 	assert.equal(bridge.getSnapshot().sessionUsage?.input, 300);
 	assert.equal(bridge.getSnapshot().sessionUsage?.output, 70);
 
-	// Emit condense context usage override via METIS_EVENTS (matched by sessionId).
 	eventBus.emit(METIS_EVENTS.condenseContextUsage, {
 		sessionId: "sess-appearance-1",
 		tokens: 60_000,
@@ -330,7 +321,6 @@ test("AppearanceMetricsBridge + extensions/appearance.ts emit pure-data telemetr
 	assert.equal(bridge.getSnapshot().contextUsage?.tokens, 60_000);
 	assert.equal(bridge.getSnapshot().contextUsage?.source, "condense-estimate");
 
-	// Reset condense override (tokens: null clears estimate back to host usage).
 	eventBus.emit(METIS_EVENTS.condenseContextUsage, {
 		sessionId: "sess-appearance-1",
 		tokens: null,
@@ -338,7 +328,6 @@ test("AppearanceMetricsBridge + extensions/appearance.ts emit pure-data telemetr
 	assert.equal(bridge.getSnapshot().contextUsage?.tokens, 40_000);
 	assert.equal(bridge.getSnapshot().contextUsage?.source, "host");
 
-	// Drive a full turn with routed responseModel, duplicate usage dedup, codemode + nested tool, and safety notice.
 	handlers.get("agent_start")({}, ctx);
 	handlers.get("turn_start")({}, ctx);
 	handlers.get("message_start")({ message: { role: "assistant" } }, ctx);
@@ -368,7 +357,6 @@ test("AppearanceMetricsBridge + extensions/appearance.ts emit pure-data telemetr
 		content: [{ type: "text", text: "done" }],
 	};
 	handlers.get("message_end")({ message: assistantMsg }, ctx);
-	// Re-delivering identical responseId must NOT double-count sessionUsage.
 	handlers.get("message_end")({ message: assistantMsg }, ctx);
 	handlers.get("agent_end")({ messages: [assistantMsg] }, ctx);
 	handlers.get("agent_settled")({ aborted: false, stopReason: "stop" }, ctx);
@@ -387,7 +375,6 @@ test("AppearanceMetricsBridge + extensions/appearance.ts emit pure-data telemetr
 	assert.ok(snap.lastSafetyNotice && snap.lastSafetyNotice.length > 0);
 	assert.ok(snap.lastSummary?.formattedLine.length > 0);
 
-	// Verify wire status updates & safety notify were emitted cleanly.
 	const telemetryFrame = await harness.nextFrame(
 		(f) => f.type === "status" && f.payload.key === APPEARANCE_TELEMETRY_STATUS_KEY,
 	);
@@ -403,7 +390,6 @@ test("AppearanceMetricsBridge + extensions/appearance.ts emit pure-data telemetr
 	);
 	assert.ok(safetyNotify.payload.message.includes("safety"));
 
-	// Aborted settlement must NOT emit a safety error notification.
 	const notifyCountBefore = harness.queue.filter((f) => f.type === "notify" && f.payload.level === "error").length;
 	handlers.get("agent_end")({ messages: [assistantMsg] }, ctx);
 	handlers.get("agent_settled")({ aborted: true, stopReason: "aborted" }, ctx);
@@ -411,7 +397,6 @@ test("AppearanceMetricsBridge + extensions/appearance.ts emit pure-data telemetr
 	const notifyCountAfter = harness.queue.filter((f) => f.type === "notify" && f.payload.level === "error").length;
 	assert.equal(notifyCountAfter, notifyCountBefore);
 
-	// Verify /codex-ui reports native-ui pure-data diagnostics cleanly.
 	commands.get("codex-ui").handler("", ctx);
 	const diagNotify = await harness.nextFrame(
 		(f) => f.type === "notify" && f.payload.message.includes("mode: native-ui"),
@@ -424,7 +409,6 @@ test("QuestionnaireBridge validates params, maps answers/previews, and fails clo
 	const qBridge = new QuestionnaireBridge();
 	harness.server.bridges.register(qBridge);
 
-	// 1. Validation rejects reserved "Other" option & duplicate questions without opening a dialog.
 	const invalidResult = await qBridge.ask({
 		questions: [
 			{
@@ -479,7 +463,6 @@ test("QuestionnaireBridge validates params, maps answers/previews, and fails clo
 	assert.equal(badModeResult.details.cancelled, true);
 	assert.equal(badModeResult.details.error, "invalid_mode");
 
-	// 2. Single-select (with preview integrity) + multi-select + custom text + global note.
 	const params = {
 		mode: "blocking",
 		questions: [
@@ -518,7 +501,6 @@ test("QuestionnaireBridge validates params, maps answers/previews, and fails clo
 	assert.equal(openFrame.payload.fields[0].options[0].previewMarkdown, "```rust\nfn main() {}\n```");
 	assert.equal(openFrame.payload.deadlineMs, undefined);
 
-	// Send reply with spoofed preview field — bridge MUST use author preview and NEVER trust spoofed preview.
 	harness.send({
 		v: PROTOCOL_MAJOR,
 		lane: "control",
@@ -549,7 +531,6 @@ test("QuestionnaireBridge validates params, maps answers/previews, and fails clo
 	assert.equal(answered.details.answers[2].preview, undefined);
 	assert.equal(answered.details.globalNote, "Ship clean.");
 
-	// 3. Explicit cancel fails closed.
 	const cancelPending = qBridge.ask({
 		mode: "blocking",
 		questions: [
@@ -576,7 +557,6 @@ test("QuestionnaireBridge validates params, maps answers/previews, and fails clo
 	assert.equal(cancelled.details.timedOut, undefined);
 	assert.ok(cancelled.content[0].text.toLowerCase().includes("declined"));
 
-	// 4. `mode: "skip"` deadline timeout fails closed — timeout NEVER equals approval!
 	const skipPayload = buildQuestionnaireDecisionPayload(
 		{
 			mode: "skip",
@@ -617,7 +597,6 @@ test("QuestionnaireBridge validates params, maps answers/previews, and fails clo
 	assert.equal(timedOut.details.answers.length, 0);
 	assert.ok(timedOut.content[0].text.includes("not a user decision or approval"));
 
-	// 5. Abrupt client disconnect fails closed (never resolves as approved).
 	const disconnectPending = runNativeQuestionnaire(harness.ui, {
 		mode: "blocking",
 		questions: [
@@ -639,7 +618,6 @@ test("QuestionnaireBridge validates params, maps answers/previews, and fails clo
 });
 
 test("BtwBridge streams under isolated streamId, enforces real access policy, aborts on downgrade, and hands off", async (t) => {
-	// Verify real access-policy read vs write tool enforcement.
 	assert.deepEqual(btwTools("read"), ["read", "grep", "find", "ls"]);
 	assert.ok(btwTools("write").includes("bash"));
 	assert.equal(checkBtwToolAccess("read", "bash")?.block, true);
@@ -746,7 +724,6 @@ test("BtwBridge streams under isolated streamId, enforces real access policy, ab
 	assert.equal(opened.payload.state.access, "read");
 	assert.deepEqual(opened.payload.state.activeTools, btwTools("read"));
 
-	// Dispatch prompt action and verify isolated BTW stream events.
 	const promptResp = await harness.request("action", {
 		target: BTW_VIEW_ID,
 		kind: "prompt",
@@ -763,7 +740,6 @@ test("BtwBridge streams under isolated streamId, enforces real access policy, ab
 	assert.equal(settled.payload.aborted, false);
 	assert.equal(btwBridge.getState().thread.length, 1);
 
-	// Upgrade to "write" access.
 	const writeResp = await harness.request("action", {
 		target: BTW_VIEW_ID,
 		kind: "set_access",
@@ -773,7 +749,6 @@ test("BtwBridge streams under isolated streamId, enforces real access policy, ab
 	assert.equal(btwBridge.getState().access, "write");
 	assert.deepEqual(appliedTools.at(-1), btwTools("write"));
 
-	// Invalid access fails closed.
 	const badAccess = await harness.request("action", {
 		target: BTW_VIEW_ID,
 		kind: "set_access",
@@ -782,7 +757,6 @@ test("BtwBridge streams under isolated streamId, enforces real access policy, ab
 	assert.equal(badAccess.payload.ok, false);
 	assert.equal(badAccess.payload.error.code, "INVALID_ACCESS");
 
-	// Downgrading "write" -> "read" while streaming MUST abort the active request!
 	activeMode = "slow";
 	const slowPromptReq = harness.request("action", {
 		target: BTW_VIEW_ID,
@@ -799,7 +773,6 @@ test("BtwBridge streams under isolated streamId, enforces real access policy, ab
 	assert.equal(abortCalls, 1);
 	await slowPromptReq;
 
-	// op.cancel targeting active BTW streamId cleanly aborts the side stream too.
 	const cancelSlowReq = harness.request("action", {
 		target: BTW_VIEW_ID,
 		kind: "prompt",
@@ -814,7 +787,6 @@ test("BtwBridge streams under isolated streamId, enforces real access policy, ab
 	await cancelSlowReq;
 	assert.equal(abortCalls, 2);
 
-	// Handoff summarizes thread, injects into main chat, persists reset, and returns to read access.
 	const expectedTurns = btwBridge.getState().thread.length;
 	assert.ok(expectedTurns >= 1);
 	const handoffResp = await harness.request("action", {
@@ -827,7 +799,6 @@ test("BtwBridge streams under isolated streamId, enforces real access policy, ab
 	assert.equal(btwBridge.getState().thread.length, 0);
 	assert.equal(btwBridge.getState().access, "read");
 
-	// Mid-stream resetThread MUST immediately emit run.settled(aborted) & unregister op without leaving orphaned streams.
 	const midResetPrompt = harness.request("action", {
 		target: BTW_VIEW_ID,
 		kind: "prompt",
@@ -843,7 +814,6 @@ test("BtwBridge streams under isolated streamId, enforces real access policy, ab
 	releaseSlowPrompt?.();
 	await midResetPrompt;
 
-	// Mid-stream restoreThread MUST also emit run.settled(aborted) immediately.
 	const midRestorePrompt = harness.request("action", {
 		target: BTW_VIEW_ID,
 		kind: "prompt",
@@ -858,7 +828,6 @@ test("BtwBridge streams under isolated streamId, enforces real access policy, ab
 	releaseSlowPrompt?.();
 	await midRestorePrompt;
 
-	// Close emits view.close.
 	const closeResp = await harness.request("action", { target: BTW_VIEW_ID, kind: "close" });
 	assert.equal(closeResp.payload.ok, true);
 	await harness.nextFrame((f) => f.type === "view.close" && f.payload.viewId === BTW_VIEW_ID);
@@ -893,7 +862,6 @@ test("GoalBridge opens goal/goal_judge views, handles clickable judge-summary, a
 	});
 	harness.server.bridges.register(goalBridge);
 
-	// Clickable goal-judge-summary card metadata opens Judge view focused on turn-2.
 	const cardMeta = buildGoalJudgeSummaryActionMeta({
 		turnId: "turn-2",
 		verdict: "complete",
@@ -909,7 +877,6 @@ test("GoalBridge opens goal/goal_judge views, handles clickable judge-summary, a
 	assert.equal(judgeOpen.payload.state.selectedTurnId, "turn-2");
 	assert.equal(judgeOpen.payload.state.turns.length, 2);
 
-	// Open goal panel, verify stale goalId rejection, valid pause, and objective save.
 	goalBridge.openGoalView();
 	await harness.nextFrame((f) => f.type === "view.open" && f.payload.viewId === GOAL_VIEW_ID);
 
@@ -945,7 +912,6 @@ test("GoalBridge opens goal/goal_judge views, handles clickable judge-summary, a
 	assert.equal(pauseResp.payload.ok, true);
 	assert.equal(controlCalls[0].action, "pause");
 
-	// Active cancellable quality gate + judge evaluation abort cleanly via wire op.cancel (zero onTerminalInput!).
 	const gateController = new AbortController();
 	const gateOp = goalBridge.beginGateOperation(gateController);
 	assert.equal(goalBridge.getGoalViewState().activeGateOpId, gateOp.opId);
@@ -964,8 +930,6 @@ test("GoalBridge opens goal/goal_judge views, handles clickable judge-summary, a
 	assert.equal(judgeOp.cancelledByUser(), true);
 	judgeOp.finish();
 
-	// Replacing an active op aborts the superseded op; finishing one op preserves a running sibling's working state;
-	// and session transition clears the working indicator cleanly without leaking.
 	const supersededGate = new AbortController();
 	goalBridge.beginGateOperation(supersededGate, "Gate 1");
 	const gate2 = new AbortController();
@@ -976,7 +940,6 @@ test("GoalBridge opens goal/goal_judge views, handles clickable judge-summary, a
 	const siblingJudge = new AbortController();
 	goalBridge.beginJudgeOperation(siblingJudge, undefined, "Sibling Judge");
 	await harness.nextFrame((f) => f.type === "working" && f.payload.message === "Gate 2");
-	// Drain all prior frames (including earlier judgeOp.finish() working=false).
 	harness.queue.length = 0;
 	gateOp2.finish();
 	const keptWorking = await harness.nextFrame((f) => f.type === "working");
@@ -1016,7 +979,6 @@ test("SubagentsBridge streams incremental pi_view(agent_id, after) without consu
 	});
 	harness.server.bridges.register(subagentsBridge);
 
-	// Publish active agent tree + attention notice + recovery warning.
 	subagentsBridge.updateSnapshot({
 		agents: [
 			{ id: "ag-1", name: "worker-alpha", state: "running", active_tools: ["read"], tool_uses: 3, total_tokens: 1200 },
@@ -1045,7 +1007,6 @@ test("SubagentsBridge streams incremental pi_view(agent_id, after) without consu
 	);
 	assert.ok(statusFrame.payload.text.includes("2 subagent deliveries unconfirmed"));
 
-	// Open agents view + incremental inspect & poll_inspect.
 	await subagentsBridge.open();
 	const openView = await harness.nextFrame((f) => f.type === "view.open" && f.payload.viewId === SUBAGENTS_VIEW_ID);
 	assert.equal(openView.payload.state.readDoesNotConsume, true);
@@ -1075,7 +1036,6 @@ test("SubagentsBridge streams incremental pi_view(agent_id, after) without consu
 	assert.equal(pollResp.payload.result.inspection.entries.length, 3);
 	assert.equal(receiptsConsumed, 0);
 
-	// Answer needs_input agent, interrupt running agent, then close.
 	const answerResp = await harness.request("action", {
 		target: SUBAGENTS_VIEW_ID,
 		kind: "answer",
@@ -1100,7 +1060,6 @@ test("SubagentsBridge streams incremental pi_view(agent_id, after) without consu
 test("Workspace panel bridges cover BgShell, Condense form, UTF-8/Abort completions, and /mcp panel", async (t) => {
 	const harness = await createBridgeHarness(t);
 
-	// --- 1. BgShellBridge ---
 	const sessions = [
 		{
 			id: 101,
@@ -1148,7 +1107,6 @@ test("Workspace panel bridges cover BgShell, Condense form, UTF-8/Abort completi
 	assert.deepEqual(terminated, [101, 102]);
 	await harness.nextFrame((f) => f.type === "view.close" && f.payload.viewId === BG_SHELL_VIEW_ID);
 
-	// --- 2. Condense `/pruner` declarative decision.open { kind: "form" } ---
 	let savedConfig = null;
 	let appliedConfig = null;
 	const cancelFormPending = openCondenseSettingsForm(harness.ui, {
@@ -1211,7 +1169,6 @@ test("Workspace panel bridges cover BgShell, Condense form, UTF-8/Abort completi
 	assert.deepEqual(savedConfig.protectedPaths, ["src/**", "docs/**"]);
 	assert.ok(submitFormRes.invalidFields.includes("minBatchChars"));
 
-	// --- 3. Unified CompletionBridge (commands + skill-mux CJK/emoji UTF-8 + neural-search @ + AbortSignal) ---
 	const completionBridge = new CompletionBridge({
 		listCommands: () => [
 			{
@@ -1235,11 +1192,10 @@ test("Workspace panel bridges cover BgShell, Condense form, UTF-8/Abort completi
 	});
 	harness.server.bridges.register(completionBridge);
 
-	// 3a. Multi-skill completion with 3-byte UTF-8 CJK `￥` + UTF-8/UTF-16 emoji roundtrip + mid-char/NaN safety.
 	const emojiSample = "读取 🚀 ￥be";
 	assert.equal(utf8ByteOffsetToUtf16(emojiSample, Buffer.byteLength(emojiSample, "utf8")), emojiSample.length);
 	assert.equal(utf16ToUtf8ByteOffset(emojiSample, emojiSample.length), Buffer.byteLength(emojiSample, "utf8"));
-	assert.equal(utf8ByteOffsetToUtf16("🚀a", 2), 0); // Mid-emoji snaps cleanly before surrogate pair
+	assert.equal(utf8ByteOffsetToUtf16("🚀a", 2), 0);
 	assert.equal(utf8ByteOffsetToUtf16("🚀a", Number.NaN), 0);
 	assert.equal(utf16ToUtf8ByteOffset("🚀a", Number.NaN), 0);
 
@@ -1268,7 +1224,6 @@ test("Workspace panel bridges cover BgShell, Condense form, UTF-8/Abort completi
 	assert.equal(skillCmp.payload.replaceStart, Buffer.byteLength("/skill:alpha ", "utf8"));
 	assert.equal(skillCmp.payload.replaceEnd, endBytes);
 
-	// 3b. Pi slash command argument completions (`/pruner o`).
 	harness.send({
 		v: PROTOCOL_MAJOR,
 		lane: "control",
@@ -1293,7 +1248,6 @@ test("Workspace panel bridges cover BgShell, Condense form, UTF-8/Abort completi
 	assert.equal(cmdCmp.payload.replaceStart, 8);
 	assert.equal(cmdCmp.payload.replaceEnd, 9);
 
-	// 3c. `@` mention search with 3-byte CJK + 4-byte emoji UTF-8 byte cursor + skipping path navigation (`@./foo`).
 	const mentionLine = "读取 🚀 @entry";
 	const mentionEndBytes = Buffer.byteLength(mentionLine, "utf8");
 	harness.send({
@@ -1332,7 +1286,6 @@ test("Workspace panel bridges cover BgShell, Condense form, UTF-8/Abort completi
 	);
 	assert.equal(pathNavResult, null);
 
-	// 3d. AbortSignal cancellation returns null cleanly.
 	const abortedCtrl = new AbortController();
 	abortedCtrl.abort("stale_draft");
 	const abortedRes = await completionBridge.query(
@@ -1350,7 +1303,6 @@ test("Workspace panel bridges cover BgShell, Condense form, UTF-8/Abort completi
 	);
 	assert.equal(abortedRes, null);
 
-	// --- 4. McpPanelBridge (`/mcp` structured panel) ---
 	const mcpServers = [
 		{ name: "github", transport: "http", status: "connected", enabled: true, toolsCount: 12, supportsAuth: true },
 		{ name: "local-fs", transport: "stdio", status: "disconnected", enabled: true, toolsCount: 4, supportsAuth: false },
@@ -1389,7 +1341,6 @@ test("Workspace panel bridges cover BgShell, Condense form, UTF-8/Abort completi
 	assert.equal(reconnectResp.payload.ok, true);
 	assert.equal(mcpServers[1].status, "connected");
 
-	// Auth on stdio server with supportsAuth: false fails closed!
 	const badAuth = await harness.request("action", {
 		target: MCP_VIEW_ID,
 		kind: "auth",
@@ -1440,7 +1391,6 @@ test("fresh Node process: activating all Metis bridges + native-ui extensions lo
 			transport,
 			bootstrap: async () => { throw new Error("unused"); },
 		});
-		// Instantiate and register ALL 7 Metis pure-data bridges!
 		server.bridges.register(new host.AppearanceMetricsBridge());
 		server.bridges.register(new host.QuestionnaireBridge());
 		server.bridges.register(new host.BtwBridge());
@@ -1450,7 +1400,6 @@ test("fresh Node process: activating all Metis bridges + native-ui extensions lo
 		server.bridges.register(new host.CompletionBridge());
 		server.bridges.register(new host.McpPanelBridge());
 
-		// Load & activate zero-SDK native-ui extension entrypoints.
 		const handlers = new Map();
 		const fakePi = {
 			on: (name, fn) => handlers.set(name, fn),
@@ -1597,7 +1546,6 @@ test("cross-realm Symbol.for bridge registry attaches all Metis bridges without 
 		getSessionEpoch: () => 1,
 	};
 
-	// Plain cross-realm object (deliberately NOT instanceof MetisBridgeRegistry, like bundled host vs jiti extensions).
 	const crossRealmRegistry = {
 		get(id) {
 			return stored.get(id);
@@ -1614,7 +1562,6 @@ test("cross-realm Symbol.for bridge registry attaches all Metis bridges without 
 	const resolved = getNativeBridgeRegistry(crossRealmUi);
 	assert.equal(resolved, crossRealmRegistry);
 
-	// 1. AppearanceMetricsBridge via real extensions/appearance.ts attaches and emits metis:telemetry.
 	const appearanceExt = (await import("../../extensions/appearance.ts")).default;
 	const handlers = new Map();
 	appearanceExt({
@@ -1648,7 +1595,6 @@ test("cross-realm Symbol.for bridge registry attaches all Metis bridges without 
 	assert.equal(telemetry.contextUsage?.tokens, 12_000);
 	assert.equal(telemetry.appearanceVersion, "0.25.0");
 
-	// 2. McpPanelBridge, BtwBridge, GoalBridge, SubagentsBridge, and CompletionBridge all attach cleanly.
 	const mcpBridge = new McpPanelBridge({
 		listServers: () => [],
 		getErrors: () => [],
@@ -1683,4 +1629,36 @@ test("cross-realm Symbol.for bridge registry attaches all Metis bridges without 
 	assert.ok(actionHandlers.has(GOAL_VIEW_ID));
 	assert.ok(actionHandlers.has(SUBAGENTS_VIEW_ID));
 	assert.ok(completionProviders.length >= 1);
+});
+
+test("MetisBridgeRegistry isolates failing op and bridge handlers during session transitions", async (t) => {
+	const harness = await createBridgeHarness(t);
+	const registry = getNativeBridgeRegistry(harness.ui);
+	assert.ok(registry);
+	const called = [];
+	registry.registerCancellableOp("op-fail", async () => {
+		called.push("op-fail");
+		throw new Error("boom");
+	});
+	registry.registerCancellableOp("op-ok", async (reason) => {
+		called.push(`op-ok:${reason}`);
+	});
+	registry.register({
+		id: "failing-bridge",
+		attach() {},
+		async onSessionTransition() {
+			called.push("bridge-fail");
+			throw new Error("bridge boom");
+		},
+	});
+	registry.register({
+		id: "healthy-bridge",
+		attach() {},
+		async onSessionTransition(reason) {
+			called.push(`bridge-ok:${reason}`);
+		},
+	});
+
+	await registry.onSessionTransition("switch");
+	assert.deepEqual(called, ["op-fail", "op-ok:switch", "bridge-fail", "bridge-ok:switch"]);
 });

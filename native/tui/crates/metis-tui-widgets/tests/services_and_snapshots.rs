@@ -7,10 +7,6 @@ use metis_tui_widgets::*;
 #[cfg(unix)]
 use serde_json::json;
 
-// ===========================================================================
-// 1. Native Service Endpoint Hashing & Non-Blocking Loopback IPC Tests
-// ===========================================================================
-
 #[test]
 fn endpoint_hashing_matches_ts_clients_on_unix_and_windows() {
     let tag = "/opt/metis/metis_serve_ipc:12345:1700000000000";
@@ -37,7 +33,6 @@ fn endpoint_hashing_matches_ts_clients_on_unix_and_windows() {
     assert!(search_win.starts_with(r"\\.\pipe\metis-pi-search-"));
     assert!(is_local_named_pipe(&search_win));
 
-    // Security boundary: reject remote UNC or non-pipe paths.
     assert!(!is_local_named_pipe(r"\\evil-host\pipe\foo"));
     assert!(!is_local_named_pipe("/tmp/not-a-pipe.sock"));
 }
@@ -97,7 +92,6 @@ fn unix_loopback_serve_ipc_and_search_daemon_roundtrip() {
     fs::create_dir_all(tmp.join(".git")).unwrap();
     fs::write(tmp.join(".git/HEAD"), "ref: refs/heads/feat/ipc\n").unwrap();
 
-    // 1. Mock `metis_serve_ipc` daemon over UDS.
     let serve_sock = tmp.join("serve.sock");
     let serve_listener = UnixListener::bind(&serve_sock).unwrap();
     let serve_thread = thread::spawn(move || {
@@ -146,7 +140,6 @@ fn unix_loopback_serve_ipc_and_search_daemon_roundtrip() {
     drop(serve_client);
     let _ = serve_thread.join();
 
-    // 2. Mock `metis_search_daemon` over UDS (`create` -> `files` -> `destroy`).
     let search_sock = tmp.join("search.sock");
     let search_listener = UnixListener::bind(&search_sock).unwrap();
     let search_thread = thread::spawn(move || {
@@ -212,10 +205,6 @@ fn unix_loopback_serve_ipc_and_search_daemon_roundtrip() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
-// ===========================================================================
-// 2. CellBuffer & vt100 Zero-Panic Snapshot Matrix (16x6, 40x12, 120x35)
-// ===========================================================================
-
 #[test]
 fn all_widgets_render_cleanly_without_panics_across_narrow_and_wide_viewports() {
     let theme = Theme::metis_default();
@@ -225,7 +214,6 @@ fn all_widgets_render_cleanly_without_panics_across_narrow_and_wide_viewports() 
         let mut buf = CellBuffer::new(cols, rows);
         let area = buf.bounds();
 
-        // Chrome
         let mut wi = WorkingIndicator::new();
         wi.set_snapshot(WorkingSnapshot {
             active: true,
@@ -246,7 +234,6 @@ fn all_widgets_render_cleanly_without_panics_across_narrow_and_wide_viewports() 
         let mut footer = CodexFooter::default();
         footer.render(&mut buf, area, &FooterSnapshot { cwd: "/home/dev/proj".into(), ..Default::default() }, &theme);
 
-        // Tool cards
         let mut tc = CompactToolCard::new("1", "edit");
         tc.args_summary = Some("src/lib.rs".into());
         tc.diff = Some(ToolDiffPayload::BeforeAfter {
@@ -256,7 +243,6 @@ fn all_widgets_render_cleanly_without_panics_across_narrow_and_wide_viewports() 
         });
         tc.render(&mut buf, area, &theme, false, ColorCapability::TrueColor);
 
-        // All Pi selectors
         ModelSelector::new(vec![ModelChoice {
             provider: "anthropic".into(),
             model_id: "claude-opus-4".into(),
@@ -341,7 +327,6 @@ fn all_widgets_render_cleanly_without_panics_across_narrow_and_wide_viewports() 
         SearchOverlay::new().render(&mut buf, area, &theme);
         BashExecutionCard::new("echo ok", false).render(&mut buf, area, &theme);
 
-        // Questionnaire (expanded + collapsed + split preview!)
         let mut qm = QuestionnaireModal::new(
             "q1",
             QuestionParams {
@@ -369,7 +354,6 @@ fn all_widgets_render_cleanly_without_panics_across_narrow_and_wide_viewports() 
         qm.toggle_collapsed();
         qm.render(&mut buf, area, &theme);
 
-        // Metis panels
         BtwPanel::new().render(&mut buf, area, &theme);
         GoalPopup::new(GoalSnapshot {
             id: "g".into(),
@@ -409,7 +393,6 @@ fn all_widgets_render_cleanly_without_panics_across_narrow_and_wide_viewports() 
         }])
         .render(&mut buf, area, &theme);
 
-        // Emit ANSI and parse through vt100 virtual terminal to guarantee valid sequences.
         let ansi = emitter.emit(None, &buf);
         let mut vt = vt100::Parser::new(rows, cols, 0);
         vt.process(ansi.as_bytes());

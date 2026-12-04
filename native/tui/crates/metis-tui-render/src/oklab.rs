@@ -113,13 +113,11 @@ pub fn oklab_to_linear_srgb(lab: Vec3) -> Vec3 {
     )
 }
 
-/// Convert linear sRGB `[r, g, b]` to Oklab `[L, a, b]`.
 pub fn linear_srgb_to_oklab(rgb: Vec3) -> Vec3 {
     let lms = mul3(&LINEAR_SRGB_TO_LMS, rgb);
     mul3(&LMS_TO_LAB, [lms[0].cbrt(), lms[1].cbrt(), lms[2].cbrt()])
 }
 
-/// Convert 8-bit sRGB channels to Oklab `[L, a, b]`.
 pub fn rgb_to_oklab(r: u8, g: u8, b: u8) -> Vec3 {
     linear_srgb_to_oklab([
         srgb_to_linear(f64::from(r) / 255.0),
@@ -167,7 +165,6 @@ pub fn oklch_to_rgb(oklch: Oklch) -> (u8, u8, u8) {
     linear_srgb_to_rgb(linear)
 }
 
-/// Convert 8-bit sRGB to OKLCH.
 pub fn rgb_to_oklch(r: u8, g: u8, b: u8) -> Oklch {
     let [l, a, bb] = rgb_to_oklab(r, g, b);
     let c = a.hypot(bb);
@@ -286,7 +283,6 @@ fn chroma_stops(l: f64, a: f64, b: f64) -> (f64, f64, f64) {
     (c0, c_mid, c_max)
 }
 
-/// Convert OKHSL (`h` degrees, `s` 0..=1, `l` 0..=1) to 8-bit sRGB.
 pub fn okhsl_to_rgb(okhsl: Okhsl) -> (u8, u8, u8) {
     let l = okhsl_to_oklab_l(okhsl.l.clamp(0.0, 1.0));
     let s = okhsl.s.clamp(0.0, 1.0);
@@ -310,7 +306,6 @@ pub fn okhsl_to_rgb(okhsl: Okhsl) -> (u8, u8, u8) {
     linear_srgb_to_rgb(oklab_to_linear_srgb(lab))
 }
 
-/// Convert 8-bit sRGB to OKHSL.
 pub fn rgb_to_okhsl(r: u8, g: u8, b: u8) -> Okhsl {
     let [l, lab_a, lab_b] = rgb_to_oklab(r, g, b);
     let chroma = lab_a.hypot(lab_b);
@@ -365,7 +360,6 @@ pub fn mix_rgb_srgb(first: (u8, u8, u8), second: (u8, u8, u8), t: f64) -> (u8, u
     )
 }
 
-/// Squared Euclidean distance in Oklab perceptual color space.
 pub fn oklab_distance_sq(a: Vec3, b: Vec3) -> f64 {
     let dl = a[0] - b[0];
     let da = a[1] - b[1];
@@ -398,7 +392,6 @@ mod tests {
                 "okhsl roundtrip failed for {rgb:?} -> {back_hsl:?}"
             );
         }
-        // Out-of-gamut white at L=1 must clamp cleanly to white.
         assert_eq!(oklch_to_rgb(Oklch { l: 1.0, c: 0.3, h: 150.0 }), (255, 255, 255));
     }
 

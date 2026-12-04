@@ -1,5 +1,3 @@
-//! Metis fullscreen Rust TUI application library.
-
 pub mod app;
 pub mod backend;
 pub mod cli;

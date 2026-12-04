@@ -261,7 +261,6 @@ test("all 32 Pi 1.8.0 patches replay cleanly on pinned upstream source with zero
 });
 
 test("cli host adapter: permission blockedKind, prompt error/attachments/steer, session.new rebind, and unsupported op error", async (t) => {
-	// 1. Trust boot prompter must use KNOWN_BLOCKED_KINDS ("permission"), never unknown "trust".
 	const bootRequests = [];
 	const prompter = createBootPrompter({
 		bootId: "b1",
@@ -281,8 +280,6 @@ test("cli host adapter: permission blockedKind, prompt error/attachments/steer, 
 		assert.ok(KNOWN_BLOCKED_KINDS.includes(req.blockedKind));
 	}
 
-	// 2. Build a realistic two-session runtime to verify prompt rejection, image attachments, steer,
-	//    dynamic session rebinding on session.new (emitting session.replaced), and unsupported op rejection.
 	const tempRoot = mkdtempSync(path.join(os.tmpdir(), "metis-cli-adapter-"));
 	t.after(() => rmSync(tempRoot, { recursive: true, force: true }));
 	const imgPath = path.join(tempRoot, "clip.png");
@@ -413,7 +410,6 @@ test("cli host adapter: permission blockedKind, prompt error/attachments/steer, 
 	await waitFor((f) => f.type === "host.ready", "host.ready");
 	assert.equal(s1.stats().bindCount, 1);
 
-	// 2a. prompt() rejection emits terminal run.settled with error instead of hanging!
 	s1.failNextPrompt = true;
 	send({
 		v: 1,
@@ -430,7 +426,6 @@ test("cli host adapter: permission blockedKind, prompt error/attachments/steer, 
 	assert.equal(s1.stats().promptCalls[0].options.images[0].data, imgBytes.toString("base64"));
 	assert.equal(s1.stats().promptCalls[0].options.images[0].mimeType, "image/png");
 
-	// 2b. Streaming steer routes to session.steer with attachments.
 	s1.isStreaming = true;
 	send({
 		v: 1,
@@ -445,7 +440,6 @@ test("cli host adapter: permission blockedKind, prompt error/attachments/steer, 
 	assert.equal(s1.stats().steerCalls[0].images[0].data, imgBytes.toString("base64"));
 	s1.isStreaming = false;
 
-	// 2c. session.new replaces session dynamically, unsubscribes s1, binds s2 once, and emits session.replaced!
 	send({ v: 1, lane: "control", id: "sn1", type: "session.new", payload: {} });
 	const replaced = await waitFor((f) => f.type === "session.replaced", "session.replaced");
 	assert.equal(replaced.payload.previousSessionId, "sess-1");
@@ -456,7 +450,6 @@ test("cli host adapter: permission blockedKind, prompt error/attachments/steer, 
 	assert.equal(s1.stats().unsubscribed, true);
 	assert.equal(s2.stats().bindCount, 1, "new session must bindExtensions exactly once");
 
-	// Subsequent prompt & append events run on s2 (never disposed s1)!
 	send({ v: 1, lane: "control", id: "p-s2", type: "turn.prompt", payload: { text: "after new" } });
 	const s2Ack = await waitFor((f) => f.type === "turn.ack" && f.id === "p-s2", "s2 ack");
 	await waitFor((f) => f.type === "run.settled" && f.payload.runId === s2Ack.payload.runId, "s2 settled");
@@ -465,7 +458,6 @@ test("cli host adapter: permission blockedKind, prompt error/attachments/steer, 
 	const link = await waitFor((f) => f.type === "entry.link" && f.payload.entryId === "entry-s2-1", "s2 entry.link");
 	assert.equal(link.payload.entryId, "entry-s2-1");
 
-	// 2d. Unsupported control op rejects honestly with UNSUPPORTED_MESSAGE (never fake { ok: true }).
 	send({ v: 1, lane: "control", id: "bad-op", type: "session.export_jsonl", payload: {} });
 	const badResp = await waitFor((f) => f.type === "response" && f.payload.requestId === "bad-op", "unsupported response");
 	assert.equal(badResp.payload.ok, false);
@@ -692,7 +684,6 @@ process.on("exit", () => {
 	);
 	assert.deepEqual(extErrors, [], `All 26 extensions must load cleanly; diagnostics=${JSON.stringify(ready.payload.diagnostics)}`);
 
-	// Cross-realm AppearanceMetricsBridge MUST attach via Symbol.for and emit metis:telemetry!
 	const telemetryFrame = await waitFor(
 		(e) => e.type === "status" && e.payload?.key === "metis:telemetry" && typeof e.payload?.text === "string",
 		"metis:telemetry status",
@@ -703,7 +694,6 @@ process.on("exit", () => {
 	assert.equal(telemetry.model?.thinkingLevel, "medium");
 	assert.equal(telemetry.appearanceVersion, "0.25.0");
 
-	// Real Pi 1.8.0 ModelRuntime serves models.list and model.set!
 	socket.write(encodeJsonLine({ v: 1, lane: "control", id: "ml1", type: "models.list", payload: {} }));
 	const listResp = await waitFor((e) => e.type === "response" && e.payload?.requestId === "ml1", "models.list response");
 	assert.equal(listResp.payload.ok, true);

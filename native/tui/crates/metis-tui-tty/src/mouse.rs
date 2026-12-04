@@ -1,5 +1,3 @@
-//! SGR & legacy X10 mouse event parsing plus velocity-based wheel scroll acceleration.
-
 use crate::writer::EnvLookup;
 
 pub const ALT_WHEEL_SCROLL_MULTIPLIER: u32 = 5;
@@ -147,17 +145,14 @@ pub fn parse_legacy_mouse(data: &str) -> Option<MouseEvent> {
     Some(build_mouse_event(raw_btn, x, y, release))
 }
 
-/// Parse either an SGR or legacy X10/normal mouse sequence.
 pub fn parse_mouse_event(data: &str) -> Option<MouseEvent> {
     parse_sgr_mouse(data).or_else(|| parse_legacy_mouse(data))
 }
 
-/// Returns `true` when `data` is a syntactically valid SGR or legacy mouse sequence.
 pub fn is_mouse_sequence(data: &str) -> bool {
     parse_mouse_event(data).is_some()
 }
 
-/// Scroll step policy for [`WheelScrollAccelerator`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WheelScrollLines {
     Auto,
@@ -169,7 +164,6 @@ pub fn terminal_accelerates_wheel(env: &impl EnvLookup) -> bool {
     cfg!(target_os = "macos") && !crate::writer::is_ssh_env(env)
 }
 
-/// Velocity-sensitive mouse wheel accelerator ported from `pi-tui`'s `WheelScrollAccelerator`.
 #[derive(Debug, Clone)]
 pub struct WheelScrollAccelerator {
     lines: WheelScrollLines,

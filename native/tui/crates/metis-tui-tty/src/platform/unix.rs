@@ -1,5 +1,3 @@
-//! Unix TTY backend: raw `termios`, `TIOCGWINSZ`, `SIGWINCH`, `SIGTSTP`/`SIGCONT`, sync `write`.
-
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::fd::RawFd;
@@ -82,7 +80,6 @@ pub fn write_all_raw_fd(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Called from the panic hook to synchronously write teardown bytes and restore `termios`.
 pub(crate) fn emergency_restore_raw(teardown_seq: &[u8]) {
     let saved = EMERGENCY_STATE.try_lock().ok().and_then(|mut g| g.take());
     let stdout_fd = saved.map_or(libc::STDOUT_FILENO, |s| s.stdout_fd);
@@ -97,7 +94,6 @@ pub(crate) fn emergency_restore_raw(teardown_seq: &[u8]) {
     }
 }
 
-/// Thin Unix TTY handle wrapping `stdin_fd` and `stdout_fd`.
 pub struct UnixTty {
     stdin_fd: RawFd,
     stdout_fd: RawFd,
@@ -105,7 +101,6 @@ pub struct UnixTty {
 }
 
 impl UnixTty {
-    /// Open standard I/O (`STDIN_FILENO` / `STDOUT_FILENO`).
     pub fn stdio() -> Self {
         Self {
             stdin_fd: libc::STDIN_FILENO,
@@ -114,7 +109,6 @@ impl UnixTty {
         }
     }
 
-    /// Construct from explicit raw descriptors (useful for PTY integration tests).
     pub fn from_fds(stdin_fd: RawFd, stdout_fd: RawFd) -> Self {
         Self { stdin_fd, stdout_fd, saved_termios: None }
     }
@@ -282,7 +276,6 @@ impl TtyBackend for UnixTty {
             }
         };
 
-        // Always restore previous signal mask and SIGCONT disposition.
         if unblock_rc == 0 {
             // SAFETY: `prev_mask` was initialized by `pthread_sigmask` above.
             unsafe {

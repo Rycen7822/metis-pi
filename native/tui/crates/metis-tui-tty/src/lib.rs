@@ -1,5 +1,3 @@
-//! Thin platform TTY driver, ConPTY chunked writer, VT/Kitty input engine, and frame pacer.
-
 pub mod frame_pacer;
 pub mod keys;
 pub mod mouse;
@@ -25,7 +23,6 @@ use writer::{
     mouse_enable_sequence,
 };
 
-/// Options for entering a managed fullscreen TUI session.
 #[derive(Debug, Clone, Copy)]
 pub struct SessionOptions {
     pub alt_screen: bool,
@@ -49,8 +46,6 @@ impl Default for SessionOptions {
     }
 }
 
-/// High-level TTY session uniting RAII guard, ConPTY writer, `StdinBuffer`, keyboard negotiation,
-/// and 120 FPS `FramePacer`.
 pub struct TtySession<B: TtyBackend> {
     guard: TerminalGuard<B>,
     writer: TerminalWriter,
@@ -159,13 +154,11 @@ impl<B: TtyBackend> TtySession<B> {
         Ok(())
     }
 
-    /// Process raw stdin bytes through `StdinBuffer` and keyboard protocol negotiation.
     pub fn feed_bytes(&mut self, bytes: &[u8], now: Instant) -> io::Result<Vec<StdinEvent>> {
         let raw_events = self.stdin_buffer.push_bytes(bytes, now);
         self.route_events(raw_events, now)
     }
 
-    /// Flush expired `StdinBuffer` / negotiation fragment timeouts.
     pub fn tick_timeouts(&mut self, now: Instant) -> io::Result<Vec<StdinEvent>> {
         let flushed = self.stdin_buffer.flush_if_due(now);
         let mut out = self.route_events(flushed, now)?;
@@ -191,8 +184,6 @@ impl<B: TtyBackend> TtySession<B> {
     pub fn suspend_and_resume(&mut self, env: &impl EnvLookup) -> Result<ResumeOutcome, TtyError> {
         self.stdin_buffer.clear();
         let res = self.guard.suspend_and_resume();
-        // Teardown ran before yielding; sync negotiator state whether suspend succeeded or failed
-        // so neither subsequent re-negotiation nor Drop/stop sees stale active flags.
         self.negotiator.reset_after_teardown();
         let outcome = res?;
         self.apply_enter_modes(env)?;

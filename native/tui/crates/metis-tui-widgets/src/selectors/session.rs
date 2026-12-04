@@ -1,5 +1,3 @@
-//! Session tree and resume selectors (`/tree`, `/resume`).
-
 use std::collections::HashSet;
 
 use metis_tui_render::{CellBuffer, Rect, Theme, ThemeToken};
@@ -93,7 +91,6 @@ impl TreeSelector {
         centered_rect(area, area.width.min(96), area.height.min(26))
     }
 
-    /// Compute currently visible node indices respecting filter mode and folded subtrees.
     pub fn visible_indices(&self) -> Vec<usize> {
         let mut out = Vec::new();
         let mut skip_above_depth: Option<usize> = None;
@@ -195,7 +192,6 @@ impl TreeSelector {
         if key.code == KeyCode::Esc && key.modifiers.is_empty() {
             return SelectorOutcome::Closed;
         }
-        // Filter mode shortcuts: Ctrl+D/T/U/L/A/O.
         let new_filter = if key.is_ctrl('d') {
             Some(TreeFilterMode::Default)
         } else if key.is_ctrl('t') {

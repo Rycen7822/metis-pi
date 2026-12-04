@@ -1,6 +1,3 @@
-//! Fullscreen Alt-Screen layout engine, scrollbar, mouse semantic selection, pinned bottom dock,
-//! floating autocomplete menu, and composited modal/overlay renderer.
-
 use std::time::{Duration, Instant};
 
 use metis_tui_protocol::{BootDecisionKind, DecisionKind, NotifyLevel};

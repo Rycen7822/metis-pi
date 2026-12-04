@@ -467,7 +467,6 @@ test("standalone metis launcher resolves managed release and fails explicitly on
     });
     assert.equal(out.stdout.trim(), releaseVersion);
     if (process.platform !== "win32") {
-      // Simulate npm bin symlink invocation: realpath guard must still execute the launcher.
       const linkDir = await mkdtemp(path.join(os.tmpdir(), "metis-bin-link-"));
       t.after(() => rm(linkDir, { recursive: true, force: true }));
       const linkPath = path.join(linkDir, "metis");

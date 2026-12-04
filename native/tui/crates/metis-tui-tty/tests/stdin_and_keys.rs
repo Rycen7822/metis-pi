@@ -1,5 +1,3 @@
-//! Comprehensive unit tests for StdinBuffer and keys parsing/matching.
-
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -69,7 +67,6 @@ fn stdin_buffer_chunk_safe_utf8_and_legacy_high_bit_meta() {
     let mut buf = StdinBuffer::default();
     let t0 = Instant::now();
 
-    // 3-byte CJK '世' (E4 B8 96) and 4-byte emoji '🎉' (F0 9F 8E 89) split 1 byte at a time.
     let bytes = "hello 世界 🎉".as_bytes();
     let mut out = Vec::new();
     for (i, &b) in bytes.iter().enumerate() {
@@ -77,13 +74,10 @@ fn stdin_buffer_chunk_safe_utf8_and_legacy_high_bit_meta() {
     }
     assert_eq!(out, vec!["h", "e", "l", "l", "o", " ", "世", "界", " ", "🎉"]);
 
-    // Legacy high-bit Meta byte outside valid UTF-8 lead range (0xFF -> ESC + 0x7F = alt+backspace).
     let immediate_meta = data_strings(buf.push_bytes(&[0xFF], t0));
     assert_eq!(immediate_meta, vec!["\x1b\x7f"]);
     assert!(matches_key("\x1b\x7f", "alt+backspace", KeyContext::default()));
 
-    // Legacy high-bit Meta byte that happens to be a valid UTF-8 lead byte (0xE1 = 128 + 'a'):
-    // held briefly for UTF-8 continuation, then flushed as ESC + 'a' on escape timeout.
     assert!(buf.push_bytes(&[0xE1], t0).is_empty());
     let flushed = data_strings(buf.flush_if_due(t0 + Duration::from_millis(10)));
     assert_eq!(flushed, vec!["\x1ba"]);
@@ -94,7 +88,6 @@ fn stdin_buffer_chunk_safe_utf8_and_legacy_high_bit_meta() {
 fn stdin_buffer_exact_lone_esc_vs_csi_sequence_timeouts() {
     let t0 = Instant::now();
 
-    // Lone ESC uses escape_timeout (10ms), NOT sequence_timeout (50ms).
     let mut local = StdinBuffer::default();
     assert!(local.push_str("\x1b", t0).is_empty());
     assert_eq!(local.next_deadline(), Some(t0 + Duration::from_millis(10)));
@@ -102,7 +95,6 @@ fn stdin_buffer_exact_lone_esc_vs_csi_sequence_timeouts() {
     let emitted = data_strings(local.flush_if_due(t0 + Duration::from_millis(10)));
     assert_eq!(emitted, vec!["\x1b"]);
 
-    // SSH 100ms escape timeout merges delayed ESC + CR into Alt+Enter.
     let mut ssh = StdinBuffer::from_env(&MapEnv::from_pairs(&[("SSH_TTY", "/dev/pts/0")]));
     assert!(ssh.push_str("\x1b", t0).is_empty());
     assert!(ssh.flush_if_due(t0 + Duration::from_millis(50)).is_empty());
@@ -110,7 +102,6 @@ fn stdin_buffer_exact_lone_esc_vs_csi_sequence_timeouts() {
     assert_eq!(merged, vec!["\x1b\r"]);
     assert!(matches_key("\x1b\r", "alt+enter", KeyContext::default()));
 
-    // Incomplete mouse CSI uses 50ms sequence timeout, surviving a 20ms pause.
     let mut mouse = StdinBuffer::default();
     assert!(mouse.push_str("\x1b[<35", t0).is_empty());
     assert_eq!(mouse.next_deadline(), Some(t0 + Duration::from_millis(50)));
@@ -118,7 +109,6 @@ fn stdin_buffer_exact_lone_esc_vs_csi_sequence_timeouts() {
     let complete = data_strings(mouse.push_str(";20;5m", t0 + Duration::from_millis(49)));
     assert_eq!(complete, vec!["\x1b[<35;20;5m"]);
 
-    // And flushes at 50ms if never completed.
     assert!(mouse.push_str("\x1b[<35", t0).is_empty());
     let timed_out = data_strings(mouse.flush_if_due(t0 + Duration::from_millis(50)));
     assert_eq!(timed_out, vec!["\x1b[<35"]);
@@ -163,17 +153,14 @@ fn recognized_reply_aborts_cleanly_on_can_sub_or_new_esc_and_ambiguous_alt_recov
     let t0 = Instant::now();
     let mut buf = StdinBuffer::default();
 
-    // CAN (\x18) and SUB (\x1a) discard the reply without eating trailing keys.
     assert_eq!(data_strings(buf.push_str("\x1b]11;rgb:0000\x18x", t0)), vec!["x"]);
     assert_eq!(data_strings(buf.push_str("\x1b]11;rgb:0000\x1ay", t0)), vec!["y"]);
 
-    // New ESC aborts unterminated reply while preserving trailing ESC until ST vs CSI is known.
     assert!(buf.push_str("\x1b]4;1;rgb:eaea/6c", t0).is_empty());
     assert!(buf.push_str("\x1b", t0 + Duration::from_millis(100)).is_empty());
     let recovered = data_strings(buf.push_str("[Ahi", t0 + Duration::from_millis(200)));
     assert_eq!(recovered, vec!["\x1b[A", "h", "i"]);
 
-    // Ambiguous Alt+] followed by batched keys recovers Alt+] + each trailing event at 50ms.
     for ambiguous in ["\x1b]a", "\x1b]10", "\x1b]0;title", "\x1bPa", "\x1b_G", "\x1b_Gi=1"] {
         let mut legacy = StdinBuffer::default();
         assert!(legacy.push_str(ambiguous, t0).is_empty());
@@ -193,7 +180,6 @@ fn stdin_buffer_wezterm_dual_esc_and_kitty_printable_dedup() {
     let t0 = Instant::now();
     let mut buf = StdinBuffer::default();
 
-    // WezTerm sends raw ESC press concatenated with Kitty CSI-u release.
     assert_eq!(
         data_strings(buf.push_str("\x1b\x1b[27;129:3u", t0)),
         vec!["\x1b", "\x1b[27;129:3u"]
@@ -202,15 +188,12 @@ fn stdin_buffer_wezterm_dual_esc_and_kitty_printable_dedup() {
         data_strings(buf.push_str("\x1b\x1b[27;1:3u", t0)),
         vec!["\x1b", "\x1b[27;1:3u"]
     );
-    // Standalone ESC+ESC stays intact for ctrl+alt+[.
     assert_eq!(data_strings(buf.push_str("\x1b\x1b", t0)), vec!["\x1b\x1b"]);
 
-    // Unmodified Kitty printable followed by duplicate raw char is deduplicated (same or next chunk).
     assert_eq!(data_strings(buf.push_str("\x1b[224uà", t0)), vec!["\x1b[224u"]);
     assert_eq!(data_strings(buf.push_str("\x1b[64u", t0)), vec!["\x1b[64u"]);
     assert!(data_strings(buf.push_str("@", t0)).is_empty());
 
-    // Non-matching char or modified Kitty sequence is NOT deduplicated.
     assert_eq!(data_strings(buf.push_str("\x1b[97ub", t0)), vec!["\x1b[97u", "b"]);
     assert_eq!(data_strings(buf.push_str("\x1b[64;3u@", t0)), vec!["\x1b[64;3u", "@"]);
 }
@@ -238,7 +221,6 @@ fn stdin_buffer_bracketed_paste_all_chunk_splits_and_utf8_tail() {
         );
     }
 
-    // Large paste across many chunks completes cleanly via tail window.
     let mut big = StdinBuffer::default();
     assert!(big.push_str("\x1b[200~", t0).is_empty());
     let piece = "line with CJK 中文 and ascii 0123456789\n";
@@ -256,18 +238,15 @@ fn stdin_buffer_bracketed_paste_all_chunk_splits_and_utf8_tail() {
 
 #[test]
 fn keys_release_repeat_paste_guard_and_kitty_pua_handling() {
-    // Release and repeat detection
     assert!(is_key_release("\x1b[97;1:3u"));
     assert!(is_key_release("\x1b[1;1:3F"));
     assert!(!is_key_release("\x1b[97;1:1u"));
     assert!(is_key_repeat("\x1b[97;1:2u"));
     assert!(is_key_repeat("\x1b[1;1:2A"));
 
-    // Guarded against bracketed paste payloads containing MAC-like ":3F" / ":2F"
     assert!(!is_key_release("\x1b[200~90:62:3F:A5\x1b[201~"));
     assert!(!is_key_repeat("\x1b[200~90:62:2F:A5\x1b[201~"));
 
-    // Kitty PUA keypad normalization
     let kitty = KeyContext::new(true, false);
     assert!(matches_key("\x1b[57400u", "1", kitty));
     assert!(matches_key("\x1b[57410u", "/", kitty));
@@ -278,15 +257,14 @@ fn keys_release_repeat_paste_guard_and_kitty_pua_handling() {
     assert_eq!(parse_key("\x1b[57421u", kitty).as_deref(), Some("pageUp"));
     assert_eq!(parse_key("\x1b[57414u", kitty).as_deref(), Some("enter"));
 
-    // Printable decode maps keypad digits/symbols and drops unmapped PUA (F13-F35, media, modifiers).
     assert_eq!(decode_kitty_printable("\x1b[57400u"), Some('1'));
     assert_eq!(decode_kitty_printable("\x1b[57413u"), Some('+'));
     assert_eq!(decode_kitty_printable("\x1b[57344u"), None);
     assert_eq!(decode_kitty_printable("\x1b[57376u"), None);
     assert_eq!(decode_kitty_printable("\x1b[63743u"), None);
-    assert_eq!(decode_kitty_printable("\x1b[57417u"), None); // KP_LEFT is nav, not printable
+    assert_eq!(decode_kitty_printable("\x1b[57417u"), None);
     assert_eq!(decode_kitty_printable("\x1b[97:65;2u"), Some('A'));
-    assert_eq!(decode_kitty_printable("\x1b[99;5u"), None); // Ctrl+c is not printable
+    assert_eq!(decode_kitty_printable("\x1b[99;5u"), None);
     assert_eq!(decode_printable_key("\x1b[27;2;65~"), Some('A'));
 }
 
@@ -295,7 +273,6 @@ fn keys_logical_shifted_symbols_and_non_latin_base_layout_fallback() {
     let kitty = KeyContext::new(true, false);
     let legacy = KeyContext::new(false, false);
 
-    // Logical shifted symbols: "+" vs "shift+="
     assert!(matches_key("\x1b[61:43;2u", "+", kitty));
     assert!(matches_key("\x1b[61:43;2u", "shift+=", kitty));
     assert_eq!(parse_key("\x1b[61:43;2u", kitty).as_deref(), Some("+"));
@@ -304,7 +281,6 @@ fn keys_logical_shifted_symbols_and_non_latin_base_layout_fallback() {
     assert!(matches_key("\x1b[27;6;43~", "ctrl++", legacy));
     assert_eq!(parse_key("\x1b[27;6;43~", legacy).as_deref(), Some("ctrl++"));
 
-    // Non-Latin Cyrillic falls back to baseLayoutKey.
     assert!(matches_key("\x1b[1089::99;5u", "ctrl+c", kitty));
     assert_eq!(parse_key("\x1b[1089::99;5u", kitty).as_deref(), Some("ctrl+c"));
     assert!(!matches_key("\x1b[1089::99;5u", "ctrl+d", kitty));
@@ -312,7 +288,6 @@ fn keys_logical_shifted_symbols_and_non_latin_base_layout_fallback() {
     assert_eq!(parsed.event_type, KeyEventType::Repeat);
     assert!(matches_key("\x1b[1089:1057:99;6:2u", "ctrl+shift+c", kitty));
 
-    // Latin letter, digit, and known symbol are authoritative (Dvorak/Colemak protection).
     assert!(matches_key("\x1b[107::118;5u", "ctrl+k", kitty));
     assert!(!matches_key("\x1b[107::118;5u", "ctrl+v", kitty));
     assert!(matches_key("\x1b[47::91;5u", "ctrl+/", kitty));
@@ -346,14 +321,12 @@ fn keys_windows_terminal_bs_heuristic_and_mode_aware_legacy_sequences() {
     assert!(matches_key("\x08", "backspace", unix));
     assert!(!matches_key("\x08", "ctrl+backspace", unix));
 
-    // Mode-aware \n and \x1b\r
     let kitty = KeyContext::new(true, false);
     assert_eq!(parse_key("\n", unix).as_deref(), Some("enter"));
     assert_eq!(parse_key("\n", kitty).as_deref(), Some("shift+enter"));
     assert_eq!(parse_key("\x1b\r", unix).as_deref(), Some("alt+enter"));
     assert_eq!(parse_key("\x1b\r", kitty).as_deref(), Some("shift+enter"));
 
-    // Super chords & native Shift+Enter normalization
     assert!(matches_key("\x1b[107;13u", "ctrl+super+k", kitty));
     assert_eq!(parse_key("\x1b[107;14u", kitty).as_deref(), Some("shift+ctrl+super+k"));
     assert_eq!(normalize_native_shift_enter("\r", true, true), "\x1b[13;2u");
@@ -366,7 +339,6 @@ fn keys_rejects_out_of_range_codepoints_without_negative_sentinel_wraparound() {
     let kitty = KeyContext::new(true, false);
     let legacy = KeyContext::new(false, false);
 
-    // 4294967295 (u32::MAX) would wrap to -1 (CP_UP) if cast unchecked to i32.
     let bad_sequences = [
         "\x1b[4294967295u",
         "\x1b[4294967294u",

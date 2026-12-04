@@ -37,7 +37,6 @@ export interface ViewSlotHost<K extends NativeViewKind = NativeViewKind> {
 	closeView(viewId: string, reason?: string): void;
 }
 
-/** Encapsulates the `openView` / `patchView` / `closeView` lifecycle for a single native view id. */
 export class ManagedViewSlot<K extends NativeViewKind> {
 	private openFlag = false;
 	readonly viewId: string;

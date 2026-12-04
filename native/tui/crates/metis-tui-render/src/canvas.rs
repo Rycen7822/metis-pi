@@ -1,7 +1,3 @@
-//! Cell buffer, double-buffered minimal ANSI diff emitter, OSC 8 hyperlink
-//! preservation, Apple Terminal safe trailing-blank erasure, 3-pass Kitty
-//! graphics slot hooks, selection/search highlight passes, and clipped overlays.
-
 use crate::provenance::{SelectionRange, StyledRow};
 use crate::text::{
     GlyphPresenter, SanitizeMode, grapheme_width, normalize_terminal_output, sanitize_osc8_url,
@@ -103,7 +99,6 @@ pub struct KittyImageSlot {
     pub sequence: String,
 }
 
-/// A single terminal grid cell.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cell {
     /// Grapheme cluster displayed at this cell, or empty string for wide continuation cells.
@@ -165,12 +160,10 @@ impl Cell {
     }
 }
 
-/// Selection highlight rendering mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionHighlight {
     /// Toggle `Modifiers::REVERSE` on selected cells.
     ReverseVideo,
-    /// Paint theme background (e.g. `ThemeToken::SelectedBg`) with optional fg override.
     ThemeBg { bg: Color, fg: Option<Color> },
 }
 
@@ -183,7 +176,6 @@ pub struct SearchMatch {
     pub is_current: bool,
 }
 
-/// 2D terminal cell grid (`width` x `height`) with hyperlink table and Kitty image slots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CellBuffer {
     width: u16,
@@ -285,7 +277,6 @@ impl CellBuffer {
         }
         let width = width.clamp(1, 2);
 
-        // If a wide character does not fit at the right edge, paint a styled space instead.
         if width == 2 && x + 1 >= self.width {
             self.clear_wide_overlap(x, y);
             let idx = self.idx(x, y);
@@ -320,7 +311,6 @@ impl CellBuffer {
         }
     }
 
-    /// Clean up any orphaned lead or continuation cell before overwriting `(x, y)`.
     fn clear_wide_overlap(&mut self, x: u16, y: u16) {
         let idx = self.idx(x, y);
         let existing_width = self.cells[idx].width;
@@ -408,7 +398,6 @@ impl CellBuffer {
         col
     }
 
-    /// Paint a slice of `StyledRow`s into `area` starting from `scroll_y`.
     pub fn paint_rows(&mut self, rows: &[StyledRow], area: Rect, scroll_y: usize) {
         let clip = area.intersect(self.bounds());
         if clip.is_empty() {
@@ -519,11 +508,9 @@ impl CellBuffer {
         }
         let mut from = x_start.min(self.width);
         let mut to = x_end.min(self.width);
-        // Snap left edge onto lead cell if starting on a wide continuation cell.
         if from > 0 && self.cells[self.idx(from, y)].width == 0 {
             from -= 1;
         }
-        // Snap right edge past continuation cell if ending right after a wide lead cell.
         if to < self.width && to > 0 && self.cells[self.idx(to - 1, y)].width == 2 {
             to += 1;
         }
@@ -559,7 +546,6 @@ impl CellBuffer {
                 let style = src.style();
 
                 if src.width == 0 {
-                    // Clipped mid-wide-char on left edge of overlay: emit styled space.
                     self.set_cell(x, y, " ", 1, style, link_id);
                     x += 1;
                 } else if src.width == 2 {
@@ -567,7 +553,6 @@ impl CellBuffer {
                         self.set_cell(x, y, &src.grapheme, 2, style, link_id);
                         x += 2;
                     } else {
-                        // Wide char would cross right clip boundary: emit styled space.
                         self.set_cell(x, y, " ", 1, style, link_id);
                         x += 1;
                     }
@@ -579,14 +564,12 @@ impl CellBuffer {
         }
     }
 
-    /// Row slice helper for `DiffEmitter`.
     fn row_slice(&self, y: u16) -> &[Cell] {
         let start = usize::from(y) * usize::from(self.width);
         &self.cells[start..start + usize::from(self.width)]
     }
 }
 
-/// Configuration for `DiffEmitter`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffOptions {
     pub color_cap: ColorCapability,
@@ -609,7 +592,6 @@ impl Default for DiffOptions {
     }
 }
 
-/// Double-buffered minimal ANSI diff emitter.
 #[derive(Clone, Debug, Default)]
 pub struct DiffEmitter {
     opts: DiffOptions,
@@ -795,7 +777,6 @@ impl DiffEmitter {
         let mut st = EmitState::new(self.opts.color_cap, self.opts.osc8_bel_terminator);
 
         if kitty_redraw {
-            // Compute dirty rows once so Pass 1 and Pass 2 never double-diff every cell.
             let dirty_rows: Vec<bool> = (0..next.height)
                 .map(|y| {
                     full_redraw
@@ -804,7 +785,6 @@ impl DiffEmitter {
                 })
                 .collect();
 
-            // Pass 1: Clear Kitty placements and clear affected rows cleanly.
             st.out.push_str(KITTY_DELETE_PLACEMENTS);
             for (y, &dirty) in dirty_rows.iter().enumerate() {
                 if dirty {
@@ -814,7 +794,6 @@ impl DiffEmitter {
                 }
             }
 
-            // Pass 2: Emit text cells on every row that was cleared or changed.
             for (y, &dirty) in dirty_rows.iter().enumerate() {
                 if dirty {
                     self.emit_row(&mut st, None, next, y as u16, true);
@@ -860,7 +839,6 @@ impl DiffEmitter {
         if full_redraw || prev.is_none_or(|p| p.kitty_slots != next.kitty_slots) {
             return true;
         }
-        // If any row covered by an active Kitty image changed, redraw via 3-pass.
         for slot in &next.kitty_slots {
             for y in slot.area.y..slot.area.bottom().min(next.height) {
                 if self.row_differs(prev, next, y) {
@@ -904,7 +882,6 @@ impl DiffEmitter {
         let p_row = prev.map(|p| p.row_slice(y));
         let width = n_row.len();
 
-        // Compute trailing unstyled default-bg blank start (Apple Terminal safe EL boundary).
         let clear_start = if self.opts.apple_terminal_safe_erase {
             let mut end = width;
             while end > 0 && n_row[end - 1].is_unstyled_default_blank() {
@@ -915,7 +892,6 @@ impl DiffEmitter {
             width
         };
 
-        // Emit differing cells before `clear_start`.
         let mut x = 0usize;
         if already_blank {
             while x < clear_start && n_row[x].is_unstyled_default_blank() {
@@ -935,10 +911,6 @@ impl DiffEmitter {
                 let mut same = cells_equal(p_buf, &pr[x], next, nc);
                 if same && w == 2 && x + 1 < width {
                     same = cells_equal(p_buf, &pr[x + 1], next, &n_row[x + 1]);
-                }
-                // If previous row had a wide char whose continuation sat at `x`, repaint.
-                if same && pr[x].width == 0 {
-                    same = false;
                 }
                 same
             } else if already_blank && nc.is_unstyled_default_blank() {
@@ -972,7 +944,6 @@ impl DiffEmitter {
             x += w;
         }
 
-        // Erase trailing unstyled default-bg tail via EL 0 only when needed.
         if clear_start < width && !already_blank {
             let needs_clear = match (prev, p_row) {
                 (Some(p_buf), Some(pr)) => {
@@ -1025,16 +996,13 @@ mod tests {
         assert_eq!(vt.screen().contents().lines().next().unwrap_or(""), "Hello world!");
         assert_eq!(vt.screen().contents().lines().nth(1).unwrap_or(""), "漢字テスト");
 
-        // Incremental update: shorten line 0 and replace CJK with shorter ASCII.
         let mut frame2 = frame1.clone();
         frame2.clear();
         frame2.write_str(0, 0, 20, "Hello", Style::new().fg(Color::Rgb(58, 150, 221)), None);
         frame2.write_str(0, 1, 20, "OK", Style::new().bold(), None);
 
         let diff = emitter.emit(Some(&frame1), &frame2);
-        // Must NOT re-emit full screen clear (\x1b[2J) on incremental diff.
         assert!(!diff.contains("\x1b[2J"));
-        // Unstyled trailing blanks on row 0 and row 1 should use EL (\x1b[K).
         assert!(diff.contains("\x1b[K"));
         vt.process(diff.as_bytes());
         assert_eq!(vt.screen().contents().lines().next().unwrap_or(""), "Hello");
@@ -1053,7 +1021,6 @@ mod tests {
         frame2.write_str(0, 0, 10, "hi", bg_style, None);
 
         let diff = emitter.emit(Some(&frame1), &frame2);
-        // Trailing cells have non-default bg, so EL (\x1b[K) must NOT be emitted.
         assert!(!diff.contains("\x1b[K"), "EL must not erase styled bg tail: {diff:?}");
 
         let mut vt = parse_with_vt100(10, 1, &emitter.emit(None, &frame1));
@@ -1084,7 +1051,6 @@ mod tests {
         let mut buf = CellBuffer::new(10, 2);
         buf.paint_rows(&rows, buf.bounds(), 0);
         let out = emitter.emit(None, &buf);
-        // Opened on row 0, closed before cursor jump to row 1, reopened on row 1, closed at end.
         assert_eq!(out.matches("\x1b]8;;https://example.com/a\x1b\\").count(), 2);
         assert_eq!(out.matches("\x1b]8;;\x1b\\").count(), 2);
     }
@@ -1118,9 +1084,8 @@ mod tests {
     #[test]
     fn selection_and_search_highlights_preserve_wide_char_alignment() {
         let mut buf = CellBuffer::new(10, 1);
-        buf.write_str(0, 0, 10, "a漢b", Style::new(), None); // a=0, 漢=1..3, b=3
+        buf.write_str(0, 0, 10, "a漢b", Style::new(), None);
 
-        // Select starting on the continuation half (col 2) of '漢': must snap to col 1..3.
         let sel_bg = Color::Rgb(0x30, 0x30, 0x30);
         buf.apply_selection_highlight(
             SelectionRange::new(0, 2, 0, 3),
@@ -1137,7 +1102,6 @@ mod tests {
         assert_eq!(buf.get(1, 0).unwrap().width, 2);
         assert_eq!(buf.get(2, 0).unwrap().width, 0);
 
-        // Search highlight ending on the lead half (col 2) snaps to include continuation too.
         let match_bg = Color::Rgb(0x55, 0x44, 0x11);
         buf.apply_search_highlights(
             &[SearchMatch {
@@ -1158,13 +1122,11 @@ mod tests {
     #[test]
     fn overlay_compositing_clips_and_repairs_split_wide_chars() {
         let mut base = CellBuffer::new(8, 2);
-        base.write_str(0, 0, 8, "漢字漢字", Style::new(), None); // 0..2, 2..4, 4..6, 6..8
+        base.write_str(0, 0, 8, "漢字漢字", Style::new(), None);
 
         let mut overlay = CellBuffer::new(4, 1);
         overlay.write_str(0, 0, 4, "POP!", Style::new().bg(Color::Rgb(20, 20, 40)), None);
 
-        // Composite at x=1..5 clipped to x=1..4 -> writes "POP" over cols 1,2,3!
-        // Col 0 (left half of first 漢) must be repaired to space; col 3 overwrote right half of 字 (2..4).
         base.composite(&overlay, Rect::new(1, 0, 4, 1), Rect::new(1, 0, 3, 2));
         assert_eq!(base.get(0, 0).unwrap().grapheme, " ");
         assert_eq!(base.get(0, 0).unwrap().width, 1);
@@ -1179,15 +1141,13 @@ mod tests {
     fn write_str_sanitizes_escapes_and_handles_multi_cell_clusters_with_combining_marks() {
         let mut buf = CellBuffer::new(20, 2);
         let next_col = buf.write_str(0, 0, 20, "\x1b[31mhi\x1b]0;evil\x07\tok", Style::new(), None);
-        assert_eq!(next_col, 7); // "hi" (2) + tab (3) + "ok" (2)
+        assert_eq!(next_col, 7);
         assert_eq!(buf.get(0, 0).unwrap().grapheme, "h");
         assert_eq!(buf.get(1, 0).unwrap().grapheme, "i");
         assert_eq!(buf.get(2, 0).unwrap().grapheme, " ");
         assert_eq!(buf.get(5, 0).unwrap().grapheme, "o");
         assert_eq!(buf.get(6, 0).unwrap().grapheme, "k");
 
-        // Multi-cell cluster (width 3): base 'a' + combining acute + two spacing marks U+093E.
-        // Combining acute must stay attached to 'a' (width 1), not consume an extra column.
         let cluster = "a\u{0301}\u{093E}\u{093E}";
         assert_eq!(crate::text::grapheme_width(cluster), 3);
         let end_col = buf.write_str(0, 1, 20, cluster, Style::new(), None);

@@ -1,6 +1,4 @@
 #!/usr/bin/env node
-// Builds the standalone release-paired headless host bundle (`src/tui-host/dist/metis-tui-host.mjs`).
-// Verifies via esbuild metafile that zero `@earendil-works/pi-tui` or `modes/interactive` modules enter the bundle.
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";

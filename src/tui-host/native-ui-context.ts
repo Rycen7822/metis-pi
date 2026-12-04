@@ -13,7 +13,6 @@ import type {
 export const NATIVE_UI_CAPABILITIES = ["dialogs", "forms", "actions", "completions", "views"] as const;
 export type NativeUiCapability = (typeof NATIVE_UI_CAPABILITIES)[number];
 
-/** Fail-closed error thrown/rejected when an extension invokes a JS-TUI-only API in native-ui mode. */
 export class NativeUiUnsupportedError extends Error {
 	readonly code = "NATIVE_UI_UNSUPPORTED" as const;
 	readonly mode = "native-ui" as const;
@@ -39,7 +38,6 @@ export interface NativeUiWidgetOptions {
 	placement?: "aboveEditor" | "belowEditor";
 }
 
-/** Structural subset of Pi ExtensionUIContext with zero @earendil-works/pi-tui imports. */
 export interface NativeExtensionUIContext {
 	readonly mode: "native-ui";
 	readonly capabilities: readonly NativeUiCapability[];
@@ -140,7 +138,6 @@ export class NativeUiController {
 		return true;
 	}
 
-	/** Fail-closed cancellation of all in-flight decisions and editor reads on disconnect or switch. */
 	cancelAllPending(reason: string): void {
 		for (const [requestId, pending] of this.pendingDecisions) {
 			if (pending.timer) clearTimeout(pending.timer);
@@ -284,7 +281,6 @@ export class NativeUiController {
 					},
 					opts,
 				);
-				// Fail-closed: timeout, cancel, or disconnect is NEVER approval.
 				if (reply.cancelled || reply.timedOut) return false;
 				return reply.confirmed === true;
 			},
@@ -347,7 +343,6 @@ export class NativeUiController {
 				this.bridge.sendWorking(this.workingVisible, this.workingMessage, this.hiddenThinkingLabel);
 			},
 			setWorkingIndicator: () => {
-				// Pure native renderer owns spinner/comet frames; state remains consistent.
 			},
 			setHiddenThinkingLabel: (label) => {
 				this.hiddenThinkingLabel = label;

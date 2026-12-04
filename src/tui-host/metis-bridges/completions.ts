@@ -10,7 +10,6 @@ import type { CompletionSourceProvider, MetisBridge, MetisBridgeHost } from "./t
 export const COMPLETION_BRIDGE_ID = "completions";
 const DEFAULT_COMPLETION_LIMIT = 20;
 
-/** Converts a UTF-8 byte offset into a safe UTF-16 code unit offset (never splitting surrogate pairs). */
 export function utf8ByteOffsetToUtf16(text: string, byteOffset: number): number {
 	if (Number.isNaN(byteOffset) || byteOffset <= 0 || text.length === 0) return 0;
 	let bytes = 0;
@@ -27,7 +26,6 @@ export function utf8ByteOffsetToUtf16(text: string, byteOffset: number): number 
 	return utf16;
 }
 
-/** Converts a UTF-16 code unit offset into its exact UTF-8 byte offset. */
 export function utf16ToUtf8ByteOffset(text: string, utf16Offset: number): number {
 	if (Number.isNaN(utf16Offset) || utf16Offset <= 0) return 0;
 	const clamped = Math.max(0, Math.min(text.length, utf16Offset));
@@ -78,9 +76,6 @@ export interface CompletionBridgeOptions {
 	searchMentions?: MentionSearchFn;
 }
 
-/**
- * Pure-data `completion.query` adapter unifying Pi commands, `skill-mux` tokens, and `neural-search` `@` mentions.
- */
 export class CompletionBridge implements MetisBridge, CompletionSourceProvider {
 	readonly id = COMPLETION_BRIDGE_ID;
 	readonly priority = 100;
@@ -120,7 +115,6 @@ export class CompletionBridge implements MetisBridge, CompletionSourceProvider {
 		const cursorUtf16 = toUtf16Cursor(line, req.cursor, req.coordUnit);
 		const beforeCursor = line.slice(0, cursorUtf16);
 
-		// 1. `@` file/directory mentions via neural-search (skipping explicit path navigation).
 		const mentionMatch = beforeCursor.match(/(?:^|[ \t])(@(?:"[^"]*|[^\s]*))$/);
 		if (mentionMatch && this.searchMentionsFn) {
 			const token = mentionMatch[1]!;
@@ -143,7 +137,6 @@ export class CompletionBridge implements MetisBridge, CompletionSourceProvider {
 			}
 		}
 
-		// 2. Multi-skill / `￥` tokens via skill-mux (`matchSkillContext`), plus first-token `/skill:`.
 		if (this.listSkillsFn) {
 			const skillCtx = matchSkillContext(beforeCursor);
 			const firstSkillMatch = skillCtx ? null : /^\/skill:([^\s]*)$/.exec(beforeCursor);
@@ -167,7 +160,6 @@ export class CompletionBridge implements MetisBridge, CompletionSourceProvider {
 			}
 		}
 
-		// 3. Leading slash commands and per-command argument completions (`/cmd`, `/cmd arg`).
 		if (beforeCursor.startsWith("/") && this.listCommandsFn) {
 			const commands = this.listCommandsFn();
 			const spaceIdx = beforeCursor.indexOf(" ");

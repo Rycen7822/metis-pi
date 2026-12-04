@@ -16,7 +16,6 @@ export function isBtwToolAllowed(access: BtwAccess, toolName: string): boolean {
 	return (BTW_READ_TOOLS as readonly string[]).includes(toolName);
 }
 
-/** Shared read/write enforcement rule used by both `access.ts` and the native BTW bridge. */
 export function checkBtwToolAccess(access: BtwAccess, toolName: string): { block: true; reason: string } | undefined {
 	if (access === "read" && !(BTW_READ_TOOLS as readonly string[]).includes(toolName)) {
 		return {

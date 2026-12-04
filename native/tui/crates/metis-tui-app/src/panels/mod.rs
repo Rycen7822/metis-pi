@@ -1,5 +1,3 @@
-//! First-class Metis native panels & protocol adapters aligned with `src/tui-host/metis-bridges/`.
-
 mod parse;
 
 use std::collections::HashMap;

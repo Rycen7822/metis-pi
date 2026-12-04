@@ -32,7 +32,6 @@ function parseListInput(raw: string): string[] {
 		.filter((part) => part.length > 0);
 }
 
-/** Builds a declarative `decision.open { kind: "form" }` payload from canonical Condense `SCALAR_ROWS`. */
 export function buildCondenseSettingsFormPayload(
 	config: ContextPruneConfig,
 	availableModels: readonly CondenseModelOption[] = [],
@@ -106,7 +105,6 @@ export function buildCondenseSettingsFormPayload(
 	};
 }
 
-/** Validates and applies submitted form values to `ContextPruneConfig`. Fail-closed on cancel/timeout. */
 export function applyCondenseFormReply(
 	current: ContextPruneConfig,
 	reply: DecisionReplyPayload | undefined,

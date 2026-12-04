@@ -1,5 +1,3 @@
-//! `/goal` popup and judge transcript viewer (`GoalPopup`, `GoalJudgeViewer`).
-
 use metis_tui_render::{CellBuffer, Rect, SanitizeMode, Theme, ThemeToken, sanitize_untrusted};
 
 use crate::input::{InlineEditEvent, KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};

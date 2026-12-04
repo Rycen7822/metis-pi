@@ -1,7 +1,3 @@
-//! Shared layered-graph layout geometry, cycle-safe rank assignment, and orthogonal edge routing
-//! used by Mermaid `flowchart`, `stateDiagram`, `classDiagram`, and `erDiagram`.
-
-/// Placed rectangular node or entity box on the 2D diagram canvas.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct PlacedBox {
     pub x: usize,
@@ -28,8 +24,6 @@ impl PlacedBox {
     }
 }
 
-/// Assign longest-path layer ranks over an arbitrary directed graph.
-/// Cycles are broken via iterative DFS back-edge omission before Bellman-Ford relaxation.
 pub(super) fn assign_layers(node_count: usize, edges: &[(usize, usize)]) -> Vec<usize> {
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); node_count];
     for &(from, to) in edges {
@@ -38,28 +32,35 @@ pub(super) fn assign_layers(node_count: usize, edges: &[(usize, usize)]) -> Vec<
         }
     }
 
-    let mut state = vec![0u8; node_count]; // 0=unvisited, 1=active, 2=done
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum VisitState {
+        Unvisited,
+        Active,
+        Done,
+    }
+
+    let mut state = vec![VisitState::Unvisited; node_count];
     let mut dag_edges: Vec<(usize, usize)> = Vec::new();
     for start in 0..node_count {
-        if state[start] != 0 {
+        if state[start] != VisitState::Unvisited {
             continue;
         }
         let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
-        state[start] = 1;
+        state[start] = VisitState::Active;
         while let Some((u, idx)) = stack.last_mut() {
             let uv = *u;
             if *idx < adj[uv].len() {
                 let v = adj[uv][*idx];
                 *idx += 1;
-                if state[v] == 0 {
+                if state[v] == VisitState::Unvisited {
                     dag_edges.push((uv, v));
-                    state[v] = 1;
+                    state[v] = VisitState::Active;
                     stack.push((v, 0));
-                } else if state[v] == 2 {
+                } else if state[v] == VisitState::Done {
                     dag_edges.push((uv, v));
                 }
             } else {
-                state[uv] = 2;
+                state[uv] = VisitState::Done;
                 stack.pop();
             }
         }
@@ -81,7 +82,6 @@ pub(super) fn assign_layers(node_count: usize, edges: &[(usize, usize)]) -> Vec<
     rank
 }
 
-/// Routed orthogonal polyline and endpoint/label anchors.
 pub(super) struct EdgeGeometry {
     pub points: Vec<(usize, usize)>,
     pub label_pos: (usize, usize),
@@ -89,7 +89,6 @@ pub(super) struct EdgeGeometry {
     pub end: (usize, usize),
 }
 
-/// Build an orthogonal vertical polyline between adjacent layers (`downward` or upward).
 pub(super) fn vertical_adjacent_route(
     a: PlacedBox,
     b: PlacedBox,
@@ -120,7 +119,6 @@ pub(super) fn vertical_adjacent_route(
     }
 }
 
-/// Route a non-adjacent vertical edge around the right outer gutter.
 pub(super) fn outer_right_route(a: PlacedBox, b: PlacedBox, lane_x: usize) -> EdgeGeometry {
     let sx = a.right() + 1;
     let sy = a.cy();

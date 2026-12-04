@@ -1,5 +1,3 @@
-//! ConPTY-safe chunked terminal writer (`<= 16 KiB`), DEC 2026 sync output, and OSC/CSI formatters.
-
 use std::fmt;
 use std::io;
 use std::time::{Duration, Instant};
@@ -39,12 +37,10 @@ const MAX_PROGRAM_RESUME_SEQUENCE_BYTES: usize = 2048;
 const MAX_PROGRAM_RESUME_ARGV_ELEMENTS: usize = 64;
 const TMUX_SYNC_RENEWAL_INTERVAL: Duration = Duration::from_millis(200);
 
-/// Environment lookup helper so detection logic is deterministically testable without env mutation.
 pub trait EnvLookup {
     fn get(&self, key: &str) -> Option<String>;
 }
 
-/// Real process environment lookup.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessEnv;
 
@@ -83,17 +79,14 @@ pub fn mouse_enable_sequence(env: &impl EnvLookup) -> &'static str {
 /// Policy for DEC 2026 synchronized output (`\x1b[?2026h` .. `\x1b[?2026l`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncOutputPolicy {
-    /// Wrap each frame with `\x1b[?2026h` .. `\x1b[?2026l`.
     Enabled,
     /// Wrap frames for tmux and renew the sync gate on long/chunked frames so tmux's ~1s timeout
     /// does not flush partial output mid-frame.
     TmuxRenew,
-    /// Do not emit DEC 2026 markers (unsupported terminals or explicit opt-out).
     Disabled,
 }
 
 impl SyncOutputPolicy {
-    /// Detect DEC 2026 policy from environment variables.
     pub fn detect(env: &impl EnvLookup) -> Self {
         if let Some(val) = env.get("PI_TUI_SYNC_OUTPUT") {
             match val.as_str() {
@@ -185,7 +178,6 @@ pub enum ProgressState {
     Paused(u8),
 }
 
-/// Format an OSC 9;4 progress indicator sequence.
 pub fn format_progress(state: ProgressState) -> String {
     match state {
         ProgressState::Clear => "\x1b]9;4;0\x07".to_string(),
@@ -238,7 +230,6 @@ impl BlockedKind {
     }
 }
 
-/// Structured OSC 7501 Program Status report.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramStatus {
     pub state: ProgramStatusState,
@@ -264,7 +255,6 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
     &text[..end]
 }
 
-/// Format an OSC 7501 program status escape sequence.
 pub fn format_program_status(status: &ProgramStatus) -> String {
     let mut pairs = Vec::with_capacity(4);
     pairs.push(format!("state={}", status.state.as_str()));
@@ -314,26 +304,24 @@ impl fmt::Debug for ProgramResumeToken {
 
 /// Remove `OSC7577_TOKEN` from the current process environment and return it privately.
 ///
-/// Must be called early at startup (single-threaded) before spawning any child processes so
-/// descendants cannot inherit the token and hijack terminal resume registration.
-pub fn take_program_resume_token_from_process_env() -> Option<ProgramResumeToken> {
+/// # Safety
+/// Must be called early at process startup while single-threaded, before spawning any threads or
+/// child processes, because `std::env::remove_var` mutates the global process environment.
+pub unsafe fn take_program_resume_token_from_process_env() -> Option<ProgramResumeToken> {
     let token = std::env::var(PROGRAM_RESUME_TOKEN_ENV).ok();
-    // SAFETY: Caller invokes this at process startup before spawning child threads/processes to
-    // prevent credential leakage of `OSC7577_TOKEN` into child environments.
+    // SAFETY: Caller upholds single-threaded startup precondition documented in `# Safety`.
     unsafe {
         std::env::remove_var(PROGRAM_RESUME_TOKEN_ENV);
     }
     token.and_then(ProgramResumeToken::new)
 }
 
-/// Command to register via OSC 7577 Program Resume.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramResumeCommand {
     pub argv: Vec<String>,
     pub cwd: Option<String>,
 }
 
-/// Sender identity for OSC 7577 Program Resume reports.
 #[derive(Debug, Clone)]
 pub struct ProgramResumeSender {
     pub token: ProgramResumeToken,
@@ -415,7 +403,6 @@ pub fn format_program_resume(cmd: &ProgramResumeCommand, sender: &ProgramResumeS
     (seq.len() <= MAX_PROGRAM_RESUME_SEQUENCE_BYTES).then_some(seq)
 }
 
-/// Encode an OSC 7577 report that clears any previously registered resume command.
 pub fn format_program_resume_clear(sender: &ProgramResumeSender) -> String {
     format_program_resume_report(&["clear=1".to_string()], sender)
 }
@@ -428,15 +415,12 @@ pub fn conpty_cut_point(data: &[u8], max_bytes: usize) -> usize {
         return data.len();
     }
     let mut limit = max_bytes;
-    // Never separate a `\r\n` pair across chunks.
     if limit > 1 && data[limit - 1] == b'\r' && data.get(limit) == Some(&b'\n') {
         limit -= 1;
     }
-    // First preference: end right after the last row boundary (`\n` or non-CRLF `\r`).
     if let Some(pos) = memchr::memrchr2(b'\n', b'\r', &data[..limit]) {
         return pos + 1;
     }
-    // Fallback for a single row exceeding `max_bytes`: avoid splitting mid-UTF-8 character.
     let mut cut = limit;
     while cut > 0 && (data[cut] & 0b1100_0000) == 0b1000_0000 {
         cut -= 1;
@@ -445,7 +429,6 @@ pub fn conpty_cut_point(data: &[u8], max_bytes: usize) -> usize {
         // Malformed UTF-8 leading continuation bytes: guarantee forward progress.
         return limit;
     }
-    // Also avoid splitting a short trailing CSI/OSC escape sequence at the seam if we can step back.
     if let Some(esc_pos) = find_unclosed_escape_near_end(&data[..cut])
         && esc_pos > 0
     {
@@ -454,7 +437,6 @@ pub fn conpty_cut_point(data: &[u8], max_bytes: usize) -> usize {
     cut
 }
 
-/// Scan up to 64 bytes before the cut for an ESC that starts an unfinished ANSI sequence.
 fn find_unclosed_escape_near_end(prefix: &[u8]) -> Option<usize> {
     let scan_start = prefix.len().saturating_sub(64);
     let esc_rel = memchr::memrchr(0x1b, &prefix[scan_start..])?;
@@ -511,7 +493,6 @@ pub fn split_conpty_chunks_with_cap(data: &[u8], max_chunk_bytes: usize) -> ConP
     ConPtyChunks { remaining: data, max_chunk_bytes: cap }
 }
 
-/// High-level frame writer that enforces ConPTY `<= 16 KiB` chunking and DEC 2026 synchronization.
 #[derive(Debug, Clone)]
 pub struct TerminalWriter {
     sync_policy: SyncOutputPolicy,
@@ -592,7 +573,6 @@ impl TerminalWriter {
                 let mut last_sync = Instant::now();
                 for chunk in split_conpty_chunks_with_cap(frame, self.max_chunk_bytes) {
                     if last_sync.elapsed() >= self.tmux_renew_interval {
-                        // Renew tmux's sync window before writing the next chunk.
                         sink(begin)?;
                         last_sync = Instant::now();
                     }

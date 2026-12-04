@@ -1,5 +1,3 @@
-//! Keyboard protocol negotiation (Kitty flags 7 + DA1 + modifyOtherKeys) & terminal reply parsers.
-
 use std::time::{Duration, Instant};
 
 use crate::writer::{EnvLookup, PROGRAM_STATUS_QUERY, ProgramStatus, ProgramStatusState, format_program_status};
@@ -14,7 +12,6 @@ pub const CELL_PIXEL_SIZE_QUERY: &str = "\x1b[16t";
 
 const NEGOTIATION_FRAGMENT_TIMEOUT: Duration = Duration::from_millis(150);
 
-/// RGB color parsed from OSC 10 / 11 / 4 terminal replies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RgbColor {
     pub r: u8,
@@ -22,7 +19,6 @@ pub struct RgbColor {
     pub b: u8,
 }
 
-/// Target of an OSC color response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OscColorTarget {
     Foreground,
@@ -57,7 +53,6 @@ pub struct DeviceAttributes {
     pub params: Vec<u32>,
 }
 
-/// Unified parsed terminal reply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalReply {
     OscColor(OscColorResponse),
@@ -212,7 +207,6 @@ pub fn is_program_status_reply(data: &str) -> bool {
     !inner.contains('\x07') && !inner.contains('\x1b')
 }
 
-/// Try parsing any recognized terminal reply.
 pub fn parse_terminal_reply(data: &str) -> Option<TerminalReply> {
     if let Some(color) = parse_osc_color_response(data) {
         return Some(TerminalReply::OscColor(color));
@@ -245,7 +239,6 @@ fn is_negotiation_prefix(seq: &str) -> bool {
     rest.bytes().all(|b| b.is_ascii_digit() || b == b';')
 }
 
-/// Output produced by [`KeyboardProtocolNegotiator`] for each incoming sequence or timeout check.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NegotiationStep {
     /// Non-negotiation sequences that should be forwarded to normal input handling.
@@ -327,7 +320,6 @@ impl KeyboardProtocolNegotiator {
         seq
     }
 
-    /// Feed a single sequence emitted by [`crate::stdin_buffer::StdinBuffer`].
     pub fn feed(&mut self, sequence: &str, now: Instant) -> NegotiationStep {
         let mut step = NegotiationStep::default();
 
@@ -342,13 +334,11 @@ impl KeyboardProtocolNegotiator {
             return step;
         }
 
-        // Try completing a buffered split negotiation fragment first.
         if !self.fragment_buffer.is_empty() {
             let combined = format!("{}{sequence}", self.fragment_buffer);
             if self.try_consume_negotiation(&combined, now, &mut step, true) {
                 return step;
             }
-            // Buffered fragment was not a negotiation reply; replay it ahead of current input.
             let prev = std::mem::take(&mut self.fragment_buffer);
             self.fragment_deadline = None;
             step.forward.push(prev);
@@ -457,7 +447,6 @@ impl KeyboardProtocolNegotiator {
         }
     }
 
-    /// Returns `true` if this DA1 belonged to our negotiation sentinel (and was consumed).
     fn apply_da1(&mut self, step: &mut NegotiationStep) -> bool {
         if self.pending_da1 == 0 {
             return false;

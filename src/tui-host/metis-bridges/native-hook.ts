@@ -29,7 +29,6 @@ export function acquireNativeUiHostLease(): () => void {
 	};
 }
 
-/** Returns true while a `NativeHostServer` is active in this process (or `METIS_NATIVE_UI=1` is set). */
 export function isNativeUiHostActive(): boolean {
 	const store = globalThis as Record<symbol, unknown>;
 	const count = typeof store[NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL] === "number"
@@ -52,7 +51,6 @@ export function getNativeBridgeRegistryLookup(ui: unknown): NativeBridgeRegistry
 	return candidate as NativeBridgeRegistryLookup;
 }
 
-/** Looks up or lazily constructs and registers a bridge on the active native-ui registry. */
 export function ensureNativeBridge<T extends { id: string }>(
 	ui: unknown,
 	id: string,

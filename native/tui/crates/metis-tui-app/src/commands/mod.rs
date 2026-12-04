@@ -1,6 +1,3 @@
-//! Pi built-in slash commands, interactive selectors, `!`/`!!` Bash execution,
-//! `Ctrl+Shift+F` transcript search, and host control-op response hydration.
-
 mod hydrate;
 
 use std::fs;

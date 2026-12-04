@@ -1,7 +1,3 @@
-//! Unified and inline diff renderer powered by `similar`, with coherent
-//! hunk-level syntax highlighting and `Decoration`-tagged line-number & `+`/`-`
-//! gutters so copying code from a diff yields clean source code.
-
 use crate::highlight::highlight_lines_coherent;
 use crate::provenance::{
     CopySpanKind, RowBreakKind, StyledRow, StyledSpan, WrapInputSpan, WrapOptions, wrap_spans,
@@ -10,30 +6,24 @@ use crate::text::{SanitizeMode, sanitize_untrusted};
 use crate::theme::{Color, ColorCapability, Modifiers, Style, Theme, ThemeAppearance, ThemeToken};
 use similar::{ChangeTag, TextDiff};
 
-/// Diff presentation style.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DiffMode {
-    /// Traditional unified diff hunks with line numbers and `+`/`-`/` ` gutters.
     #[default]
     Unified,
     /// Inline diff highlighting intra-line word changes inside replaced lines.
     Inline,
 }
 
-/// Options controlling diff rendering.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffRenderOptions {
     /// Total viewport column width for wrapping diff rows.
     pub width: usize,
-    /// Presentation mode (`Unified` or `Inline`).
     pub mode: DiffMode,
-    /// Number of unchanged context lines around each hunk (default: 3).
     pub context_lines: usize,
     /// Optional language or file extension for hunk-coherent syntax highlighting.
     pub language: Option<String>,
     /// Terminal color capability (disables tinted backgrounds on `Ansi16`/`Mono`).
     pub color_cap: ColorCapability,
-    /// Show subtle tinted diff row backgrounds on TrueColor/Ansi256 terminals.
     pub show_backgrounds: bool,
 }
 
@@ -62,7 +52,6 @@ struct DiffEntry {
     kind: LineKind,
     line_num: usize,
     text: String,
-    /// Optional intra-line emphasis ranges (byte offsets) in `Inline` mode.
     inline_highlights: Vec<(usize, usize)>,
 }
 
@@ -233,8 +222,6 @@ fn render_hunks(
             ));
         }
 
-        // Highlight old view (Context + Delete) and new view (Context + Insert)
-        // coherently as separate blocks so multiline comments/strings remain accurate!
         let old_view_indices: Vec<usize> = hunk
             .iter()
             .enumerate()
@@ -267,7 +254,6 @@ fn render_hunks(
             if hunk[entry_idx].kind == LineKind::Insert {
                 line_spans[entry_idx] = new_hl[pos].clone();
             } else {
-                // Context lines: preserve syntax colors when language is known, else context fg.
                 line_spans[entry_idx] = if lang.is_some() {
                     new_hl[pos].clone()
                 } else if hunk[entry_idx].text.is_empty() {
@@ -383,7 +369,6 @@ fn apply_diff_bg_and_inline(
             continue;
         }
 
-        // Split span cleanly across any overlapping inline-change highlight ranges.
         let mut cur = span_start;
         for &(hl_start, hl_end) in inline_highlights {
             let overlap_start = hl_start.max(cur).min(span_end);
@@ -488,14 +473,11 @@ mod tests {
 
         let rows = render_diff(old, new, &opts, &theme);
         assert_eq!(rows.len(), 5);
-        // Rendered lines visibly contain line numbers and +/- gutters.
         assert!(rows[1].plain_text().contains("-     let msg = \"old\";"));
         assert!(rows[2].plain_text().contains("+     let msg = \"new\";"));
 
-        // Selecting only the line number + gutter columns on row 2 returns None!
         assert_eq!(SelectionExtractor::extract(&rows, SelectionRange::new(2, 0, 2, 5)), None);
 
-        // Selecting across context + inserted lines strips gutters and preserves exact indentation!
         let copied = SelectionExtractor::extract(&rows, SelectionRange::new(2, 0, 4, 80));
         assert_eq!(
             copied.as_deref(),
@@ -516,7 +498,6 @@ mod tests {
         };
 
         let rows = render_diff(old, new, &opts, &theme);
-        // Row 0 is deleted line; rows 1.. are wrapped inserted line.
         assert!(rows.len() >= 3);
         let copied = SelectionExtractor::extract(&rows, SelectionRange::new(1, 0, rows.len() - 1, 80));
         assert_eq!(
@@ -536,7 +517,6 @@ mod tests {
         };
         let rows = render_diff("let a = 1;\n", "let a = 2;\n", &opts, &theme);
         assert_eq!(rows.len(), 2);
-        // Inline changed token `2` on inserted row receives bold emphasis.
         assert!(rows[1].cells.iter().any(|s| s.text.contains('2') && s.style.modifiers.contains(Modifiers::BOLD)));
 
         let unified = "@@ -1,2 +1,2 @@\n fn main() {\n-    old();\n+    new();\n }\n";
@@ -560,7 +540,6 @@ mod tests {
         };
         let rows = render_diff(old, new, &opts, &theme);
         let comment_fg = theme.color(ThemeToken::SyntaxComment);
-        // Both deleted and inserted middle lines inherit the block comment state from `/* start`.
         assert!(rows[1].cells.iter().any(|s| s.text.contains("old middle") && s.style.fg == comment_fg));
         assert!(rows[2].cells.iter().any(|s| s.text.contains("new middle") && s.style.fg == comment_fg));
     }

@@ -1,7 +1,3 @@
-//! Codex-style compact tool cards, nested `parent_tool_call_id` codemode trees,
-//! syntax-highlighted diff cards, bounded third-party fallbacks, and `Ctrl+O`/`Ctrl+T`
-//! expand/collapse & thinking peek/collapse with strict semantic copy provenance.
-
 use std::collections::{HashMap, HashSet};
 
 use metis_tui_render::{
@@ -14,16 +10,11 @@ use metis_tui_render::{
 use crate::input::KeyEvent;
 use crate::ui::{format_duration_ms, paint_rows_clamped};
 
-/// Maximum preview lines shown when a tool card is collapsed (`Ctrl+O` toggles).
 pub const COLLAPSED_PREVIEW_LINES: usize = 5;
-/// Hard ceiling on rendered lines for third-party generic fallback cards.
 pub const GENERIC_FALLBACK_MAX_LINES: usize = 40;
-/// Hard ceiling on expanded lines for any single card to prevent unbounded allocations.
 pub const EXPANDED_MAX_LINES: usize = 200;
-/// Maximum lines displayed in thinking `Peek` mode.
 pub const THINKING_PEEK_LINES: usize = 2;
 
-/// Lifecycle state of a tool execution card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolCardStatus {
     Pending,
@@ -45,7 +36,6 @@ impl ToolCardStatus {
     }
 }
 
-/// Optional structured diff payload attached to `edit` / `write` tool cards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolDiffPayload {
     BeforeAfter {
@@ -59,7 +49,6 @@ pub enum ToolDiffPayload {
     },
 }
 
-/// Normalized known tool family (15 built-in/Metis tools + bounded generic fallback).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KnownToolKind {
     Read,
@@ -102,7 +91,6 @@ impl KnownToolKind {
         }
     }
 
-    /// Codex-style compact verb shown in the card header.
     pub fn verb(self, running: bool, raw_name: &str) -> String {
         match self {
             Self::Read => if running { "Reading" } else { "Read" }.to_string(),
@@ -128,7 +116,6 @@ impl KnownToolKind {
     }
 }
 
-/// Data model for a single compact tool execution card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactToolCard {
     pub tool_call_id: String,
@@ -169,7 +156,6 @@ impl CompactToolCard {
         self.expanded_override.unwrap_or(global_expanded)
     }
 
-    /// Render this single card into `StyledRow`s with full semantic copy provenance.
     pub fn render_rows(
         &self,
         width: usize,
@@ -225,7 +211,6 @@ impl CompactToolCard {
             header_spans.push(StyledSpan::new(format!(" {clean}"), theme.fg(ThemeToken::Text)));
         }
 
-        // Compact status metadata badges (exit code, duration, third-party tag).
         let mut meta = Vec::new();
         if let ToolCardStatus::Failed { exit_code: Some(code), .. } = self.status {
             meta.push(format!("exit {code}"));
@@ -252,7 +237,6 @@ impl CompactToolCard {
         let rail_w = metis_tui_render::display_width(&rail_str);
         let inner_w = width.saturating_sub(rail_w).max(1);
 
-        // Prefer structured diff rendering for `edit` / `write` when present.
         if let Some(diff_payload) = &self.diff {
             let diff_opts = DiffRenderOptions {
                 width: inner_w,
@@ -292,7 +276,6 @@ impl CompactToolCard {
             return rows;
         }
 
-        // Standard bounded output body (with optional syntax highlighting for `read`/`write`).
         let clean_body = sanitize_untrusted(&self.output_preview, SanitizeMode::Multiline);
         let all_lines: Vec<&str> = clean_body.lines().collect();
         if all_lines.is_empty() {
@@ -413,7 +396,6 @@ impl CompactToolCard {
     }
 }
 
-/// Nested tool execution tree grouped by `parent_tool_call_id` (used for Codemode & nested calls).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodemodeTreeCard {
     pub root: CompactToolCard,
@@ -451,7 +433,6 @@ impl CodemodeTreeCard {
         let mut visited: HashSet<String> = HashSet::new();
         let mut roots = Vec::new();
 
-        // First attach true roots (no valid parent).
         for id in &order {
             let is_root = by_id.get(id).is_some_and(|c| {
                 c.parent_tool_call_id
@@ -462,7 +443,6 @@ impl CodemodeTreeCard {
                 roots.push(tree);
             }
         }
-        // Any remaining nodes formed a cycle; render them as top-level roots so nothing vanishes.
         for id in &order {
             if !visited.contains(id)
                 && let Some(tree) = build_tree_node(id, &mut by_id, &children_map, &mut visited)
@@ -571,7 +551,6 @@ fn build_tree_node(
     Some(CodemodeTreeCard { root, children })
 }
 
-/// Thinking block visibility mode cycled by `Ctrl+T`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ThinkingDisplayMode {
     /// Collapsed: only a decorative summary header is rendered; hidden text NEVER enters `copy_spans`.
@@ -584,7 +563,6 @@ pub enum ThinkingDisplayMode {
 }
 
 impl ThinkingDisplayMode {
-    /// Cycle `Hidden -> Peek -> Expanded -> Hidden` (or toggle directly).
     pub const fn cycle(self) -> Self {
         match self {
             Self::Hidden => Self::Peek,
@@ -594,7 +572,6 @@ impl ThinkingDisplayMode {
     }
 }
 
-/// Shared card display toggles controlled by `Ctrl+O` (tools) and `Ctrl+T` (thinking).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CardDisplayState {
     pub tools_expanded: bool,
@@ -646,7 +623,6 @@ impl ThinkingBlockCard {
 
         match mode {
             ThinkingDisplayMode::Hidden => {
-                // Strictly decorative summary: hidden thinking text NEVER appears in cells or copy_spans!
                 let label = format!("▸ Thinking{dur} · Ctrl+T to peek");
                 vec![StyledRow::decoration(
                     vec![StyledSpan::new(truncate_to_width(&label, width, "…"), dim)],
@@ -699,7 +675,6 @@ impl ThinkingBlockCard {
     }
 }
 
-/// Interactive `!` / `!!` bash execution card rendered inline in the transcript.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BashExecutionCard {
     pub command: String,

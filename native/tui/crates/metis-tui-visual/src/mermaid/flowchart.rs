@@ -1,6 +1,3 @@
-//! Clean-room parser, Sugiyama-style layered layout, orthogonal router,
-//! and box-drawing renderer for Mermaid `flowchart` / `graph` and `stateDiagram`.
-
 use std::collections::{HashMap, HashSet};
 
 use metis_tui_render::display_width;
@@ -95,7 +92,6 @@ impl FlowGraph {
     }
 }
 
-/// Render a `flowchart`, `graph`, or `stateDiagram` Mermaid source.
 pub fn render(
     source: &str,
     kind: DiagramKind,
@@ -113,10 +109,6 @@ pub fn render(
     }
     Ok(layout_and_draw(&graph, kind, config))
 }
-
-// ---------------------------------------------------------------------------
-// Flowchart / Graph Parser
-// ---------------------------------------------------------------------------
 
 fn split_statements(line: &str) -> Vec<&str> {
     let mut out = Vec::new();
@@ -195,7 +187,6 @@ fn parse_flowchart(source: &str) -> Result<FlowGraph, MermaidError> {
                 }
                 continue;
             }
-            // Ignore styling / link / click metadata statements cleanly.
             if strip_ci_word(stmt, "classdef").is_some()
                 || strip_ci_word(stmt, "class").is_some()
                 || strip_ci_word(stmt, "style").is_some()
@@ -222,7 +213,6 @@ fn parse_subgraph_title(rest: &str, idx: usize) -> String {
     if trimmed.is_empty() {
         return format!("subgraph_{idx}");
     }
-    // `subgraph id [Title]`
     if let Some(bracket_pos) = trimmed.find('[')
         && trimmed.ends_with(']')
     {
@@ -317,7 +307,6 @@ fn parse_node_atom(graph: &mut FlowGraph, s: &str, pos: &mut usize, sg: Option<u
     let start = *pos;
     while *pos < s.len() {
         let ch = s[*pos..].chars().next()?;
-        // Stop before edge starts like `-->`, `---`, `-.`, `==`, `<--`, or shape delimiters.
         if !is_id_char(ch) {
             break;
         }
@@ -334,10 +323,8 @@ fn parse_node_atom(graph: &mut FlowGraph, s: &str, pos: &mut usize, sg: Option<u
         return None;
     }
 
-    // Check optional node shape + label immediately following ID.
     let (shape, label) = parse_node_shape(s, pos);
 
-    // Skip optional `:::className` suffix.
     if s[*pos..].starts_with(":::") {
         *pos += 3;
         while *pos < s.len() {
@@ -403,13 +390,11 @@ fn find_closing_delim(s: &str, close: &str) -> Option<usize> {
 fn parse_edge_op(s: &str, pos: &mut usize) -> Option<ParsedEdgeOp> {
     let rest = &s[*pos..];
 
-    // Check inline-labeled edges first: `-- label -->`, `-. label .->`, `== label ==>`
     if let Some((op, consumed)) = parse_inline_labeled_edge(rest) {
         *pos += consumed;
         return Some(op);
     }
 
-    // Standard edge operators (ordered longest first).
     let ops: &[(&str, LineStyle, EdgeEnd, EdgeEnd)] = &[
         ("<-.->", LineStyle::Dashed, EdgeEnd::Arrow, EdgeEnd::Arrow),
         ("<-->", LineStyle::Solid, EdgeEnd::Arrow, EdgeEnd::Arrow),
@@ -488,10 +473,6 @@ fn parse_inline_labeled_edge(rest: &str) -> Option<(ParsedEdgeOp, usize)> {
     None
 }
 
-// ---------------------------------------------------------------------------
-// State Diagram Parser (reuses flowchart layout & routing!)
-// ---------------------------------------------------------------------------
-
 fn parse_state_diagram(source: &str) -> Result<FlowGraph, MermaidError> {
     let mut graph = FlowGraph::default();
     let mut lines = source.lines().map(strip_comment).map(str::trim).filter(|l| !l.is_empty());
@@ -535,7 +516,6 @@ fn parse_state_diagram(source: &str) -> Result<FlowGraph, MermaidError> {
 
         let cur_sg = sg_stack.last().copied();
 
-        // Composite state: `state Active {` or `state "In Flight" as active {`
         if let Some(rest) = strip_ci_word(raw_line, "state") {
             if let Some(before_brace) = rest.strip_suffix('{') {
                 let (_, title) = parse_state_alias(before_brace.trim());
@@ -548,13 +528,11 @@ fn parse_state_diagram(source: &str) -> Result<FlowGraph, MermaidError> {
                 sg_stack.push(sg_idx);
                 continue;
             }
-            // Alias declaration: `state "Waiting for IO" as wait`
             let (id, title) = parse_state_alias(rest);
             graph.ensure_node(&id, Some(normalize_label(&title)), Some(NodeShape::Rounded), cur_sg);
             continue;
         }
 
-        // Transition: `A --> B : event`
         if let Some(arrow_pos) = raw_line.find("-->") {
             let lhs = raw_line[..arrow_pos].trim();
             let rhs_all = raw_line[arrow_pos + 3..].trim();
@@ -583,7 +561,6 @@ fn parse_state_diagram(source: &str) -> Result<FlowGraph, MermaidError> {
             continue;
         }
 
-        // State description: `Idle : Waiting`
         if let Some(colon) = raw_line.find(':') {
             let id = raw_line[..colon].trim();
             let desc = raw_line[colon + 1..].trim();
@@ -610,10 +587,6 @@ fn parse_state_alias(s: &str) -> (String, String) {
     (clean.clone(), clean)
 }
 
-// ---------------------------------------------------------------------------
-// Layered Layout + Orthogonal Routing
-// ---------------------------------------------------------------------------
-
 fn sort_layer_by_barycenter(
     layer: &mut [usize],
     ref_layer: &[usize],
@@ -639,12 +612,10 @@ fn order_layers(graph: &FlowGraph, ranks: &[usize]) -> Vec<Vec<usize>> {
         layers[r].push(idx);
     }
 
-    // Group nodes sharing a subgraph together initially.
     for layer in &mut layers {
         layer.sort_by_key(|&n| (graph.nodes[n].subgraph.unwrap_or(usize::MAX), n));
     }
 
-    // Build parent/child maps for 2-pass barycenter crossing reduction.
     let mut parents: Vec<Vec<usize>> = vec![Vec::new(); graph.nodes.len()];
     let mut children: Vec<Vec<usize>> = vec![Vec::new(); graph.nodes.len()];
     for e in &graph.edges {
@@ -708,7 +679,6 @@ fn layout_and_draw(graph: &FlowGraph, kind: DiagramKind, config: &MermaidConfig)
     let margin_x = if has_subgraphs { 3 } else { 0 };
     let margin_y = if has_subgraphs { 2 } else { 0 };
 
-    // Extra gap between layers so edge labels and orthogonal gutters fit cleanly.
     let max_label_w = graph
         .edges
         .iter()
@@ -730,7 +700,6 @@ fn layout_and_draw(graph: &FlowGraph, kind: DiagramKind, config: &MermaidConfig)
     let mut boxes = vec![PlacedBox::default(); graph.nodes.len()];
 
     if !horizontal {
-        // Vertical layout (TD / TB / BT): layers stacked top-to-bottom.
         let layer_widths: Vec<usize> = layers
             .iter()
             .map(|layer| {
@@ -759,7 +728,6 @@ fn layout_and_draw(graph: &FlowGraph, kind: DiagramKind, config: &MermaidConfig)
             cur_y += layer_h + gap_y;
         }
     } else {
-        // Horizontal layout (LR / RL): layers placed left-to-right.
         let layer_heights: Vec<usize> = layers
             .iter()
             .map(|layer| {
@@ -793,7 +761,6 @@ fn layout_and_draw(graph: &FlowGraph, kind: DiagramKind, config: &MermaidConfig)
     let max_y = boxes.iter().map(|b| b.y + b.h).max().unwrap_or(1);
     let mut canvas = DiagramCanvas::new(max_x + 4, max_y + 4, config.use_ascii);
 
-    // 1. Draw subgraph frames first (outermost to innermost) so nodes and edges sit cleanly inside.
     for sg_idx in 0..graph.subgraphs.len() {
         let members = collect_subgraph_members(graph, sg_idx);
         if members.is_empty() {
@@ -821,18 +788,15 @@ fn layout_and_draw(graph: &FlowGraph, kind: DiagramKind, config: &MermaidConfig)
         );
     }
 
-    // 2. Draw all node boxes.
     for (idx, node) in graph.nodes.iter().enumerate() {
         let b = boxes[idx];
         canvas.draw_node(b.x, b.y, b.w, b.h, node.shape, &node.lines);
     }
 
-    // 3. Draw all edges orthogonally + place edge labels without collisions.
     let mut outer_right = max_x + 2;
     let mut outer_bottom = max_y + 2;
     let mut label_queue: Vec<(usize, usize, String)> = Vec::new();
 
-    // Map each node to its visual layer index.
     let mut visual_layer = vec![0usize; graph.nodes.len()];
     for (li, layer) in layers.iter().enumerate() {
         for &n in layer {
@@ -844,7 +808,6 @@ fn layout_and_draw(graph: &FlowGraph, kind: DiagramKind, config: &MermaidConfig)
         let a = boxes[edge.from];
         let b = boxes[edge.to];
         let routed = if edge.from == edge.to {
-            // Self-loop on right side of node.
             let sx = a.right() + 1;
             let sy = a.cy();
             let lx = sx + 2;

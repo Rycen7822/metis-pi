@@ -172,7 +172,6 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 		if (eventName === "session_start") {
 			pi.on("session_start", (event, ctx) => {
 				if (isNativeUiMode(ctx)) {
-					// Pure-data native-ui mode: NEVER import @earendil-works/pi-tui or install prototype patches.
 					mode = "native-ui";
 					const bridge = ensureNativeBridge(
 						(ctx as { ui?: unknown })?.ui,

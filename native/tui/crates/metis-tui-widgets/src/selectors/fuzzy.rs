@@ -1,5 +1,3 @@
-//! Unified fuzzy matcher (`pi-tui/src/fuzzy.ts` exact scoring & alpha/digit swap parity).
-
 /// Result of matching a single fuzzy query token against a candidate string.
 /// Lower `score` means a better match (exact match gets `-100.0`).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,8 +55,6 @@ fn match_query_chars(query: &[char], text: &[char]) -> FuzzyMatch {
 
     let mut score = score_positions(text, &positions);
 
-    // Also evaluate every contiguous occurrence so a greedy match across an earlier
-    // prefix (e.g. "opus" in "openrouter/anthropic/claude-opus") never loses to a contiguous hit.
     let qlen = query.len();
     for start in 0..=text.len() - qlen {
         if &text[start..start + qlen] == query {
@@ -155,7 +151,6 @@ pub fn fuzzy_filter_indices<T>(items: &[T], query: &str, get_text: impl Fn(&T) -
     scored.into_iter().map(|(i, _)| i).collect()
 }
 
-/// Filter and clone items sorted by fuzzy match quality.
 pub fn fuzzy_filter<T: Clone>(items: &[T], query: &str, get_text: impl Fn(&T) -> String) -> Vec<T> {
     fuzzy_filter_indices(items, query, get_text)
         .into_iter()

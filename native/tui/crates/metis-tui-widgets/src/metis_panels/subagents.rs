@@ -1,5 +1,3 @@
-//! Animated clickable bottom subagent tree (`SubagentWidget`) and multi-tab viewer (`SubagentViewer`).
-
 use std::time::Duration;
 
 use metis_tui_render::{
@@ -46,7 +44,6 @@ pub enum SubagentWidgetAction {
     OpenAgent(String),
 }
 
-/// Animated clickable bottom subagent tree widget matching `src/subagents/ui/widget.ts`.
 #[derive(Debug, Clone)]
 pub struct SubagentWidget {
     pub agents: Vec<SubagentSummary>,
@@ -258,7 +255,6 @@ impl SubagentWidget {
     }
 }
 
-/// One live agent tab inside `SubagentViewer`.
 #[derive(Debug, Clone)]
 pub struct SubagentViewerTab {
     pub agent_id: String,
@@ -285,7 +281,6 @@ enum ViewerHit {
     Close,
 }
 
-/// Multi-tab live subagent transcript viewer (`inspect`/`answer`/`interrupt`/`close`).
 #[derive(Debug, Clone)]
 pub struct SubagentViewer {
     pub tabs: Vec<SubagentViewerTab>,

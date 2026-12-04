@@ -1,6 +1,3 @@
-//! Pure-Rust LaTeX 2D Unicode/ASCII math renderer aligned with `pi-tui/src/latex.ts`
-//! plus `metis_tui_render::MarkdownHooks` integration with semantic `CopySpan` provenance.
-
 mod layout;
 mod parser;
 mod tables;
@@ -14,14 +11,12 @@ use crate::attach_source_copy_spans;
 use layout::{PROTECTED_SPACE, contains_internal_sentinel, render_layout};
 use parser::LatexParser;
 
-/// Options controlling LaTeX rendering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LatexOptions {
     /// Stack fractions, operator limits, and complex scripts vertically (`$$...$$` display mode).
     pub display: bool,
 }
 
-/// Controls what semantic text is copied when selecting a rendered display math block.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MathCopyMode {
     /// Copy the original trimmed LaTeX source without 2D bar/bracket layout artifacts.
@@ -31,7 +26,6 @@ pub enum MathCopyMode {
     RenderedUnicode,
 }
 
-/// Standalone `MarkdownHooks` adapter for inline and display LaTeX math.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LatexMarkdownHooks {
     pub copy_mode: MathCopyMode,
@@ -67,7 +61,6 @@ impl MarkdownHooks for LatexMarkdownHooks {
     }
 }
 
-/// Render a display math block (`$$...$$`) into `StyledRow`s with theme colors and `CopySpan`s.
 pub fn render_math_block_rows(
     latex: &str,
     width: usize,
@@ -94,7 +87,6 @@ pub fn render_math_block_rows(
     let lines_2d: Vec<&str> = rendered_2d.lines().collect();
     let max_line_w = lines_2d.iter().map(|l| display_width(l)).max().unwrap_or(0);
 
-    // If 2D stacked art overflows available width, fall back to wrapped 1D Unicode math.
     if max_line_w > avail {
         let compact = render_latex(source, LatexOptions { display: false })
             .unwrap_or_else(|| source.to_string());

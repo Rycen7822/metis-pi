@@ -1,15 +1,9 @@
-//! Unicode grapheme width calculation, text wrapping/slicing/truncation,
-//! configurable U+FE0E text-presentation normalization, and strict escape
-//! sanitization for untrusted text.
-
 use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthChar;
 
-/// Fixed terminal display width of a tab character (matches `pi-tui/src/utils.ts`).
 pub const TAB_WIDTH: usize = 3;
 
-/// Space expansion for a single tab character.
 pub const TAB_SPACES: &str = "   ";
 
 /// Variation Selector-15 (text presentation).
@@ -21,14 +15,13 @@ pub const VS16: char = '\u{FE0F}';
 /// Default glyphs normalized with VS15 so monospace fonts draw them at 1 cell
 /// instead of color-emoji fonts overlapping adjacent cells.
 pub const DEFAULT_TEXT_PRESENTATION_GLYPHS: &[char] = &[
-    '\u{2714}', // ✔
-    '\u{2716}', // ✖
-    '\u{2713}', // ✓
-    '\u{2717}', // ✗
-    '\u{26A0}', // ⚠
+    '\u{2714}',
+    '\u{2716}',
+    '\u{2713}',
+    '\u{2717}',
+    '\u{26A0}',
 ];
 
-/// Sanitization mode for untrusted strings coming from models, tools, logs, or filenames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SanitizeMode {
     /// Preserves `\n` (normalizing `\r\n` to `\n`, stripping lone `\r`) and `\t`.
@@ -69,7 +62,6 @@ impl GlyphPresenter {
         Self { enabled, glyphs }
     }
 
-    /// Create a disabled presenter that passes all text through untouched.
     pub fn disabled() -> Self {
         Self {
             enabled: false,
@@ -77,17 +69,14 @@ impl GlyphPresenter {
         }
     }
 
-    /// Whether VS15 normalization is enabled.
     pub fn is_enabled(&self) -> bool {
         self.enabled
     }
 
-    /// Active target glyphs in order.
     pub fn glyphs(&self) -> &[char] {
         &self.glyphs
     }
 
-    /// Normalize a single grapheme cluster for terminal display.
     pub fn present_grapheme<'a>(&self, cluster: &'a str) -> Cow<'a, str> {
         if !self.enabled || cluster.is_ascii() || self.glyphs.is_empty() {
             return Cow::Borrowed(cluster);
@@ -99,7 +88,6 @@ impl GlyphPresenter {
         if !self.glyphs.contains(&first) {
             return Cow::Borrowed(cluster);
         }
-        // Respect any explicit VS15 or VS16 selector already attached.
         if let Some(second) = chars.next()
             && (second == VS15 || second == VS16)
         {
@@ -192,7 +180,6 @@ fn sanitize_with_policy(input: &str, policy: ControlPolicy) -> Cow<'_, str> {
                     if b == b'\n' || b == b'\t' {
                         out.push(b as char);
                     }
-                    // Strip \r, NUL, BEL, BS, DEL, and other C0 controls.
                 }
                 ControlPolicy::CollapseSpace => pending_space = true,
                 ControlPolicy::StripAll => {}
@@ -263,14 +250,12 @@ fn is_c1_introducer(cp: u32) -> bool {
     matches!(cp, 0x90 | 0x98 | 0x9B | 0x9D | 0x9E | 0x9F)
 }
 
-/// Advance past an ESC-initiated control sequence starting at `start` (`bytes[start] == 0x1B`).
 fn skip_esc_sequence(bytes: &[u8], start: usize) -> usize {
     let next_idx = start + 1;
     if next_idx >= bytes.len() {
         return bytes.len();
     }
     match bytes[next_idx] {
-        // CSI: ESC [ params(0x30..=0x3F) intermediates(0x20..=0x2F) final(0x40..=0x7E)
         b'[' => skip_csi_body(bytes, next_idx + 1),
         // String sequences: OSC (]), DCS (P), SOS (X), PM (^), APC (_)
         b']' | b'P' | b'X' | b'^' | b'_' => skip_string_sequence(bytes, next_idx + 1),
@@ -288,12 +273,10 @@ fn skip_esc_sequence(bytes: &[u8], start: usize) -> usize {
         }
         // Standard 2-byte escape sequence (e.g. ESC c, ESC 7, ESC =, ESC O, ESC N)
         0x30..=0x7E => next_idx + 1,
-        // Invalid byte after ESC: consume only ESC so the next byte is handled normally.
         _ => next_idx,
     }
 }
 
-/// Advance past a C1 control char or 8-bit CSI/OSC/DCS/SOS/PM/APC sequence.
 fn skip_c1_sequence(input: &str, start: usize, cp: u32) -> usize {
     let ch_len = char::from_u32(cp).map_or(1, char::len_utf8);
     let body_start = start + ch_len;
@@ -344,8 +327,6 @@ fn skip_string_sequence(bytes: &[u8], mut j: usize) -> usize {
     bytes.len()
 }
 
-/// Calculate the terminal cell width of a single Unicode grapheme cluster,
-/// aligned with `pi-tui/src/utils.ts`.
 pub fn grapheme_width(cluster: &str) -> usize {
     if cluster.is_empty() {
         return 0;
@@ -359,7 +340,6 @@ pub fn grapheme_width(cluster: &str) -> usize {
         };
     }
 
-    // Fast path for single-char non-ASCII grapheme.
     let mut chars = cluster.chars();
     let first = chars.next().unwrap();
     if chars.next().is_none() {
@@ -389,24 +369,19 @@ fn single_char_width(ch: char) -> usize {
 }
 
 fn cluster_width_multi(cluster: &str) -> usize {
-    // Check if the entire cluster consists of terminal spacing marks.
     if cluster.chars().all(is_terminal_spacing_mark) {
         return cluster.chars().count();
     }
 
-    // Explicit VS15 text presentation overrides emoji width to narrow (1)
-    // unless the base character itself is East Asian Wide/Fullwidth.
     let has_vs15 = cluster.contains(VS15);
     let has_vs16 = cluster.contains(VS16);
 
-    // Strip leading non-printing characters to inspect base codepoint.
     let mut visible_chars = cluster.chars().skip_while(|&c| is_non_printing(c));
     let Some(base) = visible_chars.next() else {
         return 0;
     };
     let base_cp = base as u32;
 
-    // Regional indicators (paired flag or isolated): conservative width 2.
     if is_regional_indicator(base_cp) {
         return 2;
     }
@@ -416,22 +391,18 @@ fn cluster_width_multi(cluster: &str) -> usize {
         return 2;
     }
 
-    // ZWJ sequences or skin-tone modified emoji are width 2 unless forced narrow with VS15.
     if !has_vs15 && (cluster.contains('\u{200D}') || cluster.chars().any(is_emoji_modifier)) {
         return 2;
     }
 
-    // VS16 widens emoji-capable symbols (e.g. ✔\u{FE0F}, ⚠\u{FE0F}, ❤\u{FE0F}) to 2.
     if has_vs16 && is_vs16_emoji_base(base_cp) {
         return 2;
     }
 
-    // VS15 forces narrow text presentation for emoji-capable symbols.
     if has_vs15 && is_vs16_emoji_base(base_cp) {
         return 1;
     }
 
-    // Base codepoint width (using unicode-width East Asian Width).
     let mut width = if base == '\u{0E33}' || base == '\u{0EB3}' {
         1
     } else {
@@ -453,7 +424,6 @@ fn cluster_width_multi(cluster: &str) -> usize {
             width += 1;
             follows_mark = false;
         } else if (0xFF00..=0xFFEF).contains(&c) {
-            // Halfwidth & fullwidth forms (including U+FF9E/U+FF9F dakuten/handakuten).
             width += ch.width().unwrap_or(1).max(1);
             follows_mark = false;
         } else if is_combining_mark(ch) {
@@ -502,24 +472,22 @@ pub fn is_cjk_breakable(cluster: &str) -> bool {
     let cp = ch as u32;
     matches!(
         cp,
-        0x3040..=0x309F // Hiragana
-            | 0x30A0..=0x30FF // Katakana
-            | 0x3100..=0x312F // Bopomofo
-            | 0x31A0..=0x31BF // Bopomofo Extended
-            | 0x31F0..=0x31FF // Katakana Phonetic Extensions
-            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
-            | 0x4E00..=0x9FFF // CJK Unified Ideographs
-            | 0xAC00..=0xD7AF // Hangul Syllables
-            | 0x1100..=0x11FF // Hangul Jamo
-            | 0x3130..=0x318F // Hangul Compatibility Jamo
-            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
-            | 0x20000..=0x2FFFF // CJK Ideographs Extensions B-F
-            | 0x30000..=0x323AF // CJK Ideographs Extensions G-I
+        0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x3100..=0x312F
+            | 0x31A0..=0x31BF
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0x1100..=0x11FF
+            | 0x3130..=0x318F
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2FFFF
+            | 0x30000..=0x323AF
     )
 }
 
-/// Truncate plain text to fit within `max_width` columns, appending `ellipsis`
-/// when truncation occurs.
 pub fn truncate_to_width(text: &str, max_width: usize, ellipsis: &str) -> String {
     if max_width == 0 || text.is_empty() {
         return String::new();
@@ -539,7 +507,6 @@ pub fn truncate_to_width(text: &str, max_width: usize, ellipsis: &str) -> String
     prefix
 }
 
-/// Take the longest grapheme prefix whose display width is `<= max_width`.
 pub fn take_prefix_by_width(text: &str, max_width: usize) -> (String, usize) {
     if max_width == 0 || text.is_empty() {
         return (String::new(), 0);
@@ -722,22 +689,18 @@ mod tests {
     #[test]
     fn width_ascii_cjk_emoji_and_special_clusters() {
         assert_eq!(display_width("hello"), 5);
-        assert_eq!(display_width("a\tb"), 5); // 1 + 3 + 1
+        assert_eq!(display_width("a\tb"), 5);
         assert_eq!(display_width("漢字"), 4);
         assert_eq!(display_width("hello漢字"), 9);
 
-        // Combining mark attached to ASCII base stays 1 cell.
         assert_eq!(display_width("e\u{0301}"), 1);
 
-        // Halfwidth Katakana + dakuten / handakuten occupies 2 cells.
-        assert_eq!(display_width("\u{FF76}\u{FF9E}"), 2); // ｶﾞ
-        assert_eq!(display_width("\u{FF8A}\u{FF9F}"), 2); // ﾊﾟ
+        assert_eq!(display_width("\u{FF76}\u{FF9E}"), 2);
+        assert_eq!(display_width("\u{FF8A}\u{FF9F}"), 2);
 
-        // Isolated and paired Regional Indicators conservatively occupy 2 cells.
         assert_eq!(display_width("\u{1F1FA}"), 2);
-        assert_eq!(display_width("\u{1F1FA}\u{1F1F8}"), 2); // 🇺🇸
+        assert_eq!(display_width("\u{1F1FA}\u{1F1F8}"), 2);
 
-        // Thai U+0E33 and Lao U+0EB3 decomposition & width parity.
         assert_eq!(display_width("ก\u{0E33}"), 2);
         assert_eq!(display_width("ກ\u{0EB3}"), 2);
         assert_eq!(normalize_terminal_output("ก\u{0E33}"), "ก\u{0E4D}\u{0E32}");
@@ -745,7 +708,6 @@ mod tests {
         assert_eq!(display_width(&normalize_terminal_output("ก\u{0E33}")), 2);
         assert_eq!(normalize_terminal_output("a\tb"), "a   b");
 
-        // ZWJ emoji & VS15/VS16 presentation.
         assert_eq!(display_width("👨\u{200D}👩\u{200D}👧\u{200D}👦"), 2);
         assert_eq!(display_width("✔"), 1);
         assert_eq!(display_width("✔\u{FE0E}"), 1);
@@ -758,7 +720,6 @@ mod tests {
     fn glyph_presenter_vs15_and_respects_explicit_vs16() {
         let presenter = GlyphPresenter::default();
         assert_eq!(presenter.present_text("✔ ok ✖ fail ⚠ warn"), "✔\u{FE0E} ok ✖\u{FE0E} fail ⚠\u{FE0E} warn");
-        // Explicit VS16 or VS15 is preserved untouched.
         assert_eq!(presenter.present_text("✔\u{FE0F} ⚠\u{FE0E}"), "✔\u{FE0F} ⚠\u{FE0E}");
         assert_eq!(presenter.present_grapheme("✔"), "✔\u{FE0E}");
         assert_eq!(presenter.present_grapheme("✔\u{FE0F}"), "✔\u{FE0F}");
@@ -772,17 +733,14 @@ mod tests {
 
     #[test]
     fn sanitize_strips_csi_osc_dcs_apc_and_c0_c1_injections() {
-        // CSI color + cursor hijack.
         assert_eq!(
             sanitize_untrusted("hi\x1b[31mred\x1b[2J\x1b[H!", SanitizeMode::Multiline),
             "hired!"
         );
-        // OSC 52 clipboard injection (BEL and ST terminated).
         assert_eq!(
             sanitize_untrusted("a\x1b]52;c;cHduZWQ=\x07b\x1b]0;evil\x1b\\c", SanitizeMode::Multiline),
             "abc"
         );
-        // Unclosed OSC / APC / DCS cannot leak payload.
         assert_eq!(
             sanitize_untrusted("safe\x1b_Ga=T,f=100;AAAA", SanitizeMode::Multiline),
             "safe"
@@ -791,22 +749,18 @@ mod tests {
             sanitize_untrusted("safe\x1bP+q544e", SanitizeMode::Multiline),
             "safe"
         );
-        // 8-bit C1 CSI (U+009B) and OSC (U+009D) + 8-bit ST (U+009C).
         assert_eq!(
             sanitize_untrusted("x\u{009B}31my\u{009D}0;title\u{009C}z", SanitizeMode::Multiline),
             "xyz"
         );
-        // Lone \r spoofing stripped; \r\n normalized to \n; \t preserved in multiline.
         assert_eq!(
             sanitize_untrusted("line1\r\nfoo\rbar\t\x07\x08\x7fok", SanitizeMode::Multiline),
             "line1\nfoobar\tok"
         );
-        // SingleLine collapses controls/newlines into single spaces.
         assert_eq!(
             sanitize_untrusted("file\n\tname\x1b[31m.rs", SanitizeMode::SingleLine),
             "file name.rs"
         );
-        // OSC 8 URL sanitization blocks breakout attempts.
         assert_eq!(
             sanitize_osc8_url("https://example.com/\x07\x1b]52;c;bad\x07path"),
             "https://example.com/path"
@@ -819,12 +773,10 @@ mod tests {
         assert_eq!(truncate_to_width("漢字テスト", 7, "..."), "漢字...");
         assert_eq!(truncate_to_width("漢字テスト", 6, "..."), "漢...");
 
-        // Strict slicing excludes wide chars straddling either edge.
-        let s = "a漢b字c"; // cols: a=0, 漢=1..3, b=3, 字=4..6, c=6
+        let s = "a漢b字c";
         assert_eq!(slice_by_column(s, 1, 3, true), ("漢b".to_string(), 3));
-        assert_eq!(slice_by_column(s, 2, 3, true), ("b".to_string(), 1)); // excludes straddling 漢 and 字
-        assert_eq!(slice_by_column(s, 0, 2, true), ("a".to_string(), 1)); // excludes straddling 漢 at end
-        // Non-strict slicing includes wide chars overlapping start/end (e.g. continuation half col 2..3).
+        assert_eq!(slice_by_column(s, 2, 3, true), ("b".to_string(), 1));
+        assert_eq!(slice_by_column(s, 0, 2, true), ("a".to_string(), 1));
         assert_eq!(slice_by_column(s, 2, 1, false), ("漢".to_string(), 2));
         assert_eq!(slice_by_column(s, 1, 1, false), ("漢".to_string(), 2));
     }

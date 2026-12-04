@@ -29,7 +29,6 @@ pub const DIAG_RING_BUFFER_BYTES: usize = 64 * 1024;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(2500);
 
-/// Bounded 64 KiB ring buffer collecting host `stdout` / `stderr` diagnostics safely off-TTY.
 #[derive(Debug, Clone)]
 pub struct DiagRingBuffer {
     cap: usize,
@@ -92,7 +91,6 @@ impl DiagRingBuffer {
     }
 }
 
-/// Configuration for launching a paired headless Node host process.
 #[derive(Debug, Clone)]
 pub struct BackendLaunchConfig {
     pub command: PairedCommand,
@@ -126,7 +124,6 @@ impl BackendLaunchConfig {
     }
 }
 
-/// Errors encountered while launching or connecting to the headless host.
 #[derive(Debug)]
 pub enum BackendError {
     SpawnFailed(io::Error),
@@ -160,7 +157,6 @@ impl fmt::Display for BackendError {
 
 impl std::error::Error for BackendError {}
 
-/// Outcome of a graceful or escalated backend shutdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShutdownReport {
     pub clean_exit: bool,
@@ -168,12 +164,12 @@ pub struct ShutdownReport {
     pub forced_kill: bool,
 }
 
-/// Supervises the isolated Node headless host lifecycle and EOF stdin lease.
 pub struct BackendSupervisor {
     child: Child,
     stdin_lease: Option<ChildStdin>,
     endpoint: IpcEndpoint,
     diagnostics: DiagRingBuffer,
+    diag_drains: Vec<tokio::task::JoinHandle<()>>,
     shutdown_timeout: Duration,
     #[cfg(unix)]
     child_pgid: Option<i32>,
@@ -182,7 +178,6 @@ pub struct BackendSupervisor {
 }
 
 impl BackendSupervisor {
-    /// Spawn the isolated Node host and wait for its private IPC endpoint to accept connection.
     pub async fn spawn_and_connect(config: BackendLaunchConfig) -> Result<(Self, IpcClient), BackendError> {
         let mut cmd = Command::new(&config.command.program);
         let (ep_flag, ep_val) = config.endpoint.cli_flag_and_value();
@@ -238,11 +233,12 @@ impl BackendSupervisor {
 
         let stdin_lease = child.stdin.take();
         let diagnostics = DiagRingBuffer::default();
+        let mut diag_drains = Vec::with_capacity(2);
         if let Some(stdout) = child.stdout.take() {
-            spawn_diag_drain(stdout, diagnostics.clone());
+            diag_drains.push(spawn_diag_drain(stdout, diagnostics.clone()));
         }
         if let Some(stderr) = child.stderr.take() {
-            spawn_diag_drain(stderr, diagnostics.clone());
+            diag_drains.push(spawn_diag_drain(stderr, diagnostics.clone()));
         }
 
         let mut supervisor = Self {
@@ -250,6 +246,7 @@ impl BackendSupervisor {
             stdin_lease,
             endpoint: config.endpoint,
             diagnostics,
+            diag_drains,
             shutdown_timeout: config.shutdown_timeout,
             #[cfg(unix)]
             child_pgid,
@@ -273,8 +270,13 @@ impl BackendSupervisor {
             }
 
             if let Ok(Some(status)) = self.child.try_wait() {
-                // Give drain tasks a brief moment to capture trailing stderr lines.
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                let drains: Vec<_> = self.diag_drains.drain(..).collect();
+                let _ = tokio::time::timeout(Duration::from_millis(200), async move {
+                    for handle in drains {
+                        let _ = handle.await;
+                    }
+                })
+                .await;
                 self.endpoint.cleanup();
                 return Err(BackendError::ExitedEarly {
                     code: status.code(),
@@ -309,8 +311,6 @@ impl BackendSupervisor {
         self.child.try_wait().ok().flatten().map(|s| s.code())
     }
 
-    /// Gracefully shut down the host, waiting bounded time for `session.dispose()` /
-    /// `settleCredentialWrites` before closing the EOF lease and escalating to process-group kill.
     pub async fn graceful_shutdown(
         &mut self,
         ipc: Option<&IpcClient>,
@@ -348,7 +348,6 @@ impl BackendSupervisor {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
 
-        // Escalate strictly against the host's isolated process group / Job Object.
         self.force_terminate().await;
         let code = self.child.wait().await.ok().and_then(|s| s.code());
         self.endpoint.cleanup();
@@ -404,7 +403,7 @@ impl Drop for BackendSupervisor {
     }
 }
 
-fn spawn_diag_drain<R>(mut reader: R, ring: DiagRingBuffer)
+fn spawn_diag_drain<R>(mut reader: R, ring: DiagRingBuffer) -> tokio::task::JoinHandle<()>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
@@ -416,7 +415,7 @@ where
             }
             ring.push(&buf[..n]);
         }
-    });
+    })
 }
 
 #[cfg(unix)]

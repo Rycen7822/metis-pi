@@ -1,5 +1,3 @@
-//! Model, thinking level, and scoped-models selectors (`/model`, `/thinking`, `/scoped-models`).
-
 use metis_tui_render::{CellBuffer, Rect, Theme, ThemeToken};
 
 use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
@@ -383,7 +381,6 @@ impl ScopedModelsSelector {
         false
     }
 
-    /// Toggle all models belonging to the selected model's provider group.
     pub fn toggle_provider_group(&mut self) -> bool {
         let Some(&idx) = self.filtered.get(self.selected) else {
             return false;

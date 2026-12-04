@@ -1,5 +1,3 @@
-// Real-PTY tmux E2E verification for standalone `metis` + `metis-tui-host.mjs` + 32-patch Pi 1.8.0 SDK.
-// Strictly isolated: private temp dirs, private tmux socket, offline mock SSE, METIS_CLIPBOARD_SINK.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -35,7 +33,6 @@ function findPi18NodeModules() {
 		const mainRoot = path.resolve(REPO_ROOT, commonDir, "..");
 		candidates.push(path.join(mainRoot, "node_modules"));
 	} catch {
-		// Ignore when outside git worktree.
 	}
 	for (const dir of candidates.filter(Boolean)) {
 		const pkgPath = path.join(dir, "@earendil-works", "pi-coding-agent", "package.json");
@@ -85,7 +82,6 @@ function findRunRootPids(rootMarker, exclude = new Set()) {
 			if (!matched) matched = fs.readFileSync(`/proc/${pid}/environ`).includes(needle);
 			if (matched) found.push({ pid, cmdline });
 		} catch {
-			// Process exited or inaccessible.
 		}
 	}
 	return found;
@@ -158,7 +154,6 @@ if (origLoad) {
 	"utf8",
 );
 
-// Stage physical managed Pi 1.8.0 release and let real `ensureSDK` patch + materialize `metis`.
 const srcNodeModules = findPi18NodeModules();
 const seedReleaseDir = path.join(dirs.managed, "releases", "1.8.0-seed");
 fs.mkdirSync(path.join(seedReleaseDir, "node_modules"), { recursive: true });
@@ -188,7 +183,6 @@ for (const item of METIS_COPY_ITEMS) {
 }
 assertNoSymlinks(RELEASE_DIR);
 
-// Queue-driven offline loopback OpenAI-compatible SSE mock server.
 const toolCall = (id, name, args, index = 0) => ({
 	index, id, type: "function", function: { name, arguments: JSON.stringify(args) },
 });
@@ -218,7 +212,7 @@ const server = http.createServer((req, res) => {
 	req.on("data", (chunk) => { body += chunk; });
 	req.on("end", async () => {
 		let parsed = {};
-		try { parsed = JSON.parse(body); } catch { /* ignore */ }
+		try { parsed = JSON.parse(body); } catch { }
 		lastRequest = parsed;
 		const planned = responses.shift();
 		if (!planned) {
@@ -365,7 +359,7 @@ const shellQuote = (v) => `'${String(v).replaceAll("'", "'\\''")}'`;
 let sessionStarted = false;
 function launchMetis(workspace, extraArgs = []) {
 	if (sessionStarted) {
-		try { tmux(["kill-session", "-t", SESSION], { stdio: "pipe" }); } catch { /* ignore */ }
+		try { tmux(["kill-session", "-t", SESSION], { stdio: "pipe" }); } catch { }
 	}
 	tmux(["new-session", "-d", "-s", SESSION, "-x", "120", "-y", "35", "-c", workspace, "/bin/sh"]);
 	tmux(["set-option", "-s", "exit-empty", "off"]);
@@ -455,7 +449,6 @@ try {
 		assert.equal(metisVer.trim(), sdkVersion, "metis --version must passthrough Pi version");
 		assert.ok(!/\x1b/.test(metisVer), `metis --version must emit 0 ANSI bytes: ${JSON.stringify(metisVer)}`);
 
-		// Untrusted project with a probe extension that writes a marker file only if trusted.
 		const ws = makeWorkspace("J1");
 		const gitEnv = { PATH: "/usr/bin:/bin", HOME: dirs.home, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
 		execFileSync("git", ["-c", "init.defaultBranch=main", "init", "-q"], { cwd: ws, env: gitEnv });
@@ -475,7 +468,6 @@ export default function trustProbe(pi) {
 `,
 		);
 
-		// 1a. Reject untrusted project fail-closed via Escape.
 		launchMetis(ws);
 		const trustModal = await waitFor(/Trust project folder/, 30_000, "J1 trust modal (reject)");
 		assert.match(trustModal, /Untrusted project resources require explicit approval/);
@@ -486,7 +478,6 @@ export default function trustProbe(pi) {
 		assert.ok(!fs.existsSync(trustMarker), "untrusted project extension must NOT execute after reject");
 		await quitCleanly("slash");
 
-		// 1b. Relaunch and explicitly approve trust via Enter (option 1: Trust).
 		launchMetis(ws);
 		await waitFor(/Trust project folder/, 30_000, "J1 trust modal (approve)");
 		sendKeys(["Enter"]);
@@ -494,7 +485,6 @@ export default function trustProbe(pi) {
 		assert.doesNotMatch(ready, /\[untrusted\]/, "approved workspace must not show [untrusted]");
 		assert.ok(fs.existsSync(trustMarker), "approved project extension must load and execute");
 
-		// Verify Codex header, composer, and footer layout.
 		assert.match(ready, /Pi 1\.8\.0 · metis-pi 0\.25\.0/, "Codex header shows Pi + metis-pi versions");
 		assert.match(ready, /metis-mock-model · high/, "header/footer show model and thinking level");
 		assert.match(ready, /\(main\)/, "header shows git branch");
@@ -541,7 +531,6 @@ export default function trustProbe(pi) {
 		assert.match(settled, /tok\/s/, "footer updates output speed");
 		assert.match(settled, /metis-mock-model/, "footer retains active model");
 
-		// Tool card starts collapsed (last 5 lines visible, first 3 lines hidden behind Ctrl+O hint).
 		assert.match(settled, /… 3 earlier lines \(Ctrl\+O to expand\)/, "tool card starts collapsed");
 		assert.ok(!settled.includes("TOOL_LINE_01"), "collapsed tool card hides earlier lines");
 		sendKeys(["C-o"]);
@@ -551,7 +540,6 @@ export default function trustProbe(pi) {
 		const recollapsed = await waitFor(/Tool outputs collapsed/, 8_000, "J2 Ctrl+O collapse");
 		assert.ok(!recollapsed.includes("TOOL_LINE_01"), "second Ctrl+O collapses tool output again");
 
-		// Mid-stream Esc abort returns cleanly to idle and allows follow-up prompts.
 		await submit("start slow J2 stream");
 		await waitUntil(
 			(f) => (f.includes("J2_ABORT_PREFIX") && f.includes("esc to interrupt") ? f : undefined),
@@ -608,7 +596,6 @@ export default function trustProbe(pi) {
 		assert.ok(!hiddenAgain.includes("THINK_HEAD_ALPHA") && !hiddenAgain.includes("THINK_TAIL_GAMMA"),
 			"hidden mode collapses thinking again");
 
-		// Long scrollback -> SGR wheel up -> Ctrl+Shift+F search overlay.
 		await submit("check J3 scroll and search");
 		const atTail = await waitUntil(
 			(f) => (f.includes("SCROLL_TAIL_BOTTOM") && !f.includes("esc to interrupt") ? f : undefined),
@@ -631,7 +618,6 @@ export default function trustProbe(pi) {
 		);
 		assert.ok(scrolled.includes("SCROLL_LINE_"), "wheel-up reveals older transcript rows");
 
-		// Open search overlay via CSI-u Ctrl+Shift+F and jump to SEARCH_NEEDLE_77.
 		sendRaw("\x1b[102;6u");
 		await waitFor(/Find:/, 5_000, "J3 search overlay open");
 		typeText("SEARCH_NEEDLE_77");
@@ -652,7 +638,6 @@ export default function trustProbe(pi) {
 		launchMetis(ws, ["--approve"]);
 		await waitForMetisReady("J4");
 
-		// Single long logical paragraph (>140 display cols) that genuinely soft-wraps across 2+ rows at 120 cols.
 		const selectReply =
 			"COPY_BEGIN_MARK 这一段很长的中文回答会在终端宽度下软折行显示成多个屏幕行，复制时应当保持为一行逻辑文本，" +
 			"不添加多余的换行或空格。 copy alpha beta gamma delta epsilon zeta COPY_END_MARK";
@@ -669,7 +654,6 @@ export default function trustProbe(pi) {
 			"J4 selectable reply settled",
 		);
 
-		// Keep an unsent draft in the composer while copying.
 		typeText("DRAFT_MUST_STAY");
 		await waitFor(/DRAFT_MUST_STAY/, 5_000, "J4 draft in composer");
 		const rows = paneRows(capture());
@@ -691,14 +675,12 @@ export default function trustProbe(pi) {
 		assert.ok(!/[│─█╭╮╰╯]/.test(draggedText), "copied text must have zero border/scrollbar leakage");
 		assert.ok(capture().includes("DRAFT_MUST_STAY"), "Ctrl+C selection copy must preserve composer draft");
 
-		// Also verify Ctrl+X copies latest assistant message cleanly while preserving draft.
 		fs.rmSync(CLIPBOARD_SINK, { force: true });
 		sendKeys(["C-x"]);
 		const ctrlXText = await waitForSink(8_000);
 		assert.equal(ctrlXText, selectReply, "Ctrl+X must write exact logical assistant message to sink");
 		assert.ok(capture().includes("DRAFT_MUST_STAY"), "Ctrl+X copy must preserve composer draft");
 
-		// Submit the preserved draft to prove composer stayed intact.
 		await delay(180);
 		sendKeys(["Enter"]);
 		await waitFor(/J4_DRAFT_SUBMITTED_OK/, 20_000, "J4 preserved draft submitted");
@@ -713,7 +695,6 @@ export default function trustProbe(pi) {
 		launchMetis(ws, ["--approve"]);
 		await waitForMetisReady("J5");
 
-		// 1. /model selector populated from real Pi 1.8.0 ModelRuntime & switches model.
 		await submit("/model");
 		const modelModal = await waitUntil(
 			(f) => (f.includes("Select Model") && f.includes("metis-mock-model-alt") ? f : undefined),
@@ -727,7 +708,6 @@ export default function trustProbe(pi) {
 		await waitGone(/Select Model/, 5_000, "J5 /model selector close");
 		await waitFor(/metis-mock-model-alt/, 10_000, "J5 footer updates to selected model");
 
-		// 2. /mcp native panel opens & closes cleanly (with zero control-op error toast).
 		await submit("/mcp");
 		const mcpModal = await waitFor(/MCP Servers \(\/mcp\)/, 8_000, "J5 /mcp panel open");
 		assert.ok(!mcpModal.includes("Unsupported native-host"), `/mcp emitted host error:\n${mcpModal}`);
@@ -737,7 +717,6 @@ export default function trustProbe(pi) {
 		const afterMcp = capture();
 		assert.ok(!afterMcp.includes("Unsupported native-host"), `/mcp close emitted host error:\n${afterMcp}`);
 
-		// 3. Native ask_user_question QuestionnaireModal triggered via deferred tool_search + tool call.
 		responses.push(
 			{
 				calls: [toolCall("call_j5_search", "tool_search", {
@@ -767,7 +746,6 @@ export default function trustProbe(pi) {
 		const askToolMsg = lastRequest.messages.find((m) => m.role === "tool" && m.tool_call_id === "call_j5_ask");
 		assert.ok(messageText(askToolMsg).includes("Rust TUI"), "provider received selected questionnaire option");
 
-		// 4. /btw native panel opens & closes cleanly without Unsupported native-host error.
 		await submit("/btw");
 		const btwModal = await waitFor(/BTW side chat/, 8_000, "J5 /btw panel open");
 		assert.match(btwModal, /\[read-only\]/, "/btw panel renders access toggle");
@@ -778,7 +756,6 @@ export default function trustProbe(pi) {
 		const afterBtw = capture();
 		assert.ok(!afterBtw.includes("Unsupported native-host"), `/btw close emitted host error:\n${afterBtw}`);
 
-		// 5. Clean teardown via /quit: both metis + metis-tui-host.mjs exit & alt-screen restored.
 		const hostProcs = findRunRootPids(ROOT).filter((p) => p.cmdline.includes("metis-tui-host.mjs"));
 		assert.ok(hostProcs.length >= 1, "expected live metis-tui-host.mjs process before /quit");
 		await quitCleanly("slash");
@@ -795,15 +772,15 @@ export default function trustProbe(pi) {
 	assert.deepEqual(finalViolations, [], `zero pi-tui imports across all journeys: ${JSON.stringify(finalViolations)}`);
 	console.log(`PASS: ${summary.join(", ")}`);
 } finally {
-	try { tmux(["kill-server"], { stdio: "pipe" }); } catch { /* ignore */ }
+	try { tmux(["kill-server"], { stdio: "pipe" }); } catch { }
 	server.close();
 	await delay(200);
 	for (const proc of findRunRootPids(ROOT)) {
-		try { process.kill(proc.pid, "SIGTERM"); } catch { /* ignore */ }
+		try { process.kill(proc.pid, "SIGTERM"); } catch { }
 	}
 	await delay(200);
 	for (const proc of findRunRootPids(ROOT)) {
-		try { process.kill(proc.pid, "SIGKILL"); } catch { /* ignore */ }
+		try { process.kill(proc.pid, "SIGKILL"); } catch { }
 	}
 	fs.rmSync(ROOT, { recursive: true, force: true });
 }

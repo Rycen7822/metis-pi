@@ -1,5 +1,3 @@
-//! Linux & WSL clipboard backends (Wayland, X11, warmed PowerShell STA bridge).
-
 use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
@@ -52,7 +50,6 @@ $ms = New-Object System.IO.MemoryStream; \
 $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); \
 $ms.WriteTo([Console]::OpenStandardOutput())";
 
-/// Reusable warmed Windows PowerShell STA clipboard writer for fast WSL copies.
 pub(super) struct WslClipboardBridge {
     child: Child,
     stdin: Option<ChildStdin>,

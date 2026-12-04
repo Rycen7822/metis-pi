@@ -1,5 +1,3 @@
-//! 2D math layout engine, baseline alignment, and script/output normalization.
-
 use metis_tui_render::display_width;
 
 use super::tables::{lookup_subscript, lookup_superscript};
@@ -195,7 +193,6 @@ pub(super) struct Layout {
 }
 
 pub(super) fn layout_display_width(s: &str) -> usize {
-    // PROTECTED_SPACE renders as 1 column (becomes ' ' after layout).
     let mut w = 0usize;
     let mut chunk_start = 0usize;
     for (idx, ch) in s.char_indices() {

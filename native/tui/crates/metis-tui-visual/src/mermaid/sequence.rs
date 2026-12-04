@@ -1,8 +1,3 @@
-//! Clean-room parser and timeline renderer for Mermaid `sequenceDiagram`.
-//! Supports participants, actors, solid/dashed/cross/bi messages, self-messages,
-//! notes (`left of`, `right of`, `over`), `autonumber`, `title`, and nested
-//! control frames (`loop`, `alt`/`else`, `opt`, `par`/`and`, `critical`/`option`, `break`, `rect`).
-
 use std::collections::HashMap;
 
 use metis_tui_render::display_width;
@@ -95,7 +90,6 @@ impl SeqDiagram {
     }
 }
 
-/// Render a `sequenceDiagram` Mermaid source.
 pub fn render(source: &str, config: &MermaidConfig) -> Result<MermaidArt, MermaidError> {
     let diagram = parse_sequence(source)?;
     if diagram.participants.is_empty() {
@@ -309,10 +303,6 @@ fn parse_message(diagram: &mut SeqDiagram, line: &str) -> Option<SeqItem> {
     None
 }
 
-// ---------------------------------------------------------------------------
-// Timeline Layout & Drawing
-// ---------------------------------------------------------------------------
-
 fn draw_sequence(diagram: &SeqDiagram, config: &MermaidConfig) -> MermaidArt {
     let n = diagram.participants.len();
     let box_widths: Vec<usize> = diagram
@@ -331,12 +321,10 @@ fn draw_sequence(diagram: &SeqDiagram, config: &MermaidConfig) -> MermaidArt {
         .max()
         .unwrap_or(3);
 
-    // Minimum gap between adjacent participant centers.
     let mut adj_gap: Vec<usize> = (0..n.saturating_sub(1))
         .map(|i| (box_widths[i] / 2) + (box_widths[i + 1] / 2) + config.padding_x.max(4))
         .collect();
 
-    // Expand column spacing to fit all message labels and notes cleanly.
     let mut left_margin = 2usize;
     let mut right_extra = 2usize;
     for item in &diagram.items {
@@ -416,7 +404,6 @@ fn draw_sequence(diagram: &SeqDiagram, config: &MermaidConfig) -> MermaidArt {
         }
     }
 
-    // Check max block nesting for left/right block frame padding.
     let mut max_depth = 0usize;
     let mut cur_depth = 0usize;
     for item in &diagram.items {
@@ -444,13 +431,11 @@ fn draw_sequence(diagram: &SeqDiagram, config: &MermaidConfig) -> MermaidArt {
     let mut y = 0usize;
     let mut canvas = DiagramCanvas::new(total_w, 16, config.use_ascii);
 
-    // Optional diagram title.
     if let Some(title) = &diagram.title {
         canvas.draw_text_centered(0, y, total_w, title, CellRole::Title);
         y += 2;
     }
 
-    // Top participant boxes.
     let top_y = y;
     for (i, p) in diagram.participants.iter().enumerate() {
         let bw = box_widths[i];
@@ -461,7 +446,6 @@ fn draw_sequence(diagram: &SeqDiagram, config: &MermaidConfig) -> MermaidArt {
     let lifeline_start_y = top_y + header_h;
     y = lifeline_start_y + 1;
 
-    // Pre-compute row layout for items & record block frames to draw after lifelines.
     struct BlockFrame {
         top_y: usize,
         bottom_y: usize,
@@ -523,7 +507,6 @@ fn draw_sequence(diagram: &SeqDiagram, config: &MermaidConfig) -> MermaidArt {
             }
         }
     }
-    // Close any unclosed blocks gracefully.
     while let Some(mut frame) = active_blocks.pop() {
         frame.bottom_y = y;
         finished_blocks.push(frame);
@@ -533,12 +516,10 @@ fn draw_sequence(diagram: &SeqDiagram, config: &MermaidConfig) -> MermaidArt {
     let bottom_box_y = y + 1;
     canvas.ensure_size(total_w, bottom_box_y + header_h + 1);
 
-    // Draw vertical lifelines behind messages/notes.
     for &c in &centers {
         canvas.draw_vline(c, lifeline_start_y, bottom_box_y.saturating_sub(1), LineStyle::Dashed, CellRole::Border);
     }
 
-    // Draw control block frames.
     let outer_left = centers[0].saturating_sub(box_widths[0] / 2).saturating_sub(max_depth * 2);
     let outer_right = centers[n - 1] + box_widths[n - 1] / 2 + max_depth * 2;
     for frame in &finished_blocks {
@@ -560,7 +541,6 @@ fn draw_sequence(diagram: &SeqDiagram, config: &MermaidConfig) -> MermaidArt {
         }
     }
 
-    // Draw messages and notes on top of lifelines.
     for (idx, item) in diagram.items.iter().enumerate() {
         let iy = item_y[idx];
         match item {
@@ -630,7 +610,6 @@ fn draw_sequence(diagram: &SeqDiagram, config: &MermaidConfig) -> MermaidArt {
         }
     }
 
-    // Bottom participant boxes.
     for (i, p) in diagram.participants.iter().enumerate() {
         let bw = box_widths[i];
         let bx = centers[i].saturating_sub(bw / 2);

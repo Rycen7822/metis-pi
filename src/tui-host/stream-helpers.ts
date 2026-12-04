@@ -6,7 +6,6 @@ export interface BoundedPreview {
 	totalBytes: number;
 }
 
-/** Extracts a bounded UTF-8 text preview from tool payloads without JSON.stringify'ing huge objects. */
 export function summarizeBoundedPreview(
 	value: unknown,
 	explicitPreview?: string,
@@ -58,7 +57,6 @@ export function summarizeBoundedPreview(
 	return { previewText: "", truncated: false, totalBytes: explicitBytes ?? 0 };
 }
 
-/** Tracks monotonic UTF-8 byte offsets per `(liveId, partId)` stream block. */
 export class DeltaOffsetTracker {
 	private readonly offsets = new Map<string, number>();
 

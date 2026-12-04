@@ -45,10 +45,6 @@ export class StaleViewActionError extends Error {
 	}
 }
 
-/**
- * Pluggable registry binding pure-data Metis domain bridges to `NativeHostServer`.
- * Zero `@earendil-works/pi-tui` imports; every registration returns a clean disposer.
- */
 export class MetisBridgeRegistry {
 	private readonly bridges = new Map<string, MetisBridge>();
 	private readonly actionHandlers = new Map<string, BridgeActionHandler>();
@@ -171,14 +167,12 @@ export class MetisBridgeRegistry {
 			try {
 				await handler(reason);
 			} catch {
-				// Transition cleanup must not abort sibling bridge cleanup.
 			}
 		}
 		for (const bridge of this.bridges.values()) {
 			try {
 				await bridge.onSessionTransition?.(reason);
 			} catch {
-				// Best-effort bridge reset on session switch.
 			}
 		}
 	}
@@ -189,7 +183,6 @@ export class MetisBridgeRegistry {
 			try {
 				await bridge.dispose?.(reason);
 			} catch {
-				// Ignore teardown errors during shutdown.
 			}
 		}
 		this.bridges.clear();

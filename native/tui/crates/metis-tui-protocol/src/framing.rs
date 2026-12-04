@@ -245,7 +245,6 @@ impl WireDecoder {
                 continue;
             }
 
-            // Drain a completed binary frame if ready.
             if self.buf.first() == Some(&BINARY_FRAME_SENTINEL)
                 && self.buf.len() >= MULTIPLEX_BINARY_PREFIX_BYTES
             {

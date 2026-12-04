@@ -1,6 +1,3 @@
-//! Codex-style chrome widgets: 32ms comet shimmer `WorkingIndicator`, `CodexHeader`,
-//! `CodexFooter` with clickable disclosures/Goal trigger, and `OutputSpeedTracker`.
-
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -16,7 +13,6 @@ use crate::ui::{
     paint_rows_clamped, shorten_home,
 };
 
-/// 32ms frame interval for the continuous comet shimmer (`working.ts`).
 pub const WORKING_TICK_INTERVAL: Duration = Duration::from_millis(32);
 pub const INTERRUPT_HINT: &str = "esc to interrupt";
 pub const METIS_GOAL_STATUS_ID: &str = "metis-goal";
@@ -45,7 +41,6 @@ const BULLET_SHADES: [(u8, u8, u8); 4] = [
     (137, 180, 250),
 ];
 
-/// Current high-level execution phase displayed by `WorkingIndicator`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ActivityPhase {
     #[default]
@@ -64,7 +59,6 @@ impl ActivityPhase {
     }
 }
 
-/// Snapshot of active run metrics for `WorkingIndicator`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WorkingSnapshot {
     pub active: bool,
@@ -79,7 +73,6 @@ pub struct WorkingSnapshot {
     pub tokens_per_sec: Option<f64>,
 }
 
-/// Visibility flags for `WorkingIndicator` metadata segments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkingShow {
     pub elapsed: bool,
@@ -101,7 +94,6 @@ impl Default for WorkingShow {
     }
 }
 
-/// Computed comet shimmer position for one animation frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShimmerPhase {
     pub bullet_step: usize,
@@ -135,7 +127,6 @@ pub fn shimmer_cell_color(dist: f64) -> Option<Color> {
     Some(Color::Rgb(lerp(a.0, b.0), lerp(a.1, b.1), lerp(a.2, b.2)))
 }
 
-/// Animated 32ms comet shimmer working indicator with reduced-motion fallback & zero idle timers.
 #[derive(Debug, Clone)]
 pub struct WorkingIndicator {
     pub snapshot: WorkingSnapshot,
@@ -166,7 +157,6 @@ impl WorkingIndicator {
         self.frame
     }
 
-    /// Update snapshot; resets animation phase when becoming idle so zero timers remain armed.
     pub fn set_snapshot(&mut self, snapshot: WorkingSnapshot) {
         let was_active = self.snapshot.active;
         self.snapshot = snapshot;
@@ -175,7 +165,6 @@ impl WorkingIndicator {
         }
     }
 
-    /// True only when animation should actively schedule 32ms redraws.
     pub fn is_animating(&self) -> bool {
         self.snapshot.active && !self.reduced_motion && self.color_cap == ColorCapability::TrueColor
     }
@@ -281,7 +270,6 @@ impl WorkingIndicator {
     }
 }
 
-/// Working-tree git summary for `CodexHeader` and `CodexFooter`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GitChangeSummary {
     pub branch: Option<String>,
@@ -296,7 +284,6 @@ impl GitChangeSummary {
     }
 }
 
-/// Source reliability of context window usage metrics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ContextUsageSource {
     #[default]
@@ -305,7 +292,6 @@ pub enum ContextUsageSource {
     CondenseEstimate,
 }
 
-/// Context window utilization metrics.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContextUsageDisplay {
     pub tokens: Option<u64>,
@@ -314,10 +300,15 @@ pub struct ContextUsageDisplay {
     pub source: ContextUsageSource,
 }
 
-/// Rolling token/second output speed tracker for `CodexFooter`.
+#[derive(Debug, Clone, Copy)]
+struct TokenSample {
+    timestamp_ms: u64,
+    cumulative_output_tokens: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct OutputSpeedTracker {
-    samples: VecDeque<(u64, u64)>, // (timestamp_ms, cumulative_output_tokens)
+    samples: VecDeque<TokenSample>,
     window_ms: u64,
     calibrated_tps: Option<f64>,
 }
@@ -339,14 +330,17 @@ impl OutputSpeedTracker {
 
     /// Record a streaming token observation at monotonic timestamp `now_ms`.
     pub fn record(&mut self, now_ms: u64, cumulative_output_tokens: u64) {
-        if let Some(&(last_t, last_tok)) = self.samples.back()
-            && (now_ms < last_t || cumulative_output_tokens < last_tok)
+        if let Some(last) = self.samples.back()
+            && (now_ms < last.timestamp_ms || cumulative_output_tokens < last.cumulative_output_tokens)
         {
             self.samples.clear();
         }
-        self.samples.push_back((now_ms, cumulative_output_tokens));
-        while let Some(&(oldest_t, _)) = self.samples.front() {
-            if now_ms.saturating_sub(oldest_t) > self.window_ms && self.samples.len() > 2 {
+        self.samples.push_back(TokenSample {
+            timestamp_ms: now_ms,
+            cumulative_output_tokens,
+        });
+        while let Some(oldest) = self.samples.front() {
+            if now_ms.saturating_sub(oldest.timestamp_ms) > self.window_ms && self.samples.len() > 2 {
                 self.samples.pop_front();
             } else {
                 break;
@@ -370,10 +364,10 @@ impl OutputSpeedTracker {
     /// Current live estimate or latest calibrated completion speed.
     pub fn sample(&self) -> Option<OutputSpeedSample> {
         if self.samples.len() >= 2 {
-            let (t0, tok0) = *self.samples.front()?;
-            let (t1, tok1) = *self.samples.back()?;
-            let dt = t1.saturating_sub(t0);
-            let dtok = tok1.saturating_sub(tok0);
+            let first = *self.samples.front()?;
+            let last = *self.samples.back()?;
+            let dt = last.timestamp_ms.saturating_sub(first.timestamp_ms);
+            let dtok = last.cumulative_output_tokens.saturating_sub(first.cumulative_output_tokens);
             if dt >= 100 && dtok > 0 {
                 return Some(OutputSpeedSample {
                     tokens_per_sec: (dtok as f64) / ((dt as f64) / 1000.0),
@@ -388,14 +382,12 @@ impl OutputSpeedTracker {
     }
 }
 
-/// Output speed metric rendered in footer (`~42.1 tok/s` or `42.1 tok/s`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutputSpeedSample {
     pub tokens_per_sec: f64,
     pub estimated: bool,
 }
 
-/// Minimal 1–2 line startup header showing real Pi + metis-pi identity, model, and workspace.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodexHeader {
     pub pi_version: String,
@@ -518,14 +510,12 @@ impl CodexHeader {
     }
 }
 
-/// Extension status bar line (e.g. `metis-goal`, `metis-condense`, or third-party status).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtensionStatus {
     pub key: String,
     pub text: String,
 }
 
-/// Complete data snapshot rendered by `CodexFooter`.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FooterSnapshot {
     pub cwd: String,
@@ -545,7 +535,6 @@ pub struct FooterSnapshot {
     pub extension_statuses: Vec<ExtensionStatus>,
 }
 
-/// Display flags for `CodexFooter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FooterShow {
     pub metadata: bool,
@@ -569,7 +558,6 @@ impl Default for FooterShow {
     }
 }
 
-/// Semantic click target inside `CodexFooter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FooterTarget {
     Location,
@@ -577,7 +565,6 @@ pub enum FooterTarget {
     Goal,
 }
 
-/// Action emitted by `CodexFooter::handle_mouse`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FooterAction {
     ToggledLocation(bool),
@@ -616,7 +603,6 @@ struct FooterField {
     sep: Seg,
 }
 
-/// Stateful Codex footer supporting collapsible location/prune disclosures and Goal click target.
 #[derive(Debug, Clone)]
 pub struct CodexFooter {
     pub show: FooterShow,
@@ -643,7 +629,6 @@ impl CodexFooter {
         }
     }
 
-    /// Current clickable hit regions from the latest render pass.
     pub fn hit_targets(&self) -> &[HitTarget<FooterTarget>] {
         &self.targets
     }
@@ -798,7 +783,6 @@ impl CodexFooter {
         painted
     }
 
-    /// Handle mouse press/release/click/drag over footer targets (matching `footer.ts`).
     pub fn handle_mouse(&mut self, event: MouseEvent) -> Option<FooterAction> {
         let hit = hit_test(&self.targets, event.x, event.y).copied();
         match event.kind {
