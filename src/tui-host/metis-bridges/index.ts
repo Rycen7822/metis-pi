@@ -1,6 +1,8 @@
 export {
 	METIS_BRIDGE_REGISTRY_SYMBOL,
 	NATIVE_UI_MODE,
+	acquireNativeUiHostLease,
+	isNativeUiHostActive,
 	isNativeUiMode,
 	type BridgeActionContext,
 	type BridgeActionHandler,

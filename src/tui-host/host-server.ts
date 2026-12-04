@@ -4,6 +4,7 @@ import { type HistorySessionSource, HistoryViewService } from "./history-view.ts
 import {
 	METIS_BRIDGE_REGISTRY_SYMBOL,
 	MetisBridgeRegistry,
+	acquireNativeUiHostLease,
 	type MetisBridge,
 } from "./metis-bridges/index.ts";
 import {
@@ -284,8 +285,10 @@ export class NativeHostServer {
 	private historyView: HistoryViewService | undefined;
 	private unsubscribeSession: (() => void) | undefined;
 	private unsubscribeEntryLink: (() => void) | undefined;
+	private readonly releaseNativeHostLease: () => void;
 
 	constructor(options: NativeHostServerOptions) {
+		this.releaseNativeHostLease = acquireNativeUiHostLease();
 		this.connectionId = `conn-${randomUUID()}`;
 		this.bootId = `boot-${randomUUID()}`;
 		this.release = options.release;
@@ -1017,7 +1020,11 @@ export class NativeHostServer {
 		try {
 			await this.session?.dispose?.();
 		} finally {
-			await this.transport.close(reason);
+			try {
+				await this.transport.close(reason);
+			} finally {
+				this.releaseNativeHostLease();
+			}
 		}
 	}
 }

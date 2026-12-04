@@ -18,7 +18,9 @@ import type {
 export {
 	METIS_BRIDGE_REGISTRY_SYMBOL,
 	NATIVE_UI_MODE,
+	acquireNativeUiHostLease,
 	getNativeBridgeRegistryLookup,
+	isNativeUiHostActive,
 	isNativeUiMode,
 	type NativeBridgeRegistryLookup,
 } from "./native-hook.ts";

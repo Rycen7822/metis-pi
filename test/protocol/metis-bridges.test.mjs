@@ -296,7 +296,19 @@ test("AppearanceMetricsBridge + extensions/appearance.ts emit pure-data telemetr
 		getContextUsage: () => ({ tokens: 40_000, contextWindow: 200_000, percent: 20 }),
 		sessionManager: {
 			getSessionId: () => "sess-appearance-1",
-			getEntries: () => [],
+			// Intentionally omit getEntriesMetadata to verify fallback to getEntries() rebuilds UsageLedger.
+			getEntries: () => [
+				{
+					id: "entry-rebuilt-1",
+					type: "message",
+					message: {
+						role: "assistant",
+						provider: "openai",
+						responseId: "resp-rebuilt-1",
+						usage: { input: 300, output: 70, cacheRead: 100, cacheWrite: 0, totalTokens: 470, cost: { total: 0.005 } },
+					},
+				},
+			],
 		},
 		ui: harness.ui,
 	};
@@ -305,6 +317,9 @@ test("AppearanceMetricsBridge + extensions/appearance.ts emit pure-data telemetr
 	handlers.get("session_start")({}, ctx);
 	const bridge = harness.server.bridges.get("appearance");
 	assert.ok(bridge instanceof AppearanceMetricsBridge);
+	// UsageLedger rebuilt via getEntries() fallback on session_start.
+	assert.equal(bridge.getSnapshot().sessionUsage?.input, 300);
+	assert.equal(bridge.getSnapshot().sessionUsage?.output, 70);
 
 	// Emit condense context usage override via METIS_EVENTS (matched by sessionId).
 	eventBus.emit(METIS_EVENTS.condenseContextUsage, {
@@ -359,8 +374,8 @@ test("AppearanceMetricsBridge + extensions/appearance.ts emit pure-data telemetr
 
 	const snap = bridge.getSnapshot();
 	assert.equal(snap.model?.responseModel, "gpt-5.4-2026-03");
-	assert.equal(snap.sessionUsage?.input, 1000);
-	assert.equal(snap.sessionUsage?.output, 250);
+	assert.equal(snap.sessionUsage?.input, 1300);
+	assert.equal(snap.sessionUsage?.output, 320);
 	assert.equal(snap.activeTools.length, 0);
 	assert.equal(snap.recentTools.length, 2);
 	const childTool = snap.recentTools.find((item) => item.toolCallId === "tc-child");
@@ -811,6 +826,37 @@ test("BtwBridge streams under isolated streamId, enforces real access policy, ab
 	assert.equal(btwBridge.getState().thread.length, 0);
 	assert.equal(btwBridge.getState().access, "read");
 
+	// Mid-stream resetThread MUST immediately emit run.settled(aborted) & unregister op without leaving orphaned streams.
+	const midResetPrompt = harness.request("action", {
+		target: BTW_VIEW_ID,
+		kind: "prompt",
+		payload: { text: "interrupted by reset" },
+	});
+	const resetStarted = await harness.nextFrame((f) => f.type === "run.started" && f.payload.streamKind === "btw");
+	const midResetResp = await harness.request("action", { target: BTW_VIEW_ID, kind: "reset" });
+	assert.equal(midResetResp.payload.ok, true);
+	const resetSettled = await harness.nextFrame(
+		(f) => f.type === "run.settled" && f.payload.runId === resetStarted.payload.runId,
+	);
+	assert.equal(resetSettled.payload.aborted, true);
+	releaseSlowPrompt?.();
+	await midResetPrompt;
+
+	// Mid-stream restoreThread MUST also emit run.settled(aborted) immediately.
+	const midRestorePrompt = harness.request("action", {
+		target: BTW_VIEW_ID,
+		kind: "prompt",
+		payload: { text: "interrupted by restore" },
+	});
+	const restoreStarted = await harness.nextFrame((f) => f.type === "run.started" && f.payload.streamKind === "btw");
+	btwBridge.restoreThread([]);
+	const restoreSettled = await harness.nextFrame(
+		(f) => f.type === "run.settled" && f.payload.runId === restoreStarted.payload.runId,
+	);
+	assert.equal(restoreSettled.payload.aborted, true);
+	releaseSlowPrompt?.();
+	await midRestorePrompt;
+
 	// Close emits view.close.
 	const closeResp = await harness.request("action", { target: BTW_VIEW_ID, kind: "close" });
 	assert.equal(closeResp.payload.ok, true);
@@ -916,6 +962,31 @@ test("GoalBridge opens goal/goal_judge views, handles clickable judge-summary, a
 	assert.equal(judgeController.signal.aborted, true);
 	assert.equal(judgeOp.cancelledByUser(), true);
 	judgeOp.finish();
+
+	// Replacing an active op aborts the superseded op; finishing one op preserves a running sibling's working state;
+	// and session transition clears the working indicator cleanly without leaking.
+	const supersededGate = new AbortController();
+	goalBridge.beginGateOperation(supersededGate, "Gate 1");
+	const gate2 = new AbortController();
+	const gateOp2 = goalBridge.beginGateOperation(gate2, "Gate 2");
+	assert.equal(supersededGate.signal.aborted, true);
+	await harness.nextFrame((f) => f.type === "working" && f.payload.message === "Gate 2");
+
+	const siblingJudge = new AbortController();
+	goalBridge.beginJudgeOperation(siblingJudge, undefined, "Sibling Judge");
+	await harness.nextFrame((f) => f.type === "working" && f.payload.message === "Gate 2");
+	// Drain all prior frames (including earlier judgeOp.finish() working=false).
+	harness.queue.length = 0;
+	gateOp2.finish();
+	const keptWorking = await harness.nextFrame((f) => f.type === "working");
+	assert.equal(keptWorking.payload.visible, true);
+	assert.equal(keptWorking.payload.message, "Sibling Judge");
+
+	const reloadGoalResp = await harness.request("session.reload", {});
+	assert.equal(reloadGoalResp.payload.ok, true);
+	assert.equal(siblingJudge.signal.aborted, true);
+	const clearedWorking = await harness.nextFrame((f) => f.type === "working" && f.payload.visible === false);
+	assert.equal(clearedWorking.payload.visible, false);
 });
 
 test("SubagentsBridge streams incremental pi_view(agent_id, after) without consuming delivery receipts", async (t) => {
@@ -1400,23 +1471,28 @@ test("fresh Node process: activating all Metis bridges + native-ui extensions lo
 		handlers.get("session_start")?.({}, ctx);
 		(await import(${JSON.stringify(askUrl)})).default(fakePi);
 		(await import(${JSON.stringify(executionUrl)})).default(fakePi);
+		if (!host.isNativeUiHostActive()) throw new Error("Expected NativeHostServer to activate native-ui host lease");
 		(await import(${JSON.stringify(skillEntryUrl)})).default(fakePi);
 
 		await server.shutdown("probe_done");
+		if (host.isNativeUiHostActive()) throw new Error("Expected shutdown() to release native-ui host lease");
 		const bad = loaded.filter((s) =>
 			s.includes("pi-tui") ||
 			s.includes("modes/interactive") ||
 			s.includes("embedded-view") ||
-			s.includes("tui-entry")
+			s.includes("tui-entry") ||
+			s.includes("host-component")
 		);
 		console.log(JSON.stringify({ totalResolved: loaded.length, bad }));
 		if (bad.length > 0) process.exit(1);
 	`;
 
+	const childEnv = { ...process.env };
+	delete childEnv.METIS_NATIVE_UI;
 	const output = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
 		encoding: "utf8",
 		cwd: repoRoot,
-		env: { ...process.env, METIS_NATIVE_UI: "1" },
+		env: childEnv,
 	});
 	const parsed = JSON.parse(output.trim());
 	assert.ok(parsed.totalResolved > 0);
@@ -1465,10 +1541,12 @@ test("fresh Node process: all guarded Metis extension entrypoints have zero Meti
 		console.log(JSON.stringify({ count: ${extensions.length}, repoHits }));
 		if (repoHits.length > 0) process.exit(1);
 	`;
+	const childEnv = { ...process.env };
+	delete childEnv.METIS_NATIVE_UI;
 	const output = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
 		encoding: "utf8",
 		cwd: repoRoot,
-		env: { ...process.env, METIS_NATIVE_UI: "1" },
+		env: childEnv,
 	});
 	const parsed = JSON.parse(output.trim());
 	assert.equal(parsed.count, extensions.length);

@@ -135,8 +135,8 @@ export class GoalBridge implements MetisBridge {
 	private goalViewOpen = false;
 	private judgeViewOpen = false;
 	private selectedJudgeTurnId: string | null = null;
-	private activeGateOp: { opId: string; unregister: () => void; abort: () => void } | null = null;
-	private activeJudgeOp: { opId: string; unregister: () => void; abort: () => void } | null = null;
+	private activeGateOp: { opId: string; label: string; unregister: () => void; abort: () => void } | null = null;
+	private activeJudgeOp: { opId: string; label: string; unregister: () => void; abort: () => void } | null = null;
 
 	constructor(controller?: GoalBridgeController) {
 		this.controller = controller;
@@ -201,7 +201,10 @@ export class GoalBridge implements MetisBridge {
 
 	/** Registers an active quality-gate evaluation cancellable via protocol `op.cancel` (zero `onTerminalInput`). */
 	beginGateOperation(controller: AbortController, label = "Running goal quality gates..."): ActiveGoalOpHandle {
-		this.activeGateOp?.unregister();
+		if (this.activeGateOp) {
+			this.activeGateOp.abort();
+			this.activeGateOp.unregister();
+		}
 		const opId = `goal-gate-${randomUUID()}`;
 		let cancelled = false;
 		const abort = (reason = "user_cancel") => {
@@ -213,9 +216,9 @@ export class GoalBridge implements MetisBridge {
 			this.host?.registerCancellableOp(opId, (reason) => {
 				abort(reason);
 			}) ?? (() => {});
-		const entry = { opId, unregister, abort: () => abort("user_cancel") };
+		const entry = { opId, label, unregister, abort: () => abort("user_cancel") };
 		this.activeGateOp = entry;
-		this.host?.setWorking(true, label);
+		this.syncWorkingState();
 		this.syncViews();
 		return {
 			opId,
@@ -225,7 +228,7 @@ export class GoalBridge implements MetisBridge {
 				unregister();
 				if (this.activeGateOp === entry) {
 					this.activeGateOp = null;
-					this.host?.setWorking(false);
+					this.syncWorkingState();
 					this.syncViews();
 				}
 			},
@@ -238,7 +241,10 @@ export class GoalBridge implements MetisBridge {
 		onCancel?: (reason: string) => void,
 		label = "Evaluating goal with Judge...",
 	): ActiveGoalOpHandle {
-		this.activeJudgeOp?.unregister();
+		if (this.activeJudgeOp) {
+			this.activeJudgeOp.abort();
+			this.activeJudgeOp.unregister();
+		}
 		const opId = `goal-judge-${randomUUID()}`;
 		let cancelled = false;
 		const abort = (reason = "escape") => {
@@ -251,9 +257,9 @@ export class GoalBridge implements MetisBridge {
 			this.host?.registerCancellableOp(opId, (reason) => {
 				abort(reason);
 			}) ?? (() => {});
-		const entry = { opId, unregister, abort: () => abort("escape") };
+		const entry = { opId, label, unregister, abort: () => abort("escape") };
 		this.activeJudgeOp = entry;
-		this.host?.setWorking(true, label);
+		this.syncWorkingState();
 		this.syncViews();
 		return {
 			opId,
@@ -263,11 +269,21 @@ export class GoalBridge implements MetisBridge {
 				unregister();
 				if (this.activeJudgeOp === entry) {
 					this.activeJudgeOp = null;
-					this.host?.setWorking(false);
+					this.syncWorkingState();
 					this.syncViews();
 				}
 			},
 		};
+	}
+
+	private syncWorkingState(): void {
+		if (this.activeGateOp) {
+			this.host?.setWorking(true, this.activeGateOp.label);
+		} else if (this.activeJudgeOp) {
+			this.host?.setWorking(true, this.activeJudgeOp.label);
+		} else {
+			this.host?.setWorking(false);
+		}
 	}
 
 	openGoalView(): GoalViewState {
@@ -316,12 +332,14 @@ export class GoalBridge implements MetisBridge {
 	}
 
 	onSessionTransition(reason: string): void {
+		const hadActive = this.activeGateOp !== null || this.activeJudgeOp !== null;
 		this.activeGateOp?.abort();
 		this.activeGateOp?.unregister();
 		this.activeGateOp = null;
 		this.activeJudgeOp?.abort();
 		this.activeJudgeOp?.unregister();
 		this.activeJudgeOp = null;
+		if (hadActive) this.syncWorkingState();
 		this.closeGoalView(reason);
 		this.closeJudgeView(reason);
 		this.selectedJudgeTurnId = null;

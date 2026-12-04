@@ -155,6 +155,7 @@ export class BtwBridge implements MetisBridge {
 	private sideGeneration = 0;
 	private pendingRun: {
 		streamId: string;
+		streamStarted: boolean;
 		cancelledByAccess: boolean;
 		abortedByUser: boolean;
 		messages: Array<{ role?: string; content?: unknown; stopReason?: string; errorMessage?: string }>;
@@ -180,6 +181,7 @@ export class BtwBridge implements MetisBridge {
 	}
 
 	restoreThread(items: readonly BtwThreadItem[]): void {
+		this.settlePendingRunAborted("BTW thread restored.");
 		this.access = "read";
 		this.thread = items.slice(-MAX_BTW_THREAD_ITEMS).map((item) => ({ ...item }));
 		this.pendingQuestion = null;
@@ -281,6 +283,7 @@ export class BtwBridge implements MetisBridge {
 		const streamId = `btw-stream-${randomUUID()}`;
 		const run = {
 			streamId,
+			streamStarted: false,
 			cancelledByAccess: false,
 			abortedByUser: false,
 			messages: [] as Array<{ role?: string; content?: unknown; stopReason?: string; errorMessage?: string }>,
@@ -325,6 +328,7 @@ export class BtwBridge implements MetisBridge {
 		this.unregisterOp = this.host?.registerCancellableOp(streamId, async () => {
 			await this.abortActivePrompt();
 		});
+		run.streamStarted = true;
 		this.host?.emitStreamStarted({
 			runId: streamId,
 			sessionId: side.session.sessionId ?? "btw-inmemory",
@@ -409,11 +413,9 @@ export class BtwBridge implements MetisBridge {
 	}
 
 	async resetThread(): Promise<BtwViewState> {
+		this.settlePendingRunAborted("BTW thread reset.");
 		this.access = "read";
 		this.thread = [];
-		this.pendingRun = null;
-		this.activeStreamId = null;
-		this.pendingQuestion = null;
 		this.draft = "";
 		this.status = "Ready";
 		await this.disposeSideSession();
@@ -443,12 +445,36 @@ export class BtwBridge implements MetisBridge {
 		if (options.handoff && this.thread.length > 0) {
 			await this.handoffToMain();
 		}
+		this.settlePendingRunAborted(`BTW closed (${options.reason ?? "user_closed"}).`);
 		await this.disposeSideSession();
 		if (this.viewOpen) {
 			this.viewOpen = false;
 			this.host?.closeView(BTW_VIEW_ID, options.reason ?? "user_closed");
 		}
 		return this.getState();
+	}
+
+	private settlePendingRunAborted(reason: string): void {
+		const run = this.pendingRun;
+		if (!run) return;
+		this.pendingRun = null;
+		this.activeStreamId = null;
+		this.pendingQuestion = null;
+		this.partOffsets.clear();
+		this.unregisterOp?.();
+		this.unregisterOp = undefined;
+		if (run.streamStarted) {
+			this.host?.emitRunSettled({
+				runId: run.streamId,
+				aborted: true,
+				willRetry: false,
+				turnCount: Math.max(1, run.turnCount),
+				messageCount: run.messages.length,
+				toolResultCount: run.toolResultCount,
+				stopReason: "aborted",
+				error: reason,
+			});
+		}
 	}
 
 	async onSessionTransition(reason: string): Promise<void> {

@@ -203,7 +203,11 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 						thinkingLevel: c.thinkingLevel,
 						getContextUsage: typeof c.getContextUsage === "function" ? () => (c.getContextUsage as () => unknown)() : undefined,
 						getSessionEntries:
-							typeof sm.getEntriesMetadata === "function" ? () => (sm.getEntriesMetadata as () => unknown[])() : undefined,
+							typeof sm.getEntriesMetadata === "function"
+								? () => (sm.getEntriesMetadata as () => unknown[])()
+								: typeof sm.getEntries === "function"
+									? () => (sm.getEntries as () => unknown[])()
+									: undefined,
 						getToolSource: resolveToolSource,
 					});
 					return;
