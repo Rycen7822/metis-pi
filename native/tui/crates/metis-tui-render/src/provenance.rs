@@ -57,6 +57,10 @@ pub enum CopySpanKind {
     },
     /// Literal copyable text (e.g. list marker, link text, rendered symbol).
     Literal(String),
+    /// Inline separator (e.g. `\t` between GFM table cells) emitted ONLY when
+    /// copyable content is selected on BOTH sides of it on the same row.
+    /// Selecting a separator alone behaves like `Decoration` and yields `None`.
+    Separator(String),
     /// Non-copyable chrome (borders, gutters, rails, margins, timestamps, hidden thinking).
     Decoration,
 }
@@ -554,14 +558,19 @@ fn wrap_prose_line(
         cur.extend(token.atoms);
     }
 
-    flush_row(&mut cur, &mut cur_w, &mut is_first, &mut rows, end_break, String::new());
+    if !cur.is_empty() || rows.is_empty() {
+        flush_row(&mut cur, &mut cur_w, &mut is_first, &mut rows, end_break, String::new());
+    } else if let Some(last) = rows.last_mut() {
+        last.line_break = end_break;
+        last.soft_wrap_bridge.clear();
+    }
     rows
 }
 
 fn pop_trailing_spaces(atoms: &mut Vec<Atom>, cur_w: &mut usize) -> String {
     let mut trimmed = Vec::new();
     while let Some(last) = atoms.last() {
-        if last.grapheme == " " {
+        if !last.is_decoration && last.grapheme == " " {
             let a = atoms.pop().unwrap();
             *cur_w = cur_w.saturating_sub(a.width);
             trimmed.push(a.grapheme);
@@ -823,10 +832,18 @@ impl SelectionExtractor {
 fn extract_row_slice(row: &StyledRow, sel_start: usize, sel_end: usize) -> (String, bool) {
     let mut text = String::new();
     let mut had_empty_logical = false;
+    let mut pending_sep: Option<&str> = None;
 
     for span in &row.copy_spans {
         match &span.kind {
             CopySpanKind::Decoration => continue,
+            CopySpanKind::Separator(sep) => {
+                let from = span.col_start.max(sel_start);
+                let to = span.col_end.min(sel_end);
+                if to > from && !text.is_empty() {
+                    pending_sep = Some(sep.as_str());
+                }
+            }
             CopySpanKind::LogicalRange { text: s, .. } | CopySpanKind::Literal(s) => {
                 if span.col_start == span.col_end && s.is_empty() {
                     if span.col_start >= sel_start && span.col_start <= sel_end {
@@ -839,13 +856,18 @@ fn extract_row_slice(row: &StyledRow, sel_start: usize, sel_end: usize) -> (Stri
                 if to <= from {
                     continue;
                 }
-                if from == span.col_start && to == span.col_end {
-                    text.push_str(s);
+                let piece = if from == span.col_start && to == span.col_end {
+                    s.clone()
                 } else {
                     let local_start = from - span.col_start;
                     let local_len = to - from;
-                    let (sliced, _) = slice_by_column(s, local_start, local_len, false);
-                    text.push_str(&sliced);
+                    slice_by_column(s, local_start, local_len, false).0
+                };
+                if !piece.is_empty() {
+                    if let Some(sep) = pending_sep.take() {
+                        text.push_str(sep);
+                    }
+                    text.push_str(&piece);
                 }
             }
         }
@@ -950,6 +972,41 @@ mod tests {
         assert_eq!(
             SelectionExtractor::extract(&rows, SelectionRange::new(0, 4, 0, 1)).as_deref(),
             Some("漢b")
+        );
+        // Selecting only the continuation cell (col 2..3) of '漢' matches visual snap highlight.
+        assert_eq!(
+            SelectionExtractor::extract(&rows, SelectionRange::new(0, 2, 0, 3)).as_deref(),
+            Some("漢")
+        );
+    }
+
+    #[test]
+    fn trailing_overflow_space_does_not_emit_spurious_row_and_keeps_decorations_out_of_bridge() {
+        let rows = wrap_spans(
+            &[WrapInputSpan::content("hello world ", Style::new())],
+            11,
+            &WrapOptions::default(),
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].plain_text(), "hello world");
+        assert_eq!(rows[0].line_break, RowBreakKind::HardNewline);
+        assert_eq!(rows[0].soft_wrap_bridge, "");
+
+        // Decorative trailing space must not be stolen into soft_wrap_bridge.
+        let dec_rows = wrap_spans(
+            &[
+                WrapInputSpan::content("abc", Style::new()),
+                WrapInputSpan::decoration(" ", Style::new()),
+                WrapInputSpan::content("defgh", Style::new()),
+            ],
+            5,
+            &WrapOptions::default(),
+        );
+        assert_eq!(dec_rows.len(), 2);
+        assert_eq!(dec_rows[0].soft_wrap_bridge, "");
+        assert_eq!(
+            SelectionExtractor::extract(&dec_rows, SelectionRange::new(0, 0, 1, 10)).as_deref(),
+            Some("abcdefgh")
         );
     }
 }

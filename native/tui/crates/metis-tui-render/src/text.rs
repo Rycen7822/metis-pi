@@ -607,7 +607,7 @@ pub fn slice_by_column(text: &str, start_col: usize, length: usize, strict: bool
         let fits = if strict {
             cur_col >= start_col && g_end <= end_col
         } else {
-            cur_col >= start_col && cur_col < end_col
+            overlaps
         };
         if overlaps && fits {
             out.push_str(g);
@@ -847,5 +847,8 @@ mod tests {
         assert_eq!(slice_by_column(s, 1, 3, true), ("漢b".to_string(), 3));
         assert_eq!(slice_by_column(s, 2, 3, true), ("b".to_string(), 1)); // excludes straddling 漢 and 字
         assert_eq!(slice_by_column(s, 0, 2, true), ("a".to_string(), 1)); // excludes straddling 漢 at end
+        // Non-strict slicing includes wide chars overlapping start/end (e.g. continuation half col 2..3).
+        assert_eq!(slice_by_column(s, 2, 1, false), ("漢".to_string(), 2));
+        assert_eq!(slice_by_column(s, 1, 1, false), ("漢".to_string(), 2));
     }
 }

@@ -4,7 +4,8 @@
 
 use crate::provenance::{SelectionRange, StyledRow};
 use crate::text::{
-    GlyphPresenter, grapheme_width, normalize_terminal_output, sanitize_osc8_url,
+    GlyphPresenter, SanitizeMode, grapheme_width, normalize_terminal_output, sanitize_osc8_url,
+    sanitize_untrusted,
 };
 use crate::theme::{Color, ColorCapability, Modifiers, Style};
 use std::collections::HashMap;
@@ -347,7 +348,8 @@ impl CellBuffer {
         }
         let limit = max_right.min(self.width);
         let link_id = hyperlink.map_or(0, |u| self.hyperlinks.intern(u));
-        let normalized = normalize_terminal_output(text);
+        let sanitized = sanitize_untrusted(text, SanitizeMode::Multiline);
+        let normalized = normalize_terminal_output(&sanitized);
         let mut col = x;
 
         for g in normalized.graphemes(true) {
@@ -356,14 +358,37 @@ impl CellBuffer {
                 continue;
             }
             if w > 2 {
-                // Split multi-cell clusters (e.g. spacing-mark combinations) per char safely.
+                // Split multi-cell clusters per spacing unit while attaching zero-width
+                // combining marks onto the preceding cell instead of turning them into cells.
+                let mut pending = String::new();
+                let mut pending_w: u8 = 0;
                 for ch in g.chars() {
-                    let cw = grapheme_width(&ch.to_string()).clamp(1, 2) as u16;
-                    if col.saturating_add(cw) > limit {
+                    let mut buf = [0u8; 4];
+                    let ch_str = ch.encode_utf8(&mut buf);
+                    let cw = grapheme_width(ch_str);
+                    if cw == 0 {
+                        if pending_w > 0 {
+                            pending.push(ch);
+                        }
+                        continue;
+                    }
+                    if pending_w > 0 {
+                        if col.saturating_add(u16::from(pending_w)) > limit {
+                            return col;
+                        }
+                        self.set_cell(col, y, &pending, pending_w, style, link_id);
+                        col += u16::from(pending_w);
+                        pending.clear();
+                    }
+                    pending.push(ch);
+                    pending_w = cw.min(2) as u8;
+                }
+                if pending_w > 0 {
+                    if col.saturating_add(u16::from(pending_w)) > limit {
                         return col;
                     }
-                    self.set_cell(col, y, &ch.to_string(), cw as u8, style, link_id);
-                    col += cw;
+                    self.set_cell(col, y, &pending, pending_w, style, link_id);
+                    col += u16::from(pending_w);
                 }
                 continue;
             }
@@ -1158,5 +1183,27 @@ mod tests {
         assert_eq!(base.get(3, 0).unwrap().grapheme, "P");
         assert_eq!(base.get(4, 0).unwrap().grapheme, "漢");
         assert_eq!(base.get(4, 0).unwrap().width, 2);
+    }
+
+    #[test]
+    fn write_str_sanitizes_escapes_and_handles_multi_cell_clusters_with_combining_marks() {
+        let mut buf = CellBuffer::new(20, 2);
+        let next_col = buf.write_str(0, 0, 20, "\x1b[31mhi\x1b]0;evil\x07\tok", Style::new(), None);
+        assert_eq!(next_col, 7); // "hi" (2) + tab (3) + "ok" (2)
+        assert_eq!(buf.get(0, 0).unwrap().grapheme, "h");
+        assert_eq!(buf.get(1, 0).unwrap().grapheme, "i");
+        assert_eq!(buf.get(2, 0).unwrap().grapheme, " ");
+        assert_eq!(buf.get(5, 0).unwrap().grapheme, "o");
+        assert_eq!(buf.get(6, 0).unwrap().grapheme, "k");
+
+        // Multi-cell cluster (width 3): base 'a' + combining acute + two spacing marks U+093E.
+        // Combining acute must stay attached to 'a' (width 1), not consume an extra column.
+        let cluster = "a\u{0301}\u{093E}\u{093E}";
+        assert_eq!(crate::text::grapheme_width(cluster), 3);
+        let end_col = buf.write_str(0, 1, 20, cluster, Style::new(), None);
+        assert_eq!(end_col, 3);
+        assert_eq!(buf.get(0, 1).unwrap().grapheme, "a\u{0301}");
+        assert_eq!(buf.get(1, 1).unwrap().grapheme, "\u{093E}");
+        assert_eq!(buf.get(2, 1).unwrap().grapheme, "\u{093E}");
     }
 }

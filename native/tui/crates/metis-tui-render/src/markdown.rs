@@ -212,17 +212,21 @@ impl TableHoldbackScanner {
             && self.fence_tracker.kind() == FenceKind::Outside
     }
 
-    /// Incrementally scan `source`, releasing holdback once a containing top-level block finishes.
+    /// Incrementally scan complete (`\n`-terminated) lines in `source`, releasing holdback
+    /// once a containing top-level block finishes. Unterminated trailing lines are left
+    /// unscanned until their newline arrives so mid-line chunks never split delimiters/fences.
     pub fn scan(&mut self, source: &str, completed_source_len: usize) {
+        let complete_end = source.rfind('\n').map_or(0, |idx| idx + 1);
+        let completed = completed_source_len.min(complete_end);
         let holdback = self.holdback_start();
-        if self.source_offset > source.len()
-            || self.source_offset <= completed_source_len
-            || holdback.is_some_and(|s| s < completed_source_len)
+        if self.source_offset > complete_end
+            || self.source_offset <= completed
+            || holdback.is_some_and(|s| s < completed)
         {
             self.reset();
-            self.source_offset = completed_source_len.min(source.len());
+            self.source_offset = completed;
         }
-        let chunk = &source[self.source_offset..];
+        let chunk = &source[self.source_offset..complete_end];
         if chunk.is_empty() {
             return;
         }
@@ -438,7 +442,7 @@ pub struct StreamingMarkdown {
     options: MarkdownOptions,
     scanner: TableHoldbackScanner,
     cached_width: usize,
-    cached_theme_name: String,
+    cached_theme: Option<Theme>,
     block_cache: HashMap<BlockCacheKey, Vec<StyledRow>>,
     stable_block_count: usize,
     cache_hits: usize,
@@ -457,7 +461,7 @@ impl StreamingMarkdown {
             options,
             scanner: TableHoldbackScanner::new(),
             cached_width: 0,
-            cached_theme_name: String::new(),
+            cached_theme: None,
             block_cache: HashMap::new(),
             stable_block_count: 0,
             cache_hits: 0,
@@ -468,6 +472,7 @@ impl StreamingMarkdown {
     /// Clear all cached blocks and reset holdback scanner (e.g. on theme change or new message).
     pub fn invalidate(&mut self) {
         self.block_cache.clear();
+        self.cached_theme = None;
         self.scanner.reset();
         self.stable_block_count = 0;
     }
@@ -505,18 +510,17 @@ impl StreamingMarkdown {
         is_final: bool,
     ) -> Vec<StyledRow> {
         let width = width.max(1);
-        if self.cached_width != width || self.cached_theme_name != theme.name {
+        if self.cached_width != width || self.cached_theme.as_ref() != Some(theme) {
             self.block_cache.clear();
             self.cached_width = width;
-            self.cached_theme_name = theme.name.clone();
+            self.cached_theme = Some(theme.clone());
         }
 
         let sanitized = sanitize_untrusted(markdown, SanitizeMode::Multiline);
-        let cleaned = strip_html_comments(&sanitized);
         let prepared = if is_final {
-            cleaned.as_str()
+            sanitized.as_ref()
         } else {
-            trim_partial_closing_fence(&cleaned)
+            trim_partial_closing_fence(&sanitized)
         };
 
         if prepared.trim().is_empty() {
@@ -726,6 +730,8 @@ struct BlockRenderer<'a> {
     heading_level: Option<HeadingLevel>,
     // Table state
     table: Option<TableBuilder>,
+    // Drop leading horizontal space on next text run after a stripped inline HTML comment.
+    drop_leading_space: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -772,6 +778,7 @@ fn render_block_markdown(
         code_buf: String::new(),
         heading_level: None,
         table: None,
+        drop_leading_space: false,
     };
 
     for event in Parser::new_ext(src, parser_options()) {
@@ -828,18 +835,27 @@ impl<'a> BlockRenderer<'a> {
                     self.code_buf.push_str(&text);
                     return;
                 }
+                let text_slice = if self.drop_leading_space {
+                    self.drop_leading_space = false;
+                    text.trim_start_matches([' ', '\t'])
+                } else {
+                    text.as_ref()
+                };
+                if text_slice.is_empty() {
+                    return;
+                }
                 if self.link_url.is_some() {
-                    self.link_label_buf.push_str(&text);
+                    self.link_label_buf.push_str(text_slice);
                 }
                 let style = self.current_style();
                 let span = if let Some(url) = &self.link_url {
                     if self.opts.enable_osc8_links {
-                        WrapInputSpan::link(text.as_ref(), style, url.clone())
+                        WrapInputSpan::link(text_slice, style, url.clone())
                     } else {
-                        WrapInputSpan::content(text.as_ref(), style)
+                        WrapInputSpan::content(text_slice, style)
                     }
                 } else {
-                    WrapInputSpan::content(text.as_ref(), style)
+                    WrapInputSpan::content(text_slice, style)
                 };
                 self.push_inline_span(span);
             }
@@ -921,11 +937,27 @@ impl<'a> BlockRenderer<'a> {
                     list.pending_task = Some(checked);
                 }
             }
-            Event::Html(html) | Event::InlineHtml(html) => {
-                let text = html.trim();
+            Event::Html(html) => {
+                let stripped = strip_html_comments(&html);
+                let text = stripped.trim();
                 if !text.is_empty() {
                     let style = self.current_style();
                     self.push_inline_span(WrapInputSpan::content(text, style));
+                }
+            }
+            Event::InlineHtml(html) => {
+                let stripped = strip_html_comments(&html);
+                if stripped.is_empty() {
+                    // Pure inline comment stripped: collapse adjacent double space ("a <!-- c --> b" -> "a b").
+                    let prev_ended_space = self
+                        .inline_buf
+                        .last()
+                        .is_none_or(|s| s.span.text.ends_with([' ', '\t']));
+                    self.drop_leading_space = prev_ended_space;
+                } else {
+                    self.drop_leading_space = false;
+                    let style = self.current_style();
+                    self.push_inline_span(WrapInputSpan::content(stripped, style));
                 }
             }
             _ => {}
@@ -1401,7 +1433,14 @@ impl<'a> BlockRenderer<'a> {
 
             for (col_idx, col_lines) in wrapped_cols.iter().enumerate() {
                 if col_idx > 0 {
-                    push_dec(&mut out_cells, &mut out_copy, &mut cursor_col, " │ ", border_style);
+                    let sep_w = display_width(" │ ");
+                    out_cells.push(StyledSpan::new(" │ ", border_style));
+                    out_copy.push(CopySpan {
+                        col_start: cursor_col,
+                        col_end: cursor_col + sep_w,
+                        kind: CopySpanKind::Separator("\t".to_string()),
+                    });
+                    cursor_col += sep_w;
                 }
                 let col_w = col_widths[col_idx];
                 let align = alignments.get(col_idx).copied().unwrap_or(Alignment::None);
@@ -1667,12 +1706,87 @@ mod tests {
         assert!(rows.iter().all(|r| r.display_width() <= 36));
         // Top border row is pure decoration -> selecting it returns None.
         assert_eq!(SelectionExtractor::extract(&rows, SelectionRange::new(0, 0, 0, 36)), None);
-        // Header row copy excludes box borders `│`.
+        // Header row full copy separates adjacent cells with `\t` and excludes box borders `│`.
         let header_copy = SelectionExtractor::extract(&rows, SelectionRange::new(1, 0, 1, 36))
             .expect("header row has copyable text");
-        assert!(!header_copy.contains('│'));
-        assert!(header_copy.contains("Column"));
-        assert!(header_copy.contains("Description"));
+        assert_eq!(header_copy, "Column\tDescription");
+
+        // Selecting a single cell (including its borders) returns just that cell with no stray tab.
+        assert_eq!(
+            SelectionExtractor::extract(&rows, SelectionRange::new(1, 0, 1, 9)).as_deref(),
+            Some("Column")
+        );
+        // Selecting ONLY the center divider ` │ ` returns None.
+        let div_col = rows[1].plain_text().find(" │ ").map(|b| display_width(&rows[1].plain_text()[..b])).unwrap();
+        assert_eq!(
+            SelectionExtractor::extract(&rows, SelectionRange::new(1, div_col, 1, div_col + 3)),
+            None
+        );
+    }
+
+    #[test]
+    fn html_comments_inside_code_blocks_and_inline_code_are_preserved() {
+        let theme = Theme::metis_default();
+        let src = concat!(
+            "Inline `<!-- kept -->` and text a <!-- dropped --> b.\n\n",
+            "```html\n<!-- block comment -->\n<!-- unclosed\n<div>ok</div>\n```\n\n",
+            "After code block.\n",
+        );
+        let rows = render_markdown(src, 80, &theme, &MarkdownOptions::default(), &NoopMarkdownHooks);
+        let all: String = rows.iter().map(StyledRow::plain_text).collect::<Vec<_>>().join("\n");
+
+        assert!(all.contains("<!-- kept -->"), "inline code comment was stripped: {all}");
+        assert!(all.contains("a b."), "adjacent space after stripped inline comment not collapsed: {all}");
+        assert!(!all.contains("dropped"), "real inline HTML comment leaked: {all}");
+        assert!(all.contains("<!-- block comment -->"), "fenced HTML comment was stripped: {all}");
+        assert!(all.contains("<!-- unclosed"), "unclosed comment in code block was stripped: {all}");
+        assert!(all.contains("After code block."), "unclosed comment in code truncated document: {all}");
+    }
+
+    #[test]
+    fn table_holdback_scanner_handles_mid_line_streaming_chunks_and_split_fences() {
+        let mut scanner = TableHoldbackScanner::new();
+        let prefix = "Intro\n\n";
+
+        // Chunk 1 ends mid-line in the middle of the delimiter row.
+        scanner.scan("Intro\n\n| A | B |\n| ---", 0);
+        assert_eq!(
+            scanner.state(),
+            TableHoldbackState::PendingHeader {
+                header_start: prefix.len()
+            }
+        );
+
+        // Chunk 2 finishes the delimiter line -> MUST transition to Confirmed!
+        scanner.scan("Intro\n\n| A | B |\n| --- | --- |\n", 0);
+        assert_eq!(
+            scanner.state(),
+            TableHoldbackState::Confirmed {
+                table_start: prefix.len()
+            }
+        );
+
+        // Split code fence across chunks must still be recognized as FenceKind::Other.
+        scanner.reset();
+        scanner.scan("``", 0);
+        scanner.scan("```rust\n| a | b |\n| --- | --- |\n", 0);
+        assert_eq!(scanner.state(), TableHoldbackState::None);
+    }
+
+    #[test]
+    fn streaming_cache_invalidates_when_theme_colors_change_with_same_name() {
+        use crate::theme::{Color, ColorCapability};
+        let tc_theme = Theme::metis_default();
+        let c256_theme = tc_theme.downgrade(ColorCapability::Ansi256);
+        assert_eq!(tc_theme.name, c256_theme.name);
+
+        let mut md = StreamingMarkdown::default();
+        let src = "# Heading\n\nBody text";
+        let rows_tc = md.render(src, 60, &tc_theme, &NoopMarkdownHooks, true);
+        let rows_256 = md.render(src, 60, &c256_theme, &NoopMarkdownHooks, true);
+
+        assert!(matches!(rows_tc[0].cells[0].style.fg, Color::Rgb(_, _, _)));
+        assert!(matches!(rows_256[0].cells[0].style.fg, Color::Indexed256(_)));
     }
 
     #[test]
