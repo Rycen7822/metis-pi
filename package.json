@@ -41,6 +41,7 @@
     "verify": "npm run build:plugins && npm run prepare:subagents && npm run check && npm run check:test && npm test && npm run test:plugins && npm run test:subagents",
     "preview": "node --experimental-strip-types scripts/preview.mjs",
     "test:pty": "node --experimental-strip-types scripts/pty-verify.mjs",
+    "test:pty:metis": "node --experimental-strip-types scripts/pty-verify-metis.mjs",
     "test:pty:strict": "node --experimental-strip-types scripts/pty-verify.mjs --strict",
     "check:execution": "node node_modules/tsc-native/bin/tsc -p config/typescript/execution.json",
     "check:condense": "node node_modules/tsc-native/bin/tsc -p config/typescript/condense.json",
