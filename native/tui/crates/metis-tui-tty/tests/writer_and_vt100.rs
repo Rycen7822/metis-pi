@@ -318,6 +318,11 @@ fn tty_state_machine_transitions_idempotent_restore_and_editor_argv() {
     ));
 
     // Acquired -> Lent -> Acquired via run_editor_command (strict argv, drains first)
+    let active_modes = ModeFlags::ALT_SCREEN
+        .union(ModeFlags::MOUSE)
+        .union(ModeFlags::BRACKETED_PASTE)
+        .union(ModeFlags::KITTY_KEYBOARD)
+        .union(ModeFlags::CURSOR_HIDDEN);
     let (status, resume) = guard
         .run_editor_command(OsStr::new("nvim"), &[OsString::from("+10"), OsString::from("a b.rs")])
         .expect("editor lease");
@@ -325,6 +330,7 @@ fn tty_state_machine_transitions_idempotent_restore_and_editor_argv() {
     assert!(resume.needs_full_redraw);
     assert_eq!(resume.size, TerminalSize { cols: 100, rows: 40 });
     assert_eq!(guard.state(), TtyState::Acquired);
+    assert_eq!(guard.modes(), ModeFlags::NONE, "modes cleared when torn down for editor");
     assert!(guard.backend().raw_mode);
     assert_eq!(guard.backend().drain_calls, 1);
     assert_eq!(
@@ -332,13 +338,16 @@ fn tty_state_machine_transitions_idempotent_restore_and_editor_argv() {
         Some((OsString::from("nvim"), vec![OsString::from("+10"), OsString::from("a b.rs")]))
     );
 
-    // Acquired -> Suspended -> Acquired
+    // Caller re-enters modes after editor, then Acquired -> Suspended -> Acquired.
+    guard.add_modes(active_modes);
     let resume = guard.suspend_and_resume().expect("suspend/resume");
     assert!(resume.needs_full_redraw);
     assert_eq!(guard.state(), TtyState::Acquired);
+    assert_eq!(guard.modes(), ModeFlags::NONE, "modes cleared when torn down for suspend");
     assert_eq!(guard.backend().suspend_calls, 1);
 
-    // Teardown pops Kitty BEFORE leaving alt-screen.
+    // Caller re-enters modes after resume; teardown pops Kitty BEFORE leaving alt-screen.
+    guard.add_modes(active_modes);
     let mut stack = [0u8; 256];
     let teardown = std::str::from_utf8(format_teardown_sequence(guard.modes(), &mut stack)).unwrap();
     let kitty_pop = teardown.find("\x1b[<u").expect("kitty pop");
@@ -518,6 +527,133 @@ fn terminal_guard_drop_teardown_and_session_suspend_editor_vt100_roundtrip() {
     parser.process(&session.guard().backend().all_output());
     assert!(!parser.screen().alternate_screen());
     assert!(!parser.screen().hide_cursor());
+}
+
+#[test]
+fn failed_suspend_and_editor_drop_never_double_emits_kitty_pop_or_alt_exit() {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct SharedMock(Arc<Mutex<MockTty>>);
+
+    impl TtyBackend for SharedMock {
+        fn enter_raw_mode(&mut self) -> io::Result<()> {
+            self.0.lock().unwrap().enter_raw_mode()
+        }
+        fn leave_raw_mode(&mut self) -> io::Result<()> {
+            self.0.lock().unwrap().leave_raw_mode()
+        }
+        fn write_sync(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.0.lock().unwrap().write_sync(bytes)
+        }
+        fn read_bytes(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
+            self.0.lock().unwrap().read_bytes(buf, timeout)
+        }
+        fn drain_input(&mut self, max_wait: Duration, idle: Duration) -> io::Result<()> {
+            self.0.lock().unwrap().drain_input(max_wait, idle)
+        }
+        fn size(&self) -> io::Result<TerminalSize> {
+            self.0.lock().unwrap().size()
+        }
+        fn suspend_process(&mut self) -> io::Result<()> {
+            self.0.lock().unwrap().suspend_process()
+        }
+    }
+
+    let count_substr = |haystack: &[u8], needle: &str| -> usize {
+        std::str::from_utf8(haystack).unwrap().matches(needle).count()
+    };
+
+    // Case A: suspend_and_resume fails, then guard drops -> must emit each teardown marker ONCE.
+    let shared_suspend = SharedMock(Arc::new(Mutex::new(MockTty {
+        fail_suspend: true,
+        ..MockTty::new(80, 24)
+    })));
+    {
+        let mut guard = TerminalGuard::new(shared_suspend.clone());
+        guard.acquire().expect("acquire");
+        guard.add_modes(
+            ModeFlags::ALT_SCREEN
+                .union(ModeFlags::KITTY_KEYBOARD)
+                .union(ModeFlags::MODIFY_OTHER_KEYS),
+        );
+        assert!(guard.suspend_and_resume().is_err());
+        assert_eq!(guard.modes(), ModeFlags::NONE);
+    }
+    let out = shared_suspend.0.lock().unwrap().all_output();
+    assert_eq!(count_substr(&out, "\x1b[<u"), 1, "must not double-pop Kitty stack");
+    assert_eq!(count_substr(&out, "\x1b[?1049l"), 1, "must not double-exit alt screen");
+    assert_eq!(count_substr(&out, "\x1b[>4;0m"), 1, "must not double-disable modifyOtherKeys");
+
+    // Case B: with_restored closure returns Err, then guard drops -> no duplicate teardown.
+    let shared_err = SharedMock(Arc::new(Mutex::new(MockTty::new(80, 24))));
+    {
+        let mut guard = TerminalGuard::new(shared_err.clone());
+        guard.acquire().expect("acquire");
+        guard.add_modes(ModeFlags::ALT_SCREEN.union(ModeFlags::KITTY_KEYBOARD));
+        let res: Result<((), _), _> =
+            guard.with_restored(Duration::ZERO, Duration::ZERO, |_| Err(io::Error::other("boom")));
+        assert!(res.is_err());
+        assert_eq!(guard.modes(), ModeFlags::NONE);
+    }
+    let out_err = shared_err.0.lock().unwrap().all_output();
+    assert_eq!(count_substr(&out_err, "\x1b[<u"), 1);
+    assert_eq!(count_substr(&out_err, "\x1b[?1049l"), 1);
+
+    // Case C: with_restored closure panics and unwinds -> Drop emits zero duplicate teardown.
+    let shared_panic = SharedMock(Arc::new(Mutex::new(MockTty::new(80, 24))));
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut guard = TerminalGuard::new(shared_panic.clone());
+        guard.acquire().expect("acquire");
+        guard.add_modes(ModeFlags::ALT_SCREEN.union(ModeFlags::KITTY_KEYBOARD));
+        let _: Result<((), _), _> =
+            guard.with_restored(Duration::ZERO, Duration::ZERO, |_| panic!("editor panic"));
+    }));
+    assert!(unwind.is_err());
+    let out_panic = shared_panic.0.lock().unwrap().all_output();
+    assert_eq!(count_substr(&out_panic, "\x1b[<u"), 1);
+    assert_eq!(count_substr(&out_panic, "\x1b[?1049l"), 1);
+}
+
+#[test]
+fn session_re_enables_modify_other_keys_after_suspend_and_editor_lease() {
+    use std::time::Instant;
+
+    let env = MapEnv::from_pairs(&[("TERM", "xterm-256color")]);
+    let mut session = TtySession::new(MockTty::new(80, 24), &env, SessionOptions::default());
+    let t0 = Instant::now();
+
+    let count_in_output = |s: &TtySession<MockTty>, needle: &str| -> usize {
+        let bytes = s.guard().backend().all_output();
+        std::str::from_utf8(&bytes).unwrap().matches(needle).count()
+    };
+
+    // Initial startup: DA1 without Kitty activates modifyOtherKeys (\x1b[>4;2m).
+    session.start(&env).expect("start");
+    assert!(session.feed_bytes(b"\x1b[?62;4;52c", t0).expect("initial DA1").is_empty());
+    assert!(session.negotiator().modify_other_keys_active());
+    assert_eq!(count_in_output(&session, "\x1b[>4;2m"), 1);
+
+    // Suspend/resume tears down (\x1b[>4;0m), resets negotiator, re-probes, and re-enables on DA1.
+    session.suspend_and_resume(&env).expect("suspend/resume");
+    assert!(!session.negotiator().modify_other_keys_active());
+    assert_eq!(count_in_output(&session, "\x1b[>4;0m"), 1);
+    assert!(session.feed_bytes(b"\x1b[?62;4;52c", t0).expect("post-suspend DA1").is_empty());
+    assert!(session.negotiator().modify_other_keys_active());
+    assert_eq!(count_in_output(&session, "\x1b[>4;2m"), 2);
+
+    // External $EDITOR lease similarly re-enables modifyOtherKeys on DA1 after return.
+    session
+        .run_editor_command(&env, OsStr::new("vim"), &[OsString::from("draft.txt")])
+        .expect("editor lease");
+    assert!(!session.negotiator().modify_other_keys_active());
+    assert_eq!(count_in_output(&session, "\x1b[>4;0m"), 2);
+    assert!(session.feed_bytes(b"\x1b[?62;4;52c", t0).expect("post-editor DA1").is_empty());
+    assert!(session.negotiator().modify_other_keys_active());
+    assert_eq!(count_in_output(&session, "\x1b[>4;2m"), 3);
+
+    session.stop().expect("stop");
+    assert_eq!(count_in_output(&session, "\x1b[>4;0m"), 3);
 }
 
 #[cfg(unix)]

@@ -182,7 +182,11 @@ impl<B: TtyBackend> TtySession<B> {
     /// Suspend (`SIGTSTP`) and re-enter configured terminal modes upon `SIGCONT`.
     pub fn suspend_and_resume(&mut self, env: &impl EnvLookup) -> Result<ResumeOutcome, TtyError> {
         self.stdin_buffer.clear();
-        let outcome = self.guard.suspend_and_resume()?;
+        let res = self.guard.suspend_and_resume();
+        // Teardown ran before yielding; sync negotiator state whether suspend succeeded or failed
+        // so neither subsequent re-negotiation nor Drop/stop sees stale active flags.
+        self.negotiator.reset_after_teardown();
+        let outcome = res?;
         self.apply_enter_modes(env)?;
         Ok(outcome)
     }
@@ -195,7 +199,9 @@ impl<B: TtyBackend> TtySession<B> {
         args: &[OsString],
     ) -> Result<(ExitStatus, ResumeOutcome), TtyError> {
         self.stdin_buffer.clear();
-        let (status, outcome) = self.guard.run_editor_command(program, args)?;
+        let res = self.guard.run_editor_command(program, args);
+        self.negotiator.reset_after_teardown();
+        let (status, outcome) = res?;
         self.apply_enter_modes(env)?;
         Ok((status, outcome))
     }

@@ -403,6 +403,19 @@ impl KeyboardProtocolNegotiator {
         step
     }
 
+    /// Reset active protocol flags after an external teardown (such as suspend or `$EDITOR` lend)
+    /// already wrote `\x1b[<u`, `\x1b[>4;0m`, and OSC 7501 clear. Preserves `pending_da1` and the
+    /// latest `program_status` so restart negotiation handles stale DA1 replies and re-reports
+    /// status once re-confirmed.
+    pub fn reset_after_teardown(&mut self) {
+        self.kitty_active = false;
+        self.modify_other_keys_active = false;
+        self.keyboard_protocol_pushed = false;
+        self.program_status_supported = false;
+        self.program_status_query_pending = false;
+        self.clear_fragment();
+    }
+
     /// Build protocol teardown sequences (pop Kitty stack, disable modifyOtherKeys, clear OSC 7501).
     pub fn stop_sequences(&mut self) -> String {
         let mut out = String::new();

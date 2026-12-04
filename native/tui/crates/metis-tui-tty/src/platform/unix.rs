@@ -291,11 +291,19 @@ impl TtyBackend for UnixTty {
             if unsafe { libc::kill(0, libc::SIGTSTP) } != 0 {
                 Err(io::Error::last_os_error())
             } else {
-                // Wait for SIGCONT delivery; the process sleeps while stopped.
-                while !JOB_RESUMED.load(Ordering::Acquire) {
-                    std::thread::park_timeout(Duration::from_millis(5));
+                // Bounded wait: while stopped by the kernel the loop does not advance; if SIGTSTP
+                // is ignored (`SIG_IGN`) this returns `TimedOut` instead of hanging forever.
+                for _ in 0..1000 {
+                    if JOB_RESUMED.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::park_timeout(Duration::from_millis(1));
                 }
-                Ok(())
+                if JOB_RESUMED.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::from(io::ErrorKind::TimedOut))
+                }
             }
         };
 
@@ -313,22 +321,24 @@ impl TtyBackend for UnixTty {
 
         // Handle `bg` followed by `fg`: wait until our pgrp regains the controlling terminal.
         // SAFETY: `getpgrp` and `tcgetpgrp` are plain process-group queries.
-        let job_pgrp = unsafe { libc::getpgrp() };
-        loop {
-            let fg = unsafe { libc::tcgetpgrp(self.stdin_fd) };
-            if fg == job_pgrp {
-                break;
-            }
-            if fg == -1 {
-                let err = io::Error::last_os_error();
-                if matches!(
-                    err.raw_os_error(),
-                    Some(libc::ENOTTY | libc::EBADF | libc::EIO | libc::ENXIO)
-                ) {
-                    return Err(err);
+        if suspend_res.is_ok() {
+            let job_pgrp = unsafe { libc::getpgrp() };
+            loop {
+                let fg = unsafe { libc::tcgetpgrp(self.stdin_fd) };
+                if fg == job_pgrp {
+                    break;
                 }
+                if fg == -1 {
+                    let err = io::Error::last_os_error();
+                    if matches!(
+                        err.raw_os_error(),
+                        Some(libc::ENOTTY | libc::EBADF | libc::EIO | libc::ENXIO)
+                    ) {
+                        return Err(err);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
             }
-            std::thread::sleep(Duration::from_millis(25));
         }
 
         suspend_res

@@ -319,6 +319,10 @@ impl<B: TtyBackend> TerminalGuard<B> {
 
     /// Suspend (`Acquired -> Suspended -> Acquired`): restore TTY before `SIGTSTP`,
     /// re-acquire raw mode after `SIGCONT`, and signal a full redraw.
+    ///
+    /// Clears active mode tracking as soon as teardown sequences are written so a failed suspend,
+    /// failed re-acquire, or panic cannot double-emit `\x1b[<u` or `\x1b[?1049l`. Callers must
+    /// re-apply terminal modes after resuming.
     pub fn suspend_and_resume(&mut self) -> Result<ResumeOutcome, TtyError> {
         if self.state != TtyState::Acquired {
             return Err(TtyError::InvalidTransition { from: self.state, action: "suspend" });
@@ -328,6 +332,11 @@ impl<B: TtyBackend> TerminalGuard<B> {
         let teardown = format_teardown_sequence(saved_modes, &mut buf);
         if !teardown.is_empty() {
             self.backend.write_sync(teardown)?;
+        }
+        // Modes have now been torn down on the terminal; clear tracking before yielding.
+        self.modes = ModeFlags::NONE;
+        if self.sync_global {
+            GUARD_MODES.store(0, Ordering::Release);
         }
         self.backend.leave_raw_mode()?;
         self.state = TtyState::Suspended;
@@ -356,6 +365,9 @@ impl<B: TtyBackend> TerminalGuard<B> {
     /// Lend the TTY (`Acquired -> Lent -> Acquired`) to run a closure (e.g. external `$EDITOR`)
     /// with the terminal fully restored. Drains pending input first so late escape bytes do not
     /// leak into the child process.
+    ///
+    /// Clears active mode tracking incrementally as teardown writes succeed so failures or panics
+    /// inside `f` or `enter_raw_mode()` never double-emit teardown sequences in `Drop`.
     pub fn with_restored<T, F>(
         &mut self,
         drain_max: Duration,
@@ -376,11 +388,19 @@ impl<B: TtyBackend> TerminalGuard<B> {
         if !pre_seq.is_empty() {
             let _ = self.backend.write_sync(pre_seq);
         }
+        self.modes = saved_modes.difference(pre_flags);
+        if self.sync_global {
+            GUARD_MODES.store(self.modes.bits(), Ordering::Release);
+        }
         if !drain_max.is_zero() {
             let _ = self.backend.drain_input(drain_max, drain_idle);
         }
-        if saved_modes.contains(ModeFlags::ALT_SCREEN) {
+        if self.modes.contains(ModeFlags::ALT_SCREEN) {
             let _ = self.backend.write_sync(b"\x1b[?1049l\x1b[?25h");
+        }
+        self.modes = ModeFlags::NONE;
+        if self.sync_global {
+            GUARD_MODES.store(0, Ordering::Release);
         }
         self.backend.leave_raw_mode()?;
         self.state = TtyState::Lent;

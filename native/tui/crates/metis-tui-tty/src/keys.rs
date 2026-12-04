@@ -291,6 +291,13 @@ fn parse_u32_digits(s: &str) -> Option<u32> {
     (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<u32>().ok())?
 }
 
+/// Parse a Unicode scalar / Kitty codepoint (`<= 0x10_FFFF`) so values can never wrap negative
+/// when converted to `i32` and collide with internal negative functional-key sentinels.
+fn parse_codepoint_digits(s: &str) -> Option<i32> {
+    let val = parse_u32_digits(s)?;
+    (val <= 0x10_FFFF).then_some(val as i32)
+}
+
 fn parse_mod_and_event(part: &str) -> Option<(u32, KeyEventType)> {
     let (mod_str, ev_str) = match part.split_once(':') {
         Some((m, e)) => (m, Some(e)),
@@ -318,14 +325,14 @@ pub fn parse_kitty_sequence(data: &str) -> Option<ParsedKittySequence> {
                 None => (body, None),
             };
             let mut cp_fields = cp_part.split(':');
-            let codepoint = parse_u32_digits(cp_fields.next()?)? as i32;
+            let codepoint = parse_codepoint_digits(cp_fields.next()?)?;
             let shifted_key = match cp_fields.next() {
                 None | Some("") => None,
-                Some(s) => Some(parse_u32_digits(s)? as i32),
+                Some(s) => Some(parse_codepoint_digits(s)?),
             };
             let base_layout_key = match cp_fields.next() {
                 None => None,
-                Some(s) => Some(parse_u32_digits(s)? as i32),
+                Some(s) => Some(parse_codepoint_digits(s)?),
             };
             if cp_fields.next().is_some() {
                 return None;
@@ -437,7 +444,7 @@ fn parse_modify_other_keys(data: &str) -> Option<ParsedModifyOtherKeys> {
     let body = data.strip_prefix("\x1b[27;")?.strip_suffix('~')?;
     let (mod_str, cp_str) = body.split_once(';')?;
     let mod_val = parse_u32_digits(mod_str)?;
-    let codepoint = parse_u32_digits(cp_str)? as i32;
+    let codepoint = parse_codepoint_digits(cp_str)?;
     Some(ParsedModifyOtherKeys {
         codepoint,
         modifier: mod_val.saturating_sub(1),

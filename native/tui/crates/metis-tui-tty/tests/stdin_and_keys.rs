@@ -360,3 +360,28 @@ fn keys_windows_terminal_bs_heuristic_and_mode_aware_legacy_sequences() {
     assert_eq!(normalize_native_shift_enter("\x1b\r", true, true), "\x1b[13;2u");
     assert_eq!(normalize_native_shift_enter("\r", true, false), "\r");
 }
+
+#[test]
+fn keys_rejects_out_of_range_codepoints_without_negative_sentinel_wraparound() {
+    let kitty = KeyContext::new(true, false);
+    let legacy = KeyContext::new(false, false);
+
+    // 4294967295 (u32::MAX) would wrap to -1 (CP_UP) if cast unchecked to i32.
+    let bad_sequences = [
+        "\x1b[4294967295u",
+        "\x1b[4294967294u",
+        "\x1b[2147483648u",
+        "\x1b[1114112u",
+        "\x1b[97:4294967295;2u",
+        "\x1b[1089::4294967295;5u",
+        "\x1b[27;1;4294967295~",
+        "\x1b[27;5;4294967295~",
+    ];
+    for seq in bad_sequences {
+        assert_eq!(parse_kitty_sequence(seq), None, "must reject {seq:?}");
+        assert_eq!(parse_key(seq, kitty), None, "must not parse {seq:?}");
+        assert_eq!(parse_key(seq, legacy), None, "must not parse {seq:?}");
+        assert!(!matches_key(seq, "up", kitty), "{seq:?} must never masquerade as up");
+        assert!(!matches_key(seq, "up", legacy), "{seq:?} must never masquerade as up");
+    }
+}
