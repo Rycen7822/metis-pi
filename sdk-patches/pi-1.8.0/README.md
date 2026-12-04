@@ -37,7 +37,7 @@
 | `0033` | 实时 cache-miss 通知从尾部查看元数据，不复制整份历史；统计和历史通知仍用完整扫描。 |
 | `0035` | 全屏历史转录卡片离屏脱水为 `{ entryId, cachedHeight }` 轻量占位，滚动回视口或搜索时按需经 `getEntryForScan` 懒水合；保留最新活跃尾部与原交互契约。 |
 | `0036` | 向扩展暴露 `releaseArchivedToolResults`，允许 `condense` 释放宿主 `Agent.state.messages` 中已持久归档的原始 `toolResult` 正文，不修改磁盘 JSONL。 |
-| `0037` | 抽出无 `pi-tui` 依赖的 `cli/runtime-bootstrap.ts` 与 `modes/native-host/index.ts`，支持 `native-host` 启动前 trust/resume/cwd 交互与 `prepareSessionRestore(false)`。 |
+| `0037` | 抽出无 `pi-tui` 依赖的 `cli/runtime-bootstrap.ts` 与 `modes/native-host/index.ts`，支持启动前交互与 `prepareSessionRestore(false)`。 |
 | `0038` | 向 `SessionManager` / `SessionEntryStore` 提供有界历史分页只读视图、冷记录字节切片读与持久写入后的权威 `onEntryAppended` 通知。 |
 | `0039` | 支持 `ExtensionMode = "native-ui"`，提供零 `pi-tui` 顶层导入的 `./headless` 与 `./native-host` 出口，并按需延迟加载互动渲染器。 |
 
