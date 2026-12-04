@@ -3,25 +3,52 @@
 // Local changes use Metis TOML and the host ModelRuntime. See METIS.md.
 
 
+import { createRequire } from "node:module";
 import type { Model, Api } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import {
 	getAgentDir,
 	convertToLlm,
-	getMarkdownTheme,
 } from "@earendil-works/pi-coding-agent";
-import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type, type TSchema } from "typebox";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { isMetisConfigTable, readMetisConfig } from "../configuration/store.ts";
-import { toolGutter } from "../presentation/components/tool-layout.ts";
 import { createRecallRequest } from "./context.ts";
 import { searchFiles, searchLines } from "./search.ts";
 import { loadQueryHistory } from "./query-history.ts";
 import { recallScope, searchRecall } from "./runtime.ts";
 import { safeText } from "../presentation/terminal-text.ts";
+
+let cachedRecallUi:
+	| {
+			getMarkdownTheme: (typeof import("@earendil-works/pi-coding-agent"))["getMarkdownTheme"];
+			Container: (typeof import("@earendil-works/pi-tui"))["Container"];
+			Markdown: (typeof import("@earendil-works/pi-tui"))["Markdown"];
+			Spacer: (typeof import("@earendil-works/pi-tui"))["Spacer"];
+			Text: (typeof import("@earendil-works/pi-tui"))["Text"];
+			toolGutter: (typeof import("../presentation/components/tool-layout.ts"))["toolGutter"];
+	  }
+	| undefined;
+
+function loadRecallUiSync() {
+	if (!cachedRecallUi) {
+		const req = createRequire(import.meta.url);
+		const codingAgent = req("@earendil-works/pi-coding-agent") as typeof import("@earendil-works/pi-coding-agent");
+		const tui = req("@earendil-works/pi-tui") as typeof import("@earendil-works/pi-tui");
+		const layout = req("../presentation/components/tool-layout.ts") as typeof import("../presentation/components/tool-layout.ts");
+		cachedRecallUi = {
+			getMarkdownTheme: codingAgent.getMarkdownTheme,
+			Container: tui.Container,
+			Markdown: tui.Markdown,
+			Spacer: tui.Spacer,
+			Text: tui.Text,
+			toolGutter: layout.toolGutter,
+		};
+	}
+	return cachedRecallUi;
+}
 
 
 function resolveQueryModel(ctx: ExtensionContext): Model<Api> | undefined {
@@ -117,7 +144,7 @@ export default function sessionRecallExtension(pi: ExtensionAPI, options: {
 } = {}) {
 	const registerTool = <T extends TSchema, D = unknown>(action: string, tool: ToolDefinition<T, D>) => {
 		const result = tool.renderResult;
-		if (result) tool.renderResult = (value, options, theme, context) => toolGutter(result(value, options, theme, context), theme);
+		if (result) tool.renderResult = (value, options, theme, context) => loadRecallUiSync().toolGutter(result(value, options, theme, context), theme);
 		if (options.registerTool) options.registerTool(action, tool);
 		else pi.registerTool(tool);
 	};
@@ -139,6 +166,7 @@ export default function sessionRecallExtension(pi: ExtensionAPI, options: {
 			`Returns up to ${MAX_SEARCH_RESULTS} readable results and discloses omitted matches; refine the query if limited. ` +
 			`After finding a likely session, use ${queryName} for semantic questions.`,
 		renderResult: (result, options, theme) => {
+			const { Container, Markdown, Spacer, Text, getMarkdownTheme } = loadRecallUiSync();
 			const container = new Container();
 			const text = result.content?.[0]?.type === "text" ? result.content[0].text : "";
 			const details = result.details as { matchCount?: number; totalMatches?: number; query?: string; error?: boolean; mode?: string } | undefined;
@@ -318,6 +346,7 @@ export default function sessionRecallExtension(pi: ExtensionAPI, options: {
 			"or when you already have a session path (e.g., from a handoff). " +
 			"Sends the conversation and tool calls, without assistant thinking or tool output, to an LLM for analysis.",
 		renderResult: (result, options, theme) => {
+			const { Container, Markdown, Spacer, Text, getMarkdownTheme } = loadRecallUiSync();
 			const container = new Container();
 			const text = result.content?.[0]?.type === "text" ? result.content[0].text : "";
 			const match = text.match(/\*\*Query:\*\* (.+?)\n\n---\n\n([\s\S]+)/);
