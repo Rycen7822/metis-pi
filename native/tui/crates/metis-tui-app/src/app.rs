@@ -20,23 +20,29 @@ use metis_tui_tty::keys::{KeyContext, decode_printable_key, is_key_release, matc
 use metis_tui_tty::mouse::{MouseAction, MouseButton, MouseEvent, WheelScrollAccelerator, WheelScrollLines, parse_mouse_event};
 use metis_tui_tty::paste_burst::{CharDecision, FlushResult, PasteBurst};
 use metis_tui_tty::platform::{NativeTty, TtyBackend, parse_editor_argv};
+use metis_tui_tty::protocol::CELL_PIXEL_SIZE_QUERY;
 use metis_tui_tty::stdin_buffer::StdinEvent;
 use metis_tui_tty::writer::{EnvLookup, ProcessEnv};
 use metis_tui_tty::{SessionOptions, TtySession};
+use metis_tui_visual::{
+    CLIPBOARD_SINK_ENV, CellDimensions, ClipboardEnv, ClipboardError, ClipboardSession,
+    KittyImageCache, OSC52_MAX_RAW_BYTES, Osc52Target, PastedImageFile, format_osc52,
+    parse_csi_16t_response, write_atomic_sink,
+};
 use tokio::sync::mpsc;
 
 use crate::backend::{BackendError, BackendLaunchConfig, BackendSupervisor};
 use crate::cli::{ENV_METIS_RELEASE, PairedCommand, exit_dump_enabled};
 use crate::composer::{Composer, EnterOutcome};
-use crate::history::{DocStore, PageDirection};
+use crate::history::{DocStore, EntryImage, EntryKind, PageDirection};
 use crate::ipc::{IpcClient, IpcEndpoint, IpcEvent};
 use crate::layout::{FrameGeometry, LayoutConfig, MouseSelectionState, RenderedFrame, render_fullscreen_frame};
 use crate::modals::{BootDecisionModal, DecisionModal, FocusTarget, LoginModal, ModalStack};
 use crate::store::{AppStore, StoreEffect};
 
-pub const ENV_METIS_CLIPBOARD_SINK: &str = "METIS_CLIPBOARD_SINK";
+pub const ENV_METIS_CLIPBOARD_SINK: &str = CLIPBOARD_SINK_ENV;
 /// Hard raw payload cap for OSC 52 clipboard writes to prevent flooding terminals.
-pub const MAX_OSC52_RAW_BYTES: usize = 100 * 1024;
+pub const MAX_OSC52_RAW_BYTES: usize = OSC52_MAX_RAW_BYTES;
 const DOUBLE_CTRL_C_WINDOW: Duration = Duration::from_millis(1500);
 const WORKING_TICK_INTERVAL: Duration = Duration::from_millis(80);
 const EXIT_DUMP_MAX_LINES: usize = 500;
@@ -48,8 +54,29 @@ pub enum AppCommand {
     OpenExternalEditor,
     Suspend,
     CopyToClipboard(String),
+    PasteFromClipboard,
+    WriteTerminalRaw(String),
     SetTitle(String),
     Quit { exit_dump: bool },
+}
+
+/// Detect whether the active terminal supports Kitty graphics protocol.
+pub fn detect_kitty_graphics(env: &impl EnvLookup) -> bool {
+    if let Some(val) = env.get("METIS_KITTY_GRAPHICS") {
+        return matches!(val.as_str(), "1" | "true" | "on");
+    }
+    if env.get("KITTY_WINDOW_ID").is_some()
+        || env.get("GHOSTTY_RESOURCES_DIR").is_some()
+        || env.get("WEZTERM_PANE").is_some()
+    {
+        return true;
+    }
+    let term_prog = env.get("TERM_PROGRAM").unwrap_or_default().to_ascii_lowercase();
+    if matches!(term_prog.as_str(), "kitty" | "ghostty" | "wezterm") {
+        return true;
+    }
+    let term = env.get("TERM").unwrap_or_default().to_ascii_lowercase();
+    term.contains("kitty") || term.contains("ghostty")
 }
 
 /// Complete, testable TUI state machine decoupled from OS TTY and socket handles.
@@ -58,6 +85,7 @@ pub struct AppState {
     pub composer: Composer,
     pub modals: ModalStack,
     pub selection: MouseSelectionState,
+    pub kitty_cache: KittyImageCache,
     pub theme: Theme,
     pub layout_cfg: LayoutConfig,
     pub cwd_display: String,
@@ -69,7 +97,7 @@ pub struct AppState {
     pub last_total_rows: usize,
     last_ctrl_c_at: Option<Instant>,
     started_at: Instant,
-    pending_prompt: Option<(String, String)>,
+    pending_prompt: Option<(String, String, Vec<PastedImageFile>)>,
     req_seq: u64,
 }
 
@@ -80,6 +108,7 @@ impl AppState {
             composer: Composer::new(),
             modals: ModalStack::default(),
             selection: MouseSelectionState::default(),
+            kitty_cache: KittyImageCache::default(),
             theme: Theme::metis_default(),
             layout_cfg: LayoutConfig::default(),
             cwd_display,
@@ -93,6 +122,21 @@ impl AppState {
             pending_prompt: None,
             req_seq: 1,
         }
+    }
+
+    /// Update terminal cell pixel dimensions from a `CSI 16 t` response.
+    pub fn update_cell_dimensions(&mut self, dims: CellDimensions) {
+        self.store.doc.set_cell_dims(dims);
+    }
+
+    /// Attach a clipboard-pasted PNG image file to the active Composer draft.
+    pub fn attach_pasted_image(&mut self, file: PastedImageFile) {
+        let msg = format!(
+            "Attached image ({}x{}, {} bytes)",
+            file.dimensions.width_px, file.dimensions.height_px, file.byte_len
+        );
+        self.composer.attach_image(file);
+        self.store.push_notification(NotifyLevel::Info, msg);
     }
 
     pub fn next_req_id(&mut self, prefix: &str) -> String {
@@ -137,6 +181,7 @@ impl AppState {
             &self.composer,
             &self.modals,
             &self.selection,
+            &mut self.kitty_cache,
             &self.theme,
             &self.layout_cfg,
             &self.cwd_display,
@@ -156,7 +201,11 @@ impl AppState {
         emitter: &DiffEmitter,
     ) -> (CellBuffer, String) {
         let rendered = self.render_frame(cols, rows);
-        let mut ansi = emitter.emit(prev, &rendered.buffer);
+        let mut ansi = String::new();
+        if !rendered.kitty_deletions.is_empty() {
+            ansi.push_str(&rendered.kitty_deletions);
+        }
+        ansi.push_str(&emitter.emit(prev, &rendered.buffer));
         if let Some((cx, cy)) = rendered.geometry.hardware_cursor {
             use std::fmt::Write as _;
             let _ = write!(ansi, "\x1b[{};{}H\x1b[?25h", cy + 1, cx + 1);
@@ -257,17 +306,38 @@ impl AppState {
                 }
                 StoreEffect::HandleTurnAck { request_id, ack } => {
                     let matched = match (&self.pending_prompt, request_id.as_deref()) {
-                        (Some((pending_id, _)), Some(rid)) => pending_id == rid,
+                        (Some((pending_id, _, _)), Some(rid)) => pending_id == rid,
                         (Some(_), None) => true,
                         (None, _) => false,
                     };
                     if matched {
-                        let (req_id, submitted) = self.pending_prompt.take().unwrap();
+                        let (req_id, submitted, attached) = self.pending_prompt.take().unwrap();
                         match ack.disposition {
                             TurnDisposition::Started | TurnDisposition::Queued | TurnDisposition::Handled => {
                                 self.composer.reset_after_submit(&submitted);
                                 if ack.disposition == TurnDisposition::Started {
-                                    self.store.record_user_prompt(format!("local-{req_id}"), submitted);
+                                    let entry_id = format!("local-{req_id}");
+                                    let entry_images: Vec<EntryImage> = attached
+                                        .into_iter()
+                                        .map(|img| {
+                                            let raw = fs::read(&img.path).ok();
+                                            let id = self.store.doc.allocate_image_id();
+                                            EntryImage::from_raw(
+                                                id,
+                                                "image/png".to_string(),
+                                                Some(img.path.display().to_string()),
+                                                raw.as_deref(),
+                                            )
+                                        })
+                                        .collect();
+                                    self.store.doc.push_local_entry_with_images(
+                                        entry_id,
+                                        EntryKind::User,
+                                        submitted,
+                                        entry_images,
+                                        false,
+                                    );
+                                    self.store.doc.jump_to_bottom();
                                 }
                             }
                             TurnDisposition::Error | TurnDisposition::Unknown(_) => {
@@ -429,6 +499,9 @@ impl AppState {
                 if visible { "Thinking visible" } else { "Thinking hidden" },
             );
             return Vec::new();
+        }
+        if matches_key(seq, "ctrl+v", ctx) || matches_key(seq, "alt+v", ctx) {
+            return vec![AppCommand::PasteFromClipboard];
         }
         if matches_key(seq, "ctrl+g", ctx) {
             return vec![AppCommand::OpenExternalEditor];
@@ -759,7 +832,8 @@ impl AppState {
                 EnterOutcome::InsertedNewline => return Vec::new(),
                 EnterOutcome::Submit(text) => {
                     let trimmed = text.trim();
-                    if trimmed.is_empty() {
+                    let attached_refs = self.composer.build_attachment_refs();
+                    if trimmed.is_empty() && attached_refs.is_empty() {
                         return Vec::new();
                     }
                     if matches!(trimmed, "/quit" | "/exit") {
@@ -776,13 +850,14 @@ impl AppState {
                         return Vec::new();
                     }
                     let req_id = self.next_req_id("turn");
-                    self.pending_prompt = Some((req_id.clone(), text.clone()));
+                    let attached_files = self.composer.attached_images().to_vec();
+                    self.pending_prompt = Some((req_id.clone(), text.clone(), attached_files));
                     return vec![AppCommand::SendEnvelope(Box::new(WireEnvelope::control(
                         Some(req_id),
                         None,
                         Message::TurnPrompt(TurnPromptPayload {
                             text,
-                            images: Vec::new(),
+                            images: attached_refs,
                             expand_templates: None,
                         }),
                     )))];
@@ -936,7 +1011,8 @@ fn extract_plain_char(seq: &str) -> Option<char> {
     if ch.is_control() { None } else { Some(ch) }
 }
 
-/// Write copied text atomically to `METIS_CLIPBOARD_SINK` (if set) or bounded OSC 52 (`<= 100 KiB`).
+/// Write copied text atomically to `METIS_CLIPBOARD_SINK` (if set) or bounded OSC 52 (`<= 100 KiB`)
+/// via `metis_tui_visual::clipboard`.
 pub fn copy_to_clipboard(
     text: &str,
     env: &impl EnvLookup,
@@ -945,75 +1021,26 @@ pub fn copy_to_clipboard(
     if let Some(sink_path) = env.get(ENV_METIS_CLIPBOARD_SINK)
         && !sink_path.trim().is_empty()
     {
-        return write_file_atomic(std::path::Path::new(&sink_path), text.as_bytes());
+        return write_atomic_sink(std::path::Path::new(&sink_path), text).map_err(clipboard_err_to_io);
     }
-    if text.len() > MAX_OSC52_RAW_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "OSC 52 clipboard payload exceeds {} KiB limit ({} bytes)",
-                MAX_OSC52_RAW_BYTES / 1024,
-                text.len()
-            ),
-        ));
-    }
-    let b64 = encode_base64_std(text.as_bytes());
-    let seq = if env.get("TMUX").is_some() {
-        format!("\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\")
+    let target = if env.get("TMUX").is_some() {
+        Osc52Target::TmuxPassthrough
+    } else if env.get("STY").is_some() {
+        Osc52Target::ScreenPassthrough
     } else {
-        format!("\x1b]52;c;{b64}\x07")
+        Osc52Target::Direct
     };
+    let seq = format_osc52(text, target).map_err(clipboard_err_to_io)?;
     write_raw(seq.as_bytes())
 }
 
-fn write_file_atomic(dest: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
-    let name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("clipboard");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = parent.join(format!(".{name}.{}.{nanos:x}.tmp", std::process::id()));
-    let write_res = write_private_temp(&tmp, bytes);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn encode_base64_std(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((triple >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(triple & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
+fn clipboard_err_to_io(err: ClipboardError) -> io::Error {
+    let kind = match err {
+        ClipboardError::PayloadTooLarge { .. } => io::ErrorKind::InvalidInput,
+        ClipboardError::Unavailable(_) => io::ErrorKind::Unsupported,
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, err.to_string())
 }
 
 /// Pause gate ensuring the blocking stdin reader thread is NOT reading when the TTY is lent to `$EDITOR` or `Ctrl+Z`.
@@ -1072,8 +1099,11 @@ pub async fn run_tui(
 
     let mut tty = TtySession::new(native_tty, &env, SessionOptions::default()).with_global_panic_restore();
     tty.start(&env)?;
+    let _ = tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
 
     let mut state = AppState::new(cwd.display().to_string(), exit_dump_enabled(&env));
+    state.store.doc.set_kitty_graphics(detect_kitty_graphics(&env));
+    let mut clipboard = ClipboardSession::new(ClipboardEnv::detect());
     let hello = state.build_hello_envelope(release);
     ipc.send_control(hello.id.clone(), hello.message).await?;
 
@@ -1112,17 +1142,29 @@ pub async fn run_tui(
                 let ts = Instant::now();
                 let events = tty.feed_bytes(&bytes, ts)?;
                 let cmds = process_stdin_events(&mut state, events, tty.key_context(), &mut wheel, &mut paste_burst, ts);
-                execute_commands(&mut state, cmds, &ipc, &mut tty, &env, &pause_gate, &mut prev_frame, &mut size)?;
+                execute_commands(&mut state, cmds, &ipc, &mut tty, &mut clipboard, &env, &pause_gate, &mut prev_frame, &mut size)?;
                 tty.pacer_mut().request_immediate(Instant::now());
             }
             Some(ev) = ipc.recv() => {
                 match ev {
                     IpcEvent::Envelope(env_msg) => {
                         let cmds = state.handle_host_envelope(*env_msg);
-                        execute_commands(&mut state, cmds, &ipc, &mut tty, &env, &pause_gate, &mut prev_frame, &mut size)?;
+                        execute_commands(&mut state, cmds, &ipc, &mut tty, &mut clipboard, &env, &pause_gate, &mut prev_frame, &mut size)?;
                         tty.pacer_mut().schedule(Instant::now());
                     }
-                    IpcEvent::Binary(_) => {}
+                    IpcEvent::Binary(bin) => {
+                        if bin.kind == metis_tui_protocol::BinaryBlobKind::Image
+                            && let Some(last_id) = state.store.doc.entries().last().map(|e| e.id.clone())
+                        {
+                            let _ = state.store.doc.attach_image_to_entry(
+                                &last_id,
+                                "image/png".into(),
+                                None,
+                                Some(&bin.payload),
+                            );
+                            tty.pacer_mut().schedule(Instant::now());
+                        }
+                    }
                     IpcEvent::ProtocolError(msg) => {
                         state.store.push_notification(NotifyLevel::Error, format!("Protocol error: {msg}"));
                         tty.pacer_mut().schedule(Instant::now());
@@ -1142,8 +1184,9 @@ pub async fn run_tui(
                 {
                     size = new_size;
                     prev_frame = None;
+                    let _ = tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
                     let cmds = state.handle_resize();
-                    execute_commands(&mut state, cmds, &ipc, &mut tty, &env, &pause_gate, &mut prev_frame, &mut size)?;
+                    execute_commands(&mut state, cmds, &ipc, &mut tty, &mut clipboard, &env, &pause_gate, &mut prev_frame, &mut size)?;
                     tty.pacer_mut().request_immediate(Instant::now());
                 }
                 #[cfg(windows)]
@@ -1152,8 +1195,9 @@ pub async fn run_tui(
                 {
                     size = new_size;
                     prev_frame = None;
+                    let _ = tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
                     let cmds = state.handle_resize();
-                    execute_commands(&mut state, cmds, &ipc, &mut tty, &env, &pause_gate, &mut prev_frame, &mut size)?;
+                    execute_commands(&mut state, cmds, &ipc, &mut tty, &mut clipboard, &env, &pause_gate, &mut prev_frame, &mut size)?;
                     tty.pacer_mut().request_immediate(Instant::now());
                 }
 
@@ -1170,19 +1214,19 @@ pub async fn run_tui(
         let timed_events = tty.tick_timeouts(ts)?;
         if !timed_events.is_empty() {
             let cmds = process_stdin_events(&mut state, timed_events, tty.key_context(), &mut wheel, &mut paste_burst, ts);
-            execute_commands(&mut state, cmds, &ipc, &mut tty, &env, &pause_gate, &mut prev_frame, &mut size)?;
+            execute_commands(&mut state, cmds, &ipc, &mut tty, &mut clipboard, &env, &pause_gate, &mut prev_frame, &mut size)?;
             tty.pacer_mut().request_immediate(Instant::now());
         }
         match paste_burst.flush_if_due(ts) {
             FlushResult::Paste(text) => {
                 let cmds = state.handle_paste(&text);
-                execute_commands(&mut state, cmds, &ipc, &mut tty, &env, &pause_gate, &mut prev_frame, &mut size)?;
+                execute_commands(&mut state, cmds, &ipc, &mut tty, &mut clipboard, &env, &pause_gate, &mut prev_frame, &mut size)?;
                 tty.pacer_mut().request_immediate(Instant::now());
             }
             FlushResult::Typed(ch) => {
                 let s = ch.to_string();
                 let cmds = state.handle_key_sequence(&s, tty.key_context(), ts);
-                execute_commands(&mut state, cmds, &ipc, &mut tty, &env, &pause_gate, &mut prev_frame, &mut size)?;
+                execute_commands(&mut state, cmds, &ipc, &mut tty, &mut clipboard, &env, &pause_gate, &mut prev_frame, &mut size)?;
                 tty.pacer_mut().request_immediate(Instant::now());
             }
             FlushResult::None => {}
@@ -1208,6 +1252,12 @@ pub async fn run_tui(
     } else {
         None
     };
+
+    // Clean up uploaded Kitty graphics and temporary pasted image files on exit.
+    if !state.kitty_cache.is_empty() {
+        let _ = tty.write_raw(state.kitty_cache.clear_all().as_bytes());
+    }
+    clipboard.pasted_images().cleanup();
 
     // Restore user's terminal immediately before waiting on bounded backend settle so user is never trapped.
     let _ = tty.stop();
@@ -1241,6 +1291,10 @@ pub fn process_stdin_events(
                 cmds.extend(state.handle_paste(&text));
             }
             StdinEvent::Data(seq) => {
+                if let Some(cell_dims) = parse_csi_16t_response(&seq) {
+                    state.update_cell_dimensions(cell_dims);
+                    continue;
+                }
                 if let Some(mouse) = parse_mouse_event(&seq) {
                     cmds.extend(state.handle_mouse(mouse, wheel, now));
                     continue;
@@ -1307,6 +1361,7 @@ fn execute_commands(
     cmds: Vec<AppCommand>,
     ipc: &IpcClient,
     tty: &mut TtySession<NativeTty>,
+    clipboard: &mut ClipboardSession,
     env: &impl EnvLookup,
     pause_gate: &StdinPauseGate,
     prev_frame: &mut Option<CellBuffer>,
@@ -1320,17 +1375,48 @@ fn execute_commands(
             AppCommand::SetTitle(title) => {
                 let _ = tty.set_title(&title);
             }
+            AppCommand::WriteTerminalRaw(raw) => {
+                let _ = tty.write_raw(raw.as_bytes());
+            }
             AppCommand::CopyToClipboard(text) => {
-                let mut write_raw = |bytes: &[u8]| tty.write_frame(bytes);
-                if let Err(err) = copy_to_clipboard(&text, env, &mut write_raw) {
-                    state.store.push_notification(NotifyLevel::Warning, format!("Clipboard skipped: {err}"));
+                if let Err(err) = clipboard.copy_text(&text) {
+                    let mut write_raw = |bytes: &[u8]| tty.write_raw(bytes);
+                    if let Err(fb_err) = copy_to_clipboard(&text, env, &mut write_raw) {
+                        state.store.push_notification(
+                            NotifyLevel::Warning,
+                            format!("Clipboard failed ({err}); OSC 52 fallback skipped: {fb_err}"),
+                        );
+                    }
                 }
             }
+            AppCommand::PasteFromClipboard => match clipboard.paste_image() {
+                Ok(pasted) => state.attach_pasted_image(pasted),
+                Err(_) => match clipboard.paste_text() {
+                    Ok(text) if !text.is_empty() => {
+                        let follow = state.handle_paste(&text);
+                        for next in follow {
+                            if let AppCommand::SendEnvelope(env_msg) = next {
+                                let _ = ipc.try_send_envelope(*env_msg);
+                            }
+                        }
+                    }
+                    Ok(_) | Err(ClipboardError::NoContent) => {
+                        state.store.push_notification(NotifyLevel::Info, "Clipboard is empty");
+                    }
+                    Err(err) => {
+                        state.store.push_notification(
+                            NotifyLevel::Warning,
+                            format!("Clipboard paste unavailable: {err}"),
+                        );
+                    }
+                },
+            },
             AppCommand::OpenExternalEditor => {
                 pause_gate.pause_and_wait();
                 let res = run_external_editor_lease(state, tty, env);
                 pause_gate.resume();
                 *prev_frame = None;
+                let _ = tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
                 if let Ok(new_size) = res {
                     *size = new_size;
                 }
@@ -1340,6 +1426,7 @@ fn execute_commands(
                 let outcome = tty.suspend_and_resume(env);
                 pause_gate.resume();
                 *prev_frame = None;
+                let _ = tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
                 match outcome {
                     Ok(resumed) => *size = resumed.size,
                     Err(err) => state

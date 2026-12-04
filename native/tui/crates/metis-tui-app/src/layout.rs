@@ -6,9 +6,12 @@ use std::time::{Duration, Instant};
 
 use metis_tui_protocol::{BootDecisionKind, DecisionKind, NotifyLevel};
 use metis_tui_render::{
-    CellBuffer, Color, CopySpanKind, MarkdownOptions, NoopMarkdownHooks, Rect, SelectionExtractor,
+    CellBuffer, Color, CopySpanKind, MarkdownOptions, Rect, SelectionExtractor,
     SelectionHighlight, SelectionPoint, SelectionRange, StyledRow, StyledSpan, Theme, ThemeToken,
     display_width, render_markdown, truncate_to_width as render_truncate_to_width,
+};
+use metis_tui_visual::{
+    KittyImageCache, VisualMarkdownHooks, apply_kitty_slots_with_occlusion, compute_vertical_crop,
 };
 
 fn truncate_to_width(text: &str, max_width: usize) -> String {
@@ -182,6 +185,7 @@ pub struct RenderedFrame {
     pub transcript_rows: Vec<StyledRow>,
     pub visible_entry_range: std::ops::Range<usize>,
     pub total_transcript_rows: usize,
+    pub kitty_deletions: String,
 }
 
 /// Render the full fullscreen TUI frame into a `CellBuffer`.
@@ -193,6 +197,7 @@ pub fn render_fullscreen_frame(
     composer: &Composer,
     modals: &ModalStack,
     selection: &MouseSelectionState,
+    kitty_cache: &mut KittyImageCache,
     theme: &Theme,
     cfg: &LayoutConfig,
     cwd_display: &str,
@@ -216,6 +221,7 @@ pub fn render_fullscreen_frame(
     let disconnected_h: u16 = u16::from(store.connection.is_disconnected());
     let toast_h: u16 = u16::from(!store.notifications.is_empty());
     let queue_h: u16 = u16::from(!store.pending_steering.is_empty() || !store.pending_follow_up.is_empty());
+    let attach_h: u16 = u16::from(!composer.attached_images().is_empty());
     let working_h: u16 = u16::from(store.active_run_id.is_some() || store.working.visible);
     let above_widget_h: u16 = store
         .widgets_above
@@ -234,6 +240,7 @@ pub fn render_fullscreen_frame(
     let raw_dock_h = disconnected_h
         + toast_h
         + queue_h
+        + attach_h
         + working_h
         + above_widget_h
         + composer_box_h
@@ -387,6 +394,25 @@ pub fn render_fullscreen_frame(
         y += 1;
     }
 
+    if attach_h > 0 && y < dock.bottom() {
+        let badges: Vec<String> = composer
+            .attached_images()
+            .iter()
+            .enumerate()
+            .map(|(i, img)| format!("[image #{} {}x{}]", i + 1, img.dimensions.width_px, img.dimensions.height_px))
+            .collect();
+        let line = format!("Attached: {}", badges.join(" "));
+        buf.write_str(
+            content_x,
+            y,
+            content.right(),
+            &truncate_to_width(&line, usize::from(content_w)),
+            theme.fg(ThemeToken::Accent),
+            None,
+        );
+        y += 1;
+    }
+
     if working_h > 0 && y < dock.bottom() {
         let spin = SPINNER_FRAMES[store.working.frame % SPINNER_FRAMES.len()];
         let label = if store.stopping_run {
@@ -483,26 +509,70 @@ pub fn render_fullscreen_frame(
     paint_footer(&mut buf, footer, store, cwd_display, theme);
 
     // 5. Floating Autocomplete popup anchored directly above Composer.
+    let mut overlay_rects: Vec<Rect> = Vec::new();
     if !modals.has_blocking_modal()
         && modals.overlays.is_empty()
         && let Some(menu) = &composer.autocomplete
+        && let Some(r) = paint_autocomplete(&mut buf, composer_box, menu, theme)
     {
-        paint_autocomplete(&mut buf, composer_box, menu, theme);
+        overlay_rects.push(r);
     }
 
     // 6. Floating overlay / modal stack (strict focus priority order).
     if let Some(overlay) = modals.overlays.last() {
-        paint_overlay(&mut buf, content, overlay, theme);
+        overlay_rects.push(paint_overlay(&mut buf, content, overlay, theme));
     }
     if let Some(decision) = modals.active_decision() {
-        paint_decision_modal(&mut buf, content, decision, theme);
+        overlay_rects.push(paint_decision_modal(&mut buf, content, decision, theme));
     }
     if let Some(login) = &modals.login {
-        paint_login_modal(&mut buf, content, login, theme);
+        overlay_rects.push(paint_login_modal(&mut buf, content, login, theme));
     }
     if let Some(boot) = &modals.boot {
-        paint_boot_modal(&mut buf, content, boot, theme);
+        overlay_rects.push(paint_boot_modal(&mut buf, content, boot, theme));
     }
+
+    // 7. Prepare Kitty image slots with viewport top/bottom cropping & overlay occlusion stripping.
+    let mut prepared_slots = Vec::new();
+    let mut visible_ids = Vec::new();
+    let view_end = view.scroll_top.saturating_add(usize::from(transcript.height));
+    for img in &view.images {
+        let total_rows = usize::from(img.cell_size.rows.max(1));
+        let abs_end = img.abs_start_row.saturating_add(total_rows);
+        let vis_start = img.abs_start_row.max(view.scroll_top);
+        let vis_end = abs_end.min(view_end);
+        let visible_rows = vis_end.saturating_sub(vis_start);
+        if visible_rows == 0 || transcript.is_empty() {
+            continue;
+        }
+        let top_clipped = view.scroll_top.saturating_sub(img.abs_start_row);
+        let crop = if top_clipped > 0 || visible_rows < total_rows {
+            compute_vertical_crop(
+                img.dims.height_px,
+                img.cell_size.rows.max(1),
+                top_clipped as u16,
+                visible_rows as u16,
+            )
+        } else {
+            None
+        };
+        let slot_y = transcript.y.saturating_add((vis_start - view.scroll_top) as u16);
+        let slot_w = img.cell_size.columns.min(transcript.width).max(1);
+        let slot_area = Rect::new(transcript.x, slot_y, slot_w, visible_rows as u16);
+        let prepared = kitty_cache.prepare_slot(
+            img.image_id,
+            img.generation,
+            &img.png_bytes,
+            img.dims,
+            img.cell_size,
+            slot_area,
+            crop,
+        );
+        visible_ids.push(prepared.slot.image_id);
+        prepared_slots.push(prepared.slot);
+    }
+    apply_kitty_slots_with_occlusion(&mut buf, &prepared_slots, &overlay_rects);
+    let kitty_deletions = kitty_cache.evict_offscreen(&visible_ids);
 
     let geometry = FrameGeometry {
         screen,
@@ -523,6 +593,7 @@ pub fn render_fullscreen_frame(
         transcript_rows: view.rows,
         visible_entry_range: view.visible_entry_range,
         total_transcript_rows: view.total_rows,
+        kitty_deletions,
     }
 }
 
@@ -696,13 +767,13 @@ fn paint_footer(buf: &mut CellBuffer, area: Rect, store: &AppStore, cwd_display:
     }
 }
 
-fn paint_autocomplete(buf: &mut CellBuffer, composer_box: Rect, menu: &AutocompleteMenu, theme: &Theme) {
+fn paint_autocomplete(buf: &mut CellBuffer, composer_box: Rect, menu: &AutocompleteMenu, theme: &Theme) -> Option<Rect> {
     if menu.items.is_empty() || composer_box.y < 3 {
-        return;
+        return None;
     }
     let max_items = menu.items.len().min(6).min(usize::from(composer_box.y.saturating_sub(2)));
     if max_items == 0 {
-        return;
+        return None;
     }
     let box_h = max_items as u16 + 2;
     let box_w = composer_box.width.clamp(16, 64);
@@ -741,9 +812,10 @@ fn paint_autocomplete(buf: &mut CellBuffer, composer_box: Rect, menu: &Autocompl
         );
     }
     buf.composite(&overlay, dest, buf.bounds());
+    Some(dest)
 }
 
-fn paint_boot_modal(buf: &mut CellBuffer, content: Rect, modal: &BootDecisionModal, theme: &Theme) {
+fn paint_boot_modal(buf: &mut CellBuffer, content: Rect, modal: &BootDecisionModal, theme: &Theme) -> Rect {
     let box_w = content.width.clamp(36, 78);
     let box_h = (8 + modal.payload.options.len() as u16).min(content.height.saturating_sub(2)).max(8);
     let dest = centered_rect(content, box_w, box_h);
@@ -818,9 +890,10 @@ fn paint_boot_modal(buf: &mut CellBuffer, content: Rect, modal: &BootDecisionMod
         None,
     );
     buf.composite(&ov, dest, buf.bounds());
+    dest
 }
 
-fn paint_login_modal(buf: &mut CellBuffer, content: Rect, modal: &LoginModal, theme: &Theme) {
+fn paint_login_modal(buf: &mut CellBuffer, content: Rect, modal: &LoginModal, theme: &Theme) -> Rect {
     let box_w = content.width.clamp(36, 72);
     let box_h = 8u16.min(content.height.saturating_sub(2)).max(6);
     let dest = centered_rect(content, box_w, box_h);
@@ -861,9 +934,10 @@ fn paint_login_modal(buf: &mut CellBuffer, content: Rect, modal: &LoginModal, th
         None,
     );
     buf.composite(&ov, dest, buf.bounds());
+    dest
 }
 
-fn paint_decision_modal(buf: &mut CellBuffer, content: Rect, modal: &DecisionModal, theme: &Theme) {
+fn paint_decision_modal(buf: &mut CellBuffer, content: Rect, modal: &DecisionModal, theme: &Theme) -> Rect {
     let has_preview = modal
         .payload
         .options
@@ -985,7 +1059,8 @@ fn paint_decision_modal(buf: &mut CellBuffer, content: Rect, modal: &DecisionMod
                     let px = list_w + 1;
                     let pw = box_w.saturating_sub(px + 2).max(4);
                     let ph = box_h.saturating_sub(y + 2);
-                    let md_rows = render_markdown(md, usize::from(pw), theme, &MarkdownOptions::default(), &NoopMarkdownHooks);
+                    let hooks = VisualMarkdownHooks::enabled();
+                    let md_rows = render_markdown(md, usize::from(pw), theme, &MarkdownOptions::default(), &hooks);
                     ov.paint_rows(&md_rows, Rect::new(px, y, pw, ph), 0);
                 }
                 ov.write_str(
@@ -1036,9 +1111,10 @@ fn paint_decision_modal(buf: &mut CellBuffer, content: Rect, modal: &DecisionMod
         }
     }
     buf.composite(&ov, dest, buf.bounds());
+    dest
 }
 
-fn paint_overlay(buf: &mut CellBuffer, content: Rect, overlay: &NativeOverlayView, theme: &Theme) {
+fn paint_overlay(buf: &mut CellBuffer, content: Rect, overlay: &NativeOverlayView, theme: &Theme) -> Rect {
     let box_w = content.width.clamp(36, 84);
     let box_h = content.height.saturating_sub(4).clamp(8, 22);
     let dest = centered_rect(content, box_w, box_h);
@@ -1066,6 +1142,7 @@ fn paint_overlay(buf: &mut CellBuffer, content: Rect, overlay: &NativeOverlayVie
         None,
     );
     buf.composite(&ov, dest, buf.bounds());
+    dest
 }
 
 fn build_box_buffer(width: u16, height: u16, title: &str, theme: &Theme, border_tok: ThemeToken) -> CellBuffer {

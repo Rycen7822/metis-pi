@@ -2,16 +2,24 @@
 //! scroll anchoring `(entry_id, row_offset)`, `entry.link` live binding, and tool execution cards.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
+use base64::Engine as _;
 use metis_tui_protocol::{
     BlockDeltaPayload, BodyPartResultPayload, BodyRef, Durability, EntryLinkPayload, HistoryItem,
     HistoryPagePayload, HistoryViewKind, SnapshotKey, ToolFinishedPayload, ToolPhase,
     ToolPreviewPayload, ToolStartedPayload, WireEnvelope,
 };
 use metis_tui_render::{
-    CopySpan, CopySpanKind, MarkdownOptions, NoopMarkdownHooks, RowBreakKind, StyledRow,
-    StyledSpan, Theme, ThemeToken, WrapInputSpan, WrapOptions, render_markdown, wrap_spans,
+    CopySpan, CopySpanKind, MarkdownOptions, RowBreakKind, StreamingMarkdown, StyledRow,
+    StyledSpan, Theme, ThemeToken, WrapInputSpan, WrapOptions, wrap_spans,
+};
+use metis_tui_visual::{
+    CellDimensions, ImageCellSize, ImageDecodeLimits, ImageDimensions, ImageFormatKind,
+    KittyIdAllocator, VisualMarkdownHooks, calculate_image_cell_size, image_fallback_row,
+    parse_image_dimensions, transcode_to_png,
 };
 use serde_json::Value;
 
@@ -88,10 +96,57 @@ impl ContentBlock {
     }
 }
 
+/// An inline image attached to a transcript entry (user paste or assistant/tool output).
+#[derive(Debug, Clone)]
+pub struct EntryImage {
+    pub image_id: u32,
+    pub generation: u64,
+    pub mime_type: String,
+    pub path: Option<String>,
+    pub png_bytes: Option<Arc<Vec<u8>>>,
+    pub dims: Option<ImageDimensions>,
+    pub accounted_bytes: usize,
+}
+
+impl EntryImage {
+    pub fn from_raw(
+        image_id: u32,
+        mime_type: String,
+        path: Option<String>,
+        raw_bytes: Option<&[u8]>,
+    ) -> Self {
+        let limits = ImageDecodeLimits::default();
+        let hint = ImageFormatKind::from_mime(&mime_type);
+        let (png_bytes, dims): (Option<Arc<Vec<u8>>>, Option<ImageDimensions>) = match raw_bytes {
+            Some(raw) if !raw.is_empty() => {
+                if let Ok((png, d)) = transcode_to_png(raw, hint, &limits) {
+                    (Some(Arc::new(png)), Some(d))
+                } else {
+                    (None, parse_image_dimensions(raw, hint).map(|(_, d)| d))
+                }
+            }
+            _ => (None, None),
+        };
+        let png_len = png_bytes.as_ref().map_or(0, |b| b.len());
+        let decoded = dims.map_or(0, |d| d.decoded_rgba_bytes().min(usize::MAX as u64) as usize);
+        let accounted_bytes = png_len.saturating_add(decoded).saturating_add(128);
+        Self {
+            image_id,
+            generation: 1,
+            mime_type,
+            path,
+            png_bytes,
+            dims,
+            accounted_bytes,
+        }
+    }
+}
+
 /// Hydrated entry payload kept inside `DocStore`'s unified byte budget.
 #[derive(Debug, Clone)]
 pub struct HydratedBody {
     pub blocks: Vec<ContentBlock>,
+    pub images: Vec<EntryImage>,
     pub tool_card: Option<ToolCardData>,
     pub child_tools: Vec<ToolCardData>,
     pub fetched_body: Option<String>,
@@ -103,6 +158,9 @@ impl HydratedBody {
         let mut total = 64usize;
         for b in &self.blocks {
             total += b.accounted_bytes();
+        }
+        for img in &self.images {
+            total += img.accounted_bytes;
         }
         if let Some(card) = &self.tool_card {
             total += card.accounted_bytes();
@@ -118,32 +176,77 @@ impl HydratedBody {
     }
 }
 
-/// Cached rendered `StyledRow`s + semantic `CopySpan` provenance for one entry.
+/// Positioned Kitty image placement cached alongside an entry's rendered rows.
+#[derive(Debug, Clone)]
+pub struct RenderedImagePlacement {
+    pub image_id: u32,
+    pub generation: u64,
+    pub local_start_row: usize,
+    pub cell_size: ImageCellSize,
+    pub dims: ImageDimensions,
+    pub png_bytes: Arc<Vec<u8>>,
+}
+
+/// Positioned Kitty image placement in absolute transcript row coordinates for the active viewport.
+#[derive(Debug, Clone)]
+pub struct ViewportImagePlacement {
+    pub image_id: u32,
+    pub generation: u64,
+    pub abs_start_row: usize,
+    pub cell_size: ImageCellSize,
+    pub dims: ImageDimensions,
+    pub png_bytes: Arc<Vec<u8>>,
+}
+
+/// Cached rendered `StyledRow`s + semantic `CopySpan` provenance + image anchors for one entry.
 #[derive(Debug, Clone)]
 pub struct RenderedEntryCache {
     pub width: u16,
     pub tools_expanded: bool,
     pub thinking_visible: bool,
+    pub kitty_graphics: bool,
+    pub cell_dims: CellDimensions,
     pub rows: Vec<StyledRow>,
+    pub images: Vec<RenderedImagePlacement>,
     pub accounted_bytes: usize,
 }
 
 impl RenderedEntryCache {
-    fn new(width: u16, tools_expanded: bool, thinking_visible: bool, rows: Vec<StyledRow>) -> Self {
-        let accounted_bytes = estimate_rows_bytes(&rows);
+    fn new(
+        width: u16,
+        tools_expanded: bool,
+        thinking_visible: bool,
+        kitty_graphics: bool,
+        cell_dims: CellDimensions,
+        rows: Vec<StyledRow>,
+        images: Vec<RenderedImagePlacement>,
+    ) -> Self {
+        let accounted_bytes = estimate_rows_bytes(&rows) + images.len() * 96;
         Self {
             width,
             tools_expanded,
             thinking_visible,
+            kitty_graphics,
+            cell_dims,
             rows,
+            images,
             accounted_bytes,
         }
     }
 
-    fn matches(&self, width: u16, tools_expanded: bool, thinking_visible: bool) -> bool {
+    fn matches(
+        &self,
+        width: u16,
+        tools_expanded: bool,
+        thinking_visible: bool,
+        kitty_graphics: bool,
+        cell_dims: CellDimensions,
+    ) -> bool {
         self.width == width
             && self.tools_expanded == tools_expanded
             && self.thinking_visible == thinking_visible
+            && self.kitty_graphics == kitty_graphics
+            && self.cell_dims == cell_dims
     }
 }
 
@@ -241,10 +344,10 @@ pub struct RenderedTranscriptView {
     pub scroll_top: usize,
     pub visible_entry_range: Range<usize>,
     pub sticky_prompt: Option<String>,
+    pub images: Vec<ViewportImagePlacement>,
 }
 
 /// Unified bounded display cache and pagination store.
-#[derive(Debug)]
 pub struct DocStore {
     max_budget_bytes: usize,
     cached_bytes: usize,
@@ -274,6 +377,26 @@ pub struct DocStore {
     last_tools_expanded: bool,
     last_thinking_visible: bool,
     eviction_count: u64,
+
+    // Visual pipeline state (StreamingMarkdown + VisualMarkdownHooks + Kitty image layout).
+    streaming_md: StreamingMarkdown,
+    streaming_md_key: Option<(String, String)>,
+    image_ids: KittyIdAllocator,
+    kitty_graphics: bool,
+    cell_dims: CellDimensions,
+    home_dir: Option<String>,
+}
+
+impl fmt::Debug for DocStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DocStore")
+            .field("entries", &self.entries.len())
+            .field("cached_bytes", &self.cached_bytes)
+            .field("max_budget_bytes", &self.max_budget_bytes)
+            .field("kitty_graphics", &self.kitty_graphics)
+            .field("cell_dims", &self.cell_dims)
+            .finish()
+    }
 }
 
 impl Default for DocStore {
@@ -284,6 +407,9 @@ impl Default for DocStore {
 
 impl DocStore {
     pub fn new(max_budget_bytes: usize) -> Self {
+        let home_dir = std::env::var("HOME")
+            .ok()
+            .or_else(|| std::env::var("USERPROFILE").ok());
         Self {
             max_budget_bytes: max_budget_bytes.max(1024),
             cached_bytes: 0,
@@ -309,7 +435,35 @@ impl DocStore {
             last_tools_expanded: false,
             last_thinking_visible: false,
             eviction_count: 0,
+            streaming_md: StreamingMarkdown::new(MarkdownOptions::default()),
+            streaming_md_key: None,
+            image_ids: KittyIdAllocator::default(),
+            kitty_graphics: false,
+            cell_dims: CellDimensions::default(),
+            home_dir,
         }
+    }
+
+    pub fn kitty_graphics(&self) -> bool {
+        self.kitty_graphics
+    }
+
+    pub fn set_kitty_graphics(&mut self, enabled: bool) {
+        self.kitty_graphics = enabled;
+    }
+
+    pub fn cell_dims(&self) -> CellDimensions {
+        self.cell_dims
+    }
+
+    pub fn set_cell_dims(&mut self, dims: CellDimensions) {
+        if dims.width_px > 0 && dims.height_px > 0 {
+            self.cell_dims = dims;
+        }
+    }
+
+    pub fn allocate_image_id(&mut self) -> u32 {
+        self.image_ids.allocate()
     }
 
     pub fn max_budget_bytes(&self) -> usize {
@@ -411,6 +565,8 @@ impl DocStore {
         self.follow_tail = true;
         self.anchor = None;
         self.unread_count = 0;
+        self.streaming_md.invalidate();
+        self.streaming_md_key = None;
         cancelled
     }
 
@@ -573,6 +729,18 @@ impl DocStore {
 
     /// Push a local user prompt entry immediately (or notice entry) onto the transcript tail.
     pub fn push_local_entry(&mut self, id: String, kind: EntryKind, text: String, is_live: bool) {
+        self.push_local_entry_with_images(id, kind, text, Vec::new(), is_live);
+    }
+
+    /// Push a local transcript entry with optional attached inline images.
+    pub fn push_local_entry_with_images(
+        &mut self,
+        id: String,
+        kind: EntryKind,
+        text: String,
+        images: Vec<EntryImage>,
+        is_live: bool,
+    ) {
         if self.id_to_index.contains_key(&id) {
             return;
         }
@@ -584,6 +752,7 @@ impl DocStore {
                 text,
                 next_byte_offset: 0,
             }],
+            images,
             tool_card: None,
             child_tools: Vec::new(),
             fetched_body: None,
@@ -620,6 +789,34 @@ impl DocStore {
         }
     }
 
+    /// Attach an inline image (raw PNG/JPEG/GIF/WebP bytes) to an existing entry by ID or live ID.
+    pub fn attach_image_to_entry(
+        &mut self,
+        entry_id: &str,
+        mime_type: String,
+        path: Option<String>,
+        raw_bytes: Option<&[u8]>,
+    ) -> Option<u32> {
+        let idx = self
+            .id_to_index
+            .get(entry_id)
+            .or_else(|| self.live_id_to_index.get(entry_id))
+            .copied()?;
+        let image_id = self.image_ids.allocate();
+        let img = EntryImage::from_raw(image_id, mime_type, path, raw_bytes);
+        let touch = self.next_touch();
+        let entry = &mut self.entries[idx];
+        let old_bytes = entry.cached_bytes();
+        entry.last_touch = touch;
+        let body = entry.hydrated.get_or_insert_with(empty_hydrated_body);
+        body.images.push(img);
+        body.recompute_bytes();
+        entry.rendered = None;
+        let new_bytes = entry.cached_bytes();
+        self.cached_bytes = self.cached_bytes.saturating_sub(old_bytes) + new_bytes;
+        Some(image_id)
+    }
+
     /// Apply a streaming `block.delta` frame, respecting byte offsets to avoid duplicate writes.
     pub fn apply_block_delta(&mut self, payload: BlockDeltaPayload) {
         let touch = self.next_touch();
@@ -628,13 +825,7 @@ impl DocStore {
         } else if let Some(&i) = self.id_to_index.get(&payload.live_id) {
             i
         } else {
-            let mut body = HydratedBody {
-                blocks: Vec::new(),
-                tool_card: None,
-                child_tools: Vec::new(),
-                fetched_body: None,
-                accounted_bytes: 0,
-            };
+            let mut body = empty_hydrated_body();
             body.recompute_bytes();
             let entry = DocEntry {
                 id: payload.live_id.clone(),
@@ -668,13 +859,7 @@ impl DocStore {
         let old_bytes = entry.cached_bytes();
         entry.last_touch = touch;
         entry.is_live = true;
-        let body = entry.hydrated.get_or_insert_with(|| HydratedBody {
-            blocks: Vec::new(),
-            tool_card: None,
-            child_tools: Vec::new(),
-            fetched_body: None,
-            accounted_bytes: 0,
-        });
+        let body = entry.hydrated.get_or_insert_with(empty_hydrated_body);
         let block = if let Some(b) = body
             .blocks
             .iter_mut()
@@ -971,6 +1156,7 @@ impl DocStore {
                 scroll_top: 0,
                 visible_entry_range: 0..0,
                 sticky_prompt: None,
+                images: Vec::new(),
             };
         }
 
@@ -1012,12 +1198,12 @@ impl DocStore {
         let (mut vis_start, mut vis_end) = self.find_visible_entry_range(&entry_starts, scroll_top, view_end);
 
         let mut rendered_extra = false;
+        let kitty_graphics = self.kitty_graphics;
+        let cell_dims = self.cell_dims;
         for idx in vis_start..vis_end {
-            if self.entries[idx]
-                .rendered
-                .as_ref()
-                .is_none_or(|r| !r.matches(width, tools_expanded, thinking_visible))
-            {
+            if self.entries[idx].rendered.as_ref().is_none_or(|r| {
+                !r.matches(width, tools_expanded, thinking_visible, kitty_graphics, cell_dims)
+            }) {
                 self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_visible);
                 rendered_extra = true;
             }
@@ -1036,14 +1222,29 @@ impl DocStore {
             self.entries[idx].last_touch = touch;
         }
 
-        // Collect rendered rows for the visible window BEFORE evicting offscreen entries.
+        // Collect rendered rows and visible Kitty image placements BEFORE evicting offscreen entries.
         let mut visible_rows = Vec::with_capacity(viewport_height);
+        let mut visible_images = Vec::new();
         for (idx, &r_start) in entry_starts.iter().enumerate().take(vis_end).skip(vis_start) {
             if let Some(rendered) = &self.entries[idx].rendered {
                 for (local_row, row) in rendered.rows.iter().enumerate() {
                     let abs_row = r_start + local_row;
                     if abs_row >= scroll_top && abs_row < view_end {
                         visible_rows.push(row.clone());
+                    }
+                }
+                for img in &rendered.images {
+                    let abs_start_row = r_start + img.local_start_row;
+                    let abs_end_row = abs_start_row + usize::from(img.cell_size.rows);
+                    if abs_end_row > scroll_top && abs_start_row < view_end {
+                        visible_images.push(ViewportImagePlacement {
+                            image_id: img.image_id,
+                            generation: img.generation,
+                            abs_start_row,
+                            cell_size: img.cell_size,
+                            dims: img.dims,
+                            png_bytes: Arc::clone(&img.png_bytes),
+                        });
                     }
                 }
             }
@@ -1060,6 +1261,7 @@ impl DocStore {
             scroll_top,
             visible_entry_range: vis_start..vis_end,
             sticky_prompt,
+            images: visible_images,
         }
     }
 
@@ -1295,16 +1497,36 @@ impl DocStore {
         tools_expanded: bool,
         thinking_visible: bool,
     ) {
-        let needs_render = self.entries[idx]
-            .rendered
-            .as_ref()
-            .is_none_or(|r| !r.matches(width, tools_expanded, thinking_visible));
+        let kitty_graphics = self.kitty_graphics;
+        let cell_dims = self.cell_dims;
+        let needs_render = self.entries[idx].rendered.as_ref().is_none_or(|r| {
+            !r.matches(width, tools_expanded, thinking_visible, kitty_graphics, cell_dims)
+        });
         if !needs_render {
             return;
         }
         let old_row_bytes = self.entries[idx].rendered.as_ref().map_or(0, |r| r.accounted_bytes);
-        let rows = render_doc_entry(&self.entries[idx], usize::from(width), theme, tools_expanded, thinking_visible);
-        let cache = RenderedEntryCache::new(width, tools_expanded, thinking_visible, rows);
+        let (rows, images) = render_doc_entry(
+            &self.entries[idx],
+            usize::from(width),
+            theme,
+            tools_expanded,
+            thinking_visible,
+            kitty_graphics,
+            cell_dims,
+            self.home_dir.as_deref(),
+            &mut self.streaming_md,
+            &mut self.streaming_md_key,
+        );
+        let cache = RenderedEntryCache::new(
+            width,
+            tools_expanded,
+            thinking_visible,
+            kitty_graphics,
+            cell_dims,
+            rows,
+            images,
+        );
         let new_row_bytes = cache.accounted_bytes;
         // Preserve hydrated row estimate when rendering a temporary dehydrated stub.
         if self.entries[idx].hydrated.is_some() {
@@ -1317,7 +1539,7 @@ impl DocStore {
     fn entry_from_history_item(&mut self, item: HistoryItem) -> DocEntry {
         let touch = self.next_touch();
         let kind = classify_entry_kind(&item);
-        let hydrated = hydrate_from_history_item(&item, &kind);
+        let hydrated = hydrate_from_history_item(&item, &kind, &mut self.image_ids);
         let estimated_rows = hydrated
             .as_ref()
             .map_or(1, |h| h.blocks.iter().map(|b| b.text.lines().count().max(1)).sum::<usize>().max(2));
@@ -1344,6 +1566,7 @@ impl DocStore {
 fn empty_hydrated_body() -> HydratedBody {
     HydratedBody {
         blocks: Vec::new(),
+        images: Vec::new(),
         tool_card: None,
         child_tools: Vec::new(),
         fetched_body: None,
@@ -1379,7 +1602,11 @@ fn classify_entry_kind(item: &HistoryItem) -> EntryKind {
     }
 }
 
-fn hydrate_from_history_item(item: &HistoryItem, kind: &EntryKind) -> Option<HydratedBody> {
+fn hydrate_from_history_item(
+    item: &HistoryItem,
+    kind: &EntryKind,
+    image_ids: &mut KittyIdAllocator,
+) -> Option<HydratedBody> {
     let mut body = empty_hydrated_body();
 
     if *kind == EntryKind::ToolResult || item.tool_call_id.is_some() {
@@ -1468,6 +1695,21 @@ fn hydrate_from_history_item(item: &HistoryItem, kind: &EntryKind) -> Option<Hyd
                             fetched_text: None,
                         });
                     }
+                    "image" => {
+                        let mime = block
+                            .get("mimeType")
+                            .or_else(|| block.get("mime_type"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("image/png")
+                            .to_string();
+                        let path = block.get("path").and_then(Value::as_str).map(ToString::to_string);
+                        let raw = block
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok());
+                        let id = image_ids.allocate();
+                        body.images.push(EntryImage::from_raw(id, mime, path, raw.as_deref()));
+                    }
                     _ => {}
                 }
             }
@@ -1509,16 +1751,24 @@ fn extract_text_from_item(item: &HistoryItem) -> String {
     }
 }
 
-/// Render a `DocEntry` into `Vec<StyledRow>` with full copy provenance (decorations never copied).
+/// Render a `DocEntry` into `(Vec<StyledRow>, Vec<RenderedImagePlacement>)` using `StreamingMarkdown`
+/// + `VisualMarkdownHooks` (LaTeX 2D + Mermaid) and full semantic copy provenance.
+#[allow(clippy::too_many_arguments)]
 fn render_doc_entry(
     entry: &DocEntry,
     width: usize,
     theme: &Theme,
     tools_expanded: bool,
     thinking_visible: bool,
-) -> Vec<StyledRow> {
+    kitty_graphics: bool,
+    cell_dims: CellDimensions,
+    home_dir: Option<&str>,
+    streaming_md: &mut StreamingMarkdown,
+    streaming_md_key: &mut Option<(String, String)>,
+) -> (Vec<StyledRow>, Vec<RenderedImagePlacement>) {
     let width = width.max(8);
     let mut rows = Vec::new();
+    let mut images = Vec::new();
 
     let Some(body) = &entry.hydrated else {
         let label = format!("⋯ [{} dehydrated, {} bytes]", entry.id, entry.raw_bytes);
@@ -1526,7 +1776,7 @@ fn render_doc_entry(
             vec![StyledSpan::new(label, theme.fg(ThemeToken::Dim))],
             RowBreakKind::BlockBoundary,
         ));
-        return rows;
+        return (rows, images);
     };
 
     match &entry.kind {
@@ -1579,7 +1829,18 @@ fn render_doc_entry(
                         rows.extend(wrap_spans(&[WrapInputSpan::content(block.text.clone(), style)], width, &opts));
                     }
                 } else if !block.text.is_empty() {
-                    rows.extend(render_markdown(&block.text, width, theme, &md_opts, &NoopMarkdownHooks));
+                    let hooks = VisualMarkdownHooks::enabled().with_streaming(entry.is_live);
+                    if entry.is_live {
+                        let key = (entry.id.clone(), block.part_id.clone());
+                        if streaming_md_key.as_ref() != Some(&key) {
+                            streaming_md.invalidate();
+                            *streaming_md_key = Some(key);
+                        }
+                        rows.extend(streaming_md.render(&block.text, width, theme, &hooks, false));
+                    } else {
+                        let mut md = StreamingMarkdown::new(md_opts.clone());
+                        rows.extend(md.render(&block.text, width, theme, &hooks, true));
+                    }
                 }
             }
             for child in &body.child_tools {
@@ -1682,9 +1943,45 @@ fn render_doc_entry(
         ));
     }
 
+    // Render attached inline images (Kitty graphics slots + placeholder rows, or OSC 8 fallback).
+    for img in &body.images {
+        if kitty_graphics
+            && let (Some(png), Some(dims)) = (&img.png_bytes, img.dims)
+        {
+            let cell_size = calculate_image_cell_size(
+                dims,
+                width.min(u16::MAX as usize) as u16,
+                Some(24),
+                cell_dims,
+                true,
+            );
+            let local_start_row = rows.len();
+            images.push(RenderedImagePlacement {
+                image_id: img.image_id,
+                generation: img.generation,
+                local_start_row,
+                cell_size,
+                dims,
+                png_bytes: Arc::clone(png),
+            });
+            for _ in 0..usize::from(cell_size.rows.max(1)) {
+                rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::HardNewline));
+            }
+        } else {
+            rows.push(image_fallback_row(
+                &img.mime_type,
+                img.dims,
+                img.path.as_deref(),
+                true,
+                home_dir,
+                theme,
+            ));
+        }
+    }
+
     // Add a 1-row visual spacer between entries (pure decoration).
     rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::BlockBoundary));
-    rows
+    (rows, images)
 }
 
 fn render_tool_card(
