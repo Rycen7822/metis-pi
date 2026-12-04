@@ -1,0 +1,1476 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { btwTools, checkBtwToolAccess } from "../../src/btw/access-policy.ts";
+import { METIS_EVENTS } from "../../src/collaboration.ts";
+import { DEFAULT_CONFIG } from "../../src/condense/scalar-config.ts";
+import {
+	APPEARANCE_SUMMARY_STATUS_KEY,
+	APPEARANCE_TELEMETRY_STATUS_KEY,
+	AppearanceMetricsBridge,
+	BG_SHELL_VIEW_ID,
+	BTW_RESET_TYPE,
+	BTW_VIEW_ID,
+	BgShellBridge,
+	BtwBridge,
+	CompletionBridge,
+	GOAL_JUDGE_SUMMARY_TARGET,
+	GOAL_JUDGE_VIEW_ID,
+	GOAL_VIEW_ID,
+	GoalBridge,
+	MCP_VIEW_ID,
+	McpPanelBridge,
+	NativeHostServer,
+	NativeHostTransport,
+	PROTOCOL_MAJOR,
+	QUESTIONNAIRE_GLOBAL_NOTE_FIELD_ID,
+	QuestionnaireBridge,
+	SUBAGENTS_RECOVERY_STATUS_KEY,
+	SUBAGENTS_VIEW_ID,
+	SUBAGENTS_WIDGET_KEY,
+	SubagentsBridge,
+	WireStreamDecoder,
+	buildGoalJudgeSummaryActionMeta,
+	buildQuestionnaireDecisionPayload,
+	encodeJsonLine,
+	getNativeBridgeRegistry,
+	isNativeUiMode,
+	openCondenseSettingsForm,
+	questionFieldId,
+	runNativeQuestionnaire,
+	utf16ToUtf8ByteOffset,
+	utf8ByteOffsetToUtf16,
+} from "../../src/tui-host/entry.ts";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+class MinimalSessionManager {
+	constructor(sessionId = "sess-bridges") {
+		this.sessionId = sessionId;
+		this.leafId = null;
+	}
+	getSessionId() {
+		return this.sessionId;
+	}
+	getLeafId() {
+		return this.leafId;
+	}
+	getStoreGeneration() {
+		return 0;
+	}
+	getBranchViewEpoch() {
+		return 0;
+	}
+	getEntryMetadata() {
+		return undefined;
+	}
+	getEntriesMetadata() {
+		return [];
+	}
+	getBranchMetadata() {
+		return [];
+	}
+	getRawLineByteLength() {
+		return undefined;
+	}
+	getEntry() {
+		return undefined;
+	}
+	getLabel() {
+		return undefined;
+	}
+}
+
+/** Creates an isolated UDS/pipe NativeHostServer test harness and completes hello/host.ready handshake. */
+async function createBridgeHarness(t, options = {}) {
+	const dir = mkdtempSync(path.join(os.tmpdir(), "metis-bridges-test-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const endpoint =
+		process.platform === "win32"
+			? `\\\\.\\pipe\\metis-bridges-test-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`
+			: path.join(dir, "host.sock");
+
+	const sm = new MinimalSessionManager();
+	let capturedUi;
+	const transport = new NativeHostTransport({ stdinLease: null });
+	const server = new NativeHostServer({
+		release: "0.25.0",
+		transport,
+		bootstrap: async () => ({
+			sessionManager: sm,
+			hasModel: true,
+			projectTrusted: true,
+			subscribe: () => () => {},
+			bindExtensions: async (ui) => {
+				capturedUi = ui;
+				await options.onBind?.(ui, server);
+			},
+			reload: async () => {
+				await options.onReload?.();
+			},
+			...(options.queryCompletions ? { queryCompletions: options.queryCompletions } : {}),
+		}),
+	});
+	await transport.listen(endpoint);
+
+	const socket = await new Promise((resolve, reject) => {
+		const sock = net.createConnection(endpoint);
+		sock.once("connect", () => resolve(sock));
+		sock.once("error", reject);
+	});
+	t.after(async () => {
+		socket.destroy();
+		await server.shutdown("test_cleanup");
+	});
+
+	const decoder = new WireStreamDecoder();
+	const queue = [];
+	const waiters = [];
+	socket.on("data", (chunk) => {
+		for (const frame of decoder.push(chunk)) {
+			if (frame.kind !== "json") continue;
+			const env = frame.envelope;
+			const idx = waiters.findIndex((w) => w.predicate(env));
+			if (idx >= 0) {
+				const waiter = waiters.splice(idx, 1)[0];
+				clearTimeout(waiter.timer);
+				waiter.resolve(env);
+			} else {
+				queue.push(env);
+			}
+		}
+	});
+
+	const send = (env) => {
+		socket.write(encodeJsonLine(env));
+	};
+
+	const nextFrame = (predicate = () => true, timeoutMs = 4000) => {
+		const existingIdx = queue.findIndex(predicate);
+		if (existingIdx >= 0) return Promise.resolve(queue.splice(existingIdx, 1)[0]);
+		return new Promise((resolve, reject) => {
+			const waiter = {
+				predicate,
+				resolve,
+				timer: setTimeout(() => {
+					const pos = waiters.indexOf(waiter);
+					if (pos >= 0) waiters.splice(pos, 1);
+					reject(new Error(`Timed out waiting for frame (${timeoutMs}ms)`));
+				}, timeoutMs),
+			};
+			waiters.push(waiter);
+		});
+	};
+
+	let reqSeq = 0;
+	const request = async (type, payload) => {
+		const id = `req-${++reqSeq}`;
+		send({ v: PROTOCOL_MAJOR, lane: "control", id, type, payload });
+		return nextFrame((f) => f.type === "response" && f.payload?.requestId === id);
+	};
+
+	send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "hello-1",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-bridges-test" },
+	});
+	await nextFrame((f) => f.type === "host.ready");
+
+	return { dir, endpoint, server, ui: capturedUi, socket, send, nextFrame, request, queue };
+}
+
+test("Bridge registry enforces view generation staleness, op.cancel, and session transition cleanup", async (t) => {
+	const transitions = [];
+	let cancelledReason;
+	let actionHits = 0;
+	let viewGeneration = 0;
+
+	const harness = await createBridgeHarness(t, {
+		onBind: (ui, server) => {
+			assert.equal(isNativeUiMode({ mode: "native-ui" }), true);
+			assert.equal(isNativeUiMode({ mode: "tui" }), false);
+			assert.equal(getNativeBridgeRegistry(ui), server.bridges);
+
+			server.bridges.register({
+				id: "demo-bridge",
+				attach(host) {
+					const opened = host.openView("goal", "Demo", { count: 0 }, "demo-view");
+					viewGeneration = opened.generation;
+					host.registerActionHandler("demo-view", (action) => {
+						actionHits++;
+						return { kind: action.kind, hits: actionHits };
+					});
+					host.registerCancellableOp("bridge-op-1", (reason) => {
+						cancelledReason = reason;
+					});
+				},
+				onSessionTransition(reason) {
+					transitions.push(reason);
+				},
+			});
+		},
+	});
+
+	const openFrame = await harness.nextFrame((f) => f.type === "view.open" && f.payload.viewId === "demo-view");
+	assert.equal(openFrame.payload.generation, viewGeneration);
+
+	// Matching generation succeeds.
+	const okResp = await harness.request("action", {
+		target: "demo-view",
+		kind: "ping",
+		generation: viewGeneration,
+	});
+	assert.equal(okResp.payload.ok, true);
+	assert.deepEqual(okResp.payload.result, { kind: "ping", hits: 1 });
+
+	// Stale generation fails closed with STALE_GENERATION without invoking handler.
+	const staleResp = await harness.request("action", {
+		target: "demo-view",
+		kind: "ping",
+		generation: viewGeneration + 99,
+	});
+	assert.equal(staleResp.payload.ok, false);
+	assert.equal(staleResp.payload.error.code, "STALE_GENERATION");
+	assert.equal(actionHits, 1);
+
+	// Wire op.cancel reaches bridge-registered cancellable op.
+	const cancelResp = await harness.request("op.cancel", {
+		targetRequestId: "bridge-op-1",
+		reason: "user_esc",
+	});
+	assert.equal(cancelResp.payload.ok, true);
+	assert.equal(cancelledReason, "user_esc");
+
+	// Reload triggers bridge session transition cleanup.
+	const reloadResp = await harness.request("session.reload", {});
+	assert.equal(reloadResp.payload.ok, true);
+	assert.ok(transitions.includes("session_transition:session.reload"));
+});
+
+test("AppearanceMetricsBridge + extensions/appearance.ts emit pure-data telemetry without prototype patches", async (t) => {
+	const appearanceExt = (await import("../../extensions/appearance.ts")).default;
+	const handlers = new Map();
+	const eventListeners = new Map();
+	const eventBus = {
+		on(channel, fn) {
+			let set = eventListeners.get(channel);
+			if (!set) {
+				set = new Set();
+				eventListeners.set(channel, set);
+			}
+			set.add(fn);
+			return () => set.delete(fn);
+		},
+		emit(channel, data) {
+			for (const fn of eventListeners.get(channel) ?? []) fn(data);
+		},
+	};
+	const commands = new Map();
+	const fakePi = {
+		on(name, fn) {
+			handlers.set(name, fn);
+		},
+		registerCommand(name, def) {
+			commands.set(name, def);
+		},
+		getThinkingLevel: () => "high",
+		getAllTools: () => [{ name: "exec_command", sourceInfo: { source: "metis-exec" } }],
+		events: eventBus,
+	};
+
+	const harness = await createBridgeHarness(t);
+	appearanceExt(fakePi);
+
+	const ctx = {
+		mode: "native-ui",
+		hasUI: true,
+		cwd: "/tmp/workspace",
+		model: { id: "gpt-5.4", name: "GPT-5.4", provider: "openai", contextWindow: 200_000 },
+		getContextUsage: () => ({ tokens: 40_000, contextWindow: 200_000, percent: 20 }),
+		sessionManager: {
+			getSessionId: () => "sess-appearance-1",
+			getEntries: () => [],
+		},
+		ui: harness.ui,
+	};
+
+	// Activate extension under mode: "native-ui" — zero pi-tui / zero prototype patches!
+	handlers.get("session_start")({}, ctx);
+	const bridge = harness.server.bridges.get("appearance");
+	assert.ok(bridge instanceof AppearanceMetricsBridge);
+
+	// Emit condense context usage override via METIS_EVENTS (matched by sessionId).
+	eventBus.emit(METIS_EVENTS.condenseContextUsage, {
+		sessionId: "sess-appearance-1",
+		tokens: 60_000,
+	});
+	assert.equal(bridge.getSnapshot().contextUsage?.tokens, 60_000);
+	assert.equal(bridge.getSnapshot().contextUsage?.source, "condense-estimate");
+
+	// Reset condense override (tokens: null clears estimate back to host usage).
+	eventBus.emit(METIS_EVENTS.condenseContextUsage, {
+		sessionId: "sess-appearance-1",
+		tokens: null,
+	});
+	assert.equal(bridge.getSnapshot().contextUsage?.tokens, 40_000);
+	assert.equal(bridge.getSnapshot().contextUsage?.source, "host");
+
+	// Drive a full turn with routed responseModel, duplicate usage dedup, codemode + nested tool, and safety notice.
+	handlers.get("agent_start")({}, ctx);
+	handlers.get("turn_start")({}, ctx);
+	handlers.get("message_start")({ message: { role: "assistant" } }, ctx);
+	handlers.get("message_update")({ assistantMessageEvent: { type: "thinking_delta", delta: "plan" } }, ctx);
+	handlers.get("message_update")({ assistantMessageEvent: { type: "text_delta", delta: "result" } }, ctx);
+
+	handlers.get("tool_execution_start")(
+		{ toolCallId: "tc-code", toolName: "codemode", args: { code: "tools.read()" } },
+		ctx,
+	);
+	handlers.get("tool_execution_start")(
+		{ toolCallId: "tc-child", parentToolCallId: "tc-code", toolName: "exec_command", args: { cmd: "ls" } },
+		ctx,
+	);
+	handlers.get("tool_execution_end")({ toolCallId: "tc-child", toolName: "exec_command", isError: false }, ctx);
+	handlers.get("tool_execution_end")({ toolCallId: "tc-code", toolName: "codemode", isError: false }, ctx);
+
+	const assistantMsg = {
+		role: "assistant",
+		provider: "openai",
+		model: "gpt-5.4",
+		responseModel: "gpt-5.4-2026-03",
+		responseId: "resp-dedup-1",
+		usage: { input: 1000, output: 250, cacheRead: 500, cacheWrite: 0, totalTokens: 1750, cost: { total: 0.02 } },
+		stopReason: "error",
+		errorMessage: "This content was flagged for possible cybersecurity risk.",
+		content: [{ type: "text", text: "done" }],
+	};
+	handlers.get("message_end")({ message: assistantMsg }, ctx);
+	// Re-delivering identical responseId must NOT double-count sessionUsage.
+	handlers.get("message_end")({ message: assistantMsg }, ctx);
+	handlers.get("agent_end")({ messages: [assistantMsg] }, ctx);
+	handlers.get("agent_settled")({ aborted: false, stopReason: "stop" }, ctx);
+
+	const snap = bridge.getSnapshot();
+	assert.equal(snap.model?.responseModel, "gpt-5.4-2026-03");
+	assert.equal(snap.sessionUsage?.input, 1000);
+	assert.equal(snap.sessionUsage?.output, 250);
+	assert.equal(snap.activeTools.length, 0);
+	assert.equal(snap.recentTools.length, 2);
+	const childTool = snap.recentTools.find((item) => item.toolCallId === "tc-child");
+	assert.equal(childTool?.parentToolCallId, "tc-code");
+	assert.equal(childTool?.source, "metis-exec");
+	const codeTool = snap.recentTools.find((item) => item.toolCallId === "tc-code");
+	assert.equal(codeTool?.isCodemode, true);
+	assert.ok(snap.lastSafetyNotice && snap.lastSafetyNotice.length > 0);
+	assert.ok(snap.lastSummary?.formattedLine.length > 0);
+
+	// Verify wire status updates & safety notify were emitted cleanly.
+	const telemetryFrame = await harness.nextFrame(
+		(f) => f.type === "status" && f.payload.key === APPEARANCE_TELEMETRY_STATUS_KEY,
+	);
+	assert.equal(JSON.parse(telemetryFrame.payload.text).sessionId, "sess-appearance-1");
+
+	const summaryFrame = await harness.nextFrame(
+		(f) => f.type === "status" && f.payload.key === APPEARANCE_SUMMARY_STATUS_KEY && typeof f.payload.text === "string",
+	);
+	assert.ok(summaryFrame.payload.text.length > 0);
+
+	const safetyNotify = await harness.nextFrame(
+		(f) => f.type === "notify" && f.payload.level === "error",
+	);
+	assert.ok(safetyNotify.payload.message.includes("safety"));
+
+	// Aborted settlement must NOT emit a safety error notification.
+	const notifyCountBefore = harness.queue.filter((f) => f.type === "notify" && f.payload.level === "error").length;
+	handlers.get("agent_end")({ messages: [assistantMsg] }, ctx);
+	handlers.get("agent_settled")({ aborted: true, stopReason: "aborted" }, ctx);
+	await new Promise((r) => setTimeout(r, 20));
+	const notifyCountAfter = harness.queue.filter((f) => f.type === "notify" && f.payload.level === "error").length;
+	assert.equal(notifyCountAfter, notifyCountBefore);
+
+	// Verify /codex-ui reports native-ui pure-data diagnostics cleanly.
+	commands.get("codex-ui").handler("", ctx);
+	const diagNotify = await harness.nextFrame(
+		(f) => f.type === "notify" && f.payload.message.includes("mode: native-ui"),
+	);
+	assert.ok(diagNotify.payload.message.includes("zero pi-tui imports"));
+});
+
+test("QuestionnaireBridge validates params, maps answers/previews, and fails closed on cancel/timeout/disconnect", async (t) => {
+	const harness = await createBridgeHarness(t);
+	const qBridge = new QuestionnaireBridge();
+	harness.server.bridges.register(qBridge);
+
+	// 1. Validation rejects reserved "Other" option & duplicate questions without opening a dialog.
+	const invalidResult = await qBridge.ask({
+		questions: [
+			{
+				question: "Pick one?",
+				header: "Pick",
+				options: [
+					{ label: "Other", description: "Reserved" },
+					{ label: "Alpha", description: "First" },
+				],
+			},
+		],
+	});
+	assert.equal(invalidResult.details.cancelled, true);
+	assert.ok(invalidResult.content[0].text.includes("Other"));
+
+	const dupResult = await qBridge.ask({
+		questions: [
+			{
+				question: "Same?",
+				header: "A",
+				options: [
+					{ label: "One", description: "1" },
+					{ label: "Two", description: "2" },
+				],
+			},
+			{
+				question: "Same?",
+				header: "B",
+				options: [
+					{ label: "Three", description: "3" },
+					{ label: "Four", description: "4" },
+				],
+			},
+		],
+	});
+	assert.equal(dupResult.details.cancelled, true);
+	assert.equal(dupResult.details.error, "duplicate_question");
+
+	const badModeResult = await qBridge.ask({
+		mode: "block",
+		questions: [
+			{
+				question: "Bad mode?",
+				header: "BadMode",
+				options: [
+					{ label: "A", description: "1" },
+					{ label: "B", description: "2" },
+				],
+			},
+		],
+	});
+	assert.equal(badModeResult.details.cancelled, true);
+	assert.equal(badModeResult.details.error, "invalid_mode");
+
+	// 2. Single-select (with preview integrity) + multi-select + custom text + global note.
+	const params = {
+		mode: "blocking",
+		questions: [
+			{
+				question: "Choose architecture?",
+				header: "Arch",
+				options: [
+					{ label: "Rust", description: "Native TUI", preview: "```rust\nfn main() {}\n```" },
+					{ label: "JS", description: "Legacy TUI" },
+				],
+			},
+			{
+				question: "Enable features?",
+				header: "Features",
+				multiSelect: true,
+				options: [
+					{ label: "Mouse", description: "Pointer support" },
+					{ label: "Color", description: "Truecolor" },
+				],
+			},
+			{
+				question: "Custom target?",
+				header: "Target",
+				options: [
+					{ label: "Linux", description: "Default" },
+					{ label: "macOS", description: "Apple" },
+				],
+			},
+		],
+	};
+
+	const pending = qBridge.ask(params);
+	const openFrame = await harness.nextFrame((f) => f.type === "decision.open" && f.payload.kind === "questionnaire");
+	assert.equal(openFrame.payload.blockedKind, "question");
+	assert.equal(openFrame.payload.fields.length, 4);
+	assert.equal(openFrame.payload.fields[0].options[0].previewMarkdown, "```rust\nfn main() {}\n```");
+	assert.equal(openFrame.payload.deadlineMs, undefined);
+
+	// Send reply with spoofed preview field — bridge MUST use author preview and NEVER trust spoofed preview.
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "q-reply-1",
+		type: "decision.reply",
+		payload: {
+			requestId: openFrame.payload.requestId,
+			cancelled: false,
+			values: {
+				[questionFieldId(0)]: { answer: "Rust", preview: "SPOOFED_PREVIEW", notes: "preferred" },
+				[questionFieldId(1)]: { selected: ["Mouse", "Color", "SPOOFED_OPT"], answer: "Clipboard", preview: "SHOULD_DROP" },
+				[questionFieldId(2)]: { answer: "FreeBSD", custom: true, preview: "SHOULD_DROP" },
+				[QUESTIONNAIRE_GLOBAL_NOTE_FIELD_ID]: "Ship clean.",
+			},
+		},
+	});
+	const answered = await pending;
+	assert.equal(answered.details.cancelled, false);
+	assert.equal(answered.details.answers.length, 3);
+	assert.equal(answered.details.answers[0].preview, "```rust\nfn main() {}\n```");
+	assert.equal(answered.details.answers[0].notes, "preferred");
+	assert.equal(answered.details.answers[1].kind, "multi");
+	assert.deepEqual(answered.details.answers[1].selected, ["Mouse", "Color"]);
+	assert.equal(answered.details.answers[1].answer, "Clipboard");
+	assert.equal(answered.details.answers[1].preview, undefined);
+	assert.equal(answered.details.answers[2].kind, "custom");
+	assert.equal(answered.details.answers[2].answer, "FreeBSD");
+	assert.equal(answered.details.answers[2].preview, undefined);
+	assert.equal(answered.details.globalNote, "Ship clean.");
+
+	// 3. Explicit cancel fails closed.
+	const cancelPending = qBridge.ask({
+		mode: "blocking",
+		questions: [
+			{
+				question: "Proceed?",
+				header: "Confirm",
+				options: [
+					{ label: "Yes", description: "Go" },
+					{ label: "No", description: "Stop" },
+				],
+			},
+		],
+	});
+	const cancelOpen = await harness.nextFrame((f) => f.type === "decision.open" && f.payload.title === "Confirm");
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "q-cancel-1",
+		type: "decision.reply",
+		payload: { requestId: cancelOpen.payload.requestId, cancelled: true },
+	});
+	const cancelled = await cancelPending;
+	assert.equal(cancelled.details.cancelled, true);
+	assert.equal(cancelled.details.timedOut, undefined);
+	assert.ok(cancelled.content[0].text.toLowerCase().includes("declined"));
+
+	// 4. `mode: "skip"` deadline timeout fails closed — timeout NEVER equals approval!
+	const skipPayload = buildQuestionnaireDecisionPayload(
+		{
+			mode: "skip",
+			questions: [
+				{
+					question: "Optional cleanup?",
+					header: "Cleanup",
+					options: [
+						{ label: "Clean", description: "Remove tmp" },
+						{ label: "Keep", description: "Leave tmp" },
+					],
+				},
+			],
+		},
+		{ nowMs: 1_000_000, skipTimeoutMs: 600_000 },
+	);
+	assert.equal(skipPayload.deadlineMs, 1_600_000);
+
+	const fastTimeoutBridge = new QuestionnaireBridge({ skipTimeoutMs: 40 });
+	harness.server.bridges.register(fastTimeoutBridge);
+	const timeoutPending = fastTimeoutBridge.ask({
+		mode: "skip",
+		questions: [
+			{
+				question: "Optional cleanup?",
+				header: "CleanupTimeout",
+				options: [
+					{ label: "Clean", description: "Remove tmp" },
+					{ label: "Keep", description: "Leave tmp" },
+				],
+			},
+		],
+	});
+	await harness.nextFrame((f) => f.type === "decision.open" && f.payload.title === "CleanupTimeout");
+	const timedOut = await timeoutPending;
+	assert.equal(timedOut.details.cancelled, true);
+	assert.equal(timedOut.details.timedOut, true);
+	assert.equal(timedOut.details.answers.length, 0);
+	assert.ok(timedOut.content[0].text.includes("not a user decision or approval"));
+
+	// 5. Abrupt client disconnect fails closed (never resolves as approved).
+	const disconnectPending = runNativeQuestionnaire(harness.ui, {
+		mode: "blocking",
+		questions: [
+			{
+				question: "Disconnect test?",
+				header: "Disconnect",
+				options: [
+					{ label: "Approve", description: "Yes" },
+					{ label: "Deny", description: "No" },
+				],
+			},
+		],
+	});
+	await harness.nextFrame((f) => f.type === "decision.open" && f.payload.title === "Disconnect");
+	harness.socket.destroy();
+	const disconnected = await disconnectPending;
+	assert.equal(disconnected.cancelled, true);
+	assert.equal(disconnected.answers.length, 0);
+});
+
+test("BtwBridge streams under isolated streamId, enforces real access policy, aborts on downgrade, and hands off", async (t) => {
+	// Verify real access-policy read vs write tool enforcement.
+	assert.deepEqual(btwTools("read"), ["read", "grep", "find", "ls"]);
+	assert.ok(btwTools("write").includes("bash"));
+	assert.equal(checkBtwToolAccess("read", "bash")?.block, true);
+	assert.equal(checkBtwToolAccess("write", "bash"), undefined);
+
+	const persisted = [];
+	const handoffs = [];
+	const appliedTools = [];
+	let abortCalls = 0;
+	let releaseSlowPrompt;
+	let activeMode = "fast";
+
+	const makeSideSession = () => {
+		const listeners = new Set();
+		const emit = (ev) => {
+			for (const fn of listeners) fn(ev);
+		};
+		return {
+			sessionId: "btw-side-1",
+			model: { provider: "anthropic", id: "claude-sonnet-4-6" },
+			thinkingLevel: "medium",
+			isStreaming: false,
+			setActiveToolsByName(names) {
+				appliedTools.push([...names]);
+			},
+			subscribe(fn) {
+				listeners.add(fn);
+				return () => listeners.delete(fn);
+			},
+			async prompt(text) {
+				this.isStreaming = true;
+				try {
+					emit({ type: "message_start", message: { role: "assistant" } });
+					emit({
+						type: "message_update",
+						message: { role: "assistant" },
+						assistantMessageEvent: { type: "text_delta", delta: `Side reply to: ${text}` },
+					});
+					emit({
+						type: "tool_execution_start",
+						toolCallId: "btw-tc-1",
+						toolName: "read",
+						args: { path: "README.md" },
+					});
+					emit({
+						type: "tool_execution_update",
+						toolCallId: "btw-tc-1",
+						toolName: "read",
+						partialResult: { content: [{ type: "text", text: "line 1" }] },
+					});
+					emit({
+						type: "tool_execution_end",
+						toolCallId: "btw-tc-1",
+						toolName: "read",
+						isError: false,
+						result: { content: [{ type: "text", text: "line 1\nline 2" }] },
+					});
+					if (activeMode === "slow") {
+						await new Promise((resolve) => {
+							releaseSlowPrompt = resolve;
+						});
+						emit({
+							type: "message_end",
+							message: { role: "assistant", stopReason: "aborted", content: [] },
+						});
+						return;
+					}
+					emit({
+						type: "message_end",
+						message: {
+							role: "assistant",
+							stopReason: "stop",
+							content: [{ type: "text", text: `Side reply to: ${text}` }],
+						},
+					});
+				} finally {
+					this.isStreaming = false;
+				}
+			},
+			async abort() {
+				abortCalls++;
+				releaseSlowPrompt?.();
+			},
+			dispose() {},
+		};
+	};
+
+	const harness = await createBridgeHarness(t);
+	const btwBridge = new BtwBridge({
+		createSideSession: async () => makeSideSession(),
+		summarizeThread: async (items) => `Summary of ${items.length} BTW turn(s)`,
+		sendHandoffMessage: (summary) => {
+			handoffs.push(summary);
+		},
+		appendEntry: (type, data) => {
+			persisted.push({ type, data });
+		},
+		getModelLabel: () => "anthropic/claude-sonnet-4-6",
+	});
+	harness.server.bridges.register(btwBridge);
+
+	await btwBridge.open();
+	const opened = await harness.nextFrame((f) => f.type === "view.open" && f.payload.viewId === BTW_VIEW_ID);
+	assert.equal(opened.payload.state.access, "read");
+	assert.deepEqual(opened.payload.state.activeTools, btwTools("read"));
+
+	// Dispatch prompt action and verify isolated BTW stream events.
+	const promptResp = await harness.request("action", {
+		target: BTW_VIEW_ID,
+		kind: "prompt",
+		payload: { text: "check status" },
+	});
+	assert.equal(promptResp.payload.ok, true);
+	const started = await harness.nextFrame((f) => f.type === "run.started" && f.payload.streamKind === "btw");
+	assert.ok(started.payload.runId.startsWith("btw-stream-"));
+	const delta = await harness.nextFrame((f) => f.type === "block.delta" && f.payload.runId === started.payload.runId);
+	assert.equal(delta.payload.delta, "Side reply to: check status");
+	const toolStart = await harness.nextFrame((f) => f.type === "tool.started" && f.payload.runId === started.payload.runId);
+	assert.equal(toolStart.payload.toolName, "read");
+	const settled = await harness.nextFrame((f) => f.type === "run.settled" && f.payload.runId === started.payload.runId);
+	assert.equal(settled.payload.aborted, false);
+	assert.equal(btwBridge.getState().thread.length, 1);
+
+	// Upgrade to "write" access.
+	const writeResp = await harness.request("action", {
+		target: BTW_VIEW_ID,
+		kind: "set_access",
+		payload: { access: "write" },
+	});
+	assert.equal(writeResp.payload.ok, true);
+	assert.equal(btwBridge.getState().access, "write");
+	assert.deepEqual(appliedTools.at(-1), btwTools("write"));
+
+	// Invalid access fails closed.
+	const badAccess = await harness.request("action", {
+		target: BTW_VIEW_ID,
+		kind: "set_access",
+		payload: { access: "root" },
+	});
+	assert.equal(badAccess.payload.ok, false);
+	assert.equal(badAccess.payload.error.code, "INVALID_ACCESS");
+
+	// Downgrading "write" -> "read" while streaming MUST abort the active request!
+	activeMode = "slow";
+	const slowPromptReq = harness.request("action", {
+		target: BTW_VIEW_ID,
+		kind: "prompt",
+		payload: { text: "slow write task" },
+	});
+	await harness.nextFrame((f) => f.type === "run.started" && f.payload.streamKind === "btw");
+	const downgradeResp = await harness.request("action", {
+		target: BTW_VIEW_ID,
+		kind: "set_access",
+		payload: { access: "read" },
+	});
+	assert.equal(downgradeResp.payload.ok, true);
+	assert.equal(abortCalls, 1);
+	await slowPromptReq;
+
+	// op.cancel targeting active BTW streamId cleanly aborts the side stream too.
+	const cancelSlowReq = harness.request("action", {
+		target: BTW_VIEW_ID,
+		kind: "prompt",
+		payload: { text: "cancel via op.cancel" },
+	});
+	const slowStarted = await harness.nextFrame((f) => f.type === "run.started" && f.payload.streamKind === "btw");
+	const opCancelResp = await harness.request("op.cancel", {
+		targetRequestId: slowStarted.payload.runId,
+		reason: "user_esc",
+	});
+	assert.equal(opCancelResp.payload.ok, true);
+	await cancelSlowReq;
+	assert.equal(abortCalls, 2);
+
+	// Handoff summarizes thread, injects into main chat, persists reset, and returns to read access.
+	const expectedTurns = btwBridge.getState().thread.length;
+	assert.ok(expectedTurns >= 1);
+	const handoffResp = await harness.request("action", {
+		target: BTW_VIEW_ID,
+		kind: "handoff",
+	});
+	assert.equal(handoffResp.payload.ok, true);
+	assert.deepEqual(handoffs, [`Summary of my BTW side conversation:\n\nSummary of ${expectedTurns} BTW turn(s)`]);
+	assert.ok(persisted.some((entry) => entry.type === BTW_RESET_TYPE));
+	assert.equal(btwBridge.getState().thread.length, 0);
+	assert.equal(btwBridge.getState().access, "read");
+
+	// Close emits view.close.
+	const closeResp = await harness.request("action", { target: BTW_VIEW_ID, kind: "close" });
+	assert.equal(closeResp.payload.ok, true);
+	await harness.nextFrame((f) => f.type === "view.close" && f.payload.viewId === BTW_VIEW_ID);
+});
+
+test("GoalBridge opens goal/goal_judge views, handles clickable judge-summary, and cancels gate/judge via op.cancel", async (t) => {
+	let goalSnapshot = {
+		id: "goal-42",
+		objective: "Ship Wave 2 bridges cleanly",
+		status: "active",
+		elapsedSeconds: 120,
+		gates: [{ command: "npm run check", mode: "required" }],
+	};
+	const controlCalls = [];
+	const turns = [
+		{ turnId: "turn-1", verdict: "continue", summaryLine: "Judge: needs tests" },
+		{ turnId: "turn-2", verdict: "complete", summaryLine: "Judge: all verified" },
+	];
+
+	const harness = await createBridgeHarness(t);
+	const goalBridge = new GoalBridge({
+		getGoalSnapshot: () => goalSnapshot,
+		getJudgeTurns: () => turns,
+		getJudgeArchivePath: () => "/tmp/goal-judge.jsonl",
+		controlGoal: (action, expectedGoalId) => {
+			controlCalls.push({ action, expectedGoalId });
+			if (action === "pause") goalSnapshot = { ...goalSnapshot, status: "paused" };
+		},
+		saveObjective: (objective) => {
+			goalSnapshot = { ...goalSnapshot, objective };
+		},
+	});
+	harness.server.bridges.register(goalBridge);
+
+	// Clickable goal-judge-summary card metadata opens Judge view focused on turn-2.
+	const cardMeta = buildGoalJudgeSummaryActionMeta({
+		turnId: "turn-2",
+		verdict: "complete",
+		summaryLine: "Judge: all verified",
+	});
+	assert.equal(cardMeta.clickable, true);
+	assert.equal(cardMeta.action.target, GOAL_JUDGE_SUMMARY_TARGET);
+	assert.equal(cardMeta.action.kind, "open_judge");
+
+	const openJudgeResp = await harness.request("action", cardMeta.action);
+	assert.equal(openJudgeResp.payload.ok, true);
+	const judgeOpen = await harness.nextFrame((f) => f.type === "view.open" && f.payload.viewId === GOAL_JUDGE_VIEW_ID);
+	assert.equal(judgeOpen.payload.state.selectedTurnId, "turn-2");
+	assert.equal(judgeOpen.payload.state.turns.length, 2);
+
+	// Open goal panel, verify stale goalId rejection, valid pause, and objective save.
+	goalBridge.openGoalView();
+	await harness.nextFrame((f) => f.type === "view.open" && f.payload.viewId === GOAL_VIEW_ID);
+
+	const staleGoal = await harness.request("action", {
+		target: GOAL_VIEW_ID,
+		kind: "control",
+		payload: { action: "pause", goalId: "goal-stale" },
+	});
+	assert.equal(staleGoal.payload.ok, false);
+	assert.equal(staleGoal.payload.error.code, "STALE_GOAL");
+
+	const badControl = await harness.request("action", {
+		target: GOAL_VIEW_ID,
+		kind: "control",
+		payload: { action: "resume", goalId: "goal-42" },
+	});
+	assert.equal(badControl.payload.ok, false);
+	assert.equal(badControl.payload.error.code, "INVALID_GOAL_CONTROL");
+
+	const emptyObj = await harness.request("action", {
+		target: GOAL_VIEW_ID,
+		kind: "save_objective",
+		payload: { objective: "   ", goalId: "goal-42" },
+	});
+	assert.equal(emptyObj.payload.ok, false);
+	assert.equal(emptyObj.payload.error.code, "EMPTY_OBJECTIVE");
+
+	const pauseResp = await harness.request("action", {
+		target: GOAL_VIEW_ID,
+		kind: "control",
+		payload: { action: "pause", goalId: "goal-42" },
+	});
+	assert.equal(pauseResp.payload.ok, true);
+	assert.equal(controlCalls[0].action, "pause");
+
+	// Active cancellable quality gate + judge evaluation abort cleanly via wire op.cancel (zero onTerminalInput!).
+	const gateController = new AbortController();
+	const gateOp = goalBridge.beginGateOperation(gateController);
+	assert.equal(goalBridge.getGoalViewState().activeGateOpId, gateOp.opId);
+	const cancelGate = await harness.request("op.cancel", { targetRequestId: gateOp.opId, reason: "user_esc" });
+	assert.equal(cancelGate.payload.ok, true);
+	assert.equal(gateController.signal.aborted, true);
+	assert.equal(gateOp.cancelledByUser(), true);
+	gateOp.finish();
+
+	const judgeController = new AbortController();
+	const judgeOp = goalBridge.beginJudgeOperation(judgeController);
+	assert.equal(goalBridge.getJudgeViewState().activeJudgeOpId, judgeOp.opId);
+	const cancelJudge = await harness.request("op.cancel", { targetRequestId: judgeOp.opId, reason: "user_esc" });
+	assert.equal(cancelJudge.payload.ok, true);
+	assert.equal(judgeController.signal.aborted, true);
+	assert.equal(judgeOp.cancelledByUser(), true);
+	judgeOp.finish();
+});
+
+test("SubagentsBridge streams incremental pi_view(agent_id, after) without consuming delivery receipts", async (t) => {
+	const viewCalls = [];
+	const answerCalls = [];
+	const interruptCalls = [];
+	let receiptsConsumed = 0;
+
+	const harness = await createBridgeHarness(t);
+	const subagentsBridge = new SubagentsBridge({
+		viewAgent: async (agentId, after) => {
+			viewCalls.push({ agentId, after });
+			if (after === undefined) {
+				return { cursor: "c-1", entries: [{ id: 1, text: "started" }, { id: 2, text: "reading" }] };
+			}
+			return { cursor: "c-2", entries: [{ id: 3, text: "finished" }] };
+		},
+		answerAgent: async (req) => {
+			answerCalls.push(req);
+			return { delivered: true };
+		},
+		interruptAgent: async (agentId) => {
+			interruptCalls.push(agentId);
+			return { interrupted: true };
+		},
+	});
+	harness.server.bridges.register(subagentsBridge);
+
+	// Publish active agent tree + attention notice + recovery warning.
+	subagentsBridge.updateSnapshot({
+		agents: [
+			{ id: "ag-1", name: "worker-alpha", state: "running", active_tools: ["read"], tool_uses: 3, total_tokens: 1200 },
+			{ id: "ag-2", name: "worker-beta", state: "needs_input", tool_uses: 1, total_tokens: 400 },
+		],
+		notices: [
+			{
+				notificationId: "n-1",
+				runId: "r-1",
+				agentId: "ag-2",
+				name: "worker-beta",
+				event: "needs_input",
+				state: "needs_input",
+				uiRequestId: "ui-req-9",
+			},
+		],
+		unconfirmedDeliveries: 2,
+	});
+
+	const widgetFrame = await harness.nextFrame(
+		(f) => f.type === "widget" && f.payload.key === SUBAGENTS_WIDGET_KEY,
+	);
+	assert.ok(widgetFrame.payload.lines.some((line) => line.includes("worker-beta")));
+	const statusFrame = await harness.nextFrame(
+		(f) => f.type === "status" && f.payload.key === SUBAGENTS_RECOVERY_STATUS_KEY,
+	);
+	assert.ok(statusFrame.payload.text.includes("2 subagent deliveries unconfirmed"));
+
+	// Open agents view + incremental inspect & poll_inspect.
+	await subagentsBridge.open();
+	const openView = await harness.nextFrame((f) => f.type === "view.open" && f.payload.viewId === SUBAGENTS_VIEW_ID);
+	assert.equal(openView.payload.state.readDoesNotConsume, true);
+	assert.equal(openView.payload.state.agents.length, 2);
+
+	const inspectResp = await harness.request("action", {
+		target: SUBAGENTS_VIEW_ID,
+		kind: "inspect",
+		payload: { agentId: "ag-1" },
+	});
+	assert.equal(inspectResp.payload.ok, true);
+	assert.equal(inspectResp.payload.result.inspection.cursor, "c-1");
+	assert.equal(inspectResp.payload.result.inspection.entries.length, 2);
+	assert.equal(inspectResp.payload.result.inspection.readDoesNotConsume, true);
+
+	const pollResp = await harness.request("action", {
+		target: SUBAGENTS_VIEW_ID,
+		kind: "poll_inspect",
+		payload: { agentId: "ag-1" },
+	});
+	assert.equal(pollResp.payload.ok, true);
+	assert.deepEqual(viewCalls, [
+		{ agentId: "ag-1", after: undefined },
+		{ agentId: "ag-1", after: "c-1" },
+	]);
+	assert.equal(pollResp.payload.result.inspection.cursor, "c-2");
+	assert.equal(pollResp.payload.result.inspection.entries.length, 3);
+	assert.equal(receiptsConsumed, 0);
+
+	// Answer needs_input agent, interrupt running agent, then close.
+	const answerResp = await harness.request("action", {
+		target: SUBAGENTS_VIEW_ID,
+		kind: "answer",
+		payload: { agentId: "ag-2", uiRequestId: "ui-req-9", answer: "approve" },
+	});
+	assert.equal(answerResp.payload.ok, true);
+	assert.deepEqual(answerCalls[0], { agentId: "ag-2", uiRequestId: "ui-req-9", answer: "approve" });
+
+	const intResp = await harness.request("action", {
+		target: SUBAGENTS_VIEW_ID,
+		kind: "interrupt",
+		payload: { agentId: "ag-1" },
+	});
+	assert.equal(intResp.payload.ok, true);
+	assert.deepEqual(interruptCalls, ["ag-1"]);
+
+	const closeResp = await harness.request("action", { target: SUBAGENTS_VIEW_ID, kind: "close" });
+	assert.equal(closeResp.payload.ok, true);
+	await harness.nextFrame((f) => f.type === "view.close" && f.payload.viewId === SUBAGENTS_VIEW_ID);
+});
+
+test("Workspace panel bridges cover BgShell, Condense form, UTF-8/Abort completions, and /mcp panel", async (t) => {
+	const harness = await createBridgeHarness(t);
+
+	// --- 1. BgShellBridge ---
+	const sessions = [
+		{
+			id: 101,
+			command: "npm run dev",
+			running: true,
+			startedAt: 1000,
+			updatedAt: 2000,
+			outputTail: "\u001b[32mready\u001b[0m\nlistening :3000\n",
+		},
+		{
+			id: 102,
+			command: "cargo watch",
+			running: false,
+			exitCode: 0,
+			startedAt: 1100,
+			updatedAt: 2100,
+			outputTail: "compiled ok\n",
+		},
+	];
+	const terminated = [];
+	const bgBridge = new BgShellBridge({
+		listSessions: () => sessions,
+		terminateSession: (id) => {
+			terminated.push(id);
+			const idx = sessions.findIndex((s) => s.id === id);
+			if (idx >= 0) sessions.splice(idx, 1);
+		},
+	});
+	harness.server.bridges.register(bgBridge);
+	bgBridge.sync();
+
+	const bgOpen = await harness.nextFrame((f) => f.type === "view.open" && f.payload.viewId === BG_SHELL_VIEW_ID);
+	assert.equal(bgOpen.payload.state.activeSessionId, 101);
+	assert.deepEqual(bgOpen.payload.state.sessions[0].tailLines, ["ready", "listening :3000"]);
+	assert.equal(bgOpen.payload.state.folded, true);
+
+	const bgToggle = await harness.request("action", { target: BG_SHELL_VIEW_ID, kind: "toggle" });
+	assert.equal(bgToggle.payload.result.folded, false);
+	const bgNext = await harness.request("action", { target: BG_SHELL_VIEW_ID, kind: "next" });
+	assert.equal(bgNext.payload.result.activeSessionId, 102);
+	const bgPrev = await harness.request("action", { target: BG_SHELL_VIEW_ID, kind: "prev" });
+	assert.equal(bgPrev.payload.result.activeSessionId, 101);
+	await harness.request("action", { target: BG_SHELL_VIEW_ID, kind: "close" });
+	await harness.request("action", { target: BG_SHELL_VIEW_ID, kind: "close" });
+	assert.deepEqual(terminated, [101, 102]);
+	await harness.nextFrame((f) => f.type === "view.close" && f.payload.viewId === BG_SHELL_VIEW_ID);
+
+	// --- 2. Condense `/pruner` declarative decision.open { kind: "form" } ---
+	let savedConfig = null;
+	let appliedConfig = null;
+	const cancelFormPending = openCondenseSettingsForm(harness.ui, {
+		config: DEFAULT_CONFIG,
+		availableModels: [{ id: "gpt-5.4-mini", provider: "openai", name: "GPT-5.4 Mini" }],
+		applyConfig: (cfg) => {
+			appliedConfig = cfg;
+		},
+		save: async (cfg) => {
+			savedConfig = cfg;
+		},
+	});
+	const cancelFormOpen = await harness.nextFrame((f) => f.type === "decision.open" && f.payload.kind === "form");
+	assert.equal(cancelFormOpen.payload.title, "Pruner Settings");
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "form-cancel",
+		type: "decision.reply",
+		payload: { requestId: cancelFormOpen.payload.requestId, cancelled: true },
+	});
+	const cancelFormRes = await cancelFormPending;
+	assert.equal(cancelFormRes.applied, false);
+	assert.equal(savedConfig, null);
+	assert.equal(appliedConfig, null);
+
+	const submitFormPending = openCondenseSettingsForm(harness.ui, {
+		config: DEFAULT_CONFIG,
+		availableModels: [{ id: "gpt-5.4-mini", provider: "openai", name: "GPT-5.4 Mini" }],
+		applyConfig: (cfg) => {
+			appliedConfig = cfg;
+		},
+		save: async (cfg) => {
+			savedConfig = cfg;
+		},
+	});
+	const submitFormOpen = await harness.nextFrame((f) => f.type === "decision.open" && f.payload.kind === "form");
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "form-submit",
+		type: "decision.reply",
+		payload: {
+			requestId: submitFormOpen.payload.requestId,
+			cancelled: false,
+			values: {
+				enabled: "off",
+				summarizerModel: "openai/gpt-5.4-mini",
+				protectedTools: "read, grep",
+				protectedPaths: "src/**, docs/**",
+				minBatchChars: "not-a-valid-number",
+			},
+		},
+	});
+	const submitFormRes = await submitFormPending;
+	assert.equal(submitFormRes.applied, true);
+	assert.equal(appliedConfig.enabled, false);
+	assert.equal(savedConfig.summarizerModel, "openai/gpt-5.4-mini");
+	assert.deepEqual(savedConfig.protectedTools, ["read", "grep"]);
+	assert.deepEqual(savedConfig.protectedPaths, ["src/**", "docs/**"]);
+	assert.ok(submitFormRes.invalidFields.includes("minBatchChars"));
+
+	// --- 3. Unified CompletionBridge (commands + skill-mux CJK/emoji UTF-8 + neural-search @ + AbortSignal) ---
+	const completionBridge = new CompletionBridge({
+		listCommands: () => [
+			{
+				name: "pruner",
+				description: "Configure context pruning",
+				getArgumentCompletions: (prefix) =>
+					["on", "off", "status"].filter((v) => v.startsWith(prefix)).map((v) => ({ value: v })),
+			},
+			{ name: "goal", description: "Goal mode" },
+		],
+		listSkills: () => [
+			{ name: "alpha", description: "Alpha skill" },
+			{ name: "beta-review", description: "Beta reviewer" },
+		],
+		searchMentions: async (query, signal) => {
+			if (signal.aborted) return [];
+			return [{ relativePath: "src/tui-host/entry.ts", label: "entry.ts", kind: "file" }].filter((item) =>
+				item.relativePath.includes(query),
+			);
+		},
+	});
+	harness.server.bridges.register(completionBridge);
+
+	// 3a. Multi-skill completion with 3-byte UTF-8 CJK `￥` + UTF-8/UTF-16 emoji roundtrip + mid-char/NaN safety.
+	const emojiSample = "读取 🚀 ￥be";
+	assert.equal(utf8ByteOffsetToUtf16(emojiSample, Buffer.byteLength(emojiSample, "utf8")), emojiSample.length);
+	assert.equal(utf16ToUtf8ByteOffset(emojiSample, emojiSample.length), Buffer.byteLength(emojiSample, "utf8"));
+	assert.equal(utf8ByteOffsetToUtf16("🚀a", 2), 0); // Mid-emoji snaps cleanly before surrogate pair
+	assert.equal(utf8ByteOffsetToUtf16("🚀a", Number.NaN), 0);
+	assert.equal(utf16ToUtf8ByteOffset("🚀a", Number.NaN), 0);
+
+	const multiSkillLine = "/skill:alpha ￥be";
+	const endBytes = Buffer.byteLength(multiSkillLine, "utf8");
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "cmp-skill",
+		type: "completion.query",
+		payload: {
+			sessionEpoch: 1,
+			draftRev: 7,
+			trigger: "skill",
+			cursor: endBytes,
+			coordUnit: "utf8_byte",
+			prefix: "￥be",
+			lineText: multiSkillLine,
+			limit: 10,
+		},
+	});
+	const skillCmp = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "cmp-skill");
+	assert.equal(skillCmp.payload.draftRev, 7);
+	assert.equal(skillCmp.payload.coordUnit, "utf8_byte");
+	assert.equal(skillCmp.payload.items[0].value, "￥beta-review ");
+	assert.equal(skillCmp.payload.replaceStart, Buffer.byteLength("/skill:alpha ", "utf8"));
+	assert.equal(skillCmp.payload.replaceEnd, endBytes);
+
+	// 3b. Pi slash command argument completions (`/pruner o`).
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "cmp-cmd",
+		type: "completion.query",
+		payload: {
+			sessionEpoch: 1,
+			draftRev: 8,
+			trigger: "slash",
+			cursor: 9,
+			coordUnit: "utf16_code_unit",
+			prefix: "o",
+			lineText: "/pruner o",
+			limit: 10,
+		},
+	});
+	const cmdCmp = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "cmp-cmd");
+	assert.deepEqual(
+		cmdCmp.payload.items.map((i) => i.value),
+		["on", "off"],
+	);
+	assert.equal(cmdCmp.payload.replaceStart, 8);
+	assert.equal(cmdCmp.payload.replaceEnd, 9);
+
+	// 3c. `@` mention search with 3-byte CJK + 4-byte emoji UTF-8 byte cursor + skipping path navigation (`@./foo`).
+	const mentionLine = "读取 🚀 @entry";
+	const mentionEndBytes = Buffer.byteLength(mentionLine, "utf8");
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "cmp-mention",
+		type: "completion.query",
+		payload: {
+			sessionEpoch: 1,
+			draftRev: 9,
+			trigger: "mention",
+			cursor: mentionEndBytes,
+			coordUnit: "utf8_byte",
+			prefix: "entry",
+			lineText: mentionLine,
+			limit: 10,
+		},
+	});
+	const mentionCmp = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "cmp-mention");
+	assert.equal(mentionCmp.payload.items[0].value, "@src/tui-host/entry.ts");
+	assert.equal(mentionCmp.payload.replaceStart, Buffer.byteLength("读取 🚀 ", "utf8"));
+	assert.equal(mentionCmp.payload.replaceEnd, mentionEndBytes);
+
+	const pathNavResult = await completionBridge.query(
+		{
+			sessionEpoch: 1,
+			draftRev: 10,
+			trigger: "mention",
+			cursor: 11,
+			coordUnit: "utf16_code_unit",
+			prefix: "./foo",
+			lineText: "read @./foo",
+			limit: 10,
+		},
+		new AbortController().signal,
+	);
+	assert.equal(pathNavResult, null);
+
+	// 3d. AbortSignal cancellation returns null cleanly.
+	const abortedCtrl = new AbortController();
+	abortedCtrl.abort("stale_draft");
+	const abortedRes = await completionBridge.query(
+		{
+			sessionEpoch: 1,
+			draftRev: 11,
+			trigger: "mention",
+			cursor: 11,
+			coordUnit: "utf16_code_unit",
+			prefix: "entry",
+			lineText: "read @entry",
+			limit: 10,
+		},
+		abortedCtrl.signal,
+	);
+	assert.equal(abortedRes, null);
+
+	// --- 4. McpPanelBridge (`/mcp` structured panel) ---
+	const mcpServers = [
+		{ name: "github", transport: "http", status: "connected", enabled: true, toolsCount: 12, supportsAuth: true },
+		{ name: "local-fs", transport: "stdio", status: "disconnected", enabled: true, toolsCount: 4, supportsAuth: false },
+	];
+	const mcpOps = [];
+	const mcpBridge = new McpPanelBridge({
+		listServers: () => mcpServers,
+		getErrors: () => [],
+		reconnect: async (serverName) => {
+			mcpOps.push({ op: "reconnect", serverName });
+			const srv = mcpServers.find((s) => s.name === serverName);
+			if (srv) srv.status = "connected";
+		},
+		authenticate: async (serverName, mode) => {
+			mcpOps.push({ op: "auth", serverName, mode });
+		},
+		toggle: async (serverName, enabled) => {
+			mcpOps.push({ op: "toggle", serverName, enabled });
+			const srv = mcpServers.find((s) => s.name === serverName);
+			if (srv) srv.enabled = enabled;
+		},
+		reload: async () => {
+			mcpOps.push({ op: "reload" });
+		},
+	});
+	harness.server.bridges.register(mcpBridge);
+	await mcpBridge.open();
+	const mcpOpen = await harness.nextFrame((f) => f.type === "view.open" && f.payload.viewId === MCP_VIEW_ID);
+	assert.equal(mcpOpen.payload.state.servers.length, 2);
+
+	const reconnectResp = await harness.request("action", {
+		target: MCP_VIEW_ID,
+		kind: "reconnect",
+		payload: { server: "local-fs" },
+	});
+	assert.equal(reconnectResp.payload.ok, true);
+	assert.equal(mcpServers[1].status, "connected");
+
+	// Auth on stdio server with supportsAuth: false fails closed!
+	const badAuth = await harness.request("action", {
+		target: MCP_VIEW_ID,
+		kind: "auth",
+		payload: { server: "local-fs", mode: "login" },
+	});
+	assert.equal(badAuth.payload.ok, false);
+	assert.equal(badAuth.payload.error.code, "MCP_AUTH_UNSUPPORTED");
+
+	const okAuth = await harness.request("action", {
+		target: MCP_VIEW_ID,
+		kind: "auth",
+		payload: { server: "github", mode: "login" },
+	});
+	assert.equal(okAuth.payload.ok, true);
+
+	const toggleResp = await harness.request("action", {
+		target: MCP_VIEW_ID,
+		kind: "toggle",
+		payload: { server: "github", enabled: false },
+	});
+	assert.equal(toggleResp.payload.ok, true);
+	assert.equal(mcpServers[0].enabled, false);
+
+	await harness.request("action", { target: MCP_VIEW_ID, kind: "close" });
+	await harness.nextFrame((f) => f.type === "view.close" && f.payload.viewId === MCP_VIEW_ID);
+});
+
+test("fresh Node process: activating all Metis bridges + native-ui extensions loads ZERO @earendil-works/pi-tui", () => {
+	const entryUrl = new URL("../../src/tui-host/entry.ts", import.meta.url).href;
+	const appearanceUrl = new URL("../../extensions/appearance.ts", import.meta.url).href;
+	const askUrl = new URL("../../extensions/ask-user-question.ts", import.meta.url).href;
+	const executionUrl = new URL("../../extensions/execution.ts", import.meta.url).href;
+	const skillEntryUrl = new URL("../../extensions/skill-entry.ts", import.meta.url).href;
+
+	const script = `
+		import { registerHooks } from "node:module";
+		const loaded = [];
+		registerHooks({
+			resolve(specifier, context, nextResolve) {
+				loaded.push(specifier);
+				return nextResolve(specifier, context);
+			},
+		});
+		const host = await import(${JSON.stringify(entryUrl)});
+		const transport = new host.NativeHostTransport({ stdinLease: null });
+		const server = new host.NativeHostServer({
+			release: "0.25.0",
+			transport,
+			bootstrap: async () => { throw new Error("unused"); },
+		});
+		// Instantiate and register ALL 7 Metis pure-data bridges!
+		server.bridges.register(new host.AppearanceMetricsBridge());
+		server.bridges.register(new host.QuestionnaireBridge());
+		server.bridges.register(new host.BtwBridge());
+		server.bridges.register(new host.GoalBridge());
+		server.bridges.register(new host.SubagentsBridge());
+		server.bridges.register(new host.BgShellBridge());
+		server.bridges.register(new host.CompletionBridge());
+		server.bridges.register(new host.McpPanelBridge());
+
+		// Load & activate zero-SDK native-ui extension entrypoints.
+		const handlers = new Map();
+		const fakePi = {
+			on: (name, fn) => handlers.set(name, fn),
+			registerCommand: () => {},
+			registerShortcut: () => {},
+			registerTool: () => {},
+			getThinkingLevel: () => "medium",
+			getAllTools: () => [],
+			events: { on: () => () => {} },
+		};
+		const ctx = {
+			mode: "native-ui",
+			hasUI: true,
+			cwd: process.cwd(),
+			sessionManager: { getSessionId: () => "fresh-1", getEntries: () => [] },
+			ui: server.ui,
+		};
+		(await import(${JSON.stringify(appearanceUrl)})).default(fakePi);
+		handlers.get("session_start")?.({}, ctx);
+		(await import(${JSON.stringify(askUrl)})).default(fakePi);
+		(await import(${JSON.stringify(executionUrl)})).default(fakePi);
+		(await import(${JSON.stringify(skillEntryUrl)})).default(fakePi);
+
+		await server.shutdown("probe_done");
+		const bad = loaded.filter((s) =>
+			s.includes("pi-tui") ||
+			s.includes("modes/interactive") ||
+			s.includes("embedded-view") ||
+			s.includes("tui-entry")
+		);
+		console.log(JSON.stringify({ totalResolved: loaded.length, bad }));
+		if (bad.length > 0) process.exit(1);
+	`;
+
+	const output = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+		encoding: "utf8",
+		cwd: repoRoot,
+		env: { ...process.env, METIS_NATIVE_UI: "1" },
+	});
+	const parsed = JSON.parse(output.trim());
+	assert.ok(parsed.totalResolved > 0);
+	assert.deepEqual(parsed.bad, []);
+});
+
+test("fresh Node process: all guarded Metis extension entrypoints have zero Metis-level pi-tui or EmbeddedView imports", () => {
+	const extensions = [
+		"appearance",
+		"ask-user-question",
+		"btw",
+		"goal",
+		"subagents",
+		"execution",
+		"condense",
+		"skill-entry",
+		"skill-mux",
+		"neural-search",
+		"action-fusion",
+		"mcp",
+	];
+	const script = `
+		import { registerHooks } from "node:module";
+		const repoHits = [];
+		registerHooks({
+			resolve(specifier, context, nextResolve) {
+				const parent = context.parentURL || "";
+				const isRepoFile = !parent.includes("/node_modules/");
+				if (
+					isRepoFile &&
+					(specifier.includes("pi-tui") ||
+						specifier.includes("embedded-view") ||
+						specifier.includes("tui-entry") ||
+						specifier.includes("background-shell-widget") ||
+						specifier.includes("btw/view") ||
+						specifier.includes("subagents/ui/viewer"))
+				) {
+					repoHits.push({ specifier, parent });
+				}
+				return nextResolve(specifier, context);
+			},
+		});
+		for (const ext of ${JSON.stringify(extensions)}) {
+			await import("./extensions/" + ext + ".ts");
+		}
+		console.log(JSON.stringify({ count: ${extensions.length}, repoHits }));
+		if (repoHits.length > 0) process.exit(1);
+	`;
+	const output = execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+		encoding: "utf8",
+		cwd: repoRoot,
+		env: { ...process.env, METIS_NATIVE_UI: "1" },
+	});
+	const parsed = JSON.parse(output.trim());
+	assert.equal(parsed.count, extensions.length);
+	assert.deepEqual(parsed.repoHits, []);
+});
