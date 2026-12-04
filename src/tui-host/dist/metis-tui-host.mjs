@@ -940,7 +940,6 @@ var NativeUiController = class {
     pending.resolve(reply);
     return true;
   }
-  /** Fail-closed cancellation of all in-flight decisions and editor reads on disconnect or switch. */
   cancelAllPending(reason) {
     for (const [requestId, pending] of this.pendingDecisions) {
       if (pending.timer) clearTimeout(pending.timer);
@@ -2124,7 +2123,6 @@ var DualLaneScheduler = class {
     this.resetDroppedSeq = void 0;
     this.pendingReset = void 0;
   }
-  /** Clears latched data reset only once client explicitly acknowledges through droppedThroughSeq. */
   ackDataReset(throughSeq) {
     if (!this.dataInReset) return false;
     if (this.resetDroppedSeq !== void 0 && throughSeq < this.resetDroppedSeq) return false;
@@ -2254,7 +2252,6 @@ var NativeHostTransport = class {
       this.attachStdinLease(options.stdinLease);
     }
   }
-  /** Watches an explicit stdin EOF lease stream so host shuts down if parent dies. */
   attachStdinLease(stdinStream) {
     this.leaseCleanup?.();
     const onLeaseLost = () => {
@@ -2271,7 +2268,6 @@ var NativeHostTransport = class {
   setCallbacks(callbacks) {
     this.callbacks = callbacks;
   }
-  /** Binds a private Unix socket (`0o600`) or Windows named pipe (`\\.\pipe\...`). */
   async listen(endpoint) {
     const isWinPipe = endpoint.startsWith("\\\\.\\pipe\\") || endpoint.startsWith("//./pipe/");
     if (!isWinPipe) {
@@ -2306,7 +2302,6 @@ var NativeHostTransport = class {
     }
     return endpoint;
   }
-  /** Attaches an already-open Duplex stream (accepted socket or socketpair) and starts reading immediately. */
   attachStream(stream) {
     if (this.closed) {
       stream.destroy();

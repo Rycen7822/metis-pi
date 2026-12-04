@@ -270,7 +270,7 @@ impl BackendSupervisor {
             }
 
             if let Ok(Some(status)) = self.child.try_wait() {
-                let drains: Vec<_> = self.diag_drains.drain(..).collect();
+                let drains = std::mem::take(&mut self.diag_drains);
                 let _ = tokio::time::timeout(Duration::from_millis(200), async move {
                     for handle in drains {
                         let _ = handle.await;
