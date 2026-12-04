@@ -2,6 +2,8 @@
 //! streaming Markdown, syntax highlighting, and diff crate for Metis TUI.
 
 pub mod canvas;
+pub mod diff;
+pub mod highlight;
 pub mod oklab;
 pub mod provenance;
 pub mod text;
@@ -11,6 +13,8 @@ pub use canvas::{
     Cell, CellBuffer, DiffEmitter, DiffOptions, HyperlinkTable, KITTY_DELETE_PLACEMENTS,
     KittyImageSlot, Rect, SearchMatch, SelectionHighlight,
 };
+pub use diff::{DiffMode, DiffRenderOptions, render_diff, render_unified_diff};
+pub use highlight::{find_syntax, highlight_code, highlight_lines_coherent};
 pub use provenance::{
     CopySpan, CopySpanKind, RowBreakKind, SelectionExtractor, SelectionPoint, SelectionRange,
     StyledRow, StyledSpan, WrapInputSpan, WrapOptions, wrap_spans,
