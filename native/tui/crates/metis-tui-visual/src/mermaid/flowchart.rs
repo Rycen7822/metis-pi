@@ -271,14 +271,13 @@ fn parse_flow_statement(graph: &mut FlowGraph, stmt: &str, sg: Option<usize>) ->
     let Some(mut left_group) = parse_node_group(graph, stmt, &mut pos, sg) else {
         return false;
     };
-    let mut parsed_any_edge = false;
     loop {
         skip_ws(stmt, &mut pos);
         if pos >= stmt.len() {
             break;
         }
         let Some(op) = parse_edge_op(stmt, &mut pos) else {
-            return parsed_any_edge || pos >= stmt.len();
+            return false;
         };
         skip_ws(stmt, &mut pos);
         let Some(right_group) = parse_node_group(graph, stmt, &mut pos, sg) else {
@@ -297,7 +296,6 @@ fn parse_flow_statement(graph: &mut FlowGraph, stmt: &str, sg: Option<usize>) ->
             }
         }
         left_group = right_group;
-        parsed_any_edge = true;
     }
     true
 }

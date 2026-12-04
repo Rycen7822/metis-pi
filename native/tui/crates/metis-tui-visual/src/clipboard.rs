@@ -1027,14 +1027,15 @@ fn run_stdout_tool(program: &str, args: &[&str], timeout: Duration) -> Result<Ve
         .spawn()
         .map_err(|e| ClipboardError::Unavailable(format!("{program}: {e}")))?;
 
-    let mut stdout = child
+    let stdout = child
         .stdout
         .take()
         .ok_or_else(|| ClipboardError::Io(format!("{program}: missing stdout")))?;
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let res = stdout.read_to_end(&mut buf).map(|_| buf);
+        let mut limited = stdout.take((MAX_PASTED_IMAGE_BYTES + 1) as u64);
+        let res = limited.read_to_end(&mut buf).map(|_| buf);
         let _ = tx.send(res);
     });
 
@@ -1064,6 +1065,12 @@ fn run_stdout_tool(program: &str, args: &[&str], timeout: Duration) -> Result<Ve
         .map_err(|_| ClipboardError::Unavailable(format!("{program} stdout read timed out")))?
         .map_err(|e| ClipboardError::Io(format!("{program} stdout: {e}")))?;
 
+    if data.len() > MAX_PASTED_IMAGE_BYTES {
+        return Err(ClipboardError::PayloadTooLarge {
+            actual: data.len(),
+            limit: MAX_PASTED_IMAGE_BYTES,
+        });
+    }
     if !status.success() {
         return Err(ClipboardError::NoContent);
     }

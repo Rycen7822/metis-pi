@@ -93,12 +93,15 @@ pub fn render_math_block_rows(
         let compact = render_latex(source, LatexOptions { display: false })
             .unwrap_or_else(|| source.to_string());
         let mut prefix = Vec::new();
-        if !block_indent.is_empty() && indent_w < width {
+        let effective_indent_w = if !block_indent.is_empty() && indent_w < width {
             prefix.push((
                 StyledSpan::new(block_indent, Style::new()),
                 CopySpanKind::Decoration,
             ));
-        }
+            indent_w
+        } else {
+            0
+        };
         let wrap_opts = WrapOptions {
             first_prefix: prefix.clone(),
             continuation_prefix: prefix,
@@ -107,7 +110,7 @@ pub fn render_math_block_rows(
         };
         let mut rows = wrap_spans(&[WrapInputSpan::content(compact, math_style)], width, &wrap_opts);
         if copy_mode == MathCopyMode::LatexSource {
-            apply_source_copy_spans(&mut rows, indent_w, source);
+            apply_source_copy_spans(&mut rows, effective_indent_w, source);
         }
         return Some(rows);
     }
