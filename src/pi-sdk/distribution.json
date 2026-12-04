@@ -129,14 +129,14 @@
     },
     {
       "file": "0039-native-ui-extension-mode.patch",
-      "sha256": "a8f110668002a7400ced512239cda78c4afec7ad87fe1dab6d3de07266ef04c4"
+      "sha256": "0ca610315994f8a6372af1135f50baa0de8fbc435e2ca699030ec0079cb3dfba"
     }
   ],
-  "patchSet": "a492db27e964c3bd7d2e34b3581f95a6d366bd465f1d9c3a399806fed203bc79",
+  "patchSet": "0ab0573216288c14dd301b2d17fa04401e74aa36c0d01dbf267985ee5da4af78",
   "archive": {
     "file": "pi-1.8.0.tgz",
-    "sha256": "34c08cbdc2dddb2410bef32c8471b20de83d91fa9407ea344711e22f63134196",
-    "bytes": 6289018,
-    "unpackedBytes": 27977979
+    "sha256": "c8df60037e15073375f6a521a2939f2e6391c0fc70a3e90069675cdb0140a905",
+    "bytes": 6290927,
+    "unpackedBytes": 27984818
   }
 }
