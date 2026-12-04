@@ -1,0 +1,974 @@
+import { randomUUID } from "node:crypto";
+import path from "node:path";
+import { type HistorySessionSource, HistoryViewService } from "./history-view.ts";
+import {
+	NATIVE_UI_CAPABILITIES,
+	type NativeExtensionUIContext,
+	NativeUiController,
+} from "./native-ui-context.ts";
+import {
+	type AckPayload,
+	type ActionPayload,
+	type BlockedKind,
+	type BodyPartRequestPayload,
+	type BootDecisionKind,
+	type BootDecisionOption,
+	type BootReplyPayload,
+	type CompletionQueryPayload,
+	type CompletionResultPayload,
+	type CreditPayload,
+	type DecisionReplyPayload,
+	type DiagnosticItem,
+	type Durability,
+	type EditorReadTextReplyPayload,
+	type EntryLinkPayload,
+	type HelloPayload,
+	type HistoryOpenPayload,
+	type HistoryPageRequestPayload,
+	type InvalidationReason,
+	type KnownMessageType,
+	type Lane,
+	type OpCancelPayload,
+	PROTOCOL_MAJOR,
+	PROTOCOL_MINOR,
+	type PayloadByType,
+	type ProtocolError,
+	type SnapshotKey,
+	type TreeChildrenRequestPayload,
+	type TurnAbortPayload,
+	type TurnPromptPayload,
+	type WireEnvelope,
+	type WireFrame,
+	type WireLimits,
+	defaultWireLimits,
+} from "./protocol-types.ts";
+import type { NativeHostTransport } from "./transport.ts";
+
+const MAX_TOOL_PREVIEW_CHARS = 4096;
+
+export interface BootDecisionRequest {
+	kind: BootDecisionKind;
+	cwd: string;
+	title: string;
+	message?: string;
+	options: BootDecisionOption[];
+	deadlineMs?: number;
+	timeoutMs?: number;
+	blockedKind?: BlockedKind;
+}
+
+export interface BootDecisionOutcome {
+	accepted: boolean;
+	choiceId?: string;
+	cancelled: boolean;
+	timedOut: boolean;
+	reason?: string;
+}
+
+export interface SessionAppendNotification {
+	entryId: string;
+	parentId: string | null;
+	entryType: string;
+	durability: Durability;
+	liveId?: string;
+	message?: unknown;
+}
+
+/** Minimal headless session event shape (strictly stripped of large payload arrays before wire emission). */
+export type HeadlessSessionEvent =
+	| { type: "agent_start"; runId?: string }
+	| {
+			type: "message_update";
+			runId?: string;
+			liveId?: string;
+			partId?: string;
+			blockKind?: string;
+			delta?: string;
+			assistantMessageEvent?: { type?: string; delta?: string; contentIndex?: number };
+	  }
+	| {
+			type: "tool_args_received";
+			runId?: string;
+			liveId?: string;
+			toolCallId: string;
+			parentToolCallId?: string;
+			toolName: string;
+			argsSummary?: string;
+	  }
+	| {
+			type: "tool_execution_start";
+			runId?: string;
+			liveId?: string;
+			toolCallId: string;
+			parentToolCallId?: string;
+			toolName: string;
+			args?: unknown;
+	  }
+	| {
+			type: "tool_execution_update";
+			runId?: string;
+			liveId?: string;
+			toolCallId: string;
+			parentToolCallId?: string;
+			partialResult?: unknown;
+			previewText?: string;
+			totalBytes?: number;
+	  }
+	| {
+			type: "tool_execution_end";
+			runId?: string;
+			liveId?: string;
+			toolCallId: string;
+			parentToolCallId?: string;
+			toolName: string;
+			isError?: boolean;
+			result?: unknown;
+			previewText?: string;
+			totalBytes?: number;
+			durationMs?: number;
+	  }
+	| { type: "queue_update"; steering: string[]; followUp: string[] }
+	| { type: "cache_notice"; kind: string; message: string; savedTokens?: number; wastedTokens?: number }
+	| { type: "turn_end"; messages?: unknown[]; toolResults?: unknown[] }
+	| { type: "agent_end"; messages?: unknown[]; willRetry?: boolean }
+	| { type: "agent_settled"; runId?: string; aborted: boolean; willRetry?: boolean; stopReason?: string; error?: string };
+
+export interface HeadlessSessionAdapter {
+	readonly sessionManager: HistorySessionSource & {
+		onEntryAppended?(listener: (info: SessionAppendNotification) => void): () => void;
+	};
+	readonly hasModel: boolean;
+	readonly projectTrusted: boolean;
+	readonly diagnostics?: DiagnosticItem[];
+	subscribe(listener: (event: HeadlessSessionEvent) => void): () => void;
+	bindExtensions(uiContext: NativeExtensionUIContext, mode: "native-ui"): Promise<void>;
+	prompt(
+		req: TurnPromptPayload,
+		signal: AbortSignal,
+	): Promise<{ disposition: "started" | "queued" | "handled" | "error"; runId?: string; error?: string }>;
+	steer?(req: TurnPromptPayload): Promise<void>;
+	followUp?(req: TurnPromptPayload): Promise<void>;
+	clearQueue?(): Promise<void>;
+	abort(targetRunId?: string): Promise<void>;
+	compact?(customInstructions?: string, signal?: AbortSignal): Promise<void>;
+	abortCompaction?(): Promise<void>;
+	abortRetry?(): Promise<void>;
+	runBash?(command: string, excludeFromContext: boolean, signal: AbortSignal): Promise<unknown>;
+	abortBash?(): Promise<void>;
+	queryCompletions?(query: CompletionQueryPayload, signal: AbortSignal): Promise<CompletionResultPayload>;
+	handleControlOp?(type: string, payload: unknown, signal: AbortSignal): Promise<unknown>;
+	dispose?(): Promise<void>;
+}
+
+export interface HostBootstrapContext {
+	readonly bootId: string;
+	readonly connectionId: string;
+	readonly uiContext: NativeExtensionUIContext;
+	requestBootDecision(req: BootDecisionRequest): Promise<BootDecisionOutcome>;
+}
+
+export interface NativeHostServerOptions {
+	release: string;
+	transport: NativeHostTransport;
+	bootstrap: (ctx: HostBootstrapContext) => Promise<HeadlessSessionAdapter>;
+	limits?: Partial<WireLimits>;
+	maxWalkSteps?: number;
+	maxInlineEntryBytes?: number;
+	isVisibleCustomType?: (customType: string) => boolean;
+}
+
+interface PendingBootDecision {
+	requestId: string;
+	bootId: string;
+	canonicalCwd: string;
+	resolve: (outcome: BootDecisionOutcome) => void;
+	timer?: ReturnType<typeof setTimeout>;
+}
+
+function summarizeBoundedPreview(value: unknown, explicitPreview?: string, explicitBytes?: number): {
+	previewText: string;
+	truncated: boolean;
+	totalBytes: number;
+} {
+	if (explicitPreview !== undefined) {
+		const truncated = explicitPreview.length > MAX_TOOL_PREVIEW_CHARS;
+		const previewText = truncated ? explicitPreview.slice(0, MAX_TOOL_PREVIEW_CHARS) : explicitPreview;
+		return {
+			previewText,
+			truncated,
+			totalBytes: explicitBytes ?? Buffer.byteLength(explicitPreview, "utf8"),
+		};
+	}
+	if (typeof value === "string") {
+		const totalBytes = explicitBytes ?? Buffer.byteLength(value, "utf8");
+		const truncated = value.length > MAX_TOOL_PREVIEW_CHARS;
+		return {
+			previewText: truncated ? value.slice(0, MAX_TOOL_PREVIEW_CHARS) : value,
+			truncated,
+			totalBytes,
+		};
+	}
+	if (value && typeof value === "object" && "content" in value && Array.isArray((value as { content: unknown }).content)) {
+		// Walk text blocks without JSON.stringify'ing giant nested tool results.
+		const blocks = (value as { content: unknown[] }).content;
+		let out = "";
+		let totalBytes = 0;
+		let truncated = false;
+		for (const block of blocks) {
+			if (!block || typeof block !== "object") continue;
+			const text = (block as { text?: unknown }).text;
+			if (typeof text !== "string") continue;
+			totalBytes += Buffer.byteLength(text, "utf8");
+			if (out.length < MAX_TOOL_PREVIEW_CHARS) {
+				const room = MAX_TOOL_PREVIEW_CHARS - out.length;
+				if (text.length > room) {
+					out += text.slice(0, room);
+					truncated = true;
+				} else {
+					out += text;
+				}
+			} else {
+				truncated = true;
+			}
+		}
+		return { previewText: out, truncated, totalBytes: explicitBytes ?? totalBytes };
+	}
+	return { previewText: "", truncated: false, totalBytes: explicitBytes ?? 0 };
+}
+
+/**
+ * Bidirectional Node headless host server.
+ * Key invariant: IPC reader, stdin EOF lease, and control handlers attach BEFORE any
+ * pre-trust decision, resource loading, or `session_start` extension hook executes.
+ */
+export class NativeHostServer {
+	readonly connectionId: string;
+	readonly bootId: string;
+	readonly limits: WireLimits;
+	readonly uiController: NativeUiController;
+
+	private readonly release: string;
+	private readonly transport: NativeHostTransport;
+	private readonly bootstrapFn: (ctx: HostBootstrapContext) => Promise<HeadlessSessionAdapter>;
+	private readonly historyOptions: Pick<
+		NativeHostServerOptions,
+		"maxWalkSteps" | "maxInlineEntryBytes" | "isVisibleCustomType"
+	>;
+
+	private seq = 0;
+	private sessionEpoch = 0;
+	private negotiated = false;
+	private disposed = false;
+	private readerAttached = false;
+	private bootstrapStarted = false;
+	private readonly ackedSeqByLane = new Map<Lane, number>();
+	private activeRunId: string | undefined;
+	private activeRunTurns = 0;
+	private activeRunMessages = 0;
+	private activeRunToolResults = 0;
+	private readonly partByteOffsets = new Map<string, number>();
+	private readonly inflightRequests = new Map<string, AbortController>();
+	private readonly pendingBootDecisions = new Map<string, PendingBootDecision>();
+	private readonly consumedBootRequestIds = new Set<string>();
+	private switchQueue: Promise<void> = Promise.resolve();
+
+	private session: HeadlessSessionAdapter | undefined;
+	private historyView: HistoryViewService | undefined;
+	private unsubscribeSession: (() => void) | undefined;
+	private unsubscribeEntryLink: (() => void) | undefined;
+
+	constructor(options: NativeHostServerOptions) {
+		this.connectionId = `conn-${randomUUID()}`;
+		this.bootId = `boot-${randomUUID()}`;
+		this.release = options.release;
+		this.transport = options.transport;
+		this.bootstrapFn = options.bootstrap;
+		this.limits = { ...defaultWireLimits(), ...(options.limits ?? {}) };
+		this.historyOptions = {
+			maxWalkSteps: options.maxWalkSteps,
+			maxInlineEntryBytes: options.maxInlineEntryBytes,
+			isVisibleCustomType: options.isVisibleCustomType,
+		};
+		this.uiController = new NativeUiController({
+			isConnected: () => this.transport.isConnected && !this.disposed,
+			sendDecisionOpen: (payload) => this.emit("control", "decision.open", payload),
+			sendDecisionDismiss: (payload) => this.emit("control", "decision.dismiss", payload),
+			sendEditorReadText: (requestId) => this.emit("control", "editor.read_text", { requestId }),
+			sendEditorSetText: (text, paste) => this.emit("control", "editor.set_text", { text, paste }),
+			sendNotify: (level, message) => this.emit("control", "notify", { level, message }),
+			sendStatus: (key, text) => this.emit("control", "status", { key, text }),
+			sendWidget: (key, lines, placement) => this.emit("control", "widget", { key, lines, placement }),
+			sendWorking: (visible, message, hiddenThinkingLabel) =>
+				this.emit("control", "working", {
+					visible,
+					...(message !== undefined ? { message } : {}),
+					...(hiddenThinkingLabel !== undefined ? { hiddenThinkingLabel } : {}),
+				}),
+			sendTitle: (title) => this.emit("control", "title", { title }),
+			sendViewOpen: (viewId, kind, title, generation, state) =>
+				this.emit("control", "view.open", { viewId, kind, title, generation, state }),
+			sendViewStatePatch: (viewId, generation, patch) =>
+				this.emit("control", "view.state_patch", { viewId, generation, patch }),
+			sendViewClose: (viewId, reason) =>
+				this.emit("control", "view.close", { viewId, ...(reason !== undefined ? { reason } : {}) }),
+		});
+
+		// Attach IPC reader/cancel/disconnect callbacks IMMEDIATELY before any bootstrap or session_start hook.
+		this.attachTransport();
+	}
+
+	get isReaderAttached(): boolean {
+		return this.readerAttached;
+	}
+
+	get currentHistoryView(): HistoryViewService | undefined {
+		return this.historyView;
+	}
+
+	get currentSnapshot(): SnapshotKey | undefined {
+		return this.historyView?.currentSnapshotKey("chat");
+	}
+
+	getAckedSeq(lane: Lane): number {
+		return this.ackedSeqByLane.get(lane) ?? 0;
+	}
+
+	private attachTransport(): void {
+		if (this.readerAttached) return;
+		this.readerAttached = true;
+		this.transport.setCallbacks({
+			onFrame: (frame) => this.handleIncomingFrame(frame),
+			onProtocolError: () => {
+				void this.shutdown("protocol_error");
+			},
+			onDisconnect: (reason) => {
+				void this.shutdown(reason);
+			},
+		});
+	}
+
+	private nextSeq(): number {
+		this.seq += 1;
+		return this.seq;
+	}
+
+	private emit<K extends KnownMessageType>(
+		lane: Lane,
+		type: K,
+		payload: PayloadByType[K],
+		id?: string,
+	): void {
+		if (this.disposed) return;
+		const env: WireEnvelope<K, PayloadByType[K]> = {
+			v: PROTOCOL_MAJOR,
+			lane,
+			seq: this.nextSeq(),
+			...(id !== undefined ? { id } : {}),
+			type,
+			payload,
+		};
+		this.transport.sendEnvelope(env, this.historyView?.currentSnapshotKey("chat"));
+	}
+
+	private sendResponse(requestId: string, ok: boolean, result?: unknown, error?: ProtocolError): void {
+		this.emit("control", "response", {
+			requestId,
+			ok,
+			...(result !== undefined ? { result } : {}),
+			...(error !== undefined ? { error } : {}),
+		});
+	}
+
+	/** Requests a pre-session bootstrap decision bound to canonical cwd + bootId + one-shot requestId. */
+	requestBootDecision(req: BootDecisionRequest): Promise<BootDecisionOutcome> {
+		const requestId = `boot-dec-${randomUUID()}`;
+		const canonicalCwd = path.resolve(req.cwd);
+		if (this.disposed || !this.transport.isConnected) {
+			return Promise.resolve({ accepted: false, cancelled: true, timedOut: false, reason: "disconnected" });
+		}
+		const deadlineMs = req.deadlineMs ?? (req.timeoutMs ? Date.now() + req.timeoutMs : undefined);
+		return new Promise<BootDecisionOutcome>((resolve) => {
+			const entry: PendingBootDecision = {
+				requestId,
+				bootId: this.bootId,
+				canonicalCwd,
+				resolve,
+			};
+			if (req.timeoutMs && req.timeoutMs > 0) {
+				entry.timer = setTimeout(() => {
+					if (!this.pendingBootDecisions.delete(requestId)) return;
+					this.consumedBootRequestIds.add(requestId);
+					// Fail-closed: timeout NEVER approves trust or destructive options.
+					resolve({ accepted: false, cancelled: true, timedOut: true, reason: "timeout" });
+				}, req.timeoutMs);
+			}
+			this.pendingBootDecisions.set(requestId, entry);
+			this.emit("control", "boot.decision", {
+				requestId,
+				bootId: this.bootId,
+				kind: req.kind,
+				canonicalCwd,
+				title: req.title,
+				...(req.message !== undefined ? { message: req.message } : {}),
+				options: req.options,
+				...(deadlineMs !== undefined ? { deadlineMs } : {}),
+				blockedKind: req.blockedKind ?? (req.kind === "trust" ? "permission" : "question"),
+			});
+		});
+	}
+
+	private handleBootReply(reply: BootReplyPayload): void {
+		if (this.consumedBootRequestIds.has(reply.requestId)) return;
+		const pending = this.pendingBootDecisions.get(reply.requestId);
+		if (!pending) return;
+		const replyCwd = path.resolve(reply.canonicalCwd);
+		if (reply.bootId !== pending.bootId || replyCwd !== pending.canonicalCwd) {
+			// Mismatched binding fails closed instead of accepting a misrouted reply.
+			this.pendingBootDecisions.delete(reply.requestId);
+			this.consumedBootRequestIds.add(reply.requestId);
+			if (pending.timer) clearTimeout(pending.timer);
+			pending.resolve({ accepted: false, cancelled: true, timedOut: false, reason: "binding_mismatch" });
+			return;
+		}
+		this.pendingBootDecisions.delete(reply.requestId);
+		this.consumedBootRequestIds.add(reply.requestId);
+		if (pending.timer) clearTimeout(pending.timer);
+		if (reply.cancelled || !reply.choiceId) {
+			pending.resolve({
+				accepted: false,
+				cancelled: true,
+				timedOut: false,
+				...(reply.reason ? { reason: reply.reason } : {}),
+			});
+			return;
+		}
+		pending.resolve({ accepted: true, choiceId: reply.choiceId, cancelled: false, timedOut: false });
+	}
+
+	private async handleIncomingFrame(frame: WireFrame): Promise<void> {
+		if (this.disposed) return;
+		if (frame.kind === "binary") return;
+		const env = frame.envelope;
+
+		// Control fast-path replies & flow control NEVER wait behind bootstrap or awaited turns.
+		switch (env.type) {
+			case "credit": {
+				const p = env.payload as CreditPayload;
+				this.transport.grantCredit(p.lane, p.bytes);
+				if (p.lane === "data") this.transport.clearDataReset();
+				return;
+			}
+			case "ack": {
+				const ack = env.payload as AckPayload;
+				const prev = this.ackedSeqByLane.get(ack.lane) ?? 0;
+				if (ack.throughSeq > prev) this.ackedSeqByLane.set(ack.lane, ack.throughSeq);
+				return;
+			}
+			case "boot.reply": {
+				this.handleBootReply(env.payload as BootReplyPayload);
+				return;
+			}
+			case "decision.reply": {
+				this.uiController.handleDecisionReply(env.payload as DecisionReplyPayload);
+				return;
+			}
+			case "editor.read_text.reply": {
+				this.uiController.handleEditorReadReply(env.payload as EditorReadTextReplyPayload);
+				return;
+			}
+			case "op.cancel": {
+				const p = env.payload as OpCancelPayload;
+				const controller = this.inflightRequests.get(p.targetRequestId);
+				controller?.abort(new Error(p.reason ?? "cancelled"));
+				if (env.id) this.sendResponse(env.id, true, { cancelled: controller !== undefined });
+				return;
+			}
+			case "turn.abort": {
+				const p = env.payload as TurnAbortPayload;
+				await this.session?.abort(p.targetRunId);
+				if (env.id) this.sendResponse(env.id, true, { aborted: true });
+				return;
+			}
+			case "hello": {
+				await this.handleHello(env.id, env.payload as HelloPayload);
+				return;
+			}
+			default:
+				break;
+		}
+
+		if (!this.negotiated) {
+			if (env.id) {
+				this.sendResponse(env.id, false, undefined, {
+					code: "NOT_NEGOTIATED",
+					message: "Handshake required before sending session requests",
+				});
+			}
+			return;
+		}
+
+		if (!this.session || !this.historyView) {
+			if (env.id) {
+				this.sendResponse(env.id, false, undefined, {
+					code: "HOST_NOT_READY",
+					message: "Session bootstrap is still in progress",
+					retryable: true,
+				});
+			}
+			return;
+		}
+
+		const requestId = env.id;
+		const controller = new AbortController();
+		if (requestId) this.inflightRequests.set(requestId, controller);
+		try {
+			await this.dispatchSessionRequest(env, controller.signal);
+		} catch (error) {
+			if (requestId) {
+				this.sendResponse(requestId, false, undefined, {
+					code: controller.signal.aborted ? "CANCELLED" : "HOST_ERROR",
+					message: error instanceof Error ? error.message : String(error),
+				});
+			}
+		} finally {
+			if (requestId) this.inflightRequests.delete(requestId);
+		}
+	}
+
+	private async handleHello(requestId: string | undefined, payload: HelloPayload): Promise<void> {
+		if (payload.major !== PROTOCOL_MAJOR) {
+			if (requestId) {
+				this.sendResponse(requestId, false, undefined, {
+					code: "PROTOCOL_VERSION_MISMATCH",
+					message: `Unsupported protocol major ${payload.major}; expected ${PROTOCOL_MAJOR}`,
+				});
+			}
+			await this.shutdown("version_mismatch");
+			return;
+		}
+
+		this.negotiated = true;
+		this.emit(
+			"control",
+			"negotiated",
+			{
+				major: PROTOCOL_MAJOR,
+				minor: Math.min(PROTOCOL_MINOR, payload.minor ?? PROTOCOL_MINOR),
+				release: this.release,
+				connectionId: this.connectionId,
+				mode: "native-ui",
+				capabilities: [...NATIVE_UI_CAPABILITIES],
+				limits: this.limits,
+			},
+			requestId,
+		);
+
+		if (this.bootstrapStarted) return;
+		this.bootstrapStarted = true;
+		void this.runBootstrap();
+	}
+
+	private async runBootstrap(): Promise<void> {
+		try {
+			const session = await this.bootstrapFn({
+				bootId: this.bootId,
+				connectionId: this.connectionId,
+				uiContext: this.uiController.context,
+				requestBootDecision: (req) => this.requestBootDecision(req),
+			});
+			if (this.disposed) {
+				await session.dispose?.();
+				return;
+			}
+			await this.bindSession(session);
+			const snapshot = this.historyView!.currentSnapshotKey("chat");
+			this.emit("control", "host.ready", {
+				snapshot,
+				hasModel: session.hasModel,
+				needsLogin: !session.hasModel,
+				projectTrusted: session.projectTrusted,
+				diagnostics: session.diagnostics ?? [],
+			});
+		} catch (error) {
+			this.emit("control", "notify", {
+				level: "error",
+				message: error instanceof Error ? error.message : String(error),
+			});
+			await this.shutdown("bootstrap_failed");
+		}
+	}
+
+	private async bindSession(session: HeadlessSessionAdapter): Promise<void> {
+		this.unsubscribeSession?.();
+		this.unsubscribeEntryLink?.();
+		this.session = session;
+		this.sessionEpoch += 1;
+
+		if (!this.historyView) {
+			this.historyView = new HistoryViewService(session.sessionManager, {
+				connectionId: this.connectionId,
+				...this.historyOptions,
+				getHighWaterSeq: () => this.seq,
+				getActiveRunIds: () => (this.activeRunId ? [this.activeRunId] : []),
+			});
+		} else {
+			this.historyView.replaceSessionSource(session.sessionManager);
+		}
+
+		// Subscribe to SessionManager post-append AND AgentSession events BEFORE bindExtensions/session_start.
+		this.unsubscribeEntryLink = session.sessionManager.onEntryAppended?.((info) => {
+			this.handleEntryAppended(info);
+		});
+		this.unsubscribeSession = session.subscribe((event) => {
+			this.handleSessionEvent(event);
+		});
+
+		await session.bindExtensions(this.uiController.context, "native-ui");
+	}
+
+	private handleEntryAppended(info: SessionAppendNotification): void {
+		if (!this.historyView || this.disposed) return;
+		if (info.entryType === "compaction" || info.entryType === "context_edit") {
+			this.historyView.bumpBranchViewEpoch();
+			this.emit("control", "view.invalidated", {
+				snapshot: this.historyView.currentSnapshotKey("chat"),
+				reason: info.entryType === "compaction" ? "compaction" : "context_edit",
+			});
+		}
+		const payload: EntryLinkPayload = {
+			...(info.liveId !== undefined ? { liveId: info.liveId } : {}),
+			entryId: info.entryId,
+			parentId: info.parentId,
+			entryType: info.entryType,
+			durability: info.durability,
+			snapshotLeafId: this.session?.sessionManager.getLeafId() ?? null,
+			storeGeneration: this.historyView.currentSnapshotKey("chat").storeGeneration,
+		};
+		this.emit("data", "entry.link", payload);
+	}
+
+	notifyViewInvalidated(reason: InvalidationReason): void {
+		if (!this.historyView || this.disposed) return;
+		if (reason === "file_rewrite") this.historyView.bumpStoreGeneration();
+		else if (reason === "reload") this.historyView.bumpProjectionRev();
+		else this.historyView.bumpBranchViewEpoch();
+		this.emit("control", "view.invalidated", {
+			snapshot: this.historyView.currentSnapshotKey("chat"),
+			reason,
+		});
+	}
+
+	private handleSessionEvent(event: HeadlessSessionEvent): void {
+		if (this.disposed || !this.session) return;
+		switch (event.type) {
+			case "agent_start": {
+				this.activeRunId = event.runId ?? `run-${randomUUID()}`;
+				this.activeRunTurns = 0;
+				this.activeRunMessages = 0;
+				this.activeRunToolResults = 0;
+				this.partByteOffsets.clear();
+				this.emit("data", "run.started", {
+					runId: this.activeRunId,
+					sessionId: this.session.sessionManager.getSessionId(),
+					streamKind: "main",
+				});
+				return;
+			}
+			case "message_update": {
+				const delta = event.delta ?? event.assistantMessageEvent?.delta;
+				if (!delta) return;
+				const runId = event.runId ?? this.activeRunId ?? "run-unknown";
+				const liveId = event.liveId ?? `${runId}:msg`;
+				const partId = event.partId ?? String(event.assistantMessageEvent?.contentIndex ?? 0);
+				const blockKind = event.blockKind ?? event.assistantMessageEvent?.type ?? "text";
+				const key = `${liveId}:${partId}`;
+				const offset = this.partByteOffsets.get(key) ?? 0;
+				this.partByteOffsets.set(key, offset + Buffer.byteLength(delta, "utf8"));
+				this.emit("data", "block.delta", { runId, liveId, partId, blockKind, offset, delta });
+				return;
+			}
+			case "tool_args_received": {
+				this.emit("data", "tool.started", {
+					runId: event.runId ?? this.activeRunId ?? "run-unknown",
+					liveId: event.liveId ?? event.toolCallId,
+					toolCallId: event.toolCallId,
+					...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
+					toolName: event.toolName,
+					phase: "args_received",
+					...(event.argsSummary ? { argsSummary: event.argsSummary } : {}),
+				});
+				return;
+			}
+			case "tool_execution_start": {
+				this.emit("data", "tool.started", {
+					runId: event.runId ?? this.activeRunId ?? "run-unknown",
+					liveId: event.liveId ?? event.toolCallId,
+					toolCallId: event.toolCallId,
+					...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
+					toolName: event.toolName,
+					phase: "executing",
+				});
+				return;
+			}
+			case "tool_execution_update": {
+				const preview = summarizeBoundedPreview(event.partialResult, event.previewText, event.totalBytes);
+				this.emit("data", "tool.preview", {
+					runId: event.runId ?? this.activeRunId ?? "run-unknown",
+					liveId: event.liveId ?? event.toolCallId,
+					toolCallId: event.toolCallId,
+					...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
+					replace: true,
+					previewText: preview.previewText,
+					truncated: preview.truncated,
+					...(preview.totalBytes > 0
+						? { bodyRef: { entryId: event.toolCallId, totalBytes: preview.totalBytes } }
+						: {}),
+				});
+				return;
+			}
+			case "tool_execution_end": {
+				this.activeRunToolResults += 1;
+				const preview = summarizeBoundedPreview(event.result, event.previewText, event.totalBytes);
+				this.emit("data", "tool.finished", {
+					runId: event.runId ?? this.activeRunId ?? "run-unknown",
+					liveId: event.liveId ?? event.toolCallId,
+					toolCallId: event.toolCallId,
+					...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
+					toolName: event.toolName,
+					isError: Boolean(event.isError),
+					previewText: preview.previewText,
+					truncated: preview.truncated,
+					...(preview.totalBytes > 0
+						? { bodyRef: { entryId: event.toolCallId, totalBytes: preview.totalBytes } }
+						: {}),
+					...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+				});
+				return;
+			}
+			case "queue_update": {
+				this.emit("control", "queue_update", {
+					steering: event.steering,
+					followUp: event.followUp,
+				});
+				return;
+			}
+			case "cache_notice": {
+				this.emit("data", "cache_notice", {
+					kind: event.kind,
+					message: event.message,
+					...(event.savedTokens !== undefined ? { savedTokens: event.savedTokens } : {}),
+					...(event.wastedTokens !== undefined ? { wastedTokens: event.wastedTokens } : {}),
+				});
+				return;
+			}
+			case "turn_end": {
+				// Strip messages[] and toolResults[] — count only.
+				this.activeRunTurns += 1;
+				if (Array.isArray(event.messages)) this.activeRunMessages += event.messages.length;
+				if (Array.isArray(event.toolResults)) this.activeRunToolResults = Math.max(this.activeRunToolResults, event.toolResults.length);
+				return;
+			}
+			case "agent_end": {
+				// Strip full messages[] array — keep counts only until agent_settled.
+				if (Array.isArray(event.messages)) {
+					this.activeRunMessages = Math.max(this.activeRunMessages, event.messages.length);
+				}
+				return;
+			}
+			case "agent_settled": {
+				const runId = event.runId ?? this.activeRunId ?? "run-unknown";
+				this.emit("control", "run.settled", {
+					runId,
+					aborted: event.aborted,
+					willRetry: Boolean(event.willRetry),
+					turnCount: this.activeRunTurns,
+					messageCount: this.activeRunMessages,
+					toolResultCount: this.activeRunToolResults,
+					...(event.stopReason ? { stopReason: event.stopReason } : {}),
+					...(event.error ? { error: event.error } : {}),
+				});
+				this.activeRunId = undefined;
+				this.partByteOffsets.clear();
+				return;
+			}
+		}
+	}
+
+	private async dispatchSessionRequest(env: WireEnvelope, signal: AbortSignal): Promise<void> {
+		const session = this.session!;
+		const history = this.historyView!;
+		switch (env.type) {
+			case "history.open": {
+				const page = history.open(env.payload as HistoryOpenPayload);
+				this.emit("data", "history.page", page, env.id);
+				return;
+			}
+			case "history.before": {
+				const page = history.before(env.payload as HistoryPageRequestPayload);
+				this.emit("data", "history.page", page, env.id);
+				return;
+			}
+			case "history.after": {
+				const page = history.after(env.payload as HistoryPageRequestPayload);
+				this.emit("data", "history.page", page, env.id);
+				return;
+			}
+			case "body.part": {
+				const part = history.readBodyPart(env.payload as BodyPartRequestPayload);
+				this.emit("data", "body.part.result", part, env.id);
+				return;
+			}
+			case "tree.children": {
+				const tree = history.readTreeChildren(env.payload as TreeChildrenRequestPayload);
+				this.emit("data", "tree.children.result", tree, env.id);
+				return;
+			}
+			case "turn.prompt": {
+				const ack = await session.prompt(env.payload as TurnPromptPayload, signal);
+				this.emit("control", "turn.ack", ack, env.id);
+				return;
+			}
+			case "turn.steer": {
+				await session.steer?.(env.payload as TurnPromptPayload);
+				if (env.id) this.sendResponse(env.id, true);
+				return;
+			}
+			case "turn.follow_up": {
+				await session.followUp?.(env.payload as TurnPromptPayload);
+				if (env.id) this.sendResponse(env.id, true);
+				return;
+			}
+			case "turn.clear_queue": {
+				await session.clearQueue?.();
+				if (env.id) this.sendResponse(env.id, true);
+				return;
+			}
+			case "turn.compact": {
+				const p = env.payload as { customInstructions?: string };
+				await session.compact?.(p.customInstructions, signal);
+				if (env.id) this.sendResponse(env.id, true);
+				return;
+			}
+			case "turn.abort_compaction": {
+				await session.abortCompaction?.();
+				if (env.id) this.sendResponse(env.id, true);
+				return;
+			}
+			case "turn.abort_retry": {
+				await session.abortRetry?.();
+				if (env.id) this.sendResponse(env.id, true);
+				return;
+			}
+			case "bash": {
+				const p = env.payload as { command: string; excludeFromContext?: boolean };
+				const res = await session.runBash?.(p.command, Boolean(p.excludeFromContext), signal);
+				if (env.id) this.sendResponse(env.id, true, res);
+				return;
+			}
+			case "abort_bash": {
+				await session.abortBash?.();
+				if (env.id) this.sendResponse(env.id, true);
+				return;
+			}
+			case "completion.query": {
+				const query = env.payload as CompletionQueryPayload;
+				if (query.sessionEpoch !== this.sessionEpoch) {
+					this.emit(
+						"control",
+						"completion.result",
+						{ draftRev: query.draftRev, coordUnit: query.coordUnit, replaceStart: query.cursor, replaceEnd: query.cursor, items: [] },
+						env.id,
+					);
+					return;
+				}
+				const result =
+					(await session.queryCompletions?.(query, signal)) ?? {
+						draftRev: query.draftRev,
+						coordUnit: query.coordUnit,
+						replaceStart: query.cursor,
+						replaceEnd: query.cursor,
+						items: [],
+					};
+				this.emit("control", "completion.result", result, env.id);
+				return;
+			}
+			case "session.new":
+			case "session.switch":
+			case "session.fork":
+			case "session.clone":
+			case "session.navigate_tree":
+			case "session.reload": {
+				await this.runSerializedSwitch(async () => {
+					this.uiController.cancelAllPending(`session_transition:${env.type}`);
+					const result = await session.handleControlOp?.(env.type, env.payload, signal);
+					if (env.id) this.sendResponse(env.id, true, result);
+				});
+				return;
+			}
+			case "action": {
+				const result = await session.handleControlOp?.("action", env.payload as ActionPayload, signal);
+				if (env.id) this.sendResponse(env.id, true, result);
+				return;
+			}
+			default: {
+				if (session.handleControlOp) {
+					const result = await session.handleControlOp(env.type, env.payload, signal);
+					if (env.id) this.sendResponse(env.id, true, result);
+					return;
+				}
+				if (env.id) {
+					this.sendResponse(env.id, false, undefined, {
+						code: "UNSUPPORTED_MESSAGE",
+						message: `Unhandled message type "${env.type}"`,
+					});
+				}
+			}
+		}
+	}
+
+	private runSerializedSwitch(task: () => Promise<void>): Promise<void> {
+		const next = this.switchQueue.then(task, task);
+		this.switchQueue = next.catch(() => {});
+		return next;
+	}
+
+	async shutdown(reason: string = "shutdown"): Promise<void> {
+		if (this.disposed) return;
+		this.disposed = true;
+
+		// Fail-closed cancellation of all pre-session boot decisions & runtime extension dialogs.
+		for (const [requestId, pending] of this.pendingBootDecisions) {
+			this.consumedBootRequestIds.add(requestId);
+			if (pending.timer) clearTimeout(pending.timer);
+			pending.resolve({ accepted: false, cancelled: true, timedOut: false, reason });
+		}
+		this.pendingBootDecisions.clear();
+		this.uiController.cancelAllPending(reason);
+
+		for (const controller of this.inflightRequests.values()) {
+			controller.abort(new Error(reason));
+		}
+		this.inflightRequests.clear();
+
+		this.unsubscribeSession?.();
+		this.unsubscribeEntryLink?.();
+		this.unsubscribeSession = undefined;
+		this.unsubscribeEntryLink = undefined;
+
+		if (this.transport.isConnected) {
+			const env: WireEnvelope = {
+				v: PROTOCOL_MAJOR,
+				lane: "control",
+				seq: this.nextSeq(),
+				type: "host.shutdown",
+				payload: { reason },
+			};
+			this.transport.sendEnvelope(env);
+		}
+		try {
+			await this.session?.dispose?.();
+		} finally {
+			await this.transport.close(reason);
+		}
+	}
+}
