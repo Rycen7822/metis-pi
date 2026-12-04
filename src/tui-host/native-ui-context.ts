@@ -165,6 +165,26 @@ export class NativeUiController {
 		return this.pendingDecisions.size;
 	}
 
+	getViewGeneration(viewId: string): number | undefined {
+		return this.viewGenerations.get(viewId);
+	}
+
+	attachBridgeRegistry(symbol: symbol, registry: unknown): void {
+		Object.defineProperty(this.context, symbol, {
+			value: registry,
+			configurable: true,
+			enumerable: false,
+			writable: false,
+		});
+	}
+
+	setWorkingState(visible: boolean, message?: string, hiddenThinkingLabel?: string): void {
+		this.workingVisible = visible;
+		this.workingMessage = message;
+		this.hiddenThinkingLabel = hiddenThinkingLabel;
+		this.bridge.sendWorking(this.workingVisible, this.workingMessage, this.hiddenThinkingLabel);
+	}
+
 	private openDecisionInternal(
 		spec: Omit<DecisionOpenPayload, "requestId">,
 		opts?: NativeUiDialogOptions,
