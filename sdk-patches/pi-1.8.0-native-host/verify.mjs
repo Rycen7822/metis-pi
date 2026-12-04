@@ -97,6 +97,8 @@ try {
 	const visited = assertZeroStaticPiTuiImports(path.join(checkoutDir, "packages", "coding-agent", "src"), [
 		"headless.ts",
 		"modes/native-host/index.ts",
+		"migrations.ts",
+		"extensions/index.ts",
 	]);
 	console.log(
 		`OK: ${PINNED_COMMIT.slice(0, 12)} + ${basePatches.length} base patches + ${nextPatches.length} native-host patches ` +
