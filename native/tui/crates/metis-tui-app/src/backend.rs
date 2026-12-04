@@ -197,11 +197,12 @@ impl BackendSupervisor {
         cmd.current_dir(&config.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .env_remove(PROGRAM_RESUME_TOKEN_ENV);
+            .stderr(Stdio::piped());
         for (k, v) in &config.extra_env {
             cmd.env(k, v);
         }
+        // Always strip OSC7577_TOKEN last so neither inherited env nor extra_env can leak it.
+        cmd.env_remove(PROGRAM_RESUME_TOKEN_ENV);
 
         #[cfg(unix)]
         {
