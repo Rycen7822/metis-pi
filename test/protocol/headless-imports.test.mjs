@@ -471,3 +471,260 @@ test("cli host adapter: permission blockedKind, prompt error/attachments/steer, 
 	assert.equal(badResp.payload.ok, false);
 	assert.equal(badResp.payload.error.code, "UNSUPPORTED_MESSAGE");
 });
+
+test("live metis-tui-host.mjs with all 26 jiti extensions loads zero pi-tui, emits telemetry, and serves models.list", async (t) => {
+	const hostBundle = path.join(repoRoot, "src", "tui-host", "dist", "metis-tui-host.mjs");
+	assert.ok(existsSync(hostBundle), "Run npm run build:tui-host to materialize src/tui-host/dist/metis-tui-host.mjs");
+
+	const tempRoot = mkdtempSync(path.join(os.tmpdir(), "metis-host-26ext-e2e-"));
+	t.after(() => rmSync(tempRoot, { recursive: true, force: true }));
+	const agentDir = path.join(tempRoot, "agent");
+	const cwd = path.join(tempRoot, "workspace");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(cwd, { recursive: true });
+	writeFileSync(
+		path.join(agentDir, "models.json"),
+		JSON.stringify({
+			providers: {
+				"offline-test": {
+					baseUrl: "http://127.0.0.1:1/v1",
+					apiKey: "offline-dummy-key",
+					api: "openai-completions",
+					models: [
+						{
+							id: "offline-alpha",
+							name: "Offline Alpha",
+							reasoning: true,
+							input: ["text"],
+							cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+							contextWindow: 128_000,
+							maxTokens: 4096,
+						},
+						{
+							id: "offline-beta",
+							name: "Offline Beta",
+							reasoning: false,
+							input: ["text"],
+							cost: { input: 0.5, output: 1, cacheRead: 0, cacheWrite: 0 },
+							contextWindow: 64_000,
+							maxTokens: 4096,
+						},
+					],
+				},
+			},
+		}),
+	);
+	writeFileSync(
+		path.join(agentDir, "settings.json"),
+		JSON.stringify({
+			defaultProvider: "offline-test",
+			defaultModel: "offline-alpha",
+			defaultThinkingLevel: "medium",
+		}),
+	);
+
+	const endpoint =
+		process.platform === "win32"
+			? `\\\\.\\pipe\\metis-host-26ext-${process.pid}-${Date.now()}`
+			: path.join(tempRoot, "host.sock");
+
+	const preloadFile = path.join(tempRoot, "preload-hooks.mjs");
+	const reportFile = path.join(tempRoot, "pi-tui-report.json");
+	writeFileSync(
+		preloadFile,
+		`import { writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
+const piTuiHits = [];
+const codingAgentHits = [];
+registerHooks({
+	resolve(specifier, context, nextResolve) {
+		if (
+			specifier === "@earendil-works/pi-tui" ||
+			specifier.startsWith("@earendil-works/pi-tui/") ||
+			specifier.includes("/pi-tui/") ||
+			specifier.includes("modes/interactive")
+		) {
+			piTuiHits.push({ phase: "resolve", specifier, parent: context.parentURL ?? "" });
+			throw new Error("FORBIDDEN_PI_TUI_LOAD: " + specifier + " from " + (context.parentURL ?? "<root>"));
+		}
+		if (specifier.includes("pi-coding-agent")) {
+			codingAgentHits.push({ specifier, parent: context.parentURL ?? "" });
+		}
+		const res = nextResolve(specifier, context);
+		if (res?.url && (res.url.includes("/pi-tui/") || res.url.includes("modes/interactive"))) {
+			piTuiHits.push({ phase: "resolved", specifier, url: res.url, parent: context.parentURL ?? "" });
+			throw new Error("FORBIDDEN_PI_TUI_URL: " + res.url + " from " + (context.parentURL ?? "<root>"));
+		}
+		return res;
+	},
+	load(url, context, nextLoad) {
+		if (url.includes("/pi-tui/") || url.includes("modes/interactive")) {
+			piTuiHits.push({ phase: "load", url });
+			throw new Error("FORBIDDEN_PI_TUI_LOAD_URL: " + url);
+		}
+		return nextLoad(url, context);
+	},
+});
+process.on("exit", () => {
+	writeFileSync(${JSON.stringify(reportFile)}, JSON.stringify({ piTuiHits, codingAgentHits }));
+});
+`,
+	);
+
+	const extFiles = readdirSync(path.join(repoRoot, "extensions"))
+		.filter((name) => name.endsWith(".ts"))
+		.sort();
+	assert.equal(extFiles.length, 26, `Expected 26 Metis extensions, found ${extFiles.length}`);
+
+	const child = spawn(
+		process.execPath,
+		[
+			`--import=${preloadFile}`,
+			hostBundle,
+			process.platform === "win32" ? "--pipe" : "--socket",
+			endpoint,
+			"--release",
+			"0.25.0",
+			"--",
+			"--agent-dir",
+			agentDir,
+			"--no-session",
+			"--no-skills",
+			"--no-prompt-templates",
+			"--offline",
+			"-e",
+			repoRoot,
+		],
+		{
+			cwd,
+			stdio: ["pipe", "pipe", "pipe"],
+			env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1" },
+		},
+	);
+	let stderr = "";
+	child.stderr.on("data", (d) => {
+		stderr += d.toString();
+	});
+	t.after(() => {
+		if (child.exitCode === null) child.kill("SIGTERM");
+	});
+
+	const socket = await new Promise((resolve, reject) => {
+		const deadline = Date.now() + 15000;
+		const attempt = () => {
+			if (child.exitCode !== null) {
+				reject(new Error(`metis-tui-host exited early (${child.exitCode}): ${stderr}`));
+				return;
+			}
+			const sock = net.createConnection(endpoint);
+			sock.once("connect", () => resolve(sock));
+			sock.once("error", () => {
+				sock.destroy();
+				if (Date.now() >= deadline) reject(new Error(`Timed out connecting to metis-tui-host: ${stderr}`));
+				else setTimeout(attempt, 30);
+			});
+		};
+		attempt();
+	});
+	t.after(() => socket.destroy());
+
+	const decoder = new WireStreamDecoder();
+	const received = [];
+	const waiters = [];
+	socket.on("data", (chunk) => {
+		for (const frame of decoder.push(chunk)) {
+			if (frame.kind !== "json") continue;
+			received.push(frame.envelope);
+			while (waiters.length > 0) waiters.shift()();
+		}
+	});
+	const waitFor = async (pred, label, timeoutMs = 15000) => {
+		const deadline = Date.now() + timeoutMs;
+		for (;;) {
+			const match = received.find(pred);
+			if (match) return match;
+			if (child.exitCode !== null) {
+				throw new Error(`metis-tui-host exited (${child.exitCode}) while waiting for ${label}; stderr=${stderr}`);
+			}
+			if (Date.now() >= deadline) {
+				throw new Error(`Timed out waiting for ${label}; got=${received.map((e) => e.type)}; stderr=${stderr}`);
+			}
+			await new Promise((r) => {
+				const timer = setTimeout(r, 100);
+				waiters.push(() => {
+					clearTimeout(timer);
+					r();
+				});
+			});
+		}
+	};
+
+	socket.write(
+		encodeJsonLine({
+			v: 1,
+			lane: "control",
+			id: "h1",
+			type: "hello",
+			payload: {
+				major: 1,
+				minor: 0,
+				release: "0.25.0",
+				clientName: "headless-26ext-test",
+				capabilities: ["dialogs", "views", "actions", "completions", "forms"],
+			},
+		}),
+	);
+
+	const ready = await waitFor((e) => e.type === "host.ready", "host.ready");
+	const extErrors = (ready.payload.diagnostics ?? []).filter(
+		(d) => d.level === "error" && String(d.message).includes("Failed to load extension"),
+	);
+	assert.deepEqual(extErrors, [], `All 26 extensions must load cleanly; diagnostics=${JSON.stringify(ready.payload.diagnostics)}`);
+
+	// Cross-realm AppearanceMetricsBridge MUST attach via Symbol.for and emit metis:telemetry!
+	const telemetryFrame = await waitFor(
+		(e) => e.type === "status" && e.payload?.key === "metis:telemetry" && typeof e.payload?.text === "string",
+		"metis:telemetry status",
+	);
+	const telemetry = JSON.parse(telemetryFrame.payload.text);
+	assert.equal(telemetry.model?.provider, "offline-test");
+	assert.equal(telemetry.model?.id, "offline-alpha");
+	assert.equal(telemetry.model?.thinkingLevel, "medium");
+	assert.equal(telemetry.appearanceVersion, "0.25.0");
+
+	// Real Pi 1.8.0 ModelRuntime serves models.list and model.set!
+	socket.write(encodeJsonLine({ v: 1, lane: "control", id: "ml1", type: "models.list", payload: {} }));
+	const listResp = await waitFor((e) => e.type === "response" && e.payload?.requestId === "ml1", "models.list response");
+	assert.equal(listResp.payload.ok, true);
+	const listed = listResp.payload.result.models;
+	assert.ok(listed.some((m) => m.provider === "offline-test" && m.modelId === "offline-alpha" && m.isCurrent === true));
+	assert.ok(listed.some((m) => m.provider === "offline-test" && m.modelId === "offline-beta" && m.contextWindow === 64_000));
+
+	socket.write(
+		encodeJsonLine({
+			v: 1,
+			lane: "control",
+			id: "ms1",
+			type: "model.set",
+			payload: { provider: "offline-test", modelId: "offline-beta" },
+		}),
+	);
+	const setResp = await waitFor((e) => e.type === "response" && e.payload?.requestId === "ms1", "model.set response");
+	assert.equal(setResp.payload.ok, true);
+	assert.equal(setResp.payload.result.modelId, "offline-beta");
+
+	child.stdin.end();
+	const exitCode = await new Promise((resolve) => {
+		if (child.exitCode !== null) resolve(child.exitCode);
+		else child.once("exit", (code) => resolve(code));
+	});
+	assert.equal(exitCode, 0, `metis-tui-host should exit cleanly on stdin EOF; stderr=${stderr}`);
+	assert.equal(stderr.includes("FORBIDDEN_PI_TUI"), false, stderr);
+	const report = JSON.parse(readFileSync(reportFile, "utf8"));
+	assert.deepEqual(report.piTuiHits, [], `Expected 0 pi-tui loads across all 26 extensions: ${JSON.stringify(report.piTuiHits)}`);
+	assert.equal(
+		report.codingAgentHits.some((h) => h.specifier.endsWith("/dist/index.js")),
+		false,
+		`Must resolve headless.js, never dist/index.js: ${JSON.stringify(report.codingAgentHits)}`,
+	);
+});
