@@ -201,9 +201,12 @@ impl DeltaCoalescer {
     }
 }
 
+const MAX_COALESCED_DELTA_BYTES: usize = 256 * 1024;
+
 fn can_coalesce_deltas(prev: &BlockDeltaPayload, next: &BlockDeltaPayload) -> bool {
     let expected_offset = prev.offset.saturating_add(prev.delta.len() as u64);
-    prev.run_id == next.run_id
+    prev.delta.len().saturating_add(next.delta.len()) <= MAX_COALESCED_DELTA_BYTES
+        && prev.run_id == next.run_id
         && prev.live_id == next.live_id
         && prev.part_id == next.part_id
         && prev.block_kind == next.block_kind

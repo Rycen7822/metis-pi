@@ -796,8 +796,8 @@ impl Composer {
                 utf16_col_to_utf8_byte(line, menu.replace_end),
             ),
             CoordUnit::Utf8Byte | CoordUnit::Unknown(_) => (
-                (menu.replace_start as usize).min(line.len()),
-                (menu.replace_end as usize).min(line.len()),
+                snap_utf8_boundary(line, menu.replace_start as usize),
+                snap_utf8_boundary(line, menu.replace_end as usize),
             ),
         };
         let abs_start = line_start + rel_start.min(rel_end);
@@ -1093,6 +1093,14 @@ impl Composer {
         }
         self.buffer.len()
     }
+}
+
+fn snap_utf8_boundary(s: &str, idx: usize) -> usize {
+    let mut pos = idx.min(s.len());
+    while pos > 0 && !s.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
 }
 
 fn is_word_char(ch: char) -> bool {
