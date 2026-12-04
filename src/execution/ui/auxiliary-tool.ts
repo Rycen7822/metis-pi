@@ -1,34 +1,11 @@
 import { createRequire } from "node:module";
 import type { AgentToolResult, ToolDefinition } from "@earendil-works/pi-coding-agent";
 
-let cachedAuxUi:
-	| {
-			keyHint: (typeof import("@earendil-works/pi-coding-agent"))["keyHint"];
-			truncateToVisualLines: (typeof import("@earendil-works/pi-coding-agent"))["truncateToVisualLines"];
-			Text: (typeof import("@earendil-works/pi-tui"))["Text"];
-			truncateToWidth: (typeof import("@earendil-works/pi-tui"))["truncateToWidth"];
-			toolCall: (typeof import("../../presentation/components/tool-layout.ts"))["toolCall"];
-			toolResultBody: (typeof import("../../presentation/components/tool-layout.ts"))["toolResultBody"];
-			renderTextWithImages: (typeof import("./media.ts"))["renderTextWithImages"];
-	  }
-	| undefined;
+let cachedAuxUi: typeof import("./auxiliary-tool-tui.ts") | undefined;
 
-function loadAuxUiSync() {
+function loadAuxUiSync(): typeof import("./auxiliary-tool-tui.ts") {
 	if (!cachedAuxUi) {
-		const req = createRequire(import.meta.url);
-		const codingAgent = req("@earendil-works/pi-coding-agent") as typeof import("@earendil-works/pi-coding-agent");
-		const tui = req("@earendil-works/pi-tui") as typeof import("@earendil-works/pi-tui");
-		const layout = req("../../presentation/components/tool-layout.ts") as typeof import("../../presentation/components/tool-layout.ts");
-		const media = req("./media.ts") as typeof import("./media.ts");
-		cachedAuxUi = {
-			keyHint: codingAgent.keyHint,
-			truncateToVisualLines: codingAgent.truncateToVisualLines,
-			Text: tui.Text,
-			truncateToWidth: tui.truncateToWidth,
-			toolCall: layout.toolCall,
-			toolResultBody: layout.toolResultBody,
-			renderTextWithImages: media.renderTextWithImages,
-		};
+		cachedAuxUi = createRequire(import.meta.url)("./auxiliary-tool-tui.ts") as typeof import("./auxiliary-tool-tui.ts");
 	}
 	return cachedAuxUi;
 }

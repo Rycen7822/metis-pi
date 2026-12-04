@@ -21,31 +21,11 @@ import { loadQueryHistory } from "./query-history.ts";
 import { recallScope, searchRecall } from "./runtime.ts";
 import { safeText } from "../presentation/terminal-text.ts";
 
-let cachedRecallUi:
-	| {
-			getMarkdownTheme: (typeof import("@earendil-works/pi-coding-agent"))["getMarkdownTheme"];
-			Container: (typeof import("@earendil-works/pi-tui"))["Container"];
-			Markdown: (typeof import("@earendil-works/pi-tui"))["Markdown"];
-			Spacer: (typeof import("@earendil-works/pi-tui"))["Spacer"];
-			Text: (typeof import("@earendil-works/pi-tui"))["Text"];
-			toolGutter: (typeof import("../presentation/components/tool-layout.ts"))["toolGutter"];
-	  }
-	| undefined;
+let cachedRecallUi: typeof import("./render-tui.ts") | undefined;
 
-function loadRecallUiSync() {
+function loadRecallUiSync(): typeof import("./render-tui.ts") {
 	if (!cachedRecallUi) {
-		const req = createRequire(import.meta.url);
-		const codingAgent = req("@earendil-works/pi-coding-agent") as typeof import("@earendil-works/pi-coding-agent");
-		const tui = req("@earendil-works/pi-tui") as typeof import("@earendil-works/pi-tui");
-		const layout = req("../presentation/components/tool-layout.ts") as typeof import("../presentation/components/tool-layout.ts");
-		cachedRecallUi = {
-			getMarkdownTheme: codingAgent.getMarkdownTheme,
-			Container: tui.Container,
-			Markdown: tui.Markdown,
-			Spacer: tui.Spacer,
-			Text: tui.Text,
-			toolGutter: layout.toolGutter,
-		};
+		cachedRecallUi = createRequire(import.meta.url)("./render-tui.ts") as typeof import("./render-tui.ts");
 	}
 	return cachedRecallUi;
 }
