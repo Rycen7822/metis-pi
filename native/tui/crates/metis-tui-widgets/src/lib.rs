@@ -1,9 +1,17 @@
 //! Pure-Rust Codex chrome, compact tool/codemode cards, Pi selectors, Metis feature panels,
 //! and non-blocking native service clients for Metis TUI.
 
+pub mod chrome;
 pub mod input;
 pub mod ui;
 
+pub use chrome::{
+    ActivityPhase, CodexFooter, CodexHeader, ContextUsageDisplay, ContextUsageSource,
+    ExtensionStatus, FooterAction, FooterShow, FooterSnapshot, FooterTarget, GitChangeSummary,
+    INTERRUPT_HINT, METIS_CONDENSE_STATUS_ID, METIS_GOAL_STATUS_ID, OutputSpeedSample,
+    OutputSpeedTracker, ShimmerPhase, WORKING_TICK_INTERVAL, WorkingIndicator, WorkingShow,
+    WorkingSnapshot, shimmer_cell_color, shimmer_phase,
+};
 pub use input::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseKind, TextField};
 pub use ui::{
     CODEX_ORANGE, CODEX_SURFACE_BG, HitTarget, centered_percent_rect, centered_rect,
