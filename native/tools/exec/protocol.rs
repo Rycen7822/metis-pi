@@ -33,6 +33,22 @@ pub struct ExecParams {
     pub archive_threshold_bytes: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct DeliveryParams {
+    pub directory: PathBuf,
+    pub max_chars: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliverySnapshot {
+    pub start_offset: u64,
+    pub available_end_offset: u64,
+    pub end_offset: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tail: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecResponse { pub process_id: ProcessId }
@@ -68,6 +84,8 @@ pub struct ReadResponse {
     pub native_archive: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub archive: Option<ArchiveResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<DeliverySnapshot>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

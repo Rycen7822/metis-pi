@@ -90,8 +90,8 @@ function readWebAccessCredentials(agentDir, read) {
   try {
     config = JSON.parse(text.replace(/^\uFEFF/, ""));
   } catch (error) {
-    const position = error.message.match(/at position \d+(?: \(line \d+ column \d+\))?/i);
-    throw new Error(`Failed to parse ${path}: not valid JSON${position ? `, ${position[0]}` : ""}`);
+    const position2 = error.message.match(/at position \d+(?: \(line \d+ column \d+\))?/i);
+    throw new Error(`Failed to parse ${path}: not valid JSON${position2 ? `, ${position2[0]}` : ""}`);
   }
   if (!config || typeof config !== "object" || Array.isArray(config)) {
     throw new Error(`Invalid config in ${path}: expected a JSON object`);
@@ -477,7 +477,7 @@ async function fetchViaCurlOnce(url, init, proxyUrl) {
   const signal = init.signal ?? null;
   let stdout;
   try {
-    stdout = await new Promise((resolve3, reject) => {
+    stdout = await new Promise((resolve4, reject) => {
       if (signal?.aborted) {
         reject(new DOMException("The operation was aborted.", "AbortError"));
         return;
@@ -514,7 +514,7 @@ async function fetchViaCurlOnce(url, init, proxyUrl) {
           const pinHint = addresses?.length && ["http:", "https:"].includes(new URL(proxyUrl).protocol) && /CONNECT/i.test(stderr) ? ". Strict DNS pinning requires CONNECT support; for an operator-controlled remote-DNS proxy, set ssrf.trustEnvProxy=true." : "";
           return reject(new CurlTransportError(`curl exited with code ${code ?? "unknown"} via ${redactProxyUrl(proxyUrl)}${stderr.trim() ? `: ${stderr.trim()}` : ""}${pinHint}`));
         }
-        resolve3(out);
+        resolve4(out);
       });
       child.stdin?.end(`${config.join("\n")}
 `);
@@ -986,6 +986,589 @@ var init_credential_source = __esm({
   }
 });
 
+// src/pi-web-access/native-worker.ts
+import { spawn as spawn2 } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { accessSync, constants as fsConstants, existsSync, statSync as statSync2, unlinkSync as unlinkSync2 } from "node:fs";
+import { unlink, writeFile as writeFile2 } from "node:fs/promises";
+import { tmpdir as tmpdir2, userInfo } from "node:os";
+import { join as join5 } from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
+function isExecutableFile(path) {
+  if (!existsSync(path)) return false;
+  if (process.platform === "win32") return true;
+  try {
+    accessSync(path, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function bundledBinaryCandidates() {
+  const platformDir = `${process.platform}-${process.arch}`;
+  const binName = process.platform === "win32" ? "metis_web_worker.exe" : "metis_web_worker";
+  const rel = `assets/native-tools/web/${platformDir}/${binName}`;
+  return [
+    fileURLToPath2(new URL(`../../${rel}`, import.meta.url)),
+    fileURLToPath2(new URL(`../../../${rel}`, import.meta.url))
+  ];
+}
+function resolveNativeWebWorkerBin() {
+  const envValue = process.env.METIS_WEB_WORKER_BIN;
+  if (envValue !== void 0) {
+    const trimmed = envValue.trim();
+    if (DISABLED_ENV_VALUES.has(trimmed.toLowerCase())) return null;
+    return isExecutableFile(trimmed) ? trimmed : null;
+  }
+  for (const candidate of bundledBinaryCandidates()) {
+    if (isExecutableFile(candidate)) return candidate;
+  }
+  return null;
+}
+function isNativeWebWorkerAvailable() {
+  return resolveNativeWebWorkerBin() !== null;
+}
+function resolveIdleMs() {
+  const raw = process.env.METIS_WEB_WORKER_IDLE_MS;
+  if (raw === void 0 || !raw.trim()) return DEFAULT_IDLE_MS;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_IDLE_MS;
+  return Math.min(MAX_IDLE_MS, Math.max(MIN_IDLE_MS, Math.floor(parsed)));
+}
+function createAbortError(message = "Aborted") {
+  return new DOMException(message, "AbortError");
+}
+function isAbortErr(err) {
+  return err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError") || err instanceof Error && err.name === "AbortError";
+}
+function setHandleRef(handle, active) {
+  if (!handle || typeof handle !== "object") return;
+  const method = active ? "ref" : "unref";
+  const fn = handle[method];
+  if (typeof fn === "function") fn.call(handle);
+}
+function updateWorkerRefs(worker) {
+  const active = worker.pending.size > 0;
+  setHandleRef(worker.child, active);
+  setHandleRef(worker.child.stdin, active);
+  setHandleRef(worker.child.stdout, active);
+  setHandleRef(worker.child.stderr, active);
+}
+function clearIdleTimer(worker) {
+  if (worker.idleTimer !== null) {
+    clearTimeout(worker.idleTimer);
+    worker.idleTimer = null;
+  }
+}
+function scheduleIdleShutdown(worker) {
+  clearIdleTimer(worker);
+  if (worker.closed || worker.pending.size > 0) return;
+  worker.idleTimer = setTimeout(() => {
+    worker.idleTimer = null;
+    if (!worker.closed && worker.pending.size === 0) {
+      terminateWorker(worker, false);
+    }
+  }, worker.idleMs);
+  worker.idleTimer.unref();
+}
+async function sweepDiscardedSpillPaths(worker) {
+  if (worker.discardedSpillPaths.size === 0) return;
+  const paths = [...new Set(worker.discardedSpillPaths.values())];
+  worker.discardedSpillPaths.clear();
+  await Promise.all(paths.map((p) => unlink(p).catch(() => {
+  })));
+}
+function waitWorkerExitBounded(worker, timeoutMs) {
+  return new Promise((resolve4) => {
+    let done = false;
+    setHandleRef(worker.child, true);
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      setHandleRef(worker.child, false);
+      resolve4();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    void worker.exitPromise.then(finish, finish);
+  });
+}
+function failAllPending(worker, err) {
+  const entries = [...worker.pending.entries()];
+  worker.pending.clear();
+  for (const [id, entry] of entries) {
+    if (entry.spillPath) worker.discardedSpillPaths.set(id, entry.spillPath);
+    entry.cleanup();
+    entry.reject(err);
+  }
+}
+function terminateWorker(worker, forceKill, reason) {
+  if (worker.closed) return;
+  worker.closed = true;
+  clearIdleTimer(worker);
+  if (activeWorker === worker) activeWorker = null;
+  failAllPending(worker, reason ?? new Error("Native web worker closed"));
+  updateWorkerRefs(worker);
+  try {
+    if (!worker.child.stdin.destroyed) worker.child.stdin.end();
+  } catch {
+  }
+  if (forceKill) {
+    try {
+      worker.child.kill("SIGKILL");
+    } catch {
+    }
+    return;
+  }
+  const killTimer = setTimeout(() => {
+    try {
+      if (worker.child.exitCode === null && worker.child.signalCode === null) {
+        worker.child.kill("SIGKILL");
+      }
+    } catch {
+    }
+  }, 1e3);
+  killTimer.unref();
+}
+function ensureExitHook() {
+  if (exitHookRegistered) return;
+  exitHookRegistered = true;
+  process.once("exit", () => {
+    if (activeWorker) {
+      if (!activeWorker.closed) {
+        try {
+          activeWorker.child.kill("SIGKILL");
+        } catch {
+        }
+      }
+      for (const p of activeWorker.discardedSpillPaths.values()) {
+        try {
+          unlinkSync2(p);
+        } catch {
+        }
+      }
+      for (const entry of activeWorker.pending.values()) {
+        if (entry.spillPath) {
+          try {
+            unlinkSync2(entry.spillPath);
+          } catch {
+          }
+        }
+      }
+    }
+  });
+}
+function handleStdoutData(worker, chunk) {
+  if (worker.closed) return;
+  let offset = 0;
+  while (offset < chunk.length) {
+    const nlIndex = chunk.indexOf(10, offset);
+    if (nlIndex === -1) {
+      const tail = offset === 0 ? chunk : chunk.subarray(offset);
+      worker.stdoutBytes += tail.length;
+      if (worker.stdoutBytes > MAX_RESPONSE_LINE_BYTES) {
+        terminateWorker(
+          worker,
+          true,
+          new Error(`Native web worker response exceeded ${MAX_RESPONSE_LINE_BYTES} bytes`)
+        );
+        return;
+      }
+      worker.stdoutChunks.push(tail);
+      return;
+    }
+    const part = chunk.subarray(offset, nlIndex);
+    worker.stdoutBytes += part.length;
+    if (worker.stdoutBytes > MAX_RESPONSE_LINE_BYTES) {
+      terminateWorker(
+        worker,
+        true,
+        new Error(`Native web worker response exceeded ${MAX_RESPONSE_LINE_BYTES} bytes`)
+      );
+      return;
+    }
+    worker.stdoutChunks.push(part);
+    const lineBuf = worker.stdoutChunks.length === 1 ? worker.stdoutChunks[0] : Buffer.concat(worker.stdoutChunks, worker.stdoutBytes);
+    worker.stdoutChunks = [];
+    worker.stdoutBytes = 0;
+    offset = nlIndex + 1;
+    processResponseLine(worker, lineBuf.toString("utf8").trim());
+  }
+}
+function processResponseLine(worker, line) {
+  if (!line) return;
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch (err) {
+    terminateWorker(
+      worker,
+      true,
+      new Error(`Native web worker returned malformed JSON: ${err instanceof Error ? err.message : String(err)}`)
+    );
+    return;
+  }
+  if (typeof parsed.id !== "number") return;
+  const pending = worker.pending.get(parsed.id);
+  if (!pending) {
+    const paths = /* @__PURE__ */ new Set();
+    const tracked = worker.discardedSpillPaths.get(parsed.id);
+    if (tracked) {
+      worker.discardedSpillPaths.delete(parsed.id);
+      paths.add(tracked);
+    }
+    if (parsed.ok && parsed.result && typeof parsed.result === "object") {
+      const bodyPath = parsed.result.bodyPath;
+      if (typeof bodyPath === "string") paths.add(bodyPath);
+    }
+    for (const p of paths) void unlink(p).catch(() => {
+    });
+    return;
+  }
+  worker.pending.delete(parsed.id);
+  worker.discardedSpillPaths.delete(parsed.id);
+  pending.cleanup();
+  updateWorkerRefs(worker);
+  if (worker.pending.size === 0) scheduleIdleShutdown(worker);
+  if (parsed.ok) {
+    pending.resolve(parsed.result);
+  } else {
+    pending.reject(new Error(parsed.error || "Native web worker operation failed"));
+  }
+}
+function spawnWorker(binPath, idleMs) {
+  ensureExitHook();
+  const child = spawn2(binPath, ["--idle-ms", String(idleMs)], {
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true
+  });
+  let resolveExit;
+  const exitPromise = new Promise((resolve4) => {
+    resolveExit = resolve4;
+  });
+  const worker = {
+    binPath,
+    idleMs,
+    child,
+    pending: /* @__PURE__ */ new Map(),
+    discardedSpillPaths: /* @__PURE__ */ new Map(),
+    exitPromise,
+    stdoutChunks: [],
+    stdoutBytes: 0,
+    stderrTail: "",
+    idleTimer: null,
+    closed: false
+  };
+  child.stdout.on("data", (chunk) => {
+    handleStdoutData(worker, chunk);
+  });
+  child.stderr.on("data", (chunk) => {
+    const combined = worker.stderrTail + chunk.toString("utf8");
+    worker.stderrTail = combined.length > MAX_STDERR_BYTES ? combined.slice(-MAX_STDERR_BYTES) : combined;
+  });
+  child.stdin.on("error", (err) => {
+    terminateWorker(worker, true, new Error(`Native web worker stdin error: ${err.message}`));
+  });
+  child.on("error", (err) => {
+    terminateWorker(worker, true, new Error(`Native web worker spawn error: ${err.message}`));
+    void sweepDiscardedSpillPaths(worker).finally(resolveExit);
+  });
+  child.on("exit", (code, sig) => {
+    const detail = worker.stderrTail.trim();
+    const msg = `Native web worker exited (code=${code ?? "null"}, signal=${sig ?? "null"})${detail ? `: ${detail}` : ""}`;
+    terminateWorker(worker, false, new Error(msg));
+    void sweepDiscardedSpillPaths(worker).finally(resolveExit);
+  });
+  updateWorkerRefs(worker);
+  return worker;
+}
+function getOrSpawnWorker() {
+  const binPath = resolveNativeWebWorkerBin();
+  if (!binPath) {
+    if (activeWorker) terminateWorker(activeWorker, false);
+    return null;
+  }
+  const idleMs = resolveIdleMs();
+  if (activeWorker && !activeWorker.closed) {
+    if (activeWorker.binPath === binPath && activeWorker.idleMs === idleMs) {
+      return activeWorker;
+    }
+    terminateWorker(activeWorker, false);
+  }
+  activeWorker = spawnWorker(binPath, idleMs);
+  return activeWorker;
+}
+async function sendWorkerRequest(op, payload, options) {
+  const signal = options?.signal;
+  if (signal?.aborted) throw createAbortError();
+  const worker = getOrSpawnWorker();
+  if (!worker) return null;
+  const id = nextRequestId++;
+  const spillPath = options?.spillPath;
+  const serialized = `${JSON.stringify(
+    { id, op, ...payload },
+    (_key, value) => typeof value === "string" && /[\uD800-\uDFFF]/.test(value) ? Buffer.from(value, "utf8").toString("utf8") : value
+  )}
+`;
+  return await new Promise((resolve4, reject) => {
+    let settled = false;
+    let timeoutTimer = null;
+    const cleanup = () => {
+      if (timeoutTimer !== null) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const abandonPending = (err) => {
+      if (settled) return;
+      settled = true;
+      worker.pending.delete(id);
+      cleanup();
+      if (spillPath) worker.discardedSpillPaths.set(id, spillPath);
+      if (worker.pending.size === 0) {
+        terminateWorker(worker, true, err);
+        if (spillPath) {
+          void waitWorkerExitBounded(worker, 500).then(async () => {
+            worker.discardedSpillPaths.delete(id);
+            await unlink(spillPath).catch(() => {
+            });
+          }).finally(() => reject(err));
+          return;
+        }
+      } else {
+        updateWorkerRefs(worker);
+      }
+      reject(err);
+    };
+    const onAbort = () => abandonPending(createAbortError());
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    if (options?.timeoutMs !== void 0 && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        abandonPending(new Error("Native web worker request timed out"));
+      }, Math.ceil(options.timeoutMs));
+      timeoutTimer.unref();
+    }
+    clearIdleTimer(worker);
+    worker.pending.set(id, {
+      resolve: (val) => {
+        if (settled) return;
+        settled = true;
+        resolve4(val);
+      },
+      reject: (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      },
+      cleanup,
+      ...spillPath ? { spillPath } : {}
+    });
+    updateWorkerRefs(worker);
+    try {
+      worker.child.stdin.write(serialized, "utf8", (err) => {
+        if (err && !settled) {
+          settled = true;
+          worker.pending.delete(id);
+          cleanup();
+          updateWorkerRefs(worker);
+          if (spillPath) void unlink(spillPath).catch(() => {
+          });
+          reject(err);
+        }
+      });
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        worker.pending.delete(id);
+        cleanup();
+        updateWorkerRefs(worker);
+        if (spillPath) void unlink(spillPath).catch(() => {
+        });
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    }
+  });
+}
+async function readFetchCachePageWithNativeWorker(request, options) {
+  try {
+    const raw = await sendWorkerRequest("read_fetch_cache_page", { ...request }, options);
+    if (!raw || typeof raw !== "object") return null;
+    const { url, title, contentLength, text, utf16Le } = raw;
+    if (typeof url !== "string" || url.length > 8192 || typeof title !== "string" || title.length > 8192 || typeof contentLength !== "number" || !Number.isSafeInteger(contentLength) || contentLength < request.offset || contentLength > request.size) return null;
+    const length = Math.min(request.limit, contentLength - request.offset);
+    if (typeof text === "string" && text.length === length) return { url, title, contentLength, text };
+    if (typeof utf16Le !== "string" || utf16Le.length !== 4 * Math.ceil(length * 2 / 3)) return null;
+    const bytes = Buffer.from(utf16Le, "base64");
+    if (bytes.length !== length * 2) return null;
+    return { url, title, contentLength, text: bytes.toString("utf16le") };
+  } catch {
+    options.signal?.throwIfAborted();
+    return null;
+  }
+}
+function isValidDeclaredLinks(value) {
+  if (!Array.isArray(value)) return false;
+  return value.every((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const e = entry;
+    return typeof e.url === "string" && Array.isArray(e.relations) && e.relations.every((r) => typeof r === "string") && (e.type === void 0 || typeof e.type === "string");
+  });
+}
+async function extractHtmlWithNativeWorker(html, url, options) {
+  if (options?.signal?.aborted) throw createAbortError();
+  try {
+    const payload = { html, url };
+    if (options?.linkHeader) payload.link_header = options.linkHeader;
+    const raw = await sendWorkerRequest("extract_html", payload, options);
+    if (!raw || typeof raw !== "object") return null;
+    const obj = raw;
+    if (typeof obj.title !== "string" || typeof obj.content !== "string" || typeof obj.useful !== "boolean") {
+      return null;
+    }
+    return {
+      title: obj.title,
+      content: obj.content,
+      declaredLinks: isValidDeclaredLinks(obj.declaredLinks) ? obj.declaredLinks : [],
+      useful: obj.useful
+    };
+  } catch (err) {
+    if (options?.signal?.aborted || isAbortErr(err)) throw err;
+    return null;
+  }
+}
+async function extractPdfWithNativeWorker(buffer, maxPages, options) {
+  if (options?.signal?.aborted) throw createAbortError();
+  if (!isNativeWebWorkerAvailable()) return null;
+  let tempPath = null;
+  try {
+    const payload = {
+      max_pages: Math.max(1, Math.floor(maxPages))
+    };
+    if (buffer.byteLength <= PDF_INLINE_MAX_BYTES) {
+      payload.bytes_base64 = Buffer.from(buffer).toString("base64");
+    } else {
+      tempPath = join5(tmpdir2(), `metis-pdf-${process.pid}-${randomBytes(12).toString("hex")}.pdf`);
+      await writeFile2(tempPath, new Uint8Array(buffer), { mode: 384 });
+      if (options?.signal?.aborted) throw createAbortError();
+      payload.path = tempPath;
+    }
+    const raw = await sendWorkerRequest("extract_pdf", payload, options);
+    if (!raw || typeof raw !== "object") return null;
+    const obj = raw;
+    if (typeof obj.supported !== "boolean" || typeof obj.text !== "string" || typeof obj.totalPages !== "number") {
+      return null;
+    }
+    return {
+      text: obj.text,
+      pages: Array.isArray(obj.pages) ? obj.pages : [],
+      pagesExtracted: typeof obj.pagesExtracted === "number" ? obj.pagesExtracted : 0,
+      totalPages: obj.totalPages,
+      ...typeof obj.title === "string" ? { title: obj.title } : {},
+      ...typeof obj.author === "string" ? { author: obj.author } : {},
+      supported: obj.supported
+    };
+  } catch (err) {
+    if (options?.signal?.aborted || isAbortErr(err)) throw err;
+    return null;
+  } finally {
+    if (tempPath) {
+      await unlink(tempPath).catch(() => {
+      });
+    }
+  }
+}
+async function fetchAndExtractWithNativeWorker(params, options) {
+  if (options?.signal?.aborted) throw createAbortError();
+  const wantsSpill = (params.pdfMaxBytes ?? 0) > 0 || (params.imageMaxBytes ?? 0) > 0;
+  const spillPath = wantsSpill ? join5(tmpdir2(), `metis-web-spill-${process.pid}-${randomBytes(12).toString("hex")}.bin`) : void 0;
+  try {
+    const payload = {
+      url: params.url,
+      ...params.headers ? { headers: params.headers } : {},
+      ...params.timeoutMs !== void 0 ? { timeout_ms: Math.ceil(params.timeoutMs) } : {},
+      ...params.maxBytes !== void 0 ? { max_bytes: Math.floor(params.maxBytes) } : {},
+      ...params.maxRedirects !== void 0 ? { max_redirects: params.maxRedirects } : {},
+      ...params.allowRanges ? { allow_ranges: params.allowRanges } : {},
+      ...params.proxyUrl ? { proxy_url: params.proxyUrl } : {},
+      ...params.extractHtml !== void 0 ? { extract_html: params.extractHtml } : {},
+      ...params.extractPdf !== void 0 ? { extract_pdf: params.extractPdf } : {},
+      ...params.maxPdfPages !== void 0 ? { max_pdf_pages: params.maxPdfPages } : {},
+      ...params.pdfMaxBytes !== void 0 ? { pdf_max_bytes: Math.max(0, Math.floor(params.pdfMaxBytes)) } : {},
+      ...params.imageMaxBytes !== void 0 ? { image_max_bytes: Math.max(0, Math.floor(params.imageMaxBytes)) } : {},
+      ...spillPath ? { spill_path: spillPath } : {}
+    };
+    const raw = await sendWorkerRequest(
+      "fetch_and_extract",
+      payload,
+      spillPath ? { ...options, spillPath } : options
+    );
+    if (!raw || typeof raw !== "object") {
+      if (spillPath) await unlink(spillPath).catch(() => {
+      });
+      return null;
+    }
+    const obj = raw;
+    const bodyPath = typeof obj.bodyPath === "string" ? obj.bodyPath : void 0;
+    if (options?.signal?.aborted) {
+      if (bodyPath) await unlink(bodyPath).catch(() => {
+      });
+      if (spillPath && spillPath !== bodyPath) await unlink(spillPath).catch(() => {
+      });
+      throw createAbortError();
+    }
+    if (typeof obj.status !== "number" || typeof obj.kind !== "string") {
+      if (bodyPath) await unlink(bodyPath).catch(() => {
+      });
+      if (spillPath && spillPath !== bodyPath) await unlink(spillPath).catch(() => {
+      });
+      return null;
+    }
+    return {
+      status: obj.status,
+      statusText: typeof obj.statusText === "string" ? obj.statusText : "",
+      finalUrl: typeof obj.finalUrl === "string" ? obj.finalUrl : params.url,
+      contentType: typeof obj.contentType === "string" ? obj.contentType : "",
+      mimeType: typeof obj.mimeType === "string" ? obj.mimeType : "",
+      ...typeof obj.linkHeader === "string" ? { linkHeader: obj.linkHeader } : {},
+      kind: obj.kind,
+      ...typeof obj.title === "string" ? { title: obj.title } : {},
+      ...typeof obj.content === "string" ? { content: obj.content } : {},
+      ...isValidDeclaredLinks(obj.declaredLinks) ? { declaredLinks: obj.declaredLinks } : {},
+      ...typeof obj.useful === "boolean" ? { useful: obj.useful } : {},
+      ...obj.isCloudflare === true ? { isCloudflare: true } : {},
+      ...obj.isJsRendered === true ? { isJsRendered: true } : {},
+      ...typeof obj.rscHtml === "string" ? { rscHtml: obj.rscHtml } : {},
+      ...obj.pdf && typeof obj.pdf === "object" ? { pdf: obj.pdf } : {},
+      ...typeof obj.bodyText === "string" ? { bodyText: obj.bodyText } : {},
+      ...bodyPath ? { bodyPath } : {},
+      ...typeof obj.error === "string" ? { error: obj.error } : {},
+      ...typeof obj.failure === "string" ? { failure: obj.failure } : {}
+    };
+  } catch (err) {
+    if (options?.signal?.aborted || isAbortErr(err)) throw err;
+    if (err instanceof Error && err.message.startsWith("Blocked internal ")) throw err;
+    return null;
+  }
+}
+var DEFAULT_IDLE_MS, MIN_IDLE_MS, MAX_IDLE_MS, MAX_RESPONSE_LINE_BYTES, MAX_STDERR_BYTES, PDF_INLINE_MAX_BYTES, DISABLED_ENV_VALUES, activeWorker, nextRequestId, exitHookRegistered;
+var init_native_worker = __esm({
+  "src/pi-web-access/native-worker.ts"() {
+    DEFAULT_IDLE_MS = 6e4;
+    MIN_IDLE_MS = 25;
+    MAX_IDLE_MS = 6e5;
+    MAX_RESPONSE_LINE_BYTES = 32 * 1024 * 1024;
+    MAX_STDERR_BYTES = 4096;
+    PDF_INLINE_MAX_BYTES = 8 * 1024 * 1024;
+    DISABLED_ENV_VALUES = /* @__PURE__ */ new Set(["", "0", "false", "off", "none", "disabled"]);
+    activeWorker = null;
+    nextRequestId = 1;
+    exitHookRegistered = false;
+  }
+});
+
 // src/pi-web-access/auth-fetch.ts
 function resolveAuthFetchProfile(request) {
   const profiles = loadAuthFetchProfiles();
@@ -1122,10 +1705,10 @@ var init_search_error_redaction = __esm({
 });
 
 // src/pi-web-access/gemini-adc.ts
-import { existsSync, readFileSync as readFileSync3 } from "node:fs";
+import { existsSync as existsSync2, readFileSync as readFileSync3 } from "node:fs";
 import { createSign } from "node:crypto";
 import { homedir as homedir2 } from "node:os";
-import { join as join6 } from "node:path";
+import { join as join7 } from "node:path";
 function loadConfig2() {
   return cachedConfig2 ??= loadWebAccessConfig();
 }
@@ -1209,7 +1792,7 @@ function parseTokenExchangeResponse(text, context) {
 }
 async function loadAdcFile() {
   const path = getAdcPath();
-  if (!path || !existsSync(path)) {
+  if (!path || !existsSync2(path)) {
     throw new Error(`Google Application Default Credentials file not found at ${path}`);
   }
   const raw = readFileSync3(path, "utf-8");
@@ -1303,7 +1886,7 @@ function isGeminiAdcAvailable() {
   if (hasGeminiApiKeySource()) return false;
   if (hasExplicitApiBase()) return false;
   if (!getAdcProject() || !getAdcLocation()) return false;
-  return existsSync(getAdcPath());
+  return existsSync2(getAdcPath());
 }
 function hasGeminiApiKeySource() {
   const configured = loadConfig2().geminiApiKey;
@@ -1323,7 +1906,7 @@ var init_gemini_adc = __esm({
     init_config();
     init_proxy_transport();
     init_credential_source();
-    DEFAULT_ADC_PATH = join6(homedir2(), ".config", "gcloud", "application_default_credentials.json");
+    DEFAULT_ADC_PATH = join7(homedir2(), ".config", "gcloud", "application_default_credentials.json");
     TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
     VERTEX_HOST = "https://aiplatform.googleapis.com";
     VERTEX_API_VERSION = "v1";
@@ -1635,9 +2218,9 @@ var init_gemini_web_config = __esm({
 // src/pi-web-access/chrome-cookies.ts
 import { execFile } from "node:child_process";
 import { pbkdf2Sync, createDecipheriv } from "node:crypto";
-import { copyFileSync, existsSync as existsSync2, mkdtempSync, readdirSync as readdirSync2, readFileSync as readFileSync4, realpathSync, rmSync } from "node:fs";
-import { tmpdir as tmpdir2, homedir as homedir3 } from "node:os";
-import { isAbsolute, join as join7, sep } from "node:path";
+import { copyFileSync, existsSync as existsSync3, mkdtempSync, readdirSync as readdirSync2, readFileSync as readFileSync4, realpathSync, rmSync } from "node:fs";
+import { tmpdir as tmpdir3, homedir as homedir3 } from "node:os";
+import { isAbsolute, join as join8, sep } from "node:path";
 async function getGoogleCookies(options) {
   return getBrowserCookiesForHosts({
     hosts: GOOGLE_ORIGINS.map((origin) => new URL(origin).hostname),
@@ -1702,9 +2285,9 @@ async function getBrowserCookiesForHosts(options) {
         continue;
       }
       sawCookieDatabase = true;
-      const tempDir = mkdtempSync(join7(tmpdir2(), "pi-chrome-cookies-"));
+      const tempDir = mkdtempSync(join8(tmpdir3(), "pi-chrome-cookies-"));
       try {
-        const tempDb = join7(tempDir, "Cookies");
+        const tempDb = join8(tempDir, "Cookies");
         copyFileSync(cookiesPath, tempDb);
         copySidecar(cookiesPath, tempDb, "-wal");
         copySidecar(cookiesPath, tempDb, "-shm");
@@ -1845,7 +2428,7 @@ function normalizeProfileName(value) {
 }
 function resolveProfilePath(home, config, profile) {
   const basePath = browserBasePath(home, config);
-  const profilePath = join7(basePath, profile);
+  const profilePath = join8(basePath, profile);
   if (!cookieDatabasePath(profilePath, config)) return null;
   try {
     const baseRealPath = realpathSync(basePath);
@@ -1857,13 +2440,13 @@ function resolveProfilePath(home, config, profile) {
   }
 }
 function cookieDatabasePath(profilePath, config) {
-  const networkCookies = join7(profilePath, "Network", "Cookies");
-  if (config.usesLocalAppData && existsSync2(networkCookies)) return networkCookies;
-  const legacyCookies = join7(profilePath, "Cookies");
-  return existsSync2(legacyCookies) ? legacyCookies : null;
+  const networkCookies = join8(profilePath, "Network", "Cookies");
+  if (config.usesLocalAppData && existsSync3(networkCookies)) return networkCookies;
+  const legacyCookies = join8(profilePath, "Cookies");
+  return existsSync3(legacyCookies) ? legacyCookies : null;
 }
 function browserBasePath(home, config) {
-  return config.usesLocalAppData ? join7(process.env.LOCALAPPDATA || join7(home, "AppData", "Local"), config.baseDir) : join7(home, config.baseDir);
+  return config.usesLocalAppData ? join8(process.env.LOCALAPPDATA || join8(home, "AppData", "Local"), config.baseDir) : join8(home, config.baseDir);
 }
 function normalizeCookieNames(names) {
   if (!names?.length) return void 0;
@@ -1875,11 +2458,11 @@ function normalizeHosts(hosts) {
 }
 function listBrowserProfiles(home, config) {
   const basePath = browserBasePath(home, config);
-  if (!existsSync2(basePath)) return ["Default"];
+  if (!existsSync3(basePath)) return ["Default"];
   const profiles = /* @__PURE__ */ new Set();
   try {
     for (const entry of readdirSync2(basePath, { withFileTypes: true })) {
-      if (entry.isDirectory() && cookieDatabasePath(join7(basePath, entry.name), config)) profiles.add(entry.name);
+      if (entry.isDirectory() && cookieDatabasePath(join8(basePath, entry.name), config)) profiles.add(entry.name);
     }
   } catch {
   }
@@ -1956,7 +2539,7 @@ function readBrowserPasswords(config, currentPlatform) {
 }
 async function readWindowsEncryptionKey(config, home) {
   try {
-    const localState = JSON.parse(readFileSync4(join7(browserBasePath(home, config), "Local State"), "utf8"));
+    const localState = JSON.parse(readFileSync4(join8(browserBasePath(home, config), "Local State"), "utf8"));
     const encodedKey = localState.os_crypt?.encrypted_key;
     if (typeof encodedKey !== "string") return null;
     const protectedKey = Buffer.from(encodedKey, "base64");
@@ -1968,36 +2551,36 @@ async function readWindowsEncryptionKey(config, home) {
   }
 }
 function unprotectWindowsData(protectedData) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     const script = "Add-Type -AssemblyName System.Security;$data=[Convert]::FromBase64String($env:PIWA_PROTECTED);$clear=[System.Security.Cryptography.ProtectedData]::Unprotect($data,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser);[Console]::Write([Convert]::ToBase64String($clear))";
     const encoded = Buffer.from(script, "utf16le").toString("base64");
     execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], { timeout: 5e3, maxBuffer: 1024 * 1024, env: { ...process.env, PIWA_PROTECTED: protectedData.toString("base64") } }, (err, stdout) => {
       if (err) {
-        resolve3(null);
+        resolve4(null);
         return;
       }
       try {
-        resolve3(Buffer.from(stdout.trim(), "base64"));
+        resolve4(Buffer.from(stdout.trim(), "base64"));
       } catch {
-        resolve3(null);
+        resolve4(null);
       }
     });
   });
 }
 function readKeychainPassword(account, service) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile("security", ["find-generic-password", "-w", "-a", account, "-s", service], { timeout: 5e3 }, (err, stdout) => {
       if (err) {
-        resolve3(null);
+        resolve4(null);
         return;
       }
-      resolve3(stdout.trim() || null);
+      resolve4(stdout.trim() || null);
     });
   });
 }
 function readLinuxCommandPassword(command, args) {
-  return new Promise((resolve3) => {
-    execFile(command, args, { timeout: 5e3 }, (err, stdout) => resolve3({ value: err ? null : stdout.trim() || null, failed: Boolean(err) }));
+  return new Promise((resolve4) => {
+    execFile(command, args, { timeout: 5e3 }, (err, stdout) => resolve4({ value: err ? null : stdout.trim() || null, failed: Boolean(err) }));
   });
 }
 function isKdeSession() {
@@ -2064,34 +2647,34 @@ async function runSqliteQuery(dbPath, sql) {
   return { status: "failure", failure: queryFailed ? "query" : "unavailable" };
 }
 function runSqliteCli(dbPath, sql) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile("sqlite3", ["-readonly", "-json", dbPath, sql], { timeout: 5e3, maxBuffer: 1024 * 1024 }, (err, stdout) => {
       if (err) {
-        resolve3({ status: "failure", failure: err.code === "ENOENT" ? "unavailable" : "query" });
+        resolve4({ status: "failure", failure: err.code === "ENOENT" ? "unavailable" : "query" });
         return;
       }
       try {
         const parsed = JSON.parse(stdout || "[]");
-        resolve3(Array.isArray(parsed) ? { status: "success", rows: parsed } : { status: "failure", failure: "query" });
+        resolve4(Array.isArray(parsed) ? { status: "success", rows: parsed } : { status: "failure", failure: "query" });
       } catch {
-        resolve3({ status: "failure", failure: "query" });
+        resolve4({ status: "failure", failure: "query" });
       }
     });
   });
 }
 function runPythonSqlite(dbPath, sql) {
   const script = "import json,sqlite3,sys\ntry:\n c=sqlite3.connect('file:'+sys.argv[1]+'?mode=ro',uri=True)\n c.row_factory=sqlite3.Row\n print(json.dumps([dict(r) for r in c.execute(sys.argv[2]).fetchall()]))\nexcept Exception:\n sys.exit(1)";
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile("python3", ["-c", script, dbPath, sql], { timeout: 5e3, maxBuffer: 1024 * 1024 }, (err, stdout) => {
       if (err) {
-        resolve3({ status: "failure", failure: err.code === "ENOENT" ? "unavailable" : "query" });
+        resolve4({ status: "failure", failure: err.code === "ENOENT" ? "unavailable" : "query" });
         return;
       }
       try {
         const parsed = JSON.parse(stdout || "[]");
-        resolve3(Array.isArray(parsed) ? { status: "success", rows: parsed } : { status: "failure", failure: "query" });
+        resolve4(Array.isArray(parsed) ? { status: "success", rows: parsed } : { status: "failure", failure: "query" });
       } catch {
-        resolve3({ status: "failure", failure: "query" });
+        resolve4({ status: "failure", failure: "query" });
       }
     });
   });
@@ -2177,7 +2760,7 @@ function domainCookieHosts(host) {
 }
 function copySidecar(srcDb, targetDb, suffix) {
   const sidecar = `${srcDb}${suffix}`;
-  if (!existsSync2(sidecar)) return;
+  if (!existsSync3(sidecar)) return;
   try {
     copyFileSync(sidecar, `${targetDb}${suffix}`);
   } catch {
@@ -4937,10 +5520,10 @@ var init_feature_config = __esm({
 // src/pi-web-access/video-extract.ts
 import { execFile as execFile2 } from "node:child_process";
 import { promisify as promisify2 } from "node:util";
-import { existsSync as existsSync3, readdirSync as readdirSync3, statSync as statSync2 } from "node:fs";
+import { existsSync as existsSync4, readdirSync as readdirSync3, statSync as statSync3 } from "node:fs";
 import { readFile as readFile2 } from "node:fs/promises";
-import { resolve as resolve2, extname, basename as basename2, join as join8, dirname as dirname2, isAbsolute as isAbsolute2 } from "node:path";
-import { fileURLToPath as fileURLToPath2 } from "node:url";
+import { resolve as resolve3, extname, basename as basename2, join as join9, dirname as dirname2, isAbsolute as isAbsolute2 } from "node:path";
+import { fileURLToPath as fileURLToPath3 } from "node:url";
 function shouldRethrow(err) {
   const message = err instanceof Error ? err.message : String(err);
   return message.startsWith("Failed to parse ");
@@ -4976,7 +5559,7 @@ function isVideoFile(input) {
   let filePath = input;
   if (input.startsWith("file://")) {
     try {
-      filePath = fileURLToPath2(input);
+      filePath = fileURLToPath3(input);
     } catch {
       return null;
     }
@@ -4988,7 +5571,7 @@ function isVideoFile(input) {
   if (!absolutePath) return null;
   let stat;
   try {
-    stat = statSync2(absolutePath);
+    stat = statSync3(absolutePath);
   } catch {
     return null;
   }
@@ -5003,15 +5586,15 @@ function isVideoFile(input) {
   };
 }
 function resolveFilePath(filePath) {
-  const absolutePath = resolve2(filePath);
-  if (existsSync3(absolutePath)) return absolutePath;
+  const absolutePath = resolve3(filePath);
+  if (existsSync4(absolutePath)) return absolutePath;
   const dir = dirname2(absolutePath);
   const base = basename2(absolutePath);
-  if (!existsSync3(dir)) return null;
+  if (!existsSync4(dir)) return null;
   try {
     const normalizedBase = normalizeSpaces(base);
     const match = readdirSync3(dir).find((f) => normalizeSpaces(f) === normalizedBase);
-    return match ? join8(dir, match) : null;
+    return match ? join9(dir, match) : null;
   } catch {
     return null;
   }
@@ -6189,12 +6772,12 @@ function withTimeout3(signal, timeoutMs) {
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 function sleep(ms, signal) {
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve4, reject) => {
     let timer;
     const cleanup = () => signal?.removeEventListener("abort", onAbort);
     const onTimeout = () => {
       cleanup();
-      resolve3();
+      resolve4();
     };
     const onAbort = () => {
       clearTimeout(timer);
@@ -6386,572 +6969,6 @@ var init_gemini_pdf_extract = __esm({
     PDF_MIME_TYPE = "application/pdf";
     DEFAULT_TIMEOUT_MS2 = 12e4;
     PAGE_MARKER_PATTERN = /^<!-- Page (\d+) -->$/gm;
-  }
-});
-
-// src/pi-web-access/native-worker.ts
-import { spawn as spawn2 } from "node:child_process";
-import { createHash as createHash2, randomBytes } from "node:crypto";
-import { accessSync, constants as fsConstants, existsSync as existsSync4, statSync as statSync3, unlinkSync as unlinkSync3 } from "node:fs";
-import { unlink, writeFile as writeFile2 } from "node:fs/promises";
-import { tmpdir as tmpdir3, userInfo } from "node:os";
-import { join as join9 } from "node:path";
-import { fileURLToPath as fileURLToPath3 } from "node:url";
-function isExecutableFile(path) {
-  if (!existsSync4(path)) return false;
-  if (process.platform === "win32") return true;
-  try {
-    accessSync(path, fsConstants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-function bundledBinaryCandidates() {
-  const platformDir = `${process.platform}-${process.arch}`;
-  const binName = process.platform === "win32" ? "metis_web_worker.exe" : "metis_web_worker";
-  const rel = `assets/native-tools/web/${platformDir}/${binName}`;
-  return [
-    fileURLToPath3(new URL(`../../${rel}`, import.meta.url)),
-    fileURLToPath3(new URL(`../../../${rel}`, import.meta.url))
-  ];
-}
-function resolveNativeWebWorkerBin() {
-  const envValue = process.env.METIS_WEB_WORKER_BIN;
-  if (envValue !== void 0) {
-    const trimmed = envValue.trim();
-    if (DISABLED_ENV_VALUES.has(trimmed.toLowerCase())) return null;
-    return isExecutableFile(trimmed) ? trimmed : null;
-  }
-  for (const candidate of bundledBinaryCandidates()) {
-    if (isExecutableFile(candidate)) return candidate;
-  }
-  return null;
-}
-function isNativeWebWorkerAvailable() {
-  return resolveNativeWebWorkerBin() !== null;
-}
-function resolveIdleMs() {
-  const raw = process.env.METIS_WEB_WORKER_IDLE_MS;
-  if (raw === void 0 || !raw.trim()) return DEFAULT_IDLE_MS;
-  const parsed = Number(raw);
-  if (!Number.isFinite(parsed) || parsed <= 0) return DEFAULT_IDLE_MS;
-  return Math.min(MAX_IDLE_MS, Math.max(MIN_IDLE_MS, Math.floor(parsed)));
-}
-function createAbortError(message = "Aborted") {
-  return new DOMException(message, "AbortError");
-}
-function isAbortErr(err) {
-  return err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError") || err instanceof Error && err.name === "AbortError";
-}
-function setHandleRef(handle, active) {
-  if (!handle || typeof handle !== "object") return;
-  const method = active ? "ref" : "unref";
-  const fn = handle[method];
-  if (typeof fn === "function") fn.call(handle);
-}
-function updateWorkerRefs(worker) {
-  const active = worker.pending.size > 0;
-  setHandleRef(worker.child, active);
-  setHandleRef(worker.child.stdin, active);
-  setHandleRef(worker.child.stdout, active);
-  setHandleRef(worker.child.stderr, active);
-}
-function clearIdleTimer(worker) {
-  if (worker.idleTimer !== null) {
-    clearTimeout(worker.idleTimer);
-    worker.idleTimer = null;
-  }
-}
-function scheduleIdleShutdown(worker) {
-  clearIdleTimer(worker);
-  if (worker.closed || worker.pending.size > 0) return;
-  worker.idleTimer = setTimeout(() => {
-    worker.idleTimer = null;
-    if (!worker.closed && worker.pending.size === 0) {
-      terminateWorker(worker, false);
-    }
-  }, worker.idleMs);
-  worker.idleTimer.unref();
-}
-async function sweepDiscardedSpillPaths(worker) {
-  if (worker.discardedSpillPaths.size === 0) return;
-  const paths = [...new Set(worker.discardedSpillPaths.values())];
-  worker.discardedSpillPaths.clear();
-  await Promise.all(paths.map((p) => unlink(p).catch(() => {
-  })));
-}
-function waitWorkerExitBounded(worker, timeoutMs) {
-  return new Promise((resolve3) => {
-    let done = false;
-    setHandleRef(worker.child, true);
-    const finish = () => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      setHandleRef(worker.child, false);
-      resolve3();
-    };
-    const timer = setTimeout(finish, timeoutMs);
-    void worker.exitPromise.then(finish, finish);
-  });
-}
-function failAllPending(worker, err) {
-  const entries = [...worker.pending.entries()];
-  worker.pending.clear();
-  for (const [id, entry] of entries) {
-    if (entry.spillPath) worker.discardedSpillPaths.set(id, entry.spillPath);
-    entry.cleanup();
-    entry.reject(err);
-  }
-}
-function terminateWorker(worker, forceKill, reason) {
-  if (worker.closed) return;
-  worker.closed = true;
-  clearIdleTimer(worker);
-  if (activeWorker === worker) activeWorker = null;
-  failAllPending(worker, reason ?? new Error("Native web worker closed"));
-  updateWorkerRefs(worker);
-  try {
-    if (!worker.child.stdin.destroyed) worker.child.stdin.end();
-  } catch {
-  }
-  if (forceKill) {
-    try {
-      worker.child.kill("SIGKILL");
-    } catch {
-    }
-    return;
-  }
-  const killTimer = setTimeout(() => {
-    try {
-      if (worker.child.exitCode === null && worker.child.signalCode === null) {
-        worker.child.kill("SIGKILL");
-      }
-    } catch {
-    }
-  }, 1e3);
-  killTimer.unref();
-}
-function ensureExitHook() {
-  if (exitHookRegistered) return;
-  exitHookRegistered = true;
-  process.once("exit", () => {
-    if (activeWorker) {
-      if (!activeWorker.closed) {
-        try {
-          activeWorker.child.kill("SIGKILL");
-        } catch {
-        }
-      }
-      for (const p of activeWorker.discardedSpillPaths.values()) {
-        try {
-          unlinkSync3(p);
-        } catch {
-        }
-      }
-      for (const entry of activeWorker.pending.values()) {
-        if (entry.spillPath) {
-          try {
-            unlinkSync3(entry.spillPath);
-          } catch {
-          }
-        }
-      }
-    }
-  });
-}
-function handleStdoutData(worker, chunk) {
-  if (worker.closed) return;
-  let offset = 0;
-  while (offset < chunk.length) {
-    const nlIndex = chunk.indexOf(10, offset);
-    if (nlIndex === -1) {
-      const tail = offset === 0 ? chunk : chunk.subarray(offset);
-      worker.stdoutBytes += tail.length;
-      if (worker.stdoutBytes > MAX_RESPONSE_LINE_BYTES) {
-        terminateWorker(
-          worker,
-          true,
-          new Error(`Native web worker response exceeded ${MAX_RESPONSE_LINE_BYTES} bytes`)
-        );
-        return;
-      }
-      worker.stdoutChunks.push(tail);
-      return;
-    }
-    const part = chunk.subarray(offset, nlIndex);
-    worker.stdoutBytes += part.length;
-    if (worker.stdoutBytes > MAX_RESPONSE_LINE_BYTES) {
-      terminateWorker(
-        worker,
-        true,
-        new Error(`Native web worker response exceeded ${MAX_RESPONSE_LINE_BYTES} bytes`)
-      );
-      return;
-    }
-    worker.stdoutChunks.push(part);
-    const lineBuf = worker.stdoutChunks.length === 1 ? worker.stdoutChunks[0] : Buffer.concat(worker.stdoutChunks, worker.stdoutBytes);
-    worker.stdoutChunks = [];
-    worker.stdoutBytes = 0;
-    offset = nlIndex + 1;
-    processResponseLine(worker, lineBuf.toString("utf8").trim());
-  }
-}
-function processResponseLine(worker, line) {
-  if (!line) return;
-  let parsed;
-  try {
-    parsed = JSON.parse(line);
-  } catch (err) {
-    terminateWorker(
-      worker,
-      true,
-      new Error(`Native web worker returned malformed JSON: ${err instanceof Error ? err.message : String(err)}`)
-    );
-    return;
-  }
-  if (typeof parsed.id !== "number") return;
-  const pending = worker.pending.get(parsed.id);
-  if (!pending) {
-    const paths = /* @__PURE__ */ new Set();
-    const tracked = worker.discardedSpillPaths.get(parsed.id);
-    if (tracked) {
-      worker.discardedSpillPaths.delete(parsed.id);
-      paths.add(tracked);
-    }
-    if (parsed.ok && parsed.result && typeof parsed.result === "object") {
-      const bodyPath = parsed.result.bodyPath;
-      if (typeof bodyPath === "string") paths.add(bodyPath);
-    }
-    for (const p of paths) void unlink(p).catch(() => {
-    });
-    return;
-  }
-  worker.pending.delete(parsed.id);
-  worker.discardedSpillPaths.delete(parsed.id);
-  pending.cleanup();
-  updateWorkerRefs(worker);
-  if (worker.pending.size === 0) scheduleIdleShutdown(worker);
-  if (parsed.ok) {
-    pending.resolve(parsed.result);
-  } else {
-    pending.reject(new Error(parsed.error || "Native web worker operation failed"));
-  }
-}
-function spawnWorker(binPath, idleMs) {
-  ensureExitHook();
-  const child = spawn2(binPath, ["--idle-ms", String(idleMs)], {
-    stdio: ["pipe", "pipe", "pipe"],
-    windowsHide: true
-  });
-  let resolveExit;
-  const exitPromise = new Promise((resolve3) => {
-    resolveExit = resolve3;
-  });
-  const worker = {
-    binPath,
-    idleMs,
-    child,
-    pending: /* @__PURE__ */ new Map(),
-    discardedSpillPaths: /* @__PURE__ */ new Map(),
-    exitPromise,
-    stdoutChunks: [],
-    stdoutBytes: 0,
-    stderrTail: "",
-    idleTimer: null,
-    closed: false
-  };
-  child.stdout.on("data", (chunk) => {
-    handleStdoutData(worker, chunk);
-  });
-  child.stderr.on("data", (chunk) => {
-    const combined = worker.stderrTail + chunk.toString("utf8");
-    worker.stderrTail = combined.length > MAX_STDERR_BYTES ? combined.slice(-MAX_STDERR_BYTES) : combined;
-  });
-  child.stdin.on("error", (err) => {
-    terminateWorker(worker, true, new Error(`Native web worker stdin error: ${err.message}`));
-  });
-  child.on("error", (err) => {
-    terminateWorker(worker, true, new Error(`Native web worker spawn error: ${err.message}`));
-    void sweepDiscardedSpillPaths(worker).finally(resolveExit);
-  });
-  child.on("exit", (code, sig) => {
-    const detail = worker.stderrTail.trim();
-    const msg = `Native web worker exited (code=${code ?? "null"}, signal=${sig ?? "null"})${detail ? `: ${detail}` : ""}`;
-    terminateWorker(worker, false, new Error(msg));
-    void sweepDiscardedSpillPaths(worker).finally(resolveExit);
-  });
-  updateWorkerRefs(worker);
-  return worker;
-}
-function getOrSpawnWorker() {
-  const binPath = resolveNativeWebWorkerBin();
-  if (!binPath) {
-    if (activeWorker) terminateWorker(activeWorker, false);
-    return null;
-  }
-  const idleMs = resolveIdleMs();
-  if (activeWorker && !activeWorker.closed) {
-    if (activeWorker.binPath === binPath && activeWorker.idleMs === idleMs) {
-      return activeWorker;
-    }
-    terminateWorker(activeWorker, false);
-  }
-  activeWorker = spawnWorker(binPath, idleMs);
-  return activeWorker;
-}
-async function sendWorkerRequest(op, payload, options) {
-  const signal = options?.signal;
-  if (signal?.aborted) throw createAbortError();
-  const worker = getOrSpawnWorker();
-  if (!worker) return null;
-  const id = nextRequestId++;
-  const spillPath = options?.spillPath;
-  const serialized = `${JSON.stringify(
-    { id, op, ...payload },
-    (_key, value) => typeof value === "string" && /[\uD800-\uDFFF]/.test(value) ? Buffer.from(value, "utf8").toString("utf8") : value
-  )}
-`;
-  return await new Promise((resolve3, reject) => {
-    let settled = false;
-    let timeoutTimer = null;
-    const cleanup = () => {
-      if (timeoutTimer !== null) {
-        clearTimeout(timeoutTimer);
-        timeoutTimer = null;
-      }
-      signal?.removeEventListener("abort", onAbort);
-    };
-    const abandonPending = (err) => {
-      if (settled) return;
-      settled = true;
-      worker.pending.delete(id);
-      cleanup();
-      if (spillPath) worker.discardedSpillPaths.set(id, spillPath);
-      if (worker.pending.size === 0) {
-        terminateWorker(worker, true, err);
-        if (spillPath) {
-          void waitWorkerExitBounded(worker, 500).then(async () => {
-            worker.discardedSpillPaths.delete(id);
-            await unlink(spillPath).catch(() => {
-            });
-          }).finally(() => reject(err));
-          return;
-        }
-      } else {
-        updateWorkerRefs(worker);
-      }
-      reject(err);
-    };
-    const onAbort = () => abandonPending(createAbortError());
-    if (signal) {
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-    if (options?.timeoutMs !== void 0 && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0) {
-      timeoutTimer = setTimeout(() => {
-        abandonPending(new Error("Native web worker request timed out"));
-      }, Math.ceil(options.timeoutMs));
-      timeoutTimer.unref();
-    }
-    clearIdleTimer(worker);
-    worker.pending.set(id, {
-      resolve: (val) => {
-        if (settled) return;
-        settled = true;
-        resolve3(val);
-      },
-      reject: (err) => {
-        if (settled) return;
-        settled = true;
-        reject(err);
-      },
-      cleanup,
-      ...spillPath ? { spillPath } : {}
-    });
-    updateWorkerRefs(worker);
-    try {
-      worker.child.stdin.write(serialized, "utf8", (err) => {
-        if (err && !settled) {
-          settled = true;
-          worker.pending.delete(id);
-          cleanup();
-          updateWorkerRefs(worker);
-          if (spillPath) void unlink(spillPath).catch(() => {
-          });
-          reject(err);
-        }
-      });
-    } catch (err) {
-      if (!settled) {
-        settled = true;
-        worker.pending.delete(id);
-        cleanup();
-        updateWorkerRefs(worker);
-        if (spillPath) void unlink(spillPath).catch(() => {
-        });
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
-    }
-  });
-}
-function isValidDeclaredLinks(value) {
-  if (!Array.isArray(value)) return false;
-  return value.every((entry) => {
-    if (!entry || typeof entry !== "object") return false;
-    const e = entry;
-    return typeof e.url === "string" && Array.isArray(e.relations) && e.relations.every((r) => typeof r === "string") && (e.type === void 0 || typeof e.type === "string");
-  });
-}
-async function extractHtmlWithNativeWorker(html, url, options) {
-  if (options?.signal?.aborted) throw createAbortError();
-  try {
-    const payload = { html, url };
-    if (options?.linkHeader) payload.link_header = options.linkHeader;
-    const raw = await sendWorkerRequest("extract_html", payload, options);
-    if (!raw || typeof raw !== "object") return null;
-    const obj = raw;
-    if (typeof obj.title !== "string" || typeof obj.content !== "string" || typeof obj.useful !== "boolean") {
-      return null;
-    }
-    return {
-      title: obj.title,
-      content: obj.content,
-      declaredLinks: isValidDeclaredLinks(obj.declaredLinks) ? obj.declaredLinks : [],
-      useful: obj.useful
-    };
-  } catch (err) {
-    if (options?.signal?.aborted || isAbortErr(err)) throw err;
-    return null;
-  }
-}
-async function extractPdfWithNativeWorker(buffer, maxPages, options) {
-  if (options?.signal?.aborted) throw createAbortError();
-  if (!isNativeWebWorkerAvailable()) return null;
-  let tempPath = null;
-  try {
-    const payload = {
-      max_pages: Math.max(1, Math.floor(maxPages))
-    };
-    if (buffer.byteLength <= PDF_INLINE_MAX_BYTES) {
-      payload.bytes_base64 = Buffer.from(buffer).toString("base64");
-    } else {
-      tempPath = join9(tmpdir3(), `metis-pdf-${process.pid}-${randomBytes(12).toString("hex")}.pdf`);
-      await writeFile2(tempPath, new Uint8Array(buffer), { mode: 384 });
-      if (options?.signal?.aborted) throw createAbortError();
-      payload.path = tempPath;
-    }
-    const raw = await sendWorkerRequest("extract_pdf", payload, options);
-    if (!raw || typeof raw !== "object") return null;
-    const obj = raw;
-    if (typeof obj.supported !== "boolean" || typeof obj.text !== "string" || typeof obj.totalPages !== "number") {
-      return null;
-    }
-    return {
-      text: obj.text,
-      pages: Array.isArray(obj.pages) ? obj.pages : [],
-      pagesExtracted: typeof obj.pagesExtracted === "number" ? obj.pagesExtracted : 0,
-      totalPages: obj.totalPages,
-      ...typeof obj.title === "string" ? { title: obj.title } : {},
-      ...typeof obj.author === "string" ? { author: obj.author } : {},
-      supported: obj.supported
-    };
-  } catch (err) {
-    if (options?.signal?.aborted || isAbortErr(err)) throw err;
-    return null;
-  } finally {
-    if (tempPath) {
-      await unlink(tempPath).catch(() => {
-      });
-    }
-  }
-}
-async function fetchAndExtractWithNativeWorker(params, options) {
-  if (options?.signal?.aborted) throw createAbortError();
-  const wantsSpill = (params.pdfMaxBytes ?? 0) > 0 || (params.imageMaxBytes ?? 0) > 0;
-  const spillPath = wantsSpill ? join9(tmpdir3(), `metis-web-spill-${process.pid}-${randomBytes(12).toString("hex")}.bin`) : void 0;
-  try {
-    const payload = {
-      url: params.url,
-      ...params.headers ? { headers: params.headers } : {},
-      ...params.timeoutMs !== void 0 ? { timeout_ms: Math.ceil(params.timeoutMs) } : {},
-      ...params.maxBytes !== void 0 ? { max_bytes: Math.floor(params.maxBytes) } : {},
-      ...params.maxRedirects !== void 0 ? { max_redirects: params.maxRedirects } : {},
-      ...params.allowRanges ? { allow_ranges: params.allowRanges } : {},
-      ...params.proxyUrl ? { proxy_url: params.proxyUrl } : {},
-      ...params.extractHtml !== void 0 ? { extract_html: params.extractHtml } : {},
-      ...params.extractPdf !== void 0 ? { extract_pdf: params.extractPdf } : {},
-      ...params.maxPdfPages !== void 0 ? { max_pdf_pages: params.maxPdfPages } : {},
-      ...params.pdfMaxBytes !== void 0 ? { pdf_max_bytes: Math.max(0, Math.floor(params.pdfMaxBytes)) } : {},
-      ...params.imageMaxBytes !== void 0 ? { image_max_bytes: Math.max(0, Math.floor(params.imageMaxBytes)) } : {},
-      ...spillPath ? { spill_path: spillPath } : {}
-    };
-    const raw = await sendWorkerRequest(
-      "fetch_and_extract",
-      payload,
-      spillPath ? { ...options, spillPath } : options
-    );
-    if (!raw || typeof raw !== "object") {
-      if (spillPath) await unlink(spillPath).catch(() => {
-      });
-      return null;
-    }
-    const obj = raw;
-    const bodyPath = typeof obj.bodyPath === "string" ? obj.bodyPath : void 0;
-    if (options?.signal?.aborted) {
-      if (bodyPath) await unlink(bodyPath).catch(() => {
-      });
-      if (spillPath && spillPath !== bodyPath) await unlink(spillPath).catch(() => {
-      });
-      throw createAbortError();
-    }
-    if (typeof obj.status !== "number" || typeof obj.kind !== "string") {
-      if (bodyPath) await unlink(bodyPath).catch(() => {
-      });
-      if (spillPath && spillPath !== bodyPath) await unlink(spillPath).catch(() => {
-      });
-      return null;
-    }
-    return {
-      status: obj.status,
-      statusText: typeof obj.statusText === "string" ? obj.statusText : "",
-      finalUrl: typeof obj.finalUrl === "string" ? obj.finalUrl : params.url,
-      contentType: typeof obj.contentType === "string" ? obj.contentType : "",
-      mimeType: typeof obj.mimeType === "string" ? obj.mimeType : "",
-      ...typeof obj.linkHeader === "string" ? { linkHeader: obj.linkHeader } : {},
-      kind: obj.kind,
-      ...typeof obj.title === "string" ? { title: obj.title } : {},
-      ...typeof obj.content === "string" ? { content: obj.content } : {},
-      ...isValidDeclaredLinks(obj.declaredLinks) ? { declaredLinks: obj.declaredLinks } : {},
-      ...typeof obj.useful === "boolean" ? { useful: obj.useful } : {},
-      ...obj.isCloudflare === true ? { isCloudflare: true } : {},
-      ...obj.isJsRendered === true ? { isJsRendered: true } : {},
-      ...typeof obj.rscHtml === "string" ? { rscHtml: obj.rscHtml } : {},
-      ...obj.pdf && typeof obj.pdf === "object" ? { pdf: obj.pdf } : {},
-      ...typeof obj.bodyText === "string" ? { bodyText: obj.bodyText } : {},
-      ...bodyPath ? { bodyPath } : {},
-      ...typeof obj.error === "string" ? { error: obj.error } : {},
-      ...typeof obj.failure === "string" ? { failure: obj.failure } : {}
-    };
-  } catch (err) {
-    if (options?.signal?.aborted || isAbortErr(err)) throw err;
-    if (err instanceof Error && err.message.startsWith("Blocked internal ")) throw err;
-    return null;
-  }
-}
-var DEFAULT_IDLE_MS, MIN_IDLE_MS, MAX_IDLE_MS, MAX_RESPONSE_LINE_BYTES, MAX_STDERR_BYTES, PDF_INLINE_MAX_BYTES, DISABLED_ENV_VALUES, activeWorker, nextRequestId, exitHookRegistered;
-var init_native_worker = __esm({
-  "src/pi-web-access/native-worker.ts"() {
-    DEFAULT_IDLE_MS = 6e4;
-    MIN_IDLE_MS = 25;
-    MAX_IDLE_MS = 6e5;
-    MAX_RESPONSE_LINE_BYTES = 32 * 1024 * 1024;
-    MAX_STDERR_BYTES = 4096;
-    PDF_INLINE_MAX_BYTES = 8 * 1024 * 1024;
-    DISABLED_ENV_VALUES = /* @__PURE__ */ new Set(["", "0", "false", "off", "none", "disabled"]);
-    activeWorker = null;
-    nextRequestId = 1;
-    exitHookRegistered = false;
   }
 });
 
@@ -7169,11 +7186,11 @@ var init_pdf_extract = __esm({
 import { execFile as execFile4 } from "node:child_process";
 async function checkGhAvailable(signal) {
   if (ghAvailable !== null) return ghAvailable;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile4("gh", ["--version"], { timeout: 5e3, ...signal ? { signal } : {} }, (err) => {
       const available = !err;
       if (!signal?.aborted) ghAvailable = available;
-      resolve3(available);
+      resolve4(available);
     });
   });
 }
@@ -7185,50 +7202,50 @@ function showGhHint() {
 }
 async function checkRepoSize(owner, repo) {
   if (!await checkGhAvailable()) return null;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile4("gh", ["api", `repos/${owner}/${repo}`, "--jq", ".size"], { timeout: 1e4 }, (err, stdout) => {
       if (err) {
-        resolve3(null);
+        resolve4(null);
         return;
       }
       const kb = parseInt(stdout.trim(), 10);
-      resolve3(Number.isNaN(kb) ? null : kb);
+      resolve4(Number.isNaN(kb) ? null : kb);
     });
   });
 }
 async function getDefaultBranch(owner, repo) {
   if (!await checkGhAvailable()) return null;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile4("gh", ["api", `repos/${owner}/${repo}`, "--jq", ".default_branch"], { timeout: 1e4 }, (err, stdout) => {
       if (err) {
-        resolve3(null);
+        resolve4(null);
         return;
       }
       const branch = stdout.trim();
-      resolve3(branch || null);
+      resolve4(branch || null);
     });
   });
 }
 async function fetchTreeViaApi(owner, repo, ref) {
   if (!await checkGhAvailable()) return null;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile4(
       "gh",
       ["api", `repos/${owner}/${repo}/git/trees/${ref}?recursive=1`, "--jq", ".tree[].path"],
       { timeout: 15e3, maxBuffer: 5 * 1024 * 1024 },
       (err, stdout) => {
         if (err) {
-          resolve3(null);
+          resolve4(null);
           return;
         }
         const paths = stdout.trim().split("\n").filter(Boolean);
         if (paths.length === 0) {
-          resolve3(null);
+          resolve4(null);
           return;
         }
         const truncated = paths.length > MAX_TREE_ENTRIES;
         const display = paths.slice(0, MAX_TREE_ENTRIES).join("\n");
-        resolve3(truncated ? display + `
+        resolve4(truncated ? display + `
 ... (${paths.length} total entries)` : display);
       }
     );
@@ -7236,21 +7253,21 @@ async function fetchTreeViaApi(owner, repo, ref) {
 }
 async function fetchReadmeViaApi(owner, repo, ref) {
   if (!await checkGhAvailable()) return null;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile4(
       "gh",
       ["api", `repos/${owner}/${repo}/readme?ref=${ref}`, "--jq", ".content"],
       { timeout: 1e4 },
       (err, stdout) => {
         if (err) {
-          resolve3(null);
+          resolve4(null);
           return;
         }
         try {
           const decoded = Buffer.from(stdout.trim(), "base64").toString("utf-8");
-          resolve3(decoded.length > 8192 ? decoded.slice(0, 8192) + "\n\n[README truncated at 8K chars]" : decoded);
+          resolve4(decoded.length > 8192 ? decoded.slice(0, 8192) + "\n\n[README truncated at 8K chars]" : decoded);
         } catch {
-          resolve3(null);
+          resolve4(null);
         }
       }
     );
@@ -7258,20 +7275,20 @@ async function fetchReadmeViaApi(owner, repo, ref) {
 }
 async function fetchFileViaApi(owner, repo, path, ref) {
   if (!await checkGhAvailable()) return null;
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile4(
       "gh",
       ["api", `repos/${owner}/${repo}/contents/${path}?ref=${ref}`, "--jq", ".content"],
       { timeout: 1e4, maxBuffer: 2 * 1024 * 1024 },
       (err, stdout) => {
         if (err) {
-          resolve3(null);
+          resolve4(null);
           return;
         }
         try {
-          resolve3(Buffer.from(stdout.trim(), "base64").toString("utf-8"));
+          resolve4(Buffer.from(stdout.trim(), "base64").toString("utf-8"));
         } catch {
-          resolve3(null);
+          resolve4(null);
         }
       }
     );
@@ -7719,7 +7736,7 @@ function terminateProcessTree(child) {
   forceKill.unref();
 }
 function execClone(args, destination, timeoutMs, signal) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     const { localPath } = destination;
     let settled = false;
     let timeout;
@@ -7731,10 +7748,10 @@ function execClone(args, destination, timeoutMs, signal) {
       if (signal && onAbort) signal.removeEventListener("abort", onAbort);
       if (!success) {
         removeCloneDestination(destination);
-        resolve3(null);
+        resolve4(null);
         return;
       }
-      resolve3(localPath);
+      resolve4(localPath);
     };
     const child = spawn3(args[0], args.slice(1), {
       detached: process.platform !== "win32",
@@ -8270,7 +8287,7 @@ function parseGitHubIssuePrUrl(url) {
   return { owner, repo, kind: route === "pull" ? "pull" : "issue", number, ...anchor ? { anchor } : {} };
 }
 function runGh(args, timeoutMs = GH_TIMEOUT_MS, signal) {
-  return new Promise((resolve3) => {
+  return new Promise((resolve4) => {
     execFile6("gh", args, {
       timeout: timeoutMs,
       maxBuffer: 10 * 1024 * 1024,
@@ -8278,7 +8295,7 @@ function runGh(args, timeoutMs = GH_TIMEOUT_MS, signal) {
       env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" }
     }, (err, stdout, stderr) => {
       const nodeErr = err;
-      resolve3({
+      resolve4({
         ok: !err,
         stdout,
         stderr,
@@ -20404,20 +20421,25 @@ import {
   readFileSync as readFileSync2,
   readdirSync,
   renameSync as renameSync2,
-  unlinkSync as unlinkSync2,
+  unlinkSync as unlinkSync3,
   writeFileSync as writeFileSync2
 } from "node:fs";
-import { join as join5 } from "node:path";
+import { join as join6, resolve as resolve2 } from "node:path";
 init_web_access();
 init_config();
+init_native_worker();
 var CACHE_TTL_MS = 60 * 60 * 1e3;
 var FETCH_CACHE_DIR = "web-search-cache";
 var FETCH_CACHE_VERSION = 1;
 var CACHE_KEY_PATTERN = /^[A-Za-z0-9_-]+\.json$/;
+var CACHE_ID_PATTERN = /^[A-Za-z0-9_-]+$/;
 var MAX_METADATA_TEXT = 8192;
 var MAX_RAM_FETCH_RESULTS = 16;
 var MAX_RAM_FETCH_BYTES = 8 * 1024 * 1024;
 var DEFAULT_CACHE_LIMITS = { maxEntries: 128, maxBytes: 128 * 1024 * 1024 };
+var MIN_NATIVE_PAGE_BODY_CHARS = 512 * 1024;
+var MAX_NATIVE_PAGE_FILE_BYTES = 32 * 1024 * 1024;
+var NATIVE_PAGE_TIMEOUT_MS = 500;
 var O_DIRECTORY = process.platform === "win32" ? 0 : constants.O_DIRECTORY ?? 0;
 var O_NOFOLLOW = process.platform === "win32" ? 0 : constants.O_NOFOLLOW ?? 0;
 var storedResults = /* @__PURE__ */ new Map();
@@ -20430,11 +20452,17 @@ function getFetchCacheDir() {
   if (configured !== void 0 && (typeof configured !== "string" || !configured.trim())) {
     throw new Error("webAccess.cacheRoot must be a non-empty directory path");
   }
-  return join5(configured || webAccessAgentDir(), FETCH_CACHE_DIR);
+  return join6(configured || webAccessAgentDir(), FETCH_CACHE_DIR);
 }
 function fetchCachePath(key) {
   if (!CACHE_KEY_PATTERN.test(key)) return null;
-  return join5(getFetchCacheDir(), key);
+  return join6(getFetchCacheDir(), key);
+}
+function cacheKeyForId(id) {
+  if (!CACHE_ID_PATTERN.test(id)) {
+    throw new Error(`Invalid fetched content cache id: ${id}`);
+  }
+  return `${id}.json`;
 }
 function truncateMetadataText(value) {
   if (!value) return "";
@@ -20510,7 +20538,7 @@ function safeFetchCacheDir(create) {
 function openRegularFile(path) {
   const before = lstatSync(path);
   if (before.isSymbolicLink() || !before.isFile()) throw new Error("Fetched content cache entry is not a regular file");
-  const fd = openSync(path, constants.O_RDONLY | O_NOFOLLOW);
+  const fd = openSync(path, constants.O_RDONLY | O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
   try {
     const info = fstatSync(fd);
     if (!info.isFile() || info.dev !== before.dev || info.ino !== before.ino) {
@@ -20530,10 +20558,10 @@ function unlinkCacheFile(dir, file) {
     return false;
   }
   try {
-    const path = join5(dir, file.name);
+    const path = join6(dir, file.name);
     const current = lstatSync(path);
     if (current.isSymbolicLink() || !current.isFile() || current.dev !== file.dev || current.ino !== file.ino) return false;
-    unlinkSync2(path);
+    unlinkSync3(path);
     return true;
   } catch (err) {
     return err.code === "ENOENT";
@@ -20623,6 +20651,54 @@ function enforceFetchRamBudget(protectedId) {
 function storeResult(id, data) {
   storedResults.delete(id);
   storedResults.set(id, data);
+}
+function sameCacheFile(before, after) {
+  return after.isFile() && before.dev === after.dev && before.ino === after.ino && before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
+}
+function getLargeCachedFetchPage(id, selection, signal) {
+  if (process.platform !== "linux") return null;
+  const data = storedResults.get(id);
+  if (!data || data.type !== "fetch" || data.urls || !isFetchCacheRef(data.fetchCache) || !CACHE_ID_PATTERN.test(id) || data.fetchCache.key !== cacheKeyForId(id) || Date.now() - data.timestamp >= CACHE_TTL_MS || data.urlMetadata?.length !== 1) return null;
+  const [meta] = data.urlMetadata;
+  if (meta.error !== null || meta.contentLength < MIN_NATIVE_PAGE_BODY_CHARS || selection.offset > meta.contentLength || (selection.url !== void 0 ? selection.url !== meta.url : selection.urlIndex !== void 0 && selection.urlIndex !== 0) || !isNativeWebWorkerAvailable()) return null;
+  return readCachedFetchPage(data, data.fetchCache, meta, selection, signal);
+}
+async function readCachedFetchPage(data, ref, meta, selection, signal) {
+  signal?.throwIfAborted();
+  let fd;
+  try {
+    const cacheDir = safeFetchCacheDir(false);
+    if (!cacheDir) return null;
+    const dir = resolve2(cacheDir);
+    const directory = lstatSync(dir, { bigint: true });
+    if (!directory.isDirectory()) return null;
+    const path = join6(dir, ref.key);
+    const opened = openRegularFile(path);
+    fd = opened.fd;
+    if (opened.info.size > MAX_NATIVE_PAGE_FILE_BYTES || opened.info.size < meta.contentLength) return null;
+    if ((opened.info.mode & 511) !== 384) enforceMode(fd, 384);
+    const info = fstatSync(fd, { bigint: true });
+    const page = await readFetchCachePageWithNativeWorker({
+      path,
+      resultId: data.id,
+      timestamp: data.timestamp,
+      dev: String(info.dev),
+      ino: String(info.ino),
+      size: Number(info.size),
+      offset: selection.offset,
+      limit: selection.limit
+    }, { signal, timeoutMs: NATIVE_PAGE_TIMEOUT_MS });
+    signal?.throwIfAborted();
+    if (!page || page.url !== meta.url || page.contentLength !== meta.contentLength || Date.now() - data.timestamp >= CACHE_TTL_MS || storedResults.get(data.id) !== data || resolve2(getFetchCacheDir()) !== dir) return null;
+    const currentDir = lstatSync(dir, { bigint: true });
+    if (!currentDir.isDirectory() || currentDir.dev !== directory.dev || currentDir.ino !== directory.ino || !sameCacheFile(info, lstatSync(path, { bigint: true }))) return null;
+    return page;
+  } catch {
+    signal?.throwIfAborted();
+    return null;
+  } finally {
+    if (fd !== void 0) closeSync(fd);
+  }
 }
 function getResult(id) {
   const data = storedResults.get(id);
@@ -20750,10 +20826,14 @@ init_auth_fetch();
 // src/pi-web-access/content-find.ts
 var CONTEXT_CHARS = 400;
 var MAX_OUTPUT_CHARS = 2e4;
+var MAX_DIRECT_MATCHES = 24;
+var MAX_DIRECT_CONTEXT_CHARS = 32768;
 function normalize2(value) {
   return value.normalize("NFD").replace(new RegExp("\\p{Diacritic}", "gu"), "").toLocaleLowerCase();
 }
 function editDistanceWithin(left, right, maximum) {
+  if (left === right) return true;
+  if (maximum === 0) return false;
   if (Math.abs(left.length - right.length) > maximum) return false;
   let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
   for (let i = 1; i <= left.length; i++) {
@@ -20783,29 +20863,29 @@ function literalMatches(text, query, caseInsensitive) {
   return matches;
 }
 function fuzzyMatches(text, query) {
-  const queryTokens = [...normalize2(query).match(/[\p{L}\p{N}]+/gu) ?? []];
+  const queryTokens = (normalize2(query).match(/[\p{L}\p{N}]+/gu) ?? []).map((token) => ({
+    token,
+    maximum: token.length >= 9 ? 2 : token.length >= 5 ? 1 : 0
+  }));
   if (queryTokens.length === 0) return [];
   const matches = [];
+  const required = Math.ceil(queryTokens.length * 0.6);
   const paragraphs = /[^\n]+(?:\n(?!\n)[^\n]+)*/g;
   for (const paragraph of text.matchAll(paragraphs)) {
-    const paragraphText = paragraph[0];
-    if (paragraphText.trim().length === 0 || paragraph.index === void 0) continue;
-    const tokens = [...paragraphText.matchAll(/[\p{L}\p{N}]+/gu)];
-    let matchedCount = 0;
-    let firstTokenIndex = Infinity;
-    for (const queryToken of queryTokens) {
-      const maximum = queryToken.length >= 9 ? 2 : queryToken.length >= 5 ? 1 : 0;
-      const index = tokens.findIndex((token) => editDistanceWithin(queryToken, normalize2(token[0]), maximum));
-      if (index >= 0) {
-        matchedCount++;
-        firstTokenIndex = Math.min(firstTokenIndex, index);
+    const pending = queryTokens.slice();
+    let first;
+    for (const token of paragraph[0].matchAll(/[\p{L}\p{N}]+/gu)) {
+      const normalized = normalize2(token[0]);
+      for (let index = pending.length - 1; index >= 0; index--) {
+        const { token: needle, maximum } = pending[index];
+        if (!editDistanceWithin(needle, normalized, maximum)) continue;
+        pending.splice(index, 1);
+        const start = paragraph.index + token.index;
+        first ??= { start, end: start + token[0].length };
       }
+      if (queryTokens.length - pending.length >= required) break;
     }
-    const required = queryTokens.length === 1 ? 1 : Math.ceil(queryTokens.length * 0.6);
-    if (matchedCount < required) continue;
-    const first = tokens[firstTokenIndex];
-    const start = paragraph.index + first.index;
-    matches.push({ start, end: start + first[0].length });
+    if (first && queryTokens.length - pending.length >= required) matches.push(first);
   }
   return matches;
 }
@@ -20828,31 +20908,45 @@ function contextRanges(textLength, matches) {
   }
   return mergeRanges(ranges);
 }
-function lowerBound(values, target) {
+var matchStart = (hit) => hit.start;
+var matchEnd = (hit) => hit.end;
+var position = (offset) => offset;
+function upperBound(items, limit, positionOf) {
   let low = 0;
-  let high = values.length;
+  let high = items.length;
   while (low < high) {
     const middle = low + high >>> 1;
-    if (values[middle] < target) low = middle + 1;
+    if (positionOf(items[middle]) <= limit) low = middle + 1;
     else high = middle;
   }
   return low;
 }
-function upperBound(values, target) {
-  let low = 0;
-  let high = values.length;
-  while (low < high) {
-    const middle = low + high >>> 1;
-    if (values[middle] <= target) low = middle + 1;
-    else high = middle;
+function indexNormalizedLengths(text) {
+  const starts = [];
+  const ends = [];
+  const savings = [0];
+  for (const run of text.matchAll(/\s+/g)) {
+    starts.push(run.index);
+    ends.push(run.index + run[0].length);
+    savings.push(savings[savings.length - 1] + run[0].length - 1);
   }
-  return low;
+  return (start, end) => {
+    const first = upperBound(starts, start, position);
+    if (first > 0 && ends[first - 1] > start) start = ends[first - 1];
+    let last = upperBound(starts, end - 1, position);
+    if (last > 0 && ends[last - 1] >= end) {
+      last--;
+      end = starts[last];
+    }
+    if (start >= end) return 0;
+    return end - start - (savings[last] - savings[first]);
+  };
 }
 function findContent(text, queries, mode) {
   const normalizedQueries = [...new Set(queries.map((query) => query.trim()).filter(Boolean))];
   const occurrences = normalizedQueries.map((query) => {
     const matches2 = mode === "fuzzy" ? fuzzyMatches(text, query) : literalMatches(text, query, mode === "case-insensitive");
-    return { query, matches: matches2, starts: matches2.map((match) => match.start), ends: matches2.map((match) => match.end) };
+    return { query, matches: matches2 };
   });
   const matches = occurrences.flatMap((result) => result.matches);
   const queryResults = occurrences.map((result) => ({ query: result.query, matchCount: result.matches.length }));
@@ -20860,34 +20954,20 @@ function findContent(text, queries, mode) {
   const missing = queryResults.filter((result) => result.matchCount === 0).map((result) => `"${result.query}"`);
   const matchingQueries = occurrences.filter((result) => result.matches.length > 0).map((result, index) => ({
     ...result,
-    id: `Q${index + 1}`,
-    order: index
+    id: `Q${index + 1}`
   }));
-  const whitespaceRuns = [...text.matchAll(/\s+/g)].map((run) => ({ start: run.index, end: run.index + run[0].length }));
-  const whitespaceStarts = whitespaceRuns.map((run) => run.start);
-  const whitespaceEnds = whitespaceRuns.map((run) => run.end);
-  const whitespaceSavings = [0];
-  for (const run of whitespaceRuns) whitespaceSavings.push(whitespaceSavings.at(-1) + run.end - run.start - 1);
-  function normalizedLength(start, end) {
-    const firstRun = upperBound(whitespaceStarts, start) - 1;
-    if (firstRun >= 0 && whitespaceEnds[firstRun] > start) start = whitespaceEnds[firstRun];
-    if (start >= end) return 0;
-    const lastRun = upperBound(whitespaceStarts, end - 1) - 1;
-    if (lastRun >= 0 && whitespaceEnds[lastRun] >= end) end = whitespaceStarts[lastRun];
-    if (start >= end) return 0;
-    const first = lowerBound(whitespaceStarts, start);
-    const last = upperBound(whitespaceEnds, end);
-    return end - start - (whitespaceSavings[last] - whitespaceSavings[first]);
-  }
   function rangeCounts(range) {
-    return matchingQueries.flatMap((result) => {
-      const first = lowerBound(result.starts, range.start);
-      const last = upperBound(result.ends, range.end);
-      return last > first ? [{ query: result.query, id: result.id, order: result.order, count: last - first, firstStart: result.starts[first] }] : [];
-    }).sort((left, right) => left.firstStart - right.firstStart || left.order - right.order);
+    const counts = [];
+    for (const { query, id, matches: matches2 } of matchingQueries) {
+      const first = upperBound(matches2, range.start - 1, matchStart);
+      const last = upperBound(matches2, range.end, matchEnd);
+      if (first < last) counts.push({ query, id, count: last - first, firstStart: matches2[first].start });
+    }
+    return counts.sort((left, right) => left.firstStart - right.firstStart);
   }
   const legend = matchingQueries.length > 0 ? `Queries: ${matchingQueries.map((result) => `${result.id} = "${result.query}"`).join(", ")}` : "";
   const missingNotice = missing.length > 0 ? `No matches: ${missing.join(", ")}` : "";
+  let normalizedLength;
   function measure(ranges2, overflow = false, omitted2 = []) {
     let length = heading.length;
     let returnedMatches = 0;
@@ -20896,6 +20976,7 @@ function findContent(text, queries, mode) {
       const counts = rangeCounts(range);
       if (counts.length === 0) continue;
       const labelsLength = counts.reduce((total, result) => total + (overflow ? result.id.length : result.query.length + 2) + 2 + String(result.count).length, 2 * (counts.length - 1));
+      normalizedLength ??= indexNormalizedLengths(text);
       const snippetLength = normalizedLength(range.start, range.end) + (range.start > 0 ? 1 : 0) + (range.end < text.length ? 1 : 0);
       length += 2 + String(index + 1).length + 2 + labelsLength + 1 + snippetLength;
       returnedMatches += counts.reduce((total, result) => total + result.count, 0);
@@ -20926,6 +21007,10 @@ ${snippet}`);
     return { text: sections.join("\n\n"), matchCount: matches.length, returnedMatches, queryResults };
   }
   const fullRanges = contextRanges(text.length, matches);
+  if (matches.length <= MAX_DIRECT_MATCHES && fullRanges.reduce((total, { start, end }) => total + Math.max(0, end - start), 0) <= MAX_DIRECT_CONTEXT_CHARS) {
+    const direct = formatRanges(fullRanges);
+    if (direct.returnedMatches === matches.length && direct.text.length <= MAX_OUTPUT_CHARS) return direct;
+  }
   const full = measure(fullRanges);
   if (full.returnedMatches === matches.length && full.length <= MAX_OUTPUT_CHARS) return formatRanges(fullRanges);
   let ranges = [];
@@ -20941,17 +21026,13 @@ Showing 0 of ${matches.length} matches.`;
   const witnesses = [];
   for (const { id, matches: queryMatches } of matchingQueries) {
     const proposedOmitted = omitted.filter((queryId) => queryId !== id);
-    const currentLength = measure(ranges, true, omitted).length;
     let selected;
     for (const witness of queryMatches) {
-      const proposedRanges = mergeRanges([...ranges, { start: witness.start, end: witness.end }]);
-      const summary = measure(proposedRanges, true, proposedOmitted);
-      const candidate = {
-        witness,
-        ranges: proposedRanges,
-        cost: summary.length - currentLength
-      };
-      if (summary.length <= MAX_OUTPUT_CHARS && (!selected || candidate.cost < selected.cost || candidate.cost === selected.cost && (witness.start < selected.witness.start || witness.start === selected.witness.start && witness.end < selected.witness.end))) selected = candidate;
+      const proposed = mergeRanges([...ranges, witness]);
+      const { length } = measure(proposed, true, proposedOmitted);
+      if (length <= MAX_OUTPUT_CHARS && (!selected || length < selected.length)) {
+        selected = { witness, ranges: proposed, length };
+      }
     }
     if (selected) {
       ranges = selected.ranges;
@@ -20966,7 +21047,7 @@ Showing 0 of ${matches.length} matches.`;
     }]);
     if (measure(proposed, true, omitted).length <= MAX_OUTPUT_CHARS) ranges = proposed;
   }
-  const allOccurrences = mergeRanges([...ranges, ...matches.map((match) => ({ start: match.start, end: match.end }))]);
+  const allOccurrences = mergeRanges([...ranges, ...matches]);
   if (measure(allOccurrences, true, omitted).length <= MAX_OUTPUT_CHARS) ranges = allOccurrences;
   return formatRanges(ranges, true, omitted);
 }
@@ -21601,11 +21682,11 @@ function exhaustedBuckets(headers) {
 }
 function defaultSleep(ms, signal) {
   if (signal?.aborted) return Promise.reject(new Error("Aborted"));
-  return new Promise((resolve3, reject) => {
+  return new Promise((resolve4, reject) => {
     const cleanup = () => signal?.removeEventListener("abort", onAbort);
     const timer = setTimeout(() => {
       cleanup();
-      resolve3();
+      resolve4();
     }, ms);
     const onAbort = () => {
       clearTimeout(timer);
@@ -21645,10 +21726,10 @@ var BraveRateLimitCoordinator = class {
     this.queue = scheduled.then(() => void 0, () => void 0);
     if (!signal) return scheduled;
     if (signal.aborted) return Promise.reject(new Error("Aborted"));
-    return new Promise((resolve3, reject) => {
+    return new Promise((resolve4, reject) => {
       const onAbort = () => reject(new Error("Aborted"));
       signal.addEventListener("abort", onAbort, { once: true });
-      scheduled.then(resolve3, reject).finally(() => signal.removeEventListener("abort", onAbort));
+      scheduled.then(resolve4, reject).finally(() => signal.removeEventListener("abort", onAbort));
     });
   }
   observe(headers) {
@@ -25936,7 +26017,7 @@ async function search(query, options = {}) {
 }
 
 // src/pi-web-access/source-check.ts
-import { createHash } from "node:crypto";
+import { createHash as createHash2 } from "node:crypto";
 var OFFICIAL_DOCS_HOSTS = /^(developers\.|docs\.|learn\.|reference\.)|\.github\.io$/i;
 var OFFICIAL_DOCS_PATHS = /\/(docs?|reference)(\/|\b)/i;
 var VENDOR_DOCS_PATHS = /\/(documentation|docs?)\//i;
@@ -25966,7 +26047,7 @@ function classifySource(url) {
   return "unknown";
 }
 function hashContent(text) {
-  return `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
+  return `sha256:${createHash2("sha256").update(text, "utf8").digest("hex")}`;
 }
 function tokenize(value) {
   return [...new Set(value.toLowerCase().split(/[^a-z0-9]+/).filter((term) => term.length > 3))];
@@ -26891,7 +26972,39 @@ Use ${storedContentCall(`responseId: "${responseId}", urlIndex: 0`)} to retrieve
       };
     });
   }
-  async function getSearchContent(rawParams) {
+  function formatFetchedPage(page, { responseId, urlIndex, offset, limit }) {
+    const { url, title, contentLength } = page;
+    const endOffset = offset + page.text.length;
+    const hasMore = endOffset < contentLength;
+    let text = `# ${title || url}
+
+${page.text}`;
+    if (hasMore || offset > 0) {
+      text += `
+
+---
+Showing chars ${offset}-${endOffset} of ${contentLength}.`;
+      if (hasMore) {
+        const next = `responseId: "${responseId}", urlIndex: ${urlIndex}, offset: ${endOffset}, limit: ${limit}`;
+        text += ` Use ${storedContentCall(next)} for the next slice.`;
+      }
+    }
+    return {
+      content: [{ type: "text", text }],
+      details: {
+        url,
+        title,
+        contentLength,
+        offset,
+        limit,
+        returnedChars: page.text.length,
+        nextOffset: hasMore ? endOffset : null,
+        truncated: hasMore
+      }
+    };
+  }
+  async function getSearchContent(rawParams, signal) {
+    signal?.throwIfAborted();
     const maxInlineContentChars = settings2.maxInlineContentChars;
     const params = normalizeGetSearchContentParams(rawParams);
     if (params.findMode !== void 0 && params.findText === void 0) {
@@ -26899,6 +27012,33 @@ Use ${storedContentCall(`responseId: "${responseId}", urlIndex: 0`)} to retrieve
         content: [{ type: "text", text: `findMode ${formatInputValue(params.findMode)} requires findText; provide findText or omit findMode.` }],
         details: { error: "findMode requires findText" }
       };
+    }
+    const offset = params.offset ?? 0;
+    const limit = params.limit ?? maxInlineContentChars;
+    const validOffset = Number.isInteger(offset) && offset >= 0;
+    const validLimit = Number.isInteger(limit) && limit > 0 && limit <= maxInlineContentChars;
+    function invalidPageRange(contentLength, subject) {
+      if (validOffset && validLimit && offset <= contentLength) return;
+      const source = `responseId ${formatInputValue(params.responseId)}`;
+      if (!validOffset) {
+        const text2 = `Invalid offset: received ${formatInputValue(offset)} for ${subject ?? source}; offset must be a non-negative integer. Use 0 or a larger integer.`;
+        return { content: [{ type: "text", text: text2 }], details: { error: "Invalid offset", offset } };
+      }
+      if (!validLimit) {
+        const text2 = `Invalid limit: received ${formatInputValue(limit)} for ${subject ?? source}; limit must be an integer from 1 to ${maxInlineContentChars}. Use a value in that range.`;
+        return { content: [{ type: "text", text: text2 }], details: { error: "Invalid limit", limit, maxLimit: maxInlineContentChars } };
+      }
+      const target = subject ? `${subject} in ${source}` : source;
+      const text = `Offset ${offset} is out of range for ${target}. Received offset ${offset}; valid range is 0-${contentLength}. Use an offset within that range.`;
+      return { content: [{ type: "text", text }], details: { error: "Offset out of range", offset, contentLength } };
+    }
+    if (params.findText === void 0 && validOffset && validLimit && Number.isSafeInteger(offset)) {
+      const pending = getLargeCachedFetchPage(params.responseId, { url: params.url, urlIndex: params.urlIndex, offset, limit }, signal);
+      if (pending) {
+        const page = await pending;
+        signal?.throwIfAborted();
+        if (page) return formatFetchedPage(page, { responseId: params.responseId, urlIndex: 0, offset, limit });
+      }
     }
     const data = getResult(params.responseId);
     if (!data) {
@@ -26932,26 +27072,8 @@ Use ${storedContentCall(`responseId: "${responseId}", urlIndex: 0`)} to retrieve
           };
         }
       }
-      const offset = params.offset ?? 0;
-      const limit = params.limit ?? maxInlineContentChars;
-      if (!Number.isInteger(offset) || offset < 0) {
-        return {
-          content: [{ type: "text", text: `Invalid offset: received ${formatInputValue(offset)} for responseId ${formatInputValue(params.responseId)}; offset must be a non-negative integer. Use 0 or a larger integer.` }],
-          details: { error: "Invalid offset", offset }
-        };
-      }
-      if (!Number.isInteger(limit) || limit <= 0 || limit > maxInlineContentChars) {
-        return {
-          content: [{ type: "text", text: `Invalid limit: received ${formatInputValue(limit)} for responseId ${formatInputValue(params.responseId)}; limit must be an integer from 1 to ${maxInlineContentChars}. Use a value in that range.` }],
-          details: { error: "Invalid limit", limit, maxLimit: maxInlineContentChars }
-        };
-      }
-      if (offset > serialized.length) {
-        return {
-          content: [{ type: "text", text: `Offset ${offset} is out of range for responseId ${formatInputValue(params.responseId)}. Received offset ${offset}; valid range is 0-${serialized.length}. Use an offset within that range.` }],
-          details: { error: "Offset out of range", offset, contentLength: serialized.length }
-        };
-      }
+      const rangeError = invalidPageRange(serialized.length);
+      if (rangeError) return rangeError;
       const { endOffset, text } = sliceWithContinuation(serialized, offset, limit, maxInlineContentChars, (end) => `
 
 ---
@@ -27012,26 +27134,8 @@ Showing chars ${offset}-${end} of ${serialized.length}. Use ${storedContentCall(
           };
         }
       }
-      const offset = params.offset ?? 0;
-      const limit = params.limit ?? maxInlineContentChars;
-      if (!Number.isInteger(offset) || offset < 0) {
-        return {
-          content: [{ type: "text", text: `Invalid offset: received ${formatInputValue(offset)} for query ${formatInputValue(queryData.query)}; offset must be a non-negative integer. Use 0 or a larger integer.` }],
-          details: { error: "Invalid offset", offset }
-        };
-      }
-      if (!Number.isInteger(limit) || limit <= 0 || limit > maxInlineContentChars) {
-        return {
-          content: [{ type: "text", text: `Invalid limit: received ${formatInputValue(limit)} for query ${formatInputValue(queryData.query)}; limit must be an integer from 1 to ${maxInlineContentChars}. Use a value in that range.` }],
-          details: { error: "Invalid limit", limit, maxLimit: maxInlineContentChars }
-        };
-      }
-      if (offset > fullResults.length) {
-        return {
-          content: [{ type: "text", text: `Offset ${offset} is out of range for query ${formatInputValue(queryData.query)} in responseId ${formatInputValue(params.responseId)}. Received offset ${offset}; valid range is 0-${fullResults.length}. Use an offset within that range.` }],
-          details: { error: "Offset out of range", offset, contentLength: fullResults.length }
-        };
-      }
+      const rangeError = invalidPageRange(fullResults.length, `query ${formatInputValue(queryData.query)}`);
+      if (rangeError) return rangeError;
       const queryIndex = data.queries.indexOf(queryData);
       const { endOffset, text } = sliceWithContinuation(fullResults, offset, limit, maxInlineContentChars, (end) => `
 
@@ -27101,11 +27205,11 @@ Use one of the available indexes.` }],
       if (params.findText !== void 0) {
         try {
           const found = findContent(urlData.content, normalizeFindQueries(params.findText), params.findMode ?? "case-insensitive");
-          const { text: text2, ...findDetails } = found;
+          const { text, ...findDetails } = found;
           return {
             content: [{ type: "text", text: `# ${urlData.title || urlData.url}
 
-${text2}` }],
+${text}` }],
             details: { url: urlData.url, title: urlData.title, contentLength: urlData.content.length, findMode: params.findMode ?? "case-insensitive", ...findDetails }
           };
         } catch (err) {
@@ -27116,54 +27220,14 @@ ${text2}` }],
           };
         }
       }
-      const offset = params.offset ?? 0;
-      const limit = params.limit ?? maxInlineContentChars;
-      if (!Number.isInteger(offset) || offset < 0) {
-        return {
-          content: [{ type: "text", text: `Invalid offset: received ${formatInputValue(offset)} for URL ${formatInputValue(urlData.url)}; offset must be a non-negative integer. Use 0 or a larger integer.` }],
-          details: { error: "Invalid offset", offset }
-        };
-      }
-      if (!Number.isInteger(limit) || limit <= 0 || limit > maxInlineContentChars) {
-        return {
-          content: [{ type: "text", text: `Invalid limit: received ${formatInputValue(limit)} for URL ${formatInputValue(urlData.url)}; limit must be an integer from 1 to ${maxInlineContentChars}. Use a value in that range.` }],
-          details: { error: "Invalid limit", limit, maxLimit: maxInlineContentChars }
-        };
-      }
-      if (offset > urlData.content.length) {
-        return {
-          content: [{ type: "text", text: `Offset ${offset} is out of range for URL ${formatInputValue(urlData.url)} in responseId ${formatInputValue(params.responseId)}. Received offset ${offset}; valid range is 0-${urlData.content.length}. Use an offset within that range.` }],
-          details: { error: "Offset out of range", offset, contentLength: urlData.content.length }
-        };
-      }
-      const endOffset = Math.min(offset + limit, urlData.content.length);
-      const contentSlice = urlData.content.slice(offset, endOffset);
-      const hasMore = endOffset < urlData.content.length;
-      let text = `# ${urlData.title || urlData.url}
-
-${contentSlice}`;
-      if (hasMore || offset > 0) {
-        text += `
-
----
-Showing chars ${offset}-${endOffset} of ${urlData.content.length}.`;
-        if (hasMore) {
-          text += ` Use ${storedContentCall(`responseId: "${params.responseId}", urlIndex: ${selectedUrlIndex}, offset: ${endOffset}, limit: ${limit}`)} for the next slice.`;
-        }
-      }
-      return {
-        content: [{ type: "text", text }],
-        details: {
-          url: urlData.url,
-          title: urlData.title,
-          contentLength: urlData.content.length,
-          offset,
-          limit,
-          returnedChars: contentSlice.length,
-          nextOffset: hasMore ? endOffset : null,
-          truncated: hasMore
-        }
-      };
+      const rangeError = invalidPageRange(urlData.content.length, `URL ${formatInputValue(urlData.url)}`);
+      if (rangeError) return rangeError;
+      return formatFetchedPage({
+        url: urlData.url,
+        title: urlData.title,
+        contentLength: urlData.content.length,
+        text: urlData.content.slice(offset, offset + limit)
+      }, { responseId: params.responseId, urlIndex: selectedUrlIndex, offset, limit });
     }
     return {
       content: [{ type: "text", text: `Invalid stored data for responseId ${formatInputValue(params.responseId)}: received type ${formatInputValue(data.type)}. Use a responseId returned by ${storedContentSources}.` }],

@@ -6,6 +6,8 @@ import { getSharedHelperClient, resolveHelperBinary, toWellFormedUtf8 } from "..
 
 const encodings = new Map(Object.entries(modelEncodings));
 const MAX_BPE_RUN = 8192;
+// A BPE piece cannot be split at arbitrary UTF-16 offsets without changing its token count.
+const MAX_HELPER_BATCH_UNITS = 32 * 1024;
 const require = createRequire(import.meta.url);
 type CounterName = "cl100k_base" | "o200k_base" | "pi-estimate";
 
@@ -19,7 +21,7 @@ export interface QueryInputBudget {
 }
 
 /** Budget Recall's single system and user messages. No tools, provider wrappers or billable usage. */
-export async function queryInputBudget(model: Model<Api>, system: string, inputTokens: number): Promise<QueryInputBudget> {
+export async function queryInputBudget(model: Model<Api>, system: string, inputTokens: number, signal?: AbortSignal): Promise<QueryInputBudget> {
 	const isOpenAI = model.provider === "openai" && (model.api === "openai-completions" || model.api === "openai-responses");
 	const chatModel = /^(gpt-|chatgpt-|o[134]\b)/.test(model.id) && !model.id.includes("-instruct");
 	const name = isOpenAI && chatModel ? encodings.get(model.id) : undefined;
@@ -37,26 +39,44 @@ export async function queryInputBudget(model: Model<Api>, system: string, inputT
 	const sharedClient = helperBin ? getSharedHelperClient(helperBin) : undefined;
 	if (sharedClient) {
 		const encoderPath = require.resolve(`tiktoken/encoders/${name}.json`);
-		const countPieces = async (texts: string[], stopAfter?: number): Promise<number> => {
+		const countBatch = async (texts: string[], stopAfter: number): Promise<number> => {
 			const client = getSharedHelperClient(helperBin) ?? sharedClient;
-			const response = await client.request<{ total: number; counts: number[] }>("token_count", {
+			const response = await client.request<{ total: number }>("token_count", {
 				encoder_path: encoderPath,
 				texts: texts.map(toWellFormedUtf8),
-				...(stopAfter !== undefined && Number.isFinite(stopAfter) ? { stop_after: stopAfter } : {}),
+				...(Number.isFinite(stopAfter) ? { stop_after: stopAfter } : {}),
 				max_bpe_run: MAX_BPE_RUN,
-			});
+			}, signal);
 			return response.total;
 		};
 		try {
-			const fixed = 3 + 2 * perMessage + await countPieces(["system", "user", system]);
+			const fixed = 3 + 2 * perMessage + await countBatch(["system", "user", system], Infinity);
 			return {
 				name,
 				limit: inputTokens - fixed,
 				unitsPerToken: 1,
-				measure: (text, stopAfter = Infinity) => countPieces(splitPieces(text), stopAfter),
-				close: () => {},
+				async measure(text, stopAfter = Infinity) {
+					const pieces = splitPieces(text);
+					if (text.length <= MAX_HELPER_BATCH_UNITS || pieces.length === 1) return countBatch(pieces, stopAfter);
+					let total = 0;
+					let batch: string[] = [];
+					let units = 0;
+					for (const piece of pieces) {
+						signal?.throwIfAborted();
+						if (batch.length && units + piece.length > MAX_HELPER_BATCH_UNITS) {
+							total += await countBatch(batch, stopAfter - total);
+							if (total > stopAfter) return total;
+							batch = [];
+							units = 0;
+						}
+						batch.push(piece);
+						units += piece.length;
+					}
+					return batch.length ? total + await countBatch(batch, stopAfter - total) : total;
+				},
 			};
 		} catch {
+			signal?.throwIfAborted();
 		}
 	}
 
@@ -80,6 +100,7 @@ export async function queryInputBudget(model: Model<Api>, system: string, inputT
 		async measure(text, stopAfter = Infinity) {
 			let tokens = 0;
 			for (const piece of splitPieces(text)) {
+				signal?.throwIfAborted();
 				tokens += length(piece);
 				if (tokens > stopAfter) break;
 			}

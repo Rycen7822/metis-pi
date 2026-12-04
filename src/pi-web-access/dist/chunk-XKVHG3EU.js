@@ -6,10 +6,11 @@ import {
   getActiveNativeWebWorkerPid,
   isNativeWebWorkerAvailable,
   pingSharedWebWorker,
+  readFetchCachePageWithNativeWorker,
   resolveNativeWebWorkerBin,
   resolveSharedWebWorkerEndpoint,
   shutdownNativeWebWorker
-} from "./chunk-6T4MGPG6.js";
+} from "./chunk-66UZB24X.js";
 export {
   checkSsrfIpWithNativeWorker,
   extractHtmlWithNativeWorker,
@@ -18,6 +19,7 @@ export {
   getActiveNativeWebWorkerPid,
   isNativeWebWorkerAvailable,
   pingSharedWebWorker,
+  readFetchCachePageWithNativeWorker,
   resolveNativeWebWorkerBin,
   resolveSharedWebWorkerEndpoint,
   shutdownNativeWebWorker

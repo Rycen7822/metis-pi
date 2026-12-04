@@ -7,9 +7,9 @@ Pi 将 Metis 加载为扩展包。Pi 管理模型、认证、会话、工具权�
 | 领域 | 入口和实现 |
 | --- | --- |
 | 配置 | `extensions/config.ts` 初始化全局配置；`src/configuration/` 负责读取和保存，各扩展校验自己的字段。 |
-| 显示 | `src/appearance/` 适配 Pi；`src/presentation/` 提供共用渲染组件；`src/selection-copy/` 按已显示的帧提取选区。 |
+| 显示 | `src/appearance/` 适配 Pi；Git 页脚由原生 helper 汇总，只回传 HEAD 和计数，旧 helper 保留原读取路径。`src/presentation/` 提供共用渲染组件；`src/selection-copy/` 按已显示的帧提取选区。 |
 | 交互与指令 | `src/goal/`、`src/dynamic-agents/`、`src/skills/`、`src/btw/`、`src/ask-user-question/`。 |
-| 执行 | `src/execution/` 管理 PTY 会话和修改后运行的命令。原生 helper 管进程和输出；TypeScript 层管调用、归档和交付。 |
+| 执行 | `src/execution/` 管理 PTY 会话和修改后运行的命令。原生 bridge 管子进程、原始归档和符合条件的大输出分段；TypeScript 层按交付预算读取并报告归档状态。 |
 | 上下文 | `src/condense/` 管理工具归档与请求投影；`src/remote-compaction/` 管理提供商检查点；`compaction-policy.ts` 为 Pi 的自动压缩配置上限。 |
 | 搜索与服务 | `src/neural-search/` 管本地索引；`src/pi-lsp/` 路由语言服务器；`src/mcp/` 缓存目录和管理连接，复用 Pi 的协议和认证。 |
 | 网页与会话检索 | `src/pi-web-access/` 与 `src/pi-session-recall/`；模型、工具发现与权限仍走 Pi。 |

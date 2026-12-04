@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+mod cache_page;
 mod entities;
 mod html_md;
 mod http_fetch;
@@ -229,6 +231,13 @@ fn handle_request(req: RequestEnvelope) -> (Result<Value, String>, bool) {
             false,
         ),
         "shutdown" => (Ok(serde_json::json!({ "shuttingDown": true })), true),
+        #[cfg(target_os = "linux")]
+        "read_fetch_cache_page" => (
+            serde_json::from_value(req.payload)
+                .map_err(|e| format!("Invalid cache page payload: {e}"))
+                .and_then(cache_page::read_page),
+            false,
+        ),
         "extract_html" => {
             let parsed: Result<ExtractHtmlPayload, _> = serde_json::from_value(req.payload);
             match parsed {

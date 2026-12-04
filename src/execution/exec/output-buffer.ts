@@ -1,4 +1,5 @@
 import type { ExecOutputArchive } from "./output-archive.ts";
+import { NativeOutputDirectory, type NativeOutputView } from "./native-output.ts";
 import fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,23 +22,66 @@ export class ExecOutputBuffer {
 	private failure: Error | undefined;
 	private disposed = false;
 	private readonly maxChars: number;
+	private nativeView: Pick<NativeOutputView, "availableEndOffset" | "tail"> | undefined;
+	readonly nativeDirectory: NativeOutputDirectory | undefined;
 
 	readonly archive: ExecOutputArchive | undefined;
-	constructor(maxChars: number, archive?: ExecOutputArchive) {
+	constructor(maxChars: number, archive?: ExecOutputArchive, nativeDelivery = false) {
 		this.archive = archive;
 		this.maxChars = Math.max(1, Math.floor(maxChars));
+		if (nativeDelivery) this.nativeDirectory = NativeOutputDirectory.create(this.maxChars);
+	}
+
+	get retainedEndOffset(): number {
+		return this.nativeView?.availableEndOffset ?? this.endOffset;
 	}
 
 	get length(): number {
-		return this.endOffset - this.startOffset;
+		return this.retainedEndOffset - this.startOffset;
+	}
+
+	adoptNativeView(view: NativeOutputView): void {
+		const directory = this.nativeDirectory;
+		if (!directory) throw new Error("Unexpected native exec output view");
+		let { startOffset, availableEndOffset } = view;
+		const { endOffset, tail } = view;
+		if (
+			![startOffset, availableEndOffset, endOffset].every(Number.isSafeInteger)
+			|| startOffset < 0 || startOffset > availableEndOffset || availableEndOffset > endOffset
+			|| endOffset < this.endOffset || availableEndOffset - startOffset > this.maxChars
+			|| (tail !== undefined && (typeof tail !== "string" || tail.length !== endOffset - startOffset || availableEndOffset !== endOffset))
+		) throw new Error("Invalid native exec output range");
+		this.endOffset = endOffset;
+		if (this.failure) return;
+		this.nativeView = view;
+		if (tail === undefined) {
+			try {
+				// The producer pins the segment containing the unaligned boundary.
+				if (startOffset > 0 && startOffset < availableEndOffset && /[\uDC00-\uDFFF]/.test(directory.read(startOffset, startOffset + 1))) {
+					startOffset++;
+				}
+				if (availableEndOffset < endOffset && startOffset < availableEndOffset
+					&& /[\uD800-\uDBFF]/.test(directory.read(availableEndOffset - 1, availableEndOffset))) {
+					availableEndOffset--;
+				}
+			} catch (error) {
+				this.fail(error);
+				return;
+			}
+			this.nativeView = { availableEndOffset };
+		}
+		this.closeSpool();
+		this.setMemory("");
+		this.fallbackOmitted = false;
+		this.startOffset = startOffset;
 	}
 
 	get fallbackStartOffset(): number | undefined {
-		return this.fallbackOmitted ? this.startOffset : undefined;
+		return this.fallbackOmitted || this.nativeView?.tail !== undefined ? this.startOffset : undefined;
 	}
 
 	append(text: string): void {
-		if (this.disposed || this.failure || text.length === 0) return;
+		if (this.disposed || this.failure || this.nativeView || text.length === 0) return;
 		const end = this.endOffset + text.length;
 		const start = Math.max(this.startOffset, end - this.maxChars);
 		if (!this.spool && this.fallbackLength === undefined && end - start > MAX_RESIDENT_CHARS) this.openSpool();
@@ -107,8 +151,10 @@ export class ExecOutputBuffer {
 	dispose(): void {
 		this.disposed = true;
 		this.archive?.close();
+		this.nativeView = undefined;
 		this.setMemory("");
-		this.closeSpool();
+		try { this.closeSpool(); }
+		finally { this.nativeDirectory?.dispose(); }
 	}
 
 	private openSpool(): void {
@@ -141,6 +187,9 @@ export class ExecOutputBuffer {
 	}
 
 	private readRange(start: number, end: number): string {
+		const tail = this.nativeView?.tail;
+		if (tail !== undefined) return detach(tail.slice(start - this.startOffset, end - this.startOffset));
+		if (this.nativeView && this.nativeDirectory) return this.nativeDirectory.read(start, end);
 		if (!this.spool) {
 			const text = this.memory.slice(start - this.startOffset, end - this.startOffset);
 			// Detach small results/replay tails from a potentially large backing string.
@@ -161,6 +210,7 @@ export class ExecOutputBuffer {
 		this.failure ??= new Error("Cannot recover exec output from its temporary spool", { cause: error });
 		this.setMemory("");
 		this.closeSpool();
+		if (this.nativeView) this.nativeDirectory?.dispose();
 	}
 
 	private closeSpool(): void {

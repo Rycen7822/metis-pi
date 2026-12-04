@@ -25,13 +25,20 @@ const STOP_WORDS = new Set(`a an the is was were are be been being have has had 
 	not so yet both either neither each every all any few more most other some such no only own same than too very just because if when where how what
 	which who whom this that these those it its they them their we us our you your he him his she her i me my`.split(/\s+/));
 
-function prepareMessages(messages: Message[]): Message[] {
-	return messages.flatMap<Message>(message => {
-		if (message.role === "toolResult") return [];
-		if (message.role !== "assistant") return [message];
-		const content = message.content.filter(block => block.type !== "thinking");
-		return content.length ? [{ ...message, content }] : [];
-	});
+function visibleTranscript(messages: Message[]): string[] {
+	const sections: string[] = [];
+	for (const message of messages) {
+		if (message.role === "toolResult") continue;
+		let visible = message;
+		if (message.role === "assistant") {
+			const content = message.content.filter(block => block.type !== "thinking");
+			if (!content.length) continue;
+			visible = { ...message, content };
+		}
+		const text = serializeConversation([visible]);
+		if (text) sections.push(text);
+	}
+	return sections;
 }
 
 function queryTerms(question: string): string[] {
@@ -59,17 +66,20 @@ function tailStart(text: string): number {
 async function selectPrompt(messages: Message[], question: string, counter: QueryInputBudget, signal?: AbortSignal) {
 	signal?.throwIfAborted();
 	const { limit, measure } = counter;
-	const prepared = prepareMessages(messages);
+	const texts = visibleTranscript(messages);
 	const footer = `## Question${SEP}${question}`;
-	const full = HEADER + SEP + serializeConversation(prepared) + SEP + footer;
-	if (await measure(full, limit) <= limit) return { text: full, wasWindowed: false };
+	const separators = 2 + Math.max(0, texts.length - 1);
+	const fullLength = texts.reduce((length, text) => length + text.length, HEADER.length + footer.length + separators * SEP.length);
+	if (counter.name !== "pi-estimate" || fullLength <= limit) {
+		const full = HEADER + SEP + texts.join(SEP) + SEP + footer;
+		if (await measure(full, limit) <= limit) return { text: full, wasWindowed: false };
+	}
 	const prefix = HEADER + WINDOW_NOTE + SEP;
 	const instructionsLimit = limit - counter.unitsPerToken;
 	if (await measure(prefix + SEP + footer, instructionsLimit) > instructionsLimit) {
 		throw new Error("The recall question and instructions exceed the selected model's input budget.");
 	}
 
-	const texts = prepared.map(message => serializeConversation([message])).filter(Boolean);
 	const keywords = queryTerms(question);
 	const matches = texts.map((text, index) => {
 		const lower = text.toLowerCase();
@@ -138,7 +148,7 @@ async function selectPrompt(messages: Message[], question: string, counter: Quer
 
 export async function createRecallRequest(messages: Message[], question: string, model: Model<Api>, signal?: AbortSignal) {
 	signal?.throwIfAborted();
-	const counter = await queryInputBudget(model, SYSTEM_PROMPT, Math.floor(model.contextWindow * 0.8));
+	const counter = await queryInputBudget(model, SYSTEM_PROMPT, Math.floor(model.contextWindow * 0.8), signal);
 	try {
 		const { text, wasWindowed } = await selectPrompt(messages, question, counter, signal);
 		const context: Context = {

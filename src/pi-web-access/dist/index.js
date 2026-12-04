@@ -70,6 +70,10 @@ import {
   webFetch
 } from "./chunk-NR5N65QC.js";
 import {
+  isNativeWebWorkerAvailable,
+  readFetchCachePageWithNativeWorker
+} from "./chunk-66UZB24X.js";
+import {
   ALL_SEARCH_PROVIDERS,
   AmbiguousModelError,
   RESOLVED_SEARCH_PROVIDERS,
@@ -1113,11 +1117,11 @@ function exhaustedBuckets(headers) {
 }
 function defaultSleep(ms, signal) {
   if (signal?.aborted) return Promise.reject(new Error("Aborted"));
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve2, reject) => {
     const cleanup = () => signal?.removeEventListener("abort", onAbort);
     const timer = setTimeout(() => {
       cleanup();
-      resolve();
+      resolve2();
     }, ms);
     const onAbort = () => {
       clearTimeout(timer);
@@ -1157,10 +1161,10 @@ var BraveRateLimitCoordinator = class {
     this.queue = scheduled.then(() => void 0, () => void 0);
     if (!signal) return scheduled;
     if (signal.aborted) return Promise.reject(new Error("Aborted"));
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve2, reject) => {
       const onAbort = () => reject(new Error("Aborted"));
       signal.addEventListener("abort", onAbort, { once: true });
-      scheduled.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+      scheduled.then(resolve2, reject).finally(() => signal.removeEventListener("abort", onAbort));
     });
   }
   observe(headers) {
@@ -5895,7 +5899,7 @@ import {
   writeFileSync
 } from "node:fs";
 import { randomBytes } from "node:crypto";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 // src/session-history.ts
 function* readHistoryEntries(reader, scope, select, options) {
@@ -5921,6 +5925,9 @@ var MAX_METADATA_TEXT = 8192;
 var MAX_RAM_FETCH_RESULTS = 16;
 var MAX_RAM_FETCH_BYTES = 8 * 1024 * 1024;
 var DEFAULT_CACHE_LIMITS = { maxEntries: 128, maxBytes: 128 * 1024 * 1024 };
+var MIN_NATIVE_PAGE_BODY_CHARS = 512 * 1024;
+var MAX_NATIVE_PAGE_FILE_BYTES = 32 * 1024 * 1024;
+var NATIVE_PAGE_TIMEOUT_MS = 500;
 var O_DIRECTORY = process.platform === "win32" ? 0 : constants.O_DIRECTORY ?? 0;
 var O_NOFOLLOW = process.platform === "win32" ? 0 : constants.O_NOFOLLOW ?? 0;
 var storedResults = /* @__PURE__ */ new Map();
@@ -6029,7 +6036,7 @@ function safeFetchCacheDir(create) {
 function openRegularFile(path) {
   const before = lstatSync(path);
   if (before.isSymbolicLink() || !before.isFile()) throw new Error("Fetched content cache entry is not a regular file");
-  const fd = openSync(path, constants.O_RDONLY | O_NOFOLLOW);
+  const fd = openSync(path, constants.O_RDONLY | O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
   try {
     const info = fstatSync(fd);
     if (!info.isFile() || info.dev !== before.dev || info.ino !== before.ino) {
@@ -6282,6 +6289,54 @@ function storeFetchedContentResult(id, data) {
   storedResults.set(id, ref ? { ...data, fetchCache: ref, urlMetadata: metadataForUrls(data.urls) } : { ...data, fetchCacheError: cacheError });
   enforceFetchRamBudget(id);
   return createFetchSessionData(data, ref, cacheError);
+}
+function sameCacheFile(before, after) {
+  return after.isFile() && before.dev === after.dev && before.ino === after.ino && before.size === after.size && before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
+}
+function getLargeCachedFetchPage(id, selection, signal) {
+  if (process.platform !== "linux") return null;
+  const data = storedResults.get(id);
+  if (!data || data.type !== "fetch" || data.urls || !isFetchCacheRef(data.fetchCache) || !CACHE_ID_PATTERN.test(id) || data.fetchCache.key !== cacheKeyForId(id) || Date.now() - data.timestamp >= CACHE_TTL_MS || data.urlMetadata?.length !== 1) return null;
+  const [meta] = data.urlMetadata;
+  if (meta.error !== null || meta.contentLength < MIN_NATIVE_PAGE_BODY_CHARS || selection.offset > meta.contentLength || (selection.url !== void 0 ? selection.url !== meta.url : selection.urlIndex !== void 0 && selection.urlIndex !== 0) || !isNativeWebWorkerAvailable()) return null;
+  return readCachedFetchPage(data, data.fetchCache, meta, selection, signal);
+}
+async function readCachedFetchPage(data, ref, meta, selection, signal) {
+  signal?.throwIfAborted();
+  let fd;
+  try {
+    const cacheDir = safeFetchCacheDir(false);
+    if (!cacheDir) return null;
+    const dir = resolve(cacheDir);
+    const directory = lstatSync(dir, { bigint: true });
+    if (!directory.isDirectory()) return null;
+    const path = join(dir, ref.key);
+    const opened = openRegularFile(path);
+    fd = opened.fd;
+    if (opened.info.size > MAX_NATIVE_PAGE_FILE_BYTES || opened.info.size < meta.contentLength) return null;
+    if ((opened.info.mode & 511) !== 384) enforceMode(fd, 384);
+    const info = fstatSync(fd, { bigint: true });
+    const page = await readFetchCachePageWithNativeWorker({
+      path,
+      resultId: data.id,
+      timestamp: data.timestamp,
+      dev: String(info.dev),
+      ino: String(info.ino),
+      size: Number(info.size),
+      offset: selection.offset,
+      limit: selection.limit
+    }, { signal, timeoutMs: NATIVE_PAGE_TIMEOUT_MS });
+    signal?.throwIfAborted();
+    if (!page || page.url !== meta.url || page.contentLength !== meta.contentLength || Date.now() - data.timestamp >= CACHE_TTL_MS || storedResults.get(data.id) !== data || resolve(getFetchCacheDir()) !== dir) return null;
+    const currentDir = lstatSync(dir, { bigint: true });
+    if (!currentDir.isDirectory() || currentDir.dev !== directory.dev || currentDir.ino !== directory.ino || !sameCacheFile(info, lstatSync(path, { bigint: true }))) return null;
+    return page;
+  } catch {
+    signal?.throwIfAborted();
+    return null;
+  } finally {
+    if (fd !== void 0) closeSync(fd);
+  }
 }
 function getResult(id) {
   const data = storedResults.get(id);
@@ -6647,10 +6702,10 @@ async function generateSummaryDraft(results, ctx, signal, modelOverride, feedbac
   const deadlineController = new AbortController();
   const deadlineMarker = /* @__PURE__ */ Symbol("summary-generation-deadline");
   let deadlineTimer;
-  const deadlinePromise = new Promise((resolve) => {
+  const deadlinePromise = new Promise((resolve2) => {
     deadlineTimer = setTimeout(() => {
       deadlineController.abort();
-      resolve(deadlineMarker);
+      resolve2(deadlineMarker);
     }, deadlineMs);
   });
   let callerAbortListener;
@@ -7098,16 +7153,16 @@ function shouldAutoOpenCuratorBrowser(config = loadWebAccessConfig()) {
 async function openInBrowser(pi, url) {
   const plat = platform();
   if (plat !== "darwin" && plat !== "win32") {
-    await new Promise((resolve, reject) => {
+    await new Promise((resolve2, reject) => {
       const child = spawn("xdg-open", [url], { detached: true, stdio: "ignore" });
-      const timer = setTimeout(resolve, 100);
+      const timer = setTimeout(resolve2, 100);
       child.once("error", (err) => {
         clearTimeout(timer);
         reject(err);
       });
       child.once("exit", (code) => {
         clearTimeout(timer);
-        if (code === 0) resolve();
+        if (code === 0) resolve2();
         else reject(new Error(`Failed to open browser (exit code ${code ?? "unknown"})`));
       });
       child.unref();
@@ -7195,10 +7250,14 @@ import pLimit from "p-limit";
 // src/pi-web-access/content-find.ts
 var CONTEXT_CHARS = 400;
 var MAX_OUTPUT_CHARS = 2e4;
+var MAX_DIRECT_MATCHES = 24;
+var MAX_DIRECT_CONTEXT_CHARS = 32768;
 function normalize(value) {
   return value.normalize("NFD").replace(new RegExp("\\p{Diacritic}", "gu"), "").toLocaleLowerCase();
 }
 function editDistanceWithin(left, right, maximum) {
+  if (left === right) return true;
+  if (maximum === 0) return false;
   if (Math.abs(left.length - right.length) > maximum) return false;
   let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
   for (let i = 1; i <= left.length; i++) {
@@ -7228,29 +7287,29 @@ function literalMatches(text, query, caseInsensitive) {
   return matches;
 }
 function fuzzyMatches(text, query) {
-  const queryTokens = [...normalize(query).match(/[\p{L}\p{N}]+/gu) ?? []];
+  const queryTokens = (normalize(query).match(/[\p{L}\p{N}]+/gu) ?? []).map((token) => ({
+    token,
+    maximum: token.length >= 9 ? 2 : token.length >= 5 ? 1 : 0
+  }));
   if (queryTokens.length === 0) return [];
   const matches = [];
+  const required = Math.ceil(queryTokens.length * 0.6);
   const paragraphs = /[^\n]+(?:\n(?!\n)[^\n]+)*/g;
   for (const paragraph of text.matchAll(paragraphs)) {
-    const paragraphText = paragraph[0];
-    if (paragraphText.trim().length === 0 || paragraph.index === void 0) continue;
-    const tokens = [...paragraphText.matchAll(/[\p{L}\p{N}]+/gu)];
-    let matchedCount = 0;
-    let firstTokenIndex = Infinity;
-    for (const queryToken of queryTokens) {
-      const maximum = queryToken.length >= 9 ? 2 : queryToken.length >= 5 ? 1 : 0;
-      const index = tokens.findIndex((token) => editDistanceWithin(queryToken, normalize(token[0]), maximum));
-      if (index >= 0) {
-        matchedCount++;
-        firstTokenIndex = Math.min(firstTokenIndex, index);
+    const pending = queryTokens.slice();
+    let first;
+    for (const token of paragraph[0].matchAll(/[\p{L}\p{N}]+/gu)) {
+      const normalized = normalize(token[0]);
+      for (let index = pending.length - 1; index >= 0; index--) {
+        const { token: needle, maximum } = pending[index];
+        if (!editDistanceWithin(needle, normalized, maximum)) continue;
+        pending.splice(index, 1);
+        const start = paragraph.index + token.index;
+        first ??= { start, end: start + token[0].length };
       }
+      if (queryTokens.length - pending.length >= required) break;
     }
-    const required = queryTokens.length === 1 ? 1 : Math.ceil(queryTokens.length * 0.6);
-    if (matchedCount < required) continue;
-    const first = tokens[firstTokenIndex];
-    const start = paragraph.index + first.index;
-    matches.push({ start, end: start + first[0].length });
+    if (first && queryTokens.length - pending.length >= required) matches.push(first);
   }
   return matches;
 }
@@ -7273,31 +7332,45 @@ function contextRanges(textLength, matches) {
   }
   return mergeRanges(ranges);
 }
-function lowerBound(values, target) {
+var matchStart = (hit) => hit.start;
+var matchEnd = (hit) => hit.end;
+var position = (offset) => offset;
+function upperBound(items, limit, positionOf) {
   let low = 0;
-  let high = values.length;
+  let high = items.length;
   while (low < high) {
     const middle = low + high >>> 1;
-    if (values[middle] < target) low = middle + 1;
+    if (positionOf(items[middle]) <= limit) low = middle + 1;
     else high = middle;
   }
   return low;
 }
-function upperBound(values, target) {
-  let low = 0;
-  let high = values.length;
-  while (low < high) {
-    const middle = low + high >>> 1;
-    if (values[middle] <= target) low = middle + 1;
-    else high = middle;
+function indexNormalizedLengths(text) {
+  const starts = [];
+  const ends = [];
+  const savings = [0];
+  for (const run of text.matchAll(/\s+/g)) {
+    starts.push(run.index);
+    ends.push(run.index + run[0].length);
+    savings.push(savings[savings.length - 1] + run[0].length - 1);
   }
-  return low;
+  return (start, end) => {
+    const first = upperBound(starts, start, position);
+    if (first > 0 && ends[first - 1] > start) start = ends[first - 1];
+    let last = upperBound(starts, end - 1, position);
+    if (last > 0 && ends[last - 1] >= end) {
+      last--;
+      end = starts[last];
+    }
+    if (start >= end) return 0;
+    return end - start - (savings[last] - savings[first]);
+  };
 }
 function findContent(text, queries, mode) {
   const normalizedQueries = [...new Set(queries.map((query) => query.trim()).filter(Boolean))];
   const occurrences = normalizedQueries.map((query) => {
     const matches2 = mode === "fuzzy" ? fuzzyMatches(text, query) : literalMatches(text, query, mode === "case-insensitive");
-    return { query, matches: matches2, starts: matches2.map((match) => match.start), ends: matches2.map((match) => match.end) };
+    return { query, matches: matches2 };
   });
   const matches = occurrences.flatMap((result) => result.matches);
   const queryResults = occurrences.map((result) => ({ query: result.query, matchCount: result.matches.length }));
@@ -7305,34 +7378,20 @@ function findContent(text, queries, mode) {
   const missing = queryResults.filter((result) => result.matchCount === 0).map((result) => `"${result.query}"`);
   const matchingQueries = occurrences.filter((result) => result.matches.length > 0).map((result, index) => ({
     ...result,
-    id: `Q${index + 1}`,
-    order: index
+    id: `Q${index + 1}`
   }));
-  const whitespaceRuns = [...text.matchAll(/\s+/g)].map((run) => ({ start: run.index, end: run.index + run[0].length }));
-  const whitespaceStarts = whitespaceRuns.map((run) => run.start);
-  const whitespaceEnds = whitespaceRuns.map((run) => run.end);
-  const whitespaceSavings = [0];
-  for (const run of whitespaceRuns) whitespaceSavings.push(whitespaceSavings.at(-1) + run.end - run.start - 1);
-  function normalizedLength(start, end) {
-    const firstRun = upperBound(whitespaceStarts, start) - 1;
-    if (firstRun >= 0 && whitespaceEnds[firstRun] > start) start = whitespaceEnds[firstRun];
-    if (start >= end) return 0;
-    const lastRun = upperBound(whitespaceStarts, end - 1) - 1;
-    if (lastRun >= 0 && whitespaceEnds[lastRun] >= end) end = whitespaceStarts[lastRun];
-    if (start >= end) return 0;
-    const first = lowerBound(whitespaceStarts, start);
-    const last = upperBound(whitespaceEnds, end);
-    return end - start - (whitespaceSavings[last] - whitespaceSavings[first]);
-  }
   function rangeCounts(range) {
-    return matchingQueries.flatMap((result) => {
-      const first = lowerBound(result.starts, range.start);
-      const last = upperBound(result.ends, range.end);
-      return last > first ? [{ query: result.query, id: result.id, order: result.order, count: last - first, firstStart: result.starts[first] }] : [];
-    }).sort((left, right) => left.firstStart - right.firstStart || left.order - right.order);
+    const counts = [];
+    for (const { query, id, matches: matches2 } of matchingQueries) {
+      const first = upperBound(matches2, range.start - 1, matchStart);
+      const last = upperBound(matches2, range.end, matchEnd);
+      if (first < last) counts.push({ query, id, count: last - first, firstStart: matches2[first].start });
+    }
+    return counts.sort((left, right) => left.firstStart - right.firstStart);
   }
   const legend = matchingQueries.length > 0 ? `Queries: ${matchingQueries.map((result) => `${result.id} = "${result.query}"`).join(", ")}` : "";
   const missingNotice = missing.length > 0 ? `No matches: ${missing.join(", ")}` : "";
+  let normalizedLength;
   function measure(ranges2, overflow = false, omitted2 = []) {
     let length = heading.length;
     let returnedMatches = 0;
@@ -7341,6 +7400,7 @@ function findContent(text, queries, mode) {
       const counts = rangeCounts(range);
       if (counts.length === 0) continue;
       const labelsLength = counts.reduce((total, result) => total + (overflow ? result.id.length : result.query.length + 2) + 2 + String(result.count).length, 2 * (counts.length - 1));
+      normalizedLength ??= indexNormalizedLengths(text);
       const snippetLength = normalizedLength(range.start, range.end) + (range.start > 0 ? 1 : 0) + (range.end < text.length ? 1 : 0);
       length += 2 + String(index + 1).length + 2 + labelsLength + 1 + snippetLength;
       returnedMatches += counts.reduce((total, result) => total + result.count, 0);
@@ -7371,6 +7431,10 @@ ${snippet}`);
     return { text: sections.join("\n\n"), matchCount: matches.length, returnedMatches, queryResults };
   }
   const fullRanges = contextRanges(text.length, matches);
+  if (matches.length <= MAX_DIRECT_MATCHES && fullRanges.reduce((total, { start, end }) => total + Math.max(0, end - start), 0) <= MAX_DIRECT_CONTEXT_CHARS) {
+    const direct = formatRanges(fullRanges);
+    if (direct.returnedMatches === matches.length && direct.text.length <= MAX_OUTPUT_CHARS) return direct;
+  }
   const full = measure(fullRanges);
   if (full.returnedMatches === matches.length && full.length <= MAX_OUTPUT_CHARS) return formatRanges(fullRanges);
   let ranges = [];
@@ -7386,17 +7450,13 @@ Showing 0 of ${matches.length} matches.`;
   const witnesses = [];
   for (const { id, matches: queryMatches } of matchingQueries) {
     const proposedOmitted = omitted.filter((queryId) => queryId !== id);
-    const currentLength = measure(ranges, true, omitted).length;
     let selected;
     for (const witness of queryMatches) {
-      const proposedRanges = mergeRanges([...ranges, { start: witness.start, end: witness.end }]);
-      const summary = measure(proposedRanges, true, proposedOmitted);
-      const candidate = {
-        witness,
-        ranges: proposedRanges,
-        cost: summary.length - currentLength
-      };
-      if (summary.length <= MAX_OUTPUT_CHARS && (!selected || candidate.cost < selected.cost || candidate.cost === selected.cost && (witness.start < selected.witness.start || witness.start === selected.witness.start && witness.end < selected.witness.end))) selected = candidate;
+      const proposed = mergeRanges([...ranges, witness]);
+      const { length } = measure(proposed, true, proposedOmitted);
+      if (length <= MAX_OUTPUT_CHARS && (!selected || length < selected.length)) {
+        selected = { witness, ranges: proposed, length };
+      }
     }
     if (selected) {
       ranges = selected.ranges;
@@ -7411,7 +7471,7 @@ Showing 0 of ${matches.length} matches.`;
     }]);
     if (measure(proposed, true, omitted).length <= MAX_OUTPUT_CHARS) ranges = proposed;
   }
-  const allOccurrences = mergeRanges([...ranges, ...matches.map((match) => ({ start: match.start, end: match.end }))]);
+  const allOccurrences = mergeRanges([...ranges, ...matches]);
   if (measure(allOccurrences, true, omitted).length <= MAX_OUTPUT_CHARS) ranges = allOccurrences;
   return formatRanges(ranges, true, omitted);
 }
@@ -7667,7 +7727,7 @@ function expandQueryString(query) {
 }
 var extractModulePromise;
 async function fetchAllContent(urls, signal, options) {
-  const extractModule = await (extractModulePromise ??= import("./chunk-VD3C6JDQ.js"));
+  const extractModule = await (extractModulePromise ??= import("./chunk-V5FMEC7V.js"));
   return extractModule.fetchAllContent(urls, signal, options);
 }
 async function fetchUncoveredContent(urls, provided, fetchPages) {
@@ -8372,7 +8432,39 @@ Use ${storedContentCall(`responseId: "${responseId}", urlIndex: 0`)} to retrieve
       };
     });
   }
-  async function getSearchContent(rawParams) {
+  function formatFetchedPage(page, { responseId, urlIndex, offset, limit }) {
+    const { url, title, contentLength } = page;
+    const endOffset = offset + page.text.length;
+    const hasMore = endOffset < contentLength;
+    let text = `# ${title || url}
+
+${page.text}`;
+    if (hasMore || offset > 0) {
+      text += `
+
+---
+Showing chars ${offset}-${endOffset} of ${contentLength}.`;
+      if (hasMore) {
+        const next = `responseId: "${responseId}", urlIndex: ${urlIndex}, offset: ${endOffset}, limit: ${limit}`;
+        text += ` Use ${storedContentCall(next)} for the next slice.`;
+      }
+    }
+    return {
+      content: [{ type: "text", text }],
+      details: {
+        url,
+        title,
+        contentLength,
+        offset,
+        limit,
+        returnedChars: page.text.length,
+        nextOffset: hasMore ? endOffset : null,
+        truncated: hasMore
+      }
+    };
+  }
+  async function getSearchContent(rawParams, signal) {
+    signal?.throwIfAborted();
     const maxInlineContentChars = settings.maxInlineContentChars;
     const params = normalizeGetSearchContentParams(rawParams);
     if (params.findMode !== void 0 && params.findText === void 0) {
@@ -8380,6 +8472,33 @@ Use ${storedContentCall(`responseId: "${responseId}", urlIndex: 0`)} to retrieve
         content: [{ type: "text", text: `findMode ${formatInputValue(params.findMode)} requires findText; provide findText or omit findMode.` }],
         details: { error: "findMode requires findText" }
       };
+    }
+    const offset = params.offset ?? 0;
+    const limit = params.limit ?? maxInlineContentChars;
+    const validOffset = Number.isInteger(offset) && offset >= 0;
+    const validLimit = Number.isInteger(limit) && limit > 0 && limit <= maxInlineContentChars;
+    function invalidPageRange(contentLength, subject) {
+      if (validOffset && validLimit && offset <= contentLength) return;
+      const source = `responseId ${formatInputValue(params.responseId)}`;
+      if (!validOffset) {
+        const text2 = `Invalid offset: received ${formatInputValue(offset)} for ${subject ?? source}; offset must be a non-negative integer. Use 0 or a larger integer.`;
+        return { content: [{ type: "text", text: text2 }], details: { error: "Invalid offset", offset } };
+      }
+      if (!validLimit) {
+        const text2 = `Invalid limit: received ${formatInputValue(limit)} for ${subject ?? source}; limit must be an integer from 1 to ${maxInlineContentChars}. Use a value in that range.`;
+        return { content: [{ type: "text", text: text2 }], details: { error: "Invalid limit", limit, maxLimit: maxInlineContentChars } };
+      }
+      const target = subject ? `${subject} in ${source}` : source;
+      const text = `Offset ${offset} is out of range for ${target}. Received offset ${offset}; valid range is 0-${contentLength}. Use an offset within that range.`;
+      return { content: [{ type: "text", text }], details: { error: "Offset out of range", offset, contentLength } };
+    }
+    if (params.findText === void 0 && validOffset && validLimit && Number.isSafeInteger(offset)) {
+      const pending = getLargeCachedFetchPage(params.responseId, { url: params.url, urlIndex: params.urlIndex, offset, limit }, signal);
+      if (pending) {
+        const page = await pending;
+        signal?.throwIfAborted();
+        if (page) return formatFetchedPage(page, { responseId: params.responseId, urlIndex: 0, offset, limit });
+      }
     }
     const data = getResult(params.responseId);
     if (!data) {
@@ -8413,26 +8532,8 @@ Use ${storedContentCall(`responseId: "${responseId}", urlIndex: 0`)} to retrieve
           };
         }
       }
-      const offset = params.offset ?? 0;
-      const limit = params.limit ?? maxInlineContentChars;
-      if (!Number.isInteger(offset) || offset < 0) {
-        return {
-          content: [{ type: "text", text: `Invalid offset: received ${formatInputValue(offset)} for responseId ${formatInputValue(params.responseId)}; offset must be a non-negative integer. Use 0 or a larger integer.` }],
-          details: { error: "Invalid offset", offset }
-        };
-      }
-      if (!Number.isInteger(limit) || limit <= 0 || limit > maxInlineContentChars) {
-        return {
-          content: [{ type: "text", text: `Invalid limit: received ${formatInputValue(limit)} for responseId ${formatInputValue(params.responseId)}; limit must be an integer from 1 to ${maxInlineContentChars}. Use a value in that range.` }],
-          details: { error: "Invalid limit", limit, maxLimit: maxInlineContentChars }
-        };
-      }
-      if (offset > serialized.length) {
-        return {
-          content: [{ type: "text", text: `Offset ${offset} is out of range for responseId ${formatInputValue(params.responseId)}. Received offset ${offset}; valid range is 0-${serialized.length}. Use an offset within that range.` }],
-          details: { error: "Offset out of range", offset, contentLength: serialized.length }
-        };
-      }
+      const rangeError = invalidPageRange(serialized.length);
+      if (rangeError) return rangeError;
       const { endOffset, text } = sliceWithContinuation(serialized, offset, limit, maxInlineContentChars, (end) => `
 
 ---
@@ -8493,26 +8594,8 @@ Showing chars ${offset}-${end} of ${serialized.length}. Use ${storedContentCall(
           };
         }
       }
-      const offset = params.offset ?? 0;
-      const limit = params.limit ?? maxInlineContentChars;
-      if (!Number.isInteger(offset) || offset < 0) {
-        return {
-          content: [{ type: "text", text: `Invalid offset: received ${formatInputValue(offset)} for query ${formatInputValue(queryData.query)}; offset must be a non-negative integer. Use 0 or a larger integer.` }],
-          details: { error: "Invalid offset", offset }
-        };
-      }
-      if (!Number.isInteger(limit) || limit <= 0 || limit > maxInlineContentChars) {
-        return {
-          content: [{ type: "text", text: `Invalid limit: received ${formatInputValue(limit)} for query ${formatInputValue(queryData.query)}; limit must be an integer from 1 to ${maxInlineContentChars}. Use a value in that range.` }],
-          details: { error: "Invalid limit", limit, maxLimit: maxInlineContentChars }
-        };
-      }
-      if (offset > fullResults.length) {
-        return {
-          content: [{ type: "text", text: `Offset ${offset} is out of range for query ${formatInputValue(queryData.query)} in responseId ${formatInputValue(params.responseId)}. Received offset ${offset}; valid range is 0-${fullResults.length}. Use an offset within that range.` }],
-          details: { error: "Offset out of range", offset, contentLength: fullResults.length }
-        };
-      }
+      const rangeError = invalidPageRange(fullResults.length, `query ${formatInputValue(queryData.query)}`);
+      if (rangeError) return rangeError;
       const queryIndex = data.queries.indexOf(queryData);
       const { endOffset, text } = sliceWithContinuation(fullResults, offset, limit, maxInlineContentChars, (end) => `
 
@@ -8582,11 +8665,11 @@ Use one of the available indexes.` }],
       if (params.findText !== void 0) {
         try {
           const found = findContent(urlData.content, normalizeFindQueries(params.findText), params.findMode ?? "case-insensitive");
-          const { text: text2, ...findDetails } = found;
+          const { text, ...findDetails } = found;
           return {
             content: [{ type: "text", text: `# ${urlData.title || urlData.url}
 
-${text2}` }],
+${text}` }],
             details: { url: urlData.url, title: urlData.title, contentLength: urlData.content.length, findMode: params.findMode ?? "case-insensitive", ...findDetails }
           };
         } catch (err) {
@@ -8597,54 +8680,14 @@ ${text2}` }],
           };
         }
       }
-      const offset = params.offset ?? 0;
-      const limit = params.limit ?? maxInlineContentChars;
-      if (!Number.isInteger(offset) || offset < 0) {
-        return {
-          content: [{ type: "text", text: `Invalid offset: received ${formatInputValue(offset)} for URL ${formatInputValue(urlData.url)}; offset must be a non-negative integer. Use 0 or a larger integer.` }],
-          details: { error: "Invalid offset", offset }
-        };
-      }
-      if (!Number.isInteger(limit) || limit <= 0 || limit > maxInlineContentChars) {
-        return {
-          content: [{ type: "text", text: `Invalid limit: received ${formatInputValue(limit)} for URL ${formatInputValue(urlData.url)}; limit must be an integer from 1 to ${maxInlineContentChars}. Use a value in that range.` }],
-          details: { error: "Invalid limit", limit, maxLimit: maxInlineContentChars }
-        };
-      }
-      if (offset > urlData.content.length) {
-        return {
-          content: [{ type: "text", text: `Offset ${offset} is out of range for URL ${formatInputValue(urlData.url)} in responseId ${formatInputValue(params.responseId)}. Received offset ${offset}; valid range is 0-${urlData.content.length}. Use an offset within that range.` }],
-          details: { error: "Offset out of range", offset, contentLength: urlData.content.length }
-        };
-      }
-      const endOffset = Math.min(offset + limit, urlData.content.length);
-      const contentSlice = urlData.content.slice(offset, endOffset);
-      const hasMore = endOffset < urlData.content.length;
-      let text = `# ${urlData.title || urlData.url}
-
-${contentSlice}`;
-      if (hasMore || offset > 0) {
-        text += `
-
----
-Showing chars ${offset}-${endOffset} of ${urlData.content.length}.`;
-        if (hasMore) {
-          text += ` Use ${storedContentCall(`responseId: "${params.responseId}", urlIndex: ${selectedUrlIndex}, offset: ${endOffset}, limit: ${limit}`)} for the next slice.`;
-        }
-      }
-      return {
-        content: [{ type: "text", text }],
-        details: {
-          url: urlData.url,
-          title: urlData.title,
-          contentLength: urlData.content.length,
-          offset,
-          limit,
-          returnedChars: contentSlice.length,
-          nextOffset: hasMore ? endOffset : null,
-          truncated: hasMore
-        }
-      };
+      const rangeError = invalidPageRange(urlData.content.length, `URL ${formatInputValue(urlData.url)}`);
+      if (rangeError) return rangeError;
+      return formatFetchedPage({
+        url: urlData.url,
+        title: urlData.title,
+        contentLength: urlData.content.length,
+        text: urlData.content.slice(offset, offset + limit)
+      }, { responseId: params.responseId, urlIndex: selectedUrlIndex, offset, limit });
     }
     return {
       content: [{ type: "text", text: `Invalid stored data for responseId ${formatInputValue(params.responseId)}: received type ${formatInputValue(data.type)}. Use a responseId returned by ${storedContentSources}.` }],
@@ -9672,7 +9715,7 @@ Open manually: ${handle.url}` }],
     widgetUnsubscribe = null;
     if (liveInstances.size === 0) {
       activityMonitor.clear();
-      void import("./chunk-AZREMYIM.js").then(({ shutdownNativeWebWorker }) => shutdownNativeWebWorker()).catch(() => {
+      void import("./chunk-XKVHG3EU.js").then(({ shutdownNativeWebWorker }) => shutdownNativeWebWorker()).catch(() => {
       });
     }
     widgetVisible = false;
@@ -9730,8 +9773,8 @@ Open manually: ${handle.url}` }],
           closeCurator(callId);
           let resolvePromise = () => {
           };
-          const promise = new Promise((resolve) => {
-            resolvePromise = resolve;
+          const promise = new Promise((resolve2) => {
+            resolvePromise = resolve2;
           });
           const includeContent = params.includeContent ?? false;
           const searchResults = /* @__PURE__ */ new Map();
@@ -10232,8 +10275,8 @@ Open manually: ${handle.url}` }],
         ], { description: "Text or texts to find in the selected stored content. When supplied, offset and limit are ignored." })),
         findMode: Type2.Optional(StringEnum(["exact", "case-insensitive", "fuzzy"], { description: "Matching mode for findText (default: case-insensitive). Requires findText." }))
       }),
-      async execute(_toolCallId, rawParams) {
-        return markToolError(await core.getSearchContent(rawParams));
+      async execute(_toolCallId, rawParams, signal) {
+        return markToolError(await core.getSearchContent(rawParams, signal));
       },
       renderCall(args, theme, context) {
         const { responseId, query, queryIndex, url, urlIndex, offset, findText } = args;

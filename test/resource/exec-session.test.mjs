@@ -17,7 +17,7 @@ import { trackExecSpools } from "../helpers/exec.mjs";
 import { getShellConfig } from "@earendil-works/pi-coding-agent";
 
 const Mi = 1024 * 1024;
-const binary = fileURLToPath(new URL(process.platform === "win32"
+const binary = process.env.METIS_TEST_EXEC_BRIDGE ?? fileURLToPath(new URL(process.platform === "win32"
   ? "../../assets/native-tools/exec/win32-x64/exec_bridge.exe"
   : "../../assets/native-tools/exec/linux-x64/exec_bridge", import.meta.url));
 const nativeTest = ["linux", "win32"].includes(process.platform) && process.arch === "x64" && fs.existsSync(binary);
@@ -498,17 +498,128 @@ createInterface({ input: process.stdin }).on("line", line => {
     await assert.rejects(manager.write({ session_id: running.session_id }), /shut down/);
   });
 
+  test("large archived pipe output preserves live cursors, raw receipts, delivery and bounded replay", { timeout: 15_000 }, async t => {
+    const directory = temporaryDirectory(t);
+    const firstGate = join(directory, "first"), secondGate = join(directory, "second");
+    const cap = Mi + 17;
+    const rightOfPair = cap - 1 - 257;
+    const leftOfPair = 2 * Mi - rightOfPair;
+    const { manager, exec } = nativeExec(t, { maxSessionBufferChars: cap });
+    const script = `const fs = require('node:fs');
+      const gates = ${JSON.stringify([firstGate, secondGate])};
+      process.stdout.write('first\\r\\n');
+      const timer = setInterval(() => {
+        if (!fs.existsSync(gates[0])) return;
+        if (gates.length === 2) {
+          gates.shift();
+          process.stdout.write('head' + 'x'.repeat(${leftOfPair}) + '💡' + 'x'.repeat(${rightOfPair})
+            + '\\x1b[31m' + '🙂'.repeat(128) + '\\x1b[0mZ');
+        } else {
+          clearInterval(timer);
+          process.stderr.write('é'.repeat(150000) + '🙂end\\r\\n');
+        }
+      }, 10);`;
+    const first = await exec(script, { archiveDirectory: directory, yield_time_ms: 250, max_output_tokens: 64 });
+    assert.equal(first.output, "first\n");
+    assert.ok(first.session_id);
+    fs.writeFileSync(firstGate, "");
+    const deadline = Date.now() + 5000;
+    while (manager.listSessions(1)[0]?.outputTail !== "Z" && Date.now() < deadline) await delay(10);
+    const expectedLiveTail = "x".repeat(100_000 - 257) + "🙂".repeat(128) + "Z";
+    assert.equal(manager.listSessions(100_000)[0]?.outputTail, expectedLiveTail);
+    assert.equal(manager.listSessions(cap)[0]?.outputTail, "x".repeat(rightOfPair) + "🙂".repeat(128) + "Z",
+      "the retention window skips a low surrogate at its start");
+    const poll = (max_output_tokens) => manager.write({ session_id: first.session_id, max_output_tokens, yield_time_ms: 250 });
+    const live = await poll(64);
+    assert.equal(live.session_id, first.session_id);
+    assert.equal(live.output, "🙂".repeat(127) + "Z", "do not cut a surrogate pair at the call's budget boundary");
+    assert.equal(live.original_token_count, Math.ceil((4 + 2 * Mi + 2 + 257) / 4));
+    assert.ok(live.fullOutputPath);
+    assert.equal((await poll(64)).output, "", "an idle poll does not redeliver the previous range");
+    fs.writeFileSync(secondGate, "");
+    const done = await poll(80_000);
+    assert.equal(done.exit_code, 0);
+    assert.equal(done.output, "é".repeat(150000) + "🙂end\n");
+    assert.equal(done.original_token_count, Math.ceil(done.output.length / 4));
+    assert.equal(done.fullOutputPath, live.fullOutputPath);
+    assert.equal(done.fullOutputComplete, true);
+    const raw = "first\r\nhead" + "x".repeat(leftOfPair) + "💡" + "x".repeat(rightOfPair)
+      + "\x1b[31m" + "🙂".repeat(128) + "\x1b[0mZ"
+      + "é".repeat(150000) + "🙂end\r\n";
+    assert.equal(done.fullOutputBytes, Buffer.byteLength(raw));
+    assert.equal(fs.readFileSync(done.fullOutputPath, "utf8"), raw);
+    const replay = await poll(80_000);
+    assert.equal(replay.output, "é".repeat(64 * 1024 - 6) + "🙂end\n");
+    assert.equal(replay.fullOutputPath, done.fullOutputPath);
+    assert.equal(replay.original_token_count, done.original_token_count);
+  });
+
+  test("a failed native display spool preserves the latest output and the independent archive", { timeout: 15000 }, async t => {
+    const directory = temporaryDirectory(t);
+    const gate = join(directory, "spool-blocked");
+    const initial = "A".repeat(Mi + Mi / 2) + "ready";
+    const diagnostic = "final error 🙂\n";
+    const rawDiagnostic = "\x1b[31mfinal error 🙂\x1b[0m\r\n";
+    let spool;
+    const mkdtemp = fs.mkdtempSync;
+    t.mock.method(fs, "mkdtempSync", (prefix, ...args) => {
+      const path = mkdtemp(prefix, ...args);
+      if (String(prefix).endsWith("pi-exec-clean-")) spool = path;
+      return path;
+    });
+    const manager = createExecSessionManager({ bridgeBinaryPath: () => binary });
+    t.after(() => manager.shutdown());
+    const script = `const fs = require("node:fs");
+      process.stdout.write("A".repeat(${initial.length - 5}) + "ready");
+      const timer = setInterval(() => {
+        if (!fs.existsSync(${JSON.stringify(gate)})) return;
+        clearInterval(timer);
+        process.stdout.write("B".repeat(${2 * Mi}) + ${JSON.stringify(rawDiagnostic)});
+        process.exitCode = 7;
+      }, 10);`;
+    const running = await manager.exec(command(script, { archiveDirectory: directory, yield_time_ms: 1000 }), directory);
+    assert.ok(running.session_id);
+    const deadline = Date.now() + 5000;
+    while (manager.listSessions(5)[0]?.outputTail !== "ready" && Date.now() < deadline) await delay(10);
+    assert.equal(manager.listSessions(5)[0]?.outputTail, "ready");
+    assert.ok(spool && fs.existsSync(join(spool, "1")), "delivery already promoted to the segmented spool");
+    if (!running.output.endsWith("ready")) {
+      const live = await manager.write({ session_id: running.session_id, yield_time_ms: 250 });
+      assert.ok(live.output.endsWith("ready"));
+    }
+
+    fs.mkdirSync(join(spool, "2")); // The next segment cannot be created; the raw archive stays writable.
+    fs.writeFileSync(gate, "");
+    const poll = () => manager.write({ session_id: running.session_id, max_output_tokens: 20_000, yield_time_ms: 1000 });
+    const result = await poll();
+    assert.equal(result.exit_code, 7);
+    assert.ok(result.output.endsWith(diagnostic), "the final diagnostic survives the spool failure");
+    const cleanedLength = 2 * Mi + diagnostic.length;
+    const tailStart = initial.length + cleanedLength - result.output.length;
+    assert.ok(result.output.length <= 64 * 1024);
+    assert.ok(result.outputOmitted.includes(`[${initial.length}, ${tailStart})`));
+    assert.equal(result.original_token_count, Math.ceil(cleanedLength / 4));
+    assert.equal(result.fullOutputComplete, true);
+    assert.equal(result.fullOutputError, undefined);
+    assert.equal(fs.readFileSync(result.fullOutputPath, "utf8"), initial + "B".repeat(2 * Mi) + rawDiagnostic);
+    const replay = await poll();
+    assert.equal(replay.output, result.output);
+    assert.equal(replay.outputOmitted, result.outputOmitted);
+    assert.equal(replay.fullOutputComplete, true);
+    assert.equal(fs.existsSync(spool), false);
+  });
+
   test("post-exit idle cutoff retires dangling streams without flushing incomplete UTF-8", { timeout: 15000 }, async t => {
     const directory = fs.mkdtempSync(join(tmpdir(), "metis-exec-late-tail-"));
     const release = join(directory, "release"), emitted = join(directory, "emitted"), rootExit = join(directory, "root-exit");
-    const prefix = "captured-prefix-".repeat(4000);
+    const prefix = "captured-prefix-".repeat(140_000);
     const { manager, exec } = nativeExec(t, { maxSessionBufferChars: 1024 });
     let exits = 0;
     manager.onSessionChange(reason => { if (reason === "exit") exits++; });
     const child = `
       const fs = require("node:fs");
       process.stdout.on("error", () => {});
-      process.stdout.write(${JSON.stringify(prefix)}, () =>
+      process.stdout.write('captured-prefix-'.repeat(140_000), () =>
         process.stdout.write(Buffer.from([0xf0, 0x9f]), () => process.send("ready")));
       const deadline = Date.now() + 5000;
       const timer = setInterval(() => {

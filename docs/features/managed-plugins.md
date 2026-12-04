@@ -13,6 +13,8 @@ text(await tools.web_access({ action: "fetch", params: { urls: ["https://example
 
 直连与重定向使用本地 DNS 校验。`webAccess.ssrf.trustEnvProxy` 适用于可信代理：启用后由代理解析域名，匹配 `NO_PROXY` 的请求继续使用本地校验。远端提取服务、yt-dlp 和 ffmpeg 有各自的网络边界。
 
+用 `content` 分页读取已恢复的大型单 URL 抓取结果时，Linux 可由现有 Web worker 读取缓存，只把请求的一页交给 Pi。连续翻页可能重复读取磁盘。小结果、正文查找、其他平台或 worker 不可用时沿用普通读取路径。
+
 ## 会话检索
 
 `session_recall.search` 默认在 JSONL 中查固定字符串。Linux x64（glibc ≥ 2.39）安装或更新 Metis 后，可用 `mode: "hybrid"`
@@ -32,6 +34,8 @@ HNSW 默认关闭。显式设置 `backgroundIndex = true` 和 `hnsw = "on"` 后�
 缩短保留期后，查询立即绕过到期图，磁盘文件在后台回收。建图在后台执行，查询直接继续。
 
 `session_recall` 的 `query` 使用模型回答会话相关问题。`[sessionRecall].queryModel` 可填已注册的 `provider/model-id`；`"default"` 以及失效的模型引用均回退到当前会话模型。使用 `query` 前，确认允许向所选模型发送有关会话内容。
+
+`query` 只读当前历史分支，包括被压缩摘要覆盖的历史消息。Linux 上较大的标准 v3 会话先索引位置，再读取选中分支；工具结果仍计入消息数，但其正文不发给模型。无法安全索引或文件在读取中变化时回退到 SDK 读取。
 
 会话能装进输入预算时完整发送。需要选窗时，除英文关键词外，也按相邻汉字双字寻找相关消息，保留开头、结尾和省略提示。
 输入按模型上下文的 80% 控制，包含系统指令、问题和提示标记；输出预算为余下的 20%，同时受模型输出上限约束。

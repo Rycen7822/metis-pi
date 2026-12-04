@@ -26,6 +26,7 @@ enum Request {
         archive_path: Option<String>,
         #[serde(default)]
         archive_threshold_bytes: Option<usize>,
+        delivery: Option<DeliveryParams>,
     },
     Read {
         request_id: u64,
@@ -111,9 +112,10 @@ async fn main() -> anyhow::Result<()> {
                 sanitize_pipe,
                 archive_path,
                 archive_threshold_bytes,
+                delivery,
             } => {
                 let result = backend
-                    .exec(ExecParams {
+                    .exec_with_delivery(ExecParams {
                         process_id: ProcessId::from(process_id),
                         argv,
                         cwd: PathBuf::from(cwd),
@@ -124,7 +126,7 @@ async fn main() -> anyhow::Result<()> {
                         sanitize_pipe,
                         archive_path: archive_path.map(PathBuf::from),
                         archive_threshold_bytes,
-                    })
+                    }, delivery)
                     .await
                     .map_err(|e| e.to_string());
                 print_response(request_id, result);

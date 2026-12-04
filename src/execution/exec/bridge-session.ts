@@ -1,5 +1,6 @@
 import { StringDecoder } from "node:string_decoder";
 import { getCodexShellArgs } from "../runtime-shell.ts";
+import type { NativeOutputView } from "./native-output.ts";
 import {
 	chunkToBytes,
 	createExecBridgeClient,
@@ -17,6 +18,7 @@ export interface BridgeExecInput {
 	sanitizePipe?: boolean | undefined;
 	archivePath?: string | undefined;
 	archiveThresholdBytes?: number | undefined;
+	delivery?: { directory: string; max_chars: number } | undefined;
 }
 
 export interface BridgeOutputMeta {
@@ -43,6 +45,7 @@ export interface BridgeExecProcess {
 export interface BridgeSessionHooks {
 	isOwned(): boolean;
 	onOutput(text: string, meta?: BridgeOutputMeta): void;
+	onDelivery?(view: NativeOutputView): void;
 	onExit(): void;
 }
 
@@ -69,6 +72,7 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 		let exitCode: number | undefined;
 		let terminating = false;
 		let lastSeq = 0;
+		let deliveryEnd = 0;
 		let postExitIdleSince: number | undefined;
 		let observedExitCode: number | null | undefined;
 		let outputDecodersFlushed = false;
@@ -110,11 +114,17 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 				cachedArchive = response.archive;
 			}
 			const meta: BridgeOutputMeta = { sanitized, nativeArchive };
-			if (response.failure) {
+			// Older bridges reported a segmented display failure here too. It cannot lose raw bytes.
+			if (response.failure && !response.delivery) {
 				outputFailure ??= response.failure;
 				hooks.onOutput("", meta);
 			}
 			let receivedOutput = false;
+			if (response.delivery) {
+				receivedOutput = response.delivery.endOffset > deliveryEnd;
+				if (receivedOutput) hooks.onDelivery?.(response.delivery);
+				deliveryEnd = response.delivery.endOffset;
+			}
 			for (const chunk of response.chunks ?? []) {
 				if (chunk.seq <= lastSeq) continue;
 				const bytes = chunkToBytes(chunk.chunk);
@@ -188,6 +198,7 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 					arg0: null,
 					...(input.sanitizePipe ? { sanitize_pipe: true } : {}),
 					...(input.archivePath ? { archive_path: input.archivePath } : {}),
+					...(input.delivery ? { delivery: input.delivery } : {}),
 					...(input.archiveThresholdBytes !== undefined
 						? { archive_threshold_bytes: input.archiveThresholdBytes }
 						: {}),
@@ -219,6 +230,22 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 			}
 		}
 
+		async function requestArchive(action: "preserve_open" | "preserve" | "close", incompleteReason?: string) {
+			const receipt = await bridge.request<BridgeArchiveResponse>({
+				op: "archive", process_id: processId, action,
+				...(incompleteReason ? { incomplete_reason: incompleteReason } : {}),
+			});
+			if (receipt.path || receipt.error) {
+				cachedArchive = receipt;
+				return receipt;
+			}
+			if (action === "preserve_open") return cachedArchive ?? receipt;
+			if (!cachedArchive?.path) return receipt;
+			return incompleteReason && !cachedArchive.error
+				? { ...cachedArchive, complete: false, error: incompleteReason }
+				: cachedArchive;
+		}
+
 		return {
 			get started() { return started; },
 			get exitCode() { return exitCode; },
@@ -244,40 +271,12 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 				await startup;
 				if (started && exitCode === undefined) await bridge.request({ op: "terminate", process_id: processId });
 			},
-			preserveArchive: async (incompleteReason) => {
-				if (!usesNativeArchive) return undefined;
-				const resp = await bridge.request<BridgeArchiveResponse>({
-					op: "archive",
-					process_id: processId,
-					action: "preserve_open",
-					...(incompleteReason ? { incomplete_reason: incompleteReason } : {}),
-				});
-				if (resp.path || resp.error) {
-					cachedArchive = resp;
-					return resp;
-				}
-				return cachedArchive ?? resp;
-			},
-			finalizeArchive: async (action, incompleteReason) => {
+			preserveArchive: async reason => usesNativeArchive ? requestArchive("preserve_open", reason) : undefined,
+			finalizeArchive: async (action, reason) => {
 				if (!usesNativeArchive) return undefined;
 				if (archiveFinalized) return cachedArchive;
 				archiveFinalized = true;
-				const resp = await bridge.request<BridgeArchiveResponse>({
-					op: "archive",
-					process_id: processId,
-					action,
-					...(incompleteReason ? { incomplete_reason: incompleteReason } : {}),
-				});
-				if (resp.path || resp.error) {
-					cachedArchive = resp;
-					return resp;
-				}
-				if (cachedArchive?.path) {
-					return incompleteReason && !cachedArchive.error
-						? { ...cachedArchive, complete: false, error: incompleteReason }
-						: cachedArchive;
-				}
-				return resp;
+				return requestArchive(action, reason);
 			},
 		};
 	}

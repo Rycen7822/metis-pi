@@ -20,7 +20,8 @@ import {
 } from "./search-router.ts";
 import type { SearchProvider, SearchProviderSelection } from "./search-providers.ts";
 import type { SearchResult, QueryResultData } from "./search-types.ts";
-import { generateId, getResult, storeResult, type StoredSearchData } from "./storage.ts";
+import { generateId, getLargeCachedFetchPage, getResult, storeResult, type StoredSearchData } from "./storage.ts";
+import type { FetchCachePage } from "./native-worker.ts";
 import {
 	buildResearchArtifact,
 	getResearchArtifact,
@@ -1095,7 +1096,35 @@ export function createWebToolCore(host: WebToolCoreHost): WebToolCoreInstance {
 		});
 	}
 
-	async function getSearchContent(rawParams: RawGetSearchContentParams): Promise<WebToolResult> {
+	function formatFetchedPage(
+		page: FetchCachePage,
+		{ responseId, urlIndex, offset, limit }: { responseId: string; urlIndex: number; offset: number; limit: number },
+	): WebToolResult {
+		const { url, title, contentLength } = page;
+		const endOffset = offset + page.text.length;
+		const hasMore = endOffset < contentLength;
+		let text = `# ${title || url}\n\n${page.text}`;
+		if (hasMore || offset > 0) {
+			text += `\n\n---\nShowing chars ${offset}-${endOffset} of ${contentLength}.`;
+			if (hasMore) {
+				const next = `responseId: "${responseId}", urlIndex: ${urlIndex}, offset: ${endOffset}, limit: ${limit}`;
+				text += ` Use ${storedContentCall(next)} for the next slice.`;
+			}
+		}
+
+		return {
+			content: [{ type: "text", text }],
+			details: {
+				url, title, contentLength, offset, limit,
+				returnedChars: page.text.length,
+				nextOffset: hasMore ? endOffset : null,
+				truncated: hasMore,
+			},
+		};
+	}
+
+	async function getSearchContent(rawParams: RawGetSearchContentParams, signal?: AbortSignal): Promise<WebToolResult> {
+		signal?.throwIfAborted();
 		const maxInlineContentChars = settings.maxInlineContentChars;
 		const params = normalizeGetSearchContentParams(rawParams);
 		if (params.findMode !== undefined && params.findText === undefined) {
@@ -1103,6 +1132,37 @@ export function createWebToolCore(host: WebToolCoreHost): WebToolCoreInstance {
 				content: [{ type: "text", text: `findMode ${formatInputValue(params.findMode)} requires findText; provide findText or omit findMode.` }],
 				details: { error: "findMode requires findText" },
 			};
+		}
+		const offset = params.offset ?? 0;
+		const limit = params.limit ?? maxInlineContentChars;
+		const validOffset = Number.isInteger(offset) && offset >= 0;
+		const validLimit = Number.isInteger(limit) && limit > 0 && limit <= maxInlineContentChars;
+		function invalidPageRange(contentLength: number, subject?: string): WebToolResult | undefined {
+			if (validOffset && validLimit && offset <= contentLength) return;
+			const source = `responseId ${formatInputValue(params.responseId)}`;
+			if (!validOffset) {
+				const text = `Invalid offset: received ${formatInputValue(offset)} for ${subject ?? source}; `
+					+ "offset must be a non-negative integer. Use 0 or a larger integer.";
+				return { content: [{ type: "text", text }], details: { error: "Invalid offset", offset } };
+			}
+			if (!validLimit) {
+				const text = `Invalid limit: received ${formatInputValue(limit)} for ${subject ?? source}; `
+					+ `limit must be an integer from 1 to ${maxInlineContentChars}. Use a value in that range.`;
+				return { content: [{ type: "text", text }], details: { error: "Invalid limit", limit, maxLimit: maxInlineContentChars } };
+			}
+			const target = subject ? `${subject} in ${source}` : source;
+			const text = `Offset ${offset} is out of range for ${target}. Received offset ${offset}; `
+				+ `valid range is 0-${contentLength}. Use an offset within that range.`;
+			return { content: [{ type: "text", text }], details: { error: "Offset out of range", offset, contentLength } };
+		}
+
+		if (params.findText === undefined && validOffset && validLimit && Number.isSafeInteger(offset)) {
+			const pending = getLargeCachedFetchPage(params.responseId, { url: params.url, urlIndex: params.urlIndex, offset, limit }, signal);
+			if (pending) {
+				const page = await pending;
+				signal?.throwIfAborted();
+				if (page) return formatFetchedPage(page, { responseId: params.responseId, urlIndex: 0, offset, limit });
+			}
 		}
 		const data = getResult(params.responseId);
 		if (!data) {
@@ -1137,26 +1197,8 @@ export function createWebToolCore(host: WebToolCoreHost): WebToolCoreInstance {
 					};
 				}
 			}
-			const offset = params.offset ?? 0;
-			const limit = params.limit ?? maxInlineContentChars;
-			if (!Number.isInteger(offset) || offset < 0) {
-				return {
-					content: [{ type: "text", text: `Invalid offset: received ${formatInputValue(offset)} for responseId ${formatInputValue(params.responseId)}; offset must be a non-negative integer. Use 0 or a larger integer.` }],
-					details: { error: "Invalid offset", offset },
-				};
-			}
-			if (!Number.isInteger(limit) || limit <= 0 || limit > maxInlineContentChars) {
-				return {
-					content: [{ type: "text", text: `Invalid limit: received ${formatInputValue(limit)} for responseId ${formatInputValue(params.responseId)}; limit must be an integer from 1 to ${maxInlineContentChars}. Use a value in that range.` }],
-					details: { error: "Invalid limit", limit, maxLimit: maxInlineContentChars },
-				};
-			}
-			if (offset > serialized.length) {
-				return {
-					content: [{ type: "text", text: `Offset ${offset} is out of range for responseId ${formatInputValue(params.responseId)}. Received offset ${offset}; valid range is 0-${serialized.length}. Use an offset within that range.` }],
-					details: { error: "Offset out of range", offset, contentLength: serialized.length },
-				};
-			}
+			const rangeError = invalidPageRange(serialized.length);
+			if (rangeError) return rangeError;
 			const { endOffset, text } = sliceWithContinuation(serialized, offset, limit, maxInlineContentChars, (end) =>
 				`\n\n---\nShowing chars ${offset}-${end} of ${serialized.length}. Use ${storedContentCall(`responseId: "${artifact.id}", offset: ${end}, limit: ${limit}`)} for the next slice.`);
 			const hasMore = endOffset < serialized.length;
@@ -1220,26 +1262,8 @@ export function createWebToolCore(host: WebToolCoreHost): WebToolCoreInstance {
 				}
 			}
 
-			const offset = params.offset ?? 0;
-			const limit = params.limit ?? maxInlineContentChars;
-			if (!Number.isInteger(offset) || offset < 0) {
-				return {
-					content: [{ type: "text", text: `Invalid offset: received ${formatInputValue(offset)} for query ${formatInputValue(queryData.query)}; offset must be a non-negative integer. Use 0 or a larger integer.` }],
-					details: { error: "Invalid offset", offset },
-				};
-			}
-			if (!Number.isInteger(limit) || limit <= 0 || limit > maxInlineContentChars) {
-				return {
-					content: [{ type: "text", text: `Invalid limit: received ${formatInputValue(limit)} for query ${formatInputValue(queryData.query)}; limit must be an integer from 1 to ${maxInlineContentChars}. Use a value in that range.` }],
-					details: { error: "Invalid limit", limit, maxLimit: maxInlineContentChars },
-				};
-			}
-			if (offset > fullResults.length) {
-				return {
-					content: [{ type: "text", text: `Offset ${offset} is out of range for query ${formatInputValue(queryData.query)} in responseId ${formatInputValue(params.responseId)}. Received offset ${offset}; valid range is 0-${fullResults.length}. Use an offset within that range.` }],
-					details: { error: "Offset out of range", offset, contentLength: fullResults.length },
-				};
-			}
+			const rangeError = invalidPageRange(fullResults.length, `query ${formatInputValue(queryData.query)}`);
+			if (rangeError) return rangeError;
 			const queryIndex = data.queries.indexOf(queryData);
 			const { endOffset, text } = sliceWithContinuation(fullResults, offset, limit, maxInlineContentChars, (end) =>
 				`\n\n---\nShowing chars ${offset}-${end} of ${fullResults.length}. Use ${storedContentCall(`responseId: "${params.responseId}", queryIndex: ${queryIndex}, offset: ${end}, limit: ${limit}`)} for the next slice.`);
@@ -1322,51 +1346,15 @@ export function createWebToolCore(host: WebToolCoreHost): WebToolCoreInstance {
 				}
 			}
 
-			const offset = params.offset ?? 0;
-			const limit = params.limit ?? maxInlineContentChars;
-			if (!Number.isInteger(offset) || offset < 0) {
-				return {
-					content: [{ type: "text", text: `Invalid offset: received ${formatInputValue(offset)} for URL ${formatInputValue(urlData.url)}; offset must be a non-negative integer. Use 0 or a larger integer.` }],
-					details: { error: "Invalid offset", offset },
-				};
-			}
-			if (!Number.isInteger(limit) || limit <= 0 || limit > maxInlineContentChars) {
-				return {
-					content: [{ type: "text", text: `Invalid limit: received ${formatInputValue(limit)} for URL ${formatInputValue(urlData.url)}; limit must be an integer from 1 to ${maxInlineContentChars}. Use a value in that range.` }],
-					details: { error: "Invalid limit", limit, maxLimit: maxInlineContentChars },
-				};
-			}
-			if (offset > urlData.content.length) {
-				return {
-					content: [{ type: "text", text: `Offset ${offset} is out of range for URL ${formatInputValue(urlData.url)} in responseId ${formatInputValue(params.responseId)}. Received offset ${offset}; valid range is 0-${urlData.content.length}. Use an offset within that range.` }],
-					details: { error: "Offset out of range", offset, contentLength: urlData.content.length },
-				};
-			}
+			const rangeError = invalidPageRange(urlData.content.length, `URL ${formatInputValue(urlData.url)}`);
+			if (rangeError) return rangeError;
 
-			const endOffset = Math.min(offset + limit, urlData.content.length);
-			const contentSlice = urlData.content.slice(offset, endOffset);
-			const hasMore = endOffset < urlData.content.length;
-			let text = `# ${urlData.title || urlData.url}\n\n${contentSlice}`;
-			if (hasMore || offset > 0) {
-				text += `\n\n---\nShowing chars ${offset}-${endOffset} of ${urlData.content.length}.`;
-				if (hasMore) {
-					text += ` Use ${storedContentCall(`responseId: "${params.responseId}", urlIndex: ${selectedUrlIndex}, offset: ${endOffset}, limit: ${limit}`)} for the next slice.`;
-				}
-			}
-
-			return {
-				content: [{ type: "text", text }],
-				details: {
-					url: urlData.url,
-					title: urlData.title,
-					contentLength: urlData.content.length,
-					offset,
-					limit,
-					returnedChars: contentSlice.length,
-					nextOffset: hasMore ? endOffset : null,
-					truncated: hasMore,
-				},
-			};
+			return formatFetchedPage({
+				url: urlData.url,
+				title: urlData.title,
+				contentLength: urlData.content.length,
+				text: urlData.content.slice(offset, offset + limit),
+			}, { responseId: params.responseId, urlIndex: selectedUrlIndex, offset, limit });
 		}
 
 		return {

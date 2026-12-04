@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { appendFileSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { temporaryDirectory as tempDir } from "../helpers/temp-dir.mjs";
 import { git, committedRepository, trackedRepo, refreshAndExpectSample } from "../helpers/git.mts";
-import { createLineCountCache, MAX_UNTRACKED_BYTES, readLineCount, resolveHead } from "../../src/appearance/git-changes.ts";
+import { createLineCountCache, MAX_UNTRACKED_BYTES, MAX_UNTRACKED_FILES, readLineCount, resolveHead } from "../../src/appearance/git-changes.ts";
 
 test("disposing a pending Git refresh isolates it from a restarted tracker", async t => {
   const dir = committedRepository(t, { "tracked.txt": "base\n" });
@@ -77,9 +77,14 @@ test("one real repository tracks WIP, partial commits, renames and a damaged HEA
 
   appendFileSync(file, "last change\n");
   await refreshAndExpectSample(tracker, 1, 0, 1);
+  const good = tracker.session();
   const branch = execFileSync("git", ["symbolic-ref", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
-  writeFileSync(join(dir, ".git", branch), "not-a-sha\n");
-  await refreshAndExpectSample(tracker, 1, 0, 1); // damaged HEAD retains the last good sample
+  const tree = execFileSync("git", ["rev-parse", "HEAD^{tree}"], { cwd: dir, encoding: "utf8" }).trim();
+  for (const badRef of ["f".repeat(40), "not-a-sha", tree]) {
+    writeFileSync(join(dir, ".git", branch), `${badRef}\n`);
+    await refreshAndExpectSample(tracker, 1, 0, 1); // damaged HEAD retains the last good sample
+    assert.deepEqual(tracker.session(), good, "a damaged HEAD does not publish an observation");
+  }
 });
 
 test("real git: untracked text counts; ignored, binary and oversized do not", async (t) => {
@@ -98,6 +103,61 @@ test("real git: untracked text counts; ignored, binary and oversized do not", as
   rmSync(join(dir, "a.txt"));
   writeFileSync(join(dir, "b.bin"), Buffer.from([0, 1, 2, 3]));
   await refreshAndExpectSample(tracker, 3, 3, 3);
+});
+
+test("rename and untracked paths with tabs and newlines count as whole paths", { skip: process.platform === "win32" }, async t => {
+  const before = "before\tname\n.txt";
+  const after = "renamed\n\tname.txt";
+  const untracked = "new\t\nfile.txt";
+  const dir = committedRepository(t, { [before]: "line\n".repeat(200) });
+  renameSync(join(dir, before), join(dir, after));
+  appendFileSync(join(dir, after), "appended\n");
+  git(dir, "add", "-A");
+  writeFileSync(join(dir, untracked), "same size");
+  let notifications = 0;
+  const tracker = trackedRepo(t, dir, { onUpdate: () => notifications++ });
+  await refreshAndExpectSample(tracker, 2, 0, 2);
+  const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).trim();
+  assert.deepEqual(tracker.session(), { rev: head, observations: 1 });
+
+  await refreshAndExpectSample(tracker, 2, 0, 2);
+  assert.equal(notifications, 1);
+  assert.deepEqual(tracker.session(), { rev: head, observations: 2 });
+
+  writeFileSync(join(dir, untracked), "same\nsize");
+  utimesSync(join(dir, untracked), 500, 500); // changed mtime, unchanged size
+  await refreshAndExpectSample(tracker, 3, 0, 2);
+  assert.equal(notifications, 2);
+});
+
+test("Git footer counts at most the first 200 untracked paths and at most 256 KiB per file", async t => {
+  const dir = committedRepository(t, { "tracked.txt": "base\n" });
+  writeFileSync(join(dir, "000.txt"), "a".repeat(MAX_UNTRACKED_BYTES));
+  writeFileSync(join(dir, "001.txt"), "a".repeat(MAX_UNTRACKED_BYTES + 1));
+  writeFileSync(join(dir, "002.txt"), "");
+  for (let i = 3; i < MAX_UNTRACKED_FILES; i++) {
+    writeFileSync(join(dir, `${String(i).padStart(3, "0")}.txt`), "line\n");
+  }
+  writeFileSync(join(dir, "z-after-limit.txt"), "not counted\nnot counted\n");
+  const tracker = trackedRepo(t, dir);
+  await refreshAndExpectSample(tracker, 198, 0, 199);
+
+  rmSync(join(dir, "003.txt"));
+  await refreshAndExpectSample(tracker, 199, 0, 199);
+});
+
+test("an unreadable untracked file is not counted as an empty file, even after being cached", {
+  skip: process.platform === "win32" || process.getuid?.() === 0,
+}, async t => {
+  const dir = committedRepository(t, { "tracked.txt": "base\n" });
+  const file = join(dir, "untracked.txt");
+  writeFileSync(file, "a\n");
+  const tracker = trackedRepo(t, dir);
+  await refreshAndExpectSample(tracker, 1, 0, 1);
+  chmodSync(file, 0o000);
+  await refreshAndExpectSample(tracker, 0, 0, 0);
+  chmodSync(file, 0o600);
+  await refreshAndExpectSample(tracker, 1, 0, 1);
 });
 
 test("a subdirectory samples the whole repository independently of staging", async (t) => {
@@ -140,7 +200,7 @@ test("real git: an unborn HEAD counts staged new files and their unstaged edits"
   assert.match(head.kind === "head" ? head.rev : "", /^[0-9a-f]{40}$/);
 });
 
-test("createLineCountCache re-reads only when size or mtime moved", async (t) => {
+test("createLineCountCache reuses unchanged metadata and refreshes changed files", async (t) => {
   const dir = tempDir(t, "metis-pi-cache-");
   const file = join(dir, "f.txt");
   writeFileSync(file, "a\nb\n");

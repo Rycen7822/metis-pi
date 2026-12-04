@@ -5,9 +5,10 @@ use std::time::Duration;
 use codex_utils_pty::{ProcessHandle, TerminalSize};
 use tokio::sync::{Mutex, Notify};
 
+use crate::delivery::{CleanDelivery, PROMOTION_CHARS};
 use crate::output::{NativeOutputArchive, PipeSanitizer, Utf8StreamDecoder};
 use crate::protocol::{
-    ArchiveAction, ArchiveParams, ArchiveResponse, ExecOutputStream, ExecParams, ExecResponse,
+    ArchiveAction, ArchiveParams, ArchiveResponse, DeliveryParams, ExecOutputStream, ExecParams, ExecResponse,
     ProcessOutputChunk, ReadParams, ReadResponse, TerminateParams, TerminateResponse, WriteParams,
     WriteResponse, WriteStatus,
 };
@@ -34,6 +35,8 @@ struct RunningProcess {
     pipe_stdin: bool,
     sanitize_pipe: bool,
     archive: Option<NativeOutputArchive>,
+    delivery_pending: Option<(DeliveryParams, u64)>,
+    delivery: Option<CleanDelivery>,
     output: VecDeque<RetainedOutputChunk>,
     retained_bytes: usize,
     evicted_through_seq: u64,
@@ -135,6 +138,14 @@ impl LocalProcess {
     }
 
     pub async fn exec(&self, params: ExecParams) -> Result<ExecResponse, ExecServerError> {
+        self.exec_with_delivery(params, None).await
+    }
+
+    pub async fn exec_with_delivery(
+        &self,
+        params: ExecParams,
+        delivery: Option<DeliveryParams>,
+    ) -> Result<ExecResponse, ExecServerError> {
         let process_id = params.process_id.clone();
         let (program, args) = params
             .argv
@@ -198,6 +209,9 @@ impl LocalProcess {
 
         let sanitize_pipe = params.sanitize_pipe && !params.tty;
         let has_native_archive = params.archive_path.is_some();
+        let delivery_pending = delivery
+            .filter(|spec| cfg!(target_os = "linux") && sanitize_pipe && has_native_archive && !params.pipe_stdin && spec.max_chars > 0)
+            .map(|spec| (spec, 0));
         let archive = params.archive_path.map(|path| {
             NativeOutputArchive::new(
                 path,
@@ -218,6 +232,8 @@ impl LocalProcess {
                     pipe_stdin: params.pipe_stdin,
                     sanitize_pipe,
                     archive,
+                    delivery_pending,
+                    delivery: None,
                     output: VecDeque::new(),
                     retained_bytes: 0,
                     evicted_through_seq: 0,
@@ -271,9 +287,9 @@ impl LocalProcess {
         let wait = Duration::from_millis(params.wait_ms.unwrap_or(0));
         let deadline = tokio::time::Instant::now() + wait;
         loop {
-            let (response, output_notify) = {
-                let process_map = self.inner.processes.lock().await;
-                let process = process_map.get(&params.process_id).ok_or_else(|| {
+            let output_wait = {
+                let mut process_map = self.inner.processes.lock().await;
+                let process = process_map.get_mut(&params.process_id).ok_or_else(|| {
                     ExecServerError::Message(format!("unknown process id {}", params.process_id))
                 })?;
                 let ProcessEntry::Running(process) = process else {
@@ -314,37 +330,35 @@ impl LocalProcess {
                         None
                     }
                 });
-                (
-                    ReadResponse {
+                let new_event = after_seq < next_seq.saturating_sub(1);
+                if !chunks.is_empty()
+                    || process.closed
+                    || (new_event && (process.exit_code.is_some() || process.delivery.is_some()))
+                    || tokio::time::Instant::now() >= deadline
+                {
+                    let delivery = process.delivery.as_mut().filter(|_| new_event).map(CleanDelivery::publish);
+                    let failure = if after_seq < process.evicted_through_seq {
+                        Some("Earlier output was omitted because the output retention limit was exceeded.".to_string())
+                    } else {
+                        None
+                    };
+                    return Ok(ReadResponse {
                         chunks,
                         next_seq,
                         exited: process.exit_code.is_some(),
                         exit_code: process.exit_code,
                         closed: process.closed,
-                        failure: (after_seq < process.evicted_through_seq).then(|| {
-                            "Earlier output was omitted because the output retention limit was exceeded.".to_string()
-                        }),
+                        failure,
                         sanitized: process.sanitize_pipe,
                         native_archive: process.archive.is_some(),
                         archive,
-                    },
-                    Arc::clone(&process.output_notify),
-                )
+                        delivery,
+                    });
+                }
+                // Register while the producer is still locked so no wakeup is missed.
+                Arc::clone(&process.output_notify).notified_owned()
             };
-            let has_new_terminal_event =
-                response.exited && after_seq < response.next_seq.saturating_sub(1);
-            if !response.chunks.is_empty()
-                || response.closed
-                || has_new_terminal_event
-                || tokio::time::Instant::now() >= deadline
-            {
-                return Ok(response);
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Ok(response);
-            }
-            let _ = tokio::time::timeout(remaining, output_notify.notified()).await;
+            let _ = tokio::time::timeout_at(deadline, output_wait).await;
         }
     }
 
@@ -434,6 +448,10 @@ impl LocalProcess {
         // so a concurrent eviction cannot move the archive between the two lookups.
         let mut process_map = self.inner.processes.lock().await;
         if let Some(ProcessEntry::Running(process)) = process_map.get_mut(&params.process_id) {
+            if matches!(params.action, ArchiveAction::Preserve | ArchiveAction::Close) {
+                process.delivery_pending = None;
+                process.delivery = None;
+            }
             let Some(archive) = process.archive.as_mut() else {
                 return Ok(ArchiveResponse {
                     path: None,
@@ -488,6 +506,37 @@ fn push_retained_chunk(process: &mut RunningProcess, stream: ExecOutputStream, c
     }
 }
 
+fn push_decoded_output(process: &mut RunningProcess, stream: ExecOutputStream, text: String) {
+    if let Some(delivery) = process.delivery.as_mut() {
+        delivery.append(&text);
+        process.next_seq += 1;
+        return;
+    }
+    if let Some((_, length)) = process.delivery_pending.as_mut() {
+        *length += if text.is_ascii() { text.len() } else { text.encode_utf16().count() } as u64;
+    }
+    push_retained_chunk(process, stream, text.into_bytes());
+    if !process.delivery_pending.as_ref().is_some_and(|(_, length)| *length > PROMOTION_CHARS) {
+        return;
+    }
+    let (spec, _) = process.delivery_pending.take().expect("pending delivery");
+    if process.evicted_through_seq != 0 {
+        return;
+    }
+    let mut delivery = CleanDelivery::new(spec.directory, spec.max_chars);
+    for chunk in &process.output {
+        let text = std::str::from_utf8(&chunk.chunk).expect("decoded output");
+        delivery.append(text);
+        if delivery.in_memory() {
+            // No view has been published: the legacy chunks still cover this output.
+            return;
+        }
+    }
+    process.output.clear();
+    process.retained_bytes = 0;
+    process.delivery = Some(delivery);
+}
+
 async fn stream_output(
     process_id: ProcessId,
     stream: ExecOutputStream,
@@ -502,32 +551,28 @@ async fn stream_output(
     let mut sanitizer = PipeSanitizer::default();
 
     while let Some(chunk) = receiver.recv().await {
-        let (raw_decoded, out_bytes) = if decode_utf8 {
-            let decoded = decoder.push(&chunk);
-            let out = if sanitize_pipe {
-                sanitizer.push(&decoded).into_bytes()
-            } else {
-                decoded.as_bytes().to_vec()
-            };
-            (Some(decoded), out)
-        } else {
-            (None, chunk)
-        };
-        let mut notified = false;
-        {
+        let decoded = decode_utf8.then(|| decoder.push(&chunk));
+        let sanitized = decoded.as_ref().filter(|_| sanitize_pipe).map(|text| sanitizer.push(text));
+        let notified = {
             let mut processes = inner.processes.lock().await;
             let Some(ProcessEntry::Running(process)) = processes.get_mut(&process_id) else {
                 break;
             };
-            if let (Some(decoded), Some(archive)) = (raw_decoded.as_deref(), process.archive.as_mut())
-            {
-                archive.append(decoded);
+            if let (Some(text), Some(archive)) = (decoded.as_deref(), process.archive.as_mut()) {
+                archive.append(text);
             }
-            if !out_bytes.is_empty() {
-                push_retained_chunk(process, stream, out_bytes);
-                notified = true;
+            if let Some(text) = sanitized.or(decoded) {
+                if text.is_empty() {
+                    false
+                } else {
+                    push_decoded_output(process, stream, text);
+                    true
+                }
+            } else {
+                push_retained_chunk(process, stream, chunk);
+                true
             }
-        }
+        };
         if notified {
             output_notify.notify_waiters();
         }
@@ -538,9 +583,9 @@ async fn stream_output(
         let tail_out = if sanitize_pipe {
             let mut s = sanitizer.push(&tail_raw);
             s.push_str(&sanitizer.finish());
-            s.into_bytes()
+            s
         } else {
-            tail_raw.as_bytes().to_vec()
+            tail_raw.clone()
         };
         let mut notified = false;
         if !tail_raw.is_empty() || !tail_out.is_empty() {
@@ -552,7 +597,7 @@ async fn stream_output(
                     }
                 }
                 if !tail_out.is_empty() {
-                    push_retained_chunk(process, stream, tail_out);
+                    push_decoded_output(process, stream, tail_out);
                     notified = true;
                 }
             }
