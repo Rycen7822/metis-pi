@@ -3,6 +3,7 @@
 
 pub mod chrome;
 pub mod input;
+pub mod metis_panels;
 pub mod native_services;
 pub mod questionnaire;
 pub mod selectors;
@@ -17,6 +18,14 @@ pub use chrome::{
     WorkingSnapshot, shimmer_cell_color, shimmer_phase,
 };
 pub use input::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseKind, TextField};
+pub use metis_panels::{
+    BackgroundShellWidget, BgShellAction, BgShellSession, BtwAccess, BtwAction, BtwPanel,
+    CondenseField, CondenseFormAction, CondenseFormModal, CondenseOption, CondenseProgressWidget,
+    GoalAction, GoalControlKind, GoalGateView, GoalJudgeAction, GoalJudgeViewer, GoalPopup,
+    GoalSnapshot, GoalStatus, GoalWaitBarrier, JudgeTurnView, MAX_JUDGE_VIEWER_LINES, McpAction,
+    McpPanel, McpServerItem, McpServerStatus, SUBAGENT_FRAME_MS, SubagentSummary, SubagentViewer,
+    SubagentViewerAction, SubagentViewerTab, SubagentWidget, SubagentWidgetAction,
+};
 pub use native_services::{
     FileAutocompleteResult, SearchDaemonClient, SearchFileCandidate, ServeGitChangeStat,
     ServeGitChangesPayload, ServeIpcClient, ServiceOutcome, binary_version_tag,
