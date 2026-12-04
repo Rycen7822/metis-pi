@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 import lockfile from "proper-lockfile";
 import * as tar from "tar";
 import { readDistribution, replaceSdkPayload, sdkPackageDir, sdkPackages, sdkRuntimePackages, sdkFiles, verifiedArchive } from "./artifact.mjs";
+import { materializeMetisReleaseBin, metisReleasePayloadHash } from "./metis-launcher.mjs";
 import { pruneReleases } from "./retention.mjs";
 
 const run = promisify(execFile);
@@ -116,7 +117,7 @@ async function activate(root, name) {
 }
 
 /** Install all matching patches as one managed release. Never edits the running release or user data. */
-export async function ensureSDK({ managedRoot, runningPackageDir } = {}) {
+export async function ensureSDK({ managedRoot, runningPackageDir, platform = process.platform, arch = process.arch } = {}) {
   const inferredRoot = runningPackageDir ? path.resolve(runningPackageDir, "../../../../..") : undefined;
   const root = path.resolve(managedRoot ?? process.env.PI_MANAGED_INSTALL_ROOT ?? inferredRoot
     ?? path.join(process.env.PI_CODING_AGENT_DIR || path.join(homedir(), ".pi", "agent"), "install"));
@@ -140,6 +141,7 @@ export async function ensureSDK({ managedRoot, runningPackageDir } = {}) {
     throw new Error("This managed Pi installation belongs to Windows; update it from Windows or install Pi separately for this platform.");
   }
   const distribution = await readDistribution();
+  const metisPayloadHash = await metisReleasePayloadHash({ platform, arch });
   // Same lock as Pi's native self-updater; re-read the active release only after acquiring it.
   const releaseLock = await lockfile.lock(path.join(canonical, "update"), {
     realpath: false, retries: { retries: 60, minTimeout: 500, maxTimeout: 1000 },
@@ -151,8 +153,17 @@ export async function ensureSDK({ managedRoot, runningPackageDir } = {}) {
     try { installed = await regularJSON(path.join(source.directory, "metis-sdk.json")); }
     catch (error) { if (error.code !== "ENOENT") throw error; }
     let active = source.name;
+    let metisBin = path.join(
+      releases,
+      active,
+      "node_modules",
+      ".bin",
+      platform === "win32" ? (arch === "x64" ? "metis.exe" : "metis.cmd") : "metis",
+    );
+    let metisHostEntry = path.join(releases, active, "node_modules", ".bin", "metis-tui-host.mjs");
     if (installed?.schemaVersion !== 1 || installed.piVersion !== distribution.piVersion
-      || installed.patchSet !== distribution.patchSet || installed.archiveHash !== distribution.archive.sha256) {
+      || installed.patchSet !== distribution.patchSet || installed.archiveHash !== distribution.archive.sha256
+      || installed.metisPayloadHash !== metisPayloadHash) {
       const archive = await verifiedArchive(distribution);
       staging = await mkdtemp(path.join(releases, ".metis-stage-"));
       const payload = path.join(staging, "payload"), candidate = path.join(staging, "release");
@@ -160,12 +171,23 @@ export async function ensureSDK({ managedRoot, runningPackageDir } = {}) {
       await unpack(archive, payload, distribution.archive.unpackedBytes);
       await copyRelease(source.directory, candidate);
       await replaceSdkPayload(candidate, payload);
+      const metis = await materializeMetisReleaseBin(candidate, { platform, arch });
       const cli = path.join(sdkPackageDir(candidate, "coding-agent"), "dist", "bundle", "cli.js");
       const result = await run(process.execPath, [cli, "--version"], { timeout: 30_000, windowsHide: true });
       if (result.stdout.trim() !== distribution.piVersion) throw new Error("Patched Pi CLI version verification failed");
+      if (metis.supported && platform === process.platform && arch === process.arch) {
+        const metisResult = await run(metis.metisBin, ["--version"], {
+          timeout: 30_000,
+          windowsHide: true,
+          env: { ...process.env, METIS_NODE_BIN: process.execPath },
+        });
+        if (metisResult.stdout.trim() !== distribution.piVersion) {
+          throw new Error("Standalone metis CLI version passthrough verification failed");
+        }
+      }
       await writeFile(path.join(candidate, "metis-sdk.json"), JSON.stringify({ schemaVersion: 1,
         piVersion: distribution.piVersion, patchSet: distribution.patchSet, archiveHash: distribution.archive.sha256,
-        previousRelease: source.name }, null, 2) + "\n");
+        metisPayloadHash, previousRelease: source.name }, null, 2) + "\n");
       const name = `metis-${distribution.piVersion}-${distribution.patchSet.slice(0, 12)}-${randomUUID().slice(0, 8)}`;
       const target = path.join(releases, name);
       await rename(candidate, target);
@@ -175,6 +197,8 @@ export async function ensureSDK({ managedRoot, runningPackageDir } = {}) {
       await activate(canonical, name);
       activated = true;
       active = name;
+      metisBin = path.join(target, "node_modules", ".bin", path.basename(metis.metisBin));
+      metisHostEntry = path.join(target, "node_modules", ".bin", "metis-tui-host.mjs");
     }
     let cleanupWarning;
     const previous = activated ? source.name : installed?.previousRelease;
@@ -186,7 +210,8 @@ export async function ensureSDK({ managedRoot, runningPackageDir } = {}) {
     const currentPackage = sdkPackageDir(path.join(releases, active), "coding-agent");
     return { status: activated ? "installed" : "current",
       restartRequired: Boolean(running && path.relative(running, currentPackage)),
-      packageDir: currentPackage, patches: distribution.patches.length, ...(cleanupWarning ? { cleanupWarning } : {}) };
+      packageDir: currentPackage, metisBin, metisHostEntry, patches: distribution.patches.length,
+      ...(cleanupWarning ? { cleanupWarning } : {}) };
   } catch (error) { failure = error; throw error; }
   finally {
     const errors = [];

@@ -323,27 +323,20 @@ pub fn resolve_paired_pi_cli(exe_path: Option<&Path>, env: &impl EnvLookup) -> R
         return Err(CliError::MissingPairedPiCli { searched });
     };
 
-    // Prefer direct JS bundle or native executable over `.cmd` wrappers so argv quoting stays exact.
+    // Prefer direct JS bundle over shell/`.cmd` wrappers so argv quoting and METIS_NODE_BIN stay exact.
     let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = parent_join(dir, &["@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"]) {
+        candidates.push(p);
+    }
+    candidates.push(dir.join("dist").join("bundle").join("cli.js"));
+    if let Some(p) = parent_join(dir, &["dist", "bundle", "cli.js"]) {
+        candidates.push(p);
+    }
     if cfg!(windows) {
-        if let Some(p) = parent_join(dir, &["@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"]) {
-            candidates.push(p);
-        }
-        candidates.push(dir.join("dist").join("bundle").join("cli.js"));
-        if let Some(p) = parent_join(dir, &["dist", "bundle", "cli.js"]) {
-            candidates.push(p);
-        }
         candidates.push(dir.join("pi.exe"));
         candidates.push(dir.join("pi.cmd"));
     } else {
         candidates.push(dir.join("pi"));
-        if let Some(p) = parent_join(dir, &["@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"]) {
-            candidates.push(p);
-        }
-        candidates.push(dir.join("dist").join("bundle").join("cli.js"));
-        if let Some(p) = parent_join(dir, &["dist", "bundle", "cli.js"]) {
-            candidates.push(p);
-        }
     }
 
     for cand in candidates {
@@ -568,6 +561,35 @@ mod tests {
         let env = MapEnv(map);
         let overridden = resolve_paired_pi_cli(Some(&exe_path), &env).expect("resolve override");
         assert_eq!(overridden.prefix_args, vec![override_js.into_os_string()]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paired_host_entry_resolves_release_sibling_and_fails_closed_when_missing() {
+        let dir = unique_temp_dir("metis-host-entry-test");
+        let bin_dir = dir.join("node_modules").join(".bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let exe_path = bin_dir.join(if cfg!(windows) { "metis.exe" } else { "metis" });
+        let empty_env = MapEnv(HashMap::new());
+
+        let err = resolve_paired_host_entry(Some(&exe_path), &empty_env).expect_err("must fail closed");
+        assert!(matches!(err, CliError::MissingPairedHostEntry { .. }));
+
+        let host_mjs = bin_dir.join("metis-tui-host.mjs");
+        fs::write(&host_mjs, "export {};\n").unwrap();
+        let resolved = resolve_paired_host_entry(Some(&exe_path), &empty_env).expect("resolve sibling host");
+        assert_eq!(resolved.program, PathBuf::from("node"));
+        assert_eq!(resolved.prefix_args, vec![host_mjs.into_os_string()]);
+
+        let mut missing_map = HashMap::new();
+        missing_map.insert(
+            ENV_METIS_TUI_HOST_ENTRY.to_string(),
+            dir.join("does-not-exist.mjs").display().to_string(),
+        );
+        let missing_err = resolve_paired_host_entry(Some(&exe_path), &MapEnv(missing_map))
+            .expect_err("explicit missing env must fail");
+        assert!(matches!(missing_err, CliError::ExplicitPathNotFound { .. }));
 
         let _ = fs::remove_dir_all(&dir);
     }

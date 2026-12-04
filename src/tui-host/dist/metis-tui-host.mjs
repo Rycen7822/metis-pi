@@ -1,0 +1,3003 @@
+#!/usr/bin/env node
+import { createRequire as __metisCreateRequire } from "node:module"; const require = __metisCreateRequire(import.meta.url);
+
+// src/tui-host/cli.ts
+import { randomUUID as randomUUID3 } from "node:crypto";
+import { existsSync as existsSync2, realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import path3 from "node:path";
+import { fileURLToPath } from "node:url";
+
+// src/tui-host/host-server.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
+import path from "node:path";
+
+// src/tui-host/protocol-types.ts
+var PROTOCOL_MAJOR = 1;
+var PROTOCOL_MINOR = 0;
+var DEFAULT_MAX_JSON_LINE_BYTES = 1024 * 1024;
+var HARD_MAX_JSON_LINE_BYTES = 4 * 1024 * 1024;
+var DEFAULT_MAX_BINARY_FRAME_BYTES = 16 * 1024 * 1024;
+var DEFAULT_MAX_PAGE_ITEMS = 64;
+var DEFAULT_MAX_PAGE_BYTES = 128 * 1024;
+var DEFAULT_MAX_CONCURRENT_PAGES = 2;
+var DEFAULT_CONTROL_CREDIT_BYTES = 256 * 1024;
+var DEFAULT_DATA_CREDIT_BYTES = 512 * 1024;
+var BINARY_FRAME_SENTINEL = 0;
+var BINARY_HEADER_BYTES = 5;
+var KNOWN_LANES = ["control", "data"];
+var KNOWN_BOOT_DECISION_KINDS = [
+  "trust",
+  "resume",
+  "missing_cwd",
+  "first_time",
+  "cross_project_session"
+];
+var KNOWN_HISTORY_VIEW_KINDS = ["chat", "branch", "tree", "model_projection"];
+var KNOWN_DURABILITIES = ["memory", "written", "synced"];
+var KNOWN_COORD_UNITS = ["utf8_byte", "utf16_code_unit"];
+var KNOWN_DECISION_KINDS = [
+  "permission",
+  "select",
+  "confirm",
+  "input",
+  "editor",
+  "form",
+  "questionnaire"
+];
+var KNOWN_BLOCKED_KINDS = ["permission", "question", "login", "input"];
+var KNOWN_NATIVE_VIEW_KINDS = ["btw", "agents", "goal", "bg_shell", "mcp"];
+var KNOWN_INVALIDATION_REASONS = [
+  "compaction",
+  "context_edit",
+  "branch_switch",
+  "session_switch",
+  "reload",
+  "file_rewrite"
+];
+var KNOWN_RESET_REASONS = [
+  "slow_consumer",
+  "snapshot_stale",
+  "lane_overflow",
+  "protocol_desync"
+];
+function defaultWireLimits() {
+  return {
+    maxJsonLineBytes: DEFAULT_MAX_JSON_LINE_BYTES,
+    maxBinaryFrameBytes: DEFAULT_MAX_BINARY_FRAME_BYTES,
+    maxPageItems: DEFAULT_MAX_PAGE_ITEMS,
+    maxPageBytes: DEFAULT_MAX_PAGE_BYTES,
+    maxConcurrentPages: DEFAULT_MAX_CONCURRENT_PAGES,
+    controlCreditBytes: DEFAULT_CONTROL_CREDIT_BYTES,
+    dataCreditBytes: DEFAULT_DATA_CREDIT_BYTES
+  };
+}
+var KNOWN_MESSAGE_TYPES = [
+  "hello",
+  "negotiated",
+  "boot.decision",
+  "boot.reply",
+  "host.ready",
+  "host.shutdown",
+  "history.open",
+  "history.before",
+  "history.after",
+  "history.page",
+  "body.part",
+  "body.part.result",
+  "tree.children",
+  "tree.children.result",
+  "session.search",
+  "session.list",
+  "session.search_list",
+  "session.rename",
+  "session.delete",
+  "session.new",
+  "session.switch",
+  "session.fork",
+  "session.clone",
+  "session.navigate_tree",
+  "session.abort_branch_summary",
+  "session.set_label",
+  "session.import_jsonl",
+  "session.export_html",
+  "session.export_jsonl",
+  "session.set_name",
+  "session.reload",
+  "session.stats",
+  "session.context_usage",
+  "session.cache_waste",
+  "session.replaced",
+  "turn.prompt",
+  "turn.ack",
+  "turn.steer",
+  "turn.follow_up",
+  "turn.clear_queue",
+  "turn.abort",
+  "turn.compact",
+  "turn.abort_compaction",
+  "turn.abort_retry",
+  "bash",
+  "abort_bash",
+  "op.cancel",
+  "models.list",
+  "models.refresh",
+  "model.set",
+  "model.cycle",
+  "thinking.set",
+  "thinking.cycle",
+  "scoped_models.get",
+  "scoped_models.set",
+  "auth.list_providers",
+  "auth.list_credentials",
+  "auth.login_begin",
+  "auth.login_reply",
+  "auth.login_cancel",
+  "auth.logout",
+  "settings.get",
+  "settings.update",
+  "trust.get",
+  "trust.set",
+  "commands.list",
+  "completion.query",
+  "completion.result",
+  "shortcuts.list",
+  "shortcut.invoke",
+  "editor.read_text",
+  "editor.read_text.reply",
+  "editor.set_text",
+  "decision.open",
+  "decision.reply",
+  "decision.dismiss",
+  "decision.closed",
+  "view.open",
+  "view.state_patch",
+  "view.close",
+  "action",
+  "notify",
+  "status",
+  "widget",
+  "working",
+  "title",
+  "run.started",
+  "block.delta",
+  "tool.started",
+  "tool.preview",
+  "tool.finished",
+  "entry.link",
+  "queue_update",
+  "cache_notice",
+  "view.invalidated",
+  "run.settled",
+  "credit",
+  "ack",
+  "reset_required",
+  "response"
+];
+function isWireEnvelope(value) {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const candidate = value;
+  return typeof candidate.v === "number" && Number.isInteger(candidate.v) && typeof candidate.lane === "string" && typeof candidate.type === "string" && (candidate.seq === void 0 || typeof candidate.seq === "number") && (candidate.id === void 0 || typeof candidate.id === "string");
+}
+var PROTOCOL_SCHEMA_MANIFEST = {
+  major: PROTOCOL_MAJOR,
+  minor: PROTOCOL_MINOR,
+  binaryFrameSentinel: BINARY_FRAME_SENTINEL,
+  binaryHeaderBytes: BINARY_HEADER_BYTES,
+  defaultMaxJsonLineBytes: DEFAULT_MAX_JSON_LINE_BYTES,
+  defaultMaxBinaryFrameBytes: DEFAULT_MAX_BINARY_FRAME_BYTES,
+  defaultMaxPageItems: DEFAULT_MAX_PAGE_ITEMS,
+  defaultMaxPageBytes: DEFAULT_MAX_PAGE_BYTES,
+  messageTypes: [...KNOWN_MESSAGE_TYPES],
+  lanes: [...KNOWN_LANES],
+  bootDecisionKinds: [...KNOWN_BOOT_DECISION_KINDS],
+  historyViewKinds: [...KNOWN_HISTORY_VIEW_KINDS],
+  durabilities: [...KNOWN_DURABILITIES],
+  coordUnits: [...KNOWN_COORD_UNITS],
+  decisionKinds: [...KNOWN_DECISION_KINDS],
+  blockedKinds: [...KNOWN_BLOCKED_KINDS],
+  nativeViewKinds: [...KNOWN_NATIVE_VIEW_KINDS],
+  invalidationReasons: [...KNOWN_INVALIDATION_REASONS],
+  resetReasons: [...KNOWN_RESET_REASONS]
+};
+
+// src/tui-host/history-view.ts
+var DEFAULT_MAX_WALK_STEPS = 2048;
+var DEFAULT_MAX_INLINE_ENTRY_BYTES = 64 * 1024;
+var DEFAULT_MAX_PREVIEW_CHARS = 2048;
+function encodeCursor(cursor) {
+  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+}
+function decodeCursor(token) {
+  try {
+    const raw = JSON.parse(Buffer.from(token, "base64url").toString("utf8"));
+    if (typeof raw.s !== "string" || typeof raw.g !== "number" || typeof raw.e !== "number" || typeof raw.p !== "number" || typeof raw.v !== "string" || raw.l !== null && typeof raw.l !== "string" || typeof raw.anchorId !== "string" || typeof raw.idx !== "number") {
+      return void 0;
+    }
+    return raw;
+  } catch {
+    return void 0;
+  }
+}
+function selectCompactionAwareBranch(branch) {
+  let compactionIdx = -1;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    if (branch[i].type === "compaction") {
+      compactionIdx = i;
+      break;
+    }
+  }
+  if (compactionIdx < 0) return [...branch];
+  const compaction = branch[compactionIdx];
+  const out = [compaction];
+  let foundFirstKept = false;
+  for (let i = 0; i < compactionIdx; i++) {
+    const entry = branch[i];
+    if (entry.id === compaction.firstKeptEntryId) foundFirstKept = true;
+    if (foundFirstKept && !(entry.type === "message" && entry.message?.role === "system")) {
+      out.push(entry);
+    }
+  }
+  for (let i = compactionIdx + 1; i < branch.length; i++) {
+    out.push(branch[i]);
+  }
+  return out;
+}
+function isChatVisibleMetadata(meta, index, isVisibleCustomType) {
+  switch (meta.type) {
+    case "message":
+      return meta.message?.role !== "system";
+    case "compaction":
+      return index === 0;
+    case "branch_summary":
+      return true;
+    case "custom_message":
+      return meta.display !== false;
+    case "custom":
+      return meta.customType !== void 0 && isVisibleCustomType(meta.customType);
+    default:
+      return false;
+  }
+}
+function estimateUtf8Bytes(value) {
+  return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+function trimIncompleteUtf8Tail(buf, rawEof) {
+  if (rawEof || buf.length === 0) return buf;
+  let i = buf.length - 1;
+  let cont = 0;
+  while (i >= 0 && (buf[i] & 192) === 128 && cont < 3) {
+    i--;
+    cont++;
+  }
+  if (i < 0) return buf;
+  const lead = buf[i];
+  let expectedLen = 1;
+  if ((lead & 128) === 0) expectedLen = 1;
+  else if ((lead & 224) === 192) expectedLen = 2;
+  else if ((lead & 240) === 224) expectedLen = 3;
+  else if ((lead & 248) === 240) expectedLen = 4;
+  else return i > 0 ? buf.subarray(0, i) : buf;
+  if (buf.length - i < expectedLen) {
+    return i > 0 ? buf.subarray(0, i) : buf;
+  }
+  return buf;
+}
+function extractEntryPreview(entry, maxChars) {
+  if (!entry || typeof entry !== "object") return { truncated: false };
+  const record = entry;
+  let rawText = "";
+  let toolCallId;
+  let parentToolCallId;
+  let groupKey;
+  if (record.type === "message" && record.message && typeof record.message === "object") {
+    const msg = record.message;
+    if (typeof msg.toolCallId === "string") toolCallId = msg.toolCallId;
+    if (typeof msg.parentToolCallId === "string") parentToolCallId = msg.parentToolCallId;
+    if (toolCallId) groupKey = parentToolCallId ?? toolCallId;
+    const content = msg.content;
+    if (typeof content === "string") {
+      rawText = content;
+    } else if (Array.isArray(content)) {
+      const parts = [];
+      for (const block of content) {
+        if (!block || typeof block !== "object") continue;
+        const b = block;
+        if (b.type === "text" && typeof b.text === "string") parts.push(b.text);
+        else if (b.type === "thinking" && typeof b.thinking === "string") parts.push(b.thinking);
+        else if (b.type === "toolCall") {
+          if (!toolCallId && typeof b.id === "string") {
+            toolCallId = b.id;
+            groupKey ??= b.id;
+          }
+          parts.push(`[tool:${String(b.name ?? "unknown")}]`);
+        }
+      }
+      rawText = parts.join("\n");
+    }
+  } else if (record.type === "compaction" || record.type === "branch_summary") {
+    if (typeof record.summary === "string") rawText = record.summary;
+  } else if (record.type === "custom_message") {
+    if (typeof record.content === "string") rawText = record.content;
+  }
+  if (rawText.length > maxChars) {
+    return {
+      previewText: rawText.slice(0, maxChars),
+      ...toolCallId ? { toolCallId } : {},
+      ...parentToolCallId ? { parentToolCallId } : {},
+      ...groupKey ? { groupKey } : {},
+      truncated: true
+    };
+  }
+  return {
+    ...rawText.length > 0 ? { previewText: rawText } : {},
+    ...toolCallId ? { toolCallId } : {},
+    ...parentToolCallId ? { parentToolCallId } : {},
+    ...groupKey ? { groupKey } : {},
+    truncated: false
+  };
+}
+function extractBodyText(entry, blockId) {
+  if (!entry || typeof entry !== "object") return "";
+  const record = entry;
+  if (blockId && record.type === "message" && record.message && typeof record.message === "object") {
+    const content = record.message.content;
+    if (Array.isArray(content)) {
+      const idx = Number(blockId);
+      if (Number.isInteger(idx) && idx >= 0 && idx < content.length) {
+        const block = content[idx];
+        if (block && typeof block.text === "string") return block.text;
+        if (block && typeof block.thinking === "string") return block.thinking;
+        return JSON.stringify(block);
+      }
+      for (const block of content) {
+        if (block && typeof block === "object" && block.id === blockId) {
+          return JSON.stringify(block);
+        }
+      }
+    }
+  }
+  return JSON.stringify(entry);
+}
+var HistoryViewService = class {
+  source;
+  connectionId;
+  maxWalkSteps;
+  maxInlineEntryBytes;
+  maxPreviewChars;
+  isVisibleCustomType;
+  getHighWaterSeq;
+  getActiveRunIds;
+  storeGeneration = 1;
+  branchViewEpoch = 1;
+  projectionRev = 1;
+  constructor(source, options) {
+    this.source = source;
+    this.connectionId = options.connectionId;
+    this.maxWalkSteps = options.maxWalkSteps ?? DEFAULT_MAX_WALK_STEPS;
+    this.maxInlineEntryBytes = options.maxInlineEntryBytes ?? DEFAULT_MAX_INLINE_ENTRY_BYTES;
+    this.maxPreviewChars = options.maxPreviewChars ?? DEFAULT_MAX_PREVIEW_CHARS;
+    this.isVisibleCustomType = options.isVisibleCustomType ?? (() => false);
+    this.getHighWaterSeq = options.getHighWaterSeq ?? (() => 0);
+    this.getActiveRunIds = options.getActiveRunIds ?? (() => []);
+  }
+  replaceSessionSource(source) {
+    this.source = source;
+    this.storeGeneration++;
+    this.branchViewEpoch++;
+    this.projectionRev++;
+    return this.currentSnapshotKey("chat");
+  }
+  bumpStoreGeneration() {
+    this.storeGeneration++;
+  }
+  bumpBranchViewEpoch() {
+    this.branchViewEpoch++;
+  }
+  bumpProjectionRev() {
+    this.projectionRev++;
+  }
+  effectiveStoreGeneration() {
+    return this.source.getStoreGeneration ? this.source.getStoreGeneration() + this.storeGeneration : this.storeGeneration;
+  }
+  effectiveBranchViewEpoch() {
+    return this.source.getBranchViewEpoch ? this.source.getBranchViewEpoch() + this.branchViewEpoch : this.branchViewEpoch;
+  }
+  currentSnapshotKey(viewKind = "chat", leafOverride) {
+    return {
+      connectionId: this.connectionId,
+      sessionId: this.source.getSessionId(),
+      storeGeneration: this.effectiveStoreGeneration(),
+      branchViewEpoch: this.effectiveBranchViewEpoch(),
+      snapshotLeafId: leafOverride !== void 0 ? leafOverride : this.source.getLeafId(),
+      viewKind,
+      projectionRev: this.projectionRev
+    };
+  }
+  /** Validates K; pure tail appends keep older frozen snapshotLeafIds valid on the same branch epoch. */
+  isSnapshotValid(key) {
+    if (key.connectionId !== this.connectionId) return false;
+    if (key.sessionId !== this.source.getSessionId()) return false;
+    if (key.storeGeneration !== this.effectiveStoreGeneration()) return false;
+    if (key.branchViewEpoch !== this.effectiveBranchViewEpoch()) return false;
+    if (key.projectionRev !== this.projectionRev) return false;
+    if (key.snapshotLeafId !== null && !this.source.getEntryMetadata(key.snapshotLeafId)) return false;
+    return true;
+  }
+  projectedSequence(viewKind, snapshotLeafId) {
+    if (viewKind === "tree") {
+      return [...this.source.getEntriesMetadata()];
+    }
+    const branch = this.source.getBranchMetadata(snapshotLeafId);
+    if (viewKind === "branch") return [...branch];
+    return selectCompactionAwareBranch(branch);
+  }
+  isVisibleInView(meta, index, viewKind) {
+    if (viewKind === "branch" || viewKind === "tree") return true;
+    if (viewKind === "model_projection") {
+      return meta.type === "message" || meta.type === "custom_message" || meta.type === "branch_summary" || meta.type === "compaction" && index === 0;
+    }
+    return isChatVisibleMetadata(meta, index, this.isVisibleCustomType);
+  }
+  materializeItem(meta) {
+    const rawBytes = this.source.getRawLineByteLength?.(meta.id);
+    if (rawBytes !== void 0 && rawBytes > this.maxInlineEntryBytes) {
+      const item2 = {
+        entryId: meta.id,
+        parentId: meta.parentId,
+        entryType: meta.type,
+        ...meta.message?.role ? { role: meta.message.role } : {},
+        timestamp: meta.timestamp,
+        ...meta.customType ? { customType: meta.customType } : {},
+        truncated: true,
+        oversized: true,
+        rawBytes,
+        bodyRef: { entryId: meta.id, totalBytes: rawBytes }
+      };
+      return { item: item2, itemBytes: estimateUtf8Bytes(item2) };
+    }
+    const fullEntry = this.source.getEntryForScan(meta.id);
+    const measuredBytes = rawBytes ?? estimateUtf8Bytes(fullEntry);
+    const preview = extractEntryPreview(fullEntry, this.maxPreviewChars);
+    const oversized = measuredBytes > this.maxInlineEntryBytes;
+    const includeFullBody = !oversized;
+    const item = {
+      entryId: meta.id,
+      parentId: meta.parentId,
+      entryType: meta.type,
+      ...meta.message?.role ? { role: meta.message.role } : {},
+      timestamp: meta.timestamp,
+      ...meta.customType ? { customType: meta.customType } : {},
+      ...preview.toolCallId ? { toolCallId: preview.toolCallId } : {},
+      ...preview.parentToolCallId ? { parentToolCallId: preview.parentToolCallId } : {},
+      ...preview.groupKey ? { groupKey: preview.groupKey } : {},
+      ...preview.previewText !== void 0 ? { previewText: preview.previewText } : {},
+      truncated: preview.truncated || !includeFullBody,
+      oversized,
+      rawBytes: measuredBytes,
+      ...!includeFullBody || preview.truncated ? { bodyRef: { entryId: meta.id, totalBytes: measuredBytes } } : {},
+      ...includeFullBody ? { body: fullEntry } : {}
+    };
+    return { item, itemBytes: estimateUtf8Bytes(item) };
+  }
+  emptyStalePage(snapshot, viewportGeneration) {
+    return {
+      snapshot,
+      items: [],
+      hasMoreOlder: false,
+      hasMoreNewer: false,
+      highWaterSeq: this.getHighWaterSeq(),
+      activeRunIds: this.getActiveRunIds(),
+      skippedHidden: 0,
+      budgetExhausted: false,
+      stale: true,
+      viewportGeneration
+    };
+  }
+  readBackwardSlice(snapshot, sequence, startIdxInclusive, maxItemsInput, maxBytesInput, viewportGeneration) {
+    const maxItems = Math.min(Math.max(1, maxItemsInput || DEFAULT_MAX_PAGE_ITEMS), DEFAULT_MAX_PAGE_ITEMS);
+    const maxBytes = Math.min(Math.max(1024, maxBytesInput || DEFAULT_MAX_PAGE_BYTES), DEFAULT_MAX_PAGE_BYTES);
+    const collected = [];
+    let usedBytes = 0;
+    let steps = 0;
+    let skippedHidden = 0;
+    let budgetExhausted = false;
+    let cursorIdx = startIdxInclusive;
+    let newestIncludedIdx;
+    while (cursorIdx >= 0 && collected.length < maxItems) {
+      if (steps >= this.maxWalkSteps) {
+        budgetExhausted = true;
+        break;
+      }
+      steps++;
+      const meta = sequence[cursorIdx];
+      if (!this.isVisibleInView(meta, cursorIdx, snapshot.viewKind)) {
+        skippedHidden++;
+        cursorIdx--;
+        continue;
+      }
+      const { item, itemBytes } = this.materializeItem(meta);
+      if (collected.length > 0 && usedBytes + itemBytes > maxBytes) {
+        break;
+      }
+      collected.push(item);
+      usedBytes += itemBytes;
+      newestIncludedIdx ??= cursorIdx;
+      cursorIdx--;
+      if (usedBytes >= maxBytes) break;
+    }
+    collected.reverse();
+    const hasMoreOlder = cursorIdx >= 0;
+    const hasMoreNewer = newestIncludedIdx !== void 0 ? newestIncludedIdx < sequence.length - 1 : startIdxInclusive < sequence.length - 1;
+    const olderCursor = hasMoreOlder ? encodeCursor({
+      s: snapshot.sessionId,
+      g: snapshot.storeGeneration,
+      e: snapshot.branchViewEpoch,
+      p: snapshot.projectionRev,
+      v: snapshot.viewKind,
+      l: snapshot.snapshotLeafId,
+      anchorId: sequence[cursorIdx].id,
+      idx: cursorIdx
+    }) : void 0;
+    const newerIdx = newestIncludedIdx !== void 0 ? newestIncludedIdx + 1 : startIdxInclusive + 1;
+    const newerCursor = hasMoreNewer && newerIdx < sequence.length ? encodeCursor({
+      s: snapshot.sessionId,
+      g: snapshot.storeGeneration,
+      e: snapshot.branchViewEpoch,
+      p: snapshot.projectionRev,
+      v: snapshot.viewKind,
+      l: snapshot.snapshotLeafId,
+      anchorId: sequence[newerIdx].id,
+      idx: newerIdx
+    }) : void 0;
+    return {
+      snapshot,
+      items: collected,
+      ...olderCursor ? { olderCursor } : {},
+      ...newerCursor ? { newerCursor } : {},
+      hasMoreOlder,
+      hasMoreNewer,
+      highWaterSeq: this.getHighWaterSeq(),
+      activeRunIds: this.getActiveRunIds(),
+      skippedHidden,
+      budgetExhausted,
+      stale: false,
+      viewportGeneration
+    };
+  }
+  open(req) {
+    const viewportGeneration = req.viewportGeneration ?? 0;
+    const snapshot = this.currentSnapshotKey(req.viewKind);
+    const sequence = this.projectedSequence(req.viewKind, snapshot.snapshotLeafId);
+    if (sequence.length === 0) {
+      return {
+        snapshot,
+        items: [],
+        hasMoreOlder: false,
+        hasMoreNewer: false,
+        highWaterSeq: this.getHighWaterSeq(),
+        activeRunIds: this.getActiveRunIds(),
+        skippedHidden: 0,
+        budgetExhausted: false,
+        stale: false,
+        viewportGeneration
+      };
+    }
+    let startIdx = sequence.length - 1;
+    if (req.anchorEntryId) {
+      const found = sequence.findIndex((entry) => entry.id === req.anchorEntryId);
+      if (found >= 0) startIdx = found;
+    }
+    return this.readBackwardSlice(snapshot, sequence, startIdx, req.maxItems, req.maxBytes, viewportGeneration);
+  }
+  before(req) {
+    const viewportGeneration = req.viewportGeneration ?? 0;
+    if (!this.isSnapshotValid(req.snapshot)) {
+      return this.emptyStalePage(req.snapshot, viewportGeneration);
+    }
+    const decoded = decodeCursor(req.cursor);
+    if (!decoded || decoded.s !== req.snapshot.sessionId || decoded.g !== req.snapshot.storeGeneration || decoded.e !== req.snapshot.branchViewEpoch || decoded.p !== req.snapshot.projectionRev || decoded.v !== req.snapshot.viewKind || decoded.l !== req.snapshot.snapshotLeafId) {
+      return this.emptyStalePage(req.snapshot, viewportGeneration);
+    }
+    const sequence = this.projectedSequence(req.snapshot.viewKind, req.snapshot.snapshotLeafId);
+    if (decoded.idx < 0 || decoded.idx >= sequence.length || sequence[decoded.idx].id !== decoded.anchorId) {
+      return this.emptyStalePage(req.snapshot, viewportGeneration);
+    }
+    return this.readBackwardSlice(req.snapshot, sequence, decoded.idx, req.maxItems, req.maxBytes, viewportGeneration);
+  }
+  after(req) {
+    const viewportGeneration = req.viewportGeneration ?? 0;
+    if (!this.isSnapshotValid(req.snapshot)) {
+      return this.emptyStalePage(req.snapshot, viewportGeneration);
+    }
+    const decoded = decodeCursor(req.cursor);
+    if (!decoded || decoded.s !== req.snapshot.sessionId || decoded.g !== req.snapshot.storeGeneration || decoded.e !== req.snapshot.branchViewEpoch || decoded.p !== req.snapshot.projectionRev || decoded.v !== req.snapshot.viewKind || decoded.l !== req.snapshot.snapshotLeafId) {
+      return this.emptyStalePage(req.snapshot, viewportGeneration);
+    }
+    const sequence = this.projectedSequence(req.snapshot.viewKind, req.snapshot.snapshotLeafId);
+    if (decoded.idx < 0 || decoded.idx >= sequence.length || sequence[decoded.idx].id !== decoded.anchorId) {
+      return this.emptyStalePage(req.snapshot, viewportGeneration);
+    }
+    const maxItems = Math.min(Math.max(1, req.maxItems || DEFAULT_MAX_PAGE_ITEMS), DEFAULT_MAX_PAGE_ITEMS);
+    const maxBytes = Math.min(Math.max(1024, req.maxBytes || DEFAULT_MAX_PAGE_BYTES), DEFAULT_MAX_PAGE_BYTES);
+    const items = [];
+    let usedBytes = 0;
+    let steps = 0;
+    let skippedHidden = 0;
+    let budgetExhausted = false;
+    let cursorIdx = decoded.idx;
+    let firstIncludedIdx;
+    while (cursorIdx < sequence.length && items.length < maxItems) {
+      if (steps >= this.maxWalkSteps) {
+        budgetExhausted = true;
+        break;
+      }
+      steps++;
+      const meta = sequence[cursorIdx];
+      if (!this.isVisibleInView(meta, cursorIdx, req.snapshot.viewKind)) {
+        skippedHidden++;
+        cursorIdx++;
+        continue;
+      }
+      const { item, itemBytes } = this.materializeItem(meta);
+      if (items.length > 0 && usedBytes + itemBytes > maxBytes) break;
+      items.push(item);
+      usedBytes += itemBytes;
+      firstIncludedIdx ??= cursorIdx;
+      cursorIdx++;
+      if (usedBytes >= maxBytes) break;
+    }
+    const hasMoreNewer = cursorIdx < sequence.length;
+    const olderIdx = (firstIncludedIdx ?? decoded.idx) - 1;
+    const hasMoreOlder = olderIdx >= 0;
+    const olderCursor = hasMoreOlder ? encodeCursor({
+      s: req.snapshot.sessionId,
+      g: req.snapshot.storeGeneration,
+      e: req.snapshot.branchViewEpoch,
+      p: req.snapshot.projectionRev,
+      v: req.snapshot.viewKind,
+      l: req.snapshot.snapshotLeafId,
+      anchorId: sequence[olderIdx].id,
+      idx: olderIdx
+    }) : void 0;
+    const newerCursor = hasMoreNewer ? encodeCursor({
+      s: req.snapshot.sessionId,
+      g: req.snapshot.storeGeneration,
+      e: req.snapshot.branchViewEpoch,
+      p: req.snapshot.projectionRev,
+      v: req.snapshot.viewKind,
+      l: req.snapshot.snapshotLeafId,
+      anchorId: sequence[cursorIdx].id,
+      idx: cursorIdx
+    }) : void 0;
+    return {
+      snapshot: req.snapshot,
+      items,
+      ...olderCursor ? { olderCursor } : {},
+      ...newerCursor ? { newerCursor } : {},
+      hasMoreOlder,
+      hasMoreNewer,
+      highWaterSeq: this.getHighWaterSeq(),
+      activeRunIds: this.getActiveRunIds(),
+      skippedHidden,
+      budgetExhausted,
+      stale: false,
+      viewportGeneration
+    };
+  }
+  readBodyPart(req) {
+    if (!this.isSnapshotValid(req.snapshot)) {
+      throw new Error("SnapshotKey is stale; re-open history view before reading body parts");
+    }
+    const maxBytes = Math.min(Math.max(4, Math.floor(req.maxBytes || DEFAULT_MAX_PAGE_BYTES)), DEFAULT_MAX_PAGE_BYTES);
+    const byteOffset = Math.max(0, Math.floor(req.byteOffset));
+    const rawBytes = this.source.getRawLineByteLength?.(req.entryId);
+    if (!req.blockId && rawBytes !== void 0 && rawBytes > this.maxInlineEntryBytes && this.source.readRawLineSlice) {
+      const slice = this.source.readRawLineSlice(req.entryId, byteOffset, maxBytes);
+      if (slice) {
+        const trimmed2 = trimIncompleteUtf8Tail(slice.bytes, slice.eof);
+        const eof2 = byteOffset + trimmed2.length >= slice.totalBytes;
+        return {
+          entryId: req.entryId,
+          byteOffset,
+          totalBytes: slice.totalBytes,
+          text: trimmed2.toString("utf8"),
+          eof: eof2,
+          truncated: !eof2
+        };
+      }
+    }
+    const entry = this.source.getEntryForScan(req.entryId);
+    if (!entry) throw new Error(`Entry not found: ${req.entryId}`);
+    const fullBuf = Buffer.from(extractBodyText(entry, req.blockId), "utf8");
+    const totalBytes = fullBuf.length;
+    const clampedOffset = Math.min(byteOffset, totalBytes);
+    const rawEnd = Math.min(totalBytes, clampedOffset + maxBytes);
+    const trimmed = trimIncompleteUtf8Tail(fullBuf.subarray(clampedOffset, rawEnd), rawEnd >= totalBytes);
+    const text = trimmed.toString("utf8");
+    const eof = clampedOffset + trimmed.length >= totalBytes;
+    return {
+      entryId: req.entryId,
+      ...req.blockId !== void 0 ? { blockId: req.blockId } : {},
+      byteOffset: clampedOffset,
+      totalBytes,
+      text,
+      eof,
+      truncated: !eof
+    };
+  }
+  readTreeChildren(req) {
+    if (!this.isSnapshotValid(req.snapshot)) {
+      throw new Error("SnapshotKey is stale; re-open tree view");
+    }
+    const all = this.source.getEntriesMetadata();
+    const childCounts = /* @__PURE__ */ new Map();
+    const matching = [];
+    const targetParent = req.parentId ?? null;
+    for (const entry of all) {
+      if (entry.parentId !== null) {
+        childCounts.set(entry.parentId, (childCounts.get(entry.parentId) ?? 0) + 1);
+      }
+      if (entry.parentId === targetParent) matching.push(entry);
+    }
+    const startOffset = req.cursor ? Math.max(0, Number(req.cursor) || 0) : 0;
+    const limit = Math.min(Math.max(1, req.maxItems || DEFAULT_MAX_PAGE_ITEMS), DEFAULT_MAX_PAGE_ITEMS);
+    const slice = matching.slice(startOffset, startOffset + limit);
+    const items = slice.map((meta) => ({
+      entryId: meta.id,
+      parentId: meta.parentId,
+      entryType: meta.type,
+      ...meta.message?.role ? { role: meta.message.role } : {},
+      timestamp: meta.timestamp,
+      ...this.source.getLabel?.(meta.id) ? { label: this.source.getLabel(meta.id) } : {},
+      childCount: childCounts.get(meta.id) ?? 0
+    }));
+    const nextOffset = startOffset + slice.length;
+    const hasMore = nextOffset < matching.length;
+    return {
+      snapshot: req.snapshot,
+      items,
+      ...hasMore ? { nextCursor: String(nextOffset) } : {},
+      hasMore
+    };
+  }
+};
+
+// src/tui-host/metis-bridges/native-hook.ts
+var METIS_BRIDGE_REGISTRY_SYMBOL = /* @__PURE__ */ Symbol.for("metis-pi.native-bridge-registry.v1");
+var NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL = /* @__PURE__ */ Symbol.for("metis-pi.native-ui-host-active-count.v1");
+function acquireNativeUiHostLease() {
+  const store = globalThis;
+  const current = typeof store[NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL] === "number" ? store[NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL] : 0;
+  store[NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL] = current + 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const count = typeof store[NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL] === "number" ? store[NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL] : 0;
+    store[NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL] = Math.max(0, count - 1);
+  };
+}
+
+// src/tui-host/metis-bridges/registry.ts
+var StaleViewActionError = class extends Error {
+  code = "STALE_GENERATION";
+  constructor(target, received, expected) {
+    super(`Stale action for "${target}": generation ${received} !== active ${expected}`);
+    this.name = "StaleViewActionError";
+  }
+};
+var MetisBridgeRegistry = class {
+  bridges = /* @__PURE__ */ new Map();
+  actionHandlers = /* @__PURE__ */ new Map();
+  cancellableOps = /* @__PURE__ */ new Map();
+  completionProviders = /* @__PURE__ */ new Map();
+  host;
+  constructor(options) {
+    this.host = {
+      ui: options.ui,
+      openView: (kind, title, state, viewId) => options.ui.openView(kind, title, state, viewId),
+      patchView: (viewId, patch) => options.ui.patchView(viewId, patch),
+      closeView: (viewId, reason) => options.ui.closeView(viewId, reason),
+      getViewGeneration: (viewId) => options.getViewGeneration(viewId),
+      openDecision: (payload, opts) => options.ui.openDecision(payload, opts),
+      setStatus: (key, text) => options.ui.setStatus(key, text),
+      setWidget: (key, lines, placement) => options.ui.setWidget(key, lines, placement ? { placement } : void 0),
+      setWorking: (visible, message, hiddenThinkingLabel) => options.setWorking(visible, message, hiddenThinkingLabel),
+      notify: (level, message) => options.ui.notify(message, level),
+      emitStreamStarted: (payload) => options.emitStreamStarted(payload),
+      emitBlockDelta: (payload) => options.emitBlockDelta(payload),
+      emitToolStarted: (payload) => options.emitToolStarted(payload),
+      emitToolPreview: (payload) => options.emitToolPreview(payload),
+      emitToolFinished: (payload) => options.emitToolFinished(payload),
+      emitRunSettled: (payload) => options.emitRunSettled(payload),
+      registerActionHandler: (target, handler) => this.registerActionHandler(target, handler),
+      registerCancellableOp: (opId, onCancel) => this.registerCancellableOp(opId, onCancel),
+      registerCompletionProvider: (provider) => this.registerCompletionProvider(provider),
+      getSessionEpoch: () => options.getSessionEpoch()
+    };
+  }
+  register(bridge) {
+    const previous = this.bridges.get(bridge.id);
+    if (previous && previous !== bridge) {
+      void previous.dispose?.("replaced");
+    }
+    this.bridges.set(bridge.id, bridge);
+    bridge.attach(this.host);
+    return () => {
+      if (this.bridges.get(bridge.id) === bridge) {
+        this.bridges.delete(bridge.id);
+        void bridge.dispose?.("unregistered");
+      }
+    };
+  }
+  get(id) {
+    return this.bridges.get(id);
+  }
+  listBridgeIds() {
+    return [...this.bridges.keys()];
+  }
+  registerActionHandler(target, handler) {
+    this.actionHandlers.set(target, handler);
+    return () => {
+      if (this.actionHandlers.get(target) === handler) {
+        this.actionHandlers.delete(target);
+      }
+    };
+  }
+  registerCancellableOp(opId, onCancel) {
+    this.cancellableOps.set(opId, onCancel);
+    return () => {
+      if (this.cancellableOps.get(opId) === onCancel) {
+        this.cancellableOps.delete(opId);
+      }
+    };
+  }
+  registerCompletionProvider(provider) {
+    this.completionProviders.set(provider.id, provider);
+    return () => {
+      if (this.completionProviders.get(provider.id) === provider) {
+        this.completionProviders.delete(provider.id);
+      }
+    };
+  }
+  hasCompletionProviders() {
+    return this.completionProviders.size > 0;
+  }
+  get activeCancellableOpIds() {
+    return [...this.cancellableOps.keys()];
+  }
+  async dispatchAction(action, signal) {
+    const handler = this.actionHandlers.get(action.target);
+    if (!handler) return { handled: false };
+    const currentGeneration = this.host.getViewGeneration(action.target);
+    if (currentGeneration !== void 0 && action.generation > 0 && action.generation !== currentGeneration) {
+      throw new StaleViewActionError(action.target, action.generation, currentGeneration);
+    }
+    const result = await handler(action, { signal, currentGeneration });
+    return { handled: true, result };
+  }
+  async cancelOp(opId, reason = "cancelled") {
+    const handler = this.cancellableOps.get(opId);
+    if (!handler) return false;
+    this.cancellableOps.delete(opId);
+    await handler(reason);
+    return true;
+  }
+  async queryCompletions(query, signal, fallback) {
+    const providers = [...this.completionProviders.values()].sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0));
+    for (const provider of providers) {
+      if (signal.aborted) break;
+      const result = await provider.query(query, signal);
+      if (signal.aborted) break;
+      if (result && result.items.length > 0) return result;
+    }
+    if (!signal.aborted && fallback) {
+      return fallback(query, signal);
+    }
+    return {
+      draftRev: query.draftRev,
+      coordUnit: query.coordUnit,
+      replaceStart: query.cursor,
+      replaceEnd: query.cursor,
+      items: []
+    };
+  }
+  async onSessionTransition(reason) {
+    for (const [opId, handler] of [...this.cancellableOps.entries()]) {
+      this.cancellableOps.delete(opId);
+      try {
+        await handler(reason);
+      } catch {
+      }
+    }
+    for (const bridge of this.bridges.values()) {
+      try {
+        await bridge.onSessionTransition?.(reason);
+      } catch {
+      }
+    }
+  }
+  async dispose(reason) {
+    await this.onSessionTransition(reason);
+    for (const bridge of [...this.bridges.values()]) {
+      try {
+        await bridge.dispose?.(reason);
+      } catch {
+      }
+    }
+    this.bridges.clear();
+    this.actionHandlers.clear();
+    this.cancellableOps.clear();
+    this.completionProviders.clear();
+  }
+};
+
+// src/tui-host/native-ui-context.ts
+import { randomUUID } from "node:crypto";
+var NATIVE_UI_CAPABILITIES = ["dialogs", "forms", "actions", "completions", "views"];
+var NativeUiUnsupportedError = class extends Error {
+  code = "NATIVE_UI_UNSUPPORTED";
+  mode = "native-ui";
+  method;
+  constructor(method, detail) {
+    super(
+      `Extension UI method "${method}" is not supported in mode "native-ui"` + (detail ? `: ${detail}` : "; use standard dialogs/widgets or run classic pi")
+    );
+    this.name = "NativeUiUnsupportedError";
+    this.method = method;
+  }
+};
+var NativeUiController = class {
+  bridge;
+  pendingDecisions = /* @__PURE__ */ new Map();
+  pendingEditorReads = /* @__PURE__ */ new Map();
+  viewGenerations = /* @__PURE__ */ new Map();
+  workingVisible = true;
+  workingMessage;
+  hiddenThinkingLabel;
+  toolsExpanded = false;
+  context;
+  constructor(bridge) {
+    this.bridge = bridge;
+    this.context = this.buildContext();
+  }
+  handleDecisionReply(reply) {
+    const pending = this.pendingDecisions.get(reply.requestId);
+    if (!pending) return false;
+    this.pendingDecisions.delete(reply.requestId);
+    if (pending.timer) clearTimeout(pending.timer);
+    pending.cleanup?.();
+    pending.resolve(reply);
+    return true;
+  }
+  handleEditorReadReply(reply) {
+    const pending = this.pendingEditorReads.get(reply.requestId);
+    if (!pending) return false;
+    this.pendingEditorReads.delete(reply.requestId);
+    pending.cleanup?.();
+    pending.resolve(reply);
+    return true;
+  }
+  /** Fail-closed cancellation of all in-flight decisions and editor reads on disconnect or switch. */
+  cancelAllPending(reason) {
+    for (const [requestId, pending] of this.pendingDecisions) {
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.cleanup?.();
+      pending.resolve({ requestId, cancelled: true, confirmed: false });
+    }
+    this.pendingDecisions.clear();
+    for (const [requestId, pending] of this.pendingEditorReads) {
+      pending.cleanup?.();
+      pending.resolve({ requestId, draftRev: 0, text: "", cancelled: true });
+    }
+    this.pendingEditorReads.clear();
+    if (this.bridge.isConnected()) {
+      for (const viewId of this.viewGenerations.keys()) {
+        this.bridge.sendViewClose(viewId, reason);
+      }
+    }
+    this.viewGenerations.clear();
+  }
+  get pendingDecisionCount() {
+    return this.pendingDecisions.size;
+  }
+  getViewGeneration(viewId) {
+    return this.viewGenerations.get(viewId);
+  }
+  attachBridgeRegistry(symbol, registry) {
+    Object.defineProperty(this.context, symbol, {
+      value: registry,
+      configurable: true,
+      enumerable: false,
+      writable: false
+    });
+  }
+  setWorkingState(visible, message, hiddenThinkingLabel) {
+    this.workingVisible = visible;
+    this.workingMessage = message;
+    this.hiddenThinkingLabel = hiddenThinkingLabel;
+    this.bridge.sendWorking(this.workingVisible, this.workingMessage, this.hiddenThinkingLabel);
+  }
+  openDecisionInternal(spec, opts) {
+    const requestId = `dec-${randomUUID()}`;
+    if (!this.bridge.isConnected() || opts?.signal?.aborted) {
+      return Promise.resolve({ requestId, cancelled: true, confirmed: false });
+    }
+    const deadlineMs = opts?.timeout && opts.timeout > 0 ? Date.now() + opts.timeout : spec.deadlineMs;
+    const payload = {
+      ...spec,
+      requestId,
+      ...deadlineMs !== void 0 ? { deadlineMs } : {}
+    };
+    return new Promise((resolve) => {
+      const entry = { resolve };
+      if (opts?.timeout && opts.timeout > 0) {
+        entry.timer = setTimeout(() => {
+          if (!this.pendingDecisions.delete(requestId)) return;
+          entry.cleanup?.();
+          if (this.bridge.isConnected()) {
+            this.bridge.sendDecisionDismiss({ requestId, reason: "timeout" });
+          }
+          resolve({ requestId, timedOut: true, cancelled: true, confirmed: false });
+        }, opts.timeout);
+      }
+      if (opts?.signal) {
+        const onAbort = () => {
+          if (!this.pendingDecisions.delete(requestId)) return;
+          if (entry.timer) clearTimeout(entry.timer);
+          if (this.bridge.isConnected()) {
+            this.bridge.sendDecisionDismiss({ requestId, reason: "aborted" });
+          }
+          resolve({ requestId, cancelled: true, confirmed: false });
+        };
+        opts.signal.addEventListener("abort", onAbort, { once: true });
+        entry.cleanup = () => opts.signal?.removeEventListener("abort", onAbort);
+      }
+      this.pendingDecisions.set(requestId, entry);
+      this.bridge.sendDecisionOpen(payload);
+    });
+  }
+  readEditorTextInternal(signal) {
+    const requestId = `ed-${randomUUID()}`;
+    if (!this.bridge.isConnected() || signal?.aborted) {
+      return Promise.resolve({ requestId, draftRev: 0, text: "", cancelled: true });
+    }
+    return new Promise((resolve) => {
+      const entry = { resolve };
+      if (signal) {
+        const onAbort = () => {
+          if (!this.pendingEditorReads.delete(requestId)) return;
+          resolve({ requestId, draftRev: 0, text: "", cancelled: true });
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        entry.cleanup = () => signal.removeEventListener("abort", onAbort);
+      }
+      this.pendingEditorReads.set(requestId, entry);
+      this.bridge.sendEditorReadText(requestId);
+    });
+  }
+  buildContext() {
+    return {
+      mode: "native-ui",
+      capabilities: NATIVE_UI_CAPABILITIES,
+      select: async (title, options, opts) => {
+        const reply = await this.openDecisionInternal(
+          {
+            kind: "select",
+            title,
+            options: options.map((label, idx) => ({ id: String(idx), label })),
+            blockedKind: opts?.blockedKind ?? "question",
+            cancellable: true
+          },
+          opts
+        );
+        if (reply.cancelled || reply.timedOut) return void 0;
+        if (reply.value !== void 0 && options.includes(reply.value)) return reply.value;
+        if (reply.choiceId !== void 0) {
+          const index = Number(reply.choiceId);
+          if (Number.isInteger(index) && index >= 0 && index < options.length) return options[index];
+          if (options.includes(reply.choiceId)) return reply.choiceId;
+        }
+        return void 0;
+      },
+      confirm: async (title, message, opts) => {
+        const reply = await this.openDecisionInternal(
+          {
+            kind: "confirm",
+            title,
+            message,
+            blockedKind: opts?.blockedKind ?? "permission",
+            cancellable: true
+          },
+          opts
+        );
+        if (reply.cancelled || reply.timedOut) return false;
+        return reply.confirmed === true;
+      },
+      input: async (title, placeholder, opts) => {
+        const reply = await this.openDecisionInternal(
+          {
+            kind: "input",
+            title,
+            ...placeholder !== void 0 ? { placeholder } : {},
+            blockedKind: opts?.blockedKind ?? "question",
+            cancellable: true
+          },
+          opts
+        );
+        return reply.cancelled || reply.timedOut ? void 0 : reply.value;
+      },
+      editor: async (title, prefill, opts) => {
+        const reply = await this.openDecisionInternal(
+          {
+            kind: "editor",
+            title,
+            ...prefill !== void 0 ? { prefill } : {},
+            blockedKind: opts?.blockedKind ?? "input",
+            cancellable: true
+          },
+          opts
+        );
+        return reply.cancelled || reply.timedOut ? void 0 : reply.value;
+      },
+      openDecision: (payload, opts) => this.openDecisionInternal(payload, opts),
+      openView: (kind, title, state, customId) => {
+        const viewId = customId ?? `view-${randomUUID()}`;
+        const generation = (this.viewGenerations.get(viewId) ?? 0) + 1;
+        this.viewGenerations.set(viewId, generation);
+        this.bridge.sendViewOpen(viewId, kind, title, generation, state);
+        return { viewId, generation };
+      },
+      patchView: (viewId, patch) => {
+        const generation = (this.viewGenerations.get(viewId) ?? 0) + 1;
+        this.viewGenerations.set(viewId, generation);
+        this.bridge.sendViewStatePatch(viewId, generation, patch);
+        return generation;
+      },
+      closeView: (viewId, reason) => {
+        this.viewGenerations.delete(viewId);
+        this.bridge.sendViewClose(viewId, reason);
+      },
+      notify: (message, type = "info") => {
+        this.bridge.sendNotify(type, message);
+      },
+      setStatus: (key, text) => {
+        this.bridge.sendStatus(key, text ?? null);
+      },
+      setWorkingMessage: (message) => {
+        this.workingMessage = message;
+        this.bridge.sendWorking(this.workingVisible, this.workingMessage, this.hiddenThinkingLabel);
+      },
+      setWorkingVisible: (visible) => {
+        this.workingVisible = visible;
+        this.bridge.sendWorking(this.workingVisible, this.workingMessage, this.hiddenThinkingLabel);
+      },
+      setWorkingIndicator: () => {
+      },
+      setHiddenThinkingLabel: (label) => {
+        this.hiddenThinkingLabel = label;
+        this.bridge.sendWorking(this.workingVisible, this.workingMessage, this.hiddenThinkingLabel);
+      },
+      setWidget: (key, content, options) => {
+        if (typeof content === "function") {
+          throw new NativeUiUnsupportedError(
+            "setWidget(component)",
+            'only string[] widgets are supported in mode "native-ui"'
+          );
+        }
+        const placement = options?.placement === "belowEditor" ? "below_editor" : "above_editor";
+        this.bridge.sendWidget(key, content ?? null, placement);
+      },
+      setFooter: () => {
+        throw new NativeUiUnsupportedError("setFooter");
+      },
+      setHeader: () => {
+        throw new NativeUiUnsupportedError("setHeader");
+      },
+      setTitle: (title) => {
+        this.bridge.sendTitle(title);
+      },
+      custom: () => Promise.reject(new NativeUiUnsupportedError("custom")),
+      onTerminalInput: () => {
+        throw new NativeUiUnsupportedError("onTerminalInput");
+      },
+      pasteToEditor: (text) => {
+        this.bridge.sendEditorSetText(text, true);
+      },
+      setEditorText: (text) => {
+        this.bridge.sendEditorSetText(text, false);
+      },
+      getEditorText: () => "",
+      readEditorText: (signal) => this.readEditorTextInternal(signal),
+      addAutocompleteProvider: () => {
+        throw new NativeUiUnsupportedError("addAutocompleteProvider");
+      },
+      setEditorComponent: () => {
+        throw new NativeUiUnsupportedError("setEditorComponent");
+      },
+      getEditorComponent: () => void 0,
+      theme: void 0,
+      getAllThemes: () => [],
+      getTheme: () => void 0,
+      setTheme: () => ({ success: false, error: 'Theme rendering is owned by the native client in mode "native-ui"' }),
+      getToolsExpanded: () => this.toolsExpanded,
+      setToolsExpanded: (expanded) => {
+        this.toolsExpanded = expanded;
+      }
+    };
+  }
+};
+
+// src/tui-host/host-server.ts
+var MAX_TOOL_PREVIEW_CHARS = 4096;
+function summarizeBoundedPreview(value, explicitPreview, explicitBytes) {
+  if (explicitPreview !== void 0) {
+    const truncated = explicitPreview.length > MAX_TOOL_PREVIEW_CHARS;
+    const previewText = truncated ? explicitPreview.slice(0, MAX_TOOL_PREVIEW_CHARS) : explicitPreview;
+    return {
+      previewText,
+      truncated,
+      totalBytes: explicitBytes ?? Buffer.byteLength(explicitPreview, "utf8")
+    };
+  }
+  if (typeof value === "string") {
+    const totalBytes = explicitBytes ?? Buffer.byteLength(value, "utf8");
+    const truncated = value.length > MAX_TOOL_PREVIEW_CHARS;
+    return {
+      previewText: truncated ? value.slice(0, MAX_TOOL_PREVIEW_CHARS) : value,
+      truncated,
+      totalBytes
+    };
+  }
+  if (value && typeof value === "object" && "content" in value && Array.isArray(value.content)) {
+    const blocks = value.content;
+    let out = "";
+    let totalBytes = 0;
+    let truncated = false;
+    for (const block of blocks) {
+      if (!block || typeof block !== "object") continue;
+      const text = block.text;
+      if (typeof text !== "string") continue;
+      totalBytes += Buffer.byteLength(text, "utf8");
+      if (out.length < MAX_TOOL_PREVIEW_CHARS) {
+        const room = MAX_TOOL_PREVIEW_CHARS - out.length;
+        if (text.length > room) {
+          out += text.slice(0, room);
+          truncated = true;
+        } else {
+          out += text;
+        }
+      } else {
+        truncated = true;
+      }
+    }
+    return { previewText: out, truncated, totalBytes: explicitBytes ?? totalBytes };
+  }
+  return { previewText: "", truncated: false, totalBytes: explicitBytes ?? 0 };
+}
+var NativeHostServer = class {
+  connectionId;
+  bootId;
+  limits;
+  uiController;
+  bridges;
+  release;
+  transport;
+  bootstrapFn;
+  historyOptions;
+  seq = 0;
+  sessionEpoch = 0;
+  negotiated = false;
+  disposed = false;
+  readerAttached = false;
+  bootstrapStarted = false;
+  ackedSeqByLane = /* @__PURE__ */ new Map();
+  activeRunId;
+  activeRunTurns = 0;
+  activeRunMessages = 0;
+  activeRunToolResults = 0;
+  partByteOffsets = /* @__PURE__ */ new Map();
+  inflightRequests = /* @__PURE__ */ new Map();
+  pendingBootDecisions = /* @__PURE__ */ new Map();
+  consumedBootRequestIds = /* @__PURE__ */ new Set();
+  switchQueue = Promise.resolve();
+  session;
+  historyView;
+  unsubscribeSession;
+  unsubscribeEntryLink;
+  releaseNativeHostLease;
+  constructor(options) {
+    this.releaseNativeHostLease = acquireNativeUiHostLease();
+    this.connectionId = `conn-${randomUUID2()}`;
+    this.bootId = `boot-${randomUUID2()}`;
+    this.release = options.release;
+    this.transport = options.transport;
+    this.bootstrapFn = options.bootstrap;
+    this.limits = { ...defaultWireLimits(), ...options.limits ?? {} };
+    this.historyOptions = {
+      maxWalkSteps: options.maxWalkSteps,
+      maxInlineEntryBytes: options.maxInlineEntryBytes,
+      isVisibleCustomType: options.isVisibleCustomType
+    };
+    this.uiController = new NativeUiController({
+      isConnected: () => this.transport.isConnected && !this.disposed,
+      sendDecisionOpen: (payload) => this.emit("control", "decision.open", payload),
+      sendDecisionDismiss: (payload) => this.emit("control", "decision.dismiss", payload),
+      sendEditorReadText: (requestId) => this.emit("control", "editor.read_text", { requestId }),
+      sendEditorSetText: (text, paste) => this.emit("control", "editor.set_text", { text, paste }),
+      sendNotify: (level, message) => this.emit("control", "notify", { level, message }),
+      sendStatus: (key, text) => this.emit("control", "status", { key, text }),
+      sendWidget: (key, lines, placement) => this.emit("control", "widget", { key, lines, placement }),
+      sendWorking: (visible, message, hiddenThinkingLabel) => this.emit("control", "working", {
+        visible,
+        ...message !== void 0 ? { message } : {},
+        ...hiddenThinkingLabel !== void 0 ? { hiddenThinkingLabel } : {}
+      }),
+      sendTitle: (title) => this.emit("control", "title", { title }),
+      sendViewOpen: (viewId, kind, title, generation, state) => this.emit("control", "view.open", { viewId, kind, title, generation, state }),
+      sendViewStatePatch: (viewId, generation, patch) => this.emit("control", "view.state_patch", { viewId, generation, patch }),
+      sendViewClose: (viewId, reason) => this.emit("control", "view.close", { viewId, ...reason !== void 0 ? { reason } : {} })
+    });
+    this.bridges = new MetisBridgeRegistry({
+      ui: this.uiController.context,
+      getViewGeneration: (viewId) => this.uiController.getViewGeneration(viewId),
+      getSessionEpoch: () => this.sessionEpoch,
+      setWorking: (visible, message, hiddenThinkingLabel) => this.uiController.setWorkingState(visible, message, hiddenThinkingLabel),
+      emitStreamStarted: (payload) => this.emit("data", "run.started", payload),
+      emitBlockDelta: (payload) => this.emit("data", "block.delta", payload),
+      emitToolStarted: (payload) => this.emit("data", "tool.started", payload),
+      emitToolPreview: (payload) => this.emit("data", "tool.preview", payload),
+      emitToolFinished: (payload) => this.emit("data", "tool.finished", payload),
+      emitRunSettled: (payload) => this.emit("control", "run.settled", payload)
+    });
+    this.uiController.attachBridgeRegistry(METIS_BRIDGE_REGISTRY_SYMBOL, this.bridges);
+    for (const bridge of options.bridges ?? []) {
+      this.bridges.register(bridge);
+    }
+    this.attachTransport();
+  }
+  get isReaderAttached() {
+    return this.readerAttached;
+  }
+  get currentHistoryView() {
+    return this.historyView;
+  }
+  get currentSnapshot() {
+    return this.historyView?.currentSnapshotKey("chat");
+  }
+  getAckedSeq(lane) {
+    return this.ackedSeqByLane.get(lane) ?? 0;
+  }
+  attachTransport() {
+    if (this.readerAttached) return;
+    this.readerAttached = true;
+    this.transport.setCallbacks({
+      onFrame: (frame) => this.handleIncomingFrame(frame),
+      onProtocolError: () => {
+        void this.shutdown("protocol_error");
+      },
+      onDisconnect: (reason) => {
+        void this.shutdown(reason);
+      }
+    });
+  }
+  nextSeq() {
+    this.seq += 1;
+    return this.seq;
+  }
+  emit(lane, type, payload, id) {
+    if (this.disposed) return;
+    const env = {
+      v: PROTOCOL_MAJOR,
+      lane,
+      seq: this.nextSeq(),
+      ...id !== void 0 ? { id } : {},
+      type,
+      payload
+    };
+    this.transport.sendEnvelope(env, this.historyView?.currentSnapshotKey("chat"));
+  }
+  sendResponse(requestId, ok, result, error) {
+    this.emit("control", "response", {
+      requestId,
+      ok,
+      ...result !== void 0 ? { result } : {},
+      ...error !== void 0 ? { error } : {}
+    });
+  }
+  /** Requests a pre-session bootstrap decision bound to canonical cwd + bootId + one-shot requestId. */
+  requestBootDecision(req) {
+    const requestId = `boot-dec-${randomUUID2()}`;
+    const canonicalCwd = path.resolve(req.cwd);
+    if (this.disposed || !this.transport.isConnected) {
+      return Promise.resolve({ accepted: false, cancelled: true, timedOut: false, reason: "disconnected" });
+    }
+    const deadlineMs = req.deadlineMs ?? (req.timeoutMs ? Date.now() + req.timeoutMs : void 0);
+    return new Promise((resolve) => {
+      const entry = {
+        requestId,
+        bootId: this.bootId,
+        canonicalCwd,
+        allowedChoiceIds: new Set(req.options.map((opt) => opt.id)),
+        resolve
+      };
+      if (req.timeoutMs && req.timeoutMs > 0) {
+        entry.timer = setTimeout(() => {
+          if (!this.pendingBootDecisions.delete(requestId)) return;
+          this.consumedBootRequestIds.add(requestId);
+          resolve({ accepted: false, cancelled: true, timedOut: true, reason: "timeout" });
+        }, req.timeoutMs);
+      }
+      this.pendingBootDecisions.set(requestId, entry);
+      this.emit("control", "boot.decision", {
+        requestId,
+        bootId: this.bootId,
+        kind: req.kind,
+        canonicalCwd,
+        title: req.title,
+        ...req.message !== void 0 ? { message: req.message } : {},
+        options: req.options,
+        ...deadlineMs !== void 0 ? { deadlineMs } : {},
+        blockedKind: req.blockedKind ?? (req.kind === "trust" ? "permission" : "question")
+      });
+    });
+  }
+  handleBootReply(reply) {
+    if (this.consumedBootRequestIds.has(reply.requestId)) return;
+    const pending = this.pendingBootDecisions.get(reply.requestId);
+    if (!pending) return;
+    const replyCwd = path.resolve(reply.canonicalCwd);
+    if (reply.bootId !== pending.bootId || replyCwd !== pending.canonicalCwd) {
+      this.pendingBootDecisions.delete(reply.requestId);
+      this.consumedBootRequestIds.add(reply.requestId);
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.resolve({ accepted: false, cancelled: true, timedOut: false, reason: "binding_mismatch" });
+      return;
+    }
+    this.pendingBootDecisions.delete(reply.requestId);
+    this.consumedBootRequestIds.add(reply.requestId);
+    if (pending.timer) clearTimeout(pending.timer);
+    if (reply.cancelled || !reply.choiceId) {
+      pending.resolve({
+        accepted: false,
+        cancelled: true,
+        timedOut: false,
+        ...reply.reason ? { reason: reply.reason } : {}
+      });
+      return;
+    }
+    if (!pending.allowedChoiceIds.has(reply.choiceId)) {
+      pending.resolve({ accepted: false, cancelled: true, timedOut: false, reason: "invalid_choice" });
+      return;
+    }
+    pending.resolve({ accepted: true, choiceId: reply.choiceId, cancelled: false, timedOut: false });
+  }
+  async handleIncomingFrame(frame) {
+    if (this.disposed) return;
+    if (frame.kind === "binary") return;
+    const env = frame.envelope;
+    switch (env.type) {
+      case "credit": {
+        const p = env.payload;
+        this.transport.grantCredit(p.lane, p.bytes);
+        return;
+      }
+      case "ack": {
+        const ack = env.payload;
+        const prev = this.ackedSeqByLane.get(ack.lane) ?? 0;
+        if (ack.throughSeq > prev) this.ackedSeqByLane.set(ack.lane, ack.throughSeq);
+        if (ack.lane === "data") this.transport.ackDataReset(ack.throughSeq);
+        return;
+      }
+      case "boot.reply": {
+        this.handleBootReply(env.payload);
+        return;
+      }
+      case "decision.reply": {
+        this.uiController.handleDecisionReply(env.payload);
+        return;
+      }
+      case "editor.read_text.reply": {
+        this.uiController.handleEditorReadReply(env.payload);
+        return;
+      }
+      case "op.cancel": {
+        const p = env.payload;
+        const reason = p.reason ?? "cancelled";
+        const controller2 = this.inflightRequests.get(p.targetRequestId);
+        controller2?.abort(new Error(reason));
+        const bridgeCancelled = await this.bridges.cancelOp(p.targetRequestId, reason);
+        if (env.id) this.sendResponse(env.id, true, { cancelled: controller2 !== void 0 || bridgeCancelled });
+        return;
+      }
+      case "turn.abort": {
+        const p = env.payload;
+        await this.session?.abort(p.targetRunId);
+        if (env.id) this.sendResponse(env.id, true, { aborted: true });
+        return;
+      }
+      case "hello": {
+        await this.handleHello(env.id, env.payload);
+        return;
+      }
+      default:
+        break;
+    }
+    if (!this.negotiated) {
+      if (env.id) {
+        this.sendResponse(env.id, false, void 0, {
+          code: "NOT_NEGOTIATED",
+          message: "Handshake required before sending session requests"
+        });
+      }
+      return;
+    }
+    if (!this.session || !this.historyView) {
+      if (env.id) {
+        this.sendResponse(env.id, false, void 0, {
+          code: "HOST_NOT_READY",
+          message: "Session bootstrap is still in progress",
+          retryable: true
+        });
+      }
+      return;
+    }
+    const requestId = env.id;
+    const controller = new AbortController();
+    if (requestId) this.inflightRequests.set(requestId, controller);
+    try {
+      await this.dispatchSessionRequest(env, controller.signal);
+    } catch (error) {
+      if (requestId) {
+        const explicitCode = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : void 0;
+        this.sendResponse(requestId, false, void 0, {
+          code: controller.signal.aborted ? "CANCELLED" : explicitCode ?? "HOST_ERROR",
+          message: error instanceof Error ? error.message : String(error)
+        });
+      }
+    } finally {
+      if (requestId) this.inflightRequests.delete(requestId);
+    }
+  }
+  async handleHello(requestId, payload) {
+    if (payload.major !== PROTOCOL_MAJOR) {
+      if (requestId) {
+        this.sendResponse(requestId, false, void 0, {
+          code: "PROTOCOL_VERSION_MISMATCH",
+          message: `Unsupported protocol major ${payload.major}; expected ${PROTOCOL_MAJOR}`
+        });
+      }
+      await this.shutdown("version_mismatch");
+      return;
+    }
+    this.negotiated = true;
+    this.emit(
+      "control",
+      "negotiated",
+      {
+        major: PROTOCOL_MAJOR,
+        minor: Math.min(PROTOCOL_MINOR, payload.minor ?? PROTOCOL_MINOR),
+        release: this.release,
+        connectionId: this.connectionId,
+        mode: "native-ui",
+        capabilities: [...NATIVE_UI_CAPABILITIES],
+        limits: this.limits
+      },
+      requestId
+    );
+    if (this.bootstrapStarted) return;
+    this.bootstrapStarted = true;
+    void this.runBootstrap();
+  }
+  async runBootstrap() {
+    try {
+      const session = await this.bootstrapFn({
+        bootId: this.bootId,
+        connectionId: this.connectionId,
+        uiContext: this.uiController.context,
+        requestBootDecision: (req) => this.requestBootDecision(req)
+      });
+      if (this.disposed) {
+        await session.dispose?.();
+        return;
+      }
+      await this.bindSession(session);
+      const snapshot = this.historyView.currentSnapshotKey("chat");
+      this.emit("control", "host.ready", {
+        snapshot,
+        hasModel: session.hasModel,
+        needsLogin: !session.hasModel,
+        projectTrusted: session.projectTrusted,
+        diagnostics: session.diagnostics ?? []
+      });
+    } catch (error) {
+      this.emit("control", "notify", {
+        level: "error",
+        message: error instanceof Error ? error.message : String(error)
+      });
+      await this.shutdown("bootstrap_failed");
+    }
+  }
+  async bindSession(session) {
+    this.unsubscribeSession?.();
+    this.unsubscribeEntryLink?.();
+    this.session = session;
+    this.sessionEpoch += 1;
+    if (!this.historyView) {
+      this.historyView = new HistoryViewService(session.sessionManager, {
+        connectionId: this.connectionId,
+        ...this.historyOptions,
+        getHighWaterSeq: () => this.seq,
+        getActiveRunIds: () => this.activeRunId ? [this.activeRunId] : []
+      });
+    } else {
+      this.historyView.replaceSessionSource(session.sessionManager);
+    }
+    this.unsubscribeEntryLink = session.sessionManager.onEntryAppended?.((info) => {
+      this.handleEntryAppended(info);
+    });
+    this.unsubscribeSession = session.subscribe((event) => {
+      this.handleSessionEvent(event);
+    });
+    await session.bindExtensions(this.uiController.context, "native-ui");
+  }
+  handleEntryAppended(info) {
+    if (!this.historyView || this.disposed) return;
+    if (info.entryType === "compaction" || info.entryType === "context_edit") {
+      this.historyView.bumpBranchViewEpoch();
+      this.emit("control", "view.invalidated", {
+        snapshot: this.historyView.currentSnapshotKey("chat"),
+        reason: info.entryType === "compaction" ? "compaction" : "context_edit"
+      });
+    }
+    const payload = {
+      ...info.liveId !== void 0 ? { liveId: info.liveId } : {},
+      entryId: info.entryId,
+      parentId: info.parentId,
+      entryType: info.entryType,
+      durability: info.durability,
+      snapshotLeafId: this.session?.sessionManager.getLeafId() ?? null,
+      storeGeneration: this.historyView.currentSnapshotKey("chat").storeGeneration
+    };
+    this.emit("data", "entry.link", payload);
+  }
+  async replaceSession(session, reason) {
+    const previousSessionId = this.session?.sessionManager.getSessionId();
+    await this.bindSession(session);
+    if (!this.historyView || this.disposed) return;
+    this.emit("control", "session.replaced", {
+      snapshot: this.historyView.currentSnapshotKey("chat"),
+      reason,
+      ...previousSessionId ? { previousSessionId } : {}
+    });
+  }
+  notifyViewInvalidated(reason) {
+    if (!this.historyView || this.disposed) return;
+    if (reason === "file_rewrite") this.historyView.bumpStoreGeneration();
+    else if (reason === "reload") this.historyView.bumpProjectionRev();
+    else this.historyView.bumpBranchViewEpoch();
+    this.emit("control", "view.invalidated", {
+      snapshot: this.historyView.currentSnapshotKey("chat"),
+      reason
+    });
+  }
+  handleSessionEvent(event) {
+    if (this.disposed || !this.session) return;
+    switch (event.type) {
+      case "agent_start": {
+        this.activeRunId = event.runId ?? `run-${randomUUID2()}`;
+        this.activeRunTurns = 0;
+        this.activeRunMessages = 0;
+        this.activeRunToolResults = 0;
+        this.partByteOffsets.clear();
+        this.emit("data", "run.started", {
+          runId: this.activeRunId,
+          sessionId: this.session.sessionManager.getSessionId(),
+          streamKind: "main"
+        });
+        return;
+      }
+      case "message_update": {
+        const delta = event.delta ?? event.assistantMessageEvent?.delta;
+        if (!delta) return;
+        const runId = event.runId ?? this.activeRunId ?? "run-unknown";
+        const liveId = event.liveId ?? `${runId}:msg`;
+        const partId = event.partId ?? String(event.assistantMessageEvent?.contentIndex ?? 0);
+        const blockKind = event.blockKind ?? event.assistantMessageEvent?.type ?? "text";
+        const key = `${liveId}:${partId}`;
+        const offset = this.partByteOffsets.get(key) ?? 0;
+        this.partByteOffsets.set(key, offset + Buffer.byteLength(delta, "utf8"));
+        this.emit("data", "block.delta", { runId, liveId, partId, blockKind, offset, delta });
+        return;
+      }
+      case "tool_args_received": {
+        this.emit("data", "tool.started", {
+          runId: event.runId ?? this.activeRunId ?? "run-unknown",
+          liveId: event.liveId ?? event.toolCallId,
+          toolCallId: event.toolCallId,
+          ...event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {},
+          toolName: event.toolName,
+          phase: "args_received",
+          ...event.argsSummary ? { argsSummary: event.argsSummary } : {}
+        });
+        return;
+      }
+      case "tool_execution_start": {
+        this.emit("data", "tool.started", {
+          runId: event.runId ?? this.activeRunId ?? "run-unknown",
+          liveId: event.liveId ?? event.toolCallId,
+          toolCallId: event.toolCallId,
+          ...event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {},
+          toolName: event.toolName,
+          phase: "executing"
+        });
+        return;
+      }
+      case "tool_execution_update": {
+        const preview = summarizeBoundedPreview(event.partialResult, event.previewText, event.totalBytes);
+        this.emit("data", "tool.preview", {
+          runId: event.runId ?? this.activeRunId ?? "run-unknown",
+          liveId: event.liveId ?? event.toolCallId,
+          toolCallId: event.toolCallId,
+          ...event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {},
+          replace: true,
+          previewText: preview.previewText,
+          truncated: preview.truncated,
+          ...preview.totalBytes > 0 ? { bodyRef: { entryId: event.toolCallId, totalBytes: preview.totalBytes } } : {}
+        });
+        return;
+      }
+      case "tool_execution_end": {
+        this.activeRunToolResults += 1;
+        const preview = summarizeBoundedPreview(event.result, event.previewText, event.totalBytes);
+        this.emit("data", "tool.finished", {
+          runId: event.runId ?? this.activeRunId ?? "run-unknown",
+          liveId: event.liveId ?? event.toolCallId,
+          toolCallId: event.toolCallId,
+          ...event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {},
+          toolName: event.toolName,
+          isError: Boolean(event.isError),
+          previewText: preview.previewText,
+          truncated: preview.truncated,
+          ...preview.totalBytes > 0 ? { bodyRef: { entryId: event.toolCallId, totalBytes: preview.totalBytes } } : {},
+          ...event.durationMs !== void 0 ? { durationMs: event.durationMs } : {}
+        });
+        return;
+      }
+      case "queue_update": {
+        this.emit("control", "queue_update", {
+          steering: event.steering,
+          followUp: event.followUp
+        });
+        return;
+      }
+      case "cache_notice": {
+        this.emit("data", "cache_notice", {
+          kind: event.kind,
+          message: event.message,
+          ...event.savedTokens !== void 0 ? { savedTokens: event.savedTokens } : {},
+          ...event.wastedTokens !== void 0 ? { wastedTokens: event.wastedTokens } : {}
+        });
+        return;
+      }
+      case "turn_end": {
+        this.activeRunTurns += 1;
+        if (Array.isArray(event.messages)) this.activeRunMessages += event.messages.length;
+        if (Array.isArray(event.toolResults)) this.activeRunToolResults = Math.max(this.activeRunToolResults, event.toolResults.length);
+        return;
+      }
+      case "agent_end": {
+        if (Array.isArray(event.messages)) {
+          this.activeRunMessages = Math.max(this.activeRunMessages, event.messages.length);
+        }
+        return;
+      }
+      case "agent_settled": {
+        const runId = event.runId ?? this.activeRunId ?? "run-unknown";
+        this.emit("control", "run.settled", {
+          runId,
+          aborted: event.aborted,
+          willRetry: Boolean(event.willRetry),
+          turnCount: this.activeRunTurns,
+          messageCount: this.activeRunMessages,
+          toolResultCount: this.activeRunToolResults,
+          ...event.stopReason ? { stopReason: event.stopReason } : {},
+          ...event.error ? { error: event.error } : {}
+        });
+        this.activeRunId = void 0;
+        this.partByteOffsets.clear();
+        return;
+      }
+    }
+  }
+  async dispatchSessionRequest(env, signal) {
+    const session = this.session;
+    const history = this.historyView;
+    switch (env.type) {
+      case "history.open": {
+        this.transport.clearDataReset();
+        const page = history.open(env.payload);
+        this.emit("data", "history.page", page, env.id);
+        return;
+      }
+      case "history.before": {
+        const page = history.before(env.payload);
+        this.emit("data", "history.page", page, env.id);
+        return;
+      }
+      case "history.after": {
+        const page = history.after(env.payload);
+        this.emit("data", "history.page", page, env.id);
+        return;
+      }
+      case "body.part": {
+        const part = history.readBodyPart(env.payload);
+        this.emit("data", "body.part.result", part, env.id);
+        return;
+      }
+      case "tree.children": {
+        const tree = history.readTreeChildren(env.payload);
+        this.emit("data", "tree.children.result", tree, env.id);
+        return;
+      }
+      case "turn.prompt": {
+        const ack = await session.prompt(env.payload, signal);
+        this.emit("control", "turn.ack", ack, env.id);
+        return;
+      }
+      case "turn.steer": {
+        await session.steer?.(env.payload);
+        if (env.id) this.sendResponse(env.id, true);
+        return;
+      }
+      case "turn.follow_up": {
+        await session.followUp?.(env.payload);
+        if (env.id) this.sendResponse(env.id, true);
+        return;
+      }
+      case "turn.clear_queue": {
+        await session.clearQueue?.();
+        if (env.id) this.sendResponse(env.id, true);
+        return;
+      }
+      case "turn.compact": {
+        const p = env.payload;
+        await session.compact?.(p.customInstructions, signal);
+        if (env.id) this.sendResponse(env.id, true);
+        return;
+      }
+      case "turn.abort_compaction": {
+        await session.abortCompaction?.();
+        if (env.id) this.sendResponse(env.id, true);
+        return;
+      }
+      case "turn.abort_retry": {
+        await session.abortRetry?.();
+        if (env.id) this.sendResponse(env.id, true);
+        return;
+      }
+      case "bash": {
+        const p = env.payload;
+        const res = await session.runBash?.(p.command, Boolean(p.excludeFromContext), signal);
+        if (env.id) this.sendResponse(env.id, true, res);
+        return;
+      }
+      case "abort_bash": {
+        await session.abortBash?.();
+        if (env.id) this.sendResponse(env.id, true);
+        return;
+      }
+      case "completion.query": {
+        const query = env.payload;
+        if (query.sessionEpoch !== this.sessionEpoch) {
+          this.emit(
+            "control",
+            "completion.result",
+            { draftRev: query.draftRev, coordUnit: query.coordUnit, replaceStart: query.cursor, replaceEnd: query.cursor, items: [] },
+            env.id
+          );
+          return;
+        }
+        const fallback = session.queryCompletions ? (q, sig) => session.queryCompletions(q, sig) : void 0;
+        const result = this.bridges.hasCompletionProviders() ? await this.bridges.queryCompletions(query, signal, fallback) : await fallback?.(query, signal) ?? {
+          draftRev: query.draftRev,
+          coordUnit: query.coordUnit,
+          replaceStart: query.cursor,
+          replaceEnd: query.cursor,
+          items: []
+        };
+        this.emit("control", "completion.result", result, env.id);
+        return;
+      }
+      case "session.new":
+      case "session.switch":
+      case "session.fork":
+      case "session.clone":
+      case "session.navigate_tree":
+      case "session.reload": {
+        await this.runSerializedSwitch(async () => {
+          const previousSessionId = session.sessionManager.getSessionId();
+          this.uiController.cancelAllPending(`session_transition:${env.type}`);
+          await this.bridges.onSessionTransition(`session_transition:${env.type}`);
+          const result = await session.handleControlOp?.(env.type, env.payload, signal);
+          const cancelled = Boolean(
+            result && typeof result === "object" && result.cancelled === true
+          );
+          if (!cancelled && this.session === session) {
+            const currentSessionId = session.sessionManager.getSessionId();
+            const explicitlyReplaced = Boolean(
+              result && typeof result === "object" && result.replaced === true
+            );
+            if (env.type !== "session.reload" && (currentSessionId !== previousSessionId || explicitlyReplaced)) {
+              await this.bindSession(session);
+              if (this.historyView && !this.disposed) {
+                this.emit("control", "session.replaced", {
+                  snapshot: this.historyView.currentSnapshotKey("chat"),
+                  reason: env.type,
+                  ...previousSessionId ? { previousSessionId } : {}
+                });
+              }
+            } else if (env.type === "session.reload" || env.type === "session.navigate_tree") {
+              this.notifyViewInvalidated(env.type === "session.reload" ? "reload" : "branch_switch");
+            }
+          }
+          if (env.id) this.sendResponse(env.id, true, result);
+        });
+        return;
+      }
+      case "action": {
+        const action = env.payload;
+        const dispatched = await this.bridges.dispatchAction(action, signal);
+        const result = dispatched.handled ? dispatched.result : await session.handleControlOp?.("action", action, signal);
+        if (env.id) this.sendResponse(env.id, true, result);
+        return;
+      }
+      default: {
+        if (session.handleControlOp) {
+          const result = await session.handleControlOp(env.type, env.payload, signal);
+          if (env.id) this.sendResponse(env.id, true, result);
+          return;
+        }
+        if (env.id) {
+          this.sendResponse(env.id, false, void 0, {
+            code: "UNSUPPORTED_MESSAGE",
+            message: `Unhandled message type "${env.type}"`
+          });
+        }
+      }
+    }
+  }
+  runSerializedSwitch(task) {
+    const next = this.switchQueue.then(task, task);
+    this.switchQueue = next.catch(() => {
+    });
+    return next;
+  }
+  async shutdown(reason = "shutdown") {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const [requestId, pending] of this.pendingBootDecisions) {
+      this.consumedBootRequestIds.add(requestId);
+      if (pending.timer) clearTimeout(pending.timer);
+      pending.resolve({ accepted: false, cancelled: true, timedOut: false, reason });
+    }
+    this.pendingBootDecisions.clear();
+    this.uiController.cancelAllPending(reason);
+    await this.bridges.dispose(reason);
+    for (const controller of this.inflightRequests.values()) {
+      controller.abort(new Error(reason));
+    }
+    this.inflightRequests.clear();
+    this.unsubscribeSession?.();
+    this.unsubscribeEntryLink?.();
+    this.unsubscribeSession = void 0;
+    this.unsubscribeEntryLink = void 0;
+    if (this.transport.isConnected) {
+      const env = {
+        v: PROTOCOL_MAJOR,
+        lane: "control",
+        seq: this.nextSeq(),
+        type: "host.shutdown",
+        payload: { reason }
+      };
+      this.transport.sendEnvelope(env);
+    }
+    try {
+      await this.session?.dispose?.();
+    } finally {
+      try {
+        await this.transport.close(reason);
+      } finally {
+        this.releaseNativeHostLease();
+      }
+    }
+  }
+};
+
+// src/tui-host/transport.ts
+import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
+import net from "node:net";
+import path2 from "node:path";
+var MULTIPLEX_BINARY_PREFIX_BYTES = 1 + BINARY_HEADER_BYTES;
+var UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+var WireFrameError = class extends Error {
+  code;
+  constructor(code, message) {
+    super(message);
+    this.name = "WireFrameError";
+    this.code = code;
+  }
+};
+function toWellFormedUtf8(text) {
+  const native = String.prototype.toWellFormed;
+  return typeof native === "function" ? native.call(text) : Buffer.from(text, "utf8").toString("utf8");
+}
+function sanitizeJsonValue(value) {
+  if (typeof value === "string") return toWellFormedUtf8(value);
+  if (Array.isArray(value)) return value.map(sanitizeJsonValue);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [key, item] of Object.entries(value)) {
+      if (item !== void 0) out[toWellFormedUtf8(key)] = sanitizeJsonValue(item);
+    }
+    return out;
+  }
+  return value;
+}
+function encodeJsonLine(envelope, maxLineBytes = DEFAULT_MAX_JSON_LINE_BYTES) {
+  const json = JSON.stringify(sanitizeJsonValue(envelope));
+  const body = Buffer.from(json, "utf8");
+  if (body.length > maxLineBytes) {
+    throw new WireFrameError("LINE_TOO_LARGE", `JSONL frame exceeds limit (${body.length} > ${maxLineBytes})`);
+  }
+  const out = Buffer.allocUnsafe(body.length + 1);
+  body.copy(out, 0);
+  out[body.length] = 10;
+  return out;
+}
+function decodeJsonLine(raw, maxLineBytes = DEFAULT_MAX_JSON_LINE_BYTES) {
+  const end = raw.length > 0 && raw[raw.length - 1] === 10 ? raw.length - 1 : raw.length;
+  if (end > maxLineBytes) {
+    throw new WireFrameError("LINE_TOO_LARGE", `JSONL frame exceeds limit (${end} > ${maxLineBytes})`);
+  }
+  if (end === 0) throw new WireFrameError("EMPTY_LINE", "empty JSONL frame");
+  if (raw[end - 1] === 13) {
+    throw new WireFrameError("CR_NOT_ALLOWED", "strict-LF JSONL rejects CR (\\r)");
+  }
+  let text;
+  try {
+    text = UTF8_DECODER.decode(raw.subarray(0, end));
+  } catch (error) {
+    throw new WireFrameError("INVALID_UTF8", error instanceof Error ? error.message : String(error));
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    throw new WireFrameError("INVALID_JSON", error instanceof Error ? error.message : String(error));
+  }
+  if (!isWireEnvelope(parsed)) {
+    throw new WireFrameError("INVALID_JSON", "JSON frame does not match WireEnvelope shape");
+  }
+  return parsed;
+}
+function encodeBinaryFrame(frame, maxBinaryBytes = DEFAULT_MAX_BINARY_FRAME_BYTES) {
+  const len = frame.payload.byteLength;
+  if (len > maxBinaryBytes || len > 4294967295) {
+    throw new WireFrameError("BINARY_TOO_LARGE", `binary frame exceeds limit (${len} > ${maxBinaryBytes})`);
+  }
+  const out = Buffer.allocUnsafe(BINARY_HEADER_BYTES + len);
+  out.writeUInt32LE(len, 0);
+  out[4] = frame.kind & 255;
+  Buffer.from(frame.payload.buffer, frame.payload.byteOffset, len).copy(out, BINARY_HEADER_BYTES);
+  return out;
+}
+function encodeWireFrame(frame, maxLineBytes = DEFAULT_MAX_JSON_LINE_BYTES, maxBinaryBytes = DEFAULT_MAX_BINARY_FRAME_BYTES) {
+  if (frame.kind === "json") return encodeJsonLine(frame.envelope, maxLineBytes);
+  const encoded = encodeBinaryFrame(frame.frame, maxBinaryBytes);
+  const out = Buffer.allocUnsafe(1 + encoded.length);
+  out[0] = BINARY_FRAME_SENTINEL;
+  encoded.copy(out, 1);
+  return out;
+}
+var WireStreamDecoder = class {
+  maxLineBytes;
+  maxBinaryBytes;
+  buf = Buffer.alloc(0);
+  constructor(maxLineBytes = DEFAULT_MAX_JSON_LINE_BYTES, maxBinaryBytes = DEFAULT_MAX_BINARY_FRAME_BYTES) {
+    this.maxLineBytes = maxLineBytes;
+    this.maxBinaryBytes = maxBinaryBytes;
+  }
+  get bufferedBytes() {
+    return this.buf.length;
+  }
+  push(chunk) {
+    const input = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    const frames = [];
+    let cursor = 0;
+    while (cursor < input.length) {
+      const remaining = input.subarray(cursor);
+      if (this.buf.length === 0) {
+        const lead = remaining[0];
+        if (lead === BINARY_FRAME_SENTINEL) {
+          const take = Math.min(remaining.length, MULTIPLEX_BINARY_PREFIX_BYTES);
+          this.buf = Buffer.from(remaining.subarray(0, take));
+          cursor += take;
+        } else if (lead === 123) {
+          const nl = remaining.indexOf(10);
+          if (nl !== -1) {
+            if (nl > this.maxLineBytes) {
+              throw new WireFrameError("LINE_TOO_LARGE", `JSONL line exceeds limit (${nl} > ${this.maxLineBytes})`);
+            }
+            frames.push({ kind: "json", envelope: decodeJsonLine(remaining.subarray(0, nl), this.maxLineBytes) });
+            cursor += nl + 1;
+            continue;
+          }
+          if (remaining.length > this.maxLineBytes) {
+            throw new WireFrameError(
+              "LINE_TOO_LARGE",
+              `JSONL line exceeds limit (${remaining.length} > ${this.maxLineBytes})`
+            );
+          }
+          this.buf = Buffer.from(remaining);
+          cursor = input.length;
+        } else {
+          throw new WireFrameError("UNEXPECTED_LEADING_BYTE", `unexpected leading wire byte 0x${lead.toString(16)}`);
+        }
+      } else if (this.buf[0] === BINARY_FRAME_SENTINEL) {
+        const headerNeed = Math.max(0, MULTIPLEX_BINARY_PREFIX_BYTES - this.buf.length);
+        if (headerNeed > 0) {
+          const take = Math.min(remaining.length, headerNeed);
+          this.buf = Buffer.concat([this.buf, remaining.subarray(0, take)]);
+          cursor += take;
+        }
+        if (this.buf.length >= MULTIPLEX_BINARY_PREFIX_BYTES) {
+          const declared = this.buf.readUInt32LE(1);
+          if (declared > this.maxBinaryBytes) {
+            this.buf = Buffer.alloc(0);
+            throw new WireFrameError(
+              "BINARY_TOO_LARGE",
+              `binary frame exceeds limit (${declared} > ${this.maxBinaryBytes})`
+            );
+          }
+          const total = MULTIPLEX_BINARY_PREFIX_BYTES + declared;
+          const bodyNeed = Math.max(0, total - this.buf.length);
+          if (bodyNeed > 0 && cursor < input.length) {
+            const rest = input.subarray(cursor);
+            const take = Math.min(rest.length, bodyNeed);
+            this.buf = Buffer.concat([this.buf, rest.subarray(0, take)]);
+            cursor += take;
+          }
+        }
+      } else {
+        const nl = remaining.indexOf(10);
+        if (nl !== -1) {
+          const totalLen = this.buf.length + nl;
+          if (totalLen > this.maxLineBytes) {
+            this.buf = Buffer.alloc(0);
+            throw new WireFrameError(
+              "LINE_TOO_LARGE",
+              `JSONL line exceeds limit (${totalLen} > ${this.maxLineBytes})`
+            );
+          }
+          const line = Buffer.concat([this.buf, remaining.subarray(0, nl)]);
+          this.buf = Buffer.alloc(0);
+          frames.push({ kind: "json", envelope: decodeJsonLine(line, this.maxLineBytes) });
+          cursor += nl + 1;
+          continue;
+        }
+        const nextLen = this.buf.length + remaining.length;
+        if (nextLen > this.maxLineBytes) {
+          this.buf = Buffer.alloc(0);
+          throw new WireFrameError(
+            "LINE_TOO_LARGE",
+            `JSONL line exceeds limit (${nextLen} > ${this.maxLineBytes})`
+          );
+        }
+        this.buf = Buffer.concat([this.buf, remaining]);
+        cursor = input.length;
+      }
+      if (this.buf.length >= MULTIPLEX_BINARY_PREFIX_BYTES && this.buf[0] === BINARY_FRAME_SENTINEL) {
+        const declared = this.buf.readUInt32LE(1);
+        if (declared > this.maxBinaryBytes) {
+          this.buf = Buffer.alloc(0);
+          throw new WireFrameError(
+            "BINARY_TOO_LARGE",
+            `binary frame exceeds limit (${declared} > ${this.maxBinaryBytes})`
+          );
+        }
+        const total = MULTIPLEX_BINARY_PREFIX_BYTES + declared;
+        if (this.buf.length >= total) {
+          const kind = this.buf[5];
+          const payload = Buffer.from(this.buf.subarray(MULTIPLEX_BINARY_PREFIX_BYTES, total));
+          this.buf = this.buf.length > total ? Buffer.from(this.buf.subarray(total)) : Buffer.alloc(0);
+          frames.push({ kind: "binary", frame: { kind, payload } });
+        }
+      }
+    }
+    return frames;
+  }
+};
+var DualLaneScheduler = class {
+  controlCredit;
+  dataCredit;
+  maxDataQueueBytes;
+  maxLineBytes;
+  maxBinaryBytes;
+  controlQueue = [];
+  dataQueue = [];
+  dataQueuedBytes = 0;
+  dataInReset = false;
+  resetDroppedSeq;
+  pendingReset;
+  constructor(options = {}) {
+    this.controlCredit = options.controlCreditBytes ?? DEFAULT_CONTROL_CREDIT_BYTES;
+    this.dataCredit = options.dataCreditBytes ?? DEFAULT_DATA_CREDIT_BYTES;
+    this.maxDataQueueBytes = options.maxDataQueueBytes ?? DEFAULT_DATA_CREDIT_BYTES * 2;
+    this.maxLineBytes = options.maxLineBytes ?? DEFAULT_MAX_JSON_LINE_BYTES;
+    this.maxBinaryBytes = options.maxBinaryBytes ?? DEFAULT_MAX_BINARY_FRAME_BYTES;
+  }
+  grantCredit(lane, bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return;
+    if (lane === "control") this.controlCredit += Math.floor(bytes);
+    else if (lane === "data") this.dataCredit += Math.floor(bytes);
+  }
+  availableCredit(lane) {
+    if (lane === "control") return this.controlCredit;
+    if (lane === "data") return this.dataCredit;
+    return 0;
+  }
+  clearDataReset() {
+    this.dataInReset = false;
+    this.resetDroppedSeq = void 0;
+    this.pendingReset = void 0;
+  }
+  /** Clears latched data reset only once client explicitly acknowledges through droppedThroughSeq. */
+  ackDataReset(throughSeq) {
+    if (!this.dataInReset) return false;
+    if (this.resetDroppedSeq !== void 0 && throughSeq < this.resetDroppedSeq) return false;
+    this.clearDataReset();
+    return true;
+  }
+  get isDataInReset() {
+    return this.dataInReset;
+  }
+  get lastResetDroppedSeq() {
+    return this.resetDroppedSeq;
+  }
+  triggerDataReset(droppedThroughSeq, latestSnapshot) {
+    this.dataQueue.length = 0;
+    this.dataQueuedBytes = 0;
+    if (!this.dataInReset) {
+      this.dataInReset = true;
+      this.resetDroppedSeq = droppedThroughSeq;
+      this.pendingReset = {
+        lane: "data",
+        reason: "slow_consumer",
+        ...latestSnapshot ? { latestSnapshot } : {},
+        ...droppedThroughSeq !== void 0 ? { droppedThroughSeq } : {}
+      };
+    }
+    return "reset_triggered";
+  }
+  enqueue(envelope, latestSnapshot) {
+    if (envelope.lane === "control") {
+      const encoded2 = encodeJsonLine(envelope, this.maxLineBytes);
+      this.controlQueue.push({ kind: "json", envelope, encoded: encoded2 });
+      return "enqueued";
+    }
+    if (!this.dataInReset && envelope.type === "block.delta" && this.dataQueue.length > 0) {
+      const last = this.dataQueue[this.dataQueue.length - 1];
+      if (last.kind === "json" && last.envelope?.type === "block.delta") {
+        const prev = last.envelope.payload;
+        const next = envelope.payload;
+        const expectedOffset = prev.offset + Buffer.byteLength(prev.delta, "utf8");
+        if (prev.runId === next.runId && prev.liveId === next.liveId && prev.partId === next.partId && prev.blockKind === next.blockKind && next.offset === expectedOffset) {
+          const mergedEnvelope = {
+            ...envelope,
+            payload: { ...prev, delta: prev.delta + next.delta }
+          };
+          const mergedBody = Buffer.from(JSON.stringify(sanitizeJsonValue(mergedEnvelope)), "utf8");
+          if (mergedBody.length <= this.maxLineBytes) {
+            const mergedEncoded = Buffer.allocUnsafe(mergedBody.length + 1);
+            mergedBody.copy(mergedEncoded, 0);
+            mergedEncoded[mergedBody.length] = 10;
+            const nextBytes = this.dataQueuedBytes - last.encoded.length + mergedEncoded.length;
+            if (nextBytes <= this.maxDataQueueBytes) {
+              this.dataQueuedBytes = nextBytes;
+              last.envelope = mergedEnvelope;
+              last.encoded = mergedEncoded;
+              return "enqueued";
+            }
+          }
+        }
+      }
+    }
+    const encoded = encodeJsonLine(envelope, this.maxLineBytes);
+    if (this.dataInReset || this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes) {
+      const droppedThroughSeq = envelope.seq ?? this.dataQueue[this.dataQueue.length - 1]?.envelope?.seq;
+      return this.triggerDataReset(droppedThroughSeq, latestSnapshot);
+    }
+    this.dataQueuedBytes += encoded.length;
+    this.dataQueue.push({ kind: "json", envelope, encoded });
+    return "enqueued";
+  }
+  enqueueBinary(frame, latestSnapshot) {
+    const encoded = encodeWireFrame({ kind: "binary", frame }, this.maxLineBytes, this.maxBinaryBytes);
+    if (this.dataInReset || this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes) {
+      const droppedThroughSeq = this.dataQueue[this.dataQueue.length - 1]?.envelope?.seq;
+      return this.triggerDataReset(droppedThroughSeq, latestSnapshot);
+    }
+    this.dataQueuedBytes += encoded.length;
+    this.dataQueue.push({ kind: "binary", binaryFrame: frame, encoded });
+    return "enqueued";
+  }
+  popNext() {
+    const ctrl = this.controlQueue[0];
+    if (ctrl && this.controlCredit >= ctrl.encoded.length) {
+      this.controlQueue.shift();
+      this.controlCredit -= ctrl.encoded.length;
+      return ctrl;
+    }
+    if (this.pendingReset) {
+      const resetEnv = {
+        v: PROTOCOL_MAJOR,
+        lane: "control",
+        type: "reset_required",
+        payload: this.pendingReset
+      };
+      const encoded = encodeJsonLine(resetEnv, this.maxLineBytes);
+      this.pendingReset = void 0;
+      return { kind: "json", envelope: resetEnv, encoded };
+    }
+    const data = this.dataQueue[0];
+    if (data && this.dataCredit >= data.encoded.length) {
+      this.dataQueue.shift();
+      this.dataCredit -= data.encoded.length;
+      this.dataQueuedBytes = Math.max(0, this.dataQueuedBytes - data.encoded.length);
+      return data;
+    }
+    return void 0;
+  }
+  get pendingControlCount() {
+    return this.controlQueue.length;
+  }
+  get pendingDataCount() {
+    return this.dataQueue.length;
+  }
+};
+var NativeHostTransport = class {
+  server;
+  stream;
+  socketPath;
+  decoder;
+  scheduler;
+  callbacks;
+  leaseCleanup;
+  closed = false;
+  draining = false;
+  constructor(options = {}) {
+    const maxLine = options.maxLineBytes ?? DEFAULT_MAX_JSON_LINE_BYTES;
+    const maxBinary = options.maxBinaryBytes ?? DEFAULT_MAX_BINARY_FRAME_BYTES;
+    this.decoder = new WireStreamDecoder(maxLine, maxBinary);
+    this.scheduler = new DualLaneScheduler({ ...options, maxLineBytes: maxLine, maxBinaryBytes: maxBinary });
+    if (options.stdinLease !== void 0 && options.stdinLease !== null) {
+      this.attachStdinLease(options.stdinLease);
+    }
+  }
+  /** Watches an explicit stdin EOF lease stream so host shuts down if parent dies. */
+  attachStdinLease(stdinStream) {
+    this.leaseCleanup?.();
+    const onLeaseLost = () => {
+      void this.close("stdin_eof_lease");
+    };
+    stdinStream.once("end", onLeaseLost);
+    stdinStream.once("close", onLeaseLost);
+    stdinStream.resume();
+    this.leaseCleanup = () => {
+      stdinStream.off("end", onLeaseLost);
+      stdinStream.off("close", onLeaseLost);
+    };
+  }
+  setCallbacks(callbacks) {
+    this.callbacks = callbacks;
+  }
+  /** Binds a private Unix socket (`0o600`) or Windows named pipe (`\\.\pipe\...`). */
+  async listen(endpoint) {
+    const isWinPipe = endpoint.startsWith("\\\\.\\pipe\\") || endpoint.startsWith("//./pipe/");
+    if (!isWinPipe) {
+      const dir = path2.dirname(endpoint);
+      mkdirSync(dir, { recursive: true, mode: 448 });
+      if (process.platform !== "win32") {
+        try {
+          chmodSync(dir, 448);
+        } catch {
+        }
+      }
+      if (existsSync(endpoint)) unlinkSync(endpoint);
+      this.socketPath = endpoint;
+    }
+    const server = net.createServer((socket) => {
+      if (this.stream || this.closed) {
+        socket.destroy();
+        return;
+      }
+      this.attachStream(socket);
+    });
+    this.server = server;
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(endpoint, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+    if (!isWinPipe && process.platform !== "win32") {
+      chmodSync(endpoint, 384);
+    }
+    return endpoint;
+  }
+  /** Attaches an already-open Duplex stream (accepted socket or socketpair) and starts reading immediately. */
+  attachStream(stream) {
+    if (this.closed) {
+      stream.destroy();
+      return;
+    }
+    this.stream = stream;
+    stream.on("data", (chunk) => {
+      const bytes = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      let frames;
+      try {
+        frames = this.decoder.push(bytes);
+      } catch (error) {
+        const frameErr = error instanceof WireFrameError ? error : new WireFrameError("INVALID_JSON", error instanceof Error ? error.message : String(error));
+        this.callbacks?.onProtocolError?.(frameErr);
+        void this.close(`protocol_error:${frameErr.code}`);
+        return;
+      }
+      for (const frame of frames) {
+        queueMicrotask(() => {
+          void Promise.resolve(this.callbacks?.onFrame(frame)).catch(() => {
+          });
+        });
+      }
+    });
+    stream.on("drain", () => {
+      this.draining = false;
+      this.flush();
+    });
+    stream.once("close", () => {
+      if (!this.closed) void this.close("peer_closed");
+    });
+    stream.once("error", () => {
+      if (!this.closed) void this.close("peer_error");
+    });
+    this.flush();
+  }
+  grantCredit(lane, bytes) {
+    this.scheduler.grantCredit(lane, bytes);
+    this.flush();
+  }
+  availableCredit(lane) {
+    return this.scheduler.availableCredit(lane);
+  }
+  clearDataReset() {
+    this.scheduler.clearDataReset();
+  }
+  ackDataReset(throughSeq) {
+    return this.scheduler.ackDataReset(throughSeq);
+  }
+  get isDataInReset() {
+    return this.scheduler.isDataInReset;
+  }
+  sendEnvelope(envelope, latestSnapshot) {
+    const outcome = this.scheduler.enqueue(envelope, latestSnapshot);
+    this.flush();
+    return outcome;
+  }
+  sendBinary(frame, latestSnapshot) {
+    const outcome = this.scheduler.enqueueBinary(frame, latestSnapshot);
+    this.flush();
+    return outcome;
+  }
+  flush() {
+    if (this.closed || !this.stream || this.draining) return;
+    while (!this.draining && !this.closed && this.stream) {
+      const next = this.scheduler.popNext();
+      if (!next) break;
+      const ok = this.stream.write(next.encoded);
+      if (!ok) {
+        this.draining = true;
+        break;
+      }
+    }
+  }
+  get isConnected() {
+    return !this.closed && this.stream !== void 0;
+  }
+  async close(reason = "closed") {
+    if (this.closed) return;
+    this.closed = true;
+    this.leaseCleanup?.();
+    this.leaseCleanup = void 0;
+    const stream = this.stream;
+    this.stream = void 0;
+    if (stream && !stream.destroyed) {
+      stream.destroy();
+    }
+    const server = this.server;
+    this.server = void 0;
+    if (server) {
+      await new Promise((resolve) => {
+        server.close(() => resolve());
+      });
+    }
+    if (this.socketPath && existsSync(this.socketPath)) {
+      try {
+        unlinkSync(this.socketPath);
+      } catch {
+      }
+    }
+    this.socketPath = void 0;
+    this.callbacks?.onDisconnect?.(reason);
+  }
+};
+
+// src/tui-host/launch.ts
+function parseNativeHostArgs(argv) {
+  let endpoint = "";
+  let release = "0.0.0";
+  let watchStdinLease = true;
+  const piArgs = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--") {
+      piArgs.push(...argv.slice(i + 1));
+      break;
+    }
+    if ((arg === "--socket" || arg === "--pipe" || arg === "--endpoint") && i + 1 < argv.length) {
+      endpoint = argv[++i];
+    } else if (arg === "--release" && i + 1 < argv.length) {
+      release = argv[++i];
+    } else if (arg === "--no-stdin-lease") {
+      watchStdinLease = false;
+    } else {
+      piArgs.push(arg);
+    }
+  }
+  if (!endpoint) {
+    throw new Error("Native host requires --socket <path> or --pipe <name>");
+  }
+  return { endpoint, release, watchStdinLease, piArgs };
+}
+async function startNativeHost(cliArgs, bootstrap) {
+  const transport = new NativeHostTransport({
+    stdinLease: cliArgs.watchStdinLease ? process.stdin : null
+  });
+  const server = new NativeHostServer({
+    release: cliArgs.release,
+    transport,
+    bootstrap
+  });
+  const endpoint = await transport.listen(cliArgs.endpoint);
+  return { transport, server, endpoint };
+}
+
+// src/tui-host/cli.ts
+var UnsupportedControlOpError = class extends Error {
+  code = "UNSUPPORTED_MESSAGE";
+  constructor(op) {
+    super(`Unsupported native-host control operation: "${op}"`);
+    this.name = "UnsupportedControlOpError";
+  }
+};
+function resolvePairedPiNativeHostUrl(baseUrl = import.meta.url) {
+  const candidates = [
+    new URL("../@earendil-works/pi-coding-agent/dist/modes/native-host/index.js", baseUrl),
+    new URL("../../../node_modules/@earendil-works/pi-coding-agent/dist/modes/native-host/index.js", baseUrl)
+  ];
+  for (const url of candidates) {
+    if (existsSync2(fileURLToPath(url))) return url.href;
+  }
+  return void 0;
+}
+async function loadPiNativeHostModule() {
+  const pairedUrl = resolvePairedPiNativeHostUrl(import.meta.url);
+  const specifier = pairedUrl ?? "@earendil-works/pi-coding-agent/native-host";
+  const mod = await import(specifier);
+  if (typeof mod.bootstrapNativeHostRuntime !== "function") {
+    throw new Error(`Paired Pi native-host module missing bootstrapNativeHostRuntime: ${specifier}`);
+  }
+  return mod;
+}
+function createBootPrompter(ctx) {
+  return {
+    createProjectTrustContext({ cwd }) {
+      return {
+        cwd,
+        mode: "native-ui",
+        hasUI: true,
+        ui: {
+          select: async (title, options) => {
+            const reply = await ctx.requestBootDecision({
+              kind: "trust",
+              cwd,
+              title,
+              blockedKind: "permission",
+              options: options.map((label, idx) => ({ id: String(idx), label }))
+            });
+            if (!reply.accepted || reply.choiceId === void 0) return void 0;
+            return options[Number(reply.choiceId)];
+          },
+          confirm: async (title, message) => {
+            const reply = await ctx.requestBootDecision({
+              kind: "trust",
+              cwd,
+              title,
+              message,
+              blockedKind: "permission",
+              options: [
+                { id: "allow", label: "Allow" },
+                { id: "deny", label: "Deny" }
+              ]
+            });
+            return reply.accepted && reply.choiceId === "allow";
+          },
+          input: async () => void 0,
+          notify: (message, type) => {
+            ctx.uiContext.notify(message, type ?? "info");
+          }
+        }
+      };
+    },
+    confirmCrossProjectFork: async (sourceCwd, _sourcePath, currentCwd) => {
+      const reply = await ctx.requestBootDecision({
+        kind: "fork",
+        cwd: currentCwd,
+        title: `Fork session from ${sourceCwd}?`,
+        options: [
+          { id: "fork", label: "Fork into current directory" },
+          { id: "cancel", label: "Cancel" }
+        ]
+      });
+      return reply.accepted && reply.choiceId === "fork";
+    },
+    resolveMissingSessionCwd: async (issue) => {
+      const reply = await ctx.requestBootDecision({
+        kind: "missing_cwd",
+        cwd: issue.fallbackCwd,
+        title: `Session directory missing: ${issue.sessionCwd}`,
+        options: [
+          { id: "continue", label: `Continue in ${issue.fallbackCwd}` },
+          { id: "fork", label: `Fork into ${issue.fallbackCwd}` },
+          { id: "cancel", label: "Cancel" }
+        ]
+      });
+      if (!reply.accepted) return void 0;
+      if (reply.choiceId === "continue" || reply.choiceId === "fork") return reply.choiceId;
+      return void 0;
+    },
+    selectResumeSession: async (cwd) => {
+      const reply = await ctx.requestBootDecision({
+        kind: "resume",
+        cwd,
+        title: "Resume session",
+        options: []
+      });
+      return reply.accepted ? reply.choiceId : void 0;
+    }
+  };
+}
+function adaptSessionManager(getSm) {
+  return {
+    getSessionId: () => getSm().getSessionId(),
+    getLeafId: () => getSm().getLeafId(),
+    getEntryMetadata: (id) => getSm().getEntryMetadata(id),
+    getEntriesMetadata: () => getSm().getEntriesMetadata(),
+    getBranchMetadata: (fromId) => getSm().getBranchMetadata(fromId),
+    getRawLineByteLength: (id) => getSm().getRawLineByteLength?.(id),
+    readRawLineSlice: (id, off, max) => getSm().readRawLineSlice?.(id, off, max),
+    getEntryForScan: (id) => getSm().getEntryForScan?.(id),
+    getEntry: (id) => getSm().getEntry?.(id),
+    onEntryAppended(listener) {
+      const sm = getSm();
+      if (!sm.onEntryAppended) return () => {
+      };
+      return sm.onEntryAppended((ev) => {
+        listener({
+          entryId: ev.entry.id,
+          parentId: ev.entry.parentId ?? null,
+          entryType: ev.entry.type,
+          durability: ev.durability,
+          message: ev.entry.message
+        });
+      });
+    }
+  };
+}
+async function loadPromptImages(req) {
+  const extra = req;
+  const refs = req.images ?? extra.attachments;
+  if (!Array.isArray(refs) || refs.length === 0) return void 0;
+  const images = [];
+  for (const ref of refs) {
+    if (!ref?.path) continue;
+    const bytes = await readFile(ref.path);
+    images.push({
+      type: "image",
+      data: bytes.toString("base64"),
+      mimeType: ref.mimeType || "image/png"
+    });
+  }
+  return images.length > 0 ? images : void 0;
+}
+function extractOpParams(payload) {
+  const data = payload ?? {};
+  if (data.params && typeof data.params === "object") {
+    return { ...data, ...data.params };
+  }
+  return data;
+}
+function adaptRuntimeToAdapter(runtime, startupDiagnostics) {
+  const currentSession = () => runtime.session;
+  let currentRunId;
+  const boundSessions = /* @__PURE__ */ new WeakSet();
+  const listeners = /* @__PURE__ */ new Set();
+  const emitEvent = (event) => {
+    for (const listener of listeners) listener(event);
+  };
+  const ensureBound = async (target, uiContext, mode, uiCapabilities) => {
+    if (boundSessions.has(target)) return;
+    boundSessions.add(target);
+    await target.bindExtensions({ uiContext, mode, uiCapabilities });
+  };
+  return {
+    sessionManager: adaptSessionManager(() => currentSession().sessionManager),
+    get hasModel() {
+      return Boolean(currentSession().model);
+    },
+    get projectTrusted() {
+      return Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? true);
+    },
+    diagnostics: startupDiagnostics,
+    subscribe(listener) {
+      listeners.add(listener);
+      const unsub = currentSession().subscribe((ev) => {
+        const type = String(ev.type ?? "");
+        if (type === "agent_start") {
+          currentRunId = currentRunId ?? `run-${randomUUID3().slice(0, 8)}`;
+          listener({ type: "agent_start", runId: currentRunId });
+        } else if (type === "message_update") {
+          const ame = ev.assistantMessageEvent;
+          if (ame && (ame.type === "text_delta" || ame.type === "thinking_delta") && typeof ame.delta === "string") {
+            listener({
+              type: "message_update",
+              runId: currentRunId,
+              partId: String(ame.contentIndex ?? 0),
+              blockKind: ame.type === "thinking_delta" ? "thinking" : "text",
+              delta: ame.delta
+            });
+          }
+        } else if (type === "tool_execution_start") {
+          listener({
+            type: "tool_execution_start",
+            runId: currentRunId,
+            toolCallId: String(ev.toolCallId ?? ""),
+            toolName: String(ev.toolName ?? ""),
+            args: ev.args
+          });
+        } else if (type === "tool_execution_update") {
+          listener({
+            type: "tool_execution_update",
+            runId: currentRunId,
+            toolCallId: String(ev.toolCallId ?? ""),
+            partialResult: ev.partialResult
+          });
+        } else if (type === "tool_execution_end") {
+          listener({
+            type: "tool_execution_end",
+            runId: currentRunId,
+            toolCallId: String(ev.toolCallId ?? ""),
+            toolName: String(ev.toolName ?? ""),
+            isError: Boolean(ev.isError),
+            result: ev.result
+          });
+        } else if (type === "turn_end") {
+          listener({
+            type: "turn_end",
+            messages: Array.isArray(ev.messages) ? ev.messages : void 0,
+            toolResults: Array.isArray(ev.toolResults) ? ev.toolResults : void 0
+          });
+        } else if (type === "agent_end") {
+          const settledRunId = currentRunId;
+          currentRunId = void 0;
+          listener({
+            type: "agent_settled",
+            runId: settledRunId,
+            aborted: Boolean(ev.aborted),
+            willRetry: Boolean(ev.willRetry)
+          });
+        }
+      });
+      return () => {
+        listeners.delete(listener);
+        unsub();
+      };
+    },
+    async bindExtensions(uiContext, mode) {
+      runtime.setRebindSession?.(async (nextSession) => {
+        await ensureBound(nextSession, uiContext, mode, uiContext.capabilities);
+      });
+      await ensureBound(currentSession(), uiContext, mode, uiContext.capabilities);
+    },
+    async prompt(req) {
+      const session = currentSession();
+      const images = await loadPromptImages(req);
+      const reqMode = req.mode;
+      if (session.isStreaming) {
+        if (reqMode === "steer" && session.steer) {
+          await session.steer(req.text, images);
+          return { disposition: "queued" };
+        }
+        if (session.followUp) {
+          await session.followUp(req.text, images);
+          return { disposition: "queued" };
+        }
+      }
+      const runId = `run-${randomUUID3().slice(0, 8)}`;
+      currentRunId = runId;
+      const promptOptions = {
+        ...images ? { images } : {},
+        ...req.expandTemplates !== void 0 ? { expandPromptTemplates: req.expandTemplates } : {}
+      };
+      void session.prompt(req.text, Object.keys(promptOptions).length > 0 ? promptOptions : void 0).catch(
+        (error) => {
+          if (currentRunId !== runId) return;
+          currentRunId = void 0;
+          emitEvent({
+            type: "agent_settled",
+            runId,
+            aborted: false,
+            error: error instanceof Error ? error.message : String(error)
+          });
+        }
+      );
+      return { disposition: "started", runId };
+    },
+    async steer(req) {
+      const images = await loadPromptImages(req);
+      await currentSession().steer?.(req.text, images);
+    },
+    async followUp(req) {
+      const images = await loadPromptImages(req);
+      await currentSession().followUp?.(req.text, images);
+    },
+    async abort() {
+      await currentSession().abort();
+    },
+    async compact(customInstructions) {
+      await currentSession().compact?.(customInstructions);
+    },
+    async runBash(command, excludeFromContext, signal) {
+      return currentSession().executeBash?.(command, void 0, { excludeFromContext, signal });
+    },
+    async abortBash() {
+      currentSession().abortBash?.();
+    },
+    async handleControlOp(type, payload) {
+      const session = currentSession();
+      const params = extractOpParams(payload);
+      if (type === "models.list") {
+        const models = await runtime.services.modelRuntime?.getAvailableModels?.() ?? [];
+        return {
+          models: models.map((m) => ({
+            provider: m.provider,
+            modelId: m.id,
+            displayName: m.name ?? m.id
+          }))
+        };
+      }
+      if (type === "model.set") {
+        if (!session.setModel) throw new UnsupportedControlOpError(type);
+        const models = await runtime.services.modelRuntime?.getAvailableModels?.() ?? [];
+        const found = models.find((m) => m.provider === params.provider && m.id === params.modelId);
+        if (!found) throw new Error(`Model not found: ${String(params.provider)}/${String(params.modelId)}`);
+        await session.setModel(found);
+        return { provider: found.provider, modelId: found.id };
+      }
+      if (type === "model.cycle") {
+        if (!session.cycleModel) throw new UnsupportedControlOpError(type);
+        const dir = params.direction === "backward" ? "backward" : "forward";
+        return await session.cycleModel(dir) ?? { unchanged: true };
+      }
+      if (type === "thinking.set" && typeof params.level === "string") {
+        if (!session.setThinkingLevel) throw new UnsupportedControlOpError(type);
+        session.setThinkingLevel(params.level);
+        return { level: params.level };
+      }
+      if (type === "thinking.cycle") {
+        if (!session.cycleThinkingLevel) throw new UnsupportedControlOpError(type);
+        return { level: session.cycleThinkingLevel() };
+      }
+      if (type === "session.new") {
+        if (!runtime.newSession) throw new UnsupportedControlOpError(type);
+        const res = await runtime.newSession();
+        return { ...res, replaced: !res.cancelled };
+      }
+      if (type === "session.switch" && typeof params.sessionPath === "string") {
+        if (!runtime.switchSession) throw new UnsupportedControlOpError(type);
+        const res = await runtime.switchSession(params.sessionPath);
+        return { ...res, replaced: !res.cancelled };
+      }
+      if (type === "session.fork" && typeof params.entryId === "string") {
+        if (!runtime.fork) throw new UnsupportedControlOpError(type);
+        const res = await runtime.fork(params.entryId);
+        return { ...res, replaced: !res.cancelled };
+      }
+      if (type === "session.navigate_tree" && typeof params.targetId === "string") {
+        if (!session.navigateTree) throw new UnsupportedControlOpError(type);
+        return session.navigateTree(params.targetId);
+      }
+      if (type === "session.reload") {
+        if (!session.reload) throw new UnsupportedControlOpError(type);
+        await session.reload();
+        return { reloaded: true };
+      }
+      if (type === "session.set_name" && typeof params.name === "string") {
+        session.sessionManager.appendSessionInfo?.(params.name);
+        return { name: params.name };
+      }
+      if (type === "session.stats") {
+        if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
+        return session.getSessionStats();
+      }
+      throw new UnsupportedControlOpError(type);
+    },
+    async dispose() {
+      runtime.setRebindSession?.(void 0);
+      await runtime.dispose();
+    }
+  };
+}
+function createPiNativeHostBootstrap(cliArgs) {
+  return async (ctx) => {
+    const mod = await loadPiNativeHostModule();
+    const result = await mod.bootstrapNativeHostRuntime(cliArgs.piArgs, {
+      cwd: process.cwd(),
+      prompter: createBootPrompter(ctx)
+    });
+    const diagnostics = (result.startupDiagnostics ?? []).map((d) => ({
+      level: d.type === "error" ? "error" : d.type === "warning" ? "warning" : "info",
+      message: d.message
+    }));
+    return adaptRuntimeToAdapter(result.runtime, diagnostics);
+  };
+}
+async function runNativeHostCli(argv = process.argv.slice(2)) {
+  const cliArgs = parseNativeHostArgs(argv);
+  await startNativeHost(cliArgs, createPiNativeHostBootstrap(cliArgs));
+}
+function isMainModule(entryArg, moduleUrl) {
+  if (!entryArg) return false;
+  const target = fileURLToPath(moduleUrl);
+  try {
+    return realpathSync(entryArg) === realpathSync(target);
+  } catch {
+    return path3.resolve(entryArg) === path3.resolve(target);
+  }
+}
+if (isMainModule(process.argv[1], import.meta.url)) {
+  runNativeHostCli().catch((err) => {
+    process.stderr.write(`metis-tui-host: ${err instanceof Error ? err.message : String(err)}
+`);
+    process.exitCode = 1;
+  });
+}
+export {
+  adaptRuntimeToAdapter,
+  createBootPrompter,
+  createPiNativeHostBootstrap,
+  resolvePairedPiNativeHostUrl,
+  runNativeHostCli
+};

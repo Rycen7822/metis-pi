@@ -788,7 +788,7 @@ impl AppStore {
             }
             if let Some(phase_str) = act.get("phase").and_then(serde_json::Value::as_str) {
                 let phase = match phase_str {
-                    "waiting_for_input" | "waiting" => ActivityPhase::WaitingForInput,
+                    "waiting_for_input" | "waiting-for-input" | "waiting" => ActivityPhase::WaitingForInput,
                     "writing" => ActivityPhase::Writing,
                     _ => ActivityPhase::Working,
                 };
@@ -945,5 +945,30 @@ mod tests {
             }),
         ));
         assert!(store.doc.get_entry("stale-entry").is_none(), "stale session Before page must be rejected");
+    }
+
+    #[test]
+    fn appearance_telemetry_parses_waiting_for_input_variants_without_leaking_status() {
+        let mut store = AppStore::default();
+        for (phase_str, expected) in [
+            ("waiting-for-input", ActivityPhase::WaitingForInput),
+            ("waiting_for_input", ActivityPhase::WaitingForInput),
+            ("waiting", ActivityPhase::WaitingForInput),
+            ("writing", ActivityPhase::Writing),
+            ("working", ActivityPhase::Working),
+        ] {
+            let payload = format!(r#"{{"activity":{{"phase":"{phase_str}","elapsedMs":420}}}}"#);
+            store.reduce_envelope(WireEnvelope::control(
+                None,
+                None,
+                Message::Status(metis_tui_protocol::StatusPayload {
+                    key: "metis:telemetry".into(),
+                    text: Some(payload),
+                }),
+            ));
+            assert_eq!(store.working_indicator.snapshot.phase, expected, "phase {phase_str}");
+            assert_eq!(store.working_indicator.snapshot.elapsed_ms, 420);
+        }
+        assert!(store.statuses.iter().all(|(k, _)| k != "metis:telemetry"));
     }
 }

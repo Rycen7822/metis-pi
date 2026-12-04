@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { type HistorySessionSource, HistoryViewService } from "./history-view.ts";
+import { MetisBridgeRegistry } from "./metis-bridges/registry.ts";
 import {
 	METIS_BRIDGE_REGISTRY_SYMBOL,
-	MetisBridgeRegistry,
 	acquireNativeUiHostLease,
 	type MetisBridge,
-} from "./metis-bridges/index.ts";
+} from "./metis-bridges/types.ts";
 import {
 	NATIVE_UI_CAPABILITIES,
 	type NativeExtensionUIContext,
@@ -687,6 +687,17 @@ export class NativeHostServer {
 		this.emit("data", "entry.link", payload);
 	}
 
+	async replaceSession(session: HeadlessSessionAdapter, reason: string): Promise<void> {
+		const previousSessionId = this.session?.sessionManager.getSessionId();
+		await this.bindSession(session);
+		if (!this.historyView || this.disposed) return;
+		this.emit("control", "session.replaced", {
+			snapshot: this.historyView.currentSnapshotKey("chat"),
+			reason,
+			...(previousSessionId ? { previousSessionId } : {}),
+		});
+	}
+
 	notifyViewInvalidated(reason: InvalidationReason): void {
 		if (!this.historyView || this.disposed) return;
 		if (reason === "file_rewrite") this.historyView.bumpStoreGeneration();
@@ -945,9 +956,31 @@ export class NativeHostServer {
 			case "session.navigate_tree":
 			case "session.reload": {
 				await this.runSerializedSwitch(async () => {
+					const previousSessionId = session.sessionManager.getSessionId();
 					this.uiController.cancelAllPending(`session_transition:${env.type}`);
 					await this.bridges.onSessionTransition(`session_transition:${env.type}`);
 					const result = await session.handleControlOp?.(env.type, env.payload, signal);
+					const cancelled = Boolean(
+						result && typeof result === "object" && (result as { cancelled?: unknown }).cancelled === true,
+					);
+					if (!cancelled && this.session === session) {
+						const currentSessionId = session.sessionManager.getSessionId();
+						const explicitlyReplaced = Boolean(
+							result && typeof result === "object" && (result as { replaced?: unknown }).replaced === true,
+						);
+						if (env.type !== "session.reload" && (currentSessionId !== previousSessionId || explicitlyReplaced)) {
+							await this.bindSession(session);
+							if (this.historyView && !this.disposed) {
+								this.emit("control", "session.replaced", {
+									snapshot: this.historyView.currentSnapshotKey("chat"),
+									reason: env.type,
+									...(previousSessionId ? { previousSessionId } : {}),
+								});
+							}
+						} else if (env.type === "session.reload" || env.type === "session.navigate_tree") {
+							this.notifyViewInvalidated(env.type === "session.reload" ? "reload" : "branch_switch");
+						}
+					}
 					if (env.id) this.sendResponse(env.id, true, result);
 				});
 				return;

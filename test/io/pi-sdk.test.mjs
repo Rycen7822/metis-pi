@@ -4,7 +4,8 @@ import crypto from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -28,6 +29,9 @@ async function fixture(t, { version = releaseVersion, cliVersion = releaseVersio
   const source = path.join(managedRoot, "releases", version);
   const sdkDir = (release, name) => path.join(release, "node_modules/@earendil-works", `pi-${name}`);
   await cp(path.join(root, "src/pi-sdk"), path.join(pkg, "src/pi-sdk"), { recursive: true });
+  await cp(path.join(root, "assets/native-tools/tui"), path.join(pkg, "assets/native-tools/tui"), { recursive: true });
+  await mkdir(path.join(pkg, "src/tui-host/dist"), { recursive: true });
+  await cp(path.join(root, "src/tui-host/dist/metis-tui-host.mjs"), path.join(pkg, "src/tui-host/dist/metis-tui-host.mjs"));
   for (const name of sdkRuntimePackages) {
     await mkdir(path.join(sdkDir(source, name), "dist/bundle"), { recursive: true });
     await writeFile(path.join(sdkDir(source, name), "package.json"),
@@ -49,11 +53,15 @@ async function fixture(t, { version = releaseVersion, cliVersion = releaseVersio
       await writeFile(path.join(staging, name, "dist/owner.txt"), label);
     }
     await writeFile(path.join(staging, "coding-agent/dist/bundle/cli.js"), `console.log(${JSON.stringify(cliVersion)});\n`);
+    let unpackedBytes = 0;
     for (const file of sdkFiles) {
       await mkdir(path.dirname(path.join(staging, file)), { recursive: true });
-      await writeFile(path.join(staging, file), label);
+      const content = file === "coding-agent/package.json"
+        ? JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: releaseVersion, metisLabel: label })
+        : label;
+      await writeFile(path.join(staging, file), content);
+      unpackedBytes += Buffer.byteLength(content);
     }
-    let unpackedBytes = sdkFiles.length * Buffer.byteLength(label);
     for (const name of sdkPackages) unpackedBytes += Buffer.byteLength(label);
     unpackedBytes += Buffer.byteLength(`console.log(${JSON.stringify(cliVersion)});\n`);
     const archive = path.join(pkg, "assets/pi-sdk", archiveName);
@@ -97,11 +105,22 @@ test("normal SDK install activates all packages together and retains source and 
   assert.equal(installed.patches, sdkPatchCount);
   const active = await h.active(), directory = path.join(h.managedRoot, "releases", active);
   for (const name of sdkPackages) assert.equal(await readFile(path.join(h.sdkDir(directory, name), "dist/owner.txt"), "utf8"), "new-sdk");
-  for (const file of sdkFiles)
-    assert.equal(await readFile(path.join(directory, "node_modules/@earendil-works", `pi-${file}`), "utf8"), "new-sdk");
+  for (const file of sdkFiles) {
+    const content = await readFile(path.join(directory, "node_modules/@earendil-works", `pi-${file}`), "utf8");
+    assert.equal(file === "coding-agent/package.json" ? JSON.parse(content).metisLabel : content, "new-sdk");
+  }
   assert.equal(JSON.parse(await readFile(path.join(directory, "metis-sdk.json"), "utf8")).previousRelease, releaseVersion);
-  if (process.platform !== "win32") assert.equal((await run(path.join(directory, "node_modules/.bin/pi"), ["--version"]))
-    .stdout.trim(), releaseVersion);
+  if (process.platform !== "win32") {
+    assert.equal((await run(path.join(directory, "node_modules/.bin/pi"), ["--version"])).stdout.trim(), releaseVersion);
+    const metisStat = await fs.lstat(installed.metisBin);
+    assert.ok(metisStat.isFile() && !metisStat.isSymbolicLink(), "metis binary must be physical");
+    const hostStat = await fs.lstat(installed.metisHostEntry);
+    assert.ok(hostStat.isFile() && !hostStat.isSymbolicLink(), "metis-tui-host.mjs must be physical");
+    assert.equal(
+      (await run(installed.metisBin, ["--version"], { env: { ...process.env, METIS_NODE_BIN: process.execPath } })).stdout.trim(),
+      releaseVersion,
+    );
+  }
   const again = await h.ensureSDK({ managedRoot: h.managedRoot, runningPackageDir: installed.packageDir });
   assert.equal(again.status, "current");
   assert.equal(again.restartRequired, false);
@@ -136,8 +155,10 @@ test("project SDK preparation replaces all verified payloads and rejects mixed v
     await assert.rejects(readFile(path.join(target, "dist/stale.txt")), { code: "ENOENT" });
     await writeFile(path.join(target, "dist/owner.txt"), "before-rejected-prepare");
   }
-  for (const file of sdkFiles)
-    assert.equal(await readFile(path.join(h.pkg, "node_modules/@earendil-works", `pi-${file}`), "utf8"), "new-sdk");
+  for (const file of sdkFiles) {
+    const content = await readFile(path.join(h.pkg, "node_modules/@earendil-works", `pi-${file}`), "utf8");
+    assert.equal(file === "coding-agent/package.json" ? JSON.parse(content).metisLabel : content, "new-sdk");
+  }
   const core = h.sdkDir(h.pkg, "agent-core");
   await writeFile(path.join(core, "package.json"), JSON.stringify({ name: "@earendil-works/pi-agent-core", version: legacyVersion }));
   await assert.rejects(prepare(), new RegExp(`SDK preparation requires Pi ${releaseVersion.replaceAll(".", "\\.")}`));
@@ -431,5 +452,48 @@ test("BOM tolerance stays limited to the managed-install marker", async t => {
   const before = await h.snapshot();
   await assert.rejects(h.ensureSDK({ managedRoot: h.managedRoot }), SyntaxError);
   assert.deepEqual(await h.snapshot(), before);
+  await h.preserved();
+});
+
+test("standalone metis launcher resolves managed release and fails explicitly on unsupported platforms", async t => {
+  const h = await fixture(t);
+  await h.ensureSDK({ managedRoot: h.managedRoot });
+  const launcher = path.join(h.pkg, "src/pi-sdk/metis-launcher.mjs");
+  if ((process.platform === "linux" || process.platform === "win32") && process.arch === "x64") {
+    const out = await run(process.execPath, [launcher, "--version"], {
+      timeout: 30_000,
+      windowsHide: true,
+      env: { ...process.env, PI_MANAGED_INSTALL_ROOT: h.managedRoot, METIS_NODE_BIN: process.execPath },
+    });
+    assert.equal(out.stdout.trim(), releaseVersion);
+    if (process.platform !== "win32") {
+      // Simulate npm bin symlink invocation: realpath guard must still execute the launcher.
+      const linkDir = await mkdtemp(path.join(os.tmpdir(), "metis-bin-link-"));
+      t.after(() => rm(linkDir, { recursive: true, force: true }));
+      const linkPath = path.join(linkDir, "metis");
+      await symlink(launcher, linkPath);
+      const viaLink = await run(process.execPath, [linkPath, "--version"], {
+        timeout: 30_000,
+        env: { ...process.env, PI_MANAGED_INSTALL_ROOT: h.managedRoot, METIS_NODE_BIN: process.execPath },
+      });
+      assert.equal(viaLink.stdout.trim(), releaseVersion);
+    }
+  }
+  const winRelease = await h.ensureSDK({ managedRoot: h.managedRoot, platform: "win32", arch: "x64" });
+  assert.equal(path.basename(winRelease.metisBin), "metis.exe");
+  assert.ok((await fs.lstat(winRelease.metisBin)).isFile());
+  assert.ok((await fs.lstat(winRelease.metisHostEntry)).isFile());
+
+  const unsupported = await h.ensureSDK({ managedRoot: h.managedRoot, platform: "darwin", arch: "arm64" });
+  const stubBody = await readFile(unsupported.metisBin, "utf8");
+  assert.match(stubBody, /only supported on linux-x64 and win32-x64/);
+  if (process.platform !== "win32") {
+    await assert.rejects(
+      run(unsupported.metisBin, ["--version"]),
+      err => err.code === 1 && /only supported on linux-x64 and win32-x64/.test(err.stderr),
+    );
+    const activeDir = path.join(h.managedRoot, "releases", await h.active());
+    assert.equal((await run(path.join(activeDir, "node_modules/.bin/pi"), ["--version"])).stdout.trim(), releaseVersion);
+  }
   await h.preserved();
 });
