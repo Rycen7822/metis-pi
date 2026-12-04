@@ -1,13 +1,20 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { sdkPatchCount, sdkUpstreamCommit, sdkVersion } from "../../src/pi-sdk/artifact.mjs";
-import { encodeJsonLine, WireStreamDecoder } from "../../src/tui-host/entry.ts";
+import { adaptRuntimeToAdapter, createBootPrompter } from "../../src/tui-host/cli.ts";
+import {
+	encodeJsonLine,
+	KNOWN_BLOCKED_KINDS,
+	NativeHostServer,
+	NativeHostTransport,
+	WireStreamDecoder,
+} from "../../src/tui-host/entry.ts";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const codingAgentDir = path.join(repoRoot, "node_modules", "@earendil-works", "pi-coding-agent");
@@ -251,4 +258,216 @@ test("all 32 Pi 1.8.0 patches replay cleanly on pinned upstream source with zero
 	} finally {
 		rmSync(tempRoot, { recursive: true, force: true });
 	}
+});
+
+test("cli host adapter: permission blockedKind, prompt error/attachments/steer, session.new rebind, and unsupported op error", async (t) => {
+	// 1. Trust boot prompter must use KNOWN_BLOCKED_KINDS ("permission"), never unknown "trust".
+	const bootRequests = [];
+	const prompter = createBootPrompter({
+		bootId: "b1",
+		connectionId: "c1",
+		uiContext: { notify() {} },
+		async requestBootDecision(req) {
+			bootRequests.push(req);
+			return { accepted: true, choiceId: req.options[0]?.id, cancelled: false, timedOut: false };
+		},
+	});
+	const trustCtx = prompter.createProjectTrustContext({ cwd: "/tmp/proj" });
+	await trustCtx.ui.select("Trust?", ["Allow", "Deny"]);
+	await trustCtx.ui.confirm("Trust?", "Allow project?");
+	assert.equal(bootRequests.length, 2);
+	for (const req of bootRequests) {
+		assert.equal(req.blockedKind, "permission");
+		assert.ok(KNOWN_BLOCKED_KINDS.includes(req.blockedKind));
+	}
+
+	// 2. Build a realistic two-session runtime to verify prompt rejection, image attachments, steer,
+	//    dynamic session rebinding on session.new (emitting session.replaced), and unsupported op rejection.
+	const tempRoot = mkdtempSync(path.join(os.tmpdir(), "metis-cli-adapter-"));
+	t.after(() => rmSync(tempRoot, { recursive: true, force: true }));
+	const imgPath = path.join(tempRoot, "clip.png");
+	const imgBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+	writeFileSync(imgPath, imgBytes);
+
+	const makeSession = (sessionId) => {
+		let disposed = false;
+		let bindCount = 0;
+		let unsubscribed = false;
+		const evListeners = new Set();
+		const appendListeners = new Set();
+		const promptCalls = [];
+		const steerCalls = [];
+		const sm = {
+			getSessionId: () => sessionId,
+			getLeafId: () => null,
+			getEntryMetadata: () => undefined,
+			getEntriesMetadata: () => [],
+			getBranchMetadata: () => [],
+			onEntryAppended(fn) {
+				appendListeners.add(fn);
+				return () => appendListeners.delete(fn);
+			},
+			emitAppend(id) {
+				for (const fn of appendListeners) {
+					fn({ entry: { id, parentId: null, type: "message" }, durability: "written" });
+				}
+			},
+		};
+		const session = {
+			sessionManager: sm,
+			model: { provider: "openai", id: "gpt-5" },
+			isStreaming: false,
+			failNextPrompt: false,
+			subscribe(fn) {
+				evListeners.add(fn);
+				return () => {
+					unsubscribed = true;
+					evListeners.delete(fn);
+				};
+			},
+			async bindExtensions() {
+				if (disposed) throw new Error(`bindExtensions on disposed ${sessionId}`);
+				bindCount += 1;
+			},
+			async prompt(text, options) {
+				if (disposed) throw new Error(`prompt on disposed ${sessionId}`);
+				promptCalls.push({ text, options });
+				if (session.failNextPrompt) {
+					session.failNextPrompt = false;
+					throw new Error("no active model configured");
+				}
+				for (const fn of evListeners) fn({ type: "agent_start" });
+				for (const fn of evListeners) fn({ type: "agent_end", aborted: false });
+			},
+			async steer(text, images) {
+				if (disposed) throw new Error(`steer on disposed ${sessionId}`);
+				steerCalls.push({ text, images });
+			},
+			async abort() {},
+			markDisposed() { disposed = true; },
+			stats: () => ({ disposed, bindCount, unsubscribed, promptCalls, steerCalls, evListeners: evListeners.size }),
+		};
+		return session;
+	};
+
+	const s1 = makeSession("sess-1");
+	const s2 = makeSession("sess-2");
+	let active = s1;
+	let rebindHook;
+	const fakeRuntime = {
+		get session() { return active; },
+		services: { settingsManager: { isProjectTrusted: () => true } },
+		setRebindSession(fn) { rebindHook = fn; },
+		async newSession() {
+			s1.markDisposed();
+			active = s2;
+			if (rebindHook) await rebindHook(s2);
+			return { cancelled: false };
+		},
+		async dispose() {},
+	};
+
+	const endpoint =
+		process.platform === "win32"
+			? `\\\\.\\pipe\\metis-cli-adapter-${process.pid}-${Date.now()}`
+			: path.join(tempRoot, "a.sock");
+	const transport = new NativeHostTransport();
+	const server = new NativeHostServer({
+		release: "test-adapter",
+		transport,
+		bootstrap: async () => adaptRuntimeToAdapter(fakeRuntime, []),
+	});
+	await transport.listen(endpoint);
+	const sock = await new Promise((resolve, reject) => {
+		const s = net.createConnection(endpoint);
+		s.once("connect", () => resolve(s));
+		s.once("error", reject);
+	});
+	t.after(async () => {
+		sock.destroy();
+		await server.shutdown("test_done");
+	});
+
+	const decoder = new WireStreamDecoder();
+	const frames = [];
+	const waiters = [];
+	sock.on("data", (chunk) => {
+		for (const f of decoder.push(chunk)) {
+			if (f.kind !== "json") continue;
+			frames.push(f.envelope);
+			while (waiters.length) waiters.shift()();
+		}
+	});
+	const waitFor = async (pred, label) => {
+		const end = Date.now() + 4000;
+		for (;;) {
+			const idx = frames.findIndex(pred);
+			if (idx >= 0) return frames.splice(idx, 1)[0];
+			if (Date.now() >= end) throw new Error(`Timed out waiting for ${label}; got=${frames.map((f) => f.type)}`);
+			await new Promise((r) => { const tm = setTimeout(r, 50); waiters.push(() => { clearTimeout(tm); r(); }); });
+		}
+	};
+	const send = (env) => sock.write(encodeJsonLine(env));
+
+	send({ v: 1, lane: "control", id: "h1", type: "hello", payload: { major: 1, minor: 0, release: "test-adapter", clientName: "t" } });
+	await waitFor((f) => f.type === "host.ready", "host.ready");
+	assert.equal(s1.stats().bindCount, 1);
+
+	// 2a. prompt() rejection emits terminal run.settled with error instead of hanging!
+	s1.failNextPrompt = true;
+	send({
+		v: 1,
+		lane: "control",
+		id: "p-fail",
+		type: "turn.prompt",
+		payload: { text: "hello with image", images: [{ id: "img-1", mimeType: "image/png", byteLen: imgBytes.length, path: imgPath }] },
+	});
+	const ack = await waitFor((f) => f.type === "turn.ack" && f.id === "p-fail", "turn.ack");
+	assert.equal(ack.payload.disposition, "started");
+	const settled = await waitFor((f) => f.type === "run.settled" && f.payload.runId === ack.payload.runId, "error run.settled");
+	assert.equal(settled.payload.aborted, false);
+	assert.match(settled.payload.error, /no active model configured/);
+	assert.equal(s1.stats().promptCalls[0].options.images[0].data, imgBytes.toString("base64"));
+	assert.equal(s1.stats().promptCalls[0].options.images[0].mimeType, "image/png");
+
+	// 2b. Streaming steer routes to session.steer with attachments.
+	s1.isStreaming = true;
+	send({
+		v: 1,
+		lane: "control",
+		id: "p-steer",
+		type: "turn.prompt",
+		payload: { text: "steer now", mode: "steer", images: [{ id: "img-2", mimeType: "image/png", byteLen: imgBytes.length, path: imgPath }] },
+	});
+	const steerAck = await waitFor((f) => f.type === "turn.ack" && f.id === "p-steer", "steer ack");
+	assert.equal(steerAck.payload.disposition, "queued");
+	assert.equal(s1.stats().steerCalls.length, 1);
+	assert.equal(s1.stats().steerCalls[0].images[0].data, imgBytes.toString("base64"));
+	s1.isStreaming = false;
+
+	// 2c. session.new replaces session dynamically, unsubscribes s1, binds s2 once, and emits session.replaced!
+	send({ v: 1, lane: "control", id: "sn1", type: "session.new", payload: {} });
+	const replaced = await waitFor((f) => f.type === "session.replaced", "session.replaced");
+	assert.equal(replaced.payload.previousSessionId, "sess-1");
+	assert.equal(replaced.payload.snapshot.sessionId, "sess-2");
+	assert.equal(replaced.payload.reason, "session.new");
+	const snResp = await waitFor((f) => f.type === "response" && f.payload.requestId === "sn1", "session.new response");
+	assert.equal(snResp.payload.ok, true);
+	assert.equal(s1.stats().unsubscribed, true);
+	assert.equal(s2.stats().bindCount, 1, "new session must bindExtensions exactly once");
+
+	// Subsequent prompt & append events run on s2 (never disposed s1)!
+	send({ v: 1, lane: "control", id: "p-s2", type: "turn.prompt", payload: { text: "after new" } });
+	const s2Ack = await waitFor((f) => f.type === "turn.ack" && f.id === "p-s2", "s2 ack");
+	await waitFor((f) => f.type === "run.settled" && f.payload.runId === s2Ack.payload.runId, "s2 settled");
+	assert.equal(s2.stats().promptCalls.length, 1);
+	s2.sessionManager.emitAppend("entry-s2-1");
+	const link = await waitFor((f) => f.type === "entry.link" && f.payload.entryId === "entry-s2-1", "s2 entry.link");
+	assert.equal(link.payload.entryId, "entry-s2-1");
+
+	// 2d. Unsupported control op rejects honestly with UNSUPPORTED_MESSAGE (never fake { ok: true }).
+	send({ v: 1, lane: "control", id: "bad-op", type: "session.export_jsonl", payload: {} });
+	const badResp = await waitFor((f) => f.type === "response" && f.payload.requestId === "bad-op", "unsupported response");
+	assert.equal(badResp.payload.ok, false);
+	assert.equal(badResp.payload.error.code, "UNSUPPORTED_MESSAGE");
 });

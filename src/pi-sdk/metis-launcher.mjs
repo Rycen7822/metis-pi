@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { chmod, copyFile, lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { digest } from "./artifact.mjs";
 
 const validRelease = (value) => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$/.test(value);
@@ -116,7 +116,17 @@ export async function resolveManagedMetisBin({
 	return metisBin;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+async function isMainModule(entryArg, moduleUrl) {
+	if (!entryArg) return false;
+	const target = fileURLToPath(moduleUrl);
+	try {
+		return (await realpath(entryArg)) === (await realpath(target));
+	} catch {
+		return path.resolve(entryArg) === path.resolve(target);
+	}
+}
+
+if (await isMainModule(process.argv[1], import.meta.url)) {
 	try {
 		const bin = await resolveManagedMetisBin();
 		const result = spawnSync(bin, process.argv.slice(2), {

@@ -4,7 +4,8 @@ import crypto from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
@@ -465,6 +466,18 @@ test("standalone metis launcher resolves managed release and fails explicitly on
       env: { ...process.env, PI_MANAGED_INSTALL_ROOT: h.managedRoot, METIS_NODE_BIN: process.execPath },
     });
     assert.equal(out.stdout.trim(), releaseVersion);
+    if (process.platform !== "win32") {
+      // Simulate npm bin symlink invocation: realpath guard must still execute the launcher.
+      const linkDir = await mkdtemp(path.join(os.tmpdir(), "metis-bin-link-"));
+      t.after(() => rm(linkDir, { recursive: true, force: true }));
+      const linkPath = path.join(linkDir, "metis");
+      await symlink(launcher, linkPath);
+      const viaLink = await run(process.execPath, [linkPath, "--version"], {
+        timeout: 30_000,
+        env: { ...process.env, PI_MANAGED_INSTALL_ROOT: h.managedRoot, METIS_NODE_BIN: process.execPath },
+      });
+      assert.equal(viaLink.stdout.trim(), releaseVersion);
+    }
   }
   const winRelease = await h.ensureSDK({ managedRoot: h.managedRoot, platform: "win32", arch: "x64" });
   assert.equal(path.basename(winRelease.metisBin), "metis.exe");

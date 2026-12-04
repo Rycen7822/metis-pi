@@ -8,17 +8,18 @@
  * `AgentSessionRuntime` to `NativeHostServer`.
  */
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { type NativeHostCliArgs, parseNativeHostArgs, startNativeHost } from "./launch.ts";
 import type {
 	HeadlessSessionAdapter,
 	HeadlessSessionEvent,
 	HostBootstrapContext,
 	SessionAppendNotification,
 } from "./host-server.ts";
-import type { DiagnosticItem, TurnPromptPayload } from "./protocol-types.ts";
+import { type NativeHostCliArgs, parseNativeHostArgs, startNativeHost } from "./launch.ts";
+import type { AttachmentRef, DiagnosticItem, TurnPromptPayload } from "./protocol-types.ts";
 
 interface PiEntryAppendedEvent {
 	entry: { id: string; parentId?: string | null; type: string; message?: unknown };
@@ -43,15 +44,21 @@ interface PiSessionManagerLike {
 	appendSessionInfo?(name: string): void;
 }
 
-interface PiAgentSessionLike {
+interface PiImageContent {
+	type: "image";
+	data: string;
+	mimeType: string;
+}
+
+export interface PiAgentSessionLike {
 	readonly sessionManager: PiSessionManagerLike;
 	readonly model?: { provider?: string; id?: string; name?: string };
 	readonly isStreaming?: boolean;
 	subscribe(listener: (event: Record<string, unknown>) => void): () => void;
 	bindExtensions(bindings: { uiContext: unknown; mode: "native-ui"; uiCapabilities?: readonly string[] }): Promise<void>;
-	prompt(text: string, options?: { images?: unknown[] }): Promise<void>;
-	steer?(text: string): Promise<void>;
-	followUp?(text: string): Promise<void>;
+	prompt(text: string, options?: { images?: PiImageContent[]; expandPromptTemplates?: boolean }): Promise<void>;
+	steer?(text: string, images?: PiImageContent[]): Promise<void>;
+	followUp?(text: string, images?: PiImageContent[]): Promise<void>;
 	abort(): Promise<void>;
 	compact?(customInstructions?: string): Promise<unknown>;
 	executeBash?(
@@ -61,17 +68,24 @@ interface PiAgentSessionLike {
 	): Promise<unknown>;
 	abortBash?(): void;
 	setModel?(model: unknown): Promise<void>;
+	cycleModel?(direction?: "forward" | "backward"): Promise<unknown>;
 	setThinkingLevel?(level: string): void;
+	cycleThinkingLevel?(): unknown;
+	navigateTree?(targetId: string, options?: Record<string, unknown>): Promise<unknown>;
+	getSessionStats?(): unknown;
 	reload?(): Promise<void>;
 }
 
-interface PiRuntimeLike {
+export interface PiRuntimeLike {
 	readonly session: PiAgentSessionLike;
 	readonly services: {
 		settingsManager: { isProjectTrusted?(): boolean };
 		modelRuntime?: { getAvailableModels?(): Promise<Array<{ provider: string; id: string; name?: string }>> };
 	};
+	setRebindSession?(fn?: (session: PiAgentSessionLike) => Promise<void>): void;
 	newSession?(): Promise<{ cancelled: boolean }>;
+	switchSession?(sessionPath: string): Promise<{ cancelled: boolean }>;
+	fork?(entryId: string, options?: { position?: "before" | "at" }): Promise<{ cancelled: boolean; selectedText?: string }>;
 	dispose(): Promise<void>;
 }
 
@@ -83,6 +97,14 @@ interface PiNativeHostModule {
 		runtime: PiRuntimeLike;
 		startupDiagnostics?: Array<{ type: "error" | "warning" | "info"; message: string }>;
 	}>;
+}
+
+class UnsupportedControlOpError extends Error {
+	readonly code = "UNSUPPORTED_MESSAGE" as const;
+	constructor(op: string) {
+		super(`Unsupported native-host control operation: "${op}"`);
+		this.name = "UnsupportedControlOpError";
+	}
 }
 
 /** Resolve the paired Pi SDK native-host module strictly from the release layout first. */
@@ -107,7 +129,7 @@ async function loadPiNativeHostModule(): Promise<PiNativeHostModule> {
 	return mod as PiNativeHostModule;
 }
 
-function createBootPrompter(ctx: HostBootstrapContext) {
+export function createBootPrompter(ctx: HostBootstrapContext) {
 	return {
 		createProjectTrustContext({ cwd }: { cwd: string }) {
 			return {
@@ -120,7 +142,7 @@ function createBootPrompter(ctx: HostBootstrapContext) {
 							kind: "trust",
 							cwd,
 							title,
-							blockedKind: "trust",
+							blockedKind: "permission",
 							options: options.map((label, idx) => ({ id: String(idx), label })),
 						});
 						if (!reply.accepted || reply.choiceId === undefined) return undefined;
@@ -132,7 +154,7 @@ function createBootPrompter(ctx: HostBootstrapContext) {
 							cwd,
 							title,
 							message,
-							blockedKind: "trust",
+							blockedKind: "permission",
 							options: [
 								{ id: "allow", label: "Allow" },
 								{ id: "deny", label: "Deny" },
@@ -186,49 +208,100 @@ function createBootPrompter(ctx: HostBootstrapContext) {
 	};
 }
 
-function adaptSessionManager(sm: PiSessionManagerLike): HeadlessSessionAdapter["sessionManager"] {
+function adaptSessionManager(getSm: () => PiSessionManagerLike): HeadlessSessionAdapter["sessionManager"] {
 	return {
-		getSessionId: () => sm.getSessionId(),
-		getLeafId: () => sm.getLeafId(),
-		getEntryMetadata: (id) => sm.getEntryMetadata(id) as never,
-		getEntriesMetadata: () => sm.getEntriesMetadata() as never,
-		getBranchMetadata: (fromId) => sm.getBranchMetadata(fromId) as never,
-		getRawLineByteLength: (id) => sm.getRawLineByteLength?.(id),
-		readRawLineSlice: (id, off, max) => sm.readRawLineSlice?.(id, off, max),
-		getEntryForScan: (id) => sm.getEntryForScan?.(id) as never,
-		getEntry: (id) => sm.getEntry?.(id) as never,
-		onEntryAppended: sm.onEntryAppended
-			? (listener: (info: SessionAppendNotification) => void) =>
-					sm.onEntryAppended!((ev) => {
-						listener({
-							entryId: ev.entry.id,
-							parentId: ev.entry.parentId ?? null,
-							entryType: ev.entry.type,
-							durability: ev.durability,
-							message: ev.entry.message,
-						});
-					})
-			: undefined,
+		getSessionId: () => getSm().getSessionId(),
+		getLeafId: () => getSm().getLeafId(),
+		getEntryMetadata: (id) => getSm().getEntryMetadata(id) as never,
+		getEntriesMetadata: () => getSm().getEntriesMetadata() as never,
+		getBranchMetadata: (fromId) => getSm().getBranchMetadata(fromId) as never,
+		getRawLineByteLength: (id) => getSm().getRawLineByteLength?.(id),
+		readRawLineSlice: (id, off, max) => getSm().readRawLineSlice?.(id, off, max),
+		getEntryForScan: (id) => getSm().getEntryForScan?.(id) as never,
+		getEntry: (id) => getSm().getEntry?.(id) as never,
+		onEntryAppended(listener: (info: SessionAppendNotification) => void) {
+			const sm = getSm();
+			if (!sm.onEntryAppended) return () => {};
+			return sm.onEntryAppended((ev) => {
+				listener({
+					entryId: ev.entry.id,
+					parentId: ev.entry.parentId ?? null,
+					entryType: ev.entry.type,
+					durability: ev.durability,
+					message: ev.entry.message,
+				});
+			});
+		},
 	};
 }
 
-function adaptRuntimeToAdapter(runtime: PiRuntimeLike, startupDiagnostics: DiagnosticItem[]): HeadlessSessionAdapter {
-	const session = runtime.session;
+async function loadPromptImages(req: TurnPromptPayload): Promise<PiImageContent[] | undefined> {
+	const extra = req as TurnPromptPayload & { attachments?: AttachmentRef[] };
+	const refs = req.images ?? extra.attachments;
+	if (!Array.isArray(refs) || refs.length === 0) return undefined;
+	const images: PiImageContent[] = [];
+	for (const ref of refs) {
+		if (!ref?.path) continue;
+		const bytes = await readFile(ref.path);
+		images.push({
+			type: "image",
+			data: bytes.toString("base64"),
+			mimeType: ref.mimeType || "image/png",
+		});
+	}
+	return images.length > 0 ? images : undefined;
+}
+
+function extractOpParams(payload: unknown): Record<string, unknown> {
+	const data = (payload ?? {}) as Record<string, unknown>;
+	if (data.params && typeof data.params === "object") {
+		return { ...data, ...(data.params as Record<string, unknown>) };
+	}
+	return data;
+}
+
+export function adaptRuntimeToAdapter(
+	runtime: PiRuntimeLike,
+	startupDiagnostics: DiagnosticItem[],
+): HeadlessSessionAdapter {
+	const currentSession = () => runtime.session;
 	let currentRunId: string | undefined;
+	const boundSessions = new WeakSet<PiAgentSessionLike>();
+	const listeners = new Set<(event: HeadlessSessionEvent) => void>();
+	const emitEvent = (event: HeadlessSessionEvent) => {
+		for (const listener of listeners) listener(event);
+	};
+	const ensureBound = async (
+		target: PiAgentSessionLike,
+		uiContext: unknown,
+		mode: "native-ui",
+		uiCapabilities?: readonly string[],
+	) => {
+		if (boundSessions.has(target)) return;
+		boundSessions.add(target);
+		await target.bindExtensions({ uiContext, mode, uiCapabilities });
+	};
 
 	return {
-		sessionManager: adaptSessionManager(session.sessionManager),
-		hasModel: Boolean(session.model),
-		projectTrusted: Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? true),
+		sessionManager: adaptSessionManager(() => currentSession().sessionManager),
+		get hasModel() {
+			return Boolean(currentSession().model);
+		},
+		get projectTrusted() {
+			return Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? true);
+		},
 		diagnostics: startupDiagnostics,
 		subscribe(listener: (event: HeadlessSessionEvent) => void) {
-			return session.subscribe((ev) => {
+			listeners.add(listener);
+			const unsub = currentSession().subscribe((ev) => {
 				const type = String(ev.type ?? "");
 				if (type === "agent_start") {
 					currentRunId = currentRunId ?? `run-${randomUUID().slice(0, 8)}`;
 					listener({ type: "agent_start", runId: currentRunId });
 				} else if (type === "message_update") {
-					const ame = ev.assistantMessageEvent as { type?: string; delta?: string; contentIndex?: number } | undefined;
+					const ame = ev.assistantMessageEvent as
+						| { type?: string; delta?: string; contentIndex?: number }
+						| undefined;
 					if (ame && (ame.type === "text_delta" || ame.type === "thinking_delta") && typeof ame.delta === "string") {
 						listener({
 							type: "message_update",
@@ -262,6 +335,12 @@ function adaptRuntimeToAdapter(runtime: PiRuntimeLike, startupDiagnostics: Diagn
 						isError: Boolean(ev.isError),
 						result: ev.result,
 					});
+				} else if (type === "turn_end") {
+					listener({
+						type: "turn_end",
+						messages: Array.isArray(ev.messages) ? ev.messages : undefined,
+						toolResults: Array.isArray(ev.toolResults) ? ev.toolResults : undefined,
+					});
 				} else if (type === "agent_end") {
 					const settledRunId = currentRunId;
 					currentRunId = undefined;
@@ -273,40 +352,75 @@ function adaptRuntimeToAdapter(runtime: PiRuntimeLike, startupDiagnostics: Diagn
 					});
 				}
 			});
+			return () => {
+				listeners.delete(listener);
+				unsub();
+			};
 		},
 		async bindExtensions(uiContext, mode) {
-			await session.bindExtensions({ uiContext, mode, uiCapabilities: uiContext.capabilities });
+			runtime.setRebindSession?.(async (nextSession) => {
+				await ensureBound(nextSession, uiContext, mode, uiContext.capabilities);
+			});
+			await ensureBound(currentSession(), uiContext, mode, uiContext.capabilities);
 		},
 		async prompt(req: TurnPromptPayload) {
-			if (session.isStreaming && session.followUp) {
-				await session.followUp(req.text);
-				return { disposition: "queued" };
+			const session = currentSession();
+			const images = await loadPromptImages(req);
+			const reqMode = (req as TurnPromptPayload & { mode?: string }).mode;
+			if (session.isStreaming) {
+				if (reqMode === "steer" && session.steer) {
+					await session.steer(req.text, images);
+					return { disposition: "queued" };
+				}
+				if (session.followUp) {
+					await session.followUp(req.text, images);
+					return { disposition: "queued" };
+				}
 			}
 			const runId = `run-${randomUUID().slice(0, 8)}`;
 			currentRunId = runId;
-			void session.prompt(req.text).catch(() => {});
+			const promptOptions = {
+				...(images ? { images } : {}),
+				...(req.expandTemplates !== undefined ? { expandPromptTemplates: req.expandTemplates } : {}),
+			};
+			void session.prompt(req.text, Object.keys(promptOptions).length > 0 ? promptOptions : undefined).catch(
+				(error: unknown) => {
+					// Emit terminal error settle if prompt rejected before agent_end so TUI never hangs.
+					if (currentRunId !== runId) return;
+					currentRunId = undefined;
+					emitEvent({
+						type: "agent_settled",
+						runId,
+						aborted: false,
+						error: error instanceof Error ? error.message : String(error),
+					});
+				},
+			);
 			return { disposition: "started", runId };
 		},
 		async steer(req) {
-			await session.steer?.(req.text);
+			const images = await loadPromptImages(req);
+			await currentSession().steer?.(req.text, images);
 		},
 		async followUp(req) {
-			await session.followUp?.(req.text);
+			const images = await loadPromptImages(req);
+			await currentSession().followUp?.(req.text, images);
 		},
 		async abort() {
-			await session.abort();
+			await currentSession().abort();
 		},
 		async compact(customInstructions) {
-			await session.compact?.(customInstructions);
+			await currentSession().compact?.(customInstructions);
 		},
 		async runBash(command, excludeFromContext, signal) {
-			return session.executeBash?.(command, undefined, { excludeFromContext, signal });
+			return currentSession().executeBash?.(command, undefined, { excludeFromContext, signal });
 		},
 		async abortBash() {
-			session.abortBash?.();
+			currentSession().abortBash?.();
 		},
 		async handleControlOp(type, payload) {
-			const data = (payload ?? {}) as Record<string, unknown>;
+			const session = currentSession();
+			const params = extractOpParams(payload);
 			if (type === "models.list") {
 				const models = (await runtime.services.modelRuntime?.getAvailableModels?.()) ?? [];
 				return {
@@ -317,31 +431,64 @@ function adaptRuntimeToAdapter(runtime: PiRuntimeLike, startupDiagnostics: Diagn
 					})),
 				};
 			}
-			if (type === "model.set" && session.setModel) {
+			if (type === "model.set") {
+				if (!session.setModel) throw new UnsupportedControlOpError(type);
 				const models = (await runtime.services.modelRuntime?.getAvailableModels?.()) ?? [];
-				const found = models.find((m) => m.provider === data.provider && m.id === data.modelId);
-				if (!found) throw new Error(`Model not found: ${String(data.provider)}/${String(data.modelId)}`);
+				const found = models.find((m) => m.provider === params.provider && m.id === params.modelId);
+				if (!found) throw new Error(`Model not found: ${String(params.provider)}/${String(params.modelId)}`);
 				await session.setModel(found);
 				return { provider: found.provider, modelId: found.id };
 			}
-			if (type === "thinking.set" && typeof data.level === "string") {
-				session.setThinkingLevel?.(data.level);
-				return { level: data.level };
+			if (type === "model.cycle") {
+				if (!session.cycleModel) throw new UnsupportedControlOpError(type);
+				const dir = params.direction === "backward" ? "backward" : "forward";
+				return (await session.cycleModel(dir)) ?? { unchanged: true };
 			}
-			if (type === "session.new" && runtime.newSession) {
-				return runtime.newSession();
+			if (type === "thinking.set" && typeof params.level === "string") {
+				if (!session.setThinkingLevel) throw new UnsupportedControlOpError(type);
+				session.setThinkingLevel(params.level);
+				return { level: params.level };
 			}
-			if (type === "session.reload" && session.reload) {
+			if (type === "thinking.cycle") {
+				if (!session.cycleThinkingLevel) throw new UnsupportedControlOpError(type);
+				return { level: session.cycleThinkingLevel() };
+			}
+			if (type === "session.new") {
+				if (!runtime.newSession) throw new UnsupportedControlOpError(type);
+				const res = await runtime.newSession();
+				return { ...res, replaced: !res.cancelled };
+			}
+			if (type === "session.switch" && typeof params.sessionPath === "string") {
+				if (!runtime.switchSession) throw new UnsupportedControlOpError(type);
+				const res = await runtime.switchSession(params.sessionPath);
+				return { ...res, replaced: !res.cancelled };
+			}
+			if (type === "session.fork" && typeof params.entryId === "string") {
+				if (!runtime.fork) throw new UnsupportedControlOpError(type);
+				const res = await runtime.fork(params.entryId);
+				return { ...res, replaced: !res.cancelled };
+			}
+			if (type === "session.navigate_tree" && typeof params.targetId === "string") {
+				if (!session.navigateTree) throw new UnsupportedControlOpError(type);
+				return session.navigateTree(params.targetId);
+			}
+			if (type === "session.reload") {
+				if (!session.reload) throw new UnsupportedControlOpError(type);
 				await session.reload();
-				return { ok: true };
+				return { reloaded: true };
 			}
-			if (type === "session.set_name" && typeof data.name === "string") {
-				session.sessionManager.appendSessionInfo?.(data.name);
-				return { name: data.name };
+			if (type === "session.set_name" && typeof params.name === "string") {
+				session.sessionManager.appendSessionInfo?.(params.name);
+				return { name: params.name };
 			}
-			return { ok: true };
+			if (type === "session.stats") {
+				if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
+				return session.getSessionStats();
+			}
+			throw new UnsupportedControlOpError(type);
 		},
 		async dispose() {
+			runtime.setRebindSession?.(undefined);
 			await runtime.dispose();
 		},
 	};
@@ -367,7 +514,17 @@ export async function runNativeHostCli(argv: readonly string[] = process.argv.sl
 	await startNativeHost(cliArgs, createPiNativeHostBootstrap(cliArgs));
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isMainModule(entryArg: string | undefined, moduleUrl: string): boolean {
+	if (!entryArg) return false;
+	const target = fileURLToPath(moduleUrl);
+	try {
+		return realpathSync(entryArg) === realpathSync(target);
+	} catch {
+		return path.resolve(entryArg) === path.resolve(target);
+	}
+}
+
+if (isMainModule(process.argv[1], import.meta.url)) {
 	runNativeHostCli().catch((err) => {
 		process.stderr.write(`metis-tui-host: ${err instanceof Error ? err.message : String(err)}\n`);
 		process.exitCode = 1;

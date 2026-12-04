@@ -3,7 +3,8 @@ import { createRequire as __metisCreateRequire } from "node:module"; const requi
 
 // src/tui-host/cli.ts
 import { randomUUID as randomUUID3 } from "node:crypto";
-import { existsSync as existsSync2 } from "node:fs";
+import { existsSync as existsSync2, realpathSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import path3 from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -1661,6 +1662,16 @@ var NativeHostServer = class {
     };
     this.emit("data", "entry.link", payload);
   }
+  async replaceSession(session, reason) {
+    const previousSessionId = this.session?.sessionManager.getSessionId();
+    await this.bindSession(session);
+    if (!this.historyView || this.disposed) return;
+    this.emit("control", "session.replaced", {
+      snapshot: this.historyView.currentSnapshotKey("chat"),
+      reason,
+      ...previousSessionId ? { previousSessionId } : {}
+    });
+  }
   notifyViewInvalidated(reason) {
     if (!this.historyView || this.disposed) return;
     if (reason === "file_rewrite") this.historyView.bumpStoreGeneration();
@@ -1906,9 +1917,31 @@ var NativeHostServer = class {
       case "session.navigate_tree":
       case "session.reload": {
         await this.runSerializedSwitch(async () => {
+          const previousSessionId = session.sessionManager.getSessionId();
           this.uiController.cancelAllPending(`session_transition:${env.type}`);
           await this.bridges.onSessionTransition(`session_transition:${env.type}`);
           const result = await session.handleControlOp?.(env.type, env.payload, signal);
+          const cancelled = Boolean(
+            result && typeof result === "object" && result.cancelled === true
+          );
+          if (!cancelled && this.session === session) {
+            const currentSessionId = session.sessionManager.getSessionId();
+            const explicitlyReplaced = Boolean(
+              result && typeof result === "object" && result.replaced === true
+            );
+            if (env.type !== "session.reload" && (currentSessionId !== previousSessionId || explicitlyReplaced)) {
+              await this.bindSession(session);
+              if (this.historyView && !this.disposed) {
+                this.emit("control", "session.replaced", {
+                  snapshot: this.historyView.currentSnapshotKey("chat"),
+                  reason: env.type,
+                  ...previousSessionId ? { previousSessionId } : {}
+                });
+              }
+            } else if (env.type === "session.reload" || env.type === "session.navigate_tree") {
+              this.notifyViewInvalidated(env.type === "session.reload" ? "reload" : "branch_switch");
+            }
+          }
           if (env.id) this.sendResponse(env.id, true, result);
         });
         return;
@@ -2552,6 +2585,13 @@ async function startNativeHost(cliArgs, bootstrap) {
 }
 
 // src/tui-host/cli.ts
+var UnsupportedControlOpError = class extends Error {
+  code = "UNSUPPORTED_MESSAGE";
+  constructor(op) {
+    super(`Unsupported native-host control operation: "${op}"`);
+    this.name = "UnsupportedControlOpError";
+  }
+};
 function resolvePairedPiNativeHostUrl(baseUrl = import.meta.url) {
   const candidates = [
     new URL("../@earendil-works/pi-coding-agent/dist/modes/native-host/index.js", baseUrl),
@@ -2584,7 +2624,7 @@ function createBootPrompter(ctx) {
               kind: "trust",
               cwd,
               title,
-              blockedKind: "trust",
+              blockedKind: "permission",
               options: options.map((label, idx) => ({ id: String(idx), label }))
             });
             if (!reply.accepted || reply.choiceId === void 0) return void 0;
@@ -2596,7 +2636,7 @@ function createBootPrompter(ctx) {
               cwd,
               title,
               message,
-              blockedKind: "trust",
+              blockedKind: "permission",
               options: [
                 { id: "allow", label: "Allow" },
                 { id: "deny", label: "Deny" }
@@ -2649,38 +2689,81 @@ function createBootPrompter(ctx) {
     }
   };
 }
-function adaptSessionManager(sm) {
+function adaptSessionManager(getSm) {
   return {
-    getSessionId: () => sm.getSessionId(),
-    getLeafId: () => sm.getLeafId(),
-    getEntryMetadata: (id) => sm.getEntryMetadata(id),
-    getEntriesMetadata: () => sm.getEntriesMetadata(),
-    getBranchMetadata: (fromId) => sm.getBranchMetadata(fromId),
-    getRawLineByteLength: (id) => sm.getRawLineByteLength?.(id),
-    readRawLineSlice: (id, off, max) => sm.readRawLineSlice?.(id, off, max),
-    getEntryForScan: (id) => sm.getEntryForScan?.(id),
-    getEntry: (id) => sm.getEntry?.(id),
-    onEntryAppended: sm.onEntryAppended ? (listener) => sm.onEntryAppended((ev) => {
-      listener({
-        entryId: ev.entry.id,
-        parentId: ev.entry.parentId ?? null,
-        entryType: ev.entry.type,
-        durability: ev.durability,
-        message: ev.entry.message
+    getSessionId: () => getSm().getSessionId(),
+    getLeafId: () => getSm().getLeafId(),
+    getEntryMetadata: (id) => getSm().getEntryMetadata(id),
+    getEntriesMetadata: () => getSm().getEntriesMetadata(),
+    getBranchMetadata: (fromId) => getSm().getBranchMetadata(fromId),
+    getRawLineByteLength: (id) => getSm().getRawLineByteLength?.(id),
+    readRawLineSlice: (id, off, max) => getSm().readRawLineSlice?.(id, off, max),
+    getEntryForScan: (id) => getSm().getEntryForScan?.(id),
+    getEntry: (id) => getSm().getEntry?.(id),
+    onEntryAppended(listener) {
+      const sm = getSm();
+      if (!sm.onEntryAppended) return () => {
+      };
+      return sm.onEntryAppended((ev) => {
+        listener({
+          entryId: ev.entry.id,
+          parentId: ev.entry.parentId ?? null,
+          entryType: ev.entry.type,
+          durability: ev.durability,
+          message: ev.entry.message
+        });
       });
-    }) : void 0
+    }
   };
 }
+async function loadPromptImages(req) {
+  const extra = req;
+  const refs = req.images ?? extra.attachments;
+  if (!Array.isArray(refs) || refs.length === 0) return void 0;
+  const images = [];
+  for (const ref of refs) {
+    if (!ref?.path) continue;
+    const bytes = await readFile(ref.path);
+    images.push({
+      type: "image",
+      data: bytes.toString("base64"),
+      mimeType: ref.mimeType || "image/png"
+    });
+  }
+  return images.length > 0 ? images : void 0;
+}
+function extractOpParams(payload) {
+  const data = payload ?? {};
+  if (data.params && typeof data.params === "object") {
+    return { ...data, ...data.params };
+  }
+  return data;
+}
 function adaptRuntimeToAdapter(runtime, startupDiagnostics) {
-  const session = runtime.session;
+  const currentSession = () => runtime.session;
   let currentRunId;
+  const boundSessions = /* @__PURE__ */ new WeakSet();
+  const listeners = /* @__PURE__ */ new Set();
+  const emitEvent = (event) => {
+    for (const listener of listeners) listener(event);
+  };
+  const ensureBound = async (target, uiContext, mode, uiCapabilities) => {
+    if (boundSessions.has(target)) return;
+    boundSessions.add(target);
+    await target.bindExtensions({ uiContext, mode, uiCapabilities });
+  };
   return {
-    sessionManager: adaptSessionManager(session.sessionManager),
-    hasModel: Boolean(session.model),
-    projectTrusted: Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? true),
+    sessionManager: adaptSessionManager(() => currentSession().sessionManager),
+    get hasModel() {
+      return Boolean(currentSession().model);
+    },
+    get projectTrusted() {
+      return Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? true);
+    },
     diagnostics: startupDiagnostics,
     subscribe(listener) {
-      return session.subscribe((ev) => {
+      listeners.add(listener);
+      const unsub = currentSession().subscribe((ev) => {
         const type = String(ev.type ?? "");
         if (type === "agent_start") {
           currentRunId = currentRunId ?? `run-${randomUUID3().slice(0, 8)}`;
@@ -2720,6 +2803,12 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics) {
             isError: Boolean(ev.isError),
             result: ev.result
           });
+        } else if (type === "turn_end") {
+          listener({
+            type: "turn_end",
+            messages: Array.isArray(ev.messages) ? ev.messages : void 0,
+            toolResults: Array.isArray(ev.toolResults) ? ev.toolResults : void 0
+          });
         } else if (type === "agent_end") {
           const settledRunId = currentRunId;
           currentRunId = void 0;
@@ -2731,41 +2820,74 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics) {
           });
         }
       });
+      return () => {
+        listeners.delete(listener);
+        unsub();
+      };
     },
     async bindExtensions(uiContext, mode) {
-      await session.bindExtensions({ uiContext, mode, uiCapabilities: uiContext.capabilities });
+      runtime.setRebindSession?.(async (nextSession) => {
+        await ensureBound(nextSession, uiContext, mode, uiContext.capabilities);
+      });
+      await ensureBound(currentSession(), uiContext, mode, uiContext.capabilities);
     },
     async prompt(req) {
-      if (session.isStreaming && session.followUp) {
-        await session.followUp(req.text);
-        return { disposition: "queued" };
+      const session = currentSession();
+      const images = await loadPromptImages(req);
+      const reqMode = req.mode;
+      if (session.isStreaming) {
+        if (reqMode === "steer" && session.steer) {
+          await session.steer(req.text, images);
+          return { disposition: "queued" };
+        }
+        if (session.followUp) {
+          await session.followUp(req.text, images);
+          return { disposition: "queued" };
+        }
       }
       const runId = `run-${randomUUID3().slice(0, 8)}`;
       currentRunId = runId;
-      void session.prompt(req.text).catch(() => {
-      });
+      const promptOptions = {
+        ...images ? { images } : {},
+        ...req.expandTemplates !== void 0 ? { expandPromptTemplates: req.expandTemplates } : {}
+      };
+      void session.prompt(req.text, Object.keys(promptOptions).length > 0 ? promptOptions : void 0).catch(
+        (error) => {
+          if (currentRunId !== runId) return;
+          currentRunId = void 0;
+          emitEvent({
+            type: "agent_settled",
+            runId,
+            aborted: false,
+            error: error instanceof Error ? error.message : String(error)
+          });
+        }
+      );
       return { disposition: "started", runId };
     },
     async steer(req) {
-      await session.steer?.(req.text);
+      const images = await loadPromptImages(req);
+      await currentSession().steer?.(req.text, images);
     },
     async followUp(req) {
-      await session.followUp?.(req.text);
+      const images = await loadPromptImages(req);
+      await currentSession().followUp?.(req.text, images);
     },
     async abort() {
-      await session.abort();
+      await currentSession().abort();
     },
     async compact(customInstructions) {
-      await session.compact?.(customInstructions);
+      await currentSession().compact?.(customInstructions);
     },
     async runBash(command, excludeFromContext, signal) {
-      return session.executeBash?.(command, void 0, { excludeFromContext, signal });
+      return currentSession().executeBash?.(command, void 0, { excludeFromContext, signal });
     },
     async abortBash() {
-      session.abortBash?.();
+      currentSession().abortBash?.();
     },
     async handleControlOp(type, payload) {
-      const data = payload ?? {};
+      const session = currentSession();
+      const params = extractOpParams(payload);
       if (type === "models.list") {
         const models = await runtime.services.modelRuntime?.getAvailableModels?.() ?? [];
         return {
@@ -2776,31 +2898,64 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics) {
           }))
         };
       }
-      if (type === "model.set" && session.setModel) {
+      if (type === "model.set") {
+        if (!session.setModel) throw new UnsupportedControlOpError(type);
         const models = await runtime.services.modelRuntime?.getAvailableModels?.() ?? [];
-        const found = models.find((m) => m.provider === data.provider && m.id === data.modelId);
-        if (!found) throw new Error(`Model not found: ${String(data.provider)}/${String(data.modelId)}`);
+        const found = models.find((m) => m.provider === params.provider && m.id === params.modelId);
+        if (!found) throw new Error(`Model not found: ${String(params.provider)}/${String(params.modelId)}`);
         await session.setModel(found);
         return { provider: found.provider, modelId: found.id };
       }
-      if (type === "thinking.set" && typeof data.level === "string") {
-        session.setThinkingLevel?.(data.level);
-        return { level: data.level };
+      if (type === "model.cycle") {
+        if (!session.cycleModel) throw new UnsupportedControlOpError(type);
+        const dir = params.direction === "backward" ? "backward" : "forward";
+        return await session.cycleModel(dir) ?? { unchanged: true };
       }
-      if (type === "session.new" && runtime.newSession) {
-        return runtime.newSession();
+      if (type === "thinking.set" && typeof params.level === "string") {
+        if (!session.setThinkingLevel) throw new UnsupportedControlOpError(type);
+        session.setThinkingLevel(params.level);
+        return { level: params.level };
       }
-      if (type === "session.reload" && session.reload) {
+      if (type === "thinking.cycle") {
+        if (!session.cycleThinkingLevel) throw new UnsupportedControlOpError(type);
+        return { level: session.cycleThinkingLevel() };
+      }
+      if (type === "session.new") {
+        if (!runtime.newSession) throw new UnsupportedControlOpError(type);
+        const res = await runtime.newSession();
+        return { ...res, replaced: !res.cancelled };
+      }
+      if (type === "session.switch" && typeof params.sessionPath === "string") {
+        if (!runtime.switchSession) throw new UnsupportedControlOpError(type);
+        const res = await runtime.switchSession(params.sessionPath);
+        return { ...res, replaced: !res.cancelled };
+      }
+      if (type === "session.fork" && typeof params.entryId === "string") {
+        if (!runtime.fork) throw new UnsupportedControlOpError(type);
+        const res = await runtime.fork(params.entryId);
+        return { ...res, replaced: !res.cancelled };
+      }
+      if (type === "session.navigate_tree" && typeof params.targetId === "string") {
+        if (!session.navigateTree) throw new UnsupportedControlOpError(type);
+        return session.navigateTree(params.targetId);
+      }
+      if (type === "session.reload") {
+        if (!session.reload) throw new UnsupportedControlOpError(type);
         await session.reload();
-        return { ok: true };
+        return { reloaded: true };
       }
-      if (type === "session.set_name" && typeof data.name === "string") {
-        session.sessionManager.appendSessionInfo?.(data.name);
-        return { name: data.name };
+      if (type === "session.set_name" && typeof params.name === "string") {
+        session.sessionManager.appendSessionInfo?.(params.name);
+        return { name: params.name };
       }
-      return { ok: true };
+      if (type === "session.stats") {
+        if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
+        return session.getSessionStats();
+      }
+      throw new UnsupportedControlOpError(type);
     },
     async dispose() {
+      runtime.setRebindSession?.(void 0);
       await runtime.dispose();
     }
   };
@@ -2823,7 +2978,16 @@ async function runNativeHostCli(argv = process.argv.slice(2)) {
   const cliArgs = parseNativeHostArgs(argv);
   await startNativeHost(cliArgs, createPiNativeHostBootstrap(cliArgs));
 }
-if (process.argv[1] && path3.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isMainModule(entryArg, moduleUrl) {
+  if (!entryArg) return false;
+  const target = fileURLToPath(moduleUrl);
+  try {
+    return realpathSync(entryArg) === realpathSync(target);
+  } catch {
+    return path3.resolve(entryArg) === path3.resolve(target);
+  }
+}
+if (isMainModule(process.argv[1], import.meta.url)) {
   runNativeHostCli().catch((err) => {
     process.stderr.write(`metis-tui-host: ${err instanceof Error ? err.message : String(err)}
 `);
@@ -2831,6 +2995,8 @@ if (process.argv[1] && path3.resolve(process.argv[1]) === fileURLToPath(import.m
   });
 }
 export {
+  adaptRuntimeToAdapter,
+  createBootPrompter,
   createPiNativeHostBootstrap,
   resolvePairedPiNativeHostUrl,
   runNativeHostCli
