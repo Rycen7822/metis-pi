@@ -1,5 +1,6 @@
 //! Fullscreen TUI state machine (`AppState`) and asynchronous terminal + backend event loop (`run_tui`).
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
@@ -10,11 +11,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metis_tui_protocol::{
     AckPayload, ActionPayload, AuthLoginCancelPayload, AuthLoginReplyPayload, CompletionItem,
-    CompletionResultPayload, CompletionTrigger, CoordUnit, CreditPayload, DEFAULT_MAX_PAGE_BYTES,
-    DEFAULT_MAX_PAGE_ITEMS, DecisionKind, EditorReadTextReplyPayload, HistoryOpenPayload,
-    HistoryPageRequestPayload, HistoryViewKind, HelloPayload, Lane, Message, NotifyLevel,
-    OpCancelPayload, PROTOCOL_MAJOR, PROTOCOL_MINOR, TurnAbortPayload, TurnDisposition,
-    TurnPromptPayload, WireEnvelope, WireLimits,
+    CompletionResultPayload, CompletionTrigger, CoordUnit, CreditPayload, CycleDirection,
+    DEFAULT_MAX_PAGE_BYTES, DEFAULT_MAX_PAGE_ITEMS, DecisionKind, EditorReadTextReplyPayload,
+    HistoryOpenPayload, HistoryPageRequestPayload, HistoryViewKind, HelloPayload, Lane, Message,
+    NotifyLevel, OpCancelPayload, PROTOCOL_MAJOR, PROTOCOL_MINOR, SessionOpPayload,
+    TurnAbortPayload, TurnDisposition, TurnPromptPayload, WireEnvelope, WireLimits,
 };
 use metis_tui_render::{CellBuffer, DiffEmitter, DiffOptions, Theme};
 use metis_tui_tty::keys::{KeyContext, decode_printable_key, is_key_release, matches_key};
@@ -40,18 +41,20 @@ use tokio::sync::mpsc;
 
 use crate::backend::{BackendError, BackendLaunchConfig, BackendSupervisor};
 use crate::cli::{ENV_METIS_RELEASE, PairedCommand, exit_dump_enabled};
+use crate::commands::{self, PendingControlOp};
 use crate::composer::{Composer, EnterOutcome};
 use crate::history::{ClickableTranscriptCard, DocStore, EntryImage, EntryKind, PageDirection};
-use crate::input_bridge::tty_mouse_to_widget_mouse;
+use crate::input_bridge::{tty_mouse_to_widget_mouse, tty_seq_to_widget_key};
 use crate::ipc::{IpcClient, IpcEndpoint, IpcEvent};
 use crate::layout::{FrameGeometry, LayoutConfig, MouseSelectionState, RenderedFrame, render_fullscreen_frame};
-use crate::modals::{BootDecisionModal, DecisionModal, FocusTarget, LoginModal, ModalStack};
+use crate::modals::{ActiveSelector, BootDecisionModal, DecisionModal, FocusTarget, LoginModal, ModalStack};
 use crate::store::{AppStore, StoreEffect};
 
 pub const ENV_METIS_CLIPBOARD_SINK: &str = CLIPBOARD_SINK_ENV;
 /// Hard raw payload cap for OSC 52 clipboard writes to prevent flooding terminals.
 pub const MAX_OSC52_RAW_BYTES: usize = OSC52_MAX_RAW_BYTES;
 const DOUBLE_CTRL_C_WINDOW: Duration = Duration::from_millis(1500);
+const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(500);
 const SERVICE_POLL_INTERVAL: Duration = Duration::from_millis(30);
 const EXIT_DUMP_MAX_LINES: usize = 500;
 
@@ -117,8 +120,11 @@ pub struct AppState {
     pub last_transcript_rows: Vec<metis_tui_render::StyledRow>,
     pub last_clickable_cards: Vec<ClickableTranscriptCard>,
     pub last_total_rows: usize,
+    pub pending_ops: HashMap<String, PendingControlOp>,
+    pub active_bash_entry_id: Option<String>,
     last_left_press: Option<(u16, u16)>,
     last_ctrl_c_at: Option<Instant>,
+    last_esc_at: Option<Instant>,
     started_at: Instant,
     pending_prompt: Option<(String, String, Vec<PastedImageFile>)>,
     pending_search: Option<PendingSearchQuery>,
@@ -151,8 +157,11 @@ impl AppState {
             last_transcript_rows: Vec::new(),
             last_clickable_cards: Vec::new(),
             last_total_rows: 0,
+            pending_ops: HashMap::new(),
+            active_bash_entry_id: None,
             last_left_press: None,
             last_ctrl_c_at: None,
+            last_esc_at: None,
             started_at: Instant::now(),
             pending_prompt: None,
             pending_search: None,
@@ -292,7 +301,7 @@ impl AppState {
             rows,
             &mut self.store,
             &self.composer,
-            &self.modals,
+            &mut self.modals,
             &self.selection,
             &mut self.kitty_cache,
             &self.theme,
@@ -465,13 +474,11 @@ impl AppState {
                     }
                 }
                 StoreEffect::HandleResponse { response } => {
-                    if !response.ok
-                        && let Some(err) = response.error
-                    {
-                        self.store.push_notification(NotifyLevel::Error, err.message);
-                    }
+                    commands::handle_control_response(self, response);
                 }
-                StoreEffect::HandleTreeChildren(_) => {}
+                StoreEffect::HandleTreeChildren(res) => {
+                    commands::handle_tree_children(self, res);
+                }
                 StoreEffect::RefreshGitChanges => {
                     cmds.push(AppCommand::RefreshGitChanges);
                 }
@@ -487,6 +494,8 @@ impl AppState {
     /// cancel pending modals, and NEVER auto-replay prompts or approvals.
     pub fn handle_host_disconnected(&mut self, reason: String, diagnostics: String) {
         self.pending_prompt = None;
+        self.pending_ops.clear();
+        self.active_bash_entry_id = None;
         self.modals.clear_on_disconnect();
         self.store.mark_disconnected(reason, diagnostics);
     }
@@ -529,6 +538,40 @@ impl AppState {
                 }
                 Vec::new()
             }
+            FocusTarget::SelectorModal => {
+                if let Some(sel) = &mut self.modals.selector {
+                    for ch in text.chars().filter(|c| !c.is_control()) {
+                        match sel {
+                            ActiveSelector::Model(m) => {
+                                let _ = m.handle_key(metis_tui_widgets::KeyEvent::char(ch));
+                            }
+                            ActiveSelector::ScopedModels(s) => {
+                                let _ = s.handle_key(metis_tui_widgets::KeyEvent::char(ch));
+                            }
+                            ActiveSelector::Resume(r) => {
+                                let _ = r.handle_key(metis_tui_widgets::KeyEvent::char(ch));
+                            }
+                            ActiveSelector::Settings(s) => {
+                                let _ = s.handle_key(metis_tui_widgets::KeyEvent::char(ch));
+                            }
+                            ActiveSelector::AuthLogin(a) => {
+                                let _ = a.handle_key(metis_tui_widgets::KeyEvent::char(ch));
+                            }
+                            ActiveSelector::Hotkeys(h) => {
+                                let _ = h.handle_key(metis_tui_widgets::KeyEvent::char(ch));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            FocusTarget::SearchOverlay => {
+                for ch in text.chars().filter(|c| !c.is_control()) {
+                    commands::handle_search_key(self, metis_tui_widgets::KeyEvent::char(ch));
+                }
+                Vec::new()
+            }
             FocusTarget::BootModal | FocusTarget::OverlayView => Vec::new(),
             FocusTarget::Autocomplete | FocusTarget::Composer => {
                 self.composer.insert_paste(text);
@@ -559,6 +602,14 @@ impl AppState {
             return self.handle_decision_modal_key(seq, ctx);
         }
 
+        // 3.5. Active Pi interactive selector modal (`/model`, `/tree`, `/resume`, `/settings`, etc.).
+        if self.modals.selector.is_some() {
+            if let Some(wk) = tty_seq_to_widget_key(seq, ctx) {
+                return commands::handle_selector_key(self, wk);
+            }
+            return Vec::new();
+        }
+
         // 4. Native floating overlay view (`btw`, `agents`, `goal`, `bg_shell`, `mcp`).
         if !self.modals.overlays.is_empty() {
             return self.handle_overlay_key(seq, ctx);
@@ -577,24 +628,40 @@ impl AppState {
             return Vec::new();
         }
 
+        // 5.5. Transcript SearchOverlay (`Ctrl+Shift+F`).
+        if self.modals.search.is_some() {
+            if matches_key(seq, "ctrl+shift+f", ctx) {
+                commands::open_search_overlay(self);
+                return Vec::new();
+            }
+            if let Some(wk) = tty_seq_to_widget_key(seq, ctx) {
+                commands::handle_search_key(self, wk);
+            }
+            return Vec::new();
+        }
+
         // 6. Double Ctrl+C exit (or clear non-empty draft on first Ctrl+C).
         if matches_key(seq, "ctrl+c", ctx) {
+            self.last_esc_at = None;
             return self.handle_ctrl_c(now);
         }
 
         // Any other key resets the double Ctrl+C arm timer.
         self.last_ctrl_c_at = None;
 
-        // 7. Focus-aware Escape routing: selection -> autocomplete -> abort active run.
+        // 7. Focus-aware Escape routing: selection -> autocomplete -> abort run/bash -> double-Esc `/tree`.
         if matches_key(seq, "escape", ctx) {
             if self.selection.has_selection() {
                 self.selection.clear();
+                self.last_esc_at = None;
                 return Vec::new();
             }
             if self.composer.autocomplete.take().is_some() {
+                self.last_esc_at = None;
                 return Vec::new();
             }
             if let Some(run_id) = self.store.active_run_id.clone() {
+                self.last_esc_at = None;
                 self.store.stopping_run = true;
                 let id = self.next_req_id("abort");
                 return vec![AppCommand::SendEnvelope(Box::new(WireEnvelope::control(
@@ -605,10 +672,63 @@ impl AppState {
                     }),
                 )))];
             }
+            if self.active_bash_entry_id.is_some() {
+                self.last_esc_at = None;
+                let id = self.next_req_id("abortbash");
+                return vec![AppCommand::SendEnvelope(Box::new(WireEnvelope::control(
+                    Some(id),
+                    None,
+                    Message::AbortBash(SessionOpPayload {
+                        params: serde_json::json!({}),
+                    }),
+                )))];
+            }
+            if self.composer.is_empty() {
+                if self
+                    .last_esc_at
+                    .is_some_and(|prev| now.duration_since(prev) <= DOUBLE_ESC_WINDOW)
+                {
+                    self.last_esc_at = None;
+                    return commands::open_tree_selector(self);
+                }
+                self.last_esc_at = Some(now);
+            } else {
+                self.last_esc_at = None;
+            }
             return Vec::new();
         }
+        self.last_esc_at = None;
 
         // 8. Global shortcuts.
+        if matches_key(seq, "ctrl+l", ctx) {
+            return commands::open_model_selector(self);
+        }
+        if matches_key(seq, "ctrl+shift+p", ctx) || matches_key(seq, "shift+ctrl+p", ctx) {
+            return commands::cycle_model(self, CycleDirection::Backward);
+        }
+        if matches_key(seq, "ctrl+p", ctx) {
+            return commands::cycle_model(self, CycleDirection::Forward);
+        }
+        if matches_key(seq, "shift+tab", ctx) {
+            return commands::cycle_thinking_level(self);
+        }
+        if matches_key(seq, "ctrl+x", ctx) {
+            return commands::copy_selection_or_latest_assistant(self);
+        }
+        if matches_key(seq, "ctrl+shift+f", ctx) {
+            commands::open_search_overlay(self);
+            return Vec::new();
+        }
+        if matches_key(seq, "ctrl+up", ctx) {
+            let view_h = usize::from(self.last_geometry.transcript.height.max(6));
+            self.store.doc.jump_to_prompt(-1, view_h);
+            return Vec::new();
+        }
+        if matches_key(seq, "ctrl+down", ctx) {
+            let view_h = usize::from(self.last_geometry.transcript.height.max(6));
+            self.store.doc.jump_to_prompt(1, view_h);
+            return Vec::new();
+        }
         if matches_key(seq, "ctrl+o", ctx) {
             let expanded = self.store.toggle_tools_expanded();
             self.store.push_notification(
@@ -678,8 +798,23 @@ impl AppState {
         wheel: &mut WheelScrollAccelerator,
         now: Instant,
     ) -> Vec<AppCommand> {
-        if self.modals.has_blocking_modal() {
+        if self.modals.boot.is_some()
+            || self.modals.login.is_some()
+            || !self.modals.decisions.is_empty()
+        {
             return Vec::new();
+        }
+        if self.modals.selector.is_some() {
+            let mut w_ev = tty_mouse_to_widget_mouse(event, None);
+            if event.action == MouseAction::Press && event.button == MouseButton::Left {
+                self.last_left_press = Some((event.x, event.y));
+            } else if event.action == MouseAction::Release
+                && self.last_left_press.take() == Some((event.x, event.y))
+            {
+                w_ev.button = WidgetMouseButton::Left;
+                w_ev.kind = WidgetMouseKind::Click;
+            }
+            return commands::handle_selector_mouse(self, w_ev);
         }
         if let Some(overlay) = self.modals.overlays.last_mut() {
             match event.action {
@@ -691,6 +826,27 @@ impl AppState {
         }
 
         let transcript = self.last_geometry.transcript;
+        if self.modals.search.is_some()
+            && !transcript.is_empty()
+            && event.y == transcript.y
+            && event.x >= transcript.x
+            && event.x < transcript.right()
+        {
+            if event.action == MouseAction::Press && event.button == MouseButton::Left {
+                self.last_left_press = Some((event.x, event.y));
+                return Vec::new();
+            }
+            if event.action == MouseAction::Release
+                && self.last_left_press.take() == Some((event.x, event.y))
+            {
+                let click = tty_mouse_to_widget_mouse(event, Some(WidgetMouseKind::Click));
+                let _ = commands::handle_search_mouse(self, WidgetMouseEvent {
+                    button: WidgetMouseButton::Left,
+                    ..click
+                });
+                return Vec::new();
+            }
+        }
         let scrollbar = self.last_geometry.scrollbar;
         let footer = self.last_geometry.footer;
         let view_h = usize::from(transcript.height.max(1));
@@ -1008,11 +1164,10 @@ impl AppState {
                     if trimmed.is_empty() && attached_refs.is_empty() {
                         return Vec::new();
                     }
-                    if matches!(trimmed, "/quit" | "/exit") {
-                        self.should_quit = true;
-                        return vec![AppCommand::Quit {
-                            exit_dump: self.exit_dump,
-                        }];
+                    if attached_refs.is_empty()
+                        && let Some(cmd_results) = commands::dispatch_composer_command(self, &text)
+                    {
+                        return cmd_results;
                     }
                     if self.store.connection.is_disconnected() {
                         self.store.push_notification(

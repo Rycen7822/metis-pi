@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use metis_tui_protocol::{BootDecisionKind, DecisionKind, NotifyLevel};
 use metis_tui_render::{
-    CellBuffer, Color, CopySpanKind, MarkdownOptions, Rect, SelectionExtractor,
-    SelectionHighlight, SelectionPoint, SelectionRange, StyledRow, StyledSpan, Theme, ThemeToken,
-    display_width, render_markdown, truncate_to_width as render_truncate_to_width,
+    CellBuffer, Color, CopySpanKind, MarkdownOptions, Rect, SearchMatch, SelectionExtractor,
+    SelectionHighlight, SelectionPoint, SelectionRange, Style, StyledRow, StyledSpan, Theme,
+    ThemeToken, display_width, render_markdown, truncate_to_width as render_truncate_to_width,
 };
 use metis_tui_visual::{
     KittyImageCache, VisualMarkdownHooks, apply_kitty_slots_with_occlusion, compute_vertical_crop,
@@ -20,7 +20,9 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
 
 use crate::composer::{AutocompleteMenu, Composer};
 use crate::history::{ClickableTranscriptCard, RenderedTranscriptView};
-use crate::modals::{BootDecisionModal, DecisionModal, LoginModal, ModalStack, NativeOverlayView};
+use crate::modals::{
+    ActiveSelector, BootDecisionModal, DecisionModal, LoginModal, ModalStack, NativeOverlayView,
+};
 use crate::store::{AppStore, ConnectionState};
 
 const MAX_COMPOSER_VISIBLE_LINES: u16 = 8;
@@ -195,7 +197,7 @@ pub fn render_fullscreen_frame(
     rows: u16,
     store: &mut AppStore,
     composer: &Composer,
-    modals: &ModalStack,
+    modals: &mut ModalStack,
     selection: &MouseSelectionState,
     kitty_cache: &mut KittyImageCache,
     theme: &Theme,
@@ -541,8 +543,39 @@ pub fn render_fullscreen_frame(
 
     // 5. Floating Autocomplete popup anchored directly above Composer.
     let mut overlay_rects: Vec<Rect> = Vec::new();
+    if let Some(search) = &mut modals.search
+        && !transcript.is_empty()
+    {
+        let vis_end = view.scroll_top.saturating_add(usize::from(transcript.height));
+        let vis_matches: Vec<SearchMatch> = search
+            .matches
+            .iter()
+            .filter(|m| m.row >= view.scroll_top && m.row < vis_end)
+            .map(|m| SearchMatch {
+                row: m.row - view.scroll_top,
+                col_start: m.col_start,
+                col_end: m.col_end,
+                is_current: m.is_current,
+            })
+            .collect();
+        if !vis_matches.is_empty() {
+            let match_s = Style::new()
+                .fg(theme.color(ThemeToken::Text))
+                .bg(theme.color(ThemeToken::SelectedBg));
+            let cur_s = Style::new()
+                .fg(theme.color(ThemeToken::UserMessageBg))
+                .bg(theme.color(ThemeToken::Accent))
+                .bold();
+            buf.apply_search_highlights(&vis_matches, transcript, match_s, cur_s);
+        }
+        let bar = Rect::new(transcript.x, transcript.y, transcript.width, 1);
+        search.render(&mut buf, bar, theme);
+        overlay_rects.push(bar);
+    }
+
     if !modals.has_blocking_modal()
         && modals.overlays.is_empty()
+        && modals.search.is_none()
         && let Some(menu) = &composer.autocomplete
         && let Some(r) = paint_autocomplete(&mut buf, composer_box, menu, theme)
     {
@@ -552,6 +585,9 @@ pub fn render_fullscreen_frame(
     // 6. Floating overlay / modal stack (strict focus priority order).
     if let Some(overlay) = modals.overlays.last() {
         overlay_rects.push(paint_overlay(&mut buf, content, overlay, theme));
+    }
+    if let Some(selector) = &mut modals.selector {
+        overlay_rects.push(paint_selector(&mut buf, content, selector, theme));
     }
     if let Some(decision) = modals.active_decision() {
         overlay_rects.push(paint_decision_modal(&mut buf, content, decision, theme));
@@ -1108,6 +1144,87 @@ fn paint_decision_modal(buf: &mut CellBuffer, content: Rect, modal: &DecisionMod
     }
     buf.composite(&ov, dest, buf.bounds());
     dest
+}
+
+fn paint_selector(
+    buf: &mut CellBuffer,
+    content: Rect,
+    selector: &mut ActiveSelector,
+    theme: &Theme,
+) -> Rect {
+    match selector {
+        ActiveSelector::Model(m) => {
+            m.render(buf, content, theme);
+            centered_rect(content, content.width.min(84), content.height.min(22))
+        }
+        ActiveSelector::Thinking(t) => {
+            t.render(buf, content, theme);
+            let h = (t.items.len() as u16 + 4).min(content.height);
+            centered_rect(content, content.width.min(64), h)
+        }
+        ActiveSelector::ScopedModels(s) => {
+            s.render(buf, content, theme);
+            centered_rect(content, content.width.min(84), content.height.min(22))
+        }
+        ActiveSelector::Tree(t) => {
+            t.render(buf, content, theme);
+            centered_rect(content, content.width.min(96), content.height.min(24))
+        }
+        ActiveSelector::Resume(r) => {
+            r.render(buf, content, theme);
+            centered_rect(content, content.width.min(96), content.height.min(24))
+        }
+        ActiveSelector::Settings(s) => {
+            s.render(buf, content, theme);
+            centered_rect(content, content.width.min(86), content.height.min(22))
+        }
+        ActiveSelector::AuthLogin(a) => {
+            a.render(buf, content, theme);
+            centered_rect(content, content.width.min(76), content.height.min(12))
+        }
+        ActiveSelector::Logout(l) => {
+            l.render(buf, content, theme);
+            let h = (l.credentials.len() as u16 + 4).min(content.height);
+            centered_rect(content, content.width.min(68), h)
+        }
+        ActiveSelector::Hotkeys(h) => {
+            h.render(buf, content, theme);
+            centered_rect(content, content.width.min(84), content.height.min(24))
+        }
+        ActiveSelector::SessionStats(s) => {
+            s.render(buf, content, theme);
+            let h = (s.lines().len() as u16 + 4).min(content.height);
+            centered_rect(content, content.width.min(78), h)
+        }
+        ActiveSelector::Changelog { title, lines, scroll } => {
+            let box_w = content.width.clamp(36, 92);
+            let box_h = content.height.saturating_sub(4).clamp(8, 24);
+            let dest = centered_rect(content, box_w, box_h);
+            let mut ov = build_box_buffer(box_w, box_h, title, theme, ThemeToken::BorderAccent);
+            let inner_w = usize::from(box_w.saturating_sub(4));
+            let body_h = usize::from(box_h.saturating_sub(3));
+            for (dy, line) in lines.iter().skip(*scroll).take(body_h).enumerate() {
+                ov.write_str(
+                    2,
+                    1 + dy as u16,
+                    box_w - 2,
+                    &truncate_to_width(line, inner_w),
+                    theme.fg(ThemeToken::Text),
+                    None,
+                );
+            }
+            ov.write_str(
+                2,
+                box_h - 2,
+                box_w - 2,
+                &truncate_to_width("↑/↓ scroll · Esc close", inner_w),
+                theme.fg(ThemeToken::Dim),
+                None,
+            );
+            buf.composite(&ov, dest, buf.bounds());
+            dest
+        }
+    }
 }
 
 fn paint_overlay(buf: &mut CellBuffer, content: Rect, overlay: &NativeOverlayView, theme: &Theme) -> Rect {

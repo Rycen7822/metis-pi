@@ -12,6 +12,11 @@ use metis_tui_protocol::{
     DecisionOpenPayload, DecisionReplyPayload, NativeViewKind, ViewOpenPayload,
     ViewStatePatchPayload,
 };
+use metis_tui_widgets::{
+    AuthLoginModal, HotkeysModal, LogoutSelector, ModelSelector, ResumeSelector,
+    ScopedModelsSelector, SearchOverlay, SessionStatsModal, SettingsSelector, ThinkingSelector,
+    TreeSelector,
+};
 use serde_json::{Map, Value};
 
 /// Strict UI focus hierarchy (higher variants always preempt lower variants).
@@ -19,10 +24,32 @@ use serde_json::{Map, Value};
 pub enum FocusTarget {
     Composer,
     Autocomplete,
+    SearchOverlay,
     OverlayView,
+    SelectorModal,
     DecisionModal,
     LoginModal,
     BootModal,
+}
+
+/// Active Pi built-in interactive selector / modal rendered centered over the workspace.
+#[derive(Debug, Clone)]
+pub enum ActiveSelector {
+    Model(ModelSelector),
+    Thinking(ThinkingSelector),
+    ScopedModels(ScopedModelsSelector),
+    Tree(TreeSelector),
+    Resume(ResumeSelector),
+    Settings(SettingsSelector),
+    AuthLogin(AuthLoginModal),
+    Logout(LogoutSelector),
+    Hotkeys(HotkeysModal),
+    SessionStats(SessionStatsModal),
+    Changelog {
+        title: String,
+        lines: Vec<String>,
+        scroll: usize,
+    },
 }
 
 /// Startup pre-session `boot.decision` modal bound to `(request_id, boot_id, canonical_cwd)`.
@@ -542,7 +569,9 @@ pub struct ModalStack {
     pub boot: Option<BootDecisionModal>,
     pub login: Option<LoginModal>,
     pub decisions: Vec<DecisionModal>,
+    pub selector: Option<ActiveSelector>,
     pub overlays: Vec<NativeOverlayView>,
+    pub search: Option<SearchOverlay>,
 }
 
 impl ModalStack {
@@ -553,8 +582,12 @@ impl ModalStack {
             FocusTarget::LoginModal
         } else if !self.decisions.is_empty() {
             FocusTarget::DecisionModal
+        } else if self.selector.is_some() {
+            FocusTarget::SelectorModal
         } else if !self.overlays.is_empty() {
             FocusTarget::OverlayView
+        } else if self.search.is_some() {
+            FocusTarget::SearchOverlay
         } else if autocomplete_open {
             FocusTarget::Autocomplete
         } else {
@@ -563,7 +596,10 @@ impl ModalStack {
     }
 
     pub fn has_blocking_modal(&self) -> bool {
-        self.boot.is_some() || self.login.is_some() || !self.decisions.is_empty()
+        self.boot.is_some()
+            || self.login.is_some()
+            || !self.decisions.is_empty()
+            || self.selector.is_some()
     }
 
     pub fn active_decision(&self) -> Option<&DecisionModal> {
@@ -607,7 +643,9 @@ impl ModalStack {
             login.wipe_secret();
         }
         self.decisions.clear();
+        self.selector = None;
         self.overlays.clear();
+        // Keep `search` available or clear? Keep transcript copyable & searchable!
     }
 }
 
