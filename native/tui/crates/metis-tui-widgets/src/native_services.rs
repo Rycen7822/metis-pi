@@ -205,8 +205,9 @@ fn read_head_branch(git_dir: &Path) -> Option<String> {
         let r = ref_path.trim();
         return Some(r.strip_prefix("refs/heads/").unwrap_or(r).to_string());
     }
-    if line.len() >= 7 {
-        return Some(line[..7].to_string());
+    let short: String = line.chars().take(7).collect();
+    if short.chars().count() == 7 {
+        return Some(short);
     }
     None
 }

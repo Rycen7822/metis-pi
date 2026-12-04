@@ -459,12 +459,12 @@ impl QuestionnaireModal {
                 self.navigate_row(1);
                 return QuestionnaireOutcome::Handled;
             }
-            if key.code == KeyCode::Tab && key.modifiers.is_empty() {
+            if key.code == KeyCode::Tab && key.modifiers.is_empty() && self.total_tabs() > 1 {
                 self.save_inline_draft_and_persist();
                 self.switch_tab((self.current_tab + 1) % self.total_tabs());
                 return QuestionnaireOutcome::Handled;
             }
-            if key.code == KeyCode::BackTab {
+            if key.code == KeyCode::BackTab && self.total_tabs() > 1 {
                 self.save_inline_draft_and_persist();
                 let prev = if self.current_tab == 0 {
                     self.total_tabs() - 1

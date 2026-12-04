@@ -1171,3 +1171,72 @@ fn additional_edge_cases_cycles_validation_oauth_stats_and_overflow() {
     assert_eq!(GoalStatus::Paused.controls(), &[GoalControlKind::Resume, GoalControlKind::Clear]);
     assert_eq!(GoalStatus::Complete.controls(), &[GoalControlKind::Clear]);
 }
+
+#[test]
+fn regressions_for_verifier_60_utf8_head_single_tab_input_and_int_clamp() {
+    // 1. Non-ASCII UTF-8 bytes crossing byte offset 7 in `.git/HEAD` must never panic.
+    let tmp = std::env::temp_dir().join(format!("metis-utf8-head-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join(".git")).unwrap();
+    // "abcdef" (6 ASCII bytes) + "中" (3 bytes, crosses byte 7!) + "xyz"
+    std::fs::write(tmp.join(".git/HEAD"), "abcdef中xyz\n").unwrap();
+    let (_, branch) = find_git_root_and_branch(&tmp).expect("git root");
+    assert_eq!(branch.as_deref(), Some("abcdef中"));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 2. Single-question modal in `input_mode`: Tab/BackTab must NOT exit `input_mode`.
+    let single = QuestionParams {
+        mode: QuestionMode::Blocking,
+        questions: vec![sample_two_questions(QuestionMode::Blocking).questions[0].clone()],
+    };
+    let mut q = QuestionnaireModal::new("req-single-tab", single);
+    q.handle_key(KeyEvent::named(KeyCode::Down)); // option 1
+    q.handle_key(KeyEvent::named(KeyCode::Down)); // "Type something."
+    assert!(q.input_mode);
+    q.handle_key(KeyEvent::char('x'));
+    assert_eq!(q.handle_key(KeyEvent::named(KeyCode::Tab)), QuestionnaireOutcome::Ignored);
+    assert!(q.input_mode);
+    assert_eq!(q.handle_key(KeyEvent::named(KeyCode::BackTab)), QuestionnaireOutcome::Ignored);
+    assert!(q.input_mode);
+    let res = match q.handle_key(KeyEvent::named(KeyCode::Enter)) {
+        QuestionnaireOutcome::Done(r) => r,
+        other => panic!("expected Done preserving custom text, got {other:?}"),
+    };
+    assert_eq!(res.answers[0].answer.as_deref(), Some("x"));
+
+    // 3. SettingsSelector Int: extreme step overflow & inverted min > max must never panic.
+    let mut ss = SettingsSelector::new(vec![
+        SettingItem {
+            id: "max_overflow".into(),
+            label: "Overflow".into(),
+            description: "Extreme step".into(),
+            kind: SettingKind::Int {
+                value: i64::MAX - 1,
+                min: 0,
+                max: i64::MAX,
+                step: i64::MAX,
+            },
+        },
+        SettingItem {
+            id: "inverted_bounds".into(),
+            label: "Inverted".into(),
+            description: "min > max".into(),
+            kind: SettingKind::Int { value: 5, min: 20, max: 10, step: 2 },
+        },
+    ]);
+    assert_eq!(
+        ss.handle_key(KeyEvent::named(KeyCode::Right)),
+        SelectorOutcome::Action(SettingsAction::Update {
+            id: "max_overflow".into(),
+            value: json!(i64::MAX),
+        })
+    );
+    ss.handle_key(KeyEvent::named(KeyCode::Down));
+    assert_eq!(
+        ss.handle_key(KeyEvent::named(KeyCode::Right)),
+        SelectorOutcome::Action(SettingsAction::Update {
+            id: "inverted_bounds".into(),
+            value: json!(10),
+        })
+    );
+}

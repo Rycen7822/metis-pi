@@ -1533,7 +1533,9 @@ impl SettingsSelector {
                 json!(options[*index])
             }
             SettingKind::Int { value, min, max, step } => {
-                *value = (*value + dir * (*step).max(1)).clamp(*min, *max);
+                let (lo, hi) = ((*min).min(*max), (*min).max(*max));
+                let delta = dir.saturating_mul((*step).max(1));
+                *value = value.saturating_add(delta).clamp(lo, hi);
                 json!(*value)
             }
             SettingKind::Submenu(_) => return SelectorOutcome::Handled,
