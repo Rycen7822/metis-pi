@@ -197,6 +197,7 @@ test("Bridge registry enforces view generation staleness, op.cancel, and session
 			assert.equal(isNativeUiMode({ mode: "native-ui" }), true);
 			assert.equal(isNativeUiMode({ mode: "tui" }), false);
 			assert.equal(getNativeBridgeRegistry(ui), server.bridges);
+			assert.equal(getNativeBridgeRegistry({ ...ui }), server.bridges);
 
 			server.bridges.register({
 				id: "demo-bridge",

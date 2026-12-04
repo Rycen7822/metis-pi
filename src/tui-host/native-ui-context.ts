@@ -173,7 +173,7 @@ export class NativeUiController {
 		Object.defineProperty(this.context, symbol, {
 			value: registry,
 			configurable: true,
-			enumerable: false,
+			enumerable: true,
 			writable: false,
 		});
 	}
