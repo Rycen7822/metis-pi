@@ -4,6 +4,7 @@
 pub mod chrome;
 pub mod input;
 pub mod native_services;
+pub mod selectors;
 pub mod tool_cards;
 pub mod ui;
 
@@ -26,6 +27,17 @@ pub use tool_cards::{
     COLLAPSED_PREVIEW_LINES, CardDisplayState, CodemodeTreeCard, CompactToolCard,
     EXPANDED_MAX_LINES, GENERIC_FALLBACK_MAX_LINES, KnownToolKind, THINKING_PEEK_LINES,
     ThinkingBlockCard, ThinkingDisplayMode, ToolCardStatus, ToolDiffPayload,
+};
+pub use selectors::{
+    AuthLoginAction, AuthLoginModal, AuthLoginPhase, BashExecutionCard, CacheWasteBreakdown,
+    CredentialChoice, FuzzyMatch, HotkeyEntry, HotkeysModal, LogoutAction, LogoutSelector,
+    ModelChoice, ModelSelector, ModelSelectorAction, ResumeScope, ResumeSelector,
+    ResumeSelectorAction, ResumeSessionItem, ResumeSort, ScopedModelEntry, ScopedModelsAction,
+    ScopedModelsSelector, SearchButton, SearchOverlay, SearchOverlayAction, SelectorOutcome,
+    SessionStatsData, SessionStatsModal, SettingItem, SettingKind, SettingsAction,
+    SettingsSelector, ThinkingLevelChoice, ThinkingSelector, ThinkingSelectorAction,
+    TreeFilterMode, TreeNode, TreeSelector, TreeSelectorAction, find_normalized_matches,
+    fuzzy_filter, fuzzy_filter_indices, fuzzy_match, normalize_search_whitespace,
 };
 pub use ui::{
     CODEX_ORANGE, CODEX_SURFACE_BG, HitTarget, centered_percent_rect, centered_rect,
