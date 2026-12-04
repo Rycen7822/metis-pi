@@ -76,11 +76,28 @@ export interface PiAgentSessionLike {
 	reload?(): Promise<void>;
 }
 
+export interface PiModelLike {
+	provider: string;
+	id: string;
+	name?: string;
+	contextWindow?: number;
+	reasoning?: boolean;
+	cost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
+}
+
+export interface PiModelRuntimeLike {
+	getAvailable?(): Promise<readonly PiModelLike[]>;
+	getAvailableSnapshot?(): readonly PiModelLike[];
+	getAllModels?(): readonly PiModelLike[];
+	getModel?(providerId: string, modelId: string): PiModelLike | undefined;
+	refresh?(options?: { allowNetwork?: boolean }): Promise<unknown>;
+}
+
 export interface PiRuntimeLike {
 	readonly session: PiAgentSessionLike;
 	readonly services: {
 		settingsManager: { isProjectTrusted?(): boolean };
-		modelRuntime?: { getAvailableModels?(): Promise<Array<{ provider: string; id: string; name?: string }>> };
+		modelRuntime?: PiModelRuntimeLike;
 	};
 	setRebindSession?(fn?: (session: PiAgentSessionLike) => Promise<void>): void;
 	newSession?(): Promise<{ cancelled: boolean }>;
@@ -260,6 +277,42 @@ function extractOpParams(payload: unknown): Record<string, unknown> {
 	return data;
 }
 
+async function resolveAvailableModels(modelRuntime: PiModelRuntimeLike | undefined): Promise<readonly PiModelLike[]> {
+	if (!modelRuntime) return [];
+	if (typeof modelRuntime.getAvailable === "function") {
+		try {
+			return await modelRuntime.getAvailable();
+		} catch {
+			if (typeof modelRuntime.getAvailableSnapshot === "function") {
+				return modelRuntime.getAvailableSnapshot();
+			}
+			return [];
+		}
+	}
+	if (typeof modelRuntime.getAvailableSnapshot === "function") {
+		return modelRuntime.getAvailableSnapshot();
+	}
+	if (typeof modelRuntime.getAllModels === "function") {
+		return modelRuntime.getAllModels();
+	}
+	return [];
+}
+
+function serializeModelChoice(m: PiModelLike, current?: { provider?: string; id?: string }) {
+	const isCurrent = Boolean(current && current.provider === m.provider && current.id === m.id);
+	return {
+		provider: m.provider,
+		modelId: m.id,
+		displayName: m.name ?? m.id,
+		...(typeof m.contextWindow === "number" ? { contextWindow: m.contextWindow } : {}),
+		...(typeof m.reasoning === "boolean" ? { reasoning: m.reasoning } : {}),
+		...(m.cost ? { cost: m.cost } : {}),
+		...(typeof m.cost?.input === "number" ? { inputCostPerM: m.cost.input } : {}),
+		...(typeof m.cost?.output === "number" ? { outputCostPerM: m.cost.output } : {}),
+		isCurrent,
+	};
+}
+
 export function adaptRuntimeToAdapter(
 	runtime: PiRuntimeLike,
 	startupDiagnostics: DiagnosticItem[],
@@ -422,22 +475,27 @@ export function adaptRuntimeToAdapter(
 			const session = currentSession();
 			const params = extractOpParams(payload);
 			if (type === "models.list") {
-				const models = (await runtime.services.modelRuntime?.getAvailableModels?.()) ?? [];
-				return {
-					models: models.map((m) => ({
-						provider: m.provider,
-						modelId: m.id,
-						displayName: m.name ?? m.id,
-					})),
-				};
+				const models = await resolveAvailableModels(runtime.services.modelRuntime);
+				return { models: models.map((m) => serializeModelChoice(m, session.model)) };
+			}
+			if (type === "models.refresh") {
+				if (runtime.services.modelRuntime?.refresh) {
+					await runtime.services.modelRuntime.refresh();
+				}
+				const models = await resolveAvailableModels(runtime.services.modelRuntime);
+				return { models: models.map((m) => serializeModelChoice(m, session.model)) };
 			}
 			if (type === "model.set") {
 				if (!session.setModel) throw new UnsupportedControlOpError(type);
-				const models = (await runtime.services.modelRuntime?.getAvailableModels?.()) ?? [];
-				const found = models.find((m) => m.provider === params.provider && m.id === params.modelId);
-				if (!found) throw new Error(`Model not found: ${String(params.provider)}/${String(params.modelId)}`);
+				const provider = typeof params.provider === "string" ? params.provider : "";
+				const modelId = typeof params.modelId === "string" ? params.modelId : "";
+				const models = await resolveAvailableModels(runtime.services.modelRuntime);
+				const found =
+					models.find((m) => m.provider === provider && m.id === modelId) ??
+					runtime.services.modelRuntime?.getModel?.(provider, modelId);
+				if (!found) throw new Error(`Model not found: ${provider}/${modelId}`);
 				await session.setModel(found);
-				return { provider: found.provider, modelId: found.id };
+				return serializeModelChoice(found, found);
 			}
 			if (type === "model.cycle") {
 				if (!session.cycleModel) throw new UnsupportedControlOpError(type);

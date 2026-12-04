@@ -1,8 +1,14 @@
+import { createRequire } from "node:module";
 import type { AgentToolResult, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { keyHint, truncateToVisualLines } from "@earendil-works/pi-coding-agent";
-import { Text, truncateToWidth } from "@earendil-works/pi-tui";
-import { toolCall, toolResultBody } from "../../presentation/components/tool-layout.ts";
-import { renderTextWithImages } from "./media.ts";
+
+let cachedAuxUi: typeof import("./auxiliary-tool-tui.ts") | undefined;
+
+function loadAuxUiSync(): typeof import("./auxiliary-tool-tui.ts") {
+	if (!cachedAuxUi) {
+		cachedAuxUi = createRequire(import.meta.url)("./auxiliary-tool-tui.ts") as typeof import("./auxiliary-tool-tui.ts");
+	}
+	return cachedAuxUi;
+}
 
 interface AuxiliaryToolPresentation {
 	active: string;
@@ -20,12 +26,14 @@ export function auxiliaryToolRenderers(
 ): Required<Pick<ToolDefinition, "renderCall" | "renderResult">> {
 	return {
 		renderCall(args, theme, context) {
+			const { toolCall } = loadAuxUiSync();
 			const view = present(displayRecord(args));
 			const title = context.isError ? theme.fg("error", failureTitle) : context.isPartial ? view.active : view.complete;
 			const target = inlineToolText(view.target);
 			return toolCall(theme.fg("toolTitle", theme.bold(title)), target ? [theme.fg("accent", target)] : [], theme, context);
 		},
 		renderResult(result, { expanded, isPartial }, theme, context) {
+			const { keyHint, truncateToVisualLines, Text, toolResultBody, renderTextWithImages } = loadAuxUiSync();
 			if (isPartial) return new Text("", 0, 0);
 			const view = present(displayRecord(context.args), result);
 			const body = context.isError ? toolResultText(result) : view.body ?? toolResultText(result);
@@ -56,7 +64,9 @@ export function displayRecord(value: unknown): Record<string, unknown> {
 }
 
 export function inlineToolText(value: unknown): string | undefined {
-	return typeof value === "string" && value.trim() ? truncateToWidth(value.replace(/\s+/g, " ").trim(), 100, "…") : undefined;
+	if (typeof value !== "string" || !value.trim()) return undefined;
+	const { truncateToWidth } = loadAuxUiSync();
+	return truncateToWidth(value.replace(/\s+/g, " ").trim(), 100, "…");
 }
 
 function toolResultText(result: AgentToolResult<unknown>): string {

@@ -65,6 +65,7 @@ export interface InteractionSummaryTelemetry {
 
 export interface AppearanceTelemetrySnapshot {
 	revision: number;
+	appearanceVersion?: string;
 	sessionId?: string;
 	cwd?: string;
 	model?: RoutedModelTelemetry;
@@ -84,6 +85,7 @@ export interface AppearanceEventBusLike {
 }
 
 export interface AppearanceSessionContextLike {
+	appearanceVersion?: string;
 	sessionId?: string;
 	cwd?: string;
 	model?: {
@@ -505,6 +507,7 @@ export class AppearanceMetricsBridge implements MetisBridge {
 		const cacheLastPct = this.ledger.cacheRateLast();
 		return {
 			revision: this.revision,
+			...(this.context?.appearanceVersion ? { appearanceVersion: this.context.appearanceVersion } : {}),
 			...(this.context?.sessionId ? { sessionId: this.context.sessionId } : {}),
 			...(this.context?.cwd ? { cwd: this.context.cwd } : {}),
 			...(model ? { model } : {}),

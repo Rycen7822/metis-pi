@@ -3,15 +3,15 @@
   "target": "x86_64-pc-windows-msvc",
   "source": {
     "root": "native/tui",
-    "baseRevision": "16127a9bf7aad50de7131eaad04eda8e5dcda4d1",
-    "baseRef": "semantic-cpu-linux-x64-20261204.2-78-g16127a9",
-    "modified": true,
+    "baseRevision": "1ac35e891b926c5dfdb83a2bba45461313efdfb7",
+    "baseRef": "semantic-cpu-linux-x64-20261204.2-90-g1ac35e8",
+    "modified": false,
     "verification": "Requires a source checkout; installed packages contain binary bytes only.",
-    "sha256": "8231517f479d52273b9faea0b16872e9bc13408c3c6a33c7f24b18b7a878e2d4",
+    "sha256": "c212eb571e1c26b719c7934819603c730838c54f471e6123e270ecbed3459e40",
     "inputs": [
       {
         "path": "native/tui/Cargo.lock",
-        "sha256": "a8de8c80bffea026d63c17794ae113480cb708b546d3558799b8a27d5487c7c4"
+        "sha256": "fc2de3dcbc1b0c4fedfc4402cca75fc81a25e0366303f4fab8945930ef67b9b7"
       },
       {
         "path": "native/tui/Cargo.toml",
@@ -27,7 +27,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/Cargo.toml",
-        "sha256": "236fbcb4fff18a1b4a91f1e482525cfce8ad4c0d82487ac4e41a2c291022c304"
+        "sha256": "4e740ad8aaa18358496202b81951f1d76d83e0584aa50e12a983a3ad029cb25c"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/app.rs",
@@ -83,7 +83,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/store.rs",
-        "sha256": "54580be8baba11b9ba16df9ffb9d3eb224f6079e3b93175d4e565cc638ad2984"
+        "sha256": "26a344bab64fc0c51205bb6e1f12aebc8fac607e49198580de938646bec04d31"
       },
       {
         "path": "native/tui/crates/metis-tui-app/tests/app_and_vt100.rs",
@@ -347,8 +347,8 @@
   "assets": [
     {
       "path": "assets/native-tools/tui/win32-x64/metis.exe",
-      "sha256": "333094ce3f29cfc84e4ce78b2968a952c55e0b0c6ff239f1b8505f4690c875ea",
-      "bytes": 7816192,
+      "sha256": "8ea59e07b085cd867b0248b27a658ee0f6437733137c40022ac2f8d5b922d01e",
+      "bytes": 7816704,
       "abi": {
         "machine": "x86-64",
         "crt": "static",

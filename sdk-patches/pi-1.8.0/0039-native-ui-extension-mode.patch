@@ -31,10 +31,15 @@ index 8bd887ef7..e5a4c9809 100644
  		ui: {
  			select: async (title, selectOptions, opts) => {
 diff --git a/packages/coding-agent/src/cli/runtime-bootstrap.ts b/packages/coding-agent/src/cli/runtime-bootstrap.ts
-index 137153a03..bd93f64e1 100644
+index 137153a03..306b864a8 100644
 --- a/packages/coding-agent/src/cli/runtime-bootstrap.ts
 +++ b/packages/coding-agent/src/cli/runtime-bootstrap.ts
-@@ -27,8 +27,6 @@ import { assertValidSessionId, SessionManager } from "../core/session-manager.ts
+@@ -23,12 +23,11 @@ import {
+ 	type SessionCwdIssue,
+ 	MissingSessionCwdError,
+ } from "../core/session-cwd.ts";
++import { setNativeHostExtensionMode } from "../core/extensions/loader.ts";
+ import { assertValidSessionId, SessionManager } from "../core/session-manager.ts";
  import { collectSettingsDiagnostics, deduplicateDiagnostics } from "../core/settings-diagnostics.ts";
  import { SettingsManager } from "../core/settings-manager.ts";
  import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../core/trust-manager.ts";
@@ -43,7 +48,7 @@ index 137153a03..bd93f64e1 100644
  import { isLocalPath, normalizePath, resolvePath } from "../utils/paths.ts";
  import { type Args, normalizeSessionName } from "./args.ts";
  import { processFileArguments } from "./file-processor.ts";
-@@ -225,6 +223,8 @@ export interface RuntimeBootstrapOptions {
+@@ -225,6 +224,8 @@ export interface RuntimeBootstrapOptions {
  	appMode: AppMode;
  	includeDisplayOnRestore: boolean;
  	prompter: BootstrapStartupPrompter;
@@ -52,7 +57,16 @@ index 137153a03..bd93f64e1 100644
  	extensionFactories?: InlineExtension[];
  	onPackageProgress?: (event: ProgressEvent) => void;
  }
-@@ -250,7 +250,8 @@ export async function bootstrapAgentSessionRuntime(
+@@ -244,13 +245,17 @@ export async function bootstrapAgentSessionRuntime(
+ 	options: RuntimeBootstrapOptions,
+ ): Promise<RuntimeBootstrapResult> {
+ 	const { parsed, cwd, appMode, prompter } = options;
++	if (appMode === "native-host") {
++		setNativeHostExtensionMode(true);
++	}
+ 	const agentDir = options.agentDir ?? getAgentDir();
+ 	const forkError = getForkFlagError(parsed);
+ 	if (forkError) throw new Error(forkError);
  	const sessionIdError = getSessionIdFlagError(parsed);
  	if (sessionIdError) throw new Error(sessionIdError);
  
@@ -62,7 +76,7 @@ index 137153a03..bd93f64e1 100644
  	const startupSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
  	applyHttpProxySettings(startupSettingsManager.getGlobalSettings().httpProxy);
  	configureHttpDispatcher(startupSettingsManager.getHttpIdleTimeoutMs());
-@@ -295,7 +296,9 @@ export async function bootstrapAgentSessionRuntime(
+@@ -295,7 +300,9 @@ export async function bootstrapAgentSessionRuntime(
  			? sessionCwd
  			: undefined;
  	const projectTrustByCwd = new Map<string, boolean>();
@@ -73,6 +87,15 @@ index 137153a03..bd93f64e1 100644
  	const resolvedExtensionPaths = resolveCliPaths(cwd, parsed.extensions);
  	const resolvedSkillPaths = resolveCliPaths(cwd, parsed.skills);
  	const resolvedPromptTemplatePaths = resolveCliPaths(cwd, parsed.promptTemplates);
+@@ -355,7 +362,7 @@ export async function bootstrapAgentSessionRuntime(
+ 				additionalExtensionPaths: resolvedExtensionPaths,
+ 				additionalSkillPaths: resolvedSkillPaths,
+ 				additionalPromptTemplatePaths: resolvedPromptTemplatePaths,
+-				additionalThemePaths: resolvedThemePaths,
++				additionalThemePaths: appMode === "native-host" ? undefined : resolvedThemePaths,
+ 				noExtensions: parsed.noExtensions,
+ 				disabledBuiltinExtensions: parsed.noMcp ? ["mcp"] : undefined,
+ 				noSkills: parsed.noSkills,
 diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
 index 9a7e01139..7e5c30826 100644
 --- a/packages/coding-agent/src/core/agent-session.ts
@@ -165,10 +188,21 @@ index 9a7e01139..7e5c30826 100644
  			cwd: this.sessionManager.getCwd(),
  		});
 diff --git a/packages/coding-agent/src/core/extensions/index.ts b/packages/coding-agent/src/core/extensions/index.ts
-index 840ed991e..6de1c2fee 100644
+index 840ed991e..5b4cbb350 100644
 --- a/packages/coding-agent/src/core/extensions/index.ts
 +++ b/packages/coding-agent/src/core/extensions/index.ts
-@@ -18,7 +18,7 @@ export type {
+@@ -7,8 +7,10 @@ export type { SourceInfo } from "../source-info.ts";
+ export {
+ 	createExtensionRuntime,
+ 	discoverAndLoadExtensions,
++	isNativeHostExtensionMode,
+ 	loadExtensionFromFactory,
+ 	loadExtensions,
++	setNativeHostExtensionMode,
+ } from "./loader.ts";
+ export type {
+ 	ExtensionErrorListener,
+@@ -18,7 +20,7 @@ export type {
  	ShutdownHandler,
  	SwitchSessionHandler,
  } from "./runner.ts";
@@ -177,7 +211,7 @@ index 840ed991e..6de1c2fee 100644
  export type {
  	AfterProviderResponseEvent,
  	AgentActivityOutcome,
-@@ -89,6 +89,7 @@ export type {
+@@ -89,6 +91,7 @@ export type {
  	ExtensionFlag,
  	ExtensionHandler,
  	ExtensionMode,
@@ -185,6 +219,141 @@ index 840ed991e..6de1c2fee 100644
  	// Runtime
  	ExtensionRuntime,
  	ExtensionShortcut,
+diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
+index 97d7fe8a9..908dfa967 100644
+--- a/packages/coding-agent/src/core/extensions/loader.ts
++++ b/packages/coding-agent/src/core/extensions/loader.ts
+@@ -64,17 +64,37 @@ function getVirtualModules(): Promise<Record<string, unknown>> {
+ 	return virtualModulesPromise;
+ }
+ 
++const NATIVE_HOST_EXTENSION_MODE_SYMBOL = Symbol.for("@earendil-works/pi-coding-agent.native-host-extension-mode.v1");
++const METIS_NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL = Symbol.for("metis-pi.native-ui-host-active-count.v1");
++
++/** Toggle headless/native-host extension aliasing (dist/headless.js instead of dist/index.js). */
++export function setNativeHostExtensionMode(enabled: boolean): void {
++	(globalThis as Record<symbol, unknown>)[NATIVE_HOST_EXTENSION_MODE_SYMBOL] = enabled;
++}
++
++/** Returns true when extensions should resolve @earendil-works/pi-coding-agent to headless.js. */
++export function isNativeHostExtensionMode(): boolean {
++	const store = globalThis as Record<symbol, unknown>;
++	if (store[NATIVE_HOST_EXTENSION_MODE_SYMBOL] === true) return true;
++	const count = store[METIS_NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL];
++	return typeof count === "number" && count > 0;
++}
++
+ /**
+  * Get aliases for jiti (used in built Node.js mode).
+  * In compiled binary mode, virtualModules is used instead.
+  */
+ let _aliases: Record<string, string> | null = null;
++let _headlessAliases: Record<string, string> | null = null;
+ 
+-function getAliases(): Record<string, string> {
+-	if (_aliases) return _aliases;
++function getAliases(headless = false): Record<string, string> {
++	const cached = headless ? _headlessAliases : _aliases;
++	if (cached) return cached;
+ 
+ 	const __dirname = path.dirname(fileURLToPath(import.meta.url));
+-	const packageIndex = path.resolve(__dirname, "../..", "index.js");
++	const packageIndex = path.resolve(__dirname, "../..", headless ? "headless.js" : "index.js");
++	const packageHeadless = path.resolve(__dirname, "../..", "headless.js");
++	const packageNativeHost = path.resolve(__dirname, "../..", "modes/native-host/index.js");
+ 
+ 	const typeboxEntry = require.resolve("typebox");
+ 	const typeboxCompileEntry = require.resolve("typebox/compile");
+@@ -88,10 +108,21 @@ function getAliases(): Record<string, string> {
+ 		}
+ 		return fileURLToPath(import.meta.resolve(specifier));
+ 	};
++	const resolveHeadlessPiTuiPath = (): string | undefined => {
++		for (const candidate of [
++			path.join(packagesRoot, "tui/dist/index.js"),
++			path.join(packagesRoot, "pi-tui/dist/index.js"),
++		]) {
++			if (fs.existsSync(candidate)) return candidate;
++		}
++		return undefined;
++	};
+ 
+ 	const piCodingAgentEntry = packageIndex;
+ 	const piAgentCoreEntry = resolveWorkspaceOrImport("agent/dist/index.js", "@earendil-works/pi-agent-core");
+-	const piTuiEntry = resolveWorkspaceOrImport("tui/dist/index.js", "@earendil-works/pi-tui");
++	const piTuiEntry = headless
++		? resolveHeadlessPiTuiPath()
++		: resolveWorkspaceOrImport("tui/dist/index.js", "@earendil-works/pi-tui");
+ 	// Extensions resolve the pi-ai root to the extension view: the compat
+ 	// entrypoint (a strict superset of the core entrypoint) plus TypeBox's Type,
+ 	// Static and TSchema, so extensions using the old global API and pi-ai's
+@@ -104,18 +135,22 @@ function getAliases(): Record<string, string> {
+ 		"@earendil-works/pi-ai/providers/all",
+ 	);
+ 
+-	_aliases = {
++	const aliases: Record<string, string> = {
++		"@earendil-works/pi-coding-agent/headless": packageHeadless,
++		"@earendil-works/pi-coding-agent/native-host": packageNativeHost,
+ 		"@earendil-works/pi-coding-agent": piCodingAgentEntry,
+ 		"@earendil-works/pi-agent-core": piAgentCoreEntry,
+-		"@earendil-works/pi-tui": piTuiEntry,
++		...(piTuiEntry ? { "@earendil-works/pi-tui": piTuiEntry } : {}),
+ 		"@earendil-works/pi-ai/providers/all": piAiProvidersEntry,
+ 		"@earendil-works/pi-ai/compat": piAiCompatEntry,
+ 		"@earendil-works/pi-ai/models": piAiModelsEntry,
+ 		"@earendil-works/pi-ai/oauth": piAiOauthEntry,
+ 		"@earendil-works/pi-ai": piAiCompatEntry,
++		"@mariozechner/pi-coding-agent/headless": packageHeadless,
++		"@mariozechner/pi-coding-agent/native-host": packageNativeHost,
+ 		"@mariozechner/pi-coding-agent": piCodingAgentEntry,
+ 		"@mariozechner/pi-agent-core": piAgentCoreEntry,
+-		"@mariozechner/pi-tui": piTuiEntry,
++		...(piTuiEntry ? { "@mariozechner/pi-tui": piTuiEntry } : {}),
+ 		"@mariozechner/pi-ai/providers/all": piAiProvidersEntry,
+ 		"@mariozechner/pi-ai/compat": piAiCompatEntry,
+ 		"@mariozechner/pi-ai/models": piAiModelsEntry,
+@@ -129,7 +164,9 @@ function getAliases(): Record<string, string> {
+ 		"@sinclair/typebox/value": typeboxValueEntry,
+ 	};
+ 
+-	return _aliases;
++	if (headless) _headlessAliases = aliases;
++	else _aliases = aliases;
++	return aliases;
+ }
+ 
+ type HandlerFn = (...args: unknown[]) => Promise<unknown>;
+@@ -623,8 +660,10 @@ function isCurrentCacheToken(cacheToken: ExtensionCacheToken | undefined): cache
+ }
+ 
+ async function loadExtensionModule(extensionPath: string, cacheToken?: ExtensionCacheToken) {
++	const headless = isNativeHostExtensionMode();
++	const cacheKey = headless ? `headless:${extensionPath}` : extensionPath;
+ 	if (isCurrentCacheToken(cacheToken)) {
+-		const cachedFactory = extensionCache.get(extensionPath);
++		const cachedFactory = extensionCache.get(cacheKey);
+ 		if (cachedFactory) {
+ 			return cachedFactory;
+ 		}
+@@ -638,7 +677,7 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
+ 		? { virtualModules: await getVirtualModules(), tryNative: false }
+ 		: isTypeScriptSourceRuntime
+ 			? { virtualModules: await getVirtualModules(), tsconfigPaths: true }
+-			: { alias: getAliases() };
++			: { alias: getAliases(headless) };
+ 	const jiti = createJitiImpl(import.meta.url, {
+ 		moduleCache: false,
+ 		...resolutionOptions,
+@@ -650,7 +689,7 @@ async function loadExtensionModule(extensionPath: string, cacheToken?: Extension
+ 		return undefined;
+ 	}
+ 	if (isCurrentCacheToken(cacheToken)) {
+-		extensionCache.set(extensionPath, factory);
++		extensionCache.set(cacheKey, factory);
+ 	}
+ 	return factory;
+ }
 diff --git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
 index 96e388b25..41dd06b4d 100644
 --- a/packages/coding-agent/src/core/extensions/runner.ts
@@ -641,10 +810,10 @@ index 35ef82f9c..94dd916be 100644
  
  function loadRawConfig(path: string): Record<string, unknown> | undefined {
 diff --git a/packages/coding-agent/src/core/resource-loader.ts b/packages/coding-agent/src/core/resource-loader.ts
-index 632ceeee1..90494ffb1 100644
+index 632ceeee1..5bb1d4d29 100644
 --- a/packages/coding-agent/src/core/resource-loader.ts
 +++ b/packages/coding-agent/src/core/resource-loader.ts
-@@ -1,11 +1,33 @@
+@@ -1,10 +1,33 @@
  import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
  import { basename, dirname, join, resolve, sep } from "node:path";
 -import { detectCapabilities, getTerminalColorMode, type TerminalColorMode } from "@earendil-works/pi-tui";
@@ -654,7 +823,8 @@ index 632ceeee1..90494ffb1 100644
 -import { loadThemeFromPath, type Theme } from "../modes/interactive/theme/theme.ts";
 +import type { Theme } from "../modes/interactive/theme/theme.ts";
  import type { ResourceDiagnostic } from "./diagnostics.ts";
- 
++import { isNativeHostExtensionMode } from "./extensions/loader.ts";
++
 +interface ThemeRuntimeLoader {
 +	detectCapabilities: (tmuxForwardsHyperlink?: () => boolean) => TerminalCapabilities;
 +	getTerminalColorMode: (capabilities?: TerminalCapabilities) => TerminalColorMode;
@@ -676,21 +846,20 @@ index 632ceeee1..90494ffb1 100644
 +	};
 +	return cachedThemeRuntime;
 +}
-+
+ 
  export type { ResourceCollision, ResourceDiagnostic } from "./diagnostics.ts";
  
- import { canonicalizePath, isLocalPath, isPathWithin, pathsEqual, resolvePath } from "../utils/paths.ts";
-@@ -675,6 +697,9 @@ export class DefaultResourceLoader implements ResourceLoader {
+@@ -675,6 +698,9 @@ export class DefaultResourceLoader implements ResourceLoader {
  			: this.mergePaths([...cliEnabledThemes, ...enabledThemes], this.additionalThemePaths);
  
  		this.lastThemePaths = themePaths;
-+		if (!(this.noThemes && themePaths.length === 0)) {
++		if (!isNativeHostExtensionMode() && !(this.noThemes && themePaths.length === 0)) {
 +			await ensureThemeRuntime();
 +		}
  		this.updateThemesFromPaths(themePaths, metadataByPath);
  		for (const p of this.additionalThemePaths) {
  			const resolved = this.resolveResourcePath(p);
-@@ -938,12 +963,12 @@ export class DefaultResourceLoader implements ResourceLoader {
+@@ -938,12 +964,12 @@ export class DefaultResourceLoader implements ResourceLoader {
  
  	private updateThemesFromPaths(themePaths: string[], metadataByPath?: Map<string, PathMetadata>): void {
  		let themesResult: { themes: Theme[]; diagnostics: ResourceDiagnostic[] };
@@ -706,7 +875,7 @@ index 632ceeee1..90494ffb1 100644
  				...this.settingsManager.getTerminalCapabilityOverrides(),
  			});
  			const loaded = this.loadThemes(themePaths, false, colorMode);
-@@ -1164,8 +1189,9 @@ export class DefaultResourceLoader implements ResourceLoader {
+@@ -1164,8 +1190,9 @@ export class DefaultResourceLoader implements ResourceLoader {
  		diagnostics: ResourceDiagnostic[],
  		colorMode: TerminalColorMode,
  	): void {
@@ -861,6 +1030,29 @@ index a06a50820..aa5fabdb3 100644
  	};
  }
  
+diff --git a/packages/coding-agent/src/core/tools/read-line-range.ts b/packages/coding-agent/src/core/tools/read-line-range.ts
+new file mode 100644
+index 000000000..9c2709de6
+--- /dev/null
++++ b/packages/coding-agent/src/core/tools/read-line-range.ts
+@@ -0,0 +1,17 @@
++function parseLineNumber(value: unknown): number | undefined {
++	if (typeof value === "string" && value.trim() !== "") value = Number(value);
++	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
++}
++
++/** Format finite numbers or numeric strings as a read line range, omitting malformed ranges. */
++export function formatReadLineRange(offset: unknown, limit: unknown): string {
++	// Strict schemas represent omitted optional arguments as null.
++	if (offset == null && limit == null) return "";
++	const start = offset == null ? 1 : parseLineNumber(offset);
++	if (start === undefined) return "";
++	if (limit == null) return `:${start}`;
++	const count = parseLineNumber(limit);
++	if (count === undefined) return "";
++	const end = start + count - 1;
++	return `:${start}${end ? `-${end}` : ""}`;
++}
 diff --git a/packages/coding-agent/src/core/tools/read.ts b/packages/coding-agent/src/core/tools/read.ts
 index 01135bb89..aa0558f76 100644
 --- a/packages/coding-agent/src/core/tools/read.ts
@@ -909,6 +1101,35 @@ index 000000000..b6e9ac633
 +	write: writeRenderers,
 +	codemode: codemodeRenderers,
 +});
+diff --git a/packages/coding-agent/src/core/tools/render-utils.ts b/packages/coding-agent/src/core/tools/render-utils.ts
+index 1bde70bc3..418deb4c7 100644
+--- a/packages/coding-agent/src/core/tools/render-utils.ts
++++ b/packages/coding-agent/src/core/tools/render-utils.ts
+@@ -24,23 +24,7 @@ export function str(value: unknown): string | null {
+ 	return null;
+ }
+ 
+-function parseLineNumber(value: unknown): number | undefined {
+-	if (typeof value === "string" && value.trim() !== "") value = Number(value);
+-	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+-}
+-
+-/** Format finite numbers or numeric strings as a read line range, omitting malformed ranges. */
+-export function formatReadLineRange(offset: unknown, limit: unknown): string {
+-	// Strict schemas represent omitted optional arguments as null.
+-	if (offset == null && limit == null) return "";
+-	const start = offset == null ? 1 : parseLineNumber(offset);
+-	if (start === undefined) return "";
+-	if (limit == null) return `:${start}`;
+-	const count = parseLineNumber(limit);
+-	if (count === undefined) return "";
+-	const end = start + count - 1;
+-	return `:${start}${end ? `-${end}` : ""}`;
+-}
++export { formatReadLineRange } from "./read-line-range.ts";
+ 
+ export function replaceTabs(text: string): string {
+ 	return text.replace(/\t/g, "   ");
 diff --git a/packages/coding-agent/src/core/tools/write.ts b/packages/coding-agent/src/core/tools/write.ts
 index 9e6b296dc..1dabaf421 100644
 --- a/packages/coding-agent/src/core/tools/write.ts
@@ -1193,14 +1414,14 @@ index d25eea45f..9b7f12148 100644
 -}
 diff --git a/packages/coding-agent/src/headless.ts b/packages/coding-agent/src/headless.ts
 new file mode 100644
-index 000000000..f621828d3
+index 000000000..d360a78a4
 --- /dev/null
 +++ b/packages/coding-agent/src/headless.ts
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,460 @@
 +/**
 + * Headless entry point for @earendil-works/pi-coding-agent.
-+ * Exports runtime, session, extension, trust, and native-host bootstrap APIs
-+ * without top-level importing @earendil-works/pi-tui or modes/interactive.
++ * Exports all pure non-TUI runtime, session, extension, tool, compaction, trust, and
++ * native-host bootstrap APIs without top-level importing @earendil-works/pi-tui or modes/interactive.
 + */
 +
 +export { type Args, parseArgs } from "./cli/args.ts";
@@ -1218,7 +1439,10 @@ index 000000000..f621828d3
 +export {
 +	CONFIG_DIR_NAME,
 +	getAgentDir,
++	getDocsPath,
++	getExamplesPath,
 +	getPackageDir,
++	getReadmePath,
 +	VERSION,
 +} from "./config.ts";
 +export {
@@ -1227,7 +1451,10 @@ index 000000000..f621828d3
 +	type AgentSessionEvent,
 +	type AgentSessionEventListener,
 +	type ExtensionBindings,
++	type ModelCycleResult,
++	type ParsedSkillBlock,
 +	type PromptOptions,
++	parseSkillBlock,
 +	type SessionStats,
 +} from "./core/agent-session.ts";
 +export {
@@ -1244,47 +1471,413 @@ index 000000000..f621828d3
 +	createAgentSessionFromServices,
 +	createAgentSessionServices,
 +} from "./core/agent-session-services.ts";
-+export { createEventBus, type EventBus } from "./core/event-bus.ts";
++export { readStoredCredential } from "./core/auth-storage.ts";
++export type { CacheWarmingDecision, CacheWarmingStatus } from "./core/cache-warmer.ts";
++export {
++	type BranchPreparation,
++	type BranchSummaryResult,
++	type CollectEntriesResult,
++	type CompactionResult,
++	type CutPointResult,
++	calculateContextTokens,
++	collectEntriesForBranchSummary,
++	compact,
++	DEFAULT_COMPACTION_SETTINGS,
++	estimateTokens,
++	type FileOperations,
++	findCutPoint,
++	findTurnStartIndex,
++	type GenerateBranchSummaryOptions,
++	generateBranchSummary,
++	generateSummary,
++	generateSummaryWithUsage,
++	getLastAssistantUsage,
++	prepareBranchEntries,
++	serializeConversation,
++	shouldCompact,
++} from "./core/compaction/index.ts";
++export { createEventBus, type EventBus, type EventBusController } from "./core/event-bus.ts";
++export type {
++	AfterProviderResponseEvent,
++	AgentActivityOutcome,
++	AgentBeforeSettleEvent,
++	AgentBeforeSettleEventResult,
++	AgentEndEvent,
++	AgentSettledEvent,
++	AgentStartEvent,
++	AgentToolResult,
++	AgentToolUpdateCallback,
++	AppKeybinding,
++	AutocompleteProviderFactory,
++	BashToolCallEvent,
++	BeforeAgentStartCustomEvent,
++	BeforeAgentStartEvent,
++	BeforeAgentStartEventResult,
++	BeforeAgentStartUserEvent,
++	BeforeProviderHeadersEvent,
++	BeforeProviderRequestEvent,
++	BeforeProviderRequestEventResult,
++	BoundaryContextPreview,
++	BoundaryResult,
++	BoundaryState,
++	BuildSystemPromptOptions,
++	CacheWarmingDecisionEvent,
++	CacheWarmingDecisionEventResult,
++	CompactionEntryDraft,
++	CompactOptions,
++	ContextEditEntryDraft,
++	ContextEvent,
++	ContextEventResult,
++	ContextUsage,
++	ContextWithSystemEvent,
++	CustomEntryDraft,
++	CustomMessageEntryDraft,
++	CustomToolCallEvent,
++	EditToolCallEvent,
++	EntryRenderer,
++	EntryRenderOptions,
++	ExecOptions,
++	ExecResult,
++	ExecuteToolOptions,
++	Extension,
++	ExtensionActions,
++	ExtensionAPI,
++	ExtensionCommandContext,
++	ExtensionCommandContextActions,
++	ExtensionContext,
++	ExtensionContextActions,
++	ExtensionError,
++	ExtensionEvent,
++	ExtensionFactory,
++	ExtensionFlag,
++	ExtensionHandler,
++	ExtensionMode,
++	ExtensionRuntime,
++	ExtensionShortcut,
++	ExtensionToolContext,
++	ExtensionUIContext,
++	ExtensionUIDialogOptions,
++	ExtensionVirtualModel,
++	ExtensionWidgetOptions,
++	FindToolCallEvent,
++	GrepToolCallEvent,
++	InlineExtension,
++	InputEvent,
++	InputEventResult,
++	InputSource,
++	KeybindingHints,
++	KeybindingsManager,
++	LoadExtensionsResult,
++	LsToolCallEvent,
++	MarkdownMessageType,
++	MarkdownTransformContext,
++	MarkdownTransformer,
++	MarkdownTransformerOptions,
++	MarkdownTransformerRegistration,
++	McpServersChangeEvent,
++	MessageEndEvent,
++	MessageEndEventResult,
++	MessageRenderer,
++	MessageRenderOptions,
++	MessageStartEvent,
++	MessageUpdateEvent,
++	ModelSelectEvent,
++	ModelSelectSource,
++	NativeUiCapability,
++	NormalizedBuildSystemPromptOptions,
++	PowerShellToolCallEvent,
++	ProjectTrustContext,
++	ProjectTrustEvent,
++	ProjectTrustEventDecision,
++	ProjectTrustEventResult,
++	ProjectTrustHandler,
++	ProviderConfig,
++	ProviderModelConfig,
++	ProviderStreamEvent,
++	ReadToolCallEvent,
++	RegisteredCommand,
++	RegisteredTool,
++	ResolvedCommand,
++	ResourcesDiscoverEvent,
++	ResourcesDiscoverResult,
++	SessionBeforeCompactEvent,
++	SessionBeforeCompactResult,
++	SessionBeforeForkEvent,
++	SessionBeforeForkResult,
++	SessionBeforeSwitchEvent,
++	SessionBeforeSwitchResult,
++	SessionBeforeTreeEvent,
++	SessionBeforeTreeResult,
++	SessionBoundaryDraft,
++	SessionCompactEvent,
++	SessionCompactFailedEvent,
++	SessionInfoChangedEvent,
++	SessionShutdownEvent,
++	SessionStartEvent,
++	SessionTreeEvent,
++	SlashCommandInfo,
++	SlashCommandSource,
++	SourceInfo,
++	TerminalInputHandler,
++	ThinkingLevelSelectEvent,
++	ToolAnnotations,
++	ToolCallEvent,
++	ToolCallEventResult,
++	ToolDefinition,
++	ToolExecutionEndEvent,
++	ToolExecutionMode,
++	ToolExecutionStartEvent,
++	ToolExecutionUpdateEvent,
++	ToolExposure,
++	ToolInfo,
++	ToolLoadout,
++	ToolLoadoutChanges,
++	ToolNamespace,
++	ToolRendererResolver,
++	ToolRenderers,
++	ToolRenderResultOptions,
++	ToolResultEvent,
++	ToolResultEventResult,
++	TurnEndEvent,
++	TurnEndEventResult,
++	TurnStartEvent,
++	UIPromptEndEvent,
++	UIPromptKind,
++	UIPromptStartEvent,
++	UsageRecord,
++	UserBashEvent,
++	UserBashEventResult,
++	WidgetPlacement,
++	WorkingIndicatorOptions,
++	WriteToolCallEvent,
++} from "./core/extensions/index.ts";
 +export {
 +	createExtensionRuntime,
++	defineTool,
 +	discoverAndLoadExtensions,
 +	ExtensionRunner,
-+	type ExtensionContext,
-+	type ExtensionMode,
-+	type ExtensionUIContext,
-+	type InlineExtension,
-+	type NativeUiCapability,
-+	type ProjectTrustContext,
++	isBashToolResult,
++	isEditToolResult,
++	isFindToolResult,
++	isGrepToolResult,
++	isLsToolResult,
++	isNativeHostExtensionMode,
++	isPowerShellToolResult,
++	isReadToolResult,
++	isToolCallEventType,
++	isWriteToolResult,
++	setNativeHostExtensionMode,
++	wrapRegisteredTool,
++	wrapRegisteredTools,
 +} from "./core/extensions/index.ts";
++export type { ReadonlyFooterDataProvider } from "./core/footer-data-provider.ts";
++export type { RegisteredMcpServer } from "./core/mcp-servers.ts";
++export { convertToLlm } from "./core/messages.ts";
 +export { ModelRegistry } from "./core/model-registry.ts";
-+export { ModelRuntime } from "./core/model-runtime.ts";
++export {
++	type ModelScopeDiagnostic,
++	type ResolveCliModelResult,
++	type ResolveModelScopeResult,
++	resolveCliModel,
++	resolveModelScopeWithDiagnostics,
++	type ScopedModel,
++} from "./core/model-resolver.ts";
++export {
++	type CreateModelRuntimeOptions,
++	CredentialSynchronizationError,
++	type CredentialSynchronizationOperation,
++	ModelRuntime,
++	type ModelRuntimeAuthOverrides,
++} from "./core/model-runtime.ts";
++export type {
++	PackageInstallFailure,
++	PackageManager,
++	PathMetadata,
++	ProgressCallback,
++	ProgressEvent,
++	ResolvedPaths,
++	ResolvedResource,
++} from "./core/package-manager.ts";
++export { DefaultPackageManager } from "./core/package-manager.ts";
 +export { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
-+export { DefaultResourceLoader, type ResourceLoader } from "./core/resource-loader.ts";
++export type { ResourceCollision, ResourceDiagnostic, ResourceLoader } from "./core/resource-loader.ts";
++export { DefaultResourceLoader, loadProjectContextFiles } from "./core/resource-loader.ts";
++export {
++	type CreateAgentSessionOptions,
++	type CreateAgentSessionResult,
++	createAgentSession,
++	createBashTool,
++	createCodingTools,
++	createEditTool,
++	createFindTool,
++	createGrepTool,
++	createLsTool,
++	createPowerShellTool,
++	createReadOnlyTools,
++	createReadTool,
++	createWriteTool,
++	type PromptTemplate,
++} from "./core/sdk.ts";
 +export {
 +	type BoundedBodyPartResult,
 +	type BoundedHistoryPageItem,
 +	type BoundedHistoryPageOptions,
 +	type BoundedHistoryPageResult,
 +	type BoundedHistoryViewSnapshot,
++	type BranchSummaryEntry,
++	buildContextEntries,
++	buildSessionContext,
++	buildSessionProjection,
++	type CompactionEntry,
++	type ContextEditableContent,
++	type ContextEditEntry,
++	CURRENT_SESSION_VERSION,
++	type CustomEntry,
++	type CustomMessageEntry,
++	type FileEntry,
++	getLatestCompactionEntry,
++	type ModelChangeEntry,
++	migrateSessionEntries,
++	type NewSessionOptions,
++	type ProjectedSessionEntry,
++	parseSessionEntries,
 +	type ReadonlySessionManager,
++	type SessionContext,
 +	type SessionEntry,
 +	type SessionEntryAppendedEvent,
 +	type SessionEntryAppendedListener,
++	type SessionEntryBase,
 +	type SessionEntryDurability,
 +	type SessionEntryMetadata,
++	type SessionHeader,
++	type SessionInfo,
++	type SessionInfoEntry,
 +	SessionManager,
++	type SessionMessageEntry,
++	type SessionMessageMetadata,
++	type SessionProjection,
++	type SessionTreeNode,
++	type SessionTreeSource,
++	sessionEntryToContextMessages,
++	type ThinkingLevelChangeEntry,
 +} from "./core/session-manager.ts";
-+export { SettingsManager } from "./core/settings-manager.ts";
-+export { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
++export {
++	type CacheWarmingMode,
++	type CompactionModelOverride,
++	type CompactionSettings,
++	type DefaultProjectTrust,
++	type FullscreenExitOutput,
++	type ImageSettings,
++	type PackageSource,
++	type QuietStartup,
++	type RetrySettings,
++	SettingsManager,
++	type SettingsManagerCreateOptions,
++	type TuiMode,
++} from "./core/settings-manager.ts";
++export {
++	formatSkillsForPrompt,
++	type LoadSkillsFromDirOptions,
++	type LoadSkillsResult,
++	loadSkills,
++	loadSkillsFromDir,
++	type Skill,
++	type SkillFrontmatter,
++} from "./core/skills.ts";
++export { createSyntheticSourceInfo } from "./core/source-info.ts";
++export { type EditDiffResult, generateDiffString, generateUnifiedPatch } from "./core/tools/edit-diff.ts";
++export {
++	type BashOperations,
++	type BashSpawnContext,
++	type BashSpawnHook,
++	type BashToolDetails,
++	type BashToolInput,
++	type BashToolOptions,
++	createBashToolDefinition,
++	createEditToolDefinition,
++	createFindToolDefinition,
++	createGrepToolDefinition,
++	createLocalBashOperations,
++	createLocalPowerShellOperations,
++	createLsToolDefinition,
++	createPowerShellToolDefinition,
++	createReadToolDefinition,
++	createWriteToolDefinition,
++	DEFAULT_MAX_BYTES,
++	DEFAULT_MAX_LINES,
++	type EditOperations,
++	type EditToolDetails,
++	type EditToolInput,
++	type EditToolOptions,
++	type FindOperations,
++	type FindToolDetails,
++	type FindToolInput,
++	type FindToolOptions,
++	formatSize,
++	type GrepOperations,
++	type GrepToolDetails,
++	type GrepToolInput,
++	type GrepToolOptions,
++	type LsOperations,
++	type LsToolDetails,
++	type LsToolInput,
++	type LsToolOptions,
++	type PowerShellOperations,
++	type PowerShellSpawnContext,
++	type PowerShellSpawnHook,
++	type PowerShellToolDetails,
++	type PowerShellToolInput,
++	type PowerShellToolOptions,
++	type ReadOperations,
++	type ReadToolDetails,
++	type ReadToolInput,
++	type ReadToolOptions,
++	type ToolsOptions,
++	type TruncationOptions,
++	type TruncationResult,
++	truncateHead,
++	truncateLine,
++	truncateTail,
++	type WriteOperations,
++	type WriteToolInput,
++	type WriteToolOptions,
++	withFileMutationQueue,
++} from "./core/tools/index.ts";
++export { formatReadLineRange } from "./core/tools/read-line-range.ts";
++export {
++	hasTrustRequiringProjectResources,
++	type ProjectTrustDecision,
++	ProjectTrustStore,
++	type ProjectTrustStoreEntry,
++	type ProjectTrustUpdate,
++} from "./core/trust-manager.ts";
++export {
++	type ModelRoute,
++	type ModelRouteReason,
++	type ModelRouteRequest,
++	VIRTUAL_MODEL_STATE_ENTRY,
++	type VirtualModelDefinition,
++	type VirtualModelStateData,
++} from "./core/virtual-models.ts";
++export { type CodemodeExtensionOptions, createCodemodeExtension } from "./extensions/codemode/index.ts";
++export type { CodemodeStoreEntryData, CodemodeToolDetails } from "./extensions/codemode/tool.ts";
 +export async function loadBuiltInExtensions() {
 +	const mod = await import("./extensions/index.ts");
 +	return mod.builtInExtensions;
 +}
++export type { LoadedMcpConfig, McpExposure, McpServerConfig, McpServerEntry } from "./extensions/mcp/config.ts";
++export { createMcpExtension, type McpExtensionOptions, type McpTransportFactory } from "./extensions/mcp/index.ts";
++export { createToolSearchExtension } from "./extensions/tool-search/index.ts";
 +export {
 +	bootstrapNativeHostRuntime,
 +	type NativeHostBootstrapOptions,
 +	type NativeHostBootstrapResult,
 +} from "./modes/native-host/index.ts";
++export { parseFrontmatter, stripFrontmatter } from "./utils/frontmatter.ts";
++export { convertToPng } from "./utils/image-convert.ts";
++export { formatDimensionNote, type ResizedImage, resizeImage } from "./utils/image-resize.ts";
++export { detectSupportedImageMimeTypeFromFile } from "./utils/mime.ts";
++export { getPowerShellConfig, getShellConfig, SHELL_COMMAND_ENV_VAR, type ShellConfig } from "./utils/shell.ts";
 diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
 index e698a1ff5..adc88a47d 100644
 --- a/packages/coding-agent/src/index.ts
@@ -1339,6 +1932,26 @@ index 54be87fb8..99bc44cc6 100644
  }
  
  let currentThemeName: string | undefined;
+diff --git a/packages/coding-agent/src/modes/native-host/index.ts b/packages/coding-agent/src/modes/native-host/index.ts
+index 664a669e4..e07da475e 100644
+--- a/packages/coding-agent/src/modes/native-host/index.ts
++++ b/packages/coding-agent/src/modes/native-host/index.ts
+@@ -11,6 +11,7 @@ import {
+ 	bootstrapAgentSessionRuntime,
+ 	type RuntimeBootstrapResult,
+ } from "../../cli/runtime-bootstrap.ts";
++import { setNativeHostExtensionMode } from "../../core/extensions/loader.ts";
+ import type { InlineExtension } from "../../core/extensions/types.ts";
+ import type { ProgressEvent } from "../../core/package-manager.ts";
+ 
+@@ -30,6 +31,7 @@ export async function bootstrapNativeHostRuntime(
+ 	cliArgs: string[],
+ 	options: NativeHostBootstrapOptions,
+ ): Promise<NativeHostBootstrapResult> {
++	setNativeHostExtensionMode(true);
+ 	const agentDirArg = applyAgentDirArg(cliArgs);
+ 	if (agentDirArg.kind === "error") {
+ 		throw new Error(agentDirArg.message);
 diff --git a/packages/coding-agent/src/utils/image-convert.ts b/packages/coding-agent/src/utils/image-convert.ts
 index 6a7c77d05..527d0ab6e 100644
 --- a/packages/coding-agent/src/utils/image-convert.ts

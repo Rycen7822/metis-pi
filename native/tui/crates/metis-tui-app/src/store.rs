@@ -674,6 +674,11 @@ impl AppStore {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
             return;
         };
+        if let Some(ver) = v.get("appearanceVersion").and_then(serde_json::Value::as_str)
+            && !ver.is_empty()
+        {
+            self.header.metis_version = ver.to_string();
+        }
         if let Some(cwd) = v.get("cwd").and_then(serde_json::Value::as_str)
             && !cwd.is_empty()
             && self.header.cwd.is_empty()
@@ -950,6 +955,7 @@ mod tests {
     #[test]
     fn appearance_telemetry_parses_waiting_for_input_variants_without_leaking_status() {
         let mut store = AppStore::default();
+        assert_eq!(store.header.metis_version, "0.25.0");
         for (phase_str, expected) in [
             ("waiting-for-input", ActivityPhase::WaitingForInput),
             ("waiting_for_input", ActivityPhase::WaitingForInput),
@@ -957,7 +963,9 @@ mod tests {
             ("writing", ActivityPhase::Writing),
             ("working", ActivityPhase::Working),
         ] {
-            let payload = format!(r#"{{"activity":{{"phase":"{phase_str}","elapsedMs":420}}}}"#);
+            let payload = format!(
+                r#"{{"appearanceVersion":"0.25.1","activity":{{"phase":"{phase_str}","elapsedMs":420}}}}"#
+            );
             store.reduce_envelope(WireEnvelope::control(
                 None,
                 None,
@@ -966,6 +974,7 @@ mod tests {
                     text: Some(payload),
                 }),
             ));
+            assert_eq!(store.header.metis_version, "0.25.1");
             assert_eq!(store.working_indicator.snapshot.phase, expected, "phase {phase_str}");
             assert_eq!(store.working_indicator.snapshot.elapsed_ms, 420);
         }

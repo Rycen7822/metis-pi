@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AppearanceAPI } from "../src/appearance/runtime.ts";
@@ -41,6 +42,19 @@ function loadTuiEntrySync(): (pi: AppearanceAPI) => void {
 		cachedTuiEntry = mod.default;
 	}
 	return cachedTuiEntry;
+}
+
+let cachedAppearanceVersion: string | undefined;
+function readAppearanceVersion(): string | undefined {
+	if (cachedAppearanceVersion !== undefined) return cachedAppearanceVersion || undefined;
+	try {
+		const raw = readFileSync(new URL("../package.json", import.meta.url), "utf8");
+		const version = (JSON.parse(raw) as { version?: unknown }).version;
+		cachedAppearanceVersion = typeof version === "string" && version.length > 0 ? version : "";
+	} catch {
+		cachedAppearanceVersion = "";
+	}
+	return cachedAppearanceVersion || undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -160,8 +174,20 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 				bridge.onAgentSettled({ aborted: ev.aborted === true });
 				return;
 			case "model_select":
+				bridge.onModelSelect(
+					(ev.model ?? c.model) as Record<string, unknown> | undefined,
+					typeof c.thinkingLevel === "string" ? c.thinkingLevel : fullApi.getThinkingLevel?.(),
+				);
+				return;
 			case "thinking_level_select":
-				bridge.onModelSelect(c.model as Record<string, unknown> | undefined, c.thinkingLevel);
+				bridge.onModelSelect(
+					c.model as Record<string, unknown> | undefined,
+					typeof ev.level === "string"
+						? ev.level
+						: typeof c.thinkingLevel === "string"
+							? c.thinkingLevel
+							: fullApi.getThinkingLevel?.(),
+				);
 				return;
 			case "session_tree":
 			case "session_compact":
@@ -197,10 +223,11 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 					const c = asRecord(ctx);
 					const sm = asRecord(c.sessionManager);
 					bridge.onSessionStart({
+						appearanceVersion: readAppearanceVersion(),
 						sessionId: typeof sm.getSessionId === "function" ? (sm.getSessionId as () => string)() : undefined,
 						cwd: typeof c.cwd === "string" ? c.cwd : undefined,
 						model: c.model as Record<string, unknown> | undefined,
-						thinkingLevel: c.thinkingLevel,
+						thinkingLevel: typeof c.thinkingLevel === "string" ? c.thinkingLevel : fullApi.getThinkingLevel?.(),
 						getContextUsage: typeof c.getContextUsage === "function" ? () => (c.getContextUsage as () => unknown)() : undefined,
 						getSessionEntries:
 							typeof sm.getEntriesMetadata === "function"
