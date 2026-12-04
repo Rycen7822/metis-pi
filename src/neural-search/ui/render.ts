@@ -1,16 +1,35 @@
+import { createRequire } from "node:module";
 import type { Theme, ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
-import { truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { toolGutter, toolResultBody } from "../../presentation/components/tool-layout.ts";
+import type { Component } from "@earendil-works/pi-tui";
 import { safeText } from "../../presentation/terminal-text.ts";
+
+let cachedPiTui: Pick<typeof import("@earendil-works/pi-tui"), "truncateToWidth" | "visibleWidth"> | undefined;
+let cachedToolLayout: Pick<typeof import("../../presentation/components/tool-layout.ts"), "toolGutter" | "toolResultBody"> | undefined;
+
+function loadPiTui(): Pick<typeof import("@earendil-works/pi-tui"), "truncateToWidth" | "visibleWidth"> {
+  if (!cachedPiTui) {
+    cachedPiTui = createRequire(import.meta.url)("@earendil-works/pi-tui");
+  }
+  return cachedPiTui!;
+}
+
+function loadToolLayout(): Pick<typeof import("../../presentation/components/tool-layout.ts"), "toolGutter" | "toolResultBody"> {
+  if (!cachedToolLayout) {
+    cachedToolLayout = createRequire(import.meta.url)("../../presentation/components/tool-layout.ts");
+  }
+  return cachedToolLayout!;
+}
 
 export class CollapsedText implements Component {
   constructor(private readonly preview: string, private readonly suffix = "", private readonly marker = "...") {}
   render(width: number): string[] {
+    const { truncateToWidth, visibleWidth } = loadPiTui();
     const available = Math.max(1, width);
     if (!this.suffix) return [truncateToWidth(this.preview, available, this.marker)];
     const suffixWidth = visibleWidth(this.suffix);
     if (suffixWidth >= available) return [truncateToWidth(this.suffix, available, "")];
-    return [truncateToWidth(`${truncateToWidth(this.preview, Math.max(0, available - suffixWidth - 1), this.marker)} ${this.suffix}`, available, "")];
+    const head = truncateToWidth(this.preview, Math.max(0, available - suffixWidth - 1), this.marker);
+    return [truncateToWidth(`${head} ${this.suffix}`, available, "")];
   }
   invalidate(): void {}
 }
@@ -21,6 +40,7 @@ export function renderTextResult(
   theme: Theme,
   context: { isError: boolean },
 ): Component {
+  const { toolGutter, toolResultBody } = loadToolLayout();
   const output = safeText(result.content?.filter(item => item.type === "text").map(item => item.text ?? "").join("\n") ?? "");
   if (!output.trim()) return toolResultBody(theme.fg("muted", "No output"), theme);
   const color = context.isError ? "error" : "toolOutput";

@@ -15,12 +15,19 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { isDaemonIdle, RuntimeError, SubagentClient } from "./client.ts";
 import type { RuntimePackage } from "./runtime-package.ts";
-import { SubagentViewer, type AgentInspection } from "../ui/viewer.ts";
-import { activeAgents, cleanLabel as cleanName, isActiveAgent, subagentWidget, WIDGET_FRAME_MS, type WidgetAgent } from "../ui/widget.ts";
+import type { AgentInspection, SubagentViewer } from "../ui/viewer.ts";
+import { activeAgents, cleanLabel as cleanName, isActiveAgent, type WidgetAgent } from "./agent-summary.ts";
 import type { AppearanceConfig } from "../../appearance/config.ts";
 import { requestEmbeddedPresentation } from "../../appearance/transcript/embedded.ts";
 import { installSamplingMailbox } from "./sampling.ts";
 import { readHistoryEntries } from "../../session-history.ts";
+import {
+  SUBAGENTS_BRIDGE_ID,
+  SubagentsBridge,
+  getNativeBridgeRegistry,
+  isNativeUiMode,
+  type SubagentAttentionNotice,
+} from "../../tui-host/metis-bridges/index.ts";
 
 const BINDING = "metis-subagent-scope",
   RECEIPT = "metis-subagent-receipt",
@@ -96,6 +103,49 @@ export class SubagentSession {
   private releaseSampling?: () => void;
   private notifiedQuestions = new Set<string>();
   private unconfirmed = 0;
+  private lastNotices: SubagentAttentionNotice[] = [];
+  private nativeBridge?: SubagentsBridge;
+
+  private ensureNativeBridge(): SubagentsBridge | undefined {
+    if (!isNativeUiMode(this.ctx)) return undefined;
+    const registry = getNativeBridgeRegistry(this.ctx.ui);
+    let bridge = registry?.get<SubagentsBridge>(SUBAGENTS_BRIDGE_ID) ?? this.nativeBridge;
+    if (!bridge) {
+      bridge = new SubagentsBridge();
+      registry?.register(bridge);
+    }
+    this.nativeBridge = bridge;
+    bridge.setController({
+      viewAgent: async (agentId, after, signal) => {
+        const res = (await this.client.call("pi_view", { agent_id: agentId, after }, signal)) as Record<string, unknown>;
+        return {
+          cursor: res.cursor ?? res.after,
+          entries: Array.isArray(res.entries) ? res.entries : Array.isArray(res.events) ? res.events : [],
+          agent: res.agent as WidgetAgent | undefined,
+          truncated: res.truncated === true,
+        };
+      },
+      listAgents: async () => {
+        const snapshot = await this.client.call("subagents_list_agents", {}, undefined, { consume: false });
+        return (snapshot.agents as WidgetAgent[]) ?? [];
+      },
+      answerAgent: async ({ agentId, uiRequestId, answer }) => {
+        if (uiRequestId !== undefined && answer !== undefined) {
+          const res = await this.client.call("subagents_answer_agent", {
+            agent_id: agentId,
+            ui_request_id: uiRequestId,
+            answer,
+            request_id: randomUUID(),
+          });
+          this.resume(true);
+          return res;
+        }
+        return this.command(`answer ${agentId}`, this.ctx);
+      },
+      interruptAgent: async (agentId) => this.command(`stop ${agentId}`, this.ctx),
+    });
+    return bridge;
+  }
 
   constructor(
     pi: ExtensionAPI,
@@ -156,6 +206,14 @@ export class SubagentSession {
     return !this.closed && this.ctx.sessionManager.getSessionId() === this.sessionId;
   }
   private renderWidget() {
+    if (isNativeUiMode(this.ctx)) {
+      this.ensureNativeBridge()?.updateSnapshot({
+        agents: this.agents,
+        notices: this.lastNotices,
+        unconfirmedDeliveries: this.unconfirmed,
+      });
+      return;
+    }
     if (this.ctx.mode !== "tui") return;
     if (!activeAgents(this.agents).length) {
       if (this.widgetTimer) {
@@ -171,27 +229,35 @@ export class SubagentSession {
       return;
     }
     const animate = this.readAppearance().working.animation && process.env.NO_COLOR === undefined;
-    this.ctx.ui.setWidget(
-      "metis-subagents",
-      (tui, theme) => {
-        this.widgetRefresh = () => tui.requestRender();
-        return subagentWidget(
-          theme,
-          () => this.agents,
-          (id) => {
-            void this.openViewer(id);
-          },
-          animate,
-        );
-      },
-      { placement: "aboveEditor" },
-    );
-    // Keep elapsed time current when motion is disabled.
-    this.widgetTimer = setInterval(() => this.widgetRefresh?.(), animate ? WIDGET_FRAME_MS : 1000);
-    this.widgetTimer.unref();
+    void import("../ui/widget.ts").then(({ subagentWidget, WIDGET_FRAME_MS }) => {
+      if (!this.valid() || this.ctx.mode !== "tui" || this.widgetTimer || !activeAgents(this.agents).length) return;
+      this.ctx.ui.setWidget(
+        "metis-subagents",
+        (tui, theme) => {
+          this.widgetRefresh = () => tui.requestRender();
+          return subagentWidget(
+            theme,
+            () => this.agents,
+            (id) => {
+              void this.openViewer(id);
+            },
+            animate,
+          );
+        },
+        { placement: "aboveEditor" },
+      );
+      // Keep elapsed time current when motion is disabled.
+      this.widgetTimer = setInterval(() => this.widgetRefresh?.(), animate ? WIDGET_FRAME_MS : 1000);
+      this.widgetTimer.unref();
+    });
   }
   private async openViewer(agentId: string, saved?: WidgetAgent) {
-    if (!this.valid() || this.ctx.mode !== "tui" || this.viewerAbort) return;
+    if (!this.valid()) return;
+    if (isNativeUiMode(this.ctx)) {
+      await this.ensureNativeBridge()?.open({ agentId });
+      return;
+    }
+    if (this.ctx.mode !== "tui" || this.viewerAbort) return;
     if (!saved && !activeAgents(this.agents).some(agent => agent.id === agentId)) {
       this.ctx.ui.notify("Subagent is not running", "info");
       return;
@@ -200,11 +266,14 @@ export class SubagentSession {
     this.viewerAbort = abort;
     let viewer: SubagentViewer | undefined;
     try {
-      const presentation = requestEmbeddedPresentation(this.pi.events);
+      const [{ SubagentViewer: ViewerClass }, presentation] = await Promise.all([
+        import("../ui/viewer.ts"),
+        Promise.resolve(requestEmbeddedPresentation(this.pi.events)),
+      ]);
       if (!this.valid() || abort.signal.aborted) return;
       await this.ctx.ui.custom<undefined>(
         (tui, theme, keys, done) =>
-          (viewer = new SubagentViewer({
+          (viewer = new ViewerClass({
             agentId, theme, tui, keys, done, abort, presentation,
             inspect: async (id, after, signal) =>
               (await this.client.call("pi_view", { agent_id: id, after }, signal)) as unknown as AgentInspection,
@@ -330,6 +399,15 @@ export class SubagentSession {
           if (!this.canSynchronize()) return;
           cursor = result.cursor; this.agents = result.agents as typeof this.agents;
           const notifications = result.notifications as Attention[];
+          this.lastNotices = notifications.map((n) => ({
+            notificationId: n.notification_id,
+            runId: n.run_id,
+            agentId: n.agent_id,
+            name: cleanName(n.name),
+            event: n.event,
+            state: n.state,
+            ...(n.ui_request_id ? { uiRequestId: n.ui_request_id } : {}),
+          }));
           this.attentionPending = notifications.length > 0;
           const unconfirmed = (result.parent_notifications as { failed?: number } | undefined)?.failed ?? 0;
           if (unconfirmed !== this.unconfirmed) {
@@ -813,6 +891,12 @@ export class SubagentSession {
       const state = agent.agent_status && agent.agent_status !== agent.state ? `${agent.state} / ${agent.agent_status}` : agent.state;
       return `${cleanName(agent.name)} · ${state} · ${agent.id}`;
     });
+    if (isNativeUiMode(ctx)) {
+      const bridge = this.ensureNativeBridge();
+      bridge?.updateSnapshot({ agents, notices: this.lastNotices, unconfirmedDeliveries: this.unconfirmed });
+      await bridge?.open();
+      return;
+    }
     if (ctx.mode !== "tui") { ctx.ui.notify(entries.join("\n"), "info"); return; }
     const selected = await ctx.ui.select(`Subagents · ${snapshot.total}${snapshot.omitted ? ` · ${snapshot.omitted} more not shown` : ""}`, entries);
     const agent = agents[entries.indexOf(selected ?? "")];
@@ -829,6 +913,8 @@ export class SubagentSession {
     if (this.widgetTimer) clearInterval(this.widgetTimer);
     this.widgetTimer = undefined; this.widgetRefresh = undefined;
     this.viewerAbort?.abort();
+    this.nativeBridge?.onSessionTransition("session_shutdown");
+    this.nativeBridge = undefined;
     if (this.ctx.mode === "tui") this.ctx.ui.setWidget("metis-subagents", undefined);
     this.ctx.ui.setStatus("metis-subagent-recovery", undefined);
     await this.client.close(); await this.watching;

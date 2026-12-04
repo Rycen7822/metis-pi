@@ -1,14 +1,40 @@
+import { createRequire } from "node:module";
 import { EXEC_OUTPUT_SCHEMA, execToolResult, isUnifiedExecResult } from "./results.ts";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { Container } from "@earendil-works/pi-tui";
-import { createHangingText } from "../../presentation/components/rows.ts";
 import type { Foreground } from "../../presentation/terminal-text.ts";
 import { asRecord } from "../../presentation/tool-names.ts";
-import { firstText, renderExecOutput } from "../ui/output.ts";
-import { renderWriteStdinCall, type RenderTheme } from "../ui/rendering.ts";
+import type { RenderTheme } from "../ui/rendering.ts";
 import type { ExecSessionManager, UnifiedExecResult } from "./session-manager.ts";
 import { renderTerminalOutput } from "./output.ts";
+
+let cachedStdinUi:
+	| {
+			Container: (typeof import("@earendil-works/pi-tui"))["Container"];
+			createHangingText: (typeof import("../../presentation/components/rows.ts"))["createHangingText"];
+			firstText: (typeof import("../ui/output.ts"))["firstText"];
+			renderExecOutput: (typeof import("../ui/output.ts"))["renderExecOutput"];
+			renderWriteStdinCall: (typeof import("../ui/rendering.ts"))["renderWriteStdinCall"];
+	  }
+	| undefined;
+
+function loadStdinUiSync() {
+	if (!cachedStdinUi) {
+		const req = createRequire(import.meta.url);
+		const tui = req("@earendil-works/pi-tui") as typeof import("@earendil-works/pi-tui");
+		const rows = req("../../presentation/components/rows.ts") as typeof import("../../presentation/components/rows.ts");
+		const output = req("../ui/output.ts") as typeof import("../ui/output.ts");
+		const rendering = req("../ui/rendering.ts") as typeof import("../ui/rendering.ts");
+		cachedStdinUi = {
+			Container: tui.Container,
+			createHangingText: rows.createHangingText,
+			firstText: output.firstText,
+			renderExecOutput: output.renderExecOutput,
+			renderWriteStdinCall: rendering.renderWriteStdinCall,
+		};
+	}
+	return cachedStdinUi;
+}
 
 const WRITE_STDIN_PARAMETERS = Type.Object({
 	session_id: Type.Number({ description: "Session ID" }),
@@ -46,9 +72,11 @@ function parseFormattedExecTranscript(text: string): FormattedExecTranscript {
 
 function getResultState(value: unknown): FormattedExecTranscript {
   const { details, content } = asRecord(value);
-  return isUnifiedExecResult(details)
-    ? { output: details.output, sessionId: details.session_id, exitCode: details.exit_code }
-    : parseFormattedExecTranscript(firstText(content));
+  if (isUnifiedExecResult(details)) {
+    return { output: details.output, sessionId: details.session_id, exitCode: details.exit_code };
+  }
+  const { firstText } = loadStdinUiSync();
+  return parseFormattedExecTranscript(firstText(content));
 }
 
 function parseWriteStdinParams(params: unknown): WriteStdinParams {
@@ -66,6 +94,7 @@ function parseWriteStdinParams(params: unknown): WriteStdinParams {
 }
 
 export function renderStdinCall(args: unknown, theme: RenderTheme, getCommand?: ExecSessionManager["getSessionCommand"]) {
+  const { createHangingText, renderWriteStdinCall } = loadStdinUiSync();
   const { session_id, chars } = asRecord(args);
   const id = typeof session_id === "number" ? session_id : "?";
   const input = typeof chars === "string" ? chars : undefined;
@@ -78,6 +107,7 @@ export function renderStdinResult(
   theme: Foreground,
   context?: { isError?: boolean },
 ) {
+  const { Container, renderExecOutput } = loadStdinUiSync();
   if (!expanded && !isPartial && !context?.isError) return new Container();
   const { output, sessionId, exitCode } = getResultState(value);
   const text = renderTerminalOutput(output);
@@ -89,7 +119,7 @@ export function renderStdinResult(
   return renderExecOutput(body, status, theme, expanded ? undefined : { lines: 6 });
 }
 
-export function createWriteStdinTool(sessions: ExecSessionManager) {
+export function createWriteStdinTool(sessions: ExecSessionManager, options: { customRendering?: boolean } = {}) {
   const tool: Parameters<ExtensionAPI["registerTool"]>[0] = {
     name: "write_stdin",
     label: "write_stdin",
@@ -114,8 +144,12 @@ export function createWriteStdinTool(sessions: ExecSessionManager) {
       }
       return execToolResult(result, command);
     },
-    renderCall: (args, theme) => renderStdinCall(args, theme, id => sessions.getSessionCommand(id)),
-    renderResult: renderStdinResult,
+    ...(options.customRendering === false
+      ? {}
+      : {
+          renderCall: (args, theme) => renderStdinCall(args, theme, id => sessions.getSessionCommand(id)),
+          renderResult: renderStdinResult,
+        }),
   };
   return tool;
 }

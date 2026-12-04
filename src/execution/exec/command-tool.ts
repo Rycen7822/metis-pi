@@ -1,16 +1,42 @@
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { createHangingText } from "../../presentation/components/rows.ts";
 import type { Foreground } from "../../presentation/terminal-text.ts";
 import { asRecord } from "../../presentation/tool-names.ts";
 import { Type } from "typebox";
 import { getPiConfiguredShellPath } from "../runtime-shell.ts";
-import { renderExecCommandCall, type ExecCallContext, type RenderTheme } from "../ui/rendering.ts";
-import { firstText, renderExecOutput, trimOutputTail } from "../ui/output.ts";
+import type { ExecCallContext, RenderTheme } from "../ui/rendering.ts";
 import { renderTerminalOutput } from "./output.ts";
 import { EXEC_OUTPUT_SCHEMA, execToolResult, isUnifiedExecResult } from "./results.ts";
 import type { ExecCommandInput, ExecSessionManager, UnifiedExecResult } from "./session-manager.ts";
 import { MAX_EXEC_YIELD_TIME_MS } from "./shell.ts";
+
+let cachedExecUi:
+	| {
+			createHangingText: (typeof import("../../presentation/components/rows.ts"))["createHangingText"];
+			renderExecCommandCall: (typeof import("../ui/rendering.ts"))["renderExecCommandCall"];
+			firstText: (typeof import("../ui/output.ts"))["firstText"];
+			renderExecOutput: (typeof import("../ui/output.ts"))["renderExecOutput"];
+			trimOutputTail: (typeof import("../ui/output.ts"))["trimOutputTail"];
+	  }
+	| undefined;
+
+function loadExecUiSync() {
+	if (!cachedExecUi) {
+		const req = createRequire(import.meta.url);
+		const rows = req("../../presentation/components/rows.ts") as typeof import("../../presentation/components/rows.ts");
+		const rendering = req("../ui/rendering.ts") as typeof import("../ui/rendering.ts");
+		const output = req("../ui/output.ts") as typeof import("../ui/output.ts");
+		cachedExecUi = {
+			createHangingText: rows.createHangingText,
+			renderExecCommandCall: rendering.renderExecCommandCall,
+			firstText: output.firstText,
+			renderExecOutput: output.renderExecOutput,
+			trimOutputTail: output.trimOutputTail,
+		};
+	}
+	return cachedExecUi;
+}
 
 const EXEC_COMMAND_PARAMETERS = Type.Object({
 	cmd: Type.String({ description: "Raw command string interpreted by the current shell; do not quote the entire command" }),
@@ -67,6 +93,7 @@ export function renderExecCall(
   theme: RenderTheme,
   context?: ExecCallContext,
 ) {
+  const { createHangingText, renderExecCommandCall } = loadExecUiSync();
   const { cmd } = asRecord(args);
   const rendered = renderExecCommandCall(typeof cmd === "string" ? cmd : "", theme, context);
   return typeof rendered === "string" ? createHangingText(rendered) : rendered;
@@ -77,6 +104,7 @@ export function renderExecResult(
   { expanded }: { expanded?: boolean },
   theme: Foreground,
 ) {
+  const { firstText, renderExecOutput, trimOutputTail } = loadExecUiSync();
   const { details, content } = asRecord(value);
   const result = isUnifiedExecResult(details) ? details : undefined;
   const output = renderTerminalOutput(result?.output ?? firstText(content));

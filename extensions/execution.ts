@@ -1,6 +1,8 @@
 import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { ExecutionRuntime } from "../src/execution/runtime.ts";
 import { createEventProxy, lazyModule } from "../src/lazy-extension.ts";
+import { BG_SHELL_BRIDGE_ID, BgShellBridge } from "../src/tui-host/metis-bridges/bg-shell.ts";
+import { getNativeBridgeRegistryLookup, isNativeUiMode } from "../src/tui-host/metis-bridges/native-hook.ts";
 
 type ExecutionConfigModule = typeof import("../src/execution/config.ts");
 type ExecutionModules = {
@@ -10,12 +12,12 @@ type ExecutionModules = {
   createExecCommandTool: (typeof import("../src/execution/exec/command-tool.ts"))["createExecCommandTool"];
   createWriteStdinTool: (typeof import("../src/execution/exec/write-stdin-tool.ts"))["createWriteStdinTool"];
   createAutoReasoning: (typeof import("../src/execution/auto-reasoning.ts"))["createAutoReasoning"];
-  registerBackgroundShellUi: (typeof import("../src/execution/ui/background-shell.ts"))["registerBackgroundShellUi"];
   METIS_EVENTS: (typeof import("../src/collaboration.ts"))["METIS_EVENTS"];
   isExecutionStatusRequest: (typeof import("../src/collaboration.ts"))["isExecutionStatusRequest"];
 };
 
 const loadExecutionConfig = lazyModule(() => import("../src/execution/config.ts"));
+const loadBackgroundShellUi = lazyModule(() => import("../src/execution/ui/background-shell.ts"));
 const loadExecutionModules = lazyModule<ExecutionModules>(() =>
   Promise.all([
     loadExecutionConfig(),
@@ -24,16 +26,14 @@ const loadExecutionModules = lazyModule<ExecutionModules>(() =>
     import("../src/execution/exec/command-tool.ts"),
     import("../src/execution/exec/write-stdin-tool.ts"),
     import("../src/execution/auto-reasoning.ts"),
-    import("../src/execution/ui/background-shell.ts"),
     import("../src/collaboration.ts"),
-  ]).then(([config, manager, binary, commandTool, writeStdinTool, autoReasoning, backgroundUi, collaboration]) => ({
+  ]).then(([config, manager, binary, commandTool, writeStdinTool, autoReasoning, collaboration]) => ({
     readExecutionConfig: config.readExecutionConfig,
     createExecSessionManager: manager.createExecSessionManager,
     getBundledToolBinaryPath: binary.getBundledToolBinaryPath,
     createExecCommandTool: commandTool.createExecCommandTool,
     createWriteStdinTool: writeStdinTool.createWriteStdinTool,
     createAutoReasoning: autoReasoning.createAutoReasoning,
-    registerBackgroundShellUi: backgroundUi.registerBackgroundShellUi,
     METIS_EVENTS: collaboration.METIS_EVENTS,
     isExecutionStatusRequest: collaboration.isExecutionStatusRequest,
   })),
@@ -43,7 +43,7 @@ interface ExecutionState {
   runtime: ExecutionRuntime;
   reasoning: ReturnType<ExecutionModules["createAutoReasoning"]>;
   offBusy: (() => void) | undefined;
-  widget: ReturnType<ExecutionModules["registerBackgroundShellUi"]>;
+  widget: { shutdown(): void };
   refresh: (event: unknown, ctx: ExtensionContext, forceCore?: boolean) => void;
   runWidget: (eventName: string, event: unknown, ctx: ExtensionContext) => void;
 }
@@ -53,7 +53,11 @@ export default function execution(pi: ExtensionAPI): void {
   let active = false;
   let generation = 0;
 
-  const createState = (mods: ExecutionModules): ExecutionState => {
+  const createState = (
+    mods: ExecutionModules,
+    nativeUi: boolean,
+    registerBackgroundShellUi?: (typeof import("../src/execution/ui/background-shell.ts"))["registerBackgroundShellUi"],
+  ): ExecutionState => {
     const runtime: ExecutionRuntime = {
       config: mods.readExecutionConfig(),
       sessions: mods.createExecSessionManager({
@@ -63,12 +67,9 @@ export default function execution(pi: ExtensionAPI): void {
     const register = (tool: ToolDefinition) => pi.registerTool({ ...tool, exposure: "deferred" });
     const registerCore = () => {
       const config = runtime.config;
-      register(
-        mods.createExecCommandTool(runtime.sessions, {
-          customRendering: config.ui.toolRenaming,
-        }),
-      );
-      register(mods.createWriteStdinTool(runtime.sessions));
+      const customRendering = !nativeUi && config.ui.toolRenaming;
+      register(mods.createExecCommandTool(runtime.sessions, { customRendering }));
+      register(mods.createWriteStdinTool(runtime.sessions, { customRendering }));
     };
     registerCore();
     const reasoning = mods.createAutoReasoning(pi, () => runtime.config.tools.autoReasoning);
@@ -91,8 +92,57 @@ export default function execution(pi: ExtensionAPI): void {
       if (changed || forceCore) registerCore();
       pi.registerTool({ ...reasoning.tool, exposure: config.tools.autoReasoning && ctx.model?.reasoning ? "deferred" : "hidden" });
     };
+    if (nativeUi) {
+      let nativeBridge: BgShellBridge | undefined;
+      let keysRegistered = false;
+      const bindNativeBridge = (ctx: ExtensionContext) => {
+        const registry = getNativeBridgeRegistryLookup(ctx.ui);
+        let bridge = registry?.get<BgShellBridge>(BG_SHELL_BRIDGE_ID) ?? nativeBridge;
+        if (!bridge) {
+          bridge = new BgShellBridge(runtime.sessions, () => runtime.config.ui.backgroundShellWidget);
+          registry?.register(bridge);
+        } else {
+          bridge.setSource(runtime.sessions, () => runtime.config.ui.backgroundShellWidget);
+        }
+        nativeBridge = bridge;
+        if (!keysRegistered) {
+          keysRegistered = true;
+          const uiCfg = runtime.config.ui;
+          pi.registerShortcut(uiCfg.backgroundShellToggleShortcut as "alt+w", {
+            description: "Fold or open Background shell panel",
+            handler: () => { nativeBridge?.dispatchLocalAction("toggle"); },
+          });
+          pi.registerShortcut(uiCfg.backgroundShellPrevShortcut as "alt+q", {
+            description: "Previous Background shell",
+            handler: () => { nativeBridge?.dispatchLocalAction("prev"); },
+          });
+          pi.registerShortcut(uiCfg.backgroundShellNextShortcut as "alt+e", {
+            description: "Next Background shell",
+            handler: () => { nativeBridge?.dispatchLocalAction("next"); },
+          });
+          pi.registerShortcut(uiCfg.backgroundShellCloseShortcut as "alt+r", {
+            description: "Close active Background shell",
+            handler: () => { nativeBridge?.dispatchLocalAction("close"); },
+          });
+        }
+        bridge.sync();
+      };
+      return {
+        runtime,
+        reasoning,
+        offBusy,
+        widget: {
+          shutdown() {
+            nativeBridge?.onSessionTransition("session_shutdown");
+            nativeBridge = undefined;
+          },
+        },
+        refresh,
+        runWidget: (_eventName, _event, ctx) => bindNativeBridge(ctx),
+      };
+    }
     const widgetProxy = createEventProxy(pi);
-    const widget = mods.registerBackgroundShellUi(widgetProxy.pi, runtime);
+    const widget = registerBackgroundShellUi!(widgetProxy.pi, runtime);
     return { runtime, reasoning, offBusy, widget, refresh, runWidget: widgetProxy.runSync };
   };
 
@@ -100,9 +150,13 @@ export default function execution(pi: ExtensionAPI): void {
     active = true;
     const epoch = ++generation;
     if (!state) {
-      const mods = await loadExecutionModules();
+      const nativeUi = isNativeUiMode(ctx);
+      const [mods, bgUi] = await Promise.all([
+        loadExecutionModules(),
+        nativeUi ? Promise.resolve(undefined) : loadBackgroundShellUi(),
+      ]);
       if (!active || epoch !== generation) return;
-      state ??= createState(mods);
+      state ??= createState(mods, nativeUi, bgUi?.registerBackgroundShellUi);
     }
     state.refresh(event, ctx, true);
     state.runWidget("session_start", event, ctx);
