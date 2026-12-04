@@ -27,6 +27,7 @@ pub struct DualLaneScheduler {
     control_queue: VecDeque<QueuedFrame>,
     data_queue: VecDeque<QueuedFrame>,
     data_queued_bytes: usize,
+    data_in_reset: bool,
     data_reset_pending: Option<ResetRequiredPayload>,
 }
 
@@ -39,6 +40,7 @@ impl DualLaneScheduler {
             control_queue: VecDeque::new(),
             data_queue: VecDeque::new(),
             data_queued_bytes: 0,
+            data_in_reset: false,
             data_reset_pending: None,
         }
     }
@@ -70,7 +72,7 @@ impl DualLaneScheduler {
             self.control_queue.push_back(QueuedFrame { envelope, encoded_bytes });
             return EnqueueOutcome::Enqueued;
         }
-        if self.data_reset_pending.is_some()
+        if self.data_in_reset
             || self.data_queued_bytes.saturating_add(encoded_bytes) > self.max_data_queue_bytes
         {
             let dropped_through_seq = envelope
@@ -78,12 +80,15 @@ impl DualLaneScheduler {
                 .or_else(|| self.data_queue.back().and_then(|f| f.envelope.seq));
             self.data_queue.clear();
             self.data_queued_bytes = 0;
-            self.data_reset_pending = Some(ResetRequiredPayload {
-                lane: Lane::Data,
-                reason: ResetReason::SlowConsumer,
-                latest_snapshot,
-                dropped_through_seq,
-            });
+            if !self.data_in_reset {
+                self.data_in_reset = true;
+                self.data_reset_pending = Some(ResetRequiredPayload {
+                    lane: Lane::Data,
+                    reason: ResetReason::SlowConsumer,
+                    latest_snapshot,
+                    dropped_through_seq,
+                });
+            }
             return EnqueueOutcome::ResetTriggered { dropped_through_seq };
         }
         self.data_queued_bytes += encoded_bytes;
@@ -92,7 +97,12 @@ impl DualLaneScheduler {
     }
 
     pub fn clear_data_reset(&mut self) {
+        self.data_in_reset = false;
         self.data_reset_pending = None;
+    }
+
+    pub fn is_data_in_reset(&self) -> bool {
+        self.data_in_reset
     }
 
     /// Pops the next frame ready to transmit, strictly prioritizing control over data.

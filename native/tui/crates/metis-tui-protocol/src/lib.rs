@@ -256,10 +256,32 @@ mod tests {
             Message::ResetRequired(ResetRequiredPayload {
                 lane: Lane::Data,
                 reason: ResetReason::SlowConsumer,
-                latest_snapshot: Some(key),
+                latest_snapshot: Some(key.clone()),
                 dropped_through_seq: Some(2),
             })
         );
+        // Subsequent data stays latched in reset until client explicitly clears reset!
+        assert!(sched.is_data_in_reset());
+        let d3 = WireEnvelope::data(
+            None,
+            Some(3),
+            Message::BlockDelta(BlockDeltaPayload {
+                run_id: "r1".into(),
+                live_id: "l1".into(),
+                part_id: "p1".into(),
+                block_kind: "text".into(),
+                offset: 12,
+                delta: "x".into(),
+            }),
+        );
+        assert_eq!(
+            sched.enqueue(d3.clone(), 10, Some(key.clone())),
+            EnqueueOutcome::ResetTriggered { dropped_through_seq: Some(3) }
+        );
+        assert_eq!(sched.pop_next(), None);
+        sched.clear_data_reset();
+        assert_eq!(sched.enqueue(d3.clone(), 10, Some(key)), EnqueueOutcome::Enqueued);
+        assert_eq!(sched.pop_next(), Some(d3));
     }
 
     #[test]

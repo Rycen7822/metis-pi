@@ -313,6 +313,7 @@ export class DualLaneScheduler {
 	private readonly controlQueue: QueuedWireItem[] = [];
 	private readonly dataQueue: QueuedWireItem[] = [];
 	private dataQueuedBytes = 0;
+	private dataInReset = false;
 	private pendingReset: ResetRequiredPayload | undefined;
 
 	constructor(options: DualLaneOptions = {}) {
@@ -335,7 +336,12 @@ export class DualLaneScheduler {
 	}
 
 	clearDataReset(): void {
+		this.dataInReset = false;
 		this.pendingReset = undefined;
+	}
+
+	get isDataInReset(): boolean {
+		return this.dataInReset;
 	}
 
 	enqueue(envelope: WireEnvelope, latestSnapshot?: SnapshotKey): "enqueued" | "reset_triggered" {
@@ -346,7 +352,7 @@ export class DualLaneScheduler {
 		}
 
 		// Coalesce contiguous block.delta frames waiting in the data queue.
-		if (!this.pendingReset && envelope.type === "block.delta" && this.dataQueue.length > 0) {
+		if (!this.dataInReset && envelope.type === "block.delta" && this.dataQueue.length > 0) {
 			const last = this.dataQueue[this.dataQueue.length - 1]!;
 			if (last.envelope.type === "block.delta") {
 				const prev = last.envelope.payload as BlockDeltaPayload;
@@ -376,16 +382,19 @@ export class DualLaneScheduler {
 		}
 
 		const encoded = encodeJsonLine(envelope, this.maxLineBytes);
-		if (this.pendingReset || this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes) {
+		if (this.dataInReset || this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes) {
 			const droppedThroughSeq = envelope.seq ?? this.dataQueue[this.dataQueue.length - 1]?.envelope.seq;
 			this.dataQueue.length = 0;
 			this.dataQueuedBytes = 0;
-			this.pendingReset = {
-				lane: "data",
-				reason: "slow_consumer",
-				...(latestSnapshot ? { latestSnapshot } : {}),
-				...(droppedThroughSeq !== undefined ? { droppedThroughSeq } : {}),
-			};
+			if (!this.dataInReset) {
+				this.dataInReset = true;
+				this.pendingReset = {
+					lane: "data",
+					reason: "slow_consumer",
+					...(latestSnapshot ? { latestSnapshot } : {}),
+					...(droppedThroughSeq !== undefined ? { droppedThroughSeq } : {}),
+				};
+			}
 			return "reset_triggered";
 		}
 

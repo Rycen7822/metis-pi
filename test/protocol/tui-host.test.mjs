@@ -353,6 +353,22 @@ test("dual-lane scheduler prioritizes control over data, coalesces block.delta, 
 	assert.equal(reset?.envelope.payload.reason, "slow_consumer");
 	assert.equal(reset?.envelope.payload.droppedThroughSeq, 9);
 	assert.deepEqual(reset?.envelope.payload.latestSnapshot, snapshot);
+
+	// Data lane stays latched in reset until explicitly cleared (no torn gapped deltas!).
+	assert.equal(scheduler.isDataInReset, true);
+	const smallAfterReset = {
+		v: PROTOCOL_MAJOR,
+		lane: "data",
+		seq: 10,
+		type: "block.delta",
+		payload: { runId: "r1", liveId: "l1", partId: "0", blockKind: "text", offset: 505, delta: "gap" },
+	};
+	assert.equal(scheduler.enqueue(smallAfterReset, snapshot), "reset_triggered");
+	assert.equal(scheduler.popNext(), undefined);
+	scheduler.clearDataReset();
+	scheduler.grantCredit("data", 4096);
+	assert.equal(scheduler.enqueue(smallAfterReset, snapshot), "enqueued");
+	assert.equal(scheduler.popNext()?.envelope.seq, 10);
 });
 
 test("pre-trust fail-closed sequencing, canonical cwd binding, anti-deadlock session_start dialog, and UDS 0o600", async (t) => {
