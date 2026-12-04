@@ -1,0 +1,314 @@
+//! Shared layout geometry, Codex panel framing, formatting, and hit-test utilities.
+
+use metis_tui_render::{
+    CellBuffer, Color, CopySpanKind, Rect, RowBreakKind, Style, StyledRow, StyledSpan, Theme,
+    ThemeToken, display_width, truncate_to_width,
+};
+
+/// Codex signature rail accent (`#E57E46`) and dark surface tint matching `presentation/palette.ts`.
+pub const CODEX_ORANGE: Color = Color::Rgb(229, 126, 70);
+pub const CODEX_SURFACE_BG: Color = Color::Rgb(30, 32, 42);
+
+/// Clickable rectangular region bound to a typed target value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HitTarget<T> {
+    pub rect: Rect,
+    pub value: T,
+}
+
+impl<T> HitTarget<T> {
+    pub const fn new(rect: Rect, value: T) -> Self {
+        Self { rect, value }
+    }
+}
+
+/// Find the first hit target containing terminal cell `(x, y)`.
+pub fn hit_test<T>(targets: &[HitTarget<T>], x: u16, y: u16) -> Option<&T> {
+    targets.iter().find(|t| t.rect.contains(x, y)).map(|t| &t.value)
+}
+
+/// Center a fixed `width x height` rectangle inside `area`, clamped to `area`.
+pub fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
+    if area.is_empty() {
+        return Rect::new(area.x, area.y, 0, 0);
+    }
+    let w = width.min(area.width).max(1);
+    let h = height.min(area.height).max(1);
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    Rect::new(x, y, w, h)
+}
+
+/// Center a percentage-sized rectangle inside `area` (e.g. 90% x 70% for BTW modal).
+pub fn centered_percent_rect(area: Rect, width_pct: u16, height_pct: u16) -> Rect {
+    if area.is_empty() {
+        return Rect::new(area.x, area.y, 0, 0);
+    }
+    let w = ((u32::from(area.width) * u32::from(width_pct.min(100))) / 100)
+        .max(1)
+        .min(u32::from(area.width)) as u16;
+    let h = ((u32::from(area.height) * u32::from(height_pct.min(100))) / 100)
+        .max(1)
+        .min(u32::from(area.height)) as u16;
+    centered_rect(area, w, h)
+}
+
+/// Paint a rounded panel box with optional left title and right badge; returns inner content `Rect`.
+pub fn draw_panel_box(
+    buf: &mut CellBuffer,
+    area: Rect,
+    title: &str,
+    right_badge: Option<&str>,
+    theme: &Theme,
+) -> Rect {
+    let clip = area.intersect(buf.bounds());
+    if clip.is_empty() {
+        return clip;
+    }
+    let bg_style = Style::new().bg(theme.color(ThemeToken::CustomMessageBg));
+    buf.fill_rect(clip, ' ', bg_style);
+
+    if clip.width < 4 || clip.height < 3 {
+        if !title.is_empty() {
+            let title_style = Style::new()
+                .fg(theme.color(ThemeToken::Accent))
+                .bg(bg_style.bg)
+                .bold();
+            paint_clipped(buf, clip.x, clip.y, clip.width, title, title_style);
+        }
+        return clip;
+    }
+
+    let border = Style::new().fg(theme.color(ThemeToken::Border)).bg(bg_style.bg);
+    let title_style = Style::new()
+        .fg(theme.color(ThemeToken::Accent))
+        .bg(bg_style.bg)
+        .bold();
+    let badge_style = Style::new().fg(theme.color(ThemeToken::Muted)).bg(bg_style.bg);
+
+    let x0 = clip.x;
+    let y0 = clip.y;
+    let x1 = clip.right() - 1;
+    let y1 = clip.bottom() - 1;
+
+    buf.set_cell(x0, y0, "╭", 1, border, 0);
+    buf.set_cell(x1, y0, "╮", 1, border, 0);
+    buf.set_cell(x0, y1, "╰", 1, border, 0);
+    buf.set_cell(x1, y1, "╯", 1, border, 0);
+    for x in (x0 + 1)..x1 {
+        buf.set_cell(x, y0, "─", 1, border, 0);
+        buf.set_cell(x, y1, "─", 1, border, 0);
+    }
+    for y in (y0 + 1)..y1 {
+        buf.set_cell(x0, y, "│", 1, border, 0);
+        buf.set_cell(x1, y, "│", 1, border, 0);
+    }
+
+    let inner_top_w = clip.width.saturating_sub(4);
+    if !title.is_empty() && inner_top_w > 0 {
+        let badge_w = right_badge.map_or(0, |b| display_width(b) + 2);
+        let title_budget = usize::from(inner_top_w).saturating_sub(badge_w).max(1);
+        let title_str = format!(" {} ", truncate_to_width(title, title_budget, "…"));
+        buf.write_str(x0 + 2, y0, x1, &title_str, title_style, None);
+    }
+    if let Some(badge) = right_badge
+        && !badge.is_empty()
+        && inner_top_w >= 4
+    {
+        let label = format!(" {} ", truncate_to_width(badge, usize::from(inner_top_w) / 2, "…"));
+        let w = display_width(&label) as u16;
+        let bx = x1.saturating_sub(w + 1).max(x0 + 2);
+        buf.write_str(bx, y0, x1, &label, badge_style, None);
+    }
+
+    Rect::new(x0 + 2, y0 + 1, clip.width.saturating_sub(4), clip.height.saturating_sub(2))
+}
+
+/// Paint a Codex left-rail surface box (`▏` accent bar + tinted background); returns inner `Rect`.
+pub fn draw_codex_rail_surface(buf: &mut CellBuffer, area: Rect, rail_fg: Color, bg: Color) -> Rect {
+    let clip = area.intersect(buf.bounds());
+    if clip.is_empty() {
+        return clip;
+    }
+    buf.fill_rect(clip, ' ', Style::new().bg(bg));
+    if clip.width < 5 {
+        return clip;
+    }
+    let rail_style = Style::new().fg(rail_fg).bg(bg);
+    for y in clip.y..clip.bottom() {
+        buf.set_cell(clip.x, y, "▏", 1, rail_style, 0);
+    }
+    Rect::new(clip.x + 2, clip.y, clip.width.saturating_sub(3), clip.height)
+}
+
+/// Write `text` truncated with `…` to fit `max_width` columns at `(x, y)`. Returns next column.
+pub fn paint_clipped(
+    buf: &mut CellBuffer,
+    x: u16,
+    y: u16,
+    max_width: u16,
+    text: &str,
+    style: Style,
+) -> u16 {
+    if max_width == 0 || y >= buf.height() || x >= buf.width() {
+        return x;
+    }
+    let clipped = truncate_to_width(text, usize::from(max_width), "…");
+    let right = x.saturating_add(max_width).min(buf.width());
+    buf.write_str(x, y, right, &clipped, style, None)
+}
+
+/// Paint a 1-column vertical scrollbar inside `area` (rightmost column).
+pub fn paint_scrollbar(
+    buf: &mut CellBuffer,
+    area: Rect,
+    total_items: usize,
+    visible_items: usize,
+    scroll_top: usize,
+    theme: &Theme,
+) {
+    if area.is_empty() || total_items <= visible_items || visible_items == 0 {
+        return;
+    }
+    let x = area.right().saturating_sub(1);
+    let track_h = usize::from(area.height);
+    let thumb_h = ((visible_items * track_h) / total_items).max(1).min(track_h);
+    let max_scroll = total_items.saturating_sub(visible_items).max(1);
+    let thumb_top = (scroll_top.min(max_scroll) * (track_h.saturating_sub(thumb_h))) / max_scroll;
+    let track_style = Style::new().fg(theme.color(ThemeToken::ScrollbarTrack));
+    let thumb_style = Style::new().fg(theme.color(ThemeToken::ScrollbarThumb));
+    for dy in 0..track_h {
+        let y = area.y + dy as u16;
+        if dy >= thumb_top && dy < thumb_top + thumb_h {
+            buf.set_cell(x, y, "█", 1, thumb_style, 0);
+        } else {
+            buf.set_cell(x, y, "│", 1, track_style, 0);
+        }
+    }
+}
+
+/// Build a `StyledRow` where every span is strictly non-copyable `Decoration`.
+pub fn decoration_row(spans: Vec<StyledSpan>, line_break: RowBreakKind) -> StyledRow {
+    StyledRow::decoration(spans, line_break)
+}
+
+/// Build a `StyledRow` with decorative prefix + copyable literal body.
+pub fn prefixed_copyable_row(
+    prefix: StyledSpan,
+    body_text: impl Into<String>,
+    body_style: Style,
+    line_break: RowBreakKind,
+) -> StyledRow {
+    let text = body_text.into();
+    let copy = CopySpanKind::Literal(text.clone());
+    StyledRow::from_parts(
+        vec![
+            (prefix, CopySpanKind::Decoration),
+            (StyledSpan::new(text, body_style), copy),
+        ],
+        line_break,
+    )
+}
+
+/// Compact token/count formatter matching `src/presentation/segments.ts` (`formatCount`).
+/// `172000 -> "172k"`, `9200 -> "9.2k"`, `1_000_000 -> "1.0M"`.
+pub fn format_tokens_compact(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        let m = tokens as f64 / 1_000_000.0;
+        if m >= 100.0 {
+            format!("{}M", m.round() as u64)
+        } else if m >= 10.0 {
+            format!("{:.1}M", (m * 10.0).round() / 10.0)
+                .trim_end_matches(".0M")
+                .to_string()
+                .pipe_suffix_if_stripped("M")
+        } else {
+            format!("{m:.1}M")
+        }
+    } else if tokens >= 1_000 {
+        let k = tokens as f64 / 1_000.0;
+        if k >= 100.0 {
+            format!("{}k", k.round() as u64)
+        } else if k >= 10.0 {
+            let rounded = (k * 10.0).round() / 10.0;
+            if (rounded - rounded.trunc()).abs() < f64::EPSILON {
+                format!("{}k", rounded as u64)
+            } else {
+                format!("{rounded:.1}k")
+            }
+        } else {
+            format!("{k:.1}k")
+        }
+    } else {
+        tokens.to_string()
+    }
+}
+
+trait PipeSuffix {
+    fn pipe_suffix_if_stripped(self, suffix: &str) -> String;
+}
+
+impl PipeSuffix for String {
+    fn pipe_suffix_if_stripped(mut self, suffix: &str) -> String {
+        if !self.ends_with(suffix) {
+            self.push_str(suffix);
+        }
+        self
+    }
+}
+
+/// Format a percentage matching `segments.ts` (`17.2 -> "17.2%"`, `20.0 -> "20%"`).
+pub fn format_pct(pct: f64) -> Option<String> {
+    if !pct.is_finite() {
+        return None;
+    }
+    let rounded = (pct * 10.0).round() / 10.0;
+    if (rounded - rounded.trunc()).abs() < f64::EPSILON {
+        Some(format!("{}%", rounded as i64))
+    } else {
+        Some(format!("{rounded:.1}%"))
+    }
+}
+
+/// Codex duration grammar matching `segments.ts`: `"38s"`, `"1m 08s"`, `"1h 02m 03s"`.
+pub fn format_duration_ms(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let minutes = (total_secs % 3600) / 60;
+    let seconds = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes:02}m {seconds:02}s")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds:02}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// Shorten Unix/macOS home directory prefix (`/home/user/...` or `/Users/user/...`) to `~`.
+pub fn shorten_home(path: &str) -> String {
+    for prefix in ["/home/", "/Users/"] {
+        if let Some(rest) = path.strip_prefix(prefix) {
+            if let Some(idx) = rest.find('/') {
+                return format!("~{}", &rest[idx..]);
+            }
+            return "~".to_string();
+        }
+    }
+    path.to_string()
+}
+
+/// Compute a scrolling viewport window `(start, end)` keeping `selected` visible.
+pub fn scroll_window(total: usize, selected: usize, visible: usize, prev_scroll: usize) -> usize {
+    if visible == 0 || total <= visible {
+        return 0;
+    }
+    let max_scroll = total - visible;
+    let mut scroll = prev_scroll.min(max_scroll);
+    if selected < scroll {
+        scroll = selected;
+    } else if selected >= scroll + visible {
+        scroll = selected + 1 - visible;
+    }
+    scroll.min(max_scroll)
+}

@@ -1,0 +1,25 @@
+[package]
+name = "metis-tui-widgets"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Pure-Rust Codex chrome, compact tool cards, Pi selectors, Metis panels, and native service clients"
+
+[dependencies]
+metis-tui-protocol = { path = "../metis-tui-protocol" }
+metis-tui-render = { path = "../metis-tui-render" }
+metis-tui-visual = { path = "../metis-tui-visual" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+unicode-segmentation = "1.12"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+vt100 = "0.15"
+
+[workspace]
+
