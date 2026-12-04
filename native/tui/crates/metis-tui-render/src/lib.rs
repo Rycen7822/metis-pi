@@ -2,9 +2,14 @@
 //! streaming Markdown, syntax highlighting, and diff crate for Metis TUI.
 
 pub mod oklab;
+pub mod provenance;
 pub mod text;
 pub mod theme;
 
+pub use provenance::{
+    CopySpan, CopySpanKind, RowBreakKind, SelectionExtractor, SelectionPoint, SelectionRange,
+    StyledRow, StyledSpan, WrapInputSpan, WrapOptions, wrap_spans,
+};
 pub use text::{
     DEFAULT_TEXT_PRESENTATION_GLYPHS, GlyphPresenter, SanitizeMode, TAB_SPACES, TAB_WIDTH,
     display_width, grapheme_width, normalize_terminal_output, sanitize_osc8_url,
