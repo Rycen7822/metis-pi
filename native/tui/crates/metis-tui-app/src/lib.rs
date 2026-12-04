@@ -10,4 +10,5 @@ pub mod input_bridge;
 pub mod ipc;
 pub mod layout;
 pub mod modals;
+pub mod panels;
 pub mod store;

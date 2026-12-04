@@ -16,7 +16,8 @@ use metis_tui_widgets::{
     HotkeysModal, KeyCode, KeyEvent, LogoutAction, LogoutSelector, ModelChoice, ModelSelector,
     ModelSelectorAction, MouseEvent, ResumeSelector, ResumeSelectorAction, ResumeSessionItem,
     ScopedModelEntry, ScopedModelsAction, ScopedModelsSelector, SearchOverlayAction,
-    SelectorOutcome, SessionStatsData, SessionStatsModal, SettingItem, SettingKind, SettingsAction, SettingsSelector, ThinkingDisplayMode, ThinkingSelector,
+    SelectorOutcome, SessionStatsData, SessionStatsModal, SettingItem, SettingKind,
+    SettingsAction, SettingsSelector, ThinkingDisplayMode, ThinkingSelector,
     ThinkingSelectorAction, TreeNode, TreeSelector, TreeSelectorAction,
 };
 use serde_json::{Value, json};
@@ -25,6 +26,7 @@ use crate::app::{AppCommand, AppState};
 use crate::history::EntryKind;
 use crate::layout::ScrollbarMode;
 use crate::modals::ActiveSelector;
+use crate::panels;
 
 /// Pending host control operation tracked by `request_id` for response hydration.
 #[derive(Debug, Clone)]
@@ -243,7 +245,13 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
                 )
             }
         }
-        _ => return None,
+        _ => {
+            if let Some(metis_cmds) = panels::dispatch_metis_slash_command(app, head.as_str(), arg) {
+                app.composer.reset_after_submit(raw_text);
+                return Some(metis_cmds);
+            }
+            return None;
+        }
     };
     Some(cmds)
 }
@@ -1283,6 +1291,7 @@ fn apply_local_setting(app: &mut AppState, id: &str, value: &Value) {
         "ui.reducedMotion" => {
             if let Some(b) = value.as_bool() {
                 app.store.working_indicator.reduced_motion = b;
+                app.store.subagent_widget.reduced_motion = b;
             }
         }
         "footer.details" => {

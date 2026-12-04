@@ -23,6 +23,7 @@ use crate::history::{ClickableTranscriptCard, RenderedTranscriptView};
 use crate::modals::{
     ActiveSelector, BootDecisionModal, DecisionModal, LoginModal, ModalStack, NativeOverlayView,
 };
+use crate::panels::{ActiveMetisPanel, MetisOverlayEntry};
 use crate::store::{AppStore, ConnectionState};
 
 const MAX_COMPOSER_VISIBLE_LINES: u16 = 8;
@@ -241,6 +242,17 @@ pub fn render_fullscreen_frame(
     let working_h: u16 = u16::from(
         store.active_run_id.is_some() || store.working.visible || store.working_indicator.snapshot.active,
     );
+    let condense_h: u16 = u16::from(store.condense_progress.active);
+    let subagent_h: u16 = (store
+        .subagent_widget
+        .render_rows_at(content_x, 0, usize::from(content_w), theme)
+        .len() as u16)
+        .min(6);
+    let bg_shell_h: u16 = (store
+        .bg_shell
+        .render_rows(usize::from(content_w), theme)
+        .len() as u16)
+        .min(8);
     let above_widget_h: u16 = store
         .widgets_above
         .iter()
@@ -259,6 +271,9 @@ pub fn render_fullscreen_frame(
         + queue_h
         + attach_h
         + working_h
+        + condense_h
+        + subagent_h
+        + bg_shell_h
         + above_widget_h
         + composer_box_h
         + below_widget_h
@@ -468,6 +483,32 @@ pub fn render_fullscreen_frame(
         y += 1;
     }
 
+    // Live Metis dock widgets above Composer: CondenseProgress, SubagentWidget, BackgroundShellWidget.
+    if condense_h > 0 && y < dock.bottom().saturating_sub(footer_h + 1) {
+        let _ = store
+            .condense_progress
+            .render(&mut buf, Rect::new(content_x, y, content_w, 1), theme);
+        y += 1;
+    }
+    if subagent_h > 0 && y < dock.bottom().saturating_sub(footer_h + 1) {
+        let avail = dock.bottom().saturating_sub(y + footer_h + 1).min(subagent_h);
+        if avail > 0 {
+            let painted = store
+                .subagent_widget
+                .render(&mut buf, Rect::new(content_x, y, content_w, avail), theme);
+            y += painted;
+        }
+    }
+    if bg_shell_h > 0 && y < dock.bottom().saturating_sub(footer_h + 1) {
+        let avail = dock.bottom().saturating_sub(y + footer_h + 1).min(bg_shell_h);
+        if avail > 0 {
+            let painted = store
+                .bg_shell
+                .render(&mut buf, Rect::new(content_x, y, content_w, avail), theme);
+            y += painted;
+        }
+    }
+
     // Above-editor widgets.
     let mut painted_above = 0u16;
     for (_, lines) in &store.widgets_above {
@@ -583,14 +624,28 @@ pub fn render_fullscreen_frame(
     }
 
     // 6. Floating overlay / modal stack (strict focus priority order).
-    if let Some(overlay) = modals.overlays.last() {
-        overlay_rects.push(paint_overlay(&mut buf, content, overlay, theme));
+    if let Some(overlay) = modals.overlays.last_mut() {
+        overlay_rects.push(paint_metis_overlay(&mut buf, content, overlay, theme));
     }
     if let Some(selector) = &mut modals.selector {
         overlay_rects.push(paint_selector(&mut buf, content, selector, theme));
     }
     if let Some(decision) = modals.active_decision() {
         overlay_rects.push(paint_decision_modal(&mut buf, content, decision, theme));
+    }
+    if let Some(q) = &mut modals.questionnaire {
+        let q_area = if q.collapsed {
+            Rect::new(content_x, 0, content_w, upper_h.max(1))
+        } else {
+            content
+        };
+        q.render(&mut buf, q_area, theme);
+        let q_rect = if q.collapsed {
+            Rect::new(q_area.x, q_area.bottom().saturating_sub(1), q_area.width, 1)
+        } else {
+            centered_rect(q_area, q_area.width.min(104), q_area.height.min(28))
+        };
+        overlay_rects.push(q_rect);
     }
     if let Some(login) = &modals.login {
         overlay_rects.push(paint_login_modal(&mut buf, content, login, theme));
@@ -1224,6 +1279,40 @@ fn paint_selector(
             buf.composite(&ov, dest, buf.bounds());
             dest
         }
+    }
+}
+
+fn paint_metis_overlay(
+    buf: &mut CellBuffer,
+    content: Rect,
+    entry: &mut MetisOverlayEntry,
+    theme: &Theme,
+) -> Rect {
+    match &mut entry.panel {
+        ActiveMetisPanel::Btw(btw) => btw.render(buf, content, theme),
+        ActiveMetisPanel::Goal(popup) => {
+            popup.render(buf, content, theme);
+            centered_rect(content, content.width.min(92), content.height.min(24))
+        }
+        ActiveMetisPanel::GoalJudge(viewer) => {
+            viewer.render(buf, content, theme);
+            centered_rect(content, content.width.min(92), content.height.min(24))
+        }
+        ActiveMetisPanel::SubagentViewer(viewer) => {
+            viewer.render(buf, content, theme);
+            let w = ((u32::from(content.width) * 90) / 100).max(20) as u16;
+            let h = ((u32::from(content.height) * 80) / 100).max(8) as u16;
+            centered_rect(content, w, h)
+        }
+        ActiveMetisPanel::CondenseForm { form, .. } => {
+            form.render(buf, content, theme);
+            centered_rect(content, content.width.min(86), content.height.min(20))
+        }
+        ActiveMetisPanel::Mcp(panel) => {
+            panel.render(buf, content, theme);
+            centered_rect(content, content.width.min(92), content.height.min(22))
+        }
+        ActiveMetisPanel::Generic(ov) => paint_overlay(buf, content, ov, theme),
     }
 }
 

@@ -14,7 +14,7 @@ use metis_tui_protocol::{
     CompletionResultPayload, CompletionTrigger, CoordUnit, CreditPayload, CycleDirection,
     DEFAULT_MAX_PAGE_BYTES, DEFAULT_MAX_PAGE_ITEMS, DecisionKind, EditorReadTextReplyPayload,
     HistoryOpenPayload, HistoryPageRequestPayload, HistoryViewKind, HelloPayload, Lane, Message,
-    NotifyLevel, OpCancelPayload, PROTOCOL_MAJOR, PROTOCOL_MINOR, SessionOpPayload,
+    NativeViewKind, NotifyLevel, OpCancelPayload, PROTOCOL_MAJOR, PROTOCOL_MINOR, SessionOpPayload,
     TurnAbortPayload, TurnDisposition, TurnPromptPayload, WireEnvelope, WireLimits,
 };
 use metis_tui_render::{CellBuffer, DiffEmitter, DiffOptions, Theme};
@@ -32,9 +32,10 @@ use metis_tui_visual::{
     parse_csi_16t_response, write_atomic_sink,
 };
 use metis_tui_widgets::{
-    FileAutocompleteResult, FooterAction, GitChangeSummary, MouseButton as WidgetMouseButton,
-    MouseEvent as WidgetMouseEvent, MouseKind as WidgetMouseKind, SearchDaemonClient,
-    ServeIpcClient, ServiceOutcome, ThinkingDisplayMode, find_git_root_and_branch,
+    ExternalEditTarget, FileAutocompleteResult, FooterAction, GitChangeSummary,
+    MouseButton as WidgetMouseButton, MouseEvent as WidgetMouseEvent, MouseKind as WidgetMouseKind,
+    QuestionnaireOutcome, SearchDaemonClient, ServeIpcClient, ServiceOutcome,
+    SubagentWidgetAction, ThinkingDisplayMode, find_git_root_and_branch,
     shared_search_daemon_endpoint, shared_serve_ipc_endpoint,
 };
 use tokio::sync::mpsc;
@@ -48,6 +49,7 @@ use crate::input_bridge::{tty_mouse_to_widget_mouse, tty_seq_to_widget_key};
 use crate::ipc::{IpcClient, IpcEndpoint, IpcEvent};
 use crate::layout::{FrameGeometry, LayoutConfig, MouseSelectionState, RenderedFrame, render_fullscreen_frame};
 use crate::modals::{ActiveSelector, BootDecisionModal, DecisionModal, FocusTarget, LoginModal, ModalStack};
+use crate::panels::{self, ActiveMetisPanel, MetisOverlayEntry};
 use crate::store::{AppStore, StoreEffect};
 
 pub const ENV_METIS_CLIPBOARD_SINK: &str = CLIPBOARD_SINK_ENV;
@@ -63,6 +65,10 @@ const EXIT_DUMP_MAX_LINES: usize = 500;
 pub enum AppCommand {
     SendEnvelope(Box<WireEnvelope>),
     OpenExternalEditor,
+    OpenExternalEditorForQuestionnaire {
+        target: ExternalEditTarget,
+        initial_value: String,
+    },
     Suspend,
     CopyToClipboard(String),
     PasteFromClipboard,
@@ -125,6 +131,7 @@ pub struct AppState {
     last_left_press: Option<(u16, u16)>,
     last_ctrl_c_at: Option<Instant>,
     last_esc_at: Option<Instant>,
+    last_anim_tick: Instant,
     started_at: Instant,
     pending_prompt: Option<(String, String, Vec<PastedImageFile>)>,
     pending_search: Option<PendingSearchQuery>,
@@ -162,6 +169,7 @@ impl AppState {
             last_left_press: None,
             last_ctrl_c_at: None,
             last_esc_at: None,
+            last_anim_tick: Instant::now(),
             started_at: Instant::now(),
             pending_prompt: None,
             pending_search: None,
@@ -169,14 +177,42 @@ impl AppState {
         }
     }
 
-    /// Next animation timer interval (`32ms` shimmer ONLY while active; `None` when completely idle).
+    /// Next animation timer interval (`32ms` shimmer / `100ms` subagent / `1s` skip timer ONLY while active;
+    /// strictly `None` when completely idle = zero idle timers).
     pub fn next_animation_interval(&self) -> Option<Duration> {
-        self.store.working_indicator.next_tick_interval()
+        let q_tick = self
+            .modals
+            .questionnaire
+            .as_ref()
+            .and_then(|q| q.remaining_skip_ms().map(|_| Duration::from_secs(1)));
+        [
+            self.store.working_indicator.next_tick_interval(),
+            self.store.subagent_widget.next_tick_interval(),
+            q_tick,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
-    /// Advance active UI animations; returns `true` if a frame repaint should be scheduled.
-    pub fn tick_animations(&mut self, now: Instant) -> bool {
-        self.store.advance_working_animation(now)
+    /// Advance active UI animations & timers; returns `(dirty, side_effect_commands)`.
+    pub fn tick_animations(&mut self, now: Instant) -> (bool, Vec<AppCommand>) {
+        let delta = now.saturating_duration_since(self.last_anim_tick);
+        self.last_anim_tick = now;
+        let mut dirty = self.store.advance_working_animation(now);
+        if self.store.subagent_widget.tick(delta) {
+            dirty = true;
+        }
+        let mut cmds = Vec::new();
+        if let Some(q) = &mut self.modals.questionnaire {
+            let req_id = q.request_id.clone();
+            let outcome = q.tick(delta);
+            if !matches!(outcome, QuestionnaireOutcome::Ignored) {
+                dirty = true;
+                cmds.extend(panels::apply_questionnaire_outcome(self, req_id, outcome));
+            }
+        }
+        (dirty, cmds)
     }
 
     /// Apply a non-blocking `metis_serve_ipc` git change summary update to header & footer.
@@ -390,16 +426,48 @@ impl AppState {
                     ))));
                 }
                 StoreEffect::OpenDecision(payload) => {
-                    self.modals.decisions.push(DecisionModal::new(payload));
+                    if payload.kind == DecisionKind::Questionnaire
+                        && let Some(mut modal) = panels::try_build_questionnaire(&payload)
+                    {
+                        if modal.take_bell_flag() {
+                            cmds.push(AppCommand::WriteTerminalRaw("\x07".to_string()));
+                        }
+                        self.modals.questionnaire = Some(modal);
+                    } else if payload.kind == DecisionKind::Form
+                        && panels::is_pruner_form_decision(&payload)
+                    {
+                        let form = panels::build_condense_form_from_decision(&payload);
+                        let req_id = payload.request_id.clone();
+                        self.modals.open_metis_overlay(MetisOverlayEntry {
+                            view_id: format!("pruner-{req_id}"),
+                            generation: 1,
+                            kind: NativeViewKind::Unknown("pruner".into()),
+                            panel: ActiveMetisPanel::CondenseForm {
+                                form,
+                                decision_request_id: Some(req_id),
+                            },
+                        });
+                    } else {
+                        self.modals.decisions.push(DecisionModal::new(payload));
+                    }
                 }
                 StoreEffect::CloseDecision(close) => {
                     self.modals.close_decision(&close.request_id);
                 }
                 StoreEffect::OpenView(payload) => {
-                    self.modals.open_overlay(payload);
+                    if payload.kind == NativeViewKind::BgShell {
+                        self.store.bg_shell.sessions = panels::parse_bg_shells_json(&payload.state);
+                        self.store.bg_shell.folded = false;
+                    } else {
+                        self.modals.open_overlay(payload, &self.theme);
+                    }
                 }
                 StoreEffect::PatchView(patch) => {
-                    self.modals.patch_overlay(patch);
+                    if self.modals.overlays.iter().any(|v| v.view_id == patch.view_id) {
+                        self.modals.patch_overlay(patch, &self.theme);
+                    } else if patch.patch.get("sessions").is_some() {
+                        self.store.bg_shell.sessions = panels::parse_bg_shells_json(&patch.patch);
+                    }
                 }
                 StoreEffect::CloseView(close) => {
                     self.modals.close_overlay(&close.view_id);
@@ -531,6 +599,21 @@ impl AppState {
                 Vec::new()
             }
             FocusTarget::DecisionModal => {
+                if let Some(q) = &mut self.modals.questionnaire
+                    && !q.collapsed
+                {
+                    let req_id = q.request_id.clone();
+                    let mut cmds = Vec::new();
+                    for ch in text.chars().filter(|c| !c.is_control()) {
+                        let out = if let Some(q) = &mut self.modals.questionnaire {
+                            q.handle_key(metis_tui_widgets::KeyEvent::char(ch))
+                        } else {
+                            break;
+                        };
+                        cmds.extend(panels::apply_questionnaire_outcome(self, req_id.clone(), out));
+                    }
+                    return cmds;
+                }
                 if let Some(modal) = self.modals.active_decision_mut() {
                     for ch in text.chars() {
                         modal.push_char(ch);
@@ -572,7 +655,17 @@ impl AppState {
                 }
                 Vec::new()
             }
-            FocusTarget::BootModal | FocusTarget::OverlayView => Vec::new(),
+            FocusTarget::OverlayView => {
+                let mut cmds = Vec::new();
+                for ch in text.chars().filter(|c| !c.is_control()) {
+                    cmds.extend(panels::handle_metis_overlay_key(
+                        self,
+                        metis_tui_widgets::KeyEvent::char(ch),
+                    ));
+                }
+                cmds
+            }
+            FocusTarget::BootModal => Vec::new(),
             FocusTarget::Autocomplete | FocusTarget::Composer => {
                 self.composer.insert_paste(text);
                 self.maybe_completion_query_cmd()
@@ -597,6 +690,20 @@ impl AppState {
             return self.handle_login_modal_key(seq, ctx);
         }
 
+        // 2.5. Native `ask_user_question` QuestionnaireModal (Ctrl+] works even while collapsed!).
+        if self.modals.questionnaire.is_some()
+            && let Some(wk) = tty_seq_to_widget_key(seq, ctx)
+        {
+            let collapsed = self.modals.questionnaire.as_ref().is_some_and(|q| q.collapsed);
+            if !collapsed || wk.is_ctrl(']') {
+                let (req_id, outcome) = {
+                    let q = self.modals.questionnaire.as_mut().unwrap();
+                    (q.request_id.clone(), q.handle_key(wk))
+                };
+                return panels::apply_questionnaire_outcome(self, req_id, outcome);
+            }
+        }
+
         // 3. Runtime extension/permission Decision modal.
         if !self.modals.decisions.is_empty() {
             return self.handle_decision_modal_key(seq, ctx);
@@ -610,9 +717,12 @@ impl AppState {
             return Vec::new();
         }
 
-        // 4. Native floating overlay view (`btw`, `agents`, `goal`, `bg_shell`, `mcp`).
+        // 4. Native floating Metis overlay panel (`btw`, `agents`, `goal`, `pruner`, `mcp`).
         if !self.modals.overlays.is_empty() {
-            return self.handle_overlay_key(seq, ctx);
+            if let Some(wk) = tty_seq_to_widget_key(seq, ctx) {
+                return panels::handle_metis_overlay_key(self, wk);
+            }
+            return Vec::new();
         }
 
         // 5. Active selection Ctrl+C: copy semantic text & preserve Composer draft!
@@ -756,6 +866,13 @@ impl AppState {
         if matches_key(seq, "ctrl+z", ctx) {
             return vec![AppCommand::Suspend];
         }
+        // Background shell shortcuts (`alt+w`, `alt+q`, `alt+e`, `alt+r`).
+        if !self.store.bg_shell.sessions.is_empty()
+            && let Some(wk) = tty_seq_to_widget_key(seq, ctx)
+            && let Some(act) = self.store.bg_shell.handle_key(wk)
+        {
+            return panels::handle_bg_shell_action(self, act);
+        }
         if matches_key(seq, "pageUp", ctx) {
             let step = usize::from(self.last_geometry.transcript.height.max(6));
             self.store.doc.scroll_by(-(step as i32), step);
@@ -804,6 +921,27 @@ impl AppState {
         {
             return Vec::new();
         }
+        if let Some(q) = &self.modals.questionnaire {
+            let expanded = !q.collapsed;
+            let collapsed_bar_y = self.last_geometry.dock.y.saturating_sub(1);
+            let hits_collapsed_bar = q.collapsed && event.y == collapsed_bar_y;
+            if expanded || hits_collapsed_bar {
+                let mut w_ev = tty_mouse_to_widget_mouse(event, None);
+                if event.action == MouseAction::Press && event.button == MouseButton::Left {
+                    self.last_left_press = Some((event.x, event.y));
+                } else if event.action == MouseAction::Release
+                    && self.last_left_press.take() == Some((event.x, event.y))
+                {
+                    w_ev.button = WidgetMouseButton::Left;
+                    w_ev.kind = WidgetMouseKind::Click;
+                }
+                let (req_id, outcome) = {
+                    let q_mut = self.modals.questionnaire.as_mut().unwrap();
+                    (q_mut.request_id.clone(), q_mut.handle_mouse(w_ev))
+                };
+                return panels::apply_questionnaire_outcome(self, req_id, outcome);
+            }
+        }
         if self.modals.selector.is_some() {
             let mut w_ev = tty_mouse_to_widget_mouse(event, None);
             if event.action == MouseAction::Press && event.button == MouseButton::Left {
@@ -816,13 +954,17 @@ impl AppState {
             }
             return commands::handle_selector_mouse(self, w_ev);
         }
-        if let Some(overlay) = self.modals.overlays.last_mut() {
-            match event.action {
-                MouseAction::WheelUp => overlay.scroll_y = overlay.scroll_y.saturating_sub(3),
-                MouseAction::WheelDown => overlay.scroll_y = overlay.scroll_y.saturating_add(3),
-                _ => {}
+        if !self.modals.overlays.is_empty() {
+            let mut w_ev = tty_mouse_to_widget_mouse(event, None);
+            if event.action == MouseAction::Press && event.button == MouseButton::Left {
+                self.last_left_press = Some((event.x, event.y));
+            } else if event.action == MouseAction::Release
+                && self.last_left_press.take() == Some((event.x, event.y))
+            {
+                w_ev.button = WidgetMouseButton::Left;
+                w_ev.kind = WidgetMouseKind::Click;
             }
-            return Vec::new();
+            return panels::handle_metis_overlay_mouse(self, w_ev);
         }
 
         let transcript = self.last_geometry.transcript;
@@ -941,8 +1083,41 @@ impl AppState {
                 }
             }
             MouseAction::Release => {
-                self.last_left_press = None;
+                let clicked_pos = self.last_left_press.take();
                 self.selection.on_release();
+                if clicked_pos == Some((event.x, event.y)) {
+                    let click_ev = WidgetMouseEvent {
+                        x: event.x,
+                        y: event.y,
+                        button: WidgetMouseButton::Left,
+                        kind: WidgetMouseKind::Click,
+                        modifiers: tty_mouse_to_widget_mouse(event, None).modifiers,
+                    };
+                    if let Some(SubagentWidgetAction::OpenAgent(agent_id)) =
+                        self.store.subagent_widget.handle_mouse(click_ev)
+                    {
+                        return panels::open_subagent_viewer_for(self, agent_id);
+                    }
+                    if let Some(act) = self.store.bg_shell.handle_mouse(click_ev) {
+                        return panels::handle_bg_shell_action(self, act);
+                    }
+                    if transcript.contains(event.x, event.y) {
+                        let local_row = usize::from(event.y - transcript.y);
+                        if let Some(card) = self
+                            .last_clickable_cards
+                            .iter()
+                            .find(|c| {
+                                local_row >= c.start_row_in_viewport
+                                    && local_row < c.end_row_in_viewport
+                            })
+                            .cloned()
+                            && card.custom_type == "goal-judge-summary"
+                        {
+                            self.selection.clear();
+                            return panels::open_goal_judge_from_entry(self, &card.entry_id);
+                        }
+                    }
+                }
             }
             _ => {}
         }
@@ -1124,25 +1299,6 @@ impl AppState {
         }
         if let Some(ch) = extract_plain_char(seq) {
             modal.push_char(ch);
-        }
-        Vec::new()
-    }
-
-    fn handle_overlay_key(&mut self, seq: &str, ctx: KeyContext) -> Vec<AppCommand> {
-        if matches_key(seq, "escape", ctx) || seq == "q" {
-            self.modals.overlays.pop();
-            return Vec::new();
-        }
-        if let Some(ov) = self.modals.overlays.last_mut() {
-            if matches_key(seq, "up", ctx) || seq == "k" {
-                ov.scroll_y = ov.scroll_y.saturating_sub(1);
-            } else if matches_key(seq, "down", ctx) || seq == "j" {
-                ov.scroll_y = ov.scroll_y.saturating_add(1);
-            } else if matches_key(seq, "pageUp", ctx) {
-                ov.scroll_y = ov.scroll_y.saturating_sub(10);
-            } else if matches_key(seq, "pageDown", ctx) {
-                ov.scroll_y = ov.scroll_y.saturating_add(10);
-            }
         }
         Vec::new()
     }
@@ -1753,7 +1909,14 @@ pub async fn run_tui(
             && ts >= due
         {
             next_anim_at = state.next_animation_interval().map(|d| ts + d);
-            if state.tick_animations(ts) {
+            let (anim_dirty, anim_cmds) = state.tick_animations(ts);
+            if !anim_cmds.is_empty() {
+                execute_commands(
+                    &mut state, anim_cmds, &ipc, &mut tty, &mut clipboard, &mut services,
+                    &env, &pause_gate, &mut prev_frame, &mut size,
+                )?;
+            }
+            if anim_dirty {
                 tty.pacer_mut().schedule(ts);
             }
         }
@@ -1969,6 +2132,22 @@ fn execute_commands(
                     *size = new_size;
                 }
             }
+            AppCommand::OpenExternalEditorForQuestionnaire {
+                target,
+                initial_value,
+            } => {
+                pause_gate.pause_and_wait();
+                let res = run_external_editor_for_text(state, tty, env, &initial_value);
+                pause_gate.resume();
+                *prev_frame = None;
+                let _ = tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
+                if let Ok((edited, new_size)) = res {
+                    *size = new_size;
+                    if let Some(q) = &mut state.modals.questionnaire {
+                        q.apply_external_editor_result(target, edited);
+                    }
+                }
+            }
             AppCommand::Suspend => {
                 pause_gate.pause_and_wait();
                 let outcome = tty.suspend_and_resume(env);
@@ -1996,6 +2175,20 @@ fn run_external_editor_lease(
     tty: &mut TtySession<NativeTty>,
     env: &impl EnvLookup,
 ) -> io::Result<metis_tui_tty::platform::TerminalSize> {
+    let initial = state.composer.expand_text();
+    let (edited, new_size) = run_external_editor_for_text(state, tty, env, &initial)?;
+    if let Some(updated) = edited {
+        state.composer.set_text(updated);
+    }
+    Ok(new_size)
+}
+
+fn run_external_editor_for_text(
+    state: &mut AppState,
+    tty: &mut TtySession<NativeTty>,
+    env: &impl EnvLookup,
+    initial_text: &str,
+) -> io::Result<(Option<String>, metis_tui_tty::platform::TerminalSize)> {
     let editor_str = env
         .get("VISUAL")
         .filter(|s| !s.trim().is_empty())
@@ -2005,7 +2198,7 @@ fn run_external_editor_lease(
         state
             .store
             .push_notification(NotifyLevel::Error, format!("Invalid $EDITOR command: {editor_str}"));
-        return tty.size();
+        return Ok((None, tty.size()?));
     };
 
     let nanos = SystemTime::now()
@@ -2013,28 +2206,29 @@ fn run_external_editor_lease(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_path = std::env::temp_dir().join(format!("metis-draft-{}-{nanos:x}.md", std::process::id()));
-    write_private_temp(&tmp_path, state.composer.expand_text().as_bytes())?;
+    write_private_temp(&tmp_path, initial_text.as_bytes())?;
     args.push(tmp_path.clone().into_os_string());
 
     let run_res = tty.run_editor_command(env, &program, &args);
     match run_res {
         Ok((status, resumed)) => {
-            if status.success()
+            let edited = if status.success()
                 && let Ok(updated) = fs::read_to_string(&tmp_path)
             {
-                let trimmed = updated.trim_end_matches('\n').to_string();
-                state.composer.set_text(trimmed);
-            }
+                Some(updated.trim_end_matches('\n').to_string())
+            } else {
+                None
+            };
             let _ = fs::remove_file(&tmp_path);
             let _ = tty.set_title("metis");
-            Ok(resumed.size)
+            Ok((edited, resumed.size))
         }
         Err(err) => {
             let _ = fs::remove_file(&tmp_path);
             state
                 .store
                 .push_notification(NotifyLevel::Error, format!("External editor failed: {err}"));
-            tty.size()
+            Ok((None, tty.size()?))
         }
     }
 }

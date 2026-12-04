@@ -12,12 +12,15 @@ use metis_tui_protocol::{
     DecisionOpenPayload, DecisionReplyPayload, NativeViewKind, ViewOpenPayload,
     ViewStatePatchPayload,
 };
+use metis_tui_render::Theme;
 use metis_tui_widgets::{
-    AuthLoginModal, HotkeysModal, LogoutSelector, ModelSelector, ResumeSelector,
-    ScopedModelsSelector, SearchOverlay, SessionStatsModal, SettingsSelector, ThinkingSelector,
-    TreeSelector,
+    AuthLoginModal, HotkeysModal, LogoutSelector, ModelSelector, QuestionnaireModal,
+    ResumeSelector, ScopedModelsSelector, SearchOverlay, SessionStatsModal, SettingsSelector,
+    ThinkingSelector, TreeSelector,
 };
 use serde_json::{Map, Value};
+
+use crate::panels::MetisOverlayEntry;
 
 /// Strict UI focus hierarchy (higher variants always preempt lower variants).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -568,9 +571,10 @@ impl NativeOverlayView {
 pub struct ModalStack {
     pub boot: Option<BootDecisionModal>,
     pub login: Option<LoginModal>,
+    pub questionnaire: Option<QuestionnaireModal>,
     pub decisions: Vec<DecisionModal>,
     pub selector: Option<ActiveSelector>,
-    pub overlays: Vec<NativeOverlayView>,
+    pub overlays: Vec<MetisOverlayEntry>,
     pub search: Option<SearchOverlay>,
 }
 
@@ -580,7 +584,9 @@ impl ModalStack {
             FocusTarget::BootModal
         } else if self.login.is_some() {
             FocusTarget::LoginModal
-        } else if !self.decisions.is_empty() {
+        } else if self.questionnaire.as_ref().is_some_and(|q| !q.collapsed)
+            || !self.decisions.is_empty()
+        {
             FocusTarget::DecisionModal
         } else if self.selector.is_some() {
             FocusTarget::SelectorModal
@@ -598,6 +604,7 @@ impl ModalStack {
     pub fn has_blocking_modal(&self) -> bool {
         self.boot.is_some()
             || self.login.is_some()
+            || self.questionnaire.as_ref().is_some_and(|q| !q.collapsed)
             || !self.decisions.is_empty()
             || self.selector.is_some()
     }
@@ -611,22 +618,36 @@ impl ModalStack {
     }
 
     pub fn close_decision(&mut self, request_id: &str) -> bool {
+        let mut closed = false;
+        if self
+            .questionnaire
+            .as_ref()
+            .is_some_and(|q| q.request_id == request_id)
+        {
+            self.questionnaire = None;
+            closed = true;
+        }
         let before = self.decisions.len();
         self.decisions.retain(|d| d.request_id() != request_id);
-        self.decisions.len() != before
+        closed || self.decisions.len() != before
     }
 
-    pub fn open_overlay(&mut self, payload: ViewOpenPayload) {
-        if let Some(existing) = self.overlays.iter_mut().find(|v| v.view_id == payload.view_id) {
-            *existing = NativeOverlayView::from_open(payload);
+    pub fn open_overlay(&mut self, payload: ViewOpenPayload, theme: &Theme) {
+        let entry = MetisOverlayEntry::from_view_open(payload, theme);
+        self.open_metis_overlay(entry);
+    }
+
+    pub fn open_metis_overlay(&mut self, entry: MetisOverlayEntry) {
+        if let Some(existing) = self.overlays.iter_mut().find(|v| v.view_id == entry.view_id) {
+            *existing = entry;
         } else {
-            self.overlays.push(NativeOverlayView::from_open(payload));
+            self.overlays.push(entry);
         }
     }
 
-    pub fn patch_overlay(&mut self, patch: ViewStatePatchPayload) {
+    pub fn patch_overlay(&mut self, patch: ViewStatePatchPayload, theme: &Theme) {
         if let Some(existing) = self.overlays.iter_mut().find(|v| v.view_id == patch.view_id) {
-            existing.apply_patch(patch);
+            existing.apply_patch(patch, theme);
         }
     }
 
@@ -642,10 +663,11 @@ impl ModalStack {
         if let Some(mut login) = self.login.take() {
             login.wipe_secret();
         }
+        self.questionnaire = None;
         self.decisions.clear();
         self.selector = None;
         self.overlays.clear();
-        // Keep `search` available or clear? Keep transcript copyable & searchable!
+        // Keep `search` available so transcript remains copyable & searchable.
     }
 }
 
@@ -660,13 +682,16 @@ mod tests {
         assert_eq!(stack.active_focus(false), FocusTarget::Composer);
         assert_eq!(stack.active_focus(true), FocusTarget::Autocomplete);
 
-        stack.open_overlay(ViewOpenPayload {
-            view_id: "v1".into(),
-            kind: NativeViewKind::Btw,
-            title: "BTW".into(),
-            generation: 1,
-            state: Value::Null,
-        });
+        stack.open_overlay(
+            ViewOpenPayload {
+                view_id: "v1".into(),
+                kind: NativeViewKind::Btw,
+                title: "BTW".into(),
+                generation: 1,
+                state: Value::Null,
+            },
+            &Theme::metis_default(),
+        );
         assert_eq!(stack.active_focus(true), FocusTarget::OverlayView);
 
         stack.decisions.push(DecisionModal::new(DecisionOpenPayload {

@@ -11,12 +11,15 @@ use metis_tui_protocol::{
     ViewStatePatchPayload, WidgetPlacement, WireEnvelope, WireLimits,
 };
 use metis_tui_widgets::{
-    ActivityPhase, CodexFooter, CodexHeader, ContextUsageDisplay, ContextUsageSource,
-    ExtensionStatus, FooterSnapshot, GitChangeSummary, OutputSpeedTracker, ThinkingDisplayMode,
-    WorkingIndicator, WorkingSnapshot,
+    ActivityPhase, BackgroundShellWidget, CodexFooter, CodexHeader, CondenseProgressWidget,
+    ContextUsageDisplay, ContextUsageSource, ExtensionStatus, FooterSnapshot, GitChangeSummary,
+    OutputSpeedTracker, SubagentWidget, ThinkingDisplayMode, WorkingIndicator, WorkingSnapshot,
 };
 
 use crate::history::{DocStore, EntryKind, PageApplyOutcome};
+use crate::panels::{
+    parse_bg_shell_lines, parse_condense_progress, parse_subagent_widget_lines,
+};
 
 const MAX_NOTIFICATIONS: usize = 8;
 
@@ -115,6 +118,9 @@ pub struct AppStore {
     pub statuses: Vec<(String, String)>,
     pub widgets_above: Vec<(String, Vec<String>)>,
     pub widgets_below: Vec<(String, Vec<String>)>,
+    pub subagent_widget: SubagentWidget,
+    pub bg_shell: BackgroundShellWidget,
+    pub condense_progress: CondenseProgressWidget,
     pub notifications: VecDeque<ToastNotification>,
     pub title: Option<String>,
     pub tools_expanded: bool,
@@ -157,6 +163,15 @@ impl AppStore {
             statuses: Vec::new(),
             widgets_above: Vec::new(),
             widgets_below: Vec::new(),
+            subagent_widget: SubagentWidget::new(),
+            bg_shell: BackgroundShellWidget::new(),
+            condense_progress: CondenseProgressWidget {
+                active: false,
+                phase: String::new(),
+                completed: 0,
+                total: 0,
+                saved_tokens: 0,
+            },
             notifications: VecDeque::new(),
             title: None,
             tools_expanded: false,
@@ -548,15 +563,49 @@ impl AppStore {
                 self.push_notification(p.level, p.message);
             }
             Message::Status(p) => {
+                if p.key == "metis-condense" {
+                    match p.text.as_deref() {
+                        Some(txt) if txt.trim_start().starts_with('{')
+                            || txt.to_ascii_lowercase().contains("condensing") =>
+                        {
+                            self.condense_progress = parse_condense_progress(txt);
+                        }
+                        None => self.condense_progress.active = false,
+                        _ => {}
+                    }
+                }
                 upsert_keyed(&mut self.statuses, p.key, p.text);
                 self.sync_footer_statuses();
             }
             Message::Widget(p) => {
-                let target = match p.placement {
-                    WidgetPlacement::BelowEditor => &mut self.widgets_below,
-                    WidgetPlacement::AboveEditor | WidgetPlacement::Unknown(_) => &mut self.widgets_above,
-                };
-                upsert_keyed(target, p.key, p.lines);
+                if p.key == "metis-subagents" {
+                    self.subagent_widget.agents = p
+                        .lines
+                        .as_deref()
+                        .map(parse_subagent_widget_lines)
+                        .unwrap_or_default();
+                } else if p.key == "codex-background-bashes" || p.key == "metis-background-shells" {
+                    self.bg_shell.sessions = p
+                        .lines
+                        .as_deref()
+                        .map(parse_bg_shell_lines)
+                        .unwrap_or_default();
+                } else if p.key == "metis-condense-progress" || p.key == "pruner-progress" {
+                    match p.lines {
+                        Some(lines) if !lines.is_empty() => {
+                            self.condense_progress = parse_condense_progress(&lines.join("\n"));
+                        }
+                        _ => self.condense_progress.active = false,
+                    }
+                } else {
+                    let target = match p.placement {
+                        WidgetPlacement::BelowEditor => &mut self.widgets_below,
+                        WidgetPlacement::AboveEditor | WidgetPlacement::Unknown(_) => {
+                            &mut self.widgets_above
+                        }
+                    };
+                    upsert_keyed(target, p.key, p.lines);
+                }
             }
             Message::Working(p) => {
                 self.working.visible = p.visible;

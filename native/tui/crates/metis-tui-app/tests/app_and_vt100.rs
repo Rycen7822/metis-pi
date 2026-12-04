@@ -166,10 +166,15 @@ fn esc_focus_priority_routes_modal_overlay_selection_autocomplete_then_abort() {
             if matches!(&e.message, Message::DecisionReply(r) if r.cancelled && r.confirmed == Some(false))
     ));
 
-    // 3. Next Esc closes OverlayView without aborting run!
+    // 3. Next Esc closes OverlayView (sending panel close action) without aborting run!
     assert_eq!(app.focus_target(), FocusTarget::OverlayView);
     let c3 = app.handle_key_sequence("\x1b", ctx, now);
-    assert!(c3.is_empty());
+    assert!(!app.store.stopping_run);
+    assert!(matches!(
+        c3.as_slice(),
+        [AppCommand::SendEnvelope(e)]
+            if matches!(&e.message, Message::Action(a) if a.target == "btw" && a.kind == "close")
+    ));
     assert!(app.modals.overlays.is_empty());
 
     // 4. Next Esc closes Autocomplete without aborting run!
