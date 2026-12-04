@@ -706,6 +706,7 @@ export interface FlushOptions {
   previewedBatches?: CapturedBatch[];
   /** Manual preview snapshot already grouped by splitPackingRuns; skips only that preparation. */
   preparedBatches?: CapturedBatch[];
+  captureLeaf?: string | null;
   /** Deferred final retries may revisit only these already-closed tool occurrences. */
   closedKeys?: ReadonlySet<string>;
   /**

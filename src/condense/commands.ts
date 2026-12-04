@@ -324,7 +324,7 @@ export function registerCommands(
   currentConfig: { value: ContextPruneConfig },
   applyConfig: (config: ContextPruneConfig) => void,
   flushPending: (ctx: ExtensionCommandContext, options?: FlushOptions) => Promise<FlushResult>,
-  capturePendingBatches: (ctx: ExtensionCommandContext) => CapturedBatch[],
+  capturePendingBatches: (ctx: ExtensionCommandContext) => Promise<CapturedBatch[]>,
   getStats: () => SummarizerStats,
   getLiveReclaim: () => LiveReclaim | undefined,
   compactChains: (ctx: ExtensionCommandContext) => Promise<{ compressedEntries: ChainCompressionEntry[]; skipped: number; reclaimedTokens?: number }>,
@@ -562,7 +562,7 @@ export function registerCommands(
 
           let batches: CapturedBatch[];
           try {
-            batches = capturePendingBatches(ctx);
+            batches = await capturePendingBatches(ctx);
           } catch (error) {
             ctx.ui.notify(
               `pruner: could not inspect pending batches: ${error instanceof Error ? error.message : String(error)}; raw results retained`,

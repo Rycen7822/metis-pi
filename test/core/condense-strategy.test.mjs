@@ -24,7 +24,7 @@ test("cached full-branch metrics preserve frontier, protection and branch change
   const manager = { getLeafId: () => branch.at(-1).id, getBranchMetadata: () => branch,
     getEntryForScan: id => { reads++; return entries.find(entry => entry.id === id); } };
   const reader = new ContextMetricsReader(), protection = { protectedTools: [], protectedPaths: ["**/*.md"] };
-  const summed = () => false, size = message => JSON.stringify(message).length;
+  const summed = async () => new Set(), size = message => JSON.stringify(message).length;
   const expectedGap = Math.round(size(messages[4]) / 4);
   const value = await reader.read(manager, null, summed, protection);
   assert.equal(value.frontierGapTokens, expectedGap);
@@ -32,7 +32,7 @@ test("cached full-branch metrics preserve frontier, protection and branch change
   assert.equal(reads, entries.length);
   const frontier = { lastAttemptedTurnIndex: 0, lastAttemptedToolCallId: "same" };
   assert.equal((await reader.read(manager, frontier, summed, protection)).frontierGapTokens, expectedGap);
-  assert.equal((await reader.read(manager, null, key => key === "same@5", protection)).frontierGapTokens, 0);
+  assert.equal((await reader.read(manager, null, async keys => new Set(keys.filter(key => key === "same@5")), protection)).frontierGapTokens, 0);
   assert.equal((await reader.read(manager, null, summed, { ...protection, protectedPaths: [] })).frontierGapTokens,
     expectedGap + Math.round(size(messages[2]) / 4));
   assert.equal(reads, entries.length, "frontier/index/protection changes reuse immutable source facts, not old policy verdicts");

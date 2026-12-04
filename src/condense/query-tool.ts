@@ -64,42 +64,6 @@ function prefix(bytes: Buffer, length: number): string {
   return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, end));
 }
 
-/** Keep only the requested byte window, but hash every JSON line for compatibility with old cursors. */
-function scanDirectory(
-  indexer: ToolCallIndexer, offset: number, windowBytes: number, signal?: AbortSignal,
-): BytePage {
-  const hash = createHash("sha256");
-  const window = Buffer.alloc(windowBytes);
-  const end = offset + windowBytes;
-  let total = 0;
-  for (const r of indexer.directory()) {
-    signal?.throwIfAborted();
-    const line = JSON.stringify({
-      ref: r.ref,
-      occurrence: r.occurrence,
-      tool: r.toolName,
-      parentToolCallId: r.parentToolCallId,
-      status: r.metadataUnavailable ? "UNKNOWN" : r.isError ? "ERROR" : "OK",
-      argsPreview: r.argsPreview,
-      archive: r.spillPath,
-      archiveComplete: r.archiveComplete,
-      source: r.archiveSource ?? "tool-result",
-    });
-    if (total > 0) {
-      if (total >= offset && total < end) window[total - offset] = 0x0a;
-      hash.update("\n");
-      total++;
-    }
-    const next = total + Buffer.byteLength(line);
-    const from = Math.max(offset, total);
-    const to = Math.min(end, next);
-    if (from < to) Buffer.from(line).copy(window, from - offset, from - total, to - total);
-    hash.update(line);
-    total = next;
-  }
-  return { bytes: window.subarray(0, Math.max(0, Math.min(windowBytes, total - offset))), total, version: hash.digest("hex") };
-}
-
 function outputSource(record: ToolCallRecord): ByteSource {
   if (!record.spillPath) return { kind: "text", text: record.resultText };
   return {
@@ -279,25 +243,21 @@ export function registerQueryTool(pi: ExtensionAPI, indexer: ToolCallIndexer,
               : { kind: "missing", ref };
           })
         : params.parentToolCallId
-          ? (() => {
-              const records = [...indexer.directory()].filter(record => record.parentToolCallId === params.parentToolCallId);
+          ? await (async (parent): Promise<Selection[]> => {
+              const records = await indexer.children(parent);
               return records.length
-                ? records.map(({ occurrence }): Selection => {
-                    const record = indexer.getRecord(occurrence);
-                    if (!record) throw new Error(`Execution archive unavailable: ${occurrence}`);
-                    return { kind: "tool-record", ref: occurrence, record };
-                  })
-                : [{ kind: "missing" as const, ref: params.parentToolCallId }];
-            })()
+                ? records.map(record => ({ kind: "tool-record", ref: occKey(record.toolCallId, record.resultTimestamp), record }))
+                : [{ kind: "missing", ref: parent }];
+            })(params.parentToolCallId)
           : params.toolCallIds
-            ? params.toolCallIds.flatMap((ref): Selection[] => {
-                const records = indexer.getRecordsForId(ref);
+            ? (await indexer.getRecordGroups(params.toolCallIds)).flatMap((records, i): Selection[] => {
+                const ref = params.toolCallIds![i]!;
                 return records.length
-                  ? records.map((record) => ({ kind: "tool-record", ref, record }))
+                  ? records.map(record => ({ kind: "tool-record", ref, record }))
                   : [{ kind: "missing", ref }];
               })
             : [{ kind: "evidence-directory", ref: "directory",
-                chunk: scanDirectory(indexer, decoded?.offset ?? 0, budget + 4, signal) }];
+                chunk: await indexer.directoryPage(decoded?.offset ?? 0, budget + 4, signal) }];
       // Stable across reloads and normal conversation growth; branch changes
       // invalidate the cursor if they change the selected occurrences.
       const selection = digest(

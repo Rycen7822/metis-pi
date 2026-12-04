@@ -23,8 +23,8 @@ export const METIS_EVENTS = {
 // Shared status identities are consumed by both feature writers and chrome.
 export const METIS_STATUS_IDS = { goal: "goal", condense: "context-prune" } as const;
 
-// Queries are synchronous: listeners fill response fields on the original object
-// before emit returns. Inputs are readonly; response fields remain mutable.
+// Listeners update the request object during emit. Condense can also attach a
+// promise when projection or maintenance needs native I/O.
 export interface ExecutionSessionInfo { readonly id: number; readonly command: string; readonly startedAt: number }
 export interface ExecutionStatusRequest { busy: boolean; sessions?: ExecutionSessionInfo[] }
 export interface SubagentsStatusRequest { activeCount: number; activeIds: string[] }
@@ -41,14 +41,24 @@ export interface BeforeRemoteCompactRequest {
   readonly signal: AbortSignal;
   readonly waits: unknown[];
 }
-export interface CondenseProjectRequest {
+export interface CondenseProjectRequest<Message = unknown> {
   readonly sessionId: string | undefined;
   readonly api?: string;
   readonly maintenance?: boolean;
   readonly includeSummaries?: boolean;
-  messages: unknown[];
+  messages: Message[];
   busy?: boolean;
+  pending?: Promise<void>;
 }
+
+export async function requestCondenseProjection<Message>(
+  events: ExtensionAPI["events"], request: CondenseProjectRequest<Message>,
+): Promise<CondenseProjectRequest<Message>> {
+  events.emit(METIS_EVENTS.condenseProject, request);
+  await request.pending;
+  return request;
+}
+
 export interface CondenseMaintenanceRequest { pending?: Promise<void> }
 /** Temporary estimate for the published model view; null restores the host's estimate. */
 export interface CondenseContextUsage { readonly sessionId: string; readonly tokens: number | null }
@@ -119,7 +129,8 @@ export function isCondenseProjectRequest(value: unknown): value is CondenseProje
   return record(value) && (value["sessionId"] === undefined || typeof value["sessionId"] === "string")
     && (value["api"] === undefined || typeof value["api"] === "string") && Array.isArray(value["messages"])
     && optionalBoolean(value["maintenance"]) && optionalBoolean(value["includeSummaries"])
-    && optionalBoolean(value["busy"]);
+    && optionalBoolean(value["busy"])
+    && (value["pending"] === undefined || value["pending"] instanceof Promise);
 }
 export function isCondenseMaintenanceRequest(value: unknown): value is CondenseMaintenanceRequest {
   return record(value) && (value["pending"] === undefined || value["pending"] instanceof Promise);

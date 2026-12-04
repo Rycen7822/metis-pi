@@ -44,6 +44,7 @@ export class NativeHelperRpcError extends Error {
 
 export interface NativeHelperClientOptions {
 	binaryPath?: string | undefined;
+	args?: readonly string[] | undefined;
 	idleTimeoutMs?: number | undefined;
 	ipcEndpoint?: string | undefined;
 	daemonIdleMs?: number | undefined;
@@ -221,6 +222,7 @@ function spawnDetachedIpcDaemon(binary: string, endpoint: string, idleMs: number
 /** Lazy-spawning, id-multiplexed NDJSON stdio or same-user IPC client for `metis_helper`. */
 export class NativeHelperClient {
 	private readonly configuredBinaryPath: string | undefined;
+	private readonly args: readonly string[];
 	private readonly idleTimeoutMs: number;
 	private readonly ipcEndpoint: string | undefined;
 	private readonly daemonIdleMs: number;
@@ -240,6 +242,7 @@ export class NativeHelperClient {
 
 	constructor(options: NativeHelperClientOptions = {}) {
 		this.configuredBinaryPath = options.binaryPath;
+		this.args = options.args ?? [];
 		this.idleTimeoutMs = options.idleTimeoutMs ?? 0;
 		this.ipcEndpoint = options.ipcEndpoint;
 		this.daemonIdleMs = options.daemonIdleMs ?? Math.max(this.idleTimeoutMs, DEFAULT_SHARED_IDLE_TIMEOUT_MS);
@@ -559,7 +562,7 @@ export class NativeHelperClient {
 		if (!binary) {
 			throw new Error("metis_helper binary is not available");
 		}
-		const current = spawn(binary, [], {
+		const current = spawn(binary, this.args, {
 			stdio: ["pipe", "pipe", "ignore"],
 			windowsHide: true,
 		});

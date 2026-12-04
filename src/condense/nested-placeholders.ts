@@ -5,6 +5,10 @@
 // could silently expand stale content if the session is replayed later.
 const BLOCK_REF_RE = /\{b(\d+)\}/g;
 
+export function referencedBlocks(text: string): string[] {
+  return Array.from(text.matchAll(BLOCK_REF_RE), match => `b${match[1]}`);
+}
+
 export function substituteBlockRefs(
   text: string,
   blockSummaryLookup: (blockId: string) => string | undefined,

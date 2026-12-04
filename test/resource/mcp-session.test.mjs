@@ -118,7 +118,17 @@ test("command credentials renew on refresh and reconnect while old requests fini
     url: fixture.url, headers: { Authorization: command },
   } }, dir, dir, { enabled: true, idleTimeoutSeconds: 60, keepAliveServers: [] }, new CatalogCache(dir),
     () => ({ cwd: dir, isIdle: () => true, isProjectTrusted: () => true }), () => {});
+  let enterOld, releaseOld;
+  const oldEntered = new Promise(resolve => { enterOld = resolve; });
+  const finishOld = new Promise(resolve => { releaseOld = resolve; });
+  fixture.state.reply = async message => {
+    if (message.method === "tools/call" && message.params.arguments.value === 1) {
+      enterOld();
+      await finishOld;
+    }
+  };
   t.after(async () => {
+    releaseOld();
     try { await owner.shutdown(); await fixture.close(); }
     finally { globalThis.fetch = originalFetch; rmSync(dir, { recursive: true, force: true }); }
   });
@@ -126,12 +136,14 @@ test("command credentials renew on refresh and reconnect while old requests fini
   assert.equal(existsSync(log), false, "cache identity does not run a credential command");
   await owner.discover();
   const oldTool = owner.catalog.tools[0], oldScope = owner.scope;
-  const pending = owner.callTool(oldTool, oldScope, { value: 1, delayMs: 250 }, {});
-  const deadline = Date.now() + 2_000;
-  while (!fixture.state.calls && Date.now() < deadline) await delay(10);
+  const pending = owner.callTool(oldTool, oldScope, { value: 1 }, {});
+  await Promise.race([oldEntered, pending.then(() => { throw new Error("Expected an in-flight old request"); })]);
   assert.equal(fixture.state.calls, 1, "the old connection has a real in-flight request");
   writeFileSync(token, "Bearer synthetic-two");
+  // Discovery may take longer than a subprocess startup on Windows. Keep
+  // the old lease active until refresh actually publishes the new directory.
   await owner.refresh();
+  releaseOld();
   assert.equal((await pending).structuredContent.value, 1, "refresh does not close a leased old connection");
   assert.deepEqual(observed, ["Bearer synthetic-one", "Bearer synthetic-two"]);
   const before = fixture.state.calls;

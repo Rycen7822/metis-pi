@@ -71,7 +71,7 @@ export class ContextMetricsReader {
   clear() { this.facts = new WeakMap(); }
 
   async read(manager: ExtensionContext["sessionManager"], frontier: PruneFrontier | null,
-    isSummarized: (key: string) => boolean, protection: ProtectionConfig, signal?: AbortSignal): Promise<ContextMetricsSnapshot> {
+    summarized: (keys: string[]) => Promise<Set<string>>, protection: ProtectionConfig, signal?: AbortSignal): Promise<ContextMetricsSnapshot> {
     const cache = this.facts, facts: MetricFact[] = [], leaf = manager.getLeafId();
     const assertCurrent = () => {
       signal?.throwIfAborted();
@@ -95,7 +95,8 @@ export class ContextMetricsReader {
         await setImmediate(undefined, { signal }); assertCurrent(); slice = performance.now();
       }
     }
+    const indexed = await summarized(facts.flatMap(fact => fact.result ? [fact.result.key] : []));
     assertCurrent();
-    return metricsFromFacts(facts, frontier, isSummarized, protection);
+    return metricsFromFacts(facts, frontier, key => indexed.has(key), protection);
   }
 }

@@ -1,7 +1,7 @@
 import { accessSync, constants as fsConstants, createReadStream, createWriteStream, statSync } from "node:fs";
-import { mkdir, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, relative, join } from "node:path";
 import type { CapturedBatch, CapturedToolCall, ToolCallRecord } from "./types.ts";
 
@@ -304,21 +304,44 @@ interface SpillConfig {
   dedupByContentHash: boolean;
 }
 
-interface SpillableRecord {
-  toolName: string;
-  resultText: string;
-  spillBytes?: number;
-  resultPreview?: string;
-  spillPath?: string;
-  contentHash?: string;
-}
+type SpillableRecord = Pick<ToolCallRecord,
+  "toolCallId" | "resultTimestamp" | "toolName" | "resultText" | "spillBytes" | "resultPreview" | "spillPath" | "contentHash">;
 
-/** Mutates `record` in place: spillBytes/resultPreview/spillPath/contentHash set, resultText emptied. */
-export function applySpill(record: SpillableRecord, spillPath: string, previewBytes: number): void {
-  record.spillBytes = Buffer.byteLength(record.resultText, "utf8");
-  record.resultPreview = headPreview(record.resultText, previewBytes);
-  record.spillPath = spillPath;
-  record.contentHash = hashToolResult(record.toolName, record.resultText);
+/** A later archive attempt must not alter the bytes named by an existing journal row. */
+export async function spillToolResult(record: SpillableRecord, options: {
+  sessionDir: string; sessionId: string; spillPreviewBytes: number; assertValid?: () => void;
+}): Promise<void> {
+  const { sessionDir, sessionId, spillPreviewBytes, assertValid } = options;
+  const { toolCallId, resultTimestamp, toolName, resultText } = record;
+  const contentHash = hashToolResult(toolName, resultText);
+  const key = occKey(toolCallId, resultTimestamp);
+  const target = blobPathFor(sessionDir, sessionId, `${key}:${contentHash}`);
+  const directory = blobDirFor(sessionDir, sessionId);
+  const temporary = join(directory, `.pending-${randomUUID()}`);
+  let native: NativeWriteBlobResult | undefined;
+  try {
+    assertValid?.();
+    if (resultText.length <= MAX_NATIVE_WRITE_BLOB_CHARS) {
+      native = await writeBlobNative({ target_path: temporary, text: resultText, preview_max_bytes: spillPreviewBytes });
+    }
+    if (!native) {
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      assertValid?.();
+      await writeFile(temporary, resultText, { encoding: "utf-8", mode: 0o600 });
+    }
+    assertValid?.();
+    await rename(temporary, target);
+  } catch (error) {
+    await unlink(temporary).catch((cleanup: NodeJS.ErrnoException) => {
+      if (cleanup.code !== "ENOENT") console.error("spill: could not remove a staged sidecar", cleanup);
+    });
+    throw error;
+  }
+
+  record.spillPath = target;
+  record.spillBytes = native?.bytes_written ?? Buffer.byteLength(resultText, "utf8");
+  record.resultPreview = native?.head_preview ?? headPreview(resultText, spillPreviewBytes);
+  record.contentHash = contentHash;
   record.resultText = "";
 }
 
@@ -330,14 +353,14 @@ export async function spillOversizedBatch(args: {
   sessionId: string;
   appendEntry: (customType: string, data?: unknown) => void;
   /** Capture capacity state only when a durable result is ready to change the projection. */
-  beforeIndex?: () => void;
+  beforeIndex?: () => void | Promise<void>;
 }): Promise<Set<string>> {
   const { batch, indexer, config, sessionDir, sessionId, appendEntry } = args;
   const handled = new Set<string>();
   const toIndex: CapturedToolCall[] = [];
   let prepare = args.beforeIndex;
-  const beforeIndex = () => {
-    prepare?.call(args);
+  const beforeIndex = async () => {
+    await prepare?.call(args);
     prepare = undefined;
   };
 
@@ -359,50 +382,27 @@ export async function spillOversizedBatch(args: {
     const key = occKey(tc.toolCallId, tc.resultTimestamp);
 
     if (config.dedupByContentHash) {
-      const original = indexer.lookupByContent(tc.toolName, tc.resultText);
+      const original = await indexer.lookupByContent(tc.toolName, tc.resultText);
       if (original && original !== key) {
-        beforeIndex();
-        indexer.registerDuplicate(key, original, appendEntry, { ...tc, turnIndex: batch.turnIndex, timestamp: batch.timestamp });
+        await beforeIndex();
+        await indexer.registerDuplicate(key, original, appendEntry, { ...tc, turnIndex: batch.turnIndex, timestamp: batch.timestamp });
         handled.add(tc.toolCallId);
         continue;
       }
     }
 
-    const path = blobPathFor(sessionDir, sessionId, key);
-    let spilledNative: NativeWriteBlobResult | undefined;
     try {
-      if (tc.resultText.length <= MAX_NATIVE_WRITE_BLOB_CHARS) {
-        spilledNative = await writeBlobNative({
-          target_path: path,
-          text: tc.resultText,
-          preview_max_bytes: config.spillPreviewBytes,
-          tool_name: tc.toolName,
-        });
-      }
-      if (!spilledNative) {
-        await mkdir(blobDirFor(sessionDir, sessionId), { recursive: true });
-        await writeFile(path, tc.resultText, "utf-8");
-      }
-    } catch (err) {
-      console.error(`spill: failed to write sidecar for ${tc.toolCallId} at ${path}:`, err);
+      await spillToolResult(tc, { sessionDir, sessionId, spillPreviewBytes: config.spillPreviewBytes });
+    } catch (error) {
+      console.error(`spill: failed to write sidecar for ${tc.toolCallId}:`, error);
       continue;
-    }
-
-    if (spilledNative?.content_hash !== undefined) {
-      tc.spillBytes = spilledNative.bytes_written;
-      tc.resultPreview = spilledNative.head_preview;
-      tc.spillPath = path;
-      tc.contentHash = spilledNative.content_hash;
-      tc.resultText = "";
-    } else {
-      applySpill(tc, path, config.spillPreviewBytes);
     }
     toIndex.push(tc);
     handled.add(tc.toolCallId);
   }
 
   if (toIndex.length > 0) {
-    beforeIndex();
+    await beforeIndex();
     indexer.addBatch(
       { turnIndex: batch.turnIndex, timestamp: batch.timestamp, assistantText: "", toolCalls: toIndex },
       appendEntry,

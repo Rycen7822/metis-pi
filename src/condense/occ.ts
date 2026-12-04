@@ -13,8 +13,9 @@ import { readHistoryEntries, reverseBranchEntryReferences } from "../session-his
 import { customEntries } from "./custom-entries.ts";
 import { createCompactionOutputLimiter } from "./output-limit.ts";
 import { hasUnavailableNestedEvidence, isProtected } from "./protected.ts";
-import { captureBatch, captureUnindexedBatchesFromSession, readMessageBranch } from "./batch-capture.ts";
-import type { ToolCallIndexer } from "./indexer.ts";
+import { captureBatch, captureUnindexedBatchesFromSession, projectBranchMessages, readMessageBranch } from "./batch-capture.ts";
+import { projectionCalls, type ToolCallIndexer } from "./indexer.ts";
+import { occKey } from "./occurrence-key.ts";
 import { ARGUMENT_HISTORY } from "./argument-history.ts";
 import { isDerived, retainSources, type Obligation } from "./occ-protection.ts";
 import type { ContextPruneConfig } from "./types.ts";
@@ -23,8 +24,8 @@ import {
   inputEstimate, inputWindow, localDetails, projectSourceMessages, summarize, systemBudget, visibleEstimate,
 } from "../context-compaction/summary.ts";
 import {
-  METIS_EVENTS, codexCompactionOwner, isBeforeRemoteCompactRequest, isOccStatusRequest, textCompactionMode,
-  type CondenseProjectRequest, type ExecutionStatusRequest, type GoalSnapshotRequest, type OccFinished,
+  METIS_EVENTS, codexCompactionOwner, isBeforeRemoteCompactRequest, isOccStatusRequest, requestCondenseProjection, textCompactionMode,
+  type ExecutionStatusRequest, type GoalSnapshotRequest, type OccFinished,
 } from "../collaboration.ts";
 
 const STATE = "metis-occ-state";
@@ -89,22 +90,20 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
   };
   const persist = () => pi.appendEntry(STATE, { ...state });
   const projection = (ctx: ExtensionContext) => ctx.sessionManager.buildSessionProjection({ entries: "message-sources" });
-  const visible = (ctx: ExtensionContext, raw = projection(ctx).messages) => {
-    const request: CondenseProjectRequest = { sessionId: ctx.sessionManager.getSessionId(), messages: raw,
-      api: ctx.model?.api, maintenance: true };
-    pi.events.emit(METIS_EVENTS.condenseProject, request);
-    return request;
-  };
-  const signature = (ctx: ExtensionContext) => {
+  const visible = (ctx: ExtensionContext, messages = projection(ctx).messages) =>
+    requestCondenseProjection(pi.events, {
+      sessionId: ctx.sessionManager.getSessionId(), messages, api: ctx.model?.api, maintenance: true,
+    });
+  const signature = async (ctx: ExtensionContext) => {
     const raw = projection(ctx);
-    const { messages } = visible(ctx, raw.messages);
+    const { messages } = await visible(ctx, raw.messages);
     const entries = raw.entries.filter(e => e.messages.length);
     return hash([
       ctx.sessionManager.getSessionId(), { messages, sources: entries.map(e => e.sourceEntry.id) }, ctx.model,
       entries.map(e => [e.sourceEntry.id, e.messages]), [...customEntries(ctx.sessionManager, "goal")].at(-1),
     ]);
   };
-  const chars = (ctx: ExtensionContext) => JSON.stringify(visible(ctx).messages).length;
+  const chars = async (ctx: ExtensionContext) => JSON.stringify((await visible(ctx)).messages).length;
   const estimatedTokens = (messages: any[]) => messages.reduce((sum, message) => sum + estimateTokens(message), 0);
   const summaryLimit = (modelMaxTokens: number) => Math.min(
     modelMaxTokens > 0 ? modelMaxTokens : Infinity,
@@ -128,12 +127,15 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
     pi.events.emit(METIS_EVENTS.executionStatus, request);
     return !!ctx.model && !request.busy;
   };
-  const rewrite = (ctx: ExtensionContext, messages?: unknown[]) => {
+  const rewrite = async (ctx: ExtensionContext, messages?: unknown[]) => {
     if (!enabled()) return;
+    const version = lifecycle;
+    const size = messages ? JSON.stringify(messages).length : await chars(ctx);
+    if (version !== lifecycle || !enabled()) return;
     ready = false;
     state.phase = "hold";
     state.atWork = state.work;
-    state.atChars = messages ? JSON.stringify(messages).length : chars(ctx);
+    state.atChars = size;
     persist();
   };
   // Identity is not authority: retain the latest accepted user entry ID even
@@ -141,9 +143,11 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
   const externalRequest = (ctx: ExtensionContext) => ctx.sessionManager.getBranchMetadata()
     .filter(e => e.type === "message" && e.message.role === "user").at(-1)?.id;
 
-  function decide(ctx: ExtensionContext): boolean {
+  async function decide(ctx: ExtensionContext): Promise<boolean> {
     if (!enabled()) return false;
-    const size = chars(ctx);
+    const version = lifecycle;
+    const size = await chars(ctx);
+    if (version !== lifecycle || !enabled()) return false;
     state.request = externalRequest(ctx);
     const usage = ctx.getContextUsage();
     const tokens = boundaryTokens ?? usage?.tokens;
@@ -206,7 +210,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
   const decision = (reason: string, details: Record<string, unknown> = {}) => {
     try { pi.appendEntry("metis-occ-decision", { reason, ...details }); } catch { /* Observability never controls maintenance. */ }
   };
-  function staleCapacity(event: SessionBeforeCompactEvent, ctx: ExtensionContext): boolean {
+  async function staleCapacity(event: SessionBeforeCompactEvent, ctx: ExtensionContext): Promise<boolean> {
     // Credit only an actual reduction in the same request. Keep provider
     // overhead, use half the reduction, and leave a full headroom buffer.
     if (event.reason !== "threshold" || !ctx.model || localTokensSaved <= 0 || requestTokens === undefined) return false;
@@ -220,7 +224,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
         && entry.message.stopReason !== "error" && entry.message.stopReason !== "aborted"
         && entry.message.usage && calculateContextTokens(entry.message.usage) > 0) { usageValid = true; break; }
     }
-    const saved = Math.min(localTokensSaved, Math.max(0, requestTokens - estimatedTokens(visible(ctx).messages)));
+    const saved = Math.min(localTokensSaved, Math.max(0, requestTokens - estimatedTokens((await visible(ctx)).messages)));
     const threshold = ctx.model.contextWindow - event.preparation.settings.reserveTokens;
     return usageValid && saved > 0 && event.preparation.tokensBefore - saved / 2
       < threshold - Math.max(1024, ctx.model.contextWindow * 0.05);
@@ -235,8 +239,8 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
     try {
       const selectedModel = ctx.model;
       if (!capability(ctx) || !selectedModel) return reject("unsupported-or-busy");
-      if (staleCapacity(event, ctx)) return reject("stale-capacity-usage");
-      const source = signature(ctx);
+      if (await staleCapacity(event, ctx)) return reject("stale-capacity-usage");
+      const source = await signature(ctx);
       if ((running || event.reason !== "manual") && state.attemptedSource === source) return reject("same-source");
       const p = event.preparation;
       // Pi can use a non-message entry as the compaction boundary.
@@ -255,8 +259,9 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       const requirements = discarded.flatMap((e) =>
         e.messages.filter((m) => m.role === "user").map((m) => ({ source: e.sourceEntry.id, content: m.content })),
       );
-      const request = { sessionId, messages: discardedMessages, api: selectedModel.api, busy: false, maintenance: true } satisfies CondenseProjectRequest;
-      pi.events.emit(METIS_EVENTS.condenseProject, request);
+      const request = await requestCondenseProjection(pi.events, {
+        sessionId, messages: discardedMessages, api: selectedModel.api, busy: false, maintenance: true,
+      });
       if (request.busy) return reject("projection-busy");
       if (hasUnavailableNestedEvidence(projected.entries.flatMap((entry) => entry.messages)))
         return reject("nested-evidence-unavailable");
@@ -334,7 +339,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       };
       if (upperAfter >= before * 0.75) return reject("protected-content-too-large");
       const budget = running ? capacity(ctx, p.settings) : undefined;
-      const currentTokens = Math.max(estimatedTokens(visible(ctx).messages), p.tokensBefore);
+      const currentTokens = Math.max(estimatedTokens((await visible(ctx)).messages), p.tokensBefore);
       const nativeHandoff = () => running && shouldDeferToNative(
         Math.max(currentTokens, ctx.getContextUsage()?.tokens ?? 0), capacity(ctx)?.limit,
       );
@@ -367,12 +372,16 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       state.attemptedSource = source;
       state.spentRequest = state.request;
       if (state.request) spentRequests.add(state.request);
-      rewrite(ctx);
+      await rewrite(ctx);
+      if (version !== lifecycle || event.signal.aborted) return reject("cancelled-or-source-changed");
 
       // Archive original source separately from the effective projection. Archive
       // records do not authorize pruning and cannot resurrect context edits.
-      await archiveBatches(captureUnindexedBatchesFromSession(readMessageBranch(ctx.sessionManager),
-        { isSummarized: key => indexer.hasRecord(key) }), { indexer,
+      const branch = readMessageBranch(ctx.sessionManager);
+      const calls = projectionCalls(projectBranchMessages(branch));
+      const archived = await indexer.membership(calls.map(call => occKey(call.toolCallId, call.resultTimestamp)), false);
+      await archiveBatches(captureUnindexedBatchesFromSession(branch,
+        { isSummarized: key => archived.has(key) }), { indexer,
         spillThreshold: config.value.spillThreshold, spillPreviewBytes: config.value.spillPreviewBytes,
         sessionDir: ctx.sessionManager.getSessionDir(), sessionId: ctx.sessionManager.getSessionId(),
         appendEntry: (type, data) => {
@@ -404,7 +413,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
           + result.usage.cacheWrite * COST_RATIO.input + result.usage.cacheRead * COST_RATIO.cacheRead
           + result.usage.output * COST_RATIO.output;
       }
-      if (version !== lifecycle || event.signal.aborted || signature(ctx) !== source) return reject("cancelled-or-source-changed");
+      if (version !== lifecycle || event.signal.aborted || await signature(ctx) !== source) return reject("cancelled-or-source-changed");
       if (nativeHandoff()) return reject("native-handoff");
       const summary = `[Program-retained sources]\n${protection}\n[Derived summary; non-authoritative]\n${result.summary}`;
       let details = result.details;
@@ -499,32 +508,32 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
   // An idle manual cancellation has no settled event to consume it. A new
   // accepted user input must not inherit that cancellation's goal decision.
   pi.on("input", () => { cancelled = false; });
-  pi.on("model_select", (_event, ctx) => {
+  pi.on("model_select", async (_event, ctx) => {
     state.capacityWaiting = false;
     boundaryTokens = undefined; requestTokens = undefined; localTokensSaved = 0;
-    ready = false; rewrite(ctx);
+    ready = false; await rewrite(ctx);
   });
-  pi.on("message_end", (event, ctx) => {
+  pi.on("message_end", async (event, ctx) => {
     if (!enabled() || event.message.role !== "assistant" || event.message.stopReason === "toolUse") return;
     if (event.message.stopReason === "error" || event.message.stopReason === "aborted") { ready = false; boundaryTokens = undefined; return; }
     const tokens = event.message.usage?.totalTokens;
     boundaryTokens = typeof tokens === "number" && Number.isFinite(tokens) && tokens > 0 ? tokens : undefined;
-    decide(ctx);
+    await decide(ctx);
   });
-  pi.on("session_compact", (_event, ctx) => {
+  pi.on("session_compact", async (_event, ctx) => {
     state.capacityWaiting = false;
     boundaryTokens = undefined; compactionSignal = undefined;
     requestTokens = undefined; localTokensSaved = 0;
     state.recentGrowth = undefined;
-    rewrite(ctx);
+    await rewrite(ctx);
   });
-  pi.on("session_before_compact", (event, ctx) => {
+  pi.on("session_before_compact", async (event, ctx) => {
     // Remote Codex checkpoints (and their raw-history recovery) have their own
     // publisher. OCC must not spend a summary request or override that result.
     if (codexCompactionOwner(pi, ctx).owns) return;
     compactionSignal = event.signal;
     if (enabled()) return prepare(event, ctx);
-    if (config.value.enabled && staleCapacity(event, ctx)) {
+    if (config.value.enabled && await staleCapacity(event, ctx)) {
       decision("stale-capacity-usage", { trigger: event.reason });
       return { cancel: true };
     }
@@ -542,7 +551,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
     }
     return undefined;
   });
-  pi.on("session_compact_failed", (event, ctx) => {
+  pi.on("session_compact_failed", async (event, ctx) => {
     state.capacityWaiting = false;
     if (enabled()) {
       // Pi also reports extension safety rejections as aborted. Prefer the
@@ -553,7 +562,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       boundaryTokens = undefined;
       state.spentRequest = externalRequest(ctx);
       if (state.spentRequest) spentRequests.add(state.spentRequest);
-      rewrite(ctx);
+      await rewrite(ctx);
     }
     compactionSignal = undefined;
   });
@@ -576,10 +585,15 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       showStatus(ctx, state.lastOutcome);
       state.spentRequest = state.request;
       if (state.request) spentRequests.add(state.request);
-      rewrite(ctx);
-      running = false;
-      pi.events.emit(METIS_EVENTS.occFinished, { cancelled } satisfies OccFinished);
-      cancelled = false;
+      try {
+        await rewrite(ctx);
+      } finally {
+        if (version === lifecycle) {
+          running = false;
+          pi.events.emit(METIS_EVENTS.occFinished, { cancelled } satisfies OccFinished);
+          cancelled = false;
+        }
+      }
     }
   });
   const off = [
@@ -610,16 +624,18 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       requestTokens = config.value.enabled ? estimatedTokens(messages) : undefined;
       localTokensSaved = 0;
     },
-    measure(ctx: ExtensionContext, messages?: any[]) {
-      return config.value.enabled ? estimatedTokens(messages ?? visible(ctx).messages) : 0;
+    async measure(ctx: ExtensionContext, messages?: any[]) {
+      return config.value.enabled ? estimatedTokens(messages ?? (await visible(ctx)).messages) : 0;
     },
-    rewrite(ctx: ExtensionContext, before = 0): number | undefined {
+    async rewrite(ctx: ExtensionContext, before = 0): Promise<number | undefined> {
       if (!config.value.enabled) return;
+      const version = lifecycle;
       const raw = projection(ctx).messages;
-      const { messages, busy } = visible(ctx, raw);
+      const { messages, busy } = await visible(ctx, raw);
+      if (version !== lifecycle) return;
       const tokens = estimatedTokens(messages);
       localTokensSaved += Math.max(0, before - tokens);
-      rewrite(ctx, messages);
+      await rewrite(ctx, messages);
       return !busy && messages !== raw ? tokens : undefined;
     },
   };

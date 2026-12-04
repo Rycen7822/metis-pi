@@ -58,7 +58,7 @@ test("malformed member boundaries or refs remain unsplittable rather than invent
   assert.equal(summaryGroupMembers(summary("Legacy evidence", [ref("t1", "same", 10)])), undefined);
 });
 
-test("index replay recovers individual group bodies but refuses to split legacy semantic summaries", () => {
+test("index replay recovers individual group bodies but refuses to split legacy semantic summaries", async () => {
   const message = group();
   for (const legacy of [false, true]) {
     const details = structuredClone(message.details);
@@ -66,10 +66,11 @@ test("index replay recovers individual group bodies but refuses to split legacy 
     const indexer = new ToolCallIndexer();
     const sessionManager = SessionManager.inMemory();
     sessionManager.appendCustomMessageEntry("context-prune-summary", message.content, false, details);
-    indexer.syncSummaryEntries({ sessionManager });
-    assert.equal(indexer.getOwnedSummaryText([occKey("same", 20)]), legacy ? null : "Beta evidence");
-    assert.equal(indexer.getOwnedSummaryText([occKey("same", 10)]), null, "one semantic member remains indivisible");
-    assert.equal(indexer.getOwnedSummaryText([occKey("same", 10), occKey("other", 11)]),
+    indexer.bindSession(sessionManager);
+    assert.equal((await indexer.getOwnedSummaryText([occKey("same", 20)])), legacy ? null : "Beta evidence");
+    assert.equal((await indexer.getOwnedSummaryText([occKey("same", 10)])), null, "one semantic member remains indivisible");
+    assert.equal((await indexer.getOwnedSummaryText([occKey("same", 10), occKey("other", 11)])),
       legacy ? null : "Alpha evidence 汉字🙂");
+    await indexer.releaseNativeState();
   }
 });

@@ -199,7 +199,11 @@ test("no-op completions skip history while real spills retain capacity accountin
   let tokens = 80000;
   f.ctx.getContextUsage = () => ({ tokens, contextWindow: 100000 });
   const sizes = [];
-  f.events.on(METIS_EVENTS.condenseProject, request => { sizes.push(JSON.stringify(request.messages).length); });
+  f.events.on(METIS_EVENTS.condenseProject, request => {
+    const sample = () => { sizes.push(JSON.stringify(request.messages).length); };
+    if (request.pending) void request.pending.then(sample);
+    else sample();
+  });
   const small = f.add("small retained result", "unrecognized-command", "no-spill");
   await f.emit("turn_end", { message: small.assistant, toolResults: [small.result], turnIndex: 0 });
   assert.equal(sizes.length, 0, "no rewrite means no before/after capacity projection");
@@ -416,6 +420,7 @@ test("packing precedes the 5000-char gate and keeps settled history stable with 
   f.add("small response", "echo small"); await f.finish();
   const request = { sessionId: f.sm.getSessionId(), messages: projectBranchMessages(f.sm.getBranch()), api: f.ctx.model.api };
   f.events.emit("metis:condense-project", request);
+  await request.pending;
   const live = (await f.emit("context", { messages: projectBranchMessages(f.sm.getBranch()) })).messages;
   assert.deepEqual(request.messages, live, "projection bus and live use the same projection");
   assert.deepEqual(live.slice(0, before.length), before, "later final replies do not rewrite old settled blocks");
@@ -1458,6 +1463,7 @@ for (const stopReason of ["error", "length"]) test(`summary ${stopReason} record
   assert.ok(!f.notices.some(([message]) => /pruner: pruned /.test(message)));
   const request = { sessionId: f.sm.getSessionId(), messages: projectBranchMessages(f.sm.getBranch()) };
   f.events.emit("metis:condense-project", request);
+  await request.pending;
   assert.ok(request.messages.some(message => message.toolCallId === call.id && message.content[0].text === body));
   assert.ok(!request.messages.some(message => message.customType === "context-prune-flush-metrics"));
   const attempts = f.calls.length;
@@ -1501,13 +1507,14 @@ test("failed tree recovery cannot expose the old archive but raw source recall r
   await f.commands.get("pruner").handler("thinking low", f.ctx); // Invalidate old published views before the failed restore.
   f.sm.branch(root);
   const source = f.sm.appendMessage({ role: "user", content: "NEW_BRANCH", timestamp: 4 });
-  const broken = f.sm.appendCustomEntry("context-prune-index", { toolCalls: [] });
-  const getEntry = f.sm.getEntryForScan.bind(f.sm);
-  t.mock.method(f.sm, "getEntryForScan", id => {
-    if (id === broken) throw new Error("recovery read failed");
-    return getEntry(id);
-  });
-  await assert.rejects(f.emit("session_tree"), /recovery read failed/);
+  // Damage a required row that Pi already knows as the current leaf. Skipping
+  // that row must not let a query use the previous branch instead.
+  const file = f.sm.getSessionFile();
+  f.sm.appendCustomEntry("context-prune-index", { toolCalls: [] });
+  const persisted = readFileSync(file, "utf8");
+  const previousLine = persisted.lastIndexOf("\n", persisted.length - 2);
+  writeFileSync(file, persisted.slice(0, previousLine + 1) + '{"type":"custom"\n');
+  await assert.rejects(f.emit("session_tree"), /verify the persisted session branch/);
   assert.equal(await f.emit("context", { messages: f.sm.buildSessionProjection().messages }), undefined,
     "a failed owner must not spin a foreground request trying to validate old shared entries");
   const tool = f.tools.get("context_tree_query");
@@ -1872,6 +1879,7 @@ test("dedup staging rejects an earlier source mutation while archiving a later o
   assert.ok(!f.sm.getBranch().some(entry => entry.customType === "context-prune-frontier"));
   const request = { sessionId: f.sm.getSessionId(), messages: f.sm.buildSessionProjection().messages };
   f.events.emit(METIS_EVENTS.condenseProject, request);
+  await request.pending;
   assert.equal(request.messages.find(message => message.toolCallId === first.id).content[0].text,
     "Corrected while duplicate staging was pending");
   assert.equal(request.messages.find(message => message.toolCallId === "duplicate-second").content[0].text, body);
@@ -2076,7 +2084,7 @@ test("screening already stubbed write groups after recovery does not read their 
     toolCallIds: [`archived-write@${resultTimestamp}`], component: "arguments",
   }, undefined, undefined, f.ctx);
   assert.deepEqual(JSON.parse(recall.details.results[0].text), args);
-  assert.ok(archiveReads > 0, "explicit recall still reads the archived arguments");
+  assert.equal(archiveReads, 0, "exact recall also stays outside the Pi history reader");
 });
 
 for (const kind of ["failed", "protected", "mixed", "recent", "fusion-failed"]) {
@@ -2274,6 +2282,7 @@ test("Native completion, cancellation and failure preserve published views befor
         branchEntries: f.sm.getBranch(), preparation: { firstKeptEntryId: first.id, tokensBefore: 90000 } });
       const owner = { sessionId: f.sm.getSessionId(), messages: f.sm.buildSessionProjection().messages, maintenance: true };
       f.events.emit(METIS_EVENTS.condenseProject, owner);
+      await owner.pending;
       assert.equal(owner.busy, undefined, "Native may read the existing view while it owns compaction");
       assert.deepEqual(owner.messages, before);
       if (outcome === "completed") {
@@ -2330,23 +2339,24 @@ test("Native handoff restores published shared views without admitting new chain
   const blocks = () => f.sm.getBranchMetadata().filter(e => e.customType === "context-prune-chain");
   assert.equal(blocks().length, 1);
   addClosedChains(f); // Fresh eligible work must remain deferred, not piggyback on local revalidation.
-  const project = () => {
+  const project = async () => {
     const request = { sessionId: f.sm.getSessionId(), messages: f.sm.buildSessionProjection().messages,
       api: f.ctx.model.api, maintenance: true };
     f.events.emit(METIS_EVENTS.condenseProject, request);
+    await request.pending;
     return request.messages;
   };
-  assert.equal(project().filter(m => m.metisDerived?.kind === "condense-chain").length, 1);
+  assert.equal((await project()).filter(m => m.metisDerived?.kind === "condense-chain").length, 1);
   for (const level of [89550, 100001]) {
     tokens = level;
     await f.finish(false);
-    const before = project();
+    const before = await project();
     const waiting = () => !!f.sm.getBranch().findLast(e => e.customType === "metis-occ-state").data.capacityWaiting;
     assert.equal(waiting(), tokens > 99500, "soft handoff must not claim hard-capacity takeover");
     for (const boundary of ["session_start", "session_tree"]) {
       await f.emit(boundary);
       await f.emit("agent_settled"); await f.waitMaintenance();
-      assert.deepEqual(project(), before, "published rendering is independent of capacity admission");
+      assert.deepEqual(await project(), before, "published rendering is independent of capacity admission");
       assert.equal(waiting(), tokens > 99500, "restoring a view must preserve the actual capacity state");
       assert.equal(blocks().length, 1, "Native handoff still blocks new chain publication");
     }
