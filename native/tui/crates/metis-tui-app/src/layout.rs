@@ -739,11 +739,9 @@ fn paint_scrollbar(
     let thumb_h = ((viewport_h * track_h) / effective_total).clamp(1, track_h);
     let max_scroll = total_rows.saturating_sub(viewport_h);
     let max_thumb_top = track_h.saturating_sub(thumb_h);
-    let thumb_top = if max_scroll == 0 {
-        max_thumb_top
-    } else {
-        (scroll_top * max_thumb_top) / max_scroll
-    };
+    let thumb_top = (scroll_top * max_thumb_top)
+        .checked_div(max_scroll)
+        .unwrap_or(max_thumb_top);
 
     for dy in 0..track_h {
         let y = area.y + dy as u16;

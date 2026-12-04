@@ -926,7 +926,7 @@ pub fn dib_to_png(
 
     // Many Windows producers leave alpha=0 across all pixels in 32-bit BI_RGB/BI_BITFIELDS DIBs.
     if !any_nonzero_alpha {
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
     }

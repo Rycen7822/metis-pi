@@ -153,11 +153,10 @@ pub fn parse_color_scheme_report(data: &str) -> Option<TerminalColorScheme> {
         if let Some(tail) = rest.strip_prefix("\x1b[?997;1n") {
             last = Some(TerminalColorScheme::Dark);
             rest = tail;
-        } else if let Some(tail) = rest.strip_prefix("\x1b[?997;2n") {
+        } else {
+            let tail = rest.strip_prefix("\x1b[?997;2n")?;
             last = Some(TerminalColorScheme::Light);
             rest = tail;
-        } else {
-            return None;
         }
     }
     last

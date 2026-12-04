@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use metis_tui_render::{CellBuffer, ColorCapability, DiffEmitter, Theme};
 use metis_tui_widgets::*;
+#[cfg(unix)]
 use serde_json::json;
 
 // ===========================================================================
