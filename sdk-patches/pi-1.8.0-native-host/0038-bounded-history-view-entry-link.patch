@@ -1,0 +1,371 @@
+diff --git a/packages/coding-agent/src/core/session-entry-store.ts b/packages/coding-agent/src/core/session-entry-store.ts
+index b4239a4..70e9e56 100644
+--- a/packages/coding-agent/src/core/session-entry-store.ts
++++ b/packages/coding-agent/src/core/session-entry-store.ts
+@@ -113,6 +113,44 @@ export class SessionEntryStore {
+ 		return this.byId.get(id)?.metadata;
+ 	}
+ 
++	/** Serialized UTF-8 line byte length on disk for a persisted record, or undefined if only in memory. */
++	getRawLineByteLength(id: string): number | undefined {
++		return this.byId.get(id)?.location?.length;
++	}
++
++	/**
++	 * Reads a bounded UTF-8 byte slice of a persisted record directly from disk without decoding
++	 * the full JSON line or polluting the hot decoded-entry LRU cache.
++	 */
++	readRawLineSlice(
++		id: string,
++		byteOffset: number,
++		maxBytes: number,
++	): { bytes: Buffer; totalBytes: number; eof: boolean } | undefined {
++		const record = this.byId.get(id);
++		if (!record || !this.path || !record.location) return undefined;
++		this.assertReadableSource();
++		const totalBytes = record.location.length;
++		const start = Math.max(0, Math.min(Math.floor(byteOffset), totalBytes));
++		const limit = Math.max(0, Math.min(Math.floor(maxBytes), totalBytes - start));
++		if (limit === 0) {
++			return { bytes: Buffer.alloc(0), totalBytes, eof: start >= totalBytes };
++		}
++		const bytes = Buffer.allocUnsafe(limit);
++		const fd = openSync(this.path, "r");
++		try {
++			let read = 0;
++			while (read < limit) {
++				const count = readSync(fd, bytes, read, limit - read, record.location.offset + start + read);
++				if (count === 0) throw new Error(`Session entry was truncated: ${id}`);
++				read += count;
++			}
++		} finally {
++			closeSync(fd);
++		}
++		return { bytes, totalBytes, eof: start + limit >= totalBytes };
++	}
++
+ 	getTreeMessagePreview(id: string): SessionTreeMessagePreview | undefined {
+ 		return this.byId.get(id)?.treePreview;
+ 	}
+diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
+index 02565a3..5800f22 100644
+--- a/packages/coding-agent/src/core/session-manager.ts
++++ b/packages/coding-agent/src/core/session-manager.ts
+@@ -66,6 +66,65 @@ import type {
+ 	UsageEntry,
+ } from "./session-types.ts";
+ 
++export type SessionEntryDurability = "memory" | "written" | "synced";
++
++export interface SessionEntryAppendedEvent {
++	entry: SessionEntry;
++	durability: SessionEntryDurability;
++	storeGeneration: number;
++	branchViewEpoch: number;
++}
++
++export type SessionEntryAppendedListener = (event: SessionEntryAppendedEvent) => void;
++
++export interface BoundedHistoryViewSnapshot {
++	sessionId: string;
++	storeGeneration: number;
++	branchViewEpoch: number;
++	leafId: string | null;
++	viewKind: "chat" | "branch" | "tree";
++}
++
++export interface BoundedHistoryPageOptions {
++	viewKind?: "chat" | "branch" | "tree";
++	leafId?: string | null;
++	beforeIndex?: number;
++	maxItems?: number;
++	maxBytes?: number;
++	maxWalkSteps?: number;
++	maxInlineBytes?: number;
++	isVisibleCustomType?: (customType: string) => boolean;
++}
++
++export interface BoundedHistoryPageItem {
++	metadata: SessionEntryMetadata;
++	entry?: SessionEntry;
++	rawBytes: number;
++	oversized: boolean;
++}
++
++export interface BoundedHistoryPageResult {
++	snapshot: BoundedHistoryViewSnapshot;
++	items: BoundedHistoryPageItem[];
++	nextBeforeIndex?: number;
++	hasMoreOlder: boolean;
++	skippedHidden: number;
++	budgetExhausted: boolean;
++}
++
++export interface BoundedBodyPartResult {
++	entryId: string;
++	byteOffset: number;
++	totalBytes: number;
++	text: string;
++	eof: boolean;
++}
++
++const DEFAULT_BOUNDED_PAGE_ITEMS = 64;
++const DEFAULT_BOUNDED_PAGE_BYTES = 128 * 1024;
++const DEFAULT_BOUNDED_WALK_STEPS = 2048;
++const DEFAULT_BOUNDED_INLINE_BYTES = 64 * 1024;
++
+ export type ReadonlySessionManager = Pick<
+ 	SessionManager,
+ 	| "getCwd"
+@@ -91,6 +150,13 @@ export type ReadonlySessionManager = Pick<
+ 	| "getTree"
+ 	| "getTreeSource"
+ 	| "getSessionName"
++	| "getStoreGeneration"
++	| "getBranchViewEpoch"
++	| "getRawLineByteLength"
++	| "readRawLineSlice"
++	| "openHistoryView"
++	| "readHistoryPage"
++	| "readEntryBodyPart"
+ >;
+ 
+ interface SessionProjectionOptions {
+@@ -842,6 +908,9 @@ export class SessionManager {
+ 	private labelsById: Map<string, string> = new Map();
+ 	private labelTimestampsById: Map<string, string> = new Map();
+ 	private leafId: string | null = null;
++	private storeGeneration = 0;
++	private branchViewEpoch = 0;
++	private entryAppendedListeners = new Set<SessionEntryAppendedListener>();
+ 	private restoreContext?: SessionContext;
+ 	private restoreDisplay?: Map<string, SessionEntry>;
+ 
+@@ -928,6 +997,8 @@ export class SessionManager {
+ 			parentSession: options?.parentSession,
+ 		};
+ 		this.store = new SessionEntryStore([header]);
++		this.storeGeneration++;
++		this.branchViewEpoch++;
+ 		this.labelsById.clear();
+ 		this.labelTimestampsById.clear();
+ 		this.leafId = null;
+@@ -945,6 +1016,8 @@ export class SessionManager {
+ 		if (header) {
+ 			this.store = store;
+ 			this.sessionId = header.id;
++			this.storeGeneration++;
++			this.branchViewEpoch++;
+ 			if ((header.version ?? 1) < CURRENT_SESSION_VERSION) {
+ 				const entries = store.getFileEntries();
+ 				migrateToCurrentVersion(entries);
+@@ -980,6 +1053,35 @@ export class SessionManager {
+ 		if (!this.persist || !this.sessionFile) return;
+ 		mkdirSync(dirname(this.sessionFile), { recursive: true });
+ 		this.store.writeToFile(this.sessionFile, "w");
++		this.storeGeneration++;
++	}
++
++	getStoreGeneration(): number {
++		return this.storeGeneration + this.store.projectionEpoch;
++	}
++
++	getBranchViewEpoch(): number {
++		return this.branchViewEpoch;
++	}
++
++	getRawLineByteLength(id: string): number | undefined {
++		return this.store.getRawLineByteLength(id);
++	}
++
++	readRawLineSlice(
++		id: string,
++		byteOffset: number,
++		maxBytes: number,
++	): { bytes: Buffer; totalBytes: number; eof: boolean } | undefined {
++		return this.store.readRawLineSlice(id, byteOffset, maxBytes);
++	}
++
++	/** Subscribe to authoritative post-append notifications emitted only after persistence succeeds. */
++	onEntryAppended(listener: SessionEntryAppendedListener): () => void {
++		this.entryAppendedListeners.add(listener);
++		return () => {
++			this.entryAppendedListeners.delete(listener);
++		};
+ 	}
+ 
+ 	isPersisted(): boolean {
+@@ -1051,6 +1153,20 @@ export class SessionManager {
+ 			this.leafId = previousLeafId;
+ 			throw error;
+ 		}
++		if (entry.type === "compaction" || entry.type === "context_edit") {
++			this.branchViewEpoch++;
++		}
++		if (this.entryAppendedListeners.size > 0) {
++			const event: SessionEntryAppendedEvent = {
++				entry,
++				durability: this.persist && this.flushed ? "written" : "memory",
++				storeGeneration: this.getStoreGeneration(),
++				branchViewEpoch: this.branchViewEpoch,
++			};
++			for (const listener of this.entryAppendedListeners) {
++				listener(event);
++			}
++		}
+ 	}
+ 
+ 	/** Append a message as child of current leaf, then advance leaf. Returns entry id.
+@@ -1653,6 +1769,128 @@ export class SessionManager {
+ 	// Branching
+ 	// =========================================================================
+ 
++	/** Open a bounded read-only history view snapshot without hydrating cold entry bodies. */
++	openHistoryView(options: { viewKind?: "chat" | "branch" | "tree"; leafId?: string | null } = {}): BoundedHistoryViewSnapshot {
++		return {
++			sessionId: this.sessionId,
++			storeGeneration: this.getStoreGeneration(),
++			branchViewEpoch: this.branchViewEpoch,
++			leafId: options.leafId !== undefined ? options.leafId : this.leafId,
++			viewKind: options.viewKind ?? "chat",
++		};
++	}
++
++	/**
++	 * Tail-first doubly-bounded history page reader with hidden-entry walk budget
++	 * and pre-decode byte-size check for cold persisted records.
++	 */
++	readHistoryPage(options: BoundedHistoryPageOptions = {}): BoundedHistoryPageResult {
++		const viewKind = options.viewKind ?? "chat";
++		const snapshot = this.openHistoryView({ viewKind, leafId: options.leafId });
++		const maxItems = Math.min(Math.max(1, options.maxItems ?? DEFAULT_BOUNDED_PAGE_ITEMS), DEFAULT_BOUNDED_PAGE_ITEMS);
++		const maxBytes = Math.min(Math.max(1024, options.maxBytes ?? DEFAULT_BOUNDED_PAGE_BYTES), DEFAULT_BOUNDED_PAGE_BYTES);
++		const maxWalkSteps = Math.max(1, options.maxWalkSteps ?? DEFAULT_BOUNDED_WALK_STEPS);
++		const maxInlineBytes = Math.max(1024, options.maxInlineBytes ?? DEFAULT_BOUNDED_INLINE_BYTES);
++		const isVisibleCustom = options.isVisibleCustomType ?? (() => false);
++
++		const sequence =
++			viewKind === "tree"
++				? this.store.getEntriesMetadata()
++				: viewKind === "branch"
++					? this.branchMetadata(this.store, snapshot.leafId)
++					: selectContextEntries(this.branchMetadata(this.store, snapshot.leafId));
++
++		if (sequence.length === 0) {
++			return { snapshot, items: [], hasMoreOlder: false, skippedHidden: 0, budgetExhausted: false };
++		}
++
++		let idx =
++			options.beforeIndex !== undefined
++				? Math.min(sequence.length - 1, Math.max(-1, options.beforeIndex))
++				: sequence.length - 1;
++		const items: BoundedHistoryPageItem[] = [];
++		let usedBytes = 0;
++		let steps = 0;
++		let skippedHidden = 0;
++		let budgetExhausted = false;
++
++		while (idx >= 0 && items.length < maxItems) {
++			if (steps >= maxWalkSteps) {
++				budgetExhausted = true;
++				break;
++			}
++			steps++;
++			const meta = sequence[idx]!;
++			const visible =
++				viewKind !== "chat" ||
++				(meta.type === "message" && meta.message.role !== "system") ||
++				(meta.type === "compaction" && idx === 0) ||
++				meta.type === "branch_summary" ||
++				(meta.type === "custom_message" && meta.display !== false) ||
++				(meta.type === "custom" && isVisibleCustom(meta.customType));
++			if (!visible) {
++				skippedHidden++;
++				idx--;
++				continue;
++			}
++			const rawBytes = this.store.getRawLineByteLength(meta.id);
++			if (rawBytes !== undefined && rawBytes > maxInlineBytes) {
++				const stubBytes = Buffer.byteLength(JSON.stringify(meta), "utf8");
++				if (items.length > 0 && usedBytes + stubBytes > maxBytes) break;
++				items.push({ metadata: meta, rawBytes, oversized: true });
++				usedBytes += stubBytes;
++				idx--;
++				continue;
++			}
++			const entry = this.store.getEntryForScan(meta.id);
++			const entryBytes = rawBytes ?? Buffer.byteLength(JSON.stringify(entry), "utf8");
++			const oversized = entryBytes > maxInlineBytes;
++			const itemBytes = oversized ? Buffer.byteLength(JSON.stringify(meta), "utf8") : entryBytes;
++			if (items.length > 0 && usedBytes + itemBytes > maxBytes) break;
++			items.push({ metadata: meta, ...(oversized ? {} : { entry }), rawBytes: entryBytes, oversized });
++			usedBytes += itemBytes;
++			idx--;
++			if (usedBytes >= maxBytes) break;
++		}
++
++		items.reverse();
++		return {
++			snapshot,
++			items,
++			...(idx >= 0 ? { nextBeforeIndex: idx } : {}),
++			hasMoreOlder: idx >= 0,
++			skippedHidden,
++			budgetExhausted,
++		};
++	}
++
++	/** Read a bounded UTF-8 slice of an entry without decoding oversized persisted JSONL lines into LRU. */
++	readEntryBodyPart(entryId: string, byteOffset: number, maxBytes: number): BoundedBodyPartResult {
++		const capped = Math.min(Math.max(1, Math.floor(maxBytes)), DEFAULT_BOUNDED_PAGE_BYTES);
++		const rawSlice = this.store.readRawLineSlice(entryId, byteOffset, capped);
++		if (rawSlice) {
++			return {
++				entryId,
++				byteOffset: Math.max(0, Math.min(Math.floor(byteOffset), rawSlice.totalBytes)),
++				totalBytes: rawSlice.totalBytes,
++				text: rawSlice.bytes.toString("utf8"),
++				eof: rawSlice.eof,
++			};
++		}
++		const entry = this.store.getEntryForScan(entryId);
++		if (!entry) throw new Error(`Entry ${entryId} not found`);
++		const serialized = Buffer.from(JSON.stringify(entry), "utf8");
++		const start = Math.max(0, Math.min(Math.floor(byteOffset), serialized.length));
++		const end = Math.min(serialized.length, start + capped);
++		return {
++			entryId,
++			byteOffset: start,
++			totalBytes: serialized.length,
++			text: serialized.subarray(start, end).toString("utf8"),
++			eof: end >= serialized.length,
++		};
++	}
++
+ 	/**
+ 	 * Start a new branch from an earlier entry.
+ 	 * Moves the leaf pointer to the specified entry. The next appendXXX() call
+@@ -1665,6 +1903,7 @@ export class SessionManager {
+ 		}
+ 		this.discardPreparedRestore();
+ 		this.leafId = branchFromId;
++		this.branchViewEpoch++;
+ 	}
+ 
+ 	/**
+@@ -1675,6 +1914,7 @@ export class SessionManager {
+ 	resetLeaf(): void {
+ 		this.discardPreparedRestore();
+ 		this.leafId = null;
++		this.branchViewEpoch++;
+ 	}
+ 
+ 	/**
+@@ -1694,6 +1934,7 @@ export class SessionManager {
+ 		}
+ 		const fromId = this.leafId ?? "root";
+ 		this.leafId = branchFromId;
++		this.branchViewEpoch++;
+ 		const entry: BranchSummaryEntry = {
+ 			type: "branch_summary",
+ 			id: generateId(this.store),

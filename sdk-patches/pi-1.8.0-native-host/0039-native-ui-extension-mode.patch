@@ -1,0 +1,662 @@
+diff --git a/packages/coding-agent/package.json b/packages/coding-agent/package.json
+index 78fda0b..d6780e1 100644
+--- a/packages/coding-agent/package.json
++++ b/packages/coding-agent/package.json
+@@ -16,6 +16,14 @@
+ 			"types": "./dist/index.d.ts",
+ 			"import": "./dist/index.js"
+ 		},
++		"./headless": {
++			"types": "./dist/headless.d.ts",
++			"import": "./dist/headless.js"
++		},
++		"./native-host": {
++			"types": "./dist/modes/native-host/index.d.ts",
++			"import": "./dist/modes/native-host/index.js"
++		},
+ 		"./rpc-entry": {
+ 			"import": "./dist/bundle/rpc-entry.js"
+ 		}
+diff --git a/packages/coding-agent/src/cli/project-trust.ts b/packages/coding-agent/src/cli/project-trust.ts
+index 8bd887e..e5a4c98 100644
+--- a/packages/coding-agent/src/cli/project-trust.ts
++++ b/packages/coding-agent/src/cli/project-trust.ts
+@@ -12,7 +12,7 @@ export function createProjectTrustContext(options: {
+ }): ProjectTrustContext {
+ 	return {
+ 		cwd: options.cwd,
+-		mode: options.mode === "interactive" ? "tui" : options.mode === "native-host" ? "rpc" : options.mode,
++		mode: options.mode === "interactive" ? "tui" : options.mode === "native-host" ? "native-ui" : options.mode,
+ 		hasUI: options.hasUI,
+ 		ui: {
+ 			select: async (title, selectOptions, opts) => {
+diff --git a/packages/coding-agent/src/cli/runtime-bootstrap.ts b/packages/coding-agent/src/cli/runtime-bootstrap.ts
+index 0ea3c45..65114e2 100644
+--- a/packages/coding-agent/src/cli/runtime-bootstrap.ts
++++ b/packages/coding-agent/src/cli/runtime-bootstrap.ts
+@@ -27,8 +27,6 @@ import { assertValidSessionId, SessionManager } from "../core/session-manager.ts
+ import { collectSettingsDiagnostics, deduplicateDiagnostics } from "../core/settings-diagnostics.ts";
+ import { SettingsManager } from "../core/settings-manager.ts";
+ import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../core/trust-manager.ts";
+-import { builtInExtensions } from "../extensions/index.ts";
+-import { runMigrations } from "../migrations.ts";
+ import { isLocalPath, normalizePath, resolvePath } from "../utils/paths.ts";
+ import { type Args, normalizeSessionName } from "./args.ts";
+ import { processFileArguments } from "./file-processor.ts";
+@@ -225,6 +223,8 @@ export interface RuntimeBootstrapOptions {
+ 	appMode: AppMode;
+ 	includeDisplayOnRestore: boolean;
+ 	prompter: BootstrapStartupPrompter;
++	includeBuiltInExtensions?: boolean;
++	runCliMigrations?: boolean;
+ 	extensionFactories?: InlineExtension[];
+ 	onPackageProgress?: (event: ProgressEvent) => void;
+ }
+@@ -250,7 +250,8 @@ export async function bootstrapAgentSessionRuntime(
+ 	const sessionIdError = getSessionIdFlagError(parsed);
+ 	if (sessionIdError) throw new Error(sessionIdError);
+ 
+-	const { migratedAuthProviders: migratedProviders, deprecationWarnings } = runMigrations(cwd);
++	const { migratedAuthProviders: migratedProviders, deprecationWarnings } =
++		options.runCliMigrations === false ? { migratedAuthProviders: [], deprecationWarnings: [] } : (await import("../migrations.ts")).runMigrations(cwd);
+ 	const startupSettingsManager = SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+ 	applyHttpProxySettings(startupSettingsManager.getGlobalSettings().httpProxy);
+ 	configureHttpDispatcher(startupSettingsManager.getHttpIdleTimeoutMs());
+@@ -295,7 +296,9 @@ export async function bootstrapAgentSessionRuntime(
+ 			? sessionCwd
+ 			: undefined;
+ 	const projectTrustByCwd = new Map<string, boolean>();
+-	const extensionFactories = [...builtInExtensions, ...(options.extensionFactories ?? [])];
++	const builtIns =
++		options.includeBuiltInExtensions === false ? [] : (await import("../extensions/index.ts")).builtInExtensions;
++	const extensionFactories = [...builtIns, ...(options.extensionFactories ?? [])];
+ 	const resolvedExtensionPaths = resolveCliPaths(cwd, parsed.extensions);
+ 	const resolvedSkillPaths = resolveCliPaths(cwd, parsed.skills);
+ 	const resolvedPromptTemplatePaths = resolveCliPaths(cwd, parsed.promptTemplates);
+diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+index 9a7e011..7e5c308 100644
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -57,7 +57,6 @@ import {
+ 	resetApiProviders,
+ 	streamSimple,
+ } from "@earendil-works/pi-ai/compat";
+-import { getThemeByName, theme } from "../modes/interactive/theme/theme.ts";
+ import { stripFrontmatter } from "../utils/frontmatter.ts";
+ import { processImage } from "../utils/image-process.ts";
+ import { sleep } from "../utils/sleep.ts";
+@@ -81,8 +80,7 @@ import {
+ 	shouldCompact,
+ } from "./compaction/index.ts";
+ import { DEFAULT_THINKING_LEVEL, THINKING_LEVEL_OPTIONS } from "./defaults.ts";
+-import { exportSessionToHtml, type ToolHtmlRenderer } from "./export-html/index.ts";
+-import { createToolHtmlRenderer } from "./export-html/tool-renderer.ts";
++import type { ToolHtmlRenderer } from "./export-html/index.ts";
+ import {
+ 	type AgentActivityOutcome,
+ 	type BoundaryContextPreview,
+@@ -97,6 +95,7 @@ import {
+ 	type MessageEndEvent,
+ 	type MessageStartEvent,
+ 	type MessageUpdateEvent,
++	type NativeUiCapability,
+ 	type ReplacedSessionContext,
+ 	type SessionBeforeCompactEvent,
+ 	type SessionBeforeCompactResult,
+@@ -318,6 +317,7 @@ export interface AgentSessionConfig {
+ export interface ExtensionBindings {
+ 	uiContext?: ExtensionUIContext;
+ 	mode?: ExtensionMode;
++	uiCapabilities?: readonly NativeUiCapability[];
+ 	commandContextActions?: ExtensionCommandContextActions;
+ 	abortHandler?: () => void;
+ 	shutdownHandler?: ShutdownHandler;
+@@ -518,6 +518,7 @@ export class AgentSession {
+ 	private _sessionStartEvent: SessionStartEvent;
+ 	private _extensionUIContext?: ExtensionUIContext;
+ 	private _extensionMode: ExtensionMode = "print";
++	private _extensionUiCapabilities?: readonly NativeUiCapability[];
+ 	private _extensionCommandContextActions?: ExtensionCommandContextActions;
+ 	private _extensionAbortHandler?: () => void;
+ 	private _extensionShutdownHandler?: ShutdownHandler;
+@@ -3652,6 +3653,9 @@ export class AgentSession {
+ 		if (bindings.mode !== undefined) {
+ 			this._extensionMode = bindings.mode;
+ 		}
++		if (bindings.uiCapabilities !== undefined) {
++			this._extensionUiCapabilities = bindings.uiCapabilities;
++		}
+ 		if (bindings.commandContextActions !== undefined) {
+ 			this._extensionCommandContextActions = bindings.commandContextActions;
+ 		}
+@@ -3725,7 +3729,7 @@ export class AgentSession {
+ 	}
+ 
+ 	private _applyExtensionBindings(runner: ExtensionRunner): void {
+-		runner.setUIContext(this._extensionUIContext, this._extensionMode);
++		runner.setUIContext(this._extensionUIContext, this._extensionMode, this._extensionUiCapabilities);
+ 		runner.bindCommandContext(this._extensionCommandContextActions);
+ 
+ 		this._extensionErrorUnsubscriber?.();
+@@ -4678,6 +4682,13 @@ export class AgentSession {
+ 	 * @returns Path to exported file
+ 	 */
+ 	async exportToHtml(outputPath?: string, options: { themeName?: string } = {}): Promise<string> {
++		const [{ getThemeByName, theme }, { exportSessionToHtml }, { createToolHtmlRenderer }, { withBuiltInRenderers }] =
++			await Promise.all([
++				import("../modes/interactive/theme/theme.ts"),
++				import("./export-html/index.ts"),
++				import("./export-html/tool-renderer.ts"),
++				import("./tools/renderers/index.ts"),
++			]);
+ 		const themeName = [options.themeName, this.settingsManager.getTheme()].find(
+ 			(candidate) => candidate !== undefined && getThemeByName(candidate) !== undefined,
+ 		);
+@@ -4685,7 +4696,10 @@ export class AgentSession {
+ 		// Create tool renderer if we have an extension runner (for custom tool HTML rendering)
+ 		const toolRenderer: ToolHtmlRenderer = createToolHtmlRenderer({
+ 			getToolRenderers: (name) =>
+-				this._extensionRunner.resolveToolRenderers(name, () => this.getToolDefinition(name)),
++				withBuiltInRenderers(
++					name,
++					this._extensionRunner.resolveToolRenderers(name, () => this.getToolDefinition(name)),
++				),
+ 			theme,
+ 			cwd: this.sessionManager.getCwd(),
+ 		});
+diff --git a/packages/coding-agent/src/core/extensions/index.ts b/packages/coding-agent/src/core/extensions/index.ts
+index 840ed99..6de1c2f 100644
+--- a/packages/coding-agent/src/core/extensions/index.ts
++++ b/packages/coding-agent/src/core/extensions/index.ts
+@@ -18,7 +18,7 @@ export type {
+ 	ShutdownHandler,
+ 	SwitchSessionHandler,
+ } from "./runner.ts";
+-export { ExtensionRunner } from "./runner.ts";
++export { ExtensionRunner, setDefaultNoOpTheme } from "./runner.ts";
+ export type {
+ 	AfterProviderResponseEvent,
+ 	AgentActivityOutcome,
+@@ -89,6 +89,7 @@ export type {
+ 	ExtensionFlag,
+ 	ExtensionHandler,
+ 	ExtensionMode,
++	NativeUiCapability,
+ 	// Runtime
+ 	ExtensionRuntime,
+ 	ExtensionShortcut,
+diff --git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
+index 96e388b..41dd06b 100644
+--- a/packages/coding-agent/src/core/extensions/runner.ts
++++ b/packages/coding-agent/src/core/extensions/runner.ts
+@@ -11,7 +11,7 @@ import {
+ 	type ProviderHeaders,
+ } from "@earendil-works/pi-ai";
+ import type { KeyId } from "@earendil-works/pi-tui";
+-import { type Theme, theme } from "../../modes/interactive/theme/theme.ts";
++import type { Theme } from "../../modes/interactive/theme/theme.ts";
+ import type { CacheWarmingAction } from "../cache-warmer.ts";
+ import type { ResourceDiagnostic } from "../diagnostics.ts";
+ import type { KeybindingsConfig } from "../keybindings.ts";
+@@ -66,6 +66,7 @@ import type {
+ 	MessageEndEvent,
+ 	MessageEndEventResult,
+ 	MessageRenderer,
++	NativeUiCapability,
+ 	ProjectTrustContext,
+ 	ProjectTrustEvent,
+ 	ProjectTrustEventResult,
+@@ -329,6 +330,13 @@ export async function emitProjectTrustEvent(
+ 	return { errors };
+ }
+ 
++let defaultNoOpTheme: Theme | undefined;
++
++/** Injects the interactive default theme lazily without coupling core ExtensionRunner to pi-tui. */
++export function setDefaultNoOpTheme(nextTheme: Theme | undefined): void {
++	defaultNoOpTheme = nextTheme;
++}
++
+ const noOpUIContext: ExtensionUIContext = {
+ 	select: async () => undefined,
+ 	confirm: async () => false,
+@@ -353,7 +361,7 @@ const noOpUIContext: ExtensionUIContext = {
+ 	setEditorComponent: () => {},
+ 	getEditorComponent: () => undefined,
+ 	get theme() {
+-		return theme;
++		return defaultNoOpTheme as Theme;
+ 	},
+ 	getAllThemes: () => [],
+ 	getTheme: () => undefined,
+@@ -367,6 +375,7 @@ export class ExtensionRunner {
+ 	private runtime: ExtensionRuntime;
+ 	private uiContext: ExtensionUIContext;
+ 	private mode: ExtensionMode = "print";
++	private uiCapabilities: readonly NativeUiCapability[] | undefined;
+ 	private cwd: string;
+ 	private sessionManager: SessionManager;
+ 	private modelRegistry: ModelRegistry;
+@@ -578,9 +587,14 @@ export class ExtensionRunner {
+ 		this.reloadHandler = async () => {};
+ 	}
+ 
+-	setUIContext(uiContext?: ExtensionUIContext, mode: ExtensionMode = "print"): void {
++	setUIContext(
++		uiContext?: ExtensionUIContext,
++		mode: ExtensionMode = "print",
++		uiCapabilities?: readonly NativeUiCapability[],
++	): void {
+ 		this.uiContext = uiContext ? this.wrapUIPromptContext(uiContext) : noOpUIContext;
+ 		this.mode = mode;
++		this.uiCapabilities = uiCapabilities;
+ 	}
+ 
+ 	private wrapUIPromptContext(ui: ExtensionUIContext): ExtensionUIContext {
+@@ -920,6 +934,10 @@ export class ExtensionRunner {
+ 				runner.assertActive();
+ 				return runner.mode;
+ 			},
++			get uiCapabilities() {
++				runner.assertActive();
++				return runner.uiCapabilities;
++			},
+ 			get hasUI() {
+ 				runner.assertActive();
+ 				return runner.hasUI();
+diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
+index afabbb5..b04f890 100644
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -263,6 +263,9 @@ export interface ExtensionUIContext {
+ 	/** Get the current text from the core input editor. */
+ 	getEditorText(): string;
+ 
++	/** Explicitly request the current editor draft asynchronously (used in mode "native-ui"). */
++	readEditorText?(signal?: AbortSignal): Promise<string | undefined>;
++
+ 	/** Show a multi-line editor for text editing. */
+ 	editor(title: string, prefill?: string): Promise<string | undefined>;
+ 
+@@ -347,14 +350,19 @@ export interface CompactOptions {
+ /**
+  * Context passed to extension event handlers.
+  */
+-export type ExtensionMode = "tui" | "rpc" | "json" | "print";
++export type ExtensionMode = "tui" | "rpc" | "json" | "print" | "native-ui";
++
++/** Structured UI capability names advertised in mode "native-ui". */
++export type NativeUiCapability = "dialogs" | "forms" | "actions" | "completions" | "views";
+ 
+ export interface ExtensionContext {
+ 	/** UI methods for user interaction */
+ 	ui: ExtensionUIContext;
+ 	/** Current run mode. Use "tui" to guard terminal-only UI such as custom components. */
+ 	mode: ExtensionMode;
+-	/** Whether dialog-capable UI is available (true in TUI and RPC modes) */
++	/** Capabilities supported by the active UI host when running in mode "native-ui". */
++	readonly uiCapabilities?: readonly NativeUiCapability[];
++	/** Whether dialog-capable UI is available (true in TUI, native-ui, and RPC modes) */
+ 	hasUI: boolean;
+ 	/** Current working directory */
+ 	cwd: string;
+diff --git a/packages/coding-agent/src/core/resource-loader.ts b/packages/coding-agent/src/core/resource-loader.ts
+index 632ceee..8edd908 100644
+--- a/packages/coding-agent/src/core/resource-loader.ts
++++ b/packages/coding-agent/src/core/resource-loader.ts
+@@ -1,11 +1,33 @@
+ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+ import { basename, dirname, join, resolve, sep } from "node:path";
+-import { detectCapabilities, getTerminalColorMode, type TerminalColorMode } from "@earendil-works/pi-tui";
++import type { TerminalColorMode } from "@earendil-works/pi-tui";
+ import chalk from "chalk";
+ import { APP_NAME, CONFIG_DIR_NAME } from "../config.ts";
+-import { loadThemeFromPath, type Theme } from "../modes/interactive/theme/theme.ts";
++import type { Theme } from "../modes/interactive/theme/theme.ts";
+ import type { ResourceDiagnostic } from "./diagnostics.ts";
+ 
++interface ThemeRuntimeLoader {
++	detectCapabilities: (supportsOsc8: () => boolean) => Record<string, unknown>;
++	getTerminalColorMode: (capabilities: Record<string, unknown>) => TerminalColorMode;
++	loadThemeFromPath: (filePath: string, colorMode: TerminalColorMode) => Theme;
++}
++
++let cachedThemeRuntime: ThemeRuntimeLoader | undefined;
++
++async function ensureThemeRuntime(): Promise<ThemeRuntimeLoader> {
++	if (cachedThemeRuntime) return cachedThemeRuntime;
++	const [tui, themeMod] = await Promise.all([
++		import("@earendil-works/pi-tui"),
++		import("../modes/interactive/theme/theme.ts"),
++	]);
++	cachedThemeRuntime = {
++		detectCapabilities: tui.detectCapabilities as ThemeRuntimeLoader["detectCapabilities"],
++		getTerminalColorMode: tui.getTerminalColorMode as ThemeRuntimeLoader["getTerminalColorMode"],
++		loadThemeFromPath: themeMod.loadThemeFromPath,
++	};
++	return cachedThemeRuntime;
++}
++
+ export type { ResourceCollision, ResourceDiagnostic } from "./diagnostics.ts";
+ 
+ import { canonicalizePath, isLocalPath, isPathWithin, pathsEqual, resolvePath } from "../utils/paths.ts";
+@@ -675,6 +697,9 @@ export class DefaultResourceLoader implements ResourceLoader {
+ 			: this.mergePaths([...cliEnabledThemes, ...enabledThemes], this.additionalThemePaths);
+ 
+ 		this.lastThemePaths = themePaths;
++		if (!(this.noThemes && themePaths.length === 0)) {
++			await ensureThemeRuntime();
++		}
+ 		this.updateThemesFromPaths(themePaths, metadataByPath);
+ 		for (const p of this.additionalThemePaths) {
+ 			const resolved = this.resolveResourcePath(p);
+@@ -938,12 +963,12 @@ export class DefaultResourceLoader implements ResourceLoader {
+ 
+ 	private updateThemesFromPaths(themePaths: string[], metadataByPath?: Map<string, PathMetadata>): void {
+ 		let themesResult: { themes: Theme[]; diagnostics: ResourceDiagnostic[] };
+-		if (this.noThemes && themePaths.length === 0) {
++		if ((this.noThemes && themePaths.length === 0) || !cachedThemeRuntime) {
+ 			themesResult = { themes: [], diagnostics: [] };
+ 		} else {
+ 			// Theme construction only needs trueColor, so skip the unrelated tmux hyperlink probe.
+-			const colorMode = getTerminalColorMode({
+-				...detectCapabilities(() => false),
++			const colorMode = cachedThemeRuntime.getTerminalColorMode({
++				...cachedThemeRuntime.detectCapabilities(() => false),
+ 				...this.settingsManager.getTerminalCapabilityOverrides(),
+ 			});
+ 			const loaded = this.loadThemes(themePaths, false, colorMode);
+@@ -1164,8 +1189,9 @@ export class DefaultResourceLoader implements ResourceLoader {
+ 		diagnostics: ResourceDiagnostic[],
+ 		colorMode: TerminalColorMode,
+ 	): void {
++		if (!cachedThemeRuntime) return;
+ 		try {
+-			themes.push(loadThemeFromPath(filePath, colorMode));
++			themes.push(cachedThemeRuntime.loadThemeFromPath(filePath, colorMode));
+ 		} catch (error) {
+ 			const message = error instanceof Error ? error.message : "failed to load theme";
+ 			diagnostics.push({ type: "warning", message, path: filePath });
+diff --git a/packages/coding-agent/src/core/tools/bash.ts b/packages/coding-agent/src/core/tools/bash.ts
+index 2c4b56f..3743ea0 100644
+--- a/packages/coding-agent/src/core/tools/bash.ts
++++ b/packages/coding-agent/src/core/tools/bash.ts
+@@ -15,10 +15,11 @@ import {
+ } from "../../utils/shell.ts";
+ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+ import { OutputAccumulator, type OutputSnapshot } from "./output-accumulator.ts";
+-import { BASH_UPDATE_THROTTLE_MS, createShellRenderers } from "./renderers/bash.ts";
+ import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
+ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult } from "./truncate.ts";
+ 
++const BASH_UPDATE_THROTTLE_MS = 100;
++
+ const MAX_TIMEOUT_MS = 2_147_483_647;
+ /** Output limit of `structuredContent.output`, which programmatic callers such as codemode scripts receive. */
+ const STRUCTURED_OUTPUT_MAX_BYTES = 1024 * 1024;
+@@ -464,7 +465,6 @@ export function createShellToolDefinition(
+ 				clearUpdateTimer();
+ 			}
+ 		},
+-		...createShellRenderers(config.prompt),
+ 	};
+ }
+ 
+diff --git a/packages/coding-agent/src/core/tools/edit.ts b/packages/coding-agent/src/core/tools/edit.ts
+index 1223ebc..9cd5fbc 100644
+--- a/packages/coding-agent/src/core/tools/edit.ts
++++ b/packages/coding-agent/src/core/tools/edit.ts
+@@ -12,7 +12,7 @@ import {
+ } from "./edit-diff.ts";
+ import { withFileMutationQueue } from "./file-mutation-queue.ts";
+ import { resolveToCwd } from "./path-utils.ts";
+-import { type EditRenderState, editRenderers } from "./renderers/edit.ts";
++import type { EditRenderState } from "./renderers/edit.ts";
+ import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
+ 
+ const replaceEditSchema = Type.Object(
+@@ -212,7 +212,6 @@ export function createEditToolDefinition(
+ 				};
+ 			});
+ 		},
+-		...editRenderers,
+ 	};
+ }
+ 
+diff --git a/packages/coding-agent/src/core/tools/find.ts b/packages/coding-agent/src/core/tools/find.ts
+index 57b7199..3e09b45 100644
+--- a/packages/coding-agent/src/core/tools/find.ts
++++ b/packages/coding-agent/src/core/tools/find.ts
+@@ -6,7 +6,6 @@ import { type Static, Type } from "typebox";
+ import { ensureTool } from "../../utils/tools-manager.ts";
+ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+ import { pathExists, resolveToCwd } from "./path-utils.ts";
+-import { findRenderers } from "./renderers/find.ts";
+ import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
+ import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
+ 
+@@ -359,7 +358,6 @@ export function createFindToolDefinition(
+ 				})();
+ 			});
+ 		},
+-		...findRenderers,
+ 	};
+ }
+ 
+diff --git a/packages/coding-agent/src/core/tools/grep.ts b/packages/coding-agent/src/core/tools/grep.ts
+index defc63b..0bf2444 100644
+--- a/packages/coding-agent/src/core/tools/grep.ts
++++ b/packages/coding-agent/src/core/tools/grep.ts
+@@ -6,7 +6,6 @@ import { type Static, Type } from "typebox";
+ import { ensureTool } from "../../utils/tools-manager.ts";
+ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+ import { resolveToCwd } from "./path-utils.ts";
+-import { grepRenderers } from "./renderers/grep.ts";
+ import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
+ import {
+ 	DEFAULT_MAX_BYTES,
+@@ -328,7 +327,6 @@ export function createGrepToolDefinition(
+ 				})();
+ 			});
+ 		},
+-		...grepRenderers,
+ 	};
+ }
+ 
+diff --git a/packages/coding-agent/src/core/tools/ls.ts b/packages/coding-agent/src/core/tools/ls.ts
+index a06a508..d0c2842 100644
+--- a/packages/coding-agent/src/core/tools/ls.ts
++++ b/packages/coding-agent/src/core/tools/ls.ts
+@@ -3,7 +3,6 @@ import nodePath from "path";
+ import { type Static, Type } from "typebox";
+ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+ import { pathExists, resolveToCwd } from "./path-utils.ts";
+-import { lsRenderers } from "./renderers/ls.ts";
+ import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
+ import { DEFAULT_MAX_BYTES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
+ 
+@@ -166,7 +165,6 @@ export function createLsToolDefinition(
+ 				})();
+ 			});
+ 		},
+-		...lsRenderers,
+ 	};
+ }
+ 
+diff --git a/packages/coding-agent/src/core/tools/read.ts b/packages/coding-agent/src/core/tools/read.ts
+index 01135bb..6716f43 100644
+--- a/packages/coding-agent/src/core/tools/read.ts
++++ b/packages/coding-agent/src/core/tools/read.ts
+@@ -7,7 +7,6 @@ import { processImage } from "../../utils/image-process.ts";
+ import { detectSupportedImageMimeTypeFromFile } from "../../utils/mime.ts";
+ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+ import { resolveReadPathAsync } from "./path-utils.ts";
+-import { readRenderers } from "./renderers/read.ts";
+ import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
+ import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult, truncateHead } from "./truncate.ts";
+ 
+@@ -415,7 +414,6 @@ export function createReadToolDefinition(
+ 				},
+ 			).then((result) => ({ ...result, structuredContent: page ?? toReadOutput(result.content) }));
+ 		},
+-		...readRenderers,
+ 	};
+ }
+ 
+diff --git a/packages/coding-agent/src/core/tools/write.ts b/packages/coding-agent/src/core/tools/write.ts
+index 9e6b296..2cc0b4a 100644
+--- a/packages/coding-agent/src/core/tools/write.ts
++++ b/packages/coding-agent/src/core/tools/write.ts
+@@ -4,7 +4,6 @@ import { type Static, Type } from "typebox";
+ import type { ExtensionContext, ToolDefinition } from "../extensions/types.ts";
+ import { withFileMutationQueue } from "./file-mutation-queue.ts";
+ import { resolveToCwd } from "./path-utils.ts";
+-import { writeRenderers } from "./renderers/write.ts";
+ import { type TypeBoxAgentTool, wrapToolDefinition } from "./tool-definition-wrapper.ts";
+ 
+ const writeSchema = Type.Object({
+@@ -87,7 +86,6 @@ export function createWriteToolDefinition(
+ 				};
+ 			});
+ 		},
+-		...writeRenderers,
+ 	};
+ }
+ 
+diff --git a/packages/coding-agent/src/headless.ts b/packages/coding-agent/src/headless.ts
+new file mode 100644
+index 0000000..f621828
+--- /dev/null
++++ b/packages/coding-agent/src/headless.ts
+@@ -0,0 +1,88 @@
++/**
++ * Headless entry point for @earendil-works/pi-coding-agent.
++ * Exports runtime, session, extension, trust, and native-host bootstrap APIs
++ * without top-level importing @earendil-works/pi-tui or modes/interactive.
++ */
++
++export { type Args, parseArgs } from "./cli/args.ts";
++export {
++	type BootstrapStartupPrompter,
++	bootstrapAgentSessionRuntime,
++	buildSessionOptions,
++	findLocalSessionByExactId,
++	prepareInitialMessage,
++	resolveCliPaths,
++	resolveSessionPath,
++	type RuntimeBootstrapOptions,
++	type RuntimeBootstrapResult,
++} from "./cli/runtime-bootstrap.ts";
++export {
++	CONFIG_DIR_NAME,
++	getAgentDir,
++	getPackageDir,
++	VERSION,
++} from "./config.ts";
++export {
++	AgentSession,
++	type AgentSessionConfig,
++	type AgentSessionEvent,
++	type AgentSessionEventListener,
++	type ExtensionBindings,
++	type PromptOptions,
++	type SessionStats,
++} from "./core/agent-session.ts";
++export {
++	AgentSessionRuntime,
++	type CreateAgentSessionRuntimeFactory,
++	type CreateAgentSessionRuntimeResult,
++	createAgentSessionRuntime,
++} from "./core/agent-session-runtime.ts";
++export {
++	type AgentSessionRuntimeDiagnostic,
++	type AgentSessionServices,
++	type CreateAgentSessionFromServicesOptions,
++	type CreateAgentSessionServicesOptions,
++	createAgentSessionFromServices,
++	createAgentSessionServices,
++} from "./core/agent-session-services.ts";
++export { createEventBus, type EventBus } from "./core/event-bus.ts";
++export {
++	createExtensionRuntime,
++	discoverAndLoadExtensions,
++	ExtensionRunner,
++	type ExtensionContext,
++	type ExtensionMode,
++	type ExtensionUIContext,
++	type InlineExtension,
++	type NativeUiCapability,
++	type ProjectTrustContext,
++} from "./core/extensions/index.ts";
++export { ModelRegistry } from "./core/model-registry.ts";
++export { ModelRuntime } from "./core/model-runtime.ts";
++export { type AppMode, resolveProjectTrusted } from "./core/project-trust.ts";
++export { DefaultResourceLoader, type ResourceLoader } from "./core/resource-loader.ts";
++export {
++	type BoundedBodyPartResult,
++	type BoundedHistoryPageItem,
++	type BoundedHistoryPageOptions,
++	type BoundedHistoryPageResult,
++	type BoundedHistoryViewSnapshot,
++	type ReadonlySessionManager,
++	type SessionEntry,
++	type SessionEntryAppendedEvent,
++	type SessionEntryAppendedListener,
++	type SessionEntryDurability,
++	type SessionEntryMetadata,
++	SessionManager,
++} from "./core/session-manager.ts";
++export { SettingsManager } from "./core/settings-manager.ts";
++export { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
++export async function loadBuiltInExtensions() {
++	const mod = await import("./extensions/index.ts");
++	return mod.builtInExtensions;
++}
++export {
++	bootstrapNativeHostRuntime,
++	type NativeHostBootstrapOptions,
++	type NativeHostBootstrapResult,
++} from "./modes/native-host/index.ts";
+diff --git a/packages/coding-agent/src/modes/interactive/theme/theme.ts b/packages/coding-agent/src/modes/interactive/theme/theme.ts
+index 54be87f..99bc44c 100644
+--- a/packages/coding-agent/src/modes/interactive/theme/theme.ts
++++ b/packages/coding-agent/src/modes/interactive/theme/theme.ts
+@@ -24,6 +24,7 @@ import {
+ } from "@earendil-works/pi-tui";
+ import chalk from "chalk";
+ import { getCustomThemesDir, getThemesDir } from "../../../config.ts";
++import { setDefaultNoOpTheme } from "../../../core/extensions/runner.ts";
+ import type { SourceInfo } from "../../../core/source-info.ts";
+ import { closeWatcher, watchWithErrorHandler } from "../../../utils/fs-watch.ts";
+ import { getHighlightLanguageCount, highlight, supportsLanguage } from "../../../utils/syntax-highlight.ts";
+@@ -666,6 +667,7 @@ function getGlobalTheme(): Theme | undefined {
+ function setGlobalTheme(t: Theme): void {
+ 	(globalThis as Record<symbol, Theme>)[THEME_KEY] = t;
+ 	(globalThis as Record<symbol, Theme>)[THEME_KEY_OLD] = t;
++	setDefaultNoOpTheme(t);
+ }
+ 
+ let currentThemeName: string | undefined;
+diff --git a/packages/coding-agent/src/utils/image-convert.ts b/packages/coding-agent/src/utils/image-convert.ts
+index 6a7c77d..527d0ab 100644
+--- a/packages/coding-agent/src/utils/image-convert.ts
++++ b/packages/coding-agent/src/utils/image-convert.ts
+@@ -1,4 +1,4 @@
+-import { getCapabilities, type ImageTranscoder, setImageTranscoder } from "@earendil-works/pi-tui";
++import type { ImageTranscoder } from "@earendil-works/pi-tui";
+ import { applyExifOrientation } from "./exif-orientation.ts";
+ import { loadPhoton } from "./photon.ts";
+ 
+@@ -76,8 +76,10 @@ let pngTranscoderRegistered = false;
+  * showed text fallbacks; it is not called if the transcoder was already registered or cannot load.
+  */
+ export function ensurePngTranscoder(onRegistered: () => void): void {
+-	if (pngTranscoderRegistered || getCapabilities().images !== "kitty") return;
+-	pngTranscoderLoad ??= loadPngTranscoder().then((transcoder) => {
++	if (pngTranscoderRegistered) return;
++	pngTranscoderLoad ??= import("@earendil-works/pi-tui").then(async ({ getCapabilities, setImageTranscoder }) => {
++		if (getCapabilities().images !== "kitty") return false;
++		const transcoder = await loadPngTranscoder();
+ 		if (!transcoder) return false;
+ 		setImageTranscoder(transcoder);
+ 		pngTranscoderRegistered = true;
