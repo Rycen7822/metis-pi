@@ -1,3 +1,4 @@
+import { createRequire } from "node:module";
 import { StringEnum } from "@earendil-works/pi-ai";
 import {
   getAgentDir,
@@ -5,7 +6,7 @@ import {
   type ExtensionContext,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { Text, truncateToWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import type { Component, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
   METIS_EVENTS,
@@ -91,6 +92,14 @@ const GOAL_COMMAND_COMPLETIONS = [
   { value: "resume", label: "resume", description: "resume the current goal" },
 ];
 
+let cachedPiTui: Pick<typeof import("@earendil-works/pi-tui"), "Text" | "truncateToWidth"> | undefined;
+function loadPiTuiSync() {
+  if (!cachedPiTui) {
+    cachedPiTui = createRequire(import.meta.url)("@earendil-works/pi-tui");
+  }
+  return cachedPiTui!;
+}
+
 class LazyClickableJudgeSummary implements Component {
   private readonly text: string;
   private readonly pad: number;
@@ -104,6 +113,7 @@ class LazyClickableJudgeSummary implements Component {
 
   render(width: number): string[] {
     if (width <= 0) return [];
+    const { truncateToWidth } = loadPiTuiSync();
     const prefix = " ".repeat(Math.max(0, this.pad));
     return [prefix + truncateToWidth(this.text, Math.max(0, width - this.pad), "…")];
   }
@@ -217,14 +227,22 @@ export default function goal(pi: ExtensionAPI): void {
     return initPromise;
   };
 
-  pi.registerMessageRenderer("goal-continuation", (_message, { outputPad }, theme) =>
-    new Text(theme.fg("muted", "Goal continuation"), outputPad, 0));
-  pi.registerMessageRenderer("goal-agent-edit", (_message, { outputPad }, theme) =>
-    new Text(theme.fg("muted", "Goal edit authorized"), outputPad, 0));
-  pi.registerMessageRenderer("goal-agent-resume", (_message, { outputPad }, theme) =>
-    new Text(theme.fg("muted", "Goal resume authorized"), outputPad, 0));
-  pi.registerMessageRenderer("goal-openai-safety-recovery", (_message, { outputPad }, theme) =>
-    new Text(theme.fg("warning", "Goal OpenAI safety recovery"), outputPad, 0));
+  pi.registerMessageRenderer("goal-continuation", (_message, { outputPad }, theme) => {
+    const { Text } = loadPiTuiSync();
+    return new Text(theme.fg("muted", "Goal continuation"), outputPad, 0);
+  });
+  pi.registerMessageRenderer("goal-agent-edit", (_message, { outputPad }, theme) => {
+    const { Text } = loadPiTuiSync();
+    return new Text(theme.fg("muted", "Goal edit authorized"), outputPad, 0);
+  });
+  pi.registerMessageRenderer("goal-agent-resume", (_message, { outputPad }, theme) => {
+    const { Text } = loadPiTuiSync();
+    return new Text(theme.fg("muted", "Goal resume authorized"), outputPad, 0);
+  });
+  pi.registerMessageRenderer("goal-openai-safety-recovery", (_message, { outputPad }, theme) => {
+    const { Text } = loadPiTuiSync();
+    return new Text(theme.fg("warning", "Goal OpenAI safety recovery"), outputPad, 0);
+  });
   pi.registerMessageRenderer("goal-judge-summary", (message, { outputPad }, theme) => {
     const details = (message.details ?? {}) as { turnId?: string; verdict?: string; summaryLine?: string };
     const line = details.summaryLine ?? (typeof message.content === "string" ? message.content : "Goal Judge");

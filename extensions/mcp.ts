@@ -2,6 +2,14 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ToolDefinit
 import { mcpEnabled, mcpNamespace, readMcpConfiguration, type McpConfiguration } from "../src/mcp/config.ts";
 import type { McpServerSession } from "../src/mcp/session.ts";
 import { commandChoices } from "../src/command-completions.ts";
+import {
+  MCP_BRIDGE_ID,
+  McpPanelBridge,
+  getNativeBridgeRegistry,
+  isNativeUiMode,
+  type McpServerConnectionStatus,
+  type McpServerPanelItem,
+} from "../src/tui-host/metis-bridges/index.ts";
 
 export default function mcp(pi: ExtensionAPI) {
   const agentDir = getAgentDir();
@@ -22,6 +30,52 @@ export default function mcp(pi: ExtensionAPI) {
   let config: McpConfiguration | undefined;
   const warnings = new Set<string>();
   let runtime: Awaited<ReturnType<typeof load>>;
+  let nativeMcpBridge: McpPanelBridge | undefined;
+
+  function toPanelStatus(server: McpServerSession): McpServerConnectionStatus {
+    const raw = String(server.state);
+    if (raw === "connected" || raw === "ready") return "connected";
+    if (raw === "connecting" || raw === "discovering") return "connecting";
+    if (raw === "auth-required" || raw === "auth_required") return "auth_required";
+    if (raw === "error" || raw === "failed" || server.error) return "error";
+    return "disconnected";
+  }
+
+  function listPanelServers(): McpServerPanelItem[] {
+    return [...servers.values()].map((server) => ({
+      name: server.entry.name,
+      transport: "url" in server.entry.config ? "http" : "stdio",
+      status: toPanelStatus(server),
+      enabled: server.entry.config.enabled !== false,
+      toolsCount: server.catalog.tools.length,
+      cached: server.cached,
+      ...(server.error ? { error: server.error } : {}),
+      supportsAuth: "url" in server.entry.config,
+    }));
+  }
+
+  function ensureNativeMcpBridge(ctx: ExtensionContext): McpPanelBridge | undefined {
+    if (!isNativeUiMode(ctx)) return undefined;
+    const registry = getNativeBridgeRegistry(ctx.ui);
+    let bridge = registry?.get<McpPanelBridge>(MCP_BRIDGE_ID) ?? nativeMcpBridge;
+    if (!bridge) {
+      bridge = new McpPanelBridge();
+      registry?.register(bridge);
+    }
+    nativeMcpBridge = bridge;
+    bridge.setController({
+      listServers: () => listPanelServers(),
+      getErrors: () => config?.errors ?? [],
+      reconnect: async (serverName) => {
+        const selected = [...servers.values()].filter((s) => !serverName || s.entry.name === serverName);
+        await Promise.all(selected.map((s) => s.refresh().catch(() => {})));
+      },
+      reload: async () => {
+        await reset(current);
+      },
+    });
+    return bridge;
+  }
   async function load() {
     const [session, catalog, tools] = await Promise.all([
       import("../src/mcp/session.ts"),
@@ -95,6 +149,9 @@ export default function mcp(pi: ExtensionAPI) {
       servers.set(entry.name, server);
     }
     sync();
+    if (isNativeUiMode(ctx)) {
+      void ensureNativeMcpBridge(ctx)?.refresh();
+    }
     const pending = [...servers.values()].map(server => {
       const { promise, resolve: done } = Promise.withResolvers<void>();
       ready.set(server.entry.name, promise);
@@ -153,6 +210,8 @@ export default function mcp(pi: ExtensionAPI) {
   });
   pi.on("session_shutdown", async () => {
     generation++;
+    nativeMcpBridge?.onSessionTransition("session_shutdown");
+    nativeMcpBridge = undefined;
     await Promise.allSettled([...servers.values()].map((server) => server.shutdown()));
     servers.clear();
     ready.clear();
@@ -165,6 +224,10 @@ export default function mcp(pi: ExtensionAPI) {
     async handler(args, ctx) {
       current = ctx;
       const [action, name] = args.trim().split(/\s+/);
+      if (!action && isNativeUiMode(ctx)) {
+        await ensureNativeMcpBridge(ctx)?.open();
+        return;
+      }
       if (action === "reload") await reset(ctx);
       else if (action === "refresh") {
         const selected = [...servers.values()].filter((server) => !name || server.entry.name === name);

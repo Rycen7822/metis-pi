@@ -1,4 +1,4 @@
-import { Text } from "@earendil-works/pi-tui";
+import { createRequire } from "node:module";
 import { Type, type TProperties, type TObject, type Static } from "typebox";
 import {
   createEditToolDefinition,
@@ -14,6 +14,14 @@ import { lazyModule } from "../src/lazy-extension.ts";
 const loadActionFusion = lazyModule(() => import("../src/execution/action-fusion.ts"));
 const loadActionFusionCommand = lazyModule(() => import("../src/execution/action-fusion-command.ts"));
 const loadFileDiff = lazyModule(() => import("../src/file-changes/diff.ts"));
+
+let cachedPiTuiText: (typeof import("@earendil-works/pi-tui"))["Text"] | undefined;
+function loadTextSync() {
+  if (!cachedPiTuiText) {
+    cachedPiTuiText = (createRequire(import.meta.url)("@earendil-works/pi-tui") as typeof import("@earendil-works/pi-tui")).Text;
+  }
+  return cachedPiTuiText;
+}
 
 const THEN_RUN_SCHEMA = Type.Optional(
   Type.Object(
@@ -77,6 +85,7 @@ function wrapNative<P extends TProperties, D, S>(base: ToolDefinition<TObject<P>
     renderCall: (args, theme, context) => base.renderCall!(args as Static<TObject<P>>, theme, context as never),
     renderResult: (result, options, theme, context) => {
       if (result.details && typeof result.details === "object" && "metisActionFusion" in result.details) {
+        const Text = loadTextSync();
         return new Text(result.content.filter(b => b.type === "text").map(b => b.text).join("\n"), 0, 0);
       }
       return base.renderResult!(result as never, options, theme, context as never);

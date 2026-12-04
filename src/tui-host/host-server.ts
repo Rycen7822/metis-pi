@@ -2,6 +2,12 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { type HistorySessionSource, HistoryViewService } from "./history-view.ts";
 import {
+	METIS_BRIDGE_REGISTRY_SYMBOL,
+	MetisBridgeRegistry,
+	acquireNativeUiHostLease,
+	type MetisBridge,
+} from "./metis-bridges/index.ts";
+import {
 	NATIVE_UI_CAPABILITIES,
 	type NativeExtensionUIContext,
 	NativeUiController,
@@ -175,6 +181,7 @@ export interface NativeHostServerOptions {
 	maxWalkSteps?: number;
 	maxInlineEntryBytes?: number;
 	isVisibleCustomType?: (customType: string) => boolean;
+	bridges?: readonly MetisBridge[];
 }
 
 interface PendingBootDecision {
@@ -247,6 +254,7 @@ export class NativeHostServer {
 	readonly bootId: string;
 	readonly limits: WireLimits;
 	readonly uiController: NativeUiController;
+	readonly bridges: MetisBridgeRegistry;
 
 	private readonly release: string;
 	private readonly transport: NativeHostTransport;
@@ -277,8 +285,10 @@ export class NativeHostServer {
 	private historyView: HistoryViewService | undefined;
 	private unsubscribeSession: (() => void) | undefined;
 	private unsubscribeEntryLink: (() => void) | undefined;
+	private readonly releaseNativeHostLease: () => void;
 
 	constructor(options: NativeHostServerOptions) {
+		this.releaseNativeHostLease = acquireNativeUiHostLease();
 		this.connectionId = `conn-${randomUUID()}`;
 		this.bootId = `boot-${randomUUID()}`;
 		this.release = options.release;
@@ -313,6 +323,23 @@ export class NativeHostServer {
 			sendViewClose: (viewId, reason) =>
 				this.emit("control", "view.close", { viewId, ...(reason !== undefined ? { reason } : {}) }),
 		});
+		this.bridges = new MetisBridgeRegistry({
+			ui: this.uiController.context,
+			getViewGeneration: (viewId) => this.uiController.getViewGeneration(viewId),
+			getSessionEpoch: () => this.sessionEpoch,
+			setWorking: (visible, message, hiddenThinkingLabel) =>
+				this.uiController.setWorkingState(visible, message, hiddenThinkingLabel),
+			emitStreamStarted: (payload) => this.emit("data", "run.started", payload),
+			emitBlockDelta: (payload) => this.emit("data", "block.delta", payload),
+			emitToolStarted: (payload) => this.emit("data", "tool.started", payload),
+			emitToolPreview: (payload) => this.emit("data", "tool.preview", payload),
+			emitToolFinished: (payload) => this.emit("data", "tool.finished", payload),
+			emitRunSettled: (payload) => this.emit("control", "run.settled", payload),
+		});
+		this.uiController.attachBridgeRegistry(METIS_BRIDGE_REGISTRY_SYMBOL, this.bridges);
+		for (const bridge of options.bridges ?? []) {
+			this.bridges.register(bridge);
+		}
 
 		// Attach IPC reader/cancel/disconnect callbacks IMMEDIATELY before any bootstrap or session_start hook.
 		this.attachTransport();
@@ -485,9 +512,11 @@ export class NativeHostServer {
 			}
 			case "op.cancel": {
 				const p = env.payload as OpCancelPayload;
+				const reason = p.reason ?? "cancelled";
 				const controller = this.inflightRequests.get(p.targetRequestId);
-				controller?.abort(new Error(p.reason ?? "cancelled"));
-				if (env.id) this.sendResponse(env.id, true, { cancelled: controller !== undefined });
+				controller?.abort(new Error(reason));
+				const bridgeCancelled = await this.bridges.cancelOp(p.targetRequestId, reason);
+				if (env.id) this.sendResponse(env.id, true, { cancelled: controller !== undefined || bridgeCancelled });
 				return;
 			}
 			case "turn.abort": {
@@ -532,8 +561,12 @@ export class NativeHostServer {
 			await this.dispatchSessionRequest(env, controller.signal);
 		} catch (error) {
 			if (requestId) {
+				const explicitCode =
+					error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+						? (error as { code: string }).code
+						: undefined;
 				this.sendResponse(requestId, false, undefined, {
-					code: controller.signal.aborted ? "CANCELLED" : "HOST_ERROR",
+					code: controller.signal.aborted ? "CANCELLED" : (explicitCode ?? "HOST_ERROR"),
 					message: error instanceof Error ? error.message : String(error),
 				});
 			}
@@ -890,14 +923,18 @@ export class NativeHostServer {
 					);
 					return;
 				}
-				const result =
-					(await session.queryCompletions?.(query, signal)) ?? {
-						draftRev: query.draftRev,
-						coordUnit: query.coordUnit,
-						replaceStart: query.cursor,
-						replaceEnd: query.cursor,
-						items: [],
-					};
+				const fallback = session.queryCompletions
+					? (q: CompletionQueryPayload, sig: AbortSignal) => session.queryCompletions!(q, sig)
+					: undefined;
+				const result = this.bridges.hasCompletionProviders()
+					? await this.bridges.queryCompletions(query, signal, fallback)
+					: (await fallback?.(query, signal)) ?? {
+							draftRev: query.draftRev,
+							coordUnit: query.coordUnit,
+							replaceStart: query.cursor,
+							replaceEnd: query.cursor,
+							items: [],
+						};
 				this.emit("control", "completion.result", result, env.id);
 				return;
 			}
@@ -909,13 +946,18 @@ export class NativeHostServer {
 			case "session.reload": {
 				await this.runSerializedSwitch(async () => {
 					this.uiController.cancelAllPending(`session_transition:${env.type}`);
+					await this.bridges.onSessionTransition(`session_transition:${env.type}`);
 					const result = await session.handleControlOp?.(env.type, env.payload, signal);
 					if (env.id) this.sendResponse(env.id, true, result);
 				});
 				return;
 			}
 			case "action": {
-				const result = await session.handleControlOp?.("action", env.payload as ActionPayload, signal);
+				const action = env.payload as ActionPayload;
+				const dispatched = await this.bridges.dispatchAction(action, signal);
+				const result = dispatched.handled
+					? dispatched.result
+					: await session.handleControlOp?.("action", action, signal);
 				if (env.id) this.sendResponse(env.id, true, result);
 				return;
 			}
@@ -953,6 +995,7 @@ export class NativeHostServer {
 		}
 		this.pendingBootDecisions.clear();
 		this.uiController.cancelAllPending(reason);
+		await this.bridges.dispose(reason);
 
 		for (const controller of this.inflightRequests.values()) {
 			controller.abort(new Error(reason));
@@ -977,7 +1020,11 @@ export class NativeHostServer {
 		try {
 			await this.session?.dispose?.();
 		} finally {
-			await this.transport.close(reason);
+			try {
+				await this.transport.close(reason);
+			} finally {
+				this.releaseNativeHostLease();
+			}
 		}
 	}
 }

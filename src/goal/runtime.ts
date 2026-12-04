@@ -7,9 +7,9 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import { StringEnum, type Api, type Model } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import { Text, matchesKey } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import {
   METIS_EVENTS, METIS_STATUS_IDS, isGoalJudgeOpenRequest, isGoalProjectRequest, isGoalSnapshotRequest,
@@ -39,7 +39,30 @@ import {
   type Goal, type GoalContract, type GoalControlAction, type GoalGateMode, type GoalStatus,
   type GoalWaitBarrier,
 } from "./state.ts";
-import { ClickableJudgeSummary, type GoalPopup } from "./view.ts";
+import type { GoalPopup } from "./view.ts";
+import {
+  GOAL_BRIDGE_ID,
+  GoalBridge,
+  buildGoalJudgeSummaryActionMeta,
+  getNativeBridgeRegistry,
+  isNativeUiMode,
+} from "../tui-host/metis-bridges/index.ts";
+
+let cachedGoalPiTui: Pick<typeof import("@earendil-works/pi-tui"), "Text" | "matchesKey"> | undefined;
+function loadGoalPiTuiSync() {
+  if (!cachedGoalPiTui) {
+    cachedGoalPiTui = createRequire(import.meta.url)("@earendil-works/pi-tui");
+  }
+  return cachedGoalPiTui!;
+}
+
+let cachedClickableJudgeSummary: (typeof import("./view.ts"))["ClickableJudgeSummary"] | undefined;
+function loadClickableJudgeSummarySync() {
+  if (!cachedClickableJudgeSummary) {
+    cachedClickableJudgeSummary = (createRequire(import.meta.url)("./view.ts") as typeof import("./view.ts")).ClickableJudgeSummary;
+  }
+  return cachedClickableJudgeSummary;
+}
 
 const STATE_TYPE = "goal";
 const UI_MESSAGE_TYPE = "goal-ui";
@@ -287,20 +310,29 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       judge: { ...baseConfig.judge, ...(options.configOverride?.judge ?? {}) },
     };
 
-    pi.registerMessageRenderer(CONTINUATION_MESSAGE_TYPE, (_message, { outputPad }, theme) =>
-      new Text(theme.fg("muted", "Goal continue"), outputPad, 0));
-    pi.registerMessageRenderer(EDIT_AUTHORIZATION_MESSAGE_TYPE, (_message, { outputPad }, theme) =>
-      new Text(theme.fg("muted", "Goal agent edit authorized (once)"), outputPad, 0));
-    pi.registerMessageRenderer(RESUME_AUTHORIZATION_MESSAGE_TYPE, (_message, { outputPad }, theme) =>
-      new Text(theme.fg("muted", "Goal agent resume authorized (this turn only)"), outputPad, 0));
-    pi.registerMessageRenderer(SAFETY_RECOVERY_MESSAGE_TYPE, (_message, { outputPad }, theme) =>
-      new Text(theme.fg("warning", "Goal OpenAI safety recovery"), outputPad, 0));
+    pi.registerMessageRenderer(CONTINUATION_MESSAGE_TYPE, (_message, { outputPad }, theme) => {
+      const { Text } = loadGoalPiTuiSync();
+      return new Text(theme.fg("muted", "Goal continue"), outputPad, 0);
+    });
+    pi.registerMessageRenderer(EDIT_AUTHORIZATION_MESSAGE_TYPE, (_message, { outputPad }, theme) => {
+      const { Text } = loadGoalPiTuiSync();
+      return new Text(theme.fg("muted", "Goal agent edit authorized (once)"), outputPad, 0);
+    });
+    pi.registerMessageRenderer(RESUME_AUTHORIZATION_MESSAGE_TYPE, (_message, { outputPad }, theme) => {
+      const { Text } = loadGoalPiTuiSync();
+      return new Text(theme.fg("muted", "Goal agent resume authorized (this turn only)"), outputPad, 0);
+    });
+    pi.registerMessageRenderer(SAFETY_RECOVERY_MESSAGE_TYPE, (_message, { outputPad }, theme) => {
+      const { Text } = loadGoalPiTuiSync();
+      return new Text(theme.fg("warning", "Goal OpenAI safety recovery"), outputPad, 0);
+    });
     pi.registerMessageRenderer(JUDGE_SUMMARY_MESSAGE_TYPE, (message, { outputPad }, theme) => {
       const details = (message.details ?? {}) as { turnId?: string; verdict?: string; summaryLine?: string };
       const line = details.summaryLine ?? (typeof message.content === "string" ? message.content : "Goal Judge");
       const color = details.verdict === "done" ? "success"
         : details.verdict === "blocked" || details.verdict === "paused" ? "warning"
           : "muted";
+      const ClickableJudgeSummary = loadClickableJudgeSummarySync();
       return new ClickableJudgeSummary(theme.fg(color, line), outputPad, () => {
         pi.events.emit(METIS_EVENTS.goalJudgeOpen, { turnId: details.turnId });
       });
@@ -328,6 +360,61 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     let judgeAbort: AbortController | undefined;
     let judgeAbortReason: "escape" | "input" | undefined;
     let gateAbort: AbortController | undefined;
+    let nativeGoalBridge: GoalBridge | undefined;
+
+    function ensureNativeGoalBridge(ctx: ExtensionContext | undefined): GoalBridge | undefined {
+      if (!ctx || !isNativeUiMode(ctx)) return undefined;
+      const registry = getNativeBridgeRegistry(ctx.ui);
+      let bridge = registry?.get<GoalBridge>(GOAL_BRIDGE_ID) ?? nativeGoalBridge;
+      if (!bridge) {
+        bridge = new GoalBridge();
+        registry?.register(bridge);
+      }
+      nativeGoalBridge = bridge;
+      bridge.setController({
+        getGoalSnapshot: () => {
+          const snap = state.snapshot();
+          if (!snap) return null;
+          const lastTurn = judgeStream.allTurns.at(-1);
+          return {
+            id: snap.id,
+            objective: snap.objective,
+            status: snap.status,
+            elapsedSeconds: snap.timeUsedSeconds,
+            tokenBudget: snap.tokenBudget,
+            tokensUsed: snap.tokensUsed,
+            gates: snap.gates?.map((g) => ({ command: g.command, mode: g.mode })),
+            plan: planStore.current(snap.id),
+            contract: snap.contract,
+            waitBarrier: snap.waitBarrier,
+            ...(lastTurn
+              ? {
+                  lastJudgeSummary: buildGoalJudgeSummaryActionMeta({
+                    turnId: lastTurn.id,
+                    verdict: lastTurn.verdict.verdict,
+                    summaryLine: formatJudgeCompactLine(lastTurn),
+                  }),
+                }
+              : {}),
+          };
+        },
+        getJudgeTurns: () =>
+          judgeStream.allTurns.map((t) => ({
+            turnId: t.id,
+            timestamp: typeof t.timestamp === "number" ? new Date(t.timestamp).toISOString() : undefined,
+            verdict: t.verdict.verdict,
+            summaryLine: formatJudgeCompactLine(t),
+            reasoning: t.verdict.reason,
+          })),
+        getJudgeArchivePath: () => {
+          const goal = state.current;
+          return goal ? judgeArchivePath(getAgentDir(), ctx.sessionManager.getSessionId(), goal.id) : undefined;
+        },
+        controlGoal: (action) => controlGoal(action, ctx),
+        saveObjective: (objective) => editGoal(objective, ctx),
+      });
+      return bridge;
+    }
     let gateVersion = 0;
     const pendingNestedMeta = new Map<string, {
       completedCount: number;
@@ -568,7 +655,12 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     });
 
     async function openGoalPopup(ctx = goalCtx): Promise<void> {
-      if (ctx?.mode !== "tui" || !ctx.hasUI || !state.current || viewAbort) return;
+      if (!ctx || !ctx.hasUI || !state.current) return;
+      if (isNativeUiMode(ctx)) {
+        ensureNativeGoalBridge(ctx)?.openGoalView();
+        return;
+      }
+      if (ctx.mode !== "tui" || viewAbort) return;
       const controller = new AbortController();
       viewAbort = controller;
       const goalId = state.current.id;
@@ -602,7 +694,12 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     }
 
     async function openJudgeViewer(ctx = goalCtx, selectedTurnId?: string): Promise<void> {
-      if (ctx?.mode !== "tui" || !ctx.hasUI || judgeViewAbort) return;
+      if (!ctx || !ctx.hasUI) return;
+      if (isNativeUiMode(ctx)) {
+        ensureNativeGoalBridge(ctx)?.openJudgeView(selectedTurnId);
+        return;
+      }
+      if (ctx.mode !== "tui" || judgeViewAbort) return;
       const controller = new AbortController();
       judgeViewAbort = controller;
       try {
@@ -713,32 +810,35 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       if (!ctx.hasUI) return;
       const goal = state.snapshot();
       popup?.update(goal);
+      nativeGoalBridge?.syncViews();
       if (!goal || goal.status !== "active") syncStatusTimer(false);
       if (!goal) {
         ctx.ui.setStatus(METIS_STATUS_IDS.goal, undefined);
         return;
       }
       const theme = ctx.ui.theme;
+      const fg = (role: Parameters<ExtensionContext["ui"]["theme"]["fg"]>[0], text: string) =>
+        typeof theme?.fg === "function" ? theme.fg(role, text) : text;
       if (judgeRunning) {
-        ctx.ui.setStatus(METIS_STATUS_IDS.goal, theme.fg("accent", "Judging goal…"));
+        ctx.ui.setStatus(METIS_STATUS_IDS.goal, fg("accent", "Judging goal…"));
         return;
       }
       if (goal.status === "active") {
         if (parkedSubagentCount > 0) {
-          ctx.ui.setStatus(METIS_STATUS_IDS.goal, theme.fg("muted", `Goal waiting (${parkedSubagentCount} subagent(s))`));
+          ctx.ui.setStatus(METIS_STATUS_IDS.goal, fg("muted", `Goal waiting (${parkedSubagentCount} subagent(s))`));
           syncStatusTimer(true);
           return;
         }
         if (goal.waitBarrier) {
           const left = Math.max(0, Math.ceil((goal.waitBarrier.untilMs - Date.now()) / 1000));
-          ctx.ui.setStatus(METIS_STATUS_IDS.goal, theme.fg("muted", `Goal waiting (${formatElapsedSeconds(left)} left; /goal unwait)`));
+          ctx.ui.setStatus(METIS_STATUS_IDS.goal, fg("muted", `Goal waiting (${formatElapsedSeconds(left)} left; /goal unwait)`));
           syncStatusTimer(true);
           return;
         }
         const usage = goal.tokenBudget === undefined
           ? ` (${formatElapsedSeconds(goal.timeUsedSeconds)})`
           : ` (${formatTokensCompact(goal.tokensUsed)} / ${formatTokensCompact(goal.tokenBudget)})`;
-        ctx.ui.setStatus(METIS_STATUS_IDS.goal, theme.fg("accent", `Pursuing goal${usage}`));
+        ctx.ui.setStatus(METIS_STATUS_IDS.goal, fg("accent", `Pursuing goal${usage}`));
         syncStatusTimer(true);
         return;
       }
@@ -749,7 +849,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         budgetLimited: "Goal budget reached",
         complete: "Goal complete",
       };
-      ctx.ui.setStatus(METIS_STATUS_IDS.goal, theme.fg(goal.status === "complete" ? "success" : "warning", labels[goal.status]));
+      ctx.ui.setStatus(METIS_STATUS_IDS.goal, fg(goal.status === "complete" ? "success" : "warning", labels[goal.status]));
     }
 
     function showGoalMessage(content: string): void {
@@ -758,6 +858,11 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
 
     function emitJudgeSummaryMessage(record: JudgeTurnRecord): void {
       const summaryLine = formatJudgeCompactLine(record);
+      const actionMeta = buildGoalJudgeSummaryActionMeta({
+        turnId: record.id,
+        verdict: record.verdict.verdict,
+        summaryLine,
+      });
       pi.sendMessage({
         customType: JUDGE_SUMMARY_MESSAGE_TYPE,
         content: summaryLine,
@@ -767,6 +872,8 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           turnId: record.id,
           verdict: record.verdict.verdict,
           summaryLine,
+          clickable: actionMeta.clickable,
+          action: actionMeta.action,
         },
       }, { triggerTurn: false });
     }
@@ -939,6 +1046,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         ? restoreJudgeStream(customEntries, state.current.id, state.current.revision)
         : { turns: [], allTurns: [] };
       syncUpdatePlanVisibility();
+      if (isNativeUiMode(ctx)) ensureNativeGoalBridge(ctx);
       updateStatus(ctx);
       if (state.current?.status === "active" && state.current.waitBarrier) {
         armWaitBarrierTimer(ctx, state.current.waitBarrier);
@@ -958,6 +1066,8 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       if (event.reason === "manual" && nextContinuation === "fresh") controlGoal("pause", ctx);
     });
     pi.on("session_shutdown", async () => {
+      nativeGoalBridge?.onSessionTransition("session_shutdown");
+      nativeGoalBridge = undefined;
       resetRuntimeState();
       goalCtx = undefined;
       stopGoalOpen();
@@ -1201,8 +1311,12 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       let cancelledByUser = false;
       const onHostAbort = () => { cancelledByUser = true; ac.abort(); };
       externalAbortSignal?.addEventListener("abort", onHostAbort, { once: true });
-      const offTerminalInput = ctx.hasUI && typeof ctx.ui.onTerminalInput === "function"
+      const nativeOp = isNativeUiMode(ctx)
+        ? ensureNativeGoalBridge(ctx)?.beginGateOperation(ac)
+        : undefined;
+      const offTerminalInput = !isNativeUiMode(ctx) && ctx.hasUI && typeof ctx.ui.onTerminalInput === "function"
         ? ctx.ui.onTerminalInput(data => {
+            const { matchesKey } = loadGoalPiTuiSync();
             if (matchesKey(data, "escape") || data === "\x1b") {
               cancelledByUser = true;
               ac.abort();
@@ -1215,6 +1329,8 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       try {
         run = await runQualityGates(gates, mode, cwd, ac.signal);
       } finally {
+        if (nativeOp?.cancelledByUser()) cancelledByUser = true;
+        nativeOp?.finish();
         offTerminalInput?.();
         externalAbortSignal?.removeEventListener("abort", onHostAbort);
         if (gateAbort === ac) gateAbort = undefined;
@@ -1528,8 +1644,12 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       const onHostAbort = () => abortRunningJudge("escape");
       if (externalAbortSignal?.aborted) abortRunningJudge("escape");
       else externalAbortSignal?.addEventListener("abort", onHostAbort, { once: true });
-      const offTerminalInput = ctx.hasUI && typeof ctx.ui.onTerminalInput === "function"
+      const nativeJudgeOp = isNativeUiMode(ctx)
+        ? ensureNativeGoalBridge(ctx)?.beginJudgeOperation(ac, () => abortRunningJudge("escape"))
+        : undefined;
+      const offTerminalInput = !isNativeUiMode(ctx) && ctx.hasUI && typeof ctx.ui.onTerminalInput === "function"
         ? ctx.ui.onTerminalInput(data => {
+            const { matchesKey } = loadGoalPiTuiSync();
             if (matchesKey(data, "escape") || data === "\x1b") {
               abortRunningJudge("escape");
               return { consume: true };
@@ -1573,6 +1693,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           signal: ac.signal,
         });
       } finally {
+        nativeJudgeOp?.finish();
         offTerminalInput?.();
         externalAbortSignal?.removeEventListener("abort", onHostAbort);
         if (judgeAbort === ac) judgeAbort = undefined;
@@ -1826,7 +1947,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           return;
         }
         if (!trimmed) {
-          if (ctx.mode === "tui" && ctx.hasUI && state.current) { await openGoalPopup(ctx); return; }
+          if ((ctx.mode === "tui" || isNativeUiMode(ctx)) && ctx.hasUI && state.current) { await openGoalPopup(ctx); return; }
           const snapshot = state.snapshot();
           showGoalMessage(snapshot ? goalSummary(snapshot, currentPlanSummary()) : "Usage: /goal <objective>\n\nNo goal is currently set.");
           updateStatus(ctx);
@@ -1842,7 +1963,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         }
 
         if (command === "judge") {
-          if (ctx.mode === "tui" && ctx.hasUI) { await openJudgeViewer(ctx); return; }
+          if ((ctx.mode === "tui" || isNativeUiMode(ctx)) && ctx.hasUI) { await openJudgeViewer(ctx); return; }
           const last = judgeStream.allTurns.at(-1);
           showGoalMessage(last ? formatJudgeCompactLine(last) : "No Judge evaluations recorded for this Goal yet.");
           return;
