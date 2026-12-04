@@ -3,6 +3,7 @@ mod bpe;
 mod condense_blob;
 mod condense_engine;
 mod condense_index;
+mod condense_legacy;
 mod git_changes;
 mod git_exec;
 mod ipc;

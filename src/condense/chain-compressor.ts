@@ -196,7 +196,9 @@ export function extractChainRecords(
 const EXCERPT_CAP = 200;
 function excerpt(args: unknown): string {
   const s = JSON.stringify(args) ?? "";
-  return s.length <= EXCERPT_CAP ? s : detachString(s.slice(0, EXCERPT_CAP)) + "...";
+  if (s.length <= EXCERPT_CAP) return s;
+  const splitPair = (s.codePointAt(EXCERPT_CAP - 1) ?? 0) > 0xffff;
+  return detachString(s.slice(0, splitPair ? EXCERPT_CAP - 1 : EXCERPT_CAP)) + "...";
 }
 
 /** Deterministic zero-LLM body. Grammar pinned by tests - change both together. */

@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { appendFileSync } from "node:fs";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { ToolCallIndexer } from "../../src/condense/indexer.ts";
 import { planCondenseRewrite } from "../../src/condense/native-engine.ts";
+import { projectionFingerprint } from "../../src/condense/token-estimator.ts";
 import { NativeHelperClient, resolveHelperBinary } from "../../src/native-helper/client.ts";
 import { record, directoryRows } from "../helpers/condense-query.mjs";
 import { temporaryDirectory } from "../helpers/temp-dir.mjs";
@@ -43,6 +45,65 @@ test("the native journal serves a JS surrogate branch, incremental archives and 
   manager.branch(root);
   assert.deepEqual(await directoryRows(indexer), []);
   assert.equal(hostReads.mock.callCount(), 0, "the file-backed index and recall stay outside of Pi's history reader");
+});
+
+test("reopening after a torn JSONL row preserves original recall and accepts later appends", async t => {
+  const dir = temporaryDirectory(t, "condense-torn-row-");
+  const original = SessionManager.create(dir, dir);
+  original.appendMessage({ role: "user", content: "Preserve earlier evidence", timestamp: 1 });
+  original.appendCustomEntry("context-prune-index", { toolCalls: [record("prior", "complete output", 2)] });
+  const file = original.getSessionFile();
+  assert.ok(file);
+  appendFileSync(file, '{"type":"custom","data":');
+
+  const manager = SessionManager.open(file, dir, dir);
+  manager.appendCustomEntry("context-prune-index", { toolCalls: [record("later", "later complete output", 3)] });
+  const indexer = new ToolCallIndexer();
+  t.after(() => indexer.releaseNativeState());
+  await indexer.reconstructFromSessionAsync({ sessionManager: manager }, () => {});
+  assert.equal((await indexer.getRecord("prior@2"))?.resultText, "complete output");
+  assert.equal((await indexer.getRecord("later@3"))?.resultText, "later complete output");
+});
+
+test("an older chain excerpt with a split Unicode pair does not block branch recovery", async t => {
+  const dir = temporaryDirectory(t, "condense-utf16-chain-");
+  const manager = SessionManager.create(dir, dir);
+  manager.appendMessage({ role: "user", content: "Preserve earlier evidence", timestamp: 1 });
+  manager.appendCustomEntry("context-prune-index", { toolCalls: [record("prior", "complete output", 2)] });
+  const args = { path: "x".repeat(190) + "🙂" };
+  const oldExcerpt = JSON.stringify(args).slice(0, 200);
+  assert.equal(oldExcerpt.charCodeAt(199), 0xd83d, "fixture crosses the old UTF-16 excerpt boundary");
+  manager.appendCustomEntry("context-prune-chain", {
+    blockId: "b1", startUserTimestamp: 1, droppedOccurrenceKeys: ["prior@2"],
+    rangeSummaryText: oldExcerpt,
+  });
+  const indexer = new ToolCallIndexer();
+  t.after(() => indexer.releaseNativeState());
+  await indexer.reconstructFromSessionAsync({ sessionManager: manager }, () => {});
+  const restored = await indexer.findChainEntryByBlockId("b1");
+  assert.ok(restored && "rangeSummaryText" in restored);
+  assert.equal(restored.rangeSummaryText, oldExcerpt);
+  assert.equal((await indexer.getRecordsForId("b1"))[0]?.resultText, "complete output");
+});
+
+test("native summary fingerprints match persisted JS witnesses and change with the branch", async t => {
+  const dir = temporaryDirectory(t, "condense-summary-fingerprints-");
+  const manager = SessionManager.create(dir, dir);
+  const indexer = new ToolCallIndexer();
+  t.after(() => indexer.releaseNativeState());
+  manager.appendMessage({ role: "user", content: "Preserve source", timestamp: 1 });
+  const body = "résumé 🙂\ncontrols: \u001b";
+  const refs = { toolCallRefs: [{ toolCallId: "first", resultTimestamp: 2, shortId: "t1" }] };
+  const leaf = manager.appendCustomMessageEntry("context-prune-summary", body, false, refs);
+  indexer.bindSession(manager);
+  const keys = [["first@2"], ["other@3"]];
+  const fingerprint = projectionFingerprint([[body]]);
+  const empty = projectionFingerprint([[]]);
+  assert.deepEqual(await indexer.getSummaryFingerprints(keys), [fingerprint, empty]);
+  manager.appendCustomMessageEntry("context-prune-summary", "later", false, refs);
+  assert.deepEqual(await indexer.getSummaryFingerprints(keys), [projectionFingerprint([[body, "later"]]), empty]);
+  manager.branch(leaf);
+  assert.deepEqual(await indexer.getSummaryFingerprints(keys), [fingerprint, empty]);
 });
 
 test("explicit recall returns a large stored argument without truncation", async t => {

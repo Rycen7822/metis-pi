@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import test from "node:test";
-import { appendFileSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { writeFileSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
   SessionManager, ExtensionRunner, convertToLlm, createEventBus, createExtensionRuntime, estimateTokens, initTheme,
@@ -1507,10 +1507,14 @@ test("failed tree recovery cannot expose the old archive but raw source recall r
   await f.commands.get("pruner").handler("thinking low", f.ctx); // Invalidate old published views before the failed restore.
   f.sm.branch(root);
   const source = f.sm.appendMessage({ role: "user", content: "NEW_BRANCH", timestamp: 4 });
-  // A malformed committed row must not advance the Rust index. The source
-  // entry already known to Pi is still readable via its independent reader.
-  appendFileSync(f.sm.getSessionFile(), "{invalid session entry}\n");
-  await assert.rejects(f.emit("session_tree"), /invalid session entry/);
+  // Damage a required row that Pi already knows as the current leaf. Skipping
+  // that row must not let a query use the previous branch instead.
+  const file = f.sm.getSessionFile();
+  f.sm.appendCustomEntry("context-prune-index", { toolCalls: [] });
+  const persisted = readFileSync(file, "utf8");
+  const previousLine = persisted.lastIndexOf("\n", persisted.length - 2);
+  writeFileSync(file, persisted.slice(0, previousLine + 1) + '{"type":"custom"\n');
+  await assert.rejects(f.emit("session_tree"), /verify the persisted session branch/);
   assert.equal(await f.emit("context", { messages: f.sm.buildSessionProjection().messages }), undefined,
     "a failed owner must not spin a foreground request trying to validate old shared entries");
   const tool = f.tools.get("context_tree_query");

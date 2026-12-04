@@ -143,17 +143,23 @@ export class ToolCallIndexer {
         }
         tail.push(entry);
       }
-      for (let end = tail.length; end > 0;) {
+      // Historical detached sessions have no file the helper can scan for
+      // the source of an alias. Only this legacy case needs the message rows.
+      const legacy = tail.some(entry => entry.type === "custom" && entry.customType === CUSTOM_TYPE_DEDUP_ALIAS);
+      const pending = legacy ? [...reverseBranchEntryReferences(reader)] : tail;
+      for (let end = pending.length; end > 0;) {
         const start = Math.max(0, end - BATCH);
-        const entries = tail.slice(start, end).reverse().map(entry => {
-          if ((entry.type === "custom" || entry.type === "custom_message") && INDEX_ENTRIES.has(entry.customType)) {
+        const entries = pending.slice(start, end).reverse().map(entry => {
+          const legacySource = legacy && entry.type === "message"
+            && (entry.message.role === "assistant" || entry.message.role === "toolResult");
+          if (legacySource || ((entry.type === "custom" || entry.type === "custom_message") && INDEX_ENTRIES.has(entry.customType))) {
             const body = reader.getEntryForScan(entry.id);
             if (!body) throw new Error("In-memory Condense entry is unavailable");
             return body;
           }
           return { id: entry.id, parentId: entry.parentId, type: entry.type };
         });
-        const accepted = await sync(tail[start]!.id, entries);
+        const accepted = await sync(pending[start]!.id, entries);
         verify();
         if (accepted.missing) throw new Error("Condense could not verify the in-memory session branch");
         end = start;
@@ -285,10 +291,17 @@ export class ToolCallIndexer {
     this.appendIndex({ toolCalls: [own], backfilled: true, refs }, append);
   }
 
-  hasPerBatchSummaryCoveringAny(keys: string[]) { return this.query<boolean>("summary", { mode: "has_any", keys }); }
-  getPerBatchSummariesForToolCallIds(keys: string[]) { return this.query<string[]>("summary", { mode: "list", keys }); }
-  getOwnedSummaryText(keys: string[]) { return this.query<string | null>("summary", { mode: "owned", keys }); }
-  getToolRefsForToolCallIds(keys: string[]) { return this.query<string[]>("summary", { mode: "refs", keys }); }
+  private summaries<T>(groups: readonly string[][], mode: "has_any" | "list" | "owned" | "refs" | "fingerprint") {
+    return this.batch<string[], T>("summary", "groups", groups, { mode });
+  }
+
+  async hasPerBatchSummaryCoveringAny(keys: string[]) { return (await this.summaries<boolean>([keys], "has_any"))[0]!; }
+  async getPerBatchSummariesForToolCallIds(keys: string[]) { return (await this.getSummariesForGroups([keys]))[0]!; }
+  async getOwnedSummaryText(keys: string[]) { return (await this.summaries<string | null>([keys], "owned"))[0]!; }
+  async getToolRefsForToolCallIds(keys: string[]) { return (await this.summaries<string[]>([keys], "refs"))[0]!; }
+
+  getSummariesForGroups(groups: readonly string[][]) { return this.summaries<string[]>(groups, "list"); }
+  getSummaryFingerprints(groups: readonly string[][]) { return this.summaries<string>(groups, "fingerprint"); }
 
   async getShortRefForToolCallId(key: string) { return (await this.getToolRefsForToolCallIds([key]))[0]; }
   async getPerBatchSummaryTextForToolCallIds(keys: string[]) { return (await this.getPerBatchSummariesForToolCallIds(keys)).join("\n\n"); }

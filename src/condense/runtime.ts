@@ -2318,6 +2318,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     ctx?: ExtensionContext;
     source?: ReturnType<typeof readSourceEdits>;
     chainViews?: SingleChainCompressionEntry[];
+    readChainViews?: (messages: any[]) => Promise<SingleChainCompressionEntry[]>;
     probe?: boolean;
     chainFloor?: number;
     evidence?: ReadonlyMap<string, ProjectionEvidence>;
@@ -2389,7 +2390,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       probe ? undefined : diagnostics,
       occ.enabled() ? undefined : { state: supersedeState, isProtected: protectionPredicate },
       editedToolIds,
-      chainViews ?? await currentChainViews(input, ctx, edits),
+      chainViews ?? await (options.readChainViews?.(input) ?? currentChainViews(input, ctx, edits)),
       false,
       options.evidence,
     );
@@ -2520,11 +2521,12 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     };
   }
 
-  async function singleSummaryCurrent(entry: SingleChainCompressionEntry, ctx?: ExtensionContext): Promise<boolean> {
-    const keys = entry.droppedOccurrenceKeys ?? entry.droppedToolCallIds;
+  const summaryKeys = (entry: SingleChainCompressionEntry) => entry.droppedOccurrenceKeys ?? entry.droppedToolCallIds;
+
+  async function singleSummaryCurrent(entry: SingleChainCompressionEntry, ctx?: ExtensionContext, fingerprint?: string): Promise<boolean> {
+    const keys = summaryKeys(entry);
     if (entry.summaryFingerprint !== undefined) {
-      const summaries = await indexer.getPerBatchSummariesForToolCallIds(keys);
-      return entry.summaryFingerprint === projectionFingerprint([summaries]);
+      return entry.summaryFingerprint === (fingerprint ?? (await indexer.getSummaryFingerprints([keys]))[0]);
     }
     if (!entry.rangeSummaryText) return true; // Legacy concatenation reads current semantic bodies.
     if (entry.bodySource === "deterministic") return !await indexer.hasPerBatchSummaryCoveringAny(keys);
@@ -2541,31 +2543,60 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
 
   async function singleCandidates(entries: ChainCompressionEntry[], analysis: ReturnType<typeof analyzeChains>,
     ctx?: ExtensionContext): Promise<SingleChainCompressionEntry[]> {
-    const views: SingleChainCompressionEntry[] = [];
+    const candidates: SingleChainCompressionEntry[] = [];
     for (const entry of entries) {
       if (isSharedChain(entry)) continue;
       const contents = analysis.inspect(entry);
       const chain = contents && { ...entry, ...contents };
-      if (!chain || chainMatchesGrace(chain, analysis.grace) || !await singleSummaryCurrent(entry, ctx)) continue;
-      views.push({ ...entry, protectedToolCallIds: chain.protectedToolCallIds });
+      if (!chain || chainMatchesGrace(chain, analysis.grace)) continue;
+      candidates.push({ ...entry, protectedToolCallIds: chain.protectedToolCallIds });
     }
+    const fingerprints = await indexer.getSummaryFingerprints(
+      candidates.filter(entry => entry.summaryFingerprint !== undefined).map(summaryKeys),
+    );
+    const views: SingleChainCompressionEntry[] = [];
+    let position = 0;
+    for (const entry of candidates) {
+      const fingerprint = entry.summaryFingerprint !== undefined ? fingerprints[position++] : undefined;
+      if (await singleSummaryCurrent(entry, ctx, fingerprint)) views.push(entry);
+    }
+    // Legacy concatenations have no inline text. Prepare them once for both renders.
+    const concatenated = views.filter(entry => entry.rangeSummaryText === undefined);
+    const summaries = await indexer.getSummariesForGroups(concatenated.map(summaryKeys));
+    for (const [i, entry] of concatenated.entries()) entry.rangeSummaryText = summaries[i]!.join("\n\n");
     return views;
   }
 
-  async function currentChainViews(messages: any[], ctx?: ExtensionContext,
-    source?: ReturnType<typeof readSourceEdits>): Promise<SingleChainCompressionEntry[]> {
-    const entries = await indexer.getChainEntries(source?.projection.messages ?? messages);
-    const shared = ctx ? entries.flatMap(entry => {
+  async function prepareChainViews(raw: any[], ctx?: ExtensionContext, source?: ReturnType<typeof readSourceEdits>) {
+    const entries = await indexer.getChainEntries(raw);
+    if (!entries.length) return null;
+    const analysis = analyzeChains(raw, source);
+    return { raw, entries, analysis, singles: await singleCandidates(entries, analysis, ctx) };
+  }
+
+  // Reuse only source-bound facts. Shared-chain gain must still match the
+  // particular input, which can be a prefix rather than the full branch.
+  function readChainViewsForRequest(ctx: ExtensionContext, source: ReturnType<typeof readSourceEdits>) {
+    let prepared: ReturnType<typeof prepareChainViews> | undefined;
+    return async (messages: any[]) => {
+      prepared ??= prepareChainViews(source.projection.messages, ctx, source);
+      return currentChainViews(messages, ctx, source, await prepared);
+    };
+  }
+
+  async function currentChainViews(messages: any[], ctx?: ExtensionContext, source?: ReturnType<typeof readSourceEdits>,
+    prepared?: Awaited<ReturnType<typeof prepareChainViews>>): Promise<SingleChainCompressionEntry[]> {
+    source ??= ctx && readSourceEdits(ctx);
+    if (prepared === undefined) prepared = await prepareChainViews(source?.projection.messages ?? messages, ctx, source);
+    if (!prepared) return [];
+    const { entries, singles, raw, analysis } = prepared;
+    if (!ctx || !source) return singles;
+    const shared = entries.flatMap(entry => {
       if (!isSharedChain(entry)) return [];
       const validation = sharedValidations.get(entry.blockId);
       return validation?.hasGain ? [{ entry, shape: validation.shape }] : [];
-    }) : [];
-    if (shared.length === 0 && !entries.some(entry => !isSharedChain(entry))) return [];
-    source ??= ctx && readSourceEdits(ctx);
-    const raw = source?.projection.messages ?? messages;
-    const analysis = analyzeChains(raw, source);
-    const singles = await singleCandidates(entries, analysis, ctx);
-    if (!ctx || !source || shared.length === 0) return singles;
+    });
+    if (!shared.length) return singles;
     const result = [...singles];
     let before: Awaited<ReturnType<typeof sharedRenderBaseline>> | undefined;
     for (const { entry, shape } of shared) {
@@ -2865,9 +2896,9 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     if (isCondenseMaintenanceRequest(data)) data.pending = idleFlush?.done ?? maintenanceTask;
   });
 
-  const withDurableSummaries = async (messages: any[], ctx: ExtensionContext, api?: string, prefixOnly = false,
-    source = readSourceEdits(ctx)) => {
-    const durable = (await projectContext(source.projection.messages, api, { ctx, source, probe: true })).messages
+  const withDurableSummaries = async (messages: any[], api: string | undefined,
+    options: ProjectionOptions & { source: ReturnType<typeof readSourceEdits> }, prefixOnly = false) => {
+    const durable = (await projectContext(options.source.projection.messages, api, { ...options, probe: true })).messages
       .filter((message: any) => message.role === "custom" && message.customType === CUSTOM_TYPE_SUMMARY);
     if (durable.length === 0) return messages;
     const identities = new Set(messages
@@ -2909,9 +2940,11 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     request.pending = (async () => {
       try {
         const source = ctx && readSourceEdits(ctx);
-        const messages = request.includeSummaries && ctx
-          ? await withDurableSummaries(request.messages, ctx, request.api, true, source) : request.messages;
-        const projected = await projectContext(messages, request.api, { ctx, source });
+        const readChainViews = ctx && source && readChainViewsForRequest(ctx, source);
+        const options = { ctx, source, readChainViews };
+        const messages = request.includeSummaries && source
+          ? await withDurableSummaries(request.messages, request.api, { ...options, source }, true) : request.messages;
+        const projected = await projectContext(messages, request.api, options);
         if (version !== lifecycle || leaf !== ctx?.sessionManager.getLeafId()) { request.busy = true; return; }
         request.messages = projected.messages;
       } catch (error) {
@@ -3078,8 +3111,9 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       const messages = cap === null ? baseMessages : capImages(baseMessages, cap) ?? baseMessages;
       return messages === event.messages ? undefined : { messages };
     }
-    const messages = await withDurableSummaries(baseMessages, ctx, ctx.model?.api, false, source);
-    const result = await projectContext(messages, ctx.model?.api, { ctx, source, evidence });
+    const options = { ctx, source, readChainViews: readChainViewsForRequest(ctx, source) };
+    const messages = await withDurableSummaries(baseMessages, ctx.model?.api, options);
+    const result = await projectContext(messages, ctx.model?.api, { ...options, evidence });
     assertCurrent(version);
     if (signal?.aborted || leaf !== ctx.sessionManager.getLeafId()) return;
     if (messages !== event.messages) result.changed = true;

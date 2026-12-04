@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { temporaryDirectory } from "../helpers/temp-dir.mjs";
 import { record, queryFixture } from "../helpers/condense-query.mjs";
 import { pruneMessages } from "../../src/condense/pruner.ts";
 import { hashToolResult } from "../../src/condense/content-hash.ts";
@@ -154,6 +156,29 @@ test("duplicate body recall keeps each command, status, timestamp and short ref 
   assert.deepEqual(JSON.parse(page.argsPreview), { command: "test-b" });
   assert.equal(page.occurrence, "second@8");
   assert.notEqual(hashToolResult("bash", "a  b"), hashToolResult("bash", "a b"));
+});
+
+test("a legacy alias recalls its own persisted arguments and output when its source survives", async t => {
+  const dir = temporaryDirectory(t, "condense-legacy-source-");
+  const manager = SessionManager.create(dir, dir);
+  const f = queryFixture([record("original", "shared\nbody", 3, { args: { path: "first.txt" } })], manager);
+  t.after(() => f.indexer.releaseNativeState());
+  const args = { path: "older\uD800.ts", mode: "own" };
+  const assistant = assistantToolCall(modelNamed("gpt-6-astra"), "alias", "read", args);
+  const result = { ...toolResult("alias", "read", "shared\r\nbody", 11), isError: true };
+  manager.appendMessage(assistant);
+  manager.appendMessage(result);
+  manager.appendCustomEntry("context-prune-dedup-alias", {
+    newToolCallId: "alias", newResultTimestamp: 11, originalToolCallId: "original", originalResultTimestamp: 3,
+  });
+
+  await f.indexer.reconstructFromSessionAsync(f.ctx, () => {});
+  const argumentPage = (await f.run({ toolCallIds: ["alias@11"], component: "arguments" })).details.results[0];
+  assert.deepEqual(JSON.parse(argumentPage.text), args);
+  const output = (await f.run({ toolCallIds: ["alias@11"] })).details.results[0];
+  assert.equal(output.status, "ERROR");
+  assert.equal(output.text, "shared\r\nbody");
+  assert.equal(output.complete, true);
 });
 
 test("legacy alias without its source reports unknown metadata and is not pruned", async () => {

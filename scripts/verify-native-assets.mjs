@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +22,12 @@ for (const platform of ["linux", "win32"]) {
 // Platform builders additionally own complete input collection and ABI policy.
 if (process.arch !== "x64" || !["linux", "win32"].includes(process.platform))
   throw new Error("Native ABI verification requires Linux x64 or Windows x64.");
+if (process.platform === "linux") {
+  const helper = join(root, "assets/native-tools/helper/linux-x64/metis_helper");
+  const abi = execFileSync("readelf", ["-W", "-l", "-d", "-V", helper], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } });
+  assert.doesNotMatch(abi, /\bINTERP\b|\(NEEDED\)|GLIBC_[\d.]+/,
+    "metis_helper must be statically linked; build for x86_64-unknown-linux-musl");
+}
 const builders = [
   ...["native/tools", "src/neural-search/engine"].map(directory => `${directory}/build-${process.platform}-x64.mjs`),
   "scripts/build-session-recall.mjs",

@@ -63,6 +63,7 @@ pub(crate) struct ParsedSummaryEntry {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedDedupAlias {
+    pub new_id: String,
     pub new_key: String,
     pub original_key: String,
 }
@@ -367,25 +368,6 @@ pub(crate) fn parse_index_entry(entry_id: &str, bytes: &[u8]) -> Result<Option<P
     }))
 }
 
-pub(crate) fn is_valid_chain_entry(data: &Value) -> bool {
-    let Some(obj) = data.as_object() else {
-        return false;
-    };
-    let Some(block_id) = obj.get("blockId").and_then(Value::as_str) else {
-        return false;
-    };
-    if block_id.is_empty() {
-        return false;
-    }
-    if obj.get("kind").and_then(Value::as_str) == Some("shared-v1") {
-        obj.get("members").and_then(Value::as_array).is_some()
-    } else {
-        obj.get("startUserTimestamp")
-            .and_then(Value::as_f64)
-            .is_some()
-    }
-}
-
 pub(crate) fn parse_dedup_alias(data: Option<&Value>) -> Option<ParsedDedupAlias> {
     let obj = data?.as_object()?;
     let new_id = obj.get("newToolCallId").and_then(Value::as_str)?;
@@ -399,6 +381,7 @@ pub(crate) fn parse_dedup_alias(data: Option<&Value>) -> Option<ParsedDedupAlias
         .and_then(Value::as_f64)
         .filter(|v| v.is_finite());
     Some(ParsedDedupAlias {
+        new_id: new_id.to_owned(),
         new_key: format_occ_key(new_id, new_ts),
         original_key: format_occ_key(orig_id, orig_ts),
     })

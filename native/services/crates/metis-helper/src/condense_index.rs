@@ -12,10 +12,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 
+use crate::condense_legacy::AliasSources;
+
 use crate::condense_engine::{
     ParsedDedupAlias, RecordMetadata, SummaryBodySnapshot, SummaryToolCallRef, format_occ_key,
-    index_data, is_valid_chain_entry, parse_dedup_alias, parse_index_entry, parse_record,
-    parse_summary_entry,
+    index_data, parse_dedup_alias, parse_index_entry, parse_record, parse_summary_entry,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -24,6 +25,7 @@ enum Kind {
     Summary,
     Chain,
     LegacyAlias,
+    Message,
     Other,
 }
 
@@ -44,6 +46,7 @@ impl Header {
             ("custom_message", Some("context-prune-summary")) => Kind::Summary,
             ("custom", Some("context-prune-chain")) => Kind::Chain,
             ("custom", Some("context-prune-dedup-alias")) => Kind::LegacyAlias,
+            ("message", _) => Kind::Message,
             _ => Kind::Other,
         }
     }
@@ -105,16 +108,16 @@ impl Journal {
             if input.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
                 break;
             }
-            if !line.iter().all(u8::is_ascii_whitespace) {
-                let header = serde_json::from_slice::<Header>(&line)
-                    .with_context(|| format!("invalid session entry at offset {}", self.offset))?;
+            // Pi skips torn rows, including one made newline-terminated on
+            // reopen. Selection still requires every parent of the requested leaf.
+            if let Ok(header) = serde_json::from_slice::<Header>(&line) {
                 let kind = header.kind();
                 if let Some(id) = header.id {
                     nodes.insert(
                         id,
                         Node {
-                            parent: header.parent_id,
                             kind,
+                            parent: header.parent_id,
                             location: Location::File {
                                 offset: self.offset,
                                 bytes: line.len(),
@@ -198,7 +201,7 @@ pub enum Query {
         reuse: bool,
     },
     Summary {
-        keys: Vec<String>,
+        groups: Vec<Vec<String>>,
         mode: SummaryMode,
     },
     Chains {
@@ -218,24 +221,105 @@ pub enum Query {
     },
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SummaryMode {
     HasAny,
     List,
     Owned,
     Refs,
+    Fingerprint,
 }
 
-fn chain_stamps(chain: &Value) -> impl Iterator<Item = f64> + '_ {
-    let members = chain
-        .get("members")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice);
-    members
-        .unwrap_or_else(|| std::slice::from_ref(chain))
-        .iter()
-        .filter_map(|member| member.get("startUserTimestamp").and_then(Value::as_f64))
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ChainRange {
+    start_user_timestamp: Option<f64>,
+    dropped_occurrence_keys: Option<Vec<String>>,
+    #[serde(default)]
+    dropped_tool_call_ids: Vec<String>,
+}
+
+struct IndexedChain {
+    payload: Box<RawValue>,
+    ranges: Vec<ChainRange>,
+    shared: bool,
+}
+
+impl IndexedChain {
+    fn from_row(id: &str, row: &[u8]) -> Result<Option<(String, Self)>> {
+        #[derive(Deserialize)]
+        struct Envelope<'a> {
+            id: &'a str,
+            #[serde(borrow)]
+            data: Option<&'a RawValue>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Fields<'a> {
+            block_id: Option<String>,
+            kind: Option<String>,
+            #[serde(borrow)]
+            members: Option<&'a RawValue>,
+        }
+        let entry: Envelope<'_> = serde_json::from_slice(row)?;
+        ensure!(entry.id == id, "archive entry changed");
+        let Some(payload) = entry.data else {
+            return Ok(None);
+        };
+        // Index only the anchors and references. Older JS excerpts can contain
+        // lone UTF-16 surrogates, which must travel back to Pi unchanged.
+        let Ok(fields) = serde_json::from_str::<Fields>(payload.get()) else {
+            return Ok(None);
+        };
+        let Some(block) = fields.block_id.filter(|key| !key.is_empty()) else {
+            return Ok(None);
+        };
+        let shared = fields.kind.as_deref() == Some("shared-v1");
+        let ranges = if shared {
+            let Some(members) = fields.members else {
+                return Ok(None);
+            };
+            let Ok(ranges) = serde_json::from_str(members.get()) else {
+                return Ok(None);
+            };
+            ranges
+        } else {
+            let Ok(range) = serde_json::from_str::<ChainRange>(payload.get()) else {
+                return Ok(None);
+            };
+            if range.start_user_timestamp.is_none() {
+                return Ok(None);
+            }
+            vec![range]
+        };
+        Ok(Some((
+            block,
+            Self {
+                payload: payload.to_owned(),
+                ranges,
+                shared,
+            },
+        )))
+    }
+
+    fn starts(&self) -> impl Iterator<Item = f64> + '_ {
+        self.ranges
+            .iter()
+            .filter_map(|range| range.start_user_timestamp)
+    }
+
+    fn dropped(&self) -> impl Iterator<Item = &str> + '_ {
+        self.ranges
+            .iter()
+            .flat_map(|range| {
+                range
+                    .dropped_occurrence_keys
+                    .as_ref()
+                    .unwrap_or(&range.dropped_tool_call_ids)
+            })
+            .map(String::as_str)
+    }
 }
 
 #[derive(Serialize)]
@@ -282,7 +366,7 @@ struct Directory {
     next_ref: u64,
     summaries: Vec<SummaryBodySnapshot>,
     summary_ids: FxHashMap<String, Vec<usize>>,
-    chains: IndexMap<String, Value>,
+    chains: IndexMap<String, IndexedChain>,
     legacy: Vec<ParsedDedupAlias>,
 }
 
@@ -398,22 +482,10 @@ impl Directory {
 
     fn resolve_multi(&self, input: &str) -> Vec<&str> {
         if let Some(chain) = self.chains.get(input) {
-            let keys = |entry: &Value| {
-                entry
-                    .get("droppedOccurrenceKeys")
-                    .or_else(|| entry.get("droppedToolCallIds"))
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .filter_map(|key| self.resolve(key))
-                    .collect::<Vec<_>>()
-            };
-            return if let Some(members) = chain["members"].as_array() {
-                members.iter().flat_map(keys).collect()
-            } else {
-                keys(chain)
-            };
+            return chain
+                .dropped()
+                .filter_map(|key| self.resolve(key))
+                .collect();
         }
         if let Some(keys) = self.by_id.get(input) {
             let mut sorted = keys
@@ -472,16 +544,18 @@ impl Directory {
         })
     }
 
-    fn summaries(&self, keys: Vec<String>, mode: SummaryMode) -> Value {
+    fn summaries(&self, keys: Vec<String>, mode: SummaryMode) -> Result<Value> {
         if matches!(mode, SummaryMode::HasAny) {
-            return json!(keys.iter().any(|key| self.summary_ids.contains_key(key)));
+            return Ok(json!(
+                keys.iter().any(|key| self.summary_ids.contains_key(key))
+            ));
         }
         if matches!(mode, SummaryMode::Refs) {
-            return json!(
+            return Ok(json!(
                 keys.iter()
                     .filter_map(|key| self.refs.get(key))
                     .collect::<Vec<_>>()
-            );
+            ));
         }
         let mut indices = keys
             .iter()
@@ -491,28 +565,35 @@ impl Directory {
             .collect::<Vec<_>>();
         indices.sort_unstable();
         indices.dedup();
-        let own: FxHashSet<&str> = keys.iter().map(String::as_str).collect();
+        let own = matches!(mode, SummaryMode::Owned)
+            .then(|| keys.iter().map(String::as_str).collect::<FxHashSet<_>>());
         let mut texts = Vec::new();
         let mut seen = FxHashSet::default();
         for i in indices {
             let body = &self.summaries[i];
-            if matches!(mode, SummaryMode::Owned)
+            if let Some(own) = &own
                 && body
                     .tool_call_ids
                     .iter()
                     .any(|key| !own.contains(key.as_str()))
             {
-                return Value::Null;
+                return Ok(Value::Null);
             }
             if seen.insert(body.text.as_str()) {
                 texts.push(body.text.as_str());
             }
         }
-        if matches!(mode, SummaryMode::Owned) {
-            json!(texts.join("\n\n"))
-        } else {
-            json!(texts)
-        }
+        Ok(match mode {
+            SummaryMode::Owned => json!(texts.join("\n\n")),
+            SummaryMode::Fingerprint => {
+                // Same witness persisted by projectionFingerprint([summaries]).
+                let mut hash = Sha256::new();
+                hash.update(serde_json::to_vec(&texts)?);
+                hash.update(b"\n");
+                json!(format!("{:x}", hash.finalize()))
+            }
+            _ => json!(texts),
+        })
     }
 
     fn directory_line(&self, index: usize, out: &mut Vec<u8>) -> Result<()> {
@@ -706,11 +787,11 @@ impl CondenseIndex {
         }
         for id in suffix.iter().rev() {
             let kind = self.nodes[id].kind;
-            if kind != Kind::Other {
+            if !matches!(kind, Kind::Other | Kind::Message) {
                 self.apply(id, kind)?;
             }
         }
-        self.fill_legacy_aliases()?;
+        self.fill_legacy_aliases(target.as_deref())?;
         self.leaf = target;
         Ok(true)
     }
@@ -744,26 +825,23 @@ impl CondenseIndex {
     }
 
     fn apply(&mut self, id: &str, kind: Kind) -> Result<()> {
-        if kind == Kind::Index {
-            if let Some(parsed) = parse_index_entry(id, &self.row(id)?)? {
-                for meta in parsed.records {
-                    self.directory.add_record(Record {
-                        meta,
-                        activated: false,
-                        legacy_body: None,
-                    });
-                }
-                if parsed.backfilled {
-                    self.directory.add_refs(parsed.refs);
+        match kind {
+            Kind::Index => {
+                if let Some(parsed) = parse_index_entry(id, &self.row(id)?)? {
+                    for meta in parsed.records {
+                        self.directory.add_record(Record {
+                            meta,
+                            activated: false,
+                            legacy_body: None,
+                        });
+                    }
+                    if parsed.backfilled {
+                        self.directory.add_refs(parsed.refs);
+                    }
                 }
             }
-            return Ok(());
-        }
-        let value = self.entry(id)?;
-        let data = value.get("data");
-        match kind {
             Kind::Summary => {
-                if let Some(summary) = parse_summary_entry(&value) {
+                if let Some(summary) = parse_summary_entry(&self.entry(id)?) {
                     self.directory.add_refs(summary.refs);
                     for body in summary.bodies {
                         self.directory.add_summary(body);
@@ -771,28 +849,45 @@ impl CondenseIndex {
                 }
             }
             Kind::LegacyAlias => {
-                if let Some(alias) = parse_dedup_alias(data) {
+                if let Some(alias) = parse_dedup_alias(self.entry(id)?.get("data")) {
                     self.directory.legacy.push(alias);
                 }
             }
             Kind::Chain => {
-                if let Some(data) = data
-                    && is_valid_chain_entry(data)
-                {
-                    if let Some(id) = data["blockId"].as_str() {
-                        self.directory.chains.insert(id.to_owned(), data.clone());
-                    }
+                if let Some((block, chain)) = IndexedChain::from_row(id, &self.row(id)?)? {
+                    self.directory.chains.insert(block, chain);
                 }
             }
-            _ => {}
+            Kind::Other | Kind::Message => {}
         }
         Ok(())
     }
 
-    fn fill_legacy_aliases(&mut self) -> Result<()> {
-        let aliases = std::mem::take(&mut self.directory.legacy);
+    fn fill_legacy_aliases(&mut self, leaf: Option<&str>) -> Result<()> {
+        let mut aliases = std::mem::take(&mut self.directory.legacy);
+        aliases.retain(|alias| !self.directory.records.contains_key(&alias.new_key));
+        if aliases.is_empty() {
+            return Ok(());
+        }
+
+        let mut messages = Vec::new();
+        let mut cursor = leaf;
+        while let Some(id) = cursor {
+            let node = &self.nodes[id]; // select() verified this ancestry.
+            if node.kind == Kind::Message {
+                messages.push(id.to_owned());
+            }
+            cursor = node.parent.as_deref();
+        }
+        let mut sources = AliasSources::new(&aliases);
+        for id in messages.iter().rev() {
+            sources.read(&self.row(id)?)?;
+        }
+        let mut records = sources.records;
+
         for alias in aliases {
-            if self.directory.records.contains_key(&alias.new_key) {
+            if let Some(value) = records.remove(&alias.new_key) {
+                self.insert_legacy_body(value)?;
                 continue;
             }
             let Some(original) = self.read_record(&alias.original_key)? else {
@@ -829,14 +924,18 @@ impl CondenseIndex {
                 "archiveComplete".into(),
                 serde_json::value::to_raw_value(&false)?,
             );
-            let value = serde_json::value::to_raw_value(&fields)?;
-            let meta = parse_record("", 0, &value, false)?;
-            self.directory.add_record(Record {
-                meta,
-                activated: false,
-                legacy_body: Some(value),
-            });
+            self.insert_legacy_body(serde_json::value::to_raw_value(&fields)?)?;
         }
+        Ok(())
+    }
+
+    fn insert_legacy_body(&mut self, value: Box<RawValue>) -> Result<()> {
+        let meta = parse_record("", 0, &value, false)?;
+        self.directory.add_record(Record {
+            meta,
+            activated: false,
+            legacy_body: Some(value),
+        });
         Ok(())
     }
 
@@ -968,7 +1067,13 @@ impl CondenseIndex {
                 }
                 json!(refs)
             }
-            Query::Summary { keys, mode } => d.summaries(keys, mode),
+            Query::Summary { groups, mode } => {
+                let rows = groups
+                    .into_iter()
+                    .map(|keys| d.summaries(keys, mode))
+                    .collect::<Result<Vec<_>>>()?;
+                json!(rows)
+            }
             Query::Chains {
                 stamps,
                 start,
@@ -979,21 +1084,29 @@ impl CondenseIndex {
                     .chains
                     .values()
                     .filter(|chain| {
-                        chain_stamps(chain).any(|stamp| stamps.contains(&stamp.to_bits()))
+                        chain
+                            .starts()
+                            .any(|stamp| stamps.contains(&stamp.to_bits()))
                     })
                     .skip(start)
                     .take(limit)
+                    .map(|chain| &chain.payload)
                     .collect::<Vec<_>>();
-                json!(chains)
+                return Ok(serde_json::value::to_raw_value(&chains)?);
             }
-            Query::Chain { block_id } => json!(d.chains.get(&block_id)),
+            Query::Chain { block_id } => {
+                return Ok(serde_json::value::to_raw_value(
+                    &d.chains.get(&block_id).map(|chain| &chain.payload),
+                )?);
+            }
             Query::ChainIds => json!(d.chains.keys().collect::<Vec<_>>()),
-            Query::ChainStarts => {
-                json!(d.chains.values().flat_map(chain_stamps).collect::<Vec<_>>())
-            }
-            Query::HasSharedChains => {
-                json!(d.chains.values().any(|entry| entry["kind"] == "shared-v1"))
-            }
+            Query::ChainStarts => json!(
+                d.chains
+                    .values()
+                    .flat_map(IndexedChain::starts)
+                    .collect::<Vec<_>>()
+            ),
+            Query::HasSharedChains => json!(d.chains.values().any(|entry| entry.shared)),
             Query::Directory { offset, bytes } => d.byte_page(offset, bytes)?,
         };
         Ok(serde_json::value::to_raw_value(&result)?)
