@@ -14,6 +14,20 @@ pub fn tty_seq_to_widget_key(seq: &str, ctx: KeyContext) -> Option<KeyEvent> {
         return None;
     }
 
+    // Preserve literal legacy ESC+<letter> Alt chords (e.g. Alt+P in BtwPanel, Alt+W/Q/E/R in
+    // BackgroundShellWidget) before `parse_key`'s readline `alt+up`/`alt+down` aliases.
+    let raw_bytes = seq.as_bytes();
+    if !ctx.kitty_active
+        && raw_bytes.len() == 2
+        && raw_bytes[0] == 0x1b
+        && raw_bytes[1].is_ascii_lowercase()
+    {
+        return Some(KeyEvent::new(
+            KeyCode::Char(raw_bytes[1] as char),
+            KeyModifiers::ALT,
+        ));
+    }
+
     if let Some(id) = parse_key(seq, ctx)
         && let Some(ev) = parse_key_id_to_widget_key(&id, seq)
     {

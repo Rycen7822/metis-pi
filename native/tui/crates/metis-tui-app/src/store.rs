@@ -13,7 +13,8 @@ use metis_tui_protocol::{
 use metis_tui_widgets::{
     ActivityPhase, BackgroundShellWidget, CodexFooter, CodexHeader, CondenseProgressWidget,
     ContextUsageDisplay, ContextUsageSource, ExtensionStatus, FooterSnapshot, GitChangeSummary,
-    OutputSpeedTracker, SubagentWidget, ThinkingDisplayMode, WorkingIndicator, WorkingSnapshot,
+    OutputSpeedSample, OutputSpeedTracker, SubagentWidget, ThinkingDisplayMode, WorkingIndicator,
+    WorkingSnapshot,
 };
 
 use crate::history::{DocStore, EntryKind, PageApplyOutcome};
@@ -563,19 +564,26 @@ impl AppStore {
                 self.push_notification(p.level, p.message);
             }
             Message::Status(p) => {
-                if p.key == "metis-condense" {
-                    match p.text.as_deref() {
-                        Some(txt) if txt.trim_start().starts_with('{')
-                            || txt.to_ascii_lowercase().contains("condensing") =>
-                        {
-                            self.condense_progress = parse_condense_progress(txt);
-                        }
-                        None => self.condense_progress.active = false,
-                        _ => {}
+                if p.key == "metis:telemetry" {
+                    if let Some(raw) = p.text.as_deref() {
+                        self.apply_appearance_telemetry(raw);
                     }
+                } else {
+                    if p.key == "metis-condense" {
+                        match p.text.as_deref() {
+                            Some(txt)
+                                if txt.trim_start().starts_with('{')
+                                    || txt.to_ascii_lowercase().contains("condensing") =>
+                            {
+                                self.condense_progress = parse_condense_progress(txt);
+                            }
+                            None => self.condense_progress.active = false,
+                            _ => {}
+                        }
+                    }
+                    upsert_keyed(&mut self.statuses, p.key, p.text);
+                    self.sync_footer_statuses();
                 }
-                upsert_keyed(&mut self.statuses, p.key, p.text);
-                self.sync_footer_statuses();
             }
             Message::Widget(p) => {
                 if p.key == "metis-subagents" {
@@ -657,6 +665,136 @@ impl AppStore {
     pub fn record_user_prompt(&mut self, id: String, text: String) {
         self.doc.push_local_entry(id, EntryKind::User, text, false);
         self.doc.jump_to_bottom();
+    }
+
+    /// Parse structured JSON emitted by `AppearanceMetricsBridge` (`status` key `"metis:telemetry"`)
+    /// into `CodexHeader`, `CodexFooter`, `OutputSpeedTracker`, and `WorkingIndicator` without
+    /// ever leaking raw JSON into footer extension status text.
+    fn apply_appearance_telemetry(&mut self, raw: &str) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return;
+        };
+        if let Some(cwd) = v.get("cwd").and_then(serde_json::Value::as_str)
+            && !cwd.is_empty()
+            && self.header.cwd.is_empty()
+        {
+            self.header.cwd = cwd.to_string();
+            self.footer_snapshot.cwd = cwd.to_string();
+        }
+        if let Some(model) = v.get("model").and_then(serde_json::Value::as_object) {
+            let id = model
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string);
+            let provider = model
+                .get("provider")
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string);
+            let routed = model
+                .get("responseModel")
+                .and_then(serde_json::Value::as_str)
+                .map(ToString::to_string);
+            let is_sub = model
+                .get("isSubscription")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(self.footer_snapshot.is_subscription);
+            if id.is_some() || provider.is_some() || routed.is_some() {
+                self.set_model_info(
+                    provider.or_else(|| self.footer_snapshot.provider.clone()),
+                    id.or_else(|| self.footer_snapshot.model_id.clone()),
+                    routed.or_else(|| self.footer_snapshot.routed_model_id.clone()),
+                    is_sub,
+                );
+            }
+            if let Some(lvl) = model.get("thinkingLevel").and_then(serde_json::Value::as_str) {
+                self.set_thinking_level(Some(lvl.to_string()));
+            }
+        }
+        if let Some(ctx) = v.get("contextUsage").and_then(serde_json::Value::as_object)
+            && let Some(window) = ctx.get("contextWindow").and_then(serde_json::Value::as_u64)
+        {
+            let tokens = ctx.get("tokens").and_then(serde_json::Value::as_u64);
+            let percent = ctx.get("percent").and_then(serde_json::Value::as_f64);
+            let source = match ctx.get("source").and_then(serde_json::Value::as_str) {
+                Some("condense-estimate") => ContextUsageSource::CondenseEstimate,
+                Some("previous-request") => ContextUsageSource::PreviousRequest,
+                _ => ContextUsageSource::Live,
+            };
+            self.footer_snapshot.context_usage = Some(ContextUsageDisplay {
+                tokens,
+                context_window: window,
+                percent,
+                source,
+            });
+        }
+        if let Some(usage) = v.get("sessionUsage").and_then(serde_json::Value::as_object) {
+            if let Some(inp) = usage.get("input").and_then(serde_json::Value::as_u64) {
+                self.footer_snapshot.session_input_tokens = inp;
+            }
+            if let Some(out) = usage.get("output").and_then(serde_json::Value::as_u64) {
+                self.footer_snapshot.session_output_tokens = out;
+            }
+            let cost = usage
+                .get("costTotal")
+                .and_then(serde_json::Value::as_f64)
+                .or_else(|| usage.get("cost").and_then(serde_json::Value::as_f64))
+                .or_else(|| {
+                    usage
+                        .get("cost")
+                        .and_then(|c| c.get("total"))
+                        .and_then(serde_json::Value::as_f64)
+                });
+            if let Some(c) = cost {
+                self.footer_snapshot.cost_usd = Some(c);
+            }
+        }
+        if let Some(cache_val) = v.get("cacheLastPct") {
+            self.footer_snapshot.cache_hit_pct = cache_val.as_f64();
+        }
+        if let Some(tp) = v.get("throughput").and_then(serde_json::Value::as_object) {
+            let out_tok = tp.get("outputTokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            let dur_ms = tp.get("durationMs").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            if out_tok > 0 && dur_ms > 0 {
+                self.speed_tracker.record_completed(out_tok, dur_ms);
+            }
+            if let Some(tps) = tp
+                .get("tokensPerSecond")
+                .and_then(serde_json::Value::as_f64)
+                .filter(|x| x.is_finite() && *x > 0.0)
+            {
+                self.footer_snapshot.speed = Some(OutputSpeedSample {
+                    tokens_per_sec: tps,
+                    estimated: false,
+                });
+                self.working_indicator.snapshot.tokens_per_sec = Some(tps);
+            }
+        }
+        if let Some(tools) = v.get("activeTools").and_then(serde_json::Value::as_array) {
+            self.active_tools = tools
+                .iter()
+                .filter_map(|t| {
+                    t.get("toolName")
+                        .or_else(|| t.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .collect();
+            self.working_indicator.snapshot.active_tool_first = self.active_tools.first().cloned();
+            self.working_indicator.snapshot.active_tool_count = self.active_tools.len();
+        }
+        if let Some(act) = v.get("activity").and_then(serde_json::Value::as_object) {
+            if let Some(elapsed) = act.get("elapsedMs").and_then(serde_json::Value::as_u64) {
+                self.working_indicator.snapshot.elapsed_ms = elapsed;
+            }
+            if let Some(phase_str) = act.get("phase").and_then(serde_json::Value::as_str) {
+                let phase = match phase_str {
+                    "waiting_for_input" | "waiting" => ActivityPhase::WaitingForInput,
+                    "writing" => ActivityPhase::Writing,
+                    _ => ActivityPhase::Working,
+                };
+                self.working_indicator.snapshot.phase = phase;
+            }
+        }
     }
 }
 

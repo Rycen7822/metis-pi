@@ -627,6 +627,19 @@ impl ModalStack {
             self.questionnaire = None;
             closed = true;
         }
+        let ov_before = self.overlays.len();
+        self.overlays.retain(|ov| {
+            !matches!(
+                &ov.panel,
+                crate::panels::ActiveMetisPanel::CondenseForm {
+                    decision_request_id: Some(id),
+                    ..
+                } if id == request_id
+            )
+        });
+        if self.overlays.len() != ov_before {
+            closed = true;
+        }
         let before = self.decisions.len();
         self.decisions.retain(|d| d.request_id() != request_id);
         closed || self.decisions.len() != before

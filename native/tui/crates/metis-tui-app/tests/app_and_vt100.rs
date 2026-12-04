@@ -6,24 +6,25 @@ use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metis_tui_app::app::{
-    AppCommand, AppState, ENV_METIS_CLIPBOARD_SINK, MAX_OSC52_RAW_BYTES, copy_to_clipboard,
-    process_stdin_events,
+    AppCommand, AppState, ENV_METIS_CLIPBOARD_SINK, MAX_OSC52_RAW_BYTES, clamp_animation_deadline,
+    copy_to_clipboard, process_stdin_events,
 };
 use metis_tui_app::cli::ENV_METIS_PI_CLI;
 use metis_tui_app::history::{EntryImage, EntryKind};
 use metis_tui_app::modals::{ActiveSelector, FocusTarget};
-use metis_tui_app::panels::ActiveMetisPanel;
+use metis_tui_app::panels::{ActiveMetisPanel, parse_subagent_widget_lines};
 use metis_tui_tty::paste_burst::{FlushResult, PasteBurst};
 use metis_tui_tty::stdin_buffer::StdinEvent;
 use metis_tui_tty::writer::EnvLookup;
 use metis_tui_protocol::{
     BlockedKind, BlockDeltaPayload, BootDecisionKind, BootDecisionOption, BootDecisionPayload,
-    CompletionItem, CompletionResultPayload, CoordUnit, CycleDirection, DecisionField,
-    DecisionKind, DecisionOpenPayload, DecisionOption, HistoryViewKind, HostReadyPayload, Message,
-    NativeViewKind, ResponsePayload, RunSettledPayload, RunStartedPayload, SnapshotKey,
-    StatusPayload, StreamKind, ToolFinishedPayload, ToolPhase, ToolPreviewPayload,
-    ToolStartedPayload, TreeChildItem, TreeChildrenResultPayload, TurnAckPayload, TurnDisposition,
-    ViewOpenPayload, ViewStatePatchPayload, WidgetPayload, WidgetPlacement, WireEnvelope,
+    CompletionItem, CompletionResultPayload, CoordUnit, CycleDirection, DecisionClosePayload,
+    DecisionField, DecisionKind, DecisionOpenPayload, DecisionOption, HistoryViewKind,
+    HostReadyPayload, Message, NativeViewKind, ResponsePayload, RunSettledPayload,
+    RunStartedPayload, SnapshotKey, StatusPayload, StreamKind, ToolFinishedPayload, ToolPhase,
+    ToolPreviewPayload, ToolStartedPayload, TreeChildItem, TreeChildrenResultPayload,
+    TurnAckPayload, TurnDisposition, ViewClosePayload, ViewOpenPayload, ViewStatePatchPayload,
+    WidgetPayload, WidgetPlacement, WireEnvelope,
 };
 use metis_tui_render::{DiffEmitter, DiffOptions, SelectionExtractor, SelectionRange};
 use metis_tui_tty::keys::KeyContext;
@@ -1118,7 +1119,10 @@ fn metis_panels_questionnaire_btw_goal_judge_subagents_bgshell_condense_and_mcp(
     assert!(matches!(
         btw_cmds.as_slice(),
         [AppCommand::SendEnvelope(e)]
-            if matches!(&e.message, Message::Action(a) if a.target == "btw" && a.kind == "submit")
+            if matches!(
+                &e.message,
+                Message::Action(a) if a.target == "btw" && a.kind == "prompt" && a.payload["text"] == "check logs"
+            )
     ));
     let _ = app.handle_key_sequence("\x1b", ctx, t0); // close BTW
 
@@ -1172,7 +1176,7 @@ fn metis_panels_questionnaire_btw_goal_judge_subagents_bgshell_condense_and_mcp(
     assert!(matches!(
         bg_cmds.as_slice(),
         [AppCommand::SendEnvelope(e)]
-            if matches!(&e.message, Message::Action(a) if a.target == "bg_shell" && a.kind == "fold")
+            if matches!(&e.message, Message::Action(a) if a.target == "bg_shell" && a.kind == "toggle")
     ));
 
     let _ = app.handle_host_envelope(WireEnvelope::control(
@@ -1209,4 +1213,458 @@ fn metis_panels_questionnaire_btw_goal_judge_subagents_bgshell_condense_and_mcp(
             if matches!(&e.message, Message::Action(a) if a.target == "mcp" && a.kind == "reconnect")
     ));
     let _ = app.render_frame(100, 30);
+}
+
+#[test]
+fn regression_idle_delta_epoch_deadline_and_animation_deadline_clamp() {
+    let mut app = ready_app();
+    // Simulate a previous tick far in the past, then returning to idle.
+    let past = Instant::now() - Duration::from_secs(900);
+    app.reset_animation_clock(past);
+    assert_eq!(app.next_animation_interval(), None);
+
+    // Open a `skip` questionnaire with an epoch deadline (`now + 45s`).
+    let now_epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let epoch_deadline = now_epoch_ms + 45_000;
+    let q_params = QuestionParams {
+        questions: vec![QuestionData {
+            question: "Deploy?".into(),
+            header: "Deploy".into(),
+            options: vec![
+                QuestionOption { label: "Yes".into(), description: "Now".into(), preview: None },
+                QuestionOption { label: "No".into(), description: "Later".into(), preview: None },
+            ],
+            multi_select: false,
+        }],
+        mode: QuestionMode::Skip,
+    };
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(1),
+        Message::DecisionOpen(DecisionOpenPayload {
+            request_id: "q-epoch-1".into(),
+            kind: DecisionKind::Questionnaire,
+            title: "Deploy".into(),
+            message: None,
+            options: Vec::new(),
+            fields: Vec::new(),
+            prefill: Some(serde_json::to_string(&q_params).unwrap()),
+            placeholder: None,
+            deadline_ms: Some(epoch_deadline),
+            blocked_kind: BlockedKind::Input,
+            cancellable: true,
+        }),
+    ));
+    let rem_init = app.modals.questionnaire.as_ref().unwrap().remaining_skip_ms().unwrap();
+    assert!((40_000..=45_000).contains(&rem_init), "epoch deadline respected: {rem_init}ms");
+
+    // First 1s tick after 15m idle MUST NOT time out immediately!
+    let t_now = Instant::now();
+    let (_, cmds) = app.tick_animations(t_now + Duration::from_secs(1));
+    assert!(cmds.is_empty(), "questionnaire must NOT time out on first tick after long idle");
+    assert!(app.modals.questionnaire.is_some());
+    let rem_after = app.modals.questionnaire.as_ref().unwrap().remaining_skip_ms().unwrap();
+    assert!((39_000..rem_init).contains(&rem_after));
+
+    // Verify `clamp_animation_deadline` shortens a 1s deadline when a 32ms shimmer starts.
+    let dl_1s = clamp_animation_deadline(None, t_now, Some(Duration::from_secs(1))).unwrap();
+    let dl_32ms = clamp_animation_deadline(Some(dl_1s), t_now, Some(Duration::from_millis(32))).unwrap();
+    assert_eq!(dl_32ms, t_now + Duration::from_millis(32));
+    assert_eq!(clamp_animation_deadline(Some(dl_32ms), t_now, None), None);
+}
+
+#[test]
+fn regression_metis_telemetry_populates_chrome_without_leaking_json() {
+    let mut app = ready_app();
+    let telemetry = json!({
+        "revision": 3,
+        "cwd": "/repo/metis-pi",
+        "model": {
+            "id": "claude-sonnet-4",
+            "provider": "anthropic",
+            "responseModel": "claude-sonnet-4-20250514",
+            "thinkingLevel": "high",
+            "contextWindow": 200000
+        },
+        "contextUsage": {
+            "tokens": 42000,
+            "contextWindow": 200000,
+            "percent": 21.0,
+            "source": "condense-estimate"
+        },
+        "sessionUsage": {
+            "input": 12000,
+            "output": 3400,
+            "cacheRead": 8000,
+            "cacheWrite": 1000,
+            "costTotal": 0.1234
+        },
+        "cacheLastPct": 82.5,
+        "throughput": {
+            "outputTokens": 500,
+            "durationMs": 5000,
+            "tokensPerSecond": 100.0
+        },
+        "activeTools": [{ "toolCallId": "t1", "toolName": "bash", "isCodemode": false }],
+        "activity": { "phase": "writing", "elapsedMs": 2500 }
+    });
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(1),
+        Message::Status(StatusPayload {
+            key: "metis:telemetry".into(),
+            text: Some(telemetry.to_string()),
+        }),
+    ));
+
+    // Must NEVER store raw telemetry JSON in `statuses` or `footer_snapshot.extension_statuses`!
+    assert!(app.store.statuses.iter().all(|(k, _)| k != "metis:telemetry"));
+    assert!(app.store.footer_snapshot.extension_statuses.is_empty());
+    assert_eq!(app.store.footer_snapshot.model_id.as_deref(), Some("claude-sonnet-4"));
+    assert_eq!(app.store.footer_snapshot.routed_model_id.as_deref(), Some("claude-sonnet-4-20250514"));
+    assert_eq!(app.store.footer_snapshot.thinking_level.as_deref(), Some("high"));
+    assert_eq!(app.store.footer_snapshot.session_input_tokens, 12_000);
+    assert_eq!(app.store.footer_snapshot.session_output_tokens, 3_400);
+    assert_eq!(app.store.footer_snapshot.cache_hit_pct, Some(82.5));
+    assert_eq!(app.store.footer_snapshot.cost_usd, Some(0.1234));
+    assert_eq!(app.store.footer_snapshot.speed.unwrap().tokens_per_sec, 100.0);
+
+    let emitter = DiffEmitter::new(DiffOptions::default());
+    let (_, ansi) = app.render_ansi(None, 120, 24, &emitter);
+    let mut vt = vt100::Parser::new(24, 120, 0);
+    vt.process(ansi.as_bytes());
+    let screen = vt.screen().contents();
+    assert!(screen.contains("claude-sonnet-4"));
+    assert!(!screen.contains("sessionUsage"), "raw telemetry JSON must NEVER leak to footer");
+}
+
+#[test]
+fn regression_canonical_host_bridges_wire_contracts_all_panels() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let t0 = Instant::now();
+
+    // 1. Questionnaire: exact `questionnaire.ts` fields (q:0 + global_note with 0 options!) -> mounts QuestionnaireModal!
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(1),
+        Message::DecisionOpen(DecisionOpenPayload {
+            request_id: "q-canon-1".into(),
+            kind: DecisionKind::Questionnaire,
+            title: "Runtime".into(),
+            message: None,
+            options: Vec::new(),
+            fields: vec![
+                DecisionField {
+                    id: "q:0".into(),
+                    label: "Choose target?".into(),
+                    kind: "single_select".into(),
+                    required: false,
+                    secret: false,
+                    placeholder: Some("Type something.".into()),
+                    default_value: Some(json!({ "header": "Target", "multiSelect": false, "allowCustom": true })),
+                    options: vec![
+                        DecisionOption { id: "Rust".into(), label: "Rust".into(), description: Some("Fast".into()), preview_markdown: None },
+                        DecisionOption { id: "Node".into(), label: "Node".into(), description: Some("JS".into()), preview_markdown: None },
+                    ],
+                },
+                DecisionField {
+                    id: "global_note".into(),
+                    label: "Global note".into(),
+                    kind: "text".into(),
+                    required: false,
+                    secret: false,
+                    placeholder: Some("Optional note".into()),
+                    default_value: None,
+                    options: Vec::new(),
+                },
+            ],
+            prefill: None,
+            placeholder: None,
+            deadline_ms: None,
+            blocked_kind: BlockedKind::Input,
+            cancellable: true,
+        }),
+    ));
+    assert!(app.modals.questionnaire.is_some(), "global_note field must not break QuestionnaireModal");
+    assert_eq!(app.modals.questionnaire.as_ref().unwrap().params.questions[0].header, "Target");
+    let q_reply = app.handle_key_sequence("\r", ctx, t0);
+    assert!(matches!(
+        q_reply.as_slice(),
+        [AppCommand::SendEnvelope(e)]
+            if matches!(
+                &e.message,
+                Message::DecisionReply(r)
+                    if r.values.as_ref().and_then(|v| v["q:0"]["answer"].as_str()) == Some("Rust")
+            )
+    ));
+
+    // 2. BTW: `/btw ask` -> open { question }, merges on view.open("btw"), renders `thread` + `pendingQuestion`,
+    //    Alt+P -> `set_access` { access: "write" }, Enter -> `prompt` { text }!
+    app.composer.set_text("/btw inspect logs".into());
+    let btw_open = app.handle_key_sequence("\r", ctx, t0);
+    assert!(matches!(
+        btw_open.as_slice(),
+        [AppCommand::SendEnvelope(e)]
+            if matches!(&e.message, Message::Action(a) if a.target == "btw" && a.kind == "open" && a.payload["question"] == "inspect logs")
+    ));
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(2),
+        Message::ViewOpen(ViewOpenPayload {
+            view_id: "btw".into(),
+            kind: NativeViewKind::Btw,
+            title: "BTW Side Chat".into(),
+            generation: 1,
+            state: json!({
+                "open": true,
+                "access": "read",
+                "status": "Busy",
+                "busy": true,
+                "activeTools": ["read"],
+                "thread": [{ "question": "Q1", "answer": "A1" }],
+                "pendingQuestion": "inspect logs"
+            }),
+        }),
+    ));
+    assert_eq!(app.modals.overlays.len(), 1, "view_id 'btw' merges without duplicating");
+    if let ActiveMetisPanel::Btw(btw) = &app.modals.overlays[0].panel {
+        assert!(btw.rows.iter().any(|r| r.plain_text().contains("A1")));
+        assert!(btw.rows.iter().any(|r| r.plain_text().contains("inspect logs")));
+    } else {
+        panic!("expected BtwPanel");
+    }
+    let acc_cmds = app.handle_key_sequence("\x1bp", ctx, t0); // Alt+P
+    assert!(matches!(
+        acc_cmds.as_slice(),
+        [AppCommand::SendEnvelope(e)]
+            if matches!(&e.message, Message::Action(a) if a.target == "btw" && a.kind == "set_access" && a.payload["access"] == "write")
+    ));
+    let _ = app.handle_key_sequence("\x1b", ctx, t0);
+
+    // 3. BgShell: `status` + `tailLines` + `folded` + `activeSessionId` + `CloseView("bg_shell")` clear!
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(3),
+        Message::ViewOpen(ViewOpenPayload {
+            view_id: "bg_shell".into(),
+            kind: NativeViewKind::BgShell,
+            title: "Background Shell".into(),
+            generation: 1,
+            state: json!({
+                "open": true,
+                "folded": false,
+                "activeSessionId": 2,
+                "sessions": [
+                    { "id": 1, "command": "make", "status": "exited", "exitCode": 0, "tailLines": ["ok"] },
+                    { "id": 2, "command": "watch", "status": "running", "tailLines": ["l1", "l2"] }
+                ]
+            }),
+        }),
+    ));
+    assert!(!app.store.bg_shell.folded);
+    assert_eq!(app.store.bg_shell.active_session_id, Some(2));
+    assert!(!app.store.bg_shell.sessions[0].running);
+    assert_eq!(app.store.bg_shell.sessions[1].output_tail, "l1\nl2");
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(4),
+        Message::ViewClose(ViewClosePayload {
+            view_id: "bg_shell".into(),
+            reason: Some("empty".into()),
+        }),
+    ));
+    assert!(app.store.bg_shell.sessions.is_empty());
+
+    // 4. Subagents: widget header/overflow filter + `agents` target + `inspection` + `answer` with `uiRequestId`!
+    let parsed_lines = parse_subagent_widget_lines(&[
+        "Subagents · 2 active".into(),
+        "  worker-a · running · bash…".into(),
+        "  +1 more active".into(),
+    ]);
+    assert_eq!(parsed_lines.len(), 1);
+    assert_eq!(parsed_lines[0].name, "worker-a");
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(5),
+        Message::ViewOpen(ViewOpenPayload {
+            view_id: "agents".into(),
+            kind: NativeViewKind::Agents,
+            title: "Subagents".into(),
+            generation: 1,
+            state: json!({
+                "open": true,
+                "selectedAgentId": "ag-7",
+                "agents": [{ "id": "ag-7", "name": "worker-a", "state": "needs_input" }],
+                "notices": [{ "agentId": "ag-7", "uiRequestId": "ui-99" }],
+                "inspection": { "agentId": "ag-7", "cursor": 4, "entries": ["line-from-pi-view"], "truncated": false, "loading": false }
+            }),
+        }),
+    ));
+    let _ = app.handle_key_sequence("a", ctx, t0);
+    for ch in "yes".chars() {
+        let _ = app.handle_key_sequence(&ch.to_string(), ctx, t0);
+    }
+    let ans_cmds = app.handle_key_sequence("\r", ctx, t0);
+    assert!(matches!(
+        ans_cmds.as_slice(),
+        [AppCommand::SendEnvelope(e)]
+            if matches!(
+                &e.message,
+                Message::Action(a)
+                    if a.target == "agents"
+                        && a.kind == "answer"
+                        && a.payload["agentId"] == "ag-7"
+                        && a.payload["answer"] == "yes"
+                        && a.payload["uiRequestId"] == "ui-99"
+            )
+    ));
+    let _ = app.handle_key_sequence("\x1b", ctx, t0);
+
+    // 5. Goal nested `state.goal` + `goal_judge` close target!
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(6),
+        Message::ViewOpen(ViewOpenPayload {
+            view_id: "goal".into(),
+            kind: NativeViewKind::Goal,
+            title: "Goal".into(),
+            generation: 1,
+            state: json!({
+                "open": true,
+                "goal": { "id": "g-42", "objective": "Build static PIE", "status": "active" },
+                "activeGateOpId": "op-gate-1"
+            }),
+        }),
+    ));
+    let gate_esc = app.handle_key_sequence("\x1b", ctx, t0);
+    assert!(matches!(
+        gate_esc.as_slice(),
+        [AppCommand::SendEnvelope(e)] if matches!(&e.message, Message::OpCancel(c) if c.target_request_id == "op-gate-1")
+    ));
+    app.modals.overlays.clear();
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(7),
+        Message::ViewOpen(ViewOpenPayload {
+            view_id: "goal_judge".into(),
+            kind: NativeViewKind::Unknown("goal_judge".into()),
+            title: "Goal Judge".into(),
+            generation: 1,
+            state: json!({
+                "open": true,
+                "activeJudgeOpId": null,
+                "turns": [{ "turnId": "t-1", "verdict": "continue", "summaryLine": "Keep going", "reasoning": "Tests green" }]
+            }),
+        }),
+    ));
+    let judge_close = app.handle_key_sequence("\x1b", ctx, t0);
+    assert!(matches!(
+        judge_close.as_slice(),
+        [AppCommand::SendEnvelope(e)]
+            if matches!(&e.message, Message::Action(a) if a.target == "goal_judge" && a.kind == "close")
+    ));
+
+    // 6. MCP `toolsCount` + `a` -> `auth` action!
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(8),
+        Message::ViewOpen(ViewOpenPayload {
+            view_id: "mcp".into(),
+            kind: NativeViewKind::Mcp,
+            title: "MCP".into(),
+            generation: 1,
+            state: json!({ "servers": [{ "name": "figma", "transport": "http", "status": "auth_required", "toolsCount": 6 }] }),
+        }),
+    ));
+    if let Some(ActiveMetisPanel::Mcp(m)) = app.modals.overlays.last().map(|o| &o.panel) {
+        assert_eq!(m.servers[0].tool_count, 6);
+    } else {
+        panic!("expected McpPanel");
+    }
+    let auth_cmds = app.handle_key_sequence("a", ctx, t0);
+    assert!(matches!(
+        auth_cmds.as_slice(),
+        [AppCommand::SendEnvelope(e)]
+            if matches!(&e.message, Message::Action(a) if a.target == "mcp" && a.kind == "auth" && a.payload["server"] == "figma")
+    ));
+    let _ = app.handle_key_sequence("\x1b", ctx, t0);
+
+    // 7. Condense `/pruner` form preserves `kind: "text"` fields as strings and closes on `CloseDecision`!
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(9),
+        Message::DecisionOpen(DecisionOpenPayload {
+            request_id: "pruner-form-1".into(),
+            kind: DecisionKind::Form,
+            title: "Pruner Settings".into(),
+            message: None,
+            options: Vec::new(),
+            fields: vec![DecisionField {
+                id: "protectedTools".into(),
+                label: "Protected tools".into(),
+                kind: "text".into(),
+                required: false,
+                secret: false,
+                placeholder: None,
+                default_value: Some(json!("bash, edit")),
+                options: Vec::new(),
+            }],
+            prefill: None,
+            placeholder: None,
+            deadline_ms: None,
+            blocked_kind: BlockedKind::Input,
+            cancellable: true,
+        }),
+    ));
+    let save_cmds = app.handle_key_sequence("\x13", ctx, t0); // Ctrl+S
+    assert!(matches!(
+        save_cmds.as_slice(),
+        [AppCommand::SendEnvelope(e)]
+            if matches!(
+                &e.message,
+                Message::DecisionReply(r)
+                    if r.values.as_ref().and_then(|v| v["protectedTools"].as_str()) == Some("bash, edit")
+            )
+    ));
+    // Re-open and verify CloseDecision closes ActiveMetisPanel::CondenseForm cleanly.
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(10),
+        Message::DecisionOpen(DecisionOpenPayload {
+            request_id: "pruner-form-2".into(),
+            kind: DecisionKind::Form,
+            title: "Pruner Settings".into(),
+            message: None,
+            options: Vec::new(),
+            fields: Vec::new(),
+            prefill: None,
+            placeholder: None,
+            deadline_ms: None,
+            blocked_kind: BlockedKind::Input,
+            cancellable: true,
+        }),
+    ));
+    assert!(!app.modals.overlays.is_empty());
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(11),
+        Message::DecisionClosed(DecisionClosePayload {
+            request_id: "pruner-form-2".into(),
+            reason: Some("cancelled".into()),
+        }),
+    ));
+    assert!(app.modals.overlays.is_empty());
+
+    // 8. Text paste `@main` with search_daemon_enabled emits QuerySearchDaemon follow-up command.
+    app.search_daemon_enabled = true;
+    let paste_cmds = app.handle_paste("@main");
+    assert!(matches!(
+        paste_cmds.as_slice(),
+        [AppCommand::QuerySearchDaemon { query, .. }] if query == "main"
+    ));
 }

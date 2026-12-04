@@ -1290,7 +1290,7 @@ fn paint_metis_overlay(
 ) -> Rect {
     match &mut entry.panel {
         ActiveMetisPanel::Btw(btw) => btw.render(buf, content, theme),
-        ActiveMetisPanel::Goal(popup) => {
+        ActiveMetisPanel::Goal { popup, .. } => {
             popup.render(buf, content, theme);
             centered_rect(content, content.width.min(92), content.height.min(24))
         }
@@ -1298,7 +1298,7 @@ fn paint_metis_overlay(
             viewer.render(buf, content, theme);
             centered_rect(content, content.width.min(92), content.height.min(24))
         }
-        ActiveMetisPanel::SubagentViewer(viewer) => {
+        ActiveMetisPanel::SubagentViewer { viewer, .. } => {
             viewer.render(buf, content, theme);
             let w = ((u32::from(content.width) * 90) / 100).max(20) as u16;
             let h = ((u32::from(content.height) * 80) / 100).max(8) as u16;

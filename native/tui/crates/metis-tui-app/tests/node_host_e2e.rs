@@ -637,11 +637,30 @@ const {{ transport, server }} = await startNativeHost(cliArgs, async () => ({{
       void uiCtx.openDecision({{
         kind: "questionnaire",
         title: "Select runtime",
-        prefill: JSON.stringify(qParams),
-        blockedKind: "input",
+        fields: [
+          {{
+            id: "q:0",
+            label: "Target runtime?",
+            kind: "single_select",
+            required: false,
+            defaultValue: {{ header: "Runtime", multiSelect: false, allowCustom: true }},
+            options: [
+              {{ id: "Rust", label: "Rust", description: "Native binary" }},
+              {{ id: "Node", label: "Node", description: "Headless host" }},
+            ],
+          }},
+          {{
+            id: "global_note",
+            label: "Global note",
+            kind: "text",
+            required: false,
+            options: [],
+          }},
+        ],
+        blockedKind: "question",
         cancellable: true,
       }}).then((reply) => {{
-        received.qAnswer = reply.values?.answers?.[0]?.answer ?? null;
+        received.qAnswer = reply.values?.["q:0"]?.answer ?? null;
         transport.sendEnvelope({{
           v: 1,
           lane: "control",
@@ -697,8 +716,8 @@ const {{ transport, server }} = await startNativeHost(cliArgs, async () => ({{
       return {{ provider: payload.provider, modelId: payload.modelId }};
     }}
     if (type === "action") {{
-      if (payload.target === "btw" && payload.kind === "submit") {{
-        received.btwSubmitted = payload.payload?.prompt ?? null;
+      if (payload.target === "btw" && payload.kind === "prompt") {{
+        received.btwSubmitted = payload.payload?.text ?? null;
         transport.sendEnvelope({{
           v: 1,
           lane: "control",
@@ -706,7 +725,7 @@ const {{ transport, server }} = await startNativeHost(cliArgs, async () => ({{
           payload: {{
             viewId: "btw-e2e",
             generation: 2,
-            patch: {{ status: "done", lines: [`BTW_ACK:${{received.btwSubmitted}}`] }},
+            patch: {{ status: "done", thread: [{{ question: received.btwSubmitted, answer: `BTW_ACK:${{received.btwSubmitted}}` }}] }},
           }},
         }});
       }}

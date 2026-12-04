@@ -297,6 +297,13 @@ impl QuestionnaireModal {
         }
     }
 
+    /// Initialize remaining `skip`-mode countdown from a host-supplied deadline (`<= SKIP_TIMEOUT_MS`).
+    pub fn set_remaining_skip_ms(&mut self, remaining_ms: u64) {
+        if self.params.mode == QuestionMode::Skip {
+            self.elapsed_ms = SKIP_TIMEOUT_MS.saturating_sub(remaining_ms.min(SKIP_TIMEOUT_MS));
+        }
+    }
+
     /// Advance the shared 10-minute `skip` timer by `delta`.
     /// On deadline expiry, emits `Done` with `cancelled: true, timed_out: Some(true)` (NEVER approval!).
     pub fn tick(&mut self, delta: Duration) -> QuestionnaireOutcome {

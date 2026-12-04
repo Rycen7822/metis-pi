@@ -1,6 +1,6 @@
 //! Fullscreen TUI state machine (`AppState`) and asynchronous terminal + backend event loop (`run_tui`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
@@ -88,6 +88,18 @@ struct PendingSearchQuery {
     fallback_envelope: WireEnvelope,
 }
 
+/// Compute the next animation wakeup deadline, shortening any longer pending deadline
+/// (e.g. a 1s questionnaire timer) whenever a faster animation (`32ms`/`100ms`) starts,
+/// and clearing to `None` when completely idle (zero idle timers).
+pub fn clamp_animation_deadline(
+    existing: Option<Instant>,
+    now: Instant,
+    interval: Option<Duration>,
+) -> Option<Instant> {
+    let candidate = now + interval?;
+    Some(existing.map_or(candidate, |prev| prev.min(candidate)))
+}
+
 /// Detect whether the active terminal supports Kitty graphics protocol.
 pub fn detect_kitty_graphics(env: &impl EnvLookup) -> bool {
     if let Some(val) = env.get("METIS_KITTY_GRAPHICS") {
@@ -131,7 +143,7 @@ pub struct AppState {
     last_left_press: Option<(u16, u16)>,
     last_ctrl_c_at: Option<Instant>,
     last_esc_at: Option<Instant>,
-    last_anim_tick: Instant,
+    last_anim_tick: Option<Instant>,
     started_at: Instant,
     pending_prompt: Option<(String, String, Vec<PastedImageFile>)>,
     pending_search: Option<PendingSearchQuery>,
@@ -169,7 +181,7 @@ impl AppState {
             last_left_press: None,
             last_ctrl_c_at: None,
             last_esc_at: None,
-            last_anim_tick: Instant::now(),
+            last_anim_tick: None,
             started_at: Instant::now(),
             pending_prompt: None,
             pending_search: None,
@@ -195,10 +207,22 @@ impl AppState {
         .min()
     }
 
+    /// Reset animation tick baseline when transitioning idle→active (or on questionnaire open)
+    /// so elapsed idle time is never charged to a newly opened `skip` timer.
+    pub fn reset_animation_clock(&mut self, now: Instant) {
+        self.last_anim_tick = Some(now);
+    }
+
     /// Advance active UI animations & timers; returns `(dirty, side_effect_commands)`.
     pub fn tick_animations(&mut self, now: Instant) -> (bool, Vec<AppCommand>) {
-        let delta = now.saturating_duration_since(self.last_anim_tick);
-        self.last_anim_tick = now;
+        if self.next_animation_interval().is_none() {
+            self.last_anim_tick = None;
+            return (false, Vec::new());
+        }
+        let delta = self
+            .last_anim_tick
+            .map_or(Duration::ZERO, |prev| now.saturating_duration_since(prev));
+        self.last_anim_tick = Some(now);
         let mut dirty = self.store.advance_working_animation(now);
         if self.store.subagent_widget.tick(delta) {
             dirty = true;
@@ -211,6 +235,9 @@ impl AppState {
                 dirty = true;
                 cmds.extend(panels::apply_questionnaire_outcome(self, req_id, outcome));
             }
+        }
+        if self.next_animation_interval().is_none() {
+            self.last_anim_tick = None;
         }
         (dirty, cmds)
     }
@@ -376,6 +403,7 @@ impl AppState {
 
     /// Handle an incoming decoded protocol envelope from the Node headless host.
     pub fn handle_host_envelope(&mut self, env: WireEnvelope) -> Vec<AppCommand> {
+        let was_idle = self.next_animation_interval().is_none();
         let effects = self.store.reduce_envelope(env);
         let mut cmds = Vec::new();
         for effect in effects {
@@ -433,6 +461,7 @@ impl AppState {
                             cmds.push(AppCommand::WriteTerminalRaw("\x07".to_string()));
                         }
                         self.modals.questionnaire = Some(modal);
+                        self.last_anim_tick = Some(Instant::now());
                     } else if payload.kind == DecisionKind::Form
                         && panels::is_pruner_form_decision(&payload)
                     {
@@ -455,22 +484,29 @@ impl AppState {
                     self.modals.close_decision(&close.request_id);
                 }
                 StoreEffect::OpenView(payload) => {
-                    if payload.kind == NativeViewKind::BgShell {
-                        self.store.bg_shell.sessions = panels::parse_bg_shells_json(&payload.state);
-                        self.store.bg_shell.folded = false;
+                    if payload.kind == NativeViewKind::BgShell || payload.view_id == "bg_shell" {
+                        panels::apply_bg_shell_state(&mut self.store.bg_shell, &payload.state);
                     } else {
                         self.modals.open_overlay(payload, &self.theme);
                     }
                 }
                 StoreEffect::PatchView(patch) => {
-                    if self.modals.overlays.iter().any(|v| v.view_id == patch.view_id) {
+                    if patch.view_id == "bg_shell" {
+                        panels::apply_bg_shell_state(&mut self.store.bg_shell, &patch.patch);
+                    } else if self.modals.overlays.iter().any(|v| v.view_id == patch.view_id) {
                         self.modals.patch_overlay(patch, &self.theme);
                     } else if patch.patch.get("sessions").is_some() {
-                        self.store.bg_shell.sessions = panels::parse_bg_shells_json(&patch.patch);
+                        panels::apply_bg_shell_state(&mut self.store.bg_shell, &patch.patch);
                     }
                 }
                 StoreEffect::CloseView(close) => {
-                    self.modals.close_overlay(&close.view_id);
+                    if close.view_id == "bg_shell" {
+                        self.store.bg_shell.sessions.clear();
+                        self.store.bg_shell.active_session_id = None;
+                        self.store.bg_shell.folded = true;
+                    } else {
+                        self.modals.close_overlay(&close.view_id);
+                    }
                 }
                 StoreEffect::ReadEditorText(req) => {
                     let reply = EditorReadTextReplyPayload {
@@ -554,6 +590,12 @@ impl AppState {
                     cmds.push(AppCommand::SetTitle(title));
                 }
             }
+        }
+        let now_active = self.next_animation_interval().is_some();
+        if was_idle && now_active {
+            self.last_anim_tick = Some(Instant::now());
+        } else if !now_active {
+            self.last_anim_tick = None;
         }
         cmds
     }
@@ -1761,13 +1803,7 @@ pub async fn run_tui(
 
     while !state.should_quit {
         let now = Instant::now();
-        if let Some(interval) = state.next_animation_interval() {
-            if next_anim_at.is_none() {
-                next_anim_at = Some(now + interval);
-            }
-        } else {
-            next_anim_at = None;
-        }
+        next_anim_at = clamp_animation_deadline(next_anim_at, now, state.next_animation_interval());
         let service_deadline = services.has_pending_poll().then_some(now + SERVICE_POLL_INTERVAL);
         let wait_until = [
             tty.next_deadline(),
@@ -2048,7 +2084,8 @@ fn execute_commands(
     prev_frame: &mut Option<CellBuffer>,
     size: &mut metis_tui_tty::platform::TerminalSize,
 ) -> io::Result<()> {
-    for cmd in cmds {
+    let mut queue: VecDeque<AppCommand> = cmds.into();
+    while let Some(cmd) = queue.pop_front() {
         match cmd {
             AppCommand::SendEnvelope(env_msg) => {
                 let _ = ipc.try_send_envelope(*env_msg);
@@ -2063,10 +2100,8 @@ fn execute_commands(
                 services.request_git(state.cwd_path.clone());
             }
             AppCommand::QuerySearchDaemon { query, limit } => {
-                if let Some(AppCommand::SendEnvelope(fallback)) =
-                    services.request_search(state, query, limit)
-                {
-                    let _ = ipc.try_send_envelope(*fallback);
+                if let Some(fallback) = services.request_search(state, query, limit) {
+                    queue.push_back(fallback);
                 }
             }
             AppCommand::CopyToClipboard(text) => {
@@ -2084,11 +2119,8 @@ fn execute_commands(
                 Ok(pasted) => state.attach_pasted_image(pasted),
                 Err(_) => match clipboard.paste_text() {
                     Ok(text) if !text.is_empty() => {
-                        let follow = state.handle_paste(&text);
-                        for next in follow {
-                            if let AppCommand::SendEnvelope(env_msg) = next {
-                                let _ = ipc.try_send_envelope(*env_msg);
-                            }
+                        for next in state.handle_paste(&text) {
+                            queue.push_back(next);
                         }
                     }
                     Ok(_) | Err(ClipboardError::NoContent) => {

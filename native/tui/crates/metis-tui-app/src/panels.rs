@@ -1,7 +1,10 @@
-//! First-class Metis native panels & protocol adapters:
+//! First-class Metis native panels & protocol adapters aligned with `src/tui-host/metis-bridges/`:
 //! `QuestionnaireModal`, `BtwPanel`, `GoalPopup`, `GoalJudgeViewer`,
 //! `SubagentWidget`/`SubagentViewer`, `BackgroundShellWidget`,
 //! `CondenseFormModal`/`CondenseProgressWidget`, and `McpPanel`.
+
+use std::collections::HashMap;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use metis_tui_protocol::{
     ActionPayload, DecisionOpenPayload, DecisionReplyPayload, Message, NativeViewKind, NotifyLevel,
@@ -11,16 +14,16 @@ use metis_tui_render::{
     CopySpanKind, RowBreakKind, Style, StyledRow, StyledSpan, Theme, ThemeToken,
 };
 use metis_tui_widgets::{
-    BgShellAction, BgShellSession, BtwAccess, BtwAction, BtwPanel, CondenseField,
-    CondenseFormAction, CondenseFormModal, CondenseOption, CondenseProgressWidget,
+    BackgroundShellWidget, BgShellAction, BgShellSession, BtwAccess, BtwAction, BtwPanel,
+    CondenseField, CondenseFormAction, CondenseFormModal, CondenseOption, CondenseProgressWidget,
     GoalAction, GoalGateView, GoalJudgeAction, GoalJudgeViewer, GoalPopup, GoalSnapshot,
     GoalStatus, GoalWaitBarrier, JudgeTurnView, KeyEvent, McpAction, McpPanel, McpServerItem,
     McpServerStatus, MouseEvent, QuestionData, QuestionMode, QuestionOption, QuestionParams,
-    QuestionnaireModal, QuestionnaireOutcome, QuestionnaireResult, SelectorOutcome,
-    SubagentSummary, SubagentViewer, SubagentViewerAction, SubagentViewerTab,
+    QuestionnaireModal, QuestionnaireOutcome, QuestionnaireResult, SKIP_TIMEOUT_MS,
+    SelectorOutcome, SubagentSummary, SubagentViewer, SubagentViewerAction, SubagentViewerTab,
     validate_question_params,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::app::{AppCommand, AppState};
 use crate::modals::NativeOverlayView;
@@ -37,9 +40,15 @@ pub struct MetisOverlayEntry {
 #[derive(Debug, Clone)]
 pub enum ActiveMetisPanel {
     Btw(BtwPanel),
-    Goal(Box<GoalPopup>),
+    Goal {
+        popup: Box<GoalPopup>,
+        original_objective: String,
+    },
     GoalJudge(GoalJudgeViewer),
-    SubagentViewer(SubagentViewer),
+    SubagentViewer {
+        viewer: SubagentViewer,
+        ui_request_ids: HashMap<String, String>,
+    },
     CondenseForm {
         form: CondenseFormModal,
         decision_request_id: Option<String>,
@@ -62,18 +71,24 @@ impl MetisOverlayEntry {
             NativeViewKind::Goal => build_goal_or_judge_panel(&payload.title, &payload.state),
             NativeViewKind::Unknown(k) if k.eq_ignore_ascii_case("goal_judge") => {
                 let turns = parse_judge_turns(&payload.state).unwrap_or_default();
-                let active_op_id = extract_str(&payload.state, &["activeOpId", "active_op_id"]);
+                let active_op_id =
+                    extract_str(&payload.state, &["activeJudgeOpId", "activeOpId", "active_op_id"]);
                 ActiveMetisPanel::GoalJudge(GoalJudgeViewer::new(payload.title, turns, active_op_id))
             }
             NativeViewKind::Agents => {
-                let viewer = parse_subagent_viewer(&payload.state, theme);
-                ActiveMetisPanel::SubagentViewer(viewer)
+                let (viewer, ui_request_ids) = parse_subagent_viewer(&payload.state, theme);
+                ActiveMetisPanel::SubagentViewer {
+                    viewer,
+                    ui_request_ids,
+                }
             }
             NativeViewKind::Mcp => {
                 let servers = parse_mcp_servers(&payload.state);
                 ActiveMetisPanel::Mcp(McpPanel::new(servers))
             }
-            NativeViewKind::Unknown(k) if k.eq_ignore_ascii_case("pruner") || k.eq_ignore_ascii_case("condense") => {
+            NativeViewKind::Unknown(k)
+                if k.eq_ignore_ascii_case("pruner") || k.eq_ignore_ascii_case("condense") =>
+            {
                 ActiveMetisPanel::CondenseForm {
                     form: parse_condense_form(&payload.state),
                     decision_request_id: None,
@@ -96,25 +111,37 @@ impl MetisOverlayEntry {
         self.generation = patch.generation;
         match &mut self.panel {
             ActiveMetisPanel::Btw(btw) => apply_btw_state(btw, &patch.patch, theme),
-            ActiveMetisPanel::Goal(popup) => {
+            ActiveMetisPanel::Goal {
+                popup,
+                original_objective,
+            } => {
                 if patch.patch.get("turns").is_some()
                     || patch.patch.get("view").and_then(Value::as_str) == Some("judge")
                 {
                     self.panel = build_goal_or_judge_panel("Goal Judge", &patch.patch);
                 } else {
                     apply_goal_patch(&mut popup.goal, &patch.patch);
+                    *original_objective = popup.goal.objective.clone();
                 }
             }
             ActiveMetisPanel::GoalJudge(viewer) => {
                 if let Some(turns) = parse_judge_turns(&patch.patch) {
                     viewer.turns = turns;
                 }
-                if let Some(op_id) = patch.patch.get("activeOpId").or_else(|| patch.patch.get("active_op_id")) {
+                if let Some(op_id) = patch
+                    .patch
+                    .get("activeJudgeOpId")
+                    .or_else(|| patch.patch.get("activeOpId"))
+                    .or_else(|| patch.patch.get("active_op_id"))
+                {
                     viewer.active_op_id = op_id.as_str().map(ToString::to_string);
                 }
             }
-            ActiveMetisPanel::SubagentViewer(viewer) => {
-                apply_subagent_viewer_patch(viewer, &patch.patch, theme);
+            ActiveMetisPanel::SubagentViewer {
+                viewer,
+                ui_request_ids,
+            } => {
+                apply_subagent_viewer_patch(viewer, ui_request_ids, &patch.patch, theme);
             }
             ActiveMetisPanel::CondenseForm { form, .. } => {
                 if patch.patch.get("fields").is_some() {
@@ -136,11 +163,23 @@ impl MetisOverlayEntry {
 }
 
 /// Build a native `QuestionnaireModal` from `decision.open` (`DecisionKind::Questionnaire`),
-/// supporting both JSON `QuestionParams` in `prefill` and structured `DecisionField`s.
+/// supporting both structured `DecisionField`s from `questionnaire.ts` (ignoring `global_note`
+/// field and reading `defaultValue.header`) and JSON `QuestionParams` in `prefill`.
 pub fn try_build_questionnaire(payload: &DecisionOpenPayload) -> Option<QuestionnaireModal> {
     let params = parse_question_params(payload)?;
     validate_question_params(&params).ok()?;
-    Some(QuestionnaireModal::new(payload.request_id.clone(), params))
+    let mut modal = QuestionnaireModal::new(payload.request_id.clone(), params);
+    if let Some(dl) = payload.deadline_ms {
+        let now_epoch_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        if dl > now_epoch_ms {
+            modal.set_remaining_skip_ms(dl.saturating_sub(now_epoch_ms));
+        } else if dl > 0 && dl <= SKIP_TIMEOUT_MS {
+            modal.set_remaining_skip_ms(dl);
+        }
+    }
+    Some(modal)
 }
 
 /// Check if a `DecisionKind::Form` payload represents the `/pruner` condense settings form.
@@ -149,7 +188,8 @@ pub fn is_pruner_form_decision(payload: &DecisionOpenPayload) -> bool {
     title.contains("pruner") || title.contains("condense")
 }
 
-/// Build a `CondenseFormModal` from a `DecisionKind::Form` payload.
+/// Build a `CondenseFormModal` from a `DecisionKind::Form` payload, preserving `kind: "text"`
+/// fields (such as `protectedTools` / `protectedPaths`) as string values instead of booleans.
 pub fn build_condense_form_from_decision(payload: &DecisionOpenPayload) -> CondenseFormModal {
     if payload.fields.is_empty() {
         return CondenseFormModal::default_pruner_form();
@@ -158,7 +198,15 @@ pub fn build_condense_form_from_decision(payload: &DecisionOpenPayload) -> Conde
         .fields
         .iter()
         .map(|f| {
-            let options: Vec<CondenseOption> = if f.options.is_empty() {
+            let options: Vec<CondenseOption> = if !f.options.is_empty() {
+                f.options
+                    .iter()
+                    .map(|o| CondenseOption {
+                        value: json!(o.id),
+                        label: o.label.clone(),
+                    })
+                    .collect()
+            } else if f.kind.eq_ignore_ascii_case("boolean") {
                 vec![
                     CondenseOption {
                         value: json!(true),
@@ -170,18 +218,37 @@ pub fn build_condense_form_from_decision(payload: &DecisionOpenPayload) -> Conde
                     },
                 ]
             } else {
-                f.options
-                    .iter()
-                    .map(|o| CondenseOption {
-                        value: json!(o.id),
-                        label: o.label.clone(),
-                    })
-                    .collect()
+                // Text field (e.g. `protectedTools`, `protectedPaths`): preserve string type!
+                let default_str = f
+                    .default_value
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let mut opts = vec![CondenseOption {
+                    value: json!(default_str),
+                    label: if default_str.is_empty() {
+                        "(none)".into()
+                    } else {
+                        default_str.clone()
+                    },
+                }];
+                if !default_str.is_empty() {
+                    opts.push(CondenseOption {
+                        value: json!(""),
+                        label: "(none)".into(),
+                    });
+                }
+                opts
             };
             let selected = f
                 .default_value
                 .as_ref()
-                .and_then(|def| options.iter().position(|o| &o.value == def))
+                .and_then(|def| {
+                    options
+                        .iter()
+                        .position(|o| &o.value == def || (def.as_str() == Some(o.label.as_str())))
+                })
                 .unwrap_or(0);
             CondenseField {
                 id: f.id.clone(),
@@ -230,14 +297,33 @@ pub fn apply_questionnaire_outcome(
     }
 }
 
-/// Build the wire `decision.reply` envelope for a completed/cancelled/timed-out questionnaire.
+/// Build the wire `decision.reply` envelope for a completed/cancelled/timed-out questionnaire,
+/// encoding `values` keyed by `"q:<idx>"` and `"global_note"` to match
+/// `mapDecisionReplyToQuestionnaireResult` in `src/tui-host/metis-bridges/questionnaire.ts`.
 pub fn build_questionnaire_reply_cmd(
     request_id: String,
     result: QuestionnaireResult,
 ) -> AppCommand {
     let timed_out = result.timed_out.unwrap_or(false);
     let cancelled = result.cancelled || timed_out;
-    let values = serde_json::to_value(&result).ok();
+    let mut values_map = Map::new();
+    for ans in &result.answers {
+        let mut entry = Map::new();
+        entry.insert("kind".into(), json!(ans.kind));
+        entry.insert("answer".into(), json!(ans.answer));
+        if let Some(selected) = &ans.selected {
+            entry.insert("selected".into(), json!(selected));
+        }
+        if let Some(notes) = &ans.notes {
+            entry.insert("notes".into(), json!(notes));
+        }
+        values_map.insert(format!("q:{}", ans.question_index), Value::Object(entry));
+    }
+    if let Some(global_note) = &result.global_note
+        && !global_note.trim().is_empty()
+    {
+        values_map.insert("global_note".into(), json!(global_note));
+    }
     AppCommand::SendEnvelope(Box::new(WireEnvelope::control(
         None,
         None,
@@ -246,7 +332,7 @@ pub fn build_questionnaire_reply_cmd(
             choice_id: None,
             confirmed: Some(!cancelled),
             value: None,
-            values,
+            values: Some(Value::Object(values_map)),
             cancelled,
             timed_out,
         }),
@@ -270,9 +356,21 @@ pub fn handle_metis_overlay_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCom
             SelectorOutcome::Closed => keep = false,
             SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
         },
-        ActiveMetisPanel::Goal(popup) => match popup.handle_key(key) {
+        ActiveMetisPanel::Goal {
+            popup,
+            original_objective,
+        } => match popup.handle_key(key) {
             SelectorOutcome::Action(act) => {
-                handle_goal_action(app, entry.generation, act, &mut keep, &mut cmds);
+                let goal_id = popup.goal.id.clone();
+                handle_goal_action(
+                    app,
+                    entry.generation,
+                    &goal_id,
+                    original_objective,
+                    act,
+                    &mut keep,
+                    &mut cmds,
+                );
             }
             SelectorOutcome::Closed => keep = false,
             SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
@@ -284,13 +382,29 @@ pub fn handle_metis_overlay_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCom
             }
             SelectorOutcome::Action(GoalJudgeAction::Close) | SelectorOutcome::Closed => {
                 keep = false;
-                cmds.push(build_action_cmd(app, "goal", entry.generation, "close", json!({})));
+                cmds.push(build_action_cmd(
+                    app,
+                    "goal_judge",
+                    entry.generation,
+                    "close",
+                    json!({}),
+                ));
             }
             SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
         },
-        ActiveMetisPanel::SubagentViewer(viewer) => match viewer.handle_key(key) {
+        ActiveMetisPanel::SubagentViewer {
+            viewer,
+            ui_request_ids,
+        } => match viewer.handle_key(key) {
             SelectorOutcome::Action(act) => {
-                handle_subagent_viewer_action(app, entry.generation, act, &mut keep, &mut cmds);
+                handle_subagent_viewer_action(
+                    app,
+                    entry.generation,
+                    ui_request_ids,
+                    act,
+                    &mut keep,
+                    &mut cmds,
+                );
             }
             SelectorOutcome::Closed => keep = false,
             SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
@@ -390,9 +504,21 @@ pub fn handle_metis_overlay_mouse(app: &mut AppState, event: MouseEvent) -> Vec<
             SelectorOutcome::Closed => keep = false,
             SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
         },
-        ActiveMetisPanel::Goal(popup) => match popup.handle_mouse(event) {
+        ActiveMetisPanel::Goal {
+            popup,
+            original_objective,
+        } => match popup.handle_mouse(event) {
             SelectorOutcome::Action(act) => {
-                handle_goal_action(app, entry.generation, act, &mut keep, &mut cmds);
+                let goal_id = popup.goal.id.clone();
+                handle_goal_action(
+                    app,
+                    entry.generation,
+                    &goal_id,
+                    original_objective,
+                    act,
+                    &mut keep,
+                    &mut cmds,
+                );
             }
             SelectorOutcome::Closed => keep = false,
             SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
@@ -406,9 +532,19 @@ pub fn handle_metis_overlay_mouse(app: &mut AppState, event: MouseEvent) -> Vec<
             }
             _ => {}
         },
-        ActiveMetisPanel::SubagentViewer(viewer) => match viewer.handle_mouse(event) {
+        ActiveMetisPanel::SubagentViewer {
+            viewer,
+            ui_request_ids,
+        } => match viewer.handle_mouse(event) {
             SelectorOutcome::Action(act) => {
-                handle_subagent_viewer_action(app, entry.generation, act, &mut keep, &mut cmds);
+                handle_subagent_viewer_action(
+                    app,
+                    entry.generation,
+                    ui_request_ids,
+                    act,
+                    &mut keep,
+                    &mut cmds,
+                );
             }
             SelectorOutcome::Closed => keep = false,
             SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
@@ -434,11 +570,11 @@ pub fn handle_metis_overlay_mouse(app: &mut AppState, event: MouseEvent) -> Vec<
     cmds
 }
 
-/// Convert `BgShellAction` into an `AppCommand` host action envelope.
+/// Convert `BgShellAction` into an `AppCommand` matching `src/tui-host/metis-bridges/bg-shell.ts`.
 pub fn handle_bg_shell_action(app: &mut AppState, action: BgShellAction) -> Vec<AppCommand> {
     match action {
-        BgShellAction::ToggledFold(folded) => {
-            vec![build_action_cmd(app, "bg_shell", 0, "fold", json!({ "folded": folded }))]
+        BgShellAction::ToggledFold(_) => {
+            vec![build_action_cmd(app, "bg_shell", 0, "toggle", json!({}))]
         }
         BgShellAction::SelectedSession(id) => {
             vec![build_action_cmd(app, "bg_shell", 0, "select", json!({ "sessionId": id }))]
@@ -446,6 +582,22 @@ pub fn handle_bg_shell_action(app: &mut AppState, action: BgShellAction) -> Vec<
         BgShellAction::CloseSession(id) => {
             vec![build_action_cmd(app, "bg_shell", 0, "close", json!({ "sessionId": id }))]
         }
+    }
+}
+
+/// Apply `BgShellPanelState` (`open`, `folded`, `activeSessionId`, `sessions`) from `view.open` / `view.state_patch`.
+pub fn apply_bg_shell_state(widget: &mut BackgroundShellWidget, state: &Value) {
+    if state.get("sessions").is_some() || state.is_array() {
+        widget.sessions = parse_bg_shells_json(state);
+    }
+    if let Some(folded) = state.get("folded").and_then(Value::as_bool) {
+        widget.folded = folded;
+    }
+    if let Some(active_val) = state
+        .get("activeSessionId")
+        .or_else(|| state.get("active_session_id"))
+    {
+        widget.active_session_id = active_val.as_u64().map(|id| id as u32);
     }
 }
 
@@ -461,11 +613,18 @@ pub fn open_goal_judge_from_entry(app: &mut AppState, entry_id: &str) -> Vec<App
         .and_then(|h| h.custom_payload.clone())
         .unwrap_or(Value::Null);
 
+    let turn_id = extract_str(&payload, &["turnId", "turn_id"]).or_else(|| {
+        payload
+            .get("action")
+            .and_then(|a| a.get("payload"))
+            .and_then(|p| extract_str(p, &["turnId", "turn_id"]))
+    });
+
     let turns = parse_judge_turns(&payload).unwrap_or_else(|| {
         let verdict = extract_str(&payload, &["verdict"]).unwrap_or_else(|| "summary".into());
-        let reason = extract_str(&payload, &["reason", "summary", "text"])
+        let reason = extract_str(&payload, &["reasoning", "reason", "summaryLine", "summary", "text"])
             .unwrap_or_else(|| format!("Judge summary for {entry_id}"));
-        let next_step = extract_str(&payload, &["nextStep", "next_step"]);
+        let next_step = extract_str(&payload, &["evidenceSummary", "nextStep", "next_step"]);
         vec![JudgeTurnView {
             turn: extract_u64(&payload, &["turn"]).unwrap_or(1) as u32,
             verdict,
@@ -473,24 +632,28 @@ pub fn open_goal_judge_from_entry(app: &mut AppState, entry_id: &str) -> Vec<App
             next_step,
         }]
     });
-    let title = extract_str(&payload, &["title"]).unwrap_or_else(|| "Goal Judge Log".into());
-    let active_op_id = extract_str(&payload, &["activeOpId", "active_op_id"]);
-    app.modals.overlays.push(MetisOverlayEntry {
-        view_id: format!("goal-judge-{entry_id}"),
-        generation: 1,
-        kind: NativeViewKind::Goal,
+    let title = extract_str(&payload, &["title"]).unwrap_or_else(|| "Goal Judge".into());
+    let active_op_id = extract_str(&payload, &["activeJudgeOpId", "activeOpId", "active_op_id"]);
+    app.modals.open_metis_overlay(MetisOverlayEntry {
+        view_id: "goal_judge".into(),
+        generation: 0,
+        kind: NativeViewKind::Unknown("goal_judge".into()),
         panel: ActiveMetisPanel::GoalJudge(GoalJudgeViewer::new(title, turns, active_op_id)),
     });
+    let action_payload = match turn_id {
+        Some(tid) => json!({ "turnId": tid }),
+        None => json!({}),
+    };
     vec![build_action_cmd(
         app,
-        "goal",
+        "goal-judge-summary",
         0,
         "open_judge",
-        json!({ "entryId": entry_id }),
+        action_payload,
     )]
 }
 
-/// Open `SubagentViewer` for a clicked agent row in `SubagentWidget`.
+/// Open `SubagentViewer` (`view_id: "agents"`, `target: "agents"`) for a clicked agent row.
 pub fn open_subagent_viewer_for(app: &mut AppState, agent_id: String) -> Vec<AppCommand> {
     let tabs: Vec<SubagentViewerTab> = app
         .store
@@ -512,21 +675,29 @@ pub fn open_subagent_viewer_for(app: &mut AppState, agent_id: String) -> Vec<App
         .collect();
     let viewer = SubagentViewer::new(tabs, Some(&agent_id));
     app.modals.open_metis_overlay(MetisOverlayEntry {
-        view_id: "metis-subagent-viewer".into(),
-        generation: 1,
+        view_id: "agents".into(),
+        generation: 0,
         kind: NativeViewKind::Agents,
-        panel: ActiveMetisPanel::SubagentViewer(viewer),
+        panel: ActiveMetisPanel::SubagentViewer {
+            viewer,
+            ui_request_ids: HashMap::new(),
+        },
     });
-    vec![build_action_cmd(
-        app,
-        "subagents",
-        0,
-        "inspect",
-        json!({ "agentId": agent_id }),
-    )]
+    if agent_id.is_empty() {
+        vec![build_action_cmd(app, "agents", 0, "open", json!({}))]
+    } else {
+        vec![build_action_cmd(
+            app,
+            "agents",
+            0,
+            "inspect",
+            json!({ "agentId": agent_id, "reset": true }),
+        )]
+    }
 }
 
-/// Parse structured or text widget lines for `"metis-subagents"` into `Vec<SubagentSummary>`.
+/// Parse structured or compact text widget lines for `"metis-subagents"` into `Vec<SubagentSummary>`,
+/// filtering out `"Subagents · ..."` headers and `"+N more active"` overflow lines.
 pub fn parse_subagent_widget_lines(lines: &[String]) -> Vec<SubagentSummary> {
     if let Some(first) = lines.first()
         && let Ok(val) = serde_json::from_str::<Value>(first)
@@ -542,7 +713,11 @@ pub fn parse_subagent_widget_lines(lines: &[String]) -> Vec<SubagentSummary> {
         .enumerate()
         .filter_map(|(idx, line)| {
             let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with("● Subagents") {
+            if trimmed.is_empty()
+                || trimmed.starts_with("● Subagents")
+                || trimmed.starts_with("Subagents ·")
+                || (trimmed.starts_with('+') && trimmed.ends_with("more active"))
+            {
                 return None;
             }
             let state = if trimmed.contains("waiting") || trimmed.contains("needs_input") {
@@ -554,9 +729,17 @@ pub fn parse_subagent_widget_lines(lines: &[String]) -> Vec<SubagentSummary> {
             } else {
                 "running"
             };
+            let name = trimmed
+                .split(" · ")
+                .next()
+                .unwrap_or(trimmed)
+                .trim()
+                .chars()
+                .take(32)
+                .collect();
             Some(SubagentSummary {
                 id: format!("agent-{}", idx + 1),
-                name: trimmed.chars().take(32).collect(),
+                name,
                 state: state.to_string(),
                 active_tools: Vec::new(),
                 tool_uses: 0,
@@ -601,7 +784,8 @@ pub fn parse_bg_shell_lines(lines: &[String]) -> Vec<BgShellSession> {
         .collect()
 }
 
-/// Parse JSON payload for `NativeViewKind::BgShell` into `Vec<BgShellSession>`.
+/// Parse JSON payload for `NativeViewKind::BgShell` (`BgShellSessionState` with `status` & `tailLines`
+/// or legacy `running`/`outputTail`).
 pub fn parse_bg_shells_json(val: &Value) -> Vec<BgShellSession> {
     let arr = val
         .as_array()
@@ -613,24 +797,44 @@ pub fn parse_bg_shells_json(val: &Value) -> Vec<BgShellSession> {
     items
         .iter()
         .enumerate()
-        .map(|(idx, item)| BgShellSession {
-            id: extract_u64(item, &["id", "sessionId"]).unwrap_or((idx + 1) as u64) as u32,
-            command: extract_str(item, &["command", "cmd"]).unwrap_or_default(),
-            running: item
-                .get("running")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            terminating: item
-                .get("terminating")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            exit_code: item
-                .get("exitCode")
-                .or_else(|| item.get("exit_code"))
-                .and_then(Value::as_i64)
-                .map(|c| c as i32),
-            output_tail: extract_str(item, &["outputTail", "output_tail", "output"]).unwrap_or_default(),
-            updated_ago_secs: extract_u64(item, &["updatedAgoSecs", "updated_ago_secs"]).unwrap_or(0),
+        .map(|(idx, item)| {
+            let status_str = item.get("status").and_then(Value::as_str);
+            let (running, terminating) = match status_str {
+                Some("running") => (true, false),
+                Some("terminating") => (true, true),
+                Some("exited") | Some("failed") => (false, false),
+                _ => (
+                    item.get("running").and_then(Value::as_bool).unwrap_or(true),
+                    item.get("terminating")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                ),
+            };
+            let output_tail = item
+                .get("tailLines")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .or_else(|| extract_str(item, &["outputTail", "output_tail", "output"]))
+                .unwrap_or_default();
+            BgShellSession {
+                id: extract_u64(item, &["id", "sessionId"]).unwrap_or((idx + 1) as u64) as u32,
+                command: extract_str(item, &["command", "cmd"]).unwrap_or_default(),
+                running,
+                terminating,
+                exit_code: item
+                    .get("exitCode")
+                    .or_else(|| item.get("exit_code"))
+                    .and_then(Value::as_i64)
+                    .map(|c| c as i32),
+                output_tail,
+                updated_ago_secs: extract_u64(item, &["updatedAgoSecs", "updated_ago_secs"])
+                    .unwrap_or(0),
+            }
         })
         .collect()
 }
@@ -671,17 +875,17 @@ pub fn dispatch_metis_slash_command(
                 btw.status = "running".into();
             }
             app.modals.open_metis_overlay(MetisOverlayEntry {
-                view_id: "btw-local".into(),
+                view_id: "btw".into(),
                 generation: 0,
                 kind: NativeViewKind::Btw,
                 panel: ActiveMetisPanel::Btw(btw),
             });
-            let (kind, payload) = if arg.is_empty() {
-                ("open", json!({}))
+            let payload = if arg.is_empty() {
+                json!({})
             } else {
-                ("submit", json!({ "prompt": arg }))
+                json!({ "question": arg })
             };
-            Some(vec![build_action_cmd(app, "btw", 0, kind, payload)])
+            Some(vec![build_action_cmd(app, "btw", 0, "open", payload)])
         }
         "/goal" => {
             let payload = if arg.is_empty() {
@@ -693,7 +897,7 @@ pub fn dispatch_metis_slash_command(
         }
         "/mcp" => {
             app.modals.open_metis_overlay(MetisOverlayEntry {
-                view_id: "mcp-local".into(),
+                view_id: "mcp".into(),
                 generation: 0,
                 kind: NativeViewKind::Mcp,
                 panel: ActiveMetisPanel::Mcp(McpPanel::new(Vec::new())),
@@ -702,7 +906,7 @@ pub fn dispatch_metis_slash_command(
         }
         "/pruner" => {
             app.modals.open_metis_overlay(MetisOverlayEntry {
-                view_id: "pruner-local".into(),
+                view_id: "pruner".into(),
                 generation: 0,
                 kind: NativeViewKind::Unknown("pruner".into()),
                 panel: ActiveMetisPanel::CondenseForm {
@@ -734,25 +938,25 @@ fn handle_btw_action(
     cmds: &mut Vec<AppCommand>,
 ) {
     match action {
-        BtwAction::Submit(prompt) => {
+        BtwAction::Submit(text) => {
             cmds.push(build_action_cmd(
                 app,
                 "btw",
                 generation,
-                "submit",
-                json!({ "prompt": prompt }),
+                "prompt",
+                json!({ "text": text }),
             ));
         }
         BtwAction::ToggleAccess(access) => {
             let mode = match access {
-                BtwAccess::ReadOnly => "read-only",
-                BtwAccess::ReadWrite => "read-write",
+                BtwAccess::ReadOnly => "read",
+                BtwAccess::ReadWrite => "write",
             };
             cmds.push(build_action_cmd(
                 app,
                 "btw",
                 generation,
-                "toggle_access",
+                "set_access",
                 json!({ "access": mode }),
             ));
         }
@@ -772,6 +976,8 @@ fn handle_btw_action(
 fn handle_goal_action(
     app: &mut AppState,
     generation: u64,
+    goal_id: &str,
+    original_objective: &mut String,
     action: GoalAction,
     keep: &mut bool,
     cmds: &mut Vec<AppCommand>,
@@ -786,16 +992,25 @@ fn handle_goal_action(
                 "goal",
                 generation,
                 "control",
-                json!({ "action": ctrl.label().to_ascii_lowercase() }),
+                json!({
+                    "action": ctrl.label().to_ascii_lowercase(),
+                    "goalId": goal_id,
+                }),
             ));
         }
         GoalAction::SaveObjective { goal_id, objective } => {
+            let prev = original_objective.clone();
+            *original_objective = objective.clone();
             cmds.push(build_action_cmd(
                 app,
                 "goal",
                 generation,
                 "save_objective",
-                json!({ "goalId": goal_id, "objective": objective }),
+                json!({
+                    "goalId": goal_id,
+                    "objective": objective,
+                    "originalObjective": prev,
+                }),
             ));
         }
         GoalAction::AddNote { goal_id, note } => {
@@ -826,33 +1041,39 @@ fn handle_goal_action(
 fn handle_subagent_viewer_action(
     app: &mut AppState,
     generation: u64,
+    ui_request_ids: &HashMap<String, String>,
     action: SubagentViewerAction,
     keep: &mut bool,
     cmds: &mut Vec<AppCommand>,
 ) {
     match action {
         SubagentViewerAction::Inspect { agent_id, after } => {
-            cmds.push(build_action_cmd(
-                app,
-                "subagents",
-                generation,
-                "inspect",
-                json!({ "agentId": agent_id, "after": after }),
-            ));
+            let (kind, payload) = if after.is_some() {
+                ("poll_inspect", json!({ "agentId": agent_id }))
+            } else {
+                ("inspect", json!({ "agentId": agent_id, "reset": true }))
+            };
+            cmds.push(build_action_cmd(app, "agents", generation, kind, payload));
         }
         SubagentViewerAction::Answer { agent_id, text } => {
+            let mut body = Map::new();
+            body.insert("agentId".into(), json!(agent_id));
+            body.insert("answer".into(), json!(text));
+            if let Some(req_id) = ui_request_ids.get(&agent_id) {
+                body.insert("uiRequestId".into(), json!(req_id));
+            }
             cmds.push(build_action_cmd(
                 app,
-                "subagents",
+                "agents",
                 generation,
                 "answer",
-                json!({ "agentId": agent_id, "text": text }),
+                Value::Object(body),
             ));
         }
         SubagentViewerAction::Interrupt { agent_id } => {
             cmds.push(build_action_cmd(
                 app,
-                "subagents",
+                "agents",
                 generation,
                 "interrupt",
                 json!({ "agentId": agent_id }),
@@ -860,7 +1081,7 @@ fn handle_subagent_viewer_action(
         }
         SubagentViewerAction::Close => {
             *keep = false;
-            cmds.push(build_action_cmd(app, "subagents", generation, "close", json!({})));
+            cmds.push(build_action_cmd(app, "agents", generation, "close", json!({})));
         }
     }
 }
@@ -887,8 +1108,8 @@ fn handle_mcp_action(
                 app,
                 "mcp",
                 generation,
-                "authenticate",
-                json!({ "server": server }),
+                "auth",
+                json!({ "server": server, "mode": "login" }),
             ));
         }
         McpAction::ToggleEnabled { server, enabled } => {
@@ -951,14 +1172,24 @@ fn parse_question_params(payload: &DecisionOpenPayload) -> Option<QuestionParams
         return Some(parsed);
     }
 
-    if payload.fields.is_empty() {
-        return None;
-    }
     let questions: Vec<QuestionData> = payload
         .fields
         .iter()
+        .filter(|f| f.id != "global_note" && !f.options.is_empty())
         .map(|f| {
-            let header = f.id.chars().take(16).collect();
+            let header = f
+                .default_value
+                .as_ref()
+                .and_then(|v| v.get("header").and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.chars().take(16).collect())
+                .unwrap_or_else(|| f.id.chars().take(16).collect());
+            let multi_select = f.kind.eq_ignore_ascii_case("multi_select")
+                || f.kind.eq_ignore_ascii_case("multi")
+                || f.default_value
+                    .as_ref()
+                    .and_then(|v| v.get("multiSelect").and_then(Value::as_bool))
+                    .unwrap_or(false);
             let options: Vec<QuestionOption> = f
                 .options
                 .iter()
@@ -972,11 +1203,13 @@ fn parse_question_params(payload: &DecisionOpenPayload) -> Option<QuestionParams
                 question: f.label.clone(),
                 header,
                 options,
-                multi_select: f.kind.eq_ignore_ascii_case("multi_select")
-                    || f.kind.eq_ignore_ascii_case("multi"),
+                multi_select,
             }
         })
         .collect();
+    if questions.is_empty() {
+        return None;
+    }
     let mode = if payload.deadline_ms.is_some() {
         QuestionMode::Skip
     } else {
@@ -994,9 +1227,46 @@ fn apply_btw_state(btw: &mut BtwPanel, state: &Value, theme: &Theme) {
         };
     }
     if let Some(status) = extract_str(state, &["status"]) {
-        btw.status = status;
+        let busy = state.get("busy").and_then(Value::as_bool).unwrap_or(false);
+        let tools_hint = state
+            .get("activeTools")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "))
+            .filter(|s| !s.is_empty());
+        btw.status = match (busy, tools_hint) {
+            (true, Some(tools)) => format!("{status} [{tools}]"),
+            _ => status,
+        };
     }
-    if let Some(lines) = state
+    if state.get("thread").is_some() || state.get("pendingQuestion").is_some() {
+        let mut rows = Vec::new();
+        if let Some(thread) = state.get("thread").and_then(Value::as_array) {
+            for item in thread {
+                if let Some(q) = extract_str(item, &["question"]) {
+                    rows.push(plain_styled_row(&format!("› {q}"), theme));
+                }
+                if let Some(ans) = extract_str(item, &["answer"])
+                    && !ans.is_empty()
+                {
+                    for line in ans.lines() {
+                        rows.push(plain_styled_row(line, theme));
+                    }
+                }
+                if let Some(err) = extract_str(item, &["error"])
+                    && !err.is_empty()
+                {
+                    rows.push(plain_styled_row(&format!("Error: {err}"), theme));
+                }
+            }
+        }
+        if let Some(pending) = state.get("pendingQuestion").and_then(Value::as_str)
+            && !pending.is_empty()
+        {
+            rows.push(plain_styled_row(&format!("› {pending}"), theme));
+            rows.push(plain_styled_row("…", theme));
+        }
+        btw.rows = rows;
+    } else if let Some(lines) = state
         .get("lines")
         .or_else(|| state.get("rows"))
         .or_else(|| state.get("messages"))
@@ -1025,14 +1295,16 @@ fn apply_btw_state(btw: &mut BtwPanel, state: &Value, theme: &Theme) {
 fn build_goal_or_judge_panel(title: &str, state: &Value) -> ActiveMetisPanel {
     if state.get("view").and_then(Value::as_str) == Some("judge") || state.get("turns").is_some() {
         let turns = parse_judge_turns(state).unwrap_or_default();
-        let active_op_id = extract_str(state, &["activeOpId", "active_op_id"]);
+        let active_op_id = extract_str(state, &["activeJudgeOpId", "activeOpId", "active_op_id"]);
         let t = extract_str(state, &["title"]).unwrap_or_else(|| title.to_string());
         return ActiveMetisPanel::GoalJudge(GoalJudgeViewer::new(t, turns, active_op_id));
     }
+    let goal_obj = state.get("goal").filter(|g| g.is_object()).unwrap_or(state);
     let mut snapshot = GoalSnapshot {
-        id: extract_str(state, &["id", "goalId"]).unwrap_or_else(|| "goal-1".into()),
-        objective: extract_str(state, &["objective", "title"]).unwrap_or_else(|| title.to_string()),
-        status: parse_goal_status(state.get("status").and_then(Value::as_str)),
+        id: extract_str(goal_obj, &["id", "goalId"]).unwrap_or_else(|| "goal-1".into()),
+        objective: extract_str(goal_obj, &["objective", "title"])
+            .unwrap_or_else(|| title.to_string()),
+        status: parse_goal_status(goal_obj.get("status").and_then(Value::as_str)),
         contract: None,
         gates: Vec::new(),
         last_judge_verdict: None,
@@ -1043,10 +1315,15 @@ fn build_goal_or_judge_panel(title: &str, state: &Value) -> ActiveMetisPanel {
         active_op_id: None,
     };
     apply_goal_patch(&mut snapshot, state);
-    ActiveMetisPanel::Goal(Box::new(GoalPopup::new(snapshot)))
+    let original_objective = snapshot.objective.clone();
+    ActiveMetisPanel::Goal {
+        popup: Box::new(GoalPopup::new(snapshot)),
+        original_objective,
+    }
 }
 
-fn apply_goal_patch(goal: &mut GoalSnapshot, v: &Value) {
+fn apply_goal_patch(goal: &mut GoalSnapshot, root: &Value) {
+    let v = root.get("goal").filter(|g| g.is_object()).unwrap_or(root);
     if let Some(id) = extract_str(v, &["id", "goalId"]) {
         goal.id = id;
     }
@@ -1057,7 +1334,13 @@ fn apply_goal_patch(goal: &mut GoalSnapshot, v: &Value) {
         goal.status = parse_goal_status(Some(st));
     }
     if let Some(c) = v.get("contract") {
-        goal.contract = c.as_str().map(ToString::to_string);
+        goal.contract = if c.is_null() {
+            None
+        } else if let Some(s) = c.as_str() {
+            Some(s.to_string())
+        } else {
+            serde_json::to_string(c).ok()
+        };
     }
     if let Some(gates) = v.get("gates").and_then(Value::as_array) {
         goal.gates = gates
@@ -1068,6 +1351,21 @@ fn apply_goal_patch(goal: &mut GoalSnapshot, v: &Value) {
                 status: extract_str(g, &["status"]),
             })
             .collect();
+    }
+    if let Some(summary) = v.get("lastJudgeSummary") {
+        if let Some(s) = summary.as_str() {
+            goal.last_judge_reason = Some(s.to_string());
+        } else if summary.is_object() {
+            if let Some(vd) = extract_str(summary, &["verdict"]) {
+                goal.last_judge_verdict = Some(vd);
+            }
+            if let Some(rs) = extract_str(summary, &["summaryLine", "reasoning", "reason"]) {
+                goal.last_judge_reason = Some(rs);
+            }
+            if let Some(nx) = extract_str(summary, &["nextStep", "evidenceSummary"]) {
+                goal.last_judge_next_step = Some(nx);
+            }
+        }
     }
     if let Some(verdict) = extract_str(v, &["lastJudgeVerdict", "last_judge_verdict"]) {
         goal.last_judge_verdict = Some(verdict);
@@ -1096,8 +1394,15 @@ fn apply_goal_patch(goal: &mut GoalSnapshot, v: &Value) {
             .map(ToString::to_string)
             .collect();
     }
-    if let Some(op) = v.get("activeOpId").or_else(|| v.get("active_op_id")) {
-        goal.active_op_id = op.as_str().map(ToString::to_string);
+    if root.get("activeGateOpId").is_some()
+        || root.get("activeJudgeOpId").is_some()
+        || root.get("activeOpId").is_some()
+        || root.get("active_op_id").is_some()
+    {
+        goal.active_op_id = extract_str(
+            root,
+            &["activeGateOpId", "activeJudgeOpId", "activeOpId", "active_op_id"],
+        );
     }
 }
 
@@ -1120,11 +1425,16 @@ fn parse_judge_turns(v: &Value) -> Option<Vec<JudgeTurnView>> {
     let turns = arr
         .iter()
         .enumerate()
-        .map(|(idx, item)| JudgeTurnView {
-            turn: extract_u64(item, &["turn"]).unwrap_or((idx + 1) as u64) as u32,
-            verdict: extract_str(item, &["verdict"]).unwrap_or_else(|| "continue".into()),
-            reason: extract_str(item, &["reason", "summary"]).unwrap_or_default(),
-            next_step: extract_str(item, &["nextStep", "next_step"]),
+        .map(|(idx, item)| {
+            let reason = extract_str(item, &["reasoning", "reason", "summaryLine", "summary"])
+                .unwrap_or_default();
+            let next_step = extract_str(item, &["evidenceSummary", "nextStep", "next_step"]);
+            JudgeTurnView {
+                turn: extract_u64(item, &["turn"]).unwrap_or((idx + 1) as u64) as u32,
+                verdict: extract_str(item, &["verdict"]).unwrap_or_else(|| "continue".into()),
+                reason,
+                next_step,
+            }
         })
         .collect();
     Some(turns)
@@ -1142,7 +1452,8 @@ fn parse_subagent_summaries_json(v: &Value) -> Vec<SubagentSummary> {
         .iter()
         .enumerate()
         .map(|(idx, item)| SubagentSummary {
-            id: extract_str(item, &["id", "agentId"]).unwrap_or_else(|| format!("agent-{}", idx + 1)),
+            id: extract_str(item, &["id", "agentId"])
+                .unwrap_or_else(|| format!("agent-{}", idx + 1)),
             name: extract_str(item, &["name", "label"]).unwrap_or_else(|| "subagent".into()),
             state: extract_str(item, &["state", "status"]).unwrap_or_else(|| "running".into()),
             active_tools: item
@@ -1155,23 +1466,46 @@ fn parse_subagent_summaries_json(v: &Value) -> Vec<SubagentSummary> {
             total_tokens: extract_u64(item, &["totalTokens", "total_tokens"]).unwrap_or(0),
             thinking: item.get("thinking").and_then(Value::as_bool).unwrap_or(false),
             elapsed_secs: extract_u64(item, &["elapsedSecs", "elapsed_secs"]).unwrap_or(0),
-            running_elapsed_ms: extract_u64(item, &["runningElapsedMs", "running_elapsed_ms"]).unwrap_or(0),
+            running_elapsed_ms: extract_u64(item, &["runningElapsedMs", "running_elapsed_ms"])
+                .unwrap_or(0),
         })
         .collect()
 }
 
-fn parse_subagent_viewer(v: &Value, theme: &Theme) -> SubagentViewer {
-    let tabs = parse_subagent_tabs(v, theme);
-    let initial = extract_str(v, &["activeAgentId", "initialAgentId", "agentId"]);
-    SubagentViewer::new(tabs, initial.as_deref())
+fn parse_subagent_viewer(v: &Value, theme: &Theme) -> (SubagentViewer, HashMap<String, String>) {
+    let mut tabs = parse_subagent_tabs(v, theme);
+    apply_subagent_inspection(&mut tabs, v, theme);
+    let ui_request_ids = extract_subagent_ui_request_ids(v);
+    let initial = extract_str(v, &["selectedAgentId", "activeAgentId", "initialAgentId", "agentId"]);
+    (SubagentViewer::new(tabs, initial.as_deref()), ui_request_ids)
 }
 
-fn apply_subagent_viewer_patch(viewer: &mut SubagentViewer, patch: &Value, theme: &Theme) {
-    let tabs = parse_subagent_tabs(patch, theme);
+fn apply_subagent_viewer_patch(
+    viewer: &mut SubagentViewer,
+    ui_request_ids: &mut HashMap<String, String>,
+    patch: &Value,
+    theme: &Theme,
+) {
+    let new_req_ids = extract_subagent_ui_request_ids(patch);
+    if !new_req_ids.is_empty() || patch.get("notices").is_some() {
+        *ui_request_ids = new_req_ids;
+    }
+    let mut tabs = parse_subagent_tabs(patch, theme);
     if !tabs.is_empty() {
+        // Preserve already-loaded rows per agent when patch carries agent list + optional inspection.
+        for tab in &mut tabs {
+            if tab.rows.is_empty()
+                && let Some(prev) = viewer.tabs.iter().find(|t| t.agent_id == tab.agent_id)
+            {
+                tab.rows = prev.rows.clone();
+                tab.next_cursor = prev.next_cursor;
+                tab.scroll = prev.scroll;
+            }
+        }
+        apply_subagent_inspection(&mut tabs, patch, theme);
         let cur_id = viewer.active().map(|t| t.agent_id.clone());
         viewer.tabs = tabs;
-        if let Some(id) = extract_str(patch, &["activeAgentId", "agentId"]).or(cur_id)
+        if let Some(id) = extract_str(patch, &["selectedAgentId", "activeAgentId", "agentId"]).or(cur_id)
             && let Some(pos) = viewer.tabs.iter().position(|t| t.agent_id == id)
         {
             viewer.active_tab = pos;
@@ -1179,7 +1513,8 @@ fn apply_subagent_viewer_patch(viewer: &mut SubagentViewer, patch: &Value, theme
         viewer.active_tab = viewer.active_tab.min(viewer.tabs.len().saturating_sub(1));
         return;
     }
-    if let Some(agent_id) = extract_str(patch, &["agentId", "id"])
+    apply_subagent_inspection(&mut viewer.tabs, patch, theme);
+    if let Some(agent_id) = extract_str(patch, &["selectedAgentId", "agentId", "id"])
         && let Some(tab) = viewer.tabs.iter_mut().find(|t| t.agent_id == agent_id)
     {
         if let Some(st) = extract_str(patch, &["state", "status"]) {
@@ -1194,6 +1529,64 @@ fn apply_subagent_viewer_patch(viewer: &mut SubagentViewer, patch: &Value, theme
             tab.next_cursor = Some(cursor);
         }
     }
+}
+
+fn apply_subagent_inspection(tabs: &mut [SubagentViewerTab], v: &Value, theme: &Theme) {
+    let Some(insp) = v.get("inspection").filter(|x| x.is_object()) else {
+        return;
+    };
+    let Some(agent_id) = extract_str(insp, &["agentId", "id"]) else {
+        return;
+    };
+    let Some(tab) = tabs.iter_mut().find(|t| t.agent_id == agent_id) else {
+        return;
+    };
+    let mut rows = Vec::new();
+    if let Some(entries) = insp.get("entries").and_then(Value::as_array) {
+        for entry in entries {
+            let line = if let Some(s) = entry.as_str() {
+                s.to_string()
+            } else if let Some(txt) = extract_str(entry, &["text", "message", "summary", "content"]) {
+                let role = extract_str(entry, &["role", "kind", "type"]).unwrap_or_default();
+                if role.is_empty() { txt } else { format!("{role}: {txt}") }
+            } else {
+                serde_json::to_string(entry).unwrap_or_default()
+            };
+            for sub in line.lines() {
+                rows.push(plain_styled_row(sub, theme));
+            }
+        }
+    }
+    if insp.get("loading").and_then(Value::as_bool) == Some(true) {
+        rows.push(plain_styled_row("Loading inspection…", theme));
+    }
+    if let Some(err) = extract_str(insp, &["error"])
+        && !err.is_empty()
+    {
+        rows.push(plain_styled_row(&format!("Error: {err}"), theme));
+    }
+    if insp.get("truncated").and_then(Value::as_bool) == Some(true) {
+        rows.push(plain_styled_row("(older entries truncated)", theme));
+    }
+    tab.rows = rows;
+    tab.next_cursor = insp
+        .get("cursor")
+        .and_then(|c| c.as_u64().or_else(|| (!c.is_null()).then_some(1)));
+}
+
+fn extract_subagent_ui_request_ids(v: &Value) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Some(notices) = v.get("notices").and_then(Value::as_array) {
+        for n in notices {
+            if let (Some(aid), Some(uid)) = (
+                extract_str(n, &["agentId", "id"]),
+                extract_str(n, &["uiRequestId", "ui_request_id"]),
+            ) {
+                map.insert(aid, uid);
+            }
+        }
+    }
+    map
 }
 
 fn parse_subagent_tabs(v: &Value, theme: &Theme) -> Vec<SubagentViewerTab> {
@@ -1266,35 +1659,43 @@ fn parse_mcp_servers(v: &Value) -> Vec<McpServerItem> {
         .filter_map(|item| {
             let name = extract_str(item, &["name", "id"])?;
             let transport = extract_str(item, &["transport"]).unwrap_or_else(|| "stdio".into());
-            let status_raw = extract_str(item, &["status", "state"]).unwrap_or_else(|| "disconnected".into());
-            let status = match status_raw.to_ascii_lowercase().as_str() {
+            let status_raw =
+                extract_str(item, &["status", "state"]).unwrap_or_else(|| "disconnected".into());
+            let status_lower = status_raw.to_ascii_lowercase();
+            let status = match status_lower.as_str() {
                 "connected" => McpServerStatus::Connected,
                 "connecting" => McpServerStatus::Connecting,
                 "auth_required" | "auth required" | "authrequired" => McpServerStatus::AuthRequired,
-                "disconnected" => McpServerStatus::Disconnected,
-                _ => McpServerStatus::Error(
-                    extract_str(item, &["error"]).unwrap_or(status_raw),
-                ),
+                "disconnected" | "disabled" => McpServerStatus::Disconnected,
+                _ => McpServerStatus::Error(extract_str(item, &["error"]).unwrap_or(status_raw)),
             };
             let tools: Vec<String> = item
                 .get("tools")
                 .and_then(Value::as_array)
                 .map(|a| {
                     a.iter()
-                        .filter_map(|t| t.as_str().map(ToString::to_string).or_else(|| extract_str(t, &["name"])))
+                        .filter_map(|t| {
+                            t.as_str()
+                                .map(ToString::to_string)
+                                .or_else(|| extract_str(t, &["name"]))
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
-            let tool_count = extract_u64(item, &["toolCount", "tool_count"])
+            let tool_count = extract_u64(item, &["toolsCount", "toolCount", "tool_count"])
                 .map(|n| n as usize)
                 .unwrap_or(tools.len());
-            let resource_count = extract_u64(item, &["resourceCount", "resource_count"])
-                .unwrap_or(0) as usize;
+            let resource_count =
+                extract_u64(item, &["resourceCount", "resource_count"]).unwrap_or(0) as usize;
+            let enabled = item
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(status_lower != "disabled");
             Some(McpServerItem {
                 name,
                 transport,
                 status,
-                enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                enabled,
                 tool_count,
                 resource_count,
                 tools,
