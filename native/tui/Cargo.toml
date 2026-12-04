@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/metis-tui-protocol",
+    "crates/metis-tui-tty",
+    "crates/metis-tui-render",
+    "crates/metis-tui-app",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
