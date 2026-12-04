@@ -4,6 +4,7 @@
 pub mod chrome;
 pub mod input;
 pub mod native_services;
+pub mod questionnaire;
 pub mod selectors;
 pub mod tool_cards;
 pub mod ui;
@@ -22,6 +23,13 @@ pub use native_services::{
     fetch_git_changes_once, find_git_root_and_branch, is_local_named_pipe,
     shared_search_daemon_endpoint, shared_search_daemon_endpoint_for, shared_serve_ipc_endpoint,
     shared_serve_ipc_endpoint_for,
+};
+pub use questionnaire::{
+    AnswerKind, ExternalEditTarget, MAX_HEADER_LENGTH, MAX_LABEL_LENGTH, MAX_OPTIONS,
+    MAX_QUESTIONS, MIN_OPTIONS, QuestionAnswer, QuestionData, QuestionMode, QuestionOption,
+    QuestionParams, QuestionRowKind, QuestionnaireModal, QuestionnaireOutcome, QuestionnaireResult,
+    QuestionnaireValidationError, RESERVED_LABELS, SENTINEL_NEXT, SENTINEL_OTHER, SKIP_TIMEOUT_MS,
+    validate_question_params,
 };
 pub use tool_cards::{
     COLLAPSED_PREVIEW_LINES, CardDisplayState, CodemodeTreeCard, CompactToolCard,
