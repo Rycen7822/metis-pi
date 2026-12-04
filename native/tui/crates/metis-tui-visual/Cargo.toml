@@ -1,0 +1,13 @@
+[package]
+name = "metis-tui-visual"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Pure-Rust LaTeX 2D math, Mermaid terminal diagrams, Kitty graphics pipeline, and cross-platform clipboard for Metis TUI"
+
+[dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+metis-tui-render = { path = "../metis-tui-render" }
+unicode-segmentation = "1.12"
