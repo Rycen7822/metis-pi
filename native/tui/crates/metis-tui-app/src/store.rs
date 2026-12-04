@@ -1,0 +1,574 @@
+//! Top-level application state reducer connecting wire protocol envelopes to `DocStore`,
+//! session lifecycle epochs, chrome indicators, and modal/overlay side effects.
+
+use std::collections::VecDeque;
+
+use metis_tui_protocol::{
+    BootDecisionPayload, CompletionResultPayload, DecisionClosePayload, DecisionOpenPayload,
+    EditorReadTextPayload, EditorSetTextPayload, HistoryViewKind, Lane, Message, NotifyLevel,
+    TurnAckPayload, ViewClosePayload, ViewOpenPayload, ViewStatePatchPayload, WidgetPlacement,
+    WireEnvelope, WireLimits,
+};
+
+use crate::history::{DocStore, EntryKind, PageApplyOutcome};
+
+const MAX_NOTIFICATIONS: usize = 8;
+
+/// Backend lifecycle state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connecting,
+    Negotiated {
+        connection_id: String,
+        mode: String,
+        limits: WireLimits,
+    },
+    Ready {
+        connection_id: String,
+        has_model: bool,
+        needs_login: bool,
+        project_trusted: bool,
+    },
+    /// Entered on unexpected host EOF: read-only & copyable, never auto-replays prompts/approvals.
+    Disconnected {
+        reason: String,
+        diagnostics: String,
+    },
+}
+
+impl ConnectionState {
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self, Self::Disconnected { .. })
+    }
+
+    pub fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+}
+
+/// Toast notification shown above footer / dock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastNotification {
+    pub level: NotifyLevel,
+    pub message: String,
+}
+
+/// Working indicator state (animated by UI ticks).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkingState {
+    pub visible: bool,
+    pub message: Option<String>,
+    pub hidden_thinking_label: Option<String>,
+    pub frame: usize,
+}
+
+/// Side effects emitted by `AppStore::reduce_envelope` for the app shell to execute.
+#[derive(Debug, Clone)]
+pub enum StoreEffect {
+    OpenBootDecision(BootDecisionPayload),
+    OpenRestrictedLogin,
+    RequestHistoryOpen { view_kind: HistoryViewKind },
+    CancelOps(Vec<String>),
+    AckDataReset { through_seq: Option<u64> },
+    ReplenishDataCredit(u32),
+    OpenDecision(DecisionOpenPayload),
+    CloseDecision(DecisionClosePayload),
+    OpenView(ViewOpenPayload),
+    PatchView(ViewStatePatchPayload),
+    CloseView(ViewClosePayload),
+    ReadEditorText(EditorReadTextPayload),
+    SetEditorText(EditorSetTextPayload),
+    ApplyCompletionResult(CompletionResultPayload),
+    HandleTurnAck { request_id: Option<String>, ack: TurnAckPayload },
+    SetTerminalTitle(String),
+}
+
+/// Pure application reducer state (independent of TTY/socket I/O).
+#[derive(Debug)]
+pub struct AppStore {
+    pub doc: DocStore,
+    pub connection: ConnectionState,
+    pub limits: WireLimits,
+    pub session_epoch: u64,
+    pub active_run_id: Option<String>,
+    pub stopping_run: bool,
+    pub pending_steering: Vec<String>,
+    pub pending_follow_up: Vec<String>,
+    pub working: WorkingState,
+    pub statuses: Vec<(String, String)>,
+    pub widgets_above: Vec<(String, Vec<String>)>,
+    pub widgets_below: Vec<(String, Vec<String>)>,
+    pub notifications: VecDeque<ToastNotification>,
+    pub title: Option<String>,
+    pub tools_expanded: bool,
+    pub thinking_visible: bool,
+    pub last_cache_notice: Option<String>,
+    pub graceful_shutdown_seen: bool,
+}
+
+impl Default for AppStore {
+    fn default() -> Self {
+        Self::new(DocStore::default())
+    }
+}
+
+impl AppStore {
+    pub fn new(doc: DocStore) -> Self {
+        Self {
+            doc,
+            connection: ConnectionState::Connecting,
+            limits: WireLimits::default(),
+            session_epoch: 0,
+            active_run_id: None,
+            stopping_run: false,
+            pending_steering: Vec::new(),
+            pending_follow_up: Vec::new(),
+            working: WorkingState::default(),
+            statuses: Vec::new(),
+            widgets_above: Vec::new(),
+            widgets_below: Vec::new(),
+            notifications: VecDeque::new(),
+            title: None,
+            tools_expanded: false,
+            thinking_visible: false,
+            last_cache_notice: None,
+            graceful_shutdown_seen: false,
+        }
+    }
+
+    pub fn push_notification(&mut self, level: NotifyLevel, message: impl Into<String>) {
+        if self.notifications.len() >= MAX_NOTIFICATIONS {
+            self.notifications.pop_front();
+        }
+        self.notifications.push_back(ToastNotification {
+            level,
+            message: message.into(),
+        });
+    }
+
+    pub fn toggle_tools_expanded(&mut self) -> bool {
+        self.tools_expanded = !self.tools_expanded;
+        self.tools_expanded
+    }
+
+    pub fn toggle_thinking_visible(&mut self) -> bool {
+        self.thinking_visible = !self.thinking_visible;
+        self.thinking_visible
+    }
+
+    pub fn advance_working_animation(&mut self) {
+        if self.active_run_id.is_some() || self.working.visible {
+            self.working.frame = self.working.frame.wrapping_add(1);
+        }
+    }
+
+    /// Transition into disconnected read-only copyable mode on unexpected host EOF.
+    pub fn mark_disconnected(&mut self, reason: String, diagnostics: String) {
+        self.active_run_id = None;
+        self.stopping_run = false;
+        self.working.visible = false;
+        self.working.message = None;
+        self.connection = ConnectionState::Disconnected { reason, diagnostics };
+        self.push_notification(
+            NotifyLevel::Error,
+            "Backend disconnected — in-flight outcome unknown (read-only; transcript remains copyable)",
+        );
+    }
+
+    /// Reduce an incoming host protocol envelope into state updates and emitted side effects.
+    pub fn reduce_envelope(&mut self, env: WireEnvelope) -> Vec<StoreEffect> {
+        let mut effects = Vec::new();
+        let req_id = env.id.clone();
+
+        // Buffer live tail data events while initial history.open is in flight so zero events drop.
+        if self.doc.awaiting_initial_open()
+            && env.lane == Lane::Data
+            && matches!(
+                env.message,
+                Message::RunStarted(_)
+                    | Message::BlockDelta(_)
+                    | Message::ToolStarted(_)
+                    | Message::ToolPreview(_)
+                    | Message::ToolFinished(_)
+                    | Message::EntryLink(_)
+            )
+        {
+            self.doc.buffer_live_event(env);
+            return effects;
+        }
+
+        match env.message {
+            Message::Negotiated(p) => {
+                self.limits = p.limits.clone();
+                self.connection = ConnectionState::Negotiated {
+                    connection_id: p.connection_id,
+                    mode: p.mode,
+                    limits: p.limits,
+                };
+            }
+            Message::BootDecision(p) => {
+                effects.push(StoreEffect::OpenBootDecision(p));
+            }
+            Message::HostReady(p) => {
+                self.session_epoch = self.session_epoch.saturating_add(1);
+                let conn_id = p.snapshot.connection_id.clone();
+                for diag in p.diagnostics {
+                    self.push_notification(diag.level, diag.message);
+                }
+                let cancelled = self.doc.reset_for_session(Some(p.snapshot));
+                if !cancelled.is_empty() {
+                    effects.push(StoreEffect::CancelOps(cancelled));
+                }
+                self.connection = ConnectionState::Ready {
+                    connection_id: conn_id,
+                    has_model: p.has_model,
+                    needs_login: p.needs_login,
+                    project_trusted: p.project_trusted,
+                };
+                effects.push(StoreEffect::RequestHistoryOpen {
+                    view_kind: HistoryViewKind::Chat,
+                });
+                if p.needs_login {
+                    effects.push(StoreEffect::OpenRestrictedLogin);
+                }
+            }
+            Message::HistoryPage(page) => {
+                match self.doc.apply_history_page(req_id.as_deref(), page) {
+                    PageApplyOutcome::Applied { drained_live_events, .. } => {
+                        for queued in drained_live_events {
+                            effects.extend(self.reduce_envelope(queued));
+                        }
+                    }
+                    PageApplyOutcome::StaleNeedReopen => {
+                        let cancelled = self.doc.bump_viewport_generation();
+                        if !cancelled.is_empty() {
+                            effects.push(StoreEffect::CancelOps(cancelled));
+                        }
+                        effects.push(StoreEffect::RequestHistoryOpen {
+                            view_kind: HistoryViewKind::Chat,
+                        });
+                    }
+                    PageApplyOutcome::IgnoredObsoleteGeneration => {}
+                }
+            }
+            Message::BodyPartResult(part) => {
+                self.doc.apply_body_part(part);
+            }
+            Message::RunStarted(p) => {
+                // Reject stale RunStarted from a previous session after SessionReplaced (#55.5).
+                if let Some(snap) = self.doc.snapshot()
+                    && snap.session_id != p.session_id
+                {
+                    return effects;
+                }
+                self.active_run_id = Some(p.run_id);
+                self.stopping_run = false;
+                self.working.visible = true;
+            }
+            Message::BlockDelta(p) => {
+                self.doc.apply_block_delta(p);
+            }
+            Message::ToolStarted(p) => {
+                self.doc.apply_tool_started(p);
+            }
+            Message::ToolPreview(p) => {
+                self.doc.apply_tool_preview(p);
+            }
+            Message::ToolFinished(p) => {
+                self.doc.apply_tool_finished(p);
+            }
+            Message::EntryLink(p) => {
+                self.doc.apply_entry_link(p);
+            }
+            Message::RunSettled(p) => {
+                if self.active_run_id.as_deref() == Some(p.run_id.as_str()) {
+                    self.active_run_id = None;
+                }
+                self.stopping_run = false;
+                self.working.visible = false;
+                self.doc.mark_live_settled();
+                if let Some(err) = p.error {
+                    self.push_notification(NotifyLevel::Error, err);
+                } else if p.aborted {
+                    self.push_notification(NotifyLevel::Warning, "Run aborted");
+                }
+            }
+            Message::QueueUpdate(p) => {
+                self.pending_steering = p.steering;
+                self.pending_follow_up = p.follow_up;
+            }
+            Message::CacheNotice(p) => {
+                self.last_cache_notice = Some(p.message.clone());
+                self.push_notification(NotifyLevel::Info, p.message);
+            }
+            Message::ViewInvalidated(p) => {
+                let cancelled = self.doc.bump_viewport_generation();
+                if !cancelled.is_empty() {
+                    effects.push(StoreEffect::CancelOps(cancelled));
+                }
+                self.doc.set_snapshot(p.snapshot);
+                effects.push(StoreEffect::RequestHistoryOpen {
+                    view_kind: HistoryViewKind::Chat,
+                });
+            }
+            Message::SessionReplaced(p) => {
+                self.session_epoch = self.session_epoch.saturating_add(1);
+                self.active_run_id = None;
+                self.stopping_run = false;
+                self.pending_steering.clear();
+                self.pending_follow_up.clear();
+                let cancelled = self.doc.reset_for_session(Some(p.snapshot));
+                if !cancelled.is_empty() {
+                    effects.push(StoreEffect::CancelOps(cancelled));
+                }
+                effects.push(StoreEffect::RequestHistoryOpen {
+                    view_kind: HistoryViewKind::Chat,
+                });
+            }
+            Message::ResetRequired(p) => {
+                let cancelled = self.doc.bump_viewport_generation();
+                if !cancelled.is_empty() {
+                    effects.push(StoreEffect::CancelOps(cancelled));
+                }
+                if let Some(snap) = p.latest_snapshot {
+                    self.doc.set_snapshot(snap);
+                }
+                effects.push(StoreEffect::AckDataReset {
+                    through_seq: p.dropped_through_seq,
+                });
+                effects.push(StoreEffect::ReplenishDataCredit(self.limits.data_credit_bytes));
+                effects.push(StoreEffect::RequestHistoryOpen {
+                    view_kind: HistoryViewKind::Chat,
+                });
+            }
+            Message::DecisionOpen(p) => {
+                effects.push(StoreEffect::OpenDecision(p));
+            }
+            Message::DecisionDismiss(p) | Message::DecisionClosed(p) => {
+                effects.push(StoreEffect::CloseDecision(p));
+            }
+            Message::ViewOpen(p) => {
+                effects.push(StoreEffect::OpenView(p));
+            }
+            Message::ViewStatePatch(p) => {
+                effects.push(StoreEffect::PatchView(p));
+            }
+            Message::ViewClose(p) => {
+                effects.push(StoreEffect::CloseView(p));
+            }
+            Message::EditorReadText(p) => {
+                effects.push(StoreEffect::ReadEditorText(p));
+            }
+            Message::EditorSetText(p) => {
+                effects.push(StoreEffect::SetEditorText(p));
+            }
+            Message::CompletionResult(p) => {
+                effects.push(StoreEffect::ApplyCompletionResult(p));
+            }
+            Message::TurnAck(ack) => {
+                effects.push(StoreEffect::HandleTurnAck {
+                    request_id: req_id,
+                    ack,
+                });
+            }
+            Message::Notify(p) => {
+                self.push_notification(p.level, p.message);
+            }
+            Message::Status(p) => {
+                upsert_keyed(&mut self.statuses, p.key, p.text);
+            }
+            Message::Widget(p) => {
+                let target = match p.placement {
+                    WidgetPlacement::BelowEditor => &mut self.widgets_below,
+                    WidgetPlacement::AboveEditor | WidgetPlacement::Unknown(_) => &mut self.widgets_above,
+                };
+                upsert_keyed(target, p.key, p.lines);
+            }
+            Message::Working(p) => {
+                self.working.visible = p.visible;
+                if p.message.is_some() {
+                    self.working.message = p.message;
+                }
+                if p.hidden_thinking_label.is_some() {
+                    self.working.hidden_thinking_label = p.hidden_thinking_label;
+                }
+            }
+            Message::Title(p) => {
+                self.title = Some(p.title.clone());
+                effects.push(StoreEffect::SetTerminalTitle(p.title));
+            }
+            Message::HostShutdown(p) => {
+                self.graceful_shutdown_seen = true;
+                if let Some(reason) = p.reason {
+                    self.push_notification(NotifyLevel::Info, format!("Host shutting down: {reason}"));
+                }
+            }
+            Message::Response(resp) => {
+                if !resp.ok
+                    && let Some(err) = resp.error
+                {
+                    self.push_notification(NotifyLevel::Error, format!("{}: {}", err.code, err.message));
+                }
+            }
+            _ => {}
+        }
+
+        effects
+    }
+
+    /// Record a user-submitted prompt locally as a visible transcript entry once accepted.
+    pub fn record_user_prompt(&mut self, id: String, text: String) {
+        self.doc.push_local_entry(id, EntryKind::User, text, false);
+        self.doc.jump_to_bottom();
+    }
+}
+
+fn upsert_keyed<V>(list: &mut Vec<(String, V)>, key: String, value: Option<V>) {
+    if let Some(pos) = list.iter().position(|(k, _)| k == &key) {
+        match value {
+            Some(v) => list[pos].1 = v,
+            None => {
+                list.remove(pos);
+            }
+        }
+    } else if let Some(v) = value {
+        list.push((key, v));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metis_tui_protocol::{
+        HostReadyPayload, ResetReason, ResetRequiredPayload, SessionReplacedPayload, SnapshotKey,
+    };
+
+    fn snap(session: &str, epoch: u64) -> SnapshotKey {
+        SnapshotKey {
+            connection_id: "c1".into(),
+            session_id: session.into(),
+            store_generation: 1,
+            branch_view_epoch: epoch,
+            snapshot_leaf_id: None,
+            view_kind: HistoryViewKind::Chat,
+            projection_rev: 1,
+        }
+    }
+
+    #[test]
+    fn host_ready_and_reset_required_emit_resync_effects() {
+        let mut store = AppStore::default();
+        let fx = store.reduce_envelope(WireEnvelope::control(
+            None,
+            Some(1),
+            Message::HostReady(HostReadyPayload {
+                snapshot: snap("s1", 1),
+                has_model: false,
+                needs_login: true,
+                project_trusted: true,
+                diagnostics: Vec::new(),
+            }),
+        ));
+        assert_eq!(store.session_epoch, 1);
+        assert!(fx.iter().any(|e| matches!(e, StoreEffect::RequestHistoryOpen { .. })));
+        assert!(fx.iter().any(|e| matches!(e, StoreEffect::OpenRestrictedLogin)));
+
+        let reset_fx = store.reduce_envelope(WireEnvelope::control(
+            None,
+            Some(2),
+            Message::ResetRequired(ResetRequiredPayload {
+                lane: Lane::Data,
+                reason: ResetReason::SlowConsumer,
+                latest_snapshot: Some(snap("s1", 2)),
+                dropped_through_seq: Some(42),
+            }),
+        ));
+        assert!(reset_fx.iter().any(|e| matches!(e, StoreEffect::AckDataReset { through_seq: Some(42) })));
+        assert!(reset_fx.iter().any(|e| matches!(e, StoreEffect::RequestHistoryOpen { .. })));
+
+        // Session replacement bumps epoch and clears queues.
+        store.pending_steering.push("steer".into());
+        let rep_fx = store.reduce_envelope(WireEnvelope::control(
+            None,
+            Some(3),
+            Message::SessionReplaced(SessionReplacedPayload {
+                snapshot: snap("s2", 1),
+                reason: "switch".into(),
+                previous_session_id: Some("s1".into()),
+            }),
+        ));
+        assert_eq!(store.session_epoch, 2);
+        assert!(store.pending_steering.is_empty());
+        assert!(rep_fx.iter().any(|e| matches!(e, StoreEffect::RequestHistoryOpen { .. })));
+
+        // Regression test (#55.5): stale RunStarted and Before page for old session s1 are rejected!
+        let open_req = "hopen-s2".to_string();
+        let _ = store.doc.register_page_request(open_req.clone(), crate::history::PageDirection::Initial);
+        let _ = store.reduce_envelope(WireEnvelope::data(
+            Some(open_req),
+            Some(4),
+            Message::HistoryPage(metis_tui_protocol::HistoryPagePayload {
+                snapshot: snap("s2", 1),
+                items: Vec::new(),
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: false,
+                high_water_seq: 4,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: 0,
+            }),
+        ));
+        let _ = store.reduce_envelope(WireEnvelope::data(
+            None,
+            Some(5),
+            Message::RunStarted(metis_tui_protocol::RunStartedPayload {
+                run_id: "stale-run".into(),
+                session_id: "s1".into(),
+                stream_kind: metis_tui_protocol::StreamKind::Main,
+            }),
+        ));
+        assert_eq!(store.active_run_id, None, "stale session RunStarted must be rejected");
+
+        let before_req = "before-stale".to_string();
+        let _ = store.doc.register_page_request(before_req.clone(), crate::history::PageDirection::Before);
+        let _ = store.reduce_envelope(WireEnvelope::data(
+            Some(before_req),
+            Some(6),
+            Message::HistoryPage(metis_tui_protocol::HistoryPagePayload {
+                snapshot: snap("s1", 1),
+                items: vec![metis_tui_protocol::HistoryItem {
+                    entry_id: "stale-entry".into(),
+                    parent_id: None,
+                    entry_type: "message".into(),
+                    role: Some("user".into()),
+                    timestamp: "2026-01-01T00:00:00Z".into(),
+                    custom_type: None,
+                    tool_call_id: None,
+                    parent_tool_call_id: None,
+                    group_key: None,
+                    preview_text: Some("stale".into()),
+                    truncated: false,
+                    oversized: false,
+                    raw_bytes: 5,
+                    body_ref: None,
+                    body: None,
+                }],
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: false,
+                high_water_seq: 6,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: 0,
+            }),
+        ));
+        assert!(store.doc.get_entry("stale-entry").is_none(), "stale session Before page must be rejected");
+    }
+}
