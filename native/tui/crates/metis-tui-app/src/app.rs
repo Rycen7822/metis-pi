@@ -993,42 +993,22 @@ impl AppState {
         let footer = self.last_geometry.footer;
         let view_h = usize::from(transcript.height.max(1));
 
-        // Interactive CodexFooter click/disclosure handling.
+        // Interactive CodexFooter click/disclosure handling (`CodexFooter` tracks Press/Release natively).
         if !footer.is_empty() && footer.contains(event.x, event.y) {
             let w_ev = tty_mouse_to_widget_mouse(event, None);
-            let mut actions = Vec::new();
-            if let Some(act) = self.store.footer.handle_mouse(w_ev) {
-                actions.push(act);
-            }
-            if event.action == MouseAction::Press && event.button == MouseButton::Left {
-                self.last_left_press = Some((event.x, event.y));
-            } else if event.action == MouseAction::Release
-                && self.last_left_press.take() == Some((event.x, event.y))
-                && let Some(act) = self.store.footer.handle_mouse(WidgetMouseEvent {
-                    x: event.x,
-                    y: event.y,
-                    button: WidgetMouseButton::Left,
-                    kind: WidgetMouseKind::Click,
-                    modifiers: w_ev.modifiers,
-                })
-            {
-                actions.push(act);
-            }
             let mut cmds = Vec::new();
-            for act in actions {
-                if act == FooterAction::OpenGoal {
-                    let req_id = self.next_req_id("act");
-                    cmds.push(AppCommand::SendEnvelope(Box::new(WireEnvelope::control(
-                        Some(req_id),
-                        None,
-                        Message::Action(ActionPayload {
-                            target: "goal".to_string(),
-                            generation: 0,
-                            kind: "open".to_string(),
-                            payload: serde_json::json!({}),
-                        }),
-                    ))));
-                }
+            if let Some(FooterAction::OpenGoal) = self.store.footer.handle_mouse(w_ev) {
+                let req_id = self.next_req_id("act");
+                cmds.push(AppCommand::SendEnvelope(Box::new(WireEnvelope::control(
+                    Some(req_id),
+                    None,
+                    Message::Action(ActionPayload {
+                        target: "goal".to_string(),
+                        generation: 0,
+                        kind: "open".to_string(),
+                        payload: serde_json::json!({}),
+                    }),
+                ))));
             }
             if !cmds.is_empty() || matches!(event.action, MouseAction::Press | MouseAction::Release) {
                 return cmds;
