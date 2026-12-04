@@ -171,6 +171,7 @@
     }
   },
   "bin": {
+    "metis": "src/pi-sdk/metis-launcher.mjs",
     "pi-web-access-mcp": "src/pi-web-access/dist/mcp-cli.js"
   }
 }
