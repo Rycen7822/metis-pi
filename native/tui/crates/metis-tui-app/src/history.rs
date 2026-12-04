@@ -472,6 +472,15 @@ impl DocStore {
         if page.viewport_generation > 0 && page.viewport_generation < self.viewport_generation {
             return PageApplyOutcome::IgnoredObsoleteGeneration;
         }
+        if matches!(direction, PageDirection::Before | PageDirection::After)
+            && let Some(cur) = &self.snapshot
+            && (page.snapshot.session_id != cur.session_id
+                || page.snapshot.connection_id != cur.connection_id
+                || page.snapshot.branch_view_epoch != cur.branch_view_epoch
+                || page.snapshot.store_generation != cur.store_generation)
+        {
+            return PageApplyOutcome::IgnoredObsoleteGeneration;
+        }
         if page.stale {
             return PageApplyOutcome::StaleNeedReopen;
         }
@@ -978,36 +987,46 @@ impl DocStore {
             }
         }
 
-        // Render entries needed to determine accurate layout metrics across loaded window.
+        // Lazily render ONLY the estimated visible + overscan window (and live tail entries) so
+        // evicted offscreen entries keep their preserved `estimated_rows` without re-allocating.
         let count = self.entries.len();
+        let (rough_starts, rough_total) = self.compute_entry_row_starts();
+        let rough_top = self.resolve_scroll_top_with_starts(&rough_starts, rough_total, viewport_height);
+        let rough_end = (rough_top + viewport_height).min(rough_total);
+        let (rough_vis_start, rough_vis_end) = self.find_visible_entry_range(&rough_starts, rough_top, rough_end);
+        let lazy_start = rough_vis_start.saturating_sub(DEFAULT_OVERSCAN_ENTRIES);
+        let lazy_end = (rough_vis_end + DEFAULT_OVERSCAN_ENTRIES).min(count);
+        for idx in lazy_start..lazy_end {
+            self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_visible);
+        }
         for idx in 0..count {
-            if self.entries[idx].hydrated.is_some()
-                || self.entries[idx]
-                    .rendered
-                    .as_ref()
-                    .is_none_or(|r| !r.matches(width, tools_expanded, thinking_visible))
-            {
+            if self.entries[idx].is_live {
                 self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_visible);
             }
         }
 
-        let (entry_starts, total_rows) = self.compute_entry_row_starts();
-        let scroll_top = self.resolve_scroll_top_with_starts(&entry_starts, total_rows, viewport_height);
-        let view_end = (scroll_top + viewport_height).min(total_rows);
+        // Recompute exact row starts after lazy render; top up if height shifts exposed neighbors.
+        let (mut entry_starts, mut total_rows) = self.compute_entry_row_starts();
+        let mut scroll_top = self.resolve_scroll_top_with_starts(&entry_starts, total_rows, viewport_height);
+        let mut view_end = (scroll_top + viewport_height).min(total_rows);
+        let (mut vis_start, mut vis_end) = self.find_visible_entry_range(&entry_starts, scroll_top, view_end);
 
-        // Identify visible entries + overscan to protect from LRU eviction.
-        let mut vis_start = count;
-        let mut vis_end = 0usize;
-        for (idx, &r_start) in entry_starts.iter().enumerate().take(count) {
-            let r_end = r_start + self.entries[idx].row_count();
-            if r_end > scroll_top && r_start < view_end {
-                vis_start = vis_start.min(idx);
-                vis_end = vis_end.max(idx + 1);
+        let mut rendered_extra = false;
+        for idx in vis_start..vis_end {
+            if self.entries[idx]
+                .rendered
+                .as_ref()
+                .is_none_or(|r| !r.matches(width, tools_expanded, thinking_visible))
+            {
+                self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_visible);
+                rendered_extra = true;
             }
         }
-        if vis_start >= vis_end {
-            vis_start = count.saturating_sub(1);
-            vis_end = count;
+        if rendered_extra {
+            (entry_starts, total_rows) = self.compute_entry_row_starts();
+            scroll_top = self.resolve_scroll_top_with_starts(&entry_starts, total_rows, viewport_height);
+            view_end = (scroll_top + viewport_height).min(total_rows);
+            (vis_start, vis_end) = self.find_visible_entry_range(&entry_starts, scroll_top, view_end);
         }
 
         let touch = self.next_touch();
@@ -1245,6 +1264,29 @@ impl DocStore {
         None
     }
 
+    fn find_visible_entry_range(
+        &self,
+        entry_starts: &[usize],
+        scroll_top: usize,
+        view_end: usize,
+    ) -> (usize, usize) {
+        let count = self.entries.len();
+        let mut vis_start = count;
+        let mut vis_end = 0usize;
+        for (idx, &r_start) in entry_starts.iter().enumerate().take(count) {
+            let r_end = r_start + self.entries[idx].row_count();
+            if r_end > scroll_top && r_start < view_end {
+                vis_start = vis_start.min(idx);
+                vis_end = vis_end.max(idx + 1);
+            }
+        }
+        if vis_start >= vis_end {
+            (count.saturating_sub(1), count)
+        } else {
+            (vis_start, vis_end)
+        }
+    }
+
     fn ensure_entry_rendered(
         &mut self,
         idx: usize,
@@ -1264,7 +1306,10 @@ impl DocStore {
         let rows = render_doc_entry(&self.entries[idx], usize::from(width), theme, tools_expanded, thinking_visible);
         let cache = RenderedEntryCache::new(width, tools_expanded, thinking_visible, rows);
         let new_row_bytes = cache.accounted_bytes;
-        self.entries[idx].estimated_rows = cache.rows.len().max(1);
+        // Preserve hydrated row estimate when rendering a temporary dehydrated stub.
+        if self.entries[idx].hydrated.is_some() {
+            self.entries[idx].estimated_rows = cache.rows.len().max(1);
+        }
         self.entries[idx].rendered = Some(cache);
         self.cached_bytes = self.cached_bytes.saturating_sub(old_row_bytes) + new_row_bytes;
     }
@@ -1860,9 +1905,21 @@ mod tests {
         // Earliest offscreen entries must have BOTH hydrated body AND rendered rows dropped together.
         assert!(store.entries()[0].is_dehydrated());
         assert!(store.entries()[0].rendered.is_none());
+        let evicted_est_rows = store.entries()[0].estimated_rows;
+        let evictions_after_first = store.eviction_count();
         // Visible tail entries stay hydrated.
         let tail_idx = view.visible_entry_range.end - 1;
         assert!(!store.entries()[tail_idx].is_dehydrated());
+
+        // Regression test (#55.1): repeated build_viewport() calls must NOT re-render evicted
+        // offscreen entries, clobber their preserved estimated_rows, or thrash eviction_count!
+        for _ in 0..5 {
+            let _ = store.build_viewport(80, 12, &theme, false, false, &pinned);
+            assert!(store.entries()[0].is_dehydrated());
+            assert!(store.entries()[0].rendered.is_none());
+            assert_eq!(store.entries()[0].estimated_rows, evicted_est_rows);
+            assert_eq!(store.eviction_count(), evictions_after_first);
+        }
     }
 
     #[test]

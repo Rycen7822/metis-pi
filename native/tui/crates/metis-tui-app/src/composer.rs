@@ -706,6 +706,18 @@ impl Composer {
         true
     }
 
+    /// Remove `[start_byte..cursor]` immediately preceding the cursor (used by `PasteBurst` retro-grab).
+    pub fn remove_before_cursor(&mut self, start_byte: usize) {
+        let clamped = snap_utf8_boundary(&self.buffer, start_byte.min(self.cursor));
+        if clamped < self.cursor {
+            self.buffer.replace_range(clamped..self.cursor, "");
+            self.cursor = clamped;
+            self.renumber_pastes();
+            self.preferred_col = None;
+            self.bump_rev();
+        }
+    }
+
     /// Build a `CompletionQueryPayload` if the cursor sits on a `/` command or `@mention` trigger.
     pub fn detect_completion_query(&self, session_epoch: u64) -> Option<CompletionQueryPayload> {
         let line_start = self.current_line_start();
@@ -718,7 +730,11 @@ impl Composer {
         // Leading `/` slash command on line 0.
         if line_start == 0 && before.starts_with('/') {
             let (trigger, prefix) = if let Some(space_pos) = before.find(char::is_whitespace) {
-                (CompletionTrigger::Argument, before[space_pos + 1..].trim_start().to_string())
+                let ws_len = before[space_pos..].chars().next().map_or(1, char::len_utf8);
+                (
+                    CompletionTrigger::Argument,
+                    before[space_pos + ws_len..].trim_start().to_string(),
+                )
             } else {
                 (CompletionTrigger::Slash, before[1..].to_string())
             };
@@ -1243,5 +1259,11 @@ mod tests {
         }));
         assert!(c.accept_completion());
         assert_eq!(c.text(), "hi 😀 @src/lib.rs");
+
+        // Regression test (#55.2): multi-byte whitespace (U+3000) after `/` must never panic!
+        c.set_text("/cmd\u{3000}arg".into());
+        let slash_q = c.detect_completion_query(3).expect("detect slash argument after U+3000");
+        assert_eq!(slash_q.trigger, CompletionTrigger::Argument);
+        assert_eq!(slash_q.prefix, "arg");
     }
 }

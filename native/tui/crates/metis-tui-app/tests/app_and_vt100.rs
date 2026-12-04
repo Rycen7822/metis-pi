@@ -5,9 +5,15 @@ use std::fs;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use metis_tui_app::app::{AppCommand, AppState};
+use metis_tui_app::app::{
+    AppCommand, AppState, ENV_METIS_CLIPBOARD_SINK, MAX_OSC52_RAW_BYTES, copy_to_clipboard,
+    process_stdin_events,
+};
 use metis_tui_app::cli::ENV_METIS_PI_CLI;
 use metis_tui_app::modals::FocusTarget;
+use metis_tui_tty::paste_burst::{FlushResult, PasteBurst};
+use metis_tui_tty::stdin_buffer::StdinEvent;
+use metis_tui_tty::writer::EnvLookup;
 use metis_tui_protocol::{
     BlockedKind, BlockDeltaPayload, BootDecisionKind, BootDecisionOption, BootDecisionPayload,
     CompletionItem, CompletionResultPayload, CoordUnit, DecisionField, DecisionKind,
@@ -459,4 +465,124 @@ fn metis_binary_non_interactive_passthrough_propagates_args_and_exit_code_withou
         stdout.trim(),
         r#"["-p","hello world","--offline","--custom-flag"]"#
     );
+}
+
+#[test]
+fn paste_burst_has_zero_typing_hold_and_captures_unbracketed_multiline_paste_without_submitting() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let mut wheel = WheelScrollAccelerator::default();
+    let mut burst = PasteBurst::new();
+    let t0 = Instant::now();
+
+    // 1. Single typed ASCII char must appear immediately (zero 8ms RetainFirstChar hold!).
+    let cmds = process_stdin_events(
+        &mut app,
+        vec![StdinEvent::Data("a".into())],
+        ctx,
+        &mut wheel,
+        &mut burst,
+        t0,
+    );
+    assert!(cmds.is_empty());
+    assert_eq!(app.composer.text(), "a", "single typed ASCII char must never be held 8ms");
+    app.composer.clear();
+
+    // 2. Rapid unbracketed multi-line paste triggers BeginBuffer + captures \r without submitting!
+    let mut ts = t0 + Duration::from_millis(50);
+    let payload = "hello world\rsecond line\rthird line";
+    for ch in payload.chars() {
+        ts += Duration::from_millis(1);
+        let emitted = process_stdin_events(
+            &mut app,
+            vec![StdinEvent::Data(ch.to_string())],
+            ctx,
+            &mut wheel,
+            &mut burst,
+            ts,
+        );
+        assert!(
+            emitted.is_empty(),
+            "unbracketed paste CR/LF must NEVER submit line 1 as TurnPrompt (got {emitted:?})"
+        );
+    }
+
+    // Flush active burst after idle timeout and apply as paste.
+    let flush_at = ts + PasteBurst::recommended_active_flush_delay() + Duration::from_millis(2);
+    match burst.flush_if_due(flush_at) {
+        FlushResult::Paste(pasted) => {
+            assert_eq!(pasted, "hello world\nsecond line\nthird line");
+            app.handle_paste(&pasted);
+        }
+        other => panic!("expected FlushResult::Paste, got {other:?}"),
+    }
+    assert_eq!(app.composer.text(), "hello world\nsecond line\nthird line");
+
+    // Trailing Enter inside the 120ms burst suppression window inserts newline instead of submitting.
+    let trailing_cmds = process_stdin_events(
+        &mut app,
+        vec![StdinEvent::Data("\r".into())],
+        ctx,
+        &mut wheel,
+        &mut burst,
+        ts + Duration::from_millis(20),
+    );
+    assert!(trailing_cmds.is_empty());
+    assert_eq!(app.composer.text(), "hello world\nsecond line\nthird line\n");
+}
+
+#[test]
+fn clipboard_sink_writes_atomically_and_osc52_enforces_100kib_cap() {
+    struct SingleEnv(Option<(String, String)>);
+    impl EnvLookup for SingleEnv {
+        fn get(&self, key: &str) -> Option<String> {
+            self.0
+                .as_ref()
+                .filter(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        }
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_dir = std::env::temp_dir().join(format!("metis-clip-test-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let sink_file = tmp_dir.join("clip.txt");
+    let sink_env = SingleEnv(Some((
+        ENV_METIS_CLIPBOARD_SINK.to_string(),
+        sink_file.display().to_string(),
+    )));
+
+    let mut written_raw = Vec::new();
+    copy_to_clipboard("atomic clipboard text", &sink_env, &mut |b| {
+        written_raw.extend_from_slice(b);
+        Ok(())
+    })
+    .expect("atomic sink write");
+    assert_eq!(fs::read_to_string(&sink_file).unwrap(), "atomic clipboard text");
+    // No leftover temp sibling files in directory.
+    let entries: Vec<_> = fs::read_dir(&tmp_dir).unwrap().collect();
+    assert_eq!(entries.len(), 1);
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    // Without sink, OSC 52 succeeds within 100 KiB and rejects > 100 KiB cleanly without writing.
+    let no_env = SingleEnv(None);
+    copy_to_clipboard("hi", &no_env, &mut |b| {
+        written_raw.extend_from_slice(b);
+        Ok(())
+    })
+    .expect("small OSC 52");
+    assert!(String::from_utf8_lossy(&written_raw).starts_with("\x1b]52;c;"));
+
+    written_raw.clear();
+    let oversized = "X".repeat(MAX_OSC52_RAW_BYTES + 1);
+    let err = copy_to_clipboard(&oversized, &no_env, &mut |b| {
+        written_raw.extend_from_slice(b);
+        Ok(())
+    })
+    .expect_err("must reject > 100 KiB");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(written_raw.is_empty(), "oversized OSC 52 must emit zero bytes");
 }

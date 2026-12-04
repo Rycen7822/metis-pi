@@ -255,6 +255,12 @@ impl AppStore {
                 self.doc.apply_body_part(part);
             }
             Message::RunStarted(p) => {
+                // Reject stale RunStarted from a previous session after SessionReplaced (#55.5).
+                if let Some(snap) = self.doc.snapshot()
+                    && snap.session_id != p.session_id
+                {
+                    return effects;
+                }
                 self.active_run_id = Some(p.run_id);
                 self.stopping_run = false;
                 self.working.visible = true;
@@ -494,5 +500,75 @@ mod tests {
         assert_eq!(store.session_epoch, 2);
         assert!(store.pending_steering.is_empty());
         assert!(rep_fx.iter().any(|e| matches!(e, StoreEffect::RequestHistoryOpen { .. })));
+
+        // Regression test (#55.5): stale RunStarted and Before page for old session s1 are rejected!
+        let open_req = "hopen-s2".to_string();
+        let _ = store.doc.register_page_request(open_req.clone(), crate::history::PageDirection::Initial);
+        let _ = store.reduce_envelope(WireEnvelope::data(
+            Some(open_req),
+            Some(4),
+            Message::HistoryPage(metis_tui_protocol::HistoryPagePayload {
+                snapshot: snap("s2", 1),
+                items: Vec::new(),
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: false,
+                high_water_seq: 4,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: 0,
+            }),
+        ));
+        let _ = store.reduce_envelope(WireEnvelope::data(
+            None,
+            Some(5),
+            Message::RunStarted(metis_tui_protocol::RunStartedPayload {
+                run_id: "stale-run".into(),
+                session_id: "s1".into(),
+                stream_kind: metis_tui_protocol::StreamKind::Main,
+            }),
+        ));
+        assert_eq!(store.active_run_id, None, "stale session RunStarted must be rejected");
+
+        let before_req = "before-stale".to_string();
+        let _ = store.doc.register_page_request(before_req.clone(), crate::history::PageDirection::Before);
+        let _ = store.reduce_envelope(WireEnvelope::data(
+            Some(before_req),
+            Some(6),
+            Message::HistoryPage(metis_tui_protocol::HistoryPagePayload {
+                snapshot: snap("s1", 1),
+                items: vec![metis_tui_protocol::HistoryItem {
+                    entry_id: "stale-entry".into(),
+                    parent_id: None,
+                    entry_type: "message".into(),
+                    role: Some("user".into()),
+                    timestamp: "2026-01-01T00:00:00Z".into(),
+                    custom_type: None,
+                    tool_call_id: None,
+                    parent_tool_call_id: None,
+                    group_key: None,
+                    preview_text: Some("stale".into()),
+                    truncated: false,
+                    oversized: false,
+                    raw_bytes: 5,
+                    body_ref: None,
+                    body: None,
+                }],
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: false,
+                high_water_seq: 6,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: 0,
+            }),
+        ));
+        assert!(store.doc.get_entry("stale-entry").is_none(), "stale session Before page must be rejected");
     }
 }

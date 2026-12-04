@@ -35,6 +35,8 @@ use crate::modals::{BootDecisionModal, DecisionModal, FocusTarget, LoginModal, M
 use crate::store::{AppStore, StoreEffect};
 
 pub const ENV_METIS_CLIPBOARD_SINK: &str = "METIS_CLIPBOARD_SINK";
+/// Hard raw payload cap for OSC 52 clipboard writes to prevent flooding terminals.
+pub const MAX_OSC52_RAW_BYTES: usize = 100 * 1024;
 const DOUBLE_CTRL_C_WINDOW: Duration = Duration::from_millis(1500);
 const WORKING_TICK_INTERVAL: Duration = Duration::from_millis(80);
 const EXIT_DUMP_MAX_LINES: usize = 500;
@@ -934,7 +936,7 @@ fn extract_plain_char(seq: &str) -> Option<char> {
     if ch.is_control() { None } else { Some(ch) }
 }
 
-/// Write copied text to `METIS_CLIPBOARD_SINK` (if set for deterministic testing) or OSC 52.
+/// Write copied text atomically to `METIS_CLIPBOARD_SINK` (if set) or bounded OSC 52 (`<= 100 KiB`).
 pub fn copy_to_clipboard(
     text: &str,
     env: &impl EnvLookup,
@@ -943,7 +945,17 @@ pub fn copy_to_clipboard(
     if let Some(sink_path) = env.get(ENV_METIS_CLIPBOARD_SINK)
         && !sink_path.trim().is_empty()
     {
-        return fs::write(sink_path, text.as_bytes());
+        return write_file_atomic(std::path::Path::new(&sink_path), text.as_bytes());
+    }
+    if text.len() > MAX_OSC52_RAW_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "OSC 52 clipboard payload exceeds {} KiB limit ({} bytes)",
+                MAX_OSC52_RAW_BYTES / 1024,
+                text.len()
+            ),
+        ));
     }
     let b64 = encode_base64_std(text.as_bytes());
     let seq = if env.get("TMUX").is_some() {
@@ -952,6 +964,32 @@ pub fn copy_to_clipboard(
         format!("\x1b]52;c;{b64}\x07")
     };
     write_raw(seq.as_bytes())
+}
+
+fn write_file_atomic(dest: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("clipboard");
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(".{name}.{}.{nanos:x}.tmp", std::process::id()));
+    let write_res = write_private_temp(&tmp, bytes);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn encode_base64_std(input: &[u8]) -> String {
@@ -1161,6 +1199,8 @@ pub async fn run_tui(
 
     stop_reader.store(true, Ordering::Release);
     pause_gate.resume();
+    // Drop receiver BEFORE joining so a full channel never deadlocks `tx.blocking_send`.
+    drop(stdin_rx);
     let _ = reader_handle.join();
 
     let dump_text = if state.exit_dump {
@@ -1183,7 +1223,9 @@ pub async fn run_tui(
     Ok(0)
 }
 
-fn process_stdin_events(
+/// Route decoded `StdinEvent`s through mouse, zero-hold `PasteBurst` (no 8ms typing floor),
+/// and `AppState` focus dispatch.
+pub fn process_stdin_events(
     state: &mut AppState,
     events: Vec<StdinEvent>,
     ctx: KeyContext,
@@ -1203,20 +1245,55 @@ fn process_stdin_events(
                     cmds.extend(state.handle_mouse(mouse, wheel, now));
                     continue;
                 }
-                if state.focus_target() == FocusTarget::Composer
-                    && let Some(ch) = extract_plain_char(&seq)
-                {
-                    match paste_burst.on_char(ch, now) {
-                        Some(CharDecision::RetainFirstChar) => continue,
-                        Some(CharDecision::BeginBufferFromPending) | Some(CharDecision::BufferAppend) => {
-                            paste_burst.append_char_to_buffer(ch, now);
+                if state.focus_target() == FocusTarget::Composer {
+                    // Unbracketed multi-line paste: keep `\r`/`\n`/`\t` inside the active burst
+                    // and suppress accidental Enter-submit during the burst suppression window.
+                    if matches_key(&seq, "enter", ctx) {
+                        if paste_burst.append_control_char_if_active('\n', now) {
                             continue;
                         }
-                        Some(CharDecision::BeginBuffer { .. }) | None => {}
+                        if paste_burst.newline_should_insert_instead_of_submit(now)
+                            || paste_burst.recent_plain_char_count(now)
+                                >= metis_tui_tty::paste_burst::PASTE_BURST_MIN_CHARS
+                        {
+                            paste_burst.extend_window(now);
+                            state.composer.insert_newline();
+                            continue;
+                        }
+                    } else if seq == "\t" && paste_burst.append_control_char_if_active('\t', now) {
+                        continue;
                     }
-                } else if let Some(flushed) = paste_burst.flush_before_modified_input() {
+
+                    if let Some(ch) = extract_plain_char(&seq) {
+                        // Use `on_plain_char_no_hold` so normal typing has zero 8ms latency floor
+                        // while unbracketed bursts still trigger `BeginBuffer { retro_chars }`.
+                        match paste_burst.on_plain_char_no_hold(now) {
+                            Some(CharDecision::BufferAppend) => {
+                                paste_burst.append_char_to_buffer(ch, now);
+                                continue;
+                            }
+                            Some(CharDecision::BeginBuffer { retro_chars }) => {
+                                let before = &state.composer.text()[..state.composer.cursor()];
+                                if let Some(grab) =
+                                    paste_burst.decide_begin_buffer(now, before, usize::from(retro_chars))
+                                {
+                                    state.composer.remove_before_cursor(grab.start_byte);
+                                    paste_burst.append_char_to_buffer(ch, now);
+                                    continue;
+                                }
+                            }
+                            Some(CharDecision::RetainFirstChar)
+                            | Some(CharDecision::BeginBufferFromPending)
+                            | None => {}
+                        }
+                        cmds.extend(state.handle_key_sequence(&seq, ctx, now));
+                        continue;
+                    }
+                }
+                if let Some(flushed) = paste_burst.flush_before_modified_input() {
                     cmds.extend(state.handle_paste(&flushed));
                 }
+                paste_burst.clear_window_after_non_char();
                 cmds.extend(state.handle_key_sequence(&seq, ctx, now));
             }
         }
@@ -1245,7 +1322,9 @@ fn execute_commands(
             }
             AppCommand::CopyToClipboard(text) => {
                 let mut write_raw = |bytes: &[u8]| tty.write_frame(bytes);
-                let _ = copy_to_clipboard(&text, env, &mut write_raw);
+                if let Err(err) = copy_to_clipboard(&text, env, &mut write_raw) {
+                    state.store.push_notification(NotifyLevel::Warning, format!("Clipboard skipped: {err}"));
+                }
             }
             AppCommand::OpenExternalEditor => {
                 pause_gate.pause_and_wait();
@@ -1325,7 +1404,7 @@ fn run_external_editor_lease(
     }
 }
 
-fn write_private_temp(path: &PathBuf, bytes: &[u8]) -> io::Result<()> {
+fn write_private_temp(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
