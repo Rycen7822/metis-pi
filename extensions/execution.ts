@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-w
 import type { ExecutionRuntime } from "../src/execution/runtime.ts";
 import { createEventProxy, lazyModule } from "../src/lazy-extension.ts";
 import { BG_SHELL_BRIDGE_ID, BgShellBridge } from "../src/tui-host/metis-bridges/bg-shell.ts";
-import { getNativeBridgeRegistryLookup, isNativeUiMode } from "../src/tui-host/metis-bridges/native-hook.ts";
+import { ensureNativeBridge, isNativeUiMode } from "../src/tui-host/metis-bridges/native-hook.ts";
 
 type ExecutionConfigModule = typeof import("../src/execution/config.ts");
 type ExecutionModules = {
@@ -96,14 +96,11 @@ export default function execution(pi: ExtensionAPI): void {
       let nativeBridge: BgShellBridge | undefined;
       let keysRegistered = false;
       const bindNativeBridge = (ctx: ExtensionContext) => {
-        const registry = getNativeBridgeRegistryLookup(ctx.ui);
-        let bridge = registry?.get<BgShellBridge>(BG_SHELL_BRIDGE_ID) ?? nativeBridge;
-        if (!bridge) {
-          bridge = new BgShellBridge(runtime.sessions, () => runtime.config.ui.backgroundShellWidget);
-          registry?.register(bridge);
-        } else {
-          bridge.setSource(runtime.sessions, () => runtime.config.ui.backgroundShellWidget);
-        }
+        const isEnabled = () => runtime.config.ui.backgroundShellWidget;
+        const bridge =
+          ensureNativeBridge(ctx.ui, BG_SHELL_BRIDGE_ID, () => nativeBridge ?? new BgShellBridge(runtime.sessions, isEnabled)) ??
+          (nativeBridge ??= new BgShellBridge(runtime.sessions, isEnabled));
+        bridge.setSource(runtime.sessions, isEnabled);
         nativeBridge = bridge;
         if (!keysRegistered) {
           keysRegistered = true;

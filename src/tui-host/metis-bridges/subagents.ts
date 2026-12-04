@@ -7,6 +7,7 @@ import {
 	type WidgetAgent,
 } from "../../subagents/host/agent-summary.ts";
 import type { ActionPayload } from "../protocol-types.ts";
+import { BridgeActionError, ManagedViewSlot, asPayloadRecord } from "./bridge-helpers.ts";
 import type { BridgeActionContext, MetisBridge, MetisBridgeHost } from "./types.ts";
 
 export const SUBAGENTS_BRIDGE_ID = "subagents";
@@ -82,15 +83,6 @@ export interface SubagentsBridgeController {
 	interruptAgent(agentId: string): Promise<unknown>;
 }
 
-class SubagentActionError extends Error {
-	readonly code: string;
-	constructor(code: string, message: string) {
-		super(message);
-		this.name = "SubagentActionError";
-		this.code = code;
-	}
-}
-
 function toTreeNode(agent: WidgetAgent): SubagentTreeNode {
 	const activeTools = [...new Set((agent.active_tools ?? []).filter((t) => typeof t === "string"))];
 	return {
@@ -137,8 +129,8 @@ export class SubagentsBridge implements MetisBridge {
 	private host: MetisBridgeHost | undefined;
 	private controller: SubagentsBridgeController | undefined;
 	private unregisterAction: (() => void) | undefined;
+	private readonly view = new ManagedViewSlot(SUBAGENTS_VIEW_ID, "agents", "Subagents");
 
-	private viewOpen = false;
 	private agents: WidgetAgent[] = [];
 	private notices: SubagentAttentionNotice[] = [];
 	private unconfirmedDeliveries = 0;
@@ -187,7 +179,7 @@ export class SubagentsBridge implements MetisBridge {
 	getState(): SubagentsViewState {
 		const nodes = this.agents.map(toTreeNode);
 		return {
-			open: this.viewOpen,
+			open: this.view.isOpen,
 			activeCount: nodes.filter((n) => n.active).length,
 			unconfirmedDeliveries: this.unconfirmedDeliveries,
 			readDoesNotConsume: true,
@@ -199,16 +191,17 @@ export class SubagentsBridge implements MetisBridge {
 	}
 
 	async open(options: { agentId?: string } = {}): Promise<SubagentsViewState> {
-		if (!this.viewOpen) {
-			this.viewOpen = true;
-			this.host?.openView("agents", "Subagents", this.getState(), SUBAGENTS_VIEW_ID);
-		} else {
-			this.syncView();
-		}
+		this.view.openOrPatch(this.host, () => this.getState());
 		if (options.agentId) {
 			await this.inspect(options.agentId, { reset: true });
 		}
 		return this.getState();
+	}
+
+	private requireController(agentId: string, op: string): SubagentsBridgeController {
+		if (!agentId) throw new BridgeActionError("MISSING_AGENT_ID", `Subagent ${op} requires an agentId.`);
+		if (!this.controller) throw new BridgeActionError("NO_CONTROLLER", "Subagents controller is not attached.");
+		return this.controller;
 	}
 
 	/**
@@ -216,15 +209,9 @@ export class SubagentsBridge implements MetisBridge {
 	 * Preserves read-does-not-consume receipt semantics: never acknowledges delivery tickets.
 	 */
 	async inspect(agentId: string, options: { reset?: boolean } = {}): Promise<SubagentsViewState> {
-		if (!agentId) {
-			throw new SubagentActionError("MISSING_AGENT_ID", "Subagent inspect requires an agentId.");
-		}
-		if (!this.controller) {
-			throw new SubagentActionError("NO_CONTROLLER", "Subagents controller is not attached.");
-		}
-		if (!this.viewOpen) {
-			this.viewOpen = true;
-			this.host?.openView("agents", "Subagents", this.getState(), SUBAGENTS_VIEW_ID);
+		const controller = this.requireController(agentId, "inspect");
+		if (!this.view.isOpen) {
+			this.view.openOrPatch(this.host, () => this.getState());
 		}
 
 		this.cancelActiveInspect();
@@ -250,7 +237,7 @@ export class SubagentsBridge implements MetisBridge {
 		this.inspectAbort = currentAbort;
 
 		try {
-			const delta = await this.controller.viewAgent(agentId, after, ac.signal);
+			const delta = await controller.viewAgent(agentId, after, ac.signal);
 			if (ac.signal.aborted || this.inspectAbort !== currentAbort || this.selectedAgentId !== agentId) {
 				return this.getState();
 			}
@@ -292,34 +279,22 @@ export class SubagentsBridge implements MetisBridge {
 	}
 
 	async answer(request: { agentId: string; uiRequestId?: string; answer?: string | boolean }): Promise<unknown> {
-		if (!request.agentId) {
-			throw new SubagentActionError("MISSING_AGENT_ID", "Subagent answer requires an agentId.");
-		}
-		if (!this.controller) {
-			throw new SubagentActionError("NO_CONTROLLER", "Subagents controller is not attached.");
-		}
-		const result = await this.controller.answerAgent(request);
+		const controller = this.requireController(request.agentId, "answer");
+		const result = await controller.answerAgent(request);
 		this.syncView();
 		return result;
 	}
 
 	async interrupt(agentId: string): Promise<unknown> {
-		if (!agentId) {
-			throw new SubagentActionError("MISSING_AGENT_ID", "Subagent interrupt requires an agentId.");
-		}
-		if (!this.controller) {
-			throw new SubagentActionError("NO_CONTROLLER", "Subagents controller is not attached.");
-		}
-		const result = await this.controller.interruptAgent(agentId);
+		const controller = this.requireController(agentId, "interrupt");
+		const result = await controller.interruptAgent(agentId);
 		this.syncView();
 		return result;
 	}
 
 	close(reason = "user_closed"): void {
 		this.cancelActiveInspect();
-		if (!this.viewOpen) return;
-		this.viewOpen = false;
-		this.host?.closeView(SUBAGENTS_VIEW_ID, reason);
+		this.view.close(this.host, reason);
 	}
 
 	onSessionTransition(reason: string): void {
@@ -348,10 +323,7 @@ export class SubagentsBridge implements MetisBridge {
 	}
 
 	private async handleAction(action: ActionPayload, _ctx: BridgeActionContext): Promise<unknown> {
-		const payload =
-			action.payload && typeof action.payload === "object"
-				? (action.payload as Record<string, unknown>)
-				: {};
+		const payload = asPayloadRecord(action.payload);
 		switch (action.kind) {
 			case "open":
 				return this.open({ agentId: typeof payload.agentId === "string" ? payload.agentId : undefined });
@@ -379,12 +351,11 @@ export class SubagentsBridge implements MetisBridge {
 				this.close(typeof payload.reason === "string" ? payload.reason : "user_closed");
 				return { closed: true };
 			default:
-				throw new SubagentActionError("UNKNOWN_SUBAGENTS_ACTION", `Unsupported Subagents action "${action.kind}"`);
+				throw new BridgeActionError("UNKNOWN_SUBAGENTS_ACTION", `Unsupported Subagents action "${action.kind}"`);
 		}
 	}
 
 	private syncView(): void {
-		if (!this.viewOpen || !this.host) return;
-		this.host.patchView(SUBAGENTS_VIEW_ID, this.getState());
+		this.view.patchIfOpen(this.host, () => this.getState());
 	}
 }

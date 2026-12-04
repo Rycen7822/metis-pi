@@ -146,9 +146,8 @@ function mapSingleQuestionAnswer(question: QuestionData, questionIndex: number, 
 	}
 
 	// Single-select question.
-	if (typeof raw === "string") {
-		if (raw.length === 0) return undefined;
-		const matched = matchOption(raw);
+	const resolveSingleAnswer = (answerText: string, notes?: string): QuestionAnswer => {
+		const matched = matchOption(answerText);
 		if (matched) {
 			return {
 				questionIndex,
@@ -156,14 +155,21 @@ function mapSingleQuestionAnswer(question: QuestionData, questionIndex: number, 
 				kind: "option",
 				answer: matched.label,
 				...(matched.preview ? { preview: matched.preview } : {}),
+				...(notes ? { notes } : {}),
 			};
 		}
+		// Non-matching string degrades cleanly to custom text without fabricating option preview.
 		return {
 			questionIndex,
 			question: question.question,
 			kind: "custom",
-			answer: raw,
+			answer: answerText,
+			...(notes ? { notes } : {}),
 		};
+	};
+
+	if (typeof raw === "string") {
+		return raw.length > 0 ? resolveSingleAnswer(raw) : undefined;
 	}
 
 	if (typeof raw === "object") {
@@ -181,27 +187,7 @@ function mapSingleQuestionAnswer(question: QuestionData, questionIndex: number, 
 				...(notes ? { notes } : {}),
 			};
 		}
-		if (answerText) {
-			const matched = matchOption(answerText);
-			if (matched) {
-				return {
-					questionIndex,
-					question: question.question,
-					kind: "option",
-					answer: matched.label,
-					...(matched.preview ? { preview: matched.preview } : {}),
-					...(notes ? { notes } : {}),
-				};
-			}
-			// Non-matching string degrades cleanly to custom text without fabricating option preview.
-			return {
-				questionIndex,
-				question: question.question,
-				kind: "custom",
-				answer: answerText,
-				...(notes ? { notes } : {}),
-			};
-		}
+		if (answerText) return resolveSingleAnswer(answerText, notes);
 	}
 	return undefined;
 }

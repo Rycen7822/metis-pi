@@ -13,6 +13,7 @@ import type {
 	ToolPreviewPayload,
 	ToolStartedPayload,
 } from "../protocol-types.ts";
+import { emptyCompletionResult, registerInMap } from "./bridge-helpers.ts";
 import {
 	getNativeBridgeRegistryLookup,
 	type BridgeActionHandler,
@@ -108,30 +109,15 @@ export class MetisBridgeRegistry {
 	}
 
 	registerActionHandler(target: string, handler: BridgeActionHandler): () => void {
-		this.actionHandlers.set(target, handler);
-		return () => {
-			if (this.actionHandlers.get(target) === handler) {
-				this.actionHandlers.delete(target);
-			}
-		};
+		return registerInMap(this.actionHandlers, target, handler);
 	}
 
 	registerCancellableOp(opId: string, onCancel: CancellableOpHandler): () => void {
-		this.cancellableOps.set(opId, onCancel);
-		return () => {
-			if (this.cancellableOps.get(opId) === onCancel) {
-				this.cancellableOps.delete(opId);
-			}
-		};
+		return registerInMap(this.cancellableOps, opId, onCancel);
 	}
 
 	registerCompletionProvider(provider: CompletionSourceProvider): () => void {
-		this.completionProviders.set(provider.id, provider);
-		return () => {
-			if (this.completionProviders.get(provider.id) === provider) {
-				this.completionProviders.delete(provider.id);
-			}
-		};
+		return registerInMap(this.completionProviders, provider.id, provider);
 	}
 
 	hasCompletionProviders(): boolean {
@@ -176,13 +162,7 @@ export class MetisBridgeRegistry {
 		if (!signal.aborted && fallback) {
 			return fallback(query, signal);
 		}
-		return {
-			draftRev: query.draftRev,
-			coordUnit: query.coordUnit,
-			replaceStart: query.cursor,
-			replaceEnd: query.cursor,
-			items: [],
-		};
+		return emptyCompletionResult(query);
 	}
 
 	async onSessionTransition(reason: string): Promise<void> {

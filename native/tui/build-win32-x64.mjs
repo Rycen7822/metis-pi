@@ -69,19 +69,46 @@ function buildNativeWindows(inputsBefore) {
 	});
 }
 
+function resolveWslWindowsTool(envName, exeName) {
+	if (process.env[envName]) return process.env[envName];
+	try {
+		const foundWin = execFileSync("cmd.exe", ["/c", "where", exeName], {
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		})
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.find(Boolean);
+		if (foundWin) {
+			const wslPath = execFileSync("wslpath", ["-u", foundWin], {
+				encoding: "utf8",
+				stdio: ["ignore", "pipe", "pipe"],
+			}).trim();
+			if (wslPath && existsSync(wslPath)) return wslPath;
+		}
+	} catch {
+		// Fall through to explicit error below.
+	}
+	return undefined;
+}
+
 function buildFromWslOnDriveD(inputsBefore) {
-	const winCargo = process.env.METIS_WIN_CARGO ?? "/mnt/c/Users/徐/.cargo/bin/cargo.exe";
-	const winRustc = process.env.METIS_WIN_RUSTC ?? "/mnt/c/Users/徐/.cargo/bin/rustc.exe";
-	if (!existsSync(winCargo) || !existsSync(winRustc)) {
-		throw new Error(`Windows toolchain not found (${winCargo}); set METIS_WIN_CARGO and METIS_WIN_RUSTC.`);
+	const winCargo = resolveWslWindowsTool("METIS_WIN_CARGO", "cargo.exe");
+	const winRustc = resolveWslWindowsTool("METIS_WIN_RUSTC", "rustc.exe");
+	if (!winCargo || !winRustc || !existsSync(winCargo) || !existsSync(winRustc)) {
+		throw new Error("Windows toolchain not found; add cargo.exe/rustc.exe to PATH or set METIS_WIN_CARGO and METIS_WIN_RUSTC.");
 	}
-	const tempRootWsl = "/mnt/d/dev/temp";
+	const tempRootWsl = process.env.METIS_WIN_STAGE_DIR ?? "/mnt/d/dev/temp";
 	if (!existsSync(tempRootWsl)) {
-		throw new Error("WSL2 Windows builds require /mnt/d/dev/temp (never write to C:\\).");
+		throw new Error(`WSL2 Windows build stage directory not found (${tempRootWsl}); set METIS_WIN_STAGE_DIR (never write to C:\\).`);
 	}
+	const tempRootWin = execFileSync("wslpath", ["-w", tempRootWsl], {
+		encoding: "utf8",
+		stdio: ["ignore", "pipe", "pipe"],
+	}).trim().replace(/[\\/]+$/, "");
 	const stageName = `metis-tui-win-${process.pid}-${Date.now()}`;
 	const stageWsl = join(tempRootWsl, stageName);
-	const stageWin = `D:\\dev\\temp\\${stageName}`;
+	const stageWin = `${tempRootWin}\\${stageName}`;
 	const srcWsl = join(stageWsl, "src");
 	const targetWin = `${stageWin}\\target`;
 	const rustFlagsStr = rustFlags.join(" ");

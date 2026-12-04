@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { btwTools, isBtwAccess, type BtwAccess } from "../../btw/access-policy.ts";
 import type { ActionPayload } from "../protocol-types.ts";
+import { DeltaOffsetTracker, summarizeBoundedPreview } from "../stream-helpers.ts";
+import { BridgeActionError, ManagedViewSlot, asPayloadRecord } from "./bridge-helpers.ts";
 import type { BridgeActionContext, MetisBridge, MetisBridgeHost } from "./types.ts";
 
 export const BTW_BRIDGE_ID = "btw";
@@ -9,7 +11,6 @@ export const BTW_ENTRY_TYPE = "btw-thread-entry";
 export const BTW_RESET_TYPE = "btw-thread-reset";
 
 const MAX_BTW_THREAD_ITEMS = 64;
-const MAX_BTW_PREVIEW_CHARS = 4096;
 
 export interface BtwThreadItem {
 	question: string;
@@ -107,28 +108,6 @@ function extractTextFromContent(content: unknown): string {
 	return parts.join("\n").trim();
 }
 
-function summarizeToolPayload(value: unknown): { previewText: string; truncated: boolean } {
-	if (typeof value === "string") {
-		const truncated = value.length > MAX_BTW_PREVIEW_CHARS;
-		return { previewText: truncated ? value.slice(0, MAX_BTW_PREVIEW_CHARS) : value, truncated };
-	}
-	if (value && typeof value === "object" && "content" in value) {
-		const text = extractTextFromContent((value as { content?: unknown }).content);
-		const truncated = text.length > MAX_BTW_PREVIEW_CHARS;
-		return { previewText: truncated ? text.slice(0, MAX_BTW_PREVIEW_CHARS) : text, truncated };
-	}
-	return { previewText: "", truncated: false };
-}
-
-class BtwActionError extends Error {
-	readonly code: string;
-	constructor(code: string, message: string) {
-		super(message);
-		this.name = "BtwActionError";
-		this.code = code;
-	}
-}
-
 /**
  * Pure-data BTW side-session bridge for `mode: "native-ui"`.
  * Exposes `view.open("btw")` / `view.state_patch` / `view.close` and isolated `stream_id`
@@ -142,8 +121,8 @@ export class BtwBridge implements MetisBridge {
 	private backend: BtwBridgeBackend | undefined;
 	private unregisterAction: (() => void) | undefined;
 	private unregisterOp: (() => void) | undefined;
+	private readonly view = new ManagedViewSlot(BTW_VIEW_ID, "btw", "BTW Side Chat");
 
-	private viewOpen = false;
 	private access: BtwAccess = "read";
 	private changingAccess = false;
 	private status = "Ready";
@@ -162,7 +141,7 @@ export class BtwBridge implements MetisBridge {
 		turnCount: number;
 		toolResultCount: number;
 	} | null = null;
-	private readonly partOffsets = new Map<string, number>();
+	private readonly partOffsets = new DeltaOffsetTracker();
 
 	constructor(backend?: BtwBridgeBackend) {
 		this.backend = backend;
@@ -201,7 +180,7 @@ export class BtwBridge implements MetisBridge {
 			this.backend?.getModelLabel?.() ??
 			null;
 		return {
-			open: this.viewOpen,
+			open: this.view.isOpen,
 			access: this.access,
 			activeTools: btwTools(this.access),
 			status: this.status,
@@ -218,12 +197,7 @@ export class BtwBridge implements MetisBridge {
 		if (options.reset) {
 			await this.resetThread();
 		}
-		if (!this.viewOpen) {
-			this.viewOpen = true;
-			this.host?.openView("btw", "BTW Side Chat", this.getState(), BTW_VIEW_ID);
-		} else {
-			this.syncView();
-		}
+		this.view.openOrPatch(this.host, () => this.getState());
 		if (options.question && options.question.trim().length > 0) {
 			await this.runPrompt(options.question.trim());
 		}
@@ -232,7 +206,7 @@ export class BtwBridge implements MetisBridge {
 
 	async setAccess(next?: BtwAccess): Promise<BtwViewState> {
 		if (next !== undefined && !isBtwAccess(next)) {
-			throw new BtwActionError("INVALID_ACCESS", `Invalid BTW access mode "${String(next)}"; expected "read" or "write"`);
+			throw new BridgeActionError("INVALID_ACCESS", `Invalid BTW access mode "${String(next)}"; expected "read" or "write"`);
 		}
 		if (this.changingAccess) return this.getState();
 		this.changingAccess = true;
@@ -275,9 +249,8 @@ export class BtwBridge implements MetisBridge {
 			this.syncView();
 			return this.getState();
 		}
-		if (!this.viewOpen) {
-			this.viewOpen = true;
-			this.host?.openView("btw", "BTW Side Chat", this.getState(), BTW_VIEW_ID);
+		if (!this.view.isOpen) {
+			this.view.openOrPatch(this.host, () => this.getState());
 		}
 
 		const streamId = `btw-stream-${randomUUID()}`;
@@ -296,31 +269,29 @@ export class BtwBridge implements MetisBridge {
 		this.draft = "";
 		this.partOffsets.clear();
 
-		let side: { session: BtwSideSession; modelKey: string; unsubscribe: () => void } | null;
-		try {
-			side = await this.ensureSideSession();
-		} catch (error) {
+		const abortRunStart = (statusText: string, notifyText: string): BtwViewState => {
 			if (this.pendingRun === run) {
 				this.pendingRun = null;
 				this.activeStreamId = null;
 				this.pendingQuestion = null;
-				const msg = error instanceof Error ? error.message : String(error);
-				this.status = `BTW could not start: ${msg}`;
-				this.host?.notify("error", msg);
+				this.status = statusText;
+				this.host?.notify("error", notifyText);
 				this.syncView();
 			}
 			return this.getState();
+		};
+
+		let side: { session: BtwSideSession; modelKey: string; unsubscribe: () => void } | null;
+		try {
+			side = await this.ensureSideSession();
+		} catch (error) {
+			const msg = error instanceof Error ? error.message : String(error);
+			return abortRunStart(`BTW could not start: ${msg}`, msg);
 		}
 
 		if (this.pendingRun !== run) return this.getState();
 		if (!side || !side.session.model) {
-			this.pendingRun = null;
-			this.activeStreamId = null;
-			this.pendingQuestion = null;
-			this.status = "No active model selected.";
-			this.host?.notify("error", "No active model selected.");
-			this.syncView();
-			return this.getState();
+			return abortRunStart("No active model selected.", "No active model selected.");
 		}
 
 		this.status = "Streaming side response...";
@@ -447,10 +418,7 @@ export class BtwBridge implements MetisBridge {
 		}
 		this.settlePendingRunAborted(`BTW closed (${options.reason ?? "user_closed"}).`);
 		await this.disposeSideSession();
-		if (this.viewOpen) {
-			this.viewOpen = false;
-			this.host?.closeView(BTW_VIEW_ID, options.reason ?? "user_closed");
-		}
+		this.view.close(this.host, options.reason ?? "user_closed");
 		return this.getState();
 	}
 
@@ -494,10 +462,7 @@ export class BtwBridge implements MetisBridge {
 	}
 
 	private async handleAction(action: ActionPayload, _ctx: BridgeActionContext): Promise<unknown> {
-		const payload =
-			action.payload && typeof action.payload === "object"
-				? (action.payload as Record<string, unknown>)
-				: {};
+		const payload = asPayloadRecord(action.payload);
 		switch (action.kind) {
 			case "open":
 				return this.open({
@@ -520,7 +485,7 @@ export class BtwBridge implements MetisBridge {
 					reason: typeof payload.reason === "string" ? payload.reason : undefined,
 				});
 			default:
-				throw new BtwActionError("UNKNOWN_BTW_ACTION", `Unsupported BTW action "${action.kind}"`);
+				throw new BridgeActionError("UNKNOWN_BTW_ACTION", `Unsupported BTW action "${action.kind}"`);
 		}
 	}
 
@@ -562,9 +527,7 @@ export class BtwBridge implements MetisBridge {
 				const liveId = `${streamId}:msg`;
 				const partId = String(event.assistantMessageEvent?.contentIndex ?? 0);
 				const blockKind = event.assistantMessageEvent?.type ?? "text";
-				const key = `${liveId}:${partId}`;
-				const offset = this.partOffsets.get(key) ?? 0;
-				this.partOffsets.set(key, offset + Buffer.byteLength(delta, "utf8"));
+				const offset = this.partOffsets.nextOffset(liveId, partId, delta);
 				this.host?.emitBlockDelta({ runId: streamId, liveId, partId, blockKind, offset, delta });
 			}
 			return;
@@ -589,7 +552,7 @@ export class BtwBridge implements MetisBridge {
 			return;
 		}
 		if (event.type === "tool_execution_update") {
-			const preview = summarizeToolPayload(event.partialResult);
+			const preview = summarizeBoundedPreview(event.partialResult);
 			this.host?.emitToolPreview({
 				runId: streamId,
 				liveId: `${streamId}:${event.toolCallId}`,
@@ -602,7 +565,7 @@ export class BtwBridge implements MetisBridge {
 		}
 		if (event.type === "tool_execution_end") {
 			if (run) run.toolResultCount += 1;
-			const preview = summarizeToolPayload(event.result);
+			const preview = summarizeBoundedPreview(event.result);
 			this.host?.emitToolFinished({
 				runId: streamId,
 				liveId: `${streamId}:${event.toolCallId}`,
@@ -629,7 +592,6 @@ export class BtwBridge implements MetisBridge {
 	}
 
 	private syncView(): void {
-		if (!this.viewOpen || !this.host) return;
-		this.host.patchView(BTW_VIEW_ID, this.getState());
+		this.view.patchIfOpen(this.host, () => this.getState());
 	}
 }

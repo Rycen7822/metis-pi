@@ -7,12 +7,8 @@ import { scanOptOutReason } from "./native/paths.ts";
 import { loadConfig } from "./config.ts";
 import { createMentionWrapper } from "./ui/mentions.ts";
 import { SearchRuntime } from "./session.ts";
-import {
-  COMPLETION_BRIDGE_ID,
-  CompletionBridge,
-  getNativeBridgeRegistry,
-  isNativeUiMode,
-} from "../tui-host/metis-bridges/index.ts";
+import { COMPLETION_BRIDGE_ID, CompletionBridge } from "../tui-host/metis-bridges/completions.ts";
+import { ensureNativeBridge, isNativeUiMode } from "../tui-host/metis-bridges/native-hook.ts";
 
 export const SEARCH_TOOL_NAME = "neural_search";
 
@@ -111,13 +107,8 @@ export default function createNeuralSearch(pi: ExtensionAPI, isAvailable?: () =>
       createMentionWrapper(runtime, () => epoch === sessionEpoch && isActive()),
     );
     else if (config.mentions && isNativeUiMode(ctx)) {
-      const registry = getNativeBridgeRegistry(ctx.ui);
-      let bridge = registry?.get<CompletionBridge>(COMPLETION_BRIDGE_ID);
-      if (!bridge && registry) {
-        bridge = new CompletionBridge();
-        registry.register(bridge);
-      }
-      bridge?.setMentionSource(async (query, signal, limit) => {
+      ensureNativeBridge(ctx.ui, COMPLETION_BRIDGE_ID, () => new CompletionBridge())
+        ?.setMentionSource(async (query, signal, limit) => {
         if (signal.aborted || epoch !== sessionEpoch || !isActive()) return [];
         try {
           const scope = runtime.current();

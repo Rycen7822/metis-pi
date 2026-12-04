@@ -1,16 +1,14 @@
 import { readFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AppearanceAPI } from "../src/appearance/runtime.ts";
+import { createEventProxy, lazyRequireSync } from "../src/lazy-extension.ts";
 import {
 	APPEARANCE_BRIDGE_ID,
 	AppearanceMetricsBridge,
-	getNativeBridgeRegistry,
-	isNativeUiMode,
 	type AppearanceEventBusLike,
-} from "../src/tui-host/metis-bridges/index.ts";
+} from "../src/tui-host/metis-bridges/appearance.ts";
+import { ensureNativeBridge, isNativeUiMode } from "../src/tui-host/metis-bridges/native-hook.ts";
 
-type EventHandler = (event: unknown, ctx: unknown) => unknown;
 type CommandHandler = (args: string, ctx: ExtensionContext) => Promise<void> | void;
 
 const APPEARANCE_EVENTS = [
@@ -34,15 +32,10 @@ const APPEARANCE_EVENTS = [
 	"message_end",
 ] as const;
 
-let cachedTuiEntry: ((pi: AppearanceAPI) => void) | undefined;
-function loadTuiEntrySync(): (pi: AppearanceAPI) => void {
-	if (!cachedTuiEntry) {
-		const req = createRequire(import.meta.url);
-		const mod = req("../src/appearance/tui-entry.ts") as { default: (pi: AppearanceAPI) => void };
-		cachedTuiEntry = mod.default;
-	}
-	return cachedTuiEntry;
-}
+const loadTuiEntryMod = lazyRequireSync<{ default: (pi: AppearanceAPI) => void }>(
+	import.meta.url,
+	"../src/appearance/tui-entry.ts",
+);
 
 let cachedAppearanceVersion: string | undefined;
 function readAppearanceVersion(): string | undefined {
@@ -67,48 +60,18 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 	let nativeBridge: AppearanceMetricsBridge | undefined;
 	let stopNativeEvents: (() => void) | undefined;
 
-	const tuiHandlers = new Map<string, EventHandler[]>();
 	let tuiCommandHandler: CommandHandler | undefined;
+	const tuiProxy = createEventProxy(fullApi as ExtensionAPI, {
+		registerCommand: (name: string, options: { handler: CommandHandler }) => {
+			if (name === "codex-ui") tuiCommandHandler = options.handler;
+		},
+	});
 	let tuiLoaded = false;
 
 	const ensureTuiLoaded = (): void => {
 		if (tuiLoaded) return;
 		tuiLoaded = true;
-		const proxy = new Proxy(fullApi, {
-			get(target, prop, receiver) {
-				if (prop === "on") {
-					return (event: string, handler: EventHandler) => {
-						const list = tuiHandlers.get(event) ?? [];
-						list.push(handler);
-						tuiHandlers.set(event, list);
-						return () => {
-							const idx = list.indexOf(handler);
-							if (idx >= 0) list.splice(idx, 1);
-						};
-					};
-				}
-				if (prop === "registerCommand") {
-					return (name: string, options: { handler: CommandHandler }) => {
-						if (name === "codex-ui") tuiCommandHandler = options.handler;
-					};
-				}
-				return Reflect.get(target, prop, receiver);
-			},
-		});
-		loadTuiEntrySync()(proxy);
-	};
-
-	const runTuiHandlers = (eventName: string, event: unknown, ctx: unknown): unknown => {
-		const list = tuiHandlers.get(eventName);
-		if (!list || list.length === 0) return undefined;
-		let pending: Promise<unknown> | undefined;
-		for (const handler of list) {
-			const res = handler(event, ctx);
-			if (res && typeof (res as Promise<unknown>).then === "function") {
-				pending = pending ? pending.then(() => res) : (res as Promise<unknown>);
-			}
-		}
-		return pending;
+		loadTuiEntryMod().default(tuiProxy.pi as unknown as AppearanceAPI);
 	};
 
 	const resolveToolSource = (toolName: string): string | undefined => {
@@ -211,12 +174,11 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 				if (isNativeUiMode(ctx)) {
 					// Pure-data native-ui mode: NEVER import @earendil-works/pi-tui or install prototype patches.
 					mode = "native-ui";
-					const registry = getNativeBridgeRegistry((ctx as { ui?: unknown })?.ui);
-					let bridge = registry?.get<AppearanceMetricsBridge>(APPEARANCE_BRIDGE_ID);
-					if (!bridge) {
-						bridge = new AppearanceMetricsBridge();
-						registry?.register(bridge);
-					}
+					const bridge = ensureNativeBridge(
+						(ctx as { ui?: unknown })?.ui,
+						APPEARANCE_BRIDGE_ID,
+						() => new AppearanceMetricsBridge(),
+					) ?? new AppearanceMetricsBridge();
 					nativeBridge = bridge;
 					stopNativeEvents?.();
 					stopNativeEvents = bridge.bindExtensionEvents(fullApi.events as AppearanceEventBusLike | undefined);
@@ -241,7 +203,7 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 				}
 				mode = "tui";
 				ensureTuiLoaded();
-				return runTuiHandlers("session_start", event, ctx) as never;
+				return tuiProxy.run("session_start", event, ctx) as never;
 			});
 			continue;
 		}
@@ -251,7 +213,7 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 				return;
 			}
 			if (mode === "tui") {
-				return runTuiHandlers(eventName, event, ctx);
+				return tuiProxy.run(eventName, event, ctx);
 			}
 			return undefined;
 		});

@@ -15,19 +15,14 @@ import {
   PROGRESS_WIDGET_ID,
 } from "./types.ts";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { createRequire } from "node:module";
+import { lazyRequireSync } from "../lazy-extension.ts";
 import { saveConfig, persistConfig } from "./config.ts";
 import { formatTokens, formatCharProgress, formatCompactCount } from "./stats.ts";
 import { openPrunerSettings, protectedToolsDisplay } from "./settings.ts";
-import { isNativeUiMode } from "../tui-host/metis-bridges/index.ts";
+import { isNativeUiMode } from "../tui-host/metis-bridges/native-hook.ts";
 
-let cachedCondenseText: (typeof import("@earendil-works/pi-tui"))["Text"] | undefined;
-function loadCondenseTextSync() {
-  if (!cachedCondenseText) {
-    cachedCondenseText = (createRequire(import.meta.url)("@earendil-works/pi-tui") as typeof import("@earendil-works/pi-tui")).Text;
-  }
-  return cachedCondenseText;
-}
+const loadPiTui = lazyRequireSync<typeof import("@earendil-works/pi-tui")>(import.meta.url, "@earendil-works/pi-tui");
+const loadCondenseTextSync = () => loadPiTui().Text;
 import {
   optionLabel, optionValues, parseScalar, rowDescription, scalarRow,
   type ScalarValue, writeScalar,

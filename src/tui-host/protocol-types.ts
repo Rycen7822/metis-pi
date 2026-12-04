@@ -4,7 +4,6 @@ export const PROTOCOL_MAJOR = 1;
 export const PROTOCOL_MINOR = 0;
 
 export const DEFAULT_MAX_JSON_LINE_BYTES = 1024 * 1024;
-export const HARD_MAX_JSON_LINE_BYTES = 4 * 1024 * 1024;
 export const DEFAULT_MAX_BINARY_FRAME_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_MAX_PAGE_ITEMS = 64;
 export const DEFAULT_MAX_PAGE_BYTES = 128 * 1024;
@@ -871,8 +870,6 @@ export interface WireEnvelope<TType extends string = string, TPayload = unknown>
 	payload: TPayload;
 }
 
-export type TypedWireEnvelope<K extends KnownMessageType> = WireEnvelope<K, PayloadByType[K]>;
-
 export interface BinaryFrame {
 	kind: BinaryBlobKindByte;
 	payload: Uint8Array;
@@ -886,12 +883,12 @@ export function isWireEnvelope(value: unknown): value is WireEnvelope {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
 	const candidate = value as Record<string, unknown>;
 	return (
-		typeof candidate.v === "number" &&
-		Number.isInteger(candidate.v) &&
-		typeof candidate.lane === "string" &&
-		typeof candidate.type === "string" &&
-		(candidate.seq === undefined || typeof candidate.seq === "number") &&
-		(candidate.id === undefined || typeof candidate.id === "string")
+		typeof candidate["v"] === "number" &&
+		Number.isInteger(candidate["v"]) &&
+		typeof candidate["lane"] === "string" &&
+		typeof candidate["type"] === "string" &&
+		(candidate["seq"] === undefined || typeof candidate["seq"] === "number") &&
+		(candidate["id"] === undefined || typeof candidate["id"] === "string")
 	);
 }
 

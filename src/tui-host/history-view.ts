@@ -406,25 +406,82 @@ export class HistoryViewService {
 		return { item, itemBytes: estimateUtf8Bytes(item) };
 	}
 
-	private emptyStalePage(snapshot: SnapshotKey, viewportGeneration: number): HistoryPagePayload {
+	private buildPage(
+		snapshot: SnapshotKey,
+		viewportGeneration: number,
+		fields: {
+			items?: HistoryItem[];
+			olderCursor?: string;
+			newerCursor?: string;
+			hasMoreOlder?: boolean;
+			hasMoreNewer?: boolean;
+			skippedHidden?: number;
+			budgetExhausted?: boolean;
+			stale?: boolean;
+		} = {},
+	): HistoryPagePayload {
 		return {
 			snapshot,
-			items: [],
-			hasMoreOlder: false,
-			hasMoreNewer: false,
+			items: fields.items ?? [],
+			...(fields.olderCursor ? { olderCursor: fields.olderCursor } : {}),
+			...(fields.newerCursor ? { newerCursor: fields.newerCursor } : {}),
+			hasMoreOlder: fields.hasMoreOlder ?? false,
+			hasMoreNewer: fields.hasMoreNewer ?? false,
 			highWaterSeq: this.getHighWaterSeq(),
 			activeRunIds: this.getActiveRunIds(),
-			skippedHidden: 0,
-			budgetExhausted: false,
-			stale: true,
+			skippedHidden: fields.skippedHidden ?? 0,
+			budgetExhausted: fields.budgetExhausted ?? false,
+			stale: fields.stale ?? false,
 			viewportGeneration,
 		};
 	}
 
-	private readBackwardSlice(
+	private encodePageCursor(
+		snapshot: SnapshotKey,
+		sequence: readonly HistoryEntryMetadata[],
+		idx: number,
+	): string | undefined {
+		if (idx < 0 || idx >= sequence.length) return undefined;
+		return encodeCursor({
+			s: snapshot.sessionId,
+			g: snapshot.storeGeneration,
+			e: snapshot.branchViewEpoch,
+			p: snapshot.projectionRev,
+			v: snapshot.viewKind,
+			l: snapshot.snapshotLeafId,
+			anchorId: sequence[idx]!.id,
+			idx,
+		});
+	}
+
+	private resolveValidatedCursor(
+		req: HistoryPageRequestPayload,
+	): { sequence: HistoryEntryMetadata[]; idx: number } | undefined {
+		if (!this.isSnapshotValid(req.snapshot)) return undefined;
+		const decoded = decodeCursor(req.cursor);
+		if (
+			!decoded ||
+			decoded.s !== req.snapshot.sessionId ||
+			decoded.g !== req.snapshot.storeGeneration ||
+			decoded.e !== req.snapshot.branchViewEpoch ||
+			decoded.p !== req.snapshot.projectionRev ||
+			decoded.v !== req.snapshot.viewKind ||
+			decoded.l !== req.snapshot.snapshotLeafId
+		) {
+			return undefined;
+		}
+		const sequence = this.projectedSequence(req.snapshot.viewKind, req.snapshot.snapshotLeafId);
+		if (decoded.idx < 0 || decoded.idx >= sequence.length || sequence[decoded.idx]!.id !== decoded.anchorId) {
+			return undefined;
+		}
+		return { sequence, idx: decoded.idx };
+	}
+
+	private readSlice(
 		snapshot: SnapshotKey,
 		sequence: readonly HistoryEntryMetadata[],
 		startIdxInclusive: number,
+		direction: -1 | 1,
 		maxItemsInput: number,
 		maxBytesInput: number,
 		viewportGeneration: number,
@@ -432,15 +489,15 @@ export class HistoryViewService {
 		const maxItems = Math.min(Math.max(1, maxItemsInput || DEFAULT_MAX_PAGE_ITEMS), DEFAULT_MAX_PAGE_ITEMS);
 		const maxBytes = Math.min(Math.max(1024, maxBytesInput || DEFAULT_MAX_PAGE_BYTES), DEFAULT_MAX_PAGE_BYTES);
 
-		const collected: HistoryItem[] = [];
+		const items: HistoryItem[] = [];
 		let usedBytes = 0;
 		let steps = 0;
 		let skippedHidden = 0;
 		let budgetExhausted = false;
 		let cursorIdx = startIdxInclusive;
-		let newestIncludedIdx: number | undefined;
+		let firstIncludedIdx: number | undefined;
 
-		while (cursorIdx >= 0 && collected.length < maxItems) {
+		while (cursorIdx >= 0 && cursorIdx < sequence.length && items.length < maxItems) {
 			if (steps >= this.maxWalkSteps) {
 				budgetExhausted = true;
 				break;
@@ -449,164 +506,7 @@ export class HistoryViewService {
 			const meta = sequence[cursorIdx]!;
 			if (!this.isVisibleInView(meta, cursorIdx, snapshot.viewKind)) {
 				skippedHidden++;
-				cursorIdx--;
-				continue;
-			}
-			const { item, itemBytes } = this.materializeItem(meta);
-			if (collected.length > 0 && usedBytes + itemBytes > maxBytes) {
-				break;
-			}
-			collected.push(item);
-			usedBytes += itemBytes;
-			newestIncludedIdx ??= cursorIdx;
-			cursorIdx--;
-			if (usedBytes >= maxBytes) break;
-		}
-
-		collected.reverse();
-		const hasMoreOlder = cursorIdx >= 0;
-		const hasMoreNewer =
-			newestIncludedIdx !== undefined
-				? newestIncludedIdx < sequence.length - 1
-				: startIdxInclusive < sequence.length - 1;
-
-		const olderCursor = hasMoreOlder
-			? encodeCursor({
-					s: snapshot.sessionId,
-					g: snapshot.storeGeneration,
-					e: snapshot.branchViewEpoch,
-					p: snapshot.projectionRev,
-					v: snapshot.viewKind,
-					l: snapshot.snapshotLeafId,
-					anchorId: sequence[cursorIdx]!.id,
-					idx: cursorIdx,
-				})
-			: undefined;
-
-		const newerIdx = newestIncludedIdx !== undefined ? newestIncludedIdx + 1 : startIdxInclusive + 1;
-		const newerCursor =
-			hasMoreNewer && newerIdx < sequence.length
-				? encodeCursor({
-						s: snapshot.sessionId,
-						g: snapshot.storeGeneration,
-						e: snapshot.branchViewEpoch,
-						p: snapshot.projectionRev,
-						v: snapshot.viewKind,
-						l: snapshot.snapshotLeafId,
-						anchorId: sequence[newerIdx]!.id,
-						idx: newerIdx,
-					})
-				: undefined;
-
-		return {
-			snapshot,
-			items: collected,
-			...(olderCursor ? { olderCursor } : {}),
-			...(newerCursor ? { newerCursor } : {}),
-			hasMoreOlder,
-			hasMoreNewer,
-			highWaterSeq: this.getHighWaterSeq(),
-			activeRunIds: this.getActiveRunIds(),
-			skippedHidden,
-			budgetExhausted,
-			stale: false,
-			viewportGeneration,
-		};
-	}
-
-	open(req: HistoryOpenPayload): HistoryPagePayload {
-		const viewportGeneration = req.viewportGeneration ?? 0;
-		const snapshot = this.currentSnapshotKey(req.viewKind);
-		const sequence = this.projectedSequence(req.viewKind, snapshot.snapshotLeafId);
-		if (sequence.length === 0) {
-			return {
-				snapshot,
-				items: [],
-				hasMoreOlder: false,
-				hasMoreNewer: false,
-				highWaterSeq: this.getHighWaterSeq(),
-				activeRunIds: this.getActiveRunIds(),
-				skippedHidden: 0,
-				budgetExhausted: false,
-				stale: false,
-				viewportGeneration,
-			};
-		}
-
-		let startIdx = sequence.length - 1;
-		if (req.anchorEntryId) {
-			const found = sequence.findIndex((entry) => entry.id === req.anchorEntryId);
-			if (found >= 0) startIdx = found;
-		}
-		return this.readBackwardSlice(snapshot, sequence, startIdx, req.maxItems, req.maxBytes, viewportGeneration);
-	}
-
-	before(req: HistoryPageRequestPayload): HistoryPagePayload {
-		const viewportGeneration = req.viewportGeneration ?? 0;
-		if (!this.isSnapshotValid(req.snapshot)) {
-			return this.emptyStalePage(req.snapshot, viewportGeneration);
-		}
-		const decoded = decodeCursor(req.cursor);
-		if (
-			!decoded ||
-			decoded.s !== req.snapshot.sessionId ||
-			decoded.g !== req.snapshot.storeGeneration ||
-			decoded.e !== req.snapshot.branchViewEpoch ||
-			decoded.p !== req.snapshot.projectionRev ||
-			decoded.v !== req.snapshot.viewKind ||
-			decoded.l !== req.snapshot.snapshotLeafId
-		) {
-			return this.emptyStalePage(req.snapshot, viewportGeneration);
-		}
-		const sequence = this.projectedSequence(req.snapshot.viewKind, req.snapshot.snapshotLeafId);
-		if (decoded.idx < 0 || decoded.idx >= sequence.length || sequence[decoded.idx]!.id !== decoded.anchorId) {
-			return this.emptyStalePage(req.snapshot, viewportGeneration);
-		}
-		return this.readBackwardSlice(req.snapshot, sequence, decoded.idx, req.maxItems, req.maxBytes, viewportGeneration);
-	}
-
-	after(req: HistoryPageRequestPayload): HistoryPagePayload {
-		const viewportGeneration = req.viewportGeneration ?? 0;
-		if (!this.isSnapshotValid(req.snapshot)) {
-			return this.emptyStalePage(req.snapshot, viewportGeneration);
-		}
-		const decoded = decodeCursor(req.cursor);
-		if (
-			!decoded ||
-			decoded.s !== req.snapshot.sessionId ||
-			decoded.g !== req.snapshot.storeGeneration ||
-			decoded.e !== req.snapshot.branchViewEpoch ||
-			decoded.p !== req.snapshot.projectionRev ||
-			decoded.v !== req.snapshot.viewKind ||
-			decoded.l !== req.snapshot.snapshotLeafId
-		) {
-			return this.emptyStalePage(req.snapshot, viewportGeneration);
-		}
-		const sequence = this.projectedSequence(req.snapshot.viewKind, req.snapshot.snapshotLeafId);
-		if (decoded.idx < 0 || decoded.idx >= sequence.length || sequence[decoded.idx]!.id !== decoded.anchorId) {
-			return this.emptyStalePage(req.snapshot, viewportGeneration);
-		}
-
-		const maxItems = Math.min(Math.max(1, req.maxItems || DEFAULT_MAX_PAGE_ITEMS), DEFAULT_MAX_PAGE_ITEMS);
-		const maxBytes = Math.min(Math.max(1024, req.maxBytes || DEFAULT_MAX_PAGE_BYTES), DEFAULT_MAX_PAGE_BYTES);
-		const items: HistoryItem[] = [];
-		let usedBytes = 0;
-		let steps = 0;
-		let skippedHidden = 0;
-		let budgetExhausted = false;
-		let cursorIdx = decoded.idx;
-		let firstIncludedIdx: number | undefined;
-
-		while (cursorIdx < sequence.length && items.length < maxItems) {
-			if (steps >= this.maxWalkSteps) {
-				budgetExhausted = true;
-				break;
-			}
-			steps++;
-			const meta = sequence[cursorIdx]!;
-			if (!this.isVisibleInView(meta, cursorIdx, req.snapshot.viewKind)) {
-				skippedHidden++;
-				cursorIdx++;
+				cursorIdx += direction;
 				continue;
 			}
 			const { item, itemBytes } = this.materializeItem(meta);
@@ -614,52 +514,54 @@ export class HistoryViewService {
 			items.push(item);
 			usedBytes += itemBytes;
 			firstIncludedIdx ??= cursorIdx;
-			cursorIdx++;
+			cursorIdx += direction;
 			if (usedBytes >= maxBytes) break;
 		}
 
-		const hasMoreNewer = cursorIdx < sequence.length;
-		const olderIdx = (firstIncludedIdx ?? decoded.idx) - 1;
+		if (direction === -1) items.reverse();
+		const edgeIdx = firstIncludedIdx ?? startIdxInclusive;
+		const olderIdx = direction === -1 ? cursorIdx : edgeIdx - 1;
+		const newerIdx = direction === -1 ? edgeIdx + 1 : cursorIdx;
 		const hasMoreOlder = olderIdx >= 0;
-		const olderCursor = hasMoreOlder
-			? encodeCursor({
-					s: req.snapshot.sessionId,
-					g: req.snapshot.storeGeneration,
-					e: req.snapshot.branchViewEpoch,
-					p: req.snapshot.projectionRev,
-					v: req.snapshot.viewKind,
-					l: req.snapshot.snapshotLeafId,
-					anchorId: sequence[olderIdx]!.id,
-					idx: olderIdx,
-				})
-			: undefined;
-		const newerCursor = hasMoreNewer
-			? encodeCursor({
-					s: req.snapshot.sessionId,
-					g: req.snapshot.storeGeneration,
-					e: req.snapshot.branchViewEpoch,
-					p: req.snapshot.projectionRev,
-					v: req.snapshot.viewKind,
-					l: req.snapshot.snapshotLeafId,
-					anchorId: sequence[cursorIdx]!.id,
-					idx: cursorIdx,
-				})
-			: undefined;
+		const hasMoreNewer = newerIdx < sequence.length;
 
-		return {
-			snapshot: req.snapshot,
+		return this.buildPage(snapshot, viewportGeneration, {
 			items,
-			...(olderCursor ? { olderCursor } : {}),
-			...(newerCursor ? { newerCursor } : {}),
+			olderCursor: hasMoreOlder ? this.encodePageCursor(snapshot, sequence, olderIdx) : undefined,
+			newerCursor: hasMoreNewer ? this.encodePageCursor(snapshot, sequence, newerIdx) : undefined,
 			hasMoreOlder,
 			hasMoreNewer,
-			highWaterSeq: this.getHighWaterSeq(),
-			activeRunIds: this.getActiveRunIds(),
 			skippedHidden,
 			budgetExhausted,
-			stale: false,
-			viewportGeneration,
-		};
+		});
+	}
+
+	open(req: HistoryOpenPayload): HistoryPagePayload {
+		const viewportGeneration = req.viewportGeneration ?? 0;
+		const snapshot = this.currentSnapshotKey(req.viewKind);
+		const sequence = this.projectedSequence(req.viewKind, snapshot.snapshotLeafId);
+		if (sequence.length === 0) return this.buildPage(snapshot, viewportGeneration);
+
+		let startIdx = sequence.length - 1;
+		if (req.anchorEntryId) {
+			const found = sequence.findIndex((entry) => entry.id === req.anchorEntryId);
+			if (found >= 0) startIdx = found;
+		}
+		return this.readSlice(snapshot, sequence, startIdx, -1, req.maxItems, req.maxBytes, viewportGeneration);
+	}
+
+	before(req: HistoryPageRequestPayload): HistoryPagePayload {
+		const viewportGeneration = req.viewportGeneration ?? 0;
+		const resolved = this.resolveValidatedCursor(req);
+		if (!resolved) return this.buildPage(req.snapshot, viewportGeneration, { stale: true });
+		return this.readSlice(req.snapshot, resolved.sequence, resolved.idx, -1, req.maxItems, req.maxBytes, viewportGeneration);
+	}
+
+	after(req: HistoryPageRequestPayload): HistoryPagePayload {
+		const viewportGeneration = req.viewportGeneration ?? 0;
+		const resolved = this.resolveValidatedCursor(req);
+		if (!resolved) return this.buildPage(req.snapshot, viewportGeneration, { stale: true });
+		return this.readSlice(req.snapshot, resolved.sequence, resolved.idx, 1, req.maxItems, req.maxBytes, viewportGeneration);
 	}
 
 	readBodyPart(req: BodyPartRequestPayload): BodyPartResultPayload {

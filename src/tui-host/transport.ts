@@ -61,19 +61,25 @@ function sanitizeJsonValue(value: unknown): unknown {
 	return value;
 }
 
-export function encodeJsonLine(
-	envelope: WireEnvelope,
-	maxLineBytes: number = DEFAULT_MAX_JSON_LINE_BYTES,
-): Buffer {
-	const json = JSON.stringify(sanitizeJsonValue(envelope));
-	const body = Buffer.from(json, "utf8");
-	if (body.length > maxLineBytes) {
-		throw new WireFrameError("LINE_TOO_LARGE", `JSONL frame exceeds limit (${body.length} > ${maxLineBytes})`);
-	}
+function tryEncodeJsonLine(envelope: WireEnvelope, maxLineBytes: number): Buffer | undefined {
+	const body = Buffer.from(JSON.stringify(sanitizeJsonValue(envelope)), "utf8");
+	if (body.length > maxLineBytes) return undefined;
 	const out = Buffer.allocUnsafe(body.length + 1);
 	body.copy(out, 0);
 	out[body.length] = 0x0a;
 	return out;
+}
+
+export function encodeJsonLine(
+	envelope: WireEnvelope,
+	maxLineBytes: number = DEFAULT_MAX_JSON_LINE_BYTES,
+): Buffer {
+	const encoded = tryEncodeJsonLine(envelope, maxLineBytes);
+	if (!encoded) {
+		const byteLen = Buffer.byteLength(JSON.stringify(sanitizeJsonValue(envelope)), "utf8");
+		throw new WireFrameError("LINE_TOO_LARGE", `JSONL frame exceeds limit (${byteLen} > ${maxLineBytes})`);
+	}
+	return encoded;
 }
 
 export function decodeJsonLine(
@@ -176,6 +182,37 @@ export class WireStreamDecoder {
 		return this.buf.length;
 	}
 
+	private readDeclaredBinaryTotal(): number {
+		const declared = this.buf.readUInt32LE(1);
+		if (declared > this.maxBinaryBytes) {
+			this.buf = Buffer.alloc(0);
+			throw new WireFrameError("BINARY_TOO_LARGE", `binary frame exceeds limit (${declared} > ${this.maxBinaryBytes})`);
+		}
+		return MULTIPLEX_BINARY_PREFIX_BYTES + declared;
+	}
+
+	private consumeJsonChunk(remaining: Buffer, frames: WireFrame[]): number {
+		const nl = remaining.indexOf(0x0a);
+		if (nl !== -1) {
+			const totalLen = this.buf.length + nl;
+			if (totalLen > this.maxLineBytes) {
+				this.buf = Buffer.alloc(0);
+				throw new WireFrameError("LINE_TOO_LARGE", `JSONL line exceeds limit (${totalLen} > ${this.maxLineBytes})`);
+			}
+			const line = this.buf.length === 0 ? remaining.subarray(0, nl) : Buffer.concat([this.buf, remaining.subarray(0, nl)]);
+			this.buf = Buffer.alloc(0);
+			frames.push({ kind: "json", envelope: decodeJsonLine(line, this.maxLineBytes) });
+			return nl + 1;
+		}
+		const nextLen = this.buf.length + remaining.length;
+		if (nextLen > this.maxLineBytes) {
+			this.buf = Buffer.alloc(0);
+			throw new WireFrameError("LINE_TOO_LARGE", `JSONL line exceeds limit (${nextLen} > ${this.maxLineBytes})`);
+		}
+		this.buf = this.buf.length === 0 ? Buffer.from(remaining) : Buffer.concat([this.buf, remaining]);
+		return remaining.length;
+	}
+
 	push(chunk: Uint8Array): WireFrame[] {
 		const input = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
 		const frames: WireFrame[] = [];
@@ -190,23 +227,8 @@ export class WireStreamDecoder {
 					this.buf = Buffer.from(remaining.subarray(0, take));
 					cursor += take;
 				} else if (lead === 0x7b) {
-					const nl = remaining.indexOf(0x0a);
-					if (nl !== -1) {
-						if (nl > this.maxLineBytes) {
-							throw new WireFrameError("LINE_TOO_LARGE", `JSONL line exceeds limit (${nl} > ${this.maxLineBytes})`);
-						}
-						frames.push({ kind: "json", envelope: decodeJsonLine(remaining.subarray(0, nl), this.maxLineBytes) });
-						cursor += nl + 1;
-						continue;
-					}
-					if (remaining.length > this.maxLineBytes) {
-						throw new WireFrameError(
-							"LINE_TOO_LARGE",
-							`JSONL line exceeds limit (${remaining.length} > ${this.maxLineBytes})`,
-						);
-					}
-					this.buf = Buffer.from(remaining);
-					cursor = input.length;
+					cursor += this.consumeJsonChunk(remaining, frames);
+					continue;
 				} else {
 					throw new WireFrameError("UNEXPECTED_LEADING_BYTE", `unexpected leading wire byte 0x${lead.toString(16)}`);
 				}
@@ -218,15 +240,7 @@ export class WireStreamDecoder {
 					cursor += take;
 				}
 				if (this.buf.length >= MULTIPLEX_BINARY_PREFIX_BYTES) {
-					const declared = this.buf.readUInt32LE(1);
-					if (declared > this.maxBinaryBytes) {
-						this.buf = Buffer.alloc(0);
-						throw new WireFrameError(
-							"BINARY_TOO_LARGE",
-							`binary frame exceeds limit (${declared} > ${this.maxBinaryBytes})`,
-						);
-					}
-					const total = MULTIPLEX_BINARY_PREFIX_BYTES + declared;
+					const total = this.readDeclaredBinaryTotal();
 					const bodyNeed = Math.max(0, total - this.buf.length);
 					if (bodyNeed > 0 && cursor < input.length) {
 						const rest = input.subarray(cursor);
@@ -236,44 +250,12 @@ export class WireStreamDecoder {
 					}
 				}
 			} else {
-				const nl = remaining.indexOf(0x0a);
-				if (nl !== -1) {
-					const totalLen = this.buf.length + nl;
-					if (totalLen > this.maxLineBytes) {
-						this.buf = Buffer.alloc(0);
-						throw new WireFrameError(
-							"LINE_TOO_LARGE",
-							`JSONL line exceeds limit (${totalLen} > ${this.maxLineBytes})`,
-						);
-					}
-					const line = Buffer.concat([this.buf, remaining.subarray(0, nl)]);
-					this.buf = Buffer.alloc(0);
-					frames.push({ kind: "json", envelope: decodeJsonLine(line, this.maxLineBytes) });
-					cursor += nl + 1;
-					continue;
-				}
-				const nextLen = this.buf.length + remaining.length;
-				if (nextLen > this.maxLineBytes) {
-					this.buf = Buffer.alloc(0);
-					throw new WireFrameError(
-						"LINE_TOO_LARGE",
-						`JSONL line exceeds limit (${nextLen} > ${this.maxLineBytes})`,
-					);
-				}
-				this.buf = Buffer.concat([this.buf, remaining]);
-				cursor = input.length;
+				cursor += this.consumeJsonChunk(remaining, frames);
+				continue;
 			}
 
 			if (this.buf.length >= MULTIPLEX_BINARY_PREFIX_BYTES && this.buf[0] === BINARY_FRAME_SENTINEL) {
-				const declared = this.buf.readUInt32LE(1);
-				if (declared > this.maxBinaryBytes) {
-					this.buf = Buffer.alloc(0);
-					throw new WireFrameError(
-						"BINARY_TOO_LARGE",
-						`binary frame exceeds limit (${declared} > ${this.maxBinaryBytes})`,
-					);
-				}
-				const total = MULTIPLEX_BINARY_PREFIX_BYTES + declared;
+				const total = this.readDeclaredBinaryTotal();
 				if (this.buf.length >= total) {
 					const kind = this.buf[5]!;
 					const payload = Buffer.from(this.buf.subarray(MULTIPLEX_BINARY_PREFIX_BYTES, total));
@@ -405,11 +387,8 @@ export class DualLaneScheduler {
 						...envelope,
 						payload: { ...prev, delta: prev.delta + next.delta },
 					};
-					const mergedBody = Buffer.from(JSON.stringify(sanitizeJsonValue(mergedEnvelope)), "utf8");
-					if (mergedBody.length <= this.maxLineBytes) {
-						const mergedEncoded = Buffer.allocUnsafe(mergedBody.length + 1);
-						mergedBody.copy(mergedEncoded, 0);
-						mergedEncoded[mergedBody.length] = 0x0a;
+					const mergedEncoded = tryEncodeJsonLine(mergedEnvelope, this.maxLineBytes);
+					if (mergedEncoded) {
 						const nextBytes = this.dataQueuedBytes - last.encoded.length + mergedEncoded.length;
 						if (nextBytes <= this.maxDataQueueBytes) {
 							this.dataQueuedBytes = nextBytes;
@@ -488,7 +467,6 @@ export interface TransportCallbacks {
 }
 
 export interface NativeHostTransportOptions extends DualLaneOptions {
-	maxBinaryBytes?: number;
 	stdinLease?: Readable | null;
 }
 

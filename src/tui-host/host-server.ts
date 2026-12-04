@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { type HistorySessionSource, HistoryViewService } from "./history-view.ts";
+import { emptyCompletionResult } from "./metis-bridges/bridge-helpers.ts";
 import { MetisBridgeRegistry } from "./metis-bridges/registry.ts";
+import { DeltaOffsetTracker, summarizeBoundedPreview } from "./stream-helpers.ts";
 import {
 	METIS_BRIDGE_REGISTRY_SYMBOL,
 	acquireNativeUiHostLease,
@@ -49,8 +51,6 @@ import {
 	defaultWireLimits,
 } from "./protocol-types.ts";
 import type { NativeHostTransport } from "./transport.ts";
-
-const MAX_TOOL_PREVIEW_CHARS = 4096;
 
 export interface BootDecisionRequest {
 	kind: BootDecisionKind;
@@ -193,57 +193,6 @@ interface PendingBootDecision {
 	timer?: ReturnType<typeof setTimeout>;
 }
 
-function summarizeBoundedPreview(value: unknown, explicitPreview?: string, explicitBytes?: number): {
-	previewText: string;
-	truncated: boolean;
-	totalBytes: number;
-} {
-	if (explicitPreview !== undefined) {
-		const truncated = explicitPreview.length > MAX_TOOL_PREVIEW_CHARS;
-		const previewText = truncated ? explicitPreview.slice(0, MAX_TOOL_PREVIEW_CHARS) : explicitPreview;
-		return {
-			previewText,
-			truncated,
-			totalBytes: explicitBytes ?? Buffer.byteLength(explicitPreview, "utf8"),
-		};
-	}
-	if (typeof value === "string") {
-		const totalBytes = explicitBytes ?? Buffer.byteLength(value, "utf8");
-		const truncated = value.length > MAX_TOOL_PREVIEW_CHARS;
-		return {
-			previewText: truncated ? value.slice(0, MAX_TOOL_PREVIEW_CHARS) : value,
-			truncated,
-			totalBytes,
-		};
-	}
-	if (value && typeof value === "object" && "content" in value && Array.isArray((value as { content: unknown }).content)) {
-		// Walk text blocks without JSON.stringify'ing giant nested tool results.
-		const blocks = (value as { content: unknown[] }).content;
-		let out = "";
-		let totalBytes = 0;
-		let truncated = false;
-		for (const block of blocks) {
-			if (!block || typeof block !== "object") continue;
-			const text = (block as { text?: unknown }).text;
-			if (typeof text !== "string") continue;
-			totalBytes += Buffer.byteLength(text, "utf8");
-			if (out.length < MAX_TOOL_PREVIEW_CHARS) {
-				const room = MAX_TOOL_PREVIEW_CHARS - out.length;
-				if (text.length > room) {
-					out += text.slice(0, room);
-					truncated = true;
-				} else {
-					out += text;
-				}
-			} else {
-				truncated = true;
-			}
-		}
-		return { previewText: out, truncated, totalBytes: explicitBytes ?? totalBytes };
-	}
-	return { previewText: "", truncated: false, totalBytes: explicitBytes ?? 0 };
-}
-
 /**
  * Bidirectional Node headless host server.
  * Key invariant: IPC reader, stdin EOF lease, and control handlers attach BEFORE any
@@ -275,7 +224,7 @@ export class NativeHostServer {
 	private activeRunTurns = 0;
 	private activeRunMessages = 0;
 	private activeRunToolResults = 0;
-	private readonly partByteOffsets = new Map<string, number>();
+	private readonly partByteOffsets = new DeltaOffsetTracker();
 	private readonly inflightRequests = new Map<string, AbortController>();
 	private readonly pendingBootDecisions = new Map<string, PendingBootDecision>();
 	private readonly consumedBootRequestIds = new Set<string>();
@@ -687,15 +636,23 @@ export class NativeHostServer {
 		this.emit("data", "entry.link", payload);
 	}
 
-	async replaceSession(session: HeadlessSessionAdapter, reason: string): Promise<void> {
-		const previousSessionId = this.session?.sessionManager.getSessionId();
-		await this.bindSession(session);
+	private ackOk(requestId: string | undefined, result?: unknown): void {
+		if (requestId) this.sendResponse(requestId, true, result);
+	}
+
+	private emitSessionReplaced(reason: string, previousSessionId?: string): void {
 		if (!this.historyView || this.disposed) return;
 		this.emit("control", "session.replaced", {
 			snapshot: this.historyView.currentSnapshotKey("chat"),
 			reason,
 			...(previousSessionId ? { previousSessionId } : {}),
 		});
+	}
+
+	async replaceSession(session: HeadlessSessionAdapter, reason: string): Promise<void> {
+		const previousSessionId = this.session?.sessionManager.getSessionId();
+		await this.bindSession(session);
+		this.emitSessionReplaced(reason, previousSessionId);
 	}
 
 	notifyViewInvalidated(reason: InvalidationReason): void {
@@ -732,9 +689,7 @@ export class NativeHostServer {
 				const liveId = event.liveId ?? `${runId}:msg`;
 				const partId = event.partId ?? String(event.assistantMessageEvent?.contentIndex ?? 0);
 				const blockKind = event.blockKind ?? event.assistantMessageEvent?.type ?? "text";
-				const key = `${liveId}:${partId}`;
-				const offset = this.partByteOffsets.get(key) ?? 0;
-				this.partByteOffsets.set(key, offset + Buffer.byteLength(delta, "utf8"));
+				const offset = this.partByteOffsets.nextOffset(liveId, partId, delta);
 				this.emit("data", "block.delta", { runId, liveId, partId, blockKind, offset, delta });
 				return;
 			}
@@ -881,57 +836,43 @@ export class NativeHostServer {
 				this.emit("control", "turn.ack", ack, env.id);
 				return;
 			}
-			case "turn.steer": {
+			case "turn.steer":
 				await session.steer?.(env.payload as TurnPromptPayload);
-				if (env.id) this.sendResponse(env.id, true);
+				this.ackOk(env.id);
 				return;
-			}
-			case "turn.follow_up": {
+			case "turn.follow_up":
 				await session.followUp?.(env.payload as TurnPromptPayload);
-				if (env.id) this.sendResponse(env.id, true);
+				this.ackOk(env.id);
 				return;
-			}
-			case "turn.clear_queue": {
+			case "turn.clear_queue":
 				await session.clearQueue?.();
-				if (env.id) this.sendResponse(env.id, true);
+				this.ackOk(env.id);
 				return;
-			}
-			case "turn.compact": {
-				const p = env.payload as { customInstructions?: string };
-				await session.compact?.(p.customInstructions, signal);
-				if (env.id) this.sendResponse(env.id, true);
+			case "turn.compact":
+				await session.compact?.((env.payload as { customInstructions?: string }).customInstructions, signal);
+				this.ackOk(env.id);
 				return;
-			}
-			case "turn.abort_compaction": {
+			case "turn.abort_compaction":
 				await session.abortCompaction?.();
-				if (env.id) this.sendResponse(env.id, true);
+				this.ackOk(env.id);
 				return;
-			}
-			case "turn.abort_retry": {
+			case "turn.abort_retry":
 				await session.abortRetry?.();
-				if (env.id) this.sendResponse(env.id, true);
+				this.ackOk(env.id);
 				return;
-			}
 			case "bash": {
 				const p = env.payload as { command: string; excludeFromContext?: boolean };
-				const res = await session.runBash?.(p.command, Boolean(p.excludeFromContext), signal);
-				if (env.id) this.sendResponse(env.id, true, res);
+				this.ackOk(env.id, await session.runBash?.(p.command, Boolean(p.excludeFromContext), signal));
 				return;
 			}
-			case "abort_bash": {
+			case "abort_bash":
 				await session.abortBash?.();
-				if (env.id) this.sendResponse(env.id, true);
+				this.ackOk(env.id);
 				return;
-			}
 			case "completion.query": {
 				const query = env.payload as CompletionQueryPayload;
 				if (query.sessionEpoch !== this.sessionEpoch) {
-					this.emit(
-						"control",
-						"completion.result",
-						{ draftRev: query.draftRev, coordUnit: query.coordUnit, replaceStart: query.cursor, replaceEnd: query.cursor, items: [] },
-						env.id,
-					);
+					this.emit("control", "completion.result", emptyCompletionResult(query), env.id);
 					return;
 				}
 				const fallback = session.queryCompletions
@@ -939,13 +880,7 @@ export class NativeHostServer {
 					: undefined;
 				const result = this.bridges.hasCompletionProviders()
 					? await this.bridges.queryCompletions(query, signal, fallback)
-					: (await fallback?.(query, signal)) ?? {
-							draftRev: query.draftRev,
-							coordUnit: query.coordUnit,
-							replaceStart: query.cursor,
-							replaceEnd: query.cursor,
-							items: [],
-						};
+					: (await fallback?.(query, signal)) ?? emptyCompletionResult(query);
 				this.emit("control", "completion.result", result, env.id);
 				return;
 			}
@@ -970,18 +905,12 @@ export class NativeHostServer {
 						);
 						if (env.type !== "session.reload" && (currentSessionId !== previousSessionId || explicitlyReplaced)) {
 							await this.bindSession(session);
-							if (this.historyView && !this.disposed) {
-								this.emit("control", "session.replaced", {
-									snapshot: this.historyView.currentSnapshotKey("chat"),
-									reason: env.type,
-									...(previousSessionId ? { previousSessionId } : {}),
-								});
-							}
+							this.emitSessionReplaced(env.type, previousSessionId);
 						} else if (env.type === "session.reload" || env.type === "session.navigate_tree") {
 							this.notifyViewInvalidated(env.type === "session.reload" ? "reload" : "branch_switch");
 						}
 					}
-					if (env.id) this.sendResponse(env.id, true, result);
+					this.ackOk(env.id, result);
 				});
 				return;
 			}
@@ -991,13 +920,12 @@ export class NativeHostServer {
 				const result = dispatched.handled
 					? dispatched.result
 					: await session.handleControlOp?.("action", action, signal);
-				if (env.id) this.sendResponse(env.id, true, result);
+				this.ackOk(env.id, result);
 				return;
 			}
 			default: {
 				if (session.handleControlOp) {
-					const result = await session.handleControlOp(env.type, env.payload, signal);
-					if (env.id) this.sendResponse(env.id, true, result);
+					this.ackOk(env.id, await session.handleControlOp(env.type, env.payload, signal));
 					return;
 				}
 				if (env.id) {

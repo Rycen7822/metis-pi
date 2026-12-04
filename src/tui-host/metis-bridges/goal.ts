@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { GoalControlAction, GoalStatus } from "../../goal/state.ts";
 import type { ActionPayload } from "../protocol-types.ts";
+import { BridgeActionError, ManagedViewSlot, asPayloadRecord } from "./bridge-helpers.ts";
 import type { BridgeActionContext, MetisBridge, MetisBridgeHost } from "./types.ts";
 
 export const GOAL_BRIDGE_ID = "goal";
@@ -111,13 +112,11 @@ const DEFAULT_CONTROLS_BY_STATUS: Record<GoalStatus, GoalControlAction[]> = {
 	complete: ["clear"],
 };
 
-class GoalActionError extends Error {
-	readonly code: string;
-	constructor(code: string, message: string) {
-		super(message);
-		this.name = "GoalActionError";
-		this.code = code;
-	}
+interface ActiveOpEntry {
+	opId: string;
+	label: string;
+	unregister: () => void;
+	abort: () => void;
 }
 
 /**
@@ -131,12 +130,11 @@ export class GoalBridge implements MetisBridge {
 	private host: MetisBridgeHost | undefined;
 	private controller: GoalBridgeController | undefined;
 	private readonly unsubscribers: Array<() => void> = [];
+	private readonly goalView = new ManagedViewSlot(GOAL_VIEW_ID, "goal", "Goal");
+	private readonly judgeView = new ManagedViewSlot(GOAL_JUDGE_VIEW_ID, "goal_judge", "Goal Judge");
 
-	private goalViewOpen = false;
-	private judgeViewOpen = false;
 	private selectedJudgeTurnId: string | null = null;
-	private activeGateOp: { opId: string; label: string; unregister: () => void; abort: () => void } | null = null;
-	private activeJudgeOp: { opId: string; label: string; unregister: () => void; abort: () => void } | null = null;
+	private activeOps: Record<"gate" | "judge", ActiveOpEntry | null> = { gate: null, judge: null };
 
 	constructor(controller?: GoalBridgeController) {
 		this.controller = controller;
@@ -158,11 +156,11 @@ export class GoalBridge implements MetisBridge {
 	}
 
 	get activeGateOpId(): string | null {
-		return this.activeGateOp?.opId ?? null;
+		return this.activeOps.gate?.opId ?? null;
 	}
 
 	get activeJudgeOpId(): string | null {
-		return this.activeJudgeOp?.opId ?? null;
+		return this.activeOps.judge?.opId ?? null;
 	}
 
 	getGoalViewState(): GoalViewState {
@@ -172,7 +170,7 @@ export class GoalBridge implements MetisBridge {
 			: [];
 		const turns = this.controller?.getJudgeTurns() ?? [];
 		return {
-			open: this.goalViewOpen,
+			open: this.goalView.isOpen,
 			goal,
 			availableControls: controls,
 			activeGateOpId: this.activeGateOpId,
@@ -189,50 +187,59 @@ export class GoalBridge implements MetisBridge {
 				? this.selectedJudgeTurnId
 				: (turns.at(-1)?.turnId ?? null);
 		return {
-			open: this.judgeViewOpen,
+			open: this.judgeView.isOpen,
 			goalId: goal?.id ?? null,
 			selectedTurnId: selected,
 			archivePath: this.controller?.getJudgeArchivePath?.() ?? null,
-			running: this.activeJudgeOp !== null,
+			running: this.activeOps.judge !== null,
 			activeJudgeOpId: this.activeJudgeOpId,
 			turns,
 		};
 	}
 
-	/** Registers an active quality-gate evaluation cancellable via protocol `op.cancel` (zero `onTerminalInput`). */
-	beginGateOperation(controller: AbortController, label = "Running goal quality gates..."): ActiveGoalOpHandle {
-		if (this.activeGateOp) {
-			this.activeGateOp.abort();
-			this.activeGateOp.unregister();
+	private beginOperation(
+		kind: "gate" | "judge",
+		controller: AbortController,
+		defaultReason: string,
+		label: string,
+		onCancel?: (reason: string) => void,
+	): ActiveGoalOpHandle {
+		const existing = this.activeOps[kind];
+		if (existing) {
+			existing.abort();
+			existing.unregister();
 		}
-		const opId = `goal-gate-${randomUUID()}`;
+		const opId = `goal-${kind}-${randomUUID()}`;
 		let cancelled = false;
-		const abort = (reason = "user_cancel") => {
+		const abort = (reason = defaultReason) => {
 			if (cancelled) return;
 			cancelled = true;
+			onCancel?.(reason);
 			if (!controller.signal.aborted) controller.abort(new Error(reason));
 		};
-		const unregister =
-			this.host?.registerCancellableOp(opId, (reason) => {
-				abort(reason);
-			}) ?? (() => {});
-		const entry = { opId, label, unregister, abort: () => abort("user_cancel") };
-		this.activeGateOp = entry;
+		const unregister = this.host?.registerCancellableOp(opId, (reason) => abort(reason)) ?? (() => {});
+		const entry: ActiveOpEntry = { opId, label, unregister, abort: () => abort(defaultReason) };
+		this.activeOps[kind] = entry;
 		this.syncWorkingState();
 		this.syncViews();
 		return {
 			opId,
-			kind: "gate",
+			kind,
 			cancelledByUser: () => cancelled,
 			finish: () => {
 				unregister();
-				if (this.activeGateOp === entry) {
-					this.activeGateOp = null;
+				if (this.activeOps[kind] === entry) {
+					this.activeOps[kind] = null;
 					this.syncWorkingState();
 					this.syncViews();
 				}
 			},
 		};
+	}
+
+	/** Registers an active quality-gate evaluation cancellable via protocol `op.cancel` (zero `onTerminalInput`). */
+	beginGateOperation(controller: AbortController, label = "Running goal quality gates..."): ActiveGoalOpHandle {
+		return this.beginOperation("gate", controller, "user_cancel", label);
 	}
 
 	/** Registers an active Judge evaluation cancellable via protocol `op.cancel` (zero `onTerminalInput`). */
@@ -241,104 +248,44 @@ export class GoalBridge implements MetisBridge {
 		onCancel?: (reason: string) => void,
 		label = "Evaluating goal with Judge...",
 	): ActiveGoalOpHandle {
-		if (this.activeJudgeOp) {
-			this.activeJudgeOp.abort();
-			this.activeJudgeOp.unregister();
-		}
-		const opId = `goal-judge-${randomUUID()}`;
-		let cancelled = false;
-		const abort = (reason = "escape") => {
-			if (cancelled) return;
-			cancelled = true;
-			onCancel?.(reason);
-			if (!controller.signal.aborted) controller.abort(new Error(reason));
-		};
-		const unregister =
-			this.host?.registerCancellableOp(opId, (reason) => {
-				abort(reason);
-			}) ?? (() => {});
-		const entry = { opId, label, unregister, abort: () => abort("escape") };
-		this.activeJudgeOp = entry;
-		this.syncWorkingState();
-		this.syncViews();
-		return {
-			opId,
-			kind: "judge",
-			cancelledByUser: () => cancelled,
-			finish: () => {
-				unregister();
-				if (this.activeJudgeOp === entry) {
-					this.activeJudgeOp = null;
-					this.syncWorkingState();
-					this.syncViews();
-				}
-			},
-		};
+		return this.beginOperation("judge", controller, "escape", label, onCancel);
 	}
 
 	private syncWorkingState(): void {
-		if (this.activeGateOp) {
-			this.host?.setWorking(true, this.activeGateOp.label);
-		} else if (this.activeJudgeOp) {
-			this.host?.setWorking(true, this.activeJudgeOp.label);
-		} else {
-			this.host?.setWorking(false);
-		}
+		const active = this.activeOps.gate ?? this.activeOps.judge;
+		if (active) this.host?.setWorking(true, active.label);
+		else this.host?.setWorking(false);
 	}
 
 	openGoalView(): GoalViewState {
-		const state = this.getGoalViewState();
-		if (!this.goalViewOpen) {
-			this.goalViewOpen = true;
-			this.host?.openView("goal", "Goal", { ...state, open: true }, GOAL_VIEW_ID);
-		} else {
-			this.host?.patchView(GOAL_VIEW_ID, { ...state, open: true });
-		}
-		return this.getGoalViewState();
+		return this.goalView.openOrPatch(this.host, () => this.getGoalViewState());
 	}
 
 	openJudgeView(selectedTurnId?: string): GoalJudgeViewState {
 		if (selectedTurnId) this.selectedJudgeTurnId = selectedTurnId;
-		const state = this.getJudgeViewState();
-		if (!this.judgeViewOpen) {
-			this.judgeViewOpen = true;
-			this.host?.openView("goal_judge", "Goal Judge", { ...state, open: true }, GOAL_JUDGE_VIEW_ID);
-		} else {
-			this.host?.patchView(GOAL_JUDGE_VIEW_ID, { ...state, open: true });
-		}
-		return this.getJudgeViewState();
+		return this.judgeView.openOrPatch(this.host, () => this.getJudgeViewState());
 	}
 
 	closeGoalView(reason = "user_closed"): void {
-		if (!this.goalViewOpen) return;
-		this.goalViewOpen = false;
-		this.host?.closeView(GOAL_VIEW_ID, reason);
+		this.goalView.close(this.host, reason);
 	}
 
 	closeJudgeView(reason = "user_closed"): void {
-		if (!this.judgeViewOpen) return;
-		this.judgeViewOpen = false;
-		this.host?.closeView(GOAL_JUDGE_VIEW_ID, reason);
+		this.judgeView.close(this.host, reason);
 	}
 
 	syncViews(): void {
-		if (!this.host) return;
-		if (this.goalViewOpen) {
-			this.host.patchView(GOAL_VIEW_ID, this.getGoalViewState());
-		}
-		if (this.judgeViewOpen) {
-			this.host.patchView(GOAL_JUDGE_VIEW_ID, this.getJudgeViewState());
-		}
+		this.goalView.patchIfOpen(this.host, () => this.getGoalViewState());
+		this.judgeView.patchIfOpen(this.host, () => this.getJudgeViewState());
 	}
 
 	onSessionTransition(reason: string): void {
-		const hadActive = this.activeGateOp !== null || this.activeJudgeOp !== null;
-		this.activeGateOp?.abort();
-		this.activeGateOp?.unregister();
-		this.activeGateOp = null;
-		this.activeJudgeOp?.abort();
-		this.activeJudgeOp?.unregister();
-		this.activeJudgeOp = null;
+		const hadActive = this.activeOps.gate !== null || this.activeOps.judge !== null;
+		for (const kind of ["gate", "judge"] as const) {
+			this.activeOps[kind]?.abort();
+			this.activeOps[kind]?.unregister();
+			this.activeOps[kind] = null;
+		}
 		if (hadActive) this.syncWorkingState();
 		this.closeGoalView(reason);
 		this.closeJudgeView(reason);
@@ -355,11 +302,16 @@ export class GoalBridge implements MetisBridge {
 		for (const off of this.unsubscribers.splice(0)) off();
 	}
 
+	private cancelActiveOp(kind: "gate" | "judge"): { cancelled: boolean; opId?: string } {
+		const op = this.activeOps[kind];
+		if (!op) return { cancelled: false };
+		const opId = op.opId;
+		op.abort();
+		return { cancelled: true, opId };
+	}
+
 	private async handleGoalAction(action: ActionPayload, _ctx: BridgeActionContext): Promise<unknown> {
-		const payload =
-			action.payload && typeof action.payload === "object"
-				? (action.payload as Record<string, unknown>)
-				: {};
+		const payload = asPayloadRecord(action.payload);
 		switch (action.kind) {
 			case "open":
 				return this.openGoalView();
@@ -367,13 +319,16 @@ export class GoalBridge implements MetisBridge {
 				const goalAction = payload.action;
 				const expectedGoalId = typeof payload.goalId === "string" ? payload.goalId : undefined;
 				const current = this.controller?.getGoalSnapshot();
-				if (!current) throw new GoalActionError("NO_ACTIVE_GOAL", "No active goal to control.");
+				if (!current) throw new BridgeActionError("NO_ACTIVE_GOAL", "No active goal to control.");
 				if (expectedGoalId && current.id !== expectedGoalId) {
-					throw new GoalActionError("STALE_GOAL", "The goal changed. Reopen to use its current controls.");
+					throw new BridgeActionError("STALE_GOAL", "The goal changed. Reopen to use its current controls.");
 				}
 				const allowed = this.getGoalViewState().availableControls;
 				if (typeof goalAction !== "string" || !allowed.includes(goalAction as GoalControlAction)) {
-					throw new GoalActionError("INVALID_GOAL_CONTROL", `Goal control "${String(goalAction)}" is not allowed in status "${current.status}".`);
+					throw new BridgeActionError(
+						"INVALID_GOAL_CONTROL",
+						`Goal control "${String(goalAction)}" is not allowed in status "${current.status}".`,
+					);
 				}
 				await this.controller?.controlGoal?.(goalAction as GoalControlAction, current.id);
 				this.syncViews();
@@ -382,14 +337,14 @@ export class GoalBridge implements MetisBridge {
 			case "save_objective": {
 				const objective = typeof payload.objective === "string" ? payload.objective : "";
 				if (objective.trim().length === 0) {
-					throw new GoalActionError("EMPTY_OBJECTIVE", "Goal objective cannot be empty.");
+					throw new BridgeActionError("EMPTY_OBJECTIVE", "Goal objective cannot be empty.");
 				}
 				const originalObjective = typeof payload.originalObjective === "string" ? payload.originalObjective : "";
 				const expectedGoalId = typeof payload.goalId === "string" ? payload.goalId : undefined;
 				const current = this.controller?.getGoalSnapshot();
-				if (!current) throw new GoalActionError("NO_ACTIVE_GOAL", "No active goal to edit.");
+				if (!current) throw new BridgeActionError("NO_ACTIVE_GOAL", "No active goal to edit.");
 				if ((expectedGoalId && current.id !== expectedGoalId) || (originalObjective && current.objective !== originalObjective)) {
-					throw new GoalActionError("STALE_GOAL", "The goal changed while editing. Reopen to load the current goal.");
+					throw new BridgeActionError("STALE_GOAL", "The goal changed while editing. Reopen to load the current goal.");
 				}
 				await this.controller?.saveObjective?.(objective, current.objective, current.id);
 				this.syncViews();
@@ -398,32 +353,19 @@ export class GoalBridge implements MetisBridge {
 			case "open_judge":
 				return this.openJudgeView(typeof payload.turnId === "string" ? payload.turnId : undefined);
 			case "cancel_gate":
-				if (this.activeGateOp) {
-					const opId = this.activeGateOp.opId;
-					this.activeGateOp.abort();
-					return { cancelled: true, opId };
-				}
-				return { cancelled: false };
+				return this.cancelActiveOp("gate");
 			case "cancel_judge":
-				if (this.activeJudgeOp) {
-					const opId = this.activeJudgeOp.opId;
-					this.activeJudgeOp.abort();
-					return { cancelled: true, opId };
-				}
-				return { cancelled: false };
+				return this.cancelActiveOp("judge");
 			case "close":
 				this.closeGoalView(typeof payload.reason === "string" ? payload.reason : "user_closed");
 				return { closed: true };
 			default:
-				throw new GoalActionError("UNKNOWN_GOAL_ACTION", `Unsupported Goal action "${action.kind}"`);
+				throw new BridgeActionError("UNKNOWN_GOAL_ACTION", `Unsupported Goal action "${action.kind}"`);
 		}
 	}
 
 	private async handleJudgeAction(action: ActionPayload, _ctx: BridgeActionContext): Promise<unknown> {
-		const payload =
-			action.payload && typeof action.payload === "object"
-				? (action.payload as Record<string, unknown>)
-				: {};
+		const payload = asPayloadRecord(action.payload);
 		switch (action.kind) {
 			case "open":
 				return this.openJudgeView(typeof payload.turnId === "string" ? payload.turnId : undefined);
@@ -432,26 +374,17 @@ export class GoalBridge implements MetisBridge {
 				this.syncViews();
 				return this.getJudgeViewState();
 			case "cancel_judge":
-				if (this.activeJudgeOp) {
-					const opId = this.activeJudgeOp.opId;
-					this.activeJudgeOp.abort();
-					return { cancelled: true, opId };
-				}
-				return { cancelled: false };
+				return this.cancelActiveOp("judge");
 			case "close":
 				this.closeJudgeView(typeof payload.reason === "string" ? payload.reason : "user_closed");
 				return { closed: true };
 			default:
-				throw new GoalActionError("UNKNOWN_JUDGE_ACTION", `Unsupported Goal Judge action "${action.kind}"`);
+				throw new BridgeActionError("UNKNOWN_JUDGE_ACTION", `Unsupported Goal Judge action "${action.kind}"`);
 		}
 	}
 
 	private handleJudgeSummaryClick(action: ActionPayload): GoalJudgeViewState {
-		const payload =
-			action.payload && typeof action.payload === "object"
-				? (action.payload as Record<string, unknown>)
-				: {};
-		const turnId = typeof payload.turnId === "string" ? payload.turnId : undefined;
-		return this.openJudgeView(turnId);
+		const payload = asPayloadRecord(action.payload);
+		return this.openJudgeView(typeof payload.turnId === "string" ? payload.turnId : undefined);
 	}
 }

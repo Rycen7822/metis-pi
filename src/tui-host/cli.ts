@@ -40,6 +40,9 @@ interface PiSessionManagerLike {
 	): { bytes: Buffer; totalBytes: number; eof: boolean } | undefined;
 	getEntryForScan?(id: string): unknown;
 	getEntry?(id: string): unknown;
+	getLabel?(id: string): string | undefined;
+	getStoreGeneration?(): number;
+	getBranchViewEpoch?(): number;
 	onEntryAppended?(listener: (event: PiEntryAppendedEvent) => void): () => void;
 	appendSessionInfo?(name: string): void;
 }
@@ -188,7 +191,7 @@ export function createBootPrompter(ctx: HostBootstrapContext) {
 		},
 		confirmCrossProjectFork: async (sourceCwd: string, _sourcePath: string, currentCwd: string) => {
 			const reply = await ctx.requestBootDecision({
-				kind: "fork",
+				kind: "cross_project_session",
 				cwd: currentCwd,
 				title: `Fork session from ${sourceCwd}?`,
 				options: [
@@ -236,6 +239,9 @@ function adaptSessionManager(getSm: () => PiSessionManagerLike): HeadlessSession
 		readRawLineSlice: (id, off, max) => getSm().readRawLineSlice?.(id, off, max),
 		getEntryForScan: (id) => getSm().getEntryForScan?.(id) as never,
 		getEntry: (id) => getSm().getEntry?.(id) as never,
+		getLabel: (id) => getSm().getLabel?.(id),
+		getStoreGeneration: () => getSm().getStoreGeneration?.() ?? 0,
+		getBranchViewEpoch: () => getSm().getBranchViewEpoch?.() ?? 0,
 		onEntryAppended(listener: (info: SessionAppendNotification) => void) {
 			const sm = getSm();
 			if (!sm.onEntryAppended) return () => {};
@@ -474,76 +480,71 @@ export function adaptRuntimeToAdapter(
 		async handleControlOp(type, payload) {
 			const session = currentSession();
 			const params = extractOpParams(payload);
-			if (type === "models.list") {
+			const listSerializedModels = async () => {
 				const models = await resolveAvailableModels(runtime.services.modelRuntime);
 				return { models: models.map((m) => serializeModelChoice(m, session.model)) };
-			}
-			if (type === "models.refresh") {
-				if (runtime.services.modelRuntime?.refresh) {
-					await runtime.services.modelRuntime.refresh();
+			};
+			const runReplaceOp = async (res: { cancelled: boolean; selectedText?: string }) => ({
+				...res,
+				replaced: !res.cancelled,
+			});
+
+			switch (type) {
+				case "models.list":
+					return listSerializedModels();
+				case "models.refresh":
+					await runtime.services.modelRuntime?.refresh?.();
+					return listSerializedModels();
+				case "model.set": {
+					if (!session.setModel) throw new UnsupportedControlOpError(type);
+					const provider = typeof params.provider === "string" ? params.provider : "";
+					const modelId = typeof params.modelId === "string" ? params.modelId : "";
+					const models = await resolveAvailableModels(runtime.services.modelRuntime);
+					const found =
+						models.find((m) => m.provider === provider && m.id === modelId) ??
+						runtime.services.modelRuntime?.getModel?.(provider, modelId);
+					if (!found) throw new Error(`Model not found: ${provider}/${modelId}`);
+					await session.setModel(found);
+					return serializeModelChoice(found, found);
 				}
-				const models = await resolveAvailableModels(runtime.services.modelRuntime);
-				return { models: models.map((m) => serializeModelChoice(m, session.model)) };
+				case "model.cycle": {
+					if (!session.cycleModel) throw new UnsupportedControlOpError(type);
+					const dir = params.direction === "backward" ? "backward" : "forward";
+					return (await session.cycleModel(dir)) ?? { unchanged: true };
+				}
+				case "thinking.set":
+					if (typeof params.level !== "string" || !session.setThinkingLevel) throw new UnsupportedControlOpError(type);
+					session.setThinkingLevel(params.level);
+					return { level: params.level };
+				case "thinking.cycle":
+					if (!session.cycleThinkingLevel) throw new UnsupportedControlOpError(type);
+					return { level: session.cycleThinkingLevel() };
+				case "session.new":
+					if (!runtime.newSession) throw new UnsupportedControlOpError(type);
+					return runReplaceOp(await runtime.newSession());
+				case "session.switch":
+					if (typeof params.sessionPath !== "string" || !runtime.switchSession) throw new UnsupportedControlOpError(type);
+					return runReplaceOp(await runtime.switchSession(params.sessionPath));
+				case "session.fork":
+					if (typeof params.entryId !== "string" || !runtime.fork) throw new UnsupportedControlOpError(type);
+					return runReplaceOp(await runtime.fork(params.entryId));
+				case "session.navigate_tree":
+					if (typeof params.targetId !== "string" || !session.navigateTree) throw new UnsupportedControlOpError(type);
+					return session.navigateTree(params.targetId);
+				case "session.reload":
+					if (!session.reload) throw new UnsupportedControlOpError(type);
+					await session.reload();
+					return { reloaded: true };
+				case "session.set_name":
+					if (typeof params.name !== "string") throw new UnsupportedControlOpError(type);
+					session.sessionManager.appendSessionInfo?.(params.name);
+					return { name: params.name };
+				case "session.stats":
+					if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
+					return session.getSessionStats();
+				default:
+					throw new UnsupportedControlOpError(type);
 			}
-			if (type === "model.set") {
-				if (!session.setModel) throw new UnsupportedControlOpError(type);
-				const provider = typeof params.provider === "string" ? params.provider : "";
-				const modelId = typeof params.modelId === "string" ? params.modelId : "";
-				const models = await resolveAvailableModels(runtime.services.modelRuntime);
-				const found =
-					models.find((m) => m.provider === provider && m.id === modelId) ??
-					runtime.services.modelRuntime?.getModel?.(provider, modelId);
-				if (!found) throw new Error(`Model not found: ${provider}/${modelId}`);
-				await session.setModel(found);
-				return serializeModelChoice(found, found);
-			}
-			if (type === "model.cycle") {
-				if (!session.cycleModel) throw new UnsupportedControlOpError(type);
-				const dir = params.direction === "backward" ? "backward" : "forward";
-				return (await session.cycleModel(dir)) ?? { unchanged: true };
-			}
-			if (type === "thinking.set" && typeof params.level === "string") {
-				if (!session.setThinkingLevel) throw new UnsupportedControlOpError(type);
-				session.setThinkingLevel(params.level);
-				return { level: params.level };
-			}
-			if (type === "thinking.cycle") {
-				if (!session.cycleThinkingLevel) throw new UnsupportedControlOpError(type);
-				return { level: session.cycleThinkingLevel() };
-			}
-			if (type === "session.new") {
-				if (!runtime.newSession) throw new UnsupportedControlOpError(type);
-				const res = await runtime.newSession();
-				return { ...res, replaced: !res.cancelled };
-			}
-			if (type === "session.switch" && typeof params.sessionPath === "string") {
-				if (!runtime.switchSession) throw new UnsupportedControlOpError(type);
-				const res = await runtime.switchSession(params.sessionPath);
-				return { ...res, replaced: !res.cancelled };
-			}
-			if (type === "session.fork" && typeof params.entryId === "string") {
-				if (!runtime.fork) throw new UnsupportedControlOpError(type);
-				const res = await runtime.fork(params.entryId);
-				return { ...res, replaced: !res.cancelled };
-			}
-			if (type === "session.navigate_tree" && typeof params.targetId === "string") {
-				if (!session.navigateTree) throw new UnsupportedControlOpError(type);
-				return session.navigateTree(params.targetId);
-			}
-			if (type === "session.reload") {
-				if (!session.reload) throw new UnsupportedControlOpError(type);
-				await session.reload();
-				return { reloaded: true };
-			}
-			if (type === "session.set_name" && typeof params.name === "string") {
-				session.sessionManager.appendSessionInfo?.(params.name);
-				return { name: params.name };
-			}
-			if (type === "session.stats") {
-				if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
-				return session.getSessionStats();
-			}
-			throw new UnsupportedControlOpError(type);
 		},
 		async dispose() {
 			runtime.setRebindSession?.(undefined);

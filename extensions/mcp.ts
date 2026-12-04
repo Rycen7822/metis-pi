@@ -5,11 +5,10 @@ import { commandChoices } from "../src/command-completions.ts";
 import {
   MCP_BRIDGE_ID,
   McpPanelBridge,
-  getNativeBridgeRegistry,
-  isNativeUiMode,
   type McpServerConnectionStatus,
   type McpServerPanelItem,
-} from "../src/tui-host/metis-bridges/index.ts";
+} from "../src/tui-host/metis-bridges/mcp-panel.ts";
+import { ensureNativeBridge, isNativeUiMode } from "../src/tui-host/metis-bridges/native-hook.ts";
 
 export default function mcp(pi: ExtensionAPI) {
   const agentDir = getAgentDir();
@@ -56,12 +55,9 @@ export default function mcp(pi: ExtensionAPI) {
 
   function ensureNativeMcpBridge(ctx: ExtensionContext): McpPanelBridge | undefined {
     if (!isNativeUiMode(ctx)) return undefined;
-    const registry = getNativeBridgeRegistry(ctx.ui);
-    let bridge = registry?.get<McpPanelBridge>(MCP_BRIDGE_ID) ?? nativeMcpBridge;
-    if (!bridge) {
-      bridge = new McpPanelBridge();
-      registry?.register(bridge);
-    }
+    const bridge =
+      ensureNativeBridge(ctx.ui, MCP_BRIDGE_ID, () => nativeMcpBridge ?? new McpPanelBridge()) ??
+      (nativeMcpBridge ??= new McpPanelBridge());
     nativeMcpBridge = bridge;
     bridge.setController({
       listServers: () => listPanelServers(),

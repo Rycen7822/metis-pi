@@ -8,11 +8,15 @@ import { promisify } from "node:util";
 import lockfile from "proper-lockfile";
 import * as tar from "tar";
 import { readDistribution, replaceSdkPayload, sdkPackageDir, sdkPackages, sdkRuntimePackages, sdkFiles, verifiedArchive } from "./artifact.mjs";
-import { materializeMetisReleaseBin, metisReleasePayloadHash } from "./metis-launcher.mjs";
+import {
+  materializeMetisReleaseBin,
+  metisReleasePayloadHash,
+  releaseMetisBinName,
+  validRelease,
+} from "./metis-launcher.mjs";
 import { pruneReleases } from "./retention.mjs";
 
 const run = promisify(execFile);
-const validRelease = value => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$/.test(value);
 const inside = (root, target) => {
   const relative = path.relative(root, target);
   return !path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(`..${path.sep}`);
@@ -153,13 +157,7 @@ export async function ensureSDK({ managedRoot, runningPackageDir, platform = pro
     try { installed = await regularJSON(path.join(source.directory, "metis-sdk.json")); }
     catch (error) { if (error.code !== "ENOENT") throw error; }
     let active = source.name;
-    let metisBin = path.join(
-      releases,
-      active,
-      "node_modules",
-      ".bin",
-      platform === "win32" ? (arch === "x64" ? "metis.exe" : "metis.cmd") : "metis",
-    );
+    let metisBin = path.join(releases, active, "node_modules", ".bin", releaseMetisBinName(platform, arch));
     let metisHostEntry = path.join(releases, active, "node_modules", ".bin", "metis-tui-host.mjs");
     if (installed?.schemaVersion !== 1 || installed.piVersion !== distribution.piVersion
       || installed.patchSet !== distribution.patchSet || installed.archiveHash !== distribution.archive.sha256

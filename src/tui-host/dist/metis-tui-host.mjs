@@ -16,7 +16,6 @@ import path from "node:path";
 var PROTOCOL_MAJOR = 1;
 var PROTOCOL_MINOR = 0;
 var DEFAULT_MAX_JSON_LINE_BYTES = 1024 * 1024;
-var HARD_MAX_JSON_LINE_BYTES = 4 * 1024 * 1024;
 var DEFAULT_MAX_BINARY_FRAME_BYTES = 16 * 1024 * 1024;
 var DEFAULT_MAX_PAGE_ITEMS = 64;
 var DEFAULT_MAX_PAGE_BYTES = 128 * 1024;
@@ -177,7 +176,7 @@ var KNOWN_MESSAGE_TYPES = [
 function isWireEnvelope(value) {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const candidate = value;
-  return typeof candidate.v === "number" && Number.isInteger(candidate.v) && typeof candidate.lane === "string" && typeof candidate.type === "string" && (candidate.seq === void 0 || typeof candidate.seq === "number") && (candidate.id === void 0 || typeof candidate.id === "string");
+  return typeof candidate["v"] === "number" && Number.isInteger(candidate["v"]) && typeof candidate["lane"] === "string" && typeof candidate["type"] === "string" && (candidate["seq"] === void 0 || typeof candidate["seq"] === "number") && (candidate["id"] === void 0 || typeof candidate["id"] === "string");
 }
 var PROTOCOL_SCHEMA_MANIFEST = {
   major: PROTOCOL_MAJOR,
@@ -480,31 +479,58 @@ var HistoryViewService = class {
     };
     return { item, itemBytes: estimateUtf8Bytes(item) };
   }
-  emptyStalePage(snapshot, viewportGeneration) {
+  buildPage(snapshot, viewportGeneration, fields = {}) {
     return {
       snapshot,
-      items: [],
-      hasMoreOlder: false,
-      hasMoreNewer: false,
+      items: fields.items ?? [],
+      ...fields.olderCursor ? { olderCursor: fields.olderCursor } : {},
+      ...fields.newerCursor ? { newerCursor: fields.newerCursor } : {},
+      hasMoreOlder: fields.hasMoreOlder ?? false,
+      hasMoreNewer: fields.hasMoreNewer ?? false,
       highWaterSeq: this.getHighWaterSeq(),
       activeRunIds: this.getActiveRunIds(),
-      skippedHidden: 0,
-      budgetExhausted: false,
-      stale: true,
+      skippedHidden: fields.skippedHidden ?? 0,
+      budgetExhausted: fields.budgetExhausted ?? false,
+      stale: fields.stale ?? false,
       viewportGeneration
     };
   }
-  readBackwardSlice(snapshot, sequence, startIdxInclusive, maxItemsInput, maxBytesInput, viewportGeneration) {
+  encodePageCursor(snapshot, sequence, idx) {
+    if (idx < 0 || idx >= sequence.length) return void 0;
+    return encodeCursor({
+      s: snapshot.sessionId,
+      g: snapshot.storeGeneration,
+      e: snapshot.branchViewEpoch,
+      p: snapshot.projectionRev,
+      v: snapshot.viewKind,
+      l: snapshot.snapshotLeafId,
+      anchorId: sequence[idx].id,
+      idx
+    });
+  }
+  resolveValidatedCursor(req) {
+    if (!this.isSnapshotValid(req.snapshot)) return void 0;
+    const decoded = decodeCursor(req.cursor);
+    if (!decoded || decoded.s !== req.snapshot.sessionId || decoded.g !== req.snapshot.storeGeneration || decoded.e !== req.snapshot.branchViewEpoch || decoded.p !== req.snapshot.projectionRev || decoded.v !== req.snapshot.viewKind || decoded.l !== req.snapshot.snapshotLeafId) {
+      return void 0;
+    }
+    const sequence = this.projectedSequence(req.snapshot.viewKind, req.snapshot.snapshotLeafId);
+    if (decoded.idx < 0 || decoded.idx >= sequence.length || sequence[decoded.idx].id !== decoded.anchorId) {
+      return void 0;
+    }
+    return { sequence, idx: decoded.idx };
+  }
+  readSlice(snapshot, sequence, startIdxInclusive, direction, maxItemsInput, maxBytesInput, viewportGeneration) {
     const maxItems = Math.min(Math.max(1, maxItemsInput || DEFAULT_MAX_PAGE_ITEMS), DEFAULT_MAX_PAGE_ITEMS);
     const maxBytes = Math.min(Math.max(1024, maxBytesInput || DEFAULT_MAX_PAGE_BYTES), DEFAULT_MAX_PAGE_BYTES);
-    const collected = [];
+    const items = [];
     let usedBytes = 0;
     let steps = 0;
     let skippedHidden = 0;
     let budgetExhausted = false;
     let cursorIdx = startIdxInclusive;
-    let newestIncludedIdx;
-    while (cursorIdx >= 0 && collected.length < maxItems) {
+    let firstIncludedIdx;
+    while (cursorIdx >= 0 && cursorIdx < sequence.length && items.length < maxItems) {
       if (steps >= this.maxWalkSteps) {
         budgetExhausted = true;
         break;
@@ -513,130 +539,7 @@ var HistoryViewService = class {
       const meta = sequence[cursorIdx];
       if (!this.isVisibleInView(meta, cursorIdx, snapshot.viewKind)) {
         skippedHidden++;
-        cursorIdx--;
-        continue;
-      }
-      const { item, itemBytes } = this.materializeItem(meta);
-      if (collected.length > 0 && usedBytes + itemBytes > maxBytes) {
-        break;
-      }
-      collected.push(item);
-      usedBytes += itemBytes;
-      newestIncludedIdx ??= cursorIdx;
-      cursorIdx--;
-      if (usedBytes >= maxBytes) break;
-    }
-    collected.reverse();
-    const hasMoreOlder = cursorIdx >= 0;
-    const hasMoreNewer = newestIncludedIdx !== void 0 ? newestIncludedIdx < sequence.length - 1 : startIdxInclusive < sequence.length - 1;
-    const olderCursor = hasMoreOlder ? encodeCursor({
-      s: snapshot.sessionId,
-      g: snapshot.storeGeneration,
-      e: snapshot.branchViewEpoch,
-      p: snapshot.projectionRev,
-      v: snapshot.viewKind,
-      l: snapshot.snapshotLeafId,
-      anchorId: sequence[cursorIdx].id,
-      idx: cursorIdx
-    }) : void 0;
-    const newerIdx = newestIncludedIdx !== void 0 ? newestIncludedIdx + 1 : startIdxInclusive + 1;
-    const newerCursor = hasMoreNewer && newerIdx < sequence.length ? encodeCursor({
-      s: snapshot.sessionId,
-      g: snapshot.storeGeneration,
-      e: snapshot.branchViewEpoch,
-      p: snapshot.projectionRev,
-      v: snapshot.viewKind,
-      l: snapshot.snapshotLeafId,
-      anchorId: sequence[newerIdx].id,
-      idx: newerIdx
-    }) : void 0;
-    return {
-      snapshot,
-      items: collected,
-      ...olderCursor ? { olderCursor } : {},
-      ...newerCursor ? { newerCursor } : {},
-      hasMoreOlder,
-      hasMoreNewer,
-      highWaterSeq: this.getHighWaterSeq(),
-      activeRunIds: this.getActiveRunIds(),
-      skippedHidden,
-      budgetExhausted,
-      stale: false,
-      viewportGeneration
-    };
-  }
-  open(req) {
-    const viewportGeneration = req.viewportGeneration ?? 0;
-    const snapshot = this.currentSnapshotKey(req.viewKind);
-    const sequence = this.projectedSequence(req.viewKind, snapshot.snapshotLeafId);
-    if (sequence.length === 0) {
-      return {
-        snapshot,
-        items: [],
-        hasMoreOlder: false,
-        hasMoreNewer: false,
-        highWaterSeq: this.getHighWaterSeq(),
-        activeRunIds: this.getActiveRunIds(),
-        skippedHidden: 0,
-        budgetExhausted: false,
-        stale: false,
-        viewportGeneration
-      };
-    }
-    let startIdx = sequence.length - 1;
-    if (req.anchorEntryId) {
-      const found = sequence.findIndex((entry) => entry.id === req.anchorEntryId);
-      if (found >= 0) startIdx = found;
-    }
-    return this.readBackwardSlice(snapshot, sequence, startIdx, req.maxItems, req.maxBytes, viewportGeneration);
-  }
-  before(req) {
-    const viewportGeneration = req.viewportGeneration ?? 0;
-    if (!this.isSnapshotValid(req.snapshot)) {
-      return this.emptyStalePage(req.snapshot, viewportGeneration);
-    }
-    const decoded = decodeCursor(req.cursor);
-    if (!decoded || decoded.s !== req.snapshot.sessionId || decoded.g !== req.snapshot.storeGeneration || decoded.e !== req.snapshot.branchViewEpoch || decoded.p !== req.snapshot.projectionRev || decoded.v !== req.snapshot.viewKind || decoded.l !== req.snapshot.snapshotLeafId) {
-      return this.emptyStalePage(req.snapshot, viewportGeneration);
-    }
-    const sequence = this.projectedSequence(req.snapshot.viewKind, req.snapshot.snapshotLeafId);
-    if (decoded.idx < 0 || decoded.idx >= sequence.length || sequence[decoded.idx].id !== decoded.anchorId) {
-      return this.emptyStalePage(req.snapshot, viewportGeneration);
-    }
-    return this.readBackwardSlice(req.snapshot, sequence, decoded.idx, req.maxItems, req.maxBytes, viewportGeneration);
-  }
-  after(req) {
-    const viewportGeneration = req.viewportGeneration ?? 0;
-    if (!this.isSnapshotValid(req.snapshot)) {
-      return this.emptyStalePage(req.snapshot, viewportGeneration);
-    }
-    const decoded = decodeCursor(req.cursor);
-    if (!decoded || decoded.s !== req.snapshot.sessionId || decoded.g !== req.snapshot.storeGeneration || decoded.e !== req.snapshot.branchViewEpoch || decoded.p !== req.snapshot.projectionRev || decoded.v !== req.snapshot.viewKind || decoded.l !== req.snapshot.snapshotLeafId) {
-      return this.emptyStalePage(req.snapshot, viewportGeneration);
-    }
-    const sequence = this.projectedSequence(req.snapshot.viewKind, req.snapshot.snapshotLeafId);
-    if (decoded.idx < 0 || decoded.idx >= sequence.length || sequence[decoded.idx].id !== decoded.anchorId) {
-      return this.emptyStalePage(req.snapshot, viewportGeneration);
-    }
-    const maxItems = Math.min(Math.max(1, req.maxItems || DEFAULT_MAX_PAGE_ITEMS), DEFAULT_MAX_PAGE_ITEMS);
-    const maxBytes = Math.min(Math.max(1024, req.maxBytes || DEFAULT_MAX_PAGE_BYTES), DEFAULT_MAX_PAGE_BYTES);
-    const items = [];
-    let usedBytes = 0;
-    let steps = 0;
-    let skippedHidden = 0;
-    let budgetExhausted = false;
-    let cursorIdx = decoded.idx;
-    let firstIncludedIdx;
-    while (cursorIdx < sequence.length && items.length < maxItems) {
-      if (steps >= this.maxWalkSteps) {
-        budgetExhausted = true;
-        break;
-      }
-      steps++;
-      const meta = sequence[cursorIdx];
-      if (!this.isVisibleInView(meta, cursorIdx, req.snapshot.viewKind)) {
-        skippedHidden++;
-        cursorIdx++;
+        cursorIdx += direction;
         continue;
       }
       const { item, itemBytes } = this.materializeItem(meta);
@@ -644,46 +547,48 @@ var HistoryViewService = class {
       items.push(item);
       usedBytes += itemBytes;
       firstIncludedIdx ??= cursorIdx;
-      cursorIdx++;
+      cursorIdx += direction;
       if (usedBytes >= maxBytes) break;
     }
-    const hasMoreNewer = cursorIdx < sequence.length;
-    const olderIdx = (firstIncludedIdx ?? decoded.idx) - 1;
+    if (direction === -1) items.reverse();
+    const edgeIdx = firstIncludedIdx ?? startIdxInclusive;
+    const olderIdx = direction === -1 ? cursorIdx : edgeIdx - 1;
+    const newerIdx = direction === -1 ? edgeIdx + 1 : cursorIdx;
     const hasMoreOlder = olderIdx >= 0;
-    const olderCursor = hasMoreOlder ? encodeCursor({
-      s: req.snapshot.sessionId,
-      g: req.snapshot.storeGeneration,
-      e: req.snapshot.branchViewEpoch,
-      p: req.snapshot.projectionRev,
-      v: req.snapshot.viewKind,
-      l: req.snapshot.snapshotLeafId,
-      anchorId: sequence[olderIdx].id,
-      idx: olderIdx
-    }) : void 0;
-    const newerCursor = hasMoreNewer ? encodeCursor({
-      s: req.snapshot.sessionId,
-      g: req.snapshot.storeGeneration,
-      e: req.snapshot.branchViewEpoch,
-      p: req.snapshot.projectionRev,
-      v: req.snapshot.viewKind,
-      l: req.snapshot.snapshotLeafId,
-      anchorId: sequence[cursorIdx].id,
-      idx: cursorIdx
-    }) : void 0;
-    return {
-      snapshot: req.snapshot,
+    const hasMoreNewer = newerIdx < sequence.length;
+    return this.buildPage(snapshot, viewportGeneration, {
       items,
-      ...olderCursor ? { olderCursor } : {},
-      ...newerCursor ? { newerCursor } : {},
+      olderCursor: hasMoreOlder ? this.encodePageCursor(snapshot, sequence, olderIdx) : void 0,
+      newerCursor: hasMoreNewer ? this.encodePageCursor(snapshot, sequence, newerIdx) : void 0,
       hasMoreOlder,
       hasMoreNewer,
-      highWaterSeq: this.getHighWaterSeq(),
-      activeRunIds: this.getActiveRunIds(),
       skippedHidden,
-      budgetExhausted,
-      stale: false,
-      viewportGeneration
-    };
+      budgetExhausted
+    });
+  }
+  open(req) {
+    const viewportGeneration = req.viewportGeneration ?? 0;
+    const snapshot = this.currentSnapshotKey(req.viewKind);
+    const sequence = this.projectedSequence(req.viewKind, snapshot.snapshotLeafId);
+    if (sequence.length === 0) return this.buildPage(snapshot, viewportGeneration);
+    let startIdx = sequence.length - 1;
+    if (req.anchorEntryId) {
+      const found = sequence.findIndex((entry) => entry.id === req.anchorEntryId);
+      if (found >= 0) startIdx = found;
+    }
+    return this.readSlice(snapshot, sequence, startIdx, -1, req.maxItems, req.maxBytes, viewportGeneration);
+  }
+  before(req) {
+    const viewportGeneration = req.viewportGeneration ?? 0;
+    const resolved = this.resolveValidatedCursor(req);
+    if (!resolved) return this.buildPage(req.snapshot, viewportGeneration, { stale: true });
+    return this.readSlice(req.snapshot, resolved.sequence, resolved.idx, -1, req.maxItems, req.maxBytes, viewportGeneration);
+  }
+  after(req) {
+    const viewportGeneration = req.viewportGeneration ?? 0;
+    const resolved = this.resolveValidatedCursor(req);
+    if (!resolved) return this.buildPage(req.snapshot, viewportGeneration, { stale: true });
+    return this.readSlice(req.snapshot, resolved.sequence, resolved.idx, 1, req.maxItems, req.maxBytes, viewportGeneration);
   }
   readBodyPart(req) {
     if (!this.isSnapshotValid(req.snapshot)) {
@@ -763,6 +668,23 @@ var HistoryViewService = class {
   }
 };
 
+// src/tui-host/metis-bridges/bridge-helpers.ts
+function registerInMap(map, key, value) {
+  map.set(key, value);
+  return () => {
+    if (map.get(key) === value) map.delete(key);
+  };
+}
+function emptyCompletionResult(query) {
+  return {
+    draftRev: query.draftRev,
+    coordUnit: query.coordUnit,
+    replaceStart: query.cursor,
+    replaceEnd: query.cursor,
+    items: []
+  };
+}
+
 // src/tui-host/metis-bridges/native-hook.ts
 var METIS_BRIDGE_REGISTRY_SYMBOL = /* @__PURE__ */ Symbol.for("metis-pi.native-bridge-registry.v1");
 var NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL = /* @__PURE__ */ Symbol.for("metis-pi.native-ui-host-active-count.v1");
@@ -838,28 +760,13 @@ var MetisBridgeRegistry = class {
     return [...this.bridges.keys()];
   }
   registerActionHandler(target, handler) {
-    this.actionHandlers.set(target, handler);
-    return () => {
-      if (this.actionHandlers.get(target) === handler) {
-        this.actionHandlers.delete(target);
-      }
-    };
+    return registerInMap(this.actionHandlers, target, handler);
   }
   registerCancellableOp(opId, onCancel) {
-    this.cancellableOps.set(opId, onCancel);
-    return () => {
-      if (this.cancellableOps.get(opId) === onCancel) {
-        this.cancellableOps.delete(opId);
-      }
-    };
+    return registerInMap(this.cancellableOps, opId, onCancel);
   }
   registerCompletionProvider(provider) {
-    this.completionProviders.set(provider.id, provider);
-    return () => {
-      if (this.completionProviders.get(provider.id) === provider) {
-        this.completionProviders.delete(provider.id);
-      }
-    };
+    return registerInMap(this.completionProviders, provider.id, provider);
   }
   hasCompletionProviders() {
     return this.completionProviders.size > 0;
@@ -895,13 +802,7 @@ var MetisBridgeRegistry = class {
     if (!signal.aborted && fallback) {
       return fallback(query, signal);
     }
-    return {
-      draftRev: query.draftRev,
-      coordUnit: query.coordUnit,
-      replaceStart: query.cursor,
-      replaceEnd: query.cursor,
-      items: []
-    };
+    return emptyCompletionResult(query);
   }
   async onSessionTransition(reason) {
     for (const [opId, handler] of [...this.cancellableOps.entries()]) {
@@ -930,6 +831,66 @@ var MetisBridgeRegistry = class {
     this.actionHandlers.clear();
     this.cancellableOps.clear();
     this.completionProviders.clear();
+  }
+};
+
+// src/tui-host/stream-helpers.ts
+var DEFAULT_MAX_TOOL_PREVIEW_CHARS = 4096;
+function summarizeBoundedPreview(value, explicitPreview, explicitBytes, maxChars = DEFAULT_MAX_TOOL_PREVIEW_CHARS) {
+  if (explicitPreview !== void 0) {
+    const truncated = explicitPreview.length > maxChars;
+    const previewText = truncated ? explicitPreview.slice(0, maxChars) : explicitPreview;
+    return {
+      previewText,
+      truncated,
+      totalBytes: explicitBytes ?? Buffer.byteLength(explicitPreview, "utf8")
+    };
+  }
+  if (typeof value === "string") {
+    const totalBytes = explicitBytes ?? Buffer.byteLength(value, "utf8");
+    const truncated = value.length > maxChars;
+    return {
+      previewText: truncated ? value.slice(0, maxChars) : value,
+      truncated,
+      totalBytes
+    };
+  }
+  if (value && typeof value === "object" && "content" in value && Array.isArray(value.content)) {
+    const blocks = value.content;
+    let out = "";
+    let totalBytes = 0;
+    let truncated = false;
+    for (const block of blocks) {
+      if (!block || typeof block !== "object") continue;
+      const text = block.text;
+      if (typeof text !== "string") continue;
+      totalBytes += Buffer.byteLength(text, "utf8");
+      if (out.length < maxChars) {
+        const room = maxChars - out.length;
+        if (text.length > room) {
+          out += text.slice(0, room);
+          truncated = true;
+        } else {
+          out += text;
+        }
+      } else {
+        truncated = true;
+      }
+    }
+    return { previewText: out, truncated, totalBytes: explicitBytes ?? totalBytes };
+  }
+  return { previewText: "", truncated: false, totalBytes: explicitBytes ?? 0 };
+}
+var DeltaOffsetTracker = class {
+  offsets = /* @__PURE__ */ new Map();
+  nextOffset(liveId, partId, delta) {
+    const key = `${liveId}:${partId}`;
+    const offset = this.offsets.get(key) ?? 0;
+    this.offsets.set(key, offset + Buffer.byteLength(delta, "utf8"));
+    return offset;
+  }
+  clear() {
+    this.offsets.clear();
   }
 };
 
@@ -1230,52 +1191,6 @@ var NativeUiController = class {
 };
 
 // src/tui-host/host-server.ts
-var MAX_TOOL_PREVIEW_CHARS = 4096;
-function summarizeBoundedPreview(value, explicitPreview, explicitBytes) {
-  if (explicitPreview !== void 0) {
-    const truncated = explicitPreview.length > MAX_TOOL_PREVIEW_CHARS;
-    const previewText = truncated ? explicitPreview.slice(0, MAX_TOOL_PREVIEW_CHARS) : explicitPreview;
-    return {
-      previewText,
-      truncated,
-      totalBytes: explicitBytes ?? Buffer.byteLength(explicitPreview, "utf8")
-    };
-  }
-  if (typeof value === "string") {
-    const totalBytes = explicitBytes ?? Buffer.byteLength(value, "utf8");
-    const truncated = value.length > MAX_TOOL_PREVIEW_CHARS;
-    return {
-      previewText: truncated ? value.slice(0, MAX_TOOL_PREVIEW_CHARS) : value,
-      truncated,
-      totalBytes
-    };
-  }
-  if (value && typeof value === "object" && "content" in value && Array.isArray(value.content)) {
-    const blocks = value.content;
-    let out = "";
-    let totalBytes = 0;
-    let truncated = false;
-    for (const block of blocks) {
-      if (!block || typeof block !== "object") continue;
-      const text = block.text;
-      if (typeof text !== "string") continue;
-      totalBytes += Buffer.byteLength(text, "utf8");
-      if (out.length < MAX_TOOL_PREVIEW_CHARS) {
-        const room = MAX_TOOL_PREVIEW_CHARS - out.length;
-        if (text.length > room) {
-          out += text.slice(0, room);
-          truncated = true;
-        } else {
-          out += text;
-        }
-      } else {
-        truncated = true;
-      }
-    }
-    return { previewText: out, truncated, totalBytes: explicitBytes ?? totalBytes };
-  }
-  return { previewText: "", truncated: false, totalBytes: explicitBytes ?? 0 };
-}
 var NativeHostServer = class {
   connectionId;
   bootId;
@@ -1297,7 +1212,7 @@ var NativeHostServer = class {
   activeRunTurns = 0;
   activeRunMessages = 0;
   activeRunToolResults = 0;
-  partByteOffsets = /* @__PURE__ */ new Map();
+  partByteOffsets = new DeltaOffsetTracker();
   inflightRequests = /* @__PURE__ */ new Map();
   pendingBootDecisions = /* @__PURE__ */ new Map();
   consumedBootRequestIds = /* @__PURE__ */ new Set();
@@ -1662,15 +1577,21 @@ var NativeHostServer = class {
     };
     this.emit("data", "entry.link", payload);
   }
-  async replaceSession(session, reason) {
-    const previousSessionId = this.session?.sessionManager.getSessionId();
-    await this.bindSession(session);
+  ackOk(requestId, result) {
+    if (requestId) this.sendResponse(requestId, true, result);
+  }
+  emitSessionReplaced(reason, previousSessionId) {
     if (!this.historyView || this.disposed) return;
     this.emit("control", "session.replaced", {
       snapshot: this.historyView.currentSnapshotKey("chat"),
       reason,
       ...previousSessionId ? { previousSessionId } : {}
     });
+  }
+  async replaceSession(session, reason) {
+    const previousSessionId = this.session?.sessionManager.getSessionId();
+    await this.bindSession(session);
+    this.emitSessionReplaced(reason, previousSessionId);
   }
   notifyViewInvalidated(reason) {
     if (!this.historyView || this.disposed) return;
@@ -1705,9 +1626,7 @@ var NativeHostServer = class {
         const liveId = event.liveId ?? `${runId}:msg`;
         const partId = event.partId ?? String(event.assistantMessageEvent?.contentIndex ?? 0);
         const blockKind = event.blockKind ?? event.assistantMessageEvent?.type ?? "text";
-        const key = `${liveId}:${partId}`;
-        const offset = this.partByteOffsets.get(key) ?? 0;
-        this.partByteOffsets.set(key, offset + Buffer.byteLength(delta, "utf8"));
+        const offset = this.partByteOffsets.nextOffset(liveId, partId, delta);
         this.emit("data", "block.delta", { runId, liveId, partId, blockKind, offset, delta });
         return;
       }
@@ -1846,67 +1765,47 @@ var NativeHostServer = class {
         this.emit("control", "turn.ack", ack, env.id);
         return;
       }
-      case "turn.steer": {
+      case "turn.steer":
         await session.steer?.(env.payload);
-        if (env.id) this.sendResponse(env.id, true);
+        this.ackOk(env.id);
         return;
-      }
-      case "turn.follow_up": {
+      case "turn.follow_up":
         await session.followUp?.(env.payload);
-        if (env.id) this.sendResponse(env.id, true);
+        this.ackOk(env.id);
         return;
-      }
-      case "turn.clear_queue": {
+      case "turn.clear_queue":
         await session.clearQueue?.();
-        if (env.id) this.sendResponse(env.id, true);
+        this.ackOk(env.id);
         return;
-      }
-      case "turn.compact": {
-        const p = env.payload;
-        await session.compact?.(p.customInstructions, signal);
-        if (env.id) this.sendResponse(env.id, true);
+      case "turn.compact":
+        await session.compact?.(env.payload.customInstructions, signal);
+        this.ackOk(env.id);
         return;
-      }
-      case "turn.abort_compaction": {
+      case "turn.abort_compaction":
         await session.abortCompaction?.();
-        if (env.id) this.sendResponse(env.id, true);
+        this.ackOk(env.id);
         return;
-      }
-      case "turn.abort_retry": {
+      case "turn.abort_retry":
         await session.abortRetry?.();
-        if (env.id) this.sendResponse(env.id, true);
+        this.ackOk(env.id);
         return;
-      }
       case "bash": {
         const p = env.payload;
-        const res = await session.runBash?.(p.command, Boolean(p.excludeFromContext), signal);
-        if (env.id) this.sendResponse(env.id, true, res);
+        this.ackOk(env.id, await session.runBash?.(p.command, Boolean(p.excludeFromContext), signal));
         return;
       }
-      case "abort_bash": {
+      case "abort_bash":
         await session.abortBash?.();
-        if (env.id) this.sendResponse(env.id, true);
+        this.ackOk(env.id);
         return;
-      }
       case "completion.query": {
         const query = env.payload;
         if (query.sessionEpoch !== this.sessionEpoch) {
-          this.emit(
-            "control",
-            "completion.result",
-            { draftRev: query.draftRev, coordUnit: query.coordUnit, replaceStart: query.cursor, replaceEnd: query.cursor, items: [] },
-            env.id
-          );
+          this.emit("control", "completion.result", emptyCompletionResult(query), env.id);
           return;
         }
         const fallback = session.queryCompletions ? (q, sig) => session.queryCompletions(q, sig) : void 0;
-        const result = this.bridges.hasCompletionProviders() ? await this.bridges.queryCompletions(query, signal, fallback) : await fallback?.(query, signal) ?? {
-          draftRev: query.draftRev,
-          coordUnit: query.coordUnit,
-          replaceStart: query.cursor,
-          replaceEnd: query.cursor,
-          items: []
-        };
+        const result = this.bridges.hasCompletionProviders() ? await this.bridges.queryCompletions(query, signal, fallback) : await fallback?.(query, signal) ?? emptyCompletionResult(query);
         this.emit("control", "completion.result", result, env.id);
         return;
       }
@@ -1931,18 +1830,12 @@ var NativeHostServer = class {
             );
             if (env.type !== "session.reload" && (currentSessionId !== previousSessionId || explicitlyReplaced)) {
               await this.bindSession(session);
-              if (this.historyView && !this.disposed) {
-                this.emit("control", "session.replaced", {
-                  snapshot: this.historyView.currentSnapshotKey("chat"),
-                  reason: env.type,
-                  ...previousSessionId ? { previousSessionId } : {}
-                });
-              }
+              this.emitSessionReplaced(env.type, previousSessionId);
             } else if (env.type === "session.reload" || env.type === "session.navigate_tree") {
               this.notifyViewInvalidated(env.type === "session.reload" ? "reload" : "branch_switch");
             }
           }
-          if (env.id) this.sendResponse(env.id, true, result);
+          this.ackOk(env.id, result);
         });
         return;
       }
@@ -1950,13 +1843,12 @@ var NativeHostServer = class {
         const action = env.payload;
         const dispatched = await this.bridges.dispatchAction(action, signal);
         const result = dispatched.handled ? dispatched.result : await session.handleControlOp?.("action", action, signal);
-        if (env.id) this.sendResponse(env.id, true, result);
+        this.ackOk(env.id, result);
         return;
       }
       default: {
         if (session.handleControlOp) {
-          const result = await session.handleControlOp(env.type, env.payload, signal);
-          if (env.id) this.sendResponse(env.id, true, result);
+          this.ackOk(env.id, await session.handleControlOp(env.type, env.payload, signal));
           return;
         }
         if (env.id) {
@@ -2045,16 +1937,21 @@ function sanitizeJsonValue(value) {
   }
   return value;
 }
-function encodeJsonLine(envelope, maxLineBytes = DEFAULT_MAX_JSON_LINE_BYTES) {
-  const json = JSON.stringify(sanitizeJsonValue(envelope));
-  const body = Buffer.from(json, "utf8");
-  if (body.length > maxLineBytes) {
-    throw new WireFrameError("LINE_TOO_LARGE", `JSONL frame exceeds limit (${body.length} > ${maxLineBytes})`);
-  }
+function tryEncodeJsonLine(envelope, maxLineBytes) {
+  const body = Buffer.from(JSON.stringify(sanitizeJsonValue(envelope)), "utf8");
+  if (body.length > maxLineBytes) return void 0;
   const out = Buffer.allocUnsafe(body.length + 1);
   body.copy(out, 0);
   out[body.length] = 10;
   return out;
+}
+function encodeJsonLine(envelope, maxLineBytes = DEFAULT_MAX_JSON_LINE_BYTES) {
+  const encoded = tryEncodeJsonLine(envelope, maxLineBytes);
+  if (!encoded) {
+    const byteLen = Buffer.byteLength(JSON.stringify(sanitizeJsonValue(envelope)), "utf8");
+    throw new WireFrameError("LINE_TOO_LARGE", `JSONL frame exceeds limit (${byteLen} > ${maxLineBytes})`);
+  }
+  return encoded;
 }
 function decodeJsonLine(raw, maxLineBytes = DEFAULT_MAX_JSON_LINE_BYTES) {
   const end = raw.length > 0 && raw[raw.length - 1] === 10 ? raw.length - 1 : raw.length;
@@ -2112,6 +2009,35 @@ var WireStreamDecoder = class {
   get bufferedBytes() {
     return this.buf.length;
   }
+  readDeclaredBinaryTotal() {
+    const declared = this.buf.readUInt32LE(1);
+    if (declared > this.maxBinaryBytes) {
+      this.buf = Buffer.alloc(0);
+      throw new WireFrameError("BINARY_TOO_LARGE", `binary frame exceeds limit (${declared} > ${this.maxBinaryBytes})`);
+    }
+    return MULTIPLEX_BINARY_PREFIX_BYTES + declared;
+  }
+  consumeJsonChunk(remaining, frames) {
+    const nl = remaining.indexOf(10);
+    if (nl !== -1) {
+      const totalLen = this.buf.length + nl;
+      if (totalLen > this.maxLineBytes) {
+        this.buf = Buffer.alloc(0);
+        throw new WireFrameError("LINE_TOO_LARGE", `JSONL line exceeds limit (${totalLen} > ${this.maxLineBytes})`);
+      }
+      const line = this.buf.length === 0 ? remaining.subarray(0, nl) : Buffer.concat([this.buf, remaining.subarray(0, nl)]);
+      this.buf = Buffer.alloc(0);
+      frames.push({ kind: "json", envelope: decodeJsonLine(line, this.maxLineBytes) });
+      return nl + 1;
+    }
+    const nextLen = this.buf.length + remaining.length;
+    if (nextLen > this.maxLineBytes) {
+      this.buf = Buffer.alloc(0);
+      throw new WireFrameError("LINE_TOO_LARGE", `JSONL line exceeds limit (${nextLen} > ${this.maxLineBytes})`);
+    }
+    this.buf = this.buf.length === 0 ? Buffer.from(remaining) : Buffer.concat([this.buf, remaining]);
+    return remaining.length;
+  }
   push(chunk) {
     const input = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     const frames = [];
@@ -2125,23 +2051,8 @@ var WireStreamDecoder = class {
           this.buf = Buffer.from(remaining.subarray(0, take));
           cursor += take;
         } else if (lead === 123) {
-          const nl = remaining.indexOf(10);
-          if (nl !== -1) {
-            if (nl > this.maxLineBytes) {
-              throw new WireFrameError("LINE_TOO_LARGE", `JSONL line exceeds limit (${nl} > ${this.maxLineBytes})`);
-            }
-            frames.push({ kind: "json", envelope: decodeJsonLine(remaining.subarray(0, nl), this.maxLineBytes) });
-            cursor += nl + 1;
-            continue;
-          }
-          if (remaining.length > this.maxLineBytes) {
-            throw new WireFrameError(
-              "LINE_TOO_LARGE",
-              `JSONL line exceeds limit (${remaining.length} > ${this.maxLineBytes})`
-            );
-          }
-          this.buf = Buffer.from(remaining);
-          cursor = input.length;
+          cursor += this.consumeJsonChunk(remaining, frames);
+          continue;
         } else {
           throw new WireFrameError("UNEXPECTED_LEADING_BYTE", `unexpected leading wire byte 0x${lead.toString(16)}`);
         }
@@ -2153,15 +2064,7 @@ var WireStreamDecoder = class {
           cursor += take;
         }
         if (this.buf.length >= MULTIPLEX_BINARY_PREFIX_BYTES) {
-          const declared = this.buf.readUInt32LE(1);
-          if (declared > this.maxBinaryBytes) {
-            this.buf = Buffer.alloc(0);
-            throw new WireFrameError(
-              "BINARY_TOO_LARGE",
-              `binary frame exceeds limit (${declared} > ${this.maxBinaryBytes})`
-            );
-          }
-          const total = MULTIPLEX_BINARY_PREFIX_BYTES + declared;
+          const total = this.readDeclaredBinaryTotal();
           const bodyNeed = Math.max(0, total - this.buf.length);
           if (bodyNeed > 0 && cursor < input.length) {
             const rest = input.subarray(cursor);
@@ -2171,43 +2074,11 @@ var WireStreamDecoder = class {
           }
         }
       } else {
-        const nl = remaining.indexOf(10);
-        if (nl !== -1) {
-          const totalLen = this.buf.length + nl;
-          if (totalLen > this.maxLineBytes) {
-            this.buf = Buffer.alloc(0);
-            throw new WireFrameError(
-              "LINE_TOO_LARGE",
-              `JSONL line exceeds limit (${totalLen} > ${this.maxLineBytes})`
-            );
-          }
-          const line = Buffer.concat([this.buf, remaining.subarray(0, nl)]);
-          this.buf = Buffer.alloc(0);
-          frames.push({ kind: "json", envelope: decodeJsonLine(line, this.maxLineBytes) });
-          cursor += nl + 1;
-          continue;
-        }
-        const nextLen = this.buf.length + remaining.length;
-        if (nextLen > this.maxLineBytes) {
-          this.buf = Buffer.alloc(0);
-          throw new WireFrameError(
-            "LINE_TOO_LARGE",
-            `JSONL line exceeds limit (${nextLen} > ${this.maxLineBytes})`
-          );
-        }
-        this.buf = Buffer.concat([this.buf, remaining]);
-        cursor = input.length;
+        cursor += this.consumeJsonChunk(remaining, frames);
+        continue;
       }
       if (this.buf.length >= MULTIPLEX_BINARY_PREFIX_BYTES && this.buf[0] === BINARY_FRAME_SENTINEL) {
-        const declared = this.buf.readUInt32LE(1);
-        if (declared > this.maxBinaryBytes) {
-          this.buf = Buffer.alloc(0);
-          throw new WireFrameError(
-            "BINARY_TOO_LARGE",
-            `binary frame exceeds limit (${declared} > ${this.maxBinaryBytes})`
-          );
-        }
-        const total = MULTIPLEX_BINARY_PREFIX_BYTES + declared;
+        const total = this.readDeclaredBinaryTotal();
         if (this.buf.length >= total) {
           const kind = this.buf[5];
           const payload = Buffer.from(this.buf.subarray(MULTIPLEX_BINARY_PREFIX_BYTES, total));
@@ -2298,11 +2169,8 @@ var DualLaneScheduler = class {
             ...envelope,
             payload: { ...prev, delta: prev.delta + next.delta }
           };
-          const mergedBody = Buffer.from(JSON.stringify(sanitizeJsonValue(mergedEnvelope)), "utf8");
-          if (mergedBody.length <= this.maxLineBytes) {
-            const mergedEncoded = Buffer.allocUnsafe(mergedBody.length + 1);
-            mergedBody.copy(mergedEncoded, 0);
-            mergedEncoded[mergedBody.length] = 10;
+          const mergedEncoded = tryEncodeJsonLine(mergedEnvelope, this.maxLineBytes);
+          if (mergedEncoded) {
             const nextBytes = this.dataQueuedBytes - last.encoded.length + mergedEncoded.length;
             if (nextBytes <= this.maxDataQueueBytes) {
               this.dataQueuedBytes = nextBytes;
@@ -2653,7 +2521,7 @@ function createBootPrompter(ctx) {
     },
     confirmCrossProjectFork: async (sourceCwd, _sourcePath, currentCwd) => {
       const reply = await ctx.requestBootDecision({
-        kind: "fork",
+        kind: "cross_project_session",
         cwd: currentCwd,
         title: `Fork session from ${sourceCwd}?`,
         options: [
@@ -2700,6 +2568,9 @@ function adaptSessionManager(getSm) {
     readRawLineSlice: (id, off, max) => getSm().readRawLineSlice?.(id, off, max),
     getEntryForScan: (id) => getSm().getEntryForScan?.(id),
     getEntry: (id) => getSm().getEntry?.(id),
+    getLabel: (id) => getSm().getLabel?.(id),
+    getStoreGeneration: () => getSm().getStoreGeneration?.() ?? 0,
+    getBranchViewEpoch: () => getSm().getBranchViewEpoch?.() ?? 0,
     onEntryAppended(listener) {
       const sm = getSm();
       if (!sm.onEntryAppended) return () => {
@@ -2922,74 +2793,68 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics) {
     async handleControlOp(type, payload) {
       const session = currentSession();
       const params = extractOpParams(payload);
-      if (type === "models.list") {
+      const listSerializedModels = async () => {
         const models = await resolveAvailableModels(runtime.services.modelRuntime);
         return { models: models.map((m) => serializeModelChoice(m, session.model)) };
-      }
-      if (type === "models.refresh") {
-        if (runtime.services.modelRuntime?.refresh) {
-          await runtime.services.modelRuntime.refresh();
+      };
+      const runReplaceOp = async (res) => ({
+        ...res,
+        replaced: !res.cancelled
+      });
+      switch (type) {
+        case "models.list":
+          return listSerializedModels();
+        case "models.refresh":
+          await runtime.services.modelRuntime?.refresh?.();
+          return listSerializedModels();
+        case "model.set": {
+          if (!session.setModel) throw new UnsupportedControlOpError(type);
+          const provider = typeof params.provider === "string" ? params.provider : "";
+          const modelId = typeof params.modelId === "string" ? params.modelId : "";
+          const models = await resolveAvailableModels(runtime.services.modelRuntime);
+          const found = models.find((m) => m.provider === provider && m.id === modelId) ?? runtime.services.modelRuntime?.getModel?.(provider, modelId);
+          if (!found) throw new Error(`Model not found: ${provider}/${modelId}`);
+          await session.setModel(found);
+          return serializeModelChoice(found, found);
         }
-        const models = await resolveAvailableModels(runtime.services.modelRuntime);
-        return { models: models.map((m) => serializeModelChoice(m, session.model)) };
+        case "model.cycle": {
+          if (!session.cycleModel) throw new UnsupportedControlOpError(type);
+          const dir = params.direction === "backward" ? "backward" : "forward";
+          return await session.cycleModel(dir) ?? { unchanged: true };
+        }
+        case "thinking.set":
+          if (typeof params.level !== "string" || !session.setThinkingLevel) throw new UnsupportedControlOpError(type);
+          session.setThinkingLevel(params.level);
+          return { level: params.level };
+        case "thinking.cycle":
+          if (!session.cycleThinkingLevel) throw new UnsupportedControlOpError(type);
+          return { level: session.cycleThinkingLevel() };
+        case "session.new":
+          if (!runtime.newSession) throw new UnsupportedControlOpError(type);
+          return runReplaceOp(await runtime.newSession());
+        case "session.switch":
+          if (typeof params.sessionPath !== "string" || !runtime.switchSession) throw new UnsupportedControlOpError(type);
+          return runReplaceOp(await runtime.switchSession(params.sessionPath));
+        case "session.fork":
+          if (typeof params.entryId !== "string" || !runtime.fork) throw new UnsupportedControlOpError(type);
+          return runReplaceOp(await runtime.fork(params.entryId));
+        case "session.navigate_tree":
+          if (typeof params.targetId !== "string" || !session.navigateTree) throw new UnsupportedControlOpError(type);
+          return session.navigateTree(params.targetId);
+        case "session.reload":
+          if (!session.reload) throw new UnsupportedControlOpError(type);
+          await session.reload();
+          return { reloaded: true };
+        case "session.set_name":
+          if (typeof params.name !== "string") throw new UnsupportedControlOpError(type);
+          session.sessionManager.appendSessionInfo?.(params.name);
+          return { name: params.name };
+        case "session.stats":
+          if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
+          return session.getSessionStats();
+        default:
+          throw new UnsupportedControlOpError(type);
       }
-      if (type === "model.set") {
-        if (!session.setModel) throw new UnsupportedControlOpError(type);
-        const provider = typeof params.provider === "string" ? params.provider : "";
-        const modelId = typeof params.modelId === "string" ? params.modelId : "";
-        const models = await resolveAvailableModels(runtime.services.modelRuntime);
-        const found = models.find((m) => m.provider === provider && m.id === modelId) ?? runtime.services.modelRuntime?.getModel?.(provider, modelId);
-        if (!found) throw new Error(`Model not found: ${provider}/${modelId}`);
-        await session.setModel(found);
-        return serializeModelChoice(found, found);
-      }
-      if (type === "model.cycle") {
-        if (!session.cycleModel) throw new UnsupportedControlOpError(type);
-        const dir = params.direction === "backward" ? "backward" : "forward";
-        return await session.cycleModel(dir) ?? { unchanged: true };
-      }
-      if (type === "thinking.set" && typeof params.level === "string") {
-        if (!session.setThinkingLevel) throw new UnsupportedControlOpError(type);
-        session.setThinkingLevel(params.level);
-        return { level: params.level };
-      }
-      if (type === "thinking.cycle") {
-        if (!session.cycleThinkingLevel) throw new UnsupportedControlOpError(type);
-        return { level: session.cycleThinkingLevel() };
-      }
-      if (type === "session.new") {
-        if (!runtime.newSession) throw new UnsupportedControlOpError(type);
-        const res = await runtime.newSession();
-        return { ...res, replaced: !res.cancelled };
-      }
-      if (type === "session.switch" && typeof params.sessionPath === "string") {
-        if (!runtime.switchSession) throw new UnsupportedControlOpError(type);
-        const res = await runtime.switchSession(params.sessionPath);
-        return { ...res, replaced: !res.cancelled };
-      }
-      if (type === "session.fork" && typeof params.entryId === "string") {
-        if (!runtime.fork) throw new UnsupportedControlOpError(type);
-        const res = await runtime.fork(params.entryId);
-        return { ...res, replaced: !res.cancelled };
-      }
-      if (type === "session.navigate_tree" && typeof params.targetId === "string") {
-        if (!session.navigateTree) throw new UnsupportedControlOpError(type);
-        return session.navigateTree(params.targetId);
-      }
-      if (type === "session.reload") {
-        if (!session.reload) throw new UnsupportedControlOpError(type);
-        await session.reload();
-        return { reloaded: true };
-      }
-      if (type === "session.set_name" && typeof params.name === "string") {
-        session.sessionManager.appendSessionInfo?.(params.name);
-        return { name: params.name };
-      }
-      if (type === "session.stats") {
-        if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
-        return session.getSessionStats();
-      }
-      throw new UnsupportedControlOpError(type);
     },
     async dispose() {
       runtime.setRebindSession?.(void 0);

@@ -19,6 +19,7 @@ export {
 	METIS_BRIDGE_REGISTRY_SYMBOL,
 	NATIVE_UI_MODE,
 	acquireNativeUiHostLease,
+	ensureNativeBridge,
 	getNativeBridgeRegistryLookup,
 	isNativeUiHostActive,
 	isNativeUiMode,

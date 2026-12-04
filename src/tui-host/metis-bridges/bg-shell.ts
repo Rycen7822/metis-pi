@@ -1,4 +1,6 @@
 import { renderTerminalOutput } from "../../execution/exec/output.ts";
+import type { ActionPayload } from "../protocol-types.ts";
+import { BridgeActionError, ManagedViewSlot, asPayloadRecord, type ViewSlotHost } from "./bridge-helpers.ts";
 
 export const BG_SHELL_BRIDGE_ID = "bg_shell";
 export const BG_SHELL_VIEW_ID = "bg_shell";
@@ -43,16 +45,9 @@ export interface BgShellPanelState {
 	sessions: BgShellSessionState[];
 }
 
-export interface BgShellAction {
-	target: string;
-	kind: string;
-	payload?: unknown;
-}
+export type BgShellAction = Pick<ActionPayload, "target" | "kind" | "payload">;
 
-export interface BgShellBridgeHost {
-	openView(kind: "bg_shell", title: string, state: unknown, viewId?: string): { viewId: string; generation: number };
-	patchView(viewId: string, patch: unknown): number;
-	closeView(viewId: string, reason?: string): void;
+export interface BgShellBridgeHost extends ViewSlotHost<"bg_shell"> {
 	registerActionHandler(target: string, handler: (action: BgShellAction, ctx: unknown) => Promise<unknown> | unknown): () => void;
 }
 
@@ -88,15 +83,6 @@ function toBgShellSessionState(session: BgShellSessionSnapshot): BgShellSessionS
 	};
 }
 
-class BgShellPanelError extends Error {
-	readonly code: string;
-	constructor(code: string, message: string) {
-		super(message);
-		this.name = "BgShellPanelError";
-		this.code = code;
-	}
-}
-
 /**
  * Pure-data Background Shell panel bridge (`view.open("bg_shell")`, `view.state_patch`, `view.close`).
  * Supports `toggle`, `prev`, `next`, `select`, and `close` actions without `pi-tui` widgets.
@@ -110,8 +96,8 @@ export class BgShellBridge {
 	private unregisterAction: (() => void) | undefined;
 	private offSessionChange: (() => void) | undefined;
 	private throttleTimer: ReturnType<typeof setTimeout> | undefined;
+	private readonly view = new ManagedViewSlot(BG_SHELL_VIEW_ID, "bg_shell", "Background Shell");
 
-	private viewOpen = false;
 	private folded = true;
 	private activeSessionId: number | null = null;
 
@@ -133,8 +119,11 @@ export class BgShellBridge {
 		this.sync();
 	}
 
-	getState(): BgShellPanelState {
-		const raw = this.isEnabled() && this.source ? this.source.listSessions(BG_SHELL_TAIL_CHARS) : [];
+	private listSnapshots(): BgShellSessionSnapshot[] {
+		return this.isEnabled() && this.source ? this.source.listSessions(BG_SHELL_TAIL_CHARS) : [];
+	}
+
+	private buildState(raw: BgShellSessionSnapshot[]): BgShellPanelState {
 		const sessions = raw.map(toBgShellSessionState);
 		const first = sessions[0];
 		if (!first) {
@@ -146,73 +135,56 @@ export class BgShellBridge {
 			this.activeSessionId = first.id;
 		}
 		return {
-			open: this.viewOpen,
+			open: this.view.isOpen,
 			folded: this.folded,
 			activeSessionId: this.activeSessionId,
 			sessions,
 		};
 	}
 
+	getState(): BgShellPanelState {
+		return this.buildState(this.listSnapshots());
+	}
+
 	sync(): BgShellPanelState {
-		const state = this.getState();
-		if (state.sessions.length === 0) {
-			if (this.viewOpen) {
-				this.viewOpen = false;
-				this.host?.closeView(BG_SHELL_VIEW_ID, "empty");
-			}
-			return state;
+		const raw = this.listSnapshots();
+		if (raw.length === 0) {
+			this.view.close(this.host, "empty");
+			return this.buildState(raw);
 		}
-		if (!this.viewOpen) {
-			this.viewOpen = true;
-			this.host?.openView("bg_shell", "Background Shell", { ...state, open: true }, BG_SHELL_VIEW_ID);
-		} else {
-			this.host?.patchView(BG_SHELL_VIEW_ID, { ...state, open: true });
-		}
-		return this.getState();
+		return this.view.openOrPatch(this.host, () => this.buildState(raw));
+	}
+
+	private stepActiveSession(snapshots: BgShellSessionSnapshot[], delta: -1 | 1): void {
+		if (snapshots.length === 0) return;
+		const idx = Math.max(0, snapshots.findIndex((s) => s.id === this.activeSessionId));
+		const next = snapshots[(idx + delta + snapshots.length) % snapshots.length];
+		if (next) this.activeSessionId = next.id;
 	}
 
 	dispatchLocalAction(kind: "toggle" | "prev" | "next" | "close" | "select", sessionId?: number): BgShellPanelState {
-		const snapshots = this.isEnabled() && this.source ? this.source.listSessions(BG_SHELL_TAIL_CHARS) : [];
+		const snapshots = this.listSnapshots();
 		switch (kind) {
 			case "toggle":
 				this.folded = !this.folded;
 				return this.sync();
-			case "prev": {
-				if (snapshots.length > 0) {
-					const idx = Math.max(
-						0,
-						snapshots.findIndex((s) => s.id === this.activeSessionId),
-					);
-					const prev = snapshots[(idx + snapshots.length - 1) % snapshots.length];
-					if (prev) this.activeSessionId = prev.id;
-				}
+			case "prev":
+				this.stepActiveSession(snapshots, -1);
 				return this.sync();
-			}
-			case "next": {
-				if (snapshots.length > 0) {
-					const idx = Math.max(
-						0,
-						snapshots.findIndex((s) => s.id === this.activeSessionId),
-					);
-					const next = snapshots[(idx + 1) % snapshots.length];
-					if (next) this.activeSessionId = next.id;
-				}
+			case "next":
+				this.stepActiveSession(snapshots, 1);
 				return this.sync();
-			}
-			case "select": {
+			case "select":
 				if (sessionId !== undefined && snapshots.some((s) => s.id === sessionId)) {
 					this.activeSessionId = sessionId;
 				}
 				return this.sync();
-			}
 			case "close": {
 				const target =
 					(sessionId !== undefined ? snapshots.find((s) => s.id === sessionId) : undefined) ??
 					snapshots.find((s) => s.id === this.activeSessionId) ??
 					snapshots[0];
-				if (target) {
-					this.source?.terminateSession(target.id);
-				}
+				if (target) this.source?.terminateSession(target.id);
 				return this.sync();
 			}
 		}
@@ -220,10 +192,7 @@ export class BgShellBridge {
 
 	onSessionTransition(reason: string): void {
 		this.clearThrottle();
-		if (this.viewOpen) {
-			this.viewOpen = false;
-			this.host?.closeView(BG_SHELL_VIEW_ID, reason);
-		}
+		this.view.close(this.host, reason);
 	}
 
 	dispose(reason: string): void {
@@ -232,10 +201,7 @@ export class BgShellBridge {
 		this.offSessionChange = undefined;
 		this.unregisterAction?.();
 		this.unregisterAction = undefined;
-		if (this.viewOpen) {
-			this.viewOpen = false;
-			this.host?.closeView(BG_SHELL_VIEW_ID, reason);
-		}
+		this.view.close(this.host, reason);
 		this.host = undefined;
 	}
 
@@ -265,10 +231,7 @@ export class BgShellBridge {
 	}
 
 	private handleAction(action: BgShellAction): BgShellPanelState {
-		const payload =
-			action.payload && typeof action.payload === "object"
-				? (action.payload as Record<string, unknown>)
-				: {};
+		const payload = asPayloadRecord(action.payload);
 		const rawSessionId = payload["sessionId"];
 		const sessionId = typeof rawSessionId === "number" ? rawSessionId : undefined;
 		switch (action.kind) {
@@ -279,7 +242,7 @@ export class BgShellBridge {
 			case "close":
 				return this.dispatchLocalAction(action.kind, sessionId);
 			default:
-				throw new BgShellPanelError("UNKNOWN_BG_SHELL_ACTION", `Unsupported bg_shell action "${action.kind}"`);
+				throw new BridgeActionError("UNKNOWN_BG_SHELL_ACTION", `Unsupported bg_shell action "${action.kind}"`);
 		}
 	}
 }

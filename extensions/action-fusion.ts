@@ -1,4 +1,3 @@
-import { createRequire } from "node:module";
 import { Type, type TProperties, type TObject, type Static } from "typebox";
 import {
   createEditToolDefinition,
@@ -9,19 +8,13 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { resolveNativeMutationPath } from "../src/file-changes/path.ts";
 export { resolveNativeMutationPath } from "../src/file-changes/path.ts";
-import { lazyModule } from "../src/lazy-extension.ts";
+import { lazyModule, lazyRequireSync } from "../src/lazy-extension.ts";
 
 const loadActionFusion = lazyModule(() => import("../src/execution/action-fusion.ts"));
 const loadActionFusionCommand = lazyModule(() => import("../src/execution/action-fusion-command.ts"));
 const loadFileDiff = lazyModule(() => import("../src/file-changes/diff.ts"));
-
-let cachedPiTuiText: (typeof import("@earendil-works/pi-tui"))["Text"] | undefined;
-function loadTextSync() {
-  if (!cachedPiTuiText) {
-    cachedPiTuiText = (createRequire(import.meta.url)("@earendil-works/pi-tui") as typeof import("@earendil-works/pi-tui")).Text;
-  }
-  return cachedPiTuiText;
-}
+const loadPiTui = lazyRequireSync<typeof import("@earendil-works/pi-tui")>(import.meta.url, "@earendil-works/pi-tui");
+const loadTextSync = () => loadPiTui().Text;
 
 const THEN_RUN_SCHEMA = Type.Optional(
   Type.Object(

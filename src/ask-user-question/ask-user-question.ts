@@ -1,10 +1,8 @@
-import { createRequire } from "node:module";
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { OverlayHandle, TUI } from "@earendil-works/pi-tui";
-import {
-	isNativeUiMode,
-	runNativeQuestionnaire,
-} from "../tui-host/metis-bridges/index.ts";
+import { lazyRequireSync } from "../lazy-extension.ts";
+import { isNativeUiMode } from "../tui-host/metis-bridges/native-hook.ts";
+import { runNativeQuestionnaire } from "../tui-host/metis-bridges/questionnaire.ts";
 import type { NativeExtensionUIContext } from "../tui-host/native-ui-context.ts";
 import {
 	COLLAPSE_KEY_OFF,
@@ -177,15 +175,9 @@ export async function loadQuestionnaireSession(): Promise<SessionLoad> {
 	return { ok: true, module: mod };
 }
 
-let cachedPiTuiKeys:
-	| Pick<typeof import("@earendil-works/pi-tui"), "isKeyRelease" | "isKeyRepeat" | "matchesKey">
-	| undefined;
-function loadPiTuiKeysSync() {
-	if (!cachedPiTuiKeys) {
-		cachedPiTuiKeys = createRequire(import.meta.url)("@earendil-works/pi-tui");
-	}
-	return cachedPiTuiKeys!;
-}
+const loadPiTuiKeysSync = lazyRequireSync<
+	Pick<typeof import("@earendil-works/pi-tui"), "isKeyRelease" | "isKeyRepeat" | "matchesKey">
+>(import.meta.url, "@earendil-works/pi-tui");
 
 const collapseOwners = new WeakMap<TUI, Array<(data: string) => boolean>>();
 

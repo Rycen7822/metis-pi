@@ -8,7 +8,7 @@ import type { SubagentSession } from "../src/subagents/host/session.ts";
 import { OWNED_TOOL_SEARCH_ENTRY } from "../src/extension-paths.ts";
 import { commandChoices } from "../src/command-completions.ts";
 import { lazyModule } from "../src/lazy-extension.ts";
-import { isNativeUiMode } from "../src/tui-host/metis-bridges/index.ts";
+import { isNativeUiMode } from "../src/tui-host/metis-bridges/native-hook.ts";
 
 type SubagentUiModules = {
   subagentAttentionRenderer: (typeof import("../src/subagents/ui/rendering.ts"))["subagentAttentionRenderer"];

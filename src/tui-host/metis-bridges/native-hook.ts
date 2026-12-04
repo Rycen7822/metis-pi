@@ -51,3 +51,19 @@ export function getNativeBridgeRegistryLookup(ui: unknown): NativeBridgeRegistry
 	if (typeof candidate.get !== "function" || typeof candidate.register !== "function") return undefined;
 	return candidate as NativeBridgeRegistryLookup;
 }
+
+/** Looks up or lazily constructs and registers a bridge on the active native-ui registry. */
+export function ensureNativeBridge<T extends { id: string }>(
+	ui: unknown,
+	id: string,
+	create: () => T,
+): T | undefined {
+	const registry = getNativeBridgeRegistryLookup(ui);
+	if (!registry) return undefined;
+	let bridge = registry.get<T>(id);
+	if (!bridge) {
+		bridge = create();
+		registry.register(bridge);
+	}
+	return bridge;
+}

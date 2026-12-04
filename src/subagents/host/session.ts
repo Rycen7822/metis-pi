@@ -21,13 +21,12 @@ import type { AppearanceConfig } from "../../appearance/config.ts";
 import { requestEmbeddedPresentation } from "../../appearance/transcript/embedded.ts";
 import { installSamplingMailbox } from "./sampling.ts";
 import { readHistoryEntries } from "../../session-history.ts";
+import { ensureNativeBridge as ensureRegisteredBridge, isNativeUiMode } from "../../tui-host/metis-bridges/native-hook.ts";
 import {
   SUBAGENTS_BRIDGE_ID,
   SubagentsBridge,
-  getNativeBridgeRegistry,
-  isNativeUiMode,
   type SubagentAttentionNotice,
-} from "../../tui-host/metis-bridges/index.ts";
+} from "../../tui-host/metis-bridges/subagents.ts";
 
 const BINDING = "metis-subagent-scope",
   RECEIPT = "metis-subagent-receipt",
@@ -108,12 +107,9 @@ export class SubagentSession {
 
   private ensureNativeBridge(): SubagentsBridge | undefined {
     if (!isNativeUiMode(this.ctx)) return undefined;
-    const registry = getNativeBridgeRegistry(this.ctx.ui);
-    let bridge = registry?.get<SubagentsBridge>(SUBAGENTS_BRIDGE_ID) ?? this.nativeBridge;
-    if (!bridge) {
-      bridge = new SubagentsBridge();
-      registry?.register(bridge);
-    }
+    const bridge =
+      ensureRegisteredBridge(this.ctx.ui, SUBAGENTS_BRIDGE_ID, () => this.nativeBridge ?? new SubagentsBridge()) ??
+      (this.nativeBridge ??= new SubagentsBridge());
     this.nativeBridge = bridge;
     bridge.setController({
       viewAgent: async (agentId, after, signal) => {

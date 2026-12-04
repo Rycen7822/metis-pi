@@ -16,12 +16,11 @@ import { hasMetisHostSDK } from "../pi-sdk/host.ts";
 import {
 	BTW_BRIDGE_ID,
 	BtwBridge,
-	getNativeBridgeRegistry,
-	isNativeUiMode,
 	type BtwSideSession,
 	type BtwSideSessionEvent,
 	type BtwThreadItem,
-} from "../tui-host/metis-bridges/index.ts";
+} from "../tui-host/metis-bridges/btw.ts";
+import { ensureNativeBridge as ensureRegisteredBridge, isNativeUiMode } from "../tui-host/metis-bridges/native-hook.ts";
 
 const BTW_ENTRY_TYPE = "btw-thread-entry";
 const BTW_RESET_TYPE = "btw-thread-reset";
@@ -184,12 +183,9 @@ export default function (pi: ExtensionAPI) {
 	let nativeBridge: BtwBridge | undefined;
 
 	function ensureNativeBridge(ctx: ExtensionContext): BtwBridge {
-		const registry = getNativeBridgeRegistry(ctx.ui);
-		let bridge = registry?.get<BtwBridge>(BTW_BRIDGE_ID) ?? nativeBridge;
-		if (!bridge) {
-			bridge = new BtwBridge();
-			registry?.register(bridge);
-		}
+		const bridge =
+			ensureRegisteredBridge(ctx.ui, BTW_BRIDGE_ID, () => nativeBridge ?? new BtwBridge()) ??
+			(nativeBridge ??= new BtwBridge());
 		nativeBridge = bridge;
 		bridge.setBackend({
 			getModelLabel: () => (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),

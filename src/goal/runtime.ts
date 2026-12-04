@@ -7,7 +7,6 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { createRequire } from "node:module";
 import { StringEnum, type Api, type Model } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -44,25 +43,16 @@ import {
   GOAL_BRIDGE_ID,
   GoalBridge,
   buildGoalJudgeSummaryActionMeta,
-  getNativeBridgeRegistry,
-  isNativeUiMode,
-} from "../tui-host/metis-bridges/index.ts";
+} from "../tui-host/metis-bridges/goal.ts";
+import { ensureNativeBridge, isNativeUiMode } from "../tui-host/metis-bridges/native-hook.ts";
+import { lazyRequireSync } from "../lazy-extension.ts";
 
-let cachedGoalPiTui: Pick<typeof import("@earendil-works/pi-tui"), "Text" | "matchesKey"> | undefined;
-function loadGoalPiTuiSync() {
-  if (!cachedGoalPiTui) {
-    cachedGoalPiTui = createRequire(import.meta.url)("@earendil-works/pi-tui");
-  }
-  return cachedGoalPiTui!;
-}
-
-let cachedClickableJudgeSummary: (typeof import("./view.ts"))["ClickableJudgeSummary"] | undefined;
-function loadClickableJudgeSummarySync() {
-  if (!cachedClickableJudgeSummary) {
-    cachedClickableJudgeSummary = (createRequire(import.meta.url)("./view.ts") as typeof import("./view.ts")).ClickableJudgeSummary;
-  }
-  return cachedClickableJudgeSummary;
-}
+const loadGoalPiTuiSync = lazyRequireSync<Pick<typeof import("@earendil-works/pi-tui"), "Text" | "matchesKey">>(
+  import.meta.url,
+  "@earendil-works/pi-tui",
+);
+const loadGoalView = lazyRequireSync<typeof import("./view.ts")>(import.meta.url, "./view.ts");
+const loadClickableJudgeSummarySync = () => loadGoalView().ClickableJudgeSummary;
 
 const STATE_TYPE = "goal";
 const UI_MESSAGE_TYPE = "goal-ui";
@@ -364,12 +354,9 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
 
     function ensureNativeGoalBridge(ctx: ExtensionContext | undefined): GoalBridge | undefined {
       if (!ctx || !isNativeUiMode(ctx)) return undefined;
-      const registry = getNativeBridgeRegistry(ctx.ui);
-      let bridge = registry?.get<GoalBridge>(GOAL_BRIDGE_ID) ?? nativeGoalBridge;
-      if (!bridge) {
-        bridge = new GoalBridge();
-        registry?.register(bridge);
-      }
+      const bridge =
+        ensureNativeBridge(ctx.ui, GOAL_BRIDGE_ID, () => nativeGoalBridge ?? new GoalBridge()) ??
+        (nativeGoalBridge ??= new GoalBridge());
       nativeGoalBridge = bridge;
       bridge.setController({
         getGoalSnapshot: () => {

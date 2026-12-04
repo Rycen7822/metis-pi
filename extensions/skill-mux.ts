@@ -7,25 +7,16 @@
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createSkillAutocompleteWrapper, createSkillMux } from "../src/skills/mux.ts";
-import {
-  COMPLETION_BRIDGE_ID,
-  CompletionBridge,
-  getNativeBridgeRegistry,
-  isNativeUiMode,
-} from "../src/tui-host/metis-bridges/index.ts";
+import { COMPLETION_BRIDGE_ID, CompletionBridge } from "../src/tui-host/metis-bridges/completions.ts";
+import { ensureNativeBridge, isNativeUiMode } from "../src/tui-host/metis-bridges/native-hook.ts";
 
 export default function skillMuxExtension(pi: ExtensionAPI): void {
   const mux = createSkillMux(pi);
   pi.on("input", (event) => mux.onInput(event));
   pi.on("session_start", (_event, ctx) => {
     if (isNativeUiMode(ctx)) {
-      const registry = getNativeBridgeRegistry(ctx.ui);
-      let bridge = registry?.get<CompletionBridge>(COMPLETION_BRIDGE_ID);
-      if (!bridge && registry) {
-        bridge = new CompletionBridge();
-        registry.register(bridge);
-      }
-      bridge?.setSkillSource(() => mux.listSkills());
+      ensureNativeBridge(ctx.ui, COMPLETION_BRIDGE_ID, () => new CompletionBridge())
+        ?.setSkillSource(() => mux.listSkills());
       return;
     }
     // Fill the completion gap the host leaves: second-and-later skill tokens

@@ -6,10 +6,8 @@ import {
   rowDescription, type ScalarRow, writeScalar,
 } from "./setting-fields.ts";
 import { persistConfig } from "./config.ts";
-import {
-  isNativeUiMode,
-  openCondenseSettingsForm,
-} from "../tui-host/metis-bridges/index.ts";
+import { openCondenseSettingsForm } from "../tui-host/metis-bridges/condense-form.ts";
+import { isNativeUiMode } from "../tui-host/metis-bridges/native-hook.ts";
 import type { NativeExtensionUIContext } from "../tui-host/native-ui-context.ts";
 
 export function protectedToolsDisplay(list: string[]): string {

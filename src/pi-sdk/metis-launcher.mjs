@@ -6,7 +6,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { digest } from "./artifact.mjs";
 
-const validRelease = (value) => typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$/.test(value);
+export const validRelease = (value) =>
+	typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$/.test(value);
+
+export function releaseMetisBinName(platform = process.platform, arch = process.arch) {
+	if (platform === "win32") return arch === "x64" ? "metis.exe" : "metis.cmd";
+	return "metis";
+}
 
 export function unsupportedPlatformMessage(platform = process.platform, arch = process.arch) {
 	return `metis: standalone native TUI is only supported on linux-x64 and win32-x64 (current: ${platform}-${arch}); use 'pi' instead.`;

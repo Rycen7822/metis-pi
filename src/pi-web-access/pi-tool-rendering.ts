@@ -1,15 +1,33 @@
+import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import type { AgentToolResult, Theme, ToolRenderResultOptions } from "@earendil-works/pi-coding-agent";
-import { Box, Text } from "@earendil-works/pi-tui";
-import { toolCall } from "../presentation/components/tool-layout.ts";
 import type { ToolState } from "../presentation/terminal-text.ts";
 import { normalizeFetchContentParams, type FetchContentParams } from "./fetch-params.ts";
 import { formatSeconds } from "./media-errors.ts";
 import { buildSearchErrorPlan, type SearchErrorPlan } from "./render-search-error.ts";
 
+let cachedPiTui: typeof import("@earendil-works/pi-tui") | undefined;
+export function loadWebPiTuiSync(): typeof import("@earendil-works/pi-tui") {
+	return (cachedPiTui ??= createRequire(import.meta.url)("@earendil-works/pi-tui") as typeof import("@earendil-works/pi-tui"));
+}
+
+let cachedToolLayout: typeof import("../presentation/components/tool-layout.ts") | undefined;
+export function loadWebToolLayoutSync(): typeof import("../presentation/components/tool-layout.ts") {
+	if (!cachedToolLayout) {
+		const req = createRequire(import.meta.url);
+		const localPath = fileURLToPath(new URL("../presentation/components/tool-layout.ts", import.meta.url));
+		const distPath = fileURLToPath(new URL("../../presentation/components/tool-layout.ts", import.meta.url));
+		cachedToolLayout = req(existsSync(localPath) ? localPath : distPath) as typeof import("../presentation/components/tool-layout.ts");
+	}
+	return cachedToolLayout;
+}
+
 /** Shared collapsed/expanded renderer for an error/cancel plan produced by
  * buildSearchErrorPlan(). Used by every tool renderResult's error branch so
  * Ctrl+O (app.tools.expand) reveals diagnostics instead of a dead-end single line. */
 export function renderSearchErrorPlan(plan: SearchErrorPlan, expanded: boolean, theme: Theme) {
+	const { Box, Text } = loadWebPiTuiSync();
 	if (expanded) {
 		return new Text(plan.expanded.map((l, i) => i === 0 ? theme.fg("error", l) : theme.fg("toolOutput", l)).join("\n"), 0, 0);
 	}
@@ -25,6 +43,7 @@ export function renderSearchErrorPlan(plan: SearchErrorPlan, expanded: boolean, 
 }
 
 export function renderFetchCall(args: FetchContentParams, theme: Theme, context?: ToolState) {
+	const { toolCall } = loadWebToolLayoutSync();
 	let normalized: ReturnType<typeof normalizeFetchContentParams>;
 	try {
 		normalized = normalizeFetchContentParams(args);
@@ -70,6 +89,7 @@ export function renderFetchResult(
 	theme: Theme,
 	getSearchContentEnabled: boolean,
 ) {
+	const { Text } = loadWebPiTuiSync();
 	const details = result.details as {
 		urlCount?: number;
 		successful?: number;
