@@ -12,6 +12,13 @@ const PROTECTED_SPACE: char = '\u{F0002}';
 const NAMED_OPERATOR_START: char = '\u{F0004}';
 const NAMED_OPERATOR_END: char = '\u{F0005}';
 const NEGATIVE_SPACE: &str = "\u{0000}";
+const MAX_LATEX_DEPTH: usize = 64;
+
+fn contains_internal_sentinel(source: &str) -> bool {
+    source
+        .chars()
+        .any(|c| c == '\0' || ('\u{F0000}'..='\u{F0005}').contains(&c))
+}
 
 /// Options controlling LaTeX rendering.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -223,12 +230,15 @@ fn style_math_line(line: &str, math_style: Style, accent_style: Style) -> Vec<St
 /// Render a LaTeX math expression as terminal-friendly Unicode/2D text.
 /// Returns `None` when the expression contains unsupported or malformed syntax.
 pub fn render_latex(source: &str, options: LatexOptions) -> Option<String> {
+    if contains_internal_sentinel(source) {
+        return None;
+    }
     let mut layout_nodes = Vec::new();
-    let rendered = LatexParser::new(source, &mut layout_nodes, options.display).render()?;
+    let rendered = LatexParser::new(source, &mut layout_nodes, options.display, 0).render()?;
     if layout_nodes.is_empty() {
         return Some(rendered.replace(PROTECTED_SPACE, " "));
     }
-    let lines = render_layout(&rendered, &layout_nodes).lines;
+    let lines = render_layout(&rendered, &layout_nodes, 0)?.lines;
     let indentation = lines
         .iter()
         .filter(|line| !line.trim().is_empty())
@@ -1107,7 +1117,10 @@ fn trailing_layout_marker_index(s: &str) -> Option<usize> {
     digits.parse().ok()
 }
 
-fn render_layout(source: &str, nodes: &[LayoutNode]) -> Layout {
+fn render_layout(source: &str, nodes: &[LayoutNode], depth: usize) -> Option<Layout> {
+    if depth > MAX_LATEX_DEPTH {
+        return None;
+    }
     let mut rendered_lines: Vec<String> = Vec::new();
     let mut first_baseline = 0usize;
 
@@ -1149,8 +1162,8 @@ fn render_layout(source: &str, nodes: &[LayoutNode]) -> Layout {
 
             let node_layout = match node {
                 LayoutNode::Fraction { numerator, denominator } => {
-                    let num = render_layout(numerator, nodes);
-                    let den = render_layout(denominator, nodes);
+                    let num = render_layout(numerator, nodes, depth + 1)?;
+                    let den = render_layout(denominator, nodes, depth + 1)?;
                     let content_w = num.width.max(den.width).max(1);
                     let width = content_w + 2;
                     let mut lines = Vec::with_capacity(num.lines.len() + 1 + den.lines.len());
@@ -1187,8 +1200,14 @@ fn render_layout(source: &str, nodes: &[LayoutNode]) -> Layout {
                     }
                 }
                 LayoutNode::Script { lower, upper } => {
-                    let up = upper.as_deref().map(|s| render_layout(s, nodes));
-                    let low = lower.as_deref().map(|s| render_layout(s, nodes));
+                    let up = match upper.as_deref() {
+                        Some(s) => Some(render_layout(s, nodes, depth + 1)?),
+                        None => None,
+                    };
+                    let low = match lower.as_deref() {
+                        Some(s) => Some(render_layout(s, nodes, depth + 1)?),
+                        None => None,
+                    };
                     let width = up.as_ref().map_or(0, |l| l.width).max(low.as_ref().map_or(0, |l| l.width));
                     let mut lines = Vec::new();
                     let baseline = up.as_ref().map_or(0, |l| l.lines.len());
@@ -1245,11 +1264,11 @@ fn render_layout(source: &str, nodes: &[LayoutNode]) -> Layout {
     }
 
     let width = rendered_lines.iter().map(|l| layout_display_width(l)).max().unwrap_or(0);
-    Layout {
+    Some(Layout {
         lines: rendered_lines,
         width,
         baseline: first_baseline,
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1264,19 +1283,34 @@ struct LatexParser<'a> {
     supported: bool,
     stack_fractions: bool,
     script_depth: usize,
+    depth: usize,
 }
 
 impl<'a> LatexParser<'a> {
-    fn new(source: &'a str, layout_nodes: &'a mut Vec<LayoutNode>, display: bool) -> Self {
+    fn new(source: &'a str, layout_nodes: &'a mut Vec<LayoutNode>, display: bool, depth: usize) -> Self {
         Self {
             source,
             layout_nodes,
             display,
             pos: 0,
-            supported: true,
+            supported: depth <= MAX_LATEX_DEPTH,
             stack_fractions: true,
             script_depth: 0,
+            depth,
         }
+    }
+
+    fn enter_depth(&mut self) -> bool {
+        if self.depth >= MAX_LATEX_DEPTH {
+            self.supported = false;
+            return false;
+        }
+        self.depth += 1;
+        true
+    }
+
+    fn exit_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
     }
 
     fn peek(&self) -> Option<char> {
@@ -1298,14 +1332,21 @@ impl<'a> LatexParser<'a> {
     }
 
     fn parse_sequence(&mut self, end_char: Option<char>) -> String {
+        if !self.supported || !self.enter_depth() {
+            return String::new();
+        }
         let mut result = String::new();
-        while let Some(ch) = self.peek() {
+        while self.supported
+            && let Some(ch) = self.peek()
+        {
             if Some(ch) == end_char {
                 self.bump();
+                self.exit_depth();
                 return result;
             }
             if ch == '}' {
                 self.supported = false;
+                self.exit_depth();
                 return result;
             }
             if ch == '{' {
@@ -1378,6 +1419,7 @@ impl<'a> LatexParser<'a> {
         if end_char.is_some() {
             self.supported = false;
         }
+        self.exit_depth();
         result
     }
 
@@ -1739,10 +1781,14 @@ impl<'a> LatexParser<'a> {
     }
 
     fn parse_required_argument(&mut self, stack_fractions: bool) -> String {
+        if !self.supported || !self.enter_depth() {
+            return String::new();
+        }
         let prev = self.stack_fractions;
         self.stack_fractions = prev && stack_fractions;
         let val = self.parse_required_argument_value();
         self.stack_fractions = prev;
+        self.exit_depth();
         val
     }
 
@@ -2004,7 +2050,16 @@ impl<'a> LatexParser<'a> {
     }
 
     fn render_nested(&mut self, source: &str, stack_fractions: bool) -> String {
-        let mut nested = LatexParser::new(source, self.layout_nodes, self.display && stack_fractions);
+        if self.depth >= MAX_LATEX_DEPTH {
+            self.supported = false;
+            return source.to_string();
+        }
+        let mut nested = LatexParser::new(
+            source,
+            self.layout_nodes,
+            self.display && stack_fractions,
+            self.depth + 1,
+        );
         match nested.render() {
             Some(rendered) => rendered,
             None => {
@@ -2123,6 +2178,22 @@ mod tests {
         assert_eq!(render_latex(r"\unknowncmd{x}", LatexOptions::default()), None);
         assert_eq!(render_latex(r"\frac{1}{2", LatexOptions::default()), None);
         assert_eq!(render_latex(r"\begin{pmatrix} 1 & 2", LatexOptions::default()), None);
+    }
+
+    #[test]
+    fn rejects_pua_sentinel_injection_and_deep_recursion_without_stack_overflow() {
+        let injected = format!("\\frac{{{LAYOUT_MARKER_START}0{LAYOUT_MARKER_END}}}{{2}}");
+        assert_eq!(render_latex(&injected, LatexOptions { display: true }), None);
+        assert_eq!(render_latex("a\0b", LatexOptions::default()), None);
+
+        let deep_braces = format!("{}{}{}", "{".repeat(120), "x", "}".repeat(120));
+        assert_eq!(render_latex(&deep_braces, LatexOptions { display: true }), None);
+
+        let mut deep_frac = "x".to_string();
+        for _ in 0..80 {
+            deep_frac = format!("\\frac{{1}}{{{deep_frac}}}");
+        }
+        assert_eq!(render_latex(&deep_frac, LatexOptions { display: true }), None);
     }
 
     #[test]

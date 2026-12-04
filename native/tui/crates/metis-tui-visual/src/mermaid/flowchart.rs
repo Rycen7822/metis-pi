@@ -229,13 +229,11 @@ fn parse_flowchart(source: &str) -> Result<FlowGraph, MermaidError> {
 }
 
 fn strip_ci_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
-    if s.len() < word.len() {
+    let head = s.as_bytes().get(..word.len())?;
+    if !head.eq_ignore_ascii_case(word.as_bytes()) {
         return None;
     }
-    let (head, tail) = s.split_at(word.len());
-    if !head.eq_ignore_ascii_case(word) {
-        return None;
-    }
+    let tail = &s[word.len()..];
     if tail.is_empty() || tail.starts_with(char::is_whitespace) {
         Some(tail.trim())
     } else {

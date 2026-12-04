@@ -196,11 +196,11 @@ fn parse_sequence(source: &str) -> Result<SeqDiagram, MermaidError> {
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() < prefix.len() {
+    let head = s.as_bytes().get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix.as_bytes()) {
         return None;
     }
-    let (head, tail) = s.split_at(prefix.len());
-    head.eq_ignore_ascii_case(prefix).then_some(tail)
+    Some(&s[prefix.len()..])
 }
 
 fn parse_participant_decl(rest: &str) -> (String, Option<String>) {

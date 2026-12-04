@@ -837,14 +837,19 @@ pub fn dib_to_png(
     // Handle Windows CF_DIBV5 producers that append redundant 12-byte bitfields after V5 header.
     if header_size == 124
         && compression == BI_BITFIELDS
-        && pixel_offset + 12 + required_pixels <= dib.len()
-        && dib[pixel_offset..pixel_offset + 12] == dib[40..52]
+        && let Some(mask_end) = pixel_offset.checked_add(12)
+        && let Some(total_end) = mask_end.checked_add(required_pixels)
+        && total_end <= dib.len()
+        && dib[pixel_offset..mask_end] == dib[40..52]
     {
-        pixel_offset += 12;
+        pixel_offset = mask_end;
     }
 
+    let pixel_end = pixel_offset
+        .checked_add(required_pixels)
+        .ok_or_else(|| ClipboardError::ImageDecode("DIB pixel range overflow".to_string()))?;
     let pixel_data = dib
-        .get(pixel_offset..pixel_offset + required_pixels)
+        .get(pixel_offset..pixel_end)
         .ok_or_else(|| ClipboardError::ImageDecode("truncated DIB pixel data".to_string()))?;
 
     let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
@@ -971,6 +976,7 @@ fn extract_channel(pixel: u32, mask: u32) -> u8 {
 #[cfg(unix)]
 fn run_stdin_tool(program: &str, args: &[&str], input: &[u8], timeout: Duration) -> Result<(), ClipboardError> {
     use std::process::{Command, Stdio};
+    use std::sync::mpsc;
 
     let mut child = Command::new(program)
         .args(args)
@@ -980,22 +986,25 @@ fn run_stdin_tool(program: &str, args: &[&str], input: &[u8], timeout: Duration)
         .spawn()
         .map_err(|e| ClipboardError::Unavailable(format!("{program}: {e}")))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(input)
-            .map_err(|e| ClipboardError::Io(format!("{program} stdin: {e}")))?;
-    }
+    // Write stdin on a dedicated thread so a stalled child cannot block past `timeout`,
+    // and guarantee the child is always reaped on every error or timeout path.
+    let write_rx = if let Some(mut stdin) = child.stdin.take() {
+        let payload = input.to_vec();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = stdin.write_all(&payload).and_then(|()| stdin.flush());
+            drop(stdin);
+            let _ = tx.send(res);
+        });
+        Some(rx)
+    } else {
+        None
+    };
 
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                return if status.success() {
-                    Ok(())
-                } else {
-                    Err(ClipboardError::Unavailable(format!("{program} exited with {status}")))
-                };
-            }
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
@@ -1010,6 +1019,19 @@ fn run_stdin_tool(program: &str, args: &[&str], input: &[u8], timeout: Duration)
                 return Err(ClipboardError::Io(format!("{program} wait: {e}")));
             }
         }
+    };
+
+    if let Some(rx) = write_rx
+        && let Ok(Err(err)) = rx.recv_timeout(Duration::from_millis(50))
+        && status.success()
+    {
+        return Err(ClipboardError::Io(format!("{program} stdin: {err}")));
+    }
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(ClipboardError::Unavailable(format!("{program} exited with {status}")))
     }
 }
 
@@ -1088,7 +1110,7 @@ mod linux_backend {
     use std::process::{Child, ChildStdin, Command, Stdio};
     use std::sync::mpsc;
 
-    const WSL_WARM_PS_SCRIPT: &str = r#"
+    pub(super) const WSL_WARM_PS_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
 try {
   Add-Type -AssemblyName System.Windows.Forms
@@ -1097,9 +1119,14 @@ try {
   while ($null -ne ($line = [Console]::ReadLine())) {
     $text = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line))
     if ($text.Length -eq 0) {
-      [System.Windows.Forms.Clipboard]::Clear()
+      $cleared = $false
+      for ($i = 0; $i -lt 10; $i++) {
+        try { [System.Windows.Forms.Clipboard]::Clear(); $cleared = $true; break }
+        catch { Start-Sleep -Milliseconds 5 }
+      }
+      if (-not $cleared) { throw 'clipboard clear failed' }
     } else {
-      [System.Windows.Forms.Clipboard]::SetText($text, [System.Windows.Forms.TextDataFormat]::UnicodeText)
+      [System.Windows.Forms.Clipboard]::SetDataObject($text, $true, 10, 5)
     }
     [Console]::Out.Write('K')
     [Console]::Out.Flush()
@@ -1108,6 +1135,16 @@ try {
   exit 1
 }
 "#;
+
+    pub(super) const WSL_IMAGE_PASTE_PS_SCRIPT: &str = "\
+$ErrorActionPreference = 'Stop'; \
+Add-Type -AssemblyName System.Drawing; \
+Add-Type -AssemblyName System.Windows.Forms; \
+$img = [System.Windows.Forms.Clipboard]::GetImage(); \
+if ($null -eq $img) { exit 1 }; \
+$ms = New-Object System.IO.MemoryStream; \
+$img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); \
+$ms.WriteTo([Console]::OpenStandardOutput())";
 
     /// Reusable warmed Windows PowerShell STA clipboard writer for fast WSL copies.
     pub(super) struct WslClipboardBridge {
@@ -1263,14 +1300,28 @@ try {
         env: &ClipboardEnv,
         limits: &ImageDecodeLimits,
     ) -> Result<(Vec<u8>, ImageDimensions), ClipboardError> {
+        // Match `route_copy_with` and `read_text`: prioritize Windows host clipboard on WSL
+        // (unless X11 is forwarded over SSH), falling through cleanly to Wayland/X11 if absent.
+        if env.is_wsl
+            && !(env.is_ssh && env.has_x11)
+            && let Ok(data) = run_stdout_tool(
+                "powershell.exe",
+                &["-NoProfile", "-NonInteractive", "-STA", "-Command", WSL_IMAGE_PASTE_PS_SCRIPT],
+                Duration::from_secs(5),
+            )
+            && let Ok((_, dims)) = validate_image_budget(&data, Some(ImageFormatKind::Png), limits)
+        {
+            return Ok((data, dims));
+        }
         if env.has_wayland
             && let Ok(types_raw) = run_stdout_tool("wl-paste", &["--list-types"], Duration::from_secs(2))
         {
             let types = String::from_utf8_lossy(&types_raw);
-            if let Some((mime, fmt)) = pick_image_mime(&types) {
-                let data = run_stdout_tool("wl-paste", &["--type", mime], Duration::from_secs(4))?;
-                return transcode_to_png(&data, Some(fmt), limits)
-                    .map_err(|e| ClipboardError::ImageDecode(e.to_string()));
+            if let Some((mime, fmt)) = pick_image_mime(&types)
+                && let Ok(data) = run_stdout_tool("wl-paste", &["--type", mime], Duration::from_secs(4))
+                && let Ok(result) = transcode_to_png(&data, Some(fmt), limits)
+            {
+                return Ok(result);
             }
         }
         if env.has_x11
@@ -1281,29 +1332,16 @@ try {
             )
         {
             let targets = String::from_utf8_lossy(&targets_raw);
-            if let Some((mime, fmt)) = pick_image_mime(&targets) {
-                let data = run_stdout_tool(
+            if let Some((mime, fmt)) = pick_image_mime(&targets)
+                && let Ok(data) = run_stdout_tool(
                     "xclip",
                     &["-selection", "clipboard", "-t", mime, "-o"],
                     Duration::from_secs(4),
-                )?;
-                return transcode_to_png(&data, Some(fmt), limits)
-                    .map_err(|e| ClipboardError::ImageDecode(e.to_string()));
+                )
+                && let Ok(result) = transcode_to_png(&data, Some(fmt), limits)
+            {
+                return Ok(result);
             }
-        }
-        if env.is_wsl {
-            let script = "$img = Get-Clipboard -Format Image; if ($null -eq $img) { exit 1 }; \
-                          $ms = New-Object System.IO.MemoryStream; \
-                          $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); \
-                          $ms.WriteTo([Console]::OpenStandardOutput())";
-            let data = run_stdout_tool(
-                "powershell.exe",
-                &["-NoProfile", "-NonInteractive", "-Command", script],
-                Duration::from_secs(5),
-            )?;
-            let (_, dims) = validate_image_budget(&data, Some(ImageFormatKind::Png), limits)
-                .map_err(|e| ClipboardError::ImageDecode(e.to_string()))?;
-            return Ok((data, dims));
         }
         Err(ClipboardError::NoContent)
     }
@@ -1774,5 +1812,41 @@ mod tests {
         assert_eq!(prepare_clip_exe_input("abc").as_deref(), Some("abc"));
         assert_eq!(prepare_clip_exe_input("a\nb"), None);
         assert_eq!(prepare_clip_exe_input("你好"), None);
+    }
+
+    #[test]
+    fn dib_rejects_forged_huge_clr_used_without_overflow() {
+        let mut dib = vec![0u8; 124 + 16];
+        dib[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&BI_BITFIELDS.to_le_bytes());
+        dib[32..36].copy_from_slice(&u32::MAX.to_le_bytes()); // huge forged clr_used
+        assert!(dib_to_png(&dib, &ImageDecodeLimits::default()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_stdin_tool_bounds_stalled_writes_and_reaps_failing_child() {
+        // Immediate exit with EPIPE on large write returns cleanly without hanging or leaking zombie.
+        let big = vec![b'x'; 256 * 1024];
+        let err = run_stdin_tool("false", &[], &big, Duration::from_secs(1)).unwrap_err();
+        assert!(matches!(err, ClipboardError::Unavailable(_)), "{err:?}");
+
+        // Stalled child that ignores stdin is killed and reaped right at timeout.
+        let start = Instant::now();
+        let err2 = run_stdin_tool("sleep", &["5"], &big, Duration::from_millis(80)).unwrap_err();
+        assert!(matches!(err2, ClipboardError::Unavailable(_)), "{err2:?}");
+        assert!(start.elapsed() < Duration::from_secs(2), "timeout took too long: {:?}", start.elapsed());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wsl_powershell_scripts_include_retry_and_system_drawing() {
+        assert!(linux_backend::WSL_WARM_PS_SCRIPT.contains("SetDataObject($text, $true, 10, 5)"));
+        assert!(linux_backend::WSL_IMAGE_PASTE_PS_SCRIPT.contains("Add-Type -AssemblyName System.Drawing"));
+        assert!(linux_backend::WSL_IMAGE_PASTE_PS_SCRIPT.contains("Add-Type -AssemblyName System.Windows.Forms"));
     }
 }

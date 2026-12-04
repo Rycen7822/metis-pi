@@ -489,4 +489,25 @@ erDiagram
         assert!(narrow_copy.contains("Alpha[First Step] --> Beta[Second Step]"), "{narrow_copy:?}");
         assert!(!narrow_copy.contains("Mermaid diagram not"), "warning leaked into copy: {narrow_copy:?}");
     }
+
+    #[test]
+    fn non_ascii_cjk_node_and_participant_ids_never_panic_on_utf8_boundaries() {
+        // 3-byte UTF-8 CJK IDs hit byte lengths 5/6/8/9 in keyword checks (class/style/note /title /etc.).
+        let flow = "flowchart LR\n用户[客户端] -->|请求| 服务[后端]\n服务 -->|响应| 数据库\n";
+        let f_art = render_mermaid(flow, &MermaidConfig::default()).unwrap();
+        let f_txt = f_art.plain.join("\n");
+        assert!(f_txt.contains("客户端") && f_txt.contains("后端") && f_txt.contains("数据库"), "{f_txt}");
+        assert!(f_art.warnings.is_empty(), "{:?}", f_art.warnings);
+
+        let seq = "sequenceDiagram\n用户->>服务: 测试请求\n服务-->>用户: 返回成功\n";
+        let s_art = render_mermaid(seq, &MermaidConfig::default()).unwrap();
+        let s_txt = s_art.plain.join("\n");
+        assert!(s_txt.contains("用户") && s_txt.contains("服务") && s_txt.contains("测试请求"), "{s_txt}");
+        assert!(s_art.warnings.is_empty(), "{:?}", s_art.warnings);
+
+        let st = "stateDiagram-v2\n[*] --> 空闲\n空闲 --> 运行 : 启动\n";
+        let st_art = render_mermaid(st, &MermaidConfig::default()).unwrap();
+        let st_txt = st_art.plain.join("\n");
+        assert!(st_txt.contains("空闲") && st_txt.contains("运行") && st_txt.contains("启动"), "{st_txt}");
+    }
 }

@@ -10,8 +10,8 @@ use std::io::Cursor;
 use base64::Engine as _;
 use image::{ImageFormat, ImageReader, Limits};
 use metis_tui_render::{
-    CellBuffer, CopySpanKind, KittyImageSlot, Rect, RowBreakKind, StyledRow, StyledSpan, Theme,
-    ThemeToken, sanitize_osc8_url,
+    CellBuffer, CopySpanKind, KittyImageSlot, Rect, RowBreakKind, SanitizeMode, StyledRow,
+    StyledSpan, Theme, ThemeToken, sanitize_osc8_url, sanitize_untrusted,
 };
 
 /// Maximum valid Kitty graphics image ID (`i32::MAX` for Konsole compatibility).
@@ -1101,16 +1101,20 @@ pub fn format_image_fallback(
     osc8_hyperlinks: bool,
     home_dir: Option<&str>,
 ) -> String {
+    let clean_mime_owned = sanitize_untrusted(mime_type, SanitizeMode::SingleLine);
+    let clean_mime = clean_mime_owned.trim();
     let mut parts: Vec<String> = Vec::with_capacity(3);
     if let Some(name) = filename {
-        let display = shorten_home_path(name, home_dir);
+        let shortened = shorten_home_path(name, home_dir);
+        let display_owned = sanitize_untrusted(&shortened, SanitizeMode::SingleLine);
+        let display = display_owned.trim();
         if osc8_hyperlinks && let Some(url) = path_to_file_url(name) {
-            parts.push(format_osc8_hyperlink(&display, &url));
+            parts.push(format_osc8_hyperlink(display, &url));
         } else {
-            parts.push(display);
+            parts.push(display.to_string());
         }
     }
-    parts.push(format!("[{mime_type}]"));
+    parts.push(format!("[{clean_mime}]"));
     if let Some(d) = dims {
         parts.push(format!("{}x{}", d.width_px, d.height_px));
     }
@@ -1126,6 +1130,8 @@ pub fn image_fallback_row(
     home_dir: Option<&str>,
     theme: &Theme,
 ) -> StyledRow {
+    let clean_mime_owned = sanitize_untrusted(mime_type, SanitizeMode::SingleLine);
+    let clean_mime = clean_mime_owned.trim();
     let muted = theme.fg(ThemeToken::Muted);
     let link_style = theme.fg(ThemeToken::MdLink).underline();
     let mut parts: Vec<(StyledSpan, CopySpanKind)> = Vec::new();
@@ -1134,7 +1140,10 @@ pub fn image_fallback_row(
         CopySpanKind::Literal("[Image: ".to_string()),
     ));
     if let Some(name) = filename {
-        let display = shorten_home_path(name, home_dir);
+        let shortened = shorten_home_path(name, home_dir);
+        let display = sanitize_untrusted(&shortened, SanitizeMode::SingleLine)
+            .trim()
+            .to_string();
         let span = if osc8_hyperlinks && let Some(url) = path_to_file_url(name) {
             StyledSpan::with_hyperlink(display.clone(), link_style, url)
         } else {
@@ -1143,7 +1152,7 @@ pub fn image_fallback_row(
         parts.push((span, CopySpanKind::Literal(display)));
         parts.push((StyledSpan::new(" ", muted), CopySpanKind::Literal(" ".to_string())));
     }
-    let mut tail = format!("[{mime_type}]");
+    let mut tail = format!("[{clean_mime}]");
     if let Some(d) = dims {
         tail.push_str(&format!(" {}x{}", d.width_px, d.height_px));
     }
@@ -1346,5 +1355,29 @@ mod tests {
         );
         assert!(fb.contains("\x1b]8;;file:///home/alice/my%20pic.png\x1b\\~/my pic.png\x1b]8;;\x1b\\"));
         assert!(fb.contains("[image/png] 640x480"));
+    }
+
+    #[test]
+    fn image_fallback_sanitizes_untrusted_escapes_in_filename_and_mime() {
+        let evil_name = "/tmp/pic\x1b[31m\x1b]0;pwn\x07\n.png";
+        let evil_mime = "image/png\x1b[2J\x07";
+
+        let plain = format_image_fallback(evil_mime, None, Some(evil_name), false, None);
+        assert!(!plain.contains('\x1b') && !plain.contains('\x07') && !plain.contains('\n'), "{plain:?}");
+        assert!(plain.contains("/tmp/pic") && plain.contains("[image/png]"), "{plain:?}");
+
+        let linked = format_image_fallback(evil_mime, None, Some(evil_name), true, None);
+        // Only the two OSC 8 delimiters may contain ESC; no CSI/BEL/title injection survives.
+        assert!(!linked.contains("\x1b[31m") && !linked.contains("\x1b[2J") && !linked.contains('\x07'), "{linked:?}");
+
+        let theme = Theme::metis_default();
+        let row = image_fallback_row(evil_mime, None, Some(evil_name), true, None, &theme);
+        let row_plain = row.plain_text();
+        assert!(!row_plain.contains('\x1b') && !row_plain.contains('\x07'), "{row_plain:?}");
+        for cs in &row.copy_spans {
+            if let CopySpanKind::Literal(lit) = &cs.kind {
+                assert!(!lit.contains('\x1b') && !lit.contains('\x07'), "{lit:?}");
+            }
+        }
     }
 }
