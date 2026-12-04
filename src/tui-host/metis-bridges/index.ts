@@ -42,3 +42,43 @@ export {
 	runNativeQuestionnaire,
 	type BuildQuestionnaireDecisionOptions,
 } from "./questionnaire.ts";
+export {
+	BTW_BRIDGE_ID,
+	BTW_ENTRY_TYPE,
+	BTW_RESET_TYPE,
+	BTW_VIEW_ID,
+	BtwBridge,
+	type BtwBridgeBackend,
+	type BtwSideSession,
+	type BtwSideSessionEvent,
+	type BtwThreadItem,
+	type BtwViewState,
+} from "./btw.ts";
+export {
+	GOAL_BRIDGE_ID,
+	GOAL_JUDGE_SUMMARY_TARGET,
+	GOAL_JUDGE_VIEW_ID,
+	GOAL_VIEW_ID,
+	GoalBridge,
+	buildGoalJudgeSummaryActionMeta,
+	type ActiveGoalOpHandle,
+	type GoalBridgeController,
+	type GoalJudgeSummaryActionMeta,
+	type GoalJudgeTurnViewItem,
+	type GoalJudgeViewState,
+	type GoalSnapshotSummary,
+	type GoalViewState,
+} from "./goal.ts";
+export {
+	SUBAGENTS_BRIDGE_ID,
+	SUBAGENTS_RECOVERY_STATUS_KEY,
+	SUBAGENTS_VIEW_ID,
+	SUBAGENTS_WIDGET_KEY,
+	SubagentsBridge,
+	type SubagentAttentionNotice,
+	type SubagentInspectionDelta,
+	type SubagentInspectionState,
+	type SubagentTreeNode,
+	type SubagentsBridgeController,
+	type SubagentsViewState,
+} from "./subagents.ts";
