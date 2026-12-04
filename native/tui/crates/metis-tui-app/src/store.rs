@@ -2,12 +2,18 @@
 //! session lifecycle epochs, chrome indicators, and modal/overlay side effects.
 
 use std::collections::VecDeque;
+use std::time::Instant;
 
 use metis_tui_protocol::{
     BootDecisionPayload, CompletionResultPayload, DecisionClosePayload, DecisionOpenPayload,
     EditorReadTextPayload, EditorSetTextPayload, HistoryViewKind, Lane, Message, NotifyLevel,
-    TurnAckPayload, ViewClosePayload, ViewOpenPayload, ViewStatePatchPayload, WidgetPlacement,
-    WireEnvelope, WireLimits,
+    ResponsePayload, TreeChildrenResultPayload, TurnAckPayload, ViewClosePayload, ViewOpenPayload,
+    ViewStatePatchPayload, WidgetPlacement, WireEnvelope, WireLimits,
+};
+use metis_tui_widgets::{
+    ActivityPhase, CodexFooter, CodexHeader, ContextUsageDisplay, ContextUsageSource,
+    ExtensionStatus, FooterSnapshot, GitChangeSummary, OutputSpeedTracker, ThinkingDisplayMode,
+    WorkingIndicator, WorkingSnapshot,
 };
 
 use crate::history::{DocStore, EntryKind, PageApplyOutcome};
@@ -80,6 +86,9 @@ pub enum StoreEffect {
     SetEditorText(EditorSetTextPayload),
     ApplyCompletionResult(CompletionResultPayload),
     HandleTurnAck { request_id: Option<String>, ack: TurnAckPayload },
+    HandleResponse { response: ResponsePayload },
+    HandleTreeChildren(TreeChildrenResultPayload),
+    RefreshGitChanges,
     SetTerminalTitle(String),
 }
 
@@ -95,6 +104,14 @@ pub struct AppStore {
     pub pending_steering: Vec<String>,
     pub pending_follow_up: Vec<String>,
     pub working: WorkingState,
+    pub working_indicator: WorkingIndicator,
+    pub header: CodexHeader,
+    pub footer: CodexFooter,
+    pub footer_snapshot: FooterSnapshot,
+    pub speed_tracker: OutputSpeedTracker,
+    pub run_started_at: Option<Instant>,
+    pub active_tools: Vec<String>,
+    pub streamed_output_chars: u64,
     pub statuses: Vec<(String, String)>,
     pub widgets_above: Vec<(String, Vec<String>)>,
     pub widgets_below: Vec<(String, Vec<String>)>,
@@ -102,6 +119,7 @@ pub struct AppStore {
     pub title: Option<String>,
     pub tools_expanded: bool,
     pub thinking_visible: bool,
+    pub thinking_mode: ThinkingDisplayMode,
     pub last_cache_notice: Option<String>,
     pub graceful_shutdown_seen: bool,
 }
@@ -124,6 +142,18 @@ impl AppStore {
             pending_steering: Vec::new(),
             pending_follow_up: Vec::new(),
             working: WorkingState::default(),
+            working_indicator: WorkingIndicator::new(),
+            header: CodexHeader {
+                pi_version: "1.8.0".to_string(),
+                metis_version: env!("CARGO_PKG_VERSION").to_string(),
+                ..CodexHeader::default()
+            },
+            footer: CodexFooter::default(),
+            footer_snapshot: FooterSnapshot::default(),
+            speed_tracker: OutputSpeedTracker::default(),
+            run_started_at: None,
+            active_tools: Vec::new(),
+            streamed_output_chars: 0,
             statuses: Vec::new(),
             widgets_above: Vec::new(),
             widgets_below: Vec::new(),
@@ -131,9 +161,79 @@ impl AppStore {
             title: None,
             tools_expanded: false,
             thinking_visible: false,
+            thinking_mode: ThinkingDisplayMode::Hidden,
             last_cache_notice: None,
             graceful_shutdown_seen: false,
         }
+    }
+
+    pub fn set_cwd(&mut self, cwd: &str, git: Option<GitChangeSummary>) {
+        self.header.cwd = cwd.to_string();
+        self.footer_snapshot.cwd = cwd.to_string();
+        if let Some(g) = git {
+            self.header.git = Some(g.clone());
+            self.footer_snapshot.git = Some(g);
+        }
+    }
+
+    pub fn set_git_summary(&mut self, git: GitChangeSummary) {
+        self.header.git = Some(git.clone());
+        self.footer_snapshot.git = Some(git);
+    }
+
+    pub fn set_model_info(
+        &mut self,
+        provider: Option<String>,
+        model_id: Option<String>,
+        routed_model_id: Option<String>,
+        is_subscription: bool,
+    ) {
+        self.header.model_id = model_id.clone();
+        self.header.routed_model_id = routed_model_id.clone();
+        self.header.is_subscription = is_subscription;
+        self.footer_snapshot.provider = provider;
+        self.footer_snapshot.model_id = model_id;
+        self.footer_snapshot.routed_model_id = routed_model_id;
+        self.footer_snapshot.is_subscription = is_subscription;
+    }
+
+    pub fn set_thinking_level(&mut self, level: Option<String>) {
+        self.header.thinking_level = level.clone();
+        self.footer_snapshot.thinking_level = level;
+    }
+
+    pub fn set_session_name(&mut self, name: Option<String>) {
+        self.header.session_name = name.clone();
+        self.footer_snapshot.session_name = name;
+    }
+
+    pub fn set_context_usage(&mut self, tokens: Option<u64>, context_window: u64, percent: Option<f64>) {
+        self.footer_snapshot.context_usage = Some(ContextUsageDisplay {
+            tokens,
+            context_window,
+            percent,
+            source: ContextUsageSource::Live,
+        });
+    }
+
+    pub fn sync_working_elapsed(&mut self, now: Instant) {
+        if let Some(started) = self.run_started_at {
+            self.working_indicator.snapshot.elapsed_ms = now.saturating_duration_since(started).as_millis() as u64;
+        }
+        self.working_indicator.snapshot.active_tool_first = self.active_tools.first().cloned();
+        self.working_indicator.snapshot.active_tool_count = self.active_tools.len();
+        self.working_indicator.snapshot.tokens_per_sec = self.speed_tracker.sample().map(|s| s.tokens_per_sec);
+    }
+
+    fn sync_footer_statuses(&mut self) {
+        self.footer_snapshot.extension_statuses = self
+            .statuses
+            .iter()
+            .map(|(k, v)| ExtensionStatus {
+                key: k.clone(),
+                text: v.clone(),
+            })
+            .collect();
     }
 
     pub fn push_notification(&mut self, level: NotifyLevel, message: impl Into<String>) {
@@ -153,13 +253,26 @@ impl AppStore {
 
     pub fn toggle_thinking_visible(&mut self) -> bool {
         self.thinking_visible = !self.thinking_visible;
+        self.thinking_mode = if self.thinking_visible {
+            ThinkingDisplayMode::Expanded
+        } else {
+            ThinkingDisplayMode::Hidden
+        };
         self.thinking_visible
     }
 
-    pub fn advance_working_animation(&mut self) {
+    pub fn cycle_thinking_mode(&mut self) -> ThinkingDisplayMode {
+        self.thinking_mode = self.thinking_mode.cycle();
+        self.thinking_visible = self.thinking_mode == ThinkingDisplayMode::Expanded;
+        self.thinking_mode
+    }
+
+    pub fn advance_working_animation(&mut self, now: Instant) -> bool {
+        self.sync_working_elapsed(now);
         if self.active_run_id.is_some() || self.working.visible {
             self.working.frame = self.working.frame.wrapping_add(1);
         }
+        self.working_indicator.tick()
     }
 
     /// Transition into disconnected read-only copyable mode on unexpected host EOF.
@@ -168,6 +281,9 @@ impl AppStore {
         self.stopping_run = false;
         self.working.visible = false;
         self.working.message = None;
+        self.run_started_at = None;
+        self.active_tools.clear();
+        self.working_indicator.set_snapshot(WorkingSnapshot::default());
         self.connection = ConnectionState::Disconnected { reason, diagnostics };
         self.push_notification(
             NotifyLevel::Error,
@@ -254,6 +370,9 @@ impl AppStore {
             Message::BodyPartResult(part) => {
                 self.doc.apply_body_part(part);
             }
+            Message::TreeChildrenResult(tree) => {
+                effects.push(StoreEffect::HandleTreeChildren(tree));
+            }
             Message::RunStarted(p) => {
                 // Reject stale RunStarted from a previous session after SessionReplaced (#55.5).
                 if let Some(snap) = self.doc.snapshot()
@@ -261,21 +380,62 @@ impl AppStore {
                 {
                     return effects;
                 }
+                let now = Instant::now();
                 self.active_run_id = Some(p.run_id);
                 self.stopping_run = false;
                 self.working.visible = true;
+                self.run_started_at = Some(now);
+                self.streamed_output_chars = 0;
+                self.active_tools.clear();
+                self.working_indicator.set_snapshot(WorkingSnapshot {
+                    active: true,
+                    phase: ActivityPhase::Working,
+                    ..WorkingSnapshot::default()
+                });
             }
             Message::BlockDelta(p) => {
+                let delta_chars = p.delta.chars().count() as u64;
+                let is_thinking = p.block_kind == "thinking";
+                self.streamed_output_chars = self.streamed_output_chars.saturating_add(delta_chars);
+                let est_tokens = self.streamed_output_chars / 4;
+                if let Some(started) = self.run_started_at {
+                    let elapsed_ms = Instant::now().saturating_duration_since(started).as_millis() as u64;
+                    if est_tokens > 0 {
+                        self.speed_tracker.record(elapsed_ms, est_tokens);
+                    }
+                    self.working_indicator.snapshot.elapsed_ms = elapsed_ms;
+                }
+                self.working_indicator.snapshot.phase = if is_thinking {
+                    ActivityPhase::Working
+                } else {
+                    ActivityPhase::Writing
+                };
+                self.working_indicator.snapshot.thinking_open = is_thinking;
+                self.working_indicator.snapshot.output_tokens = est_tokens;
+                self.working_indicator.snapshot.tokens_per_sec =
+                    self.speed_tracker.sample().map(|s| s.tokens_per_sec);
+                self.footer_snapshot.speed = self.speed_tracker.sample();
                 self.doc.apply_block_delta(p);
             }
             Message::ToolStarted(p) => {
+                if !self.active_tools.iter().any(|t| t == &p.tool_name) {
+                    self.active_tools.push(p.tool_name.clone());
+                }
+                self.working_indicator.snapshot.active_tool_first = self.active_tools.first().cloned();
+                self.working_indicator.snapshot.active_tool_count = self.active_tools.len();
                 self.doc.apply_tool_started(p);
             }
             Message::ToolPreview(p) => {
                 self.doc.apply_tool_preview(p);
             }
             Message::ToolFinished(p) => {
+                if let Some(pos) = self.active_tools.iter().position(|t| t == &p.tool_name) {
+                    self.active_tools.remove(pos);
+                }
+                self.working_indicator.snapshot.active_tool_first = self.active_tools.first().cloned();
+                self.working_indicator.snapshot.active_tool_count = self.active_tools.len();
                 self.doc.apply_tool_finished(p);
+                effects.push(StoreEffect::RefreshGitChanges);
             }
             Message::EntryLink(p) => {
                 self.doc.apply_entry_link(p);
@@ -286,7 +446,20 @@ impl AppStore {
                 }
                 self.stopping_run = false;
                 self.working.visible = false;
+                if let Some(started) = self.run_started_at.take() {
+                    let elapsed_ms = Instant::now().saturating_duration_since(started).as_millis() as u64;
+                    let est_tokens = self.streamed_output_chars / 4;
+                    self.speed_tracker.record_completed(est_tokens, elapsed_ms);
+                    self.footer_snapshot.speed = self.speed_tracker.sample();
+                    self.footer_snapshot.session_output_tokens = self
+                        .footer_snapshot
+                        .session_output_tokens
+                        .saturating_add(est_tokens);
+                }
+                self.active_tools.clear();
+                self.working_indicator.set_snapshot(WorkingSnapshot::default());
                 self.doc.mark_live_settled();
+                effects.push(StoreEffect::RefreshGitChanges);
                 if let Some(err) = p.error {
                     self.push_notification(NotifyLevel::Error, err);
                 } else if p.aborted {
@@ -376,6 +549,7 @@ impl AppStore {
             }
             Message::Status(p) => {
                 upsert_keyed(&mut self.statuses, p.key, p.text);
+                self.sync_footer_statuses();
             }
             Message::Widget(p) => {
                 let target = match p.placement {
@@ -387,11 +561,24 @@ impl AppStore {
             Message::Working(p) => {
                 self.working.visible = p.visible;
                 if p.message.is_some() {
-                    self.working.message = p.message;
+                    self.working.message = p.message.clone();
                 }
                 if p.hidden_thinking_label.is_some() {
                     self.working.hidden_thinking_label = p.hidden_thinking_label;
                 }
+                let mut snap = self.working_indicator.snapshot.clone();
+                snap.active = p.visible || self.active_run_id.is_some();
+                if let Some(msg) = p.message.as_deref() {
+                    let lower = msg.to_ascii_lowercase();
+                    if lower.contains("waiting") || lower.contains("input") {
+                        snap.phase = ActivityPhase::WaitingForInput;
+                    } else if lower.contains("writing") {
+                        snap.phase = ActivityPhase::Writing;
+                    } else {
+                        snap.phase = ActivityPhase::Working;
+                    }
+                }
+                self.working_indicator.set_snapshot(snap);
             }
             Message::Title(p) => {
                 self.title = Some(p.title.clone());
@@ -405,10 +592,11 @@ impl AppStore {
             }
             Message::Response(resp) => {
                 if !resp.ok
-                    && let Some(err) = resp.error
+                    && let Some(err) = &resp.error
                 {
                     self.push_notification(NotifyLevel::Error, format!("{}: {}", err.code, err.message));
                 }
+                effects.push(StoreEffect::HandleResponse { response: resp });
             }
             _ => {}
         }

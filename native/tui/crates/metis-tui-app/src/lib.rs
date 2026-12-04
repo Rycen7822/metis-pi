@@ -5,6 +5,7 @@ pub mod backend;
 pub mod cli;
 pub mod composer;
 pub mod history;
+pub mod input_bridge;
 pub mod ipc;
 pub mod layout;
 pub mod modals;

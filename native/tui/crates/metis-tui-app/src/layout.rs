@@ -19,13 +19,12 @@ fn truncate_to_width(text: &str, max_width: usize) -> String {
 }
 
 use crate::composer::{AutocompleteMenu, Composer};
-use crate::history::RenderedTranscriptView;
+use crate::history::{ClickableTranscriptCard, RenderedTranscriptView};
 use crate::modals::{BootDecisionModal, DecisionModal, LoginModal, ModalStack, NativeOverlayView};
 use crate::store::{AppStore, ConnectionState};
 
 const MAX_COMPOSER_VISIBLE_LINES: u16 = 8;
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
-const SPINNER_FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// Scrollbar visibility policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -185,6 +184,7 @@ pub struct RenderedFrame {
     pub transcript_rows: Vec<StyledRow>,
     pub visible_entry_range: std::ops::Range<usize>,
     pub total_transcript_rows: usize,
+    pub clickable_cards: Vec<ClickableTranscriptCard>,
     pub kitty_deletions: String,
 }
 
@@ -218,11 +218,27 @@ pub fn render_fullscreen_frame(
     let composer_text_h = (comp_lines.len() as u16).clamp(1, MAX_COMPOSER_VISIBLE_LINES);
     let composer_box_h = composer_text_h + 2; // top + bottom borders
 
+    // Sync CodexHeader/CodexFooter snapshots with latest cwd & connection status.
+    if store.header.cwd.is_empty() {
+        store.header.cwd = cwd_display.to_string();
+    }
+    if store.footer_snapshot.cwd.is_empty() {
+        store.footer_snapshot.cwd = cwd_display.to_string();
+    }
+    let footer_snapshot = build_effective_footer_snapshot(store);
+    let footer_h: u16 = (store
+        .footer
+        .render_rows_at(&footer_snapshot, content_x, 0, usize::from(content_w), theme)
+        .len() as u16)
+        .clamp(1, 4);
+
     let disconnected_h: u16 = u16::from(store.connection.is_disconnected());
     let toast_h: u16 = u16::from(!store.notifications.is_empty());
     let queue_h: u16 = u16::from(!store.pending_steering.is_empty() || !store.pending_follow_up.is_empty());
     let attach_h: u16 = u16::from(!composer.attached_images().is_empty());
-    let working_h: u16 = u16::from(store.active_run_id.is_some() || store.working.visible);
+    let working_h: u16 = u16::from(
+        store.active_run_id.is_some() || store.working.visible || store.working_indicator.snapshot.active,
+    );
     let above_widget_h: u16 = store
         .widgets_above
         .iter()
@@ -235,7 +251,6 @@ pub fn render_fullscreen_frame(
         .map(|(_, lines)| lines.len() as u16)
         .sum::<u16>()
         .min(3);
-    let footer_h: u16 = 1;
 
     let raw_dock_h = disconnected_h
         + toast_h
@@ -253,27 +268,34 @@ pub fn render_fullscreen_frame(
     let reserve_scrollbar = cfg.scrollbar != ScrollbarMode::Never && content_w > 12;
     let transcript_w = if reserve_scrollbar { content_w - 1 } else { content_w };
 
-    // Build transcript viewport once (we adjust 1 row if sticky prompt header is shown).
+    // Build transcript viewport once (we adjust top rows for sticky prompt header or CodexHeader).
     let pinned = HashSet::new();
+    let header_rows = store.header.render_rows(usize::from(content_w), theme);
     let tentative_view = store.doc.build_viewport(
         transcript_w,
         usize::from(upper_h.max(1)),
         theme,
         store.tools_expanded,
-        store.thinking_visible,
+        store.thinking_mode,
         &pinned,
     );
     let has_sticky = tentative_view.sticky_prompt.is_some() && upper_h >= 3;
-    let sticky_h = u16::from(has_sticky);
-    let transcript_h = upper_h.saturating_sub(sticky_h);
+    let top_chrome_h: u16 = if has_sticky {
+        1
+    } else if !header_rows.is_empty() && upper_h >= (header_rows.len() as u16 + 3) {
+        header_rows.len() as u16
+    } else {
+        0
+    };
+    let transcript_h = upper_h.saturating_sub(top_chrome_h);
 
-    let view: RenderedTranscriptView = if has_sticky {
+    let view: RenderedTranscriptView = if top_chrome_h > 0 {
         store.doc.build_viewport(
             transcript_w,
             usize::from(transcript_h.max(1)),
             theme,
             store.tools_expanded,
-            store.thinking_visible,
+            store.thinking_mode,
             &pinned,
         )
     } else {
@@ -289,21 +311,21 @@ pub fn render_fullscreen_frame(
         }
     };
 
-    let sticky_header = Rect::new(content_x, 0, content_w, sticky_h);
+    let sticky_header = Rect::new(content_x, 0, content_w, top_chrome_h);
     let transcript = Rect::new(
         content_x,
-        sticky_h,
+        top_chrome_h,
         if show_scrollbar { content_w - 1 } else { content_w },
         transcript_h,
     );
     let scrollbar = if show_scrollbar {
-        Rect::new(transcript.right(), sticky_h, 1, transcript_h)
+        Rect::new(transcript.right(), top_chrome_h, 1, transcript_h)
     } else {
-        Rect::new(transcript.right(), sticky_h, 0, transcript_h)
+        Rect::new(transcript.right(), top_chrome_h, 0, transcript_h)
     };
     let dock = Rect::new(content_x, upper_h, content_w, dock_h);
 
-    // 1. Sticky prompt header.
+    // 1. Sticky prompt header or CodexHeader at top of viewport.
     if has_sticky
         && let Some(prompt) = &view.sticky_prompt
     {
@@ -312,6 +334,8 @@ pub fn render_fullscreen_frame(
         buf.fill_rect(sticky_header, ' ', style);
         let label = format!("› {}", truncate_to_width(prompt, usize::from(content_w.saturating_sub(4))));
         buf.write_str(sticky_header.x + 1, sticky_header.y, sticky_header.right(), &label, style, None);
+    } else if top_chrome_h > 0 {
+        let _ = store.header.render(&mut buf, sticky_header, theme);
     }
 
     // 2. Transcript rows + selection highlight.
@@ -414,25 +438,31 @@ pub fn render_fullscreen_frame(
     }
 
     if working_h > 0 && y < dock.bottom() {
-        let spin = SPINNER_FRAMES[store.working.frame % SPINNER_FRAMES.len()];
-        let label = if store.stopping_run {
-            "Stopping run… (waiting for host settle)"
-        } else {
-            store
+        let working_rect = Rect::new(content_x, y, content_w, 1);
+        if store.stopping_run {
+            buf.write_str(
+                content_x,
+                y,
+                content.right(),
+                &truncate_to_width("• Stopping run… (waiting for host settle)", usize::from(content_w)),
+                theme.fg(ThemeToken::Warning).bold(),
+                None,
+            );
+        } else if !store.working_indicator.render(&mut buf, working_rect, theme) {
+            let label = store
                 .working
                 .message
                 .as_deref()
-                .unwrap_or("Working… (Esc to stop)")
-        };
-        let text = format!("{spin} {label}");
-        buf.write_str(
-            content_x,
-            y,
-            content.right(),
-            &truncate_to_width(&text, usize::from(content_w)),
-            theme.fg(ThemeToken::Accent).bold(),
-            None,
-        );
+                .unwrap_or("Working… (esc to interrupt)");
+            buf.write_str(
+                content_x,
+                y,
+                content.right(),
+                &truncate_to_width(&format!("• {label}"), usize::from(content_w)),
+                theme.fg(ThemeToken::Accent).bold(),
+                None,
+            );
+        }
         y += 1;
     }
 
@@ -504,9 +534,10 @@ pub fn render_fullscreen_frame(
         }
     }
 
-    // Footer row (always at bottom of screen).
-    let footer = Rect::new(content_x, rows - 1, content_w, 1);
-    paint_footer(&mut buf, footer, store, cwd_display, theme);
+    // CodexFooter anchored at the bottom of the screen (1..=4 lines with clickable disclosures).
+    let actual_footer_h = footer_h.min(rows.saturating_sub(y).max(1));
+    let footer = Rect::new(content_x, rows.saturating_sub(actual_footer_h), content_w, actual_footer_h);
+    let _ = store.footer.render(&mut buf, footer, &footer_snapshot, theme);
 
     // 5. Floating Autocomplete popup anchored directly above Composer.
     let mut overlay_rects: Vec<Rect> = Vec::new();
@@ -593,6 +624,7 @@ pub fn render_fullscreen_frame(
         transcript_rows: view.rows,
         visible_entry_range: view.visible_entry_range,
         total_transcript_rows: view.total_rows,
+        clickable_cards: view.clickable_cards,
         kitty_deletions,
     }
 }
@@ -703,68 +735,32 @@ fn paint_composer(
     }
 }
 
-fn paint_footer(buf: &mut CellBuffer, area: Rect, store: &AppStore, cwd_display: &str, theme: &Theme) {
-    let base_style = theme.fg(ThemeToken::Dim);
-    buf.fill_rect(area, ' ', base_style);
-
-    let mut left = format!(" {cwd_display}");
+fn build_effective_footer_snapshot(store: &AppStore) -> metis_tui_widgets::FooterSnapshot {
+    let mut snap = store.footer_snapshot.clone();
+    let mut status_badges = Vec::new();
     match &store.connection {
-        ConnectionState::Connecting => left.push_str("  [connecting…]"),
-        ConnectionState::Negotiated { .. } => left.push_str("  [bootstrapping…]"),
+        ConnectionState::Connecting => status_badges.push("[connecting…]".to_string()),
+        ConnectionState::Negotiated { .. } => status_badges.push("[bootstrapping…]".to_string()),
         ConnectionState::Ready { project_trusted, needs_login, .. } => {
-            if *project_trusted {
-                left.push_str("  [trusted]");
-            } else {
-                left.push_str("  [untrusted]");
+            if !*project_trusted {
+                status_badges.push("[untrusted]".to_string());
             }
             if *needs_login {
-                left.push_str("  [login required]");
+                status_badges.push("[login required]".to_string());
             }
         }
-        ConnectionState::Disconnected { .. } => left.push_str("  [DISCONNECTED]"),
+        ConnectionState::Disconnected { .. } => status_badges.push("[DISCONNECTED]".to_string()),
     }
-    for (k, v) in &store.statuses {
-        left.push_str(&format!("  {k}:{v}"));
-    }
-
-    let mut right = String::new();
     if !store.doc.follow_tail() && store.doc.unread_count() > 0 {
-        right.push_str(&format!("↓ {} new · ", store.doc.unread_count()));
+        status_badges.push(format!("↓ {} new", store.doc.unread_count()));
     }
-    right.push_str(if store.tools_expanded { "Ctrl+O hide tools" } else { "Ctrl+O tools" });
-    right.push_str(" · ");
-    right.push_str(if store.thinking_visible { "Ctrl+T hide think" } else { "Ctrl+T think" });
-    right.push_str(" · Ctrl+G editor ");
-
-    let total_w = usize::from(area.width);
-    let right_w = display_width(&right);
-    if right_w + 4 < total_w {
-        let left_avail = total_w.saturating_sub(right_w + 1);
-        buf.write_str(
-            area.x,
-            area.y,
-            area.x + left_avail as u16,
-            &truncate_to_width(&left, left_avail),
-            theme.fg(ThemeToken::Muted),
-            None,
-        );
-        let right_x = area.right().saturating_sub(right_w as u16);
-        let right_style = if !store.doc.follow_tail() && store.doc.unread_count() > 0 {
-            theme.fg(ThemeToken::Accent)
-        } else {
-            base_style
-        };
-        buf.write_str(right_x, area.y, area.right(), &right, right_style, None);
-    } else {
-        buf.write_str(
-            area.x,
-            area.y,
-            area.right(),
-            &truncate_to_width(&left, total_w),
-            theme.fg(ThemeToken::Muted),
-            None,
-        );
+    if !status_badges.is_empty() {
+        snap.extension_statuses.push(metis_tui_widgets::ExtensionStatus {
+            key: "metis-state".to_string(),
+            text: status_badges.join(" · "),
+        });
     }
+    snap
 }
 
 fn paint_autocomplete(buf: &mut CellBuffer, composer_box: Rect, menu: &AutocompleteMenu, theme: &Theme) -> Option<Rect> {

@@ -9,11 +9,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metis_tui_protocol::{
-    AckPayload, AuthLoginCancelPayload, AuthLoginReplyPayload, CreditPayload,
-    DEFAULT_MAX_PAGE_BYTES, DEFAULT_MAX_PAGE_ITEMS, DecisionKind, EditorReadTextReplyPayload,
-    HistoryOpenPayload, HistoryPageRequestPayload, HistoryViewKind, HelloPayload, Lane, Message,
-    NotifyLevel, OpCancelPayload, PROTOCOL_MAJOR, PROTOCOL_MINOR, TurnAbortPayload,
-    TurnDisposition, TurnPromptPayload, WireEnvelope, WireLimits,
+    AckPayload, ActionPayload, AuthLoginCancelPayload, AuthLoginReplyPayload, CompletionItem,
+    CompletionResultPayload, CompletionTrigger, CoordUnit, CreditPayload, DEFAULT_MAX_PAGE_BYTES,
+    DEFAULT_MAX_PAGE_ITEMS, DecisionKind, EditorReadTextReplyPayload, HistoryOpenPayload,
+    HistoryPageRequestPayload, HistoryViewKind, HelloPayload, Lane, Message, NotifyLevel,
+    OpCancelPayload, PROTOCOL_MAJOR, PROTOCOL_MINOR, TurnAbortPayload, TurnDisposition,
+    TurnPromptPayload, WireEnvelope, WireLimits,
 };
 use metis_tui_render::{CellBuffer, DiffEmitter, DiffOptions, Theme};
 use metis_tui_tty::keys::{KeyContext, decode_printable_key, is_key_release, matches_key};
@@ -29,12 +30,19 @@ use metis_tui_visual::{
     KittyImageCache, OSC52_MAX_RAW_BYTES, Osc52Target, PastedImageFile, format_osc52,
     parse_csi_16t_response, write_atomic_sink,
 };
+use metis_tui_widgets::{
+    FileAutocompleteResult, FooterAction, GitChangeSummary, MouseButton as WidgetMouseButton,
+    MouseEvent as WidgetMouseEvent, MouseKind as WidgetMouseKind, SearchDaemonClient,
+    ServeIpcClient, ServiceOutcome, ThinkingDisplayMode, find_git_root_and_branch,
+    shared_search_daemon_endpoint, shared_serve_ipc_endpoint,
+};
 use tokio::sync::mpsc;
 
 use crate::backend::{BackendError, BackendLaunchConfig, BackendSupervisor};
 use crate::cli::{ENV_METIS_RELEASE, PairedCommand, exit_dump_enabled};
 use crate::composer::{Composer, EnterOutcome};
-use crate::history::{DocStore, EntryImage, EntryKind, PageDirection};
+use crate::history::{ClickableTranscriptCard, DocStore, EntryImage, EntryKind, PageDirection};
+use crate::input_bridge::tty_mouse_to_widget_mouse;
 use crate::ipc::{IpcClient, IpcEndpoint, IpcEvent};
 use crate::layout::{FrameGeometry, LayoutConfig, MouseSelectionState, RenderedFrame, render_fullscreen_frame};
 use crate::modals::{BootDecisionModal, DecisionModal, FocusTarget, LoginModal, ModalStack};
@@ -44,7 +52,7 @@ pub const ENV_METIS_CLIPBOARD_SINK: &str = CLIPBOARD_SINK_ENV;
 /// Hard raw payload cap for OSC 52 clipboard writes to prevent flooding terminals.
 pub const MAX_OSC52_RAW_BYTES: usize = OSC52_MAX_RAW_BYTES;
 const DOUBLE_CTRL_C_WINDOW: Duration = Duration::from_millis(1500);
-const WORKING_TICK_INTERVAL: Duration = Duration::from_millis(80);
+const SERVICE_POLL_INTERVAL: Duration = Duration::from_millis(30);
 const EXIT_DUMP_MAX_LINES: usize = 500;
 
 /// Side-effect commands produced by pure `AppState` transitions.
@@ -57,7 +65,18 @@ pub enum AppCommand {
     PasteFromClipboard,
     WriteTerminalRaw(String),
     SetTitle(String),
+    RefreshGitChanges,
+    QuerySearchDaemon { query: String, limit: u32 },
     Quit { exit_dump: bool },
+}
+
+#[derive(Debug, Clone)]
+struct PendingSearchQuery {
+    daemon_gen: Option<u64>,
+    draft_rev: u64,
+    replace_start: u32,
+    replace_end: u32,
+    fallback_envelope: WireEnvelope,
 }
 
 /// Detect whether the active terminal supports Kitty graphics protocol.
@@ -89,22 +108,34 @@ pub struct AppState {
     pub theme: Theme,
     pub layout_cfg: LayoutConfig,
     pub cwd_display: String,
+    pub cwd_path: PathBuf,
     pub exit_dump: bool,
     pub should_quit: bool,
+    pub search_daemon_enabled: bool,
 
     pub last_geometry: FrameGeometry,
     pub last_transcript_rows: Vec<metis_tui_render::StyledRow>,
+    pub last_clickable_cards: Vec<ClickableTranscriptCard>,
     pub last_total_rows: usize,
+    last_left_press: Option<(u16, u16)>,
     last_ctrl_c_at: Option<Instant>,
     started_at: Instant,
     pending_prompt: Option<(String, String, Vec<PastedImageFile>)>,
+    pending_search: Option<PendingSearchQuery>,
     req_seq: u64,
 }
 
 impl AppState {
     pub fn new(cwd_display: String, exit_dump: bool) -> Self {
+        let cwd_path = PathBuf::from(&cwd_display);
+        let initial_git = find_git_root_and_branch(&cwd_path).map(|(_, branch)| GitChangeSummary {
+            branch,
+            ..GitChangeSummary::default()
+        });
+        let mut store = AppStore::new(DocStore::default());
+        store.set_cwd(&cwd_display, initial_git);
         Self {
-            store: AppStore::new(DocStore::default()),
+            store,
             composer: Composer::new(),
             modals: ModalStack::default(),
             selection: MouseSelectionState::default(),
@@ -112,15 +143,97 @@ impl AppState {
             theme: Theme::metis_default(),
             layout_cfg: LayoutConfig::default(),
             cwd_display,
+            cwd_path,
             exit_dump,
             should_quit: false,
+            search_daemon_enabled: false,
             last_geometry: FrameGeometry::default(),
             last_transcript_rows: Vec::new(),
+            last_clickable_cards: Vec::new(),
             last_total_rows: 0,
+            last_left_press: None,
             last_ctrl_c_at: None,
             started_at: Instant::now(),
             pending_prompt: None,
+            pending_search: None,
             req_seq: 1,
+        }
+    }
+
+    /// Next animation timer interval (`32ms` shimmer ONLY while active; `None` when completely idle).
+    pub fn next_animation_interval(&self) -> Option<Duration> {
+        self.store.working_indicator.next_tick_interval()
+    }
+
+    /// Advance active UI animations; returns `true` if a frame repaint should be scheduled.
+    pub fn tick_animations(&mut self, now: Instant) -> bool {
+        self.store.advance_working_animation(now)
+    }
+
+    /// Apply a non-blocking `metis_serve_ipc` git change summary update to header & footer.
+    pub fn apply_git_changes(&mut self, outcome: ServiceOutcome<GitChangeSummary>) {
+        if let ServiceOutcome::Ready(summary) = outcome {
+            self.store.set_git_summary(summary);
+        }
+    }
+
+    /// Record the monotonic generation assigned by `SearchDaemonClient::request_file_search`.
+    pub fn set_pending_search_daemon_gen(&mut self, daemon_gen: u64) {
+        if let Some(pending) = &mut self.pending_search {
+            pending.daemon_gen = Some(daemon_gen);
+        }
+    }
+
+    /// Apply a non-blocking `metis_search_daemon` file autocomplete result, or seamlessly fall back
+    /// to the host `completion.query` envelope when the daemon is unavailable or returns empty.
+    pub fn apply_search_daemon_result(
+        &mut self,
+        outcome: ServiceOutcome<FileAutocompleteResult>,
+    ) -> Option<AppCommand> {
+        let pending = self.pending_search.take()?;
+        if pending.draft_rev != self.composer.draft_rev() {
+            return None;
+        }
+        match outcome {
+            ServiceOutcome::Ready(res) => {
+                if let Some(expected_gen) = pending.daemon_gen
+                    && res.generation < expected_gen
+                {
+                    self.pending_search = Some(pending);
+                    return None;
+                }
+                if !res.items.is_empty() {
+                    let items = res
+                        .items
+                        .into_iter()
+                        .map(|c| {
+                            let detail = if c.git_status.is_empty() {
+                                None
+                            } else {
+                                Some(c.git_status)
+                            };
+                            CompletionItem {
+                                value: format!("@{} ", c.relative_path),
+                                label: c.relative_path,
+                                description: detail,
+                                kind: Some("file".to_string()),
+                            }
+                        })
+                        .collect();
+                    self.composer.apply_completion_result(CompletionResultPayload {
+                        draft_rev: pending.draft_rev,
+                        replace_start: pending.replace_start,
+                        replace_end: pending.replace_end,
+                        coord_unit: CoordUnit::Utf16CodeUnit,
+                        items,
+                    });
+                    return None;
+                }
+                Some(AppCommand::SendEnvelope(Box::new(pending.fallback_envelope)))
+            }
+            ServiceOutcome::Unavailable(_) => {
+                Some(AppCommand::SendEnvelope(Box::new(pending.fallback_envelope)))
+            }
         }
     }
 
@@ -188,6 +301,7 @@ impl AppState {
         );
         self.last_geometry = rendered.geometry;
         self.last_transcript_rows = rendered.transcript_rows.clone();
+        self.last_clickable_cards = rendered.clickable_cards.clone();
         self.last_total_rows = rendered.total_transcript_rows;
         rendered
     }
@@ -350,6 +464,17 @@ impl AppState {
                         self.store.push_notification(NotifyLevel::Error, err);
                     }
                 }
+                StoreEffect::HandleResponse { response } => {
+                    if !response.ok
+                        && let Some(err) = response.error
+                    {
+                        self.store.push_notification(NotifyLevel::Error, err.message);
+                    }
+                }
+                StoreEffect::HandleTreeChildren(_) => {}
+                StoreEffect::RefreshGitChanges => {
+                    cmds.push(AppCommand::RefreshGitChanges);
+                }
                 StoreEffect::SetTerminalTitle(title) => {
                     cmds.push(AppCommand::SetTitle(title));
                 }
@@ -493,11 +618,13 @@ impl AppState {
             return Vec::new();
         }
         if matches_key(seq, "ctrl+t", ctx) {
-            let visible = self.store.toggle_thinking_visible();
-            self.store.push_notification(
-                NotifyLevel::Info,
-                if visible { "Thinking visible" } else { "Thinking hidden" },
-            );
+            let mode = self.store.cycle_thinking_mode();
+            let label = match mode {
+                ThinkingDisplayMode::Hidden => "Thinking hidden",
+                ThinkingDisplayMode::Peek => "Thinking peek (last lines)",
+                ThinkingDisplayMode::Expanded => "Thinking expanded",
+            };
+            self.store.push_notification(NotifyLevel::Info, label);
             return Vec::new();
         }
         if matches_key(seq, "ctrl+v", ctx) || matches_key(seq, "alt+v", ctx) {
@@ -565,7 +692,50 @@ impl AppState {
 
         let transcript = self.last_geometry.transcript;
         let scrollbar = self.last_geometry.scrollbar;
+        let footer = self.last_geometry.footer;
         let view_h = usize::from(transcript.height.max(1));
+
+        // Interactive CodexFooter click/disclosure handling.
+        if !footer.is_empty() && footer.contains(event.x, event.y) {
+            let w_ev = tty_mouse_to_widget_mouse(event, None);
+            let mut actions = Vec::new();
+            if let Some(act) = self.store.footer.handle_mouse(w_ev) {
+                actions.push(act);
+            }
+            if event.action == MouseAction::Press && event.button == MouseButton::Left {
+                self.last_left_press = Some((event.x, event.y));
+            } else if event.action == MouseAction::Release
+                && self.last_left_press.take() == Some((event.x, event.y))
+                && let Some(act) = self.store.footer.handle_mouse(WidgetMouseEvent {
+                    x: event.x,
+                    y: event.y,
+                    button: WidgetMouseButton::Left,
+                    kind: WidgetMouseKind::Click,
+                    modifiers: w_ev.modifiers,
+                })
+            {
+                actions.push(act);
+            }
+            let mut cmds = Vec::new();
+            for act in actions {
+                if act == FooterAction::OpenGoal {
+                    let req_id = self.next_req_id("act");
+                    cmds.push(AppCommand::SendEnvelope(Box::new(WireEnvelope::control(
+                        Some(req_id),
+                        None,
+                        Message::Action(ActionPayload {
+                            target: "goal".to_string(),
+                            generation: 0,
+                            kind: "open".to_string(),
+                            payload: serde_json::json!({}),
+                        }),
+                    ))));
+                }
+            }
+            if !cmds.is_empty() || matches!(event.action, MouseAction::Press | MouseAction::Release) {
+                return cmds;
+            }
+        }
 
         // Wheel scrolling.
         let now_ms = now.saturating_duration_since(self.started_at).as_secs_f64() * 1000.0;
@@ -581,6 +751,7 @@ impl AppState {
 
         match event.action {
             MouseAction::Press if event.button == MouseButton::Left => {
+                self.last_left_press = Some((event.x, event.y));
                 if !scrollbar.is_empty() && scrollbar.contains(event.x, event.y) {
                     self.selection.clear();
                     self.selection.dragging_scrollbar = true;
@@ -614,6 +785,7 @@ impl AppState {
                 }
             }
             MouseAction::Release => {
+                self.last_left_press = None;
                 self.selection.on_release();
             }
             _ => {}
@@ -985,18 +1157,40 @@ impl AppState {
     fn maybe_completion_query_cmd(&mut self) -> Vec<AppCommand> {
         if self.store.connection.is_disconnected() || !self.store.connection.is_ready() {
             self.composer.autocomplete = None;
+            self.pending_search = None;
             return Vec::new();
         }
         let Some(query) = self.composer.detect_completion_query(self.store.session_epoch) else {
             self.composer.autocomplete = None;
+            self.pending_search = None;
             return Vec::new();
         };
         let req_id = self.next_req_id("comp");
-        vec![AppCommand::SendEnvelope(Box::new(WireEnvelope::control(
-            Some(req_id),
-            None,
-            Message::CompletionQuery(query),
-        )))]
+        let trigger = query.trigger.clone();
+        let prefix = query.prefix.clone();
+        let draft_rev = query.draft_rev;
+        let cursor = query.cursor;
+        let limit = query.limit;
+        let host_env = WireEnvelope::control(Some(req_id), None, Message::CompletionQuery(query));
+
+        if trigger == CompletionTrigger::Mention && self.search_daemon_enabled {
+            let token_utf16_len = 1u32.saturating_add(prefix.encode_utf16().count() as u32);
+            let replace_start = cursor.saturating_sub(token_utf16_len);
+            self.pending_search = Some(PendingSearchQuery {
+                daemon_gen: None,
+                draft_rev,
+                replace_start,
+                replace_end: cursor,
+                fallback_envelope: host_env,
+            });
+            return vec![AppCommand::QuerySearchDaemon {
+                query: prefix,
+                limit,
+            }];
+        }
+
+        self.pending_search = None;
+        vec![AppCommand::SendEnvelope(Box::new(host_env))]
     }
 }
 
@@ -1074,6 +1268,151 @@ impl StdinPauseGate {
     }
 }
 
+enum StdinMsg {
+    Bytes(Vec<u8>),
+    Resize,
+}
+
+/// Optional non-blocking native daemon clients (`metis_serve_ipc` & `metis_search_daemon`).
+struct NativeServicesRuntime {
+    serve: Option<ServeIpcClient>,
+    search: Option<SearchDaemonClient>,
+    git_pending: bool,
+    search_pending: bool,
+}
+
+impl NativeServicesRuntime {
+    fn from_env(env: &impl EnvLookup) -> Self {
+        let serve = resolve_serve_ipc_endpoint(env).map(ServeIpcClient::new);
+        let search = resolve_search_daemon_endpoint(env).map(SearchDaemonClient::new);
+        Self {
+            serve,
+            search,
+            git_pending: false,
+            search_pending: false,
+        }
+    }
+
+    fn has_search(&self) -> bool {
+        self.search.is_some()
+    }
+
+    fn has_pending_poll(&self) -> bool {
+        self.git_pending || self.search_pending
+    }
+
+    fn request_git(&mut self, cwd: PathBuf) {
+        if let Some(client) = &self.serve {
+            client.request_git_changes(cwd);
+            self.git_pending = true;
+        }
+    }
+
+    fn request_search(&mut self, state: &mut AppState, query: String, limit: u32) -> Option<AppCommand> {
+        if let Some(client) = &self.search {
+            let daemon_gen = client.request_file_search(state.cwd_path.clone(), query, limit);
+            state.set_pending_search_daemon_gen(daemon_gen);
+            self.search_pending = true;
+            None
+        } else {
+            state.apply_search_daemon_result(ServiceOutcome::Unavailable("disabled".into()))
+        }
+    }
+
+    /// Drain any ready non-blocking outcomes from native daemons.
+    fn poll(&mut self, state: &mut AppState) -> (bool, Vec<AppCommand>) {
+        let mut dirty = false;
+        let mut cmds = Vec::new();
+        if self.git_pending
+            && let Some(client) = &self.serve
+            && let Some(outcome) = client.poll_git_changes()
+        {
+            self.git_pending = false;
+            if matches!(outcome, ServiceOutcome::Ready(_)) {
+                dirty = true;
+            }
+            state.apply_git_changes(outcome);
+        }
+        if self.search_pending
+            && let Some(client) = &self.search
+            && let Some(outcome) = client.poll_file_search()
+        {
+            self.search_pending = false;
+            dirty = true;
+            if let Some(cmd) = state.apply_search_daemon_result(outcome) {
+                cmds.push(cmd);
+            }
+        }
+        (dirty, cmds)
+    }
+}
+
+fn find_bundled_native_tool(subpath: &str) -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().take(7) {
+            let candidate = ancestor.join("assets").join("native-tools").join(subpath);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors().take(6) {
+            let candidate = ancestor.join("assets").join("native-tools").join(subpath);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn resolve_serve_ipc_endpoint(env: &impl EnvLookup) -> Option<String> {
+    if let Some(ep) = env.get("METIS_SERVE_IPC_ENDPOINT").filter(|s| !s.trim().is_empty()) {
+        return Some(ep);
+    }
+    let rel = if cfg!(windows) {
+        "helper/win32-x64/metis_serve_ipc.exe"
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "helper/darwin-arm64/metis_serve_ipc"
+        } else {
+            "helper/darwin-x64/metis_serve_ipc"
+        }
+    } else {
+        "helper/linux-x64/metis_serve_ipc"
+    };
+    let bin = find_bundled_native_tool(rel)?;
+    shared_serve_ipc_endpoint(&bin.to_string_lossy())
+}
+
+fn resolve_search_daemon_endpoint(env: &impl EnvLookup) -> Option<String> {
+    if env.get("METIS_SEARCH_NO_DAEMON").as_deref() == Some("1")
+        || env.get("METIS_SEARCH_DAEMON_BIN").is_some()
+    {
+        return None;
+    }
+    if let Some(ep) = env
+        .get("METIS_SEARCH_DAEMON_ENDPOINT")
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(ep);
+    }
+    let rel = if cfg!(windows) {
+        "search/win32-x64/metis_search_daemon.exe"
+    } else if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "search/darwin-arm64/metis_search_daemon"
+        } else {
+            "search/darwin-x64/metis_search_daemon"
+        }
+    } else {
+        "search/linux-x64/metis_search_daemon"
+    };
+    let bin = find_bundled_native_tool(rel)?;
+    Some(shared_search_daemon_endpoint(&bin.to_string_lossy()))
+}
+
 /// Launch interactive Fullscreen Rust TUI with an isolated paired Node headless host.
 pub async fn run_tui(
     host_cmd: PairedCommand,
@@ -1101,8 +1440,12 @@ pub async fn run_tui(
     tty.start(&env)?;
     let _ = tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
 
+    let mut services = NativeServicesRuntime::from_env(&env);
     let mut state = AppState::new(cwd.display().to_string(), exit_dump_enabled(&env));
     state.store.doc.set_kitty_graphics(detect_kitty_graphics(&env));
+    state.search_daemon_enabled = services.has_search();
+    services.request_git(cwd.clone());
+
     let mut clipboard = ClipboardSession::new(ClipboardEnv::detect());
     let hello = state.build_hello_envelope(release);
     ipc.send_control(hello.id.clone(), hello.message).await?;
@@ -1112,7 +1455,7 @@ pub async fn run_tui(
     let mut paste_burst = PasteBurst::new();
 
     // Dedicated stdin reader thread with pause gate so $EDITOR / Ctrl+Z never race stdin.
-    let (stdin_tx, mut stdin_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinMsg>(64);
     let stop_reader = Arc::new(AtomicBool::new(false));
     let pause_gate = Arc::new(StdinPauseGate::new());
     let reader_handle = spawn_stdin_reader_thread(stdin_tx, Arc::clone(&stop_reader), Arc::clone(&pause_gate));
@@ -1123,33 +1466,73 @@ pub async fn run_tui(
     let mut prev_frame: Option<CellBuffer> = Some(buf);
     tty.pacer_mut().mark_emitted(Instant::now());
 
-    let mut tick = tokio::time::interval(WORKING_TICK_INTERVAL);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_anim_at: Option<Instant> = None;
 
     while !state.should_quit {
         let now = Instant::now();
-        let wait_until = [tty.next_deadline(), paste_burst.handoff_deadline()]
-            .into_iter()
-            .flatten()
-            .min();
+        if let Some(interval) = state.next_animation_interval() {
+            if next_anim_at.is_none() {
+                next_anim_at = Some(now + interval);
+            }
+        } else {
+            next_anim_at = None;
+        }
+        let service_deadline = services.has_pending_poll().then_some(now + SERVICE_POLL_INTERVAL);
+        let wait_until = [
+            tty.next_deadline(),
+            paste_burst.handoff_deadline(),
+            next_anim_at,
+            service_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
 
-        let sleep_dur = wait_until
-            .map(|d| d.saturating_duration_since(now))
-            .unwrap_or(Duration::from_millis(50));
+        let timer_fut = async {
+            match wait_until {
+                Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
 
         tokio::select! {
-            Some(bytes) = stdin_rx.recv() => {
-                let ts = Instant::now();
-                let events = tty.feed_bytes(&bytes, ts)?;
-                let cmds = process_stdin_events(&mut state, events, tty.key_context(), &mut wheel, &mut paste_burst, ts);
-                execute_commands(&mut state, cmds, &ipc, &mut tty, &mut clipboard, &env, &pause_gate, &mut prev_frame, &mut size)?;
-                tty.pacer_mut().request_immediate(Instant::now());
+            Some(msg) = stdin_rx.recv() => {
+                match msg {
+                    StdinMsg::Bytes(bytes) => {
+                        let ts = Instant::now();
+                        let events = tty.feed_bytes(&bytes, ts)?;
+                        let cmds = process_stdin_events(&mut state, events, tty.key_context(), &mut wheel, &mut paste_burst, ts);
+                        execute_commands(
+                            &mut state, cmds, &ipc, &mut tty, &mut clipboard, &mut services,
+                            &env, &pause_gate, &mut prev_frame, &mut size,
+                        )?;
+                        tty.pacer_mut().request_immediate(Instant::now());
+                    }
+                    StdinMsg::Resize => {
+                        if let Ok(new_size) = tty.size()
+                            && new_size != size
+                        {
+                            size = new_size;
+                            prev_frame = None;
+                            let _ = tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
+                            let cmds = state.handle_resize();
+                            execute_commands(
+                                &mut state, cmds, &ipc, &mut tty, &mut clipboard, &mut services,
+                                &env, &pause_gate, &mut prev_frame, &mut size,
+                            )?;
+                            tty.pacer_mut().request_immediate(Instant::now());
+                        }
+                    }
+                }
             }
             Some(ev) = ipc.recv() => {
                 match ev {
                     IpcEvent::Envelope(env_msg) => {
                         let cmds = state.handle_host_envelope(*env_msg);
-                        execute_commands(&mut state, cmds, &ipc, &mut tty, &mut clipboard, &env, &pause_gate, &mut prev_frame, &mut size)?;
+                        execute_commands(
+                            &mut state, cmds, &ipc, &mut tty, &mut clipboard, &mut services,
+                            &env, &pause_gate, &mut prev_frame, &mut size,
+                        )?;
                         tty.pacer_mut().schedule(Instant::now());
                     }
                     IpcEvent::Binary(bin) => {
@@ -1176,60 +1559,59 @@ pub async fn run_tui(
                     }
                 }
             }
-            _ = tick.tick() => {
-                #[cfg(unix)]
-                if metis_tui_tty::platform::unix::take_resize_pending()
-                    && let Ok(new_size) = tty.size()
-                    && new_size != size
-                {
-                    size = new_size;
-                    prev_frame = None;
-                    let _ = tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
-                    let cmds = state.handle_resize();
-                    execute_commands(&mut state, cmds, &ipc, &mut tty, &mut clipboard, &env, &pause_gate, &mut prev_frame, &mut size)?;
-                    tty.pacer_mut().request_immediate(Instant::now());
-                }
-                #[cfg(windows)]
-                if let Ok(new_size) = tty.size()
-                    && new_size != size
-                {
-                    size = new_size;
-                    prev_frame = None;
-                    let _ = tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
-                    let cmds = state.handle_resize();
-                    execute_commands(&mut state, cmds, &ipc, &mut tty, &mut clipboard, &env, &pause_gate, &mut prev_frame, &mut size)?;
-                    tty.pacer_mut().request_immediate(Instant::now());
-                }
-
-                state.store.advance_working_animation();
-                if state.store.active_run_id.is_some() || state.store.working.visible {
-                    tty.pacer_mut().schedule(Instant::now());
-                }
-            }
-            _ = tokio::time::sleep(sleep_dur) => {}
+            _ = timer_fut => {}
         }
 
-        // Flush StdinBuffer, keyboard negotiation, and PasteBurst deadlines.
+        // Flush StdinBuffer, keyboard negotiation, PasteBurst, animations, and native daemon polls.
         let ts = Instant::now();
         let timed_events = tty.tick_timeouts(ts)?;
         if !timed_events.is_empty() {
             let cmds = process_stdin_events(&mut state, timed_events, tty.key_context(), &mut wheel, &mut paste_burst, ts);
-            execute_commands(&mut state, cmds, &ipc, &mut tty, &mut clipboard, &env, &pause_gate, &mut prev_frame, &mut size)?;
+            execute_commands(
+                &mut state, cmds, &ipc, &mut tty, &mut clipboard, &mut services,
+                &env, &pause_gate, &mut prev_frame, &mut size,
+            )?;
             tty.pacer_mut().request_immediate(Instant::now());
         }
         match paste_burst.flush_if_due(ts) {
             FlushResult::Paste(text) => {
                 let cmds = state.handle_paste(&text);
-                execute_commands(&mut state, cmds, &ipc, &mut tty, &mut clipboard, &env, &pause_gate, &mut prev_frame, &mut size)?;
+                execute_commands(
+                    &mut state, cmds, &ipc, &mut tty, &mut clipboard, &mut services,
+                    &env, &pause_gate, &mut prev_frame, &mut size,
+                )?;
                 tty.pacer_mut().request_immediate(Instant::now());
             }
             FlushResult::Typed(ch) => {
                 let s = ch.to_string();
                 let cmds = state.handle_key_sequence(&s, tty.key_context(), ts);
-                execute_commands(&mut state, cmds, &ipc, &mut tty, &mut clipboard, &env, &pause_gate, &mut prev_frame, &mut size)?;
+                execute_commands(
+                    &mut state, cmds, &ipc, &mut tty, &mut clipboard, &mut services,
+                    &env, &pause_gate, &mut prev_frame, &mut size,
+                )?;
                 tty.pacer_mut().request_immediate(Instant::now());
             }
             FlushResult::None => {}
+        }
+
+        if let Some(due) = next_anim_at
+            && ts >= due
+        {
+            next_anim_at = state.next_animation_interval().map(|d| ts + d);
+            if state.tick_animations(ts) {
+                tty.pacer_mut().schedule(ts);
+            }
+        }
+
+        let (svc_dirty, svc_cmds) = services.poll(&mut state);
+        if !svc_cmds.is_empty() {
+            execute_commands(
+                &mut state, svc_cmds, &ipc, &mut tty, &mut clipboard, &mut services,
+                &env, &pause_gate, &mut prev_frame, &mut size,
+            )?;
+        }
+        if svc_dirty {
+            tty.pacer_mut().schedule(Instant::now());
         }
 
         if tty.pacer_mut().take_due(Instant::now()).is_some() {
@@ -1362,6 +1744,7 @@ fn execute_commands(
     ipc: &IpcClient,
     tty: &mut TtySession<NativeTty>,
     clipboard: &mut ClipboardSession,
+    services: &mut NativeServicesRuntime,
     env: &impl EnvLookup,
     pause_gate: &StdinPauseGate,
     prev_frame: &mut Option<CellBuffer>,
@@ -1377,6 +1760,16 @@ fn execute_commands(
             }
             AppCommand::WriteTerminalRaw(raw) => {
                 let _ = tty.write_raw(raw.as_bytes());
+            }
+            AppCommand::RefreshGitChanges => {
+                services.request_git(state.cwd_path.clone());
+            }
+            AppCommand::QuerySearchDaemon { query, limit } => {
+                if let Some(AppCommand::SendEnvelope(fallback)) =
+                    services.request_search(state, query, limit)
+                {
+                    let _ = ipc.try_send_envelope(*fallback);
+                }
             }
             AppCommand::CopyToClipboard(text) => {
                 if let Err(err) = clipboard.copy_text(&text) {
@@ -1510,7 +1903,7 @@ fn write_private_temp(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 fn spawn_stdin_reader_thread(
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: mpsc::Sender<StdinMsg>,
     stop: Arc<AtomicBool>,
     gate: Arc<StdinPauseGate>,
 ) -> std::thread::JoinHandle<()> {
@@ -1523,6 +1916,8 @@ fn spawn_stdin_reader_thread(
             let Ok(mut reader) = NativeTty::stdio() else {
                 return;
             };
+            #[cfg(windows)]
+            let mut last_win_size = reader.size().ok();
             let mut buf = [0u8; 4096];
             while !stop.load(Ordering::Acquire) {
                 if gate.paused.load(Ordering::Acquire) {
@@ -1532,6 +1927,21 @@ fn spawn_stdin_reader_thread(
                         }
                     }
                     continue;
+                }
+                #[cfg(unix)]
+                if metis_tui_tty::platform::unix::take_resize_pending()
+                    && tx.blocking_send(StdinMsg::Resize).is_err()
+                {
+                    break;
+                }
+                #[cfg(windows)]
+                if let Ok(cur_sz) = reader.size()
+                    && last_win_size != Some(cur_sz)
+                {
+                    last_win_size = Some(cur_sz);
+                    if tx.blocking_send(StdinMsg::Resize).is_err() {
+                        break;
+                    }
                 }
                 if let Ok(mut guard) = gate.in_read.lock() {
                     if gate.paused.load(Ordering::Acquire) {
@@ -1547,7 +1957,7 @@ fn spawn_stdin_reader_thread(
                 match read_res {
                     Ok(0) => {}
                     Ok(n) => {
-                        if tx.blocking_send(buf[..n].to_vec()).is_err() {
+                        if tx.blocking_send(StdinMsg::Bytes(buf[..n].to_vec())).is_err() {
                             break;
                         }
                     }

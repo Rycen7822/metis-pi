@@ -351,12 +351,12 @@ fn vt100_full_frame_snapshots_render_transcript_tools_modals_and_mask_secrets() 
     vt.process(ansi1.as_bytes());
     let screen1 = vt.screen().contents();
     assert!(screen1.contains("Check Cargo workspace"));
-    assert!(screen1.contains("Thinking hidden"));
+    assert!(screen1.contains("Thinking") && screen1.contains("Ctrl+T"));
     assert!(!screen1.contains("Secret internal reasoning chain"));
     assert!(screen1.contains("compiled cleanly."));
-    assert!(screen1.contains("bash"));
+    assert!(screen1.contains("Ran"));
     assert!(screen1.contains("42 passed"));
-    assert!(screen1.contains("[trusted]"));
+    assert!(screen1.contains("/repo/metis"));
 
     // Toggle Ctrl+T -> thinking becomes visible on incremental diff!
     app.store.toggle_thinking_visible();
