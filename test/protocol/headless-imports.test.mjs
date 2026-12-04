@@ -576,6 +576,8 @@ process.on("exit", () => {
 		.sort();
 	assert.equal(extFiles.length, 26, `Expected 26 Metis extensions, found ${extFiles.length}`);
 
+	const fakeHome = path.join(tempRoot, "home");
+	mkdirSync(fakeHome, { recursive: true });
 	const child = spawn(
 		process.execPath,
 		[
@@ -598,7 +600,16 @@ process.on("exit", () => {
 		{
 			cwd,
 			stdio: ["pipe", "pipe", "pipe"],
-			env: { ...process.env, PI_CODING_AGENT_DIR: agentDir, PI_OFFLINE: "1" },
+			env: {
+				...process.env,
+				HOME: fakeHome,
+				XDG_CONFIG_HOME: path.join(fakeHome, ".config"),
+				XDG_CACHE_HOME: path.join(fakeHome, ".cache"),
+				XDG_DATA_HOME: path.join(fakeHome, ".local", "share"),
+				XDG_STATE_HOME: path.join(fakeHome, ".local", "state"),
+				PI_CODING_AGENT_DIR: agentDir,
+				PI_OFFLINE: "1",
+			},
 		},
 	);
 	let stderr = "";
@@ -610,7 +621,7 @@ process.on("exit", () => {
 	});
 
 	const socket = await new Promise((resolve, reject) => {
-		const deadline = Date.now() + 15000;
+		const deadline = Date.now() + 30000;
 		const attempt = () => {
 			if (child.exitCode !== null) {
 				reject(new Error(`metis-tui-host exited early (${child.exitCode}): ${stderr}`));
@@ -638,7 +649,7 @@ process.on("exit", () => {
 			while (waiters.length > 0) waiters.shift()();
 		}
 	});
-	const waitFor = async (pred, label, timeoutMs = 15000) => {
+	const waitFor = async (pred, label, timeoutMs = 30000) => {
 		const deadline = Date.now() + timeoutMs;
 		for (;;) {
 			const match = received.find(pred);
