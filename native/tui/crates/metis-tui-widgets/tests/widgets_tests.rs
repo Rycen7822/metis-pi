@@ -1,0 +1,1173 @@
+use std::time::Duration;
+
+use metis_tui_render::{
+    CellBuffer, ColorCapability, Rect, RowBreakKind, SelectionExtractor,
+    SelectionRange, Style, StyledRow, StyledSpan, Theme,
+};
+use metis_tui_widgets::*;
+use serde_json::{Value, json};
+
+fn buf_text(buf: &CellBuffer) -> String {
+    let mut out = String::new();
+    for y in 0..buf.height() {
+        for x in 0..buf.width() {
+            if let Some(c) = buf.get(x, y)
+                && c.width > 0
+            {
+                out.push_str(&c.grapheme);
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+// ===========================================================================
+// 1. Codex Chrome Tests (WorkingIndicator, CodexHeader, CodexFooter)
+// ===========================================================================
+
+#[test]
+fn working_indicator_shimmer_ticks_reduced_motion_and_zero_idle_timers() {
+    let theme = Theme::metis_default();
+    let mut w = WorkingIndicator::new();
+
+    // Idle => zero timers, tick is a no-op, renders nothing.
+    assert_eq!(w.next_tick_interval(), None);
+    assert!(!w.tick());
+    assert!(w.render_row(80, &theme).is_none());
+
+    // Active TrueColor => 32ms comet shimmer.
+    w.set_snapshot(WorkingSnapshot {
+        active: true,
+        phase: ActivityPhase::Writing,
+        elapsed_ms: 68_000,
+        thinking_ms: 4_000,
+        thinking_open: false,
+        active_tool_first: Some("bash".into()),
+        active_tool_count: 3,
+        input_tokens: 12_400,
+        output_tokens: 950,
+        tokens_per_sec: Some(42.5),
+    });
+    assert_eq!(w.next_tick_interval(), Some(WORKING_TICK_INTERVAL));
+    let row0 = w.render_row(120, &theme).expect("active row");
+    let plain = row0.plain_text();
+    assert!(plain.contains("Writing"), "{plain}");
+    assert!(plain.contains("1m 08s"), "{plain}");
+    assert!(plain.contains("thought for 4s"), "{plain}");
+    assert!(plain.contains("↑12.4k ↓950"), "{plain}");
+    assert!(plain.contains("42.5 tok/s"), "{plain}");
+    assert!(plain.contains("bash +2"), "{plain}");
+    assert!(plain.contains(INTERRUPT_HINT), "{plain}");
+
+    // Pure Decoration: spinner never leaks into clipboard copy!
+    assert_eq!(
+        SelectionExtractor::extract(std::slice::from_ref(&row0), SelectionRange::new(0, 0, 0, 120)),
+        None
+    );
+
+    // Ticking advances comet phase and changes per-char foreground colors.
+    for _ in 0..8 {
+        assert!(w.tick());
+    }
+    let row8 = w.render_row(120, &theme).expect("ticked row");
+    assert_ne!(row0.cells, row8.cells);
+    assert!(shimmer_cell_color(0.0).is_some());
+    assert!(shimmer_cell_color(5.5).is_none());
+    assert!(shimmer_phase(10, 7).head > shimmer_phase(0, 7).head);
+
+    // Reduced-motion disables timers & static fallback renders single message span.
+    w.reduced_motion = true;
+    assert_eq!(w.next_tick_interval(), None);
+    assert!(!w.tick());
+    let static_row = w.render_row(120, &theme).expect("static row");
+    assert!(static_row.plain_text().contains("Writing"));
+
+    // Waiting for input label + returning to idle cancels timers.
+    w.reduced_motion = false;
+    w.set_snapshot(WorkingSnapshot {
+        active: true,
+        phase: ActivityPhase::WaitingForInput,
+        ..Default::default()
+    });
+    assert!(w.render_row(80, &theme).unwrap().plain_text().contains("Waiting for input"));
+    w.set_snapshot(WorkingSnapshot { active: false, ..Default::default() });
+    assert_eq!(w.next_tick_interval(), None);
+    assert_eq!(w.frame(), 0);
+}
+
+#[test]
+fn codex_header_and_footer_disclosures_speed_and_goal_click() {
+    let theme = Theme::metis_default();
+    let header = CodexHeader {
+        pi_version: "1.8.0".into(),
+        metis_version: "0.9.0".into(),
+        session_name: Some("rust-tui".into()),
+        model_id: Some("claude-sonnet-4".into()),
+        routed_model_id: Some("claude-opus-4".into()),
+        is_subscription: true,
+        thinking_level: Some("high".into()),
+        cwd: "/home/alice/repo".into(),
+        git: Some(GitChangeSummary {
+            branch: Some("feat/rust-tui".into()),
+            additions: 42,
+            deletions: 7,
+            modified_files: 3,
+        }),
+    };
+    let hrows = header.render_rows(120, &theme);
+    assert_eq!(hrows.len(), 2);
+    assert!(hrows[0].plain_text().contains("Pi 1.8.0 · metis-pi 0.9.0 · rust-tui"));
+    assert!(hrows[1].plain_text().contains("claude-sonnet-4 → claude-opus-4 (sub)"));
+    assert!(hrows[1].plain_text().contains("~/repo (feat/rust-tui) +42 -7 ~3"));
+
+    // Output speed tracker: live estimate then calibrated rate.
+    let mut tracker = OutputSpeedTracker::default();
+    tracker.record(1_000, 10);
+    tracker.record(2_000, 60);
+    let est = tracker.sample().expect("live estimate");
+    assert!(est.estimated);
+    assert!((est.tokens_per_sec - 50.0).abs() < 0.01);
+    tracker.record_completed(120, 2_000);
+    let cal = tracker.sample().expect("calibrated");
+    assert!(!cal.estimated);
+    assert!((cal.tokens_per_sec - 60.0).abs() < 0.01);
+
+    let snap = FooterSnapshot {
+        cwd: "/home/alice/repo".into(),
+        session_name: Some("sprint".into()),
+        model_id: Some("claude-sonnet".into()),
+        routed_model_id: Some("claude-opus".into()),
+        provider: Some("anthropic".into()),
+        is_subscription: true,
+        thinking_level: Some("high".into()),
+        context_usage: Some(ContextUsageDisplay {
+            tokens: Some(165_000),
+            context_window: 200_000,
+            percent: Some(82.5),
+            source: ContextUsageSource::Live,
+        }),
+        session_input_tokens: 18_500,
+        session_output_tokens: 2_300,
+        cache_hit_pct: Some(91.2),
+        cost_usd: Some(0.14),
+        speed: Some(cal),
+        git: Some(GitChangeSummary {
+            branch: Some("main".into()),
+            additions: 15,
+            deletions: 4,
+            modified_files: 2,
+        }),
+        extension_statuses: vec![
+            ExtensionStatus { key: METIS_GOAL_STATUS_ID.into(), text: "Goal: ship widgets".into() },
+            ExtensionStatus {
+                key: METIS_CONDENSE_STATUS_ID.into(),
+                text: "Pruned 3 batches\nSaved 14.2k tokens across 2 rounds".into(),
+            },
+        ],
+    };
+
+    let mut footer = CodexFooter::default();
+    let mut buf = CellBuffer::new(120, 8);
+    let bounds = buf.bounds();
+    let painted = footer.render(&mut buf, bounds, &snap, &theme);
+    assert!(painted >= 3);
+    let rendered = buf_text(&buf);
+    assert!(rendered.contains("claude-sonnet→claude-opus (sub)"), "{rendered}");
+    assert!(rendered.contains("cache 91.2%"), "{rendered}");
+    assert!(rendered.contains("60.0 tok/s"), "{rendered}");
+    assert!(rendered.contains("+15 -4 ~2"), "{rendered}");
+    assert!(!rendered.contains("~/repo (main)")); // collapsed by default
+
+    // Click location disclosure -> expands cwd + branch.
+    let loc_rect = footer
+        .hit_targets()
+        .iter()
+        .find(|t| t.value == FooterTarget::Location)
+        .expect("location hit")
+        .rect;
+    assert_eq!(
+        footer.handle_mouse(MouseEvent::left_click(loc_rect.x, loc_rect.y)),
+        Some(FooterAction::ToggledLocation(true))
+    );
+    buf.clear();
+    footer.render(&mut buf, bounds, &snap, &theme);
+    assert!(buf_text(&buf).contains("~/repo (main)"));
+
+    // Press + drag cancels activation.
+    let goal_rect = footer
+        .hit_targets()
+        .iter()
+        .find(|t| t.value == FooterTarget::Goal)
+        .expect("goal hit")
+        .rect;
+    assert_eq!(footer.handle_mouse(MouseEvent::left_press(goal_rect.x, goal_rect.y)), None);
+    assert_eq!(
+        footer.handle_mouse(MouseEvent::new(MouseKind::Drag, MouseButton::Left, goal_rect.x + 1, goal_rect.y)),
+        None
+    );
+    assert_eq!(footer.handle_mouse(MouseEvent::left_release(goal_rect.x, goal_rect.y)), None);
+
+    // Clean press + release on Goal emits OpenGoal.
+    assert_eq!(footer.handle_mouse(MouseEvent::left_press(goal_rect.x, goal_rect.y)), None);
+    assert_eq!(
+        footer.handle_mouse(MouseEvent::left_release(goal_rect.x, goal_rect.y)),
+        Some(FooterAction::OpenGoal)
+    );
+
+    // Click prune disclosure expands detail line.
+    let prune_rect = footer
+        .hit_targets()
+        .iter()
+        .find(|t| t.value == FooterTarget::Prune)
+        .expect("prune hit")
+        .rect;
+    assert_eq!(
+        footer.handle_mouse(MouseEvent::left_click(prune_rect.x, prune_rect.y)),
+        Some(FooterAction::ToggledPrune(true))
+    );
+    buf.clear();
+    footer.render(&mut buf, bounds, &snap, &theme);
+    assert!(buf_text(&buf).contains("Saved 14.2k tokens"));
+}
+
+// ===========================================================================
+// 2. Tool Cards, Codemode Tree, Diff Provenance & Hidden Thinking Copy Guard
+// ===========================================================================
+
+#[test]
+fn tool_cards_all_builtin_verbs_generic_cap_and_nested_codemode_tree() {
+    let theme = Theme::metis_default();
+    let known = [
+        "read", "edit", "write", "bash", "find", "grep", "ls", "codemode", "tool_search",
+        "exec_command", "neural-search", "session_recall", "web-access", "condense", "subagents",
+    ];
+    for name in known {
+        assert_ne!(KnownToolKind::classify(name), KnownToolKind::Generic, "{name}");
+    }
+    assert_eq!(KnownToolKind::classify("third_party_magic"), KnownToolKind::Generic);
+
+    // Third-party fallback card is strictly bounded and strips untrusted ANSI escapes.
+    let mut generic = CompactToolCard::new("t-ext", "custom_ext");
+    generic.status = ToolCardStatus::Succeeded { duration_ms: Some(250) };
+    generic.output_preview = (0..120)
+        .map(|i| format!("\x1b[31mline {i}\x1b[0m"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let collapsed = generic.render_rows(80, &theme, false, ColorCapability::TrueColor);
+    assert!(collapsed.len() <= COLLAPSED_PREVIEW_LINES + 2);
+    assert!(collapsed[0].plain_text().contains("ext"));
+    let expanded = generic.render_rows(80, &theme, true, ColorCapability::TrueColor);
+    assert!(expanded.len() <= GENERIC_FALLBACK_MAX_LINES + 3);
+    assert!(!expanded[1].plain_text().contains('\x1b'));
+
+    // Nested parent_tool_call_id tree (including cycle guard!).
+    let mut root = CompactToolCard::new("cm-1", "codemode");
+    root.args_summary = Some("batch inspect".into());
+    root.status = ToolCardStatus::Succeeded { duration_ms: Some(400) };
+
+    let mut child1 = CompactToolCard::new("c-1", "read");
+    child1.parent_tool_call_id = Some("cm-1".into());
+    child1.args_summary = Some("src/lib.rs".into());
+    child1.status = ToolCardStatus::Succeeded { duration_ms: Some(12) };
+
+    let mut child2 = CompactToolCard::new("c-2", "grep");
+    child2.parent_tool_call_id = Some("cm-1".into());
+    child2.args_summary = Some("WorkingIndicator".into());
+    child2.status = ToolCardStatus::Succeeded { duration_ms: Some(18) };
+
+    let trees = CodemodeTreeCard::from_flat_calls(vec![root, child1, child2]);
+    assert_eq!(trees.len(), 1);
+    assert_eq!(trees[0].children.len(), 2);
+    let rows = trees[0].render_rows(90, &theme, false, ColorCapability::TrueColor);
+    let joined: String = rows.iter().map(StyledRow::plain_text).collect::<Vec<_>>().join("\n");
+    assert!(joined.contains("Codemode batch inspect"), "{joined}");
+    assert!(joined.contains("├─ ✓ Read src/lib.rs"), "{joined}");
+    assert!(joined.contains("└─ ✓ Searched WorkingIndicator"), "{joined}");
+}
+
+#[test]
+fn diff_card_and_thinking_block_copy_provenance_exclude_gutters_and_hidden_text() {
+    let theme = Theme::metis_default();
+    let mut edit = CompactToolCard::new("ed-1", "edit");
+    edit.args_summary = Some("src/main.rs".into());
+    edit.status = ToolCardStatus::Succeeded { duration_ms: Some(50) };
+    edit.diff = Some(ToolDiffPayload::BeforeAfter {
+        old: "fn greet() {\n    println!(\"old\");\n}\n".into(),
+        new: "fn greet() {\n    println!(\"new\");\n}\n".into(),
+        language: Some("rs".into()),
+    });
+
+    let rows = edit.render_rows(90, &theme, true, ColorCapability::TrueColor);
+    let copied = SelectionExtractor::extract(&rows, SelectionRange::new(0, 0, rows.len() - 1, 90))
+        .expect("diff body copyable");
+    assert!(copied.contains("println!(\"new\");"), "{copied}");
+    // Diff gutters (`+`, `-`, line numbers) and card rail (`│`) MUST NOT leak into copied code!
+    assert!(!copied.contains("│"), "{copied}");
+    assert!(!copied.contains("Edited src/main.rs"), "{copied}");
+
+    // Ctrl+O & Ctrl+T state toggles.
+    let mut state = CardDisplayState::default();
+    assert!(state.handle_key(KeyEvent::ctrl('o')));
+    assert!(state.tools_expanded);
+    assert!(state.handle_key(KeyEvent::ctrl('t')));
+    assert_eq!(state.thinking_mode, ThinkingDisplayMode::Peek);
+    assert!(state.handle_key(KeyEvent::ctrl('t')));
+    assert_eq!(state.thinking_mode, ThinkingDisplayMode::Expanded);
+    assert!(state.handle_key(KeyEvent::ctrl('t')));
+    assert_eq!(state.thinking_mode, ThinkingDisplayMode::Hidden);
+
+    // Hidden & Peek thinking NEVER leak secret reasoning into copy_spans!
+    let thinking = ThinkingBlockCard::new("SECRET_CHAIN_OF_THOUGHT_LINE", Some(3200));
+    let hidden_rows = thinking.render_rows(80, &theme, ThinkingDisplayMode::Hidden);
+    assert!(!hidden_rows[0].plain_text().contains("SECRET_CHAIN_OF_THOUGHT"));
+    assert_eq!(
+        SelectionExtractor::extract(&hidden_rows, SelectionRange::new(0, 0, hidden_rows.len() - 1, 80)),
+        None
+    );
+
+    let peek_rows = thinking.render_rows(80, &theme, ThinkingDisplayMode::Peek);
+    assert!(peek_rows.iter().any(|r| r.plain_text().contains("SECRET_CHAIN_OF_THOUGHT")));
+    assert_eq!(
+        SelectionExtractor::extract(&peek_rows, SelectionRange::new(0, 0, peek_rows.len() - 1, 80)),
+        None
+    );
+
+    let exp_rows = thinking.render_rows(80, &theme, ThinkingDisplayMode::Expanded);
+    let exp_copied = SelectionExtractor::extract(&exp_rows, SelectionRange::new(0, 0, exp_rows.len() - 1, 80))
+        .expect("expanded thinking copyable");
+    assert_eq!(exp_copied, "SECRET_CHAIN_OF_THOUGHT_LINE");
+}
+
+// ===========================================================================
+// 3. Fuzzy Matching & All Pi Selectors / SearchOverlay / BashExecutionCard
+// ===========================================================================
+
+#[test]
+fn fuzzy_matching_matches_pi_tui_contiguous_and_alpha_digit_swap() {
+    // Exact beats partial; contiguous match at word boundary beats scattered prefix.
+    let exact = fuzzy_match("opus", "opus");
+    let contig = fuzzy_match("opus", "openrouter/anthropic/claude-opus");
+    let scattered = fuzzy_match("opus", "openrouter/anthropic/claude-oxpxuxs");
+    assert!(exact.matches && contig.matches && scattered.matches);
+    assert!(exact.score < contig.score);
+    assert!(contig.score < scattered.score);
+
+    // Non-matching returns matches: false.
+    assert!(!fuzzy_match("zzz", "claude-opus").matches);
+
+    // Alpha/digit swap: "4o" <-> "o4" with +5 swap penalty.
+    let direct = fuzzy_match("o4", "openai/o4-mini");
+    let swapped = fuzzy_match("4o", "openai/o4-mini");
+    assert!(direct.matches && swapped.matches);
+    assert!((swapped.score - (direct.score + 5.0)).abs() < 1e-6);
+
+    let swap_rev = fuzzy_match("o4", "openai/gpt-4o");
+    assert!(swap_rev.matches);
+
+    // Multi-token whitespace / slash filter.
+    let models = vec![
+        "anthropic/claude-opus-4".to_string(),
+        "openai/gpt-4o".to_string(),
+        "openai/o4-mini".to_string(),
+    ];
+    let filtered = fuzzy_filter(&models, "openai 4o", |s| s.clone());
+    assert_eq!(filtered, vec!["openai/gpt-4o", "openai/o4-mini"]);
+}
+
+#[test]
+fn pi_selectors_state_transitions_and_host_actions() {
+    // ModelSelector: fuzzy filter + Ctrl+S persist.
+    let mut ms = ModelSelector::new(vec![
+        ModelChoice {
+            provider: "anthropic".into(),
+            model_id: "claude-opus-4".into(),
+            display_name: "Claude Opus 4".into(),
+            context_window: Some(200_000),
+            input_cost_per_m: Some(15.0),
+            output_cost_per_m: Some(75.0),
+            is_subscription: false,
+            is_current: false,
+        },
+        ModelChoice {
+            provider: "openai".into(),
+            model_id: "gpt-4o".into(),
+            display_name: "GPT-4o".into(),
+            context_window: Some(128_000),
+            input_cost_per_m: Some(2.5),
+            output_cost_per_m: Some(10.0),
+            is_subscription: true,
+            is_current: true,
+        },
+    ]);
+    for ch in "opus".chars() {
+        ms.handle_key(KeyEvent::char(ch));
+    }
+    assert_eq!(ms.filtered_len(), 1);
+    assert_eq!(
+        ms.handle_key(KeyEvent::ctrl('s')),
+        SelectorOutcome::Action(ModelSelectorAction::Select {
+            provider: "anthropic".into(),
+            model_id: "claude-opus-4".into(),
+            persist: true,
+        })
+    );
+
+    // ThinkingSelector: Down + Ctrl+S.
+    let mut ts = ThinkingSelector::default_levels("medium");
+    ts.handle_key(KeyEvent::named(KeyCode::Down));
+    assert_eq!(
+        ts.handle_key(KeyEvent::ctrl('s')),
+        SelectorOutcome::Action(ThinkingSelectorAction::Select {
+            level: "high".into(),
+            persist: true,
+        })
+    );
+
+    // ScopedModelsSelector: toggle, provider group toggle, reorder, save.
+    let mut sm = ScopedModelsSelector::new(vec![
+        ScopedModelEntry { provider: "anthropic".into(), model_id: "sonnet".into(), enabled: true },
+        ScopedModelEntry { provider: "anthropic".into(), model_id: "opus".into(), enabled: false },
+        ScopedModelEntry { provider: "openai".into(), model_id: "o4-mini".into(), enabled: false },
+    ]);
+    sm.handle_key(KeyEvent::ctrl('p')); // enables all anthropic models
+    assert_eq!(sm.enabled_models(), vec!["anthropic/sonnet", "anthropic/opus"]);
+    sm.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)); // swaps sonnet <-> opus
+    assert_eq!(sm.enabled_models(), vec!["anthropic/opus", "anthropic/sonnet"]);
+    assert_eq!(
+        sm.handle_key(KeyEvent::ctrl('s')),
+        SelectorOutcome::Action(ScopedModelsAction::Save {
+            models: vec!["anthropic/opus".into(), "anthropic/sonnet".into()],
+        })
+    );
+
+    // TreeSelector: filter modes, fold/unfold, Shift+L label, Shift+T timestamps, summarize choice.
+    let mut tree = TreeSelector::new(vec![
+        TreeNode {
+            entry_id: "e1".into(),
+            parent_id: None,
+            depth: 0,
+            entry_type: "message".into(),
+            role: Some("user".into()),
+            timestamp: "10:00".into(),
+            label: None,
+            preview: "hello".into(),
+            is_active_branch: true,
+            has_children: true,
+        },
+        TreeNode {
+            entry_id: "e2".into(),
+            parent_id: Some("e1".into()),
+            depth: 1,
+            entry_type: "tool_result".into(),
+            role: Some("toolResult".into()),
+            timestamp: "10:01".into(),
+            label: Some("checkpoint".into()),
+            preview: "read ok".into(),
+            is_active_branch: false,
+            has_children: false,
+        },
+    ]);
+    tree.handle_key(KeyEvent::named(KeyCode::Left)); // fold e1
+    assert_eq!(tree.visible_indices(), vec![0]);
+    tree.handle_key(KeyEvent::named(KeyCode::Right)); // unfold e1
+    assert_eq!(tree.visible_indices(), vec![0, 1]);
+    tree.handle_key(KeyEvent::ctrl('l')); // labeled-only
+    assert_eq!(tree.visible_indices(), vec![1]);
+    tree.handle_key(KeyEvent::ctrl('u')); // user-only
+    assert_eq!(tree.visible_indices(), vec![0]);
+    tree.handle_key(KeyEvent::ctrl('o')); // active-branch
+    assert_eq!(tree.visible_indices(), vec![0]);
+    tree.handle_key(KeyEvent::ctrl('t')); // no-tools
+    assert_eq!(tree.visible_indices(), vec![0]);
+    tree.handle_key(KeyEvent::ctrl('a')); // all
+    assert_eq!(tree.visible_indices(), vec![0, 1]);
+    tree.handle_key(KeyEvent::shift('T'));
+    assert!(tree.show_timestamps);
+    tree.handle_key(KeyEvent::shift('L'));
+    assert!(tree.is_editing_label());
+    for ch in "main".chars() {
+        tree.handle_key(KeyEvent::char(ch));
+    }
+    assert_eq!(
+        tree.handle_key(KeyEvent::named(KeyCode::Enter)),
+        SelectorOutcome::Action(TreeSelectorAction::SetLabel {
+            entry_id: "e1".into(),
+            label: Some("main".into()),
+        })
+    );
+    tree.handle_key(KeyEvent::named(KeyCode::Enter)); // open summarize prompt
+    assert!(tree.is_prompting_summarize());
+    assert_eq!(
+        tree.handle_key(KeyEvent::named(KeyCode::Enter)),
+        SelectorOutcome::Action(TreeSelectorAction::Navigate {
+            entry_id: "e1".into(),
+            summarize: true,
+        })
+    );
+
+    // ResumeSelector: scope, sort, named-only, path, rename, delete confirm.
+    let mut rs = ResumeSelector::new(vec![
+        ResumeSessionItem {
+            session_id: "s1".into(),
+            name: Some("Alpha".into()),
+            cwd: "/work/a".into(),
+            path: "/home/u/.pi/s1.jsonl".into(),
+            updated_at_ms: 100,
+            message_count: 5,
+            preview: "first".into(),
+            is_local: true,
+        },
+        ResumeSessionItem {
+            session_id: "s2".into(),
+            name: None,
+            cwd: "/work/b".into(),
+            path: "/home/u/.pi/s2.jsonl".into(),
+            updated_at_ms: 200,
+            message_count: 20,
+            preview: "global".into(),
+            is_local: false,
+        },
+    ]);
+    assert_eq!(rs.visible_indices().len(), 1);
+    rs.handle_key(KeyEvent::named(KeyCode::Tab)); // Global
+    assert_eq!(rs.visible_indices().len(), 2);
+    rs.handle_key(KeyEvent::ctrl('n')); // named only
+    assert_eq!(rs.visible_indices(), vec![0]);
+    rs.handle_key(KeyEvent::ctrl('p'));
+    assert!(rs.show_paths);
+    rs.handle_key(KeyEvent::ctrl('r'));
+    rs.handle_key(KeyEvent::char('2'));
+    assert_eq!(
+        rs.handle_key(KeyEvent::named(KeyCode::Enter)),
+        SelectorOutcome::Action(ResumeSelectorAction::Rename {
+            session_id: "s1".into(),
+            name: "Alpha2".into(),
+        })
+    );
+    rs.handle_key(KeyEvent::ctrl('d'));
+    assert!(rs.is_confirming_delete());
+    assert_eq!(
+        rs.handle_key(KeyEvent::char('y')),
+        SelectorOutcome::Action(ResumeSelectorAction::Delete { session_id: "s1".into() })
+    );
+
+    // SettingsSelector: cycle bool + drill into submenu + pop back.
+    let mut ss = SettingsSelector::new(vec![
+        SettingItem {
+            id: "compact".into(),
+            label: "Compact Mode".into(),
+            description: "Toggle compact cards".into(),
+            kind: SettingKind::Bool(false),
+        },
+        SettingItem {
+            id: "display".into(),
+            label: "Display".into(),
+            description: "Display submenu".into(),
+            kind: SettingKind::Submenu(vec![SettingItem {
+                id: "scrollbar".into(),
+                label: "Scrollbar".into(),
+                description: "Scrollbar mode".into(),
+                kind: SettingKind::Choice {
+                    options: vec!["auto".into(), "always".into(), "never".into()],
+                    index: 0,
+                },
+            }]),
+        },
+    ]);
+    assert_eq!(
+        ss.handle_key(KeyEvent::named(KeyCode::Enter)),
+        SelectorOutcome::Action(SettingsAction::Update { id: "compact".into(), value: json!(true) })
+    );
+    ss.handle_key(KeyEvent::named(KeyCode::Down));
+    ss.handle_key(KeyEvent::named(KeyCode::Enter)); // enter submenu
+    assert_eq!(ss.depth(), 1);
+    assert_eq!(
+        ss.handle_key(KeyEvent::named(KeyCode::Enter)),
+        SelectorOutcome::Action(SettingsAction::Update {
+            id: "scrollbar".into(),
+            value: json!("always"),
+        })
+    );
+    assert_eq!(ss.handle_key(KeyEvent::named(KeyCode::Esc)), SelectorOutcome::Handled);
+    assert_eq!(ss.depth(), 0);
+    assert_eq!(ss.handle_key(KeyEvent::named(KeyCode::Esc)), SelectorOutcome::Closed);
+
+    // AuthLoginModal: API key masked & never leaked to buffer/Debug!
+    let mut auth = AuthLoginModal::api_key("openai", "Enter OPENAI_API_KEY");
+    for ch in "sk-secret-999".chars() {
+        auth.handle_key(KeyEvent::char(ch));
+    }
+    assert!(!format!("{auth:?}").contains("sk-secret-999"));
+    let mut buf = CellBuffer::new(80, 12);
+    let abounds = buf.bounds();
+    auth.render(&mut buf, abounds, &Theme::metis_default());
+    let screen = buf_text(&buf);
+    assert!(!screen.contains("sk-secret-999"));
+    assert!(screen.contains("•••••••••••••"));
+    assert_eq!(
+        auth.handle_key(KeyEvent::named(KeyCode::Enter)),
+        SelectorOutcome::Action(AuthLoginAction::SubmitApiKey {
+            provider: "openai".into(),
+            api_key: "sk-secret-999".into(),
+        })
+    );
+
+    // SearchOverlay: whitespace-normalized search + clickable ↑/↓/× buttons.
+    let theme = Theme::metis_default();
+    let rows = vec![
+        StyledRow::decoration(vec![StyledSpan::new("hello    world   again", Style::new())], RowBreakKind::HardNewline),
+        StyledRow::decoration(vec![StyledSpan::new("second HELLO\tworld hit", Style::new())], RowBreakKind::HardNewline),
+    ];
+    let mut search = SearchOverlay::new();
+    for ch in "hello world".chars() {
+        search.handle_key(KeyEvent::char(ch), &rows);
+    }
+    assert_eq!(search.matches.len(), 2);
+    assert_eq!(search.current_index, 0);
+    let mut sbuf = CellBuffer::new(60, 1);
+    let sbounds = sbuf.bounds();
+    search.render(&mut sbuf, sbounds, &theme);
+    let next_btn = search.button_targets().iter().find(|b| b.value == SearchButton::Next).unwrap().rect;
+    assert_eq!(
+        search.handle_mouse(MouseEvent::left_click(next_btn.x, next_btn.y)),
+        SelectorOutcome::Action(SearchOverlayAction::JumpToRow { row: 1, match_index: 1 })
+    );
+    let prev_btn = search.button_targets().iter().find(|b| b.value == SearchButton::Prev).unwrap().rect;
+    assert_eq!(
+        search.handle_mouse(MouseEvent::left_click(prev_btn.x, prev_btn.y)),
+        SelectorOutcome::Action(SearchOverlayAction::JumpToRow { row: 0, match_index: 0 })
+    );
+    let close_btn = search.button_targets().iter().find(|b| b.value == SearchButton::Close).unwrap().rect;
+    assert_eq!(
+        search.handle_mouse(MouseEvent::left_click(close_btn.x, close_btn.y)),
+        SelectorOutcome::Closed
+    );
+
+    // BashExecutionCard: `!` vs `!!` + Ctrl+O + copy provenance.
+    let mut bash = BashExecutionCard::new("ls -la", true);
+    bash.running = false;
+    bash.exit_code = Some(0);
+    bash.output = "file1.rs\nfile2.rs".into();
+    let brows = bash.render_rows(80, &theme);
+    assert!(brows[0].plain_text().contains("!! ls -la"));
+    assert!(brows[0].plain_text().contains("no-context"));
+    let copied = SelectionExtractor::extract(&brows, SelectionRange::new(0, 0, brows.len() - 1, 80)).unwrap();
+    assert_eq!(copied, "file1.rs\nfile2.rs");
+}
+
+// ===========================================================================
+// 4. QuestionnaireModal Byte-Level JSON Contract & Full Interactive Flow
+// ===========================================================================
+
+fn sample_two_questions(mode: QuestionMode) -> QuestionParams {
+    QuestionParams {
+        mode,
+        questions: vec![
+            QuestionData {
+                header: "Auth".into(),
+                question: "Which auth method should we use?".into(),
+                multi_select: false,
+                options: vec![
+                    QuestionOption {
+                        label: "OAuth (Recommended)".into(),
+                        description: "Browser flow".into(),
+                        preview: Some("```ts\nloginWithOAuth()\n```".into()),
+                    },
+                    QuestionOption {
+                        label: "API Key".into(),
+                        description: "Manual token".into(),
+                        preview: None,
+                    },
+                ],
+            },
+            QuestionData {
+                header: "Features".into(),
+                question: "Which features should we enable?".into(),
+                multi_select: true,
+                options: vec![
+                    QuestionOption {
+                        label: "LaTeX".into(),
+                        description: "Math rendering".into(),
+                        preview: Some("should never echo on multi".into()),
+                    },
+                    QuestionOption {
+                        label: "Mermaid".into(),
+                        description: "Diagram rendering".into(),
+                        preview: None,
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+#[test]
+fn questionnaire_byte_exact_json_contract_preview_notes_and_global_note_omission() {
+    let params = sample_two_questions(QuestionMode::Blocking);
+    assert!(validate_question_params(&params).is_ok());
+
+    let mut q = QuestionnaireModal::new("req-1", params);
+    assert!(q.take_bell_flag());
+    assert!(!q.take_bell_flag());
+
+    // Tab 0: select first option (carries preview), add per-question note, hide & reopen without losing state.
+    q.handle_key(KeyEvent::char('n'));
+    for ch in "prefer PKCE".chars() {
+        q.handle_key(KeyEvent::char(ch));
+    }
+    q.handle_key(KeyEvent::named(KeyCode::Enter)); // save note
+    assert_eq!(q.toggle_collapsed(), QuestionnaireOutcome::CollapsedChanged(true));
+    assert_eq!(q.toggle_collapsed(), QuestionnaireOutcome::CollapsedChanged(false));
+    assert_eq!(q.handle_key(KeyEvent::named(KeyCode::Enter)), QuestionnaireOutcome::Handled); // confirm tab 0 -> moves to tab 1
+
+    // Tab 1 (multi-select): toggle option 0 ("LaTeX"), move to "Type something.", type custom note via $EDITOR.
+    q.handle_key(KeyEvent::char(' ')); // check LaTeX
+    q.handle_key(KeyEvent::named(KeyCode::Down)); // option 1
+    q.handle_key(KeyEvent::named(KeyCode::Down)); // "Type something."
+    assert!(q.input_mode);
+    match q.handle_key(KeyEvent::ctrl('g')) {
+        QuestionnaireOutcome::OpenExternalEditor { target, .. } => {
+            q.apply_external_editor_result(target, Some("also Kitty".into()));
+        }
+        other => panic!("expected external editor handoff, got {other:?}"),
+    }
+    q.handle_key(KeyEvent::named(KeyCode::Enter)); // confirm tab 1 -> moves to Submit tab
+    assert!(q.is_on_submit_tab());
+
+    // Submit WITHOUT a global note -> verify `globalNote`, `timedOut`, `unanswered`, `error` are ALL absent!
+    let result = match q.handle_key(KeyEvent::named(KeyCode::Enter)) {
+        QuestionnaireOutcome::Done(r) => r,
+        other => panic!("expected Done, got {other:?}"),
+    };
+    let val: Value = serde_json::to_value(&result).unwrap();
+    let obj = val.as_object().unwrap();
+    assert_eq!(obj.get("cancelled"), Some(&json!(false)));
+    assert!(!obj.contains_key("globalNote"), "globalNote must be omitted when empty: {val}");
+    assert!(!obj.contains_key("timedOut"), "timedOut must be omitted: {val}");
+    assert!(!obj.contains_key("unanswered"), "unanswered must be omitted on full submit: {val}");
+    assert!(!obj.contains_key("error"));
+
+    let answers = val["answers"].as_array().unwrap();
+    assert_eq!(answers.len(), 2);
+    // Single-select option echoes `preview` and `notes`, omits `selected`.
+    assert_eq!(answers[0]["kind"], json!("option"));
+    assert_eq!(answers[0]["answer"], json!("OAuth (Recommended)"));
+    assert_eq!(answers[0]["notes"], json!("prefer PKCE"));
+    assert_eq!(answers[0]["preview"], json!("```ts\nloginWithOAuth()\n```"));
+    assert!(answers[0].as_object().unwrap().get("selected").is_none());
+
+    // Multi-select carries `selected` + `answer`, NEVER echoes `preview`!
+    assert_eq!(answers[1]["kind"], json!("multi"));
+    assert_eq!(answers[1]["selected"], json!(["LaTeX"]));
+    assert_eq!(answers[1]["answer"], json!("also Kitty"));
+    assert!(answers[1].as_object().unwrap().get("preview").is_none());
+}
+
+#[test]
+fn questionnaire_skip_timeout_is_never_approval_and_cancel_preserves_global_note() {
+    // 1. Skip mode 10-minute deadline => cancelled: true, timedOut: true (NEVER approval!).
+    let mut skip_q = QuestionnaireModal::new("req-skip", sample_two_questions(QuestionMode::Skip));
+    assert_eq!(skip_q.remaining_skip_ms(), Some(SKIP_TIMEOUT_MS));
+    assert_eq!(skip_q.tick(Duration::from_secs(300)), QuestionnaireOutcome::Handled);
+    assert_eq!(skip_q.remaining_skip_ms(), Some(SKIP_TIMEOUT_MS / 2));
+
+    let timed_out_res = match skip_q.tick(Duration::from_secs(300)) {
+        QuestionnaireOutcome::Done(r) => r,
+        other => panic!("expected timeout Done, got {other:?}"),
+    };
+    let val: Value = serde_json::to_value(&timed_out_res).unwrap();
+    assert_eq!(val["cancelled"], json!(true));
+    assert_eq!(val["timedOut"], json!(true));
+    assert_eq!(val["unanswered"], json!([0, 1]));
+
+    // 2. User decline (`Esc`) with globalNote on Submit tab => cancelled: true, NO timedOut, globalNote preserved!
+    let mut cancel_q = QuestionnaireModal::new("req-cancel", sample_two_questions(QuestionMode::Skip));
+    cancel_q.handle_key(KeyEvent::named(KeyCode::Tab));
+    cancel_q.handle_key(KeyEvent::named(KeyCode::Tab)); // Submit tab
+    assert!(cancel_q.is_on_submit_tab());
+    cancel_q.handle_key(KeyEvent::char('n'));
+    for ch in "need more context".chars() {
+        cancel_q.handle_key(KeyEvent::char(ch));
+    }
+    cancel_q.handle_key(KeyEvent::named(KeyCode::Enter)); // commit global note
+    let cancel_res = match cancel_q.handle_key(KeyEvent::named(KeyCode::Esc)) {
+        QuestionnaireOutcome::Done(r) => r,
+        other => panic!("expected cancel Done, got {other:?}"),
+    };
+    let cval: Value = serde_json::to_value(&cancel_res).unwrap();
+    assert_eq!(cval["cancelled"], json!(true));
+    assert!(cval.as_object().unwrap().get("timedOut").is_none());
+    assert!(cval.as_object().unwrap().get("unanswered").is_none());
+    assert_eq!(cval["globalNote"], json!("need more context"));
+
+    // 3. Single-select custom empty answer serializes explicit `"answer": null` and omits preview.
+    let single = QuestionParams {
+        mode: QuestionMode::Blocking,
+        questions: vec![sample_two_questions(QuestionMode::Blocking).questions[0].clone()],
+    };
+    let mut custom_q = QuestionnaireModal::new("req-custom", single);
+    custom_q.handle_key(KeyEvent::named(KeyCode::Down)); // option 1
+    custom_q.handle_key(KeyEvent::named(KeyCode::Down)); // "Type something."
+    let empty_custom = match custom_q.handle_key(KeyEvent::named(KeyCode::Enter)) {
+        QuestionnaireOutcome::Done(r) => r,
+        other => panic!("expected Done, got {other:?}"),
+    };
+    let ev: Value = serde_json::to_value(&empty_custom).unwrap();
+    assert_eq!(ev["answers"][0]["kind"], json!("custom"));
+    assert_eq!(ev["answers"][0].as_object().unwrap().get("answer"), Some(&Value::Null));
+    assert!(ev["answers"][0].as_object().unwrap().get("preview").is_none());
+}
+
+// ===========================================================================
+// 5. Metis Feature Panels (BTW, Goal/Judge, Subagents, BgShell, Condense, MCP)
+// ===========================================================================
+
+#[test]
+fn metis_feature_panels_key_and_mouse_interactions() {
+    let theme = Theme::metis_default();
+
+    // BtwPanel: 90%x70% geometry, access toggle, submit, reset, handoff.
+    let mut btw = BtwPanel::new();
+    let r = BtwPanel::modal_rect(Rect::new(0, 0, 100, 40));
+    assert_eq!((r.width, r.height), (90, 28));
+    assert_eq!(
+        btw.handle_key(KeyEvent::alt('p')),
+        SelectorOutcome::Action(BtwAction::ToggleAccess(BtwAccess::ReadWrite))
+    );
+    for ch in "explain diff".chars() {
+        btw.handle_key(KeyEvent::char(ch));
+    }
+    assert_eq!(
+        btw.handle_key(KeyEvent::named(KeyCode::Enter)),
+        SelectorOutcome::Action(BtwAction::Submit("explain diff".into()))
+    );
+    assert_eq!(btw.handle_key(KeyEvent::ctrl('r')), SelectorOutcome::Action(BtwAction::Reset));
+    assert_eq!(btw.handle_key(KeyEvent::ctrl('h')), SelectorOutcome::Action(BtwAction::Handoff));
+
+    // GoalPopup: Esc emits op.cancel(op_id) when active op exists, else Close!
+    let mut goal = GoalPopup::new(GoalSnapshot {
+        id: "g1".into(),
+        objective: "Ship Rust TUI".into(),
+        status: GoalStatus::Active,
+        contract: Some("Zero warnings".into()),
+        gates: vec![GoalGateView { mode: "auto".into(), command: "cargo test".into(), status: Some("pass".into()) }],
+        last_judge_verdict: Some("continue".into()),
+        last_judge_reason: Some("Tests green".into()),
+        last_judge_next_step: Some("Add panels".into()),
+        wait_barrier: None,
+        notes: Vec::new(),
+        active_op_id: Some("op-judge-42".into()),
+    });
+    assert_eq!(
+        goal.handle_key(KeyEvent::named(KeyCode::Esc)),
+        SelectorOutcome::Action(GoalAction::CancelOp { op_id: "op-judge-42".into() })
+    );
+    goal.goal.active_op_id = None;
+    goal.handle_key(KeyEvent::char('n'));
+    for ch in "keep concise".chars() {
+        goal.handle_key(KeyEvent::char(ch));
+    }
+    assert_eq!(
+        goal.handle_key(KeyEvent::named(KeyCode::Enter)),
+        SelectorOutcome::Action(GoalAction::AddNote {
+            goal_id: "g1".into(),
+            note: "keep concise".into(),
+        })
+    );
+    assert_eq!(goal.handle_key(KeyEvent::named(KeyCode::Esc)), SelectorOutcome::Action(GoalAction::Close));
+
+    // GoalJudgeViewer: Esc -> CancelOp when running.
+    let mut jv = GoalJudgeViewer::new(
+        "Judge",
+        vec![JudgeTurnView {
+            turn: 1,
+            verdict: "continue".into(),
+            reason: "Progressing".into(),
+            next_step: None,
+        }],
+        Some("op-j1".into()),
+    );
+    assert_eq!(
+        jv.handle_key(KeyEvent::named(KeyCode::Esc)),
+        SelectorOutcome::Action(GoalJudgeAction::CancelOp { op_id: "op-j1".into() })
+    );
+
+    // SubagentWidget: needs_input sorted first + click opens agent ID; SubagentViewer actions.
+    let mut sw = SubagentWidget::new();
+    sw.agents = vec![
+        SubagentSummary {
+            id: "a-run".into(),
+            name: "builder".into(),
+            state: "running".into(),
+            active_tools: vec!["bash".into()],
+            tool_uses: 3,
+            total_tokens: 4500,
+            thinking: false,
+            elapsed_secs: 14,
+            running_elapsed_ms: 900,
+        },
+        SubagentSummary {
+            id: "a-wait".into(),
+            name: "reviewer".into(),
+            state: "needs_input".into(),
+            active_tools: Vec::new(),
+            tool_uses: 1,
+            total_tokens: 1200,
+            thinking: false,
+            elapsed_secs: 8,
+            running_elapsed_ms: 0,
+        },
+    ];
+    assert!(sw.tick(Duration::from_millis(200)));
+    let mut sbuf = CellBuffer::new(90, 10);
+    let sw_bounds = sbuf.bounds();
+    sw.render(&mut sbuf, sw_bounds, &theme);
+    assert_eq!(
+        sw.handle_mouse(MouseEvent::left_click(4, 1)),
+        Some(SubagentWidgetAction::OpenAgent("a-wait".into()))
+    );
+
+    let mut viewer = SubagentViewer::new(
+        vec![
+            SubagentViewerTab {
+                agent_id: "a-wait".into(),
+                name: "reviewer".into(),
+                state: "needs_input".into(),
+                model: Some("sonnet".into()),
+                rows: Vec::new(),
+                next_cursor: Some(10),
+                scroll: 0,
+            },
+            SubagentViewerTab {
+                agent_id: "a-run".into(),
+                name: "builder".into(),
+                state: "running".into(),
+                model: None,
+                rows: Vec::new(),
+                next_cursor: None,
+                scroll: 0,
+            },
+        ],
+        Some("a-wait"),
+    );
+    viewer.handle_key(KeyEvent::char('a'));
+    for ch in "proceed".chars() {
+        viewer.handle_key(KeyEvent::char(ch));
+    }
+    assert_eq!(
+        viewer.handle_key(KeyEvent::named(KeyCode::Enter)),
+        SelectorOutcome::Action(SubagentViewerAction::Answer {
+            agent_id: "a-wait".into(),
+            text: "proceed".into(),
+        })
+    );
+    assert_eq!(
+        viewer.handle_key(KeyEvent::ctrl('x')),
+        SelectorOutcome::Action(SubagentViewerAction::Interrupt { agent_id: "a-wait".into() })
+    );
+    assert_eq!(
+        viewer.handle_key(KeyEvent::named(KeyCode::Tab)),
+        SelectorOutcome::Action(SubagentViewerAction::Inspect {
+            agent_id: "a-run".into(),
+            after: None,
+        })
+    );
+
+    // BackgroundShellWidget: alt+w/q/e/r + mouse click.
+    let mut bg = BackgroundShellWidget::new();
+    bg.sessions = vec![
+        BgShellSession {
+            id: 1,
+            command: "npm run dev".into(),
+            running: true,
+            terminating: false,
+            exit_code: None,
+            output_tail: "ready on :3000".into(),
+            updated_ago_secs: 5,
+        },
+        BgShellSession {
+            id: 2,
+            command: "cargo watch".into(),
+            running: false,
+            terminating: false,
+            exit_code: Some(0),
+            output_tail: "ok".into(),
+            updated_ago_secs: 120,
+        },
+    ];
+    let mut bbuf = CellBuffer::new(90, 10);
+    let bb_bounds = bbuf.bounds();
+    bg.render(&mut bbuf, bb_bounds, &theme);
+    assert_eq!(bg.handle_key(KeyEvent::alt('w')), Some(BgShellAction::ToggledFold(false)));
+    assert_eq!(bg.handle_key(KeyEvent::alt('e')), Some(BgShellAction::SelectedSession(2)));
+    assert_eq!(bg.handle_key(KeyEvent::alt('q')), Some(BgShellAction::SelectedSession(1)));
+    assert_eq!(bg.handle_key(KeyEvent::alt('r')), Some(BgShellAction::CloseSession(1)));
+    assert_eq!(bg.handle_mouse(MouseEvent::left_click(2, 0)), Some(BgShellAction::ToggledFold(true)));
+
+    // CondenseFormModal & McpPanel.
+    let mut cf = CondenseFormModal::default_pruner_form();
+    cf.handle_key(KeyEvent::named(KeyCode::Enter)); // agent-message -> on-demand
+    match cf.handle_key(KeyEvent::ctrl('s')) {
+        SelectorOutcome::Action(CondenseFormAction::Save(map)) => {
+            assert_eq!(map.get("pruneOn"), Some(&json!("on-demand")));
+        }
+        other => panic!("expected Save, got {other:?}"),
+    }
+
+    let mut mcp = McpPanel::new(vec![McpServerItem {
+        name: "github".into(),
+        transport: "stdio".into(),
+        status: McpServerStatus::Connected,
+        enabled: true,
+        tool_count: 14,
+        resource_count: 2,
+        tools: vec!["create_issue".into(), "list_prs".into()],
+    }]);
+    assert_eq!(
+        mcp.handle_key(KeyEvent::char('r')),
+        SelectorOutcome::Action(McpAction::Reconnect { server: "github".into() })
+    );
+    assert_eq!(
+        mcp.handle_key(KeyEvent::char('a')),
+        SelectorOutcome::Action(McpAction::Authenticate { server: "github".into() })
+    );
+    assert_eq!(
+        mcp.handle_key(KeyEvent::char('t')),
+        SelectorOutcome::Action(McpAction::ToggleEnabled { server: "github".into(), enabled: false })
+    );
+}
+
+#[test]
+fn additional_edge_cases_cycles_validation_oauth_stats_and_overflow() {
+    let theme = Theme::metis_default();
+
+    // 1. CodemodeTreeCard breaks cyclic parent_tool_call_id safely without losing nodes.
+    let mut a = CompactToolCard::new("a", "codemode");
+    a.parent_tool_call_id = Some("b".into());
+    let mut b = CompactToolCard::new("b", "read");
+    b.parent_tool_call_id = Some("a".into());
+    let trees = CodemodeTreeCard::from_flat_calls(vec![a, b]);
+    assert_eq!(trees.len(), 1);
+    assert_eq!(trees[0].children.len(), 1);
+
+    // 2. Questionnaire validation catches schema violations.
+    assert_eq!(
+        validate_question_params(&QuestionParams { questions: vec![], mode: QuestionMode::Blocking }),
+        Err(QuestionnaireValidationError::NoQuestions)
+    );
+    let mut bad_reserved = sample_two_questions(QuestionMode::Blocking);
+    bad_reserved.questions[0].options[0].label = SENTINEL_OTHER.into();
+    assert_eq!(
+        validate_question_params(&bad_reserved),
+        Err(QuestionnaireValidationError::ReservedLabel)
+    );
+    let mut bad_dup = sample_two_questions(QuestionMode::Blocking);
+    bad_dup.questions[0].options[1].label = bad_dup.questions[0].options[0].label.clone();
+    assert_eq!(
+        validate_question_params(&bad_dup),
+        Err(QuestionnaireValidationError::DuplicateOptionLabel)
+    );
+
+    // 3. Questionnaire partial submit populates `unanswered` with skipped indices.
+    let mut partial = QuestionnaireModal::new("req-p", sample_two_questions(QuestionMode::Blocking));
+    partial.handle_key(KeyEvent::named(KeyCode::Enter)); // answer tab 0 -> moves to tab 1
+    partial.handle_key(KeyEvent::named(KeyCode::Tab)); // skip tab 1 -> Submit tab
+    let pres = match partial.handle_key(KeyEvent::named(KeyCode::Enter)) {
+        QuestionnaireOutcome::Done(r) => r,
+        other => panic!("expected Done, got {other:?}"),
+    };
+    let pval: Value = serde_json::to_value(&pres).unwrap();
+    assert_eq!(pval["cancelled"], json!(false));
+    assert_eq!(pval["unanswered"], json!([1]));
+    assert!(pval.as_object().unwrap().get("timedOut").is_none());
+
+    // 4. AuthLoginModal OAuth + DeviceCode + LogoutSelector.
+    let mut oauth = AuthLoginModal::oauth("anthropic", "l-42", "https://auth.example", "Paste code");
+    for ch in "code-xyz".chars() {
+        oauth.handle_key(KeyEvent::char(ch));
+    }
+    assert_eq!(
+        oauth.handle_key(KeyEvent::named(KeyCode::Enter)),
+        SelectorOutcome::Action(AuthLoginAction::SubmitOAuthCode {
+            login_id: "l-42".into(),
+            code: "code-xyz".into(),
+        })
+    );
+    assert_eq!(
+        oauth.handle_key(KeyEvent::named(KeyCode::Esc)),
+        SelectorOutcome::Action(AuthLoginAction::Cancel { login_id: Some("l-42".into()) })
+    );
+    let mut logout = LogoutSelector::new(vec![CredentialChoice {
+        provider: "openai".into(),
+        kind: "api_key".into(),
+        label: "work".into(),
+    }]);
+    assert_eq!(
+        logout.handle_key(KeyEvent::named(KeyCode::Enter)),
+        SelectorOutcome::Action(LogoutAction::Logout { provider: "openai".into() })
+    );
+
+    // 5. HotkeysModal + SessionStatsModal.
+    let mut hk = HotkeysModal::new(vec![
+        HotkeyEntry { category: "View".into(), shortcut: "Ctrl+O".into(), description: "Expand tools".into() },
+        HotkeyEntry { category: "Search".into(), shortcut: "Ctrl+Shift+F".into(), description: "Find in chat".into() },
+    ]);
+    for ch in "find".chars() {
+        hk.handle_key(KeyEvent::char(ch));
+    }
+    assert_eq!(hk.filtered().len(), 1);
+    assert_eq!(hk.filtered()[0].shortcut, "Ctrl+Shift+F");
+
+    let stats = SessionStatsModal::new(SessionStatsData {
+        session_name: Some("audit".into()),
+        cache_hit_pct: Some(74.5),
+        cache_waste: vec![
+            CacheWasteBreakdown { reason: "system prompt edited".into(), wasted_tokens: 4_000, occurrences: 1 },
+            CacheWasteBreakdown { reason: "tool schema churn".into(), wasted_tokens: 2_500, occurrences: 3 },
+        ],
+        ..Default::default()
+    });
+    assert_eq!(stats.data.total_wasted_tokens(), 6_500);
+    assert!(stats.lines().iter().any(|l| l.contains("6.5k tokens")));
+
+    // 6. SubagentWidget overflow (+2 more active) & reduced-motion zero timers.
+    let mut sw = SubagentWidget::new();
+    sw.reduced_motion = true;
+    for i in 0..7 {
+        sw.agents.push(SubagentSummary {
+            id: format!("a-{i}"),
+            name: format!("worker-{i}"),
+            state: "running".into(),
+            active_tools: Vec::new(),
+            tool_uses: 1,
+            total_tokens: 500,
+            thinking: true,
+            elapsed_secs: 5,
+            running_elapsed_ms: 1000,
+        });
+    }
+    assert_eq!(sw.next_tick_interval(), None);
+    let rows = sw.render_rows_at(0, 0, 80, &theme);
+    assert!(rows.last().unwrap().plain_text().contains("+2 more active"));
+
+    // 7. CondenseProgressWidget inactive vs active + CondenseFormModal reset.
+    let inactive = CondenseProgressWidget {
+        active: false,
+        phase: "idle".into(),
+        completed: 0,
+        total: 0,
+        saved_tokens: 0,
+    };
+    assert!(inactive.render_row(80, &theme).is_none());
+    let mut cf = CondenseFormModal::default_pruner_form();
+    cf.handle_key(KeyEvent::named(KeyCode::Enter));
+    assert!(cf.dirty);
+    cf.handle_key(KeyEvent::ctrl('r'));
+    assert_eq!(cf.values_map().get("pruneOn"), Some(&json!("agent-message")));
+
+    // 8. GoalPopup Paused/Complete status controls.
+    assert_eq!(GoalStatus::Active.controls(), &[GoalControlKind::Pause]);
+    assert_eq!(GoalStatus::Paused.controls(), &[GoalControlKind::Resume, GoalControlKind::Clear]);
+    assert_eq!(GoalStatus::Complete.controls(), &[GoalControlKind::Clear]);
+}
