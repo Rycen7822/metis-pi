@@ -240,13 +240,13 @@ impl TableHoldbackScanner {
         let source_start = self.source_offset;
         let fence_kind = self.fence_tracker.kind();
 
-        let candidate = if fence_kind == FenceKind::Other {
+        let segs = if fence_kind == FenceKind::Other {
             None
         } else {
-            table_candidate_text(line)
+            parse_table_segments(strip_blockquote_prefix(line).trim())
         };
-        let is_header = candidate.is_some_and(is_table_header_line);
-        let is_delimiter = candidate.is_some_and(is_table_delimiter_line);
+        let is_header = segs.as_deref().is_some_and(is_table_header_segments);
+        let is_delimiter = segs.as_deref().is_some_and(is_table_delimiter_segments);
 
         if strip_blockquote_prefix(line).is_empty() {
             self.in_table = false;
@@ -345,26 +345,19 @@ fn parse_table_segments(line: &str) -> Option<Vec<&str>> {
     (!segs.is_empty()).then_some(segs)
 }
 
-fn table_candidate_text(line: &str) -> Option<&str> {
-    let stripped = strip_blockquote_prefix(line).trim();
-    parse_table_segments(stripped).map(|_| stripped)
+fn is_table_header_segments(segs: &[&str]) -> bool {
+    segs.iter().any(|s| !s.is_empty())
 }
 
-fn is_table_header_line(line: &str) -> bool {
-    parse_table_segments(line).is_some_and(|segs| segs.iter().any(|s| !s.is_empty()))
-}
-
-fn is_table_delimiter_line(line: &str) -> bool {
-    parse_table_segments(line).is_some_and(|segs| {
-        segs.into_iter().all(|seg| {
-            let t = seg.trim();
-            if t.is_empty() {
-                return false;
-            }
-            let t = t.strip_prefix(':').unwrap_or(t);
-            let t = t.strip_suffix(':').unwrap_or(t);
-            t.len() >= 3 && t.chars().all(|c| c == '-')
-        })
+fn is_table_delimiter_segments(segs: &[&str]) -> bool {
+    segs.iter().all(|seg| {
+        let t = seg.trim();
+        if t.is_empty() {
+            return false;
+        }
+        let t = t.strip_prefix(':').unwrap_or(t);
+        let t = t.strip_suffix(':').unwrap_or(t);
+        t.len() >= 3 && t.chars().all(|c| c == '-')
     })
 }
 
@@ -574,10 +567,10 @@ impl StreamingMarkdown {
                     width,
                     has_next_block: has_next,
                 };
-                if let Some(cached) = self.block_cache.get(&key) {
+                if let Some(cached) = self.block_cache.remove(&key) {
                     self.cache_hits += 1;
                     output.extend(cached.iter().cloned());
-                    next_cache.insert(key, cached.clone());
+                    next_cache.insert(key, cached);
                     continue;
                 }
                 self.block_renders += 1;
@@ -612,7 +605,7 @@ impl StreamingMarkdown {
     }
 }
 
-/// One-shot convenience renderer for complete Markdown documents.
+/// One-shot convenience renderer for complete Markdown documents (direct uncached path).
 pub fn render_markdown(
     markdown: &str,
     width: usize,
@@ -620,8 +613,20 @@ pub fn render_markdown(
     options: &MarkdownOptions,
     hooks: &dyn MarkdownHooks,
 ) -> Vec<StyledRow> {
-    let mut streamer = StreamingMarkdown::new(options.clone());
-    streamer.render(markdown, width, theme, hooks, true)
+    let width = width.max(1);
+    let sanitized = sanitize_untrusted(markdown, SanitizeMode::Multiline);
+    let prepared = sanitized.as_ref();
+    if prepared.trim().is_empty() {
+        return Vec::new();
+    }
+    let blocks = split_top_level_blocks(prepared);
+    let total = blocks.len();
+    let mut output = Vec::new();
+    for (idx, range) in blocks.iter().enumerate() {
+        let block_src = &prepared[range.start..range.end];
+        output.extend(render_block_markdown(block_src, width, theme, options, hooks, idx + 1 < total));
+    }
+    output
 }
 
 // ---------------------------------------------------------------------------
@@ -1269,20 +1274,7 @@ impl<'a> BlockRenderer<'a> {
         };
 
         if highlighted.is_empty() {
-            let mut empty = StyledRow {
-                cells: Vec::new(),
-                copy_spans: vec![CopySpan {
-                    col_start: 0,
-                    col_end: 0,
-                    kind: CopySpanKind::LogicalRange {
-                        text: String::new(),
-                        byte_start: 0,
-                        byte_end: 0,
-                    },
-                }],
-                line_break: RowBreakKind::HardNewline,
-                soft_wrap_bridge: String::new(),
-            };
+            let mut empty = StyledRow::empty_logical(RowBreakKind::HardNewline);
             empty.prepend(&wrap_opts.first_prefix);
             self.rows.push(empty);
         } else {
@@ -1325,12 +1317,7 @@ impl<'a> BlockRenderer<'a> {
         // Compute natural width and capped longest-word width for every column.
         let mut natural = vec![1usize; num_cols];
         let mut min_word = vec![1usize; num_cols];
-        for (col, cell) in table.header.iter().enumerate() {
-            let plain = cell_plain_text(cell);
-            natural[col] = natural[col].max(display_width(&plain));
-            min_word[col] = min_word[col].max(longest_word_width(&plain, MAX_UNBROKEN_WORD_WIDTH));
-        }
-        for row in &table.rows {
+        for row in std::iter::once(&table.header).chain(table.rows.iter()) {
             for (col, cell) in row.iter().take(num_cols).enumerate() {
                 let plain = cell_plain_text(cell);
                 natural[col] = natural[col].max(display_width(&plain));

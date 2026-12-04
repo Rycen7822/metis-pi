@@ -154,14 +154,15 @@ pub fn normalize_terminal_output(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Strip untrusted terminal escape sequences (CSI, OSC, DCS, APC, PM, SOS,
-/// 2-byte ESC, 8-bit C1 introducers) and sanitize C0/C1/DEL control characters.
-///
-/// Untrusted strings from model output, shell output, filenames, logs, or
-/// plugins MUST pass through this boundary before layout/rendering so they
-/// can never inject terminal commands.
-pub fn sanitize_untrusted(input: &str, mode: SanitizeMode) -> Cow<'_, str> {
-    if is_clean_for_mode(input, mode) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ControlPolicy {
+    Multiline,
+    CollapseSpace,
+    StripAll,
+}
+
+fn sanitize_with_policy(input: &str, policy: ControlPolicy) -> Cow<'_, str> {
+    if is_clean_for_policy(input, policy) {
         return Cow::Borrowed(input);
     }
 
@@ -172,14 +173,10 @@ pub fn sanitize_untrusted(input: &str, mode: SanitizeMode) -> Cow<'_, str> {
 
     while i < bytes.len() {
         let b = bytes[i];
-
-        // 7-bit ESC sequence: strip entirely.
         if b == 0x1B {
             i = skip_esc_sequence(bytes, i);
             continue;
         }
-
-        // Fast ASCII path.
         if b < 0x80 {
             if (0x20..=0x7E).contains(&b) {
                 if pending_space {
@@ -190,32 +187,25 @@ pub fn sanitize_untrusted(input: &str, mode: SanitizeMode) -> Cow<'_, str> {
                 i += 1;
                 continue;
             }
-            match mode {
-                SanitizeMode::Multiline => {
+            match policy {
+                ControlPolicy::Multiline => {
                     if b == b'\n' || b == b'\t' {
                         out.push(b as char);
-                    } else if b == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-                        // Drop \r from \r\n; the following \n will be emitted.
                     }
-                    // Strip lone \r (prevents overwrite spoofing), NUL, BEL, BS, DEL, other C0.
+                    // Strip \r, NUL, BEL, BS, DEL, and other C0 controls.
                 }
-                SanitizeMode::SingleLine => {
-                    pending_space = true;
-                }
+                ControlPolicy::CollapseSpace => pending_space = true,
+                ControlPolicy::StripAll => {}
             }
             i += 1;
             continue;
         }
 
-        // Decode UTF-8 char.
         let ch = input[i..].chars().next().unwrap();
-        let ch_len = ch.len_utf8();
         let cp = ch as u32;
-
-        // 8-bit C1 control characters (U+0080..=U+009F).
         if (0x80..=0x9F).contains(&cp) {
             i = skip_c1_sequence(input, i, cp);
-            if mode == SanitizeMode::SingleLine && !is_c1_introducer(cp) {
+            if policy == ControlPolicy::CollapseSpace && !is_c1_introducer(cp) {
                 pending_space = true;
             }
             continue;
@@ -226,54 +216,41 @@ pub fn sanitize_untrusted(input: &str, mode: SanitizeMode) -> Cow<'_, str> {
             pending_space = false;
         }
         out.push(ch);
-        i += ch_len;
+        i += ch.len_utf8();
     }
 
-    if pending_space && mode == SanitizeMode::SingleLine {
+    if pending_space && policy == ControlPolicy::CollapseSpace {
         out.push(' ');
     }
-
     Cow::Owned(out)
+}
+
+/// Strip untrusted terminal escape sequences (CSI, OSC, DCS, APC, PM, SOS,
+/// 2-byte ESC, 8-bit C1 introducers) and sanitize C0/C1/DEL control characters.
+///
+/// Untrusted strings from model output, shell output, filenames, logs, or
+/// plugins MUST pass through this boundary before layout/rendering so they
+/// can never inject terminal commands.
+pub fn sanitize_untrusted(input: &str, mode: SanitizeMode) -> Cow<'_, str> {
+    let policy = match mode {
+        SanitizeMode::Multiline => ControlPolicy::Multiline,
+        SanitizeMode::SingleLine => ControlPolicy::CollapseSpace,
+    };
+    sanitize_with_policy(input, policy)
 }
 
 /// Sanitize a URL before emitting it in an OSC 8 hyperlink sequence.
 /// Strips all escape sequences and every C0/C1/DEL control character.
 pub fn sanitize_osc8_url(url: &str) -> String {
-    let mut out = String::with_capacity(url.len());
-    let bytes = url.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == 0x1B {
-            i = skip_esc_sequence(bytes, i);
-            continue;
-        }
-        if b < 0x80 {
-            if (0x20..=0x7E).contains(&b) {
-                out.push(b as char);
-            }
-            i += 1;
-            continue;
-        }
-        let ch = url[i..].chars().next().unwrap();
-        let cp = ch as u32;
-        if (0x80..=0x9F).contains(&cp) {
-            i = skip_c1_sequence(url, i, cp);
-            continue;
-        }
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+    sanitize_with_policy(url, ControlPolicy::StripAll).into_owned()
 }
 
-fn is_clean_for_mode(s: &str, mode: SanitizeMode) -> bool {
+fn is_clean_for_policy(s: &str, policy: ControlPolicy) -> bool {
     for ch in s.chars() {
         let cp = ch as u32;
         if cp < 0x20 {
-            match mode {
-                SanitizeMode::Multiline if cp == 0x09 || cp == 0x0A => {}
-                _ => return false,
+            if !(policy == ControlPolicy::Multiline && (cp == 0x09 || cp == 0x0A)) {
+                return false;
             }
         } else if cp == 0x7F || (0x80..=0x9F).contains(&cp) {
             return false;

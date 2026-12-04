@@ -86,17 +86,9 @@ pub fn render_diff(old: &str, new: &str, opts: &DiffRenderOptions, theme: &Theme
         for op in group {
             if opts.mode == DiffMode::Inline {
                 for change in diff.iter_inline_changes(&op) {
-                    let kind = match change.tag() {
-                        ChangeTag::Equal => LineKind::Context,
-                        ChangeTag::Insert => LineKind::Insert,
-                        ChangeTag::Delete => LineKind::Delete,
-                    };
-                    let line_num = match kind {
-                        LineKind::Delete => change.old_index().unwrap_or(0) + 1,
-                        LineKind::Insert | LineKind::Context => change.new_index().unwrap_or(0) + 1,
-                    };
+                    let (kind, line_num) =
+                        map_change_meta(change.tag(), change.old_index(), change.new_index());
                     max_line_num = max_line_num.max(line_num);
-
                     let mut text = String::new();
                     let mut highlights = Vec::new();
                     for &(emphasized, val) in change.values() {
@@ -106,37 +98,22 @@ pub fn render_diff(old: &str, new: &str, opts: &DiffRenderOptions, theme: &Theme
                         }
                         let start = text.len();
                         text.push_str(clean_val);
-                        let end = text.len();
                         if emphasized && kind != LineKind::Context {
-                            highlights.push((start, end));
+                            highlights.push((start, text.len()));
                         }
                     }
-                    entries.push(DiffEntry {
-                        kind,
-                        line_num,
-                        text,
-                        inline_highlights: highlights,
-                    });
+                    entries.push(DiffEntry { kind, line_num, text, inline_highlights: highlights });
                 }
             } else {
                 for change in diff.iter_changes(&op) {
-                    let kind = match change.tag() {
-                        ChangeTag::Equal => LineKind::Context,
-                        ChangeTag::Insert => LineKind::Insert,
-                        ChangeTag::Delete => LineKind::Delete,
-                    };
-                    let line_num = match kind {
-                        LineKind::Delete => change.old_index().unwrap_or(0) + 1,
-                        LineKind::Insert | LineKind::Context => change.new_index().unwrap_or(0) + 1,
-                    };
+                    let (kind, line_num) =
+                        map_change_meta(change.tag(), change.old_index(), change.new_index());
                     max_line_num = max_line_num.max(line_num);
-                    let text = change.value().trim_end_matches('\n').to_string();
-                    entries.push(DiffEntry {
+                    entries.push(DiffEntry::plain(
                         kind,
                         line_num,
-                        text,
-                        inline_highlights: Vec::new(),
-                    });
+                        change.value().trim_end_matches('\n'),
+                    ));
                 }
             }
         }
@@ -173,35 +150,26 @@ pub fn render_unified_diff(
         if !in_hunk {
             continue;
         }
-        if let Some(rest) = line.strip_prefix('+') {
-            max_line_num = max_line_num.max(new_ln);
-            current.push(DiffEntry {
-                kind: LineKind::Insert,
-                line_num: new_ln,
-                text: rest.to_string(),
-                inline_highlights: Vec::new(),
-            });
+        let Some((kind, line_num, rest)) = (if let Some(rest) = line.strip_prefix('+') {
+            let ln = new_ln;
             new_ln += 1;
+            Some((LineKind::Insert, ln, rest))
         } else if let Some(rest) = line.strip_prefix('-') {
-            max_line_num = max_line_num.max(old_ln);
-            current.push(DiffEntry {
-                kind: LineKind::Delete,
-                line_num: old_ln,
-                text: rest.to_string(),
-                inline_highlights: Vec::new(),
-            });
+            let ln = old_ln;
             old_ln += 1;
+            Some((LineKind::Delete, ln, rest))
         } else if let Some(rest) = line.strip_prefix(' ') {
-            max_line_num = max_line_num.max(new_ln);
-            current.push(DiffEntry {
-                kind: LineKind::Context,
-                line_num: new_ln,
-                text: rest.to_string(),
-                inline_highlights: Vec::new(),
-            });
+            let ln = new_ln;
             old_ln += 1;
             new_ln += 1;
-        }
+            Some((LineKind::Context, ln, rest))
+        } else {
+            None
+        }) else {
+            continue;
+        };
+        max_line_num = max_line_num.max(line_num);
+        current.push(DiffEntry::plain(kind, line_num, rest));
     }
 
     if !current.is_empty() {
@@ -209,6 +177,29 @@ pub fn render_unified_diff(
     }
 
     render_hunks(&hunks, max_line_num, opts, theme)
+}
+
+impl DiffEntry {
+    fn plain(kind: LineKind, line_num: usize, text: &str) -> Self {
+        Self { kind, line_num, text: text.to_string(), inline_highlights: Vec::new() }
+    }
+}
+
+fn map_change_meta(
+    tag: ChangeTag,
+    old_idx: Option<usize>,
+    new_idx: Option<usize>,
+) -> (LineKind, usize) {
+    let kind = match tag {
+        ChangeTag::Equal => LineKind::Context,
+        ChangeTag::Insert => LineKind::Insert,
+        ChangeTag::Delete => LineKind::Delete,
+    };
+    let line_num = match kind {
+        LineKind::Delete => old_idx.unwrap_or(0) + 1,
+        LineKind::Insert | LineKind::Context => new_idx.unwrap_or(0) + 1,
+    };
+    (kind, line_num)
 }
 
 fn parse_hunk_header(line: &str) -> Option<(usize, usize)> {

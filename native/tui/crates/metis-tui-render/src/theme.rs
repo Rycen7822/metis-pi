@@ -331,131 +331,87 @@ pub struct ExportColors {
     pub info_bg: Option<Color>,
 }
 
-/// All 56 Pi 1.8.0 / Metis semantic theme tokens (`theme-tokens.ts`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum ThemeToken {
-    Accent = 0,
-    Border,
-    BorderAccent,
-    BorderMuted,
-    Success,
-    Error,
-    Warning,
-    Muted,
-    Dim,
-    Text,
-    ThinkingText,
-    ScrollbarTrack,
-    ScrollbarThumb,
-    SelectedBg,
-    SearchMatchBg,
-    SearchMatchText,
-    UserMessageBg,
-    UserMessageText,
-    CustomMessageBg,
-    CustomMessageText,
-    CustomMessageLabel,
-    ToolPendingBg,
-    ToolSuccessBg,
-    ToolErrorBg,
-    ToolTitle,
-    ToolOutput,
-    MdHeading,
-    MdLink,
-    MdLinkUrl,
-    MdCode,
-    MdCodeBlock,
-    MdCodeBlockBorder,
-    MdQuote,
-    MdQuoteBorder,
-    MdHr,
-    MdListBullet,
-    ToolDiffAdded,
-    ToolDiffRemoved,
-    ToolDiffContext,
-    SyntaxComment,
-    SyntaxKeyword,
-    SyntaxFunction,
-    SyntaxVariable,
-    SyntaxString,
-    SyntaxNumber,
-    SyntaxType,
-    SyntaxOperator,
-    SyntaxPunctuation,
-    ThinkingOff,
-    ThinkingMinimal,
-    ThinkingLow,
-    ThinkingMedium,
-    ThinkingHigh,
-    ThinkingXhigh,
-    ThinkingMax,
-    BashMode,
+macro_rules! define_theme_tokens {
+    ($( $variant:ident => $name:literal ),+ $(,)?) => {
+        /// All 56 Pi 1.8.0 / Metis semantic theme tokens (`theme-tokens.ts`).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        #[repr(u8)]
+        pub enum ThemeToken {
+            $($variant,)+
+        }
+
+        impl ThemeToken {
+            /// All tokens paired with their canonical JSON key name.
+            pub const ALL: &[(ThemeToken, &'static str)] = &[
+                $((Self::$variant, $name),)+
+            ];
+
+            /// Total number of semantic tokens.
+            pub const COUNT: usize = Self::ALL.len();
+        }
+    };
+}
+
+define_theme_tokens! {
+    Accent => "accent",
+    Border => "border",
+    BorderAccent => "borderAccent",
+    BorderMuted => "borderMuted",
+    Success => "success",
+    Error => "error",
+    Warning => "warning",
+    Muted => "muted",
+    Dim => "dim",
+    Text => "text",
+    ThinkingText => "thinkingText",
+    ScrollbarTrack => "scrollbarTrack",
+    ScrollbarThumb => "scrollbarThumb",
+    SelectedBg => "selectedBg",
+    SearchMatchBg => "searchMatchBg",
+    SearchMatchText => "searchMatchText",
+    UserMessageBg => "userMessageBg",
+    UserMessageText => "userMessageText",
+    CustomMessageBg => "customMessageBg",
+    CustomMessageText => "customMessageText",
+    CustomMessageLabel => "customMessageLabel",
+    ToolPendingBg => "toolPendingBg",
+    ToolSuccessBg => "toolSuccessBg",
+    ToolErrorBg => "toolErrorBg",
+    ToolTitle => "toolTitle",
+    ToolOutput => "toolOutput",
+    MdHeading => "mdHeading",
+    MdLink => "mdLink",
+    MdLinkUrl => "mdLinkUrl",
+    MdCode => "mdCode",
+    MdCodeBlock => "mdCodeBlock",
+    MdCodeBlockBorder => "mdCodeBlockBorder",
+    MdQuote => "mdQuote",
+    MdQuoteBorder => "mdQuoteBorder",
+    MdHr => "mdHr",
+    MdListBullet => "mdListBullet",
+    ToolDiffAdded => "toolDiffAdded",
+    ToolDiffRemoved => "toolDiffRemoved",
+    ToolDiffContext => "toolDiffContext",
+    SyntaxComment => "syntaxComment",
+    SyntaxKeyword => "syntaxKeyword",
+    SyntaxFunction => "syntaxFunction",
+    SyntaxVariable => "syntaxVariable",
+    SyntaxString => "syntaxString",
+    SyntaxNumber => "syntaxNumber",
+    SyntaxType => "syntaxType",
+    SyntaxOperator => "syntaxOperator",
+    SyntaxPunctuation => "syntaxPunctuation",
+    ThinkingOff => "thinkingOff",
+    ThinkingMinimal => "thinkingMinimal",
+    ThinkingLow => "thinkingLow",
+    ThinkingMedium => "thinkingMedium",
+    ThinkingHigh => "thinkingHigh",
+    ThinkingXhigh => "thinkingXhigh",
+    ThinkingMax => "thinkingMax",
+    BashMode => "bashMode",
 }
 
 impl ThemeToken {
-    /// Total number of semantic tokens.
-    pub const COUNT: usize = 56;
-
-    /// All tokens paired with their canonical JSON key name.
-    pub const ALL: &[(ThemeToken, &'static str)] = &[
-        (Self::Accent, "accent"),
-        (Self::Border, "border"),
-        (Self::BorderAccent, "borderAccent"),
-        (Self::BorderMuted, "borderMuted"),
-        (Self::Success, "success"),
-        (Self::Error, "error"),
-        (Self::Warning, "warning"),
-        (Self::Muted, "muted"),
-        (Self::Dim, "dim"),
-        (Self::Text, "text"),
-        (Self::ThinkingText, "thinkingText"),
-        (Self::ScrollbarTrack, "scrollbarTrack"),
-        (Self::ScrollbarThumb, "scrollbarThumb"),
-        (Self::SelectedBg, "selectedBg"),
-        (Self::SearchMatchBg, "searchMatchBg"),
-        (Self::SearchMatchText, "searchMatchText"),
-        (Self::UserMessageBg, "userMessageBg"),
-        (Self::UserMessageText, "userMessageText"),
-        (Self::CustomMessageBg, "customMessageBg"),
-        (Self::CustomMessageText, "customMessageText"),
-        (Self::CustomMessageLabel, "customMessageLabel"),
-        (Self::ToolPendingBg, "toolPendingBg"),
-        (Self::ToolSuccessBg, "toolSuccessBg"),
-        (Self::ToolErrorBg, "toolErrorBg"),
-        (Self::ToolTitle, "toolTitle"),
-        (Self::ToolOutput, "toolOutput"),
-        (Self::MdHeading, "mdHeading"),
-        (Self::MdLink, "mdLink"),
-        (Self::MdLinkUrl, "mdLinkUrl"),
-        (Self::MdCode, "mdCode"),
-        (Self::MdCodeBlock, "mdCodeBlock"),
-        (Self::MdCodeBlockBorder, "mdCodeBlockBorder"),
-        (Self::MdQuote, "mdQuote"),
-        (Self::MdQuoteBorder, "mdQuoteBorder"),
-        (Self::MdHr, "mdHr"),
-        (Self::MdListBullet, "mdListBullet"),
-        (Self::ToolDiffAdded, "toolDiffAdded"),
-        (Self::ToolDiffRemoved, "toolDiffRemoved"),
-        (Self::ToolDiffContext, "toolDiffContext"),
-        (Self::SyntaxComment, "syntaxComment"),
-        (Self::SyntaxKeyword, "syntaxKeyword"),
-        (Self::SyntaxFunction, "syntaxFunction"),
-        (Self::SyntaxVariable, "syntaxVariable"),
-        (Self::SyntaxString, "syntaxString"),
-        (Self::SyntaxNumber, "syntaxNumber"),
-        (Self::SyntaxType, "syntaxType"),
-        (Self::SyntaxOperator, "syntaxOperator"),
-        (Self::SyntaxPunctuation, "syntaxPunctuation"),
-        (Self::ThinkingOff, "thinkingOff"),
-        (Self::ThinkingMinimal, "thinkingMinimal"),
-        (Self::ThinkingLow, "thinkingLow"),
-        (Self::ThinkingMedium, "thinkingMedium"),
-        (Self::ThinkingHigh, "thinkingHigh"),
-        (Self::ThinkingXhigh, "thinkingXhigh"),
-        (Self::ThinkingMax, "thinkingMax"),
-        (Self::BashMode, "bashMode"),
-    ];
 
     /// Optional fallback token per `theme-tokens.ts`.
     pub const fn fallback(self) -> Option<ThemeToken> {
@@ -588,7 +544,13 @@ impl Theme {
 
     /// Built-in Metis-Pi default dark theme matching `themes/metis-pi.json`.
     pub fn metis_default() -> Self {
-        Self::from_json_str(DEFAULT_METIS_THEME_JSON).expect("built-in metis-pi theme JSON must be valid")
+        static DEFAULT: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
+        DEFAULT
+            .get_or_init(|| {
+                Self::from_json_str(DEFAULT_METIS_THEME_JSON)
+                    .expect("built-in metis-pi theme JSON must be valid")
+            })
+            .clone()
     }
 
     /// Look up the concrete color for `token`.
@@ -688,14 +650,10 @@ fn parse_hex(hex: &str) -> Result<Color, ThemeError> {
 }
 
 fn strip_ci_func<'a>(s: &'a str, name: &str) -> Option<&'a str> {
-    if s.len() <= name.len() + 2 {
+    if !s.as_bytes().get(..name.len())?.eq_ignore_ascii_case(name.as_bytes()) {
         return None;
     }
-    let (prefix, rest) = s.split_at(name.len());
-    if !prefix.eq_ignore_ascii_case(name) {
-        return None;
-    }
-    rest.strip_prefix('(')?.strip_suffix(')').map(str::trim)
+    s[name.len()..].strip_prefix('(')?.strip_suffix(')').map(str::trim)
 }
 
 fn parse_unit_or_percent(token: &str, raw: &str) -> Result<f64, ThemeError> {
@@ -848,6 +806,8 @@ mod tests {
 
         assert_eq!(theme.name, "metis-pi");
         assert_eq!(theme.color(ThemeToken::Accent), Color::Rgb(0x3a, 0x96, 0xdd));
+        // Regression: non-ASCII input whose byte offset lands mid-char must not panic.
+        assert!(Color::parse_str("中文(1 2 3)").is_err());
         assert_eq!(theme.color(ThemeToken::SelectedBg), Color::Rgb(0x30, 0x30, 0x30));
         assert_eq!(theme.color(ThemeToken::UserMessageBg), Color::Rgb(0x29, 0x29, 0x29));
         assert_eq!(theme.color(ThemeToken::Text), Color::Default);

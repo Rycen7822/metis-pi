@@ -674,10 +674,10 @@ macro_rules! define_messages {
                 }
             }
 
-            pub fn to_wire_parts(&self) -> Result<(String, Value), serde_json::Error> {
+            fn serialize_payload<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 match self {
-                    $(Self::$variant(p) => Ok(($wire.to_owned(), serde_json::to_value(p)?)),)+
-                    Self::Unknown { msg_type, payload } => Ok((msg_type.clone(), payload.clone())),
+                    $(Self::$variant(p) => p.serialize(serializer),)+
+                    Self::Unknown { payload, .. } => payload.serialize(serializer),
                 }
             }
 
@@ -813,13 +813,11 @@ impl WireEnvelope {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct RawWireEnvelope {
     v: u16,
     lane: Lane,
-    #[serde(skip_serializing_if = "Option::is_none")]
     seq: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<String>,
     #[serde(rename = "type")]
     msg_type: String,
@@ -831,18 +829,30 @@ fn default_empty_object() -> Value {
     Value::Object(serde_json::Map::new())
 }
 
+struct MessagePayloadRef<'a>(&'a Message);
+
+impl Serialize for MessagePayloadRef<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize_payload(serializer)
+    }
+}
+
 impl Serialize for WireEnvelope {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let (msg_type, payload) = self.message.to_wire_parts().map_err(serde::ser::Error::custom)?;
-        let raw = RawWireEnvelope {
-            v: self.v,
-            lane: self.lane.clone(),
-            seq: self.seq,
-            id: self.id.clone(),
-            msg_type,
-            payload,
-        };
-        raw.serialize(serializer)
+        use serde::ser::SerializeStruct as _;
+        let len = 4 + usize::from(self.seq.is_some()) + usize::from(self.id.is_some());
+        let mut st = serializer.serialize_struct("WireEnvelope", len)?;
+        st.serialize_field("v", &self.v)?;
+        st.serialize_field("lane", &self.lane)?;
+        if let Some(seq) = self.seq {
+            st.serialize_field("seq", &seq)?;
+        }
+        if let Some(id) = &self.id {
+            st.serialize_field("id", id)?;
+        }
+        st.serialize_field("type", self.message.msg_type())?;
+        st.serialize_field("payload", &MessagePayloadRef(&self.message))?;
+        st.end()
     }
 }
 

@@ -387,31 +387,6 @@ impl TtyBackend for WindowsTty {
         }
     }
 
-    fn drain_input(&mut self, max_wait: Duration, idle: Duration) -> io::Result<()> {
-        let deadline = Instant::now() + max_wait;
-        let mut last_data = Instant::now();
-        let mut discard = [0u8; 256];
-        loop {
-            let now = Instant::now();
-            if now >= deadline || now.duration_since(last_data) >= idle {
-                break;
-            }
-            let wait = idle.min(deadline.saturating_duration_since(now));
-            match self.read_bytes(&mut discard, wait) {
-                Ok(0) => {
-                    if Instant::now().duration_since(last_data) >= idle {
-                        break;
-                    }
-                }
-                Ok(_) => {
-                    last_data = Instant::now();
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(())
-    }
-
     fn size(&self) -> io::Result<TerminalSize> {
         let mut info = ConsoleScreenBufferInfo::default();
         // SAFETY: valid console handle and initialized struct pointer.

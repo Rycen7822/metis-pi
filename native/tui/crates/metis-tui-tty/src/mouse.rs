@@ -166,10 +166,7 @@ pub enum WheelScrollLines {
 
 /// Returns `true` on local macOS terminals where the OS already accelerates trackpad/wheel events.
 pub fn terminal_accelerates_wheel(env: &impl EnvLookup) -> bool {
-    let is_ssh = env.get("SSH_CONNECTION").is_some()
-        || env.get("SSH_CLIENT").is_some()
-        || env.get("SSH_TTY").is_some();
-    cfg!(target_os = "macos") && !is_ssh
+    cfg!(target_os = "macos") && !crate::writer::is_ssh_env(env)
 }
 
 /// Velocity-sensitive mouse wheel accelerator ported from `pi-tui`'s `WheelScrollAccelerator`.

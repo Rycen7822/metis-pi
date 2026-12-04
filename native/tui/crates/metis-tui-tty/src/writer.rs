@@ -54,6 +54,13 @@ impl EnvLookup for ProcessEnv {
     }
 }
 
+/// Returns `true` when running inside an SSH session (`SSH_CONNECTION`, `SSH_CLIENT`, or `SSH_TTY`).
+pub fn is_ssh_env(env: &impl EnvLookup) -> bool {
+    env.get("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
+        || env.get("SSH_CLIENT").is_some_and(|v| !v.is_empty())
+        || env.get("SSH_TTY").is_some_and(|v| !v.is_empty())
+}
+
 /// Returns `true` when running inside tmux, zellij, or GNU screen where `?1003h` all-motion tracking
 /// would flood the multiplexer and cause lag.
 pub fn is_multiplexer_env(env: &impl EnvLookup) -> bool {
@@ -562,35 +569,26 @@ impl TerminalWriter {
     where
         F: FnMut(&[u8]) -> io::Result<()>,
     {
+        if self.sync_policy == SyncOutputPolicy::Disabled {
+            return self.write_chunked(frame, sink);
+        }
+        let begin = BEGIN_SYNCHRONIZED_OUTPUT.as_bytes();
+        let end = END_SYNCHRONIZED_OUTPUT.as_bytes();
+        if begin.len() + frame.len() + end.len() <= self.max_chunk_bytes {
+            let mut combined = Vec::with_capacity(begin.len() + frame.len() + end.len());
+            combined.extend_from_slice(begin);
+            combined.extend_from_slice(frame);
+            combined.extend_from_slice(end);
+            return sink(&combined);
+        }
+        sink(begin)?;
         match self.sync_policy {
-            SyncOutputPolicy::Disabled => self.write_chunked(frame, sink),
             SyncOutputPolicy::Enabled => {
-                let begin = BEGIN_SYNCHRONIZED_OUTPUT.as_bytes();
-                let end = END_SYNCHRONIZED_OUTPUT.as_bytes();
-                if begin.len() + frame.len() + end.len() <= self.max_chunk_bytes {
-                    let mut combined = Vec::with_capacity(begin.len() + frame.len() + end.len());
-                    combined.extend_from_slice(begin);
-                    combined.extend_from_slice(frame);
-                    combined.extend_from_slice(end);
-                    sink(&combined)
-                } else {
-                    sink(begin)?;
-                    let res = self.write_chunked(frame, &mut sink);
-                    let end_res = sink(end);
-                    res.and(end_res)
-                }
+                let res = self.write_chunked(frame, &mut sink);
+                let end_res = sink(end);
+                res.and(end_res)
             }
             SyncOutputPolicy::TmuxRenew => {
-                let begin = BEGIN_SYNCHRONIZED_OUTPUT.as_bytes();
-                let end = END_SYNCHRONIZED_OUTPUT.as_bytes();
-                if begin.len() + frame.len() + end.len() <= self.max_chunk_bytes {
-                    let mut combined = Vec::with_capacity(begin.len() + frame.len() + end.len());
-                    combined.extend_from_slice(begin);
-                    combined.extend_from_slice(frame);
-                    combined.extend_from_slice(end);
-                    return sink(&combined);
-                }
-                sink(begin)?;
                 let mut last_sync = Instant::now();
                 for chunk in split_conpty_chunks_with_cap(frame, self.max_chunk_bytes) {
                     if last_sync.elapsed() >= self.tmux_renew_interval {
@@ -605,6 +603,7 @@ impl TerminalWriter {
                 }
                 sink(end)
             }
+            SyncOutputPolicy::Disabled => unreachable!(),
         }
     }
 }

@@ -23,7 +23,7 @@ pub use markdown::{
 };
 pub use provenance::{
     CopySpan, CopySpanKind, RowBreakKind, SelectionExtractor, SelectionPoint, SelectionRange,
-    StyledRow, StyledSpan, WrapInputSpan, WrapOptions, wrap_spans,
+    StyledRow, StyledSpan, WrapInputSpan, WrapOptions, clip_styled_spans, wrap_spans,
 };
 pub use text::{
     DEFAULT_TEXT_PRESENTATION_GLYPHS, GlyphPresenter, SanitizeMode, TAB_SPACES, TAB_WIDTH,

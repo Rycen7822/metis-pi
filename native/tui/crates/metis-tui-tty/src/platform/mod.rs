@@ -130,13 +130,13 @@ pub fn format_teardown_sequence(flags: ModeFlags, buf: &mut [u8; 256]) -> &[u8] 
     };
 
     if flags.contains(ModeFlags::SYNC_OUTPUT) {
-        push(b"\x1b[?2026l");
+        push(crate::writer::END_SYNCHRONIZED_OUTPUT.as_bytes());
     }
     if flags.contains(ModeFlags::MOUSE) {
-        push(b"\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l");
+        push(crate::writer::DISABLE_MOUSE.as_bytes());
     }
     if flags.contains(ModeFlags::AUTOWRAP_DISABLED) {
-        push(b"\x1b[?7h");
+        push(crate::writer::ENABLE_AUTOWRAP.as_bytes());
     }
     if flags.contains(ModeFlags::PROGRESS) {
         push(b"\x1b]9;4;0\x07");
@@ -145,22 +145,22 @@ pub fn format_teardown_sequence(flags: ModeFlags, buf: &mut [u8; 256]) -> &[u8] 
         push(b"\x1b]7501;state=clear\x1b\\");
     }
     if flags.contains(ModeFlags::BRACKETED_PASTE) {
-        push(b"\x1b[?2004l");
+        push(crate::writer::DISABLE_BRACKETED_PASTE.as_bytes());
     }
     if flags.contains(ModeFlags::KITTY_KEYBOARD) {
-        push(b"\x1b[<u");
+        push(crate::protocol::KITTY_KEYBOARD_PROTOCOL_POP.as_bytes());
     }
     if flags.contains(ModeFlags::MODIFY_OTHER_KEYS) {
-        push(b"\x1b[>4;0m");
+        push(crate::protocol::MODIFY_OTHER_KEYS_DISABLE.as_bytes());
     }
     if flags.contains(ModeFlags::CURSOR_SHAPE) {
         push(b"\x1b[0 q");
     }
     if flags.contains(ModeFlags::ALT_SCREEN) {
-        push(b"\x1b[?1049l");
+        push(crate::writer::EXIT_ALT_SCREEN.as_bytes());
     }
     if flags.contains(ModeFlags::CURSOR_HIDDEN) {
-        push(b"\x1b[?25h");
+        push(crate::writer::SHOW_CURSOR.as_bytes());
     }
     &buf[..len]
 }
@@ -171,7 +171,25 @@ pub trait TtyBackend {
     fn leave_raw_mode(&mut self) -> io::Result<()>;
     fn write_sync(&mut self, bytes: &[u8]) -> io::Result<()>;
     fn read_bytes(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize>;
-    fn drain_input(&mut self, max_wait: Duration, idle: Duration) -> io::Result<()>;
+    fn drain_input(&mut self, max_wait: Duration, idle: Duration) -> io::Result<()> {
+        let deadline = std::time::Instant::now() + max_wait;
+        let mut last_data = std::time::Instant::now();
+        let mut discard = [0u8; 256];
+        loop {
+            let now = std::time::Instant::now();
+            if now >= deadline || now.duration_since(last_data) >= idle {
+                break;
+            }
+            let wait = idle.min(deadline.saturating_duration_since(now));
+            match self.read_bytes(&mut discard, wait) {
+                Ok(0) if std::time::Instant::now().duration_since(last_data) >= idle => break,
+                Ok(0) => {}
+                Ok(_) => last_data = std::time::Instant::now(),
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
     fn size(&self) -> io::Result<TerminalSize>;
     fn suspend_process(&mut self) -> io::Result<()>;
     fn run_external_command(&mut self, program: &OsStr, args: &[OsString]) -> io::Result<ExitStatus> {
@@ -345,21 +363,23 @@ impl<B: TtyBackend> TerminalGuard<B> {
         }
 
         let suspend_res = self.backend.suspend_process();
-
         // Always attempt to reclaim raw mode on return before surfacing any suspend error.
-        let reacquire_res = self.backend.enter_raw_mode();
-        if reacquire_res.is_ok() {
+        let reacquire_res = self.reacquire_after_yield();
+        suspend_res?;
+        reacquire_res?;
+        Ok(ResumeOutcome { needs_full_redraw: true, size: self.backend.size().unwrap_or_default() })
+    }
+
+    fn reacquire_after_yield(&mut self) -> io::Result<()> {
+        let res = self.backend.enter_raw_mode();
+        if res.is_ok() {
             self.state = TtyState::Acquired;
             if self.sync_global {
                 GUARD_MODES.store(self.modes.bits(), Ordering::Release);
                 GUARD_ACTIVE.store(true, Ordering::Release);
             }
         }
-        suspend_res?;
-        reacquire_res?;
-
-        let size = self.backend.size().unwrap_or_default();
-        Ok(ResumeOutcome { needs_full_redraw: true, size })
+        res
     }
 
     /// Lend the TTY (`Acquired -> Lent -> Acquired`) to run a closure (e.g. external `$EDITOR`)
@@ -409,19 +429,10 @@ impl<B: TtyBackend> TerminalGuard<B> {
         }
 
         let action_res = f(&mut self.backend);
-
-        let reacquire_res = self.backend.enter_raw_mode();
-        if reacquire_res.is_ok() {
-            self.state = TtyState::Acquired;
-            if self.sync_global {
-                GUARD_MODES.store(self.modes.bits(), Ordering::Release);
-                GUARD_ACTIVE.store(true, Ordering::Release);
-            }
-        }
+        let reacquire_res = self.reacquire_after_yield();
         let value = action_res?;
         reacquire_res?;
-        let size = self.backend.size().unwrap_or_default();
-        Ok((value, ResumeOutcome { needs_full_redraw: true, size }))
+        Ok((value, ResumeOutcome { needs_full_redraw: true, size: self.backend.size().unwrap_or_default() }))
     }
 
     /// Run an external command (such as `$EDITOR`) with strict argv execution — never via a shell.

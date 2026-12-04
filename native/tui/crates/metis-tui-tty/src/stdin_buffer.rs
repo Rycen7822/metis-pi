@@ -63,9 +63,7 @@ pub fn resolve_escape_timeout(env: &impl EnvLookup) -> Duration {
             return Duration::from_secs_f64((ms / 1000.0).min(60.0));
         }
     }
-    let is_ssh = env.get("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
-        || env.get("SSH_TTY").is_some_and(|v| !v.is_empty());
-    if is_ssh {
+    if crate::writer::is_ssh_env(env) {
         DEFAULT_SSH_ESCAPE_TIMEOUT
     } else {
         DEFAULT_ESCAPE_TIMEOUT
@@ -517,16 +515,7 @@ impl StdinBuffer {
             self.buffer.clear();
 
             if let Some(end_idx) = end_index {
-                let pasted = self.paste_buffer[..end_idx].to_string();
-                let remaining = self.paste_buffer[end_idx + BRACKETED_PASTE_END.len()..].to_string();
-                self.paste_mode = false;
-                self.paste_buffer.clear();
-                self.paste_tail.clear();
-                self.pending_kitty_printable_codepoint = None;
-                events.push(StdinEvent::Paste(pasted));
-                if !remaining.is_empty() {
-                    self.process_str_into(&remaining, now, events);
-                }
+                self.finish_paste_at(end_idx, now, events);
             }
             return;
         }
@@ -547,16 +536,7 @@ impl StdinBuffer {
             self.paste_buffer = after_start;
 
             if let Some(end_idx) = self.paste_buffer.find(BRACKETED_PASTE_END) {
-                let pasted = self.paste_buffer[..end_idx].to_string();
-                let remaining = self.paste_buffer[end_idx + BRACKETED_PASTE_END.len()..].to_string();
-                self.paste_mode = false;
-                self.paste_buffer.clear();
-                self.paste_tail.clear();
-                self.pending_kitty_printable_codepoint = None;
-                events.push(StdinEvent::Paste(pasted));
-                if !remaining.is_empty() {
-                    self.process_str_into(&remaining, now, events);
-                }
+                self.finish_paste_at(end_idx, now, events);
             }
             return;
         }
@@ -580,6 +560,19 @@ impl StdinBuffer {
                 };
                 self.buffer_deadline = Some(now + timeout);
             }
+        }
+    }
+
+    fn finish_paste_at(&mut self, end_idx: usize, now: Instant, events: &mut Vec<StdinEvent>) {
+        let pasted = self.paste_buffer[..end_idx].to_string();
+        let remaining = self.paste_buffer[end_idx + BRACKETED_PASTE_END.len()..].to_string();
+        self.paste_mode = false;
+        self.paste_buffer.clear();
+        self.paste_tail.clear();
+        self.pending_kitty_printable_codepoint = None;
+        events.push(StdinEvent::Paste(pasted));
+        if !remaining.is_empty() {
+            self.process_str_into(&remaining, now, events);
         }
     }
 

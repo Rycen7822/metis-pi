@@ -235,7 +235,13 @@ impl CellBuffer {
 
     pub fn clear(&mut self) {
         for cell in &mut self.cells {
-            *cell = Cell::blank();
+            cell.grapheme.clear();
+            cell.grapheme.push(' ');
+            cell.width = 1;
+            cell.fg = Color::Default;
+            cell.bg = Color::Default;
+            cell.modifiers = Modifiers::EMPTY;
+            cell.hyperlink_id = 0;
         }
         self.hyperlinks.clear();
         self.kitty_slots.clear();
@@ -673,6 +679,15 @@ impl<'a> EmitState<'a> {
     }
 
     fn apply_style(&mut self, target: Style) {
+        const MOD_SGR: [(Modifiers, u8, u8); 6] = [
+            (Modifiers::ITALIC, 3, 23),
+            (Modifiers::UNDERLINE, 4, 24),
+            (Modifiers::BLINK, 5, 25),
+            (Modifiers::REVERSE, 7, 27),
+            (Modifiers::HIDDEN, 8, 28),
+            (Modifiers::STRIKETHROUGH, 9, 29),
+        ];
+
         let target = target.downgrade(self.cap);
         if target == self.style {
             return;
@@ -683,71 +698,48 @@ impl<'a> EmitState<'a> {
             return;
         }
 
-        let mut codes: Vec<String> = Vec::new();
         let old = self.style;
-
-        // If any modifiers were removed, emit specific off-codes or full reset.
         let removed = old.modifiers.difference(target.modifiers);
         let added = target.modifiers.difference(old.modifiers);
+        let mut started = false;
+        let mut push_num = |out: &mut String, code: u8| {
+            out.push_str(if started { ";" } else { "\x1b[" });
+            started = true;
+            let _ = write!(out, "{code}");
+        };
 
         if removed.contains(Modifiers::BOLD) || removed.contains(Modifiers::DIM) {
-            codes.push("22".to_string());
+            push_num(&mut self.out, 22);
             // Re-enable whichever of bold/dim should remain on after 22 turns both off.
             if target.modifiers.contains(Modifiers::BOLD) {
-                codes.push("1".to_string());
+                push_num(&mut self.out, 1);
             }
             if target.modifiers.contains(Modifiers::DIM) {
-                codes.push("2".to_string());
+                push_num(&mut self.out, 2);
             }
         } else {
             if added.contains(Modifiers::BOLD) {
-                codes.push("1".to_string());
+                push_num(&mut self.out, 1);
             }
             if added.contains(Modifiers::DIM) {
-                codes.push("2".to_string());
+                push_num(&mut self.out, 2);
             }
         }
-        if removed.contains(Modifiers::ITALIC) {
-            codes.push("23".to_string());
-        } else if added.contains(Modifiers::ITALIC) {
-            codes.push("3".to_string());
-        }
-        if removed.contains(Modifiers::UNDERLINE) {
-            codes.push("24".to_string());
-        } else if added.contains(Modifiers::UNDERLINE) {
-            codes.push("4".to_string());
-        }
-        if removed.contains(Modifiers::BLINK) {
-            codes.push("25".to_string());
-        } else if added.contains(Modifiers::BLINK) {
-            codes.push("5".to_string());
-        }
-        if removed.contains(Modifiers::REVERSE) {
-            codes.push("27".to_string());
-        } else if added.contains(Modifiers::REVERSE) {
-            codes.push("7".to_string());
-        }
-        if removed.contains(Modifiers::HIDDEN) {
-            codes.push("28".to_string());
-        } else if added.contains(Modifiers::HIDDEN) {
-            codes.push("8".to_string());
-        }
-        if removed.contains(Modifiers::STRIKETHROUGH) {
-            codes.push("29".to_string());
-        } else if added.contains(Modifiers::STRIKETHROUGH) {
-            codes.push("9".to_string());
+        for (flag, on_code, off_code) in MOD_SGR {
+            if removed.contains(flag) {
+                push_num(&mut self.out, off_code);
+            } else if added.contains(flag) {
+                push_num(&mut self.out, on_code);
+            }
         }
 
         if old.fg != target.fg {
-            push_sgr_color(&mut codes, target.fg, false);
+            write_sgr_color(&mut self.out, &mut started, target.fg, false);
         }
         if old.bg != target.bg {
-            push_sgr_color(&mut codes, target.bg, true);
+            write_sgr_color(&mut self.out, &mut started, target.bg, true);
         }
-
-        if !codes.is_empty() {
-            self.out.push_str("\x1b[");
-            self.out.push_str(&codes.join(";"));
+        if started {
             self.out.push('m');
         }
         self.style = target;
@@ -760,9 +752,11 @@ impl<'a> EmitState<'a> {
     }
 }
 
-fn push_sgr_color(codes: &mut Vec<String>, color: Color, is_bg: bool) {
+fn write_sgr_color(out: &mut String, started: &mut bool, color: Color, is_bg: bool) {
+    out.push_str(if *started { ";" } else { "\x1b[" });
+    *started = true;
     match color {
-        Color::Default => codes.push(if is_bg { "49" } else { "39" }.to_string()),
+        Color::Default => out.push_str(if is_bg { "49" } else { "39" }),
         Color::Ansi16(idx) => {
             let base = match (is_bg, idx) {
                 (false, 0..=7) => 30 + idx,
@@ -772,13 +766,13 @@ fn push_sgr_color(codes: &mut Vec<String>, color: Color, is_bg: bool) {
                 (false, _) => 39,
                 (true, _) => 49,
             };
-            codes.push(base.to_string());
+            let _ = write!(out, "{base}");
         }
         Color::Indexed256(idx) => {
-            codes.push(format!("{};5;{idx}", if is_bg { 48 } else { 38 }));
+            let _ = write!(out, "{};5;{idx}", if is_bg { 48 } else { 38 });
         }
         Color::Rgb(r, g, b) => {
-            codes.push(format!("{};2;{r};{g};{b}", if is_bg { 48 } else { 38 }));
+            let _ = write!(out, "{};2;{r};{g};{b}", if is_bg { 48 } else { 38 });
         }
     }
 }
@@ -801,33 +795,29 @@ impl DiffEmitter {
         let mut st = EmitState::new(self.opts.color_cap, self.opts.osc8_bel_terminator);
 
         if kitty_redraw {
+            // Compute dirty rows once so Pass 1 and Pass 2 never double-diff every cell.
+            let dirty_rows: Vec<bool> = (0..next.height)
+                .map(|y| {
+                    full_redraw
+                        || self.row_covered_by_kitty(prev_same_size, next, y)
+                        || self.row_differs(prev_same_size, next, y)
+                })
+                .collect();
+
             // Pass 1: Clear Kitty placements and clear affected rows cleanly.
             st.out.push_str(KITTY_DELETE_PLACEMENTS);
-            if full_redraw {
-                for y in 0..next.height {
-                    st.move_to(0, y);
+            for (y, &dirty) in dirty_rows.iter().enumerate() {
+                if dirty {
+                    st.move_to(0, y as u16);
                     st.reset_style();
                     st.out.push_str("\x1b[2K");
-                }
-            } else {
-                for y in 0..next.height {
-                    if self.row_covered_by_kitty(prev_same_size, next, y)
-                        || self.row_differs(prev_same_size, next, y)
-                    {
-                        st.move_to(0, y);
-                        st.reset_style();
-                        st.out.push_str("\x1b[2K");
-                    }
                 }
             }
 
             // Pass 2: Emit text cells on every row that was cleared or changed.
-            for y in 0..next.height {
-                let row_cleared = full_redraw
-                    || self.row_covered_by_kitty(prev_same_size, next, y)
-                    || self.row_differs(prev_same_size, next, y);
-                if row_cleared {
-                    self.emit_row(&mut st, None, next, y, true);
+            for (y, &dirty) in dirty_rows.iter().enumerate() {
+                if dirty {
+                    self.emit_row(&mut st, None, next, y as u16, true);
                 }
             }
 

@@ -83,11 +83,7 @@ impl KeyContext {
 
 /// Returns `true` when running inside a local (non-SSH) Windows Terminal session.
 pub fn is_windows_terminal_session(env: &impl EnvLookup) -> bool {
-    let wt = env.get("WT_SESSION").is_some_and(|v| !v.is_empty());
-    let ssh = env.get("SSH_CONNECTION").is_some_and(|v| !v.is_empty())
-        || env.get("SSH_CLIENT").is_some_and(|v| !v.is_empty())
-        || env.get("SSH_TTY").is_some_and(|v| !v.is_empty());
-    wt && !ssh
+    env.get("WT_SESSION").is_some_and(|v| !v.is_empty()) && !crate::writer::is_ssh_env(env)
 }
 
 /// Rewrite Return (`\r`) or ESC+CR (`\x1b\r`) to CSI-u Shift+Enter when native OS Shift detection
@@ -233,28 +229,25 @@ fn get_logical_shifted_symbol(
     predicate(norm).then_some((norm, modifier & !MOD_SHIFT))
 }
 
-/// Returns `true` if `data` is a Kitty key-release event (flag 2, `:3` suffix).
-/// Guarded against bracketed paste payloads containing substrings like `:3F` (e.g. MAC addresses).
-pub fn is_key_release(data: &str) -> bool {
+fn has_kitty_event_suffix(data: &str, event_digit: u8) -> bool {
     if data.contains("\x1b[200~") {
         return false;
     }
-    const MARKERS: [&str; 11] = [
-        ":3u", ":3~", ":3A", ":3B", ":3C", ":3D", ":3H", ":3F", ":3P", ":3Q", ":3S",
-    ];
-    MARKERS.iter().any(|m| data.contains(m))
+    const TERMINATORS: &[u8] = b"u~ABCDHFPQS";
+    let bytes = data.as_bytes();
+    bytes.windows(3).any(|w| w[0] == b':' && w[1] == event_digit && TERMINATORS.contains(&w[2]))
+}
+
+/// Returns `true` if `data` is a Kitty key-release event (flag 2, `:3` suffix).
+/// Guarded against bracketed paste payloads containing substrings like `:3F` (e.g. MAC addresses).
+pub fn is_key_release(data: &str) -> bool {
+    has_kitty_event_suffix(data, b'3')
 }
 
 /// Returns `true` if `data` is a Kitty key-repeat event (flag 2, `:2` suffix).
 /// Guarded against bracketed paste payloads containing substrings like `:2F`.
 pub fn is_key_repeat(data: &str) -> bool {
-    if data.contains("\x1b[200~") {
-        return false;
-    }
-    const MARKERS: [&str; 11] = [
-        ":2u", ":2~", ":2A", ":2B", ":2C", ":2D", ":2H", ":2F", ":2P", ":2Q", ":2S",
-    ];
-    MARKERS.iter().any(|m| data.contains(m))
+    has_kitty_event_suffix(data, b'2')
 }
 
 /// Parsed Kitty keyboard protocol sequence.
@@ -543,86 +536,120 @@ fn raw_ctrl_char(ch: char) -> Option<char> {
     None
 }
 
-fn legacy_sequence_key_id(data: &str) -> Option<&'static str> {
-    match data {
-        "\x1bOA" => Some("up"),
-        "\x1bOB" => Some("down"),
-        "\x1bOC" => Some("right"),
-        "\x1bOD" => Some("left"),
-        "\x1bOH" => Some("home"),
-        "\x1bOF" => Some("end"),
-        "\x1b[E" | "\x1bOE" => Some("clear"),
-        "\x1bOe" => Some("ctrl+clear"),
-        "\x1b[e" => Some("shift+clear"),
-        "\x1b[2~" => Some("insert"),
-        "\x1b[2$" => Some("shift+insert"),
-        "\x1b[2^" => Some("ctrl+insert"),
-        "\x1b[3$" => Some("shift+delete"),
-        "\x1b[3^" => Some("ctrl+delete"),
-        "\x1b[[5~" => Some("pageUp"),
-        "\x1b[[6~" => Some("pageDown"),
-        "\x1b[a" => Some("shift+up"),
-        "\x1b[b" => Some("shift+down"),
-        "\x1b[c" => Some("shift+right"),
-        "\x1b[d" => Some("shift+left"),
-        "\x1bOa" => Some("ctrl+up"),
-        "\x1bOb" => Some("ctrl+down"),
-        "\x1bOc" => Some("ctrl+right"),
-        "\x1bOd" => Some("ctrl+left"),
-        "\x1b[5$" => Some("shift+pageUp"),
-        "\x1b[6$" => Some("shift+pageDown"),
-        "\x1b[7$" => Some("shift+home"),
-        "\x1b[8$" => Some("shift+end"),
-        "\x1b[5^" => Some("ctrl+pageUp"),
-        "\x1b[6^" => Some("ctrl+pageDown"),
-        "\x1b[7^" => Some("ctrl+home"),
-        "\x1b[8^" => Some("ctrl+end"),
-        "\x1bOP" | "\x1b[11~" | "\x1b[[A" => Some("f1"),
-        "\x1bOQ" | "\x1b[12~" | "\x1b[[B" => Some("f2"),
-        "\x1bOR" | "\x1b[13~" | "\x1b[[C" => Some("f3"),
-        "\x1bOS" | "\x1b[14~" | "\x1b[[D" => Some("f4"),
-        "\x1b[[E" | "\x1b[15~" => Some("f5"),
-        "\x1b[17~" => Some("f6"),
-        "\x1b[18~" => Some("f7"),
-        "\x1b[19~" => Some("f8"),
-        "\x1b[20~" => Some("f9"),
-        "\x1b[21~" => Some("f10"),
-        "\x1b[23~" => Some("f11"),
-        "\x1b[24~" => Some("f12"),
-        "\x1bb" => Some("alt+left"),
-        "\x1bf" => Some("alt+right"),
-        "\x1bp" => Some("alt+up"),
-        "\x1bn" => Some("alt+down"),
-        _ => None,
-    }
+/// Authoritative legacy escape sequence table: `(sequence, lowercase_key, modifier, canonical_id)`.
+const LEGACY_KEYS: &[(&str, &str, u32, &str)] = &[
+    ("\x1b[A", "up", 0, "up"),
+    ("\x1bOA", "up", 0, "up"),
+    ("\x1b[B", "down", 0, "down"),
+    ("\x1bOB", "down", 0, "down"),
+    ("\x1b[C", "right", 0, "right"),
+    ("\x1bOC", "right", 0, "right"),
+    ("\x1b[D", "left", 0, "left"),
+    ("\x1bOD", "left", 0, "left"),
+    ("\x1b[H", "home", 0, "home"),
+    ("\x1bOH", "home", 0, "home"),
+    ("\x1b[1~", "home", 0, "home"),
+    ("\x1b[7~", "home", 0, "home"),
+    ("\x1b[F", "end", 0, "end"),
+    ("\x1bOF", "end", 0, "end"),
+    ("\x1b[4~", "end", 0, "end"),
+    ("\x1b[8~", "end", 0, "end"),
+    ("\x1b[E", "clear", 0, "clear"),
+    ("\x1bOE", "clear", 0, "clear"),
+    ("\x1b[2~", "insert", 0, "insert"),
+    ("\x1b[3~", "delete", 0, "delete"),
+    ("\x1b[5~", "pageup", 0, "pageUp"),
+    ("\x1b[[5~", "pageup", 0, "pageUp"),
+    ("\x1b[6~", "pagedown", 0, "pageDown"),
+    ("\x1b[[6~", "pagedown", 0, "pageDown"),
+    ("\x1b[a", "up", MOD_SHIFT, "shift+up"),
+    ("\x1b[b", "down", MOD_SHIFT, "shift+down"),
+    ("\x1b[c", "right", MOD_SHIFT, "shift+right"),
+    ("\x1b[d", "left", MOD_SHIFT, "shift+left"),
+    ("\x1b[e", "clear", MOD_SHIFT, "shift+clear"),
+    ("\x1b[2$", "insert", MOD_SHIFT, "shift+insert"),
+    ("\x1b[3$", "delete", MOD_SHIFT, "shift+delete"),
+    ("\x1b[5$", "pageup", MOD_SHIFT, "shift+pageUp"),
+    ("\x1b[6$", "pagedown", MOD_SHIFT, "shift+pageDown"),
+    ("\x1b[7$", "home", MOD_SHIFT, "shift+home"),
+    ("\x1b[8$", "end", MOD_SHIFT, "shift+end"),
+    ("\x1bOa", "up", MOD_CTRL, "ctrl+up"),
+    ("\x1bOb", "down", MOD_CTRL, "ctrl+down"),
+    ("\x1bOc", "right", MOD_CTRL, "ctrl+right"),
+    ("\x1bOd", "left", MOD_CTRL, "ctrl+left"),
+    ("\x1bOe", "clear", MOD_CTRL, "ctrl+clear"),
+    ("\x1b[2^", "insert", MOD_CTRL, "ctrl+insert"),
+    ("\x1b[3^", "delete", MOD_CTRL, "ctrl+delete"),
+    ("\x1b[5^", "pageup", MOD_CTRL, "ctrl+pageUp"),
+    ("\x1b[6^", "pagedown", MOD_CTRL, "ctrl+pageDown"),
+    ("\x1b[7^", "home", MOD_CTRL, "ctrl+home"),
+    ("\x1b[8^", "end", MOD_CTRL, "ctrl+end"),
+    ("\x1b[1;5D", "left", MOD_CTRL, "ctrl+left"),
+    ("\x1b[1;5C", "right", MOD_CTRL, "ctrl+right"),
+    ("\x1b[1;3D", "left", MOD_ALT, "alt+left"),
+    ("\x1b[1;3C", "right", MOD_ALT, "alt+right"),
+    ("\x1bb", "left", MOD_ALT, "alt+left"),
+    ("\x1bf", "right", MOD_ALT, "alt+right"),
+    ("\x1bp", "up", MOD_ALT, "alt+up"),
+    ("\x1bn", "down", MOD_ALT, "alt+down"),
+    ("\x1bOP", "f1", 0, "f1"),
+    ("\x1b[11~", "f1", 0, "f1"),
+    ("\x1b[[A", "f1", 0, "f1"),
+    ("\x1bOQ", "f2", 0, "f2"),
+    ("\x1b[12~", "f2", 0, "f2"),
+    ("\x1b[[B", "f2", 0, "f2"),
+    ("\x1bOR", "f3", 0, "f3"),
+    ("\x1b[13~", "f3", 0, "f3"),
+    ("\x1b[[C", "f3", 0, "f3"),
+    ("\x1bOS", "f4", 0, "f4"),
+    ("\x1b[14~", "f4", 0, "f4"),
+    ("\x1b[[D", "f4", 0, "f4"),
+    ("\x1b[[E", "f5", 0, "f5"),
+    ("\x1b[15~", "f5", 0, "f5"),
+    ("\x1b[17~", "f6", 0, "f6"),
+    ("\x1b[18~", "f7", 0, "f7"),
+    ("\x1b[19~", "f8", 0, "f8"),
+    ("\x1b[20~", "f9", 0, "f9"),
+    ("\x1b[21~", "f10", 0, "f10"),
+    ("\x1b[23~", "f11", 0, "f11"),
+    ("\x1b[24~", "f12", 0, "f12"),
+];
+
+fn matches_legacy_key(data: &str, key: &str, modifier: u32) -> bool {
+    LEGACY_KEYS.iter().any(|&(seq, k, m, _)| seq == data && k == key && m == modifier)
 }
 
-fn matches_legacy_nav_modifier(data: &str, key: &str, modifier: u32) -> bool {
-    match (key, modifier) {
-        ("up", MOD_SHIFT) => data == "\x1b[a",
-        ("down", MOD_SHIFT) => data == "\x1b[b",
-        ("right", MOD_SHIFT) => data == "\x1b[c",
-        ("left", MOD_SHIFT) => data == "\x1b[d",
-        ("clear", MOD_SHIFT) => data == "\x1b[e",
-        ("insert", MOD_SHIFT) => data == "\x1b[2$",
-        ("delete", MOD_SHIFT) => data == "\x1b[3$",
-        ("pageup", MOD_SHIFT) => data == "\x1b[5$",
-        ("pagedown", MOD_SHIFT) => data == "\x1b[6$",
-        ("home", MOD_SHIFT) => data == "\x1b[7$",
-        ("end", MOD_SHIFT) => data == "\x1b[8$",
-        ("up", MOD_CTRL) => data == "\x1bOa",
-        ("down", MOD_CTRL) => data == "\x1bOb",
-        ("right", MOD_CTRL) => data == "\x1bOc",
-        ("left", MOD_CTRL) => data == "\x1bOd",
-        ("clear", MOD_CTRL) => data == "\x1bOe",
-        ("insert", MOD_CTRL) => data == "\x1b[2^",
-        ("delete", MOD_CTRL) => data == "\x1b[3^",
-        ("pageup", MOD_CTRL) => data == "\x1b[5^",
-        ("pagedown", MOD_CTRL) => data == "\x1b[6^",
-        ("home", MOD_CTRL) => data == "\x1b[7^",
-        ("end", MOD_CTRL) => data == "\x1b[8^",
-        _ => false,
-    }
+fn legacy_sequence_key_id(data: &str) -> Option<&'static str> {
+    // Keep xterm CSI 1;5D / 1;3D parsed via `parse_kitty_sequence` when possible, matching prior order.
+    LEGACY_KEYS.iter().find_map(|&(seq, _, _, id)| (seq == data).then_some(id))
+}
+
+fn nav_or_fn_codepoint(key: &str) -> Option<i32> {
+    Some(match key {
+        "insert" => CP_INSERT,
+        "delete" => CP_DELETE,
+        "home" => CP_HOME,
+        "end" => CP_END,
+        "pageup" => CP_PAGE_UP,
+        "pagedown" => CP_PAGE_DOWN,
+        "up" => CP_UP,
+        "down" => CP_DOWN,
+        "left" => CP_LEFT,
+        "right" => CP_RIGHT,
+        "f1" => CP_F1,
+        "f2" => CP_F2,
+        "f3" => CP_F3,
+        "f4" => CP_F4,
+        "f5" => CP_F5,
+        "f6" => CP_F6,
+        "f7" => CP_F7,
+        "f8" => CP_F8,
+        "f9" => CP_F9,
+        "f10" => CP_F10,
+        "f11" => CP_F11,
+        "f12" => CP_F12,
+        _ => return None,
+    })
 }
 
 struct ParsedKeyId {
@@ -631,7 +658,8 @@ struct ParsedKeyId {
 }
 
 fn parse_key_id(key_id: &str) -> Option<ParsedKeyId> {
-    let mut rest = key_id.to_ascii_lowercase();
+    let lower = key_id.to_ascii_lowercase();
+    let mut rest = lower.as_str();
     let mut modifier = 0u32;
     loop {
         let matched = [
@@ -650,12 +678,12 @@ fn parse_key_id(key_id: &str) -> Option<ParsedKeyId> {
             return None;
         }
         modifier |= bit;
-        rest = rest[prefix.len()..].to_string();
+        rest = &rest[prefix.len()..];
     }
     if rest.is_empty() || (rest.contains('+') && rest != "+") {
         return None;
     }
-    Some(ParsedKeyId { key: rest, modifier })
+    Some(ParsedKeyId { key: rest.to_string(), modifier })
 }
 
 /// Match raw terminal input against a key identifier (e.g. `"ctrl+c"`, `"shift+enter"`, `"ctrl++"`).
@@ -672,186 +700,49 @@ pub fn matches_key(data: &str, key_id: &str, ctx: KeyContext) -> bool {
                     || matches_modify_other_keys(data, CP_ESCAPE, 0))
         }
         "space" => {
-            if !ctx.kitty_active {
-                if modifier == MOD_CTRL && data == "\x00" {
-                    return true;
-                }
-                if modifier == MOD_ALT && data == "\x1b " {
-                    return true;
-                }
-            }
-            if modifier == 0 {
-                return data == " "
-                    || matches_kitty(data, CP_SPACE, 0)
-                    || matches_modify_other_keys(data, CP_SPACE, 0);
+            if (!ctx.kitty_active
+                && ((modifier == MOD_CTRL && data == "\x00") || (modifier == MOD_ALT && data == "\x1b ")))
+                || (modifier == 0 && data == " ")
+            {
+                return true;
             }
             matches_kitty(data, CP_SPACE, modifier) || matches_modify_other_keys(data, CP_SPACE, modifier)
         }
         "tab" => {
-            if modifier == MOD_SHIFT {
-                return data == "\x1b[Z"
-                    || matches_kitty(data, CP_TAB, MOD_SHIFT)
-                    || matches_modify_other_keys(data, CP_TAB, MOD_SHIFT);
+            if (modifier == MOD_SHIFT && data == "\x1b[Z") || (modifier == 0 && data == "\t") {
+                return true;
             }
-            if modifier == 0 {
-                return data == "\t" || matches_kitty(data, CP_TAB, 0);
-            }
-            matches_kitty(data, CP_TAB, modifier) || matches_modify_other_keys(data, CP_TAB, modifier)
+            matches_kitty(data, CP_TAB, modifier)
+                || (modifier != 0 && matches_modify_other_keys(data, CP_TAB, modifier))
         }
         "enter" | "return" => {
-            if modifier == MOD_SHIFT {
-                if matches_kitty(data, CP_ENTER, MOD_SHIFT)
-                    || matches_kitty(data, CP_KP_ENTER, MOD_SHIFT)
-                    || matches_modify_other_keys(data, CP_ENTER, MOD_SHIFT)
-                {
-                    return true;
-                }
-                return ctx.kitty_active && matches!(data, "\x1b\r" | "\n");
-            }
-            if modifier == MOD_ALT {
-                if matches_kitty(data, CP_ENTER, MOD_ALT)
-                    || matches_kitty(data, CP_KP_ENTER, MOD_ALT)
-                    || matches_modify_other_keys(data, CP_ENTER, MOD_ALT)
-                {
-                    return true;
-                }
-                return !ctx.kitty_active && data == "\x1b\r";
-            }
-            if modifier == 0 {
-                return data == "\r"
-                    || (!ctx.kitty_active && data == "\n")
-                    || data == "\x1bOM"
-                    || matches_kitty(data, CP_ENTER, 0)
-                    || matches_kitty(data, CP_KP_ENTER, 0);
+            if (modifier == MOD_SHIFT && ctx.kitty_active && matches!(data, "\x1b\r" | "\n"))
+                || (modifier == MOD_ALT && !ctx.kitty_active && data == "\x1b\r")
+                || (modifier == 0
+                    && (data == "\r" || (!ctx.kitty_active && data == "\n") || data == "\x1bOM"))
+            {
+                return true;
             }
             matches_kitty(data, CP_ENTER, modifier)
                 || matches_kitty(data, CP_KP_ENTER, modifier)
-                || matches_modify_other_keys(data, CP_ENTER, modifier)
+                || (modifier != 0 && matches_modify_other_keys(data, CP_ENTER, modifier))
         }
         "backspace" => {
-            if modifier == MOD_ALT {
-                if matches!(data, "\x1b\x7f" | "\x1b\x08") {
-                    return true;
-                }
-                return matches_kitty(data, CP_BACKSPACE, MOD_ALT)
-                    || matches_modify_other_keys(data, CP_BACKSPACE, MOD_ALT);
-            }
-            if modifier == MOD_CTRL {
-                if matches_raw_backspace(data, MOD_CTRL, ctx) {
-                    return true;
-                }
-                return matches_kitty(data, CP_BACKSPACE, MOD_CTRL)
-                    || matches_modify_other_keys(data, CP_BACKSPACE, MOD_CTRL);
-            }
-            if modifier == 0 {
-                return matches_raw_backspace(data, 0, ctx)
-                    || matches_kitty(data, CP_BACKSPACE, 0)
-                    || matches_modify_other_keys(data, CP_BACKSPACE, 0);
+            if (modifier == MOD_ALT && matches!(data, "\x1b\x7f" | "\x1b\x08"))
+                || (matches!(modifier, 0 | MOD_CTRL) && matches_raw_backspace(data, modifier, ctx))
+            {
+                return true;
             }
             matches_kitty(data, CP_BACKSPACE, modifier)
                 || matches_modify_other_keys(data, CP_BACKSPACE, modifier)
         }
-        "insert" => {
-            (modifier == 0 && data == "\x1b[2~")
-                || matches_legacy_nav_modifier(data, "insert", modifier)
-                || matches_kitty(data, CP_INSERT, modifier)
-        }
-        "delete" => {
-            (modifier == 0 && data == "\x1b[3~")
-                || matches_legacy_nav_modifier(data, "delete", modifier)
-                || matches_kitty(data, CP_DELETE, modifier)
-        }
-        "clear" => {
-            if modifier == 0 {
-                matches!(data, "\x1b[E" | "\x1bOE")
-            } else {
-                matches_legacy_nav_modifier(data, "clear", modifier)
-            }
-        }
-        "home" => {
-            (modifier == 0 && matches!(data, "\x1b[H" | "\x1bOH" | "\x1b[1~" | "\x1b[7~"))
-                || matches_legacy_nav_modifier(data, "home", modifier)
-                || matches_kitty(data, CP_HOME, modifier)
-        }
-        "end" => {
-            (modifier == 0 && matches!(data, "\x1b[F" | "\x1bOF" | "\x1b[4~" | "\x1b[8~"))
-                || matches_legacy_nav_modifier(data, "end", modifier)
-                || matches_kitty(data, CP_END, modifier)
-        }
-        "pageup" => {
-            (modifier == 0 && matches!(data, "\x1b[5~" | "\x1b[[5~"))
-                || matches_legacy_nav_modifier(data, "pageup", modifier)
-                || matches_kitty(data, CP_PAGE_UP, modifier)
-        }
-        "pagedown" => {
-            (modifier == 0 && matches!(data, "\x1b[6~" | "\x1b[[6~"))
-                || matches_legacy_nav_modifier(data, "pagedown", modifier)
-                || matches_kitty(data, CP_PAGE_DOWN, modifier)
-        }
-        "up" => {
-            if modifier == MOD_ALT {
-                return data == "\x1bp" || matches_kitty(data, CP_UP, MOD_ALT);
-            }
-            (modifier == 0 && matches!(data, "\x1b[A" | "\x1bOA"))
-                || matches_legacy_nav_modifier(data, "up", modifier)
-                || matches_kitty(data, CP_UP, modifier)
-        }
-        "down" => {
-            if modifier == MOD_ALT {
-                return data == "\x1bn" || matches_kitty(data, CP_DOWN, MOD_ALT);
-            }
-            (modifier == 0 && matches!(data, "\x1b[B" | "\x1bOB"))
-                || matches_legacy_nav_modifier(data, "down", modifier)
-                || matches_kitty(data, CP_DOWN, modifier)
-        }
-        "left" => {
-            if modifier == MOD_ALT {
-                return data == "\x1b[1;3D"
-                    || (!ctx.kitty_active && data == "\x1bB")
-                    || data == "\x1bb"
-                    || matches_kitty(data, CP_LEFT, MOD_ALT);
-            }
-            if modifier == MOD_CTRL {
-                return data == "\x1b[1;5D"
-                    || matches_legacy_nav_modifier(data, "left", MOD_CTRL)
-                    || matches_kitty(data, CP_LEFT, MOD_CTRL);
-            }
-            (modifier == 0 && matches!(data, "\x1b[D" | "\x1bOD"))
-                || matches_legacy_nav_modifier(data, "left", modifier)
-                || matches_kitty(data, CP_LEFT, modifier)
-        }
-        "right" => {
-            if modifier == MOD_ALT {
-                return data == "\x1b[1;3C"
-                    || (!ctx.kitty_active && data == "\x1bF")
-                    || data == "\x1bf"
-                    || matches_kitty(data, CP_RIGHT, MOD_ALT);
-            }
-            if modifier == MOD_CTRL {
-                return data == "\x1b[1;5C"
-                    || matches_legacy_nav_modifier(data, "right", MOD_CTRL)
-                    || matches_kitty(data, CP_RIGHT, MOD_CTRL);
-            }
-            (modifier == 0 && matches!(data, "\x1b[C" | "\x1bOC"))
-                || matches_legacy_nav_modifier(data, "right", modifier)
-                || matches_kitty(data, CP_RIGHT, modifier)
-        }
-        "f1" | "f2" | "f3" | "f4" | "f5" | "f6" | "f7" | "f8" | "f9" | "f10" | "f11" | "f12" => {
-            let (cp, legacy_match) = match key.as_str() {
-                "f1" => (CP_F1, matches!(data, "\x1bOP" | "\x1b[11~" | "\x1b[[A")),
-                "f2" => (CP_F2, matches!(data, "\x1bOQ" | "\x1b[12~" | "\x1b[[B")),
-                "f3" => (CP_F3, matches!(data, "\x1bOR" | "\x1b[13~" | "\x1b[[C")),
-                "f4" => (CP_F4, matches!(data, "\x1bOS" | "\x1b[14~" | "\x1b[[D")),
-                "f5" => (CP_F5, matches!(data, "\x1b[15~" | "\x1b[[E")),
-                "f6" => (CP_F6, data == "\x1b[17~"),
-                "f7" => (CP_F7, data == "\x1b[18~"),
-                "f8" => (CP_F8, data == "\x1b[19~"),
-                "f9" => (CP_F9, data == "\x1b[20~"),
-                "f10" => (CP_F10, data == "\x1b[21~"),
-                "f11" => (CP_F11, data == "\x1b[23~"),
-                _ => (CP_F12, data == "\x1b[24~"),
-            };
-            (modifier == 0 && legacy_match) || matches_kitty(data, cp, modifier)
+        "clear" => matches_legacy_key(data, "clear", modifier),
+        k if nav_or_fn_codepoint(k).is_some() => {
+            let cp = nav_or_fn_codepoint(k).unwrap();
+            let extra_alt = !ctx.kitty_active
+                && modifier == MOD_ALT
+                && ((k == "left" && data == "\x1bB") || (k == "right" && data == "\x1bF"));
+            extra_alt || matches_legacy_key(data, k, modifier) || matches_kitty(data, cp, modifier)
         }
         single => {
             let mut chars = single.chars();
@@ -884,32 +775,24 @@ pub fn matches_key(data: &str, key_id: &str, ctx: KeyContext) -> bool {
             {
                 return true;
             }
-            if modifier == MOD_CTRL {
-                if let Some(rc) = raw_ctrl
-                    && data.len() == 1
-                    && data.as_bytes()[0] == rc as u8
-                {
-                    return true;
-                }
-                return matches_kitty(data, cp, MOD_CTRL)
-                    || matches_printable_modify_other_keys(data, cp, MOD_CTRL);
+            if modifier == MOD_CTRL
+                && let Some(rc) = raw_ctrl
+                && data.len() == 1
+                && data.as_bytes()[0] == rc as u8
+            {
+                return true;
             }
-            if modifier == (MOD_SHIFT | MOD_CTRL) {
-                return matches_kitty(data, cp, MOD_SHIFT | MOD_CTRL)
-                    || matches_printable_modify_other_keys(data, cp, MOD_SHIFT | MOD_CTRL);
+            if modifier == MOD_SHIFT
+                && is_letter
+                && data.len() == 1
+                && data.as_bytes()[0] == ch.to_ascii_uppercase() as u8
+            {
+                return true;
             }
-            if modifier == MOD_SHIFT {
-                if is_letter && data.len() == 1 && data.as_bytes()[0] == ch.to_ascii_uppercase() as u8 {
-                    return true;
-                }
-                return matches_kitty(data, cp, MOD_SHIFT)
-                    || matches_printable_modify_other_keys(data, cp, MOD_SHIFT);
+            if modifier == 0 && data == single {
+                return true;
             }
-            if modifier != 0 {
-                return matches_kitty(data, cp, modifier)
-                    || matches_printable_modify_other_keys(data, cp, modifier);
-            }
-            data == single || matches_kitty(data, cp, 0) || matches_printable_modify_other_keys(data, cp, 0)
+            matches_kitty(data, cp, modifier) || matches_printable_modify_other_keys(data, cp, modifier)
         }
     }
 }
@@ -1027,15 +910,6 @@ pub fn parse_key(data: &str, ctx: KeyContext) -> Option<String> {
         "\x1b\x7f" | "\x1b\x08" => return Some("alt+backspace".to_string()),
         "\x1bB" if !ctx.kitty_active => return Some("alt+left".to_string()),
         "\x1bF" if !ctx.kitty_active => return Some("alt+right".to_string()),
-        "\x1b[A" => return Some("up".to_string()),
-        "\x1b[B" => return Some("down".to_string()),
-        "\x1b[C" => return Some("right".to_string()),
-        "\x1b[D" => return Some("left".to_string()),
-        "\x1b[H" => return Some("home".to_string()),
-        "\x1b[F" => return Some("end".to_string()),
-        "\x1b[3~" => return Some("delete".to_string()),
-        "\x1b[5~" => return Some("pageUp".to_string()),
-        "\x1b[6~" => return Some("pageDown".to_string()),
         _ => {}
     }
 

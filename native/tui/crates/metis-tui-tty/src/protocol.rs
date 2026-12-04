@@ -345,21 +345,7 @@ impl KeyboardProtocolNegotiator {
         // Try completing a buffered split negotiation fragment first.
         if !self.fragment_buffer.is_empty() {
             let combined = format!("{}{sequence}", self.fragment_buffer);
-            if let Some(flags) = parse_kitty_flags_response(&combined) {
-                self.clear_fragment();
-                self.apply_kitty_flags(flags, &mut step);
-                return step;
-            }
-            if parse_device_attributes(&combined).is_some() {
-                self.clear_fragment();
-                if !self.apply_da1(&mut step) {
-                    step.forward.push(combined);
-                }
-                return step;
-            }
-            if is_negotiation_prefix(&combined) {
-                self.fragment_buffer = combined;
-                self.fragment_deadline = Some(now + NEGOTIATION_FRAGMENT_TIMEOUT);
+            if self.try_consume_negotiation(&combined, now, &mut step, true) {
                 return step;
             }
             // Buffered fragment was not a negotiation reply; replay it ahead of current input.
@@ -368,24 +354,41 @@ impl KeyboardProtocolNegotiator {
             step.forward.push(prev);
         }
 
-        if let Some(flags) = parse_kitty_flags_response(sequence) {
-            self.apply_kitty_flags(flags, &mut step);
-            return step;
+        if !self.try_consume_negotiation(sequence, now, &mut step, false) {
+            step.forward.push(sequence.to_string());
         }
-        if parse_device_attributes(sequence).is_some() {
-            if !self.apply_da1(&mut step) {
-                step.forward.push(sequence.to_string());
-            }
-            return step;
-        }
-        if is_negotiation_prefix(sequence) {
-            self.fragment_buffer = sequence.to_string();
-            self.fragment_deadline = Some(now + NEGOTIATION_FRAGMENT_TIMEOUT);
-            return step;
-        }
-
-        step.forward.push(sequence.to_string());
         step
+    }
+
+    fn try_consume_negotiation(
+        &mut self,
+        candidate: &str,
+        now: Instant,
+        step: &mut NegotiationStep,
+        clear_on_match: bool,
+    ) -> bool {
+        if let Some(flags) = parse_kitty_flags_response(candidate) {
+            if clear_on_match {
+                self.clear_fragment();
+            }
+            self.apply_kitty_flags(flags, step);
+            return true;
+        }
+        if parse_device_attributes(candidate).is_some() {
+            if clear_on_match {
+                self.clear_fragment();
+            }
+            if !self.apply_da1(step) {
+                step.forward.push(candidate.to_string());
+            }
+            return true;
+        }
+        if is_negotiation_prefix(candidate) {
+            self.fragment_buffer = candidate.to_string();
+            self.fragment_deadline = Some(now + NEGOTIATION_FRAGMENT_TIMEOUT);
+            return true;
+        }
+        false
     }
 
     /// Replay a buffered fragment as normal input if its 150ms assembly timeout has elapsed.

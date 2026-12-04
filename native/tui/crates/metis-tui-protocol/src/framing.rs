@@ -154,6 +154,55 @@ impl WireDecoder {
         self.buf.len()
     }
 
+    fn read_declared_binary_total(&mut self) -> Result<usize, FrameError> {
+        let declared =
+            u32::from_le_bytes([self.buf[1], self.buf[2], self.buf[3], self.buf[4]]) as usize;
+        if declared > self.max_binary_bytes {
+            self.buf.clear();
+            return Err(FrameError::BinaryTooLarge {
+                limit: self.max_binary_bytes,
+                declared,
+            });
+        }
+        Ok(MULTIPLEX_BINARY_PREFIX_BYTES + declared)
+    }
+
+    fn consume_json_chunk(
+        &mut self,
+        remaining: &[u8],
+        frames: &mut Vec<WireFrame>,
+    ) -> Result<usize, FrameError> {
+        if let Some(nl) = remaining.iter().position(|&b| b == b'\n') {
+            let total_line_len = self.buf.len() + nl;
+            if total_line_len > self.max_line_bytes {
+                self.buf.clear();
+                return Err(FrameError::LineTooLarge {
+                    limit: self.max_line_bytes,
+                    observed: total_line_len,
+                });
+            }
+            let env = if self.buf.is_empty() {
+                decode_json_line(&remaining[..nl], self.max_line_bytes)?
+            } else {
+                self.buf.extend_from_slice(&remaining[..nl]);
+                let line = std::mem::take(&mut self.buf);
+                decode_json_line(&line, self.max_line_bytes)?
+            };
+            frames.push(WireFrame::Json(Box::new(env)));
+            return Ok(nl + 1);
+        }
+        let next_len = self.buf.len() + remaining.len();
+        if next_len > self.max_line_bytes {
+            self.buf.clear();
+            return Err(FrameError::LineTooLarge {
+                limit: self.max_line_bytes,
+                observed: next_len,
+            });
+        }
+        self.buf.extend_from_slice(remaining);
+        Ok(remaining.len())
+    }
+
     /// Pushes bytes and decodes all complete frames currently available.
     /// Rejects oversized lines or binary headers immediately before full buffering.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<WireFrame>, FrameError> {
@@ -169,26 +218,8 @@ impl WireDecoder {
                         cursor += take;
                     }
                     b'{' => {
-                        if let Some(nl) = remaining.iter().position(|&b| b == b'\n') {
-                            if nl > self.max_line_bytes {
-                                return Err(FrameError::LineTooLarge {
-                                    limit: self.max_line_bytes,
-                                    observed: nl,
-                                });
-                            }
-                            let env = decode_json_line(&remaining[..nl], self.max_line_bytes)?;
-                            frames.push(WireFrame::Json(Box::new(env)));
-                            cursor += nl + 1;
-                            continue;
-                        }
-                        if remaining.len() > self.max_line_bytes {
-                            return Err(FrameError::LineTooLarge {
-                                limit: self.max_line_bytes,
-                                observed: remaining.len(),
-                            });
-                        }
-                        self.buf.extend_from_slice(remaining);
-                        cursor = chunk.len();
+                        cursor += self.consume_json_chunk(remaining, &mut frames)?;
+                        continue;
                     }
                     other => return Err(FrameError::UnexpectedLeadingByte(other)),
                 }
@@ -200,17 +231,7 @@ impl WireDecoder {
                     cursor += take;
                 }
                 if self.buf.len() >= MULTIPLEX_BINARY_PREFIX_BYTES {
-                    let declared = u32::from_le_bytes([
-                        self.buf[1], self.buf[2], self.buf[3], self.buf[4],
-                    ]) as usize;
-                    if declared > self.max_binary_bytes {
-                        self.buf.clear();
-                        return Err(FrameError::BinaryTooLarge {
-                            limit: self.max_binary_bytes,
-                            declared,
-                        });
-                    }
-                    let total = MULTIPLEX_BINARY_PREFIX_BYTES + declared;
+                    let total = self.read_declared_binary_total()?;
                     let still_need = total.saturating_sub(self.buf.len());
                     if still_need > 0 && cursor < chunk.len() {
                         let rest = &chunk[cursor..];
@@ -220,50 +241,15 @@ impl WireDecoder {
                     }
                 }
             } else {
-                // Continuing an in-progress JSONL line.
-                if let Some(nl) = remaining.iter().position(|&b| b == b'\n') {
-                    let total_line_len = self.buf.len() + nl;
-                    if total_line_len > self.max_line_bytes {
-                        self.buf.clear();
-                        return Err(FrameError::LineTooLarge {
-                            limit: self.max_line_bytes,
-                            observed: total_line_len,
-                        });
-                    }
-                    self.buf.extend_from_slice(&remaining[..nl]);
-                    let line = std::mem::take(&mut self.buf);
-                    let env = decode_json_line(&line, self.max_line_bytes)?;
-                    frames.push(WireFrame::Json(Box::new(env)));
-                    cursor += nl + 1;
-                    continue;
-                }
-                let next_len = self.buf.len() + remaining.len();
-                if next_len > self.max_line_bytes {
-                    self.buf.clear();
-                    return Err(FrameError::LineTooLarge {
-                        limit: self.max_line_bytes,
-                        observed: next_len,
-                    });
-                }
-                self.buf.extend_from_slice(remaining);
-                cursor = chunk.len();
+                cursor += self.consume_json_chunk(remaining, &mut frames)?;
+                continue;
             }
 
             // Drain a completed binary frame if ready.
             if self.buf.first() == Some(&BINARY_FRAME_SENTINEL)
                 && self.buf.len() >= MULTIPLEX_BINARY_PREFIX_BYTES
             {
-                let declared = u32::from_le_bytes([
-                    self.buf[1], self.buf[2], self.buf[3], self.buf[4],
-                ]) as usize;
-                if declared > self.max_binary_bytes {
-                    self.buf.clear();
-                    return Err(FrameError::BinaryTooLarge {
-                        limit: self.max_binary_bytes,
-                        declared,
-                    });
-                }
-                let total = MULTIPLEX_BINARY_PREFIX_BYTES + declared;
+                let total = self.read_declared_binary_total()?;
                 if self.buf.len() >= total {
                     let kind = BinaryBlobKind::from_byte(self.buf[5]);
                     let payload = self.buf[MULTIPLEX_BINARY_PREFIX_BYTES..total].to_vec();
