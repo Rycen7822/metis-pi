@@ -648,7 +648,7 @@ index 632ceee..8edd908 100644
  import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
  import { basename, dirname, join, resolve, sep } from "node:path";
 -import { detectCapabilities, getTerminalColorMode, type TerminalColorMode } from "@earendil-works/pi-tui";
-+import type { TerminalColorMode } from "@earendil-works/pi-tui";
++import type { TerminalCapabilities, TerminalColorMode } from "@earendil-works/pi-tui";
  import chalk from "chalk";
  import { APP_NAME, CONFIG_DIR_NAME } from "../config.ts";
 -import { loadThemeFromPath, type Theme } from "../modes/interactive/theme/theme.ts";
@@ -656,8 +656,8 @@ index 632ceee..8edd908 100644
  import type { ResourceDiagnostic } from "./diagnostics.ts";
  
 +interface ThemeRuntimeLoader {
-+	detectCapabilities: (supportsOsc8: () => boolean) => Record<string, unknown>;
-+	getTerminalColorMode: (capabilities: Record<string, unknown>) => TerminalColorMode;
++	detectCapabilities: (tmuxForwardsHyperlink?: () => boolean) => TerminalCapabilities;
++	getTerminalColorMode: (capabilities?: TerminalCapabilities) => TerminalColorMode;
 +	loadThemeFromPath: (filePath: string, colorMode: TerminalColorMode) => Theme;
 +}
 +
@@ -670,8 +670,8 @@ index 632ceee..8edd908 100644
 +		import("../modes/interactive/theme/theme.ts"),
 +	]);
 +	cachedThemeRuntime = {
-+		detectCapabilities: tui.detectCapabilities as ThemeRuntimeLoader["detectCapabilities"],
-+		getTerminalColorMode: tui.getTerminalColorMode as ThemeRuntimeLoader["getTerminalColorMode"],
++		detectCapabilities: tui.detectCapabilities,
++		getTerminalColorMode: tui.getTerminalColorMode,
 +		loadThemeFromPath: themeMod.loadThemeFromPath,
 +	};
 +	return cachedThemeRuntime;

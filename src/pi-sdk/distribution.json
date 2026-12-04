@@ -118,13 +118,25 @@
     {
       "file": "0036-release-archived-tool-results-in-agent-state.patch",
       "sha256": "d52ea56f8135ae1ff03fe9ede3a64b30a57673683417469e63ace37131bd7758"
+    },
+    {
+      "file": "0037-native-host-bootstrap.patch",
+      "sha256": "0d512055da2ca005cfae58ecf9519adf550167b8bd53dec081315b301eecd365"
+    },
+    {
+      "file": "0038-bounded-history-view-entry-link.patch",
+      "sha256": "44c78c88ae5bda456d878e052902e66144ab678f9a7583bb00c6835f8fb24a92"
+    },
+    {
+      "file": "0039-native-ui-extension-mode.patch",
+      "sha256": "a8f110668002a7400ced512239cda78c4afec7ad87fe1dab6d3de07266ef04c4"
     }
   ],
-  "patchSet": "bb7d119630952d7ad20cc047eb07e03c0414905dd62b7e9356a5512f96468172",
+  "patchSet": "a492db27e964c3bd7d2e34b3581f95a6d366bd465f1d9c3a399806fed203bc79",
   "archive": {
     "file": "pi-1.8.0.tgz",
-    "sha256": "446d4756133de9b9002befb45d2e65475cfd135b10450a45386c43851cc7b719",
-    "bytes": 6251568,
-    "unpackedBytes": 27824285
+    "sha256": "34c08cbdc2dddb2410bef32c8471b20de83d91fa9407ea344711e22f63134196",
+    "bytes": 6289018,
+    "unpackedBytes": 27977979
   }
 }

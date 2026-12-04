@@ -39,7 +39,7 @@ index 0000000..0ea3c45
 +import type { CreateAgentSessionOptions } from "../core/sdk.ts";
 +import {
 +	getMissingSessionCwdIssue,
-+	type MissingSessionCwdIssue,
++	type SessionCwdIssue,
 +	MissingSessionCwdError,
 +} from "../core/session-cwd.ts";
 +import { assertValidSessionId, SessionManager } from "../core/session-manager.ts";
@@ -67,7 +67,7 @@ index 0000000..0ea3c45
 +		settingsManager: SettingsManager,
 +	): Promise<string | undefined>;
 +	confirmCrossProjectFork?(sourceCwd: string, sourcePath: string, currentCwd: string): Promise<boolean>;
-+	resolveMissingSessionCwd?(issue: MissingSessionCwdIssue): Promise<"continue" | "fork" | undefined>;
++	resolveMissingSessionCwd?(issue: SessionCwdIssue): Promise<"continue" | "fork" | undefined>;
 +	createProjectTrustContext(options: {
 +		cwd: string;
 +		mode: AppMode;
