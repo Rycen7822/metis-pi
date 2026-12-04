@@ -96,8 +96,19 @@ function mapSingleQuestionAnswer(question: QuestionData, questionIndex: number, 
 	const matchOption = (label: string) => question.options.find((opt) => opt.label === label);
 
 	if (question.multiSelect) {
+		const filterValidOptions = (items: readonly unknown[]): string[] => {
+			const seen = new Set<string>();
+			const out: string[] = [];
+			for (const item of items) {
+				if (typeof item !== "string" || item.length === 0 || seen.has(item)) continue;
+				if (!matchOption(item)) continue;
+				seen.add(item);
+				out.push(item);
+			}
+			return out;
+		};
 		if (Array.isArray(raw)) {
-			const selected = raw.filter((item): item is string => typeof item === "string" && item.length > 0);
+			const selected = filterValidOptions(raw);
 			if (selected.length === 0) return undefined;
 			return {
 				questionIndex,
@@ -109,9 +120,7 @@ function mapSingleQuestionAnswer(question: QuestionData, questionIndex: number, 
 		}
 		if (typeof raw === "object") {
 			const rec = raw as Record<string, unknown>;
-			const selected = Array.isArray(rec.selected)
-				? rec.selected.filter((item): item is string => typeof item === "string" && item.length > 0)
-				: [];
+			const selected = Array.isArray(rec.selected) ? filterValidOptions(rec.selected) : [];
 			const custom = typeof rec.answer === "string" && rec.answer.length > 0 ? rec.answer : null;
 			const notes = cleanOptionalNote(rec.notes);
 			if (selected.length === 0 && custom === null) return undefined;

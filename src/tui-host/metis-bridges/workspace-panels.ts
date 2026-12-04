@@ -262,7 +262,7 @@ const DEFAULT_COMPLETION_LIMIT = 20;
 
 /** Converts a UTF-8 byte offset into a safe UTF-16 code unit offset (never splitting surrogate pairs). */
 export function utf8ByteOffsetToUtf16(text: string, byteOffset: number): number {
-	if (byteOffset <= 0 || text.length === 0) return 0;
+	if (Number.isNaN(byteOffset) || byteOffset <= 0 || text.length === 0) return 0;
 	let bytes = 0;
 	let utf16 = 0;
 	while (utf16 < text.length) {
@@ -279,11 +279,13 @@ export function utf8ByteOffsetToUtf16(text: string, byteOffset: number): number 
 
 /** Converts a UTF-16 code unit offset into its exact UTF-8 byte offset. */
 export function utf16ToUtf8ByteOffset(text: string, utf16Offset: number): number {
+	if (Number.isNaN(utf16Offset) || utf16Offset <= 0) return 0;
 	const clamped = Math.max(0, Math.min(text.length, utf16Offset));
 	return Buffer.byteLength(text.slice(0, clamped), "utf8");
 }
 
 function toUtf16Cursor(lineText: string, cursor: number, coordUnit: CoordUnit): number {
+	if (Number.isNaN(cursor) || cursor <= 0) return 0;
 	if (coordUnit === "utf8_byte") return utf8ByteOffsetToUtf16(lineText, cursor);
 	return Math.max(0, Math.min(lineText.length, cursor));
 }

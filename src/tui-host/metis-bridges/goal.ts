@@ -363,6 +363,9 @@ export class GoalBridge implements MetisBridge {
 			}
 			case "save_objective": {
 				const objective = typeof payload.objective === "string" ? payload.objective : "";
+				if (objective.trim().length === 0) {
+					throw new GoalActionError("EMPTY_OBJECTIVE", "Goal objective cannot be empty.");
+				}
 				const originalObjective = typeof payload.originalObjective === "string" ? payload.originalObjective : "";
 				const expectedGoalId = typeof payload.goalId === "string" ? payload.goalId : undefined;
 				const current = this.controller?.getGoalSnapshot();

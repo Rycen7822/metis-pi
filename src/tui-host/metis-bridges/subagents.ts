@@ -251,7 +251,9 @@ export class SubagentsBridge implements MetisBridge {
 
 		try {
 			const delta = await this.controller.viewAgent(agentId, after, ac.signal);
-			if (ac.signal.aborted || this.selectedAgentId !== agentId) return this.getState();
+			if (ac.signal.aborted || this.inspectAbort !== currentAbort || this.selectedAgentId !== agentId) {
+				return this.getState();
+			}
 			const incoming = Array.isArray(delta.entries) ? delta.entries : [];
 			const merged = [...(previous?.entries ?? []), ...incoming];
 			const truncated = Boolean(previous?.truncated || delta.truncated || merged.length > MAX_STREAMED_VIEW_ENTRIES);
@@ -271,7 +273,7 @@ export class SubagentsBridge implements MetisBridge {
 				readDoesNotConsume: true,
 			};
 		} catch (error) {
-			if (!ac.signal.aborted && this.selectedAgentId === agentId && this.inspection) {
+			if (!ac.signal.aborted && this.inspectAbort === currentAbort && this.selectedAgentId === agentId && this.inspection) {
 				this.inspection = {
 					...this.inspection,
 					loading: false,
@@ -281,8 +283,10 @@ export class SubagentsBridge implements MetisBridge {
 			}
 		} finally {
 			unregister();
-			if (this.inspectAbort === currentAbort) this.inspectAbort = null;
-			this.syncView();
+			if (this.inspectAbort === currentAbort) {
+				this.inspectAbort = null;
+				this.syncView();
+			}
 		}
 		return this.getState();
 	}
