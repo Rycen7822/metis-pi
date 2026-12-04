@@ -7,6 +7,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { adaptRuntimeToAdapter } from "../../src/tui-host/cli.ts";
 import {
 	BINARY_BLOB_KIND,
 	DualLaneScheduler,
@@ -1191,4 +1192,122 @@ test("loading src/tui-host/entry.ts in a fresh Node process loads ZERO @earendil
 	const parsed = JSON.parse(output.trim());
 	assert.ok(parsed.totalResolved > 0);
 	assert.deepEqual(parsed.bad, []);
+});
+
+test("cli host adapter models.list, models.refresh, and model.set use Pi 1.8.0 ModelRuntime methods", async () => {
+	const catalog = [
+		{
+			provider: "openai",
+			id: "gpt-5.4",
+			name: "GPT-5.4",
+			contextWindow: 200_000,
+			reasoning: true,
+			cost: { input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 0 },
+		},
+		{
+			provider: "anthropic",
+			id: "claude-sonnet-4-6",
+			name: "Claude Sonnet 4.6",
+			contextWindow: 1_000_000,
+			reasoning: true,
+			cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+		},
+	];
+	let refreshCalls = 0;
+	let getAvailableCalls = 0;
+	let failAvailable = false;
+	let activeModel = catalog[0];
+	const setCalls = [];
+
+	// Real Pi 1.8.0 ModelRuntime shape (getAvailable / getAvailableSnapshot / getAllModels / getModel / refresh; NO getAvailableModels).
+	const modelRuntime = {
+		async getAvailable() {
+			getAvailableCalls++;
+			if (failAvailable) throw new Error("transient refresh error");
+			return catalog;
+		},
+		getAvailableSnapshot() {
+			return catalog;
+		},
+		getAllModels() {
+			return catalog;
+		},
+		getModel(provider, id) {
+			return catalog.find((m) => m.provider === provider && m.id === id);
+		},
+		async refresh() {
+			refreshCalls++;
+			return { aborted: false, errors: new Map() };
+		},
+	};
+	assert.equal("getAvailableModels" in modelRuntime, false);
+
+	const sm = new FakeSessionManager("sess-models");
+	const runtime = {
+		session: {
+			sessionManager: sm,
+			get model() {
+				return activeModel;
+			},
+			subscribe: () => () => {},
+			bindExtensions: async () => {},
+			prompt: async () => {},
+			abort: async () => {},
+			async setModel(model) {
+				setCalls.push(model);
+				activeModel = model;
+			},
+		},
+		services: {
+			settingsManager: { isProjectTrusted: () => true },
+			modelRuntime,
+		},
+		dispose: async () => {},
+	};
+
+	const adapter = adaptRuntimeToAdapter(runtime, []);
+
+	// 1. models.list uses getAvailable() and returns rich ModelChoice metadata.
+	const listed = await adapter.handleControlOp("models.list", {});
+	assert.equal(getAvailableCalls, 1);
+	assert.equal(listed.models.length, 2);
+	assert.equal(listed.models[0].provider, "openai");
+	assert.equal(listed.models[0].modelId, "gpt-5.4");
+	assert.equal(listed.models[0].displayName, "GPT-5.4");
+	assert.equal(listed.models[0].contextWindow, 200_000);
+	assert.equal(listed.models[0].reasoning, true);
+	assert.deepEqual(listed.models[0].cost, catalog[0].cost);
+	assert.equal(listed.models[0].inputCostPerM, 2.5);
+	assert.equal(listed.models[0].outputCostPerM, 15);
+	assert.equal(listed.models[0].isCurrent, true);
+	assert.equal(listed.models[1].isCurrent, false);
+
+	// 2. Transient getAvailable() error falls back to getAvailableSnapshot().
+	failAvailable = true;
+	const fallbackList = await adapter.handleControlOp("models.list", {});
+	assert.equal(fallbackList.models.length, 2);
+	failAvailable = false;
+
+	// 3. models.refresh invokes modelRuntime.refresh() and returns fresh list.
+	const refreshed = await adapter.handleControlOp("models.refresh", {});
+	assert.equal(refreshCalls, 1);
+	assert.equal(refreshed.models.length, 2);
+
+	// 4. model.set resolves the real model object and passes it to session.setModel().
+	const selected = await adapter.handleControlOp("model.set", {
+		provider: "anthropic",
+		modelId: "claude-sonnet-4-6",
+	});
+	assert.equal(setCalls.length, 1);
+	assert.equal(setCalls[0], catalog[1]);
+	assert.equal(selected.provider, "anthropic");
+	assert.equal(selected.modelId, "claude-sonnet-4-6");
+	assert.equal(selected.contextWindow, 1_000_000);
+	assert.equal(selected.isCurrent, true);
+
+	// 5. Unknown model fails with explicit error.
+	await assert.rejects(
+		() => adapter.handleControlOp("model.set", { provider: "openai", modelId: "does-not-exist" }),
+		/Model not found: openai\/does-not-exist/,
+	);
 });
