@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { stat } from "node:fs/promises";
-import { NativeHelperClient, resolveHelperBinary } from "../native-helper/client.ts";
+import { NativeHelperClient, resolveCondenseBinary } from "../native-helper/client.ts";
 import { reverseBranchEntryReferences } from "../session-history.ts";
 import { spillToolResult } from "./spill.ts";
 import { hashToolResult } from "./content-hash.ts";
@@ -108,9 +108,9 @@ export class ToolCallIndexer {
       signal?.throwIfAborted();
       let client = this.client;
       if (!client) {
-        const binary = resolveHelperBinary();
-        if (!binary) throw new Error("Condense requires the native index helper");
-        client = this.client = new NativeHelperClient({ binaryPath: binary, args: ["--condense-index"] });
+        const binary = resolveCondenseBinary();
+        if (!binary) throw new Error("Condense requires the metis_condense index process");
+        client = this.client = new NativeHelperClient({ binaryPath: binary });
       }
       const synced = this.synced;
       if (!synced || path !== synced.path || !client.isRunning || client.pid !== synced.pid || !retainsIndex(reader, synced.leaf)) {

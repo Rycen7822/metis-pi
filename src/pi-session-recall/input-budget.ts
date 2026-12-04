@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import modelEncodings from "tiktoken/model_to_encoding.json" with { type: "json" };
-import { getSharedHelperClient, resolveHelperBinary, toWellFormedUtf8 } from "../native-helper/client.ts";
+import { getSharedHelperClient, resolveServeIpcBinary, toWellFormedUtf8 } from "../native-helper/client.ts";
 
 const encodings = new Map(Object.entries(modelEncodings));
 const MAX_BPE_RUN = 8192;
@@ -35,7 +35,7 @@ export async function queryInputBudget(model: Model<Api>, system: string, inputT
 	const perMessage = model.id === "gpt-3.5-turbo-0301" ? 4 : 3;
 	// Neither pre-tokenizer can join a newline to a following '[' or '#'. Keep trailing newlines on the left.
 	const splitPieces = (text: string) => text.split(/(?<=\n\n)(?=\[|#)/u);
-	const helperBin = resolveHelperBinary();
+	const helperBin = resolveServeIpcBinary();
 	const sharedClient = helperBin ? getSharedHelperClient(helperBin) : undefined;
 	if (sharedClient) {
 		const encoderPath = require.resolve(`tiktoken/encoders/${name}.json`);

@@ -6,6 +6,10 @@ rust-version = "1.90"
 license = "MIT"
 publish = false
 
+[[bin]]
+name = "metis_session_recall"
+path = "src/main.rs"
+
 [dependencies]
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 memchr = "2"

@@ -329,7 +329,7 @@ export function computeWriteDiff(
   return { kind: "update", rows: built.rows, added: built.added, removed: built.removed };
 }
 
-/** Offloads heavy Myers line diffs to the shared `metis_helper` daemon, falling back to JS if unavailable. */
+/** Offloads heavy Myers line diffs to the shared `metis_serve_ipc` daemon, falling back to JS if unavailable. */
 export async function buildDiffRowsAsync(
   beforeText: string,
   afterText: string,
@@ -355,7 +355,7 @@ export async function buildDiffRowsAsync(
   return buildDiffRows(beforeText, afterText);
 }
 
-/** Offloads post-write file snapshot + Myers diff to `metis_helper` off the Node event loop. */
+/** Offloads post-write file snapshot + Myers diff to `metis_serve_ipc` off the Node event loop. */
 export async function computeWriteDiffFileAsync(
   pre: WriteSnapshot | undefined,
   absolutePath: string,

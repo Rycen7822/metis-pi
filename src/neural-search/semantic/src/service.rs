@@ -435,7 +435,7 @@ impl Server {
                     return write_frame(
                         &mut stream,
                         &error(concat!(
-                            "SERVICE_VERSION_MISMATCH: drain with `semantic --service-control stop` ",
+                            "SERVICE_VERSION_MISMATCH: drain with `metis_semantic --service-control stop` ",
                             "before changing runtime/environment; no second model process started"
                         )),
                         MAX_RESPONSE_BYTES,
@@ -944,7 +944,7 @@ pub(crate) fn control() -> Result<()> {
             Ok(())
         }
         _ => {
-            Err("usage: semantic --service-control <status|stop> (serve is an internal entry)".into())
+            Err("usage: metis_semantic --service-control <status|stop> (serve is an internal entry)".into())
         }
     }
 }

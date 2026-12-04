@@ -27,7 +27,7 @@ export function engine(name, adapter, label) {
   const identity = {name,label,adapter:fileHash(join(CODE,file))}, env={};
   if (name==='metis') {
     env.METIS_RUNTIME=resolve(process.env.METIS_RUNTIME || join(DATA,'engines/metis'));
-    env.METIS_BIN=resolve(process.env.METIS_BIN || join(env.METIS_RUNTIME,'bin/semantic'));
+    env.METIS_BIN=resolve(process.env.METIS_BIN || join(env.METIS_RUNTIME,'bin/metis_semantic'));
     if (!existsSync(env.METIS_BIN)) throw new Error('Set METIS_RUNTIME to a prepared local semantic bundle; see README.md');
     identity.binary = fileHash(env.METIS_BIN);
     identity.assets = fileHash(join(env.METIS_RUNTIME,'assets.json'));

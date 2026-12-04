@@ -46,7 +46,7 @@ def artifact(path):
 
 def bundle_identity(root, build_record=None):
     result = {"root": str(root), "artifacts": {}}
-    for name in ("bin/semantic", "assets.json"):
+    for name in ("bin/metis_semantic", "assets.json"):
         result["artifacts"][name] = artifact(root / name)
     result["catalog"] = read_json(root / "assets.json")
     if result["catalog"]["models"].keys() != {"bekko128", "blink-code"}:
@@ -61,7 +61,7 @@ def bundle_identity(root, build_record=None):
 class Service:
     def __init__(self, bundle, directory, budget, timeout):
         self.bundle, self.directory, self.timeout = bundle, directory, timeout
-        self.binary = bundle / "bin/semantic"
+        self.binary = bundle / "bin/metis_semantic"
         self.pid = None
         self.pidfd = None
         self.directory.mkdir(parents=True, exist_ok=False)

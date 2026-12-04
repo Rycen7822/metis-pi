@@ -9,7 +9,7 @@ import { Tiktoken } from "tiktoken/lite";
 import {
 	execHelperSyncJson,
 	NativeHelperClient,
-	resolveHelperBinary,
+	resolveServeIpcBinary,
 	toWellFormedUtf8,
 	type SyncJsonResult,
 } from "../../src/native-helper/client.ts";
@@ -31,9 +31,9 @@ import { temporaryDirectory } from "../helpers/temp-dir.mjs";
 const require = createRequire(import.meta.url);
 
 function helperBinaryOrSkip(t: test.TestContext): string | undefined {
-	const bin = resolveHelperBinary();
+	const bin = resolveServeIpcBinary();
 	if (!bin) {
-		t.skip("metis_helper binary not available (set METIS_HELPER_BIN to run differential tests)");
+		t.skip("metis_serve_ipc binary not available (set METIS_SERVE_IPC_BIN to run differential tests)");
 		return undefined;
 	}
 	return bin;
@@ -61,7 +61,7 @@ const TOKEN_CORPUS = [
 ];
 
 for (const encoderName of ["o200k_base", "cl100k_base"] as const) {
-	test(`metis_helper BPE matches tiktoken bit-for-bit for ${encoderName}`, async (t) => {
+	test(`metis_serve_ipc BPE matches tiktoken bit-for-bit for ${encoderName}`, async (t) => {
 		const bin = helperBinaryOrSkip(t);
 		if (!bin) return;
 
@@ -146,7 +146,7 @@ for (const encoderName of ["o200k_base", "cl100k_base"] as const) {
 	});
 }
 
-test("metis_helper bash parser matches web-tree-sitter WASM across accepted and rejected constructs", async (t) => {
+test("metis_serve_ipc bash parser matches web-tree-sitter WASM across accepted and rejected constructs", async (t) => {
 	const bin = helperBinaryOrSkip(t);
 	if (!bin) return;
 
@@ -226,7 +226,7 @@ test("metis_helper bash parser matches web-tree-sitter WASM across accepted and 
 	}
 });
 
-test("metis_helper git_exec matches git, enforces timeout/max_buffer, and never blocks tokenization", async (t) => {
+test("metis_serve_ipc git_exec matches git, enforces timeout/max_buffer, and never blocks tokenization", async (t) => {
 	const bin = helperBinaryOrSkip(t);
 	if (!bin) return;
 
@@ -315,7 +315,7 @@ test("metis_helper git_exec matches git, enforces timeout/max_buffer, and never 
 	assert.deepEqual(order, ["token", "git"], "token_count must finish before slow git_exec");
 });
 
-test("git tracker and recall input-budget use metis_helper without spawning worker_threads", async (t) => {
+test("git tracker and recall input-budget use metis_serve_ipc without spawning worker_threads", async (t) => {
 	const bin = helperBinaryOrSkip(t);
 	if (!bin) return;
 
@@ -331,7 +331,7 @@ test("git tracker and recall input-budget use metis_helper without spawning work
 	const tracker = trackedRepo(t, dir);
 	await refreshAndExpectSample(tracker, 1, 0, 1);
 	await tracker.dispose();
-	assert.equal(workerMessages, 0, "git tracker must use metis_helper instead of Worker");
+	assert.equal(workerMessages, 0, "git tracker must use metis_serve_ipc instead of Worker");
 
 	const budget = await queryInputBudget(
 		{
@@ -359,7 +359,7 @@ test("git tracker and recall input-budget use metis_helper without spawning work
 	assert.equal(workerMessages, 0);
 });
 
-test("metis_helper shared IPC daemon serves multiple clients on one process and exits on idle", async (t) => {
+test("metis_serve_ipc shared IPC daemon serves multiple clients on one process and exits on idle", async (t) => {
 	const bin = helperBinaryOrSkip(t);
 	if (!bin) return;
 
@@ -408,7 +408,7 @@ test("metis_helper shared IPC daemon serves multiple clients on one process and 
 	}
 });
 
-test("metis_helper write_diff matches JS Myers diff across edits, CRLF, separators, and files", async (t) => {
+test("metis_serve_ipc write_diff matches JS Myers diff across edits, CRLF, separators, and files", async (t) => {
 	const bin = helperBinaryOrSkip(t);
 	if (!bin) return;
 

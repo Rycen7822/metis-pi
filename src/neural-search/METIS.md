@@ -4,7 +4,9 @@
 
 Derived from [FFF](https://github.com/dmtrKovalenko/fff) `@ff-labs/pi-fff` **0.11.0**, tag `v0.11.0`, commit `95fd777c2529fc7b4d7572dabff64cc07268f2c5`; [MIT license](LICENSE) retained. `references/pi-fff/packages/pi-fff/` is ignored reference material, never a runtime/package input.
 
-Metis owns this TS integration and the specialized Rust fork in `engine/`, not upstream editor/SDK compatibility. `extensions/neural-search.ts` is the host entry; root dependencies/builds own delivery. The engine source stays in Git; `native/`, bundled libraries/manifests/notices in `assets/` ship. No upstream FFF package/download is needed. Targets: Linux x64 glibc ≥2.31 and Windows x64, optional `ffi-rs` retained.
+Metis owns this TS integration and the specialized Rust fork in `engine/`, not upstream editor/SDK compatibility.
+`extensions/neural-search.ts` uses the bundled `metis_search_daemon` on Linux and Windows x64; it does not load the C ABI in Pi.
+The package also ships the owned libraries, manifests and notices. No upstream FFF package is required. See the [supported platforms](../../docs/compatibility.md).
 
 FFF owns find/grep/multi_grep ranking and frecency. [Semantic](semantic/README.md) separately scores complete scopes with local
 CPU models: Bekko128 for prose and Blink-Code-16M INT8 with Guarded A for mixed or code scopes. There is no FFF prefilter or frecency.
@@ -30,7 +32,7 @@ Root TOML is the sole default source. Scoped factories capture scan policy and w
 
 - One deferred action/params/describe tool and a short `metis_neural_search` directory. Discovery never auto-activates each turn; native tool_search enables direct use, codemode optional. `mentions` independently controls editor completion; historical tool-name rendering does not register aliases. Disable standalone `@ff-labs/pi-fff`.
 - Global `[neuralSearch]` only, no legacy JSON/env/flags/name overrides. Default DB directories are `<agentDir>/metis/neural-search/{frecency,history}`; never import/move/delete editor/plugin DBs. Explicit paths are honored, access failure permits database-free search, oversized DBs are preserved/rejected. Reader-capacity override `METIS_NEURAL_SEARCH_LMDB_MAX_READERS` is separate (1024, minimum 126; no old alias).
-- Semantic runs absolute `bin/semantic` with argv, shared service and protocol 1, not an FFF finder or a PATH lookup.
+- Semantic runs absolute `bin/metis_semantic` with argv, shared service and protocol 1, not an FFF finder or a PATH lookup.
   Cancellation terminates its client group and confirms cleanup; the service cancels that request, not other clients.
   Errors never become empty hits or fallback actions. Ordinary CLI JSON is unchanged without host mode.
 - Semantic integer tiers 256/512/1024 MiB (default 512) bind to a stable config-file stat snapshot and one HOME ledger; requested downgrade is not effective-policy proof. Display retains only complete ranked-prefix records; no FFF filters/cursors are accepted.

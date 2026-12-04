@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const TOOL_DIRS: Record<string, string> = {
-	exec_bridge: "exec",
+	metis_exec_bridge: "exec",
 };
 
 export function getBundledToolBinaryPath(

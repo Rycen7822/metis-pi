@@ -3,7 +3,7 @@ import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
 import { isDeepStrictEqual } from "node:util";
 import { convertToLlm, estimateTokens, type SessionProjection } from "@earendil-works/pi-coding-agent";
-import { getSharedHelperClient, NativeHelperClient, resolveHelperBinary, toWellFormedUtf8 } from "../native-helper/client.ts";
+import { getSharedHelperClient, NativeHelperClient, toWellFormedUtf8 } from "../native-helper/client.ts";
 
 export interface TokenComparison {
   piBefore: number;
@@ -168,8 +168,7 @@ export class TokenEstimator {
     this.active = job;
     try {
       if (!this.backend) {
-        const helperBin = resolveHelperBinary();
-        const shared = helperBin ? getSharedHelperClient(helperBin, WORKER_IDLE_TIMEOUT_MS) : undefined;
+        const shared = getSharedHelperClient();
         if (shared) {
           let backend!: EncoderBackend;
           const offExit = shared.onExit(() => {

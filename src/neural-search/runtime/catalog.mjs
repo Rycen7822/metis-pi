@@ -2,6 +2,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 export const SEMANTIC_RUNTIME_PATH = "metis/neural-search/semantic/linux-x64";
+export const SEMANTIC_EXECUTABLE = "bin/metis_semantic";
 
 async function readRecord(file, parse) {
   try {

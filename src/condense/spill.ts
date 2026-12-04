@@ -14,7 +14,7 @@ import {
   getSharedHelperClient,
   NativeHelperClient,
   NativeHelperRpcError,
-  resolveHelperBinary,
+  resolveServeIpcBinary,
   toWellFormedUtf8,
 } from "../native-helper/client.ts";
 
@@ -85,7 +85,7 @@ export function resolveCondenseBlobHelperBin(): string | undefined {
     const trimmed = override.trim();
     return trimmed && isExecutableFile(trimmed) ? trimmed : undefined;
   }
-  const helper = resolveHelperBinary();
+  const helper = resolveServeIpcBinary();
   return helper && isExecutableFile(helper) ? helper : undefined;
 }
 

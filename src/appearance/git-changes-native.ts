@@ -1,5 +1,5 @@
 import {
-  NativeHelperClient, NativeHelperRpcError, resolveHelperBinary, resolveSharedHelperEndpoint,
+  NativeHelperClient, NativeHelperRpcError, resolveServeIpcBinary, sharedServeIpcEndpoint,
 } from "../native-helper/client.ts";
 import type { GitChangeStat } from "./git-changes.ts";
 
@@ -23,16 +23,12 @@ export function createNativeGitChangesReader() {
     /** undefined selects the existing git_exec / worker fallback; a read error must not retry a slow Git command. */
     async sample(cwd: string, root: string): Promise<NativeChangeRead | undefined> {
       if (!connection) {
-        const binary = resolveHelperBinary();
+        const binary = resolveServeIpcBinary();
         if (!binary || binary === unsupportedBinary) return undefined;
-        const ipc = process.env["METIS_HELPER_NO_DAEMON"] !== "1" && process.env["METIS_HELPER_BIN"] === undefined;
-        // Use a private stream even when sharing the daemon: the cache and shutdown belong only to this footer.
-        const client = new NativeHelperClient({
-          binaryPath: binary,
-          idleTimeoutMs: 60_000,
-          ...(ipc ? { ipcEndpoint: resolveSharedHelperEndpoint(binary) } : {}),
-        });
-        connection = { client, abort: new AbortController(), ipc, binary };
+        const ipcEndpoint = sharedServeIpcEndpoint(binary);
+        // This footer owns its stream and shutdown, even when the daemon is shared.
+        const client = new NativeHelperClient({ binaryPath: binary, idleTimeoutMs: 60_000, ipcEndpoint });
+        connection = { client, abort: new AbortController(), ipc: Boolean(ipcEndpoint), binary };
       }
       const current = connection;
       try {

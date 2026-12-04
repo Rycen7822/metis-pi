@@ -18,6 +18,23 @@
 
 报告问题时附上 Pi 与 Metis 版本、终端模式、复现步骤和相关诊断字段。发送前移除密钥、私人路径和会话正文。
 
+## 原生进程
+
+| 进程名 | 用途 | 启动与共享 |
+| --- | --- | --- |
+| `metis_condense` | 当前会话的归档索引 | 每个 Pi 的索引独立；切换会话或退出时释放。 |
+| `metis_serve_ipc` | Token 计数、文件 diff、归档读写等 | 按需启动；同一用户、同一安装默认共享。 |
+| `metis_search_daemon` | 路径与文本搜索 | 按需启动；同一用户、同一安装默认共享。 |
+| `metis_semantic` | 语义搜索与本地模型推理 | 同一用户、同一主目录共享；仅 Linux／WSL x64。 |
+| `metis_web_worker` | 网页抓取、HTML 和 PDF 提取 | 按 Pi 进程复用，空闲后退出。 |
+| `metis_exec_bridge` | 命令执行、PTY、输出归档 | 一个 Pi 内的多条命令复用，不跨 Pi 共享。 |
+| `metis_subagent_bridge` | 子代理桥接及进程看管 | 按需启动；Rust 桥仅 Linux／WSL x64。 |
+| `metis_session_recall` | 混合会话检索与索引维护 | 按次启动；仅 Linux／WSL x64。 |
+
+Windows 随包可执行文件带 `.exe`。Linux 的短进程名可能被截断；用 `ps -p "$PID" -o pid,ppid,comm,args` 核对完整命令行。
+Python、PowerShell 及自定义 MCP／LSP 命令仍显示其解释器或服务器的名字。不要根据一张进程快照判断按需服务是否已安装。
+运行 `pi update --extensions` 更新后，退出并重启正在运行的 Pi，才能用上新的可执行文件。
+
 ## 内存峰值与自选 V8 参数
 
 如果需要降低长会话的短时内存峰值，可在 Linux 或 WSL 的 Bash/Zsh 中只为本次启动减小 V8 新生代：

@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 import type { Node, Parser, Tree } from "web-tree-sitter";
-import { execHelperSyncJson, resolveHelperBinary, toWellFormedUtf8 } from "../../native-helper/client.ts";
+import { execHelperSyncJson, resolveServeIpcBinary, toWellFormedUtf8 } from "../../native-helper/client.ts";
 
 const allowedKinds = new Set([
 	"program",
@@ -92,7 +92,7 @@ function tryParseSimpleAsciiCommand(script: string): string[][] | null {
 }
 
 export function initializeBashParser(): void {
-	if (resolveHelperBinary()) return;
+	if (resolveServeIpcBinary()) return;
 	parserPromise ??= createBashParser().then((created) => {
 		parser = created;
 	});
@@ -149,7 +149,7 @@ export function parseBashPlainCommands(script: string): string[][] | undefined {
 	if (script.length > MAX_BASH_PARSE_SYNC_CHARS) return undefined;
 	const fast = tryParseSimpleAsciiCommand(script);
 	if (fast !== null) return cloneCommands(fast);
-	const helperBin = resolveHelperBinary();
+	const helperBin = resolveServeIpcBinary();
 	if (helperBin) {
 		const cached = getCachedBashParse(script);
 		if (cached.hit) return cached.value;

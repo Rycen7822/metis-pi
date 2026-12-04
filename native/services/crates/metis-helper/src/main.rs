@@ -1,12 +1,11 @@
 mod bash_parse;
 mod bpe;
 mod condense_blob;
-mod condense_engine;
-mod condense_index;
-mod condense_legacy;
+mod condense_rewrite;
 mod git_changes;
 mod git_exec;
 mod ipc;
+mod result_hash;
 mod write_diff;
 
 use std::env;
@@ -21,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::bash_parse::BashParser;
 use crate::bpe::{BpeService, TokenCompareRequest, TokenCountRequest};
-use crate::condense_engine::{CondensePlanRewriteRequest, plan_rewrite};
+use crate::condense_rewrite::{CondensePlanRewriteRequest, plan_rewrite};
 use crate::git_changes::{GitChangesCache, GitChangesRequest, GitChangesResult};
 use crate::git_exec::{ActiveChildren, GitExecRequest, run_git_exec};
 
@@ -448,62 +447,6 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
     Ok(())
 }
 
-fn run_condense_index() -> Result<()> {
-    #[derive(Deserialize)]
-    struct RequestHead {
-        id: Value,
-        op: String,
-    }
-
-    #[derive(Serialize)]
-    struct IndexReply {
-        id: Value,
-        ok: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        result: Option<Box<serde_json::value::RawValue>>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    }
-
-    let mut input = io::stdin().lock();
-    let mut output = BufWriter::new(io::stdout().lock());
-    let mut index = condense_index::CondenseIndex::default();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if input.read_line(&mut line)? == 0 {
-            break;
-        }
-        let req = serde_json::from_str::<RequestHead>(&line);
-        let (id, result) = match req {
-            Ok(req) if req.op == "shutdown" => break,
-            Ok(req) => (req.id, index.dispatch(&req.op, &line)),
-            Err(error) => (Value::Null, Err(error.into())),
-        };
-        let answer = match result {
-            Ok(value) => IndexReply {
-                id,
-                ok: true,
-                result: Some(value),
-                error: None,
-            },
-            Err(error) => IndexReply {
-                id,
-                ok: false,
-                result: None,
-                error: Some(format!("{error:#}")),
-            },
-        };
-        serde_json::to_writer(&mut output, &answer)?;
-        output.write_all(b"\n")?;
-        output.flush()?;
-        if line.capacity() > 64 * 1024 {
-            line = String::new();
-        }
-    }
-    Ok(())
-}
-
 fn run_ndjson_server() -> Result<()> {
     let stdin = io::stdin();
     let reader = BufReader::new(stdin.lock());
@@ -515,7 +458,7 @@ fn run_ndjson_server() -> Result<()> {
 fn run_ipc_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
     let endpoint = args
         .next()
-        .ok_or_else(|| anyhow::anyhow!("--serve-ipc requires <endpoint>"))?;
+        .ok_or_else(|| anyhow::anyhow!("--listen requires <endpoint>"))?;
     let mut idle_ms = DEFAULT_IPC_IDLE_MS;
     let mut notify_ready = false;
     while let Some(flag) = args.next() {
@@ -529,7 +472,7 @@ fn run_ipc_cli(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--notify-ready" => {
                 notify_ready = true;
             }
-            other => anyhow::bail!("unknown --serve-ipc flag: {other}"),
+            other => anyhow::bail!("unknown --listen flag: {other}"),
         }
     }
     let runtime = Arc::new(HelperRuntime::new());
@@ -544,14 +487,13 @@ fn main() {
             Some(encoder_path) => run_token_count_cli(encoder_path),
             None => Err(anyhow::anyhow!("--token-count requires <encoder_path>")),
         },
-        Some("--serve-ipc") => run_ipc_cli(args),
-        Some("--condense-index") => run_condense_index(),
+        Some("--listen") => run_ipc_cli(args),
         None => run_ndjson_server(),
         Some(flag) => Err(anyhow::anyhow!("unknown argument: {flag}")),
     };
 
     if let Err(err) = outcome {
-        let _ = writeln!(io::stderr(), "metis_helper error: {err:#}");
+        let _ = writeln!(io::stderr(), "metis_serve_ipc error: {err:#}");
         std::process::exit(1);
     }
 }

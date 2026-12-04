@@ -35,7 +35,7 @@ import { Worker } from "node:worker_threads";
 import { existsSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { getSharedHelperClient, type NativeHelperClient, resolveHelperBinary } from "../native-helper/client.ts";
+import { getSharedHelperClient, type NativeHelperClient } from "../native-helper/client.ts";
 import { createNativeGitChangesReader, gitCallerEnv, type NativeChangeRead } from "./git-changes-native.ts";
 
 export interface GitChangeStat {
@@ -255,8 +255,7 @@ function createGitWorker(): { exec: GitExec; dispose(): Promise<void> } {
       await retiring;
       if (version !== generation) return { ok: false, stdout: "", code: null };
       if (!worker) {
-        const helperBin = resolveHelperBinary();
-        const shared = helperBin ? getSharedHelperClient(helperBin, 60_000) : undefined;
+        const shared = getSharedHelperClient();
         if (shared) {
           client = shared;
           clientAbort ??= new AbortController();

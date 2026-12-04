@@ -4,13 +4,13 @@ import { Worker } from "node:worker_threads";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import { buildSyntheticChainMessage } from "../../src/condense/chain-range-prune.ts";
 import { TokenEstimator, unchangedPrefixTokens } from "../../src/condense/token-estimator.ts";
-import { NativeHelperClient, resolveHelperBinary } from "../../src/native-helper/client.ts";
+import { NativeHelperClient, resolveServeIpcBinary } from "../../src/native-helper/client.ts";
 
 const messages = content => [{ role: "user", content, timestamp: 1 }];
 
 function fixture(t) {
   const estimator = new TokenEstimator();
-  const useHelper = resolveHelperBinary() !== undefined;
+  const useHelper = resolveServeIpcBinary() !== undefined;
   const workers = new Set();
   const helpers = new Set();
   const retirements = new Map();

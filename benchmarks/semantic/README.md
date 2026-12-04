@@ -24,7 +24,7 @@ EverTrace 使用 `datasets.py` 的五条固定查询。任何抽样修改须作�
 ## 准备
 
 需要 Linux x64、系统 Python 3.12+、uv、Git、rg，以及已准备好的完整 semantic runtime bundle。
-bundle 应包含 `bin/semantic`、配套 `lib/`、`models/`、`parsers/` 和 `assets.json`。
+bundle 应包含 `bin/metis_semantic`、配套 `lib/`、`models/`、`parsers/` 和 `assets.json`。
 构建/staging 沿用 semantic README 的正式流程，模型在本目录只做引用。
 
 下列命令从仓库根目录运行。依赖使用实体副本安装到私有目录，避免 venv/包的链接组装：

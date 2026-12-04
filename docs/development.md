@@ -99,12 +99,15 @@ npm run prepare:pi-sdk
 
 ```bash
 cargo test --manifest-path native/tools/Cargo.toml --locked --workspace
+cargo test --manifest-path native/services/crates/metis-helper/Cargo.toml --locked
 node native/tools/build-linux-x64.mjs build
-node native/tools/build-linux-x64.mjs verify
 npm run verify:native-assets
 ```
 
-Linux 构建需要 Rust musl target、`musl-gcc` 和 `readelf`。Windows 对应的 `native/tools/build-win32-x64.mjs` 需要 MSVC target、VS C++ Build Tools 与 Windows SDK。搜索引擎另见[构建说明](https://github.com/Rycen7822/metis-pi/blob/main/src/neural-search/engine/README.md)。
+构建脚本为 `metis_exec_bridge`、`metis_serve_ipc` 和 `metis_condense` 生成可执行文件及平台清单。随二进制一并提交清单；不要手改其中的输入或产物散列。
+Linux 使用 Rust musl target、`musl-gcc` 和 `readelf`，构建离线进行，须先准备 Cargo 依赖。
+Windows 运行 `node native/tools/build-win32-x64.mjs build`，使用 MSVC target、VS C++ Build Tools 与 Windows SDK。
+`npm run verify:native-assets` 核对两平台的源码、字节与当前宿主的 ABI。搜索引擎另见[构建说明](../src/neural-search/engine/README.md)。
 
 Recall 的 Linux x64 worker 和其他原生组件一样随 Git 检出及 npm 包分发。修改 Rust worker 或其本地编码器依赖后，在 Linux x64 / glibc 2.39 上用 Rust 1.94.0 执行 `npm run build:recall`，一并更新 worker、完整性清单和依赖许可。CI 和 `prepack` 会核对源码与产物；安装使用预编译 worker。Bekko128 由 Semantic Search 的安装流程准备，与 worker 分开发布。
 

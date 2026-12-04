@@ -67,7 +67,7 @@ Metis 偏好只存全局 `<agentDir>/metis-pi.toml`（默认 `~/.pi/agent`，跟
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
 | `tools.autoReasoning` | `false` | 可选 run 内推理等级调整。 |
-| `tools.customRustBinariesDir` | `""` | 自定义 PTY helper 目录；空字符串使用包内路径。 |
+| `tools.customRustBinariesDir` | `""` | 自定义命令执行桥目录，文件名为 `metis_exec_bridge`（Windows 加 `.exe`）；空字符串使用包内路径。 |
 | `ui.toolRenaming` | `true` | 执行工具的自定义显示。 |
 | `ui.backgroundShellWidget` | `true` | 后台 shell 面板。 |
 | `ui.backgroundShellToggleShortcut` | `"alt+w"` | 展开面板。 |

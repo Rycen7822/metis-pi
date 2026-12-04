@@ -325,7 +325,7 @@ pub struct ArchiveSnapshot {
     pub error: Option<String>,
 }
 
-/// Durable raw decoded process output archive owned inside `exec_bridge`.
+/// Durable raw decoded process output archive owned inside `metis_exec_bridge`.
 /// Stays in memory until `threshold_bytes` is exceeded or `preserve()` is invoked,
 /// then streams directly to disk off the Node event loop.
 pub struct NativeOutputArchive {

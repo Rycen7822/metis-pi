@@ -1,7 +1,6 @@
 import { createRequire } from "node:module";
-import { getSharedHelperClient, resolveHelperBinary } from "../native-helper/client.ts";
+import { getSharedHelperClient } from "../native-helper/client.ts";
 
-const HELPER_IDLE_MS = 60_000;
 const require = createRequire(import.meta.url);
 let o200kEncoderPath: string | undefined;
 
@@ -30,11 +29,6 @@ export interface RewriteCandidatePlan {
   admitted: boolean;
 }
 
-function getHelper() {
-  const bin = resolveHelperBinary();
-  return bin ? getSharedHelperClient(bin, HELPER_IDLE_MS) : undefined;
-}
-
 export async function planCondenseRewrite(params: {
   candidates: RewriteCandidateInput[];
   currentTokens: number;
@@ -45,7 +39,7 @@ export async function planCondenseRewrite(params: {
   minGainFraction?: number;
   signal?: AbortSignal;
 }): Promise<RewriteCandidatePlan[] | null> {
-  const client = getHelper();
+  const client = getSharedHelperClient();
   if (!client) return null;
   try {
     const res = await client.request<{ plans: RewriteCandidatePlan[] }>(

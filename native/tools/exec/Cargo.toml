@@ -10,7 +10,7 @@ path = "lib.rs"
 doctest = false
 
 [[bin]]
-name = "exec_bridge"
+name = "metis_exec_bridge"
 path = "main.rs"
 
 [dependencies]

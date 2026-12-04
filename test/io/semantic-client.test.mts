@@ -41,7 +41,7 @@ function createFakeRuntime(t: test.TestContext): { runtimeDir: string; binary: s
   const runtimeDir = createTempDir(t, "metis-uds-runtime-");
   const binDir = path.join(runtimeDir, "bin");
   fs.mkdirSync(binDir, { recursive: true });
-  const binary = path.join(binDir, "semantic");
+  const binary = path.join(binDir, "metis_semantic");
   fs.writeFileSync(binary, "fake-semantic-binary");
   return { runtimeDir, binary };
 }
@@ -133,7 +133,7 @@ test("identity, variables, runtime resolution, and 64-bit BigInt serialization m
   const rtDir = path.join(base, "runtime-Test123");
   fs.mkdirSync(path.join(rtDir, "bin"), { recursive: true });
   fs.mkdirSync(path.join(rtDir, "parsers"), { recursive: true });
-  const binPath = path.join(rtDir, "bin", "semantic");
+  const binPath = path.join(rtDir, "bin", "metis_semantic");
   fs.writeFileSync(binPath, "elf-placeholder");
   fs.writeFileSync(path.join(base, "current"), "runtime-Test123\n");
 
@@ -469,14 +469,14 @@ function discoverInstalledAgentDir(): string | null {
   if (!fs.existsSync(currentFile)) return null;
   const version = fs.readFileSync(currentFile, "utf8").trim();
   const rtDir = path.join(base, version);
-  return fs.existsSync(path.join(rtDir, "bin", "semantic")) ? agentDir : null;
+  return fs.existsSync(path.join(rtDir, "bin", "metis_semantic")) ? agentDir : null;
 }
 
 function discoverInstalledRuntime(): string | null {
   if (!linuxX64) return null;
   if (process.env.METIS_SEMANTIC_RUNTIME_DIR) {
     const dir = path.resolve(process.env.METIS_SEMANTIC_RUNTIME_DIR);
-    if (fs.existsSync(path.join(dir, "bin", "semantic"))) return dir;
+    if (fs.existsSync(path.join(dir, "bin", "metis_semantic"))) return dir;
   }
   const agentDir = discoverInstalledAgentDir();
   if (!agentDir) return null;
@@ -487,7 +487,7 @@ function discoverInstalledRuntime(): string | null {
 
 test("integration: direct Node UDS matches live semantic daemon CLI output byte-for-byte", { skip: !discoverInstalledRuntime() }, async t => {
   const runtimeDir = discoverInstalledRuntime()!;
-  const binary = path.join(runtimeDir, "bin", "semantic");
+  const binary = path.join(runtimeDir, "bin", "metis_semantic");
   const home = createTempDir(t, "metis-uds-live-home-");
   const corpus = createTempDir(t, "metis-uds-live-corpus-");
   fs.writeFileSync(path.join(corpus, "auth.ts"), [
@@ -553,7 +553,7 @@ test("integration: default launcher path (unset METIS_SEMANTIC_RUNTIME_DIR) matc
   skip: !discoverInstalledAgentDir(),
 }, async t => {
   const agentDir = discoverInstalledAgentDir()!;
-  const launcher = fileURLToPath(new URL("../../src/neural-search/assets/semantic/linux-x64/bin/semantic", import.meta.url));
+  const launcher = fileURLToPath(new URL("../../src/neural-search/assets/semantic/linux-x64/bin/metis_semantic", import.meta.url));
   const home = createTempDir(t, "metis-uds-launcher-home-");
   const corpus = createTempDir(t, "metis-uds-launcher-corpus-");
   fs.writeFileSync(path.join(corpus, "router.ts"), "export function dispatchHttpRequest(url: string) { return url.trim(); }\n");

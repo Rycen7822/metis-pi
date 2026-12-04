@@ -6,8 +6,12 @@ license = "MIT"
 publish = false
 
 [[bin]]
-name = "metis_helper"
+name = "metis_serve_ipc"
 path = "src/main.rs"
+
+[[bin]]
+name = "metis_condense"
+path = "src/condense.rs"
 
 [dependencies]
 anyhow = "1"

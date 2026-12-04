@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { getAgentDir, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { loadSemanticRequestSettings } from "../config.ts";
+import { SEMANTIC_EXECUTABLE } from "../runtime/catalog.mjs";
 import { ensureSemanticRuntime } from "../runtime/install.mjs";
 import { HOME_DIR, scanOptOutReason } from "../native/paths.ts";
 import type { SearchRuntime } from "../session.ts";
@@ -141,7 +142,7 @@ function runSemanticCli(root: string, cwd: string, query: string, model: string,
   const runtimeDir = process.env.METIS_SEMANTIC_RUNTIME_DIR
     ? path.resolve(process.env.METIS_SEMANTIC_RUNTIME_DIR)
     : fileURLToPath(new URL("../assets/semantic/linux-x64/", import.meta.url));
-  const binary = path.join(runtimeDir, "bin", "semantic");
+  const binary = path.join(runtimeDir, SEMANTIC_EXECUTABLE);
   return new Promise((resolve, reject) => {
     const child = spawn(binary, [
       "--shared-service", "--idle-timeout-seconds", String(idleTimeoutSeconds),

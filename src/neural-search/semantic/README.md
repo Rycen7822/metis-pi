@@ -48,15 +48,15 @@ ripgrep matches keep native ordering. See [the decision record](../../../docs/de
 ## CLI and shared service
 
 Metis installation and update prepare the runtime; normal users do not need a compiler or Python.
-`METIS_SEMANTIC_RUNTIME_DIR` can select a trusted independent bundle. A prepared bundle contains `bin/semantic`,
+`METIS_SEMANTIC_RUNTIME_DIR` can select a trusted independent bundle. A prepared bundle contains `bin/metis_semantic`,
 parser assets and a catalog for `bekko128` and `blink-code`.
 `--check-runtime` loads and scores both models offline before a new installation is selected.
 On unsupported platforms only semantic is unavailable.
 
 ```sh
-"$METIS_SEMANTIC_RUNTIME_DIR/bin/semantic" --shared-service --json 'query' /path/to/repository
-"$METIS_SEMANTIC_RUNTIME_DIR/bin/semantic" --service-control status
-"$METIS_SEMANTIC_RUNTIME_DIR/bin/semantic" --service-control stop
+"$METIS_SEMANTIC_RUNTIME_DIR/bin/metis_semantic" --shared-service --json 'query' /path/to/repository
+"$METIS_SEMANTIC_RUNTIME_DIR/bin/metis_semantic" --service-control status
+"$METIS_SEMANTIC_RUNTIME_DIR/bin/metis_semantic" --service-control stop
 ```
 
 One private Unix-socket service per UID/canonical HOME lazily keeps the two encoders, a bounded LRU
@@ -113,8 +113,8 @@ The bundle catalog pins model revisions and file checksums. The engine verifies 
 reuses receipts only while the file identities match. Only the installer downloads model assets;
 a standalone bundle with missing or damaged files must be prepared again.
 
-Build with the Rust toolchain from `Cargo.toml` and stage the resulting `target/release/semantic`
-as `bin/semantic` alongside the parsers, notices and prepared Bekko assets. Stage the original
+Build with the Rust toolchain from `Cargo.toml` and stage the resulting `target/release/metis_semantic`
+as `bin/metis_semantic` alongside the parsers, notices and prepared Bekko assets. Stage the original
 [license](LICENSE) as `notices/semantic-upstream-LICENSE`. From the repository root:
 
 ```sh

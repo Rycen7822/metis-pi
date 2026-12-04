@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { SEMANTIC_EXECUTABLE, SEMANTIC_RUNTIME_PATH } from "../runtime/catalog.mjs";
 
 export const SEMANTIC_RPC_PROTOCOL = 2;
 export const MAX_READY_BYTES = 256;
@@ -168,12 +169,12 @@ export function resolveRuntimeTarget(env: NodeJS.ProcessEnv, agentDir: string): 
   if (env.METIS_SEMANTIC_RUNTIME_DIR) {
     const runtimeDir = path.resolve(env.METIS_SEMANTIC_RUNTIME_DIR);
     return {
-      binary: path.join(runtimeDir, "bin", "semantic"),
+      binary: path.join(runtimeDir, SEMANTIC_EXECUTABLE),
       runtimeDir,
       treeSitterCache: env.TREE_SITTER_LANGUAGE_PACK_CACHE_DIR,
     };
   }
-  const base = path.join(path.resolve(agentDir), "metis", "neural-search", "semantic", "linux-x64");
+  const base = path.resolve(agentDir, SEMANTIC_RUNTIME_PATH);
   const currentFile = path.join(base, "current");
   try {
     const st = lstatSync(currentFile);
@@ -186,7 +187,7 @@ export function resolveRuntimeTarget(env: NodeJS.ProcessEnv, agentDir: string): 
     if (!treeSitterCache && isExistingDirectory(parsersDir)) {
       treeSitterCache = parsersDir;
     }
-    return { binary: path.join(runtimeDir, "bin", "semantic"), runtimeDir, treeSitterCache };
+    return { binary: path.join(runtimeDir, SEMANTIC_EXECUTABLE), runtimeDir, treeSitterCache };
   } catch {
     return null;
   }

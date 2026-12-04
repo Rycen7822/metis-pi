@@ -162,8 +162,8 @@ async function runNative(
     throw new Error("Hybrid Recall currently requires Linux x64. Use literal search on this platform.");
   }
   const local = process.env.METIS_RECALL_RUNTIME_DIR;
-  const executable = local ? join(resolve(local), "bin/metis-session-recall") :
-    fileURLToPath(new URL("./assets/linux-x64/bin/metis-session-recall", import.meta.url));
+  const executable = local ? join(resolve(local), "bin/metis_session_recall") :
+    fileURLToPath(new URL("./assets/linux-x64/bin/metis_session_recall", import.meta.url));
   if (!(await lstat(executable).catch(() => undefined))?.isFile()) {
     throw new Error("The native Recall worker is not present. Update Metis with pi update --extensions, or use literal search.");
   }

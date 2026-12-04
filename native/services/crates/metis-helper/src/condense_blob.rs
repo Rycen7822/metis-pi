@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::result_hash::hash_tool_result;
+
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 #[cfg(not(unix))]
@@ -227,14 +229,6 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     encode_hex_lower(&digest)
-}
-
-pub fn hash_tool_result(tool_name: &str, result_text: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(tool_name.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(result_text.as_bytes());
-    format!("exact-v1:{}", encode_hex_lower(&hasher.finalize()))
 }
 
 /// Head of `text` capped at `max_bytes` (UTF-8 safe), preferring a line boundary.
@@ -561,7 +555,7 @@ pub fn condense_read_page(req: &ReadPageRequest) -> Result<ReadPageResult, BlobE
 }
 
 /// Dispatch a condense-blob RPC op by name. Returns `None` when `op` is not owned by this module,
-/// allowing `metis_helper` to compose multiple op handlers cleanly.
+/// allowing the IPC server to compose multiple op handlers.
 pub fn dispatch_op(op: &str, payload: Value) -> Option<Result<Value, BlobError>> {
     match op {
         "condense_copy_archive" => Some(

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 
@@ -43,8 +43,7 @@ export class NativeHelperRpcError extends Error {
 }
 
 export interface NativeHelperClientOptions {
-	binaryPath?: string | undefined;
-	args?: readonly string[] | undefined;
+	binaryPath: string;
 	idleTimeoutMs?: number | undefined;
 	ipcEndpoint?: string | undefined;
 	daemonIdleMs?: number | undefined;
@@ -67,26 +66,28 @@ export function toWellFormedUtf8(text: string): string {
 	return typeof native === "function" ? native.call(text) : Buffer.from(text, "utf8").toString("utf8");
 }
 
-/** Resolves `metis_helper` via `METIS_HELPER_BIN` or the bundled asset location. */
-export function resolveHelperBinary(
-	target: { platform?: NodeJS.Platform | undefined; arch?: string | undefined } = {},
-): string | undefined {
-	const envPath = process.env["METIS_HELPER_BIN"];
-	if (envPath !== undefined) {
-		const trimmed = envPath.trim();
-		return trimmed.length > 0 && existsSync(trimmed) ? trimmed : undefined;
+function resolveBundledHelper(name: "metis_condense" | "metis_serve_ipc", override: string | undefined): string | undefined {
+	if (override !== undefined) {
+		const path = override.trim();
+		return path && existsSync(path) ? path : undefined;
 	}
-	const platform = target.platform ?? process.platform;
-	const arch = target.arch ?? process.arch;
-	const exe = platform === "win32" ? "metis_helper.exe" : "metis_helper";
-	const bundled = fileURLToPath(
-		new URL(`../../assets/native-tools/helper/${platform}-${arch}/${exe}`, import.meta.url),
-	);
-	return existsSync(bundled) ? bundled : undefined;
+	const { platform, arch } = process;
+	const exe = platform === "win32" ? `${name}.exe` : name;
+	const path = fileURLToPath(new URL(`../../assets/native-tools/helper/${platform}-${arch}/${exe}`, import.meta.url));
+	return existsSync(path) ? path : undefined;
 }
 
-/** Computes a per-user, version-hash-isolated IPC endpoint for the shared `metis_helper` daemon. */
-export function resolveSharedHelperEndpoint(binaryPath: string): string {
+export function resolveServeIpcBinary(): string | undefined {
+	return resolveBundledHelper("metis_serve_ipc", process.env["METIS_SERVE_IPC_BIN"]);
+}
+
+export function resolveCondenseBinary(): string | undefined {
+	return resolveBundledHelper("metis_condense", process.env["METIS_CONDENSE_BIN"]);
+}
+
+/** Use a same-user, version-isolated endpoint for the bundled IPC service. */
+export function sharedServeIpcEndpoint(binaryPath: string): string | undefined {
+	if (process.env["METIS_SERVE_IPC_NO_DAEMON"] === "1" || process.env["METIS_SERVE_IPC_BIN"] !== undefined) return undefined;
 	let versionTag = binaryPath;
 	try {
 		const st = statSync(binaryPath);
@@ -98,25 +99,23 @@ export function resolveSharedHelperEndpoint(binaryPath: string): string {
 	if (process.platform === "win32") {
 		const user = process.env["USERNAME"] || process.env["USER"] || "user";
 		const userHash = createHash("sha256").update(user).digest("hex").slice(0, 8);
-		return `\\\\.\\pipe\\metis-pi-helper-${userHash}-${hash}`;
+		return `\\\\.\\pipe\\metis-pi-serve-ipc-${userHash}-${hash}`;
 	}
 	const runtimeDir = process.env["XDG_RUNTIME_DIR"];
 	const baseDir = runtimeDir
 		? join(runtimeDir, "metis-pi")
 		: join(tmpdir(), `metis-pi-${typeof process.getuid === "function" ? process.getuid() : "user"}`);
-	return join(baseDir, `helper-${hash}.sock`);
+	return join(baseDir, `serve-ipc-${hash}.sock`);
 }
 
-/** Runs a fast one-shot `metis_helper` CLI subcommand and parses its JSON stdout. */
+/** Runs a one-shot native operation and parses its JSON stdout. */
 export function execHelperSyncJson<T>(
 	args: readonly string[],
 	stdinText: string,
 	options: SyncJsonOptions = {},
 ): SyncJsonResult<T> {
-	const binary = options.binaryPath ?? resolveHelperBinary();
-	if (!binary) {
-		return { ok: false, error: new Error("metis_helper binary is not available") };
-	}
+	const binary = options.binaryPath ?? resolveServeIpcBinary();
+	if (!binary) return { ok: false, error: new Error("metis_serve_ipc binary is not available") };
 	const result = spawnSync(binary, [...args], {
 		input: stdinText,
 		encoding: "utf8",
@@ -129,7 +128,7 @@ export function execHelperSyncJson<T>(
 	if (result.error || result.status !== 0) {
 		return {
 			ok: false,
-			error: result.error ?? new Error(`metis_helper exited with status ${String(result.status)}`),
+			error: result.error ?? new Error(`${basename(binary)} exited with status ${String(result.status)}`),
 		};
 	}
 	try {
@@ -180,7 +179,7 @@ function spawnDetachedIpcDaemon(binary: string, endpoint: string, idleMs: number
 		};
 		const daemon = spawn(
 			binary,
-			["--serve-ipc", endpoint, "--idle-ms", String(idleMs), "--notify-ready"],
+			["--listen", endpoint, "--idle-ms", String(idleMs), "--notify-ready"],
 			{
 				detached: true,
 				stdio: ["ignore", "pipe", "ignore"],
@@ -190,7 +189,7 @@ function spawnDetachedIpcDaemon(binary: string, endpoint: string, idleMs: number
 		const timer = setTimeout(() => {
 			daemon.stdout?.destroy();
 			daemon.unref();
-			finish(new Error("Timed out waiting for metis_helper IPC daemon startup"));
+			finish(new Error(`Timed out waiting for ${basename(binary)} IPC startup`));
 		}, DAEMON_READY_TIMEOUT_MS);
 		(timer as unknown as Refable).unref?.();
 
@@ -219,10 +218,10 @@ function spawnDetachedIpcDaemon(binary: string, endpoint: string, idleMs: number
 	});
 }
 
-/** Lazy-spawning, id-multiplexed NDJSON stdio or same-user IPC client for `metis_helper`. */
+/** Lazy-spawning, id-multiplexed NDJSON transport over stdio or same-user IPC. */
 export class NativeHelperClient {
-	private readonly configuredBinaryPath: string | undefined;
-	private readonly args: readonly string[];
+	private readonly binaryPath: string;
+	private readonly processName: string;
 	private readonly idleTimeoutMs: number;
 	private readonly ipcEndpoint: string | undefined;
 	private readonly daemonIdleMs: number;
@@ -240,9 +239,9 @@ export class NativeHelperClient {
 	private readonly pending = new Map<number, PendingRequest>();
 	private idleTimer: ReturnType<typeof setTimeout> | undefined;
 
-	constructor(options: NativeHelperClientOptions = {}) {
-		this.configuredBinaryPath = options.binaryPath;
-		this.args = options.args ?? [];
+	constructor(options: NativeHelperClientOptions) {
+		this.binaryPath = options.binaryPath;
+		this.processName = basename(this.binaryPath);
 		this.idleTimeoutMs = options.idleTimeoutMs ?? 0;
 		this.ipcEndpoint = options.ipcEndpoint;
 		this.daemonIdleMs = options.daemonIdleMs ?? Math.max(this.idleTimeoutMs, DEFAULT_SHARED_IDLE_TIMEOUT_MS);
@@ -347,7 +346,7 @@ export class NativeHelperClient {
 					const entry = this.pending.get(id);
 					if (!entry || gen !== this.transportGeneration) return;
 					if (socket.destroyed || !socket.writable) {
-						throw new Error("metis_helper IPC socket is not writable");
+						throw new Error(`${this.processName} IPC socket is not writable`);
 					}
 					socket.ref();
 					socket.write(line, (writeError) => {
@@ -407,7 +406,7 @@ export class NativeHelperClient {
 			});
 			try {
 				if (!child.stdin.writable) {
-					throw new Error("metis_helper stdin is not writable");
+					throw new Error(`${this.processName} stdin is not writable`);
 				}
 				child.stdin.write(line, (writeError) => {
 					if (!writeError) return;
@@ -438,7 +437,7 @@ export class NativeHelperClient {
 		this.child = undefined;
 		this.exitPromise = undefined;
 		this.stdoutBuffer = "";
-		this.rejectAllPending(new Error("metis_helper retired"));
+		this.rejectAllPending(new Error(`${this.processName} retired`));
 		for (const listener of [...this.retireListeners]) listener();
 
 		if (currentSocket) {
@@ -495,8 +494,6 @@ export class NativeHelperClient {
 		if (this.socketConnectPromise) return this.socketConnectPromise;
 		const endpoint = this.ipcEndpoint;
 		if (!endpoint) throw new Error("IPC endpoint is not configured");
-		const binary = this.configuredBinaryPath ?? resolveHelperBinary();
-		if (!binary) throw new Error("metis_helper binary is not available");
 
 		const gen = this.transportGeneration;
 		const connectPromise = (async () => {
@@ -504,12 +501,12 @@ export class NativeHelperClient {
 			try {
 				socket = await connectSocketOnce(endpoint);
 			} catch {
-				await spawnDetachedIpcDaemon(binary, endpoint, this.daemonIdleMs);
+				await spawnDetachedIpcDaemon(this.binaryPath, endpoint, this.daemonIdleMs);
 				socket = await connectSocketOnce(endpoint);
 			}
 			if (gen !== this.transportGeneration) {
 				socket.destroy();
-				throw new Error("metis_helper retired during connect");
+				throw new Error(`${this.processName} retired during connect`);
 			}
 			this.attachSocket(socket);
 			return socket;
@@ -532,7 +529,7 @@ export class NativeHelperClient {
 		socket.on("data", (chunk: string) => {
 			if (this.socket !== socket) return;
 			this.handleChunk(chunk, () => {
-				this.handleSocketTermination(socket, new Error("metis_helper response exceeded buffer cap"));
+				this.handleSocketTermination(socket, new Error(`${this.processName} response exceeded buffer cap`));
 				socket.destroy();
 			});
 		});
@@ -540,7 +537,7 @@ export class NativeHelperClient {
 			this.handleSocketTermination(socket, error);
 		});
 		socket.on("close", () => {
-			this.handleSocketTermination(socket, new Error("metis_helper IPC socket closed"));
+			this.handleSocketTermination(socket, new Error(`${this.processName} IPC socket closed`));
 		});
 	}
 
@@ -558,11 +555,7 @@ export class NativeHelperClient {
 		if (this.child && this.child.exitCode === null && this.child.signalCode === null) {
 			return this.child;
 		}
-		const binary = this.configuredBinaryPath ?? resolveHelperBinary();
-		if (!binary) {
-			throw new Error("metis_helper binary is not available");
-		}
-		const current = spawn(binary, this.args, {
+		const current = spawn(this.binaryPath, [], {
 			stdio: ["pipe", "pipe", "ignore"],
 			windowsHide: true,
 		});
@@ -588,7 +581,7 @@ export class NativeHelperClient {
 		current.stdout.on("data", (chunk: string) => {
 			if (this.child !== current) return;
 			this.handleChunk(chunk, () => {
-				this.handleUnexpectedTermination(current, new Error("metis_helper response exceeded buffer cap"));
+				this.handleUnexpectedTermination(current, new Error(`${this.processName} response exceeded buffer cap`));
 				try {
 					current.kill("SIGKILL");
 				} catch {
@@ -606,7 +599,7 @@ export class NativeHelperClient {
 			resolveExit();
 			this.handleUnexpectedTermination(
 				current,
-				new Error(`metis_helper exited (code=${String(code)}, signal=${String(signal)})`),
+				new Error(`${this.processName} exited (code=${String(code)}, signal=${String(signal)})`),
 			);
 		});
 
@@ -645,7 +638,7 @@ export class NativeHelperClient {
 		if (parsed.ok === true) {
 			entry.resolve(parsed.result);
 		} else {
-			const message = typeof parsed.error === "string" ? parsed.error : "metis_helper request failed";
+			const message = typeof parsed.error === "string" ? parsed.error : `${this.processName} request failed`;
 			const code = typeof parsed.code === "string" ? parsed.code : undefined;
 			entry.reject(new NativeHelperRpcError(message, code));
 		}
@@ -718,18 +711,11 @@ export function getSharedHelperClient(
 	binaryPath?: string,
 	idleTimeoutMs = DEFAULT_SHARED_IDLE_TIMEOUT_MS,
 ): NativeHelperClient | undefined {
-	const resolved = binaryPath ?? resolveHelperBinary();
+	const resolved = binaryPath ?? resolveServeIpcBinary();
 	if (!resolved) return undefined;
 	const existing = sharedHelperClients.get(resolved);
 	if (existing) return existing;
-	const useIpc =
-		process.env["METIS_HELPER_NO_DAEMON"] !== "1" &&
-		process.env["METIS_HELPER_BIN"] === undefined;
-	const client = new NativeHelperClient({
-		binaryPath: resolved,
-		idleTimeoutMs,
-		...(useIpc ? { ipcEndpoint: resolveSharedHelperEndpoint(resolved) } : {}),
-	});
+	const client = new NativeHelperClient({ binaryPath: resolved, idleTimeoutMs, ipcEndpoint: sharedServeIpcEndpoint(resolved) });
 	const evict = () => {
 		if (sharedHelperClients.get(resolved) === client) {
 			sharedHelperClients.delete(resolved);

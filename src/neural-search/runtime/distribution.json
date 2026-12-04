@@ -7,6 +7,7 @@
     "url": "https://github.com/Rycen7822/metis-pi/releases/download/semantic-cpu-linux-x64-20261204.2/engine-linux-x64.tar.gz",
     "bytes": 7615390,
     "sha256": "cb1115879fe9c96fd2dc45181330ca397e9b7d5c4f664fb91c31e8cde734e420",
+    "executable": "bin/semantic",
     "files": {
       "bin/semantic": 14482488,
       "parsers/tree-sitter-language-pack/v1.21.0/libs/libtree_sitter_c.so": 623280,

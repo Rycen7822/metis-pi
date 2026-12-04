@@ -29,8 +29,8 @@ function restoreEnv(
   t.after(() => {
     if (saved.blobBin === undefined) delete process.env.METIS_CONDENSE_BLOB_BIN;
     else process.env.METIS_CONDENSE_BLOB_BIN = saved.blobBin;
-    if (saved.helperBin === undefined) delete process.env.METIS_HELPER_BIN;
-    else process.env.METIS_HELPER_BIN = saved.helperBin;
+    if (saved.helperBin === undefined) delete process.env.METIS_SERVE_IPC_BIN;
+    else process.env.METIS_SERVE_IPC_BIN = saved.helperBin;
     closeCondenseBlobClient();
   });
 }
@@ -38,7 +38,7 @@ function restoreEnv(
 function snapshotEnv() {
   return {
     blobBin: process.env.METIS_CONDENSE_BLOB_BIN,
-    helperBin: process.env.METIS_HELPER_BIN,
+    helperBin: process.env.METIS_SERVE_IPC_BIN,
   };
 }
 
@@ -201,12 +201,12 @@ test("query-tool cursors remain bit-compatible when switching between native hel
     step++;
     if (step % 2 === 1) {
       process.env.METIS_CONDENSE_BLOB_BIN = "0";
-      delete process.env.METIS_HELPER_BIN;
+      delete process.env.METIS_SERVE_IPC_BIN;
     } else {
       if (saved.blobBin === undefined) delete process.env.METIS_CONDENSE_BLOB_BIN;
       else process.env.METIS_CONDENSE_BLOB_BIN = saved.blobBin;
-      if (saved.helperBin === undefined) delete process.env.METIS_HELPER_BIN;
-      else process.env.METIS_HELPER_BIN = saved.helperBin;
+      if (saved.helperBin === undefined) delete process.env.METIS_SERVE_IPC_BIN;
+      else process.env.METIS_SERVE_IPC_BIN = saved.helperBin;
     }
     const next = (await f.run({ toolCallIds: ["fused"], maxBytes: 2048, cursor })).details;
     assert.equal(next.results[0].error, undefined);
@@ -331,7 +331,7 @@ test("transparent fallback recovers from unsupported-op or broken helper binarie
 
   if (process.platform === "win32") return;
 
-  // 2. Helper returning UNSUPPORTED_OP (e.g. older metis_helper) falls back transparently to Node fs.
+  // 2. An unavailable native blob operation falls back to Node fs.
   const unsupportedBin = join(dir, "fake-unsupported-helper.sh");
   writeFileSync(
     unsupportedBin,
@@ -345,7 +345,7 @@ done
   );
   chmodSync(unsupportedBin, 0o755);
   process.env.METIS_CONDENSE_BLOB_BIN = unsupportedBin;
-  delete process.env.METIS_HELPER_BIN;
+  delete process.env.METIS_SERVE_IPC_BIN;
 
   const sm = SessionManager.create(dir, dir);
   const f = queryFixture([], sm);

@@ -1,6 +1,6 @@
 # 本地搜索
 
-`neural_search` 在本机搜索路径、文件内容和语义。路径与内容工具随包支持 Linux x64（glibc ≥ 2.31）和 Windows x64，依赖 `ffi-rs`。语义搜索使用独立的 Linux x64 CPU 运行包。
+`neural_search` 在本机搜索路径、文件内容和语义。路径和文本搜索由随包的 `metis_search_daemon` 提供，平台要求见[兼容性](../compatibility.md)；语义搜索使用独立的 Linux x64 CPU 运行包。
 
 ## 选择操作
 
@@ -40,8 +40,8 @@ text(await tools.neural_search({
 
 `limit` 默认 5，结果一次返回，最多 100 条。结果含相对 `root` 的路径、行范围、评分与原文。文本输出超过 50,000 字节时标记 `outputTruncated`；JSON 超过 16 MiB 时请求失败。`timeoutSeconds` 含排队和初始化，默认 1,800，范围 1–3,600；取消作用于本次请求，共享服务继续运行。
 
-Linux x64、glibc ≥ 2.39 时，安装或更新 Metis 会自动准备 `semantic` 的预编译运行包；跳过安装钩子时，首次查询会尝试准备。
-`METIS_SEMANTIC_RUNTIME_DIR` 可指定可信的独立运行包，其中入口为 `bin/semantic`。模型资产可跨项目复用，源文件仅在本机参与检索。
+Linux x64、glibc ≥ 2.39 时，安装或更新 Metis 会自动准备 `metis_semantic` 的预编译运行包；跳过安装钩子时，首次查询会尝试准备。
+`METIS_SEMANTIC_RUNTIME_DIR` 可指定可信的独立运行包，入口为 `bin/metis_semantic`。引擎更新会复用未变更的模型，源文件仅在本机参与检索。
 语义索引保存在 `${XDG_CACHE_HOME:-$HOME/.cache}/metis-semantic/`，首次查询按需构建。手动更换运行包前，
 按[服务文档](../../src/neural-search/semantic/README.md#cli-and-shared-service)排空共享服务。
 

@@ -5,11 +5,11 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { ToolCallIndexer } from "../../src/condense/indexer.ts";
 import { planCondenseRewrite } from "../../src/condense/native-engine.ts";
 import { projectionFingerprint } from "../../src/condense/token-estimator.ts";
-import { NativeHelperClient, resolveHelperBinary } from "../../src/native-helper/client.ts";
+import { NativeHelperClient, resolveCondenseBinary, resolveServeIpcBinary } from "../../src/native-helper/client.ts";
 import { record, directoryRows } from "../helpers/condense-query.mjs";
 import { temporaryDirectory } from "../helpers/temp-dir.mjs";
 
-const helperBin = resolveHelperBinary();
+const condenseBin = resolveCondenseBinary();
 
 test("the native journal serves a JS surrogate branch, incremental archives and branch-local results", async t => {
   const dir = temporaryDirectory(t, "condense-native-index-");
@@ -119,13 +119,13 @@ test("explicit recall returns a large stored argument without truncation", async
 });
 
 test("the native RPC opens with an acknowledgment and serves exact bounded directory windows", async t => {
-  assert.ok(helperBin, "bundled metis_helper is required");
+  assert.ok(condenseBin, "bundled metis_condense is required");
   const dir = temporaryDirectory(t, "condense-native-directory-");
   const manager = SessionManager.create(dir, dir);
   manager.appendMessage({ role: "user", content: "a", timestamp: 1 });
   manager.appendCustomEntry("context-prune-index", { toolCalls: Array.from({ length: 1000 },
     (_, i) => record(`file-${i}`, "archived body", i + 2, { args: { path: `file-${i}.ts` } })) });
-  const client = new NativeHelperClient({ binaryPath: helperBin, args: ["--condense-index"] });
+  const client = new NativeHelperClient({ binaryPath: condenseBin });
   t.after(() => client.dispose());
   const ack = await client.request<{ missing: boolean }>("condense_index_sync", {
     path: manager.getSessionFile(), leafId: manager.getLeafId(),
@@ -152,7 +152,7 @@ test("the native RPC opens with an acknowledgment and serves exact bounded direc
 
 test(
   "condense_plan_rewrite evaluates in-place o200k BPE token delta and payback economics",
-  { skip: !helperBin },
+  { skip: !resolveServeIpcBinary() },
   async () => {
     const big = "Repeated verbose build log line with diagnostic symbols and paths. ".repeat(400);
     const small = "[Captured exec_command output retained, ref `t1`.]";

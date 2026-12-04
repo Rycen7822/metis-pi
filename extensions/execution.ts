@@ -57,7 +57,7 @@ export default function execution(pi: ExtensionAPI): void {
     const runtime: ExecutionRuntime = {
       config: mods.readExecutionConfig(),
       sessions: mods.createExecSessionManager({
-        bridgeBinaryPath: () => mods.getBundledToolBinaryPath("exec_bridge", {}, runtime.config.tools.customRustBinariesDir),
+        bridgeBinaryPath: () => mods.getBundledToolBinaryPath("metis_exec_bridge", {}, runtime.config.tools.customRustBinariesDir),
       }),
     };
     const register = (tool: ToolDefinition) => pi.registerTool({ ...tool, exposure: "deferred" });

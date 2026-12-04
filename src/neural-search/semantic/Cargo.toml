@@ -7,6 +7,10 @@ license = "MIT"
 description = "Metis CPU semantic search for code and text"
 repository = "https://github.com/Rycen7822/metis-pi"
 
+[[bin]]
+name = "metis_semantic"
+path = "src/main.rs"
+
 [dependencies]
 metis-bekko = { path = "../../local-embedding/bekko" }
 memmap2 = "0.9"

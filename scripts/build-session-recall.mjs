@@ -10,7 +10,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const native = "src/pi-session-recall/native";
 const cargoManifest = `${native}/Cargo.toml`;
 const packaged = "src/pi-session-recall/assets/linux-x64";
-const worker = "bin/metis-session-recall";
+const worker = "bin/metis_session_recall";
 const notice = "THIRD_PARTY_NOTICES.txt";
 const platform = "x86_64-unknown-linux-gnu";
 const glibcBaseline = [2, 39];
@@ -94,7 +94,7 @@ function build(directory) {
   mkdirSync(dirname(executable), { recursive: true });
   const incoming = `${executable}.${process.pid}.tmp`;
   try {
-    copyFileSync(join(target, platform, "release/metis-session-recall"), incoming);
+    copyFileSync(join(target, platform, "release/metis_session_recall"), incoming);
     chmodSync(incoming, 0o755);
     verifyWorker(incoming);
     renameSync(incoming, executable);

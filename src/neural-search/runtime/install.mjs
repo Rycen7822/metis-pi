@@ -6,12 +6,11 @@ import { spawn } from "node:child_process";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { readJSON, selectedRuntime, SEMANTIC_RUNTIME_PATH } from "./catalog.mjs";
+import { readJSON, selectedRuntime, SEMANTIC_EXECUTABLE, SEMANTIC_RUNTIME_PATH } from "./catalog.mjs";
 
 const DOWNLOAD_TIMEOUT_MS = 180_000;
 const INSTALL_WAIT_MS = 600_000;
 const SERVICE_STOP_TIMEOUT_MS = 5_000;
-const ENGINE_EXECUTABLE = "bin/semantic";
 const checkedAgents = new Set();
 const distribution = JSON.parse(fs.readFileSync(new URL("./distribution.json", import.meta.url), "utf8"));
 
@@ -38,11 +37,16 @@ function filesFor(asset) {
 
 function archiveFiles(asset) { return { ...filesFor(asset), ...asset.notices }; }
 
-function physicalFiles(directory, asset) {
+// The release archive is immutable; only the installed executable path is normalized.
+function installedEnginePath(name) {
+  return name === distribution.engine.executable ? SEMANTIC_EXECUTABLE : name;
+}
+
+function physicalFiles(directory, files, installedPath = name => name) {
   if (!directory) return false;
   try {
-    return Object.entries(filesFor(asset)).every(([name, bytes]) => {
-      const stat = fs.lstatSync(path.join(directory, name));
+    return Object.entries(files).every(([name, bytes]) => {
+      const stat = fs.lstatSync(path.join(directory, installedPath(name)));
       return stat.isFile() && stat.size === bytes;
     });
   } catch (error) { if (error.code === "ENOENT") return false; throw error; }
@@ -53,8 +57,9 @@ async function readyRuntime(directory) {
   const record = await readJSON(path.join(directory, "installation.json"));
   if (record?.distribution !== distribution.id || record.engine !== distribution.engine.id) return;
   const catalog = await readJSON(path.join(directory, "assets.json"));
-  return physicalFiles(directory, distribution.engine) && Object.entries(distribution.models).every(([name, asset]) =>
-    record.models?.[name] === asset.id && physicalFiles(catalog?.models?.[name]?.directory, asset));
+  if (!physicalFiles(directory, distribution.engine.files, installedEnginePath)) return false;
+  return Object.entries(distribution.models).every(([name, asset]) =>
+    record.models?.[name] === asset.id && physicalFiles(catalog?.models?.[name]?.directory, filesFor(asset)));
 }
 
 function sync(file) {
@@ -71,9 +76,9 @@ function publish(file, text) {
   } finally { fs.rmSync(temporary, { force: true }); }
 }
 
-function syncPayload(directory, asset) {
+function syncPayload(directory, paths) {
   const directories = new Set([directory]);
-  for (const name of Object.keys(filesFor(asset))) {
+  for (const name of paths) {
     const file = path.join(directory, name);
     sync(file);
     for (let parent = path.dirname(file); parent !== directory; parent = path.dirname(parent)) directories.add(parent);
@@ -81,20 +86,23 @@ function syncPayload(directory, asset) {
   for (const parent of [...directories].sort((a, b) => b.length - a.length)) sync(parent);
 }
 
-function copyPayload(source, target, asset) {
-  for (const name of Object.keys(filesFor(asset))) {
-    const destination = path.join(target, name);
+function copyEngine(source, target) {
+  const files = Object.keys(distribution.engine.files);
+  for (const name of files) {
+    const destination = path.join(target, installedEnginePath(name));
     fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
     fs.copyFileSync(path.join(source, name), destination);
   }
-  syncPayload(target, asset);
+  syncPayload(target, files.map(installedEnginePath));
 }
 
 function validateDistribution() {
   const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]+$/;
   const names = Object.keys(distribution.models).sort().join(",");
-  if (distribution.format_version !== 1 || !identifier.test(distribution.id)
-    || names !== "bekko128,blink-code" || !Object.hasOwn(distribution.engine.files, ENGINE_EXECUTABLE)) {
+  const { executable, files } = distribution.engine;
+  const validExecutable = typeof executable === "string" && /^bin\/[a-z0-9_-]+$/.test(executable) && Object.hasOwn(files, executable)
+    && (executable === SEMANTIC_EXECUTABLE || !Object.hasOwn(files, SEMANTIC_EXECUTABLE));
+  if (distribution.format_version !== 1 || !identifier.test(distribution.id) || names !== "bekko128,blink-code" || !validExecutable) {
     throw new Error("Invalid semantic distribution.");
   }
   for (const asset of [distribution.engine, ...Object.values(distribution.models)]) {
@@ -166,10 +174,10 @@ async function download(asset, directory, context) {
     return true;
   } });
   fs.rmSync(archive);
-  if (invalid !== undefined || seen.size !== Object.keys(expected).length || !physicalFiles(directory, asset)) {
+  if (invalid !== undefined || seen.size !== Object.keys(expected).length || !physicalFiles(directory, filesFor(asset))) {
     throw new Error(`Invalid semantic release archive: ${invalid ?? "missing files"}.`);
   }
-  syncPayload(directory, { files: expected });
+  syncPayload(directory, Object.keys(expected));
 }
 
 function objectIndex(objects, asset) { return path.join(objects, `${asset.id}.json`); }
@@ -182,7 +190,7 @@ async function cachedObject(objects, asset) {
   const record = await readJSON(objectIndex(objects, asset));
   if (record?.sha256 !== asset.sha256 || !/^asset-[A-Za-z0-9]+$/.test(record.directory)) return;
   const directory = path.join(objects, record.directory);
-  if (physicalFiles(directory, asset)) return directory;
+  if (physicalFiles(directory, filesFor(asset))) return directory;
 }
 
 async function downloadObject(objects, asset, context) {
@@ -203,7 +211,7 @@ async function checkRuntime(directory, signal) {
   delete env.LD_LIBRARY_PATH;
   delete env.LD_PRELOAD;
   const stdout = await new Promise((resolve, reject) => {
-    const child = spawn(path.join(directory, ENGINE_EXECUTABLE), ["--check-runtime"], { env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(path.join(directory, SEMANTIC_EXECUTABLE), ["--check-runtime"], { env, stdio: ["ignore", "pipe", "pipe"] });
     const output = [], diagnostics = [];
     let bytes = 0, failure;
     // The standalone verifier has no service/corpus children. Kill it and await close before releasing payloads.
@@ -244,7 +252,7 @@ async function drainService(runtimeDir, signal) {
   delete env.LD_LIBRARY_PATH;
   delete env.LD_PRELOAD;
   await new Promise(resolve => {
-    const child = spawn(path.join(runtimeDir, ENGINE_EXECUTABLE), ["--service-control", "stop"], { env, stdio: "ignore" });
+    const child = spawn(path.join(runtimeDir, SEMANTIC_EXECUTABLE), ["--service-control", "stop"], { env, stdio: "ignore" });
     const stop = () => { try { child.kill("SIGKILL"); } catch {} };
     const timer = setTimeout(stop, SERVICE_STOP_TIMEOUT_MS);
     signal?.addEventListener("abort", stop, { once: true });
@@ -293,7 +301,7 @@ async function install(base, signal) {
       models.push({ name, asset, directory: await object(asset) });
     }
     stagedRuntime = fs.mkdtempSync(path.join(base, "runtime-"));
-    copyPayload(engine, stagedRuntime, distribution.engine);
+    copyEngine(engine, stagedRuntime);
     const repaired = new Set();
     for (;;) {
       const catalog = { format_version: 2, models: Object.fromEntries(models.map(model =>

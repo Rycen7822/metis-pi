@@ -46,17 +46,17 @@ function appendBoundedText(current: string, next: string): string {
 export function formatExecBridgeExitError(stderr: string, code?: number | null | undefined, signal?: NodeJS.Signals | null | undefined): string {
 	const detail = stderr.trim();
 	const status = typeof code === "number" ? `code ${code}` : signal ? `signal ${signal}` : undefined;
-	const prefix = status ? `exec_bridge exited (${status})` : "exec_bridge exited";
+	const prefix = status ? `metis_exec_bridge exited (${status})` : "metis_exec_bridge exited";
 	const message = detail ? `${prefix}: ${detail}` : prefix;
-	return formatNativeBinaryError("exec_bridge", message);
+	return formatNativeBinaryError("metis_exec_bridge", message);
 }
 
 function formatExecBridgeWriteError(error: Error, stderr: string, startupWriteFailure: boolean): string {
 	const detail = stderr.trim();
-	return formatNativeBinaryError("exec_bridge", detail ? `${error.message}: ${detail}` : error, { startupWriteFailure });
+	return formatNativeBinaryError("metis_exec_bridge", detail ? `${error.message}: ${detail}` : error, { startupWriteFailure });
 }
 
-export function createExecBridgeClient(binaryPath: () => string | undefined = () => getBundledToolBinaryPath("exec_bridge")): ExecBridgeClient {
+export function createExecBridgeClient(binaryPath: () => string | undefined = () => getBundledToolBinaryPath("metis_exec_bridge")): ExecBridgeClient {
 	let bridge: ChildProcessWithoutNullStreams | undefined;
 	let nextBridgeRequestId = 1;
 	const pendingBridgeRequests = new Map<number, { resolve: (value: BridgeResponse) => void; reject: (error: Error) => void }>();
@@ -93,10 +93,10 @@ export function createExecBridgeClient(binaryPath: () => string | undefined = ()
 	}
 
 	function getBridge(): ChildProcessWithoutNullStreams {
-		if (bridgeClosed) throw new Error("exec_bridge is shut down");
+		if (bridgeClosed) throw new Error("metis_exec_bridge is shut down");
 		if (bridge && !bridge.killed) return bridge;
 		const binary = binaryPath();
-		if (!binary) throw new Error(`exec_bridge binary is not bundled for ${process.platform}-${process.arch}`);
+		if (!binary) throw new Error(`metis_exec_bridge binary is not bundled for ${process.platform}-${process.arch}`);
 		bridgeClosing = false;
 		bridgeLineBuffer = "";
 		bridgeStderr = "";
@@ -114,12 +114,12 @@ export function createExecBridgeClient(binaryPath: () => string | undefined = ()
 		bridge.on("close", (code, signal) => {
 			bridgeLineBuffer += bridgeStdoutDecoder.end();
 			bridgeStderr = appendBoundedText(bridgeStderr, bridgeStderrDecoder.end());
-			rejectPending(new Error(bridgeClosing ? "exec_bridge closed" : formatExecBridgeExitError(bridgeStderr, code, signal)));
+			rejectPending(new Error(bridgeClosing ? "metis_exec_bridge closed" : formatExecBridgeExitError(bridgeStderr, code, signal)));
 			bridge = undefined;
 			bridgeLineBuffer = "";
 			bridgeStderr = "";
 		});
-		bridge.on("error", (error) => rejectPending(new Error(formatNativeBinaryError("exec_bridge", error, { binaryPath: binary }))));
+		bridge.on("error", (error) => rejectPending(new Error(formatNativeBinaryError("metis_exec_bridge", error, { binaryPath: binary }))));
 		return bridge;
 	}
 
@@ -134,12 +134,12 @@ export function createExecBridgeClient(binaryPath: () => string | undefined = ()
 				reject(new Error(formatExecBridgeWriteError(error, bridgeStderr, !bridgeResponded)));
 			});
 		});
-		if (!response.ok) throw new Error(response.error ?? "exec_bridge request failed");
+		if (!response.ok) throw new Error(response.error ?? "metis_exec_bridge request failed");
 		return response.result as T;
 	}
 
 	async function request<T = unknown>(value: Record<string, unknown>): Promise<T> {
-		if (bridgeClosed) throw new Error("exec_bridge is shut down");
+		if (bridgeClosed) throw new Error("metis_exec_bridge is shut down");
 		return sendRequest<T>(value);
 	}
 
@@ -151,7 +151,7 @@ export function createExecBridgeClient(binaryPath: () => string | undefined = ()
 		const shutdownRequest = sendRequest({ op: "shutdown" }, child);
 		bridgeClosing = true;
 		try {
-			await withTimeout(shutdownRequest, remainingMs(deadline), "exec_bridge shutdown timed out");
+			await withTimeout(shutdownRequest, remainingMs(deadline), "metis_exec_bridge shutdown timed out");
 			await waitForBridgeClose(child, remainingMs(deadline));
 		} catch (error) {
 			if (child.exitCode === null && child.signalCode === null) killBridgeProcessTree(child);
@@ -236,7 +236,7 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string)
 
 function waitForBridgeClose(child: ChildProcessWithoutNullStreams, timeoutMs: number): Promise<void> {
 	if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
-	return withTimeout(new Promise<void>((resolve) => child.once("close", () => resolve())), timeoutMs, "exec_bridge did not exit after shutdown");
+	return withTimeout(new Promise<void>((resolve) => child.once("close", () => resolve())), timeoutMs, "metis_exec_bridge did not exit after shutdown");
 }
 
 export function chunkToBytes(chunk: string): Buffer {

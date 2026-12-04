@@ -5,8 +5,8 @@
 | Pi | 1.8.0。安装、运行与开发应使用同一 SDK 版本。 |
 | Node.js | 22.19.0 或更新版本。 |
 | 子代理 | Linux、WSL 或 Windows；Python 3.11 或更新版本。Windows 从 PATH 或 `py` 查找 Python。 |
-| PTY | 随包提供 Linux x64 和 Windows x64 helper。Windows ConPTY 要求 Windows 10 1809 或更新版本。 |
-| 路径与内容搜索 | Linux x64（glibc ≥ 2.31）或 Windows x64。安装时保留可选依赖 `ffi-rs`。 |
+| PTY | `metis_exec_bridge` 支持 Linux x64 和 Windows x64。Windows ConPTY 要求 Windows 10 1809 或更新版本。 |
+| 路径与内容搜索 | 随包的 `metis_search_daemon` 支持 Linux x64（glibc ≥ 2.38）和 Windows x64。 |
 | 语义搜索 | Linux x64。自动安装运行包要求 glibc ≥ 2.39，见[语义搜索](features/neural-search.md#语义搜索)。 |
 
 ## 安装与重启

@@ -6,7 +6,7 @@ fn search(flags: &[&str], query: &str) -> Output {
     for name in ["home", "scope", "tmp"] {
         fs::create_dir(fixture.path().join(name)).unwrap();
     }
-    Command::new(env!("CARGO_BIN_EXE_semantic"))
+    Command::new(env!("CARGO_BIN_EXE_metis_semantic"))
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("HOME", fixture.path().join("home"))
@@ -95,7 +95,7 @@ fn runtime_check_reports_missing_prepared_assets_and_rejects_relative_model_path
         }
         let catalog = serde_json::json!({"format_version": 2, "models": models});
         fs::write(fixture.path().join("assets.json"), catalog.to_string()).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_semantic"))
+        let output = Command::new(env!("CARGO_BIN_EXE_metis_semantic"))
             .env("METIS_SEMANTIC_RUNTIME_DIR", fixture.path())
             .env("HF_HUB_OFFLINE", "1")
             .arg("--check-runtime")

@@ -18,8 +18,8 @@ import { getShellConfig } from "@earendil-works/pi-coding-agent";
 
 const Mi = 1024 * 1024;
 const binary = process.env.METIS_TEST_EXEC_BRIDGE ?? fileURLToPath(new URL(process.platform === "win32"
-  ? "../../assets/native-tools/exec/win32-x64/exec_bridge.exe"
-  : "../../assets/native-tools/exec/linux-x64/exec_bridge", import.meta.url));
+  ? "../../assets/native-tools/exec/win32-x64/metis_exec_bridge.exe"
+  : "../../assets/native-tools/exec/linux-x64/metis_exec_bridge", import.meta.url));
 const nativeTest = ["linux", "win32"].includes(process.platform) && process.arch === "x64" && fs.existsSync(binary);
 const nativeShell = () => process.platform === "win32" ? getShellConfig().shell : "/bin/sh";
 

@@ -91,7 +91,11 @@ text(await tools.context_tree_query({ toolCallIds: ["t12"], maxBytes: 8192 }));
 
 归档存放在会话旁的 `<sessionId>-blobs/`。移动、备份或清理会话时请同时处理；归档生命周期独立于压缩。
 
-每个 Pi 进程的 Condense 索引由专用 Rust 子进程持有。Linux x64 随包 helper 静态链接，不要求宿主提供特定版本的 glibc。它从会话日志读取活跃分支，正常追加只读取新增记录。Pi 按需查索引或归档页，不再加载整份索引。切换会话释放旧索引，退出时子进程也会退出。索引不可用时不会用旧分支的记录替换原文；仍可通过 `sourceEntryIds` 查当前分支可读取的原始会话记录。
+每个 Pi 的归档索引都由独立的 Rust 进程 `metis_condense` 持有。它从会话日志读取当前分支，正常追加时只读新增记录；
+Pi 按需读取查询结果和归档页，不在 JS 中重建第二份索引。切换会话会释放旧索引。Token 计数等通用操作由 [`metis_serve_ipc`](../diagnostics.md#原生进程) 负责。
+Linux x64 随包索引进程静态链接，不要求宿主提供特定版本的 glibc。
+
+索引不可用时不会用旧分支的记录替换原文；仍可通过 `sourceEntryIds` 查当前分支可读取的原始会话记录。
 
 ## 空闲整段压缩（OCC）
 

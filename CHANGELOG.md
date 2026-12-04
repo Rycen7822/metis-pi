@@ -2,6 +2,10 @@
 
 仅保留版本差异摘要。当前行为见 [功能手册](docs/README.md)。此前的详细发布/排查记录可用 `git show 4b1319a:CHANGELOG.md` 查看。
 
+## Unreleased
+
+- 原生进程统一使用 `metis_` 前缀。会话归档索引由私有的 `metis_condense` 持有，通用任务由共享的 `metis_serve_ipc` 处理。见[原生进程](docs/diagnostics.md#原生进程)。
+
 ## 0.25.0
 
 - 仅支持 Pi 1.7.0，随包提供 33 个 SDK 补丁。受管安装保留上一版供回滚；更新后须完全退出并重启 Pi。

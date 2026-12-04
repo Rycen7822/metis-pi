@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { isDeepStrictEqual, parseArgs } from "node:util";
 import { fileURLToPath } from "node:url";
+import { SEMANTIC_EXECUTABLE } from "../src/neural-search/runtime/catalog.mjs";
 
 const { values } = parseArgs({ options: {
   runtime: { type: "string" }, release: { type: "string" }, output: { type: "string" },
@@ -23,7 +24,7 @@ const env = { ...process.env, METIS_SEMANTIC_RUNTIME_DIR: runtime, HF_HUB_OFFLIN
 delete env.LD_LIBRARY_PATH;
 delete env.LD_PRELOAD;
 const modelNames = ["bekko128", "blink-code"];
-const check = JSON.parse(execFileSync(path.join(runtime, "bin/semantic"), ["--check-runtime"], {
+const check = JSON.parse(execFileSync(path.join(runtime, SEMANTIC_EXECUTABLE), ["--check-runtime"], {
   env, encoding: "utf8", timeout: 120_000,
 }));
 if (check.runtime_check !== 1 || !Array.isArray(check.models) || !isDeepStrictEqual([...check.models].sort(), modelNames)) {
@@ -57,11 +58,11 @@ async function archive(name, directory, files, notices = []) {
   return { id: `${name}-${sha256}`, url: `${download}/${filename}`, bytes: fs.statSync(target).size, sha256 };
 }
 
-const engineFiles = inventory(runtime, ["bin/semantic", "parsers", "notices"]);
+const engineFiles = inventory(runtime, [SEMANTIC_EXECUTABLE, "parsers", "notices"]);
 if (!Object.hasOwn(engineFiles, "notices/semantic-upstream-LICENSE")) {
   throw new Error("Stage the upstream license as notices/semantic-upstream-LICENSE.");
 }
-const engine = { ...await archive("engine-linux-x64", runtime, engineFiles), files: engineFiles };
+const engine = { ...await archive("engine-linux-x64", runtime, engineFiles), executable: SEMANTIC_EXECUTABLE, files: engineFiles };
 const models = {};
 for (const name of modelNames) {
   const { revision, files } = catalog.models[name];
