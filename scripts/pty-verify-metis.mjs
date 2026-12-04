@@ -34,7 +34,6 @@ function findPi18NodeModules() {
 		}).trim();
 		const mainRoot = path.resolve(REPO_ROOT, commonDir, "..");
 		candidates.push(path.join(mainRoot, "node_modules"));
-		candidates.push(path.join(mainRoot, ".work", "pi-1.8.0", "slim.AFjb9w", "metis", "node_modules"));
 	} catch {
 		// Ignore when outside git worktree.
 	}
@@ -779,7 +778,7 @@ export default function trustProbe(pi) {
 		const afterBtw = capture();
 		assert.ok(!afterBtw.includes("Unsupported native-host"), `/btw close emitted host error:\n${afterBtw}`);
 
-		// 4. Clean teardown via /quit: both metis + metis-tui-host.mjs exit & alt-screen restored.
+		// 5. Clean teardown via /quit: both metis + metis-tui-host.mjs exit & alt-screen restored.
 		const hostProcs = findRunRootPids(ROOT).filter((p) => p.cmdline.includes("metis-tui-host.mjs"));
 		assert.ok(hostProcs.length >= 1, "expected live metis-tui-host.mjs process before /quit");
 		await quitCleanly("slash");
