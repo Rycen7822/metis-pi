@@ -3,6 +3,7 @@
 
 pub mod chrome;
 pub mod input;
+pub mod native_services;
 pub mod tool_cards;
 pub mod ui;
 
@@ -14,6 +15,13 @@ pub use chrome::{
     WorkingSnapshot, shimmer_cell_color, shimmer_phase,
 };
 pub use input::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseKind, TextField};
+pub use native_services::{
+    FileAutocompleteResult, SearchDaemonClient, SearchFileCandidate, ServeGitChangeStat,
+    ServeGitChangesPayload, ServeIpcClient, ServiceOutcome, binary_version_tag,
+    fetch_git_changes_once, find_git_root_and_branch, is_local_named_pipe,
+    shared_search_daemon_endpoint, shared_search_daemon_endpoint_for, shared_serve_ipc_endpoint,
+    shared_serve_ipc_endpoint_for,
+};
 pub use tool_cards::{
     COLLAPSED_PREVIEW_LINES, CardDisplayState, CodemodeTreeCard, CompactToolCard,
     EXPANDED_MAX_LINES, GENERIC_FALLBACK_MAX_LINES, KnownToolKind, THINKING_PEEK_LINES,
