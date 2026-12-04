@@ -26,7 +26,6 @@ use crate::app::{AppCommand, AppState};
 use crate::history::EntryKind;
 use crate::layout::ScrollbarMode;
 use crate::modals::ActiveSelector;
-use crate::panels;
 
 /// Pending host control operation tracked by `request_id` for response hydration.
 #[derive(Debug, Clone)]
@@ -245,13 +244,7 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
                 )
             }
         }
-        _ => {
-            if let Some(metis_cmds) = panels::dispatch_metis_slash_command(app, head.as_str(), arg) {
-                app.composer.reset_after_submit(raw_text);
-                return Some(metis_cmds);
-            }
-            return None;
-        }
+        _ => return None,
     };
     Some(cmds)
 }

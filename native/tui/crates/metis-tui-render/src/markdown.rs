@@ -1546,11 +1546,7 @@ fn compute_table_column_widths(
             let mut allocated = 0usize;
             for i in 0..num_cols {
                 let weight = min_word[i].saturating_sub(1);
-                let grow = if total_weight > 0 {
-                    (weight * remaining) / total_weight
-                } else {
-                    0
-                };
+                let grow = (weight * remaining).checked_div(total_weight).unwrap_or(0);
                 min_cols[i] += grow;
                 allocated += grow;
             }
@@ -1585,11 +1581,7 @@ fn compute_table_column_widths(
     let mut widths: Vec<usize> = (0..num_cols)
         .map(|i| {
             let delta = natural[i].saturating_sub(min_cols[i]);
-            let grow = if total_grow_potential > 0 {
-                (delta * extra) / total_grow_potential
-            } else {
-                0
-            };
+            let grow = (delta * extra).checked_div(total_grow_potential).unwrap_or(0);
             min_cols[i] + grow
         })
         .collect();

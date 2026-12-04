@@ -1402,18 +1402,33 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
             )
     ));
 
-    // 2. BTW: `/btw ask` -> open { question }, merges on view.open("btw"), renders `thread` + `pendingQuestion`,
-    //    Alt+P -> `set_access` { access: "write" }, Enter -> `prompt` { text }!
+    // 2. BTW: `/btw ask` routes via `turn.prompt` (no local generation:0 placeholder), then
+    //    host `view.open("btw", gen=1)` mounts BtwPanel, renders `thread` + `pendingQuestion`,
+    //    and Alt+P emits `set_access` { access: "write" } with host generation 1.
     app.composer.set_text("/btw inspect logs".into());
     let btw_open = app.handle_key_sequence("\r", ctx, t0);
-    assert!(matches!(
-        btw_open.as_slice(),
+    let btw_req_id = match btw_open.as_slice() {
         [AppCommand::SendEnvelope(e)]
-            if matches!(&e.message, Message::Action(a) if a.target == "btw" && a.kind == "open" && a.payload["question"] == "inspect logs")
+            if matches!(&e.message, Message::TurnPrompt(p) if p.text == "/btw inspect logs") =>
+        {
+            e.id.clone()
+        }
+        other => panic!("expected TurnPrompt for /btw, got {other:?}"),
+    };
+    assert!(app.modals.overlays.is_empty(), "/btw must not open a local generation:0 placeholder");
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        btw_req_id,
+        Some(2),
+        Message::TurnAck(TurnAckPayload {
+            disposition: TurnDisposition::Handled,
+            run_id: None,
+            error: None,
+        }),
     ));
+    assert!(app.composer.is_empty());
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,
-        Some(2),
+        Some(3),
         Message::ViewOpen(ViewOpenPayload {
             view_id: "btw".into(),
             kind: NativeViewKind::Btw,
@@ -1430,7 +1445,8 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
             }),
         }),
     ));
-    assert_eq!(app.modals.overlays.len(), 1, "view_id 'btw' merges without duplicating");
+    assert_eq!(app.modals.overlays.len(), 1);
+    assert_eq!(app.modals.overlays[0].generation, 1);
     if let ActiveMetisPanel::Btw(btw) = &app.modals.overlays[0].panel {
         assert!(btw.rows.iter().any(|r| r.plain_text().contains("A1")));
         assert!(btw.rows.iter().any(|r| r.plain_text().contains("inspect logs")));
@@ -1441,7 +1457,14 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
     assert!(matches!(
         acc_cmds.as_slice(),
         [AppCommand::SendEnvelope(e)]
-            if matches!(&e.message, Message::Action(a) if a.target == "btw" && a.kind == "set_access" && a.payload["access"] == "write")
+            if matches!(
+                &e.message,
+                Message::Action(a)
+                    if a.target == "btw"
+                        && a.generation == 1
+                        && a.kind == "set_access"
+                        && a.payload["access"] == "write"
+            )
     ));
     let _ = app.handle_key_sequence("\x1b", ctx, t0);
 
@@ -1666,5 +1689,203 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
     assert!(matches!(
         paste_cmds.as_slice(),
         [AppCommand::QuerySearchDaemon { query, .. }] if query == "main"
+    ));
+}
+
+#[test]
+fn regression_extension_slash_commands_route_through_turn_prompt() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let mut wheel = WheelScrollAccelerator::default();
+    let t0 = Instant::now();
+    let mut seq = 1u64;
+
+    // 1. All Metis extension slash commands flow through `turn.prompt` into Pi's dispatcher
+    //    (NEVER premature local `generation: 0` placeholders or direct `action { kind: "open" }`).
+    let commands = [
+        "/btw",
+        "/btw summarize diff",
+        "/goal",
+        "/goal judge",
+        "/mcp",
+        "/mcp reload",
+        "/pruner",
+        "/pruner status",
+        "/metis-subagents",
+        "/agents",
+    ];
+    for cmd in commands {
+        app.composer.set_text(cmd.into());
+        let emitted = app.handle_key_sequence("\r", ctx, t0);
+        let req_id = match emitted.as_slice() {
+            [AppCommand::SendEnvelope(e)]
+                if matches!(&e.message, Message::TurnPrompt(p) if p.text == cmd) =>
+            {
+                e.id.clone()
+            }
+            other => panic!("expected TurnPrompt for {cmd:?}, got {other:?}"),
+        };
+        assert!(
+            app.modals.overlays.is_empty(),
+            "{cmd} must not open a local generation:0 placeholder overlay"
+        );
+        seq += 1;
+        let _ = app.handle_host_envelope(WireEnvelope::control(
+            req_id,
+            Some(seq),
+            Message::TurnAck(TurnAckPayload {
+                disposition: TurnDisposition::Handled,
+                run_id: None,
+                error: None,
+            }),
+        ));
+        assert!(app.composer.is_empty(), "composer should clear on TurnAck::Handled for {cmd}");
+    }
+
+    // 2. Host-pushed `view.open` and `decision.open` mount all 5 panels with host generation.
+    let cases = [
+        ("btw", NativeViewKind::Btw, "BTW Side Chat", 3u64, json!({ "open": true, "access": "read", "status": "Ready" })),
+        (
+            "goal",
+            NativeViewKind::Goal,
+            "Goal",
+            4,
+            json!({ "open": true, "goal": { "id": "g-1", "objective": "Ship", "status": "active" } }),
+        ),
+        (
+            "mcp",
+            NativeViewKind::Mcp,
+            "MCP Servers",
+            5,
+            json!({ "open": true, "servers": [{ "name": "srv", "transport": "stdio", "status": "connected", "toolsCount": 2 }] }),
+        ),
+        (
+            "agents",
+            NativeViewKind::Agents,
+            "Subagents",
+            6,
+            json!({ "open": true, "selectedAgentId": "ag-1", "agents": [{ "id": "ag-1", "name": "w1", "state": "running" }] }),
+        ),
+    ];
+    for (view_id, kind, title, generation, state) in cases {
+        seq += 1;
+        let _ = app.handle_host_envelope(WireEnvelope::control(
+            None,
+            Some(seq),
+            Message::ViewOpen(ViewOpenPayload {
+                view_id: view_id.into(),
+                kind: kind.clone(),
+                title: title.into(),
+                generation,
+                state,
+            }),
+        ));
+        let top = app.modals.overlays.last().expect("host view.open mounts overlay");
+        assert_eq!(top.view_id, view_id);
+        assert_eq!(top.generation, generation);
+        match (&kind, &top.panel) {
+            (NativeViewKind::Btw, ActiveMetisPanel::Btw(_))
+            | (NativeViewKind::Goal, ActiveMetisPanel::Goal { .. })
+            | (NativeViewKind::Mcp, ActiveMetisPanel::Mcp(_))
+            | (NativeViewKind::Agents, ActiveMetisPanel::SubagentViewer { .. }) => {}
+            other => panic!("unexpected panel for {view_id}: {other:?}"),
+        }
+        let close_cmds = app.handle_key_sequence("\x1b", ctx, t0);
+        assert!(matches!(
+            close_cmds.as_slice(),
+            [AppCommand::SendEnvelope(e)]
+                if matches!(
+                    &e.message,
+                    Message::Action(a) if a.target == view_id && a.generation == generation && a.kind == "close"
+                )
+        ));
+        assert!(app.modals.overlays.is_empty());
+    }
+
+    // CondenseFormModal via host `decision.open { kind: Form }`.
+    seq += 1;
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(seq),
+        Message::DecisionOpen(DecisionOpenPayload {
+            request_id: "pruner-reg-1".into(),
+            kind: DecisionKind::Form,
+            title: "Pruner Settings".into(),
+            message: None,
+            options: Vec::new(),
+            fields: Vec::new(),
+            prefill: None,
+            placeholder: None,
+            deadline_ms: None,
+            blocked_kind: BlockedKind::Input,
+            cancellable: true,
+        }),
+    ));
+    assert!(matches!(
+        app.modals.overlays.last().map(|o| &o.panel),
+        Some(ActiveMetisPanel::CondenseForm {
+            decision_request_id: Some(id),
+            ..
+        }) if id == "pruner-reg-1"
+    ));
+    let cancel_pruner = app.handle_key_sequence("\x1b", ctx, t0);
+    assert!(matches!(
+        cancel_pruner.as_slice(),
+        [AppCommand::SendEnvelope(e)]
+            if matches!(&e.message, Message::DecisionReply(r) if r.request_id == "pruner-reg-1" && r.cancelled)
+    ));
+    assert!(app.modals.overlays.is_empty());
+
+    // 3. Non-slash interactive triggers (`SubagentWidget` click) continue working cleanly.
+    seq += 1;
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(seq),
+        Message::Widget(WidgetPayload {
+            key: "metis-subagents".into(),
+            lines: Some(vec![
+                json!([{ "id": "ag-click", "name": "worker-1", "state": "running", "toolUses": 1 }]).to_string(),
+            ]),
+            placement: WidgetPlacement::AboveEditor,
+        }),
+    ));
+    let emitter = DiffEmitter::new(DiffOptions::default());
+    let (_, ansi) = app.render_ansi(None, 100, 30, &emitter);
+    let mut vt = vt100::Parser::new(30, 100, 0);
+    vt.process(ansi.as_bytes());
+    let ag_y = vt
+        .screen()
+        .contents()
+        .lines()
+        .position(|line| line.contains("worker-1"))
+        .expect("worker-1 row rendered in SubagentWidget") as u16;
+    let press = MouseEvent {
+        x: 4,
+        y: ag_y,
+        button: MouseButton::Left,
+        action: MouseAction::Press,
+        modifiers: MouseModifiers::default(),
+        raw_button: 0,
+    };
+    let release = MouseEvent {
+        action: MouseAction::Release,
+        ..press
+    };
+    let _ = app.handle_mouse(press, &mut wheel, t0);
+    let click_cmds = app.handle_mouse(release, &mut wheel, t0);
+    assert!(matches!(
+        click_cmds.as_slice(),
+        [AppCommand::SendEnvelope(e)]
+            if matches!(
+                &e.message,
+                Message::Action(a)
+                    if a.target == "agents"
+                        && a.kind == "inspect"
+                        && a.payload["agentId"] == "ag-click"
+            )
+    ));
+    assert!(matches!(
+        app.modals.overlays.last().map(|o| &o.panel),
+        Some(ActiveMetisPanel::SubagentViewer { .. })
     ));
 }
