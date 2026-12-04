@@ -275,7 +275,13 @@ mod tests {
 
     #[test]
     fn cargo_lock_contains_zero_onig_crates() {
-        let lock_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock");
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let workspace_lock = manifest_dir.join("../../Cargo.lock");
+        let lock_path = if workspace_lock.exists() {
+            workspace_lock
+        } else {
+            manifest_dir.join("Cargo.lock")
+        };
         let lock = std::fs::read_to_string(&lock_path).expect("Cargo.lock must exist");
         assert!(!lock.contains("name = \"onig\""), "Cargo.lock must not contain onig");
         assert!(!lock.contains("name = \"onig_sys\""), "Cargo.lock must not contain onig_sys");
