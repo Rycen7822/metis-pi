@@ -5,14 +5,15 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use metis_tui_render::{
-    CellBuffer, Color, ColorCapability, Rect, RowBreakKind, Style, StyledRow, StyledSpan, Theme,
-    ThemeToken, display_width, sanitize_untrusted, truncate_to_width, SanitizeMode,
+    CellBuffer, Color, ColorCapability, Rect, RowBreakKind, SanitizeMode, Style, StyledRow,
+    StyledSpan, Theme, ThemeToken, clip_styled_spans, display_width, sanitize_untrusted,
+    truncate_to_width,
 };
 
 use crate::input::{MouseEvent, MouseKind};
 use crate::ui::{
-    HitTarget, decoration_row, format_duration_ms, format_pct, format_tokens_compact, hit_test,
-    shorten_home,
+    HitTarget, format_duration_ms, format_pct, format_tokens_compact, hit_test,
+    paint_rows_clamped, shorten_home,
 };
 
 /// 32ms frame interval for the continuous comet shimmer (`working.ts`).
@@ -200,9 +201,9 @@ impl WorkingIndicator {
             return None;
         }
         let message = self.snapshot.phase.label();
-        let dim = Style::new().fg(theme.color(ThemeToken::Dim));
-        let normal = Style::new().fg(theme.color(ThemeToken::Text));
-        let accent = Style::new().fg(theme.color(ThemeToken::Accent));
+        let dim = theme.fg(ThemeToken::Dim);
+        let normal = theme.fg(ThemeToken::Text);
+        let accent = theme.fg(ThemeToken::Accent);
 
         let mut spans: Vec<StyledSpan> = Vec::new();
         if self.is_animating() {
@@ -263,8 +264,8 @@ impl WorkingIndicator {
             spans.push(StyledSpan::new(tool_label, dim));
         }
 
-        let clipped = clip_styled_spans(spans, width);
-        Some(decoration_row(clipped, RowBreakKind::HardNewline))
+        let clipped = clip_styled_spans(&spans, width);
+        Some(StyledRow::decoration(clipped, RowBreakKind::HardNewline))
     }
 
     /// Paint the indicator into `area` (1 line). Returns `true` if painted.
@@ -413,11 +414,11 @@ impl CodexHeader {
         if width == 0 {
             return Vec::new();
         }
-        let dim = Style::new().fg(theme.color(ThemeToken::Dim));
-        let accent = Style::new().fg(theme.color(ThemeToken::Accent));
-        let text = Style::new().fg(theme.color(ThemeToken::Text));
-        let add_style = Style::new().fg(theme.color(ThemeToken::ToolDiffAdded));
-        let del_style = Style::new().fg(theme.color(ThemeToken::ToolDiffRemoved));
+        let dim = theme.fg(ThemeToken::Dim);
+        let accent = theme.fg(ThemeToken::Accent);
+        let text = theme.fg(ThemeToken::Text);
+        let add_style = theme.fg(ThemeToken::ToolDiffAdded);
+        let del_style = theme.fg(ThemeToken::ToolDiffRemoved);
 
         let mut line1: Vec<StyledSpan> = Vec::new();
         let mut identity = Vec::new();
@@ -500,10 +501,10 @@ impl CodexHeader {
 
         let mut rows = Vec::new();
         if !line1.is_empty() {
-            rows.push(decoration_row(clip_styled_spans(line1, width), RowBreakKind::HardNewline));
+            rows.push(StyledRow::decoration(clip_styled_spans(&line1, width), RowBreakKind::HardNewline));
         }
         if !line2.is_empty() {
-            rows.push(decoration_row(clip_styled_spans(line2, width), RowBreakKind::HardNewline));
+            rows.push(StyledRow::decoration(clip_styled_spans(&line2, width), RowBreakKind::HardNewline));
         }
         rows
     }
@@ -513,9 +514,7 @@ impl CodexHeader {
             return 0;
         }
         let rows = self.render_rows(usize::from(area.width), theme);
-        let height = (rows.len() as u16).min(area.height);
-        buf.paint_rows(&rows[..usize::from(height)], area, 0);
-        height
+        paint_rows_clamped(buf, area, &rows)
     }
 }
 
@@ -685,7 +684,7 @@ impl CodexFooter {
 
         if !location.is_empty() {
             if rows.is_empty() {
-                rows.push(decoration_row(Vec::new(), RowBreakKind::HardNewline));
+                rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::HardNewline));
             }
             let y_idx = rows.len() - 1;
             let glyph = if self.location_expanded { "▼" } else { "▶" };
@@ -726,9 +725,9 @@ impl CodexFooter {
             let avail = if foldable { width.saturating_sub(2) } else { width };
             let clipped = truncate_to_width(&summary_clean, avail, "…");
             let summary_w = display_width(&clipped) as u16;
-            let dim = Style::new().fg(theme.color(ThemeToken::Dim));
+            let dim = theme.fg(ThemeToken::Dim);
             let row_idx = rows.len();
-            rows.push(decoration_row(
+            rows.push(StyledRow::decoration(
                 vec![StyledSpan::new(clipped, dim)],
                 RowBreakKind::HardNewline,
             ));
@@ -775,8 +774,7 @@ impl CodexFooter {
             return 0;
         }
         let rows = self.render_rows_at(snapshot, area.x, area.y, usize::from(area.width), theme);
-        let painted = (rows.len() as u16).min(area.height);
-        buf.paint_rows(&rows[..usize::from(painted)], area, 0);
+        let painted = paint_rows_clamped(buf, area, &rows);
         // Drop any hit targets clipped below `area.bottom()`.
         let bottom = area.bottom();
         self.targets.retain(|t| t.rect.y < bottom);
@@ -1032,12 +1030,12 @@ fn truncate_segs(segs: Vec<Seg>, max_width: usize) -> Vec<Seg> {
 
 fn tone_style(tone: Tone, theme: &Theme) -> Style {
     match tone {
-        Tone::Normal => Style::new().fg(theme.color(ThemeToken::Text)),
-        Tone::Dim => Style::new().fg(theme.color(ThemeToken::Dim)),
-        Tone::Accent => Style::new().fg(theme.color(ThemeToken::Accent)),
-        Tone::Warning => Style::new().fg(theme.color(ThemeToken::Warning)),
-        Tone::Add => Style::new().fg(theme.color(ThemeToken::ToolDiffAdded)),
-        Tone::Del => Style::new().fg(theme.color(ThemeToken::ToolDiffRemoved)),
+        Tone::Normal => theme.fg(ThemeToken::Text),
+        Tone::Dim => theme.fg(ThemeToken::Dim),
+        Tone::Accent => theme.fg(ThemeToken::Accent),
+        Tone::Warning => theme.fg(ThemeToken::Warning),
+        Tone::Add => theme.fg(ThemeToken::ToolDiffAdded),
+        Tone::Del => theme.fg(ThemeToken::ToolDiffRemoved),
     }
 }
 
@@ -1046,7 +1044,7 @@ fn segs_to_row(segs: Vec<Seg>, theme: &Theme) -> StyledRow {
         .into_iter()
         .map(|s| StyledSpan::new(s.text, tone_style(s.tone, theme)))
         .collect();
-    decoration_row(spans, RowBreakKind::HardNewline)
+    StyledRow::decoration(spans, RowBreakKind::HardNewline)
 }
 
 fn append_disclosure(
@@ -1061,7 +1059,7 @@ fn append_disclosure(
     let cur_w = row.display_width();
     let gap = if cur_w > 0 { " " } else { "" };
     let glyph_x = cur_w + gap.len();
-    let dim = Style::new().fg(theme.color(ThemeToken::Dim));
+    let dim = theme.fg(ThemeToken::Dim);
     row.append(&[(
         StyledSpan::new(format!("{gap}{glyph}"), dim),
         metis_tui_render::CopySpanKind::Decoration,
@@ -1080,37 +1078,15 @@ fn append_disclosure(
 }
 
 fn wrap_plain_dim(text: &str, width: usize, theme: &Theme) -> Vec<StyledRow> {
-    let dim = Style::new().fg(theme.color(ThemeToken::Dim));
+    let dim = theme.fg(ThemeToken::Dim);
     let mut rows = Vec::new();
     for raw_line in text.lines() {
         let clean = sanitize_untrusted(raw_line, SanitizeMode::SingleLine);
         let clipped = truncate_to_width(&clean, width, "…");
-        rows.push(decoration_row(
+        rows.push(StyledRow::decoration(
             vec![StyledSpan::new(clipped, dim)],
             RowBreakKind::HardNewline,
         ));
     }
     rows
-}
-
-fn clip_styled_spans(spans: Vec<StyledSpan>, max_width: usize) -> Vec<StyledSpan> {
-    let mut out = Vec::new();
-    let mut used = 0usize;
-    for span in spans {
-        let w = span.display_width();
-        if used + w <= max_width {
-            used += w;
-            out.push(span);
-            continue;
-        }
-        let budget = max_width.saturating_sub(used);
-        if budget > 0 {
-            let text = truncate_to_width(&span.text, budget, "…");
-            if !text.is_empty() {
-                out.push(StyledSpan::new(text, span.style));
-            }
-        }
-        break;
-    }
-    out
 }

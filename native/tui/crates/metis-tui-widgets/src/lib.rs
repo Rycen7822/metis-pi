@@ -17,7 +17,10 @@ pub use chrome::{
     OutputSpeedTracker, ShimmerPhase, WORKING_TICK_INTERVAL, WorkingIndicator, WorkingShow,
     WorkingSnapshot, shimmer_cell_color, shimmer_phase,
 };
-pub use input::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseKind, TextField};
+pub use input::{
+    InlineEditEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseKind,
+    TextField,
+};
 pub use metis_panels::{
     BackgroundShellWidget, BgShellAction, BgShellSession, BtwAccess, BtwAction, BtwPanel,
     CondenseField, CondenseFormAction, CondenseFormModal, CondenseOption, CondenseProgressWidget,
@@ -40,25 +43,26 @@ pub use questionnaire::{
     QuestionnaireValidationError, RESERVED_LABELS, SENTINEL_NEXT, SENTINEL_OTHER, SKIP_TIMEOUT_MS,
     validate_question_params,
 };
-pub use tool_cards::{
-    COLLAPSED_PREVIEW_LINES, CardDisplayState, CodemodeTreeCard, CompactToolCard,
-    EXPANDED_MAX_LINES, GENERIC_FALLBACK_MAX_LINES, KnownToolKind, THINKING_PEEK_LINES,
-    ThinkingBlockCard, ThinkingDisplayMode, ToolCardStatus, ToolDiffPayload,
-};
 pub use selectors::{
-    AuthLoginAction, AuthLoginModal, AuthLoginPhase, BashExecutionCard, CacheWasteBreakdown,
-    CredentialChoice, FuzzyMatch, HotkeyEntry, HotkeysModal, LogoutAction, LogoutSelector,
-    ModelChoice, ModelSelector, ModelSelectorAction, ResumeScope, ResumeSelector,
-    ResumeSelectorAction, ResumeSessionItem, ResumeSort, ScopedModelEntry, ScopedModelsAction,
-    ScopedModelsSelector, SearchButton, SearchOverlay, SearchOverlayAction, SelectorOutcome,
-    SessionStatsData, SessionStatsModal, SettingItem, SettingKind, SettingsAction,
-    SettingsSelector, ThinkingLevelChoice, ThinkingSelector, ThinkingSelectorAction,
-    TreeFilterMode, TreeNode, TreeSelector, TreeSelectorAction, find_normalized_matches,
-    fuzzy_filter, fuzzy_filter_indices, fuzzy_match, normalize_search_whitespace,
+    AuthLoginAction, AuthLoginModal, AuthLoginPhase, CacheWasteBreakdown, CredentialChoice,
+    FuzzyMatch, HotkeyEntry, HotkeysModal, LogoutAction, LogoutSelector, ModelChoice,
+    ModelSelector, ModelSelectorAction, ResumeScope, ResumeSelector, ResumeSelectorAction,
+    ResumeSessionItem, ResumeSort, ScopedModelEntry, ScopedModelsAction, ScopedModelsSelector,
+    SearchButton, SearchOverlay, SearchOverlayAction, SessionStatsData, SessionStatsModal,
+    SettingItem, SettingKind, SettingsAction, SettingsSelector, ThinkingLevelChoice,
+    ThinkingSelector, ThinkingSelectorAction, TreeFilterMode, TreeNode, TreeSelector,
+    TreeSelectorAction, find_normalized_matches, fuzzy_filter, fuzzy_filter_indices, fuzzy_match,
+    normalize_search_whitespace,
+};
+pub use tool_cards::{
+    BashExecutionCard, COLLAPSED_PREVIEW_LINES, CardDisplayState, CodemodeTreeCard,
+    CompactToolCard, EXPANDED_MAX_LINES, GENERIC_FALLBACK_MAX_LINES, KnownToolKind,
+    THINKING_PEEK_LINES, ThinkingBlockCard, ThinkingDisplayMode, ToolCardStatus, ToolDiffPayload,
 };
 pub use ui::{
-    CODEX_ORANGE, CODEX_SURFACE_BG, HitTarget, centered_percent_rect, centered_rect,
-    decoration_row, draw_codex_rail_surface, draw_panel_box, format_duration_ms, format_pct,
-    format_tokens_compact, hit_test, paint_clipped, paint_scrollbar, prefixed_copyable_row,
-    scroll_window, shorten_home,
+    CODEX_ORANGE, CODEX_SURFACE_BG, HitTarget, SelectorOutcome, centered_percent_rect,
+    centered_rect, draw_codex_rail_surface, draw_panel_box, format_duration_ms, format_pct,
+    format_tokens_compact, handle_scroll_key, handle_wheel_scroll, hit_test, move_list_selection,
+    paint_clipped, paint_hit_bar, paint_rows_clamped, paint_scrollbar, paint_selectable_row,
+    scroll_window, shorten_home, wrap_step,
 };

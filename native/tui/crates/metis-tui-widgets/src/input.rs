@@ -198,6 +198,14 @@ impl MouseEvent {
     }
 }
 
+/// Outcome of a single-line inline edit key event (Esc cancels, Enter submits trimmed value).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineEditEvent {
+    Continue,
+    Cancelled,
+    Submitted(String),
+}
+
 /// Reusable grapheme-safe single-line or multi-line input field.
 ///
 /// When `secret` is true, `Debug` output redacts contents, `display_text()` masks
@@ -441,6 +449,26 @@ impl TextField {
             return true;
         }
         false
+    }
+
+    /// Handle standard single-line inline-edit flow: unmodified `Esc` clears & cancels,
+    /// unmodified `Enter` takes & trims the value, other keys forward to `handle_key`.
+    pub fn handle_inline_edit_key(&mut self, key: KeyEvent) -> InlineEditEvent {
+        if key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.clear();
+                    return InlineEditEvent::Cancelled;
+                }
+                KeyCode::Enter => {
+                    let text = self.take().trim().to_string();
+                    return InlineEditEvent::Submitted(text);
+                }
+                _ => {}
+            }
+        }
+        let _ = self.handle_key(key);
+        InlineEditEvent::Continue
     }
 
     fn snap_cursor(&mut self) {

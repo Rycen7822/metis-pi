@@ -1,0 +1,468 @@
+//! Animated clickable bottom subagent tree (`SubagentWidget`) and multi-tab viewer (`SubagentViewer`).
+
+use std::time::Duration;
+
+use metis_tui_render::{
+    CellBuffer, Rect, RowBreakKind, SanitizeMode, StyledRow, StyledSpan, Theme, ThemeToken,
+    clip_styled_spans, sanitize_untrusted, truncate_to_width,
+};
+
+use crate::input::{InlineEditEvent, KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
+use crate::ui::{
+    CODEX_ORANGE, CODEX_SURFACE_BG, HitTarget, SelectorOutcome, centered_percent_rect,
+    draw_codex_rail_surface, format_tokens_compact, handle_scroll_key, handle_wheel_scroll,
+    hit_test, paint_clipped, paint_rows_clamped, wrap_step,
+};
+
+const SUBAGENT_SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
+pub const SUBAGENT_FRAME_MS: u64 = 100;
+const SUBAGENT_ANIMATION_DELAY_MS: u64 = 600;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentSummary {
+    pub id: String,
+    pub name: String,
+    pub state: String,
+    pub active_tools: Vec<String>,
+    pub tool_uses: u32,
+    pub total_tokens: u64,
+    pub thinking: bool,
+    pub elapsed_secs: u64,
+    pub running_elapsed_ms: u64,
+}
+
+impl SubagentSummary {
+    pub fn is_active(&self) -> bool {
+        matches!(self.state.as_str(), "starting" | "running" | "needs_input" | "stopping")
+    }
+
+    pub fn needs_input(&self) -> bool {
+        self.state == "needs_input"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubagentWidgetAction {
+    OpenAgent(String),
+}
+
+/// Animated clickable bottom subagent tree widget matching `src/subagents/ui/widget.ts`.
+#[derive(Debug, Clone)]
+pub struct SubagentWidget {
+    pub agents: Vec<SubagentSummary>,
+    pub reduced_motion: bool,
+    elapsed_anim_ms: u64,
+    hits: Vec<HitTarget<String>>,
+}
+
+impl Default for SubagentWidget {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SubagentWidget {
+    pub fn new() -> Self {
+        Self {
+            agents: Vec::new(),
+            reduced_motion: false,
+            elapsed_anim_ms: 0,
+            hits: Vec::new(),
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.agents.iter().filter(|a| a.is_active()).count()
+    }
+
+    pub fn attention_count(&self) -> usize {
+        self.agents.iter().filter(|a| a.needs_input()).count()
+    }
+
+    pub fn next_tick_interval(&self) -> Option<Duration> {
+        let any_running = self.agents.iter().any(|a| a.state == "running");
+        (any_running && !self.reduced_motion).then_some(Duration::from_millis(SUBAGENT_FRAME_MS))
+    }
+
+    pub fn tick(&mut self, delta: Duration) -> bool {
+        if self.next_tick_interval().is_none() {
+            return false;
+        }
+        self.elapsed_anim_ms = self.elapsed_anim_ms.saturating_add(delta.as_millis() as u64);
+        true
+    }
+
+    pub fn render_rows_at(
+        &mut self,
+        origin_x: u16,
+        origin_y: u16,
+        width: usize,
+        theme: &Theme,
+    ) -> Vec<StyledRow> {
+        self.hits.clear();
+        if width == 0 {
+            return Vec::new();
+        }
+        let mut active: Vec<&SubagentSummary> = self.agents.iter().filter(|a| a.is_active()).collect();
+        if active.is_empty() {
+            return Vec::new();
+        }
+        active.sort_by_key(|a| !a.needs_input());
+
+        let accent = theme.fg(ThemeToken::Accent);
+        let warn = theme.fg(ThemeToken::Warning);
+        let dim = theme.fg(ThemeToken::Dim);
+        let muted = theme.fg(ThemeToken::Muted);
+
+        let attn = self.attention_count();
+        let header_text = if attn > 0 {
+            format!("● Subagents · {} active · {attn} needs input", active.len())
+        } else {
+            format!("● Subagents · {} active", active.len())
+        };
+        let mut rows = vec![StyledRow::decoration(
+            vec![StyledSpan::new(truncate_to_width(&header_text, width, "…"), accent)],
+            RowBreakKind::HardNewline,
+        )];
+
+        let shown = &active[..active.len().min(5)];
+        let overflow = active.len().saturating_sub(shown.len());
+
+        for (idx, agent) in shown.iter().enumerate() {
+            let waiting = agent.needs_input();
+            let last = idx + 1 == shown.len() && overflow == 0;
+            let tone = if waiting { warn } else { accent };
+            let icon = if waiting {
+                "?"
+            } else if agent.state == "running" {
+                let eff = agent.running_elapsed_ms.max(self.elapsed_anim_ms);
+                let frame = if self.reduced_motion || eff < SUBAGENT_ANIMATION_DELAY_MS {
+                    0
+                } else {
+                    (((eff - SUBAGENT_ANIMATION_DELAY_MS) / SUBAGENT_FRAME_MS) as usize)
+                        % SUBAGENT_SPINNER.len()
+                };
+                SUBAGENT_SPINNER[frame]
+            } else {
+                "◦"
+            };
+
+            let mut stats = Vec::new();
+            if agent.tool_uses > 0 {
+                let plural = if agent.tool_uses == 1 { "" } else { "s" };
+                stats.push(format!("{} tool use{plural}", agent.tool_uses));
+            }
+            if agent.total_tokens > 0 {
+                stats.push(format!("{} tokens", format_tokens_compact(agent.total_tokens)));
+            }
+            if agent.elapsed_secs > 0 {
+                stats.push(if agent.elapsed_secs < 60 {
+                    format!("{}s", agent.elapsed_secs)
+                } else {
+                    format!("{}m {}s", agent.elapsed_secs / 60, agent.elapsed_secs % 60)
+                });
+            }
+            let state_lbl = if waiting { "waiting for input" } else { agent.state.as_str() };
+            let stats_suffix = if stats.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", stats.join(" · "))
+            };
+            let clean_name = sanitize_untrusted(&agent.name, SanitizeMode::SingleLine);
+            let branch = if last { "└─ " } else { "├─ " };
+            let row1_y = origin_y + rows.len() as u16;
+            rows.push(StyledRow::decoration(
+                clip_styled_spans(
+                    &[
+                        StyledSpan::new(branch, dim),
+                        StyledSpan::new(format!("{icon} {clean_name}"), tone.bold()),
+                        StyledSpan::new(format!(" · {state_lbl}{stats_suffix}"), muted),
+                    ],
+                    width,
+                ),
+                RowBreakKind::HardNewline,
+            ));
+
+            let activity = if waiting {
+                "waiting for input".to_string()
+            } else if !agent.active_tools.is_empty() {
+                format!("{}…", agent.active_tools.join(", "))
+            } else if agent.state == "running" {
+                if agent.thinking { "thinking…" } else { "working…" }.to_string()
+            } else {
+                state_lbl.to_string()
+            };
+            let sub_branch = if last { "     ⎿  " } else { "│    ⎿  " };
+            let row2_y = origin_y + rows.len() as u16;
+            rows.push(StyledRow::decoration(
+                clip_styled_spans(
+                    &[
+                        StyledSpan::new(sub_branch, dim),
+                        StyledSpan::new(activity, if waiting { warn } else { muted }),
+                    ],
+                    width,
+                ),
+                RowBreakKind::HardNewline,
+            ));
+
+            self.hits.push(HitTarget::new(Rect::new(origin_x, row1_y, width as u16, 1), agent.id.clone()));
+            self.hits.push(HitTarget::new(Rect::new(origin_x, row2_y, width as u16, 1), agent.id.clone()));
+        }
+
+        if overflow > 0 {
+            rows.push(StyledRow::decoration(
+                vec![StyledSpan::new(format!("└─ +{overflow} more active"), dim)],
+                RowBreakKind::HardNewline,
+            ));
+        }
+        rows
+    }
+
+    pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) -> u16 {
+        if area.is_empty() {
+            self.hits.clear();
+            return 0;
+        }
+        let rows = self.render_rows_at(area.x, area.y, usize::from(area.width), theme);
+        let h = paint_rows_clamped(buf, area, &rows);
+        self.hits.retain(|t| t.rect.y < area.bottom());
+        h
+    }
+
+    pub fn handle_mouse(&self, event: MouseEvent) -> Option<SubagentWidgetAction> {
+        if event.kind == MouseKind::Click && event.is_plain_left() {
+            return hit_test(&self.hits, event.x, event.y)
+                .cloned()
+                .map(SubagentWidgetAction::OpenAgent);
+        }
+        None
+    }
+}
+
+/// One live agent tab inside `SubagentViewer`.
+#[derive(Debug, Clone)]
+pub struct SubagentViewerTab {
+    pub agent_id: String,
+    pub name: String,
+    pub state: String,
+    pub model: Option<String>,
+    pub rows: Vec<StyledRow>,
+    pub next_cursor: Option<u64>,
+    pub scroll: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubagentViewerAction {
+    Inspect { agent_id: String, after: Option<u64> },
+    Answer { agent_id: String, text: String },
+    Interrupt { agent_id: String },
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewerHit {
+    Tab(usize),
+    Interrupt,
+    Close,
+}
+
+/// Multi-tab live subagent transcript viewer (`inspect`/`answer`/`interrupt`/`close`).
+#[derive(Debug, Clone)]
+pub struct SubagentViewer {
+    pub tabs: Vec<SubagentViewerTab>,
+    pub active_tab: usize,
+    pub answer_input: TextField,
+    pub answering: bool,
+    hits: Vec<HitTarget<ViewerHit>>,
+}
+
+impl SubagentViewer {
+    pub fn new(tabs: Vec<SubagentViewerTab>, initial_agent_id: Option<&str>) -> Self {
+        let active_tab = initial_agent_id
+            .and_then(|id| tabs.iter().position(|t| t.agent_id == id))
+            .unwrap_or(0);
+        Self {
+            tabs,
+            active_tab,
+            answer_input: TextField::single_line(),
+            answering: false,
+            hits: Vec::new(),
+        }
+    }
+
+    pub fn modal_rect(&self, area: Rect) -> Rect {
+        centered_percent_rect(area, 90, 80)
+    }
+
+    pub fn active(&self) -> Option<&SubagentViewerTab> {
+        self.tabs.get(self.active_tab)
+    }
+
+    fn inspect_active(&self) -> SelectorOutcome<SubagentViewerAction> {
+        self.active().map_or(SelectorOutcome::Handled, |tab| {
+            SelectorOutcome::Action(SubagentViewerAction::Inspect {
+                agent_id: tab.agent_id.clone(),
+                after: tab.next_cursor,
+            })
+        })
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<SubagentViewerAction> {
+        if self.answering {
+            match self.answer_input.handle_inline_edit_key(key) {
+                InlineEditEvent::Cancelled => self.answering = false,
+                InlineEditEvent::Submitted(text) => {
+                    self.answering = false;
+                    if !text.is_empty()
+                        && let Some(tab) = self.active()
+                    {
+                        return SelectorOutcome::Action(SubagentViewerAction::Answer {
+                            agent_id: tab.agent_id.clone(),
+                            text,
+                        });
+                    }
+                }
+                InlineEditEvent::Continue => {}
+            }
+            return SelectorOutcome::Handled;
+        }
+
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            return SelectorOutcome::Action(SubagentViewerAction::Close);
+        }
+        if key.is_plain_char('a') {
+            self.answering = true;
+            return SelectorOutcome::Handled;
+        }
+        if key.is_ctrl('x') {
+            return self.active().map_or(SelectorOutcome::Handled, |tab| {
+                SelectorOutcome::Action(SubagentViewerAction::Interrupt {
+                    agent_id: tab.agent_id.clone(),
+                })
+            });
+        }
+        if key.is_plain_char('r') {
+            return self.inspect_active();
+        }
+        if !self.tabs.is_empty() {
+            if matches!(key.code, KeyCode::Tab | KeyCode::Right) && key.modifiers.is_empty() {
+                self.active_tab = wrap_step(self.active_tab, self.tabs.len(), 1);
+                return self.inspect_active();
+            }
+            if key.code == KeyCode::BackTab || (key.code == KeyCode::Left && key.modifiers.is_empty()) {
+                self.active_tab = wrap_step(self.active_tab, self.tabs.len(), -1);
+                return self.inspect_active();
+            }
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let max_s = tab.rows.len();
+            if handle_scroll_key(key, &mut tab.scroll, max_s, 8) {
+                return SelectorOutcome::Handled;
+            }
+        }
+        SelectorOutcome::Ignored
+    }
+
+    pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<SubagentViewerAction> {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let max_s = tab.rows.len();
+            if handle_wheel_scroll(event, &mut tab.scroll, max_s, 3) {
+                return SelectorOutcome::Handled;
+            }
+        }
+        if event.kind == MouseKind::Click && event.is_plain_left() {
+            return match hit_test(&self.hits, event.x, event.y).copied() {
+                Some(ViewerHit::Tab(idx)) if idx < self.tabs.len() => {
+                    self.active_tab = idx;
+                    self.inspect_active()
+                }
+                Some(ViewerHit::Interrupt) => self.active().map_or(SelectorOutcome::Handled, |t| {
+                    SelectorOutcome::Action(SubagentViewerAction::Interrupt {
+                        agent_id: t.agent_id.clone(),
+                    })
+                }),
+                Some(ViewerHit::Close) => SelectorOutcome::Action(SubagentViewerAction::Close),
+                _ => SelectorOutcome::Ignored,
+            };
+        }
+        SelectorOutcome::Ignored
+    }
+
+    pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
+        self.hits.clear();
+        let modal = self.modal_rect(area);
+        let inner = draw_codex_rail_surface(buf, modal, CODEX_ORANGE, CODEX_SURFACE_BG);
+        if inner.is_empty() {
+            return;
+        }
+        let bg = CODEX_SURFACE_BG;
+        let accent = theme.fg(ThemeToken::Accent).bg(bg).bold();
+        let warn = theme.fg(ThemeToken::Warning).bg(bg).bold();
+        let dim = theme.fg(ThemeToken::Dim).bg(bg);
+        let sel_bg = theme.color(ThemeToken::SelectedBg);
+
+        let mut cx = inner.x;
+        let top_y = inner.y;
+        let tab_limit = inner.right().saturating_sub(18).max(inner.x);
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let attn = if tab.state == "needs_input" { "? " } else { "" };
+            let chip = format!(" {attn}{} ", sanitize_untrusted(&tab.name, SanitizeMode::SingleLine));
+            let st = if i == self.active_tab {
+                accent.bg(sel_bg)
+            } else if tab.state == "needs_input" {
+                warn
+            } else {
+                dim
+            };
+            let end = buf.write_str(cx, top_y, tab_limit, &chip, st, None);
+            if end > cx {
+                self.hits.push(HitTarget::new(Rect::new(cx, top_y, end - cx, 1), ViewerHit::Tab(i)));
+            }
+            cx = end.saturating_add(1);
+            if cx >= tab_limit {
+                break;
+            }
+        }
+        let int_x = inner.right().saturating_sub(15).max(inner.x);
+        let int_end = buf.write_str(int_x, top_y, inner.right(), "[Interrupt]", warn, None);
+        if int_end > int_x {
+            self.hits.push(HitTarget::new(Rect::new(int_x, top_y, int_end - int_x, 1), ViewerHit::Interrupt));
+        }
+        let close_x = inner.right().saturating_sub(3).max(inner.x);
+        let close_end = buf.write_str(close_x, top_y, inner.right(), "[X]", accent, None);
+        if close_end > close_x {
+            self.hits.push(HitTarget::new(Rect::new(close_x, top_y, close_end - close_x, 1), ViewerHit::Close));
+        }
+
+        if inner.height < 3 {
+            return;
+        }
+        let body_h = inner.height.saturating_sub(2);
+        let body_rect = Rect::new(inner.x, inner.y + 1, inner.width, body_h);
+        if let Some(tab) = self.tabs.get(self.active_tab) {
+            let max_s = tab.rows.len().saturating_sub(usize::from(body_h));
+            buf.paint_rows(&tab.rows, body_rect, tab.scroll.min(max_s));
+        }
+
+        let fy = inner.bottom() - 1;
+        if self.answering {
+            paint_clipped(
+                buf,
+                inner.x,
+                fy,
+                inner.width,
+                &format!("Answer: {} (Enter send · Esc cancel)", self.answer_input.display_text()),
+                accent,
+            );
+        } else {
+            paint_clipped(
+                buf,
+                inner.x,
+                fy,
+                inner.width,
+                "←/→ tab · a answer · r inspect · Ctrl+X interrupt · Esc close",
+                dim,
+            );
+        }
+    }
+}

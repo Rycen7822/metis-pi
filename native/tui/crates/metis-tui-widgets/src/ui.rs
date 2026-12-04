@@ -1,13 +1,23 @@
-//! Shared layout geometry, Codex panel framing, formatting, and hit-test utilities.
+//! Shared layout geometry, Codex panel framing, formatting, list/scroll navigation, and hit-test utilities.
 
 use metis_tui_render::{
-    CellBuffer, Color, CopySpanKind, Rect, RowBreakKind, Style, StyledRow, StyledSpan, Theme,
-    ThemeToken, display_width, truncate_to_width,
+    CellBuffer, Color, Rect, Style, StyledRow, Theme, ThemeToken, display_width, truncate_to_width,
 };
+
+use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind};
 
 /// Codex signature rail accent (`#E57E46`) and dark surface tint matching `presentation/palette.ts`.
 pub const CODEX_ORANGE: Color = Color::Rgb(229, 126, 70);
 pub const CODEX_SURFACE_BG: Color = Color::Rgb(30, 32, 42);
+
+/// Standard return envelope for all selectors, modals, and interactive overlays.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SelectorOutcome<A> {
+    Ignored,
+    Handled,
+    Action(A),
+    Closed,
+}
 
 /// Clickable rectangular region bound to a typed target value.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,26 +75,20 @@ pub fn draw_panel_box(
     if clip.is_empty() {
         return clip;
     }
-    let bg_style = Style::new().bg(theme.color(ThemeToken::CustomMessageBg));
+    let bg = theme.color(ThemeToken::CustomMessageBg);
+    let bg_style = Style::new().bg(bg);
     buf.fill_rect(clip, ' ', bg_style);
 
+    let title_style = theme.fg(ThemeToken::Accent).bg(bg).bold();
     if clip.width < 4 || clip.height < 3 {
         if !title.is_empty() {
-            let title_style = Style::new()
-                .fg(theme.color(ThemeToken::Accent))
-                .bg(bg_style.bg)
-                .bold();
             paint_clipped(buf, clip.x, clip.y, clip.width, title, title_style);
         }
         return clip;
     }
 
-    let border = Style::new().fg(theme.color(ThemeToken::Border)).bg(bg_style.bg);
-    let title_style = Style::new()
-        .fg(theme.color(ThemeToken::Accent))
-        .bg(bg_style.bg)
-        .bold();
-    let badge_style = Style::new().fg(theme.color(ThemeToken::Muted)).bg(bg_style.bg);
+    let border = theme.fg(ThemeToken::Border).bg(bg);
+    let badge_style = theme.fg(ThemeToken::Muted).bg(bg);
 
     let x0 = clip.x;
     let y0 = clip.y;
@@ -158,6 +162,58 @@ pub fn paint_clipped(
     buf.write_str(x, y, right, &clipped, style, None)
 }
 
+/// Paint a single selectable list row with full-width highlight background when `selected` is true.
+pub fn paint_selectable_row(
+    buf: &mut CellBuffer,
+    rect: Rect,
+    text: &str,
+    selected: bool,
+    normal_style: Style,
+    sel_bg: Color,
+) {
+    let style = if selected {
+        normal_style.bg(sel_bg).bold()
+    } else {
+        normal_style
+    };
+    if selected {
+        buf.fill_rect(rect, ' ', style);
+    }
+    paint_clipped(buf, rect.x, rect.y, rect.width, text, style);
+}
+
+/// Paint `rows` clamped to `area.height`, returning the number of rows painted.
+pub fn paint_rows_clamped(buf: &mut CellBuffer, area: Rect, rows: &[StyledRow]) -> u16 {
+    if area.is_empty() {
+        return 0;
+    }
+    let h = (rows.len() as u16).min(area.height);
+    buf.paint_rows(&rows[..usize::from(h)], area, 0);
+    h
+}
+
+/// Paint a horizontal strip of clickable action buttons separated by single spaces, returning next X.
+pub fn paint_hit_bar<T: Copy>(
+    buf: &mut CellBuffer,
+    mut x: u16,
+    y: u16,
+    limit: u16,
+    items: &[(&str, Style, T)],
+    hits: &mut Vec<HitTarget<T>>,
+) -> u16 {
+    for &(label, style, target) in items {
+        if x >= limit {
+            break;
+        }
+        let end = buf.write_str(x, y, limit, label, style, None);
+        if end > x {
+            hits.push(HitTarget::new(Rect::new(x, y, end - x, 1), target));
+        }
+        x = end.saturating_add(1);
+    }
+    x
+}
+
 /// Paint a 1-column vertical scrollbar inside `area` (rightmost column).
 pub fn paint_scrollbar(
     buf: &mut CellBuffer,
@@ -175,8 +231,8 @@ pub fn paint_scrollbar(
     let thumb_h = ((visible_items * track_h) / total_items).max(1).min(track_h);
     let max_scroll = total_items.saturating_sub(visible_items).max(1);
     let thumb_top = (scroll_top.min(max_scroll) * (track_h.saturating_sub(thumb_h))) / max_scroll;
-    let track_style = Style::new().fg(theme.color(ThemeToken::ScrollbarTrack));
-    let thumb_style = Style::new().fg(theme.color(ThemeToken::ScrollbarThumb));
+    let track_style = theme.fg(ThemeToken::ScrollbarTrack);
+    let thumb_style = theme.fg(ThemeToken::ScrollbarThumb);
     for dy in 0..track_h {
         let y = area.y + dy as u16;
         if dy >= thumb_top && dy < thumb_top + thumb_h {
@@ -187,73 +243,114 @@ pub fn paint_scrollbar(
     }
 }
 
-/// Build a `StyledRow` where every span is strictly non-copyable `Decoration`.
-pub fn decoration_row(spans: Vec<StyledSpan>, line_break: RowBreakKind) -> StyledRow {
-    StyledRow::decoration(spans, line_break)
+/// Step a modular index in `0..len` by `delta` (`0` when `len == 0`).
+pub fn wrap_step(current: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    ((current as isize + delta).rem_euclid(len as isize)) as usize
 }
 
-/// Build a `StyledRow` with decorative prefix + copyable literal body.
-pub fn prefixed_copyable_row(
-    prefix: StyledSpan,
-    body_text: impl Into<String>,
-    body_style: Style,
-    line_break: RowBreakKind,
-) -> StyledRow {
-    let text = body_text.into();
-    let copy = CopySpanKind::Literal(text.clone());
-    StyledRow::from_parts(
-        vec![
-            (prefix, CopySpanKind::Decoration),
-            (StyledSpan::new(text, body_style), copy),
-        ],
-        line_break,
-    )
+/// Handle `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` list selection with modular Up/Down wrap.
+pub fn move_list_selection(key: KeyEvent, len: usize, selected: &mut usize, page: usize) -> bool {
+    if !key.modifiers.is_empty() {
+        return false;
+    }
+    if len == 0 {
+        *selected = 0;
+        return matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End
+        );
+    }
+    match key.code {
+        KeyCode::Up => {
+            *selected = wrap_step(*selected, len, -1);
+            true
+        }
+        KeyCode::Down => {
+            *selected = wrap_step(*selected, len, 1);
+            true
+        }
+        KeyCode::PageUp => {
+            *selected = selected.saturating_sub(page);
+            true
+        }
+        KeyCode::PageDown => {
+            *selected = (*selected + page).min(len - 1);
+            true
+        }
+        KeyCode::Home => {
+            *selected = 0;
+            true
+        }
+        KeyCode::End => {
+            *selected = len - 1;
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Handle `Up`/`Down`/`PageUp`/`PageDown` scroll movement clamped to `0..=max_scroll`.
+pub fn handle_scroll_key(key: KeyEvent, scroll: &mut usize, max_scroll: usize, page: usize) -> bool {
+    if !key.modifiers.is_empty() {
+        return false;
+    }
+    match key.code {
+        KeyCode::Up => *scroll = scroll.saturating_sub(1),
+        KeyCode::Down => *scroll = scroll.saturating_add(1).min(max_scroll),
+        KeyCode::PageUp => *scroll = scroll.saturating_sub(page),
+        KeyCode::PageDown => *scroll = scroll.saturating_add(page).min(max_scroll),
+        _ => return false,
+    }
+    true
+}
+
+/// Handle mouse wheel scroll clamped to `0..=max_scroll`.
+pub fn handle_wheel_scroll(
+    event: MouseEvent,
+    scroll: &mut usize,
+    max_scroll: usize,
+    step: usize,
+) -> bool {
+    match event.kind {
+        MouseKind::WheelUp => {
+            *scroll = scroll.saturating_sub(step);
+            true
+        }
+        MouseKind::WheelDown => {
+            *scroll = scroll.saturating_add(step).min(max_scroll);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn format_scaled(value: f64, suffix: &str) -> String {
+    if value >= 100.0 {
+        format!("{}{suffix}", value.round() as u64)
+    } else if value >= 10.0 {
+        let rounded = (value * 10.0).round() / 10.0;
+        if (rounded - rounded.trunc()).abs() < f64::EPSILON {
+            format!("{}{suffix}", rounded as u64)
+        } else {
+            format!("{rounded:.1}{suffix}")
+        }
+    } else {
+        format!("{value:.1}{suffix}")
+    }
 }
 
 /// Compact token/count formatter matching `src/presentation/segments.ts` (`formatCount`).
 /// `172000 -> "172k"`, `9200 -> "9.2k"`, `1_000_000 -> "1.0M"`.
 pub fn format_tokens_compact(tokens: u64) -> String {
     if tokens >= 1_000_000 {
-        let m = tokens as f64 / 1_000_000.0;
-        if m >= 100.0 {
-            format!("{}M", m.round() as u64)
-        } else if m >= 10.0 {
-            format!("{:.1}M", (m * 10.0).round() / 10.0)
-                .trim_end_matches(".0M")
-                .to_string()
-                .pipe_suffix_if_stripped("M")
-        } else {
-            format!("{m:.1}M")
-        }
+        format_scaled(tokens as f64 / 1_000_000.0, "M")
     } else if tokens >= 1_000 {
-        let k = tokens as f64 / 1_000.0;
-        if k >= 100.0 {
-            format!("{}k", k.round() as u64)
-        } else if k >= 10.0 {
-            let rounded = (k * 10.0).round() / 10.0;
-            if (rounded - rounded.trunc()).abs() < f64::EPSILON {
-                format!("{}k", rounded as u64)
-            } else {
-                format!("{rounded:.1}k")
-            }
-        } else {
-            format!("{k:.1}k")
-        }
+        format_scaled(tokens as f64 / 1_000.0, "k")
     } else {
         tokens.to_string()
-    }
-}
-
-trait PipeSuffix {
-    fn pipe_suffix_if_stripped(self, suffix: &str) -> String;
-}
-
-impl PipeSuffix for String {
-    fn pipe_suffix_if_stripped(mut self, suffix: &str) -> String {
-        if !self.ends_with(suffix) {
-            self.push_str(suffix);
-        }
-        self
     }
 }
 
@@ -298,7 +395,7 @@ pub fn shorten_home(path: &str) -> String {
     path.to_string()
 }
 
-/// Compute a scrolling viewport window `(start, end)` keeping `selected` visible.
+/// Compute a scrolling viewport window start keeping `selected` visible.
 pub fn scroll_window(total: usize, selected: usize, visible: usize, prev_scroll: usize) -> usize {
     if visible == 0 || total <= visible {
         return 0;

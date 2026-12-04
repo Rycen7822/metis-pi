@@ -367,7 +367,6 @@ name = "metis-tui-widgets"
 version = "0.1.0"
 dependencies = [
  "libc",
- "metis-tui-protocol",
  "metis-tui-render",
  "metis-tui-visual",
  "serde",

@@ -1,0 +1,494 @@
+//! Model, thinking level, and scoped-models selectors (`/model`, `/thinking`, `/scoped-models`).
+
+use metis_tui_render::{CellBuffer, Rect, Theme, ThemeToken};
+
+use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
+use crate::ui::{
+    HitTarget, SelectorOutcome, centered_rect, draw_panel_box, format_tokens_compact,
+    handle_wheel_scroll, hit_test, move_list_selection, paint_clipped, paint_scrollbar,
+    paint_selectable_row, scroll_window,
+};
+
+use super::fuzzy::fuzzy_filter_indices;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelChoice {
+    pub provider: String,
+    pub model_id: String,
+    pub display_name: String,
+    pub context_window: Option<u64>,
+    pub input_cost_per_m: Option<f64>,
+    pub output_cost_per_m: Option<f64>,
+    pub is_subscription: bool,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelSelectorAction {
+    Select {
+        provider: String,
+        model_id: String,
+        persist: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelSelector {
+    pub items: Vec<ModelChoice>,
+    pub query: TextField,
+    filtered: Vec<usize>,
+    pub selected: usize,
+    pub scroll: usize,
+    row_targets: Vec<HitTarget<usize>>,
+}
+
+impl ModelSelector {
+    pub fn new(items: Vec<ModelChoice>) -> Self {
+        let selected = items.iter().position(|m| m.is_current).unwrap_or(0);
+        let filtered = (0..items.len()).collect();
+        Self {
+            items,
+            query: TextField::single_line(),
+            filtered,
+            selected,
+            scroll: 0,
+            row_targets: Vec::new(),
+        }
+    }
+
+    pub fn modal_rect(&self, area: Rect) -> Rect {
+        centered_rect(area, area.width.min(92), area.height.min(24))
+    }
+
+    pub fn filtered_len(&self) -> usize {
+        self.filtered.len()
+    }
+
+    pub fn selected_choice(&self) -> Option<&ModelChoice> {
+        self.filtered.get(self.selected).and_then(|&i| self.items.get(i))
+    }
+
+    fn refilter(&mut self) {
+        self.filtered = fuzzy_filter_indices(&self.items, self.query.text(), |m| {
+            format!("{} {} {}", m.provider, m.model_id, m.display_name)
+        });
+        if self.selected >= self.filtered.len() {
+            self.selected = self.filtered.len().saturating_sub(1);
+        }
+        self.scroll = 0;
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<ModelSelectorAction> {
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            return SelectorOutcome::Closed;
+        }
+        if key.is_ctrl('s') {
+            return self.confirm(true);
+        }
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            return self.confirm(false);
+        }
+        if move_list_selection(key, self.filtered.len(), &mut self.selected, 10) {
+            return SelectorOutcome::Handled;
+        }
+        if self.query.handle_key(key) {
+            self.refilter();
+            return SelectorOutcome::Handled;
+        }
+        SelectorOutcome::Ignored
+    }
+
+    pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<ModelSelectorAction> {
+        let max_idx = self.filtered.len().saturating_sub(1);
+        if handle_wheel_scroll(event, &mut self.selected, max_idx, 3) {
+            return SelectorOutcome::Handled;
+        }
+        if event.kind == MouseKind::Click
+            && event.is_plain_left()
+            && let Some(&idx) = hit_test(&self.row_targets, event.x, event.y)
+        {
+            self.selected = idx;
+            return self.confirm(false);
+        }
+        SelectorOutcome::Ignored
+    }
+
+    fn confirm(&self, persist: bool) -> SelectorOutcome<ModelSelectorAction> {
+        let Some(choice) = self.selected_choice() else {
+            return SelectorOutcome::Handled;
+        };
+        SelectorOutcome::Action(ModelSelectorAction::Select {
+            provider: choice.provider.clone(),
+            model_id: choice.model_id.clone(),
+            persist,
+        })
+    }
+
+    pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
+        self.row_targets.clear();
+        let modal = self.modal_rect(area);
+        let inner = draw_panel_box(
+            buf,
+            modal,
+            "Select Model",
+            Some("Enter select · Ctrl+S save default"),
+            theme,
+        );
+        if inner.is_empty() {
+            return;
+        }
+        let dim = theme.fg(ThemeToken::Dim);
+        let text_s = theme.fg(ThemeToken::Text);
+        let sel_bg = theme.color(ThemeToken::SelectedBg);
+        let accent = theme.fg(ThemeToken::Accent);
+
+        paint_clipped(buf, inner.x, inner.y, inner.width, &format!("> {}", self.query.display_text()), text_s);
+        if inner.height < 2 {
+            return;
+        }
+
+        let list_y = inner.y + 1;
+        let list_h = usize::from(inner.height.saturating_sub(2).max(1));
+        let list_w = inner.width.saturating_sub(1).max(1);
+        self.scroll = scroll_window(self.filtered.len(), self.selected, list_h, self.scroll);
+
+        if self.filtered.is_empty() {
+            paint_clipped(buf, inner.x, list_y, list_w, "No matching models", dim);
+        } else {
+            for dy in 0..list_h {
+                let idx = self.scroll + dy;
+                let Some(&item_idx) = self.filtered.get(idx) else {
+                    break;
+                };
+                let item = &self.items[item_idx];
+                let y = list_y + dy as u16;
+                let marker = if item.is_current { "● " } else { "  " };
+                let mut badges = vec![item.provider.clone()];
+                if item.is_subscription {
+                    badges.push("sub".to_string());
+                }
+                if let Some(ctx) = item.context_window {
+                    badges.push(format!("ctx {}", format_tokens_compact(ctx)));
+                }
+                if let (Some(inp), Some(out)) = (item.input_cost_per_m, item.output_cost_per_m) {
+                    badges.push(format!("${inp:.2}/${out:.2}"));
+                }
+                let line = format!("{marker}{}  [{}]", item.model_id, badges.join(" · "));
+                let row_rect = Rect::new(inner.x, y, list_w, 1);
+                paint_selectable_row(buf, row_rect, &line, idx == self.selected, text_s, sel_bg);
+                self.row_targets.push(HitTarget::new(row_rect, idx));
+            }
+            paint_scrollbar(
+                buf,
+                Rect::new(inner.x, list_y, inner.width, list_h as u16),
+                self.filtered.len(),
+                list_h,
+                self.scroll,
+                theme,
+            );
+        }
+
+        if inner.height >= 3 {
+            let footer_y = inner.bottom() - 1;
+            let count = format!("{}/{} models · Esc close", self.filtered.len(), self.items.len());
+            paint_clipped(buf, inner.x, footer_y, inner.width, &count, accent.dim());
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThinkingLevelChoice {
+    pub level: String,
+    pub description: String,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThinkingSelectorAction {
+    Select { level: String, persist: bool },
+}
+
+#[derive(Debug, Clone)]
+pub struct ThinkingSelector {
+    pub items: Vec<ThinkingLevelChoice>,
+    pub selected: usize,
+    row_targets: Vec<HitTarget<usize>>,
+}
+
+impl ThinkingSelector {
+    pub fn default_levels(current: &str) -> Self {
+        let defs = [
+            ("off", "No explicit reasoning"),
+            ("minimal", "Minimal reasoning budget"),
+            ("low", "Fast reasoning for straightforward tasks"),
+            ("medium", "Balanced reasoning depth"),
+            ("high", "Deep reasoning for complex work"),
+            ("xhigh", "Extended high-depth reasoning"),
+            ("max", "Maximum available reasoning budget"),
+        ];
+        let items = defs
+            .into_iter()
+            .map(|(lvl, desc)| ThinkingLevelChoice {
+                level: lvl.to_string(),
+                description: desc.to_string(),
+                is_current: lvl.eq_ignore_ascii_case(current),
+            })
+            .collect();
+        Self::new(items)
+    }
+
+    pub fn new(items: Vec<ThinkingLevelChoice>) -> Self {
+        let selected = items.iter().position(|i| i.is_current).unwrap_or(0);
+        Self { items, selected, row_targets: Vec::new() }
+    }
+
+    pub fn modal_rect(&self, area: Rect) -> Rect {
+        let h = (self.items.len() as u16 + 4).min(area.height);
+        centered_rect(area, area.width.min(64), h)
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<ThinkingSelectorAction> {
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            return SelectorOutcome::Closed;
+        }
+        if key.is_ctrl('s') {
+            return self.confirm(true);
+        }
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            return self.confirm(false);
+        }
+        if move_list_selection(key, self.items.len(), &mut self.selected, 5) {
+            return SelectorOutcome::Handled;
+        }
+        SelectorOutcome::Ignored
+    }
+
+    pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<ThinkingSelectorAction> {
+        if event.kind == MouseKind::Click
+            && event.is_plain_left()
+            && let Some(&idx) = hit_test(&self.row_targets, event.x, event.y)
+        {
+            self.selected = idx;
+            return self.confirm(false);
+        }
+        SelectorOutcome::Ignored
+    }
+
+    fn confirm(&self, persist: bool) -> SelectorOutcome<ThinkingSelectorAction> {
+        let Some(item) = self.items.get(self.selected) else {
+            return SelectorOutcome::Handled;
+        };
+        SelectorOutcome::Action(ThinkingSelectorAction::Select {
+            level: item.level.clone(),
+            persist,
+        })
+    }
+
+    pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
+        self.row_targets.clear();
+        let modal = self.modal_rect(area);
+        let inner = draw_panel_box(
+            buf,
+            modal,
+            "Thinking Level",
+            Some("Enter apply · Ctrl+S save"),
+            theme,
+        );
+        if inner.is_empty() {
+            return;
+        }
+        let text_s = theme.fg(ThemeToken::Text);
+        let sel_bg = theme.color(ThemeToken::SelectedBg);
+        for (idx, item) in self.items.iter().enumerate() {
+            let y = inner.y + idx as u16;
+            if y >= inner.bottom() {
+                break;
+            }
+            let mark = if item.is_current { "●" } else { " " };
+            let line = format!("{mark} {:<8} {}", item.level, item.description);
+            let row_rect = Rect::new(inner.x, y, inner.width, 1);
+            paint_selectable_row(buf, row_rect, &line, idx == self.selected, text_s, sel_bg);
+            self.row_targets.push(HitTarget::new(row_rect, idx));
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedModelEntry {
+    pub provider: String,
+    pub model_id: String,
+    pub enabled: bool,
+}
+
+impl ScopedModelEntry {
+    pub fn qualified_id(&self) -> String {
+        format!("{}/{}", self.provider, self.model_id)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopedModelsAction {
+    Save { models: Vec<String> },
+}
+
+#[derive(Debug, Clone)]
+pub struct ScopedModelsSelector {
+    pub items: Vec<ScopedModelEntry>,
+    pub query: TextField,
+    filtered: Vec<usize>,
+    pub selected: usize,
+    pub scroll: usize,
+}
+
+impl ScopedModelsSelector {
+    pub fn new(items: Vec<ScopedModelEntry>) -> Self {
+        let filtered = (0..items.len()).collect();
+        Self {
+            items,
+            query: TextField::single_line(),
+            filtered,
+            selected: 0,
+            scroll: 0,
+        }
+    }
+
+    pub fn modal_rect(&self, area: Rect) -> Rect {
+        centered_rect(area, area.width.min(84), area.height.min(22))
+    }
+
+    pub fn enabled_models(&self) -> Vec<String> {
+        self.items
+            .iter()
+            .filter(|m| m.enabled)
+            .map(ScopedModelEntry::qualified_id)
+            .collect()
+    }
+
+    fn refilter(&mut self) {
+        self.filtered = fuzzy_filter_indices(&self.items, self.query.text(), |m| {
+            format!("{} {}", m.provider, m.model_id)
+        });
+        if self.selected >= self.filtered.len() {
+            self.selected = self.filtered.len().saturating_sub(1);
+        }
+    }
+
+    pub fn toggle_current(&mut self) -> bool {
+        if let Some(&idx) = self.filtered.get(self.selected)
+            && let Some(item) = self.items.get_mut(idx)
+        {
+            item.enabled = !item.enabled;
+            return true;
+        }
+        false
+    }
+
+    /// Toggle all models belonging to the selected model's provider group.
+    pub fn toggle_provider_group(&mut self) -> bool {
+        let Some(&idx) = self.filtered.get(self.selected) else {
+            return false;
+        };
+        let provider = self.items[idx].provider.clone();
+        let any_disabled = self
+            .items
+            .iter()
+            .any(|m| m.provider == provider && !m.enabled);
+        for item in &mut self.items {
+            if item.provider == provider {
+                item.enabled = any_disabled;
+            }
+        }
+        true
+    }
+
+    /// Reorder the currently selected item up (`delta = -1`) or down (`delta = 1`) when unfiltered.
+    pub fn reorder_selected(&mut self, delta: isize) -> bool {
+        if !self.query.text().trim().is_empty() || self.items.len() < 2 {
+            return false;
+        }
+        let target = (self.selected as isize + delta).clamp(0, (self.items.len() - 1) as isize) as usize;
+        if target == self.selected {
+            return false;
+        }
+        self.items.swap(self.selected, target);
+        self.selected = target;
+        self.filtered = (0..self.items.len()).collect();
+        true
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<ScopedModelsAction> {
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            return SelectorOutcome::Closed;
+        }
+        if key.is_ctrl('s') || (key.code == KeyCode::Enter && key.modifiers.is_empty()) {
+            return SelectorOutcome::Action(ScopedModelsAction::Save {
+                models: self.enabled_models(),
+            });
+        }
+        if key.is_ctrl('p') {
+            self.toggle_provider_group();
+            return SelectorOutcome::Handled;
+        }
+        if (key.modifiers.alt || key.modifiers.shift) && key.code == KeyCode::Up {
+            self.reorder_selected(-1);
+            return SelectorOutcome::Handled;
+        }
+        if (key.modifiers.alt || key.modifiers.shift) && key.code == KeyCode::Down {
+            self.reorder_selected(1);
+            return SelectorOutcome::Handled;
+        }
+        if key.is_plain_char(' ') {
+            self.toggle_current();
+            return SelectorOutcome::Handled;
+        }
+        if move_list_selection(key, self.filtered.len(), &mut self.selected, 10) {
+            return SelectorOutcome::Handled;
+        }
+        if self.query.handle_key(key) {
+            self.refilter();
+            return SelectorOutcome::Handled;
+        }
+        SelectorOutcome::Ignored
+    }
+
+    pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
+        let modal = self.modal_rect(area);
+        let inner = draw_panel_box(
+            buf,
+            modal,
+            "Scoped Models",
+            Some("Space toggle · Ctrl+P group · Alt+↑↓ reorder · Ctrl+S save"),
+            theme,
+        );
+        if inner.is_empty() {
+            return;
+        }
+        let text_s = theme.fg(ThemeToken::Text);
+        let sel_bg = theme.color(ThemeToken::SelectedBg);
+        paint_clipped(buf, inner.x, inner.y, inner.width, &format!("> {}", self.query.display_text()), text_s);
+        if inner.height < 2 {
+            return;
+        }
+        let list_y = inner.y + 1;
+        let list_h = usize::from(inner.height.saturating_sub(1));
+        self.scroll = scroll_window(self.filtered.len(), self.selected, list_h, self.scroll);
+        for dy in 0..list_h {
+            let idx = self.scroll + dy;
+            let Some(&item_idx) = self.filtered.get(idx) else {
+                break;
+            };
+            let item = &self.items[item_idx];
+            let y = list_y + dy as u16;
+            let check = if item.enabled { "[x]" } else { "[ ]" };
+            let line = format!("{check} {} / {}", item.provider, item.model_id);
+            paint_selectable_row(
+                buf,
+                Rect::new(inner.x, y, inner.width, 1),
+                &line,
+                idx == self.selected,
+                text_s,
+                sel_bg,
+            );
+        }
+    }
+}

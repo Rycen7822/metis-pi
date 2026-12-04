@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 use metis_tui_render::{
-    CellBuffer, MarkdownOptions, Rect, SanitizeMode, Style, Theme, ThemeToken, render_markdown,
-    sanitize_untrusted, truncate_to_width,
+    CellBuffer, MarkdownOptions, Rect, SanitizeMode, Theme, ThemeToken, render_markdown,
+    sanitize_untrusted,
 };
 use metis_tui_visual::VisualMarkdownHooks;
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
 use crate::ui::{
     HitTarget, centered_rect, draw_panel_box, format_duration_ms, hit_test, paint_clipped,
+    paint_selectable_row, wrap_step,
 };
 
 pub const MAX_QUESTIONS: usize = 4;
@@ -283,6 +284,15 @@ impl QuestionnaireModal {
         self.closed
     }
 
+    /// Canonical screen footprint of this modal (collapsed bottom bar or centered panel).
+    pub fn modal_rect(&self, area: Rect) -> Rect {
+        if self.collapsed {
+            Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1)
+        } else {
+            centered_rect(area, area.width.min(104), area.height.min(28))
+        }
+    }
+
     /// Consume the one-shot terminal BEL (`\x07`) notification flag.
     pub fn take_bell_flag(&mut self) -> bool {
         std::mem::replace(&mut self.wants_bell, false)
@@ -347,18 +357,7 @@ impl QuestionnaireModal {
                 }
             }
             ExternalEditTarget::Notes { tab } => {
-                let trimmed = value.trim().to_string();
-                if trimmed.is_empty() {
-                    self.notes_by_tab.remove(&tab);
-                    if let Some(ans) = self.answers.get_mut(&tab) {
-                        ans.notes = None;
-                    }
-                } else {
-                    self.notes_by_tab.insert(tab, trimmed.clone());
-                    if let Some(ans) = self.answers.get_mut(&tab) {
-                        ans.notes = Some(trimmed.clone());
-                    }
-                }
+                let trimmed = self.set_tab_note(tab, &value);
                 if self.current_tab == tab {
                     self.notes_input.set_text(trimmed);
                 }
@@ -468,17 +467,12 @@ impl QuestionnaireModal {
             }
             if key.code == KeyCode::Tab && key.modifiers.is_empty() && self.total_tabs() > 1 {
                 self.save_inline_draft_and_persist();
-                self.switch_tab((self.current_tab + 1) % self.total_tabs());
+                self.switch_tab(wrap_step(self.current_tab, self.total_tabs(), 1));
                 return QuestionnaireOutcome::Handled;
             }
             if key.code == KeyCode::BackTab && self.total_tabs() > 1 {
                 self.save_inline_draft_and_persist();
-                let prev = if self.current_tab == 0 {
-                    self.total_tabs() - 1
-                } else {
-                    self.current_tab - 1
-                };
-                self.switch_tab(prev);
+                self.switch_tab(wrap_step(self.current_tab, self.total_tabs(), -1));
                 return QuestionnaireOutcome::Handled;
             }
             if key.code == KeyCode::Enter && key.modifiers.is_empty() {
@@ -501,30 +495,16 @@ impl QuestionnaireModal {
             self.open_notes_editor();
             return QuestionnaireOutcome::Handled;
         }
-        if key.code == KeyCode::Tab && key.modifiers.is_empty() && self.total_tabs() > 1 {
-            self.switch_tab((self.current_tab + 1) % self.total_tabs());
+        if ((key.code == KeyCode::Tab || key.code == KeyCode::Right) && key.modifiers.is_empty())
+            && self.total_tabs() > 1
+        {
+            self.switch_tab(wrap_step(self.current_tab, self.total_tabs(), 1));
             return QuestionnaireOutcome::Handled;
         }
-        if key.code == KeyCode::BackTab && self.total_tabs() > 1 {
-            let prev = if self.current_tab == 0 {
-                self.total_tabs() - 1
-            } else {
-                self.current_tab - 1
-            };
-            self.switch_tab(prev);
-            return QuestionnaireOutcome::Handled;
-        }
-        if key.code == KeyCode::Left && key.modifiers.is_empty() && self.total_tabs() > 1 {
-            let prev = if self.current_tab == 0 {
-                self.total_tabs() - 1
-            } else {
-                self.current_tab - 1
-            };
-            self.switch_tab(prev);
-            return QuestionnaireOutcome::Handled;
-        }
-        if key.code == KeyCode::Right && key.modifiers.is_empty() && self.total_tabs() > 1 {
-            self.switch_tab((self.current_tab + 1) % self.total_tabs());
+        if (key.code == KeyCode::BackTab || (key.code == KeyCode::Left && key.modifiers.is_empty()))
+            && self.total_tabs() > 1
+        {
+            self.switch_tab(wrap_step(self.current_tab, self.total_tabs(), -1));
             return QuestionnaireOutcome::Handled;
         }
         if key.code == KeyCode::Up && key.modifiers.is_empty() {
@@ -656,7 +636,7 @@ impl QuestionnaireModal {
             self.custom_drafts_by_tab
                 .insert(self.current_tab, self.inline_input.text().to_string());
         }
-        let next = ((self.option_index as isize + delta).rem_euclid(rows.len() as isize)) as usize;
+        let next = wrap_step(self.option_index, rows.len(), delta);
         self.option_index = next;
         self.preview_scroll = 0;
         self.input_mode = matches!(rows.get(next), Some(QuestionRowKind::Other));
@@ -827,12 +807,7 @@ impl QuestionnaireModal {
         }
         let draft = self.custom_draft_for(tab);
         self.inline_input.set_text(draft);
-        let note = self
-            .notes_by_tab
-            .get(&tab)
-            .cloned()
-            .or_else(|| self.answers.get(&tab).and_then(|a| a.notes.clone()))
-            .unwrap_or_default();
+        let note = self.current_tab_note(tab);
         self.notes_input.set_text(note);
     }
 
@@ -846,20 +821,16 @@ impl QuestionnaireModal {
         }
     }
 
-    fn open_notes_editor(&mut self) {
-        let note = self
-            .notes_by_tab
-            .get(&self.current_tab)
+    fn current_tab_note(&self, tab: usize) -> String {
+        self.notes_by_tab
+            .get(&tab)
             .cloned()
-            .or_else(|| self.answers.get(&self.current_tab).and_then(|a| a.notes.clone()))
-            .unwrap_or_default();
-        self.notes_input.set_text(note);
-        self.notes_visible = true;
+            .or_else(|| self.answers.get(&tab).and_then(|a| a.notes.clone()))
+            .unwrap_or_default()
     }
 
-    fn commit_notes_draft(&mut self) {
-        let tab = self.current_tab;
-        let trimmed = self.notes_input.text().trim().to_string();
+    fn set_tab_note(&mut self, tab: usize, value: &str) -> String {
+        let trimmed = value.trim().to_string();
         if trimmed.is_empty() {
             self.notes_by_tab.remove(&tab);
             if let Some(ans) = self.answers.get_mut(&tab) {
@@ -868,9 +839,21 @@ impl QuestionnaireModal {
         } else {
             self.notes_by_tab.insert(tab, trimmed.clone());
             if let Some(ans) = self.answers.get_mut(&tab) {
-                ans.notes = Some(trimmed);
+                ans.notes = Some(trimmed.clone());
             }
         }
+        trimmed
+    }
+
+    fn open_notes_editor(&mut self) {
+        let note = self.current_tab_note(self.current_tab);
+        self.notes_input.set_text(note);
+        self.notes_visible = true;
+    }
+
+    fn commit_notes_draft(&mut self) {
+        let text = self.notes_input.text().to_string();
+        self.set_tab_note(self.current_tab, &text);
     }
 
     fn build_result(&self, cancelled: bool, timed_out: bool) -> QuestionnaireResult {
@@ -913,15 +896,15 @@ impl QuestionnaireModal {
         if area.is_empty() {
             return;
         }
-        let dim = Style::new().fg(theme.color(ThemeToken::Dim));
-        let text_s = Style::new().fg(theme.color(ThemeToken::Text));
-        let accent = Style::new().fg(theme.color(ThemeToken::Accent)).bold();
+        let dim = theme.fg(ThemeToken::Dim);
+        let text_s = theme.fg(ThemeToken::Text);
+        let accent = theme.fg(ThemeToken::Accent).bold();
         let sel_bg = theme.color(ThemeToken::SelectedBg);
 
+        let modal = self.modal_rect(area);
         if self.collapsed {
-            let bar = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
             let bg = theme.color(ThemeToken::CustomMessageBg);
-            buf.fill_rect(bar, ' ', dim.bg(bg));
+            buf.fill_rect(modal, ' ', dim.bg(bg));
             let countdown = self
                 .remaining_skip_ms()
                 .map(|ms| format!(" · {} left", format_duration_ms(ms)))
@@ -931,12 +914,11 @@ impl QuestionnaireModal {
                 self.answers.len(),
                 self.params.questions.len(),
             );
-            paint_clipped(buf, bar.x, bar.y, bar.width, &line, dim.bg(bg));
-            self.hits.push(HitTarget::new(bar, ModalHit::ToggleCollapse));
+            paint_clipped(buf, modal.x, modal.y, modal.width, &line, dim.bg(bg));
+            self.hits.push(HitTarget::new(modal, ModalHit::ToggleCollapse));
             return;
         }
 
-        let modal = centered_rect(area, area.width.min(104), area.height.min(28));
         let right_badge = self.remaining_skip_ms().map_or_else(
             || "Ctrl+] hide · Esc cancel".to_string(),
             |ms| format!("{} left · Ctrl+] hide", format_duration_ms(ms)),
@@ -1027,10 +1009,6 @@ impl QuestionnaireModal {
                 break;
             }
             let is_sel = row_idx == self.option_index;
-            let st = if is_sel { text_s.bg(sel_bg).bold() } else { text_s };
-            if is_sel {
-                buf.fill_rect(Rect::new(options_rect.x, oy, options_rect.width, 1), ' ', st);
-            }
             let cursor = if is_sel { "› " } else { "  " };
             let line = match *row_kind {
                 QuestionRowKind::Option(opt_i) => {
@@ -1056,11 +1034,9 @@ impl QuestionnaireModal {
                 }
                 QuestionRowKind::Next => format!("{cursor}[ {SENTINEL_NEXT} ]"),
             };
-            paint_clipped(buf, options_rect.x, oy, options_rect.width, &line, st);
-            self.hits.push(HitTarget::new(
-                Rect::new(options_rect.x, oy, options_rect.width, 1),
-                ModalHit::Row(row_idx),
-            ));
+            let row_rect = Rect::new(options_rect.x, oy, options_rect.width, 1);
+            paint_selectable_row(buf, row_rect, &line, is_sel, text_s, sel_bg);
+            self.hits.push(HitTarget::new(row_rect, ModalHit::Row(row_idx)));
             oy += 1;
 
             // Show option description on the line beneath when focused and space permits.
@@ -1081,7 +1057,7 @@ impl QuestionnaireModal {
             && !prect.is_empty()
         {
             if use_split_preview {
-                let border_s = Style::new().fg(theme.color(ThemeToken::BorderMuted));
+                let border_s = theme.fg(ThemeToken::BorderMuted);
                 for y in prect.y..prect.bottom() {
                     buf.set_cell(prect.x.saturating_sub(1), y, "│", 1, border_s, 0);
                 }
@@ -1118,14 +1094,8 @@ impl QuestionnaireModal {
             } else {
                 "Enter select"
             };
-            paint_clipped(
-                buf,
-                inner.x,
-                fy,
-                inner.width,
-                &truncate_to_width(&format!("{mode_hint} · {note_hint} · Tab switch"), usize::from(inner.width), "…"),
-                dim,
-            );
+            let footer_text = format!("{mode_hint} · {note_hint} · Tab switch");
+            paint_clipped(buf, inner.x, fy, inner.width, &footer_text, dim);
         }
     }
 
@@ -1133,10 +1103,10 @@ impl QuestionnaireModal {
         if area.is_empty() {
             return;
         }
-        let text_s = Style::new().fg(theme.color(ThemeToken::Text));
-        let dim = Style::new().fg(theme.color(ThemeToken::Dim));
-        let accent = Style::new().fg(theme.color(ThemeToken::Accent)).bold();
-        let warn = Style::new().fg(theme.color(ThemeToken::Warning));
+        let text_s = theme.fg(ThemeToken::Text);
+        let dim = theme.fg(ThemeToken::Dim);
+        let accent = theme.fg(ThemeToken::Accent).bold();
+        let warn = theme.fg(ThemeToken::Warning);
         let sel_bg = theme.color(ThemeToken::SelectedBg);
 
         let mut y = area.y;
@@ -1183,16 +1153,10 @@ impl QuestionnaireModal {
                 break;
             }
             let is_sel = ci == self.submit_choice_index;
-            let st = if is_sel { text_s.bg(sel_bg).bold() } else { text_s };
-            if is_sel {
-                buf.fill_rect(Rect::new(area.x, y, area.width, 1), ' ', st);
-            }
             let prefix = if is_sel { "› " } else { "  " };
-            paint_clipped(buf, area.x, y, area.width, &format!("{prefix}{label}"), st);
-            self.hits.push(HitTarget::new(
-                Rect::new(area.x, y, area.width, 1),
-                ModalHit::SubmitChoice(ci),
-            ));
+            let row_rect = Rect::new(area.x, y, area.width, 1);
+            paint_selectable_row(buf, row_rect, &format!("{prefix}{label}"), is_sel, text_s, sel_bg);
+            self.hits.push(HitTarget::new(row_rect, ModalHit::SubmitChoice(ci)));
             y += 1;
         }
 

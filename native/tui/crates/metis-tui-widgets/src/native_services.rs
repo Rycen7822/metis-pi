@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, UNIX_EPOCH};
@@ -56,8 +56,8 @@ pub fn binary_version_tag(binary_path: &str) -> String {
     }
 }
 
-/// Deterministic endpoint hashing for `metis_serve_ipc` (testable across platforms).
-pub fn shared_serve_ipc_endpoint_for(
+fn shared_endpoint_for(
+    service: &str,
     version_tag: &str,
     is_windows: bool,
     xdg_runtime_dir: Option<&str>,
@@ -69,7 +69,7 @@ pub fn shared_serve_ipc_endpoint_for(
     if is_windows {
         let user = username.filter(|s| !s.is_empty()).unwrap_or("user");
         let user_hash = sha256_hex_prefix(user, 8);
-        return format!(r"\\.\pipe\metis-pi-serve-ipc-{user_hash}-{hash}");
+        return format!(r"\\.\pipe\metis-pi-{service}-{user_hash}-{hash}");
     }
     let base = match xdg_runtime_dir.filter(|s| !s.is_empty()) {
         Some(dir) => PathBuf::from(dir).join("metis-pi"),
@@ -78,9 +78,39 @@ pub fn shared_serve_ipc_endpoint_for(
             tmp_dir.join(format!("metis-pi-{suffix}"))
         }
     };
-    base.join(format!("serve-ipc-{hash}.sock"))
+    base.join(format!("{service}-{hash}.sock"))
         .to_string_lossy()
         .into_owned()
+}
+
+fn shared_endpoint_from_env(service: &str, binary_path: &str) -> String {
+    let tag = binary_version_tag(binary_path);
+    let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+    let user = std::env::var("USERNAME")
+        .ok()
+        .or_else(|| std::env::var("USER").ok());
+    let tmp = std::env::temp_dir();
+    shared_endpoint_for(
+        service,
+        &tag,
+        cfg!(windows),
+        xdg.as_deref(),
+        user.as_deref(),
+        current_uid(),
+        &tmp,
+    )
+}
+
+/// Deterministic endpoint hashing for `metis_serve_ipc` (testable across platforms).
+pub fn shared_serve_ipc_endpoint_for(
+    version_tag: &str,
+    is_windows: bool,
+    xdg_runtime_dir: Option<&str>,
+    username: Option<&str>,
+    uid: Option<u32>,
+    tmp_dir: &Path,
+) -> String {
+    shared_endpoint_for("serve-ipc", version_tag, is_windows, xdg_runtime_dir, username, uid, tmp_dir)
 }
 
 /// Deterministic endpoint hashing for `metis_search_daemon` (testable across platforms).
@@ -92,22 +122,7 @@ pub fn shared_search_daemon_endpoint_for(
     uid: Option<u32>,
     tmp_dir: &Path,
 ) -> String {
-    let hash = sha256_hex_prefix(version_tag, 12);
-    if is_windows {
-        let user = username.filter(|s| !s.is_empty()).unwrap_or("user");
-        let user_hash = sha256_hex_prefix(user, 8);
-        return format!(r"\\.\pipe\metis-pi-search-{user_hash}-{hash}");
-    }
-    let base = match xdg_runtime_dir.filter(|s| !s.is_empty()) {
-        Some(dir) => PathBuf::from(dir).join("metis-pi"),
-        None => {
-            let suffix = uid.map_or_else(|| "user".to_string(), |u| u.to_string());
-            tmp_dir.join(format!("metis-pi-{suffix}"))
-        }
-    };
-    base.join(format!("search-{hash}.sock"))
-        .to_string_lossy()
-        .into_owned()
+    shared_endpoint_for("search", version_tag, is_windows, xdg_runtime_dir, username, uid, tmp_dir)
 }
 
 /// Compute the shared `metis_serve_ipc` endpoint for the current OS & user.
@@ -117,38 +132,12 @@ pub fn shared_serve_ipc_endpoint(binary_path: &str) -> Option<String> {
     {
         return None;
     }
-    let tag = binary_version_tag(binary_path);
-    let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
-    let user = std::env::var("USERNAME")
-        .ok()
-        .or_else(|| std::env::var("USER").ok());
-    let tmp = std::env::temp_dir();
-    Some(shared_serve_ipc_endpoint_for(
-        &tag,
-        cfg!(windows),
-        xdg.as_deref(),
-        user.as_deref(),
-        current_uid(),
-        &tmp,
-    ))
+    Some(shared_endpoint_from_env("serve-ipc", binary_path))
 }
 
 /// Compute the shared `metis_search_daemon` endpoint for the current OS & user.
 pub fn shared_search_daemon_endpoint(binary_path: &str) -> String {
-    let tag = binary_version_tag(binary_path);
-    let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
-    let user = std::env::var("USERNAME")
-        .ok()
-        .or_else(|| std::env::var("USER").ok());
-    let tmp = std::env::temp_dir();
-    shared_search_daemon_endpoint_for(
-        &tag,
-        cfg!(windows),
-        xdg.as_deref(),
-        user.as_deref(),
-        current_uid(),
-        &tmp,
-    )
+    shared_endpoint_from_env("search", binary_path)
 }
 
 #[cfg(unix)]
@@ -399,6 +388,15 @@ fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<
     String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+fn write_ndjson_line(writer: &mut impl Write, payload: &Value) -> Result<(), String> {
+    let mut wire = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+    wire.push('\n');
+    writer
+        .write_all(wire.as_bytes())
+        .and_then(|()| writer.flush())
+        .map_err(|e| e.to_string())
+}
+
 /// Perform a single `git_changes` JSON-NDJSON round-trip over `endpoint` (called on worker thread).
 pub fn fetch_git_changes_once(
     endpoint: &str,
@@ -419,13 +417,8 @@ pub fn fetch_git_changes_once(
         "root": root.to_string_lossy(),
         "env": env_map,
     });
-    let mut wire = match serde_json::to_string(&req) {
-        Ok(s) => s,
-        Err(e) => return ServiceOutcome::Unavailable(e.to_string()),
-    };
-    wire.push('\n');
-    if let Err(e) = stream.write_all(wire.as_bytes()).and_then(|()| stream.flush()) {
-        return ServiceOutcome::Unavailable(e.to_string());
+    if let Err(e) = write_ndjson_line(&mut stream, &req) {
+        return ServiceOutcome::Unavailable(e);
     }
     let mut reader = BufReader::new(stream);
     let line = match read_bounded_line(&mut reader, MAX_RESPONSE_LINE_BYTES) {
@@ -458,37 +451,39 @@ pub fn fetch_git_changes_once(
     }
 }
 
-/// Non-blocking coalescing client for `metis_serve_ipc` git summary queries.
-pub struct ServeIpcClient {
-    slot: Arc<(Mutex<Option<PathBuf>>, Condvar)>,
+/// Latest-wins non-blocking background worker with clean shutdown on `Drop`.
+struct CoalescingWorker<Req: Send + 'static, Res: Send + 'static> {
+    slot: Arc<(Mutex<Option<Req>>, Condvar)>,
     stop: Arc<AtomicBool>,
-    rx: mpsc::Receiver<ServiceOutcome<GitChangeSummary>>,
+    rx: mpsc::Receiver<Res>,
     worker: Option<JoinHandle<()>>,
 }
 
-impl ServeIpcClient {
-    pub fn new(endpoint: String) -> Self {
-        Self::with_timeout(endpoint, DEFAULT_IO_TIMEOUT)
-    }
-
-    pub fn with_timeout(endpoint: String, timeout: Duration) -> Self {
-        let slot = Arc::new((Mutex::new(None::<PathBuf>), Condvar::new()));
+impl<Req: Send + 'static, Res: Send + 'static> CoalescingWorker<Req, Res> {
+    fn spawn<S, F, C>(thread_name: &str, init_state: impl FnOnce() -> S + Send + 'static, mut handle: F, on_exit: C) -> Self
+    where
+        F: FnMut(&mut S, Req) -> Res + Send + 'static,
+        C: FnOnce(&mut S) + Send + 'static,
+    {
+        let slot = Arc::new((Mutex::new(None::<Req>), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let slot_bg = Arc::clone(&slot);
         let stop_bg = Arc::clone(&stop);
 
         let worker = thread::Builder::new()
-            .name("metis-serve-ipc-client".to_string())
+            .name(thread_name.to_string())
             .spawn(move || {
+                let mut state = init_state();
                 while !stop_bg.load(Ordering::Relaxed) {
-                    let cwd = {
+                    let req = {
                         let (lock, cvar) = &*slot_bg;
                         let Ok(mut guard) = lock.lock() else {
                             break;
                         };
                         while guard.is_none() && !stop_bg.load(Ordering::Relaxed) {
                             let Ok(g) = cvar.wait(guard) else {
+                                on_exit(&mut state);
                                 return;
                             };
                             guard = g;
@@ -498,30 +493,29 @@ impl ServeIpcClient {
                         }
                         guard.take()
                     };
-                    if let Some(path) = cwd {
-                        let outcome = fetch_git_changes_once(&endpoint, &path, timeout);
-                        if tx.send(outcome).is_err() {
+                    if let Some(item) = req {
+                        let res = handle(&mut state, item);
+                        if tx.send(res).is_err() {
                             break;
                         }
                     }
                 }
+                on_exit(&mut state);
             })
             .ok();
 
         Self { slot, stop, rx, worker }
     }
 
-    /// Schedule a non-blocking git summary refresh for `cwd` (latest-wins coalescing).
-    pub fn request_git_changes(&self, cwd: PathBuf) {
+    fn enqueue(&self, req: Req) {
         let (lock, cvar) = &*self.slot;
         if let Ok(mut guard) = lock.lock() {
-            *guard = Some(cwd);
+            *guard = Some(req);
             cvar.notify_one();
         }
     }
 
-    /// Non-blocking poll for the latest completed git summary (drains stale updates).
-    pub fn poll_git_changes(&self) -> Option<ServiceOutcome<GitChangeSummary>> {
+    fn poll_latest(&self) -> Option<Res> {
         let mut latest = None;
         while let Ok(item) = self.rx.try_recv() {
             latest = Some(item);
@@ -530,7 +524,7 @@ impl ServeIpcClient {
     }
 }
 
-impl Drop for ServeIpcClient {
+impl<Req: Send + 'static, Res: Send + 'static> Drop for CoalescingWorker<Req, Res> {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         let (lock, cvar) = &*self.slot;
@@ -541,6 +535,37 @@ impl Drop for ServeIpcClient {
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// Non-blocking coalescing client for `metis_serve_ipc` git summary queries.
+pub struct ServeIpcClient {
+    worker: CoalescingWorker<PathBuf, ServiceOutcome<GitChangeSummary>>,
+}
+
+impl ServeIpcClient {
+    pub fn new(endpoint: String) -> Self {
+        Self::with_timeout(endpoint, DEFAULT_IO_TIMEOUT)
+    }
+
+    pub fn with_timeout(endpoint: String, timeout: Duration) -> Self {
+        let worker = CoalescingWorker::spawn(
+            "metis-serve-ipc-client",
+            || (),
+            move |(), path: PathBuf| fetch_git_changes_once(&endpoint, &path, timeout),
+            |()| {},
+        );
+        Self { worker }
+    }
+
+    /// Schedule a non-blocking git summary refresh for `cwd` (latest-wins coalescing).
+    pub fn request_git_changes(&self, cwd: PathBuf) {
+        self.worker.enqueue(cwd);
+    }
+
+    /// Non-blocking poll for the latest completed git summary (drains stale updates).
+    pub fn poll_git_changes(&self) -> Option<ServiceOutcome<GitChangeSummary>> {
+        self.worker.poll_latest()
     }
 }
 
@@ -554,11 +579,8 @@ struct SearchJob {
 
 /// Non-blocking coalescing client for `metis_search_daemon` instant `@` file autocomplete.
 pub struct SearchDaemonClient {
-    slot: Arc<(Mutex<Option<SearchJob>>, Condvar)>,
-    stop: Arc<AtomicBool>,
-    rx: mpsc::Receiver<ServiceOutcome<FileAutocompleteResult>>,
-    next_gen: Mutex<u64>,
-    worker: Option<JoinHandle<()>>,
+    worker: CoalescingWorker<SearchJob, ServiceOutcome<FileAutocompleteResult>>,
+    next_gen: AtomicU64,
 }
 
 impl SearchDaemonClient {
@@ -567,99 +589,34 @@ impl SearchDaemonClient {
     }
 
     pub fn with_timeout(endpoint: String, timeout: Duration) -> Self {
-        let slot = Arc::new((Mutex::new(None::<SearchJob>), Condvar::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::channel();
-        let slot_bg = Arc::clone(&slot);
-        let stop_bg = Arc::clone(&stop);
-
-        let worker = thread::Builder::new()
-            .name("metis-search-daemon-client".to_string())
-            .spawn(move || {
-                let mut conn = SearchWorkerConn::new(endpoint, timeout);
-                while !stop_bg.load(Ordering::Relaxed) {
-                    let job = {
-                        let (lock, cvar) = &*slot_bg;
-                        let Ok(mut guard) = lock.lock() else {
-                            break;
-                        };
-                        while guard.is_none() && !stop_bg.load(Ordering::Relaxed) {
-                            let Ok(g) = cvar.wait(guard) else {
-                                return;
-                            };
-                            guard = g;
-                        }
-                        if stop_bg.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        guard.take()
-                    };
-                    if let Some(j) = job {
-                        let outcome = conn.query_files(&j);
-                        if tx.send(outcome).is_err() {
-                            break;
-                        }
-                    }
-                }
-                conn.destroy_handle();
-            })
-            .ok();
-
+        let worker = CoalescingWorker::spawn(
+            "metis-search-daemon-client",
+            move || SearchWorkerConn::new(endpoint, timeout),
+            |conn, job| conn.query_files(&job),
+            SearchWorkerConn::destroy_handle,
+        );
         Self {
-            slot,
-            stop,
-            rx,
-            next_gen: Mutex::new(1),
             worker,
+            next_gen: AtomicU64::new(1),
         }
     }
 
     /// Enqueue an asynchronous `@` fuzzy file search (never blocks; supersedes older unstarted query).
     /// Returns the monotonic generation number for stale-result filtering.
     pub fn request_file_search(&self, base_path: PathBuf, query: String, limit: u32) -> u64 {
-        let generation = self
-            .next_gen
-            .lock()
-            .map(|mut g| {
-                let cur = *g;
-                *g = cur.saturating_add(1);
-                cur
-            })
-            .unwrap_or(0);
-        let (lock, cvar) = &*self.slot;
-        if let Ok(mut guard) = lock.lock() {
-            *guard = Some(SearchJob {
-                generation,
-                base_path,
-                query,
-                limit: limit.clamp(1, 200),
-            });
-            cvar.notify_one();
-        }
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
+        self.worker.enqueue(SearchJob {
+            generation,
+            base_path,
+            query,
+            limit: limit.clamp(1, 200),
+        });
         generation
     }
 
     /// Non-blocking poll for the latest completed autocomplete result.
     pub fn poll_file_search(&self) -> Option<ServiceOutcome<FileAutocompleteResult>> {
-        let mut latest = None;
-        while let Ok(item) = self.rx.try_recv() {
-            latest = Some(item);
-        }
-        latest
-    }
-}
-
-impl Drop for SearchDaemonClient {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let (lock, cvar) = &*self.slot;
-        if let Ok(mut guard) = lock.lock() {
-            *guard = None;
-            cvar.notify_all();
-        }
-        if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
-        }
+        self.worker.poll_latest()
     }
 }
 
@@ -701,15 +658,12 @@ impl SearchWorkerConn {
         }
         let id = self.next_id();
         let req = json!({ "request_id": id, "op": op, "params": params });
-        let mut line = serde_json::to_string(&req).map_err(|e| e.to_string())?;
-        line.push('\n');
-
         let Some(reader) = self.reader.as_mut() else {
             return Err("metis_search_daemon disconnected".to_string());
         };
-        if let Err(e) = reader.get_mut().write_all(line.as_bytes()).and_then(|()| reader.get_mut().flush()) {
+        if let Err(e) = write_ndjson_line(reader.get_mut(), &req) {
             self.reset();
-            return Err(e.to_string());
+            return Err(e);
         }
         let resp_line = match read_bounded_line(reader, MAX_RESPONSE_LINE_BYTES) {
             Ok(l) => l,
