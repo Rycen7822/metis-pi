@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { sdkPatchCount, sdkUpstreamCommit, sdkVersion } from "../../src/pi-sdk/artifact.mjs";
+import { encodeJsonLine, WireStreamDecoder } from "../../src/tui-host/entry.ts";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const codingAgentDir = path.join(repoRoot, "node_modules", "@earendil-works", "pi-coding-agent");
@@ -99,6 +101,120 @@ test("runtime import of @earendil-works/pi-coding-agent/{headless,native-host} n
 		encoding: "utf8",
 	});
 	assert.equal(output.trim(), "HEADLESS_ZERO_PI_TUI_OK");
+});
+
+test("bundled metis-tui-host.mjs boots real Pi native-host runtime over IPC with zero pi-tui loaded", async (t) => {
+	const hostBundle = path.join(repoRoot, "src", "tui-host", "dist", "metis-tui-host.mjs");
+	assert.ok(existsSync(hostBundle), "Run npm run build:tui-host to materialize src/tui-host/dist/metis-tui-host.mjs");
+
+	const tempRoot = mkdtempSync(path.join(os.tmpdir(), "metis-host-bundle-e2e-"));
+	t.after(() => rmSync(tempRoot, { recursive: true, force: true }));
+	const agentDir = path.join(tempRoot, "agent");
+	const cwd = path.join(tempRoot, "workspace");
+	mkdirSync(agentDir, { recursive: true });
+	mkdirSync(cwd, { recursive: true });
+	const endpoint =
+		process.platform === "win32"
+			? `\\\\.\\pipe\\metis-host-bundle-${process.pid}-${Date.now()}`
+			: path.join(tempRoot, "host.sock");
+
+	const hookSource = `
+		export async function resolve(specifier, context, nextResolve) {
+			if (specifier === "@earendil-works/pi-tui" || specifier.startsWith("@earendil-works/pi-tui/") ||
+				specifier.includes("modes/interactive")) {
+				throw new Error("FORBIDDEN_PI_TUI_LOAD: " + specifier + " from " + (context.parentURL ?? "<root>"));
+			}
+			return nextResolve(specifier, context);
+		}
+	`;
+	const preload = "data:text/javascript," + encodeURIComponent(
+		`import { register } from "node:module"; register(${JSON.stringify("data:text/javascript," + encodeURIComponent(hookSource))});`,
+	);
+	const child = spawn(
+		process.execPath,
+		[
+			`--import=${preload}`,
+			hostBundle,
+			process.platform === "win32" ? "--pipe" : "--socket",
+			endpoint,
+			"--release",
+			"test-bundle",
+			"--",
+			"--agent-dir",
+			agentDir,
+			"--no-session",
+			"--no-extensions",
+			"--no-skills",
+			"--no-prompt-templates",
+			"--offline",
+		],
+		{ cwd, stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, PI_CODING_AGENT_DIR: agentDir } },
+	);
+	let stderr = "";
+	child.stderr.on("data", (d) => { stderr += d.toString(); });
+	t.after(() => { if (child.exitCode === null) child.kill("SIGTERM"); });
+
+	const socket = await new Promise((resolve, reject) => {
+		const deadline = Date.now() + 8000;
+		const attempt = () => {
+			if (child.exitCode !== null) {
+				reject(new Error(`metis-tui-host exited early (${child.exitCode}): ${stderr}`));
+				return;
+			}
+			const sock = net.createConnection(endpoint);
+			sock.once("connect", () => resolve(sock));
+			sock.once("error", () => {
+				sock.destroy();
+				if (Date.now() >= deadline) reject(new Error(`Timed out connecting to metis-tui-host: ${stderr}`));
+				else setTimeout(attempt, 30);
+			});
+		};
+		attempt();
+	});
+	t.after(() => socket.destroy());
+
+	const decoder = new WireStreamDecoder();
+	const received = [];
+	const waiters = [];
+	socket.on("data", (chunk) => {
+		for (const frame of decoder.push(chunk)) {
+			if (frame.kind !== "json") continue;
+			received.push(frame.envelope);
+			while (waiters.length > 0) waiters.shift()();
+		}
+	});
+	const waitForType = async (type, timeoutMs = 8000) => {
+		const deadline = Date.now() + timeoutMs;
+		for (;;) {
+			const match = received.find((e) => e.type === type);
+			if (match) return match;
+			if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${type}; got=${received.map((e) => e.type)}; stderr=${stderr}`);
+			await new Promise((r) => {
+				const timer = setTimeout(r, 100);
+				waiters.push(() => { clearTimeout(timer); r(); });
+			});
+		}
+	};
+
+	socket.write(encodeJsonLine({
+		v: 1,
+		lane: "control",
+		id: "h1",
+		type: "hello",
+		payload: { major: 1, minor: 0, release: "test-bundle", clientName: "headless-test", capabilities: ["dialogs", "views"] },
+	}));
+	const negotiated = await waitForType("negotiated");
+	assert.equal(negotiated.payload.mode, "native-ui");
+	const ready = await waitForType("host.ready");
+	assert.equal(typeof ready.payload.snapshot.sessionId, "string");
+
+	child.stdin.end();
+	const exitCode = await new Promise((resolve) => {
+		if (child.exitCode !== null) resolve(child.exitCode);
+		else child.once("exit", (code) => resolve(code));
+	});
+	assert.equal(exitCode, 0, `metis-tui-host should exit cleanly on stdin EOF; stderr=${stderr}`);
+	assert.equal(stderr.includes("FORBIDDEN_PI_TUI_LOAD"), false, stderr);
 });
 
 test("all 32 Pi 1.8.0 patches replay cleanly on pinned upstream source with zero headless pi-tui imports", (t) => {

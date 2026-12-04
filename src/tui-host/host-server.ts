@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { type HistorySessionSource, HistoryViewService } from "./history-view.ts";
+import { MetisBridgeRegistry } from "./metis-bridges/registry.ts";
 import {
 	METIS_BRIDGE_REGISTRY_SYMBOL,
-	MetisBridgeRegistry,
 	acquireNativeUiHostLease,
 	type MetisBridge,
-} from "./metis-bridges/index.ts";
+} from "./metis-bridges/types.ts";
 import {
 	NATIVE_UI_CAPABILITIES,
 	type NativeExtensionUIContext,
