@@ -34,7 +34,7 @@ test("directory cursors round-trip UTF-8 across pages and invalidate when the di
   const first = (await f.run({ maxBytes })).details;
   const savedCursor = first.nextCursor;
   assert.ok(savedCursor);
-  f.indexer.reconstructFromSession(f.ctx);
+  await f.indexer.reconstructFromSessionAsync(f.ctx, () => {});
 
   let cursor = savedCursor;
   let text = first.results[0].text;
@@ -55,7 +55,7 @@ test("directory cursors round-trip UTF-8 across pages and invalidate when the di
   assert.ok(rows.every(row => row.argsPreview === JSON.stringify(args).slice(0, 256)));
 
   f.ctx.sessionManager.appendCustomEntry("context-prune-index", { toolCalls: [record("late", "output")] });
-  f.indexer.reconstructFromSession(f.ctx);
+  await f.indexer.reconstructFromSessionAsync(f.ctx, () => {});
   await assert.rejects(f.run({ cursor: savedCursor, maxBytes }), /no longer matches/);
 });
 
@@ -93,13 +93,13 @@ test("cursor survives index reconstruction, rejects another session/branch and h
   const first = await f.run({ toolCallIds: ["original"], maxBytes: 2048 });
   const cursor = first.details.nextCursor;
   assert.ok(cursor);
-  f.indexer.reconstructFromSession(f.ctx);
+  await f.indexer.reconstructFromSessionAsync(f.ctx, () => {});
   const next = await f.run({ toolCallIds: ["original"], maxBytes: 2048, cursor });
   assert.equal(next.details.results[0].offsetBytes, Buffer.byteLength(first.details.results[0].text));
   const other = queryFixture([record("original", "large😀".repeat(5000))]);
   await assert.rejects(other.run({ toolCallIds: ["original"], cursor }), /no longer matches/);
   f.ctx.sessionManager.branch(f.origin);
-  f.indexer.reconstructFromSession(f.ctx);
+  await f.indexer.reconstructFromSessionAsync(f.ctx, () => {});
   await assert.rejects(f.run({ toolCallIds: ["original"], cursor }), /no longer matches/);
   await assert.rejects(f.run({ toolCallIds: ["original"], cursor: "garbage" }), /Invalid recall cursor/);
   await assert.rejects(f.run({ toolCallIds: ["original"] }, AbortSignal.abort()), /abort/i);
@@ -111,10 +111,9 @@ test("legacy records, persisted short refs and dedup aliases remain recoverable 
   const f = queryFixture([legacy, record("same", "FIRST_BODY", 3), record("same", "SECOND_BODY", 5)]);
   const refs = [{ shortId: "t1", toolCallId: "same", resultTimestamp: 3 }, { shortId: "t2", toolCallId: "same", resultTimestamp: 5 }];
   f.ctx.sessionManager.appendCustomEntry("context-prune-index", { toolCalls: [], backfilled: true, refs });
-  f.indexer.registerSummaryRefs(refs);
-  f.indexer.registerDuplicate("duplicate@8", "same@3", (type, data) => f.ctx.sessionManager.appendCustomEntry(type, data));
+  await f.indexer.registerDuplicate("duplicate@8", "same@3", (type, data) => f.ctx.sessionManager.appendCustomEntry(type, data));
   f.ctx.sessionManager.appendCompaction("capacity summary", f.origin, 1000);
-  f.indexer.reconstructFromSession(f.ctx);
+  await f.indexer.reconstructFromSessionAsync(f.ctx, () => {});
   const body = (await f.run({ toolCallIds: ["legacy", "t1", "t2", "duplicate@8"] })).details;
   assert.deepEqual(body.results.map((page) => page.text), ["LEGACY_BODY", "FIRST_BODY", "SECOND_BODY", "FIRST_BODY"]);
   assert.equal(body.results[0].occurrence, "legacy");
@@ -128,7 +127,7 @@ test("recovery grace preserves the returned page without reintroducing the sourc
   const page = response.content[0].text;
   const recovery = record("query", page, 9, { toolName: "context_tree_query", args: { toolCallIds: ["raw"] } });
   f.ctx.sessionManager.appendCustomEntry("context-prune-index", { toolCalls: [recovery] });
-  f.indexer.reconstructFromSession(f.ctx);
+  await f.indexer.reconstructFromSessionAsync(f.ctx, () => {});
   const model = modelNamed("gpt-6-astra");
   const messages = [
     { role: "user", content: "inspect", timestamp: 1 },
@@ -137,7 +136,7 @@ test("recovery grace preserves the returned page without reintroducing the sourc
     assistantToolCall(model, "query", "context_tree_query"),
     toolResult("query", "context_tree_query", page, 9),
   ];
-  const projected = pruneMessages(messages, f.indexer, undefined, undefined, undefined, 3).messages;
+  const projected = (await pruneMessages(messages, f.indexer, undefined, undefined, undefined, 3)).messages;
   assert.ok(projected.find((m) => m.toolCallId === "raw").content[0].text.length < 1000);
   assert.equal(projected.find((m) => m.toolCallId === "query").content[0].text, page);
 });
@@ -146,10 +145,10 @@ test("duplicate body recall keeps each command, status, timestamp and short ref 
   const first = record("first", "same output", 3, { toolName: "bash", args: { command: "test-a" } });
   const second = record("second", "same output", 8, { toolName: "bash", args: { command: "test-b" }, isError: true });
   const f = queryFixture([first]);
-  f.indexer.registerDuplicate("second@8", "first@3", (type, data) => f.ctx.sessionManager.appendCustomEntry(type, data), second);
-  const ref = f.indexer.getShortRefForToolCallId("second@8");
-  f.indexer.reconstructFromSession(f.ctx);
-  assert.deepEqual(f.indexer.getRecord(ref), second);
+  await f.indexer.registerDuplicate("second@8", "first@3", (type, data) => f.ctx.sessionManager.appendCustomEntry(type, data), second);
+  const ref = (await f.indexer.getShortRefForToolCallId("second@8"));
+  await f.indexer.reconstructFromSessionAsync(f.ctx, () => {});
+  assert.deepEqual((await f.indexer.getRecord(ref)), second);
   const page = (await f.run({ toolCallIds: [ref] })).details.results[0];
   assert.equal(page.status, "ERROR");
   assert.deepEqual(JSON.parse(page.argsPreview), { command: "test-b" });
@@ -165,14 +164,14 @@ test("legacy alias without its source reports unknown metadata and is not pruned
     originalToolCallId: "first",
     originalResultTimestamp: 3,
   });
-  f.indexer.reconstructFromSession(f.ctx);
-  const own = f.indexer.getRecord("lost@8");
+  await f.indexer.reconstructFromSessionAsync(f.ctx, () => {});
+  const own = (await f.indexer.getRecord("lost@8"));
   assert.equal(own?.metadataUnavailable, true);
   const page = (await f.run({ toolCallIds: ["lost@8"] })).details.results[0];
   assert.equal(page.status, "UNKNOWN");
   assert.match(page.error, /not verified output/);
   const messages = [assistantToolCall(modelNamed("gpt-6-astra"), "lost", "read"), toolResult("lost", "read", "live source", 8)];
-  assert.equal(pruneMessages(messages, f.indexer).messages[1], messages[1]);
+  assert.equal((await pruneMessages(messages, f.indexer)).messages[1], messages[1]);
 });
 
 test("recall pages original arguments and branch-owned summaries with content-bound cursors", async () => {
@@ -216,7 +215,7 @@ test("recall pages original arguments and branch-owned summaries with content-bo
   await assert.rejects(query({ sourceEntryIds: [entry.id], ...params }), /Choose sourceEntryIds/);
 });
 
-test("summary readers preserve occurrence ownership, first-seen body order and legacy refs across reload", () => {
+test("summary readers preserve occurrence ownership, first-seen body order and legacy refs across reload", async () => {
   const { indexer, ctx } = queryFixture([]);
   const ref = (shortId, toolCallId, resultTimestamp) => ({ shortId, toolCallId, resultTimestamp });
   const first = ref("t1", "same", 3), second = ref("t2", "same", 5), outside = ref("t3", "outside", 9);
@@ -228,23 +227,22 @@ test("summary readers preserve occurrence ownership, first-seen body order and l
     ["LEGACY", { toolCallIds: ["legacy"] }],
   ]) ctx.sessionManager.appendCustomMessageEntry("context-prune-summary", content, false, details);
 
-  const checkReaders = () => {
-    assert.equal(indexer.hasPerBatchSummaryCoveringAny([]), false);
-    assert.equal(indexer.hasPerBatchSummaryCoveringAny(["same@3"]), true);
-    assert.equal(indexer.hasPerBatchSummaryCoveringAny(["same@5"]), true);
-    assert.equal(indexer.hasPerBatchSummaryCoveringAny(["same"]), false, "a bare id is not an occurrence wildcard");
-    assert.deepEqual(indexer.getPerBatchSummariesForToolCallIds(["same@3", "same@5"]), ["EARLY", "LATE", "MIXED"]);
-    assert.deepEqual(indexer.getPerBatchSummariesForToolCallIds(["same@5"]), ["EARLY"]);
-    assert.equal(indexer.getPerBatchSummaryTextForToolCallIds(["same@3"]), "EARLY\n\nLATE\n\nMIXED");
-    assert.equal(indexer.getOwnedSummaryText(["same@3"]), null, "a mixed semantic summary cannot be split by refs");
-    assert.equal(indexer.getOwnedSummaryText(["same@5"]), "EARLY");
-    assert.equal(indexer.getOwnedSummaryText(["same@3", "outside@9"]), "EARLY\n\nLATE\n\nMIXED");
-    assert.equal(indexer.getOwnedSummaryText(["legacy"]), "LEGACY");
-    assert.deepEqual(indexer.getPerBatchSummariesForToolCallIds([]), []);
-    assert.equal(indexer.getOwnedSummaryText(["absent"]), "");
+  const checkReaders = async () => {
+    assert.equal((await indexer.hasPerBatchSummaryCoveringAny([])), false);
+    assert.equal((await indexer.hasPerBatchSummaryCoveringAny(["same@3"])), true);
+    assert.equal((await indexer.hasPerBatchSummaryCoveringAny(["same@5"])), true);
+    assert.equal((await indexer.hasPerBatchSummaryCoveringAny(["same"])), false, "a bare id is not an occurrence wildcard");
+    assert.deepEqual((await indexer.getPerBatchSummariesForToolCallIds(["same@3", "same@5"])), ["EARLY", "LATE", "MIXED"]);
+    assert.deepEqual((await indexer.getPerBatchSummariesForToolCallIds(["same@5"])), ["EARLY"]);
+    assert.equal((await indexer.getPerBatchSummaryTextForToolCallIds(["same@3"])), "EARLY\n\nLATE\n\nMIXED");
+    assert.equal((await indexer.getOwnedSummaryText(["same@3"])), null, "a mixed semantic summary cannot be split by refs");
+    assert.equal((await indexer.getOwnedSummaryText(["same@5"])), "EARLY");
+    assert.equal((await indexer.getOwnedSummaryText(["same@3", "outside@9"])), "EARLY\n\nLATE\n\nMIXED");
+    assert.equal((await indexer.getOwnedSummaryText(["legacy"])), "LEGACY");
+    assert.deepEqual((await indexer.getPerBatchSummariesForToolCallIds([])), []);
+    assert.equal((await indexer.getOwnedSummaryText(["absent"])), "");
   };
-  indexer.syncSummaryEntries(ctx);
-  checkReaders();
-  indexer.reconstructFromSession(ctx);
-  checkReaders();
+  await checkReaders();
+  await indexer.reconstructFromSessionAsync(ctx, () => {});
+  await checkReaders();
 });

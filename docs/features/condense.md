@@ -91,6 +91,8 @@ text(await tools.context_tree_query({ toolCallIds: ["t12"], maxBytes: 8192 }));
 
 归档存放在会话旁的 `<sessionId>-blobs/`。移动、备份或清理会话时请同时处理；归档生命周期独立于压缩。
 
+每个 Pi 进程的 Condense 索引由专用 Rust 子进程持有。它从会话日志读取活跃分支，正常追加只读取新增记录。Pi 按需查索引或归档页，不再加载整份索引。切换会话释放旧索引，退出时子进程也会退出。索引不可用时不会用旧分支的记录替换原文；仍可通过 `sourceEntryIds` 查当前分支可读取的原始会话记录。
+
 ## 空闲整段压缩（OCC）
 
 同时开启 `contextPrune.enabled` 和 `opportunisticCompaction`，才会在回复已交付且工具空闲时尝试 OCC。每次用户任务或 Goal 续跑最多尝试一次。Pi 自动压缩开启时，OCC 在有效压缩阈值的 60% 开始等待，达到 72% 可就绪，低于 52% 退出等待，达到 90% 交给 Pi 自动压缩。实际执行还取决于工作增长、费用和可释放容量。

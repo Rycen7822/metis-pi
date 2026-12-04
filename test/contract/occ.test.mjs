@@ -283,18 +283,19 @@ for (const enabled of [false, true]) {
     await h.session.prompt("/pruner now");
     assert.ok(h.sm.getBranch().some(e => e.customType === "context-prune-summary"));
     assert.ok(!h.sm.getBranch().some(e => e.customType === "context-prune-chain"), "rolling window prevents automatic scheduling");
-    const project = () => {
+    const project = async () => {
       const request = { sessionId: h.sm.getSessionId(), api: h.session.model.api,
         messages: h.sm.buildSessionProjection().messages };
       h.eventBus.emit("metis:condense-project", request);
+      await request.pending;
       return request.messages;
     };
     const raw = h.sm.buildSessionProjection().messages;
     assert.ok(detectChains(raw).some(chain => findCompressibleRange(chain, raw)));
-    const before = project();
+    const before = await project();
     const callsBefore = h.calls.length;
     await h.session.prompt("/pruner compact");
-    const after = project();
+    const after = await project();
     assert.ok(h.sm.getBranch().some(e => e.customType === "context-prune-chain"));
     assert.ok(after.some(message => message.metisDerived?.kind === "condense-chain"));
     assert.equal(h.calls.length, callsBefore, "manual compaction reuses archived summaries without another model request");
@@ -308,14 +309,14 @@ for (const enabled of [false, true]) {
     assert.equal(reported, counts.before - counts.after, "do not recount the already-pruned archived outputs");
     assert.match(notice.message, /local incremental estimate/);
     await h.session.extensionRunner.emit({ type: "session_start" });
-    assert.deepEqual(project(), after, "committed manual ranges still project after runtime reload");
+    assert.deepEqual(await project(), after, "committed manual ranges still project after runtime reload");
     await h.session.prompt("/pruner off");
-    assert.ok(!project().some(message => message.metisDerived?.kind === "condense-chain"), "the global switch remains authoritative");
+    assert.ok(!(await project()).some(message => message.metisDerived?.kind === "condense-chain"), "the global switch remains authoritative");
     await h.session.prompt("/pruner on");
-    assert.deepEqual(project(), after);
+    assert.deepEqual(await project(), after);
     const source = h.sm.getBranch().find(e => e.message?.toolCallId === "evidence");
     h.sm.appendContextEdit(source.id, { content: [{ type: "text", text: "CORRECTED_MANUAL_EVIDENCE" }] });
-    assert.match(JSON.stringify(project()), /CORRECTED_MANUAL_EVIDENCE/, "a manual range cannot hide edited source evidence");
+    assert.match(JSON.stringify(await project()), /CORRECTED_MANUAL_EVIDENCE/, "a manual range cannot hide edited source evidence");
   });
 }
 
@@ -351,6 +352,7 @@ test("real SDK compacts consumed text groups inside one open task while preservi
   assert.ok(block, "old text groups become eligible without closing the active user task");
   const request = { sessionId: h.sm.getSessionId(), api: h.session.model.api, messages: raw };
   h.eventBus.emit("metis:condense-project", request);
+  await request.pending;
   for (const message of raw.filter(message => message.role === "assistant"
     && message.content.some(part => part.type === "text" && part.text.startsWith("Work checkpoint")))) {
     assert.ok(request.messages.some(projected => projected.role === "assistant"
@@ -1226,6 +1228,7 @@ test("near capacity retains pending evidence and leaves hard-capacity compaction
   const expected = structuredClone(raw);
   const request = { sessionId: h.sm.getSessionId(), api: h.session.model.api, messages: raw };
   h.eventBus.emit("metis:condense-project", request);
+  await request.pending;
   assert.deepEqual(request.messages, expected, "Native ownership preserves the model-facing evidence, not just its archive");
   await h.session.prompt("Continue without discarding pending evidence.");
   await h.session.waitForIdle();
@@ -1462,9 +1465,9 @@ for (const exhaustWait of [false, true])
     );
     t.after(() => occ.shutdown(ctx));
     occ.restore(ctx);
-    assert.equal(occ.deferLocal(ctx), false, "below 60% of the 400k native trigger");
+    assert.equal(await occ.deferLocal(ctx), false, "below 60% of the 400k native trigger");
     tokens = 240000;
-    assert.equal(occ.deferLocal(ctx), true, "wait at 240k, not 600k");
+    assert.equal(await occ.deferLocal(ctx), true, "wait at 240k, not 600k");
     for (let i = 0; i < (exhaustWait ? 3 : 1); i++) {
       hooks.get("turn_end")(
         {
@@ -1488,19 +1491,19 @@ for (const exhaustWait of [false, true])
         ctx,
       );
       tokens = 244964 + i * 1960;
-      occ.deferLocal(ctx);
+      await occ.deferLocal(ctx);
     }
     if (exhaustWait) {
-      assert.equal(occ.deferLocal(ctx), false, "expired waiting releases local summaries within the same request");
+      assert.equal(await occ.deferLocal(ctx), false, "expired waiting releases local summaries within the same request");
       occ.restore(ctx);
-      assert.equal(occ.deferLocal(ctx), false, "reload does not restart waiting below the readiness threshold");
+      assert.equal(await occ.deferLocal(ctx), false, "reload does not restart waiting below the readiness threshold");
     }
     tokens = 287999;
-    occ.deferLocal(ctx);
+    await occ.deferLocal(ctx);
     await hooks.get("agent_settled")({}, ctx);
     assert.equal(compactions, 0, "below 72% is not ready");
     tokens = 288000;
-    occ.deferLocal(ctx);
+    await occ.deferLocal(ctx);
     await hooks.get("agent_settled")({}, ctx);
     assert.equal(compactions, 1, "ready at 288k, not 720k");
     await hooks.get("agent_settled")({}, ctx);

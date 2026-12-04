@@ -2,6 +2,7 @@ mod bash_parse;
 mod bpe;
 mod condense_blob;
 mod condense_engine;
+mod condense_index;
 mod git_changes;
 mod git_exec;
 mod ipc;
@@ -19,11 +20,7 @@ use serde_json::{Value, json};
 
 use crate::bash_parse::BashParser;
 use crate::bpe::{BpeService, TokenCompareRequest, TokenCountRequest};
-use crate::condense_engine::{
-    CondenseCloseSessionRequest, CondenseDedupLookupRequest, CondenseEngine,
-    CondensePlanRewriteRequest, CondenseSummaryLookupRequest, CondenseSyncJsonlRequest,
-    plan_rewrite,
-};
+use crate::condense_engine::{CondensePlanRewriteRequest, plan_rewrite};
 use crate::git_changes::{GitChangesCache, GitChangesRequest, GitChangesResult};
 use crate::git_exec::{ActiveChildren, GitExecRequest, run_git_exec};
 
@@ -168,7 +165,6 @@ impl Drop for FooterJobs {
 pub struct HelperRuntime {
     pub bpe: Mutex<BpeService>,
     pub bash_parser: Mutex<Option<BashParser>>,
-    pub condense: Mutex<CondenseEngine>,
     pub active_children: Arc<ActiveChildren>,
     pub git_limiter: Arc<JobLimiter>,
 }
@@ -178,7 +174,6 @@ impl HelperRuntime {
         Self {
             bpe: Mutex::new(BpeService::new()),
             bash_parser: Mutex::new(None),
-            condense: Mutex::new(CondenseEngine::new()),
             active_children: Arc::new(ActiveChildren::default()),
             git_limiter: Arc::new(JobLimiter::new(MAX_CONCURRENT_GIT_JOBS)),
         }
@@ -395,50 +390,10 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
                         };
                         let _ = write_response(&writer, &resp);
                     });
-                } else if !write_response(&writer, &RpcResponse::ok(req.id, json!({ "kind": "error" }))) {
-                    break;
-                }
-            }
-            "condense_sync_jsonl" => {
-                let resp = match serde_json::from_value::<CondenseSyncJsonlRequest>(req.payload) {
-                    Ok(params) => {
-                        let mut eng = runtime.condense.lock().unwrap_or_else(|e| e.into_inner());
-                        match eng.sync_jsonl(params) {
-                            Ok(result) => RpcResponse::ok(req.id, serde_json::to_value(result)?),
-                            Err(err) => RpcResponse::err(req.id, err.to_string()),
-                        }
-                    }
-                    Err(err) => RpcResponse::err(req.id, format!("invalid condense_sync_jsonl params: {err}")),
-                };
-                if !write_response(&writer, &resp) {
-                    break;
-                }
-            }
-            "condense_summary_lookup" => {
-                let resp = match serde_json::from_value::<CondenseSummaryLookupRequest>(req.payload) {
-                    Ok(params) => {
-                        let eng = runtime.condense.lock().unwrap_or_else(|e| e.into_inner());
-                        match eng.summary_lookup(params) {
-                            Ok(result) => RpcResponse::ok(req.id, result),
-                            Err(err) => RpcResponse::err(req.id, err.to_string()),
-                        }
-                    }
-                    Err(err) => RpcResponse::err(req.id, format!("invalid condense_summary_lookup params: {err}")),
-                };
-                if !write_response(&writer, &resp) {
-                    break;
-                }
-            }
-            "condense_dedup_lookup" => {
-                let resp = match serde_json::from_value::<CondenseDedupLookupRequest>(req.payload) {
-                    Ok(params) => {
-                        let eng = runtime.condense.lock().unwrap_or_else(|e| e.into_inner());
-                        let matches = eng.dedup_lookup(params);
-                        RpcResponse::ok(req.id, serde_json::to_value(matches)?)
-                    }
-                    Err(err) => RpcResponse::err(req.id, format!("invalid condense_dedup_lookup params: {err}")),
-                };
-                if !write_response(&writer, &resp) {
+                } else if !write_response(
+                    &writer,
+                    &RpcResponse::ok(req.id, json!({ "kind": "error" })),
+                ) {
                     break;
                 }
             }
@@ -451,19 +406,10 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
                             Err(err) => RpcResponse::err(req.id, err.to_string()),
                         }
                     }
-                    Err(err) => RpcResponse::err(req.id, format!("invalid condense_plan_rewrite params: {err}")),
-                };
-                if !write_response(&writer, &resp) {
-                    break;
-                }
-            }
-            "condense_close_session" => {
-                let resp = match serde_json::from_value::<CondenseCloseSessionRequest>(req.payload) {
-                    Ok(params) => {
-                        let mut eng = runtime.condense.lock().unwrap_or_else(|e| e.into_inner());
-                        RpcResponse::ok(req.id, json!({ "closed": eng.close_session(params) }))
-                    }
-                    Err(err) => RpcResponse::err(req.id, format!("invalid condense_close_session params: {err}")),
+                    Err(err) => RpcResponse::err(
+                        req.id,
+                        format!("invalid condense_plan_rewrite params: {err}"),
+                    ),
                 };
                 if !write_response(&writer, &resp) {
                     break;
@@ -497,6 +443,62 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
 
     if kill_children_on_shutdown {
         runtime.active_children.kill_all();
+    }
+    Ok(())
+}
+
+fn run_condense_index() -> Result<()> {
+    #[derive(Deserialize)]
+    struct RequestHead {
+        id: Value,
+        op: String,
+    }
+
+    #[derive(Serialize)]
+    struct IndexReply {
+        id: Value,
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        result: Option<Box<serde_json::value::RawValue>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    }
+
+    let mut input = io::stdin().lock();
+    let mut output = BufWriter::new(io::stdout().lock());
+    let mut index = condense_index::CondenseIndex::default();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            break;
+        }
+        let req = serde_json::from_str::<RequestHead>(&line);
+        let (id, result) = match req {
+            Ok(req) if req.op == "shutdown" => break,
+            Ok(req) => (req.id, index.dispatch(&req.op, &line)),
+            Err(error) => (Value::Null, Err(error.into())),
+        };
+        let answer = match result {
+            Ok(value) => IndexReply {
+                id,
+                ok: true,
+                result: Some(value),
+                error: None,
+            },
+            Err(error) => IndexReply {
+                id,
+                ok: false,
+                result: None,
+                error: Some(format!("{error:#}")),
+            },
+        };
+        serde_json::to_writer(&mut output, &answer)?;
+        output.write_all(b"\n")?;
+        output.flush()?;
+        if line.capacity() > 64 * 1024 {
+            line = String::new();
+        }
     }
     Ok(())
 }
@@ -542,6 +544,7 @@ fn main() {
             None => Err(anyhow::anyhow!("--token-count requires <encoder_path>")),
         },
         Some("--serve-ipc") => run_ipc_cli(args),
+        Some("--condense-index") => run_condense_index(),
         None => run_ndjson_server(),
         Some(flag) => Err(anyhow::anyhow!("unknown argument: {flag}")),
     };

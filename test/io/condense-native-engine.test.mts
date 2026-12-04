@@ -1,239 +1,93 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { ToolCallIndexer } from "../../src/condense/indexer.ts";
-import {
-  closeCondenseSession,
-  dedupCondenseBatch,
-  lookupCondenseSummaries,
-  planCondenseRewrite,
-  syncCondenseJsonl,
-} from "../../src/condense/native-engine.ts";
-import {
-  CUSTOM_TYPE_CHAIN,
-  CUSTOM_TYPE_INDEX,
-  CUSTOM_TYPE_SUMMARY,
-} from "../../src/condense/types.ts";
-import { resolveHelperBinary } from "../../src/native-helper/client.ts";
+import { planCondenseRewrite } from "../../src/condense/native-engine.ts";
+import { NativeHelperClient, resolveHelperBinary } from "../../src/native-helper/client.ts";
+import { record, directoryRows } from "../helpers/condense-query.mjs";
+import { temporaryDirectory } from "../helpers/temp-dir.mjs";
 
 const helperBin = resolveHelperBinary();
 
-class FakeSessionManager {
-  readonly #jsonlPath: string;
-  readonly #leafId: string;
-  readonly #branch: any[];
-  readonly #byId: Map<string, any>;
+test("the native journal serves a JS surrogate branch, incremental archives and branch-local results", async t => {
+  const dir = temporaryDirectory(t, "condense-native-index-");
+  const manager = SessionManager.create(dir, dir);
+  const indexer = new ToolCallIndexer();
+  t.after(() => indexer.releaseNativeState());
+  const root = manager.appendMessage({ role: "user", content: "Inspect source", timestamp: 1 });
+  const exact = "kept original \uD800";
+  const args = { path: "odd\uD800.ts", nested: { value: "\uDC00" } };
+  manager.appendCustomEntry("context-prune-index", { toolCalls: [record("original", exact, 3, { args })] });
+  const stem = manager.appendMessage({ role: "user", content: "JS can parse this lone surrogate: \uD800", timestamp: 4 });
+  const ctx = { sessionManager: manager };
+  const hostReads = t.mock.method(manager, "getEntryForScan");
 
-  constructor(jsonlPath: string, entries: any[], leafId: string) {
-    this.#jsonlPath = jsonlPath;
-    this.#leafId = leafId;
-    this.#byId = new Map(entries.map((e) => [e.id, e]));
-    this.#branch = [];
-    let cur: string | null = leafId;
-    while (cur) {
-      const entry = this.#byId.get(cur);
-      if (!entry) break;
-      this.#branch.push(entry);
-      cur = entry.parentId ?? null;
-    }
-    this.#branch.reverse();
-  }
+  await indexer.reconstructFromSessionAsync(ctx, () => {});
+  assert.deepEqual((await directoryRows(indexer)).map((row: { occurrence: string }) => row.occurrence), ["original@3"]);
+  manager.appendCustomEntry("context-prune-index", { toolCalls: [record("first", "first branch body", 5)] });
+  const branch = manager.getLeafId();
+  assert.equal(await indexer.lookupByContent("read", "first branch body"), "first@5");
+  const original = await indexer.getRecord("original@3");
+  assert.equal(original?.resultText, exact);
+  assert.deepEqual(original?.args, args);
+  assert.equal((await indexer.getProjectionEvidence("original@3"))?.argumentPath, args.path);
 
-  getSessionFile() { return this.#jsonlPath; }
-  getLeafId() { return this.#leafId; }
-  getBranch() { return this.#branch; }
-  getBranchMetadata() {
-    return this.#branch.map((e) => ({
-      id: e.id,
-      parentId: e.parentId,
-      type: e.type,
-      customType: e.customType,
-    }));
-  }
-  getEntry(id: string) { return this.#byId.get(id); }
-  getEntryForScan(id: string) { return this.#byId.get(id); }
-  getEntryMetadata(id: string) {
-    const e = this.#byId.get(id);
-    return e ? { id: e.id, parentId: e.parentId, type: e.type, customType: e.customType } : undefined;
-  }
-}
+  manager.branch(stem);
+  manager.appendCustomEntry("context-prune-index", { toolCalls: [record("second", "second branch body", 6)] });
+  assert.equal(await indexer.getRecord("first@5"), undefined);
+  const names = (await directoryRows(indexer)).map((row: { occurrence: string }) => row.occurrence);
+  assert.deepEqual(names, ["original@3", "second@6"]);
+  manager.branch(branch!);
+  assert.equal(await indexer.getRecord("second@6"), undefined);
+  assert.equal((await indexer.getRecord("first@5"))?.resultText, "first branch body");
+  manager.branch(root);
+  assert.deepEqual(await directoryRows(indexer), []);
+  assert.equal(hostReads.mock.callCount(), 0, "the file-backed index and recall stay outside of Pi's history reader");
+});
 
-function buildFakeSessionManager(jsonlPath: string, entries: any[], leafId: string) {
-  return new FakeSessionManager(jsonlPath, entries, leafId);
-}
+test("explicit recall returns a large stored argument without truncation", async t => {
+  const dir = temporaryDirectory(t, "condense-native-large-");
+  const manager = SessionManager.create(dir, dir);
+  const indexer = new ToolCallIndexer();
+  t.after(() => indexer.releaseNativeState());
+  manager.appendMessage({ role: "user", content: "Recall the archived write", timestamp: 1 });
+  const args = { content: "0🙂".repeat(1_000_000) + "\uD800", path: "large.ts" };
+  manager.appendCustomEntry("context-prune-index", { toolCalls: [record("write", "done", 2, { args })] });
+  indexer.bindSession(manager);
+  assert.deepEqual((await indexer.getRecord("write@2"))?.args, args);
+});
 
-test(
-  "condense_engine incremental JSONL sync matches JS ToolCallIndexer reconstruction identically",
-  { skip: !helperBin },
-  async (t) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "metis-condense-eng-io-"));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const jsonlPath = path.join(dir, "session.jsonl");
-    t.after(async () => { await closeCondenseSession(jsonlPath); });
+test("the native RPC opens with an acknowledgment and serves exact bounded directory windows", async t => {
+  assert.ok(helperBin, "bundled metis_helper is required");
+  const dir = temporaryDirectory(t, "condense-native-directory-");
+  const manager = SessionManager.create(dir, dir);
+  manager.appendMessage({ role: "user", content: "a", timestamp: 1 });
+  manager.appendCustomEntry("context-prune-index", { toolCalls: Array.from({ length: 1000 },
+    (_, i) => record(`file-${i}`, "archived body", i + 2, { args: { path: `file-${i}.ts` } })) });
+  const client = new NativeHelperClient({ binaryPath: helperBin, args: ["--condense-index"] });
+  t.after(() => client.dispose());
+  const ack = await client.request<{ missing: boolean }>("condense_index_sync", {
+    path: manager.getSessionFile(), leafId: manager.getLeafId(),
+  });
+  assert.equal(ack.missing, false);
+  assert.ok(Buffer.byteLength(JSON.stringify(ack)) < 256);
+  const window = (offset: number, bytes: number) =>
+    client.request<{ data: string; total: number; version: string }>("condense_index_query", { kind: "directory", offset, bytes });
+  const first = await window(0, 128);
+  const next = await window(128, 128);
+  assert.ok(first.total > 10_000);
+  assert.equal(next.version, first.version);
+  assert.equal(Buffer.from(next.data, "base64").length, 128);
+  const both = await window(0, 256);
+  assert.deepEqual(Buffer.concat([Buffer.from(first.data, "base64"), Buffer.from(next.data, "base64")]), Buffer.from(both.data, "base64"));
 
-    const bodyA = "Summary for read A";
-    const bodyB = "Summary for grep B";
-    const combined = `${bodyA}\n\n${bodyB}`;
-
-    const entries = [
-      {
-        id: "e1",
-        parentId: null,
-        type: "message",
-        message: { role: "user", content: "Inspect codebase", timestamp: 100 },
-      },
-      {
-        id: "e2",
-        parentId: "e1",
-        type: "custom",
-        customType: CUSTOM_TYPE_INDEX,
-        data: {
-          toolCalls: [
-            {
-              toolCallId: "tc-a",
-              resultTimestamp: 1001,
-              toolName: "read",
-              args: { path: "/repo/a.ts", limit: 200 },
-              resultText: "contents of file A",
-              isError: false,
-              turnIndex: 1,
-              timestamp: 1000,
-            },
-            {
-              toolCallId: "tc-b",
-              resultTimestamp: 1002,
-              toolName: "grep",
-              args: { pattern: "needle" },
-              resultText: "match in b.ts:12",
-              isError: false,
-              turnIndex: 1,
-              timestamp: 1000,
-            },
-          ],
-        },
-      },
-      {
-        id: "e3",
-        parentId: "e2",
-        type: "custom_message",
-        customType: CUSTOM_TYPE_SUMMARY,
-        content: combined,
-        details: {
-          toolCallRefs: [
-            { shortId: "t1", toolCallId: "tc-a", resultTimestamp: 1001 },
-            { shortId: "t2", toolCallId: "tc-b", resultTimestamp: 1002 },
-          ],
-          members: [
-            {
-              bodyStart: 0,
-              bodyEnd: bodyA.length,
-              toolCallRefs: [{ shortId: "t1", toolCallId: "tc-a", resultTimestamp: 1001 }],
-            },
-            {
-              bodyStart: bodyA.length + 2,
-              bodyEnd: combined.length,
-              toolCallRefs: [{ shortId: "t2", toolCallId: "tc-b", resultTimestamp: 1002 }],
-            },
-          ],
-        },
-      },
-      {
-        id: "e4",
-        parentId: "e3",
-        type: "custom",
-        customType: CUSTOM_TYPE_CHAIN,
-        data: {
-          blockId: "b1",
-          startUserTimestamp: 100,
-          finalAssistantTimestamp: 2000,
-          droppedToolCallIds: ["tc-a", "tc-b"],
-          droppedOccurrenceKeys: ["tc-a@1001", "tc-b@1002"],
-        },
-      },
-    ];
-    fs.writeFileSync(jsonlPath, `${entries.map((e) => JSON.stringify(e)).join("\n")}\n`);
-
-    const ctx = { sessionManager: buildFakeSessionManager(jsonlPath, entries, "e4") } as any;
-    const jsIndexer = new ToolCallIndexer();
-    jsIndexer.reconstructFromSession(ctx);
-
-    const nativeIndexer = new ToolCallIndexer();
-    await nativeIndexer.reconstructFromSessionAsync(ctx, () => {});
-    t.after(() => nativeIndexer.releaseNativeState());
-
-    const normalizeDir = (items: ReturnType<ToolCallIndexer["directory"]>) =>
-      [...items].map(({ argsPreview, ...rest }) => ({ ...rest, args: JSON.parse(argsPreview) }));
-    assert.deepEqual(normalizeDir(nativeIndexer.directory()), normalizeDir(jsIndexer.directory()));
-    assert.equal(nativeIndexer.getShortRefForToolCallId("tc-a@1001"), "t1");
-    assert.equal(nativeIndexer.getShortRefForToolCallId("tc-b@1002"), "t2");
-    assert.equal(nativeIndexer.lookupByContent("read", "contents of file A"), "tc-a@1001");
-    assert.deepEqual(
-      nativeIndexer.getPerBatchSummariesForToolCallIds(["tc-a@1001"]),
-      jsIndexer.getPerBatchSummariesForToolCallIds(["tc-a@1001"]),
-    );
-    assert.equal(
-      nativeIndexer.getOwnedSummaryText(["tc-b@1002"]),
-      jsIndexer.getOwnedSummaryText(["tc-b@1002"]),
-    );
-    assert.deepEqual(nativeIndexer.getChainEntries(), jsIndexer.getChainEntries());
-
-    // Incremental sync with no changes reads 0 bytes from disk
-    const resync = await syncCondenseJsonl({
-      sessionKey: jsonlPath,
-      jsonlPath,
-      leafId: "e4",
-      includeSnapshot: false,
-    });
-    assert.equal(resync?.bytesRead, 0);
-    assert.equal(resync?.entriesTailed, 0);
-
-    // Direct Rust RPC lookups against cached session state
-    const rustSummary = await lookupCondenseSummaries({
-      sessionKey: jsonlPath,
-      mode: "text",
-      toolCallIds: ["tc-a@1001"],
-    });
-    assert.equal(rustSummary, bodyA);
-
-    const dedup = await dedupCondenseBatch(jsonlPath, [
-      { toolName: "read", resultText: "contents of file A" },
-      { toolName: "read", resultText: "unseen content" },
-    ]);
-    assert.equal(dedup?.[0]?.originalKey, "tc-a@1001");
-    assert.equal(dedup?.[1]?.originalKey, undefined);
-
-    // Appending a new entry tails only the appended bytes
-    const e5 = {
-      id: "e5",
-      parentId: "e4",
-      type: "custom",
-      customType: CUSTOM_TYPE_INDEX,
-      data: {
-        toolCalls: [{
-          toolCallId: "tc-c",
-          resultTimestamp: 1003,
-          toolName: "bash",
-          args: { cmd: "ls" },
-          resultText: "a.ts\nb.ts",
-          isError: false,
-        }],
-      },
-    };
-    const line5 = `${JSON.stringify(e5)}\n`;
-    fs.appendFileSync(jsonlPath, line5);
-    const tailed = await syncCondenseJsonl({
-      sessionKey: jsonlPath,
-      jsonlPath,
-      leafId: "e5",
-      includeSnapshot: true,
-    });
-    assert.equal(tailed?.bytesRead, Buffer.byteLength(line5));
-    assert.equal(tailed?.entriesTailed, 1);
-    assert.equal(tailed?.records?.length, 3);
-  },
-);
+  // An unverified leaf cannot serve the previously selected directory.
+  const missing = await client.request<{ missing: boolean }>("condense_index_sync", {
+    path: manager.getSessionFile(), leafId: "nonexistent",
+  });
+  assert.equal(missing.missing, true);
+  await assert.rejects(window(0, 128), /not been verified/);
+});
 
 test(
   "condense_plan_rewrite evaluates in-place o200k BPE token delta and payback economics",
@@ -261,66 +115,5 @@ test(
     assert.equal(plans[1]!.id, "tiny-noop");
     assert.equal(plans[1]!.proxyDelta, 0);
     assert.equal(plans[1]!.admitted, false);
-  },
-);
-
-test(
-  "reconstructFromSessionAsync falls back to JS when native JSONL sync skips an unpaired UTF-16 surrogate line",
-  { skip: !helperBin },
-  async (t) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "metis-condense-surrogate-"));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-    const jsonlPath = path.join(dir, "session.jsonl");
-    t.after(() => closeCondenseSession(jsonlPath));
-
-    const e1 = {
-      id: "e1",
-      parentId: null,
-      type: "custom",
-      customType: CUSTOM_TYPE_INDEX,
-      data: {
-        toolCalls: [{
-          toolCallId: "tc-keep",
-          resultTimestamp: 1001,
-          toolName: "read",
-          args: { path: "keep.ts" },
-          resultText: "archived payload",
-          isError: false,
-        }],
-      },
-    };
-    const e2 = {
-      id: "e2",
-      parentId: "e1",
-      type: "message",
-      message: { role: "user", content: "unpaired \uD800 surrogate" },
-    };
-    const e3 = {
-      id: "e3",
-      parentId: "e2",
-      type: "message",
-      message: { role: "assistant", content: "leaf" },
-    };
-    const entries = [e1, e2, e3];
-    fs.writeFileSync(jsonlPath, entries.map((e) => JSON.stringify(e)).join("\n") + "\n", "utf8");
-
-    const snap = await syncCondenseJsonl({
-      sessionKey: jsonlPath,
-      jsonlPath,
-      leafId: "e3",
-      reset: true,
-      includeSnapshot: true,
-    });
-    assert.ok(snap);
-    assert.equal(snap.skippedLines, 1);
-    assert.equal(snap.branchComplete, false);
-
-    const ctx = { sessionManager: buildFakeSessionManager(jsonlPath, entries, "e3") } as any;
-    const indexer = new ToolCallIndexer();
-    await indexer.reconstructFromSessionAsync(ctx, () => {});
-    t.after(() => indexer.releaseNativeState());
-
-    assert.equal([...indexer.directory()].length, 1);
-    assert.equal(indexer.lookupByContent("read", "archived payload"), "tc-keep@1001");
   },
 );

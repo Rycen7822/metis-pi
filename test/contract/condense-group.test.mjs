@@ -28,10 +28,11 @@ const codeText = tokens => {
   return line.repeat(Math.ceil(tokens * 4 / line.length)).slice(0, tokens * 4);
 };
 const summaries = f => f.sm.getBranch().filter(entry => entry.type === "custom_message" && entry.customType === "context-prune-summary");
-function projection(f) {
+async function projection(f) {
   const request = { sessionId: f.ctx.sessionManager.getSessionId(), api: f.ctx.model.api,
     messages: f.ctx.sessionManager.buildSessionProjection().messages };
   f.events.emit(METIS_EVENTS.condenseProject, request);
+  await request.pending;
   return request.messages;
 }
 async function groupFixture(t, { mainRates, contextTokens = 403650, windowTokens = 500000, ...options } = {}) {
@@ -92,8 +93,8 @@ async function recall(f, id) {
   } while (cursor);
   return text;
 }
-function assertRaw(f, calls) {
-  const visible = projection(f);
+async function assertRaw(f, calls) {
+  const visible = await projection(f);
   for (const call of calls) assert.deepEqual(visible.find(message => message.toolCallId === call.id), call.result);
 }
 function failPublication(t, f) {
@@ -117,12 +118,12 @@ test("economical short-context groups publish once and retain protected work, in
   assert.equal(published.mock.callCount(), 1, "a group shares one cold-rewrite liability");
   assert.ok(published.mock.calls[0].arguments[0] < 100000);
   assert.ok(published.mock.calls[0].arguments[1] > 20000);
-  assertRaw(f, active.concat(old[0]));
+  await assertRaw(f, active.concat(old[0]));
   for (const call of old.slice(1)) assert.equal(await recall(f, call.id), call.result.content[0].text);
-  const before = projection(f);
+  const before = await projection(f);
   f.ctx.sessionManager = SessionManager.open(f.sm.getSessionFile(), f.dir);
   await f.emit("session_start"); await f.waitMaintenance();
-  assert.deepEqual(projection(f), before);
+  assert.deepEqual(await projection(f), before);
   assert.equal(f.calls.length, 3);
 });
 
@@ -142,7 +143,7 @@ test("paid group failures retain all source and fees without retrying the same p
     assert.equal(f.calls.length, 3);
     if (writes) assert.equal(writes(), 1);
     assert.equal(summaries(f).length, 0);
-    assertRaw(f, old.concat(active));
+    await assertRaw(f, old.concat(active));
     assert.equal(settled.length, 3);
     assert.ok(settled.every(fee => fee > 0), "failed generation/publication does not write off request fees");
     await f.emit("message_end", { message }); await f.waitMaintenance();
@@ -194,7 +195,7 @@ test("group fallback prices the actual route and refuses an unaffordable remaini
     assert.deepEqual(used, multiplier === 1 ? ["cheap-summary", "fallback", "fallback", "fallback"] : ["cheap-summary"]);
     assert.deepEqual(f.requests.map(request => request.maxTokens), multiplier === 1 ? [14336, 12288, 12288, 12288] : [14336]);
     assert.equal(summaries(f).length, multiplier === 1 ? 1 : 0);
-    if (multiplier > 1) assertRaw(f, old.concat(active));
+    if (multiplier > 1) await assertRaw(f, old.concat(active));
     await f.emit("message_end", { message }); await f.waitMaintenance();
     assert.equal(f.calls.length, multiplier === 1 ? 4 : 1);
   });
@@ -213,10 +214,10 @@ test("groups cannot bypass pressure, packing, request count or preflight economi
     await warmUntilAttempt(f);
     assert.equal(f.calls.length, 0);
     assert.equal(summaries(f).length, 0);
-    assertRaw(f, active);
+    await assertRaw(f, active);
     if (kind === "packing") {
       for (const call of old) assert.equal(await recall(f, call.id), call.result.content[0].text);
-    } else assertRaw(f, old);
+    } else await assertRaw(f, old);
   });
 });
 
@@ -234,7 +235,7 @@ test("group intent storage failure starts no provider work and interrupted group
     assert.ok(intents > 0);
     assert.equal(f.calls.length, 0);
     assert.equal(summaries(f).length, 0);
-    assertRaw(f, old.concat(active));
+    await assertRaw(f, old.concat(active));
     await checkpoint(f);
     assert.equal(f.calls.length, 3, "a local journal failure must not become an upstream outage");
     assert.equal(summaries(f).length, 1);
@@ -247,7 +248,7 @@ test("group intent storage failure starts no provider work and interrupted group
     await pending;
     assert.equal(f.calls.length, 1);
     assert.equal(summaries(f).length, 0);
-    assertRaw(f, old.concat(active));
+    await assertRaw(f, old.concat(active));
   });
 });
 
@@ -272,7 +273,7 @@ test("in-flight groups stop on source changes, Native pressure and late route ch
     await warmUntilAttempt(f);
     assert.equal(f.calls.length, mutation === "late-route" ? 3 : 1);
     assert.equal(summaries(f).length, 0);
-    assertRaw(f, old.concat(active));
+    await assertRaw(f, old.concat(active));
   });
 });
 
@@ -294,7 +295,9 @@ test("group semantic members survive independent and shared chain consumption", 
   await warmUntilAttempt(f);
   const text = summaries(f)[0].content;
   assert.ok(text.includes("Independent evidence 1.") && text.includes("Independent evidence 3."));
-  const indexer = new ToolCallIndexer(); indexer.reconstructFromSession(f.ctx);
+  const indexer = new ToolCallIndexer();
+  t.after(() => indexer.releaseNativeState());
+  await indexer.reconstructFromSessionAsync(f.ctx, () => {});
   const raw = f.sm.buildSessionProjection().messages;
   const chains = detectChains(raw).filter(chain => chain.middleToolCallIds.some(id => id === "old-1" || id === "old-2"));
   const shared = await prepareSharedChain(chains, 0, { indexer, blockRefs: new BlockRefIssuer(), messages: raw,
@@ -305,15 +308,15 @@ test("group semantic members survive independent and shared chain consumption", 
     return matches.length === 1 ? matches[0].id : undefined;
   }, new Set(), new AbortController().signal);
   assert.equal(shared.members.length, 2);
-  const projected = applyChainCompressions(projection(f), chainMembers(shared), entry => entry.rangeSummaryText, false);
+  const projected = applyChainCompressions(await projection(f), chainMembers(shared), entry => entry.rangeSummaryText, false);
   for (let i = 1; i <= 3; i++) assert.ok(JSON.stringify(projected).includes(`Independent evidence ${i}.`));
   await f.commands.get("pruner").handler("compact", f.ctx); await f.waitMaintenance();
-  const compacted = projection(f);
+  const compacted = await projection(f);
   for (let i = 1; i <= 3; i++) assert.ok(JSON.stringify(compacted).includes(`Independent evidence ${i}.`));
   for (const call of old.slice(1)) assert.equal(await recall(f, call.id), call.result.content[0].text);
   f.ctx.sessionManager = SessionManager.open(f.sm.getSessionFile(), f.dir);
   await f.emit("session_start"); await f.waitMaintenance();
-  assert.deepEqual(projection(f), compacted);
+  assert.deepEqual(await projection(f), compacted);
   assert.equal(f.calls.length, 3);
 });
 
@@ -328,22 +331,23 @@ test("Native and OCC retain surviving group ownership after completion, cancella
         writeFileSync(file, config.replace("opportunisticCompaction = false", "opportunisticCompaction = true"));
         await f.emit("session_start"); await f.waitMaintenance();
       }
-      const before = projection(f), first = f.sm.getBranch().find(entry => entry.type === "message" && entry.message.content === "Old task 2");
+      const before = await projection(f), first = f.sm.getBranch().find(entry => entry.type === "message" && entry.message.content === "Old task 2");
       const controller = new AbortController();
       await f.emit("session_before_compact", { signal: controller.signal, reason: "manual", willRetry: false,
         branchEntries: f.sm.getBranch(), preparation: { firstKeptEntryId: first.id, tokensBefore: 403650 } });
       const owner = { sessionId: f.sm.getSessionId(), messages: f.sm.buildSessionProjection().messages, api: f.ctx.model.api, maintenance: true };
       f.events.emit(METIS_EVENTS.condenseProject, owner);
+      await owner.pending;
       assert.equal(owner.busy, undefined); assert.deepEqual(owner.messages, before);
       if (outcome === "completed") {
         const id = f.sm.appendCompaction("Earlier group member summarized natively", first.id, 403650);
         await f.emit("session_compact", { compactionEntry: f.sm.getEntry(id), reason: "manual", willRetry: false });
       } else if (outcome === "cancelled") controller.abort();
       else await f.emit("session_compact_failed", { reason: "manual", aborted: false, error: "offline compaction failure" });
-      const next = projection(f), surviving = outcome === "completed" ? old.slice(2) : old.slice(1);
+      const next = await projection(f), surviving = outcome === "completed" ? old.slice(2) : old.slice(1);
       for (const call of surviving) assert.deepEqual(next.find(message => message.toolCallId === call.id),
         before.find(message => message.toolCallId === call.id));
-      assertRaw(f, active);
+      await assertRaw(f, active);
       assert.ok(next.some(message => message.customType === "context-prune-summary"));
       assert.equal(f.calls.length, 3);
     });

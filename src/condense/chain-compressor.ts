@@ -1,5 +1,4 @@
 import { CUSTOM_TYPE_CHAIN } from "./types.ts";
-import { chainMembers } from "./chain-model.ts";
 import type { ChainBounds, ChainRange, ChainCompressionEntry, SingleChainCompressionEntry, ToolCallRecord } from "./types.ts";
 import { hasToolCalls, isCompletedAssistant, isConversationBoundary } from "./chain-detector.ts";
 import type { BlockRefIssuer } from "./block-refs.ts";
@@ -96,13 +95,12 @@ export function selectEligible(
  * and documents its real dependency surface.
  */
 export interface ChainCompressorIndexerDeps {
-  getChainEntries(): import("./types.ts").ChainCompressionEntry[];
-  hasPerBatchSummaryCoveringAny(toolCallIds: string[]): boolean;
-  getPerBatchSummariesForToolCallIds(toolCallIds: string[]): string[];
-  getToolRefsForToolCallIds(toolCallIds: string[]): string[];
-  registerChain(entry: import("./types.ts").ChainCompressionEntry): void;
-  hasRecord(key: string): boolean;
-  getRecord(key: string): ToolCallRecord | undefined;
+  getChainStarts(): Promise<number[]>;
+  hasPerBatchSummaryCoveringAny(toolCallIds: string[]): Promise<boolean>;
+  getPerBatchSummariesForToolCallIds(toolCallIds: string[]): Promise<string[]>;
+  getToolRefsForToolCallIds(toolCallIds: string[]): Promise<string[]>;
+  membership(keys: readonly string[], summarized: boolean): Promise<Set<string>>;
+  getRecordGroups(ids: string[], multi?: boolean): Promise<ToolCallRecord[][]>;
   backfillChainRecords(
     records: ToolCallRecord[],
     opts: {
@@ -242,9 +240,7 @@ export async function compressEligible(
   deps: CompressEligibleDeps,
   inGraceToolCallIds: Set<string> = new Set(),
 ): Promise<CompressEligibleResult> {
-  const alreadyCompressedTimestamps = new Set(
-    deps.indexer.getChainEntries().flatMap(chainMembers).map((e) => e.startUserTimestamp),
-  );
+  const alreadyCompressedTimestamps = new Set(await deps.indexer.getChainStarts());
 
   const skipped: CompressEligibleResult["skipped"] = [];
 
@@ -264,7 +260,6 @@ export async function compressEligible(
       return;
     }
     deps.appendEntry(CUSTOM_TYPE_CHAIN, selected);
-    deps.indexer.registerChain(selected);
     compressedEntries.push(selected);
   };
   for (const chain of eligible) {
@@ -274,8 +269,10 @@ export async function compressEligible(
 
     // Small skipped outputs can share a chain with summarized outputs. Archive
     // them before any range drop; archive-only records never authorize stubbing.
-    if (deps.indexer.hasPerBatchSummaryCoveringAny(lookupKeys)) {
-      const fresh = extractChainRecords(deps.messages, chain, key => deps.indexer.hasRecord(key));
+    const covered = await deps.indexer.hasPerBatchSummaryCoveringAny(lookupKeys);
+    const existing = await deps.indexer.membership(lookupKeys, false);
+    const fresh = extractChainRecords(deps.messages, chain, key => existing.has(key));
+    if (covered) {
       try {
         if (fresh.length) await deps.indexer.backfillChainRecords(fresh, { ...deps.backfill, appendEntry: deps.appendEntry });
       } catch {
@@ -284,15 +281,9 @@ export async function compressEligible(
       }
     }
 
-    if (!deps.indexer.hasPerBatchSummaryCoveringAny(lookupKeys)) {
-      // Deterministic zero-LLM fallback (spec 2026-08-14). Fail-closed: any
-      // failure below preserves the historical no-summary skip.
-      const indexed: ToolCallRecord[] = [];
-      for (const key of lookupKeys) {
-        const r = deps.indexer.getRecord(key);
-        if (r) indexed.push(r);
-      }
-      const fresh = extractChainRecords(deps.messages, chain, (k) => deps.indexer.hasRecord(k));
+    if (!covered) {
+      // Deterministic zero-LLM fallback; no durable records means no rewrite.
+      const indexed = (await deps.indexer.getRecordGroups(lookupKeys, false)).flat();
       if (fresh.length === 0 && indexed.length === 0) {
         const protectedIds = new Set(chain.protectedToolCallIds ?? []);
         const fullyProtected =
@@ -317,7 +308,7 @@ export async function compressEligible(
         continue;
       }
       const allRecords = [...indexed, ...fresh];
-      const toolRefs = deps.indexer.getToolRefsForToolCallIds(lookupKeys);
+      const toolRefs = await deps.indexer.getToolRefsForToolCallIds(lookupKeys);
       const entry: SingleChainCompressionEntry = {
         summaryFingerprint: projectionFingerprint([[]]),
         blockId: deps.blockRefs.issue(),
@@ -337,19 +328,15 @@ export async function compressEligible(
     }
 
     const blockId = deps.blockRefs.issue();
-    const toolRefs = deps.indexer.getToolRefsForToolCallIds(lookupKeys);
-    const uncovered = lookupKeys
-      .map((key) => deps.indexer.getRecord(key))
-      .filter((record): record is ToolCallRecord => record?.archiveOnly === true);
+    const toolRefs = await deps.indexer.getToolRefsForToolCallIds(lookupKeys);
+    const uncovered = (await deps.indexer.getRecordGroups(lookupKeys, false)).flat().filter(record => record.archiveOnly === true);
     const extraBody = uncovered.length
       ? buildDeterministicBody(
           uncovered,
-          deps.indexer.getToolRefsForToolCallIds(
-            uncovered.map((record) => occKey(record.toolCallId, record.resultTimestamp)),
-          ),
+          await deps.indexer.getToolRefsForToolCallIds(uncovered.map(record => occKey(record.toolCallId, record.resultTimestamp))),
         )
       : undefined;
-    const summaries = deps.indexer.getPerBatchSummariesForToolCallIds(lookupKeys);
+    const summaries = await deps.indexer.getPerBatchSummariesForToolCallIds(lookupKeys);
     const summaryFingerprint = projectionFingerprint([summaries]);
 
     const rangeSummaryText = extraBody ? [...summaries, extraBody].join("\n\n") : undefined;
@@ -384,11 +371,11 @@ export async function compressEligible(
 /** Prepare recoverable, independently owned members. No model call or publish. */
 export async function prepareSharedChain(
   chains: ChainRange[], rollingWindow: number,
-  deps: CompressEligibleDeps & { indexer: ChainCompressorIndexerDeps & { getOwnedSummaryText(keys: string[]): string | null } },
+  deps: CompressEligibleDeps & { indexer: ChainCompressorIndexerDeps & { getOwnedSummaryText(keys: string[]): Promise<string | null> } },
   anchorId: (role: "start" | "final", timestamp: number, messageRole?: string) => string | undefined,
   inGrace: Set<string>, signal: AbortSignal,
 ): Promise<SharedChainCompressionEntry | null> {
-  const compressed = new Set(deps.indexer.getChainEntries().flatMap(chainMembers).map(member => member.startUserTimestamp));
+  const compressed = new Set(await deps.indexer.getChainStarts());
   const eligible = selectEligible(chains, rollingWindow, compressed, inGrace);
   const members: SharedChainMember[] = [];
   const resolve = createRangeResolver(deps.messages);
@@ -407,9 +394,10 @@ export async function prepareSharedChain(
     if (!keys.length || keys.length !== bodyMessages.filter(m => m.role === "toolResult").length) continue;
     const calls = bodyMessages.flatMap(m => m.role === "assistant" ? (m.content ?? []).filter((b: any) => b.type === "toolCall") : []);
     if (calls.length !== keys.length) continue;
-    const owned = deps.indexer.getOwnedSummaryText(keys);
+    const owned = await deps.indexer.getOwnedSummaryText(keys);
     if (owned === null) continue;
-    const fresh = extractChainRecords(deps.messages, { ...chain, protectedToolCallIds: [] }, key => deps.indexer.hasRecord(key));
+    const existing = await deps.indexer.membership(keys, false);
+    const fresh = extractChainRecords(deps.messages, { ...chain, protectedToolCallIds: [] }, key => existing.has(key));
     if (fresh.length) {
       try {
         await deps.indexer.backfillChainRecords(fresh, { ...deps.backfill, appendEntry: deps.appendEntry, assertValid });
@@ -420,7 +408,7 @@ export async function prepareSharedChain(
       }
     }
     assertValid();
-    const records = keys.map(key => deps.indexer.getRecord(key));
+    const records = (await deps.indexer.getRecordGroups(keys, false)).map(group => group[0]);
     if (records.some(record => !record || record.metadataUnavailable || record.archiveComplete === false)) continue;
     const uncovered = records.filter((record): record is ToolCallRecord => !!record && (!owned || record.archiveOnly === true));
     const facts = uncovered.length ? uncovered.map(record => {
@@ -435,7 +423,7 @@ export async function prepareSharedChain(
       startUserTimestamp: chain.startUserTimestamp, finalAssistantTimestamp: chain.finalAssistantTimestamp,
       checkpointBoundary: chain.checkpointBoundary,
       droppedToolCallIds: chain.middleToolCallIds, droppedOccurrenceKeys: keys,
-      protectedToolCallIds: chain.protectedToolCallIds, toolRefs: deps.indexer.getToolRefsForToolCallIds(keys),
+      protectedToolCallIds: chain.protectedToolCallIds, toolRefs: await deps.indexer.getToolRefsForToolCallIds(keys),
       bodyStart, bodyEnd: bodyText.length });
   }
   return members.length < 2 ? null : { kind: "shared-v1", blockId: deps.blockRefs.issue(),

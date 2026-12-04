@@ -3,8 +3,8 @@ import {
   buildSessionProjection, prepareBranchEntries, type ExtensionAPI, type ExtensionContext, type SessionBeforeCompactEvent, type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import {
-  METIS_EVENTS, codexCompactionOwner, textCompactionMode, type BeforeRemoteCompactRequest,
-  type CondenseProjectRequest, type GoalProjectRequest,
+  METIS_EVENTS, codexCompactionOwner, requestCondenseProjection, textCompactionMode,
+  type BeforeRemoteCompactRequest, type GoalProjectRequest,
 } from "../collaboration.ts";
 import { fitHandoff } from "./handoff.ts";
 import {
@@ -136,9 +136,9 @@ export function registerTextCompaction(pi: ExtensionAPI) {
 
       const goals: GoalProjectRequest = { messages: prefix };
       pi.events.emit(METIS_EVENTS.goalProject, goals);
-      const condensed: CondenseProjectRequest = { messages: goals.messages, sessionId: id, api: model.api,
-        maintenance: true, includeSummaries: true };
-      pi.events.emit(METIS_EVENTS.condenseProject, condensed);
+      const condensed = await requestCondenseProjection(pi.events, {
+        messages: goals.messages, sessionId: id, api: model.api, maintenance: true, includeSummaries: true,
+      });
       if (condensed.busy) throw new Error("Context projection is busy");
 
       const system = systemBudget(pi, ctx);

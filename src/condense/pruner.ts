@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
-import type { ToolCallIndexer, ToolStubEvidence } from "./indexer.ts";
+import { projectionCalls, type ProjectionEvidence, type ToolCallIndexer, type ToolStubEvidence } from "./indexer.ts";
 import type { ChainCompressionConfig, ErrorPurgeConfig } from "./types.ts";
 import { isProtected, type ProtectionConfig } from "./protected.ts";
 import { applyChainCompressions } from "./chain-range-prune.ts";
+import { referencedBlocks } from "./nested-placeholders.ts";
 import { chainMembers, isSharedChain } from "./chain-model.ts";
 import type { SingleChainCompressionEntry } from "./types.ts";
 import { purgeErroredArgs } from "./error-purge.ts";
@@ -80,7 +81,7 @@ export function sizeMessages(messages: any[]): number {
  * unchanged so the model can still reference them by id when calling
  * `context_tree_query`.
  */
-export function pruneMessages(
+export async function pruneMessages(
   messages: any[],
   indexer: ToolCallIndexer,
   chainCompression?: ChainCompressionConfig,
@@ -92,7 +93,9 @@ export function pruneMessages(
   editedToolIds: ReadonlySet<string> = new Set(),
   chainViews?: SingleChainCompressionEntry[],
   measureSize = true,
-): { messages: any[]; pruned: boolean; beforeChars: number; afterChars: number } {
+  evidence?: ReadonlyMap<string, ProjectionEvidence>,
+): Promise<{ messages: any[]; pruned: boolean; beforeChars: number; afterChars: number }> {
+  const projected = evidence ?? await indexer.projection(projectionCalls(messages));
   let pruned = false;
   const inGrace = inGraceRecoveryToolCallIds(messages, recoveryGraceTurns);
   const next = messages.map((msg) => {
@@ -106,14 +109,7 @@ export function pruneMessages(
     // bare-id fallback would stub a live result because an older occurrence
     // (or the legacy record) of the same provider id was summarized.
     const key = typeof msg.timestamp === "number" ? occKey(msg.toolCallId, msg.timestamp) : msg.toolCallId;
-    const lookupKey = indexer.isSummarized(key)
-      ? key
-      : indexer.hasLegacyBareRecord(msg.toolCallId)
-        ? msg.toolCallId
-        : undefined;
-    if (lookupKey === undefined) return msg;
-
-    const record = indexer.getProjectionEvidence(lookupKey);
+    const record = projected.get(key);
     // Render-time re-check: a record summarized before protectedPaths
     // covered it is repaired here — the raw toolResult still lives in the
     // session JSONL, so skipping the stub restores it verbatim.
@@ -122,8 +118,7 @@ export function pruneMessages(
       return msg;
     }
     pruned = true;
-    const ref = indexer.getShortRefForToolCallId(lookupKey) ?? lookupKey;
-    return toolResultStub(msg, record, ref);
+    return toolResultStub(msg, record, record.ref);
   });
 
   let current: any[] = pruned ? next : messages;
@@ -148,19 +143,20 @@ export function pruneMessages(
   // after it is switched off, including explicit /pruner compact results.
   if (chainCompression) {
     // Shared views require a current gain authorization from the runtime.
-    const chainEntries = (chainViews ?? indexer.getChainEntries().filter(entry => !isSharedChain(entry)).flatMap(chainMembers)).filter(entry =>
+    const chainEntries = (chainViews ?? (await indexer.getChainEntries(current)).filter(entry => !isSharedChain(entry))
+      .flatMap(chainMembers)).filter(entry =>
       !(entry.droppedOccurrenceKeys ?? entry.droppedToolCallIds).some(key => editedToolIds.has(bareToolCallId(key))));
     if (chainEntries.length > 0) {
-      // Prefer the cohesive LLM range summary (B) when present; fall back to the
-      // per-batch concatenation for spans compressed before fusion / on failure.
-      const chainSummaryText = (entry: typeof chainEntries[number]): string =>
-        entry.rangeSummaryText ??
-        indexer.getPerBatchSummaryTextForToolCallIds(entry.droppedOccurrenceKeys ?? entry.droppedToolCallIds);
-      const blockSummaryLookup = (blockId: string): string | undefined => {
-        const entry = indexer.findChainEntryByBlockId(blockId);
-        if (!entry) return undefined;
-        return chainMembers(entry).map(chainSummaryText).join("\n\n") || undefined;
-      };
+      const resolve = async (entry: SingleChainCompressionEntry) => entry.rangeSummaryText
+        ?? await indexer.getPerBatchSummaryTextForToolCallIds(entry.droppedOccurrenceKeys ?? entry.droppedToolCallIds);
+      const texts = new Map(await Promise.all(chainEntries.map(async entry => [entry, await resolve(entry)] as const)));
+      const refs = new Set([...texts.values()].flatMap(referencedBlocks));
+      const blocks = new Map(await Promise.all([...refs].map(async id => {
+        const entry = await indexer.findChainEntryByBlockId(id);
+        return [id, entry && (await Promise.all(chainMembers(entry).map(resolve))).join("\n\n")] as const;
+      })));
+      const chainSummaryText = (entry: SingleChainCompressionEntry): string => texts.get(entry) ?? "";
+      const blockSummaryLookup = (blockId: string): string | undefined => blocks.get(blockId) || undefined;
       const compressed = applyChainCompressions(
         current,
         chainEntries,

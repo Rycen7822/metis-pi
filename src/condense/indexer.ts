@@ -1,732 +1,331 @@
-import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import type {
-  CapturedBatch,
-  ChainCompressionEntry,
-  DedupAliasEntryData,
-  IndexEntryData,
-  ToolCallRecord,
-} from "./types.ts";
-import {
-  CUSTOM_TYPE_CHAIN,
-  CUSTOM_TYPE_DEDUP_ALIAS,
-  CUSTOM_TYPE_INDEX,
-  CUSTOM_TYPE_SUMMARY,
-} from "./types.ts";
-import { chainMembers, isSharedChain } from "./chain-model.ts";
-import { customEntries } from "./custom-entries.ts";
-import { readHistoryEntries, reverseBranchEntryReferences, type SessionEntryReference } from "../session-history.ts";
-import {
-  buildShortToolCallRefs,
-  normalizeSummaryToolCallRefs,
-  summaryGroupMembers,
-  type SummaryToolCallRef,
-} from "./summary-refs.ts";
-import { captureUnindexedBatchesFromSession } from "./batch-capture.ts";
-import { setImmediate } from "node:timers/promises";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { stat } from "node:fs/promises";
+import { NativeHelperClient, resolveHelperBinary } from "../native-helper/client.ts";
+import { reverseBranchEntryReferences } from "../session-history.ts";
+import { spillToolResult } from "./spill.ts";
 import { hashToolResult } from "./content-hash.ts";
 import { occKey, parseOccKey } from "./occurrence-key.ts";
-import { existsSync } from "node:fs";
-import { mkdir, stat, writeFile } from "node:fs/promises";
-import { applySpill, blobDirFor, blobPathFor } from "./spill.ts";
-import { detachString } from "../detach-string.ts";
-import {
-  closeCondenseSession,
-  syncCondenseJsonl,
-  type CondenseSyncJsonlResponse,
-} from "./native-engine.ts";
+import { chainMembers } from "./chain-model.ts";
+import { CUSTOM_TYPE_CHAIN, CUSTOM_TYPE_DEDUP_ALIAS, CUSTOM_TYPE_INDEX, CUSTOM_TYPE_SUMMARY } from "./types.ts";
+import type { CapturedBatch, ChainCompressionEntry, IndexEntryData, SummaryToolCallRef, ToolCallRecord } from "./types.ts";
 
-type DirectoryMetadata = Pick<ToolCallRecord, "toolCallId" | "resultTimestamp" | "archiveOnly" | "contentHash"
-  | "toolName" | "parentToolCallId" | "isError" | "metadataUnavailable" | "spillPath" | "archiveComplete" | "archiveSource">;
-function argumentPreview(args: unknown): string {
-  const json = JSON.stringify(args) ?? "";
-  // Copy bounded UTF-16 units: a sliced preview must not retain its large backing string.
-  return json.length <= 256 ? json : detachString(json.slice(0, 256));
-}
-function directoryMetadata(record: DirectoryMetadata): DirectoryMetadata {
-  const { toolCallId, resultTimestamp, archiveOnly, contentHash, toolName, parentToolCallId,
-    isError, metadataUnavailable, spillPath, archiveComplete, archiveSource } = record;
-  return { toolCallId, resultTimestamp, archiveOnly, contentHash, toolName, parentToolCallId,
-    isError, metadataUnavailable, spillPath, archiveComplete, archiveSource };
-}
+type Reader = ExtensionContext["sessionManager"];
+type AppendEntry = (type: string, data?: unknown) => void;
+type Call = Pick<ToolCallRecord, "toolCallId" | "resultTimestamp">;
 export type ToolStubEvidence = Pick<ToolCallRecord, "toolName" | "spillPath" | "spillBytes" | "resultPreview" | "archiveComplete" | "archiveSource">;
-type ProjectionEvidence = ToolStubEvidence & Pick<ToolCallRecord, "archiveOnly" | "metadataUnavailable"> & { argumentPath?: string };
+export type ProjectionEvidence = ToolStubEvidence & Pick<ToolCallRecord, "archiveOnly" | "metadataUnavailable"> & {
+  key: string;
+  ref: string;
+  argumentPath?: string;
+};
+type SyncResult = { missing: boolean; indexed?: string | null; disk: boolean };
+type RecordReply = { record: ToolCallRecord | null } | { chunk: string; total: number; version: string };
+const INDEX_ENTRIES = new Set([CUSTOM_TYPE_INDEX, CUSTOM_TYPE_CHAIN, CUSTOM_TYPE_SUMMARY, CUSTOM_TYPE_DEDUP_ALIAS]);
+const BATCH = 256;
 
-function projectionEvidence(record: ToolCallRecord): ProjectionEvidence {
-  const { toolName, archiveOnly, metadataUnavailable, spillPath, spillBytes, archiveComplete, archiveSource } = record;
-  const argumentPath = typeof record.args?.path === "string" ? record.args.path : undefined;
-  return { toolName, archiveOnly, metadataUnavailable, argumentPath, spillPath, spillBytes, archiveComplete, archiveSource,
-    resultPreview: spillPath ? record.resultPreview ?? undefined : undefined };
+export class CondenseBranchChangedError extends Error {
+  constructor() { super("This extension ctx is stale: Condense index branch changed"); }
 }
 
-// null identifies a cold preview; undefined means the archive never had one.
-type StoredRecord = DirectoryMetadata & Omit<ProjectionEvidence, "resultPreview"> & {
-  argsPreview: string;
-  entryId: string;
-  position: number;
-  activated?: boolean;
-} & ({ resultPreview?: string } | { resultPreview: null });
-type IndexedRecord = { record: ToolCallRecord } | StoredRecord;
-type RecordReader = ExtensionContext["sessionManager"];
-
-function archivedOccurrence(records: ToolCallRecord[] | undefined, position: number, key: string): ToolCallRecord | undefined {
-  const record = records?.[position];
-  return record && occKey(record.toolCallId, record.resultTimestamp) === key ? record : undefined;
+// Non-index appends (for example, a request's usage receipt) don't invalidate
+// an in-flight index read. Never carry it across a Condense write or a fork.
+function retainsIndex(reader: Reader, leaf: string | null): boolean {
+  if (reader.getLeafId() === leaf) return true;
+  for (const entry of reverseBranchEntryReferences(reader)) {
+    if (entry.id === leaf) return true;
+    if ((entry.type === "custom" || entry.type === "custom_message") && INDEX_ENTRIES.has(entry.customType)) return false;
+  }
+  return leaf === null;
 }
 
+export function projectionCalls(messages: readonly { role?: string; toolCallId?: string; timestamp?: number }[]): Call[] {
+  return messages.flatMap(message => message.role === "toolResult" && typeof message.toolCallId === "string"
+    ? [{ toolCallId: message.toolCallId, resultTimestamp: typeof message.timestamp === "number" ? message.timestamp : undefined }]
+    : []);
+}
+
+/** The session manager owns the journal; only the Rust child owns the derived index. */
 export class ToolCallIndexer {
-  /** Persisted payloads stay in the session store; only legacy aliases without index entries need full fallback records. */
-  private index = new Map<string, IndexedRecord>();
-  private sourceReader?: RecordReader;
-  /** Only reused bare IDs need a list of occurrence keys. */
-  private bareIdToKeys = new Map<string, string | string[]>();
-  private aliasToToolCallId = new Map<string, string>();
-  private toolCallIdToAlias = new Map<string, string>();
-  private nextShortAliasNumber = 1;
-  /**
-   * hash -> original occurrence key (or legacy bare id). Populated as
-   * records enter the indexer (`addBatch`) and on `reconstructFromSession`.
-   * Drives the pre-flush dedup pass via `lookupByContent`.
-   */
-  private contentHashToOriginal = new Map<string, string>();
-  /**
-   * Per-batch summary bodies for chain-compression summary text lookup.
-   * Each entry maps a set of toolCallIds to the summary's markdown body.
-   * Populated from CUSTOM_TYPE_SUMMARY entries at rebuild time and via
-   * `registerSummaryBody` after a successful flush.
-   */
-  private summaryBodies: Array<{ toolCallIds: string[]; text: string }> = [];
-  private summaryIndicesByKey = new Map<string, number[]>();
-  private seenSummaryEntries = new Set<string>();
-  private summaryCursor?: SessionEntryReference;
-  private chainRegistry = new Map<string, ChainCompressionEntry>();
-  private nativeSessionKey?: string;
+  private reader?: Reader;
+  private sessionId?: string;
+  private client?: NativeHelperClient;
+  private synced?: { leaf: string | null; path: string | undefined; pid: number | undefined };
+  private queue = Promise.resolve();
+  private generation = 0;
 
-  /** Rebuild a directory, never retain all historical args/results in the extension. */
-  reconstructFromSession(ctx: ExtensionContext): void {
-    const next = new ToolCallIndexer();
-    for (const _ of next.reconstruction(ctx)) { /* Drain the same replay without UI scheduling. */ }
-    this.adopt(next);
+  bindSession(reader: Reader): void {
+    const sessionId = reader.getSessionId();
+    if (reader === this.reader && sessionId === this.sessionId) return;
+    ++this.generation;
+    this.reader = reader;
+    this.sessionId = sessionId;
+    const old = this.client;
+    this.client = undefined;
+    this.synced = undefined;
+    if (old) {
+      const closed = old.dispose();
+      this.queue = Promise.all([this.queue, closed]).then(() => {});
+    }
   }
 
-  async reconstructFromSessionAsync(ctx: ExtensionContext, assertValid: () => void): Promise<void> {
-    const next = new ToolCallIndexer();
-    const sessionFile = typeof ctx.sessionManager.getSessionFile === "function"
-      ? ctx.sessionManager.getSessionFile()
-      : undefined;
-    const leafId = ctx.sessionManager.getLeafId();
-    const isOverriddenScan = Object.prototype.hasOwnProperty.call(ctx.sessionManager, "getEntryForScan");
-    if (sessionFile && leafId && !isOverriddenScan && existsSync(sessionFile)) {
-      const snap = await syncCondenseJsonl({
-        sessionKey: sessionFile,
-        jsonlPath: sessionFile,
-        leafId,
-        includeSnapshot: true,
-      });
-      assertValid();
-      if (
-        snap &&
-        snap.branchEntries > 0 &&
-        snap.branchComplete === true &&
-        snap.skippedLines === 0 &&
-        !snap.hasUnindexedLegacyAliases
-      ) {
-        next.hydrateFromNativeSnapshot(ctx.sessionManager, sessionFile, leafId, snap);
-        assertValid();
-        this.adopt(next);
-        return;
-      }
-    }
-    let slice = performance.now();
-    await setImmediate();
+  async reconstructFromSessionAsync(ctx: Pick<ExtensionContext, "sessionManager">, assertValid: () => void): Promise<void> {
     assertValid();
-    for (const _ of next.reconstruction(ctx)) {
-      if (performance.now() - slice < 8) continue;
-      await setImmediate();
+    this.bindSession(ctx.sessionManager);
+    const generation = ++this.generation;
+    this.synced = undefined;
+    try {
+      await this.access(async () => {});
       assertValid();
-      slice = performance.now();
+    } catch (error) {
+      if (generation === this.generation) await this.releaseNativeState();
+      throw error;
     }
-    assertValid();
-    this.adopt(next); // No half-restored state can escape an aborted or superseded replay.
   }
 
-  releaseNativeState(): void {
-    const key = this.nativeSessionKey;
-    if (!key) return;
-    this.nativeSessionKey = undefined;
-    void closeCondenseSession(key);
+  async releaseNativeState(): Promise<void> {
+    ++this.generation;
+    const client = this.client;
+    this.reader = undefined;
+    this.sessionId = undefined;
+    this.client = undefined;
+    this.synced = undefined;
+    await client?.dispose();
+    await this.queue;
   }
 
-  private hydrateFromNativeSnapshot(
-    reader: RecordReader,
-    sessionKey: string,
-    leafId: string,
-    snap: CondenseSyncJsonlResponse,
-  ): void {
-    this.sourceReader = reader;
-    this.nativeSessionKey = sessionKey;
-    for (const rec of snap.records ?? []) {
-      const stored: StoredRecord = {
-        toolCallId: rec.toolCallId,
-        ...(rec.resultTimestamp !== undefined ? { resultTimestamp: rec.resultTimestamp } : {}),
-        ...(rec.archiveOnly !== undefined ? { archiveOnly: rec.archiveOnly } : {}),
-        ...(rec.contentHash !== undefined ? { contentHash: rec.contentHash } : {}),
-        toolName: rec.toolName,
-        ...(rec.parentToolCallId !== undefined ? { parentToolCallId: rec.parentToolCallId } : {}),
-        isError: rec.isError,
-        ...(rec.metadataUnavailable !== undefined ? { metadataUnavailable: rec.metadataUnavailable } : {}),
-        ...(rec.spillPath !== undefined ? { spillPath: rec.spillPath } : {}),
-        ...(rec.spillBytes !== undefined ? { spillBytes: rec.spillBytes } : {}),
-        ...(rec.archiveComplete !== undefined ? { archiveComplete: rec.archiveComplete } : {}),
-        ...(rec.archiveSource !== undefined ? { archiveSource: rec.archiveSource } : {}),
-        ...(rec.argumentPath !== undefined ? { argumentPath: rec.argumentPath } : {}),
-        argsPreview: rec.argsPreview,
-        entryId: rec.entryId,
-        position: rec.position,
-        resultPreview: rec.coldPreview ? null : rec.resultPreview,
-      };
-      this.index.set(rec.key, stored);
-      if (rec.dedupSource && rec.contentHash !== undefined && !this.contentHashToOriginal.has(rec.contentHash)) {
-        this.contentHashToOriginal.set(rec.contentHash, rec.key);
+  private access<T>(operation: (client: NativeHelperClient) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const reader = this.reader;
+    if (!reader) return Promise.reject(new Error("Condense index is not bound to a session"));
+    const leaf = reader.getLeafId(), path = reader.getSessionFile(), generation = this.generation;
+    const verify = () => {
+      if (generation !== this.generation || reader.getSessionFile() !== path || reader.getSessionId() !== this.sessionId
+        || !retainsIndex(reader, leaf)) {
+        throw new CondenseBranchChangedError();
       }
-      const known = this.bareIdToKeys.get(rec.toolCallId);
-      if (known === undefined) this.bareIdToKeys.set(rec.toolCallId, rec.key);
-      else if (typeof known === "string") {
-        if (known !== rec.key) this.bareIdToKeys.set(rec.toolCallId, [known, rec.key]);
-      } else if (!known.includes(rec.key)) known.push(rec.key);
-    }
-    if (snap.refs?.length) this.registerSummaryRefs(snap.refs);
-    for (const chain of snap.chains ?? []) this.registerChain(chain);
-    for (const body of snap.summaryBodies ?? []) {
-      this.registerSummaryBody(body.toolCallIds, body.text);
-    }
-    for (const id of snap.seenSummaryEntryIds ?? []) this.seenSummaryEntries.add(id);
-    this.summaryCursor = reader.getEntryMetadata?.(leafId);
-  }
-
-  private adopt(next: ToolCallIndexer): void {
-    const prevKey = this.nativeSessionKey;
-    if (prevKey && prevKey !== next.nativeSessionKey) {
-      void closeCondenseSession(prevKey);
-    }
-    this.index = next.index;
-    this.sourceReader = next.sourceReader;
-    this.bareIdToKeys = next.bareIdToKeys;
-    this.aliasToToolCallId = next.aliasToToolCallId;
-    this.toolCallIdToAlias = next.toolCallIdToAlias;
-    this.contentHashToOriginal = next.contentHashToOriginal;
-    this.nextShortAliasNumber = next.nextShortAliasNumber;
-    this.summaryBodies = next.summaryBodies;
-    this.summaryIndicesByKey = next.summaryIndicesByKey;
-    this.seenSummaryEntries = next.seenSummaryEntries;
-    this.summaryCursor = next.summaryCursor;
-    this.chainRegistry = next.chainRegistry;
-    this.nativeSessionKey = next.nativeSessionKey;
-  }
-
-  private *reconstruction(ctx: ExtensionContext): Generator<void> {
-    this.sourceReader = ctx.sessionManager;
-    const aliases: DedupAliasEntryData[] = [];
-    const entries = readHistoryEntries(ctx.sessionManager, "branch", entry => entry.type === "custom"
-      && [CUSTOM_TYPE_INDEX, CUSTOM_TYPE_CHAIN, CUSTOM_TYPE_DEDUP_ALIAS].includes(entry.customType), { cacheAdmission: "bypass" });
-    for (const entry of customEntries(entries)) {
-      if (entry.customType === CUSTOM_TYPE_INDEX) {
-        const data = entry.data as IndexEntryData;
-        if (Array.isArray(data?.toolCalls)) for (const [position, record] of data.toolCalls.entries()) {
-          this.indexRecord(record, { entryId: entry.id, position, dedupSource: !data.backfilled });
-        }
-        if (data?.backfilled && Array.isArray(data.refs)) this.registerSummaryRefs(data.refs);
-      } else if (entry.customType === CUSTOM_TYPE_CHAIN) {
-        const data = entry.data as ChainCompressionEntry;
-        if (data?.blockId && (isSharedChain(data) ? Array.isArray(data.members) : typeof data.startUserTimestamp === "number")) {
-          this.registerChain(data);
-        }
-      } else {
-        const data = entry.data as DedupAliasEntryData;
-        if (data?.newToolCallId && data?.originalToolCallId) aliases.push(data);
-      }
-      yield;
-    }
-
-    // Legacy aliases need their own execution metadata, not a copy of the original's args.
-    const sources = new Map<string, ToolCallRecord>();
-    if (aliases.some(data => !this.index.has(occKey(data.newToolCallId, data.newResultTimestamp)))) {
-      const branch: SessionEntry[] = [];
-      for (const entry of readHistoryEntries(ctx.sessionManager, "branch",
-        entry => entry.type === "message" || entry.type === "custom_message", { cacheAdmission: "bypass" })) {
-        branch.push(entry); yield;
-      }
-      for (const batch of captureUnindexedBatchesFromSession(branch, { isSummarized: () => false })) {
-        for (const call of batch.toolCalls) sources.set(occKey(call.toolCallId, call.resultTimestamp), {
-          ...call, turnIndex: batch.turnIndex, timestamp: batch.timestamp,
-        });
-        yield;
-      }
-    }
-    for (const data of aliases) {
-      const key = occKey(data.newToolCallId, data.newResultTimestamp);
-      if (this.index.has(key)) continue;
-      const original = this.getRecord(occKey(data.originalToolCallId, data.originalResultTimestamp));
-      const own = sources.get(key) ?? (original && this.unknownLegacyOccurrence(key, original));
-      if (own) this.indexRecord(own);
-    }
-    for (const entry of readHistoryEntries(ctx.sessionManager, "branch", entry => entry.type === "custom_message"
-      && entry.customType === CUSTOM_TYPE_SUMMARY, { cacheAdmission: "bypass" })) {
-      this.syncSummaryBranch([entry]); yield;
-    }
-    this.summaryCursor = ctx.sessionManager.getEntryMetadata?.(ctx.sessionManager.getLeafId() ?? "");
-  }
-
-  /**
-   * Indexes a single record under its occurrence key and updates the
-   * bare-id reverse index + legacy-shape tracking. Shared by `addBatch` and
-   * `reconstructFromSession` so both paths key identically.
-   */
-  private indexRecord(record: ToolCallRecord, source?: Pick<StoredRecord, "entryId" | "position"> & { dedupSource?: boolean }): void {
-    const key = occKey(record.toolCallId, record.resultTimestamp);
-    if (source) {
-      const { entryId, position, dedupSource } = source;
-      const hash = record.contentHash
-        ?? (!record.spillPath || dedupSource ? hashToolResult(record.toolName, record.resultText) : undefined);
-      const evidence = projectionEvidence(record);
-      const resultPreview = record.archiveOnly && evidence.resultPreview !== undefined ? null : evidence.resultPreview;
-      this.index.set(key, {
-        ...directoryMetadata(record), ...evidence, entryId, position, resultPreview,
-        argsPreview: argumentPreview(record.args),
-        contentHash: record.spillPath ? record.contentHash : hash,
-      });
-      if (dedupSource && hash !== undefined && !this.contentHashToOriginal.has(hash)) this.contentHashToOriginal.set(hash, key);
-    } else this.index.set(key, { record });
-
-    const known = this.bareIdToKeys.get(record.toolCallId);
-    if (known === undefined) this.bareIdToKeys.set(record.toolCallId, key);
-    else if (typeof known === "string") {
-      if (known !== key) this.bareIdToKeys.set(record.toolCallId, [known, key]);
-    } else if (!known.includes(key)) known.push(key);
-  }
-
-  /** Writers append one index entry synchronously to the bound session; retain its identity, never its payload. */
-  private appendIndex(data: IndexEntryData, appendEntry: (customType: string, data?: unknown) => void): string {
-    const reader = this.sourceReader;
-    if (!reader) throw new Error("Execution archive reader is not ready");
-    const previous = reader.getLeafId();
-    appendEntry(CUSTOM_TYPE_INDEX, data);
-    const entry = reverseBranchEntryReferences(reader).next().value;
-    if (!entry || entry.id === previous || entry.type !== "custom" || entry.customType !== CUSTOM_TYPE_INDEX)
-      throw new Error("Execution archive was not persisted on the bound session");
-    return entry.id;
-  }
-
-  /**
-   * True when the addressed occurrence owns an index record with pruning active.
-   *
-   * STRICT lookup: no bare-id uniquification happens here, unlike
-   * `resolveToolCallId`/`getRecord`/`getRecordsForId`. A bare-id fallback
-   * in this method would be a silent correctness bug - it would report an
-   * unrelated LIVE tool result as summarized merely because an older
-   * occurrence of the same provider-reused id was summarized. Callers that
-   * need bare-id resolution use `resolveToolCallId` (unambiguous case) or
-   * `getRecordsForId` (all occurrences).
-   *
-   * `pruneMessages` uses this to decide whether to stub-replace a
-   * ToolResultMessage, including duplicates with their own index records.
-   */
-  isSummarized(occurrenceKey: string): boolean {
-    const item = this.index.get(occurrenceKey);
-    return !!item && !("record" in item ? item.record : item).archiveOnly;
-  }
-
-  hasRecord(key: string): boolean { return this.index.has(key); }
-
-  /** Stub and protection facts for an exact occurrence, with no archive body read. */
-  getProjectionEvidence(key: string): ProjectionEvidence | undefined {
-    const item = this.index.get(key);
-    if (!item) return undefined;
-    if ("record" in item) return projectionEvidence(item.record);
-    return item.resultPreview === null ? { ...item, resultPreview: undefined } : item;
-  }
-
-  /** Only recoverable occurrences can be used to prepare replacements. */
-  getCandidateStubEvidence(keys: readonly string[]): Map<string, ToolStubEvidence> {
-    const previews = this.readColdPreviews(keys);
-    const candidates = new Map<string, ToolStubEvidence>();
-    for (const key of keys) {
-      const item = this.index.get(key);
-      if (!item) continue;
-      const evidence = "record" in item ? projectionEvidence(item.record) : item;
-      if (evidence.metadataUnavailable || evidence.archiveComplete === false) continue;
-      if (evidence.resultPreview !== null) candidates.set(key, evidence);
-      else {
-        const resultPreview = previews.get(key);
-        if (resultPreview !== undefined) candidates.set(key, { ...evidence, resultPreview });
-      }
-    }
-    return candidates;
-  }
-
-  /** Directory/parent selection must not load archived argument or result bodies. */
-  *directory(): Generator<DirectoryMetadata & { occurrence: string; ref: string; argsPreview: string }> {
-    for (const [key, item] of this.index) {
-      const record = "record" in item ? item.record : item;
-      yield { ...directoryMetadata(record), occurrence: key, ref: this.getShortRefForToolCallId(key) ?? key,
-        argsPreview: "record" in item ? argumentPreview(item.record.args) : item.argsPreview };
-    }
-  }
-
-  /**
-   * Register short aliases for a summary message so future recovery queries can
-   * resolve the short ids back to the persisted toolCallIds.
-   */
-  registerSummaryRefs(refs: SummaryToolCallRef[]): void {
-    for (const ref of refs) {
-      if (!ref.shortId || !ref.toolCallId) continue;
-      const key = occKey(ref.toolCallId, ref.resultTimestamp);
-      if (ref.shortId !== key) {
-        this.aliasToToolCallId.set(ref.shortId, key);
-        this.toolCallIdToAlias.set(key, ref.shortId);
-      }
-      const match = /^t(\d+)$/.exec(ref.shortId);
-      if (match) {
-        this.nextShortAliasNumber = Math.max(this.nextShortAliasNumber, Number(match[1]) + 1);
-      }
-    }
-  }
-
-  /**
-   * Resolve a short ref, full occurrence key, or unique legacy bare ID
-   * to the addressed occurrence's own key.
-   *
-   * Order:
-   *   1. Direct hit in `this.index` (canonical occurrence key).
-   *   2. Short-ref (`t3`) → underlying occurrence key.
-   *   3. Bare id with exactly ONE occurrence → that occurrence's key.
-   *
-   * A bare id with several occurrences resolves to undefined here — that
-   * ambiguity is fail-closed by design; callers that must handle collisions
-   * use `getRecordsForId`.
-   *
-   * Used by `getRecord`/`lookupToolCalls` so `context_tree_query` returns
-   * the addressed own record for both short refs and occurrence IDs.
-   */
-  resolveToolCallId(input: string): string | undefined {
-    if (this.index.has(input)) return input;
-    const aliased = this.aliasToToolCallId.get(input);
-    if (aliased) return aliased;
-    const keys = this.bareIdToKeys.get(input);
-    return typeof keys === "string" ? keys : undefined;
-  }
-
-  /**
-   * Returns the short alias (e.g. "t1") registered for the given occurrence
-   * key (or legacy bare id), or undefined if none was registered. Legacy
-   * summaries written before short-refs were introduced map shortId === key
-   * and intentionally return undefined here so callers (e.g. the pruner
-   * stub) can fall back to the key itself.
-   */
-  getShortRefForToolCallId(occurrenceKey: string): string | undefined {
-    return this.toolCallIdToAlias.get(occurrenceKey);
-  }
-
-  /**
-   * Look up a single record by occurrence key, short alias, or (unambiguous)
-   * bare id (used by query tool).
-   */
-  getRecord(toolCallIdOrAlias: string): ToolCallRecord | undefined {
-    const resolved = this.resolveToolCallId(toolCallIdOrAlias);
-    if (!resolved) return undefined;
-    const item = this.index.get(resolved);
-    if (!item) return undefined;
-    if ("record" in item) return item.record;
-    const record = archivedOccurrence(this.readArchiveBatch(item.entryId), item.position, resolved);
-    if (!record) {
-      throw new Error(`Execution archive record unavailable: ${resolved}`);
-    }
-    return item.activated ? { ...record, archiveOnly: false } : record;
-  }
-
-  private readArchiveBatch(entryId: string): ToolCallRecord[] | undefined {
-    const entry = this.sourceReader?.getEntryForScan(entryId);
-    return entry?.type === "custom" && entry.customType === CUSTOM_TYPE_INDEX
-      ? (entry.data as IndexEntryData)?.toolCalls : undefined;
-  }
-
-  private readColdPreviews(keys: readonly string[]): Map<string, string> {
-    // A journal can hold many occurrences; decode each source at most once per operation.
-    const byEntry = new Map<string, Array<{ key: string; position: number }>>();
-    for (const key of keys) {
-      const item = this.index.get(key);
-      if (!item || "record" in item || item.resultPreview !== null) continue;
-      const positions = byEntry.get(item.entryId);
-      const ref = { key, position: item.position };
-      if (positions) positions.push(ref);
-      else byEntry.set(item.entryId, [ref]);
-    }
-    const previews = new Map<string, string>();
-    for (const [entryId, positions] of byEntry) {
-      const records = this.readArchiveBatch(entryId);
-      for (const { key, position } of positions) {
-        const preview = archivedOccurrence(records, position, key)?.resultPreview;
-        if (typeof preview === "string") previews.set(key, preview);
-      }
-    }
-    return previews;
-  }
-
-  lookupToolCalls(toolCallIds: string[]): ToolCallRecord[] {
-    const results: ToolCallRecord[] = [];
-    for (const id of toolCallIds) {
-      const record = this.getRecord(id);
-      if (record !== undefined) {
-        results.push(record);
-      }
-    }
-    return results;
-  }
-
-  /**
-   * Every record a bare toolCallId, occurrence key, or short ref can denote,
-   * sorted by `resultTimestamp ?? timestamp` ascending. A bare id with
-   * multiple occurrences returns all of them; an occurrence key/short ref
-   * returns exactly the one record it resolves to.
-   *
-   * The sort is display order for a multi-match listing, not a causal
-   * clock: it mixes a tool-result timestamp with a batch-capture timestamp,
-   * which are both epoch ms from the same session and adequate for a
-   * listing but not a strict ordering guarantee.
-   */
-  getRecordsForId(input: string): ToolCallRecord[] {
-    const block = this.chainRegistry.get(input);
-    if (block) return this.lookupToolCalls(chainMembers(block).flatMap(member => member.droppedOccurrenceKeys ?? member.droppedToolCallIds));
-    const keys = this.bareIdToKeys.get(input);
-    const records = (typeof keys === "string" ? [keys] : keys ?? [])
-      .map((k) => this.getRecord(k))
-      .filter((r): r is ToolCallRecord => r !== undefined);
-
-    if (records.length > 0) {
-      return records.sort((a, b) => (a.resultTimestamp ?? a.timestamp) - (b.resultTimestamp ?? b.timestamp));
-    }
-    const record = this.getRecord(input);
-    return record ? [record] : [];
-  }
-
-  /**
-   * True when the bare id is LEGACY-ONLY: a record is indexed under the
-   * bare key AND that bare id has no occurrence-keyed siblings. A legacy
-   * record has no `resultTimestamp`, so `occKey` keys it under its bare id
-   * - meaning it already lives in `index` under that exact string; this is
-   * a derivation, not a separate container.
-   *
-   * A session that spans the upgrade can hold BOTH a legacy bare record
-   * and modern occurrence records under the same bare id (e.g. legacy
-   * `bash_23` plus `bash_23@2150`). In that mixed case this must return
-   * false: a live, unrelated `bash_23@9150` result is not the legacy one,
-   * and a permissive true here would stub it with the stale legacy content
-   * - the exact collision this bare-id path exists to avoid re-introducing.
-   * `bareIdToKeys` already tracks every key minted under a bare id, so a
-   * single-key entry is the discriminant. The pruner's only sanctioned
-   * bare-id path.
-   */
-  hasLegacyBareRecord(toolCallId: string): boolean {
-    const item = this.index.get(toolCallId);
-    if (!item || ("record" in item ? item.record : item).archiveOnly) return false;
-    return typeof this.bareIdToKeys.get(toolCallId) === "string";
-  }
-
-  /**
-   * Returns the toolCallId of an already-indexed record whose
-   * `(toolName, exact resultText)` matches the supplied input, or
-   * `undefined` if there is no match. Driven by the in-memory
-   * `contentHashToOriginal` map; only consults records that entered the
-   * indexer via `addBatch` (i.e. previous successful prunes) or were
-   * replayed at reconstruction time.
-   *
-   * Returns `undefined` for hash misses; consumers should treat that as
-   * "not a duplicate".
-   */
-  lookupByContent(toolName: string, resultText: string): string | undefined {
-    const hash = hashToolResult(toolName, resultText);
-    return this.contentHashToOriginal.get(hash);
-  }
-
-  /** Duplicate bodies still have independent execution identity and recall refs. */
-  registerDuplicate(
-    newKey: string,
-    originalKey: string,
-    appendEntry: (customType: string, data?: unknown) => void,
-    occurrence?: ToolCallRecord,
-  ): void {
-    if (newKey === originalKey) return;
-    const original = this.getRecord(originalKey);
-    const own = occurrence ?? (original && this.unknownLegacyOccurrence(newKey, original));
-    if (!own) return;
-    const existingRef = this.getShortRefForToolCallId(newKey);
-    const { refs, nextIndex } = existingRef
-      ? { refs: [{ shortId: existingRef, toolCallId: own.toolCallId, resultTimestamp: own.resultTimestamp }], nextIndex: this.nextShortAliasNumber }
-      : buildShortToolCallRefs([own], this.nextShortAliasNumber);
-    const entryId = this.appendIndex({ toolCalls: [own], backfilled: true, refs }, appendEntry);
-    this.nextShortAliasNumber = nextIndex;
-    this.indexRecord(own, { entryId, position: 0 });
-    this.registerSummaryRefs(refs);
-  }
-
-  private unknownLegacyOccurrence(key: string, original: ToolCallRecord): ToolCallRecord {
-    const { toolCallId, resultTimestamp } = parseOccKey(key);
-    return {
-      ...original, toolCallId, resultTimestamp, args: {}, turnIndex: -1,
-      timestamp: resultTimestamp ?? 0, metadataUnavailable: true, archiveComplete: false,
     };
-  }
-
-  /**
-   * Stores summary body text keyed by the toolCallIds it covers.
-   * Called after a successful flush so `getPerBatchSummaryTextForToolCallIds`
-   * can serve chain summaries without re-scanning session entries.
-   */
-  syncSummaryEntries(ctx: ExtensionContext): void {
-    const manager = ctx.sessionManager;
-    const select = (entry: SessionEntryReference) => entry.type === "custom_message"
-      && entry.customType === CUSTOM_TYPE_SUMMARY && !this.seenSummaryEntries.has(entry.id);
-    if (manager !== this.sourceReader || !manager.getEntryMetadata) {
-      this.syncSummaryBranch(readHistoryEntries(manager, "branch", select));
-      return;
-    }
-    // Only immutable metadata identities prove an already-scanned prefix. A
-    // different branch or a rebuilt prefix falls back to scanning that path.
-    const tail: SessionEntry[] = [];
-    let head: SessionEntryReference | undefined;
-    for (const entry of reverseBranchEntryReferences(manager)) {
-      head ??= entry;
-      if (entry === this.summaryCursor) break;
-      if (!select(entry)) continue;
-      const body = manager.getEntry(entry.id);
-      if (!body) throw new Error(`Session entry not found: ${entry.id}`);
-      tail.push(body);
-    }
-    this.syncSummaryBranch(tail.reverse());
-    this.summaryCursor = head;
-  }
-
-  private syncSummaryBranch(branch: Iterable<SessionEntry>): void {
-    for (const entry of branch) {
-      if (entry.type !== "custom_message" || entry.customType !== CUSTOM_TYPE_SUMMARY || this.seenSummaryEntries.has(entry.id)) continue;
-      const refs = normalizeSummaryToolCallRefs(entry.details);
-      this.registerSummaryRefs(refs);
-      const text = typeof entry.content === "string" ? entry.content
-        : entry.content.filter(block => block.type === "text").map(block => block.text).join("\n");
-      const members = summaryGroupMembers(entry);
-      if (members) {
-        for (const member of members) this.registerSummaryBody(
-          member.toolCallRefs.map(ref => occKey(ref.toolCallId, ref.resultTimestamp)),
-          detachString(text.slice(member.bodyStart, member.bodyEnd)));
-      } else this.registerSummaryBody(refs.map(ref => occKey(ref.toolCallId, ref.resultTimestamp)), text);
-      this.seenSummaryEntries.add(entry.id);
-    }
-  }
-
-  private registerSummaryBody(toolCallIds: string[], text: string): void {
-    if (!text || toolCallIds.length === 0) return;
-    const previews = this.readColdPreviews(toolCallIds);
-    const bodyIndex = this.summaryBodies.length;
-    this.summaryBodies.push({ toolCallIds, text });
-    for (const key of toolCallIds) {
-      const indices = this.summaryIndicesByKey.get(key);
-      if (indices) {
-        if (indices.at(-1) !== bodyIndex) indices.push(bodyIndex);
-      } else this.summaryIndicesByKey.set(key, [bodyIndex]);
-      const item = this.index.get(key);
-      if (!item) continue;
-      const record = "record" in item ? item.record : item;
-      if (!record.archiveOnly) continue;
-      if ("record" in item) this.index.set(key, { record: { ...item.record, archiveOnly: false } });
-      else {
-        const resultPreview = item.resultPreview === null ? previews.get(key) ?? null : item.resultPreview;
-        if (resultPreview === null) continue;
-        this.index.set(key, { ...item, archiveOnly: false, activated: true, resultPreview });
+    const task = this.queue.then(async () => {
+      verify();
+      signal?.throwIfAborted();
+      let client = this.client;
+      if (!client) {
+        const binary = resolveHelperBinary();
+        if (!binary) throw new Error("Condense requires the native index helper");
+        client = this.client = new NativeHelperClient({ binaryPath: binary, args: ["--condense-index"] });
       }
-      const hash = "record" in item
-        ? item.record.contentHash ?? (!item.record.spillPath ? hashToolResult(item.record.toolName, item.record.resultText) : undefined)
-        : item.contentHash;
-      if (hash && !this.contentHashToOriginal.has(hash)) this.contentHashToOriginal.set(hash, key);
+      const synced = this.synced;
+      if (!synced || path !== synced.path || !client.isRunning || client.pid !== synced.pid || !retainsIndex(reader, synced.leaf)) {
+        await this.sync(client, reader, leaf, path, verify, signal);
+      }
+      verify();
+      const result = await operation(client);
+      verify();
+      return result;
+    });
+    this.queue = task.then(() => {}, () => {});
+    return task;
+  }
+
+  private async sync(client: NativeHelperClient, reader: Reader, leaf: string | null, path: string | undefined,
+    verify: () => void, signal?: AbortSignal) {
+    const sync = (leafId: string | null, entries?: unknown[]) =>
+      client.request<SyncResult>("condense_index_sync", { leafId, path, entries }, signal);
+    const ready = await sync(leaf);
+    verify();
+    if (ready.missing) {
+      if (ready.disk) throw new Error("Condense could not verify the persisted session branch");
+      // SDK sessions without a file still keep their source entries. Forward only
+      // the new metadata and Condense payloads, without projecting a second index.
+      const tail = [];
+      for (const entry of reverseBranchEntryReferences(reader)) {
+        if (entry.id === ready.indexed) break;
+        if (path && entry.type === "message" && (entry.message.role === "user" || entry.message.role === "assistant")) {
+          throw new Error("Persisted Condense session journal is unavailable");
+        }
+        tail.push(entry);
+      }
+      for (let end = tail.length; end > 0;) {
+        const start = Math.max(0, end - BATCH);
+        const entries = tail.slice(start, end).reverse().map(entry => {
+          if ((entry.type === "custom" || entry.type === "custom_message") && INDEX_ENTRIES.has(entry.customType)) {
+            const body = reader.getEntryForScan(entry.id);
+            if (!body) throw new Error("In-memory Condense entry is unavailable");
+            return body;
+          }
+          return { id: entry.id, parentId: entry.parentId, type: entry.type };
+        });
+        const accepted = await sync(tail[start]!.id, entries);
+        verify();
+        if (accepted.missing) throw new Error("Condense could not verify the in-memory session branch");
+        end = start;
+      }
+      if (tail.length === 0) throw new Error("Condense session leaf is unavailable");
     }
+    this.synced = { leaf, path, pid: client.pid };
   }
 
-  private matchingSummaryIndices(toolCallIds: string[]): number[] {
-    if (toolCallIds.length === 0) return [];
-    const seen = new Set<number>();
-    for (const id of toolCallIds) {
-      const indices = this.summaryIndicesByKey.get(id);
-      if (indices) for (const idx of indices) seen.add(idx);
+  private query<T>(kind: string, params: Record<string, unknown> = {}, signal?: AbortSignal): Promise<T> {
+    return this.access(client => client.request<T>("condense_index_query", { kind, ...params }, signal), signal);
+  }
+
+  private batch<T, U>(kind: string, field: string, items: readonly T[], params: Record<string, unknown> = {}): Promise<U[]> {
+    if (!items.length) return Promise.resolve([]);
+    return this.access(async client => {
+      const results: U[] = [];
+      for (let i = 0; i < items.length; i += BATCH) {
+        const slice = await client.request<U[]>("condense_index_query", { kind, [field]: items.slice(i, i + BATCH), ...params });
+        results.push(...slice);
+      }
+      return results;
+    });
+  }
+
+  async membership(keys: readonly string[], summarized: boolean): Promise<Set<string>> {
+    return new Set(await this.batch<string, string>("membership", "keys", keys, { summarized }));
+  }
+
+  async isSummarized(key: string): Promise<boolean> { return (await this.membership([key], true)).has(key); }
+  async hasRecord(key: string): Promise<boolean> { return (await this.membership([key], false)).has(key); }
+
+  async projection(calls: readonly Call[], candidates = false, exact = candidates): Promise<Map<string, ProjectionEvidence>> {
+    const unique = new Map(calls.map(call => [occKey(call.toolCallId, call.resultTimestamp), call]));
+    const items = [...unique];
+    const results = await this.batch<Call, ProjectionEvidence | null>("projection", "calls", items.map(([, call]) => call), { candidates, exact });
+    const view = new Map<string, ProjectionEvidence>();
+    for (let i = 0; i < results.length; i++) {
+      const row = results[i];
+      if (row) view.set(items[i]![0], row);
     }
-    return seen.size <= 1 ? [...seen] : [...seen].sort((a, b) => a - b);
+    return view;
   }
 
-  hasPerBatchSummaryCoveringAny(toolCallIds: string[]): boolean {
-    for (const id of toolCallIds) {
-      if (this.summaryIndicesByKey.has(id)) return true;
+  getCandidateStubEvidence(keys: readonly string[]): Promise<Map<string, ProjectionEvidence>> {
+    return this.projection(keys.map(parseOccKey), true);
+  }
+
+  async getProjectionEvidence(key: string): Promise<ProjectionEvidence | undefined> {
+    const [row] = await this.batch<Call, ProjectionEvidence | null>("projection", "calls", [parseOccKey(key)], { exact: true });
+    return row ?? undefined;
+  }
+
+  async resolveToolCallId(id: string): Promise<string | undefined> {
+    const [keys] = await this.batch<string, string[]>("resolve", "ids", [id]);
+    return keys?.[0];
+  }
+
+  async getRecord(id: string): Promise<ToolCallRecord | undefined> {
+    const [records] = await this.getRecordGroups([id], false);
+    return records?.[0];
+  }
+
+  private async readRecord(client: NativeHelperClient, key: string): Promise<ToolCallRecord> {
+    const read = (offset: number) => client.request<RecordReply>("condense_index_query", { kind: "record", key, offset });
+    const first = await read(0);
+    if ("record" in first) {
+      if (first.record) return first.record;
+      throw new Error(`Execution archive record unavailable: ${key}`);
     }
-    return false;
-  }
-
-  /**
-   * Returns the distinct per-batch summary texts whose toolCallIds overlap the
-   * given set (dedup'd by text). Used to build the synthetic chain body and as
-   * the fusion input for the range summarizer; the >= 2 count gates fusion.
-   */
-  getPerBatchSummariesForToolCallIds(toolCallIds: string[]): string[] {
-    const indices = this.matchingSummaryIndices(toolCallIds);
-    if (indices.length === 0) return [];
-    const texts = new Set<string>();
-    for (const idx of indices) texts.add(this.summaryBodies[idx]!.text);
-    return [...texts];
-  }
-
-  getPerBatchSummaryTextForToolCallIds(toolCallIds: string[]): string {
-    return this.getPerBatchSummariesForToolCallIds(toolCallIds).join("\n\n");
-  }
-
-  /** A mixed semantic summary cannot be split by guessing from its refs. */
-  getOwnedSummaryText(toolCallIds: string[]): string | null {
-    const indices = this.matchingSummaryIndices(toolCallIds);
-    if (indices.length === 0) return "";
-    const own = new Set(toolCallIds);
-    const texts = new Set<string>();
-    for (const idx of indices) {
-      const summary = this.summaryBodies[idx]!;
-      if (summary.toolCallIds.some(id => !own.has(id))) return null;
-      texts.add(summary.text);
+    const chunks = [Buffer.from(first.chunk, "base64")];
+    for (let offset = chunks[0]!.length; offset < first.total;) {
+      const page = await read(offset);
+      if ("record" in page || page.total !== first.total || page.version !== first.version)
+        throw new Error("Execution archive changed during recall");
+      const chunk = Buffer.from(page.chunk, "base64");
+      if (!chunk.length || offset + chunk.length > first.total) throw new Error("Invalid execution archive page");
+      chunks.push(chunk);
+      offset += chunk.length;
     }
-    return [...texts].join("\n\n");
+    return JSON.parse(Buffer.concat(chunks, first.total).toString("utf8"));
   }
 
-  getToolRefsForToolCallIds(toolCallIds: string[]): string[] {
-    const refs: string[] = [];
-    for (const id of toolCallIds) {
-      const ref = this.toolCallIdToAlias.get(id);
-      if (ref) refs.push(ref);
-    }
-    return refs;
+  async getRecordGroups(ids: string[], multi = true): Promise<ToolCallRecord[][]> {
+    if (!ids.length) return [];
+    return this.access(async client => {
+      const keys = await client.request<string[][]>("condense_index_query", { kind: "resolve", ids, multi });
+      const records = new Map<string, ToolCallRecord>();
+      for (const id of new Set(keys.flat())) {
+        records.set(id, await this.readRecord(client, id));
+      }
+      return keys.map(group => group.map(key => records.get(key)!));
+    });
   }
 
-  /** Registers a chain entry in the in-memory registry. Called by chain-compressor after persisting. */
-  registerChain(entry: ChainCompressionEntry): void {
-    this.chainRegistry.set(entry.blockId, entry);
+  async getRecordsForId(id: string): Promise<ToolCallRecord[]> { return (await this.getRecordGroups([id]))[0] ?? []; }
+
+  async children(parent: string): Promise<ToolCallRecord[]> {
+    return this.access(async client => {
+      const records: ToolCallRecord[] = [];
+      for (let start = 0;; start += BATCH) {
+        const keys = await client.request<string[]>("condense_index_query", { kind: "parent", parent, start, limit: BATCH });
+        for (const key of keys) records.push(await this.readRecord(client, key));
+        if (keys.length < BATCH) return records;
+      }
+    });
   }
 
-  getChainEntries(): ChainCompressionEntry[] {
-    return [...this.chainRegistry.values()].sort((a, b) => chainMembers(a)[0].startUserTimestamp - chainMembers(b)[0].startUserTimestamp);
+  async directoryPage(offset: number, bytes: number, signal?: AbortSignal) {
+    const page = await this.query<{ data: string; total: number; version: string }>("directory", { offset, bytes }, signal);
+    return { bytes: Buffer.from(page.data, "base64"), total: page.total, version: page.version };
   }
 
-  findChainEntryByBlockId(blockId: string): ChainCompressionEntry | undefined {
-    return this.chainRegistry.get(blockId);
+  async lookupByContent(toolName: string, resultText: string): Promise<string | undefined> {
+    return (await this.query<(string | null)[]>("dedup", { hashes: [hashToolResult(toolName, resultText)] }))[0] ?? undefined;
   }
 
-  /**
-   * Adds all tool calls from a captured batch to the runtime index and
-   * persists an IndexEntryData entry to the session via the supplied
-   * appendEntry callback. The callback exists so callers can route the
-   * append through either `pi.appendEntry` (runtime delivery) or
-   * `ctx.sessionManager.appendCustomEntry` (session delivery), without the
-   * indexer needing to know which one is active.
-   */
+  private reserve(calls: Call[], reuse: boolean) {
+    return this.batch<Call, SummaryToolCallRef>("allocate_refs", "calls", calls, { reuse });
+  }
+
+  async registerDuplicate(newKey: string, originalKey: string, append: AppendEntry, occurrence?: ToolCallRecord): Promise<void> {
+    if (newKey === originalKey) return;
+    const original = occurrence ? undefined : await this.getRecord(originalKey);
+    const own = occurrence ?? (original && { ...original, ...parseOccKey(newKey), args: {}, turnIndex: -1,
+      timestamp: parseOccKey(newKey).resultTimestamp ?? 0, metadataUnavailable: true, archiveComplete: false });
+    if (!own) return;
+    const refs = await this.reserve([own], true);
+    this.appendIndex({ toolCalls: [own], backfilled: true, refs }, append);
+  }
+
+  hasPerBatchSummaryCoveringAny(keys: string[]) { return this.query<boolean>("summary", { mode: "has_any", keys }); }
+  getPerBatchSummariesForToolCallIds(keys: string[]) { return this.query<string[]>("summary", { mode: "list", keys }); }
+  getOwnedSummaryText(keys: string[]) { return this.query<string | null>("summary", { mode: "owned", keys }); }
+  getToolRefsForToolCallIds(keys: string[]) { return this.query<string[]>("summary", { mode: "refs", keys }); }
+
+  async getShortRefForToolCallId(key: string) { return (await this.getToolRefsForToolCallIds([key]))[0]; }
+  async getPerBatchSummaryTextForToolCallIds(keys: string[]) { return (await this.getPerBatchSummariesForToolCallIds(keys)).join("\n\n"); }
+
+  async getChainEntries(messages: readonly { timestamp?: number }[]): Promise<ChainCompressionEntry[]> {
+    const stamps = [...new Set(messages.flatMap(message => typeof message.timestamp === "number" && Number.isFinite(message.timestamp)
+      ? [message.timestamp] : []))];
+    if (stamps.length === 0) return [];
+    return this.access(async client => {
+      const entries: ChainCompressionEntry[] = [];
+      for (let start = 0;; start += BATCH) {
+        const page = await client.request<ChainCompressionEntry[]>("condense_index_query", { kind: "chains", stamps, start, limit: BATCH });
+        entries.push(...page);
+        if (page.length < BATCH) break;
+      }
+      return entries.sort((a, b) => chainMembers(a)[0].startUserTimestamp - chainMembers(b)[0].startUserTimestamp);
+    });
+  }
+
+  getChainIds() { return this.query<string[]>("chain_ids"); }
+  getChainStarts() { return this.query<number[]>("chain_starts"); }
+  hasSharedChains() { return this.query<boolean>("has_shared_chains"); }
+
+  async findChainEntryByBlockId(blockId: string): Promise<ChainCompressionEntry | undefined> {
+    return await this.query<ChainCompressionEntry | null>("chain", { blockId }) ?? undefined;
+  }
+
+  private appendIndex(data: IndexEntryData, append: AppendEntry): void {
+    const reader = this.reader;
+    if (!reader) throw Error("Execution archive reader is not ready");
+    const previous = reader.getLeafId();
+    append(CUSTOM_TYPE_INDEX, data);
+    const head = reverseBranchEntryReferences(reader).next().value;
+    if (!head || head.parentId !== previous || head.type !== "custom" || head.customType !== CUSTOM_TYPE_INDEX)
+      throw Error("Execution archive was not persisted on the bound session");
+  }
+
   addBatch(
     batch: CapturedBatch,
     appendEntry: (customType: string, data?: unknown) => void,
@@ -763,10 +362,7 @@ export class ToolCallIndexer {
       records.push(record);
     }
 
-    const entryId = this.appendIndex({ toolCalls: records, ...(archiveOnly ? { backfilled: true } : {}) }, appendEntry);
-    for (const [position, record] of records.entries()) {
-      this.indexRecord(record, { entryId, position, dedupSource: !archiveOnly });
-    }
+    this.appendIndex({ toolCalls: records, ...(archiveOnly ? { backfilled: true } : {}) }, appendEntry);
   }
 
   private sameArchive(existing: ToolCallRecord, incoming: ToolCallRecord): boolean {
@@ -781,7 +377,7 @@ export class ToolCallIndexer {
         : existing.resultText === incoming.resultText);
   }
 
-  private async archiveExists(record: ToolCallRecord, incoming: ToolCallRecord): Promise<boolean> {
+  private async archiveExists(record: ToolCallRecord, incoming = record): Promise<boolean> {
     if (!record.spillPath) return true;
     try {
       const info = await stat(record.spillPath);
@@ -794,55 +390,33 @@ export class ToolCallIndexer {
     }
   }
 
-  /**
-   * Atomic recoverability backfill for an uncovered chain (spec
-   * 2026-08-14-uncovered-chain-deterministic-backfill). Append-before-commit:
-   * in-memory maps are touched only after the index entry persisted. Records
-   * never seed contentHashToOriginal (dedup poison guard). Refs ride the
-   * entry so they survive session restart without a summary message.
-   */
-  async backfillChainRecords(
-    records: ToolCallRecord[],
-    opts: {
-      spillThreshold: number;
-      spillPreviewBytes: number;
-      sessionDir: string;
-      sessionId: string;
-      appendEntry: (customType: string, data?: unknown) => void;
-      assertValid?: () => void;
-    },
-  ): Promise<SummaryToolCallRef[]> {
-    const refs: SummaryToolCallRef[] = [], changed: ToolCallRecord[] = [], changedRefs: SummaryToolCallRef[] = [];
-    for (const r of records) {
+  /** Commit only after the source archive is available, never via a speculative in-memory record. */
+  async backfillChainRecords(records: ToolCallRecord[], opts: {
+    spillThreshold: number;
+    spillPreviewBytes: number;
+    sessionDir: string;
+    sessionId: string;
+    appendEntry: AppendEntry;
+    assertValid?: () => void;
+  }): Promise<SummaryToolCallRef[]> {
+    const refs = await this.reserve(records, true);
+    const current = await this.getRecordGroups(records.map(record => occKey(record.toolCallId, record.resultTimestamp)), false);
+    const chosen: SummaryToolCallRef[] = [], changed: ToolCallRecord[] = [], changedRefs: SummaryToolCallRef[] = [];
+    for (const [i, record] of records.entries()) {
       opts.assertValid?.();
-      const key = occKey(r.toolCallId, r.resultTimestamp), existing = this.getRecord(key);
-      const shortId = this.toolCallIdToAlias.get(key);
-      const matches = existing !== undefined && this.sameArchive(existing, r);
-      if (matches && shortId && await this.archiveExists(existing, r)) {
-        refs.push({ shortId, toolCallId: r.toolCallId, resultTimestamp: r.resultTimestamp });
-        continue;
+      const ref = refs[i]!, existing = current[i]?.[0];
+      const matches = existing !== undefined && this.sameArchive(existing, record);
+      if (matches && await this.archiveExists(existing, record)) {
+        const oldRef = await this.getShortRefForToolCallId(occKey(record.toolCallId, record.resultTimestamp));
+        if (oldRef) { chosen.push({ ...ref, shortId: oldRef }); continue; }
       }
-      if (r.resultText.length >= opts.spillThreshold) {
-        const path = blobPathFor(opts.sessionDir, opts.sessionId, key);
-        await mkdir(blobDirFor(opts.sessionDir, opts.sessionId), { recursive: true });
-        opts.assertValid?.();
-        await writeFile(path, r.resultText, "utf-8"); // throw = abort backfill (fail-closed)
-        opts.assertValid?.();
-        applySpill(r, path, opts.spillPreviewBytes);
-      }
-      if (!await this.archiveExists(r, r)) throw new Error("Execution archive unavailable");
-      if (matches && !existing.archiveOnly) r.archiveOnly = false;
-      const allocation = shortId ? undefined : buildShortToolCallRefs([r], this.nextShortAliasNumber);
-      if (allocation) this.nextShortAliasNumber = allocation.nextIndex; // failures may burn numbers, never reuse them
-      const ref = shortId ? { shortId, toolCallId: r.toolCallId, resultTimestamp: r.resultTimestamp } : allocation!.refs[0]!;
-      refs.push(ref); changedRefs.push(ref); changed.push(r);
+      if (record.resultText.length >= opts.spillThreshold) await spillToolResult(record, opts);
+      if (!await this.archiveExists(record)) throw Error("Execution archive unavailable");
+      if (matches && !existing.archiveOnly) record.archiveOnly = false;
+      chosen.push(ref); changedRefs.push(ref); changed.push(record);
     }
     opts.assertValid?.();
-    if (changed.length) {
-      const entryId = this.appendIndex({ toolCalls: changed, backfilled: true, refs: changedRefs }, opts.appendEntry);
-      for (const [position, record] of changed.entries()) this.indexRecord(record, { entryId, position });
-      this.registerSummaryRefs(changedRefs);
-    }
-    return refs;
+    if (changed.length) this.appendIndex({ toolCalls: changed, backfilled: true, refs: changedRefs }, opts.appendEntry);
+    return chosen;
   }
 }

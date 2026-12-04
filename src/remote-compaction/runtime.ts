@@ -9,9 +9,8 @@ import {
   type ExtensionAPI, type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
-  METIS_EVENTS, isCodexCompactionOwnerRequest, textCompactionMode,
-  type CodexCompactionOwnerRequest, type BeforeRemoteCompactRequest, type CondenseProjectRequest,
-  type GoalProjectRequest,
+  METIS_EVENTS, isCodexCompactionOwnerRequest, requestCondenseProjection, textCompactionMode,
+  type CodexCompactionOwnerRequest, type BeforeRemoteCompactRequest, type GoalProjectRequest,
 } from "../collaboration.ts";
 import {
   KEY, MARKER, MAX_BYTES, PORTABLE_ENTRY, record, digest, ours, checkpoint, rawBranch,
@@ -543,11 +542,11 @@ export function registerCodexCompaction(pi: ExtensionAPI) {
       const goal: GoalProjectRequest = { messages: prefix };
       pi.events.emit(METIS_EVENTS.goalProject, goal);
       prefix = goal.messages as typeof prefix;
-      const projection: CondenseProjectRequest = { sessionId: session, api: model?.api,
-        messages: prefix, maintenance: true, includeSummaries: true };
-      pi.events.emit(METIS_EVENTS.condenseProject, projection);
+      const projection = await requestCondenseProjection(pi.events, {
+        sessionId: session, api: model?.api, messages: prefix, maintenance: true, includeSummaries: true,
+      });
       if (projection.busy) throw new Error("Context projection is busy; retry compaction after it settles");
-      prefix = projection.messages as typeof prefix;
+      prefix = projection.messages;
       // This is a local visible-prefix estimate, not provider tokenization.
       // Opaque checkpoint contents are unknown; never count ciphertext as text.
       const budget = inputBudget(prefix, ctx,
