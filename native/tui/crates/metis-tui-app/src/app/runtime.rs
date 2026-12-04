@@ -1,0 +1,753 @@
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use metis_tui_protocol::{BinaryBlobKind, NotifyLevel};
+use metis_tui_render::{CellBuffer, DiffEmitter, DiffOptions};
+use metis_tui_tty::keys::{KeyContext, matches_key};
+use metis_tui_tty::mouse::{WheelScrollAccelerator, WheelScrollLines, parse_mouse_event};
+use metis_tui_tty::paste_burst::{CharDecision, FlushResult, PasteBurst};
+use metis_tui_tty::platform::{NativeTty, TerminalSize, TtyBackend, parse_editor_argv};
+use metis_tui_tty::protocol::CELL_PIXEL_SIZE_QUERY;
+use metis_tui_tty::stdin_buffer::StdinEvent;
+use metis_tui_tty::writer::{EnvLookup, ProcessEnv};
+use metis_tui_tty::{SessionOptions, TtySession};
+use metis_tui_visual::{ClipboardEnv, ClipboardError, ClipboardSession, parse_csi_16t_response};
+use metis_tui_widgets::{
+    SearchDaemonClient, ServeIpcClient, ServiceOutcome, shared_search_daemon_endpoint,
+    shared_serve_ipc_endpoint,
+};
+use tokio::sync::mpsc;
+
+use crate::backend::{BackendError, BackendLaunchConfig, BackendSupervisor};
+use crate::cli::{ENV_METIS_RELEASE, PairedCommand, exit_dump_enabled};
+use crate::input_bridge::extract_plain_char;
+use crate::ipc::{IpcClient, IpcEndpoint, IpcEvent};
+use crate::modals::FocusTarget;
+
+use super::{
+    AppCommand, AppState, clamp_animation_deadline, copy_to_clipboard, detect_kitty_graphics,
+};
+
+const SERVICE_POLL_INTERVAL: Duration = Duration::from_millis(30);
+const EXIT_DUMP_MAX_LINES: usize = 500;
+
+struct StdinPauseGate {
+    paused: AtomicBool,
+    in_read: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl StdinPauseGate {
+    fn new() -> Self {
+        Self {
+            paused: AtomicBool::new(false),
+            in_read: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn pause_and_wait(&self) {
+        self.paused.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.in_read.lock() {
+            while *guard {
+                guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+
+    fn resume(&self) {
+        self.paused.store(false, Ordering::Release);
+        self.cv.notify_all();
+    }
+}
+
+enum StdinMsg {
+    Bytes(Vec<u8>),
+    Resize,
+}
+
+struct NativeServicesRuntime {
+    serve: Option<ServeIpcClient>,
+    search: Option<SearchDaemonClient>,
+    git_pending: bool,
+    search_pending: bool,
+}
+
+impl NativeServicesRuntime {
+    fn from_env(env: &impl EnvLookup) -> Self {
+        Self {
+            serve: resolve_serve_ipc_endpoint(env).map(ServeIpcClient::new),
+            search: resolve_search_daemon_endpoint(env).map(SearchDaemonClient::new),
+            git_pending: false,
+            search_pending: false,
+        }
+    }
+
+    fn has_search(&self) -> bool {
+        self.search.is_some()
+    }
+
+    fn has_pending_poll(&self) -> bool {
+        self.git_pending || self.search_pending
+    }
+
+    fn request_git(&mut self, cwd: PathBuf) {
+        if let Some(client) = &self.serve {
+            client.request_git_changes(cwd);
+            self.git_pending = true;
+        }
+    }
+
+    fn request_search(&mut self, state: &mut AppState, query: String, limit: u32) -> Option<AppCommand> {
+        if let Some(client) = &self.search {
+            let daemon_gen = client.request_file_search(state.cwd_path.clone(), query, limit);
+            state.set_pending_search_daemon_gen(daemon_gen);
+            self.search_pending = true;
+            None
+        } else {
+            state.apply_search_daemon_result(ServiceOutcome::Unavailable("disabled".into()))
+        }
+    }
+
+    fn poll(&mut self, state: &mut AppState) -> (bool, Vec<AppCommand>) {
+        let mut dirty = false;
+        let mut cmds = Vec::new();
+        if self.git_pending
+            && let Some(client) = &self.serve
+            && let Some(outcome) = client.poll_git_changes()
+        {
+            self.git_pending = false;
+            if matches!(outcome, ServiceOutcome::Ready(_)) {
+                dirty = true;
+            }
+            state.apply_git_changes(outcome);
+        }
+        if self.search_pending
+            && let Some(client) = &self.search
+            && let Some(outcome) = client.poll_file_search()
+        {
+            self.search_pending = false;
+            dirty = true;
+            if let Some(cmd) = state.apply_search_daemon_result(outcome) {
+                cmds.push(cmd);
+            }
+        }
+        (dirty, cmds)
+    }
+}
+
+fn find_bundled_native_tool(subpath: &str) -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        for ancestor in exe.ancestors().take(7) {
+            let candidate = ancestor.join("assets").join("native-tools").join(subpath);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors().take(6) {
+            let candidate = ancestor.join("assets").join("native-tools").join(subpath);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn platform_tool_relpath(dir: &str, stem: &str) -> String {
+    if cfg!(windows) {
+        format!("{dir}/win32-x64/{stem}.exe")
+    } else if cfg!(target_os = "macos") {
+        let arch = if cfg!(target_arch = "aarch64") { "darwin-arm64" } else { "darwin-x64" };
+        format!("{dir}/{arch}/{stem}")
+    } else {
+        format!("{dir}/linux-x64/{stem}")
+    }
+}
+
+fn resolve_serve_ipc_endpoint(env: &impl EnvLookup) -> Option<String> {
+    if let Some(ep) = env.get("METIS_SERVE_IPC_ENDPOINT").filter(|s| !s.trim().is_empty()) {
+        return Some(ep);
+    }
+    let bin = find_bundled_native_tool(&platform_tool_relpath("helper", "metis_serve_ipc"))?;
+    shared_serve_ipc_endpoint(&bin.to_string_lossy())
+}
+
+fn resolve_search_daemon_endpoint(env: &impl EnvLookup) -> Option<String> {
+    if env.get("METIS_SEARCH_NO_DAEMON").as_deref() == Some("1")
+        || env.get("METIS_SEARCH_DAEMON_BIN").is_some()
+    {
+        return None;
+    }
+    if let Some(ep) = env
+        .get("METIS_SEARCH_DAEMON_ENDPOINT")
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(ep);
+    }
+    let bin = find_bundled_native_tool(&platform_tool_relpath("search", "metis_search_daemon"))?;
+    Some(shared_search_daemon_endpoint(&bin.to_string_lossy()))
+}
+
+struct TuiRuntime<'a, E: EnvLookup> {
+    state: AppState,
+    ipc: IpcClient,
+    tty: TtySession<NativeTty>,
+    clipboard: ClipboardSession,
+    services: NativeServicesRuntime,
+    env: &'a E,
+    pause_gate: Arc<StdinPauseGate>,
+    prev_frame: Option<CellBuffer>,
+    size: TerminalSize,
+}
+
+impl<E: EnvLookup> TuiRuntime<'_, E> {
+    fn with_tty_lease<T>(&mut self, run: impl FnOnce(&mut AppState, &mut TtySession<NativeTty>, &E) -> T) -> T {
+        self.pause_gate.pause_and_wait();
+        let res = run(&mut self.state, &mut self.tty, self.env);
+        self.pause_gate.resume();
+        self.prev_frame = None;
+        let _ = self.tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
+        res
+    }
+
+    fn execute_commands(&mut self, cmds: Vec<AppCommand>) -> io::Result<()> {
+        let mut queue: VecDeque<AppCommand> = cmds.into();
+        while let Some(cmd) = queue.pop_front() {
+            match cmd {
+                AppCommand::SendEnvelope(env_msg) => {
+                    let _ = self.ipc.try_send_envelope(*env_msg);
+                }
+                AppCommand::SetTitle(title) => {
+                    let _ = self.tty.set_title(&title);
+                }
+                AppCommand::WriteTerminalRaw(raw) => {
+                    let _ = self.tty.write_raw(raw.as_bytes());
+                }
+                AppCommand::RefreshGitChanges => {
+                    self.services.request_git(self.state.cwd_path.clone());
+                }
+                AppCommand::QuerySearchDaemon { query, limit } => {
+                    if let Some(fallback) = self.services.request_search(&mut self.state, query, limit) {
+                        queue.push_back(fallback);
+                    }
+                }
+                AppCommand::CopyToClipboard(text) => {
+                    if let Err(err) = self.clipboard.copy_text(&text) {
+                        let mut write_raw = |bytes: &[u8]| self.tty.write_raw(bytes);
+                        if let Err(fb_err) = copy_to_clipboard(&text, self.env, &mut write_raw) {
+                            self.state.store.push_notification(
+                                NotifyLevel::Warning,
+                                format!("Clipboard failed ({err}); OSC 52 fallback skipped: {fb_err}"),
+                            );
+                        }
+                    }
+                }
+                AppCommand::PasteFromClipboard => match self.clipboard.paste_image() {
+                    Ok(pasted) => self.state.attach_pasted_image(pasted),
+                    Err(_) => match self.clipboard.paste_text() {
+                        Ok(text) if !text.is_empty() => {
+                            queue.extend(self.state.handle_paste(&text));
+                        }
+                        Ok(_) | Err(ClipboardError::NoContent) => {
+                            self.state.store.push_notification(NotifyLevel::Info, "Clipboard is empty");
+                        }
+                        Err(err) => {
+                            self.state.store.push_notification(
+                                NotifyLevel::Warning,
+                                format!("Clipboard paste unavailable: {err}"),
+                            );
+                        }
+                    },
+                },
+                AppCommand::OpenExternalEditor => {
+                    if let Ok(new_size) = self.with_tty_lease(run_external_editor_lease) {
+                        self.size = new_size;
+                    }
+                }
+                AppCommand::OpenExternalEditorForQuestionnaire {
+                    target,
+                    initial_value,
+                } => {
+                    let res = self.with_tty_lease(|st, tty, env| {
+                        run_external_editor_for_text(st, tty, env, &initial_value)
+                    });
+                    if let Ok((edited, new_size)) = res {
+                        self.size = new_size;
+                        if let Some(q) = &mut self.state.modals.questionnaire {
+                            q.apply_external_editor_result(target, edited);
+                        }
+                    }
+                }
+                AppCommand::Suspend => {
+                    let outcome = self.with_tty_lease(|_, tty, env| tty.suspend_and_resume(env));
+                    match outcome {
+                        Ok(resumed) => self.size = resumed.size,
+                        Err(err) => self.state.store.push_notification(
+                            NotifyLevel::Warning,
+                            format!("Suspend unavailable: {err}"),
+                        ),
+                    }
+                }
+                AppCommand::Quit { exit_dump } => {
+                    self.state.exit_dump = exit_dump;
+                    self.state.should_quit = true;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub async fn run_tui(
+    host_cmd: PairedCommand,
+    passthrough_args: Vec<OsString>,
+) -> Result<i32, Box<dyn std::error::Error>> {
+    let env = ProcessEnv;
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let release = env
+        .get(ENV_METIS_RELEASE)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let endpoint = IpcEndpoint::for_invocation()?;
+    let launch_cfg = BackendLaunchConfig::new(host_cmd, endpoint, release.clone(), cwd.clone(), passthrough_args);
+
+    let (mut supervisor, ipc) = BackendSupervisor::spawn_and_connect(launch_cfg)
+        .await
+        .map_err(|e: BackendError| Box::new(e) as Box<dyn std::error::Error>)?;
+
+    #[cfg(unix)]
+    let native_tty = NativeTty::stdio();
+    #[cfg(windows)]
+    let native_tty = NativeTty::stdio()?;
+
+    let mut tty = TtySession::new(native_tty, &env, SessionOptions::default()).with_global_panic_restore();
+    tty.start(&env)?;
+    let _ = tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
+
+    let mut services = NativeServicesRuntime::from_env(&env);
+    let mut state = AppState::new(cwd.display().to_string(), exit_dump_enabled(&env));
+    state.store.doc.set_kitty_graphics(detect_kitty_graphics(&env));
+    state.search_daemon_enabled = services.has_search();
+    services.request_git(cwd);
+
+    let hello = state.build_hello_envelope(release);
+    ipc.send_control(hello.id.clone(), hello.message).await?;
+
+    let emitter = DiffEmitter::new(DiffOptions::default());
+    let mut wheel = WheelScrollAccelerator::from_env(WheelScrollLines::Auto, &env);
+    let mut paste_burst = PasteBurst::new();
+
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<StdinMsg>(64);
+    let stop_reader = Arc::new(AtomicBool::new(false));
+    let pause_gate = Arc::new(StdinPauseGate::new());
+    let reader_handle = spawn_stdin_reader_thread(stdin_tx, Arc::clone(&stop_reader), Arc::clone(&pause_gate));
+
+    let size = tty.size().unwrap_or_default();
+    let (buf, ansi) = state.render_ansi(None, size.cols, size.rows, &emitter);
+    tty.write_frame(ansi.as_bytes())?;
+    tty.pacer_mut().mark_emitted(Instant::now());
+
+    let mut rt = TuiRuntime {
+        state,
+        ipc,
+        tty,
+        clipboard: ClipboardSession::new(ClipboardEnv::detect()),
+        services,
+        env: &env,
+        pause_gate,
+        prev_frame: Some(buf),
+        size,
+    };
+
+    let mut next_anim_at: Option<Instant> = None;
+
+    while !rt.state.should_quit {
+        let now = Instant::now();
+        next_anim_at = clamp_animation_deadline(next_anim_at, now, rt.state.next_animation_interval());
+        let service_deadline = rt.services.has_pending_poll().then_some(now + SERVICE_POLL_INTERVAL);
+        let wait_until = [
+            rt.tty.next_deadline(),
+            paste_burst.handoff_deadline(),
+            next_anim_at,
+            service_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+
+        let timer_fut = async {
+            match wait_until {
+                Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            Some(msg) = stdin_rx.recv() => match msg {
+                StdinMsg::Bytes(bytes) => {
+                    let ts = Instant::now();
+                    let events = rt.tty.feed_bytes(&bytes, ts)?;
+                    let ctx = rt.tty.key_context();
+                    let cmds = process_stdin_events(&mut rt.state, events, ctx, &mut wheel, &mut paste_burst, ts);
+                    rt.execute_commands(cmds)?;
+                    rt.tty.pacer_mut().request_immediate(Instant::now());
+                }
+                StdinMsg::Resize => {
+                    if let Ok(new_size) = rt.tty.size()
+                        && new_size != rt.size
+                    {
+                        rt.size = new_size;
+                        rt.prev_frame = None;
+                        let _ = rt.tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
+                        let cmds = rt.state.handle_resize();
+                        rt.execute_commands(cmds)?;
+                        rt.tty.pacer_mut().request_immediate(Instant::now());
+                    }
+                }
+            },
+            Some(ev) = rt.ipc.recv() => match ev {
+                IpcEvent::Envelope(env_msg) => {
+                    let cmds = rt.state.handle_host_envelope(*env_msg);
+                    rt.execute_commands(cmds)?;
+                    rt.tty.pacer_mut().schedule(Instant::now());
+                }
+                IpcEvent::Binary(bin) => {
+                    if bin.kind == BinaryBlobKind::Image
+                        && let Some(last_id) = rt.state.store.doc.entries().last().map(|e| e.id.clone())
+                    {
+                        let _ = rt.state.store.doc.attach_image_to_entry(
+                            &last_id,
+                            "image/png".into(),
+                            None,
+                            Some(&bin.payload),
+                        );
+                        rt.tty.pacer_mut().schedule(Instant::now());
+                    }
+                }
+                IpcEvent::ProtocolError(msg) => {
+                    rt.state.store.push_notification(NotifyLevel::Error, format!("Protocol error: {msg}"));
+                    rt.tty.pacer_mut().schedule(Instant::now());
+                }
+                IpcEvent::Disconnected { reason } => {
+                    let diag = supervisor.diagnostics_snapshot();
+                    rt.state.handle_host_disconnected(reason, diag);
+                    rt.tty.pacer_mut().request_immediate(Instant::now());
+                }
+            },
+            _ = timer_fut => {}
+        }
+
+        let ts = Instant::now();
+        let timed_events = rt.tty.tick_timeouts(ts)?;
+        if !timed_events.is_empty() {
+            let ctx = rt.tty.key_context();
+            let cmds = process_stdin_events(&mut rt.state, timed_events, ctx, &mut wheel, &mut paste_burst, ts);
+            rt.execute_commands(cmds)?;
+            rt.tty.pacer_mut().request_immediate(Instant::now());
+        }
+        match paste_burst.flush_if_due(ts) {
+            FlushResult::Paste(text) => {
+                let cmds = rt.state.handle_paste(&text);
+                rt.execute_commands(cmds)?;
+                rt.tty.pacer_mut().request_immediate(Instant::now());
+            }
+            FlushResult::Typed(ch) => {
+                let s = ch.to_string();
+                let ctx = rt.tty.key_context();
+                let cmds = rt.state.handle_key_sequence(&s, ctx, ts);
+                rt.execute_commands(cmds)?;
+                rt.tty.pacer_mut().request_immediate(Instant::now());
+            }
+            FlushResult::None => {}
+        }
+
+        if let Some(due) = next_anim_at
+            && ts >= due
+        {
+            next_anim_at = rt.state.next_animation_interval().map(|d| ts + d);
+            let (anim_dirty, anim_cmds) = rt.state.tick_animations(ts);
+            if !anim_cmds.is_empty() {
+                rt.execute_commands(anim_cmds)?;
+            }
+            if anim_dirty {
+                rt.tty.pacer_mut().schedule(ts);
+            }
+        }
+
+        let (svc_dirty, svc_cmds) = rt.services.poll(&mut rt.state);
+        if !svc_cmds.is_empty() {
+            rt.execute_commands(svc_cmds)?;
+        }
+        if svc_dirty {
+            rt.tty.pacer_mut().schedule(Instant::now());
+        }
+
+        if rt.tty.pacer_mut().take_due(Instant::now()).is_some() {
+            let (next_buf, ansi) =
+                rt.state.render_ansi(rt.prev_frame.as_ref(), rt.size.cols, rt.size.rows, &emitter);
+            if !ansi.is_empty() {
+                rt.tty.write_frame(ansi.as_bytes())?;
+            }
+            rt.prev_frame = Some(next_buf);
+        }
+    }
+
+    stop_reader.store(true, Ordering::Release);
+    rt.pause_gate.resume();
+    // Drop receiver before joining so a full channel cannot deadlock `tx.blocking_send`.
+    drop(stdin_rx);
+    let _ = reader_handle.join();
+
+    let dump_text = rt
+        .state
+        .exit_dump
+        .then(|| rt.state.store.doc.plain_transcript_dump(EXIT_DUMP_MAX_LINES));
+
+    if !rt.state.kitty_cache.is_empty() {
+        let _ = rt.tty.write_raw(rt.state.kitty_cache.clear_all().as_bytes());
+    }
+    rt.clipboard.pasted_images().cleanup();
+
+    let _ = rt.tty.stop();
+    let _ = supervisor.graceful_shutdown(Some(&rt.ipc), "user_quit").await;
+
+    if let Some(text) = dump_text
+        && !text.trim().is_empty()
+    {
+        let mut stdout = io::stdout().lock();
+        let _ = writeln!(stdout, "{text}");
+    }
+
+    Ok(0)
+}
+
+pub fn process_stdin_events(
+    state: &mut AppState,
+    events: Vec<StdinEvent>,
+    ctx: KeyContext,
+    wheel: &mut WheelScrollAccelerator,
+    paste_burst: &mut PasteBurst,
+    now: Instant,
+) -> Vec<AppCommand> {
+    let mut cmds = Vec::new();
+    for event in events {
+        match event {
+            StdinEvent::Paste(text) => {
+                paste_burst.clear_after_explicit_paste();
+                cmds.extend(state.handle_paste(&text));
+            }
+            StdinEvent::Data(seq) => {
+                if let Some(cell_dims) = parse_csi_16t_response(&seq) {
+                    state.update_cell_dimensions(cell_dims);
+                    continue;
+                }
+                if let Some(mouse) = parse_mouse_event(&seq) {
+                    cmds.extend(state.handle_mouse(mouse, wheel, now));
+                    continue;
+                }
+                if state.focus_target() == FocusTarget::Composer {
+                    if matches_key(&seq, "enter", ctx) {
+                        if paste_burst.append_control_char_if_active('\n', now) {
+                            continue;
+                        }
+                        if paste_burst.newline_should_insert_instead_of_submit(now)
+                            || paste_burst.recent_plain_char_count(now)
+                                >= metis_tui_tty::paste_burst::PASTE_BURST_MIN_CHARS
+                        {
+                            paste_burst.extend_window(now);
+                            state.composer.insert_newline();
+                            continue;
+                        }
+                    } else if seq == "\t" && paste_burst.append_control_char_if_active('\t', now) {
+                        continue;
+                    }
+
+                    if let Some(ch) = extract_plain_char(&seq) {
+                        match paste_burst.on_plain_char_no_hold(now) {
+                            Some(CharDecision::BufferAppend) => {
+                                paste_burst.append_char_to_buffer(ch, now);
+                                continue;
+                            }
+                            Some(CharDecision::BeginBuffer { retro_chars }) => {
+                                let before = &state.composer.text()[..state.composer.cursor()];
+                                if let Some(grab) =
+                                    paste_burst.decide_begin_buffer(now, before, usize::from(retro_chars))
+                                {
+                                    state.composer.remove_before_cursor(grab.start_byte);
+                                    paste_burst.append_char_to_buffer(ch, now);
+                                    continue;
+                                }
+                            }
+                            Some(CharDecision::RetainFirstChar)
+                            | Some(CharDecision::BeginBufferFromPending)
+                            | None => {}
+                        }
+                        cmds.extend(state.handle_key_sequence(&seq, ctx, now));
+                        continue;
+                    }
+                }
+                if let Some(flushed) = paste_burst.flush_before_modified_input() {
+                    cmds.extend(state.handle_paste(&flushed));
+                }
+                paste_burst.clear_window_after_non_char();
+                cmds.extend(state.handle_key_sequence(&seq, ctx, now));
+            }
+        }
+    }
+    cmds
+}
+
+fn run_external_editor_lease(
+    state: &mut AppState,
+    tty: &mut TtySession<NativeTty>,
+    env: &impl EnvLookup,
+) -> io::Result<TerminalSize> {
+    let initial = state.composer.expand_text();
+    let (edited, new_size) = run_external_editor_for_text(state, tty, env, &initial)?;
+    if let Some(updated) = edited {
+        state.composer.set_text(updated);
+    }
+    Ok(new_size)
+}
+
+fn run_external_editor_for_text(
+    state: &mut AppState,
+    tty: &mut TtySession<NativeTty>,
+    env: &impl EnvLookup,
+    initial_text: &str,
+) -> io::Result<(Option<String>, TerminalSize)> {
+    let editor_str = env
+        .get("VISUAL")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| env.get("EDITOR").filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| if cfg!(windows) { "notepad.exe".into() } else { "vi".into() });
+    let Some((program, mut args)) = parse_editor_argv(&editor_str) else {
+        state
+            .store
+            .push_notification(NotifyLevel::Error, format!("Invalid $EDITOR command: {editor_str}"));
+        return Ok((None, tty.size()?));
+    };
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = std::env::temp_dir().join(format!("metis-draft-{}-{nanos:x}.md", std::process::id()));
+    write_private_temp(&tmp_path, initial_text.as_bytes())?;
+    args.push(tmp_path.clone().into_os_string());
+
+    match tty.run_editor_command(env, &program, &args) {
+        Ok((status, resumed)) => {
+            let edited = if status.success()
+                && let Ok(updated) = fs::read_to_string(&tmp_path)
+            {
+                Some(updated.trim_end_matches('\n').to_string())
+            } else {
+                None
+            };
+            let _ = fs::remove_file(&tmp_path);
+            let _ = tty.set_title("metis");
+            Ok((edited, resumed.size))
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            state
+                .store
+                .push_notification(NotifyLevel::Error, format!("External editor failed: {err}"));
+            Ok((None, tty.size()?))
+        }
+    }
+}
+
+fn write_private_temp(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+        f.write_all(bytes)
+    }
+}
+
+fn spawn_stdin_reader_thread(
+    tx: mpsc::Sender<StdinMsg>,
+    stop: Arc<AtomicBool>,
+    gate: Arc<StdinPauseGate>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("metis-stdin-rx".into())
+        .spawn(move || {
+            #[cfg(unix)]
+            let mut reader = NativeTty::stdio();
+            #[cfg(windows)]
+            let Ok(mut reader) = NativeTty::stdio() else {
+                return;
+            };
+            #[cfg(windows)]
+            let mut last_win_size = reader.size().ok();
+            let mut buf = [0u8; 4096];
+            while !stop.load(Ordering::Acquire) {
+                if gate.paused.load(Ordering::Acquire) {
+                    if let Ok(mut guard) = gate.in_read.lock() {
+                        while gate.paused.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
+                            guard = gate.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                    }
+                    continue;
+                }
+                #[cfg(unix)]
+                if metis_tui_tty::platform::unix::take_resize_pending()
+                    && tx.blocking_send(StdinMsg::Resize).is_err()
+                {
+                    break;
+                }
+                #[cfg(windows)]
+                if let Ok(cur_sz) = reader.size()
+                    && last_win_size != Some(cur_sz)
+                {
+                    last_win_size = Some(cur_sz);
+                    if tx.blocking_send(StdinMsg::Resize).is_err() {
+                        break;
+                    }
+                }
+                if let Ok(mut guard) = gate.in_read.lock() {
+                    if gate.paused.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    *guard = true;
+                }
+                let read_res = reader.read_bytes(&mut buf, Duration::from_millis(12));
+                if let Ok(mut guard) = gate.in_read.lock() {
+                    *guard = false;
+                    gate.cv.notify_all();
+                }
+                match read_res {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        if tx.blocking_send(StdinMsg::Bytes(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .expect("spawn stdin reader thread")
+}

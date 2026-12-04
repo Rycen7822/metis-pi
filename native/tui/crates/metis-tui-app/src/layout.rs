@@ -1,25 +1,21 @@
 //! Fullscreen Alt-Screen layout engine, scrollbar, mouse semantic selection, pinned bottom dock,
 //! floating autocomplete menu, and composited modal/overlay renderer.
 
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use metis_tui_protocol::{BootDecisionKind, DecisionKind, NotifyLevel};
 use metis_tui_render::{
-    CellBuffer, Color, CopySpanKind, MarkdownOptions, Rect, SearchMatch, SelectionExtractor,
-    SelectionHighlight, SelectionPoint, SelectionRange, Style, StyledRow, StyledSpan, Theme,
-    ThemeToken, display_width, render_markdown, truncate_to_width as render_truncate_to_width,
+    CellBuffer, MarkdownOptions, Rect, SearchMatch, SelectionExtractor, SelectionHighlight,
+    SelectionPoint, SelectionRange, Style, StyledRow, Theme, ThemeToken, display_width,
+    render_markdown, truncate_to_width as render_truncate_to_width,
 };
 use metis_tui_visual::{
     KittyImageCache, VisualMarkdownHooks, apply_kitty_slots_with_occlusion, compute_vertical_crop,
 };
-
-fn truncate_to_width(text: &str, max_width: usize) -> String {
-    render_truncate_to_width(text, max_width, "…")
-}
+use metis_tui_widgets::{centered_rect, paint_rows_clamped};
 
 use crate::composer::{AutocompleteMenu, Composer};
-use crate::history::{ClickableTranscriptCard, RenderedTranscriptView};
+use crate::history::ClickableTranscriptCard;
 use crate::modals::{
     ActiveSelector, BootDecisionModal, DecisionModal, LoginModal, ModalStack, NativeOverlayView,
 };
@@ -29,7 +25,10 @@ use crate::store::{AppStore, ConnectionState};
 const MAX_COMPOSER_VISIBLE_LINES: u16 = 8;
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
 
-/// Scrollbar visibility policy.
+fn truncate_to_width(text: &str, max_width: usize) -> String {
+    render_truncate_to_width(text, max_width, "…")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScrollbarMode {
     #[default]
@@ -38,10 +37,8 @@ pub enum ScrollbarMode {
     Never,
 }
 
-/// Visual layout configuration (horizontal margins + scrollbar mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayoutConfig {
-    /// Optional horizontal max width for centered margins on wide terminals (e.g. `Some(120)`).
     pub max_content_width: Option<u16>,
     pub scrollbar: ScrollbarMode,
 }
@@ -55,7 +52,6 @@ impl Default for LayoutConfig {
     }
 }
 
-/// Computed screen regions for the current frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameGeometry {
     pub screen: Rect,
@@ -70,7 +66,6 @@ pub struct FrameGeometry {
     pub hardware_cursor: Option<(u16, u16)>,
 }
 
-/// Tracks active mouse drag / double-click / triple-click selection over rendered transcript rows.
 #[derive(Debug, Default)]
 pub struct MouseSelectionState {
     pub dragging: bool,
@@ -92,7 +87,6 @@ impl MouseSelectionState {
         self.active_range.is_some()
     }
 
-    /// Begin a mouse press at transcript-local `(col, row)`, handling double/triple-click expansion.
     pub fn on_transcript_press(&mut self, col: usize, row: usize, rows: &[StyledRow], now: Instant) {
         let click_count = match self.last_click {
             Some((at, lx, ly, count))
@@ -115,14 +109,13 @@ impl MouseSelectionState {
             3 => {
                 self.dragging = false;
                 self.anchor = None;
-                self.active_range = rows.get(row).map(|r| {
-                    SelectionRange::new(row, 0, row, r.display_width().max(1))
-                });
+                self.active_range = rows
+                    .get(row)
+                    .map(|r| SelectionRange::new(row, 0, row, r.display_width().max(1)));
             }
             _ => {
-                let pt = SelectionPoint { row, col };
                 self.dragging = true;
-                self.anchor = Some(pt);
+                self.anchor = Some(SelectionPoint { row, col });
                 self.active_range = None;
             }
         }
@@ -145,8 +138,6 @@ impl MouseSelectionState {
         self.dragging_scrollbar = false;
     }
 
-    /// Extract exact semantic text using `metis_tui_render::SelectionExtractor`.
-    /// Returns `None` if empty or covering only decorative chrome.
     pub fn extract_text(&self, rows: &[StyledRow]) -> Option<String> {
         let range = self.active_range?;
         SelectionExtractor::extract(rows, range)
@@ -154,8 +145,7 @@ impl MouseSelectionState {
 }
 
 fn word_range_at(rows: &[StyledRow], row: usize, col: usize) -> Option<SelectionRange> {
-    let styled = rows.get(row)?;
-    let plain = styled.plain_text();
+    let plain = rows.get(row)?.plain_text();
     let mut cols: Vec<(usize, usize, char)> = Vec::new();
     let mut cur_col = 0usize;
     for ch in plain.chars() {
@@ -180,7 +170,6 @@ fn word_range_at(rows: &[StyledRow], row: usize, col: usize) -> Option<Selection
     Some(SelectionRange::new(row, cols[start].0, row, cols[end].1))
 }
 
-/// Complete render output for a frame.
 pub struct RenderedFrame {
     pub buffer: CellBuffer,
     pub geometry: FrameGeometry,
@@ -191,75 +180,73 @@ pub struct RenderedFrame {
     pub kitty_deletions: String,
 }
 
-/// Render the full fullscreen TUI frame into a `CellBuffer`.
-#[allow(clippy::too_many_arguments)]
-pub fn render_fullscreen_frame(
-    cols: u16,
-    rows: u16,
-    store: &mut AppStore,
-    composer: &Composer,
-    modals: &mut ModalStack,
-    selection: &MouseSelectionState,
-    kitty_cache: &mut KittyImageCache,
-    theme: &Theme,
-    cfg: &LayoutConfig,
-    cwd_display: &str,
-) -> RenderedFrame {
+pub struct FrameRenderCtx<'a> {
+    pub store: &'a mut AppStore,
+    pub composer: &'a Composer,
+    pub modals: &'a mut ModalStack,
+    pub selection: &'a MouseSelectionState,
+    pub kitty_cache: &'a mut KittyImageCache,
+    pub theme: &'a Theme,
+    pub cfg: &'a LayoutConfig,
+    pub cwd_display: &'a str,
+}
+
+pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_>) -> RenderedFrame {
     let cols = cols.max(16);
     let rows = rows.max(6);
     let screen = Rect::new(0, 0, cols, rows);
     let mut buf = CellBuffer::new(cols, rows);
+    let theme = ctx.theme;
+    let cfg = ctx.cfg;
 
-    // Optional centered horizontal margins on wide terminals.
     let content_w = cfg.max_content_width.map_or(cols, |max_w| cols.min(max_w.max(20)));
     let content_x = (cols - content_w) / 2;
     let content = Rect::new(content_x, 0, content_w, rows);
 
-    // Compute pinned bottom dock height.
     let composer_inner_w = content_w.saturating_sub(4).max(4);
-    let (comp_lines, cursor_row, cursor_col) = composer.visual_lines_and_cursor(usize::from(composer_inner_w));
-    let composer_text_h = (comp_lines.len() as u16).clamp(1, MAX_COMPOSER_VISIBLE_LINES);
-    let composer_box_h = composer_text_h + 2; // top + bottom borders
+    let (comp_lines, cursor_row, cursor_col) = ctx.composer.visual_lines_and_cursor(usize::from(composer_inner_w));
+    let composer_box_h = (comp_lines.len() as u16).clamp(1, MAX_COMPOSER_VISIBLE_LINES) + 2;
 
-    // Sync CodexHeader/CodexFooter snapshots with latest cwd & connection status.
-    if store.header.cwd.is_empty() {
-        store.header.cwd = cwd_display.to_string();
+    if ctx.store.header.cwd.is_empty() {
+        ctx.store.header.cwd = ctx.cwd_display.to_string();
     }
-    if store.footer_snapshot.cwd.is_empty() {
-        store.footer_snapshot.cwd = cwd_display.to_string();
+    if ctx.store.footer_snapshot.cwd.is_empty() {
+        ctx.store.footer_snapshot.cwd = ctx.cwd_display.to_string();
     }
-    let footer_snapshot = build_effective_footer_snapshot(store);
-    let footer_h: u16 = (store
+    let footer_snapshot = build_effective_footer_snapshot(ctx.store);
+    let footer_rows = ctx
+        .store
         .footer
-        .render_rows_at(&footer_snapshot, content_x, 0, usize::from(content_w), theme)
-        .len() as u16)
-        .clamp(1, 4);
+        .render_rows_at(&footer_snapshot, content_x, 0, usize::from(content_w), theme);
+    let footer_h = (footer_rows.len() as u16).clamp(1, 4);
 
-    let disconnected_h: u16 = u16::from(store.connection.is_disconnected());
-    let toast_h: u16 = u16::from(!store.notifications.is_empty());
-    let queue_h: u16 = u16::from(!store.pending_steering.is_empty() || !store.pending_follow_up.is_empty());
-    let attach_h: u16 = u16::from(!composer.attached_images().is_empty());
-    let working_h: u16 = u16::from(
-        store.active_run_id.is_some() || store.working.visible || store.working_indicator.snapshot.active,
-    );
-    let condense_h: u16 = u16::from(store.condense_progress.active);
-    let subagent_h: u16 = (store
+    let subagent_rows = ctx
+        .store
         .subagent_widget
-        .render_rows_at(content_x, 0, usize::from(content_w), theme)
-        .len() as u16)
-        .min(6);
-    let bg_shell_h: u16 = (store
-        .bg_shell
-        .render_rows(usize::from(content_w), theme)
-        .len() as u16)
-        .min(8);
-    let above_widget_h: u16 = store
+        .render_rows_at(content_x, 0, usize::from(content_w), theme);
+    let subagent_h = (subagent_rows.len() as u16).min(6);
+    let bg_shell_rows = ctx.store.bg_shell.render_rows(usize::from(content_w), theme);
+    let bg_shell_h = (bg_shell_rows.len() as u16).min(8);
+
+    let disconnected_h = u16::from(ctx.store.connection.is_disconnected());
+    let toast_h = u16::from(!ctx.store.notifications.is_empty());
+    let queue_h = u16::from(!ctx.store.pending_steering.is_empty() || !ctx.store.pending_follow_up.is_empty());
+    let attach_h = u16::from(!ctx.composer.attached_images().is_empty());
+    let working_h = u16::from(
+        ctx.store.active_run_id.is_some()
+            || ctx.store.working.visible
+            || ctx.store.working_indicator.snapshot.active,
+    );
+    let condense_h = u16::from(ctx.store.condense_progress.active);
+    let above_widget_h = ctx
+        .store
         .widgets_above
         .iter()
         .map(|(_, lines)| lines.len() as u16)
         .sum::<u16>()
         .min(4);
-    let below_widget_h: u16 = store
+    let below_widget_h = ctx
+        .store
         .widgets_below
         .iter()
         .map(|(_, lines)| lines.len() as u16)
@@ -281,22 +268,11 @@ pub fn render_fullscreen_frame(
     let dock_h = raw_dock_h.min(rows.saturating_sub(2));
     let upper_h = rows.saturating_sub(dock_h);
 
-    // Reserve 1 column for scrollbar when configured.
     let reserve_scrollbar = cfg.scrollbar != ScrollbarMode::Never && content_w > 12;
     let transcript_w = if reserve_scrollbar { content_w - 1 } else { content_w };
 
-    // Build transcript viewport once (we adjust top rows for sticky prompt header or CodexHeader).
-    let pinned = HashSet::new();
-    let header_rows = store.header.render_rows(usize::from(content_w), theme);
-    let tentative_view = store.doc.build_viewport(
-        transcript_w,
-        usize::from(upper_h.max(1)),
-        theme,
-        store.tools_expanded,
-        store.thinking_mode,
-        &pinned,
-    );
-    let has_sticky = tentative_view.sticky_prompt.is_some() && upper_h >= 3;
+    let header_rows = ctx.store.header.render_rows(usize::from(content_w), theme);
+    let has_sticky = upper_h >= 3 && ctx.store.doc.has_sticky_prompt(usize::from(upper_h));
     let top_chrome_h: u16 = if has_sticky {
         1
     } else if !header_rows.is_empty() && upper_h >= (header_rows.len() as u16 + 3) {
@@ -306,25 +282,20 @@ pub fn render_fullscreen_frame(
     };
     let transcript_h = upper_h.saturating_sub(top_chrome_h);
 
-    let view: RenderedTranscriptView = if top_chrome_h > 0 {
-        store.doc.build_viewport(
-            transcript_w,
-            usize::from(transcript_h.max(1)),
-            theme,
-            store.tools_expanded,
-            store.thinking_mode,
-            &pinned,
-        )
-    } else {
-        tentative_view
-    };
+    let view = ctx.store.doc.build_viewport(
+        transcript_w,
+        usize::from(transcript_h.max(1)),
+        theme,
+        ctx.store.tools_expanded,
+        ctx.store.thinking_mode,
+    );
 
     let show_scrollbar = match cfg.scrollbar {
         ScrollbarMode::Never => false,
         ScrollbarMode::Always => reserve_scrollbar,
         ScrollbarMode::Auto => {
             reserve_scrollbar
-                && (view.total_rows > usize::from(transcript_h) || store.doc.has_more_older())
+                && (view.total_rows > usize::from(transcript_h) || ctx.store.doc.has_more_older())
         }
     };
 
@@ -335,29 +306,21 @@ pub fn render_fullscreen_frame(
         if show_scrollbar { content_w - 1 } else { content_w },
         transcript_h,
     );
-    let scrollbar = if show_scrollbar {
-        Rect::new(transcript.right(), top_chrome_h, 1, transcript_h)
-    } else {
-        Rect::new(transcript.right(), top_chrome_h, 0, transcript_h)
-    };
+    let scrollbar = Rect::new(transcript.right(), top_chrome_h, u16::from(show_scrollbar), transcript_h);
     let dock = Rect::new(content_x, upper_h, content_w, dock_h);
 
-    // 1. Sticky prompt header or CodexHeader at top of viewport.
-    if has_sticky
-        && let Some(prompt) = &view.sticky_prompt
-    {
+    if has_sticky && let Some(prompt) = &view.sticky_prompt {
         let bg = theme.color(ThemeToken::UserMessageBg);
         let style = theme.fg(ThemeToken::Muted).bg(bg);
         buf.fill_rect(sticky_header, ' ', style);
         let label = format!("› {}", truncate_to_width(prompt, usize::from(content_w.saturating_sub(4))));
         buf.write_str(sticky_header.x + 1, sticky_header.y, sticky_header.right(), &label, style, None);
     } else if top_chrome_h > 0 {
-        let _ = store.header.render(&mut buf, sticky_header, theme);
+        let _ = paint_rows_clamped(&mut buf, sticky_header, &header_rows);
     }
 
-    // 2. Transcript rows + selection highlight.
     buf.paint_rows(&view.rows, transcript, 0);
-    if let Some(sel_range) = selection.active_range {
+    if let Some(sel_range) = ctx.selection.active_range {
         buf.apply_selection_highlight(
             sel_range,
             transcript,
@@ -368,38 +331,22 @@ pub fn render_fullscreen_frame(
         );
     }
 
-    // 3. Scrollbar.
     if !scrollbar.is_empty() {
-        paint_scrollbar(
-            &mut buf,
-            scrollbar,
-            view.total_rows,
-            view.scroll_top,
-            usize::from(transcript_h),
-            theme,
-        );
+        paint_scrollbar(&mut buf, scrollbar, view.total_rows, view.scroll_top, usize::from(transcript_h), theme);
     }
 
-    // 4. Pinned bottom dock.
     let mut y = dock.y;
     if disconnected_h > 0 && y < dock.bottom() {
         let banner_style = theme.fg(ThemeToken::Text).bg(theme.color(ThemeToken::Error)).bold();
         buf.fill_rect(Rect::new(content_x, y, content_w, 1), ' ', banner_style);
         let msg = " Backend disconnected — in-flight outcome unknown (read-only; select+Ctrl+C copy, Ctrl+C x2 quit)";
-        buf.write_str(
-            content_x,
-            y,
-            content.right(),
-            &truncate_to_width(msg, usize::from(content_w)),
-            banner_style,
-            None,
-        );
+        buf.write_str(content_x, y, content.right(), &truncate_to_width(msg, usize::from(content_w)), banner_style, None);
         y += 1;
     }
 
     if toast_h > 0
         && y < dock.bottom()
-        && let Some(toast) = store.notifications.back()
+        && let Some(toast) = ctx.store.notifications.back()
     {
         let tok = match toast.level {
             NotifyLevel::Error => ThemeToken::Error,
@@ -407,22 +354,15 @@ pub fn render_fullscreen_frame(
             NotifyLevel::Info | NotifyLevel::Unknown(_) => ThemeToken::Accent,
         };
         let line = format!("● {}", toast.message);
-        buf.write_str(
-            content_x,
-            y,
-            content.right(),
-            &truncate_to_width(&line, usize::from(content_w)),
-            theme.fg(tok),
-            None,
-        );
+        buf.write_str(content_x, y, content.right(), &truncate_to_width(&line, usize::from(content_w)), theme.fg(tok), None);
         y += 1;
     }
 
     if queue_h > 0 && y < dock.bottom() {
         let q_text = format!(
             "Queued: {} steer · {} follow-up",
-            store.pending_steering.len(),
-            store.pending_follow_up.len()
+            ctx.store.pending_steering.len(),
+            ctx.store.pending_follow_up.len()
         );
         buf.write_str(
             content_x,
@@ -436,7 +376,8 @@ pub fn render_fullscreen_frame(
     }
 
     if attach_h > 0 && y < dock.bottom() {
-        let badges: Vec<String> = composer
+        let badges: Vec<String> = ctx
+            .composer
             .attached_images()
             .iter()
             .enumerate()
@@ -456,7 +397,7 @@ pub fn render_fullscreen_frame(
 
     if working_h > 0 && y < dock.bottom() {
         let working_rect = Rect::new(content_x, y, content_w, 1);
-        if store.stopping_run {
+        if ctx.store.stopping_run {
             buf.write_str(
                 content_x,
                 y,
@@ -465,8 +406,9 @@ pub fn render_fullscreen_frame(
                 theme.fg(ThemeToken::Warning).bold(),
                 None,
             );
-        } else if !store.working_indicator.render(&mut buf, working_rect, theme) {
-            let label = store
+        } else if !ctx.store.working_indicator.render(&mut buf, working_rect, theme) {
+            let label = ctx
+                .store
                 .working
                 .message
                 .as_deref()
@@ -483,9 +425,9 @@ pub fn render_fullscreen_frame(
         y += 1;
     }
 
-    // Live Metis dock widgets above Composer: CondenseProgress, SubagentWidget, BackgroundShellWidget.
     if condense_h > 0 && y < dock.bottom().saturating_sub(footer_h + 1) {
-        let _ = store
+        let _ = ctx
+            .store
             .condense_progress
             .render(&mut buf, Rect::new(content_x, y, content_w, 1), theme);
         y += 1;
@@ -493,98 +435,76 @@ pub fn render_fullscreen_frame(
     if subagent_h > 0 && y < dock.bottom().saturating_sub(footer_h + 1) {
         let avail = dock.bottom().saturating_sub(y + footer_h + 1).min(subagent_h);
         if avail > 0 {
-            let painted = store
+            y += ctx
+                .store
                 .subagent_widget
-                .render(&mut buf, Rect::new(content_x, y, content_w, avail), theme);
-            y += painted;
+                .paint_precomputed(&mut buf, Rect::new(content_x, y, content_w, avail), y, &subagent_rows);
         }
     }
     if bg_shell_h > 0 && y < dock.bottom().saturating_sub(footer_h + 1) {
         let avail = dock.bottom().saturating_sub(y + footer_h + 1).min(bg_shell_h);
         if avail > 0 {
-            let painted = store
+            y += ctx
+                .store
                 .bg_shell
-                .render(&mut buf, Rect::new(content_x, y, content_w, avail), theme);
-            y += painted;
+                .paint_precomputed(&mut buf, Rect::new(content_x, y, content_w, avail), &bg_shell_rows);
         }
     }
 
-    // Above-editor widgets.
-    let mut painted_above = 0u16;
-    for (_, lines) in &store.widgets_above {
-        for line in lines {
-            if painted_above >= above_widget_h || y >= dock.bottom().saturating_sub(1) {
-                break;
-            }
-            buf.write_str(
-                content_x,
-                y,
-                content.right(),
-                &truncate_to_width(line, usize::from(content_w)),
-                theme.fg(ThemeToken::Muted),
-                None,
-            );
-            y += 1;
-            painted_above += 1;
-        }
-    }
+    y = paint_extension_widgets(
+        &mut buf,
+        content,
+        y,
+        dock.bottom().saturating_sub(1),
+        above_widget_h,
+        &ctx.store.widgets_above,
+        theme.fg(ThemeToken::Muted),
+    );
 
-    // Composer box.
-    let composer_y = y;
-    let avail_for_composer = dock
-        .bottom()
-        .saturating_sub(y + below_widget_h + footer_h)
-        .max(1);
+    let avail_for_composer = dock.bottom().saturating_sub(y + below_widget_h + footer_h).max(1);
     let actual_comp_h = composer_box_h.min(avail_for_composer);
-    let composer_box = Rect::new(content_x, composer_y, content_w, actual_comp_h);
+    let composer_box = Rect::new(content_x, y, content_w, actual_comp_h);
     let composer_inner = Rect::new(
         content_x + 2,
-        composer_y + u16::from(actual_comp_h >= 3),
+        y + u16::from(actual_comp_h >= 3),
         content_w.saturating_sub(3),
         actual_comp_h.saturating_sub(if actual_comp_h >= 3 { 2 } else { 0 }).max(1),
     );
     let hardware_cursor = paint_composer(
         &mut buf,
-        composer_box,
-        composer_inner,
-        composer,
-        &comp_lines,
-        cursor_row,
-        cursor_col,
-        store.connection.is_disconnected(),
-        modals.has_blocking_modal() || !modals.overlays.is_empty(),
-        theme,
+        &ComposerPaintCtx {
+            outer: composer_box,
+            inner: composer_inner,
+            composer: ctx.composer,
+            visual_lines: &comp_lines,
+            cursor_row,
+            cursor_col,
+            disconnected: ctx.store.connection.is_disconnected(),
+            modal_blocks_focus: ctx.modals.has_blocking_modal() || !ctx.modals.overlays.is_empty(),
+            theme,
+        },
     );
     y = composer_box.bottom();
 
-    // Below-editor widgets.
-    let mut painted_below = 0u16;
-    for (_, lines) in &store.widgets_below {
-        for line in lines {
-            if painted_below >= below_widget_h || y >= dock.bottom().saturating_sub(footer_h) {
-                break;
-            }
-            buf.write_str(
-                content_x,
-                y,
-                content.right(),
-                &truncate_to_width(line, usize::from(content_w)),
-                theme.fg(ThemeToken::Dim),
-                None,
-            );
-            y += 1;
-            painted_below += 1;
-        }
-    }
+    y = paint_extension_widgets(
+        &mut buf,
+        content,
+        y,
+        dock.bottom().saturating_sub(footer_h),
+        below_widget_h,
+        &ctx.store.widgets_below,
+        theme.fg(ThemeToken::Dim),
+    );
 
-    // CodexFooter anchored at the bottom of the screen (1..=4 lines with clickable disclosures).
     let actual_footer_h = footer_h.min(rows.saturating_sub(y).max(1));
     let footer = Rect::new(content_x, rows.saturating_sub(actual_footer_h), content_w, actual_footer_h);
-    let _ = store.footer.render(&mut buf, footer, &footer_snapshot, theme);
+    let _ = ctx
+        .store
+        .footer
+        .paint_precomputed(&mut buf, footer, footer.y, &footer_rows);
 
-    // 5. Floating Autocomplete popup anchored directly above Composer.
     let mut overlay_rects: Vec<Rect> = Vec::new();
-    if let Some(search) = &mut modals.search
+    if let Some(search) = &mut ctx.modals.search
         && !transcript.is_empty()
     {
         let vis_end = view.scroll_top.saturating_add(usize::from(transcript.height));
@@ -614,47 +534,40 @@ pub fn render_fullscreen_frame(
         overlay_rects.push(bar);
     }
 
-    if !modals.has_blocking_modal()
-        && modals.overlays.is_empty()
-        && modals.search.is_none()
-        && let Some(menu) = &composer.autocomplete
+    if !ctx.modals.has_blocking_modal()
+        && ctx.modals.overlays.is_empty()
+        && ctx.modals.search.is_none()
+        && let Some(menu) = &ctx.composer.autocomplete
         && let Some(r) = paint_autocomplete(&mut buf, composer_box, menu, theme)
     {
         overlay_rects.push(r);
     }
 
-    // 6. Floating overlay / modal stack (strict focus priority order).
-    if let Some(overlay) = modals.overlays.last_mut() {
+    if let Some(overlay) = ctx.modals.overlays.last_mut() {
         overlay_rects.push(paint_metis_overlay(&mut buf, content, overlay, theme));
     }
-    if let Some(selector) = &mut modals.selector {
+    if let Some(selector) = &mut ctx.modals.selector {
         overlay_rects.push(paint_selector(&mut buf, content, selector, theme));
     }
-    if let Some(decision) = modals.active_decision() {
+    if let Some(decision) = ctx.modals.active_decision() {
         overlay_rects.push(paint_decision_modal(&mut buf, content, decision, theme));
     }
-    if let Some(q) = &mut modals.questionnaire {
+    if let Some(q) = &mut ctx.modals.questionnaire {
         let q_area = if q.collapsed {
             Rect::new(content_x, 0, content_w, upper_h.max(1))
         } else {
             content
         };
         q.render(&mut buf, q_area, theme);
-        let q_rect = if q.collapsed {
-            Rect::new(q_area.x, q_area.bottom().saturating_sub(1), q_area.width, 1)
-        } else {
-            centered_rect(q_area, q_area.width.min(104), q_area.height.min(28))
-        };
-        overlay_rects.push(q_rect);
+        overlay_rects.push(q.modal_rect(q_area));
     }
-    if let Some(login) = &modals.login {
+    if let Some(login) = &ctx.modals.login {
         overlay_rects.push(paint_login_modal(&mut buf, content, login, theme));
     }
-    if let Some(boot) = &modals.boot {
+    if let Some(boot) = &ctx.modals.boot {
         overlay_rects.push(paint_boot_modal(&mut buf, content, boot, theme));
     }
 
-    // 7. Prepare Kitty image slots with viewport top/bottom cropping & overlay occlusion stripping.
     let mut prepared_slots = Vec::new();
     let mut visible_ids = Vec::new();
     let view_end = view.scroll_top.saturating_add(usize::from(transcript.height));
@@ -681,7 +594,7 @@ pub fn render_fullscreen_frame(
         let slot_y = transcript.y.saturating_add((vis_start - view.scroll_top) as u16);
         let slot_w = img.cell_size.columns.min(transcript.width).max(1);
         let slot_area = Rect::new(transcript.x, slot_y, slot_w, visible_rows as u16);
-        let prepared = kitty_cache.prepare_slot(metis_tui_visual::KittySlotRequest {
+        let prepared = ctx.kitty_cache.prepare_slot(metis_tui_visual::KittySlotRequest {
             image_id: img.image_id,
             generation: img.generation,
             png_bytes: &img.png_bytes,
@@ -694,30 +607,58 @@ pub fn render_fullscreen_frame(
         prepared_slots.push(prepared.slot);
     }
     apply_kitty_slots_with_occlusion(&mut buf, &prepared_slots, &overlay_rects);
-    let kitty_deletions = kitty_cache.evict_offscreen(&visible_ids);
-
-    let geometry = FrameGeometry {
-        screen,
-        content,
-        sticky_header,
-        transcript,
-        scrollbar,
-        dock,
-        composer_box,
-        composer_inner,
-        footer,
-        hardware_cursor,
-    };
+    let kitty_deletions = ctx.kitty_cache.evict_offscreen(&visible_ids);
 
     RenderedFrame {
         buffer: buf,
-        geometry,
+        geometry: FrameGeometry {
+            screen,
+            content,
+            sticky_header,
+            transcript,
+            scrollbar,
+            dock,
+            composer_box,
+            composer_inner,
+            footer,
+            hardware_cursor,
+        },
         transcript_rows: view.rows,
         visible_entry_range: view.visible_entry_range,
         total_transcript_rows: view.total_rows,
         clickable_cards: view.clickable_cards,
         kitty_deletions,
     }
+}
+
+fn paint_extension_widgets(
+    buf: &mut CellBuffer,
+    content: Rect,
+    mut y: u16,
+    y_limit: u16,
+    max_rows: u16,
+    widgets: &[(String, Vec<String>)],
+    style: Style,
+) -> u16 {
+    let mut painted = 0u16;
+    for (_, lines) in widgets {
+        for line in lines {
+            if painted >= max_rows || y >= y_limit {
+                return y;
+            }
+            buf.write_str(
+                content.x,
+                y,
+                content.right(),
+                &truncate_to_width(line, usize::from(content.width)),
+                style,
+                None,
+            );
+            y += 1;
+            painted += 1;
+        }
+    }
+    y
 }
 
 fn paint_scrollbar(
@@ -755,71 +696,77 @@ fn paint_scrollbar(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_composer(
-    buf: &mut CellBuffer,
+struct ComposerPaintCtx<'a> {
     outer: Rect,
     inner: Rect,
-    composer: &Composer,
-    visual_lines: &[String],
+    composer: &'a Composer,
+    visual_lines: &'a [String],
     cursor_row: usize,
     cursor_col: usize,
     disconnected: bool,
     modal_blocks_focus: bool,
-    theme: &Theme,
-) -> Option<(u16, u16)> {
-    let border_tok = if disconnected {
+    theme: &'a Theme,
+}
+
+fn paint_composer(buf: &mut CellBuffer, ctx: &ComposerPaintCtx<'_>) -> Option<(u16, u16)> {
+    let border_tok = if ctx.disconnected {
         ThemeToken::Error
-    } else if modal_blocks_focus {
+    } else if ctx.modal_blocks_focus {
         ThemeToken::BorderMuted
     } else {
         ThemeToken::BorderAccent
     };
-    let border_style = theme.fg(border_tok);
-    if outer.height >= 3 {
-        let rule = "─".repeat(usize::from(outer.width));
-        buf.write_str(outer.x, outer.y, outer.right(), &rule, border_style, None);
-        buf.write_str(outer.x, outer.bottom() - 1, outer.right(), &rule, border_style, None);
+    let border_style = ctx.theme.fg(border_tok);
+    if ctx.outer.height >= 3 {
+        let rule = "─".repeat(usize::from(ctx.outer.width));
+        buf.write_str(ctx.outer.x, ctx.outer.y, ctx.outer.right(), &rule, border_style, None);
+        buf.write_str(ctx.outer.x, ctx.outer.bottom() - 1, ctx.outer.right(), &rule, border_style, None);
     }
 
-    let visible_h = usize::from(inner.height.max(1));
-    let scroll_y = if cursor_row >= visible_h {
-        cursor_row + 1 - visible_h
+    let visible_h = usize::from(ctx.inner.height.max(1));
+    let scroll_y = if ctx.cursor_row >= visible_h {
+        ctx.cursor_row + 1 - visible_h
     } else {
         0
     };
 
-    let prompt_style = theme.fg(ThemeToken::Accent).bold();
-    buf.write_str(outer.x, inner.y, inner.x, "› ", prompt_style, None);
+    buf.write_str(
+        ctx.outer.x,
+        ctx.inner.y,
+        ctx.inner.x,
+        "› ",
+        ctx.theme.fg(ThemeToken::Accent).bold(),
+        None,
+    );
 
-    if composer.is_empty() {
-        let placeholder = if disconnected {
+    if ctx.composer.is_empty() {
+        let placeholder = if ctx.disconnected {
             "Disconnected (read-only)"
         } else {
             "Message Metis… (/ commands, @ files, Shift+Enter newline, Ctrl+G $EDITOR)"
         };
         buf.write_str(
-            inner.x,
-            inner.y,
-            inner.right(),
-            &truncate_to_width(placeholder, usize::from(inner.width)),
-            theme.fg(ThemeToken::Dim),
+            ctx.inner.x,
+            ctx.inner.y,
+            ctx.inner.right(),
+            &truncate_to_width(placeholder, usize::from(ctx.inner.width)),
+            ctx.theme.fg(ThemeToken::Dim),
             None,
         );
     } else {
-        let text_style = theme.fg(ThemeToken::Text);
+        let text_style = ctx.theme.fg(ThemeToken::Text);
         for dy in 0..visible_h {
-            if let Some(line) = visual_lines.get(scroll_y + dy) {
-                buf.write_str(inner.x, inner.y + dy as u16, inner.right(), line, text_style, None);
+            if let Some(line) = ctx.visual_lines.get(scroll_y + dy) {
+                buf.write_str(ctx.inner.x, ctx.inner.y + dy as u16, ctx.inner.right(), line, text_style, None);
             }
         }
     }
 
-    if modal_blocks_focus || disconnected {
+    if ctx.modal_blocks_focus || ctx.disconnected {
         None
     } else {
-        let cy = inner.y + (cursor_row.saturating_sub(scroll_y) as u16).min(inner.height.saturating_sub(1));
-        let cx = inner.x + (cursor_col as u16).min(inner.width.saturating_sub(1));
+        let cy = ctx.inner.y + (ctx.cursor_row.saturating_sub(scroll_y) as u16).min(ctx.inner.height.saturating_sub(1));
+        let cx = ctx.inner.x + (ctx.cursor_col as u16).min(ctx.inner.width.saturating_sub(1));
         Some((cx, cy))
     }
 }
@@ -875,8 +822,7 @@ fn paint_autocomplete(buf: &mut CellBuffer, composer_box: Rect, menu: &Autocompl
         let Some(item) = menu.items.get(item_idx) else {
             break;
         };
-        let is_sel = item_idx == menu.selected;
-        let row_style = if is_sel {
+        let row_style = if item_idx == menu.selected {
             theme.fg(ThemeToken::Text).bg(theme.color(ThemeToken::SelectedBg)).bold()
         } else {
             theme.fg(ThemeToken::Text)
@@ -914,14 +860,7 @@ fn paint_boot_modal(buf: &mut CellBuffer, content: Rect, modal: &BootDecisionMod
     let inner_w = usize::from(box_w.saturating_sub(4));
     let mut y = 1u16;
     let cwd_line = format!("Directory: {}", modal.payload.canonical_cwd);
-    ov.write_str(
-        2,
-        y,
-        box_w - 2,
-        &truncate_to_width(&cwd_line, inner_w),
-        theme.fg(ThemeToken::Accent).bold(),
-        None,
-    );
+    ov.write_str(2, y, box_w - 2, &truncate_to_width(&cwd_line, inner_w), theme.fg(ThemeToken::Accent).bold(), None);
     y += 1;
 
     if modal.payload.kind == BootDecisionKind::Trust {
@@ -935,14 +874,7 @@ fn paint_boot_modal(buf: &mut CellBuffer, content: Rect, modal: &BootDecisionMod
         );
         y += 1;
     } else if let Some(msg) = &modal.payload.message {
-        ov.write_str(
-            2,
-            y,
-            box_w - 2,
-            &truncate_to_width(msg, inner_w),
-            theme.fg(ThemeToken::Muted),
-            None,
-        );
+        ov.write_str(2, y, box_w - 2, &truncate_to_width(msg, inner_w), theme.fg(ThemeToken::Muted), None);
         y += 1;
     }
     y += 1;
@@ -986,14 +918,7 @@ fn paint_login_modal(buf: &mut CellBuffer, content: Rect, modal: &LoginModal, th
     let mut ov = build_box_buffer(box_w, box_h, &title, theme, ThemeToken::Warning);
     let inner_w = usize::from(box_w.saturating_sub(4));
 
-    ov.write_str(
-        2,
-        1,
-        box_w - 2,
-        &truncate_to_width(&modal.prompt, inner_w),
-        theme.fg(ThemeToken::Muted),
-        None,
-    );
+    ov.write_str(2, 1, box_w - 2, &truncate_to_width(&modal.prompt, inner_w), theme.fg(ThemeToken::Muted), None);
     let masked = modal.masked_display();
     let display = if masked.is_empty() {
         "[secret input hidden]".to_string()
@@ -1208,74 +1133,46 @@ fn paint_selector(
     match selector {
         ActiveSelector::Model(m) => {
             m.render(buf, content, theme);
-            centered_rect(content, content.width.min(84), content.height.min(22))
+            m.modal_rect(content)
         }
         ActiveSelector::Thinking(t) => {
             t.render(buf, content, theme);
-            let h = (t.items.len() as u16 + 4).min(content.height);
-            centered_rect(content, content.width.min(64), h)
+            t.modal_rect(content)
         }
         ActiveSelector::ScopedModels(s) => {
             s.render(buf, content, theme);
-            centered_rect(content, content.width.min(84), content.height.min(22))
+            s.modal_rect(content)
         }
         ActiveSelector::Tree(t) => {
             t.render(buf, content, theme);
-            centered_rect(content, content.width.min(96), content.height.min(24))
+            t.modal_rect(content)
         }
         ActiveSelector::Resume(r) => {
             r.render(buf, content, theme);
-            centered_rect(content, content.width.min(96), content.height.min(24))
+            r.modal_rect(content)
         }
         ActiveSelector::Settings(s) => {
             s.render(buf, content, theme);
-            centered_rect(content, content.width.min(86), content.height.min(22))
+            s.modal_rect(content)
         }
         ActiveSelector::AuthLogin(a) => {
             a.render(buf, content, theme);
-            centered_rect(content, content.width.min(76), content.height.min(12))
+            a.modal_rect(content)
         }
         ActiveSelector::Logout(l) => {
             l.render(buf, content, theme);
-            let h = (l.credentials.len() as u16 + 4).min(content.height);
-            centered_rect(content, content.width.min(68), h)
+            l.modal_rect(content)
         }
         ActiveSelector::Hotkeys(h) => {
             h.render(buf, content, theme);
-            centered_rect(content, content.width.min(84), content.height.min(24))
+            h.modal_rect(content)
         }
         ActiveSelector::SessionStats(s) => {
             s.render(buf, content, theme);
-            let h = (s.lines().len() as u16 + 4).min(content.height);
-            centered_rect(content, content.width.min(78), h)
+            s.modal_rect(content)
         }
         ActiveSelector::Changelog { title, lines, scroll } => {
-            let box_w = content.width.clamp(36, 92);
-            let box_h = content.height.saturating_sub(4).clamp(8, 24);
-            let dest = centered_rect(content, box_w, box_h);
-            let mut ov = build_box_buffer(box_w, box_h, title, theme, ThemeToken::BorderAccent);
-            let inner_w = usize::from(box_w.saturating_sub(4));
-            let body_h = usize::from(box_h.saturating_sub(3));
-            for (dy, line) in lines.iter().skip(*scroll).take(body_h).enumerate() {
-                ov.write_str(
-                    2,
-                    1 + dy as u16,
-                    box_w - 2,
-                    &truncate_to_width(line, inner_w),
-                    theme.fg(ThemeToken::Text),
-                    None,
-                );
-            }
-            ov.write_str(
-                2,
-                box_h - 2,
-                box_w - 2,
-                &truncate_to_width("↑/↓ scroll · Esc close", inner_w),
-                theme.fg(ThemeToken::Dim),
-                None,
-            );
-            buf.composite(&ov, dest, buf.bounds());
-            dest
+            paint_text_box_overlay(buf, content, title, lines, *scroll, (92, 24), theme)
         }
     }
 }
@@ -1290,40 +1187,50 @@ fn paint_metis_overlay(
         ActiveMetisPanel::Btw(btw) => btw.render(buf, content, theme),
         ActiveMetisPanel::Goal { popup, .. } => {
             popup.render(buf, content, theme);
-            centered_rect(content, content.width.min(92), content.height.min(24))
+            popup.modal_rect(content)
         }
         ActiveMetisPanel::GoalJudge(viewer) => {
             viewer.render(buf, content, theme);
-            centered_rect(content, content.width.min(92), content.height.min(24))
+            viewer.modal_rect(content)
         }
         ActiveMetisPanel::SubagentViewer { viewer, .. } => {
             viewer.render(buf, content, theme);
-            let w = ((u32::from(content.width) * 90) / 100).max(20) as u16;
-            let h = ((u32::from(content.height) * 80) / 100).max(8) as u16;
-            centered_rect(content, w, h)
+            viewer.modal_rect(content)
         }
         ActiveMetisPanel::CondenseForm { form, .. } => {
             form.render(buf, content, theme);
-            centered_rect(content, content.width.min(86), content.height.min(20))
+            form.modal_rect(content)
         }
         ActiveMetisPanel::Mcp(panel) => {
             panel.render(buf, content, theme);
-            centered_rect(content, content.width.min(92), content.height.min(22))
+            panel.modal_rect(content)
         }
         ActiveMetisPanel::Generic(ov) => paint_overlay(buf, content, ov, theme),
     }
 }
 
 fn paint_overlay(buf: &mut CellBuffer, content: Rect, overlay: &NativeOverlayView, theme: &Theme) -> Rect {
-    let box_w = content.width.clamp(36, 84);
-    let box_h = content.height.saturating_sub(4).clamp(8, 22);
-    let dest = centered_rect(content, box_w, box_h);
     let title = format!("{} [{}]", overlay.title, overlay.kind.as_str());
-    let mut ov = build_box_buffer(box_w, box_h, &title, theme, ThemeToken::BorderAccent);
+    let lines = overlay.summary_lines();
+    paint_text_box_overlay(buf, content, &title, &lines, overlay.scroll_y, (84, 22), theme)
+}
+
+fn paint_text_box_overlay(
+    buf: &mut CellBuffer,
+    content: Rect,
+    title: &str,
+    lines: &[String],
+    scroll: usize,
+    (max_w, max_h): (u16, u16),
+    theme: &Theme,
+) -> Rect {
+    let box_w = content.width.clamp(36, max_w);
+    let box_h = content.height.saturating_sub(4).clamp(8, max_h);
+    let dest = centered_rect(content, box_w, box_h);
+    let mut ov = build_box_buffer(box_w, box_h, title, theme, ThemeToken::BorderAccent);
     let inner_w = usize::from(box_w.saturating_sub(4));
     let body_h = usize::from(box_h.saturating_sub(3));
-    let lines = overlay.summary_lines();
-    for (dy, line) in lines.iter().skip(overlay.scroll_y).take(body_h).enumerate() {
+    for (dy, line) in lines.iter().skip(scroll).take(body_h).enumerate() {
         ov.write_str(
             2,
             1 + dy as u16,
@@ -1348,8 +1255,7 @@ fn paint_overlay(buf: &mut CellBuffer, content: Rect, overlay: &NativeOverlayVie
 fn build_box_buffer(width: u16, height: u16, title: &str, theme: &Theme, border_tok: ThemeToken) -> CellBuffer {
     let mut ov = CellBuffer::new(width, height);
     let bg = theme.color(ThemeToken::UserMessageBg);
-    let fill_style = theme.fg(ThemeToken::Text).bg(bg);
-    ov.fill_rect(Rect::new(0, 0, width, height), ' ', fill_style);
+    ov.fill_rect(Rect::new(0, 0, width, height), ' ', theme.fg(ThemeToken::Text).bg(bg));
 
     let bstyle = theme.fg(border_tok).bg(bg);
     let horiz = "─".repeat(usize::from(width.saturating_sub(2)));
@@ -1364,24 +1270,4 @@ fn build_box_buffer(width: u16, height: u16, title: &str, theme: &Theme, border_
         ov.write_str(2, 0, width - 2, &label, theme.fg(border_tok).bg(bg).bold(), None);
     }
     ov
-}
-
-fn centered_rect(bounds: Rect, width: u16, height: u16) -> Rect {
-    let w = width.min(bounds.width);
-    let h = height.min(bounds.height);
-    let x = bounds.x + (bounds.width - w) / 2;
-    let y = bounds.y + (bounds.height - h) / 2;
-    Rect::new(x, y, w, h)
-}
-
-/// Format a non-copyable decoration helper row (re-exported for layout/tests).
-#[allow(dead_code)]
-pub fn decoration_label_row(label: &str, color: Color) -> StyledRow {
-    StyledRow::from_parts(
-        vec![(
-            StyledSpan::new(label.to_string(), metis_tui_render::Style::new().fg(color)),
-            CopySpanKind::Decoration,
-        )],
-        metis_tui_render::RowBreakKind::HardNewline,
-    )
 }

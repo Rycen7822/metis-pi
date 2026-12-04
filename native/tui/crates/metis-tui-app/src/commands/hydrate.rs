@@ -1,0 +1,397 @@
+use std::collections::HashMap;
+
+use metis_tui_protocol::{NotifyLevel, ResponsePayload, TreeChildrenResultPayload};
+use metis_tui_widgets::{
+    AuthLoginModal, CacheWasteBreakdown, CredentialChoice, LogoutSelector, ModelChoice,
+    ModelSelector, ResumeSelector, ResumeSessionItem, ScopedModelEntry, ScopedModelsSelector,
+    SettingItem, SettingKind, SettingsSelector, TreeNode, TreeSelector,
+};
+use serde_json::Value;
+
+use crate::app::AppState;
+use crate::json_util::{array_field, bool_field, f64_field, i32_field, str_field, u64_field};
+use crate::modals::ActiveSelector;
+
+use super::{PendingControlOp, build_local_settings};
+
+pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) {
+    let op = app.pending_ops.remove(&response.request_id);
+    if !response.ok {
+        let msg = response
+            .error
+            .map(|e| e.message)
+            .unwrap_or_else(|| "Control operation failed".to_string());
+        if let Some(PendingControlOp::Bash { entry_id }) = op {
+            app.store.doc.finish_bash_entry(&entry_id, msg.clone(), Some(1), None);
+            if app.active_bash_entry_id.as_deref() == Some(entry_id.as_str()) {
+                app.active_bash_entry_id = None;
+            }
+        }
+        app.store.push_notification(NotifyLevel::Error, msg);
+        return;
+    }
+
+    let Some(op) = op else {
+        return;
+    };
+    let result = response.result.unwrap_or(Value::Null);
+
+    match op {
+        PendingControlOp::ModelsList => {
+            let choices = parse_model_choices(&result, app.store.footer_snapshot.model_id.as_deref());
+            if !choices.is_empty() {
+                app.modals.selector = Some(ActiveSelector::Model(ModelSelector::new(choices)));
+            }
+        }
+        PendingControlOp::ModelCycle | PendingControlOp::ModelSet => {
+            apply_model_response(app, &result);
+        }
+        PendingControlOp::ThinkingCycle | PendingControlOp::ThinkingSet => {
+            if let Some(lvl) = str_field(&result, &["level", "thinkingLevel", "thinking_level"]) {
+                app.store.set_thinking_level(Some(lvl.clone()));
+                app.store
+                    .push_notification(NotifyLevel::Info, format!("Thinking level: {lvl}"));
+            }
+        }
+        PendingControlOp::ScopedModelsGet => {
+            let entries = parse_scoped_models(&result);
+            app.modals.selector = Some(ActiveSelector::ScopedModels(ScopedModelsSelector::new(entries)));
+        }
+        PendingControlOp::ScopedModelsSet => {
+            app.store
+                .push_notification(NotifyLevel::Info, "Scoped models saved");
+        }
+        PendingControlOp::SessionList => {
+            let sessions = parse_resume_sessions(&result, &app.cwd_display);
+            app.modals.selector = Some(ActiveSelector::Resume(ResumeSelector::new(sessions)));
+        }
+        PendingControlOp::SettingsGet => {
+            let mut items = build_local_settings(app);
+            items.extend(parse_host_settings(&result));
+            app.modals.selector = Some(ActiveSelector::Settings(SettingsSelector::new(items)));
+        }
+        PendingControlOp::AuthListProviders => {
+            let providers = parse_string_list(&result, &["providers", "items"]);
+            if let Some(first) = providers.first() {
+                let prompt = format!("Providers: {} — enter API key:", providers.join(", "));
+                app.modals.selector = Some(ActiveSelector::AuthLogin(AuthLoginModal::api_key(
+                    first.clone(),
+                    prompt,
+                )));
+            }
+        }
+        PendingControlOp::AuthListCredentials => {
+            let creds = parse_credentials(&result);
+            app.modals.selector = Some(ActiveSelector::Logout(LogoutSelector::new(creds)));
+        }
+        PendingControlOp::AuthLoginBegin { provider } => {
+            if let Some(modal) = parse_auth_login_modal(&provider, &result) {
+                app.modals.selector = Some(ActiveSelector::AuthLogin(modal));
+            }
+        }
+        PendingControlOp::TrustGet | PendingControlOp::TrustSet => {
+            let trusted = bool_field(&result, &["trusted"]).unwrap_or(false);
+            if let crate::store::ConnectionState::Ready { project_trusted, .. } = &mut app.store.connection {
+                *project_trusted = trusted;
+            }
+            app.store.push_notification(
+                NotifyLevel::Info,
+                if trusted {
+                    "Project workspace trusted"
+                } else {
+                    "Project workspace untrusted"
+                },
+            );
+        }
+        PendingControlOp::SessionStats => {
+            apply_session_stats_response(app, &result);
+        }
+        PendingControlOp::SessionContextUsage => {
+            let tokens = u64_field(&result, &["tokens", "usedTokens", "used"]);
+            let window = u64_field(&result, &["contextWindow", "context_window", "limit"]).unwrap_or(200_000);
+            let pct = f64_field(&result, &["percent"])
+                .or_else(|| tokens.map(|t| (t as f64) * 100.0 / (window.max(1) as f64)));
+            app.store.set_context_usage(tokens, window, pct);
+        }
+        PendingControlOp::SessionCacheWaste => {
+            apply_cache_waste_response(app, &result);
+        }
+        PendingControlOp::Bash { entry_id } => {
+            let output = str_field(&result, &["output", "stdout", "text"]).unwrap_or_default();
+            let exit_code = i32_field(&result, &["exitCode", "exit_code"]);
+            let duration_ms = u64_field(&result, &["durationMs", "duration_ms"]);
+            app.store
+                .doc
+                .finish_bash_entry(&entry_id, output, exit_code, duration_ms);
+            if app.active_bash_entry_id.as_deref() == Some(entry_id.as_str()) {
+                app.active_bash_entry_id = None;
+            }
+        }
+        PendingControlOp::Notice(msg) => {
+            app.store.push_notification(NotifyLevel::Info, msg);
+        }
+    }
+}
+
+pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayload) {
+    let mut depth_by_id = HashMap::<String, usize>::new();
+    let mut nodes = Vec::with_capacity(result.items.len());
+    for item in result.items {
+        let depth = item
+            .parent_id
+            .as_ref()
+            .and_then(|pid| depth_by_id.get(pid).map(|d| d + 1))
+            .unwrap_or(0);
+        depth_by_id.insert(item.entry_id.clone(), depth);
+        nodes.push(TreeNode {
+            entry_id: item.entry_id,
+            parent_id: item.parent_id,
+            depth,
+            entry_type: item.entry_type,
+            role: item.role,
+            timestamp: item.timestamp,
+            label: item.label,
+            preview: item.preview.unwrap_or_default(),
+            is_active_branch: true,
+            has_children: item.child_count > 0,
+        });
+    }
+    if !nodes.is_empty() {
+        app.modals.selector = Some(ActiveSelector::Tree(TreeSelector::new(nodes)));
+    }
+}
+
+fn parse_string_list(v: &Value, keys: &[&str]) -> Vec<String> {
+    let Some(items) = array_field(v, keys) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            item.as_str()
+                .map(ToString::to_string)
+                .or_else(|| str_field(item, &["id", "provider", "name"]))
+        })
+        .collect()
+}
+
+fn parse_model_choices(v: &Value, current_model: Option<&str>) -> Vec<ModelChoice> {
+    let Some(items) = array_field(v, &["models", "items"]) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let model_id = str_field(item, &["modelId", "model_id", "id"])?;
+            let provider = str_field(item, &["provider"]).unwrap_or_else(|| "default".into());
+            let display_name = str_field(item, &["displayName", "display_name", "name"])
+                .unwrap_or_else(|| model_id.clone());
+            let is_current = bool_field(item, &["isCurrent", "current"])
+                .unwrap_or_else(|| current_model.is_some_and(|c| c == model_id));
+            Some(ModelChoice {
+                provider,
+                model_id,
+                display_name,
+                context_window: u64_field(item, &["contextWindow", "context_window"]),
+                input_cost_per_m: f64_field(item, &["inputCostPerM", "input_cost_per_m"]),
+                output_cost_per_m: f64_field(item, &["outputCostPerM", "output_cost_per_m"]),
+                is_subscription: bool_field(item, &["isSubscription", "is_subscription"]).unwrap_or(false),
+                is_current,
+            })
+        })
+        .collect()
+}
+
+fn apply_model_response(app: &mut AppState, v: &Value) {
+    let obj = v.get("model").unwrap_or(v);
+    let model_id = str_field(obj, &["modelId", "model_id", "id"]);
+    let provider = str_field(obj, &["provider"]);
+    let routed = str_field(obj, &["routedModelId", "routed_model_id"]);
+    let is_sub = bool_field(obj, &["isSubscription", "is_subscription"]).unwrap_or(false);
+    if let Some(ref mid) = model_id {
+        app.store
+            .set_model_info(provider, Some(mid.clone()), routed, is_sub);
+        app.store
+            .push_notification(NotifyLevel::Info, format!("Model: {mid}"));
+    }
+}
+
+fn parse_scoped_models(v: &Value) -> Vec<ScopedModelEntry> {
+    let Some(items) = array_field(v, &["models", "items"]) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            if let Some(s) = item.as_str() {
+                let (prov, mid) = s.split_once('/').unwrap_or(("default", s));
+                return Some(ScopedModelEntry {
+                    provider: prov.to_string(),
+                    model_id: mid.to_string(),
+                    enabled: true,
+                });
+            }
+            let model_id = str_field(item, &["modelId", "model_id", "id"])?;
+            let provider = str_field(item, &["provider"]).unwrap_or_else(|| "default".into());
+            let enabled = bool_field(item, &["enabled"]).unwrap_or(true);
+            Some(ScopedModelEntry {
+                provider,
+                model_id,
+                enabled,
+            })
+        })
+        .collect()
+}
+
+fn parse_resume_sessions(v: &Value, current_cwd: &str) -> Vec<ResumeSessionItem> {
+    let Some(items) = array_field(v, &["sessions", "items"]) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let session_id = str_field(item, &["sessionId", "session_id", "id"])?;
+            let cwd = str_field(item, &["cwd"]).unwrap_or_default();
+            let is_local = bool_field(item, &["isLocal", "is_local"])
+                .unwrap_or_else(|| cwd.is_empty() || cwd == current_cwd);
+            Some(ResumeSessionItem {
+                session_id: session_id.clone(),
+                name: str_field(item, &["name", "title"]),
+                cwd,
+                path: str_field(item, &["path", "filePath"]).unwrap_or_default(),
+                updated_at_ms: u64_field(item, &["updatedAtMs", "updated_at_ms", "updatedAt"]).unwrap_or(0),
+                message_count: u64_field(item, &["messageCount", "message_count", "messages"]).unwrap_or(0) as u32,
+                preview: str_field(item, &["preview", "firstMessage"]).unwrap_or(session_id),
+                is_local,
+            })
+        })
+        .collect()
+}
+
+fn parse_host_settings(v: &Value) -> Vec<SettingItem> {
+    let Some(obj) = v.as_object() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, val) in obj {
+        let kind = if let Some(b) = val.as_bool() {
+            SettingKind::Bool(b)
+        } else if let Some(i) = val.as_i64() {
+            SettingKind::Int {
+                value: i,
+                min: 0,
+                max: i.max(1000),
+                step: 1,
+            }
+        } else {
+            continue;
+        };
+        out.push(SettingItem {
+            id: k.clone(),
+            label: k.clone(),
+            description: "Host setting".to_string(),
+            kind,
+        });
+    }
+    out
+}
+
+fn parse_credentials(v: &Value) -> Vec<CredentialChoice> {
+    let Some(items) = array_field(v, &["credentials", "items"]) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            Some(CredentialChoice {
+                provider: str_field(item, &["provider", "id"])?,
+                kind: str_field(item, &["kind", "type"]).unwrap_or_else(|| "api_key".into()),
+                label: str_field(item, &["label", "account"]).unwrap_or_else(|| "configured".into()),
+            })
+        })
+        .collect()
+}
+
+fn parse_auth_login_modal(provider: &str, v: &Value) -> Option<AuthLoginModal> {
+    let login_id = str_field(v, &["loginId", "login_id"]).unwrap_or_else(|| provider.to_string());
+    let mode = str_field(v, &["mode", "kind", "flow"]).unwrap_or_default();
+    if mode.eq_ignore_ascii_case("oauth") || v.get("authUrl").is_some() || v.get("auth_url").is_some() {
+        let auth_url = str_field(v, &["authUrl", "auth_url", "url"]).unwrap_or_default();
+        let instructions = str_field(v, &["instructions", "message"])
+            .unwrap_or_else(|| "Open the URL and paste the authorization code:".into());
+        return Some(AuthLoginModal::oauth(provider, login_id, auth_url, instructions));
+    }
+    if mode.eq_ignore_ascii_case("device_code")
+        || v.get("userCode").is_some()
+        || v.get("user_code").is_some()
+    {
+        let user_code = str_field(v, &["userCode", "user_code"]).unwrap_or_default();
+        let verification_url = str_field(v, &["verificationUrl", "verification_url", "url"]).unwrap_or_default();
+        let status = str_field(v, &["status", "message"]).unwrap_or_else(|| "Waiting for authorization...".into());
+        return Some(AuthLoginModal::device_code(
+            provider,
+            login_id,
+            user_code,
+            verification_url,
+            status,
+        ));
+    }
+    if mode.eq_ignore_ascii_case("progress") {
+        let msg = str_field(v, &["message", "status"]).unwrap_or_else(|| "Authenticating...".into());
+        return Some(AuthLoginModal::progress(provider, login_id, msg));
+    }
+    let prompt = str_field(v, &["prompt", "message"])
+        .unwrap_or_else(|| format!("Enter API key for {provider}:"));
+    Some(AuthLoginModal::api_key(provider, prompt))
+}
+
+fn apply_session_stats_response(app: &mut AppState, v: &Value) {
+    let input = u64_field(v, &["inputTokens", "input_tokens"]).unwrap_or(0);
+    let output = u64_field(v, &["outputTokens", "output_tokens"]).unwrap_or(0);
+    let cache_read = u64_field(v, &["cacheReadTokens", "cache_read_tokens"]).unwrap_or(0);
+    let cache_write = u64_field(v, &["cacheWriteTokens", "cache_write_tokens"]).unwrap_or(0);
+    let hit_pct = f64_field(v, &["cacheHitPct", "cache_hit_pct"]);
+    let cost = f64_field(v, &["totalCostUsd", "costUsd", "total_cost_usd"]);
+
+    app.store.footer_snapshot.session_input_tokens = input;
+    app.store.footer_snapshot.session_output_tokens = output;
+    if let Some(pct) = hit_pct {
+        app.store.footer_snapshot.cache_hit_pct = Some(pct);
+    }
+    if let Some(c) = cost {
+        app.store.footer_snapshot.cost_usd = Some(c);
+    }
+
+    if let Some(ActiveSelector::SessionStats(modal)) = &mut app.modals.selector {
+        modal.data.turns = u64_field(v, &["turns", "turnCount"]).unwrap_or(modal.data.turns as u64) as u32;
+        modal.data.messages = u64_field(v, &["messages", "messageCount"]).unwrap_or(modal.data.messages as u64) as u32;
+        modal.data.tool_calls = u64_field(v, &["toolCalls", "tool_calls"]).unwrap_or(modal.data.tool_calls as u64) as u32;
+        modal.data.input_tokens = input;
+        modal.data.output_tokens = output;
+        modal.data.cache_read_tokens = cache_read;
+        modal.data.cache_write_tokens = cache_write;
+        modal.data.cache_hit_pct = hit_pct;
+        if let Some(c) = cost {
+            modal.data.total_cost_usd = c;
+        }
+    }
+}
+
+fn apply_cache_waste_response(app: &mut AppState, v: &Value) {
+    let Some(items) = array_field(v, &["breakdown", "items"]) else {
+        return;
+    };
+    let waste: Vec<CacheWasteBreakdown> = items
+        .iter()
+        .filter_map(|item| {
+            Some(CacheWasteBreakdown {
+                reason: str_field(item, &["reason", "kind", "label"])?,
+                wasted_tokens: u64_field(item, &["wastedTokens", "wasted_tokens", "tokens"])?,
+                occurrences: u64_field(item, &["occurrences", "count"]).unwrap_or(1) as u32,
+            })
+        })
+        .collect();
+    if let Some(ActiveSelector::SessionStats(modal)) = &mut app.modals.selector {
+        modal.data.cache_waste = waste;
+    }
+}

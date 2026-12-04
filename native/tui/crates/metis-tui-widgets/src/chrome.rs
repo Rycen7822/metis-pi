@@ -761,7 +761,6 @@ impl CodexFooter {
         rows
     }
 
-    /// Paint the footer into `area` and return the number of rows painted.
     pub fn render(
         &mut self,
         buf: &mut CellBuffer,
@@ -774,8 +773,26 @@ impl CodexFooter {
             return 0;
         }
         let rows = self.render_rows_at(snapshot, area.x, area.y, usize::from(area.width), theme);
-        let painted = paint_rows_clamped(buf, area, &rows);
-        // Drop any hit targets clipped below `area.bottom()`.
+        self.paint_precomputed(buf, area, 0, &rows)
+    }
+
+    pub fn paint_precomputed(
+        &mut self,
+        buf: &mut CellBuffer,
+        area: Rect,
+        y_offset: u16,
+        rows: &[StyledRow],
+    ) -> u16 {
+        if area.is_empty() {
+            self.targets.clear();
+            return 0;
+        }
+        if y_offset > 0 {
+            for target in &mut self.targets {
+                target.rect.y = target.rect.y.saturating_add(y_offset);
+            }
+        }
+        let painted = paint_rows_clamped(buf, area, rows);
         let bottom = area.bottom();
         self.targets.retain(|t| t.rect.y < bottom);
         painted

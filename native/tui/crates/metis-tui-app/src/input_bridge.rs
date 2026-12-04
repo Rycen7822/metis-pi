@@ -8,6 +8,17 @@ use metis_tui_widgets::{
     MouseKind,
 };
 
+pub fn extract_plain_char(seq: &str) -> Option<char> {
+    if let Some(ch) = decode_printable_key(seq) {
+        return Some(ch);
+    }
+    let mut chars = seq.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        return None;
+    };
+    if ch.is_control() { None } else { Some(ch) }
+}
+
 /// Convert a decoded `metis-tui-tty` input sequence into a `metis-tui-widgets::KeyEvent`.
 pub fn tty_seq_to_widget_key(seq: &str, ctx: KeyContext) -> Option<KeyEvent> {
     if seq.is_empty() {
@@ -34,19 +45,7 @@ pub fn tty_seq_to_widget_key(seq: &str, ctx: KeyContext) -> Option<KeyEvent> {
         return Some(ev);
     }
 
-    if let Some(ch) = decode_printable_key(seq) {
-        return Some(KeyEvent::char(ch));
-    }
-
-    let mut chars = seq.chars();
-    let (Some(ch), None) = (chars.next(), chars.next()) else {
-        return None;
-    };
-    if ch.is_control() {
-        None
-    } else {
-        Some(KeyEvent::char(ch))
-    }
+    extract_plain_char(seq).map(KeyEvent::char)
 }
 
 fn parse_key_id_to_widget_key(id: &str, raw_seq: &str) -> Option<KeyEvent> {
@@ -67,14 +66,13 @@ fn parse_key_id_to_widget_key(id: &str, raw_seq: &str) -> Option<KeyEvent> {
         }
     }
 
-    // Preserve shifted printable symbols/uppercase when no Ctrl/Alt modifier is held.
-    if !modifiers.ctrl && !modifiers.alt && modifiers.shift {
-        if rest == "tab" {
-            return Some(KeyEvent::named(KeyCode::BackTab));
-        }
-        if let Some(ch) = decode_printable_key(raw_seq) {
-            return Some(KeyEvent::new(KeyCode::Char(ch), modifiers));
-        }
+    if !modifiers.ctrl
+        && !modifiers.alt
+        && modifiers.shift
+        && rest != "tab"
+        && let Some(ch) = decode_printable_key(raw_seq)
+    {
+        return Some(KeyEvent::new(KeyCode::Char(ch), modifiers));
     }
 
     let code = match rest {

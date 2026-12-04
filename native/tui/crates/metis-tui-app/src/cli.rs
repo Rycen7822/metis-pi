@@ -301,52 +301,66 @@ fn build_command_for_entry(entry: PathBuf, exe_dir: Option<&Path>, env: &impl En
     }
 }
 
-/// Resolve the paired Node Pi CLI strictly from `METIS_PI_CLI` or the same release directory
-/// as `exe_path`. Never searches arbitrary `PATH` entries for `pi`.
-pub fn resolve_paired_pi_cli(exe_path: Option<&Path>, env: &impl EnvLookup) -> Result<PairedCommand, CliError> {
+fn resolve_paired_entry(
+    exe_path: Option<&Path>,
+    env: &impl EnvLookup,
+    env_var: &'static str,
+    build_candidates: impl FnOnce(&Path) -> Vec<PathBuf>,
+    missing_err: impl FnOnce(Vec<PathBuf>) -> CliError,
+) -> Result<PairedCommand, CliError> {
     let exe_dir = exe_path.and_then(Path::parent);
-    if let Some(explicit) = env.get(ENV_METIS_PI_CLI)
+    if let Some(explicit) = env.get(env_var)
         && !explicit.trim().is_empty()
     {
         let path = PathBuf::from(explicit);
         if !path.is_file() {
-            return Err(CliError::ExplicitPathNotFound {
-                env_var: ENV_METIS_PI_CLI,
-                path,
-            });
+            return Err(CliError::ExplicitPathNotFound { env_var, path });
         }
         return Ok(build_command_for_entry(path, exe_dir, env));
     }
 
     let mut searched = Vec::new();
     let Some(dir) = exe_dir else {
-        return Err(CliError::MissingPairedPiCli { searched });
+        return Err(missing_err(searched));
     };
 
-    // Prefer direct JS bundle over shell/`.cmd` wrappers so argv quoting and METIS_NODE_BIN stay exact.
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(p) = parent_join(dir, &["@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"]) {
-        candidates.push(p);
-    }
-    candidates.push(dir.join("dist").join("bundle").join("cli.js"));
-    if let Some(p) = parent_join(dir, &["dist", "bundle", "cli.js"]) {
-        candidates.push(p);
-    }
-    if cfg!(windows) {
-        candidates.push(dir.join("pi.exe"));
-        candidates.push(dir.join("pi.cmd"));
-    } else {
-        candidates.push(dir.join("pi"));
-    }
-
-    for cand in candidates {
+    for cand in build_candidates(dir) {
         if cand.is_file() {
             return Ok(build_command_for_entry(cand, Some(dir), env));
         }
         searched.push(cand);
     }
 
-    Err(CliError::MissingPairedPiCli { searched })
+    Err(missing_err(searched))
+}
+
+/// Resolve the paired Node Pi CLI strictly from `METIS_PI_CLI` or the same release directory
+/// as `exe_path`. Never searches arbitrary `PATH` entries for `pi`.
+pub fn resolve_paired_pi_cli(exe_path: Option<&Path>, env: &impl EnvLookup) -> Result<PairedCommand, CliError> {
+    resolve_paired_entry(
+        exe_path,
+        env,
+        ENV_METIS_PI_CLI,
+        |dir| {
+            // Prefer direct JS bundle over shell/`.cmd` wrappers so argv quoting and METIS_NODE_BIN stay exact.
+            let mut candidates = Vec::new();
+            if let Some(p) = parent_join(dir, &["@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"]) {
+                candidates.push(p);
+            }
+            candidates.push(dir.join("dist").join("bundle").join("cli.js"));
+            if let Some(p) = parent_join(dir, &["dist", "bundle", "cli.js"]) {
+                candidates.push(p);
+            }
+            if cfg!(windows) {
+                candidates.push(dir.join("pi.exe"));
+                candidates.push(dir.join("pi.cmd"));
+            } else {
+                candidates.push(dir.join("pi"));
+            }
+            candidates
+        },
+        |searched| CliError::MissingPairedPiCli { searched },
+    )
 }
 
 /// Resolve the paired Node headless host entry (`METIS_TUI_HOST_ENTRY` or release-paired paths).
@@ -354,49 +368,32 @@ pub fn resolve_paired_host_entry(
     exe_path: Option<&Path>,
     env: &impl EnvLookup,
 ) -> Result<PairedCommand, CliError> {
-    let exe_dir = exe_path.and_then(Path::parent);
-    if let Some(explicit) = env.get(ENV_METIS_TUI_HOST_ENTRY)
-        && !explicit.trim().is_empty()
-    {
-        let path = PathBuf::from(explicit);
-        if !path.is_file() {
-            return Err(CliError::ExplicitPathNotFound {
-                env_var: ENV_METIS_TUI_HOST_ENTRY,
-                path,
-            });
-        }
-        return Ok(build_command_for_entry(path, exe_dir, env));
-    }
-
-    let mut searched = Vec::new();
-    let Some(dir) = exe_dir else {
-        return Err(CliError::MissingPairedHostEntry { searched });
-    };
-
-    let mut candidates = vec![
-        dir.join("metis-tui-host.mjs"),
-        dir.join("metis-tui-host.js"),
-        dir.join("tui-host").join("entry.mjs"),
-        dir.join("tui-host").join("entry.js"),
-    ];
-    if let Some(p) = parent_join(dir, &["tui-host", "entry.mjs"]) {
-        candidates.push(p);
-    }
-    if let Some(p) = parent_join(dir, &["tui-host", "entry.js"]) {
-        candidates.push(p);
-    }
-    if let Some(p) = parent_join(dir, &["@earendil-works", "pi-coding-agent", "dist", "bundle", "native-host.js"]) {
-        candidates.push(p);
-    }
-
-    for cand in candidates {
-        if cand.is_file() {
-            return Ok(build_command_for_entry(cand, Some(dir), env));
-        }
-        searched.push(cand);
-    }
-
-    Err(CliError::MissingPairedHostEntry { searched })
+    resolve_paired_entry(
+        exe_path,
+        env,
+        ENV_METIS_TUI_HOST_ENTRY,
+        |dir| {
+            let mut candidates = vec![
+                dir.join("metis-tui-host.mjs"),
+                dir.join("metis-tui-host.js"),
+                dir.join("tui-host").join("entry.mjs"),
+                dir.join("tui-host").join("entry.js"),
+            ];
+            if let Some(p) = parent_join(dir, &["tui-host", "entry.mjs"]) {
+                candidates.push(p);
+            }
+            if let Some(p) = parent_join(dir, &["tui-host", "entry.js"]) {
+                candidates.push(p);
+            }
+            if let Some(p) =
+                parent_join(dir, &["@earendil-works", "pi-coding-agent", "dist", "bundle", "native-host.js"])
+            {
+                candidates.push(p);
+            }
+            candidates
+        },
+        |searched| CliError::MissingPairedHostEntry { searched },
+    )
 }
 
 /// True if clean-quit transcript exit dump is enabled via `METIS_EXIT_DUMP=1|true|yes`.

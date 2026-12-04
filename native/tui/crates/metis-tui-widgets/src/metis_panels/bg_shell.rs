@@ -232,7 +232,15 @@ impl BackgroundShellWidget {
             return 0;
         }
         let rows = self.render_rows(usize::from(area.width), theme);
-        let h = paint_rows_clamped(buf, area, &rows);
+        self.paint_precomputed(buf, area, &rows)
+    }
+
+    pub fn paint_precomputed(&mut self, buf: &mut CellBuffer, area: Rect, rows: &[StyledRow]) -> u16 {
+        if area.is_empty() || rows.is_empty() {
+            self.last_area = Rect::default();
+            return 0;
+        }
+        let h = paint_rows_clamped(buf, area, rows);
         self.last_area = Rect::new(area.x, area.y, area.width, h);
         h
     }

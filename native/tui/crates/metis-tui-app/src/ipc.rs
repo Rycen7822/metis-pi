@@ -6,18 +6,21 @@
 //! responses, automatically replenishes host flow-control credits, and coalesces contiguous
 //! inbound `block.delta` chunks within an 8–16ms window.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::path::PathBuf;
+#[cfg(windows)]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metis_tui_protocol::{
-    AckPayload, BinaryFrame, BlockDeltaPayload, CreditPayload, DEFAULT_CONTROL_CREDIT_BYTES,
-    DEFAULT_DATA_CREDIT_BYTES, DEFAULT_MAX_BINARY_FRAME_BYTES, DEFAULT_MAX_JSON_LINE_BYTES,
-    DualLaneScheduler, Lane, Message, WireDecoder, WireEnvelope, WireFrame, encode_json_line,
+    BinaryFrame, BlockDeltaPayload, CreditPayload, DEFAULT_DATA_CREDIT_BYTES,
+    DEFAULT_MAX_BINARY_FRAME_BYTES, DEFAULT_MAX_JSON_LINE_BYTES, Lane, Message, WireDecoder,
+    WireEnvelope, WireFrame, encode_json_line,
 };
+pub use metis_tui_widgets::is_local_named_pipe;
 use tokio::sync::mpsc;
 
 pub const DEFAULT_DELTA_COALESCE_WINDOW: Duration = Duration::from_millis(12);
@@ -82,18 +85,11 @@ impl IpcEndpoint {
         }
     }
 
-    /// Best-effort cleanup for Unix socket files after host termination.
     pub fn cleanup(&self) {
         if let Self::Unix(path) = self {
             let _ = std::fs::remove_file(path);
         }
     }
-}
-
-/// Validates that a Windows named pipe path targets strictly the local machine (`\\.\pipe\...`).
-pub fn is_local_named_pipe(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    (lower.starts_with(r"\\.\pipe\") || lower.starts_with("//./pipe/")) && name.len() > 9
 }
 
 /// Events delivered from the IPC reader task to the TUI application loop.
@@ -213,30 +209,20 @@ fn can_coalesce_deltas(prev: &BlockDeltaPayload, next: &BlockDeltaPayload) -> bo
         && next.offset == expected_offset
 }
 
-/// Client handle for sending prioritized control/data envelopes and receiving decoded host events.
 pub struct IpcClient {
-    control_tx: mpsc::Sender<WireEnvelope>,
-    data_tx: mpsc::Sender<WireEnvelope>,
+    sender: IpcSender,
     event_rx: mpsc::Receiver<IpcEvent>,
-    req_counter: Arc<AtomicU64>,
     #[cfg(windows)]
     _pipe_shutdown: Option<windows_pipe::PipeCancelGuard>,
 }
 
-/// Cloneable sender half so UI helpers or background tasks can send control frames without locks.
 #[derive(Clone)]
 pub struct IpcSender {
     control_tx: mpsc::Sender<WireEnvelope>,
     data_tx: mpsc::Sender<WireEnvelope>,
-    req_counter: Arc<AtomicU64>,
 }
 
 impl IpcSender {
-    pub fn next_request_id(&self) -> String {
-        let n = self.req_counter.fetch_add(1, Ordering::Relaxed);
-        format!("req-{n}")
-    }
-
     pub async fn send_control(&self, id: Option<String>, message: Message) -> Result<(), IpcError> {
         let env = WireEnvelope::control(id, None, message);
         self.control_tx.send(env).await.map_err(|_| IpcError::Closed)
@@ -247,11 +233,6 @@ impl IpcSender {
         self.control_tx.try_send(env).map_err(|_| IpcError::Closed)
     }
 
-    pub async fn send_data(&self, id: Option<String>, message: Message) -> Result<(), IpcError> {
-        let env = WireEnvelope::data(id, None, message);
-        self.data_tx.send(env).await.map_err(|_| IpcError::Closed)
-    }
-
     pub fn try_send_envelope(&self, env: WireEnvelope) -> Result<(), IpcError> {
         if env.lane == Lane::Control {
             self.control_tx.try_send(env).map_err(|_| IpcError::Closed)
@@ -259,23 +240,13 @@ impl IpcSender {
             self.data_tx.try_send(env).map_err(|_| IpcError::Closed)
         }
     }
-
-    pub fn send_credit(&self, lane: Lane, bytes: u32) -> Result<(), IpcError> {
-        self.try_send_control(None, Message::Credit(CreditPayload { lane, bytes }))
-    }
-
-    pub fn send_ack(&self, lane: Lane, through_seq: u64) -> Result<(), IpcError> {
-        self.try_send_control(None, Message::Ack(AckPayload { lane, through_seq }))
-    }
 }
 
 impl IpcClient {
-    /// Connect to a host listening on `endpoint` (Unix UDS with `SO_PEERCRED` or Win32 Overlapped Pipe).
     pub async fn connect(endpoint: &IpcEndpoint) -> Result<Self, IpcError> {
         Self::connect_with_window(endpoint, DEFAULT_DELTA_COALESCE_WINDOW).await
     }
 
-    /// Connect with a custom inbound `block.delta` coalescing window.
     pub async fn connect_with_window(
         endpoint: &IpcEndpoint,
         coalesce_window: Duration,
@@ -298,40 +269,19 @@ impl IpcClient {
     }
 
     pub fn sender(&self) -> IpcSender {
-        IpcSender {
-            control_tx: self.control_tx.clone(),
-            data_tx: self.data_tx.clone(),
-            req_counter: Arc::clone(&self.req_counter),
-        }
-    }
-
-    pub fn next_request_id(&self) -> String {
-        let n = self.req_counter.fetch_add(1, Ordering::Relaxed);
-        format!("req-{n}")
+        self.sender.clone()
     }
 
     pub async fn send_control(&self, id: Option<String>, message: Message) -> Result<(), IpcError> {
-        self.sender().send_control(id, message).await
+        self.sender.send_control(id, message).await
     }
 
     pub fn try_send_control(&self, id: Option<String>, message: Message) -> Result<(), IpcError> {
-        self.sender().try_send_control(id, message)
-    }
-
-    pub async fn send_data(&self, id: Option<String>, message: Message) -> Result<(), IpcError> {
-        self.sender().send_data(id, message).await
+        self.sender.try_send_control(id, message)
     }
 
     pub fn try_send_envelope(&self, env: WireEnvelope) -> Result<(), IpcError> {
-        self.sender().try_send_envelope(env)
-    }
-
-    pub fn send_credit(&self, lane: Lane, bytes: u32) -> Result<(), IpcError> {
-        self.sender().send_credit(lane, bytes)
-    }
-
-    pub fn send_ack(&self, lane: Lane, through_seq: u64) -> Result<(), IpcError> {
-        self.sender().send_ack(lane, through_seq)
+        self.sender.try_send_envelope(env)
     }
 
     pub async fn recv(&mut self) -> Option<IpcEvent> {
@@ -368,49 +318,57 @@ impl OutboundSink {
     }
 }
 
-/// Shared outbound DualLaneScheduler loop writing strictly control-before-data frames.
 async fn run_dual_lane_writer(
     mut control_rx: mpsc::Receiver<WireEnvelope>,
     mut data_rx: mpsc::Receiver<WireEnvelope>,
     mut sink: OutboundSink,
 ) {
-    let mut scheduler = DualLaneScheduler::new(
-        DEFAULT_CONTROL_CREDIT_BYTES as usize,
-        DEFAULT_DATA_CREDIT_BYTES as usize,
-        (DEFAULT_DATA_CREDIT_BYTES as usize) * 2,
-    );
+    let max_data_bytes = (DEFAULT_DATA_CREDIT_BYTES as usize) * 2;
+    let mut control_queue: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut data_queue: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut data_queued_bytes = 0usize;
     let mut control_open = true;
     let mut data_open = true;
 
     while control_open || data_open {
-        // Drain any immediately ready frames, strictly checking control ahead of data.
         while control_open {
             match control_rx.try_recv() {
-                Ok(env) => enqueue_encoded(&mut scheduler, env),
+                Ok(env) => {
+                    if let Ok(raw) = encode_json_line(&env, DEFAULT_MAX_JSON_LINE_BYTES) {
+                        control_queue.push_back(raw);
+                    }
+                }
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => control_open = false,
             }
         }
         while data_open {
             match data_rx.try_recv() {
-                Ok(env) => enqueue_encoded(&mut scheduler, env),
+                Ok(env) => {
+                    if let Ok(raw) = encode_json_line(&env, DEFAULT_MAX_JSON_LINE_BYTES)
+                        && data_queued_bytes.saturating_add(raw.len()) <= max_data_bytes
+                    {
+                        data_queued_bytes += raw.len();
+                        data_queue.push_back(raw);
+                    }
+                }
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => data_open = false,
             }
         }
 
-        if let Some(env) = scheduler.pop_next() {
-            let lane = env.lane.clone();
-            match encode_json_line(&env, DEFAULT_MAX_JSON_LINE_BYTES) {
-                Ok(raw) => {
-                    let len = raw.len();
-                    if sink.write_frame(raw).await.is_err() {
-                        break;
-                    }
-                    // Replenish local outbound scheduler credit once written to the OS transport.
-                    scheduler.grant_credit(&lane, len as u32);
-                }
-                Err(_) => continue,
+        let next_frame = if let Some(raw) = control_queue.pop_front() {
+            Some(raw)
+        } else if let Some(raw) = data_queue.pop_front() {
+            data_queued_bytes = data_queued_bytes.saturating_sub(raw.len());
+            Some(raw)
+        } else {
+            None
+        };
+
+        if let Some(raw) = next_frame {
+            if sink.write_frame(raw).await.is_err() {
+                break;
             }
             continue;
         }
@@ -422,20 +380,25 @@ async fn run_dual_lane_writer(
         tokio::select! {
             biased;
             msg = control_rx.recv(), if control_open => match msg {
-                Some(env) => enqueue_encoded(&mut scheduler, env),
+                Some(env) => {
+                    if let Ok(raw) = encode_json_line(&env, DEFAULT_MAX_JSON_LINE_BYTES) {
+                        control_queue.push_back(raw);
+                    }
+                }
                 None => control_open = false,
             },
             msg = data_rx.recv(), if data_open => match msg {
-                Some(env) => enqueue_encoded(&mut scheduler, env),
+                Some(env) => {
+                    if let Ok(raw) = encode_json_line(&env, DEFAULT_MAX_JSON_LINE_BYTES)
+                        && data_queued_bytes.saturating_add(raw.len()) <= max_data_bytes
+                    {
+                        data_queued_bytes += raw.len();
+                        data_queue.push_back(raw);
+                    }
+                }
                 None => data_open = false,
             },
         }
-    }
-}
-
-fn enqueue_encoded(scheduler: &mut DualLaneScheduler, env: WireEnvelope) {
-    if let Ok(raw) = encode_json_line(&env, DEFAULT_MAX_JSON_LINE_BYTES) {
-        let _ = scheduler.enqueue(env, raw.len(), None);
     }
 }
 
@@ -516,91 +479,130 @@ async fn dispatch_decoded_frames(
     true
 }
 
+enum InboundSource {
+    #[cfg(unix)]
+    Unix {
+        reader: tokio::net::unix::OwnedReadHalf,
+        buf: Vec<u8>,
+    },
+    #[cfg(windows)]
+    Channel {
+        rx: mpsc::Receiver<io::Result<Vec<u8>>>,
+        buf: Vec<u8>,
+    },
+}
+
+impl InboundSource {
+    async fn next_chunk(&mut self) -> io::Result<&[u8]> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix { reader, buf } => {
+                use tokio::io::AsyncReadExt;
+                let n = reader.read(buf).await?;
+                Ok(&buf[..n])
+            }
+            #[cfg(windows)]
+            Self::Channel { rx, buf } => match rx.recv().await {
+                None => Ok(&[]),
+                Some(Ok(bytes)) => {
+                    *buf = bytes;
+                    Ok(buf.as_slice())
+                }
+                Some(Err(err)) => Err(err),
+            },
+        }
+    }
+}
+
+async fn run_reader_loop(
+    mut source: InboundSource,
+    coalesce_window: Duration,
+    credit_tx: mpsc::Sender<WireEnvelope>,
+    event_tx: mpsc::Sender<IpcEvent>,
+) {
+    let mut decoder = WireDecoder::new(DEFAULT_MAX_JSON_LINE_BYTES, DEFAULT_MAX_BINARY_FRAME_BYTES);
+    let mut coalescer = DeltaCoalescer::new(coalesce_window);
+    let mut credits = CreditTracker::new();
+
+    let reason = loop {
+        let read_res = if let Some(deadline) = coalescer.next_deadline() {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            tokio::select! {
+                res = source.next_chunk() => res,
+                _ = tokio::time::sleep(wait) => {
+                    if let Some(env) = coalescer.flush_if_due(Instant::now())
+                        && event_tx.send(IpcEvent::Envelope(Box::new(env))).await.is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            source.next_chunk().await
+        };
+
+        match read_res {
+            Ok([]) => break "peer_eof".to_string(),
+            Ok(bytes) => {
+                let n = bytes.len();
+                match decoder.push(bytes) {
+                    Ok(frames) => {
+                        if !dispatch_decoded_frames(
+                            frames,
+                            n,
+                            &mut coalescer,
+                            &mut credits,
+                            &credit_tx,
+                            &event_tx,
+                        )
+                        .await
+                        {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(IpcEvent::ProtocolError(err.to_string())).await;
+                        break format!("protocol_error: {err}");
+                    }
+                }
+            }
+            Err(err) => break format!("read_error: {err}"),
+        }
+    };
+
+    if let Some(pending) = coalescer.flush() {
+        let _ = event_tx.send(IpcEvent::Envelope(Box::new(pending))).await;
+    }
+    let _ = event_tx.send(IpcEvent::Disconnected { reason }).await;
+}
+
 #[cfg(unix)]
 async fn connect_unix_client(path: &std::path::Path, coalesce_window: Duration) -> Result<IpcClient, IpcError> {
-    use tokio::io::AsyncReadExt;
     use tokio::net::UnixStream;
 
     let stream = UnixStream::connect(path).await?;
     verify_unix_peer_uid(&stream)?;
 
-    let (mut reader, writer) = stream.into_split();
+    let (reader, writer) = stream.into_split();
     let (control_tx, control_rx) = mpsc::channel::<WireEnvelope>(OUTBOUND_CONTROL_CAP);
     let (data_tx, data_rx) = mpsc::channel::<WireEnvelope>(OUTBOUND_DATA_CAP);
     let (event_tx, event_rx) = mpsc::channel::<IpcEvent>(INBOUND_EVENT_CAP);
 
-    tokio::spawn(async move {
-        run_dual_lane_writer(control_rx, data_rx, OutboundSink::Unix(writer)).await;
-    });
-
-    let credit_tx = control_tx.clone();
-    tokio::spawn(async move {
-        let mut decoder = WireDecoder::new(DEFAULT_MAX_JSON_LINE_BYTES, DEFAULT_MAX_BINARY_FRAME_BYTES);
-        let mut coalescer = DeltaCoalescer::new(coalesce_window);
-        let mut credits = CreditTracker::new();
-        let mut buf = vec![0u8; 16 * 1024];
-
-        let reason = loop {
-            if let Some(deadline) = coalescer.next_deadline() {
-                let wait = deadline.saturating_duration_since(Instant::now());
-                tokio::select! {
-                    read_res = reader.read(&mut buf) => match read_res {
-                        Ok(0) => break "peer_eof".to_string(),
-                        Ok(n) => match decoder.push(&buf[..n]) {
-                            Ok(frames) => {
-                                if !dispatch_decoded_frames(
-                                    frames, n, &mut coalescer, &mut credits, &credit_tx, &event_tx
-                                ).await {
-                                    return;
-                                }
-                            }
-                            Err(err) => {
-                                let _ = event_tx.send(IpcEvent::ProtocolError(err.to_string())).await;
-                                break format!("protocol_error: {err}");
-                            }
-                        },
-                        Err(err) => break format!("read_error: {err}"),
-                    },
-                    _ = tokio::time::sleep(wait) => {
-                        if let Some(env) = coalescer.flush_if_due(Instant::now())
-                            && event_tx.send(IpcEvent::Envelope(Box::new(env))).await.is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
-            } else {
-                match reader.read(&mut buf).await {
-                    Ok(0) => break "peer_eof".to_string(),
-                    Ok(n) => match decoder.push(&buf[..n]) {
-                        Ok(frames) => {
-                            if !dispatch_decoded_frames(
-                                frames, n, &mut coalescer, &mut credits, &credit_tx, &event_tx
-                            ).await {
-                                return;
-                            }
-                        }
-                        Err(err) => {
-                            let _ = event_tx.send(IpcEvent::ProtocolError(err.to_string())).await;
-                            break format!("protocol_error: {err}");
-                        }
-                    },
-                    Err(err) => break format!("read_error: {err}"),
-                }
-            }
-        };
-
-        if let Some(pending) = coalescer.flush() {
-            let _ = event_tx.send(IpcEvent::Envelope(Box::new(pending))).await;
-        }
-        let _ = event_tx.send(IpcEvent::Disconnected { reason }).await;
-    });
+    tokio::spawn(run_dual_lane_writer(control_rx, data_rx, OutboundSink::Unix(writer)));
+    tokio::spawn(run_reader_loop(
+        InboundSource::Unix {
+            reader,
+            buf: vec![0u8; 16 * 1024],
+        },
+        coalesce_window,
+        control_tx.clone(),
+        event_tx,
+    ));
 
     Ok(IpcClient {
-        control_tx,
-        data_tx,
+        sender: IpcSender { control_tx, data_tx },
         event_rx,
-        req_counter: Arc::new(AtomicU64::new(1)),
     })
 }
 
@@ -658,10 +660,6 @@ mod windows_pipe {
     const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
     const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
     const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
-    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
-    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
-    const PIPE_WAIT: u32 = 0x0000_0000;
-    const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
     const INVALID_HANDLE_VALUE: isize = -1;
     const ERROR_IO_PENDING: u32 = 997;
     const ERROR_BROKEN_PIPE: u32 = 109;
@@ -686,16 +684,6 @@ mod windows_pipe {
             dw_creation_disposition: u32,
             dw_flags_and_attributes: u32,
             h_template_file: isize,
-        ) -> isize;
-        fn CreateNamedPipeW(
-            lp_name: *const u16,
-            dw_open_mode: u32,
-            dw_pipe_mode: u32,
-            n_max_instances: u32,
-            n_out_buffer_size: u32,
-            n_in_buffer_size: u32,
-            n_default_time_out: u32,
-            lp_security_attributes: *mut c_void,
         ) -> isize;
         fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
         fn SetNamedPipeHandleState(
@@ -870,26 +858,6 @@ mod windows_pipe {
         }
     }
 
-    /// Create a local-only overlapped named pipe server handle rejecting remote clients.
-    #[allow(dead_code)]
-    pub(super) fn create_local_pipe_server(name: &str) -> io::Result<isize> {
-        if !is_local_named_pipe(name) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "pipe must be local"));
-        }
-        let wide: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
-        let open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
-        let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
-        // SAFETY: valid NUL-terminated UTF-16 pipe name with local-only flags.
-        let h = unsafe {
-            CreateNamedPipeW(wide.as_ptr(), open_mode, pipe_mode, 1, 65536, 65536, 0, ptr::null_mut())
-        };
-        if h == INVALID_HANDLE_VALUE {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(h)
-        }
-    }
-
     fn open_overlapped_pipe(name: &str) -> Result<Arc<SharedPipeHandle>, IpcError> {
         if !is_local_named_pipe(name) {
             return Err(IpcError::InvalidEndpoint(format!(
@@ -946,9 +914,8 @@ mod windows_pipe {
         let (data_tx, data_rx) = mpsc::channel::<WireEnvelope>(OUTBOUND_DATA_CAP);
         let (event_tx, event_rx) = mpsc::channel::<IpcEvent>(INBOUND_EVENT_CAP);
         let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_CONTROL_CAP + OUTBOUND_DATA_CAP);
-        let (chunk_tx, mut chunk_rx) = mpsc::channel::<io::Result<Vec<u8>>>(128);
+        let (chunk_tx, chunk_rx) = mpsc::channel::<io::Result<Vec<u8>>>(128);
 
-        // Blocking overlapped write thread.
         std::thread::Builder::new()
             .name("metis-pipe-tx".into())
             .spawn(move || {
@@ -960,7 +927,6 @@ mod windows_pipe {
             })
             .map_err(IpcError::Io)?;
 
-        // Blocking overlapped read thread.
         std::thread::Builder::new()
             .name("metis-pipe-rx".into())
             .spawn(move || {
@@ -985,66 +951,20 @@ mod windows_pipe {
             })
             .map_err(IpcError::Io)?;
 
-        tokio::spawn(async move {
-            run_dual_lane_writer(control_rx, data_rx, OutboundSink::Channel(raw_tx)).await;
-        });
-
-        let credit_tx = control_tx.clone();
-        tokio::spawn(async move {
-            let mut decoder = WireDecoder::new(DEFAULT_MAX_JSON_LINE_BYTES, DEFAULT_MAX_BINARY_FRAME_BYTES);
-            let mut coalescer = DeltaCoalescer::new(coalesce_window);
-            let mut credits = CreditTracker::new();
-
-            let reason = loop {
-                let next_chunk = if let Some(deadline) = coalescer.next_deadline() {
-                    let wait = deadline.saturating_duration_since(Instant::now());
-                    tokio::select! {
-                        item = chunk_rx.recv() => item,
-                        _ = tokio::time::sleep(wait) => {
-                            if let Some(env) = coalescer.flush_if_due(Instant::now())
-                                && event_tx.send(IpcEvent::Envelope(Box::new(env))).await.is_err()
-                            {
-                                return;
-                            }
-                            continue;
-                        }
-                    }
-                } else {
-                    chunk_rx.recv().await
-                };
-
-                match next_chunk {
-                    None => break "peer_eof".to_string(),
-                    Some(Ok(bytes)) if bytes.is_empty() => break "peer_eof".to_string(),
-                    Some(Ok(bytes)) => match decoder.push(&bytes) {
-                        Ok(frames) => {
-                            let n = bytes.len();
-                            if !dispatch_decoded_frames(
-                                frames, n, &mut coalescer, &mut credits, &credit_tx, &event_tx
-                            ).await {
-                                return;
-                            }
-                        }
-                        Err(err) => {
-                            let _ = event_tx.send(IpcEvent::ProtocolError(err.to_string())).await;
-                            break format!("protocol_error: {err}");
-                        }
-                    },
-                    Some(Err(err)) => break format!("read_error: {err}"),
-                }
-            };
-
-            if let Some(pending) = coalescer.flush() {
-                let _ = event_tx.send(IpcEvent::Envelope(Box::new(pending))).await;
-            }
-            let _ = event_tx.send(IpcEvent::Disconnected { reason }).await;
-        });
+        tokio::spawn(run_dual_lane_writer(control_rx, data_rx, OutboundSink::Channel(raw_tx)));
+        tokio::spawn(run_reader_loop(
+            InboundSource::Channel {
+                rx: chunk_rx,
+                buf: Vec::new(),
+            },
+            coalesce_window,
+            control_tx.clone(),
+            event_tx,
+        ));
 
         Ok(IpcClient {
-            control_tx,
-            data_tx,
+            sender: IpcSender { control_tx, data_tx },
             event_rx,
-            req_counter: Arc::new(AtomicU64::new(1)),
             _pipe_shutdown: Some(PipeCancelGuard { pipe }),
         })
     }

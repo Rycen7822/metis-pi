@@ -18,6 +18,7 @@ use metis_tui_widgets::{
 };
 
 use crate::history::{DocStore, EntryKind, PageApplyOutcome};
+use crate::json_util::{bool_field, f64_field, str_field, u64_field};
 use crate::panels::{
     parse_bg_shell_lines, parse_condense_progress, parse_subagent_widget_lines,
 };
@@ -63,13 +64,10 @@ pub struct ToastNotification {
     pub message: String,
 }
 
-/// Working indicator state (animated by UI ticks).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkingState {
     pub visible: bool,
     pub message: Option<String>,
-    pub hidden_thinking_label: Option<String>,
-    pub frame: usize,
 }
 
 /// Side effects emitted by `AppStore::reduce_envelope` for the app shell to execute.
@@ -123,12 +121,8 @@ pub struct AppStore {
     pub bg_shell: BackgroundShellWidget,
     pub condense_progress: CondenseProgressWidget,
     pub notifications: VecDeque<ToastNotification>,
-    pub title: Option<String>,
     pub tools_expanded: bool,
-    pub thinking_visible: bool,
     pub thinking_mode: ThinkingDisplayMode,
-    pub last_cache_notice: Option<String>,
-    pub graceful_shutdown_seen: bool,
 }
 
 impl Default for AppStore {
@@ -174,12 +168,8 @@ impl AppStore {
                 saved_tokens: 0,
             },
             notifications: VecDeque::new(),
-            title: None,
             tools_expanded: false,
-            thinking_visible: false,
             thinking_mode: ThinkingDisplayMode::Hidden,
-            last_cache_notice: None,
-            graceful_shutdown_seen: false,
         }
     }
 
@@ -232,12 +222,16 @@ impl AppStore {
         });
     }
 
+    fn sync_active_tools(&mut self) {
+        self.working_indicator.snapshot.active_tool_first = self.active_tools.first().cloned();
+        self.working_indicator.snapshot.active_tool_count = self.active_tools.len();
+    }
+
     pub fn sync_working_elapsed(&mut self, now: Instant) {
         if let Some(started) = self.run_started_at {
             self.working_indicator.snapshot.elapsed_ms = now.saturating_duration_since(started).as_millis() as u64;
         }
-        self.working_indicator.snapshot.active_tool_first = self.active_tools.first().cloned();
-        self.working_indicator.snapshot.active_tool_count = self.active_tools.len();
+        self.sync_active_tools();
         self.working_indicator.snapshot.tokens_per_sec = self.speed_tracker.sample().map(|s| s.tokens_per_sec);
     }
 
@@ -268,26 +262,22 @@ impl AppStore {
     }
 
     pub fn toggle_thinking_visible(&mut self) -> bool {
-        self.thinking_visible = !self.thinking_visible;
-        self.thinking_mode = if self.thinking_visible {
+        let expanded = self.thinking_mode != ThinkingDisplayMode::Expanded;
+        self.thinking_mode = if expanded {
             ThinkingDisplayMode::Expanded
         } else {
             ThinkingDisplayMode::Hidden
         };
-        self.thinking_visible
+        expanded
     }
 
     pub fn cycle_thinking_mode(&mut self) -> ThinkingDisplayMode {
         self.thinking_mode = self.thinking_mode.cycle();
-        self.thinking_visible = self.thinking_mode == ThinkingDisplayMode::Expanded;
         self.thinking_mode
     }
 
     pub fn advance_working_animation(&mut self, now: Instant) -> bool {
         self.sync_working_elapsed(now);
-        if self.active_run_id.is_some() || self.working.visible {
-            self.working.frame = self.working.frame.wrapping_add(1);
-        }
         self.working_indicator.tick()
     }
 
@@ -437,8 +427,7 @@ impl AppStore {
                 if !self.active_tools.iter().any(|t| t == &p.tool_name) {
                     self.active_tools.push(p.tool_name.clone());
                 }
-                self.working_indicator.snapshot.active_tool_first = self.active_tools.first().cloned();
-                self.working_indicator.snapshot.active_tool_count = self.active_tools.len();
+                self.sync_active_tools();
                 self.doc.apply_tool_started(p);
             }
             Message::ToolPreview(p) => {
@@ -448,8 +437,7 @@ impl AppStore {
                 if let Some(pos) = self.active_tools.iter().position(|t| t == &p.tool_name) {
                     self.active_tools.remove(pos);
                 }
-                self.working_indicator.snapshot.active_tool_first = self.active_tools.first().cloned();
-                self.working_indicator.snapshot.active_tool_count = self.active_tools.len();
+                self.sync_active_tools();
                 self.doc.apply_tool_finished(p);
                 effects.push(StoreEffect::RefreshGitChanges);
             }
@@ -487,7 +475,6 @@ impl AppStore {
                 self.pending_follow_up = p.follow_up;
             }
             Message::CacheNotice(p) => {
-                self.last_cache_notice = Some(p.message.clone());
                 self.push_notification(NotifyLevel::Info, p.message);
             }
             Message::ViewInvalidated(p) => {
@@ -620,9 +607,6 @@ impl AppStore {
                 if p.message.is_some() {
                     self.working.message = p.message.clone();
                 }
-                if p.hidden_thinking_label.is_some() {
-                    self.working.hidden_thinking_label = p.hidden_thinking_label;
-                }
                 let mut snap = self.working_indicator.snapshot.clone();
                 snap.active = p.visible || self.active_run_id.is_some();
                 if let Some(msg) = p.message.as_deref() {
@@ -638,11 +622,9 @@ impl AppStore {
                 self.working_indicator.set_snapshot(snap);
             }
             Message::Title(p) => {
-                self.title = Some(p.title.clone());
                 effects.push(StoreEffect::SetTerminalTitle(p.title));
             }
             Message::HostShutdown(p) => {
-                self.graceful_shutdown_seen = true;
                 if let Some(reason) = p.reason {
                     self.push_notification(NotifyLevel::Info, format!("Host shutting down: {reason}"));
                 }
@@ -667,42 +649,24 @@ impl AppStore {
         self.doc.jump_to_bottom();
     }
 
-    /// Parse structured JSON emitted by `AppearanceMetricsBridge` (`status` key `"metis:telemetry"`)
-    /// into `CodexHeader`, `CodexFooter`, `OutputSpeedTracker`, and `WorkingIndicator` without
-    /// ever leaking raw JSON into footer extension status text.
     fn apply_appearance_telemetry(&mut self, raw: &str) {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
             return;
         };
-        if let Some(ver) = v.get("appearanceVersion").and_then(serde_json::Value::as_str)
-            && !ver.is_empty()
-        {
-            self.header.metis_version = ver.to_string();
+        if let Some(ver) = str_field(&v, &["appearanceVersion"]).filter(|s| !s.is_empty()) {
+            self.header.metis_version = ver;
         }
-        if let Some(cwd) = v.get("cwd").and_then(serde_json::Value::as_str)
-            && !cwd.is_empty()
+        if let Some(cwd) = str_field(&v, &["cwd"]).filter(|s| !s.is_empty())
             && self.header.cwd.is_empty()
         {
-            self.header.cwd = cwd.to_string();
-            self.footer_snapshot.cwd = cwd.to_string();
+            self.header.cwd = cwd.clone();
+            self.footer_snapshot.cwd = cwd;
         }
-        if let Some(model) = v.get("model").and_then(serde_json::Value::as_object) {
-            let id = model
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .map(ToString::to_string);
-            let provider = model
-                .get("provider")
-                .and_then(serde_json::Value::as_str)
-                .map(ToString::to_string);
-            let routed = model
-                .get("responseModel")
-                .and_then(serde_json::Value::as_str)
-                .map(ToString::to_string);
-            let is_sub = model
-                .get("isSubscription")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(self.footer_snapshot.is_subscription);
+        if let Some(model) = v.get("model").filter(|m| m.is_object()) {
+            let id = str_field(model, &["id"]);
+            let provider = str_field(model, &["provider"]);
+            let routed = str_field(model, &["responseModel"]);
+            let is_sub = bool_field(model, &["isSubscription"]).unwrap_or(self.footer_snapshot.is_subscription);
             if id.is_some() || provider.is_some() || routed.is_some() {
                 self.set_model_info(
                     provider.or_else(|| self.footer_snapshot.provider.clone()),
@@ -711,44 +675,37 @@ impl AppStore {
                     is_sub,
                 );
             }
-            if let Some(lvl) = model.get("thinkingLevel").and_then(serde_json::Value::as_str) {
-                self.set_thinking_level(Some(lvl.to_string()));
+            if let Some(lvl) = str_field(model, &["thinkingLevel"]) {
+                self.set_thinking_level(Some(lvl));
             }
         }
-        if let Some(ctx) = v.get("contextUsage").and_then(serde_json::Value::as_object)
-            && let Some(window) = ctx.get("contextWindow").and_then(serde_json::Value::as_u64)
+        if let Some(ctx) = v.get("contextUsage").filter(|c| c.is_object())
+            && let Some(window) = u64_field(ctx, &["contextWindow"])
         {
-            let tokens = ctx.get("tokens").and_then(serde_json::Value::as_u64);
-            let percent = ctx.get("percent").and_then(serde_json::Value::as_f64);
             let source = match ctx.get("source").and_then(serde_json::Value::as_str) {
                 Some("condense-estimate") => ContextUsageSource::CondenseEstimate,
                 Some("previous-request") => ContextUsageSource::PreviousRequest,
                 _ => ContextUsageSource::Live,
             };
             self.footer_snapshot.context_usage = Some(ContextUsageDisplay {
-                tokens,
+                tokens: u64_field(ctx, &["tokens"]),
                 context_window: window,
-                percent,
+                percent: f64_field(ctx, &["percent"]),
                 source,
             });
         }
-        if let Some(usage) = v.get("sessionUsage").and_then(serde_json::Value::as_object) {
-            if let Some(inp) = usage.get("input").and_then(serde_json::Value::as_u64) {
+        if let Some(usage) = v.get("sessionUsage").filter(|u| u.is_object()) {
+            if let Some(inp) = u64_field(usage, &["input"]) {
                 self.footer_snapshot.session_input_tokens = inp;
             }
-            if let Some(out) = usage.get("output").and_then(serde_json::Value::as_u64) {
+            if let Some(out) = u64_field(usage, &["output"]) {
                 self.footer_snapshot.session_output_tokens = out;
             }
-            let cost = usage
-                .get("costTotal")
-                .and_then(serde_json::Value::as_f64)
-                .or_else(|| usage.get("cost").and_then(serde_json::Value::as_f64))
-                .or_else(|| {
-                    usage
-                        .get("cost")
-                        .and_then(|c| c.get("total"))
-                        .and_then(serde_json::Value::as_f64)
-                });
+            let cost = f64_field(usage, &["costTotal", "cost"]).or_else(|| {
+                usage
+                    .get("cost")
+                    .and_then(|c| f64_field(c, &["total"]))
+            });
             if let Some(c) = cost {
                 self.footer_snapshot.cost_usd = Some(c);
             }
@@ -756,17 +713,13 @@ impl AppStore {
         if let Some(cache_val) = v.get("cacheLastPct") {
             self.footer_snapshot.cache_hit_pct = cache_val.as_f64();
         }
-        if let Some(tp) = v.get("throughput").and_then(serde_json::Value::as_object) {
-            let out_tok = tp.get("outputTokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
-            let dur_ms = tp.get("durationMs").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        if let Some(tp) = v.get("throughput").filter(|t| t.is_object()) {
+            let out_tok = u64_field(tp, &["outputTokens"]).unwrap_or(0);
+            let dur_ms = u64_field(tp, &["durationMs"]).unwrap_or(0);
             if out_tok > 0 && dur_ms > 0 {
                 self.speed_tracker.record_completed(out_tok, dur_ms);
             }
-            if let Some(tps) = tp
-                .get("tokensPerSecond")
-                .and_then(serde_json::Value::as_f64)
-                .filter(|x| x.is_finite() && *x > 0.0)
-            {
+            if let Some(tps) = f64_field(tp, &["tokensPerSecond"]).filter(|x| x.is_finite() && *x > 0.0) {
                 self.footer_snapshot.speed = Some(OutputSpeedSample {
                     tokens_per_sec: tps,
                     estimated: false,
@@ -777,18 +730,12 @@ impl AppStore {
         if let Some(tools) = v.get("activeTools").and_then(serde_json::Value::as_array) {
             self.active_tools = tools
                 .iter()
-                .filter_map(|t| {
-                    t.get("toolName")
-                        .or_else(|| t.get("name"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(ToString::to_string)
-                })
+                .filter_map(|t| str_field(t, &["toolName", "name"]))
                 .collect();
-            self.working_indicator.snapshot.active_tool_first = self.active_tools.first().cloned();
-            self.working_indicator.snapshot.active_tool_count = self.active_tools.len();
+            self.sync_active_tools();
         }
-        if let Some(act) = v.get("activity").and_then(serde_json::Value::as_object) {
-            if let Some(elapsed) = act.get("elapsedMs").and_then(serde_json::Value::as_u64) {
+        if let Some(act) = v.get("activity").filter(|a| a.is_object()) {
+            if let Some(elapsed) = u64_field(act, &["elapsedMs"]) {
                 self.working_indicator.snapshot.elapsed_ms = elapsed;
             }
             if let Some(phase_str) = act.get("phase").and_then(serde_json::Value::as_str) {

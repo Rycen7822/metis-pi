@@ -16,7 +16,7 @@ use metis_tui_render::Theme;
 use metis_tui_widgets::{
     AuthLoginModal, HotkeysModal, LogoutSelector, ModelSelector, QuestionnaireModal,
     ResumeSelector, ScopedModelsSelector, SearchOverlay, SessionStatsModal, SettingsSelector,
-    ThinkingSelector, TreeSelector,
+    ThinkingSelector, TreeSelector, wrap_step,
 };
 use serde_json::{Map, Value};
 
@@ -72,21 +72,11 @@ impl BootDecisionModal {
     }
 
     pub fn move_up(&mut self) {
-        if self.payload.options.is_empty() {
-            return;
-        }
-        self.selected = if self.selected == 0 {
-            self.payload.options.len() - 1
-        } else {
-            self.selected - 1
-        };
+        self.selected = wrap_step(self.selected, self.payload.options.len(), -1);
     }
 
     pub fn move_down(&mut self) {
-        if self.payload.options.is_empty() {
-            return;
-        }
-        self.selected = (self.selected + 1) % self.payload.options.len();
+        self.selected = wrap_step(self.selected, self.payload.options.len(), 1);
     }
 
     pub fn select_index(&mut self, idx: usize) -> bool {
@@ -162,15 +152,6 @@ impl LoginModal {
         }
     }
 
-    pub fn for_provider(provider: String, login_id: Option<String>, prompt: String) -> Self {
-        Self {
-            provider,
-            login_id,
-            prompt,
-            secret_buf: String::new(),
-        }
-    }
-
     pub fn push_char(&mut self, ch: char) {
         if !ch.is_control() {
             self.secret_buf.push(ch);
@@ -196,13 +177,7 @@ impl LoginModal {
     }
 
     pub fn wipe_secret(&mut self) {
-        // SAFETY: zero UTF-8 bytes before clearing to avoid lingering secret text in heap buffer.
-        unsafe {
-            for b in self.secret_buf.as_bytes_mut() {
-                *b = 0;
-            }
-        }
-        self.secret_buf.clear();
+        wipe_string(&mut self.secret_buf);
     }
 }
 
@@ -302,72 +277,42 @@ impl DecisionModal {
     }
 
     pub fn move_up(&mut self) {
-        self.validation_error = None;
-        if self.is_form_like() {
-            if let Some(field) = self.payload.fields.get(self.active_field)
-                && !field.options.is_empty()
-            {
-                let cur = self.field_option_indices.get(&self.active_field).copied().unwrap_or(0);
-                let next = if cur == 0 { field.options.len() - 1 } else { cur - 1 };
-                self.field_option_indices.insert(self.active_field, next);
-                return;
-            }
-            if !self.payload.fields.is_empty() {
-                self.active_field = if self.active_field == 0 {
-                    self.payload.fields.len() - 1
-                } else {
-                    self.active_field - 1
-                };
-            }
-            return;
-        }
-        if !self.payload.options.is_empty() {
-            self.selected_option = if self.selected_option == 0 {
-                self.payload.options.len() - 1
-            } else {
-                self.selected_option - 1
-            };
-        }
+        self.step_selection(-1);
     }
 
     pub fn move_down(&mut self) {
+        self.step_selection(1);
+    }
+
+    fn step_selection(&mut self, delta: isize) {
         self.validation_error = None;
         if self.is_form_like() {
             if let Some(field) = self.payload.fields.get(self.active_field)
                 && !field.options.is_empty()
             {
                 let cur = self.field_option_indices.get(&self.active_field).copied().unwrap_or(0);
-                let next = (cur + 1) % field.options.len();
-                self.field_option_indices.insert(self.active_field, next);
+                self.field_option_indices
+                    .insert(self.active_field, wrap_step(cur, field.options.len(), delta));
                 return;
             }
-            if !self.payload.fields.is_empty() {
-                self.active_field = (self.active_field + 1) % self.payload.fields.len();
-            }
+            self.active_field = wrap_step(self.active_field, self.payload.fields.len(), delta);
             return;
         }
-        if !self.payload.options.is_empty() {
-            self.selected_option = (self.selected_option + 1) % self.payload.options.len();
-        }
+        self.selected_option = wrap_step(self.selected_option, self.payload.options.len(), delta);
     }
 
     pub fn next_field(&mut self) {
-        self.validation_error = None;
-        if self.is_form_like() && !self.payload.fields.is_empty() {
-            self.active_field = (self.active_field + 1) % self.payload.fields.len();
-        } else if matches!(self.payload.kind, DecisionKind::Confirm | DecisionKind::Permission) {
-            self.confirm_yes = !self.confirm_yes;
-        }
+        self.step_field(1);
     }
 
     pub fn prev_field(&mut self) {
+        self.step_field(-1);
+    }
+
+    fn step_field(&mut self, delta: isize) {
         self.validation_error = None;
         if self.is_form_like() && !self.payload.fields.is_empty() {
-            self.active_field = if self.active_field == 0 {
-                self.payload.fields.len() - 1
-            } else {
-                self.active_field - 1
-            };
+            self.active_field = wrap_step(self.active_field, self.payload.fields.len(), delta);
         } else if matches!(self.payload.kind, DecisionKind::Confirm | DecisionKind::Permission) {
             self.confirm_yes = !self.confirm_yes;
         }

@@ -224,7 +224,26 @@ impl SubagentWidget {
             return 0;
         }
         let rows = self.render_rows_at(area.x, area.y, usize::from(area.width), theme);
-        let h = paint_rows_clamped(buf, area, &rows);
+        self.paint_precomputed(buf, area, 0, &rows)
+    }
+
+    pub fn paint_precomputed(
+        &mut self,
+        buf: &mut CellBuffer,
+        area: Rect,
+        y_offset: u16,
+        rows: &[StyledRow],
+    ) -> u16 {
+        if area.is_empty() {
+            self.hits.clear();
+            return 0;
+        }
+        if y_offset > 0 {
+            for hit in &mut self.hits {
+                hit.rect.y = hit.rect.y.saturating_add(y_offset);
+            }
+        }
+        let h = paint_rows_clamped(buf, area, rows);
         self.hits.retain(|t| t.rect.y < area.bottom());
         h
     }

@@ -1,0 +1,234 @@
+use base64::Engine as _;
+use metis_tui_protocol::HistoryItem;
+use metis_tui_visual::KittyIdAllocator;
+use metis_tui_widgets::{CompactToolCard, ToolCardStatus, ToolDiffPayload};
+use serde_json::Value;
+
+use crate::json_util::{bool_field, i32_field, str_field};
+
+use super::{ContentBlock, EntryImage, EntryKind, HydratedBody, ToolCardData};
+
+pub(super) fn classify_entry_kind(item: &HistoryItem) -> EntryKind {
+    match item.entry_type.as_str() {
+        "compaction" => EntryKind::Compaction,
+        "branch_summary" => EntryKind::BranchSummary,
+        "custom" | "custom_message" => {
+            EntryKind::Custom(item.custom_type.clone().unwrap_or_else(|| "custom".into()))
+        }
+        "message" => match item.role.as_deref() {
+            Some("user") => EntryKind::User,
+            Some("toolResult") => EntryKind::ToolResult,
+            _ => EntryKind::Assistant,
+        },
+        other => EntryKind::Custom(other.to_string()),
+    }
+}
+
+pub(super) fn hydrate_from_history_item(
+    item: &HistoryItem,
+    kind: &EntryKind,
+    image_ids: &mut KittyIdAllocator,
+) -> Option<HydratedBody> {
+    let mut body = HydratedBody::empty();
+
+    if *kind == EntryKind::ToolResult || item.tool_call_id.is_some() {
+        let preview = extract_text_from_item(item);
+        let msg = item.body.as_ref().and_then(|v| v.get("message"));
+        let details = msg.and_then(|m| m.get("details"));
+        let tool_name = msg
+            .and_then(|m| str_field(m, &["toolName"]))
+            .unwrap_or_else(|| "tool".into());
+        let is_error = msg.and_then(|m| bool_field(m, &["isError"])).unwrap_or(false);
+        let args_summary = details.and_then(|d| str_field(d, &["path", "command", "summary"]));
+        let language = args_summary.as_deref().and_then(infer_language_from_summary);
+        let diff = extract_tool_diff(details, language.clone());
+        let exit_code = details.and_then(|d| i32_field(d, &["exitCode"]));
+        let status = if is_error {
+            ToolCardStatus::Failed {
+                duration_ms: None,
+                exit_code,
+            }
+        } else {
+            ToolCardStatus::Succeeded { duration_ms: None }
+        };
+        body.tool_card = Some(ToolCardData {
+            card: CompactToolCard {
+                tool_call_id: item.tool_call_id.clone().unwrap_or_else(|| item.entry_id.clone()),
+                parent_tool_call_id: item.parent_tool_call_id.clone(),
+                tool_name,
+                args_summary,
+                status,
+                output_preview: preview,
+                diff,
+                language,
+                truncated: item.truncated,
+                total_lines: None,
+                expanded_override: None,
+            },
+            body_ref: item.body_ref.clone(),
+            fetched_text: None,
+        });
+        body.recompute_bytes();
+        return Some(body);
+    }
+
+    if let Some(content) = item
+        .body
+        .as_ref()
+        .and_then(|v| v.get("message"))
+        .and_then(|m| m.get("content"))
+    {
+        if let Some(s) = content.as_str() {
+            body.blocks.push(ContentBlock {
+                part_id: "0".into(),
+                block_kind: "text".into(),
+                text: s.to_string(),
+                next_byte_offset: s.len() as u64,
+            });
+        } else if let Some(arr) = content.as_array() {
+            for (i, block) in arr.iter().enumerate() {
+                let btype = block.get("type").and_then(Value::as_str).unwrap_or("text");
+                match btype {
+                    "text" => {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            body.blocks.push(ContentBlock {
+                                part_id: i.to_string(),
+                                block_kind: "text".into(),
+                                text: t.to_string(),
+                                next_byte_offset: t.len() as u64,
+                            });
+                        }
+                    }
+                    "thinking" => {
+                        if let Some(t) = block.get("thinking").and_then(Value::as_str) {
+                            body.blocks.push(ContentBlock {
+                                part_id: i.to_string(),
+                                block_kind: "thinking".into(),
+                                text: t.to_string(),
+                                next_byte_offset: t.len() as u64,
+                            });
+                        }
+                    }
+                    "toolCall" => {
+                        let name = str_field(block, &["name"]).unwrap_or_else(|| "tool".into());
+                        let id = str_field(block, &["id"]).unwrap_or_default();
+                        let args_summary = block
+                            .get("arguments")
+                            .and_then(|a| str_field(a, &["path", "command", "pattern"]));
+                        let language = args_summary.as_deref().and_then(infer_language_from_summary);
+                        body.child_tools.push(ToolCardData {
+                            card: CompactToolCard {
+                                tool_call_id: id,
+                                parent_tool_call_id: None,
+                                tool_name: name,
+                                args_summary,
+                                status: ToolCardStatus::Succeeded { duration_ms: None },
+                                output_preview: String::new(),
+                                diff: None,
+                                language,
+                                truncated: false,
+                                total_lines: None,
+                                expanded_override: None,
+                            },
+                            body_ref: None,
+                            fetched_text: None,
+                        });
+                    }
+                    "image" => {
+                        let mime = str_field(block, &["mimeType", "mime_type"])
+                            .unwrap_or_else(|| "image/png".into());
+                        let path = str_field(block, &["path"]);
+                        let raw = block
+                            .get("data")
+                            .and_then(Value::as_str)
+                            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok());
+                        let id = image_ids.allocate();
+                        body.images.push(EntryImage::from_raw(id, mime, path, raw.as_deref()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if body.blocks.is_empty() && body.tool_card.is_none() {
+        let preview = extract_text_from_item(item);
+        if !preview.is_empty() {
+            body.blocks.push(ContentBlock {
+                part_id: "0".into(),
+                block_kind: "text".into(),
+                text: preview.clone(),
+                next_byte_offset: preview.len() as u64,
+            });
+        }
+    }
+
+    if matches!(kind, EntryKind::Custom(_)) {
+        body.custom_payload = item.body.clone();
+    }
+
+    body.recompute_bytes();
+    Some(body)
+}
+
+pub(super) fn infer_language_from_summary(summary: &str) -> Option<String> {
+    let token = summary.split_whitespace().next()?;
+    let ext = token.rsplit('.').next()?;
+    if ext == token {
+        return None;
+    }
+    let lang = match ext.to_ascii_lowercase().as_str() {
+        "rs" => "rs",
+        "ts" | "mts" | "cts" | "tsx" => "ts",
+        "js" | "mjs" | "cjs" | "jsx" => "js",
+        "py" => "py",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" => "md",
+        "sh" | "bash" => "sh",
+        "go" => "go",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "hpp" => "cpp",
+        _ => return None,
+    };
+    Some(lang.to_string())
+}
+
+fn extract_tool_diff(details: Option<&Value>, language: Option<String>) -> Option<ToolDiffPayload> {
+    let details = details?;
+    if let Some(unified) = details.get("diff").and_then(Value::as_str)
+        && !unified.trim().is_empty()
+    {
+        return Some(ToolDiffPayload::Unified {
+            diff: unified.to_string(),
+            language,
+        });
+    }
+    if let (Some(old), Some(new)) = (
+        str_field(details, &["oldText", "old"]),
+        str_field(details, &["newText", "new"]),
+    ) {
+        return Some(ToolDiffPayload::BeforeAfter { old, new, language });
+    }
+    None
+}
+
+fn extract_text_from_item(item: &HistoryItem) -> String {
+    if let Some(preview) = &item.preview_text {
+        return preview.clone();
+    }
+    if let Some(val) = &item.body
+        && let Some(text) = str_field(val, &["summary", "content"])
+    {
+        return text;
+    }
+    if item.oversized {
+        format!(
+            "[oversized entry {} ({} bytes) — press Ctrl+O or load body]",
+            item.entry_id, item.raw_bytes
+        )
+    } else {
+        String::new()
+    }
+}

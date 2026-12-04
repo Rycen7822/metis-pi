@@ -252,11 +252,7 @@ impl Composer {
         out
     }
 
-    /// Replace the entire draft (e.g. after external `$EDITOR` or host `editor.set_text`).
-    pub fn set_text(&mut self, text: String) {
-        self.push_undo_snapshot();
-        self.buffer = text;
-        self.cursor = self.buffer.len();
+    fn reset_transient_edit_state(&mut self) {
         self.pastes.clear();
         self.preferred_col = None;
         self.coalesce_kind = EditCoalesceKind::None;
@@ -265,6 +261,14 @@ impl Composer {
         self.saved_draft = None;
         self.autocomplete = None;
         self.bump_rev();
+    }
+
+    /// Replace the entire draft (e.g. after external `$EDITOR` or host `editor.set_text`).
+    pub fn set_text(&mut self, text: String) {
+        self.push_undo_snapshot();
+        self.buffer = text;
+        self.cursor = self.buffer.len();
+        self.reset_transient_edit_state();
     }
 
     /// Clear the draft and paste registry (records undo snapshot unless empty).
@@ -275,15 +279,8 @@ impl Composer {
         self.push_undo_snapshot();
         self.buffer.clear();
         self.cursor = 0;
-        self.pastes.clear();
         self.attached_images.clear();
-        self.preferred_col = None;
-        self.coalesce_kind = EditCoalesceKind::None;
-        self.last_action = LastAction::Other;
-        self.history_cursor = None;
-        self.saved_draft = None;
-        self.autocomplete = None;
-        self.bump_rev();
+        self.reset_transient_edit_state();
     }
 
     /// Clear the draft after submitting without pushing an undo frame.
@@ -291,17 +288,10 @@ impl Composer {
         self.record_history(submitted_text);
         self.buffer.clear();
         self.cursor = 0;
-        self.pastes.clear();
         self.attached_images.clear();
-        self.preferred_col = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
-        self.coalesce_kind = EditCoalesceKind::None;
-        self.last_action = LastAction::Other;
-        self.history_cursor = None;
-        self.saved_draft = None;
-        self.autocomplete = None;
-        self.bump_rev();
+        self.reset_transient_edit_state();
     }
 
     /// Insert a single typed character or grapheme (coalesced in fish-style undo).
