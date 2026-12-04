@@ -60,6 +60,11 @@ impl MetisOverlayEntry {
                 ActiveMetisPanel::Btw(btw)
             }
             NativeViewKind::Goal => build_goal_or_judge_panel(&payload.title, &payload.state),
+            NativeViewKind::Unknown(k) if k.eq_ignore_ascii_case("goal_judge") => {
+                let turns = parse_judge_turns(&payload.state).unwrap_or_default();
+                let active_op_id = extract_str(&payload.state, &["activeOpId", "active_op_id"]);
+                ActiveMetisPanel::GoalJudge(GoalJudgeViewer::new(payload.title, turns, active_op_id))
+            }
             NativeViewKind::Agents => {
                 let viewer = parse_subagent_viewer(&payload.state, theme);
                 ActiveMetisPanel::SubagentViewer(viewer)
