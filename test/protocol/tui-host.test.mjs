@@ -356,6 +356,7 @@ test("dual-lane scheduler prioritizes control over data, coalesces block.delta, 
 
 	// Data lane stays latched in reset until explicitly cleared (no torn gapped deltas!).
 	assert.equal(scheduler.isDataInReset, true);
+	assert.equal(scheduler.ackDataReset(5), false); // Stale ack below droppedThroughSeq=9 must not unlatch.
 	const smallAfterReset = {
 		v: PROTOCOL_MAJOR,
 		lane: "data",
@@ -365,10 +366,51 @@ test("dual-lane scheduler prioritizes control over data, coalesces block.delta, 
 	};
 	assert.equal(scheduler.enqueue(smallAfterReset, snapshot), "reset_triggered");
 	assert.equal(scheduler.popNext(), undefined);
-	scheduler.clearDataReset();
+	assert.equal(scheduler.ackDataReset(9), true);
 	scheduler.grantCredit("data", 4096);
 	assert.equal(scheduler.enqueue(smallAfterReset, snapshot), "enqueued");
 	assert.equal(scheduler.popNext()?.envelope.seq, 10);
+
+	// Coalescing two valid block.delta frames whose sum exceeds maxLineBytes must NOT throw; keep separate.
+	const tight = new DualLaneScheduler({
+		controlCreditBytes: 4096,
+		dataCreditBytes: 4096,
+		maxDataQueueBytes: 4096,
+		maxLineBytes: 220,
+	});
+	const chunkA = {
+		v: PROTOCOL_MAJOR,
+		lane: "data",
+		seq: 1,
+		type: "block.delta",
+		payload: { runId: "r1", liveId: "l1", partId: "0", blockKind: "text", offset: 0, delta: "A".repeat(70) },
+	};
+	const chunkB = {
+		v: PROTOCOL_MAJOR,
+		lane: "data",
+		seq: 2,
+		type: "block.delta",
+		payload: { runId: "r1", liveId: "l1", partId: "0", blockKind: "text", offset: 70, delta: "B".repeat(70) },
+	};
+	assert.equal(tight.enqueue(chunkA, snapshot), "enqueued");
+	assert.equal(tight.enqueue(chunkB, snapshot), "enqueued");
+	assert.equal(tight.pendingDataCount, 2);
+	assert.equal(tight.popNext()?.envelope.payload.delta, "A".repeat(70));
+	assert.equal(tight.popNext()?.envelope.payload.delta, "B".repeat(70));
+
+	// Binary frames queue on data lane so control always preempts them and credit applies.
+	const binSched = new DualLaneScheduler({ controlCreditBytes: 4096, dataCreditBytes: 1024, maxDataQueueBytes: 4096 });
+	assert.equal(
+		binSched.enqueueBinary({ kind: BINARY_BLOB_KIND.IMAGE, payload: Uint8Array.from([1, 2, 3, 4]) }, snapshot),
+		"enqueued",
+	);
+	assert.equal(binSched.enqueue(ctrl, snapshot), "enqueued");
+	const popped1 = binSched.popNext();
+	assert.equal(popped1?.kind, "json");
+	assert.equal(popped1?.envelope?.type, "turn.abort");
+	const popped2 = binSched.popNext();
+	assert.equal(popped2?.kind, "binary");
+	assert.deepEqual(Array.from(popped2?.binaryFrame?.payload ?? []), [1, 2, 3, 4]);
 });
 
 test("pre-trust fail-closed sequencing, canonical cwd binding, anti-deadlock session_start dialog, and UDS 0o600", async (t) => {
@@ -407,6 +449,18 @@ test("pre-trust fail-closed sequencing, canonical cwd binding, anti-deadlock ses
 					timeoutMs: 30,
 				});
 				observed.push({ step: "timeout", outcome: timedOut });
+
+				// 2b. Unknown choiceId fails closed with reason "invalid_choice".
+				const invalidChoice = await ctx.requestBootDecision({
+					kind: "trust",
+					cwd: projectCwd,
+					title: "Trust project invalid choice?",
+					options: [
+						{ id: "trust_once", label: "Trust once" },
+						{ id: "deny", label: "Deny" },
+					],
+				});
+				observed.push({ step: "invalid_choice", outcome: invalidChoice });
 
 				// 3. Valid canonical cwd + matching bootId + one-shot requestId succeeds.
 				const approved = await ctx.requestBootDecision({
@@ -473,6 +527,20 @@ test("pre-trust fail-closed sequencing, canonical cwd binding, anti-deadlock ses
 	const boot2 = await harness.nextFrame((f) => f.type === "boot.decision");
 	assert.equal(boot2.payload.title, "Trust project timeout?");
 
+	// Decision 2b: unknown choiceId not in offered options -> must fail closed.
+	const boot2b = await harness.nextFrame((f) => f.type === "boot.decision");
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		type: "boot.reply",
+		payload: {
+			requestId: boot2b.payload.requestId,
+			bootId: boot2b.payload.bootId,
+			canonicalCwd: boot2b.payload.canonicalCwd,
+			choiceId: "forged_admin_approve",
+		},
+	});
+
 	// Decision 3: reply with exact canonicalCwd + bootId + requestId.
 	const boot3 = await harness.nextFrame((f) => f.type === "boot.decision");
 	harness.send({
@@ -518,8 +586,10 @@ test("pre-trust fail-closed sequencing, canonical cwd binding, anti-deadlock ses
 	assert.equal(observed[1].outcome.reason, "binding_mismatch");
 	assert.equal(observed[2].outcome.accepted, false);
 	assert.equal(observed[2].outcome.timedOut, true);
-	assert.equal(observed[3].outcome.accepted, true);
-	assert.equal(observed[3].outcome.choiceId, "trust_once");
+	assert.equal(observed[3].outcome.accepted, false);
+	assert.equal(observed[3].outcome.reason, "invalid_choice");
+	assert.equal(observed[4].outcome.accepted, true);
+	assert.equal(observed[4].outcome.choiceId, "trust_once");
 });
 
 test("stdin EOF lease shuts down host and fails closed on pending pre-trust decision", async (t) => {
@@ -750,6 +820,155 @@ test("history-view enforces K invalidation, tail-first doubly-bounded paging, hi
 	assert.equal(roots.items.length, 1);
 	assert.equal(roots.items[0].entryId, "m1");
 	assert.equal(roots.items[0].childCount, 1);
+});
+
+test("history-view preserves multi-byte UTF-8 CJK/emoji boundaries in body.part and avoids page-tail stub degradation", () => {
+	const sm = new FakeSessionManager("sess-utf8");
+	const multiByteText = "前🎉中漢🚀后🌍测试";
+	sm.append(
+		{ id: "mb-cold", type: "message", message: { role: "user", content: multiByteText } },
+		{ rawBytes: 20_000, rawPayload: multiByteText },
+	);
+	// Two ordinary 2.5 KiB messages (well below maxInlineEntryBytes=8192) on a tight 4 KiB page budget.
+	sm.append({ id: "normal-1", type: "message", message: { role: "user", content: "X".repeat(2500) } });
+	sm.append({ id: "normal-2", type: "message", message: { role: "assistant", content: [{ type: "text", text: "Y".repeat(2500) }] } });
+
+	const view = new HistoryViewService(sm, {
+		connectionId: "conn-utf8",
+		maxInlineEntryBytes: 8192,
+		maxPreviewChars: 4096,
+	});
+
+	// Tight 4 KiB page budget must deliver normal-2 intact and defer normal-1 intact to next page (NO truncation stub!).
+	const page1 = view.open({ viewKind: "chat", maxItems: 10, maxBytes: 4096 });
+	assert.deepEqual(
+		page1.items.map((it) => it.entryId),
+		["normal-2"],
+	);
+	assert.equal(page1.items[0].truncated, false);
+	assert.ok(page1.items[0].body);
+
+	const page2 = view.before({ snapshot: page1.snapshot, cursor: page1.olderCursor, maxItems: 10, maxBytes: 4096 });
+	assert.deepEqual(
+		page2.items.map((it) => it.entryId),
+		["normal-1"],
+	);
+	assert.equal(page2.items[0].truncated, false);
+	assert.ok(page2.items[0].body);
+
+	// Reconstruct multi-byte UTF-8 cold entry with tiny maxBytes=5 straddling 3-byte CJK & 4-byte emoji boundaries.
+	let reconstructed = "";
+	let offset = 0;
+	for (let guard = 0; guard < 32; guard++) {
+		const part = view.readBodyPart({
+			snapshot: page1.snapshot,
+			entryId: "mb-cold",
+			byteOffset: offset,
+			maxBytes: 5,
+		});
+		assert.equal(part.text.includes("\uFFFD"), false, `chunk at offset ${offset} must not contain replacement char`);
+		reconstructed += part.text;
+		const consumed = Buffer.byteLength(part.text, "utf8");
+		assert.ok(consumed > 0, "segmented read must advance byteOffset");
+		offset += consumed;
+		if (part.eof) break;
+	}
+	assert.equal(reconstructed, multiByteText);
+
+	// Also verify in-memory block body.part UTF-8 boundary snapping.
+	sm.append({ id: "mb-mem", type: "message", message: { role: "assistant", content: [{ type: "text", text: multiByteText }] } });
+	const memSnap = view.currentSnapshotKey("chat");
+	let memReconstructed = "";
+	let memOffset = 0;
+	for (let guard = 0; guard < 32; guard++) {
+		const part = view.readBodyPart({
+			snapshot: memSnap,
+			entryId: "mb-mem",
+			blockId: "0",
+			byteOffset: memOffset,
+			maxBytes: 5,
+		});
+		assert.equal(part.text.includes("\uFFFD"), false);
+		memReconstructed += part.text;
+		memOffset += Buffer.byteLength(part.text, "utf8");
+		if (part.eof) break;
+	}
+	assert.equal(memReconstructed, multiByteText);
+});
+
+test("host keeps data lane latched in reset across routine credit until explicit history.open resync", async (t) => {
+	const sm = new FakeSessionManager("sess-reset");
+	let sessionListener;
+
+	const harness = await createIpcHarness(
+		t,
+		(transport) =>
+			new NativeHostServer({
+				release: "0.25.0",
+				transport,
+				bootstrap: async () => ({
+					sessionManager: sm,
+					hasModel: true,
+					projectTrusted: true,
+					subscribe: (fn) => {
+						sessionListener = fn;
+						return () => {
+							sessionListener = undefined;
+						};
+					},
+					bindExtensions: async () => {},
+					prompt: async () => ({ disposition: "started" }),
+					abort: async () => {},
+				}),
+			}),
+		{ dataCreditBytes: 0, maxDataQueueBytes: 512 },
+	);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "h-rst",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+	});
+	await harness.nextFrame((f) => f.type === "host.ready");
+
+	// Overflow data lane queue (dataCreditBytes=0, maxDataQueueBytes=512) -> emits reset_required.
+	sessionListener({ type: "agent_start", runId: "r-rst" });
+	sessionListener({ type: "message_update", runId: "r-rst", liveId: "l1", partId: "0", delta: "X".repeat(600) });
+	const reset = await harness.nextFrame((f) => f.type === "reset_required");
+	assert.equal(reset.payload.reason, "slow_consumer");
+	assert.equal(harness.transport.isDataInReset, true);
+
+	// In-flight routine credit must NOT prematurely unlatch dataInReset!
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		type: "credit",
+		payload: { lane: "data", bytes: 65_536 },
+	});
+	// Synchronize with an op.cancel ping on control lane so we know credit was processed.
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "sync-1",
+		type: "op.cancel",
+		payload: { targetRequestId: "none" },
+	});
+	await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "sync-1");
+	assert.equal(harness.transport.isDataInReset, true);
+
+	// Explicit history.open resync clears dataInReset and delivers fresh history.page.
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "reopen-1",
+		type: "history.open",
+		payload: { viewKind: "chat", maxItems: 10, maxBytes: 65_536 },
+	});
+	const page = await harness.nextFrame((f) => f.type === "history.page" && f.id === "reopen-1");
+	assert.equal(page.payload.stale, false);
+	assert.equal(harness.transport.isDataInReset, false);
 });
 
 test("single-owner UDS rejects second client and abrupt disconnect fails closed on pending confirm", async (t) => {

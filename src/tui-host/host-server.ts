@@ -181,6 +181,7 @@ interface PendingBootDecision {
 	requestId: string;
 	bootId: string;
 	canonicalCwd: string;
+	allowedChoiceIds: ReadonlySet<string>;
 	resolve: (outcome: BootDecisionOutcome) => void;
 	timer?: ReturnType<typeof setTimeout>;
 }
@@ -392,6 +393,7 @@ export class NativeHostServer {
 				requestId,
 				bootId: this.bootId,
 				canonicalCwd,
+				allowedChoiceIds: new Set(req.options.map((opt) => opt.id)),
 				resolve,
 			};
 			if (req.timeoutMs && req.timeoutMs > 0) {
@@ -442,6 +444,10 @@ export class NativeHostServer {
 			});
 			return;
 		}
+		if (!pending.allowedChoiceIds.has(reply.choiceId)) {
+			pending.resolve({ accepted: false, cancelled: true, timedOut: false, reason: "invalid_choice" });
+			return;
+		}
 		pending.resolve({ accepted: true, choiceId: reply.choiceId, cancelled: false, timedOut: false });
 	}
 
@@ -455,13 +461,14 @@ export class NativeHostServer {
 			case "credit": {
 				const p = env.payload as CreditPayload;
 				this.transport.grantCredit(p.lane, p.bytes);
-				if (p.lane === "data") this.transport.clearDataReset();
+				// Routine credit NEVER unlatches dataInReset (prevents in-flight credit from resuming gapped deltas).
 				return;
 			}
 			case "ack": {
 				const ack = env.payload as AckPayload;
 				const prev = this.ackedSeqByLane.get(ack.lane) ?? 0;
 				if (ack.throughSeq > prev) this.ackedSeqByLane.set(ack.lane, ack.throughSeq);
+				if (ack.lane === "data") this.transport.ackDataReset(ack.throughSeq);
 				return;
 			}
 			case "boot.reply": {
@@ -799,6 +806,8 @@ export class NativeHostServer {
 		const history = this.historyView!;
 		switch (env.type) {
 			case "history.open": {
+				// Explicit client snapshot re-open resynchronizes the data lane after slow-consumer reset.
+				this.transport.clearDataReset();
 				const page = history.open(env.payload as HistoryOpenPayload);
 				this.emit("data", "history.page", page, env.id);
 				return;

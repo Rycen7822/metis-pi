@@ -148,6 +148,29 @@ function estimateUtf8Bytes(value: unknown): number {
 	return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
 
+/** Trims trailing partial UTF-8 bytes when not at EOF so segmented reads never emit U+FFFD. */
+export function trimIncompleteUtf8Tail(buf: Buffer, rawEof: boolean): Buffer {
+	if (rawEof || buf.length === 0) return buf;
+	let i = buf.length - 1;
+	let cont = 0;
+	while (i >= 0 && (buf[i]! & 0xc0) === 0x80 && cont < 3) {
+		i--;
+		cont++;
+	}
+	if (i < 0) return buf;
+	const lead = buf[i]!;
+	let expectedLen = 1;
+	if ((lead & 0x80) === 0x00) expectedLen = 1;
+	else if ((lead & 0xe0) === 0xc0) expectedLen = 2;
+	else if ((lead & 0xf0) === 0xe0) expectedLen = 3;
+	else if ((lead & 0xf8) === 0xf0) expectedLen = 4;
+	else return i > 0 ? buf.subarray(0, i) : buf;
+	if (buf.length - i < expectedLen) {
+		return i > 0 ? buf.subarray(0, i) : buf;
+	}
+	return buf;
+}
+
 function extractEntryPreview(entry: unknown, maxChars: number): {
 	previewText?: string;
 	toolCallId?: string;
@@ -336,9 +359,8 @@ export class HistoryViewService {
 		return isChatVisibleMetadata(meta, index, this.isVisibleCustomType);
 	}
 
-	private materializeItem(meta: HistoryEntryMetadata, remainingBudgetBytes: number): { item: HistoryItem; itemBytes: number } {
+	private materializeItem(meta: HistoryEntryMetadata): { item: HistoryItem; itemBytes: number } {
 		const rawBytes = this.source.getRawLineByteLength?.(meta.id);
-		const inlineCap = Math.min(this.maxInlineEntryBytes, Math.max(remainingBudgetBytes, 1024));
 		if (rawBytes !== undefined && rawBytes > this.maxInlineEntryBytes) {
 			// Pre-check caught oversized cold entry BEFORE full JSON decode!
 			const item: HistoryItem = {
@@ -360,7 +382,7 @@ export class HistoryViewService {
 		const measuredBytes = rawBytes ?? estimateUtf8Bytes(fullEntry);
 		const preview = extractEntryPreview(fullEntry, this.maxPreviewChars);
 		const oversized = measuredBytes > this.maxInlineEntryBytes;
-		const includeFullBody = !oversized && measuredBytes <= inlineCap;
+		const includeFullBody = !oversized;
 
 		const item: HistoryItem = {
 			entryId: meta.id,
@@ -430,8 +452,7 @@ export class HistoryViewService {
 				cursorIdx--;
 				continue;
 			}
-			const remaining = Math.max(0, maxBytes - usedBytes);
-			const { item, itemBytes } = this.materializeItem(meta, remaining);
+			const { item, itemBytes } = this.materializeItem(meta);
 			if (collected.length > 0 && usedBytes + itemBytes > maxBytes) {
 				break;
 			}
@@ -588,8 +609,7 @@ export class HistoryViewService {
 				cursorIdx++;
 				continue;
 			}
-			const remaining = Math.max(0, maxBytes - usedBytes);
-			const { item, itemBytes } = this.materializeItem(meta, remaining);
+			const { item, itemBytes } = this.materializeItem(meta);
 			if (items.length > 0 && usedBytes + itemBytes > maxBytes) break;
 			items.push(item);
 			usedBytes += itemBytes;
@@ -646,7 +666,7 @@ export class HistoryViewService {
 		if (!this.isSnapshotValid(req.snapshot)) {
 			throw new Error("SnapshotKey is stale; re-open history view before reading body parts");
 		}
-		const maxBytes = Math.min(Math.max(1, req.maxBytes || DEFAULT_MAX_PAGE_BYTES), DEFAULT_MAX_PAGE_BYTES);
+		const maxBytes = Math.min(Math.max(4, Math.floor(req.maxBytes || DEFAULT_MAX_PAGE_BYTES)), DEFAULT_MAX_PAGE_BYTES);
 		const byteOffset = Math.max(0, Math.floor(req.byteOffset));
 		const rawBytes = this.source.getRawLineByteLength?.(req.entryId);
 
@@ -654,13 +674,15 @@ export class HistoryViewService {
 		if (!req.blockId && rawBytes !== undefined && rawBytes > this.maxInlineEntryBytes && this.source.readRawLineSlice) {
 			const slice = this.source.readRawLineSlice(req.entryId, byteOffset, maxBytes);
 			if (slice) {
+				const trimmed = trimIncompleteUtf8Tail(slice.bytes, slice.eof);
+				const eof = byteOffset + trimmed.length >= slice.totalBytes;
 				return {
 					entryId: req.entryId,
 					byteOffset,
 					totalBytes: slice.totalBytes,
-					text: slice.bytes.toString("utf8"),
-					eof: slice.eof,
-					truncated: !slice.eof,
+					text: trimmed.toString("utf8"),
+					eof,
+					truncated: !eof,
 				};
 			}
 		}
@@ -670,9 +692,10 @@ export class HistoryViewService {
 		const fullBuf = Buffer.from(extractBodyText(entry, req.blockId), "utf8");
 		const totalBytes = fullBuf.length;
 		const clampedOffset = Math.min(byteOffset, totalBytes);
-		const end = Math.min(totalBytes, clampedOffset + maxBytes);
-		const text = fullBuf.subarray(clampedOffset, end).toString("utf8");
-		const eof = end >= totalBytes;
+		const rawEnd = Math.min(totalBytes, clampedOffset + maxBytes);
+		const trimmed = trimIncompleteUtf8Tail(fullBuf.subarray(clampedOffset, rawEnd), rawEnd >= totalBytes);
+		const text = trimmed.toString("utf8");
+		const eof = clampedOffset + trimmed.length >= totalBytes;
 		return {
 			entryId: req.entryId,
 			...(req.blockId !== undefined ? { blockId: req.blockId } : {}),

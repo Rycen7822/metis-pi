@@ -288,7 +288,9 @@ export class WireStreamDecoder {
 }
 
 interface QueuedWireItem {
-	envelope: WireEnvelope;
+	kind: "json" | "binary";
+	envelope?: WireEnvelope;
+	binaryFrame?: BinaryFrame;
 	encoded: Buffer;
 }
 
@@ -297,23 +299,27 @@ export interface DualLaneOptions {
 	dataCreditBytes?: number;
 	maxDataQueueBytes?: number;
 	maxLineBytes?: number;
+	maxBinaryBytes?: number;
 }
 
 /**
  * Dual-lane outbound scheduler.
  * - Control lane always preempts data lane and keeps its own credit budget.
- * - Adjacent contiguous `block.delta` frames coalesce while queued.
- * - Overflowing data lane emits `reset_required` on control lane instead of silent loss.
+ * - Adjacent contiguous `block.delta` frames coalesce when merged line stays within `maxLineBytes`.
+ * - Binary frames queue on the data lane so they respect backpressure and never preempt control.
+ * - Overflowing data lane latches `dataInReset` and emits `reset_required` on control lane.
  */
 export class DualLaneScheduler {
 	private controlCredit: number;
 	private dataCredit: number;
 	private readonly maxDataQueueBytes: number;
 	private readonly maxLineBytes: number;
+	private readonly maxBinaryBytes: number;
 	private readonly controlQueue: QueuedWireItem[] = [];
 	private readonly dataQueue: QueuedWireItem[] = [];
 	private dataQueuedBytes = 0;
 	private dataInReset = false;
+	private resetDroppedSeq: number | undefined;
 	private pendingReset: ResetRequiredPayload | undefined;
 
 	constructor(options: DualLaneOptions = {}) {
@@ -321,6 +327,7 @@ export class DualLaneScheduler {
 		this.dataCredit = options.dataCreditBytes ?? DEFAULT_DATA_CREDIT_BYTES;
 		this.maxDataQueueBytes = options.maxDataQueueBytes ?? DEFAULT_DATA_CREDIT_BYTES * 2;
 		this.maxLineBytes = options.maxLineBytes ?? DEFAULT_MAX_JSON_LINE_BYTES;
+		this.maxBinaryBytes = options.maxBinaryBytes ?? DEFAULT_MAX_BINARY_FRAME_BYTES;
 	}
 
 	grantCredit(lane: Lane, bytes: number): void {
@@ -337,24 +344,53 @@ export class DualLaneScheduler {
 
 	clearDataReset(): void {
 		this.dataInReset = false;
+		this.resetDroppedSeq = undefined;
 		this.pendingReset = undefined;
+	}
+
+	/** Clears latched data reset only once client explicitly acknowledges through droppedThroughSeq. */
+	ackDataReset(throughSeq: number): boolean {
+		if (!this.dataInReset) return false;
+		if (this.resetDroppedSeq !== undefined && throughSeq < this.resetDroppedSeq) return false;
+		this.clearDataReset();
+		return true;
 	}
 
 	get isDataInReset(): boolean {
 		return this.dataInReset;
 	}
 
+	get lastResetDroppedSeq(): number | undefined {
+		return this.resetDroppedSeq;
+	}
+
+	private triggerDataReset(droppedThroughSeq: number | undefined, latestSnapshot?: SnapshotKey): "reset_triggered" {
+		this.dataQueue.length = 0;
+		this.dataQueuedBytes = 0;
+		if (!this.dataInReset) {
+			this.dataInReset = true;
+			this.resetDroppedSeq = droppedThroughSeq;
+			this.pendingReset = {
+				lane: "data",
+				reason: "slow_consumer",
+				...(latestSnapshot ? { latestSnapshot } : {}),
+				...(droppedThroughSeq !== undefined ? { droppedThroughSeq } : {}),
+			};
+		}
+		return "reset_triggered";
+	}
+
 	enqueue(envelope: WireEnvelope, latestSnapshot?: SnapshotKey): "enqueued" | "reset_triggered" {
 		if (envelope.lane === "control") {
 			const encoded = encodeJsonLine(envelope, this.maxLineBytes);
-			this.controlQueue.push({ envelope, encoded });
+			this.controlQueue.push({ kind: "json", envelope, encoded });
 			return "enqueued";
 		}
 
-		// Coalesce contiguous block.delta frames waiting in the data queue.
+		// Coalesce contiguous block.delta frames waiting in the data queue only when within maxLineBytes.
 		if (!this.dataInReset && envelope.type === "block.delta" && this.dataQueue.length > 0) {
 			const last = this.dataQueue[this.dataQueue.length - 1]!;
-			if (last.envelope.type === "block.delta") {
+			if (last.kind === "json" && last.envelope?.type === "block.delta") {
 				const prev = last.envelope.payload as BlockDeltaPayload;
 				const next = envelope.payload as BlockDeltaPayload;
 				const expectedOffset = prev.offset + Buffer.byteLength(prev.delta, "utf8");
@@ -369,13 +405,18 @@ export class DualLaneScheduler {
 						...envelope,
 						payload: { ...prev, delta: prev.delta + next.delta },
 					};
-					const mergedEncoded = encodeJsonLine(mergedEnvelope, this.maxLineBytes);
-					const nextBytes = this.dataQueuedBytes - last.encoded.length + mergedEncoded.length;
-					if (nextBytes <= this.maxDataQueueBytes) {
-						this.dataQueuedBytes = nextBytes;
-						last.envelope = mergedEnvelope;
-						last.encoded = mergedEncoded;
-						return "enqueued";
+					const mergedBody = Buffer.from(JSON.stringify(sanitizeJsonValue(mergedEnvelope)), "utf8");
+					if (mergedBody.length <= this.maxLineBytes) {
+						const mergedEncoded = Buffer.allocUnsafe(mergedBody.length + 1);
+						mergedBody.copy(mergedEncoded, 0);
+						mergedEncoded[mergedBody.length] = 0x0a;
+						const nextBytes = this.dataQueuedBytes - last.encoded.length + mergedEncoded.length;
+						if (nextBytes <= this.maxDataQueueBytes) {
+							this.dataQueuedBytes = nextBytes;
+							last.envelope = mergedEnvelope;
+							last.encoded = mergedEncoded;
+							return "enqueued";
+						}
 					}
 				}
 			}
@@ -383,23 +424,23 @@ export class DualLaneScheduler {
 
 		const encoded = encodeJsonLine(envelope, this.maxLineBytes);
 		if (this.dataInReset || this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes) {
-			const droppedThroughSeq = envelope.seq ?? this.dataQueue[this.dataQueue.length - 1]?.envelope.seq;
-			this.dataQueue.length = 0;
-			this.dataQueuedBytes = 0;
-			if (!this.dataInReset) {
-				this.dataInReset = true;
-				this.pendingReset = {
-					lane: "data",
-					reason: "slow_consumer",
-					...(latestSnapshot ? { latestSnapshot } : {}),
-					...(droppedThroughSeq !== undefined ? { droppedThroughSeq } : {}),
-				};
-			}
-			return "reset_triggered";
+			const droppedThroughSeq = envelope.seq ?? this.dataQueue[this.dataQueue.length - 1]?.envelope?.seq;
+			return this.triggerDataReset(droppedThroughSeq, latestSnapshot);
 		}
 
 		this.dataQueuedBytes += encoded.length;
-		this.dataQueue.push({ envelope, encoded });
+		this.dataQueue.push({ kind: "json", envelope, encoded });
+		return "enqueued";
+	}
+
+	enqueueBinary(frame: BinaryFrame, latestSnapshot?: SnapshotKey): "enqueued" | "reset_triggered" {
+		const encoded = encodeWireFrame({ kind: "binary", frame }, this.maxLineBytes, this.maxBinaryBytes);
+		if (this.dataInReset || this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes) {
+			const droppedThroughSeq = this.dataQueue[this.dataQueue.length - 1]?.envelope?.seq;
+			return this.triggerDataReset(droppedThroughSeq, latestSnapshot);
+		}
+		this.dataQueuedBytes += encoded.length;
+		this.dataQueue.push({ kind: "binary", binaryFrame: frame, encoded });
 		return "enqueued";
 	}
 
@@ -419,7 +460,7 @@ export class DualLaneScheduler {
 			};
 			const encoded = encodeJsonLine(resetEnv, this.maxLineBytes);
 			this.pendingReset = undefined;
-			return { envelope: resetEnv, encoded };
+			return { kind: "json", envelope: resetEnv, encoded };
 		}
 		const data = this.dataQueue[0];
 		if (data && this.dataCredit >= data.encoded.length) {
@@ -461,7 +502,6 @@ export class NativeHostTransport {
 	private socketPath: string | undefined;
 	private readonly decoder: WireStreamDecoder;
 	private readonly scheduler: DualLaneScheduler;
-	private readonly maxBinaryBytes: number;
 	private callbacks: TransportCallbacks | undefined;
 	private leaseCleanup: (() => void) | undefined;
 	private closed = false;
@@ -469,9 +509,9 @@ export class NativeHostTransport {
 
 	constructor(options: NativeHostTransportOptions = {}) {
 		const maxLine = options.maxLineBytes ?? DEFAULT_MAX_JSON_LINE_BYTES;
-		this.maxBinaryBytes = options.maxBinaryBytes ?? DEFAULT_MAX_BINARY_FRAME_BYTES;
-		this.decoder = new WireStreamDecoder(maxLine, this.maxBinaryBytes);
-		this.scheduler = new DualLaneScheduler(options);
+		const maxBinary = options.maxBinaryBytes ?? DEFAULT_MAX_BINARY_FRAME_BYTES;
+		this.decoder = new WireStreamDecoder(maxLine, maxBinary);
+		this.scheduler = new DualLaneScheduler({ ...options, maxLineBytes: maxLine, maxBinaryBytes: maxBinary });
 		if (options.stdinLease !== undefined && options.stdinLease !== null) {
 			this.attachStdinLease(options.stdinLease);
 		}
@@ -592,17 +632,24 @@ export class NativeHostTransport {
 		this.scheduler.clearDataReset();
 	}
 
+	ackDataReset(throughSeq: number): boolean {
+		return this.scheduler.ackDataReset(throughSeq);
+	}
+
+	get isDataInReset(): boolean {
+		return this.scheduler.isDataInReset;
+	}
+
 	sendEnvelope(envelope: WireEnvelope, latestSnapshot?: SnapshotKey): "enqueued" | "reset_triggered" {
 		const outcome = this.scheduler.enqueue(envelope, latestSnapshot);
 		this.flush();
 		return outcome;
 	}
 
-	sendBinary(frame: BinaryFrame): void {
-		if (this.closed || !this.stream) return;
-		const encoded = encodeWireFrame({ kind: "binary", frame }, DEFAULT_MAX_JSON_LINE_BYTES, this.maxBinaryBytes);
-		const ok = this.stream.write(encoded);
-		if (!ok) this.draining = true;
+	sendBinary(frame: BinaryFrame, latestSnapshot?: SnapshotKey): "enqueued" | "reset_triggered" {
+		const outcome = this.scheduler.enqueueBinary(frame, latestSnapshot);
+		this.flush();
+		return outcome;
 	}
 
 	flush(): void {
