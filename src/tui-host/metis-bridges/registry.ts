@@ -14,12 +14,13 @@ import type {
 	ToolStartedPayload,
 } from "../protocol-types.ts";
 import {
-	METIS_BRIDGE_REGISTRY_SYMBOL,
+	getNativeBridgeRegistryLookup,
 	type BridgeActionHandler,
 	type CancellableOpHandler,
 	type CompletionSourceProvider,
 	type MetisBridge,
 	type MetisBridgeHost,
+	type NativeBridgeRegistryLookup,
 } from "./types.ts";
 
 export interface MetisBridgeRegistryOptions {
@@ -218,8 +219,6 @@ export class MetisBridgeRegistry {
 	}
 }
 
-export function getNativeBridgeRegistry(ui: unknown): MetisBridgeRegistry | undefined {
-	if (!ui || typeof ui !== "object") return undefined;
-	const value = (ui as Record<symbol, unknown>)[METIS_BRIDGE_REGISTRY_SYMBOL];
-	return value instanceof MetisBridgeRegistry ? value : undefined;
+export function getNativeBridgeRegistry(ui: unknown): NativeBridgeRegistryLookup | undefined {
+	return getNativeBridgeRegistryLookup(ui);
 }

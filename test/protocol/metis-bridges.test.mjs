@@ -1552,3 +1552,134 @@ test("fresh Node process: all guarded Metis extension entrypoints have zero Meti
 	assert.equal(parsed.count, extensions.length);
 	assert.deepEqual(parsed.repoHits, []);
 });
+
+test("cross-realm Symbol.for bridge registry attaches all Metis bridges without instanceof and emits metis:telemetry", async () => {
+	const registrySym = Symbol.for("metis-pi.native-bridge-registry.v1");
+	const stored = new Map();
+	const statuses = new Map();
+	const openedViews = [];
+	const actionHandlers = new Map();
+	const completionProviders = [];
+
+	const fakeHost = {
+		ui: {},
+		openView(kind, title, state, viewId = `${kind}-1`) {
+			openedViews.push({ kind, title, state, viewId });
+			return { viewId, generation: 1 };
+		},
+		patchView: () => 1,
+		closeView: () => {},
+		getViewGeneration: () => 1,
+		openDecision: async () => ({ requestId: "d1", cancelled: true }),
+		setStatus(key, text) {
+			if (text === undefined) statuses.delete(key);
+			else statuses.set(key, text);
+		},
+		setWidget: () => {},
+		setWorking: () => {},
+		notify: () => {},
+		emitStreamStarted: () => {},
+		emitBlockDelta: () => {},
+		emitToolStarted: () => {},
+		emitToolPreview: () => {},
+		emitToolFinished: () => {},
+		emitRunSettled: () => {},
+		registerActionHandler(target, handler) {
+			actionHandlers.set(target, handler);
+			return () => actionHandlers.delete(target);
+		},
+		registerCancellableOp: () => () => {},
+		registerCompletionProvider(provider) {
+			completionProviders.push(provider);
+			return () => {};
+		},
+		getSessionEpoch: () => 1,
+	};
+
+	// Plain cross-realm object (deliberately NOT instanceof MetisBridgeRegistry, like bundled host vs jiti extensions).
+	const crossRealmRegistry = {
+		get(id) {
+			return stored.get(id);
+		},
+		register(bridge) {
+			stored.set(bridge.id, bridge);
+			bridge.attach(fakeHost);
+			return () => stored.delete(bridge.id);
+		},
+	};
+	const crossRealmUi = { [registrySym]: crossRealmRegistry };
+	fakeHost.ui = crossRealmUi;
+
+	const resolved = getNativeBridgeRegistry(crossRealmUi);
+	assert.equal(resolved, crossRealmRegistry);
+
+	// 1. AppearanceMetricsBridge via real extensions/appearance.ts attaches and emits metis:telemetry.
+	const appearanceExt = (await import("../../extensions/appearance.ts")).default;
+	const handlers = new Map();
+	appearanceExt({
+		on(name, fn) {
+			handlers.set(name, fn);
+		},
+		registerCommand() {},
+		getThinkingLevel: () => "high",
+		getAllTools: () => [],
+		events: { on: () => () => {} },
+	});
+	handlers.get("session_start")(
+		{},
+		{
+			mode: "native-ui",
+			hasUI: true,
+			cwd: "/tmp/cross-realm",
+			model: { id: "gpt-5.4", name: "GPT-5.4", provider: "openai", contextWindow: 200_000 },
+			getContextUsage: () => ({ tokens: 12_000, contextWindow: 200_000, percent: 6 }),
+			sessionManager: { getSessionId: () => "sess-xr-1", getEntriesMetadata: () => [] },
+			ui: crossRealmUi,
+		},
+	);
+	assert.ok(stored.get("appearance") instanceof AppearanceMetricsBridge);
+	const telemetryRaw = statuses.get(APPEARANCE_TELEMETRY_STATUS_KEY);
+	assert.equal(typeof telemetryRaw, "string");
+	const telemetry = JSON.parse(telemetryRaw);
+	assert.equal(telemetry.model?.provider, "openai");
+	assert.equal(telemetry.model?.id, "gpt-5.4");
+	assert.equal(telemetry.model?.thinkingLevel, "high");
+	assert.equal(telemetry.contextUsage?.tokens, 12_000);
+	assert.equal(telemetry.appearanceVersion, "0.25.0");
+
+	// 2. McpPanelBridge, BtwBridge, GoalBridge, SubagentsBridge, and CompletionBridge all attach cleanly.
+	const mcpBridge = new McpPanelBridge({
+		listServers: () => [],
+		getErrors: () => [],
+		reconnect: async () => {},
+		signIn: async () => {},
+		signOut: async () => {},
+	});
+	const btwBridge = new BtwBridge({
+		createSideSession: async () => {
+			throw new Error("unused");
+		},
+		summarizeThread: async () => "",
+		sendHandoffMessage: () => {},
+		appendEntry: () => {},
+	});
+	const goalBridge = new GoalBridge();
+	const subagentsBridge = new SubagentsBridge({
+		viewAgent: async () => ({ status: "idle", lines: [], totalLines: 0 }),
+	});
+	const completionBridge = new CompletionBridge();
+	for (const bridge of [mcpBridge, btwBridge, goalBridge, subagentsBridge, completionBridge]) {
+		resolved.register(bridge);
+	}
+
+	assert.equal(resolved.get(mcpBridge.id), mcpBridge);
+	assert.equal(resolved.get(btwBridge.id), btwBridge);
+	assert.equal(resolved.get(goalBridge.id), goalBridge);
+	assert.equal(resolved.get(subagentsBridge.id), subagentsBridge);
+	assert.equal(resolved.get(completionBridge.id), completionBridge);
+	assert.ok(actionHandlers.has(MCP_VIEW_ID));
+	assert.ok(actionHandlers.has(BTW_VIEW_ID));
+	assert.ok(actionHandlers.has(GOAL_VIEW_ID));
+	assert.ok(actionHandlers.has(SUBAGENTS_VIEW_ID));
+	assert.ok(completionProviders.length >= 1);
+});
