@@ -4,20 +4,20 @@ import { DATA } from './workspace.mjs';
 
 const catalogSha='7eeaeadfa04da15a2ac78b23074e68c7384362734106be668a83adb5a9e0f5aa';
 
-export function loadSgrep(digest) {
+export function loadRepoQaCoSqa(digest) {
   let raw;
   try {
     raw=readFileSync(join(DATA, 'vendor/sgrep-datasets/catalog.json'));
   } catch (err) {
     if (err.code!=='ENOENT') throw err;
-    throw new Error('Missing sgrep catalog: run bench.mjs fetch-datasets (see SGREP.md)',{cause:err});
+    throw new Error('Missing RepoQA/CoSQA catalog: run bench.mjs fetch-datasets (see REPOQA-COSQA.md)',{cause:err});
   }
-  if (digest(raw)!==catalogSha) throw new Error('sgrep dataset catalog digest mismatch; see SGREP.md');
+  if (digest(raw)!==catalogSha) throw new Error('RepoQA/CoSQA catalog digest mismatch; see REPOQA-COSQA.md');
   return JSON.parse(raw);
 }
 
 export const retrievalLimit = suite => suite==='repoqa'?50:suite==='cosqa'?100:10;
-export const isSgrepRetrieval = suite => suite==='repoqa' || suite==='cosqa';
+export const isRepoQaCoSqa = suite => suite==='repoqa' || suite==='cosqa';
 
 function rankMetrics(target,hits) {
   const distinctPaths=[...new Set(hits.map(h=>h.path))];
@@ -42,7 +42,7 @@ function coverage(target,hits,context) {
   return cutoffs.map(cutoff=>cutoff===null ? null : covered.filter(end=>end<=cutoff).length/(target.end-target.start+1));
 }
 
-export function scoreSgrep(t,hits,context) {
+export function scoreRepoQaCoSqa(t,hits,context) {
   const ranks=rankMetrics(t.gold.path,hits);
   if (t.suite==='cosqa') return {snippet:ranks};
   const [in2k,in8k]=coverage(t.gold,hits,context);

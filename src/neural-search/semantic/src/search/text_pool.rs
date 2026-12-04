@@ -27,7 +27,7 @@ impl Drop for Worker {
         if let Some(handle) = self.handle.take()
             && handle.join().is_err()
         {
-            request::diagnostic(format_args!("sgrep: text encoding worker panicked"));
+            request::diagnostic(format_args!("semantic: text encoding worker panicked"));
         }
     }
 }

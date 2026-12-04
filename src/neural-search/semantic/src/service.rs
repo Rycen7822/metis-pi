@@ -38,7 +38,7 @@ const MAX_RESPONSE_BYTES: usize = 34 << 20;
 // not silently change between clients. Corpus policy/diagnostics are per-request.
 const AMBIENT: &[&str] = &[
     "HOME",
-    "SGREP_RUNTIME_DIR",
+    "METIS_SEMANTIC_RUNTIME_DIR",
     "TREE_SITTER_LANGUAGE_PACK_CACHE_DIR",
     "XDG_CACHE_HOME",
     "TMPDIR",
@@ -102,7 +102,7 @@ struct Response {
 }
 fn error(e: impl std::fmt::Display) -> Response {
     Response {
-        stderr: format!("sgrep: {e}\n"),
+        stderr: format!("semantic: {e}\n"),
         exit: 2,
         ..Response::default()
     }
@@ -277,7 +277,7 @@ impl Server {
         let mut wake = &self.wake;
         if let Err(error) = wake.write_all(&[1]) {
             if error.kind() != std::io::ErrorKind::WouldBlock {
-                request::diagnostic(format_args!("sgrep: service wake failed: {error}"));
+                request::diagnostic(format_args!("semantic: service wake failed: {error}"));
             }
         }
     }
@@ -362,7 +362,7 @@ impl Server {
             };
             if let Some(path) = context
                 .vars
-                .get("SGREP_DIAGNOSTICS_PATH")
+                .get("METIS_SEMANTIC_DIAGNOSTICS_PATH")
                 .and_then(Option::as_ref)
             {
                 if let Err(e) = std::fs::write(path, format!("{}\n", context.control.metrics())) {
@@ -435,7 +435,7 @@ impl Server {
                     return write_frame(
                         &mut stream,
                         &error(concat!(
-                            "SERVICE_VERSION_MISMATCH: drain with `sgrep --service-control stop` ",
+                            "SERVICE_VERSION_MISMATCH: drain with `semantic --service-control stop` ",
                             "before changing runtime/environment; no second model process started"
                         )),
                         MAX_RESPONSE_BYTES,
@@ -460,18 +460,8 @@ impl Server {
                     Ok(a) => a,
                     Err(e) => return write_frame(&mut stream, &error(e), MAX_RESPONSE_BYTES),
                 };
-                if args.stdin
-                    || args.rg_json.is_some()
-                    || args.fresh_assets
-                    || args.cache_dir.is_some()
-                {
-                    return write_frame(
-                        &mut stream,
-                        &error(
-                            "shared semantic does not accept stdin/rg-json/fresh-assets/cache-dir; use the explicit standalone CLI for those modes",
-                        ),
-                        MAX_RESPONSE_BYTES,
-                    );
+                if let Err(cause) = validate_shared_args(&args) {
+                    return write_frame(&mut stream, &error(cause), MAX_RESPONSE_BYTES);
                 }
                 if args.path.is_relative() {
                     args.path = cwd.join(&args.path);
@@ -488,11 +478,11 @@ impl Server {
                 });
                 let policy_req = context
                     .vars
-                    .get("SGREP_CACHE_POLICY_REQUEST")
+                    .get("METIS_SEMANTIC_CACHE_POLICY_REQUEST")
                     .and_then(Option::as_deref);
                 let max_bytes = context
                     .vars
-                    .get("SGREP_CACHE_MAX_BYTES")
+                    .get("METIS_SEMANTIC_CACHE_MAX_BYTES")
                     .and_then(Option::as_deref)
                     .and_then(|v| v.parse::<u64>().ok());
                 self.resident
@@ -638,7 +628,8 @@ fn serve(mut startup: Option<UnixStream>) -> Result<()> {
             .write_all(b"R")
             .map_err(|e| format!("semantic startup notification failed: {e}"))?;
     }
-    let ledger_dir = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/sgrep-cpu-quota"));
+    let ledger_dir =
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/metis-semantic-quota"));
     let mut ledger_watch = ledger_dir.as_deref().and_then(LedgerWatcher::try_open);
     let mut connections: Vec<Connection> = Vec::new();
     loop {
@@ -858,15 +849,20 @@ fn connect(start: bool) -> Result<UnixStream> {
         }
     }
 }
-pub(crate) fn client(args: &Args) -> Result<(String, String, u8)> {
-    if args.stdin || args.rg_json.is_some() || args.fresh_assets || args.cache_dir.is_some() {
-        return Err("shared semantic does not accept stdin/rg-json/fresh-assets/cache-dir".into());
+fn validate_shared_args(args: &Args) -> Result<()> {
+    if args.stdin || args.rg_json.is_some() || args.cache_dir.is_some() {
+        return Err("shared semantic does not accept --stdin, --rg-json or --cache-dir".into());
     }
+    Ok(())
+}
+
+pub(crate) fn client(args: &Args) -> Result<(String, String, u8)> {
+    validate_shared_args(args)?;
     let cwd = std::env::current_dir()?;
     let mut vars = BTreeMap::new();
     for &name in request::VARIABLES {
         let mut v = std::env::var(name).ok();
-        if name.ends_with("_PATH") || name == "SGREP_CACHE_DIR" {
+        if name.ends_with("_PATH") || name == "METIS_SEMANTIC_CACHE_DIR" {
             if let Some(path) = &v {
                 let p = Path::new(path);
                 if p.is_relative() {
@@ -894,7 +890,7 @@ pub(crate) fn client(args: &Args) -> Result<(String, String, u8)> {
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     write_frame(&mut stream, &message, MAX_REQUEST_BYTES)?;
     let reply: Response = read_frame(&mut stream, MAX_RESPONSE_BYTES)?;
-    if let Some(path) = std::env::var_os("SGREP_SERVICE_INFO_PATH") {
+    if let Some(path) = std::env::var_os("METIS_SEMANTIC_SERVICE_INFO_PATH") {
         std::fs::write(path, format!("{}\n", reply.service))?;
     }
     Ok((reply.stdout, reply.stderr, reply.exit))
@@ -948,7 +944,7 @@ pub(crate) fn control() -> Result<()> {
             Ok(())
         }
         _ => {
-            Err("usage: sgrep --service-control <status|stop> (serve is an internal entry)".into())
+            Err("usage: semantic --service-control <status|stop> (serve is an internal entry)".into())
         }
     }
 }

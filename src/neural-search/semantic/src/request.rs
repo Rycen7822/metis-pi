@@ -16,13 +16,13 @@ thread_local! { static CURRENT: RefCell<Option<Arc<Context>>> = const { RefCell:
 static ACTIVE_REQUESTS: AtomicUsize = AtomicUsize::new(0);
 const MAX_COLD_THREADS: usize = 16;
 pub(crate) const VARIABLES: &[&str] = &[
-    "SGREP_CACHE_POLICY_REQUEST",
-    "SGREP_CACHE_DIR",
-    "SGREP_CACHE_MAX_BYTES",
-    "SGREP_STAGE_TIMINGS_PATH",
-    "SGREP_RETRIEVAL_TRACE_PATH",
-    "SGREP_CACHE_DIAGNOSTICS_PATH",
-    "SGREP_DIAGNOSTICS_PATH",
+    "METIS_SEMANTIC_CACHE_POLICY_REQUEST",
+    "METIS_SEMANTIC_CACHE_DIR",
+    "METIS_SEMANTIC_CACHE_MAX_BYTES",
+    "METIS_SEMANTIC_STAGE_TIMINGS_PATH",
+    "METIS_SEMANTIC_RETRIEVAL_TRACE_PATH",
+    "METIS_SEMANTIC_CACHE_DIAGNOSTICS_PATH",
+    "METIS_SEMANTIC_DIAGNOSTICS_PATH",
 ];
 pub(crate) struct Context {
     pub vars: BTreeMap<String, Option<String>>,

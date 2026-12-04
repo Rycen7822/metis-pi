@@ -31,7 +31,7 @@ async function main() {
       console.log('Pinned sources ready in references/');
     } else {
       checkSources();
-      process.stdout.write(python('sgrep_data.py', ['--fetch']));
+      process.stdout.write(python('repoqa_cosqa_data.py', ['--fetch']));
     }
     return;
   }

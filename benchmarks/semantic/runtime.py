@@ -46,7 +46,7 @@ def artifact(path):
 
 def bundle_identity(root, build_record=None):
     result = {"root": str(root), "artifacts": {}}
-    for name in ("bin/sgrep", "assets.json"):
+    for name in ("bin/semantic", "assets.json"):
         result["artifacts"][name] = artifact(root / name)
     result["catalog"] = read_json(root / "assets.json")
     if result["catalog"]["models"].keys() != {"bekko128", "blink-code"}:
@@ -61,7 +61,7 @@ def bundle_identity(root, build_record=None):
 class Service:
     def __init__(self, bundle, directory, budget, timeout):
         self.bundle, self.directory, self.timeout = bundle, directory, timeout
-        self.binary = bundle / "bin/sgrep"
+        self.binary = bundle / "bin/semantic"
         self.pid = None
         self.pidfd = None
         self.directory.mkdir(parents=True, exist_ok=False)
@@ -75,12 +75,12 @@ class Service:
             device=str(stat.st_dev), inode=str(stat.st_ino), length=str(stat.st_size),
             modified_ns=str(stat.st_mtime_ns), changed_ns=str(stat.st_ctime_ns)))
         self.env = {key: value for key, value in os.environ.items()
-                    if not key.startswith(("SGREP_", "HF_")) and key not in ("LD_PRELOAD", "LD_LIBRARY_PATH")}
+                    if not key.startswith(("METIS_SEMANTIC_", "HF_")) and key not in ("LD_PRELOAD", "LD_LIBRARY_PATH")}
         self.env.update(HOME=str(profile / "home"), XDG_CACHE_HOME=str(profile / "xdg"),
                         XDG_CONFIG_HOME=str(profile / "config"), XDG_DATA_HOME=str(profile / "data"),
                         TMPDIR=str(profile / "tmp"), HF_HOME=str(profile / "hf"), HF_TOKEN="", HF_HUB_OFFLINE="1",
-                        SGREP_CACHE_DIR=str(profile / "cache"), SGREP_RUNTIME_DIR=str(bundle),
-                        SGREP_CACHE_POLICY_REQUEST=json.dumps(selection),
+                        METIS_SEMANTIC_CACHE_DIR=str(profile / "cache"), METIS_SEMANTIC_RUNTIME_DIR=str(bundle),
+                        METIS_SEMANTIC_CACHE_POLICY_REQUEST=json.dumps(selection),
                         TREE_SITTER_LANGUAGE_PACK_CACHE_DIR=str(bundle / "parsers"),
                         TOKENIZERS_PARALLELISM="false", RAYON_NUM_THREADS="4", OMP_NUM_THREADS="1",
                         OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1", NUMEXPR_NUM_THREADS="1")
@@ -122,12 +122,12 @@ class Service:
         directory = self.directory / label
         directory.mkdir()
         env = self.env | {
-            "SGREP_STAGE_TIMINGS_PATH": str(directory / "stage.json"),
-            "SGREP_SERVICE_INFO_PATH": str(directory / "service.json"),
-            "SGREP_CACHE_DIAGNOSTICS_PATH": str(directory / "publication.json"),
+            "METIS_SEMANTIC_STAGE_TIMINGS_PATH": str(directory / "stage.json"),
+            "METIS_SEMANTIC_SERVICE_INFO_PATH": str(directory / "service.json"),
+            "METIS_SEMANTIC_CACHE_DIAGNOSTICS_PATH": str(directory / "publication.json"),
         }
         if trace:
-            env["SGREP_RETRIEVAL_TRACE_PATH"] = str(directory / "trace.json")
+            env["METIS_SEMANTIC_RETRIEVAL_TRACE_PATH"] = str(directory / "trace.json")
         argv = [str(self.binary), "--shared-service", "--service-timeout-seconds", str(self.timeout),
                 "--json", "--explain", "--metis-protocol", "1", "--model", "code", "-n", str(query["limit"]),
                 "--", query["query"], scope["root"]]

@@ -22,7 +22,7 @@ def observe(root, batches):
         raise RuntimeError("RepoQA context scoring requires tiktoken==0.13.0 in BENCH_PYTHON")
     asset = CACHE / ENCODING_NAME
     if not asset.is_file() or hashlib.sha256(asset.read_bytes()).hexdigest() != ENCODING_SHA:
-        raise RuntimeError("Missing or changed o200k tokenizer asset; see SGREP.md")
+        raise RuntimeError("Missing or changed o200k tokenizer asset; see REPOQA-COSQA.md")
     environ["TIKTOKEN_CACHE_DIR"] = str(CACHE)
     encoding = tiktoken.get_encoding("o200k_base")
 

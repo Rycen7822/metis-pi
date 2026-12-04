@@ -1,6 +1,6 @@
-//! Request-local reuse of one fully scored immutable Code Format08/Format09 scope.
+//! Request-local reuse of one fully scored immutable Code scope.
 //! Current source capture, corpus statistics and final ranking remain authoritative.
-use super::{CorruptRecord, IndexFormat, MAGIC, Metadata, ScopeIndex, codec, format09, record};
+use super::{Metadata, ScopeIndex, corrupt, format09};
 use crate::{
     Result,
     chunk::Chunk,
@@ -32,7 +32,6 @@ pub(crate) struct CheckedChunk {
 pub(crate) struct RebuildSource {
     previous: ScopeIndex,
     scores: Vec<f64>,
-    decoder: Option<codec::Decoder>,
     block_cache: format09::BlockCache,
     next_id: usize,
     pending: Option<CheckedChunk>,
@@ -87,23 +86,23 @@ fn unique_paths<'a>(
 
 impl RebuildSource {
     pub(crate) fn supports(index: &ScopeIndex) -> bool {
-        matches!(index.map.get(..8), Some(m) if m == format09::MAGIC09 || m == MAGIC)
-            && index.model() == ModelKind::Code
+        index.model() == ModelKind::Code
     }
-    pub(crate) fn new(previous: ScopeIndex, scores: Vec<f64>) -> Result<Option<Self>> {
+
+    pub(crate) fn new(previous: ScopeIndex, scores: Vec<f64>) -> Option<Self> {
         if !Self::supports(&previous) || scores.len() != previous.len() {
-            return Ok(None);
+            return None;
         }
-        Ok(Some(Self {
+        Some(Self {
             previous,
             scores,
-            decoder: None,
             block_cache: format09::BlockCache::new(),
             next_id: 0,
             pending: None,
             last_path: String::new(),
-        }))
+        })
     }
+
     pub(crate) fn compatible_paths<'a>(&'a self, current: &'a [PathBuf]) -> Result<bool> {
         let mut names = HashMap::new();
         Ok(unique_paths(
@@ -125,22 +124,13 @@ impl RebuildSource {
     fn peek(&mut self) -> Result<Option<&CheckedChunk>> {
         if self.pending.is_none() && self.next_id < self.previous.len() {
             crate::request::check()?;
-            let (chunk, word_count) = match &self.previous.format {
-                IndexFormat::V09(v09) => {
-                    v09.read_chunk_for_reuse(&self.previous.map, self.next_id, &mut self.block_cache)?
-                }
-                IndexFormat::Legacy(_) => {
-                    let id = self.next_id;
-                    let decoder = match &mut self.decoder {
-                        Some(d) => d,
-                        None => self.decoder.insert(codec::Decoder::new()?),
-                    };
-                    let (record, _) = self.previous.record(id, decoder)?;
-                    (record.chunk, record.length)
-                }
-            };
+            let (chunk, word_count) = self.previous.format.read_chunk_for_reuse(
+                &self.previous.map,
+                self.next_id,
+                &mut self.block_cache,
+            )?;
             if chunk.path < self.last_path {
-                return Err(CorruptRecord::wrap("unordered reuse records".into()));
+                return Err(corrupt("unordered reuse records"));
             }
             self.last_path.clone_from(&chunk.path);
             let reused = ReusedRecord {
@@ -180,29 +170,12 @@ impl RebuildSource {
         })
     }
     pub(super) fn read_chunk(&mut self, id: usize) -> Result<Chunk> {
-        match &self.previous.format {
-            IndexFormat::V09(v09) => Ok(v09
-                .read_chunk(&self.previous.map, id, &mut self.block_cache)?
-                .0),
-            IndexFormat::Legacy(_) => {
-                let range = self.previous.record_range(id)?;
-                let decoder = match &mut self.decoder {
-                    Some(d) => d,
-                    None => self.decoder.insert(codec::Decoder::new()?),
-                };
-                record::read_chunk(&self.previous.map[range], decoder)
-                    .map_err(CorruptRecord::wrap)
-            }
-        }
+        let (chunk, _) = self.previous.format.read_chunk(&self.previous.map, id, &mut self.block_cache)?;
+        Ok(chunk)
     }
+
     pub(super) fn read_code_vector(&self, id: usize) -> Result<[f16; CODE_EMBEDDING_DIMENSION]> {
-        match &self.previous.format {
-            IndexFormat::V09(v09) => v09.code_vector(&self.previous.map, id),
-            IndexFormat::Legacy(_) => {
-                let range = self.previous.record_range(id)?;
-                record::read_code_vector(&self.previous.map[range]).map_err(CorruptRecord::wrap)
-            }
-        }
+        self.previous.format.code_vector(&self.previous.map, id)
     }
 }
 

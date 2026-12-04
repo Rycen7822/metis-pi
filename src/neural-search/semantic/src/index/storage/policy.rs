@@ -55,12 +55,12 @@ pub struct Selection {
 }
 impl Selection {
     pub fn from_env() -> Result<Option<Self>> {
-        let Some(raw) = crate::request::var_os("SGREP_CACHE_POLICY_REQUEST") else {
+        let Some(raw) = crate::request::var_os("METIS_SEMANTIC_CACHE_POLICY_REQUEST") else {
             return Ok(None);
         };
         let raw = raw
             .into_string()
-            .map_err(|_| "SGREP_CACHE_POLICY_REQUEST must be UTF-8 JSON")?;
+            .map_err(|_| "METIS_SEMANTIC_CACHE_POLICY_REQUEST must be UTF-8 JSON")?;
         if raw.len() as u64 > MAX_POLICY {
             return Err("cache policy request is too large".into());
         }

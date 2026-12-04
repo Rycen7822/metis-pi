@@ -194,7 +194,7 @@ pub(super) fn recover(roots: &[PathBuf], ledger: &Path) -> Result<()> {
         }
         let temp = crate::paths::path_from_bytes(&record.temp);
         if !temp.file_name().is_some_and(|s| {
-            s.as_encoded_bytes().starts_with(b"sgrep-index-")
+            s.as_encoded_bytes().starts_with(b"semantic-index-")
                 && s.as_encoded_bytes().ends_with(b".tmp")
         }) {
             return Err("invalid writer temporary path".into());

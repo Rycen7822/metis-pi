@@ -15,7 +15,7 @@ const NS_PER_SECOND = 1_000_000_000n;
 
 export const AMBIENT_KEYS = [
   "HOME",
-  "SGREP_RUNTIME_DIR",
+  "METIS_SEMANTIC_RUNTIME_DIR",
   "TREE_SITTER_LANGUAGE_PACK_CACHE_DIR",
   "XDG_CACHE_HOME",
   "TMPDIR",
@@ -30,13 +30,13 @@ export const AMBIENT_KEYS = [
 ] as const;
 
 export const REQUEST_VARIABLE_KEYS = [
-  "SGREP_CACHE_POLICY_REQUEST",
-  "SGREP_CACHE_DIR",
-  "SGREP_CACHE_MAX_BYTES",
-  "SGREP_STAGE_TIMINGS_PATH",
-  "SGREP_RETRIEVAL_TRACE_PATH",
-  "SGREP_CACHE_DIAGNOSTICS_PATH",
-  "SGREP_DIAGNOSTICS_PATH",
+  "METIS_SEMANTIC_CACHE_POLICY_REQUEST",
+  "METIS_SEMANTIC_CACHE_DIR",
+  "METIS_SEMANTIC_CACHE_MAX_BYTES",
+  "METIS_SEMANTIC_STAGE_TIMINGS_PATH",
+  "METIS_SEMANTIC_RETRIEVAL_TRACE_PATH",
+  "METIS_SEMANTIC_CACHE_DIAGNOSTICS_PATH",
+  "METIS_SEMANTIC_DIAGNOSTICS_PATH",
 ] as const;
 
 export type SemanticWireResult = { stdout: string; stderr: string };
@@ -165,10 +165,10 @@ function isExistingDirectory(dirPath: string): boolean {
 }
 
 export function resolveRuntimeTarget(env: NodeJS.ProcessEnv, agentDir: string): RuntimeTarget | null {
-  if (env.SGREP_RUNTIME_DIR) {
-    const runtimeDir = path.resolve(env.SGREP_RUNTIME_DIR);
+  if (env.METIS_SEMANTIC_RUNTIME_DIR) {
+    const runtimeDir = path.resolve(env.METIS_SEMANTIC_RUNTIME_DIR);
     return {
-      binary: path.join(runtimeDir, "bin", "sgrep"),
+      binary: path.join(runtimeDir, "bin", "semantic"),
       runtimeDir,
       treeSitterCache: env.TREE_SITTER_LANGUAGE_PACK_CACHE_DIR,
     };
@@ -186,7 +186,7 @@ export function resolveRuntimeTarget(env: NodeJS.ProcessEnv, agentDir: string): 
     if (!treeSitterCache && isExistingDirectory(parsersDir)) {
       treeSitterCache = parsersDir;
     }
-    return { binary: path.join(runtimeDir, "bin", "sgrep"), runtimeDir, treeSitterCache };
+    return { binary: path.join(runtimeDir, "bin", "semantic"), runtimeDir, treeSitterCache };
   } catch {
     return null;
   }
@@ -216,7 +216,7 @@ export function buildIdentity(
 ): SemanticIdentity {
   const environment: Record<string, string | null> = {};
   for (const key of AMBIENT_KEYS) {
-    if (key === "SGREP_RUNTIME_DIR") environment[key] = runtimeDir;
+    if (key === "METIS_SEMANTIC_RUNTIME_DIR") environment[key] = runtimeDir;
     else if (key === "TREE_SITTER_LANGUAGE_PACK_CACHE_DIR") environment[key] = treeSitterCache ?? null;
     else environment[key] = env[key] ?? null;
   }
@@ -226,12 +226,12 @@ export function buildIdentity(
 export function buildRequestVariables(env: NodeJS.ProcessEnv, cwd: string, policy: string): Record<string, string | null> {
   const vars: Record<string, string | null> = {};
   for (const name of REQUEST_VARIABLE_KEYS) {
-    if (name === "SGREP_CACHE_POLICY_REQUEST") {
+    if (name === "METIS_SEMANTIC_CACHE_POLICY_REQUEST") {
       vars[name] = policy;
       continue;
     }
     let value = env[name];
-    if (value !== undefined && (name.endsWith("_PATH") || name === "SGREP_CACHE_DIR") && !path.isAbsolute(value)) {
+    if (value !== undefined && (name.endsWith("_PATH") || name === "METIS_SEMANTIC_CACHE_DIR") && !path.isAbsolute(value)) {
       value = path.resolve(cwd, value);
     }
     vars[name] = value ?? null;
@@ -341,9 +341,9 @@ function shouldFallbackResponse(reply: DaemonResponse): boolean {
 }
 
 /**
- * Attempt a direct Protocol v2 RPC call to the already-running sgrep daemon.
+ * Attempt a direct Protocol v2 RPC call to the already-running semantic daemon.
  * Returns null whenever the caller should transparently fall back to spawning
- * the sgrep CLI (missing socket, unsafe permissions, startup/version mismatch,
+ * the CLI (missing socket, unsafe permissions, startup/version mismatch,
  * or transient pre-response disconnect).
  */
 export async function trySemanticRpc(params: SemanticRpcParams): Promise<SemanticWireResult | null> {
@@ -377,7 +377,7 @@ export async function trySemanticRpc(params: SemanticRpcParams): Promise<Semanti
     return null;
   }
   const verifyPeer = params.verifyPeerPid ?? defaultVerifyPeerPid;
-  const serviceInfoPath = env.SGREP_SERVICE_INFO_PATH;
+  const serviceInfoPath = env.METIS_SEMANTIC_SERVICE_INFO_PATH;
   const responseTimeoutMs = (params.timeoutSeconds + 5) * 1000;
 
   return new Promise<SemanticWireResult | null>((resolve, reject) => {

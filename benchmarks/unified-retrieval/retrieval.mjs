@@ -5,7 +5,7 @@ import { COUNTS, digest, groups, json, key, load, scopeKey, select } from './cat
 import { fingerprint, observeRepoQa, openCorpus, prepare } from './corpus.mjs';
 import { engine, execute, validateHits } from './protocol.mjs';
 import { score, summarize } from './scoring.mjs';
-import { isSgrepRetrieval, retrievalLimit } from './sgrep.mjs';
+import { isRepoQaCoSqa, retrievalLimit } from './repoqa-cosqa.mjs';
 import { SWE_VERIFIED_COUNT } from './swe-verified.mjs';
 import { verifyGitLabels } from './zvec.mjs';
 
@@ -75,7 +75,7 @@ function replay(name, tasks) {
     : legacy.findIndex(record => samePins(record.pins) && JSON.stringify(m.harness) === JSON.stringify(record.harness)) + 1;
   const supported = versioned ? version === PROTOCOL && samePins(PINS) : version > 0;
   if (!supported) throw new Error('Run was recorded with another harness/data version: '+name);
-  const picked=select(version===1?tasks.filter(t=>!isSgrepRetrieval(t.suite)):tasks,m.selection);
+  const picked=select(version===1?tasks.filter(t=>!isRepoQaCoSqa(t.suite)):tasks,m.selection);
   if (digest(JSON.stringify(picked))!==m.taskSha256) throw new Error('Input/Gold digest mismatch');
   const bytes=readFileSync(join(dir,'raw.jsonl'));
   if (digest(bytes)!==m.rawSha256) throw new Error('Raw results incomplete or modified');

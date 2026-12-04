@@ -1,11 +1,11 @@
 [package]
-name = "sgrep"
+name = "semantic"
 version = "0.3.0"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
-description = "Search code and text with ripgrep and local static embeddings."
-repository = "https://github.com/mrmps/sgrep"
+description = "Metis CPU semantic search for code and text"
+repository = "https://github.com/Rycen7822/metis-pi"
 
 [dependencies]
 metis-bekko = { path = "../../local-embedding/bekko" }
@@ -19,11 +19,9 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 half = "2"
 libc = "0.2"
-hf-hub = { version = "0.4.3", default-features = false, features = ["ureq"] }
 regex = "1"
 aho-corasick = "1.1.5"
 foldhash = "0.1.5"
-hashbrown = "0.15.5"
 rayon = "1"
 safetensors = "0.6"
 serde = { version = "1", features = ["derive"] }

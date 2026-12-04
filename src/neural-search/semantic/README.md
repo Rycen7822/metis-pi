@@ -1,8 +1,7 @@
-# CPU semantic search core
+# Metis Semantic
 
-Metis owns this fork of [sgrep](https://github.com/context-dot-dev/sgrep). The embedded
-[MIT license](LICENSE) and third-party [notices](notices/) cover the ported code and models.
-The runtime targets Linux x64 with glibc 2.39+ and uses Rust plus prepared model and parser assets.
+`semantic` is the Metis CPU search engine for code and text on Linux x64 with glibc 2.39+.
+It uses Rust with prepared model and parser assets. See [licensing](LICENSE) and [third-party notices](notices/).
 
 ## Code layout
 
@@ -36,8 +35,8 @@ vocabulary, segmentation and truncation; other inputs or tokenizer configuration
 The optimization does not change vector arithmetic, cache format or ranking.
 
 On x86-64 with AVX2 and AVX-VNNI, Blink uses exact integer accumulation for eligible INT8 inputs.
-Other CPUs and longer inputs retain the original floating-point path. No build or runtime flag is
-required; embeddings and indexes remain compatible. See the [pooling decision](../../../docs/decisions.md#blink-int8-的精确池化).
+Other CPUs and longer inputs accumulate in FP32. Both paths use the same embedding representation.
+See [the pooling decision](../../../docs/decisions.md#blink-int8-的精确池化).
 
 Guarded A reranks the code head from the first 50 native candidates. It locks its first two, reserves
 one representative per file, and admits up to four similarly scored new files only when there is
@@ -49,14 +48,15 @@ ripgrep matches keep native ordering. See [the decision record](../../../docs/de
 ## CLI and shared service
 
 Metis installation and update prepare the runtime; normal users do not need a compiler or Python.
-`SGREP_RUNTIME_DIR` can select a trusted independent bundle. A prepared bundle contains `bin/sgrep`,
-parser assets and a catalog for `bekko128` and `blink-code`. `--check-runtime` loads and scores both
-models offline before a new installation is selected. On unsupported platforms only semantic is unavailable.
+`METIS_SEMANTIC_RUNTIME_DIR` can select a trusted independent bundle. A prepared bundle contains `bin/semantic`,
+parser assets and a catalog for `bekko128` and `blink-code`.
+`--check-runtime` loads and scores both models offline before a new installation is selected.
+On unsupported platforms only semantic is unavailable.
 
 ```sh
-"$SGREP_RUNTIME_DIR/bin/sgrep" --shared-service --json 'query' /path/to/repository
-"$SGREP_RUNTIME_DIR/bin/sgrep" --service-control status
-"$SGREP_RUNTIME_DIR/bin/sgrep" --service-control stop
+"$METIS_SEMANTIC_RUNTIME_DIR/bin/semantic" --shared-service --json 'query' /path/to/repository
+"$METIS_SEMANTIC_RUNTIME_DIR/bin/semantic" --service-control status
+"$METIS_SEMANTIC_RUNTIME_DIR/bin/semantic" --service-control stop
 ```
 
 One private Unix-socket service per UID/canonical HOME lazily keeps the two encoders, a bounded LRU
@@ -66,10 +66,9 @@ compute lanes per request, while large cold Code builds adaptively scale up to 1
 across active requests. Excess requests wait in a bounded FIFO. The Node.js host client connects
 directly over Protocol v2 Unix-domain RPC after verifying socket ownership, permissions and binary
 environment identity, and falls back transparently to spawning the CLI when no matching daemon is
-running. The shared mode rejects stdin, rg-json, fresh-assets and explicit cache-directory requests.
-Per-request cancellation stops discovery, encoding/scanning and publication without stopping peers.
-Idle shutdown starts after the queue and active work drain. After a bundle update, if a prior process
-reports a version mismatch, drain it with `--service-control stop` before retrying.
+running. Use the standalone CLI for `--stdin`, `--rg-json` or `--cache-dir`.
+Cancellation stops only the request. The service exits after the queue and active work drain and
+the idle timeout expires. Use `--service-control stop` to drain the service before replacing it manually.
 
 Ordinary CLI JSON is a result array. `--json --metis-protocol 1` emits
 `{protocol:1,results:[...]}` and treats an empty result as success. See
@@ -80,16 +79,12 @@ Ordinary CLI JSON is a result array. `--json --metis-protocol 1` emits
 Complete indexes store file positions, source fragments, lexical statistics and one FP16 vector per
 chunk. Blink stores 256 values without padding, while Bekko stores 128 values and its inverse norm.
 Cached Blink scoring expands FP16 values in batches and preserves the coordinate order of both
-floating-point accumulations. On x86-64 with AVX2, F16C and FMA, untraced Format09 Code warm scans
-use a provably exact Top-200 branch-and-bound filter with a conservative FP32 reordering error bound
-so every candidate in the ranking union receives its exact ordered FP32 cosine score; traced, stdin
-and ripgrep-augmented requests evaluate exact scores for every chunk. Format09 (`SGREPS09`) stores
-contiguous 64-byte-aligned vectors, a compact binary inverted index with document lengths, binary
-source snapshots and 64 KiB Zstd cold chunk blocks; natural-language warm hits skip chunk
-decompression until top-ranked excerpts are read, while exact-identifier queries prefilter candidate
-blocks via a provably exact posting superset. Indexes up to 64 MiB stay mapped across resident hits;
-larger indexes release consumed pages incrementally. Format07 and Format08 indexes remain directly
-readable, and source-changed Format08 caches upgrade seamlessly to Format09 on rebuild.
+floating-point accumulations. On CPUs with AVX2, F16C and FMA, cached code searches can use exact
+Top-200 branch-and-bound. Traced and ripgrep-augmented searches score every vector exactly.
+The columnar index stores 64-byte-aligned vectors, an inverted term index, source snapshots and
+64 KiB Zstd excerpt blocks. Ordinary warm queries decompress only ranked excerpts; identifier
+queries can filter blocks by postings without losing matches. The service keeps up to 64 MiB mapped
+across resident hits. Larger indexes release consumed pages incrementally. Unreadable indexes are rebuilt from source.
 
 Cache hits are provisional until the current complete source snapshot matches. In the shared daemon,
 Linux `inotify` watchers armed before a full verified snapshot validate unchanged scopes incrementally
@@ -97,7 +92,7 @@ Linux `inotify` watchers armed before a full verified snapshot validate unchange
 directory, ignore-file, overflow or cap events); standalone CLI runs and watcher fallbacks overlap
 in-process `ignore` discovery and SHA-256 verification with index open and scoring. Cold Blink
 indexing uses a bounded single-pass parallel pipeline (with adaptive lane scaling, parallel metadata
-stat and single exact-size reservation) directly into Format09. When rebuilding a source-changed code
+stat and single exact-size reservation). When rebuilding a source-changed code
 scope, the request can reuse scores of unchanged records or records with the same normalized content
 under the same raw path. This does not change current document statistics or ranking. Reuse never
 crosses a query, scope or verified artifact; ambiguous paths or corrupt records fall back to complete
@@ -114,14 +109,13 @@ in [`source/snapshot.rs`](src/source/snapshot.rs).
 
 ## Prepared assets and maintainers
 
-The trusted bundle catalog supplies model revisions and file integrity metadata. Each request keeps
-one verified prepared location per model; a model manifest must agree with its catalog. File receipts
-can be reused only for the same filesystem identity. Broken or missing local model assets fail
-explicitly and are repaired by the installer. V2 local bundles do not download or allow
-`--fresh-assets`; V1 pinned Hub bundles can acquire their approved files unless offline.
+The bundle catalog pins model revisions and file checksums. The engine verifies prepared files and
+reuses receipts only while the file identities match. Only the installer downloads model assets;
+a standalone bundle with missing or damaged files must be prepared again.
 
-Build with the Rust toolchain from `Cargo.toml` and stage the CLI, parsers, notices and prepared Bekko
-assets. From the repository root:
+Build with the Rust toolchain from `Cargo.toml` and stage the resulting `target/release/semantic`
+as `bin/semantic` alongside the parsers, notices and prepared Bekko assets. Stage the original
+[license](LICENSE) as `notices/semantic-upstream-LICENSE`. From the repository root:
 
 ```sh
 cargo build --locked --release --manifest-path src/neural-search/semantic/Cargo.toml
@@ -136,10 +130,10 @@ distribution after its release URLs are available and verified.
 
 ## Diagnostics
 
-- `SGREP_STAGE_TIMINGS_PATH`: cache phases, encode and complete-scope counters. A warm hit has no
+- `METIS_SEMANTIC_STAGE_TIMINGS_PATH`: cache phases, encode and complete-scope counters. A warm hit has no
   document encodes and still scores every chunk.
-- `SGREP_SERVICE_INFO_PATH`: timing, model loads and the service PID.
-- `SGREP_RETRIEVAL_TRACE_PATH`: native candidate lanes, final IDs and source verification status.
+- `METIS_SEMANTIC_SERVICE_INFO_PATH`: timing, model loads and the service PID.
+- `METIS_SEMANTIC_RETRIEVAL_TRACE_PATH`: native candidate lanes, final IDs and source verification status.
   Traces add work and should stay outside the scope.
 
 See [the benchmarks](../../../benchmarks/README.md) for cross-engine retrieval checks and

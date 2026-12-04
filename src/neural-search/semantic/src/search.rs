@@ -24,7 +24,6 @@ use crate::{
 use corpus::{Corpus, Provided};
 use scoring::Scorer;
 use std::{
-    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -57,7 +56,7 @@ pub(crate) fn run(args: &Args, resident: Option<&ResidentState>) -> Result<Vec<C
     match search_once(args, resident) {
         Err(error) if error.is::<SourceChanged>() && !args.stdin => {
             crate::request::diagnostic(format_args!(
-                "sgrep: source changed; retrying the complete request once"
+                "semantic: source changed; retrying the complete request once"
             ));
             search_once(args, resident)
         }
@@ -73,39 +72,15 @@ enum WarmOutcome {
     },
 }
 
-fn warm_verify_lanes_from(len: u64, is_v09: bool, limit: usize) -> usize {
+fn warm_verify_lanes(len: u64, limit: usize) -> usize {
     if limit <= 1 {
-        return 0;
+        0
+    } else if len < 1 << 20 {
+        1
+    } else {
+        // Source verification usually dominates a large cached vector scan.
+        limit - 1
     }
-    if len < 1 << 20 {
-        return 1;
-    }
-    if is_v09 {
-        // Format09 scans vectors in a few ms while source verify dominates.
-        return (limit - 1).max(1);
-    }
-    (limit / 2).max(1)
-}
-
-fn warm_verify_lanes(target: &Path, limit: usize) -> usize {
-    if limit <= 1 {
-        return 0;
-    }
-    let Ok(mut file) = std::fs::File::open(target) else {
-        return 0;
-    };
-    let Ok(meta) = file.metadata() else {
-        return 0;
-    };
-    let mut magic = [0u8; 8];
-    let is_v09 = meta.len() >= 1 << 20
-        && file.read_exact(&mut magic).is_ok()
-        && &magic == b"SGREPS09";
-    warm_verify_lanes_from(meta.len(), is_v09, limit)
-}
-
-fn warm_verify_lanes_for_index(index: &ScopeIndex, limit: usize) -> usize {
-    warm_verify_lanes_from(index.mapped_len() as u64, index.is_v09(), limit)
 }
 
 fn finish_warm_hit(
@@ -148,7 +123,7 @@ fn handle_warm_error(
         res.handles.evict_target(target);
     }
     crate::request::diagnostic(format_args!(
-        "sgrep: cache miss during score consumption: {error}"
+        "semantic: cache miss during score consumption: {error}"
     ));
     if let Some(scorer) = cached_scorer {
         scorer.discard_cached_scores();
@@ -156,7 +131,7 @@ fn handle_warm_error(
     let previous_source = if error.is::<SourceChanged>()
         && let Some(scores) = previous_scores
     {
-        RebuildSource::new(index, scores)?
+        RebuildSource::new(index, scores)
     } else {
         None
     };
@@ -337,7 +312,7 @@ fn try_warm_cache(
             Err(error) => {
                 crate::request::check()?;
                 res.handles.evict_target(&target);
-                crate::request::diagnostic(format_args!("sgrep: cache miss: {error}"));
+                crate::request::diagnostic(format_args!("semantic: cache miss: {error}"));
                 None
             }
         },
@@ -367,8 +342,8 @@ fn try_warm_cache(
     }
 
     let bg_lanes = match &cached_index {
-        Some(index) => warm_verify_lanes_for_index(index, limit),
-        None => warm_verify_lanes(&target, limit),
+        Some(index) => warm_verify_lanes(index.mapped_len() as u64, limit),
+        None => std::fs::metadata(&target).map_or(0, |m| warm_verify_lanes(m.len(), limit)),
     };
     let budget = LaneBudget::new(limit, bg_lanes);
     let abort = AtomicBool::new(false);
@@ -428,7 +403,7 @@ fn try_warm_cache(
                         let _ = handle.join();
                     }
                     if target.exists() {
-                        crate::request::diagnostic(format_args!("sgrep: cache miss: {error}"));
+                        crate::request::diagnostic(format_args!("semantic: cache miss: {error}"));
                     }
                     return Ok(WarmOutcome::Miss {
                         previous_source: None,
@@ -546,7 +521,7 @@ fn search_once(args: &Args, resident: Option<&ResidentState>) -> Result<Vec<Chun
     if !path.is_file() && !path.is_dir() {
         return Err("not a file or directory".into());
     }
-    let assets = Assets::new(args.cache_dir.as_deref(), args.fresh_assets)?;
+    let assets = Assets::new(args.cache_dir.as_deref())?;
     let mut trace = diagnostics::RetrievalTrace::from_env(&args.query, args.stdin)?;
     let index_cache = IndexCache::new(args.cache_dir.as_deref())?;
     let policy_ctx = match (resident, index_cache.as_ref()) {
@@ -562,11 +537,7 @@ fn search_once(args: &Args, resident: Option<&ResidentState>) -> Result<Vec<Chun
         .unwrap_or_default();
     let exclude = |path: &Path| filter.excludes(path);
     let cache = index_cache.as_ref().filter(|cache| {
-        cache.max_bytes > 0
-            && !args.no_cache
-            && !args.fresh_assets
-            && !args.stdin
-            && args.rg_json.is_none()
+        cache.max_bytes > 0 && !args.no_cache && !args.stdin && args.rg_json.is_none()
     });
     if let Some(res) = resident
         && args.refresh_cache
@@ -700,7 +671,7 @@ fn search_once(args: &Args, resident: Option<&ResidentState>) -> Result<Vec<Chun
         };
         let corpus = match scan(&mut previous_source) {
             Err(error) if error.is::<CorruptRecord>() => {
-                crate::request::diagnostic(format_args!("sgrep: record reuse unavailable: {error}"));
+                crate::request::diagnostic(format_args!("semantic: record reuse unavailable: {error}"));
                 previous_source = None;
                 scan(&mut previous_source)?
             }
@@ -789,7 +760,7 @@ fn search_once(args: &Args, resident: Option<&ResidentState>) -> Result<Vec<Chun
     if let Some(index_writer) = index_writer {
         if let Err(error) = index_writer.finish(scope_chunks) {
             crate::request::diagnostic(format_args!(
-                "sgrep: complete index not published; search result retained: {error}"
+                "semantic: complete index not published; search result retained: {error}"
             ));
         }
     }
@@ -811,7 +782,7 @@ fn search_once(args: &Args, resident: Option<&ResidentState>) -> Result<Vec<Chun
 }
 
 pub(crate) fn check_runtime() -> Result<()> {
-    let assets = Assets::new(None, false)?;
+    let assets = Assets::new(None)?;
     for model in [ModelKind::Text, ModelKind::Code] {
         let mut scorer = Scorer::open(model, "runtime installation", &assets, None)?;
         let document = std::sync::Arc::new(Chunk::new(

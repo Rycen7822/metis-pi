@@ -27,11 +27,11 @@ type Result<T> = std::result::Result<T, Error>;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Search code and text with ripgrep and local CPU semantic models.",
+    about = "Metis CPU semantic search for code and text.",
     after_help = "Installation: --check-runtime loads and scores both prepared models without a corpus or service."
 )]
 struct Args {
-    /// Store models, parsers and search indexes under this directory.
+    /// Store parser data and corpus indexes under this directory.
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
     /// Use the same-user model service; at most three requests run at once.
@@ -46,9 +46,6 @@ struct Args {
     /// Recompute and replace this corpus's search index before searching.
     #[arg(long, conflicts_with = "no_cache")]
     refresh_cache: bool,
-    /// Download assets into a disposable cache and compute embeddings without reuse.
-    #[arg(long, conflicts_with = "cache_dir")]
-    fresh_assets: bool,
     query: String,
     #[arg(default_value = ".")]
     path: PathBuf,
@@ -186,7 +183,7 @@ fn main() -> ExitCode {
             {
                 return ExitCode::SUCCESS;
             }
-            crate::request::diagnostic(format_args!("sgrep: {e}"));
+            crate::request::diagnostic(format_args!("semantic: {e}"));
             ExitCode::from(2)
         }
     }

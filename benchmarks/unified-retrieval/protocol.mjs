@@ -4,7 +4,7 @@ import { join, resolve, isAbsolute, posix } from 'node:path';
 import { createHash } from 'node:crypto';
 import { CODE, DATA, PINS } from './workspace.mjs';
 import { pythonCommand } from './python.mjs';
-import { retrievalLimit } from './sgrep.mjs';
+import { retrievalLimit } from './repoqa-cosqa.mjs';
 
 const fileHash = p => createHash('sha256').update(readFileSync(p)).digest('hex');
 export function engine(name, adapter, label) {
@@ -22,12 +22,12 @@ export function engine(name, adapter, label) {
       identity:{name,sha256:fileHash(bin),adapter:fileHash(source),mode:process.env.ZG_MODE || 'hybrid',label}};
   }
   if (!['metis','semble','sgrep'].includes(name)) throw new Error('Select --engine metis|semble|sgrep|zvec|external');
-  const file = name==='sgrep' ? 'adapters/upstream-sgrep.py' : 'adapters/local.py';
+  const file = name==='sgrep' ? 'adapters/upstream-baseline.py' : 'adapters/local.py';
   const cmd = pythonCommand(file, name);
   const identity = {name,label,adapter:fileHash(join(CODE,file))}, env={};
   if (name==='metis') {
     env.METIS_RUNTIME=resolve(process.env.METIS_RUNTIME || join(DATA,'engines/metis'));
-    env.METIS_BIN=resolve(process.env.METIS_BIN || join(env.METIS_RUNTIME,'bin/sgrep'));
+    env.METIS_BIN=resolve(process.env.METIS_BIN || join(env.METIS_RUNTIME,'bin/semantic'));
     if (!existsSync(env.METIS_BIN)) throw new Error('Set METIS_RUNTIME to a prepared local semantic bundle; see README.md');
     identity.binary = fileHash(env.METIS_BIN);
     identity.assets = fileHash(join(env.METIS_RUNTIME,'assets.json'));

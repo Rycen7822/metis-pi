@@ -12,7 +12,7 @@ import { c as archive } from "tar";
 
 const run = promisify(execFile);
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const launcher = path.join(root, "src/neural-search/assets/semantic/linux-x64/bin/sgrep");
+const launcher = path.join(root, "src/neural-search/assets/semantic/linux-x64/bin/semantic");
 const installer = path.join(root, "src/neural-search/runtime/install.mjs");
 const linux = process.platform === "linux" && process.arch === "x64";
 function fixture(t) {
@@ -46,8 +46,8 @@ test("launcher exec preserves PID, argv and selected runtime independently of cw
   const runtime = path.join(base, "runtime-ABC123");
   fs.mkdirSync(path.join(runtime, "bin"), { recursive: true });
   fs.mkdirSync(path.join(runtime, "parsers"));
-  fs.writeFileSync(path.join(runtime, "bin/sgrep"),
-    '#!/bin/sh\nprintf "%s\\n" "$$" "$SGREP_RUNTIME_DIR" "$TREE_SITTER_LANGUAGE_PACK_CACHE_DIR" "$@"\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(runtime, "bin/semantic"),
+    '#!/bin/sh\nprintf "%s\\n" "$$" "$METIS_SEMANTIC_RUNTIME_DIR" "$TREE_SITTER_LANGUAGE_PACK_CACHE_DIR" "$@"\n', { mode: 0o755 });
   fs.writeFileSync(path.join(base, "current"), "runtime-ABC123\n");
   delete env.TREE_SITTER_LANGUAGE_PACK_CACHE_DIR;
   const result = spawnSync(launcher, ["query with spaces", "--", "/literal/path"], { env, cwd: "/", encoding: "utf8" });
@@ -60,7 +60,7 @@ test("launcher exec preserves PID, argv and selected runtime independently of cw
   assert.match(invalid.stderr, /Invalid semantic runtime selection/);
 });
 
-test("automatic setup reuses models across engine updates and preserves the old selection on failure", { skip: !linux }, async t => {
+test("setup publishes verified runtimes and reuses unchanged model assets", { skip: !linux }, async t => {
   fs.mkdirSync(path.join(root, ".work"), { recursive: true });
   const directory = fs.mkdtempSync(path.join(root, ".work/semantic-install-test-"));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
@@ -87,7 +87,7 @@ test("automatic setup reuses models across engine updates and preserves the old 
     const sizes = {};
     for (const [file, content] of Object.entries(files)) {
       fs.mkdirSync(path.dirname(path.join(source, file)), { recursive: true });
-      fs.writeFileSync(path.join(source, file), content, { mode: file === "bin/sgrep" ? 0o755 : 0o644 });
+      fs.writeFileSync(path.join(source, file), content, { mode: file === "bin/semantic" ? 0o755 : 0o644 });
       sizes[file] = Buffer.byteLength(content);
     }
     const target = path.join(directory, `${name}.tar.gz`);
@@ -99,7 +99,7 @@ test("automatic setup reuses models across engine updates and preserves the old 
   }
   // Only the verifier process boundary is substituted here; actual model ABI/inference is accepted separately in .work.
   const verifier = '#!/bin/sh\nprintf \'{"runtime_check":1,"models":["bekko128","blink-code"]}\\n\'\n';
-  const engine = await asset("engine-one", { "bin/sgrep": verifier, "lib/native": "native data" });
+  const engine = await asset("engine-one", { "bin/semantic": verifier, "lib/native": "native data" });
   const models = {};
   for (const name of ["bekko128", "blink-code"]) {
     const body = `immutable ${name} weights`;
@@ -112,7 +112,7 @@ test("automatic setup reuses models across engine updates and preserves the old 
   let distribution = { format_version: 1, id: "runtime-one", engine, models };
   const env = { ...process.env, PI_CODING_AGENT_DIR: agent, METIS_SEMANTIC_AGENT_DIR: agent, NO_PROXY: "127.0.0.1",
     PI_OFFLINE: "0", HF_HUB_OFFLINE: "0" };
-  delete env.SGREP_RUNTIME_DIR;
+  delete env.METIS_SEMANTIC_RUNTIME_DIR;
   const setup = () => {
     fs.writeFileSync(path.join(directory, "distribution.json"), JSON.stringify(distribution));
     return run(process.execPath, [path.join(directory, "install.mjs")], { env, timeout: 20_000 });
@@ -126,29 +126,33 @@ test("automatic setup reuses models across engine updates and preserves the old 
   await setup();
   const firstRuntime = selected();
   const paths = modelPaths();
-  assert.deepEqual(Object.values(counts), [1, 1, 1]);
+  assert.equal(fs.readFileSync(path.join(firstRuntime, "bin/semantic"), "utf8"), verifier);
+  const requestsAfterInstall = { ...counts };
   await setup();
-  assert.deepEqual(Object.values(counts), [1, 1, 1]);
-  const nextEngine = await asset("engine-two", { "bin/sgrep": verifier + "# second engine\n", "lib/native": "new native data" });
+  assert.equal(selected(), firstRuntime);
+  assert.deepEqual(counts, requestsAfterInstall, "a ready installation must not download again");
+  const nextVerifier = verifier + "# second engine\n";
+  const nextEngine = await asset("engine-two", { "bin/semantic": nextVerifier, "lib/native": "new native data" });
   distribution = { ...distribution, id: "runtime-two", engine: nextEngine };
   await setup();
   const secondRuntime = selected();
   assert.notEqual(secondRuntime, firstRuntime);
-  assert.equal(fs.existsSync(firstRuntime), false, "old runtime directory should be reclaimed after upgrade");
-  assert.equal(fs.existsSync(path.join(base, "objects", `${engine.id}.json`)), false, "old engine object index should be reclaimed");
+  assert.equal(fs.readFileSync(path.join(secondRuntime, "bin/semantic"), "utf8"), nextVerifier);
+  assert.equal(fs.existsSync(firstRuntime), false, "unselected runtime should be reclaimed");
+  assert.equal(fs.existsSync(path.join(base, "objects", `${engine.id}.json`)), false, "unreferenced engine object should be reclaimed");
   assert.deepEqual(fs.readdirSync(base).filter(name => name.startsWith("runtime-")), [path.basename(secondRuntime)]);
   assert.deepEqual(modelPaths(), paths);
   assert.equal(counts["/engine-two.tar.gz"], 2);
   for (const name of Object.keys(models)) assert.equal(counts[`/model-${name}.tar.gz`], 1);
-  const incompatible = await asset("engine-incompatible", {
-    "bin/sgrep": verifier.replace("blink-code", "retired-code"),
+  const wrongModels = await asset("engine-wrong-models", {
+    "bin/semantic": verifier.replace("blink-code", "unexpected-model"),
   });
   const matched = selected();
-  distribution = { ...distribution, id: "runtime-incompatible", engine: incompatible };
+  distribution = { ...distribution, id: "runtime-wrong-models", engine: wrongModels };
   await assert.rejects(setup(), /did not execute the models pinned/);
   assert.equal(selected(), matched);
   const previous = selected();
-  const failed = await asset("engine-broken", { "bin/sgrep": "#!/bin/sh\necho controlled-native-failure >&2\nexit 2\n" });
+  const failed = await asset("engine-broken", { "bin/semantic": "#!/bin/sh\necho controlled-native-failure >&2\nexit 2\n" });
   distribution = { ...distribution, id: "runtime-broken", engine: failed };
   await assert.rejects(setup(), /controlled-native-failure/);
   assert.equal(selected(), previous);

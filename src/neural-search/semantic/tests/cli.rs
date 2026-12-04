@@ -6,7 +6,7 @@ fn search(flags: &[&str], query: &str) -> Output {
     for name in ["home", "scope", "tmp"] {
         fs::create_dir(fixture.path().join(name)).unwrap();
     }
-    Command::new(env!("CARGO_BIN_EXE_sgrep"))
+    Command::new(env!("CARGO_BIN_EXE_semantic"))
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("HOME", fixture.path().join("home"))
@@ -45,13 +45,11 @@ fn ordinary_cli_preserves_empty_no_match_status() {
 }
 
 #[test]
-fn runtime_check_distinguishes_local_reinstall_from_remote_offline_acquisition() {
-    for (version, directory, expected) in [
-        (1, None, "offline acquisition is disabled"),
-        (2, None, "reinstall the prepared runtime"),
-        (2, Some("absolute"), "reinstall the prepared runtime"),
-        (2, Some("relative"), "unapproved model or file set"),
-        (1, Some("absolute"), "unapproved model or file set"),
+fn runtime_check_reports_missing_prepared_assets_and_rejects_relative_model_paths() {
+    for (directory, expected) in [
+        (None, "ASSET_MISSING_OR_CORRUPT: prepared bekko128"),
+        (Some("absolute"), "ASSET_MISSING_OR_CORRUPT: prepared bekko128"),
+        (Some("relative"), "unapproved model or file set"),
     ] {
         let fixture = tempfile::tempdir().unwrap();
         let mut models = serde_json::Map::new();
@@ -95,14 +93,10 @@ fn runtime_check_distinguishes_local_reinstall_from_remote_offline_acquisition()
             models.get_mut("bekko128").unwrap()["directory"] =
                 directory.to_string_lossy().into_owned().into();
         }
-        let mut catalog = serde_json::json!({"format_version": version, "models": models});
-        if version == 1 {
-            catalog["repository"] = "fixture/prepared".into();
-            catalog["revision"] = "1".repeat(40).into();
-        }
+        let catalog = serde_json::json!({"format_version": 2, "models": models});
         fs::write(fixture.path().join("assets.json"), catalog.to_string()).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_sgrep"))
-            .env("SGREP_RUNTIME_DIR", fixture.path())
+        let output = Command::new(env!("CARGO_BIN_EXE_semantic"))
+            .env("METIS_SEMANTIC_RUNTIME_DIR", fixture.path())
             .env("HF_HUB_OFFLINE", "1")
             .arg("--check-runtime")
             .output()

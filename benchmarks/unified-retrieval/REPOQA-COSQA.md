@@ -1,4 +1,4 @@
-# sgrep 的检索题库
+# RepoQA / CoSQA 检索题库
 
 来源：[sgrep full retrieval benchmark](../../references/sgrep/benchmarks/README.md#full-retrieval-benchmark-october-9-2026)。
 检出版本固定为 `dec6122c05be553c5a60bd647d1350b221b7b9c3`；其中归档的质量评测使用的是 sgrep `0fbe8e5`。
@@ -47,7 +47,7 @@ curl --fail --location https://openaipublic.blob.core.windows.net/encodings/o200
 ```
 
 评分时固定校验词表校验和，不临时联网。
-- `node "$b/verify-sgrep.mjs"` 检查去重、预算边界、截断和未知位置等语义。
+- `node "$b/verify-repoqa-cosqa.mjs"` 检查去重、预算边界、截断和未知位置等语义。
   上游 `benchmarks/full-suite/verify.py` 可复算两套旧归档；仅复算已评分记录，不会重放历史搜索。
 
 [SWE-bench Verified](SWE-VERIFIED.md) 使用独立的 Agent 端到端验证、成本统计和复现入口。

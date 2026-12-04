@@ -119,8 +119,8 @@ if __name__ == "__main__":
     if op == "export":
         body = json.load(sys.stdin)
         export(body, Path(directory), body["fetch"])
-    elif op == "sgrep-export":
-        from sgrep_data import materialize
+    elif op == "repoqa-cosqa":
+        from repoqa_cosqa_data import materialize
         body = json.load(sys.stdin)
         materialize(body, Path(directory), body["fetch"])
     elif op == "hash":

@@ -120,7 +120,7 @@ impl ScopeIndexWriter {
             Err(error) => {
                 crate::request::check()?;
                 crate::request::diagnostic(format_args!(
-                    "sgrep: cache admission unavailable; evaluating complete scope: {error}"
+                    "semantic: cache admission unavailable; evaluating complete scope: {error}"
                 ));
                 None
             }
@@ -158,9 +158,7 @@ impl ScopeIndexWriter {
                     DocumentVector::Code(&vector),
                 )?;
                 if words != record.word_count {
-                    return Err(super::CorruptRecord::wrap(
-                        "reused chunk word count mismatch".into(),
-                    ));
+                    return Err(super::corrupt("reused chunk word count mismatch"));
                 }
                 Ok(())
             })();
@@ -239,7 +237,7 @@ impl ScopeIndexWriter {
         if let Some(mut active) = self.writer.take() {
             active.output.inner.failure(error);
         }
-        crate::request::diagnostic(format_args!("sgrep: {message}: {error}"));
+        crate::request::diagnostic(format_args!("semantic: {message}: {error}"));
     }
 
     pub fn finish(mut self, expected_chunks: usize) -> Result<()> {
@@ -278,7 +276,7 @@ mod tests {
             let (mut backing, body_crc, end) = (hashed.inner, hashed.crc, hashed.position);
             assert_eq!(end, (SCOPE_HEADER_BYTES + body_len) as u64);
             let mut header = [0u8; SCOPE_HEADER_BYTES];
-            header[..8].copy_from_slice(format09::MAGIC09);
+            header[..8].copy_from_slice(format09::MAGIC);
             header[8..16].copy_from_slice(&(body_len as u64).to_le_bytes());
             backing.seek(SeekFrom::Start(0))?;
             backing.write_all(&header)?;

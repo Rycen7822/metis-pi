@@ -1274,10 +1274,10 @@ mod tests {
         let exclude = |_: &Path| false;
         let (root, names) = crate::source::snapshot::discover_files(&scope_dir, &exclude)?;
 
-        // 1) Normal quota writes a complete Format08 index readable by ScopeIndex::open.
+        // 1) Normal quota publishes a complete index that the warm path can read.
         let mut normal_vars = BTreeMap::new();
         normal_vars.insert("HOME".into(), Some(home_dir.to_string_lossy().into_owned()));
-        normal_vars.insert("SGREP_CACHE_MAX_BYTES".into(), Some("16777216".into()));
+        normal_vars.insert("METIS_SEMANTIC_CACHE_MAX_BYTES".into(), Some("16777216".into()));
         let normal_ctx = Arc::new(request::Context {
             vars: normal_vars,
             control: Arc::new(request::Control::new(Duration::from_secs(60))),
@@ -1346,7 +1346,7 @@ mod tests {
             "HOME".into(),
             Some(small_home.to_string_lossy().into_owned()),
         );
-        small_vars.insert("SGREP_CACHE_MAX_BYTES".into(), Some("65536".into()));
+        small_vars.insert("METIS_SEMANTIC_CACHE_MAX_BYTES".into(), Some("65536".into()));
         let small_ctx = Arc::new(request::Context {
             vars: small_vars,
             control: Arc::new(request::Control::new(Duration::from_secs(60))),

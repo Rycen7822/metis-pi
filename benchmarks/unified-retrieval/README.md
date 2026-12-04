@@ -32,7 +32,7 @@ node "$b/bench.mjs" replay --suite swe-verified
 | `repoqa` | 600 | 文件命中及 2k/8k o200k token 内的函数覆盖，最多取 50 段 |
 | `cosqa` | 500 | 6,267 个固定 Python 片段的去重排名，最多取 100 段 |
 
-详见 [RepoQA / CoSQA](SGREP.md) 和 [SWE-QA / Quarry / BEIR / DuRetrieval](ZVEC.md)。
+详见 [RepoQA / CoSQA](REPOQA-COSQA.md) 和 [SWE-QA / Quarry / BEIR / DuRetrieval](ZVEC.md)。
 
 ## 从固定上游准备数据
 
@@ -57,7 +57,7 @@ node "$b/bench.mjs" prepare --suite semble --scope flask --fetch
   `python3` 和 `pyarrow`。可用 `uv pip install --python "$(command -v python3)" --link-mode copy
   --target "$b/data/vendor/doc-py" pyarrow==25.0.1` 单独安装；
   为物化命令设置 `PYTHONPATH="$PWD/$b/data/vendor/doc-py"`。
-- RepoQA 运行评分前准备 [o200k 词表与 tiktoken](SGREP.md#repoqa-上下文口径)，历史报告的复算不需要 tokenizer。
+- RepoQA 运行评分前准备 [o200k 词表与 tiktoken](REPOQA-COSQA.md#repoqa-上下文口径)，历史报告的复算不需要 tokenizer。
 - 若已有本地数据，不用重跑上述步骤。导出和新 run 必须用未占用的名字。
 
 ## 运行与对照
@@ -106,5 +106,5 @@ bwrap --unshare-net --die-with-parent --ro-bind / / --dev /dev --proc /proc \
 ```
 
 日常回放用本文件开头的新入口即可。验证原生评分边界可运行 `node "$b/verify.mjs"`、
-`node "$b/verify-zvec.mjs"`、`node "$b/verify-sgrep.mjs"`；
+`node "$b/verify-zvec.mjs"`、`node "$b/verify-repoqa-cosqa.mjs"`；
 使用 `node "$b/verify.mjs" .work/semantic-blink-ab` 还可与两份本地历史 Semble 归档逐题对照。

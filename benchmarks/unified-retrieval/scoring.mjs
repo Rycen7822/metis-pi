@@ -1,6 +1,6 @@
 import { groups, COUNTS } from './catalog.mjs';
 import { scoreZvec } from './zvec.mjs';
-import { isSgrepRetrieval, scoreSgrep } from './sgrep.mjs';
+import { isRepoQaCoSqa, scoreRepoQaCoSqa } from './repoqa-cosqa.mjs';
 
 const keys = ['hit1','hit5','hit10','recall10','mrr10','ndcg10'];
 const distinct = ['hit1','hit5','hit10','hit100','mrr10'];
@@ -39,7 +39,7 @@ function sembleLevel(hits, targets, useLines) {
 }
 
 export function score(task, hits, context) {
-  if (isSgrepRetrieval(task.suite)) return scoreSgrep(task,hits,context);
+  if (isRepoQaCoSqa(task.suite)) return scoreRepoQaCoSqa(task,hits,context);
   if (task.suite !== 'semble') return scoreZvec(task, hits);
   return {
     native:sembleLevel(hits, task.targets, true),

@@ -171,7 +171,7 @@ test("package postinstall keeps only the immediate Metis rollback and leaves oth
     process.platform === "win32" ? ["/d", "/s", "/c", command] : ["run", "postinstall", "--ignore-scripts"], {
       cwd: h.pkg, timeout: 30_000, windowsHide: true,
       // Semantic setup is separately tested; its supported external override prevents downloads here.
-      env: { ...process.env, ...windowsEnv, PI_MANAGED_INSTALL_ROOT: h.managedRoot, SGREP_RUNTIME_DIR: h.dir,
+      env: { ...process.env, ...windowsEnv, PI_MANAGED_INSTALL_ROOT: h.managedRoot, METIS_SEMANTIC_RUNTIME_DIR: h.dir,
         PI_CODING_AGENT_DIR: path.dirname(h.managedRoot) },
     });
   assert.notEqual(await h.active(), previous);

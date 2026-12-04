@@ -11,6 +11,7 @@ import { readJSON, selectedRuntime, SEMANTIC_RUNTIME_PATH } from "./catalog.mjs"
 const DOWNLOAD_TIMEOUT_MS = 180_000;
 const INSTALL_WAIT_MS = 600_000;
 const SERVICE_STOP_TIMEOUT_MS = 5_000;
+const ENGINE_EXECUTABLE = "bin/semantic";
 const checkedAgents = new Set();
 const distribution = JSON.parse(fs.readFileSync(new URL("./distribution.json", import.meta.url), "utf8"));
 
@@ -93,7 +94,9 @@ function validateDistribution() {
   const identifier = /^[A-Za-z0-9][A-Za-z0-9._-]+$/;
   const names = Object.keys(distribution.models).sort().join(",");
   if (distribution.format_version !== 1 || !identifier.test(distribution.id)
-    || names !== "bekko128,blink-code") throw new Error("Invalid semantic distribution.");
+    || names !== "bekko128,blink-code" || !Object.hasOwn(distribution.engine.files, ENGINE_EXECUTABLE)) {
+    throw new Error("Invalid semantic distribution.");
+  }
   for (const asset of [distribution.engine, ...Object.values(distribution.models)]) {
     const url = new URL(asset.url);
     const transport = url.protocol === "https:" || (url.protocol === "http:" && ["127.0.0.1", "localhost"].includes(url.hostname));
@@ -196,11 +199,11 @@ async function downloadObject(objects, asset, context) {
 }
 
 async function checkRuntime(directory, signal) {
-  const env = { ...process.env, SGREP_RUNTIME_DIR: directory, HF_HUB_OFFLINE: "1" };
+  const env = { ...process.env, METIS_SEMANTIC_RUNTIME_DIR: directory, HF_HUB_OFFLINE: "1" };
   delete env.LD_LIBRARY_PATH;
   delete env.LD_PRELOAD;
   const stdout = await new Promise((resolve, reject) => {
-    const child = spawn(path.join(directory, "bin/sgrep"), ["--check-runtime"], { env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(path.join(directory, ENGINE_EXECUTABLE), ["--check-runtime"], { env, stdio: ["ignore", "pipe", "pipe"] });
     const output = [], diagnostics = [];
     let bytes = 0, failure;
     // The standalone verifier has no service/corpus children. Kill it and await close before releasing payloads.
@@ -235,23 +238,13 @@ async function checkRuntime(directory, signal) {
   }
 }
 
-async function legacyModel(directory, asset, name) {
-  if (!directory) return;
-  const entry = (await readJSON(path.join(directory, "assets.json")))?.models?.[name];
-  if (entry?.revision !== asset.catalog.revision || Object.keys(entry.files).length !== Object.keys(asset.catalog.files).length) return;
-  if (!Object.entries(asset.catalog.files).every(([file, value]) =>
-    entry.files[file]?.sha256 === value.sha256 && entry.files[file]?.bytes === value.bytes)) return;
-  const source = entry.directory ?? path.join(directory, "models", name);
-  if (physicalFiles(source, asset)) return source;
-}
-
-async function drainPreviousService(runtimeDir, signal) {
+async function drainService(runtimeDir, signal) {
   if (signal?.aborted) return;
-  const env = { ...process.env, SGREP_RUNTIME_DIR: runtimeDir, HF_HUB_OFFLINE: "1" };
+  const env = { ...process.env, METIS_SEMANTIC_RUNTIME_DIR: runtimeDir, HF_HUB_OFFLINE: "1" };
   delete env.LD_LIBRARY_PATH;
   delete env.LD_PRELOAD;
   await new Promise(resolve => {
-    const child = spawn(path.join(runtimeDir, "bin/sgrep"), ["--service-control", "stop"], { env, stdio: "ignore" });
+    const child = spawn(path.join(runtimeDir, ENGINE_EXECUTABLE), ["--service-control", "stop"], { env, stdio: "ignore" });
     const stop = () => { try { child.kill("SIGKILL"); } catch {} };
     const timer = setTimeout(stop, SERVICE_STOP_TIMEOUT_MS);
     signal?.addEventListener("abort", stop, { once: true });
@@ -285,7 +278,6 @@ function reclaimRetired(base, objects, activeRuntime, keptIds, keptDirs) {
 async function install(base, signal) {
   const release = await installationLock(base, signal);
   const context = { signal };
-  const adopted = new Set();
   let stagedRuntime;
   try {
     signal?.throwIfAborted();
@@ -294,19 +286,11 @@ async function install(base, signal) {
     signal?.throwIfAborted();
     const objects = path.join(base, "objects");
     fs.mkdirSync(objects, { recursive: true, mode: 0o700 });
-    const engine = await cachedObject(objects, distribution.engine) ?? await downloadObject(objects, distribution.engine, context);
+    const object = async asset => await cachedObject(objects, asset) ?? downloadObject(objects, asset, context);
+    const engine = await object(distribution.engine);
     const models = [];
     for (const [name, asset] of Object.entries(distribution.models)) {
-      let directory = await cachedObject(objects, asset);
-      const legacy = directory ? undefined : await legacyModel(previous, asset, name);
-      signal?.throwIfAborted();
-      if (legacy) {
-        directory = fs.mkdtempSync(path.join(objects, "asset-"));
-        adopted.add(directory);
-        copyPayload(legacy, directory, asset);
-      }
-      directory ??= await downloadObject(objects, asset, context);
-      models.push({ name, asset, directory });
+      models.push({ name, asset, directory: await object(asset) });
     }
     stagedRuntime = fs.mkdtempSync(path.join(base, "runtime-"));
     copyPayload(engine, stagedRuntime, distribution.engine);
@@ -324,9 +308,6 @@ async function install(base, signal) {
         damaged.directory = await downloadObject(objects, damaged.asset, context);
       }
     }
-    for (const { asset, directory } of models) {
-      if (adopted.delete(directory)) publishObject(objects, asset, directory);
-    }
     publish(path.join(stagedRuntime, "installation.json"), JSON.stringify({ distribution: distribution.id,
       engine: distribution.engine.id, models: Object.fromEntries(models.map(model => [model.name, model.asset.id])) }) + "\n");
     sync(stagedRuntime);
@@ -335,15 +316,12 @@ async function install(base, signal) {
     publish(path.join(base, "current"), path.basename(activeRuntime) + "\n");
     stagedRuntime = undefined;
     sync(base);
-    if (previous && previous !== activeRuntime) {
-      await drainPreviousService(activeRuntime, signal);
-    }
+    if (previous) await drainService(activeRuntime, signal);
     const keptIds = new Set([distribution.engine.id, ...models.map(model => model.asset.id)]);
     const keptDirs = new Set([path.basename(engine), ...models.map(model => path.basename(model.directory))]);
     reclaimRetired(base, objects, activeRuntime, keptIds, keptDirs);
   } finally {
     if (stagedRuntime) fs.rmSync(stagedRuntime, { recursive: true, force: true });
-    for (const directory of adopted) fs.rmSync(directory, { recursive: true, force: true });
     try { await context.agent?.close(); } finally { await release(); }
   }
 }
@@ -351,7 +329,7 @@ async function install(base, signal) {
 /** Automatic lifecycle setup; no SDK/dev dependency, compiler, service or corpus is started. */
 export async function ensureSemanticRuntime(agentDir = agentDirectory(), signal) {
   signal?.throwIfAborted();
-  if (process.env.SGREP_RUNTIME_DIR) return;
+  if (process.env.METIS_SEMANTIC_RUNTIME_DIR) return;
   const base = path.resolve(agentDir, SEMANTIC_RUNTIME_PATH);
   if (checkedAgents.has(base)) return;
   const unsupported = unsupportedPlatform();
@@ -367,11 +345,11 @@ export async function ensureSemanticRuntime(agentDir = agentDirectory(), signal)
 }
 
 if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
-  const unsupported = process.env.SGREP_RUNTIME_DIR ? undefined : unsupportedPlatform();
+  const unsupported = process.env.METIS_SEMANTIC_RUNTIME_DIR ? undefined : unsupportedPlatform();
   if (unsupported) console.log(`Metis installed; ${unsupported}. Other Metis features remain available.`);
   else {
     await ensureSemanticRuntime();
-    console.log(process.env.SGREP_RUNTIME_DIR ? "Metis semantic uses the existing external runtime override."
+    console.log(process.env.METIS_SEMANTIC_RUNTIME_DIR ? "Metis Semantic uses the configured runtime."
       : "Metis semantic CPU runtime is ready; unchanged model assets are reused.");
   }
 }

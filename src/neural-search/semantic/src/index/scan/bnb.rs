@@ -2,7 +2,7 @@
 //! and ordered FP32 exact verification for every candidate in the ranking union.
 use crate::{
     Result,
-    index::{CorruptRecord, format09},
+    index::{corrupt, format09},
     models::{CODE_EMBEDDING_DIMENSION, blink},
     request,
     source::snapshot::LaneBudget,
@@ -10,7 +10,7 @@ use crate::{
 use std::{
     cmp::Ordering,
     collections::{BinaryHeap, HashSet},
-    io, thread,
+    thread,
 };
 
 pub(super) const TOP_K: usize = 200;
@@ -70,9 +70,7 @@ fn pruned_value(approx: f64, eps: f64, worst: f64) -> Option<f64> {
 }
 
 fn corrupt_non_finite() -> crate::Error {
-    CorruptRecord::wrap(
-        io::Error::new(io::ErrorKind::InvalidData, "non-finite cached vector").into(),
-    )
+    corrupt("non-finite cached vector")
 }
 
 #[inline]
@@ -539,7 +537,7 @@ mod tests {
                 )
                 .unwrap_err();
                 assert!(
-                    err.is::<CorruptRecord>(),
+                    err.is::<crate::index::CorruptRecord>(),
                     "expected CorruptRecord for bad_id={bad_id} lanes={lanes}: {err}"
                 );
             }

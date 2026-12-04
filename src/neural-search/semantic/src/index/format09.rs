@@ -1,7 +1,6 @@
-//! Format09 (`SGREPS09`): columnar vectors, binary inverted index, binary
-//! SourceSnapshot metadata, and 64 KiB Zstd-compressed cold chunk blocks.
+//! Columnar scope index: vectors, inverted terms, source metadata and compressed chunks.
 use super::{
-    CorruptRecord, Metadata, SCOPE_HEADER_BYTES, model_tag, pages, stored_model,
+    Metadata, SCOPE_HEADER_BYTES, corrupt, model_tag, pages, stored_model,
     storage::BudgetFile, writer::HashedOutput,
 };
 use crate::{
@@ -25,7 +24,7 @@ use std::{
     thread,
 };
 
-pub(super) const MAGIC09: &[u8; 8] = b"SGREPS09";
+pub(super) const MAGIC: &[u8; 8] = b"METISIDX";
 pub(super) const CODE_VECTOR_BYTES: usize = CODE_EMBEDDING_DIMENSION * size_of::<f16>();
 pub(super) const TEXT_VECTOR_BYTES: usize = TEXT_EMBEDDING_DIMENSION * size_of::<f16>();
 pub(super) const TEXT_PAYLOAD_BYTES: usize = TEXT_VECTOR_BYTES + size_of::<f32>();
@@ -48,10 +47,6 @@ const BLOCK_CACHE_MAX_BYTES: usize = 512 * 1024;
 const PARALLEL_VECTORS_MIN: usize = 2048;
 const PARALLEL_VECTORS_BATCH: usize = 2048;
 const PARALLEL_EXACT_BLOCKS_MIN: usize = 4;
-
-fn corrupt(message: &str) -> crate::Error {
-    CorruptRecord::wrap(io::Error::new(io::ErrorKind::InvalidData, message).into())
-}
 
 fn invalid_data(message: &str) -> crate::Error {
     io::Error::new(io::ErrorKind::InvalidData, message).into()
@@ -337,8 +332,8 @@ pub(super) struct Format09 {
 
 impl Format09 {
     pub(super) fn parse_header(map: &[u8], query_words: &[String]) -> Result<ParsedHeader> {
-        if map.get(..8) != Some(MAGIC09) || map.len() < SCOPE_HEADER_BYTES + 4 {
-            return Err("old/incomplete scope index".into());
+        if map.get(..8) != Some(MAGIC) || map.len() < SCOPE_HEADER_BYTES + 4 {
+            return Err("invalid scope index header".into());
         }
         if map[112..SCOPE_HEADER_BYTES].iter().any(|&b| b != 0) {
             return Err("invalid format09 reserved header bytes".into());
@@ -670,7 +665,7 @@ impl Format09 {
         lexical: &mut [f64],
     ) -> Result<()> {
         // query_words is strictly ascending, so every document accumulates its
-        // matching terms in the exact same FP64 order as Format08 and cold scans.
+        // matching terms in the exact same FP64 order as cold scans.
         for word in &self.query_words {
             request::check()?;
             let Some(entry) = self.find_term(map, word)? else {
@@ -1726,7 +1721,7 @@ impl Writer09 {
                 return Err("truncated index transaction".into());
             }
             let mut header = [0u8; SCOPE_HEADER_BYTES];
-            header[..8].copy_from_slice(MAGIC09);
+            header[..8].copy_from_slice(MAGIC);
             for (slot, value) in header[8..112].chunks_exact_mut(8).zip(fields) {
                 slot.copy_from_slice(&value.to_le_bytes());
             }
@@ -1759,6 +1754,7 @@ fn write_chunked<W: Write>(output: &mut HashedOutput<W>, bytes: &[u8]) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::CorruptRecord;
     use std::io::Cursor;
 
     fn build_in_memory(
@@ -1804,7 +1800,7 @@ mod tests {
         let fields = writer.write_body(&mut hashed, &metadata)?;
         let (mut backing, body_crc, end) = (hashed.inner, hashed.crc, hashed.position);
         let mut header = [0u8; SCOPE_HEADER_BYTES];
-        header[..8].copy_from_slice(MAGIC09);
+        header[..8].copy_from_slice(MAGIC);
         for (slot, value) in header[8..112].chunks_exact_mut(8).zip(fields) {
             slot.copy_from_slice(&value.to_le_bytes());
         }
@@ -1917,7 +1913,7 @@ mod tests {
             .format
             .score_lexical(&data, parsed.count, avg, &mut scores)?;
 
-        // Compute exact reference BM25 matching corpus.rs & Format08.
+        // Compute exact reference BM25 matching the cold path.
         let mut df = vec![0usize; words.len()];
         for c in &chunks {
             for (wi, w) in words.iter().enumerate() {

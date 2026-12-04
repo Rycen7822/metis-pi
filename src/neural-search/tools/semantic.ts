@@ -138,10 +138,10 @@ function runSemanticCli(root: string, cwd: string, query: string, model: string,
   if (process.platform !== "linux" || process.arch !== "x64") {
     throw new Error("The semantic CPU runtime currently requires Linux x64; no alternate backend is selected.");
   }
-  const runtimeDir = process.env.SGREP_RUNTIME_DIR
-    ? path.resolve(process.env.SGREP_RUNTIME_DIR)
+  const runtimeDir = process.env.METIS_SEMANTIC_RUNTIME_DIR
+    ? path.resolve(process.env.METIS_SEMANTIC_RUNTIME_DIR)
     : fileURLToPath(new URL("../assets/semantic/linux-x64/", import.meta.url));
-  const binary = path.join(runtimeDir, "bin", "sgrep");
+  const binary = path.join(runtimeDir, "bin", "semantic");
   return new Promise((resolve, reject) => {
     const child = spawn(binary, [
       "--shared-service", "--idle-timeout-seconds", String(idleTimeoutSeconds),
@@ -149,7 +149,7 @@ function runSemanticCli(root: string, cwd: string, query: string, model: string,
       "--model", model, "-n", String(limit), "--", query, root,
     ], {
       cwd, detached: true, stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, SGREP_RUNTIME_DIR: runtimeDir, SGREP_CACHE_POLICY_REQUEST: policy,
+      env: { ...process.env, METIS_SEMANTIC_RUNTIME_DIR: runtimeDir, METIS_SEMANTIC_CACHE_POLICY_REQUEST: policy,
         METIS_SEMANTIC_AGENT_DIR: agentDir },
     });
     const output: Buffer[] = [], errors: Buffer[] = [];

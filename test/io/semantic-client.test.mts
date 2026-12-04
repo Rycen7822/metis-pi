@@ -41,8 +41,8 @@ function createFakeRuntime(t: test.TestContext): { runtimeDir: string; binary: s
   const runtimeDir = createTempDir(t, "metis-uds-runtime-");
   const binDir = path.join(runtimeDir, "bin");
   fs.mkdirSync(binDir, { recursive: true });
-  const binary = path.join(binDir, "sgrep");
-  fs.writeFileSync(binary, "fake-sgrep-binary");
+  const binary = path.join(binDir, "semantic");
+  fs.writeFileSync(binary, "fake-semantic-binary");
   return { runtimeDir, binary };
 }
 
@@ -77,7 +77,7 @@ function baseParams(
 ): SemanticRpcParams {
   const env: NodeJS.ProcessEnv = {
     HOME: home,
-    SGREP_RUNTIME_DIR: runtimeDir,
+    METIS_SEMANTIC_RUNTIME_DIR: runtimeDir,
     HF_HUB_OFFLINE: "1",
     ...(overrides.env ?? {}),
   };
@@ -133,7 +133,7 @@ test("identity, variables, runtime resolution, and 64-bit BigInt serialization m
   const rtDir = path.join(base, "runtime-Test123");
   fs.mkdirSync(path.join(rtDir, "bin"), { recursive: true });
   fs.mkdirSync(path.join(rtDir, "parsers"), { recursive: true });
-  const binPath = path.join(rtDir, "bin", "sgrep");
+  const binPath = path.join(rtDir, "bin", "semantic");
   fs.writeFileSync(binPath, "elf-placeholder");
   fs.writeFileSync(path.join(base, "current"), "runtime-Test123\n");
 
@@ -175,24 +175,24 @@ test("identity, variables, runtime resolution, and 64-bit BigInt serialization m
   assert.equal(id.protocol, SEMANTIC_RPC_PROTOCOL);
   assert.deepEqual(Object.keys(id.environment), [...AMBIENT_KEYS]);
   assert.equal(id.environment.HOME, "/home/test");
-  assert.equal(id.environment.SGREP_RUNTIME_DIR, rtDir);
+  assert.equal(id.environment.METIS_SEMANTIC_RUNTIME_DIR, rtDir);
   assert.equal(id.environment.TREE_SITTER_LANGUAGE_PACK_CACHE_DIR, null);
   assert.equal(id.environment.HF_HUB_OFFLINE, "1");
   assert.equal(id.environment.TMPDIR, "");
   assert.equal(id.environment.HF_TOKEN, null);
 
-  // buildRequestVariables resolves relative *_PATH and SGREP_CACHE_DIR against cwd.
+  // buildRequestVariables resolves relative *_PATH and METIS_SEMANTIC_CACHE_DIR against cwd.
   const vars = buildRequestVariables(
-    { SGREP_CACHE_DIR: "rel-cache", SGREP_DIAGNOSTICS_PATH: "diag.json", SGREP_CACHE_MAX_BYTES: "1024" },
+    { METIS_SEMANTIC_CACHE_DIR: "rel-cache", METIS_SEMANTIC_DIAGNOSTICS_PATH: "diag.json", METIS_SEMANTIC_CACHE_MAX_BYTES: "1024" },
     "/work/proj",
     '{"budget_mib":512}',
   );
   assert.deepEqual(Object.keys(vars), [...REQUEST_VARIABLE_KEYS]);
-  assert.equal(vars.SGREP_CACHE_POLICY_REQUEST, '{"budget_mib":512}');
-  assert.equal(vars.SGREP_CACHE_DIR, path.resolve("/work/proj", "rel-cache"));
-  assert.equal(vars.SGREP_DIAGNOSTICS_PATH, path.resolve("/work/proj", "diag.json"));
-  assert.equal(vars.SGREP_CACHE_MAX_BYTES, "1024");
-  assert.equal(vars.SGREP_RETRIEVAL_TRACE_PATH, null);
+  assert.equal(vars.METIS_SEMANTIC_CACHE_POLICY_REQUEST, '{"budget_mib":512}');
+  assert.equal(vars.METIS_SEMANTIC_CACHE_DIR, path.resolve("/work/proj", "rel-cache"));
+  assert.equal(vars.METIS_SEMANTIC_DIAGNOSTICS_PATH, path.resolve("/work/proj", "diag.json"));
+  assert.equal(vars.METIS_SEMANTIC_CACHE_MAX_BYTES, "1024");
+  assert.equal(vars.METIS_SEMANTIC_RETRIEVAL_TRACE_PATH, null);
 
   // serializeSearchRequest preserves exact 64-bit u64 values beyond MAX_SAFE_INTEGER.
   const argv = buildSearchArgv(binPath, "/work/proj", "q", "code", 10, 60, 300);
@@ -236,7 +236,7 @@ test("verifySocketSecurity enforces directory/socket type, uid, and 0700/0600 pe
   assert.equal(verifySocketSecurity(root, fakeLink, euid), false);
 });
 
-test("direct UDS RPC completes handshake, search, diagnostics truncation, and SGREP_SERVICE_INFO_PATH", { skip: !linuxX64 }, async t => {
+test("direct UDS RPC completes handshake, search, diagnostics truncation, and METIS_SEMANTIC_SERVICE_INFO_PATH", { skip: !linuxX64 }, async t => {
   const { runtimeDir, binary } = createFakeRuntime(t);
   let received: Record<string, unknown> | undefined;
   const bigDiag = "x".repeat(DIAGNOSTIC_BYTES + 500) + "\n";
@@ -261,7 +261,7 @@ test("direct UDS RPC completes handshake, search, diagnostics truncation, and SG
 
   const infoFile = "service-info.json";
   const result = await trySemanticRpc(baseParams(home, runtimeDir, {
-    env: { SGREP_SERVICE_INFO_PATH: infoFile },
+    env: { METIS_SEMANTIC_SERVICE_INFO_PATH: infoFile },
   }));
   assert.ok(result);
   assert.equal(result.stdout, expectedStdout);
@@ -320,7 +320,7 @@ test("falls back transparently on missing socket, unsafe permissions, mismatch, 
       if (!decoder.push(chunk, MAX_REQUEST_BYTES)) return;
       socket.end(encodeFrame(JSON.stringify({
         stdout: "",
-        stderr: "sgrep: SERVICE_VERSION_MISMATCH: drain before changing runtime\n",
+        stderr: "semantic: SERVICE_VERSION_MISMATCH: drain before changing runtime\n",
         exit: 2,
         service: null,
       }), MAX_RESPONSE_BYTES));
@@ -336,7 +336,7 @@ test("falls back transparently on missing socket, unsafe permissions, mismatch, 
       if (!decoder.push(chunk, MAX_REQUEST_BYTES)) return;
       socket.end(encodeFrame(JSON.stringify({
         stdout: "",
-        stderr: "sgrep: semantic service is draining; retry after shutdown\n",
+        stderr: "semantic: semantic service is draining; retry after shutdown\n",
         exit: 2,
         service: null,
       }), MAX_RESPONSE_BYTES));
@@ -366,7 +366,7 @@ test("real daemon errors and wire-size caps reject directly without fallback", {
       if (!decoder.push(chunk, MAX_REQUEST_BYTES)) return;
       socket.end(encodeFrame(JSON.stringify({
         stdout: "",
-        stderr: "sgrep: INVALID_POLICY: bad budget\n",
+        stderr: "semantic: INVALID_POLICY: bad budget\n",
         exit: 2,
         service: null,
       }), MAX_RESPONSE_BYTES));
@@ -378,7 +378,7 @@ test("real daemon errors and wire-size caps reject directly without fallback", {
       calledFallback = true;
       return { stdout: "", stderr: "" };
     }),
-    /Semantic CLI failed \(2\): sgrep: INVALID_POLICY: bad budget/,
+    /Semantic CLI failed \(2\): semantic: INVALID_POLICY: bad budget/,
   );
   assert.equal(calledFallback, false);
 
@@ -469,14 +469,14 @@ function discoverInstalledAgentDir(): string | null {
   if (!fs.existsSync(currentFile)) return null;
   const version = fs.readFileSync(currentFile, "utf8").trim();
   const rtDir = path.join(base, version);
-  return fs.existsSync(path.join(rtDir, "bin", "sgrep")) ? agentDir : null;
+  return fs.existsSync(path.join(rtDir, "bin", "semantic")) ? agentDir : null;
 }
 
 function discoverInstalledRuntime(): string | null {
   if (!linuxX64) return null;
-  if (process.env.SGREP_RUNTIME_DIR) {
-    const dir = path.resolve(process.env.SGREP_RUNTIME_DIR);
-    if (fs.existsSync(path.join(dir, "bin", "sgrep"))) return dir;
+  if (process.env.METIS_SEMANTIC_RUNTIME_DIR) {
+    const dir = path.resolve(process.env.METIS_SEMANTIC_RUNTIME_DIR);
+    if (fs.existsSync(path.join(dir, "bin", "semantic"))) return dir;
   }
   const agentDir = discoverInstalledAgentDir();
   if (!agentDir) return null;
@@ -485,9 +485,9 @@ function discoverInstalledRuntime(): string | null {
   return path.join(base, version);
 }
 
-test("integration: direct Node UDS matches live sgrep daemon CLI output byte-for-byte", { skip: !discoverInstalledRuntime() }, async t => {
+test("integration: direct Node UDS matches live semantic daemon CLI output byte-for-byte", { skip: !discoverInstalledRuntime() }, async t => {
   const runtimeDir = discoverInstalledRuntime()!;
-  const binary = path.join(runtimeDir, "bin", "sgrep");
+  const binary = path.join(runtimeDir, "bin", "semantic");
   const home = createTempDir(t, "metis-uds-live-home-");
   const corpus = createTempDir(t, "metis-uds-live-corpus-");
   fs.writeFileSync(path.join(corpus, "auth.ts"), [
@@ -500,7 +500,7 @@ test("integration: direct Node UDS matches live sgrep daemon CLI output byte-for
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     HOME: home,
-    SGREP_RUNTIME_DIR: runtimeDir,
+    METIS_SEMANTIC_RUNTIME_DIR: runtimeDir,
     HF_HUB_OFFLINE: "1",
   };
   if (!env.TREE_SITTER_LANGUAGE_PACK_CACHE_DIR && fs.existsSync(path.join(runtimeDir, "parsers"))) {
@@ -522,7 +522,7 @@ test("integration: direct Node UDS matches live sgrep daemon CLI output byte-for
   ];
   const cli = spawnSync(binary, cliArgs, {
     cwd: corpus,
-    env: { ...env, SGREP_CACHE_POLICY_REQUEST: policy },
+    env: { ...env, METIS_SEMANTIC_CACHE_POLICY_REQUEST: policy },
     encoding: "utf8",
     timeout: 60_000,
   });
@@ -541,7 +541,7 @@ test("integration: direct Node UDS matches live sgrep daemon CLI output byte-for
     signal: new AbortController().signal,
     env,
   });
-  assert.ok(direct !== null, "expected direct UDS hit against live sgrep daemon");
+  assert.ok(direct !== null, "expected direct UDS hit against live semantic daemon");
   assert.equal(direct.stdout, cli.stdout);
   const parsed = JSON.parse(direct.stdout) as { protocol: number; results: Array<{ path: string }> };
   assert.equal(parsed.protocol, 1);
@@ -549,17 +549,17 @@ test("integration: direct Node UDS matches live sgrep daemon CLI output byte-for
   assert.match(parsed.results[0].path, /auth\.ts$/);
 });
 
-test("integration: default launcher path (unset SGREP_RUNTIME_DIR) matches live daemon identity", {
+test("integration: default launcher path (unset METIS_SEMANTIC_RUNTIME_DIR) matches live daemon identity", {
   skip: !discoverInstalledAgentDir(),
 }, async t => {
   const agentDir = discoverInstalledAgentDir()!;
-  const launcher = fileURLToPath(new URL("../../src/neural-search/assets/semantic/linux-x64/bin/sgrep", import.meta.url));
+  const launcher = fileURLToPath(new URL("../../src/neural-search/assets/semantic/linux-x64/bin/semantic", import.meta.url));
   const home = createTempDir(t, "metis-uds-launcher-home-");
   const corpus = createTempDir(t, "metis-uds-launcher-corpus-");
   fs.writeFileSync(path.join(corpus, "router.ts"), "export function dispatchHttpRequest(url: string) { return url.trim(); }\n");
 
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, HF_HUB_OFFLINE: "1" };
-  delete env.SGREP_RUNTIME_DIR;
+  delete env.METIS_SEMANTIC_RUNTIME_DIR;
   delete env.TREE_SITTER_LANGUAGE_PACK_CACHE_DIR;
 
   const euid = process.geteuid!();
@@ -581,7 +581,7 @@ test("integration: default launcher path (unset SGREP_RUNTIME_DIR) matches live 
     "dispatch http request", corpus,
   ], {
     cwd: corpus,
-    env: { ...env, METIS_SEMANTIC_AGENT_DIR: agentDir, SGREP_CACHE_POLICY_REQUEST: policy },
+    env: { ...env, METIS_SEMANTIC_AGENT_DIR: agentDir, METIS_SEMANTIC_CACHE_POLICY_REQUEST: policy },
     encoding: "utf8",
     timeout: 60_000,
   });

@@ -143,9 +143,10 @@ src/neural-search/assets/THIRD_PARTY_NOTICES-win32-x64.txt; standard-library
 notices are in src/neural-search/assets/RUST-STDLIB-NOTICES.html. Provenance, build and maintenance
 boundaries are in src/neural-search/METIS.md and src/neural-search/engine/README.md.
 
-The shared Bekko128 encoder in src/local-embedding/bekko descends from the
-Metis sgrep runtime; copyright (c) 2026 mrmps, MIT License
-(src/pi-session-recall/Bekko-LICENSE). Session Recall's native worker uses
+The Metis Semantic engine and shared Bekko128 encoder include code from
+https://github.com/context-dot-dev/sgrep, copyright (c) 2026 mrmps, MIT License
+(src/neural-search/semantic/LICENSE and src/pi-session-recall/Bekko-LICENSE).
+Session Recall's native worker uses
 SQLite (public domain) and Unum USearch 2.26.6 (LICENSE-APACHE-2.0).
 The locked Rust and native dependency notices are in
 src/pi-session-recall/assets/linux-x64/THIRD_PARTY_NOTICES.txt; the Rust standard

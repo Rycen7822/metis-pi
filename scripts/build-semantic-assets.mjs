@@ -19,11 +19,11 @@ const stagedManifest = path.join(output, "distribution.json");
 if (stagedManifest === activeManifest) throw new Error("The output must not overwrite the active semantic distribution.");
 const previous = JSON.parse(fs.readFileSync(activeManifest, "utf8"));
 const catalog = JSON.parse(fs.readFileSync(path.join(runtime, "assets.json"), "utf8"));
-const env = { ...process.env, SGREP_RUNTIME_DIR: runtime, HF_HUB_OFFLINE: "1" };
+const env = { ...process.env, METIS_SEMANTIC_RUNTIME_DIR: runtime, HF_HUB_OFFLINE: "1" };
 delete env.LD_LIBRARY_PATH;
 delete env.LD_PRELOAD;
 const modelNames = ["bekko128", "blink-code"];
-const check = JSON.parse(execFileSync(path.join(runtime, "bin/sgrep"), ["--check-runtime"], {
+const check = JSON.parse(execFileSync(path.join(runtime, "bin/semantic"), ["--check-runtime"], {
   env, encoding: "utf8", timeout: 120_000,
 }));
 if (check.runtime_check !== 1 || !Array.isArray(check.models) || !isDeepStrictEqual([...check.models].sort(), modelNames)) {
@@ -57,7 +57,10 @@ async function archive(name, directory, files, notices = []) {
   return { id: `${name}-${sha256}`, url: `${download}/${filename}`, bytes: fs.statSync(target).size, sha256 };
 }
 
-const engineFiles = inventory(runtime, ["bin", "parsers", "notices"]);
+const engineFiles = inventory(runtime, ["bin/semantic", "parsers", "notices"]);
+if (!Object.hasOwn(engineFiles, "notices/semantic-upstream-LICENSE")) {
+  throw new Error("Stage the upstream license as notices/semantic-upstream-LICENSE.");
+}
 const engine = { ...await archive("engine-linux-x64", runtime, engineFiles), files: engineFiles };
 const models = {};
 for (const name of modelNames) {

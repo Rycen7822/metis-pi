@@ -40,7 +40,10 @@ text(await tools.neural_search({
 
 `limit` 默认 5，结果一次返回，最多 100 条。结果含相对 `root` 的路径、行范围、评分与原文。文本输出超过 50,000 字节时标记 `outputTruncated`；JSON 超过 16 MiB 时请求失败。`timeoutSeconds` 含排队和初始化，默认 1,800，范围 1–3,600；取消作用于本次请求，共享服务继续运行。
 
-Linux x64、glibc ≥ 2.39 时，安装或更新 Metis 可自动准备预编译运行包；安装钩子被跳过时，首次查询会尝试准备。`SGREP_RUNTIME_DIR` 可指定可信的独立运行包。模型资产可跨项目复用，源文件仅在本机参与检索。切换代码模型后的第一次检索重建不兼容的旧索引；Bekko128 的文档资产和兼容索引仍可复用。旧共享进程如正在运行，应先按[服务文档](../../src/neural-search/semantic/README.md#cli-and-shared-service)正常排空。
+Linux x64、glibc ≥ 2.39 时，安装或更新 Metis 会自动准备 `semantic` 的预编译运行包；跳过安装钩子时，首次查询会尝试准备。
+`METIS_SEMANTIC_RUNTIME_DIR` 可指定可信的独立运行包，其中入口为 `bin/semantic`。模型资产可跨项目复用，源文件仅在本机参与检索。
+语义索引保存在 `${XDG_CACHE_HOME:-$HOME/.cache}/metis-semantic/`，首次查询按需构建。手动更换运行包前，
+按[服务文档](../../src/neural-search/semantic/README.md#cli-and-shared-service)排空共享服务。
 
 `[neuralSearch.semantic].cacheBudgetMiB` 可取 256、512 或 1024（默认 512 MiB），仅限制同一用户下共享的磁盘缓存；内存占用由服务运行时管理。索引超出磁盘预算时仍可以流式计算。`idleTimeoutSeconds` 默认 300，范围 1–86,400；两项均在下一次语义请求读取。服务管理见 [引擎文档](../../src/neural-search/semantic/README.md#cli-and-shared-service)。
 

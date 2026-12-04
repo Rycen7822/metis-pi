@@ -67,9 +67,9 @@ fn owned(name: &str) -> bool {
         .strip_suffix(".bin")
         .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
     index
-        || (name.starts_with("sgrep-index-") && name.ends_with(".tmp"))
+        || (name.starts_with("semantic-index-") && name.ends_with(".tmp"))
         || (name.starts_with("retired-") && name.ends_with(".bin"))
-        || name == ".sgrep-index.lock"
+        || name == ".semantic-index.lock"
 }
 fn supported(file: &File) -> io::Result<()> {
     let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
@@ -132,17 +132,19 @@ pub struct IndexCache {
     selection: Option<policy::Selection>,
 }
 impl IndexCache {
-    /// The ledger is fixed under HOME, not --cache-dir, SGREP_CACHE_DIR or XDG.
+    /// The ledger is fixed under HOME, not --cache-dir, METIS_SEMANTIC_CACHE_DIR or XDG.
     /// Tests use a disposable HOME; changing corpus roots never creates credits.
     pub fn new(directory: Option<&Path>) -> Result<Option<Self>> {
-        let max_bytes = crate::request::var("SGREP_CACHE_MAX_BYTES")
+        let max_bytes = crate::request::var("METIS_SEMANTIC_CACHE_MAX_BYTES")
             .ok()
             .map(|v| v.parse::<u64>())
             .transpose()
-            .map_err(|_| "SGREP_CACHE_MAX_BYTES must be a non-negative integer")?
+            .map_err(|_| "METIS_SEMANTIC_CACHE_MAX_BYTES must be a non-negative integer")?
             .unwrap_or(MAX_BYTES);
         if max_bytes > MAX_BYTES {
-            return Err("SGREP_CACHE_MAX_BYTES must not exceed 1073741824 (1024MiB)".into());
+            return Err(
+                "METIS_SEMANTIC_CACHE_MAX_BYTES must not exceed 1073741824 (1024MiB)".into(),
+            );
         }
         let selection = policy::Selection::from_env()?;
         let Some(home) = crate::request::var_os("HOME").map(PathBuf::from) else {
@@ -150,14 +152,15 @@ impl IndexCache {
         };
         let directory = directory
             .map(|p| p.join("index"))
-            .or_else(|| crate::request::var_os("SGREP_CACHE_DIR").map(PathBuf::from))
+            .or_else(|| crate::request::var_os("METIS_SEMANTIC_CACHE_DIR").map(PathBuf::from))
             .or_else(|| {
-                crate::request::var_os("XDG_CACHE_HOME").map(|p| PathBuf::from(p).join("sgrep"))
+                crate::request::var_os("XDG_CACHE_HOME")
+                    .map(|p| PathBuf::from(p).join("metis-semantic"))
             })
-            .unwrap_or_else(|| home.join(".cache/sgrep"));
+            .unwrap_or_else(|| home.join(".cache/metis-semantic"));
         Ok(Some(Self {
             directory,
-            ledger: home.join(".cache/sgrep-cpu-quota"),
+            ledger: home.join(".cache/metis-semantic-quota"),
             max_bytes,
             selection,
         }))
@@ -335,7 +338,7 @@ impl IndexCache {
             File::open(&self.ledger)?.sync_all()?;
         }
         let file = tempfile::Builder::new()
-            .prefix("sgrep-index-")
+            .prefix("semantic-index-")
             .suffix(".tmp")
             .tempfile_in(&root)?;
         supported(file.as_file())?;
@@ -1029,7 +1032,7 @@ impl Drop for BudgetFile {
             Ok(_) => true,
             Err(error) => {
                 crate::request::diagnostic(format_args!(
-                    "sgrep: writer reservation cleanup failed: {error}"
+                    "semantic: writer reservation cleanup failed: {error}"
                 ));
                 false
             }
@@ -1039,12 +1042,12 @@ impl Drop for BudgetFile {
             if let Err(error) = std::fs::remove_file(&self.temp) {
                 if error.kind() != io::ErrorKind::NotFound {
                     crate::request::diagnostic(format_args!(
-                        "sgrep: cache writer cleanup failed: {error}"
+                        "semantic: cache writer cleanup failed: {error}"
                     ));
                 }
             }
         }
-        if let Some(path) = crate::request::var_os("SGREP_CACHE_DIAGNOSTICS_PATH") {
+        if let Some(path) = crate::request::var_os("METIS_SEMANTIC_CACHE_DIAGNOSTICS_PATH") {
             let state = policy::Locked::open(&self.ledger)
                 .ok()
                 .map(|p| p.state.clone());
@@ -1057,7 +1060,7 @@ impl Drop for BudgetFile {
                 "cache_budget_generation":state.as_ref().map(|p|p.generation)});
             if let Err(error) = std::fs::write(path, format!("{data}\n")) {
                 crate::request::diagnostic(format_args!(
-                    "sgrep: requested cache diagnostics failed: {error}"
+                    "semantic: requested cache diagnostics failed: {error}"
                 ));
             }
         }

@@ -1,19 +1,15 @@
-//! Prepared assets only: acquisition/verification is separate from corpus quota.
-//! The installed catalog is trusted like the runtime binary, never fetched from
-//! the model server. A runtime/catalog identifies one immutable artifact set.
+//! Verifies prepared local assets against the runtime's pinned catalog.
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::io::{BufReader, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::ModelKind;
-use crate::{Result, digest::Sha256, request::offline_assets};
-mod temporary;
-use temporary::Temporary;
+use crate::{Result, digest::Sha256};
 
 impl ModelKind {
     pub(crate) fn asset_name(self) -> &'static str {
@@ -37,19 +33,15 @@ impl ModelKind {
 }
 
 pub struct Assets {
-    models: PathBuf,
     runtime: PathBuf,
     catalog: OnceCell<Result<Catalog>>,
     resolved: [OnceCell<Result<PreparedLocation>>; 2],
-    _temporary: Option<Temporary>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Catalog {
     format_version: u32,
-    repository: Option<String>,
-    revision: Option<String>,
     models: BTreeMap<String, ModelAssets>,
 }
 
@@ -148,27 +140,7 @@ impl Catalog {
             return Err("ARTIFACT_MISMATCH: oversized asset catalog".into());
         }
         let catalog: Self = serde_json::from_reader(BufReader::new(file))?;
-        // V1 names immutable Hub assets; V2 is a complete local bundle, never a fictitious remote repository.
-        let valid_source = match (
-            catalog.format_version,
-            &catalog.repository,
-            &catalog.revision,
-        ) {
-            (2, None, None) => true,
-            (1, Some(repository), Some(revision)) => {
-                let parts: Vec<_> = repository.split('/').collect();
-                hex(revision, 40)
-                    && parts.len() == 2
-                    && parts
-                        .iter()
-                        .all(|p| !p.is_empty() && *p != "." && *p != "..")
-                    && repository
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
-            }
-            _ => false,
-        };
-        if !valid_source || catalog.models.len() != 2 {
+        if catalog.format_version != 2 || catalog.models.len() != 2 {
             return Err("ARTIFACT_MISMATCH: invalid prepared-asset catalog".into());
         }
         for model in [ModelKind::Text, ModelKind::Code] {
@@ -178,9 +150,7 @@ impl Catalog {
                 .get(model.asset_name())
                 .ok_or("ARTIFACT_MISMATCH: missing model catalog entry")?;
             if !hex(&entry.revision, 40)
-                || entry.directory.as_ref().is_some_and(|directory| {
-                    catalog.format_version != 2 || !directory.is_absolute()
-                })
+                || entry.directory.as_ref().is_some_and(|path| !path.is_absolute())
                 || entry.files.len() != files.len()
                 || files.iter().any(|file| !entry.files.contains_key(*file))
                 || entry
@@ -196,52 +166,35 @@ impl Catalog {
 }
 
 impl Assets {
-    pub fn new(directory: Option<&Path>, refresh: bool) -> Result<Self> {
-        if refresh && offline_assets() {
-            return Err("--fresh-assets requires downloads; unset HF_HUB_OFFLINE first".into());
-        }
-        let runtime = if let Some(root) = std::env::var_os("SGREP_RUNTIME_DIR") {
-            PathBuf::from(root)
-        } else {
-            std::env::current_exe()?
+    pub fn new(parser_cache: Option<&Path>) -> Result<Self> {
+        let runtime = match std::env::var_os("METIS_SEMANTIC_RUNTIME_DIR") {
+            Some(directory) => PathBuf::from(directory),
+            None => std::env::current_exe()?
                 .parent()
                 .and_then(Path::parent)
                 .ok_or("could not locate runtime directory")?
-                .to_path_buf()
+                .to_path_buf(),
         };
-        // Fresh acquisition has its own model AND parser namespace and never
-        // repairs or mutates the caller's normal installed/cache assets.
-        let temporary = refresh
-            .then(|| Temporary::new(&std::env::temp_dir(), "sgrep-refresh"))
-            .transpose()?;
-        let directory = temporary.as_ref().map(|t| t.path()).or(directory);
-        if let Some(directory) = directory {
+        if let Some(directory) = parser_cache {
             tree_sitter_language_pack::configure(&tree_sitter_language_pack::PackConfig {
                 cache_dir: Some(directory.to_path_buf()),
                 ..Default::default()
             })?;
         }
-        let models = directory
-            .map(|d| d.join("models"))
-            .unwrap_or_else(|| runtime.join("models"));
-        Ok(Self {
-            models,
+        Ok(Self::from_runtime(runtime))
+    }
+
+    fn from_runtime(runtime: PathBuf) -> Self {
+        Self {
             runtime,
             catalog: OnceCell::new(),
             resolved: std::array::from_fn(|_| OnceCell::new()),
-            _temporary: temporary,
-        })
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn for_runtime_test(runtime: &Path) -> Self {
-        Self {
-            models: runtime.join("models"),
-            runtime: runtime.to_path_buf(),
-            catalog: OnceCell::new(),
-            resolved: std::array::from_fn(|_| OnceCell::new()),
-            _temporary: None,
-        }
+        Self::from_runtime(runtime.to_path_buf())
     }
 
     fn catalog(&self) -> Result<&Catalog> {
@@ -271,86 +224,13 @@ impl Assets {
     }
 
     fn resolve(&self, model: &str) -> Result<PreparedLocation> {
-        let catalog = self.catalog()?;
-        if catalog.format_version == 2 && self._temporary.is_some() {
-            return Err("--fresh-assets is unavailable for a local bundle; reinstall its prepared runtime instead".into());
-        }
-        let assets = &catalog.models[model];
-        // V2 may share immutable installed weights across engine generations.
-        let directory = if catalog.format_version == 2 {
-            assets
-                .directory
-                .clone()
-                .unwrap_or_else(|| self.runtime.join("models").join(model))
-        } else {
-            self.models.join(model)
-        };
-        let model_root = directory.parent().ok_or("invalid model directory")?;
-        Temporary::reap(model_root, &format!("sgrep-assets-{model}"))?;
-        if verified(&directory, assets)? {
-            return PreparedLocation::open(&directory, &assets.revision);
-        }
-        let (repository, revision) = match (&catalog.repository, &catalog.revision) {
-            (Some(repository), Some(revision)) => (repository, revision),
-            _ => return Err(format!(
-                "ASSET_MISSING_OR_CORRUPT: bundled {model} is incomplete or damaged; reinstall the prepared runtime. \
-                 Local bundles do not download assets or support --fresh-assets"
-            ).into()),
-        };
-        if offline_assets() {
+        let assets = &self.catalog()?.models[model];
+        let directory = assets.directory.clone().unwrap_or_else(|| self.runtime.join("models").join(model));
+        if !verified(&directory, assets)? {
             return Err(format!(
-                "ASSET_MISSING_OR_CORRUPT: prepared {model} at {} is not cached or failed integrity verification; \
-                 offline acquisition is disabled", directory.display()
+                "ASSET_MISSING_OR_CORRUPT: prepared {model} failed verification; reinstall the Semantic runtime"
             ).into());
         }
-        fs::create_dir_all(&self.models)?;
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(self.models.join(format!(".{model}.assets.lock")))?;
-        lock.lock()?;
-        if verified(&directory, assets)? {
-            return PreparedLocation::open(&directory, &assets.revision);
-        }
-        fs::create_dir_all(&directory)?;
-        // A private Hub cache guarantees real fresh acquisition, avoids trusting
-        // a damaged shared blob and is removed on every ordinary error path.
-        let transaction = Temporary::new(&self.models, &format!("sgrep-assets-{model}"))?;
-        let api = hf_hub::api::sync::ApiBuilder::from_env()
-            .with_cache_dir(transaction.path().join("hub"))
-            .with_progress(false)
-            .build()?;
-        let repository = api.repo(hf_hub::Repo::with_revision(
-            repository.clone(),
-            hf_hub::RepoType::Model,
-            revision.clone(),
-        ));
-        // Each name always has the same pinned content in this runtime catalog.
-        // Repair by atomic FILE replacement, never truncate a live mapped inode.
-        // The manifest and verification receipt are published last.
-        for name in assets
-            .files
-            .keys()
-            .map(String::as_str)
-            .filter(|n| *n != "manifest.json")
-            .chain(std::iter::once("manifest.json"))
-        {
-            let asset = &assets.files[name];
-            if file_matches(&directory.join(name), asset)? {
-                continue;
-            }
-            let downloaded = repository.download(&format!("{model}/{name}"))?;
-            publish(&downloaded, &directory.join(name), asset)?;
-        }
-        if !verified(&directory, assets)? {
-            return Err(
-                "ARTIFACT_MISMATCH: prepared assets failed integrity verification after download"
-                    .into(),
-            );
-        }
-        File::open(&directory)?.sync_all()?;
         PreparedLocation::open(&directory, &assets.revision)
     }
 }
@@ -390,44 +270,27 @@ fn snapshot(directory: &Path, assets: &ModelAssets) -> Result<Option<Receipt>> {
     }))
 }
 
-#[derive(PartialEq, Eq)]
-enum Payload {
-    Verified,
-    Mismatch,
-    Oversized,
-}
-
-fn verify_payload(mut input: impl Read, mut output: impl Write, asset: &Asset) -> Result<Payload> {
+fn file_matches(path: &Path, asset: &Asset) -> Result<bool> {
+    if identity(path, asset)?.is_none() {
+        return Ok(false);
+    }
+    let mut file = File::open(path)?;
     let mut digest = Sha256::new();
     let mut buffer = [0_u8; 64 << 10];
     let mut bytes = 0;
     loop {
-        let count = input.read(&mut buffer)?;
+        let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
         }
         bytes += count as u64;
         if bytes > asset.bytes {
-            return Ok(Payload::Oversized);
+            return Ok(false);
         }
         digest.update(&buffer[..count]);
-        output.write_all(&buffer[..count])?;
     }
-    let checksum: String = digest
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    Ok(if bytes == asset.bytes && checksum == asset.sha256 {
-        Payload::Verified
-    } else {
-        Payload::Mismatch
-    })
-}
-
-fn file_matches(path: &Path, asset: &Asset) -> Result<bool> {
-    Ok(identity(path, asset)?.is_some()
-        && verify_payload(File::open(path)?, std::io::sink(), asset)? == Payload::Verified)
+    let checksum: String = digest.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(bytes == asset.bytes && checksum == asset.sha256)
 }
 
 fn verified(directory: &Path, assets: &ModelAssets) -> Result<bool> {
@@ -477,25 +340,5 @@ fn write_receipt(directory: &Path, receipt: &Receipt) -> Result<()> {
     temporary.as_file().sync_all()?;
     temporary.persist(directory.join(".verified.json"))?;
     File::open(directory)?.sync_all()?;
-    Ok(())
-}
-
-fn publish(source: &Path, target: &Path, asset: &Asset) -> Result<()> {
-    let input = File::open(source)?;
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".download-")
-        .tempfile_in(target.parent().ok_or("asset target has no parent")?)?;
-    match verify_payload(input, &mut temporary, asset)? {
-        Payload::Verified => {}
-        Payload::Mismatch => {
-            return Err("ARTIFACT_MISMATCH: downloaded asset failed integrity verification".into());
-        }
-        Payload::Oversized => return Err("ARTIFACT_MISMATCH: oversized downloaded asset".into()),
-    }
-    temporary
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(0o444))?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(target)?;
     Ok(())
 }

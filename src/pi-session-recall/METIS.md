@@ -8,7 +8,8 @@ Metis loads this `.ts` source through `extensions/session-recall.ts`; references
 
 - Queries use the host ModelRegistry/ModelRuntime `streamSimple`: Pi owns provider, request-time auth, endpoint/env/headers, virtual routing and transport. No second auth snapshot or forced Codex transport; schema uses the root `typebox` peer, not the old `@sinclair/typebox` alias.
 - Each query rereads global `[sessionRecall].queryModel`: default follows session, a registered provider/model selects another; absent TOML uses defaults. Preserve native runtime/TOML boundaries when updating.
-- Hybrid search uses a separate native worker and private disposable FTS5/FP16 index. It never uses the provider, sgrep, or raw tool bodies. Every returned excerpt is checked against JSONL.
+- Hybrid search uses a separate native worker and private disposable FTS5/FP16 index.
+  It never uses the provider, the Semantic daemon, or raw tool bodies. Every returned excerpt is checked against JSONL.
 - Opt-in enhanced search adds a lazy, cascading Potion vector table to the same bounded SQLite cache; existing v4 cores do not migrate.
   Frozen exact shortlist views share one SQLite snapshot. Only their bounded center text reaches the bundled offline scorer.
   After scoring, the worker verifies the original root and every chosen byte span again; success never uses an older source binding.

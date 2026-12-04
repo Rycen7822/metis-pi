@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { loadZvec } from './zvec.mjs';
-import { loadSgrep } from './sgrep.mjs';
+import { loadRepoQaCoSqa } from './repoqa-cosqa.mjs';
 import { PROJECT } from './workspace.mjs';
 export const COUNTS = {semble: 1251, sweqa: 20, quarry: 20, beir: 20, duretrieval: 10, repoqa: 600, cosqa: 500};
 export const digest = value => createHash('sha256').update(value).digest('hex');
@@ -21,7 +21,7 @@ function semble() {
 }
 
 export async function load() {
-  const tasks = [...semble(), ...await loadZvec(), ...loadSgrep(digest)];
+  const tasks = [...semble(), ...await loadZvec(), ...loadRepoQaCoSqa(digest)];
   const seen = new Set();
   const scopes = new Map();
   for (const t of tasks) {

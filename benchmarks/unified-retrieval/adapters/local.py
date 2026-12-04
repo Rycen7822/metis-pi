@@ -43,8 +43,8 @@ def location(root, relative, start, end, text):
 def metis(root, kind):
     binary = Path(os.environ["METIS_BIN"]).resolve(strict=True)
     runtime = Path(os.environ["METIS_RUNTIME"]).resolve(strict=True)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("SGREP_") and k not in {"LD_LIBRARY_PATH", "LD_PRELOAD"}}
-    env.update(SGREP_RUNTIME_DIR=str(runtime), TREE_SITTER_LANGUAGE_PACK_CACHE_DIR=str(runtime / "parsers"), TSLP_OFFLINE="1")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("METIS_SEMANTIC_") and k not in {"LD_LIBRARY_PATH", "LD_PRELOAD"}}
+    env.update(METIS_SEMANTIC_RUNTIME_DIR=str(runtime), TREE_SITTER_LANGUAGE_PACK_CACHE_DIR=str(runtime / "parsers"), TSLP_OFFLINE="1")
 
     def search(query, limit):
         cmd = [binary, "--shared-service", "--json", "--metis-protocol", "1", "--model", kind, "-n", str(limit)]
@@ -52,12 +52,12 @@ def metis(root, kind):
         proc = subprocess.run(cmd, cwd=root, env=env, capture_output=True, timeout=900)
         if proc.returncode:
             message = proc.stderr.decode(errors="replace").strip()
-            if proc.returncode == 2 and message == "sgrep: query has no searchable words":
+            if proc.returncode == 2 and message == "semantic: query has no searchable words":
                 return {"rejected":message}
-            raise RuntimeError(f"sgrep exit {proc.returncode}: {message[-900:]}")
+            raise RuntimeError(f"semantic exit {proc.returncode}: {message[-900:]}")
         result = json.loads(proc.stdout)
         if result["protocol"] != 1:
-            raise ValueError("wrong sgrep JSON protocol")
+            raise ValueError("wrong semantic JSON protocol")
         return {"hits":[location(root, h["path"], h["start"], h["end"], h["content"]) for h in result["results"]]}
     try:
         yield search

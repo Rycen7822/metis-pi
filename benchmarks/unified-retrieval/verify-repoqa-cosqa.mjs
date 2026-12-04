@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { load } from './catalog.mjs';
 import { validateHits } from './protocol.mjs';
-import { retrievalLimit } from './sgrep.mjs';
+import { retrievalLimit } from './repoqa-cosqa.mjs';
 import { score, summarize } from './scoring.mjs';
 import { checkSources } from './workspace.mjs';
 

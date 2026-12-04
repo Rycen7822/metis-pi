@@ -2,8 +2,7 @@
 //! Reuses immutable inode leases and CRC-verified mmaps across warm hits while
 //! dropping leases immediately on policy changes, downgrades, replacement or teardown.
 use super::{
-    IndexFormat, LegacyIndex, MAGIC, Metadata, OpenTimings, ScopeIndex, artifact, format09,
-    lexical, pages,
+    Metadata, OpenTimings, ScopeIndex, artifact, format09, pages,
     storage::{IndexCache, IndexLease},
 };
 use crate::{
@@ -13,7 +12,6 @@ use crate::{
 };
 use memmap2::Mmap;
 use std::{
-    collections::BTreeMap,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{
@@ -77,7 +75,7 @@ impl PolicyContext {
         let ledger = cache.ledger().to_path_buf();
         let budget_stamp = PathStamp::capture(&ledger.join("budget.json"))?;
         let roots_stamp = PathStamp::capture(&ledger.join("roots.json"))?;
-        let policy_request = crate::request::var("SGREP_CACHE_POLICY_REQUEST").ok();
+        let policy_request = crate::request::var("METIS_SEMANTIC_CACHE_POLICY_REQUEST").ok();
         Ok(Some(Self {
             ledger,
             budget_stamp,
@@ -97,15 +95,6 @@ impl PolicyContext {
     }
 }
 
-#[derive(Clone, Copy)]
-enum VerifiedKind {
-    V09,
-    Format08 {
-        record_table: usize,
-        term_table: usize,
-    },
-}
-
 #[derive(Clone)]
 pub(super) struct VerifiedHandle {
     map: MappedLease,
@@ -115,7 +104,6 @@ pub(super) struct VerifiedHandle {
     choice: ModelChoice,
     count: usize,
     total_length: usize,
-    kind: VerifiedKind,
 }
 
 impl VerifiedHandle {
@@ -123,18 +111,6 @@ impl VerifiedHandle {
         if index.map.len() > MAX_CACHED_MAPPED_BYTES {
             return None;
         }
-        let kind = match &index.format {
-            IndexFormat::V09(_) => VerifiedKind::V09,
-            IndexFormat::Legacy(legacy)
-                if legacy.terms == 0 && index.map.get(..8) == Some(MAGIC) =>
-            {
-                VerifiedKind::Format08 {
-                    record_table: legacy.record_table,
-                    term_table: legacy.term_table,
-                }
-            }
-            IndexFormat::Legacy(_) => return None,
-        };
         Some(Self {
             map: index.map.clone(),
             metadata: index.metadata.clone(),
@@ -143,7 +119,6 @@ impl VerifiedHandle {
             choice,
             count: index.count,
             total_length: index.total_length,
-            kind,
         })
     }
 
@@ -158,61 +133,31 @@ impl VerifiedHandle {
         choice: ModelChoice,
         query_words: &[String],
         file_stamp: FileStamp,
-    ) -> Result<(Option<ScopeIndex>, bool)> {
+    ) -> Result<Option<ScopeIndex>> {
         let started = std::time::Instant::now();
-        if self.choice != choice
-            || self.metadata.source_snapshot.scope != scope.as_os_str().as_bytes()
-        {
-            return Ok((None, true));
+        if self.choice != choice || self.metadata.source_snapshot.scope != scope.as_os_str().as_bytes() {
+            return Ok(None);
         }
         let selected = choice.resolve(self.metadata.prose_only);
         let expected_artifact = artifact(assets, self.model)?;
         if self.model != selected || self.metadata.artifact != expected_artifact {
-            return Ok((None, true));
+            return Ok(None);
         }
-        let format = match self.kind {
-            VerifiedKind::V09 => {
-                let parsed = format09::Format09::parse_header(&self.map, query_words)?;
-                IndexFormat::V09(parsed.format)
-            }
-            VerifiedKind::Format08 {
-                record_table,
-                term_table,
-            } => {
-                let query_df: BTreeMap<_, usize> =
-                    query_words.iter().cloned().map(|word| (word, 0)).collect();
-                let Some(scratch) =
-                    lexical::Scratch::admit(self.count, self.total_length, &query_df)
-                else {
-                    return Ok((None, false));
-                };
-                IndexFormat::Legacy(LegacyIndex {
-                    record_table,
-                    term_table,
-                    terms: 0,
-                    query_idf: BTreeMap::new(),
-                    fused_terms: Some((query_df.into_keys().collect(), scratch)),
-                })
-            }
-        };
-        Ok((
-            Some(ScopeIndex {
-                timings: OpenTimings {
-                    read_crc_us: started.elapsed().as_micros(),
-                    metadata_passes: 1,
-                    ..OpenTimings::default()
-                },
-                map: self.map.clone(),
-                metadata: self.metadata.clone(),
-                snapshot_gen: self.snapshot_gen,
-                file_stamp,
-                model: self.model,
-                count: self.count,
-                total_length: self.total_length,
-                format,
-            }),
-            false,
-        ))
+        let parsed = format09::Format09::parse_header(&self.map, query_words)?;
+        Ok(Some(ScopeIndex {
+            timings: OpenTimings {
+                read_crc_us: started.elapsed().as_micros(),
+                ..OpenTimings::default()
+            },
+            map: self.map.clone(),
+            metadata: self.metadata.clone(),
+            snapshot_gen: self.snapshot_gen,
+            file_stamp,
+            model: self.model,
+            count: self.count,
+            total_length: self.total_length,
+            format: parsed.format,
+        }))
     }
 }
 
@@ -365,9 +310,8 @@ impl VerifiedHandleCache {
         let Some((handle, file_stamp)) = candidate else {
             return Ok(None);
         };
-        let (reopened, should_evict) =
-            handle.reopen(scope, assets, choice, query_words, file_stamp)?;
-        if should_evict {
+        let reopened = handle.reopen(scope, assets, choice, query_words, file_stamp)?;
+        if reopened.is_none() {
             self.evict_target(target);
         }
         Ok(reopened)
@@ -453,7 +397,7 @@ mod tests {
         source::snapshot::{LaneBudget, SourceSnapshot},
     };
     use half::f16;
-    use std::{fs, time::Duration};
+    use std::{collections::BTreeMap, fs, time::Duration};
 
     fn setup_runtime(runtime_dir: &Path) -> Result<()> {
         let model_dir = runtime_dir.join("models/blink-code");
@@ -572,14 +516,17 @@ mod tests {
         let p512 = policy_json(&budget_toml, 512)?;
         let mut vars = BTreeMap::new();
         vars.insert("HOME".into(), Some(home.to_string_lossy().into_owned()));
-        vars.insert("SGREP_CACHE_POLICY_REQUEST".into(), Some(p512.clone()));
+        vars.insert(
+            "METIS_SEMANTIC_CACHE_POLICY_REQUEST".into(),
+            Some(p512.clone()),
+        );
         let ctx512 = Arc::new(request::Context {
             vars,
             control: Arc::new(request::Control::new(Duration::from_secs(30))),
         });
 
         let handles = VerifiedHandleCache::default();
-        let ledger = home.join(".cache/sgrep-cpu-quota");
+        let ledger = home.join(".cache/metis-semantic-quota");
         let target = request::enter(ctx512, || -> Result<PathBuf> {
             let cache = IndexCache::new(Some(&cache_dir))?.expect("cache");
             let assets = Assets::for_runtime_test(&runtime);
@@ -623,7 +570,10 @@ mod tests {
         let p256 = policy_json(&budget_toml, 256)?;
         let mut vars256 = BTreeMap::new();
         vars256.insert("HOME".into(), Some(home.to_string_lossy().into_owned()));
-        vars256.insert("SGREP_CACHE_POLICY_REQUEST".into(), Some(p256.clone()));
+        vars256.insert(
+            "METIS_SEMANTIC_CACHE_POLICY_REQUEST".into(),
+            Some(p256.clone()),
+        );
         let ctx256 = Arc::new(request::Context {
             vars: vars256,
             control: Arc::new(request::Control::new(Duration::from_secs(30))),
@@ -687,7 +637,7 @@ mod tests {
             control: Arc::new(request::Control::new(Duration::from_secs(30))),
         });
         let handles = VerifiedHandleCache::default();
-        let ledger = home.join(".cache/sgrep-cpu-quota");
+        let ledger = home.join(".cache/metis-semantic-quota");
         request::enter(ctx, || -> Result<()> {
             let cache = IndexCache::new(Some(&cache_dir))?.expect("cache");
             let assets = Assets::for_runtime_test(&runtime);

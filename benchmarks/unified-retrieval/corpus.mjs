@@ -4,7 +4,7 @@ import { digest, json, scopeKey } from './catalog.mjs';
 import { DATA, PINS } from './workspace.mjs';
 import { python } from './python.mjs';
 import { prepareDocuments } from './zvec.mjs';
-import { isSgrepRetrieval } from './sgrep.mjs';
+import { isRepoQaCoSqa } from './repoqa-cosqa.mjs';
 import { PILOT_SUITES } from '../../references/zvec-grep/benchmarks/zg-retrieval/expansion/config.mjs';
 
 const helper = (op,path,data) => python('snapshot.py',[op,path],data);
@@ -19,7 +19,7 @@ export function observeRepoQa(path,batch) {
 const corpusDir = t => join(DATA, 'corpora', t.suite, digest(scopeKey(t)).slice(0,24));
 export const fingerprint = path => JSON.parse(helper('hash', path));
 function expected(t) {
-  const source=t.suite==='semble'?'semble':isSgrepRetrieval(t.suite)?'sgrep':'zvec-grep';
+  const source=t.suite==='semble'?'semble':isRepoQaCoSqa(t.suite)?'sgrep':'zvec-grep';
   return {suite:t.suite,scope:t.scope,corpus:t.corpus,sourceVersion:PINS[source],policy:1};
 }
 
@@ -44,7 +44,7 @@ export async function prepare(t, fetch) {
       const extension = t.suite==='quarry'? PILOT_SUITES.quarry.fileExtensions[t.language] : undefined;
       helper('export',source,{suite:t.suite,corpus:t.corpus,fetch,extension});
     } else if (t.corpus.type === 'sgrep-snapshot') {
-      helper('sgrep-export',source,{suite:t.suite,scope:t.scope,corpus:t.corpus,fetch});
+      helper('repoqa-cosqa',source,{suite:t.suite,scope:t.scope,corpus:t.corpus,fetch});
     } else {
       if (!fetch) throw new Error('Document materialization needs --fetch for '+scopeKey(t));
       const staging = join(tmp,'download');

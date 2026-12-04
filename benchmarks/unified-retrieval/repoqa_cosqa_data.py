@@ -38,7 +38,7 @@ def asset(name, fetch):
     path = CACHE / name
     if not path.is_file():
         if not fetch:
-            raise FileNotFoundError(f"{name}: use prepare --fetch, or run sgrep_data.py --fetch")
+            raise FileNotFoundError(f"{name}: use prepare --fetch, or run repoqa_cosqa_data.py --fetch")
         CACHE.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=CACHE, delete=False) as out:
             tmp = Path(out.name)

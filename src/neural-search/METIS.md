@@ -30,7 +30,9 @@ Root TOML is the sole default source. Scoped factories capture scan policy and w
 
 - One deferred action/params/describe tool and a short `metis_neural_search` directory. Discovery never auto-activates each turn; native tool_search enables direct use, codemode optional. `mentions` independently controls editor completion; historical tool-name rendering does not register aliases. Disable standalone `@ff-labs/pi-fff`.
 - Global `[neuralSearch]` only, no legacy JSON/env/flags/name overrides. Default DB directories are `<agentDir>/metis/neural-search/{frecency,history}`; never import/move/delete editor/plugin DBs. Explicit paths are honored, access failure permits database-free search, oversized DBs are preserved/rejected. Reader-capacity override `METIS_NEURAL_SEARCH_LMDB_MAX_READERS` is separate (1024, minimum 126; no old alias).
-- Semantic acquires no FFF finder. It runs absolute `bin/sgrep` with argv, shared service and protocol 1, not PATH/shell/query-time builds. Session/cancel/timeout terminates its own client group and confirms cleanup; the service cancels that request, not other clients. Errors never become empty hits/fallback actions. Ordinary CLI JSON is unchanged without host mode.
+- Semantic runs absolute `bin/semantic` with argv, shared service and protocol 1, not an FFF finder or a PATH lookup.
+  Cancellation terminates its client group and confirms cleanup; the service cancels that request, not other clients.
+  Errors never become empty hits or fallback actions. Ordinary CLI JSON is unchanged without host mode.
 - Semantic integer tiers 256/512/1024 MiB (default 512) bind to a stable config-file stat snapshot and one HOME ledger; requested downgrade is not effective-policy proof. Display retains only complete ranked-prefix records; no FFF filters/cursors are accepted.
 - Action lookup validates action/scope/request once; resource freshness is rechecked after awaits. Acquisition, DB fallback, request cancellation, auxiliary lifetime and cursor policy remain distinct.
 

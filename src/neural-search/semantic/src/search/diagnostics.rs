@@ -37,7 +37,7 @@ pub(super) fn finish(
     if let Some(context) = crate::request::current() {
         context.control.work(serde_json::to_value(work)?);
     }
-    if let Some(path) = crate::request::var_os("SGREP_STAGE_TIMINGS_PATH") {
+    if let Some(path) = crate::request::var_os("METIS_SEMANTIC_STAGE_TIMINGS_PATH") {
         let mut value = value();
         let object = value
             .as_object_mut()
@@ -99,7 +99,7 @@ struct Candidate<'a> {
 
 impl RetrievalTrace {
     pub(super) fn from_env(query: &str, stdin: bool) -> Result<Option<Self>> {
-        let Some(path) = crate::request::var_os("SGREP_RETRIEVAL_TRACE_PATH") else {
+        let Some(path) = crate::request::var_os("METIS_SEMANTIC_RETRIEVAL_TRACE_PATH") else {
             return Ok(None);
         };
         let destination = PathBuf::from(path);
@@ -108,7 +108,7 @@ impl RetrievalTrace {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let pending = tempfile::Builder::new()
-            .prefix(".sgrep-retrieval-")
+            .prefix(".semantic-retrieval-")
             .tempfile_in(parent)?;
         Ok(Some(Self {
             destination,
