@@ -10,7 +10,35 @@ pub mod kitty_image;
 pub mod latex;
 pub mod mermaid;
 
-use metis_tui_render::{MarkdownHooks, Style, StyledRow, StyledSpan, Theme};
+use metis_tui_render::{CopySpan, CopySpanKind, MarkdownHooks, Style, StyledRow, StyledSpan, Theme};
+
+pub(crate) fn attach_source_copy_spans(rows: &mut [StyledRow], indent_w: usize, source: &str) {
+    for (idx, row) in rows.iter_mut().enumerate() {
+        let total_w = row.display_width();
+        row.copy_spans.clear();
+        if indent_w > 0 && total_w >= indent_w {
+            row.copy_spans.push(CopySpan {
+                col_start: 0,
+                col_end: indent_w,
+                kind: CopySpanKind::Decoration,
+            });
+        }
+        let start = indent_w.min(total_w);
+        if idx == 0 {
+            row.copy_spans.push(CopySpan {
+                col_start: start,
+                col_end: total_w,
+                kind: CopySpanKind::Literal(source.to_string()),
+            });
+        } else if total_w > start {
+            row.copy_spans.push(CopySpan {
+                col_start: start,
+                col_end: total_w,
+                kind: CopySpanKind::Decoration,
+            });
+        }
+    }
+}
 
 pub use clipboard::{
     CLIPBOARD_SINK_ENV, ClipboardEnv, ClipboardError, ClipboardSession, CopyBackend, CopyOutcome,
@@ -21,20 +49,20 @@ pub use clipboard::{
 pub use kitty_image::{
     CellDimensions, ImageCellSize, ImageDecodeLimits, ImageDimensions, ImageError, ImageFormatKind,
     KITTY_CHUNK_SIZE, KITTY_DELETE_ALL_IMAGES, KITTY_DELETE_PLACEMENTS, KITTY_MAX_IMAGE_ID,
-    KittyIdAllocator, KittyImageCache, KittyPlacementOptions, KittyTransmitOptions,
-    KittyVerticalCrop, MAX_HYPERLINK_URL_LENGTH, PngTranscodeCache, PreparedKittySlot,
-    UploadedKittyImage, apply_kitty_slots_with_occlusion, calculate_image_cell_size,
-    compute_vertical_crop, crop_kitty_sequence, delete_kitty_image, encode_kitty_placement,
-    encode_kitty_transmit, encode_kitty_transmit_base64, format_image_fallback,
-    format_osc8_hyperlink, image_fallback_row, parse_csi_16t_response, parse_gif_dimensions,
-    parse_image_dimensions, parse_jpeg_dimensions, parse_png_dimensions, parse_webp_dimensions,
-    path_to_file_url, shorten_home_path, strip_occluded_kitty_slots, transcode_to_png,
-    validate_image_budget,
+    KittyIdAllocator, KittyImageCache, KittyPlacementOptions, KittySlotRequest,
+    KittyTransmitOptions, KittyVerticalCrop, MAX_HYPERLINK_URL_LENGTH, PngTranscodeCache,
+    PreparedKittySlot, UploadedKittyImage, apply_kitty_slots_with_occlusion,
+    calculate_image_cell_size, compute_vertical_crop, crop_kitty_sequence, delete_kitty_image,
+    encode_kitty_placement, encode_kitty_transmit, encode_kitty_transmit_base64,
+    format_image_fallback, format_osc8_hyperlink, image_fallback_row, parse_csi_16t_response,
+    parse_gif_dimensions, parse_image_dimensions, parse_jpeg_dimensions, parse_png_dimensions,
+    parse_webp_dimensions, path_to_file_url, shorten_home_path, strip_occluded_kitty_slots,
+    transcode_to_png, validate_image_budget,
 };
 pub use latex::{LatexMarkdownHooks, LatexOptions, MathCopyMode, render_latex, render_math_block_rows};
 pub use mermaid::{
-    CellRole, DiagramKind, Direction, MermaidArt, MermaidConfig, MermaidCopyMode, MermaidError,
-    MermaidHookConfig, MermaidMarkdownHooks, MermaidRenderMode, detect_diagram_kind,
+    CellRole, DiagramKind, Direction, FrameStyle, MermaidArt, MermaidConfig, MermaidCopyMode,
+    MermaidError, MermaidHookConfig, MermaidMarkdownHooks, MermaidRenderMode, detect_diagram_kind,
     render_mermaid, render_mermaid_rows,
 };
 
@@ -243,18 +271,50 @@ mod integration_tests {
         let dims = ImageDimensions { width_px: 50, height_px: 50 };
         let sz = ImageCellSize { columns: 10, rows: 5 };
         let mut cache = KittyImageCache::new(2, 15_000);
-        let p1 = cache.prepare_slot(1, 1, &png, dims, sz, Rect::new(0, 0, 10, 5), None);
+        let p1 = cache.prepare_slot(KittySlotRequest {
+            image_id: 1,
+            generation: 1,
+            png_bytes: &png,
+            dims,
+            cell_size: sz,
+            area: Rect::new(0, 0, 10, 5),
+            crop: None,
+        });
         assert!(!p1.reused_upload);
-        let p1_gen2 = cache.prepare_slot(1, 2, &png, dims, sz, Rect::new(0, 0, 10, 5), None);
+        let p1_gen2 = cache.prepare_slot(KittySlotRequest {
+            image_id: 1,
+            generation: 2,
+            png_bytes: &png,
+            dims,
+            cell_size: sz,
+            area: Rect::new(0, 0, 10, 5),
+            crop: None,
+        });
         assert!(!p1_gen2.reused_upload);
         assert_eq!(cache.total_decoded_bytes(), 10_000);
 
-        let _ = cache.prepare_slot(2, 1, &png, dims, sz, Rect::new(0, 6, 10, 5), None);
+        let _ = cache.prepare_slot(KittySlotRequest {
+            image_id: 2,
+            generation: 1,
+            png_bytes: &png,
+            dims,
+            cell_size: sz,
+            area: Rect::new(0, 6, 10, 5),
+            crop: None,
+        });
         // Both IDs are visible -> neither may be evicted even though decoded bytes > 15_000.
         assert_eq!(cache.evict_offscreen(&[1, 2]), "");
         assert_eq!(cache.len(), 2);
         // Touch ID 1 so ID 2 becomes LRU; when neither is visible, ID 2 evicts first.
-        let _ = cache.prepare_slot(1, 2, &png, dims, sz, Rect::new(0, 0, 10, 5), None);
+        let _ = cache.prepare_slot(KittySlotRequest {
+            image_id: 1,
+            generation: 2,
+            png_bytes: &png,
+            dims,
+            cell_size: sz,
+            area: Rect::new(0, 0, 10, 5),
+            crop: None,
+        });
         assert_eq!(cache.evict_offscreen(&[]), "\x1b_Ga=d,d=I,i=2,q=2\x1b\\");
         assert!(cache.contains(1) && !cache.contains(2));
 

@@ -8,10 +8,16 @@
 //!   tmux/screen DCS passthrough)
 //! - Session-managed pasted image temp file store with explicit cleanup (`PastedImageStore`)
 
+mod dib;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(windows)]
+mod win32;
+
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
-use std::io::{Cursor, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,13 +25,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use image::{ImageBuffer, ImageFormat, Rgba};
 
-#[cfg(target_os = "linux")]
-use crate::kitty_image::transcode_to_png;
-use crate::kitty_image::{
-    ImageDecodeLimits, ImageDimensions, ImageFormatKind, validate_image_budget,
-};
+use crate::kitty_image::{ImageDecodeLimits, ImageDimensions};
+
+pub use dib::dib_to_png;
 
 /// Environment variable overriding clipboard delivery for deterministic PTY testing.
 pub const CLIPBOARD_SINK_ENV: &str = "METIS_CLIPBOARD_SINK";
@@ -296,6 +299,31 @@ pub trait CopyTransports {
     fn copy_osc52(&mut self, text: &str, target: Osc52Target) -> Result<(), ClipboardError>;
 }
 
+fn try_linux_display_copy(
+    text: &str,
+    env: &ClipboardEnv,
+    transports: &mut dyn CopyTransports,
+    errors: &mut Vec<String>,
+    fallthrough_to_x11: bool,
+) -> Option<CopyBackend> {
+    if env.has_wayland {
+        match transports.copy_wayland(text) {
+            Ok(()) => return Some(CopyBackend::Wayland),
+            Err(e) => errors.push(format!("wayland: {e}")),
+        }
+        if !fallthrough_to_x11 {
+            return None;
+        }
+    }
+    if env.has_x11 {
+        match transports.copy_x11(text) {
+            Ok(()) => return Some(CopyBackend::X11),
+            Err(e) => errors.push(format!("x11: {e}")),
+        }
+    }
+    None
+}
+
 /// Route a clipboard copy according to `env` priority:
 /// 1. `METIS_CLIPBOARD_SINK` atomic file sink (deterministic PTY testing)
 /// 2. Forced OSC 52 (when `PI_CLIPBOARD_OSC52=1`)
@@ -337,32 +365,11 @@ pub fn route_copy_with(
             Ok(()) => native_ok = Some(CopyBackend::WslBridge),
             Err(e) => {
                 errors.push(format!("wsl: {e}"));
-                if env.has_wayland {
-                    match transports.copy_wayland(text) {
-                        Ok(()) => native_ok = Some(CopyBackend::Wayland),
-                        Err(we) => errors.push(format!("wayland: {we}")),
-                    }
-                } else if env.has_x11 {
-                    match transports.copy_x11(text) {
-                        Ok(()) => native_ok = Some(CopyBackend::X11),
-                        Err(xe) => errors.push(format!("x11: {xe}")),
-                    }
-                }
+                native_ok = try_linux_display_copy(text, env, transports, &mut errors, false);
             }
         }
     } else {
-        if env.has_wayland {
-            match transports.copy_wayland(text) {
-                Ok(()) => native_ok = Some(CopyBackend::Wayland),
-                Err(e) => errors.push(format!("wayland: {e}")),
-            }
-        }
-        if native_ok.is_none() && env.has_x11 {
-            match transports.copy_x11(text) {
-                Ok(()) => native_ok = Some(CopyBackend::X11),
-                Err(e) => errors.push(format!("x11: {e}")),
-            }
-        }
+        native_ok = try_linux_display_copy(text, env, transports, &mut errors, true);
     }
 
     // In tmux/SSH, forward to tmux/OSC 52 even when native succeeded so attached remote clients get it.
@@ -422,7 +429,10 @@ pub struct PastedImageStore {
 
 impl Default for PastedImageStore {
     fn default() -> Self {
-        Self::new(std::env::temp_dir().join(format!("metis-tui-paste-{}", std::process::id())), true)
+        Self::new(
+            std::env::temp_dir().join(format!("metis-tui-paste-{}", std::process::id())),
+            true,
+        )
     }
 }
 
@@ -531,7 +541,7 @@ pub struct ClipboardSession {
     limits: ImageDecodeLimits,
     pasted_images: PastedImageStore,
     #[cfg(target_os = "linux")]
-    wsl_bridge: Option<linux_backend::WslClipboardBridge>,
+    wsl_bridge: Option<linux::WslClipboardBridge>,
 }
 
 impl Default for ClipboardSession {
@@ -584,11 +594,11 @@ impl ClipboardSession {
         }
         #[cfg(windows)]
         {
-            win32_backend::read_text()
+            win32::read_text()
         }
         #[cfg(target_os = "linux")]
         {
-            linux_backend::read_text(&self.env)
+            linux::read_text(&self.env)
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
@@ -607,11 +617,11 @@ impl ClipboardSession {
     pub fn read_image_png(&self) -> Result<(Vec<u8>, ImageDimensions), ClipboardError> {
         #[cfg(windows)]
         {
-            win32_backend::read_image_png(&self.limits)
+            win32::read_image_png(&self.limits)
         }
         #[cfg(target_os = "linux")]
         {
-            linux_backend::read_image_png(&self.env, &self.limits)
+            linux::read_image_png(&self.env, &self.limits)
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
@@ -628,7 +638,7 @@ impl CopyTransports for ClipboardSession {
     fn copy_win32(&mut self, _text: &str) -> Result<(), ClipboardError> {
         #[cfg(windows)]
         {
-            win32_backend::write_text(_text)
+            win32::write_text(_text)
         }
         #[cfg(not(windows))]
         {
@@ -640,7 +650,7 @@ impl CopyTransports for ClipboardSession {
         #[cfg(target_os = "linux")]
         {
             if self.wsl_bridge.is_none() {
-                self.wsl_bridge = linux_backend::WslClipboardBridge::spawn().ok();
+                self.wsl_bridge = linux::WslClipboardBridge::spawn().ok();
             }
             if let Some(bridge) = self.wsl_bridge.as_mut() {
                 if bridge.copy(_text, Duration::from_secs(5)).is_ok() {
@@ -649,7 +659,7 @@ impl CopyTransports for ClipboardSession {
                 // Warmed bridge failed or timed out; reap cleanly before falling back.
                 self.wsl_bridge = None;
             }
-            linux_backend::wsl_copy_fallback(_text, Duration::from_secs(5))
+            linux::wsl_copy_fallback(_text, Duration::from_secs(5))
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -660,7 +670,7 @@ impl CopyTransports for ClipboardSession {
     fn copy_wayland(&mut self, _text: &str) -> Result<(), ClipboardError> {
         #[cfg(target_os = "linux")]
         {
-            linux_backend::wayland_copy(_text)
+            linux::wayland_copy(_text)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -671,7 +681,7 @@ impl CopyTransports for ClipboardSession {
     fn copy_x11(&mut self, _text: &str) -> Result<(), ClipboardError> {
         #[cfg(target_os = "linux")]
         {
-            linux_backend::x11_copy(_text)
+            linux::x11_copy(_text)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -721,260 +731,42 @@ pub fn encode_powershell_command(script: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust Windows CF_DIB / CF_DIBV5 -> PNG Decoder (tested on Linux & Win32)
-// ---------------------------------------------------------------------------
-
-const BI_RGB: u32 = 0;
-const BI_BITFIELDS: u32 = 3;
-const BI_ALPHABITFIELDS: u32 = 6;
-
-/// Decode a Windows clipboard `CF_DIB` or `CF_DIBV5` memory block into PNG bytes,
-/// strictly enforcing `ImageDecodeLimits` before allocating pixel buffers.
-pub fn dib_to_png(
-    dib: &[u8],
-    limits: &ImageDecodeLimits,
-) -> Result<(Vec<u8>, ImageDimensions), ClipboardError> {
-    if dib.len() < 40 {
-        return Err(ClipboardError::ImageDecode("DIB header shorter than 40 bytes".to_string()));
-    }
-    let header_size = read_u32_le(dib, 0)? as usize;
-    if header_size < 40 || header_size > dib.len() {
-        return Err(ClipboardError::ImageDecode(format!("invalid DIB header size {header_size}")));
-    }
-
-    let raw_w = i32::from_le_bytes(dib[4..8].try_into().unwrap());
-    let raw_h = i32::from_le_bytes(dib[8..12].try_into().unwrap());
-    if raw_w <= 0 || raw_h == 0 {
-        return Err(ClipboardError::ImageDecode("non-positive DIB dimensions".to_string()));
-    }
-    let width = raw_w as u32;
-    let height = raw_h.unsigned_abs();
-    let top_down = raw_h < 0;
-
-    let dims = ImageDimensions {
-        width_px: width,
-        height_px: height,
-    };
-    if width > limits.max_dimension || height > limits.max_dimension {
-        return Err(ClipboardError::ImageDecode(format!(
-            "DIB dimensions {width}x{height} exceed limit {}",
-            limits.max_dimension
-        )));
-    }
-    if dims.pixel_count() > limits.max_pixels || dims.decoded_rgba_bytes() > limits.max_decoded_bytes {
-        return Err(ClipboardError::ImageDecode(format!(
-            "DIB pixel budget exceeded ({width}x{height})"
-        )));
-    }
-
-    let bpp = read_u16_le(dib, 14)?;
-    let compression = read_u32_le(dib, 16)?;
-    let clr_used = read_u32_le(dib, 32)? as usize;
-
-    let (r_mask, g_mask, b_mask, a_mask, extra_masks_bytes) =
-        if compression == BI_BITFIELDS || compression == BI_ALPHABITFIELDS {
-            if header_size >= 56 {
-                let rm = read_u32_le(dib, 40)?;
-                let gm = read_u32_le(dib, 44)?;
-                let bm = read_u32_le(dib, 48)?;
-                let am = read_u32_le(dib, 52)?;
-                (rm, gm, bm, am, 0usize)
-            } else if header_size == 40 {
-                let mask_count = if compression == BI_ALPHABITFIELDS { 4 } else { 3 };
-                let need = 40 + mask_count * 4;
-                if dib.len() < need {
-                    return Err(ClipboardError::ImageDecode("truncated DIB bitfields".to_string()));
-                }
-                let rm = read_u32_le(dib, 40)?;
-                let gm = read_u32_le(dib, 44)?;
-                let bm = read_u32_le(dib, 48)?;
-                let am = if mask_count == 4 { read_u32_le(dib, 52)? } else { 0 };
-                (rm, gm, bm, am, mask_count * 4)
-            } else {
-                (0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000, 0)
-            }
-        } else {
-            (0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000, 0)
-        };
-
-    let color_table_entries = if clr_used > 0 {
-        clr_used
-    } else if bpp <= 8 {
-        1usize << bpp
-    } else {
-        0
-    };
-    let mut pixel_offset = header_size
-        .checked_add(extra_masks_bytes)
-        .and_then(|v| v.checked_add(color_table_entries.saturating_mul(4)))
-        .ok_or_else(|| ClipboardError::ImageDecode("DIB pixel offset overflow".to_string()))?;
-
-    let bytes_per_pixel = match bpp {
-        24 => 3usize,
-        32 => 4usize,
-        16 => 2usize,
-        other => {
-            return Err(ClipboardError::ImageDecode(format!(
-                "unsupported DIB bit depth {other}"
-            )));
-        }
-    };
-    if compression != BI_RGB && compression != BI_BITFIELDS && compression != BI_ALPHABITFIELDS {
-        return Err(ClipboardError::ImageDecode(format!(
-            "unsupported DIB compression {compression}"
-        )));
-    }
-
-    let stride = (width as usize)
-        .checked_mul(bytes_per_pixel)
-        .and_then(|row| row.checked_add(3))
-        .map(|row| row & !3)
-        .ok_or_else(|| ClipboardError::ImageDecode("DIB stride overflow".to_string()))?;
-    let required_pixels = stride
-        .checked_mul(height as usize)
-        .ok_or_else(|| ClipboardError::ImageDecode("DIB buffer size overflow".to_string()))?;
-
-    // Handle Windows CF_DIBV5 producers that append redundant 12-byte bitfields after V5 header.
-    if header_size == 124
-        && compression == BI_BITFIELDS
-        && let Some(mask_end) = pixel_offset.checked_add(12)
-        && let Some(total_end) = mask_end.checked_add(required_pixels)
-        && total_end <= dib.len()
-        && dib[pixel_offset..mask_end] == dib[40..52]
-    {
-        pixel_offset = mask_end;
-    }
-
-    let pixel_end = pixel_offset
-        .checked_add(required_pixels)
-        .ok_or_else(|| ClipboardError::ImageDecode("DIB pixel range overflow".to_string()))?;
-    let pixel_data = dib
-        .get(pixel_offset..pixel_end)
-        .ok_or_else(|| ClipboardError::ImageDecode("truncated DIB pixel data".to_string()))?;
-
-    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
-    let mut any_nonzero_alpha = false;
-
-    for y in 0..height as usize {
-        let src_row = if top_down { y } else { (height as usize - 1) - y };
-        let row_bytes = &pixel_data[src_row * stride..src_row * stride + (width as usize) * bytes_per_pixel];
-        let dst_row = &mut rgba[y * (width as usize) * 4..(y + 1) * (width as usize) * 4];
-
-        match (bpp, compression) {
-            (24, BI_RGB) => {
-                for x in 0..width as usize {
-                    let s = x * 3;
-                    let d = x * 4;
-                    dst_row[d] = row_bytes[s + 2];
-                    dst_row[d + 1] = row_bytes[s + 1];
-                    dst_row[d + 2] = row_bytes[s];
-                    dst_row[d + 3] = 255;
-                }
-                any_nonzero_alpha = true;
-            }
-            (32, BI_RGB) => {
-                for x in 0..width as usize {
-                    let s = x * 4;
-                    let d = x * 4;
-                    let a = row_bytes[s + 3];
-                    if a != 0 {
-                        any_nonzero_alpha = true;
-                    }
-                    dst_row[d] = row_bytes[s + 2];
-                    dst_row[d + 1] = row_bytes[s + 1];
-                    dst_row[d + 2] = row_bytes[s];
-                    dst_row[d + 3] = a;
-                }
-            }
-            (32, BI_BITFIELDS | BI_ALPHABITFIELDS) => {
-                for x in 0..width as usize {
-                    let s = x * 4;
-                    let d = x * 4;
-                    let px = u32::from_le_bytes(row_bytes[s..s + 4].try_into().unwrap());
-                    let a = if a_mask != 0 { extract_channel(px, a_mask) } else { 255 };
-                    if a != 0 {
-                        any_nonzero_alpha = true;
-                    }
-                    dst_row[d] = extract_channel(px, r_mask);
-                    dst_row[d + 1] = extract_channel(px, g_mask);
-                    dst_row[d + 2] = extract_channel(px, b_mask);
-                    dst_row[d + 3] = a;
-                }
-            }
-            (16, BI_RGB | BI_BITFIELDS | BI_ALPHABITFIELDS) => {
-                let (rm, gm, bm) = if compression == BI_RGB {
-                    (0x7C00, 0x03E0, 0x001F)
-                } else {
-                    (r_mask, g_mask, b_mask)
-                };
-                for x in 0..width as usize {
-                    let s = x * 2;
-                    let d = x * 4;
-                    let px = u32::from(u16::from_le_bytes([row_bytes[s], row_bytes[s + 1]]));
-                    dst_row[d] = extract_channel(px, rm);
-                    dst_row[d + 1] = extract_channel(px, gm);
-                    dst_row[d + 2] = extract_channel(px, bm);
-                    dst_row[d + 3] = 255;
-                }
-                any_nonzero_alpha = true;
-            }
-            _ => {
-                return Err(ClipboardError::ImageDecode("unsupported DIB format".to_string()));
-            }
-        }
-    }
-
-    // Many Windows producers leave alpha=0 across all pixels in 32-bit BI_RGB/BI_BITFIELDS DIBs.
-    if !any_nonzero_alpha {
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px[3] = 255;
-        }
-    }
-
-    let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(width, height, rgba)
-        .ok_or_else(|| ClipboardError::ImageDecode("failed to construct RGBA buffer".to_string()))?;
-    let mut out = Cursor::new(Vec::new());
-    img.write_to(&mut out, ImageFormat::Png)
-        .map_err(|e| ClipboardError::ImageDecode(format!("PNG encode failed: {e}")))?;
-    Ok((out.into_inner(), dims))
-}
-
-fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, ClipboardError> {
-    let slice = bytes
-        .get(off..off + 2)
-        .ok_or_else(|| ClipboardError::ImageDecode("truncated DIB header".to_string()))?;
-    Ok(u16::from_le_bytes([slice[0], slice[1]]))
-}
-
-fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, ClipboardError> {
-    let slice = bytes
-        .get(off..off + 4)
-        .ok_or_else(|| ClipboardError::ImageDecode("truncated DIB header".to_string()))?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn extract_channel(pixel: u32, mask: u32) -> u8 {
-    if mask == 0 {
-        return 0;
-    }
-    let shift = mask.trailing_zeros();
-    let max_val = mask >> shift;
-    let val = (pixel & mask) >> shift;
-    if max_val == 255 {
-        val as u8
-    } else if max_val == 0 {
-        0
-    } else {
-        ((u64::from(val) * 255 + u64::from(max_val) / 2) / u64::from(max_val)) as u8
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Shared bounded CLI execution helper (Unix)
+// Shared bounded CLI execution helpers (Unix)
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
-fn run_stdin_tool(program: &str, args: &[&str], input: &[u8], timeout: Duration) -> Result<(), ClipboardError> {
+fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    program: &str,
+    deadline: Instant,
+) -> Result<std::process::ExitStatus, ClipboardError> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(ClipboardError::Unavailable(format!("{program} timed out")));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ClipboardError::Io(format!("{program} wait: {e}")));
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn run_stdin_tool(
+    program: &str,
+    args: &[&str],
+    input: &[u8],
+    timeout: Duration,
+) -> Result<(), ClipboardError> {
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
 
@@ -1001,26 +793,7 @@ fn run_stdin_tool(program: &str, args: &[&str], input: &[u8], timeout: Duration)
         None
     };
 
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(ClipboardError::Unavailable(format!("{program} timed out")));
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ClipboardError::Io(format!("{program} wait: {e}")));
-            }
-        }
-    };
-
+    let status = wait_child_with_timeout(&mut child, program, Instant::now() + timeout)?;
     if let Some(rx) = write_rx
         && let Ok(Err(err)) = rx.recv_timeout(Duration::from_millis(50))
         && status.success()
@@ -1036,7 +809,11 @@ fn run_stdin_tool(program: &str, args: &[&str], input: &[u8], timeout: Duration)
 }
 
 #[cfg(target_os = "linux")]
-fn run_stdout_tool(program: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>, ClipboardError> {
+pub(super) fn run_stdout_tool(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, ClipboardError> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
@@ -1062,24 +839,7 @@ fn run_stdout_tool(program: &str, args: &[&str], timeout: Duration) -> Result<Ve
     });
 
     let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(ClipboardError::Unavailable(format!("{program} timed out")));
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ClipboardError::Io(format!("{program} wait: {e}")));
-            }
-        }
-    };
+    let status = wait_child_with_timeout(&mut child, program, deadline)?;
 
     let remaining = deadline.saturating_duration_since(Instant::now());
     let data = rx
@@ -1099,514 +859,12 @@ fn run_stdout_tool(program: &str, args: &[&str], timeout: Duration) -> Result<Ve
     Ok(data)
 }
 
-// ---------------------------------------------------------------------------
-// Linux & WSL Backends (Wayland, X11, Warmed PowerShell STA Bridge)
-// ---------------------------------------------------------------------------
-
-#[cfg(target_os = "linux")]
-mod linux_backend {
-    use super::*;
-    use std::io::Read;
-    use std::process::{Child, ChildStdin, Command, Stdio};
-    use std::sync::mpsc;
-
-    pub(super) const WSL_WARM_PS_SCRIPT: &str = r#"
-$ErrorActionPreference = 'Stop'
-try {
-  Add-Type -AssemblyName System.Windows.Forms
-  [Console]::Out.Write('R')
-  [Console]::Out.Flush()
-  while ($null -ne ($line = [Console]::ReadLine())) {
-    $text = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($line))
-    if ($text.Length -eq 0) {
-      $cleared = $false
-      for ($i = 0; $i -lt 10; $i++) {
-        try { [System.Windows.Forms.Clipboard]::Clear(); $cleared = $true; break }
-        catch { Start-Sleep -Milliseconds 5 }
-      }
-      if (-not $cleared) { throw 'clipboard clear failed' }
-    } else {
-      [System.Windows.Forms.Clipboard]::SetDataObject($text, $true, 10, 5)
-    }
-    [Console]::Out.Write('K')
-    [Console]::Out.Flush()
-  }
-} catch {
-  exit 1
-}
-"#;
-
-    pub(super) const WSL_IMAGE_PASTE_PS_SCRIPT: &str = "\
-$ErrorActionPreference = 'Stop'; \
-Add-Type -AssemblyName System.Drawing; \
-Add-Type -AssemblyName System.Windows.Forms; \
-$img = [System.Windows.Forms.Clipboard]::GetImage(); \
-if ($null -eq $img) { exit 1 }; \
-$ms = New-Object System.IO.MemoryStream; \
-$img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); \
-$ms.WriteTo([Console]::OpenStandardOutput())";
-
-    /// Reusable warmed Windows PowerShell STA clipboard writer for fast WSL copies.
-    pub(super) struct WslClipboardBridge {
-        child: Child,
-        stdin: Option<ChildStdin>,
-        acks: mpsc::Receiver<u8>,
-        ready: bool,
-    }
-
-    impl WslClipboardBridge {
-        pub(super) fn spawn() -> Result<Self, ClipboardError> {
-            let encoded = encode_powershell_command(WSL_WARM_PS_SCRIPT);
-            let mut child = Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", &encoded])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| ClipboardError::Unavailable(format!("powershell.exe: {e}")))?;
-
-            let stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| ClipboardError::Unavailable("missing powershell stdin".to_string()))?;
-            let mut stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| ClipboardError::Unavailable("missing powershell stdout".to_string()))?;
-
-            let (tx, rx) = mpsc::channel();
-            std::thread::spawn(move || {
-                let mut byte = [0u8; 1];
-                while stdout.read_exact(&mut byte).is_ok() {
-                    if tx.send(byte[0]).is_err() {
-                        break;
-                    }
-                }
-            });
-
-            Ok(Self {
-                child,
-                stdin: Some(stdin),
-                acks: rx,
-                ready: false,
-            })
-        }
-
-        pub(super) fn copy(&mut self, text: &str, timeout: Duration) -> Result<(), ClipboardError> {
-            let deadline = Instant::now() + timeout;
-            if !self.ready {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                match self.acks.recv_timeout(rem) {
-                    Ok(b'R') => self.ready = true,
-                    _ => return Err(ClipboardError::Unavailable("WSL bridge ready timeout".to_string())),
-                }
-            }
-            let b64 = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-            let stdin = self
-                .stdin
-                .as_mut()
-                .ok_or_else(|| ClipboardError::Unavailable("WSL bridge closed".to_string()))?;
-            writeln!(stdin, "{b64}")
-                .and_then(|()| stdin.flush())
-                .map_err(|e| ClipboardError::Io(format!("WSL bridge write: {e}")))?;
-
-            let rem = deadline.saturating_duration_since(Instant::now());
-            match self.acks.recv_timeout(rem) {
-                Ok(b'K') => Ok(()),
-                _ => Err(ClipboardError::Unavailable("WSL bridge ack timeout".to_string())),
-            }
-        }
-    }
-
-    impl Drop for WslClipboardBridge {
-        fn drop(&mut self) {
-            drop(self.stdin.take());
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-
-    pub(super) fn wsl_copy_fallback(text: &str, timeout: Duration) -> Result<(), ClipboardError> {
-        if let Some(clip_in) = prepare_clip_exe_input(text)
-            && run_stdin_tool("clip.exe", &[], clip_in.as_bytes(), Duration::from_secs(1)).is_ok()
-        {
-            return Ok(());
-        }
-        let script = "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; \
-                      $ErrorActionPreference = 'Stop'; \
-                      $text = [Console]::In.ReadToEnd(); Set-Clipboard -Value $text";
-        run_stdin_tool(
-            "powershell.exe",
-            &["-NoProfile", "-NonInteractive", "-Command", script],
-            text.as_bytes(),
-            timeout,
-        )
-    }
-
-    pub(super) fn wayland_copy(text: &str) -> Result<(), ClipboardError> {
-        run_stdin_tool("wl-copy", &[], text.as_bytes(), Duration::from_secs(2))
-    }
-
-    pub(super) fn x11_copy(text: &str) -> Result<(), ClipboardError> {
-        run_stdin_tool(
-            "xclip",
-            &["-selection", "clipboard", "-i"],
-            text.as_bytes(),
-            Duration::from_secs(2),
-        )
-        .or_else(|_| {
-            run_stdin_tool(
-                "xsel",
-                &["--clipboard", "--input"],
-                text.as_bytes(),
-                Duration::from_secs(2),
-            )
-        })
-    }
-
-    pub(super) fn read_text(env: &ClipboardEnv) -> Result<String, ClipboardError> {
-        if env.is_wsl && !(env.is_ssh && env.has_x11) {
-            let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw";
-            if let Ok(bytes) = run_stdout_tool(
-                "powershell.exe",
-                &["-NoProfile", "-NonInteractive", "-Command", script],
-                Duration::from_secs(4),
-            ) {
-                let s = String::from_utf8_lossy(&bytes).into_owned();
-                let cleaned = s.strip_suffix("\r\n").or_else(|| s.strip_suffix('\n')).unwrap_or(&s);
-                return Ok(cleaned.to_string());
-            }
-        }
-        if env.has_wayland
-            && let Ok(bytes) = run_stdout_tool("wl-paste", &["--no-newline"], Duration::from_secs(2))
-        {
-            return Ok(String::from_utf8_lossy(&bytes).into_owned());
-        }
-        if env.has_x11 {
-            let bytes = run_stdout_tool(
-                "xclip",
-                &["-selection", "clipboard", "-o"],
-                Duration::from_secs(2),
-            )
-            .or_else(|_| {
-                run_stdout_tool("xsel", &["--clipboard", "--output"], Duration::from_secs(2))
-            })?;
-            return Ok(String::from_utf8_lossy(&bytes).into_owned());
-        }
-        Err(ClipboardError::Unavailable("no Linux/WSL clipboard paste tool available".to_string()))
-    }
-
-    pub(super) fn read_image_png(
-        env: &ClipboardEnv,
-        limits: &ImageDecodeLimits,
-    ) -> Result<(Vec<u8>, ImageDimensions), ClipboardError> {
-        // Match `route_copy_with` and `read_text`: prioritize Windows host clipboard on WSL
-        // (unless X11 is forwarded over SSH), falling through cleanly to Wayland/X11 if absent.
-        if env.is_wsl
-            && !(env.is_ssh && env.has_x11)
-            && let Ok(data) = run_stdout_tool(
-                "powershell.exe",
-                &["-NoProfile", "-NonInteractive", "-STA", "-Command", WSL_IMAGE_PASTE_PS_SCRIPT],
-                Duration::from_secs(5),
-            )
-            && let Ok((_, dims)) = validate_image_budget(&data, Some(ImageFormatKind::Png), limits)
-        {
-            return Ok((data, dims));
-        }
-        if env.has_wayland
-            && let Ok(types_raw) = run_stdout_tool("wl-paste", &["--list-types"], Duration::from_secs(2))
-        {
-            let types = String::from_utf8_lossy(&types_raw);
-            if let Some((mime, fmt)) = pick_image_mime(&types)
-                && let Ok(data) = run_stdout_tool("wl-paste", &["--type", mime], Duration::from_secs(4))
-                && let Ok(result) = transcode_to_png(&data, Some(fmt), limits)
-            {
-                return Ok(result);
-            }
-        }
-        if env.has_x11
-            && let Ok(targets_raw) = run_stdout_tool(
-                "xclip",
-                &["-selection", "clipboard", "-t", "TARGETS", "-o"],
-                Duration::from_secs(2),
-            )
-        {
-            let targets = String::from_utf8_lossy(&targets_raw);
-            if let Some((mime, fmt)) = pick_image_mime(&targets)
-                && let Ok(data) = run_stdout_tool(
-                    "xclip",
-                    &["-selection", "clipboard", "-t", mime, "-o"],
-                    Duration::from_secs(4),
-                )
-                && let Ok(result) = transcode_to_png(&data, Some(fmt), limits)
-            {
-                return Ok(result);
-            }
-        }
-        Err(ClipboardError::NoContent)
-    }
-
-    fn pick_image_mime(list: &str) -> Option<(&'static str, ImageFormatKind)> {
-        let candidates = [
-            ("image/png", ImageFormatKind::Png),
-            ("image/jpeg", ImageFormatKind::Jpeg),
-            ("image/webp", ImageFormatKind::Webp),
-            ("image/gif", ImageFormatKind::Gif),
-        ];
-        for (mime, fmt) in candidates {
-            if list.lines().any(|l| l.trim().eq_ignore_ascii_case(mime)) {
-                return Some((mime, fmt));
-            }
-        }
-        None
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Native Windows Raw Win32 FFI Backend (ZERO C/external crates!)
-// ---------------------------------------------------------------------------
-
-#[cfg(windows)]
-mod win32_backend {
-    use super::*;
-    use std::ffi::c_void;
-    use std::ptr::{null, null_mut};
-
-    type Hwnd = *mut c_void;
-    type Hglobal = *mut c_void;
-    type Hinstance = *mut c_void;
-
-    const HWND_MESSAGE: Hwnd = (-3isize) as Hwnd;
-    const CF_DIB: u32 = 8;
-    const CF_UNICODETEXT: u32 = 13;
-    const CF_DIBV5: u32 = 17;
-    const GMEM_MOVEABLE: u32 = 0x0002;
-    const OPEN_CLIPBOARD_ATTEMPTS: usize = 10;
-    const OPEN_CLIPBOARD_RETRY_MS: u32 = 5;
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn CreateWindowExW(
-            dw_ex_style: u32,
-            lp_class_name: *const u16,
-            lp_window_name: *const u16,
-            dw_style: u32,
-            x: i32,
-            y: i32,
-            n_width: i32,
-            n_height: i32,
-            h_wnd_parent: Hwnd,
-            h_menu: *mut c_void,
-            h_instance: Hinstance,
-            lp_param: *mut c_void,
-        ) -> Hwnd;
-        fn DestroyWindow(h_wnd: Hwnd) -> i32;
-        fn OpenClipboard(h_wnd_new_owner: Hwnd) -> i32;
-        fn CloseClipboard() -> i32;
-        fn EmptyClipboard() -> i32;
-        fn SetClipboardData(u_format: u32, h_mem: Hglobal) -> Hglobal;
-        fn GetClipboardData(u_format: u32) -> Hglobal;
-        fn IsClipboardFormatAvailable(format: u32) -> i32;
-        fn RegisterClipboardFormatW(lpsz_format: *const u16) -> u32;
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
-        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> Hglobal;
-        fn GlobalLock(h_mem: Hglobal) -> *mut c_void;
-        fn GlobalUnlock(h_mem: Hglobal) -> i32;
-        fn GlobalSize(h_mem: Hglobal) -> usize;
-        fn GlobalFree(h_mem: Hglobal) -> Hglobal;
-        fn Sleep(dw_milliseconds: u32);
-    }
-
-    struct ClipboardGuard {
-        owner: Hwnd,
-    }
-
-    impl ClipboardGuard {
-        fn open(needs_owner: bool) -> Result<Self, ClipboardError> {
-            let owner = if needs_owner {
-                let class_name: [u16; 7] = [
-                    b'S' as u16,
-                    b'T' as u16,
-                    b'A' as u16,
-                    b'T' as u16,
-                    b'I' as u16,
-                    b'C' as u16,
-                    0,
-                ];
-                // SAFETY: Creating a message-only STATIC window with valid NUL-terminated UTF-16 class name.
-                let hwnd = unsafe {
-                    let hinst = GetModuleHandleW(null());
-                    CreateWindowExW(
-                        0,
-                        class_name.as_ptr(),
-                        null(),
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        HWND_MESSAGE,
-                        null_mut(),
-                        hinst,
-                        null_mut(),
-                    )
-                };
-                if hwnd.is_null() {
-                    return Err(ClipboardError::Unavailable(
-                        "CreateWindowExW(HWND_MESSAGE) failed".to_string(),
-                    ));
-                }
-                hwnd
-            } else {
-                null_mut()
-            };
-
-            let mut opened = false;
-            for _ in 0..OPEN_CLIPBOARD_ATTEMPTS {
-                // SAFETY: `owner` is either NULL or a valid HWND created on this thread.
-                if unsafe { OpenClipboard(owner) } != 0 {
-                    opened = true;
-                    break;
-                }
-                // SAFETY: Short sleep between OpenClipboard contention retries.
-                unsafe { Sleep(OPEN_CLIPBOARD_RETRY_MS) };
-            }
-            if !opened {
-                if !owner.is_null() {
-                    // SAFETY: Destroy the owner window we created on this thread.
-                    unsafe { DestroyWindow(owner) };
-                }
-                return Err(ClipboardError::Unavailable(
-                    "OpenClipboard failed after 10x5ms retries".to_string(),
-                ));
-            }
-            Ok(Self { owner })
-        }
-    }
-
-    impl Drop for ClipboardGuard {
-        fn drop(&mut self) {
-            // SAFETY: Clipboard was opened by this guard and owner belongs to this thread.
-            unsafe {
-                CloseClipboard();
-                if !self.owner.is_null() {
-                    DestroyWindow(self.owner);
-                }
-            }
-        }
-    }
-
-    pub(super) fn write_text(text: &str) -> Result<(), ClipboardError> {
-        let _guard = ClipboardGuard::open(true)?;
-        let mut utf16: Vec<u16> = text.encode_utf16().collect();
-        utf16.push(0);
-        let byte_len = utf16.len() * std::mem::size_of::<u16>();
-
-        // SAFETY: Allocate moveable HGLOBAL, copy UTF-16 + NUL, hand ownership to Windows via SetClipboardData.
-        unsafe {
-            let handle = GlobalAlloc(GMEM_MOVEABLE, byte_len);
-            if handle.is_null() {
-                return Err(ClipboardError::Io("GlobalAlloc failed".to_string()));
-            }
-            let ptr = GlobalLock(handle) as *mut u16;
-            if ptr.is_null() {
-                GlobalFree(handle);
-                return Err(ClipboardError::Io("GlobalLock failed".to_string()));
-            }
-            std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr, utf16.len());
-            GlobalUnlock(handle);
-
-            if EmptyClipboard() == 0 || SetClipboardData(CF_UNICODETEXT, handle).is_null() {
-                GlobalFree(handle);
-                return Err(ClipboardError::Unavailable("SetClipboardData failed".to_string()));
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn read_text() -> Result<String, ClipboardError> {
-        let _guard = ClipboardGuard::open(false)?;
-        // SAFETY: Clipboard is open; verify format, lock HGLOBAL, bound scan by GlobalSize, unlock.
-        unsafe {
-            if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
-                return Err(ClipboardError::NoContent);
-            }
-            let handle = GetClipboardData(CF_UNICODETEXT);
-            if handle.is_null() {
-                return Err(ClipboardError::NoContent);
-            }
-            let cap_units = GlobalSize(handle) / std::mem::size_of::<u16>();
-            let ptr = GlobalLock(handle) as *const u16;
-            if ptr.is_null() || cap_units == 0 {
-                if !ptr.is_null() {
-                    GlobalUnlock(handle);
-                }
-                return Err(ClipboardError::NoContent);
-            }
-            let slice = std::slice::from_raw_parts(ptr, cap_units);
-            let len = slice.iter().position(|&u| u == 0).unwrap_or(slice.len());
-            let result = String::from_utf16_lossy(&slice[..len]);
-            GlobalUnlock(handle);
-            Ok(result)
-        }
-    }
-
-    fn copy_hglobal_bytes(format: u32) -> Option<Vec<u8>> {
-        // SAFETY: Caller holds an open ClipboardGuard.
-        unsafe {
-            if IsClipboardFormatAvailable(format) == 0 {
-                return None;
-            }
-            let handle = GetClipboardData(format);
-            if handle.is_null() {
-                return None;
-            }
-            let size = GlobalSize(handle);
-            let ptr = GlobalLock(handle) as *const u8;
-            if ptr.is_null() || size == 0 {
-                if !ptr.is_null() {
-                    GlobalUnlock(handle);
-                }
-                return None;
-            }
-            let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
-            GlobalUnlock(handle);
-            Some(bytes)
-        }
-    }
-
-    pub(super) fn read_image_png(
-        limits: &ImageDecodeLimits,
-    ) -> Result<(Vec<u8>, ImageDimensions), ClipboardError> {
-        let _guard = ClipboardGuard::open(false)?;
-        let png_name: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
-        // SAFETY: Valid NUL-terminated UTF-16 clipboard format name.
-        let png_fmt = unsafe { RegisterClipboardFormatW(png_name.as_ptr()) };
-
-        if png_fmt != 0
-            && let Some(png_bytes) = copy_hglobal_bytes(png_fmt)
-        {
-            let (_, dims) = validate_image_budget(&png_bytes, Some(ImageFormatKind::Png), limits)
-                .map_err(|e| ClipboardError::ImageDecode(e.to_string()))?;
-            return Ok((png_bytes, dims));
-        }
-        if let Some(dib_v5) = copy_hglobal_bytes(CF_DIBV5) {
-            return dib_to_png(&dib_v5, limits);
-        }
-        if let Some(dib) = copy_hglobal_bytes(CF_DIB) {
-            return dib_to_png(&dib, limits);
-        }
-        Err(ClipboardError::NoContent)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kitty_image::ImageFormatKind;
+    use dib::{BI_BITFIELDS, BI_RGB};
+    use image::Rgba;
 
     #[derive(Default)]
     struct MockTransports {
@@ -1683,7 +941,6 @@ mod tests {
         assert_eq!(mock.calls, vec!["sink"]);
         assert_eq!(std::fs::read_to_string(&sink).unwrap(), "hello metis\nline 2");
 
-        // Overwriting atomically replaces contents cleanly with no temp leftovers.
         route_copy_with("second copy", &env, &mut mock).unwrap();
         assert_eq!(std::fs::read_to_string(&sink).unwrap(), "second copy");
         let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
@@ -1699,14 +956,12 @@ mod tests {
         let tmux = format_osc52("hello", Osc52Target::TmuxPassthrough).unwrap();
         assert_eq!(tmux, "\x1bPtmux;\x1b\x1b]52;c;aGVsbG8=\x07\x1b\\");
 
-        // Screen chunks long sequences into <= 252-byte DCS packets.
         let medium = "a".repeat(300);
         let screen = format_osc52(&medium, Osc52Target::ScreenPassthrough).unwrap();
         assert!(screen.starts_with("\x1bP\x1b]52;c;"));
         assert!(screen.matches("\x1bP").count() >= 2);
         assert_eq!(screen.matches("\x1bP").count(), screen.matches("\x1b\\").count());
 
-        // Rejects payloads > 100 KiB raw.
         let oversized = "x".repeat(OSC52_MAX_RAW_BYTES + 1);
         let err = format_osc52(&oversized, Osc52Target::Direct).unwrap_err();
         assert!(matches!(err, ClipboardError::PayloadTooLarge { .. }));
@@ -1716,12 +971,8 @@ mod tests {
     fn routing_covers_wsl_tmux_ssh_and_empty_selection() {
         let mut mock = MockTransports::default();
         let env = ClipboardEnv::default();
-        assert_eq!(
-            route_copy_with("", &env, &mut mock),
-            Err(ClipboardError::EmptySelection)
-        );
+        assert_eq!(route_copy_with("", &env, &mut mock), Err(ClipboardError::EmptySelection));
 
-        // Local WSL uses WSL bridge and skips OSC 52 on success.
         let wsl_env = ClipboardEnv {
             is_wsl: true,
             ..ClipboardEnv::default()
@@ -1733,7 +984,6 @@ mod tests {
         );
         assert_eq!(m1.calls, vec!["wsl"]);
 
-        // WSL failure inside tmux falls back to tmux, and if tmux fails, OSC 52 tmux passthrough.
         let wsl_tmux = ClipboardEnv {
             is_wsl: true,
             in_tmux: true,
@@ -1757,7 +1007,6 @@ mod tests {
 
     #[test]
     fn decodes_win32_cf_dib_and_cf_dibv5_to_png_and_rejects_bombs() {
-        // Construct a 2x2 32-bit bottom-up CF_DIB (40-byte header + 16 bytes BGRA).
         let mut dib = vec![0u8; 40 + 16];
         dib[0..4].copy_from_slice(&40u32.to_le_bytes());
         dib[4..8].copy_from_slice(&2i32.to_le_bytes());
@@ -1765,11 +1014,10 @@ mod tests {
         dib[12..14].copy_from_slice(&1u16.to_le_bytes());
         dib[14..16].copy_from_slice(&32u16.to_le_bytes());
         dib[16..20].copy_from_slice(&BI_RGB.to_le_bytes());
-        // Bottom row (y=1): blue, green; Top row (y=0): red, white (alpha=0 -> normalized to 255).
-        dib[40..44].copy_from_slice(&[255, 0, 0, 0]); // B=255
-        dib[44..48].copy_from_slice(&[0, 255, 0, 0]); // G=255
-        dib[48..52].copy_from_slice(&[0, 0, 255, 0]); // R=255
-        dib[52..56].copy_from_slice(&[255, 255, 255, 0]); // White
+        dib[40..44].copy_from_slice(&[255, 0, 0, 0]);
+        dib[44..48].copy_from_slice(&[0, 255, 0, 0]);
+        dib[48..52].copy_from_slice(&[0, 0, 255, 0]);
+        dib[52..56].copy_from_slice(&[255, 255, 255, 0]);
 
         let (png, dims) = dib_to_png(&dib, &ImageDecodeLimits::default()).unwrap();
         assert_eq!(dims, ImageDimensions { width_px: 2, height_px: 2 });
@@ -1778,7 +1026,6 @@ mod tests {
         assert_eq!(*decoded.get_pixel(0, 0), Rgba([255, 0, 0, 255]));
         assert_eq!(*decoded.get_pixel(0, 1), Rgba([0, 0, 255, 255]));
 
-        // Forged 30000x30000 DIB rejected before allocating pixels.
         let mut bomb = vec![0u8; 40];
         bomb[0..4].copy_from_slice(&40u32.to_le_bytes());
         bomb[4..8].copy_from_slice(&30_000i32.to_le_bytes());
@@ -1823,19 +1070,17 @@ mod tests {
         dib[12..14].copy_from_slice(&1u16.to_le_bytes());
         dib[14..16].copy_from_slice(&32u16.to_le_bytes());
         dib[16..20].copy_from_slice(&BI_BITFIELDS.to_le_bytes());
-        dib[32..36].copy_from_slice(&u32::MAX.to_le_bytes()); // huge forged clr_used
+        dib[32..36].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(dib_to_png(&dib, &ImageDecodeLimits::default()).is_err());
     }
 
     #[cfg(unix)]
     #[test]
     fn run_stdin_tool_bounds_stalled_writes_and_reaps_failing_child() {
-        // Immediate exit with EPIPE on large write returns cleanly without hanging or leaking zombie.
         let big = vec![b'x'; 256 * 1024];
         let err = run_stdin_tool("false", &[], &big, Duration::from_secs(1)).unwrap_err();
         assert!(matches!(err, ClipboardError::Unavailable(_)), "{err:?}");
 
-        // Stalled child that ignores stdin is killed and reaped right at timeout.
         let start = Instant::now();
         let err2 = run_stdin_tool("sleep", &["5"], &big, Duration::from_millis(80)).unwrap_err();
         assert!(matches!(err2, ClipboardError::Unavailable(_)), "{err2:?}");
@@ -1845,8 +1090,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn wsl_powershell_scripts_include_retry_and_system_drawing() {
-        assert!(linux_backend::WSL_WARM_PS_SCRIPT.contains("SetDataObject($text, $true, 10, 5)"));
-        assert!(linux_backend::WSL_IMAGE_PASTE_PS_SCRIPT.contains("Add-Type -AssemblyName System.Drawing"));
-        assert!(linux_backend::WSL_IMAGE_PASTE_PS_SCRIPT.contains("Add-Type -AssemblyName System.Windows.Forms"));
+        assert!(linux::WSL_WARM_PS_SCRIPT.contains("SetDataObject($text, $true, 10, 5)"));
+        assert!(linux::WSL_IMAGE_PASTE_PS_SCRIPT.contains("Add-Type -AssemblyName System.Drawing"));
+        assert!(linux::WSL_IMAGE_PASTE_PS_SCRIPT.contains("Add-Type -AssemblyName System.Windows.Forms"));
     }
 }

@@ -5,8 +5,12 @@ use std::collections::{HashMap, HashSet};
 
 use metis_tui_render::display_width;
 
-use super::canvas::{ArrowHead, CellRole, DiagramCanvas, LineStyle, MermaidArt, NodeShape, normalize_label};
-use super::{DiagramKind, Direction, MermaidConfig, MermaidError};
+use super::canvas::{
+    ArrowHead, CellRole, DiagramCanvas, FrameStyle, LineStyle, MermaidArt, NodeShape,
+    normalize_label,
+};
+use super::graph_layout::{PlacedBox, assign_layers, outer_right_route, vertical_adjacent_route};
+use super::{DiagramKind, Direction, MermaidConfig, MermaidError, strip_ci_word, strip_comment};
 
 #[derive(Clone, Debug)]
 struct FlowNode {
@@ -114,21 +118,6 @@ pub fn render(
 // Flowchart / Graph Parser
 // ---------------------------------------------------------------------------
 
-fn strip_comment(line: &str) -> &str {
-    let mut in_quote = false;
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'"' {
-            in_quote = !in_quote;
-        } else if !in_quote && i + 1 < bytes.len() && bytes[i] == b'%' && bytes[i + 1] == b'%' {
-            return &line[..i];
-        }
-        i += 1;
-    }
-    line
-}
-
 fn split_statements(line: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
@@ -226,19 +215,6 @@ fn parse_flowchart(source: &str) -> Result<FlowGraph, MermaidError> {
         graph.warnings.push("unclosed subgraph block".to_string());
     }
     Ok(graph)
-}
-
-fn strip_ci_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
-    let head = s.as_bytes().get(..word.len())?;
-    if !head.eq_ignore_ascii_case(word.as_bytes()) {
-        return None;
-    }
-    let tail = &s[word.len()..];
-    if tail.is_empty() || tail.starts_with(char::is_whitespace) {
-        Some(tail.trim())
-    } else {
-        None
-    }
 }
 
 fn parse_subgraph_title(rest: &str, idx: usize) -> String {
@@ -638,82 +614,22 @@ fn parse_state_alias(s: &str) -> (String, String) {
 // Layered Layout + Orthogonal Routing
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug)]
-struct NodeBox {
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-}
-
-impl NodeBox {
-    fn cx(self) -> usize {
-        self.x + self.w / 2
-    }
-    fn cy(self) -> usize {
-        self.y + self.h / 2
-    }
-    fn right(self) -> usize {
-        self.x + self.w - 1
-    }
-    fn bottom(self) -> usize {
-        self.y + self.h - 1
-    }
-}
-
-fn assign_layers(graph: &FlowGraph) -> Vec<usize> {
-    let n = graph.nodes.len();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for e in &graph.edges {
-        if e.from != e.to && !adj[e.from].contains(&e.to) {
-            adj[e.from].push(e.to);
-        }
-    }
-
-    // DFS cycle-breaking to obtain a DAG edge set for layering.
-    let mut state = vec![0u8; n]; // 0=unvisited, 1=active, 2=done
-    let mut dag_edges: Vec<(usize, usize)> = Vec::new();
-    for start in 0..n {
-        if state[start] != 0 {
-            continue;
-        }
-        let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
-        state[start] = 1;
-        while let Some((u, idx)) = stack.last_mut() {
-            let u_val = *u;
-            if *idx < adj[u_val].len() {
-                let v = adj[u_val][*idx];
-                *idx += 1;
-                if state[v] == 0 {
-                    dag_edges.push((u_val, v));
-                    state[v] = 1;
-                    stack.push((v, 0));
-                } else if state[v] == 2 {
-                    dag_edges.push((u_val, v));
-                }
-                // Back-edge (state[v] == 1) omitted from DAG layering.
-            } else {
-                state[u_val] = 2;
-                stack.pop();
-            }
-        }
-    }
-
-    // Longest-path rank assignment via Bellman-Ford relaxation over DAG edges.
-    let mut rank = vec![0usize; n];
-    for _ in 0..n {
-        let mut changed = false;
-        for &(u, v) in &dag_edges {
-            if rank[v] < rank[u] + 1 {
-                rank[v] = rank[u] + 1;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    rank
+fn sort_layer_by_barycenter(
+    layer: &mut [usize],
+    ref_layer: &[usize],
+    neighbors: &[Vec<usize>],
+    nodes: &[FlowNode],
+) {
+    let pos_map: HashMap<usize, usize> = ref_layer.iter().enumerate().map(|(i, &n)| (n, i)).collect();
+    layer.sort_by(|&a, &b| {
+        let sa = nodes[a].subgraph.unwrap_or(usize::MAX);
+        let sb = nodes[b].subgraph.unwrap_or(usize::MAX);
+        sa.cmp(&sb).then_with(|| {
+            let ba = barycenter(&neighbors[a], &pos_map);
+            let bb = barycenter(&neighbors[b], &pos_map);
+            ba.total_cmp(&bb).then_with(|| a.cmp(&b))
+        })
+    });
 }
 
 fn order_layers(graph: &FlowGraph, ranks: &[usize]) -> Vec<Vec<usize>> {
@@ -739,39 +655,13 @@ fn order_layers(graph: &FlowGraph, ranks: &[usize]) -> Vec<Vec<usize>> {
     }
 
     for _ in 0..2 {
-        // Top-down sweep
         for r in 1..layers.len() {
-            let pos_map: HashMap<usize, usize> = layers[r - 1]
-                .iter()
-                .enumerate()
-                .map(|(i, &n)| (n, i))
-                .collect();
-            layers[r].sort_by(|&a, &b| {
-                let sa = graph.nodes[a].subgraph.unwrap_or(usize::MAX);
-                let sb = graph.nodes[b].subgraph.unwrap_or(usize::MAX);
-                sa.cmp(&sb).then_with(|| {
-                    let ba = barycenter(&parents[a], &pos_map);
-                    let bb = barycenter(&parents[b], &pos_map);
-                    ba.total_cmp(&bb).then_with(|| a.cmp(&b))
-                })
-            });
+            let (left, right) = layers.split_at_mut(r);
+            sort_layer_by_barycenter(&mut right[0], &left[r - 1], &parents, &graph.nodes);
         }
-        // Bottom-up sweep
         for r in (0..layers.len().saturating_sub(1)).rev() {
-            let pos_map: HashMap<usize, usize> = layers[r + 1]
-                .iter()
-                .enumerate()
-                .map(|(i, &n)| (n, i))
-                .collect();
-            layers[r].sort_by(|&a, &b| {
-                let sa = graph.nodes[a].subgraph.unwrap_or(usize::MAX);
-                let sb = graph.nodes[b].subgraph.unwrap_or(usize::MAX);
-                sa.cmp(&sb).then_with(|| {
-                    let ba = barycenter(&children[a], &pos_map);
-                    let bb = barycenter(&children[b], &pos_map);
-                    ba.total_cmp(&bb).then_with(|| a.cmp(&b))
-                })
-            });
+            let (left, right) = layers.split_at_mut(r + 1);
+            sort_layer_by_barycenter(&mut left[r], &right[0], &children, &graph.nodes);
         }
     }
 
@@ -805,7 +695,8 @@ fn node_dimensions(node: &FlowNode) -> (usize, usize) {
 }
 
 fn layout_and_draw(graph: &FlowGraph, kind: DiagramKind, config: &MermaidConfig) -> MermaidArt {
-    let ranks = assign_layers(graph);
+    let edge_pairs: Vec<(usize, usize)> = graph.edges.iter().map(|e| (e.from, e.to)).collect();
+    let ranks = assign_layers(graph.nodes.len(), &edge_pairs);
     let mut layers = order_layers(graph, &ranks);
     let horizontal = matches!(graph.direction, Direction::Lr | Direction::Rl);
     if matches!(graph.direction, Direction::Bt | Direction::Rl) {
@@ -836,7 +727,7 @@ fn layout_and_draw(graph: &FlowGraph, kind: DiagramKind, config: &MermaidConfig)
         config.padding_y.max(3)
     };
 
-    let mut boxes = vec![NodeBox { x: 0, y: 0, w: 0, h: 0 }; graph.nodes.len()];
+    let mut boxes = vec![PlacedBox::default(); graph.nodes.len()];
 
     if !horizontal {
         // Vertical layout (TD / TB / BT): layers stacked top-to-bottom.
@@ -850,7 +741,6 @@ fn layout_and_draw(graph: &FlowGraph, kind: DiagramKind, config: &MermaidConfig)
         let total_w = layer_widths.iter().copied().max().unwrap_or(0);
         let mut cur_y = margin_y;
         for (l_idx, layer) in layers.iter().enumerate() {
-            // Add vertical spacing when subgraph ownership changes between layers.
             if has_subgraphs && l_idx > 0 && layer_subgraph_differs(graph, &layers[l_idx - 1], layer) {
                 cur_y += 2;
             }
@@ -858,10 +748,9 @@ fn layout_and_draw(graph: &FlowGraph, kind: DiagramKind, config: &MermaidConfig)
             let mut cur_x = margin_x + (total_w.saturating_sub(layer_widths[l_idx])) / 2;
             for &n in layer {
                 let (w, h) = dims[n];
-                let dy = (layer_h - h) / 2;
-                boxes[n] = NodeBox {
+                boxes[n] = PlacedBox {
                     x: cur_x,
-                    y: cur_y + dy,
+                    y: cur_y + (layer_h - h) / 2,
                     w,
                     h,
                 };
@@ -888,9 +777,8 @@ fn layout_and_draw(graph: &FlowGraph, kind: DiagramKind, config: &MermaidConfig)
             let mut cur_y = margin_y + (total_h.saturating_sub(layer_heights[l_idx])) / 2;
             for &n in layer {
                 let (w, h) = dims[n];
-                let dx = (layer_w - w) / 2;
-                boxes[n] = NodeBox {
-                    x: cur_x + dx,
+                boxes[n] = PlacedBox {
+                    x: cur_x + (layer_w - w) / 2,
                     y: cur_y,
                     w,
                     h,
@@ -928,9 +816,7 @@ fn layout_and_draw(graph: &FlowGraph, kind: DiagramKind, config: &MermaidConfig)
             fy,
             fw,
             fh,
-            false,
-            LineStyle::Dashed,
-            CellRole::SubgraphBorder,
+            FrameStyle::subgraph(LineStyle::Dashed),
             Some(&graph.subgraphs[sg_idx].title),
         );
     }
@@ -996,79 +882,64 @@ struct RoutedEdge {
 }
 
 fn route_vertical_edge(
-    a: NodeBox,
-    b: NodeBox,
+    a: PlacedBox,
+    b: PlacedBox,
     la: usize,
     lb: usize,
     edge_idx: usize,
     outer_right: &mut usize,
     edge: &FlowEdge,
 ) -> RoutedEdge {
-    if lb == la + 1 {
-        let sx = a.cx();
-        let sy = a.bottom() + 1;
-        let tx = b.cx();
-        let ty = b.y.saturating_sub(1);
-        let mid_y = if sy <= ty { (sy + ty) / 2 } else { sy };
-        let points = if sx == tx {
-            vec![(sx, sy), (tx, ty)]
+    if lb == la + 1 || la == lb + 1 {
+        let downward = lb == la + 1;
+        let geom = vertical_adjacent_route(a, b, downward);
+        let (start_dir, target_dir) = if downward {
+            (ArrowHead::Up, ArrowHead::Down)
         } else {
-            vec![(sx, sy), (sx, mid_y), (tx, mid_y), (tx, ty)]
+            (ArrowHead::Down, ArrowHead::Up)
         };
         RoutedEdge {
-            points,
-            start_head: end_to_arrow(edge.start_end, ArrowHead::Up),
-            target_head: end_to_arrow(edge.target_end, ArrowHead::Down),
-            label_pos: ((sx + tx) / 2, mid_y),
-        }
-    } else if la == lb + 1 {
-        let sx = a.cx();
-        let sy = a.y.saturating_sub(1);
-        let tx = b.cx();
-        let ty = b.bottom() + 1;
-        let mid_y = (sy + ty) / 2;
-        let points = if sx == tx {
-            vec![(sx, sy), (tx, ty)]
-        } else {
-            vec![(sx, sy), (sx, mid_y), (tx, mid_y), (tx, ty)]
-        };
-        RoutedEdge {
-            points,
-            start_head: end_to_arrow(edge.start_end, ArrowHead::Down),
-            target_head: end_to_arrow(edge.target_end, ArrowHead::Up),
-            label_pos: ((sx + tx) / 2, mid_y),
+            points: geom.points,
+            start_head: end_to_arrow(edge.start_end, start_dir),
+            target_head: end_to_arrow(edge.target_end, target_dir),
+            label_pos: geom.label_pos,
         }
     } else {
         let lane_x = *outer_right + (edge_idx % 4) * 2;
         *outer_right = (*outer_right).max(lane_x + 2);
-        let sx = a.right() + 1;
-        let sy = a.cy();
-        let tx = b.right() + 1;
-        let ty = b.cy();
+        let geom = outer_right_route(a, b, lane_x);
         RoutedEdge {
-            points: vec![(sx, sy), (lane_x, sy), (lane_x, ty), (tx, ty)],
+            points: geom.points,
             start_head: end_to_arrow(edge.start_end, ArrowHead::Left),
             target_head: end_to_arrow(edge.target_end, ArrowHead::Left),
-            label_pos: (lane_x, (sy + ty) / 2),
+            label_pos: geom.label_pos,
         }
     }
 }
 
 fn route_horizontal_edge(
-    a: NodeBox,
-    b: NodeBox,
+    a: PlacedBox,
+    b: PlacedBox,
     la: usize,
     lb: usize,
     edge_idx: usize,
     outer_bottom: &mut usize,
     edge: &FlowEdge,
 ) -> RoutedEdge {
-    if lb == la + 1 {
-        let sx = a.right() + 1;
+    if lb == la + 1 || la == lb + 1 {
+        let rightward = lb == la + 1;
+        let (sx, tx, mid_x, start_dir, target_dir) = if rightward {
+            let sx = a.right() + 1;
+            let tx = b.x.saturating_sub(1);
+            let mid_x = if sx <= tx { (sx + tx) / 2 } else { sx };
+            (sx, tx, mid_x, ArrowHead::Left, ArrowHead::Right)
+        } else {
+            let sx = a.x.saturating_sub(1);
+            let tx = b.right() + 1;
+            (sx, tx, (sx + tx) / 2, ArrowHead::Right, ArrowHead::Left)
+        };
         let sy = a.cy();
-        let tx = b.x.saturating_sub(1);
         let ty = b.cy();
-        let mid_x = if sx <= tx { (sx + tx) / 2 } else { sx };
         let points = if sy == ty {
             vec![(sx, sy), (tx, ty)]
         } else {
@@ -1076,25 +947,8 @@ fn route_horizontal_edge(
         };
         RoutedEdge {
             points,
-            start_head: end_to_arrow(edge.start_end, ArrowHead::Left),
-            target_head: end_to_arrow(edge.target_end, ArrowHead::Right),
-            label_pos: (mid_x, (sy + ty) / 2),
-        }
-    } else if la == lb + 1 {
-        let sx = a.x.saturating_sub(1);
-        let sy = a.cy();
-        let tx = b.right() + 1;
-        let ty = b.cy();
-        let mid_x = (sx + tx) / 2;
-        let points = if sy == ty {
-            vec![(sx, sy), (tx, ty)]
-        } else {
-            vec![(sx, sy), (mid_x, sy), (mid_x, ty), (tx, ty)]
-        };
-        RoutedEdge {
-            points,
-            start_head: end_to_arrow(edge.start_end, ArrowHead::Right),
-            target_head: end_to_arrow(edge.target_end, ArrowHead::Left),
+            start_head: end_to_arrow(edge.start_end, start_dir),
+            target_head: end_to_arrow(edge.target_end, target_dir),
             label_pos: (mid_x, (sy + ty) / 2),
         }
     } else {

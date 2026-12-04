@@ -681,15 +681,15 @@ pub fn render_fullscreen_frame(
         let slot_y = transcript.y.saturating_add((vis_start - view.scroll_top) as u16);
         let slot_w = img.cell_size.columns.min(transcript.width).max(1);
         let slot_area = Rect::new(transcript.x, slot_y, slot_w, visible_rows as u16);
-        let prepared = kitty_cache.prepare_slot(
-            img.image_id,
-            img.generation,
-            &img.png_bytes,
-            img.dims,
-            img.cell_size,
-            slot_area,
+        let prepared = kitty_cache.prepare_slot(metis_tui_visual::KittySlotRequest {
+            image_id: img.image_id,
+            generation: img.generation,
+            png_bytes: &img.png_bytes,
+            dims: img.dims,
+            cell_size: img.cell_size,
+            area: slot_area,
             crop,
-        );
+        });
         visible_ids.push(prepared.slot.image_id);
         prepared_slots.push(prepared.slot);
     }

@@ -6,6 +6,7 @@
 pub mod canvas;
 mod class_er;
 mod flowchart;
+mod graph_layout;
 mod sequence;
 
 use std::fmt;
@@ -15,7 +16,8 @@ use metis_tui_render::{
     ThemeToken, WrapInputSpan, WrapOptions, display_width, wrap_spans,
 };
 
-pub use canvas::{CellRole, LineStyle, MermaidArt, NodeShape};
+use crate::attach_source_copy_spans;
+pub use canvas::{CellRole, FrameStyle, LineStyle, MermaidArt, NodeShape};
 
 /// Supported Mermaid diagram kinds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -136,6 +138,41 @@ impl Default for MermaidHookConfig {
             is_streaming: false,
             code_indent: "  ".to_string(),
         }
+    }
+}
+
+/// Strip a Mermaid `%%` line comment outside double-quoted strings.
+pub(super) fn strip_comment(line: &str) -> &str {
+    let mut in_quote = false;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_quote = !in_quote;
+        } else if !in_quote && i + 1 < bytes.len() && bytes[i] == b'%' && bytes[i + 1] == b'%' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
+/// Case-insensitively strip an ASCII prefix (UTF-8 safe because `head` is validated ASCII).
+pub(super) fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.as_bytes().get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix.as_bytes()) {
+        return None;
+    }
+    Some(&s[prefix.len()..])
+}
+
+/// Case-insensitively strip a leading ASCII keyword followed by EOF or whitespace.
+pub(super) fn strip_ci_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+    let tail = strip_prefix_ci(s, word)?;
+    if tail.is_empty() || tail.starts_with(char::is_whitespace) {
+        Some(tail.trim())
+    } else {
+        None
     }
 }
 
@@ -272,23 +309,7 @@ fn art_to_styled_rows(art: &MermaidArt, source: &str, theme: &Theme, copy_mode: 
         let row_w: usize = cells.iter().map(StyledSpan::display_width).sum();
 
         let copy_spans = match copy_mode {
-            MermaidCopyMode::MermaidSource => {
-                if idx == 0 {
-                    vec![CopySpan {
-                        col_start: 0,
-                        col_end: row_w,
-                        kind: CopySpanKind::Literal(trimmed_src.to_string()),
-                    }]
-                } else if row_w > 0 {
-                    vec![CopySpan {
-                        col_start: 0,
-                        col_end: row_w,
-                        kind: CopySpanKind::Decoration,
-                    }]
-                } else {
-                    Vec::new()
-                }
-            }
+            MermaidCopyMode::MermaidSource => Vec::new(),
             MermaidCopyMode::RenderedDiagram => {
                 let plain = art.plain.get(idx).cloned().unwrap_or_default();
                 vec![CopySpan {
@@ -305,6 +326,9 @@ fn art_to_styled_rows(art: &MermaidArt, source: &str, theme: &Theme, copy_mode: 
             line_break: brk,
             soft_wrap_bridge: String::new(),
         });
+    }
+    if copy_mode == MermaidCopyMode::MermaidSource {
+        attach_source_copy_spans(&mut rows, 0, trimmed_src);
     }
     rows
 }

@@ -7,8 +7,11 @@ use std::collections::HashMap;
 
 use metis_tui_render::display_width;
 
-use super::canvas::{ArrowHead, CellRole, DiagramCanvas, LineStyle, MermaidArt, NodeShape, normalize_label};
-use super::{DiagramKind, MermaidConfig, MermaidError};
+use super::canvas::{
+    ArrowHead, CellRole, DiagramCanvas, FrameStyle, LineStyle, MermaidArt, NodeShape,
+    normalize_label,
+};
+use super::{DiagramKind, MermaidConfig, MermaidError, strip_ci_word, strip_prefix_ci};
 
 #[derive(Clone, Debug)]
 struct Participant {
@@ -195,14 +198,6 @@ fn parse_sequence(source: &str) -> Result<SeqDiagram, MermaidError> {
     Ok(diagram)
 }
 
-fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    let head = s.as_bytes().get(..prefix.len())?;
-    if !head.eq_ignore_ascii_case(prefix.as_bytes()) {
-        return None;
-    }
-    Some(&s[prefix.len()..])
-}
-
 fn parse_participant_decl(rest: &str) -> (String, Option<String>) {
     if let Some(as_pos) = rest.to_ascii_lowercase().find(" as ") {
         let id = rest[..as_pos].trim().to_string();
@@ -214,26 +209,21 @@ fn parse_participant_decl(rest: &str) -> (String, Option<String>) {
     }
 }
 
-fn parse_block_start(line: &str) -> Option<(String, String)> {
-    for kw in ["loop", "alt", "opt", "par", "critical", "break", "rect"] {
-        if let Some(rest) = strip_prefix_ci(line, kw)
-            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-        {
-            return Some((kw.to_string(), rest.trim().to_string()));
+fn match_block_keyword(line: &str, keywords: &[&str]) -> Option<(String, String)> {
+    for &kw in keywords {
+        if let Some(rest) = strip_ci_word(line, kw) {
+            return Some((kw.to_string(), rest.to_string()));
         }
     }
     None
 }
 
+fn parse_block_start(line: &str) -> Option<(String, String)> {
+    match_block_keyword(line, &["loop", "alt", "opt", "par", "critical", "break", "rect"])
+}
+
 fn parse_block_divider(line: &str) -> Option<(String, String)> {
-    for kw in ["else", "and", "option"] {
-        if let Some(rest) = strip_prefix_ci(line, kw)
-            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
-        {
-            return Some((kw.to_string(), rest.trim().to_string()));
-        }
-    }
-    None
+    match_block_keyword(line, &["else", "and", "option"])
 }
 
 fn parse_note(diagram: &mut SeqDiagram, rest: &str) -> Option<SeqItem> {
@@ -561,9 +551,7 @@ fn draw_sequence(diagram: &SeqDiagram, config: &MermaidConfig) -> MermaidArt {
             frame.top_y,
             fw,
             fh,
-            false,
-            LineStyle::Solid,
-            CellRole::SubgraphBorder,
+            FrameStyle::subgraph(LineStyle::Solid),
             Some(&frame.title),
         );
         for (div_y, div_label) in &frame.dividers {

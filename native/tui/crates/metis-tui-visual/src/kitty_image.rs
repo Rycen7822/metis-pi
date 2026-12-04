@@ -24,7 +24,7 @@ pub const KITTY_CHUNK_SIZE: usize = 4096;
 pub const MAX_HYPERLINK_URL_LENGTH: usize = 8192;
 
 /// Delete all visible Kitty graphics placements while keeping uploaded image data.
-pub const KITTY_DELETE_PLACEMENTS: &str = "\x1b_Ga=d,d=a,q=2\x1b\\";
+pub use metis_tui_render::KITTY_DELETE_PLACEMENTS;
 
 /// Delete all visible Kitty graphics placements AND free uploaded image data.
 pub const KITTY_DELETE_ALL_IMAGES: &str = "\x1b_Ga=d,d=A,q=2\x1b\\";
@@ -332,24 +332,11 @@ pub fn parse_image_dimensions(
     Some((format, dims))
 }
 
-/// Validate encoded size and header dimensions against `limits` BEFORE allocating full pixel buffers.
-pub fn validate_image_budget(
-    bytes: &[u8],
-    format_hint: Option<ImageFormatKind>,
+/// Validate parsed image dimensions against pixel and decoded-byte budgets.
+pub(crate) fn validate_dimensions_budget(
+    dims: ImageDimensions,
     limits: &ImageDecodeLimits,
-) -> Result<(ImageFormatKind, ImageDimensions), ImageError> {
-    if bytes.len() > limits.max_encoded_bytes {
-        return Err(ImageError::EncodedTooLarge {
-            actual: bytes.len(),
-            limit: limits.max_encoded_bytes,
-        });
-    }
-    let format = format_hint
-        .or_else(|| ImageFormatKind::detect(bytes))
-        .ok_or(ImageError::UnsupportedFormat)?;
-    let (_, dims) = parse_image_dimensions(bytes, Some(format))
-        .ok_or(ImageError::InvalidHeader("could not read image dimensions"))?;
-
+) -> Result<(), ImageError> {
     if dims.width_px > limits.max_dimension || dims.height_px > limits.max_dimension {
         return Err(ImageError::DimensionExceeded {
             width: dims.width_px,
@@ -371,17 +358,36 @@ pub fn validate_image_budget(
             max_bytes: limits.max_decoded_bytes,
         });
     }
-    Ok((format, dims))
+    Ok(())
 }
 
-/// Transcode a non-PNG image (JPEG/GIF/WebP) to PNG, enforcing `limits` prior to allocation.
-/// PNG inputs are validated and passed through without re-encoding.
-pub fn transcode_to_png(
+/// Validate encoded size and header dimensions against `limits` BEFORE allocating full pixel buffers.
+pub fn validate_image_budget(
     bytes: &[u8],
     format_hint: Option<ImageFormatKind>,
     limits: &ImageDecodeLimits,
+) -> Result<(ImageFormatKind, ImageDimensions), ImageError> {
+    if bytes.len() > limits.max_encoded_bytes {
+        return Err(ImageError::EncodedTooLarge {
+            actual: bytes.len(),
+            limit: limits.max_encoded_bytes,
+        });
+    }
+    let format = format_hint
+        .or_else(|| ImageFormatKind::detect(bytes))
+        .ok_or(ImageError::UnsupportedFormat)?;
+    let (_, dims) = parse_image_dimensions(bytes, Some(format))
+        .ok_or(ImageError::InvalidHeader("could not read image dimensions"))?;
+    validate_dimensions_budget(dims, limits)?;
+    Ok((format, dims))
+}
+
+fn transcode_validated_to_png(
+    bytes: &[u8],
+    format: ImageFormatKind,
+    dims: ImageDimensions,
+    limits: &ImageDecodeLimits,
 ) -> Result<(Vec<u8>, ImageDimensions), ImageError> {
-    let (format, dims) = validate_image_budget(bytes, format_hint, limits)?;
     if format == ImageFormatKind::Png {
         return Ok((bytes.to_vec(), dims));
     }
@@ -401,17 +407,23 @@ pub fn transcode_to_png(
         width_px: img.width(),
         height_px: img.height(),
     };
-    if decoded_dims.pixel_count() > limits.max_pixels {
-        return Err(ImageError::PixelBudgetExceeded {
-            pixels: decoded_dims.pixel_count(),
-            max_pixels: limits.max_pixels,
-        });
-    }
+    validate_dimensions_budget(decoded_dims, limits)?;
 
     let mut out = Cursor::new(Vec::new());
     img.write_to(&mut out, ImageFormat::Png)
         .map_err(|e| ImageError::EncodeFailed(e.to_string()))?;
     Ok((out.into_inner(), decoded_dims))
+}
+
+/// Transcode a non-PNG image (JPEG/GIF/WebP) to PNG, enforcing `limits` prior to allocation.
+/// PNG inputs are validated and passed through without re-encoding.
+pub fn transcode_to_png(
+    bytes: &[u8],
+    format_hint: Option<ImageFormatKind>,
+    limits: &ImageDecodeLimits,
+) -> Result<(Vec<u8>, ImageDimensions), ImageError> {
+    let (format, dims) = validate_image_budget(bytes, format_hint, limits)?;
+    transcode_validated_to_png(bytes, format, dims, limits)
 }
 
 // ---------------------------------------------------------------------------
@@ -470,7 +482,7 @@ impl PngTranscodeCache {
         source_bytes: &[u8],
         format_hint: Option<ImageFormatKind>,
     ) -> Result<(Vec<u8>, ImageDimensions), ImageError> {
-        let (format, _) = validate_image_budget(source_bytes, format_hint, &self.limits)?;
+        let (format, header_dims) = validate_image_budget(source_bytes, format_hint, &self.limits)?;
         if let Some(pos) = self
             .entries
             .iter()
@@ -482,7 +494,7 @@ impl PngTranscodeCache {
             return Ok(result);
         }
 
-        let (png_bytes, dims) = transcode_to_png(source_bytes, Some(format), &self.limits)?;
+        let (png_bytes, dims) = transcode_validated_to_png(source_bytes, format, header_dims, &self.limits)?;
         let entry_footprint = source_bytes.len().saturating_add(png_bytes.len());
         if entry_footprint <= self.max_cached_bytes {
             while self.entries.len() >= self.max_entries
@@ -514,6 +526,13 @@ impl PngTranscodeCache {
 pub fn parse_csi_16t_response(response: &str) -> Option<CellDimensions> {
     let body = response.strip_prefix("\x1b[6;")?.strip_suffix('t')?;
     let (h_str, w_str) = body.split_once(';')?;
+    if h_str.is_empty()
+        || w_str.is_empty()
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !w_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
     let height_px: u32 = h_str.parse().ok()?;
     let width_px: u32 = w_str.parse().ok()?;
     if (1..=512).contains(&width_px) && (1..=512).contains(&height_px) {
@@ -681,6 +700,28 @@ pub struct KittyPlacementOptions {
     pub crop: Option<KittyVerticalCrop>,
 }
 
+fn push_placement_params(
+    params: &mut Vec<String>,
+    placement_id: Option<u32>,
+    columns: Option<u16>,
+    rows: Option<u16>,
+    crop: Option<KittyVerticalCrop>,
+) {
+    if let Some(pid) = placement_id {
+        params.push(format!("p={pid}"));
+    }
+    if let Some(cols) = columns {
+        params.push(format!("c={cols}"));
+    }
+    if let Some(crop) = crop {
+        params.push(format!("y={}", crop.source_y));
+        params.push(format!("h={}", crop.source_height));
+        params.push(format!("r={}", crop.visible_rows));
+    } else if let Some(rows) = rows {
+        params.push(format!("r={rows}"));
+    }
+}
+
 /// Encode PNG bytes into a Kitty graphics `a=T,f=100,q=2` APC sequence split into 4096-byte chunks.
 pub fn encode_kitty_transmit(png_bytes: &[u8], opts: &KittyTransmitOptions) -> String {
     let b64 = base64::engine::general_purpose::STANDARD.encode(png_bytes);
@@ -695,19 +736,7 @@ pub fn encode_kitty_transmit_base64(base64_png: &str, opts: &KittyTransmitOption
         params.push("C=1".to_string());
     }
     params.push(format!("i={safe_id}"));
-    if let Some(pid) = opts.placement_id {
-        params.push(format!("p={pid}"));
-    }
-    if let Some(cols) = opts.columns {
-        params.push(format!("c={cols}"));
-    }
-    if let Some(crop) = opts.crop {
-        params.push(format!("y={}", crop.source_y));
-        params.push(format!("h={}", crop.source_height));
-        params.push(format!("r={}", crop.visible_rows));
-    } else if let Some(rows) = opts.rows {
-        params.push(format!("r={rows}"));
-    }
+    push_placement_params(&mut params, opts.placement_id, opts.columns, opts.rows, opts.crop);
 
     let header = params.join(",");
     if base64_png.len() <= KITTY_CHUNK_SIZE {
@@ -749,19 +778,7 @@ pub fn encode_kitty_placement(image_id: u32, opts: &KittyPlacementOptions) -> St
     if !opts.move_cursor {
         params.push("C=1".to_string());
     }
-    if let Some(pid) = opts.placement_id {
-        params.push(format!("p={pid}"));
-    }
-    if let Some(cols) = opts.columns {
-        params.push(format!("c={cols}"));
-    }
-    if let Some(crop) = opts.crop {
-        params.push(format!("y={}", crop.source_y));
-        params.push(format!("h={}", crop.source_height));
-        params.push(format!("r={}", crop.visible_rows));
-    } else if let Some(rows) = opts.rows {
-        params.push(format!("r={rows}"));
-    }
+    push_placement_params(&mut params, opts.placement_id, opts.columns, opts.rows, opts.crop);
     format!("\x1b_G{}\x1b\\", params.join(","))
 }
 
@@ -826,6 +843,18 @@ pub struct UploadedKittyImage {
     pub decoded_bytes: u64,
 }
 
+/// Input parameters for [`KittyImageCache::prepare_slot`].
+#[derive(Clone, Copy, Debug)]
+pub struct KittySlotRequest<'a> {
+    pub image_id: u32,
+    pub generation: u64,
+    pub png_bytes: &'a [u8],
+    pub dims: ImageDimensions,
+    pub cell_size: ImageCellSize,
+    pub area: Rect,
+    pub crop: Option<KittyVerticalCrop>,
+}
+
 /// Result of preparing a Kitty image placement through [`KittyImageCache`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedKittySlot {
@@ -876,40 +905,30 @@ impl KittyImageCache {
         self.entries.iter().any(|e| e.image_id == image_id)
     }
 
-    /// Prepare a `KittyImageSlot` for `area`: emits a cheap `a=p` placement if `(image_id, generation)`
+    /// Prepare a `KittyImageSlot` for `req.area`: emits a cheap `a=p` placement if `(image_id, generation)`
     /// is already cached, otherwise transmits full `a=T` PNG data and records it in the LRU.
-    #[allow(clippy::too_many_arguments)]
-    pub fn prepare_slot(
-        &mut self,
-        image_id: u32,
-        generation: u64,
-        png_bytes: &[u8],
-        dims: ImageDimensions,
-        cell_size: ImageCellSize,
-        area: Rect,
-        crop: Option<KittyVerticalCrop>,
-    ) -> PreparedKittySlot {
-        let safe_id = image_id.clamp(1, KITTY_MAX_IMAGE_ID);
+    pub fn prepare_slot(&mut self, req: KittySlotRequest<'_>) -> PreparedKittySlot {
+        let safe_id = req.image_id.clamp(1, KITTY_MAX_IMAGE_ID);
         if let Some(pos) = self.entries.iter().position(|e| e.image_id == safe_id) {
             let existing = self.entries[pos];
-            if existing.generation == generation {
+            if existing.generation == req.generation {
                 let mut touched = self.entries.remove(pos).unwrap();
-                touched.cell_size = cell_size;
+                touched.cell_size = req.cell_size;
                 self.entries.push_back(touched);
                 let seq = encode_kitty_placement(
                     safe_id,
                     &KittyPlacementOptions {
                         placement_id: None,
-                        columns: Some(cell_size.columns),
-                        rows: Some(cell_size.rows),
+                        columns: Some(req.cell_size.columns),
+                        rows: Some(req.cell_size.rows),
                         move_cursor: false,
-                        crop,
+                        crop: req.crop,
                     },
                 );
                 return PreparedKittySlot {
                     slot: KittyImageSlot {
                         image_id: safe_id,
-                        area,
+                        area: req.area,
                         sequence: seq,
                     },
                     reused_upload: true,
@@ -921,29 +940,29 @@ impl KittyImageCache {
         }
 
         let seq = encode_kitty_transmit(
-            png_bytes,
+            req.png_bytes,
             &KittyTransmitOptions {
                 image_id: safe_id,
                 placement_id: None,
-                columns: Some(cell_size.columns),
-                rows: Some(cell_size.rows),
+                columns: Some(req.cell_size.columns),
+                rows: Some(req.cell_size.rows),
                 move_cursor: false,
-                crop,
+                crop: req.crop,
             },
         );
-        let decoded_bytes = dims.decoded_rgba_bytes();
+        let decoded_bytes = req.dims.decoded_rgba_bytes();
         self.total_decoded_bytes = self.total_decoded_bytes.saturating_add(decoded_bytes);
         self.entries.push_back(UploadedKittyImage {
             image_id: safe_id,
-            generation,
-            dims,
-            cell_size,
+            generation: req.generation,
+            dims: req.dims,
+            cell_size: req.cell_size,
             decoded_bytes,
         });
         PreparedKittySlot {
             slot: KittyImageSlot {
                 image_id: safe_id,
-                area,
+                area: req.area,
                 sequence: seq,
             },
             reused_upload: false,
@@ -979,6 +998,12 @@ impl KittyImageCache {
 // Overlay Occlusion Stripping (integrates with `metis_tui_render::CellBuffer`)
 // ---------------------------------------------------------------------------
 
+fn is_slot_occluded(slot: &KittyImageSlot, overlays: &[Rect]) -> bool {
+    overlays
+        .iter()
+        .any(|ov| !ov.is_empty() && !slot.area.intersect(*ov).is_empty())
+}
+
 /// Strip any `KittyImageSlot` intersecting one or more active overlay `Rect`s.
 /// Returns the removed slots so callers can track occluded image IDs if needed.
 pub fn strip_occluded_kitty_slots(
@@ -988,10 +1013,7 @@ pub fn strip_occluded_kitty_slots(
     let mut removed = Vec::new();
     let mut kept = Vec::with_capacity(slots.len());
     for slot in slots.drain(..) {
-        let occluded = overlays
-            .iter()
-            .any(|ov| !ov.is_empty() && !slot.area.intersect(*ov).is_empty());
-        if occluded {
+        if is_slot_occluded(&slot, overlays) {
             removed.push(slot);
         } else {
             kept.push(slot);
@@ -1009,13 +1031,7 @@ pub fn apply_kitty_slots_with_occlusion(
 ) {
     let bounds = buffer.bounds();
     for slot in slots {
-        if slot.area.intersect(bounds).is_empty() {
-            continue;
-        }
-        let occluded = overlays
-            .iter()
-            .any(|ov| !ov.is_empty() && !slot.area.intersect(*ov).is_empty());
-        if !occluded {
+        if !slot.area.intersect(bounds).is_empty() && !is_slot_occluded(slot, overlays) {
             buffer.add_kitty_slot(slot.clone());
         }
     }
@@ -1093,6 +1109,34 @@ pub fn format_osc8_hyperlink(text: &str, url: &str) -> String {
     format!("\x1b]8;;{clean}\x1b\\{text}\x1b]8;;\x1b\\")
 }
 
+struct ImageFallbackParts {
+    display_name: Option<(String, Option<String>)>,
+    meta_tail: String,
+}
+
+fn prepare_fallback_parts(
+    mime_type: &str,
+    dims: Option<ImageDimensions>,
+    filename: Option<&str>,
+    osc8_hyperlinks: bool,
+    home_dir: Option<&str>,
+) -> ImageFallbackParts {
+    let clean_mime = sanitize_untrusted(mime_type, SanitizeMode::SingleLine);
+    let display_name = filename.map(|name| {
+        let shortened = shorten_home_path(name, home_dir);
+        let display = sanitize_untrusted(&shortened, SanitizeMode::SingleLine)
+            .trim()
+            .to_string();
+        let url = osc8_hyperlinks.then(|| path_to_file_url(name)).flatten();
+        (display, url)
+    });
+    let mut meta_tail = format!("[{}]", clean_mime.trim());
+    if let Some(d) = dims {
+        meta_tail.push_str(&format!(" {}x{}", d.width_px, d.height_px));
+    }
+    ImageFallbackParts { display_name, meta_tail }
+}
+
 /// Build the plain/OSC 8 fallback label when inline Kitty images are unavailable.
 pub fn format_image_fallback(
     mime_type: &str,
@@ -1101,24 +1145,14 @@ pub fn format_image_fallback(
     osc8_hyperlinks: bool,
     home_dir: Option<&str>,
 ) -> String {
-    let clean_mime_owned = sanitize_untrusted(mime_type, SanitizeMode::SingleLine);
-    let clean_mime = clean_mime_owned.trim();
-    let mut parts: Vec<String> = Vec::with_capacity(3);
-    if let Some(name) = filename {
-        let shortened = shorten_home_path(name, home_dir);
-        let display_owned = sanitize_untrusted(&shortened, SanitizeMode::SingleLine);
-        let display = display_owned.trim();
-        if osc8_hyperlinks && let Some(url) = path_to_file_url(name) {
-            parts.push(format_osc8_hyperlink(display, &url));
-        } else {
-            parts.push(display.to_string());
+    let parts = prepare_fallback_parts(mime_type, dims, filename, osc8_hyperlinks, home_dir);
+    match parts.display_name {
+        Some((display, Some(url))) => {
+            format!("[Image: {} {}]", format_osc8_hyperlink(&display, &url), parts.meta_tail)
         }
+        Some((display, None)) => format!("[Image: {display} {}]", parts.meta_tail),
+        None => format!("[Image: {}]", parts.meta_tail),
     }
-    parts.push(format!("[{clean_mime}]"));
-    if let Some(d) = dims {
-        parts.push(format!("{}x{}", d.width_px, d.height_px));
-    }
-    format!("[Image: {}]", parts.join(" "))
 }
 
 /// Build a themed `StyledRow` fallback with native `CellBuffer` OSC 8 hyperlink metadata.
@@ -1130,8 +1164,7 @@ pub fn image_fallback_row(
     home_dir: Option<&str>,
     theme: &Theme,
 ) -> StyledRow {
-    let clean_mime_owned = sanitize_untrusted(mime_type, SanitizeMode::SingleLine);
-    let clean_mime = clean_mime_owned.trim();
+    let fb = prepare_fallback_parts(mime_type, dims, filename, osc8_hyperlinks, home_dir);
     let muted = theme.fg(ThemeToken::Muted);
     let link_style = theme.fg(ThemeToken::MdLink).underline();
     let mut parts: Vec<(StyledSpan, CopySpanKind)> = Vec::new();
@@ -1139,24 +1172,15 @@ pub fn image_fallback_row(
         StyledSpan::new("[Image: ", muted),
         CopySpanKind::Literal("[Image: ".to_string()),
     ));
-    if let Some(name) = filename {
-        let shortened = shorten_home_path(name, home_dir);
-        let display = sanitize_untrusted(&shortened, SanitizeMode::SingleLine)
-            .trim()
-            .to_string();
-        let span = if osc8_hyperlinks && let Some(url) = path_to_file_url(name) {
-            StyledSpan::with_hyperlink(display.clone(), link_style, url)
-        } else {
-            StyledSpan::new(display.clone(), muted)
+    if let Some((display, url)) = fb.display_name {
+        let span = match url {
+            Some(u) => StyledSpan::with_hyperlink(display.clone(), link_style, u),
+            None => StyledSpan::new(display.clone(), muted),
         };
         parts.push((span, CopySpanKind::Literal(display)));
         parts.push((StyledSpan::new(" ", muted), CopySpanKind::Literal(" ".to_string())));
     }
-    let mut tail = format!("[{clean_mime}]");
-    if let Some(d) = dims {
-        tail.push_str(&format!(" {}x{}", d.width_px, d.height_px));
-    }
-    tail.push(']');
+    let tail = format!("{}]", fb.meta_tail);
     parts.push((StyledSpan::new(tail.clone(), muted), CopySpanKind::Literal(tail)));
     StyledRow::from_parts(parts, RowBreakKind::BlockBoundary)
 }
@@ -1289,16 +1313,40 @@ mod tests {
         let cell_sz = ImageCellSize { columns: 10, rows: 5 };
         // Budget fits 1 image (100*100*4 = 40,000 bytes).
         let mut cache = KittyImageCache::new(4, 45_000);
-        let first = cache.prepare_slot(1, 1, &png, dims, cell_sz, Rect::new(0, 0, 10, 5), None);
+        let first = cache.prepare_slot(KittySlotRequest {
+            image_id: 1,
+            generation: 1,
+            png_bytes: &png,
+            dims,
+            cell_size: cell_sz,
+            area: Rect::new(0, 0, 10, 5),
+            crop: None,
+        });
         assert!(!first.reused_upload);
         assert!(first.slot.sequence.starts_with("\x1b_Ga=T,"));
 
-        let second = cache.prepare_slot(1, 1, &png, dims, cell_sz, Rect::new(0, 2, 10, 5), None);
+        let second = cache.prepare_slot(KittySlotRequest {
+            image_id: 1,
+            generation: 1,
+            png_bytes: &png,
+            dims,
+            cell_size: cell_sz,
+            area: Rect::new(0, 2, 10, 5),
+            crop: None,
+        });
         assert!(second.reused_upload);
         assert_eq!(second.slot.sequence, "\x1b_Ga=p,q=2,i=1,C=1,c=10,r=5\x1b\\");
 
         // Upload second image (id=2); image 1 is offscreen -> evicted with d=I!
-        let _ = cache.prepare_slot(2, 1, &png, dims, cell_sz, Rect::new(0, 0, 10, 5), None);
+        let _ = cache.prepare_slot(KittySlotRequest {
+            image_id: 2,
+            generation: 1,
+            png_bytes: &png,
+            dims,
+            cell_size: cell_sz,
+            area: Rect::new(0, 0, 10, 5),
+            crop: None,
+        });
         let evicted = cache.evict_offscreen(&[2]);
         assert_eq!(evicted, "\x1b_Ga=d,d=I,i=1,q=2\x1b\\");
         assert!(!cache.contains(1));
@@ -1333,9 +1381,10 @@ mod tests {
         assert!(ansi.contains(RENDER_KITTY_DEL));
         assert!(ansi.contains("\x1b_Ga=p,q=2,i=2\x1b\\"));
 
-        // Cell aspect sizing + CSI 16t response parser.
+        // Cell aspect sizing + CSI 16t response parser (rejects signed/malformed params).
         let cell = parse_csi_16t_response("\x1b[6;20;10t").unwrap();
         assert_eq!(cell, CellDimensions { width_px: 10, height_px: 20 });
+        assert_eq!(parse_csi_16t_response("\x1b[6;+20;10t"), None);
         let sz = calculate_image_cell_size(
             ImageDimensions { width_px: 200, height_px: 200 },
             20,

@@ -4,8 +4,9 @@ use std::collections::HashMap;
 
 use metis_tui_render::display_width;
 
-use super::canvas::{ArrowHead, CellRole, DiagramCanvas, LineStyle, MermaidArt, normalize_label};
-use super::{DiagramKind, MermaidConfig, MermaidError};
+use super::canvas::{ArrowHead, CellRole, DiagramCanvas, FrameStyle, LineStyle, MermaidArt, normalize_label};
+use super::graph_layout::{PlacedBox, assign_layers, outer_right_route, vertical_adjacent_route};
+use super::{DiagramKind, MermaidConfig, MermaidError, strip_prefix_ci};
 
 // ---------------------------------------------------------------------------
 // Shared Compartmented Box Graph (used by Class & ER diagrams)
@@ -29,29 +30,6 @@ struct BoxRelation {
     label: Option<String>,
 }
 
-#[derive(Clone, Copy)]
-struct PlacedBox {
-    x: usize,
-    y: usize,
-    w: usize,
-    h: usize,
-}
-
-impl PlacedBox {
-    fn cx(self) -> usize {
-        self.x + self.w / 2
-    }
-    fn cy(self) -> usize {
-        self.y + self.h / 2
-    }
-    fn right(self) -> usize {
-        self.x + self.w - 1
-    }
-    fn bottom(self) -> usize {
-        self.y + self.h - 1
-    }
-}
-
 fn measure_box(e: &BoxEntity) -> (usize, usize) {
     let mut max_w = e.header_lines.iter().map(|s| display_width(s)).max().unwrap_or(1);
     let mut rows = e.header_lines.len().max(1);
@@ -67,7 +45,7 @@ fn measure_box(e: &BoxEntity) -> (usize, usize) {
 }
 
 fn draw_box_entity(canvas: &mut DiagramCanvas, b: PlacedBox, e: &BoxEntity) {
-    canvas.draw_frame(b.x, b.y, b.w, b.h, false, LineStyle::Solid, CellRole::Border, None);
+    canvas.draw_frame(b.x, b.y, b.w, b.h, FrameStyle::border(false), None);
     let mut y = b.y + 1;
     for (idx, hline) in e.header_lines.iter().enumerate() {
         let role = if idx + 1 == e.header_lines.len() {
@@ -99,52 +77,8 @@ fn layout_and_render_boxes(
     config: &MermaidConfig,
 ) -> MermaidArt {
     let n = entities.len();
-    // Assign layers based on directed relations (cycle-safe Bellman-Ford on DFS DAG).
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for r in relations {
-        if r.from != r.to && !adj[r.from].contains(&r.to) {
-            adj[r.from].push(r.to);
-        }
-    }
-    let mut state = vec![0u8; n];
-    let mut dag = Vec::new();
-    for start in 0..n {
-        if state[start] != 0 {
-            continue;
-        }
-        let mut stack = vec![(start, 0usize)];
-        state[start] = 1;
-        while let Some((u, idx)) = stack.last_mut() {
-            let uv = *u;
-            if *idx < adj[uv].len() {
-                let v = adj[uv][*idx];
-                *idx += 1;
-                if state[v] == 0 {
-                    dag.push((uv, v));
-                    state[v] = 1;
-                    stack.push((v, 0));
-                } else if state[v] == 2 {
-                    dag.push((uv, v));
-                }
-            } else {
-                state[uv] = 2;
-                stack.pop();
-            }
-        }
-    }
-    let mut rank = vec![0usize; n];
-    for _ in 0..n {
-        let mut changed = false;
-        for &(u, v) in &dag {
-            if rank[v] < rank[u] + 1 {
-                rank[v] = rank[u] + 1;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
+    let edge_pairs: Vec<(usize, usize)> = relations.iter().map(|r| (r.from, r.to)).collect();
+    let rank = assign_layers(n, &edge_pairs);
 
     let max_rank = rank.iter().copied().max().unwrap_or(0);
     let mut layers: Vec<Vec<usize>> = vec![Vec::new(); max_rank + 1];
@@ -161,7 +95,7 @@ fn layout_and_render_boxes(
         .collect();
     let total_w = layer_widths.iter().copied().max().unwrap_or(10);
 
-    let mut placed = vec![PlacedBox { x: 0, y: 0, w: 0, h: 0 }; n];
+    let mut placed = vec![PlacedBox::default(); n];
     let mut cur_y = 0usize;
     for (li, layer) in layers.iter().enumerate() {
         let lh = layer.iter().map(|&i| dims[i].1).max().unwrap_or(3);
@@ -205,42 +139,23 @@ fn layout_and_render_boxes(
                 (sx, sy),
                 (a.cx(), ly),
             )
-        } else if lb == la + 1 {
-            let sx = a.cx();
-            let sy = a.bottom() + 1;
-            let tx = b.cx();
-            let ty = b.y.saturating_sub(1);
-            let mid_y = (sy + ty) / 2;
-            let pts = if sx == tx {
-                vec![(sx, sy), (tx, ty)]
-            } else {
-                vec![(sx, sy), (sx, mid_y), (tx, mid_y), (tx, ty)]
-            };
-            (pts, ((sx + tx) / 2, mid_y), (sx + 1, sy), (tx + 1, ty))
-        } else if la == lb + 1 {
-            let sx = a.cx();
-            let sy = a.y.saturating_sub(1);
-            let tx = b.cx();
-            let ty = b.bottom() + 1;
-            let mid_y = (sy + ty) / 2;
-            let pts = if sx == tx {
-                vec![(sx, sy), (tx, ty)]
-            } else {
-                vec![(sx, sy), (sx, mid_y), (tx, mid_y), (tx, ty)]
-            };
-            (pts, ((sx + tx) / 2, mid_y), (sx + 1, sy), (tx + 1, ty))
+        } else if lb == la + 1 || la == lb + 1 {
+            let geom = vertical_adjacent_route(a, b, lb == la + 1);
+            (
+                geom.points,
+                geom.label_pos,
+                (geom.start.0 + 1, geom.start.1),
+                (geom.end.0 + 1, geom.end.1),
+            )
         } else {
             let lane_x = outer_right + (idx % 3) * 2;
             outer_right = outer_right.max(lane_x + 2);
-            let sx = a.right() + 1;
-            let sy = a.cy();
-            let tx = b.right() + 1;
-            let ty = b.cy();
+            let geom = outer_right_route(a, b, lane_x);
             (
-                vec![(sx, sy), (lane_x, sy), (lane_x, ty), (tx, ty)],
-                (lane_x, (sy + ty) / 2),
-                (sx, sy.saturating_sub(1)),
-                (tx, ty.saturating_sub(1)),
+                geom.points,
+                geom.label_pos,
+                (geom.start.0, geom.start.1.saturating_sub(1)),
+                (geom.end.0, geom.end.1.saturating_sub(1)),
             )
         };
         canvas.draw_polyline(&pts, rel.style, CellRole::Edge, rel.start_arrow, rel.end_arrow);
@@ -271,27 +186,27 @@ struct ClassDef {
     methods: Vec<String>,
 }
 
+fn ensure_class(classes: &mut Vec<ClassDef>, map: &mut HashMap<String, usize>, name: &str) -> usize {
+    if let Some(&idx) = map.get(name) {
+        return idx;
+    }
+    let idx = classes.len();
+    classes.push(ClassDef {
+        name: name.to_string(),
+        stereotype: None,
+        fields: Vec::new(),
+        methods: Vec::new(),
+    });
+    map.insert(name.to_string(), idx);
+    idx
+}
+
 /// Render a `classDiagram` Mermaid source.
 pub fn render_class(source: &str, config: &MermaidConfig) -> Result<MermaidArt, MermaidError> {
     let mut classes: Vec<ClassDef> = Vec::new();
     let mut map: HashMap<String, usize> = HashMap::new();
     let mut relations: Vec<BoxRelation> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-
-    let ensure_class = |classes: &mut Vec<ClassDef>, map: &mut HashMap<String, usize>, name: &str| -> usize {
-        if let Some(&idx) = map.get(name) {
-            return idx;
-        }
-        let idx = classes.len();
-        classes.push(ClassDef {
-            name: name.to_string(),
-            stereotype: None,
-            fields: Vec::new(),
-            methods: Vec::new(),
-        });
-        map.insert(name.to_string(), idx);
-        idx
-    };
 
     let mut lines = source
         .lines()
@@ -322,10 +237,10 @@ pub fn render_class(source: &str, config: &MermaidConfig) -> Result<MermaidArt, 
             continue;
         }
 
-        if line.to_ascii_lowercase().starts_with("direction ")
-            || line.to_ascii_lowercase().starts_with("namespace ")
+        if strip_prefix_ci(line, "direction ").is_some()
+            || strip_prefix_ci(line, "namespace ").is_some()
             || line == "}"
-            || line.to_ascii_lowercase().starts_with("note ")
+            || strip_prefix_ci(line, "note ").is_some()
         {
             continue;
         }
@@ -344,10 +259,7 @@ pub fn render_class(source: &str, config: &MermaidConfig) -> Result<MermaidArt, 
         }
 
         // Class declaration: `class Foo {` or `class Foo`
-        if let Some(rest) = line
-            .strip_prefix("class ")
-            .or_else(|| line.strip_prefix("CLASS "))
-        {
+        if let Some(rest) = strip_prefix_ci(line, "class ") {
             let opens_block = rest.ends_with('{');
             let body = rest.trim_end_matches('{').trim();
             let name = body.split_whitespace().next().unwrap_or("").trim_end_matches('~');
@@ -477,22 +389,8 @@ fn parse_class_relation(
             if from_name.is_empty() || to_name.is_empty() {
                 continue;
             }
-            let ensure = |classes: &mut Vec<ClassDef>, map: &mut HashMap<String, usize>, name: &str| -> usize {
-                if let Some(&i) = map.get(name) {
-                    return i;
-                }
-                let i = classes.len();
-                classes.push(ClassDef {
-                    name: name.to_string(),
-                    stereotype: None,
-                    fields: Vec::new(),
-                    methods: Vec::new(),
-                });
-                map.insert(name.to_string(), i);
-                i
-            };
-            let from = ensure(classes, map, from_name);
-            let to = ensure(classes, map, to_name);
+            let from = ensure_class(classes, map, from_name);
+            let to = ensure_class(classes, map, to_name);
             return Some(BoxRelation {
                 from,
                 to,
@@ -528,25 +426,29 @@ fn split_class_card(side: &str, card_on_right: bool) -> (&str, Option<String>) {
 // ER Diagram Parser
 // ---------------------------------------------------------------------------
 
+fn ensure_entity(
+    entities: &mut Vec<BoxEntity>,
+    map: &mut HashMap<String, usize>,
+    name: &str,
+) -> usize {
+    if let Some(&idx) = map.get(name) {
+        return idx;
+    }
+    let idx = entities.len();
+    entities.push(BoxEntity {
+        header_lines: vec![name.to_string()],
+        sections: vec![Vec::new()],
+    });
+    map.insert(name.to_string(), idx);
+    idx
+}
+
 /// Render an `erDiagram` Mermaid source.
 pub fn render_er(source: &str, config: &MermaidConfig) -> Result<MermaidArt, MermaidError> {
     let mut entities: Vec<BoxEntity> = Vec::new();
     let mut map: HashMap<String, usize> = HashMap::new();
     let mut relations: Vec<BoxRelation> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
-
-    let ensure_ent = |entities: &mut Vec<BoxEntity>, map: &mut HashMap<String, usize>, name: &str| -> usize {
-        if let Some(&idx) = map.get(name) {
-            return idx;
-        }
-        let idx = entities.len();
-        entities.push(BoxEntity {
-            header_lines: vec![name.to_string()],
-            sections: vec![Vec::new()],
-        });
-        map.insert(name.to_string(), idx);
-        idx
-    };
 
     let mut lines = source
         .lines()
@@ -573,7 +475,7 @@ pub fn render_er(source: &str, config: &MermaidConfig) -> Result<MermaidArt, Mer
         if let Some(before) = line.strip_suffix('{') {
             let name = before.trim().trim_matches('"');
             if !name.is_empty() {
-                let idx = ensure_ent(&mut entities, &mut map, name);
+                let idx = ensure_entity(&mut entities, &mut map, name);
                 active_ent = Some(idx);
             }
             continue;
@@ -584,7 +486,7 @@ pub fn render_er(source: &str, config: &MermaidConfig) -> Result<MermaidArt, Mer
         }
         // Bare entity declaration (single identifier).
         if !line.contains(char::is_whitespace) && !line.contains(':') {
-            ensure_ent(&mut entities, &mut map, line.trim_matches('"'));
+            ensure_entity(&mut entities, &mut map, line.trim_matches('"'));
             continue;
         }
         warnings.push(format!("unrecognized ER diagram line `{line}`"));
@@ -628,20 +530,8 @@ fn parse_er_relation(
         return None;
     };
     let (left_card, right_card) = connector.split_once(sep)?;
-    let ensure = |entities: &mut Vec<BoxEntity>, map: &mut HashMap<String, usize>, name: &str| -> usize {
-        if let Some(&idx) = map.get(name) {
-            return idx;
-        }
-        let idx = entities.len();
-        entities.push(BoxEntity {
-            header_lines: vec![name.to_string()],
-            sections: vec![Vec::new()],
-        });
-        map.insert(name.to_string(), idx);
-        idx
-    };
-    let from = ensure(entities, map, left_name);
-    let to = ensure(entities, map, right_name);
+    let from = ensure_entity(entities, map, left_name);
+    let to = ensure_entity(entities, map, right_name);
     Some(BoxRelation {
         from,
         to,

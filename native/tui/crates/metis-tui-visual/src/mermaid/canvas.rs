@@ -26,6 +26,32 @@ pub enum LineStyle {
     Thick,
 }
 
+/// Visual styling options for [`DiagramCanvas::draw_frame`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameStyle {
+    pub rounded: bool,
+    pub line: LineStyle,
+    pub role: CellRole,
+}
+
+impl FrameStyle {
+    pub const fn border(rounded: bool) -> Self {
+        Self {
+            rounded,
+            line: LineStyle::Solid,
+            role: CellRole::Border,
+        }
+    }
+
+    pub const fn subgraph(line: LineStyle) -> Self {
+        Self {
+            rounded: false,
+            line,
+            role: CellRole::SubgraphBorder,
+        }
+    }
+}
+
 /// Node visual shape on flowchart / state diagrams.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NodeShape {
@@ -391,21 +417,19 @@ impl DiagramCanvas {
     }
 
     /// Draw a rectangular border box (optionally rounded or dashed) with an optional top title.
-    #[allow(clippy::too_many_arguments)]
     pub fn draw_frame(
         &mut self,
         x: usize,
         y: usize,
         w: usize,
         h: usize,
-        rounded: bool,
-        style: LineStyle,
-        role: CellRole,
+        frame: FrameStyle,
         title: Option<&str>,
     ) {
         if w < 2 || h < 2 {
             return;
         }
+        let FrameStyle { rounded, line: style, role } = frame;
         let x2 = x + w - 1;
         let y2 = y + h - 1;
         self.ensure_size(x2 + 1, y2 + 1);
@@ -442,27 +466,24 @@ impl DiagramCanvas {
         let x2 = x + w - 1;
         let y2 = y + h - 1;
         let mid_y = y + h / 2;
+        let rounded = matches!(
+            shape,
+            NodeShape::StartEnd | NodeShape::Rounded | NodeShape::Circle | NodeShape::Stadium | NodeShape::Cylinder
+        );
+        self.draw_frame(x, y, w, h, FrameStyle::border(rounded), None);
 
         match shape {
             NodeShape::StartEnd => {
-                self.draw_frame(x, y, w, h, true, LineStyle::Solid, CellRole::Border, None);
                 let marker = if self.use_ascii { "(*)" } else { "◉" };
                 self.draw_text_centered(x + 1, mid_y, w - 2, marker, CellRole::Title);
                 return;
             }
-            NodeShape::Rect => {
-                self.draw_frame(x, y, w, h, false, LineStyle::Solid, CellRole::Border, None);
-            }
-            NodeShape::Rounded | NodeShape::Circle => {
-                self.draw_frame(x, y, w, h, true, LineStyle::Solid, CellRole::Border, None);
-            }
+            NodeShape::Rect | NodeShape::Rounded | NodeShape::Circle => {}
             NodeShape::Stadium => {
-                self.draw_frame(x, y, w, h, true, LineStyle::Solid, CellRole::Border, None);
                 self.set_char(x, mid_y, '(', CellRole::Border);
                 self.set_char(x2, mid_y, ')', CellRole::Border);
             }
             NodeShape::Subroutine => {
-                self.draw_frame(x, y, w, h, false, LineStyle::Solid, CellRole::Border, None);
                 let (l, r) = if self.use_ascii { ('|', '|') } else { ('╟', '╢') };
                 for row in (y + 1)..y2 {
                     self.set_char(x, row, l, CellRole::Border);
@@ -470,27 +491,11 @@ impl DiagramCanvas {
                 }
             }
             NodeShape::Cylinder => {
-                self.draw_frame(x, y, w, h, true, LineStyle::Solid, CellRole::Border, None);
                 let (l, r) = if self.use_ascii { ('[', ']') } else { ('╞', '╡') };
                 self.set_char(x, mid_y, l, CellRole::Border);
                 self.set_char(x2, mid_y, r, CellRole::Border);
             }
-            NodeShape::Diamond => {
-                self.draw_frame(x, y, w, h, false, LineStyle::Solid, CellRole::Border, None);
-                let (tl, tr, bl, br, ml, mr) = if self.use_ascii {
-                    ('/', '\\', '\\', '/', '<', '>')
-                } else {
-                    ('╱', '╲', '╲', '╱', '⟨', '⟩')
-                };
-                self.set_char(x, y, tl, CellRole::Border);
-                self.set_char(x2, y, tr, CellRole::Border);
-                self.set_char(x, y2, bl, CellRole::Border);
-                self.set_char(x2, y2, br, CellRole::Border);
-                self.set_char(x, mid_y, ml, CellRole::Border);
-                self.set_char(x2, mid_y, mr, CellRole::Border);
-            }
-            NodeShape::Hexagon => {
-                self.draw_frame(x, y, w, h, false, LineStyle::Solid, CellRole::Border, None);
+            NodeShape::Diamond | NodeShape::Hexagon => {
                 let (tl, tr, bl, br) = if self.use_ascii {
                     ('/', '\\', '\\', '/')
                 } else {
@@ -500,15 +505,18 @@ impl DiagramCanvas {
                 self.set_char(x2, y, tr, CellRole::Border);
                 self.set_char(x, y2, bl, CellRole::Border);
                 self.set_char(x2, y2, br, CellRole::Border);
+                if shape == NodeShape::Diamond {
+                    let (ml, mr) = if self.use_ascii { ('<', '>') } else { ('⟨', '⟩') };
+                    self.set_char(x, mid_y, ml, CellRole::Border);
+                    self.set_char(x2, mid_y, mr, CellRole::Border);
+                }
             }
             NodeShape::Parallelogram => {
-                self.draw_frame(x, y, w, h, false, LineStyle::Solid, CellRole::Border, None);
                 let slash = if self.use_ascii { '/' } else { '╱' };
                 self.set_char(x, y, slash, CellRole::Border);
                 self.set_char(x2, y2, slash, CellRole::Border);
             }
             NodeShape::Asymmetric => {
-                self.draw_frame(x, y, w, h, false, LineStyle::Solid, CellRole::Border, None);
                 let flag = if self.use_ascii { '>' } else { '⟩' };
                 self.set_char(x, mid_y, flag, CellRole::Border);
             }
