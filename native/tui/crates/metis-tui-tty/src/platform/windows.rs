@@ -28,9 +28,6 @@ const DISABLE_NEWLINE_AUTO_RETURN: u32 = 0x0008;
 const CP_UTF8: u32 = 65001;
 const WAIT_OBJECT_0: u32 = 0;
 
-/// Strict per-`WriteFile` ConPTY cap to prevent viewport tracking loss.
-const MAX_WIN32_WRITE_CHUNK: usize = 16_384;
-
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
 struct Coord {
@@ -115,25 +112,36 @@ pub fn ensure_utf8_code_pages() {
     }
 }
 
-/// Synchronously write `data` via Win32 `WriteFile` in chunks capped at `<= 16 KiB`.
+/// Synchronously write `data` via Win32 `WriteFile` in ConPTY-safe chunks (`<= 16 KiB` on row/UTF-8
+/// boundaries), re-asserting UTF-8 code pages before each write.
 pub fn write_all_console(handle: Handle, data: &[u8]) -> io::Result<()> {
-    let mut offset = 0usize;
-    while offset < data.len() {
-        ensure_utf8_code_pages();
-        let end = (offset + MAX_WIN32_WRITE_CHUNK).min(data.len());
-        let slice = &data[offset..end];
-        let mut written = 0u32;
-        // SAFETY: `handle` is a valid console handle, `slice` is initialized, synchronous call.
-        let ok = unsafe {
-            WriteFile(handle, slice.as_ptr(), slice.len() as u32, &mut written, std::ptr::null_mut())
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
+    for chunk in crate::writer::split_conpty_chunks(data) {
+        let mut offset = 0usize;
+        while offset < chunk.len() {
+            ensure_utf8_code_pages();
+            let slice = &chunk[offset..];
+            let mut written = 0u32;
+            // SAFETY: `handle` is a valid console handle, `slice` is initialized, synchronous call.
+            let ok = unsafe {
+                WriteFile(
+                    handle,
+                    slice.as_ptr(),
+                    slice.len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "zero-byte WriteFile to console",
+                ));
+            }
+            offset += written as usize;
         }
-        if written == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "zero-byte WriteFile to console"));
-        }
-        offset += written as usize;
     }
     Ok(())
 }
