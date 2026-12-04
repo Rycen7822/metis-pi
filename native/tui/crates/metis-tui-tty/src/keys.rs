@@ -92,11 +92,11 @@ pub fn is_windows_terminal_session(env: &impl EnvLookup) -> bool {
 
 /// Rewrite Return (`\r`) or ESC+CR (`\x1b\r`) to CSI-u Shift+Enter when native OS Shift detection
 /// is enabled (Apple Terminal / Windows) and Shift is physically held.
-pub fn normalize_native_shift_enter<'a>(
-    data: &'a str,
+pub fn normalize_native_shift_enter(
+    data: &str,
     should_detect: bool,
     is_shift_pressed: bool,
-) -> &'a str {
+) -> &str {
     if should_detect && is_shift_pressed && matches!(data, "\r" | "\x1b\r") {
         NATIVE_SHIFT_ENTER_SEQUENCE
     } else {

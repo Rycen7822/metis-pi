@@ -143,6 +143,14 @@ impl<B: TtyBackend> TtySession<B> {
         self.guard.backend_mut().write_sync(seq.as_bytes())
     }
 
+    pub fn set_program_status(&mut self, status: writer::ProgramStatus) -> io::Result<()> {
+        if let Some(seq) = self.negotiator.set_program_status(status) {
+            self.guard.add_modes(ModeFlags::PROGRAM_STATUS);
+            self.guard.backend_mut().write_sync(seq.as_bytes())?;
+        }
+        Ok(())
+    }
+
     /// Process raw stdin bytes through `StdinBuffer` and keyboard protocol negotiation.
     pub fn feed_bytes(&mut self, bytes: &[u8], now: Instant) -> io::Result<Vec<StdinEvent>> {
         let raw_events = self.stdin_buffer.push_bytes(bytes, now);

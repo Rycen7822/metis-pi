@@ -114,7 +114,7 @@ pub fn ensure_utf8_code_pages() {
 
 /// Synchronously write `data` via Win32 `WriteFile` in ConPTY-safe chunks (`<= 16 KiB` on row/UTF-8
 /// boundaries), re-asserting UTF-8 code pages before each write.
-pub fn write_all_console(handle: Handle, data: &[u8]) -> io::Result<()> {
+pub(crate) fn write_all_console(handle: Handle, data: &[u8]) -> io::Result<()> {
     for chunk in crate::writer::split_conpty_chunks(data) {
         let mut offset = 0usize;
         while offset < chunk.len() {

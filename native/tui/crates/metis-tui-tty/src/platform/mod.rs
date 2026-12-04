@@ -118,7 +118,7 @@ impl From<io::Error> for TtyError {
 ///
 /// Order preserves Kitty's per-screen keyboard stack invariant: Kitty flags are popped (`\x1b[<u`)
 /// before exiting the alternate screen (`\x1b[?1049l`).
-pub fn format_teardown_sequence<'a>(flags: ModeFlags, buf: &'a mut [u8; 256]) -> &'a [u8] {
+pub fn format_teardown_sequence(flags: ModeFlags, buf: &mut [u8; 256]) -> &[u8] {
     let mut len = 0usize;
     let mut push = |bytes: &[u8]| {
         let end = len + bytes.len();
