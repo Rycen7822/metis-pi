@@ -1,11 +1,16 @@
 //! Core terminal rendering, text layout, semantic copy provenance, theme,
 //! streaming Markdown, syntax highlighting, and diff crate for Metis TUI.
 
+pub mod canvas;
 pub mod oklab;
 pub mod provenance;
 pub mod text;
 pub mod theme;
 
+pub use canvas::{
+    Cell, CellBuffer, DiffEmitter, DiffOptions, HyperlinkTable, KITTY_DELETE_PLACEMENTS,
+    KittyImageSlot, Rect, SearchMatch, SelectionHighlight,
+};
 pub use provenance::{
     CopySpan, CopySpanKind, RowBreakKind, SelectionExtractor, SelectionPoint, SelectionRange,
     StyledRow, StyledSpan, WrapInputSpan, WrapOptions, wrap_spans,
