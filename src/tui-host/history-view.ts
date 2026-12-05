@@ -395,6 +395,7 @@ export class HistoryViewService {
 	private storeGeneration = 1;
 	private branchViewEpoch = 1;
 	private projectionRev = 1;
+	private cachedChatSnapshotKey: SnapshotKey | undefined;
 	private projectedCache = new Map<string, HistoryEntryMetadata[]>();
 	private treeIndex:
 		| {
@@ -454,12 +455,40 @@ export class HistoryViewService {
 	}
 
 	currentSnapshotKey(viewKind: HistoryViewKind = "chat", leafOverride?: string | null): SnapshotKey {
+		const sessionId = this.source.getSessionId();
+		const storeGeneration = this.effectiveStoreGeneration();
+		const branchViewEpoch = this.effectiveBranchViewEpoch();
+		const snapshotLeafId = leafOverride !== undefined ? leafOverride : this.source.getLeafId();
+		if (viewKind === "chat" && leafOverride === undefined) {
+			const prev = this.cachedChatSnapshotKey;
+			if (
+				prev !== undefined &&
+				prev.sessionId === sessionId &&
+				prev.storeGeneration === storeGeneration &&
+				prev.branchViewEpoch === branchViewEpoch &&
+				prev.snapshotLeafId === snapshotLeafId &&
+				prev.projectionRev === this.projectionRev
+			) {
+				return prev;
+			}
+			const next: SnapshotKey = {
+				connectionId: this.connectionId,
+				sessionId,
+				storeGeneration,
+				branchViewEpoch,
+				snapshotLeafId,
+				viewKind: "chat",
+				projectionRev: this.projectionRev,
+			};
+			this.cachedChatSnapshotKey = next;
+			return next;
+		}
 		return {
 			connectionId: this.connectionId,
-			sessionId: this.source.getSessionId(),
-			storeGeneration: this.effectiveStoreGeneration(),
-			branchViewEpoch: this.effectiveBranchViewEpoch(),
-			snapshotLeafId: leafOverride !== undefined ? leafOverride : this.source.getLeafId(),
+			sessionId,
+			storeGeneration,
+			branchViewEpoch,
+			snapshotLeafId,
 			viewKind,
 			projectionRev: this.projectionRev,
 		};

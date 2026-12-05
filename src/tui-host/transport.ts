@@ -78,10 +78,9 @@ export function sanitizeJsonValue(value: unknown): unknown {
 	}
 	if (value && typeof value === "object") {
 		const rec = value as Record<string, unknown>;
-		const keys = Object.keys(rec);
 		let cloned: Record<string, unknown> | undefined;
-		for (let i = 0; i < keys.length; i++) {
-			const key = keys[i]!;
+		for (const key in rec) {
+			if (!Object.hasOwn(rec, key)) continue;
 			const item = rec[key];
 			const safeKey = toWellFormedUtf8(key);
 			const safeItem = item === undefined ? undefined : sanitizeJsonValue(item);
@@ -89,8 +88,9 @@ export function sanitizeJsonValue(value: unknown): unknown {
 				if (safeItem !== undefined) cloned[safeKey] = safeItem;
 			} else if (safeKey !== key || !Object.is(safeItem, item)) {
 				cloned = {};
-				for (let j = 0; j < i; j++) {
-					const prevKey = keys[j]!;
+				for (const prevKey in rec) {
+					if (prevKey === key) break;
+					if (!Object.hasOwn(rec, prevKey)) continue;
 					const prevVal = rec[prevKey];
 					if (prevVal !== undefined) cloned[prevKey] = prevVal;
 				}
@@ -102,25 +102,18 @@ export function sanitizeJsonValue(value: unknown): unknown {
 	return value;
 }
 
-function tryEncodeJsonLine(envelope: WireEnvelope, maxLineBytes: number): Buffer | undefined {
-	const body = Buffer.from(JSON.stringify(sanitizeJsonValue(envelope)), "utf8");
-	if (body.length > maxLineBytes) return undefined;
-	const out = Buffer.allocUnsafe(body.length + 1);
-	body.copy(out, 0);
-	out[body.length] = 0x0a;
-	return out;
-}
-
 export function encodeJsonLine(
 	envelope: WireEnvelope,
 	maxLineBytes: number = DEFAULT_MAX_JSON_LINE_BYTES,
 ): Buffer {
-	const encoded = tryEncodeJsonLine(envelope, maxLineBytes);
-	if (!encoded) {
-		const byteLen = Buffer.byteLength(JSON.stringify(sanitizeJsonValue(envelope)), "utf8");
-		throw new WireFrameError("LINE_TOO_LARGE", `JSONL frame exceeds limit (${byteLen} > ${maxLineBytes})`);
+	const body = Buffer.from(JSON.stringify(sanitizeJsonValue(envelope)), "utf8");
+	if (body.length > maxLineBytes) {
+		throw new WireFrameError("LINE_TOO_LARGE", `JSONL frame exceeds limit (${body.length} > ${maxLineBytes})`);
 	}
-	return encoded;
+	const out = Buffer.allocUnsafe(body.length + 1);
+	body.copy(out, 0);
+	out[body.length] = 0x0a;
+	return out;
 }
 
 export function decodeJsonLine(

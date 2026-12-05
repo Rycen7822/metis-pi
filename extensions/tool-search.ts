@@ -34,11 +34,24 @@ function* iterPreviousWindowEntries(
   }
 }
 
+type BranchMetadata = ReturnType<ExtensionContext["sessionManager"]["getBranchMetadata"]>;
+
+function hasEntryAfter(
+  branch: BranchMetadata,
+  afterIdx: number,
+  predicate: (entry: BranchMetadata[number]) => boolean,
+): boolean {
+  for (let i = afterIdx + 1; i < branch.length; i++) {
+    if (predicate(branch[i]!)) return true;
+  }
+  return false;
+}
+
 function findRetentionRecord(
   manager: ExtensionContext["sessionManager"],
   compactionId: string,
+  branch: BranchMetadata = manager.getBranchMetadata(),
 ): { readonly record: ToolRetentionRecord; readonly baseNotice?: string } | undefined {
-  const branch = manager.getBranchMetadata();
   let latest: ToolRetentionRecord | undefined;
   let baseNotice: string | undefined;
   for (let i = branch.length - 1; i >= 0; i--) {
@@ -70,9 +83,12 @@ function buildRetentionRecord(
   };
 }
 
-function recordedTranscriptTools(manager: ExtensionContext["sessionManager"]): Set<string> | undefined {
+function recordedTranscriptTools(
+  manager: ExtensionContext["sessionManager"],
+  branch: BranchMetadata = manager.getBranchMetadata(),
+): Set<string> | undefined {
   const systemMessages: SystemMessage[] = [];
-  for (const ref of manager.getBranchMetadata()) {
+  for (const ref of branch) {
     if (ref.type !== "message") continue;
     const role = (ref as { message?: { role?: string } }).message?.role;
     if (role !== undefined && role !== "system") continue;
@@ -89,9 +105,9 @@ function recordedTranscriptTools(manager: ExtensionContext["sessionManager"]): S
 function postCompactionAcknowledgedTools(
   manager: ExtensionContext["sessionManager"],
   compactIdx: number,
+  branch: BranchMetadata = manager.getBranchMetadata(),
 ): Set<string> {
   const ack = new Set<string>();
-  const branch = manager.getBranchMetadata();
   let sawAssistant = false;
   for (let i = compactIdx + 1; i < branch.length; i++) {
     const ref = branch[i]!;
@@ -199,7 +215,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       const compactIdx = branch.findLastIndex(entry => entry.type === "compaction");
       if (compactIdx < 0) return;
       const compactionId = branch[compactIdx]!.id;
-      const found = findRetentionRecord(ctx.sessionManager, compactionId);
+      const found = findRetentionRecord(ctx.sessionManager, compactionId, branch);
       if (!found) return;
       const sessionId = ctx.sessionManager.getSessionId();
       const allByName = new Map(tools.map(tool => [tool.name, tool]));
@@ -212,11 +228,11 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         !cli.matchesAllowlist
         || cli.matchesAllowlist(name)
         || (!cli.allowlistFiltersMcp && isMcpToolName(name));
-      const hasLaterMessage = branch.slice(compactIdx + 1).some(entry => entry.type === "message");
+      const hasLaterMessage = hasEntryAfter(branch, compactIdx, entry => entry.type === "message");
 
       if (hasLaterMessage) {
         if (found.record.pendingRetained?.length && !cli.noTools) {
-          const ack = postCompactionAcknowledgedTools(ctx.sessionManager, compactIdx);
+          const ack = postCompactionAcknowledgedTools(ctx.sessionManager, compactIdx, branch);
           const ready: string[] = [];
           for (const name of found.record.pendingRetained) {
             if (ack.has(name) || isCliExcluded(name) || !isAllowedByAllowlist(name)) continue;
@@ -233,7 +249,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
         return;
       }
 
-      const recorded = recordedTranscriptTools(ctx.sessionManager);
+      const recorded = recordedTranscriptTools(ctx.sessionManager, branch);
       const adds = new Set(cli.adds);
       const removes = new Set(cli.removes);
       if (recorded) {
@@ -310,7 +326,7 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       if (!cachedRetention?.record || !ctx?.sessionManager) return;
       const branch = ctx.sessionManager.getBranchMetadata();
       const compactIdx = branch.findLastIndex(entry => entry.id === cachedRetention!.compactionId);
-      const hasLaterAssistant = compactIdx >= 0 && branch.slice(compactIdx + 1).some(entry =>
+      const hasLaterAssistant = compactIdx >= 0 && hasEntryAfter(branch, compactIdx, entry =>
         entry.type === "message" && (entry as { message?: { role?: string } }).message?.role === "assistant");
       if (hasLaterAssistant) return;
       const prevRecord = cachedRetention.record;
@@ -477,11 +493,14 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       const tools = pi.getAllTools();
       if (!ctx?.sessionManager || !owned(tools.find(tool => tool.name === TOOL_SEARCH_NAME))) return;
       const branch = ctx.sessionManager.getBranchMetadata();
-      const latestCompaction = branch.findLast(entry => entry.type === "compaction");
+      let latestCompaction: BranchMetadata[number] | undefined;
+      for (let i = branch.length - 1; i >= 0; i--) {
+        if (branch[i]!.type === "compaction") { latestCompaction = branch[i]; break; }
+      }
       if (!latestCompaction) return;
       const sessionId = ctx.sessionManager.getSessionId();
       if (!cachedRetention || cachedRetention.sessionId !== sessionId || cachedRetention.compactionId !== latestCompaction.id) {
-        const found = findRetentionRecord(ctx.sessionManager, latestCompaction.id);
+        const found = findRetentionRecord(ctx.sessionManager, latestCompaction.id, branch);
         cachedRetention = {
           sessionId,
           compactionId: latestCompaction.id,

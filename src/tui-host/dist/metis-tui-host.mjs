@@ -735,6 +735,7 @@ var HistoryViewService = class {
   storeGeneration = 1;
   branchViewEpoch = 1;
   projectionRev = 1;
+  cachedChatSnapshotKey;
   projectedCache = /* @__PURE__ */ new Map();
   treeIndex;
   constructor(source, options) {
@@ -775,12 +776,33 @@ var HistoryViewService = class {
     return this.source.getBranchViewEpoch ? this.source.getBranchViewEpoch() + this.branchViewEpoch : this.branchViewEpoch;
   }
   currentSnapshotKey(viewKind = "chat", leafOverride) {
+    const sessionId = this.source.getSessionId();
+    const storeGeneration = this.effectiveStoreGeneration();
+    const branchViewEpoch = this.effectiveBranchViewEpoch();
+    const snapshotLeafId = leafOverride !== void 0 ? leafOverride : this.source.getLeafId();
+    if (viewKind === "chat" && leafOverride === void 0) {
+      const prev = this.cachedChatSnapshotKey;
+      if (prev !== void 0 && prev.sessionId === sessionId && prev.storeGeneration === storeGeneration && prev.branchViewEpoch === branchViewEpoch && prev.snapshotLeafId === snapshotLeafId && prev.projectionRev === this.projectionRev) {
+        return prev;
+      }
+      const next = {
+        connectionId: this.connectionId,
+        sessionId,
+        storeGeneration,
+        branchViewEpoch,
+        snapshotLeafId,
+        viewKind: "chat",
+        projectionRev: this.projectionRev
+      };
+      this.cachedChatSnapshotKey = next;
+      return next;
+    }
     return {
       connectionId: this.connectionId,
-      sessionId: this.source.getSessionId(),
-      storeGeneration: this.effectiveStoreGeneration(),
-      branchViewEpoch: this.effectiveBranchViewEpoch(),
-      snapshotLeafId: leafOverride !== void 0 ? leafOverride : this.source.getLeafId(),
+      sessionId,
+      storeGeneration,
+      branchViewEpoch,
+      snapshotLeafId,
       viewKind,
       projectionRev: this.projectionRev
     };
@@ -2575,10 +2597,9 @@ function sanitizeJsonValue(value) {
   }
   if (value && typeof value === "object") {
     const rec = value;
-    const keys = Object.keys(rec);
     let cloned;
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i];
+    for (const key in rec) {
+      if (!Object.hasOwn(rec, key)) continue;
       const item = rec[key];
       const safeKey = toWellFormedUtf8(key);
       const safeItem = item === void 0 ? void 0 : sanitizeJsonValue(item);
@@ -2586,8 +2607,9 @@ function sanitizeJsonValue(value) {
         if (safeItem !== void 0) cloned[safeKey] = safeItem;
       } else if (safeKey !== key || !Object.is(safeItem, item)) {
         cloned = {};
-        for (let j = 0; j < i; j++) {
-          const prevKey = keys[j];
+        for (const prevKey in rec) {
+          if (prevKey === key) break;
+          if (!Object.hasOwn(rec, prevKey)) continue;
           const prevVal = rec[prevKey];
           if (prevVal !== void 0) cloned[prevKey] = prevVal;
         }
@@ -2598,21 +2620,15 @@ function sanitizeJsonValue(value) {
   }
   return value;
 }
-function tryEncodeJsonLine(envelope, maxLineBytes) {
+function encodeJsonLine(envelope, maxLineBytes = DEFAULT_MAX_JSON_LINE_BYTES) {
   const body = Buffer.from(JSON.stringify(sanitizeJsonValue(envelope)), "utf8");
-  if (body.length > maxLineBytes) return void 0;
+  if (body.length > maxLineBytes) {
+    throw new WireFrameError("LINE_TOO_LARGE", `JSONL frame exceeds limit (${body.length} > ${maxLineBytes})`);
+  }
   const out = Buffer.allocUnsafe(body.length + 1);
   body.copy(out, 0);
   out[body.length] = 10;
   return out;
-}
-function encodeJsonLine(envelope, maxLineBytes = DEFAULT_MAX_JSON_LINE_BYTES) {
-  const encoded = tryEncodeJsonLine(envelope, maxLineBytes);
-  if (!encoded) {
-    const byteLen = Buffer.byteLength(JSON.stringify(sanitizeJsonValue(envelope)), "utf8");
-    throw new WireFrameError("LINE_TOO_LARGE", `JSONL frame exceeds limit (${byteLen} > ${maxLineBytes})`);
-  }
-  return encoded;
 }
 function decodeJsonLine(raw, maxLineBytes = DEFAULT_MAX_JSON_LINE_BYTES) {
   const end = raw.length > 0 && raw[raw.length - 1] === 10 ? raw.length - 1 : raw.length;

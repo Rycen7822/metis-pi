@@ -68,8 +68,7 @@ export default function dynamicAgents(pi: ExtensionAPI): void {
       return;
     }
     pendingSession = { type: "session_start", event, ctx };
-    branchHasState = hasBranchState(ctx);
-    if (isConfigured() || branchHasState) {
+    if (isConfigured() || (branchHasState = hasBranchState(ctx))) {
       await ensureInitialized();
     }
   });
@@ -80,8 +79,7 @@ export default function dynamicAgents(pi: ExtensionAPI): void {
       return;
     }
     pendingSession = { type: "session_tree", event, ctx };
-    branchHasState = hasBranchState(ctx);
-    if (isConfigured() || branchHasState) {
+    if (isConfigured() || (branchHasState = hasBranchState(ctx))) {
       await ensureInitialized();
     }
   });
