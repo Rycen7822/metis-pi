@@ -43,7 +43,7 @@ pub(super) fn hydrate_from_history_item(
         let command = msg.and_then(|m| str_field(m, &["command"])).unwrap_or_default();
         let mut output = msg
             .and_then(|m| str_field(m, &["output"]))
-            .unwrap_or_else(|| extract_text_from_item(item));
+            .unwrap_or_else(|| extract_preview_text_from_item(item));
         let exit_code = msg.and_then(|m| i32_field(m, &["exitCode"]));
         let exclude_from_context = msg
             .and_then(|m| bool_field(m, &["excludeFromContext"]))
@@ -75,7 +75,7 @@ pub(super) fn hydrate_from_history_item(
     }
 
     if matches!(kind, EntryKind::ToolResult | EntryKind::ToolCall) {
-        let preview = extract_text_from_item(item);
+        let preview = extract_preview_text_from_item(item);
         let msg = item.body.as_ref().and_then(|v| v.get("message"));
         let details = msg.and_then(|m| m.get("details"));
         let tool_name = msg
@@ -190,13 +190,13 @@ pub(super) fn hydrate_from_history_item(
     }
 
     if body.blocks.is_empty() && body.tool_card.is_none() {
-        let preview = extract_text_from_item(item);
-        if !preview.is_empty() {
+        let text = extract_body_or_preview_text(item);
+        if !text.is_empty() {
             body.blocks.push(ContentBlock {
                 part_id: "0".into(),
                 block_kind: "text".into(),
-                text: preview.clone(),
-                next_byte_offset: preview.len() as u64,
+                text: text.clone(),
+                next_byte_offset: text.len() as u64,
             });
         }
     }
@@ -277,38 +277,39 @@ fn extract_tool_diff(details: Option<&Value>, language: Option<String>) -> Optio
     None
 }
 
-fn extract_text_from_item(item: &HistoryItem) -> String {
-    if let Some(preview) = &item.preview_text {
-        return preview.clone();
-    }
-    if let Some(val) = &item.body {
-        if let Some(content) = val.get("message").and_then(|m| m.get("content")) {
-            if let Some(s) = content.as_str() {
-                return s.to_string();
-            }
-            if let Some(arr) = content.as_array() {
-                let parts: Vec<&str> = arr
-                    .iter()
-                    .filter_map(|b| b.get("text").and_then(Value::as_str))
-                    .collect();
-                if !parts.is_empty() {
-                    return parts.join("\n");
-                }
-            }
+fn extract_body_text(val: &Value) -> Option<String> {
+    if let Some(content) = val.get("message").and_then(|m| m.get("content")) {
+        if let Some(s) = content.as_str()
+            && !s.is_empty()
+        {
+            return Some(s.to_string());
         }
-        if let Some(text) = str_field(val, &["summary", "content"]) {
-            return text;
-        }
-        if let Some(arr) = val.get("content").and_then(Value::as_array) {
+        if let Some(arr) = content.as_array() {
             let parts: Vec<&str> = arr
                 .iter()
                 .filter_map(|b| b.get("text").and_then(Value::as_str))
                 .collect();
             if !parts.is_empty() {
-                return parts.join("\n");
+                return Some(parts.join("\n"));
             }
         }
     }
+    if let Some(text) = str_field(val, &["summary", "content"]).filter(|s| !s.is_empty()) {
+        return Some(text);
+    }
+    if let Some(arr) = val.get("content").and_then(Value::as_array) {
+        let parts: Vec<&str> = arr
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    None
+}
+
+fn oversized_placeholder(item: &HistoryItem) -> String {
     if item.oversized {
         format!(
             "[oversized entry {} ({} bytes) — press Ctrl+O or load body]",
@@ -316,5 +317,105 @@ fn extract_text_from_item(item: &HistoryItem) -> String {
         )
     } else {
         String::new()
+    }
+}
+
+fn extract_preview_text_from_item(item: &HistoryItem) -> String {
+    if let Some(preview) = &item.preview_text {
+        return preview.clone();
+    }
+    if let Some(text) = item.body.as_ref().and_then(extract_body_text) {
+        return text;
+    }
+    oversized_placeholder(item)
+}
+
+fn extract_body_or_preview_text(item: &HistoryItem) -> String {
+    if let Some(text) = item.body.as_ref().and_then(extract_body_text) {
+        return text;
+    }
+    if let Some(preview) = &item.preview_text {
+        return preview.clone();
+    }
+    oversized_placeholder(item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn make_history_item(
+        entry_id: &str,
+        entry_type: &str,
+        custom_type: Option<&str>,
+        preview_text: Option<String>,
+        body: Option<Value>,
+    ) -> HistoryItem {
+        HistoryItem {
+            entry_id: entry_id.into(),
+            parent_id: None,
+            entry_type: entry_type.into(),
+            role: None,
+            timestamp: "2026-12-05T00:00:00Z".into(),
+            custom_type: custom_type.map(ToString::to_string),
+            tool_call_id: None,
+            parent_tool_call_id: None,
+            group_key: None,
+            preview_text,
+            truncated: true,
+            oversized: false,
+            raw_bytes: 4096,
+            body_ref: None,
+            body,
+        }
+    }
+
+    #[test]
+    fn hydrates_complete_body_for_long_compaction_branch_summary_and_custom_messages() {
+        let full_text = format!("{}TAIL_MARKER", "x".repeat(3000));
+        let truncated_preview = full_text[..2048].to_string();
+        let mut ids = KittyIdAllocator::default();
+
+        let compaction = make_history_item(
+            "c1",
+            "compaction",
+            None,
+            Some(truncated_preview.clone()),
+            Some(json!({ "type": "compaction", "summary": full_text })),
+        );
+        let c_body = hydrate_from_history_item(&compaction, &EntryKind::Compaction, &mut ids).unwrap();
+        assert_eq!(c_body.blocks[0].text, full_text);
+
+        let branch = make_history_item(
+            "b1",
+            "branch_summary",
+            None,
+            Some(truncated_preview.clone()),
+            Some(json!({ "type": "branch_summary", "summary": full_text })),
+        );
+        let b_body = hydrate_from_history_item(&branch, &EntryKind::BranchSummary, &mut ids).unwrap();
+        assert_eq!(b_body.blocks[0].text, full_text);
+
+        let custom = make_history_item(
+            "m1",
+            "custom_message",
+            Some("note"),
+            Some(truncated_preview.clone()),
+            Some(json!({ "type": "custom_message", "customType": "note", "content": full_text })),
+        );
+        let m_body =
+            hydrate_from_history_item(&custom, &EntryKind::Custom("note".into()), &mut ids).unwrap();
+        assert_eq!(m_body.blocks[0].text, full_text);
+
+        let fallback = make_history_item(
+            "c2",
+            "compaction",
+            None,
+            Some(truncated_preview.clone()),
+            None,
+        );
+        let f_body = hydrate_from_history_item(&fallback, &EntryKind::Compaction, &mut ids).unwrap();
+        assert_eq!(f_body.blocks[0].text, truncated_preview);
     }
 }

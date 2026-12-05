@@ -3,11 +3,11 @@
   "target": "x86_64-unknown-linux-musl",
   "source": {
     "root": "native/tui",
-    "baseRevision": "601c6683bee73c71c3c062fb9bd8b45e841a3c39",
-    "baseRef": "semantic-cpu-linux-x64-20261204.2-127-g601c668",
+    "baseRevision": "186be0189ad772a18cf717055fb17092f93b74f5",
+    "baseRef": "semantic-cpu-linux-x64-20261204.2-128-g186be01",
     "modified": true,
     "verification": "Requires a source checkout; installed packages contain binary bytes only.",
-    "sha256": "c88188681dfb9b8c37252847b60e7db9e0043ebc6e3e779b30c059bc43b95a8d",
+    "sha256": "4d02e75223e885284e00d4b9381d93aaa4d41ba7ac23c078e8f260d675e90e7b",
     "inputs": [
       {
         "path": "native/tui/Cargo.lock",
@@ -63,7 +63,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/history/hydrate.rs",
-        "sha256": "666ec54315d5dea24d2b30917fc8fda46c1fc4f812d27c753d606ec59e25b3a8"
+        "sha256": "710da72c73fee39a0178d9622ea44897ff0c095f08da9a733507b253fa914806"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/history/mod.rs",
@@ -367,7 +367,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-widgets/src/native_services.rs",
-        "sha256": "2d02d95940dc971298dec73672bd658dada659f27b8da61858e190bb36beb235"
+        "sha256": "f64e710214a523d03629a06d9f1da881b53afc3d9a56029b3f9169e6a8336032"
       },
       {
         "path": "native/tui/crates/metis-tui-widgets/src/questionnaire.rs",
@@ -411,7 +411,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-widgets/tests/services_and_snapshots.rs",
-        "sha256": "c1ad79fb576ad2bfd0e799ffcd97ce2d764183e28bb395e3d6faaf94d100ae0c"
+        "sha256": "68508dc042e3146a3e6c5b683f47afeb452197b0a4797269ddd11b2448c33389"
       },
       {
         "path": "native/tui/crates/metis-tui-widgets/tests/widgets_tests.rs",
@@ -456,8 +456,8 @@
   "assets": [
     {
       "path": "assets/native-tools/tui/linux-x64/metis",
-      "sha256": "aa4702465f3a9bf8ddbad07d7a6842fd60104167479a993c3ccb04a5f760b574",
-      "bytes": 7679360,
+      "sha256": "5ffb1cc4989732a44fc4cf7b43df6b0d5cd2a76098cdddb4a8f98658509f2aa5",
+      "bytes": 7683456,
       "abi": {
         "machine": "x86-64",
         "type": "static-pie",

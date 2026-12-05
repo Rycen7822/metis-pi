@@ -399,3 +399,141 @@ fn all_widgets_render_cleanly_without_panics_across_narrow_and_wide_viewports() 
         assert!(!vt.screen().contents().is_empty());
     }
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_stalled_named_pipe_times_out_and_cancels_on_drop() {
+    use std::ffi::{OsStr, c_void};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+    use std::sync::mpsc;
+    use std::thread;
+
+    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_WAIT: u32 = 0x0000_0000;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateNamedPipeW(
+            lp_name: *const u16,
+            dw_open_mode: u32,
+            dw_pipe_mode: u32,
+            n_max_instances: u32,
+            n_out_buffer_size: u32,
+            n_in_buffer_size: u32,
+            n_default_time_out: u32,
+            lp_security_attributes: *mut c_void,
+        ) -> isize;
+        fn ConnectNamedPipe(h_named_pipe: isize, lp_overlapped: *mut c_void) -> i32;
+        fn ReadFile(
+            h_file: isize,
+            lp_buffer: *mut u8,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn DisconnectNamedPipe(h_named_pipe: isize) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    fn spawn_stalled_pipe(
+        pipe_name: String,
+    ) -> (mpsc::Receiver<()>, mpsc::Receiver<()>, mpsc::Sender<()>, thread::JoinHandle<()>) {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (read_req_tx, read_req_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let wide: Vec<u16> = OsStr::new(&pipe_name).encode_wide().chain(Some(0)).collect();
+            // SAFETY: creates a local test named pipe with a NUL-terminated UTF-16 name.
+            let pipe = unsafe {
+                CreateNamedPipeW(
+                    wide.as_ptr(),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    1,
+                    4096,
+                    4096,
+                    0,
+                    ptr::null_mut(),
+                )
+            };
+            assert_ne!(pipe, INVALID_HANDLE_VALUE, "CreateNamedPipeW failed");
+            let _ = ready_tx.send(());
+            // SAFETY: `pipe` is a valid server-side named pipe handle owned by this thread.
+            let connected = unsafe {
+                ConnectNamedPipe(pipe, ptr::null_mut()) != 0 || GetLastError() == ERROR_PIPE_CONNECTED
+            };
+            if connected {
+                let mut buf = [0u8; 512];
+                let mut n = 0u32;
+                // SAFETY: reads the client's request so the client is guaranteed to block on reply.
+                let _ = unsafe {
+                    ReadFile(pipe, buf.as_mut_ptr(), buf.len() as u32, &mut n, ptr::null_mut())
+                };
+                let _ = read_req_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                // SAFETY: disconnect and close the owned test pipe handle.
+                unsafe {
+                    let _ = DisconnectNamedPipe(pipe);
+                }
+            }
+            // SAFETY: close the owned test pipe handle exactly once.
+            unsafe {
+                let _ = CloseHandle(pipe as *mut c_void);
+            }
+        });
+        (ready_rx, read_req_rx, release_tx, handle)
+    }
+
+    let pid = std::process::id();
+    let tmp = std::env::temp_dir().join(format!("metis-win-pipe-stall-{pid}"));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join(".git")).unwrap();
+    fs::write(tmp.join(".git/HEAD"), "ref: refs/heads/win-stall\n").unwrap();
+
+    let serve_pipe = format!(r"\\.\pipe\metis-test-serve-stall-{pid}");
+    let (ready1, req1, release1, srv1) = spawn_stalled_pipe(serve_pipe.clone());
+    ready1.recv_timeout(Duration::from_secs(2)).expect("serve pipe ready");
+
+    let serve = ServeIpcClient::with_timeout(serve_pipe, Duration::from_millis(150));
+    serve.request_git_changes(tmp.clone());
+    req1.recv_timeout(Duration::from_secs(2)).expect("serve request received");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut got = None;
+    while Instant::now() < deadline {
+        if let Some(res) = serve.poll_git_changes() {
+            got = Some(res);
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(got, Some(ServiceOutcome::Unavailable(_))), "expected timeout: {got:?}");
+    drop(serve);
+    let _ = release1.send(());
+    let _ = srv1.join();
+
+    let search_pipe = format!(r"\\.\pipe\metis-test-search-stall-{pid}");
+    let (ready2, req2, release2, srv2) = spawn_stalled_pipe(search_pipe.clone());
+    ready2.recv_timeout(Duration::from_secs(2)).expect("search pipe ready");
+
+    let search = SearchDaemonClient::with_timeout(search_pipe, Duration::from_secs(10));
+    let _ = search.request_file_search(tmp.clone(), "lib".into(), 10);
+    req2.recv_timeout(Duration::from_secs(2)).expect("search request received");
+
+    let drop_start = Instant::now();
+    drop(search);
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(1),
+        "dropping SearchDaemonClient hung for {:?}",
+        drop_start.elapsed()
+    );
+    let _ = release2.send(());
+    let _ = srv2.join();
+    let _ = fs::remove_dir_all(&tmp);
+}
