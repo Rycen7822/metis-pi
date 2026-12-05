@@ -1057,29 +1057,23 @@ impl DocStore {
                 return;
             }
             if let Some(data) = find_tool_card_mut(body, &part.entry_id) {
-                let extracted = (part.byte_offset == 0 && part.eof)
-                    .then(|| parse_json_object(&text).and_then(|v| extract_tool_output_text(&v)))
-                    .flatten()
-                    .unwrap_or(text);
+                let extracted = extract_tool_expansion_text(&text, part.byte_offset, part.eof, part.total_bytes);
                 let target = data.fetched_text.get_or_insert_with(String::new);
                 if part.byte_offset == 0 {
                     target.clear();
                 }
                 target.push_str(&extracted);
-                data.card.truncated = part.truncated;
+                data.card.truncated = part.truncated || !part.eof;
             } else if matches!(entry.kind, EntryKind::ToolCall | EntryKind::ToolResult)
                 && let Some(data) = body.tool_card.as_mut()
             {
-                let extracted = (part.byte_offset == 0 && part.eof)
-                    .then(|| parse_json_object(&text).and_then(|v| extract_tool_output_text(&v)))
-                    .flatten()
-                    .unwrap_or(text);
+                let extracted = extract_tool_expansion_text(&text, part.byte_offset, part.eof, part.total_bytes);
                 let target = data.fetched_text.get_or_insert_with(String::new);
                 if part.byte_offset == 0 {
                     target.clear();
                 }
                 target.push_str(&extracted);
-                data.card.truncated = part.truncated;
+                data.card.truncated = part.truncated || !part.eof;
             } else if part.byte_offset > 0
                 && body.fetched_body.is_none()
                 && body.blocks.len() == 1
@@ -1838,6 +1832,29 @@ fn extract_json_string_field_values(raw: &str, key: &str, max_items: usize) -> V
         }
     }
     out
+}
+
+fn extract_tool_expansion_text(raw: &str, byte_offset: u64, eof: bool, total_bytes: u64) -> String {
+    if byte_offset != 0 {
+        return raw.to_string();
+    }
+    if eof {
+        return parse_json_object(raw)
+            .and_then(|v| extract_tool_output_text(&v))
+            .unwrap_or_else(|| raw.to_string());
+    }
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with('{') {
+        return raw.to_string();
+    }
+    let total_kib = total_bytes.max(raw.len() as u64).div_ceil(1024);
+    let notice = format!("[output truncated — entry exceeds 256 KiB inline preview ({total_kib} KiB total)]");
+    let texts = extract_json_string_field_values(trimmed, "text", 16);
+    if texts.is_empty() {
+        notice
+    } else {
+        format!("{}\n{notice}", texts.join("\n"))
+    }
 }
 
 fn hydrate_truncated_json_entry(entry: &DocEntry, raw: &str, total_bytes: u64) -> Option<HydratedBody> {

@@ -92,7 +92,7 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
                 && !provider.trim().is_empty()
                 && !model_id.trim().is_empty()
             {
-                apply_model_selection(app, provider.trim().to_string(), model_id.trim().to_string(), true)
+                apply_model_selection(app, provider.trim().to_string(), model_id.trim().to_string(), false)
             } else {
                 open_model_selector(app)
             }

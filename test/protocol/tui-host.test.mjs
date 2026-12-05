@@ -2557,6 +2557,17 @@ test("cli host handles external user/custom messages, startup preflight error, n
 	assert.equal(trImp.payload.ok, true);
 	assert.equal(trImp.payload.result.cwd, "/tmp/imported-proj");
 
+	runtime.session.getContextUsage = () => ({ tokens: 4200, contextWindow: 128000, percent: 3.28 });
+	runtime.session.getSessionStats = () => ({ userMessages: 1, assistantMessages: 1 });
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "ctx-u", type: "session.context_usage", payload: { params: {} } });
+	const ctxU = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "ctx-u");
+	assert.equal(ctxU.payload.ok, true);
+	assert.equal(ctxU.payload.result.tokens, 4200);
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "cw-u", type: "session.cache_waste", payload: { params: {} } });
+	const cwU = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "cw-u");
+	assert.equal(cwU.payload.ok, true);
+	assert.deepEqual(cwU.payload.result.breakdown, []);
+
 	const scheduler = new DualLaneScheduler({ controlCreditBytes: 256 * 1024 });
 	const bigCtrl = {
 		v: PROTOCOL_MAJOR,

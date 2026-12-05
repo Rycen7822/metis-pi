@@ -548,11 +548,17 @@ export class BtwBridge implements MetisBridge {
 		const streamId = run?.streamId ?? this.activeStreamId ?? "btw-stream-idle";
 
 		if (event.type === "message_update") {
+			const evType = event.assistantMessageEvent?.type;
+			const blockKind =
+				evType === "text_delta" || evType === "text"
+					? "text"
+					: evType === "thinking_delta" || evType === "thinking"
+						? "thinking"
+						: undefined;
 			const delta = event.assistantMessageEvent?.delta;
-			if (delta) {
+			if (delta && blockKind) {
 				const liveId = `${streamId}:msg`;
 				const partId = String(event.assistantMessageEvent?.contentIndex ?? 0);
-				const blockKind = event.assistantMessageEvent?.type ?? "text";
 				const offset = this.partOffsets.nextOffset(liveId, partId, delta);
 				this.host?.emitBlockDelta({ runId: streamId, liveId, partId, blockKind, offset, delta });
 			}

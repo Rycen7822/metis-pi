@@ -356,6 +356,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     let judgeAbortReason: "escape" | "input" | undefined;
     let gateAbort: AbortController | undefined;
     let nativeGoalBridge: GoalBridge | undefined;
+    const goalNotesById = new Map<string, string[]>();
 
     function ensureNativeGoalBridge(ctx: ExtensionContext | undefined): GoalBridge | undefined {
       if (!ctx || !isNativeUiMode(ctx)) return undefined;
@@ -379,6 +380,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
             plan: planStore.current(snap.id),
             contract: snap.contract,
             waitBarrier: snap.waitBarrier,
+            notes: [...(goalNotesById.get(snap.id) ?? [])],
             ...(lastTurn
               ? {
                   lastJudgeSummary: buildGoalJudgeSummaryActionMeta({
@@ -404,6 +406,14 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         },
         controlGoal: (action) => controlGoal(action, ctx),
         saveObjective: (objective) => editGoal(objective, ctx),
+        addNote: (note, expectedGoalId) => {
+          const current = state.current;
+          if (!current || (expectedGoalId && current.id !== expectedGoalId)) return;
+          const list = goalNotesById.get(current.id) ?? [];
+          list.push(note);
+          goalNotesById.set(current.id, list);
+          pi.appendEntry("goal-user-note", { goalId: current.id, note, timestamp: Date.now() });
+        },
       });
       return bridge;
     }
@@ -1021,6 +1031,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       pendingNestedMeta.clear();
       nonCodemodeRoots.clear();
       sessionResultDigests.clear();
+      goalNotesById.clear();
       evidenceScanCache = undefined;
       loopGuard.reset();
     }
@@ -1033,6 +1044,16 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
         }),
       ];
       state.restore(customEntries);
+      for (const entry of customEntries) {
+        if (entry.type === "custom" && entry.customType === "goal-user-note" && entry.data && typeof entry.data === "object") {
+          const d = entry.data as { goalId?: unknown; note?: unknown };
+          if (typeof d.goalId === "string" && typeof d.note === "string" && d.note.trim()) {
+            const list = goalNotesById.get(d.goalId) ?? [];
+            list.push(d.note.trim());
+            goalNotesById.set(d.goalId, list);
+          }
+        }
+      }
       planStore.restore(customEntries, state.current?.id);
       judgeStream = state.current
         ? restoreJudgeStream(customEntries, state.current.id, state.current.revision)

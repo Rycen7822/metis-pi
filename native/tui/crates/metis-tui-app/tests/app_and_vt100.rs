@@ -3581,5 +3581,79 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
         },
         _ => None,
     });
-    assert_eq!(set_model, Some(("openai".into(), "gpt-5.4".into(), true)));
+    assert_eq!(set_model, Some(("openai".into(), "gpt-5.4".into(), false)));
+
+    let mut store2 = metis_tui_app::history::DocStore::default();
+    let _ = store2.apply_history_page(
+        None,
+        metis_tui_protocol::HistoryPagePayload {
+            snapshot: sample_snapshot(),
+            items: vec![metis_tui_protocol::HistoryItem {
+                entry_id: "tool-big".into(),
+                parent_id: None,
+                entry_type: "message".into(),
+                role: Some("toolResult".into()),
+                timestamp: "2026-12-05T10:00:00Z".into(),
+                custom_type: None,
+                tool_call_id: Some("tc-big".into()),
+                parent_tool_call_id: None,
+                group_key: None,
+                preview_text: Some("short preview".into()),
+                body: Some(json!({
+                    "id": "tool-big",
+                    "type": "message",
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": "tc-big",
+                        "toolName": "bash",
+                        "isError": false,
+                        "content": [{ "type": "text", "text": "short preview" }]
+                    }
+                })),
+                truncated: true,
+                oversized: true,
+                raw_bytes: 300_000,
+                body_ref: Some(metis_tui_protocol::BodyRef {
+                    entry_id: "tool-big".into(),
+                    block_id: None,
+                    total_bytes: 300_000,
+                    mime_type: None,
+                }),
+            }],
+            older_cursor: None,
+            newer_cursor: None,
+            has_more_older: false,
+            has_more_newer: false,
+            high_water_seq: 1,
+            active_run_ids: Vec::new(),
+            skipped_hidden: 0,
+            budget_exhausted: false,
+            stale: false,
+            viewport_generation: 0,
+        },
+    );
+    let big_prefix = format!(
+        r#"{{"id":"tool-big","type":"message","message":{{"role":"toolResult","content":[{{"type":"text","text":"Readable output {}"#,
+        "A".repeat(264_000)
+    );
+    store2.apply_body_part(metis_tui_protocol::BodyPartResultPayload {
+            entry_id: "tool-big".into(),
+            block_id: None,
+            byte_offset: 0,
+            total_bytes: 300_000,
+            text: Some(big_prefix),
+            blob_id: None,
+        eof: false,
+        truncated: true,
+    });
+    let big_entry = store2.entries().iter().find(|e| e.id == "tool-big").unwrap();
+    let fetched = big_entry
+        .hydrated
+        .as_ref()
+        .and_then(|h| h.tool_card.as_ref())
+        .and_then(|t| t.fetched_text.as_deref())
+        .expect("fetched_text populated");
+    assert!(fetched.contains("Readable output"), "projected readable text");
+    assert!(fetched.contains("output truncated"), "includes truncation notice");
+    assert!(!fetched.contains("\"type\":\"message\""), "must not leak raw JSONL metadata");
 }

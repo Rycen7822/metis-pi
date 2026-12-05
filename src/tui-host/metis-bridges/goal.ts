@@ -64,6 +64,7 @@ export interface GoalSnapshotSummary {
 	plan?: unknown;
 	contract?: unknown;
 	waitBarrier?: unknown;
+	notes?: string[];
 	lastJudgeSummary?: GoalJudgeSummaryActionMeta;
 }
 
@@ -93,6 +94,7 @@ export interface GoalBridgeController {
 	getJudgeArchivePath?(): string | undefined;
 	controlGoal?(action: GoalControlAction, expectedGoalId?: string): Promise<void> | void;
 	saveObjective?(objective: string, originalObjective: string, expectedGoalId?: string): Promise<void> | void;
+	addNote?(note: string, expectedGoalId?: string): Promise<void> | void;
 }
 
 export interface ActiveGoalOpHandle {
@@ -339,6 +341,24 @@ export class GoalBridge implements MetisBridge {
 					throw new BridgeActionError("STALE_GOAL", "The goal changed while editing. Reopen to load the current goal.");
 				}
 				await this.controller?.saveObjective?.(objective, current.objective, current.id);
+				this.syncViews();
+				return this.getGoalViewState();
+			}
+			case "add_note": {
+				const note = typeof payload.note === "string" ? payload.note.trim() : "";
+				if (note.length === 0) {
+					throw new BridgeActionError("EMPTY_NOTE", "Goal note cannot be empty.");
+				}
+				const expectedGoalId = typeof payload.goalId === "string" ? payload.goalId : undefined;
+				const current = this.controller?.getGoalSnapshot();
+				if (!current) throw new BridgeActionError("NO_ACTIVE_GOAL", "No active goal to annotate.");
+				if (expectedGoalId && current.id !== expectedGoalId) {
+					throw new BridgeActionError("STALE_GOAL", "The goal changed. Reopen to add a note.");
+				}
+				if (!this.controller?.addNote) {
+					throw new BridgeActionError("GOAL_NOTE_UNAVAILABLE", "Goal note handler is unavailable.");
+				}
+				await this.controller.addNote(note, current.id);
 				this.syncViews();
 				return this.getGoalViewState();
 			}

@@ -124,6 +124,7 @@ export interface PiAgentSessionLike {
 	navigateTree?(targetId: string, options?: Record<string, unknown>): Promise<unknown>;
 	getUserMessagesForForking?(): Array<{ entryId: string; text: string }>;
 	getSessionStats?(): unknown;
+	getContextUsage?(): { tokens?: number; contextWindow?: number; percent?: number } | undefined;
 	reload?(): Promise<void>;
 }
 
@@ -1387,6 +1388,21 @@ export function adaptRuntimeToAdapter(
 				case "session.stats":
 					if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
 					return session.getSessionStats();
+				case "session.context_usage": {
+					const usage =
+						session.getContextUsage?.() ??
+						((session.getSessionStats?.() as { contextUsage?: unknown } | undefined)?.contextUsage as
+							| { tokens?: number; contextWindow?: number; percent?: number }
+							| undefined);
+					if (usage && typeof usage === "object") return usage;
+					return { tokens: 0, contextWindow: 0, percent: 0 };
+				}
+				case "session.cache_waste": {
+					const stats = session.getSessionStats?.() as { cacheWaste?: unknown; breakdown?: unknown } | undefined;
+					if (stats?.cacheWaste && typeof stats.cacheWaste === "object") return stats.cacheWaste;
+					if (Array.isArray(stats?.breakdown)) return { breakdown: stats.breakdown };
+					return { breakdown: [] };
+				}
 				case "session.export_html": {
 					if (!session.exportToHtml) throw new UnsupportedControlOpError(type);
 					const outPath = typeof params.path === "string" && params.path.trim() ? params.path.trim() : undefined;

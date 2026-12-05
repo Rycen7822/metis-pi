@@ -1745,3 +1745,66 @@ test("MCP extension wires native toggle handler to disable and re-enable servers
 	assert.equal(res.result.servers[0].status, "disabled");
 	await handlers.get("session_shutdown")?.();
 });
+
+test("BtwBridge normalizes text/thinking deltas and filters toolcall_delta; GoalBridge persists add_note", async (t) => {
+	const harness = await createBridgeHarness(t);
+	const registry = getNativeBridgeRegistry(harness.ui);
+	assert.ok(registry);
+	let sideListener = null;
+	const btw = new BtwBridge({
+		createSideSession: async () => ({
+			isStreaming: false,
+			model: { provider: "openai", id: "gpt-5.4" },
+			setActiveToolsByName() {},
+			subscribe(fn) {
+				sideListener = fn;
+				return () => {};
+			},
+			async prompt() {
+				sideListener?.({
+					type: "message_update",
+					message: {},
+					assistantMessageEvent: { type: "thinking_delta", delta: "secret", contentIndex: 0 },
+				});
+				sideListener?.({
+					type: "message_update",
+					message: {},
+					assistantMessageEvent: { type: "toolcall_delta", delta: '{"cmd":"ls"}', contentIndex: 1 },
+				});
+				sideListener?.({
+					type: "message_update",
+					message: {},
+					assistantMessageEvent: { type: "text_delta", delta: "Answer", contentIndex: 2 },
+				});
+				sideListener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "Answer" }] } });
+			},
+			async abort() {},
+			dispose() {},
+		}),
+	});
+	registry.register(btw);
+	await btw.open({ question: "hi" });
+	await harness.nextFrame((f) => f.type === "run.settled");
+	const deltas = harness.queue.filter((f) => f.type === "block.delta");
+	assert.equal(deltas.some((d) => d.payload.blockKind === "thinking" && d.payload.delta === "secret"), true);
+	assert.equal(deltas.some((d) => d.payload.blockKind === "text" && d.payload.delta === "Answer"), true);
+	assert.equal(deltas.some((d) => d.payload.blockKind.includes("delta") || d.payload.delta.includes("cmd")), false);
+
+	const savedNotes = [];
+	const goal = new GoalBridge({
+		getGoalSnapshot: () => ({ id: "g1", objective: "Ship it", status: "active", notes: [...savedNotes] }),
+		getJudgeTurns: () => [],
+		addNote: (note) => {
+			savedNotes.push(note);
+		},
+	});
+	registry.register(goal);
+	goal.openGoalView();
+	const noteRes = await registry.dispatchAction(
+		{ target: GOAL_VIEW_ID, generation: 0, kind: "add_note", payload: { goalId: "g1", note: "Remember edge case" } },
+		new AbortController().signal,
+	);
+	assert.equal(noteRes.handled, true);
+	assert.deepEqual(savedNotes, ["Remember edge case"]);
+	assert.deepEqual(noteRes.result.goal.notes, ["Remember edge case"]);
+});
