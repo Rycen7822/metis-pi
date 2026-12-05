@@ -393,10 +393,7 @@ function measureDeltaBytes(text: string): DeltaByteStats {
 		}
 	}
 	const lastCode = len > 0 ? text.charCodeAt(len - 1) : 0;
-	const endsWithHighSurrogate =
-		lastCode >= 0xd800 &&
-		lastCode <= 0xdbff &&
-		!(len >= 2 && text.charCodeAt(len - 2) >= 0xd800 && text.charCodeAt(len - 2) <= 0xdbff);
+	const endsWithHighSurrogate = lastCode >= 0xd800 && lastCode <= 0xdbff;
 	return { jsonBytes, utf8Bytes, endsWithHighSurrogate };
 }
 

@@ -2752,7 +2752,7 @@ function measureDeltaBytes(text) {
     }
   }
   const lastCode = len > 0 ? text.charCodeAt(len - 1) : 0;
-  const endsWithHighSurrogate = lastCode >= 55296 && lastCode <= 56319 && !(len >= 2 && text.charCodeAt(len - 2) >= 55296 && text.charCodeAt(len - 2) <= 56319);
+  const endsWithHighSurrogate = lastCode >= 55296 && lastCode <= 56319;
   return { jsonBytes, utf8Bytes, endsWithHighSurrogate };
 }
 function jsonIntBytes(n) {

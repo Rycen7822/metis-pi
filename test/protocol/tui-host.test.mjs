@@ -2916,6 +2916,50 @@ test("DualLaneScheduler.enqueue computes exact byte bounds on escaped/surrogate 
 		payload: { ...splitHigh.payload, delta: "\uD800\uDC00" },
 	}).length;
 	assert.equal(splitOut?.encoded.length, expectedSplitBytes);
+
+	const dblHigh1 = { ...base, seq: 1, payload: { ...base.payload, offset: 0, delta: "\uD800\uD800" } };
+	const dblHigh2 = { ...base, seq: 2, payload: { ...base.payload, offset: 6, delta: "\uDC00" } };
+	const dblHigh3 = { ...base, seq: 3, payload: { ...base.payload, offset: 7, delta: "ok" } };
+	const expectedDblHighBytes = encodeJsonLine({
+		...dblHigh3,
+		payload: { ...dblHigh1.payload, delta: "\uD800\uD800\uDC00ok" },
+	}).length;
+
+	const dblExact = new DualLaneScheduler({
+		dataCreditBytes: expectedDblHighBytes,
+		maxDataQueueBytes: expectedDblHighBytes,
+		maxLineBytes: expectedDblHighBytes - 1,
+	});
+	assert.equal(dblExact.enqueue(dblHigh1), "enqueued");
+	assert.equal(dblExact.enqueue(dblHigh2), "enqueued");
+	assert.equal(dblExact.enqueue(dblHigh3), "enqueued");
+	assert.equal(dblExact.pendingDataCount, 1);
+	const dblOut = dblExact.popNext();
+	assert.equal(dblOut?.encoded.length, expectedDblHighBytes);
+	assert.equal(dblOut?.envelope.payload.delta, "\uD800\uD800\uDC00ok");
+	assert.equal(dblExact.availableCredit("data"), 0);
+
+	const dblReset = new DualLaneScheduler({
+		dataCreditBytes: expectedDblHighBytes - 1,
+		maxDataQueueBytes: expectedDblHighBytes - 1,
+		maxLineBytes: 4096,
+	});
+	assert.equal(dblReset.enqueue(dblHigh1), "enqueued");
+	assert.equal(dblReset.enqueue(dblHigh2), "enqueued");
+	assert.equal(dblReset.enqueue(dblHigh3), "reset_triggered");
+	assert.equal(dblReset.isDataInReset, true);
+
+	const dblLineSplit = new DualLaneScheduler({
+		dataCreditBytes: 4096,
+		maxDataQueueBytes: 4096,
+		maxLineBytes: expectedDblHighBytes - 2,
+	});
+	assert.equal(dblLineSplit.enqueue(dblHigh1), "enqueued");
+	assert.equal(dblLineSplit.enqueue(dblHigh2), "enqueued");
+	assert.equal(dblLineSplit.enqueue(dblHigh3), "enqueued");
+	assert.equal(dblLineSplit.pendingDataCount, 2);
+	assert.equal(dblLineSplit.popNext()?.envelope.payload.delta, "\uD800\uD800\uDC00");
+	assert.equal(dblLineSplit.popNext()?.envelope.payload.delta, "ok");
 });
 
 test("WireStreamDecoder and NativeHostTransport batch multi-frame chunks without O(N^2) concat", async (t) => {
