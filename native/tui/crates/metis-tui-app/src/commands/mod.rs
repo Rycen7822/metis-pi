@@ -510,14 +510,15 @@ pub fn open_changelog(app: &mut AppState) {
 }
 
 pub fn copy_selection_or_latest_assistant(app: &mut AppState) -> Vec<AppCommand> {
-    if app.selection.has_selection()
-        && let Some(text) = app.selection.extract_text(&app.last_transcript_rows)
-    {
-        app.selection.clear();
-        let chars = text.chars().count();
-        app.store
-            .push_notification(NotifyLevel::Info, format!("Copied {chars} chars"));
-        return vec![AppCommand::CopyToClipboard(text)];
+    if app.selection.has_selection() {
+        app.sync_last_transcript_rows();
+        if let Some(text) = app.selection.extract_text(&app.last_transcript_rows) {
+            app.selection.clear();
+            let chars = text.chars().count();
+            app.store
+                .push_notification(NotifyLevel::Info, format!("Copied {chars} chars"));
+            return vec![AppCommand::CopyToClipboard(text)];
+        }
     }
     if let Some(text) = app.store.doc.latest_assistant_text() {
         let chars = text.chars().count();
@@ -533,9 +534,9 @@ pub fn copy_selection_or_latest_assistant(app: &mut AppState) -> Vec<AppCommand>
 }
 
 pub fn open_search_overlay(app: &mut AppState) {
-    let rows = current_searchable_rows(app);
+    ensure_searchable_rows_rendered(app);
     let mut overlay = app.modals.search.take().unwrap_or_default();
-    overlay.update_matches(&rows);
+    overlay.update_matches_iter(app.store.doc.iter_rendered_rows());
     app.modals.search = Some(overlay);
 }
 
@@ -870,21 +871,52 @@ pub fn handle_selector_mouse(app: &mut AppState, event: MouseEvent) -> Vec<AppCo
 }
 
 pub fn handle_search_key(app: &mut AppState, key: KeyEvent) {
-    let rows = current_searchable_rows(app);
     let Some(mut overlay) = app.modals.search.take() else {
         return;
     };
     let view_h = usize::from(app.last_geometry.transcript.height.max(1));
-    match overlay.handle_key(key, &rows) {
-        SelectorOutcome::Closed => {}
-        SelectorOutcome::Action(SearchOverlayAction::JumpToRow { row, .. }) => {
-            app.store.doc.jump_to_viewport_row(row, view_h);
-            app.modals.search = Some(overlay);
+    let is_nav = (key.code == KeyCode::Esc && key.modifiers.is_empty())
+        || (key.code == KeyCode::Enter && key.modifiers.shift)
+        || (matches!(key.code, KeyCode::Enter | KeyCode::Up | KeyCode::Down)
+            && key.modifiers.is_empty());
+    if is_nav {
+        match overlay.handle_key(key, &[]) {
+            SelectorOutcome::Closed => {}
+            SelectorOutcome::Action(SearchOverlayAction::JumpToRow { row, .. }) => {
+                app.store.doc.jump_to_viewport_row(row, view_h);
+                app.modals.search = Some(overlay);
+            }
+            SelectorOutcome::Handled | SelectorOutcome::Ignored => {
+                app.modals.search = Some(overlay);
+            }
         }
-        SelectorOutcome::Handled | SelectorOutcome::Ignored => {
-            app.modals.search = Some(overlay);
+        return;
+    }
+    if overlay.query.handle_key(key) {
+        ensure_searchable_rows_rendered(app);
+        overlay.update_matches_iter(app.store.doc.iter_rendered_rows());
+        if let Some(m) = overlay.matches.get(overlay.current_index) {
+            app.store.doc.jump_to_viewport_row(m.row, view_h);
         }
     }
+    app.modals.search = Some(overlay);
+}
+
+pub fn handle_search_paste(app: &mut AppState, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    ensure_searchable_rows_rendered(app);
+    let Some(mut overlay) = app.modals.search.take() else {
+        return;
+    };
+    let view_h = usize::from(app.last_geometry.transcript.height.max(1));
+    if let SelectorOutcome::Action(SearchOverlayAction::JumpToRow { row, .. }) =
+        overlay.handle_paste_iter(text, app.store.doc.iter_rendered_rows())
+    {
+        app.store.doc.jump_to_viewport_row(row, view_h);
+    }
+    app.modals.search = Some(overlay);
 }
 
 pub fn handle_search_mouse(app: &mut AppState, event: MouseEvent) -> bool {
@@ -958,32 +990,19 @@ pub(super) fn send_control_op(
     vec![AppCommand::control(Some(req_id), message)]
 }
 
-fn current_searchable_rows(app: &mut AppState) -> Vec<metis_tui_render::StyledRow> {
-    let mut pairs = app.store.doc.all_rendered_rows();
-    if pairs.is_empty() && !app.store.doc.entries().is_empty() {
+fn ensure_searchable_rows_rendered(app: &mut AppState) {
+    if !app.store.doc.entries().is_empty()
+        && app.store.doc.entries().iter().all(|e| e.rendered.is_none())
+    {
         let width = app.last_geometry.transcript.width.max(40);
-        let _ = app.store.doc.build_viewport(
+        let _ = app.store.doc.prepare_viewport(
             width,
             40,
             &app.theme,
             app.store.tools_expanded,
             app.store.thinking_mode,
         );
-        pairs = app.store.doc.all_rendered_rows();
     }
-    let Some(max_abs) = pairs.iter().map(|(r, _)| *r).max() else {
-        return Vec::new();
-    };
-    let mut rows = vec![
-        metis_tui_render::StyledRow::decoration(Vec::new(), metis_tui_render::RowBreakKind::HardNewline);
-        max_abs + 1
-    ];
-    for (abs_row, row) in pairs {
-        if abs_row < rows.len() {
-            rows[abs_row] = row;
-        }
-    }
-    rows
 }
 
 fn build_local_tree_nodes(app: &AppState) -> Vec<TreeNode> {

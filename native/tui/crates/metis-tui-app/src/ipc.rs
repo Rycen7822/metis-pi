@@ -284,6 +284,8 @@ impl IpcClient {
     }
 }
 
+const WRITER_BATCH_MAX_BYTES: usize = 64 * 1024;
+
 enum OutboundSink {
     #[cfg(unix)]
     Unix(tokio::net::unix::OwnedWriteHalf),
@@ -292,17 +294,17 @@ enum OutboundSink {
 }
 
 impl OutboundSink {
-    async fn write_frame(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+    async fn write_batch(&mut self, bytes: &[u8]) -> io::Result<()> {
         match self {
             #[cfg(unix)]
             Self::Unix(writer) => {
                 use tokio::io::AsyncWriteExt;
-                writer.write_all(&bytes).await?;
+                writer.write_all(bytes).await?;
                 writer.flush().await
             }
             #[cfg(windows)]
             Self::Channel(tx) => tx
-                .send(bytes)
+                .send(bytes.to_vec())
                 .await
                 .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "pipe writer closed")),
         }
@@ -317,6 +319,7 @@ async fn run_dual_lane_writer(
     let max_data_bytes = (DEFAULT_DATA_CREDIT_BYTES as usize) * 2;
     let mut control_queue: VecDeque<Vec<u8>> = VecDeque::new();
     let mut data_queue: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut write_buf: Vec<u8> = Vec::with_capacity(WRITER_BATCH_MAX_BYTES);
     let mut data_queued_bytes = 0usize;
     let mut control_open = true;
     let mut data_open = true;
@@ -348,17 +351,25 @@ async fn run_dual_lane_writer(
             }
         }
 
-        let next_frame = if let Some(raw) = control_queue.pop_front() {
-            Some(raw)
-        } else if let Some(raw) = data_queue.pop_front() {
-            data_queued_bytes = data_queued_bytes.saturating_sub(raw.len());
-            Some(raw)
-        } else {
-            None
-        };
+        write_buf.clear();
+        while !control_queue.is_empty() || !data_queue.is_empty() {
+            let next_len = control_queue
+                .front()
+                .or_else(|| data_queue.front())
+                .map_or(0, Vec::len);
+            if !write_buf.is_empty() && write_buf.len().saturating_add(next_len) > WRITER_BATCH_MAX_BYTES {
+                break;
+            }
+            if let Some(raw) = control_queue.pop_front() {
+                write_buf.extend_from_slice(&raw);
+            } else if let Some(raw) = data_queue.pop_front() {
+                data_queued_bytes = data_queued_bytes.saturating_sub(raw.len());
+                write_buf.extend_from_slice(&raw);
+            }
+        }
 
-        if let Some(raw) = next_frame {
-            if sink.write_frame(raw).await.is_err() {
+        if !write_buf.is_empty() {
+            if sink.write_batch(&write_buf).await.is_err() {
                 break;
             }
             continue;
@@ -476,8 +487,10 @@ enum InboundSource {
     },
     #[cfg(windows)]
     Channel {
-        rx: mpsc::Receiver<io::Result<Vec<u8>>>,
+        rx: mpsc::Receiver<io::Result<(Vec<u8>, usize)>>,
+        recycle_tx: mpsc::Sender<Vec<u8>>,
         buf: Vec<u8>,
+        buf_len: usize,
     },
 }
 
@@ -491,14 +504,27 @@ impl InboundSource {
                 Ok(&buf[..n])
             }
             #[cfg(windows)]
-            Self::Channel { rx, buf } => match rx.recv().await {
-                None => Ok(&[]),
-                Some(Ok(bytes)) => {
-                    *buf = bytes;
-                    Ok(buf.as_slice())
+            Self::Channel {
+                rx,
+                recycle_tx,
+                buf,
+                buf_len,
+            } => {
+                if buf.capacity() >= 16 * 1024 {
+                    let recycled = std::mem::take(buf);
+                    let _ = recycle_tx.try_send(recycled);
                 }
-                Some(Err(err)) => Err(err),
-            },
+                *buf_len = 0;
+                match rx.recv().await {
+                    None => Ok(&[]),
+                    Some(Ok((bytes, n))) => {
+                        *buf = bytes;
+                        *buf_len = n;
+                        Ok(&buf[..*buf_len])
+                    }
+                    Some(Err(err)) => Err(err),
+                }
+            }
         }
     }
 }
@@ -901,7 +927,8 @@ mod windows_pipe {
         let (data_tx, data_rx) = mpsc::channel::<WireEnvelope>(OUTBOUND_DATA_CAP);
         let (event_tx, event_rx) = mpsc::channel::<IpcEvent>(INBOUND_EVENT_CAP);
         let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_CONTROL_CAP + OUTBOUND_DATA_CAP);
-        let (chunk_tx, chunk_rx) = mpsc::channel::<io::Result<Vec<u8>>>(128);
+        let (chunk_tx, chunk_rx) = mpsc::channel::<io::Result<(Vec<u8>, usize)>>(128);
+        let (recycle_tx, mut recycle_rx) = mpsc::channel::<Vec<u8>>(8);
 
         std::thread::Builder::new()
             .name("metis-pipe-tx".into())
@@ -917,15 +944,18 @@ mod windows_pipe {
         std::thread::Builder::new()
             .name("metis-pipe-rx".into())
             .spawn(move || {
-                let mut buf = vec![0u8; 16 * 1024];
                 loop {
+                    let mut buf = recycle_rx.try_recv().unwrap_or_else(|_| vec![0u8; 16 * 1024]);
+                    if buf.len() < 16 * 1024 {
+                        buf.resize(16 * 1024, 0);
+                    }
                     match r_io.read(&mut buf) {
                         Ok(0) => {
-                            let _ = chunk_tx.blocking_send(Ok(Vec::new()));
+                            let _ = chunk_tx.blocking_send(Ok((Vec::new(), 0)));
                             break;
                         }
                         Ok(n) => {
-                            if chunk_tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                            if chunk_tx.blocking_send(Ok((buf, n))).is_err() {
                                 break;
                             }
                         }
@@ -942,7 +972,9 @@ mod windows_pipe {
         tokio::spawn(run_reader_loop(
             InboundSource::Channel {
                 rx: chunk_rx,
+                recycle_tx,
                 buf: Vec::new(),
+                buf_len: 0,
             },
             coalesce_window,
             control_tx.clone(),

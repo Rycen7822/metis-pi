@@ -488,6 +488,31 @@ pub fn handle_metis_overlay_mouse(app: &mut AppState, event: MouseEvent) -> Vec<
     cmds
 }
 
+pub fn handle_metis_overlay_paste(app: &mut AppState, text: &str) -> Vec<AppCommand> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let Some(entry) = app.modals.overlays.last_mut() else {
+        return Vec::new();
+    };
+    match &mut entry.panel {
+        ActiveMetisPanel::Btw(btw) => {
+            btw.handle_paste(text);
+        }
+        ActiveMetisPanel::Goal { popup, .. } => {
+            popup.handle_paste(text);
+        }
+        ActiveMetisPanel::SubagentViewer { viewer, .. } => {
+            viewer.handle_paste(text);
+        }
+        ActiveMetisPanel::GoalJudge(_)
+        | ActiveMetisPanel::CondenseForm { .. }
+        | ActiveMetisPanel::Mcp(_)
+        | ActiveMetisPanel::Generic(_) => {}
+    }
+    Vec::new()
+}
+
 pub fn handle_bg_shell_action(app: &mut AppState, action: BgShellAction) -> Vec<AppCommand> {
     match action {
         BgShellAction::ToggledFold(_) => {

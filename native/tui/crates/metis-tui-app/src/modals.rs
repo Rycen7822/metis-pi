@@ -154,6 +154,16 @@ impl LoginModal {
         }
     }
 
+    pub fn push_str(&mut self, text: &str) {
+        if text.bytes().all(|b| (0x20..=0x7E).contains(&b))
+            || (!text.is_ascii() && text.chars().all(|c| !c.is_control()))
+        {
+            self.secret_buf.push_str(text);
+        } else {
+            self.secret_buf.extend(text.chars().filter(|c| !c.is_control()));
+        }
+    }
+
     pub fn backspace(&mut self) {
         self.secret_buf.pop();
     }
@@ -331,6 +341,39 @@ impl DecisionModal {
             }
             DecisionKind::Input | DecisionKind::Editor => {
                 self.text_input.push(ch);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn push_str(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.validation_error = None;
+        if self.is_form_like() {
+            if let Some(field) = self.payload.fields.get(self.active_field)
+                && field.options.is_empty()
+                && let Some(val) = self.field_values.get_mut(self.active_field)
+            {
+                val.push_str(text);
+            }
+            return;
+        }
+        match self.payload.kind {
+            DecisionKind::Confirm | DecisionKind::Permission => {
+                for ch in text.chars().rev() {
+                    if ch.eq_ignore_ascii_case(&'y') {
+                        self.confirm_yes = true;
+                        break;
+                    } else if ch.eq_ignore_ascii_case(&'n') {
+                        self.confirm_yes = false;
+                        break;
+                    }
+                }
+            }
+            DecisionKind::Input | DecisionKind::Editor => {
+                self.text_input.push_str(text);
             }
             _ => {}
         }

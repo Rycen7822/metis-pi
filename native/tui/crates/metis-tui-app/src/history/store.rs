@@ -1,14 +1,15 @@
+use std::cell::{Ref, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use metis_tui_protocol::{
     BlockDeltaPayload, BodyPartResultPayload, BodyRef, Durability, EntryLinkPayload, HistoryItem,
     HistoryPagePayload, Message, SnapshotKey, ToolFinishedPayload, ToolPhase, ToolPreviewPayload,
     ToolStartedPayload, WireEnvelope,
 };
-use metis_tui_render::{MarkdownOptions, StreamingMarkdown, StyledRow, Theme};
+use metis_tui_render::{CellBuffer, MarkdownOptions, Rect, RowBreakKind, StreamingMarkdown, StyledRow, Theme};
 use metis_tui_visual::{CellDimensions, KittyIdAllocator};
 use metis_tui_widgets::{
     BashExecutionCard, CompactToolCard, ThinkingDisplayMode, ToolCardStatus,
@@ -19,13 +20,20 @@ use super::render::{EntryRenderCtx, join_text_blocks, render_doc_entry};
 use super::{
     ClickableTranscriptCard, ContentBlock, DEFAULT_DOC_BUDGET_BYTES, DEFAULT_OVERSCAN_ENTRIES,
     DocEntry, EntryImage, EntryKind, HydratedBody, InflightPageRequest,
-    MAX_CONCURRENT_PAGE_REQUESTS, PageApplyOutcome, PageDirection, RenderedEntryCache,
-    RenderedTranscriptView, ScrollAnchor, ToolCardData, ViewportImagePlacement,
+    MAX_CONCURRENT_PAGE_REQUESTS, PageApplyOutcome, PageDirection, PreparedViewport,
+    RenderedEntryCache, RenderedTranscriptView, ScrollAnchor, ToolCardData, ViewportImagePlacement,
 };
 
 const MAX_PENDING_LIVE_BUFFER: usize = 512;
 const MAX_REHYDRATE_BUFFER_BYTES: usize = 256 * 1024;
 const MAX_IMAGE_REHYDRATE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct RowStartsCache {
+    starts: Vec<usize>,
+    total_rows: usize,
+    dirty: bool,
+}
 
 pub struct DocStore {
     max_budget_bytes: usize,
@@ -35,6 +43,8 @@ pub struct DocStore {
     id_to_index: HashMap<String, usize>,
     live_id_to_index: HashMap<String, usize>,
     tool_id_to_index: HashMap<String, usize>,
+    live_indices: Vec<usize>,
+    row_starts_cache: RefCell<RowStartsCache>,
 
     snapshot: Option<SnapshotKey>,
     older_cursor: Option<String>,
@@ -99,6 +109,8 @@ impl DocStore {
             id_to_index: HashMap::new(),
             live_id_to_index: HashMap::new(),
             tool_id_to_index: HashMap::new(),
+            live_indices: Vec::new(),
+            row_starts_cache: RefCell::new(RowStartsCache::default()),
             snapshot: None,
             older_cursor: None,
             newer_cursor: None,
@@ -153,12 +165,17 @@ impl DocStore {
     }
 
     fn invalidate_image_renders(&mut self) {
+        let mut changed = false;
         for entry in &mut self.entries {
             if entry.hydrated.as_ref().is_some_and(|h| !h.images.is_empty())
                 && let Some(rendered) = entry.rendered.take()
             {
                 self.cached_bytes = self.cached_bytes.saturating_sub(rendered.accounted_bytes);
+                changed = true;
             }
+        }
+        if changed {
+            self.invalidate_row_starts();
         }
     }
 
@@ -267,6 +284,13 @@ impl DocStore {
         self.id_to_index.clear();
         self.live_id_to_index.clear();
         self.tool_id_to_index.clear();
+        self.live_indices.clear();
+        {
+            let cache = self.row_starts_cache.get_mut();
+            cache.starts.clear();
+            cache.total_rows = 0;
+            cache.dirty = false;
+        }
         self.cached_bytes = 0;
         self.snapshot = snapshot;
         self.older_cursor = None;
@@ -382,6 +406,7 @@ impl DocStore {
                 }
                 self.reconcile_all_tool_results();
                 self.rebuild_indices();
+                self.invalidate_row_starts();
             }
             PageDirection::Before => {
                 self.older_cursor = page.older_cursor;
@@ -401,6 +426,7 @@ impl DocStore {
                     self.entries = prepended;
                     self.reconcile_all_tool_results();
                     self.rebuild_indices();
+                    self.invalidate_row_starts();
                 }
             }
             PageDirection::After => {
@@ -418,6 +444,7 @@ impl DocStore {
                 if added_entries > 0 {
                     self.reconcile_all_tool_results();
                     self.rebuild_indices();
+                    self.invalidate_row_starts();
                 }
             }
         }
@@ -628,27 +655,29 @@ impl DocStore {
     }
 
     pub fn jump_to_prompt(&mut self, direction: i8, viewport_height: usize) -> Option<String> {
-        let (starts, total_rows) = self.compute_entry_row_starts();
-        let max_top = total_rows.saturating_sub(viewport_height);
-        let current = self.resolve_scroll_top_with_starts(&starts, total_rows, viewport_height);
-
-        let user_indices: Vec<(usize, usize)> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| e.kind == EntryKind::User)
-            .map(|(i, _)| (i, starts[i]))
-            .collect();
-        if user_indices.is_empty() {
-            return None;
-        }
-
-        let target = if direction < 0 {
-            user_indices.iter().rev().find(|(_, row)| *row < current).copied()
-        } else {
-            user_indices.iter().find(|(_, row)| *row > current).copied()
+        let (current, max_top, target) = {
+            let cache = self.ensure_row_starts();
+            let starts = &cache.starts;
+            let total_rows = cache.total_rows;
+            let max_top = total_rows.saturating_sub(viewport_height);
+            let current = self.resolve_scroll_top_with_starts(starts, total_rows, viewport_height);
+            let found = if direction < 0 {
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(i, e)| e.kind == EntryKind::User && starts[*i] < current)
+                    .map(|(i, _)| (i, starts[i]))
+            } else {
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .find(|(i, e)| e.kind == EntryKind::User && starts[*i] > current)
+                    .map(|(i, _)| (i, starts[i]))
+            };
+            (current, max_top, found)
         };
-
+        let _ = current;
         let (entry_idx, target_row) = target?;
         if target_row >= max_top {
             self.jump_to_bottom();
@@ -663,15 +692,18 @@ impl DocStore {
     }
 
     pub fn jump_to_viewport_row(&mut self, abs_row: usize, viewport_height: usize) {
-        let (starts, total_rows) = self.compute_entry_row_starts();
+        let (starts, total_rows) = {
+            let cache = self.ensure_row_starts();
+            (cache.starts.clone(), cache.total_rows)
+        };
         let max_top = total_rows.saturating_sub(viewport_height);
         self.set_scroll_top_from_starts(&starts, abs_row.min(max_top), max_top);
     }
 
     pub fn all_rendered_rows(&self) -> Vec<(usize, StyledRow)> {
-        let (starts, _) = self.compute_entry_row_starts();
+        let cache = self.ensure_row_starts();
         let mut out = Vec::new();
-        for (idx, &start) in starts.iter().enumerate() {
+        for (idx, &start) in cache.starts.iter().enumerate() {
             if let Some(rendered) = &self.entries[idx].rendered {
                 for (local, row) in rendered.rows.iter().enumerate() {
                     out.push((start + local, row.clone()));
@@ -679,6 +711,19 @@ impl DocStore {
             }
         }
         out
+    }
+
+    pub fn iter_rendered_rows(&self) -> impl Iterator<Item = &StyledRow> {
+        static EMPTY_ROW: OnceLock<StyledRow> = OnceLock::new();
+        let empty = EMPTY_ROW
+            .get_or_init(|| StyledRow::decoration(Vec::new(), RowBreakKind::HardNewline));
+        self.entries.iter().flat_map(move |entry| {
+            let (slice, pad): (&[StyledRow], usize) = match &entry.rendered {
+                Some(r) => (&r.rows, entry.row_count().saturating_sub(r.rows.len())),
+                None => (&[], entry.row_count()),
+            };
+            slice.iter().chain(std::iter::repeat_n(empty, pad))
+        })
     }
 
     pub fn apply_tool_started(&mut self, payload: ToolStartedPayload) {
@@ -924,6 +969,7 @@ impl DocStore {
                 if !self.follow_tail {
                     self.unread_count = self.unread_count.saturating_add(1);
                 }
+                self.invalidate_row_starts();
             }
             return;
         }
@@ -1001,9 +1047,11 @@ impl DocStore {
                 settled_any = true;
             }
         }
+        self.live_indices.clear();
         if settled_any {
             self.streaming_md.invalidate();
             self.streaming_md_key = None;
+            self.invalidate_row_starts();
         }
     }
 
@@ -1086,6 +1134,7 @@ impl DocStore {
                 if was_dehydrated && matches!(kind, EntryKind::ToolResult | EntryKind::ToolCall) {
                     self.reconcile_tool_result_with_assistant_call(idx);
                 }
+                self.invalidate_row_starts();
                 return;
             }
         }
@@ -1111,6 +1160,7 @@ impl DocStore {
             if matches!(self.entries[idx].kind, EntryKind::ToolResult | EntryKind::ToolCall) {
                 self.reconcile_tool_result_with_assistant_call(idx);
             }
+            self.invalidate_row_starts();
             return;
         }
         self.mutate_entry_body(idx, None, |entry, body| {
@@ -1185,14 +1235,53 @@ impl DocStore {
         });
     }
 
+    pub fn apply_loaded_turn_images(&mut self, local_id: &str, loaded: Vec<EntryImage>) -> bool {
+        if loaded.is_empty() {
+            return false;
+        }
+        if let Some((_, queued_images)) = self.pending_queued_users.get_mut(local_id) {
+            let mut updated = false;
+            for img in loaded {
+                if let Some(slot) = queued_images.iter_mut().find(|q| q.image_id == img.image_id) {
+                    *slot = img;
+                    updated = true;
+                }
+            }
+            return updated;
+        }
+        let target_idx = self.id_to_index.get(local_id).copied().or_else(|| {
+            let ids: Vec<u32> = loaded.iter().map(|i| i.image_id).collect();
+            self.entries.iter().position(|e| {
+                e.hydrated
+                    .as_ref()
+                    .is_some_and(|h| h.images.iter().any(|img| ids.contains(&img.image_id)))
+            })
+        });
+        let Some(idx) = target_idx else {
+            return false;
+        };
+        let mut updated = false;
+        self.mutate_entry_body(idx, None, |_, body| {
+            for img in loaded {
+                if let Some(slot) = body.images.iter_mut().find(|i| i.image_id == img.image_id) {
+                    let prev_gen = slot.generation;
+                    *slot = img;
+                    slot.generation = prev_gen.saturating_add(1);
+                    updated = true;
+                }
+            }
+        });
+        updated
+    }
+
     /// Read-only estimate of whether a sticky prompt header will be shown for `viewport_height`.
     pub fn has_sticky_prompt(&self, viewport_height: usize) -> bool {
         if self.entries.is_empty() {
             return false;
         }
-        let (starts, total_rows) = self.compute_entry_row_starts();
-        let scroll_top = self.resolve_scroll_top_with_starts(&starts, total_rows, viewport_height);
-        self.find_sticky_prompt(&starts, scroll_top).is_some()
+        let cache = self.ensure_row_starts();
+        let scroll_top = self.resolve_scroll_top_with_starts(&cache.starts, cache.total_rows, viewport_height);
+        self.find_sticky_prompt(&cache.starts, scroll_top).is_some()
     }
 
     pub fn build_viewport(
@@ -1203,14 +1292,35 @@ impl DocStore {
         tools_expanded: bool,
         thinking_mode: ThinkingDisplayMode,
     ) -> RenderedTranscriptView {
+        let prepared = self.prepare_viewport(width, viewport_height, theme, tools_expanded, thinking_mode);
+        let mut rows = Vec::new();
+        self.collect_prepared_rows(&prepared, &mut rows);
+        RenderedTranscriptView {
+            rows,
+            total_rows: prepared.total_rows,
+            scroll_top: prepared.scroll_top,
+            visible_entry_range: prepared.visible_entry_range,
+            sticky_prompt: prepared.sticky_prompt,
+            images: prepared.images,
+            clickable_cards: prepared.clickable_cards,
+        }
+    }
+
+    pub fn prepare_viewport(
+        &mut self,
+        width: u16,
+        viewport_height: usize,
+        theme: &Theme,
+        tools_expanded: bool,
+        thinking_mode: ThinkingDisplayMode,
+    ) -> PreparedViewport {
         let width = width.max(8);
         let width_changed = width != self.last_render_width;
         self.last_render_width = width;
         self.last_thinking_mode = thinking_mode;
 
         if self.entries.is_empty() {
-            return RenderedTranscriptView {
-                rows: Vec::new(),
+            return PreparedViewport {
                 total_rows: 0,
                 scroll_top: 0,
                 visible_entry_range: 0..0,
@@ -1233,25 +1343,31 @@ impl DocStore {
         }
 
         let count = self.entries.len();
-        let (rough_starts, rough_total) = self.compute_entry_row_starts();
-        let rough_top = self.resolve_scroll_top_with_starts(&rough_starts, rough_total, viewport_height);
-        let rough_end = (rough_top + viewport_height).min(rough_total);
-        let (rough_vis_start, rough_vis_end) = self.find_visible_entry_range(&rough_starts, rough_top, rough_end);
+        let (rough_vis_start, rough_vis_end) = {
+            let cache = self.ensure_row_starts();
+            let rough_top = self.resolve_scroll_top_with_starts(&cache.starts, cache.total_rows, viewport_height);
+            let rough_end = (rough_top + viewport_height).min(cache.total_rows);
+            self.find_visible_entry_range(&cache.starts, rough_top, rough_end)
+        };
         let lazy_start = rough_vis_start.saturating_sub(DEFAULT_OVERSCAN_ENTRIES);
         let lazy_end = (rough_vis_end + DEFAULT_OVERSCAN_ENTRIES).min(count);
         for idx in lazy_start..lazy_end {
             self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_mode);
         }
-        for idx in 0..count {
-            if self.entries[idx].is_live {
+        let live_snapshot: Vec<usize> = self.live_indices.clone();
+        for idx in live_snapshot {
+            if idx < count && self.entries[idx].is_live {
                 self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_mode);
             }
         }
 
-        let (mut entry_starts, mut total_rows) = self.compute_entry_row_starts();
-        let mut scroll_top = self.resolve_scroll_top_with_starts(&entry_starts, total_rows, viewport_height);
-        let mut view_end = (scroll_top + viewport_height).min(total_rows);
-        let (mut vis_start, mut vis_end) = self.find_visible_entry_range(&entry_starts, scroll_top, view_end);
+        let (mut total_rows, mut scroll_top, mut view_end, mut vis_start, mut vis_end) = {
+            let cache = self.ensure_row_starts();
+            let top = self.resolve_scroll_top_with_starts(&cache.starts, cache.total_rows, viewport_height);
+            let end = (top + viewport_height).min(cache.total_rows);
+            let (vs, ve) = self.find_visible_entry_range(&cache.starts, top, end);
+            (cache.total_rows, top, end, vs, ve)
+        };
 
         let mut rendered_extra = false;
         let kitty_graphics = self.kitty_graphics && self.show_images;
@@ -1266,10 +1382,11 @@ impl DocStore {
             }
         }
         if rendered_extra {
-            (entry_starts, total_rows) = self.compute_entry_row_starts();
-            scroll_top = self.resolve_scroll_top_with_starts(&entry_starts, total_rows, viewport_height);
+            let cache = self.ensure_row_starts();
+            total_rows = cache.total_rows;
+            scroll_top = self.resolve_scroll_top_with_starts(&cache.starts, total_rows, viewport_height);
             view_end = (scroll_top + viewport_height).min(total_rows);
-            (vis_start, vis_end) = self.find_visible_entry_range(&entry_starts, scroll_top, view_end);
+            (vis_start, vis_end) = self.find_visible_entry_range(&cache.starts, scroll_top, view_end);
         }
 
         let touch = self.next_touch();
@@ -1279,52 +1396,55 @@ impl DocStore {
             self.entries[idx].last_touch = touch;
         }
 
-        let mut visible_rows = Vec::with_capacity(viewport_height);
-        let mut visible_images = Vec::new();
-        let mut clickable_cards = Vec::new();
-        for (idx, &r_start) in entry_starts.iter().enumerate().take(vis_end).skip(vis_start) {
-            if let Some(rendered) = &self.entries[idx].rendered {
-                let first_vp_row = visible_rows.len();
-                for (local_row, row) in rendered.rows.iter().enumerate() {
-                    let abs_row = r_start + local_row;
-                    if abs_row >= scroll_top && abs_row < view_end {
-                        visible_rows.push(row.clone());
+        let (visible_images, clickable_cards, sticky_prompt) = {
+            let cache = self.ensure_row_starts();
+            let mut visible_images = Vec::new();
+            let mut clickable_cards = Vec::new();
+            let mut vp_row_cursor = 0usize;
+            for (idx, &r_start) in cache.starts.iter().enumerate().take(vis_end).skip(vis_start) {
+                if let Some(rendered) = &self.entries[idx].rendered {
+                    let first_vp_row = vp_row_cursor;
+                    let r_end = r_start + rendered.rows.len();
+                    let overlap_start = r_start.max(scroll_top);
+                    let overlap_end = r_end.min(view_end);
+                    if overlap_end > overlap_start {
+                        vp_row_cursor += overlap_end - overlap_start;
                     }
-                }
-                let end_vp_row = visible_rows.len();
-                if end_vp_row > first_vp_row
-                    && let EntryKind::Custom(ref custom_type) = self.entries[idx].kind
-                    && custom_type == "goal-judge-summary"
-                {
-                    clickable_cards.push(ClickableTranscriptCard {
-                        entry_id: self.entries[idx].id.clone(),
-                        custom_type: custom_type.clone(),
-                        start_row_in_viewport: first_vp_row,
-                        end_row_in_viewport: end_vp_row,
-                    });
-                }
-                for img in &rendered.images {
-                    let abs_start_row = r_start + img.local_start_row;
-                    let abs_end_row = abs_start_row + usize::from(img.cell_size.rows);
-                    if abs_end_row > scroll_top && abs_start_row < view_end {
-                        visible_images.push(ViewportImagePlacement {
-                            image_id: img.image_id,
-                            generation: img.generation,
-                            abs_start_row,
-                            cell_size: img.cell_size,
-                            dims: img.dims,
-                            png_bytes: Arc::clone(&img.png_bytes),
+                    let end_vp_row = vp_row_cursor;
+                    if end_vp_row > first_vp_row
+                        && let EntryKind::Custom(ref custom_type) = self.entries[idx].kind
+                        && custom_type == "goal-judge-summary"
+                    {
+                        clickable_cards.push(ClickableTranscriptCard {
+                            entry_id: self.entries[idx].id.clone(),
+                            custom_type: custom_type.clone(),
+                            start_row_in_viewport: first_vp_row,
+                            end_row_in_viewport: end_vp_row,
                         });
+                    }
+                    for img in &rendered.images {
+                        let abs_start_row = r_start + img.local_start_row;
+                        let abs_end_row = abs_start_row + usize::from(img.cell_size.rows);
+                        if abs_end_row > scroll_top && abs_start_row < view_end {
+                            visible_images.push(ViewportImagePlacement {
+                                image_id: img.image_id,
+                                generation: img.generation,
+                                abs_start_row,
+                                cell_size: img.cell_size,
+                                dims: img.dims,
+                                png_bytes: Arc::clone(&img.png_bytes),
+                            });
+                        }
                     }
                 }
             }
-        }
+            let sticky_prompt = self.find_sticky_prompt(&cache.starts, scroll_top);
+            (visible_images, clickable_cards, sticky_prompt)
+        };
 
-        let sticky_prompt = self.find_sticky_prompt(&entry_starts, scroll_top);
         self.enforce_budget(protected_start..protected_end);
 
-        RenderedTranscriptView {
-            rows: visible_rows,
+        PreparedViewport {
             total_rows,
             scroll_top,
             visible_entry_range: vis_start..vis_end,
@@ -1332,6 +1452,89 @@ impl DocStore {
             images: visible_images,
             clickable_cards,
         }
+    }
+
+    pub fn paint_prepared_viewport(&self, view: &PreparedViewport, buf: &mut CellBuffer, area: Rect) {
+        let clip = area.intersect(buf.bounds());
+        if clip.is_empty() || self.entries.is_empty() {
+            return;
+        }
+        let scroll_top = view.scroll_top;
+        let view_end = scroll_top.saturating_add(usize::from(clip.height));
+        let cache = self.ensure_row_starts();
+        let vis_end = view.visible_entry_range.end.min(self.entries.len());
+        let vis_start = view.visible_entry_range.start.min(vis_end);
+        for idx in vis_start..vis_end {
+            let Some(&r_start) = cache.starts.get(idx) else {
+                break;
+            };
+            let Some(rendered) = &self.entries[idx].rendered else {
+                continue;
+            };
+            for (local_row, row) in rendered.rows.iter().enumerate() {
+                let abs_row = r_start + local_row;
+                if abs_row < scroll_top {
+                    continue;
+                }
+                if abs_row >= view_end {
+                    break;
+                }
+                let y = clip.y + (abs_row - scroll_top) as u16;
+                let mut col = clip.x;
+                for span in &row.cells {
+                    if col >= clip.right() {
+                        break;
+                    }
+                    col = buf.write_str_sanitized(
+                        col,
+                        y,
+                        clip.right(),
+                        &span.text,
+                        span.style,
+                        span.hyperlink.as_deref(),
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn collect_prepared_rows(&self, view: &PreparedViewport, out: &mut Vec<StyledRow>) {
+        out.clear();
+        if self.entries.is_empty() {
+            return;
+        }
+        let scroll_top = view.scroll_top;
+        let view_end = view.total_rows;
+        let cache = self.ensure_row_starts();
+        let vis_end = view.visible_entry_range.end.min(self.entries.len());
+        let vis_start = view.visible_entry_range.start.min(vis_end);
+        for idx in vis_start..vis_end {
+            let Some(&r_start) = cache.starts.get(idx) else {
+                break;
+            };
+            let Some(rendered) = &self.entries[idx].rendered else {
+                continue;
+            };
+            for (local_row, row) in rendered.rows.iter().enumerate() {
+                let abs_row = r_start + local_row;
+                if abs_row >= scroll_top && abs_row < view_end {
+                    out.push(row.clone());
+                }
+            }
+        }
+    }
+
+    pub fn collect_viewport_rows(
+        &mut self,
+        width: u16,
+        viewport_height: usize,
+        theme: &Theme,
+        tools_expanded: bool,
+        thinking_mode: ThinkingDisplayMode,
+        out: &mut Vec<StyledRow>,
+    ) {
+        let prepared = self.prepare_viewport(width, viewport_height, theme, tools_expanded, thinking_mode);
+        self.collect_prepared_rows(&prepared, out);
     }
 
     pub fn dehydrated_entries_in_range(&self, range: Range<usize>) -> Vec<String> {
@@ -1355,10 +1558,12 @@ impl DocStore {
         let Some(snapshot) = self.snapshot.clone() else {
             return (Vec::new(), Vec::new());
         };
-        let (starts, total_rows) = self.compute_entry_row_starts();
-        let top = self.resolve_scroll_top_with_starts(&starts, total_rows, viewport_height);
-        let end = (top + viewport_height).min(total_rows);
-        let (vis_start, vis_end) = self.find_visible_entry_range(&starts, top, end);
+        let (vis_start, vis_end) = {
+            let cache = self.ensure_row_starts();
+            let top = self.resolve_scroll_top_with_starts(&cache.starts, cache.total_rows, viewport_height);
+            let end = (top + viewport_height).min(cache.total_rows);
+            self.find_visible_entry_range(&cache.starts, top, end)
+        };
         let scan_start = vis_start.saturating_sub(DEFAULT_OVERSCAN_ENTRIES);
         let scan_end = (vis_end + DEFAULT_OVERSCAN_ENTRIES).min(self.entries.len());
         let visible_ids: HashSet<&str> = self.entries[scan_start..scan_end]
@@ -1456,7 +1661,10 @@ impl DocStore {
     }
 
     pub fn scroll_by(&mut self, delta: i32, viewport_height: usize) {
-        let (starts, total_rows) = self.compute_entry_row_starts();
+        let (starts, total_rows) = {
+            let cache = self.ensure_row_starts();
+            (cache.starts.clone(), cache.total_rows)
+        };
         let max_top = total_rows.saturating_sub(viewport_height);
         let current = self.resolve_scroll_top_with_starts(&starts, total_rows, viewport_height);
         let next = (current as i64 + i64::from(delta)).clamp(0, max_top as i64) as usize;
@@ -1464,7 +1672,10 @@ impl DocStore {
     }
 
     pub fn jump_to_ratio(&mut self, ratio: f64, viewport_height: usize) {
-        let (starts, total_rows) = self.compute_entry_row_starts();
+        let (starts, total_rows) = {
+            let cache = self.ensure_row_starts();
+            (cache.starts.clone(), cache.total_rows)
+        };
         let max_top = total_rows.saturating_sub(viewport_height);
         let target = ((max_top as f64) * ratio.clamp(0.0, 1.0)).round() as usize;
         self.set_scroll_top_from_starts(&starts, target.min(max_top), max_top);
@@ -1480,14 +1691,14 @@ impl DocStore {
         if !self.has_more_older || self.older_cursor.is_none() || !self.can_request_more_pages() {
             return false;
         }
-        let (starts, total_rows) = self.compute_entry_row_starts();
-        let top = self.resolve_scroll_top_with_starts(&starts, total_rows, viewport_height);
+        let cache = self.ensure_row_starts();
+        let top = self.resolve_scroll_top_with_starts(&cache.starts, cache.total_rows, viewport_height);
         top <= viewport_height.max(12)
     }
 
     pub fn current_scroll_top(&self, viewport_height: usize) -> usize {
-        let (starts, total_rows) = self.compute_entry_row_starts();
-        self.resolve_scroll_top_with_starts(&starts, total_rows, viewport_height)
+        let cache = self.ensure_row_starts();
+        self.resolve_scroll_top_with_starts(&cache.starts, cache.total_rows, viewport_height)
     }
 
     pub fn plain_transcript_dump(&self, max_lines: usize) -> String {
@@ -1529,6 +1740,7 @@ impl DocStore {
             .collect();
         candidates.sort_unstable_by_key(|(touch, _)| *touch);
 
+        let mut evicted_any = false;
         for (_, idx) in candidates {
             if self.cached_bytes <= self.max_budget_bytes {
                 break;
@@ -1550,6 +1762,10 @@ impl DocStore {
             }
             self.cached_bytes = self.cached_bytes.saturating_sub(freed);
             self.eviction_count = self.eviction_count.saturating_add(1);
+            evicted_any = true;
+        }
+        if evicted_any {
+            self.invalidate_row_starts();
         }
     }
 
@@ -1565,6 +1781,9 @@ impl DocStore {
         entry.last_touch = touch;
         if let Some(live) = mark_live {
             entry.is_live = live;
+            if live && !self.live_indices.contains(&idx) {
+                self.live_indices.push(idx);
+            }
         }
         let mut body = entry.hydrated.take().unwrap_or_else(HydratedBody::empty);
         mutate(entry, &mut body);
@@ -1573,6 +1792,7 @@ impl DocStore {
         entry.rendered = None;
         let new_bytes = entry.cached_bytes();
         self.cached_bytes = self.cached_bytes.saturating_sub(old_bytes) + new_bytes;
+        self.invalidate_row_starts();
     }
 
     fn push_entry(
@@ -1602,11 +1822,24 @@ impl DocStore {
             hydrated: Some(body),
             rendered: None,
         };
+        let entry_rows = entry.row_count();
         self.cached_bytes += entry.cached_bytes();
         let idx = self.entries.len();
         self.id_to_index.insert(entry.id.clone(), idx);
         if let Some(lid) = &entry.live_id {
             self.live_id_to_index.insert(lid.clone(), idx);
+        }
+        if is_live {
+            self.live_indices.push(idx);
+        }
+        {
+            let cache = self.row_starts_cache.get_mut();
+            if !cache.dirty && cache.starts.len() == self.entries.len() {
+                cache.starts.push(cache.total_rows);
+                cache.total_rows += entry_rows;
+            } else {
+                cache.dirty = true;
+            }
         }
         self.entries.push(entry);
         idx
@@ -1689,16 +1922,21 @@ impl DocStore {
         self.entries[result_idx].rendered = None;
         let new_r_bytes = self.entries[result_idx].cached_bytes();
         self.cached_bytes = self.cached_bytes.saturating_sub(old_r_bytes) + new_r_bytes;
+        self.invalidate_row_starts();
     }
 
     fn rebuild_indices(&mut self) {
         self.id_to_index.clear();
         self.live_id_to_index.clear();
         self.tool_id_to_index.clear();
+        self.live_indices.clear();
         for (idx, entry) in self.entries.iter().enumerate() {
             self.id_to_index.insert(entry.id.clone(), idx);
             if let Some(lid) = &entry.live_id {
                 self.live_id_to_index.insert(lid.clone(), idx);
+            }
+            if entry.is_live {
+                self.live_indices.push(idx);
             }
             if let Some(body) = &entry.hydrated {
                 if let Some(data) = &body.tool_card {
@@ -1711,14 +1949,44 @@ impl DocStore {
         }
     }
 
-    fn compute_entry_row_starts(&self) -> (Vec<usize>, usize) {
-        let mut starts = Vec::with_capacity(self.entries.len());
-        let mut cursor = 0usize;
-        for entry in &self.entries {
-            starts.push(cursor);
-            cursor += entry.row_count();
+    fn invalidate_row_starts(&mut self) {
+        self.row_starts_cache.get_mut().dirty = true;
+    }
+
+    fn ensure_row_starts(&self) -> Ref<'_, RowStartsCache> {
+        if self.row_starts_cache.borrow().dirty {
+            let mut cache = self.row_starts_cache.borrow_mut();
+            if cache.dirty {
+                cache.starts.clear();
+                cache.starts.reserve(self.entries.len());
+                let mut cursor = 0usize;
+                for entry in &self.entries {
+                    cache.starts.push(cursor);
+                    cursor += entry.row_count();
+                }
+                cache.total_rows = cursor;
+                cache.dirty = false;
+            }
         }
-        (starts, cursor)
+        self.row_starts_cache.borrow()
+    }
+
+    fn update_row_start_for_entry(&mut self, idx: usize, old_rows: usize, new_rows: usize) {
+        if old_rows == new_rows {
+            return;
+        }
+        let cache = self.row_starts_cache.get_mut();
+        if !cache.dirty {
+            if cache.starts.len() != self.entries.len() {
+                cache.dirty = true;
+            } else {
+                let delta = new_rows as isize - old_rows as isize;
+                for s in &mut cache.starts[idx + 1..] {
+                    *s = s.saturating_add_signed(delta);
+                }
+                cache.total_rows = cache.total_rows.saturating_add_signed(delta);
+            }
+        }
     }
 
     fn resolve_scroll_top_with_starts(
@@ -1765,10 +2033,9 @@ impl DocStore {
         if scroll_top == 0 {
             return None;
         }
-        for idx in (0..self.entries.len()).rev() {
-            if starts[idx] < scroll_top
-                && let Some(line) = self.entries[idx].first_user_line()
-            {
+        let limit = starts.partition_point(|&s| s < scroll_top);
+        for idx in (0..limit).rev() {
+            if let Some(line) = self.entries[idx].first_user_line() {
                 return Some(line);
             }
         }
@@ -1782,15 +2049,11 @@ impl DocStore {
         view_end: usize,
     ) -> (usize, usize) {
         let count = self.entries.len();
-        let mut vis_start = count;
-        let mut vis_end = 0usize;
-        for (idx, &r_start) in entry_starts.iter().enumerate().take(count) {
-            let r_end = r_start + self.entries[idx].row_count();
-            if r_end > scroll_top && r_start < view_end {
-                vis_start = vis_start.min(idx);
-                vis_end = vis_end.max(idx + 1);
-            }
+        if count == 0 || scroll_top >= view_end {
+            return (count.saturating_sub(1), count);
         }
+        let vis_start = entry_starts.partition_point(|&s| s <= scroll_top).saturating_sub(1);
+        let vis_end = entry_starts.partition_point(|&s| s < view_end);
         if vis_start >= vis_end {
             (count.saturating_sub(1), count)
         } else {
@@ -1815,6 +2078,7 @@ impl DocStore {
         if !needs_render {
             return;
         }
+        let old_rows = self.entries[idx].row_count();
         let old_row_bytes = self.entries[idx].rendered.as_ref().map_or(0, |r| r.accounted_bytes);
         let ctx = EntryRenderCtx {
             width: usize::from(width),
@@ -1846,7 +2110,9 @@ impl DocStore {
             self.entries[idx].estimated_rows = cache.rows.len().max(1);
         }
         self.entries[idx].rendered = Some(cache);
+        let new_rows = self.entries[idx].row_count();
         self.cached_bytes = self.cached_bytes.saturating_sub(old_row_bytes) + new_row_bytes;
+        self.update_row_start_for_entry(idx, old_rows, new_rows);
     }
 
     fn entry_from_history_item(&mut self, item: HistoryItem) -> DocEntry {

@@ -8,21 +8,25 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metis_tui_protocol::{BinaryBlobKind, NotifyLevel};
-use metis_tui_render::{CellBuffer, DiffEmitter, DiffOptions};
+use metis_tui_render::{DiffEmitter, DiffOptions};
 use metis_tui_tty::keys::{KeyContext, matches_key};
 use metis_tui_tty::mouse::{WheelScrollAccelerator, WheelScrollLines, parse_mouse_event};
 use metis_tui_tty::paste_burst::{CharDecision, FlushResult, PasteBurst};
-use metis_tui_tty::platform::{NativeTty, TerminalSize, TtyBackend, parse_editor_argv};
+#[cfg(unix)]
+use metis_tui_tty::platform::unix::WakePipe;
+#[cfg(windows)]
+use metis_tui_tty::platform::TtyBackend;
+use metis_tui_tty::platform::{NativeTty, TerminalSize, parse_editor_argv};
 use metis_tui_tty::protocol::CELL_PIXEL_SIZE_QUERY;
 use metis_tui_tty::stdin_buffer::StdinEvent;
 use metis_tui_tty::writer::{EnvLookup, ProcessEnv};
 use metis_tui_tty::{SessionOptions, TtySession};
 use metis_tui_visual::{ClipboardEnv, ClipboardError, ClipboardSession, parse_csi_16t_response};
 use metis_tui_widgets::{
-    SearchDaemonClient, ServeIpcClient, ServiceOutcome, shared_search_daemon_endpoint,
+    SearchDaemonClient, ServeIpcClient, ServiceOutcome, WakeCallback, shared_search_daemon_endpoint,
     shared_serve_ipc_endpoint,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::backend::{BackendError, BackendLaunchConfig, BackendSupervisor};
 use crate::cli::{ENV_METIS_RELEASE, PairedCommand, exit_dump_enabled};
@@ -34,13 +38,15 @@ use super::{
     AppCommand, AppState, clamp_animation_deadline, copy_to_clipboard, detect_kitty_graphics,
 };
 
-const SERVICE_POLL_INTERVAL: Duration = Duration::from_millis(30);
+const SERVICE_FALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
 const EXIT_DUMP_MAX_LINES: usize = 500;
 
 struct StdinPauseGate {
     paused: AtomicBool,
     in_read: Mutex<bool>,
     cv: Condvar,
+    #[cfg(unix)]
+    wake_pipe: Option<Arc<WakePipe>>,
 }
 
 impl StdinPauseGate {
@@ -49,11 +55,28 @@ impl StdinPauseGate {
             paused: AtomicBool::new(false),
             in_read: Mutex::new(false),
             cv: Condvar::new(),
+            #[cfg(unix)]
+            wake_pipe: WakePipe::new().ok().map(Arc::new),
+        }
+    }
+
+    fn wake(&self) {
+        #[cfg(unix)]
+        if let Some(pipe) = &self.wake_pipe {
+            pipe.wake();
+        }
+    }
+
+    fn drain_wake(&self) {
+        #[cfg(unix)]
+        if let Some(pipe) = &self.wake_pipe {
+            pipe.drain();
         }
     }
 
     fn pause_and_wait(&self) {
         self.paused.store(true, Ordering::Release);
+        self.wake();
         if let Ok(mut guard) = self.in_read.lock() {
             while *guard {
                 guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
@@ -62,6 +85,7 @@ impl StdinPauseGate {
     }
 
     fn resume(&self) {
+        self.drain_wake();
         self.paused.store(false, Ordering::Release);
         self.cv.notify_all();
     }
@@ -75,17 +99,28 @@ enum StdinMsg {
 struct NativeServicesRuntime {
     serve: Option<ServeIpcClient>,
     search: Option<SearchDaemonClient>,
+    notify: Arc<Notify>,
     git_pending: bool,
     search_pending: bool,
+    git_deadline: Option<Instant>,
+    search_deadline: Option<Instant>,
 }
 
 impl NativeServicesRuntime {
     fn from_env(env: &impl EnvLookup) -> Self {
+        let notify = Arc::new(Notify::new());
+        let wake_cb: WakeCallback = {
+            let n = Arc::clone(&notify);
+            Arc::new(move || n.notify_one())
+        };
         Self {
-            serve: resolve_serve_ipc_endpoint(env).map(ServeIpcClient::new),
-            search: resolve_search_daemon_endpoint(env).map(SearchDaemonClient::new),
+            serve: resolve_serve_ipc_endpoint(env).map(|ep| ServeIpcClient::new(ep).with_wake_cb(Arc::clone(&wake_cb))),
+            search: resolve_search_daemon_endpoint(env).map(|ep| SearchDaemonClient::new(ep).with_wake_cb(wake_cb)),
+            notify,
             git_pending: false,
             search_pending: false,
+            git_deadline: None,
+            search_deadline: None,
         }
     }
 
@@ -97,10 +132,21 @@ impl NativeServicesRuntime {
         self.git_pending || self.search_pending
     }
 
+    fn fallback_deadline(&self) -> Option<Instant> {
+        [
+            self.git_pending.then_some(self.git_deadline).flatten(),
+            self.search_pending.then_some(self.search_deadline).flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     fn request_git(&mut self, cwd: PathBuf) {
         if let Some(client) = &self.serve {
             client.request_git_changes(cwd);
             self.git_pending = true;
+            self.git_deadline = Some(Instant::now() + SERVICE_FALLBACK_TIMEOUT);
         }
     }
 
@@ -109,6 +155,7 @@ impl NativeServicesRuntime {
             let daemon_gen = client.request_file_search(state.cwd_path.clone(), query, limit);
             state.set_pending_search_daemon_gen(daemon_gen);
             self.search_pending = true;
+            self.search_deadline = Some(Instant::now() + SERVICE_FALLBACK_TIMEOUT);
             None
         } else {
             state.apply_search_daemon_result(ServiceOutcome::Unavailable("disabled".into()))
@@ -123,6 +170,7 @@ impl NativeServicesRuntime {
             && let Some(outcome) = client.poll_git_changes()
         {
             self.git_pending = false;
+            self.git_deadline = None;
             if matches!(outcome, ServiceOutcome::Ready(_)) {
                 dirty = true;
             }
@@ -137,6 +185,7 @@ impl NativeServicesRuntime {
             }
             self.search_pending = state.has_pending_search();
             if !self.search_pending {
+                self.search_deadline = None;
                 dirty = true;
             }
         }
@@ -238,7 +287,7 @@ struct TuiRuntime<'a, E: EnvLookup> {
     services: NativeServicesRuntime,
     env: &'a E,
     pause_gate: Arc<StdinPauseGate>,
-    prev_frame: Option<CellBuffer>,
+    image_tx: mpsc::UnboundedSender<(String, Vec<crate::history::EntryImage>)>,
     size: TerminalSize,
 }
 
@@ -247,7 +296,7 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         self.pause_gate.pause_and_wait();
         let res = run(&mut self.state, &mut self.tty, self.env);
         self.pause_gate.resume();
-        self.prev_frame = None;
+        self.state.invalidate_frame_cache();
         let _ = self.tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
         res
     }
@@ -272,6 +321,24 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                     if let Some(fallback) = self.services.request_search(&mut self.state, query, limit) {
                         queue.push_back(fallback);
                     }
+                }
+                AppCommand::LoadTurnImages { local_entry_id, images } => {
+                    let tx = self.image_tx.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let loaded: Vec<crate::history::EntryImage> = images
+                            .into_iter()
+                            .map(|(id, path)| {
+                                let raw = fs::read(&path).ok();
+                                crate::history::EntryImage::from_raw(
+                                    id,
+                                    "image/png".to_string(),
+                                    Some(path.display().to_string()),
+                                    raw.as_deref(),
+                                )
+                            })
+                            .collect();
+                        let _ = tx.send((local_entry_id, loaded));
+                    });
                 }
                 AppCommand::CopyToClipboard(text) => {
                     if let Err(err) = self.clipboard.copy_text(&text) {
@@ -385,10 +452,12 @@ pub async fn run_tui(
     let reader_handle = spawn_stdin_reader_thread(stdin_tx, Arc::clone(&stop_reader), Arc::clone(&pause_gate));
 
     let size = tty.size().unwrap_or_default();
-    let (buf, ansi) = state.render_ansi(None, size.cols, size.rows, &emitter);
-    tty.write_frame(ansi.as_bytes())?;
+    let initial_ansi = state.render_ansi_reused(size.cols, size.rows, &emitter);
+    tty.write_frame(initial_ansi)?;
     tty.pacer_mut().mark_emitted(Instant::now());
+    tokio::task::spawn_blocking(metis_tui_render::warm_highlighter);
 
+    let (image_tx, mut image_rx) = mpsc::unbounded_channel::<(String, Vec<crate::history::EntryImage>)>();
     let mut rt = TuiRuntime {
         state,
         ipc,
@@ -397,7 +466,7 @@ pub async fn run_tui(
         services,
         env: &env,
         pause_gate,
-        prev_frame: Some(buf),
+        image_tx,
         size,
     };
 
@@ -406,7 +475,7 @@ pub async fn run_tui(
     while !rt.state.should_quit {
         let now = Instant::now();
         next_anim_at = clamp_animation_deadline(next_anim_at, now, rt.state.next_animation_interval());
-        let service_deadline = rt.services.has_pending_poll().then_some(now + SERVICE_POLL_INTERVAL);
+        let service_deadline = rt.services.fallback_deadline();
         let wait_until = [
             rt.tty.next_deadline(),
             paste_burst.handoff_deadline(),
@@ -423,6 +492,7 @@ pub async fn run_tui(
                 None => std::future::pending::<()>().await,
             }
         };
+        let service_notify = Arc::clone(&rt.services.notify);
 
         tokio::select! {
             Some(msg) = stdin_rx.recv() => match msg {
@@ -439,7 +509,7 @@ pub async fn run_tui(
                         && new_size != rt.size
                     {
                         rt.size = new_size;
-                        rt.prev_frame = None;
+                        rt.state.invalidate_frame_cache();
                         let _ = rt.tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
                         let cmds = rt.state.handle_resize();
                         rt.execute_commands(cmds)?;
@@ -463,11 +533,13 @@ pub async fn run_tui(
                             None,
                             Some(&bin.payload),
                         );
+                        rt.state.mark_full_dirty();
                         rt.tty.pacer_mut().schedule(Instant::now());
                     }
                 }
                 IpcEvent::ProtocolError(msg) => {
                     rt.state.store.push_notification(NotifyLevel::Error, format!("Protocol error: {msg}"));
+                    rt.state.mark_full_dirty();
                     rt.tty.pacer_mut().schedule(Instant::now());
                 }
                 IpcEvent::Disconnected { reason } => {
@@ -476,6 +548,11 @@ pub async fn run_tui(
                     rt.tty.pacer_mut().request_immediate(Instant::now());
                 }
             },
+            Some((local_entry_id, loaded_images)) = image_rx.recv() => {
+                rt.state.apply_loaded_turn_images(&local_entry_id, loaded_images);
+                rt.tty.pacer_mut().schedule(Instant::now());
+            },
+            _ = service_notify.notified(), if rt.services.has_pending_poll() => {},
             _ = timer_fut => {}
         }
 
@@ -525,17 +602,16 @@ pub async fn run_tui(
         }
 
         if rt.tty.pacer_mut().take_due(Instant::now()).is_some() {
-            let (next_buf, ansi) =
-                rt.state.render_ansi(rt.prev_frame.as_ref(), rt.size.cols, rt.size.rows, &emitter);
+            let ansi = rt.state.render_ansi_reused(rt.size.cols, rt.size.rows, &emitter);
             if !ansi.is_empty() {
-                rt.tty.write_frame(ansi.as_bytes())?;
+                rt.tty.write_frame(ansi)?;
             }
-            rt.prev_frame = Some(next_buf);
         }
     }
 
     stop_reader.store(true, Ordering::Release);
     rt.pause_gate.resume();
+    rt.pause_gate.wake();
     // Drop receiver before joining so a full channel cannot deadlock `tx.blocking_send`.
     drop(stdin_rx);
     let _ = reader_handle.join();
@@ -735,6 +811,8 @@ fn spawn_stdin_reader_thread(
             };
             #[cfg(windows)]
             let mut last_win_size = reader.size().ok();
+            #[cfg(unix)]
+            let wake_fd = gate.wake_pipe.as_ref().map(|p| p.read_fd());
             let mut buf = [0u8; 4096];
             while !stop.load(Ordering::Acquire) {
                 if gate.paused.load(Ordering::Acquire) {
@@ -760,12 +838,29 @@ fn spawn_stdin_reader_thread(
                         break;
                     }
                 }
-                if let Ok(mut guard) = gate.in_read.lock() {
-                    if gate.paused.load(Ordering::Acquire) {
-                        continue;
+                let entered = if let Ok(mut guard) = gate.in_read.lock() {
+                    if stop.load(Ordering::Acquire) || gate.paused.load(Ordering::Acquire) {
+                        false
+                    } else {
+                        *guard = true;
+                        true
                     }
-                    *guard = true;
+                } else {
+                    false
+                };
+                if !entered {
+                    continue;
                 }
+                #[cfg(unix)]
+                let read_res = {
+                    let timeout = if wake_fd.is_some() {
+                        None
+                    } else {
+                        Some(Duration::from_millis(12))
+                    };
+                    reader.read_bytes_interruptible(&mut buf, wake_fd, timeout)
+                };
+                #[cfg(windows)]
                 let read_res = reader.read_bytes(&mut buf, Duration::from_millis(12));
                 if let Ok(mut guard) = gate.in_read.lock() {
                     *guard = false;

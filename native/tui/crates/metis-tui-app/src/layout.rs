@@ -177,6 +177,16 @@ pub struct RenderedFrame {
     pub kitty_deletions: String,
 }
 
+pub struct RenderedFrameMeta {
+    pub geometry: FrameGeometry,
+    pub visible_entry_range: std::ops::Range<usize>,
+    pub total_transcript_rows: usize,
+    pub clickable_cards: Vec<ClickableTranscriptCard>,
+    pub kitty_deletions: String,
+    pub working_rect: Option<Rect>,
+    pub shimmer_eligible: bool,
+}
+
 pub struct FrameRenderCtx<'a> {
     pub store: &'a mut AppStore,
     pub composer: &'a Composer,
@@ -189,10 +199,34 @@ pub struct FrameRenderCtx<'a> {
 }
 
 pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_>) -> RenderedFrame {
+    let mut buf = CellBuffer::new(cols.max(16), rows.max(6));
+    let (meta, transcript_rows) = render_fullscreen_frame_into(cols, rows, ctx, &mut buf, true);
+    RenderedFrame {
+        buffer: buf,
+        geometry: meta.geometry,
+        transcript_rows,
+        visible_entry_range: meta.visible_entry_range,
+        total_transcript_rows: meta.total_transcript_rows,
+        clickable_cards: meta.clickable_cards,
+        kitty_deletions: meta.kitty_deletions,
+    }
+}
+
+pub fn render_fullscreen_frame_into(
+    cols: u16,
+    rows: u16,
+    ctx: &mut FrameRenderCtx<'_>,
+    buf: &mut CellBuffer,
+    collect_transcript_rows: bool,
+) -> (RenderedFrameMeta, Vec<StyledRow>) {
     let cols = cols.max(16);
     let rows = rows.max(6);
     let screen = Rect::new(0, 0, cols, rows);
-    let mut buf = CellBuffer::new(cols, rows);
+    if buf.width() != cols || buf.height() != rows {
+        *buf = CellBuffer::new(cols, rows);
+    } else {
+        buf.clear_reuse();
+    }
     let theme = ctx.theme;
     let cfg = ctx.cfg;
 
@@ -201,7 +235,7 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
     let content = Rect::new(content_x, 0, content_w, rows);
 
     let composer_inner_w = content_w.saturating_sub(4).max(4);
-    let (comp_lines, cursor_row, cursor_col) = ctx.composer.visual_lines_and_cursor(usize::from(composer_inner_w));
+    let (comp_lines, cursor_row, cursor_col) = ctx.composer.visual_lines_and_cursor_arc(usize::from(composer_inner_w));
     let composer_box_h = (comp_lines.len() as u16).clamp(1, MAX_COMPOSER_VISIBLE_LINES) + 2;
 
     if ctx.store.header.cwd.is_empty() {
@@ -279,13 +313,17 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
     };
     let transcript_h = upper_h.saturating_sub(top_chrome_h);
 
-    let view = ctx.store.doc.build_viewport(
+    let view = ctx.store.doc.prepare_viewport(
         transcript_w,
         usize::from(transcript_h.max(1)),
         theme,
         ctx.store.tools_expanded,
         ctx.store.thinking_mode,
     );
+    let mut transcript_rows = Vec::new();
+    if collect_transcript_rows {
+        ctx.store.doc.collect_prepared_rows(&view, &mut transcript_rows);
+    }
 
     let show_scrollbar = match cfg.scrollbar {
         ScrollbarMode::Never => false,
@@ -313,10 +351,10 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
         let label = format!("› {}", truncate_to_width(prompt, usize::from(content_w.saturating_sub(4))));
         buf.write_str(sticky_header.x + 1, sticky_header.y, sticky_header.right(), &label, style, None);
     } else if top_chrome_h > 0 {
-        let _ = paint_rows_clamped(&mut buf, sticky_header, &header_rows);
+        let _ = paint_rows_clamped(buf, sticky_header, &header_rows);
     }
 
-    buf.paint_rows(&view.rows, transcript, 0);
+    ctx.store.doc.paint_prepared_viewport(&view, buf, transcript);
     if let Some(sel_range) = ctx.selection.active_range {
         buf.apply_selection_highlight(
             sel_range,
@@ -329,7 +367,7 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
     }
 
     if !scrollbar.is_empty() {
-        paint_scrollbar(&mut buf, scrollbar, view.total_rows, view.scroll_top, usize::from(transcript_h), theme);
+        paint_scrollbar(buf, scrollbar, view.total_rows, view.scroll_top, usize::from(transcript_h), theme);
     }
 
     let mut y = dock.y;
@@ -392,6 +430,7 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
         y += 1;
     }
 
+    let mut working_rect_drawn = None;
     if working_h > 0 && y < dock.bottom() {
         let working_rect = Rect::new(content_x, y, content_w, 1);
         if ctx.store.stopping_run {
@@ -403,7 +442,7 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
                 theme.fg(ThemeToken::Warning).bold(),
                 None,
             );
-        } else if !ctx.store.working_indicator.render(&mut buf, working_rect, theme) {
+        } else if !ctx.store.working_indicator.render(buf, working_rect, theme) {
             let label = ctx
                 .store
                 .working
@@ -418,6 +457,8 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
                 theme.fg(ThemeToken::Accent).bold(),
                 None,
             );
+        } else {
+            working_rect_drawn = Some(working_rect);
         }
         y += 1;
     }
@@ -426,7 +467,7 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
         let _ = ctx
             .store
             .condense_progress
-            .render(&mut buf, Rect::new(content_x, y, content_w, 1), theme);
+            .render(buf, Rect::new(content_x, y, content_w, 1), theme);
         y += 1;
     }
     if subagent_h > 0 && y < dock.bottom().saturating_sub(footer_h + 1) {
@@ -435,7 +476,7 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
             y += ctx
                 .store
                 .subagent_widget
-                .paint_precomputed(&mut buf, Rect::new(content_x, y, content_w, avail), y, &subagent_rows);
+                .paint_precomputed(buf, Rect::new(content_x, y, content_w, avail), y, &subagent_rows);
         }
     }
     if bg_shell_h > 0 && y < dock.bottom().saturating_sub(footer_h + 1) {
@@ -444,12 +485,12 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
             y += ctx
                 .store
                 .bg_shell
-                .paint_precomputed(&mut buf, Rect::new(content_x, y, content_w, avail), &bg_shell_rows);
+                .paint_precomputed(buf, Rect::new(content_x, y, content_w, avail), &bg_shell_rows);
         }
     }
 
     y = paint_extension_widgets(
-        &mut buf,
+        buf,
         content,
         y,
         dock.bottom().saturating_sub(1),
@@ -468,7 +509,7 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
         actual_comp_h.saturating_sub(if actual_comp_h >= 3 { 2 } else { 0 }).max(1),
     );
     let hardware_cursor = paint_composer(
-        &mut buf,
+        buf,
         &ComposerPaintCtx {
             outer: composer_box,
             inner: composer_inner,
@@ -484,7 +525,7 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
     y = composer_box.bottom();
 
     y = paint_extension_widgets(
-        &mut buf,
+        buf,
         content,
         y,
         dock.bottom().saturating_sub(footer_h),
@@ -498,7 +539,7 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
     let _ = ctx
         .store
         .footer
-        .paint_precomputed(&mut buf, footer, footer.y, &footer_rows);
+        .paint_precomputed(buf, footer, footer.y, &footer_rows);
 
     let mut overlay_rects: Vec<Rect> = Vec::new();
     if let Some(search) = &mut ctx.modals.search
@@ -527,7 +568,7 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
             buf.apply_search_highlights(&vis_matches, transcript, match_s, cur_s);
         }
         let bar = Rect::new(transcript.x, transcript.y, transcript.width, 1);
-        search.render(&mut buf, bar, theme);
+        search.render(buf, bar, theme);
         overlay_rects.push(bar);
     }
 
@@ -535,19 +576,19 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
         && ctx.modals.overlays.is_empty()
         && ctx.modals.search.is_none()
         && let Some(menu) = &ctx.composer.autocomplete
-        && let Some(r) = paint_autocomplete(&mut buf, composer_box, menu, theme)
+        && let Some(r) = paint_autocomplete(buf, composer_box, menu, theme)
     {
         overlay_rects.push(r);
     }
 
     if let Some(overlay) = ctx.modals.overlays.last_mut() {
-        overlay_rects.push(paint_metis_overlay(&mut buf, content, overlay, theme));
+        overlay_rects.push(paint_metis_overlay(buf, content, overlay, theme));
     }
     if let Some(selector) = &mut ctx.modals.selector {
-        overlay_rects.push(paint_selector(&mut buf, content, selector, theme));
+        overlay_rects.push(paint_selector(buf, content, selector, theme));
     }
     if let Some(decision) = ctx.modals.active_decision() {
-        overlay_rects.push(paint_decision_modal(&mut buf, content, decision, theme));
+        overlay_rects.push(paint_decision_modal(buf, content, decision, theme));
     }
     if let Some(q) = &mut ctx.modals.questionnaire {
         let q_area = if q.collapsed {
@@ -555,14 +596,14 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
         } else {
             content
         };
-        q.render(&mut buf, q_area, theme);
+        q.render(buf, q_area, theme);
         overlay_rects.push(q.modal_rect(q_area));
     }
     if let Some(login) = &ctx.modals.login {
-        overlay_rects.push(paint_login_modal(&mut buf, content, login, theme));
+        overlay_rects.push(paint_login_modal(buf, content, login, theme));
     }
     if let Some(boot) = &ctx.modals.boot {
-        overlay_rects.push(paint_boot_modal(&mut buf, content, boot, theme));
+        overlay_rects.push(paint_boot_modal(buf, content, boot, theme));
     }
 
     let mut prepared_slots = Vec::new();
@@ -603,29 +644,61 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
         visible_ids.push(prepared.slot.image_id);
         prepared_slots.push(prepared.slot);
     }
-    apply_kitty_slots_with_occlusion(&mut buf, &prepared_slots, &overlay_rects);
+    apply_kitty_slots_with_occlusion(buf, &prepared_slots, &overlay_rects);
     let kitty_deletions = ctx.kitty_cache.evict_offscreen(&visible_ids);
+    let shimmer_eligible = working_rect_drawn.is_some()
+        && !ctx.modals.has_blocking_modal()
+        && ctx.modals.overlays.is_empty()
+        && ctx.modals.selector.is_none()
+        && ctx.modals.search.is_none()
+        && ctx.composer.autocomplete.is_none()
+        && overlay_rects.is_empty();
 
-    RenderedFrame {
-        buffer: buf,
-        geometry: FrameGeometry {
-            screen,
-            content,
-            sticky_header,
-            transcript,
-            scrollbar,
-            dock,
-            composer_box,
-            composer_inner,
-            footer,
-            hardware_cursor,
+    (
+        RenderedFrameMeta {
+            geometry: FrameGeometry {
+                screen,
+                content,
+                sticky_header,
+                transcript,
+                scrollbar,
+                dock,
+                composer_box,
+                composer_inner,
+                footer,
+                hardware_cursor,
+            },
+            visible_entry_range: view.visible_entry_range,
+            total_transcript_rows: view.total_rows,
+            clickable_cards: view.clickable_cards,
+            kitty_deletions,
+            working_rect: working_rect_drawn,
+            shimmer_eligible,
         },
-        transcript_rows: view.rows,
-        visible_entry_range: view.visible_entry_range,
-        total_transcript_rows: view.total_rows,
-        clickable_cards: view.clickable_cards,
-        kitty_deletions,
+        transcript_rows,
+    )
+}
+
+pub fn paint_working_shimmer_only(
+    buf: &mut CellBuffer,
+    working_rect: Rect,
+    store: &AppStore,
+    theme: &Theme,
+    details_scratch: &mut String,
+    spans_scratch: &mut Vec<metis_tui_render::StyledSpan>,
+) -> bool {
+    if working_rect.is_empty() || store.stopping_run || !store.working_indicator.snapshot.active {
+        return false;
     }
+    let Some(row) = store
+        .working_indicator
+        .render_row_with_scratch(usize::from(working_rect.width), theme, details_scratch, spans_scratch)
+    else {
+        return false;
+    };
+    buf.fill_rect(working_rect, ' ', Style::new());
+    buf.paint_rows(std::slice::from_ref(&row), working_rect, 0);
+    true
 }
 
 fn paint_extension_widgets(

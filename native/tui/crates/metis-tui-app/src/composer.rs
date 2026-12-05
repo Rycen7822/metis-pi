@@ -1,4 +1,7 @@
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use metis_tui_protocol::{
     AttachmentRef, CompletionItem, CompletionQueryPayload, CompletionResultPayload,
@@ -18,7 +21,7 @@ const MAX_UNDO_ENTRIES: usize = 200;
 pub struct FoldedPaste {
     pub id: usize,
     pub lines: usize,
-    pub content: String,
+    pub content: Arc<str>,
 }
 
 impl FoldedPaste {
@@ -124,6 +127,15 @@ pub fn utf16_col_to_utf8_byte(line: &str, utf16_col: u32) -> usize {
 }
 
 #[derive(Debug, Clone)]
+struct VisualLinesCache {
+    draft_rev: u64,
+    width: usize,
+    lines: Arc<[String]>,
+    cursor_row: usize,
+    cursor_col: usize,
+}
+
+#[derive(Debug, Clone)]
 pub struct Composer {
     buffer: String,
     cursor: usize,
@@ -131,7 +143,7 @@ pub struct Composer {
     draft_rev: u64,
     preferred_col: Option<usize>,
 
-    undo_stack: Vec<UndoSnapshot>,
+    undo_stack: VecDeque<UndoSnapshot>,
     redo_stack: Vec<UndoSnapshot>,
     coalesce_kind: EditCoalesceKind,
 
@@ -142,6 +154,7 @@ pub struct Composer {
     history_cursor: Option<usize>,
     saved_draft: Option<UndoSnapshot>,
     attached_images: Vec<PastedImageFile>,
+    visual_cache: RefCell<Option<VisualLinesCache>>,
 
     pub autocomplete: Option<AutocompleteMenu>,
 }
@@ -160,7 +173,7 @@ impl Composer {
             pastes: Vec::new(),
             draft_rev: 1,
             preferred_col: None,
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             coalesce_kind: EditCoalesceKind::None,
             kill_ring: VecDeque::new(),
@@ -169,6 +182,7 @@ impl Composer {
             history_cursor: None,
             saved_draft: None,
             attached_images: Vec::new(),
+            visual_cache: RefCell::new(None),
             autocomplete: None,
         }
     }
@@ -361,9 +375,17 @@ impl Composer {
         if raw.is_empty() {
             return;
         }
-        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-        let line_count = normalized.split('\n').count();
-        let char_count = normalized.chars().count();
+        let normalized: Cow<'_, str> = if raw.contains('\r') {
+            Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            Cow::Borrowed(raw)
+        };
+        let line_count = normalized.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
+        let char_count = if normalized.is_ascii() {
+            normalized.len()
+        } else {
+            normalized.chars().count()
+        };
 
         self.push_undo_snapshot();
         self.coalesce_kind = EditCoalesceKind::None;
@@ -375,7 +397,7 @@ impl Composer {
             let entry = FoldedPaste {
                 id: next_id,
                 lines: line_count.max(1),
-                content: normalized,
+                content: Arc::from(normalized.as_ref()),
             };
             let marker = entry.marker();
             self.pastes.push(entry);
@@ -663,7 +685,7 @@ impl Composer {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some(prev) = self.undo_stack.pop_back() else {
             return false;
         };
         self.redo_stack.push(self.snapshot());
@@ -680,7 +702,7 @@ impl Composer {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(self.snapshot());
+        self.undo_stack.push_back(self.snapshot());
         self.restore_snapshot(next);
         self.coalesce_kind = EditCoalesceKind::None;
         self.last_action = LastAction::Other;
@@ -878,7 +900,19 @@ impl Composer {
 
     /// Compute `(row, visual_col)` of the cursor for rendering inside a viewport of `inner_width`.
     pub fn visual_lines_and_cursor(&self, inner_width: usize) -> (Vec<String>, usize, usize) {
+        let (lines, row, col) = self.visual_lines_and_cursor_arc(inner_width);
+        (lines.to_vec(), row, col)
+    }
+
+    pub fn visual_lines_and_cursor_arc(&self, inner_width: usize) -> (Arc<[String]>, usize, usize) {
         let width = inner_width.max(1);
+        if let Some(cached) = self.visual_cache.borrow().as_ref()
+            && cached.draft_rev == self.draft_rev
+            && cached.width == width
+        {
+            return (Arc::clone(&cached.lines), cached.cursor_row, cached.cursor_col);
+        }
+
         let mut visual_lines = Vec::new();
         let mut cursor_row = 0usize;
         let mut cursor_col = 0usize;
@@ -889,9 +923,6 @@ impl Composer {
                 offset += 1;
             }
             let line_end = offset + logical.len();
-            let mut cur_line = String::new();
-            let mut cur_w = 0usize;
-            let mut local_off = offset;
 
             if logical.is_empty() {
                 if self.cursor == offset {
@@ -902,6 +933,28 @@ impl Composer {
                 offset = line_end;
                 continue;
             }
+
+            if logical.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+                let base_row = visual_lines.len();
+                for chunk in logical.as_bytes().chunks(width) {
+                    let s = std::str::from_utf8(chunk).unwrap_or("");
+                    visual_lines.push(s.to_string());
+                }
+                if self.cursor >= offset && self.cursor <= line_end {
+                    let rel = self.cursor - offset;
+                    cursor_row = base_row + (rel / width);
+                    cursor_col = rel % width;
+                    if self.cursor == line_end && logical.len().is_multiple_of(width) {
+                        visual_lines.push(String::new());
+                    }
+                }
+                offset = line_end;
+                continue;
+            }
+
+            let mut cur_line = String::new();
+            let mut cur_w = 0usize;
+            let mut local_off = offset;
 
             for g in logical.graphemes(true) {
                 let gw = metis_tui_render::grapheme_width(g).max(1);
@@ -935,7 +988,15 @@ impl Composer {
         if visual_lines.is_empty() {
             visual_lines.push(String::new());
         }
-        (visual_lines, cursor_row, cursor_col)
+        let lines: Arc<[String]> = Arc::from(visual_lines);
+        *self.visual_cache.borrow_mut() = Some(VisualLinesCache {
+            draft_rev: self.draft_rev,
+            width,
+            lines: Arc::clone(&lines),
+            cursor_row,
+            cursor_col,
+        });
+        (lines, cursor_row, cursor_col)
     }
 
     pub fn marker_spans(&self) -> Vec<MarkerSpan> {
@@ -1086,9 +1147,9 @@ impl Composer {
 
     fn push_undo_snapshot(&mut self) {
         if self.undo_stack.len() >= MAX_UNDO_ENTRIES {
-            self.undo_stack.remove(0);
+            self.undo_stack.pop_front();
         }
-        self.undo_stack.push(self.snapshot());
+        self.undo_stack.push_back(self.snapshot());
         self.redo_stack.clear();
     }
 
@@ -1335,5 +1396,24 @@ mod tests {
         }));
         assert!(!c.accept_completion());
         assert_eq!(c.text(), "first line intact\n@src/li");
+    }
+
+    #[test]
+    fn visual_lines_cache_tracks_draft_rev_and_width() {
+        let mut c = Composer::new();
+        c.insert_paste("alpha beta gamma delta");
+        let (lines_w10, row_w10, col_w10) = c.visual_lines_and_cursor_arc(10);
+        let (lines_w10_again, row2, col2) = c.visual_lines_and_cursor_arc(10);
+        assert!(Arc::ptr_eq(&lines_w10, &lines_w10_again));
+        assert_eq!((row_w10, col_w10), (row2, col2));
+
+        let (lines_w24, row_w24, _) = c.visual_lines_and_cursor(24);
+        assert_eq!(lines_w24, vec!["alpha beta gamma delta".to_string()]);
+        assert_eq!(row_w24, 0);
+
+        c.insert_paste(" 中文测试");
+        let (lines_after, _, _) = c.visual_lines_and_cursor_arc(10);
+        assert!(!Arc::ptr_eq(&lines_w10, &lines_after));
+        assert!(lines_after.iter().any(|l| l.contains("中文")));
     }
 }

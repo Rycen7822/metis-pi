@@ -353,6 +353,16 @@ pub struct ClickableTranscriptCard {
 }
 
 #[derive(Debug, Clone)]
+pub struct PreparedViewport {
+    pub total_rows: usize,
+    pub scroll_top: usize,
+    pub visible_entry_range: Range<usize>,
+    pub sticky_prompt: Option<String>,
+    pub images: Vec<ViewportImagePlacement>,
+    pub clickable_cards: Vec<ClickableTranscriptCard>,
+}
+
+#[derive(Debug, Clone)]
 pub struct RenderedTranscriptView {
     pub rows: Vec<StyledRow>,
     pub total_rows: usize,
@@ -677,5 +687,46 @@ mod tests {
         );
         assert_eq!(res, PageApplyOutcome::IgnoredObsoleteGeneration);
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn row_starts_cache_stays_coherent_across_mutations_and_widths() {
+        let mut store = DocStore::default();
+        let theme = Theme::metis_default();
+        store.apply_block_delta(BlockDeltaPayload {
+            run_id: "run-1".into(),
+            live_id: "live-mid".into(),
+            part_id: "0".into(),
+            block_kind: "text".into(),
+            offset: 0,
+            delta: "first line".into(),
+        });
+        for idx in 0..8 {
+            store.push_local_entry(
+                format!("e-{idx}"),
+                EntryKind::Assistant,
+                format!("entry {idx} line 1\nentry {idx} line 2\nentry {idx} line 3"),
+                false,
+            );
+        }
+        let v1 = store.build_viewport(40, 6, &theme, false, ThinkingDisplayMode::Hidden);
+        store.apply_block_delta(BlockDeltaPayload {
+            run_id: "run-1".into(),
+            live_id: "live-mid".into(),
+            part_id: "0".into(),
+            block_kind: "text".into(),
+            offset: 10,
+            delta: "\nline 2\nline 3\nline 4\nline 5\nline 6".into(),
+        });
+        let p2 = store.prepare_viewport(40, 6, &theme, false, ThinkingDisplayMode::Hidden);
+        let v2 = store.build_viewport(40, 6, &theme, false, ThinkingDisplayMode::Hidden);
+        assert_eq!(p2.total_rows, v2.total_rows);
+        assert_eq!(p2.scroll_top, v2.scroll_top);
+        assert!(v2.total_rows > v1.total_rows);
+
+        let p3 = store.prepare_viewport(14, 6, &theme, false, ThinkingDisplayMode::Hidden);
+        let v3 = store.build_viewport(14, 6, &theme, false, ThinkingDisplayMode::Hidden);
+        assert_eq!(p3.total_rows, v3.total_rows);
+        assert_eq!(p3.visible_entry_range, v3.visible_entry_range);
     }
 }

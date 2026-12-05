@@ -1,5 +1,4 @@
 use std::collections::{HashMap, VecDeque};
-use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -12,15 +11,14 @@ use metis_tui_protocol::{
     PROTOCOL_MINOR, SessionOpPayload, TurnAbortPayload, TurnDisposition, TurnPromptPayload,
     WireEnvelope, WireLimits,
 };
-use metis_tui_render::{CellBuffer, DiffEmitter, StyledRow, Theme};
+use metis_tui_render::{CellBuffer, DiffEmitter, Rect, StyledRow, StyledSpan, Theme};
 use metis_tui_tty::keys::{KeyContext, is_key_release, matches_key};
 use metis_tui_tty::mouse::{MouseAction, MouseButton, MouseEvent, WheelScrollAccelerator};
 use metis_tui_visual::{CellDimensions, KittyImageCache, PastedImageFile};
 use metis_tui_widgets::{
-    FileAutocompleteResult, FooterAction, GitChangeSummary, KeyEvent,
-    MouseButton as WidgetMouseButton, MouseEvent as WidgetMouseEvent, MouseKind as WidgetMouseKind,
-    QuestionnaireOutcome, ServiceOutcome, SubagentWidgetAction, ThinkingDisplayMode,
-    find_git_root_and_branch,
+    FileAutocompleteResult, FooterAction, GitChangeSummary, MouseButton as WidgetMouseButton,
+    MouseEvent as WidgetMouseEvent, MouseKind as WidgetMouseKind, QuestionnaireOutcome,
+    ServiceOutcome, SubagentWidgetAction, ThinkingDisplayMode, find_git_root_and_branch,
 };
 
 use crate::commands::{self, PendingControlOp};
@@ -29,7 +27,7 @@ use crate::history::{ClickableTranscriptCard, DocStore, EntryImage, EntryKind, P
 use crate::input_bridge::{extract_plain_char, tty_mouse_to_widget_mouse, tty_seq_to_widget_key};
 use crate::layout::{
     FrameGeometry, FrameRenderCtx, LayoutConfig, MouseSelectionState, RenderedFrame,
-    render_fullscreen_frame,
+    paint_working_shimmer_only, render_fullscreen_frame, render_fullscreen_frame_into,
 };
 use crate::modals::{
     ActiveSelector, BootDecisionModal, DecisionModal, FocusTarget, ModalStack,
@@ -77,9 +75,21 @@ pub struct AppState {
     started_at: Instant,
     pending_prompts: VecDeque<(String, String, Vec<PastedImageFile>)>,
     pending_search: Option<PendingSearchQuery>,
-    btw_stream_buf: String,
+    btw_stream_tail: String,
     btw_stream_row_count: usize,
     req_seq: u64,
+    front_buf: CellBuffer,
+    back_buf: CellBuffer,
+    has_front_buf: bool,
+    back_buf_synced: bool,
+    ansi_buf: String,
+    full_dirty: bool,
+    shimmer_only_pending: bool,
+    last_shimmer_eligible: bool,
+    last_working_rect: Option<Rect>,
+    shimmer_details_scratch: String,
+    shimmer_spans_scratch: Vec<StyledSpan>,
+    last_transcript_rows_stale: bool,
 }
 
 impl AppState {
@@ -116,9 +126,21 @@ impl AppState {
             started_at: Instant::now(),
             pending_prompts: VecDeque::new(),
             pending_search: None,
-            btw_stream_buf: String::new(),
+            btw_stream_tail: String::new(),
             btw_stream_row_count: 0,
             req_seq: 1,
+            front_buf: CellBuffer::new(0, 0),
+            back_buf: CellBuffer::new(0, 0),
+            has_front_buf: false,
+            back_buf_synced: false,
+            ansi_buf: String::with_capacity(8192),
+            full_dirty: true,
+            shimmer_only_pending: false,
+            last_shimmer_eligible: false,
+            last_working_rect: None,
+            shimmer_details_scratch: String::with_capacity(64),
+            shimmer_spans_scratch: Vec::with_capacity(32),
+            last_transcript_rows_stale: false,
         }
     }
 
@@ -151,19 +173,26 @@ impl AppState {
             .last_anim_tick
             .map_or(Duration::ZERO, |prev| now.saturating_duration_since(prev));
         self.last_anim_tick = Some(now);
-        let mut dirty = self.store.advance_working_animation(now);
+        let working_dirty = self.store.advance_working_animation(now);
+        let mut other_dirty = false;
         if self.store.subagent_widget.tick(delta) {
-            dirty = true;
+            other_dirty = true;
         }
         let mut cmds = Vec::new();
         if let Some(q) = &mut self.modals.questionnaire {
             let req_id = q.request_id.clone();
             let outcome = q.tick(delta);
             if !matches!(outcome, QuestionnaireOutcome::Ignored) {
-                dirty = true;
+                other_dirty = true;
                 cmds.extend(panels::apply_questionnaire_outcome(self, req_id, outcome));
             }
         }
+        if other_dirty {
+            self.mark_full_dirty();
+        } else if working_dirty && !self.full_dirty {
+            self.shimmer_only_pending = true;
+        }
+        let dirty = working_dirty || other_dirty;
         if self.next_animation_interval().is_none() {
             self.last_anim_tick = None;
         }
@@ -173,6 +202,7 @@ impl AppState {
     pub fn apply_git_changes(&mut self, outcome: ServiceOutcome<GitChangeSummary>) {
         if let ServiceOutcome::Ready(summary) = outcome {
             self.store.set_git_summary(summary);
+            self.mark_full_dirty();
         }
     }
 
@@ -190,6 +220,7 @@ impl AppState {
         &mut self,
         outcome: ServiceOutcome<FileAutocompleteResult>,
     ) -> Option<AppCommand> {
+        self.mark_full_dirty();
         let pending = self.pending_search.take()?;
         if pending.draft_rev != self.composer.draft_rev() {
             return None;
@@ -251,6 +282,7 @@ impl AppState {
 
     pub fn update_cell_dimensions(&mut self, dims: CellDimensions) {
         self.store.doc.set_cell_dims(dims);
+        self.mark_full_dirty();
     }
 
     pub fn attach_pasted_image(&mut self, file: PastedImageFile) {
@@ -260,6 +292,41 @@ impl AppState {
         );
         self.composer.attach_image(file);
         self.store.push_notification(NotifyLevel::Info, msg);
+        self.mark_full_dirty();
+    }
+
+    pub fn apply_loaded_turn_images(&mut self, local_entry_id: &str, images: Vec<EntryImage>) {
+        if self.store.doc.apply_loaded_turn_images(local_entry_id, images) {
+            self.mark_full_dirty();
+        }
+    }
+
+    pub fn mark_full_dirty(&mut self) {
+        self.full_dirty = true;
+        self.shimmer_only_pending = false;
+    }
+
+    pub fn invalidate_frame_cache(&mut self) {
+        self.has_front_buf = false;
+        self.back_buf_synced = false;
+        self.mark_full_dirty();
+    }
+
+    pub fn sync_last_transcript_rows(&mut self) {
+        if !self.last_transcript_rows_stale {
+            return;
+        }
+        let width = self.last_geometry.transcript.width.max(8);
+        let height = usize::from(self.last_geometry.transcript.height.max(1));
+        self.store.doc.collect_viewport_rows(
+            width,
+            height,
+            &self.theme,
+            self.store.tools_expanded,
+            self.store.thinking_mode,
+            &mut self.last_transcript_rows,
+        );
+        self.last_transcript_rows_stale = false;
     }
 
     pub fn next_req_id(&mut self, prefix: &str) -> String {
@@ -308,11 +375,54 @@ impl AppState {
         render_fullscreen_frame(cols, rows, &mut ctx)
     }
 
+    fn append_cursor_escape(cursor: Option<(u16, u16)>, ansi: &mut String) {
+        if let Some((cx, cy)) = cursor {
+            use std::fmt::Write as _;
+            let _ = write!(ansi, "\x1b[{};{}H\x1b[?25h", cy + 1, cx + 1);
+        } else {
+            ansi.push_str("\x1b[?25l");
+        }
+    }
+
+    fn can_shimmer_only(&self, cols: u16, rows: u16) -> Option<Rect> {
+        let cols_c = cols.max(16);
+        let rows_c = rows.max(6);
+        if !self.has_front_buf
+            || self.full_dirty
+            || !self.shimmer_only_pending
+            || !self.last_shimmer_eligible
+            || self.last_geometry.screen.width != cols_c
+            || self.last_geometry.screen.height != rows_c
+            || self.front_buf.width() != cols_c
+            || self.front_buf.height() != rows_c
+            || self.modals.has_blocking_modal()
+            || !self.modals.overlays.is_empty()
+            || self.modals.selector.is_some()
+            || self.modals.search.is_some()
+            || self.composer.autocomplete.is_some()
+            || self.store.stopping_run
+            || !self.store.working_indicator.snapshot.active
+        {
+            return None;
+        }
+        let working_rect = self.last_working_rect?;
+        if !self
+            .front_buf
+            .kitty_slots()
+            .iter()
+            .all(|s| working_rect.intersect(s.area).is_empty())
+        {
+            return None;
+        }
+        Some(working_rect)
+    }
+
     pub fn render_frame(&mut self, cols: u16, rows: u16) -> RenderedFrame {
         let rendered = self.render_frame_raw(cols, rows);
         self.last_geometry = rendered.geometry;
         self.last_transcript_rows = rendered.transcript_rows.clone();
         self.last_clickable_cards = rendered.clickable_cards.clone();
+        self.last_transcript_rows_stale = false;
         rendered
     }
 
@@ -323,26 +433,99 @@ impl AppState {
         rows: u16,
         emitter: &DiffEmitter,
     ) -> (CellBuffer, String) {
-        let rendered = self.render_frame_raw(cols, rows);
-        self.last_geometry = rendered.geometry;
-        self.last_transcript_rows = rendered.transcript_rows;
-        self.last_clickable_cards = rendered.clickable_cards;
+        let mut buf = CellBuffer::new(cols.max(16), rows.max(6));
+        let mut ctx = FrameRenderCtx {
+            store: &mut self.store,
+            composer: &self.composer,
+            modals: &mut self.modals,
+            selection: &self.selection,
+            kitty_cache: &mut self.kitty_cache,
+            theme: &self.theme,
+            cfg: &self.layout_cfg,
+            cwd_display: &self.cwd_display,
+        };
+        let (meta, transcript_rows) = render_fullscreen_frame_into(cols, rows, &mut ctx, &mut buf, true);
+        self.last_geometry = meta.geometry;
+        self.last_transcript_rows = transcript_rows;
+        self.last_clickable_cards = meta.clickable_cards;
+        self.last_working_rect = meta.working_rect;
+        self.last_shimmer_eligible = meta.shimmer_eligible;
+        self.last_transcript_rows_stale = false;
+        self.full_dirty = false;
+        self.shimmer_only_pending = false;
 
         let mut ansi = String::new();
-        if !rendered.kitty_deletions.is_empty() {
-            ansi.push_str(&rendered.kitty_deletions);
+        if !meta.kitty_deletions.is_empty() {
+            ansi.push_str(&meta.kitty_deletions);
         }
-        ansi.push_str(&emitter.emit(prev, &rendered.buffer));
-        if let Some((cx, cy)) = rendered.geometry.hardware_cursor {
-            use std::fmt::Write as _;
-            let _ = write!(ansi, "\x1b[{};{}H\x1b[?25h", cy + 1, cx + 1);
-        } else {
-            ansi.push_str("\x1b[?25l");
+        ansi.push_str(&emitter.emit(prev, &buf));
+        Self::append_cursor_escape(meta.geometry.hardware_cursor, &mut ansi);
+        (buf, ansi)
+    }
+
+    pub fn render_ansi_reused(&mut self, cols: u16, rows: u16, emitter: &DiffEmitter) -> &[u8] {
+        if let Some(working_rect) = self.can_shimmer_only(cols, rows) {
+            if !self.back_buf_synced
+                || self.back_buf.width() != self.front_buf.width()
+                || self.back_buf.height() != self.front_buf.height()
+            {
+                self.back_buf.clone_from(&self.front_buf);
+                self.back_buf_synced = true;
+            }
+            if paint_working_shimmer_only(
+                &mut self.back_buf,
+                working_rect,
+                &self.store,
+                &self.theme,
+                &mut self.shimmer_details_scratch,
+                &mut self.shimmer_spans_scratch,
+            ) {
+                self.ansi_buf.clear();
+                emitter.emit_into(&self.front_buf, &self.back_buf, false, &mut self.ansi_buf);
+                if !self.ansi_buf.is_empty() {
+                    Self::append_cursor_escape(self.last_geometry.hardware_cursor, &mut self.ansi_buf);
+                }
+                std::mem::swap(&mut self.front_buf, &mut self.back_buf);
+                self.shimmer_only_pending = false;
+                return self.ansi_buf.as_bytes();
+            }
         }
-        (rendered.buffer, ansi)
+
+        let mut ctx = FrameRenderCtx {
+            store: &mut self.store,
+            composer: &self.composer,
+            modals: &mut self.modals,
+            selection: &self.selection,
+            kitty_cache: &mut self.kitty_cache,
+            theme: &self.theme,
+            cfg: &self.layout_cfg,
+            cwd_display: &self.cwd_display,
+        };
+        let (meta, _) = render_fullscreen_frame_into(cols, rows, &mut ctx, &mut self.back_buf, false);
+        self.last_geometry = meta.geometry;
+        self.last_clickable_cards = meta.clickable_cards;
+        self.last_working_rect = meta.working_rect;
+        self.last_shimmer_eligible = meta.shimmer_eligible;
+        self.last_transcript_rows_stale = true;
+
+        self.ansi_buf.clear();
+        if !meta.kitty_deletions.is_empty() {
+            self.ansi_buf.push_str(&meta.kitty_deletions);
+        }
+        let full_redraw = !self.has_front_buf;
+        emitter.emit_into(&self.front_buf, &self.back_buf, full_redraw, &mut self.ansi_buf);
+        Self::append_cursor_escape(meta.geometry.hardware_cursor, &mut self.ansi_buf);
+
+        std::mem::swap(&mut self.front_buf, &mut self.back_buf);
+        self.has_front_buf = true;
+        self.back_buf_synced = false;
+        self.full_dirty = false;
+        self.shimmer_only_pending = false;
+        self.ansi_buf.as_bytes()
     }
 
     pub fn handle_host_envelope(&mut self, env: WireEnvelope) -> Vec<AppCommand> {
+        self.mark_full_dirty();
         let was_idle = self.next_animation_interval().is_none();
         let continue_rehydration = matches!(
             &env.message,
@@ -445,9 +628,14 @@ impl AppState {
                         panels::apply_bg_shell_state(&mut self.store.bg_shell, &patch.patch);
                     } else if self.modals.overlays.iter().any(|v| v.view_id == patch.view_id) {
                         if patch.view_id == "btw"
-                            && patch.patch.get("busy").and_then(|v| v.as_bool()) == Some(false)
+                            && (patch.patch.get("busy").and_then(|v| v.as_bool()) == Some(false)
+                                || patch.patch.get("rows").is_some()
+                                || patch.patch.get("lines").is_some()
+                                || patch.patch.get("messages").is_some()
+                                || patch.patch.get("thread").is_some()
+                                || patch.patch.get("pendingQuestion").is_some())
                         {
-                            self.btw_stream_buf.clear();
+                            self.btw_stream_tail.clear();
                             self.btw_stream_row_count = 0;
                         }
                         self.modals.patch_overlay(patch, &self.theme);
@@ -462,7 +650,7 @@ impl AppState {
                         self.store.bg_shell.folded = true;
                     } else {
                         if close.view_id == "btw" {
-                            self.btw_stream_buf.clear();
+                            self.btw_stream_tail.clear();
                             self.btw_stream_row_count = 0;
                         }
                         self.modals.close_overlay(&close.view_id);
@@ -502,23 +690,26 @@ impl AppState {
                                 if ack.disposition == TurnDisposition::Started
                                     || ack.disposition == TurnDisposition::Queued
                                 {
-                                    let entry_images: Vec<EntryImage> = attached
-                                        .into_iter()
-                                        .map(|img| {
-                                            let raw = fs::read(&img.path).ok();
-                                            let id = self.store.doc.allocate_image_id();
-                                            EntryImage::from_raw(
-                                                id,
-                                                "image/png".to_string(),
-                                                Some(img.path.display().to_string()),
-                                                raw.as_deref(),
-                                            )
-                                        })
-                                        .collect();
+                                    let entry_id = format!("local-{req_id}");
+                                    let mut entry_images = Vec::with_capacity(attached.len());
+                                    let mut to_load = Vec::new();
+                                    for img in attached {
+                                        let id = self.store.doc.allocate_image_id();
+                                        let path_str = img.path.display().to_string();
+                                        entry_images.push(EntryImage {
+                                            image_id: id,
+                                            generation: 1,
+                                            mime_type: "image/png".to_string(),
+                                            path: Some(path_str),
+                                            png_bytes: None,
+                                            dims: Some(img.dimensions),
+                                            accounted_bytes: 128,
+                                        });
+                                        to_load.push((id, img.path));
+                                    }
                                     if ack.disposition == TurnDisposition::Started {
-                                        let entry_id = format!("local-{req_id}");
                                         self.store.doc.push_local_entry_with_images(
-                                            entry_id,
+                                            entry_id.clone(),
                                             EntryKind::User,
                                             submitted,
                                             entry_images,
@@ -526,10 +717,17 @@ impl AppState {
                                         );
                                         self.store.doc.jump_to_bottom();
                                     } else {
-                                        let entry_id = format!("local-{req_id}");
-                                        self.store
-                                            .doc
-                                            .queue_pending_user_prompt(entry_id, submitted, entry_images);
+                                        self.store.doc.queue_pending_user_prompt(
+                                            entry_id.clone(),
+                                            submitted,
+                                            entry_images,
+                                        );
+                                    }
+                                    if !to_load.is_empty() {
+                                        cmds.push(AppCommand::LoadTurnImages {
+                                            local_entry_id: entry_id,
+                                            images: to_load,
+                                        });
                                     }
                                 }
                             }
@@ -606,18 +804,38 @@ impl AppState {
     }
 
     pub fn handle_host_disconnected(&mut self, reason: String, diagnostics: String) {
+        self.mark_full_dirty();
         self.pending_prompts.clear();
         self.pending_ops.clear();
         self.active_bash_entry_id = None;
-        self.btw_stream_buf.clear();
+        self.btw_stream_tail.clear();
         self.btw_stream_row_count = 0;
         self.modals.clear_on_disconnect();
         self.store.mark_disconnected(reason, diagnostics);
     }
 
+    fn push_btw_stream_rows(
+        btw_rows: &mut Vec<StyledRow>,
+        text: &str,
+        style: metis_tui_render::Style,
+    ) -> usize {
+        let mut count = 0usize;
+        for line in text.split('\n') {
+            btw_rows.push(StyledRow::from_parts(
+                vec![(
+                    metis_tui_render::StyledSpan::new(line, style),
+                    metis_tui_render::CopySpanKind::Literal(line.to_string()),
+                )],
+                metis_tui_render::RowBreakKind::HardNewline,
+            ));
+            count += 1;
+        }
+        count
+    }
+
     fn apply_btw_stream_update(&mut self, delta: Option<String>, status: Option<String>, clear: bool) {
         if clear {
-            self.btw_stream_buf.clear();
+            self.btw_stream_tail.clear();
             self.btw_stream_row_count = 0;
             return;
         }
@@ -637,32 +855,37 @@ impl AppState {
             btw.status = st;
         }
         if let Some(chunk) = delta {
-            self.btw_stream_buf.push_str(&chunk);
+            let style = self.theme.fg(metis_tui_render::ThemeToken::Text);
             if self.btw_stream_row_count == 0
                 && btw.rows.last().is_some_and(|r| r.plain_text() == "…")
             {
                 btw.rows.pop();
-            } else if self.btw_stream_row_count > 0 {
-                let keep = btw.rows.len().saturating_sub(self.btw_stream_row_count);
-                btw.rows.truncate(keep);
             }
-            let style = self.theme.fg(metis_tui_render::ThemeToken::Text);
-            let mut count = 0usize;
-            for line in self.btw_stream_buf.split('\n') {
-                btw.rows.push(StyledRow::from_parts(
-                    vec![(
-                        metis_tui_render::StyledSpan::new(line, style),
-                        metis_tui_render::CopySpanKind::Literal(line.to_string()),
-                    )],
-                    metis_tui_render::RowBreakKind::HardNewline,
-                ));
-                count += 1;
+            if self.btw_stream_row_count > 0
+                && btw.rows.last().is_some_and(|r| r.plain_text() == self.btw_stream_tail)
+            {
+                btw.rows.pop();
+                self.btw_stream_row_count -= 1;
+                self.btw_stream_tail.push_str(&chunk);
+                self.btw_stream_row_count += Self::push_btw_stream_rows(&mut btw.rows, &self.btw_stream_tail, style);
+            } else {
+                if self.btw_stream_row_count > 0 {
+                    let keep = btw.rows.len().saturating_sub(self.btw_stream_row_count);
+                    btw.rows.truncate(keep);
+                    self.btw_stream_row_count = 0;
+                }
+                self.btw_stream_tail.clear();
+                self.btw_stream_tail.push_str(&chunk);
+                self.btw_stream_row_count = Self::push_btw_stream_rows(&mut btw.rows, &self.btw_stream_tail, style);
             }
-            self.btw_stream_row_count = count;
+            if let Some(pos) = self.btw_stream_tail.rfind('\n') {
+                self.btw_stream_tail.drain(..=pos);
+            }
         }
     }
 
     pub fn handle_resize(&mut self) -> Vec<AppCommand> {
+        self.mark_full_dirty();
         self.selection.clear();
         self.store
             .doc
@@ -681,12 +904,11 @@ impl AppState {
     }
 
     pub fn handle_paste(&mut self, text: &str) -> Vec<AppCommand> {
+        self.mark_full_dirty();
         match self.focus_target() {
             FocusTarget::LoginModal => {
                 if let Some(login) = &mut self.modals.login {
-                    for ch in text.chars() {
-                        login.push_char(ch);
-                    }
+                    login.push_str(text);
                 }
                 Vec::new()
             }
@@ -695,66 +917,48 @@ impl AppState {
                     && !q.collapsed
                 {
                     let req_id = q.request_id.clone();
-                    let mut cmds = Vec::new();
-                    for ch in text.chars().filter(|c| !c.is_control()) {
-                        let out = if let Some(q) = &mut self.modals.questionnaire {
-                            q.handle_key(KeyEvent::char(ch))
-                        } else {
-                            break;
-                        };
-                        cmds.extend(panels::apply_questionnaire_outcome(self, req_id.clone(), out));
-                    }
-                    return cmds;
+                    let outcome = q.handle_paste(text);
+                    return panels::apply_questionnaire_outcome(self, req_id, outcome);
                 }
                 if let Some(modal) = self.modals.active_decision_mut() {
-                    for ch in text.chars() {
-                        modal.push_char(ch);
-                    }
+                    modal.push_str(text);
                 }
                 Vec::new()
             }
             FocusTarget::SelectorModal => {
                 if let Some(sel) = &mut self.modals.selector {
-                    for ch in text.chars().filter(|c| !c.is_control()) {
-                        let ev = KeyEvent::char(ch);
-                        match sel {
-                            ActiveSelector::Model(m) => {
-                                let _ = m.handle_key(ev);
-                            }
-                            ActiveSelector::ScopedModels(s) => {
-                                let _ = s.handle_key(ev);
-                            }
-                            ActiveSelector::Resume(r) => {
-                                let _ = r.handle_key(ev);
-                            }
-                            ActiveSelector::Settings(s) => {
-                                let _ = s.handle_key(ev);
-                            }
-                            ActiveSelector::AuthLogin(a) => {
-                                let _ = a.handle_key(ev);
-                            }
-                            ActiveSelector::Hotkeys(h) => {
-                                let _ = h.handle_key(ev);
-                            }
-                            _ => {}
+                    match sel {
+                        ActiveSelector::Model(m) => {
+                            let _ = m.handle_paste(text);
                         }
+                        ActiveSelector::ScopedModels(s) => {
+                            let _ = s.handle_paste(text);
+                        }
+                        ActiveSelector::Tree(t) => {
+                            let _ = t.handle_paste(text);
+                        }
+                        ActiveSelector::Resume(r) => {
+                            let _ = r.handle_paste(text);
+                        }
+                        ActiveSelector::Settings(s) => {
+                            let _ = s.handle_paste(text);
+                        }
+                        ActiveSelector::AuthLogin(a) => {
+                            let _ = a.handle_paste(text);
+                        }
+                        ActiveSelector::Hotkeys(h) => {
+                            let _ = h.handle_paste(text);
+                        }
+                        _ => {}
                     }
                 }
                 Vec::new()
             }
             FocusTarget::SearchOverlay => {
-                for ch in text.chars().filter(|c| !c.is_control()) {
-                    commands::handle_search_key(self, KeyEvent::char(ch));
-                }
+                commands::handle_search_paste(self, text);
                 Vec::new()
             }
-            FocusTarget::OverlayView => {
-                let mut cmds = Vec::new();
-                for ch in text.chars().filter(|c| !c.is_control()) {
-                    cmds.extend(panels::handle_metis_overlay_key(self, KeyEvent::char(ch)));
-                }
-                cmds
-            }
+            FocusTarget::OverlayView => panels::handle_metis_overlay_paste(self, text),
             FocusTarget::BootModal => Vec::new(),
             FocusTarget::Autocomplete | FocusTarget::Composer => {
                 self.composer.insert_paste(text);
@@ -767,6 +971,7 @@ impl AppState {
         if seq.is_empty() || is_key_release(seq) {
             return Vec::new();
         }
+        self.mark_full_dirty();
 
         if self.modals.boot.is_some() {
             return self.handle_boot_modal_key(seq, ctx);
@@ -799,6 +1004,7 @@ impl AppState {
         }
 
         if matches_key(seq, "ctrl+c", ctx) && self.selection.has_selection() {
+            self.sync_last_transcript_rows();
             let copied = self.selection.extract_text(&self.last_transcript_rows);
             self.selection.clear();
             if let Some(text) = copied {
@@ -1007,6 +1213,7 @@ impl AppState {
         wheel: &mut WheelScrollAccelerator,
         now: Instant,
     ) -> Vec<AppCommand> {
+        self.mark_full_dirty();
         if self.modals.boot.is_some()
             || self.modals.login.is_some()
             || !self.modals.decisions.is_empty()
@@ -1105,6 +1312,7 @@ impl AppState {
                 if transcript.contains(event.x, event.y) {
                     let col = usize::from(event.x - transcript.x);
                     let row = usize::from(event.y - transcript.y);
+                    self.sync_last_transcript_rows();
                     self.selection
                         .on_transcript_press(col, row, &self.last_transcript_rows, now);
                 } else {
@@ -1608,5 +1816,213 @@ impl AppState {
 
         self.pending_search = None;
         vec![AppCommand::SendEnvelope(Box::new(host_env))]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metis_tui_protocol::{
+        HistoryPagePayload, HostReadyPayload, RunStartedPayload, SnapshotKey, StreamKind,
+        TurnAckPayload, ViewOpenPayload, ViewStatePatchPayload,
+    };
+    use metis_tui_render::DiffOptions;
+    use metis_tui_visual::ImageDimensions;
+    use serde_json::json;
+
+    fn sample_snapshot() -> SnapshotKey {
+        SnapshotKey {
+            connection_id: "c1".into(),
+            session_id: "s1".into(),
+            store_generation: 1,
+            branch_view_epoch: 1,
+            snapshot_leaf_id: None,
+            view_kind: HistoryViewKind::Chat,
+            projection_rev: 1,
+        }
+    }
+
+    fn ready_state() -> AppState {
+        let mut st = AppState::new("/tmp/metis-test".into(), false);
+        let _ = st.handle_host_envelope(WireEnvelope::control(
+            None,
+            Some(1),
+            Message::HostReady(HostReadyPayload {
+                snapshot: sample_snapshot(),
+                has_model: true,
+                needs_login: false,
+                project_trusted: true,
+                cwd: None,
+                diagnostics: Vec::new(),
+            }),
+        ));
+        let _ = st.handle_host_envelope(WireEnvelope::data(
+            Some("hopen-1".into()),
+            Some(2),
+            Message::HistoryPage(HistoryPagePayload {
+                snapshot: sample_snapshot(),
+                items: Vec::new(),
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: false,
+                high_water_seq: 2,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: 2,
+            }),
+        ));
+        st
+    }
+
+    #[test]
+    fn shimmer_only_reused_matches_full_frame_and_a6_guards_overlay() {
+        let mut st = ready_state();
+        let emitter = DiffEmitter::new(DiffOptions::default());
+        let t0 = Instant::now();
+        let _ = st.handle_host_envelope(WireEnvelope::data(
+            None,
+            Some(3),
+            Message::RunStarted(RunStartedPayload {
+                run_id: "r1".into(),
+                session_id: "s1".into(),
+                stream_kind: StreamKind::Main,
+            }),
+        ));
+        let _ = st.render_ansi_reused(80, 24, &emitter);
+        let mut shimmer_bytes = Vec::new();
+        for step in 1..=5 {
+            let (dirty, _) = st.tick_animations(t0 + Duration::from_millis(32 * step));
+            assert!(dirty);
+            assert!(st.can_shimmer_only(80, 24).is_some());
+            shimmer_bytes = st.render_ansi_reused(80, 24, &emitter).to_vec();
+        }
+        assert!(!shimmer_bytes.is_empty());
+        let expected = st.render_frame(80, 24);
+        assert_eq!(st.front_buf, expected.buffer);
+
+        let _ = st.handle_host_envelope(WireEnvelope::control(
+            None,
+            None,
+            Message::ViewOpen(ViewOpenPayload {
+                view_id: "btw".into(),
+                kind: NativeViewKind::Btw,
+                title: "BTW".into(),
+                generation: 1,
+                state: json!({ "question": "q", "rows": ["a"], "busy": true }),
+            }),
+        ));
+        assert!(st.can_shimmer_only(80, 24).is_none());
+        let _ = st.render_ansi_reused(80, 24, &emitter);
+        let _ = st.tick_animations(t0 + Duration::from_millis(128));
+        assert!(st.can_shimmer_only(80, 24).is_none());
+        let _ = st.render_ansi_reused(80, 24, &emitter);
+        let expected_overlay = st.render_frame(80, 24);
+        assert_eq!(st.front_buf, expected_overlay.buffer);
+    }
+
+    #[test]
+    fn btw_incremental_stream_matches_full_split_and_resets_on_patch_replace() {
+        let mut st = ready_state();
+        let _ = st.handle_host_envelope(WireEnvelope::control(
+            None,
+            None,
+            Message::ViewOpen(ViewOpenPayload {
+                view_id: "btw".into(),
+                kind: NativeViewKind::Btw,
+                title: "BTW".into(),
+                generation: 1,
+                state: json!({ "question": "why?", "rows": ["…"], "busy": true }),
+            }),
+        ));
+        for chunk in ["Hello ", "world\nLine 2", "\n", "Line 3"] {
+            st.apply_btw_stream_update(Some(chunk.into()), None, false);
+        }
+        let rows_after = match &st.modals.overlays[0].panel {
+            ActiveMetisPanel::Btw(b) => b.rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>(),
+            _ => panic!("expected btw overlay"),
+        };
+        assert_eq!(rows_after, vec!["Hello world", "Line 2", "Line 3"]);
+
+        let _ = st.handle_host_envelope(WireEnvelope::control(
+            None,
+            None,
+            Message::ViewStatePatch(ViewStatePatchPayload {
+                view_id: "btw".into(),
+                generation: 1,
+                patch: json!({ "rows": ["Replaced"] }),
+            }),
+        ));
+        st.apply_btw_stream_update(Some("Fresh\nTail".into()), None, false);
+        let rows_replaced = match &st.modals.overlays[0].panel {
+            ActiveMetisPanel::Btw(b) => b.rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>(),
+            _ => panic!("expected btw overlay"),
+        };
+        assert_eq!(rows_replaced, vec!["Replaced", "Fresh", "Tail"]);
+    }
+
+    #[test]
+    fn turn_ack_with_attached_image_emits_async_load_and_applies_bytes() {
+        let mut st = ready_state();
+        let path = std::env::temp_dir().join(format!("metis-turn-img-{}.png", std::process::id()));
+        let png = [
+            0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 0, b'I', b'E',
+            b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+        ];
+        std::fs::write(&path, &png).unwrap();
+        st.attach_pasted_image(PastedImageFile {
+            path: path.clone(),
+            dimensions: ImageDimensions {
+                width_px: 1,
+                height_px: 1,
+            },
+            byte_len: png.len(),
+        });
+        st.composer.set_text("hello img".into());
+        let submit_cmds = st.handle_key_sequence("\r", KeyContext::default(), Instant::now());
+        let req_id = submit_cmds
+            .iter()
+            .find_map(|c| match c {
+                AppCommand::SendEnvelope(env) => env.id.clone(),
+                _ => None,
+            })
+            .expect("submit envelope id");
+
+        let ack_cmds = st.handle_host_envelope(WireEnvelope::control(
+            Some(req_id.clone()),
+            None,
+            Message::TurnAck(TurnAckPayload {
+                disposition: TurnDisposition::Started,
+                error: None,
+                run_id: Some("r1".into()),
+            }),
+        ));
+        let (entry_id, load_list) = ack_cmds
+            .iter()
+            .find_map(|c| match c {
+                AppCommand::LoadTurnImages {
+                    local_entry_id,
+                    images,
+                } => Some((local_entry_id.clone(), images.clone())),
+                _ => None,
+            })
+            .expect("expected LoadTurnImages");
+        assert_eq!(load_list.len(), 1);
+        let entry_before = st.store.doc.get_entry(&entry_id).expect("placeholder entry");
+        assert!(entry_before.hydrated.as_ref().unwrap().images[0].png_bytes.is_none());
+
+        let loaded = vec![EntryImage::from_raw(
+            load_list[0].0,
+            "image/png".into(),
+            Some(path.display().to_string()),
+            Some(&png),
+        )];
+        st.apply_loaded_turn_images(&entry_id, loaded);
+        let entry_after = st.store.doc.get_entry(&entry_id).expect("updated entry");
+        assert!(entry_after.hydrated.as_ref().unwrap().images[0].png_bytes.is_some());
+        let _ = std::fs::remove_file(&path);
     }
 }

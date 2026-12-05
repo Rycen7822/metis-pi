@@ -33,6 +33,10 @@ pub enum AppCommand {
     SetTitle(String),
     RefreshGitChanges,
     QuerySearchDaemon { query: String, limit: u32 },
+    LoadTurnImages {
+        local_entry_id: String,
+        images: Vec<(u32, std::path::PathBuf)>,
+    },
     Quit { exit_dump: bool },
 }
 
