@@ -435,19 +435,17 @@ impl CreditTracker {
 }
 
 async fn dispatch_decoded_frames(
-    frames: Vec<WireFrame>,
-    chunk_bytes: usize,
+    frames: Vec<(WireFrame, usize)>,
     coalescer: &mut DeltaCoalescer,
     credits: &mut CreditTracker,
     control_tx: &mpsc::Sender<WireEnvelope>,
     event_tx: &mpsc::Sender<IpcEvent>,
 ) -> bool {
-    let per_frame_bytes = chunk_bytes.checked_div(frames.len().max(1)).unwrap_or(chunk_bytes).max(64);
     let now = Instant::now();
-    for frame in frames {
+    for (frame, wire_bytes) in frames {
         match frame {
             WireFrame::Json(env) => {
-                credits.record_frame(&env.lane, per_frame_bytes, control_tx);
+                credits.record_frame(&env.lane, wire_bytes, control_tx);
                 for ready in coalescer.push(*env, now) {
                     if event_tx.send(IpcEvent::Envelope(Box::new(ready))).await.is_err() {
                         return false;
@@ -455,7 +453,7 @@ async fn dispatch_decoded_frames(
                 }
             }
             WireFrame::Binary(bin) => {
-                credits.record_frame(&Lane::Data, bin.payload.len() + 6, control_tx);
+                credits.record_frame(&Lane::Data, wire_bytes, control_tx);
                 if let Some(pending) = coalescer.flush()
                     && event_tx.send(IpcEvent::Envelope(Box::new(pending))).await.is_err()
                 {
@@ -536,12 +534,10 @@ async fn run_reader_loop(
         match read_res {
             Ok([]) => break "peer_eof".to_string(),
             Ok(bytes) => {
-                let n = bytes.len();
-                match decoder.push(bytes) {
+                match decoder.push_with_sizes(bytes) {
                     Ok(frames) => {
                         if !dispatch_decoded_frames(
                             frames,
-                            n,
                             &mut coalescer,
                             &mut credits,
                             &credit_tx,
@@ -1015,5 +1011,64 @@ mod tests {
         assert!(is_local_named_pipe("//./pipe/metis-tui-123"));
         assert!(!is_local_named_pipe(r"\\remote-host\pipe\metis-tui-123"));
         assert!(!is_local_named_pipe(r"\\.\pipe\"));
+    }
+
+    #[tokio::test]
+    async fn multi_chunk_frames_replenish_full_wire_bytes_past_initial_data_credit() {
+        use metis_tui_protocol::{DEFAULT_DATA_CREDIT_BYTES, NotifyLevel, NotifyPayload, encode_json_line};
+
+        let mut decoder = WireDecoder::default();
+        let mut coalescer = DeltaCoalescer::new(Duration::ZERO);
+        let mut credits = CreditTracker::new();
+        let (credit_tx, mut credit_rx) = mpsc::channel(128);
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+
+        let mut total_data_wire = 0usize;
+        let mut total_ctrl_wire = 0usize;
+        let mut wire = Vec::new();
+        for i in 0..24u64 {
+            let data_env = delta_env(i * 2 + 1, i * 26_000, &"x".repeat(26_000));
+            let data_bytes = encode_json_line(&data_env, DEFAULT_MAX_JSON_LINE_BYTES).unwrap();
+            total_data_wire += data_bytes.len();
+            wire.extend_from_slice(&data_bytes);
+
+            let ctrl_env = WireEnvelope::control(
+                None,
+                Some(i * 2 + 2),
+                Message::Notify(NotifyPayload {
+                    level: NotifyLevel::Info,
+                    message: format!("ping-{i}"),
+                }),
+            );
+            let ctrl_bytes = encode_json_line(&ctrl_env, DEFAULT_MAX_JSON_LINE_BYTES).unwrap();
+            total_ctrl_wire += ctrl_bytes.len();
+            wire.extend_from_slice(&ctrl_bytes);
+        }
+        assert!(total_data_wire > DEFAULT_DATA_CREDIT_BYTES as usize);
+
+        for chunk in wire.chunks(16 * 1024) {
+            let frames = decoder.push_with_sizes(chunk).unwrap();
+            assert!(dispatch_decoded_frames(frames, &mut coalescer, &mut credits, &credit_tx, &event_tx).await);
+        }
+
+        let mut credited_data = 0usize;
+        let mut credited_ctrl = 0usize;
+        while let Ok(env) = credit_rx.try_recv() {
+            if let Message::Credit(c) = env.message {
+                match c.lane {
+                    Lane::Data => credited_data += c.bytes as usize,
+                    Lane::Control => credited_ctrl += c.bytes as usize,
+                    Lane::Unknown(_) => {}
+                }
+            }
+        }
+        let mut delivered = 0usize;
+        while event_rx.try_recv().is_ok() {
+            delivered += 1;
+        }
+        assert_eq!(delivered, 48);
+        assert_eq!(credited_data + credits.data_bytes, total_data_wire);
+        assert_eq!(credited_ctrl + credits.control_bytes, total_ctrl_wire);
+        assert!(credited_data >= DEFAULT_DATA_CREDIT_BYTES as usize);
     }
 }

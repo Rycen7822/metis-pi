@@ -21,7 +21,11 @@ import { formatTokens, formatCharProgress, formatCompactCount } from "./stats.ts
 import { openPrunerSettings, protectedToolsDisplay } from "./settings.ts";
 import { isNativeUiMode } from "../tui-host/metis-bridges/native-hook.ts";
 
-const loadPiTui = lazyRequireSync<typeof import("@earendil-works/pi-tui")>(import.meta.url, "@earendil-works/pi-tui");
+const loadPiTui = lazyRequireSync<typeof import("@earendil-works/pi-tui")>(
+  import.meta.url,
+  "@earendil-works/pi-tui",
+  typeof require === "function" ? require : undefined,
+);
 const loadCondenseTextSync = () => loadPiTui().Text;
 import {
   optionLabel, optionValues, parseScalar, rowDescription, scalarRow,

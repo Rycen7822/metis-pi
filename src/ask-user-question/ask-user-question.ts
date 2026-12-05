@@ -177,7 +177,7 @@ export async function loadQuestionnaireSession(): Promise<SessionLoad> {
 
 const loadPiTuiKeysSync = lazyRequireSync<
 	Pick<typeof import("@earendil-works/pi-tui"), "isKeyRelease" | "isKeyRepeat" | "matchesKey">
->(import.meta.url, "@earendil-works/pi-tui");
+>(import.meta.url, "@earendil-works/pi-tui", typeof require === "function" ? require : undefined);
 
 const collapseOwners = new WeakMap<TUI, Array<(data: string) => boolean>>();
 

@@ -13,6 +13,9 @@ import { isNativeUiMode } from "../src/tui-host/metis-bridges/native-hook.ts";
 type SubagentUiModules = {
   subagentAttentionRenderer: (typeof import("../src/subagents/ui/rendering.ts"))["subagentAttentionRenderer"];
   subagentToolRenderers: (typeof import("../src/subagents/ui/rendering.ts"))["subagentToolRenderers"];
+  subagentWidget: (typeof import("../src/subagents/ui/widget.ts"))["subagentWidget"];
+  WIDGET_FRAME_MS: (typeof import("../src/subagents/ui/widget.ts"))["WIDGET_FRAME_MS"];
+  SubagentViewer: (typeof import("../src/subagents/ui/viewer.ts"))["SubagentViewer"];
 };
 type SubagentModules = {
   loadConfig: (typeof import("../src/appearance/config.ts"))["loadConfig"];
@@ -23,9 +26,16 @@ type SubagentModules = {
 };
 
 const loadSubagentUiModules = lazyModule<SubagentUiModules>(() =>
-  import("../src/subagents/ui/rendering.ts").then((rendering) => ({
+  Promise.all([
+    import("../src/subagents/ui/rendering.ts"),
+    import("../src/subagents/ui/widget.ts"),
+    import("../src/subagents/ui/viewer.ts"),
+  ]).then(([rendering, widget, viewer]) => ({
     subagentAttentionRenderer: rendering.subagentAttentionRenderer,
     subagentToolRenderers: rendering.subagentToolRenderers,
+    subagentWidget: widget.subagentWidget,
+    WIDGET_FRAME_MS: widget.WIDGET_FRAME_MS,
+    SubagentViewer: viewer.SubagentViewer,
   })),
 );
 
@@ -175,7 +185,7 @@ export default function subagents(pi: ExtensionAPI) {
       request.activeCount += summary.count;
       request.activeIds.push(...summary.ids);
     });
-    owner = new mods.SubagentSession(pi, runtime, ctx, agentDir, readAppearance);
+    owner = new mods.SubagentSession(pi, runtime, ctx, agentDir, readAppearance, uiMods);
     if (hasTools()) codemodeReady(ctx, true);
   });
   pi.on("resources_discover", () => {

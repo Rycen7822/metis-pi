@@ -4,8 +4,8 @@ use std::time::Instant;
 use metis_tui_protocol::{
     BootDecisionPayload, CompletionResultPayload, DecisionClosePayload, DecisionOpenPayload,
     EditorReadTextPayload, EditorSetTextPayload, HistoryViewKind, Lane, Message, NotifyLevel,
-    ResponsePayload, TreeChildrenResultPayload, TurnAckPayload, ViewClosePayload, ViewOpenPayload,
-    ViewStatePatchPayload, WidgetPlacement, WireEnvelope, WireLimits,
+    ResponsePayload, StreamKind, TreeChildrenResultPayload, TurnAckPayload, ViewClosePayload,
+    ViewOpenPayload, ViewStatePatchPayload, WidgetPlacement, WireEnvelope, WireLimits,
 };
 use metis_tui_widgets::{
     ActivityPhase, BackgroundShellWidget, CodexFooter, CodexHeader, CondenseProgressWidget,
@@ -21,6 +21,7 @@ use crate::panels::{
 };
 
 const MAX_NOTIFICATIONS: usize = 8;
+const MAX_TRACKED_RUNS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -84,6 +85,11 @@ pub enum StoreEffect {
     HandleTurnAck { request_id: Option<String>, ack: TurnAckPayload },
     HandleResponse { response: ResponsePayload },
     HandleTreeChildren(TreeChildrenResultPayload),
+    BtwStreamUpdate {
+        delta: Option<String>,
+        status: Option<String>,
+        clear: bool,
+    },
     RefreshGitChanges,
     SetTerminalTitle(String),
 }
@@ -95,6 +101,8 @@ pub struct AppStore {
     pub limits: WireLimits,
     pub session_epoch: u64,
     pub active_run_id: Option<String>,
+    settled_runs: VecDeque<String>,
+    btw_runs: VecDeque<String>,
     pub stopping_run: bool,
     pub pending_steering: Vec<String>,
     pub pending_follow_up: Vec<String>,
@@ -132,6 +140,8 @@ impl AppStore {
             limits: WireLimits::default(),
             session_epoch: 0,
             active_run_id: None,
+            settled_runs: VecDeque::new(),
+            btw_runs: VecDeque::new(),
             stopping_run: false,
             pending_steering: Vec::new(),
             pending_follow_up: Vec::new(),
@@ -370,6 +380,23 @@ impl AppStore {
                 effects.push(StoreEffect::HandleTreeChildren(tree));
             }
             Message::RunStarted(p) => {
+                if self.settled_runs.iter().any(|id| id == &p.run_id) {
+                    return effects;
+                }
+                if p.stream_kind == StreamKind::Btw {
+                    if !self.btw_runs.iter().any(|id| id == &p.run_id) {
+                        if self.btw_runs.len() >= MAX_TRACKED_RUNS {
+                            self.btw_runs.pop_front();
+                        }
+                        self.btw_runs.push_back(p.run_id);
+                    }
+                    effects.push(StoreEffect::BtwStreamUpdate {
+                        delta: None,
+                        status: None,
+                        clear: true,
+                    });
+                    return effects;
+                }
                 if let Some(snap) = self.doc.snapshot()
                     && snap.session_id != p.session_id
                 {
@@ -389,6 +416,16 @@ impl AppStore {
                 });
             }
             Message::BlockDelta(p) => {
+                if self.is_btw_run(&p.run_id) {
+                    if p.block_kind != "thinking" && !p.delta.is_empty() {
+                        effects.push(StoreEffect::BtwStreamUpdate {
+                            delta: Some(p.delta),
+                            status: None,
+                            clear: false,
+                        });
+                    }
+                    return effects;
+                }
                 let delta_chars = p.delta.chars().count() as u64;
                 let is_thinking = p.block_kind == "thinking";
                 self.streamed_output_chars = self.streamed_output_chars.saturating_add(delta_chars);
@@ -413,6 +450,14 @@ impl AppStore {
                 self.doc.apply_block_delta(p);
             }
             Message::ToolStarted(p) => {
+                if self.is_btw_run(&p.run_id) {
+                    effects.push(StoreEffect::BtwStreamUpdate {
+                        delta: None,
+                        status: Some(format!("Running tool: {}...", p.tool_name)),
+                        clear: false,
+                    });
+                    return effects;
+                }
                 if !self.active_tools.iter().any(|t| t == &p.tool_name) {
                     self.active_tools.push(p.tool_name.clone());
                 }
@@ -420,9 +465,15 @@ impl AppStore {
                 self.doc.apply_tool_started(p);
             }
             Message::ToolPreview(p) => {
+                if self.is_btw_run(&p.run_id) {
+                    return effects;
+                }
                 self.doc.apply_tool_preview(p);
             }
             Message::ToolFinished(p) => {
+                if self.is_btw_run(&p.run_id) {
+                    return effects;
+                }
                 if let Some(pos) = self.active_tools.iter().position(|t| t == &p.tool_name) {
                     self.active_tools.remove(pos);
                 }
@@ -434,6 +485,16 @@ impl AppStore {
                 self.doc.apply_entry_link(p);
             }
             Message::RunSettled(p) => {
+                self.record_settled_run(&p.run_id);
+                if self.is_btw_run(&p.run_id) {
+                    self.btw_runs.retain(|id| id != &p.run_id);
+                    effects.push(StoreEffect::BtwStreamUpdate {
+                        delta: None,
+                        status: None,
+                        clear: true,
+                    });
+                    return effects;
+                }
                 if self.active_run_id.as_deref() == Some(p.run_id.as_str()) {
                     self.active_run_id = None;
                 }
@@ -736,6 +797,20 @@ impl AppStore {
             }
         }
     }
+
+    fn is_btw_run(&self, run_id: &str) -> bool {
+        self.btw_runs.iter().any(|id| id == run_id) || run_id.starts_with("btw-stream-")
+    }
+
+    fn record_settled_run(&mut self, run_id: &str) {
+        if self.settled_runs.iter().any(|id| id == run_id) {
+            return;
+        }
+        if self.settled_runs.len() >= MAX_TRACKED_RUNS {
+            self.settled_runs.pop_front();
+        }
+        self.settled_runs.push_back(run_id.to_string());
+    }
 }
 
 fn upsert_keyed<V>(list: &mut Vec<(String, V)>, key: String, value: Option<V>) {
@@ -912,5 +987,143 @@ mod tests {
             assert_eq!(store.working_indicator.snapshot.elapsed_ms, 420);
         }
         assert!(store.statuses.iter().all(|(k, _)| k != "metis:telemetry"));
+    }
+
+    #[test]
+    fn delayed_run_started_cannot_revive_already_settled_run() {
+        let mut store = AppStore::default();
+        store.reduce_envelope(WireEnvelope::control(
+            None,
+            Some(1),
+            Message::HostReady(metis_tui_protocol::HostReadyPayload {
+                snapshot: snap("s1", 1),
+                has_model: true,
+                needs_login: false,
+                project_trusted: true,
+                diagnostics: Vec::new(),
+            }),
+        ));
+        store.reduce_envelope(WireEnvelope::control(
+            None,
+            Some(2),
+            Message::RunSettled(metis_tui_protocol::RunSettledPayload {
+                run_id: "r-late".into(),
+                aborted: false,
+                will_retry: false,
+                error: None,
+                turn_count: 1,
+                message_count: 1,
+                tool_result_count: 0,
+                stop_reason: None,
+            }),
+        ));
+        store.reduce_envelope(WireEnvelope::data(
+            None,
+            Some(3),
+            Message::RunStarted(metis_tui_protocol::RunStartedPayload {
+                run_id: "r-late".into(),
+                session_id: "s1".into(),
+                stream_kind: StreamKind::Main,
+            }),
+        ));
+        assert_eq!(store.active_run_id, None);
+        assert!(!store.working.visible);
+        assert!(!store.working_indicator.snapshot.active);
+    }
+
+    #[test]
+    fn btw_stream_events_route_to_panel_effect_and_never_pollute_main_doc() {
+        let mut store = AppStore::default();
+        store.reduce_envelope(WireEnvelope::control(
+            None,
+            Some(1),
+            Message::HostReady(metis_tui_protocol::HostReadyPayload {
+                snapshot: snap("s1", 1),
+                has_model: true,
+                needs_login: false,
+                project_trusted: true,
+                diagnostics: Vec::new(),
+            }),
+        ));
+        store.doc.apply_history_page(
+            None,
+            metis_tui_protocol::HistoryPagePayload {
+                snapshot: snap("s1", 1),
+                items: Vec::new(),
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: false,
+                high_water_seq: 1,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: 0,
+            },
+        );
+
+        let start_fx = store.reduce_envelope(WireEnvelope::control(
+            None,
+            Some(2),
+            Message::RunStarted(metis_tui_protocol::RunStartedPayload {
+                run_id: "side-run-1".into(),
+                session_id: "btw".into(),
+                stream_kind: StreamKind::Btw,
+            }),
+        ));
+        assert!(start_fx.iter().any(|e| matches!(e, StoreEffect::BtwStreamUpdate { clear: true, .. })));
+        assert_eq!(store.active_run_id, None);
+        assert!(!store.working.visible);
+
+        let delta_fx = store.reduce_envelope(WireEnvelope::data(
+            None,
+            Some(3),
+            Message::BlockDelta(metis_tui_protocol::BlockDeltaPayload {
+                run_id: "side-run-1".into(),
+                live_id: "side-run-1:msg".into(),
+                part_id: "0".into(),
+                block_kind: "text".into(),
+                offset: 0,
+                delta: "side answer".into(),
+            }),
+        ));
+        assert!(delta_fx.iter().any(|e| matches!(
+            e,
+            StoreEffect::BtwStreamUpdate { delta: Some(t), .. } if t == "side answer"
+        )));
+
+        let tool_fx = store.reduce_envelope(WireEnvelope::data(
+            None,
+            Some(4),
+            Message::ToolStarted(metis_tui_protocol::ToolStartedPayload {
+                run_id: "side-run-1".into(),
+                live_id: "side-run-1:tc1".into(),
+                tool_call_id: "tc1".into(),
+                parent_tool_call_id: None,
+                tool_name: "read".into(),
+                phase: metis_tui_protocol::ToolPhase::Executing,
+                args_summary: None,
+            }),
+        ));
+        assert!(tool_fx.iter().any(|e| matches!(e, StoreEffect::BtwStreamUpdate { status: Some(_), .. })));
+        store.reduce_envelope(WireEnvelope::control(
+            None,
+            Some(5),
+            Message::RunSettled(metis_tui_protocol::RunSettledPayload {
+                run_id: "side-run-1".into(),
+                aborted: false,
+                will_retry: false,
+                error: None,
+                turn_count: 1,
+                message_count: 1,
+                tool_result_count: 1,
+                stop_reason: None,
+            }),
+        ));
+
+        assert_eq!(store.doc.len(), 0);
+        assert!(store.active_tools.is_empty());
+        assert_eq!(store.active_run_id, None);
     }
 }

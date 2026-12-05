@@ -1294,3 +1294,93 @@ test("NativeHostServer subscribes to SessionManager and session events before bi
 	assert.equal(hadListenersDuringBind, true);
 	assert.equal(link.payload.entryId, "e-bind");
 });
+
+test("adaptRuntimeToAdapter allocates distinct liveIds across assistant -> tool -> assistant turns and links each entry", async (t) => {
+	const sm = new FakeSessionManager("sess-liveid");
+	const rawAppendListeners = new Set();
+	const piSm = {
+		getSessionId: () => sm.getSessionId(),
+		getLeafId: () => sm.getLeafId(),
+		getEntryMetadata: (id) => sm.getEntryMetadata(id),
+		getEntriesMetadata: () => sm.getEntriesMetadata(),
+		getBranchMetadata: (fromId) => sm.getBranchMetadata(fromId),
+		getStoreGeneration: () => sm.getStoreGeneration(),
+		getBranchViewEpoch: () => sm.getBranchViewEpoch(),
+		onEntryAppended(fn) {
+			rawAppendListeners.add(fn);
+			return () => rawAppendListeners.delete(fn);
+		},
+	};
+	const emitPiAppend = (entry) => {
+		sm.append(entry, { emitAppend: false });
+		for (const fn of rawAppendListeners) fn({ entry, durability: "written" });
+	};
+	let piSub = null;
+	const runtime = {
+		session: {
+			sessionManager: piSm,
+			model: { provider: "openai", id: "gpt-5.4" },
+			subscribe(fn) {
+				piSub = fn;
+				return () => {
+					piSub = null;
+				};
+			},
+			bindExtensions: async () => {},
+			prompt: async () => {},
+			abort: async () => {},
+		},
+		services: { settingsManager: { isProjectTrusted: () => true } },
+		dispose: async () => {},
+	};
+
+	const harness = await createIpcHarness(t, (transport) =>
+		new NativeHostServer({
+			transport,
+			release: "0.25.0",
+			bootstrap: async () => adaptRuntimeToAdapter(runtime, []),
+		}),
+	);
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "hello-liveid",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+	});
+	await harness.nextFrame((f) => f.type === "host.ready");
+
+	piSub({ type: "agent_start" });
+	piSub({ type: "message_start", message: { role: "assistant" } });
+	piSub({
+		type: "message_update",
+		assistantMessageEvent: { type: "text_delta", delta: "Calling tool", contentIndex: 0 },
+	});
+	emitPiAppend({ id: "e-a1", type: "message", message: { role: "assistant", content: [] } });
+	piSub({ type: "tool_execution_start", toolCallId: "tc-1", toolName: "bash", args: { command: "pwd" } });
+	piSub({ type: "tool_execution_end", toolCallId: "tc-1", toolName: "bash", isError: false, result: { content: [] } });
+	emitPiAppend({ id: "e-t1", type: "message", message: { role: "toolResult", toolCallId: "tc-1", content: [] } });
+	piSub({ type: "message_start", message: { role: "assistant" } });
+	piSub({
+		type: "message_update",
+		assistantMessageEvent: { type: "text_delta", delta: "All done", contentIndex: 0 },
+	});
+	emitPiAppend({ id: "e-a2", type: "message", message: { role: "assistant", content: [] } });
+	piSub({ type: "agent_end", aborted: false, willRetry: false });
+
+	const started = await harness.nextFrame((f) => f.type === "run.started");
+	assert.equal(started.lane, "control");
+	const d1 = await harness.nextFrame((f) => f.type === "block.delta" && f.payload.delta === "Calling tool");
+	const l1 = await harness.nextFrame((f) => f.type === "entry.link" && f.payload.entryId === "e-a1");
+	const lt = await harness.nextFrame((f) => f.type === "entry.link" && f.payload.entryId === "e-t1");
+	const d2 = await harness.nextFrame((f) => f.type === "block.delta" && f.payload.delta === "All done");
+	const l2 = await harness.nextFrame((f) => f.type === "entry.link" && f.payload.entryId === "e-a2");
+	const settled = await harness.nextFrame((f) => f.type === "run.settled");
+
+	assert.notEqual(d1.payload.liveId, d2.payload.liveId);
+	assert.equal(l1.payload.liveId, d1.payload.liveId);
+	assert.equal(lt.payload.liveId, "tc-1");
+	assert.equal(l2.payload.liveId, d2.payload.liveId);
+	assert.equal(settled.lane, "control");
+	assert.equal(settled.payload.runId, started.payload.runId);
+});

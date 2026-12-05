@@ -13,7 +13,11 @@ import { lazyModule, lazyRequireSync } from "../src/lazy-extension.ts";
 const loadActionFusion = lazyModule(() => import("../src/execution/action-fusion.ts"));
 const loadActionFusionCommand = lazyModule(() => import("../src/execution/action-fusion-command.ts"));
 const loadFileDiff = lazyModule(() => import("../src/file-changes/diff.ts"));
-const loadPiTui = lazyRequireSync<typeof import("@earendil-works/pi-tui")>(import.meta.url, "@earendil-works/pi-tui");
+const loadPiTui = lazyRequireSync<typeof import("@earendil-works/pi-tui")>(
+  import.meta.url,
+  "@earendil-works/pi-tui",
+  typeof require === "function" ? require : undefined,
+);
 const loadTextSync = () => loadPiTui().Text;
 
 const THEN_RUN_SCHEMA = Type.Optional(

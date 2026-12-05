@@ -16,6 +16,7 @@ import {
 import { isDaemonIdle, RuntimeError, SubagentClient } from "./client.ts";
 import type { RuntimePackage } from "./runtime-package.ts";
 import type { AgentInspection, SubagentViewer } from "../ui/viewer.ts";
+import type { subagentWidget as SubagentWidgetFn } from "../ui/widget.ts";
 import { activeAgents, cleanLabel as cleanName, isActiveAgent, type WidgetAgent } from "./agent-summary.ts";
 import type { AppearanceConfig } from "../../appearance/config.ts";
 import { requestEmbeddedPresentation } from "../../appearance/transcript/embedded.ts";
@@ -75,12 +76,19 @@ interface ReceiptProof extends Ticket {
 }
 const digest = (content: unknown) => createHash("sha256").update(JSON.stringify(content)).digest("hex");
 
+export interface SubagentTuiUi {
+  subagentWidget: typeof SubagentWidgetFn;
+  WIDGET_FRAME_MS: number;
+  SubagentViewer: typeof SubagentViewer;
+}
+
 /** Owns one frontend lease. The daemon remains the sole owner of agents and runs. */
 export class SubagentSession {
   private readonly pi: ExtensionAPI;
   private readonly runtime: RuntimePackage;
   private readonly agentDir: string;
   private readonly readAppearance: () => AppearanceConfig;
+  private readonly tuiUi?: SubagentTuiUi;
   private readonly client: SubagentClient;
   private readonly watchAbort = new AbortController();
   private watching?: Promise<void>;
@@ -150,11 +158,13 @@ export class SubagentSession {
     agentDir: string,
     /** Re-reads appearance preferences on demand; the entry owns config IO. */
     readAppearance: () => AppearanceConfig,
+    tuiUi?: SubagentTuiUi,
   ) {
     this.pi = pi;
     this.runtime = runtime;
     this.agentDir = agentDir;
     this.readAppearance = readAppearance;
+    this.tuiUi = tuiUi;
     this.ctx = ctx;
     this.sessionId = ctx.sessionManager.getSessionId();
     const binding = [...readHistoryEntries(ctx.sessionManager, "branch", entry => entry.type === "custom"
@@ -225,7 +235,7 @@ export class SubagentSession {
       return;
     }
     const animate = this.readAppearance().working.animation && process.env.NO_COLOR === undefined;
-    void import("../ui/widget.ts").then(({ subagentWidget, WIDGET_FRAME_MS }) => {
+    const installWidget = ({ subagentWidget, WIDGET_FRAME_MS }: Pick<SubagentTuiUi, "subagentWidget" | "WIDGET_FRAME_MS">) => {
       if (!this.valid() || this.ctx.mode !== "tui" || this.widgetTimer || !activeAgents(this.agents).length) return;
       this.ctx.ui.setWidget(
         "metis-subagents",
@@ -245,7 +255,12 @@ export class SubagentSession {
       // Keep elapsed time current when motion is disabled.
       this.widgetTimer = setInterval(() => this.widgetRefresh?.(), animate ? WIDGET_FRAME_MS : 1000);
       this.widgetTimer.unref();
-    });
+    };
+    if (this.tuiUi) {
+      installWidget(this.tuiUi);
+    } else {
+      void import("../ui/widget.ts").then(installWidget);
+    }
   }
   private async openViewer(agentId: string, saved?: WidgetAgent) {
     if (!this.valid()) return;
@@ -262,10 +277,8 @@ export class SubagentSession {
     this.viewerAbort = abort;
     let viewer: SubagentViewer | undefined;
     try {
-      const [{ SubagentViewer: ViewerClass }, presentation] = await Promise.all([
-        import("../ui/viewer.ts"),
-        Promise.resolve(requestEmbeddedPresentation(this.pi.events)),
-      ]);
+      const ViewerClass = this.tuiUi?.SubagentViewer ?? (await import("../ui/viewer.ts")).SubagentViewer;
+      const presentation = requestEmbeddedPresentation(this.pi.events);
       if (!this.valid() || abort.signal.aborted) return;
       await this.ctx.ui.custom<undefined>(
         (tui, theme, keys, done) =>

@@ -219,7 +219,10 @@ export function createBootPrompter(ctx: HostBootstrapContext) {
 	};
 }
 
-function adaptSessionManager(getSm: () => PiSessionManagerLike): HeadlessSessionAdapter["sessionManager"] {
+function adaptSessionManager(
+	getSm: () => PiSessionManagerLike,
+	resolveLiveId?: (entry: PiEntryAppendedEvent["entry"]) => string | undefined,
+): HeadlessSessionAdapter["sessionManager"] {
 	return {
 		getSessionId: () => getSm().getSessionId(),
 		getLeafId: () => getSm().getLeafId(),
@@ -237,11 +240,13 @@ function adaptSessionManager(getSm: () => PiSessionManagerLike): HeadlessSession
 			const sm = getSm();
 			if (!sm.onEntryAppended) return () => {};
 			return sm.onEntryAppended((ev) => {
+				const liveId = resolveLiveId?.(ev.entry);
 				listener({
 					entryId: ev.entry.id,
 					parentId: ev.entry.parentId ?? null,
 					entryType: ev.entry.type,
 					durability: ev.durability,
+					...(liveId !== undefined ? { liveId } : {}),
 					message: ev.entry.message,
 				});
 			});
@@ -316,6 +321,32 @@ export function adaptRuntimeToAdapter(
 ): HeadlessSessionAdapter {
 	const currentSession = () => runtime.session;
 	let currentRunId: string | undefined;
+	let assistantMsgSeq = 0;
+	let currentAssistantLiveId: string | undefined;
+	const pendingAssistantLiveIds: string[] = [];
+	const allocateAssistantLiveId = (): string => {
+		currentRunId = currentRunId ?? `run-${randomUUID().slice(0, 8)}`;
+		assistantMsgSeq += 1;
+		const liveId = `${currentRunId}:msg:${assistantMsgSeq}`;
+		currentAssistantLiveId = liveId;
+		pendingAssistantLiveIds.push(liveId);
+		return liveId;
+	};
+	const resolveLiveId = (entry: PiEntryAppendedEvent["entry"]): string | undefined => {
+		if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") return undefined;
+		const msg = entry.message as { role?: unknown; toolCallId?: unknown };
+		if (msg.role === "assistant") {
+			const liveId = pendingAssistantLiveIds.shift();
+			if (liveId && currentAssistantLiveId === liveId) {
+				currentAssistantLiveId = undefined;
+			}
+			return liveId;
+		}
+		if (msg.role === "toolResult" && typeof msg.toolCallId === "string" && msg.toolCallId.length > 0) {
+			return msg.toolCallId;
+		}
+		return undefined;
+	};
 	const boundSessions = new WeakSet<PiAgentSessionLike>();
 	const listeners = new Set<(event: HeadlessSessionEvent) => void>();
 	const emitEvent = (event: HeadlessSessionEvent) => {
@@ -333,7 +364,7 @@ export function adaptRuntimeToAdapter(
 	};
 
 	return {
-		sessionManager: adaptSessionManager(() => currentSession().sessionManager),
+		sessionManager: adaptSessionManager(() => currentSession().sessionManager, resolveLiveId),
 		get hasModel() {
 			return Boolean(currentSession().model);
 		},
@@ -347,15 +378,26 @@ export function adaptRuntimeToAdapter(
 				const type = String(ev.type ?? "");
 				if (type === "agent_start") {
 					currentRunId = currentRunId ?? `run-${randomUUID().slice(0, 8)}`;
+					assistantMsgSeq = 0;
+					currentAssistantLiveId = undefined;
+					pendingAssistantLiveIds.length = 0;
 					listener({ type: "agent_start", runId: currentRunId });
+				} else if (type === "message_start") {
+					const msg = ev.message as { role?: unknown } | undefined;
+					if (msg?.role === "assistant") {
+						const liveId = allocateAssistantLiveId();
+						listener({ type: "message_start", runId: currentRunId, liveId, role: "assistant" });
+					}
 				} else if (type === "message_update") {
 					const ame = ev.assistantMessageEvent as
 						| { type?: string; delta?: string; contentIndex?: number }
 						| undefined;
 					if (ame && (ame.type === "text_delta" || ame.type === "thinking_delta") && typeof ame.delta === "string") {
+						const liveId = currentAssistantLiveId ?? allocateAssistantLiveId();
 						listener({
 							type: "message_update",
 							runId: currentRunId,
+							liveId,
 							partId: String(ame.contentIndex ?? 0),
 							blockKind: ame.type === "thinking_delta" ? "thinking" : "text",
 							delta: ame.delta,
@@ -394,6 +436,9 @@ export function adaptRuntimeToAdapter(
 				} else if (type === "agent_end") {
 					const settledRunId = currentRunId;
 					currentRunId = undefined;
+					assistantMsgSeq = 0;
+					currentAssistantLiveId = undefined;
+					pendingAssistantLiveIds.length = 0;
 					listener({
 						type: "agent_settled",
 						runId: settledRunId,

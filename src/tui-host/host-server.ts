@@ -82,6 +82,7 @@ export interface SessionAppendNotification {
 
 export type HeadlessSessionEvent =
 	| { type: "agent_start"; runId?: string }
+	| { type: "message_start"; runId?: string; liveId?: string; role?: string }
 	| {
 			type: "message_update";
 			runId?: string;
@@ -220,6 +221,8 @@ export class NativeHostServer {
 	private bootstrapStarted = false;
 	private readonly ackedSeqByLane = new Map<Lane, number>();
 	private activeRunId: string | undefined;
+	private activeRunAssistantSeq = 0;
+	private currentAssistantLiveId: string | undefined;
 	private activeRunTurns = 0;
 	private activeRunMessages = 0;
 	private activeRunToolResults = 0;
@@ -277,7 +280,7 @@ export class NativeHostServer {
 			getSessionEpoch: () => this.sessionEpoch,
 			setWorking: (visible, message, hiddenThinkingLabel) =>
 				this.uiController.setWorkingState(visible, message, hiddenThinkingLabel),
-			emitStreamStarted: (payload) => this.emit("data", "run.started", payload),
+			emitStreamStarted: (payload) => this.emit("control", "run.started", payload),
 			emitBlockDelta: (payload) => this.emit("data", "block.delta", payload),
 			emitToolStarted: (payload) => this.emit("data", "tool.started", payload),
 			emitToolPreview: (payload) => this.emit("data", "tool.preview", payload),
@@ -664,22 +667,32 @@ export class NativeHostServer {
 		switch (event.type) {
 			case "agent_start": {
 				this.activeRunId = event.runId ?? `run-${randomUUID()}`;
+				this.activeRunAssistantSeq = 0;
+				this.currentAssistantLiveId = undefined;
 				this.activeRunTurns = 0;
 				this.activeRunMessages = 0;
 				this.activeRunToolResults = 0;
 				this.partByteOffsets.clear();
-				this.emit("data", "run.started", {
+				this.emit("control", "run.started", {
 					runId: this.activeRunId,
 					sessionId: this.session.sessionManager.getSessionId(),
 					streamKind: "main",
 				});
 				return;
 			}
+			case "message_start": {
+				if (event.role === "assistant") {
+					const runId = event.runId ?? this.activeRunId ?? "run-unknown";
+					this.activeRunAssistantSeq += 1;
+					this.currentAssistantLiveId = event.liveId ?? `${runId}:msg:${this.activeRunAssistantSeq}`;
+				}
+				return;
+			}
 			case "message_update": {
 				const delta = event.delta ?? event.assistantMessageEvent?.delta;
 				if (!delta) return;
 				const runId = event.runId ?? this.activeRunId ?? "run-unknown";
-				const liveId = event.liveId ?? `${runId}:msg`;
+				const liveId = event.liveId ?? this.currentAssistantLiveId ?? `${runId}:msg:1`;
 				const partId = event.partId ?? String(event.assistantMessageEvent?.contentIndex ?? 0);
 				const blockKind = event.blockKind ?? event.assistantMessageEvent?.type ?? "text";
 				const offset = this.partByteOffsets.nextOffset(liveId, partId, delta);

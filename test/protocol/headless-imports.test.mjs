@@ -573,7 +573,7 @@ process.on("exit", () => {
 	const child = spawn(
 		process.execPath,
 		[
-			`--import=${preloadFile}`,
+			`--import=${pathToFileURL(preloadFile).href}`,
 			hostBundle,
 			process.platform === "win32" ? "--pipe" : "--socket",
 			endpoint,

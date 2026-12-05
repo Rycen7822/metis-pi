@@ -35,6 +35,7 @@ const APPEARANCE_EVENTS = [
 const loadTuiEntryMod = lazyRequireSync<{ default: (pi: AppearanceAPI) => void }>(
 	import.meta.url,
 	"../src/appearance/tui-entry.ts",
+	typeof require === "function" ? require : undefined,
 );
 
 let cachedAppearanceVersion: string | undefined;

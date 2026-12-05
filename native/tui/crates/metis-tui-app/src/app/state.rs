@@ -76,6 +76,8 @@ pub struct AppState {
     started_at: Instant,
     pending_prompt: Option<(String, String, Vec<PastedImageFile>)>,
     pending_search: Option<PendingSearchQuery>,
+    btw_stream_buf: String,
+    btw_stream_row_count: usize,
     req_seq: u64,
 }
 
@@ -113,6 +115,8 @@ impl AppState {
             started_at: Instant::now(),
             pending_prompt: None,
             pending_search: None,
+            btw_stream_buf: String::new(),
+            btw_stream_row_count: 0,
             req_seq: 1,
         }
     }
@@ -403,6 +407,12 @@ impl AppState {
                     if patch.view_id == "bg_shell" {
                         panels::apply_bg_shell_state(&mut self.store.bg_shell, &patch.patch);
                     } else if self.modals.overlays.iter().any(|v| v.view_id == patch.view_id) {
+                        if patch.view_id == "btw"
+                            && patch.patch.get("busy").and_then(|v| v.as_bool()) == Some(false)
+                        {
+                            self.btw_stream_buf.clear();
+                            self.btw_stream_row_count = 0;
+                        }
                         self.modals.patch_overlay(patch, &self.theme);
                     } else if patch.patch.get("sessions").is_some() {
                         panels::apply_bg_shell_state(&mut self.store.bg_shell, &patch.patch);
@@ -414,6 +424,10 @@ impl AppState {
                         self.store.bg_shell.active_session_id = None;
                         self.store.bg_shell.folded = true;
                     } else {
+                        if close.view_id == "btw" {
+                            self.btw_stream_buf.clear();
+                            self.btw_stream_row_count = 0;
+                        }
                         self.modals.close_overlay(&close.view_id);
                     }
                 }
@@ -488,6 +502,9 @@ impl AppState {
                 StoreEffect::HandleTreeChildren(res) => {
                     commands::handle_tree_children(self, res);
                 }
+                StoreEffect::BtwStreamUpdate { delta, status, clear } => {
+                    self.apply_btw_stream_update(delta, status, clear);
+                }
                 StoreEffect::RefreshGitChanges => {
                     cmds.push(AppCommand::RefreshGitChanges);
                 }
@@ -509,8 +526,57 @@ impl AppState {
         self.pending_prompt = None;
         self.pending_ops.clear();
         self.active_bash_entry_id = None;
+        self.btw_stream_buf.clear();
+        self.btw_stream_row_count = 0;
         self.modals.clear_on_disconnect();
         self.store.mark_disconnected(reason, diagnostics);
+    }
+
+    fn apply_btw_stream_update(&mut self, delta: Option<String>, status: Option<String>, clear: bool) {
+        if clear {
+            self.btw_stream_buf.clear();
+            self.btw_stream_row_count = 0;
+            return;
+        }
+        let Some(overlay) = self
+            .modals
+            .overlays
+            .iter_mut()
+            .rev()
+            .find(|ov| matches!(ov.panel, ActiveMetisPanel::Btw(_)))
+        else {
+            return;
+        };
+        let ActiveMetisPanel::Btw(btw) = &mut overlay.panel else {
+            return;
+        };
+        if let Some(st) = status {
+            btw.status = st;
+        }
+        if let Some(chunk) = delta {
+            self.btw_stream_buf.push_str(&chunk);
+            if self.btw_stream_row_count == 0
+                && btw.rows.last().is_some_and(|r| r.plain_text() == "…")
+            {
+                btw.rows.pop();
+            } else if self.btw_stream_row_count > 0 {
+                let keep = btw.rows.len().saturating_sub(self.btw_stream_row_count);
+                btw.rows.truncate(keep);
+            }
+            let style = self.theme.fg(metis_tui_render::ThemeToken::Text);
+            let mut count = 0usize;
+            for line in self.btw_stream_buf.split('\n') {
+                btw.rows.push(StyledRow::from_parts(
+                    vec![(
+                        metis_tui_render::StyledSpan::new(line, style),
+                        metis_tui_render::CopySpanKind::Literal(line.to_string()),
+                    )],
+                    metis_tui_render::RowBreakKind::HardNewline,
+                ));
+                count += 1;
+            }
+            self.btw_stream_row_count = count;
+        }
     }
 
     pub fn handle_resize(&mut self) -> Vec<AppCommand> {

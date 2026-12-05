@@ -50,8 +50,13 @@ import { lazyRequireSync } from "../lazy-extension.ts";
 const loadGoalPiTuiSync = lazyRequireSync<Pick<typeof import("@earendil-works/pi-tui"), "Text" | "matchesKey">>(
   import.meta.url,
   "@earendil-works/pi-tui",
+  typeof require === "function" ? require : undefined,
 );
-const loadGoalView = lazyRequireSync<typeof import("./view.ts")>(import.meta.url, "./view.ts");
+const loadGoalView = lazyRequireSync<typeof import("./view.ts")>(
+  import.meta.url,
+  "./view.ts",
+  typeof require === "function" ? require : undefined,
+);
 const loadClickableJudgeSummarySync = () => loadGoalView().ClickableJudgeSummary;
 
 const STATE_TYPE = "goal";

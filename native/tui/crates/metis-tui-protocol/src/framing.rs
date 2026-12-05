@@ -170,7 +170,7 @@ impl WireDecoder {
     fn consume_json_chunk(
         &mut self,
         remaining: &[u8],
-        frames: &mut Vec<WireFrame>,
+        frames: &mut Vec<(WireFrame, usize)>,
     ) -> Result<usize, FrameError> {
         if let Some(nl) = remaining.iter().position(|&b| b == b'\n') {
             let total_line_len = self.buf.len() + nl;
@@ -188,7 +188,7 @@ impl WireDecoder {
                 let line = std::mem::take(&mut self.buf);
                 decode_json_line(&line, self.max_line_bytes)?
             };
-            frames.push(WireFrame::Json(Box::new(env)));
+            frames.push((WireFrame::Json(Box::new(env)), total_line_len + 1));
             return Ok(nl + 1);
         }
         let next_len = self.buf.len() + remaining.len();
@@ -206,6 +206,11 @@ impl WireDecoder {
     /// Pushes bytes and decodes all complete frames currently available.
     /// Rejects oversized lines or binary headers immediately before full buffering.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<WireFrame>, FrameError> {
+        self.push_with_sizes(chunk)
+            .map(|frames| frames.into_iter().map(|(frame, _)| frame).collect())
+    }
+
+    pub fn push_with_sizes(&mut self, chunk: &[u8]) -> Result<Vec<(WireFrame, usize)>, FrameError> {
         let mut frames = Vec::new();
         let mut cursor = 0usize;
         while cursor < chunk.len() {
@@ -253,7 +258,7 @@ impl WireDecoder {
                     let kind = BinaryBlobKind::from_byte(self.buf[5]);
                     let payload = self.buf[MULTIPLEX_BINARY_PREFIX_BYTES..total].to_vec();
                     self.buf.drain(..total);
-                    frames.push(WireFrame::Binary(BinaryFrame { kind, payload }));
+                    frames.push((WireFrame::Binary(BinaryFrame { kind, payload }), total));
                 }
             }
         }
