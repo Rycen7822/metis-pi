@@ -599,7 +599,7 @@ impl StreamingMarkdown {
                     break;
                 }
                 let next_start = blocks[idx + 1].start;
-                if next_start == 0 || prepared_tail.as_bytes()[next_start - 1] != b'\n' {
+                if !has_blank_line_before(prepared_tail, next_start) {
                     break;
                 }
                 commit_count = idx + 1;
@@ -719,6 +719,18 @@ impl StreamingMarkdown {
     }
 }
 
+fn has_blank_line_before(src: &str, offset: usize) -> bool {
+    let bytes = src.as_bytes();
+    if offset < 2 || offset > bytes.len() || bytes[offset - 1] != b'\n' {
+        return false;
+    }
+    let mut pos = offset - 1;
+    while pos > 0 && (bytes[pos - 1] == b' ' || bytes[pos - 1] == b'\t') {
+        pos -= 1;
+    }
+    pos > 0 && bytes[pos - 1] == b'\n'
+}
+
 fn may_contain_link_ref_def(src: &str) -> bool {
     if !src.contains("]:") {
         return false;
@@ -726,12 +738,8 @@ fn may_contain_link_ref_def(src: &str) -> bool {
     let mut tracker = FenceTracker::new();
     for segment in src.split_inclusive('\n') {
         let line = segment.strip_suffix('\n').unwrap_or(segment);
-        if tracker.kind() == FenceKind::Outside {
-            let unquoted = strip_blockquote_prefix(line);
-            let trimmed = unquoted.trim_start_matches(' ');
-            if trimmed.starts_with('[') && trimmed.contains("]:") {
-                return true;
-            }
+        if tracker.kind() == FenceKind::Outside && line.contains("]:") {
+            return true;
         }
         tracker.advance(line);
     }
@@ -2025,5 +2033,33 @@ mod tests {
         let r_narrow = md.render(doc_edited, 20, &theme, &hooks, true);
         let mut fresh_narrow = StreamingMarkdown::default();
         assert_eq!(r_narrow, fresh_narrow.render(doc_edited, 20, &theme, &hooks, true));
+    }
+
+    #[test]
+    fn incremental_streaming_preserves_non_blank_continuations_and_link_defs() {
+        let theme = Theme::metis_default();
+        let hooks = NoopMarkdownHooks;
+        let cases = [
+            "> a\n--",
+            "- a\n\n  b\n---- c",
+            "- [r]: https://a.b\n---- [",
+            "foo\n---",
+            "[foo\nbar]: https://example.com\n\n[foo\nbar]",
+            "See [foo\nbar].\n\nMiddle block.\n\n[foo\nbar]: https://example.com\n",
+        ];
+
+        for doc in cases {
+            let mut inc = StreamingMarkdown::default();
+            for (i, ch) in doc.char_indices() {
+                let end = i + ch.len_utf8();
+                let prefix = &doc[..end];
+                let inc_rows = inc.render(prefix, 48, &theme, &hooks, false);
+                let fresh_rows = StreamingMarkdown::default().render(prefix, 48, &theme, &hooks, false);
+                assert_eq!(inc_rows, fresh_rows, "mismatch for {doc:?} at len={end}");
+            }
+            let inc_final = inc.render(doc, 48, &theme, &hooks, true);
+            let fresh_final = StreamingMarkdown::default().render(doc, 48, &theme, &hooks, true);
+            assert_eq!(inc_final, fresh_final, "final mismatch for {doc:?}");
+        }
     }
 }
