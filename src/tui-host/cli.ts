@@ -46,6 +46,7 @@ interface PiSessionManagerLike {
 	getEntryMetadata(id: string): unknown;
 	getEntriesMetadata(): unknown[];
 	getBranchMetadata(fromId?: string | null): unknown[];
+	getActiveWindowBranch?(fromId?: string): { path: unknown[]; stoppedAtHotTail: boolean };
 	getRawLineByteLength?(id: string): number | undefined;
 	readRawLineSlice?(
 		id: string,
@@ -551,6 +552,7 @@ function adaptSessionManager(
 		getEntryMetadata: (id) => getSm().getEntryMetadata(id) as never,
 		getEntriesMetadata: () => getSm().getEntriesMetadata() as never,
 		getBranchMetadata: (fromId) => getSm().getBranchMetadata(fromId) as never,
+		getActiveWindowBranch: (fromId) => getSm().getActiveWindowBranch?.(fromId ?? undefined) as never,
 		getRawLineByteLength: (id) => getSm().getRawLineByteLength?.(id),
 		readRawLineSlice: (id, off, max) => getSm().readRawLineSlice?.(id, off, max),
 		getEntryForScan: (id) => getSm().getEntryForScan?.(id) as never,

@@ -19,7 +19,16 @@ function isConfigured(): boolean {
 }
 
 function hasBranchState(ctx: ExtensionContext): boolean {
-  const sm = ctx.sessionManager;
+  const sm = ctx.sessionManager as ExtensionContext["sessionManager"] & {
+    hasCustomType?: (customType: string) => boolean;
+    getBranchCustomMetadata?: (customType: string) => readonly unknown[];
+  };
+  if (typeof sm.hasCustomType === "function") {
+    if (!sm.hasCustomType(DYNAMIC_AGENTS_STATE)) return false;
+    if (typeof sm.getBranchCustomMetadata === "function") {
+      return sm.getBranchCustomMetadata(DYNAMIC_AGENTS_STATE).length > 0;
+    }
+  }
   if (typeof sm.getLeafId === "function" && typeof sm.getEntryMetadata === "function") {
     for (const entry of reverseBranchEntryReferences(sm)) {
       if (entry.type === "custom" && entry.customType === DYNAMIC_AGENTS_STATE) return true;

@@ -475,9 +475,18 @@ const preserveImportMetaUrlPlugin = {
       const full = path.resolve(args.path);
       if (!full.startsWith(root) || full.startsWith(outDir)) return undefined;
       let src = readFileSync(full, "utf8");
-      if (!src.includes("import.meta.url")) return undefined;
-      const relFromOutDir = path.relative(outDir, full).replaceAll("\\", "/");
-      src = src.replaceAll("import.meta.url", `(new URL(${JSON.stringify(relFromOutDir)}, import.meta.url).href)`);
+      const hasMetaUrl = src.includes("import.meta.url");
+      const hasTypeofRequire = src.includes('typeof require === "function"');
+      if (!hasMetaUrl && !hasTypeofRequire) return undefined;
+      if (hasMetaUrl) {
+        const relFromOutDir = path.relative(outDir, full).replaceAll("\\", "/");
+        src = src.replaceAll("import.meta.url", `(new URL(${JSON.stringify(relFromOutDir)}, import.meta.url).href)`);
+      }
+      if (hasTypeofRequire) {
+        src = src
+          .replaceAll('typeof require === "function" ? require : undefined', "undefined")
+          .replaceAll('typeof require === "function" ? require : createRequire(', "createRequire(");
+      }
       const ext = path.extname(full);
       const loader = ext === ".ts" || ext === ".mts" ? "ts" : ext === ".tsx" ? "tsx" : "js";
       return { contents: src, loader, resolveDir: path.dirname(full) };
@@ -514,9 +523,6 @@ const externalPrebuiltPlugin = {
 
 const result = await build({
   absWorkingDir: root,
-  banner: {
-    js: 'import { createRequire as __metisExtRequire } from "node:module"; const require = __metisExtRequire(import.meta.url);',
-  },
   bundle: true,
   entryPoints: { "metis-extensions": "virtual:metis-extensions-entry" },
   external: [...new Set(externalDeps)],

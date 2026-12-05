@@ -86,10 +86,20 @@ export function cacheHitRate(rec: UsageRecord | undefined): number | null {
   return (rec.cacheRead / denominator) * 100;
 }
 
+export interface IndexedUsageRollup {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cost?: number;
+}
+
 export class UsageLedger {
   #confirmed = new Map<string, UsageRecord>();
   /** Corrections preserve insertion order: an older request stays older. */
   #lastKey: string | undefined;
+  #baseTotals: UsageRecord = { ...ZERO };
+  #baseLastRecord: UsageRecord | undefined;
   #totals: UsageRecord = { ...ZERO };
   #totalsDirty = false;
   #costCount = 0;
@@ -130,8 +140,8 @@ export class UsageLedger {
   /** Return a copy of running totals in O(1); only recomputes after a cost correction. */
   totals(): UsageRecord {
     if (this.#totalsDirty) {
-      const next: UsageRecord = { ...ZERO };
-      let costCount = 0;
+      const next: UsageRecord = { ...this.#baseTotals };
+      let costCount = next.costTotal !== undefined ? 1 : 0;
       for (const rec of this.#confirmed.values()) {
         addInto(next, rec);
         if (rec.costTotal !== undefined) costCount += 1;
@@ -145,13 +155,53 @@ export class UsageLedger {
 
   /** Cache rate of the most recent request; unknown for an empty session. */
   cacheRateLast(): number | null {
-    return cacheHitRate(this.#lastKey === undefined ? undefined : this.#confirmed.get(this.#lastKey));
+    const rec = this.#lastKey === undefined ? this.#baseLastRecord : this.#confirmed.get(this.#lastKey);
+    return cacheHitRate(rec);
+  }
+
+  /** Seed totals in O(1) from a precomputed index rollup plus post-index tail entries. */
+  rebuildFromRollup(rollup: IndexedUsageRollup, postIndexEntries: unknown[], hotTailEntries?: unknown[]): void {
+    this.reset();
+    const base: UsageRecord = {
+      input: amount(rollup.input) ?? 0,
+      output: amount(rollup.output) ?? 0,
+      cacheRead: amount(rollup.cacheRead) ?? 0,
+      cacheWrite: amount(rollup.cacheWrite) ?? 0,
+      costTotal: typeof rollup.cost === "number" && Number.isFinite(rollup.cost) && rollup.cost > 0 ? rollup.cost : undefined,
+    };
+    this.#baseTotals = base;
+    this.#totals = { ...base };
+    this.#costCount = base.costTotal !== undefined ? 1 : 0;
+    if (Array.isArray(hotTailEntries)) {
+      for (let i = hotTailEntries.length - 1; i >= 0; i--) {
+        const entry = hotTailEntries[i];
+        if (!entry || typeof entry !== "object") continue;
+        const record = entry as Record<string, unknown>;
+        let raw: RawUsage | undefined;
+        if (record.type === "compaction" || record.type === "branch_summary") {
+          raw = record.usage as RawUsage | undefined;
+        } else if (record.type === "message") {
+          const msg = record.message as Record<string, unknown> | undefined;
+          if (msg?.role === "assistant") raw = msg.usage as RawUsage | undefined;
+        }
+        const rec = toUsageRecord(raw);
+        if (rec) {
+          this.#baseLastRecord = rec;
+          break;
+        }
+      }
+    }
+    this.#ingestEntries(postIndexEntries);
   }
 
   /** Rebuild from session entries (init/resume/tree/compact). Idempotent with
    * live confirmations through the shared key space. */
   rebuild(entries: unknown[]): void {
     this.reset();
+    this.#ingestEntries(entries);
+  }
+
+  #ingestEntries(entries: unknown[]): void {
     for (const entry of entries) {
       if (!entry || typeof entry !== "object") continue;
       const record = entry as Record<string, unknown>;
@@ -171,6 +221,8 @@ export class UsageLedger {
   reset(): void {
     this.#confirmed.clear();
     this.#lastKey = undefined;
+    this.#baseTotals = { ...ZERO };
+    this.#baseLastRecord = undefined;
     this.#totals = { ...ZERO };
     this.#totalsDirty = false;
     this.#costCount = 0;

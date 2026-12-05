@@ -92,6 +92,29 @@ export interface SubagentTuiUi {
 }
 
 /** Owns one frontend lease. The daemon remains the sole owner of agents and runs. */
+function readBranchCustomEntries(
+  manager: ExtensionContext["sessionManager"],
+  customType: string,
+): SessionEntry[] {
+  const sm = manager as ExtensionContext["sessionManager"] & {
+    hasCustomType?: (type: string) => boolean;
+    getBranchCustomMetadata?: (type: string) => readonly { id: string }[];
+  };
+  if (typeof sm.hasCustomType === "function") {
+    if (!sm.hasCustomType(customType)) return [];
+    if (typeof sm.getBranchCustomMetadata === "function") {
+      const refs = sm.getBranchCustomMetadata(customType);
+      const out: SessionEntry[] = [];
+      for (const ref of refs) {
+        const entry = manager.getEntry(ref.id);
+        if (entry) out.push(entry);
+      }
+      return out;
+    }
+  }
+  return [...readHistoryEntries(manager, "branch", (entry) => entry.type === "custom" && entry.customType === customType)];
+}
+
 export class SubagentSession {
   private readonly pi: ExtensionAPI;
   private readonly runtime: RuntimePackage;
@@ -199,13 +222,12 @@ export class SubagentSession {
     this.tuiUi = tuiUi;
     this.ctx = ctx;
     this.sessionId = ctx.sessionManager.getSessionId();
-    const binding = [...readHistoryEntries(ctx.sessionManager, "branch", entry => entry.type === "custom"
-      && entry.customType === BINDING)].findLast(
-        (entry) =>
-          entry.type === "custom" &&
-          entry.customType === BINDING &&
-          (entry.data as { sessionId?: string })?.sessionId === this.sessionId,
-      );
+    const binding = readBranchCustomEntries(ctx.sessionManager, BINDING).findLast(
+      (entry) =>
+        entry.type === "custom" &&
+        entry.customType === BINDING &&
+        (entry.data as { sessionId?: string })?.sessionId === this.sessionId,
+    );
     const scope = binding?.type === "custom" ? (binding.data as { scope: string }).scope : undefined;
     this.client = new SubagentClient(runtime, ctx, agentDir, scope, (scope) => {
       if (!this.closed) pi.appendEntry(BINDING, { sessionId: this.sessionId, scope });
@@ -676,14 +698,13 @@ export class SubagentSession {
         extra = { project_trust: await this.trust(agent.cwd) };
       }
       if (mutation) {
-        const saved = [...readHistoryEntries(ctx.sessionManager, "branch", entry => entry.type === "custom"
-          && entry.customType === OPERATION)].findLast(
-            (entry) =>
-              entry.type === "custom" &&
-              entry.customType === OPERATION &&
-              (entry.data as { sessionId?: string; key?: unknown })?.sessionId === this.sessionId &&
-              (entry.data as { key?: unknown }).key === params.request_id,
-          );
+        const saved = readBranchCustomEntries(ctx.sessionManager, OPERATION).findLast(
+          (entry) =>
+            entry.type === "custom" &&
+            entry.customType === OPERATION &&
+            (entry.data as { sessionId?: string; key?: unknown })?.sessionId === this.sessionId &&
+            (entry.data as { key?: unknown }).key === params.request_id,
+        );
         const input = {
           name,
           args: Object.fromEntries(

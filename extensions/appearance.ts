@@ -201,6 +201,25 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 							const ep = typeof sm.getBranchViewEpoch === "function" ? String((sm.getBranchViewEpoch as () => number)()) : "0";
 							return `${sid}\0${leaf}\0${gen}\0${ep}`;
 						},
+						getSessionUsageRollup:
+							typeof sm.getIndexedRollup === "function" && typeof sm.getPostIndexMetadata === "function"
+								? () => {
+										const rollup = (sm.getIndexedRollup as () => {
+											input: number;
+											output: number;
+											cacheRead: number;
+											cacheWrite: number;
+											cost?: number;
+										} | undefined)();
+										if (!rollup) return undefined;
+										const postIndexEntries = (sm.getPostIndexMetadata as () => unknown[])();
+										const hotTailEntries =
+											typeof sm.getHotTailMetadata === "function"
+												? (sm.getHotTailMetadata as () => unknown[])()
+												: undefined;
+										return { rollup, postIndexEntries, hotTailEntries };
+									}
+								: undefined,
 						getSessionEntries:
 							typeof sm.getEntriesMetadata === "function"
 								? () => (sm.getEntriesMetadata as () => unknown[])()

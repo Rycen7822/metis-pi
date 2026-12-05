@@ -64,6 +64,7 @@ test("package.json pi.extensionBundle is a physical file covering all 26 extensi
   const res = runIsolatedProbe<{
     relativePaths: string[];
     allFunctions: boolean;
+    preStartToolNames: string[];
     preHydrateTools: { name: string; exposure?: string; namespace?: string; hasParameters: boolean }[];
     prunerSync: { isPromise: boolean; count: number; stValues: string[] };
     neuralSync: { isPromise: boolean; count: number; hValues: string[] };
@@ -148,12 +149,7 @@ test("package.json pi.extensionBundle is a physical file covering all 26 extensi
       entry.factory(pi);
     }
 
-    const preHydrateTools = tools.map((t) => ({
-      name: t.name,
-      exposure: t.exposure,
-      namespace: t.namespace?.name,
-      hasParameters: Boolean(t.parameters && typeof t.parameters === "object"),
-    }));
+    const preStartToolNames = tools.map((t) => t.name);
 
     const prunerCmd = commands.get("pruner");
     const prunerAll = prunerCmd.getArgumentCompletions("");
@@ -165,6 +161,12 @@ test("package.json pi.extensionBundle is a physical file covering all 26 extensi
     const subAll = subCmd.getArgumentCompletions("");
 
     for (const fn of handlers.get("session_start") ?? []) await fn({ type: "session_start" }, ctx);
+    const preHydrateTools = tools.map((t) => ({
+      name: t.name,
+      exposure: t.exposure,
+      namespace: t.namespace?.name,
+      hasParameters: Boolean(t.parameters && typeof t.parameters === "object"),
+    }));
     for (const fn of handlers.get("context") ?? []) await fn({ messages: [] }, ctx);
     const condenseHydratedOnDisabledTurn = [...loadedUrls].some((u) => u.includes("tiktoken"));
 
@@ -174,6 +176,7 @@ test("package.json pi.extensionBundle is a physical file covering all 26 extensi
     return {
       relativePaths,
       allFunctions,
+      preStartToolNames,
       preHydrateTools,
       prunerSync: {
         isPromise: Boolean(prunerAll && typeof prunerAll.then === "function"),
@@ -199,6 +202,11 @@ test("package.json pi.extensionBundle is a physical file covering all 26 extensi
 
   assert.deepEqual(res.data.relativePaths, expected);
   assert.equal(res.data.allFunctions, true);
+  assert.equal(
+    res.data.preStartToolNames.includes("context_tree_query"),
+    false,
+    "condense must defer context_tree_query until session_start for external-owner detection",
+  );
   const preToolNames = new Set(res.data.preHydrateTools.map((tool) => tool.name));
   assert.equal(preToolNames.has("context_tree_query"), true);
   assert.equal(preToolNames.has("neural_search"), true);

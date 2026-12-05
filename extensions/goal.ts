@@ -132,21 +132,51 @@ class LazyClickableJudgeSummary implements Component {
   invalidate(): void {}
 }
 
+const GOAL_INDEX_CUSTOM_TYPES = [
+  ...GOAL_CUSTOM_ENTRY_TYPES,
+  ...GOAL_PROJECTED_MESSAGE_TYPES,
+  "goal-continuation",
+  "goal-status",
+  "goal-loop-steer",
+  "goal-openai-safety-recovery",
+];
+
+function refsHaveGoalHistory(refs: readonly { type: string; customType?: unknown }[]): boolean {
+  for (const ref of refs) {
+    if (ref.type === "custom" && typeof ref.customType === "string" && GOAL_CUSTOM_ENTRY_TYPES.has(ref.customType)) {
+      return true;
+    }
+    if (ref.type === "custom_message" && typeof ref.customType === "string" && ref.customType.startsWith("goal-")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function branchHasGoalHistory(ctx: ExtensionContext): boolean {
   try {
-    const refs = ctx.sessionManager.getBranchMetadata();
-    for (const ref of refs) {
-      if (ref.type === "custom" && typeof ref.customType === "string" && GOAL_CUSTOM_ENTRY_TYPES.has(ref.customType)) {
-        return true;
-      }
-      if (ref.type === "custom_message" && typeof ref.customType === "string" && ref.customType.startsWith("goal-")) {
-        return true;
+    const sm = ctx.sessionManager as ExtensionContext["sessionManager"] & {
+      getActiveWindowBranch?: () => { path: readonly { type: string; customType?: unknown }[]; stoppedAtHotTail: boolean };
+      hasCustomType?: (customType: string) => boolean;
+      getBranchCustomMetadata?: (customType: string) => readonly unknown[];
+    };
+    if (typeof sm.getActiveWindowBranch === "function") {
+      const win = sm.getActiveWindowBranch();
+      if (refsHaveGoalHistory(win.path)) return true;
+      if (!win.stoppedAtHotTail) return false;
+      if (typeof sm.hasCustomType === "function") {
+        if (!GOAL_INDEX_CUSTOM_TYPES.some((t) => sm.hasCustomType!(t))) return false;
+        if (typeof sm.getBranchCustomMetadata === "function") {
+          for (const t of GOAL_CUSTOM_ENTRY_TYPES) {
+            if (sm.hasCustomType(t) && sm.getBranchCustomMetadata(t).length > 0) return true;
+          }
+        }
       }
     }
+    return refsHaveGoalHistory(ctx.sessionManager.getBranchMetadata());
   } catch {
     return false;
   }
-  return false;
 }
 
 function filterProjectedMessages<T>(messages: T[]): T[] {

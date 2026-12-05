@@ -834,9 +834,12 @@ var HistoryViewService = class {
     let result;
     if (viewKind === "tree") {
       result = [...this.source.getEntriesMetadata()];
+    } else if (viewKind === "branch") {
+      result = [...this.source.getBranchMetadata(snapshotLeafId)];
     } else {
-      const branch = this.source.getBranchMetadata(snapshotLeafId);
-      result = viewKind === "branch" ? [...branch] : selectCompactionAwareBranch(branch);
+      const win = this.source.getActiveWindowBranch?.(snapshotLeafId ?? void 0);
+      const branch = win ? win.path : this.source.getBranchMetadata(snapshotLeafId);
+      result = selectCompactionAwareBranch(branch);
     }
     if (this.projectedCache.size >= 4) {
       const oldest = this.projectedCache.keys().next().value;
@@ -3850,6 +3853,7 @@ function adaptSessionManager(getSm, resolveLiveId) {
     getEntryMetadata: (id) => getSm().getEntryMetadata(id),
     getEntriesMetadata: () => getSm().getEntriesMetadata(),
     getBranchMetadata: (fromId) => getSm().getBranchMetadata(fromId),
+    getActiveWindowBranch: (fromId) => getSm().getActiveWindowBranch?.(fromId ?? void 0),
     getRawLineByteLength: (id) => getSm().getRawLineByteLength?.(id),
     readRawLineSlice: (id, off, max) => getSm().readRawLineSlice?.(id, off, max),
     getEntryForScan: (id) => getSm().getEntryForScan?.(id),

@@ -4,7 +4,14 @@ import {
 	type OutcomeVerdict,
 } from "../../appearance/activity/interaction-outcome.ts";
 import { UiMetrics, type ActivityPhase, type InteractionSnapshot } from "../../appearance/activity/ui-metrics.ts";
-import { UsageLedger, sanitizeUsage, usageKeyOf, type RawUsage, type UsageRecord } from "../../appearance/activity/usage-ledger.ts";
+import {
+	UsageLedger,
+	sanitizeUsage,
+	usageKeyOf,
+	type IndexedUsageRollup,
+	type RawUsage,
+	type UsageRecord,
+} from "../../appearance/activity/usage-ledger.ts";
 import { isCondenseContextUsage, METIS_EVENTS, type CondenseContextUsage } from "../../collaboration.ts";
 import { openAISafetyNotice, type OpenAISafetyMessage } from "../../openai-safety.ts";
 import type { MetisBridge, MetisBridgeHost } from "./types.ts";
@@ -85,6 +92,12 @@ export interface AppearanceEventBusLike {
 	on(channel: string, handler: (data: unknown) => void): () => void;
 }
 
+export interface AppearanceSessionUsageRollup {
+	rollup: IndexedUsageRollup;
+	postIndexEntries: unknown[];
+	hotTailEntries?: unknown[];
+}
+
 export interface AppearanceSessionContextLike {
 	appearanceVersion?: string;
 	sessionId?: string;
@@ -98,6 +111,7 @@ export interface AppearanceSessionContextLike {
 	thinkingLevel?: unknown;
 	getContextUsage?: () => unknown;
 	getContextUsageStamp?: () => string;
+	getSessionUsageRollup?: () => AppearanceSessionUsageRollup | undefined;
 	getSessionEntries?: () => unknown[];
 	getToolSource?: (toolName: string) => string | undefined;
 }
@@ -360,9 +374,14 @@ export class AppearanceMetricsBridge implements MetisBridge {
 	onSessionStart(ctx: AppearanceSessionContextLike): void {
 		this.resetEphemeralState();
 		this.context = ctx;
-		const entries = ctx.getSessionEntries?.();
-		if (Array.isArray(entries)) {
-			this.ledger.rebuild(entries);
+		const rollupData = ctx.getSessionUsageRollup?.();
+		if (rollupData) {
+			this.ledger.rebuildFromRollup(rollupData.rollup, rollupData.postIndexEntries, rollupData.hotTailEntries);
+		} else {
+			const entries = ctx.getSessionEntries?.();
+			if (Array.isArray(entries)) {
+				this.ledger.rebuild(entries);
+			}
 		}
 		this.publishTelemetry();
 	}
@@ -383,8 +402,17 @@ export class AppearanceMetricsBridge implements MetisBridge {
 		this.condenseTokens = undefined;
 		this.throughput = undefined;
 		this.cachedContextUsage = undefined;
-		const source = entries ?? this.context?.getSessionEntries?.();
-		if (Array.isArray(source)) this.ledger.rebuild(source);
+		if (Array.isArray(entries)) {
+			this.ledger.rebuild(entries);
+		} else {
+			const rollupData = this.context?.getSessionUsageRollup?.();
+			if (rollupData) {
+				this.ledger.rebuildFromRollup(rollupData.rollup, rollupData.postIndexEntries, rollupData.hotTailEntries);
+			} else {
+				const source = this.context?.getSessionEntries?.();
+				if (Array.isArray(source)) this.ledger.rebuild(source);
+			}
+		}
 		this.publishTelemetry();
 	}
 

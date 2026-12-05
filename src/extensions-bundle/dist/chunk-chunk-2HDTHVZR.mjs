@@ -1,2 +1,0 @@
-import { createRequire as __metisExtRequire } from "node:module"; const require = __metisExtRequire(import.meta.url);
-import{METIS_EVENTS}from"./chunk-chunk-RIBHWRKN.mjs";async function requestEmbeddedTranscript(events,sourceInfoFor){return requestEmbeddedPresentation(events)?.createTranscript(sourceInfoFor)}function requestEmbeddedPresentation(events){let result;return events.emit(METIS_EVENTS.embeddedTranscript,{accept:source=>{result??=source}}),result}export{requestEmbeddedTranscript,requestEmbeddedPresentation};

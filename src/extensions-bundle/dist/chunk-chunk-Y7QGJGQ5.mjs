@@ -1,0 +1,1 @@
+function commandChoices(source){return input=>{let prefix=input.trimStart();return(typeof source=="function"?source(prefix):source).filter(value=>value.startsWith(prefix)).map(value=>({value,label:value}))}}export{commandChoices};

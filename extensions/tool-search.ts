@@ -224,8 +224,16 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
       pendingKeepAllowed.clear();
       allowedPruned.clear();
       if (!ctx?.sessionManager) return;
-      const branch = ctx.sessionManager.getBranchMetadata();
-      const compactIdx = branch.findLastIndex(entry => entry.type === "compaction");
+      const sm = ctx.sessionManager as ExtensionContext["sessionManager"] & {
+        getActiveWindowBranch?: () => { path: BranchMetadata; stoppedAtHotTail: boolean };
+      };
+      const win = typeof sm.getActiveWindowBranch === "function" ? sm.getActiveWindowBranch() : undefined;
+      let branch = win ? win.path : ctx.sessionManager.getBranchMetadata();
+      let compactIdx = branch.findLastIndex(entry => entry.type === "compaction");
+      if (compactIdx < 0 && win?.stoppedAtHotTail) {
+        branch = ctx.sessionManager.getBranchMetadata();
+        compactIdx = branch.findLastIndex(entry => entry.type === "compaction");
+      }
       if (compactIdx < 0) return;
       const compactionId = branch[compactIdx]!.id;
       const found = findRetentionRecord(ctx.sessionManager, compactionId, branch);

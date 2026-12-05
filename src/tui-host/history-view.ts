@@ -38,6 +38,7 @@ export interface HistorySessionSource {
 	getEntryMetadata(id: string): HistoryEntryMetadata | undefined;
 	getEntriesMetadata(): readonly HistoryEntryMetadata[];
 	getBranchMetadata(fromId?: string | null): readonly HistoryEntryMetadata[];
+	getActiveWindowBranch?(fromId?: string | null): { path: readonly HistoryEntryMetadata[]; stoppedAtHotTail: boolean };
 	getEntryForScan(id: string): unknown;
 	getEntry(id: string): unknown;
 	getLabel?(id: string): string | undefined;
@@ -516,9 +517,12 @@ export class HistoryViewService {
 		let result: HistoryEntryMetadata[];
 		if (viewKind === "tree") {
 			result = [...this.source.getEntriesMetadata()];
+		} else if (viewKind === "branch") {
+			result = [...this.source.getBranchMetadata(snapshotLeafId)];
 		} else {
-			const branch = this.source.getBranchMetadata(snapshotLeafId);
-			result = viewKind === "branch" ? [...branch] : selectCompactionAwareBranch(branch);
+			const win = this.source.getActiveWindowBranch?.(snapshotLeafId ?? undefined);
+			const branch = win ? win.path : this.source.getBranchMetadata(snapshotLeafId);
+			result = selectCompactionAwareBranch(branch);
 		}
 		if (this.projectedCache.size >= 4) {
 			const oldest = this.projectedCache.keys().next().value;

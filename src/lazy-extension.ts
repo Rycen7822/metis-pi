@@ -88,11 +88,20 @@ function resolveEsmExportPath(metaUrl: string, specifier: string): string | unde
   return undefined;
 }
 
+function getHostModule<T>(specifier: string): T | undefined {
+  const hostMap = (globalThis as Record<symbol, Record<string, unknown> | undefined>)[
+    Symbol.for("pi.host-modules.v1")
+  ];
+  return hostMap?.[specifier] as T | undefined;
+}
+
 export function loadHostPackageSync<T>(
   metaUrl: string,
   specifier: string,
   hostRequire?: (id: string) => unknown,
 ): T {
+  const fromHost = getHostModule<T>(specifier);
+  if (fromHost !== undefined) return fromHost;
   const req = createRequire(metaUrl);
   try {
     return req(specifier) as T;
@@ -127,6 +136,11 @@ export function lazyRequireSync<T>(
   let cached: T | undefined;
   return () => {
     if (cached !== undefined) return cached;
+    const fromHost = getHostModule<T>(specifier);
+    if (fromHost !== undefined) {
+      cached = fromHost;
+      return cached;
+    }
     if (hostRequire) {
       try {
         cached = hostRequire(specifier) as T;

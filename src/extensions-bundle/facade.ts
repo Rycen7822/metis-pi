@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import {
   getAgentDir,
   type ExtensionAPI,
@@ -60,11 +61,14 @@ export interface LazyFacadeStartInfo {
   event: unknown;
   ctx: ExtensionContext;
   ensureHydrated: () => Promise<void>;
+  registerFacadeTools: () => void;
 }
 
 export interface LazyFacadeOptions {
-  onLightSessionStart?: (info: LazyFacadeStartInfo) => void;
+  deferToolsUntilSessionStart?: boolean;
+  onLightSessionStart?: (info: LazyFacadeStartInfo) => void | Promise<void>;
   shouldHydrateOnEvent?: (info: LazyFacadeEventInfo) => boolean;
+  handleUnhydratedEvent?: (info: LazyFacadeEventInfo & { pi: ExtensionAPI }) => unknown;
 }
 
 type DynamicExtensionModule = { default: ExtensionFactory };
@@ -104,13 +108,19 @@ export function createLazyExtensionFacade(
   loadRealModule: () => Promise<DynamicExtensionModule>,
   options: LazyFacadeOptions = {},
 ): ExtensionFactory {
-  const { onLightSessionStart, shouldHydrateOnEvent } = options;
+  const {
+    deferToolsUntilSessionStart = false,
+    onLightSessionStart,
+    shouldHydrateOnEvent,
+    handleUnhydratedEvent,
+  } = options;
 
   return function lazyFacadeFactory(pi: ExtensionAPI): void {
     let hydrated = false;
     let hydratePromise: Promise<void> | undefined;
     let generation = 0;
     let pendingSessionStart: { event: unknown; ctx: ExtensionContext } | undefined;
+    let facadeToolsRegistered = false;
 
     const facadeToolNames = new Set(descriptor.tools.map((tool) => tool.name));
     const facadeCommandNames = new Set(descriptor.commands.map((cmd) => cmd.name));
@@ -208,26 +218,47 @@ export function createLazyExtensionFacade(
       return hydratePromise;
     };
 
-    for (const toolDesc of descriptor.tools) {
-      pi.registerTool({
-        name: toolDesc.name,
-        label: toolDesc.label,
-        description: toolDesc.description,
-        ...(toolDesc.promptSnippet ? { promptSnippet: toolDesc.promptSnippet } : {}),
-        ...(toolDesc.promptGuidelines ? { promptGuidelines: toolDesc.promptGuidelines } : {}),
-        ...(toolDesc.exposure ? { exposure: toolDesc.exposure } : {}),
-        ...(toolDesc.executionMode ? { executionMode: toolDesc.executionMode } : {}),
-        ...(toolDesc.namespace ? { namespace: toolDesc.namespace } : {}),
-        ...(toolDesc.annotations ? { annotations: toolDesc.annotations } : {}),
-        ...(toolDesc.outputSchema ? { outputSchema: toolDesc.outputSchema } : {}),
-        parameters: toolDesc.parameters,
-        async execute(id, params, signal, onUpdate, ctx) {
-          await ensureHydrated();
-          const real = realTools.get(toolDesc.name);
-          if (!real) throw new Error(`Lazy tool "${toolDesc.name}" unavailable after hydration`);
-          return real.execute(id, params, signal, onUpdate, ctx);
-        },
-      });
+    const registerFacadeTools = (): void => {
+      if (facadeToolsRegistered || hydrated) return;
+      facadeToolsRegistered = true;
+      for (const toolDesc of descriptor.tools) {
+        const facadeTool: ToolDefinition = {
+          name: toolDesc.name,
+          label: toolDesc.label,
+          description: toolDesc.description,
+          ...(toolDesc.promptSnippet ? { promptSnippet: toolDesc.promptSnippet } : {}),
+          ...(toolDesc.promptGuidelines ? { promptGuidelines: toolDesc.promptGuidelines } : {}),
+          ...(toolDesc.exposure ? { exposure: toolDesc.exposure } : {}),
+          ...(toolDesc.executionMode ? { executionMode: toolDesc.executionMode } : {}),
+          ...(toolDesc.namespace ? { namespace: toolDesc.namespace } : {}),
+          ...(toolDesc.annotations ? { annotations: toolDesc.annotations } : {}),
+          ...(toolDesc.outputSchema ? { outputSchema: toolDesc.outputSchema } : {}),
+          parameters: toolDesc.parameters,
+          async execute(id, params, signal, onUpdate, ctx) {
+            await ensureHydrated();
+            const real = realTools.get(toolDesc.name);
+            if (!real) throw new Error(`Lazy tool "${toolDesc.name}" unavailable after hydration`);
+            return real.execute(id, params, signal, onUpdate, ctx);
+          },
+        };
+        const renderFacade = facadeTool as ToolDefinition & {
+          renderCall?: (...args: unknown[]) => unknown;
+          renderResult?: (...args: unknown[]) => unknown;
+        };
+        renderFacade.renderCall = (...args: unknown[]) => {
+          const real = realTools.get(toolDesc.name) as { renderCall?: (...a: unknown[]) => unknown } | undefined;
+          return real?.renderCall?.(...args);
+        };
+        renderFacade.renderResult = (...args: unknown[]) => {
+          const real = realTools.get(toolDesc.name) as { renderResult?: (...a: unknown[]) => unknown } | undefined;
+          return real?.renderResult?.(...args);
+        };
+        pi.registerTool(facadeTool);
+      }
+    };
+
+    if (!deferToolsUntilSessionStart) {
+      registerFacadeTools();
     }
 
     for (const cmdDesc of descriptor.commands) {
@@ -288,7 +319,7 @@ export function createLazyExtensionFacade(
               return;
             }
             pendingSessionStart = { event, ctx };
-            onLightSessionStart?.({ pi, descriptor, event, ctx, ensureHydrated });
+            await onLightSessionStart?.({ pi, descriptor, event, ctx, ensureHydrated, registerFacadeTools });
           });
         } else if (eventName === "session_shutdown") {
           pi.on("session_shutdown", async (event, ctx) => {
@@ -307,7 +338,7 @@ export function createLazyExtensionFacade(
           onAny(eventName, async (event: unknown, ctx: ExtensionContext) => {
             if (index > 0) return undefined;
             if (!hydrated && shouldHydrateOnEvent && !shouldHydrateOnEvent({ eventName, event, ctx, descriptor })) {
-              return undefined;
+              return handleUnhydratedEvent?.({ pi, eventName, event, ctx, descriptor });
             }
             await ensureHydrated();
             return runRealHandlers(eventName, event, ctx);
@@ -322,12 +353,35 @@ export function createCondenseLazyFacade(
   descriptor: LazyExtensionDescriptor,
   loadRealModule: () => Promise<DynamicExtensionModule>,
 ): ExtensionFactory {
-  return function condenseLazyEntry(pi: ExtensionAPI): void {
+  return function condenseLazyEntry(pi: ExtensionAPI): void | Promise<void> {
     if (!hasMetisHostSDK()) return;
+    let externalOwnerBlocked = false;
     const facade = createLazyExtensionFacade(descriptor, loadRealModule, {
-      shouldHydrateOnEvent: ({ ctx }) => isCondenseConfigActive(ctx),
+      deferToolsUntilSessionStart: true,
+      onLightSessionStart: async ({ pi: hostPi, ctx, ensureHydrated, registerFacadeTools }) => {
+        const hasExternal = hostPi
+          .getAllTools()
+          .some((tool) => tool.name === "context_tree_query" && !isOwnToolPath(tool.sourceInfo?.path, descriptor.rel));
+        if (hasExternal) {
+          externalOwnerBlocked = true;
+          ctx.ui.notify(
+            "metis-pi: external context_tree_query detected; built-in condense is inactive. " +
+              "Remove the separate pi-condense installation and reload to use the built-in " +
+              "version. Existing configuration and archives are preserved.",
+            "warning",
+          );
+          return;
+        }
+        externalOwnerBlocked = false;
+        if (isCondenseConfigActive(ctx)) {
+          await ensureHydrated();
+          return;
+        }
+        registerFacadeTools();
+      },
+      shouldHydrateOnEvent: ({ ctx }) => !externalOwnerBlocked && isCondenseConfigActive(ctx),
     });
-    facade(pi);
+    return facade(pi);
   };
 }
 
@@ -335,7 +389,7 @@ export function createSubagentsLazyFacade(
   descriptor: LazyExtensionDescriptor,
   loadRealModule: () => Promise<DynamicExtensionModule>,
 ): ExtensionFactory {
-  return function subagentsLazyEntry(pi: ExtensionAPI): void {
+  return function subagentsLazyEntry(pi: ExtensionAPI): void | Promise<void> {
     if (!hasMetisHostSDK()) return;
     if (process.env.PI_AGENTS_MANAGED_CHILD === "1" || (process.platform !== "linux" && process.platform !== "win32")) {
       return;
@@ -352,6 +406,7 @@ export function createSubagentsLazyFacade(
       });
       return;
     }
+    const subagentSkillPath = fileURLToPath(new URL("../../skills/subagent-delegation/SKILL.md", import.meta.url));
     const facade = createLazyExtensionFacade(descriptor, loadRealModule, {
       onLightSessionStart: ({ pi: hostPi }) => {
         const active = hostPi.getActiveTools();
@@ -362,8 +417,23 @@ export function createSubagentsLazyFacade(
           hostPi.setActiveTools([...active, "codemode"]);
         }
       },
+      shouldHydrateOnEvent: ({ eventName }) => eventName !== "resources_discover",
+      handleUnhydratedEvent: ({ pi: hostPi, eventName }) => {
+        if (eventName !== "resources_discover") return undefined;
+        const allTools = hostPi.getAllTools();
+        const hasConflict = allTools.some(
+          (tool) =>
+            /(?:^|\/)pi-subagents(?:\/|$)/.test(tool.sourceInfo?.path ?? "") ||
+            ["Agent", "SubagentWorkflow", "subagent"].includes(tool.name),
+        );
+        if (hasConflict) return undefined;
+        const hasOwn = allTools.some(
+          (tool) => tool.name.startsWith("subagents_") && tool.exposure === "deferred" && isOwnToolPath(tool.sourceInfo?.path, descriptor.rel),
+        );
+        return hasOwn ? { skillPaths: [subagentSkillPath] } : undefined;
+      },
     });
-    facade(pi);
+    return facade(pi);
   };
 }
 
@@ -371,7 +441,7 @@ export function createNeuralSearchLazyFacade(
   descriptor: LazyExtensionDescriptor,
   loadRealModule: () => Promise<DynamicExtensionModule>,
 ): ExtensionFactory {
-  return function neuralSearchLazyEntry(pi: ExtensionAPI): void {
+  return function neuralSearchLazyEntry(pi: ExtensionAPI): void | Promise<void> {
     if (!loadNeuralSearchConfig().enabled) return;
     const facade = createLazyExtensionFacade(descriptor, loadRealModule, {
       onLightSessionStart: ({ pi: hostPi }) => {
@@ -382,6 +452,6 @@ export function createNeuralSearchLazyFacade(
         }
       },
     });
-    facade(pi);
+    return facade(pi);
   };
 }
