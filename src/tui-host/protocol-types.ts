@@ -579,6 +579,12 @@ export interface ToolPreviewPayload {
 	bodyRef?: BodyRef;
 }
 
+export interface ToolImagePayload {
+	mimeType: string;
+	data?: string;
+	path?: string;
+}
+
 export interface ToolFinishedPayload {
 	runId: string;
 	liveId: string;
@@ -590,6 +596,7 @@ export interface ToolFinishedPayload {
 	truncated: boolean;
 	bodyRef?: BodyRef;
 	durationMs?: number;
+	images?: ToolImagePayload[];
 }
 
 export interface EntryLinkPayload {

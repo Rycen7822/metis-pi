@@ -782,6 +782,18 @@ impl DocStore {
         let Some(&idx) = self.tool_id_to_index.get(&payload.tool_call_id) else {
             return;
         };
+        let hydrated_images: Vec<EntryImage> = payload
+            .images
+            .into_iter()
+            .map(|img| {
+                let raw = img
+                    .data
+                    .as_deref()
+                    .and_then(|b64| base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).ok());
+                let id = self.image_ids.allocate();
+                EntryImage::from_raw(id, img.mime_type, img.path, raw.as_deref())
+            })
+            .collect();
         self.mutate_entry_body(idx, None, |entry, body| {
             if let Some(data) = find_tool_card_mut(body, &payload.tool_call_id) {
                 let prev_exit = match data.card.status {
@@ -803,6 +815,9 @@ impl DocStore {
                 }
                 data.card.truncated = payload.truncated;
                 data.body_ref = payload.body_ref;
+            }
+            if !hydrated_images.is_empty() {
+                body.images.extend(hydrated_images);
             }
             if body.tool_card.as_ref().is_some_and(|c| {
                 matches!(

@@ -3,7 +3,12 @@ import path from "node:path";
 import { type HistorySessionSource, HistoryViewService } from "./history-view.ts";
 import { emptyCompletionResult } from "./metis-bridges/bridge-helpers.ts";
 import { MetisBridgeRegistry } from "./metis-bridges/registry.ts";
-import { DeltaOffsetTracker, summarizeBoundedPreview, summarizeToolArgs } from "./stream-helpers.ts";
+import {
+	DeltaOffsetTracker,
+	extractBoundedToolImages,
+	summarizeBoundedPreview,
+	summarizeToolArgs,
+} from "./stream-helpers.ts";
 import {
 	METIS_BRIDGE_REGISTRY_SYMBOL,
 	acquireNativeUiHostLease,
@@ -768,6 +773,7 @@ export class NativeHostServer {
 			case "tool_execution_end": {
 				this.activeRunToolResults += 1;
 				const preview = summarizeBoundedPreview(event.result, event.previewText, event.totalBytes);
+				const imgRes = extractBoundedToolImages(event.result);
 				this.emit("data", "tool.finished", {
 					runId: event.runId ?? this.activeRunId ?? "run-unknown",
 					liveId: event.liveId ?? event.toolCallId,
@@ -776,11 +782,12 @@ export class NativeHostServer {
 					toolName: event.toolName,
 					isError: Boolean(event.isError),
 					previewText: preview.previewText,
-					truncated: preview.truncated,
+					truncated: preview.truncated || imgRes.truncated,
 					...(preview.totalBytes > 0
 						? { bodyRef: { entryId: event.toolCallId, totalBytes: preview.totalBytes } }
 						: {}),
 					...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
+					...(imgRes.images.length > 0 ? { images: imgRes.images } : {}),
 				});
 				return;
 			}

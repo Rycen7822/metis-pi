@@ -34,6 +34,10 @@ export function packagedMetisAsset(platform = process.platform, arch = process.a
 	return undefined;
 }
 
+export function packagedMetisRoot() {
+	return fileURLToPath(new URL("../..", import.meta.url));
+}
+
 export function packagedHostEntryPath() {
 	return fileURLToPath(new URL("../tui-host/dist/metis-tui-host.mjs", import.meta.url));
 }
@@ -71,6 +75,7 @@ export async function materializeMetisReleaseBin(
 	const hostTarget = path.join(binDir, "metis-tui-host.mjs");
 	await copyFile(hostSource, hostTarget);
 	if (platform !== "win32") await chmod(hostTarget, 0o755);
+	await writeFile(path.join(binDir, "metis-package-root.txt"), `${packagedMetisRoot()}\n`);
 
 	const asset = packagedMetisAsset(platform, arch);
 	if (asset) {
@@ -128,7 +133,11 @@ if (await isMainModule(process.argv[1], import.meta.url)) {
 		const bin = await resolveManagedMetisBin();
 		const result = spawnSync(bin, process.argv.slice(2), {
 			stdio: "inherit",
-			env: { ...process.env, METIS_NODE_BIN: process.env.METIS_NODE_BIN || process.execPath },
+			env: {
+				...process.env,
+				METIS_NODE_BIN: process.env.METIS_NODE_BIN || process.execPath,
+				METIS_PACKAGE_ROOT: process.env.METIS_PACKAGE_ROOT || packagedMetisRoot(),
+			},
 		});
 		if (result.error) throw result.error;
 		process.exitCode = result.status ?? 1;

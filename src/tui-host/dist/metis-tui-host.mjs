@@ -1172,6 +1172,31 @@ function summarizeBoundedPreview(value, explicitPreview, explicitBytes, maxChars
   }
   return { previewText: "", truncated: false, totalBytes: explicitBytes ?? 0 };
 }
+var DEFAULT_MAX_TOOL_INLINE_IMAGE_BYTES = 192 * 1024;
+function extractBoundedToolImages(value, maxTotalBase64Bytes = DEFAULT_MAX_TOOL_INLINE_IMAGE_BYTES) {
+  if (!value || typeof value !== "object" || !("content" in value) || !Array.isArray(value.content)) {
+    return { images: [], truncated: false };
+  }
+  const images = [];
+  let usedBytes = 0;
+  let truncated = false;
+  for (const block of value.content) {
+    if (!block || typeof block !== "object") continue;
+    const rec = block;
+    if (rec.type !== "image") continue;
+    const mimeType = typeof rec.mimeType === "string" && rec.mimeType ? rec.mimeType : typeof rec.mime_type === "string" && rec.mime_type ? rec.mime_type : "image/png";
+    const pathStr = typeof rec.path === "string" && rec.path ? rec.path : void 0;
+    const dataStr = typeof rec.data === "string" && rec.data ? rec.data : void 0;
+    if (dataStr && usedBytes + dataStr.length <= maxTotalBase64Bytes) {
+      usedBytes += dataStr.length;
+      images.push({ mimeType, data: dataStr, ...pathStr ? { path: pathStr } : {} });
+    } else {
+      if (dataStr) truncated = true;
+      images.push({ mimeType, ...pathStr ? { path: pathStr } : {} });
+    }
+  }
+  return { images, truncated };
+}
 var DeltaOffsetTracker = class {
   offsets = /* @__PURE__ */ new Map();
   nextOffset(liveId, partId, delta) {
@@ -1995,6 +2020,7 @@ var NativeHostServer = class {
       case "tool_execution_end": {
         this.activeRunToolResults += 1;
         const preview = summarizeBoundedPreview(event.result, event.previewText, event.totalBytes);
+        const imgRes = extractBoundedToolImages(event.result);
         this.emit("data", "tool.finished", {
           runId: event.runId ?? this.activeRunId ?? "run-unknown",
           liveId: event.liveId ?? event.toolCallId,
@@ -2003,9 +2029,10 @@ var NativeHostServer = class {
           toolName: event.toolName,
           isError: Boolean(event.isError),
           previewText: preview.previewText,
-          truncated: preview.truncated,
+          truncated: preview.truncated || imgRes.truncated,
           ...preview.totalBytes > 0 ? { bodyRef: { entryId: event.toolCallId, totalBytes: preview.totalBytes } } : {},
-          ...event.durationMs !== void 0 ? { durationMs: event.durationMs } : {}
+          ...event.durationMs !== void 0 ? { durationMs: event.durationMs } : {},
+          ...imgRes.images.length > 0 ? { images: imgRes.images } : {}
         });
         return;
       }

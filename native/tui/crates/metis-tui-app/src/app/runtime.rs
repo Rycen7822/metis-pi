@@ -144,17 +144,45 @@ impl NativeServicesRuntime {
     }
 }
 
-fn find_bundled_native_tool(subpath: &str) -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors().take(7) {
+fn find_bundled_native_tool(subpath: &str, env: &impl EnvLookup) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let cwd = std::env::current_dir().ok();
+    find_bundled_native_tool_with(subpath, env, exe.as_deref(), cwd.as_deref())
+}
+
+fn find_bundled_native_tool_with(
+    subpath: &str,
+    env: &impl EnvLookup,
+    exe: Option<&std::path::Path>,
+    cwd: Option<&std::path::Path>,
+) -> Option<PathBuf> {
+    if let Some(pkg_root) = env.get("METIS_PACKAGE_ROOT").filter(|s| !s.trim().is_empty()) {
+        let candidate = PathBuf::from(pkg_root.trim()).join("assets").join("native-tools").join(subpath);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(exe_path) = exe {
+        if let Some(bin_dir) = exe_path.parent()
+            && let Ok(raw_root) = std::fs::read_to_string(bin_dir.join("metis-package-root.txt"))
+        {
+            let trimmed = raw_root.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed).join("assets").join("native-tools").join(subpath);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        for ancestor in exe_path.ancestors().take(7) {
             let candidate = ancestor.join("assets").join("native-tools").join(subpath);
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors().take(6) {
+    if let Some(cwd_path) = cwd {
+        for ancestor in cwd_path.ancestors().take(6) {
             let candidate = ancestor.join("assets").join("native-tools").join(subpath);
             if candidate.is_file() {
                 return Some(candidate);
@@ -179,7 +207,10 @@ fn resolve_serve_ipc_endpoint(env: &impl EnvLookup) -> Option<String> {
     if let Some(ep) = env.get("METIS_SERVE_IPC_ENDPOINT").filter(|s| !s.trim().is_empty()) {
         return Some(ep);
     }
-    let bin = find_bundled_native_tool(&platform_tool_relpath("helper", "metis_serve_ipc"))?;
+    if let Some(bin) = env.get("METIS_SERVE_IPC_BIN").filter(|s| !s.trim().is_empty()) {
+        return shared_serve_ipc_endpoint(&bin);
+    }
+    let bin = find_bundled_native_tool(&platform_tool_relpath("helper", "metis_serve_ipc"), env)?;
     shared_serve_ipc_endpoint(&bin.to_string_lossy())
 }
 
@@ -195,7 +226,7 @@ fn resolve_search_daemon_endpoint(env: &impl EnvLookup) -> Option<String> {
     {
         return Some(ep);
     }
-    let bin = find_bundled_native_tool(&platform_tool_relpath("search", "metis_search_daemon"))?;
+    let bin = find_bundled_native_tool(&platform_tool_relpath("search", "metis_search_daemon"), env)?;
     Some(shared_search_daemon_endpoint(&bin.to_string_lossy()))
 }
 
@@ -752,4 +783,50 @@ fn spawn_stdin_reader_thread(
             }
         })
         .expect("spawn stdin reader thread")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    struct MapEnv(HashMap<String, String>);
+    impl EnvLookup for MapEnv {
+        fn get(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+    }
+
+    #[test]
+    fn resolves_native_tools_from_env_or_sibling_package_root_outside_checkout() {
+        let base = std::env::temp_dir().join(format!("metis-svc-res-{}", std::process::id()));
+        let pkg = base.join("installed-metis");
+        let release_bin = base.join("managed").join("releases").join("1.8.0").join("node_modules").join(".bin");
+        let project_cwd = base.join("unrelated-project");
+        let rel = platform_tool_relpath("helper", "metis_serve_ipc");
+        let tool = pkg.join("assets").join("native-tools").join(&rel);
+        std::fs::create_dir_all(tool.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&release_bin).unwrap();
+        std::fs::create_dir_all(&project_cwd).unwrap();
+        std::fs::write(&tool, b"bin").unwrap();
+        let exe = release_bin.join("metis");
+
+        let empty_env = MapEnv(HashMap::new());
+        assert_eq!(find_bundled_native_tool_with(&rel, &empty_env, Some(&exe), Some(&project_cwd)), None);
+
+        let mut map = HashMap::new();
+        map.insert("METIS_PACKAGE_ROOT".to_string(), pkg.display().to_string());
+        let env_with_root = MapEnv(map);
+        assert_eq!(
+            find_bundled_native_tool_with(&rel, &env_with_root, Some(&exe), Some(&project_cwd)),
+            Some(tool.clone())
+        );
+
+        std::fs::write(release_bin.join("metis-package-root.txt"), format!("{}\n", pkg.display())).unwrap();
+        assert_eq!(
+            find_bundled_native_tool_with(&rel, &empty_env, Some(&exe), Some(&project_cwd)),
+            Some(tool)
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

@@ -2719,4 +2719,34 @@ test("cli host preserves terminal assistant message_end error on run.settled and
 	sub({ type: "queue_update", steering: [], followUp: ["follow 2"] });
 	const qFrame2 = await harness.nextFrame((f) => f.type === "queue_update");
 	assert.deepEqual(qFrame2.payload, { steering: [], followUp: ["follow 2"] });
+
+	sub({
+		type: "tool_execution_end",
+		toolCallId: "tc-img-live",
+		toolName: "read",
+		isError: false,
+		result: {
+			content: [
+				{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=", path: "shot.png" },
+			],
+		},
+	});
+	const tfImg = await harness.nextFrame((f) => f.type === "tool.finished" && f.payload.toolCallId === "tc-img-live");
+	assert.equal(tfImg.payload.truncated, false);
+	assert.deepEqual(tfImg.payload.images, [{ mimeType: "image/png", data: "iVBORw0KGgo=", path: "shot.png" }]);
+
+	sub({
+		type: "tool_execution_end",
+		toolCallId: "tc-img-huge",
+		toolName: "read",
+		isError: false,
+		result: {
+			content: [
+				{ type: "image", mimeType: "image/png", data: "A".repeat(300 * 1024), path: "huge.png" },
+			],
+		},
+	});
+	const tfHuge = await harness.nextFrame((f) => f.type === "tool.finished" && f.payload.toolCallId === "tc-img-huge");
+	assert.equal(tfHuge.payload.truncated, true);
+	assert.deepEqual(tfHuge.payload.images, [{ mimeType: "image/png", path: "huge.png" }]);
 });

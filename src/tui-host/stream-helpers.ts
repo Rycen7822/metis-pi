@@ -102,6 +102,47 @@ export function summarizeBoundedPreview(
 	return { previewText: "", truncated: false, totalBytes: explicitBytes ?? 0 };
 }
 
+export const DEFAULT_MAX_TOOL_INLINE_IMAGE_BYTES = 192 * 1024;
+
+export interface ExtractedToolImage {
+	mimeType: string;
+	data?: string;
+	path?: string;
+}
+
+export function extractBoundedToolImages(
+	value: unknown,
+	maxTotalBase64Bytes: number = DEFAULT_MAX_TOOL_INLINE_IMAGE_BYTES,
+): { images: ExtractedToolImage[]; truncated: boolean } {
+	if (!value || typeof value !== "object" || !("content" in value) || !Array.isArray((value as { content: unknown }).content)) {
+		return { images: [], truncated: false };
+	}
+	const images: ExtractedToolImage[] = [];
+	let usedBytes = 0;
+	let truncated = false;
+	for (const block of (value as { content: unknown[] }).content) {
+		if (!block || typeof block !== "object") continue;
+		const rec = block as Record<string, unknown>;
+		if (rec.type !== "image") continue;
+		const mimeType =
+			typeof rec.mimeType === "string" && rec.mimeType
+				? rec.mimeType
+				: typeof rec.mime_type === "string" && rec.mime_type
+					? rec.mime_type
+					: "image/png";
+		const pathStr = typeof rec.path === "string" && rec.path ? rec.path : undefined;
+		const dataStr = typeof rec.data === "string" && rec.data ? rec.data : undefined;
+		if (dataStr && usedBytes + dataStr.length <= maxTotalBase64Bytes) {
+			usedBytes += dataStr.length;
+			images.push({ mimeType, data: dataStr, ...(pathStr ? { path: pathStr } : {}) });
+		} else {
+			if (dataStr) truncated = true;
+			images.push({ mimeType, ...(pathStr ? { path: pathStr } : {}) });
+		}
+	}
+	return { images, truncated };
+}
+
 export class DeltaOffsetTracker {
 	private readonly offsets = new Map<string, number>();
 

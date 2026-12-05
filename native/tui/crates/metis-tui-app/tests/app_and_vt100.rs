@@ -343,6 +343,7 @@ fn vt100_full_frame_snapshots_render_transcript_tools_modals_and_mask_secrets() 
             truncated: false,
             body_ref: None,
             duration_ms: Some(120),
+            images: Vec::new(),
         }),
     ));
 
@@ -2482,6 +2483,7 @@ fn queued_prompt_tree_descendants_and_ctrl_o_tool_body_fetch_all_work_end_to_end
                 mime_type: None,
             }),
             duration_ms: Some(12),
+            images: Vec::new(),
         }),
     ));
     let _ = app.handle_host_envelope(WireEnvelope::data(
@@ -4130,4 +4132,36 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
     assert!(fresh_cmd.is_none());
     assert!(!search_app.has_pending_search(), "matching generation must clear pending search");
     assert!(search_app.composer.autocomplete.is_some());
+
+    let mut live_img_app = AppState::new("/repo".into(), false);
+    live_img_app.store.doc.set_kitty_graphics(true);
+    let _ = live_img_app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(1),
+        Message::ToolFinished(ToolFinishedPayload {
+            run_id: "r-img".into(),
+            live_id: "tc-live-img".into(),
+            tool_call_id: "tc-live-img".into(),
+            parent_tool_call_id: None,
+            tool_name: "read".into(),
+            is_error: false,
+            preview_text: String::new(),
+            truncated: false,
+            body_ref: None,
+            duration_ms: Some(8),
+            images: vec![metis_tui_protocol::ToolImagePayload {
+                mime_type: "image/png".into(),
+                data: Some(png_b64),
+                path: Some("screenshot.png".into()),
+            }],
+        }),
+    ));
+    let live_tool_entry = live_img_app.store.doc.entries().first().expect("live tool entry");
+    assert_eq!(
+        live_tool_entry.hydrated.as_ref().map(|h| h.images.len()),
+        Some(1),
+        "live tool.finished image payload must hydrate into body.images"
+    );
+    let (_, ansi_live_tool_img) = live_img_app.render_ansi(None, 100, 30, &emitter);
+    assert!(ansi_live_tool_img.contains("\x1b_G"), "live tool image must render via Kitty pipeline");
 }
