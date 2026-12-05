@@ -304,8 +304,9 @@ pub fn open_tree_selector(app: &mut AppState) -> Vec<AppCommand> {
         Message::TreeChildren(TreeChildrenRequestPayload {
             snapshot,
             parent_id: None,
-            max_items: 200,
+            max_items: 256,
             cursor: None,
+            window: Some(true),
         }),
     )]
 }

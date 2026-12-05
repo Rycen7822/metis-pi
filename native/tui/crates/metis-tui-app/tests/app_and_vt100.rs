@@ -925,6 +925,7 @@ fn pi_selectors_slash_commands_bash_search_and_prompt_jumps() {
             }],
             next_cursor: None,
             has_more: false,
+            window_complete: None,
         }),
     ));
     let _ = app.handle_key_sequence("\x1b", ctx, t0 + Duration::from_millis(200));
@@ -2559,6 +2560,7 @@ fn queued_prompt_tree_descendants_and_ctrl_o_tool_body_fetch_all_work_end_to_end
             }],
             next_cursor: None,
             has_more: false,
+            window_complete: None,
         }),
     ));
     assert!(root_cmds.iter().any(|c| matches!(
@@ -2583,6 +2585,7 @@ fn queued_prompt_tree_descendants_and_ctrl_o_tool_body_fetch_all_work_end_to_end
             }],
             next_cursor: None,
             has_more: false,
+            window_complete: None,
         }),
     ));
     if let Some(ActiveSelector::Tree(tree)) = &app.modals.selector {
@@ -2937,6 +2940,7 @@ fn round3_tree_over_500_keeps_leaf_and_early_nodes_and_subagent_confirm_sends_bo
                 }],
                 next_cursor: None,
                 has_more: false,
+                window_complete: None,
             }),
         ));
     }
@@ -2968,6 +2972,7 @@ fn round3_tree_over_500_keeps_leaf_and_early_nodes_and_subagent_confirm_sends_bo
             }],
             next_cursor: None,
             has_more: false,
+            window_complete: None,
         }),
     ));
     assert!(app.modals.selector.is_none());
@@ -4647,4 +4652,87 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
         "restored from host",
         "rejected draft returned by BtwBridge must restore when local draft was cleared"
     );
+}
+
+#[test]
+fn tree_window_mode_loads_active_tail_and_branches_with_zero_followup_rpcs() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let now = Instant::now();
+    app.composer.set_text("/tree".into());
+    let open_cmds = app.handle_key_sequence("\r", ctx, now);
+    let req = open_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) => match &e.message {
+                Message::TreeChildren(r) => Some(r.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("/tree must send TreeChildren request");
+    assert_eq!(req.window, Some(true));
+
+    let mut snap = sample_snapshot();
+    snap.snapshot_leaf_id = Some("e-900".into());
+    let followup = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(70),
+        Message::TreeChildrenResult(TreeChildrenResultPayload {
+            snapshot: snap,
+            items: vec![
+                TreeChildItem {
+                    entry_id: "e-400".into(),
+                    parent_id: Some("e-399".into()),
+                    entry_type: "message".into(),
+                    role: Some("user".into()),
+                    timestamp: "2026-01-01T00:00:00Z".into(),
+                    label: Some("cp-400".into()),
+                    preview: Some("Branch point".into()),
+                    child_count: 2,
+                },
+                TreeChildItem {
+                    entry_id: "side-400".into(),
+                    parent_id: Some("e-400".into()),
+                    entry_type: "message".into(),
+                    role: Some("assistant".into()),
+                    timestamp: "2026-01-01T00:00:01Z".into(),
+                    label: None,
+                    preview: Some("Side reply".into()),
+                    child_count: 1,
+                },
+                TreeChildItem {
+                    entry_id: "e-899".into(),
+                    parent_id: Some("e-898".into()),
+                    entry_type: "message".into(),
+                    role: Some("user".into()),
+                    timestamp: "2026-01-01T00:01:00Z".into(),
+                    label: None,
+                    preview: Some("Tail prompt".into()),
+                    child_count: 1,
+                },
+                TreeChildItem {
+                    entry_id: "e-900".into(),
+                    parent_id: Some("e-899".into()),
+                    entry_type: "message".into(),
+                    role: Some("assistant".into()),
+                    timestamp: "2026-01-01T00:01:01Z".into(),
+                    label: None,
+                    preview: Some("Active leaf".into()),
+                    child_count: 0,
+                },
+            ],
+            next_cursor: None,
+            has_more: false,
+            window_complete: Some(true),
+        }),
+    ));
+    assert!(followup.is_empty(), "windowComplete response must not trigger recursive RPC cascade");
+    let Some(ActiveSelector::Tree(tree)) = &app.modals.selector else {
+        panic!("expected TreeSelector open");
+    };
+    assert_eq!(tree.nodes.len(), 4);
+    assert_eq!(tree.nodes[tree.selected].entry_id, "e-900");
+    assert!(tree.nodes.iter().any(|n| n.entry_id == "e-900" && n.is_active_branch));
+    assert!(tree.nodes.iter().any(|n| n.entry_id == "side-400" && n.depth == 1 && !n.is_active_branch));
 }

@@ -215,6 +215,58 @@ pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayloa
         .get(existing.selected)
         .and_then(|&idx| existing.nodes.get(idx))
         .map(|n| n.entry_id.clone());
+
+    if result.window_complete == Some(true) {
+        let mut parent_by_id: std::collections::HashMap<&str, Option<&str>> =
+            std::collections::HashMap::with_capacity(result.items.len());
+        for item in &result.items {
+            parent_by_id.insert(item.entry_id.as_str(), item.parent_id.as_deref());
+        }
+        let mut active_branch_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut cur = result.snapshot.snapshot_leaf_id.as_deref();
+        while let Some(id) = cur {
+            if !active_branch_ids.insert(id) {
+                break;
+            }
+            cur = parent_by_id.get(id).copied().flatten();
+        }
+
+        let mut depth_by_id: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::with_capacity(result.items.len());
+        let mut nodes = Vec::with_capacity(result.items.len());
+        for item in &result.items {
+            let depth = item
+                .parent_id
+                .as_deref()
+                .and_then(|pid| depth_by_id.get(pid).copied())
+                .map_or(0, |d| d + 1);
+            depth_by_id.insert(item.entry_id.as_str(), depth);
+            nodes.push(TreeNode {
+                entry_id: item.entry_id.clone(),
+                parent_id: item.parent_id.clone(),
+                depth,
+                entry_type: item.entry_type.clone(),
+                role: item.role.clone(),
+                timestamp: item.timestamp.clone(),
+                label: item.label.clone(),
+                preview: item.preview.clone().unwrap_or_default(),
+                is_active_branch: active_branch_ids.contains(item.entry_id.as_str()),
+                has_children: item.child_count > 0,
+            });
+        }
+        existing.nodes = nodes;
+        let vis = existing.visible_indices();
+        let target_id = selected_id.as_deref().or(result.snapshot.snapshot_leaf_id.as_deref());
+        if let Some(tid) = target_id
+            && let Some(vpos) = vis.iter().position(|&idx| existing.nodes[idx].entry_id == tid)
+        {
+            existing.selected = vpos;
+        } else {
+            existing.selected = vis.len().saturating_sub(1);
+        }
+        return Vec::new();
+    }
+
     let batch_parent_id = result.items.first().and_then(|i| i.parent_id.clone());
 
     let mut active_branch_ids: std::collections::HashSet<String> = existing
@@ -234,6 +286,13 @@ pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayloa
         }
     }
 
+    let mut id_to_idx: std::collections::HashMap<String, usize> = existing
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.entry_id.clone(), i))
+        .collect();
+
     let mut children_to_fetch = Vec::new();
     for item in &result.items {
         if item.child_count > 0 {
@@ -241,10 +300,11 @@ pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayloa
         }
         let parent_depth = item
             .parent_id
-            .as_ref()
-            .and_then(|pid| existing.nodes.iter().find(|n| &n.entry_id == pid))
-            .map(|n| n.depth + 1);
-        if let Some(node) = existing.nodes.iter_mut().find(|n| n.entry_id == item.entry_id) {
+            .as_deref()
+            .and_then(|pid| id_to_idx.get(pid).copied())
+            .map(|pidx| existing.nodes[pidx].depth + 1);
+        if let Some(&idx) = id_to_idx.get(&item.entry_id) {
+            let node = &mut existing.nodes[idx];
             node.parent_id = item.parent_id.clone();
             if let Some(d) = parent_depth {
                 node.depth = d;
@@ -264,8 +324,8 @@ pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayloa
         if existing.nodes.len() >= MAX_TREE_NODES {
             continue;
         }
-        let insert_at = if let Some(pid) = &item.parent_id {
-            if let Some(pidx) = existing.nodes.iter().position(|n| &n.entry_id == pid) {
+        let insert_at = if let Some(pid) = item.parent_id.as_deref() {
+            if let Some(&pidx) = id_to_idx.get(pid) {
                 let pdepth = existing.nodes[pidx].depth;
                 let mut pos = pidx + 1;
                 while pos < existing.nodes.len() && existing.nodes[pos].depth > pdepth {
@@ -295,6 +355,12 @@ pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayloa
                 has_children: item.child_count > 0,
             },
         );
+        for v in id_to_idx.values_mut() {
+            if *v >= pos {
+                *v += 1;
+            }
+        }
+        id_to_idx.insert(item.entry_id.clone(), pos);
     }
 
     if let Some(sel_id) = selected_id {
@@ -320,6 +386,7 @@ pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayloa
                 parent_id: batch_parent_id,
                 max_items: 200,
                 cursor: Some(cursor),
+                window: None,
             }),
         ));
     }
@@ -335,6 +402,7 @@ pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayloa
                 parent_id: Some(parent_id),
                 max_items: 200,
                 cursor: None,
+                window: None,
             }),
         ));
     }
