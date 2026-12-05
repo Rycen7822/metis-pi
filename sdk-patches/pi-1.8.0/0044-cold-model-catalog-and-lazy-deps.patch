@@ -1,0 +1,1840 @@
+diff --git a/packages/ai/src/compat.ts b/packages/ai/src/compat.ts
+index e41ff08..1a6043e 100644
+--- a/packages/ai/src/compat.ts
++++ b/packages/ai/src/compat.ts
+@@ -39,8 +39,20 @@ import { openAICompletionsApi } from "./api/openai-completions.lazy.ts";
+ import { openAIResponsesApi } from "./api/openai-responses.lazy.ts";
+ import { piMessagesApi } from "./api/pi-messages.lazy.ts";
+ import { getEnvApiKey } from "./env-api-keys.ts";
+-import type { ModelsApiStreamOptions } from "./models.ts";
+-import { builtinModels, getBuiltinModel, getBuiltinModels, getBuiltinProviders } from "./providers/all.ts";
++import { createModels, type ModelsApiStreamOptions, type MutableModels } from "./models.ts";
++import type {
++	BuiltinProvider,
++	getBuiltinModel as GetBuiltinModelFn,
++	getBuiltinModels as GetBuiltinModelsFn,
++	getBuiltinProviders as GetBuiltinProvidersFn,
++} from "./providers/all.ts";
++import {
++	getBuiltinModelsSync,
++	getBuiltinModelSync,
++	getBuiltinProviderIds,
++	isBuiltinProviderId,
++	loadBuiltinProviderSync,
++} from "./providers/lazy-catalog.ts";
+ 
+ export type { BuiltinProvider } from "./providers/all.ts";
+ 
+@@ -62,13 +74,13 @@ import type {
+ import { normalizeContext } from "./utils/transcript.ts";
+ 
+ /** @deprecated Static catalog read. Use `getBuiltinModel` from "@earendil-works/pi-ai/providers/all" or `Models.getModel()`. */
+-export const getModel = getBuiltinModel;
++export const getModel = getBuiltinModelSync as unknown as typeof GetBuiltinModelFn;
+ 
+ /** @deprecated Static catalog read. Use `getBuiltinModels` from "@earendil-works/pi-ai/providers/all" or `Models.getModels()`. */
+-export const getModels = getBuiltinModels;
++export const getModels = getBuiltinModelsSync as unknown as typeof GetBuiltinModelsFn;
+ 
+ /** @deprecated Static catalog read. Use `getBuiltinProviders` from "@earendil-works/pi-ai/providers/all" or `Models.getProviders()`. */
+-export const getProviders = getBuiltinProviders;
++export const getProviders = getBuiltinProviderIds as unknown as typeof GetBuiltinProvidersFn;
+ 
+ export type ApiStreamFunction = (
+ 	model: Model<Api>,
+@@ -214,7 +226,11 @@ export function resetApiProviders(): void {
+ 
+ registerBuiltInApiProviders();
+ 
+-const compatModels = builtinModels();
++let _compatModels: MutableModels | undefined;
++function getCompatModels(): MutableModels {
++	_compatModels ??= createModels();
++	return _compatModels;
++}
+ const AMBIENT_AUTH_MARKER = "<authenticated>";
+ 
+ function hasExplicitApiKey(apiKey: string | undefined): apiKey is string {
+@@ -237,7 +253,15 @@ function hasResolvedCloudflareAuth(options: StreamOptions | undefined): boolean
+ 
+ function getBuiltinProviderForModel(model: Model<Api>) {
+ 	if (getApiProvider(model.api) !== builtinApiProviderInstances.get(model.api)) return undefined;
+-	const provider = compatModels.getProvider(model.provider);
++	const models = getCompatModels();
++	let provider = models.getProvider(model.provider);
++	if (!provider && isBuiltinProviderId(model.provider)) {
++		const loaded = loadBuiltinProviderSync(model.provider);
++		if (loaded) {
++			models.setProvider(loaded);
++			provider = loaded;
++		}
++	}
+ 	return provider?.getModels().some((candidate) => candidate.api === model.api) ? provider : undefined;
+ }
+ 
+@@ -258,7 +282,7 @@ export function stream<TApi extends Api>(
+ 	const builtinProvider = getBuiltinProviderForModel(model);
+ 	if (builtinProvider) {
+ 		if (model.provider.startsWith("cloudflare-") && !hasResolvedCloudflareAuth(options)) {
+-			return compatModels.stream(model, transcript, options as ModelsApiStreamOptions<TApi> | undefined);
++			return getCompatModels().stream(model, transcript, options as ModelsApiStreamOptions<TApi> | undefined);
+ 		}
+ 		return builtinProvider.stream(model, transcript, withEnvApiKey(model, options) as ApiStreamOptions<TApi>);
+ 	}
+@@ -284,7 +308,7 @@ export function streamSimple<TApi extends Api>(
+ 	const builtinProvider = getBuiltinProviderForModel(model);
+ 	if (builtinProvider) {
+ 		if (model.provider.startsWith("cloudflare-") && !hasResolvedCloudflareAuth(options)) {
+-			return compatModels.streamSimple(model, transcript, options);
++			return getCompatModels().streamSimple(model, transcript, options);
+ 		}
+ 		return builtinProvider.streamSimple(model, transcript, withEnvApiKey(model, options));
+ 	}
+diff --git a/packages/ai/src/image-models.ts b/packages/ai/src/image-models.ts
+index f9a003e..2ced8eb 100644
+--- a/packages/ai/src/image-models.ts
++++ b/packages/ai/src/image-models.ts
+@@ -1,4 +1,5 @@
+-import { IMAGE_MODELS } from "./models.generated.ts";
++import type { IMAGE_MODELS } from "./models.generated.ts";
++import { getBuiltinImageModelsSync, getBuiltinImageModelSync, getBuiltinProviderIds } from "./providers/lazy-catalog.ts";
+ import type { ImageApi, ImageModel } from "./types.ts";
+ 
+ /**
+@@ -19,32 +20,22 @@ type BuiltinImageModel<
+ 	TModelId extends ImageModelIds<TProvider>,
+ > = Catalog[TProvider][TModelId] extends ImageModel<infer TApi extends ImageApi> ? ImageModel<TApi> : never;
+ 
+-const imageModelsByProvider = new Map<string, Map<string, ImageModel<ImageApi>>>();
+-for (const [provider, models] of Object.entries(IMAGE_MODELS)) {
+-	const imageModels = new Map<string, ImageModel<ImageApi>>();
+-	for (const model of Object.values(models as Record<string, ImageModel<ImageApi>>)) {
+-		imageModels.set(model.id, model);
+-	}
+-	if (imageModels.size > 0) imageModelsByProvider.set(provider, imageModels);
+-}
+-
+ /** @deprecated Static catalog read. Use `getBuiltinImageModel` from "@earendil-works/pi-ai/providers/all" or `Models.getModelOfType("image", ...)`. */
+ export function getImageModel<TProvider extends BuiltinImageProvider, TModelId extends ImageModelIds<TProvider>>(
+ 	provider: TProvider,
+ 	modelId: TModelId,
+ ): BuiltinImageModel<TProvider, TModelId> {
+-	return imageModelsByProvider.get(provider)?.get(modelId as string) as BuiltinImageModel<TProvider, TModelId>;
++	return getBuiltinImageModelSync(provider, modelId as string) as BuiltinImageModel<TProvider, TModelId>;
+ }
+ 
+ /** @deprecated Static catalog read. Use `Models.getProviders()`. */
+ export function getImageProviders(): BuiltinImageProvider[] {
+-	return Array.from(imageModelsByProvider.keys()) as BuiltinImageProvider[];
++	return getBuiltinProviderIds().filter((p) => getBuiltinImageModelsSync(p).length > 0) as BuiltinImageProvider[];
+ }
+ 
+ /** @deprecated Static catalog read. Use `getBuiltinImageModels` from "@earendil-works/pi-ai/providers/all" or `Models.getModelsOfType("image")`. */
+ export function getImageModels<TProvider extends BuiltinImageProvider>(
+ 	provider: TProvider,
+ ): BuiltinImageModel<TProvider, ImageModelIds<TProvider>>[] {
+-	const models = imageModelsByProvider.get(provider);
+-	return models ? (Array.from(models.values()) as BuiltinImageModel<TProvider, ImageModelIds<TProvider>>[]) : [];
++	return getBuiltinImageModelsSync(provider) as BuiltinImageModel<TProvider, ImageModelIds<TProvider>>[];
+ }
+diff --git a/packages/ai/src/providers/lazy-catalog.ts b/packages/ai/src/providers/lazy-catalog.ts
+new file mode 100644
+index 0000000..2f89182
+--- /dev/null
++++ b/packages/ai/src/providers/lazy-catalog.ts
+@@ -0,0 +1,363 @@
++import { findEnvKeys, getEnvApiKey } from "../env-api-keys.ts";
++import {
++	flattenChatModelCatalog,
++	flattenClassifierModelCatalog,
++	flattenImageModelCatalog,
++	type ModelGroups,
++} from "../model-catalog.ts";
++import type { Provider } from "../models.ts";
++import type { Api, ClassifierApi, ClassifierModel, ImageApi, ImageModel, Model, ProviderEnv } from "../types.ts";
++
++interface NodeFsLike {
++	existsSync(path: string): boolean;
++	readFileSync(path: string, encoding: "utf8"): string;
++}
++
++interface NodePathLike {
++	dirname(p: string): string;
++	join(...paths: string[]): string;
++	resolve(...paths: string[]): string;
++}
++
++interface NodeUrlLike {
++	fileURLToPath(url: string | URL): string;
++	pathToFileURL(path: string): URL;
++}
++
++interface NodeModuleLike {
++	createRequire(filename: string | URL): (id: string) => unknown;
++}
++
++function getNodeBuiltin<T>(name: string): T | undefined {
++	if (typeof process === "undefined" || typeof process.getBuiltinModule !== "function") return undefined;
++	return process.getBuiltinModule(name) as T | undefined;
++}
++
++export interface BuiltinProviderMeta {
++	file: string;
++	exportName: string;
++}
++
++const PROVIDER_ENTRIES: ReadonlyArray<readonly [string, BuiltinProviderMeta]> = [
++	["amazon-bedrock", { file: "amazon-bedrock", exportName: "amazonBedrockProvider" }],
++	["ant-ling", { file: "ant-ling", exportName: "antLingProvider" }],
++	["anthropic", { file: "anthropic", exportName: "anthropicProvider" }],
++	["azure", { file: "azure", exportName: "azureProvider" }],
++	["baseten", { file: "baseten", exportName: "basetenProvider" }],
++	["cerebras", { file: "cerebras", exportName: "cerebrasProvider" }],
++	["cloudflare-ai-gateway", { file: "cloudflare-ai-gateway", exportName: "cloudflareAIGatewayProvider" }],
++	["cloudflare-workers-ai", { file: "cloudflare-workers-ai", exportName: "cloudflareWorkersAIProvider" }],
++	["deepseek", { file: "deepseek", exportName: "deepseekProvider" }],
++	["fireworks", { file: "fireworks", exportName: "fireworksProvider" }],
++	["github-copilot", { file: "github-copilot", exportName: "githubCopilotProvider" }],
++	["google", { file: "google", exportName: "googleProvider" }],
++	["google-vertex", { file: "google-vertex", exportName: "googleVertexProvider" }],
++	["groq", { file: "groq", exportName: "groqProvider" }],
++	["huggingface", { file: "huggingface", exportName: "huggingfaceProvider" }],
++	["kimi-coding", { file: "kimi-coding", exportName: "kimiCodingProvider" }],
++	["meta", { file: "meta", exportName: "metaProvider" }],
++	["minimax", { file: "minimax", exportName: "minimaxProvider" }],
++	["minimax-cn", { file: "minimax-cn", exportName: "minimaxCnProvider" }],
++	["mistral", { file: "mistral", exportName: "mistralProvider" }],
++	["moonshotai", { file: "moonshotai", exportName: "moonshotaiProvider" }],
++	["moonshotai-cn", { file: "moonshotai-cn", exportName: "moonshotaiCnProvider" }],
++	["nvidia", { file: "nvidia", exportName: "nvidiaProvider" }],
++	["openai", { file: "openai", exportName: "openaiProvider" }],
++	["openai-codex", { file: "openai-codex", exportName: "openaiCodexProvider" }],
++	["opencode", { file: "opencode", exportName: "opencodeProvider" }],
++	["opencode-go", { file: "opencode-go", exportName: "opencodeGoProvider" }],
++	["openrouter", { file: "openrouter", exportName: "openrouterProvider" }],
++	["qwen-token-plan", { file: "qwen-token-plan", exportName: "qwenTokenPlanProvider" }],
++	["qwen-token-plan-cn", { file: "qwen-token-plan-cn", exportName: "qwenTokenPlanCnProvider" }],
++	["qwen-token-plan-individual", { file: "qwen-token-plan-individual", exportName: "qwenTokenPlanIndividualProvider" }],
++	[
++		"qwen-token-plan-individual-cn",
++		{ file: "qwen-token-plan-individual-cn", exportName: "qwenTokenPlanIndividualCnProvider" },
++	],
++	["radius", { file: "radius", exportName: "radiusProvider" }],
++	["together", { file: "together", exportName: "togetherProvider" }],
++	["typesafe", { file: "typesafe", exportName: "typesafeProvider" }],
++	["vercel-ai-gateway", { file: "vercel-ai-gateway", exportName: "vercelAIGatewayProvider" }],
++	["xai", { file: "xai", exportName: "xaiProvider" }],
++	["xiaomi", { file: "xiaomi", exportName: "xiaomiProvider" }],
++	["xiaomi-token-plan-ams", { file: "xiaomi-token-plan-ams", exportName: "xiaomiTokenPlanAmsProvider" }],
++	["xiaomi-token-plan-cn", { file: "xiaomi-token-plan-cn", exportName: "xiaomiTokenPlanCnProvider" }],
++	["xiaomi-token-plan-sgp", { file: "xiaomi-token-plan-sgp", exportName: "xiaomiTokenPlanSgpProvider" }],
++	["zai", { file: "zai", exportName: "zaiProvider" }],
++	["zai-coding-cn", { file: "zai-coding-cn", exportName: "zaiCodingCnProvider" }],
++];
++
++export const BUILTIN_PROVIDER_INDEX: ReadonlyMap<string, BuiltinProviderMeta> = new Map(PROVIDER_ENTRIES);
++
++const PROVIDERS_ALL_SPEC = ["@earendil-works", "pi-ai", "providers", "all"].join("/");
++
++let resolvedProvidersLocation: { dir: string; ext: ".ts" | ".js" } | null | undefined;
++
++function isProvidersDir(fs: NodeFsLike, path: NodePathLike, dir: string, ext: ".ts" | ".js"): boolean {
++	return (
++		fs.existsSync(path.join(dir, `all${ext}`)) &&
++		fs.existsSync(path.join(dir, "data", ".manifest.json"))
++	);
++}
++
++function resolveProvidersLocation(): { dir: string; ext: ".ts" | ".js" } | null {
++	if (resolvedProvidersLocation !== undefined) return resolvedProvidersLocation;
++	const fs = getNodeBuiltin<NodeFsLike>("node:fs");
++	const path = getNodeBuiltin<NodePathLike>("node:path");
++	const url = getNodeBuiltin<NodeUrlLike>("node:url");
++	if (!fs || !path || !url) {
++		resolvedProvidersLocation = null;
++		return null;
++	}
++	try {
++		const selfPath = url.fileURLToPath(import.meta.url);
++		const selfDir = path.dirname(selfPath);
++		const localExt: ".ts" | ".js" = selfPath.endsWith(".ts") ? ".ts" : ".js";
++		// Require both `all.<ext>` and `data/.manifest.json` so we never mistake
++		// coding-agent/dist/bundle/chunks/ (which contains OAuth `anthropic.js`) for
++		// packages/ai/{src,dist}/providers/.
++		if (isProvidersDir(fs, path, selfDir, localExt)) {
++			resolvedProvidersLocation = { dir: selfDir, ext: localExt };
++			return resolvedProvidersLocation;
++		}
++		// Bundled inside coding-agent/dist/bundle/...: resolve @earendil-works/pi-ai/providers/all via package exports.
++		try {
++			const allPath = url.fileURLToPath(import.meta.resolve(PROVIDERS_ALL_SPEC));
++			const dir = path.dirname(allPath);
++			const ext: ".ts" | ".js" = allPath.endsWith(".ts") ? ".ts" : ".js";
++			if (isProvidersDir(fs, path, dir, ext)) {
++				resolvedProvidersLocation = { dir, ext };
++				return resolvedProvidersLocation;
++			}
++		} catch {
++			// Fall through to sibling workspace lookup (physical-copy monorepo without workspace symlinks).
++		}
++		for (const rel of [
++			["..", "..", "..", "..", "ai", "dist", "providers"],
++			["..", "..", "..", "ai", "dist", "providers"],
++		]) {
++			const candidate = path.resolve(selfDir, ...rel);
++			if (isProvidersDir(fs, path, candidate, ".js")) {
++				resolvedProvidersLocation = { dir: candidate, ext: ".js" };
++				return resolvedProvidersLocation;
++			}
++		}
++		resolvedProvidersLocation = null;
++		return null;
++	} catch {
++		resolvedProvidersLocation = null;
++		return null;
++	}
++}
++
++export function getBuiltinProviderIds(): string[] {
++	return [...BUILTIN_PROVIDER_INDEX.keys()];
++}
++
++export function isBuiltinProviderId(providerId: string): boolean {
++	return BUILTIN_PROVIDER_INDEX.has(providerId);
++}
++
++let cachedGeneratedAt: number | undefined;
++let generatedAtLoaded = false;
++
++export function getBuiltinModelDataGeneratedAt(): number | undefined {
++	if (generatedAtLoaded) return cachedGeneratedAt;
++	generatedAtLoaded = true;
++	const fs = getNodeBuiltin<NodeFsLike>("node:fs");
++	const path = getNodeBuiltin<NodePathLike>("node:path");
++	const loc = resolveProvidersLocation();
++	if (!fs || !path || !loc) return undefined;
++	try {
++		const raw = JSON.parse(fs.readFileSync(path.join(loc.dir, "data", ".manifest.json"), "utf8")) as {
++			generatedAt?: string;
++		};
++		const ts = raw.generatedAt ? Date.parse(raw.generatedAt) : Number.NaN;
++		cachedGeneratedAt = Number.isNaN(ts) ? undefined : ts;
++	} catch {
++		cachedGeneratedAt = undefined;
++	}
++	return cachedGeneratedAt;
++}
++
++export function detectEnvConfiguredBuiltinProviders(env?: ProviderEnv): Set<string> {
++	const out = new Set<string>();
++	for (const id of BUILTIN_PROVIDER_INDEX.keys()) {
++		if (findEnvKeys(id, env) || getEnvApiKey(id, env)) {
++			out.add(id);
++		}
++	}
++	return out;
++}
++
++const providerModuleCache = new Map<string, Record<string, unknown>>();
++
++async function loadProviderModule(providerId: string): Promise<Record<string, unknown> | undefined> {
++	const cached = providerModuleCache.get(providerId);
++	if (cached) return cached;
++	const meta = BUILTIN_PROVIDER_INDEX.get(providerId);
++	if (!meta) return undefined;
++	const path = getNodeBuiltin<NodePathLike>("node:path");
++	const url = getNodeBuiltin<NodeUrlLike>("node:url");
++	const loc = resolveProvidersLocation();
++	let mod: Record<string, unknown>;
++	if (loc && path && url) {
++		const targetUrl = url.pathToFileURL(path.join(loc.dir, `${meta.file}${loc.ext}`)).href;
++		mod = (await import(targetUrl)) as Record<string, unknown>;
++	} else {
++		const spec = ["@earendil-works", "pi-ai", "providers", meta.file].join("/");
++		mod = (await import(spec)) as Record<string, unknown>;
++	}
++	providerModuleCache.set(providerId, mod);
++	return mod;
++}
++
++function loadProviderModuleSync(providerId: string): Record<string, unknown> | undefined {
++	const cached = providerModuleCache.get(providerId);
++	if (cached) return cached;
++	const meta = BUILTIN_PROVIDER_INDEX.get(providerId);
++	if (!meta) return undefined;
++	const path = getNodeBuiltin<NodePathLike>("node:path");
++	const modBuiltin = getNodeBuiltin<NodeModuleLike>("node:module");
++	const loc = resolveProvidersLocation();
++	if (!path || !modBuiltin || !loc) return undefined;
++	try {
++		const req = modBuiltin.createRequire(import.meta.url);
++		const mod = req(path.join(loc.dir, `${meta.file}${loc.ext}`)) as Record<string, unknown>;
++		providerModuleCache.set(providerId, mod);
++		return mod;
++	} catch {
++		return undefined;
++	}
++}
++
++export async function loadBuiltinProvider(providerId: string): Promise<Provider | undefined> {
++	const meta = BUILTIN_PROVIDER_INDEX.get(providerId);
++	if (!meta) return undefined;
++	const mod = await loadProviderModule(providerId);
++	const factory = mod?.[meta.exportName];
++	return typeof factory === "function" ? (factory as () => Provider)() : undefined;
++}
++
++export function loadBuiltinProviderSync(providerId: string): Provider | undefined {
++	const meta = BUILTIN_PROVIDER_INDEX.get(providerId);
++	if (!meta) return undefined;
++	const mod = loadProviderModuleSync(providerId);
++	const factory = mod?.[meta.exportName];
++	return typeof factory === "function" ? (factory as () => Provider)() : undefined;
++}
++
++export async function loadBuiltinProvidersByIds(ids: Iterable<string>): Promise<Provider[]> {
++	const loaded = await Promise.all([...ids].map((id) => loadBuiltinProvider(id)));
++	return loaded.filter((provider): provider is Provider => provider !== undefined);
++}
++
++export async function loadAllBuiltinProviders(): Promise<Provider[]> {
++	return loadBuiltinProvidersByIds(BUILTIN_PROVIDER_INDEX.keys());
++}
++
++export async function loadOpenRouterPersonalizer(): Promise<
++	((...args: any[]) => any) | undefined
++> {
++	const mod = await loadProviderModule("openrouter");
++	const fn = mod?.personalizeOpenRouterCatalog;
++	return typeof fn === "function" ? (fn as (...args: any[]) => any) : undefined;
++}
++
++export function loadOpenRouterPersonalizerSync(): ((...args: any[]) => any) | undefined {
++	const mod = loadProviderModuleSync("openrouter");
++	const fn = mod?.personalizeOpenRouterCatalog;
++	return typeof fn === "function" ? (fn as (...args: any[]) => any) : undefined;
++}
++
++export async function loadRadiusProviderFactory(): Promise<((options?: any) => Provider) | undefined> {
++	const mod = await loadProviderModule("radius");
++	const fn = mod?.radiusProvider;
++	return typeof fn === "function" ? (fn as (options?: any) => Provider) : undefined;
++}
++
++export function loadRadiusProviderFactorySync(): ((options?: any) => Provider) | undefined {
++	const mod = loadProviderModuleSync("radius");
++	const fn = mod?.radiusProvider;
++	return typeof fn === "function" ? (fn as (options?: any) => Provider) : undefined;
++}
++
++const syncJsonCache = new Map<string, ModelGroups | undefined>();
++const syncChatCache = new Map<string, Record<string, Model<Api>>>();
++const syncImageCache = new Map<string, Record<string, ImageModel<ImageApi>>>();
++const syncClassifierCache = new Map<string, Record<string, ClassifierModel<ClassifierApi>>>();
++
++function readProviderJsonSync(providerId: string): ModelGroups | undefined {
++	if (syncJsonCache.has(providerId)) return syncJsonCache.get(providerId);
++	const fs = getNodeBuiltin<NodeFsLike>("node:fs");
++	const path = getNodeBuiltin<NodePathLike>("node:path");
++	const loc = resolveProvidersLocation();
++	if (!fs || !path || !loc) {
++		syncJsonCache.set(providerId, undefined);
++		return undefined;
++	}
++	const jsonPath = path.join(loc.dir, "data", `${providerId}.json`);
++	if (!fs.existsSync(jsonPath)) {
++		syncJsonCache.set(providerId, undefined);
++		return undefined;
++	}
++	const parsed = JSON.parse(fs.readFileSync(jsonPath, "utf8")) as ModelGroups;
++	syncJsonCache.set(providerId, parsed);
++	return parsed;
++}
++
++function getChatMapSync(providerId: string): Record<string, Model<Api>> {
++	let cached = syncChatCache.get(providerId);
++	if (cached) return cached;
++	const groups = readProviderJsonSync(providerId);
++	cached = groups ? (flattenChatModelCatalog(providerId as any, groups) as Record<string, Model<Api>>) : {};
++	syncChatCache.set(providerId, cached);
++	return cached;
++}
++
++function getImageMapSync(providerId: string): Record<string, ImageModel<ImageApi>> {
++	let cached = syncImageCache.get(providerId);
++	if (cached) return cached;
++	const groups = readProviderJsonSync(providerId);
++	cached = groups ? (flattenImageModelCatalog(providerId as any, groups) as Record<string, ImageModel<ImageApi>>) : {};
++	syncImageCache.set(providerId, cached);
++	return cached;
++}
++
++function getClassifierMapSync(providerId: string): Record<string, ClassifierModel<ClassifierApi>> {
++	let cached = syncClassifierCache.get(providerId);
++	if (cached) return cached;
++	const groups = readProviderJsonSync(providerId);
++	cached = groups
++		? (flattenClassifierModelCatalog(providerId as any, groups) as Record<string, ClassifierModel<ClassifierApi>>)
++		: {};
++	syncClassifierCache.set(providerId, cached);
++	return cached;
++}
++
++export function getBuiltinModelSync(providerId: string, modelId: string): Model<Api> | undefined {
++	return getChatMapSync(providerId)[modelId];
++}
++
++export function getBuiltinModelsSync(providerId: string): Model<Api>[] {
++	return Object.values(getChatMapSync(providerId));
++}
++
++export function getBuiltinImageModelSync(providerId: string, modelId: string): ImageModel<ImageApi> | undefined {
++	return getImageMapSync(providerId)[modelId];
++}
++
++export function getBuiltinImageModelsSync(providerId: string): ImageModel<ImageApi>[] {
++	return Object.values(getImageMapSync(providerId));
++}
++
++export function getBuiltinClassifierModelSync(
++	providerId: string,
++	modelId: string,
++): ClassifierModel<ClassifierApi> | undefined {
++	return getClassifierMapSync(providerId)[modelId];
++}
++
++export function getBuiltinClassifierModelsSync(providerId: string): ClassifierModel<ClassifierApi>[] {
++	return Object.values(getClassifierMapSync(providerId));
++}
+diff --git a/packages/coding-agent/src/cli/auth-login.ts b/packages/coding-agent/src/cli/auth-login.ts
+index d0729be..3b368a7 100644
+--- a/packages/coding-agent/src/cli/auth-login.ts
++++ b/packages/coding-agent/src/cli/auth-login.ts
+@@ -43,6 +43,7 @@ export async function runAuthLogin(args: string[], options: AuthLoginOptions): P
+ 	const { request } = parsed;
+ 	const { providerRef } = request;
+ 
++	await modelRuntime.ensureAllBuiltinsLoaded();
+ 	const provider = findMatchingProviders(modelRuntime.getProviders(), providerRef)[0];
+ 	if (!provider) {
+ 		const loginProviders = modelRuntime
+diff --git a/packages/coding-agent/src/cli/auth-logout.ts b/packages/coding-agent/src/cli/auth-logout.ts
+index 59a2014..21dd6a3 100644
+--- a/packages/coding-agent/src/cli/auth-logout.ts
++++ b/packages/coding-agent/src/cli/auth-logout.ts
+@@ -33,6 +33,7 @@ export async function runAuthLogout(args: string[], options: AuthLogoutOptions):
+ 		terminal.error(`Could not read stored credentials: ${error instanceof Error ? error.message : String(error)}`);
+ 		return 1;
+ 	}
++	await modelRuntime.ensureAllBuiltinsLoaded();
+ 	const provider = findMatchingProviders(modelRuntime.getProviders(), providerRef)[0];
+ 	// Providers registered by extensions are not loaded here, so their stored credentials match by id alone.
+ 	const credential = stored.find((candidate) => candidate.providerId === (provider?.id ?? providerRef));
+diff --git a/packages/coding-agent/src/cli/list-models.ts b/packages/coding-agent/src/cli/list-models.ts
+index 06caf67..a7da4be 100644
+--- a/packages/coding-agent/src/cli/list-models.ts
++++ b/packages/coding-agent/src/cli/list-models.ts
+@@ -30,6 +30,7 @@ export async function listModels(
+ 	searchPattern?: string,
+ 	signal?: AbortSignal,
+ ): Promise<void> {
++	await modelRuntime.ensureAllBuiltinsLoaded();
+ 	const models = [...(await modelRuntime.getAvailable(undefined, { signal }))];
+ 
+ 	if (models.length === 0) {
+diff --git a/packages/coding-agent/src/core/agent-session-services.ts b/packages/coding-agent/src/core/agent-session-services.ts
+index 49c7e35..68ac60e 100644
+--- a/packages/coding-agent/src/core/agent-session-services.ts
++++ b/packages/coding-agent/src/core/agent-session-services.ts
+@@ -137,14 +137,16 @@ export async function createAgentSessionServices(
+ ): Promise<AgentSessionServices> {
+ 	const cwd = resolvePath(options.cwd);
+ 	const agentDir = options.agentDir ? resolvePath(options.agentDir) : getAgentDir();
++	const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
++	const defaultProvider = settingsManager.getDefaultProvider();
+ 	const modelRuntime =
+ 		options.modelRuntime ??
+ 		(await ModelRuntime.create({
+ 			authPath: join(agentDir, "auth.json"),
+ 			modelsPath: join(agentDir, "models.json"),
+ 			signal: options.modelRuntimeSignal,
++			...(defaultProvider ? { warmProviders: [defaultProvider] } : {}),
+ 		}));
+-	const settingsManager = options.settingsManager ?? SettingsManager.create(cwd, agentDir);
+ 	const resourceLoader = new DefaultResourceLoader({
+ 		...(options.resourceLoaderOptions ?? {}),
+ 		cwd,
+diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
+index 0d1bdad..14e251a 100644
+--- a/packages/coding-agent/src/core/extensions/loader.ts
++++ b/packages/coding-agent/src/core/extensions/loader.ts
+@@ -8,8 +8,9 @@ import { createRequire } from "node:module";
+ import * as path from "node:path";
+ import { fileURLToPath, pathToFileURL } from "node:url";
+ import type { Provider } from "@earendil-works/pi-ai";
+-import { mcpNamespace } from "@earendil-works/pi-mcp";
+ import type { KeyId } from "@earendil-works/pi-tui";
++
++const mcpNamespace = (server: string): string => `mcp__${server.replace(/-/g, "_")}`;
+ import type { createJiti } from "jiti";
+ import { CONFIG_DIR_NAME, getAgentDir, isBunBinary, isBundledNode } from "../../config.ts";
+ import { canonicalizePath, isPathWithin, pathsEqual, resolvePath } from "../../utils/paths.ts";
+diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
+index 8c106fb..b458f4f 100644
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -2171,6 +2171,11 @@ export type InlineExtension =
+ 			 * tools, commands, flags, and event handlers.
+ 			 */
+ 			replaceable?: boolean;
++			/**
++			 * Optional `tool:<name>` / `command:<name>` / `flag:<name>` identifiers used to skip loading a
++			 * lazy replaceable built-in extension before executing its factory when another extension already owns them.
++			 */
++			replaceableNames?: readonly string[];
+ 			/**
+ 			 * Supply the code of the `builtin:<name>` extension instead of loading as an inline extension.
+ 			 * `builtin:<name>` is an extension resource like a file: it loads by default, `pi config` lists
+diff --git a/packages/coding-agent/src/core/http-dispatcher.ts b/packages/coding-agent/src/core/http-dispatcher.ts
+index 7b810b3..59b2905 100644
+--- a/packages/coding-agent/src/core/http-dispatcher.ts
++++ b/packages/coding-agent/src/core/http-dispatcher.ts
+@@ -1,5 +1,7 @@
+ import { EventEmitter } from "node:events";
+-import * as undici from "undici";
++import { createRequire } from "node:module";
++import type * as UndiciTypes from "undici";
++import { isNativeHostExtensionMode } from "./extensions/loader.ts";
+ 
+ export const DEFAULT_HTTP_IDLE_TIMEOUT_MS = 300_000;
+ // Node's 250ms default can terminate valid connection attempts on high-latency routes.
+@@ -13,8 +15,14 @@ export const HTTP_IDLE_TIMEOUT_CHOICES = [
+ 	{ label: "disabled", timeoutMs: 0 },
+ ] as const;
+ 
++const require = createRequire(import.meta.url);
++const UNDICI_SPEC = ["und", "ici"].join("");
++
+ const originalGlobalFetch = globalThis.fetch;
+ let installedGlobalFetch: typeof globalThis.fetch | undefined;
++let pendingTimeoutMs = DEFAULT_HTTP_IDLE_TIMEOUT_MS;
++let undiciInitPromise: Promise<void> | undefined;
++let undiciConfigured = false;
+ 
+ export function parseHttpIdleTimeoutMs(value: unknown): number | undefined {
+ 	if (typeof value === "string") {
+@@ -54,35 +62,28 @@ const ignoreUndiciDispatcherError = (_error: unknown): void => {};
+ // Undici can emit an internal Client "error" while terminating a mid-stream
+ // fetch body. The body stream still rejects through reader.read(); this listener
+ // only prevents EventEmitter's unhandled "error" special case from crashing pi.
+-function withUndiciErrorListener<T extends undici.Dispatcher>(dispatcher: T): T {
++function withUndiciErrorListener<T extends UndiciTypes.Dispatcher>(dispatcher: T): T {
+ 	if (dispatcher instanceof EventEmitter) {
+ 		EventEmitter.prototype.on.call(dispatcher, "error", ignoreUndiciDispatcherError);
+ 	}
+ 	return dispatcher;
+ }
+ 
+-function createUndiciClient(origin: string | URL, options: object): undici.Dispatcher {
+-	return withUndiciErrorListener(new undici.Client(origin, options as undici.Client.Options));
+-}
+-
+-function createUndiciOriginDispatcher(origin: string | URL, options: object): undici.Dispatcher {
+-	const dispatcherOptions = options as undici.Pool.Options;
+-	if (dispatcherOptions.connections === 1) {
+-		return createUndiciClient(origin, dispatcherOptions);
+-	}
+-	return withUndiciErrorListener(
+-		new undici.Pool(origin, {
+-			...dispatcherOptions,
+-			factory: createUndiciClient,
+-		}),
+-	);
+-}
+-
+-export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TIMEOUT_MS): void {
+-	const normalizedTimeoutMs = parseHttpIdleTimeoutMs(timeoutMs);
+-	if (normalizedTimeoutMs === undefined) {
+-		throw new Error(`Invalid HTTP idle timeout: ${String(timeoutMs)}`);
+-	}
++function installUndiciDispatcher(undici: typeof UndiciTypes, normalizedTimeoutMs: number): void {
++	const createUndiciClient = (origin: string | URL, options: object): UndiciTypes.Dispatcher =>
++		withUndiciErrorListener(new undici.Client(origin, options as UndiciTypes.Client.Options));
++	const createUndiciOriginDispatcher = (origin: string | URL, options: object): UndiciTypes.Dispatcher => {
++		const dispatcherOptions = options as UndiciTypes.Pool.Options;
++		if (dispatcherOptions.connections === 1) {
++			return createUndiciClient(origin, dispatcherOptions);
++		}
++		return withUndiciErrorListener(
++			new undici.Pool(origin, {
++				...dispatcherOptions,
++				factory: createUndiciClient,
++			}),
++		);
++	};
+ 	const dispatcher = withUndiciErrorListener(
+ 		new undici.EnvHttpProxyAgent({
+ 			allowH2: false,
+@@ -107,7 +108,58 @@ export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TI
+ 			? globalThis.fetch === originalGlobalFetch
+ 			: globalThis.fetch === installedGlobalFetch;
+ 	if (shouldInstallGlobals) {
+-		undici.install?.();
++		(undici as { install?: () => void }).install?.();
+ 		installedGlobalFetch = globalThis.fetch;
+ 	}
++	undiciConfigured = true;
++}
++
++async function ensureUndiciDispatcherAsync(timeoutMs: number): Promise<typeof UndiciTypes> {
++	const undici = (await import(UNDICI_SPEC)) as typeof UndiciTypes;
++	installUndiciDispatcher(undici, timeoutMs);
++	return undici;
++}
++
++export function configureHttpDispatcher(
++	timeoutMs: number = DEFAULT_HTTP_IDLE_TIMEOUT_MS,
++	options?: { lazy?: boolean },
++): void {
++	const normalizedTimeoutMs = parseHttpIdleTimeoutMs(timeoutMs);
++	if (normalizedTimeoutMs === undefined) {
++		throw new Error(`Invalid HTTP idle timeout: ${String(timeoutMs)}`);
++	}
++	pendingTimeoutMs = normalizedTimeoutMs;
++	const lazy = options?.lazy ?? isNativeHostExtensionMode();
++	if (!lazy) {
++		const undici = require(UNDICI_SPEC) as typeof UndiciTypes;
++		installUndiciDispatcher(undici, normalizedTimeoutMs);
++		return;
++	}
++	if (undiciConfigured) {
++		undiciInitPromise = ensureUndiciDispatcherAsync(pendingTimeoutMs).then(() => undefined);
++		return;
++	}
++	const shouldWrap =
++		installedGlobalFetch === undefined
++			? globalThis.fetch === originalGlobalFetch
++			: globalThis.fetch === installedGlobalFetch;
++	if (shouldWrap) {
++		const lazyFetch: typeof globalThis.fetch = async (...args) => {
++			let undiciMod: typeof UndiciTypes | undefined;
++			if (!undiciInitPromise) {
++				const p = ensureUndiciDispatcherAsync(pendingTimeoutMs);
++				undiciInitPromise = p.then(() => undefined);
++				undiciMod = await p;
++			} else {
++				await undiciInitPromise;
++			}
++			if (globalThis.fetch !== lazyFetch) {
++				return globalThis.fetch(...args);
++			}
++			const mod = undiciMod ?? ((await import(UNDICI_SPEC)) as typeof UndiciTypes);
++			return (mod.fetch as unknown as typeof globalThis.fetch)(...args);
++		};
++		globalThis.fetch = lazyFetch;
++		installedGlobalFetch = lazyFetch;
++	}
+ }
+diff --git a/packages/coding-agent/src/core/mcp-servers.ts b/packages/coding-agent/src/core/mcp-servers.ts
+index 88e436b..a056a68 100644
+--- a/packages/coding-agent/src/core/mcp-servers.ts
++++ b/packages/coding-agent/src/core/mcp-servers.ts
+@@ -7,9 +7,48 @@
+  * pi-mcp's shared `mcpServers` fields and pi's own), as validated here.
+  */
+ 
+-import { validateMcpServerConfig as validateMcpServerFields } from "@earendil-works/pi-mcp";
++import { existsSync } from "node:fs";
++import { createRequire } from "node:module";
++import { dirname, resolve } from "node:path";
++import { fileURLToPath } from "node:url";
++import type { validateMcpServerConfig as ValidateMcpServerConfigFn } from "@earendil-works/pi-mcp";
+ import type { McpHttpServerEntry, McpStdioServerEntry } from "./mcp-config-schema.ts";
+ 
++const require = createRequire(import.meta.url);
++const PI_MCP_SPEC = ["@earendil-works", "pi-mcp"].join("/");
++let cachedValidateMcpServerFields: typeof ValidateMcpServerConfigFn | undefined;
++
++function getValidateMcpServerFields(): typeof ValidateMcpServerConfigFn {
++	if (cachedValidateMcpServerFields) return cachedValidateMcpServerFields;
++	const __dir = dirname(fileURLToPath(import.meta.url));
++	const candidates = [
++		resolve(__dir, "../../../mcp/src/index.ts"),
++		resolve(__dir, "../../../mcp/dist/index.js"),
++		resolve(__dir, "../../../../mcp/dist/index.js"),
++		resolve(__dir, "../../../../../mcp/dist/index.js"),
++	];
++	let mod: { validateMcpServerConfig: typeof ValidateMcpServerConfigFn } | undefined;
++	for (const candidate of candidates) {
++		if (existsSync(candidate)) {
++			try {
++				mod = require(candidate) as { validateMcpServerConfig: typeof ValidateMcpServerConfigFn };
++				break;
++			} catch {
++				// Fall through to ESM import.meta.resolve
++			}
++		}
++	}
++	if (!mod) {
++		const resolved = fileURLToPath(import.meta.resolve(PI_MCP_SPEC));
++		mod = require(resolved) as { validateMcpServerConfig: typeof ValidateMcpServerConfigFn };
++	}
++	cachedValidateMcpServerFields = mod.validateMcpServerConfig;
++	return cachedValidateMcpServerFields;
++}
++
++const validateMcpServerFields: typeof ValidateMcpServerConfigFn = (...args) =>
++	getValidateMcpServerFields()(...args);
++
+ export type { McpOAuthConfig } from "./mcp-config-schema.ts";
+ 
+ /**
+diff --git a/packages/coding-agent/src/core/model-registry.ts b/packages/coding-agent/src/core/model-registry.ts
+index ebdcfd9..46db68a 100644
+--- a/packages/coding-agent/src/core/model-registry.ts
++++ b/packages/coding-agent/src/core/model-registry.ts
+@@ -245,4 +245,16 @@ export class ModelRegistry {
+ 	getRegisteredProviderIds(): readonly string[] {
+ 		return this.runtime.getRegisteredProviderIds();
+ 	}
++
++	ensureBuiltinProvider(providerId: string): Promise<Provider | undefined> {
++		return this.runtime.ensureBuiltinProvider(providerId);
++	}
++
++	ensureAllBuiltinsLoaded(): Promise<void> {
++		return this.runtime.ensureAllBuiltinsLoaded();
++	}
++
++	isAllBuiltinsLoaded(): boolean {
++		return this.runtime.isAllBuiltinsLoaded();
++	}
+ }
+diff --git a/packages/coding-agent/src/core/model-runtime.ts b/packages/coding-agent/src/core/model-runtime.ts
+index b56f1a0..4dfad0e 100644
+--- a/packages/coding-agent/src/core/model-runtime.ts
++++ b/packages/coding-agent/src/core/model-runtime.ts
+@@ -57,8 +57,7 @@ import {
+ 	type SimpleStreamOptions,
+ 	type StreamOptions,
+ } from "@earendil-works/pi-ai";
+-import * as builtinProviderCatalog from "@earendil-works/pi-ai/providers/all";
+-import { personalizeOpenRouterCatalog } from "@earendil-works/pi-ai/providers/openrouter";
++import * as lazyCatalog from "@earendil-works/pi-ai/providers/lazy-catalog";
+ import {
+ 	assertChatModel,
+ 	assertClassifierInputSupported,
+@@ -70,6 +69,7 @@ import {
+ import { getAgentDir } from "../config.ts";
+ import { operationSignal, raceWithAbortSignal } from "../utils/abort.ts";
+ import { AuthStorage as DefaultAuthStorage } from "./auth-storage.ts";
++import { isNativeHostExtensionMode } from "./extensions/loader.ts";
+ import { ModelConfig } from "./model-config.ts";
+ import { FileModelsStore, InMemoryCodingAgentModelsStore } from "./models-store.ts";
+ import {
+@@ -123,6 +123,13 @@ export interface CreateModelRuntimeOptions {
+ 	signal?: AbortSignal;
+ 	/** Skip initial catalog and availability refresh. Static models remain available. */
+ 	refreshOnCreate?: boolean;
++	/**
++	 * Load only configured, authenticated, env-backed, and `warmProviders` builtins at create() time.
++	 * Defaults to true in native-host mode or when `warmProviders` is specified (bypassed by PI_EAGER_MODEL_CATALOG=1).
++	 */
++	coldCatalog?: boolean;
++	/** Built-in provider IDs to warm eagerly when creating a cold catalog runtime. */
++	warmProviders?: readonly string[];
+ }
+ 
+ export interface ModelRuntimeAuthOverrides extends AuthOperationOptions {
+@@ -174,7 +181,7 @@ function mergeHeaders(
+ export class ModelRuntime implements Models {
+ 	private readonly models: MutableModels;
+ 	private readonly credentials: RuntimeCredentials;
+-	private readonly defaultBuiltins: ReadonlyMap<string, Provider>;
++	private readonly defaultBuiltins: Map<string, Provider>;
+ 	private readonly builtins = new Map<string, Provider>();
+ 	private readonly nativeExtensionProviders = new Map<string, Provider>();
+ 	private readonly extensionProviders = new Map<string, ProviderConfigInput>();
+@@ -183,6 +190,11 @@ export class ModelRuntime implements Models {
+ 	private readonly compositionErrors = new Map<string, string>();
+ 	private readonly modelsPath: string | undefined;
+ 	private readonly modelNetworkEnabled: boolean;
++	private readonly catalogBaseUrl: string | undefined;
++	private readonly builtinModelDataGeneratedAt: number | undefined;
++	private readonly coldCatalog: boolean;
++	private allBuiltinsLoaded = false;
++	private radiusProviderFactory?: (options?: any) => Provider;
+ 	private config: ModelConfig;
+ 	private snapshot: ModelRuntimeSnapshot = {
+ 		all: [],
+@@ -204,17 +216,58 @@ export class ModelRuntime implements Models {
+ 		modelsStore: ModelsStore,
+ 		providers: readonly Provider[],
+ 		modelNetworkEnabled: boolean,
++		catalogBaseUrl: string | undefined,
++		builtinModelDataGeneratedAt: number | undefined,
++		coldCatalog: boolean,
++		allBuiltinsLoaded: boolean,
++		radiusProviderFactory?: (options?: any) => Provider,
+ 	) {
+ 		this.credentials = credentials;
+ 		this.config = config;
+ 		this.modelsPath = modelsPath;
+ 		this.modelNetworkEnabled = modelNetworkEnabled;
++		this.catalogBaseUrl = catalogBaseUrl;
++		this.builtinModelDataGeneratedAt = builtinModelDataGeneratedAt;
++		this.coldCatalog = coldCatalog;
++		this.allBuiltinsLoaded = allBuiltinsLoaded;
++		this.radiusProviderFactory = radiusProviderFactory;
+ 		this.defaultBuiltins = new Map(providers.map((provider) => [provider.id, provider]));
+ 		for (const [providerId, provider] of this.defaultBuiltins) this.builtins.set(providerId, provider);
+ 		this.models = createModels({ credentials, modelsStore });
+ 		this.rebuildProviders();
+ 	}
+ 
++	private static async wrapBuiltinProviderAsync(
++		provider: Provider,
++		catalogBaseUrl: string | undefined,
++		builtinModelDataGeneratedAt: number | undefined,
++	): Promise<Provider> {
++		if (provider.id === "radius") return provider;
++		if (provider.id === "openrouter") {
++			const personalize = await lazyCatalog.loadOpenRouterPersonalizer();
++			if (personalize) {
++				return withPersonalizedCatalog(provider, personalize, catalogBaseUrl, builtinModelDataGeneratedAt);
++			}
++		}
++		return withRemoteCatalog(provider, catalogBaseUrl, builtinModelDataGeneratedAt);
++	}
++
++	private wrapBuiltinProviderSync(provider: Provider): Provider {
++		if (provider.id === "radius") return provider;
++		if (provider.id === "openrouter") {
++			const personalize = lazyCatalog.loadOpenRouterPersonalizerSync();
++			if (personalize) {
++				return withPersonalizedCatalog(
++					provider,
++					personalize,
++					this.catalogBaseUrl,
++					this.builtinModelDataGeneratedAt,
++				);
++			}
++		}
++		return withRemoteCatalog(provider, this.catalogBaseUrl, this.builtinModelDataGeneratedAt);
++	}
++
+ 	static async create(options: CreateModelRuntimeOptions = {}): Promise<ModelRuntime> {
+ 		const credentials = new RuntimeCredentials(options.credentials ?? DefaultAuthStorage.create(options.authPath));
+ 		const modelsPath =
+@@ -225,20 +278,39 @@ export class ModelRuntime implements Models {
+ 			(modelsPath
+ 				? new FileModelsStore(options.modelsStorePath ?? join(dirname(modelsPath), "models-store.json"))
+ 				: new InMemoryCodingAgentModelsStore());
+-		const builtinModelDataGeneratedAt = builtinProviderCatalog.getBuiltinModelDataGeneratedAt();
+-		const providers = builtinProviderCatalog.builtinProviders().map((provider) => {
+-			if (provider.id === "radius") return provider;
+-			// OpenRouter narrows the catalog to the models, limits and prices of the user's key.
+-			if (provider.id === "openrouter") {
+-				return withPersonalizedCatalog(
+-					provider,
+-					personalizeOpenRouterCatalog,
+-					options.catalogBaseUrl,
+-					builtinModelDataGeneratedAt,
+-				);
+-			}
+-			return withRemoteCatalog(provider, options.catalogBaseUrl, builtinModelDataGeneratedAt);
++		const builtinModelDataGeneratedAt = lazyCatalog.getBuiltinModelDataGeneratedAt();
++		const coldCatalog =
++			process.env.PI_EAGER_MODEL_CATALOG === "1"
++				? false
++				: (options.coldCatalog ?? (options.warmProviders !== undefined ? true : isNativeHostExtensionMode()));
++
++		let rawProviders: Provider[];
++		let allBuiltinsLoaded: boolean;
++		if (coldCatalog) {
++			const storedCreds = await credentials.list({ signal: options.signal }).catch(() => []);
++			const warmIds = new Set<string>([
++				...config.getProviderIds(),
++				...storedCreds.map((entry) => entry.providerId),
++				...lazyCatalog.detectEnvConfiguredBuiltinProviders(),
++				...(options.warmProviders ?? []),
++			]);
++			const activeBuiltinIds = [...warmIds].filter((id) => lazyCatalog.isBuiltinProviderId(id));
++			rawProviders = await lazyCatalog.loadBuiltinProvidersByIds(activeBuiltinIds);
++			allBuiltinsLoaded = activeBuiltinIds.length >= lazyCatalog.BUILTIN_PROVIDER_INDEX.size;
++		} else {
++			rawProviders = await lazyCatalog.loadAllBuiltinProviders();
++			allBuiltinsLoaded = true;
++		}
++		const providers = await Promise.all(
++			rawProviders.map((provider) =>
++				ModelRuntime.wrapBuiltinProviderAsync(provider, options.catalogBaseUrl, builtinModelDataGeneratedAt),
++			),
++		);
++		const needsRadius = config.getProviderIds().some((id) => {
++			const cfg = config.getProvider(id);
++			return cfg?.oauth === "radius" && Boolean(cfg.baseUrl);
+ 		});
++		const radiusFactory = needsRadius ? await lazyCatalog.loadRadiusProviderFactory() : undefined;
+ 		const runtime = new ModelRuntime(
+ 			credentials,
+ 			config,
+@@ -246,6 +318,11 @@ export class ModelRuntime implements Models {
+ 			modelsStore,
+ 			providers,
+ 			process.env.PI_OFFLINE === undefined,
++			options.catalogBaseUrl,
++			builtinModelDataGeneratedAt,
++			coldCatalog,
++			allBuiltinsLoaded,
++			radiusFactory,
+ 		);
+ 		runtime.configureRadiusProviders();
+ 		runtime.rebuildProviders();
+@@ -274,9 +351,11 @@ export class ModelRuntime implements Models {
+ 		for (const providerId of this.config.getProviderIds()) {
+ 			const config = this.config.getProvider(providerId);
+ 			if (config?.oauth !== "radius" || !config.baseUrl) continue;
++			const factory = (this.radiusProviderFactory ??= lazyCatalog.loadRadiusProviderFactorySync());
++			if (!factory) continue;
+ 			this.builtins.set(
+ 				providerId,
+-				builtinProviderCatalog.radiusProvider({
++				factory({
+ 					id: providerId,
+ 					name: config.name ?? providerId,
+ 					gateway: config.baseUrl.replace(/\/v1\/?$/u, ""),
+@@ -285,6 +364,60 @@ export class ModelRuntime implements Models {
+ 		}
+ 	}
+ 
++	isAllBuiltinsLoaded(): boolean {
++		return this.allBuiltinsLoaded;
++	}
++
++	private ensureBuiltinProviderSync(providerId: string): Provider | undefined {
++		if (this.defaultBuiltins.has(providerId)) return this.builtins.get(providerId);
++		if (!lazyCatalog.isBuiltinProviderId(providerId)) return undefined;
++		const raw = lazyCatalog.loadBuiltinProviderSync(providerId);
++		if (!raw) return undefined;
++		const wrapped = this.wrapBuiltinProviderSync(raw);
++		this.defaultBuiltins.set(wrapped.id, wrapped);
++		this.builtins.set(wrapped.id, wrapped);
++		this.recomposeProvider(wrapped.id);
++		this.updateModelSnapshot();
++		return wrapped;
++	}
++
++	async ensureBuiltinProvider(providerId: string): Promise<Provider | undefined> {
++		if (this.defaultBuiltins.has(providerId)) return this.builtins.get(providerId);
++		if (!lazyCatalog.isBuiltinProviderId(providerId)) return undefined;
++		const raw = await lazyCatalog.loadBuiltinProvider(providerId);
++		if (!raw) return undefined;
++		const wrapped = await ModelRuntime.wrapBuiltinProviderAsync(
++			raw,
++			this.catalogBaseUrl,
++			this.builtinModelDataGeneratedAt,
++		);
++		this.defaultBuiltins.set(wrapped.id, wrapped);
++		this.builtins.set(wrapped.id, wrapped);
++		this.recomposeProvider(wrapped.id);
++		this.updateModelSnapshot();
++		return wrapped;
++	}
++
++	async ensureAllBuiltinsLoaded(): Promise<void> {
++		if (this.allBuiltinsLoaded) return;
++		const missing = lazyCatalog.getBuiltinProviderIds().filter((id) => !this.defaultBuiltins.has(id));
++		if (missing.length > 0) {
++			const raws = await lazyCatalog.loadBuiltinProvidersByIds(missing);
++			const wrapped = await Promise.all(
++				raws.map((provider) =>
++					ModelRuntime.wrapBuiltinProviderAsync(provider, this.catalogBaseUrl, this.builtinModelDataGeneratedAt),
++				),
++			);
++			for (const provider of wrapped) {
++				this.defaultBuiltins.set(provider.id, provider);
++				this.builtins.set(provider.id, provider);
++				this.recomposeProvider(provider.id);
++			}
++			this.updateModelSnapshot();
++		}
++		this.allBuiltinsLoaded = true;
++	}
++
+ 	private providerIds(): Set<string> {
+ 		return new Set([
+ 			...this.builtins.keys(),
+@@ -444,18 +577,32 @@ export class ModelRuntime implements Models {
+ 	}
+ 
+ 	getProvider(providerId: string): Provider | undefined {
+-		return this.models.getProvider(providerId);
++		let provider = this.models.getProvider(providerId);
++		if (!provider && this.coldCatalog && lazyCatalog.isBuiltinProviderId(providerId)) {
++			this.ensureBuiltinProviderSync(providerId);
++			provider = this.models.getProvider(providerId);
++		}
++		return provider;
+ 	}
+ 
+ 	getModels(providerId?: string): readonly Model<Api>[] {
++		if (providerId && this.coldCatalog && !this.models.getProvider(providerId) && lazyCatalog.isBuiltinProviderId(providerId)) {
++			this.ensureBuiltinProviderSync(providerId);
++		}
+ 		return this.models.getModels(providerId);
+ 	}
+ 
+ 	getModel(providerId: string, modelId: string): Model<Api> | undefined {
++		if (this.coldCatalog && !this.models.getProvider(providerId) && lazyCatalog.isBuiltinProviderId(providerId)) {
++			this.ensureBuiltinProviderSync(providerId);
++		}
+ 		return this.models.getModel(providerId, modelId);
+ 	}
+ 
+ 	getModelsOfType<TType extends ModelType>(type: TType, providerId?: string): readonly ModelTypeMap[TType][] {
++		if (providerId && this.coldCatalog && !this.models.getProvider(providerId) && lazyCatalog.isBuiltinProviderId(providerId)) {
++			this.ensureBuiltinProviderSync(providerId);
++		}
+ 		return this.models.getModelsOfType(type, providerId);
+ 	}
+ 
+@@ -464,10 +611,16 @@ export class ModelRuntime implements Models {
+ 		providerId: string,
+ 		modelId: string,
+ 	): ModelTypeMap[TType] | undefined {
++		if (this.coldCatalog && !this.models.getProvider(providerId) && lazyCatalog.isBuiltinProviderId(providerId)) {
++			this.ensureBuiltinProviderSync(providerId);
++		}
+ 		return this.models.getModelOfType(type, providerId, modelId);
+ 	}
+ 
+ 	getAllModels(providerId?: string): readonly AnyModel[] {
++		if (providerId && this.coldCatalog && !this.models.getProvider(providerId) && lazyCatalog.isBuiltinProviderId(providerId)) {
++			this.ensureBuiltinProviderSync(providerId);
++		}
+ 		return this.models.getAllModels(providerId);
+ 	}
+ 
+@@ -484,11 +637,17 @@ export class ModelRuntime implements Models {
+ 	}
+ 
+ 	async checkAuth(providerId: string, options?: AuthOperationOptions): Promise<AuthCheck | undefined> {
++		if (this.coldCatalog && !this.models.getProvider(providerId) && lazyCatalog.isBuiltinProviderId(providerId)) {
++			await this.ensureBuiltinProvider(providerId);
++		}
+ 		return this.models.checkAuth(providerId, options);
+ 	}
+ 
+ 	async getAvailable(providerId?: string, options?: AuthOperationOptions): Promise<readonly Model<Api>[]> {
+ 		if (providerId) {
++			if (this.coldCatalog && !this.models.getProvider(providerId) && lazyCatalog.isBuiltinProviderId(providerId)) {
++				await this.ensureBuiltinProvider(providerId);
++			}
+ 			const errorSeq = ++this.availabilityErrorSeq;
+ 			try {
+ 				const available = await this.models.getAvailable(providerId, options);
+@@ -559,6 +718,14 @@ export class ModelRuntime implements Models {
+ 		providerOrModel: string | AnyModel,
+ 		overrides: ModelRuntimeAuthOverrides = {},
+ 	): Promise<AuthResult | undefined> {
++		const targetProviderId = typeof providerOrModel === "string" ? providerOrModel : providerOrModel.provider;
++		if (
++			this.coldCatalog &&
++			!this.models.getProvider(targetProviderId) &&
++			lazyCatalog.isBuiltinProviderId(targetProviderId)
++		) {
++			await this.ensureBuiltinProvider(targetProviderId);
++		}
+ 		if (typeof providerOrModel === "string") return this.models.getAuth(providerOrModel, overrides);
+ 		const resolution = await this.models.getAuth(providerOrModel, overrides);
+ 		if (!resolution) return undefined;
+@@ -622,6 +789,9 @@ export class ModelRuntime implements Models {
+ 	setRuntimeApiKey(providerId: string, apiKey: string, options: AuthOperationOptions = {}): Promise<void> {
+ 		const signal = operationSignal(options.signal);
+ 		return this.enqueueCredentialOperation(providerId, signal, async () => {
++			if (this.coldCatalog && !this.defaultBuiltins.has(providerId) && lazyCatalog.isBuiltinProviderId(providerId)) {
++				await this.ensureBuiltinProvider(providerId);
++			}
+ 			this.credentials.setRuntimeApiKey(providerId, apiKey);
+ 			await this.synchronizeCredentialState(
+ 				providerId,
+@@ -635,6 +805,9 @@ export class ModelRuntime implements Models {
+ 	removeRuntimeApiKey(providerId: string, options: AuthOperationOptions = {}): Promise<void> {
+ 		const signal = operationSignal(options.signal);
+ 		return this.enqueueCredentialOperation(providerId, signal, async () => {
++			if (this.coldCatalog && !this.defaultBuiltins.has(providerId) && lazyCatalog.isBuiltinProviderId(providerId)) {
++				await this.ensureBuiltinProvider(providerId);
++			}
+ 			this.credentials.removeRuntimeApiKey(providerId);
+ 			await this.synchronizeCredentialState(providerId, "removeRuntimeApiKey", undefined, signal);
+ 		});
+@@ -680,7 +853,11 @@ export class ModelRuntime implements Models {
+ 		model: TModel;
+ 		options: Omit<TOptions, "transformHeaders"> & ProviderRequestOptions<TModel>;
+ 	}> {
+-		const provider = this.models.getProvider(model.provider);
++		let provider = this.models.getProvider(model.provider);
++		if (!provider && this.coldCatalog && lazyCatalog.isBuiltinProviderId(model.provider)) {
++			await this.ensureBuiltinProvider(model.provider);
++			provider = this.models.getProvider(model.provider);
++		}
+ 		if (!provider) throw new ModelsError("provider", `Unknown provider: ${model.provider}`);
+ 		const resolution = await this.getAuth(model, {
+ 			apiKey: options?.apiKey,
+@@ -873,6 +1050,9 @@ export class ModelRuntime implements Models {
+ 	): Promise<Credential> {
+ 		const signal = operationSignal(interaction.signal);
+ 		return this.enqueueCredentialOperation(providerId, signal, async () => {
++			if (this.coldCatalog && !this.defaultBuiltins.has(providerId) && lazyCatalog.isBuiltinProviderId(providerId)) {
++				await this.ensureBuiltinProvider(providerId);
++			}
+ 			const credential = await this.models.login(providerId, type, { ...interaction, signal }, options);
+ 			await this.synchronizeCredentialState(providerId, "login", credential, signal);
+ 			return credential;
+@@ -882,6 +1062,9 @@ export class ModelRuntime implements Models {
+ 	logout(providerId: string, options: AuthOperationOptions = {}): Promise<void> {
+ 		const signal = operationSignal(options.signal);
+ 		return this.enqueueCredentialOperation(providerId, signal, async () => {
++			if (this.coldCatalog && !this.defaultBuiltins.has(providerId) && lazyCatalog.isBuiltinProviderId(providerId)) {
++				await this.ensureBuiltinProvider(providerId);
++			}
+ 			await this.models.logout(providerId, { signal });
+ 			await this.synchronizeCredentialState(providerId, "logout", undefined, signal);
+ 		});
+@@ -889,6 +1072,30 @@ export class ModelRuntime implements Models {
+ 
+ 	async refresh(options: ModelsRefreshOptions = {}): Promise<ModelsRefreshResult> {
+ 		this.config = await ModelConfig.load(this.modelsPath);
++		const needsRadius = this.config.getProviderIds().some((id) => {
++			const cfg = this.config.getProvider(id);
++			return cfg?.oauth === "radius" && Boolean(cfg.baseUrl);
++		});
++		if (needsRadius && !this.radiusProviderFactory) {
++			this.radiusProviderFactory = await lazyCatalog.loadRadiusProviderFactory();
++		}
++		if (this.coldCatalog) {
++			const toWarm = new Set<string>(this.config.getProviderIds());
++			for (const id of options.providers ?? []) toWarm.add(id);
++			const missing = [...toWarm].filter((id) => !this.defaultBuiltins.has(id) && lazyCatalog.isBuiltinProviderId(id));
++			if (missing.length > 0) {
++				const raws = await lazyCatalog.loadBuiltinProvidersByIds(missing);
++				const wrapped = await Promise.all(
++					raws.map((provider) =>
++						ModelRuntime.wrapBuiltinProviderAsync(provider, this.catalogBaseUrl, this.builtinModelDataGeneratedAt),
++					),
++				);
++				for (const provider of wrapped) {
++					this.defaultBuiltins.set(provider.id, provider);
++					this.builtins.set(provider.id, provider);
++				}
++			}
++		}
+ 		this.configureRadiusProviders();
+ 		if (options.providers) {
+ 			for (const providerId of new Set(options.providers)) this.recomposeProvider(providerId);
+@@ -969,6 +1176,9 @@ export class ModelRuntime implements Models {
+ 	}
+ 
+ 	registerProvider(providerId: string, config: ProviderConfigInput): void {
++		if (this.coldCatalog && !this.defaultBuiltins.has(providerId) && lazyCatalog.isBuiltinProviderId(providerId)) {
++			this.ensureBuiltinProviderSync(providerId);
++		}
+ 		// Validate the incoming registration on its own, like the legacy registry:
+ 		// a broken re-registration must throw without touching the stored config.
+ 		validateExtensionProvider(providerId, this.builtins.get(providerId), this.config.getProvider(providerId), config);
+@@ -1078,6 +1288,9 @@ export class ModelRuntime implements Models {
+ 
+ 	/** A catalog chat model that is not virtual. */
+ 	getPhysicalModel(providerId: string, modelId: string): Model<Api> | undefined {
++		if (this.coldCatalog && !this.models.getProvider(providerId) && lazyCatalog.isBuiltinProviderId(providerId)) {
++			this.ensureBuiltinProviderSync(providerId);
++		}
+ 		const model = this.models.getModel(providerId, modelId);
+ 		return model && !isVirtualModel(model) ? model : undefined;
+ 	}
+diff --git a/packages/coding-agent/src/core/package-manager.ts b/packages/coding-agent/src/core/package-manager.ts
+index 8543d01..96ebe2f 100644
+--- a/packages/coding-agent/src/core/package-manager.ts
++++ b/packages/coding-agent/src/core/package-manager.ts
+@@ -33,11 +33,19 @@ function getEnv(): NodeJS.ProcessEnv {
+ 	}
+ }
+ 
++import { createRequire } from "node:module";
+ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+ import type { Readable } from "node:stream";
+ import ignore from "ignore";
+ import { minimatch } from "minimatch";
+-import { gt, maxSatisfying, rcompare, satisfies, valid, validRange } from "semver";
++import type * as SemverTypes from "semver";
++
++const _pmRequire = createRequire(import.meta.url);
++const SEMVER_SPEC = ["sem", "ver"].join("");
++let _semver: typeof SemverTypes | undefined;
++function getSemver(): typeof SemverTypes {
++	return (_semver ??= _pmRequire(SEMVER_SPEC) as typeof SemverTypes);
++}
+ import { CONFIG_DIR_NAME } from "../config.ts";
+ import { spawnProcess, spawnProcessSync, waitForChildProcess } from "../utils/child-process.ts";
+ import { type GitSource, parseGitUrl } from "../utils/git.ts";
+@@ -88,11 +96,11 @@ export function isOfflineModeEnabled(): boolean {
+ }
+ 
+ function isExactNpmVersion(version: string | undefined): boolean {
+-	return valid(version ?? "") !== null;
++	return getSemver().valid(version ?? "") !== null;
+ }
+ 
+ function getNpmVersionRange(version: string | undefined): string | undefined {
+-	return version ? (validRange(version) ?? undefined) : undefined;
++	return version ? (getSemver().validRange(version) ?? undefined) : undefined;
+ }
+ 
+ export interface PathMetadata {
+@@ -1341,7 +1349,7 @@ export class DefaultPackageManager implements PackageManager {
+ 
+ 		try {
+ 			const targetVersion = await this.getLatestNpmVersion(source.version ? source.spec : source.name, source.range);
+-			return { shouldUpdate: gt(targetVersion, installedVersion), installedVersion, targetVersion };
++			return { shouldUpdate: getSemver().gt(targetVersion, installedVersion), installedVersion, targetVersion };
+ 		} catch {
+ 			// Preserve existing update behavior when version lookup fails.
+ 			return { shouldUpdate: true, installedVersion };
+@@ -1717,7 +1725,7 @@ export class DefaultPackageManager implements PackageManager {
+ 		if (!installedVersion) {
+ 			return false;
+ 		}
+-		return source.range ? satisfies(installedVersion, source.range) : true;
++		return source.range ? getSemver().satisfies(installedVersion, source.range) : true;
+ 	}
+ 
+ 	private async npmHasAvailableUpdate(source: NpmSource, installedPath: string): Promise<boolean> {
+@@ -1732,7 +1740,7 @@ export class DefaultPackageManager implements PackageManager {
+ 
+ 		try {
+ 			const targetVersion = await this.getLatestNpmVersion(source.version ? source.spec : source.name, source.range);
+-			return gt(targetVersion, installedVersion);
++			return getSemver().gt(targetVersion, installedVersion);
+ 		} catch {
+ 			return false;
+ 		}
+@@ -1765,7 +1773,8 @@ export class DefaultPackageManager implements PackageManager {
+ 		}
+ 		if (Array.isArray(parsed)) {
+ 			const versions = parsed.filter((value): value is string => typeof value === "string" && value.length > 0);
+-			const latest = range ? maxSatisfying(versions, range) : [...versions].sort(rcompare)[0];
++			const sv = getSemver();
++			const latest = range ? sv.maxSatisfying(versions, range) : [...versions].sort(sv.rcompare)[0];
+ 			if (latest) return latest;
+ 		}
+ 		throw new Error("Unexpected response from npm view");
+diff --git a/packages/coding-agent/src/core/radius-mcp.ts b/packages/coding-agent/src/core/radius-mcp.ts
+index 13a9751..2e4fa9e 100644
+--- a/packages/coding-agent/src/core/radius-mcp.ts
++++ b/packages/coding-agent/src/core/radius-mcp.ts
+@@ -1,9 +1,10 @@
+ import path from "node:path";
+-import { mcpNamespace } from "@earendil-works/pi-mcp";
+ import { loadMcpConfig } from "../extensions/mcp/config.ts";
+ import type { McpHttpServerConfig } from "./mcp-servers.ts";
+ import { RADIUS_MCP_URL } from "./radius.ts";
+ 
++const mcpNamespace = (server: string): string => `mcp__${server.replace(/-/g, "_")}`;
++
+ /** Change to the global mcp.json that points the Radius MCP server at a Radius login. */
+ export interface RadiusMcpServerPlan {
+ 	mcpPath: string;
+diff --git a/packages/coding-agent/src/core/resource-loader.ts b/packages/coding-agent/src/core/resource-loader.ts
+index 5bb1d4d..2c1620e 100644
+--- a/packages/coding-agent/src/core/resource-loader.ts
++++ b/packages/coding-agent/src/core/resource-loader.ts
+@@ -798,12 +798,35 @@ export class DefaultResourceLoader implements ResourceLoader {
+ 			this.eventBus,
+ 			runtime,
+ 		);
++		const ownedNonReplaceableNames = new Map<string, Extension>();
++		for (const extension of result.extensions) {
++			if (extension.replaceable) continue;
++			for (const name of extension.tools.keys()) ownedNonReplaceableNames.set(`tool:${name}`, extension);
++			for (const name of extension.commands.keys()) ownedNonReplaceableNames.set(`command:${name}`, extension);
++			for (const name of extension.flags.keys()) ownedNonReplaceableNames.set(`flag:${name}`, extension);
++		}
+ 		for (const path of paths.filter(isBuiltinPath)) {
+ 			const builtin = this.builtinExtensions.get(path.slice(BUILTIN_PATH_PREFIX.length));
+ 			if (!builtin) {
+ 				result.errors.push({ path, error: `Unknown built-in extension: ${path}` });
+ 				continue;
+ 			}
++			if (builtin.replaceable && builtin.replaceableNames?.length) {
++				const replacedName = builtin.replaceableNames.find((name) => ownedNonReplaceableNames.has(name));
++				if (replacedName) {
++					const replacementExt = ownedNonReplaceableNames.get(replacedName)!;
++					const builtinName = path.slice(BUILTIN_PATH_PREFIX.length);
++					const [kind, rawName] = replacedName.split(":", 2);
++					const registeredName =
++						kind === "command" ? `/${rawName}` : kind === "flag" ? `--${rawName}` : rawName;
++					result.warnings ??= [];
++					result.warnings.push({
++						path,
++						warning: `Extension ${replacementExt.path} registers ${kind} \`${registeredName}\`, so built-in extension \`${builtinName}\` was not loaded. To use \`${builtinName}\`, run \`pi config\` and make sure it is enabled under Built-in extensions, then disable or remove the existing extension. We recommend only having one or the other loaded at a time.`,
++					});
++					continue;
++				}
++			}
+ 			try {
+ 				const extension = await loadExtensionFromFactory(
+ 					builtin.factory,
+diff --git a/packages/coding-agent/src/core/tools/edit-diff.ts b/packages/coding-agent/src/core/tools/edit-diff.ts
+index 02a01a7..5f68771 100644
+--- a/packages/coding-agent/src/core/tools/edit-diff.ts
++++ b/packages/coding-agent/src/core/tools/edit-diff.ts
+@@ -2,12 +2,20 @@
+  * Shared diff computation utilities for the edit and similar tools.
+  */
+ 
+-import * as Diff from "diff";
++import { createRequire } from "node:module";
++import type * as DiffTypes from "diff";
+ import { constants } from "fs";
+ import { access, readFile } from "fs/promises";
+ import { splitBom } from "../../utils/text.ts";
+ import { resolveToCwd } from "./path-utils.ts";
+ 
++const require = createRequire(import.meta.url);
++const DIFF_SPEC = ["di", "ff"].join("");
++let cachedDiff: typeof DiffTypes | undefined;
++function getDiff(): typeof DiffTypes {
++	return (cachedDiff ??= require(DIFF_SPEC) as typeof DiffTypes);
++}
++
+ export function normalizeToLF(text: string): string {
+ 	return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+ }
+@@ -407,6 +415,7 @@ export function applyEditsToNormalizedContent(
+ 
+ /** Generate a standard unified patch. */
+ export function generateUnifiedPatch(path: string, oldContent: string, newContent: string, contextLines = 4): string {
++	const Diff = getDiff();
+ 	return Diff.createTwoFilesPatch(path, path, oldContent, newContent, undefined, undefined, {
+ 		context: contextLines,
+ 		headerOptions: Diff.FILE_HEADERS_ONLY,
+@@ -422,6 +431,7 @@ export function generateDiffString(
+ 	newContent: string,
+ 	contextLines = 4,
+ ): { diff: string; firstChangedLine: number | undefined } {
++	const Diff = getDiff();
+ 	const lineNumWidth = String(Math.max(countLines(oldContent), countLines(newContent))).length;
+ 	const { output, firstChangedLine } = formatDisplayDiff(
+ 		Diff.diffLines(oldContent, newContent),
+@@ -448,7 +458,7 @@ function countLineFeeds(text: string, start: number, end: number): number {
+ 
+ /** Format jsdiff line parts as display diff lines, numbering from the given 1-based old and new lines. */
+ function formatDisplayDiff(
+-	parts: Diff.ChangeObject<string>[],
++	parts: DiffTypes.ChangeObject<string>[],
+ 	oldStartLine: number,
+ 	newStartLine: number,
+ 	lineNumWidth: number,
+@@ -593,10 +603,11 @@ export function generateEditDiff(
+ 	replacements: TextReplacement[],
+ 	contextLines = 4,
+ ): EditDiff {
++	const Diff = getDiff();
+ 	const lineNumWidth = String(Math.max(countLines(baseContent), countLines(newContent))).length;
+ 	const skipMarker = ` ${"".padStart(lineNumWidth, " ")} ...`;
+ 	const output: string[] = [];
+-	const hunks: Diff.StructuredPatchHunk[] = [];
++	const hunks: DiffTypes.StructuredPatchHunk[] = [];
+ 	let firstChangedLine: number | undefined;
+ 	for (const window of getDiffWindows(baseContent, replacements)) {
+ 		const oldText = baseContent.slice(window.oldStart, window.oldEnd);
+diff --git a/packages/coding-agent/src/extensions/index.ts b/packages/coding-agent/src/extensions/index.ts
+index 81461dd..32a0a3e 100644
+--- a/packages/coding-agent/src/extensions/index.ts
++++ b/packages/coding-agent/src/extensions/index.ts
+@@ -1,14 +1,35 @@
+-import type { InlineExtension } from "../core/extensions/types.ts";
+-import codemodeExtension from "./codemode/index.ts";
+-import llamaExtension from "./llama/index.ts";
+-import mcpExtension from "./mcp/index.ts";
+-import toolSearchExtension from "./tool-search/index.ts";
++import type { ExtensionFactory, InlineExtension } from "../core/extensions/types.ts";
++
++function lazyBuiltin(loader: () => Promise<{ default: ExtensionFactory }>): ExtensionFactory {
++	return async (pi) => {
++		const mod = await loader();
++		return mod.default(pi);
++	};
++}
+ 
+ export const builtInExtensions: InlineExtension[] = [
+-	{ name: "llama.cpp", factory: llamaExtension, builtin: true },
++	{ name: "llama.cpp", factory: lazyBuiltin(() => import("./llama/index.ts")), builtin: true },
+ 	// Replaceable: an extension that registers `codemode`, `tool_search`, or `/mcp` (such as a third-party
+ 	// MCP extension) takes over instead of running alongside the built-in one.
+-	{ name: "codemode", factory: codemodeExtension, replaceable: true, builtin: true },
+-	{ name: "tool-search", factory: toolSearchExtension, replaceable: true, builtin: true },
+-	{ name: "mcp", factory: mcpExtension, replaceable: true, builtin: true },
++	{
++		name: "codemode",
++		factory: lazyBuiltin(() => import("./codemode/index.ts")),
++		replaceable: true,
++		replaceableNames: ["tool:codemode"],
++		builtin: true,
++	},
++	{
++		name: "tool-search",
++		factory: lazyBuiltin(() => import("./tool-search/index.ts")),
++		replaceable: true,
++		replaceableNames: ["tool:tool_search"],
++		builtin: true,
++	},
++	{
++		name: "mcp",
++		factory: lazyBuiltin(() => import("./mcp/index.ts")),
++		replaceable: true,
++		replaceableNames: ["command:mcp"],
++		builtin: true,
++	},
+ ];
+diff --git a/packages/coding-agent/src/headless.ts b/packages/coding-agent/src/headless.ts
+index d360a78..1aae079 100644
+--- a/packages/coding-agent/src/headless.ts
++++ b/packages/coding-agent/src/headless.ts
+@@ -439,15 +439,32 @@ export {
+ 	type VirtualModelDefinition,
+ 	type VirtualModelStateData,
+ } from "./core/virtual-models.ts";
+-export { type CodemodeExtensionOptions, createCodemodeExtension } from "./extensions/codemode/index.ts";
++export type { CodemodeExtensionOptions } from "./extensions/codemode/index.ts";
++export function createCodemodeExtension(options?: import("./extensions/codemode/index.ts").CodemodeExtensionOptions) {
++	return async (pi: import("./core/extensions/types.ts").ExtensionAPI) => {
++		const mod = await import("./extensions/codemode/index.ts");
++		return mod.createCodemodeExtension(options)(pi);
++	};
++}
+ export type { CodemodeStoreEntryData, CodemodeToolDetails } from "./extensions/codemode/tool.ts";
+ export async function loadBuiltInExtensions() {
+ 	const mod = await import("./extensions/index.ts");
+ 	return mod.builtInExtensions;
+ }
+ export type { LoadedMcpConfig, McpExposure, McpServerConfig, McpServerEntry } from "./extensions/mcp/config.ts";
+-export { createMcpExtension, type McpExtensionOptions, type McpTransportFactory } from "./extensions/mcp/index.ts";
+-export { createToolSearchExtension } from "./extensions/tool-search/index.ts";
++export type { McpExtensionOptions, McpTransportFactory } from "./extensions/mcp/index.ts";
++export function createMcpExtension(options?: import("./extensions/mcp/index.ts").McpExtensionOptions) {
++	return async (pi: import("./core/extensions/types.ts").ExtensionAPI) => {
++		const mod = await import("./extensions/mcp/index.ts");
++		return mod.createMcpExtension(options)(pi);
++	};
++}
++export function createToolSearchExtension() {
++	return async (pi: import("./core/extensions/types.ts").ExtensionAPI) => {
++		const mod = await import("./extensions/tool-search/index.ts");
++		return mod.createToolSearchExtension()(pi);
++	};
++}
+ export {
+ 	bootstrapNativeHostRuntime,
+ 	type NativeHostBootstrapOptions,
+diff --git a/packages/coding-agent/src/utils/frontmatter.ts b/packages/coding-agent/src/utils/frontmatter.ts
+index 5448107..7a4902c 100644
+--- a/packages/coding-agent/src/utils/frontmatter.ts
++++ b/packages/coding-agent/src/utils/frontmatter.ts
+@@ -1,4 +1,4 @@
+-import { parse } from "yaml";
++import { createRequire } from "node:module";
+ import { stripBom } from "./text.ts";
+ 
+ type ParsedFrontmatter<T extends Record<string, unknown>> = {
+@@ -6,6 +6,17 @@ type ParsedFrontmatter<T extends Record<string, unknown>> = {
+ 	body: string;
+ };
+ 
++const require = createRequire(import.meta.url);
++const YAML_SPEC = ["ya", "ml"].join("");
++let cachedYamlParse: ((src: string) => unknown) | undefined;
++
++function getYamlParse(): (src: string) => unknown {
++	if (!cachedYamlParse) {
++		cachedYamlParse = (require(YAML_SPEC) as { parse: (src: string) => unknown }).parse;
++	}
++	return cachedYamlParse;
++}
++
+ const normalizeNewlines = (value: string): string => value.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+ 
+ const extractFrontmatter = (content: string): { yamlString: string | null; body: string } => {
+@@ -26,6 +37,63 @@ const extractFrontmatter = (content: string): { yamlString: string | null; body:
+ 	};
+ };
+ 
++const SIMPLE_KEY_RE = /^[A-Za-z_][A-Za-z0-9_-]*$/;
++const SPECIAL_YAML_SCALAR_RE =
++	/^(?:true|false|null|~|yes|no|on|off|[-+]?(?:\d[\d_]*(?:\.[\d_]*)?|\.\d[\d_]*)(?:[eE][-+]?\d+)?|0x[0-9a-fA-F_]+|0o[0-7_]+|\.inf|-\.inf|\.nan)$/i;
++
++/**
++ * Fast path for flat scalar `key: value` frontmatter (typical SKILL.md and prompt files).
++ * Returns null for any construct requiring full YAML semantics (nesting, lists, multiline,
++ * comments inside values, escapes, anchors, timestamps, or invalid syntax).
++ */
++function tryParseSimpleYaml(src: string): Record<string, unknown> | null {
++	const out: Record<string, unknown> = {};
++	for (const rawLine of src.split("\n")) {
++		const trimmed = rawLine.trim();
++		if (!trimmed || trimmed.startsWith("#")) continue;
++		if (/^\s/.test(rawLine) || trimmed.startsWith("-")) return null;
++		const colonIdx = trimmed.indexOf(":");
++		if (colonIdx <= 0) return null;
++		const key = trimmed.slice(0, colonIdx).trim();
++		if (!SIMPLE_KEY_RE.test(key)) return null;
++		const rawVal = trimmed.slice(colonIdx + 1).trim();
++		if (!rawVal) return null;
++		const first = rawVal[0]!;
++		if (
++			first === "|" ||
++			first === ">" ||
++			first === "[" ||
++			first === "{" ||
++			first === "&" ||
++			first === "*" ||
++			first === "!" ||
++			first === "%" ||
++			first === "@" ||
++			first === "`"
++		) {
++			return null;
++		}
++		if (first === '"' || first === "'") {
++			if (rawVal.length < 2 || rawVal[rawVal.length - 1] !== first) return null;
++			const inner = rawVal.slice(1, -1);
++			if (inner.includes(first) || (first === '"' && inner.includes("\\"))) return null;
++			out[key] = inner;
++			continue;
++		}
++		if (rawVal.includes(" #") || rawVal.includes("\t#") || rawVal.includes(": ")) return null;
++		if (rawVal === "true") {
++			out[key] = true;
++		} else if (rawVal === "false") {
++			out[key] = false;
++		} else if (SPECIAL_YAML_SCALAR_RE.test(rawVal) || /^\d{4}-\d{2}-\d{2}/.test(rawVal)) {
++			return null;
++		} else {
++			out[key] = rawVal;
++		}
++	}
++	return out;
++}
++
+ export const parseFrontmatter = <T extends Record<string, unknown> = Record<string, unknown>>(
+ 	content: string,
+ ): ParsedFrontmatter<T> => {
+@@ -33,7 +101,11 @@ export const parseFrontmatter = <T extends Record<string, unknown> = Record<stri
+ 	if (!yamlString) {
+ 		return { frontmatter: {} as T, body };
+ 	}
+-	const parsed = parse(yamlString);
++	const simple = tryParseSimpleYaml(yamlString);
++	if (simple !== null) {
++		return { frontmatter: simple as T, body };
++	}
++	const parsed = getYamlParse()(yamlString);
+ 	return { frontmatter: (parsed ?? {}) as T, body };
+ };
+ 
+diff --git a/packages/coding-agent/src/utils/version-check.ts b/packages/coding-agent/src/utils/version-check.ts
+index a09a3d0..d7fa432 100644
+--- a/packages/coding-agent/src/utils/version-check.ts
++++ b/packages/coding-agent/src/utils/version-check.ts
+@@ -1,7 +1,15 @@
+-import { compare, valid } from "semver";
++import { createRequire } from "node:module";
++import type * as SemverTypes from "semver";
+ import { fetchWithRetry } from "./management-http.ts";
+ import { getPiUserAgent } from "./pi-user-agent.ts";
+ 
++const require = createRequire(import.meta.url);
++const SEMVER_SPEC = ["sem", "ver"].join("");
++let cachedSemver: typeof SemverTypes | undefined;
++function getSemver(): typeof SemverTypes {
++	return (cachedSemver ??= require(SEMVER_SPEC) as typeof SemverTypes);
++}
++
+ const LATEST_VERSION_URL = "https://pi.dev/api/latest-version";
+ const DEFAULT_VERSION_CHECK_TIMEOUT_MS = 10000;
+ 
+@@ -32,12 +40,13 @@ export function formatVersionCheckError(error: unknown): string {
+ }
+ 
+ export function comparePackageVersions(leftVersion: string, rightVersion: string): number | undefined {
+-	const left = valid(leftVersion.trim());
+-	const right = valid(rightVersion.trim());
++	const sv = getSemver();
++	const left = sv.valid(leftVersion.trim());
++	const right = sv.valid(rightVersion.trim());
+ 	if (!left || !right) {
+ 		return undefined;
+ 	}
+-	return compare(left, right);
++	return sv.compare(left, right);
+ }
+ 
+ export function isNewerPackageVersion(candidateVersion: string, currentVersion: string): boolean {
+diff --git a/packages/coding-agent/test/cold-catalog-lazy-deps.test.ts b/packages/coding-agent/test/cold-catalog-lazy-deps.test.ts
+new file mode 100644
+index 0000000..abb5992
+--- /dev/null
++++ b/packages/coding-agent/test/cold-catalog-lazy-deps.test.ts
+@@ -0,0 +1,99 @@
++import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
++import { getImageModel, getImageModels, getImageProviders, getModel, getModels, getProviders } from "@earendil-works/pi-ai/compat";
++import { configureHttpDispatcher } from "../src/core/http-dispatcher.ts";
++import { setNativeHostExtensionMode } from "../src/core/extensions/loader.ts";
++import { validateMcpServerConfig } from "../src/core/mcp-servers.ts";
++import { ModelRegistry } from "../src/core/model-registry.ts";
++import { ModelRuntime } from "../src/core/model-runtime.ts";
++import { generateDiffString, generateUnifiedPatch } from "../src/core/tools/edit-diff.ts";
++import { parseFrontmatter } from "../src/utils/frontmatter.ts";
++import { comparePackageVersions } from "../src/utils/version-check.ts";
++
++describe("0044 Cold Model Catalog and lazy startup dependencies", () => {
++	const origEager = process.env.PI_EAGER_MODEL_CATALOG;
++
++	beforeEach(() => {
++		delete process.env.PI_EAGER_MODEL_CATALOG;
++		setNativeHostExtensionMode(false);
++	});
++
++	afterEach(() => {
++		setNativeHostExtensionMode(false);
++		if (origEager === undefined) delete process.env.PI_EAGER_MODEL_CATALOG;
++		else process.env.PI_EAGER_MODEL_CATALOG = origEager;
++	});
++
++	it("boots cold when coldCatalog:true and hydrates single or all builtin providers on demand", async () => {
++		const runtime = await ModelRuntime.create({
++			credentials: new InMemoryCredentialStore(),
++			modelsPath: null,
++			refreshOnCreate: false,
++			coldCatalog: true,
++			warmProviders: ["anthropic"],
++		});
++
++		expect(runtime.isAllBuiltinsLoaded()).toBe(false);
++		expect(runtime.getProviders().some((p) => p.id === "anthropic")).toBe(true);
++		const initialProviderCount = runtime.getProviders().length;
++		expect(initialProviderCount).toBeLessThan(43);
++
++		// Hydrate one specific builtin provider on demand
++		const openai = await runtime.ensureBuiltinProvider("openai");
++		expect(openai?.id).toBe("openai");
++		expect(runtime.getModels("openai").length).toBeGreaterThan(0);
++
++		// Hydrate full catalog via ModelRegistry facade
++		const registry = new ModelRegistry(runtime);
++		await registry.ensureAllBuiltinsLoaded();
++		expect(registry.isAllBuiltinsLoaded()).toBe(true);
++		expect(runtime.getProviders().length).toBeGreaterThanOrEqual(43);
++		expect(registry.getAll().length).toBeGreaterThan(100);
++	});
++
++	it("preserves compat static catalog reads (chat & image models) lazily", () => {
++		expect(getProviders().length).toBeGreaterThanOrEqual(40);
++		expect(getModels("anthropic").length).toBeGreaterThan(0);
++		expect(getModel("openai", "gpt-4o")?.id).toBe("gpt-4o");
++		const imgProviders = getImageProviders();
++		expect(imgProviders.length).toBeGreaterThan(0);
++		const firstImgProvider = imgProviders[0]!;
++		const imgModels = getImageModels(firstImgProvider);
++		expect(imgModels.length).toBeGreaterThan(0);
++		expect(getImageModel(firstImgProvider, imgModels[0]!.id as never)?.id).toBe(imgModels[0]!.id);
++	});
++
++	it("handles fast scalar frontmatter and falls back to lazy yaml for complex syntax", () => {
++		const simple = parseFrontmatter<{ name: string; flag: boolean; desc: string }>(
++			"---\nname: my-skill\nflag: true\ndesc: 'quoted value'\n---\nHello body",
++		);
++		expect(simple.frontmatter).toEqual({ name: "my-skill", flag: true, desc: "quoted value" });
++		expect(simple.body).toBe("Hello body");
++
++		const complex = parseFrontmatter<{ name: string; tags: string[]; count: number }>(
++			"---\nname: complex\ncount: 42\ntags:\n  - alpha\n  - beta\n---\nBody 2",
++		);
++		expect(complex.frontmatter).toEqual({ name: "complex", count: 42, tags: ["alpha", "beta"] });
++		expect(complex.body).toBe("Body 2");
++	});
++
++	it("lazy-loads diff, semver, pi-mcp, and lazy http-dispatcher cleanly", () => {
++		const diffRes = generateDiffString("a\nb\nc\n", "a\nB\nc\n");
++		expect(diffRes.diff).toContain("+2 B");
++		expect(generateUnifiedPatch("f.txt", "a\n", "b\n")).toContain("-a");
++
++		expect(comparePackageVersions("1.8.0", "1.7.9")).toBe(1);
++		expect(comparePackageVersions("1.8.0", "1.8.0")).toBe(0);
++
++		const mcpValid = validateMcpServerConfig("demo", { command: "echo", args: ["hi"] });
++		expect(typeof mcpValid).toBe("object");
++
++		const prevFetch = globalThis.fetch;
++		try {
++			configureHttpDispatcher(30_000, { lazy: true });
++			expect(typeof globalThis.fetch).toBe("function");
++		} finally {
++			globalThis.fetch = prevFetch;
++		}
++	});
++});
+diff --git a/scripts/build-coding-agent-bundle.mjs b/scripts/build-coding-agent-bundle.mjs
+index 3371766..f16d9c0 100644
+--- a/scripts/build-coding-agent-bundle.mjs
++++ b/scripts/build-coding-agent-bundle.mjs
+@@ -150,13 +150,19 @@ function validateExternalImports(metafiles) {
+ 	}
+ }
+ 
+-function findContainingOutput(metafile, inputSuffix) {
++function findOptionalContainingOutput(metafile, inputSuffix) {
+ 	const normalizedSuffix = inputSuffix.replaceAll("\\", "/");
+ 	for (const [outputPath, output] of Object.entries(metafile.outputs)) {
+ 		if (Object.keys(output.inputs).some((inputPath) => inputPath.replaceAll("\\", "/").endsWith(normalizedSuffix))) {
+ 			return resolve(repoRoot, outputPath);
+ 		}
+ 	}
++	return undefined;
++}
++
++function findContainingOutput(metafile, inputSuffix) {
++	const found = findOptionalContainingOutput(metafile, inputSuffix);
++	if (found) return found;
+ 	throw new Error(`Could not locate bundled output containing ${inputSuffix}`);
+ }
+ 
+@@ -202,10 +208,10 @@ const mainResult = await build({
+ });
+ 
+ const bedrockLoaderOutput = findContainingOutput(mainResult.metafile, "packages/ai/dist/api/bedrock-converse-stream.lazy.js");
+-const oauthLoaderOutput = findContainingOutput(mainResult.metafile, "packages/ai/dist/auth/oauth/load.js");
++const oauthLoaderOutput = findOptionalContainingOutput(mainResult.metafile, "packages/ai/dist/auth/oauth/load.js");
+ const imageResizeOutput = findContainingOutput(mainResult.metafile, "packages/coding-agent/dist/utils/image-resize.js");
+ const configOutput = findContainingOutput(mainResult.metafile, "packages/coding-agent/dist/config.js");
+-if (dirname(bedrockLoaderOutput) !== dirname(oauthLoaderOutput)) {
++if (oauthLoaderOutput && dirname(bedrockLoaderOutput) !== dirname(oauthLoaderOutput)) {
+ 	throw new Error("Bedrock and OAuth lazy loaders were emitted into different directories");
+ }
+ 
+@@ -324,6 +330,13 @@ for (const inputPath of Object.keys(headlessRuntimeMeta.inputs)) {
+ 	if (norm.includes("packages/tui/") || norm.includes("modes/interactive/")) {
+ 		throw new Error(`Headless bundle statically included forbidden UI module: ${norm}`);
+ 	}
++	if (
++		norm.includes("packages/ai/dist/models.generated.js") ||
++		norm.includes("packages/ai/dist/providers/all.js") ||
++		norm.includes("packages/mcp/")
++	) {
++		throw new Error(`Headless bundle statically included forbidden eager cold-catalog/MCP module: ${norm}`);
++	}
+ }
+ for (const imported of headlessRuntimeMeta.imports) {
+ 	if (

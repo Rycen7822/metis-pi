@@ -41,6 +41,10 @@
 | `0038` | 向 `SessionManager` / `SessionEntryStore` 提供有界历史分页只读视图、冷记录字节切片读与持久写入后的权威 `onEntryAppended` 通知。 |
 | `0039` | 支持 `ExtensionMode = "native-ui"`，提供零 `pi-tui` 顶层导入的 `./headless` 与 `./native-host` 出口，并按需延迟加载互动渲染器。 |
 | `0040` | 缓存 `SessionManager` 活动分支元数据，`SessionEntryStore` 扁平化记录位置、复用带空闲关闭的只读 fd，并在 `native-ui` 下惰性提取树预览与按需使用旁路增量索引。 |
+| `0041` | 新增纯 Node `MTSX` v1.1 二进制会话索引读取器与热尾窗口 `SessionEntryStore`；按 `SparseSlot`/rollup 零冷扫描支持统计、system/custom/thinking/model 恢复，保留完整历史重写与旁路写入保护。 |
+| `0042` | 为 `ExtensionRunner` 引入 30-bit SMI 事件位图与零订阅短路、`fastCloneMessages`、`message_update` 同步快路径、`SessionManager` 2-slot 投影缓存与 `sanitizeSurrogates` `isWellFormed()` 快路径。 |
+| `0043` | 构建零 `pi-tui` 独立 `dist/bundle/headless.js` 并启用 `enableCompileCache()`，支持共享 `jiti` `moduleCache`（随缓存清理）、`pi.extensionBundle` 实体安全加载及 `pi.host-modules.v1` 桥接。 |
+| `0044` | 实现冷模型目录（`ensureBuiltinProvider`/`ensureAllBuiltinsLoaded`，按需预热已配置/凭据/环境变量提供商，消除 3x 顶层目录加载），并将 `undici`/`yaml`/`diff`/`semver`/内置扩展与 `@earendil-works/pi-mcp` 改为惰性加载。 |
 
 按编号顺序应用现有补丁；被上游覆盖或并入其它补丁的编号留空。
 保留上游的会话目录及 cwd 恢复规则、model/thinking 分离记录、树切换后的 thinking 恢复及 clamp 判断；

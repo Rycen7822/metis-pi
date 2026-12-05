@@ -1,0 +1,849 @@
+diff --git a/packages/ai/src/utils/sanitize-unicode.ts b/packages/ai/src/utils/sanitize-unicode.ts
+index d869ee9dc..f57e4c99d 100644
+--- a/packages/ai/src/utils/sanitize-unicode.ts
++++ b/packages/ai/src/utils/sanitize-unicode.ts
+@@ -19,6 +19,7 @@
+  * sanitizeSurrogates(`Text ${unpaired} here`) // => "Text  here"
+  */
+ export function sanitizeSurrogates(text: string): string {
++	if (typeof text.isWellFormed === "function" && text.isWellFormed()) return text;
+ 	// Replace unpaired high surrogates (0xD800-0xDBFF not followed by low surrogate)
+ 	// Replace unpaired low surrogates (0xDC00-0xDFFF not preceded by high surrogate)
+ 	return text.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
+diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+index c8b50319a..b3f99459c 100644
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -1247,6 +1247,7 @@ export class AgentSession {
+ 	}
+ 
+ 	private _commitBoundaryDrafts(drafts: SessionBoundaryDraft[]): void {
++		if (drafts.length === 0) return;
+ 		const appended = this._applyBoundaryDrafts(this.sessionManager, drafts);
+ 		this._refreshFinalizedContext();
+ 		for (const entry of appended) this._emit({ type: "entry_appended", entry });
+@@ -1325,7 +1326,15 @@ export class AgentSession {
+ 	}
+ 
+ 	/** Internal handler for agent events - shared by subscribe and reconnect */
+-	private _handleAgentEvent = async (event: AgentEvent): Promise<void> => {
++	private _handleAgentEvent = (event: AgentEvent): void | Promise<void> => {
++		if (event.type === "message_update" && !this._extensionRunner.hasHandlers("message_update")) {
++			this._emit(event);
++			return;
++		}
++		return this._handleAgentEventAsync(event);
++	};
++
++	private _handleAgentEventAsync = async (event: AgentEvent): Promise<void> => {
+ 		// An abort requested while the run was starting, e.g. during before_agent_start, stops it
+ 		// here. agent_start is awaited before the first request.
+ 		if (event.type === "agent_start" && this._agentRunAbortRequested) this.agent.abort();
+@@ -3407,7 +3416,7 @@ export class AgentSession {
+ 					entry.messages.some((message) => message.role === "assistant"),
+ 			);
+ 		const branch = this.sessionManager.getActiveWindowBranch().path;
+-		const assistantIndex = assistantEntryId ? branch.findIndex((entry) => entry.id === assistantEntryId) : -1;
++		const assistantIndex = assistantEntryId ? branch.findLastIndex((entry) => entry.id === assistantEntryId) : -1;
+ 		const entriesAfterAssistant = assistantIndex >= 0 ? branch.slice(assistantIndex + 1) : [];
+ 		const hasPostAssistantContextEdit = entriesAfterAssistant.some((entry) => entry.type === "context_edit");
+ 		const latestAssistantEditMetadata = entriesAfterAssistant.findLast(
+@@ -4693,7 +4702,7 @@ export class AgentSession {
+ 						: [],
+ 				),
+ 			);
+-			const compactionIndex = branch.findIndex((entry) => entry.id === latestCompaction.id);
++			const compactionIndex = branch.findLastIndex((entry) => entry.id === latestCompaction.id);
+ 			const hasPostCompactionUsage = branch
+ 				.slice(compactionIndex + 1)
+ 				.some((entry) => projectedAssistants.has(entry.id));
+diff --git a/packages/coding-agent/src/core/compaction/compaction.ts b/packages/coding-agent/src/core/compaction/compaction.ts
+index a9578a15a..7efb056c0 100644
+--- a/packages/coding-agent/src/core/compaction/compaction.ts
++++ b/packages/coding-agent/src/core/compaction/compaction.ts
+@@ -278,7 +278,7 @@ export function estimateProjectedContextTokens(
+ 			projectedMessageIndex = nextMessageIndex;
+ 		}
+ 
+-		const usageEntryIndex = usageEntryId ? branchEntries.findIndex((entry) => entry.id === usageEntryId) : -1;
++		const usageEntryIndex = usageEntryId ? branchEntries.findLastIndex((entry) => entry.id === usageEntryId) : -1;
+ 		let latestInvalidatingEntryIndex = -1;
+ 		for (let i = branchEntries.length - 1; i >= 0; i--) {
+ 			const entry = branchEntries[i];
+diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
+index 908dfa967..7b28a95be 100644
+--- a/packages/coding-agent/src/core/extensions/loader.ts
++++ b/packages/coding-agent/src/core/extensions/loader.ts
+@@ -323,6 +323,7 @@ function createExtensionAPI(
+ 		const list = extension.handlers.get(event) ?? [];
+ 		list.push(registeredHandler);
+ 		extension.handlers.set(event, list);
++		runtime.handlerVersion = (runtime.handlerVersion ?? 0) + 1;
+ 
+ 		return () => {
+ 			const handlers = extension.handlers.get(event);
+@@ -331,6 +332,7 @@ function createExtensionAPI(
+ 			if (handlerIndex === -1) return;
+ 			handlers.splice(handlerIndex, 1);
+ 			if (handlers.length === 0) extension.handlers.delete(event);
++			runtime.handlerVersion = (runtime.handlerVersion ?? 0) + 1;
+ 		};
+ 	}
+ 
+diff --git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
+index 41dd06b4d..5e6f639c8 100644
+--- a/packages/coding-agent/src/core/extensions/runner.ts
++++ b/packages/coding-agent/src/core/extensions/runner.ts
+@@ -231,7 +231,7 @@ type BoundaryBaseEvent =
+ interface BoundaryDispatchResult {
+ 	entries: SessionBoundaryDraft[];
+ 	continue: boolean;
+-	context: BoundaryContextPreview;
++	context?: BoundaryContextPreview;
+ 	valid: boolean;
+ }
+ 
+@@ -275,8 +275,71 @@ export async function emitSessionShutdownEvent(
+ 	return false;
+ }
+ 
++const HOT_EVENT_BITS = new Map<string, number>([
++	["message_update", 1 << 0],
++	["message_start", 1 << 1],
++	["message_end", 1 << 2],
++	["turn_start", 1 << 3],
++	["turn_end", 1 << 4],
++	["agent_start", 1 << 5],
++	["agent_end", 1 << 6],
++	["agent_before_settle", 1 << 7],
++	["agent_settled", 1 << 8],
++	["before_agent_start", 1 << 9],
++	["context", 1 << 10],
++	["context_with_system", 1 << 11],
++	["tool_call", 1 << 12],
++	["tool_result", 1 << 13],
++	["tool_execution_start", 1 << 14],
++	["tool_execution_update", 1 << 15],
++	["tool_execution_end", 1 << 16],
++	["provider_stream_event", 1 << 17],
++	["before_provider_request", 1 << 18],
++	["after_provider_response", 1 << 19],
++	["provider_request_prepared", 1 << 20],
++	["input", 1 << 21],
++	["session_start", 1 << 22],
++	["session_shutdown", 1 << 23],
++	["session_tree", 1 << 24],
++	["session_compact", 1 << 25],
++	["model_select", 1 << 26],
++	["thinking_level_select", 1 << 27],
++	["user_bash", 1 << 28],
++	["cache_warming_decision", 1 << 29],
++]);
++
+ function snapshotEventHandlers(extensions: Extension[], event: ExtensionEvent["type"]) {
+-	return extensions.map((ext) => ({ ext, handlers: ext.handlers.get(event)?.slice() ?? [] }));
++	const out: Array<{ ext: Extension; handlers: Array<(...args: any[]) => any> }> = [];
++	for (const ext of extensions) {
++		const list = ext.handlers.get(event);
++		if (list && list.length > 0) out.push({ ext, handlers: list.slice() });
++	}
++	return out;
++}
++
++function fastCloneValue<T>(value: T): T {
++	if (value === null || typeof value !== "object") return value;
++	if (Array.isArray(value)) {
++		const len = value.length;
++		const out = new Array(len);
++		for (let i = 0; i < len; i++) out[i] = fastCloneValue(value[i]);
++		return out as unknown as T;
++	}
++	const proto = Object.getPrototypeOf(value);
++	if (proto !== Object.prototype && proto !== null) return structuredClone(value);
++	const out = (proto === null ? Object.create(null) : {}) as Record<string, unknown>;
++	const src = value as Record<string, unknown>;
++	for (const key in src) {
++		if (Object.hasOwn(src, key)) out[key] = fastCloneValue(src[key]);
++	}
++	return out as T;
++}
++
++export function fastCloneMessages(messages: AgentMessage[]): AgentMessage[] {
++	const len = messages.length;
++	const out = new Array<AgentMessage>(len);
++	for (let i = 0; i < len; i++) out[i] = fastCloneValue(messages[i]!);
++	return out;
+ }
+ 
+ function sameMessages(left: AgentMessage[], right: AgentMessage[]): boolean {
+@@ -408,6 +471,9 @@ export class ExtensionRunner {
+ 	private staleMessage: string | undefined;
+ 	private uiPromptDepth = 0;
+ 	private activeUIPrompt: { kind: UIPromptKind; title?: string } | undefined;
++	private _handlerIndexVersion = -1;
++	private _handlerBitmap = 0;
++	private _handlersByEvent = new Map<string, Array<{ ext: Extension; handlers: Array<(...args: any[]) => any> }>>();
+ 
+ 	constructor(
+ 		extensions: Extension[],
+@@ -792,14 +858,48 @@ export class ExtensionRunner {
+ 		}
+ 	}
+ 
+-	hasHandlers(eventType: string): boolean {
++	private _syncHandlerIndex(): void {
++		const ver = this.runtime.handlerVersion ?? 0;
++		if (this._handlerIndexVersion === ver) return;
++		let bitmap = 0;
++		const byEvent = new Map<string, Array<{ ext: Extension; handlers: Array<(...args: any[]) => any> }>>();
+ 		for (const ext of this.extensions) {
+-			const handlers = ext.handlers.get(eventType);
+-			if (handlers && handlers.length > 0) {
+-				return true;
++			for (const [ev, list] of ext.handlers) {
++				if (!list || list.length === 0) continue;
++				const bit = HOT_EVENT_BITS.get(ev);
++				if (bit !== undefined) bitmap |= bit;
++				let bucket = byEvent.get(ev);
++				if (!bucket) {
++					bucket = [];
++					byEvent.set(ev, bucket);
++				}
++				bucket.push({ ext, handlers: list });
+ 			}
+ 		}
+-		return false;
++		this._handlerBitmap = bitmap;
++		this._handlersByEvent = byEvent;
++		this._handlerIndexVersion = ver;
++	}
++
++	private _snapshotEvent(
++		eventType: string,
++	): Array<{ ext: Extension; handlers: Array<(...args: any[]) => any> }> | undefined {
++		this._syncHandlerIndex();
++		const bucket = this._handlersByEvent.get(eventType);
++		if (!bucket || bucket.length === 0) return undefined;
++		const out = new Array<{ ext: Extension; handlers: Array<(...args: any[]) => any> }>(bucket.length);
++		for (let i = 0; i < bucket.length; i++) {
++			const entry = bucket[i]!;
++			out[i] = { ext: entry.ext, handlers: entry.handlers.slice() };
++		}
++		return out;
++	}
++
++	hasHandlers(eventType: string): boolean {
++		this._syncHandlerIndex();
++		const bit = HOT_EVENT_BITS.get(eventType);
++		if (bit !== undefined) return (this._handlerBitmap & bit) !== 0;
++		return this._handlersByEvent.has(eventType);
+ 	}
+ 
+ 	getMessageRenderer(customType: string): MessageRenderer | undefined {
+@@ -1081,13 +1181,17 @@ export class ExtensionRunner {
+ 		baseEvent: BoundaryBaseEvent,
+ 		buildContext: (entries: SessionBoundaryDraft[]) => BoundaryContextPreview | Promise<BoundaryContextPreview>,
+ 	): Promise<BoundaryDispatchResult> {
++		const snapped = this._snapshotEvent(baseEvent.type);
++		if (!snapped) {
++			return { entries: [], continue: false, context: undefined, valid: true };
++		}
+ 		const ctx = this.createContext();
+ 		let entries: SessionBoundaryDraft[] = [];
+ 		let shouldContinue = false;
+ 		let context = await buildContext(entries);
+ 		let valid = true;
+ 
+-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, baseEvent.type)) {
++		for (const { ext, handlers } of snapped) {
+ 			for (const handler of handlers) {
+ 				const event = {
+ 					...baseEvent,
+@@ -1095,6 +1199,7 @@ export class ExtensionRunner {
+ 					continue: shouldContinue,
+ 					context,
+ 				} as TurnEndEvent | AgentBeforeSettleEvent;
++				const prevSnapshot = entries.length > 0 ? entries.slice() : undefined;
+ 				try {
+ 					const handlerResult = (await handler(event, ctx)) as BoundaryResult | undefined;
+ 					if (handlerResult?.entries !== undefined) entries = handlerResult.entries;
+@@ -1108,17 +1213,24 @@ export class ExtensionRunner {
+ 					});
+ 				}
+ 
+-				try {
+-					context = await buildContext(entries);
+-					valid = true;
+-				} catch (err) {
+-					valid = false;
+-					this.emitError({
+-						extensionPath: ext.path,
+-						event: baseEvent.type,
+-						error: `Invalid boundary entries: ${err instanceof Error ? err.message : String(err)}`,
+-						stack: err instanceof Error ? err.stack : undefined,
+-					});
++				const entriesChanged =
++					prevSnapshot === undefined
++						? entries.length > 0
++						: entries.length !== prevSnapshot.length ||
++							entries.some((entry, index) => entry !== prevSnapshot[index]);
++				if (entriesChanged) {
++					try {
++						context = await buildContext(entries);
++						valid = true;
++					} catch (err) {
++						valid = false;
++						this.emitError({
++							extensionPath: ext.path,
++							event: baseEvent.type,
++							error: `Invalid boundary entries: ${err instanceof Error ? err.message : String(err)}`,
++							stack: err instanceof Error ? err.stack : undefined,
++						});
++					}
+ 				}
+ 			}
+ 		}
+@@ -1138,10 +1250,12 @@ export class ExtensionRunner {
+ 	}
+ 
+ 	async emit<TEvent extends RunnerEmitEvent>(event: TEvent): Promise<RunnerEmitResult<TEvent>> {
++		const snapped = this._snapshotEvent(event.type);
++		if (!snapped) return undefined as RunnerEmitResult<TEvent>;
+ 		const ctx = this.createContext();
+ 		let result: SessionBeforeEventResult | undefined;
+ 
+-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, event.type)) {
++		for (const { ext, handlers } of snapped) {
+ 			for (const handler of handlers) {
+ 				try {
+ 					const handlerResult = await handler(event, ctx);
+@@ -1170,10 +1284,12 @@ export class ExtensionRunner {
+ 
+ 	/** Returns the event's own action unless a handler overrides it; the last override wins. */
+ 	async emitCacheWarmingDecision(event: CacheWarmingDecisionEvent): Promise<CacheWarmingAction> {
++		const snapped = this._snapshotEvent(event.type);
++		if (!snapped) return event.action;
+ 		const ctx = this.createContext();
+ 		let action = event.action;
+ 
+-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, event.type)) {
++		for (const { ext, handlers } of snapped) {
+ 			for (const handler of handlers) {
+ 				try {
+ 					const result = (await handler(event, ctx)) as CacheWarmingDecisionEventResult | undefined;
+@@ -1193,11 +1309,13 @@ export class ExtensionRunner {
+ 	}
+ 
+ 	async emitMessageEnd(event: MessageEndEvent): Promise<AgentMessage | undefined> {
++		const snapped = this._snapshotEvent("message_end");
++		if (!snapped) return undefined;
+ 		const ctx = this.createContext();
+ 		let currentMessage = event.message;
+ 		let modified = false;
+ 
+-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "message_end")) {
++		for (const { ext, handlers } of snapped) {
+ 			for (const handler of handlers) {
+ 				try {
+ 					const currentEvent: MessageEndEvent = { ...event, message: currentMessage };
+@@ -1232,11 +1350,13 @@ export class ExtensionRunner {
+ 	}
+ 
+ 	async emitToolResult(event: ToolResultEvent): Promise<ToolResultEventResult | undefined> {
++		const snapped = this._snapshotEvent("tool_result");
++		if (!snapped) return undefined;
+ 		const ctx = this.createContext();
+ 		const currentEvent: ToolResultEvent = { ...event };
+ 		let modified = false;
+ 
+-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "tool_result")) {
++		for (const { ext, handlers } of snapped) {
+ 			for (const handler of handlers) {
+ 				try {
+ 					const handlerResult = (await handler(currentEvent, ctx)) as ToolResultEventResult | undefined;
+@@ -1291,10 +1411,12 @@ export class ExtensionRunner {
+ 	}
+ 
+ 	async emitToolCall(event: ToolCallEvent): Promise<ToolCallEventResult | undefined> {
++		const snapped = this._snapshotEvent("tool_call");
++		if (!snapped) return undefined;
+ 		const ctx = this.createContext();
+ 		let result: ToolCallEventResult | undefined;
+ 
+-		for (const { handlers } of snapshotEventHandlers(this.extensions, "tool_call")) {
++		for (const { handlers } of snapped) {
+ 			for (const handler of handlers) {
+ 				const handlerResult = await handler(event, ctx);
+ 
+@@ -1347,10 +1469,13 @@ export class ExtensionRunner {
+ 	 * handlers then see the full transcript and their output is used as returned.
+ 	 */
+ 	async emitContext(messages: AgentMessage[]): Promise<AgentMessage[]> {
++		const ctxHandlers = this._snapshotEvent("context") ?? [];
++		const sysHandlers = this._snapshotEvent("context_with_system") ?? [];
++		if (ctxHandlers.length === 0 && sysHandlers.length === 0) return messages;
+ 		const ctx = this.createContext();
+-		let currentMessages = structuredClone(messages);
++		let currentMessages = fastCloneMessages(messages);
+ 
+-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "context")) {
++		for (const { ext, handlers } of ctxHandlers) {
+ 			for (const handler of handlers) {
+ 				try {
+ 					const visibleMessages = currentMessages.filter((message) => message.role !== "system");
+@@ -1377,7 +1502,7 @@ export class ExtensionRunner {
+ 			}
+ 		}
+ 
+-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "context_with_system")) {
++		for (const { ext, handlers } of sysHandlers) {
+ 			for (const handler of handlers) {
+ 				try {
+ 					const hadLeadingSystemMessage = currentMessages[0]?.role === "system";
+@@ -1410,10 +1535,12 @@ export class ExtensionRunner {
+ 	}
+ 
+ 	async emitBeforeProviderRequest(payload: unknown): Promise<unknown> {
++		const snapped = this._snapshotEvent("before_provider_request");
++		if (!snapped) return payload;
+ 		const ctx = this.createContext();
+ 		let currentPayload = payload;
+ 
+-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "before_provider_request")) {
++		for (const { ext, handlers } of snapped) {
+ 			for (const handler of handlers) {
+ 				try {
+ 					const event: BeforeProviderRequestEvent = {
+@@ -1441,9 +1568,11 @@ export class ExtensionRunner {
+ 	}
+ 
+ 	async emitBeforeProviderHeaders(headers: ProviderHeaders): Promise<ProviderHeaders> {
++		const snapped = this._snapshotEvent("before_provider_headers");
++		if (!snapped) return headers;
+ 		const ctx = this.createContext();
+ 
+-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "before_provider_headers")) {
++		for (const { ext, handlers } of snapped) {
+ 			for (const handler of handlers) {
+ 				try {
+ 					// Handlers mutate `headers` in place; the return value is ignored.
+@@ -1473,6 +1602,8 @@ export class ExtensionRunner {
+ 		systemPromptOptions: BuildSystemPromptOptions,
+ 	): Promise<BeforeAgentStartCombinedResult> {
+ 		const currentOptions = normalizeBuildSystemPromptOptions(systemPromptOptions);
++		const snapped = this._snapshotEvent("before_agent_start");
++		if (!snapped) return { messages: [], systemPromptOptions: currentOptions };
+ 		const renderCurrentSystemPrompt = (): string => buildSystemPrompt(currentOptions);
+ 		const ctx = Object.defineProperties(
+ 			{},
+@@ -1484,7 +1615,7 @@ export class ExtensionRunner {
+ 		};
+ 		const messages: NonNullable<BeforeAgentStartEventResult["message"]>[] = [];
+ 
+-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "before_agent_start")) {
++		for (const { ext, handlers } of snapped) {
+ 			for (const handler of handlers) {
+ 				try {
+ 					const event: BeforeAgentStartEvent = {
+@@ -1572,11 +1703,13 @@ export class ExtensionRunner {
+ 		source: InputSource,
+ 		streamingBehavior?: "steer" | "followUp",
+ 	): Promise<InputEventResult> {
++		const snapped = this._snapshotEvent("input");
++		if (!snapped) return { action: "continue" };
+ 		const ctx = this.createContext();
+ 		let currentText = text;
+ 		let currentImages = images;
+ 
+-		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, "input")) {
++		for (const { ext, handlers } of snapped) {
+ 			for (const handler of handlers) {
+ 				try {
+ 					const event: InputEvent = {
+diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
+index b04f890af..8c106fbc1 100644
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -2266,6 +2266,8 @@ export type SetLabelHandler = (entryId: string, label: string | undefined) => vo
+  */
+ export interface ExtensionRuntimeState {
+ 	flagValues: Map<string, boolean | string>;
++	/** Monotonic version incremented whenever an extension registers or unregisters an event handler. */
++	handlerVersion?: number;
+ 	/** Legacy provider-config registrations queued during extension loading, processed when runner binds. */
+ 	pendingProviderRegistrations: Array<{ name: string; config: ProviderConfig; extensionPath: string }>;
+ 	/** Native pi-ai provider registrations queued during extension loading, processed when runner binds. */
+diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
+index a268764d3..413cda741 100644
+--- a/packages/coding-agent/src/core/session-manager.ts
++++ b/packages/coding-agent/src/core/session-manager.ts
+@@ -347,17 +347,27 @@ function buildSessionPath(
+ function getSessionContextSettings(
+ 	path: (SessionEntry | SessionEntryMetadata)[],
+ 	seed?: Pick<SessionContext, "thinkingLevel" | "model">,
++	endLen: number = path.length,
+ ): Pick<SessionContext, "thinkingLevel" | "model"> {
+ 	let thinkingLevel = seed?.thinkingLevel ?? "off";
+ 	let model: { provider: string; modelId: string } | null = seed?.model ?? null;
++	let foundThinking = false;
++	let foundModel = false;
+ 
+-	for (const entry of path) {
+-		if (entry.type === "thinking_level_change") {
++	for (let i = endLen - 1; i >= 0; i--) {
++		const entry = path[i]!;
++		if (!foundThinking && entry.type === "thinking_level_change") {
+ 			thinkingLevel = entry.thinkingLevel;
+-		} else if (entry.type === "model_change") {
++			foundThinking = true;
++			if (foundModel) break;
++		} else if (!foundModel && entry.type === "model_change") {
+ 			model = { provider: entry.provider, modelId: entry.modelId };
+-		} else if (entry.type === "message" && entry.message.role === "assistant") {
++			foundModel = true;
++			if (foundThinking) break;
++		} else if (!foundModel && entry.type === "message" && entry.message.role === "assistant") {
+ 			model = { provider: entry.message.provider, modelId: entry.message.model };
++			foundModel = true;
++			if (foundThinking) break;
+ 		}
+ 	}
+ 
+@@ -414,33 +424,37 @@ export function buildContextEntries(
+ }
+ 
+ /** One compaction selection rule for full entries and body-free metadata. */
+-function selectContextEntries<T extends SessionEntry | SessionEntryMetadata>(path: T[]): T[] {
+-	const compaction = path.findLast(
+-		(entry): entry is T & Pick<CompactionEntry, "type" | "firstKeptEntryId"> => entry.type === "compaction",
+-	);
+-
+-	if (!compaction) {
+-		return path;
++function selectContextEntries<T extends SessionEntry | SessionEntryMetadata>(path: T[], endLen: number = path.length): T[] {
++	let compactionIdx = -1;
++	for (let i = endLen - 1; i >= 0; i--) {
++		if (path[i]!.type === "compaction") {
++			compactionIdx = i;
++			break;
++		}
+ 	}
+-
+-	const compactionIdx = path.findIndex((entry) => entry.id === compaction.id);
+ 	if (compactionIdx < 0) {
+-		return path;
++		return endLen === path.length ? path : path.slice(0, endLen);
+ 	}
+ 
++	const compaction = path[compactionIdx] as T & Pick<CompactionEntry, "type" | "firstKeptEntryId">;
+ 	const contextEntries: T[] = [compaction];
+-	let foundFirstKept = false;
+-	for (let i = 0; i < compactionIdx; i++) {
+-		const entry = path[i];
+-		if (entry.id === compaction.firstKeptEntryId) {
+-			foundFirstKept = true;
+-		}
+-		if (foundFirstKept && !(entry.type === "message" && entry.message.role === "system")) {
+-			contextEntries.push(entry);
++	let firstKeptIdx = -1;
++	for (let i = compactionIdx - 1; i >= 0; i--) {
++		if (path[i]!.id === compaction.firstKeptEntryId) {
++			firstKeptIdx = i;
++			break;
++		}
++	}
++	if (firstKeptIdx >= 0) {
++		for (let i = firstKeptIdx; i < compactionIdx; i++) {
++			const entry = path[i]!;
++			if (!(entry.type === "message" && entry.message.role === "system")) {
++				contextEntries.push(entry);
++			}
+ 		}
+ 	}
+-	for (let i = compactionIdx + 1; i < path.length; i++) {
+-		contextEntries.push(path[i]);
++	for (let i = compactionIdx + 1; i < endLen; i++) {
++		contextEntries.push(path[i]!);
+ 	}
+ 	return contextEntries;
+ }
+@@ -505,8 +519,9 @@ function projectsMessages(entry: SessionEntry | SessionEntryMetadata, index: num
+ function selectProjectionEntries(
+ 	path: SessionEntryMetadata[],
+ 	entries: SessionProjectionOptions["entries"],
++	endLen: number = path.length,
+ ): SessionEntryMetadata[] {
+-	const selected = selectContextEntries(path);
++	const selected = selectContextEntries(path, endLen);
+ 	return entries === "message-sources"
+ 		? selected.filter((entry, index) => projectsMessages(entry, index) || entry.type === "context_edit")
+ 		: selected;
+@@ -944,6 +959,7 @@ export class SessionManager {
+ 	private activeWindowStoreGen = -1;
+ 	private activeWindowViewEpoch = -1;
+ 	private activeWindowLeafId: string | null = null;
++	private _projectionCache?: Map<string, SessionProjection>;
+ 	private restoreContext?: SessionContext;
+ 	private restoreDisplay?: Map<string, SessionEntry>;
+ 
+@@ -1124,6 +1140,7 @@ export class SessionManager {
+ 		this.activeWindowStoreGen = -1;
+ 		this.activeWindowViewEpoch = -1;
+ 		this.activeWindowLeafId = null;
++		this._projectionCache?.clear();
+ 	}
+ 
+ 	getStoreGeneration(): number {
+@@ -1276,6 +1293,7 @@ export class SessionManager {
+ 			this.activeWindowViewEpoch = -1;
+ 			this.activeWindowLeafId = null;
+ 		}
++		this._projectionCache?.clear();
+ 		if (this.entryAppendedListeners.size > 0) {
+ 			const event: SessionEntryAppendedEvent = {
+ 				entry,
+@@ -1527,24 +1545,30 @@ export class SessionManager {
+ 		return this.store.getEntriesMetadata();
+ 	}
+ 
++	/** Zero-copy internal active branch view for internal Pi callers that do not mutate the array. */
++	_getActiveBranchInternal(): readonly SessionEntryMetadata[] {
++		const storeGen = this.getStoreGeneration();
++		if (
++			this.activeBranch === undefined ||
++			this.activeBranchStoreGen !== storeGen ||
++			this.activeBranchViewEpoch !== this.branchViewEpoch ||
++			this.activeBranchLeafId !== this.leafId
++		) {
++			this.activeBranch = this.branchMetadata(this.store, this.leafId);
++			this.activeBranchStoreGen = storeGen;
++			this.activeBranchViewEpoch = this.branchViewEpoch;
++			this.activeBranchLeafId = this.leafId;
++			this.activeBranchSnapshot = undefined;
++		}
++		return this.activeBranch;
++	}
++
+ 	/** Facts on the requested branch, in root-to-leaf order. */
+ 	getBranchMetadata(fromId?: string): SessionEntryMetadata[] {
+ 		const targetId = fromId ?? this.leafId;
+ 		if (targetId === this.leafId) {
+-			const storeGen = this.getStoreGeneration();
+-			if (
+-				this.activeBranch === undefined ||
+-				this.activeBranchStoreGen !== storeGen ||
+-				this.activeBranchViewEpoch !== this.branchViewEpoch ||
+-				this.activeBranchLeafId !== this.leafId
+-			) {
+-				this.activeBranch = this.branchMetadata(this.store, this.leafId);
+-				this.activeBranchStoreGen = storeGen;
+-				this.activeBranchViewEpoch = this.branchViewEpoch;
+-				this.activeBranchLeafId = this.leafId;
+-				this.activeBranchSnapshot = undefined;
+-			}
+-			return (this.activeBranchSnapshot ??= this.activeBranch.slice());
++			const active = this._getActiveBranchInternal();
++			return (this.activeBranchSnapshot ??= active.slice());
+ 		}
+ 		return this.branchMetadata(this.store, targetId);
+ 	}
+@@ -1890,36 +1914,45 @@ export class SessionManager {
+ 	 * Uses tree traversal from current leaf.
+ 	 */
+ 	buildSessionProjection(options: SessionProjectionOptions = {}): SessionProjection {
++		const mode = options.entries ?? "all";
++		const storeGen = this.getStoreGeneration();
++		const cacheKey = `${storeGen}\0${this.branchViewEpoch}\0${this.leafId ?? ""}\0${mode}`;
++		this._projectionCache ??= new Map();
++		const cached = this._projectionCache.get(cacheKey);
++		if (cached) {
++			return { ...cached, messages: cached.messages.slice(), entries: cached.entries.slice() };
++		}
+ 		const { path, seed } = this.getActiveWindowBranch();
+-		return projectContextEntries(
++		const built = projectContextEntries(
+ 			this.store.readProjectionEntries(selectProjectionEntries(path, options.entries), path),
+ 			getSessionContextSettings(path, seed),
+ 		);
++		if (this._projectionCache.size >= 2) this._projectionCache.clear();
++		this._projectionCache.set(cacheKey, built);
++		return { ...built, messages: built.messages.slice(), entries: built.entries.slice() };
+ 	}
+ 
+ 	/** Capture a boundary view without reading bodies or adopting later branch appends. */
+ 	captureBoundaryProjection(): Pick<SessionProjection, "entries" | "messages"> {
+ 		const store = this.store,
+-			leaf = this.leafId,
+ 			epoch = store.projectionEpoch,
+ 			source = this.sessionFile;
+-		let captured:
+-			| { path: SessionEntryMetadata[]; seed?: Pick<SessionContext, "thinkingLevel" | "model"> }
+-			| undefined;
++		const capturedWindowRef = this.getActiveWindowBranch();
++		const capturedLen = capturedWindowRef.path.length;
+ 		let scoped: SessionProjection | undefined;
+ 		let entries: ProjectedSessionEntry[] | undefined;
+-		const capturedWindow = () => {
++		const assertValid = () => {
+ 			if (store.projectionEpoch !== epoch || (this.store !== store && this.sessionFile === source)) {
+ 				throw new SessionEntryStoreChangedError();
+ 			}
+-			return (captured ??= this.computeActiveWindowBranch(store, leaf));
+ 		};
+ 		const messageProjection = () => {
+ 			if (scoped) return scoped;
+-			const { path: branch, seed } = capturedWindow();
++			assertValid();
++			const { path: branch, seed } = capturedWindowRef;
+ 			return (scoped = projectContextEntries(
+-				store.readProjectionEntries(selectProjectionEntries(branch, "message-sources"), branch),
+-				getSessionContextSettings(branch, seed),
++				store.readProjectionEntries(selectProjectionEntries(branch, "message-sources", capturedLen), branch),
++				getSessionContextSettings(branch, seed, capturedLen),
+ 			));
+ 		};
+ 		return {
+@@ -1928,15 +1961,16 @@ export class SessionManager {
+ 			},
+ 			get entries() {
+ 				if (entries) return entries;
+-				const { path: branch, seed } = capturedWindow();
++				assertValid();
++				const { path: branch, seed } = capturedWindowRef;
+ 				if (!scoped) {
+ 					scoped = projectContextEntries(
+-						store.readProjectionEntries(selectContextEntries(branch), branch),
+-						getSessionContextSettings(branch, seed),
++						store.readProjectionEntries(selectContextEntries(branch, capturedLen), branch),
++						getSessionContextSettings(branch, seed, capturedLen),
+ 					);
+ 					return (entries = scoped.entries);
+ 				}
+-				const selected = selectContextEntries(branch);
++				const selected = selectContextEntries(branch, capturedLen);
+ 				const existing = new Map(scoped.entries.map((entry) => [entry.sourceEntry.id, entry]));
+ 				const missing = store.readProjectionEntries(
+ 					selected.filter((entry) => !existing.has(entry.id)),
+diff --git a/packages/coding-agent/test/fast-extension-dispatch.test.ts b/packages/coding-agent/test/fast-extension-dispatch.test.ts
+new file mode 100644
+index 000000000..8f04f6ecc
+--- /dev/null
++++ b/packages/coding-agent/test/fast-extension-dispatch.test.ts
+@@ -0,0 +1,117 @@
++import { describe, expect, it } from "vitest";
++import { createExtensionRuntime, loadExtensionFromFactory } from "../src/core/extensions/loader.ts";
++import { ExtensionRunner, fastCloneMessages } from "../src/core/extensions/runner.ts";
++import type { ModelRegistry } from "../src/core/model-registry.ts";
++import { SessionManager } from "../src/core/session-manager.ts";
++import type { AgentMessage } from "@earendil-works/pi-agent-core";
++import { sanitizeSurrogates } from "../../ai/src/utils/sanitize-unicode.ts";
++
++describe("0042 fast extension dispatch, fastCloneMessages, projection cache, and sanitizeSurrogates", () => {
++	it("tracks HOT_EVENT_BITS dynamically across subscribe and unsubscribe", async () => {
++		const runtime = createExtensionRuntime();
++		let unsub: (() => void) | undefined;
++		let dynamicSubscribe: (() => () => void) | undefined;
++		const ext = await loadExtensionFromFactory(
++			(pi) => {
++				unsub = pi.on("message_update", () => {});
++				dynamicSubscribe = () => pi.on("tool_call", () => undefined);
++			},
++			process.cwd(),
++			undefined,
++			runtime,
++		);
++		const sm = SessionManager.inMemory();
++		const runner = new ExtensionRunner([ext], runtime, process.cwd(), sm, {} as unknown as ModelRegistry);
++
++		expect(runner.hasHandlers("message_update")).toBe(true);
++		expect(runner.hasHandlers("tool_call")).toBe(false);
++		expect(runner.hasHandlers("custom_unlisted_event")).toBe(false);
++
++		// Unsubscribe clears bit
++		unsub!();
++		expect(runner.hasHandlers("message_update")).toBe(false);
++
++		// Dynamic subscribe sets bit
++		const unsubTool = dynamicSubscribe!();
++		expect(runner.hasHandlers("tool_call")).toBe(true);
++		unsubTool();
++		expect(runner.hasHandlers("tool_call")).toBe(false);
++	});
++
++	it("short-circuits emitContext and emitBoundary when there are zero subscribers", async () => {
++		const runtime = createExtensionRuntime();
++		const sm = SessionManager.inMemory();
++		const runner = new ExtensionRunner([], runtime, process.cwd(), sm, {} as unknown as ModelRegistry);
++
++		const msgs: AgentMessage[] = [{ role: "user", content: "hi", timestamp: 1 }];
++		const out = await runner.emitContext(msgs);
++		expect(out).toBe(msgs);
++
++		let buildCalls = 0;
++		const boundary = await runner.emitBoundary(
++			{
++				type: "agent_before_settle",
++				outcome: "completed",
++			} as any,
++			() => {
++				buildCalls++;
++				return {
++					contextEntries: [],
++					contextMessages: [],
++					llmMessages: [],
++					pendingMessages: [],
++					canContinue: false,
++				};
++			},
++		);
++		expect(buildCalls).toBe(0);
++		expect(boundary.entries).toEqual([]);
++		expect(boundary.continue).toBe(false);
++		expect(boundary.valid).toBe(true);
++	});
++
++	it("fastCloneMessages deep-clones nested JSON objects and preserves non-plain prototypes", () => {
++		const nullProto = Object.assign(Object.create(null), { flag: true });
++		const bytes = new Uint8Array([1, 2, 3]);
++		const orig: any[] = [
++			{
++				role: "user",
++				content: [{ type: "text", text: "hello" }],
++				meta: { nested: [1, { a: "x" }], nullProto, bytes, when: new Date("2026-01-01T00:00:00Z") },
++			},
++		];
++		const cloned = fastCloneMessages(orig) as any[];
++		expect(cloned).not.toBe(orig);
++		expect(cloned[0]).not.toBe(orig[0]);
++		expect(cloned[0].content[0]).not.toBe(orig[0].content[0]);
++		expect(cloned[0].meta.bytes).toBeInstanceOf(Uint8Array);
++		expect(cloned[0].meta.bytes).not.toBe(bytes);
++		expect(cloned[0].meta.when).toBeInstanceOf(Date);
++		expect(Object.getPrototypeOf(cloned[0].meta.nullProto)).toBeNull();
++		cloned[0].content[0].text = "mutated";
++		expect(orig[0].content[0].text).toBe("hello");
++	});
++
++	it("caches buildSessionProjection across identical calls and invalidates on append", () => {
++		const sm = SessionManager.inMemory();
++		sm.appendMessage({ role: "user", content: "one", timestamp: 1 });
++		const p1 = sm.buildSessionProjection();
++		const p2 = sm.buildSessionProjection();
++		expect(p2.messages).toEqual(p1.messages);
++		expect(p2.messages).not.toBe(p1.messages); // shallow copy isolates caller mutation
++		p1.messages.push({ role: "user", content: "mutated", timestamp: 2 });
++		expect(sm.buildSessionProjection().messages).toHaveLength(1);
++
++		sm.appendMessage({ role: "user", content: "two", timestamp: 2 });
++		expect(sm.buildSessionProjection().messages).toHaveLength(2);
++	});
++
++	it("sanitizeSurrogates keeps well-formed Unicode/emoji and strips unpaired surrogates", () => {
++		const wellFormed = "Hello 🙈 世界 ASCII 123";
++		expect(sanitizeSurrogates(wellFormed)).toBe(wellFormed);
++		const badHigh = `A${String.fromCharCode(0xd83d)}B`;
++		const badLow = `C${String.fromCharCode(0xdc00)}D`;
++		expect(sanitizeSurrogates(badHigh)).toBe("AB");
++		expect(sanitizeSurrogates(badLow)).toBe("CD");
++	});
++});

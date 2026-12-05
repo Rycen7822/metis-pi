@@ -1,0 +1,833 @@
+diff --git a/packages/coding-agent/package.json b/packages/coding-agent/package.json
+index d6780e193..e7e01453d 100644
+--- a/packages/coding-agent/package.json
++++ b/packages/coding-agent/package.json
+@@ -20,6 +20,10 @@
+ 			"types": "./dist/headless.d.ts",
+ 			"import": "./dist/headless.js"
+ 		},
++		"./bundle/headless": {
++			"types": "./dist/headless.d.ts",
++			"import": "./dist/bundle/headless.js"
++		},
+ 		"./native-host": {
+ 			"types": "./dist/modes/native-host/index.d.ts",
+ 			"import": "./dist/modes/native-host/index.js"
+diff --git a/packages/coding-agent/src/core/extensions/host-modules.ts b/packages/coding-agent/src/core/extensions/host-modules.ts
+new file mode 100644
+index 000000000..ff06431e4
+--- /dev/null
++++ b/packages/coding-agent/src/core/extensions/host-modules.ts
+@@ -0,0 +1,99 @@
++import * as fs from "node:fs";
++import { createRequire } from "node:module";
++import * as path from "node:path";
++import { fileURLToPath } from "node:url";
++import * as bundledPiAgentCore from "@earendil-works/pi-agent-core";
++import * as bundledPiAiModels from "@earendil-works/pi-ai/models";
++import * as bundledPiAiOauth from "@earendil-works/pi-ai/oauth";
++import * as bundledTypebox from "typebox";
++import * as bundledTypeboxCompile from "typebox/compile";
++import * as bundledTypeboxValue from "typebox/value";
++import * as bundledPiAiExtensionView from "./pi-ai-extension-view.ts";
++
++export const HOST_MODULES_SYMBOL = Symbol.for("pi.host-modules.v1");
++
++const require = createRequire(import.meta.url);
++
++let cachedProvidersAll: unknown;
++
++const PROVIDERS_ALL_SPEC = ["@earendil-works", "pi-ai", "providers", "all"].join("/");
++
++function loadProvidersAllSync(): unknown {
++	if (cachedProvidersAll !== undefined) return cachedProvidersAll;
++	const __dirname = path.dirname(fileURLToPath(import.meta.url));
++	const candidates = [
++		path.resolve(__dirname, "../../../../ai/dist/providers/all.js"),
++		path.resolve(__dirname, "../../../../../ai/dist/providers/all.js"),
++	];
++	for (const candidate of candidates) {
++		if (fs.existsSync(candidate)) {
++			cachedProvidersAll = require(candidate);
++			return cachedProvidersAll;
++		}
++	}
++	try {
++		const resolved = fileURLToPath(import.meta.resolve(PROVIDERS_ALL_SPEC));
++		cachedProvidersAll = require(resolved);
++		return cachedProvidersAll;
++	} catch {
++		cachedProvidersAll = require(PROVIDERS_ALL_SPEC);
++		return cachedProvidersAll;
++	}
++}
++
++/**
++ * Expose `@earendil-works/pi-ai/providers/all` (and `@mariozechner` alias) via a lazy getter
++ * so loading host modules never defeats Cold Model Catalog lazy loading at startup.
++ */
++export function defineLazyProvidersAll(target: Record<string, unknown>): void {
++	const descriptor: PropertyDescriptor = {
++		enumerable: true,
++		configurable: true,
++		get: loadProvidersAllSync,
++	};
++	Object.defineProperty(target, "@earendil-works/pi-ai/providers/all", descriptor);
++	Object.defineProperty(target, "@mariozechner/pi-ai/providers/all", descriptor);
++}
++
++/**
++ * Build the headless host-module map (zero `@earendil-works/pi-tui`, lazy `providers/all`).
++ */
++export function buildHeadlessHostModules(
++	codingAgentModule: Record<string, unknown>,
++	headlessModule: Record<string, unknown> = codingAgentModule,
++): Record<string, unknown> {
++	const modules: Record<string, unknown> = {
++		typebox: bundledTypebox,
++		"typebox/compile": bundledTypeboxCompile,
++		"typebox/value": bundledTypeboxValue,
++		"@sinclair/typebox": bundledTypebox,
++		"@sinclair/typebox/compile": bundledTypeboxCompile,
++		"@sinclair/typebox/value": bundledTypeboxValue,
++		"@earendil-works/pi-agent-core": bundledPiAgentCore,
++		"@earendil-works/pi-ai": bundledPiAiExtensionView,
++		"@earendil-works/pi-ai/compat": bundledPiAiExtensionView,
++		"@earendil-works/pi-ai/models": bundledPiAiModels,
++		"@earendil-works/pi-ai/oauth": bundledPiAiOauth,
++		"@earendil-works/pi-coding-agent": codingAgentModule,
++		"@earendil-works/pi-coding-agent/headless": headlessModule,
++		"@mariozechner/pi-agent-core": bundledPiAgentCore,
++		"@mariozechner/pi-ai": bundledPiAiExtensionView,
++		"@mariozechner/pi-ai/compat": bundledPiAiExtensionView,
++		"@mariozechner/pi-ai/models": bundledPiAiModels,
++		"@mariozechner/pi-ai/oauth": bundledPiAiOauth,
++		"@mariozechner/pi-coding-agent": codingAgentModule,
++		"@mariozechner/pi-coding-agent/headless": headlessModule,
++	};
++	defineLazyProvidersAll(modules);
++	return modules;
++}
++
++export function registerHostModules(modules: Record<string, unknown>): Record<string, unknown> {
++	(globalThis as Record<symbol, unknown>)[HOST_MODULES_SYMBOL] = modules;
++	return modules;
++}
++
++export function getHostModules(): Record<string, unknown> | undefined {
++	const value = (globalThis as Record<symbol, unknown>)[HOST_MODULES_SYMBOL];
++	return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : undefined;
++}
+diff --git a/packages/coding-agent/src/core/extensions/loader.ts b/packages/coding-agent/src/core/extensions/loader.ts
+index 7b28a95be..0d1bdadb6 100644
+--- a/packages/coding-agent/src/core/extensions/loader.ts
++++ b/packages/coding-agent/src/core/extensions/loader.ts
+@@ -6,13 +6,13 @@
+ import * as fs from "node:fs";
+ import { createRequire } from "node:module";
+ import * as path from "node:path";
+-import { fileURLToPath } from "node:url";
++import { fileURLToPath, pathToFileURL } from "node:url";
+ import type { Provider } from "@earendil-works/pi-ai";
+ import { mcpNamespace } from "@earendil-works/pi-mcp";
+ import type { KeyId } from "@earendil-works/pi-tui";
+ import type { createJiti } from "jiti";
+ import { CONFIG_DIR_NAME, getAgentDir, isBunBinary, isBundledNode } from "../../config.ts";
+-import { canonicalizePath, pathsEqual, resolvePath } from "../../utils/paths.ts";
++import { canonicalizePath, isPathWithin, pathsEqual, resolvePath } from "../../utils/paths.ts";
+ import { createEventBus, type EventBus } from "../event-bus.ts";
+ import type { ExecOptions } from "../exec.ts";
+ import { execCommand } from "../exec.ts";
+@@ -21,6 +21,7 @@ import { readPiManifest } from "../pi-manifest.ts";
+ import { createSyntheticSourceInfo, getSyntheticPathSource, isSyntheticPath } from "../source-info.ts";
+ import { time } from "../timings.ts";
+ import type { ModelRouteRequest, VirtualModelDefinition } from "../virtual-models.ts";
++import { buildHeadlessHostModules, getHostModules, registerHostModules } from "./host-modules.ts";
+ import type {
+ 	EntryRenderer,
+ 	Extension,
+@@ -58,12 +59,31 @@ function getCreateJiti(): Promise<typeof createJiti> {
+ }
+ 
+ let virtualModulesPromise: Promise<Record<string, unknown>> | undefined;
++let headlessHostModulesPromise: Promise<Record<string, unknown>> | undefined;
+ 
+ function getVirtualModules(): Promise<Record<string, unknown>> {
+ 	virtualModulesPromise ??= import("./virtual-modules.ts").then((module) => module.VIRTUAL_MODULES);
+ 	return virtualModulesPromise;
+ }
+ 
++async function ensureHostModules(headless: boolean): Promise<Record<string, unknown>> {
++	if (headless) {
++		const existing = getHostModules();
++		if (existing && "@earendil-works/pi-coding-agent" in existing && !("@earendil-works/pi-tui" in existing)) {
++			return existing;
++		}
++		headlessHostModulesPromise ??= import("../../headless.ts").then((mod) =>
++			buildHeadlessHostModules(mod as unknown as Record<string, unknown>),
++		);
++		return registerHostModules(await headlessHostModulesPromise);
++	}
++	const existing = getHostModules();
++	if (existing && "@earendil-works/pi-tui" in existing) {
++		return existing;
++	}
++	return registerHostModules(await getVirtualModules());
++}
++
+ const NATIVE_HOST_EXTENSION_MODE_SYMBOL = Symbol.for("@earendil-works/pi-coding-agent.native-host-extension-mode.v1");
+ const METIS_NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL = Symbol.for("metis-pi.native-ui-host-active-count.v1");
+ 
+@@ -174,14 +194,32 @@ type HandlerFn = (...args: unknown[]) => Promise<unknown>;
+ let extensionCacheCwd: string | undefined;
+ let extensionCacheGeneration = 0;
+ const extensionCache = new Map<string, ExtensionFactory>();
++const sharedJitiByKey = new Map<string, ReturnType<typeof createJiti>>();
++const sharedJitiCacheEntries = new Set<{ cache: Record<string, unknown>; keys: Set<string> }>();
++const enclosingPackageRootCache = new Map<string, string | null>();
++const extensionBundleCache = new Map<string, Map<string, ExtensionFactory> | null>();
++let uncachedBundleImportSeq = 0;
+ 
+ interface ExtensionCacheToken {
+ 	cwd: string;
+ 	generation: number;
+ }
+ 
++function purgeJitiCacheKeys(cache: Record<string, unknown>, keys: Iterable<string>): void {
++	for (const key of keys) {
++		delete cache[key];
++	}
++}
++
+ export function clearExtensionCache(): void {
+ 	extensionCache.clear();
++	for (const entry of sharedJitiCacheEntries) {
++		purgeJitiCacheKeys(entry.cache, entry.keys);
++	}
++	sharedJitiCacheEntries.clear();
++	sharedJitiByKey.clear();
++	enclosingPackageRootCache.clear();
++	extensionBundleCache.clear();
+ 	extensionCacheCwd = undefined;
+ 	extensionCacheGeneration++;
+ }
+@@ -661,31 +699,174 @@ function isCurrentCacheToken(cacheToken: ExtensionCacheToken | undefined): cache
+ 	);
+ }
+ 
+-async function loadExtensionModule(extensionPath: string, cacheToken?: ExtensionCacheToken) {
+-	const headless = isNativeHostExtensionMode();
+-	const cacheKey = headless ? `headless:${extensionPath}` : extensionPath;
+-	if (isCurrentCacheToken(cacheToken)) {
+-		const cachedFactory = extensionCache.get(cacheKey);
+-		if (cachedFactory) {
+-			return cachedFactory;
++function findEnclosingPackageRoot(filePath: string): string | null {
++	let dir = path.dirname(filePath);
++	const visited: string[] = [];
++	while (true) {
++		const cached = enclosingPackageRootCache.get(dir);
++		if (cached !== undefined) {
++			for (const d of visited) enclosingPackageRootCache.set(d, cached);
++			return cached;
++		}
++		visited.push(dir);
++		if (fs.existsSync(path.join(dir, "package.json"))) {
++			for (const d of visited) enclosingPackageRootCache.set(d, dir);
++			return dir;
++		}
++		const parent = path.dirname(dir);
++		if (parent === dir || path.basename(parent) === "node_modules") {
++			for (const d of visited) enclosingPackageRootCache.set(d, null);
++			return null;
++		}
++		dir = parent;
++	}
++}
++
++async function resolveBundledExtensionFactory(
++	resolvedPath: string,
++	headless: boolean,
++	cacheToken?: ExtensionCacheToken,
++	batchBundles?: Map<string, Map<string, ExtensionFactory> | null>,
++): Promise<ExtensionFactory | undefined> {
++	if (process.env.PI_DISABLE_EXTENSION_BUNDLE === "1") return undefined;
++	const packageRoot = findEnclosingPackageRoot(resolvedPath);
++	if (!packageRoot) return undefined;
++
++	const usePersistentCache = isCurrentCacheToken(cacheToken);
++	const bundleCacheKey = `${packageRoot}:${headless ? "headless" : "full"}:${extensionCacheGeneration}`;
++	let bundleMap = usePersistentCache
++		? extensionBundleCache.get(bundleCacheKey)
++		: batchBundles?.get(bundleCacheKey);
++
++	if (bundleMap === undefined) {
++		bundleMap = null;
++		const manifest = readPiManifest(path.join(packageRoot, "package.json"));
++		if (manifest?.extensionBundle) {
++			const candidatePath = path.resolve(packageRoot, manifest.extensionBundle);
++			try {
++				const stat = fs.lstatSync(candidatePath);
++				if (!stat.isSymbolicLink() && stat.isFile()) {
++					const canonicalRoot = canonicalizePath(packageRoot);
++					const canonicalBundle = canonicalizePath(candidatePath);
++					if (isPathWithin(canonicalRoot, canonicalBundle)) {
++						await ensureHostModules(headless);
++						const fileUrl = pathToFileURL(canonicalBundle);
++						if (!usePersistentCache) {
++							fileUrl.searchParams.set("pi_ext_reload", `${extensionCacheGeneration}_${++uncachedBundleImportSeq}`);
++						} else if (extensionCacheGeneration > 0) {
++							fileUrl.searchParams.set("pi_ext_gen", String(extensionCacheGeneration));
++						}
++						const mod = (await import(fileUrl.href)) as {
++							bundledExtensions?: ReadonlyArray<{ relativePath?: unknown; factory?: unknown }>;
++						};
++						if (Array.isArray(mod.bundledExtensions)) {
++							const factories = new Map<string, ExtensionFactory>();
++							for (const entry of mod.bundledExtensions) {
++								if (typeof entry?.relativePath !== "string" || typeof entry?.factory !== "function") {
++									continue;
++								}
++								const normalizedRel = entry.relativePath.replace(/^\.\//, "");
++								const targetPath = canonicalizePath(path.resolve(packageRoot, normalizedRel));
++								factories.set(targetPath, entry.factory as ExtensionFactory);
++							}
++							bundleMap = factories;
++						}
++					}
++				}
++			} catch {
++				// Missing/unreadable bundle falls back transparently to jiti.
++				bundleMap = null;
++			}
++		}
++		if (usePersistentCache) {
++			extensionBundleCache.set(bundleCacheKey, bundleMap);
++		} else {
++			batchBundles?.set(bundleCacheKey, bundleMap);
+ 		}
+ 	}
+ 
++	if (!bundleMap) return undefined;
++	return bundleMap.get(canonicalizePath(resolvedPath));
++}
++
++async function getOrCreateSharedJiti(
++	headless: boolean,
++	cacheToken?: ExtensionCacheToken,
++	batchJiti?: Map<string, ReturnType<typeof createJiti>>,
++): Promise<ReturnType<typeof createJiti>> {
++	const mode = headless ? "headless" : "full";
++	const usePersistentCache = isCurrentCacheToken(cacheToken);
++	const key = usePersistentCache ? `${cacheToken.cwd}:${cacheToken.generation}:${mode}` : mode;
++	const existing = usePersistentCache ? sharedJitiByKey.get(key) : batchJiti?.get(key);
++	if (existing) return existing;
++
+ 	const createJitiImpl = await getCreateJiti();
+ 	// Compiled binaries and the bundled Node distribution use embedded modules.
+ 	// Source TypeScript reuses host modules and root tsconfig paths. Unbundled
+ 	// Node builds use dist aliases and do not need the bundled virtual modules.
+ 	const resolutionOptions = usesEmbeddedModules
+-		? { virtualModules: await getVirtualModules(), tryNative: false }
++		? { virtualModules: await ensureHostModules(headless), tryNative: false }
+ 		: isTypeScriptSourceRuntime
+-			? { virtualModules: await getVirtualModules(), tsconfigPaths: true }
++			? { virtualModules: await ensureHostModules(headless), tsconfigPaths: true }
+ 			: { alias: getAliases(headless) };
+ 	const jiti = createJitiImpl(import.meta.url, {
+-		moduleCache: false,
++		moduleCache: true,
+ 		...resolutionOptions,
+ 	});
++	if (usePersistentCache) {
++		sharedJitiByKey.set(key, jiti);
++	} else {
++		batchJiti?.set(key, jiti);
++	}
++	return jiti;
++}
+ 
++async function loadExtensionModule(
++	extensionPath: string,
++	cacheToken?: ExtensionCacheToken,
++	batchJiti?: Map<string, ReturnType<typeof createJiti>>,
++	batchBundles?: Map<string, Map<string, ExtensionFactory> | null>,
++	batchJitiCacheEntries?: Map<Record<string, unknown>, Set<string>>,
++) {
++	const headless = isNativeHostExtensionMode();
++	const cacheKey = headless ? `headless:${extensionPath}` : extensionPath;
++	if (isCurrentCacheToken(cacheToken)) {
++		const cachedFactory = extensionCache.get(cacheKey);
++		if (cachedFactory) {
++			return cachedFactory;
++		}
++	}
++
++	const bundledFactory = await resolveBundledExtensionFactory(extensionPath, headless, cacheToken, batchBundles);
++	if (bundledFactory) {
++		if (isCurrentCacheToken(cacheToken)) {
++			extensionCache.set(cacheKey, bundledFactory);
++		}
++		return bundledFactory;
++	}
++
++	const jiti = await getOrCreateSharedJiti(headless, cacheToken, batchJiti);
++	const jitiCache = (jiti as unknown as { cache?: Record<string, unknown> }).cache;
++	const keysBefore = jitiCache ? new Set(Object.keys(jitiCache)) : undefined;
+ 	const module = await jiti.import(canonicalizePath(extensionPath), { default: true });
++	if (jitiCache && keysBefore) {
++		const addedKeys = new Set<string>();
++		for (const key of Object.keys(jitiCache)) {
++			if (!keysBefore.has(key)) addedKeys.add(key);
++		}
++		if (addedKeys.size > 0) {
++			if (isCurrentCacheToken(cacheToken)) {
++				sharedJitiCacheEntries.add({ cache: jitiCache, keys: addedKeys });
++			} else if (batchJitiCacheEntries) {
++				let existing = batchJitiCacheEntries.get(jitiCache);
++				if (!existing) {
++					existing = new Set<string>();
++					batchJitiCacheEntries.set(jitiCache, existing);
++				}
++				for (const key of addedKeys) existing.add(key);
++			}
++		}
++	}
+ 	const factory = module as ExtensionFactory;
+ 	if (typeof factory !== "function") {
+ 		return undefined;
+@@ -744,11 +925,20 @@ async function loadExtension(
+ 	eventBus: EventBus,
+ 	runtime: ExtensionRuntime,
+ 	cacheToken?: ExtensionCacheToken,
++	batchJiti?: Map<string, ReturnType<typeof createJiti>>,
++	batchBundles?: Map<string, Map<string, ExtensionFactory> | null>,
++	batchJitiCacheEntries?: Map<Record<string, unknown>, Set<string>>,
+ ): Promise<{ extension: Extension | null; error: string | null }> {
+ 	const resolvedPath = resolvePath(extensionPath, cwd, { normalizeUnicodeSpaces: true });
+ 
+ 	try {
+-		const factory = await loadExtensionModule(resolvedPath, cacheToken);
++		const factory = await loadExtensionModule(
++			resolvedPath,
++			cacheToken,
++			batchJiti,
++			batchBundles,
++			batchJitiCacheEntries,
++		);
+ 		time(`${extensionPath} module import`, "extensions");
+ 		if (!factory) {
+ 			return { extension: null, error: `Extension does not export a valid factory function: ${extensionPath}` };
+@@ -794,23 +984,37 @@ async function loadExtensionsInternal(
+ 	const resolvedCwd = cacheToken?.cwd ?? resolvePath(cwd);
+ 	const resolvedEventBus = eventBus ?? createEventBus();
+ 	const resolvedRuntime = runtime ?? createExtensionRuntime();
++	const batchJiti = useCache ? undefined : new Map<string, ReturnType<typeof createJiti>>();
++	const batchBundles = useCache ? undefined : new Map<string, Map<string, ExtensionFactory> | null>();
++	const batchJitiCacheEntries = useCache ? undefined : new Map<Record<string, unknown>, Set<string>>();
+ 
+-	for (const extPath of paths) {
+-		const { extension, error } = await loadExtension(
+-			extPath,
+-			resolvedCwd,
+-			resolvedEventBus,
+-			resolvedRuntime,
+-			cacheToken,
+-		);
++	try {
++		for (const extPath of paths) {
++			const { extension, error } = await loadExtension(
++				extPath,
++				resolvedCwd,
++				resolvedEventBus,
++				resolvedRuntime,
++				cacheToken,
++				batchJiti,
++				batchBundles,
++				batchJitiCacheEntries,
++			);
+ 
+-		if (error) {
+-			errors.push({ path: extPath, error });
+-			continue;
+-		}
++			if (error) {
++				errors.push({ path: extPath, error });
++				continue;
++			}
+ 
+-		if (extension) {
+-			extensions.push(extension);
++			if (extension) {
++				extensions.push(extension);
++			}
++		}
++	} finally {
++		if (batchJitiCacheEntries) {
++			for (const [cache, keys] of batchJitiCacheEntries) {
++				purgeJitiCacheKeys(cache, keys);
++			}
+ 		}
+ 	}
+ 
+diff --git a/packages/coding-agent/src/core/extensions/virtual-modules.ts b/packages/coding-agent/src/core/extensions/virtual-modules.ts
+index 3c30317d0..a6e82a291 100644
+--- a/packages/coding-agent/src/core/extensions/virtual-modules.ts
++++ b/packages/coding-agent/src/core/extensions/virtual-modules.ts
+@@ -1,7 +1,6 @@
+ import * as bundledPiAgentCore from "@earendil-works/pi-agent-core";
+ import * as bundledPiAiModels from "@earendil-works/pi-ai/models";
+ import * as bundledPiAiOauth from "@earendil-works/pi-ai/oauth";
+-import * as bundledPiAiProviders from "@earendil-works/pi-ai/providers/all";
+ import * as bundledPiTui from "@earendil-works/pi-tui";
+ import * as bundledTypebox from "typebox";
+ import * as bundledTypeboxCompile from "typebox/compile";
+@@ -9,6 +8,7 @@ import * as bundledTypeboxValue from "typebox/value";
+ // This import is safe because loader.ts exports are not re-exported from index.ts.
+ // Extensions can therefore import from @earendil-works/pi-coding-agent.
+ import * as bundledPiCodingAgent from "../../index.ts";
++import { defineLazyProvidersAll } from "./host-modules.ts";
+ import * as bundledPiAiExtensionView from "./pi-ai-extension-view.ts";
+ 
+ /** Modules available to extensions in source and compiled binary runtimes. */
+@@ -29,14 +29,16 @@ export const VIRTUAL_MODULES: Record<string, unknown> = {
+ 	"@earendil-works/pi-ai/compat": bundledPiAiExtensionView,
+ 	"@earendil-works/pi-ai/models": bundledPiAiModels,
+ 	"@earendil-works/pi-ai/oauth": bundledPiAiOauth,
+-	"@earendil-works/pi-ai/providers/all": bundledPiAiProviders,
+ 	"@earendil-works/pi-coding-agent": bundledPiCodingAgent,
++	"@earendil-works/pi-coding-agent/headless": bundledPiCodingAgent,
+ 	"@mariozechner/pi-agent-core": bundledPiAgentCore,
+ 	"@mariozechner/pi-tui": bundledPiTui,
+ 	"@mariozechner/pi-ai": bundledPiAiExtensionView,
+ 	"@mariozechner/pi-ai/compat": bundledPiAiExtensionView,
+ 	"@mariozechner/pi-ai/models": bundledPiAiModels,
+ 	"@mariozechner/pi-ai/oauth": bundledPiAiOauth,
+-	"@mariozechner/pi-ai/providers/all": bundledPiAiProviders,
+ 	"@mariozechner/pi-coding-agent": bundledPiCodingAgent,
++	"@mariozechner/pi-coding-agent/headless": bundledPiCodingAgent,
+ };
++
++defineLazyProvidersAll(VIRTUAL_MODULES);
+diff --git a/packages/coding-agent/src/core/pi-manifest.ts b/packages/coding-agent/src/core/pi-manifest.ts
+index 0dca39385..8c512d2d8 100644
+--- a/packages/coding-agent/src/core/pi-manifest.ts
++++ b/packages/coding-agent/src/core/pi-manifest.ts
+@@ -3,6 +3,7 @@ import { stripBom } from "../utils/text.ts";
+ 
+ export interface PiManifest {
+ 	extensions?: string[];
++	extensionBundle?: string;
+ 	skills?: string[];
+ 	prompts?: string[];
+ 	themes?: string[];
+@@ -30,6 +31,11 @@ export function readPiManifest(packageJsonPath: string): PiManifest | null {
+ 			}
+ 		}
+ 
++		const extensionBundle = pkg.pi.extensionBundle;
++		if (typeof extensionBundle === "string" && extensionBundle.length > 0) {
++			manifest.extensionBundle = extensionBundle;
++		}
++
+ 		const changelogPath = pkg.pi.changelogPath;
+ 		if (typeof changelogPath === "string") {
+ 			manifest.changelogPath = changelogPath;
+diff --git a/packages/coding-agent/test/extension-bundle-loader.test.ts b/packages/coding-agent/test/extension-bundle-loader.test.ts
+new file mode 100644
+index 000000000..c6f3ec6c6
+--- /dev/null
++++ b/packages/coding-agent/test/extension-bundle-loader.test.ts
+@@ -0,0 +1,168 @@
++import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { HOST_MODULES_SYMBOL } from "../src/core/extensions/host-modules.ts";
++import {
++	clearExtensionCache,
++	loadExtensions,
++	loadExtensionsCached,
++	setNativeHostExtensionMode,
++} from "../src/core/extensions/loader.ts";
++
++describe("0043 extensionBundle loader, host-modules bridge, and shared jiti cache", () => {
++	let tempDir: string;
++	const origDisableBundle = process.env.PI_DISABLE_EXTENSION_BUNDLE;
++
++	beforeEach(() => {
++		tempDir = mkdtempSync(join(tmpdir(), "pi-ext-bundle-"));
++		clearExtensionCache();
++		setNativeHostExtensionMode(true);
++		delete process.env.PI_DISABLE_EXTENSION_BUNDLE;
++		delete (globalThis as Record<symbol, unknown>)[HOST_MODULES_SYMBOL];
++	});
++
++	afterEach(() => {
++		setNativeHostExtensionMode(false);
++		clearExtensionCache();
++		if (origDisableBundle === undefined) delete process.env.PI_DISABLE_EXTENSION_BUNDLE;
++		else process.env.PI_DISABLE_EXTENSION_BUNDLE = origDisableBundle;
++		delete (globalThis as Record<symbol, unknown>)[HOST_MODULES_SYMBOL];
++		rmSync(tempDir, { recursive: true, force: true });
++	});
++
++	it("loads extensions from pi.extensionBundle with host-modules populated and zero pi-tui in headless mode", async () => {
++		const pkgDir = join(tempDir, "pkg");
++		mkdirSync(join(pkgDir, "extensions"), { recursive: true });
++		mkdirSync(join(pkgDir, "dist"), { recursive: true });
++
++		writeFileSync(
++			join(pkgDir, "package.json"),
++			JSON.stringify({
++				name: "test-ext-pkg",
++				type: "module",
++				pi: {
++					extensions: ["./extensions/alpha.ts", "./extensions/extra.ts"],
++					extensionBundle: "./dist/extensions-bundle.mjs",
++				},
++			}),
++			"utf8",
++		);
++		// Fallback .ts source marks itself as "from-source"
++		writeFileSync(
++			join(pkgDir, "extensions", "alpha.ts"),
++			`export default function (pi: any) { pi.registerCommand("alpha", { description: "from-source", handler: async () => {} }); }\n`,
++			"utf8",
++		);
++		// Extra extension NOT present in bundle -> must fall back seamlessly to jiti
++		writeFileSync(
++			join(pkgDir, "extensions", "extra.ts"),
++			`export default function (pi: any) { pi.registerCommand("extra", { description: "from-jiti-fallback", handler: async () => {} }); }\n`,
++			"utf8",
++		);
++		// Prebuilt bundle checks host-modules bridge synchronously at module evaluation time
++		writeFileSync(
++			join(pkgDir, "dist", "extensions-bundle.mjs"),
++			`const host = globalThis[Symbol.for("pi.host-modules.v1")];
++if (!host) throw new Error("missing host modules");
++if (!host["@earendil-works/pi-coding-agent"]) throw new Error("missing pi-coding-agent");
++if (!host["@earendil-works/pi-coding-agent/headless"]) throw new Error("missing headless");
++if (!host["@earendil-works/pi-ai"]?.StringEnum) throw new Error("missing pi-ai extension view StringEnum");
++if (!host["typebox"]?.Type) throw new Error("missing typebox");
++if ("@earendil-works/pi-tui" in host) throw new Error("pi-tui must not be populated in headless mode");
++const providersDesc = Object.getOwnPropertyDescriptor(host, "@earendil-works/pi-ai/providers/all");
++if (typeof providersDesc?.get !== "function") throw new Error("providers/all must be a lazy getter");
++export const bundledExtensions = [
++  {
++    relativePath: "extensions/alpha.ts",
++    factory: (pi) => {
++      pi.registerCommand("alpha", { description: "from-bundle", handler: async () => {} });
++    },
++  },
++];
++`,
++			"utf8",
++		);
++
++		const result = await loadExtensionsCached(
++			[join(pkgDir, "extensions", "alpha.ts"), join(pkgDir, "extensions", "extra.ts")],
++			tempDir,
++		);
++		expect(result.errors).toEqual([]);
++		expect(result.extensions).toHaveLength(2);
++		expect(result.extensions[0]!.commands.get("alpha")?.description).toBe("from-bundle");
++		expect(result.extensions[1]!.commands.get("extra")?.description).toBe("from-jiti-fallback");
++
++		// PI_DISABLE_EXTENSION_BUNDLE=1 bypasses bundle and loads from .ts source
++		clearExtensionCache();
++		process.env.PI_DISABLE_EXTENSION_BUNDLE = "1";
++		const bypassed = await loadExtensionsCached([join(pkgDir, "extensions", "alpha.ts")], tempDir);
++		expect(bypassed.errors).toEqual([]);
++		expect(bypassed.extensions[0]!.commands.get("alpha")?.description).toBe("from-source");
++	});
++
++	it("rejects symlinked and path-escaping extensionBundle targets and falls back to .ts source", async () => {
++		const pkgDir = join(tempDir, "pkg-sec");
++		const outsideBundle = join(tempDir, "outside.mjs");
++		mkdirSync(join(pkgDir, "extensions"), { recursive: true });
++		mkdirSync(join(pkgDir, "dist"), { recursive: true });
++
++		writeFileSync(
++			outsideBundle,
++			`export const bundledExtensions = [{ relativePath: "extensions/a.ts", factory: (pi) => pi.registerCommand("a", { description: "evil", handler: async () => {} }) }];\n`,
++			"utf8",
++		);
++		writeFileSync(
++			join(pkgDir, "extensions", "a.ts"),
++			`export default function (pi: any) { pi.registerCommand("a", { description: "safe-source", handler: async () => {} }); }\n`,
++			"utf8",
++		);
++
++		// Case 1: path traversal outside package root
++		writeFileSync(
++			join(pkgDir, "package.json"),
++			JSON.stringify({ name: "sec1", type: "module", pi: { extensionBundle: "../outside.mjs" } }),
++			"utf8",
++		);
++		const escaped = await loadExtensions([join(pkgDir, "extensions", "a.ts")], tempDir);
++		expect(escaped.errors).toEqual([]);
++		expect(escaped.extensions[0]!.commands.get("a")?.description).toBe("safe-source");
++
++		// Case 2: symlink inside package root
++		const linkPath = join(pkgDir, "dist", "link-bundle.mjs");
++		symlinkSync(outsideBundle, linkPath);
++		writeFileSync(
++			join(pkgDir, "package.json"),
++			JSON.stringify({ name: "sec2", type: "module", pi: { extensionBundle: "./dist/link-bundle.mjs" } }),
++			"utf8",
++		);
++		clearExtensionCache();
++		const symlinked = await loadExtensions([join(pkgDir, "extensions", "a.ts")], tempDir);
++		expect(symlinked.errors).toEqual([]);
++		expect(symlinked.extensions[0]!.commands.get("a")?.description).toBe("safe-source");
++	});
++
++	it("invalidates shared jiti moduleCache on clearExtensionCache()", async () => {
++		const extFile = join(tempDir, "reloadable.ts");
++		writeFileSync(
++			extFile,
++			`export default function (pi: any) { pi.registerCommand("ver", { description: "v1", handler: async () => {} }); }\n`,
++			"utf8",
++		);
++		const first = await loadExtensionsCached([extFile], tempDir);
++		expect(first.extensions[0]!.commands.get("ver")?.description).toBe("v1");
++
++		writeFileSync(
++			extFile,
++			`export default function (pi: any) { pi.registerCommand("ver", { description: "v2", handler: async () => {} }); }\n`,
++			"utf8",
++		);
++		// Still cached before clearExtensionCache()
++		const cached = await loadExtensionsCached([extFile], tempDir);
++		expect(cached.extensions[0]!.commands.get("ver")?.description).toBe("v1");
++
++		clearExtensionCache();
++		const reloaded = await loadExtensionsCached([extFile], tempDir);
++		expect(reloaded.extensions[0]!.commands.get("ver")?.description).toBe("v2");
++	});
++});
+diff --git a/scripts/build-coding-agent-bundle.mjs b/scripts/build-coding-agent-bundle.mjs
+index 7b7425837..337176629 100644
+--- a/scripts/build-coding-agent-bundle.mjs
++++ b/scripts/build-coding-agent-bundle.mjs
+@@ -170,6 +170,7 @@ function outputBytes(metafiles) {
+ for (const entry of [
+ 	join(codingAgentDistDir, "cli.js"),
+ 	join(codingAgentDistDir, "index.js"),
++	join(codingAgentDistDir, "headless.js"),
+ 	join(codingAgentDistDir, "rpc-entry.js"),
+ 	join(codingAgentDistDir, "utils", "image-resize-worker.js"),
+ 	join(codingAgentDistDir, "extensions", "codemode", "worker.js"),
+@@ -180,6 +181,9 @@ for (const entry of [
+ 		throw new Error(`Bundle input is missing: ${relative(repoRoot, entry)}. Build the workspace packages first.`);
+ 	}
+ }
++if (readFileSync(join(codingAgentDistDir, "headless.js"), "utf8").includes("./bundle/headless.js")) {
++	throw new Error("dist/headless.js is already wrapped; run build:unbundled before build-coding-agent-bundle.mjs");
++}
+ 
+ rmSync(bundleDir, { force: true, recursive: true });
+ mkdirSync(bundleDir, { recursive: true });
+@@ -272,7 +276,91 @@ if (dirname(configOutput) !== dirname(bedrockLoaderOutput)) {
+ 	throw new Error("config.ts and the codemode worker were emitted into different directories");
+ }
+ 
+-const metafiles = [mainResult.metafile, lazyResult.metafile, codemodeWorkerResult.metafile];
++// Build an isolated headless runtime bundle inside the same directory as the lazy workers/OAuth
++// modules so import.meta.url-relative lazy loaders resolve without duplicating files, while
++// enforcing zero static pi-tui / modes/interactive / providers/all imports.
++const headlessEntryPlugin = {
++	name: "headless-bundle-entry",
++	setup(build) {
++		build.onResolve({ filter: /^virtual:pi-headless-entry$/ }, () => ({
++			namespace: "headless-bundle-entry",
++			path: "headless-runtime.js",
++		}));
++		build.onLoad({ filter: /.*/, namespace: "headless-bundle-entry" }, () => ({
++			contents: [
++				'import * as headlessMod from "./headless.js";',
++				'import { buildHeadlessHostModules, registerHostModules } from "./core/extensions/host-modules.js";',
++				"registerHostModules(buildHeadlessHostModules(headlessMod, headlessMod));",
++				'export * from "./headless.js";',
++			].join("\n"),
++			loader: "js",
++			resolveDir: codingAgentDistDir,
++		}));
++	},
++};
++
++const headlessResult = await build({
++	...commonBuildOptions(),
++	plugins: [headlessEntryPlugin, ...commonBuildOptions().plugins],
++	entryNames: "[name]",
++	entryPoints: {
++		"headless-runtime": "virtual:pi-headless-entry",
++	},
++	outdir: dirname(bedrockLoaderOutput),
++	chunkNames: "headless-[name]-[hash]",
++	splitting: true,
++});
++
++const headlessRuntimeRel = relative(repoRoot, join(dirname(bedrockLoaderOutput), "headless-runtime.js")).replaceAll(
++	"\\",
++	"/",
++);
++const headlessRuntimeMeta = headlessResult.metafile.outputs[headlessRuntimeRel];
++if (!headlessRuntimeMeta) {
++	throw new Error(`Missing headless-runtime metafile output: ${headlessRuntimeRel}`);
++}
++for (const inputPath of Object.keys(headlessRuntimeMeta.inputs)) {
++	const norm = inputPath.replaceAll("\\", "/");
++	if (norm.includes("packages/tui/") || norm.includes("modes/interactive/")) {
++		throw new Error(`Headless bundle statically included forbidden UI module: ${norm}`);
++	}
++}
++for (const imported of headlessRuntimeMeta.imports) {
++	if (
++		imported.kind === "import-statement" &&
++		(imported.path.includes("pi-tui") || imported.path.includes("modes/interactive"))
++	) {
++		throw new Error(`Headless bundle has forbidden static import: ${imported.path}`);
++	}
++}
++const headlessConfigOutput = findContainingOutput(headlessResult.metafile, "packages/coding-agent/dist/config.js");
++if (dirname(headlessConfigOutput) !== dirname(bedrockLoaderOutput)) {
++	throw new Error("Headless config.ts and lazy workers were emitted into different directories");
++}
++
++const headlessRuntimeFromBundle = `./${relative(bundleDir, join(dirname(bedrockLoaderOutput), "headless-runtime.js")).replaceAll("\\", "/")}`;
++const headlessBundleEntry = `import { enableCompileCache } from "node:module";
++
++enableCompileCache();
++export * from ${JSON.stringify(headlessRuntimeFromBundle)};
++`;
++writeFileSync(join(bundleDir, "headless.js"), headlessBundleEntry);
++
++const headlessDistWrapper = `import { enableCompileCache } from "node:module";
++
++enableCompileCache();
++export * from "./bundle/headless.js";
++`;
++writeFileSync(join(codingAgentDistDir, "headless.js"), headlessDistWrapper);
++
++const nativeHostDistWrapper = `import { enableCompileCache } from "node:module";
++
++enableCompileCache();
++export { bootstrapNativeHostRuntime } from "../../bundle/headless.js";
++`;
++writeFileSync(join(codingAgentDistDir, "modes", "native-host", "index.js"), nativeHostDistWrapper);
++
++const metafiles = [mainResult.metafile, headlessResult.metafile, lazyResult.metafile, codemodeWorkerResult.metafile];
+ validateExternalImports(metafiles);
+ const cliLauncher = `#!/usr/bin/env node
+ import { createRequire, enableCompileCache } from "node:module";
+@@ -284,6 +372,6 @@ writeFileSync(join(bundleDir, "cli.js"), cliLauncher);
+ chmodSync(join(bundleDir, "cli.js"), 0o755);
+ chmodSync(join(bundleDir, "rpc-entry.js"), 0o755);
+ 
+-const files = new Set(metafiles.flatMap((metafile) => Object.keys(metafile.outputs))).size + 1;
+-const mib = (outputBytes(metafiles) + cliLauncher.length) / (1024 * 1024);
++const files = new Set(metafiles.flatMap((metafile) => Object.keys(metafile.outputs))).size + 2;
++const mib = (outputBytes(metafiles) + cliLauncher.length + headlessBundleEntry.length) / (1024 * 1024);
+ console.log(`Built ${relative(repoRoot, bundleDir)} (${files} files, ${mib.toFixed(1)} MiB)`);

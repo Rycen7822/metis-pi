@@ -1,0 +1,3119 @@
+diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+index 2daf5a868..c8b50319a 100644
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -154,7 +154,6 @@ import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapp
+ import { addUsageToTotals, combineUsage, createUsageTotals } from "./usage-totals.ts";
+ import {
+ 	findLatestResponse,
+-	getBranchSelection,
+ 	getVirtualModelState,
+ 	isVirtualModel,
+ 	VIRTUAL_MODEL_STATE_ENTRY,
+@@ -688,9 +687,8 @@ export class AgentSession {
+ 
+ 	/** Record the live model and thinking level on the current branch, so a resume restores them. */
+ 	private _recordSelection(): void {
+-		const branch = this.sessionManager.getBranchMetadata();
+-		this._recordModelSelection(branch);
+-		this._recordThinkingLevel(branch);
++		this._recordModelSelection();
++		this._recordThinkingLevel();
+ 	}
+ 
+ 	/**
+@@ -700,11 +698,11 @@ export class AgentSession {
+ 	 * the branch holds a virtual one; checking a physical selection against responses would record
+ 	 * it on every prompt while `prepareRequest` redirects to another model.
+ 	 */
+-	private _recordModelSelection(branch: readonly SessionEntryMetadata[]): void {
++	private _recordModelSelection(): void {
+ 		const model = this.model;
+ 		if (!model) return;
+ 		const getModel = (provider: string, modelId: string) => this._modelRuntime.getModel(provider, modelId);
+-		const recorded = getBranchSelection(branch, getModel);
++		const recorded = this.sessionManager.getLatestBranchModelSelection(getModel);
+ 		if (!recorded || (recorded.provider === model.provider && recorded.modelId === model.id)) return;
+ 		const recordedModel = getModel(recorded.provider, recorded.modelId);
+ 		if (!isVirtualModel(model) && !(recordedModel && isVirtualModel(recordedModel))) return;
+@@ -717,8 +715,8 @@ export class AgentSession {
+ 	 * level is compared after clamping to the current model, so a level clamped on resume (e.g.
+ 	 * `xhigh` running as `high`) is not recorded over the requested one.
+ 	 */
+-	private _recordThinkingLevel(branch: readonly SessionEntryMetadata[]): void {
+-		const recorded = branch.findLast((entry) => entry.type === "thinking_level_change");
++	private _recordThinkingLevel(): void {
++		const recorded = this.sessionManager.getLatestBranchThinkingLevelEntry();
+ 		if (!recorded) return;
+ 		const recordedLevel = recorded.thinkingLevel as ThinkingLevel;
+ 		const availableLevels = this.getAvailableThinkingLevels();
+@@ -963,7 +961,7 @@ export class AgentSession {
+ 	private _exceedsCompactionThreshold(model: Model<any>, projection: SessionProjection): boolean {
+ 		if (model.contextWindow <= 0) return false;
+ 		return shouldCompact(
+-			estimateProjectedContextTokens(projection, this.sessionManager.getBranchMetadata()).tokens,
++			estimateProjectedContextTokens(projection, this.sessionManager.getActiveWindowBranch().path).tokens,
+ 			model.contextWindow,
+ 			this._getCompactionSettings(model),
+ 		);
+@@ -978,7 +976,7 @@ export class AgentSession {
+ 			const projection =
+ 				fast === undefined ? session.buildSessionProjection({ entries: "message-sources" }) : undefined;
+ 			const tokens = projection
+-				? estimateProjectedContextTokens(projection, session.getBranchMetadata()).tokens
++				? estimateProjectedContextTokens(projection, session.getActiveWindowBranch().path).tokens
+ 				: fast;
+ 			if (tokens !== undefined && shouldCompact(tokens, model.contextWindow, this._getCompactionSettings(model))) {
+ 				await this._runAutoCompaction("threshold", false);
+@@ -1028,8 +1026,11 @@ export class AgentSession {
+ 			// start a turn; extension messages can follow them, e.g. from before_agent_start.
+ 			const lastResponse = context.messages.findLastIndex((message) => message.role === "assistant");
+ 			const userTurn = context.messages.slice(lastResponse + 1).some((message) => message.role === "user");
+-			const state = getVirtualModelState(this.sessionManager.getBranchMetadata(), model.provider, model.id, (id) =>
+-				this.sessionManager.getEntry(id),
++			const state = getVirtualModelState(
++				this.sessionManager.getBranchCustomMetadata(VIRTUAL_MODEL_STATE_ENTRY),
++				model.provider,
++				model.id,
++				(id) => this.sessionManager.getEntry(id),
+ 			);
+ 			const route = await this._modelRuntime.resolveModel(model, convertToLlm(context.messages), {
+ 				reason: failed ? "retry" : userTurn ? "user" : "continuation",
+@@ -1182,7 +1183,7 @@ export class AgentSession {
+ 				case "compaction": {
+ 					const tokensBefore = estimateProjectedContextTokens(
+ 						manager.buildSessionProjection(),
+-						manager.getBranchMetadata(),
++						manager.getActiveWindowBranch().path,
+ 					).tokens;
+ 					entryId = manager.appendCompaction(
+ 						draft.summary,
+@@ -1448,7 +1449,7 @@ export class AgentSession {
+ 	private _findPersistedMessageEntryId(message: AgentMessage): string | undefined {
+ 		const mapped = this._entryIdsByMessage.get(message);
+ 		if (mapped) return mapped;
+-		const branch = this.sessionManager.getBranchMetadata();
++		const branch = this.sessionManager.getActiveWindowBranch().path;
+ 		for (let i = branch.length - 1; i >= 0; i--) {
+ 			const metadata = branch[i];
+ 			if (metadata.type !== "message" || metadata.message.role !== message.role) continue;
+@@ -2082,8 +2083,7 @@ export class AgentSession {
+ 		this._restoredToolNames.clear();
+ 		// All system messages on the branch, including those before a compaction. Compaction snapshots
+ 		// are derived from these, so replaying them gives the current loadout.
+-		const systemMessages = this.sessionManager.getBranchMetadata().flatMap((metadata) => {
+-			if (metadata.type !== "message" || metadata.message.role !== "system") return [];
++		const systemMessages = this.sessionManager.getBranchSystemMetadata().flatMap((metadata) => {
+ 			const entry = this.sessionManager.getEntry(metadata.id);
+ 			return entry?.type === "message" && entry.message.role === "system" ? [entry.message] : [];
+ 		});
+@@ -3387,7 +3387,7 @@ export class AgentSession {
+ 		// Skip compaction checks if this assistant message is older than the latest
+ 		// compaction boundary. This prevents a stale pre-compaction usage/error
+ 		// from retriggering compaction on the first prompt after compaction.
+-		const compactionEntry = getLatestCompactionEntry(this.sessionManager.getBranchMetadata());
++		const compactionEntry = getLatestCompactionEntry(this.sessionManager.getActiveWindowBranch().path);
+ 		const assistantIsFromBeforeCompaction =
+ 			compactionEntry !== null && assistantMessage.timestamp <= new Date(compactionEntry.timestamp).getTime();
+ 		if (assistantIsFromBeforeCompaction) {
+@@ -3406,7 +3406,7 @@ export class AgentSession {
+ 					entry.sourceEntry.id === assistantEntryId &&
+ 					entry.messages.some((message) => message.role === "assistant"),
+ 			);
+-		const branch = this.sessionManager.getBranchMetadata();
++		const branch = this.sessionManager.getActiveWindowBranch().path;
+ 		const assistantIndex = assistantEntryId ? branch.findIndex((entry) => entry.id === assistantEntryId) : -1;
+ 		const entriesAfterAssistant = assistantIndex >= 0 ? branch.slice(assistantIndex + 1) : [];
+ 		const hasPostAssistantContextEdit = entriesAfterAssistant.some((entry) => entry.type === "context_edit");
+@@ -4601,14 +4601,25 @@ export class AgentSession {
+ 	 * actually billed across the session.
+ 	 */
+ 	getSessionStats(): SessionStats {
+-		let userMessages = 0;
+-		let assistantMessages = 0;
+-		let toolResults = 0;
+-		let totalMessages = 0;
+-		let toolCalls = 0;
++		const idxRollup = this.sessionManager.getIndexedRollup();
++		let userMessages = idxRollup?.userMessages ?? 0;
++		let assistantMessages = idxRollup?.assistantMessages ?? 0;
++		let toolResults = idxRollup?.toolResults ?? 0;
++		let totalMessages = idxRollup?.totalMessages ?? 0;
++		let toolCalls = idxRollup?.toolCalls ?? 0;
+ 		const usageTotals = createUsageTotals();
+-
+-		for (const entry of this.sessionManager.getEntriesMetadata()) {
++		if (idxRollup) {
++			usageTotals.input = idxRollup.input;
++			usageTotals.output = idxRollup.output;
++			usageTotals.cacheRead = idxRollup.cacheRead;
++			usageTotals.cacheWrite = idxRollup.cacheWrite;
++			usageTotals.cost = idxRollup.cost;
++		}
++
++		const entries = idxRollup
++			? this.sessionManager.getPostIndexMetadata()
++			: this.sessionManager.getEntriesMetadata();
++		for (const entry of entries) {
+ 			if (entry.type === "usage") {
+ 				addUsageToTotals(usageTotals, entry.usage);
+ 			} else if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
+@@ -4665,7 +4676,7 @@ export class AgentSession {
+ 		// We can only trust usage from an assistant that responded after the latest compaction.
+ 		// If no such assistant exists, context token count is unknown until the next LLM response.
+ 		const projection = this.sessionManager.buildSessionProjection({ entries: "message-sources" });
+-		const branch = this.sessionManager.getBranchMetadata();
++		const branch = this.sessionManager.getActiveWindowBranch().path;
+ 		const latestCompaction = getLatestCompactionEntry(branch);
+ 
+ 		if (latestCompaction) {
+diff --git a/packages/coding-agent/src/core/sdk.ts b/packages/coding-agent/src/core/sdk.ts
+index 2e4635228..e73ca34af 100644
+--- a/packages/coding-agent/src/core/sdk.ts
++++ b/packages/coding-agent/src/core/sdk.ts
+@@ -38,7 +38,6 @@ import {
+ 	createWriteTool,
+ 	withFileMutationQueue,
+ } from "./tools/index.ts";
+-import { getBranchSelection } from "./virtual-models.ts";
+ 
+ // Preserve the pre-0.81 fallback for extensions that construct Agent instances
+ // or invoke low-level agent loops without supplying streamFn. Agent core remains
+@@ -209,14 +208,14 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
+ 	// Check if session has existing data to restore
+ 	const existingSession = sessionManager.consumeSessionRestore();
+ 	const hasExistingSession = existingSession.messages.length > 0;
+-	const hasThinkingEntry = sessionManager.getBranchMetadata().some((entry) => entry.type === "thinking_level_change");
++	const hasThinkingEntry = sessionManager.hasThinkingEntryOnBranch();
+ 
+ 	let model = options.model;
+ 	let modelFallbackMessage: string | undefined;
+ 
+ 	// Assistant messages name the physical model that answered, so a virtual selection is only in
+ 	// model_change entries.
+-	const sessionModel = getBranchSelection(sessionManager.getBranchMetadata(), (provider, modelId) =>
++	const sessionModel = sessionManager.getLatestBranchModelSelection((provider, modelId) =>
+ 		modelRuntime.getModel(provider, modelId),
+ 	);
+ 
+diff --git a/packages/coding-agent/src/core/session-binary-index.ts b/packages/coding-agent/src/core/session-binary-index.ts
+new file mode 100644
+index 000000000..23c6c69e7
+--- /dev/null
++++ b/packages/coding-agent/src/core/session-binary-index.ts
+@@ -0,0 +1,1046 @@
++import { createHash } from "node:crypto";
++import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from "node:fs";
++import { join, resolve, win32 } from "node:path";
++import { crc32 } from "node:zlib";
++import type { Usage } from "@earendil-works/pi-ai/compat";
++import { getAgentDir } from "../config.ts";
++import type { SessionEntryMetadata } from "./session-entry-metadata.ts";
++import type { SessionHeader } from "./session-types.ts";
++
++const IDX_MAGIC = 0x5853544d; // "MTSX" LE
++const IDX_VERSION = 1;
++const IDX_HEADER_SIZE = 320;
++const IDX_RECORD_STRIDE = 64;
++const IDX_SPARSE_SLOT_STRIDE = 8;
++const BOUNDARY_SAMPLE_BYTES = 4096;
++const NO_IDX = 0xffffffff;
++const FD_IDLE_CLOSE_MS = 2000;
++
++export const HFLAG_HAS_SPARSE_SPECIAL = 1 << 4;
++export const HFLAG_HAS_THINKING_ENTRY = 1 << 5;
++
++export const SPARSE_KIND_SYSTEM_MSG = 1;
++export const SPARSE_KIND_CUSTOM = 2;
++export const SPARSE_KIND_CUSTOM_MESSAGE = 3;
++export const SPARSE_KIND_MODEL_CHANGE = 4;
++export const SPARSE_KIND_THINKING_LEVEL_CHANGE = 5;
++export const SPARSE_KIND_COMPACTION = 6;
++export const SFLAG_ON_ACTIVE_BRANCH = 1 << 0;
++
++const ETYPE_NAMES = [
++	"unknown",
++	"message",
++	"thinking_level_change",
++	"model_change",
++	"usage",
++	"compaction",
++	"branch_summary",
++	"custom",
++	"custom_message",
++	"context_edit",
++	"label",
++	"session_info",
++] as const;
++
++const ROLE_NAMES = [
++	undefined,
++	"user",
++	"assistant",
++	"toolResult",
++	"system",
++	"bashExecution",
++	"custom",
++	"other",
++] as const;
++
++const THINKING_NAMES = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
++const STOP_REASON_NAMES = [undefined, "stop", "length", "toolUse", "error", "aborted"] as const;
++
++const RFLAG_DISPLAY_FALSE = 1 << 3;
++const RFLAG_FROM_HOOK = 1 << 4;
++const RFLAG_HAS_USAGE = 1 << 5;
++const RFLAG_THINKING_SHIFT = 7;
++const RFLAG_STOP_REASON_SHIFT = 10;
++
++export interface BinaryIndexRollup {
++	toolCalls: number;
++	userMessages: number;
++	assistantMessages: number;
++	toolResults: number;
++	totalMessages: number;
++	input: number;
++	output: number;
++	cacheRead: number;
++	cacheWrite: number;
++	cost: number;
++}
++
++export interface BinaryIndexHeader {
++	flags: number;
++	recordCount: number;
++	indexedBytes: number;
++	headCrc32: number;
++	midCrc32: number;
++	tailCrc32: number;
++	recordsOffset: number;
++	hashOffset: number;
++	hashCap: number;
++	internCount: number;
++	internOffset: number;
++	labelOffset: number;
++	labelCount: number;
++	stringPoolLen: number;
++	stringPoolOffset: number;
++	rootFirstIdx: number;
++	leafIdx: number;
++	latestCompactionIdx: number;
++	hotTailStartIdx: number;
++	hotTailCount: number;
++	compactionCount: number;
++	branchPointCount: number;
++	oversizedCount: number;
++	sessionHeaderStrOff: number;
++	sessionHeaderStrLen: number;
++	sessionNameStrOff: number;
++	sessionNameStrLen: number;
++	activeModelInternId: number;
++	activeThinkingLevel: number;
++	hasPreTailConversation: boolean;
++	rollup: BinaryIndexRollup;
++	preTailRollup: BinaryIndexRollup;
++	activeBranchLen: number;
++	sparseSpecialOffset: number;
++	sparseSpecialCount: number;
++	formatMinor: number;
++}
++
++export interface BinaryIndexLabel {
++	targetId: string;
++	label: string;
++	timestamp: string;
++}
++
++export interface BinaryIndexActiveSettings {
++	thinkingLevel: string;
++	model: { provider: string; modelId: string } | null;
++}
++
++export interface BinaryIndexSparseSlot {
++	recordIdx: number;
++	specialKind: number;
++	slotFlags: number;
++	internId: number;
++}
++
++export interface MaterializedBinaryRecord {
++	kind: "entry";
++	idx: number;
++	metadata: SessionEntryMetadata;
++	offset: number;
++	length: number;
++}
++
++interface RawBinaryRecord {
++	fileOffset: number;
++	lineLen: number;
++	parentIdx: number;
++	firstChildIdx: number;
++	nextSiblingIdx: number;
++	timestampMs: number;
++	idOff: number;
++	idLen: number;
++	childCount: number;
++	entryType: number;
++	role: number;
++	flags: number;
++	aux0: number;
++	aux1: number;
++	aux2: number;
++	aux3: number;
++	internId: number;
++	toolCallCount: number;
++}
++
++/**
++ * Cross-platform canonical key matching Rust `metis-session-idx`:
++ * - Canonicalize path via realpathSync (falling back to resolve if missing).
++ * - On Windows ONLY: strip \\?\UNC\ (replace with \\) or \\?\, normalize / -> \, lowercase.
++ * - On POSIX: exact UTF-8 realpath.
++ */
++export function canonicalBinaryIndexKey(filePath: string, platform: NodeJS.Platform = process.platform): string {
++	let canonical: string;
++	if (platform === process.platform) {
++		try {
++			canonical = realpathSync(filePath);
++		} catch {
++			canonical = platform === "win32" && !filePath.startsWith("\\\\?\\") ? win32.resolve(filePath) : resolve(filePath);
++		}
++	} else if (platform === "win32") {
++		canonical = filePath.startsWith("\\\\?\\") ? filePath : win32.resolve(filePath);
++	} else {
++		canonical = resolve(filePath);
++	}
++	if (platform === "win32") {
++		if (canonical.startsWith("\\\\?\\UNC\\")) {
++			canonical = `\\\\${canonical.slice(8)}`;
++		} else if (canonical.startsWith("\\\\?\\")) {
++			canonical = canonical.slice(4);
++		}
++		canonical = canonical.replaceAll("/", "\\").toLowerCase();
++	}
++	return canonical;
++}
++
++export function binaryIndexCachePath(filePath: string): string {
++	const override = process.env.METIS_SESSION_IDX_PATH;
++	if (override && existsSync(override)) return override;
++	const key = createHash("sha256").update(canonicalBinaryIndexKey(filePath), "utf8").digest("hex");
++	return join(getAgentDir(), "cache", "session-index", `${key}.v1.idx`);
++}
++
++function fnv1aFmix32(buf: Buffer): number {
++	let h = 0x811c9dc5;
++	for (let i = 0; i < buf.length; i++) {
++		h ^= buf[i]!;
++		h = Math.imul(h, 0x01000193);
++	}
++	h ^= h >>> 16;
++	h = Math.imul(h, 0x85ebca6b);
++	h ^= h >>> 13;
++	h = Math.imul(h, 0xc2b2ae35);
++	h ^= h >>> 16;
++	return h >>> 0;
++}
++
++function readExactAt(fd: number, buf: Buffer, offset: number, length: number): void {
++	let done = 0;
++	while (done < length) {
++		const n = readSync(fd, buf, done, length - done, offset + done);
++		if (n === 0) throw new Error("Unexpected EOF reading binary session index");
++		done += n;
++	}
++}
++
++function validateJsonlBoundaries(
++	jsonlPath: string,
++	indexedBytes: number,
++	expHead: number,
++	expMid: number,
++	expTail: number,
++): { fileSize: number } | undefined {
++	const stat = statSync(jsonlPath);
++	if (!stat.isFile() || stat.size < indexedBytes) return undefined;
++	if (indexedBytes === 0) return { fileSize: stat.size };
++	const sampleLen = Math.min(BOUNDARY_SAMPLE_BYTES, indexedBytes);
++	const buf = Buffer.allocUnsafe(sampleLen);
++	const fd = openSync(jsonlPath, "r");
++	try {
++		readExactAt(fd, buf, 0, sampleLen);
++		if ((crc32(buf) >>> 0) !== expHead) return undefined;
++		const midOff = Math.floor((indexedBytes - sampleLen) / 2);
++		readExactAt(fd, buf, midOff, sampleLen);
++		if ((crc32(buf) >>> 0) !== expMid) return undefined;
++		readExactAt(fd, buf, indexedBytes - sampleLen, sampleLen);
++		if ((crc32(buf) >>> 0) !== expTail) return undefined;
++	} finally {
++		closeSync(fd);
++	}
++	return { fileSize: stat.size };
++}
++
++function parseHeader(buf: Buffer): BinaryIndexHeader | undefined {
++	const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
++	const magic = dv.getUint32(0, true);
++	const version = dv.getUint16(4, true);
++	const headerSize = dv.getUint16(6, true);
++	const recordStride = dv.getUint16(8, true);
++	if (
++		magic !== IDX_MAGIC ||
++		version !== IDX_VERSION ||
++		headerSize !== IDX_HEADER_SIZE ||
++		recordStride !== IDX_RECORD_STRIDE
++	) {
++		return undefined;
++	}
++	const storedCrc = dv.getUint32(44, true);
++	const c1 = crc32(buf.subarray(0, 44));
++	const calcCrc = crc32(buf.subarray(48, IDX_HEADER_SIZE), c1) >>> 0;
++	if (calcCrc !== storedCrc) return undefined;
++
++	return {
++		flags: dv.getUint16(10, true),
++		recordCount: dv.getUint32(12, true),
++		indexedBytes: Number(dv.getBigUint64(16, true)),
++		headCrc32: dv.getUint32(32, true),
++		midCrc32: dv.getUint32(36, true),
++		tailCrc32: dv.getUint32(40, true),
++		recordsOffset: Number(dv.getBigUint64(48, true)),
++		hashOffset: Number(dv.getBigUint64(56, true)),
++		hashCap: dv.getUint32(64, true),
++		internCount: dv.getUint32(68, true),
++		internOffset: Number(dv.getBigUint64(72, true)),
++		labelOffset: Number(dv.getBigUint64(80, true)),
++		labelCount: dv.getUint32(88, true),
++		stringPoolLen: dv.getUint32(92, true),
++		stringPoolOffset: Number(dv.getBigUint64(96, true)),
++		rootFirstIdx: dv.getUint32(104, true),
++		leafIdx: dv.getUint32(108, true),
++		latestCompactionIdx: dv.getUint32(112, true),
++		hotTailStartIdx: dv.getUint32(116, true),
++		hotTailCount: dv.getUint32(120, true),
++		compactionCount: dv.getUint32(124, true),
++		branchPointCount: dv.getUint32(128, true),
++		oversizedCount: dv.getUint32(132, true),
++		sessionHeaderStrOff: dv.getUint32(136, true),
++		sessionHeaderStrLen: dv.getUint32(140, true),
++		sessionNameStrOff: dv.getUint32(144, true),
++		sessionNameStrLen: dv.getUint32(148, true),
++		activeModelInternId: dv.getUint16(152, true),
++		activeThinkingLevel: dv.getUint8(154),
++		hasPreTailConversation: dv.getUint8(155) !== 0,
++		rollup: {
++			toolCalls: dv.getUint32(156, true),
++			userMessages: dv.getUint32(160, true),
++			assistantMessages: dv.getUint32(164, true),
++			toolResults: dv.getUint32(168, true),
++			totalMessages: dv.getUint32(172, true),
++			input: Number(dv.getBigUint64(176, true)),
++			output: Number(dv.getBigUint64(184, true)),
++			cacheRead: Number(dv.getBigUint64(192, true)),
++			cacheWrite: Number(dv.getBigUint64(200, true)),
++			cost: dv.getFloat64(208, true),
++		},
++		preTailRollup: {
++			input: Number(dv.getBigUint64(216, true)),
++			output: Number(dv.getBigUint64(224, true)),
++			cacheRead: Number(dv.getBigUint64(232, true)),
++			cacheWrite: Number(dv.getBigUint64(240, true)),
++			cost: dv.getFloat64(248, true),
++			userMessages: dv.getUint32(256, true),
++			assistantMessages: dv.getUint32(260, true),
++			toolResults: dv.getUint32(264, true),
++			totalMessages: dv.getUint32(268, true),
++			toolCalls: dv.getUint32(272, true),
++		},
++		activeBranchLen: dv.getUint32(276, true),
++		sparseSpecialOffset: Number(dv.getBigUint64(280, true)),
++		sparseSpecialCount: dv.getUint32(288, true),
++		formatMinor: dv.getUint16(292, true),
++	};
++}
++
++function decodeRawRecord(buf: Buffer, byteOff: number): RawBinaryRecord {
++	const dv = new DataView(buf.buffer, buf.byteOffset + byteOff, IDX_RECORD_STRIDE);
++	return {
++		fileOffset: Number(dv.getBigUint64(0, true)),
++		lineLen: dv.getUint32(8, true),
++		parentIdx: dv.getUint32(12, true),
++		firstChildIdx: dv.getUint32(16, true),
++		nextSiblingIdx: dv.getUint32(20, true),
++		timestampMs: Number(dv.getBigInt64(24, true)),
++		idOff: dv.getUint32(32, true),
++		idLen: dv.getUint16(36, true),
++		childCount: dv.getUint16(38, true),
++		entryType: dv.getUint8(40),
++		role: dv.getUint8(41),
++		flags: dv.getUint16(42, true),
++		aux0: dv.getUint32(44, true),
++		aux1: dv.getUint32(48, true),
++		aux2: dv.getUint32(52, true),
++		aux3: dv.getUint32(56, true),
++		internId: dv.getUint16(60, true),
++		toolCallCount: dv.getUint16(62, true),
++	};
++}
++
++function parseProviderModel(raw: string | undefined): { provider: string; modelId: string } | null {
++	if (!raw) return null;
++	const sep = raw.indexOf("\0");
++	if (sep < 0) return null;
++	return { provider: raw.slice(0, sep), modelId: raw.slice(sep + 1) };
++}
++
++/**
++ * Pure-Node bounded-pread reader for Metis `MTSX` v1.0 / v1.1 binary session indexes.
++ * Reads only the header, tiny intern/label/sparse tables, and contiguous hot-tail records on open;
++ * serves cold lookups in O(1) via direct pread on the open-addressing HashSlot table.
++ */
++export class BinarySessionIndex {
++	readonly idxPath: string;
++	readonly jsonlPath: string;
++	readonly fileSize: number;
++	readonly header: BinaryIndexHeader;
++	readonly sessionHeader: SessionHeader;
++	readonly internStrings: readonly string[];
++	readonly customTypeSet: ReadonlySet<string>;
++	readonly labels: readonly BinaryIndexLabel[];
++	readonly sessionName: string | undefined;
++	readonly activeSettings: BinaryIndexActiveSettings;
++	readonly sparseSlots: readonly BinaryIndexSparseSlot[];
++	readonly hasSparseSpecial: boolean;
++	readonly hasThinkingEntryFlag: boolean;
++
++	private fd?: number;
++	private jsonlFd?: number;
++	private fdTimer?: ReturnType<typeof setTimeout>;
++	private readonly scratch64 = Buffer.allocUnsafe(64);
++	private readonly scratchHashChunk = Buffer.allocUnsafe(64);
++	private readonly coldCache = new Map<string, MaterializedBinaryRecord>();
++	private readonly coldIdByIdx = new Map<number, string>();
++	private cachedIndexedLeafId?: string | null;
++	private cachedHotTailBoundaryId?: string | null;
++
++	private constructor(
++		idxPath: string,
++		jsonlPath: string,
++		fileSize: number,
++		header: BinaryIndexHeader,
++		sessionHeader: SessionHeader,
++		internStrings: string[],
++		customTypeSet: Set<string>,
++		labels: BinaryIndexLabel[],
++		sessionName: string | undefined,
++		activeSettings: BinaryIndexActiveSettings,
++		sparseSlots: BinaryIndexSparseSlot[],
++		hasSparseSpecial: boolean,
++		hasThinkingEntryFlag: boolean,
++	) {
++		this.idxPath = idxPath;
++		this.jsonlPath = jsonlPath;
++		this.fileSize = fileSize;
++		this.header = header;
++		this.sessionHeader = sessionHeader;
++		this.internStrings = internStrings;
++		this.customTypeSet = customTypeSet;
++		this.labels = labels;
++		this.sessionName = sessionName;
++		this.activeSettings = activeSettings;
++		this.sparseSlots = sparseSlots;
++		this.hasSparseSpecial = hasSparseSpecial;
++		this.hasThinkingEntryFlag = hasThinkingEntryFlag;
++	}
++
++	static open(jsonlPath: string): BinarySessionIndex | undefined {
++		if (process.env.METIS_DISABLE_BINARY_IDX === "1") return undefined;
++		try {
++			const idxPath = binaryIndexCachePath(jsonlPath);
++			if (!existsSync(idxPath)) return undefined;
++			const fd = openSync(idxPath, "r");
++			try {
++				const st = statSync(idxPath);
++				if (st.size < IDX_HEADER_SIZE) {
++					closeSync(fd);
++					return undefined;
++				}
++				const hdrBuf = Buffer.allocUnsafe(IDX_HEADER_SIZE);
++				readExactAt(fd, hdrBuf, 0, IDX_HEADER_SIZE);
++				const hdr = parseHeader(hdrBuf);
++				if (!hdr) {
++					closeSync(fd);
++					return undefined;
++				}
++				if (hdr.hotTailStartIdx > hdr.recordCount || hdr.hotTailStartIdx + hdr.hotTailCount > hdr.recordCount) {
++					closeSync(fd);
++					return undefined;
++				}
++
++				const validated = validateJsonlBoundaries(
++					jsonlPath,
++					hdr.indexedBytes,
++					hdr.headCrc32,
++					hdr.midCrc32,
++					hdr.tailCrc32,
++				);
++				if (!validated) {
++					closeSync(fd);
++					return undefined;
++				}
++
++				const readStr = (off: number, len: number): string => {
++					if (len === 0) return "";
++					const b = Buffer.allocUnsafe(len);
++					readExactAt(fd, b, hdr.stringPoolOffset + off, len);
++					return b.toString("utf8");
++				};
++
++				const sessionHeaderRaw = readStr(hdr.sessionHeaderStrOff, hdr.sessionHeaderStrLen);
++				const sessionHeader = sessionHeaderRaw ? (JSON.parse(sessionHeaderRaw) as SessionHeader) : null;
++				if (!sessionHeader || sessionHeader.type !== "session" || typeof sessionHeader.id !== "string") {
++					closeSync(fd);
++					return undefined;
++				}
++
++				const internStrings = new Array<string>(hdr.internCount);
++				const fallbackCustomTypes = new Set<string>();
++				if (hdr.internCount > 0) {
++					const ibuf = Buffer.allocUnsafe(hdr.internCount * 8);
++					readExactAt(fd, ibuf, hdr.internOffset, ibuf.length);
++					const idv = new DataView(ibuf.buffer, ibuf.byteOffset, ibuf.byteLength);
++					for (let i = 0; i < hdr.internCount; i++) {
++						const off = idv.getUint32(i * 8, true);
++						const len = idv.getUint32(i * 8 + 4, true);
++						const s = len > 0 ? readStr(off, len) : "";
++						internStrings[i] = s;
++						if (s && !s.includes("\0")) fallbackCustomTypes.add(s);
++					}
++				}
++
++				const labels: BinaryIndexLabel[] = [];
++				if (hdr.labelCount > 0) {
++					const lbuf = Buffer.allocUnsafe(hdr.labelCount * 16);
++					readExactAt(fd, lbuf, hdr.labelOffset, lbuf.length);
++					const ldv = new DataView(lbuf.buffer, lbuf.byteOffset, lbuf.byteLength);
++					const recTmp = Buffer.allocUnsafe(IDX_RECORD_STRIDE);
++					for (let i = 0; i < hdr.labelCount; i++) {
++						const targetIdx = ldv.getUint32(i * 16, true);
++						const labelEntryIdx = ldv.getUint32(i * 16 + 4, true);
++						const lblOff = ldv.getUint32(i * 16 + 8, true);
++						const lblLen = ldv.getUint32(i * 16 + 12, true);
++						readExactAt(fd, recTmp, hdr.recordsOffset + targetIdx * IDX_RECORD_STRIDE, IDX_RECORD_STRIDE);
++						const tRec = decodeRawRecord(recTmp, 0);
++						const targetId = readStr(tRec.idOff, tRec.idLen);
++						readExactAt(fd, recTmp, hdr.recordsOffset + labelEntryIdx * IDX_RECORD_STRIDE, IDX_RECORD_STRIDE);
++						const lRec = decodeRawRecord(recTmp, 0);
++						const timestamp =
++							Number.isSafeInteger(lRec.timestampMs) && lRec.timestampMs > -8.64e15
++								? new Date(lRec.timestampMs).toISOString()
++								: "";
++						labels.push({ targetId, label: readStr(lblOff, lblLen), timestamp });
++					}
++				}
++
++				const hasSparseSpecial = (hdr.flags & HFLAG_HAS_SPARSE_SPECIAL) !== 0;
++				const hasThinkingEntryFlag = (hdr.flags & HFLAG_HAS_THINKING_ENTRY) !== 0;
++				const sparseSlots: BinaryIndexSparseSlot[] = [];
++				const sparseCustomTypes = new Set<string>();
++				if (hasSparseSpecial && hdr.sparseSpecialCount > 0) {
++					const byteLen = hdr.sparseSpecialCount * IDX_SPARSE_SLOT_STRIDE;
++					if (hdr.sparseSpecialOffset + byteLen > st.size) {
++						closeSync(fd);
++						return undefined;
++					}
++					const sbuf = Buffer.allocUnsafe(byteLen);
++					readExactAt(fd, sbuf, hdr.sparseSpecialOffset, byteLen);
++					const sdv = new DataView(sbuf.buffer, sbuf.byteOffset, sbuf.byteLength);
++					for (let i = 0; i < hdr.sparseSpecialCount; i++) {
++						const base = i * IDX_SPARSE_SLOT_STRIDE;
++						const recordIdx = sdv.getUint32(base, true);
++						const specialKind = sdv.getUint8(base + 4);
++						const slotFlags = sdv.getUint8(base + 5);
++						const internId = sdv.getUint16(base + 6, true);
++						sparseSlots.push({ recordIdx, specialKind, slotFlags, internId });
++						if (
++							(specialKind === SPARSE_KIND_CUSTOM || specialKind === SPARSE_KIND_CUSTOM_MESSAGE) &&
++							internId > 0 &&
++							internId < internStrings.length
++						) {
++							const ct = internStrings[internId];
++							if (ct) sparseCustomTypes.add(ct);
++						}
++					}
++				}
++
++				const sessionName =
++					hdr.sessionNameStrLen > 0 ? readStr(hdr.sessionNameStrOff, hdr.sessionNameStrLen) : undefined;
++				const activeModel =
++					hdr.activeModelInternId > 0 && hdr.activeModelInternId < internStrings.length
++						? parseProviderModel(internStrings[hdr.activeModelInternId])
++						: null;
++				const activeSettings: BinaryIndexActiveSettings = {
++					thinkingLevel: THINKING_NAMES[hdr.activeThinkingLevel] ?? "off",
++					model: activeModel,
++				};
++
++				const idxObj = new BinarySessionIndex(
++					idxPath,
++					jsonlPath,
++					validated.fileSize,
++					hdr,
++					sessionHeader,
++					internStrings,
++					hasSparseSpecial ? sparseCustomTypes : fallbackCustomTypes,
++					labels,
++					sessionName,
++					activeSettings,
++					sparseSlots,
++					hasSparseSpecial,
++					hasThinkingEntryFlag,
++				);
++				idxObj.fd = fd;
++				idxObj.scheduleFdClose();
++				return idxObj;
++			} catch (err) {
++				try {
++					closeSync(fd);
++				} catch {
++					// ignore
++				}
++				throw err;
++			}
++		} catch {
++			return undefined;
++		}
++	}
++
++	private scheduleFdClose(): void {
++		if (this.fdTimer) clearTimeout(this.fdTimer);
++		this.fdTimer = setTimeout(() => this.close(), FD_IDLE_CLOSE_MS);
++		this.fdTimer.unref();
++	}
++
++	private acquireFd(): number {
++		if (this.fd === undefined) {
++			this.fd = openSync(this.idxPath, "r");
++		}
++		this.scheduleFdClose();
++		return this.fd;
++	}
++
++	private acquireJsonlFd(): number {
++		if (this.jsonlFd === undefined) {
++			this.jsonlFd = openSync(this.jsonlPath, "r");
++		}
++		this.scheduleFdClose();
++		return this.jsonlFd;
++	}
++
++	/** Read exact JSON entry via pread for sparse usage/paid entries whose cost/usage isn't inline in Record64. */
++	private readJsonlEntry(fileOffset: number, lineLen: number): Record<string, unknown> | undefined {
++		const fd = this.acquireJsonlFd();
++		const buf = Buffer.allocUnsafe(lineLen);
++		readExactAt(fd, buf, fileOffset, lineLen);
++		return JSON.parse(buf.toString("utf8")) as Record<string, unknown>;
++	}
++
++	close(): void {
++		if (this.fdTimer) {
++			clearTimeout(this.fdTimer);
++			this.fdTimer = undefined;
++		}
++		if (this.fd !== undefined) {
++			const fd = this.fd;
++			this.fd = undefined;
++			try {
++				closeSync(fd);
++			} catch {
++				// ignore
++			}
++		}
++		if (this.jsonlFd !== undefined) {
++			const jfd = this.jsonlFd;
++			this.jsonlFd = undefined;
++			try {
++				closeSync(jfd);
++			} catch {
++				// ignore
++			}
++		}
++	}
++
++	readString(off: number, len: number): string {
++		if (len === 0) return "";
++		const fd = this.acquireFd();
++		const b = Buffer.allocUnsafe(len);
++		readExactAt(fd, b, this.header.stringPoolOffset + off, len);
++		return b.toString("utf8");
++	}
++
++	readIdAtIndex(idx: number): string | null {
++		if (idx === NO_IDX || idx >= this.header.recordCount) return null;
++		const cached = this.coldIdByIdx.get(idx);
++		if (cached !== undefined) return cached;
++		const fd = this.acquireFd();
++		readExactAt(fd, this.scratch64, this.header.recordsOffset + idx * IDX_RECORD_STRIDE, IDX_RECORD_STRIDE);
++		const idOff = this.scratch64.readUInt32LE(32);
++		const idLen = this.scratch64.readUInt16LE(36);
++		const id = this.readString(idOff, idLen);
++		if (this.coldIdByIdx.size >= 512) this.coldIdByIdx.clear();
++		this.coldIdByIdx.set(idx, id);
++		return id;
++	}
++
++	getIndexedLeafId(): string | null {
++		if (this.cachedIndexedLeafId === undefined) {
++			this.cachedIndexedLeafId = this.readIdAtIndex(this.header.leafIdx);
++		}
++		return this.cachedIndexedLeafId;
++	}
++
++	getHotTailBoundaryId(): string | null {
++		if (this.cachedHotTailBoundaryId === undefined) {
++			this.cachedHotTailBoundaryId =
++				this.header.hotTailCount > 0 ? this.readIdAtIndex(this.header.hotTailStartIdx) : null;
++		}
++		return this.cachedHotTailBoundaryId;
++	}
++
++	/** Compute active settings strictly before hotTailStartIdx on the indexed active branch using v1.1 SparseSlot. */
++	getPreTailOnlyActiveSettings(): BinaryIndexActiveSettings | undefined {
++		if (!this.hasSparseSpecial) return undefined;
++		let model: { provider: string; modelId: string } | null = null;
++		let thinkingLevel = "off";
++		let sawThinking = false;
++		const limit = this.header.hotTailStartIdx;
++		for (let i = this.sparseSlots.length - 1; i >= 0; i--) {
++			const slot = this.sparseSlots[i]!;
++			if (slot.recordIdx >= limit || (slot.slotFlags & SFLAG_ON_ACTIVE_BRANCH) === 0) continue;
++			if (!model && slot.specialKind === SPARSE_KIND_MODEL_CHANGE) {
++				model = parseProviderModel(this.internStrings[slot.internId]);
++			} else if (!sawThinking && slot.specialKind === SPARSE_KIND_THINKING_LEVEL_CHANGE) {
++				const rec = this.readRecordAtIndex(slot.recordIdx);
++				if (rec?.metadata.type === "thinking_level_change") {
++					thinkingLevel = rec.metadata.thinkingLevel;
++					sawThinking = true;
++				}
++			}
++			if (model && sawThinking) break;
++		}
++		return { thinkingLevel, model: model ?? this.activeSettings.model };
++	}
++
++	getPreTailActiveBranchSparseRecords(specialKind: number, customType?: string): MaterializedBinaryRecord[] {
++		if (!this.hasSparseSpecial || this.sparseSlots.length === 0) return [];
++		const limit = this.header.hotTailStartIdx;
++		const out: MaterializedBinaryRecord[] = [];
++		for (const slot of this.sparseSlots) {
++			if (slot.recordIdx >= limit) break;
++			if ((slot.slotFlags & SFLAG_ON_ACTIVE_BRANCH) === 0) continue;
++			if (slot.specialKind !== specialKind) continue;
++			if (customType !== undefined && this.internStrings[slot.internId] !== customType) continue;
++			const rec = this.readRecordAtIndex(slot.recordIdx);
++			if (rec) out.push(rec);
++		}
++		return out;
++	}
++
++	getLastPreTailActiveBranchSparseRecord(
++		specialKind: number,
++		customType?: string,
++	): MaterializedBinaryRecord | undefined {
++		if (!this.hasSparseSpecial || this.sparseSlots.length === 0) return undefined;
++		const limit = this.header.hotTailStartIdx;
++		for (let i = this.sparseSlots.length - 1; i >= 0; i--) {
++			const slot = this.sparseSlots[i]!;
++			if (slot.recordIdx >= limit) continue;
++			if ((slot.slotFlags & SFLAG_ON_ACTIVE_BRANCH) === 0) continue;
++			if (slot.specialKind !== specialKind) continue;
++			if (customType !== undefined && this.internStrings[slot.internId] !== customType) continue;
++			return this.readRecordAtIndex(slot.recordIdx);
++		}
++		return undefined;
++	}
++
++	hasPreTailActiveBranchSparseKind(specialKind: number, customType?: string): boolean {
++		if (!this.hasSparseSpecial || this.sparseSlots.length === 0) return false;
++		const limit = this.header.hotTailStartIdx;
++		for (const slot of this.sparseSlots) {
++			if (slot.recordIdx >= limit) break;
++			if ((slot.slotFlags & SFLAG_ON_ACTIVE_BRANCH) === 0) continue;
++			if (slot.specialKind !== specialKind) continue;
++			if (customType !== undefined && this.internStrings[slot.internId] !== customType) continue;
++			return true;
++		}
++		return false;
++	}
++
++	private materializeRecord(
++		idx: number,
++		raw: RawBinaryRecord,
++		idCache?: Map<number, string>,
++	): MaterializedBinaryRecord {
++		const id = idCache?.get(idx) ?? this.readString(raw.idOff, raw.idLen);
++		const parentId =
++			raw.parentIdx === NO_IDX ? null : (idCache?.get(raw.parentIdx) ?? this.readIdAtIndex(raw.parentIdx));
++		const timestamp =
++			Number.isSafeInteger(raw.timestampMs) && raw.timestampMs > -8.64e15
++				? new Date(raw.timestampMs).toISOString()
++				: "";
++		const type = ETYPE_NAMES[raw.entryType] ?? "unknown";
++		const base = { id, parentId, timestamp };
++
++		let metadata: SessionEntryMetadata;
++		switch (type) {
++			case "message": {
++				const role = ROLE_NAMES[raw.role] ?? "other";
++				if (role === "assistant") {
++					const pm =
++						raw.internId > 0 && raw.internId < this.internStrings.length
++							? parseProviderModel(this.internStrings[raw.internId])
++							: null;
++					const hasUsage = (raw.flags & RFLAG_HAS_USAGE) !== 0;
++					const stopReason = STOP_REASON_NAMES[(raw.flags >>> RFLAG_STOP_REASON_SHIFT) & 0x7];
++					let usage: Usage | undefined;
++					if (hasUsage) {
++						if (this.header.rollup.cost > 0) {
++							const parsed = this.readJsonlEntry(raw.fileOffset, raw.lineLen);
++							usage = (parsed?.message as { usage?: Usage } | undefined)?.usage;
++						}
++						usage ??= {
++							input: raw.aux0,
++							output: raw.aux1,
++							cacheRead: raw.aux2,
++							cacheWrite: raw.aux3,
++							totalTokens: raw.aux0 + raw.aux1 + raw.aux2 + raw.aux3,
++							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
++						};
++					}
++					metadata = {
++						...base,
++						type: "message",
++						message: {
++							role: "assistant",
++							api: "",
++							provider: pm?.provider ?? "",
++							model: pm?.modelId ?? "",
++							timestamp: raw.timestampMs,
++							toolCallCount: raw.toolCallCount,
++							...(stopReason ? { stopReason } : {}),
++							...(usage ? { usage } : {}),
++						},
++					} as unknown as SessionEntryMetadata;
++				} else if (role === "toolResult" && (raw.flags & RFLAG_HAS_USAGE) !== 0) {
++					const parsed = this.readJsonlEntry(raw.fileOffset, raw.lineLen);
++					const usage = (parsed?.message as { usage?: Usage } | undefined)?.usage;
++					metadata = {
++						...base,
++						type: "message",
++						message: { role: "toolResult", ...(usage ? { usage } : {}) },
++					} as SessionEntryMetadata;
++				} else {
++					metadata = { ...base, type: "message", message: { role } } as SessionEntryMetadata;
++				}
++				break;
++			}
++			case "usage": {
++				const parsed = this.readJsonlEntry(raw.fileOffset, raw.lineLen);
++				metadata = {
++					...base,
++					type: "usage",
++					kind: parsed?.kind,
++					provider: parsed?.provider,
++					model: parsed?.model,
++					usage: parsed?.usage,
++				} as unknown as SessionEntryMetadata;
++				break;
++			}
++			case "thinking_level_change":
++				metadata = {
++					...base,
++					type: "thinking_level_change",
++					thinkingLevel: THINKING_NAMES[(raw.flags >>> RFLAG_THINKING_SHIFT) & 0x7] ?? "off",
++				};
++				break;
++			case "model_change": {
++				const pm = this.internStrings[raw.internId] ?? "";
++				const sep = pm.indexOf("\0");
++				metadata = {
++					...base,
++					type: "model_change",
++					provider: sep >= 0 ? pm.slice(0, sep) : pm,
++					modelId: sep >= 0 ? pm.slice(sep + 1) : "",
++				};
++				break;
++			}
++			case "compaction": {
++				let usage: Usage | undefined;
++				if ((raw.flags & RFLAG_HAS_USAGE) !== 0) {
++					const parsed = this.readJsonlEntry(raw.fileOffset, raw.lineLen);
++					usage = parsed?.usage as Usage | undefined;
++				}
++				metadata = {
++					...base,
++					type: "compaction",
++					firstKeptEntryId:
++						raw.aux0 === NO_IDX ? id : (idCache?.get(raw.aux0) ?? this.readIdAtIndex(raw.aux0) ?? id),
++					tokensBefore: raw.aux1,
++					...(usage ? { usage } : {}),
++					fromHook: (raw.flags & RFLAG_FROM_HOOK) !== 0,
++				};
++				break;
++			}
++			case "branch_summary": {
++				let usage: Usage | undefined;
++				if ((raw.flags & RFLAG_HAS_USAGE) !== 0) {
++					const parsed = this.readJsonlEntry(raw.fileOffset, raw.lineLen);
++					usage = parsed?.usage as Usage | undefined;
++				}
++				metadata = {
++					...base,
++					type: "branch_summary",
++					fromId:
++						raw.aux0 === NO_IDX ? "root" : (idCache?.get(raw.aux0) ?? this.readIdAtIndex(raw.aux0) ?? "root"),
++					...(usage ? { usage } : {}),
++					fromHook: (raw.flags & RFLAG_FROM_HOOK) !== 0,
++				};
++				break;
++			}
++			case "custom":
++				metadata = { ...base, type: "custom", customType: this.internStrings[raw.internId] ?? "" };
++				break;
++			case "custom_message":
++				metadata = {
++					...base,
++					type: "custom_message",
++					customType: this.internStrings[raw.internId] ?? "",
++					display: (raw.flags & RFLAG_DISPLAY_FALSE) === 0,
++				};
++				break;
++			case "context_edit":
++				metadata = {
++					...base,
++					type: "context_edit",
++					targetId:
++						raw.aux0 === NO_IDX ? "" : (idCache?.get(raw.aux0) ?? this.readIdAtIndex(raw.aux0) ?? ""),
++				};
++				break;
++			case "label":
++				metadata = {
++					...base,
++					type: "label",
++					targetId:
++						raw.aux0 === NO_IDX ? "" : (idCache?.get(raw.aux0) ?? this.readIdAtIndex(raw.aux0) ?? ""),
++					label: raw.aux2 > 0 ? this.readString(raw.aux1, raw.aux2) : undefined,
++				};
++				break;
++			case "session_info":
++				metadata = {
++					...base,
++					type: "session_info",
++					name: raw.aux2 > 0 ? this.readString(raw.aux1, raw.aux2) : "",
++				};
++				break;
++			default:
++				metadata = {
++					...base,
++					type: "unknown",
++					sourceType: this.internStrings[raw.internId] ?? "unknown",
++				};
++				break;
++		}
++
++		return {
++			kind: "entry",
++			idx,
++			metadata,
++			offset: raw.fileOffset,
++			length: raw.lineLen,
++		};
++	}
++
++	/** Load only the contiguous hot-tail slice [hotTailStartIdx .. recordCount) via 2 bounded preads. */
++	loadHotTailRecords(): MaterializedBinaryRecord[] {
++		const start = this.header.hotTailStartIdx;
++		const count = this.header.hotTailCount;
++		if (count === 0) return [];
++		const fd = this.acquireFd();
++		const recBuf = Buffer.allocUnsafe(count * IDX_RECORD_STRIDE);
++		readExactAt(fd, recBuf, this.header.recordsOffset + start * IDX_RECORD_STRIDE, recBuf.length);
++
++		const rawList = new Array<RawBinaryRecord>(count);
++		let minIdOff = 0xffffffff;
++		let maxIdEnd = 0;
++		for (let i = 0; i < count; i++) {
++			const raw = decodeRawRecord(recBuf, i * IDX_RECORD_STRIDE);
++			rawList[i] = raw;
++			if (raw.idOff < minIdOff) minIdOff = raw.idOff;
++			if (raw.idOff + raw.idLen > maxIdEnd) maxIdEnd = raw.idOff + raw.idLen;
++		}
++		const idSpan = maxIdEnd > minIdOff ? Buffer.allocUnsafe(maxIdEnd - minIdOff) : Buffer.alloc(0);
++		if (idSpan.length > 0) {
++			readExactAt(fd, idSpan, this.header.stringPoolOffset + minIdOff, idSpan.length);
++		}
++		const idCache = new Map<number, string>();
++		for (let i = 0; i < count; i++) {
++			const raw = rawList[i]!;
++			const id = idSpan.toString("utf8", raw.idOff - minIdOff, raw.idOff - minIdOff + raw.idLen);
++			idCache.set(start + i, id);
++		}
++
++		const records = new Array<MaterializedBinaryRecord>(count);
++		for (let i = 0; i < count; i++) {
++			records[i] = this.materializeRecord(start + i, rawList[i]!, idCache);
++		}
++		return records;
++	}
++
++	/** O(1) lazy lookup of any ancient pre-compaction entry by ID using the open-addressing HashSlot table. */
++	lookupColdRecord(id: string): MaterializedBinaryRecord | undefined {
++		const cached = this.coldCache.get(id);
++		if (cached !== undefined) return cached;
++
++		const idBytes = Buffer.from(id, "utf8");
++		const h = fnv1aFmix32(idBytes);
++		const cap = this.header.hashCap;
++		if (cap === 0) return undefined;
++		const mask = cap - 1;
++		let pos = h & mask;
++		const fd = this.acquireFd();
++		let probed = 0;
++		while (probed < cap) {
++			const run = Math.min(8, cap - pos);
++			readExactAt(fd, this.scratchHashChunk, this.header.hashOffset + pos * 8, run * 8);
++			for (let k = 0; k < run; k++) {
++				const slotHash = this.scratchHashChunk.readUInt32LE(k * 8);
++				const recIdx = this.scratchHashChunk.readUInt32LE(k * 8 + 4);
++				if (recIdx === NO_IDX) return undefined;
++				if (slotHash === h) {
++					readExactAt(
++						fd,
++						this.scratch64,
++						this.header.recordsOffset + recIdx * IDX_RECORD_STRIDE,
++						IDX_RECORD_STRIDE,
++					);
++					const raw = decodeRawRecord(this.scratch64, 0);
++					if (raw.idLen === idBytes.length) {
++						const cand = this.readString(raw.idOff, raw.idLen);
++						if (cand === id) {
++							const materialized = this.materializeRecord(recIdx, raw, new Map([[recIdx, cand]]));
++							if (this.coldCache.size >= 256) {
++								const oldest = this.coldCache.keys().next().value;
++								if (oldest !== undefined) this.coldCache.delete(oldest);
++							}
++							this.coldCache.set(id, materialized);
++							return materialized;
++						}
++					}
++				}
++			}
++			pos = (pos + run) & mask;
++			probed += run;
++		}
++		return undefined;
++	}
++
++	readRecordAtIndex(idx: number): MaterializedBinaryRecord | undefined {
++		if (idx < 0 || idx >= this.header.recordCount) return undefined;
++		const fd = this.acquireFd();
++		readExactAt(fd, this.scratch64, this.header.recordsOffset + idx * IDX_RECORD_STRIDE, IDX_RECORD_STRIDE);
++		const raw = decodeRawRecord(this.scratch64, 0);
++		return this.materializeRecord(idx, raw);
++	}
++
++	/** Bounded backwards scan over cold entries [0 .. hotTailStartIdx) in 64 KiB chunks. */
++	scanPreTailBackwards(visit: (metadata: SessionEntryMetadata) => boolean): void {
++		const end = this.header.hotTailStartIdx;
++		if (end === 0) return;
++		const fd = this.acquireFd();
++		const chunkRecords = 1024;
++		const buf = Buffer.allocUnsafe(chunkRecords * IDX_RECORD_STRIDE);
++		let hi = end;
++		while (hi > 0) {
++			const lo = Math.max(0, hi - chunkRecords);
++			const count = hi - lo;
++			readExactAt(fd, buf, this.header.recordsOffset + lo * IDX_RECORD_STRIDE, count * IDX_RECORD_STRIDE);
++			for (let i = count - 1; i >= 0; i--) {
++				const raw = decodeRawRecord(buf, i * IDX_RECORD_STRIDE);
++				const rec = this.materializeRecord(lo + i, raw);
++				if (visit(rec.metadata)) return;
++			}
++			hi = lo;
++		}
++	}
++
++	hasCustomType(customType: string): boolean {
++		return this.customTypeSet.has(customType);
++	}
++}
+diff --git a/packages/coding-agent/src/core/session-entry-store.ts b/packages/coding-agent/src/core/session-entry-store.ts
+index cb5585910..69552b116 100644
+--- a/packages/coding-agent/src/core/session-entry-store.ts
++++ b/packages/coding-agent/src/core/session-entry-store.ts
+@@ -1,6 +1,12 @@
+ import { type FileHandle, open } from "node:fs/promises";
+ import { setImmediate } from "node:timers/promises";
+ import { appendFileSync, closeSync, openSync, readSync, statSync, writeFileSync } from "fs";
++import {
++	type BinaryIndexActiveSettings,
++	type BinaryIndexLabel,
++	type BinaryIndexRollup,
++	BinarySessionIndex,
++} from "./session-binary-index.ts";
+ import { type SessionEntryMetadata, toSessionEntryMetadata } from "./session-entry-metadata.ts";
+ import { type SessionEntryLocation, scanSessionFile } from "./session-file-reader.ts";
+ import {
+@@ -79,6 +85,12 @@ export class SessionEntryStore {
+ 	private rewriteEpoch = 0;
+ 	private retainTreePreviews = true;
+ 	private sourceIsCurrent?: () => boolean;
++	private binaryIdx?: BinarySessionIndex;
++	private _preTailCount = 0;
++	private hotTailOnly = false;
++	private postIndexRecords: StoredSessionEntry[] = [];
++	coldLookupCount = 0;
++	coldFullMaterializationCount = 0;
+ 
+ 	constructor(entries: FileEntry[] = [], path?: string, options?: SessionEntryStoreOpenOptions) {
+ 		this.path = path;
+@@ -90,6 +102,16 @@ export class SessionEntryStore {
+ 		const retainTreePreviews = options?.retainTreePreviews ?? true;
+ 		const store = new SessionEntryStore([], path, { retainTreePreviews });
+ 		if (!retainTreePreviews) {
++			const binIdx = BinarySessionIndex.open(path);
++			if (binIdx) {
++				store.loadFromBinaryIndex(binIdx);
++				if (binIdx.fileSize > binIdx.header.indexedBytes) {
++					scanSessionFile(path, (entry, location) => store.add(entry, location), {
++						startOffset: binIdx.header.indexedBytes,
++					});
++				}
++				return store;
++			}
+ 			const cached = readSessionIndexCache(path);
+ 			if (cached) {
+ 				store.loadFromIndexCache(cached.header, cached.offsets, cached.lengths, cached.metadata);
+@@ -111,6 +133,17 @@ export class SessionEntryStore {
+ 		return store;
+ 	}
+ 
++	private loadFromBinaryIndex(binIdx: BinarySessionIndex): void {
++		this.binaryIdx = binIdx;
++		this._preTailCount = binIdx.header.hotTailStartIdx;
++		this.hotTailOnly = this._preTailCount > 0;
++		this.records.push({ kind: "header", header: binIdx.sessionHeader });
++		for (const rec of binIdx.loadHotTailRecords()) {
++			this.records.push(rec);
++			this.byId.set(rec.metadata.id, rec);
++		}
++	}
++
+ 	private loadFromIndexCache(
+ 		header: SessionHeader,
+ 		offsets: number[],
+@@ -132,7 +165,7 @@ export class SessionEntryStore {
+ 	}
+ 
+ 	private persistIndexCache(): void {
+-		if (!this.path) return;
++		if (!this.path || this.hotTailOnly) return;
+ 		const header = this.getHeader();
+ 		if (!header || (header.version ?? 1) < 3) return;
+ 		try {
+@@ -168,20 +201,125 @@ export class SessionEntryStore {
+ 		};
+ 		this.records.push(record);
+ 		this.byId.set(entry.id, record);
++		if (this.binaryIdx) this.postIndexRecords.push(record);
+ 	}
+ 
+ 	get projectionEpoch(): number {
+ 		return this.rewriteEpoch;
+ 	}
+ 
+-	get size(): number {
++	get isHotTailOnly(): boolean {
++		return this.hotTailOnly;
++	}
++
++	get preTailCount(): number {
++		return this._preTailCount;
++	}
++
++	get hotTailSize(): number {
+ 		return this.byId.size;
+ 	}
++
++	getPreTailRollup(): BinaryIndexRollup | undefined {
++		return this.binaryIdx?.header.preTailRollup;
++	}
++
++	getIndexedRollup(): BinaryIndexRollup | undefined {
++		return this.binaryIdx?.header.rollup;
++	}
++
++	getPostIndexMetadata(): SessionEntryMetadata[] {
++		return this.postIndexRecords.map((record) => record.metadata);
++	}
++
++	getPreTailLabels(): readonly BinaryIndexLabel[] {
++		return this.binaryIdx?.labels ?? [];
++	}
++
++	getPreTailActiveSettings(): BinaryIndexActiveSettings | undefined {
++		return this.binaryIdx?.activeSettings;
++	}
++
++	getPreTailOnlyActiveSettings(): BinaryIndexActiveSettings | undefined {
++		return this.binaryIdx?.getPreTailOnlyActiveSettings();
++	}
++
++	getPreTailSessionName(): string | undefined {
++		return this.binaryIdx?.sessionName;
++	}
++
++	hasPreTailConversation(): boolean {
++		return this.binaryIdx?.header.hasPreTailConversation ?? false;
++	}
++
++	hasSparseSpecial(): boolean {
++		return this.binaryIdx?.hasSparseSpecial ?? false;
++	}
++
++	hasThinkingEntryFlag(): boolean {
++		return this.binaryIdx?.hasThinkingEntryFlag ?? false;
++	}
++
++	getIndexedLeafId(): string | null {
++		return this.binaryIdx?.getIndexedLeafId() ?? null;
++	}
++
++	getHotTailBoundaryId(): string | null {
++		return this.binaryIdx?.getHotTailBoundaryId() ?? null;
++	}
++
++	getPreTailActiveBranchSparseMetadata(specialKind: number, customType?: string): SessionEntryMetadata[] {
++		if (!this.binaryIdx) return [];
++		return this.binaryIdx
++			.getPreTailActiveBranchSparseRecords(specialKind, customType)
++			.map((record) => record.metadata);
++	}
++
++	getLastPreTailActiveBranchSparseMetadata(
++		specialKind: number,
++		customType?: string,
++	): SessionEntryMetadata | undefined {
++		return this.binaryIdx?.getLastPreTailActiveBranchSparseRecord(specialKind, customType)?.metadata;
++	}
++
++	hasPreTailActiveBranchSparseKind(specialKind: number, customType?: string): boolean {
++		return this.binaryIdx?.hasPreTailActiveBranchSparseKind(specialKind, customType) ?? false;
++	}
++
++	hasCustomType(customType: string): boolean {
++		for (const record of this.byId.values()) {
++			if (
++				(record.metadata.type === "custom" || record.metadata.type === "custom_message") &&
++				record.metadata.customType === customType
++			) {
++				return true;
++			}
++		}
++		return this.binaryIdx?.hasCustomType(customType) ?? false;
++	}
++
++	private resolveRecord(id: string): StoredSessionEntry | undefined {
++		const hot = this.byId.get(id);
++		if (hot) return hot;
++		if (!this.binaryIdx) return undefined;
++		this.coldLookupCount++;
++		return this.binaryIdx.lookupColdRecord(id);
++	}
++
++	getHotTailMetadata(): SessionEntryMetadata[] {
++		const entries: SessionEntryMetadata[] = [];
++		for (const record of this.records) if (record.kind === "entry") entries.push(record.metadata);
++		return entries;
++	}
++
++	get size(): number {
++		return this._preTailCount + this.byId.size;
++	}
+ 	get fileEntryCount(): number {
+-		return this.records.length;
++		return this._preTailCount + this.records.length;
+ 	}
+ 	has(id: string): boolean {
+-		return this.byId.has(id);
++		return this.resolveRecord(id) !== undefined;
+ 	}
+ 
+ 	getHeader(): SessionHeader | null {
+@@ -200,7 +338,7 @@ export class SessionEntryStore {
+ 		const header = this.getHeader();
+ 		if (header) preview.records.push({ kind: "header", header });
+ 		for (const metadata of branch) {
+-			const record = this.byId.get(metadata.id);
++			const record = this.resolveRecord(metadata.id);
+ 			if (!record) throw new Error(`Session entry not found: ${metadata.id}`);
+ 			// Copy envelopes: later persistence must not rebind this preview's source locations.
+ 			const snapshot = { ...record, body: record.body ?? this.cache.get(record)?.entry };
+@@ -211,12 +349,16 @@ export class SessionEntryStore {
+ 	}
+ 
+ 	getMetadata(id: string): SessionEntryMetadata | undefined {
++		return this.resolveRecord(id)?.metadata;
++	}
++
++	getMetadataHotOnly(id: string): SessionEntryMetadata | undefined {
+ 		return this.byId.get(id)?.metadata;
+ 	}
+ 
+ 	/** Serialized UTF-8 line byte length on disk for a persisted record, or undefined if only in memory. */
+ 	getRawLineByteLength(id: string): number | undefined {
+-		return this.byId.get(id)?.length;
++		return this.resolveRecord(id)?.length;
+ 	}
+ 
+ 	/**
+@@ -229,7 +371,7 @@ export class SessionEntryStore {
+ 		byteOffset: number,
+ 		maxBytes: number,
+ 	): { bytes: Buffer; totalBytes: number; eof: boolean } | undefined {
+-		const record = this.byId.get(id);
++		const record = this.resolveRecord(id);
+ 		if (!record || !this.path || record.offset === undefined || record.length === undefined) return undefined;
+ 		this.assertReadableSource();
+ 		const totalBytes = record.length;
+@@ -246,7 +388,7 @@ export class SessionEntryStore {
+ 	}
+ 
+ 	getTreeMessagePreview(id: string): SessionTreeMessagePreview | undefined {
+-		const record = this.byId.get(id);
++		const record = this.resolveRecord(id);
+ 		if (!record) return undefined;
+ 		if (record.treePreview) return record.treePreview;
+ 		if (record.metadata.type !== "message") return undefined;
+@@ -256,32 +398,64 @@ export class SessionEntryStore {
+ 
+ 	getEntriesMetadata(): SessionEntryMetadata[] {
+ 		const entries: SessionEntryMetadata[] = [];
++		if (this.hotTailOnly && this.binaryIdx) {
++			this.coldFullMaterializationCount++;
++			for (let i = 0; i < this._preTailCount; i++) {
++				const rec = this.binaryIdx.readRecordAtIndex(i);
++				if (rec) entries.push(rec.metadata);
++			}
++		}
+ 		for (const record of this.records) if (record.kind === "entry") entries.push(record.metadata);
+ 		return entries;
+ 	}
+ 
+ 	*getIndexedMetadata(): IterableIterator<SessionEntryMetadata> {
++		if (this.hotTailOnly && this.binaryIdx) {
++			this.coldFullMaterializationCount++;
++			for (let i = 0; i < this._preTailCount; i++) {
++				const rec = this.binaryIdx.readRecordAtIndex(i);
++				if (rec) yield rec.metadata;
++			}
++		}
+ 		for (const record of this.byId.values()) yield record.metadata;
+ 	}
+ 
+ 	scanMetadataBackwards(visit: (metadata: SessionEntryMetadata) => boolean): void {
+ 		for (let index = this.records.length - 1; index >= 0; index--) {
+-			const record = this.records[index];
++			const record = this.records[index]!;
+ 			if (record.kind === "entry" && visit(record.metadata)) return;
+ 		}
++		if (this.hotTailOnly && this.binaryIdx) {
++			this.binaryIdx.scanPreTailBackwards(visit);
++		}
+ 	}
+ 
+ 	getLastMetadata(type: SessionEntryMetadata["type"]): SessionEntryMetadata | undefined {
+ 		for (let index = this.records.length - 1; index >= 0; index--) {
+-			const record = this.records[index];
++			const record = this.records[index]!;
+ 			if (record.kind === "entry" && record.metadata.type === type) return record.metadata;
+ 		}
++		if (this.hotTailOnly && this.binaryIdx) {
++			if (type === "session_info") {
++				const name = this.binaryIdx.sessionName;
++				return name ? { id: "", parentId: null, timestamp: "", type: "session_info", name } : undefined;
++			}
++			let found: SessionEntryMetadata | undefined;
++			this.binaryIdx.scanPreTailBackwards((meta) => {
++				if (meta.type === type) {
++					found = meta;
++					return true;
++				}
++				return false;
++			});
++			return found;
++		}
+ 		return undefined;
+ 	}
+ 
+ 	readEntries(metadata: readonly SessionEntryMetadata[]): SessionEntry[] {
+ 		return metadata.map((entry) => {
+-			const record = this.byId.get(entry.id);
++			const record = this.resolveRecord(entry.id);
+ 			if (!record) throw new Error(`Session entry not found: ${entry.id}`);
+ 			return this.read(record);
+ 		});
+@@ -293,9 +467,9 @@ export class SessionEntryStore {
+ 		const admitted = new Set<StoredSessionEntry>();
+ 		let remaining = MAX_CACHED_SESSION_ENTRY_BYTES;
+ 		for (let i = path.length - 1; i >= 0 && selected.size; i--) {
+-			if (!selected.delete(path[i].id)) continue;
+-			const record = this.byId.get(path[i].id);
+-			if (!record) throw new Error(`Session entry not found: ${path[i].id}`);
++			if (!selected.delete(path[i]!.id)) continue;
++			const record = this.resolveRecord(path[i]!.id);
++			if (!record) throw new Error(`Session entry not found: ${path[i]!.id}`);
+ 			const bytes = record.body ? 0 : (record.length ?? 0);
+ 			if (bytes > MAX_CACHED_SESSION_ENTRY_BYTES) continue;
+ 			if (bytes > remaining) break;
+@@ -311,14 +485,14 @@ export class SessionEntryStore {
+ 	): SessionEntry[] {
+ 		if (
+ 			metadata.every((entry) => {
+-				const record = this.byId.get(entry.id);
++				const record = this.resolveRecord(entry.id);
+ 				return record && (record.body || this.cache.has(record));
+ 			})
+ 		)
+ 			return this.readEntries(metadata);
+ 		const admitted = this.projectionWindow(metadata, path);
+ 		const entries = metadata.map((entry) => {
+-			const record = this.byId.get(entry.id);
++			const record = this.resolveRecord(entry.id);
+ 			if (!record) throw new Error(`Session entry not found: ${entry.id}`);
+ 			return this.read(record, "transient");
+ 		});
+@@ -329,7 +503,7 @@ export class SessionEntryStore {
+ 	private publishProjectionCache(entries: readonly SessionEntry[], admitted: ReadonlySet<StoredSessionEntry>): void {
+ 		// A miss must not evict a still-unread hit from this same projection.
+ 		for (const entry of entries) {
+-			const record = this.byId.get(entry.id);
++			const record = this.resolveRecord(entry.id);
+ 			if (record && record.length !== undefined && admitted.has(record) && !this.cachedEntry(record)) {
+ 				this.remember(record, entry, record.length);
+ 			}
+@@ -360,7 +534,7 @@ export class SessionEntryStore {
+ 		try {
+ 			for (const reference of metadata) {
+ 				assertCurrent();
+-				const record = this.byId.get(reference.id);
++				const record = this.resolveRecord(reference.id);
+ 				if (!record) throw new Error(`Session entry not found: ${reference.id}`);
+ 				const cached = this.cachedEntry(record);
+ 				if (cached) entries.push(cached);
+@@ -415,24 +589,51 @@ export class SessionEntryStore {
+ 	}
+ 
+ 	getEntry(id: string): SessionEntry | undefined {
+-		const record = this.byId.get(id);
++		const record = this.resolveRecord(id);
+ 		return record ? this.read(record) : undefined;
+ 	}
+ 
+ 	/** Scan misses stay transient; existing cache hits retain normal identity and access semantics. */
+ 	getEntryForScan(id: string): SessionEntry | undefined {
+-		const record = this.byId.get(id);
++		const record = this.resolveRecord(id);
+ 		return record ? this.read(record, "transient") : undefined;
+ 	}
+ 
+ 	getEntries(): SessionEntry[] {
+ 		const entries: SessionEntry[] = [];
++		if (this.hotTailOnly && this.binaryIdx) {
++			this.coldFullMaterializationCount++;
++			for (let i = 0; i < this._preTailCount; i++) {
++				const rec = this.binaryIdx.readRecordAtIndex(i);
++				if (rec) entries.push(this.read(rec, "transient"));
++			}
++		}
+ 		for (const record of this.records) if (record.kind === "entry") entries.push(this.read(record));
+ 		return entries;
+ 	}
+ 
+ 	getFileEntries(): FileEntry[] {
+-		return this.records.map((record) => (record.kind === "header" ? record.header : this.read(record)));
++		const out: FileEntry[] = [];
++		let emittedPreTail = false;
++		const emitPreTail = () => {
++			if (emittedPreTail || !this.hotTailOnly || !this.binaryIdx) return;
++			emittedPreTail = true;
++			this.coldFullMaterializationCount++;
++			for (let i = 0; i < this._preTailCount; i++) {
++				const rec = this.binaryIdx.readRecordAtIndex(i);
++				if (rec) out.push(this.read(rec, "transient"));
++			}
++		};
++		for (const record of this.records) {
++			if (record.kind === "header") {
++				out.push(record.header);
++				emitPreTail();
++			} else {
++				emitPreTail();
++				out.push(this.read(record));
++			}
++		}
++		return out;
+ 	}
+ 
+ 	append(entry: SessionEntry): void {
+@@ -446,6 +647,7 @@ export class SessionEntryStore {
+ 			throw new Error("Cannot roll back a non-tail session entry");
+ 		this.records.pop();
+ 		this.byId.delete(id);
++		if (this.postIndexRecords.at(-1) === record) this.postIndexRecords.pop();
+ 		const cached = this.cache.get(record);
+ 		if (cached) {
+ 			this.cache.delete(record);
+@@ -467,6 +669,7 @@ export class SessionEntryStore {
+ 	}
+ 
+ 	closeReadFd(): void {
++		this.binaryIdx?.close();
+ 		if (this.readFdTimer) {
+ 			clearTimeout(this.readFdTimer);
+ 			this.readFdTimer = undefined;
+@@ -578,6 +781,37 @@ export class SessionEntryStore {
+ 
+ 	/** Rewrites explicitly materialize before truncation, so old offsets cannot refer into an overwritten source. */
+ 	writeToFile(path: string, flag: "w" | "wx"): void {
++		if (this.hotTailOnly && this.binaryIdx) {
++			this.coldFullMaterializationCount++;
++			const fullRecords: StoredRecord[] = [];
++			let insertedPreTail = false;
++			const insertPreTail = () => {
++				if (insertedPreTail || !this.binaryIdx) return;
++				insertedPreTail = true;
++				for (let i = 0; i < this._preTailCount; i++) {
++					const preRec = this.binaryIdx.readRecordAtIndex(i);
++					if (preRec) {
++						fullRecords.push(preRec);
++						this.byId.set(preRec.metadata.id, preRec);
++					}
++				}
++			};
++			for (const rec of this.records) {
++				if (rec.kind === "header") {
++					fullRecords.push(rec);
++					insertPreTail();
++				} else {
++					insertPreTail();
++					fullRecords.push(rec);
++				}
++			}
++			this.records = fullRecords;
++			this.binaryIdx.close();
++			this.binaryIdx = undefined;
++			this._preTailCount = 0;
++			this.hotTailOnly = false;
++			this.postIndexRecords = [];
++		}
+ 		const files = this.records.map((record) =>
+ 			record.kind === "header"
+ 				? { kind: "header" as const, entry: record.header }
+diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
+index 95d900bc5..a268764d3 100644
+--- a/packages/coding-agent/src/core/session-manager.ts
++++ b/packages/coding-agent/src/core/session-manager.ts
+@@ -1,8 +1,10 @@
+ import type { AgentMessage } from "@earendil-works/pi-agent-core";
+ import {
++	type Api,
+ 	getCurrentSystemMessage,
+ 	type ImageContent,
+ 	type Message,
++	type Model,
+ 	type TextContent,
+ 	type Usage,
+ 	uuidv7,
+@@ -34,10 +36,18 @@ import {
+ 	createCompactionSummaryMessage,
+ 	createCustomMessage,
+ } from "./messages.ts";
++import {
++	type BinaryIndexRollup,
++	SPARSE_KIND_CUSTOM,
++	SPARSE_KIND_MODEL_CHANGE,
++	SPARSE_KIND_SYSTEM_MSG,
++	SPARSE_KIND_THINKING_LEVEL_CHANGE,
++} from "./session-binary-index.ts";
+ import type { SessionEntryMetadata } from "./session-entry-metadata.ts";
+ import { SessionEntryStore, SessionEntryStoreChangedError, trimIncompleteUtf8Tail } from "./session-entry-store.ts";
+ import { parseSessionEntryLine, scanSessionFile } from "./session-file-reader.ts";
+ import type { SessionTreeMessagePreview } from "./session-tree-preview.ts";
++import { getBranchSelection, isVirtualModel } from "./virtual-models.ts";
+ 
+ export type { SessionEntryMetadata, SessionMessageMetadata } from "./session-entry-metadata.ts";
+ export const CURRENT_SESSION_VERSION = 3;
+@@ -159,6 +169,11 @@ export type ReadonlySessionManager = Pick<
+ 	| "openHistoryView"
+ 	| "readHistoryPage"
+ 	| "readEntryBodyPart"
++	| "isHotTailOnly"
++	| "hasCustomType"
++	| "hasThinkingEntryOnBranch"
++	| "getBranchSystemMetadata"
++	| "getBranchCustomMetadata"
+ >;
+ 
+ interface SessionProjectionOptions {
+@@ -331,9 +346,10 @@ function buildSessionPath(
+ 
+ function getSessionContextSettings(
+ 	path: (SessionEntry | SessionEntryMetadata)[],
++	seed?: Pick<SessionContext, "thinkingLevel" | "model">,
+ ): Pick<SessionContext, "thinkingLevel" | "model"> {
+-	let thinkingLevel = "off";
+-	let model: { provider: string; modelId: string } | null = null;
++	let thinkingLevel = seed?.thinkingLevel ?? "off";
++	let model: { provider: string; modelId: string } | null = seed?.model ?? null;
+ 
+ 	for (const entry of path) {
+ 		if (entry.type === "thinking_level_change") {
+@@ -918,6 +934,16 @@ export class SessionManager {
+ 	private activeBranchStoreGen = -1;
+ 	private activeBranchViewEpoch = -1;
+ 	private activeBranchLeafId: string | null = null;
++	private activeWindowCache?: {
++		path: SessionEntryMetadata[];
++		seed?: Pick<SessionContext, "thinkingLevel" | "model">;
++		stoppedAtHotTail: boolean;
++		onIndexedBranch: boolean;
++		sawIndexedLeaf: boolean;
++	};
++	private activeWindowStoreGen = -1;
++	private activeWindowViewEpoch = -1;
++	private activeWindowLeafId: string | null = null;
+ 	private restoreContext?: SessionContext;
+ 	private restoreDisplay?: Map<string, SessionEntry>;
+ 
+@@ -1047,6 +1073,25 @@ export class SessionManager {
+ 		this.labelTimestampsById.clear();
+ 		this.leafId = null;
+ 		this.invalidateBranchCache();
++		if (this.store.isHotTailOnly) {
++			for (const item of this.store.getPreTailLabels()) {
++				this.labelsById.set(item.targetId, item.label);
++				this.labelTimestampsById.set(item.targetId, item.timestamp);
++			}
++			for (const entry of this.store.getHotTailMetadata()) {
++				this.leafId = entry.id;
++				if (entry.type === "label") {
++					if (entry.label) {
++						this.labelsById.set(entry.targetId, entry.label);
++						this.labelTimestampsById.set(entry.targetId, entry.timestamp);
++					} else {
++						this.labelsById.delete(entry.targetId);
++						this.labelTimestampsById.delete(entry.targetId);
++					}
++				}
++			}
++			return;
++		}
+ 		for (const entry of this.store.getIndexedMetadata()) {
+ 			this.leafId = entry.id;
+ 			if (entry.type === "label") {
+@@ -1075,6 +1120,10 @@ export class SessionManager {
+ 		this.activeBranchStoreGen = -1;
+ 		this.activeBranchViewEpoch = -1;
+ 		this.activeBranchLeafId = null;
++		this.activeWindowCache = undefined;
++		this.activeWindowStoreGen = -1;
++		this.activeWindowViewEpoch = -1;
++		this.activeWindowLeafId = null;
+ 	}
+ 
+ 	getStoreGeneration(): number {
+@@ -1143,6 +1192,13 @@ export class SessionManager {
+ 	 * first assistant reply) keeps the prompt on disk if the first turn never completes (#10000).
+ 	 */
+ 	private _hasConversation(): boolean {
++		for (const e of this.store.getHotTailMetadata()) {
++			if (e.type === "message" && (e.message.role === "user" || e.message.role === "assistant")) {
++				return true;
++			}
++		}
++		if (this.store.hasPreTailConversation()) return true;
++		if (this.store.isHotTailOnly) return false;
+ 		let found = false;
+ 		this.store.scanMetadataBackwards((e) => {
+ 			if (e.type === "message" && (e.message.role === "user" || e.message.role === "assistant")) {
+@@ -1184,23 +1240,41 @@ export class SessionManager {
+ 			this.branchViewEpoch++;
+ 		}
+ 		const currentStoreGen = this.getStoreGeneration();
++		const appendedMeta = this.store.getMetadata(entry.id);
+ 		if (
++			appendedMeta &&
+ 			this.activeBranch !== undefined &&
+ 			this.activeBranchStoreGen === currentStoreGen &&
+ 			this.activeBranchLeafId === previousLeafId &&
+ 			entry.parentId === previousLeafId
+ 		) {
+-			const meta = this.store.getMetadata(entry.id);
+-			if (meta) {
+-				this.activeBranch.push(meta);
+-				this.activeBranchLeafId = entry.id;
+-				this.activeBranchViewEpoch = this.branchViewEpoch;
+-				this.activeBranchSnapshot = undefined;
+-			} else {
+-				this.invalidateBranchCache();
+-			}
++			this.activeBranch.push(appendedMeta);
++			this.activeBranchLeafId = entry.id;
++			this.activeBranchViewEpoch = this.branchViewEpoch;
++			this.activeBranchSnapshot = undefined;
+ 		} else {
+-			this.invalidateBranchCache();
++			this.activeBranch = undefined;
++			this.activeBranchSnapshot = undefined;
++			this.activeBranchStoreGen = -1;
++			this.activeBranchViewEpoch = -1;
++			this.activeBranchLeafId = null;
++		}
++		if (
++			appendedMeta &&
++			entry.type !== "compaction" &&
++			this.activeWindowCache !== undefined &&
++			this.activeWindowStoreGen === currentStoreGen &&
++			this.activeWindowLeafId === previousLeafId &&
++			entry.parentId === previousLeafId
++		) {
++			this.activeWindowCache.path.push(appendedMeta);
++			this.activeWindowLeafId = entry.id;
++			this.activeWindowViewEpoch = this.branchViewEpoch;
++		} else {
++			this.activeWindowCache = undefined;
++			this.activeWindowStoreGen = -1;
++			this.activeWindowViewEpoch = -1;
++			this.activeWindowLeafId = null;
+ 		}
+ 		if (this.entryAppendedListeners.size > 0) {
+ 			const event: SessionEntryAppendedEvent = {
+@@ -1291,7 +1365,9 @@ export class SessionManager {
+ 		usage?: Usage,
+ 	): string {
+ 		const timestamp = new Date().toISOString();
+-		const systemMessage = getCurrentSystemMessage(this.readContextMessages(this.getBranchMetadata(), "system"));
++		const systemMessage = getCurrentSystemMessage(
++			this.readContextMessages(this.getActiveWindowBranch().path, "system"),
++		);
+ 		const id = generateId(this.store);
+ 		const entry: CompactionEntry<T> = {
+ 			type: "compaction",
+@@ -1387,7 +1463,10 @@ export class SessionManager {
+ 		}
+ 		const target = this.store.getMetadata(targetId);
+ 		if (!target) throw new Error(`Entry ${targetId} not found`);
+-		if (!this.getBranchMetadata().some((entry) => entry.id === targetId)) {
++		if (
++			!this.getActiveWindowBranch().path.some((entry) => entry.id === targetId) &&
++			!this.getBranchMetadata().some((entry) => entry.id === targetId)
++		) {
+ 			throw new Error(`Entry ${targetId} is not on the active branch`);
+ 		}
+ 		const editable =
+@@ -1498,9 +1577,233 @@ export class SessionManager {
+ 		return preview;
+ 	}
+ 
++	private computeActiveWindowBranch(
++		store: SessionEntryStore,
++		startId: string | null,
++	): {
++		path: SessionEntryMetadata[];
++		seed?: Pick<SessionContext, "thinkingLevel" | "model">;
++		stoppedAtHotTail: boolean;
++		onIndexedBranch: boolean;
++		sawIndexedLeaf: boolean;
++	} {
++		if (!store.isHotTailOnly || !startId) {
++			return {
++				path: this.branchMetadata(store, startId),
++				seed: undefined,
++				stoppedAtHotTail: false,
++				onIndexedBranch: false,
++				sawIndexedLeaf: false,
++			};
++		}
++		const indexedLeafId = store.getIndexedLeafId();
++		const hotTailBoundaryId = store.getHotTailBoundaryId();
++		const path: SessionEntryMetadata[] = [];
++		let cur = store.getMetadataHotOnly(startId);
++		let compactionSeen: Extract<SessionEntryMetadata, { type: "compaction" }> | undefined;
++		let sawFirstKept = false;
++		let sawIndexedLeaf = false;
++		let sawHotTailBoundary = false;
++		while (cur) {
++			path.push(cur);
++			if (indexedLeafId && cur.id === indexedLeafId) sawIndexedLeaf = true;
++			if (hotTailBoundaryId && cur.id === hotTailBoundaryId) sawHotTailBoundary = true;
++			if (!compactionSeen && cur.type === "compaction") {
++				compactionSeen = cur;
++				if (cur.firstKeptEntryId === cur.id) sawFirstKept = true;
++			} else if (compactionSeen && cur.id === compactionSeen.firstKeptEntryId) {
++				sawFirstKept = true;
++			}
++			if (!cur.parentId) break;
++			const nextHot = store.getMetadataHotOnly(cur.parentId);
++			if (nextHot) {
++				cur = nextHot;
++			} else if (compactionSeen && sawFirstKept) {
++				path.reverse();
++				const seed = sawIndexedLeaf
++					? store.getPreTailActiveSettings()
++					: sawHotTailBoundary && store.hasSparseSpecial()
++						? store.getPreTailOnlyActiveSettings()
++						: store.getPreTailActiveSettings();
++				return {
++					path,
++					seed,
++					stoppedAtHotTail: true,
++					onIndexedBranch: sawHotTailBoundary,
++					sawIndexedLeaf,
++				};
++			} else {
++				cur = store.getMetadata(cur.parentId);
++			}
++		}
++		path.reverse();
++		return {
++			path,
++			seed: undefined,
++			stoppedAtHotTail: false,
++			onIndexedBranch: sawHotTailBoundary,
++			sawIndexedLeaf,
++		};
++	}
++
++	/** O(hot-tail) active window branch walk that stops at the hot-tail boundary when compaction is in-window. */
++	getActiveWindowBranch(fromId?: string): {
++		path: SessionEntryMetadata[];
++		seed?: Pick<SessionContext, "thinkingLevel" | "model">;
++		stoppedAtHotTail: boolean;
++		onIndexedBranch: boolean;
++		sawIndexedLeaf: boolean;
++	} {
++		const targetId = fromId ?? this.leafId;
++		if (targetId === this.leafId) {
++			const storeGen = this.getStoreGeneration();
++			if (
++				this.activeWindowCache === undefined ||
++				this.activeWindowStoreGen !== storeGen ||
++				this.activeWindowViewEpoch !== this.branchViewEpoch ||
++				this.activeWindowLeafId !== this.leafId
++			) {
++				this.activeWindowCache = this.computeActiveWindowBranch(this.store, this.leafId);
++				this.activeWindowStoreGen = storeGen;
++				this.activeWindowViewEpoch = this.branchViewEpoch;
++				this.activeWindowLeafId = this.leafId;
++			}
++			return this.activeWindowCache;
++		}
++		return this.computeActiveWindowBranch(this.store, targetId);
++	}
++
++	isHotTailOnly(): boolean {
++		return this.store.isHotTailOnly;
++	}
++
++	getPreTailRollup(): BinaryIndexRollup | undefined {
++		return this.store.getPreTailRollup();
++	}
++
++	getIndexedRollup(): BinaryIndexRollup | undefined {
++		return this.store.getIndexedRollup();
++	}
++
++	getPostIndexMetadata(): SessionEntryMetadata[] {
++		return this.store.getPostIndexMetadata();
++	}
++
++	getHotTailMetadata(): SessionEntryMetadata[] {
++		return this.store.getHotTailMetadata();
++	}
++
++	hasCustomType(customType: string): boolean {
++		return this.store.hasCustomType(customType);
++	}
++
++	/** O(hot-tail) check for any thinking_level_change on the active branch using MTSX v1.1 flags/SparseSlot. */
++	hasThinkingEntryOnBranch(): boolean {
++		const win = this.getActiveWindowBranch();
++		if (win.path.some((entry) => entry.type === "thinking_level_change")) return true;
++		if (!win.stoppedAtHotTail) return false;
++		if (win.sawIndexedLeaf && this.store.hasSparseSpecial()) {
++			return this.store.hasThinkingEntryFlag();
++		}
++		if (win.onIndexedBranch && this.store.hasSparseSpecial()) {
++			return this.store.hasPreTailActiveBranchSparseKind(SPARSE_KIND_THINKING_LEVEL_CHANGE);
++		}
++		return this.getBranchMetadata().some((entry) => entry.type === "thinking_level_change");
++	}
++
++	/** O(hot-tail) lookup of the latest thinking_level_change entry on the active branch. */
++	getLatestBranchThinkingLevelEntry(): Extract<SessionEntryMetadata, { type: "thinking_level_change" }> | undefined {
++		const win = this.getActiveWindowBranch();
++		const hot = win.path.findLast(
++			(entry): entry is Extract<SessionEntryMetadata, { type: "thinking_level_change" }> =>
++				entry.type === "thinking_level_change",
++		);
++		if (hot) return hot;
++		if (!win.stoppedAtHotTail) return undefined;
++		if (win.onIndexedBranch && this.store.hasSparseSpecial()) {
++			const sparse = this.store.getLastPreTailActiveBranchSparseMetadata(SPARSE_KIND_THINKING_LEVEL_CHANGE);
++			return sparse?.type === "thinking_level_change" ? sparse : undefined;
++		}
++		return this.getBranchMetadata().findLast(
++			(entry): entry is Extract<SessionEntryMetadata, { type: "thinking_level_change" }> =>
++				entry.type === "thinking_level_change",
++		);
++	}
++
++	/** O(hot-tail) lookup of all system messages on the active branch (including pre-compaction via SparseSlot). */
++	getBranchSystemMetadata(): SessionEntryMetadata[] {
++		const win = this.getActiveWindowBranch();
++		const hotSystem = win.path.filter((entry) => entry.type === "message" && entry.message.role === "system");
++		if (!win.stoppedAtHotTail) return hotSystem;
++		if (win.onIndexedBranch && this.store.hasSparseSpecial()) {
++			const preSystem = this.store.getPreTailActiveBranchSparseMetadata(SPARSE_KIND_SYSTEM_MSG);
++			return preSystem.length > 0 ? [...preSystem, ...hotSystem] : hotSystem;
++		}
++		return this.getBranchMetadata().filter((entry) => entry.type === "message" && entry.message.role === "system");
++	}
++
++	/** O(hot-tail) lookup of custom entries of a specific customType on the active branch. */
++	getBranchCustomMetadata(customType: string): SessionEntryMetadata[] {
++		if (!this.store.hasCustomType(customType)) return [];
++		const win = this.getActiveWindowBranch();
++		const hotCustom = win.path.filter((entry) => entry.type === "custom" && entry.customType === customType);
++		if (!win.stoppedAtHotTail) return hotCustom;
++		if (win.onIndexedBranch && this.store.hasSparseSpecial()) {
++			const preCustom = this.store.getPreTailActiveBranchSparseMetadata(SPARSE_KIND_CUSTOM, customType);
++			return preCustom.length > 0 ? [...preCustom, ...hotCustom] : hotCustom;
++		}
++		return this.getBranchMetadata().filter((entry) => entry.type === "custom" && entry.customType === customType);
++	}
++
++	/** O(hot-tail) active-branch model selection matching getBranchSelection() semantics. */
++	getLatestBranchModelSelection(
++		getModel: (provider: string, modelId: string) => Model<Api> | undefined,
++	): { provider: string; modelId: string } | undefined {
++		const win = this.getActiveWindowBranch();
++		if (!win.stoppedAtHotTail) {
++			return getBranchSelection(win.path, getModel);
++		}
++		if (win.onIndexedBranch && this.store.hasSparseSpecial()) {
++			for (let i = win.path.length - 1; i >= 0; i--) {
++				const entry = win.path[i]!;
++				if (entry.type === "model_change") {
++					return { provider: entry.provider, modelId: entry.modelId };
++				}
++				if (entry.type === "message" && entry.message.role === "assistant" && !isVirtualModel(entry.message)) {
++					const response = { provider: entry.message.provider, modelId: entry.message.model };
++					let change: { provider: string; modelId: string } | undefined;
++					for (let j = i - 1; j >= 0; j--) {
++						const prev = win.path[j]!;
++						if (prev.type === "model_change") {
++							change = { provider: prev.provider, modelId: prev.modelId };
++							break;
++						}
++					}
++					if (!change) {
++						const preChange = this.store.getLastPreTailActiveBranchSparseMetadata(SPARSE_KIND_MODEL_CHANGE);
++						if (preChange?.type === "model_change") {
++							change = { provider: preChange.provider, modelId: preChange.modelId };
++						}
++					}
++					const model = change && getModel(change.provider, change.modelId);
++					return change && model && isVirtualModel(model) ? change : response;
++				}
++			}
++			const preChange = this.store.getLastPreTailActiveBranchSparseMetadata(SPARSE_KIND_MODEL_CHANGE);
++			if (preChange?.type === "model_change") {
++				const model = getModel(preChange.provider, preChange.modelId);
++				if (model && isVirtualModel(model)) {
++					return { provider: preChange.provider, modelId: preChange.modelId };
++				}
++			}
++			if (win.seed?.model) return win.seed.model;
++		}
++		return getBranchSelection(this.getBranchMetadata(), getModel);
++	}
++
+ 	/** Compaction-aware facts selected by the same rule as buildContextEntries(). */
+ 	getContextEntriesMetadata(): SessionEntryMetadata[] {
+-		return selectContextEntries(this.getBranchMetadata());
++		return selectContextEntries(this.getActiveWindowBranch().path);
+ 	}
+ 
+ 	/** Visit entry metadata in reverse file order until the visitor returns true. */
+@@ -1578,7 +1881,7 @@ export class SessionManager {
+ 	 * Uses tree traversal from current leaf.
+ 	 */
+ 	buildContextEntries(): SessionEntry[] {
+-		const path = this.getBranchMetadata();
++		const { path } = this.getActiveWindowBranch();
+ 		return this.store.readProjectionEntries(selectContextEntries(path), path);
+ 	}
+ 
+@@ -1587,10 +1890,10 @@ export class SessionManager {
+ 	 * Uses tree traversal from current leaf.
+ 	 */
+ 	buildSessionProjection(options: SessionProjectionOptions = {}): SessionProjection {
+-		const path = this.getBranchMetadata();
++		const { path, seed } = this.getActiveWindowBranch();
+ 		return projectContextEntries(
+ 			this.store.readProjectionEntries(selectProjectionEntries(path, options.entries), path),
+-			getSessionContextSettings(path),
++			getSessionContextSettings(path, seed),
+ 		);
+ 	}
+ 
+@@ -1600,21 +1903,23 @@ export class SessionManager {
+ 			leaf = this.leafId,
+ 			epoch = store.projectionEpoch,
+ 			source = this.sessionFile;
+-		let path: SessionEntryMetadata[] | undefined;
++		let captured:
++			| { path: SessionEntryMetadata[]; seed?: Pick<SessionContext, "thinkingLevel" | "model"> }
++			| undefined;
+ 		let scoped: SessionProjection | undefined;
+ 		let entries: ProjectedSessionEntry[] | undefined;
+-		const capturedPath = () => {
++		const capturedWindow = () => {
+ 			if (store.projectionEpoch !== epoch || (this.store !== store && this.sessionFile === source)) {
+ 				throw new SessionEntryStoreChangedError();
+ 			}
+-			return (path ??= this.branchMetadata(store, leaf));
++			return (captured ??= this.computeActiveWindowBranch(store, leaf));
+ 		};
+ 		const messageProjection = () => {
+ 			if (scoped) return scoped;
+-			const branch = capturedPath();
++			const { path: branch, seed } = capturedWindow();
+ 			return (scoped = projectContextEntries(
+ 				store.readProjectionEntries(selectProjectionEntries(branch, "message-sources"), branch),
+-				getSessionContextSettings(branch),
++				getSessionContextSettings(branch, seed),
+ 			));
+ 		};
+ 		return {
+@@ -1623,11 +1928,11 @@ export class SessionManager {
+ 			},
+ 			get entries() {
+ 				if (entries) return entries;
+-				const branch = capturedPath();
++				const { path: branch, seed } = capturedWindow();
+ 				if (!scoped) {
+ 					scoped = projectContextEntries(
+ 						store.readProjectionEntries(selectContextEntries(branch), branch),
+-						getSessionContextSettings(branch),
++						getSessionContextSettings(branch, seed),
+ 					);
+ 					return (entries = scoped.entries);
+ 				}
+@@ -1651,7 +1956,7 @@ export class SessionManager {
+ 		signal?.throwIfAborted();
+ 		const store = this.store;
+ 		const leaf = this.leafId;
+-		const path = this.getBranchMetadata();
++		const { path, seed } = this.getActiveWindowBranch();
+ 		try {
+ 			const entries = await store.readProjectionEntriesAsync(
+ 				selectProjectionEntries(path, options.entries),
+@@ -1660,7 +1965,7 @@ export class SessionManager {
+ 			);
+ 			signal?.throwIfAborted();
+ 			if (store !== this.store || leaf !== this.leafId) return this.buildSessionProjection(options);
+-			return projectContextEntries(entries, getSessionContextSettings(path));
++			return projectContextEntries(entries, getSessionContextSettings(path, seed));
+ 		} catch (error) {
+ 			signal?.throwIfAborted();
+ 			// A concurrent rewrite/reload must not publish a torn set of locations.
+@@ -1705,10 +2010,10 @@ export class SessionManager {
+ 	/** @internal Prepare the context once for CLI model selection and SDK creation. */
+ 	prepareSessionRestore(includeDisplay: boolean): boolean {
+ 		this.discardPreparedRestore();
+-		const path = this.getBranchMetadata();
++		const { path, seed } = this.getActiveWindowBranch();
+ 		const display = includeDisplay ? new Map<string, SessionEntry>() : undefined;
+ 		const messages = this.readContextMessages(path, "all", display);
+-		this.restoreContext = { ...getSessionContextSettings(path), messages };
++		this.restoreContext = { ...getSessionContextSettings(path, seed), messages };
+ 		this.restoreDisplay = display;
+ 		return messages.length > 0;
+ 	}
+@@ -1724,7 +2029,7 @@ export class SessionManager {
+ 	consumeInitialDisplayEntries(hasCustomRenderer?: (customType: string) => boolean): SessionEntry[] {
+ 		const display = this.restoreDisplay;
+ 		this.restoreDisplay = undefined;
+-		const path = this.getBranchMetadata();
++		const { path } = this.getActiveWindowBranch();
+ 		const context = selectContextEntries(path);
+ 		const selected = hasCustomRenderer
+ 			? context.filter((entry) => entry.type !== "custom" || hasCustomRenderer(entry.customType))
+@@ -1735,7 +2040,7 @@ export class SessionManager {
+ 			path,
+ 		);
+ 		let next = 0;
+-		return selected.map((entry) => display.get(entry.id) ?? missing[next++]);
++		return selected.map((entry) => display.get(entry.id) ?? missing[next++]!);
+ 	}
+ 
+ 	/** @internal Release unconsumed startup data before changing the branch or leaving the UI path. */
+@@ -1745,8 +2050,8 @@ export class SessionManager {
+ 	}
+ 
+ 	buildSessionContext(): SessionContext {
+-		const path = this.getBranchMetadata();
+-		return { ...getSessionContextSettings(path), messages: this.readContextMessages(path, "all") };
++		const { path, seed } = this.getActiveWindowBranch();
++		return { ...getSessionContextSettings(path, seed), messages: this.readContextMessages(path, "all") };
+ 	}
+ 
+ 	/**
+diff --git a/packages/coding-agent/test/session-binary-index.test.ts b/packages/coding-agent/test/session-binary-index.test.ts
+new file mode 100644
+index 000000000..f420c2584
+--- /dev/null
++++ b/packages/coding-agent/test/session-binary-index.test.ts
+@@ -0,0 +1,828 @@
++import {
++	appendFileSync,
++	existsSync,
++	mkdirSync,
++	mkdtempSync,
++	readdirSync,
++	readFileSync,
++	rmSync,
++	writeFileSync,
++} from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { crc32 } from "node:zlib";
++import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { AgentSession } from "../src/core/agent-session.ts";
++import { setNativeHostExtensionMode } from "../src/core/extensions/loader.ts";
++import {
++	BinarySessionIndex,
++	binaryIndexCachePath,
++	canonicalBinaryIndexKey,
++	HFLAG_HAS_SPARSE_SPECIAL,
++	HFLAG_HAS_THINKING_ENTRY,
++	SFLAG_ON_ACTIVE_BRANCH,
++	SPARSE_KIND_COMPACTION,
++	SPARSE_KIND_CUSTOM,
++	SPARSE_KIND_MODEL_CHANGE,
++	SPARSE_KIND_SYSTEM_MSG,
++	SPARSE_KIND_THINKING_LEVEL_CHANGE,
++} from "../src/core/session-binary-index.ts";
++import { SessionManager } from "../src/core/session-manager.ts";
++import type { Usage } from "@earendil-works/pi-ai/compat";
++
++const NO_IDX = 0xffffffff;
++const RFLAG_FROM_HOOK = 1 << 4;
++const RFLAG_HAS_USAGE = 1 << 5;
++const RFLAG_THINKING_SHIFT = 7;
++const RFLAG_STOP_REASON_SHIFT = 10;
++
++const ETYPE_CODE: Record<string, number> = {
++	message: 1,
++	thinking_level_change: 2,
++	model_change: 3,
++	usage: 4,
++	compaction: 5,
++	branch_summary: 6,
++	custom: 7,
++	custom_message: 8,
++	context_edit: 9,
++	label: 10,
++	session_info: 11,
++};
++
++const ROLE_CODE: Record<string, number> = {
++	user: 1,
++	assistant: 2,
++	toolResult: 3,
++	system: 4,
++	bashExecution: 5,
++	custom: 6,
++};
++
++const THINKING_CODE: Record<string, number> = {
++	off: 0,
++	minimal: 1,
++	low: 2,
++	medium: 3,
++	high: 4,
++	xhigh: 5,
++	max: 6,
++};
++
++const STOP_CODE: Record<string, number> = {
++	stop: 1,
++	length: 2,
++	toolUse: 3,
++	error: 4,
++	aborted: 5,
++};
++
++function fnv1aFmix32(buf: Buffer): number {
++	let h = 0x811c9dc5;
++	for (let i = 0; i < buf.length; i++) {
++		h ^= buf[i]!;
++		h = Math.imul(h, 0x01000193);
++	}
++	h ^= h >>> 16;
++	h = Math.imul(h, 0x85ebca6b);
++	h ^= h >>> 13;
++	h = Math.imul(h, 0xc2b2ae35);
++	h ^= h >>> 16;
++	return h >>> 0;
++}
++
++function align8(n: number): number {
++	return (n + 7) & ~7;
++}
++
++function mkUsage(inp: number, out: number, cr: number, cw: number, costTotal: number): Usage {
++	return {
++		input: inp,
++		output: out,
++		cacheRead: cr,
++		cacheWrite: cw,
++		totalTokens: inp + out + cr + cw,
++		cost: {
++			input: costTotal * 0.4,
++			output: costTotal * 0.6,
++			cacheRead: 0,
++			cacheWrite: 0,
++			total: costTotal,
++		},
++	};
++}
++
++/** Pure-TS writer producing a bit-exact MTSX v1.1 index for test fixtures. */
++function buildMtsxV11(jsonlPath: string, idxPath: string, entries: Array<Record<string, any>>): void {
++	const rawLines = entries.map((e) => JSON.stringify(e));
++	const content = `${rawLines.join("\n")}\n`;
++	writeFileSync(jsonlPath, content, "utf8");
++	const fileBuf = Buffer.from(content, "utf8");
++	const indexedBytes = fileBuf.length;
++
++	const headerRaw = rawLines[0]!;
++	const entryLines: Array<{ obj: Record<string, any>; offset: number; len: number }> = [];
++	let off = Buffer.byteLength(headerRaw, "utf8") + 1;
++	for (let i = 1; i < entries.length; i++) {
++		const len = Buffer.byteLength(rawLines[i]!, "utf8");
++		entryLines.push({ obj: entries[i]!, offset: off, len });
++		off += len + 1;
++	}
++
++	const count = entryLines.length;
++	const idToIdx = new Map<string, number>();
++	for (let i = 0; i < count; i++) idToIdx.set(entryLines[i]!.obj.id, i);
++
++	const poolChunks: Buffer[] = [];
++	let poolLen = 0;
++	const addStr = (s: string): { off: number; len: number } => {
++		const b = Buffer.from(s, "utf8");
++		const start = poolLen;
++		poolChunks.push(b);
++		poolLen += b.length;
++		return { off: start, len: b.length };
++	};
++
++	const internMap = new Map<string, number>();
++	const internList: Array<{ off: number; len: number }> = [{ off: 0, len: 0 }];
++	const intern = (s: string): number => {
++		const ex = internMap.get(s);
++		if (ex !== undefined) return ex;
++		const id = internList.length;
++		internMap.set(s, id);
++		internList.push(addStr(s));
++		return id;
++	};
++
++	const sessionHeaderSpan = addStr(headerRaw);
++	let sessionNameSpan = { off: 0, len: 0 };
++
++	// Determine active branch set (from last entry to root)
++	const leafIdx = count > 0 ? count - 1 : NO_IDX;
++	const activeBranchSet = new Set<number>();
++	const activeBranchOrder: number[] = [];
++	let cur = leafIdx;
++	while (cur !== NO_IDX) {
++		activeBranchSet.add(cur);
++		activeBranchOrder.push(cur);
++		const pid = entryLines[cur]!.obj.parentId;
++		cur = pid && idToIdx.has(pid) ? idToIdx.get(pid)! : NO_IDX;
++	}
++	activeBranchOrder.reverse();
++
++	// Latest compaction on active branch
++	let latestCompactionIdx = NO_IDX;
++	let hotTailStartIdx = 0;
++	for (let i = activeBranchOrder.length - 1; i >= 0; i--) {
++		const idx = activeBranchOrder[i]!;
++		if (entryLines[idx]!.obj.type === "compaction") {
++			latestCompactionIdx = idx;
++			const fk = entryLines[idx]!.obj.firstKeptEntryId;
++			hotTailStartIdx = fk && idToIdx.has(fk) ? idToIdx.get(fk)! : idx;
++			break;
++		}
++	}
++
++	let activeModelInternId = 0;
++	let activeThinkingLevel = 0;
++	let hasThinkingOnActive = false;
++	for (const idx of activeBranchOrder) {
++		const obj = entryLines[idx]!.obj;
++		if (obj.type === "thinking_level_change") {
++			hasThinkingOnActive = true;
++			activeThinkingLevel = THINKING_CODE[obj.thinkingLevel] ?? 0;
++		} else if (obj.type === "model_change") {
++			activeModelInternId = intern(`${obj.provider}\0${obj.modelId}`);
++		} else if (obj.type === "message" && obj.message.role === "assistant") {
++			activeModelInternId = intern(`${obj.message.provider}\0${obj.message.model}`);
++		}
++	}
++
++	const recordsBuf = Buffer.alloc(count * 64);
++	const rdv = new DataView(recordsBuf.buffer, recordsBuf.byteOffset, recordsBuf.byteLength);
++	const labelsByTarget = new Map<number, { labelIdx: number; span: { off: number; len: number } }>();
++	const sparseSlots: Array<{ recordIdx: number; kind: number; flags: number; internId: number }> = [];
++
++	const rollup = {
++		toolCalls: 0,
++		userMessages: 0,
++		assistantMessages: 0,
++		toolResults: 0,
++		totalMessages: 0,
++		input: 0,
++		output: 0,
++		cacheRead: 0,
++		cacheWrite: 0,
++		cost: 0,
++	};
++	const preTailRollup = { ...rollup };
++	let hasPreTailConversation = false;
++
++	const addUsage = (target: typeof rollup, u: Usage | undefined) => {
++		if (!u) return;
++		target.input += u.input;
++		target.output += u.output;
++		target.cacheRead += u.cacheRead;
++		target.cacheWrite += u.cacheWrite;
++		target.cost += u.cost.total;
++	};
++
++	for (let i = 0; i < count; i++) {
++		const { obj, offset, len } = entryLines[i]!;
++		const base = i * 64;
++		const idSpan = addStr(obj.id);
++		const parentIdx = obj.parentId && idToIdx.has(obj.parentId) ? idToIdx.get(obj.parentId)! : NO_IDX;
++		const tsMs = Date.parse(obj.timestamp);
++		const etype = ETYPE_CODE[obj.type] ?? 0;
++		const onActive = activeBranchSet.has(i) ? SFLAG_ON_ACTIVE_BRANCH : 0;
++		const inPre = i < hotTailStartIdx;
++
++		let role = 0;
++		let flags = 0;
++		let aux0 = 0;
++		let aux1 = 0;
++		let aux2 = 0;
++		let aux3 = 0;
++		let internId = 0;
++		let toolCallCount = 0;
++
++		if (obj.type === "message") {
++			role = ROLE_CODE[obj.message.role] ?? 7;
++			rollup.totalMessages++;
++			if (inPre) preTailRollup.totalMessages++;
++			if (obj.message.role === "user") {
++				rollup.userMessages++;
++				if (inPre) {
++					preTailRollup.userMessages++;
++					hasPreTailConversation = true;
++				}
++			} else if (obj.message.role === "assistant") {
++				rollup.assistantMessages++;
++				if (inPre) {
++					preTailRollup.assistantMessages++;
++					hasPreTailConversation = true;
++				}
++				internId = intern(`${obj.message.provider}\0${obj.message.model}`);
++				const stop = STOP_CODE[obj.message.stopReason] ?? 0;
++				flags |= stop << RFLAG_STOP_REASON_SHIFT;
++				if (Array.isArray(obj.message.content)) {
++					toolCallCount = obj.message.content.filter((b: any) => b.type === "toolCall").length;
++				}
++				rollup.toolCalls += toolCallCount;
++				if (inPre) preTailRollup.toolCalls += toolCallCount;
++				if (obj.message.usage) {
++					flags |= RFLAG_HAS_USAGE;
++					aux0 = obj.message.usage.input;
++					aux1 = obj.message.usage.output;
++					aux2 = obj.message.usage.cacheRead;
++					aux3 = obj.message.usage.cacheWrite;
++					addUsage(rollup, obj.message.usage);
++					if (inPre) addUsage(preTailRollup, obj.message.usage);
++				}
++			} else if (obj.message.role === "toolResult") {
++				rollup.toolResults++;
++				if (inPre) preTailRollup.toolResults++;
++				if (obj.message.usage) {
++					flags |= RFLAG_HAS_USAGE;
++					addUsage(rollup, obj.message.usage);
++					if (inPre) addUsage(preTailRollup, obj.message.usage);
++				}
++			} else if (obj.message.role === "system") {
++				sparseSlots.push({ recordIdx: i, kind: SPARSE_KIND_SYSTEM_MSG, flags: onActive, internId: 0 });
++			}
++		} else if (obj.type === "usage") {
++			flags |= RFLAG_HAS_USAGE;
++			addUsage(rollup, obj.usage);
++			if (inPre) addUsage(preTailRollup, obj.usage);
++		} else if (obj.type === "thinking_level_change") {
++			const tc = THINKING_CODE[obj.thinkingLevel] ?? 0;
++			flags |= tc << RFLAG_THINKING_SHIFT;
++			sparseSlots.push({ recordIdx: i, kind: SPARSE_KIND_THINKING_LEVEL_CHANGE, flags: onActive, internId: 0 });
++		} else if (obj.type === "model_change") {
++			internId = intern(`${obj.provider}\0${obj.modelId}`);
++			sparseSlots.push({ recordIdx: i, kind: SPARSE_KIND_MODEL_CHANGE, flags: onActive, internId });
++		} else if (obj.type === "compaction") {
++			aux0 = idToIdx.get(obj.firstKeptEntryId) ?? NO_IDX;
++			aux1 = obj.tokensBefore ?? 0;
++			if (obj.fromHook) flags |= RFLAG_FROM_HOOK;
++			if (obj.usage) {
++				flags |= RFLAG_HAS_USAGE;
++				addUsage(rollup, obj.usage);
++				if (inPre) addUsage(preTailRollup, obj.usage);
++			}
++			sparseSlots.push({ recordIdx: i, kind: SPARSE_KIND_COMPACTION, flags: onActive, internId: 0 });
++		} else if (obj.type === "branch_summary") {
++			aux0 = idToIdx.get(obj.fromId) ?? NO_IDX;
++			if (obj.fromHook) flags |= RFLAG_FROM_HOOK;
++			if (obj.usage) {
++				flags |= RFLAG_HAS_USAGE;
++				addUsage(rollup, obj.usage);
++				if (inPre) addUsage(preTailRollup, obj.usage);
++			}
++		} else if (obj.type === "custom") {
++			internId = intern(obj.customType);
++			sparseSlots.push({ recordIdx: i, kind: SPARSE_KIND_CUSTOM, flags: onActive, internId });
++		} else if (obj.type === "label") {
++			const tIdx = idToIdx.get(obj.targetId) ?? NO_IDX;
++			aux0 = tIdx;
++			if (obj.label) {
++				const span = addStr(obj.label);
++				aux1 = span.off;
++				aux2 = span.len;
++				if (tIdx !== NO_IDX) labelsByTarget.set(tIdx, { labelIdx: i, span });
++			} else if (tIdx !== NO_IDX) {
++				labelsByTarget.delete(tIdx);
++			}
++		} else if (obj.type === "session_info") {
++			sessionNameSpan = addStr(obj.name ?? "");
++			aux1 = sessionNameSpan.off;
++			aux2 = sessionNameSpan.len;
++		}
++
++		rdv.setBigUint64(base + 0, BigInt(offset), true);
++		rdv.setUint32(base + 8, len, true);
++		rdv.setUint32(base + 12, parentIdx, true);
++		rdv.setUint32(base + 16, NO_IDX, true);
++		rdv.setUint32(base + 20, NO_IDX, true);
++		rdv.setBigInt64(base + 24, BigInt(tsMs), true);
++		rdv.setUint32(base + 32, idSpan.off, true);
++		rdv.setUint16(base + 36, idSpan.len, true);
++		rdv.setUint16(base + 38, 0, true);
++		rdv.setUint8(base + 40, etype);
++		rdv.setUint8(base + 41, role);
++		rdv.setUint16(base + 42, flags, true);
++		rdv.setUint32(base + 44, aux0, true);
++		rdv.setUint32(base + 48, aux1, true);
++		rdv.setUint32(base + 52, aux2, true);
++		rdv.setUint32(base + 56, aux3, true);
++		rdv.setUint16(base + 60, internId, true);
++		rdv.setUint16(base + 62, toolCallCount, true);
++	}
++
++	// Open-addressing HashSlot table
++	let hashCap = 16;
++	while (hashCap < count * 2) hashCap <<= 1;
++	const hashBuf = Buffer.alloc(hashCap * 8);
++	const hdv = new DataView(hashBuf.buffer, hashBuf.byteOffset, hashBuf.byteLength);
++	for (let i = 0; i < hashCap; i++) hdv.setUint32(i * 8 + 4, NO_IDX, true);
++	for (let i = 0; i < count; i++) {
++		const h = fnv1aFmix32(Buffer.from(entryLines[i]!.obj.id, "utf8"));
++		let pos = h & (hashCap - 1);
++		while (hdv.getUint32(pos * 8 + 4, true) !== NO_IDX) pos = (pos + 1) & (hashCap - 1);
++		hdv.setUint32(pos * 8, h, true);
++		hdv.setUint32(pos * 8 + 4, i, true);
++	}
++
++	const internBuf = Buffer.alloc(internList.length * 8);
++	const idv = new DataView(internBuf.buffer, internBuf.byteOffset, internBuf.byteLength);
++	for (let i = 0; i < internList.length; i++) {
++		idv.setUint32(i * 8, internList[i]!.off, true);
++		idv.setUint32(i * 8 + 4, internList[i]!.len, true);
++	}
++
++	const labelArr = [...labelsByTarget.entries()];
++	const labelBuf = Buffer.alloc(labelArr.length * 16);
++	const ldv = new DataView(labelBuf.buffer, labelBuf.byteOffset, labelBuf.byteLength);
++	for (let i = 0; i < labelArr.length; i++) {
++		const [tIdx, info] = labelArr[i]!;
++		ldv.setUint32(i * 16, tIdx, true);
++		ldv.setUint32(i * 16 + 4, info.labelIdx, true);
++		ldv.setUint32(i * 16 + 8, info.span.off, true);
++		ldv.setUint32(i * 16 + 12, info.span.len, true);
++	}
++
++	const sparseBuf = Buffer.alloc(sparseSlots.length * 8);
++	const sdv = new DataView(sparseBuf.buffer, sparseBuf.byteOffset, sparseBuf.byteLength);
++	for (let i = 0; i < sparseSlots.length; i++) {
++		const s = sparseSlots[i]!;
++		sdv.setUint32(i * 8, s.recordIdx, true);
++		sdv.setUint8(i * 8 + 4, s.kind);
++		sdv.setUint8(i * 8 + 5, s.flags);
++		sdv.setUint16(i * 8 + 6, s.internId, true);
++	}
++
++	const poolBuf = Buffer.concat(poolChunks);
++
++	const recordsOffset = 320;
++	const hashOffset = align8(recordsOffset + recordsBuf.length);
++	const internOffset = align8(hashOffset + hashBuf.length);
++	const labelOffset = align8(internOffset + internBuf.length);
++	const sparseOffset = align8(labelOffset + labelBuf.length);
++	const stringPoolOffset = align8(sparseOffset + sparseBuf.length);
++	const totalLen = stringPoolOffset + poolBuf.length;
++
++	const sampleLen = Math.min(4096, indexedBytes);
++	const headCrc = crc32(fileBuf.subarray(0, sampleLen)) >>> 0;
++	const midOff = Math.floor((indexedBytes - sampleLen) / 2);
++	const midCrc = crc32(fileBuf.subarray(midOff, midOff + sampleLen)) >>> 0;
++	const tailCrc = crc32(fileBuf.subarray(indexedBytes - sampleLen, indexedBytes)) >>> 0;
++
++	const out = Buffer.alloc(totalLen);
++	const dv = new DataView(out.buffer, out.byteOffset, 320);
++	dv.setUint32(0, 0x5853544d, true);
++	dv.setUint16(4, 1, true);
++	dv.setUint16(6, 320, true);
++	dv.setUint16(8, 64, true);
++	const hflags = HFLAG_HAS_SPARSE_SPECIAL | (hasThinkingOnActive ? HFLAG_HAS_THINKING_ENTRY : 0);
++	dv.setUint16(10, hflags, true);
++	dv.setUint32(12, count, true);
++	dv.setBigUint64(16, BigInt(indexedBytes), true);
++	dv.setUint32(32, headCrc, true);
++	dv.setUint32(36, midCrc, true);
++	dv.setUint32(40, tailCrc, true);
++	dv.setBigUint64(48, BigInt(recordsOffset), true);
++	dv.setBigUint64(56, BigInt(hashOffset), true);
++	dv.setUint32(64, hashCap, true);
++	dv.setUint32(68, internList.length, true);
++	dv.setBigUint64(72, BigInt(internOffset), true);
++	dv.setBigUint64(80, BigInt(labelOffset), true);
++	dv.setUint32(88, labelArr.length, true);
++	dv.setUint32(92, poolBuf.length, true);
++	dv.setBigUint64(96, BigInt(stringPoolOffset), true);
++	dv.setUint32(104, 0, true);
++	dv.setUint32(108, leafIdx, true);
++	dv.setUint32(112, latestCompactionIdx, true);
++	dv.setUint32(116, hotTailStartIdx, true);
++	dv.setUint32(120, count - hotTailStartIdx, true);
++	dv.setUint32(136, sessionHeaderSpan.off, true);
++	dv.setUint32(140, sessionHeaderSpan.len, true);
++	dv.setUint32(144, sessionNameSpan.off, true);
++	dv.setUint32(148, sessionNameSpan.len, true);
++	dv.setUint16(152, activeModelInternId, true);
++	dv.setUint8(154, activeThinkingLevel);
++	dv.setUint8(155, hasPreTailConversation ? 1 : 0);
++	dv.setUint32(156, rollup.toolCalls, true);
++	dv.setUint32(160, rollup.userMessages, true);
++	dv.setUint32(164, rollup.assistantMessages, true);
++	dv.setUint32(168, rollup.toolResults, true);
++	dv.setUint32(172, rollup.totalMessages, true);
++	dv.setBigUint64(176, BigInt(rollup.input), true);
++	dv.setBigUint64(184, BigInt(rollup.output), true);
++	dv.setBigUint64(192, BigInt(rollup.cacheRead), true);
++	dv.setBigUint64(200, BigInt(rollup.cacheWrite), true);
++	dv.setFloat64(208, rollup.cost, true);
++	dv.setBigUint64(216, BigInt(preTailRollup.input), true);
++	dv.setBigUint64(224, BigInt(preTailRollup.output), true);
++	dv.setBigUint64(232, BigInt(preTailRollup.cacheRead), true);
++	dv.setBigUint64(240, BigInt(preTailRollup.cacheWrite), true);
++	dv.setFloat64(248, preTailRollup.cost, true);
++	dv.setUint32(256, preTailRollup.userMessages, true);
++	dv.setUint32(260, preTailRollup.assistantMessages, true);
++	dv.setUint32(264, preTailRollup.toolResults, true);
++	dv.setUint32(268, preTailRollup.totalMessages, true);
++	dv.setUint32(272, preTailRollup.toolCalls, true);
++	dv.setUint32(276, activeBranchOrder.length, true);
++	dv.setBigUint64(280, BigInt(sparseOffset), true);
++	dv.setUint32(288, sparseSlots.length, true);
++	dv.setUint16(292, 1, true);
++
++	const c1 = crc32(out.subarray(0, 44));
++	const hdrCrc = crc32(out.subarray(48, 320), c1) >>> 0;
++	dv.setUint32(44, hdrCrc, true);
++
++	recordsBuf.copy(out, recordsOffset);
++	hashBuf.copy(out, hashOffset);
++	internBuf.copy(out, internOffset);
++	labelBuf.copy(out, labelOffset);
++	sparseBuf.copy(out, sparseOffset);
++	poolBuf.copy(out, stringPoolOffset);
++
++	mkdirSync(join(idxPath, ".."), { recursive: true });
++	writeFileSync(idxPath, out);
++}
++
++describe("MTSX v1.1 BinarySessionIndex & Hot-Tail SessionEntryStore", () => {
++	let tempDir: string;
++	const origAgentDir = process.env.PI_CODING_AGENT_DIR;
++	const origIdxPath = process.env.METIS_SESSION_IDX_PATH;
++	const origDisable = process.env.METIS_DISABLE_BINARY_IDX;
++
++	beforeEach(() => {
++		tempDir = mkdtempSync(join(tmpdir(), "pi-mtsx-v11-"));
++		setNativeHostExtensionMode(true);
++		delete process.env.METIS_SESSION_IDX_PATH;
++		delete process.env.METIS_DISABLE_BINARY_IDX;
++	});
++
++	afterEach(() => {
++		setNativeHostExtensionMode(false);
++		if (origAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
++		else process.env.PI_CODING_AGENT_DIR = origAgentDir;
++		if (origIdxPath === undefined) delete process.env.METIS_SESSION_IDX_PATH;
++		else process.env.METIS_SESSION_IDX_PATH = origIdxPath;
++		if (origDisable === undefined) delete process.env.METIS_DISABLE_BINARY_IDX;
++		else process.env.METIS_DISABLE_BINARY_IDX = origDisable;
++		rmSync(tempDir, { recursive: true, force: true });
++	});
++
++	it("canonicalizes Windows extended paths and preserves POSIX paths", () => {
++		expect(canonicalBinaryIndexKey("\\\\?\\C:\\Users\\Alice/Session.JSONL", "win32")).toBe(
++			"c:\\users\\alice\\session.jsonl",
++		);
++		expect(canonicalBinaryIndexKey("\\\\?\\UNC\\Server\\Share/Dir/A.jsonl", "win32")).toBe(
++			"\\\\server\\share\\dir\\a.jsonl",
++		);
++		const existing = join(tempDir, "CaseSensitive.jsonl");
++		writeFileSync(existing, "", "utf8");
++		expect(canonicalBinaryIndexKey(existing, "linux").endsWith("CaseSensitive.jsonl")).toBe(true);
++	});
++
++	it("matches full-load stats, SparseSlot lookups, post-index delta, and full materialization", () => {
++		const agentBase = join(tempDir, "agent-base");
++		const agentHot = join(tempDir, "agent-hot");
++		mkdirSync(agentBase, { recursive: true });
++		mkdirSync(agentHot, { recursive: true });
++
++		const jsonl = join(tempDir, "paid-compacted.jsonl");
++		const entries: Array<Record<string, any>> = [
++			{ type: "session", version: 3, id: "paid-v11", timestamp: "2026-11-01T00:00:00.000Z", cwd: tempDir },
++			{
++				type: "message",
++				id: "sys1",
++				parentId: null,
++				timestamp: "2026-11-01T00:00:00.500Z",
++				message: { role: "system", content: "initial sys", timestamp: 500 },
++			},
++			{
++				type: "thinking_level_change",
++				id: "th1",
++				parentId: "sys1",
++				timestamp: "2026-11-01T00:00:00.700Z",
++				thinkingLevel: "high",
++			},
++			{
++				type: "model_change",
++				id: "mc1",
++				parentId: "th1",
++				timestamp: "2026-11-01T00:00:00.800Z",
++				provider: "anthropic",
++				modelId: "claude-sonnet-4",
++			},
++			{
++				type: "custom",
++				id: "cust1",
++				parentId: "mc1",
++				timestamp: "2026-11-01T00:00:00.900Z",
++				customType: "metis-state",
++				data: { k: 1 },
++			},
++			{
++				type: "message",
++				id: "u1",
++				parentId: "cust1",
++				timestamp: "2026-11-01T00:00:01.000Z",
++				message: { role: "user", content: "pre-tail user", timestamp: 1000 },
++			},
++			{
++				type: "message",
++				id: "a1",
++				parentId: "u1",
++				timestamp: "2026-11-01T00:00:02.000Z",
++				message: {
++					role: "assistant",
++					content: [{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "ls" } }],
++					provider: "anthropic",
++					model: "claude-sonnet-4",
++					stopReason: "toolUse",
++					usage: mkUsage(1000, 200, 500, 100, 0.0123),
++				},
++			},
++			{
++				type: "message",
++				id: "tr1",
++				parentId: "a1",
++				timestamp: "2026-11-01T00:00:03.000Z",
++				message: {
++					role: "toolResult",
++					toolCallId: "c1",
++					toolName: "bash",
++					isError: false,
++					content: [{ type: "text", text: "ok" }],
++					usage: mkUsage(50, 10, 0, 0, 0.0011),
++				},
++			},
++			{
++				type: "usage",
++				id: "usg-pre",
++				parentId: "tr1",
++				timestamp: "2026-11-01T00:00:04.000Z",
++				kind: "web_search",
++				provider: "anthropic",
++				model: "claude-haiku",
++				usage: mkUsage(300, 40, 20, 0, 0.0045),
++			},
++			{
++				type: "branch_summary",
++				id: "bs1",
++				parentId: "usg-pre",
++				timestamp: "2026-11-01T00:00:05.000Z",
++				fromId: "a1",
++				summary: "branch sum",
++				usage: mkUsage(400, 80, 10, 5, 0.0022),
++				fromHook: false,
++			},
++			{
++				type: "message",
++				id: "u2",
++				parentId: "bs1",
++				timestamp: "2026-11-01T00:00:06.000Z",
++				message: { role: "user", content: "kept user", timestamp: 6000 },
++			},
++			{
++				type: "compaction",
++				id: "cmp1",
++				parentId: "u2",
++				timestamp: "2026-11-01T00:00:07.000Z",
++				summary: "compacted summary",
++				firstKeptEntryId: "u2",
++				tokensBefore: 50000,
++				usage: mkUsage(600, 120, 30, 15, 0.0033),
++				fromHook: true,
++			},
++			{
++				type: "message",
++				id: "a2",
++				parentId: "cmp1",
++				timestamp: "2026-11-01T00:00:08.000Z",
++				message: {
++					role: "assistant",
++					content: [
++						{ type: "text", text: "hot tail reply" },
++						{ type: "toolCall", id: "c2", name: "read", arguments: {} },
++					],
++					provider: "anthropic",
++					model: "claude-sonnet-4",
++					stopReason: "toolUse",
++					usage: mkUsage(2000, 500, 800, 200, 0.025),
++				},
++			},
++			{
++				type: "message",
++				id: "tr2",
++				parentId: "a2",
++				timestamp: "2026-11-01T00:00:09.000Z",
++				message: {
++					role: "toolResult",
++					toolCallId: "c2",
++					toolName: "read",
++					isError: false,
++					content: [{ type: "text", text: "data" }],
++					usage: mkUsage(80, 20, 0, 0, 0.0017),
++				},
++			},
++			{
++				type: "usage",
++				id: "usg-hot",
++				parentId: "tr2",
++				timestamp: "2026-11-01T00:00:10.000Z",
++				kind: "condense",
++				provider: "anthropic",
++				model: "claude-haiku",
++				usage: mkUsage(700, 90, 40, 10, 0.0067),
++			},
++		];
++
++		process.env.PI_CODING_AGENT_DIR = agentHot;
++		writeFileSync(jsonl, "", "utf8");
++		const idxPath = binaryIndexCachePath(jsonl);
++		buildMtsxV11(jsonl, idxPath, entries);
++
++		// Append 2 paid entries AFTER .idx build to exercise post-index delta!
++		const postLines = [
++			{
++				type: "message",
++				id: "a3-post",
++				parentId: "usg-hot",
++				timestamp: "2026-11-01T00:00:11.000Z",
++				message: {
++					role: "assistant",
++					content: [{ type: "text", text: "post-idx reply" }],
++					provider: "anthropic",
++					model: "claude-sonnet-4",
++					stopReason: "stop",
++					usage: mkUsage(900, 150, 100, 50, 0.0111),
++				},
++			},
++			{
++				type: "usage",
++				id: "usg-post",
++				parentId: "a3-post",
++				timestamp: "2026-11-01T00:00:12.000Z",
++				kind: "routing",
++				provider: "anthropic",
++				model: "claude-haiku",
++				usage: mkUsage(110, 30, 0, 0, 0.0009),
++			},
++		];
++		appendFileSync(jsonl, `${postLines.map((o) => JSON.stringify(o)).join("\n")}\n`, "utf8");
++
++		// Baseline (no binary index)
++		process.env.PI_CODING_AGENT_DIR = agentBase;
++		const smBase = SessionManager.open(jsonl);
++		const statsBase = AgentSession.prototype.getSessionStats.call({
++			sessionManager: smBase,
++			sessionFile: jsonl,
++			sessionId: smBase.getSessionId(),
++			getContextUsage: () => undefined,
++		} as any);
++
++		// Hot-tail via MTSX v1.1 at canonical cache path
++		process.env.PI_CODING_AGENT_DIR = agentHot;
++		const smHot = SessionManager.open(jsonl);
++		const statsHot = AgentSession.prototype.getSessionStats.call({
++			sessionManager: smHot,
++			sessionFile: jsonl,
++			sessionId: smHot.getSessionId(),
++			getContextUsage: () => undefined,
++		} as any);
++
++		expect(smHot.isHotTailOnly()).toBe(true);
++		expect(smHot.getEntryCount()).toBe(16);
++		expect((smHot as any).store.preTailCount).toBe(9);
++		expect((smHot as any).store.hotTailSize).toBe(7);
++		expect((smHot as any).store.coldFullMaterializationCount).toBe(0);
++
++		// Exact paid stats parity
++		expect(statsHot.userMessages).toBe(statsBase.userMessages);
++		expect(statsHot.assistantMessages).toBe(statsBase.assistantMessages);
++		expect(statsHot.toolResults).toBe(statsBase.toolResults);
++		expect(statsHot.totalMessages).toBe(statsBase.totalMessages);
++		expect(statsHot.toolCalls).toBe(statsBase.toolCalls);
++		expect(statsHot.tokens).toEqual(statsBase.tokens);
++		expect(Math.abs(statsHot.cost - statsBase.cost)).toBeLessThan(1e-12);
++		expect(statsHot.cost).toBeGreaterThan(0.06);
++
++		// SparseSlot O(1) queries WITHOUT triggering coldFullMaterialization or coldLookup
++		expect(smHot.hasThinkingEntryOnBranch()).toBe(true);
++		expect(smHot.getLatestBranchThinkingLevelEntry()?.thinkingLevel).toBe("high");
++		expect(smHot.getBranchSystemMetadata().map((m) => m.id)).toEqual(["sys1"]);
++		expect(smHot.hasCustomType("metis-state")).toBe(true);
++		expect(smHot.hasCustomType("nonexistent-custom")).toBe(false);
++		expect(smHot.getBranchCustomMetadata("metis-state").map((m) => m.id)).toEqual(["cust1"]);
++		expect(smHot.getBranchCustomMetadata("nonexistent-custom")).toEqual([]);
++		expect(smHot.getLatestBranchModelSelection(() => undefined)).toEqual({
++			provider: "anthropic",
++			modelId: "claude-sonnet-4",
++		});
++		expect((smHot as any).store.coldFullMaterializationCount).toBe(0);
++		expect((smHot as any).store.coldLookupCount).toBe(0);
++
++		// Projection context parity
++		expect(smHot.buildSessionContext()).toEqual(smBase.buildSessionContext());
++		expect((smHot as any).store.coldFullMaterializationCount).toBe(0);
++
++		// persistIndexCache guard: must not write truncated .v1.json sidecar
++		(smHot as any).store.persistIndexCache();
++		const cacheFiles = readdirSync(join(agentHot, "cache", "session-index"));
++		expect(cacheFiles.some((f) => f.endsWith(".v1.json"))).toBe(false);
++
++		// Full history completeness (getEntries, getFileEntries, writeToFile)
++		const hotEntries = smHot.getEntries();
++		const baseEntries = smBase.getEntries();
++		expect(hotEntries.map((e) => e.id)).toEqual(baseEntries.map((e) => e.id));
++
++		const rewritten = join(tempDir, "rewritten.jsonl");
++		(smHot as any).store.writeToFile(rewritten, "w");
++		process.env.PI_CODING_AGENT_DIR = agentBase;
++		const smRewritten = SessionManager.open(rewritten);
++		expect(smRewritten.getEntryCount()).toBe(16);
++		expect(smRewritten.getEntries().map((e) => e.id)).toEqual(baseEntries.map((e) => e.id));
++
++		(smBase as any).store.closeReadFd();
++		(smHot as any).store.closeReadFd();
++		(smRewritten as any).store.closeReadFd();
++	});
++
++	it("falls back cleanly on header CRC mismatch or METIS_DISABLE_BINARY_IDX=1", () => {
++		const agentHot = join(tempDir, "agent-corrupt");
++		mkdirSync(agentHot, { recursive: true });
++		process.env.PI_CODING_AGENT_DIR = agentHot;
++		const jsonl = join(tempDir, "corrupt.jsonl");
++		writeFileSync(jsonl, "", "utf8");
++		const idxPath = binaryIndexCachePath(jsonl);
++		buildMtsxV11(jsonl, idxPath, [
++			{ type: "session", version: 3, id: "c1", timestamp: "2026-11-01T00:00:00.000Z", cwd: tempDir },
++			{
++				type: "message",
++				id: "u1",
++				parentId: null,
++				timestamp: "2026-11-01T00:00:01.000Z",
++				message: { role: "user", content: "hello", timestamp: 1000 },
++			},
++		]);
++
++		process.env.METIS_DISABLE_BINARY_IDX = "1";
++		expect(BinarySessionIndex.open(jsonl)).toBeUndefined();
++		delete process.env.METIS_DISABLE_BINARY_IDX;
++
++		const valid = BinarySessionIndex.open(jsonl);
++		expect(valid).toBeDefined();
++		valid?.close();
++
++		// Flip a byte in the header CRC
++		const raw = existsSync(idxPath) ? Buffer.from(readFileSync(idxPath)) : Buffer.alloc(0);
++		raw[44] = (raw[44]! ^ 0xff) & 0xff;
++		writeFileSync(idxPath, raw);
++		expect(BinarySessionIndex.open(jsonl)).toBeUndefined();
++	});
++});
