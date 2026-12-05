@@ -73,6 +73,7 @@ export {
 	type GoalViewState,
 } from "./goal.ts";
 export {
+	mapPiViewResponse,
 	SUBAGENTS_BRIDGE_ID,
 	SUBAGENTS_RECOVERY_STATUS_KEY,
 	SUBAGENTS_VIEW_ID,

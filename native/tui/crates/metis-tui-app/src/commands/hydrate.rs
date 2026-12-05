@@ -589,9 +589,6 @@ fn apply_session_stats_response(app: &mut AppState, v: &Value) {
 
     app.store.footer_snapshot.session_input_tokens = input;
     app.store.footer_snapshot.session_output_tokens = output;
-    if let Some(pct) = hit_pct {
-        app.store.footer_snapshot.cache_hit_pct = Some(pct);
-    }
     if let Some(c) = cost {
         app.store.footer_snapshot.cost_usd = Some(c);
     }

@@ -40,6 +40,7 @@ import {
 	encodeJsonLine,
 	getNativeBridgeRegistry,
 	isNativeUiMode,
+	mapPiViewResponse,
 	openCondenseSettingsForm,
 	questionFieldId,
 	runNativeQuestionnaire,
@@ -1814,4 +1815,60 @@ test("BtwBridge normalizes text/thinking deltas and filters toolcall_delta; Goal
 	assert.equal(noteRes.handled, true);
 	assert.deepEqual(savedNotes, ["Remember edge case"]);
 	assert.deepEqual(noteRes.result.goal.notes, ["Remember edge case"]);
+
+	const piViewCalls = [];
+	const piViewResponses = [
+		{
+			agent: { id: "ag-pi", name: "inspector", state: "running" },
+			messages: [{ id: "m-1", message: { role: "assistant", content: [{ type: "text", text: "first line" }] } }],
+			next_cursor: 142,
+			has_more: false,
+			session_file: "/tmp/s.jsonl",
+			history_pruned: true,
+		},
+		{
+			agent: { id: "ag-pi", name: "inspector", state: "idle" },
+			messages: [{ id: "m-2", message: { role: "assistant", content: [{ type: "text", text: "second line" }] } }],
+			next_cursor: 284,
+			has_more: false,
+			session_file: "/tmp/s.jsonl",
+			history_pruned: false,
+		},
+		{
+			agent: { id: "ag-pi", name: "inspector", state: "idle" },
+			messages: [],
+			next_cursor: 0,
+			reset: true,
+			has_more: false,
+			session_file: "/tmp/s.jsonl",
+			history_pruned: false,
+		},
+	];
+	const piSubagents = new SubagentsBridge({
+		viewAgent: async (agentId, after) => {
+			piViewCalls.push({ agentId, after });
+			return mapPiViewResponse(piViewResponses.shift());
+		},
+		answerAgent: async () => ({}),
+		interruptAgent: async () => ({}),
+	});
+	registry.register(piSubagents);
+	const firstInspect = await piSubagents.open({ agentId: "ag-pi" });
+	assert.equal(firstInspect.inspection.cursor, 142);
+	assert.equal(firstInspect.inspection.truncated, true);
+	assert.equal(firstInspect.inspection.entries.length, 1);
+	assert.equal(firstInspect.inspection.entries[0].id, "m-1");
+
+	const secondInspect = await piSubagents.inspect("ag-pi", { reset: false });
+	assert.deepEqual(piViewCalls, [
+		{ agentId: "ag-pi", after: undefined },
+		{ agentId: "ag-pi", after: 142 },
+	]);
+	assert.equal(secondInspect.inspection.cursor, 284);
+	assert.equal(secondInspect.inspection.entries.length, 2);
+
+	const resetInspect = await piSubagents.inspect("ag-pi", { reset: false });
+	assert.equal(resetInspect.inspection.cursor, undefined);
+	assert.equal(resetInspect.inspection.entries.length, 0);
+	assert.equal(resetInspect.inspection.truncated, false);
 });

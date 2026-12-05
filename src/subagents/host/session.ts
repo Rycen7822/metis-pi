@@ -24,6 +24,7 @@ import { installSamplingMailbox } from "./sampling.ts";
 import { readHistoryEntries } from "../../session-history.ts";
 import { ensureNativeBridge as ensureRegisteredBridge, isNativeUiMode } from "../../tui-host/metis-bridges/native-hook.ts";
 import {
+  mapPiViewResponse,
   SUBAGENTS_BRIDGE_ID,
   SubagentsBridge,
   type SubagentAttentionNotice,
@@ -130,12 +131,7 @@ export class SubagentSession {
     bridge.setController({
       viewAgent: async (agentId, after, signal) => {
         const res = (await this.client.call("pi_view", { agent_id: agentId, after }, signal)) as Record<string, unknown>;
-        return {
-          cursor: res.cursor ?? res.after,
-          entries: Array.isArray(res.entries) ? res.entries : Array.isArray(res.events) ? res.events : [],
-          agent: res.agent as WidgetAgent | undefined,
-          truncated: res.truncated === true,
-        };
+        return mapPiViewResponse(res);
       },
       listAgents: async () => {
         const snapshot = await this.client.call("subagents_list_agents", {}, undefined, { consume: false });

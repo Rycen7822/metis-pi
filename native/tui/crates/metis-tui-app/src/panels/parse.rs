@@ -502,14 +502,7 @@ fn apply_subagent_inspection(tabs: &mut [SubagentViewerTab], v: &Value, theme: &
     let mut rows = Vec::new();
     if let Some(entries) = insp.get("entries").and_then(Value::as_array) {
         for entry in entries {
-            let line = if let Some(s) = entry.as_str() {
-                s.to_string()
-            } else if let Some(txt) = str_field(entry, &["text", "message", "summary", "content"]) {
-                let role = str_field(entry, &["role", "kind", "type"]).unwrap_or_default();
-                if role.is_empty() { txt } else { format!("{role}: {txt}") }
-            } else {
-                serde_json::to_string(entry).unwrap_or_default()
-            };
+            let line = format_subagent_inspection_entry(entry);
             for sub in line.lines() {
                 rows.push(plain_styled_row(sub, theme));
             }
@@ -530,6 +523,51 @@ fn apply_subagent_inspection(tabs: &mut [SubagentViewerTab], v: &Value, theme: &
     tab.next_cursor = insp
         .get("cursor")
         .and_then(|c| c.as_u64().or_else(|| (!c.is_null()).then_some(1)));
+}
+
+fn format_subagent_inspection_entry(entry: &Value) -> String {
+    if let Some(s) = entry.as_str() {
+        return s.to_string();
+    }
+    if let Some(msg) = entry.get("message").filter(|m| m.is_object()) {
+        let role = str_field(msg, &["role"]).unwrap_or_default();
+        let tool = str_field(msg, &["toolName"]);
+        let prefix = match (role.as_str(), tool.as_deref()) {
+            ("", Some(t)) => t.to_string(),
+            (r, Some(t)) => format!("{r} ({t})"),
+            (r, None) => r.to_string(),
+        };
+        let mut parts = Vec::new();
+        if let Some(s) = msg.get("content").and_then(Value::as_str)
+            && !s.is_empty()
+        {
+            parts.push(s.to_string());
+        } else if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+            for block in arr {
+                if let Some(t) = str_field(block, &["text", "thinking"])
+                    && !t.is_empty()
+                {
+                    parts.push(t);
+                } else if let Some(name) = str_field(block, &["name"]) {
+                    parts.push(format!("[tool: {name}]"));
+                }
+            }
+        }
+        if let Some(err) = str_field(msg, &["errorMessage"])
+            && !err.is_empty()
+        {
+            parts.push(format!("error: {err}"));
+        }
+        let body = parts.join("\n");
+        if !body.is_empty() {
+            return if prefix.is_empty() { body } else { format!("{prefix}: {body}") };
+        }
+    }
+    if let Some(txt) = str_field(entry, &["text", "message", "summary", "content"]) {
+        let role = str_field(entry, &["role", "kind", "type"]).unwrap_or_default();
+        return if role.is_empty() { txt } else { format!("{role}: {txt}") };
+    }
+    serde_json::to_string(entry).unwrap_or_default()
 }
 
 fn extract_subagent_ui_request_ids(v: &Value) -> HashMap<String, SubagentQuestionRef> {

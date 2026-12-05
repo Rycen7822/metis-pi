@@ -930,8 +930,19 @@ impl DocStore {
     }
 
     pub fn mark_live_settled(&mut self) {
+        let mut settled_any = false;
         for entry in &mut self.entries {
-            entry.is_live = false;
+            if entry.is_live {
+                entry.is_live = false;
+                if let Some(rendered) = entry.rendered.take() {
+                    self.cached_bytes = self.cached_bytes.saturating_sub(rendered.accounted_bytes);
+                }
+                settled_any = true;
+            }
+        }
+        if settled_any {
+            self.streaming_md.invalidate();
+            self.streaming_md_key = None;
         }
     }
 
@@ -1165,8 +1176,9 @@ impl DocStore {
         let kitty_graphics = self.kitty_graphics;
         let cell_dims = self.cell_dims;
         for idx in vis_start..vis_end {
+            let entry_is_live = self.entries[idx].is_live;
             if self.entries[idx].rendered.as_ref().is_none_or(|r| {
-                !r.matches(width, tools_expanded, thinking_mode, kitty_graphics, cell_dims)
+                !r.matches(width, tools_expanded, thinking_mode, kitty_graphics, cell_dims, entry_is_live)
             }) {
                 self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_mode);
                 rendered_extra = true;
@@ -1702,8 +1714,9 @@ impl DocStore {
     ) {
         let kitty_graphics = self.kitty_graphics;
         let cell_dims = self.cell_dims;
+        let entry_is_live = self.entries[idx].is_live;
         let needs_render = self.entries[idx].rendered.as_ref().is_none_or(|r| {
-            !r.matches(width, tools_expanded, thinking_mode, kitty_graphics, cell_dims)
+            !r.matches(width, tools_expanded, thinking_mode, kitty_graphics, cell_dims, entry_is_live)
         });
         if !needs_render {
             return;
@@ -1730,6 +1743,7 @@ impl DocStore {
             thinking_mode,
             kitty_graphics,
             cell_dims,
+            entry_is_live,
             rows,
             images,
         );

@@ -50,6 +50,24 @@ export interface SubagentInspectionDelta {
 	agent?: WidgetAgent;
 	status?: string;
 	truncated?: boolean;
+	reset?: boolean;
+}
+
+export function mapPiViewResponse(res: Record<string, unknown>): SubagentInspectionDelta {
+	const entries = Array.isArray(res.messages)
+		? res.messages
+		: Array.isArray(res.entries)
+			? res.entries
+			: Array.isArray(res.events)
+				? res.events
+				: [];
+	return {
+		cursor: res.next_cursor ?? res.cursor ?? res.after,
+		entries,
+		agent: res.agent as WidgetAgent | undefined,
+		truncated: res.history_pruned === true || res.truncated === true,
+		reset: res.reset === true,
+	};
 }
 
 export interface SubagentInspectionState {
@@ -223,8 +241,11 @@ export class SubagentsBridge implements MetisBridge {
 				return this.getState();
 			}
 			const incoming = Array.isArray(delta.entries) ? delta.entries : [];
-			const merged = [...(previous?.entries ?? []), ...incoming];
-			const truncated = Boolean(previous?.truncated || delta.truncated || merged.length > MAX_STREAMED_VIEW_ENTRIES);
+			const didReset = delta.reset === true;
+			const merged = didReset ? [...incoming] : [...(previous?.entries ?? []), ...incoming];
+			const truncated = Boolean(
+				(!didReset && previous?.truncated) || delta.truncated || merged.length > MAX_STREAMED_VIEW_ENTRIES,
+			);
 			const bounded = merged.length > MAX_STREAMED_VIEW_ENTRIES ? merged.slice(-MAX_STREAMED_VIEW_ENTRIES) : merged;
 			if (delta.agent) {
 				const idx = this.agents.findIndex((a) => a.id === delta.agent!.id);
@@ -233,7 +254,7 @@ export class SubagentsBridge implements MetisBridge {
 			}
 			this.inspection = {
 				agentId,
-				cursor: delta.cursor !== undefined ? delta.cursor : after,
+				cursor: didReset ? undefined : (delta.cursor !== undefined ? delta.cursor : after),
 				entries: bounded,
 				truncated,
 				loading: false,

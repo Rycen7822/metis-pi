@@ -205,18 +205,21 @@ pub struct RenderedEntryCache {
     pub thinking_mode: ThinkingDisplayMode,
     pub kitty_graphics: bool,
     pub cell_dims: CellDimensions,
+    pub is_live: bool,
     pub rows: Vec<StyledRow>,
     pub images: Vec<RenderedImagePlacement>,
     pub accounted_bytes: usize,
 }
 
 impl RenderedEntryCache {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         width: u16,
         tools_expanded: bool,
         thinking_mode: ThinkingDisplayMode,
         kitty_graphics: bool,
         cell_dims: CellDimensions,
+        is_live: bool,
         rows: Vec<StyledRow>,
         images: Vec<RenderedImagePlacement>,
     ) -> Self {
@@ -227,6 +230,7 @@ impl RenderedEntryCache {
             thinking_mode,
             kitty_graphics,
             cell_dims,
+            is_live,
             rows,
             images,
             accounted_bytes,
@@ -240,12 +244,14 @@ impl RenderedEntryCache {
         thinking_mode: ThinkingDisplayMode,
         kitty_graphics: bool,
         cell_dims: CellDimensions,
+        is_live: bool,
     ) -> bool {
         self.width == width
             && self.tools_expanded == tools_expanded
             && self.thinking_mode == thinking_mode
             && self.kitty_graphics == kitty_graphics
             && self.cell_dims == cell_dims
+            && self.is_live == is_live
     }
 }
 

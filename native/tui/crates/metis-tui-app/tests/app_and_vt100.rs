@@ -3662,6 +3662,7 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
     assert!(!fetched.contains("\"type\":\"message\""), "must not leak raw JSONL metadata");
 
     let mut app3 = ready_app();
+    app3.store.footer_snapshot.cache_hit_pct = Some(0.0);
     app3.composer.set_text("/session".into());
     let sess_cmds = app3.handle_key_sequence("\r", ctx, now + Duration::from_millis(100));
     assert_eq!(sess_cmds.len(), 1, "/session must issue a single session.stats scan");
@@ -3683,7 +3684,7 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
                 "assistantMessages": 3,
                 "toolCalls": 5,
                 "totalMessages": 11,
-                "tokens": { "input": 12000, "output": 2400, "cacheRead": 8000, "cacheWrite": 1000, "total": 23400 },
+                "tokens": { "input": 9000, "output": 2400, "cacheRead": 10000, "cacheWrite": 1000, "total": 22400 },
                 "cost": 0.145,
                 "contextUsage": { "tokens": 15000, "contextWindow": 200000, "percent": 7.5 }
             })),
@@ -3694,15 +3695,20 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
         assert_eq!(modal.data.turns, 3);
         assert_eq!(modal.data.messages, 11);
         assert_eq!(modal.data.tool_calls, 5);
-        assert_eq!(modal.data.input_tokens, 12_000);
+        assert_eq!(modal.data.input_tokens, 9_000);
         assert_eq!(modal.data.output_tokens, 2_400);
-        assert_eq!(modal.data.cache_read_tokens, 8_000);
+        assert_eq!(modal.data.cache_read_tokens, 10_000);
         assert_eq!(modal.data.cache_write_tokens, 1_000);
         assert!((modal.data.total_cost_usd - 0.145).abs() < 1e-6);
-        assert!(modal.data.cache_hit_pct.is_some());
+        assert!((modal.data.cache_hit_pct.unwrap_or(0.0) - 50.0).abs() < 1e-6);
     } else {
         panic!("expected SessionStats modal open");
     }
+    assert_eq!(
+        app3.store.footer_snapshot.cache_hit_pct,
+        Some(0.0),
+        "cumulative session cache hit rate must not overwrite footer last-request rate"
+    );
     assert_eq!(
         app3.store.footer_snapshot.context_usage.as_ref().and_then(|c| c.tokens),
         Some(15_000)
@@ -3801,4 +3807,101 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
         }),
     ));
     assert!(late_fx.is_empty(), "late BTW deltas after run.settled must be ignored");
+
+    let mut app5 = AppState::new("/repo".into(), false);
+    let _ = app5.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(1),
+        Message::RunStarted(metis_tui_protocol::RunStartedPayload {
+            run_id: "r-mermaid".into(),
+            session_id: "s1".into(),
+            stream_kind: metis_tui_protocol::StreamKind::Main,
+        }),
+    ));
+    let _ = app5.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(2),
+        Message::BlockDelta(metis_tui_protocol::BlockDeltaPayload {
+            run_id: "r-mermaid".into(),
+            live_id: "r-mermaid:msg:1".into(),
+            part_id: "0".into(),
+            block_kind: "text".into(),
+            offset: 0,
+            delta: "```mermaid\ngraph LR\n  Alpha --> Beta\n```\n".into(),
+        }),
+    ));
+    let emitter = DiffEmitter::new(DiffOptions::default());
+    let (_, ansi_live) = app5.render_ansi(None, 100, 30, &emitter);
+    let mut vt_live = vt100::Parser::new(30, 100, 0);
+    vt_live.process(ansi_live.as_bytes());
+    let live_screen = vt_live.screen().contents();
+    assert!(
+        live_screen.contains("graph LR"),
+        "streaming frame should render raw mermaid source before settle; screen=\n{live_screen}"
+    );
+    let bytes_before_settle = app5.store.doc.cached_bytes();
+    let _ = app5.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(3),
+        Message::RunSettled(metis_tui_protocol::RunSettledPayload {
+            run_id: "r-mermaid".into(),
+            aborted: false,
+            will_retry: false,
+            turn_count: 1,
+            message_count: 1,
+            tool_result_count: 0,
+            stop_reason: Some("stop".into()),
+            error: None,
+        }),
+    ));
+    assert!(
+        app5.store.doc.cached_bytes() < bytes_before_settle,
+        "settling live entry must invalidate its rendered cache and decrement cached_bytes"
+    );
+    let (_, ansi_settled) = app5.render_ansi(None, 100, 30, &emitter);
+    let mut vt_settled = vt100::Parser::new(30, 100, 0);
+    vt_settled.process(ansi_settled.as_bytes());
+    let settled_screen = vt_settled.screen().contents();
+    assert!(
+        !settled_screen.contains("graph LR")
+            && settled_screen.contains("Alpha")
+            && settled_screen.contains("Beta"),
+        "settled frame at same dimensions must render completed mermaid diagram; screen=\n{settled_screen}"
+    );
+
+    let _ = app5.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(4),
+        Message::ViewOpen(metis_tui_protocol::ViewOpenPayload {
+            view_id: "agents".into(),
+            kind: metis_tui_protocol::NativeViewKind::Agents,
+            title: "Subagents".into(),
+            generation: 1,
+            state: json!({
+                "agents": [{ "id": "ag-1", "name": "worker", "state": "idle" }],
+                "inspection": {
+                    "agentId": "ag-1",
+                    "cursor": 128,
+                    "truncated": true,
+                    "entries": [
+                        {
+                            "id": "m-1",
+                            "message": {
+                                "role": "assistant",
+                                "content": [{ "type": "text", "text": "Subagent finished check" }]
+                            }
+                        }
+                    ]
+                }
+            }),
+        }),
+    ));
+    let (_, ansi_agents) = app5.render_ansi(None, 100, 30, &emitter);
+    let mut vt_agents = vt100::Parser::new(30, 100, 0);
+    vt_agents.process(ansi_agents.as_bytes());
+    let agents_screen = vt_agents.screen().contents();
+    assert!(
+        agents_screen.contains("assistant: Subagent finished check"),
+        "native subagent viewer must format pi_view messages cleanly; screen=\n{agents_screen}"
+    );
 }
