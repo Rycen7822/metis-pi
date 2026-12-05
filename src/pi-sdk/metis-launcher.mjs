@@ -8,6 +8,8 @@ import { fileURLToPath } from "node:url";
 import { digest } from "./artifact.mjs";
 
 export const METIS_LAUNCHER_MARKER = "metis-managed-launcher-v1";
+export const metisVersion = "0.25.0";
+export const formatMetisVersion = (piVersion) => `metis ${metisVersion} (pi ${piVersion})`;
 const MAX_LAUNCHER_BYTES = 4096;
 
 export const validRelease = (value) =>

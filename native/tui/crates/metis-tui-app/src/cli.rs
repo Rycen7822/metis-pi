@@ -6,7 +6,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -30,6 +30,7 @@ pub enum PassthroughReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliRoute {
+    Version,
     Interactive {
         passthrough_args: Vec<OsString>,
     },
@@ -126,7 +127,10 @@ pub fn classify_cli_args(args: &[OsString], stdin_is_tty: bool, stdout_is_tty: b
                 args: args.to_vec(),
             };
         }
-        if matches!(token, "-h" | "--help" | "-v" | "--version" | "--list-models") {
+        if matches!(token, "-v" | "--version") {
+            return CliRoute::Version;
+        }
+        if matches!(token, "-h" | "--help" | "--list-models") {
             return CliRoute::NonInteractive {
                 reason: PassthroughReason::InfoFlag,
                 args: args.to_vec(),
@@ -396,6 +400,32 @@ pub fn exit_dump_enabled(env: &impl EnvLookup) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
 }
 
+pub fn format_metis_version(metis_version: &str, pi_version: &str) -> String {
+    format!("metis {metis_version} (pi {pi_version})")
+}
+
+pub fn run_version(paired: &PairedCommand) -> Result<i32, CliError> {
+    let output = Command::new(&paired.program)
+        .args(&paired.prefix_args)
+        .arg("--version")
+        .output()
+        .map_err(|source| CliError::ExecFailed {
+            program: paired.program.clone(),
+            source,
+        })?;
+    if !output.status.success() {
+        let _ = io::stderr().write_all(&output.stderr);
+        return Ok(output.status.code().unwrap_or(1));
+    }
+    let pi_version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if pi_version.is_empty() {
+        let _ = io::stderr().write_all(&output.stderr);
+        return Ok(1);
+    }
+    println!("{}", format_metis_version(env!("CARGO_PKG_VERSION"), &pi_version));
+    Ok(0)
+}
+
 /// Execute non-interactive passthrough to the paired Node Pi CLI.
 ///
 /// On Unix, replaces the current process via `exec` (zero wrapper overhead).
@@ -473,8 +503,6 @@ mod tests {
             (&["--agent-dir", "/tmp/a", "auth"], true, true, PassthroughReason::Subcommand),
             (&["-h"], true, true, PassthroughReason::InfoFlag),
             (&["--help"], true, true, PassthroughReason::InfoFlag),
-            (&["-v"], true, true, PassthroughReason::InfoFlag),
-            (&["--version"], true, true, PassthroughReason::InfoFlag),
             (&["--list-models"], true, true, PassthroughReason::InfoFlag),
             (&["--export", "out.html"], true, true, PassthroughReason::ExportFlag),
             (&["--export=out.html"], true, true, PassthroughReason::ExportFlag),
@@ -580,5 +608,18 @@ mod tests {
         assert!(matches!(missing_err, CliError::ExplicitPathNotFound { .. }));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_flag_routes_to_combined_version_formatter() {
+        for (argv, in_tty, out_tty) in [
+            (&["-v"][..], true, true),
+            (&["--version"][..], true, true),
+            (&["--version"][..], false, false),
+            (&["--agent-dir", "/tmp/a", "--version"][..], true, true),
+        ] {
+            assert_eq!(classify_cli_args(&os_vec(argv), in_tty, out_tty), CliRoute::Version);
+        }
+        assert_eq!(format_metis_version("0.25.0", "1.8.0"), "metis 0.25.0 (pi 1.8.0)");
     }
 }

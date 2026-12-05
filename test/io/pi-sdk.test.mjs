@@ -12,11 +12,12 @@ import { promisify } from "node:util";
 import { test } from "node:test";
 import * as tar from "tar";
 import { digest, sdkPackages, sdkRuntimePackages, sdkFiles, sdkPatchCount, sdkVersion, sdkUpstreamCommit } from "../../src/pi-sdk/artifact.mjs";
+import { formatMetisVersion } from "../../src/pi-sdk/metis-launcher.mjs";
 import { filterWindowsSdkProcessList, mockWindowsSdkProcessList } from "../helpers/windows-sdk-process-list.mjs";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const run = promisify(execFile);
-const releaseVersion = sdkVersion, releaseCommit = sdkUpstreamCommit;
+const releaseVersion = sdkVersion, releaseCommit = sdkUpstreamCommit, expectedMetisVersion = formatMetisVersion(releaseVersion);
 const futureVersion = "99.0.0", legacyVersion = "1.7.0", archiveName = `pi-${releaseVersion}.tgz`;
 const managedMarker = { kind: "pi-managed-install", schemaVersion: 1, layout: "releases-v1" };
 
@@ -118,7 +119,7 @@ test("normal SDK install activates all packages together and retains source and 
     assert.ok(hostStat.isFile() && !hostStat.isSymbolicLink(), "metis-tui-host.mjs must be physical");
     assert.equal(
       (await run(installed.metisBin, ["--version"], { env: { ...process.env, METIS_NODE_BIN: process.execPath } })).stdout.trim(),
-      releaseVersion,
+      expectedMetisVersion,
     );
   }
   const again = await h.ensureSDK({ managedRoot: h.managedRoot, runningPackageDir: installed.packageDir });
@@ -465,7 +466,7 @@ test("standalone metis launcher resolves managed release and fails explicitly on
       windowsHide: true,
       env: { ...process.env, PI_MANAGED_INSTALL_ROOT: h.managedRoot, METIS_NODE_BIN: process.execPath },
     });
-    assert.equal(out.stdout.trim(), releaseVersion);
+    assert.equal(out.stdout.trim(), expectedMetisVersion);
     if (process.platform !== "win32") {
       const linkDir = await mkdtemp(path.join(os.tmpdir(), "metis-bin-link-"));
       t.after(() => rm(linkDir, { recursive: true, force: true }));
@@ -475,7 +476,7 @@ test("standalone metis launcher resolves managed release and fails explicitly on
         timeout: 30_000,
         env: { ...process.env, PI_MANAGED_INSTALL_ROOT: h.managedRoot, METIS_NODE_BIN: process.execPath },
       });
-      assert.equal(viaLink.stdout.trim(), releaseVersion);
+      assert.equal(viaLink.stdout.trim(), expectedMetisVersion);
     }
   }
   const winRelease = await h.ensureSDK({ managedRoot: h.managedRoot, platform: "win32", arch: "x64" });
@@ -521,7 +522,7 @@ test("ensureSDK registers physical metis command launchers next to pi entrypoint
       timeout: 30_000,
       env: { ...process.env, PI_MANAGED_INSTALL_ROOT: "", METIS_NODE_BIN: process.execPath },
     });
-    assert.equal(out.stdout.trim(), releaseVersion);
+    assert.equal(out.stdout.trim(), expectedMetisVersion);
   }
 
   await writeFile(publicLauncher, "#!/bin/sh\necho foreign-metis\n");

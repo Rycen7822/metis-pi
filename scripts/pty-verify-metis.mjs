@@ -8,6 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { sdkPatchCount, sdkVersion } from "../src/pi-sdk/artifact.mjs";
 import { ensureSDK } from "../src/pi-sdk/install.mjs";
+import { formatMetisVersion } from "../src/pi-sdk/metis-launcher.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const JOURNEYS = ["J1", "J2", "J3", "J4", "J5"];
@@ -446,7 +447,7 @@ try {
 		const piVer = execFileSync(PI_BIN, ["--version"], { env: cleanEnv, encoding: "utf8" });
 		assert.equal(piVer.trim(), sdkVersion, "classic pi --version must stay untouched");
 		const metisVer = execFileSync(METIS_BIN, ["--version"], { env: cleanEnv, encoding: "utf8" });
-		assert.equal(metisVer.trim(), sdkVersion, "metis --version must passthrough Pi version");
+		assert.equal(metisVer.trim(), formatMetisVersion(sdkVersion), "metis --version must show Metis and Pi versions");
 		assert.ok(!/\x1b/.test(metisVer), `metis --version must emit 0 ANSI bytes: ${JSON.stringify(metisVer)}`);
 
 		const ws = makeWorkspace("J1");

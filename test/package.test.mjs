@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { DefaultPackageManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { temporaryDirectory } from "./helpers/temp-dir.mjs";
 import { sdkVersion } from "../src/pi-sdk/artifact.mjs";
+import { metisVersion } from "../src/pi-sdk/metis-launcher.mjs";
 const sdkArchive = `assets/pi-sdk/pi-${sdkVersion}.tgz`;
 const load = (path) => JSON.parse(readFileSync(new URL(`../${path}`, import.meta.url), "utf8"));
 
@@ -24,6 +25,7 @@ test("theme removes tool backgrounds through the supported palette mechanism", (
 
 test("package exposes extensions, themes and portable skills with their references", async t => {
   const pkg = load("package.json");
+  assert.equal(metisVersion, pkg.version, "metisVersion must stay aligned with package.json");
   const root = fileURLToPath(new URL("..", import.meta.url));
   const manager = new DefaultPackageManager({
     cwd: root, agentDir: temporaryDirectory(t), settingsManager: SettingsManager.inMemory(),

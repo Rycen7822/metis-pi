@@ -9,6 +9,7 @@ import lockfile from "proper-lockfile";
 import * as tar from "tar";
 import { readDistribution, replaceSdkPayload, sdkPackageDir, sdkPackages, sdkRuntimePackages, sdkFiles, verifiedArchive } from "./artifact.mjs";
 import {
+  formatMetisVersion,
   materializeMetisReleaseBin,
   metisReleasePayloadHash,
   releaseMetisBinName,
@@ -180,8 +181,8 @@ export async function ensureSDK({ managedRoot, runningPackageDir, platform = pro
           windowsHide: true,
           env: { ...process.env, METIS_NODE_BIN: process.execPath },
         });
-        if (metisResult.stdout.trim() !== distribution.piVersion) {
-          throw new Error("Standalone metis CLI version passthrough verification failed");
+        if (metisResult.stdout.trim() !== formatMetisVersion(distribution.piVersion)) {
+          throw new Error("Standalone metis CLI version verification failed");
         }
       }
       await writeFile(path.join(candidate, "metis-sdk.json"), JSON.stringify({ schemaVersion: 1,
