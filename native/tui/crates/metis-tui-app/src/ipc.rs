@@ -52,11 +52,10 @@ impl IpcEndpoint {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
             let uid = unsafe { libc::geteuid() };
-            let root = std::env::var_os("XDG_RUNTIME_DIR")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(std::env::temp_dir);
-            let dir = root.join(format!("metis-tui-{uid}"));
+            let filename = format!("host-{pid}-{seq}-{nanos:x}.sock");
+            let xdg = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty());
+            let temp_dir = std::env::temp_dir();
+            let (dir, socket_path) = resolve_unix_socket_path(xdg.as_deref(), &temp_dir, uid, &filename);
             fs::create_dir_all(&dir)?;
             let meta = fs::symlink_metadata(&dir)?;
             if !meta.file_type().is_dir() || meta.uid() != uid {
@@ -66,7 +65,7 @@ impl IpcEndpoint {
                 ));
             }
             fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-            Ok(Self::Unix(dir.join(format!("host-{pid}-{seq}-{nanos:x}.sock"))))
+            Ok(Self::Unix(socket_path))
         }
 
         #[cfg(windows)]
@@ -88,6 +87,37 @@ impl IpcEndpoint {
             let _ = std::fs::remove_file(path);
         }
     }
+}
+
+#[cfg(unix)]
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
+
+#[cfg(unix)]
+fn resolve_unix_socket_path(
+    xdg_runtime: Option<&std::ffi::OsStr>,
+    temp_dir: &std::path::Path,
+    uid: u32,
+    filename: &str,
+) -> (PathBuf, PathBuf) {
+    use std::os::unix::ffi::OsStrExt;
+
+    let subdir = format!("metis-tui-{uid}");
+    let fits = |root: &std::path::Path| -> Option<(PathBuf, PathBuf)> {
+        let dir = root.join(&subdir);
+        let sock = dir.join(filename);
+        (sock.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES).then_some((dir, sock))
+    };
+    if let Some(xdg) = xdg_runtime
+        && let Some(pair) = fits(std::path::Path::new(xdg))
+    {
+        return pair;
+    }
+    if let Some(pair) = fits(temp_dir) {
+        return pair;
+    }
+    let dir = PathBuf::from("/tmp").join(subdir);
+    let sock = dir.join(filename);
+    (dir, sock)
 }
 
 #[derive(Debug, Clone)]
@@ -1043,6 +1073,32 @@ mod tests {
         assert!(is_local_named_pipe("//./pipe/metis-tui-123"));
         assert!(!is_local_named_pipe(r"\\remote-host\pipe\metis-tui-123"));
         assert!(!is_local_named_pipe(r"\\.\pipe\"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_xdg_runtime_dir_falls_back_to_short_unix_socket_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let long_xdg = "/home/user/very/deep/project/workspace/.work/stress-1g/env/runtime-dir";
+        let (dir, sock) = resolve_unix_socket_path(
+            Some(OsStr::new(long_xdg)),
+            std::path::Path::new("/tmp"),
+            1000,
+            "host-123456-1-1234567890abcdef.sock",
+        );
+        assert_eq!(dir, PathBuf::from("/tmp/metis-tui-1000"));
+        assert!(sock.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES);
+
+        let (short_dir, short_sock) = resolve_unix_socket_path(
+            Some(OsStr::new("/run/user/1000")),
+            std::path::Path::new("/tmp"),
+            1000,
+            "host-1-0-ab.sock",
+        );
+        assert_eq!(short_dir, PathBuf::from("/run/user/1000/metis-tui-1000"));
+        assert!(short_sock.starts_with("/run/user/1000/metis-tui-1000"));
     }
 
     #[tokio::test]

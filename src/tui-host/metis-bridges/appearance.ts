@@ -315,6 +315,7 @@ export class AppearanceMetricsBridge implements MetisBridge {
 	private lastPublishedToolsVersion = -1;
 	private lastPublishedAt: number | undefined;
 	private coalesceTimer: ReturnType<typeof setTimeout> | undefined;
+	private cachedContextUsage: { at: number; value: ContextUsageTelemetry | undefined } | undefined;
 
 	constructor(options: AppearanceBridgeOptions = {}) {
 		this.now = options.now ?? (() => performance.now());
@@ -587,8 +588,15 @@ export class AppearanceMetricsBridge implements MetisBridge {
 	}
 
 	onAgentEnd(messages: readonly (OpenAISafetyMessage & { role?: string })[] = []): void {
-		const lastAssistant = [...messages].reverse().find((m) => m.role === "assistant");
+		let lastAssistant: (OpenAISafetyMessage & { role?: string }) | undefined;
+		for (let i = messages.length - 1; i >= 0; i--) {
+			if (messages[i]?.role === "assistant") {
+				lastAssistant = messages[i];
+				break;
+			}
+		}
 		this.pendingSafetyNotice = openAISafetyNotice(lastAssistant);
+		this.cachedContextUsage = undefined;
 		this.suppressTickPublish = true;
 		try {
 			this.metrics.agentEnd();
@@ -625,13 +633,29 @@ export class AppearanceMetricsBridge implements MetisBridge {
 		return undefined;
 	}
 
-	getSnapshot(): AppearanceTelemetrySnapshot {
+	private readContextUsage(allowCached: boolean): ContextUsageTelemetry | undefined {
+		const nowMs = this.now();
+		if (allowCached && this.cachedContextUsage !== undefined && nowMs - this.cachedContextUsage.at < 1000) {
+			return this.cachedContextUsage.value;
+		}
+		let raw: unknown;
+		try {
+			raw = this.context?.getContextUsage?.();
+		} catch {
+			raw = undefined;
+		}
+		const value = toContextUsage(raw);
+		this.cachedContextUsage = { at: nowMs, value };
+		return value;
+	}
+
+	getSnapshot(allowCachedContextUsage = false): AppearanceTelemetrySnapshot {
 		const baseModel = toModelTelemetry(this.context?.model, this.context?.thinkingLevel);
 		const model =
 			baseModel && this.routedResponseModel
 				? { ...baseModel, responseModel: this.routedResponseModel }
 				: baseModel;
-		const baseContext = toContextUsage(this.context?.getContextUsage?.());
+		const baseContext = this.readContextUsage(allowCachedContextUsage);
 		const contextUsage: ContextUsageTelemetry | undefined =
 			baseContext && this.condenseTokens !== undefined
 				? {
@@ -724,7 +748,7 @@ export class AppearanceMetricsBridge implements MetisBridge {
 	}
 
 	private publishTelemetry(immediate = true): void {
-		const candidate = this.getSnapshot();
+		const candidate = this.getSnapshot(!immediate);
 		const prev = this.lastPublishedSnapshot;
 		const sameTools = prev !== undefined && this.lastPublishedToolsVersion === this.toolsVersion;
 		if (prev !== undefined && sameTools && telemetrySnapshotsEqual(prev, candidate)) {
@@ -773,6 +797,7 @@ export class AppearanceMetricsBridge implements MetisBridge {
 		this.lastPublishedSnapshot = undefined;
 		this.lastPublishedToolsVersion = -1;
 		this.lastPublishedAt = undefined;
+		this.cachedContextUsage = undefined;
 		this.condenseTokens = undefined;
 		this.routedResponseModel = undefined;
 		this.turnStartedAt = undefined;

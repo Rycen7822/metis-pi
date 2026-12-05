@@ -1975,3 +1975,34 @@ test("patchView preserves view lifecycle generation so racing close succeeds and
 	assert.equal(staleResp.payload.ok, false);
 	assert.equal(staleResp.payload.error.code, "STALE_GENERATION");
 });
+
+test("AppearanceMetricsBridge catches throwing getContextUsage and caches periodic tick reads", () => {
+	let clock = 1000;
+	let usageCalls = 0;
+	let shouldThrow = true;
+	const bridge = new AppearanceMetricsBridge({ now: () => clock, wall: () => clock });
+	bridge.onSessionStart({
+		sessionId: "s-usage",
+		cwd: "/tmp/demo",
+		model: { id: "demo", provider: "mock", contextWindow: 100_000 },
+		getContextUsage: () => {
+			usageCalls += 1;
+			if (shouldThrow) throw new TypeError("Cannot read properties of undefined (reading 'totalTokens')");
+			return { tokens: 1234, contextWindow: 100_000, percent: 1.234 };
+		},
+	});
+	assert.equal(bridge.getSnapshot().contextUsage, undefined);
+
+	shouldThrow = false;
+	const fresh = bridge.getSnapshot(false);
+	assert.equal(fresh.contextUsage?.tokens, 1234);
+	const callsAfterFresh = usageCalls;
+
+	clock += 200;
+	assert.equal(bridge.getSnapshot(true).contextUsage?.tokens, 1234);
+	assert.equal(usageCalls, callsAfterFresh, "cached tick read within 1000ms must not re-scan context usage");
+
+	clock += 1200;
+	assert.equal(bridge.getSnapshot(true).contextUsage?.tokens, 1234);
+	assert.equal(usageCalls, callsAfterFresh + 1, "expired cache must re-evaluate context usage");
+});

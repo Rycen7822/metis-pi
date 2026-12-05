@@ -1696,10 +1696,11 @@ impl AppState {
         if self.store.connection.is_disconnected() {
             return Vec::new();
         }
+        let viewport_height = usize::from(self.last_geometry.transcript.height.max(12));
         let max_bytes = self.store.limits.max_page_bytes.min(DEFAULT_MAX_PAGE_BYTES);
         self.store
             .doc
-            .take_needed_tool_expansions(8)
+            .take_needed_tool_expansions_in_viewport(viewport_height, 8)
             .into_iter()
             .map(|(snapshot, entry_id)| {
                 let req_id = self.next_req_id("bpart");
@@ -1751,6 +1752,9 @@ impl AppState {
                     max_bytes,
                 }),
             ));
+        }
+        if self.store.tools_expanded {
+            cmds.extend(self.maybe_expand_truncated_tools_cmds());
         }
         cmds
     }

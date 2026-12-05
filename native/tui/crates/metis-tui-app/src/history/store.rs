@@ -1619,14 +1619,43 @@ impl DocStore {
     }
 
     pub fn take_needed_tool_expansions(&mut self, max_in_flight: usize) -> Vec<(SnapshotKey, String)> {
+        self.take_needed_tool_expansions_in_range(0..self.entries.len(), max_in_flight)
+    }
+
+    pub fn take_needed_tool_expansions_in_viewport(
+        &mut self,
+        viewport_height: usize,
+        max_in_flight: usize,
+    ) -> Vec<(SnapshotKey, String)> {
+        if self.entries.is_empty() || self.in_flight_body_reloads.len() >= max_in_flight {
+            return Vec::new();
+        }
+        let (vis_start, vis_end) = {
+            let cache = self.ensure_row_starts();
+            let top = self.resolve_scroll_top_with_starts(&cache.starts, cache.total_rows, viewport_height);
+            let end = (top + viewport_height).min(cache.total_rows);
+            self.find_visible_entry_range(&cache.starts, top, end)
+        };
+        let scan_start = vis_start.saturating_sub(DEFAULT_OVERSCAN_ENTRIES);
+        let scan_end = (vis_end + DEFAULT_OVERSCAN_ENTRIES).min(self.entries.len());
+        self.take_needed_tool_expansions_in_range(scan_start..scan_end, max_in_flight)
+    }
+
+    fn take_needed_tool_expansions_in_range(
+        &mut self,
+        range: Range<usize>,
+        max_in_flight: usize,
+    ) -> Vec<(SnapshotKey, String)> {
         if self.entries.is_empty() || self.in_flight_body_reloads.len() >= max_in_flight {
             return Vec::new();
         }
         let Some(snapshot) = self.snapshot.clone() else {
             return Vec::new();
         };
+        let start = range.start.min(self.entries.len());
+        let end = range.end.min(self.entries.len());
         let mut needed = Vec::new();
-        for entry in self.entries.iter().rev() {
+        for entry in self.entries[start..end].iter().rev() {
             if self.in_flight_body_reloads.len() >= max_in_flight {
                 break;
             }
