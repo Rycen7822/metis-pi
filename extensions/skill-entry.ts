@@ -8,7 +8,8 @@ import { isNativeUiHostActive, isNativeUiMode } from "../src/tui-host/metis-brid
 
 export default function installSkillEntry(pi: ExtensionAPI): void {
   if (isNativeUiMode(pi) || isNativeUiHostActive()) return;
-  const { SkillInvocationMessageComponent } = createRequire(import.meta.url)("../src/skills/host-component.ts") as {
+  const req = typeof require === "function" ? require : createRequire(import.meta.url);
+  const { SkillInvocationMessageComponent } = req("../src/skills/host-component.ts") as {
     SkillInvocationMessageComponent?: unknown;
   };
   const labels = installSkillLabelNames(SkillInvocationMessageComponent);

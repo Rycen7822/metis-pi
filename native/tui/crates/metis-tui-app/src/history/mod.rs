@@ -267,6 +267,7 @@ pub struct DocEntry {
     pub oversized: bool,
     pub truncated: bool,
     pub body_ref: Option<BodyRef>,
+    pub image_rehydration_exhausted: bool,
     pub last_touch: u64,
     pub estimated_rows: usize,
     pub is_live: bool,
@@ -280,7 +281,8 @@ impl DocEntry {
     }
 
     pub fn has_pending_image_rehydration(&self) -> bool {
-        self.durability.is_some()
+        !self.image_rehydration_exhausted
+            && self.durability.is_some()
             && self.body_ref.is_some()
             && self
                 .hydrated

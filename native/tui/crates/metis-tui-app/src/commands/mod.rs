@@ -28,17 +28,17 @@ pub use hydrate::{handle_control_response, handle_tree_children};
 
 #[derive(Debug, Clone)]
 pub enum PendingControlOp {
-    ModelsList,
+    ModelsList(u64),
     ModelCycle,
     ModelSet,
     ThinkingCycle,
     ThinkingSet,
-    ScopedModelsGet,
+    ScopedModelsGet(u64),
     ScopedModelsSet,
     SessionList { scope: ResumeScope, generation: u64 },
-    SettingsGet,
-    AuthListProviders,
-    AuthListCredentials,
+    SettingsGet(u64),
+    AuthListProviders(u64),
+    AuthListCredentials(u64),
     AuthLoginBegin { provider: String },
     AuthLoginReply { provider: String },
     TrustGet,
@@ -236,12 +236,12 @@ pub fn open_model_selector(app: &mut AppState) -> Vec<AppCommand> {
             is_current: true,
         });
     }
-    app.modals.selector = Some(ActiveSelector::Model(ModelSelector::new(initial)));
+    let sel_gen = app.modals.open_selector(ActiveSelector::Model(ModelSelector::new(initial)));
     send_control_op(
         app,
         "models",
         Message::ModelsList(SessionOpPayload { params: json!({}) }),
-        PendingControlOp::ModelsList,
+        PendingControlOp::ModelsList(sel_gen),
     )
 }
 
@@ -274,12 +274,14 @@ pub fn open_thinking_selector(app: &mut AppState) {
 }
 
 pub fn open_scoped_models(app: &mut AppState) -> Vec<AppCommand> {
-    app.modals.selector = Some(ActiveSelector::ScopedModels(ScopedModelsSelector::new(Vec::new())));
+    let sel_gen = app
+        .modals
+        .open_selector(ActiveSelector::ScopedModels(ScopedModelsSelector::new(Vec::new())));
     send_control_op(
         app,
         "scoped",
         Message::ScopedModelsGet(SessionOpPayload { params: json!({}) }),
-        PendingControlOp::ScopedModelsGet,
+        PendingControlOp::ScopedModelsGet(sel_gen),
     )
 }
 
@@ -357,12 +359,12 @@ pub fn open_resume_selector(app: &mut AppState) -> Vec<AppCommand> {
 
 pub fn open_settings_selector(app: &mut AppState) -> Vec<AppCommand> {
     let items = build_local_settings(app);
-    app.modals.selector = Some(ActiveSelector::Settings(SettingsSelector::new(items)));
+    let sel_gen = app.modals.open_selector(ActiveSelector::Settings(SettingsSelector::new(items)));
     send_control_op(
         app,
         "settings",
         Message::SettingsGet(SessionOpPayload { params: json!({}) }),
-        PendingControlOp::SettingsGet,
+        PendingControlOp::SettingsGet(sel_gen),
     )
 }
 
@@ -383,7 +385,7 @@ pub fn open_login_flow(app: &mut AppState, provider_arg: &str) -> Vec<AppCommand
             PendingControlOp::AuthLoginBegin { provider },
         );
     }
-    app.modals.selector = Some(ActiveSelector::AuthLogin(AuthLoginModal::progress(
+    let sel_gen = app.modals.open_selector(ActiveSelector::AuthLogin(AuthLoginModal::progress(
         "auth",
         "",
         "Loading login providers...",
@@ -392,7 +394,7 @@ pub fn open_login_flow(app: &mut AppState, provider_arg: &str) -> Vec<AppCommand
         app,
         "providers",
         Message::AuthListProviders(SessionOpPayload { params: json!({}) }),
-        PendingControlOp::AuthListProviders,
+        PendingControlOp::AuthListProviders(sel_gen),
     )
 }
 
@@ -407,12 +409,12 @@ pub fn open_logout_flow(app: &mut AppState, provider_arg: &str) -> Vec<AppComman
             PendingControlOp::Notice("Logged out provider"),
         );
     }
-    app.modals.selector = Some(ActiveSelector::Logout(LogoutSelector::new(Vec::new())));
+    let sel_gen = app.modals.open_selector(ActiveSelector::Logout(LogoutSelector::new(Vec::new())));
     send_control_op(
         app,
         "creds",
         Message::AuthListCredentials(SessionOpPayload { params: json!({}) }),
-        PendingControlOp::AuthListCredentials,
+        PendingControlOp::AuthListCredentials(sel_gen),
     )
 }
 
@@ -808,6 +810,8 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
 
     if keep {
         app.modals.selector = Some(selector);
+    } else {
+        app.modals.close_selector();
     }
     cmds
 }
@@ -845,6 +849,8 @@ pub fn handle_selector_mouse(app: &mut AppState, event: MouseEvent) -> Vec<AppCo
 
     if keep {
         app.modals.selector = Some(selector);
+    } else {
+        app.modals.close_selector();
     }
     cmds
 }

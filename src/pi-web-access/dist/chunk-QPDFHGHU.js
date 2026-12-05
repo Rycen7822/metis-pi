@@ -69,6 +69,7 @@ import {
   webCredentialsPath,
   webPreferencesPath
 } from "./chunk-U3C4JCC5.js";
+import "./chunk-3RG5ZIWI.js";
 
 // src/pi-web-access/extract.ts
 import { readFile as readFile2, unlink } from "node:fs/promises";

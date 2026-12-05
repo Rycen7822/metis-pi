@@ -25,7 +25,8 @@ let cachedRecallUi: typeof import("./render-tui.ts") | undefined;
 
 function loadRecallUiSync(): typeof import("./render-tui.ts") {
 	if (!cachedRecallUi) {
-		cachedRecallUi = createRequire(import.meta.url)("./render-tui.ts") as typeof import("./render-tui.ts");
+		const req = typeof require === "function" ? require : createRequire(import.meta.url);
+		cachedRecallUi = req("./render-tui.ts") as typeof import("./render-tui.ts");
 	}
 	return cachedRecallUi;
 }

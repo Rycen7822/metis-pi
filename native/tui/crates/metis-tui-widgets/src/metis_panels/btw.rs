@@ -1,4 +1,7 @@
-use metis_tui_render::{CellBuffer, Rect, SanitizeMode, StyledRow, Theme, ThemeToken, sanitize_untrusted};
+use metis_tui_render::{
+    CellBuffer, Rect, RowBreakKind, SanitizeMode, StyledRow, Theme, ThemeToken, WrapInputSpan,
+    WrapOptions, sanitize_untrusted, wrap_spans,
+};
 
 use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
 use crate::ui::{
@@ -55,6 +58,7 @@ pub struct BtwPanel {
     pub draft: TextField,
     pub tools_expanded: bool,
     pub thinking_visible: bool,
+    last_wrapped_len: usize,
     hits: Vec<HitTarget<BtwHit>>,
 }
 
@@ -74,6 +78,7 @@ impl BtwPanel {
             draft: TextField::single_line(),
             tools_expanded: false,
             thinking_visible: false,
+            last_wrapped_len: 0,
             hits: Vec::new(),
         }
     }
@@ -112,7 +117,8 @@ impl BtwPanel {
                     return SelectorOutcome::Handled;
                 }
                 KeyCode::PageDown => {
-                    self.scroll = self.scroll.saturating_add(6).min(self.rows.len());
+                    let max_rows = self.last_wrapped_len.max(self.rows.len());
+                    self.scroll = self.scroll.saturating_add(6).min(max_rows);
                     return SelectorOutcome::Handled;
                 }
                 KeyCode::Enter => {
@@ -133,7 +139,8 @@ impl BtwPanel {
     }
 
     pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<BtwAction> {
-        if handle_wheel_scroll(event, &mut self.scroll, self.rows.len(), 3) {
+        let max_rows = self.last_wrapped_len.max(self.rows.len());
+        if handle_wheel_scroll(event, &mut self.scroll, max_rows, 3) {
             return SelectorOutcome::Handled;
         }
         if event.kind == MouseKind::Click && event.is_plain_left() {
@@ -187,16 +194,19 @@ impl BtwPanel {
 
         let transcript_h = inner.height.saturating_sub(3).max(1);
         let transcript_rect = Rect::new(inner.x, inner.y + 1, inner.width.saturating_sub(1).max(1), transcript_h);
-        let max_scroll = self.rows.len().saturating_sub(usize::from(transcript_h));
-        let scroll = self.scroll.min(max_scroll);
-        if self.rows.is_empty() {
+        let wrapped = wrap_btw_rows(&self.rows, usize::from(transcript_rect.width));
+        self.last_wrapped_len = wrapped.len();
+        let max_scroll = wrapped.len().saturating_sub(usize::from(transcript_h));
+        self.scroll = self.scroll.min(max_scroll);
+        let scroll = self.scroll;
+        if wrapped.is_empty() {
             paint_clipped(buf, transcript_rect.x, transcript_rect.y, transcript_rect.width, "Ask a side question…", dim);
         } else {
-            buf.paint_rows(&self.rows, transcript_rect, scroll);
+            buf.paint_rows(&wrapped, transcript_rect, scroll);
             paint_scrollbar(
                 buf,
                 Rect::new(inner.x, inner.y + 1, inner.width, transcript_h),
-                self.rows.len(),
+                wrapped.len(),
                 usize::from(transcript_h),
                 scroll,
                 theme,
@@ -215,4 +225,27 @@ impl BtwPanel {
         paint_clipped(buf, inner.x, footer_y, inner.width, &hint, dim);
         modal
     }
+}
+
+fn wrap_btw_rows(rows: &[StyledRow], width: usize) -> Vec<StyledRow> {
+    let wrap_w = width.max(1);
+    let opts = WrapOptions {
+        final_break: RowBreakKind::HardNewline,
+        preserve_whitespace: true,
+        ..WrapOptions::default()
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.cells.is_empty() {
+            out.push(row.clone());
+            continue;
+        }
+        let inputs: Vec<WrapInputSpan> = row
+            .cells
+            .iter()
+            .map(|s| WrapInputSpan::content(s.text.clone(), s.style))
+            .collect();
+        out.extend(wrap_spans(&inputs, wrap_w, &opts));
+    }
+    out
 }

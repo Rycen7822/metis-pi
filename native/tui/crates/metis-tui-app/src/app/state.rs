@@ -329,17 +329,9 @@ impl AppState {
             &env.message,
             Message::BodyPartResult(_) | Message::HistoryPage(_) | Message::EntryLink(_)
         ) || matches!(&env.message, Message::Response(r) if !r.ok);
-        let next_body_chunk = match &env.message {
-            Message::BodyPartResult(part)
-                if !part.eof
-                    && part.byte_offset.saturating_add(
-                        part.text.as_ref().map_or(0, |t| t.len() as u64),
-                    ) < 256 * 1024 =>
-            {
-                let next_offset = part
-                    .byte_offset
-                    .saturating_add(part.text.as_ref().map_or(0, |t| t.len() as u64));
-                (next_offset > part.byte_offset).then(|| (part.entry_id.clone(), part.block_id.clone(), next_offset))
+        let body_part_target = match &env.message {
+            Message::BodyPartResult(part) if !part.eof => {
+                Some((part.entry_id.clone(), part.block_id.clone()))
             }
             _ => None,
         };
@@ -563,7 +555,8 @@ impl AppState {
                 }
             }
         }
-        if let Some((entry_id, block_id, byte_offset)) = next_body_chunk
+        if let Some((entry_id, block_id)) = body_part_target
+            && let Some(byte_offset) = self.store.doc.pending_body_chunk_offset(&entry_id)
             && !self.store.connection.is_disconnected()
             && let Some(snapshot) = self.store.doc.snapshot().cloned()
         {
@@ -1346,19 +1339,34 @@ impl AppState {
                         return Vec::new();
                     }
                     let req_id = self.next_req_id("turn");
+                    let prompt_env = WireEnvelope::control(
+                        Some(req_id.clone()),
+                        None,
+                        Message::TurnPrompt(TurnPromptPayload {
+                            text: text.clone(),
+                            images: attached_refs,
+                            expand_templates: None,
+                        }),
+                    );
+                    if let Err(err) = metis_tui_protocol::encode_json_line(
+                        &prompt_env,
+                        self.store.limits.max_json_line_bytes,
+                    ) {
+                        self.store.push_notification(
+                            NotifyLevel::Error,
+                            format!(
+                                "Prompt exceeds {} KiB frame limit ({err}) — draft preserved",
+                                self.store.limits.max_json_line_bytes / 1024
+                            ),
+                        );
+                        return Vec::new();
+                    }
                     let attached_files = self.composer.attached_images().to_vec();
                     self.composer
                         .reset_after_submit_with_images(&text, attached_files.clone());
                     self.pending_prompts
-                        .push_back((req_id.clone(), text.clone(), attached_files));
-                    return vec![AppCommand::control(
-                        Some(req_id),
-                        Message::TurnPrompt(TurnPromptPayload {
-                            text,
-                            images: attached_refs,
-                            expand_templates: None,
-                        }),
-                    )];
+                        .push_back((req_id, text, attached_files));
+                    return vec![AppCommand::SendEnvelope(Box::new(prompt_env))];
                 }
             }
         }

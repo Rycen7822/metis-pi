@@ -26,7 +26,7 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
         if matches!(
             op,
             Some(
-                PendingControlOp::AuthListProviders
+                PendingControlOp::AuthListProviders(_)
                     | PendingControlOp::AuthLoginBegin { .. }
                     | PendingControlOp::AuthLoginReply { .. }
             )
@@ -51,10 +51,14 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
     let mut cmds = Vec::new();
 
     match op {
-        PendingControlOp::ModelsList => {
-            let choices = parse_model_choices(&result, app.store.footer_snapshot.model_id.as_deref());
-            if !choices.is_empty() {
-                app.modals.selector = Some(ActiveSelector::Model(ModelSelector::new(choices)));
+        PendingControlOp::ModelsList(sel_gen) => {
+            if app.modals.selector_gen == sel_gen
+                && matches!(app.modals.selector, Some(ActiveSelector::Model(_)))
+            {
+                let choices = parse_model_choices(&result, app.store.footer_snapshot.model_id.as_deref());
+                if !choices.is_empty() {
+                    app.modals.selector = Some(ActiveSelector::Model(ModelSelector::new(choices)));
+                }
             }
         }
         PendingControlOp::ModelCycle | PendingControlOp::ModelSet => {
@@ -67,9 +71,14 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
                     .push_notification(NotifyLevel::Info, format!("Thinking level: {lvl}"));
             }
         }
-        PendingControlOp::ScopedModelsGet => {
-            let entries = parse_scoped_models(&result);
-            app.modals.selector = Some(ActiveSelector::ScopedModels(ScopedModelsSelector::new(entries)));
+        PendingControlOp::ScopedModelsGet(sel_gen) => {
+            if app.modals.selector_gen == sel_gen
+                && matches!(app.modals.selector, Some(ActiveSelector::ScopedModels(_)))
+            {
+                let entries = parse_scoped_models(&result);
+                app.modals.selector =
+                    Some(ActiveSelector::ScopedModels(ScopedModelsSelector::new(entries)));
+            }
         }
         PendingControlOp::ScopedModelsSet => {
             app.store
@@ -109,17 +118,24 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
                 }
             }
         }
-        PendingControlOp::SettingsGet => {
-            let mut items = build_local_settings(app);
-            items.extend(parse_host_settings(&result));
-            app.modals.selector = Some(ActiveSelector::Settings(SettingsSelector::new(items)));
+        PendingControlOp::SettingsGet(sel_gen) => {
+            if app.modals.selector_gen == sel_gen
+                && matches!(app.modals.selector, Some(ActiveSelector::Settings(_)))
+            {
+                let mut items = build_local_settings(app);
+                items.extend(parse_host_settings(&result));
+                app.modals.selector = Some(ActiveSelector::Settings(SettingsSelector::new(items)));
+            }
         }
-        PendingControlOp::AuthListProviders => {
+        PendingControlOp::AuthListProviders(sel_gen) => {
+            if app.modals.selector_gen != sel_gen
+                || !matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_)))
+            {
+                return cmds;
+            }
             let providers = parse_string_list(&result, &["providers", "items"]);
             if providers.is_empty() {
-                if matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_))) {
-                    app.modals.selector = None;
-                }
+                app.modals.close_selector();
                 app.store.push_notification(
                     NotifyLevel::Warning,
                     "No interactive login providers available — set an API key env var or run `pi /login`",
@@ -130,9 +146,13 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
                 ));
             }
         }
-        PendingControlOp::AuthListCredentials => {
-            let creds = parse_credentials(&result);
-            app.modals.selector = Some(ActiveSelector::Logout(LogoutSelector::new(creds)));
+        PendingControlOp::AuthListCredentials(sel_gen) => {
+            if app.modals.selector_gen == sel_gen
+                && matches!(app.modals.selector, Some(ActiveSelector::Logout(_)))
+            {
+                let creds = parse_credentials(&result);
+                app.modals.selector = Some(ActiveSelector::Logout(LogoutSelector::new(creds)));
+            }
         }
         PendingControlOp::AuthLoginBegin { provider } => {
             apply_auth_step_response(app, &provider, &result);

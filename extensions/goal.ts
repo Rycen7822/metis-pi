@@ -95,7 +95,8 @@ const GOAL_COMMAND_COMPLETIONS = [
 let cachedPiTui: Pick<typeof import("@earendil-works/pi-tui"), "Text" | "truncateToWidth"> | undefined;
 function loadPiTuiSync() {
   if (!cachedPiTui) {
-    cachedPiTui = createRequire(import.meta.url)("@earendil-works/pi-tui");
+    const req = typeof require === "function" ? require : createRequire(import.meta.url);
+    cachedPiTui = req("@earendil-works/pi-tui");
   }
   return cachedPiTui!;
 }

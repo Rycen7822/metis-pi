@@ -8,14 +8,16 @@ let cachedToolLayout: Pick<typeof import("../../presentation/components/tool-lay
 
 function loadPiTui(): Pick<typeof import("@earendil-works/pi-tui"), "truncateToWidth" | "visibleWidth"> {
   if (!cachedPiTui) {
-    cachedPiTui = createRequire(import.meta.url)("@earendil-works/pi-tui");
+    const req = typeof require === "function" ? require : createRequire(import.meta.url);
+    cachedPiTui = req("@earendil-works/pi-tui");
   }
   return cachedPiTui!;
 }
 
 function loadToolLayout(): Pick<typeof import("../../presentation/components/tool-layout.ts"), "toolGutter" | "toolResultBody"> {
   if (!cachedToolLayout) {
-    cachedToolLayout = createRequire(import.meta.url)("../../presentation/components/tool-layout.ts");
+    const req = typeof require === "function" ? require : createRequire(import.meta.url);
+    cachedToolLayout = req("../../presentation/components/tool-layout.ts");
   }
   return cachedToolLayout!;
 }

@@ -16,7 +16,7 @@ let cachedToolSearchUi:
   | undefined;
 function loadToolSearchUiSync() {
   if (!cachedToolSearchUi) {
-    const req = createRequire(import.meta.url);
+    const req = typeof require === "function" ? require : createRequire(import.meta.url);
     const rows = req("../presentation/components/rows.ts") as typeof import("../presentation/components/rows.ts");
     const layout = req("../presentation/components/tool-layout.ts") as typeof import("../presentation/components/tool-layout.ts");
     cachedToolSearchUi = { createHangingText: rows.createHangingText, toolResultBody: layout.toolResultBody };

@@ -508,6 +508,7 @@ pub struct ModalStack {
     pub questionnaire: Option<QuestionnaireModal>,
     pub decisions: Vec<DecisionModal>,
     pub selector: Option<ActiveSelector>,
+    pub selector_gen: u64,
     pub overlays: Vec<MetisOverlayEntry>,
     pub search: Option<SearchOverlay>,
 }
@@ -541,6 +542,17 @@ impl ModalStack {
             || self.questionnaire.as_ref().is_some_and(|q| !q.collapsed)
             || !self.decisions.is_empty()
             || self.selector.is_some()
+    }
+
+    pub fn open_selector(&mut self, selector: ActiveSelector) -> u64 {
+        self.selector_gen = self.selector_gen.saturating_add(1);
+        self.selector = Some(selector);
+        self.selector_gen
+    }
+
+    pub fn close_selector(&mut self) {
+        self.selector_gen = self.selector_gen.saturating_add(1);
+        self.selector = None;
     }
 
     pub fn active_decision(&self) -> Option<&DecisionModal> {

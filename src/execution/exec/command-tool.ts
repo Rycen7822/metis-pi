@@ -23,7 +23,7 @@ let cachedExecUi:
 
 function loadExecUiSync() {
 	if (!cachedExecUi) {
-		const req = createRequire(import.meta.url);
+		const req = typeof require === "function" ? require : createRequire(import.meta.url);
 		const rows = req("../../presentation/components/rows.ts") as typeof import("../../presentation/components/rows.ts");
 		const rendering = req("../ui/rendering.ts") as typeof import("../ui/rendering.ts");
 		const output = req("../ui/output.ts") as typeof import("../ui/output.ts");

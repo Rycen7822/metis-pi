@@ -8,7 +8,8 @@ import { Type } from "typebox";
 let cachedToolLayout: Pick<typeof import("./presentation/components/tool-layout.ts"), "toolCall" | "toolResultBody"> | undefined;
 function loadToolLayoutSync() {
   if (!cachedToolLayout) {
-    cachedToolLayout = createRequire(import.meta.url)("./presentation/components/tool-layout.ts");
+    const req = typeof require === "function" ? require : createRequire(import.meta.url);
+    cachedToolLayout = req("./presentation/components/tool-layout.ts");
   }
   return cachedToolLayout!;
 }

@@ -25,6 +25,7 @@ use super::{
 
 const MAX_PENDING_LIVE_BUFFER: usize = 512;
 const MAX_REHYDRATE_BUFFER_BYTES: usize = 256 * 1024;
+const MAX_IMAGE_REHYDRATE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct DocStore {
     max_budget_bytes: usize,
@@ -887,6 +888,7 @@ impl DocStore {
                         total_bytes: 0,
                         mime_type: None,
                     }),
+                    image_rehydration_exhausted: false,
                     last_touch: touch,
                     estimated_rows: 2,
                     is_live: false,
@@ -991,6 +993,11 @@ impl DocStore {
         };
         let was_dehydrated = self.entries[idx].hydrated.is_none();
         let needs_image_rehydrate = self.entries[idx].has_pending_image_rehydration();
+        let max_buf_bytes = if needs_image_rehydrate {
+            MAX_IMAGE_REHYDRATE_BUFFER_BYTES
+        } else {
+            MAX_REHYDRATE_BUFFER_BYTES
+        };
         let needs_buffer = was_dehydrated
             || needs_image_rehydrate
             || self.pending_body_chunks.contains_key(&part.entry_id)
@@ -1009,11 +1016,12 @@ impl DocStore {
                 buf.clear();
                 *expected_off = 0;
             }
-            if part.byte_offset >= *expected_off {
+            let progressed = !chunk.is_empty() && part.byte_offset >= *expected_off;
+            if progressed {
                 buf.push_str(chunk);
                 *expected_off = part.byte_offset.saturating_add(chunk.len() as u64);
             }
-            if !part.eof && buf.len() < MAX_REHYDRATE_BUFFER_BYTES {
+            if !part.eof && progressed && buf.len() < max_buf_bytes {
                 return;
             }
             let (_, assembled) = self
@@ -1044,7 +1052,7 @@ impl DocStore {
                         existing.images = rehydrated.images;
                     }
                     existing.recompute_bytes();
-                    entry.body_ref = None;
+                    entry.image_rehydration_exhausted = true;
                 }
                 entry.rendered = None;
                 let new_bytes = entry.cached_bytes();
@@ -1055,8 +1063,9 @@ impl DocStore {
                 return;
             }
         }
-        if needs_image_rehydrate {
-            self.entries[idx].body_ref = None;
+        if needs_image_rehydrate && !was_dehydrated {
+            self.entries[idx].image_rehydration_exhausted = true;
+            return;
         }
         if was_dehydrated
             && part.byte_offset == 0
@@ -1401,10 +1410,22 @@ impl DocStore {
         self.in_flight_body_reqs.insert(req_id, entry_id);
     }
 
+    pub fn pending_body_chunk_offset(&self, entry_id: &str) -> Option<u64> {
+        self.pending_body_chunks.get(entry_id).map(|(off, _)| *off)
+    }
+
     pub fn fail_body_request(&mut self, req_id: &str) {
         if let Some(entry_id) = self.in_flight_body_reqs.remove(req_id) {
             self.in_flight_body_reloads.remove(&entry_id);
             self.pending_body_chunks.remove(&entry_id);
+            if let Some(&idx) = self
+                .id_to_index
+                .get(&entry_id)
+                .or_else(|| self.tool_id_to_index.get(&entry_id))
+                && self.entries[idx].has_pending_image_rehydration()
+            {
+                self.entries[idx].image_rehydration_exhausted = true;
+            }
         }
     }
 
@@ -1548,6 +1569,7 @@ impl DocStore {
             oversized: false,
             truncated: false,
             body_ref: None,
+            image_rehydration_exhausted: false,
             last_touch: touch,
             estimated_rows: 2,
             is_live,
@@ -1819,6 +1841,7 @@ impl DocStore {
             oversized: item.oversized,
             truncated: item.truncated,
             body_ref: item.body_ref,
+            image_rehydration_exhausted: false,
             last_touch: touch,
             estimated_rows,
             is_live: false,

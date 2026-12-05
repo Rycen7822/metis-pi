@@ -5,7 +5,8 @@ let cachedAuxUi: typeof import("./auxiliary-tool-tui.ts") | undefined;
 
 function loadAuxUiSync(): typeof import("./auxiliary-tool-tui.ts") {
 	if (!cachedAuxUi) {
-		cachedAuxUi = createRequire(import.meta.url)("./auxiliary-tool-tui.ts") as typeof import("./auxiliary-tool-tui.ts");
+		const req = typeof require === "function" ? require : createRequire(import.meta.url);
+		cachedAuxUi = req("./auxiliary-tool-tui.ts") as typeof import("./auxiliary-tool-tui.ts");
 	}
 	return cachedAuxUi;
 }

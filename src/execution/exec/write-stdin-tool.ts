@@ -20,7 +20,7 @@ let cachedStdinUi:
 
 function loadStdinUiSync() {
 	if (!cachedStdinUi) {
-		const req = createRequire(import.meta.url);
+		const req = typeof require === "function" ? require : createRequire(import.meta.url);
 		const tui = req("@earendil-works/pi-tui") as typeof import("@earendil-works/pi-tui");
 		const rows = req("../../presentation/components/rows.ts") as typeof import("../../presentation/components/rows.ts");
 		const output = req("../ui/output.ts") as typeof import("../ui/output.ts");

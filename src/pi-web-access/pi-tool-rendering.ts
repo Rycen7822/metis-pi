@@ -9,13 +9,17 @@ import { buildSearchErrorPlan, type SearchErrorPlan } from "./render-search-erro
 
 let cachedPiTui: typeof import("@earendil-works/pi-tui") | undefined;
 export function loadWebPiTuiSync(): typeof import("@earendil-works/pi-tui") {
-	return (cachedPiTui ??= createRequire(import.meta.url)("@earendil-works/pi-tui") as typeof import("@earendil-works/pi-tui"));
+	if (!cachedPiTui) {
+		const req = typeof require === "function" ? require : createRequire(import.meta.url);
+		cachedPiTui = req("@earendil-works/pi-tui") as typeof import("@earendil-works/pi-tui");
+	}
+	return cachedPiTui;
 }
 
 let cachedToolLayout: typeof import("../presentation/components/tool-layout.ts") | undefined;
 export function loadWebToolLayoutSync(): typeof import("../presentation/components/tool-layout.ts") {
 	if (!cachedToolLayout) {
-		const req = createRequire(import.meta.url);
+		const req = typeof require === "function" ? require : createRequire(import.meta.url);
 		const localPath = fileURLToPath(new URL("../presentation/components/tool-layout.ts", import.meta.url));
 		const distPath = fileURLToPath(new URL("../../presentation/components/tool-layout.ts", import.meta.url));
 		cachedToolLayout = req(existsSync(localPath) ? localPath : distPath) as typeof import("../presentation/components/tool-layout.ts");

@@ -4282,4 +4282,176 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
     );
     let (_, ansi_big_img) = big_img_app.render_ansi(None, 100, 30, &emitter);
     assert!(ansi_big_img.contains("\x1b_G"), "rehydrated live tool image must render via Kitty pipeline");
+
+    let mut huge_prompt_app = ready_app();
+    let huge_text = "A".repeat(1_100_000);
+    huge_prompt_app.composer.set_text(huge_text.clone());
+    let huge_cmds = huge_prompt_app.handle_key_sequence("\r", ctx, now);
+    assert!(huge_cmds.is_empty(), "oversized >1 MiB prompt must not emit a frame");
+    assert_eq!(huge_prompt_app.composer.expand_text(), huge_text, "oversized prompt must keep draft intact");
+    assert!(
+        huge_prompt_app
+            .store
+            .notifications
+            .iter()
+            .any(|n| n.level == metis_tui_protocol::NotifyLevel::Error && n.message.contains("limit")),
+        "oversized prompt must surface an error notification"
+    );
+
+    let mut dismiss_app = ready_app();
+    dismiss_app.composer.set_text("/model".into());
+    let model_cmds = dismiss_app.handle_key_sequence("\r", ctx, now);
+    let model_req = model_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::ModelsList(_)) => e.id.clone(),
+            _ => None,
+        })
+        .expect("/model must request models.list");
+    assert!(matches!(dismiss_app.modals.selector, Some(ActiveSelector::Model(_))));
+    let _ = dismiss_app.handle_key_sequence("\x1b", ctx, now);
+    assert!(dismiss_app.modals.selector.is_none());
+    let _ = dismiss_app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(90),
+        Message::Response(ResponsePayload {
+            request_id: model_req,
+            ok: true,
+            result: Some(json!({
+                "models": [{ "provider": "openai", "id": "gpt-5.4", "name": "GPT-5.4" }]
+            })),
+            error: None,
+        }),
+    ));
+    assert!(dismiss_app.modals.selector.is_none(), "dismissed /model must not reopen on late models.list");
+
+    let mut btw_panel = metis_tui_widgets::BtwPanel::new();
+    let theme = metis_tui_render::Theme::metis_default();
+    let long_answer = format!("START {} TAIL_MARKER_END", "word ".repeat(80));
+    btw_panel.rows.push(metis_tui_render::StyledRow::from_parts(
+        vec![(
+            metis_tui_render::StyledSpan::new(long_answer.clone(), theme.fg(metis_tui_render::ThemeToken::Text)),
+            metis_tui_render::CopySpanKind::Literal(long_answer),
+        )],
+        metis_tui_render::RowBreakKind::HardNewline,
+    ));
+    let mut btw_buf = metis_tui_render::CellBuffer::new(60, 12);
+    btw_panel.render(&mut btw_buf, metis_tui_render::Rect::new(0, 0, 60, 12), &theme);
+    let _ = btw_panel.handle_key(metis_tui_widgets::KeyEvent::named(metis_tui_widgets::KeyCode::PageDown));
+    let _ = btw_panel.handle_key(metis_tui_widgets::KeyEvent::named(metis_tui_widgets::KeyCode::PageDown));
+    btw_buf.clear();
+    btw_panel.render(&mut btw_buf, metis_tui_render::Rect::new(0, 0, 60, 12), &theme);
+    let btw_text: String = (0..12)
+        .map(|y| (0..60).map(|x| btw_buf.get(x, y).map_or(" ", |c| c.grapheme.as_str())).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        btw_text.contains("TAIL_MARKER_END"),
+        "wrapped BTW answer must scroll to reveal its ending; rendered=\n{btw_text}"
+    );
+
+    let mut giant_img_app = ready_app();
+    let _ = giant_img_app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(10),
+        Message::ToolFinished(ToolFinishedPayload {
+            run_id: "r-giant-img".into(),
+            live_id: "tc-giant-img".into(),
+            tool_call_id: "tc-giant-img".into(),
+            parent_tool_call_id: None,
+            tool_name: "read".into(),
+            is_error: false,
+            preview_text: "clean preview".into(),
+            truncated: true,
+            body_ref: Some(metis_tui_protocol::BodyRef {
+                entry_id: "tc-giant-img".into(),
+                block_id: None,
+                total_bytes: 5_000_000,
+                mime_type: None,
+            }),
+            duration_ms: Some(10),
+            images: vec![metis_tui_protocol::ToolImagePayload {
+                mime_type: "image/png".into(),
+                data: None,
+                path: None,
+            }],
+        }),
+    ));
+    let link_cmds = giant_img_app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(11),
+        Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
+            live_id: Some("tc-giant-img".into()),
+            entry_id: "entry-giant-img".into(),
+            parent_id: None,
+            entry_type: "message".into(),
+            durability: metis_tui_protocol::Durability::Written,
+            store_generation: 1,
+            snapshot_leaf_id: Some("entry-giant-img".into()),
+        }),
+    ));
+    assert!(
+        link_cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SendEnvelope(e) if matches!(&e.message, Message::BodyPart(bp) if bp.entry_id == "entry-giant-img")
+        )),
+        "linked giant image entry must start chunked body.part rehydration"
+    );
+    let mut chunk_off: u64 = 0;
+    let chunk_payload = "x".repeat(65_536);
+    let mut terminated = false;
+    for chunk_seq in 12_u64..92_u64 {
+        let cmds = giant_img_app.handle_host_envelope(WireEnvelope::data(
+            None,
+            Some(chunk_seq),
+            Message::BodyPartResult(metis_tui_protocol::BodyPartResultPayload {
+                entry_id: "entry-giant-img".into(),
+                block_id: None,
+                byte_offset: chunk_off,
+                total_bytes: 5_000_000,
+                text: Some(if chunk_off == 0 {
+                    format!("{{\"type\":\"message\",{}", chunk_payload)
+                } else {
+                    chunk_payload.clone()
+                }),
+                blob_id: None,
+                eof: false,
+                truncated: true,
+            }),
+        ));
+        let next = cmds.iter().find_map(|c| match c {
+            AppCommand::SendEnvelope(e) => match &e.message {
+                Message::BodyPart(bp) if bp.entry_id == "entry-giant-img" => Some(bp.byte_offset),
+                _ => None,
+            },
+            _ => None,
+        });
+        match next {
+            Some(off) => {
+                assert!(off > chunk_off, "chunked rehydration must never loop back to offset 0");
+                chunk_off = off;
+            }
+            None => {
+                terminated = true;
+                break;
+            }
+        }
+    }
+    assert!(terminated, "oversized image rehydration must stop once budget is exhausted");
+    let giant_entry = giant_img_app
+        .store
+        .doc
+        .entries()
+        .iter()
+        .find(|e| e.id == "entry-giant-img")
+        .expect("giant image entry");
+    assert!(!giant_entry.has_pending_image_rehydration(), "budget-exhausted image must not stay pending");
+    assert!(
+        giant_entry
+            .hydrated
+            .as_ref()
+            .and_then(|h| h.tool_card.as_ref())
+            .is_some_and(|c| c.fetched_text.is_none() && c.card.output_preview == "clean preview"),
+        "budget-exhausted image rehydration must not corrupt tool card output with raw JSON"
+    );
 }
