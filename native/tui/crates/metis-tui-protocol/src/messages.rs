@@ -193,6 +193,10 @@ pub struct SessionReplacedPayload {
     pub reason: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_trusted: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

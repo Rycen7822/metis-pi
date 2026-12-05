@@ -3527,4 +3527,59 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
         quit_cmds.iter().any(|c| matches!(c, AppCommand::Quit { .. })),
         "Enter on slash command completion must accept and immediately submit"
     );
+
+    let mut app2 = ready_app();
+    let _ = app2.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(20),
+        Message::SessionReplaced(metis_tui_protocol::SessionReplacedPayload {
+            snapshot: sample_snapshot(),
+            reason: "session.import_jsonl".into(),
+            previous_session_id: Some("old".into()),
+            cwd: Some("/tmp/imported-workspace".into()),
+            project_trusted: Some(false),
+        }),
+    ));
+    assert_eq!(app2.cwd_display, "/tmp/imported-workspace");
+    assert!(matches!(
+        app2.store.connection,
+        metis_tui_app::store::ConnectionState::Ready { project_trusted: false, .. }
+    ));
+    app2.composer.set_text("/trust off".into());
+    let trust_cmds = app2.handle_key_sequence("\r", ctx, now + Duration::from_millis(70));
+    let trust_cwd = trust_cmds.iter().find_map(|c| match c {
+        AppCommand::SendEnvelope(e) => match &e.message {
+            Message::TrustSet(t) => Some(t.cwd.clone()),
+            _ => None,
+        },
+        _ => None,
+    });
+    assert_eq!(trust_cwd.as_deref(), Some("/tmp/imported-workspace"));
+
+    app2.composer.set_text("/model op".into());
+    let rev = app2.composer.draft_rev();
+    assert!(app2.composer.apply_completion_result(metis_tui_protocol::CompletionResultPayload {
+        draft_rev: rev,
+        coord_unit: metis_tui_protocol::CoordUnit::Utf16CodeUnit,
+        replace_start: 7,
+        replace_end: 9,
+        items: vec![metis_tui_protocol::CompletionItem {
+            value: "openai/gpt-5.4".into(),
+            label: "openai/gpt-5.4".into(),
+            description: None,
+            kind: Some("argument".into()),
+        }],
+    }));
+    let accepted = app2.handle_key_sequence("\r", ctx, now + Duration::from_millis(80));
+    assert!(accepted.is_empty(), "Enter on argument completion inserts without submitting");
+    assert_eq!(app2.composer.text(), "/model openai/gpt-5.4");
+    let model_cmds = app2.handle_key_sequence("\r", ctx, now + Duration::from_millis(90));
+    let set_model = model_cmds.iter().find_map(|c| match c {
+        AppCommand::SendEnvelope(e) => match &e.message {
+            Message::ModelSet(m) => Some((m.provider.clone(), m.model_id.clone(), m.persist)),
+            _ => None,
+        },
+        _ => None,
+    });
+    assert_eq!(set_model, Some(("openai".into(), "gpt-5.4".into(), true)));
 }

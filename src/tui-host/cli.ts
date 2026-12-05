@@ -278,8 +278,6 @@ const BUILTIN_SLASH_COMMAND_CATALOG: ReadonlyArray<{ name: string; description: 
 	{ name: "scoped-models", description: "Enable/disable models for Ctrl+P cycling" },
 	{ name: "export", description: "Export session (.html default, or specify .jsonl)" },
 	{ name: "import", description: "Import a JSONL session" },
-	{ name: "share", description: "Share session" },
-	{ name: "bug", description: "Report a bug" },
 	{ name: "copy", description: "Copy last agent message to clipboard" },
 	{ name: "name", description: "Set session display name" },
 	{ name: "session", description: "Show session info and stats" },
@@ -535,6 +533,7 @@ function adaptSessionManager(
 	return {
 		getSessionId: () => getSm().getSessionId(),
 		getLeafId: () => getSm().getLeafId(),
+		getCwd: () => getSm().getCwd?.(),
 		getEntryMetadata: (id) => getSm().getEntryMetadata(id) as never,
 		getEntriesMetadata: () => getSm().getEntriesMetadata() as never,
 		getBranchMetadata: (fromId) => getSm().getBranchMetadata(fromId) as never,
@@ -886,7 +885,7 @@ export function adaptRuntimeToAdapter(
 		return undefined;
 	};
 	const boundSessions = new WeakSet<PiAgentSessionLike>();
-	let lastScopedSnapshot: { enabledRefs: Set<string>; thinkingByRef: Map<string, string> } | undefined;
+	let lastScopedSnapshot: { orderedEnabledRefs: string[]; thinkingByRef: Map<string, string> } | undefined;
 	const resolveActiveScopedModels = async (
 		session: PiAgentSessionLike,
 		available: readonly PiModelLike[],
@@ -1123,25 +1122,39 @@ export function adaptRuntimeToAdapter(
 				case "scoped_models.get": {
 					const available = await resolveAvailableModels(runtime.services.modelRuntime);
 					const { hasScope, entries } = await resolveActiveScopedModels(session, available);
-					const enabledRefs = new Set<string>();
+					const availableByRef = new Map<string, PiModelLike>(available.map((m) => [`${m.provider}/${m.id}`, m]));
+					const orderedEnabledRefs: string[] = [];
+					const enabledSet = new Set<string>();
 					const thinkingByRef = new Map<string, string>();
 					if (hasScope) {
 						for (const entry of entries) {
 							const ref = `${entry.model.provider}/${entry.model.id}`;
-							enabledRefs.add(ref);
+							if (!availableByRef.has(ref) || enabledSet.has(ref)) continue;
+							enabledSet.add(ref);
+							orderedEnabledRefs.push(ref);
 							if (entry.thinkingLevel) thinkingByRef.set(ref, entry.thinkingLevel);
 						}
 					} else {
-						for (const m of available) enabledRefs.add(`${m.provider}/${m.id}`);
+						for (const m of available) {
+							const ref = `${m.provider}/${m.id}`;
+							enabledSet.add(ref);
+							orderedEnabledRefs.push(ref);
+						}
 					}
-					lastScopedSnapshot = { enabledRefs: new Set(enabledRefs), thinkingByRef };
+					lastScopedSnapshot = { orderedEnabledRefs: [...orderedEnabledRefs], thinkingByRef };
+					const orderedModels = hasScope
+						? [
+								...orderedEnabledRefs.map((ref) => availableByRef.get(ref)!),
+								...available.filter((m) => !enabledSet.has(`${m.provider}/${m.id}`)),
+							]
+						: available;
 					return {
-						models: available.map((m) => {
+						models: orderedModels.map((m) => {
 							const ref = `${m.provider}/${m.id}`;
 							return {
 								provider: m.provider,
 								modelId: m.id,
-								enabled: enabledRefs.has(ref),
+								enabled: enabledSet.has(ref),
 							};
 						}),
 					};
@@ -1169,11 +1182,13 @@ export function adaptRuntimeToAdapter(
 						if (thinkingLevel) explicitThinking.set(ref, thinkingLevel);
 						orderedTargets.push({ ref, model, raw: raw.trim() });
 					}
-					if (
-						lastScopedSnapshot &&
-						nextRefs.size === lastScopedSnapshot.enabledRefs.size &&
-						[...nextRefs].every((ref) => lastScopedSnapshot!.enabledRefs.has(ref))
-					) {
+					const nextOrderedRefs = orderedTargets.map((item) => item.ref);
+					const sameOrderAndThinking =
+						lastScopedSnapshot !== undefined &&
+						nextOrderedRefs.length === lastScopedSnapshot.orderedEnabledRefs.length &&
+						nextOrderedRefs.every((ref, idx) => ref === lastScopedSnapshot!.orderedEnabledRefs[idx]) &&
+						[...explicitThinking.entries()].every(([ref, lvl]) => lastScopedSnapshot!.thinkingByRef.get(ref) === lvl);
+					if (sameOrderAndThinking) {
 						return { models: rawModels, unchanged: true };
 					}
 					const thinkingByRef = new Map<string, string>(lastScopedSnapshot?.thinkingByRef);
@@ -1196,19 +1211,22 @@ export function adaptRuntimeToAdapter(
 							nextScoped.push({ model: item.model, ...(thinking ? { thinkingLevel: thinking } : {}) });
 						}
 					}
-					const allAvailableEnabled =
+					const allInDefaultOrder =
 						available.length > 0 &&
-						available.every((m) => nextRefs.has(`${m.provider}/${m.id}`)) &&
+						nextOrderedRefs.length === available.length &&
+						available.every((m, idx) => nextOrderedRefs[idx] === `${m.provider}/${m.id}`) &&
 						nextThinkingByRef.size === 0;
 					const smgr = runtime.services.settingsManager;
-					const storedPatterns = persistedPatterns.length === 0 || allAvailableEnabled ? undefined : persistedPatterns;
+					const storedPatterns = persistedPatterns.length === 0 || allInDefaultOrder ? undefined : persistedPatterns;
 					smgr.setEnabledModels?.(storedPatterns);
 					await smgr.flush?.();
 					if (session.setScopedModels) {
 						session.setScopedModels(storedPatterns ? nextScoped : []);
 					}
 					lastScopedSnapshot = {
-						enabledRefs: storedPatterns ? nextRefs : new Set(available.map((m) => `${m.provider}/${m.id}`)),
+						orderedEnabledRefs: storedPatterns
+							? nextOrderedRefs
+							: available.map((m) => `${m.provider}/${m.id}`),
 						thinkingByRef: nextThinkingByRef,
 					};
 					return { models: storedPatterns ?? [] };
@@ -1335,12 +1353,14 @@ export function adaptRuntimeToAdapter(
 					return navOpts ? session.navigateTree(params.targetId, navOpts) : session.navigateTree(params.targetId);
 				}
 				case "trust.get": {
-					const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : (session.sessionManager.getCwd?.() ?? process.cwd());
+					const activeCwd = session.sessionManager.getCwd?.();
+					const cwd = activeCwd || (typeof params.cwd === "string" && params.cwd ? params.cwd : process.cwd());
 					const trusted = Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? true);
 					return { cwd, trusted };
 				}
 				case "trust.set": {
-					const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : (session.sessionManager.getCwd?.() ?? process.cwd());
+					const activeCwd = session.sessionManager.getCwd?.();
+					const cwd = activeCwd || (typeof params.cwd === "string" && params.cwd ? params.cwd : process.cwd());
 					const trusted = Boolean(params.trusted);
 					const remember = params.remember !== false;
 					if (options.setProjectTrust) {

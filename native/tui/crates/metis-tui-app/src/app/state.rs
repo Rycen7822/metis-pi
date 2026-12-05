@@ -542,6 +542,16 @@ impl AppState {
                 StoreEffect::RefreshGitChanges => {
                     cmds.push(AppCommand::RefreshGitChanges);
                 }
+                StoreEffect::SessionCwdChanged(cwd) => {
+                    self.cwd_path = PathBuf::from(&cwd);
+                    self.cwd_display = cwd;
+                    let git = find_git_root_and_branch(&self.cwd_path).map(|(_, branch)| GitChangeSummary {
+                        branch,
+                        ..GitChangeSummary::default()
+                    });
+                    self.store.set_cwd(&self.cwd_display, git);
+                    cmds.push(AppCommand::RefreshGitChanges);
+                }
                 StoreEffect::SetTerminalTitle(title) => {
                     cmds.push(AppCommand::SetTitle(title));
                 }

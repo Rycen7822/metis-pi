@@ -652,10 +652,14 @@ export class NativeHostServer {
 
 	private emitSessionReplaced(reason: string, previousSessionId?: string): void {
 		if (!this.historyView || this.disposed) return;
+		const cwd = this.session?.sessionManager.getCwd?.();
+		const projectTrusted = this.session?.projectTrusted;
 		this.emit("control", "session.replaced", {
 			snapshot: this.historyView.currentSnapshotKey("chat"),
 			reason,
 			...(previousSessionId ? { previousSessionId } : {}),
+			...(cwd ? { cwd } : {}),
+			...(typeof projectTrusted === "boolean" ? { projectTrusted } : {}),
 		});
 	}
 

@@ -87,7 +87,16 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
                 exit_dump: app.exit_dump,
             }]
         }
-        "/model" => open_model_selector(app),
+        "/model" => {
+            if let Some((provider, model_id)) = arg.split_once('/')
+                && !provider.trim().is_empty()
+                && !model_id.trim().is_empty()
+            {
+                apply_model_selection(app, provider.trim().to_string(), model_id.trim().to_string(), true)
+            } else {
+                open_model_selector(app)
+            }
+        }
         "/thinking" => {
             if arg.is_empty() {
                 open_thinking_selector(app);

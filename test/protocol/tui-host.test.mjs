@@ -2423,11 +2423,19 @@ test("cli host handles external user/custom messages, startup preflight error, n
 		setEnabledCalls += 1;
 		enabledModels = v ?? [];
 	};
-	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "smget-glob", type: "scoped_models.get", payload: { params: {} } });
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "smget-glob",
+		type: "scoped_models.get",
+		payload: { params: {} },
+	});
 	const smGlob = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "smget-glob");
 	assert.equal(smGlob.payload.ok, true);
-	assert.equal(smGlob.payload.result.models[0].enabled, false);
-	assert.equal(smGlob.payload.result.models[1].enabled, true);
+	assert.equal(smGlob.payload.result.models[0].modelId, "claude-4");
+	assert.equal(smGlob.payload.result.models[0].enabled, true);
+	assert.equal(smGlob.payload.result.models[1].modelId, "gpt-5.4");
+	assert.equal(smGlob.payload.result.models[1].enabled, false);
 
 	harness.send({
 		v: PROTOCOL_MAJOR,
@@ -2454,6 +2462,31 @@ test("cli host handles external user/custom messages, startup preflight error, n
 	assert.deepEqual(enabledModels, ["anthropic/claude-4:high", "openai/gpt-5.4"]);
 	assert.equal(scopedSet?.[0]?.thinkingLevel, "high");
 
+	enabledModels = ["openai/gpt-5.4", "anthropic/claude-4"];
+	setEnabledCalls = 0;
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "smget-ord", type: "scoped_models.get", payload: { params: {} } });
+	const smOrd = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "smget-ord");
+	assert.deepEqual(
+		smOrd.payload.result.models.map((m) => m.modelId),
+		["gpt-5.4", "claude-4"],
+	);
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "smset-reord",
+		type: "scoped_models.set",
+		payload: { models: ["anthropic/claude-4", "openai/gpt-5.4"] },
+	});
+	const smReord = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "smset-reord");
+	assert.equal(smReord.payload.ok, true);
+	assert.equal(smReord.payload.result.unchanged, undefined);
+	assert.equal(setEnabledCalls, 1);
+	assert.deepEqual(enabledModels, ["anthropic/claude-4", "openai/gpt-5.4"]);
+	assert.deepEqual(
+		scopedSet?.map((s) => s.model.id),
+		["claude-4", "gpt-5.4"],
+	);
+
 	harness.send({
 		v: PROTOCOL_MAJOR,
 		lane: "control",
@@ -2463,6 +2496,16 @@ test("cli host handles external user/custom messages, startup preflight error, n
 	});
 	const compCmd = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "comp-cmd");
 	assert.ok(compCmd.payload.items.some((i) => i.value === "/model "));
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "comp-unimpl",
+		type: "completion.query",
+		payload: { sessionEpoch: 1, draftRev: 1, trigger: "slash", cursor: 1, coordUnit: "utf16_code_unit", prefix: "", lineText: "/", limit: 50 },
+	});
+	const compAll = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "comp-unimpl");
+	assert.equal(compAll.payload.items.some((i) => i.label === "/share" || i.label === "/bug"), false);
 
 	harness.send({
 		v: PROTOCOL_MAJOR,
@@ -2482,6 +2525,13 @@ test("cli host handles external user/custom messages, startup preflight error, n
 	const compArg = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "comp-arg");
 	assert.deepEqual(compArg.payload.items.map((i) => i.value), ["refresh"]);
 
+	let activeCwd = "/repo/r4";
+	piSm.getCwd = () => activeCwd;
+	runtime.importFromJsonl = async (p) => {
+		importedPath = p;
+		activeCwd = "/tmp/imported-proj";
+		return { cancelled: false };
+	};
 	harness.send({
 		v: PROTOCOL_MAJOR,
 		lane: "control",
@@ -2491,9 +2541,21 @@ test("cli host handles external user/custom messages, startup preflight error, n
 	});
 	const impReplaced = await harness.nextFrame((f) => f.type === "session.replaced");
 	assert.equal(impReplaced.payload.reason, "session.import_jsonl");
+	assert.equal(impReplaced.payload.cwd, "/tmp/imported-proj");
 	const impResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "imp-1");
 	assert.equal(impResp.payload.ok, true);
 	assert.equal(importedPath, jsonlOut);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "tr-after-imp",
+		type: "trust.set",
+		payload: { cwd: "/tmp/stale-initial-proj", trusted: false, remember: true },
+	});
+	const trImp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "tr-after-imp");
+	assert.equal(trImp.payload.ok, true);
+	assert.equal(trImp.payload.result.cwd, "/tmp/imported-proj");
 
 	const scheduler = new DualLaneScheduler({ controlCreditBytes: 256 * 1024 });
 	const bigCtrl = {

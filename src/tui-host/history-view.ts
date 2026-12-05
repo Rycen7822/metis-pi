@@ -33,6 +33,7 @@ export interface HistoryEntryMetadata {
 export interface HistorySessionSource {
 	getSessionId(): string;
 	getLeafId(): string | null;
+	getCwd?(): string | undefined;
 	getEntryMetadata(id: string): HistoryEntryMetadata | undefined;
 	getEntriesMetadata(): readonly HistoryEntryMetadata[];
 	getBranchMetadata(fromId?: string | null): readonly HistoryEntryMetadata[];

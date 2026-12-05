@@ -340,6 +340,8 @@ export interface SessionReplacedPayload {
 	snapshot: SnapshotKey;
 	reason: string;
 	previousSessionId?: string;
+	cwd?: string;
+	projectTrusted?: boolean;
 }
 
 export interface TurnPromptPayload {

@@ -91,6 +91,7 @@ pub enum StoreEffect {
         clear: bool,
     },
     RefreshGitChanges,
+    SessionCwdChanged(String),
     SetTerminalTitle(String),
 }
 
@@ -543,6 +544,15 @@ impl AppStore {
                 self.stopping_run = false;
                 self.pending_steering.clear();
                 self.pending_follow_up.clear();
+                if let Some(trusted) = p.project_trusted
+                    && let ConnectionState::Ready { project_trusted, .. } = &mut self.connection
+                {
+                    *project_trusted = trusted;
+                }
+                if let Some(cwd) = p.cwd {
+                    self.set_cwd(&cwd, None);
+                    effects.push(StoreEffect::SessionCwdChanged(cwd));
+                }
                 let cancelled = self.doc.reset_for_session(Some(p.snapshot));
                 if !cancelled.is_empty() {
                     effects.push(StoreEffect::CancelOps(cancelled));
@@ -884,9 +894,16 @@ mod tests {
                 snapshot: snap("s2", 1),
                 reason: "switch".into(),
                 previous_session_id: Some("s1".into()),
+                cwd: Some("/tmp/imported-proj".into()),
+                project_trusted: Some(false),
             }),
         ));
         assert_eq!(store.session_epoch, 2);
+        assert!(matches!(
+            store.connection,
+            ConnectionState::Ready { project_trusted: false, .. }
+        ));
+        assert!(rep_fx.iter().any(|e| matches!(e, StoreEffect::SessionCwdChanged(c) if c == "/tmp/imported-proj")));
         assert!(store.pending_steering.is_empty());
         assert!(rep_fx.iter().any(|e| matches!(e, StoreEffect::RequestHistoryOpen { .. })));
 
