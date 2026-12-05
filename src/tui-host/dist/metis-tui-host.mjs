@@ -735,6 +735,7 @@ var HistoryViewService = class {
   storeGeneration = 1;
   branchViewEpoch = 1;
   projectionRev = 1;
+  projectedCache = /* @__PURE__ */ new Map();
   treeIndex;
   constructor(source, options) {
     this.source = source;
@@ -751,15 +752,18 @@ var HistoryViewService = class {
     this.storeGeneration++;
     this.branchViewEpoch++;
     this.projectionRev++;
+    this.projectedCache.clear();
     this.treeIndex = void 0;
     return this.currentSnapshotKey("chat");
   }
   bumpStoreGeneration() {
     this.storeGeneration++;
+    this.projectedCache.clear();
     this.treeIndex = void 0;
   }
   bumpBranchViewEpoch() {
     this.branchViewEpoch++;
+    this.projectedCache.clear();
   }
   bumpProjectionRev() {
     this.projectionRev++;
@@ -792,12 +796,28 @@ var HistoryViewService = class {
     return true;
   }
   projectedSequence(viewKind, snapshotLeafId) {
+    const cacheKey = [
+      this.source.getSessionId(),
+      this.effectiveStoreGeneration(),
+      this.effectiveBranchViewEpoch(),
+      viewKind,
+      snapshotLeafId ?? ""
+    ].join("\0");
+    const cached = this.projectedCache.get(cacheKey);
+    if (cached) return cached;
+    let result;
     if (viewKind === "tree") {
-      return [...this.source.getEntriesMetadata()];
+      result = [...this.source.getEntriesMetadata()];
+    } else {
+      const branch = this.source.getBranchMetadata(snapshotLeafId);
+      result = viewKind === "branch" ? [...branch] : selectCompactionAwareBranch(branch);
     }
-    const branch = this.source.getBranchMetadata(snapshotLeafId);
-    if (viewKind === "branch") return [...branch];
-    return selectCompactionAwareBranch(branch);
+    if (this.projectedCache.size >= 4) {
+      const oldest = this.projectedCache.keys().next().value;
+      if (oldest !== void 0) this.projectedCache.delete(oldest);
+    }
+    this.projectedCache.set(cacheKey, result);
+    return result;
   }
   isVisibleInView(meta, index, viewKind) {
     if (viewKind === "branch" || viewKind === "tree") return true;
@@ -1018,10 +1038,15 @@ var HistoryViewService = class {
     };
   }
   getTreeChildrenIndex() {
-    const all = this.source.getEntriesMetadata();
     const sessionId = this.source.getSessionId();
     const storeGeneration = this.effectiveStoreGeneration();
+    const branchViewEpoch = this.effectiveBranchViewEpoch();
+    const leafId = this.source.getLeafId();
     const idx = this.treeIndex;
+    if (idx !== void 0 && idx.sessionId === sessionId && idx.storeGeneration === storeGeneration && idx.branchViewEpoch === branchViewEpoch && idx.leafId === leafId) {
+      return idx.childrenByParent;
+    }
+    const all = this.source.getEntriesMetadata();
     if (idx !== void 0 && idx.sessionId === sessionId && idx.storeGeneration === storeGeneration && idx.indexedCount <= all.length && (idx.indexedCount === 0 || all[0]?.id === idx.firstId && all[idx.indexedCount - 1]?.id === idx.lastId)) {
       if (idx.indexedCount < all.length) {
         for (let i = idx.indexedCount; i < all.length; i++) {
@@ -1037,6 +1062,8 @@ var HistoryViewService = class {
         idx.firstId = all[0]?.id;
         idx.lastId = all[all.length - 1]?.id;
       }
+      idx.branchViewEpoch = branchViewEpoch;
+      idx.leafId = leafId;
       return idx.childrenByParent;
     }
     const childrenByParent = /* @__PURE__ */ new Map();
@@ -1052,6 +1079,8 @@ var HistoryViewService = class {
     this.treeIndex = {
       sessionId,
       storeGeneration,
+      branchViewEpoch,
+      leafId,
       indexedCount: all.length,
       firstId: all[0]?.id,
       lastId: all[all.length - 1]?.id,
@@ -1059,34 +1088,110 @@ var HistoryViewService = class {
     };
     return childrenByParent;
   }
+  toTreeChildItem(meta, childrenByParent) {
+    let preview;
+    const rawBytes = this.source.getRawLineByteLength?.(meta.id);
+    if (rawBytes === void 0 || rawBytes <= this.maxInlineEntryBytes) {
+      preview = extractTreePreview(this.source.getEntryForScan(meta.id), DEFAULT_MAX_TREE_PREVIEW_CHARS);
+    }
+    const label = this.source.getLabel?.(meta.id);
+    return {
+      entryId: meta.id,
+      parentId: meta.parentId,
+      entryType: meta.type,
+      ...meta.message?.role ? { role: meta.message.role } : {},
+      timestamp: meta.timestamp,
+      ...label ? { label } : {},
+      ...preview ? { preview } : {},
+      childCount: childrenByParent.get(meta.id)?.length ?? 0
+    };
+  }
+  readTreeWindow(req, childrenByParent) {
+    const limit = Math.min(Math.max(1, req.maxItems || DEFAULT_MAX_PAGE_ITEMS), 512);
+    const branch = this.projectedSequence("branch", req.snapshot.snapshotLeafId);
+    const picked = /* @__PURE__ */ new Map();
+    const branchIdx = /* @__PURE__ */ new Map();
+    for (let i = 0; i < branch.length; i++) branchIdx.set(branch[i].id, i);
+    if (branch.length === 0) {
+      const roots = (childrenByParent.get(null) ?? []).slice(0, limit);
+      return {
+        snapshot: req.snapshot,
+        items: roots.map((m) => this.toTreeChildItem(m, childrenByParent)),
+        hasMore: false,
+        windowComplete: true
+      };
+    }
+    const tailBudget = Math.min(branch.length, Math.min(limit, Math.max(1, Math.floor(limit * 0.7))));
+    const tailStart = branch.length - tailBudget;
+    for (let i = tailStart; i < branch.length; i++) {
+      const meta = branch[i];
+      picked.set(meta.id, meta);
+    }
+    for (let i = tailStart - 1; i >= 0 && picked.size < limit; i--) {
+      const meta = branch[i];
+      const children = childrenByParent.get(meta.id);
+      const isBranchPoint = children !== void 0 && children.length > 1;
+      const hasLabel = this.source.getLabel?.(meta.id) !== void 0;
+      if (!isBranchPoint && !hasLabel) continue;
+      picked.set(meta.id, meta);
+      if (isBranchPoint) {
+        for (const child of children) {
+          if (picked.size >= limit) break;
+          if (!branchIdx.has(child.id)) picked.set(child.id, child);
+        }
+      }
+    }
+    if (picked.size < limit && branch.length > 0 && !picked.has(branch[0].id)) {
+      picked.set(branch[0].id, branch[0]);
+    }
+    const ordered = [];
+    const emitted = /* @__PURE__ */ new Set();
+    const pushWithSideChildren = (meta) => {
+      if (emitted.has(meta.id)) return;
+      emitted.add(meta.id);
+      ordered.push(meta);
+      const children = childrenByParent.get(meta.id);
+      if (!children || children.length <= 1) return;
+      for (const child of children) {
+        if (ordered.length >= limit) break;
+        if (!branchIdx.has(child.id) && !emitted.has(child.id)) {
+          emitted.add(child.id);
+          ordered.push(child);
+        }
+      }
+    };
+    for (let i = 0; i < branch.length && ordered.length < limit; i++) {
+      const meta = branch[i];
+      if (picked.has(meta.id)) pushWithSideChildren(meta);
+    }
+    for (const meta of picked.values()) {
+      if (ordered.length >= limit) break;
+      if (!emitted.has(meta.id)) {
+        emitted.add(meta.id);
+        ordered.push(meta);
+      }
+    }
+    return {
+      snapshot: req.snapshot,
+      items: ordered.map((m) => this.toTreeChildItem(m, childrenByParent)),
+      hasMore: false,
+      windowComplete: true
+    };
+  }
   readTreeChildren(req) {
     if (!this.isSnapshotValid(req.snapshot)) {
       throw new Error("SnapshotKey is stale; re-open tree view");
     }
     const childrenByParent = this.getTreeChildrenIndex();
+    if (req.window) {
+      return this.readTreeWindow(req, childrenByParent);
+    }
     const targetParent = req.parentId ?? null;
     const matching = childrenByParent.get(targetParent) ?? [];
     const startOffset = req.cursor ? Math.max(0, Number(req.cursor) || 0) : 0;
     const limit = Math.min(Math.max(1, req.maxItems || DEFAULT_MAX_PAGE_ITEMS), DEFAULT_MAX_PAGE_ITEMS);
     const slice = matching.slice(startOffset, startOffset + limit);
-    const items = slice.map((meta) => {
-      let preview;
-      const rawBytes = this.source.getRawLineByteLength?.(meta.id);
-      if (rawBytes === void 0 || rawBytes <= this.maxInlineEntryBytes) {
-        preview = extractTreePreview(this.source.getEntryForScan(meta.id), DEFAULT_MAX_TREE_PREVIEW_CHARS);
-      }
-      const label = this.source.getLabel?.(meta.id);
-      return {
-        entryId: meta.id,
-        parentId: meta.parentId,
-        entryType: meta.type,
-        ...meta.message?.role ? { role: meta.message.role } : {},
-        timestamp: meta.timestamp,
-        ...label ? { label } : {},
-        ...preview ? { preview } : {},
-        childCount: childrenByParent.get(meta.id)?.length ?? 0
-      };
-    });
+    const items = slice.map((meta) => this.toTreeChildItem(meta, childrenByParent));
     const nextOffset = startOffset + slice.length;
     const hasMore = nextOffset < matching.length;
     return {
