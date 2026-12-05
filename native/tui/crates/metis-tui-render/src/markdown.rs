@@ -3,12 +3,17 @@ use crate::provenance::{
     CopySpan, CopySpanKind, RowBreakKind, StyledRow, StyledSpan, WrapInputSpan, WrapOptions,
     wrap_spans,
 };
-use crate::text::{SanitizeMode, display_width, sanitize_osc8_url, sanitize_untrusted};
+use crate::text::{
+    SanitizeMode, display_width, raw_prefix_for_sanitized_multiline, sanitize_osc8_url,
+    sanitize_untrusted,
+};
 use crate::theme::{Style, Theme, ThemeToken};
 use pulldown_cmark::{
     Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 const MAX_UNBROKEN_WORD_WIDTH: usize = 30;
 
@@ -228,8 +233,9 @@ impl TableHoldbackScanner {
         let is_header = segs.as_deref().is_some_and(is_table_header_segments);
         let is_delimiter = segs.as_deref().is_some_and(is_table_delimiter_segments);
 
-        if strip_blockquote_prefix(line).is_empty() {
+        if strip_blockquote_prefix(line).is_empty() || (self.in_table && segs.is_none()) {
             self.in_table = false;
+            self.confirmed_table_start = None;
         }
         if let Some(prev) = self.previous_line
             && prev.fence_kind != FenceKind::Other
@@ -259,6 +265,11 @@ impl TableHoldbackScanner {
         self.fence_tracker.advance(line);
         if fence_kind != FenceKind::Outside && self.fence_tracker.kind() == FenceKind::Outside {
             self.in_table = false;
+            self.confirmed_table_start = None;
+        } else if fence_kind == FenceKind::Outside && self.fence_tracker.kind() != FenceKind::Outside {
+            self.in_table = false;
+            self.confirmed_table_start = None;
+            self.pending_header_start = None;
         }
         self.source_offset = self.source_offset.saturating_add(source_line.len());
     }
@@ -410,6 +421,12 @@ pub struct StreamingMarkdown {
     stable_block_count: usize,
     cache_hits: usize,
     block_renders: usize,
+    committed_raw: String,
+    committed_rows: Vec<StyledRow>,
+    committed_block_count: usize,
+    has_link_ref_defs: bool,
+    has_mermaid_blocks: bool,
+    last_is_final: bool,
 }
 
 impl Default for StreamingMarkdown {
@@ -429,6 +446,12 @@ impl StreamingMarkdown {
             stable_block_count: 0,
             cache_hits: 0,
             block_renders: 0,
+            committed_raw: String::new(),
+            committed_rows: Vec::new(),
+            committed_block_count: 0,
+            has_link_ref_defs: false,
+            has_mermaid_blocks: false,
+            last_is_final: false,
         }
     }
 
@@ -438,6 +461,16 @@ impl StreamingMarkdown {
         self.cached_theme = None;
         self.scanner.reset();
         self.stable_block_count = 0;
+        self.reset_incremental();
+    }
+
+    fn reset_incremental(&mut self) {
+        self.committed_raw.clear();
+        self.committed_rows.clear();
+        self.committed_block_count = 0;
+        self.has_link_ref_defs = false;
+        self.has_mermaid_blocks = false;
+        self.scanner.reset();
     }
 
     pub fn stable_block_count(&self) -> usize {
@@ -472,40 +505,82 @@ impl StreamingMarkdown {
         let width = width.max(1);
         if self.cached_width != width || self.cached_theme.as_ref() != Some(theme) {
             self.block_cache.clear();
+            self.reset_incremental();
             self.cached_width = width;
             self.cached_theme = Some(theme.clone());
         }
 
-        let sanitized = sanitize_untrusted(markdown, SanitizeMode::Multiline);
-        let prepared = if is_final {
-            sanitized.as_ref()
-        } else {
-            trim_partial_closing_fence(&sanitized)
-        };
+        let mermaid_final_flip = is_final && !self.last_is_final && self.has_mermaid_blocks;
+        let final_reverted = !is_final && self.last_is_final;
+        if self.has_link_ref_defs
+            || !markdown.starts_with(&self.committed_raw)
+            || mermaid_final_flip
+            || final_reverted
+        {
+            self.reset_incremental();
+        }
+        self.last_is_final = is_final;
 
-        if prepared.trim().is_empty() {
-            self.scanner.reset();
-            self.stable_block_count = 0;
-            return Vec::new();
+        let mut raw_tail = &markdown[self.committed_raw.len()..];
+        let mut sanitized_tail = sanitize_untrusted(raw_tail, SanitizeMode::Multiline);
+
+        if !self.has_link_ref_defs && may_contain_link_ref_def(&sanitized_tail) {
+            self.has_link_ref_defs = true;
+            if !self.committed_raw.is_empty() {
+                self.reset_incremental();
+                self.has_link_ref_defs = true;
+                raw_tail = markdown;
+                sanitized_tail = sanitize_untrusted(raw_tail, SanitizeMode::Multiline);
+            }
         }
 
-        let blocks = split_top_level_blocks(prepared);
+        let mut prepared_tail = if is_final {
+            sanitized_tail.as_ref()
+        } else {
+            trim_partial_closing_fence(&sanitized_tail)
+        };
+
+        if prepared_tail.trim().is_empty() {
+            if !self.committed_raw.is_empty() {
+                self.reset_incremental();
+                raw_tail = markdown;
+                sanitized_tail = sanitize_untrusted(raw_tail, SanitizeMode::Multiline);
+                prepared_tail = if is_final {
+                    sanitized_tail.as_ref()
+                } else {
+                    trim_partial_closing_fence(&sanitized_tail)
+                };
+            }
+            if prepared_tail.trim().is_empty() {
+                self.scanner.reset();
+                self.stable_block_count = 0;
+                return Vec::new();
+            }
+        }
+
+        let mut blocks = split_top_level_blocks(prepared_tail);
         if blocks.is_empty() {
-            self.stable_block_count = 0;
-            return Vec::new();
+            if !self.committed_raw.is_empty() {
+                self.reset_incremental();
+                raw_tail = markdown;
+                sanitized_tail = sanitize_untrusted(raw_tail, SanitizeMode::Multiline);
+                prepared_tail = if is_final {
+                    sanitized_tail.as_ref()
+                } else {
+                    trim_partial_closing_fence(&sanitized_tail)
+                };
+                blocks = split_top_level_blocks(prepared_tail);
+            }
+            if blocks.is_empty() {
+                self.stable_block_count = 0;
+                return Vec::new();
+            }
         }
 
-        let completed_len = if is_final {
-            prepared.len()
-        } else if blocks.len() > 1 {
-            blocks[blocks.len() - 2].end
-        } else {
-            0
-        };
         if is_final {
             self.scanner.reset();
         } else {
-            self.scanner.scan(prepared, completed_len);
+            self.scanner.scan(prepared_tail, 0);
         }
 
         let holdback_start = if is_final {
@@ -514,19 +589,75 @@ impl StreamingMarkdown {
             self.scanner.holdback_start()
         };
 
-        let mut next_cache: HashMap<BlockCacheKey, Vec<StyledRow>> = HashMap::new();
-        let mut output: Vec<StyledRow> = Vec::new();
-        let mut stable_blocks = 0usize;
         let total = blocks.len();
+        let mut commit_count = 0usize;
+        if !is_final && !self.has_link_ref_defs {
+            for (idx, range) in blocks.iter().enumerate() {
+                let has_next = idx + 1 < total;
+                let is_stable = has_next && holdback_start.is_none_or(|hb| range.end <= hb);
+                if !is_stable {
+                    break;
+                }
+                let next_start = blocks[idx + 1].start;
+                if next_start == 0 || prepared_tail.as_bytes()[next_start - 1] != b'\n' {
+                    break;
+                }
+                commit_count = idx + 1;
+            }
+        }
+
+        let commit_raw_advance = if commit_count > 0 {
+            let san_end = blocks[commit_count].start;
+            match &sanitized_tail {
+                Cow::Borrowed(_) => Some(san_end),
+                Cow::Owned(_) => raw_prefix_for_sanitized_multiline(raw_tail, san_end),
+            }
+        } else {
+            None
+        };
+        if commit_raw_advance.is_none() {
+            commit_count = 0;
+        }
+
+        self.cache_hits += self.committed_block_count;
+        let mut next_cache: HashMap<BlockCacheKey, Vec<StyledRow>> = HashMap::new();
+        let mut tail_output: Vec<StyledRow> = Vec::new();
+        let mut tail_stable_blocks = 0usize;
 
         for (idx, range) in blocks.iter().enumerate() {
-            let block_src = &prepared[range.start..range.end];
+            let block_src = &prepared_tail[range.start..range.end];
             let has_next = idx + 1 < total;
             let is_stable = is_final
                 || (has_next && holdback_start.is_none_or(|hb| range.end <= hb));
 
-            if is_stable {
-                stable_blocks += 1;
+            if idx < commit_count {
+                tail_stable_blocks += 1;
+                if block_src.contains("mermaid") {
+                    self.has_mermaid_blocks = true;
+                }
+                let key = BlockCacheKey {
+                    source: block_src.to_string(),
+                    width,
+                    has_next_block: has_next,
+                };
+                let rendered = if let Some(cached) = self.block_cache.remove(&key) {
+                    self.cache_hits += 1;
+                    cached
+                } else {
+                    self.block_renders += 1;
+                    render_block_markdown(
+                        block_src,
+                        width,
+                        theme,
+                        &self.options,
+                        hooks,
+                        has_next,
+                    )
+                };
+                self.committed_rows.extend(rendered);
+                self.committed_block_count += 1;
+            } else if is_stable {
+                tail_stable_blocks += 1;
                 let key = BlockCacheKey {
                     source: block_src.to_string(),
                     width,
@@ -534,7 +665,7 @@ impl StreamingMarkdown {
                 };
                 if let Some(cached) = self.block_cache.remove(&key) {
                     self.cache_hits += 1;
-                    output.extend(cached.iter().cloned());
+                    tail_output.extend(cached.iter().cloned());
                     next_cache.insert(key, cached);
                     continue;
                 }
@@ -547,7 +678,7 @@ impl StreamingMarkdown {
                     hooks,
                     has_next,
                 );
-                output.extend(rendered.iter().cloned());
+                tail_output.extend(rendered.iter().cloned());
                 next_cache.insert(key, rendered);
             } else {
                 self.block_renders += 1;
@@ -559,14 +690,52 @@ impl StreamingMarkdown {
                     hooks,
                     has_next,
                 );
-                output.extend(rendered);
+                tail_output.extend(rendered);
             }
         }
 
+        if let Some(raw_adv) = commit_raw_advance {
+            self.committed_raw.push_str(&raw_tail[..raw_adv]);
+            self.scanner.reset();
+        }
         self.block_cache = next_cache;
-        self.stable_block_count = stable_blocks;
+        self.stable_block_count = self.committed_block_count + tail_stable_blocks - commit_count;
+
+        let mut output = Vec::with_capacity(self.committed_rows.len() + tail_output.len());
+        output.extend(self.committed_rows.iter().cloned());
+        output.extend(tail_output);
         output
     }
+
+    pub fn render_arc(
+        &mut self,
+        markdown: &str,
+        width: usize,
+        theme: &Theme,
+        hooks: &dyn MarkdownHooks,
+        is_final: bool,
+    ) -> Arc<[StyledRow]> {
+        Arc::from(self.render(markdown, width, theme, hooks, is_final))
+    }
+}
+
+fn may_contain_link_ref_def(src: &str) -> bool {
+    if !src.contains("]:") {
+        return false;
+    }
+    let mut tracker = FenceTracker::new();
+    for segment in src.split_inclusive('\n') {
+        let line = segment.strip_suffix('\n').unwrap_or(segment);
+        if tracker.kind() == FenceKind::Outside {
+            let unquoted = strip_blockquote_prefix(line);
+            let trimmed = unquoted.trim_start_matches(' ');
+            if trimmed.starts_with('[') && trimmed.contains("]:") {
+                return true;
+            }
+        }
+        tracker.advance(line);
+    }
+    false
 }
 
 pub fn render_markdown(
@@ -1772,5 +1941,89 @@ mod tests {
         };
         let fb_rows = render_markdown("[docs](https://example.com)", 60, &theme, &no_osc8, &NoopMarkdownHooks);
         assert_eq!(fb_rows[0].plain_text(), "docs (https://example.com)");
+    }
+
+    #[test]
+    fn incremental_streaming_matches_fresh_render_at_every_prefix() {
+        let theme = Theme::metis_default();
+        let hooks = NoopMarkdownHooks;
+
+        let corpus = concat!(
+            "# Title\r\n\r\n",
+            "Intro paragraph with `inline`, **bold**, *em*, and [ref-link][r1].\n\n",
+            "> Outer quote\n> > Inner quote\n> > - nested quoted item\n\n",
+            "1. First ordered\n   - Nested bullet\n   - [x] Task done\n2. Second ordered\n\n",
+            "| Col A | Col B |\n| :--- | ---: |\n| alpha | beta |\n| gamma | delta |\n\n",
+            "```rust\nfn main() {\n    let s = \"```\";\n    println!(\"{s}\");\n}\n```\n\n",
+            "Inline math $x^2 + y^2 = z^2$ and display:\n\n",
+            "$$\n\\frac{a}{b}\n$$\n\n",
+            "Final para with \x1b[31mescape\x1b[0m and CJK 你好世界.\n\n",
+            "[r1]: https://example.com/ref\n",
+        );
+
+        let mut md = StreamingMarkdown::default();
+        let boundaries: Vec<usize> = corpus.char_indices().map(|(i, c)| i + c.len_utf8()).collect();
+
+        for &end in &boundaries {
+            let prefix = &corpus[..end];
+            let inc_rows = md.render(prefix, 48, &theme, &hooks, false);
+            let mut fresh = StreamingMarkdown::default();
+            let fresh_rows = fresh.render(prefix, 48, &theme, &hooks, false);
+            assert_eq!(inc_rows, fresh_rows, "mismatch at streaming prefix len={end}");
+        }
+
+        let inc_final = md.render(corpus, 48, &theme, &hooks, true);
+        let mut fresh_final_md = StreamingMarkdown::default();
+        let fresh_final = fresh_final_md.render(corpus, 48, &theme, &hooks, true);
+        assert_eq!(inc_final, fresh_final, "mismatch at final render");
+        assert_eq!(
+            Arc::from(inc_final.clone()),
+            md.render_arc(corpus, 48, &theme, &hooks, true)
+        );
+
+        let no_ref_corpus = concat!(
+            "# Heading 1\n\n",
+            "Paragraph with [inline](https://example.com) and **bold**.\n\n",
+            "> Blockquote\n> > Nested quote\n\n",
+            "- Bullet 1\n  - Nested 1a\n  - [x] Done\n- Bullet 2\n\n",
+            "| A | B |\n| - | - |\n| 1 | 2 |\n\n",
+            "```rs\nlet x = 42;\n```\n\n",
+            "End paragraph.",
+        );
+        let mut inc_md = StreamingMarkdown::default();
+        let nr_bounds: Vec<usize> = no_ref_corpus
+            .char_indices()
+            .map(|(i, c)| i + c.len_utf8())
+            .collect();
+        for &end in &nr_bounds {
+            let prefix = &no_ref_corpus[..end];
+            let inc_rows = inc_md.render(prefix, 48, &theme, &hooks, false);
+            let mut fresh = StreamingMarkdown::default();
+            assert_eq!(inc_rows, fresh.render(prefix, 48, &theme, &hooks, false));
+        }
+        assert!(inc_md.committed_block_count >= 5);
+        assert_eq!(
+            inc_md.render(no_ref_corpus, 48, &theme, &hooks, true),
+            StreamingMarkdown::default().render(no_ref_corpus, 48, &theme, &hooks, true)
+        );
+    }
+
+    #[test]
+    fn incremental_streaming_handles_non_append_edits_and_width_changes() {
+        let theme = Theme::metis_default();
+        let hooks = NoopMarkdownHooks;
+        let mut md = StreamingMarkdown::default();
+
+        let doc1 = "Block A.\n\nBlock B.\n\nBlock C.";
+        let _ = md.render(doc1, 50, &theme, &hooks, false);
+
+        let doc_edited = "Block A edited.\n\nBlock B.\n\nBlock C.";
+        let r_edited = md.render(doc_edited, 50, &theme, &hooks, false);
+        let mut fresh = StreamingMarkdown::default();
+        assert_eq!(r_edited, fresh.render(doc_edited, 50, &theme, &hooks, false));
+
+        let r_narrow = md.render(doc_edited, 20, &theme, &hooks, true);
+        let mut fresh_narrow = StreamingMarkdown::default();
+        assert_eq!(r_narrow, fresh_narrow.render(doc_edited, 20, &theme, &hooks, true));
     }
 }

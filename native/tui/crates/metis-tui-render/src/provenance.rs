@@ -142,18 +142,32 @@ impl StyledRow {
         if prefixes.is_empty() {
             return;
         }
-        let mut shift = 0;
-        let mut new_cells = Vec::with_capacity(prefixes.len() + self.cells.len());
-        let mut new_copy = Vec::with_capacity(prefixes.len() + self.copy_spans.len());
-        push_segments(prefixes.iter().cloned(), &mut new_cells, &mut new_copy, &mut shift);
-        new_cells.append(&mut self.cells);
-        for mut cs in self.copy_spans.drain(..) {
+        let orig_cells = self.cells.len();
+        let orig_copy = self.copy_spans.len();
+        let extra_cells = prefixes.iter().filter(|(s, _)| !s.text.is_empty()).count();
+        self.cells.reserve(extra_cells);
+        self.copy_spans.reserve(prefixes.len());
+
+        let mut shift = 0usize;
+        for (span, kind) in prefixes {
+            let w = span.display_width();
+            self.copy_spans.push(CopySpan {
+                col_start: shift,
+                col_end: shift + w,
+                kind: kind.clone(),
+            });
+            shift += w;
+            if !span.text.is_empty() {
+                self.cells.push(span.clone());
+            }
+        }
+        for cs in &mut self.copy_spans[..orig_copy] {
             cs.col_start += shift;
             cs.col_end += shift;
-            new_copy.push(cs);
         }
-        self.cells = new_cells;
-        self.copy_spans = new_copy;
+        let added_cells = self.cells.len() - orig_cells;
+        self.cells.rotate_right(added_cells);
+        self.copy_spans.rotate_right(prefixes.len());
     }
 
     pub fn append(&mut self, suffixes: &[(StyledSpan, CopySpanKind)]) {
@@ -280,8 +294,8 @@ struct Atom<'a> {
     byte_end: usize,
 }
 
-struct Token<'a> {
-    atoms: Vec<Atom<'a>>,
+struct Token {
+    range: std::ops::Range<usize>,
     width: usize,
     is_space: bool,
 }
@@ -340,25 +354,34 @@ impl<'a, 'o> RowAccumulator<'a, 'o> {
 /// and exact `CopySpan` provenance.
 pub fn wrap_spans(spans: &[WrapInputSpan], max_width: usize, opts: &WrapOptions) -> Vec<StyledRow> {
     let max_width = max_width.max(1);
-    let logical_lines = split_input_by_newlines(spans);
-    let mut rows = Vec::new();
-    let total_lines = logical_lines.len();
-
-    for (line_idx, line_spans) in logical_lines.into_iter().enumerate() {
-        let is_last_line = line_idx + 1 == total_lines;
-        let line_end_break = if is_last_line {
-            opts.final_break
+    let mut rows = if !spans.iter().any(|s| s.span.text.contains('\n')) {
+        if opts.preserve_whitespace {
+            wrap_preformatted_line(spans, max_width, opts, opts.final_break)
         } else {
-            RowBreakKind::HardNewline
-        };
+            wrap_prose_line(spans, max_width, opts, opts.final_break)
+        }
+    } else {
+        let logical_lines = split_input_by_newlines(spans);
+        let mut out = Vec::with_capacity(logical_lines.len());
+        let total_lines = logical_lines.len();
 
-        let mut line_rows = if opts.preserve_whitespace {
-            wrap_preformatted_line(&line_spans, max_width, opts, line_end_break)
-        } else {
-            wrap_prose_line(&line_spans, max_width, opts, line_end_break)
-        };
-        rows.append(&mut line_rows);
-    }
+        for (line_idx, line_spans) in logical_lines.into_iter().enumerate() {
+            let is_last_line = line_idx + 1 == total_lines;
+            let line_end_break = if is_last_line {
+                opts.final_break
+            } else {
+                RowBreakKind::HardNewline
+            };
+
+            let mut line_rows = if opts.preserve_whitespace {
+                wrap_preformatted_line(&line_spans, max_width, opts, line_end_break)
+            } else {
+                wrap_prose_line(&line_spans, max_width, opts, line_end_break)
+            };
+            out.append(&mut line_rows);
+        }
+        out
+    };
 
     if rows.is_empty() {
         let mut row = StyledRow::empty_logical(opts.final_break);
@@ -399,23 +422,40 @@ fn split_input_by_newlines(spans: &[WrapInputSpan]) -> Vec<Vec<WrapInputSpan>> {
 }
 
 fn spans_to_atoms(spans: &[WrapInputSpan]) -> Vec<Atom<'_>> {
-    let mut atoms = Vec::new();
+    let total_bytes: usize = spans.iter().map(|s| s.span.text.len()).sum();
+    let mut atoms = Vec::with_capacity(total_bytes);
     let mut synthetic_offset = 0usize;
     for item in spans {
         let mut offset = item.source_offset.unwrap_or(synthetic_offset);
         let hyperlink = item.span.hyperlink.as_deref();
-        for g in item.span.text.graphemes(true) {
-            let len = g.len();
-            atoms.push(Atom {
-                grapheme: g,
-                width: grapheme_width(g),
-                style: item.span.style,
-                hyperlink,
-                is_decoration: item.is_decoration,
-                byte_start: offset,
-                byte_end: offset + len,
-            });
-            offset += len;
+        let text = item.span.text.as_str();
+        if text.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+            for idx in 0..text.len() {
+                atoms.push(Atom {
+                    grapheme: &text[idx..idx + 1],
+                    width: 1,
+                    style: item.span.style,
+                    hyperlink,
+                    is_decoration: item.is_decoration,
+                    byte_start: offset,
+                    byte_end: offset + 1,
+                });
+                offset += 1;
+            }
+        } else {
+            for g in text.graphemes(true) {
+                let len = g.len();
+                atoms.push(Atom {
+                    grapheme: g,
+                    width: grapheme_width(g),
+                    style: item.span.style,
+                    hyperlink,
+                    is_decoration: item.is_decoration,
+                    byte_start: offset,
+                    byte_end: offset + len,
+                });
+                offset += len;
+            }
         }
         synthetic_offset = offset;
     }
@@ -461,18 +501,19 @@ fn wrap_prose_line(
         return empty_prefixed_row(opts, end_break);
     }
 
-    let tokens = tokenize_atoms(atoms);
+    let tokens = tokenize_atoms(&atoms);
     let mut acc = RowAccumulator::new(max_width, opts);
 
     for token in tokens {
         let avail = acc.avail();
+        let slice = &atoms[token.range];
 
         if !token.is_space && token.width > avail {
             if !acc.cur.is_empty() {
                 let bridge = pop_trailing_spaces(&mut acc.cur, &mut acc.cur_w);
                 acc.flush(RowBreakKind::SoftWrap, bridge);
             }
-            for atom in token.atoms {
+            for &atom in slice {
                 acc.push_atom(atom);
             }
             continue;
@@ -481,7 +522,7 @@ fn wrap_prose_line(
         if acc.cur_w > 0 && acc.cur_w + token.width > avail {
             let mut bridge = pop_trailing_spaces(&mut acc.cur, &mut acc.cur_w);
             if token.is_space {
-                for a in &token.atoms {
+                for a in slice {
                     bridge.push_str(a.grapheme);
                 }
                 acc.flush(RowBreakKind::SoftWrap, bridge);
@@ -489,12 +530,12 @@ fn wrap_prose_line(
             }
             acc.flush(RowBreakKind::SoftWrap, bridge);
             acc.cur_w = token.width;
-            acc.cur.extend(token.atoms);
+            acc.cur.extend_from_slice(slice);
             continue;
         }
 
         acc.cur_w += token.width;
-        acc.cur.extend(token.atoms);
+        acc.cur.extend_from_slice(slice);
     }
 
     if !acc.cur.is_empty() || acc.rows.is_empty() {
@@ -520,107 +561,119 @@ fn pop_trailing_spaces(atoms: &mut Vec<Atom<'_>>, cur_w: &mut usize) -> String {
     " ".repeat(count)
 }
 
-fn tokenize_atoms<'a>(atoms: Vec<Atom<'a>>) -> Vec<Token<'a>> {
+fn tokenize_atoms(atoms: &[Atom<'_>]) -> Vec<Token> {
     let mut tokens = Vec::new();
-    let mut cur: Vec<Atom<'a>> = Vec::new();
+    let mut cur_start = 0usize;
     let mut cur_w = 0usize;
     let mut cur_space: Option<bool> = None;
 
-    let flush = |tokens: &mut Vec<Token<'a>>,
-                 cur: &mut Vec<Atom<'a>>,
-                 cur_w: &mut usize,
-                 cur_space: &mut Option<bool>| {
-        if !cur.is_empty() {
-            tokens.push(Token {
-                atoms: std::mem::take(cur),
-                width: *cur_w,
-                is_space: cur_space.unwrap_or(false),
-            });
-            *cur_w = 0;
-            *cur_space = None;
-        }
-    };
-
-    for atom in atoms {
+    for (idx, atom) in atoms.iter().enumerate() {
         let is_space = atom.grapheme == " ";
         if !is_space && is_cjk_breakable(atom.grapheme) {
-            flush(&mut tokens, &mut cur, &mut cur_w, &mut cur_space);
-            let w = atom.width;
+            if idx > cur_start {
+                tokens.push(Token {
+                    range: cur_start..idx,
+                    width: cur_w,
+                    is_space: cur_space.unwrap_or(false),
+                });
+            }
             tokens.push(Token {
-                atoms: vec![atom],
-                width: w,
+                range: idx..idx + 1,
+                width: atom.width,
                 is_space: false,
             });
+            cur_start = idx + 1;
+            cur_w = 0;
+            cur_space = None;
             continue;
         }
-        if cur_space.is_some_and(|s| s != is_space) {
-            flush(&mut tokens, &mut cur, &mut cur_w, &mut cur_space);
+        if cur_space.is_some_and(|s| s != is_space) && idx > cur_start {
+            tokens.push(Token {
+                range: cur_start..idx,
+                width: cur_w,
+                is_space: cur_space.unwrap_or(false),
+            });
+            cur_start = idx;
+            cur_w = 0;
         }
         cur_space = Some(is_space);
         cur_w += atom.width;
-        cur.push(atom);
     }
-    flush(&mut tokens, &mut cur, &mut cur_w, &mut cur_space);
+    if atoms.len() > cur_start {
+        tokens.push(Token {
+            range: cur_start..atoms.len(),
+            width: cur_w,
+            is_space: cur_space.unwrap_or(false),
+        });
+    }
     tokens
 }
 
 fn build_row_from_atoms(atoms: &[Atom<'_>], line_break: RowBreakKind, soft_wrap_bridge: String) -> StyledRow {
     let mut cells: Vec<StyledSpan> = Vec::new();
     let mut copy_spans: Vec<CopySpan> = Vec::new();
-    let mut col = 0usize;
 
-    for atom in atoms {
-        if let Some(last) = cells.last_mut()
-            && last.style == atom.style
-            && last.hyperlink.as_deref() == atom.hyperlink
-        {
-            last.text.push_str(atom.grapheme);
-        } else {
-            cells.push(StyledSpan {
-                text: atom.grapheme.to_string(),
-                style: atom.style,
-                hyperlink: atom.hyperlink.map(str::to_string),
-            });
+    let mut i = 0usize;
+    while i < atoms.len() {
+        let style = atoms[i].style;
+        let hyperlink = atoms[i].hyperlink;
+        let mut byte_len = atoms[i].grapheme.len();
+        let mut j = i + 1;
+        while j < atoms.len() && atoms[j].style == style && atoms[j].hyperlink == hyperlink {
+            byte_len += atoms[j].grapheme.len();
+            j += 1;
         }
+        let mut text = String::with_capacity(byte_len);
+        for a in &atoms[i..j] {
+            text.push_str(a.grapheme);
+        }
+        cells.push(StyledSpan {
+            text,
+            style,
+            hyperlink: hyperlink.map(str::to_string),
+        });
+        i = j;
+    }
 
-        let atom_end = col + atom.width;
-        if atom.is_decoration {
-            if let Some(last) = copy_spans.last_mut()
-                && matches!(last.kind, CopySpanKind::Decoration)
-                && last.col_end == col
-            {
-                last.col_end = atom_end;
-            } else {
-                copy_spans.push(CopySpan {
-                    col_start: col,
-                    col_end: atom_end,
-                    kind: CopySpanKind::Decoration,
-                });
+    let mut col = 0usize;
+    let mut i = 0usize;
+    while i < atoms.len() {
+        let col_start = col;
+        if atoms[i].is_decoration {
+            while i < atoms.len() && atoms[i].is_decoration {
+                col += atoms[i].width;
+                i += 1;
             }
-        } else if let Some(last) = copy_spans.last_mut()
-            && let CopySpanKind::LogicalRange {
-                text,
-                byte_end,
-                ..
-            } = &mut last.kind
-            && last.col_end == col
-        {
-            text.push_str(atom.grapheme);
-            *byte_end = atom.byte_end;
-            last.col_end = atom_end;
-        } else {
             copy_spans.push(CopySpan {
-                col_start: col,
-                col_end: atom_end,
+                col_start,
+                col_end: col,
+                kind: CopySpanKind::Decoration,
+            });
+        } else {
+            let start_idx = i;
+            let byte_start = atoms[i].byte_start;
+            let mut byte_len = 0usize;
+            let mut byte_end = byte_start;
+            while i < atoms.len() && !atoms[i].is_decoration {
+                col += atoms[i].width;
+                byte_len += atoms[i].grapheme.len();
+                byte_end = atoms[i].byte_end;
+                i += 1;
+            }
+            let mut text = String::with_capacity(byte_len);
+            for a in &atoms[start_idx..i] {
+                text.push_str(a.grapheme);
+            }
+            copy_spans.push(CopySpan {
+                col_start,
+                col_end: col,
                 kind: CopySpanKind::LogicalRange {
-                    text: atom.grapheme.to_string(),
-                    byte_start: atom.byte_start,
-                    byte_end: atom.byte_end,
+                    text,
+                    byte_start,
+                    byte_end,
                 },
             });
         }
-
-        col = atom_end;
     }
 
     StyledRow {

@@ -98,9 +98,63 @@ impl CellWidth {
     }
 }
 
+const CELL_GRAPHEME_INLINE_CAP: usize = 8;
+
+#[derive(Clone, Debug)]
+enum CellGrapheme {
+    Inline { buf: [u8; CELL_GRAPHEME_INLINE_CAP], len: u8 },
+    Heap(Box<str>),
+}
+
+impl CellGrapheme {
+    const fn empty() -> Self {
+        Self::Inline {
+            buf: [0u8; CELL_GRAPHEME_INLINE_CAP],
+            len: 0,
+        }
+    }
+
+    const fn space() -> Self {
+        let mut buf = [0u8; CELL_GRAPHEME_INLINE_CAP];
+        buf[0] = b' ';
+        Self::Inline { buf, len: 1 }
+    }
+
+    #[inline]
+    fn from_char(ch: char) -> Self {
+        let mut buf = [0u8; CELL_GRAPHEME_INLINE_CAP];
+        let encoded = ch.encode_utf8(&mut buf);
+        let len = encoded.len() as u8;
+        Self::Inline { buf, len }
+    }
+
+    #[inline]
+    fn from_str(s: &str) -> Self {
+        let len = s.len();
+        if len <= CELL_GRAPHEME_INLINE_CAP {
+            let mut buf = [0u8; CELL_GRAPHEME_INLINE_CAP];
+            buf[..len].copy_from_slice(s.as_bytes());
+            Self::Inline { buf, len: len as u8 }
+        } else {
+            Self::Heap(Box::from(s))
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { buf, len } => {
+                let n = usize::from(*len).min(CELL_GRAPHEME_INLINE_CAP);
+                std::str::from_utf8(&buf[..n]).unwrap_or("")
+            }
+            Self::Heap(s) => s,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct CanvasCell {
-    grapheme: String,
+    grapheme: CellGrapheme,
     width: CellWidth,
     role: CellRole,
     line_mask: u8,
@@ -111,7 +165,7 @@ struct CanvasCell {
 impl Default for CanvasCell {
     fn default() -> Self {
         Self {
-            grapheme: " ".to_string(),
+            grapheme: CellGrapheme::space(),
             width: CellWidth::Normal,
             role: CellRole::Space,
             line_mask: 0,
@@ -206,7 +260,7 @@ impl DiagramCanvas {
         self.clear_wide_overlap(x, y);
         let idx = self.idx(x, y);
         self.cells[idx] = CanvasCell {
-            grapheme: ch.to_string(),
+            grapheme: CellGrapheme::from_char(ch),
             width: CellWidth::Normal,
             role,
             line_mask: char_to_mask(ch),
@@ -240,7 +294,7 @@ impl DiagramCanvas {
             role
         };
         self.cells[idx] = CanvasCell {
-            grapheme: ch.to_string(),
+            grapheme: CellGrapheme::from_char(ch),
             width: CellWidth::Normal,
             role: next_role,
             line_mask: combined_mask,
@@ -341,7 +395,7 @@ impl DiagramCanvas {
             }
             let idx = self.idx(col, y);
             self.cells[idx] = CanvasCell {
-                grapheme: g.to_string(),
+                grapheme: CellGrapheme::from_str(g),
                 width: cell_w,
                 role,
                 line_mask: 0,
@@ -351,7 +405,7 @@ impl DiagramCanvas {
             if cell_w == CellWidth::WideLead {
                 let cont = self.idx(col + 1, y);
                 self.cells[cont] = CanvasCell {
-                    grapheme: String::new(),
+                    grapheme: CellGrapheme::empty(),
                     width: CellWidth::Continuation,
                     role,
                     line_mask: 0,
@@ -533,7 +587,10 @@ impl DiagramCanvas {
         let mut last_non_empty_row = None;
         for y in (0..self.height).rev() {
             let row = &self.cells[y * self.width..(y + 1) * self.width];
-            if row.iter().any(|c| c.width != CellWidth::Continuation && c.grapheme != " ") {
+            if row
+                .iter()
+                .any(|c| c.width != CellWidth::Continuation && c.grapheme.as_str() != " ")
+            {
                 last_non_empty_row = Some(y);
                 break;
             }
@@ -558,7 +615,7 @@ impl DiagramCanvas {
             let mut end_x = self.width;
             while end_x > 0 {
                 let c = &row[end_x - 1];
-                if c.width == CellWidth::Normal && c.grapheme == " " {
+                if c.width == CellWidth::Normal && c.grapheme.as_str() == " " {
                     end_x -= 1;
                 } else {
                     break;
@@ -571,14 +628,15 @@ impl DiagramCanvas {
                 if c.width == CellWidth::Continuation {
                     continue;
                 }
-                plain_line.push_str(&c.grapheme);
+                let g = c.grapheme.as_str();
+                plain_line.push_str(g);
                 line_w += c.width.columns();
                 if let Some(last) = spans.last_mut()
                     && last.1 == c.role
                 {
-                    last.0.push_str(&c.grapheme);
+                    last.0.push_str(g);
                 } else {
-                    spans.push((c.grapheme.clone(), c.role));
+                    spans.push((g.to_string(), c.role));
                 }
             }
             max_w = max_w.max(line_w);

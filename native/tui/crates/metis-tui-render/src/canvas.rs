@@ -5,7 +5,9 @@ use crate::text::{
 };
 use crate::theme::{Color, ColorCapability, Modifiers, Style};
 use std::collections::HashMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Kitty graphics placement-only clear sequence (preserves uploaded image IDs).
@@ -99,10 +101,197 @@ pub struct KittyImageSlot {
     pub sequence: String,
 }
 
+const INLINE_GRAPHEME_CAP: usize = 20;
+
+#[derive(Clone)]
+pub struct GraphemeStr(GraphemeRepr);
+
+impl Eq for GraphemeStr {}
+
+#[derive(Clone)]
+enum GraphemeRepr {
+    Inline { buf: [u8; INLINE_GRAPHEME_CAP], len: u8 },
+    Heap(Box<str>),
+}
+
+impl GraphemeStr {
+    pub const fn empty() -> Self {
+        Self(GraphemeRepr::Inline {
+            buf: [0u8; INLINE_GRAPHEME_CAP],
+            len: 0,
+        })
+    }
+
+    pub const fn space() -> Self {
+        let mut buf = [0u8; INLINE_GRAPHEME_CAP];
+        buf[0] = b' ';
+        Self(GraphemeRepr::Inline { buf, len: 1 })
+    }
+
+    #[inline]
+    fn from_ascii_byte(b: u8) -> Self {
+        let mut buf = [0u8; INLINE_GRAPHEME_CAP];
+        buf[0] = b;
+        Self(GraphemeRepr::Inline { buf, len: 1 })
+    }
+
+    #[inline]
+    pub fn from_str_slice(s: &str) -> Self {
+        let len = s.len();
+        if len <= INLINE_GRAPHEME_CAP {
+            let mut buf = [0u8; INLINE_GRAPHEME_CAP];
+            buf[..len].copy_from_slice(s.as_bytes());
+            Self(GraphemeRepr::Inline { buf, len: len as u8 })
+        } else {
+            Self(GraphemeRepr::Heap(Box::from(s)))
+        }
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            GraphemeRepr::Inline { buf, len } => {
+                let n = usize::from(*len).min(INLINE_GRAPHEME_CAP);
+                std::str::from_utf8(&buf[..n]).unwrap_or("")
+            }
+            GraphemeRepr::Heap(s) => s,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.as_str().is_empty()
+    }
+}
+
+impl Default for GraphemeStr {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl Deref for GraphemeStr {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for GraphemeStr {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for GraphemeStr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<str> for GraphemeStr {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for GraphemeStr {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for GraphemeStr {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<GraphemeStr> for str {
+    #[inline]
+    fn eq(&self, other: &GraphemeStr) -> bool {
+        self == other.as_str()
+    }
+}
+
+impl PartialEq<GraphemeStr> for &str {
+    #[inline]
+    fn eq(&self, other: &GraphemeStr) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl PartialEq<GraphemeStr> for String {
+    #[inline]
+    fn eq(&self, other: &GraphemeStr) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Hash for GraphemeStr {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl fmt::Display for GraphemeStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for GraphemeStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl From<&str> for GraphemeStr {
+    #[inline]
+    fn from(s: &str) -> Self {
+        Self::from_str_slice(s)
+    }
+}
+
+impl From<String> for GraphemeStr {
+    #[inline]
+    fn from(s: String) -> Self {
+        if s.len() <= INLINE_GRAPHEME_CAP {
+            Self::from_str_slice(&s)
+        } else {
+            Self(GraphemeRepr::Heap(s.into_boxed_str()))
+        }
+    }
+}
+
+impl From<&String> for GraphemeStr {
+    #[inline]
+    fn from(s: &String) -> Self {
+        Self::from_str_slice(s.as_str())
+    }
+}
+
+impl From<char> for GraphemeStr {
+    #[inline]
+    fn from(ch: char) -> Self {
+        let mut buf = [0u8; 4];
+        Self::from_str_slice(ch.encode_utf8(&mut buf))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Cell {
     /// Grapheme cluster displayed at this cell, or empty string for wide continuation cells.
-    pub grapheme: String,
+    pub grapheme: GraphemeStr,
     /// Visual width: `1` normal, `2` wide lead cell, `0` wide continuation cell.
     pub width: u8,
     pub fg: Color,
@@ -120,7 +309,7 @@ impl Default for Cell {
 impl Cell {
     pub fn blank() -> Self {
         Self {
-            grapheme: " ".to_string(),
+            grapheme: GraphemeStr::space(),
             width: 1,
             fg: Color::Default,
             bg: Color::Default,
@@ -131,7 +320,7 @@ impl Cell {
 
     pub fn continuation(style: Style, hyperlink_id: u32) -> Self {
         Self {
-            grapheme: String::new(),
+            grapheme: GraphemeStr::empty(),
             width: 0,
             fg: style.fg,
             bg: style.bg,
@@ -226,14 +415,12 @@ impl CellBuffer {
     }
 
     pub fn clear(&mut self) {
+        self.clear_reuse();
+    }
+
+    pub fn clear_reuse(&mut self) {
         for cell in &mut self.cells {
-            cell.grapheme.clear();
-            cell.grapheme.push(' ');
-            cell.width = 1;
-            cell.fg = Color::Default;
-            cell.bg = Color::Default;
-            cell.modifiers = Modifiers::EMPTY;
-            cell.hyperlink_id = 0;
+            *cell = Cell::blank();
         }
         self.hyperlinks.clear();
         self.kitty_slots.clear();
@@ -241,10 +428,11 @@ impl CellBuffer {
 
     pub fn fill_rect(&mut self, area: Rect, ch: char, style: Style) {
         let clip = area.intersect(self.bounds());
-        let grapheme = ch.to_string();
+        let mut buf = [0u8; 4];
+        let grapheme = ch.encode_utf8(&mut buf);
         for y in clip.y..clip.bottom() {
             for x in clip.x..clip.right() {
-                self.set_cell(x, y, &grapheme, 1, style, 0);
+                self.set_cell(x, y, grapheme, 1, style, 0);
             }
         }
     }
@@ -272,6 +460,25 @@ impl CellBuffer {
         style: Style,
         hyperlink_id: u32,
     ) {
+        self.set_cell_grapheme(
+            x,
+            y,
+            GraphemeStr::from_str_slice(grapheme),
+            width,
+            style,
+            hyperlink_id,
+        );
+    }
+
+    fn set_cell_grapheme(
+        &mut self,
+        x: u16,
+        y: u16,
+        grapheme: GraphemeStr,
+        width: u8,
+        style: Style,
+        hyperlink_id: u32,
+    ) {
         if x >= self.width || y >= self.height {
             return;
         }
@@ -281,7 +488,7 @@ impl CellBuffer {
             self.clear_wide_overlap(x, y);
             let idx = self.idx(x, y);
             self.cells[idx] = Cell {
-                grapheme: " ".to_string(),
+                grapheme: GraphemeStr::space(),
                 width: 1,
                 fg: style.fg,
                 bg: style.bg,
@@ -298,7 +505,7 @@ impl CellBuffer {
 
         let idx = self.idx(x, y);
         self.cells[idx] = Cell {
-            grapheme: grapheme.to_string(),
+            grapheme,
             width,
             fg: style.fg,
             bg: style.bg,
@@ -317,13 +524,13 @@ impl CellBuffer {
         if existing_width == 0 && x > 0 {
             let lead_idx = self.idx(x - 1, y);
             if self.cells[lead_idx].width == 2 {
-                self.cells[lead_idx].grapheme = " ".to_string();
+                self.cells[lead_idx].grapheme = GraphemeStr::space();
                 self.cells[lead_idx].width = 1;
             }
         } else if existing_width == 2 && x + 1 < self.width {
             let cont_idx = self.idx(x + 1, y);
             if self.cells[cont_idx].width == 0 {
-                self.cells[cont_idx].grapheme = " ".to_string();
+                self.cells[cont_idx].grapheme = GraphemeStr::space();
                 self.cells[cont_idx].width = 1;
             }
         }
@@ -339,12 +546,58 @@ impl CellBuffer {
         style: Style,
         hyperlink: Option<&str>,
     ) -> u16 {
-        if y >= self.height || x >= max_right || x >= self.width {
+        self.write_str_inner(x, y, max_right, text, style, hyperlink, true)
+    }
+
+    pub fn write_str_sanitized(
+        &mut self,
+        x: u16,
+        y: u16,
+        max_right: u16,
+        text: &str,
+        style: Style,
+        hyperlink: Option<&str>,
+    ) -> u16 {
+        self.write_str_inner(x, y, max_right, text, style, hyperlink, false)
+    }
+
+    fn write_str_inner(
+        &mut self,
+        x: u16,
+        y: u16,
+        max_right: u16,
+        text: &str,
+        style: Style,
+        hyperlink: Option<&str>,
+        sanitize: bool,
+    ) -> u16 {
+        if y >= self.height || x >= max_right || x >= self.width || text.is_empty() {
             return x;
         }
         let limit = max_right.min(self.width);
         let link_id = hyperlink.map_or(0, |u| self.hyperlinks.intern(u));
-        let sanitized = sanitize_untrusted(text, SanitizeMode::Multiline);
+        if text.as_bytes().iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+            let mut col = x;
+            let avail = usize::from(limit - x);
+            for &b in &text.as_bytes()[..text.len().min(avail)] {
+                self.set_cell_grapheme(
+                    col,
+                    y,
+                    GraphemeStr::from_ascii_byte(b),
+                    1,
+                    style,
+                    link_id,
+                );
+                col += 1;
+            }
+            return col;
+        }
+
+        let sanitized = if sanitize {
+            sanitize_untrusted(text, SanitizeMode::Multiline)
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
         let normalized = normalize_terminal_output(&sanitized);
         let mut col = x;
 
@@ -414,7 +667,7 @@ impl CellBuffer {
                 if col >= clip.right() {
                     break;
                 }
-                col = self.write_str(
+                col = self.write_str_sanitized(
                     col,
                     y,
                     clip.right(),
@@ -597,8 +850,8 @@ pub struct DiffEmitter {
     opts: DiffOptions,
 }
 
-struct EmitState<'a> {
-    out: String,
+struct EmitState<'a, 'out> {
+    out: &'out mut String,
     cursor_x: Option<u16>,
     cursor_y: Option<u16>,
     style: Style,
@@ -607,10 +860,10 @@ struct EmitState<'a> {
     osc8_term: &'static str,
 }
 
-impl<'a> EmitState<'a> {
-    fn new(cap: ColorCapability, bel: bool) -> Self {
+impl<'a, 'out> EmitState<'a, 'out> {
+    fn new(out: &'out mut String, cap: ColorCapability, bel: bool) -> Self {
         Self {
-            out: String::with_capacity(4096),
+            out,
             cursor_x: None,
             cursor_y: None,
             style: Style::new(),
@@ -727,10 +980,9 @@ impl<'a> EmitState<'a> {
         self.style = target;
     }
 
-    fn finish(mut self) -> String {
+    fn finish(mut self) {
         self.close_link();
         self.reset_style();
-        self.out
     }
 }
 
@@ -770,11 +1022,29 @@ impl DiffEmitter {
     /// When Kitty image slots are active or changed, uses the 3-pass ordering
     /// (Pass 1: delete placements & clear affected rows -> Pass 2: text -> Pass 3: Kitty slots last).
     pub fn emit(&self, prev: Option<&CellBuffer>, next: &CellBuffer) -> String {
+        let mut out = String::with_capacity(4096);
+        self.emit_internal(prev, next, &mut out);
+        out
+    }
+
+    pub fn emit_into(
+        &self,
+        prev: &CellBuffer,
+        next: &CellBuffer,
+        full_redraw: bool,
+        out: &mut String,
+    ) {
+        out.clear();
+        let prev_opt = if full_redraw { None } else { Some(prev) };
+        self.emit_internal(prev_opt, next, out);
+    }
+
+    fn emit_internal(&self, prev: Option<&CellBuffer>, next: &CellBuffer, out: &mut String) {
         let full_redraw = prev.is_none_or(|p| p.width != next.width || p.height != next.height);
         let prev_same_size = if full_redraw { None } else { prev };
 
         let kitty_redraw = self.needs_kitty_three_pass(prev_same_size, next, full_redraw);
-        let mut st = EmitState::new(self.opts.color_cap, self.opts.osc8_bel_terminator);
+        let mut st = EmitState::new(out, self.opts.color_cap, self.opts.osc8_bel_terminator);
 
         if kitty_redraw {
             let dirty_rows: Vec<bool> = (0..next.height)
@@ -811,7 +1081,8 @@ impl DiffEmitter {
                     st.cursor_y = None;
                 }
             }
-            return st.finish();
+            st.finish();
+            return;
         }
 
         if full_redraw {
@@ -822,7 +1093,7 @@ impl DiffEmitter {
             self.emit_row(&mut st, prev_same_size, next, y, full_redraw);
         }
 
-        st.finish()
+        st.finish();
     }
 
     fn needs_kitty_three_pass(
@@ -870,9 +1141,9 @@ impl DiffEmitter {
         false
     }
 
-    fn emit_row<'a>(
+    fn emit_row<'a, 'out>(
         &self,
-        st: &mut EmitState<'a>,
+        st: &mut EmitState<'a, 'out>,
         prev: Option<&CellBuffer>,
         next: &'a CellBuffer,
         y: u16,
@@ -966,11 +1237,12 @@ impl DiffEmitter {
 
 fn cells_equal(p_buf: &CellBuffer, a: &Cell, n_buf: &CellBuffer, b: &Cell) -> bool {
     a.width == b.width
-        && a.grapheme == b.grapheme
         && a.fg == b.fg
         && a.bg == b.bg
         && a.modifiers == b.modifiers
-        && p_buf.hyperlinks.get(a.hyperlink_id) == n_buf.hyperlinks.get(b.hyperlink_id)
+        && a.grapheme == b.grapheme
+        && ((a.hyperlink_id == 0 && b.hyperlink_id == 0)
+            || p_buf.hyperlinks.get(a.hyperlink_id) == n_buf.hyperlinks.get(b.hyperlink_id))
 }
 
 #[cfg(test)]
@@ -1155,5 +1427,26 @@ mod tests {
         assert_eq!(buf.get(0, 1).unwrap().grapheme, "a\u{0301}");
         assert_eq!(buf.get(1, 1).unwrap().grapheme, "\u{093E}");
         assert_eq!(buf.get(2, 1).unwrap().grapheme, "\u{093E}");
+    }
+
+    #[test]
+    fn grapheme_str_clear_reuse_write_str_sanitized_and_emit_into_work() {
+        let emitter = DiffEmitter::default();
+        let mut prev = CellBuffer::new(16, 2);
+        let mut next = CellBuffer::new(16, 2);
+        next.write_str_sanitized(0, 0, 16, "Hello ASCII!", Style::new(), None);
+        let long_zwj = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}";
+        assert!(long_zwj.len() > INLINE_GRAPHEME_CAP);
+        next.write_str_sanitized(0, 1, 16, long_zwj, Style::new(), None);
+        assert_eq!(next.get(0, 1).unwrap().grapheme.as_str(), long_zwj);
+
+        let mut ansi_buf = String::new();
+        emitter.emit_into(&prev, &next, true, &mut ansi_buf);
+        assert_eq!(ansi_buf, emitter.emit(None, &next));
+
+        prev.clear_reuse();
+        prev.write_str(0, 0, 16, "Hello ASCII!", Style::new(), None);
+        emitter.emit_into(&prev, &next, false, &mut ansi_buf);
+        assert_eq!(ansi_buf, emitter.emit(Some(&prev), &next));
     }
 }

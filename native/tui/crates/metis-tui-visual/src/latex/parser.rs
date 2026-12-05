@@ -268,18 +268,15 @@ impl<'a> LatexParser<'a> {
             }
             return " ".to_string();
         }
-        let command: String = if first.is_ascii_alphabetic() {
-            let start = self.pos;
+        let start = self.pos;
+        if first.is_ascii_alphabetic() {
             while self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
                 self.bump();
             }
-            self.source[start..self.pos].to_string()
         } else {
             self.bump();
-            first.to_string()
-        };
-
-        let cmd = command.as_str();
+        }
+        let cmd = &self.source[start..self.pos];
         if cmd == "\\" {
             return "\n".to_string();
         }
@@ -297,7 +294,7 @@ impl<'a> LatexParser<'a> {
             return String::new();
         }
         if matches!(cmd, "{" | "}" | "$" | "%" | "#" | "_" | "&") {
-            return command;
+            return cmd.to_string();
         }
         if cmd == "|" {
             return "‖".to_string();
@@ -313,7 +310,7 @@ impl<'a> LatexParser<'a> {
                 self.supported = false;
                 return String::new();
             };
-            let rest: String = chars.collect();
+            let rest = chars.as_str();
             return format!(" {first_ch}\u{0338}{rest} ");
         }
         if is_limit_operator(cmd) {

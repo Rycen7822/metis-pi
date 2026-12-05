@@ -1,4 +1,6 @@
-use crate::highlight::highlight_lines_coherent;
+use crate::highlight::{
+    HighlightSession, exceeds_highlight_limits_iter, find_syntax, plain_line,
+};
 use crate::provenance::{
     CopySpanKind, RowBreakKind, StyledRow, StyledSpan, WrapInputSpan, WrapOptions, wrap_spans,
 };
@@ -222,45 +224,97 @@ fn render_hunks(
             ));
         }
 
-        let old_view_indices: Vec<usize> = hunk
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| (e.kind != LineKind::Insert).then_some(i))
-            .collect();
-        let new_view_indices: Vec<usize> = hunk
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| (e.kind != LineKind::Delete).then_some(i))
-            .collect();
-
-        let old_texts: Vec<&str> = old_view_indices.iter().map(|&i| hunk[i].text.as_str()).collect();
-        let new_texts: Vec<&str> = new_view_indices.iter().map(|&i| hunk[i].text.as_str()).collect();
-
         let lang = opts.language.as_deref();
         let base_del = Style::new().fg(theme.color(ThemeToken::ToolDiffRemoved));
         let base_add = Style::new().fg(theme.color(ThemeToken::ToolDiffAdded));
         let base_ctx = Style::new().fg(theme.color(ThemeToken::ToolDiffContext));
 
-        let old_hl = highlight_lines_coherent(&old_texts, lang, theme, base_del);
-        let new_hl = highlight_lines_coherent(&new_texts, lang, theme, base_add);
-
         let mut line_spans: Vec<Vec<StyledSpan>> = vec![Vec::new(); hunk.len()];
-        for (pos, &entry_idx) in old_view_indices.iter().enumerate() {
-            if hunk[entry_idx].kind == LineKind::Delete {
-                line_spans[entry_idx] = old_hl[pos].clone();
-            }
-        }
-        for (pos, &entry_idx) in new_view_indices.iter().enumerate() {
-            if hunk[entry_idx].kind == LineKind::Insert {
-                line_spans[entry_idx] = new_hl[pos].clone();
-            } else {
-                line_spans[entry_idx] = if lang.is_some() {
-                    new_hl[pos].clone()
-                } else if hunk[entry_idx].text.is_empty() {
-                    Vec::new()
+        let syntax = lang.and_then(find_syntax);
+
+        if let Some(syntax) = syntax {
+            let old_count = hunk.iter().filter(|e| e.kind != LineKind::Insert).count();
+            let new_count = hunk.iter().filter(|e| e.kind != LineKind::Delete).count();
+            let old_exceeds = exceeds_highlight_limits_iter(
+                hunk.iter()
+                    .filter(|e| e.kind != LineKind::Insert)
+                    .map(|e| e.text.as_str()),
+                old_count,
+            );
+            let new_exceeds = exceeds_highlight_limits_iter(
+                hunk.iter()
+                    .filter(|e| e.kind != LineKind::Delete)
+                    .map(|e| e.text.as_str()),
+                new_count,
+            );
+
+            let first_change = hunk
+                .iter()
+                .position(|e| e.kind != LineKind::Context)
+                .unwrap_or(hunk.len());
+            let last_delete = hunk.iter().rposition(|e| e.kind == LineKind::Delete);
+            let mut line_buf = String::new();
+            let mut new_sess = (!new_exceeds).then(|| HighlightSession::new(syntax));
+
+            for idx in 0..first_change {
+                if let Some(sess) = new_sess.as_mut() {
+                    line_spans[idx] = sess.highlight_line(&hunk[idx].text, theme, base_add, &mut line_buf);
                 } else {
-                    vec![StyledSpan::new(&hunk[entry_idx].text, base_ctx)]
+                    line_spans[idx] = plain_line(&hunk[idx].text, base_add);
+                }
+            }
+
+            if let Some(last_del) = last_delete {
+                if !old_exceeds {
+                    let mut old_sess = match new_sess.as_ref() {
+                        Some(s) => s.clone_state(),
+                        None => {
+                            let mut s = HighlightSession::new(syntax);
+                            for entry in &hunk[..first_change] {
+                                s.advance_line(&entry.text, &mut line_buf);
+                            }
+                            s
+                        }
+                    };
+                    for idx in first_change..=last_del {
+                        match hunk[idx].kind {
+                            LineKind::Delete => {
+                                line_spans[idx] =
+                                    old_sess.highlight_line(&hunk[idx].text, theme, base_del, &mut line_buf);
+                            }
+                            LineKind::Context => {
+                                old_sess.advance_line(&hunk[idx].text, &mut line_buf);
+                            }
+                            LineKind::Insert => {}
+                        }
+                    }
+                } else {
+                    for idx in first_change..=last_del {
+                        if hunk[idx].kind == LineKind::Delete {
+                            line_spans[idx] = plain_line(&hunk[idx].text, base_del);
+                        }
+                    }
+                }
+            }
+
+            for idx in first_change..hunk.len() {
+                if hunk[idx].kind != LineKind::Delete {
+                    if let Some(sess) = new_sess.as_mut() {
+                        line_spans[idx] = sess.highlight_line(&hunk[idx].text, theme, base_add, &mut line_buf);
+                    } else {
+                        line_spans[idx] = plain_line(&hunk[idx].text, base_add);
+                    }
+                }
+            }
+        } else {
+            let ctx_base = if lang.is_some() { base_add } else { base_ctx };
+            for (idx, entry) in hunk.iter().enumerate() {
+                let base = match entry.kind {
+                    LineKind::Delete => base_del,
+                    LineKind::Insert => base_add,
+                    LineKind::Context => ctx_base,
                 };
+                line_spans[idx] = plain_line(&entry.text, base);
             }
         }
 

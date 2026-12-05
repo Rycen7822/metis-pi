@@ -218,6 +218,52 @@ fn sanitize_with_policy(input: &str, policy: ControlPolicy) -> Cow<'_, str> {
 /// Untrusted strings from model output, shell output, filenames, logs, or
 /// plugins MUST pass through this boundary before layout/rendering so they
 /// can never inject terminal commands.
+pub(crate) fn raw_prefix_for_sanitized_multiline(input: &str, target_sanitized_len: usize) -> Option<usize> {
+    if target_sanitized_len == 0 {
+        return Some(0);
+    }
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut out_len = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1B {
+            i = skip_esc_sequence(bytes, i);
+            continue;
+        }
+        if b < 0x80 {
+            if (0x20..=0x7E).contains(&b) || b == b'\t' {
+                out_len += 1;
+                i += 1;
+            } else if b == b'\n' {
+                out_len += 1;
+                i += 1;
+                if out_len == target_sanitized_len {
+                    return Some(i);
+                }
+            } else {
+                i += 1;
+            }
+            if out_len > target_sanitized_len {
+                return None;
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next()?;
+        let cp = ch as u32;
+        if (0x80..=0x9F).contains(&cp) {
+            i = skip_c1_sequence(input, i, cp);
+            continue;
+        }
+        out_len += ch.len_utf8();
+        i += ch.len_utf8();
+        if out_len > target_sanitized_len {
+            return None;
+        }
+    }
+    None
+}
+
 pub fn sanitize_untrusted(input: &str, mode: SanitizeMode) -> Cow<'_, str> {
     let policy = match mode {
         SanitizeMode::Multiline => ControlPolicy::Multiline,
@@ -233,6 +279,26 @@ pub fn sanitize_osc8_url(url: &str) -> String {
 }
 
 fn is_clean_for_policy(s: &str, policy: ControlPolicy) -> bool {
+    let bytes = s.as_bytes();
+    let allow_nl_tab = policy == ControlPolicy::Multiline;
+    let ascii_clean = bytes.iter().all(|&b| {
+        (0x20..=0x7E).contains(&b) || (allow_nl_tab && (b == b'\n' || b == b'\t'))
+    });
+    if ascii_clean {
+        return true;
+    }
+    if bytes.is_ascii() {
+        return false;
+    }
+    let no_ascii_ctrl = bytes.iter().all(|&b| {
+        b >= 0x80 || (0x20..=0x7E).contains(&b) || (allow_nl_tab && (b == b'\n' || b == b'\t'))
+    });
+    if !no_ascii_ctrl {
+        return false;
+    }
+    if !bytes.contains(&0xC2) {
+        return true;
+    }
     for ch in s.chars() {
         let cp = ch as u32;
         if cp < 0x20 {

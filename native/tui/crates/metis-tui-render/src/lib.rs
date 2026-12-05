@@ -8,11 +8,11 @@ pub mod text;
 pub mod theme;
 
 pub use canvas::{
-    Cell, CellBuffer, DiffEmitter, DiffOptions, HyperlinkTable, KITTY_DELETE_PLACEMENTS,
-    KittyImageSlot, Rect, SearchMatch, SelectionHighlight,
+    Cell, CellBuffer, DiffEmitter, DiffOptions, GraphemeStr, HyperlinkTable,
+    KITTY_DELETE_PLACEMENTS, KittyImageSlot, Rect, SearchMatch, SelectionHighlight,
 };
 pub use diff::{DiffMode, DiffRenderOptions, render_diff, render_unified_diff};
-pub use highlight::{find_syntax, highlight_code, highlight_lines_coherent};
+pub use highlight::{find_syntax, highlight_code, highlight_lines_coherent, warm_highlighter};
 pub use markdown::{
     FenceKind, FenceTracker, MarkdownHooks, MarkdownOptions, NoopMarkdownHooks, StreamingMarkdown,
     TableHoldbackScanner, TableHoldbackState, render_markdown, strip_blockquote_prefix,

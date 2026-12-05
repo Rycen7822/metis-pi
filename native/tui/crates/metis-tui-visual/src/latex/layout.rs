@@ -26,24 +26,19 @@ pub(super) enum ScriptKind {
 fn normalize_script_value(value: &str) -> String {
     let trimmed = value.trim();
     let mut out = String::with_capacity(trimmed.len());
-    let chars: Vec<char> = trimmed.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
+    let mut iter = trimmed.chars().peekable();
+    while let Some(ch) = iter.next() {
         if ch.is_whitespace() {
-            let mut j = i;
-            while j < chars.len() && chars[j].is_whitespace() {
-                j += 1;
+            while iter.peek().is_some_and(|c| c.is_whitespace()) {
+                iter.next();
             }
-            let next_op = j < chars.len() && matches!(chars[j], '=' | '+' | '-');
+            let next_op = iter.peek().is_some_and(|&c| matches!(c, '=' | '+' | '-'));
             let prev_op = out.chars().last().is_some_and(|c| matches!(c, '=' | '+' | '-'));
             if !next_op && !prev_op {
                 out.push(' ');
             }
-            i = j;
         } else {
             out.push(ch);
-            i += 1;
         }
     }
     out
@@ -114,54 +109,61 @@ pub(super) fn format_root(value: &str, symbol: &str) -> String {
 }
 
 pub(super) fn normalize_output(value: &str) -> String {
-    let chars: Vec<char> = value.chars().collect();
     let mut expanded = String::with_capacity(value.len());
-    for (idx, &ch) in chars.iter().enumerate() {
+    let mut prev: Option<char> = None;
+    let mut iter = value.chars().peekable();
+    while let Some(ch) = iter.next() {
         if ch == NAMED_OPERATOR_START {
-            if let Some(&prev) = idx.checked_sub(1).and_then(|p| chars.get(p))
-                && (prev.is_alphanumeric() || matches!(prev, ')' | ']' | '}' | LAYOUT_MARKER_END))
-            {
+            if prev.is_some_and(|p| p.is_alphanumeric() || matches!(p, ')' | ']' | '}' | LAYOUT_MARKER_END)) {
                 expanded.push(' ');
             }
         } else if ch == NAMED_OPERATOR_END {
-            if let Some(&next) = chars.get(idx + 1)
-                && (next.is_alphanumeric() || matches!(next, '√' | LAYOUT_MARKER_START))
+            if iter
+                .peek()
+                .is_some_and(|&n| n.is_alphanumeric() || matches!(n, '√' | LAYOUT_MARKER_START))
             {
                 expanded.push(' ');
             }
         } else {
             expanded.push(ch);
         }
+        prev = Some(ch);
     }
 
-    let raw_lines: Vec<String> = expanded
-        .split('\n')
-        .map(|line| {
-            let mut collapsed = String::with_capacity(line.len());
-            let mut prev_space = false;
-            for ch in line.chars() {
-                if ch == ' ' || ch == '\t' {
-                    if !prev_space {
-                        collapsed.push(' ');
-                        prev_space = true;
-                    }
-                } else {
-                    collapsed.push(ch);
-                    prev_space = false;
+    let mut out = String::with_capacity(expanded.len());
+    let mut line_buf = String::with_capacity(expanded.len().min(128));
+    let mut pending_empty = 0usize;
+
+    for line in expanded.split('\n') {
+        line_buf.clear();
+        let mut prev_space = false;
+        for ch in line.chars() {
+            if ch == ' ' || ch == '\t' {
+                if !prev_space {
+                    line_buf.push(' ');
+                    prev_space = true;
+                }
+            } else {
+                line_buf.push(ch);
+                prev_space = false;
+            }
+        }
+        let trimmed = line_buf.trim();
+        if trimmed.is_empty() {
+            if !out.is_empty() {
+                pending_empty += 1;
+            }
+        } else {
+            if !out.is_empty() {
+                for _ in 0..=pending_empty {
+                    out.push('\n');
                 }
             }
-            collapsed.trim().to_string()
-        })
-        .collect();
-
-    let len = raw_lines.len();
-    let filtered: Vec<&str> = raw_lines
-        .iter()
-        .enumerate()
-        .filter(|(i, l)| !l.is_empty() || (*i > 0 && *i + 1 < len))
-        .map(|(_, l)| l.as_str())
-        .collect();
-    filtered.join("\n").trim().to_string()
+            pending_empty = 0;
+            out.push_str(trimmed);
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug)]

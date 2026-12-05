@@ -1,6 +1,9 @@
 use std::collections::{HashSet, VecDeque};
-use std::fmt;
+use std::collections::hash_map::DefaultHasher;
+use std::fmt::{self, Write as _};
+use std::hash::{Hash, Hasher};
 use std::io::Cursor;
+use std::sync::Arc;
 
 use base64::Engine as _;
 use image::{ImageFormat, ImageReader, Limits};
@@ -407,9 +410,25 @@ pub fn transcode_to_png(
 
 struct PngCacheEntry {
     key_format: ImageFormatKind,
-    key_bytes: Vec<u8>,
-    png_bytes: Vec<u8>,
+    key_len: usize,
+    key_hash1: u64,
+    key_hash2: u64,
+    png_bytes: Arc<[u8]>,
     dims: ImageDimensions,
+}
+
+fn hash_source_bytes(bytes: &[u8]) -> (u64, u64) {
+    let mut h1 = DefaultHasher::new();
+    bytes.hash(&mut h1);
+    let mut h2: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    for &b in bytes {
+        h2 ^= u64::from(b);
+        h2 = h2.wrapping_mul(0x0100_0000_01b3);
+    }
+    h2 ^= h2 >> 30;
+    h2 = h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h2 ^= h2 >> 27;
+    (h1.finish(), h2)
 }
 
 /// Bounded collision-free LRU cache for transcoded PNG payloads.
@@ -456,20 +475,33 @@ impl PngTranscodeCache {
         source_bytes: &[u8],
         format_hint: Option<ImageFormatKind>,
     ) -> Result<(Vec<u8>, ImageDimensions), ImageError> {
+        let (arc_bytes, dims) = self.get_or_transcode_arc(source_bytes, format_hint)?;
+        Ok((arc_bytes.to_vec(), dims))
+    }
+
+    pub fn get_or_transcode_arc(
+        &mut self,
+        source_bytes: &[u8],
+        format_hint: Option<ImageFormatKind>,
+    ) -> Result<(Arc<[u8]>, ImageDimensions), ImageError> {
         let (format, header_dims) = validate_image_budget(source_bytes, format_hint, &self.limits)?;
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|e| e.key_format == format && e.key_bytes == source_bytes)
-        {
+        let key_len = source_bytes.len();
+        let (key_hash1, key_hash2) = hash_source_bytes(source_bytes);
+        if let Some(pos) = self.entries.iter().position(|e| {
+            e.key_format == format
+                && e.key_len == key_len
+                && e.key_hash1 == key_hash1
+                && e.key_hash2 == key_hash2
+        }) {
             let entry = self.entries.remove(pos).unwrap();
-            let result = (entry.png_bytes.clone(), entry.dims);
+            let result = (Arc::clone(&entry.png_bytes), entry.dims);
             self.entries.push_back(entry);
             return Ok(result);
         }
 
-        let (png_bytes, dims) = transcode_validated_to_png(source_bytes, format, header_dims, &self.limits)?;
-        let entry_footprint = source_bytes.len().saturating_add(png_bytes.len());
+        let (png_vec, dims) = transcode_validated_to_png(source_bytes, format, header_dims, &self.limits)?;
+        let png_bytes: Arc<[u8]> = Arc::from(png_vec);
+        let entry_footprint = png_bytes.len();
         if entry_footprint <= self.max_cached_bytes {
             while self.entries.len() >= self.max_entries
                 || self.total_bytes.saturating_add(entry_footprint) > self.max_cached_bytes
@@ -477,14 +509,15 @@ impl PngTranscodeCache {
                 let Some(evicted) = self.entries.pop_front() else {
                     break;
                 };
-                let ev_size = evicted.key_bytes.len().saturating_add(evicted.png_bytes.len());
-                self.total_bytes = self.total_bytes.saturating_sub(ev_size);
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.png_bytes.len());
             }
             self.total_bytes = self.total_bytes.saturating_add(entry_footprint);
             self.entries.push_back(PngCacheEntry {
                 key_format: format,
-                key_bytes: source_bytes.to_vec(),
-                png_bytes: png_bytes.clone(),
+                key_len,
+                key_hash1,
+                key_hash2,
+                png_bytes: Arc::clone(&png_bytes),
                 dims,
             });
         }
@@ -664,25 +697,23 @@ pub struct KittyPlacementOptions {
     pub crop: Option<KittyVerticalCrop>,
 }
 
-fn push_placement_params(
-    params: &mut Vec<String>,
+fn write_placement_params(
+    out: &mut String,
     placement_id: Option<u32>,
     columns: Option<u16>,
     rows: Option<u16>,
     crop: Option<KittyVerticalCrop>,
 ) {
     if let Some(pid) = placement_id {
-        params.push(format!("p={pid}"));
+        let _ = write!(out, ",p={pid}");
     }
     if let Some(cols) = columns {
-        params.push(format!("c={cols}"));
+        let _ = write!(out, ",c={cols}");
     }
     if let Some(crop) = crop {
-        params.push(format!("y={}", crop.source_y));
-        params.push(format!("h={}", crop.source_height));
-        params.push(format!("r={}", crop.visible_rows));
+        let _ = write!(out, ",y={},h={},r={}", crop.source_y, crop.source_height, crop.visible_rows);
     } else if let Some(rows) = rows {
-        params.push(format!("r={rows}"));
+        let _ = write!(out, ",r={rows}");
     }
 }
 
@@ -694,16 +725,22 @@ pub fn encode_kitty_transmit(png_bytes: &[u8], opts: &KittyTransmitOptions) -> S
 
 pub fn encode_kitty_transmit_base64(base64_png: &str, opts: &KittyTransmitOptions) -> String {
     let safe_id = opts.image_id.clamp(1, KITTY_MAX_IMAGE_ID);
-    let mut params = vec!["a=T".to_string(), "f=100".to_string(), "q=2".to_string()];
+    let mut header = String::with_capacity(64);
+    header.push_str("a=T,f=100,q=2");
     if !opts.move_cursor {
-        params.push("C=1".to_string());
+        header.push_str(",C=1");
     }
-    params.push(format!("i={safe_id}"));
-    push_placement_params(&mut params, opts.placement_id, opts.columns, opts.rows, opts.crop);
+    let _ = write!(header, ",i={safe_id}");
+    write_placement_params(&mut header, opts.placement_id, opts.columns, opts.rows, opts.crop);
 
-    let header = params.join(",");
     if base64_png.len() <= KITTY_CHUNK_SIZE {
-        return format!("\x1b_G{header};{base64_png}\x1b\\");
+        let mut out = String::with_capacity(header.len() + base64_png.len() + 8);
+        out.push_str("\x1b_G");
+        out.push_str(&header);
+        out.push(';');
+        out.push_str(base64_png);
+        out.push_str("\x1b\\");
+        return out;
     }
 
     let mut out = String::with_capacity(base64_png.len() + (base64_png.len() / KITTY_CHUNK_SIZE + 2) * 24);
@@ -736,12 +773,14 @@ pub fn encode_kitty_transmit_base64(base64_png: &str, opts: &KittyTransmitOption
 
 pub fn encode_kitty_placement(image_id: u32, opts: &KittyPlacementOptions) -> String {
     let safe_id = image_id.clamp(1, KITTY_MAX_IMAGE_ID);
-    let mut params = vec!["a=p".to_string(), "q=2".to_string(), format!("i={safe_id}")];
+    let mut out = String::with_capacity(64);
+    let _ = write!(out, "\x1b_Ga=p,q=2,i={safe_id}");
     if !opts.move_cursor {
-        params.push("C=1".to_string());
+        out.push_str(",C=1");
     }
-    push_placement_params(&mut params, opts.placement_id, opts.columns, opts.rows, opts.crop);
-    format!("\x1b_G{}\x1b\\", params.join(","))
+    write_placement_params(&mut out, opts.placement_id, opts.columns, opts.rows, opts.crop);
+    out.push_str("\x1b\\");
+    out
 }
 
 /// Build a Kitty command deleting a single uploaded image and freeing its terminal memory (`d=I`).
@@ -817,6 +856,18 @@ pub struct PreparedKittySlot {
     pub reused_upload: bool,
 }
 
+struct CachedPlacement {
+    columns: u16,
+    rows: u16,
+    crop: Option<KittyVerticalCrop>,
+    sequence: String,
+}
+
+struct CachedKittyEntry {
+    meta: UploadedKittyImage,
+    cached_placement: Option<CachedPlacement>,
+}
+
 /// Bounded LRU tracker for Kitty images uploaded to the terminal.
 ///
 /// Reuses `a=p` placements for images already resident in terminal memory and
@@ -825,7 +876,7 @@ pub struct KittyImageCache {
     max_entries: usize,
     max_decoded_bytes: u64,
     total_decoded_bytes: u64,
-    entries: VecDeque<UploadedKittyImage>,
+    entries: VecDeque<CachedKittyEntry>,
 }
 
 impl Default for KittyImageCache {
@@ -857,29 +908,44 @@ impl KittyImageCache {
     }
 
     pub fn contains(&self, image_id: u32) -> bool {
-        self.entries.iter().any(|e| e.image_id == image_id)
+        self.entries.iter().any(|e| e.meta.image_id == image_id)
     }
 
     /// Prepare a `KittyImageSlot` for `req.area`: emits a cheap `a=p` placement if `(image_id, generation)`
     /// is already cached, otherwise transmits full `a=T` PNG data and records it in the LRU.
     pub fn prepare_slot(&mut self, req: KittySlotRequest<'_>) -> PreparedKittySlot {
         let safe_id = req.image_id.clamp(1, KITTY_MAX_IMAGE_ID);
-        if let Some(pos) = self.entries.iter().position(|e| e.image_id == safe_id) {
-            let existing = self.entries[pos];
-            if existing.generation == req.generation {
+        if let Some(pos) = self.entries.iter().position(|e| e.meta.image_id == safe_id) {
+            let existing_gen = self.entries[pos].meta.generation;
+            if existing_gen == req.generation {
                 let mut touched = self.entries.remove(pos).unwrap();
-                touched.cell_size = req.cell_size;
-                self.entries.push_back(touched);
-                let seq = encode_kitty_placement(
-                    safe_id,
-                    &KittyPlacementOptions {
-                        placement_id: None,
-                        columns: Some(req.cell_size.columns),
-                        rows: Some(req.cell_size.rows),
-                        move_cursor: false,
+                touched.meta.cell_size = req.cell_size;
+                let seq = if let Some(cp) = touched.cached_placement.as_ref().filter(|p| {
+                    p.columns == req.cell_size.columns
+                        && p.rows == req.cell_size.rows
+                        && p.crop == req.crop
+                }) {
+                    cp.sequence.clone()
+                } else {
+                    let s = encode_kitty_placement(
+                        safe_id,
+                        &KittyPlacementOptions {
+                            placement_id: None,
+                            columns: Some(req.cell_size.columns),
+                            rows: Some(req.cell_size.rows),
+                            move_cursor: false,
+                            crop: req.crop,
+                        },
+                    );
+                    touched.cached_placement = Some(CachedPlacement {
+                        columns: req.cell_size.columns,
+                        rows: req.cell_size.rows,
                         crop: req.crop,
-                    },
-                );
+                        sequence: s.clone(),
+                    });
+                    s
+                };
+                self.entries.push_back(touched);
                 return PreparedKittySlot {
                     slot: KittyImageSlot {
                         image_id: safe_id,
@@ -890,7 +956,7 @@ impl KittyImageCache {
                 };
             }
             let removed = self.entries.remove(pos).unwrap();
-            self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(removed.decoded_bytes);
+            self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(removed.meta.decoded_bytes);
         }
 
         let seq = encode_kitty_transmit(
@@ -906,12 +972,15 @@ impl KittyImageCache {
         );
         let decoded_bytes = req.dims.decoded_rgba_bytes();
         self.total_decoded_bytes = self.total_decoded_bytes.saturating_add(decoded_bytes);
-        self.entries.push_back(UploadedKittyImage {
-            image_id: safe_id,
-            generation: req.generation,
-            dims: req.dims,
-            cell_size: req.cell_size,
-            decoded_bytes,
+        self.entries.push_back(CachedKittyEntry {
+            meta: UploadedKittyImage {
+                image_id: safe_id,
+                generation: req.generation,
+                dims: req.dims,
+                cell_size: req.cell_size,
+                decoded_bytes,
+            },
+            cached_placement: None,
         });
         PreparedKittySlot {
             slot: KittyImageSlot {
@@ -926,16 +995,30 @@ impl KittyImageCache {
     /// Evict least-recently-used offscreen images (not in `visible_ids`) until within entry and
     /// decoded-byte budgets. Returns concatenated `a=d,d=I` deletion APC sequences to write to TTY.
     pub fn evict_offscreen(&mut self, visible_ids: &[u32]) -> String {
-        let visible: HashSet<u32> = visible_ids.iter().copied().collect();
+        if self.entries.len() <= self.max_entries && self.total_decoded_bytes <= self.max_decoded_bytes {
+            return String::new();
+        }
+        let visible_set: Option<HashSet<u32>> = if visible_ids.len() > 16 {
+            Some(visible_ids.iter().copied().collect())
+        } else {
+            None
+        };
         let mut deletions = String::new();
 
         while self.entries.len() > self.max_entries || self.total_decoded_bytes > self.max_decoded_bytes {
-            let Some(victim_idx) = self.entries.iter().position(|e| !visible.contains(&e.image_id)) else {
+            let victim_idx = self.entries.iter().position(|e| {
+                if let Some(set) = &visible_set {
+                    !set.contains(&e.meta.image_id)
+                } else {
+                    !visible_ids.contains(&e.meta.image_id)
+                }
+            });
+            let Some(victim_idx) = victim_idx else {
                 break;
             };
             let victim = self.entries.remove(victim_idx).unwrap();
-            self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(victim.decoded_bytes);
-            deletions.push_str(&delete_kitty_image(victim.image_id));
+            self.total_decoded_bytes = self.total_decoded_bytes.saturating_sub(victim.meta.decoded_bytes);
+            deletions.push_str(&delete_kitty_image(victim.meta.image_id));
         }
         deletions
     }
