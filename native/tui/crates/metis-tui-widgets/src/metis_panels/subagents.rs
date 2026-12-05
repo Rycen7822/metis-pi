@@ -282,6 +282,17 @@ enum ViewerHit {
 }
 
 #[derive(Debug, Clone)]
+struct SubagentWrappedCache {
+    tab_idx: usize,
+    agent_id: String,
+    width: usize,
+    rows_len: usize,
+    hash_a: u64,
+    hash_b: u64,
+    wrapped: Vec<StyledRow>,
+}
+
+#[derive(Debug, Clone)]
 pub struct SubagentViewer {
     pub tabs: Vec<SubagentViewerTab>,
     pub active_tab: usize,
@@ -289,6 +300,7 @@ pub struct SubagentViewer {
     pub answering: bool,
     last_wrapped_len: usize,
     hits: Vec<HitTarget<ViewerHit>>,
+    wrapped_cache: Option<SubagentWrappedCache>,
 }
 
 impl SubagentViewer {
@@ -303,6 +315,15 @@ impl SubagentViewer {
             answering: false,
             last_wrapped_len: 0,
             hits: Vec::new(),
+            wrapped_cache: None,
+        }
+    }
+
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        if self.answering {
+            self.answer_input.insert_str_nonempty(text)
+        } else {
+            false
         }
     }
 
@@ -460,12 +481,40 @@ impl SubagentViewer {
         }
         let body_h = inner.height.saturating_sub(2);
         let body_rect = Rect::new(inner.x, inner.y + 1, inner.width, body_h);
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            let wrapped = super::wrap_panel_rows(&tab.rows, usize::from(body_rect.width));
+        if self.active_tab < self.tabs.len() {
+            let wrap_w = usize::from(body_rect.width);
+            let (rows_len, hash_a, hash_b, agent_id_match) = {
+                let tab = &self.tabs[self.active_tab];
+                let (len, ha, hb) = super::rows_fingerprint(&tab.rows);
+                let id_ok = self.wrapped_cache.as_ref().is_some_and(|c| {
+                    c.tab_idx == self.active_tab
+                        && c.width == wrap_w
+                        && c.rows_len == len
+                        && c.hash_a == ha
+                        && c.hash_b == hb
+                        && c.agent_id == tab.agent_id
+                });
+                (len, ha, hb, id_ok)
+            };
+            if !agent_id_match {
+                let tab = &self.tabs[self.active_tab];
+                let wrapped = super::wrap_panel_rows(&tab.rows, wrap_w);
+                self.wrapped_cache = Some(SubagentWrappedCache {
+                    tab_idx: self.active_tab,
+                    agent_id: tab.agent_id.clone(),
+                    width: wrap_w,
+                    rows_len,
+                    hash_a,
+                    hash_b,
+                    wrapped,
+                });
+            }
+            let wrapped = self.wrapped_cache.as_ref().map_or(&[][..], |c| c.wrapped.as_slice());
             self.last_wrapped_len = wrapped.len();
             let max_s = wrapped.len().saturating_sub(usize::from(body_h));
+            let tab = &mut self.tabs[self.active_tab];
             tab.scroll = tab.scroll.min(max_s);
-            buf.paint_rows(&wrapped, body_rect, tab.scroll);
+            buf.paint_rows(wrapped, body_rect, tab.scroll);
         }
 
         let fy = inner.bottom() - 1;

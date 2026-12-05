@@ -225,6 +225,14 @@ impl GoalPopup {
         lines
     }
 
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        if self.mode != GoalInputMode::View {
+            self.input.insert_str_nonempty(text)
+        } else {
+            false
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<GoalAction> {
         if self.mode != GoalInputMode::View {
             match self.input.handle_inline_edit_key(key) {

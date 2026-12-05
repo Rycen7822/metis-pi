@@ -317,59 +317,81 @@ pub fn handle_wheel_scroll(
     }
 }
 
-fn format_scaled(value: f64, suffix: &str) -> String {
+fn write_scaled(out: &mut String, value: f64, suffix: &str) {
+    use std::fmt::Write as _;
     if value >= 100.0 {
-        format!("{}{suffix}", value.round() as u64)
+        let _ = write!(out, "{}{suffix}", value.round() as u64);
     } else if value >= 10.0 {
         let rounded = (value * 10.0).round() / 10.0;
         if (rounded - rounded.trunc()).abs() < f64::EPSILON {
-            format!("{}{suffix}", rounded as u64)
+            let _ = write!(out, "{}{suffix}", rounded as u64);
         } else {
-            format!("{rounded:.1}{suffix}")
+            let _ = write!(out, "{rounded:.1}{suffix}");
         }
     } else {
-        format!("{value:.1}{suffix}")
+        let _ = write!(out, "{value:.1}{suffix}");
+    }
+}
+
+pub(crate) fn write_tokens_compact(out: &mut String, tokens: u64) {
+    use std::fmt::Write as _;
+    if tokens >= 1_000_000 {
+        write_scaled(out, tokens as f64 / 1_000_000.0, "M");
+    } else if tokens >= 1_000 {
+        write_scaled(out, tokens as f64 / 1_000.0, "k");
+    } else {
+        let _ = write!(out, "{tokens}");
     }
 }
 
 /// Compact token/count formatter matching `src/presentation/segments.ts` (`formatCount`).
 /// `172000 -> "172k"`, `9200 -> "9.2k"`, `1_000_000 -> "1.0M"`.
 pub fn format_tokens_compact(tokens: u64) -> String {
-    if tokens >= 1_000_000 {
-        format_scaled(tokens as f64 / 1_000_000.0, "M")
-    } else if tokens >= 1_000 {
-        format_scaled(tokens as f64 / 1_000.0, "k")
-    } else {
-        tokens.to_string()
+    let mut out = String::with_capacity(8);
+    write_tokens_compact(&mut out, tokens);
+    out
+}
+
+pub(crate) fn write_pct(out: &mut String, pct: f64) -> bool {
+    use std::fmt::Write as _;
+    if !pct.is_finite() {
+        return false;
     }
+    let rounded = (pct * 10.0).round() / 10.0;
+    if (rounded - rounded.trunc()).abs() < f64::EPSILON {
+        let _ = write!(out, "{}%", rounded as i64);
+    } else {
+        let _ = write!(out, "{rounded:.1}%");
+    }
+    true
 }
 
 /// Format a percentage matching `segments.ts` (`17.2 -> "17.2%"`, `20.0 -> "20%"`).
 pub fn format_pct(pct: f64) -> Option<String> {
-    if !pct.is_finite() {
-        return None;
-    }
-    let rounded = (pct * 10.0).round() / 10.0;
-    if (rounded - rounded.trunc()).abs() < f64::EPSILON {
-        Some(format!("{}%", rounded as i64))
-    } else {
-        Some(format!("{rounded:.1}%"))
-    }
+    let mut out = String::with_capacity(8);
+    write_pct(&mut out, pct).then_some(out)
 }
 
-/// Codex duration grammar matching `segments.ts`: `"38s"`, `"1m 08s"`, `"1h 02m 03s"`.
-pub fn format_duration_ms(ms: u64) -> String {
+pub(crate) fn write_duration_ms(out: &mut String, ms: u64) {
+    use std::fmt::Write as _;
     let total_secs = ms / 1000;
     let hours = total_secs / 3600;
     let minutes = (total_secs % 3600) / 60;
     let seconds = total_secs % 60;
     if hours > 0 {
-        format!("{hours}h {minutes:02}m {seconds:02}s")
+        let _ = write!(out, "{hours}h {minutes:02}m {seconds:02}s");
     } else if minutes > 0 {
-        format!("{minutes}m {seconds:02}s")
+        let _ = write!(out, "{minutes}m {seconds:02}s");
     } else {
-        format!("{seconds}s")
+        let _ = write!(out, "{seconds}s");
     }
+}
+
+/// Codex duration grammar matching `segments.ts`: `"38s"`, `"1m 08s"`, `"1h 02m 03s"`.
+pub fn format_duration_ms(ms: u64) -> String {
+    let mut out = String::with_capacity(12);
+    write_duration_ms(&mut out, ms);
+    out
 }
 
 /// Shorten Unix/macOS home directory prefix (`/home/user/...` or `/Users/user/...`) to `~`.

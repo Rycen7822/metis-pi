@@ -1,4 +1,8 @@
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use metis_tui_render::{
     CellBuffer, ColorCapability, CopySpanKind, DiffMode, DiffRenderOptions, Rect, RowBreakKind,
@@ -71,23 +75,50 @@ pub enum KnownToolKind {
 
 impl KnownToolKind {
     pub fn classify(tool_name: &str) -> Self {
-        match tool_name.trim().to_ascii_lowercase().as_str() {
-            "read" => Self::Read,
-            "edit" | "apply_patch" => Self::Edit,
-            "write" => Self::Write,
-            "bash" | "powershell" => Self::Bash,
-            "find" | "fffind" => Self::Find,
-            "grep" | "ffgrep" => Self::Grep,
-            "ls" => Self::Ls,
-            "codemode" => Self::Codemode,
-            "tool_search" | "tool-search" => Self::ToolSearch,
-            "exec_command" | "exec-command" | "write_stdin" => Self::ExecCommand,
-            "neural-search" | "neural_search" => Self::NeuralSearch,
-            "session_recall" | "session-recall" => Self::SessionRecall,
-            "web-access" | "web_access" => Self::WebAccess,
-            "condense" | "context_prune" => Self::Condense,
-            "subagents" | "subagent" | "pi_spawn" | "pi_view" => Self::Subagents,
-            _ => Self::Generic,
+        let name = tool_name.trim();
+        if name.eq_ignore_ascii_case("read") {
+            Self::Read
+        } else if name.eq_ignore_ascii_case("edit") || name.eq_ignore_ascii_case("apply_patch") {
+            Self::Edit
+        } else if name.eq_ignore_ascii_case("write") {
+            Self::Write
+        } else if name.eq_ignore_ascii_case("bash") || name.eq_ignore_ascii_case("powershell") {
+            Self::Bash
+        } else if name.eq_ignore_ascii_case("find") || name.eq_ignore_ascii_case("fffind") {
+            Self::Find
+        } else if name.eq_ignore_ascii_case("grep") || name.eq_ignore_ascii_case("ffgrep") {
+            Self::Grep
+        } else if name.eq_ignore_ascii_case("ls") {
+            Self::Ls
+        } else if name.eq_ignore_ascii_case("codemode") {
+            Self::Codemode
+        } else if name.eq_ignore_ascii_case("tool_search") || name.eq_ignore_ascii_case("tool-search") {
+            Self::ToolSearch
+        } else if name.eq_ignore_ascii_case("exec_command")
+            || name.eq_ignore_ascii_case("exec-command")
+            || name.eq_ignore_ascii_case("write_stdin")
+        {
+            Self::ExecCommand
+        } else if name.eq_ignore_ascii_case("neural-search")
+            || name.eq_ignore_ascii_case("neural_search")
+        {
+            Self::NeuralSearch
+        } else if name.eq_ignore_ascii_case("session_recall")
+            || name.eq_ignore_ascii_case("session-recall")
+        {
+            Self::SessionRecall
+        } else if name.eq_ignore_ascii_case("web-access") || name.eq_ignore_ascii_case("web_access") {
+            Self::WebAccess
+        } else if name.eq_ignore_ascii_case("condense") || name.eq_ignore_ascii_case("context_prune") {
+            Self::Condense
+        } else if name.eq_ignore_ascii_case("subagents")
+            || name.eq_ignore_ascii_case("subagent")
+            || name.eq_ignore_ascii_case("pi_spawn")
+            || name.eq_ignore_ascii_case("pi_view")
+        {
+            Self::Subagents
+        } else {
+            Self::Generic
         }
     }
 
@@ -163,8 +194,24 @@ impl CompactToolCard {
         global_expanded: bool,
         color_cap: ColorCapability,
     ) -> Vec<StyledRow> {
-        let ctx = CardRenderCtx { width, theme, global_expanded, color_cap };
-        self.render_rows_prefixed(&ctx, "", "")
+        self.render_rows_arc(width, theme, global_expanded, color_cap).to_vec()
+    }
+
+    pub fn render_rows_arc(
+        &self,
+        width: usize,
+        theme: &Theme,
+        global_expanded: bool,
+        color_cap: ColorCapability,
+    ) -> Arc<[StyledRow]> {
+        if width == 0 {
+            return Arc::from([]);
+        }
+        let key = cache_key_compact(self, width, theme, global_expanded, color_cap);
+        cached_rows_or_build(key, || {
+            let ctx = CardRenderCtx { width, theme, global_expanded, color_cap };
+            self.render_rows_prefixed(&ctx, "", "")
+        })
     }
 
     fn render_rows_prefixed(
@@ -347,20 +394,20 @@ impl CompactToolCard {
 
         if use_highlight && let Some(lang) = self.language.as_deref() {
             let highlighted = highlight_lines_coherent(shown_slice, Some(lang), theme, out_style);
+            let mut inputs: Vec<WrapInputSpan> = Vec::new();
             for spans in highlighted {
-                let inputs: Vec<WrapInputSpan> = spans
-                    .into_iter()
-                    .map(|s| WrapInputSpan::content(s.text, s.style))
-                    .collect();
+                inputs.clear();
+                for s in spans {
+                    inputs.push(WrapInputSpan::content(s.text, s.style));
+                }
                 rows.extend(wrap_spans(&inputs, wrap_w, &opts));
             }
         } else {
+            let mut single = [WrapInputSpan::content("", out_style)];
             for line in shown_slice {
-                rows.extend(wrap_spans(
-                    &[WrapInputSpan::content((*line).to_string(), out_style)],
-                    wrap_w,
-                    &opts,
-                ));
+                single[0].span.text.clear();
+                single[0].span.text.push_str(line);
+                rows.extend(wrap_spans(&single, wrap_w, &opts));
             }
         }
 
@@ -391,7 +438,7 @@ impl CompactToolCard {
         if area.is_empty() {
             return 0;
         }
-        let rows = self.render_rows(usize::from(area.width), theme, global_expanded, color_cap);
+        let rows = self.render_rows_arc(usize::from(area.width), theme, global_expanded, color_cap);
         paint_rows_clamped(buf, area, &rows)
     }
 }
@@ -460,10 +507,26 @@ impl CodemodeTreeCard {
         global_expanded: bool,
         color_cap: ColorCapability,
     ) -> Vec<StyledRow> {
-        let ctx = CardRenderCtx { width, theme, global_expanded, color_cap };
-        let mut out = Vec::new();
-        self.render_recursive(&ctx, "", "", &mut out, 0);
-        out
+        self.render_rows_arc(width, theme, global_expanded, color_cap).to_vec()
+    }
+
+    pub fn render_rows_arc(
+        &self,
+        width: usize,
+        theme: &Theme,
+        global_expanded: bool,
+        color_cap: ColorCapability,
+    ) -> Arc<[StyledRow]> {
+        if width == 0 {
+            return Arc::from([]);
+        }
+        let key = cache_key_tree(self, width, theme, global_expanded, color_cap);
+        cached_rows_or_build(key, || {
+            let ctx = CardRenderCtx { width, theme, global_expanded, color_cap };
+            let mut out = Vec::new();
+            self.render_recursive(&ctx, "", "", &mut out, 0);
+            out
+        })
     }
 
     fn render_recursive(
@@ -498,7 +561,7 @@ impl CodemodeTreeCard {
         if area.is_empty() {
             return 0;
         }
-        let rows = self.render_rows(usize::from(area.width), theme, global_expanded, color_cap);
+        let rows = self.render_rows_arc(usize::from(area.width), theme, global_expanded, color_cap);
         paint_rows_clamped(buf, area, &rows)
     }
 }
@@ -611,6 +674,28 @@ impl ThinkingBlockCard {
         theme: &Theme,
         mode: ThinkingDisplayMode,
     ) -> Vec<StyledRow> {
+        self.render_rows_arc(width, theme, mode).to_vec()
+    }
+
+    pub fn render_rows_arc(
+        &self,
+        width: usize,
+        theme: &Theme,
+        mode: ThinkingDisplayMode,
+    ) -> Arc<[StyledRow]> {
+        if width == 0 {
+            return Arc::from([]);
+        }
+        let key = cache_key_thinking(self, width, theme, mode);
+        cached_rows_or_build(key, || self.render_rows_uncached(width, theme, mode))
+    }
+
+    fn render_rows_uncached(
+        &self,
+        width: usize,
+        theme: &Theme,
+        mode: ThinkingDisplayMode,
+    ) -> Vec<StyledRow> {
         if width == 0 {
             return Vec::new();
         }
@@ -665,9 +750,11 @@ impl ThinkingBlockCard {
                     final_break: RowBreakKind::HardNewline,
                     preserve_whitespace: false,
                 };
+                let mut single = [WrapInputSpan::content("", thinking_style)];
                 for line in clean.lines().take(EXPANDED_MAX_LINES) {
-                    let spans = vec![WrapInputSpan::content(line.to_string(), thinking_style)];
-                    rows.extend(wrap_spans(&spans, width.max(5), &opts));
+                    single[0].span.text.clear();
+                    single[0].span.text.push_str(line);
+                    rows.extend(wrap_spans(&single, width.max(5), &opts));
                 }
                 rows
             }
@@ -709,6 +796,18 @@ impl BashExecutionCard {
     }
 
     pub fn render_rows(&self, width: usize, theme: &Theme) -> Vec<StyledRow> {
+        self.render_rows_arc(width, theme).to_vec()
+    }
+
+    pub fn render_rows_arc(&self, width: usize, theme: &Theme) -> Arc<[StyledRow]> {
+        if width == 0 {
+            return Arc::from([]);
+        }
+        let key = cache_key_bash(self, width, theme);
+        cached_rows_or_build(key, || self.render_rows_uncached(width, theme))
+    }
+
+    fn render_rows_uncached(&self, width: usize, theme: &Theme) -> Vec<StyledRow> {
         if width == 0 {
             return Vec::new();
         }
@@ -774,12 +873,11 @@ impl BashExecutionCard {
             final_break: RowBreakKind::HardNewline,
             preserve_whitespace: true,
         };
+        let mut single = [WrapInputSpan::content("", out_style)];
         for line in slice {
-            rows.extend(wrap_spans(
-                &[WrapInputSpan::content((*line).to_string(), out_style)],
-                width.max(6),
-                &opts,
-            ));
+            single[0].span.text.clear();
+            single[0].span.text.push_str(line);
+            rows.extend(wrap_spans(&single, width.max(6), &opts));
         }
         rows
     }
@@ -788,7 +886,240 @@ impl BashExecutionCard {
         if area.is_empty() {
             return 0;
         }
-        let rows = self.render_rows(usize::from(area.width), theme);
+        let rows = self.render_rows_arc(usize::from(area.width), theme);
         paint_rows_clamped(buf, area, &rows)
     }
+}
+
+const TOOL_CARD_CACHE_CAP: usize = 128;
+const TOOL_CARD_MAX_CACHED_ROWS: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ToolCardCacheKey {
+    hash_a: u64,
+    hash_b: u64,
+}
+
+#[derive(Default)]
+struct ToolCardRowCache {
+    map: HashMap<ToolCardCacheKey, Arc<[StyledRow]>>,
+    order: VecDeque<ToolCardCacheKey>,
+}
+
+impl ToolCardRowCache {
+    fn get(&mut self, key: ToolCardCacheKey) -> Option<Arc<[StyledRow]>> {
+        self.map.get(&key).cloned()
+    }
+
+    fn insert(&mut self, key: ToolCardCacheKey, rows: Arc<[StyledRow]>) {
+        if rows.len() > TOOL_CARD_MAX_CACHED_ROWS {
+            return;
+        }
+        if self.map.contains_key(&key) {
+            self.map.insert(key, rows);
+            return;
+        }
+        while self.order.len() >= TOOL_CARD_CACHE_CAP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            }
+        }
+        self.order.push_back(key);
+        self.map.insert(key, rows);
+    }
+}
+
+thread_local! {
+    static TOOL_CARD_CACHE: RefCell<ToolCardRowCache> = RefCell::new(ToolCardRowCache::default());
+}
+
+fn cached_rows_or_build(
+    key: ToolCardCacheKey,
+    build: impl FnOnce() -> Vec<StyledRow>,
+) -> Arc<[StyledRow]> {
+    if let Some(hit) = TOOL_CARD_CACHE.with(|c| c.borrow_mut().get(key)) {
+        return hit;
+    }
+    let rows: Arc<[StyledRow]> = Arc::from(build());
+    TOOL_CARD_CACHE.with(|c| c.borrow_mut().insert(key, Arc::clone(&rows)));
+    rows
+}
+
+struct DualHasher {
+    h1: DefaultHasher,
+    h2: u64,
+}
+
+impl DualHasher {
+    fn new(tag: u8) -> Self {
+        let mut s = Self {
+            h1: DefaultHasher::new(),
+            h2: 0xcbf29ce484222325,
+        };
+        s.write_u64(u64::from(tag));
+        s
+    }
+
+    fn write_u64(&mut self, v: u64) {
+        v.hash(&mut self.h1);
+        self.h2 ^= v;
+        self.h2 = self.h2.wrapping_mul(0x100000001b3);
+    }
+
+    fn write_str(&mut self, s: &str) {
+        s.hash(&mut self.h1);
+        self.write_u64(s.len() as u64);
+        for &b in s.as_bytes() {
+            self.h2 ^= u64::from(b);
+            self.h2 = self.h2.wrapping_mul(0x100000001b3);
+        }
+    }
+
+    fn write_opt_str(&mut self, s: Option<&str>) {
+        match s {
+            Some(v) => {
+                self.write_u64(1);
+                self.write_str(v);
+            }
+            None => self.write_u64(0),
+        }
+    }
+
+    fn write_theme(&mut self, theme: &Theme) {
+        self.write_str(&theme.name);
+        theme.appearance.hash(&mut self.h1);
+        for &(tok, _) in ThemeToken::ALL {
+            let st = theme.fg(tok);
+            st.hash(&mut self.h1);
+            self.write_u64(u64::from(st.modifiers.bits()));
+        }
+    }
+
+    fn write_compact(&mut self, card: &CompactToolCard) {
+        self.write_str(&card.tool_call_id);
+        self.write_opt_str(card.parent_tool_call_id.as_deref());
+        self.write_str(&card.tool_name);
+        self.write_opt_str(card.args_summary.as_deref());
+        match card.status {
+            ToolCardStatus::Pending => self.write_u64(1),
+            ToolCardStatus::Running => self.write_u64(2),
+            ToolCardStatus::Succeeded { duration_ms } => {
+                self.write_u64(3);
+                duration_ms.hash(&mut self.h1);
+                self.write_u64(duration_ms.unwrap_or(u64::MAX));
+            }
+            ToolCardStatus::Failed { duration_ms, exit_code } => {
+                self.write_u64(4);
+                duration_ms.hash(&mut self.h1);
+                exit_code.hash(&mut self.h1);
+                self.write_u64(duration_ms.unwrap_or(u64::MAX));
+                self.write_u64(exit_code.unwrap_or(-1) as u64);
+            }
+        }
+        self.write_str(&card.output_preview);
+        match &card.diff {
+            None => self.write_u64(0),
+            Some(ToolDiffPayload::BeforeAfter { old, new, language }) => {
+                self.write_u64(1);
+                self.write_str(old);
+                self.write_str(new);
+                self.write_opt_str(language.as_deref());
+            }
+            Some(ToolDiffPayload::Unified { diff, language }) => {
+                self.write_u64(2);
+                self.write_str(diff);
+                self.write_opt_str(language.as_deref());
+            }
+        }
+        self.write_opt_str(card.language.as_deref());
+        self.write_u64(u64::from(card.truncated));
+        self.write_u64(card.total_lines.unwrap_or(usize::MAX) as u64);
+        self.write_u64(match card.expanded_override {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        });
+    }
+
+    fn write_tree(&mut self, tree: &CodemodeTreeCard, depth: usize) {
+        self.write_u64(depth as u64);
+        self.write_compact(&tree.root);
+        self.write_u64(tree.children.len() as u64);
+        if depth <= 16 {
+            for child in &tree.children {
+                self.write_tree(child, depth + 1);
+            }
+        }
+    }
+
+    fn finish(self) -> ToolCardCacheKey {
+        ToolCardCacheKey {
+            hash_a: self.h1.finish(),
+            hash_b: self.h2,
+        }
+    }
+}
+
+fn cache_key_compact(
+    card: &CompactToolCard,
+    width: usize,
+    theme: &Theme,
+    global_expanded: bool,
+    color_cap: ColorCapability,
+) -> ToolCardCacheKey {
+    let mut h = DualHasher::new(1);
+    h.write_u64(width as u64);
+    h.write_u64(u64::from(global_expanded));
+    color_cap.hash(&mut h.h1);
+    h.write_u64(color_cap as u64);
+    h.write_theme(theme);
+    h.write_compact(card);
+    h.finish()
+}
+
+fn cache_key_tree(
+    tree: &CodemodeTreeCard,
+    width: usize,
+    theme: &Theme,
+    global_expanded: bool,
+    color_cap: ColorCapability,
+) -> ToolCardCacheKey {
+    let mut h = DualHasher::new(2);
+    h.write_u64(width as u64);
+    h.write_u64(u64::from(global_expanded));
+    color_cap.hash(&mut h.h1);
+    h.write_u64(color_cap as u64);
+    h.write_theme(theme);
+    h.write_tree(tree, 0);
+    h.finish()
+}
+
+fn cache_key_thinking(
+    card: &ThinkingBlockCard,
+    width: usize,
+    theme: &Theme,
+    mode: ThinkingDisplayMode,
+) -> ToolCardCacheKey {
+    let mut h = DualHasher::new(3);
+    h.write_u64(width as u64);
+    h.write_u64(mode as u64);
+    h.write_theme(theme);
+    h.write_str(&card.text);
+    h.write_u64(card.duration_ms.unwrap_or(u64::MAX));
+    h.finish()
+}
+
+fn cache_key_bash(card: &BashExecutionCard, width: usize, theme: &Theme) -> ToolCardCacheKey {
+    let mut h = DualHasher::new(4);
+    h.write_u64(width as u64);
+    h.write_theme(theme);
+    h.write_str(&card.command);
+    h.write_u64(u64::from(card.exclude_from_context));
+    h.write_u64(u64::from(card.running));
+    h.write_u64(card.exit_code.unwrap_or(-1) as u64);
+    card.exit_code.hash(&mut h.h1);
+    h.write_u64(card.duration_ms.unwrap_or(u64::MAX));
+    h.write_str(&card.output);
+    h.write_u64(u64::from(card.expanded));
+    h.finish()
 }

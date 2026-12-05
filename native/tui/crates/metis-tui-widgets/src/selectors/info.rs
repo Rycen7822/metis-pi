@@ -6,7 +6,7 @@ use crate::ui::{
     move_list_selection, paint_clipped,
 };
 
-use super::fuzzy::fuzzy_filter_indices;
+use super::fuzzy::fuzzy_filter_indices_into;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HotkeyEntry {
@@ -32,12 +32,25 @@ impl HotkeysModal {
     }
 
     pub fn filtered(&self) -> Vec<&HotkeyEntry> {
-        fuzzy_filter_indices(&self.entries, self.query.text(), |e| {
-            format!("{} {} {}", e.category, e.shortcut, e.description)
+        fuzzy_filter_indices_into(&self.entries, self.query.text(), |e, buf| {
+            buf.push_str(&e.category);
+            buf.push(' ');
+            buf.push_str(&e.shortcut);
+            buf.push(' ');
+            buf.push_str(&e.description);
         })
         .into_iter()
         .map(|i| &self.entries[i])
         .collect()
+    }
+
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        if self.query.insert_str_nonempty(text) {
+            self.scroll = 0;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<()> {

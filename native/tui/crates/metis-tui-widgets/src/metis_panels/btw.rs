@@ -1,6 +1,6 @@
 use metis_tui_render::{CellBuffer, Rect, SanitizeMode, StyledRow, Theme, ThemeToken, sanitize_untrusted};
 
-use super::wrap_panel_rows;
+use super::{rows_fingerprint, wrap_panel_rows};
 
 use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
 use crate::ui::{
@@ -49,6 +49,15 @@ enum BtwHit {
 }
 
 #[derive(Debug, Clone)]
+struct BtwWrappedCache {
+    width: usize,
+    rows_len: usize,
+    hash_a: u64,
+    hash_b: u64,
+    wrapped: Vec<StyledRow>,
+}
+
+#[derive(Debug, Clone)]
 pub struct BtwPanel {
     pub access: BtwAccess,
     pub status: String,
@@ -60,6 +69,7 @@ pub struct BtwPanel {
     pub thinking_visible: bool,
     last_wrapped_len: usize,
     hits: Vec<HitTarget<BtwHit>>,
+    wrapped_cache: Option<BtwWrappedCache>,
 }
 
 impl Default for BtwPanel {
@@ -81,7 +91,12 @@ impl BtwPanel {
             thinking_visible: false,
             last_wrapped_len: 0,
             hits: Vec::new(),
+            wrapped_cache: None,
         }
+    }
+
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        self.draft.insert_str_nonempty(text)
     }
 
     /// Compute the canonical 90%x70% centered modal rectangle inside `viewport`.
@@ -198,7 +213,22 @@ impl BtwPanel {
 
         let transcript_h = inner.height.saturating_sub(3).max(1);
         let transcript_rect = Rect::new(inner.x, inner.y + 1, inner.width.saturating_sub(1).max(1), transcript_h);
-        let wrapped = wrap_panel_rows(&self.rows, usize::from(transcript_rect.width));
+        let wrap_w = usize::from(transcript_rect.width);
+        let (rows_len, hash_a, hash_b) = rows_fingerprint(&self.rows);
+        let cache_hit = self.wrapped_cache.as_ref().is_some_and(|c| {
+            c.width == wrap_w && c.rows_len == rows_len && c.hash_a == hash_a && c.hash_b == hash_b
+        });
+        if !cache_hit {
+            let wrapped = wrap_panel_rows(&self.rows, wrap_w);
+            self.wrapped_cache = Some(BtwWrappedCache {
+                width: wrap_w,
+                rows_len,
+                hash_a,
+                hash_b,
+                wrapped,
+            });
+        }
+        let wrapped = self.wrapped_cache.as_ref().map_or(&[][..], |c| c.wrapped.as_slice());
         self.last_wrapped_len = wrapped.len();
         let max_scroll = wrapped.len().saturating_sub(usize::from(transcript_h));
         self.scroll = self.scroll.min(max_scroll);
@@ -206,7 +236,7 @@ impl BtwPanel {
         if wrapped.is_empty() {
             paint_clipped(buf, transcript_rect.x, transcript_rect.y, transcript_rect.width, "Ask a side question…", dim);
         } else {
-            buf.paint_rows(&wrapped, transcript_rect, scroll);
+            buf.paint_rows(wrapped, transcript_rect, scroll);
             paint_scrollbar(
                 buf,
                 Rect::new(inner.x, inner.y + 1, inner.width, transcript_h),

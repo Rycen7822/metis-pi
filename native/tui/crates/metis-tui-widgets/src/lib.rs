@@ -42,13 +42,15 @@ pub use questionnaire::{
 };
 pub use selectors::{
     AuthLoginAction, AuthLoginModal, AuthLoginPhase, CacheWasteBreakdown, CredentialChoice,
-    FuzzyMatch, HotkeyEntry, HotkeysModal, LogoutAction, LogoutSelector, ModelChoice,
-    ModelSelector, ModelSelectorAction, ResumeScope, ResumeSelector, ResumeSelectorAction,
-    ResumeSessionItem, ResumeSort, ScopedModelEntry, ScopedModelsAction, ScopedModelsSelector,
-    SearchButton, SearchOverlay, SearchOverlayAction, SessionStatsData, SessionStatsModal,
-    SettingItem, SettingKind, SettingsAction, SettingsSelector, ThinkingLevelChoice,
-    ThinkingSelector, ThinkingSelectorAction, TreeFilterMode, TreeNode, TreeSelector,
-    TreeSelectorAction, find_normalized_matches, fuzzy_filter, fuzzy_filter_indices, fuzzy_match,
+    FuzzyMatch, FuzzyScratch, HotkeyEntry, HotkeysModal, LogoutAction, LogoutSelector, ModelChoice,
+    ModelSelector, ModelSelectorAction, NormalizedSearchQuery, ResumeScope, ResumeSelector,
+    ResumeSelectorAction, ResumeSessionItem, ResumeSort, ScopedModelEntry, ScopedModelsAction,
+    ScopedModelsSelector, SearchButton, SearchOverlay, SearchOverlayAction, SearchScratch,
+    SessionStatsData, SessionStatsModal, SettingItem, SettingKind, SettingsAction,
+    SettingsSelector, ThinkingLevelChoice, ThinkingSelector, ThinkingSelectorAction,
+    TreeFilterMode, TreeNode, TreeSelector, TreeSelectorAction, find_normalized_matches,
+    find_normalized_matches_with, fuzzy_filter, fuzzy_filter_indices, fuzzy_filter_indices_into,
+    fuzzy_filter_indices_with_scratch, fuzzy_match, fuzzy_match_with_scratch,
     normalize_search_whitespace,
 };
 pub use tool_cards::{

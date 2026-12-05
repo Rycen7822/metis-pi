@@ -794,13 +794,20 @@ fn write_ndjson_line(writer: &mut impl Write, payload: &Value) -> Result<(), Str
         .map_err(|e| e.to_string())
 }
 
+fn serialize_process_env_json() -> String {
+    let env_map: HashMap<String, String> = std::env::vars().collect();
+    serde_json::to_string(&env_map).unwrap_or_else(|_| "{}".to_string())
+}
+
 /// Perform a single `git_changes` JSON-NDJSON round-trip over `endpoint` (called on worker thread).
 pub fn fetch_git_changes_once(
     endpoint: &str,
     cwd: &Path,
     timeout: Duration,
 ) -> ServiceOutcome<GitChangeSummary> {
-    fetch_git_changes_with_cancel(endpoint, cwd, timeout, &CancelSignal::new())
+    let env_json = serialize_process_env_json();
+    let mut wire_buf = Vec::new();
+    fetch_git_changes_with_cancel(endpoint, cwd, timeout, &CancelSignal::new(), &env_json, &mut wire_buf)
 }
 
 fn fetch_git_changes_with_cancel(
@@ -808,6 +815,8 @@ fn fetch_git_changes_with_cancel(
     cwd: &Path,
     timeout: Duration,
     cancel: &CancelSignal,
+    env_json: &str,
+    wire_buf: &mut Vec<u8>,
 ) -> ServiceOutcome<GitChangeSummary> {
     let Some((root, branch)) = find_git_root_and_branch(cwd) else {
         return ServiceOutcome::Unavailable("not a git repository".to_string());
@@ -817,16 +826,20 @@ fn fetch_git_changes_with_cancel(
         return ServiceOutcome::Unavailable("metis_serve_ipc daemon unavailable".to_string());
     };
     stream.set_deadline(deadline);
-    let env_map: HashMap<String, String> = std::env::vars().collect();
-    let req = json!({
-        "id": 1,
-        "op": "git_changes",
-        "cwd": cwd.to_string_lossy(),
-        "root": root.to_string_lossy(),
-        "env": env_map,
-    });
-    if let Err(e) = write_ndjson_line(&mut stream, &req) {
-        return ServiceOutcome::Unavailable(e);
+    wire_buf.clear();
+    wire_buf.extend_from_slice(br#"{"id":1,"op":"git_changes","cwd":"#);
+    if let Err(e) = serde_json::to_writer(&mut *wire_buf, &*cwd.to_string_lossy()) {
+        return ServiceOutcome::Unavailable(e.to_string());
+    }
+    wire_buf.extend_from_slice(br#","root":"#);
+    if let Err(e) = serde_json::to_writer(&mut *wire_buf, &*root.to_string_lossy()) {
+        return ServiceOutcome::Unavailable(e.to_string());
+    }
+    wire_buf.extend_from_slice(br#","env":"#);
+    wire_buf.extend_from_slice(env_json.as_bytes());
+    wire_buf.extend_from_slice(b"}\n");
+    if let Err(e) = stream.write_all(wire_buf).and_then(|()| stream.flush()) {
+        return ServiceOutcome::Unavailable(e.to_string());
     }
     let mut reader = BufReader::new(stream);
     let line = match read_bounded_line(&mut reader, MAX_RESPONSE_LINE_BYTES) {
@@ -955,6 +968,12 @@ impl<Req: Send + 'static, Res: Send + 'static> Drop for CoalescingWorker<Req, Re
     }
 }
 
+struct ServeWorkerState {
+    cancel: CancelSignal,
+    env_json: String,
+    wire_buf: Vec<u8>,
+}
+
 /// Non-blocking coalescing client for `metis_serve_ipc` git summary queries.
 pub struct ServeIpcClient {
     worker: CoalescingWorker<PathBuf, ServiceOutcome<GitChangeSummary>>,
@@ -966,10 +985,24 @@ impl ServeIpcClient {
     }
 
     pub fn with_timeout(endpoint: String, timeout: Duration) -> Self {
+        let env_json = serialize_process_env_json();
         let worker = CoalescingWorker::spawn(
             "metis-serve-ipc-client",
-            |cancel| cancel,
-            move |cancel, path: PathBuf| fetch_git_changes_with_cancel(&endpoint, &path, timeout, cancel),
+            move |cancel| ServeWorkerState {
+                cancel,
+                env_json,
+                wire_buf: Vec::with_capacity(4096),
+            },
+            move |state, path: PathBuf| {
+                fetch_git_changes_with_cancel(
+                    &endpoint,
+                    &path,
+                    timeout,
+                    &state.cancel,
+                    &state.env_json,
+                    &mut state.wire_buf,
+                )
+            },
             |_| {},
         );
         Self { worker }

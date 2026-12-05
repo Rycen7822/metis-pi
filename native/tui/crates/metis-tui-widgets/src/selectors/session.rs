@@ -8,7 +8,7 @@ use crate::ui::{
     paint_selectable_row, scroll_window, shorten_home,
 };
 
-use super::fuzzy::fuzzy_filter_indices;
+use super::fuzzy::fuzzy_filter_indices_into;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TreeFilterMode {
@@ -132,6 +132,14 @@ impl TreeSelector {
 
     pub fn is_editing_label(&self) -> bool {
         matches!(self.mode, TreeMode::EditLabel { .. })
+    }
+
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        if matches!(self.mode, TreeMode::EditLabel { .. }) {
+            self.label_input.insert_str_nonempty(text)
+        } else {
+            false
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<TreeSelectorAction> {
@@ -505,17 +513,35 @@ impl ResumeSelector {
         if q.is_empty() {
             return base;
         }
-        let filtered = fuzzy_filter_indices(&base, q, |&idx| {
+        let filtered = fuzzy_filter_indices_into(&base, q, |&idx, buf| {
             let s = &self.sessions[idx];
-            format!(
-                "{} {} {} {}",
-                s.name.as_deref().unwrap_or(""),
-                s.preview,
-                s.cwd,
-                s.session_id
-            )
+            if let Some(name) = s.name.as_deref() {
+                buf.push_str(name);
+            }
+            buf.push(' ');
+            buf.push_str(&s.preview);
+            buf.push(' ');
+            buf.push_str(&s.cwd);
+            buf.push(' ');
+            buf.push_str(&s.session_id);
         });
         filtered.into_iter().map(|pos| base[pos]).collect()
+    }
+
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        match &self.mode {
+            ResumeMode::Rename { .. } => self.rename_input.insert_str_nonempty(text),
+            ResumeMode::DeleteConfirm { .. } => false,
+            ResumeMode::Browse => {
+                if self.query.insert_str_nonempty(text) {
+                    self.selected = 0;
+                    self.scroll = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
     }
 
     pub fn is_confirming_delete(&self) -> bool {

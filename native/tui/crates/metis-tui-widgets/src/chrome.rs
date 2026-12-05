@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use metis_tui_render::{
@@ -9,8 +10,8 @@ use metis_tui_render::{
 
 use crate::input::{MouseEvent, MouseKind};
 use crate::ui::{
-    HitTarget, format_duration_ms, format_pct, format_tokens_compact, hit_test,
-    paint_rows_clamped, shorten_home,
+    HitTarget, hit_test, paint_rows_clamped, shorten_home, write_duration_ms, write_pct,
+    write_tokens_compact,
 };
 
 pub const WORKING_TICK_INTERVAL: Duration = Duration::from_millis(32);
@@ -186,6 +187,18 @@ impl WorkingIndicator {
 
     /// Build the pure-`Decoration` `StyledRow` for this indicator, or `None` when idle.
     pub fn render_row(&self, width: usize, theme: &Theme) -> Option<StyledRow> {
+        let mut details = String::new();
+        let mut spans = Vec::new();
+        self.render_row_with_scratch(width, theme, &mut details, &mut spans)
+    }
+
+    pub fn render_row_with_scratch(
+        &self,
+        width: usize,
+        theme: &Theme,
+        details: &mut String,
+        spans: &mut Vec<StyledSpan>,
+    ) -> Option<StyledRow> {
         if !self.snapshot.active || width == 0 {
             return None;
         }
@@ -194,16 +207,30 @@ impl WorkingIndicator {
         let normal = theme.fg(ThemeToken::Text);
         let accent = theme.fg(ThemeToken::Accent);
 
-        let mut spans: Vec<StyledSpan> = Vec::new();
+        spans.clear();
         if self.is_animating() {
             let phase = shimmer_phase(self.frame, message.chars().count());
             let (br, bg, bb) = BULLET_SHADES[phase.bullet_step % BULLET_SHADES.len()];
             spans.push(StyledSpan::new("•", Style::new().fg(Color::Rgb(br, bg, bb))));
             spans.push(StyledSpan::new(" ", Style::new()));
-            for (i, ch) in message.chars().enumerate() {
+            let mut run_start: Option<usize> = None;
+            let mut run_style = Style::new();
+            for (i, (byte_idx, _)) in message.char_indices().enumerate() {
                 let style = shimmer_cell_color(phase.head - (i as f64))
                     .map_or(dim, |c| Style::new().fg(c));
-                spans.push(StyledSpan::new(ch.to_string(), style));
+                if let Some(start) = run_start {
+                    if style != run_style {
+                        spans.push(StyledSpan::new(&message[start..byte_idx], run_style));
+                        run_start = Some(byte_idx);
+                        run_style = style;
+                    }
+                } else {
+                    run_start = Some(byte_idx);
+                    run_style = style;
+                }
+            }
+            if let Some(start) = run_start {
+                spans.push(StyledSpan::new(&message[start..], run_style));
             }
         } else {
             spans.push(StyledSpan::new("•", accent));
@@ -211,61 +238,142 @@ impl WorkingIndicator {
             spans.push(StyledSpan::new(message, normal));
         }
 
-        let mut details: Vec<String> = Vec::new();
+        self.write_details_into(details);
+        spans.push(StyledSpan::new(details.as_str(), dim));
+
+        if self.show.tool
+            && let Some(first) = &self.snapshot.active_tool_first
+        {
+            let clean = sanitize_untrusted(first, SanitizeMode::SingleLine);
+            details.clear();
+            details.push_str(" · ");
+            details.push_str(&clean);
+            if self.snapshot.active_tool_count > 1 {
+                let _ = write!(details, " +{}", self.snapshot.active_tool_count - 1);
+            }
+            spans.push(StyledSpan::new(details.as_str(), dim));
+        }
+
+        let clipped = clip_styled_spans(spans, width);
+        Some(StyledRow::decoration(clipped, RowBreakKind::HardNewline))
+    }
+
+    fn write_details_into(&self, details: &mut String) {
+        details.clear();
+        details.push_str(" (");
+        let mut has_item = false;
         if self.show.elapsed {
-            details.push(format_duration_ms(self.snapshot.elapsed_ms));
+            write_duration_ms(details, self.snapshot.elapsed_ms);
+            has_item = true;
         }
         if self.show.thought && self.snapshot.thinking_ms > 0 {
-            let dur = format_duration_ms(self.snapshot.thinking_ms);
-            if self.snapshot.thinking_open {
-                details.push(format!("thinking {dur}"));
-            } else {
-                details.push(format!("thought for {dur}"));
+            if has_item {
+                details.push_str(" · ");
             }
+            if self.snapshot.thinking_open {
+                details.push_str("thinking ");
+            } else {
+                details.push_str("thought for ");
+            }
+            write_duration_ms(details, self.snapshot.thinking_ms);
+            has_item = true;
         }
         if self.show.tokens && (self.snapshot.input_tokens > 0 || self.snapshot.output_tokens > 0) {
-            details.push(format!(
-                "↑{} ↓{}",
-                format_tokens_compact(self.snapshot.input_tokens),
-                format_tokens_compact(self.snapshot.output_tokens),
-            ));
+            if has_item {
+                details.push_str(" · ");
+            }
+            details.push('↑');
+            write_tokens_compact(details, self.snapshot.input_tokens);
+            details.push_str(" ↓");
+            write_tokens_compact(details, self.snapshot.output_tokens);
+            has_item = true;
         }
         if self.show.speed
             && let Some(tps) = self.snapshot.tokens_per_sec
             && tps.is_finite()
             && tps > 0.0
         {
-            details.push(format!("{tps:.1} tok/s"));
+            if has_item {
+                details.push_str(" · ");
+            }
+            let _ = write!(details, "{tps:.1} tok/s");
+            has_item = true;
         }
-        details.push(INTERRUPT_HINT.to_string());
-
-        spans.push(StyledSpan::new(format!(" ({})", details.join(" · ")), dim));
-
-        if self.show.tool
-            && let Some(first) = &self.snapshot.active_tool_first
-        {
-            let clean = sanitize_untrusted(first, SanitizeMode::SingleLine);
-            let tool_label = if self.snapshot.active_tool_count > 1 {
-                format!(" · {clean} +{}", self.snapshot.active_tool_count - 1)
-            } else {
-                format!(" · {clean}")
-            };
-            spans.push(StyledSpan::new(tool_label, dim));
+        if has_item {
+            details.push_str(" · ");
         }
-
-        let clipped = clip_styled_spans(&spans, width);
-        Some(StyledRow::decoration(clipped, RowBreakKind::HardNewline))
+        details.push_str(INTERRUPT_HINT);
+        details.push(')');
     }
 
     /// Paint the indicator into `area` (1 line). Returns `true` if painted.
     pub fn render(&self, buf: &mut CellBuffer, area: Rect, theme: &Theme) -> bool {
-        if area.is_empty() {
+        let clip = area.intersect(buf.bounds());
+        if !self.snapshot.active || clip.is_empty() {
             return false;
         }
-        let Some(row) = self.render_row(usize::from(area.width), theme) else {
-            return false;
-        };
-        buf.paint_rows(&[row], Rect::new(area.x, area.y, area.width, 1), 0);
+        let message = self.snapshot.phase.label();
+        let dim = theme.fg(ThemeToken::Dim);
+        let normal = theme.fg(ThemeToken::Text);
+        let accent = theme.fg(ThemeToken::Accent);
+        let y = clip.y;
+        let limit = clip.right();
+        let mut col = clip.x;
+
+        if self.is_animating() {
+            let phase = shimmer_phase(self.frame, message.chars().count());
+            let (br, bg, bb) = BULLET_SHADES[phase.bullet_step % BULLET_SHADES.len()];
+            col = buf.write_str_sanitized(col, y, limit, "•", Style::new().fg(Color::Rgb(br, bg, bb)), None);
+            col = buf.write_str_sanitized(col, y, limit, " ", Style::new(), None);
+            let mut run_start: Option<usize> = None;
+            let mut run_style = Style::new();
+            for (i, (byte_idx, _)) in message.char_indices().enumerate() {
+                let style = shimmer_cell_color(phase.head - (i as f64))
+                    .map_or(dim, |c| Style::new().fg(c));
+                if let Some(start) = run_start {
+                    if style != run_style {
+                        col = buf.write_str_sanitized(col, y, limit, &message[start..byte_idx], run_style, None);
+                        if col >= limit {
+                            return true;
+                        }
+                        run_start = Some(byte_idx);
+                        run_style = style;
+                    }
+                } else {
+                    run_start = Some(byte_idx);
+                    run_style = style;
+                }
+            }
+            if let Some(start) = run_start {
+                col = buf.write_str_sanitized(col, y, limit, &message[start..], run_style, None);
+            }
+        } else {
+            col = buf.write_str_sanitized(col, y, limit, "•", accent, None);
+            col = buf.write_str_sanitized(col, y, limit, " ", Style::new(), None);
+            col = buf.write_str_sanitized(col, y, limit, message, normal, None);
+        }
+
+        if col < limit {
+            let mut details = String::with_capacity(64);
+            self.write_details_into(&mut details);
+            let next_col = buf.write_str_sanitized(col, y, limit, &details, dim, None);
+            let expected_end = col.saturating_add(display_width(&details) as u16);
+            col = next_col;
+            if col < limit
+                && next_col >= expected_end
+                && self.show.tool
+                && let Some(first) = &self.snapshot.active_tool_first
+            {
+                let clean = sanitize_untrusted(first, SanitizeMode::SingleLine);
+                details.clear();
+                details.push_str(" · ");
+                details.push_str(&clean);
+                if self.snapshot.active_tool_count > 1 {
+                    let _ = write!(details, " +{}", self.snapshot.active_tool_count - 1);
+                }
+                let _ = buf.write_str_sanitized(col, y, limit, &details, dim, None);
+            }
+        }
         true
     }
 }
@@ -604,12 +712,27 @@ struct FooterField {
 }
 
 #[derive(Debug, Clone)]
+struct FooterRenderCache {
+    snapshot: FooterSnapshot,
+    show: FooterShow,
+    location_expanded: bool,
+    prune_expanded: bool,
+    origin_x: u16,
+    origin_y: u16,
+    width: usize,
+    theme: Theme,
+    rows: Vec<StyledRow>,
+    targets: Vec<HitTarget<FooterTarget>>,
+}
+
+#[derive(Debug, Clone)]
 pub struct CodexFooter {
     pub show: FooterShow,
     pub location_expanded: bool,
     pub prune_expanded: bool,
     targets: Vec<HitTarget<FooterTarget>>,
     pressed: Option<(FooterTarget, u16, u16)>,
+    cache: Option<FooterRenderCache>,
 }
 
 impl Default for CodexFooter {
@@ -626,6 +749,7 @@ impl CodexFooter {
             prune_expanded: false,
             targets: Vec::new(),
             pressed: None,
+            cache: None,
         }
     }
 
@@ -633,8 +757,67 @@ impl CodexFooter {
         &self.targets
     }
 
+    fn ensure_cache(
+        &mut self,
+        snapshot: &FooterSnapshot,
+        origin_x: u16,
+        origin_y: u16,
+        width: usize,
+        theme: &Theme,
+    ) {
+        if let Some(cached) = &self.cache
+            && cached.width == width
+            && cached.origin_x == origin_x
+            && cached.origin_y == origin_y
+            && cached.show == self.show
+            && cached.location_expanded == self.location_expanded
+            && cached.prune_expanded == self.prune_expanded
+            && &cached.snapshot == snapshot
+            && &cached.theme == theme
+        {
+            self.targets.clone_from(&cached.targets);
+            return;
+        }
+        let rows = self.compute_rows_at(snapshot, origin_x, origin_y, width, theme);
+        self.cache = Some(FooterRenderCache {
+            snapshot: snapshot.clone(),
+            show: self.show,
+            location_expanded: self.location_expanded,
+            prune_expanded: self.prune_expanded,
+            origin_x,
+            origin_y,
+            width,
+            theme: theme.clone(),
+            rows,
+            targets: self.targets.clone(),
+        });
+    }
+
+    pub fn render_rows_at_ref(
+        &mut self,
+        snapshot: &FooterSnapshot,
+        origin_x: u16,
+        origin_y: u16,
+        width: usize,
+        theme: &Theme,
+    ) -> &[StyledRow] {
+        self.ensure_cache(snapshot, origin_x, origin_y, width, theme);
+        self.cache.as_ref().map_or(&[], |c| c.rows.as_slice())
+    }
+
     /// Render the footer into `StyledRow`s and record clickable hit regions relative to `(origin_x, origin_y)`.
     pub fn render_rows_at(
+        &mut self,
+        snapshot: &FooterSnapshot,
+        origin_x: u16,
+        origin_y: u16,
+        width: usize,
+        theme: &Theme,
+    ) -> Vec<StyledRow> {
+        self.render_rows_at_ref(snapshot, origin_x, origin_y, width, theme).to_vec()
+    }
+
+    fn compute_rows_at(
         &mut self,
         snapshot: &FooterSnapshot,
         origin_x: u16,
@@ -653,21 +836,16 @@ impl CodexFooter {
             .and_then(|g| g.branch.as_deref())
             .filter(|b| !b.is_empty())
             .map(|b| sanitize_untrusted(b, SanitizeMode::SingleLine));
-        let location = match (&dir.is_empty(), &branch) {
-            (true, None) => String::new(),
-            (true, Some(b)) => format!("({b})"),
-            (false, None) => dir.clone(),
-            (false, Some(b)) => format!("{dir} ({b})"),
-        };
+        let has_location = !dir.is_empty() || branch.is_some();
 
-        let metrics_width = if location.is_empty() { width } else { width.saturating_sub(2) };
+        let metrics_width = if !has_location { width } else { width.saturating_sub(2) };
         let mut metric_rows = layout_footer_fields(snapshot, self.show, metrics_width);
         let mut rows: Vec<StyledRow> = metric_rows
             .drain(..)
             .map(|segs| segs_to_row(segs, theme))
             .collect();
 
-        if !location.is_empty() {
+        if has_location {
             if rows.is_empty() {
                 rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::HardNewline));
             }
@@ -684,9 +862,13 @@ impl CodexFooter {
             );
             self.targets.push(target);
             if self.location_expanded {
-                for line in wrap_plain_dim(&location, width, theme) {
-                    rows.push(line);
-                }
+                let location = match (dir.is_empty(), &branch) {
+                    (true, None) => String::new(),
+                    (true, Some(b)) => format!("({b})"),
+                    (false, None) => dir,
+                    (false, Some(b)) => format!("{dir} ({b})"),
+                };
+                append_plain_dim_lines(&location, width, theme, &mut rows);
             }
         }
 
@@ -736,9 +918,7 @@ impl CodexFooter {
                 );
                 self.targets.push(target);
                 if self.prune_expanded {
-                    for line in wrap_plain_dim(detail, width, theme) {
-                        rows.push(line);
-                    }
+                    append_plain_dim_lines(detail, width, theme, &mut rows);
                 }
             }
         }
@@ -757,8 +937,9 @@ impl CodexFooter {
             self.targets.clear();
             return 0;
         }
-        let rows = self.render_rows_at(snapshot, area.x, area.y, usize::from(area.width), theme);
-        self.paint_precomputed(buf, area, 0, &rows)
+        self.ensure_cache(snapshot, area.x, area.y, usize::from(area.width), theme);
+        let rows = self.cache.as_ref().map_or(&[][..], |c| c.rows.as_slice());
+        paint_footer_rows(&mut self.targets, buf, area, 0, rows)
     }
 
     pub fn paint_precomputed(
@@ -768,19 +949,7 @@ impl CodexFooter {
         y_offset: u16,
         rows: &[StyledRow],
     ) -> u16 {
-        if area.is_empty() {
-            self.targets.clear();
-            return 0;
-        }
-        if y_offset > 0 {
-            for target in &mut self.targets {
-                target.rect.y = target.rect.y.saturating_add(y_offset);
-            }
-        }
-        let painted = paint_rows_clamped(buf, area, rows);
-        let bottom = area.bottom();
-        self.targets.retain(|t| t.rect.y < bottom);
-        painted
+        paint_footer_rows(&mut self.targets, buf, area, y_offset, rows)
     }
 
     pub fn handle_mouse(&mut self, event: MouseEvent) -> Option<FooterAction> {
@@ -832,6 +1001,28 @@ impl CodexFooter {
             FooterTarget::Goal => FooterAction::OpenGoal,
         }
     }
+}
+
+fn paint_footer_rows(
+    targets: &mut Vec<HitTarget<FooterTarget>>,
+    buf: &mut CellBuffer,
+    area: Rect,
+    y_offset: u16,
+    rows: &[StyledRow],
+) -> u16 {
+    if area.is_empty() {
+        targets.clear();
+        return 0;
+    }
+    if y_offset > 0 {
+        for target in targets.iter_mut() {
+            target.rect.y = target.rect.y.saturating_add(y_offset);
+        }
+    }
+    let painted = paint_rows_clamped(buf, area, rows);
+    let bottom = area.bottom();
+    targets.retain(|t| t.rect.y < bottom);
+    painted
 }
 
 fn layout_footer_fields(snapshot: &FooterSnapshot, show: FooterShow, width: usize) -> Vec<Vec<Seg>> {
@@ -886,24 +1077,27 @@ fn layout_footer_fields(snapshot: &FooterSnapshot, show: FooterShow, width: usiz
     }
 
     if show.details && (snapshot.session_input_tokens > 0 || snapshot.session_output_tokens > 0) {
-        let mut io = vec![Seg::new(
-            format!("↑{}", format_tokens_compact(snapshot.session_input_tokens)),
-            Tone::Normal,
-        )];
+        let mut inp = String::with_capacity(10);
+        inp.push('↑');
+        write_tokens_compact(&mut inp, snapshot.session_input_tokens);
+        let mut io = vec![Seg::new(inp, Tone::Normal)];
         if snapshot.session_output_tokens > 0 {
-            io.push(Seg::new(
-                format!(" ↓{}", format_tokens_compact(snapshot.session_output_tokens)),
-                Tone::Normal,
-            ));
+            let mut out = String::with_capacity(11);
+            out.push_str(" ↓");
+            write_tokens_compact(&mut out, snapshot.session_output_tokens);
+            io.push(Seg::new(out, Tone::Normal));
         }
         fields.push(FooterField { segs: io, sep: space() });
-        if show.show_cache
-            && let Some(pct) = snapshot.cache_hit_pct.and_then(format_pct)
-        {
-            fields.push(FooterField {
-                segs: vec![Seg::new("cache ", Tone::Dim), Seg::new(pct, Tone::Normal)],
-                sep: sep(),
-            });
+        if show.show_cache {
+            let mut pct = String::with_capacity(8);
+            if let Some(val) = snapshot.cache_hit_pct
+                && write_pct(&mut pct, val)
+            {
+                fields.push(FooterField {
+                    segs: vec![Seg::new("cache ", Tone::Dim), Seg::new(pct, Tone::Normal)],
+                    sep: sep(),
+                });
+            }
         }
     }
 
@@ -959,23 +1153,37 @@ fn format_context_field(ctx: &ContextUsageDisplay) -> Vec<Seg> {
     if ctx.context_window == 0 {
         return Vec::new();
     }
-    let window = format_tokens_compact(ctx.context_window);
-    let tokens = ctx.tokens.map_or_else(|| "—".to_string(), format_tokens_compact);
+    let mut main = String::with_capacity(28);
     if ctx.source == ContextUsageSource::PreviousRequest {
-        let status = if ctx.tokens.is_none() {
-            "awaiting usage".to_string()
+        main.push_str("ctx —/");
+        write_tokens_compact(&mut main, ctx.context_window);
+        if let Some(tok) = ctx.tokens {
+            main.push_str(" · last request ");
+            write_tokens_compact(&mut main, tok);
         } else {
-            format!("last request {tokens}")
-        };
-        return vec![Seg::new(format!("ctx —/{window} · {status}"), Tone::Dim)];
+            main.push_str(" · awaiting usage");
+        }
+        return vec![Seg::new(main, Tone::Dim)];
     }
     let approx = if ctx.source == ContextUsageSource::CondenseEstimate { "~" } else { "" };
-    let mut segs = vec![Seg::new(format!("ctx {approx}{tokens}/{window}"), Tone::Dim)];
-    if let Some(pct_val) = ctx.percent
-        && let Some(pct) = format_pct(pct_val)
-    {
-        let tone = if pct_val >= 80.0 { Tone::Warning } else { Tone::Dim };
-        segs.push(Seg::new(format!(" · {approx}{pct}"), tone));
+    main.push_str("ctx ");
+    main.push_str(approx);
+    if let Some(tok) = ctx.tokens {
+        write_tokens_compact(&mut main, tok);
+    } else {
+        main.push('—');
+    }
+    main.push('/');
+    write_tokens_compact(&mut main, ctx.context_window);
+    let mut segs = vec![Seg::new(main, Tone::Dim)];
+    if let Some(pct_val) = ctx.percent {
+        let mut pct_str = String::with_capacity(12);
+        pct_str.push_str(" · ");
+        pct_str.push_str(approx);
+        if write_pct(&mut pct_str, pct_val) {
+            let tone = if pct_val >= 80.0 { Tone::Warning } else { Tone::Dim };
+            segs.push(Seg::new(pct_str, tone));
+        }
     }
     segs
 }
@@ -1078,9 +1286,8 @@ fn append_disclosure(
     )
 }
 
-fn wrap_plain_dim(text: &str, width: usize, theme: &Theme) -> Vec<StyledRow> {
+fn append_plain_dim_lines(text: &str, width: usize, theme: &Theme, rows: &mut Vec<StyledRow>) {
     let dim = theme.fg(ThemeToken::Dim);
-    let mut rows = Vec::new();
     for raw_line in text.lines() {
         let clean = sanitize_untrusted(raw_line, SanitizeMode::SingleLine);
         let clipped = truncate_to_width(&clean, width, "…");
@@ -1089,5 +1296,4 @@ fn wrap_plain_dim(text: &str, width: usize, theme: &Theme) -> Vec<StyledRow> {
             RowBreakKind::HardNewline,
         ));
     }
-    rows
 }

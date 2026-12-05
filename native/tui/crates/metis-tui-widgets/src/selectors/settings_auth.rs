@@ -7,7 +7,7 @@ use crate::ui::{
     paint_selectable_row, scroll_window,
 };
 
-use super::fuzzy::fuzzy_filter_indices;
+use super::fuzzy::fuzzy_filter_indices_into;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SettingKind {
@@ -98,9 +98,22 @@ impl SettingsSelector {
     }
 
     fn filtered_indices(&self) -> Vec<usize> {
-        fuzzy_filter_indices(self.current_items(), self.query.text(), |i| {
-            format!("{} {} {}", i.id, i.label, i.description)
+        fuzzy_filter_indices_into(self.current_items(), self.query.text(), |i, buf| {
+            buf.push_str(&i.id);
+            buf.push(' ');
+            buf.push_str(&i.label);
+            buf.push(' ');
+            buf.push_str(&i.description);
         })
+    }
+
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        if self.query.insert_str_nonempty(text) {
+            self.selected = 0;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<SettingsAction> {
@@ -394,6 +407,16 @@ impl AuthLoginModal {
                 centered_rect(area, width, height)
             }
             _ => centered_rect(area, area.width.min(78), area.height.min(11)),
+        }
+    }
+
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        match &mut self.phase {
+            AuthLoginPhase::ApiKey { input, .. } => input.insert_str_nonempty(text),
+            AuthLoginPhase::OAuth { manual_code, .. } => manual_code.insert_str_nonempty(text),
+            AuthLoginPhase::PickProvider { .. }
+            | AuthLoginPhase::DeviceCode { .. }
+            | AuthLoginPhase::Progress { .. } => false,
         }
     }
 

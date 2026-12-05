@@ -311,13 +311,38 @@ impl TextField {
     }
 
     pub fn insert_str(&mut self, s: &str) {
+        let _ = self.insert_str_nonempty(s);
+    }
+
+    pub fn insert_str_nonempty(&mut self, s: &str) -> bool {
+        if s.is_empty() {
+            return false;
+        }
         self.snap_cursor();
-        let cleaned: String = s
-            .chars()
-            .filter(|&c| !c.is_control() || (self.multiline && c == '\n'))
-            .collect();
+        let all_allowed = if self.multiline {
+            s.bytes().all(|b| (0x20..=0x7E).contains(&b) || b == b'\n')
+                || (!s.is_ascii() && s.chars().all(|c| !c.is_control() || c == '\n'))
+        } else {
+            s.bytes().all(|b| (0x20..=0x7E).contains(&b))
+                || (!s.is_ascii() && s.chars().all(|c| !c.is_control()))
+        };
+        if all_allowed {
+            self.value.insert_str(self.cursor, s);
+            self.cursor += s.len();
+            return true;
+        }
+        let mut cleaned = String::with_capacity(s.len());
+        for c in s.chars() {
+            if !c.is_control() || (self.multiline && c == '\n') {
+                cleaned.push(c);
+            }
+        }
+        if cleaned.is_empty() {
+            return false;
+        }
         self.value.insert_str(self.cursor, &cleaned);
         self.cursor += cleaned.len();
+        true
     }
 
     pub fn backspace(&mut self) -> bool {

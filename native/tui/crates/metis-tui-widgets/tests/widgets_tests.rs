@@ -1165,3 +1165,249 @@ fn regressions_for_verifier_60_utf8_head_single_tab_input_and_int_clamp() {
         })
     );
 }
+
+#[test]
+fn perf_15_working_indicator_render_matches_render_row_and_footer_cache_invalidates() {
+    let theme = Theme::metis_default();
+    let mut wi = WorkingIndicator::new();
+    wi.set_snapshot(WorkingSnapshot {
+        active: true,
+        phase: ActivityPhase::WaitingForInput,
+        elapsed_ms: 12_345,
+        thinking_ms: 4_000,
+        thinking_open: true,
+        active_tool_first: Some("grep_files".into()),
+        active_tool_count: 2,
+        input_tokens: 1_500,
+        output_tokens: 320,
+        tokens_per_sec: Some(25.4),
+    });
+
+    for width in [12u16, 42, 120] {
+        for tick_idx in 0..10 {
+            let mut direct = CellBuffer::new(width, 1);
+            let mut via_row = CellBuffer::new(width, 1);
+            let bounds = direct.bounds();
+            assert!(wi.render(&mut direct, bounds, &theme));
+            let row = wi.render_row(usize::from(width), &theme).unwrap();
+            via_row.paint_rows(&[row], bounds, 0);
+            for x in 0..width {
+                assert_eq!(
+                    direct.get(x, 0),
+                    via_row.get(x, 0),
+                    "mismatch at x={x} width={width} tick={tick_idx}"
+                );
+            }
+            wi.tick();
+        }
+    }
+
+    let mut footer = CodexFooter::default();
+    let mut snap = FooterSnapshot {
+        cwd: "/home/alice/proj".into(),
+        model_id: Some("claude-opus-4".into()),
+        git: Some(GitChangeSummary {
+            branch: Some("main".into()),
+            additions: 3,
+            deletions: 1,
+            modified_files: 1,
+        }),
+        ..Default::default()
+    };
+    let rows1 = footer.render_rows_at(&snap, 0, 0, 80, &theme);
+    let rows2 = footer.render_rows_at(&snap, 0, 0, 80, &theme);
+    assert_eq!(rows1, rows2);
+    snap.model_id = Some("gpt-5".into());
+    let rows3 = footer.render_rows_at(&snap, 0, 0, 80, &theme);
+    assert_ne!(rows1, rows3);
+    assert!(rows3[0].plain_text().contains("gpt-5"));
+}
+
+#[test]
+fn perf_16_caches_invalidate_on_content_width_and_mode_changes() {
+    let theme = Theme::metis_default();
+
+    let mut card = CompactToolCard::new("c1", "read");
+    card.args_summary = Some("lib.rs".into());
+    card.language = Some("rs".into());
+    card.output_preview = "fn a() {}\nfn b() {}".into();
+    let r1 = card.render_rows_arc(60, &theme, false, ColorCapability::TrueColor);
+    let r2 = card.render_rows_arc(60, &theme, false, ColorCapability::TrueColor);
+    assert!(std::sync::Arc::ptr_eq(&r1, &r2));
+    card.output_preview.push_str("\nfn c() {}");
+    let r3 = card.render_rows_arc(60, &theme, false, ColorCapability::TrueColor);
+    assert!(!std::sync::Arc::ptr_eq(&r1, &r3));
+    assert_ne!(r1.as_ref(), r3.as_ref());
+
+    let mut btw = BtwPanel::new();
+    btw.rows.push(StyledRow::decoration(
+        vec![StyledSpan::new("first line of side question", Style::new())],
+        RowBreakKind::HardNewline,
+    ));
+    let mut buf1 = CellBuffer::new(50, 12);
+    let b1 = buf1.bounds();
+    btw.render(&mut buf1, b1, &theme);
+    assert!(buf_text(&buf1).contains("first line"));
+
+    btw.rows.push(StyledRow::decoration(
+        vec![StyledSpan::new("second line updated", Style::new())],
+        RowBreakKind::HardNewline,
+    ));
+    let mut buf2 = CellBuffer::new(50, 12);
+    let b2 = buf2.bounds();
+    btw.render(&mut buf2, b2, &theme);
+    assert!(buf_text(&buf2).contains("second line updated"));
+
+    let mut viewer = SubagentViewer::new(
+        vec![
+            SubagentViewerTab {
+                agent_id: "a1".into(),
+                name: "one".into(),
+                state: "running".into(),
+                model: None,
+                rows: vec![StyledRow::decoration(
+                    vec![StyledSpan::new("alpha output", Style::new())],
+                    RowBreakKind::HardNewline,
+                )],
+                next_cursor: None,
+                scroll: 0,
+            },
+            SubagentViewerTab {
+                agent_id: "a2".into(),
+                name: "two".into(),
+                state: "running".into(),
+                model: None,
+                rows: vec![StyledRow::decoration(
+                    vec![StyledSpan::new("beta output", Style::new())],
+                    RowBreakKind::HardNewline,
+                )],
+                next_cursor: None,
+                scroll: 0,
+            },
+        ],
+        None,
+    );
+    let mut sbuf = CellBuffer::new(70, 14);
+    let sb = sbuf.bounds();
+    viewer.render(&mut sbuf, sb, &theme);
+    assert!(buf_text(&sbuf).contains("alpha output"));
+    viewer.handle_key(KeyEvent::named(KeyCode::Tab));
+    sbuf.clear();
+    viewer.render(&mut sbuf, sb, &theme);
+    assert!(buf_text(&sbuf).contains("beta output"));
+
+    let mut qm = QuestionnaireModal::new("q-cache", sample_two_questions(QuestionMode::Blocking));
+    let mut qbuf = CellBuffer::new(100, 24);
+    let qb = qbuf.bounds();
+    qm.render(&mut qbuf, qb, &theme);
+    assert!(buf_text(&qbuf).contains("loginWithOAuth"));
+    qm.params.questions[0].options[0].preview = Some("```rs\nfn updated_preview() {}\n```".into());
+    qbuf.clear();
+    qm.render(&mut qbuf, qb, &theme);
+    assert!(buf_text(&qbuf).contains("updated_preview"));
+}
+
+#[test]
+fn perf_17_fuzzy_and_normalized_search_match_unicode_tabs_and_scratch_helpers() {
+    let items = vec![
+        "src/selectors/search.rs".to_string(),
+        "src/selectors/fuzzy.rs".to_string(),
+        "README_中文.md".to_string(),
+        "openai/gpt-4o".to_string(),
+        "openai/o4-mini".to_string(),
+    ];
+    let idx_compat = fuzzy_filter_indices(&items, "openai 4o", |s| s.clone());
+    let idx_into = fuzzy_filter_indices_into(&items, "openai 4o", |s, buf| buf.push_str(s));
+    assert_eq!(idx_compat, idx_into);
+    assert_eq!(idx_into, vec![3, 4]);
+
+    let idx_uni = fuzzy_filter_indices_into(&items, "中文", |s, buf| buf.push_str(s));
+    assert_eq!(idx_uni, vec![2]);
+
+    let rows = vec![
+        StyledRow::decoration(
+            vec![StyledSpan::new("  alpha   BETA\tgamma  ", Style::new())],
+            RowBreakKind::HardNewline,
+        ),
+        StyledRow::decoration(
+            vec![StyledSpan::new("中文  BETA\u{00A0}gamma", Style::new())],
+            RowBreakKind::HardNewline,
+        ),
+        StyledRow::decoration(
+            vec![StyledSpan::new("just alpha beta", Style::new())],
+            RowBreakKind::HardNewline,
+        ),
+    ];
+    let m1 = find_normalized_matches(&rows, "beta   gamma");
+    let parsed = NormalizedSearchQuery::new("beta   gamma");
+    let mut scratch = SearchScratch::default();
+    let mut m2 = Vec::new();
+    find_normalized_matches_with(rows.iter(), &parsed, &mut scratch, &mut m2);
+    assert_eq!(m1, m2);
+    assert_eq!(m1.len(), 2);
+    assert_eq!((m1[0].row, m1[0].col_start, m1[0].col_end), (0, 10, 22));
+    assert_eq!((m1[1].row, m1[1].col_start, m1[1].col_end), (1, 6, 16));
+}
+
+#[test]
+fn perf_24_batch_paste_helpers_match_char_by_char_input() {
+    let mut ms_char = ModelSelector::new(vec![
+        ModelChoice {
+            provider: "anthropic".into(),
+            model_id: "claude-opus-4".into(),
+            display_name: "Opus".into(),
+            context_window: None,
+            input_cost_per_m: None,
+            output_cost_per_m: None,
+            is_subscription: false,
+            is_current: false,
+        },
+        ModelChoice {
+            provider: "openai".into(),
+            model_id: "gpt-4o".into(),
+            display_name: "GPT-4o".into(),
+            context_window: None,
+            input_cost_per_m: None,
+            output_cost_per_m: None,
+            is_subscription: false,
+            is_current: false,
+        },
+    ]);
+    let mut ms_paste = ms_char.clone();
+    for ch in "opus".chars() {
+        ms_char.handle_key(KeyEvent::char(ch));
+    }
+    assert!(ms_paste.handle_paste("opus\x07"));
+    assert_eq!(ms_char.filtered_len(), ms_paste.filtered_len());
+    assert_eq!(ms_char.selected_choice(), ms_paste.selected_choice());
+
+    let rows = vec![StyledRow::decoration(
+        vec![StyledSpan::new("match pasted needle here", Style::new())],
+        RowBreakKind::HardNewline,
+    )];
+    let mut search = SearchOverlay::new();
+    assert_eq!(
+        search.handle_paste("pasted needle", &rows),
+        SelectorOutcome::Action(SearchOverlayAction::JumpToRow { row: 0, match_index: 0 })
+    );
+    assert_eq!(search.matches.len(), 1);
+
+    let mut btw = BtwPanel::new();
+    assert!(btw.handle_paste("batch\x00 paste"));
+    assert_eq!(btw.draft.text(), "batch paste");
+
+    let single = QuestionParams {
+        mode: QuestionMode::Blocking,
+        questions: vec![sample_two_questions(QuestionMode::Blocking).questions[0].clone()],
+    };
+    let mut q = QuestionnaireModal::new("q-paste", single);
+    q.handle_key(KeyEvent::named(KeyCode::Down));
+    q.handle_key(KeyEvent::named(KeyCode::Down));
+    assert!(q.input_mode);
+    assert_eq!(q.handle_paste("custom pasted"), QuestionnaireOutcome::Handled);
+    let res = match q.handle_key(KeyEvent::named(KeyCode::Enter)) {
+        QuestionnaireOutcome::Done(r) => r,
+        other => panic!("expected Done, got {other:?}"),
+    };
+    assert_eq!(res.answers[0].answer.as_deref(), Some("custom pasted"));
+}

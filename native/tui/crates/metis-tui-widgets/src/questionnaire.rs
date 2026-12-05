@@ -10,8 +10,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 use metis_tui_render::{
-    CellBuffer, MarkdownOptions, Rect, SanitizeMode, Theme, ThemeToken, render_markdown,
-    sanitize_untrusted,
+    CellBuffer, MarkdownOptions, Rect, SanitizeMode, StyledRow, Theme, ThemeToken,
+    render_markdown, sanitize_untrusted,
 };
 use metis_tui_visual::VisualMarkdownHooks;
 use serde::{Deserialize, Serialize};
@@ -205,6 +205,14 @@ enum ModalHit {
 }
 
 #[derive(Debug, Clone)]
+struct QuestionnairePreviewCache {
+    width: usize,
+    theme: Theme,
+    preview_text: String,
+    rows: Vec<StyledRow>,
+}
+
+#[derive(Debug, Clone)]
 pub struct QuestionnaireModal {
     pub request_id: String,
     pub params: QuestionParams,
@@ -228,6 +236,7 @@ pub struct QuestionnaireModal {
     inline_input: TextField,
     notes_input: TextField,
     hits: Vec<HitTarget<ModalHit>>,
+    preview_cache: Option<QuestionnairePreviewCache>,
 }
 
 impl QuestionnaireModal {
@@ -253,6 +262,7 @@ impl QuestionnaireModal {
             inline_input: TextField::single_line(),
             notes_input: TextField::single_line(),
             hits: Vec::new(),
+            preview_cache: None,
         };
         modal.sync_tab_buffers(0);
         modal
@@ -393,6 +403,60 @@ impl QuestionnaireModal {
             .preview
             .as_deref()
             .filter(|p| !p.is_empty())
+    }
+
+    pub fn handle_paste(&mut self, text: &str) -> QuestionnaireOutcome {
+        if self.closed || self.collapsed {
+            return QuestionnaireOutcome::Ignored;
+        }
+        if self.notes_visible {
+            if self.notes_input.insert_str_nonempty(text) {
+                return QuestionnaireOutcome::Handled;
+            }
+            return QuestionnaireOutcome::Ignored;
+        }
+        if !self.is_on_submit_tab() && self.input_mode {
+            if self.inline_input.insert_str_nonempty(text) {
+                self.custom_drafts_by_tab
+                    .insert(self.current_tab, self.inline_input.text().to_string());
+                return QuestionnaireOutcome::Handled;
+            }
+            return QuestionnaireOutcome::Ignored;
+        }
+        let mut any = false;
+        for (byte_idx, ch) in text.char_indices() {
+            if ch.is_control() {
+                continue;
+            }
+            let out = self.handle_key(KeyEvent::char(ch));
+            match out {
+                QuestionnaireOutcome::Done(_)
+                | QuestionnaireOutcome::OpenExternalEditor { .. }
+                | QuestionnaireOutcome::CollapsedChanged(_) => return out,
+                QuestionnaireOutcome::Handled => any = true,
+                QuestionnaireOutcome::Ignored => {}
+            }
+            let rest = &text[byte_idx + ch.len_utf8()..];
+            if rest.is_empty() {
+                break;
+            }
+            if self.notes_visible {
+                let _ = self.notes_input.insert_str_nonempty(rest);
+                return QuestionnaireOutcome::Handled;
+            }
+            if !self.is_on_submit_tab() && self.input_mode {
+                if self.inline_input.insert_str_nonempty(rest) {
+                    self.custom_drafts_by_tab
+                        .insert(self.current_tab, self.inline_input.text().to_string());
+                }
+                return QuestionnaireOutcome::Handled;
+            }
+        }
+        if any {
+            QuestionnaireOutcome::Handled
+        } else {
+            QuestionnaireOutcome::Ignored
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> QuestionnaireOutcome {
@@ -1041,18 +1105,31 @@ impl QuestionnaireModal {
                     buf.set_cell(prect.x.saturating_sub(1), y, "│", 1, border_s, 0);
                 }
             }
-            if let Some(md) = self.focused_preview() {
-                let hooks = VisualMarkdownHooks::enabled();
-                let rendered = render_markdown(
-                    md,
-                    usize::from(prect.width).max(1),
-                    theme,
-                    &MarkdownOptions::default(),
-                    &hooks,
-                );
+            if let Some(md) = self.focused_preview().map(str::to_owned) {
+                let width = usize::from(prect.width).max(1);
+                let cache_hit = self.preview_cache.as_ref().is_some_and(|c| {
+                    c.width == width && c.preview_text == md && &c.theme == theme
+                });
+                if !cache_hit {
+                    let hooks = VisualMarkdownHooks::enabled();
+                    let rendered = render_markdown(
+                        &md,
+                        width,
+                        theme,
+                        &MarkdownOptions::default(),
+                        &hooks,
+                    );
+                    self.preview_cache = Some(QuestionnairePreviewCache {
+                        width,
+                        theme: theme.clone(),
+                        preview_text: md,
+                        rows: rendered,
+                    });
+                }
+                let rendered = self.preview_cache.as_ref().map_or(&[][..], |c| c.rows.as_slice());
                 let max_scroll = rendered.len().saturating_sub(usize::from(prect.height));
                 let scroll = self.preview_scroll.min(max_scroll);
-                buf.paint_rows(&rendered, prect, scroll);
+                buf.paint_rows(rendered, prect, scroll);
             } else {
                 paint_clipped(buf, prect.x, prect.y, prect.width, "No preview available", dim);
             }

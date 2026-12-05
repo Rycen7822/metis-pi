@@ -7,7 +7,7 @@ use crate::ui::{
     paint_selectable_row, scroll_window,
 };
 
-use super::fuzzy::fuzzy_filter_indices;
+use super::fuzzy::fuzzy_filter_indices_into;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelChoice {
@@ -67,13 +67,26 @@ impl ModelSelector {
     }
 
     fn refilter(&mut self) {
-        self.filtered = fuzzy_filter_indices(&self.items, self.query.text(), |m| {
-            format!("{} {} {}", m.provider, m.model_id, m.display_name)
+        self.filtered = fuzzy_filter_indices_into(&self.items, self.query.text(), |m, buf| {
+            buf.push_str(&m.provider);
+            buf.push(' ');
+            buf.push_str(&m.model_id);
+            buf.push(' ');
+            buf.push_str(&m.display_name);
         });
         if self.selected >= self.filtered.len() {
             self.selected = self.filtered.len().saturating_sub(1);
         }
         self.scroll = 0;
+    }
+
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        if self.query.insert_str_nonempty(text) {
+            self.refilter();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<ModelSelectorAction> {
@@ -363,11 +376,22 @@ impl ScopedModelsSelector {
     }
 
     fn refilter(&mut self) {
-        self.filtered = fuzzy_filter_indices(&self.items, self.query.text(), |m| {
-            format!("{} {}", m.provider, m.model_id)
+        self.filtered = fuzzy_filter_indices_into(&self.items, self.query.text(), |m, buf| {
+            buf.push_str(&m.provider);
+            buf.push(' ');
+            buf.push_str(&m.model_id);
         });
         if self.selected >= self.filtered.len() {
             self.selected = self.filtered.len().saturating_sub(1);
+        }
+    }
+
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        if self.query.insert_str_nonempty(text) {
+            self.refilter();
+            true
+        } else {
+            false
         }
     }
 
