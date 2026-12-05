@@ -333,8 +333,15 @@ test("cli host adapter: permission blockedKind, prompt error/attachments/steer, 
 					session.failNextPrompt = false;
 					throw new Error("no active model configured");
 				}
+				if (session.isStreaming && options?.streamingBehavior === "steer") {
+					await session.steer(text, options.images);
+					options.preflightResult?.("queued");
+					return;
+				}
+				options?.preflightResult?.("started");
 				for (const fn of evListeners) fn({ type: "agent_start" });
 				for (const fn of evListeners) fn({ type: "agent_end", aborted: false });
+				for (const fn of evListeners) fn({ type: "agent_settled", aborted: false });
 			},
 			async steer(text, images) {
 				if (disposed) throw new Error(`steer on disposed ${sessionId}`);
@@ -419,10 +426,8 @@ test("cli host adapter: permission blockedKind, prompt error/attachments/steer, 
 		payload: { text: "hello with image", images: [{ id: "img-1", mimeType: "image/png", byteLen: imgBytes.length, path: imgPath }] },
 	});
 	const ack = await waitFor((f) => f.type === "turn.ack" && f.id === "p-fail", "turn.ack");
-	assert.equal(ack.payload.disposition, "started");
-	const settled = await waitFor((f) => f.type === "run.settled" && f.payload.runId === ack.payload.runId, "error run.settled");
-	assert.equal(settled.payload.aborted, false);
-	assert.match(settled.payload.error, /no active model configured/);
+	assert.equal(ack.payload.disposition, "error");
+	assert.match(ack.payload.error, /no active model configured/);
 	assert.equal(s1.stats().promptCalls[0].options.images[0].data, imgBytes.toString("base64"));
 	assert.equal(s1.stats().promptCalls[0].options.images[0].mimeType, "image/png");
 

@@ -509,9 +509,14 @@ export default function trustProbe(pi) {
 		launchMetis(ws, ["--approve"]);
 		await waitForMetisReady("J2");
 
-		const bashLines = Array.from({ length: 8 }, (_, i) => `TOOL_LINE_0${i + 1}`).join("\\n");
 		responses.push(
-			{ calls: [toolCall("call_j2_bash", "bash", { command: `printf '${bashLines}\\n'` })] },
+			{
+				calls: [
+					toolCall("call_j2_bash", "bash", {
+						command: `for i in 1 2 3 4 5 6 7 8; do printf 'TOOL_LINE_0%s\\n' "$i"; done`,
+					}),
+				],
+			},
 			{ text: "J2_STREAM_ACK_ALPHA J2_STREAM_ACK_OMEGA", streamed: true, chunkSize: 6, intervalMs: 50 },
 			{ text: "J2_ABORT_PREFIX " + Array.from({ length: 50 }, (_, i) => `slow_${i}`).join(" "), streamed: true, chunkSize: 8, intervalMs: 220 },
 			{ text: "J2_POST_ABORT_OK" },

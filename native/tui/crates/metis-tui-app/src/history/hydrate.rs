@@ -29,9 +29,15 @@ pub(super) fn hydrate_from_history_item(
     kind: &EntryKind,
     image_ids: &mut KittyIdAllocator,
 ) -> Option<HydratedBody> {
+    if item.body.is_none()
+        && item.preview_text.as_deref().is_none_or(str::is_empty)
+        && item.body_ref.is_some()
+    {
+        return None;
+    }
     let mut body = HydratedBody::empty();
 
-    if *kind == EntryKind::ToolResult || item.tool_call_id.is_some() {
+    if matches!(kind, EntryKind::ToolResult | EntryKind::ToolCall) {
         let preview = extract_text_from_item(item);
         let msg = item.body.as_ref().and_then(|v| v.get("message"));
         let details = msg.and_then(|m| m.get("details"));

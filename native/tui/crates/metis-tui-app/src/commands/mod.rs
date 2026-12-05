@@ -278,7 +278,10 @@ pub fn open_scoped_models(app: &mut AppState) -> Vec<AppCommand> {
 
 pub fn open_tree_selector(app: &mut AppState) -> Vec<AppCommand> {
     let fallback_nodes = build_local_tree_nodes(app);
-    app.modals.selector = Some(ActiveSelector::Tree(TreeSelector::new(fallback_nodes)));
+    let initial_selected = fallback_nodes.len().saturating_sub(1);
+    let mut selector = TreeSelector::new(fallback_nodes);
+    selector.selected = initial_selected;
+    app.modals.selector = Some(ActiveSelector::Tree(selector));
     let Some(snapshot) = app.store.doc.snapshot().cloned() else {
         return Vec::new();
     };

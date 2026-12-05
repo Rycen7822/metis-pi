@@ -422,7 +422,16 @@ fn parse_subagent_summaries_json(v: &Value) -> Vec<SubagentSummary> {
         .collect()
 }
 
-pub(super) fn parse_subagent_viewer(v: &Value, theme: &Theme) -> (SubagentViewer, HashMap<String, String>) {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubagentQuestionRef {
+    pub ui_request_id: String,
+    pub method: Option<String>,
+}
+
+pub(super) fn parse_subagent_viewer(
+    v: &Value,
+    theme: &Theme,
+) -> (SubagentViewer, HashMap<String, SubagentQuestionRef>) {
     let mut tabs = parse_subagent_tabs(v, theme);
     apply_subagent_inspection(&mut tabs, v, theme);
     let ui_request_ids = extract_subagent_ui_request_ids(v);
@@ -432,7 +441,7 @@ pub(super) fn parse_subagent_viewer(v: &Value, theme: &Theme) -> (SubagentViewer
 
 pub(super) fn apply_subagent_viewer_patch(
     viewer: &mut SubagentViewer,
-    ui_request_ids: &mut HashMap<String, String>,
+    ui_request_ids: &mut HashMap<String, SubagentQuestionRef>,
     patch: &Value,
     theme: &Theme,
 ) {
@@ -523,7 +532,7 @@ fn apply_subagent_inspection(tabs: &mut [SubagentViewerTab], v: &Value, theme: &
         .and_then(|c| c.as_u64().or_else(|| (!c.is_null()).then_some(1)));
 }
 
-fn extract_subagent_ui_request_ids(v: &Value) -> HashMap<String, String> {
+fn extract_subagent_ui_request_ids(v: &Value) -> HashMap<String, SubagentQuestionRef> {
     let mut map = HashMap::new();
     if let Some(notices) = v.get("notices").and_then(Value::as_array) {
         for n in notices {
@@ -531,7 +540,8 @@ fn extract_subagent_ui_request_ids(v: &Value) -> HashMap<String, String> {
                 str_field(n, &["agentId", "id"]),
                 str_field(n, &["uiRequestId", "ui_request_id"]),
             ) {
-                map.insert(aid, uid);
+                let method = str_field(n, &["questionMethod", "question_method", "method"]);
+                map.insert(aid, SubagentQuestionRef { ui_request_id: uid, method });
             }
         }
     }

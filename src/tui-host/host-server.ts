@@ -3,7 +3,7 @@ import path from "node:path";
 import { type HistorySessionSource, HistoryViewService } from "./history-view.ts";
 import { emptyCompletionResult } from "./metis-bridges/bridge-helpers.ts";
 import { MetisBridgeRegistry } from "./metis-bridges/registry.ts";
-import { DeltaOffsetTracker, summarizeBoundedPreview } from "./stream-helpers.ts";
+import { DeltaOffsetTracker, summarizeBoundedPreview, summarizeToolArgs } from "./stream-helpers.ts";
 import {
 	METIS_BRIDGE_REGISTRY_SYMBOL,
 	acquireNativeUiHostLease,
@@ -679,7 +679,12 @@ export class NativeHostServer {
 		if (this.disposed || !this.session) return;
 		switch (event.type) {
 			case "agent_start": {
-				this.activeRunId = event.runId ?? `run-${randomUUID()}`;
+				const incomingRunId = event.runId ?? `run-${randomUUID()}`;
+				if (this.activeRunId && this.activeRunId === incomingRunId) {
+					this.currentAssistantLiveId = undefined;
+					return;
+				}
+				this.activeRunId = incomingRunId;
 				this.activeRunAssistantSeq = 0;
 				this.currentAssistantLiveId = undefined;
 				this.activeRunTurns = 0;
@@ -725,6 +730,7 @@ export class NativeHostServer {
 				return;
 			}
 			case "tool_execution_start": {
+				const argsSummary = summarizeToolArgs(event.args);
 				this.emit("data", "tool.started", {
 					runId: event.runId ?? this.activeRunId ?? "run-unknown",
 					liveId: event.liveId ?? event.toolCallId,
@@ -732,6 +738,7 @@ export class NativeHostServer {
 					...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
 					toolName: event.toolName,
 					phase: "executing",
+					...(argsSummary ? { argsSummary } : {}),
 				});
 				return;
 			}

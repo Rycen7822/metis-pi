@@ -2195,7 +2195,7 @@ fn rehydration_preserves_user_link_tool_status_and_drains_visible_viewport_in_on
         None,
         Some(33),
         Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
-            live_id: None,
+            live_id: Some("user-turn:1".into()),
             entry_id: "persisted-user-99".into(),
             parent_id: Some("h-23".into()),
             entry_type: "message".into(),
@@ -2369,7 +2369,7 @@ fn queued_prompt_tree_descendants_and_ctrl_o_tool_body_fetch_all_work_end_to_end
         None,
         Some(61),
         Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
-            live_id: None,
+            live_id: Some("user-turn:1".into()),
             entry_id: "queued-user-1".into(),
             parent_id: None,
             entry_type: "message".into(),
@@ -2515,7 +2515,7 @@ fn queued_prompt_tree_descendants_and_ctrl_o_tool_body_fetch_all_work_end_to_end
         }),
     ));
     if let Some(ActiveSelector::Tree(tree)) = &app.modals.selector {
-        assert_eq!(tree.nodes.len(), 2);
+        assert!(tree.nodes.len() >= 2);
         assert_eq!(tree.nodes[0].entry_id, "root-1");
         assert_eq!(tree.nodes[0].depth, 0);
         assert_eq!(tree.nodes[1].entry_id, "child-2");
@@ -2523,4 +2523,415 @@ fn queued_prompt_tree_descendants_and_ctrl_o_tool_body_fetch_all_work_end_to_end
     } else {
         panic!("expected TreeSelector open with descendants");
     }
+}
+
+#[test]
+fn round3_user_link_ignores_system_and_handles_both_orderings() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let now = Instant::now();
+
+    app.composer.set_text("First prompt after system".into());
+    let cmds1 = app.handle_key_sequence("\r", ctx, now);
+    let req1 = cmds1
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::TurnPrompt(_)) => e.id.clone(),
+            _ => None,
+        })
+        .unwrap();
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        Some(req1),
+        Some(10),
+        Message::TurnAck(TurnAckPayload {
+            disposition: TurnDisposition::Started,
+            run_id: Some("r-sys-1".into()),
+            error: None,
+        }),
+    ));
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(11),
+        Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
+            live_id: None,
+            entry_id: "sys-entry-1".into(),
+            parent_id: None,
+            entry_type: "message".into(),
+            durability: metis_tui_protocol::Durability::Written,
+            snapshot_leaf_id: Some("sys-entry-1".into()),
+            store_generation: 1,
+        }),
+    ));
+    assert!(!app.store.doc.entries().iter().any(|e| e.id == "sys-entry-1"));
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(12),
+        Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
+            live_id: Some("user-turn:1".into()),
+            entry_id: "user-entry-1".into(),
+            parent_id: Some("sys-entry-1".into()),
+            entry_type: "message".into(),
+            durability: metis_tui_protocol::Durability::Written,
+            snapshot_leaf_id: Some("user-entry-1".into()),
+            store_generation: 1,
+        }),
+    ));
+    assert!(app.store.doc.entries().iter().any(|e| e.id == "user-entry-1"));
+
+    app.composer.set_text("Second prompt link before ack".into());
+    let cmds2 = app.handle_key_sequence("\r", ctx, now);
+    let req2 = cmds2
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::TurnPrompt(_)) => e.id.clone(),
+            _ => None,
+        })
+        .unwrap();
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(13),
+        Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
+            live_id: Some("user-turn:2".into()),
+            entry_id: "user-entry-2".into(),
+            parent_id: Some("user-entry-1".into()),
+            entry_type: "message".into(),
+            durability: metis_tui_protocol::Durability::Written,
+            snapshot_leaf_id: Some("user-entry-2".into()),
+            store_generation: 1,
+        }),
+    ));
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        Some(req2),
+        Some(14),
+        Message::TurnAck(TurnAckPayload {
+            disposition: TurnDisposition::Started,
+            run_id: Some("r-sys-2".into()),
+            error: None,
+        }),
+    ));
+    assert!(app.store.doc.entries().iter().any(|e| e.id == "user-entry-2"));
+    let dump = app.store.doc.plain_transcript_dump(50);
+    assert!(dump.contains("First prompt after system"));
+    assert!(dump.contains("Second prompt link before ack"));
+}
+
+#[test]
+fn round3_multichunk_body_part_reassembles_png_and_failed_tool_and_hydrates_assistant_tool_calls() {
+    let mut app = ready_app();
+    let png_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, minimal_1x1_png());
+    let items = vec![
+        metis_tui_protocol::HistoryItem {
+            entry_id: "u-img".into(),
+            parent_id: None,
+            entry_type: "message".into(),
+            role: Some("user".into()),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            custom_type: None,
+            tool_call_id: None,
+            parent_tool_call_id: None,
+            group_key: None,
+            preview_text: None,
+            body: None,
+            truncated: true,
+            oversized: false,
+            raw_bytes: 160_000,
+            body_ref: Some(metis_tui_protocol::BodyRef {
+                entry_id: "u-img".into(),
+                block_id: None,
+                total_bytes: 160_000,
+                mime_type: None,
+            }),
+        },
+        metis_tui_protocol::HistoryItem {
+            entry_id: "a-tc".into(),
+            parent_id: Some("u-img".into()),
+            entry_type: "message".into(),
+            role: Some("assistant".into()),
+            timestamp: "2026-01-01T00:00:01Z".into(),
+            custom_type: None,
+            tool_call_id: Some("tc-1".into()),
+            parent_tool_call_id: None,
+            group_key: None,
+            preview_text: None,
+            body: Some(json!({
+                "id": "a-tc",
+                "type": "message",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": "Inspecting target file now." },
+                        { "type": "toolCall", "id": "tc-1", "name": "read", "arguments": { "path": "src/lib.rs" } }
+                    ]
+                }
+            })),
+            truncated: false,
+            oversized: false,
+            raw_bytes: 256,
+            body_ref: None,
+        },
+        metis_tui_protocol::HistoryItem {
+            entry_id: "t-fail".into(),
+            parent_id: Some("a-tc".into()),
+            entry_type: "message".into(),
+            role: Some("toolResult".into()),
+            timestamp: "2026-01-01T00:00:02Z".into(),
+            custom_type: None,
+            tool_call_id: Some("tc-1".into()),
+            parent_tool_call_id: None,
+            group_key: None,
+            preview_text: None,
+            body: None,
+            truncated: true,
+            oversized: false,
+            raw_bytes: 140_000,
+            body_ref: Some(metis_tui_protocol::BodyRef {
+                entry_id: "t-fail".into(),
+                block_id: None,
+                total_bytes: 140_000,
+                mime_type: None,
+            }),
+        },
+    ];
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(20),
+        Message::HistoryPage(metis_tui_protocol::HistoryPagePayload {
+            snapshot: sample_snapshot(),
+            items,
+            older_cursor: None,
+            newer_cursor: None,
+            has_more_older: false,
+            has_more_newer: false,
+            high_water_seq: 20,
+            active_run_ids: Vec::new(),
+            skipped_hidden: 0,
+            budget_exhausted: false,
+            stale: false,
+            viewport_generation: 0,
+        }),
+    ));
+
+    assert!(app.store.doc.entries()[0].is_dehydrated());
+    let asst = app.store.doc.entries()[1].hydrated.as_ref().unwrap();
+    assert!(asst.blocks.iter().any(|b| b.text.contains("Inspecting target file now.")));
+    assert_eq!(asst.child_tools.len(), 1);
+    assert!(app.store.doc.entries()[2].is_dehydrated());
+
+    let user_json = json!({
+        "id": "u-img",
+        "type": "message",
+        "message": {
+            "role": "user",
+            "content": [
+                { "type": "text", "text": "See attached screenshot" },
+                { "type": "image", "mimeType": "image/png", "data": png_b64 }
+            ]
+        }
+    })
+    .to_string();
+    let mid_u = user_json.len() / 2;
+    let c1 = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(21),
+        Message::BodyPartResult(metis_tui_protocol::BodyPartResultPayload {
+            entry_id: "u-img".into(),
+            block_id: None,
+            byte_offset: 0,
+            total_bytes: user_json.len() as u64,
+            text: Some(user_json[..mid_u].to_string()),
+            blob_id: None,
+            eof: false,
+            truncated: true,
+        }),
+    ));
+    assert!(app.store.doc.entries()[0].is_dehydrated());
+    assert!(c1.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e)
+            if matches!(&e.message, Message::BodyPart(r) if r.entry_id == "u-img" && r.byte_offset == mid_u as u64)
+    )));
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(22),
+        Message::BodyPartResult(metis_tui_protocol::BodyPartResultPayload {
+            entry_id: "u-img".into(),
+            block_id: None,
+            byte_offset: mid_u as u64,
+            total_bytes: user_json.len() as u64,
+            text: Some(user_json[mid_u..].to_string()),
+            blob_id: None,
+            eof: true,
+            truncated: false,
+        }),
+    ));
+    let u_body = app.store.doc.entries()[0].hydrated.as_ref().unwrap();
+    assert_eq!(u_body.images.len(), 1);
+    assert!(u_body.blocks[0].text.contains("See attached screenshot"));
+    assert!(!u_body.blocks[0].text.contains("\"mimeType\""));
+
+    let tool_json = json!({
+        "id": "t-fail",
+        "type": "message",
+        "message": {
+            "role": "toolResult",
+            "toolCallId": "tc-1",
+            "toolName": "bash",
+            "isError": true,
+            "details": { "command": "false", "exitCode": 2 },
+            "content": [{ "type": "text", "text": "command exited 2" }]
+        }
+    })
+    .to_string();
+    let mid_t = tool_json.len() / 2;
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(23),
+        Message::BodyPartResult(metis_tui_protocol::BodyPartResultPayload {
+            entry_id: "t-fail".into(),
+            block_id: None,
+            byte_offset: 0,
+            total_bytes: tool_json.len() as u64,
+            text: Some(tool_json[..mid_t].to_string()),
+            blob_id: None,
+            eof: false,
+            truncated: true,
+        }),
+    ));
+    assert!(app.store.doc.entries()[2].is_dehydrated());
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(24),
+        Message::BodyPartResult(metis_tui_protocol::BodyPartResultPayload {
+            entry_id: "t-fail".into(),
+            block_id: None,
+            byte_offset: mid_t as u64,
+            total_bytes: tool_json.len() as u64,
+            text: Some(tool_json[mid_t..].to_string()),
+            blob_id: None,
+            eof: true,
+            truncated: false,
+        }),
+    ));
+    let t_card = &app.store.doc.entries()[2]
+        .hydrated
+        .as_ref()
+        .unwrap()
+        .tool_card
+        .as_ref()
+        .unwrap()
+        .card;
+    assert_eq!(t_card.tool_name, "bash");
+    assert!(matches!(
+        t_card.status,
+        metis_tui_widgets::ToolCardStatus::Failed { exit_code: Some(2), .. }
+    ));
+    assert_eq!(t_card.output_preview, "command exited 2");
+}
+
+#[test]
+fn round3_tree_over_500_keeps_leaf_and_early_nodes_and_subagent_confirm_sends_bool() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let now = Instant::now();
+    app.store.doc.push_local_entry("e-599".into(), EntryKind::User, "Recent prompt".into(), false);
+    app.store.doc.push_local_entry("e-600".into(), EntryKind::Assistant, "Current leaf".into(), false);
+
+    app.composer.set_text("/tree".into());
+    let _ = app.handle_key_sequence("\r", ctx, now);
+    if let Some(ActiveSelector::Tree(tree)) = &app.modals.selector {
+        assert_eq!(tree.nodes[tree.selected].entry_id, "e-600");
+    } else {
+        panic!("expected TreeSelector open on leaf");
+    }
+
+    for i in 1..=520usize {
+        let id = format!("e-{i:03}");
+        let parent = (i > 1).then(|| format!("e-{:03}", i - 1));
+        let _ = app.handle_host_envelope(WireEnvelope::data(
+            None,
+            Some(100 + i as u64),
+            Message::TreeChildrenResult(TreeChildrenResultPayload {
+                snapshot: sample_snapshot(),
+                items: vec![TreeChildItem {
+                    entry_id: id,
+                    parent_id: parent,
+                    entry_type: "message".into(),
+                    role: Some("user".into()),
+                    timestamp: "2026-01-01T00:00:00Z".into(),
+                    label: None,
+                    preview: Some(format!("Turn {i}")),
+                    child_count: u32::from(i < 520),
+                }],
+                next_cursor: None,
+                has_more: false,
+            }),
+        ));
+    }
+    if let Some(ActiveSelector::Tree(tree)) = &app.modals.selector {
+        assert!(tree.nodes.iter().any(|n| n.entry_id == "e-001"));
+        assert!(tree.nodes.iter().any(|n| n.entry_id == "e-520"));
+        assert!(tree.nodes.iter().any(|n| n.entry_id == "e-600"));
+        assert_eq!(tree.nodes[tree.selected].entry_id, "e-600");
+    } else {
+        panic!("expected TreeSelector still open");
+    }
+
+    let _ = app.handle_key_sequence("\x1b", ctx, now);
+    assert!(app.modals.selector.is_none());
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(900),
+        Message::TreeChildrenResult(TreeChildrenResultPayload {
+            snapshot: sample_snapshot(),
+            items: vec![TreeChildItem {
+                entry_id: "late-node".into(),
+                parent_id: None,
+                entry_type: "message".into(),
+                role: Some("user".into()),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                label: None,
+                preview: Some("Late".into()),
+                child_count: 0,
+            }],
+            next_cursor: None,
+            has_more: false,
+        }),
+    ));
+    assert!(app.modals.selector.is_none());
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(901),
+        Message::ViewOpen(ViewOpenPayload {
+            view_id: "agents".into(),
+            kind: NativeViewKind::Agents,
+            title: "Subagents".into(),
+            generation: 1,
+            state: json!({
+                "agents": [{ "id": "ag-1", "name": "worker", "state": "needs_input" }],
+                "notices": [{
+                    "agentId": "ag-1",
+                    "uiRequestId": "ui-confirm-1",
+                    "questionMethod": "confirm"
+                }]
+            }),
+        }),
+    ));
+    let _ = app.handle_key_sequence("a", ctx, now);
+    let _ = app.handle_key_sequence("y", ctx, now + Duration::from_millis(50));
+    let _ = app.handle_key_sequence("e", ctx, now + Duration::from_millis(100));
+    let _ = app.handle_key_sequence("s", ctx, now + Duration::from_millis(150));
+    let answer_cmds = app.handle_key_sequence("\r", ctx, now + Duration::from_millis(200));
+    let action_payload = answer_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) => match &e.message {
+                Message::Action(a) if a.kind == "answer" => Some(a.payload.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("subagent confirm answer must emit action");
+    assert_eq!(action_payload["uiRequestId"], json!("ui-confirm-1"));
+    assert_eq!(action_payload["answer"], json!(true));
 }

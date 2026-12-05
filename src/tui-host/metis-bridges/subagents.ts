@@ -40,6 +40,7 @@ export interface SubagentAttentionNotice {
 	event: string;
 	state: string;
 	uiRequestId?: string;
+	questionMethod?: string;
 }
 
 export interface SubagentInspectionDelta {

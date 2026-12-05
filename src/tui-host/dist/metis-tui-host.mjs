@@ -1081,6 +1081,45 @@ var MetisBridgeRegistry = class {
 
 // src/tui-host/stream-helpers.ts
 var DEFAULT_MAX_TOOL_PREVIEW_CHARS = 4096;
+var DEFAULT_MAX_TOOL_ARGS_SUMMARY_CHARS = 160;
+var TOOL_ARG_SUMMARY_KEYS = [
+  "command",
+  "path",
+  "file_path",
+  "filePath",
+  "pattern",
+  "query",
+  "url",
+  "target",
+  "action",
+  "task",
+  "name",
+  "prompt"
+];
+function boundSingleLine(raw, maxChars) {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (!collapsed) return void 0;
+  return collapsed.length > maxChars ? `${collapsed.slice(0, Math.max(1, maxChars - 1))}\u2026` : collapsed;
+}
+function summarizeToolArgs(args, maxChars = DEFAULT_MAX_TOOL_ARGS_SUMMARY_CHARS) {
+  if (typeof args === "string") return boundSingleLine(args, maxChars);
+  if (!args || typeof args !== "object" || Array.isArray(args)) return void 0;
+  const rec = args;
+  for (const key of TOOL_ARG_SUMMARY_KEYS) {
+    const val = rec[key];
+    if (typeof val === "string") {
+      const summary = boundSingleLine(val, maxChars);
+      if (summary) return summary;
+    }
+  }
+  try {
+    const serialized = JSON.stringify(rec);
+    if (!serialized || serialized === "{}") return void 0;
+    return boundSingleLine(serialized, maxChars);
+  } catch {
+    return void 0;
+  }
+}
 function summarizeBoundedPreview(value, explicitPreview, explicitBytes, maxChars = DEFAULT_MAX_TOOL_PREVIEW_CHARS) {
   if (explicitPreview !== void 0) {
     const truncated = explicitPreview.length > maxChars;
@@ -1863,7 +1902,12 @@ var NativeHostServer = class {
     if (this.disposed || !this.session) return;
     switch (event.type) {
       case "agent_start": {
-        this.activeRunId = event.runId ?? `run-${randomUUID3()}`;
+        const incomingRunId = event.runId ?? `run-${randomUUID3()}`;
+        if (this.activeRunId && this.activeRunId === incomingRunId) {
+          this.currentAssistantLiveId = void 0;
+          return;
+        }
+        this.activeRunId = incomingRunId;
         this.activeRunAssistantSeq = 0;
         this.currentAssistantLiveId = void 0;
         this.activeRunTurns = 0;
@@ -1909,13 +1953,15 @@ var NativeHostServer = class {
         return;
       }
       case "tool_execution_start": {
+        const argsSummary = summarizeToolArgs(event.args);
         this.emit("data", "tool.started", {
           runId: event.runId ?? this.activeRunId ?? "run-unknown",
           liveId: event.liveId ?? event.toolCallId,
           toolCallId: event.toolCallId,
           ...event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {},
           toolName: event.toolName,
-          phase: "executing"
+          phase: "executing",
+          ...argsSummary ? { argsSummary } : {}
         });
         return;
       }
@@ -3043,12 +3089,18 @@ function serializeModelChoice(m, current) {
 function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
   const currentSession = () => runtime.session;
   let currentRunId;
+  let runStartedEmittedForId;
   let assistantMsgSeq = 0;
+  let userMsgSeq = 0;
   let currentAssistantLiveId;
   let boundUiContext;
   let startupPromptConsumed = false;
   const pendingAssistantLiveIds = [];
   const sessionPathById = /* @__PURE__ */ new Map();
+  let cachedSessionList;
+  const invalidateSessionListCache = () => {
+    cachedSessionList = void 0;
+  };
   const auth = new NativeAuthController({
     getModelRuntime: () => runtime.services.modelRuntime,
     getUiContext: () => boundUiContext,
@@ -3077,37 +3129,79 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       );
     } : void 0
   });
-  const listAvailableSessions = async () => {
+  const listAvailableSessions = async (forceRefresh = false) => {
     if (!options.listSessions) return [];
     const sm = currentSession().sessionManager;
     const cwd = sm.getCwd?.() ?? process.cwd();
     const dir = sm.getCustomSessionDir ? sm.getCustomSessionDir() : options.sessionDir;
+    const key = `${cwd}\0${dir ?? ""}`;
+    const now = Date.now();
+    if (!forceRefresh && cachedSessionList && cachedSessionList.key === key && cachedSessionList.expiresAt > now) {
+      return cachedSessionList.sessions;
+    }
     const sessions = await options.listSessions(cwd, dir);
+    cachedSessionList = { key, expiresAt: now + 3e4, sessions };
     for (const s of sessions) {
       sessionPathById.set(s.id, s.path);
       sessionPathById.set(s.path, s.path);
     }
     return sessions;
   };
-  const startPromptRun = (text, images, expandTemplates) => {
+  let pendingPromptStarter;
+  const startPromptRun = (text, images, expandTemplates, streamingBehavior) => {
     const session = currentSession();
-    const runId = `run-${randomUUID4().slice(0, 8)}`;
-    currentRunId = runId;
+    const candidateRunId = `run-${randomUUID4().slice(0, 8)}`;
+    let settled = false;
+    let startedRun = false;
+    let resolveAck;
+    const ack = new Promise((resolve) => {
+      resolveAck = resolve;
+    });
+    const finishPreflight = (result) => {
+      if (settled) return;
+      settled = true;
+      if (pendingPromptStarter === finishPreflight) pendingPromptStarter = void 0;
+      if (result === "started") {
+        startedRun = true;
+        currentRunId = candidateRunId;
+        resolveAck({ disposition: "started", runId: candidateRunId });
+      } else {
+        resolveAck({ disposition: result });
+      }
+    };
+    pendingPromptStarter = finishPreflight;
     const promptOptions = {
       ...images && images.length > 0 ? { images } : {},
-      ...expandTemplates !== void 0 ? { expandPromptTemplates: expandTemplates } : {}
+      ...expandTemplates !== void 0 ? { expandPromptTemplates: expandTemplates } : {},
+      ...streamingBehavior ? { streamingBehavior } : {},
+      preflightResult: finishPreflight
     };
-    const done = session.prompt(text, Object.keys(promptOptions).length > 0 ? promptOptions : void 0).catch((error) => {
-      if (currentRunId !== runId) return;
+    const done = Promise.resolve().then(() => session.prompt(text, promptOptions)).then(() => {
+      if (!settled) {
+        finishPreflight("started");
+      }
+    }).catch((error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!settled) {
+        settled = true;
+        if (pendingPromptStarter === finishPreflight) pendingPromptStarter = void 0;
+        resolveAck({ disposition: "error", error: message });
+        return;
+      }
+      if (!startedRun || currentRunId !== candidateRunId) return;
       currentRunId = void 0;
+      runStartedEmittedForId = void 0;
+      assistantMsgSeq = 0;
+      currentAssistantLiveId = void 0;
+      pendingAssistantLiveIds.length = 0;
       emitEvent({
         type: "agent_settled",
-        runId,
+        runId: candidateRunId,
         aborted: false,
-        error: error instanceof Error ? error.message : String(error)
+        error: message
       });
     });
-    return { runId, done };
+    return { ack, done };
   };
   const allocateAssistantLiveId = () => {
     currentRunId = currentRunId ?? `run-${randomUUID4().slice(0, 8)}`;
@@ -3120,6 +3214,10 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
   const resolveLiveId = (entry) => {
     if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") return void 0;
     const msg = entry.message;
+    if (msg.role === "user") {
+      userMsgSeq += 1;
+      return `user-turn:${userMsgSeq}`;
+    }
     if (msg.role === "assistant") {
       const liveId = pendingAssistantLiveIds.shift();
       if (liveId && currentAssistantLiveId === liveId) {
@@ -3156,11 +3254,21 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       const unsub = currentSession().subscribe((ev) => {
         const type = String(ev.type ?? "");
         if (type === "agent_start") {
-          currentRunId = currentRunId ?? `run-${randomUUID4().slice(0, 8)}`;
-          assistantMsgSeq = 0;
-          currentAssistantLiveId = void 0;
-          pendingAssistantLiveIds.length = 0;
-          listener({ type: "agent_start", runId: currentRunId });
+          if (!currentRunId) {
+            if (pendingPromptStarter) {
+              pendingPromptStarter("started");
+            }
+            currentRunId = currentRunId ?? `run-${randomUUID4().slice(0, 8)}`;
+          }
+          if (runStartedEmittedForId !== currentRunId) {
+            runStartedEmittedForId = currentRunId;
+            assistantMsgSeq = 0;
+            currentAssistantLiveId = void 0;
+            pendingAssistantLiveIds.length = 0;
+            listener({ type: "agent_start", runId: currentRunId });
+          } else {
+            currentAssistantLiveId = void 0;
+          }
         } else if (type === "message_start") {
           const msg = ev.message;
           if (msg?.role === "assistant") {
@@ -3219,6 +3327,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         } else if (type === "agent_settled") {
           const settledRunId = currentRunId;
           currentRunId = void 0;
+          runStartedEmittedForId = void 0;
           assistantMsgSeq = 0;
           currentAssistantLiveId = void 0;
           pendingAssistantLiveIds.length = 0;
@@ -3256,22 +3365,12 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       }
     },
     async prompt(req) {
-      const session = currentSession();
       const images = await loadPromptImages(req);
       const reqMode = req.mode;
-      if (session.isStreaming) {
-        if (reqMode === "steer" && session.steer) {
-          await session.steer(req.text, images);
-          return { disposition: "queued" };
-        }
-        if (session.followUp) {
-          await session.followUp(req.text, images);
-          return { disposition: "queued" };
-        }
-      }
-      const { runId, done } = startPromptRun(req.text, images, req.expandTemplates);
+      const streamingBehavior = reqMode === "steer" ? "steer" : "followUp";
+      const { ack, done } = startPromptRun(req.text, images, req.expandTemplates, streamingBehavior);
       void done;
-      return { disposition: "started", runId };
+      return ack;
     },
     async steer(req) {
       const images = await loadPromptImages(req);
@@ -3335,14 +3434,15 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         case "session.list": {
           const cwd = session.sessionManager.getCwd?.() ?? process.cwd();
           const resolvedCwd = path3.resolve(cwd);
-          const sessions = await listAvailableSessions();
           const rawCursor = typeof params.cursor === "string" ? Number(params.cursor) : Number(params.offset ?? 0);
-          const start = Number.isInteger(rawCursor) && rawCursor >= 0 ? Math.min(rawCursor, sessions.length) : 0;
+          const start = Number.isInteger(rawCursor) && rawCursor >= 0 ? rawCursor : 0;
+          const sessions = await listAvailableSessions(start === 0);
+          const clampedStart = Math.min(start, sessions.length);
           const requestedBytes = typeof params.maxBytes === "number" ? Math.floor(params.maxBytes) : RESUME_PAGE_MAX_BYTES;
           const byteBudget = Math.min(Math.max(requestedBytes, RESUME_PAGE_MIN_BYTES), RESUME_PAGE_MAX_BYTES);
           const page = [];
           let usedBytes = 256;
-          let next = start;
+          let next = clampedStart;
           while (next < sessions.length) {
             const s = sessions[next];
             const item = {
@@ -3373,6 +3473,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         }
         case "session.new":
           if (!runtime.newSession) throw new UnsupportedControlOpError(type);
+          invalidateSessionListCache();
           return runReplaceOp(await runtime.newSession());
         case "session.switch": {
           if (!runtime.switchSession) throw new UnsupportedControlOpError(type);
@@ -3380,11 +3481,12 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           if (!targetPath && typeof params.sessionId === "string" && params.sessionId) {
             targetPath = sessionPathById.get(params.sessionId);
             if (!targetPath) {
-              const listed = await listAvailableSessions();
+              const listed = await listAvailableSessions(true);
               targetPath = listed.find((s) => s.id === params.sessionId || s.path === params.sessionId)?.path;
             }
           }
           if (!targetPath) throw new Error(`Session not found: ${String(params.sessionId ?? "")}`);
+          invalidateSessionListCache();
           return runReplaceOp(await runtime.switchSession(targetPath));
         }
         case "session.fork": {
@@ -3405,12 +3507,14 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           if (!forked.cancelled && forked.selectedText && boundUiContext) {
             boundUiContext.setEditorText(forked.selectedText);
           }
+          invalidateSessionListCache();
           return runReplaceOp(forked);
         }
         case "session.clone": {
           if (!runtime.fork) throw new UnsupportedControlOpError(type);
           const leafId = session.sessionManager.getLeafId();
           if (!leafId) throw new Error("Nothing to clone yet");
+          invalidateSessionListCache();
           return runReplaceOp(await runtime.fork(leafId, { position: "at" }));
         }
         case "session.navigate_tree":
@@ -3472,7 +3576,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
 function createPiNativeHostBootstrap(cliArgs) {
   return async (ctx) => {
     const mod = await loadPiHeadlessModule();
-    const listSessions = mod.SessionManager ? (cwd, sessionDir) => mod.SessionManager.list(cwd, sessionDir) : void 0;
+    const listSessions = mod.SessionManager ? (cwd, sessionDir) => mod.SessionManager.list(cwd, sessionDir, void 0, void 0, { includeMessageText: false }) : void 0;
     const result = await mod.bootstrapNativeHostRuntime(cliArgs.piArgs, {
       cwd: process.cwd(),
       prompter: createBootPrompter(ctx, listSessions)

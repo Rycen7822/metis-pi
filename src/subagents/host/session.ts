@@ -29,6 +29,13 @@ import {
   type SubagentAttentionNotice,
 } from "../../tui-host/metis-bridges/subagents.ts";
 
+function parseConfirmAnswer(raw: string): boolean | undefined {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "y" || normalized === "yes" || normalized === "true" || normalized === "1") return true;
+  if (normalized === "n" || normalized === "no" || normalized === "false" || normalized === "0") return false;
+  return undefined;
+}
+
 const BINDING = "metis-subagent-scope",
   RECEIPT = "metis-subagent-receipt",
   ATTENTION = "metis-subagent-attention",
@@ -54,6 +61,7 @@ interface Attention {
   event: string;
   state: string;
   ui_request_id?: string;
+  question_method?: string;
 }
 interface Claim {
   receipt: string;
@@ -135,14 +143,42 @@ export class SubagentSession {
       },
       answerAgent: async ({ agentId, uiRequestId, answer }) => {
         if (uiRequestId !== undefined && answer !== undefined) {
-          const res = await this.client.call("subagents_answer_agent", {
-            agent_id: agentId,
-            ui_request_id: uiRequestId,
-            answer,
-            request_id: randomUUID(),
-          });
-          this.resume(true);
-          return res;
+          const notice = this.lastNotices.find((n) => n.agentId === agentId && n.uiRequestId === uiRequestId);
+          let payloadAnswer: string | boolean = answer;
+          if (notice?.questionMethod === "confirm" && typeof answer === "string") {
+            const parsed = parseConfirmAnswer(answer);
+            if (parsed === undefined) return this.command(`answer ${agentId}`, this.ctx);
+            payloadAnswer = parsed;
+          }
+          try {
+            const res = await this.client.call("subagents_answer_agent", {
+              agent_id: agentId,
+              ui_request_id: uiRequestId,
+              answer: payloadAnswer,
+              request_id: randomUUID(),
+            });
+            this.resume(true);
+            return res;
+          } catch (error) {
+            if (
+              typeof payloadAnswer === "string" &&
+              error instanceof RuntimeError &&
+              error.code === "invalid_argument" &&
+              /boolean/i.test(error.message)
+            ) {
+              const parsed = parseConfirmAnswer(payloadAnswer);
+              if (parsed === undefined) return this.command(`answer ${agentId}`, this.ctx);
+              const res = await this.client.call("subagents_answer_agent", {
+                agent_id: agentId,
+                ui_request_id: uiRequestId,
+                answer: parsed,
+                request_id: randomUUID(),
+              });
+              this.resume(true);
+              return res;
+            }
+            throw error;
+          }
         }
         return this.command(`answer ${agentId}`, this.ctx);
       },
@@ -416,6 +452,7 @@ export class SubagentSession {
             event: n.event,
             state: n.state,
             ...(n.ui_request_id ? { uiRequestId: n.ui_request_id } : {}),
+            ...(n.question_method ? { questionMethod: n.question_method } : {}),
           }));
           this.attentionPending = notifications.length > 0;
           const unconfirmed = (result.parent_notifications as { failed?: number } | undefined)?.failed ?? 0;

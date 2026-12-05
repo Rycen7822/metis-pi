@@ -56,7 +56,15 @@ export interface PiAgentSessionLike {
 	readonly isStreaming?: boolean;
 	subscribe(listener: (event: Record<string, unknown>) => void): () => void;
 	bindExtensions(bindings: { uiContext: unknown; mode: "native-ui"; uiCapabilities?: readonly string[] }): Promise<void>;
-	prompt(text: string, options?: { images?: PiImageContent[]; expandPromptTemplates?: boolean }): Promise<void>;
+	prompt(
+		text: string,
+		options?: {
+			images?: PiImageContent[];
+			expandPromptTemplates?: boolean;
+			streamingBehavior?: "steer" | "followUp";
+			preflightResult?: (result: "handled" | "queued" | "started") => void;
+		},
+	): Promise<void>;
 	steer?(text: string, images?: PiImageContent[]): Promise<void>;
 	followUp?(text: string, images?: PiImageContent[]): Promise<void>;
 	abort(): Promise<void>;
@@ -182,7 +190,13 @@ interface PiHeadlessModule {
 		startupDiagnostics?: Array<{ type: "error" | "warning" | "info"; message: string }>;
 	}>;
 	SessionManager?: {
-		list(cwd: string, sessionDir?: string): Promise<PiSessionInfoLike[]>;
+		list(
+			cwd: string,
+			sessionDir?: string,
+			onProgress?: unknown,
+			signal?: AbortSignal,
+			options?: { includeMessageText?: boolean },
+		): Promise<PiSessionInfoLike[]>;
 	};
 	prepareInitialMessage?(
 		parsed: PiParsedArgsLike,
@@ -530,12 +544,18 @@ export function adaptRuntimeToAdapter(
 ): HeadlessSessionAdapter {
 	const currentSession = () => runtime.session;
 	let currentRunId: string | undefined;
+	let runStartedEmittedForId: string | undefined;
 	let assistantMsgSeq = 0;
+	let userMsgSeq = 0;
 	let currentAssistantLiveId: string | undefined;
 	let boundUiContext: NativeExtensionUIContext | undefined;
 	let startupPromptConsumed = false;
 	const pendingAssistantLiveIds: string[] = [];
 	const sessionPathById = new Map<string, string>();
+	let cachedSessionList: { key: string; expiresAt: number; sessions: readonly PiSessionInfoLike[] } | undefined;
+	const invalidateSessionListCache = () => {
+		cachedSessionList = undefined;
+	};
 	const auth = new NativeAuthController({
 		getModelRuntime: () => runtime.services.modelRuntime,
 		getUiContext: () => boundUiContext,
@@ -567,43 +587,98 @@ export function adaptRuntimeToAdapter(
 				}
 			: undefined,
 	});
-	const listAvailableSessions = async (): Promise<readonly PiSessionInfoLike[]> => {
+	const listAvailableSessions = async (forceRefresh: boolean = false): Promise<readonly PiSessionInfoLike[]> => {
 		if (!options.listSessions) return [];
 		const sm = currentSession().sessionManager;
 		const cwd = sm.getCwd?.() ?? process.cwd();
 		const dir = sm.getCustomSessionDir ? sm.getCustomSessionDir() : options.sessionDir;
+		const key = `${cwd}\0${dir ?? ""}`;
+		const now = Date.now();
+		if (!forceRefresh && cachedSessionList && cachedSessionList.key === key && cachedSessionList.expiresAt > now) {
+			return cachedSessionList.sessions;
+		}
 		const sessions = await options.listSessions(cwd, dir);
+		cachedSessionList = { key, expiresAt: now + 30_000, sessions };
 		for (const s of sessions) {
 			sessionPathById.set(s.id, s.path);
 			sessionPathById.set(s.path, s.path);
 		}
 		return sessions;
 	};
+	let pendingPromptStarter: ((result: "handled" | "queued" | "started") => void) | undefined;
 	const startPromptRun = (
 		text: string,
 		images?: PiImageContent[],
 		expandTemplates?: boolean,
-	): { runId: string; done: Promise<void> } => {
+		streamingBehavior?: "steer" | "followUp",
+	): {
+		ack: Promise<{ disposition: "started" | "queued" | "handled" | "error"; runId?: string; error?: string }>;
+		done: Promise<void>;
+	} => {
 		const session = currentSession();
-		const runId = `run-${randomUUID().slice(0, 8)}`;
-		currentRunId = runId;
+		const candidateRunId = `run-${randomUUID().slice(0, 8)}`;
+		let settled = false;
+		let startedRun = false;
+		let resolveAck!: (ack: {
+			disposition: "started" | "queued" | "handled" | "error";
+			runId?: string;
+			error?: string;
+		}) => void;
+		const ack = new Promise<{
+			disposition: "started" | "queued" | "handled" | "error";
+			runId?: string;
+			error?: string;
+		}>((resolve) => {
+			resolveAck = resolve;
+		});
+		const finishPreflight = (result: "handled" | "queued" | "started") => {
+			if (settled) return;
+			settled = true;
+			if (pendingPromptStarter === finishPreflight) pendingPromptStarter = undefined;
+			if (result === "started") {
+				startedRun = true;
+				currentRunId = candidateRunId;
+				resolveAck({ disposition: "started", runId: candidateRunId });
+			} else {
+				resolveAck({ disposition: result });
+			}
+		};
+		pendingPromptStarter = finishPreflight;
 		const promptOptions = {
 			...(images && images.length > 0 ? { images } : {}),
 			...(expandTemplates !== undefined ? { expandPromptTemplates: expandTemplates } : {}),
+			...(streamingBehavior ? { streamingBehavior } : {}),
+			preflightResult: finishPreflight,
 		};
-		const done = session
-			.prompt(text, Object.keys(promptOptions).length > 0 ? promptOptions : undefined)
+		const done = Promise.resolve()
+			.then(() => session.prompt(text, promptOptions))
+			.then(() => {
+				if (!settled) {
+					finishPreflight("started");
+				}
+			})
 			.catch((error: unknown) => {
-				if (currentRunId !== runId) return;
+				const message = error instanceof Error ? error.message : String(error);
+				if (!settled) {
+					settled = true;
+					if (pendingPromptStarter === finishPreflight) pendingPromptStarter = undefined;
+					resolveAck({ disposition: "error", error: message });
+					return;
+				}
+				if (!startedRun || currentRunId !== candidateRunId) return;
 				currentRunId = undefined;
+				runStartedEmittedForId = undefined;
+				assistantMsgSeq = 0;
+				currentAssistantLiveId = undefined;
+				pendingAssistantLiveIds.length = 0;
 				emitEvent({
 					type: "agent_settled",
-					runId,
+					runId: candidateRunId,
 					aborted: false,
-					error: error instanceof Error ? error.message : String(error),
+					error: message,
 				});
 			});
-		return { runId, done };
+		return { ack, done };
 	};
 	const allocateAssistantLiveId = (): string => {
 		currentRunId = currentRunId ?? `run-${randomUUID().slice(0, 8)}`;
@@ -616,6 +691,10 @@ export function adaptRuntimeToAdapter(
 	const resolveLiveId = (entry: PiEntryAppendedEvent["entry"]): string | undefined => {
 		if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") return undefined;
 		const msg = entry.message as { role?: unknown; toolCallId?: unknown };
+		if (msg.role === "user") {
+			userMsgSeq += 1;
+			return `user-turn:${userMsgSeq}`;
+		}
 		if (msg.role === "assistant") {
 			const liveId = pendingAssistantLiveIds.shift();
 			if (liveId && currentAssistantLiveId === liveId) {
@@ -658,11 +737,21 @@ export function adaptRuntimeToAdapter(
 			const unsub = currentSession().subscribe((ev) => {
 				const type = String(ev.type ?? "");
 				if (type === "agent_start") {
-					currentRunId = currentRunId ?? `run-${randomUUID().slice(0, 8)}`;
-					assistantMsgSeq = 0;
-					currentAssistantLiveId = undefined;
-					pendingAssistantLiveIds.length = 0;
-					listener({ type: "agent_start", runId: currentRunId });
+					if (!currentRunId) {
+						if (pendingPromptStarter) {
+							pendingPromptStarter("started");
+						}
+						currentRunId = currentRunId ?? `run-${randomUUID().slice(0, 8)}`;
+					}
+					if (runStartedEmittedForId !== currentRunId) {
+						runStartedEmittedForId = currentRunId;
+						assistantMsgSeq = 0;
+						currentAssistantLiveId = undefined;
+						pendingAssistantLiveIds.length = 0;
+						listener({ type: "agent_start", runId: currentRunId });
+					} else {
+						currentAssistantLiveId = undefined;
+					}
 				} else if (type === "message_start") {
 					const msg = ev.message as { role?: unknown } | undefined;
 					if (msg?.role === "assistant") {
@@ -723,6 +812,7 @@ export function adaptRuntimeToAdapter(
 				} else if (type === "agent_settled") {
 					const settledRunId = currentRunId;
 					currentRunId = undefined;
+					runStartedEmittedForId = undefined;
 					assistantMsgSeq = 0;
 					currentAssistantLiveId = undefined;
 					pendingAssistantLiveIds.length = 0;
@@ -760,22 +850,12 @@ export function adaptRuntimeToAdapter(
 			}
 		},
 		async prompt(req: TurnPromptPayload) {
-			const session = currentSession();
 			const images = await loadPromptImages(req);
 			const reqMode = (req as TurnPromptPayload & { mode?: string }).mode;
-			if (session.isStreaming) {
-				if (reqMode === "steer" && session.steer) {
-					await session.steer(req.text, images);
-					return { disposition: "queued" };
-				}
-				if (session.followUp) {
-					await session.followUp(req.text, images);
-					return { disposition: "queued" };
-				}
-			}
-			const { runId, done } = startPromptRun(req.text, images, req.expandTemplates);
+			const streamingBehavior = reqMode === "steer" ? "steer" : "followUp";
+			const { ack, done } = startPromptRun(req.text, images, req.expandTemplates, streamingBehavior);
 			void done;
-			return { disposition: "started", runId };
+			return ack;
 		},
 		async steer(req) {
 			const images = await loadPromptImages(req);
@@ -842,14 +922,15 @@ export function adaptRuntimeToAdapter(
 				case "session.list": {
 					const cwd = session.sessionManager.getCwd?.() ?? process.cwd();
 					const resolvedCwd = path.resolve(cwd);
-					const sessions = await listAvailableSessions();
 					const rawCursor = typeof params.cursor === "string" ? Number(params.cursor) : Number(params.offset ?? 0);
-					const start = Number.isInteger(rawCursor) && rawCursor >= 0 ? Math.min(rawCursor, sessions.length) : 0;
+					const start = Number.isInteger(rawCursor) && rawCursor >= 0 ? rawCursor : 0;
+					const sessions = await listAvailableSessions(start === 0);
+					const clampedStart = Math.min(start, sessions.length);
 					const requestedBytes = typeof params.maxBytes === "number" ? Math.floor(params.maxBytes) : RESUME_PAGE_MAX_BYTES;
 					const byteBudget = Math.min(Math.max(requestedBytes, RESUME_PAGE_MIN_BYTES), RESUME_PAGE_MAX_BYTES);
 					const page: Array<Record<string, unknown>> = [];
 					let usedBytes = 256;
-					let next = start;
+					let next = clampedStart;
 					while (next < sessions.length) {
 						const s = sessions[next]!;
 						const item = {
@@ -880,6 +961,7 @@ export function adaptRuntimeToAdapter(
 				}
 				case "session.new":
 					if (!runtime.newSession) throw new UnsupportedControlOpError(type);
+					invalidateSessionListCache();
 					return runReplaceOp(await runtime.newSession());
 				case "session.switch": {
 					if (!runtime.switchSession) throw new UnsupportedControlOpError(type);
@@ -887,11 +969,12 @@ export function adaptRuntimeToAdapter(
 					if (!targetPath && typeof params.sessionId === "string" && params.sessionId) {
 						targetPath = sessionPathById.get(params.sessionId);
 						if (!targetPath) {
-							const listed = await listAvailableSessions();
+							const listed = await listAvailableSessions(true);
 							targetPath = listed.find((s) => s.id === params.sessionId || s.path === params.sessionId)?.path;
 						}
 					}
 					if (!targetPath) throw new Error(`Session not found: ${String(params.sessionId ?? "")}`);
+					invalidateSessionListCache();
 					return runReplaceOp(await runtime.switchSession(targetPath));
 				}
 				case "session.fork": {
@@ -912,12 +995,14 @@ export function adaptRuntimeToAdapter(
 					if (!forked.cancelled && forked.selectedText && boundUiContext) {
 						boundUiContext.setEditorText(forked.selectedText);
 					}
+					invalidateSessionListCache();
 					return runReplaceOp(forked);
 				}
 				case "session.clone": {
 					if (!runtime.fork) throw new UnsupportedControlOpError(type);
 					const leafId = session.sessionManager.getLeafId();
 					if (!leafId) throw new Error("Nothing to clone yet");
+					invalidateSessionListCache();
 					return runReplaceOp(await runtime.fork(leafId, { position: "at" }));
 				}
 				case "session.navigate_tree":
@@ -984,7 +1069,8 @@ export function createPiNativeHostBootstrap(cliArgs: NativeHostCliArgs) {
 	return async (ctx: HostBootstrapContext): Promise<HeadlessSessionAdapter> => {
 		const mod = await loadPiHeadlessModule();
 		const listSessions: PiSessionLister | undefined = mod.SessionManager
-			? (cwd, sessionDir) => mod.SessionManager!.list(cwd, sessionDir)
+			? (cwd, sessionDir) =>
+					mod.SessionManager!.list(cwd, sessionDir, undefined, undefined, { includeMessageText: false })
 			: undefined;
 		const result = await mod.bootstrapNativeHostRuntime(cliArgs.piArgs, {
 			cwd: process.cwd(),

@@ -5,7 +5,7 @@ use metis_tui_protocol::{
 use metis_tui_widgets::{
     AuthLoginModal, CacheWasteBreakdown, CredentialChoice, LogoutSelector, ModelChoice,
     ModelSelector, ResumeSelector, ResumeSessionItem, ScopedModelEntry, ScopedModelsSelector,
-    SettingItem, SettingKind, SettingsSelector, TreeNode, TreeSelector,
+    SettingItem, SettingKind, SettingsSelector, TreeNode,
 };
 use serde_json::{Value, json};
 
@@ -187,44 +187,69 @@ pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayloa
     if result.items.is_empty() {
         return Vec::new();
     }
-    const MAX_TREE_NODES: usize = 500;
-    let is_root_batch = result.items.iter().all(|i| i.parent_id.is_none());
+    let Some(ActiveSelector::Tree(existing)) = &mut app.modals.selector else {
+        return Vec::new();
+    };
+    const MAX_TREE_NODES: usize = 2048;
+    let selected_id = existing
+        .visible_indices()
+        .get(existing.selected)
+        .and_then(|&idx| existing.nodes.get(idx))
+        .map(|n| n.entry_id.clone());
     let batch_parent_id = result.items.first().and_then(|i| i.parent_id.clone());
 
-    let mut nodes: Vec<TreeNode> = if !is_root_batch
-        && let Some(ActiveSelector::Tree(existing)) = &app.modals.selector
-    {
-        existing.nodes.clone()
-    } else if is_root_batch
-        && let Some(ActiveSelector::Tree(existing)) = &app.modals.selector
-        && existing.nodes.iter().any(|n| n.parent_id.is_none())
-        && result.items.iter().any(|i| existing.nodes.iter().all(|e| e.entry_id != i.entry_id))
-        && existing.nodes.iter().all(|n| n.parent_id.is_none())
-    {
-        existing.nodes.clone()
-    } else {
-        Vec::new()
-    };
-
-    let mut existing_ids: std::collections::HashSet<String> =
-        nodes.iter().map(|n| n.entry_id.clone()).collect();
-    let mut children_to_fetch = Vec::new();
-
-    for item in &result.items {
-        if nodes.len() >= MAX_TREE_NODES {
-            break;
+    let mut active_branch_ids: std::collections::HashSet<String> = existing
+        .nodes
+        .iter()
+        .filter(|n| n.is_active_branch)
+        .map(|n| n.entry_id.clone())
+        .collect();
+    if let Some(leaf_id) = result.snapshot.snapshot_leaf_id.as_ref() {
+        active_branch_ids.insert(leaf_id.clone());
+    }
+    for n in &existing.nodes {
+        if active_branch_ids.contains(&n.entry_id)
+            && let Some(pid) = &n.parent_id
+        {
+            active_branch_ids.insert(pid.clone());
         }
+    }
+
+    let mut children_to_fetch = Vec::new();
+    for item in &result.items {
         if item.child_count > 0 {
             children_to_fetch.push(item.entry_id.clone());
         }
-        if !existing_ids.insert(item.entry_id.clone()) {
+        let parent_depth = item
+            .parent_id
+            .as_ref()
+            .and_then(|pid| existing.nodes.iter().find(|n| &n.entry_id == pid))
+            .map(|n| n.depth + 1);
+        if let Some(node) = existing.nodes.iter_mut().find(|n| n.entry_id == item.entry_id) {
+            node.parent_id = item.parent_id.clone();
+            if let Some(d) = parent_depth {
+                node.depth = d;
+            }
+            node.entry_type = item.entry_type.clone();
+            node.role = item.role.clone();
+            node.timestamp = item.timestamp.clone();
+            node.label = item.label.clone();
+            if let Some(p) = &item.preview
+                && !p.is_empty()
+            {
+                node.preview = p.clone();
+            }
+            node.has_children = item.child_count > 0;
+            continue;
+        }
+        if existing.nodes.len() >= MAX_TREE_NODES {
             continue;
         }
         let insert_at = if let Some(pid) = &item.parent_id {
-            if let Some(pidx) = nodes.iter().position(|n| &n.entry_id == pid) {
-                let pdepth = nodes[pidx].depth;
+            if let Some(pidx) = existing.nodes.iter().position(|n| &n.entry_id == pid) {
+                let pdepth = existing.nodes[pidx].depth;
                 let mut pos = pidx + 1;
-                while pos < nodes.len() && nodes[pos].depth > pdepth {
+                while pos < existing.nodes.len() && existing.nodes[pos].depth > pdepth {
                     pos += 1;
                 }
                 Some((pos, pdepth + 1))
@@ -232,10 +257,11 @@ pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayloa
                 None
             }
         } else {
-            None
+            Some((0, 0))
         };
-        let (pos, depth) = insert_at.unwrap_or((nodes.len(), 0));
-        nodes.insert(
+        let (pos, depth) = insert_at.unwrap_or((existing.nodes.len(), 0));
+        let is_active = active_branch_ids.contains(&item.entry_id);
+        existing.nodes.insert(
             pos,
             TreeNode {
                 entry_id: item.entry_id.clone(),
@@ -246,18 +272,22 @@ pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayloa
                 timestamp: item.timestamp.clone(),
                 label: item.label.clone(),
                 preview: item.preview.clone().unwrap_or_default(),
-                is_active_branch: true,
+                is_active_branch: is_active,
                 has_children: item.child_count > 0,
             },
         );
     }
 
-    if !nodes.is_empty() {
-        app.modals.selector = Some(ActiveSelector::Tree(TreeSelector::new(nodes.clone())));
+    if let Some(sel_id) = selected_id {
+        let vis = existing.visible_indices();
+        if let Some(vpos) = vis.iter().position(|&idx| existing.nodes[idx].entry_id == sel_id) {
+            existing.selected = vpos;
+        }
     }
 
+    let node_count = existing.nodes.len();
     let mut cmds = Vec::new();
-    if app.store.connection.is_disconnected() || nodes.len() >= MAX_TREE_NODES {
+    if app.store.connection.is_disconnected() || node_count >= MAX_TREE_NODES {
         return cmds;
     }
     if result.has_more
@@ -275,7 +305,7 @@ pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayloa
         ));
     }
     for parent_id in children_to_fetch {
-        if nodes.len() + cmds.len() >= MAX_TREE_NODES {
+        if node_count + cmds.len() >= MAX_TREE_NODES {
             break;
         }
         let req_id = app.next_req_id("tree");

@@ -1,4 +1,49 @@
 export const DEFAULT_MAX_TOOL_PREVIEW_CHARS = 4096;
+export const DEFAULT_MAX_TOOL_ARGS_SUMMARY_CHARS = 160;
+
+const TOOL_ARG_SUMMARY_KEYS = [
+	"command",
+	"path",
+	"file_path",
+	"filePath",
+	"pattern",
+	"query",
+	"url",
+	"target",
+	"action",
+	"task",
+	"name",
+	"prompt",
+] as const;
+
+function boundSingleLine(raw: string, maxChars: number): string | undefined {
+	const collapsed = raw.replace(/\s+/g, " ").trim();
+	if (!collapsed) return undefined;
+	return collapsed.length > maxChars ? `${collapsed.slice(0, Math.max(1, maxChars - 1))}…` : collapsed;
+}
+
+export function summarizeToolArgs(
+	args: unknown,
+	maxChars: number = DEFAULT_MAX_TOOL_ARGS_SUMMARY_CHARS,
+): string | undefined {
+	if (typeof args === "string") return boundSingleLine(args, maxChars);
+	if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
+	const rec = args as Record<string, unknown>;
+	for (const key of TOOL_ARG_SUMMARY_KEYS) {
+		const val = rec[key];
+		if (typeof val === "string") {
+			const summary = boundSingleLine(val, maxChars);
+			if (summary) return summary;
+		}
+	}
+	try {
+		const serialized = JSON.stringify(rec);
+		if (!serialized || serialized === "{}") return undefined;
+		return boundSingleLine(serialized, maxChars);
+	} catch {
+		return undefined;
+	}
+}
 
 export interface BoundedPreview {
 	previewText: string;

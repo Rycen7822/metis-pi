@@ -23,9 +23,9 @@ use crate::json_util::{bool_field, str_field, u64_field};
 use crate::modals::NativeOverlayView;
 
 use parse::{
-    apply_btw_state, apply_condense_values, apply_goal_patch, apply_subagent_viewer_patch,
-    build_goal_or_judge_panel, parse_condense_form, parse_judge_turns, parse_mcp_servers,
-    parse_question_params, parse_subagent_viewer, plain_styled_row,
+    SubagentQuestionRef, apply_btw_state, apply_condense_values, apply_goal_patch,
+    apply_subagent_viewer_patch, build_goal_or_judge_panel, parse_condense_form, parse_judge_turns,
+    parse_mcp_servers, parse_question_params, parse_subagent_viewer, plain_styled_row,
 };
 pub use parse::{
     parse_bg_shell_lines, parse_bg_shells_json, parse_condense_progress,
@@ -50,7 +50,7 @@ pub enum ActiveMetisPanel {
     GoalJudge(GoalJudgeViewer),
     SubagentViewer {
         viewer: SubagentViewer,
-        ui_request_ids: HashMap<String, String>,
+        ui_request_ids: HashMap<String, SubagentQuestionRef>,
     },
     CondenseForm {
         form: CondenseFormModal,
@@ -694,10 +694,18 @@ fn handle_goal_action(
     }
 }
 
+fn parse_confirm_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "y" | "yes" | "true" | "1" => Some(true),
+        "n" | "no" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
 fn handle_subagent_viewer_action(
     app: &mut AppState,
     generation: u64,
-    ui_request_ids: &HashMap<String, String>,
+    ui_request_ids: &HashMap<String, SubagentQuestionRef>,
     action: SubagentViewerAction,
     keep: &mut bool,
     cmds: &mut Vec<AppCommand>,
@@ -714,9 +722,18 @@ fn handle_subagent_viewer_action(
         SubagentViewerAction::Answer { agent_id, text } => {
             let mut body = Map::new();
             body.insert("agentId".into(), json!(agent_id));
-            body.insert("answer".into(), json!(text));
-            if let Some(req_id) = ui_request_ids.get(&agent_id) {
-                body.insert("uiRequestId".into(), json!(req_id));
+            if let Some(qref) = ui_request_ids.get(&agent_id) {
+                if qref.method.as_deref() == Some("confirm") {
+                    if let Some(confirmed) = parse_confirm_bool(&text) {
+                        body.insert("uiRequestId".into(), json!(qref.ui_request_id));
+                        body.insert("answer".into(), json!(confirmed));
+                    }
+                } else {
+                    body.insert("uiRequestId".into(), json!(qref.ui_request_id));
+                    body.insert("answer".into(), json!(text));
+                }
+            } else {
+                body.insert("answer".into(), json!(text));
             }
             cmds.push(build_action_cmd(app, "agents", generation, "answer", Value::Object(body)));
         }

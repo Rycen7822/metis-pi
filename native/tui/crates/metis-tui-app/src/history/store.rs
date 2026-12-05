@@ -24,6 +24,7 @@ use super::{
 };
 
 const MAX_PENDING_LIVE_BUFFER: usize = 512;
+const MAX_REHYDRATE_BUFFER_BYTES: usize = 256 * 1024;
 
 pub struct DocStore {
     max_budget_bytes: usize,
@@ -44,7 +45,9 @@ pub struct DocStore {
     inflight_pages: HashMap<String, InflightPageRequest>,
     in_flight_body_reloads: HashSet<String>,
     in_flight_body_reqs: HashMap<String, String>,
+    pending_body_chunks: HashMap<String, (u64, String)>,
     pending_queued_users: VecDeque<(String, Vec<EntryImage>)>,
+    unmatched_user_links: VecDeque<(String, Option<String>, Durability)>,
     awaiting_initial_open: bool,
     pending_live_events: VecDeque<WireEnvelope>,
 
@@ -104,7 +107,9 @@ impl DocStore {
             inflight_pages: HashMap::new(),
             in_flight_body_reloads: HashSet::new(),
             in_flight_body_reqs: HashMap::new(),
+            pending_body_chunks: HashMap::new(),
             pending_queued_users: VecDeque::new(),
+            unmatched_user_links: VecDeque::new(),
             awaiting_initial_open: false,
             pending_live_events: VecDeque::new(),
             follow_tail: true,
@@ -228,7 +233,9 @@ impl DocStore {
         let mut cancelled = self.bump_viewport_generation();
         cancelled.extend(self.in_flight_body_reqs.drain().map(|(req_id, _)| req_id));
         self.in_flight_body_reloads.clear();
+        self.pending_body_chunks.clear();
         self.pending_queued_users.clear();
+        self.unmatched_user_links.clear();
         self.entries.clear();
         self.id_to_index.clear();
         self.live_id_to_index.clear();
@@ -413,7 +420,15 @@ impl DocStore {
         images: Vec<EntryImage>,
         is_live: bool,
     ) {
-        if self.id_to_index.contains_key(&id) {
+        let matched_link = if kind == EntryKind::User && id.starts_with("local-") {
+            self.unmatched_user_links.pop_front()
+        } else {
+            None
+        };
+        let effective_id = matched_link
+            .as_ref()
+            .map_or_else(|| id.clone(), |(eid, _, _)| eid.clone());
+        if self.id_to_index.contains_key(&effective_id) {
             return;
         }
         let mut body = HydratedBody::empty();
@@ -426,7 +441,11 @@ impl DocStore {
         body.images = images;
         body.recompute_bytes();
         let raw_bytes = body.accounted_bytes as u64;
-        self.push_entry(id, kind, is_live, raw_bytes, body);
+        let idx = self.push_entry(effective_id, kind, is_live, raw_bytes, body);
+        if let Some((_, parent_id, durability)) = matched_link {
+            self.entries[idx].parent_id = parent_id;
+            self.entries[idx].durability = Some(durability);
+        }
         if !self.follow_tail {
             self.unread_count = self.unread_count.saturating_add(1);
         }
@@ -759,14 +778,18 @@ impl DocStore {
             snap.store_generation = payload.store_generation;
         }
 
-        let target_idx = if let Some(live_id) = &payload.live_id {
-            self.live_id_to_index.get(live_id).copied()
-        } else if payload.entry_type == "message" {
+        let is_user_link = payload
+            .live_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with("user-turn:"));
+        let target_idx = if is_user_link {
             self.entries.iter().position(|e| {
                 e.kind == EntryKind::User
                     && e.durability.is_none()
                     && e.id.starts_with("local-")
             })
+        } else if let Some(live_id) = &payload.live_id {
+            self.live_id_to_index.get(live_id).copied()
         } else {
             None
         };
@@ -783,28 +806,47 @@ impl DocStore {
             {
                 anchor.entry_id = payload.entry_id;
             }
-        } else if payload.live_id.is_none()
-            && payload.entry_type == "message"
-            && !self.id_to_index.contains_key(&payload.entry_id)
-            && let Some((text, images)) = self.pending_queued_users.pop_front()
-        {
-            let mut body = HydratedBody::empty();
-            body.blocks.push(ContentBlock {
-                part_id: "0".into(),
-                block_kind: "text".into(),
-                text: text.clone(),
-                next_byte_offset: text.len() as u64,
-            });
-            body.images = images;
-            body.recompute_bytes();
-            let raw_bytes = text.len() as u64;
-            let idx = self.push_entry(payload.entry_id, EntryKind::User, false, raw_bytes, body);
-            self.entries[idx].parent_id = payload.parent_id;
-            self.entries[idx].durability = Some(payload.durability);
+        } else if is_user_link && !self.id_to_index.contains_key(&payload.entry_id) {
+            if let Some((text, images)) = self.pending_queued_users.pop_front() {
+                self.push_linked_user_entry(payload.entry_id, payload.parent_id, payload.durability, text, images);
+            } else {
+                self.unmatched_user_links
+                    .push_back((payload.entry_id, payload.parent_id, payload.durability));
+            }
         }
     }
 
+    fn push_linked_user_entry(
+        &mut self,
+        entry_id: String,
+        parent_id: Option<String>,
+        durability: Durability,
+        text: String,
+        images: Vec<EntryImage>,
+    ) {
+        if self.id_to_index.contains_key(&entry_id) {
+            return;
+        }
+        let mut body = HydratedBody::empty();
+        body.blocks.push(ContentBlock {
+            part_id: "0".into(),
+            block_kind: "text".into(),
+            text: text.clone(),
+            next_byte_offset: text.len() as u64,
+        });
+        body.images = images;
+        body.recompute_bytes();
+        let raw_bytes = text.len() as u64;
+        let idx = self.push_entry(entry_id, EntryKind::User, false, raw_bytes, body);
+        self.entries[idx].parent_id = parent_id;
+        self.entries[idx].durability = Some(durability);
+    }
+
     pub fn queue_pending_user_prompt(&mut self, text: String, images: Vec<EntryImage>) {
+        if let Some((entry_id, parent_id, durability)) = self.unmatched_user_links.pop_front() {
+            self.push_linked_user_entry(entry_id, parent_id, durability, text, images);
+            return;
+        }
         self.pending_queued_users.push_back((text, images));
     }
 
@@ -814,7 +856,7 @@ impl DocStore {
         }
     }
 
-    pub fn apply_body_part(&mut self, part: BodyPartResultPayload) {
+    pub fn apply_body_part(&mut self, mut part: BodyPartResultPayload) {
         self.in_flight_body_reloads.remove(&part.entry_id);
         self.in_flight_body_reqs.retain(|_, eid| eid != &part.entry_id);
         let Some(&idx) = self
@@ -825,6 +867,37 @@ impl DocStore {
             return;
         };
         let was_dehydrated = self.entries[idx].hydrated.is_none();
+        let needs_buffer = was_dehydrated
+            || self.pending_body_chunks.contains_key(&part.entry_id)
+            || (part.byte_offset == 0
+                && !part.eof
+                && part.text.as_deref().is_some_and(|t| t.trim_start().starts_with('{')));
+        if needs_buffer
+            && let Some(chunk) = part.text.as_deref()
+            && (!part.eof || self.pending_body_chunks.contains_key(&part.entry_id))
+        {
+            let (expected_off, buf) = self
+                .pending_body_chunks
+                .entry(part.entry_id.clone())
+                .or_insert_with(|| (0, String::new()));
+            if part.byte_offset == 0 {
+                buf.clear();
+                *expected_off = 0;
+            }
+            if part.byte_offset >= *expected_off {
+                buf.push_str(chunk);
+                *expected_off = part.byte_offset.saturating_add(chunk.len() as u64);
+            }
+            if !part.eof && buf.len() < MAX_REHYDRATE_BUFFER_BYTES {
+                return;
+            }
+            let (_, assembled) = self
+                .pending_body_chunks
+                .remove(&part.entry_id)
+                .unwrap_or((0, String::new()));
+            part.text = Some(assembled);
+            part.byte_offset = 0;
+        }
         if was_dehydrated
             && part.byte_offset == 0
             && part.eof
@@ -1115,6 +1188,8 @@ impl DocStore {
         });
         self.in_flight_body_reloads
             .retain(|eid| visible_ids.contains(eid.as_str()));
+        self.pending_body_chunks
+            .retain(|eid, _| visible_ids.contains(eid.as_str()));
 
         let mut ordered = self.dehydrated_entries_in_range(vis_start..vis_end);
         let mut above = self.dehydrated_entries_in_range(scan_start..vis_start);
@@ -1175,6 +1250,7 @@ impl DocStore {
     pub fn fail_body_request(&mut self, req_id: &str) {
         if let Some(entry_id) = self.in_flight_body_reqs.remove(req_id) {
             self.in_flight_body_reloads.remove(&entry_id);
+            self.pending_body_chunks.remove(&entry_id);
         }
     }
 

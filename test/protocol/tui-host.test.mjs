@@ -1988,3 +1988,168 @@ test("cli host adapter waits for real agent_settled (not agent_end) and persists
 	assert.equal(settled.payload.runId, started.payload.runId);
 	assert.equal(settled.payload.aborted, true);
 });
+
+test("cli host preserves liveIds on retry, routes streaming commands via prompt, caches session.list, and includes argsSummary", async (t) => {
+	let piSub = null;
+	let streaming = false;
+	let listCalls = 0;
+	const promptLog = [];
+	const sm = new FakeSessionManager("sess-r3");
+	const rawAppendListeners = new Set();
+	const piSm = {
+		getSessionId: () => sm.getSessionId(),
+		getLeafId: () => sm.getLeafId(),
+		getCwd: () => "/repo/app",
+		getEntryMetadata: (id) => sm.getEntryMetadata(id),
+		getEntriesMetadata: () => sm.getEntriesMetadata(),
+		getBranchMetadata: (fromId) => sm.getBranchMetadata(fromId),
+		getStoreGeneration: () => sm.getStoreGeneration(),
+		getBranchViewEpoch: () => sm.getBranchViewEpoch(),
+		onEntryAppended(fn) {
+			rawAppendListeners.add(fn);
+			return () => rawAppendListeners.delete(fn);
+		},
+	};
+	const emitPiAppend = (entry) => {
+		sm.append(entry, { emitAppend: false });
+		for (const fn of rawAppendListeners) fn({ entry, durability: "written" });
+	};
+	const bigSessions = Array.from({ length: 300 }, (_, i) => ({
+		id: `s-${i}`,
+		path: `/tmp/sessions/s-${i}.jsonl`,
+		cwd: "/repo/app",
+		modified: new Date("2026-12-03T10:00:00.000Z"),
+		messageCount: i + 1,
+		firstMessage: `Session ${i} ${"x".repeat(450)}`,
+	}));
+	const runtime = {
+		session: {
+			sessionManager: piSm,
+			model: { provider: "openai", id: "gpt-5.4" },
+			get isStreaming() {
+				return streaming;
+			},
+			subscribe(fn) {
+				piSub = fn;
+				return () => {
+					piSub = null;
+				};
+			},
+			bindExtensions: async () => {},
+			async prompt(text, opts) {
+				promptLog.push({ text, opts, streaming });
+				if (text.startsWith("/btw")) {
+					opts?.preflightResult?.("handled");
+					return;
+				}
+				if (streaming) {
+					opts?.preflightResult?.("queued");
+					return;
+				}
+				streaming = true;
+				opts?.preflightResult?.("started");
+			},
+			abort: async () => {},
+		},
+		services: { settingsManager: { isProjectTrusted: () => true } },
+		dispose: async () => {},
+	};
+
+	const harness = await createIpcHarness(t, (transport) =>
+		new NativeHostServer({
+			transport,
+			release: "0.25.0",
+			bootstrap: async () =>
+				adaptRuntimeToAdapter(runtime, [], {
+					listSessions: async () => {
+						listCalls += 1;
+						return bigSessions;
+					},
+				}),
+		}),
+	);
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "h-r3",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+	});
+	await harness.nextFrame((f) => f.type === "host.ready");
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "cmd-idle", type: "turn.prompt", payload: { text: "/btw hi" } });
+	const idleCmdAck = await harness.nextFrame((f) => f.type === "turn.ack" && f.id === "cmd-idle");
+	assert.equal(idleCmdAck.payload.disposition, "handled");
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "p-main", type: "turn.prompt", payload: { text: "Run task" } });
+	const startAck = await harness.nextFrame((f) => f.type === "turn.ack" && f.id === "p-main");
+	assert.equal(startAck.payload.disposition, "started");
+	const runId = startAck.payload.runId;
+
+	emitPiAppend({ id: "sys-1", type: "message", message: { role: "system", content: "System update" } });
+	const sysLink = await harness.nextFrame((f) => f.type === "entry.link" && f.payload.entryId === "sys-1");
+	assert.equal(sysLink.payload.liveId, undefined);
+	emitPiAppend({ id: "usr-1", type: "message", message: { role: "user", content: "Run task" } });
+	const usrLink = await harness.nextFrame((f) => f.type === "entry.link" && f.payload.entryId === "usr-1");
+	assert.equal(usrLink.payload.liveId, "user-turn:1");
+
+	piSub({ type: "agent_start" });
+	const rs1 = await harness.nextFrame((f) => f.type === "run.started");
+	assert.equal(rs1.payload.runId, runId);
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "cmd-stream", type: "turn.prompt", payload: { text: "/btw status" } });
+	const streamCmdAck = await harness.nextFrame((f) => f.type === "turn.ack" && f.id === "cmd-stream");
+	assert.equal(streamCmdAck.payload.disposition, "handled");
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "p-queue", type: "turn.prompt", payload: { text: "Next step" } });
+	const queueAck = await harness.nextFrame((f) => f.type === "turn.ack" && f.id === "p-queue");
+	assert.equal(queueAck.payload.disposition, "queued");
+	assert.equal(promptLog.at(-1)?.opts?.streamingBehavior, "followUp");
+
+	piSub({ type: "message_start", message: { role: "assistant" } });
+	piSub({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Before tool" } });
+	const d1 = await harness.nextFrame((f) => f.type === "block.delta");
+	emitPiAppend({ id: "asst-1", type: "message", message: { role: "assistant", content: "Before tool" } });
+	const a1Link = await harness.nextFrame((f) => f.type === "entry.link" && f.payload.entryId === "asst-1");
+	assert.equal(a1Link.payload.liveId, d1.payload.liveId);
+
+	piSub({ type: "tool_execution_start", toolCallId: "tc-arg", toolName: "bash", args: { command: "git status -sb" } });
+	const tStart = await harness.nextFrame((f) => f.type === "tool.started" && f.payload.toolCallId === "tc-arg");
+	assert.equal(tStart.payload.argsSummary, "git status -sb");
+
+	piSub({ type: "agent_end", willRetry: true });
+	piSub({ type: "agent_start" });
+	piSub({ type: "message_start", message: { role: "assistant" } });
+	piSub({ type: "message_update", assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "After 429 retry" } });
+	const d2 = await harness.nextFrame((f) => f.type === "block.delta" && f.payload.delta === "After 429 retry");
+	assert.notEqual(d2.payload.liveId, d1.payload.liveId);
+	assert.equal(d2.payload.offset, 0);
+	emitPiAppend({ id: "asst-2", type: "message", message: { role: "assistant", content: "After 429 retry" } });
+	const a2Link = await harness.nextFrame((f) => f.type === "entry.link" && f.payload.entryId === "asst-2");
+	assert.equal(a2Link.payload.liveId, d2.payload.liveId);
+
+	streaming = false;
+	piSub({ type: "agent_settled", aborted: false, willRetry: false });
+	const settled = await harness.nextFrame((f) => f.type === "run.settled");
+	assert.equal(settled.payload.runId, runId);
+
+	let cursor = undefined;
+	let pages = 0;
+	for (;;) {
+		pages += 1;
+		const reqId = `sl-p-${pages}`;
+		harness.send({
+			v: PROTOCOL_MAJOR,
+			lane: "control",
+			id: reqId,
+			type: "session.list",
+			payload: { params: cursor ? { cursor } : {} },
+		});
+		const resp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === reqId);
+		assert.equal(resp.payload.ok, true);
+		if (!resp.payload.result.hasMore) break;
+		cursor = resp.payload.result.nextCursor;
+	}
+	assert.ok(pages >= 2);
+	assert.equal(listCalls, 1);
+});
