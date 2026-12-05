@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use metis_tui_protocol::{HostShutdownPayload, Message};
-use metis_tui_tty::writer::PROGRAM_RESUME_TOKEN_ENV;
+use metis_tui_tty::writer::{EnvLookup, PROGRAM_RESUME_TOKEN_ENV};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStdin, Command};
 
@@ -28,6 +28,14 @@ use crate::ipc::{IpcClient, IpcEndpoint, IpcError};
 pub const DIAG_RING_BUFFER_BYTES: usize = 64 * 1024;
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(2500);
+pub const ENV_METIS_NODE_V8_ARGS: &str = "METIS_NODE_V8_ARGS";
+pub const ENV_METIS_CONTROLLED_GC: &str = "METIS_CONTROLLED_GC";
+pub const ENV_NODE_COMPILE_CACHE: &str = "NODE_COMPILE_CACHE";
+pub const DEFAULT_NODE_V8_ARGS: &[&str] = &[
+    "--max-semi-space-size=4",
+    "--max-old-space-size=512",
+    "--expose-gc",
+];
 
 #[derive(Debug, Clone)]
 pub struct DiagRingBuffer {
@@ -122,6 +130,95 @@ impl BackendLaunchConfig {
             shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
         }
     }
+
+    pub fn apply_runtime_tuning(&mut self, env: &impl EnvLookup) {
+        if is_node_binary(&self.command.program) && !self.command.prefix_args.is_empty() {
+            let v8_args = resolve_node_v8_args(env);
+            if !v8_args.is_empty() {
+                let mut merged = Vec::with_capacity(v8_args.len() + self.command.prefix_args.len());
+                merged.extend(v8_args);
+                merged.extend(std::mem::take(&mut self.command.prefix_args));
+                self.command.prefix_args = merged;
+            }
+        }
+        self.set_env_if_unset(env, ENV_METIS_CONTROLLED_GC, OsString::from("1"));
+        if let Some(agent_dir) = resolve_agent_dir_for_spawn(&self.passthrough_args, env) {
+            let cache_dir = agent_dir.join("cache").join("node-compile-cache");
+            self.set_env_if_unset(env, ENV_NODE_COMPILE_CACHE, cache_dir.into_os_string());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.set_env_if_unset(env, "MALLOC_ARENA_MAX", OsString::from("2"));
+            self.set_env_if_unset(env, "MALLOC_MMAP_THRESHOLD_", OsString::from("131072"));
+            self.set_env_if_unset(env, "MALLOC_TRIM_THRESHOLD_", OsString::from("131072"));
+        }
+    }
+
+    fn set_env_if_unset(&mut self, env: &impl EnvLookup, key: &str, value: OsString) {
+        if env.get(key).is_some() {
+            return;
+        }
+        if self.extra_env.iter().any(|(k, _)| k.to_str() == Some(key)) {
+            return;
+        }
+        self.extra_env.push((OsString::from(key), value));
+    }
+}
+
+fn is_node_binary(program: &std::path::Path) -> bool {
+    let Some(stem) = program.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let lower = stem.to_ascii_lowercase();
+    lower == "node" || lower.starts_with("node-") || lower.starts_with("node2")
+}
+
+fn resolve_node_v8_args(env: &impl EnvLookup) -> Vec<OsString> {
+    match env.get(ENV_METIS_NODE_V8_ARGS) {
+        None => DEFAULT_NODE_V8_ARGS.iter().map(OsString::from).collect(),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || matches!(trimmed.to_ascii_lowercase().as_str(), "none" | "off" | "0")
+            {
+                Vec::new()
+            } else {
+                trimmed.split_whitespace().map(OsString::from).collect()
+            }
+        }
+    }
+}
+
+fn resolve_agent_dir_for_spawn(passthrough_args: &[OsString], env: &impl EnvLookup) -> Option<PathBuf> {
+    let mut i = 0usize;
+    while i < passthrough_args.len() {
+        let Some(tok) = passthrough_args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if tok == "--agent-dir" {
+            if let Some(val) = passthrough_args.get(i + 1).and_then(|s| s.to_str()) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(PathBuf::from(trimmed));
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = tok.strip_prefix("--agent-dir=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        i += 1;
+    }
+    if let Some(dir) = env.get("PI_CODING_AGENT_DIR").filter(|s| !s.trim().is_empty()) {
+        return Some(PathBuf::from(dir.trim()));
+    }
+    let home = env.get("HOME").or_else(|| env.get("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".pi").join("agent"))
 }
 
 #[derive(Debug)]
@@ -580,6 +677,78 @@ mod tests {
         ring.push(b"tail-marker");
         assert!(ring.snapshot_utf8().ends_with("tail-marker"));
         assert_eq!(ring.len(), 256);
+    }
+
+    struct MapEnv(std::collections::HashMap<String, String>);
+    impl EnvLookup for MapEnv {
+        fn get(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+    }
+
+    #[test]
+    fn runtime_tuning_applies_c11_v8_args_and_env_defaults_with_overrides() {
+        let mut env_map = std::collections::HashMap::new();
+        env_map.insert("PI_CODING_AGENT_DIR".into(), "/tmp/agent-dir".into());
+        let env = MapEnv(env_map);
+        let cmd = PairedCommand {
+            program: PathBuf::from("/usr/bin/node"),
+            prefix_args: vec![OsString::from("/opt/metis-tui-host.mjs")],
+        };
+        let mut cfg = BackendLaunchConfig::new(
+            cmd,
+            IpcEndpoint::Unix(PathBuf::from("/tmp/test.sock")),
+            "0.25.0".into(),
+            PathBuf::from("/tmp"),
+            Vec::new(),
+        );
+        cfg.apply_runtime_tuning(&env);
+        assert_eq!(
+            cfg.command.prefix_args,
+            vec![
+                OsString::from("--max-semi-space-size=4"),
+                OsString::from("--max-old-space-size=512"),
+                OsString::from("--expose-gc"),
+                OsString::from("/opt/metis-tui-host.mjs"),
+            ]
+        );
+        assert!(cfg.extra_env.iter().any(|(k, v)| k == "METIS_CONTROLLED_GC" && v == "1"));
+        assert!(cfg.extra_env.iter().any(|(k, v)| {
+            k == "NODE_COMPILE_CACHE"
+                && std::path::Path::new(v) == PathBuf::from("/tmp/agent-dir").join("cache").join("node-compile-cache")
+        }));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(cfg.extra_env.iter().any(|(k, v)| k == "MALLOC_ARENA_MAX" && v == "2"));
+            assert!(cfg.extra_env.iter().any(|(k, v)| k == "MALLOC_MMAP_THRESHOLD_" && v == "131072"));
+            assert!(cfg.extra_env.iter().any(|(k, v)| k == "MALLOC_TRIM_THRESHOLD_" && v == "131072"));
+        }
+
+        let mut custom_map = std::collections::HashMap::new();
+        custom_map.insert("METIS_NODE_V8_ARGS".into(), "--max-semi-space-size=8".into());
+        custom_map.insert("METIS_CONTROLLED_GC".into(), "0".into());
+        custom_map.insert("NODE_COMPILE_CACHE".into(), "/custom/cache".into());
+        let custom_env = MapEnv(custom_map);
+        let mut custom_cfg = BackendLaunchConfig::new(
+            PairedCommand {
+                program: PathBuf::from("node.exe"),
+                prefix_args: vec![OsString::from("metis-tui-host.mjs")],
+            },
+            IpcEndpoint::Unix(PathBuf::from("/tmp/test2.sock")),
+            "0.25.0".into(),
+            PathBuf::from("/tmp"),
+            Vec::new(),
+        );
+        custom_cfg.apply_runtime_tuning(&custom_env);
+        assert_eq!(
+            custom_cfg.command.prefix_args,
+            vec![
+                OsString::from("--max-semi-space-size=8"),
+                OsString::from("metis-tui-host.mjs"),
+            ]
+        );
+        assert!(!custom_cfg.extra_env.iter().any(|(k, _)| k == "METIS_CONTROLLED_GC"));
+        assert!(!custom_cfg.extra_env.iter().any(|(k, _)| k == "NODE_COMPILE_CACHE"));
     }
 
     #[cfg(unix)]

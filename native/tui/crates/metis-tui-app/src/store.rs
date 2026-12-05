@@ -25,7 +25,6 @@ const MAX_TRACKED_RUNS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
-    /// Zero-Node instant open or idle auto-hibernation (0 MiB Node RAM; wakes lazily on Pi action).
     Dormant {
         hibernated: bool,
     },

@@ -1,12 +1,16 @@
 use std::fmt;
 
-use crate::messages::WireEnvelope;
+use crate::messages::{BlockDeltaPayload, WireEnvelope};
 use crate::types::{
     BINARY_FRAME_SENTINEL, BINARY_HEADER_BYTES, BinaryBlobKind, DEFAULT_MAX_BINARY_FRAME_BYTES,
     DEFAULT_MAX_JSON_LINE_BYTES,
 };
 
 const MULTIPLEX_BINARY_PREFIX_BYTES: usize = 1 + BINARY_HEADER_BYTES;
+const BINARY_BLOCK_DELTA_HEADER_BYTES: usize = 23;
+const BINARY_BLOCK_KIND_TEXT: u8 = 0;
+const BINARY_BLOCK_KIND_THINKING: u8 = 1;
+const BINARY_BLOCK_KIND_CUSTOM: u8 = 255;
 const MAX_RETAINED_BUF_CAPACITY: usize = 64 * 1024;
 const SHRINK_BUF_CAPACITY: usize = 4 * 1024;
 
@@ -110,6 +114,125 @@ pub fn decode_binary_frame(raw: &[u8], max_binary_bytes: usize) -> Result<(Binar
     let kind = BinaryBlobKind::from_byte(raw[4]);
     let payload = raw[BINARY_HEADER_BYTES..total].to_vec();
     Ok((BinaryFrame { kind, payload }, total))
+}
+
+pub fn encode_binary_block_delta_payload(
+    seq: u64,
+    payload: &BlockDeltaPayload,
+) -> Result<Vec<u8>, FrameError> {
+    let run_id = payload.run_id.as_bytes();
+    let live_id = payload.live_id.as_bytes();
+    let part_id = payload.part_id.as_bytes();
+    let (kind_code, custom_kind): (u8, &[u8]) = match payload.block_kind.as_str() {
+        "text" => (BINARY_BLOCK_KIND_TEXT, &[]),
+        "thinking" => (BINARY_BLOCK_KIND_THINKING, &[]),
+        other => (BINARY_BLOCK_KIND_CUSTOM, other.as_bytes()),
+    };
+    if run_id.len() > u16::MAX as usize
+        || live_id.len() > u16::MAX as usize
+        || part_id.len() > u16::MAX as usize
+        || custom_kind.len() > u16::MAX as usize
+    {
+        return Err(FrameError::BinaryTooLarge {
+            limit: u16::MAX as usize,
+            declared: run_id.len().max(live_id.len()).max(part_id.len()).max(custom_kind.len()),
+        });
+    }
+    let delta = payload.delta.as_bytes();
+    let total = BINARY_BLOCK_DELTA_HEADER_BYTES
+        + run_id.len()
+        + live_id.len()
+        + part_id.len()
+        + if kind_code == BINARY_BLOCK_KIND_CUSTOM { 2 + custom_kind.len() } else { 0 }
+        + delta.len();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&seq.to_le_bytes());
+    out.extend_from_slice(&payload.offset.to_le_bytes());
+    out.push(kind_code);
+    out.extend_from_slice(&(run_id.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(live_id.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(part_id.len() as u16).to_le_bytes());
+    out.extend_from_slice(run_id);
+    out.extend_from_slice(live_id);
+    out.extend_from_slice(part_id);
+    if kind_code == BINARY_BLOCK_KIND_CUSTOM {
+        out.extend_from_slice(&(custom_kind.len() as u16).to_le_bytes());
+        out.extend_from_slice(custom_kind);
+    }
+    out.extend_from_slice(delta);
+    Ok(out)
+}
+
+pub fn decode_binary_block_delta_payload(raw: &[u8]) -> Result<(u64, BlockDeltaPayload), FrameError> {
+    if raw.len() < BINARY_BLOCK_DELTA_HEADER_BYTES {
+        return Err(FrameError::TruncatedBinaryFrame);
+    }
+    let seq = u64::from_le_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]);
+    let offset = u64::from_le_bytes([
+        raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15],
+    ]);
+    let kind_code = raw[16];
+    let run_id_len = u16::from_le_bytes([raw[17], raw[18]]) as usize;
+    let live_id_len = u16::from_le_bytes([raw[19], raw[20]]) as usize;
+    let part_id_len = u16::from_le_bytes([raw[21], raw[22]]) as usize;
+    let mut pos = BINARY_BLOCK_DELTA_HEADER_BYTES;
+    let meta_end = pos
+        .checked_add(run_id_len)
+        .and_then(|v| v.checked_add(live_id_len))
+        .and_then(|v| v.checked_add(part_id_len))
+        .ok_or(FrameError::TruncatedBinaryFrame)?;
+    if meta_end > raw.len() {
+        return Err(FrameError::TruncatedBinaryFrame);
+    }
+    let run_id = std::str::from_utf8(&raw[pos..pos + run_id_len])
+        .map_err(|e| FrameError::InvalidUtf8(e.to_string()))?
+        .to_string();
+    pos += run_id_len;
+    let live_id = std::str::from_utf8(&raw[pos..pos + live_id_len])
+        .map_err(|e| FrameError::InvalidUtf8(e.to_string()))?
+        .to_string();
+    pos += live_id_len;
+    let part_id = std::str::from_utf8(&raw[pos..pos + part_id_len])
+        .map_err(|e| FrameError::InvalidUtf8(e.to_string()))?
+        .to_string();
+    pos += part_id_len;
+
+    let block_kind = match kind_code {
+        BINARY_BLOCK_KIND_TEXT => "text".to_string(),
+        BINARY_BLOCK_KIND_THINKING => "thinking".to_string(),
+        BINARY_BLOCK_KIND_CUSTOM => {
+            if pos + 2 > raw.len() {
+                return Err(FrameError::TruncatedBinaryFrame);
+            }
+            let kind_len = u16::from_le_bytes([raw[pos], raw[pos + 1]]) as usize;
+            pos += 2;
+            if pos + kind_len > raw.len() {
+                return Err(FrameError::TruncatedBinaryFrame);
+            }
+            let kind = std::str::from_utf8(&raw[pos..pos + kind_len])
+                .map_err(|e| FrameError::InvalidUtf8(e.to_string()))?
+                .to_string();
+            pos += kind_len;
+            kind
+        }
+        other => {
+            return Err(FrameError::InvalidJson(format!("unknown binary blockKind code {other}")));
+        }
+    };
+    let delta = std::str::from_utf8(&raw[pos..])
+        .map_err(|e| FrameError::InvalidUtf8(e.to_string()))?
+        .to_string();
+    Ok((
+        seq,
+        BlockDeltaPayload {
+            run_id,
+            live_id,
+            part_id,
+            block_kind,
+            offset,
+            delta,
+        },
+    ))
 }
 
 /// Encodes a frame onto a multiplexed byte stream:

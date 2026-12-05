@@ -302,11 +302,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "metis-session-idx"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "memchr",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "metis-tui-app"
 version = "0.25.0"
 dependencies = [
  "base64 0.22.1",
  "libc",
+ "metis-session-idx",
  "metis-tui-protocol",
  "metis-tui-render",
  "metis-tui-tty",

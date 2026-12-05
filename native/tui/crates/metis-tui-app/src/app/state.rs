@@ -355,6 +355,7 @@ impl AppState {
                     "actions".into(),
                     "completions".into(),
                     "views".into(),
+                    metis_tui_protocol::BINARY_BLOCK_DELTA_CAPABILITY.into(),
                 ],
                 limits: WireLimits::default(),
             }),

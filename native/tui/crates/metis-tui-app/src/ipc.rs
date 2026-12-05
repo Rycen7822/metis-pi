@@ -16,9 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metis_tui_protocol::{
-    BinaryFrame, BlockDeltaPayload, CreditPayload, DEFAULT_DATA_CREDIT_BYTES,
+    BinaryBlobKind, BinaryFrame, BlockDeltaPayload, CreditPayload, DEFAULT_DATA_CREDIT_BYTES,
     DEFAULT_MAX_BINARY_FRAME_BYTES, DEFAULT_MAX_JSON_LINE_BYTES, Lane, Message, WireDecoder,
-    WireEnvelope, WireFrame, encode_json_line,
+    WireEnvelope, WireFrame, decode_binary_block_delta_payload, encode_json_line,
 };
 pub use metis_tui_widgets::is_local_named_pipe;
 use tokio::sync::mpsc;
@@ -483,12 +483,31 @@ async fn dispatch_decoded_frames(
     event_tx: &mpsc::Sender<IpcEvent>,
 ) -> bool {
     let now = Instant::now();
+    let mut saw_binary_delta = false;
     for (frame, wire_bytes) in frames {
         match frame {
             WireFrame::Json(env) => {
                 credits.record_frame(&env.lane, wire_bytes, control_tx);
                 for ready in coalescer.push(*env, now) {
                     if event_tx.send(IpcEvent::Envelope(Box::new(ready))).await.is_err() {
+                        return false;
+                    }
+                }
+            }
+            WireFrame::Binary(bin) if bin.kind == BinaryBlobKind::BlockDelta => {
+                credits.record_frame(&Lane::Data, wire_bytes, control_tx);
+                match decode_binary_block_delta_payload(&bin.payload) {
+                    Ok((seq, payload)) => {
+                        saw_binary_delta = true;
+                        let env = WireEnvelope::data(None, Some(seq), Message::BlockDelta(payload));
+                        for ready in coalescer.push(env, now) {
+                            if event_tx.send(IpcEvent::Envelope(Box::new(ready))).await.is_err() {
+                                return false;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = event_tx.send(IpcEvent::ProtocolError(err.to_string())).await;
                         return false;
                     }
                 }
@@ -505,6 +524,12 @@ async fn dispatch_decoded_frames(
                 }
             }
         }
+    }
+    if saw_binary_delta
+        && let Some(pending) = coalescer.flush()
+        && event_tx.send(IpcEvent::Envelope(Box::new(pending))).await.is_err()
+    {
+        return false;
     }
     true
 }

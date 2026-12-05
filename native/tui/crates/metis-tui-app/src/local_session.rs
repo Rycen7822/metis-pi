@@ -1,10 +1,3 @@
-//! Zero-Node Instant Open & local reverse-tail JSONL reader.
-//!
-//! Opens gigabyte-scale Pi JSONL sessions directly in Rust in <1 ms by reading only the
-//! header line, `$PI_CODING_AGENT_DIR/settings.json`, and a bounded reverse-tail window
-//! from EOF. Supports local `history.before` pagination and `body.part` slicing at 0 MiB
-//! Node RAM until an interactive action wakes the headless Pi host.
-
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -12,16 +5,23 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use metis_session_idx::{
+    NO_IDX, OVERSIZED_LINE_BYTES, Record64, SessionIndex, TreeWindowItem, build_index,
+    cache_path_for_session, is_chat_visible_record, trim_incomplete_utf8_tail,
+};
 use metis_tui_protocol::{
     BodyPartRequestPayload, BodyPartResultPayload, BodyRef, DEFAULT_MAX_PAGE_BYTES,
     DEFAULT_MAX_PAGE_ITEMS, HistoryItem, HistoryPagePayload, HistoryPageRequestPayload,
-    HistoryViewKind, SnapshotKey,
+    HistoryViewKind, SnapshotKey, TreeChildItem, TreeChildrenRequestPayload,
+    TreeChildrenResultPayload,
 };
 use metis_tui_tty::writer::EnvLookup;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 pub const ENV_METIS_ZERO_NODE: &str = "METIS_ZERO_NODE";
 pub const ENV_METIS_HIBERNATE_IDLE_MS: &str = "METIS_HIBERNATE_IDLE_MS";
+pub const ENV_METIS_DIRECT_TREE: &str = "METIS_DIRECT_TREE";
+pub const IDX_BUILD_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 
 const INITIAL_TAIL_CHUNK_BYTES: u64 = 64 * 1024;
 const INITIAL_ZERO_NODE_MAX_ITEMS: usize = 12;
@@ -31,9 +31,42 @@ const MAX_INLINE_ENTRY_BYTES: usize = 64 * 1024;
 const MAX_PREVIEW_CHARS: usize = 2048;
 const MAX_HEADER_PROBE_BYTES: usize = 16 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZeroNodeMode {
+    Off,
+    Default,
+    Force,
+}
+
+pub fn zero_node_mode(env: &impl EnvLookup) -> ZeroNodeMode {
+    match env.get(ENV_METIS_ZERO_NODE) {
+        None => ZeroNodeMode::Default,
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" => ZeroNodeMode::Default,
+            "0" | "false" | "off" | "no" => ZeroNodeMode::Off,
+            "1" | "true" | "on" | "yes" => ZeroNodeMode::Force,
+            _ => ZeroNodeMode::Default,
+        },
+    }
+}
+
 pub fn zero_node_enabled(env: &impl EnvLookup) -> bool {
-    env.get(ENV_METIS_ZERO_NODE)
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+    zero_node_mode(env) != ZeroNodeMode::Off
+}
+
+pub fn should_start_dormant(mode: ZeroNodeMode, plan: &LocalSessionPlan) -> bool {
+    match mode {
+        ZeroNodeMode::Off => false,
+        ZeroNodeMode::Default => matches!(plan, LocalSessionPlan::ExistingFile(_)),
+        ZeroNodeMode::Force => {
+            matches!(plan, LocalSessionPlan::ExistingFile(_) | LocalSessionPlan::Empty { persisted: true })
+        }
+    }
+}
+
+pub fn direct_tree_enabled(env: &impl EnvLookup) -> bool {
+    !env.get(ENV_METIS_DIRECT_TREE)
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
 }
 
 pub fn hibernate_idle_duration(env: &impl EnvLookup) -> Option<Duration> {
@@ -42,13 +75,16 @@ pub fn hibernate_idle_duration(env: &impl EnvLookup) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
+pub fn default_index_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(4)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalSessionPlan {
-    /// Arguments require immediate Node host bootstrap (e.g. initial prompt, --resume, --fork).
     EagerHost,
-    /// Empty instant-open session (either `--no-session` or bare `metis`).
     Empty { persisted: bool },
-    /// Existing JSONL session file that can be hydrated immediately from disk in Rust.
     ExistingFile(PathBuf),
 }
 
@@ -60,7 +96,6 @@ pub fn resolve_session_plan(
     let mut session_arg: Option<String> = None;
     let mut session_dir_arg: Option<PathBuf> = None;
     let mut continue_recent = false;
-    let mut no_session = false;
     let mut i = 0usize;
 
     while i < passthrough_args.len() {
@@ -74,16 +109,12 @@ pub fn resolve_session_plan(
             break;
         }
         match tok {
-            "--no-session" => {
-                no_session = true;
-                i += 1;
+            "--no-session" | "-r" | "--resume" | "--fork" | "--session-id" => {
+                return LocalSessionPlan::EagerHost;
             }
             "-c" | "--continue" => {
                 continue_recent = true;
                 i += 1;
-            }
-            "-r" | "--resume" | "--fork" | "--session-id" => {
-                return LocalSessionPlan::EagerHost;
             }
             "--session" => {
                 let Some(val) = passthrough_args.get(i + 1).and_then(|s| s.to_str()) else {
@@ -119,14 +150,10 @@ pub fn resolve_session_plan(
             t if t.starts_with('-') => {
                 i += 1;
             }
-            // Positional prompt or @file argument requires eager Pi host execution.
             _ => return LocalSessionPlan::EagerHost,
         }
     }
 
-    if no_session {
-        return LocalSessionPlan::Empty { persisted: false };
-    }
     if let Some(raw) = session_arg {
         let candidate = PathBuf::from(&raw);
         let resolved = if candidate.is_absolute() {
@@ -140,7 +167,7 @@ pub fn resolve_session_plan(
         return LocalSessionPlan::EagerHost;
     }
     if continue_recent {
-        let dir = session_dir_arg.or_else(|| default_session_dir_for_cwd(cwd, env));
+        let dir = session_dir_arg.or_else(|| default_session_dir_for_cwd(cwd, passthrough_args, env));
         if let Some(dir) = dir
             && let Some(latest) = find_latest_jsonl(&dir)
         {
@@ -149,6 +176,21 @@ pub fn resolve_session_plan(
         return LocalSessionPlan::Empty { persisted: true };
     }
     LocalSessionPlan::Empty { persisted: true }
+}
+
+pub fn has_no_session_flag(passthrough_args: &[OsString]) -> bool {
+    for arg in passthrough_args {
+        let Some(tok) = arg.to_str() else {
+            continue;
+        };
+        if tok == "--" {
+            break;
+        }
+        if tok == "--no-session" {
+            return true;
+        }
+    }
+    false
 }
 
 fn flag_takes_value(flag: &str) -> bool {
@@ -172,6 +214,40 @@ fn flag_takes_value(flag: &str) -> bool {
     )
 }
 
+pub fn resolve_agent_dir_with_args(
+    passthrough_args: &[OsString],
+    env: &impl EnvLookup,
+) -> Option<PathBuf> {
+    let mut i = 0usize;
+    while i < passthrough_args.len() {
+        let Some(tok) = passthrough_args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if tok == "--" {
+            break;
+        }
+        if tok == "--agent-dir" {
+            if let Some(val) = passthrough_args.get(i + 1).and_then(|s| s.to_str()) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(PathBuf::from(trimmed));
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = tok.strip_prefix("--agent-dir=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        i += 1;
+    }
+    resolve_agent_dir(env)
+}
+
 fn resolve_agent_dir(env: &impl EnvLookup) -> Option<PathBuf> {
     if let Some(dir) = env.get("PI_CODING_AGENT_DIR").filter(|s| !s.trim().is_empty()) {
         return Some(PathBuf::from(dir.trim()));
@@ -180,8 +256,52 @@ fn resolve_agent_dir(env: &impl EnvLookup) -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".pi").join("agent"))
 }
 
-fn default_session_dir_for_cwd(cwd: &Path, env: &impl EnvLookup) -> Option<PathBuf> {
-    let agent_dir = resolve_agent_dir(env)?;
+pub fn idx_cache_path_for(
+    jsonl_path: &Path,
+    passthrough_args: &[OsString],
+    env: &impl EnvLookup,
+) -> Option<PathBuf> {
+    let agent_dir = resolve_agent_dir_with_args(passthrough_args, env)?;
+    Some(cache_path_for_session(&agent_dir, jsonl_path))
+}
+
+fn resolve_session_dir_from_args(passthrough_args: &[OsString]) -> Option<PathBuf> {
+    let mut i = 0usize;
+    while i < passthrough_args.len() {
+        let Some(tok) = passthrough_args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if tok == "--" {
+            break;
+        }
+        if tok == "--session-dir" {
+            if let Some(val) = passthrough_args.get(i + 1).and_then(|s| s.to_str()) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(PathBuf::from(trimmed));
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = tok.strip_prefix("--session-dir=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn default_session_dir_for_cwd(
+    cwd: &Path,
+    passthrough_args: &[OsString],
+    env: &impl EnvLookup,
+) -> Option<PathBuf> {
+    let agent_dir = resolve_agent_dir_with_args(passthrough_args, env)?;
     let cwd_str = cwd.to_string_lossy();
     let trimmed = cwd_str.trim_start_matches(['/', '\\']);
     let safe: String = trimmed
@@ -189,6 +309,37 @@ fn default_session_dir_for_cwd(cwd: &Path, env: &impl EnvLookup) -> Option<PathB
         .map(|c| if matches!(c, '/' | '\\' | ':') { '-' } else { c })
         .collect();
     Some(agent_dir.join("sessions").join(format!("--{safe}--")))
+}
+
+pub fn resolve_session_file_by_id(
+    session_id: &str,
+    passthrough_args: &[OsString],
+    cwd: &Path,
+    env: &impl EnvLookup,
+) -> Option<PathBuf> {
+    if session_id.is_empty() {
+        return None;
+    }
+    let dir = resolve_session_dir_from_args(passthrough_args)
+        .or_else(|| default_session_dir_for_cwd(cwd, passthrough_args, env))?;
+    let suffix = format!("_{session_id}.jsonl");
+    let entries = fs::read_dir(&dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.ends_with(&suffix) && name != format!("{session_id}.jsonl") {
+            continue;
+        }
+        if let Ok(mut f) = File::open(&path) {
+            let (hdr_id, _) = read_session_header(&mut f);
+            if hdr_id.as_deref() == Some(session_id) {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 fn find_latest_jsonl(dir: &Path) -> Option<PathBuf> {
@@ -265,9 +416,12 @@ pub struct LocalChromeDefaults {
     pub context_window: Option<u64>,
 }
 
-pub fn read_local_chrome_defaults(env: &impl EnvLookup) -> LocalChromeDefaults {
+pub fn read_local_chrome_defaults(
+    passthrough_args: &[OsString],
+    env: &impl EnvLookup,
+) -> LocalChromeDefaults {
     let mut out = LocalChromeDefaults::default();
-    let Some(agent_dir) = resolve_agent_dir(env) else {
+    let Some(agent_dir) = resolve_agent_dir_with_args(passthrough_args, env) else {
         return out;
     };
     if let Ok(raw) = fs::read_to_string(agent_dir.join("settings.json"))
@@ -302,6 +456,8 @@ pub fn read_local_chrome_defaults(env: &impl EnvLookup) -> LocalChromeDefaults {
 #[derive(Debug)]
 pub struct LocalSessionBootstrap {
     pub session_path: PathBuf,
+    pub idx_path: Option<PathBuf>,
+    pub needs_background_idx_build: bool,
     pub session_id: String,
     pub leaf_id: Option<String>,
     pub cwd: Option<String>,
@@ -318,6 +474,9 @@ pub struct LocalSessionBootstrap {
 #[derive(Debug)]
 pub struct LocalSessionReader {
     path: PathBuf,
+    idx_path: Option<PathBuf>,
+    index: Option<SessionIndex>,
+    cached_sequence: Option<Vec<(u32, Record64)>>,
     session_id: String,
     leaf_id: Option<String>,
     oversized_ranges: HashMap<String, (u64, u64)>,
@@ -341,15 +500,29 @@ struct ChromeOverlay {
 impl LocalSessionReader {
     pub fn open(
         path: PathBuf,
+        passthrough_args: &[OsString],
         env: &impl EnvLookup,
     ) -> io::Result<LocalSessionBootstrap> {
+        let idx_path = idx_cache_path_for(&path, passthrough_args, env);
+        let defaults = read_local_chrome_defaults(passthrough_args, env);
+
+        if let Some(ref ip) = idx_path
+            && let Ok(idx) = SessionIndex::open(&path, ip)
+            && idx.tail_unindexed_bytes == 0
+            && let Ok(boot) = Self::bootstrap_from_index(path.clone(), idx_path.clone(), idx, &defaults)
+        {
+            return Ok(boot);
+        }
+
         let mut file = File::open(&path)?;
         let file_len = file.metadata()?.len();
         let (header_session_id, header_cwd) = read_session_header(&mut file);
-        let defaults = read_local_chrome_defaults(env);
 
         let mut reader = Self {
             path: path.clone(),
+            idx_path: idx_path.clone(),
+            index: None,
+            cached_sequence: None,
             session_id: header_session_id.unwrap_or_else(|| "local-session".to_string()),
             leaf_id: None,
             oversized_ranges: HashMap::new(),
@@ -366,8 +539,13 @@ impl LocalSessionReader {
             Some(&mut chrome),
         )?;
 
+        let needs_background_idx_build =
+            file_len >= IDX_BUILD_THRESHOLD_BYTES && idx_path.is_some();
+
         Ok(LocalSessionBootstrap {
             session_path: path,
+            idx_path,
+            needs_background_idx_build,
             session_id: reader.session_id.clone(),
             leaf_id: reader.leaf_id.clone(),
             cwd: header_cwd,
@@ -382,16 +560,106 @@ impl LocalSessionReader {
         })
     }
 
-    pub fn open_for_pagination(path: PathBuf, session_id: String, leaf_id: Option<String>) -> Self {
+    fn bootstrap_from_index(
+        path: PathBuf,
+        idx_path: Option<PathBuf>,
+        idx: SessionIndex,
+        defaults: &LocalChromeDefaults,
+    ) -> io::Result<LocalSessionBootstrap> {
+        let (header_session_id, header_cwd) = idx
+            .read_session_header_raw()?
+            .map(|raw| parse_session_header_bytes(&raw))
+            .unwrap_or((None, None));
+        let (idx_prov, idx_model) = idx.read_active_provider_model()?;
+        let idx_thinking = idx.active_thinking_level().map(String::from);
+        let idx_name = idx.read_session_name()?;
+        let leaf_idx = idx.header().leaf_idx;
+        let leaf_id = if leaf_idx != NO_IDX {
+            Some(idx.read_record_id_at(leaf_idx)?)
+        } else {
+            None
+        };
+        let sequence = idx.select_compaction_aware_fast(leaf_idx)?;
+
+        let mut reader = Self {
+            path: path.clone(),
+            idx_path: idx_path.clone(),
+            index: Some(idx),
+            cached_sequence: Some(sequence),
+            session_id: header_session_id.unwrap_or_else(|| "local-session".to_string()),
+            leaf_id: leaf_id.clone(),
+            oversized_ranges: HashMap::new(),
+        };
+
+        let mut chrome = ChromeOverlay::default();
+        let initial_page = reader.read_index_page(
+            None,
+            INITIAL_ZERO_NODE_MAX_ITEMS,
+            INITIAL_ZERO_NODE_MAX_BYTES,
+            1,
+            Some(&mut chrome),
+        )?;
+
+        Ok(LocalSessionBootstrap {
+            session_path: path,
+            idx_path,
+            needs_background_idx_build: false,
+            session_id: reader.session_id.clone(),
+            leaf_id,
+            cwd: header_cwd,
+            provider: idx_prov.or(chrome.provider).or_else(|| defaults.provider.clone()),
+            model_id: idx_model.or(chrome.model_id).or_else(|| defaults.model_id.clone()),
+            thinking_level: idx_thinking
+                .or(chrome.thinking_level)
+                .or_else(|| defaults.thinking_level.clone()),
+            session_name: idx_name.or(chrome.session_name),
+            context_tokens: chrome.context_tokens,
+            context_window: defaults.context_window,
+            initial_page,
+            reader,
+        })
+    }
+
+    pub fn open_for_pagination(
+        path: PathBuf,
+        idx_path: Option<PathBuf>,
+        session_id: String,
+        leaf_id: Option<String>,
+    ) -> Self {
+        let index = idx_path.as_ref().and_then(|ip| {
+            SessionIndex::open(&path, ip)
+                .ok()
+                .filter(|idx| idx.tail_unindexed_bytes == 0)
+        });
         Self {
             path,
+            idx_path,
+            index,
+            cached_sequence: None,
             session_id,
             leaf_id,
             oversized_ranges: HashMap::new(),
         }
     }
 
+    pub fn attach_built_index(&mut self, idx_path: PathBuf) {
+        if let Ok(idx) = SessionIndex::open(&self.path, &idx_path)
+            && idx.tail_unindexed_bytes == 0
+        {
+            self.idx_path = Some(idx_path);
+            self.index = Some(idx);
+            self.cached_sequence = None;
+        }
+    }
+
     pub fn read_before(&mut self, req: &HistoryPageRequestPayload) -> io::Result<HistoryPagePayload> {
+        let max_items = (req.max_items as usize).clamp(1, DEFAULT_MAX_PAGE_ITEMS as usize);
+        let max_bytes = (req.max_bytes as usize).clamp(4096, DEFAULT_MAX_PAGE_BYTES as usize);
+        if let Some(seq_pos) = decode_idx_cursor(&req.cursor)
+            && self.index.is_some()
+        {
+            return self.read_index_page(Some(seq_pos), max_items, max_bytes, req.viewport_generation, None);
+        }
         let Some((end_offset, expected_id)) = decode_local_cursor(&req.cursor) else {
             return Ok(self.empty_page(req.viewport_generation));
         };
@@ -400,14 +668,32 @@ impl LocalSessionReader {
             &mut file,
             end_offset,
             expected_id,
-            (req.max_items as usize).clamp(1, DEFAULT_MAX_PAGE_ITEMS as usize),
-            (req.max_bytes as usize).clamp(4096, DEFAULT_MAX_PAGE_BYTES as usize),
+            max_items,
+            max_bytes,
             req.viewport_generation,
             None,
         )
     }
 
     pub fn read_body_part(&self, req: &BodyPartRequestPayload) -> Option<BodyPartResultPayload> {
+        if let Some(ref idx) = self.index
+            && let Ok(Some(res)) = idx.read_raw_line_slice(
+                &req.entry_id,
+                req.byte_offset as usize,
+                req.max_bytes.max(1024) as usize,
+            )
+        {
+            return Some(BodyPartResultPayload {
+                entry_id: req.entry_id.clone(),
+                block_id: req.block_id.clone(),
+                byte_offset: res.byte_offset as u64,
+                total_bytes: u64::from(res.total_bytes),
+                text: Some(res.text),
+                blob_id: None,
+                eof: res.eof,
+                truncated: !res.eof,
+            });
+        }
         let &(offset, total_bytes) = self.oversized_ranges.get(&req.entry_id)?;
         let mut file = File::open(&self.path).ok()?;
         let start = req.byte_offset.min(total_bytes);
@@ -429,6 +715,157 @@ impl LocalSessionReader {
             blob_id: None,
             eof: next_offset >= total_bytes,
             truncated: next_offset < total_bytes,
+        })
+    }
+
+    pub fn ensure_index_ready(&mut self) -> io::Result<&SessionIndex> {
+        if self.index.is_none() {
+            if let Some(ref ip) = self.idx_path
+                && let Ok(idx) = SessionIndex::open(&self.path, ip)
+                && idx.tail_unindexed_bytes == 0
+            {
+                self.index = Some(idx);
+            }
+            if self.index.is_none() {
+                let file_len = fs::metadata(&self.path)?.len();
+                if file_len >= IDX_BUILD_THRESHOLD_BYTES
+                    && let Some(ref ip) = self.idx_path
+                    && build_index(&self.path, ip, default_index_threads()).is_ok()
+                    && let Ok(idx) = SessionIndex::open(&self.path, ip)
+                {
+                    self.index = Some(idx);
+                }
+            }
+            if self.index.is_none() {
+                self.index = Some(SessionIndex::from_jsonl_in_memory(&self.path)?);
+            }
+        }
+        self.index
+            .as_ref()
+            .ok_or_else(|| io::Error::other("session index unavailable"))
+    }
+
+    pub fn read_tree_children(
+        &mut self,
+        req: &TreeChildrenRequestPayload,
+    ) -> io::Result<TreeChildrenResultPayload> {
+        let fallback_leaf = self.leaf_id.clone();
+        let idx = self.ensure_index_ready()?;
+        tree_children_from_index(idx, req, fallback_leaf.as_deref())
+    }
+
+    pub fn read_session_stats_json(&self) -> Option<Value> {
+        let idx = self.index.as_ref()?;
+        if idx.tail_unindexed_bytes != 0 {
+            return None;
+        }
+        let h = idx.header();
+        let total_tokens = h
+            .rollup_input_tokens
+            .saturating_add(h.rollup_output_tokens)
+            .saturating_add(h.rollup_cache_read_tokens)
+            .saturating_add(h.rollup_cache_write_tokens);
+        Some(json!({
+            "sessionId": self.session_id,
+            "userMessages": h.user_msg_count,
+            "assistantMessages": h.assistant_msg_count,
+            "toolResults": h.tool_result_count,
+            "totalMessages": h.total_msg_count,
+            "toolCalls": h.total_tool_calls,
+            "tokens": {
+                "input": h.rollup_input_tokens,
+                "output": h.rollup_output_tokens,
+                "cacheRead": h.rollup_cache_read_tokens,
+                "cacheWrite": h.rollup_cache_write_tokens,
+                "total": total_tokens,
+            },
+            "cost": h.rollup_cost_total,
+        }))
+    }
+
+    fn read_index_page(
+        &mut self,
+        start_pos_override: Option<usize>,
+        max_items: usize,
+        max_bytes: usize,
+        viewport_generation: u64,
+        mut chrome: Option<&mut ChromeOverlay>,
+    ) -> io::Result<HistoryPagePayload> {
+        let Some(ref idx) = self.index else {
+            return Ok(self.empty_page(viewport_generation));
+        };
+        if self.cached_sequence.is_none() {
+            let target_leaf = match self.leaf_id.as_deref() {
+                Some(id) => idx.lookup_id(id)?.unwrap_or(idx.header().leaf_idx),
+                None => idx.header().leaf_idx,
+            };
+            self.cached_sequence = Some(idx.select_compaction_aware_fast(target_leaf)?);
+        }
+        let seq = self.cached_sequence.as_deref().unwrap_or(&[]);
+        if seq.is_empty() {
+            return Ok(self.empty_page(viewport_generation));
+        }
+
+        let start_pos = start_pos_override
+            .map(|p| p.min(seq.len() - 1))
+            .unwrap_or(seq.len() - 1);
+        let mut cursor = start_pos as isize;
+        let mut items_rev: Vec<HistoryItem> = Vec::with_capacity(max_items);
+        let mut used_bytes = 0usize;
+        let mut skipped_hidden = 0u32;
+        let mut budget_exhausted = false;
+
+        while cursor >= 0 && items_rev.len() < max_items {
+            let pos = cursor as usize;
+            let (_, rec) = seq[pos];
+            if !is_chat_visible_record(&rec, pos) {
+                skipped_hidden = skipped_hidden.saturating_add(1);
+                cursor -= 1;
+                continue;
+            }
+            let parsed = if rec.line_len > OVERSIZED_LINE_BYTES {
+                let prefix = idx.read_raw_line_prefix(&rec, 8192)?;
+                parse_oversized_entry_fast(&prefix, rec.file_offset, rec.line_len as usize)
+            } else {
+                let raw = idx.read_raw_line(&rec)?;
+                parse_entry_line(&raw, rec.file_offset, raw.len())
+            };
+            let Some(entry) = parsed else {
+                cursor -= 1;
+                continue;
+            };
+            if let Some(ch) = chrome.as_deref_mut() {
+                update_chrome_from_entry(ch, &entry);
+            }
+            let est_bytes = entry.estimated_wire_bytes;
+            if !items_rev.is_empty() && used_bytes + est_bytes > max_bytes {
+                budget_exhausted = true;
+                break;
+            }
+            if let Some(item) = entry.into_history_item(&mut self.oversized_ranges) {
+                used_bytes += est_bytes;
+                items_rev.push(item);
+            }
+            cursor -= 1;
+        }
+
+        items_rev.reverse();
+        let has_more_older = cursor >= 0;
+        let older_cursor = has_more_older.then(|| format!("idx:{}", cursor as usize));
+
+        Ok(HistoryPagePayload {
+            snapshot: self.snapshot_key(),
+            items: items_rev,
+            older_cursor,
+            newer_cursor: None,
+            has_more_older,
+            has_more_newer: false,
+            high_water_seq: 0,
+            active_run_ids: Vec::new(),
+            skipped_hidden,
+            budget_exhausted,
+            stale: false,
+            viewport_generation,
         })
     }
 
@@ -488,7 +925,6 @@ impl LocalSessionReader {
                     reached_start = true;
                     break;
                 }
-                // Single line exceeded chunk_size: grow window and retry from same cursor_end.
                 if chunk_size >= MAX_CHUNK_BYTES {
                     reached_start = true;
                     break;
@@ -517,7 +953,6 @@ impl LocalSessionReader {
                 if let Some(exp) = &expected_id
                     && entry.entry_id != *exp
                 {
-                    // Skip side-branch entry not on the active parent chain.
                     continue;
                 }
                 expected_id = entry.parent_id.clone();
@@ -547,7 +982,6 @@ impl LocalSessionReader {
                 let est_bytes = entry.estimated_wire_bytes;
                 if !items_rev.is_empty() && used_bytes + est_bytes > max_bytes {
                     budget_exhausted = true;
-                    // Do not consume this entry; resume right after this line on next page.
                     expected_id = Some(entry.entry_id);
                     next_cursor_offset = line.offset + (line.len as u64) + 1;
                     break;
@@ -597,6 +1031,71 @@ impl LocalSessionReader {
     }
 }
 
+pub fn try_direct_tree_children(
+    session_path: &Path,
+    idx_path: &Path,
+    req: &TreeChildrenRequestPayload,
+) -> Option<TreeChildrenResultPayload> {
+    let idx = SessionIndex::open(session_path, idx_path).ok()?;
+    if idx.tail_unindexed_bytes != 0 {
+        return None;
+    }
+    if let Some(wanted_leaf) = req.snapshot.snapshot_leaf_id.as_deref()
+        && idx.lookup_id(wanted_leaf).ok()?.is_none()
+    {
+        return None;
+    }
+    tree_children_from_index(&idx, req, None).ok()
+}
+
+fn tree_children_from_index(
+    idx: &SessionIndex,
+    req: &TreeChildrenRequestPayload,
+    fallback_leaf: Option<&str>,
+) -> io::Result<TreeChildrenResultPayload> {
+    if req.window == Some(true) {
+        let leaf = req.snapshot.snapshot_leaf_id.as_deref().or(fallback_leaf);
+        let win = idx.build_tree_window(leaf, req.max_items as usize)?;
+        return Ok(TreeChildrenResultPayload {
+            snapshot: req.snapshot.clone(),
+            items: win.items.into_iter().map(to_protocol_tree_item).collect(),
+            next_cursor: None,
+            has_more: false,
+            window_complete: Some(true),
+        });
+    }
+    let cursor = req
+        .cursor
+        .as_deref()
+        .and_then(|c| c.parse::<usize>().ok())
+        .unwrap_or(0);
+    let page = idx.read_tree_children(req.parent_id.as_deref(), cursor, req.max_items as usize)?;
+    Ok(TreeChildrenResultPayload {
+        snapshot: req.snapshot.clone(),
+        items: page.items.into_iter().map(to_protocol_tree_item).collect(),
+        next_cursor: page.next_cursor.map(|c| c.to_string()),
+        has_more: page.has_more,
+        window_complete: None,
+    })
+}
+
+fn to_protocol_tree_item(item: TreeWindowItem) -> TreeChildItem {
+    TreeChildItem {
+        entry_id: item.entry_id,
+        parent_id: item.parent_id,
+        entry_type: item.entry_type.to_string(),
+        role: item.role.map(String::from),
+        timestamp: item.timestamp,
+        label: item.label,
+        preview: item.preview,
+        child_count: u32::from(item.child_count),
+    }
+}
+
+fn decode_idx_cursor(token: &str) -> Option<usize> {
+    token.strip_prefix("idx:")?.parse::<usize>().ok()
+}
+
 fn encode_local_cursor(end_offset: u64, expected_id: Option<&str>) -> String {
     match expected_id {
         Some(id) => format!("local:{end_offset}:{id}"),
@@ -612,6 +1111,18 @@ fn decode_local_cursor(token: &str) -> Option<(u64, Option<String>)> {
     Some((offset, id))
 }
 
+fn parse_session_header_bytes(slice: &[u8]) -> (Option<String>, Option<String>) {
+    let Ok(val) = serde_json::from_slice::<Value>(slice) else {
+        return (None, None);
+    };
+    if val.get("type").and_then(Value::as_str) != Some("session") {
+        return (None, None);
+    }
+    let id = val.get("id").and_then(Value::as_str).map(String::from);
+    let cwd = val.get("cwd").and_then(Value::as_str).map(String::from);
+    (id, cwd)
+}
+
 fn read_session_header(file: &mut File) -> (Option<String>, Option<String>) {
     if file.seek(SeekFrom::Start(0)).is_err() {
         return (None, None);
@@ -622,16 +1133,7 @@ fn read_session_header(file: &mut File) -> (Option<String>, Option<String>) {
     };
     buf.truncate(n);
     let line_end = buf.iter().position(|&b| b == b'\n').unwrap_or(buf.len());
-    let slice = trim_cr(&buf[..line_end]);
-    let Ok(val) = serde_json::from_slice::<Value>(slice) else {
-        return (None, None);
-    };
-    if val.get("type").and_then(Value::as_str) != Some("session") {
-        return (None, None);
-    }
-    let id = val.get("id").and_then(Value::as_str).map(String::from);
-    let cwd = val.get("cwd").and_then(Value::as_str).map(String::from);
-    (id, cwd)
+    parse_session_header_bytes(trim_cr(&buf[..line_end]))
 }
 
 fn read_chunk_lines_ending_at(
@@ -645,7 +1147,6 @@ fn read_chunk_lines_ending_at(
     file.seek(SeekFrom::Start(start_offset))?;
     file.read_exact(&mut buf)?;
 
-    // Drop the leading partial line unless we are at byte 0 of the file.
     let first_complete_idx = if start_offset == 0 {
         0
     } else {
@@ -827,19 +1328,17 @@ fn parse_entry_line(raw: &[u8], offset: u64, raw_len: usize) -> Option<ParsedLin
         "message" if role.as_deref() == Some("assistant") => {
             let prov = msg.and_then(|m| m.get("provider")).and_then(Value::as_str).map(String::from);
             let mid = msg.and_then(|m| m.get("model")).and_then(Value::as_str).map(String::from);
-            let ctx_tok = msg
-                .and_then(|m| m.get("usage"))
-                .and_then(|u| {
-                    let total = u.get("totalTokens").and_then(Value::as_u64);
-                    total.or_else(|| {
-                        let inp = u.get("input").and_then(Value::as_u64).unwrap_or(0);
-                        let cr = u.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
-                        let cw = u.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
-                        let out = u.get("output").and_then(Value::as_u64).unwrap_or(0);
-                        let sum = inp + cr + cw + out;
-                        (sum > 0).then_some(sum)
-                    })
-                });
+            let ctx_tok = msg.and_then(|m| m.get("usage")).and_then(|u| {
+                let total = u.get("totalTokens").and_then(Value::as_u64);
+                total.or_else(|| {
+                    let inp = u.get("input").and_then(Value::as_u64).unwrap_or(0);
+                    let cr = u.get("cacheRead").and_then(Value::as_u64).unwrap_or(0);
+                    let cw = u.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+                    let out = u.get("output").and_then(Value::as_u64).unwrap_or(0);
+                    let sum = inp + cr + cw + out;
+                    (sum > 0).then_some(sum)
+                })
+            });
             (prov, mid, None, None, ctx_tok)
         }
         _ => (None, None, None, None, None),
@@ -871,8 +1370,6 @@ fn parse_entry_line(raw: &[u8], offset: u64, raw_len: usize) -> Option<ParsedLin
     })
 }
 
-/// Fast zero-DOM metadata extraction for oversized (>64 KiB) JSONL lines.
-/// Inspects only the first 8 KiB prefix so multi-MiB tool outputs parse in microseconds.
 fn parse_oversized_entry_fast(raw: &[u8], offset: u64, raw_len: usize) -> Option<ParsedLineEntry> {
     let probe_len = raw.len().min(8192);
     let prefix = String::from_utf8_lossy(trim_incomplete_utf8_tail(&raw[..probe_len], probe_len == raw.len()));
@@ -1057,35 +1554,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
 
-fn trim_incomplete_utf8_tail(buf: &[u8], raw_eof: bool) -> &[u8] {
-    if raw_eof || buf.is_empty() {
-        return buf;
-    }
-    let mut i = buf.len() - 1;
-    let mut cont = 0usize;
-    while i > 0 && (buf[i] & 0xc0) == 0x80 && cont < 3 {
-        i -= 1;
-        cont += 1;
-    }
-    let lead = buf[i];
-    let expected = if (lead & 0x80) == 0 {
-        1
-    } else if (lead & 0xe0) == 0xc0 {
-        2
-    } else if (lead & 0xf0) == 0xe0 {
-        3
-    } else if (lead & 0xf8) == 0xf0 {
-        4
-    } else {
-        return &buf[..i];
-    };
-    if buf.len() - i < expected {
-        &buf[..i]
-    } else {
-        buf
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1100,11 +1568,47 @@ mod tests {
     }
 
     #[test]
-    fn reverse_tail_follows_parent_chain_skips_side_branch_and_handles_oversized() {
+    fn zero_node_default_enables_persisted_sessions_and_keeps_no_session_eager() {
+        let dir = std::env::temp_dir().join(format!("metis-zn-plan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let sess = dir.join("existing.jsonl");
+        fs::write(&sess, "{}\n").unwrap();
+
+        let default_env = MapEnv(HashMap::new());
+        let off_env = MapEnv(HashMap::from([(ENV_METIS_ZERO_NODE.into(), "0".into())]));
+        let force_env = MapEnv(HashMap::from([(ENV_METIS_ZERO_NODE.into(), "1".into())]));
+
+        let existing_plan = resolve_session_plan(
+            &[OsString::from("--session"), sess.clone().into_os_string()],
+            &dir,
+            &default_env,
+        );
+        assert_eq!(existing_plan, LocalSessionPlan::ExistingFile(sess));
+        assert!(should_start_dormant(zero_node_mode(&default_env), &existing_plan));
+        assert!(!should_start_dormant(zero_node_mode(&off_env), &existing_plan));
+
+        let no_sess_plan = resolve_session_plan(&[OsString::from("--no-session")], &dir, &default_env);
+        assert_eq!(no_sess_plan, LocalSessionPlan::EagerHost);
+        assert!(!should_start_dormant(zero_node_mode(&force_env), &no_sess_plan));
+
+        let prompt_plan = resolve_session_plan(&[OsString::from("hello")], &dir, &default_env);
+        assert_eq!(prompt_plan, LocalSessionPlan::EagerHost);
+
+        let empty_plan = resolve_session_plan(&[], &dir, &default_env);
+        assert_eq!(empty_plan, LocalSessionPlan::Empty { persisted: true });
+        assert!(!should_start_dormant(zero_node_mode(&default_env), &empty_plan));
+        assert!(should_start_dormant(zero_node_mode(&force_env), &empty_plan));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reverse_tail_and_idx_reader_handle_side_branch_oversized_and_local_tree() {
         let dir = std::env::temp_dir().join(format!("metis-zero-node-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let jsonl = dir.join("sess.jsonl");
+        let jsonl = dir.join("2026-12-01_s-test.jsonl");
         let big_text = "A".repeat(80_000);
         let mut f = File::create(&jsonl).unwrap();
         let hdr = concat!(
@@ -1145,8 +1649,8 @@ mod tests {
         writeln!(f, "{a2}").unwrap();
         drop(f);
 
-        let env = MapEnv(HashMap::new());
-        let boot = LocalSessionReader::open(jsonl.clone(), &env).unwrap();
+        let env = MapEnv(HashMap::from([("PI_CODING_AGENT_DIR".into(), dir.display().to_string())]));
+        let mut boot = LocalSessionReader::open(jsonl.clone(), &[], &env).unwrap();
         assert_eq!(boot.session_id, "s-test");
         assert_eq!(boot.leaf_id.as_deref(), Some("a2"));
         assert_eq!(boot.provider.as_deref(), Some("p1"));
@@ -1162,10 +1666,37 @@ mod tests {
         assert_eq!(ids, vec!["u1", "tr-big", "a2"]);
         assert!(boot.initial_page.items[1].oversized);
 
-        let part = boot
+        let tree_res = boot
+            .reader
+            .read_tree_children(&TreeChildrenRequestPayload {
+                snapshot: boot.initial_page.snapshot.clone(),
+                parent_id: None,
+                max_items: 256,
+                cursor: None,
+                window: Some(true),
+            })
+            .unwrap();
+        assert_eq!(tree_res.window_complete, Some(true));
+        assert!(tree_res.items.iter().any(|it| it.entry_id == "side1"));
+        assert!(tree_res.items.iter().any(|it| it.entry_id == "a2"));
+
+        let idx_path = idx_cache_path_for(&jsonl, &[], &env).unwrap();
+        build_index(&jsonl, &idx_path, 1).unwrap();
+        let idx_boot = LocalSessionReader::open(jsonl.clone(), &[], &env).unwrap();
+        assert_eq!(idx_boot.session_id, "s-test");
+        assert_eq!(idx_boot.leaf_id.as_deref(), Some("a2"));
+        assert_eq!(idx_boot.provider.as_deref(), Some("p1"));
+        assert_eq!(idx_boot.model_id.as_deref(), Some("m1"));
+        assert_eq!(idx_boot.thinking_level.as_deref(), Some("high"));
+        assert_eq!(
+            idx_boot.initial_page.items.iter().map(|i| i.entry_id.as_str()).collect::<Vec<_>>(),
+            vec!["u1", "tr-big", "a2"]
+        );
+
+        let part = idx_boot
             .reader
             .read_body_part(&BodyPartRequestPayload {
-                snapshot: boot.initial_page.snapshot.clone(),
+                snapshot: idx_boot.initial_page.snapshot.clone(),
                 entry_id: "tr-big".into(),
                 block_id: None,
                 byte_offset: 0,
@@ -1174,6 +1705,29 @@ mod tests {
             .unwrap();
         assert!(!part.eof);
         assert!(part.text.as_deref().unwrap_or("").contains("\"id\":\"tr-big\""));
+
+        let direct = try_direct_tree_children(
+            &jsonl,
+            &idx_path,
+            &TreeChildrenRequestPayload {
+                snapshot: idx_boot.initial_page.snapshot.clone(),
+                parent_id: None,
+                max_items: 256,
+                cursor: None,
+                window: Some(true),
+            },
+        )
+        .unwrap();
+        assert_eq!(direct.window_complete, Some(true));
+        assert!(direct.items.iter().any(|it| it.entry_id == "side1"));
+
+        let found_by_id = resolve_session_file_by_id(
+            "s-test",
+            &[OsString::from("--session-dir"), dir.clone().into_os_string()],
+            &dir,
+            &env,
+        );
+        assert_eq!(found_by_id, Some(jsonl));
 
         let _ = fs::remove_dir_all(&dir);
     }

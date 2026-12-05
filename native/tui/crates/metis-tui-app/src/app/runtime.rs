@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use metis_tui_protocol::{BinaryBlobKind, Message, NotifyLevel, SessionOpPayload, WireEnvelope};
+use metis_tui_protocol::{
+    BinaryBlobKind, Message, NotifyLevel, ResponsePayload, SessionOpPayload, WireEnvelope,
+};
 use metis_tui_render::{DiffEmitter, DiffOptions};
 use metis_tui_tty::keys::{KeyContext, matches_key};
 use metis_tui_tty::mouse::{WheelScrollAccelerator, WheelScrollLines, parse_mouse_event};
@@ -33,8 +35,10 @@ use crate::cli::{ENV_METIS_RELEASE, PairedCommand, exit_dump_enabled};
 use crate::input_bridge::extract_plain_char;
 use crate::ipc::{IpcClient, IpcEndpoint, IpcEvent};
 use crate::local_session::{
-    LocalSessionPlan, LocalSessionReader, build_wake_passthrough_args, hibernate_idle_duration,
-    read_local_chrome_defaults, resolve_session_plan, zero_node_enabled,
+    IDX_BUILD_THRESHOLD_BYTES, LocalSessionPlan, LocalSessionReader, build_wake_passthrough_args,
+    default_index_threads, direct_tree_enabled, has_no_session_flag, hibernate_idle_duration,
+    idx_cache_path_for, read_local_chrome_defaults, resolve_session_file_by_id,
+    resolve_session_plan, should_start_dormant, try_direct_tree_children, zero_node_mode,
 };
 use crate::modals::FocusTarget;
 use crate::store::{ConnectionState, WorkingState};
@@ -295,9 +299,12 @@ struct TuiRuntime<'a, E: EnvLookup> {
     release: String,
     launch_cwd: PathBuf,
     local_reader: Option<LocalSessionReader>,
+    known_session_id: Option<String>,
     known_session_path: Option<PathBuf>,
+    known_idx_path: Option<PathBuf>,
     known_leaf_id: Option<String>,
     session_persisted: bool,
+    direct_tree: bool,
     wake_task: Option<WakeJoinHandle>,
     pending_wake_envelopes: VecDeque<WireEnvelope>,
     awaiting_post_wake_history: bool,
@@ -414,13 +421,14 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
             }
         };
         let wake_args = build_wake_passthrough_args(&self.passthrough_args, self.known_session_path.as_deref());
-        let launch_cfg = BackendLaunchConfig::new(
+        let mut launch_cfg = BackendLaunchConfig::new(
             self.host_cmd.clone(),
             endpoint,
             self.release.clone(),
             self.launch_cwd.clone(),
             wake_args,
         );
+        launch_cfg.apply_runtime_tuning(self.env);
         self.wake_task = Some(tokio::spawn(async move {
             BackendSupervisor::spawn_and_connect(launch_cfg).await
         }));
@@ -434,6 +442,19 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
     }
 
     async fn perform_hibernate(&mut self, explicit: bool) {
+        if self.session_persisted && self.known_session_path.is_none() {
+            let sid = self
+                .known_session_id
+                .clone()
+                .or_else(|| self.state.store.doc.snapshot().map(|s| s.session_id.clone()));
+            if let Some(id) = sid
+                && let Some(resolved) =
+                    resolve_session_file_by_id(&id, &self.passthrough_args, &self.launch_cwd, self.env)
+            {
+                self.known_idx_path = idx_cache_path_for(&resolved, &self.passthrough_args, self.env);
+                self.known_session_path = Some(resolved);
+            }
+        }
         if let Some(reason) = self.hibernation_blocker() {
             if explicit {
                 self.state
@@ -458,6 +479,7 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
             .doc
             .snapshot()
             .map(|s| s.session_id.clone())
+            .or_else(|| self.known_session_id.clone())
             .unwrap_or_else(|| "hibernated-session".to_string());
         let ipc = self.ipc.take();
         if let Some(mut sup) = self.supervisor.take() {
@@ -467,7 +489,12 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         self.awaiting_post_wake_history = false;
         self.awaiting_leaf_restore_req = None;
         self.local_reader = self.known_session_path.clone().map(|p| {
-            LocalSessionReader::open_for_pagination(p, session_id, self.known_leaf_id.clone())
+            LocalSessionReader::open_for_pagination(
+                p,
+                self.known_idx_path.clone(),
+                session_id,
+                self.known_leaf_id.clone(),
+            )
         });
         self.state.store.connection = ConnectionState::Dormant { hibernated: true };
         self.state.store.push_notification(
@@ -496,6 +523,22 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         match &env_msg.message {
             Message::HostReady(p) => {
                 self.state.store.working = WorkingState::default();
+                let new_sid = p.snapshot.session_id.clone();
+                if self.known_session_id.as_deref() != Some(new_sid.as_str()) {
+                    let prev = self.known_session_id.replace(new_sid.clone());
+                    if prev.is_some() {
+                        let resolved = resolve_session_file_by_id(
+                            &new_sid,
+                            &self.passthrough_args,
+                            &self.launch_cwd,
+                            self.env,
+                        );
+                        self.known_idx_path = resolved
+                            .as_ref()
+                            .and_then(|rp| idx_cache_path_for(rp, &self.passthrough_args, self.env));
+                        self.known_session_path = resolved;
+                    }
+                }
                 let host_leaf = p.snapshot.snapshot_leaf_id.clone();
                 if let Some(wanted) = &self.known_leaf_id
                     && host_leaf.as_deref() != Some(wanted.as_str())
@@ -520,6 +563,20 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                 }
             }
             Message::SessionReplaced(rep) => {
+                let new_sid = rep.snapshot.session_id.clone();
+                if self.known_session_id.as_deref() != Some(new_sid.as_str()) {
+                    self.known_session_id = Some(new_sid.clone());
+                    let resolved = resolve_session_file_by_id(
+                        &new_sid,
+                        &self.passthrough_args,
+                        &self.launch_cwd,
+                        self.env,
+                    );
+                    self.known_idx_path = resolved
+                        .as_ref()
+                        .and_then(|rp| idx_cache_path_for(rp, &self.passthrough_args, self.env));
+                    self.known_session_path = resolved;
+                }
                 self.known_leaf_id = rep.snapshot.snapshot_leaf_id.clone();
             }
             Message::Response(resp) => {
@@ -567,6 +624,21 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
             match cmd {
                 AppCommand::SendEnvelope(env_msg) => {
                     if let Some(ipc) = &self.ipc {
+                        if self.direct_tree
+                            && let Message::TreeChildren(req) = &env_msg.message
+                            && req.window == Some(true)
+                            && let (Some(sp), Some(ip)) =
+                                (self.known_session_path.as_deref(), self.known_idx_path.as_deref())
+                            && let Some(res) = try_direct_tree_children(sp, ip, req)
+                        {
+                            let resp = WireEnvelope::control(
+                                env_msg.id.clone(),
+                                None,
+                                Message::TreeChildrenResult(res),
+                            );
+                            queue.extend(self.state.handle_host_envelope(resp));
+                            continue;
+                        }
                         let ready_to_send = self.state.store.connection.is_ready()
                             && !self.awaiting_post_wake_history
                             && self.awaiting_leaf_restore_req.is_none();
@@ -591,6 +663,36 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                         {
                             let resp =
                                 WireEnvelope::data(env_msg.id.clone(), None, Message::BodyPartResult(part));
+                            queue.extend(self.state.handle_host_envelope(resp));
+                            continue;
+                        }
+                        if let Message::TreeChildren(req) = &env_msg.message
+                            && let Some(reader) = &mut self.local_reader
+                            && let Ok(tree_res) = reader.read_tree_children(req)
+                        {
+                            let resp = WireEnvelope::control(
+                                env_msg.id.clone(),
+                                None,
+                                Message::TreeChildrenResult(tree_res),
+                            );
+                            queue.extend(self.state.handle_host_envelope(resp));
+                            continue;
+                        }
+                        if let Message::SessionStats(_) = &env_msg.message
+                            && let Some(req_id) = env_msg.id.clone()
+                            && let Some(reader) = &self.local_reader
+                            && let Some(stats_val) = reader.read_session_stats_json()
+                        {
+                            let resp = WireEnvelope::control(
+                                Some(req_id.clone()),
+                                None,
+                                Message::Response(ResponsePayload {
+                                    request_id: req_id,
+                                    ok: true,
+                                    result: Some(stats_val),
+                                    error: None,
+                                }),
+                            );
                             queue.extend(self.state.handle_host_envelope(resp));
                             continue;
                         }
@@ -716,31 +818,46 @@ pub async fn run_tui(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
 
-    let zero_node = zero_node_enabled(&env);
+    let zn_mode = zero_node_mode(&env);
+    let direct_tree = direct_tree_enabled(&env);
     let hibernate_idle_after = hibernate_idle_duration(&env);
     let session_plan = resolve_session_plan(&passthrough_args, &cwd, &env);
 
+    let mut known_session_id: Option<String> = None;
     let mut known_session_path: Option<PathBuf> = match &session_plan {
         LocalSessionPlan::ExistingFile(p) => Some(p.clone()),
         _ => None,
     };
-    let mut session_persisted = !matches!(session_plan, LocalSessionPlan::Empty { persisted: false });
+    let mut known_idx_path: Option<PathBuf> = known_session_path
+        .as_ref()
+        .and_then(|p| idx_cache_path_for(p, &passthrough_args, &env));
+    let mut session_persisted = !has_no_session_flag(&passthrough_args)
+        && !matches!(session_plan, LocalSessionPlan::Empty { persisted: false });
     let mut known_leaf_id: Option<String> = None;
     let mut local_reader: Option<LocalSessionReader> = None;
+    let mut bg_idx_build_target: Option<(PathBuf, PathBuf)> = None;
 
     let mut supervisor: Option<BackendSupervisor> = None;
     let mut ipc: Option<IpcClient> = None;
 
-    let start_dormant = zero_node && !matches!(session_plan, LocalSessionPlan::EagerHost);
+    let start_dormant = should_start_dormant(zn_mode, &session_plan);
     if !start_dormant {
+        if let (Some(sp), Some(ip)) = (&known_session_path, &known_idx_path)
+            && fs::metadata(sp).map_or(0, |m| m.len()) >= IDX_BUILD_THRESHOLD_BYTES
+            && metis_session_idx::SessionIndex::open(sp, ip)
+                .map_or(true, |idx| idx.tail_unindexed_bytes > 0)
+        {
+            bg_idx_build_target = Some((sp.clone(), ip.clone()));
+        }
         let endpoint = IpcEndpoint::for_invocation()?;
-        let launch_cfg = BackendLaunchConfig::new(
+        let mut launch_cfg = BackendLaunchConfig::new(
             host_cmd.clone(),
             endpoint,
             release.clone(),
             cwd.clone(),
             passthrough_args.clone(),
         );
+        launch_cfg.apply_runtime_tuning(&env);
         let (sup, client) = BackendSupervisor::spawn_and_connect(launch_cfg)
             .await
             .map_err(|e: BackendError| Box::new(e) as Box<dyn std::error::Error>)?;
@@ -765,42 +882,51 @@ pub async fn run_tui(
 
     if start_dormant {
         match &session_plan {
-            LocalSessionPlan::ExistingFile(path) => match LocalSessionReader::open(path.clone(), &env) {
-                Ok(boot) => {
-                    if let Some(session_cwd) = boot.cwd {
-                        state.cwd_path = PathBuf::from(&session_cwd);
-                        state.cwd_display = session_cwd.clone();
-                        state.store.set_cwd(&session_cwd, None);
+            LocalSessionPlan::ExistingFile(path) => {
+                match LocalSessionReader::open(path.clone(), &passthrough_args, &env) {
+                    Ok(boot) => {
+                        if let Some(session_cwd) = boot.cwd {
+                            state.cwd_path = PathBuf::from(&session_cwd);
+                            state.cwd_display = session_cwd.clone();
+                            state.store.set_cwd(&session_cwd, None);
+                        }
+                        state
+                            .store
+                            .set_model_info(boot.provider, boot.model_id, None, false);
+                        state.store.set_thinking_level(boot.thinking_level);
+                        state.store.set_session_name(boot.session_name);
+                        if let Some(win) = boot.context_window {
+                            let pct = boot
+                                .context_tokens
+                                .map(|tok| ((tok as f64) / (win.max(1) as f64)) * 100.0);
+                            state.store.set_context_usage(boot.context_tokens, win, pct);
+                        }
+                        let _ = state.store.doc.apply_history_page(None, boot.initial_page);
+                        state.store.connection = ConnectionState::Dormant { hibernated: false };
+                        if boot.needs_background_idx_build
+                            && let Some(ip) = boot.idx_path.clone()
+                        {
+                            bg_idx_build_target = Some((boot.session_path.clone(), ip));
+                        }
+                        known_session_id = Some(boot.session_id);
+                        known_session_path = Some(boot.session_path);
+                        known_idx_path = boot.idx_path;
+                        known_leaf_id = boot.leaf_id;
+                        local_reader = Some(boot.reader);
+                        session_persisted = true;
                     }
-                    state
-                        .store
-                        .set_model_info(boot.provider, boot.model_id, None, false);
-                    state.store.set_thinking_level(boot.thinking_level);
-                    state.store.set_session_name(boot.session_name);
-                    if let Some(win) = boot.context_window {
-                        let pct = boot
-                            .context_tokens
-                            .map(|tok| ((tok as f64) / (win.max(1) as f64)) * 100.0);
-                        state.store.set_context_usage(boot.context_tokens, win, pct);
+                    Err(_) => {
+                        let defaults = read_local_chrome_defaults(&passthrough_args, &env);
+                        state
+                            .store
+                            .set_model_info(defaults.provider, defaults.model_id, None, false);
+                        state.store.set_thinking_level(defaults.thinking_level);
+                        state.store.connection = ConnectionState::Dormant { hibernated: false };
                     }
-                    let _ = state.store.doc.apply_history_page(None, boot.initial_page);
-                    state.store.connection = ConnectionState::Dormant { hibernated: false };
-                    known_session_path = Some(boot.session_path);
-                    known_leaf_id = boot.leaf_id;
-                    local_reader = Some(boot.reader);
-                    session_persisted = true;
                 }
-                Err(_) => {
-                    let defaults = read_local_chrome_defaults(&env);
-                    state
-                        .store
-                        .set_model_info(defaults.provider, defaults.model_id, None, false);
-                    state.store.set_thinking_level(defaults.thinking_level);
-                    state.store.connection = ConnectionState::Dormant { hibernated: false };
-                }
-            },
+            }
             LocalSessionPlan::Empty { persisted } => {
-                let defaults = read_local_chrome_defaults(&env);
+                let defaults = read_local_chrome_defaults(&passthrough_args, &env);
                 state
                     .store
                     .set_model_info(defaults.provider, defaults.model_id, None, false);
@@ -837,6 +963,17 @@ pub async fn run_tui(
         let _ = highlight_tx.send(());
     });
 
+    let mut idx_build_rx = bg_idx_build_target.map(|(jsonl_p, idx_p)| {
+        let (tx, rx) = tokio::sync::oneshot::channel::<PathBuf>();
+        let threads = default_index_threads();
+        tokio::task::spawn_blocking(move || {
+            if metis_session_idx::build_index(&jsonl_p, &idx_p, threads).is_ok() {
+                let _ = tx.send(idx_p);
+            }
+        });
+        rx
+    });
+
     let (image_tx, mut image_rx) = mpsc::unbounded_channel::<(String, Vec<crate::history::EntryImage>)>();
     let mut rt = TuiRuntime {
         state,
@@ -847,9 +984,12 @@ pub async fn run_tui(
         release,
         launch_cwd: cwd,
         local_reader,
+        known_session_id,
         known_session_path,
+        known_idx_path,
         known_leaf_id,
         session_persisted,
+        direct_tree,
         wake_task: None,
         pending_wake_envelopes: VecDeque::new(),
         awaiting_post_wake_history: false,
@@ -1011,6 +1151,20 @@ pub async fn run_tui(
                     rt.state.store.doc.invalidate_all_renders();
                     rt.state.mark_full_dirty();
                     rt.tty.pacer_mut().schedule(Instant::now());
+                }
+            },
+            idx_res = async {
+                match &mut idx_build_rx {
+                    Some(rx) => rx.await.ok(),
+                    None => std::future::pending().await,
+                }
+            } => {
+                idx_build_rx = None;
+                if let Some(built_path) = idx_res {
+                    rt.known_idx_path = Some(built_path.clone());
+                    if let Some(reader) = &mut rt.local_reader {
+                        reader.attach_built_index(built_path);
+                    }
                 }
             },
             _ = service_notify.notified(), if rt.services.has_pending_poll() => {},

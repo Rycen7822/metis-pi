@@ -7,8 +7,9 @@ use serde::Serialize;
 
 pub use flow::{DualLaneScheduler, EnqueueOutcome, QueuedFrame};
 pub use framing::{
-    BinaryFrame, FrameError, WireDecoder, WireFrame, decode_binary_frame, decode_json_line,
-    encode_binary_frame, encode_json_line, encode_wire_frame,
+    BinaryFrame, FrameError, WireDecoder, WireFrame, decode_binary_block_delta_payload,
+    decode_binary_frame, decode_json_line, encode_binary_block_delta_payload, encode_binary_frame,
+    encode_json_line, encode_wire_frame,
 };
 pub use messages::*;
 pub use types::*;
@@ -144,6 +145,54 @@ mod tests {
             received.extend(stream_decoder.push(chunk).expect("chunk decode"));
         }
         assert_eq!(received, vec![WireFrame::Json(Box::new(json_env)), WireFrame::Binary(blob)]);
+    }
+
+    #[test]
+    fn binary_block_delta_roundtrip_and_multiplex_stream() {
+        let delta = BlockDeltaPayload {
+            run_id: "run-42".into(),
+            live_id: "run-42:msg:1".into(),
+            part_id: "0".into(),
+            block_kind: "thinking".into(),
+            offset: 128,
+            delta: "Step 1: 正常渲染\n".into(),
+        };
+        let payload = encode_binary_block_delta_payload(99, &delta).expect("encode binary delta");
+        let (seq, decoded) = decode_binary_block_delta_payload(&payload).expect("decode binary delta");
+        assert_eq!(seq, 99);
+        assert_eq!(decoded, delta);
+
+        let custom = BlockDeltaPayload {
+            run_id: "run-42".into(),
+            live_id: "run-42:msg:2".into(),
+            part_id: "1".into(),
+            block_kind: "custom_block".into(),
+            offset: 0,
+            delta: "hello".into(),
+        };
+        let c_payload = encode_binary_block_delta_payload(100, &custom).expect("encode custom");
+        let (c_seq, c_decoded) = decode_binary_block_delta_payload(&c_payload).expect("decode custom");
+        assert_eq!(c_seq, 100);
+        assert_eq!(c_decoded, custom);
+
+        let wire = encode_wire_frame(
+            &WireFrame::Binary(BinaryFrame { kind: BinaryBlobKind::BlockDelta, payload }),
+            4096,
+            4096,
+        )
+        .expect("encode wire");
+        let mut decoder = WireDecoder::new(4096, 4096);
+        let frames = decoder.push(&wire).expect("decode wire");
+        assert_eq!(frames.len(), 1);
+        match &frames[0] {
+            WireFrame::Binary(bin) => {
+                assert_eq!(bin.kind, BinaryBlobKind::BlockDelta);
+                let (s, d) = decode_binary_block_delta_payload(&bin.payload).expect("decode payload");
+                assert_eq!(s, 99);
+                assert_eq!(d, delta);
+            }
+            other => panic!("expected binary frame, got {other:?}"),
+        }
     }
 
     #[test]

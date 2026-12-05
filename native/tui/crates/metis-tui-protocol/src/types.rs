@@ -14,6 +14,7 @@ pub const DEFAULT_CONTROL_CREDIT_BYTES: u32 = 256 * 1024;
 pub const DEFAULT_DATA_CREDIT_BYTES: u32 = 512 * 1024;
 pub const BINARY_FRAME_SENTINEL: u8 = 0x00;
 pub const BINARY_HEADER_BYTES: usize = 5;
+pub const BINARY_BLOCK_DELTA_CAPABILITY: &str = "binary_block_delta";
 
 macro_rules! open_string_enum {
     ($name:ident { $($variant:ident => $wire:literal),+ $(,)? }) => {
@@ -173,6 +174,7 @@ pub enum BinaryBlobKind {
     Image,
     BodyChunk,
     Attachment,
+    BlockDelta,
     Unknown(u8),
 }
 
@@ -182,6 +184,7 @@ impl BinaryBlobKind {
             Self::Image => 1,
             Self::BodyChunk => 2,
             Self::Attachment => 3,
+            Self::BlockDelta => 4,
             Self::Unknown(b) => b,
         }
     }
@@ -191,6 +194,7 @@ impl BinaryBlobKind {
             1 => Self::Image,
             2 => Self::BodyChunk,
             3 => Self::Attachment,
+            4 => Self::BlockDelta,
             other => Self::Unknown(other),
         }
     }
