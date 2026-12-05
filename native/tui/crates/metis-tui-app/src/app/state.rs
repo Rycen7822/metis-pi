@@ -323,7 +323,7 @@ impl AppState {
         let was_idle = self.next_animation_interval().is_none();
         let continue_rehydration = matches!(
             &env.message,
-            Message::BodyPartResult(_) | Message::HistoryPage(_)
+            Message::BodyPartResult(_) | Message::HistoryPage(_) | Message::EntryLink(_)
         ) || matches!(&env.message, Message::Response(r) if !r.ok);
         let next_body_chunk = match &env.message {
             Message::BodyPartResult(part)
@@ -507,9 +507,10 @@ impl AppState {
                                         );
                                         self.store.doc.jump_to_bottom();
                                     } else {
+                                        let entry_id = format!("local-{req_id}");
                                         self.store
                                             .doc
-                                            .queue_pending_user_prompt(submitted, entry_images);
+                                            .queue_pending_user_prompt(entry_id, submitted, entry_images);
                                     }
                                 }
                             }

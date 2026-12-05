@@ -2091,7 +2091,7 @@ test("cli host preserves liveIds on retry, routes streaming commands via prompt,
 	assert.equal(sysLink.payload.liveId, undefined);
 	emitPiAppend({ id: "usr-1", type: "message", message: { role: "user", content: "Run task" } });
 	const usrLink = await harness.nextFrame((f) => f.type === "entry.link" && f.payload.entryId === "usr-1");
-	assert.equal(usrLink.payload.liveId, "user-turn:1");
+	assert.equal(usrLink.payload.liveId, "local-p-main");
 
 	piSub({ type: "agent_start" });
 	const rs1 = await harness.nextFrame((f) => f.type === "run.started");
@@ -2152,4 +2152,129 @@ test("cli host preserves liveIds on retry, routes streaming commands via prompt,
 	}
 	assert.ok(pages >= 2);
 	assert.equal(listCalls, 1);
+});
+
+test("cli host handles external user/custom messages, startup preflight error, navigate_tree summarize, and trust ops", async (t) => {
+	const sm = new FakeSessionManager("sess-r4");
+	const rawAppendListeners = new Set();
+	const piSm = {
+		getSessionId: () => sm.getSessionId(),
+		getLeafId: () => sm.getLeafId(),
+		getCwd: () => "/repo/r4",
+		getEntryMetadata: (id) => sm.getEntryMetadata(id),
+		getEntriesMetadata: () => sm.getEntriesMetadata(),
+		getBranchMetadata: (fromId) => sm.getBranchMetadata(fromId),
+		getStoreGeneration: () => sm.getStoreGeneration(),
+		getBranchViewEpoch: () => sm.getBranchViewEpoch(),
+		onEntryAppended(fn) {
+			rawAppendListeners.add(fn);
+			return () => rawAppendListeners.delete(fn);
+		},
+	};
+	const emitPiAppend = (entry) => {
+		sm.append(entry, { emitAppend: false });
+		for (const fn of rawAppendListeners) fn({ entry, durability: "written" });
+	};
+	let trusted = false;
+	let persistedTrust = null;
+	let reloaded = 0;
+	const navCalls = [];
+	let failFirstStartup = true;
+	const runtime = {
+		session: {
+			sessionManager: piSm,
+			model: { provider: "openai", id: "gpt-5.4" },
+			subscribe: () => () => {},
+			bindExtensions: async () => {},
+			async prompt(text, opts) {
+				if (failFirstStartup) {
+					failFirstStartup = false;
+					throw new Error("No API key configured for openai");
+				}
+				opts?.preflightResult?.("started");
+			},
+			abort: async () => {},
+			async navigateTree(targetId, opts) {
+				navCalls.push({ targetId, opts });
+				return { navigated: true };
+			},
+			async reload() {
+				reloaded += 1;
+			},
+		},
+		services: {
+			settingsManager: {
+				isProjectTrusted: () => trusted,
+				setProjectTrusted: (v) => {
+					trusted = v;
+				},
+			},
+		},
+		dispose: async () => {},
+	};
+
+	const harness = await createIpcHarness(t, (transport) =>
+		new NativeHostServer({
+			transport,
+			release: "0.25.0",
+			bootstrap: async () =>
+				adaptRuntimeToAdapter(runtime, [], {
+					initialPrompt: { text: "Explain repo" },
+					persistProjectTrust: (cwd, val) => {
+						persistedTrust = { cwd, val };
+					},
+				}),
+		}),
+	);
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "h-r4",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+	});
+	await harness.nextFrame((f) => f.type === "host.ready");
+	const errNotify = await harness.nextFrame((f) => f.type === "notify" && f.payload.level === "error");
+	assert.match(errNotify.payload.message, /No API key configured/);
+
+	emitPiAppend({ id: "btw-u1", type: "message", message: { role: "user", content: "BTW handoff summary" } });
+	const btwLink = await harness.nextFrame((f) => f.type === "entry.link" && f.payload.entryId === "btw-u1");
+	assert.equal(btwLink.payload.liveId, "external-user:btw-u1");
+
+	emitPiAppend({ id: "cm-1", type: "custom_message", customType: "goal-judge-summary", display: true, content: "Verdict" });
+	const cmLink = await harness.nextFrame((f) => f.type === "entry.link" && f.payload.entryId === "cm-1");
+	assert.equal(cmLink.payload.liveId, "external-custom:goal-judge-summary");
+
+	emitPiAppend({ id: "cm-hide", type: "custom_message", customType: "internal", display: false, content: "Hidden" });
+	const cmHide = await harness.nextFrame((f) => f.type === "entry.link" && f.payload.entryId === "cm-hide");
+	assert.equal(cmHide.payload.liveId, undefined);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "nav-1",
+		type: "session.navigate_tree",
+		payload: { params: { targetId: "e-1", summarize: true } },
+	});
+	const navResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "nav-1");
+	assert.equal(navResp.payload.ok, true);
+	assert.deepEqual(navCalls, [{ targetId: "e-1", opts: { summarize: true } }]);
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "tg-1", type: "trust.get", payload: { cwd: "/repo/r4" } });
+	const tgResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "tg-1");
+	assert.equal(tgResp.payload.ok, true);
+	assert.equal(tgResp.payload.result.trusted, false);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "ts-1",
+		type: "trust.set",
+		payload: { cwd: "/repo/r4", trusted: true, remember: true },
+	});
+	const tsResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "ts-1");
+	assert.equal(tsResp.payload.ok, true);
+	assert.equal(tsResp.payload.result.trusted, true);
+	assert.deepEqual(persistedTrust, { cwd: "/repo/r4", val: true });
+	assert.equal(reloaded, 1);
 });

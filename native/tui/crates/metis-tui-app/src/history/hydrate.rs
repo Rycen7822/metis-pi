@@ -128,7 +128,7 @@ pub(super) fn hydrate_from_history_item(
                                 parent_tool_call_id: None,
                                 tool_name: name,
                                 args_summary,
-                                status: ToolCardStatus::Succeeded { duration_ms: None },
+                                status: ToolCardStatus::Pending,
                                 output_preview: String::new(),
                                 diff: None,
                                 language,
@@ -241,6 +241,15 @@ fn extract_text_from_item(item: &HistoryItem) -> String {
         }
         if let Some(text) = str_field(val, &["summary", "content"]) {
             return text;
+        }
+        if let Some(arr) = val.get("content").and_then(Value::as_array) {
+            let parts: Vec<&str> = arr
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect();
+            if !parts.is_empty() {
+                return parts.join("\n");
+            }
         }
     }
     if item.oversized {

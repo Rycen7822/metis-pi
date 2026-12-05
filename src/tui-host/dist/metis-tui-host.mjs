@@ -2073,7 +2073,7 @@ var NativeHostServer = class {
         return;
       }
       case "turn.prompt": {
-        const ack = await session.prompt(env.payload, signal);
+        const ack = await session.prompt(env.payload, signal, env.id);
         this.emit("control", "turn.ack", ack, env.id);
         return;
       }
@@ -3091,15 +3091,28 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
   let currentRunId;
   let runStartedEmittedForId;
   let assistantMsgSeq = 0;
-  let userMsgSeq = 0;
   let currentAssistantLiveId;
   let boundUiContext;
   let startupPromptConsumed = false;
   const pendingAssistantLiveIds = [];
+  const pendingClientPrompts = [];
   const sessionPathById = /* @__PURE__ */ new Map();
   let cachedSessionList;
   const invalidateSessionListCache = () => {
     cachedSessionList = void 0;
+    pendingClientPrompts.length = 0;
+  };
+  const extractUserText = (message) => {
+    if (typeof message.content === "string") return message.content;
+    if (Array.isArray(message.content)) {
+      return message.content.filter((b) => Boolean(b && typeof b === "object")).filter((b) => b.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
+    }
+    return "";
+  };
+  const removePendingPrompt = (liveId) => {
+    if (!liveId) return;
+    const idx = pendingClientPrompts.findIndex((p) => p.liveId === liveId);
+    if (idx >= 0) pendingClientPrompts.splice(idx, 1);
   };
   const auth = new NativeAuthController({
     getModelRuntime: () => runtime.services.modelRuntime,
@@ -3148,11 +3161,14 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     return sessions;
   };
   let pendingPromptStarter;
-  const startPromptRun = (text, images, expandTemplates, streamingBehavior) => {
+  const startPromptRun = (text, images, expandTemplates, streamingBehavior, submitLiveId) => {
     const session = currentSession();
     const candidateRunId = `run-${randomUUID4().slice(0, 8)}`;
     let settled = false;
     let startedRun = false;
+    if (submitLiveId) {
+      pendingClientPrompts.push({ liveId: submitLiveId, text });
+    }
     let resolveAck;
     const ack = new Promise((resolve) => {
       resolveAck = resolve;
@@ -3161,7 +3177,10 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       if (settled) return;
       settled = true;
       if (pendingPromptStarter === finishPreflight) pendingPromptStarter = void 0;
-      if (result === "started") {
+      if (result === "handled") {
+        removePendingPrompt(submitLiveId);
+        resolveAck({ disposition: result });
+      } else if (result === "started") {
         startedRun = true;
         currentRunId = candidateRunId;
         resolveAck({ disposition: "started", runId: candidateRunId });
@@ -3185,6 +3204,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       if (!settled) {
         settled = true;
         if (pendingPromptStarter === finishPreflight) pendingPromptStarter = void 0;
+        removePendingPrompt(submitLiveId);
         resolveAck({ disposition: "error", error: message });
         return;
       }
@@ -3212,11 +3232,22 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     return liveId;
   };
   const resolveLiveId = (entry) => {
+    if (entry.type === "custom_message" && entry.display !== false) {
+      const customType = typeof entry.customType === "string" && entry.customType ? entry.customType : "custom";
+      return `external-custom:${customType}`;
+    }
     if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") return void 0;
     const msg = entry.message;
     if (msg.role === "user") {
-      userMsgSeq += 1;
-      return `user-turn:${userMsgSeq}`;
+      const entryText = extractUserText(msg).trim();
+      let idx = pendingClientPrompts.findIndex((p) => p.text.trim() === entryText);
+      if (idx < 0 && entryText.length > 0) {
+        idx = pendingClientPrompts.findIndex((p) => p.text.trimStart().startsWith("/"));
+      }
+      if (idx >= 0) {
+        return pendingClientPrompts.splice(idx, 1)[0].liveId;
+      }
+      return `external-user:${entry.id}`;
     }
     if (msg.role === "assistant") {
       const liveId = pendingAssistantLiveIds.shift();
@@ -3356,19 +3387,29 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     async onReady() {
       if (startupPromptConsumed || !options.initialPrompt) return;
       startupPromptConsumed = true;
+      const runStartup = async (promptText, promptImages) => {
+        const { ack, done } = startPromptRun(promptText, promptImages);
+        const res = await ack;
+        if (res.disposition === "error") {
+          boundUiContext?.notify(res.error ?? "Failed to submit startup prompt", "error");
+          return;
+        }
+        await done;
+      };
       const { text, images, extraMessages } = options.initialPrompt;
       if (text && text.length > 0 || images && images.length > 0) {
-        await startPromptRun(text ?? "", images).done;
+        await runStartup(text ?? "", images);
       }
       for (const msg of extraMessages ?? []) {
-        if (msg.length > 0) await startPromptRun(msg).done;
+        if (msg.length > 0) await runStartup(msg);
       }
     },
-    async prompt(req) {
+    async prompt(req, _signal, requestId) {
       const images = await loadPromptImages(req);
       const reqMode = req.mode;
       const streamingBehavior = reqMode === "steer" ? "steer" : "followUp";
-      const { ack, done } = startPromptRun(req.text, images, req.expandTemplates, streamingBehavior);
+      const submitLiveId = requestId ? `local-${requestId}` : void 0;
+      const { ack, done } = startPromptRun(req.text, images, req.expandTemplates, streamingBehavior, submitLiveId);
       void done;
       return ack;
     },
@@ -3517,9 +3558,27 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           invalidateSessionListCache();
           return runReplaceOp(await runtime.fork(leafId, { position: "at" }));
         }
-        case "session.navigate_tree":
+        case "session.navigate_tree": {
           if (typeof params.targetId !== "string" || !session.navigateTree) throw new UnsupportedControlOpError(type);
-          return session.navigateTree(params.targetId);
+          const navOpts = typeof params.summarize === "boolean" ? { summarize: params.summarize } : void 0;
+          return navOpts ? session.navigateTree(params.targetId, navOpts) : session.navigateTree(params.targetId);
+        }
+        case "trust.get": {
+          const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : session.sessionManager.getCwd?.() ?? process.cwd();
+          const trusted = Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? true);
+          return { cwd, trusted };
+        }
+        case "trust.set": {
+          const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : session.sessionManager.getCwd?.() ?? process.cwd();
+          const trusted = Boolean(params.trusted);
+          runtime.services.settingsManager.setProjectTrusted?.(trusted);
+          if (params.remember !== false) {
+            options.persistProjectTrust?.(cwd, trusted);
+          }
+          await session.reload?.();
+          const currentTrusted = Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? trusted);
+          return { cwd, trusted: currentTrusted };
+        }
         case "session.reload":
           if (!session.reload) throw new UnsupportedControlOpError(type);
           await session.reload();
@@ -3595,11 +3654,19 @@ function createPiNativeHostBootstrap(cliArgs) {
         ...parsed.messages && parsed.messages.length > 0 ? { extraMessages: [...parsed.messages] } : {}
       };
     }
+    const persistProjectTrust = mod.ProjectTrustStore ? (cwd, trusted) => {
+      const store = new mod.ProjectTrustStore(mod.getAgentDir?.());
+      if (store.set) store.set(cwd, trusted);
+      else if (trusted && store.trust) store.trust(cwd);
+      else if (!trusted && store.deny) store.deny(cwd);
+      else if (!trusted && store.revoke) store.revoke(cwd);
+    } : void 0;
     return adaptRuntimeToAdapter(result.runtime, diagnostics, {
       listSessions,
       sessionDir: result.sessionDir,
       initialPrompt,
-      sendAuthResult: ctx.sendAuthResult
+      sendAuthResult: ctx.sendAuthResult,
+      persistProjectTrust
     });
   };
 }

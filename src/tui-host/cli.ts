@@ -16,7 +16,14 @@ import { type NativeHostCliArgs, parseNativeHostArgs, startNativeHost } from "./
 import type { AttachmentRef, DiagnosticItem, TurnPromptPayload } from "./protocol-types.ts";
 
 interface PiEntryAppendedEvent {
-	entry: { id: string; parentId?: string | null; type: string; message?: unknown };
+	entry: {
+		id: string;
+		parentId?: string | null;
+		type: string;
+		message?: unknown;
+		customType?: string;
+		display?: boolean;
+	};
 	durability: "memory" | "written" | "synced";
 }
 
@@ -104,6 +111,7 @@ export interface PiModelRuntimeLike extends PiAuthRuntimeLike {
 
 export interface PiSettingsManagerLike {
 	isProjectTrusted?(): boolean;
+	setProjectTrusted?(trusted: boolean): void;
 	getOrCreateDeviceId?(): string;
 	getSettings?(): Record<string, unknown>;
 	applyOverrides?(overrides: Record<string, unknown>): void;
@@ -169,6 +177,7 @@ export interface AdaptRuntimeOptions {
 	sessionDir?: string;
 	initialPrompt?: StartupPromptSpec;
 	sendAuthResult?: HostBootstrapContext["sendAuthResult"];
+	persistProjectTrust?: (cwd: string, trusted: boolean) => void;
 }
 
 const RESUME_PAGE_MAX_BYTES = 64 * 1024;
@@ -201,6 +210,13 @@ interface PiHeadlessModule {
 	prepareInitialMessage?(
 		parsed: PiParsedArgsLike,
 	): Promise<{ initialMessage?: string; initialImages?: PiImageContent[] }>;
+	ProjectTrustStore?: new (agentDir?: string) => {
+		set?(cwd: string, trusted: boolean): void;
+		trust?(cwd: string): void;
+		deny?(cwd: string): void;
+		revoke?(cwd: string): void;
+	};
+	getAgentDir?(): string;
 }
 
 class UnsupportedControlOpError extends Error {
@@ -546,15 +562,32 @@ export function adaptRuntimeToAdapter(
 	let currentRunId: string | undefined;
 	let runStartedEmittedForId: string | undefined;
 	let assistantMsgSeq = 0;
-	let userMsgSeq = 0;
 	let currentAssistantLiveId: string | undefined;
 	let boundUiContext: NativeExtensionUIContext | undefined;
 	let startupPromptConsumed = false;
 	const pendingAssistantLiveIds: string[] = [];
+	const pendingClientPrompts: Array<{ liveId: string; text: string }> = [];
 	const sessionPathById = new Map<string, string>();
 	let cachedSessionList: { key: string; expiresAt: number; sessions: readonly PiSessionInfoLike[] } | undefined;
 	const invalidateSessionListCache = () => {
 		cachedSessionList = undefined;
+		pendingClientPrompts.length = 0;
+	};
+	const extractUserText = (message: { content?: unknown }): string => {
+		if (typeof message.content === "string") return message.content;
+		if (Array.isArray(message.content)) {
+			return message.content
+				.filter((b): b is { type?: unknown; text?: unknown } => Boolean(b && typeof b === "object"))
+				.filter((b) => b.type === "text" && typeof b.text === "string")
+				.map((b) => b.text as string)
+				.join("\n");
+		}
+		return "";
+	};
+	const removePendingPrompt = (liveId: string | undefined) => {
+		if (!liveId) return;
+		const idx = pendingClientPrompts.findIndex((p) => p.liveId === liveId);
+		if (idx >= 0) pendingClientPrompts.splice(idx, 1);
 	};
 	const auth = new NativeAuthController({
 		getModelRuntime: () => runtime.services.modelRuntime,
@@ -611,6 +644,7 @@ export function adaptRuntimeToAdapter(
 		images?: PiImageContent[],
 		expandTemplates?: boolean,
 		streamingBehavior?: "steer" | "followUp",
+		submitLiveId?: string,
 	): {
 		ack: Promise<{ disposition: "started" | "queued" | "handled" | "error"; runId?: string; error?: string }>;
 		done: Promise<void>;
@@ -619,6 +653,9 @@ export function adaptRuntimeToAdapter(
 		const candidateRunId = `run-${randomUUID().slice(0, 8)}`;
 		let settled = false;
 		let startedRun = false;
+		if (submitLiveId) {
+			pendingClientPrompts.push({ liveId: submitLiveId, text });
+		}
 		let resolveAck!: (ack: {
 			disposition: "started" | "queued" | "handled" | "error";
 			runId?: string;
@@ -635,7 +672,10 @@ export function adaptRuntimeToAdapter(
 			if (settled) return;
 			settled = true;
 			if (pendingPromptStarter === finishPreflight) pendingPromptStarter = undefined;
-			if (result === "started") {
+			if (result === "handled") {
+				removePendingPrompt(submitLiveId);
+				resolveAck({ disposition: result });
+			} else if (result === "started") {
 				startedRun = true;
 				currentRunId = candidateRunId;
 				resolveAck({ disposition: "started", runId: candidateRunId });
@@ -662,6 +702,7 @@ export function adaptRuntimeToAdapter(
 				if (!settled) {
 					settled = true;
 					if (pendingPromptStarter === finishPreflight) pendingPromptStarter = undefined;
+					removePendingPrompt(submitLiveId);
 					resolveAck({ disposition: "error", error: message });
 					return;
 				}
@@ -689,11 +730,22 @@ export function adaptRuntimeToAdapter(
 		return liveId;
 	};
 	const resolveLiveId = (entry: PiEntryAppendedEvent["entry"]): string | undefined => {
+		if (entry.type === "custom_message" && entry.display !== false) {
+			const customType = typeof entry.customType === "string" && entry.customType ? entry.customType : "custom";
+			return `external-custom:${customType}`;
+		}
 		if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") return undefined;
-		const msg = entry.message as { role?: unknown; toolCallId?: unknown };
+		const msg = entry.message as { role?: unknown; toolCallId?: unknown; content?: unknown };
 		if (msg.role === "user") {
-			userMsgSeq += 1;
-			return `user-turn:${userMsgSeq}`;
+			const entryText = extractUserText(msg).trim();
+			let idx = pendingClientPrompts.findIndex((p) => p.text.trim() === entryText);
+			if (idx < 0 && entryText.length > 0) {
+				idx = pendingClientPrompts.findIndex((p) => p.text.trimStart().startsWith("/"));
+			}
+			if (idx >= 0) {
+				return pendingClientPrompts.splice(idx, 1)[0]!.liveId;
+			}
+			return `external-user:${entry.id}`;
 		}
 		if (msg.role === "assistant") {
 			const liveId = pendingAssistantLiveIds.shift();
@@ -841,19 +893,29 @@ export function adaptRuntimeToAdapter(
 		async onReady() {
 			if (startupPromptConsumed || !options.initialPrompt) return;
 			startupPromptConsumed = true;
+			const runStartup = async (promptText: string, promptImages?: PiImageContent[]) => {
+				const { ack, done } = startPromptRun(promptText, promptImages);
+				const res = await ack;
+				if (res.disposition === "error") {
+					boundUiContext?.notify(res.error ?? "Failed to submit startup prompt", "error");
+					return;
+				}
+				await done;
+			};
 			const { text, images, extraMessages } = options.initialPrompt;
 			if ((text && text.length > 0) || (images && images.length > 0)) {
-				await startPromptRun(text ?? "", images).done;
+				await runStartup(text ?? "", images);
 			}
 			for (const msg of extraMessages ?? []) {
-				if (msg.length > 0) await startPromptRun(msg).done;
+				if (msg.length > 0) await runStartup(msg);
 			}
 		},
-		async prompt(req: TurnPromptPayload) {
+		async prompt(req: TurnPromptPayload, _signal: AbortSignal, requestId?: string) {
 			const images = await loadPromptImages(req);
 			const reqMode = (req as TurnPromptPayload & { mode?: string }).mode;
 			const streamingBehavior = reqMode === "steer" ? "steer" : "followUp";
-			const { ack, done } = startPromptRun(req.text, images, req.expandTemplates, streamingBehavior);
+			const submitLiveId = requestId ? `local-${requestId}` : undefined;
+			const { ack, done } = startPromptRun(req.text, images, req.expandTemplates, streamingBehavior, submitLiveId);
 			void done;
 			return ack;
 		},
@@ -1005,9 +1067,27 @@ export function adaptRuntimeToAdapter(
 					invalidateSessionListCache();
 					return runReplaceOp(await runtime.fork(leafId, { position: "at" }));
 				}
-				case "session.navigate_tree":
+				case "session.navigate_tree": {
 					if (typeof params.targetId !== "string" || !session.navigateTree) throw new UnsupportedControlOpError(type);
-					return session.navigateTree(params.targetId);
+					const navOpts = typeof params.summarize === "boolean" ? { summarize: params.summarize } : undefined;
+					return navOpts ? session.navigateTree(params.targetId, navOpts) : session.navigateTree(params.targetId);
+				}
+				case "trust.get": {
+					const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : (session.sessionManager.getCwd?.() ?? process.cwd());
+					const trusted = Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? true);
+					return { cwd, trusted };
+				}
+				case "trust.set": {
+					const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : (session.sessionManager.getCwd?.() ?? process.cwd());
+					const trusted = Boolean(params.trusted);
+					runtime.services.settingsManager.setProjectTrusted?.(trusted);
+					if (params.remember !== false) {
+						options.persistProjectTrust?.(cwd, trusted);
+					}
+					await session.reload?.();
+					const currentTrusted = Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? trusted);
+					return { cwd, trusted: currentTrusted };
+				}
 				case "session.reload":
 					if (!session.reload) throw new UnsupportedControlOpError(type);
 					await session.reload();
@@ -1092,11 +1172,21 @@ export function createPiNativeHostBootstrap(cliArgs: NativeHostCliArgs) {
 				...(parsed.messages && parsed.messages.length > 0 ? { extraMessages: [...parsed.messages] } : {}),
 			};
 		}
+		const persistProjectTrust = mod.ProjectTrustStore
+			? (cwd: string, trusted: boolean) => {
+					const store = new mod.ProjectTrustStore!(mod.getAgentDir?.());
+					if (store.set) store.set(cwd, trusted);
+					else if (trusted && store.trust) store.trust(cwd);
+					else if (!trusted && store.deny) store.deny(cwd);
+					else if (!trusted && store.revoke) store.revoke(cwd);
+				}
+			: undefined;
 		return adaptRuntimeToAdapter(result.runtime, diagnostics, {
 			listSessions,
 			sessionDir: result.sessionDir,
 			initialPrompt,
 			sendAuthResult: ctx.sendAuthResult,
+			persistProjectTrust,
 		});
 	};
 }

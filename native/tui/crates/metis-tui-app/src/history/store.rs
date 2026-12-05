@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use metis_tui_protocol::{
     BlockDeltaPayload, BodyPartResultPayload, BodyRef, Durability, EntryLinkPayload, HistoryItem,
-    HistoryPagePayload, SnapshotKey, ToolFinishedPayload, ToolPhase, ToolPreviewPayload,
+    HistoryPagePayload, Message, SnapshotKey, ToolFinishedPayload, ToolPhase, ToolPreviewPayload,
     ToolStartedPayload, WireEnvelope,
 };
 use metis_tui_render::{MarkdownOptions, StreamingMarkdown, StyledRow, Theme};
@@ -46,8 +46,8 @@ pub struct DocStore {
     in_flight_body_reloads: HashSet<String>,
     in_flight_body_reqs: HashMap<String, String>,
     pending_body_chunks: HashMap<String, (u64, String)>,
-    pending_queued_users: VecDeque<(String, Vec<EntryImage>)>,
-    unmatched_user_links: VecDeque<(String, Option<String>, Durability)>,
+    pending_queued_users: HashMap<String, (String, Vec<EntryImage>)>,
+    unmatched_user_links: HashMap<String, (String, Option<String>, Durability)>,
     awaiting_initial_open: bool,
     pending_live_events: VecDeque<WireEnvelope>,
 
@@ -108,8 +108,8 @@ impl DocStore {
             in_flight_body_reloads: HashSet::new(),
             in_flight_body_reqs: HashMap::new(),
             pending_body_chunks: HashMap::new(),
-            pending_queued_users: VecDeque::new(),
-            unmatched_user_links: VecDeque::new(),
+            pending_queued_users: HashMap::new(),
+            unmatched_user_links: HashMap::new(),
             awaiting_initial_open: false,
             pending_live_events: VecDeque::new(),
             follow_tail: true,
@@ -353,6 +353,7 @@ impl DocStore {
                         self.entries.push(live);
                     }
                 }
+                self.reconcile_all_tool_results();
                 self.rebuild_indices();
             }
             PageDirection::Before => {
@@ -371,6 +372,7 @@ impl DocStore {
                 if !prepended.is_empty() {
                     prepended.append(&mut self.entries);
                     self.entries = prepended;
+                    self.reconcile_all_tool_results();
                     self.rebuild_indices();
                 }
             }
@@ -387,6 +389,7 @@ impl DocStore {
                     added_entries += 1;
                 }
                 if added_entries > 0 {
+                    self.reconcile_all_tool_results();
                     self.rebuild_indices();
                 }
             }
@@ -394,9 +397,45 @@ impl DocStore {
 
         let drained_live_events = if direction == PageDirection::Initial {
             let hw = self.high_water_seq;
+            let active_runs: HashSet<&str> = page.active_run_ids.iter().map(String::as_str).collect();
+            let linked_in_page: HashSet<String> = self
+                .pending_live_events
+                .iter()
+                .filter_map(|env| match &env.message {
+                    Message::EntryLink(l) if self.id_to_index.contains_key(&l.entry_id) => l.live_id.clone(),
+                    _ => None,
+                })
+                .collect();
             self.pending_live_events
                 .drain(..)
-                .filter(|env| env.seq.is_none_or(|s| s > hw))
+                .filter(|env| {
+                    if env.seq.is_none_or(|s| s > hw) {
+                        return true;
+                    }
+                    match &env.message {
+                        Message::BlockDelta(d) => {
+                            !linked_in_page.contains(&d.live_id)
+                                && !self.id_to_index.contains_key(&d.live_id)
+                                && (active_runs.is_empty() || active_runs.contains(d.run_id.as_str()))
+                        }
+                        Message::ToolStarted(t) => {
+                            !self.tool_id_to_index.contains_key(&t.tool_call_id)
+                                && !linked_in_page.contains(&t.live_id)
+                                && (active_runs.is_empty() || active_runs.contains(t.run_id.as_str()))
+                        }
+                        Message::ToolPreview(t) => {
+                            !self.tool_id_to_index.contains_key(&t.tool_call_id)
+                                && !linked_in_page.contains(&t.live_id)
+                                && (active_runs.is_empty() || active_runs.contains(t.run_id.as_str()))
+                        }
+                        Message::ToolFinished(t) => {
+                            !self.tool_id_to_index.contains_key(&t.tool_call_id)
+                                && !linked_in_page.contains(&t.live_id)
+                                && (active_runs.is_empty() || active_runs.contains(t.run_id.as_str()))
+                        }
+                        _ => false,
+                    }
+                })
                 .collect()
         } else {
             Vec::new()
@@ -421,7 +460,7 @@ impl DocStore {
         is_live: bool,
     ) {
         let matched_link = if kind == EntryKind::User && id.starts_with("local-") {
-            self.unmatched_user_links.pop_front()
+            self.unmatched_user_links.remove(&id)
         } else {
             None
         };
@@ -778,41 +817,86 @@ impl DocStore {
             snap.store_generation = payload.store_generation;
         }
 
-        let is_user_link = payload
-            .live_id
-            .as_deref()
-            .is_some_and(|id| id.starts_with("user-turn:"));
-        let target_idx = if is_user_link {
-            self.entries.iter().position(|e| {
-                e.kind == EntryKind::User
-                    && e.durability.is_none()
-                    && e.id.starts_with("local-")
-            })
-        } else if let Some(live_id) = &payload.live_id {
-            self.live_id_to_index.get(live_id).copied()
-        } else {
-            None
+        let Some(live_id) = payload.live_id.as_deref() else {
+            return;
         };
 
-        if let Some(idx) = target_idx {
-            let old_id = self.entries[idx].id.clone();
-            self.entries[idx].id = payload.entry_id.clone();
-            self.entries[idx].parent_id = payload.parent_id;
-            self.entries[idx].durability = Some(payload.durability);
-            self.id_to_index.remove(&old_id);
-            self.id_to_index.insert(payload.entry_id.clone(), idx);
-            if let Some(anchor) = &mut self.anchor
-                && anchor.entry_id == old_id
-            {
-                anchor.entry_id = payload.entry_id;
-            }
-        } else if is_user_link && !self.id_to_index.contains_key(&payload.entry_id) {
-            if let Some((text, images)) = self.pending_queued_users.pop_front() {
+        if live_id.starts_with("local-") {
+            if let Some(&idx) = self.id_to_index.get(live_id) {
+                self.rebind_entry_id(idx, payload.entry_id, payload.parent_id, payload.durability);
+            } else if let Some((text, images)) = self.pending_queued_users.remove(live_id) {
                 self.push_linked_user_entry(payload.entry_id, payload.parent_id, payload.durability, text, images);
-            } else {
-                self.unmatched_user_links
-                    .push_back((payload.entry_id, payload.parent_id, payload.durability));
+            } else if !self.id_to_index.contains_key(&payload.entry_id) {
+                self.unmatched_user_links.insert(
+                    live_id.to_string(),
+                    (payload.entry_id, payload.parent_id, payload.durability),
+                );
             }
+            return;
+        }
+
+        if live_id.starts_with("external-user") || live_id.starts_with("external-custom:") {
+            let kind = if let Some(custom_type) = live_id.strip_prefix("external-custom:") {
+                EntryKind::Custom(custom_type.to_string())
+            } else {
+                EntryKind::User
+            };
+            if !self.id_to_index.contains_key(&payload.entry_id) {
+                let touch = self.next_touch();
+                let entry_id = payload.entry_id.clone();
+                let idx = self.entries.len();
+                self.id_to_index.insert(entry_id.clone(), idx);
+                self.entries.push(DocEntry {
+                    id: entry_id.clone(),
+                    live_id: None,
+                    parent_id: payload.parent_id,
+                    kind,
+                    timestamp: String::new(),
+                    durability: Some(payload.durability),
+                    raw_bytes: 0,
+                    oversized: false,
+                    truncated: false,
+                    body_ref: Some(BodyRef {
+                        entry_id,
+                        block_id: None,
+                        total_bytes: 0,
+                        mime_type: None,
+                    }),
+                    last_touch: touch,
+                    estimated_rows: 2,
+                    is_live: false,
+                    hydrated: None,
+                    rendered: None,
+                });
+                if !self.follow_tail {
+                    self.unread_count = self.unread_count.saturating_add(1);
+                }
+            }
+            return;
+        }
+
+        if let Some(&idx) = self.live_id_to_index.get(live_id) {
+            self.rebind_entry_id(idx, payload.entry_id, payload.parent_id, payload.durability);
+        }
+    }
+
+    fn rebind_entry_id(
+        &mut self,
+        idx: usize,
+        entry_id: String,
+        parent_id: Option<String>,
+        durability: Durability,
+    ) {
+        let old_id = self.entries[idx].id.clone();
+        self.entries[idx].id = entry_id.clone();
+        self.entries[idx].parent_id = parent_id;
+        self.entries[idx].durability = Some(durability);
+        self.id_to_index.remove(&old_id);
+        self.id_to_index.insert(entry_id.clone(), idx);
+        if let Some(anchor) = &mut self.anchor
+            && anchor.entry_id == old_id
+        {
+            anchor.entry_id = entry_id;
         }
     }
 
@@ -842,12 +926,12 @@ impl DocStore {
         self.entries[idx].durability = Some(durability);
     }
 
-    pub fn queue_pending_user_prompt(&mut self, text: String, images: Vec<EntryImage>) {
-        if let Some((entry_id, parent_id, durability)) = self.unmatched_user_links.pop_front() {
+    pub fn queue_pending_user_prompt(&mut self, local_id: String, text: String, images: Vec<EntryImage>) {
+        if let Some((entry_id, parent_id, durability)) = self.unmatched_user_links.remove(&local_id) {
             self.push_linked_user_entry(entry_id, parent_id, durability, text, images);
             return;
         }
-        self.pending_queued_users.push_back((text, images));
+        self.pending_queued_users.insert(local_id, (text, images));
     }
 
     pub fn mark_live_settled(&mut self) {
@@ -916,8 +1000,31 @@ impl DocStore {
                 entry.rendered = None;
                 let new_bytes = entry.cached_bytes();
                 self.cached_bytes = self.cached_bytes.saturating_sub(old_bytes) + new_bytes;
+                if matches!(kind, EntryKind::ToolResult | EntryKind::ToolCall) {
+                    self.reconcile_tool_result_with_assistant_call(idx);
+                }
                 return;
             }
+        }
+        if was_dehydrated
+            && part.byte_offset == 0
+            && !part.eof
+            && let Some(raw) = part.text.as_deref()
+            && let Some(fallback_body) = hydrate_truncated_json_entry(&self.entries[idx], raw, part.total_bytes)
+        {
+            let touch = self.next_touch();
+            let entry = &mut self.entries[idx];
+            let old_bytes = entry.cached_bytes();
+            entry.last_touch = touch;
+            entry.truncated = true;
+            entry.hydrated = Some(fallback_body);
+            entry.rendered = None;
+            let new_bytes = entry.cached_bytes();
+            self.cached_bytes = self.cached_bytes.saturating_sub(old_bytes) + new_bytes;
+            if matches!(self.entries[idx].kind, EntryKind::ToolResult | EntryKind::ToolCall) {
+                self.reconcile_tool_result_with_assistant_call(idx);
+            }
+            return;
         }
         self.mutate_entry_body(idx, None, |entry, body| {
             let Some(text) = part.text else {
@@ -1415,6 +1522,80 @@ impl DocStore {
         self.touch_clock
     }
 
+    fn reconcile_all_tool_results(&mut self) {
+        for idx in 0..self.entries.len() {
+            if matches!(self.entries[idx].kind, EntryKind::ToolResult | EntryKind::ToolCall) {
+                self.reconcile_tool_result_with_assistant_call(idx);
+            }
+        }
+    }
+
+    fn reconcile_tool_result_with_assistant_call(&mut self, result_idx: usize) {
+        let Some(tool_call_id) = self
+            .entries
+            .get(result_idx)
+            .and_then(|e| e.hydrated.as_ref())
+            .and_then(|b| b.tool_card.as_ref())
+            .map(|c| c.card.tool_call_id.clone())
+        else {
+            return;
+        };
+        if tool_call_id.is_empty() {
+            return;
+        }
+        let mut matched: Option<(usize, usize)> = None;
+        for a_idx in (0..result_idx).rev() {
+            if self.entries[a_idx].kind != EntryKind::Assistant {
+                continue;
+            }
+            if let Some(pos) = self.entries[a_idx]
+                .hydrated
+                .as_ref()
+                .and_then(|b| b.child_tools.iter().position(|c| c.card.tool_call_id == tool_call_id))
+            {
+                matched = Some((a_idx, pos));
+                break;
+            }
+        }
+        let Some((a_idx, child_pos)) = matched else {
+            return;
+        };
+        let old_a_bytes = self.entries[a_idx].cached_bytes();
+        let removed = self.entries[a_idx]
+            .hydrated
+            .as_mut()
+            .map(|b| {
+                let item = b.child_tools.remove(child_pos);
+                b.recompute_bytes();
+                item
+            });
+        self.entries[a_idx].rendered = None;
+        let new_a_bytes = self.entries[a_idx].cached_bytes();
+        self.cached_bytes = self.cached_bytes.saturating_sub(old_a_bytes) + new_a_bytes;
+
+        let Some(call_data) = removed else {
+            return;
+        };
+        let old_r_bytes = self.entries[result_idx].cached_bytes();
+        if let Some(body) = self.entries[result_idx].hydrated.as_mut() {
+            if let Some(card) = body.tool_card.as_mut() {
+                if card.card.tool_name == "tool" && !call_data.card.tool_name.is_empty() {
+                    card.card.tool_name = call_data.card.tool_name;
+                }
+                if card.card.args_summary.is_none() {
+                    card.card.args_summary = call_data.card.args_summary;
+                }
+                if card.card.language.is_none() {
+                    card.card.language = call_data.card.language;
+                }
+            }
+            body.recompute_bytes();
+        }
+        self.entries[result_idx].rendered = None;
+        let new_r_bytes = self.entries[result_idx].cached_bytes();
+        self.cached_bytes = self.cached_bytes.saturating_sub(old_r_bytes) + new_r_bytes;
+    }
+
     fn rebuild_indices(&mut self) {
         self.id_to_index.clear();
         self.live_id_to_index.clear();
@@ -1605,6 +1786,133 @@ fn parse_json_object(raw: &str) -> Option<serde_json::Value> {
     }
     let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
     val.is_object().then_some(val)
+}
+
+fn extract_json_string_field_values(raw: &str, key: &str, max_items: usize) -> Vec<String> {
+    let needle = format!("\"{key}\"");
+    let mut out = Vec::new();
+    let mut rest = raw;
+    while out.len() < max_items
+        && let Some(pos) = rest.find(&needle)
+    {
+        rest = &rest[pos + needle.len()..];
+        let after_ws = rest.trim_start();
+        let Some(after_colon) = after_ws.strip_prefix(':') else {
+            continue;
+        };
+        let after_colon = after_colon.trim_start();
+        if !after_colon.starts_with('"') {
+            continue;
+        }
+        let bytes = after_colon.as_bytes();
+        let mut end = 1usize;
+        let mut escaped = false;
+        let mut closed = false;
+        while end < bytes.len() {
+            if escaped {
+                escaped = false;
+            } else if bytes[end] == b'\\' {
+                escaped = true;
+            } else if bytes[end] == b'"' {
+                closed = true;
+                break;
+            }
+            end += 1;
+        }
+        if closed {
+            if let Ok(decoded) = serde_json::from_str::<String>(&after_colon[..=end])
+                && !decoded.trim().is_empty()
+            {
+                out.push(decoded);
+            }
+            rest = &after_colon[end + 1..];
+        } else {
+            let truncated_slice = &after_colon[1..after_colon.len().min(4096)];
+            let cleaned = truncated_slice
+                .replace("\\n", "\n")
+                .replace("\\t", "\t")
+                .replace("\\\"", "\"");
+            if !cleaned.trim().is_empty() {
+                out.push(cleaned);
+            }
+            break;
+        }
+    }
+    out
+}
+
+fn hydrate_truncated_json_entry(entry: &DocEntry, raw: &str, total_bytes: u64) -> Option<HydratedBody> {
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let total_kib = total_bytes.max(raw.len() as u64).div_ceil(1024);
+    let has_image = trimmed.contains("\"type\":\"image\"")
+        || trimmed.contains("\"type\": \"image\"")
+        || trimmed.contains("\"mimeType\":\"image/")
+        || trimmed.contains("\"mimeType\": \"image/");
+    let texts = extract_json_string_field_values(trimmed, "text", 8);
+    let mut body = HydratedBody::empty();
+
+    if matches!(entry.kind, EntryKind::ToolCall | EntryKind::ToolResult) {
+        let tool_name = extract_json_string_field_values(trimmed, "toolName", 1)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "tool".into());
+        let is_error = trimmed.contains("\"isError\":true") || trimmed.contains("\"isError\": true");
+        let preview = if !texts.is_empty() {
+            texts.join("\n")
+        } else {
+            format!("[output truncated — entry exceeds 256 KiB inline preview ({total_kib} KiB total)]")
+        };
+        body.tool_card = Some(ToolCardData {
+            card: CompactToolCard {
+                tool_call_id: entry.id.clone(),
+                parent_tool_call_id: None,
+                tool_name,
+                args_summary: None,
+                status: if is_error {
+                    ToolCardStatus::Failed {
+                        duration_ms: None,
+                        exit_code: None,
+                    }
+                } else {
+                    ToolCardStatus::Succeeded { duration_ms: None }
+                },
+                output_preview: preview,
+                diff: None,
+                language: None,
+                truncated: true,
+                total_lines: None,
+                expanded_override: None,
+            },
+            body_ref: entry.body_ref.clone(),
+            fetched_text: None,
+        });
+        body.recompute_bytes();
+        return Some(body);
+    }
+
+    let mut parts = texts;
+    if has_image {
+        parts.push(format!(
+            "[image attachment omitted — entry exceeds 256 KiB inline preview ({total_kib} KiB total)]"
+        ));
+    }
+    let combined = if parts.is_empty() {
+        format!("[entry truncated — exceeds 256 KiB inline preview ({total_kib} KiB total)]")
+    } else {
+        parts.join("\n")
+    };
+    let next_byte_offset = combined.len() as u64;
+    body.blocks.push(ContentBlock {
+        part_id: "0".into(),
+        block_kind: "text".into(),
+        text: combined,
+        next_byte_offset,
+    });
+    body.recompute_bytes();
+    Some(body)
 }
 
 fn synthetic_history_item(

@@ -101,20 +101,12 @@ function toTreeNode(agent: WidgetAgent): SubagentTreeNode {
 	};
 }
 
-function formatCompactWidgetLines(agents: readonly WidgetAgent[]): string[] {
+function serializeCompactWidgetLines(agents: readonly WidgetAgent[]): string[] {
 	const active = activeAgents([...agents]).sort(
 		(a, b) => Number(b.state === "needs_input") - Number(a.state === "needs_input"),
 	);
 	if (active.length === 0) return [];
-	const shown = active.slice(0, 5);
-	const overflow = active.length - shown.length;
-	const lines = [`Subagents · ${active.length} active`];
-	for (const agent of shown) {
-		const stateLabel = agent.state === "needs_input" ? "waiting for input" : agent.state;
-		lines.push(`  ${cleanLabel(agent.name)} · ${stateLabel} · ${describeAgentActivity(agent)}`);
-	}
-	if (overflow > 0) lines.push(`  +${overflow} more active`);
-	return lines;
+	return [JSON.stringify({ agents: active.map(toTreeNode) })];
 }
 
 export class SubagentsBridge implements MetisBridge {
@@ -164,7 +156,7 @@ export class SubagentsBridge implements MetisBridge {
 					: undefined,
 			);
 		}
-		const lines = formatCompactWidgetLines(this.agents);
+		const lines = serializeCompactWidgetLines(this.agents);
 		this.host?.setWidget(SUBAGENTS_WIDGET_KEY, lines.length > 0 ? lines : undefined, "aboveEditor");
 		this.syncView();
 	}

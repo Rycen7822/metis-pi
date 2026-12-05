@@ -2182,6 +2182,7 @@ fn rehydration_preserves_user_link_tool_status_and_drains_visible_viewport_in_on
             _ => None,
         })
         .expect("composer enter must emit turn.prompt");
+    let prompt_live_id = format!("local-{prompt_req_id}");
     let _ = app.handle_host_envelope(WireEnvelope::control(
         Some(prompt_req_id),
         Some(32),
@@ -2195,7 +2196,7 @@ fn rehydration_preserves_user_link_tool_status_and_drains_visible_viewport_in_on
         None,
         Some(33),
         Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
-            live_id: Some("user-turn:1".into()),
+            live_id: Some(prompt_live_id),
             entry_id: "persisted-user-99".into(),
             parent_id: Some("h-23".into()),
             entry_type: "message".into(),
@@ -2356,6 +2357,7 @@ fn queued_prompt_tree_descendants_and_ctrl_o_tool_body_fetch_all_work_end_to_end
             _ => None,
         })
         .expect("composer enter emits turn.prompt");
+    let q_live_id = format!("local-{q_id}");
     let _ = app.handle_host_envelope(WireEnvelope::control(
         Some(q_id),
         Some(60),
@@ -2369,7 +2371,7 @@ fn queued_prompt_tree_descendants_and_ctrl_o_tool_body_fetch_all_work_end_to_end
         None,
         Some(61),
         Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
-            live_id: Some("user-turn:1".into()),
+            live_id: Some(q_live_id),
             entry_id: "queued-user-1".into(),
             parent_id: None,
             entry_type: "message".into(),
@@ -2540,6 +2542,7 @@ fn round3_user_link_ignores_system_and_handles_both_orderings() {
             _ => None,
         })
         .unwrap();
+    let live1 = format!("local-{req1}");
     let _ = app.handle_host_envelope(WireEnvelope::control(
         Some(req1),
         Some(10),
@@ -2567,7 +2570,7 @@ fn round3_user_link_ignores_system_and_handles_both_orderings() {
         None,
         Some(12),
         Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
-            live_id: Some("user-turn:1".into()),
+            live_id: Some(live1),
             entry_id: "user-entry-1".into(),
             parent_id: Some("sys-entry-1".into()),
             entry_type: "message".into(),
@@ -2587,11 +2590,12 @@ fn round3_user_link_ignores_system_and_handles_both_orderings() {
             _ => None,
         })
         .unwrap();
+    let live2 = format!("local-{req2}");
     let _ = app.handle_host_envelope(WireEnvelope::data(
         None,
         Some(13),
         Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
-            live_id: Some("user-turn:2".into()),
+            live_id: Some(live2),
             entry_id: "user-entry-2".into(),
             parent_id: Some("user-entry-1".into()),
             entry_type: "message".into(),
@@ -2934,4 +2938,240 @@ fn round3_tree_over_500_keeps_leaf_and_early_nodes_and_subagent_confirm_sends_bo
         .expect("subagent confirm answer must emit action");
     assert_eq!(action_payload["uiRequestId"], json!("ui-confirm-1"));
     assert_eq!(action_payload["answer"], json!(true));
+}
+
+#[test]
+fn round4_external_handoff_custom_message_tool_merge_over_256k_and_buffered_deltas() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let now = Instant::now();
+
+    let ext_cmds = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(30),
+        Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
+            live_id: Some("external-user:btw-1".into()),
+            entry_id: "btw-handoff-1".into(),
+            parent_id: None,
+            entry_type: "message".into(),
+            durability: metis_tui_protocol::Durability::Written,
+            snapshot_leaf_id: Some("btw-handoff-1".into()),
+            store_generation: 1,
+        }),
+    ));
+    assert!(ext_cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e)
+            if matches!(&e.message, Message::BodyPart(r) if r.entry_id == "btw-handoff-1")
+    )));
+    let cust_cmds = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(31),
+        Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
+            live_id: Some("external-custom:goal-judge-summary".into()),
+            entry_id: "judge-1".into(),
+            parent_id: Some("btw-handoff-1".into()),
+            entry_type: "custom_message".into(),
+            durability: metis_tui_protocol::Durability::Written,
+            snapshot_leaf_id: Some("judge-1".into()),
+            store_generation: 1,
+        }),
+    ));
+    assert!(cust_cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e)
+            if matches!(&e.message, Message::BodyPart(r) if r.entry_id == "judge-1")
+    )));
+
+    app.composer.set_text("Interactive prompt after handoff".into());
+    let p_cmds = app.handle_key_sequence("\r", ctx, now);
+    let req_id = p_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::TurnPrompt(_)) => e.id.clone(),
+            _ => None,
+        })
+        .unwrap();
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        Some(req_id.clone()),
+        Some(32),
+        Message::TurnAck(TurnAckPayload {
+            disposition: TurnDisposition::Started,
+            run_id: Some("r-next".into()),
+            error: None,
+        }),
+    ));
+    assert!(app.store.doc.entries().iter().any(|e| e.id == format!("local-{req_id}")));
+    assert!(app.store.doc.entries().iter().any(|e| e.id == "btw-handoff-1"));
+
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(33),
+        Message::HistoryPage(metis_tui_protocol::HistoryPagePayload {
+            snapshot: sample_snapshot(),
+            items: vec![
+                metis_tui_protocol::HistoryItem {
+                    entry_id: "a-call".into(),
+                    parent_id: None,
+                    entry_type: "message".into(),
+                    role: Some("assistant".into()),
+                    timestamp: "2026-01-01T00:00:00Z".into(),
+                    custom_type: None,
+                    tool_call_id: Some("tc-merge".into()),
+                    parent_tool_call_id: None,
+                    group_key: None,
+                    preview_text: None,
+                    body: Some(json!({
+                        "id": "a-call",
+                        "type": "message",
+                        "message": {
+                            "role": "assistant",
+                            "content": [
+                                { "type": "text", "text": "Running tests now." },
+                                { "type": "toolCall", "id": "tc-merge", "name": "bash", "arguments": { "command": "cargo test" } }
+                            ]
+                        }
+                    })),
+                    truncated: false,
+                    oversized: false,
+                    raw_bytes: 200,
+                    body_ref: None,
+                },
+                metis_tui_protocol::HistoryItem {
+                    entry_id: "t-res".into(),
+                    parent_id: Some("a-call".into()),
+                    entry_type: "message".into(),
+                    role: Some("toolResult".into()),
+                    timestamp: "2026-01-01T00:00:01Z".into(),
+                    custom_type: None,
+                    tool_call_id: Some("tc-merge".into()),
+                    parent_tool_call_id: None,
+                    group_key: None,
+                    preview_text: Some("exit 1".into()),
+                    body: Some(json!({
+                        "id": "t-res",
+                        "type": "message",
+                        "message": {
+                            "role": "toolResult",
+                            "toolCallId": "tc-merge",
+                            "toolName": "bash",
+                            "isError": true,
+                            "details": { "exitCode": 1 },
+                            "content": [{ "type": "text", "text": "test failed" }]
+                        }
+                    })),
+                    truncated: false,
+                    oversized: false,
+                    raw_bytes: 180,
+                    body_ref: None,
+                },
+                metis_tui_protocol::HistoryItem {
+                    entry_id: "u-huge-img".into(),
+                    parent_id: Some("t-res".into()),
+                    entry_type: "message".into(),
+                    role: Some("user".into()),
+                    timestamp: "2026-01-01T00:00:02Z".into(),
+                    custom_type: None,
+                    tool_call_id: None,
+                    parent_tool_call_id: None,
+                    group_key: None,
+                    preview_text: None,
+                    body: None,
+                    truncated: true,
+                    oversized: true,
+                    raw_bytes: 340_000,
+                    body_ref: Some(metis_tui_protocol::BodyRef {
+                        entry_id: "u-huge-img".into(),
+                        block_id: None,
+                        total_bytes: 340_000,
+                        mime_type: None,
+                    }),
+                },
+            ],
+            older_cursor: None,
+            newer_cursor: None,
+            has_more_older: false,
+            has_more_newer: false,
+            high_water_seq: 33,
+            active_run_ids: Vec::new(),
+            skipped_hidden: 0,
+            budget_exhausted: false,
+            stale: false,
+            viewport_generation: 0,
+        }),
+    ));
+    let asst_body = app.store.doc.entries()[0].hydrated.as_ref().unwrap();
+    assert!(asst_body.child_tools.is_empty());
+    let res_card = &app.store.doc.entries()[1].hydrated.as_ref().unwrap().tool_card.as_ref().unwrap().card;
+    assert_eq!(res_card.args_summary.as_deref(), Some("cargo test"));
+    assert!(matches!(
+        res_card.status,
+        metis_tui_widgets::ToolCardStatus::Failed { exit_code: Some(1), .. }
+    ));
+
+    let prefix = format!(
+        concat!(
+            "{{\"id\":\"u-huge-img\",\"type\":\"message\",\"message\":{{\"role\":\"user\",",
+            "\"content\":[{{\"type\":\"text\",\"text\":\"Look at this screenshot\"}},",
+            "{{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"{}"
+        ),
+        "A".repeat(262_144)
+    );
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(34),
+        Message::BodyPartResult(metis_tui_protocol::BodyPartResultPayload {
+            entry_id: "u-huge-img".into(),
+            block_id: None,
+            byte_offset: 0,
+            total_bytes: 340_000,
+            text: Some(prefix),
+            blob_id: None,
+            eof: false,
+            truncated: true,
+        }),
+    ));
+    let huge_text = &app.store.doc.entries()[2].hydrated.as_ref().unwrap().blocks[0].text;
+    assert!(huge_text.contains("Look at this screenshot"));
+    assert!(huge_text.contains("image attachment omitted"));
+    assert!(!huge_text.contains("\"mimeType\""));
+    assert!(!huge_text.contains("AAAAAAAAAA"));
+
+    let mut store = metis_tui_app::history::DocStore::default();
+    let _ = store.reset_for_session(None);
+    store.buffer_live_event(WireEnvelope::data(
+        None,
+        Some(10),
+        Message::BlockDelta(metis_tui_protocol::BlockDeltaPayload {
+            run_id: "run-live".into(),
+            live_id: "run-live:msg:1".into(),
+            part_id: "0".into(),
+            block_kind: "text".into(),
+            offset: 0,
+            delta: "Opening prefix ".into(),
+        }),
+    ));
+    let outcome = store.apply_history_page(
+        None,
+        metis_tui_protocol::HistoryPagePayload {
+            snapshot: sample_snapshot(),
+            items: Vec::new(),
+            older_cursor: None,
+            newer_cursor: None,
+            has_more_older: false,
+            has_more_newer: false,
+            high_water_seq: 15,
+            active_run_ids: vec!["run-live".into()],
+            skipped_hidden: 0,
+            budget_exhausted: false,
+            stale: false,
+            viewport_generation: 0,
+        },
+    );
+    match outcome {
+        metis_tui_app::history::PageApplyOutcome::Applied { drained_live_events, .. } => {
+            assert_eq!(drained_live_events.len(), 1);
+        }
+        other => panic!("expected Applied with preserved live delta, got {other:?}"),
+    }
 }

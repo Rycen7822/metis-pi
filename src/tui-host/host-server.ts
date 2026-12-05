@@ -151,6 +151,7 @@ export interface HeadlessSessionAdapter {
 	prompt(
 		req: TurnPromptPayload,
 		signal: AbortSignal,
+		requestId?: string,
 	): Promise<{ disposition: "started" | "queued" | "handled" | "error"; runId?: string; error?: string }>;
 	steer?(req: TurnPromptPayload): Promise<void>;
 	followUp?(req: TurnPromptPayload): Promise<void>;
@@ -855,7 +856,7 @@ export class NativeHostServer {
 				return;
 			}
 			case "turn.prompt": {
-				const ack = await session.prompt(env.payload as TurnPromptPayload, signal);
+				const ack = await session.prompt(env.payload as TurnPromptPayload, signal, env.id);
 				this.emit("control", "turn.ack", ack, env.id);
 				return;
 			}
