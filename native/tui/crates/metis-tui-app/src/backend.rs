@@ -33,7 +33,6 @@ pub const ENV_METIS_CONTROLLED_GC: &str = "METIS_CONTROLLED_GC";
 pub const ENV_NODE_COMPILE_CACHE: &str = "NODE_COMPILE_CACHE";
 pub const DEFAULT_NODE_V8_ARGS: &[&str] = &[
     "--max-semi-space-size=4",
-    "--max-old-space-size=512",
     "--expose-gc",
 ];
 
@@ -400,6 +399,18 @@ impl BackendSupervisor {
         self.diagnostics.snapshot_utf8()
     }
 
+    pub async fn flush_diagnostics_snapshot(&mut self, timeout: Duration) -> String {
+        let deadline = tokio::time::Instant::now() + timeout;
+        for handle in self.diag_drains.drain(..) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let _ = tokio::time::timeout(remaining, handle).await;
+        }
+        self.diagnostics.snapshot_utf8()
+    }
+
     pub fn pid(&self) -> Option<u32> {
         self.child.id()
     }
@@ -707,7 +718,6 @@ mod tests {
             cfg.command.prefix_args,
             vec![
                 OsString::from("--max-semi-space-size=4"),
-                OsString::from("--max-old-space-size=512"),
                 OsString::from("--expose-gc"),
                 OsString::from("/opt/metis-tui-host.mjs"),
             ]

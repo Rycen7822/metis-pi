@@ -43,7 +43,7 @@ pub struct LayoutConfig {
 impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
-            max_content_width: Some(120),
+            max_content_width: None,
             scrollbar: ScrollbarMode::Auto,
         }
     }
@@ -1347,4 +1347,36 @@ fn build_box_buffer(width: u16, height: u16, title: &str, theme: &Theme, border_
         ov.write_str(2, 0, width - 2, &label, theme.fg(border_tok).bg(bg).bold(), None);
     }
     ov
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_layout_uses_full_terminal_width_on_wide_screens() {
+        let mut store = AppStore::default();
+        let composer = Composer::default();
+        let mut modals = ModalStack::default();
+        let selection = MouseSelectionState::default();
+        let mut kitty_cache = KittyImageCache::default();
+        let theme = Theme::metis_default();
+        let cfg = LayoutConfig::default();
+        let mut ctx = FrameRenderCtx {
+            store: &mut store,
+            composer: &composer,
+            modals: &mut modals,
+            selection: &selection,
+            kitty_cache: &mut kitty_cache,
+            theme: &theme,
+            cfg: &cfg,
+            cwd_display: "~/repo",
+        };
+        let frame = render_fullscreen_frame(180, 40, &mut ctx);
+        assert_eq!(frame.geometry.content.x, 0);
+        assert_eq!(frame.geometry.content.width, 180);
+        assert_eq!(frame.geometry.dock.x, 0);
+        assert_eq!(frame.geometry.dock.width, 180);
+        assert_eq!(frame.geometry.composer_box.width, 180);
+    }
 }

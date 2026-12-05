@@ -301,11 +301,14 @@ impl AppStore {
         self.run_started_at = None;
         self.active_tools.clear();
         self.working_indicator.set_snapshot(WorkingSnapshot::default());
+        let summary = summarize_disconnect_diagnostics(&diagnostics);
         self.connection = ConnectionState::Disconnected { reason, diagnostics };
-        self.push_notification(
-            NotifyLevel::Error,
-            "Backend disconnected — in-flight outcome unknown (read-only; transcript remains copyable)",
-        );
+        let base = "Backend disconnected — in-flight outcome unknown (read-only; transcript remains copyable)";
+        let message = match summary {
+            Some(detail) => format!("{base} · {detail}"),
+            None => base.to_string(),
+        };
+        self.push_notification(NotifyLevel::Error, message);
     }
 
     pub fn reduce_envelope(&mut self, env: WireEnvelope) -> Vec<StoreEffect> {
@@ -856,6 +859,18 @@ fn upsert_keyed<V>(list: &mut Vec<(String, V)>, key: String, value: Option<V>) {
     }
 }
 
+fn summarize_disconnect_diagnostics(diagnostics: &str) -> Option<String> {
+    let lines: Vec<&str> = diagnostics.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let picked = lines
+        .iter()
+        .copied()
+        .find(|l| l.contains("FATAL ERROR:") || l.contains("Error:") || l.contains("panic"))
+        .or_else(|| lines.last().copied())?;
+    let mut chars = picked.chars();
+    let truncated: String = chars.by_ref().take(160).collect();
+    Some(if chars.next().is_some() { format!("{truncated}…") } else { truncated })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1165,5 +1180,14 @@ mod tests {
         assert_eq!(store.doc.len(), 0);
         assert!(store.active_tools.is_empty());
         assert_eq!(store.active_run_id, None);
+    }
+
+    #[test]
+    fn mark_disconnected_surfaces_fatal_diagnostic_line() {
+        let mut store = AppStore::default();
+        let diag = "\n<--- Last few GCs --->\nFATAL ERROR: Reached heap limit Allocation failed\n 1: 0x123\n";
+        store.mark_disconnected("eof".into(), diag.into());
+        let last = store.notifications.back().expect("disconnect notification");
+        assert!(last.message.contains("FATAL ERROR: Reached heap limit Allocation failed"));
     }
 }

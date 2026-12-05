@@ -1088,10 +1088,10 @@ pub async fn run_tui(
                     rt.tty.pacer_mut().schedule(Instant::now());
                 }
                 IpcEvent::Disconnected { reason } => {
-                    let diag = rt
-                        .supervisor
-                        .as_ref()
-                        .map_or_else(String::new, BackendSupervisor::diagnostics_snapshot);
+                    let diag = match rt.supervisor.as_mut() {
+                        Some(sup) => sup.flush_diagnostics_snapshot(Duration::from_millis(80)).await,
+                        None => String::new(),
+                    };
                     rt.ipc = None;
                     rt.supervisor = None;
                     rt.pending_wake_envelopes.clear();
