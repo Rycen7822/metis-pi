@@ -205,8 +205,11 @@ pub(super) fn apply_btw_state(btw: &mut BtwPanel, state: &Value, theme: &Theme) 
             BtwAccess::ReadOnly
         };
     }
+    if let Some(busy) = bool_field(state, &["busy"]) {
+        btw.busy = busy;
+    }
     if let Some(status) = str_field(state, &["status"]) {
-        let busy = bool_field(state, &["busy"]).unwrap_or(false);
+        let busy = bool_field(state, &["busy"]).unwrap_or(btw.busy);
         let tools_hint = state
             .get("activeTools")
             .and_then(Value::as_array)
@@ -216,6 +219,12 @@ pub(super) fn apply_btw_state(btw: &mut BtwPanel, state: &Value, theme: &Theme) 
             (true, Some(tools)) => format!("{status} [{tools}]"),
             _ => status,
         };
+    }
+    if let Some(draft) = str_field(state, &["draft"])
+        && !draft.is_empty()
+        && btw.draft.text().trim().is_empty()
+    {
+        btw.draft.set_text(draft);
     }
     if state.get("thread").is_some() || state.get("pendingQuestion").is_some() {
         let mut rows = Vec::new();

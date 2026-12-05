@@ -757,6 +757,10 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
                         PendingControlOp::AuthLoginReply { provider },
                     ));
                 }
+                SelectorOutcome::Action(AuthLoginAction::CopyUrl(url)) => {
+                    cmds.push(AppCommand::CopyToClipboard(url));
+                    app.store.push_notification(NotifyLevel::Info, "Authorization URL copied to clipboard");
+                }
                 SelectorOutcome::Action(AuthLoginAction::SubmitOAuthCode { login_id, code }) => {
                     let provider = match &a.phase {
                         metis_tui_widgets::AuthLoginPhase::OAuth { provider, .. } => provider.clone(),

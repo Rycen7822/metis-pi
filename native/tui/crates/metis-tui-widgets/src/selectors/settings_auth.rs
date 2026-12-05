@@ -271,6 +271,7 @@ pub enum AuthLoginAction {
     SelectProvider { provider: String },
     SubmitApiKey { provider: String, api_key: String },
     SubmitOAuthCode { login_id: String, code: String },
+    CopyUrl(String),
     Cancel { login_id: Option<String> },
 }
 
@@ -377,7 +378,23 @@ impl AuthLoginModal {
     }
 
     pub fn modal_rect(&self, area: Rect) -> Rect {
-        centered_rect(area, area.width.min(78), area.height.min(11))
+        match &self.phase {
+            AuthLoginPhase::OAuth { auth_url, .. } => {
+                let width = area.width.min(92);
+                let inner_w = usize::from(width.saturating_sub(4)).max(1);
+                let url_rows = wrap_plain_chunks(auth_url, inner_w).len() as u16;
+                let height = (url_rows.saturating_add(6)).clamp(11, 18).min(area.height);
+                centered_rect(area, width, height)
+            }
+            AuthLoginPhase::DeviceCode { verification_url, .. } => {
+                let width = area.width.min(92);
+                let inner_w = usize::from(width.saturating_sub(4)).max(1);
+                let url_rows = wrap_plain_chunks(verification_url, inner_w).len() as u16;
+                let height = (url_rows.saturating_add(6)).clamp(11, 18).min(area.height);
+                centered_rect(area, width, height)
+            }
+            _ => centered_rect(area, area.width.min(78), area.height.min(11)),
+        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<AuthLoginAction> {
@@ -424,7 +441,10 @@ impl AuthLoginModal {
                     return SelectorOutcome::Handled;
                 }
             }
-            AuthLoginPhase::OAuth { login_id, manual_code, .. } => {
+            AuthLoginPhase::OAuth { login_id, auth_url, manual_code, .. } => {
+                if key.is_ctrl('y') {
+                    return SelectorOutcome::Action(AuthLoginAction::CopyUrl(auth_url.clone()));
+                }
                 if key.code == KeyCode::Enter && key.modifiers.is_empty() {
                     let code = manual_code.text().trim().to_string();
                     if code.is_empty() {
@@ -439,7 +459,12 @@ impl AuthLoginModal {
                     return SelectorOutcome::Handled;
                 }
             }
-            AuthLoginPhase::DeviceCode { .. } | AuthLoginPhase::Progress { .. } => {}
+            AuthLoginPhase::DeviceCode { verification_url, .. } => {
+                if key.is_ctrl('y') {
+                    return SelectorOutcome::Action(AuthLoginAction::CopyUrl(verification_url.clone()));
+                }
+            }
+            AuthLoginPhase::Progress { .. } => {}
         }
         SelectorOutcome::Ignored
     }
@@ -453,7 +478,12 @@ impl AuthLoginModal {
             AuthLoginPhase::DeviceCode { provider, .. } => format!("Device Login · {provider}"),
             AuthLoginPhase::Progress { provider, .. } => format!("Authenticating · {provider}"),
         };
-        let inner = draw_panel_box(buf, modal, &title, Some("Esc cancel"), theme);
+        let footer_hint = match &self.phase {
+            AuthLoginPhase::OAuth { .. } => "Ctrl+Y copy URL · Enter submit · Esc cancel",
+            AuthLoginPhase::DeviceCode { .. } => "Ctrl+Y copy URL · Esc cancel",
+            _ => "Esc cancel",
+        };
+        let inner = draw_panel_box(buf, modal, &title, Some(footer_hint), theme);
         if inner.is_empty() {
             return;
         }
@@ -496,21 +526,29 @@ impl AuthLoginModal {
             }
             AuthLoginPhase::OAuth { auth_url, instructions, manual_code, .. } => {
                 paint_clipped(buf, inner.x, inner.y, inner.width, instructions, dim);
-                if inner.height >= 2 {
-                    paint_clipped(buf, inner.x, inner.y + 1, inner.width, auth_url, accent);
+                let url_budget = usize::from(inner.height.saturating_sub(2));
+                let url_lines = wrap_plain_chunks(auth_url, usize::from(inner.width));
+                for (i, line) in url_lines.iter().take(url_budget).enumerate() {
+                    paint_clipped(buf, inner.x, inner.y + 1 + i as u16, inner.width, line, accent);
                 }
-                if inner.height >= 3 {
+                if inner.height >= 2 {
+                    let code_y = (inner.y + 1 + url_lines.len().min(url_budget) as u16)
+                        .min(inner.bottom().saturating_sub(1));
                     let code_line = format!("Code: {}", manual_code.display_text());
-                    paint_clipped(buf, inner.x, inner.y + 2, inner.width, &code_line, text_s);
+                    paint_clipped(buf, inner.x, code_y, inner.width, &code_line, text_s);
                 }
             }
             AuthLoginPhase::DeviceCode { user_code, verification_url, status, .. } => {
                 paint_clipped(buf, inner.x, inner.y, inner.width, &format!("Code: {user_code}"), accent);
-                if inner.height >= 2 {
-                    paint_clipped(buf, inner.x, inner.y + 1, inner.width, &format!("URL:  {verification_url}"), text_s);
+                let url_budget = usize::from(inner.height.saturating_sub(2));
+                let url_lines = wrap_plain_chunks(verification_url, usize::from(inner.width));
+                for (i, line) in url_lines.iter().take(url_budget).enumerate() {
+                    paint_clipped(buf, inner.x, inner.y + 1 + i as u16, inner.width, line, text_s);
                 }
-                if inner.height >= 3 {
-                    paint_clipped(buf, inner.x, inner.y + 2, inner.width, status, dim);
+                if inner.height >= 2 {
+                    let status_y = (inner.y + 1 + url_lines.len().min(url_budget) as u16)
+                        .min(inner.bottom().saturating_sub(1));
+                    paint_clipped(buf, inner.x, status_y, inner.width, status, dim);
                 }
             }
             AuthLoginPhase::Progress { message, .. } => {
@@ -589,4 +627,29 @@ impl LogoutSelector {
             );
         }
     }
+}
+
+fn wrap_plain_chunks(text: &str, width: usize) -> Vec<String> {
+    let max_cols = width.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut col = 0usize;
+    for ch in text.chars() {
+        if ch == '\n' {
+            lines.push(std::mem::take(&mut current));
+            col = 0;
+            continue;
+        }
+        let w = metis_tui_render::display_width(&ch.to_string()).max(1);
+        if col + w > max_cols && !current.is_empty() {
+            lines.push(std::mem::take(&mut current));
+            col = 0;
+        }
+        current.push(ch);
+        col += w;
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
 }

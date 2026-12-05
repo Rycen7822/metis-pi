@@ -52,6 +52,7 @@ enum BtwHit {
 pub struct BtwPanel {
     pub access: BtwAccess,
     pub status: String,
+    pub busy: bool,
     pub rows: Vec<StyledRow>,
     pub scroll: usize,
     pub draft: TextField,
@@ -72,6 +73,7 @@ impl BtwPanel {
         Self {
             access: BtwAccess::ReadOnly,
             status: "idle".to_string(),
+            busy: false,
             rows: Vec::new(),
             scroll: 0,
             draft: TextField::single_line(),
@@ -121,6 +123,9 @@ impl BtwPanel {
                     return SelectorOutcome::Handled;
                 }
                 KeyCode::Enter => {
+                    if self.busy {
+                        return SelectorOutcome::Handled;
+                    }
                     let prompt = self.draft.text().trim().to_string();
                     if prompt.is_empty() {
                         return SelectorOutcome::Handled;

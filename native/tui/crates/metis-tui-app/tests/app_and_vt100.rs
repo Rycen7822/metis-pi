@@ -4568,4 +4568,83 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
     img_pref_app.store.doc.set_show_images(true);
     let (_, ansi_shown) = img_pref_app.render_ansi(None, 100, 30, &emitter);
     assert!(ansi_shown.contains("\x1b_G"), "re-enabling showImages must invalidate cache and emit Kitty graphics");
+
+    let mut oauth_app = ready_app();
+    let long_oauth_url = format!(
+        "https://auth.example.com/oauth/authorize?client_id=abc&state={}&code_challenge=TAIL_CHALLENGE_END",
+        "x".repeat(120)
+    );
+    oauth_app.modals.open_selector(ActiveSelector::AuthLogin(
+        metis_tui_widgets::AuthLoginModal::oauth("openai-codex", "lid-1", long_oauth_url.clone(), "Open URL:"),
+    ));
+    let (oauth_buf, _) = oauth_app.render_ansi(None, 100, 24, &emitter);
+    let oauth_text: String = (0..24)
+        .map(|y| (0..100).map(|x| oauth_buf.get(x, y).map_or(" ", |c| c.grapheme.as_str())).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        oauth_text.contains("TAIL_CHALLENGE_END"),
+        "OAuth login modal must wrap and display the complete authorization URL; rendered=\n{oauth_text}"
+    );
+    let copy_cmds = oauth_app.handle_key_sequence("\x19", ctx, now);
+    assert!(
+        copy_cmds.iter().any(|c| matches!(c, AppCommand::CopyToClipboard(u) if u == &long_oauth_url)),
+        "Ctrl+Y in OAuth modal must copy the complete authorization URL"
+    );
+
+    let mut btw_busy_app = ready_app();
+    let _ = btw_busy_app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(10),
+        Message::ViewOpen(ViewOpenPayload {
+            view_id: "btw".into(),
+            kind: NativeViewKind::Btw,
+            title: "BTW".into(),
+            generation: 1,
+            state: json!({ "busy": true, "status": "streaming", "thread": [] }),
+        }),
+    ));
+    for ch in "keep my draft".chars() {
+        let _ = btw_busy_app.handle_key_sequence(&ch.to_string(), ctx, now);
+    }
+    let busy_submit = btw_busy_app.handle_key_sequence("\r", ctx, now);
+    assert!(busy_submit.is_empty(), "submitting while BTW is busy must not send prompt");
+    let active_btw = btw_busy_app.modals.overlays.iter().find(|o| o.view_id == "btw").expect("btw overlay");
+    let ActiveMetisPanel::Btw(btw) = &active_btw.panel else {
+        panic!("expected btw panel");
+    };
+    assert_eq!(btw.draft.text(), "keep my draft", "submitting while BTW is busy must retain the draft");
+    let _ = btw_busy_app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(11),
+        Message::ViewStatePatch(ViewStatePatchPayload {
+            view_id: "btw".into(),
+            generation: 1,
+            patch: json!({ "busy": false, "status": "idle", "draft": "restored from host" }),
+        }),
+    ));
+    let active_btw2 = btw_busy_app.modals.overlays.iter().find(|o| o.view_id == "btw").expect("btw overlay");
+    let ActiveMetisPanel::Btw(btw2) = &active_btw2.panel else {
+        panic!("expected btw panel");
+    };
+    assert_eq!(btw2.draft.text(), "keep my draft", "host draft must not clobber existing local draft edits");
+    let _ = btw_busy_app.handle_key_sequence("\r", ctx, now);
+    let _ = btw_busy_app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(12),
+        Message::ViewStatePatch(ViewStatePatchPayload {
+            view_id: "btw".into(),
+            generation: 1,
+            patch: json!({ "busy": true, "status": "streaming", "draft": "restored from host" }),
+        }),
+    ));
+    let active_btw3 = btw_busy_app.modals.overlays.iter().find(|o| o.view_id == "btw").expect("btw overlay");
+    let ActiveMetisPanel::Btw(btw3) = &active_btw3.panel else {
+        panic!("expected btw panel");
+    };
+    assert_eq!(
+        btw3.draft.text(),
+        "restored from host",
+        "rejected draft returned by BtwBridge must restore when local draft was cleared"
+    );
 }

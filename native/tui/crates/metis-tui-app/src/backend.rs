@@ -370,7 +370,8 @@ impl BackendSupervisor {
                 }
                 let term_deadline = Instant::now() + Duration::from_millis(400);
                 while Instant::now() < term_deadline {
-                    if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    let _ = self.child.try_wait();
+                    if !unix_pgid_alive(pgid) {
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(20)).await;
@@ -379,6 +380,7 @@ impl BackendSupervisor {
                 unsafe {
                     let _ = libc::kill(-pgid, libc::SIGKILL);
                 }
+                let _ = self.child.try_wait();
                 return;
             }
         }
@@ -392,15 +394,27 @@ impl Drop for BackendSupervisor {
         #[cfg(unix)]
         if let Some(pgid) = self.child_pgid
             && pgid > 0
-            && matches!(self.child.try_wait(), Ok(None))
         {
-            // SAFETY: best-effort cleanup of the host's isolated process group on abrupt drop.
-            unsafe {
-                let _ = libc::kill(-pgid, libc::SIGTERM);
+            let _ = self.child.try_wait();
+            if unix_pgid_alive(pgid) {
+                // SAFETY: best-effort cleanup of the host's isolated process group on abrupt drop.
+                unsafe {
+                    let _ = libc::kill(-pgid, libc::SIGTERM);
+                }
             }
         }
         self.endpoint.cleanup();
     }
+}
+
+#[cfg(unix)]
+fn unix_pgid_alive(pgid: i32) -> bool {
+    // SAFETY: `kill(-pgid, 0)` only probes process-group existence without delivering a signal.
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
 }
 
 fn spawn_diag_drain<R>(mut reader: R, ring: DiagRingBuffer) -> tokio::task::JoinHandle<()>
@@ -566,5 +580,47 @@ mod tests {
         ring.push(b"tail-marker");
         assert!(ring.snapshot_utf8().ends_with("tail-marker"));
         assert_eq!(ring.len(), 256);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_force_terminate_escalates_sigterm_ignoring_descendant_after_leader_exits() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("sh -c 'trap \"\" TERM; sleep 30' & child=$!; trap 'exit 0' TERM; while true; do sleep 0.1; done")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // SAFETY: `setsid()` is async-signal-safe and isolates the test process group.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().expect("spawn test process group");
+        let pgid = child.id().expect("child pid") as i32;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(unix_pgid_alive(pgid), "test process group must be alive before force_terminate");
+
+        let mut sup = BackendSupervisor {
+            child,
+            stdin_lease: None,
+            child_pgid: Some(pgid),
+            endpoint: IpcEndpoint::Unix(std::env::temp_dir().join(format!("metis-pgid-test-{pgid}.sock"))),
+            diagnostics: DiagRingBuffer::new(256),
+            shutdown_timeout: DEFAULT_SHUTDOWN_TIMEOUT,
+            diag_drains: Vec::new(),
+            #[cfg(windows)]
+            _win_job: None,
+        };
+        sup.force_terminate().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !unix_pgid_alive(pgid),
+            "force_terminate must escalate to SIGKILL for SIGTERM-ignoring descendants after leader exits"
+        );
     }
 }
