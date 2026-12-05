@@ -9,13 +9,18 @@ import { type AssistantMessage, type ThinkingLevel as AiThinkingLevel } from "@e
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { OverlayHandle } from "@earendil-works/pi-tui";
 import { readHistoryEntries } from "../session-history.ts";
-import { detectColorLevel } from "../presentation/palette.ts";
-import { createTranscriptSurface } from "../appearance/transcript/surface.ts";
 import { requestEmbeddedTranscript } from "../appearance/transcript/embedded.ts";
 import { btwTools, loadBtwAccessGuard, type BtwAccess } from "./access.ts";
-import { BtwOverlay, type BtwSessionView } from "./view.ts";
-import { embeddedHost } from "../appearance/transcript/embedded-host.ts";
+import type { BtwOverlay, BtwSessionView } from "./view.ts";
 import { hasMetisHostSDK } from "../pi-sdk/host.ts";
+import {
+	BTW_BRIDGE_ID,
+	BtwBridge,
+	type BtwSideSession,
+	type BtwSideSessionEvent,
+	type BtwThreadItem,
+} from "../tui-host/metis-bridges/btw.ts";
+import { ensureNativeBridge as ensureRegisteredBridge, isNativeUiMode } from "../tui-host/metis-bridges/native-hook.ts";
 
 const BTW_ENTRY_TYPE = "btw-thread-entry";
 const BTW_RESET_TYPE = "btw-thread-reset";
@@ -175,6 +180,88 @@ export default function (pi: ExtensionAPI) {
 	let access: BtwAccess = "read";
 	let sideGeneration = 0;
 	let changingAccess = false;
+	let nativeBridge: BtwBridge | undefined;
+
+	function ensureNativeBridge(ctx: ExtensionContext): BtwBridge {
+		const bridge =
+			ensureRegisteredBridge(ctx.ui, BTW_BRIDGE_ID, () => nativeBridge ?? new BtwBridge()) ??
+			(nativeBridge ??= new BtwBridge());
+		nativeBridge = bridge;
+		bridge.setBackend({
+			getModelLabel: () => (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
+			appendEntry: (type, data) => pi.appendEntry(type, data),
+			summarizeThread: (items) =>
+				summarizeThread(
+					ctx,
+					items.map((item) => ({
+						question: item.question,
+						answer: item.answer,
+						timestamp: item.timestamp,
+						provider: item.provider,
+						model: item.model,
+						thinkingLevel: (item.thinkingLevel || "off") as SessionThinkingLevel,
+						...(item.error ? { error: item.error } : {}),
+					})),
+				),
+			sendHandoffMessage: (message) => {
+				if (ctx.isIdle()) pi.sendUserMessage(message);
+				else pi.sendUserMessage(message, { deliverAs: "followUp" });
+			},
+			createSideSession: async ({ getAccess, seedThread }) => {
+				const selected = ctx.model;
+				if (!selected) return null;
+				const guarded = await loadBtwAccessGuard(ctx.cwd, getAccess);
+				const resources = createBtwResourceLoader(ctx);
+				resources.getExtensions = () => guarded;
+				const model = ctx.model;
+				if (!model) return null;
+				const sessionManager = SessionManager.inMemory(ctx.cwd);
+				const seededDetails: BtwDetails[] = seedThread.map((item) => ({
+					question: item.question,
+					answer: item.answer,
+					timestamp: item.timestamp,
+					provider: item.provider,
+					model: item.model,
+					thinkingLevel: (item.thinkingLevel || "off") as SessionThinkingLevel,
+				}));
+				for (const message of convertToLlm(buildSeedMessages(ctx, seededDetails))) {
+					sessionManager.appendMessage(message);
+				}
+				const { session } = await createAgentSession({
+					cwd: ctx.cwd,
+					sessionManager,
+					model,
+					modelRuntime: parentModelRuntime(ctx),
+					thinkingLevel: pi.getThinkingLevel() as SessionThinkingLevel,
+					tools: btwTools("write"),
+					resourceLoader: resources,
+				});
+				session.setActiveToolsByName(btwTools(getAccess()));
+				const adapter: BtwSideSession = {
+					sessionId: session.sessionManager.getSessionId(),
+					get model() {
+						return session.model
+							? { provider: session.model.provider, id: session.model.id, api: session.model.api }
+							: undefined;
+					},
+					get thinkingLevel() {
+						return session.thinkingLevel;
+					},
+					get isStreaming() {
+						return session.isStreaming;
+					},
+					prompt: (text, opts) => session.prompt(text, opts as Parameters<AgentSession["prompt"]>[1]),
+					abort: () => session.abort(),
+					setActiveToolsByName: (names) => session.setActiveToolsByName(names),
+					subscribe: (listener) =>
+						session.subscribe((event) => listener(event as unknown as BtwSideSessionEvent)),
+					dispose: () => session.dispose(),
+				};
+				return adapter;
+			},
+		});
+		return bridge;
+	}
 
 	async function toggleAccess(ctx: ExtensionContext): Promise<void> {
 		if (changingAccess) return;
@@ -294,6 +381,19 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		syncOverlay();
+		if (isNativeUiMode(ctx)) {
+			const bridge = ensureNativeBridge(ctx);
+			const items: BtwThreadItem[] = thread.map((item) => ({
+				question: item.question,
+				answer: item.answer,
+				timestamp: item.timestamp,
+				provider: item.provider,
+				model: item.model,
+				thinkingLevel: item.thinkingLevel,
+				...(item.error ? { error: item.error } : {}),
+			}));
+			bridge.restoreThread(items);
+		}
 	}
 
 	async function ensureSideSession(ctx: ExtensionCommandContext): Promise<SideSessionRuntime | null> {
@@ -333,6 +433,10 @@ export default function (pi: ExtensionAPI) {
 			return null;
 		}
 		session.setActiveToolsByName(btwTools(access));
+		const [{ createTranscriptSurface }, { detectColorLevel }] = await Promise.all([
+			import("../appearance/transcript/surface.ts"),
+			import("../presentation/palette.ts"),
+		]);
 		const surface = presentation?.surface ?? createTranscriptSurface(detectColorLevel(), sourceInfoFor);
 		const messages = threadMessages(ctx, thread);
 		const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
@@ -359,6 +463,14 @@ export default function (pi: ExtensionAPI) {
 
 	async function ensureOverlay(ctx: ExtensionCommandContext): Promise<void> {
 		if (!ctx.hasUI) return;
+		if (isNativeUiMode(ctx)) {
+			await ensureNativeBridge(ctx).open();
+			return;
+		}
+		const [{ embeddedHost }, { BtwOverlay: BtwOverlayClass }] = await Promise.all([
+			import("../appearance/transcript/embedded-host.ts"),
+			import("./view.ts"),
+		]);
 		embeddedHost();
 		const side = ctx.model ? await ensureSideSession(ctx) : undefined;
 		if (overlayRuntime?.handle) {
@@ -373,7 +485,7 @@ export default function (pi: ExtensionAPI) {
 		void ctx.ui.custom<void>(
 			(tui, theme, keybindings, done) => {
 				runtime.finish = done;
-				const view = new BtwOverlay({
+				const view = new BtwOverlayClass({
 					tui, theme, keybindings, presentation: side?.presentation,
 					settings: side?.session.settingsManager ?? SettingsManager.create(ctx.cwd),
 					getStatus: () => overlayStatus, getAccess: () => access,
@@ -571,6 +683,28 @@ export default function (pi: ExtensionAPI) {
 		description: "Open a simple BTW side-chat popover. `/btw <text>` asks immediately, `/btw` opens the side thread.",
 		handler: async (args, ctx) => {
 			const question = args.trim();
+			if (isNativeUiMode(ctx)) {
+				const bridge = ensureNativeBridge(ctx);
+				if (!question) {
+					const hasHistory = bridge.getState().thread.length > 0;
+					if (hasHistory && ctx.hasUI) {
+						const choice = await ctx.ui.select("BTW side chat:", [
+							"Continue previous conversation",
+							"Start fresh",
+						]);
+						if (choice === "Continue previous conversation") {
+							await bridge.open();
+						} else if (choice === "Start fresh") {
+							await bridge.open({ reset: true });
+						}
+					} else {
+						await bridge.open({ reset: true });
+					}
+					return;
+				}
+				await bridge.open({ question });
+				return;
+			}
 
 			if (!question) {
 				if (thread.length > 0 && ctx.hasUI) {
@@ -609,6 +743,8 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
+		await nativeBridge?.close({ reason: "session_shutdown" });
+		nativeBridge = undefined;
 		await disposeSideSession();
 		dismissOverlay();
 	});

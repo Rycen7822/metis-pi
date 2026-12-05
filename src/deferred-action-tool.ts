@@ -1,9 +1,18 @@
+import { createRequire } from "node:module";
 import { validateToolArguments, type JsonObject } from "@earendil-works/pi-ai";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { isPlaceholderAction } from "./lazy-extension.ts";
-import { toolCall, toolResultBody } from "./presentation/components/tool-layout.ts";
 import { safeText } from "./presentation/terminal-text.ts";
 import { Type } from "typebox";
+
+let cachedToolLayout: Pick<typeof import("./presentation/components/tool-layout.ts"), "toolCall" | "toolResultBody"> | undefined;
+function loadToolLayoutSync() {
+  if (!cachedToolLayout) {
+    const req = typeof require === "function" ? require : createRequire(import.meta.url);
+    cachedToolLayout = req("./presentation/components/tool-layout.ts");
+  }
+  return cachedToolLayout!;
+}
 
 export type ActionTool = ToolDefinition<any, any>;
 
@@ -179,6 +188,7 @@ export function createDeferredActionTool(
     renderCall(input, theme, ctx) {
       const definition = actions.get(input.action);
       if (definition?.renderCall) return definition.renderCall(input.params ?? {}, theme, ctx);
+      const { toolCall } = loadToolLayoutSync();
       return toolCall(theme.fg("toolTitle", safeText(`${name} ${input.action ?? ""}`)),
         input.target ? [theme.fg("accent", safeText(input.target))] : [], theme, ctx);
     },
@@ -190,6 +200,7 @@ export function createDeferredActionTool(
       const text = action === "describe" && !options.expanded
         ? `${name}: ${target} parameters`
         : result.content.filter(item => item.type === "text").map(item => item.text).join("\n");
+      const { toolResultBody } = loadToolLayoutSync();
       return toolResultBody(theme.fg(ctx?.isError ? "error" : "toolOutput", safeText(text)), theme);
     },
   };

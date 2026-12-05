@@ -1,8 +1,62 @@
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export type LazyHandler = (...args: unknown[]) => unknown;
 export type CapturedCommand = { handler: (args: string, ctx: unknown) => Promise<void> | void };
 export type CapturedShortcut = { handler: (ctx: unknown) => Promise<void> | void };
+
+export function loadHostPackageSync<T>(
+  metaUrl: string,
+  specifier: string,
+  hostRequire?: (id: string) => unknown,
+): T {
+  const req = createRequire(metaUrl);
+  try {
+    return req(specifier) as T;
+  } catch (error) {
+    const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+    if (code === "ERR_PACKAGE_PATH_NOT_EXPORTED") {
+      try {
+        return req(fileURLToPath(import.meta.resolve(specifier))) as T;
+      } catch (resolveErr) {
+        const resolveCode =
+          resolveErr && typeof resolveErr === "object" ? (resolveErr as { code?: unknown }).code : undefined;
+        if (hostRequire && (resolveCode === "ERR_MODULE_NOT_FOUND" || resolveCode === "MODULE_NOT_FOUND")) {
+          return hostRequire(specifier) as T;
+        }
+        throw resolveErr;
+      }
+    }
+    if (hostRequire && code === "MODULE_NOT_FOUND") {
+      return hostRequire(specifier) as T;
+    }
+    throw error;
+  }
+}
+
+export function lazyRequireSync<T>(
+  metaUrl: string,
+  specifier: string,
+  hostRequire?: (id: string) => unknown,
+): () => T {
+  let cached: T | undefined;
+  return () => {
+    if (cached !== undefined) return cached;
+    if (hostRequire) {
+      try {
+        cached = hostRequire(specifier) as T;
+        return cached;
+      } catch (error) {
+        if (!error || typeof error !== "object" || (error as { code?: unknown }).code !== "MODULE_NOT_FOUND") {
+          throw error;
+        }
+      }
+    }
+    cached = createRequire(metaUrl)(specifier) as T;
+    return cached;
+  };
+}
 
 /** Cache a dynamic import promise and clear it on rejection so subsequent calls can retry. */
 export function lazyModule<T>(load: () => Promise<T>): () => Promise<T> {
@@ -24,7 +78,7 @@ export function createEventProxy(
   overrides: Record<PropertyKey, unknown> = {},
 ): {
   pi: ExtensionAPI;
-  run: (eventName: string, event: unknown, ctx: unknown) => Promise<unknown>;
+  run: (eventName: string, event: unknown, ctx: unknown) => unknown;
   runSync: (eventName: string, event: unknown, ctx: unknown) => void;
 } {
   const handlers = new Map<string, LazyHandler[]>();
@@ -52,10 +106,22 @@ export function createEventProxy(
   });
   return {
     pi: proxyPi,
-    async run(eventName: string, event: unknown, ctx: unknown): Promise<unknown> {
+    run(eventName: string, event: unknown, ctx: unknown): unknown {
+      const list = handlers.get(eventName) ?? [];
       let result: unknown;
-      for (const handler of handlers.get(eventName) ?? []) {
-        result = (await handler(event, ctx)) ?? result;
+      for (let i = 0; i < list.length; i++) {
+        const value = list[i]!(event, ctx);
+        if (isThenable(value)) {
+          return (async () => {
+            let asyncResult = (await value) ?? result;
+            for (let j = i + 1; j < list.length; j++) {
+              const next = list[j]!(event, ctx);
+              asyncResult = (isThenable(next) ? await next : next) ?? asyncResult;
+            }
+            return asyncResult;
+          })();
+        }
+        if (value !== undefined) result = value;
       }
       return result;
     },
@@ -65,6 +131,10 @@ export function createEventProxy(
       }
     },
   };
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (typeof value === "object" || typeof value === "function") && value !== null && typeof (value as PromiseLike<unknown>).then === "function";
 }
 
 const PLACEHOLDER_ACTION = Symbol.for("metis.placeholderAction");

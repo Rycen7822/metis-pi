@@ -5,11 +5,11 @@ import { fileURLToPath } from "node:url";
 
 export const sdkVersion = "1.8.0";
 export const sdkUpstreamCommit = "867444aa64f64a5dd69efe74a620530fa5fd37ea";
-export const sdkPatchCount = 29;
+export const sdkPatchCount = 32;
 /** Shipped payloads in SDK build dependency order. */
 export const sdkPackages = ["ai", "tui", "codemode", "coding-agent"];
 export const sdkRuntimePackages = [...sdkPackages, "agent-core", "mcp", "schema", "telemetry"];
-export const sdkFiles = ["coding-agent/docs/codemode.md"];
+export const sdkFiles = ["coding-agent/docs/codemode.md", "coding-agent/package.json"];
 export const sdkPackageDir = (root, name) => join(root, "node_modules", "@earendil-works", `pi-${name}`);
 export const digest = value => createHash("sha256").update(value).digest("hex");
 const hex = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);

@@ -4,13 +4,19 @@ import { runWithProxy } from "./proxy-transport.ts";
 // Local changes retain OpenAI / OpenAI Codex provider compatibility. See METIS.md.
 
 import type { AgentToolResult, ExtensionAPI, ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { Box, Text, truncateToWidth, type KeyId } from "@earendil-works/pi-tui";
-import { toolCall, toolGutter } from "../presentation/components/tool-layout.ts";
+import type { KeyId } from "@earendil-works/pi-tui";
 import { safeText } from "../presentation/terminal-text.ts";
 import { Type, type TSchema } from "typebox";
 import { webPreferencesPath } from "./config.ts";
 import type { ExtractedContent } from "./content.ts";
-import { renderFetchCall, renderFetchResult, renderSearchErrorPlan } from "./pi-tool-rendering.ts";
+import {
+	configureWebToolRenderLoaders,
+	loadWebPiTuiSync,
+	loadWebToolLayoutSync,
+	renderFetchCall,
+	renderFetchResult,
+	renderSearchErrorPlan,
+} from "./pi-tool-rendering.ts";
 import { answerFromPage } from "./page-query.ts";
 import { rewriteSearchQuery } from "./query-rewrite.ts";
 import { clearCloneCache, releaseClonesUnusedSince, touchClones } from "./github-extract.ts";
@@ -203,28 +209,32 @@ interface PendingCurate {
 }
 
 function updateWidget(ctx: ExtensionContext): void {
-	const theme = ctx.ui.theme;
+	const theme = ctx.ui.theme as ExtensionTheme | undefined;
+	const fg = (role: Parameters<ExtensionTheme["fg"]>[0], text: string) => (theme ? theme.fg(role, text) : text);
+	const clip = theme
+		? (text: string, width: number) => loadWebPiTuiSync().truncateToWidth(text, width, "")
+		: (text: string, width: number) => (text.length > width ? text.slice(0, width) : text);
 	const entries = activityMonitor.getEntries();
 	const lines: string[] = [];
 
-	lines.push(theme.fg("accent", "─── Web Search Activity " + "─".repeat(36)));
+	lines.push(fg("accent", "─── Web Search Activity " + "─".repeat(36)));
 
 	if (entries.length === 0) {
-		lines.push(theme.fg("muted", "  No activity yet"));
+		lines.push(fg("muted", "  No activity yet"));
 	} else {
 		for (const e of entries) {
-			lines.push("  " + formatEntryLine(e, theme));
+			lines.push("  " + formatEntryLine(e, fg, clip));
 		}
 	}
 
-	lines.push(theme.fg("accent", "─".repeat(60)));
+	lines.push(fg("accent", "─".repeat(60)));
 
 	const rateInfo = activityMonitor.getRateLimitInfo();
 	const resetMs = rateInfo.oldestTimestamp ? Math.max(0, rateInfo.oldestTimestamp + rateInfo.windowMs - Date.now()) : 0;
 	const resetSec = Math.ceil(resetMs / 1000);
 	lines.push(
-		theme.fg("muted", `Rate: ${rateInfo.used}/${rateInfo.max}`) +
-			(resetMs > 0 ? theme.fg("dim", ` (resets in ${resetSec}s)`) : ""),
+		fg("muted", `Rate: ${rateInfo.used}/${rateInfo.max}`) +
+			(resetMs > 0 ? fg("dim", ` (resets in ${resetSec}s)`) : ""),
 	);
 
 	ctx.ui.setWidget("web-activity", lines);
@@ -232,13 +242,14 @@ function updateWidget(ctx: ExtensionContext): void {
 
 function formatEntryLine(
 	entry: ActivityEntry,
-	theme: ExtensionTheme,
+	fg: (role: Parameters<ExtensionTheme["fg"]>[0], text: string) => string,
+	clip: (text: string, width: number) => string,
 ): string {
 	const typeStr = entry.type === "api" ? "API" : "GET";
 	const target =
 		entry.type === "api"
-			? `"${truncateToWidth(entry.query || "", 28, "")}"`
-			: truncateToWidth(entry.url?.replace(/^https?:\/\//, "") || "", 30, "");
+			? `"${clip(entry.query || "", 28)}"`
+			: clip(entry.url?.replace(/^https?:\/\//, "") || "", 30);
 
 	const duration = entry.endTime
 		? `${((entry.endTime - entry.startTime) / 1000).toFixed(1)}s`
@@ -248,16 +259,16 @@ function formatEntryLine(
 	let indicator: string;
 	if (entry.error) {
 		statusStr = "err";
-		indicator = theme.fg("error", "✗");
+		indicator = fg("error", "✗");
 	} else if (entry.status === null) {
 		statusStr = "...";
-		indicator = theme.fg("warning", "⋯");
+		indicator = fg("warning", "⋯");
 	} else if (entry.status === 0) {
 		statusStr = "abort";
-		indicator = theme.fg("muted", "○");
+		indicator = fg("muted", "○");
 	} else {
 		statusStr = String(entry.status);
-		indicator = entry.status >= 200 && entry.status < 300 ? theme.fg("success", "✓") : theme.fg("error", "✗");
+		indicator = entry.status >= 200 && entry.status < 300 ? fg("success", "✓") : fg("error", "✗");
 	}
 
 	return `${typeStr.padEnd(4)} ${target.padEnd(32)} ${statusStr.padStart(5)} ${duration.padStart(5)} ${indicator}`;
@@ -272,7 +283,10 @@ export default function (pi: ExtensionAPI, options: {
 	registerTool?: <T extends TSchema, D = unknown>(action: string, tool: ToolDefinition<T, D>) => void;
 	toolName?: string;
 	formatStoredContentCall?: (args: string) => string;
+	loadPiTui?: () => typeof import("@earendil-works/pi-tui");
+	loadToolLayout?: () => typeof import("../presentation/components/tool-layout.ts");
 } = {}) {
+	configureWebToolRenderLoaders(options);
 	let widgetVisible = false;
 	let widgetUnsubscribe: (() => void) | null = null;
 	const pendingCurates = new Map<string, PendingCurate>();
@@ -321,7 +335,7 @@ export default function (pi: ExtensionAPI, options: {
 	const registerTool = <T extends TSchema, D = unknown>(action: string, tool: ToolDefinition<T, D>) => {
 		const render = tool.renderResult;
 		if (render) tool.renderResult = (result, options, theme, context) =>
-			toolGutter(render(result, options, theme, context), theme);
+			loadWebToolLayoutSync().toolGutter(render(result, options, theme, context), theme);
 		tool.renderShell = "self";
 		if (options.registerTool) options.registerTool(action, tool);
 		else pi.registerTool(tool);
@@ -1090,6 +1104,7 @@ export default function (pi: ExtensionAPI, options: {
 		},
 
 		renderCall(args, theme, context) {
+			const { toolCall } = loadWebToolLayoutSync();
 			const input = args as { query?: unknown; queries?: unknown };
 			const rawQueryList: unknown[] = Array.isArray(input.queries)
 				? input.queries
@@ -1105,6 +1120,7 @@ export default function (pi: ExtensionAPI, options: {
 		},
 
 		renderResult(result, { expanded, isPartial }, theme) {
+			const { Box, Text } = loadWebPiTuiSync();
 			type QueryDetail = {
 				query: string;
 				provider: string | null;
@@ -1355,10 +1371,12 @@ export default function (pi: ExtensionAPI, options: {
 			return markToolError(await core.sourceCheck(params, signal, { extensionContext: ctx }));
 		},
 		renderCall(args, theme, context) {
+			const { toolCall } = loadWebToolLayoutSync();
 			const claim = typeof args.claim === "string" ? safeText(args.claim) : "";
 			return toolCall(theme.fg("toolTitle", theme.bold("source_check")), claim ? [theme.fg("accent", claim)] : [], theme, context);
 		},
 		renderResult(result, _options, theme, context) {
+			const { Text } = loadWebPiTuiSync();
 			const text = result.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n");
 			return new Text(theme.fg(context?.isError ? "error" : "toolOutput", safeText(text)), 0, 0);
 		},
@@ -1465,10 +1483,11 @@ export default function (pi: ExtensionAPI, options: {
 				target += `${target ? " · " : ""}find ${queries.length}`;
 			}
 			const label = target || (typeof responseId === "string" ? responseId.slice(0, 8) : "(waiting for responseId)");
-			return toolCall(theme.fg("toolTitle", theme.bold("get_content")), [theme.fg("accent", label)], theme, context);
+			return loadWebToolLayoutSync().toolCall(theme.fg("toolTitle", theme.bold("get_content")), [theme.fg("accent", label)], theme, context);
 		},
 
 		renderResult(result, { expanded }, theme) {
+			const { Text } = loadWebPiTuiSync();
 			const details = result.details as {
 				error?: string;
 				query?: string;

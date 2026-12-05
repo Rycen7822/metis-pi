@@ -2,6 +2,13 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext, type ToolDefinit
 import { mcpEnabled, mcpNamespace, readMcpConfiguration, type McpConfiguration } from "../src/mcp/config.ts";
 import type { McpServerSession } from "../src/mcp/session.ts";
 import { commandChoices } from "../src/command-completions.ts";
+import {
+  MCP_BRIDGE_ID,
+  McpPanelBridge,
+  type McpServerConnectionStatus,
+  type McpServerPanelItem,
+} from "../src/tui-host/metis-bridges/mcp-panel.ts";
+import { ensureNativeBridge, isNativeUiMode } from "../src/tui-host/metis-bridges/native-hook.ts";
 
 export default function mcp(pi: ExtensionAPI) {
   const agentDir = getAgentDir();
@@ -20,8 +27,134 @@ export default function mcp(pi: ExtensionAPI) {
   let generation = 0,
     trusted = false;
   let config: McpConfiguration | undefined;
+  const enabledOverrides = new Map<string, boolean>();
   const warnings = new Set<string>();
   let runtime: Awaited<ReturnType<typeof load>>;
+  let nativeMcpBridge: McpPanelBridge | undefined;
+
+  function toPanelStatus(server: McpServerSession): McpServerConnectionStatus {
+    const raw = String(server.state);
+    if (raw === "connected" || raw === "ready") return "connected";
+    if (raw === "connecting" || raw === "discovering") return "connecting";
+    if (raw === "auth-required" || raw === "auth_required") return "auth_required";
+    if (raw === "error" || raw === "failed" || server.error) return "error";
+    return "disconnected";
+  }
+
+  function isServerEnabled(entry: McpConfiguration["servers"][number]): boolean {
+    const override = enabledOverrides.get(entry.name);
+    return override !== undefined ? override : entry.config.enabled !== false;
+  }
+
+  function listPanelServers(): McpServerPanelItem[] {
+    if (config?.servers.length) {
+      return config.servers.map((entry) => {
+        const active = servers.get(entry.name);
+        const enabled = isServerEnabled(entry);
+        return {
+          name: entry.name,
+          transport: "url" in entry.config ? "http" : "stdio",
+          status: !enabled ? "disabled" : active ? toPanelStatus(active) : "disconnected",
+          enabled,
+          toolsCount: active ? active.catalog.tools.length : 0,
+          cached: active?.cached ?? false,
+          ...(active?.error ? { error: active.error } : {}),
+          supportsAuth: "url" in entry.config,
+        };
+      });
+    }
+    return [...servers.values()].map((server) => ({
+      name: server.entry.name,
+      transport: "url" in server.entry.config ? "http" : "stdio",
+      status: toPanelStatus(server),
+      enabled: server.entry.config.enabled !== false,
+      toolsCount: server.catalog.tools.length,
+      cached: server.cached,
+      ...(server.error ? { error: server.error } : {}),
+      supportsAuth: "url" in server.entry.config,
+    }));
+  }
+
+  async function toggleServer(serverName: string, enabled: boolean): Promise<void> {
+    const entry = config?.servers.find((item) => item.name === serverName);
+    enabledOverrides.set(serverName, enabled);
+    if (!enabled) {
+      const existing = servers.get(serverName);
+      servers.delete(serverName);
+      ready.delete(serverName);
+      sync();
+      if (existing) await existing.shutdown().catch(() => {});
+      return;
+    }
+    if (!entry || !config?.policy.enabled || servers.has(serverName)) {
+      sync();
+      return;
+    }
+    runtime ??= await load();
+    const epoch = generation;
+    const cache = new runtime.CatalogCache(agentDir);
+    const activeEntry = { ...entry, config: { ...entry.config, enabled: true } };
+    const server = new runtime.McpServerSession(
+      activeEntry,
+      current.cwd,
+      agentDir,
+      config.policy,
+      cache,
+      () => current,
+      () => {
+        if (generation === epoch && servers.get(entry.name) === server) sync();
+      },
+    );
+    servers.set(entry.name, server);
+    const { promise, resolve: done } = Promise.withResolvers<void>();
+    ready.set(entry.name, promise);
+    sync();
+    try {
+      const restored = await server.restore().catch(() => false);
+      if (!restored && !server.closed && generation === epoch) {
+        await server.discover(true).catch(() => {});
+      }
+    } finally {
+      done();
+      if (generation === epoch && servers.get(entry.name) === server) sync();
+    }
+  }
+
+  function ensureNativeMcpBridge(ctx: ExtensionContext): McpPanelBridge | undefined {
+    if (!isNativeUiMode(ctx)) return undefined;
+    const bridge =
+      ensureNativeBridge(ctx.ui, MCP_BRIDGE_ID, () => nativeMcpBridge ?? new McpPanelBridge()) ??
+      (nativeMcpBridge ??= new McpPanelBridge());
+    nativeMcpBridge = bridge;
+    bridge.setController({
+      listServers: () => listPanelServers(),
+      getErrors: () => config?.errors ?? [],
+      reconnect: async (serverName) => {
+        const selected = [...servers.values()].filter((s) => !serverName || s.entry.name === serverName);
+        await Promise.all(selected.map((s) => s.refresh().catch(() => {})));
+      },
+      authenticate: async (serverName, mode) => {
+        const actionVerb = mode === "logout" ? "sign out of" : "sign in to";
+        current?.ui.notify(
+          `Run \`pi mcp ${mode} ${serverName}\` in a terminal to ${actionVerb} ${serverName}, then press r to refresh.`,
+          "info",
+        );
+        const target = servers.get(serverName);
+        if (target && (await target.authorizationChanged().catch(() => false))) {
+          await target.discover(true).catch(() => {});
+          sync();
+        }
+      },
+      toggle: async (serverName, enabled) => {
+        await toggleServer(serverName, enabled);
+      },
+      reload: async () => {
+        enabledOverrides.clear();
+        await reset(current);
+      },
+    });
+    return bridge;
+  }
   async function load() {
     const [session, catalog, tools] = await Promise.all([
       import("../src/mcp/session.ts"),
@@ -35,7 +168,7 @@ export default function mcp(pi: ExtensionAPI) {
     runtime.syncTools(pi, servers.values(), owned);
     const exposures = config?.policy.enabled
       ? config.servers
-          .filter((entry) => entry.config.enabled !== false)
+          .filter((entry) => isServerEnabled(entry))
           .flatMap((entry) => [entry.config.exposure ?? "codemode", ...Object.values(entry.config.toolExposure ?? {})])
       : [];
     const all = pi.getAllTools(),
@@ -76,7 +209,7 @@ export default function mcp(pi: ExtensionAPI) {
     const cache = new runtime.CatalogCache(agentDir);
     for (const entry of config.servers) {
       if (
-        entry.config.enabled === false ||
+        !isServerEnabled(entry) ||
         (entry.config.exposure === "hidden" &&
           !Object.values(entry.config.toolExposure ?? {}).some((exposure) => exposure !== "hidden"))
       )
@@ -95,6 +228,9 @@ export default function mcp(pi: ExtensionAPI) {
       servers.set(entry.name, server);
     }
     sync();
+    if (isNativeUiMode(ctx)) {
+      void ensureNativeMcpBridge(ctx)?.refresh();
+    }
     const pending = [...servers.values()].map(server => {
       const { promise, resolve: done } = Promise.withResolvers<void>();
       ready.set(server.entry.name, promise);
@@ -153,6 +289,9 @@ export default function mcp(pi: ExtensionAPI) {
   });
   pi.on("session_shutdown", async () => {
     generation++;
+    enabledOverrides.clear();
+    nativeMcpBridge?.onSessionTransition("session_shutdown");
+    nativeMcpBridge = undefined;
     await Promise.allSettled([...servers.values()].map((server) => server.shutdown()));
     servers.clear();
     ready.clear();
@@ -165,7 +304,14 @@ export default function mcp(pi: ExtensionAPI) {
     async handler(args, ctx) {
       current = ctx;
       const [action, name] = args.trim().split(/\s+/);
-      if (action === "reload") await reset(ctx);
+      if (!action && isNativeUiMode(ctx)) {
+        await ensureNativeMcpBridge(ctx)?.open();
+        return;
+      }
+      if (action === "reload") {
+        enabledOverrides.clear();
+        await reset(ctx);
+      }
       else if (action === "refresh") {
         const selected = [...servers.values()].filter((server) => !name || server.entry.name === name);
         if (!selected.length) {

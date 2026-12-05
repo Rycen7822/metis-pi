@@ -15,12 +15,27 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { isDaemonIdle, RuntimeError, SubagentClient } from "./client.ts";
 import type { RuntimePackage } from "./runtime-package.ts";
-import { SubagentViewer, type AgentInspection } from "../ui/viewer.ts";
-import { activeAgents, cleanLabel as cleanName, isActiveAgent, subagentWidget, WIDGET_FRAME_MS, type WidgetAgent } from "../ui/widget.ts";
+import type { AgentInspection, SubagentViewer } from "../ui/viewer.ts";
+import type { subagentWidget as SubagentWidgetFn } from "../ui/widget.ts";
+import { activeAgents, cleanLabel as cleanName, isActiveAgent, type WidgetAgent } from "./agent-summary.ts";
 import type { AppearanceConfig } from "../../appearance/config.ts";
 import { requestEmbeddedPresentation } from "../../appearance/transcript/embedded.ts";
 import { installSamplingMailbox } from "./sampling.ts";
 import { readHistoryEntries } from "../../session-history.ts";
+import { ensureNativeBridge as ensureRegisteredBridge, isNativeUiMode } from "../../tui-host/metis-bridges/native-hook.ts";
+import {
+  mapPiViewResponse,
+  SUBAGENTS_BRIDGE_ID,
+  SubagentsBridge,
+  type SubagentAttentionNotice,
+} from "../../tui-host/metis-bridges/subagents.ts";
+
+function parseConfirmAnswer(raw: string): boolean | undefined {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "y" || normalized === "yes" || normalized === "true" || normalized === "1") return true;
+  if (normalized === "n" || normalized === "no" || normalized === "false" || normalized === "0") return false;
+  return undefined;
+}
 
 const BINDING = "metis-subagent-scope",
   RECEIPT = "metis-subagent-receipt",
@@ -47,6 +62,7 @@ interface Attention {
   event: string;
   state: string;
   ui_request_id?: string;
+  question_method?: string;
 }
 interface Claim {
   receipt: string;
@@ -69,12 +85,19 @@ interface ReceiptProof extends Ticket {
 }
 const digest = (content: unknown) => createHash("sha256").update(JSON.stringify(content)).digest("hex");
 
+export interface SubagentTuiUi {
+  subagentWidget: typeof SubagentWidgetFn;
+  WIDGET_FRAME_MS: number;
+  SubagentViewer: typeof SubagentViewer;
+}
+
 /** Owns one frontend lease. The daemon remains the sole owner of agents and runs. */
 export class SubagentSession {
   private readonly pi: ExtensionAPI;
   private readonly runtime: RuntimePackage;
   private readonly agentDir: string;
   private readonly readAppearance: () => AppearanceConfig;
+  private readonly tuiUi?: SubagentTuiUi;
   private readonly client: SubagentClient;
   private readonly watchAbort = new AbortController();
   private watching?: Promise<void>;
@@ -96,6 +119,69 @@ export class SubagentSession {
   private releaseSampling?: () => void;
   private notifiedQuestions = new Set<string>();
   private unconfirmed = 0;
+  private lastNotices: SubagentAttentionNotice[] = [];
+  private nativeBridge?: SubagentsBridge;
+
+  private ensureNativeBridge(): SubagentsBridge | undefined {
+    if (!isNativeUiMode(this.ctx)) return undefined;
+    const bridge =
+      ensureRegisteredBridge(this.ctx.ui, SUBAGENTS_BRIDGE_ID, () => this.nativeBridge ?? new SubagentsBridge()) ??
+      (this.nativeBridge ??= new SubagentsBridge());
+    this.nativeBridge = bridge;
+    bridge.setController({
+      viewAgent: async (agentId, after, signal) => {
+        const res = (await this.client.call("pi_view", { agent_id: agentId, after }, signal)) as Record<string, unknown>;
+        return mapPiViewResponse(res);
+      },
+      listAgents: async () => {
+        const snapshot = await this.client.call("subagents_list_agents", {}, undefined, { consume: false });
+        return (snapshot.agents as WidgetAgent[]) ?? [];
+      },
+      answerAgent: async ({ agentId, uiRequestId, answer }) => {
+        if (uiRequestId !== undefined && answer !== undefined) {
+          const notice = this.lastNotices.find((n) => n.agentId === agentId && n.uiRequestId === uiRequestId);
+          let payloadAnswer: string | boolean = answer;
+          if (notice?.questionMethod === "confirm" && typeof answer === "string") {
+            const parsed = parseConfirmAnswer(answer);
+            if (parsed === undefined) return this.command(`answer ${agentId}`, this.ctx);
+            payloadAnswer = parsed;
+          }
+          try {
+            const res = await this.client.call("subagents_answer_agent", {
+              agent_id: agentId,
+              ui_request_id: uiRequestId,
+              answer: payloadAnswer,
+              request_id: randomUUID(),
+            });
+            this.resume(true);
+            return res;
+          } catch (error) {
+            if (
+              typeof payloadAnswer === "string" &&
+              error instanceof RuntimeError &&
+              error.code === "invalid_argument" &&
+              /boolean/i.test(error.message)
+            ) {
+              const parsed = parseConfirmAnswer(payloadAnswer);
+              if (parsed === undefined) return this.command(`answer ${agentId}`, this.ctx);
+              const res = await this.client.call("subagents_answer_agent", {
+                agent_id: agentId,
+                ui_request_id: uiRequestId,
+                answer: parsed,
+                request_id: randomUUID(),
+              });
+              this.resume(true);
+              return res;
+            }
+            throw error;
+          }
+        }
+        return this.command(`answer ${agentId}`, this.ctx);
+      },
+      interruptAgent: async (agentId) => this.command(`stop ${agentId}`, this.ctx),
+    });
+    return bridge;
+  }
 
   constructor(
     pi: ExtensionAPI,
@@ -104,11 +190,13 @@ export class SubagentSession {
     agentDir: string,
     /** Re-reads appearance preferences on demand; the entry owns config IO. */
     readAppearance: () => AppearanceConfig,
+    tuiUi?: SubagentTuiUi,
   ) {
     this.pi = pi;
     this.runtime = runtime;
     this.agentDir = agentDir;
     this.readAppearance = readAppearance;
+    this.tuiUi = tuiUi;
     this.ctx = ctx;
     this.sessionId = ctx.sessionManager.getSessionId();
     const binding = [...readHistoryEntries(ctx.sessionManager, "branch", entry => entry.type === "custom"
@@ -156,6 +244,14 @@ export class SubagentSession {
     return !this.closed && this.ctx.sessionManager.getSessionId() === this.sessionId;
   }
   private renderWidget() {
+    if (isNativeUiMode(this.ctx)) {
+      this.ensureNativeBridge()?.updateSnapshot({
+        agents: this.agents,
+        notices: this.lastNotices,
+        unconfirmedDeliveries: this.unconfirmed,
+      });
+      return;
+    }
     if (this.ctx.mode !== "tui") return;
     if (!activeAgents(this.agents).length) {
       if (this.widgetTimer) {
@@ -171,27 +267,40 @@ export class SubagentSession {
       return;
     }
     const animate = this.readAppearance().working.animation && process.env.NO_COLOR === undefined;
-    this.ctx.ui.setWidget(
-      "metis-subagents",
-      (tui, theme) => {
-        this.widgetRefresh = () => tui.requestRender();
-        return subagentWidget(
-          theme,
-          () => this.agents,
-          (id) => {
-            void this.openViewer(id);
-          },
-          animate,
-        );
-      },
-      { placement: "aboveEditor" },
-    );
-    // Keep elapsed time current when motion is disabled.
-    this.widgetTimer = setInterval(() => this.widgetRefresh?.(), animate ? WIDGET_FRAME_MS : 1000);
-    this.widgetTimer.unref();
+    const installWidget = ({ subagentWidget, WIDGET_FRAME_MS }: Pick<SubagentTuiUi, "subagentWidget" | "WIDGET_FRAME_MS">) => {
+      if (!this.valid() || this.ctx.mode !== "tui" || this.widgetTimer || !activeAgents(this.agents).length) return;
+      this.ctx.ui.setWidget(
+        "metis-subagents",
+        (tui, theme) => {
+          this.widgetRefresh = () => tui.requestRender();
+          return subagentWidget(
+            theme,
+            () => this.agents,
+            (id) => {
+              void this.openViewer(id);
+            },
+            animate,
+          );
+        },
+        { placement: "aboveEditor" },
+      );
+      // Keep elapsed time current when motion is disabled.
+      this.widgetTimer = setInterval(() => this.widgetRefresh?.(), animate ? WIDGET_FRAME_MS : 1000);
+      this.widgetTimer.unref();
+    };
+    if (this.tuiUi) {
+      installWidget(this.tuiUi);
+    } else {
+      void import("../ui/widget.ts").then(installWidget);
+    }
   }
   private async openViewer(agentId: string, saved?: WidgetAgent) {
-    if (!this.valid() || this.ctx.mode !== "tui" || this.viewerAbort) return;
+    if (!this.valid()) return;
+    if (isNativeUiMode(this.ctx)) {
+      await this.ensureNativeBridge()?.open({ agentId });
+      return;
+    }
+    if (this.ctx.mode !== "tui" || this.viewerAbort) return;
     if (!saved && !activeAgents(this.agents).some(agent => agent.id === agentId)) {
       this.ctx.ui.notify("Subagent is not running", "info");
       return;
@@ -200,11 +309,12 @@ export class SubagentSession {
     this.viewerAbort = abort;
     let viewer: SubagentViewer | undefined;
     try {
+      const ViewerClass = this.tuiUi?.SubagentViewer ?? (await import("../ui/viewer.ts")).SubagentViewer;
       const presentation = requestEmbeddedPresentation(this.pi.events);
       if (!this.valid() || abort.signal.aborted) return;
       await this.ctx.ui.custom<undefined>(
         (tui, theme, keys, done) =>
-          (viewer = new SubagentViewer({
+          (viewer = new ViewerClass({
             agentId, theme, tui, keys, done, abort, presentation,
             inspect: async (id, after, signal) =>
               (await this.client.call("pi_view", { agent_id: id, after }, signal)) as unknown as AgentInspection,
@@ -330,6 +440,16 @@ export class SubagentSession {
           if (!this.canSynchronize()) return;
           cursor = result.cursor; this.agents = result.agents as typeof this.agents;
           const notifications = result.notifications as Attention[];
+          this.lastNotices = notifications.map((n) => ({
+            notificationId: n.notification_id,
+            runId: n.run_id,
+            agentId: n.agent_id,
+            name: cleanName(n.name),
+            event: n.event,
+            state: n.state,
+            ...(n.ui_request_id ? { uiRequestId: n.ui_request_id } : {}),
+            ...(n.question_method ? { questionMethod: n.question_method } : {}),
+          }));
           this.attentionPending = notifications.length > 0;
           const unconfirmed = (result.parent_notifications as { failed?: number } | undefined)?.failed ?? 0;
           if (unconfirmed !== this.unconfirmed) {
@@ -813,6 +933,12 @@ export class SubagentSession {
       const state = agent.agent_status && agent.agent_status !== agent.state ? `${agent.state} / ${agent.agent_status}` : agent.state;
       return `${cleanName(agent.name)} · ${state} · ${agent.id}`;
     });
+    if (isNativeUiMode(ctx)) {
+      const bridge = this.ensureNativeBridge();
+      bridge?.updateSnapshot({ agents, notices: this.lastNotices, unconfirmedDeliveries: this.unconfirmed });
+      await bridge?.open();
+      return;
+    }
     if (ctx.mode !== "tui") { ctx.ui.notify(entries.join("\n"), "info"); return; }
     const selected = await ctx.ui.select(`Subagents · ${snapshot.total}${snapshot.omitted ? ` · ${snapshot.omitted} more not shown` : ""}`, entries);
     const agent = agents[entries.indexOf(selected ?? "")];
@@ -829,6 +955,8 @@ export class SubagentSession {
     if (this.widgetTimer) clearInterval(this.widgetTimer);
     this.widgetTimer = undefined; this.widgetRefresh = undefined;
     this.viewerAbort?.abort();
+    this.nativeBridge?.onSessionTransition("session_shutdown");
+    this.nativeBridge = undefined;
     if (this.ctx.mode === "tui") this.ctx.ui.setWidget("metis-subagents", undefined);
     this.ctx.ui.setStatus("metis-subagent-recovery", undefined);
     await this.client.close(); await this.watching;

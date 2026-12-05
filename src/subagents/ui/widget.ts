@@ -1,27 +1,15 @@
-import { stripVTControlCharacters } from "node:util";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { MouseRegion, truncateToWidth } from "@earendil-works/pi-tui";
+import { activeAgents, cleanLabel, describeAgentActivity, type WidgetAgent } from "../host/agent-summary.ts";
 
-export interface WidgetAgent {
-  id: string; name: string; state: string; cleanup?: string; started?: number;
-  active_tools?: string[]; tool_uses?: number; total_tokens?: number; thinking?: boolean;
-}
+export { activeAgents, cleanLabel, describeAgentActivity, isActiveAgent, type WidgetAgent } from "../host/agent-summary.ts";
 
-export const cleanLabel = (text: string) => stripVTControlCharacters(text).replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim();
-const ACTIVE = new Set(["starting", "running", "needs_input", "stopping"]);
 // Bubbles spinner.Dot (MIT, attribution in NOTICE). Keep its original frames
 // and cadence: a moving gap among seven lit dots, not changing dot density.
 const SPINNER = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
 export const WIDGET_FRAME_MS = 100;
 // Short work stays still before the summary starts animating.
 const ANIMATION_DELAY_MS = 600;
-const ACTIONS: Record<string, string> = {
-  read: "reading", bash: "running command", exec_command: "running command", write_stdin: "waiting for command",
-  edit: "editing", write: "writing", apply_patch: "applying patch", grep: "searching", find: "finding files", ls: "listing",
-};
-
-export const isActiveAgent = (agent: WidgetAgent) => ACTIVE.has(agent.state);
-export const activeAgents = (agents: WidgetAgent[]) => agents.filter(isActiveAgent);
 
 /** Live rows and their mouse targets come from the same rendered snapshot. */
 export function subagentWidget(theme: Theme, agents: () => WidgetAgent[], open: (id: string) => void, animation = true) {
@@ -54,9 +42,7 @@ export function subagentWidget(theme: Theme, agents: () => WidgetAgent[], open: 
           const seconds = Math.max(0, Math.floor(now / 1000 - agent.started));
           stats.push(seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`);
         }
-        const tools = [...new Set((agent.active_tools ?? []).filter(tool => typeof tool === "string"))];
-        const activity = waiting ? "waiting for input" : tools.length ? tools.map(tool => ACTIONS[tool] ?? cleanLabel(tool)).join(", ") + "…"
-          : agent.state === "running" ? agent.thinking === true ? "thinking…" : "working…" : state;
+        const activity = describeAgentActivity(agent);
         let icon = waiting ? "?" : "◦";
         if (agent.state === "running") {
           const since = runningSince.get(agent.id) ?? animationNow;

@@ -37,7 +37,7 @@ const LSP_PARAMETERS = Type.Object({
 interface LoadedLspRuntime {
   tool: ToolDefinition;
   command: CapturedCommand;
-  run: (eventName: string, event: unknown, ctx: unknown) => Promise<unknown>;
+  run: (eventName: string, event: unknown, ctx: unknown) => unknown;
 }
 
 export default function lsp(pi: ExtensionAPI) {
@@ -73,8 +73,9 @@ export default function lsp(pi: ExtensionAPI) {
         if (!capturedTool || !capturedCommand) {
           throw new Error("LSP runtime failed to register tool and command");
         }
-        runtime = { tool: capturedTool, command: capturedCommand, run: proxy.run };
-        return runtime;
+        const loaded: LoadedLspRuntime = { tool: capturedTool, command: capturedCommand, run: proxy.run };
+        runtime = loaded;
+        return loaded;
       })
       .catch((error) => {
         runtimePromise = undefined;
@@ -84,7 +85,7 @@ export default function lsp(pi: ExtensionAPI) {
   };
 
   const runRuntimeHandlers = async (loaded: LoadedLspRuntime, eventName: string, event: unknown, ctx: ExtensionContext): Promise<void> => {
-    await loaded.run(eventName, event, ctx);
+    await Promise.resolve(loaded.run(eventName, event, ctx));
   };
 
   const lspTool = defineTool({

@@ -17,8 +17,8 @@ import {
 } from "./setting-presets.ts";
 import {
   DEFAULT_CONFIG, applyScalarConfig, isScalarConfigValue, readScalarConfig, scalarConfigKind,
-} from "./config.ts";
-import type { ScalarConfigKey, ScalarConfigValue } from "./config.ts";
+} from "./scalar-config.ts";
+import type { ScalarConfigKey, ScalarConfigValue } from "./scalar-config.ts";
 
 export interface FieldOption {
   readonly value: string;

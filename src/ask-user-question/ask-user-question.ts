@@ -1,5 +1,9 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { isKeyRelease, isKeyRepeat, matchesKey, type OverlayHandle, type TUI } from "@earendil-works/pi-tui";
+import type { OverlayHandle, TUI } from "@earendil-works/pi-tui";
+import { lazyRequireSync } from "../lazy-extension.ts";
+import { isNativeUiMode } from "../tui-host/metis-bridges/native-hook.ts";
+import { runNativeQuestionnaire } from "../tui-host/metis-bridges/questionnaire.ts";
+import type { NativeExtensionUIContext } from "../tui-host/native-ui-context.ts";
 import {
 	COLLAPSE_KEY_OFF,
 	formatKeySpecForDisplay,
@@ -171,6 +175,10 @@ export async function loadQuestionnaireSession(): Promise<SessionLoad> {
 	return { ok: true, module: mod };
 }
 
+const loadPiTuiKeysSync = lazyRequireSync<
+	Pick<typeof import("@earendil-works/pi-tui"), "isKeyRelease" | "isKeyRepeat" | "matchesKey">
+>(import.meta.url, "@earendil-works/pi-tui", typeof require === "function" ? require : undefined);
+
 const collapseOwners = new WeakMap<TUI, Array<(data: string) => boolean>>();
 
 /**
@@ -187,6 +195,7 @@ function registerCollapseKeyListener(
 	keybindings: import("./state/questionnaire-session.ts").QuestionnaireSessionConfig["keybindings"],
 ): (() => void) | undefined {
 	if (collapseKey === COLLAPSE_KEY_OFF || typeof ctx.ui.onTerminalInput !== "function") return undefined;
+	const { isKeyRelease, isKeyRepeat, matchesKey } = loadPiTuiKeysSync();
 	let hasAnnouncedHide = false;
 	const owners = collapseOwners.get(tui) ?? [];
 	const canHandle = (data: string) => {
@@ -445,6 +454,7 @@ export function registerAskUserQuestionTool(
 	pi: ExtensionAPI,
 	exposure: "deferred" | "hidden" = "deferred",
 	config: AskUserQuestionConfig = loadConfig(),
+	prewarm = true,
 ): void {
 	const guidance = config.guidance ?? {};
 	pi.registerTool({
@@ -480,6 +490,13 @@ export function registerAskUserQuestionTool(
 				return runQuestionnaireWait(pi, typed, signal, waitingSignal => runRpcQuestionnaire(ctx.ui, typed, waitingSignal));
 			}
 
+			if (isNativeUiMode(ctx)) {
+				const nativeUi = ctx.ui as unknown as NativeExtensionUIContext;
+				return runQuestionnaireWait(pi, typed, signal, waitingSignal =>
+					runNativeQuestionnaire(nativeUi, typed, waitingSignal),
+				);
+			}
+
 			const itemsByTab: QuestionRow[][] = typed.questions.map((q) => buildItemsForQuestion(q));
 
 			// Lazy — QuestionnaireSession pulls the ~560ms view/TUI render graph;
@@ -508,7 +525,7 @@ export function registerAskUserQuestionTool(
 		},
 	});
 
-	if (exposure === "deferred") prewarmSessionGraph(pi);
+	if (exposure === "deferred" && prewarm) prewarmSessionGraph(pi);
 }
 
 export { buildQuestionnaireResponse, buildToolResult };
