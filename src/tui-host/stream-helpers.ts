@@ -113,12 +113,13 @@ export interface ExtractedToolImage {
 export function extractBoundedToolImages(
 	value: unknown,
 	maxTotalBase64Bytes: number = DEFAULT_MAX_TOOL_INLINE_IMAGE_BYTES,
-): { images: ExtractedToolImage[]; truncated: boolean } {
+): { images: ExtractedToolImage[]; truncated: boolean; totalBase64Bytes: number } {
 	if (!value || typeof value !== "object" || !("content" in value) || !Array.isArray((value as { content: unknown }).content)) {
-		return { images: [], truncated: false };
+		return { images: [], truncated: false, totalBase64Bytes: 0 };
 	}
 	const images: ExtractedToolImage[] = [];
 	let usedBytes = 0;
+	let totalBase64Bytes = 0;
 	let truncated = false;
 	for (const block of (value as { content: unknown[] }).content) {
 		if (!block || typeof block !== "object") continue;
@@ -132,6 +133,7 @@ export function extractBoundedToolImages(
 					: "image/png";
 		const pathStr = typeof rec.path === "string" && rec.path ? rec.path : undefined;
 		const dataStr = typeof rec.data === "string" && rec.data ? rec.data : undefined;
+		if (dataStr) totalBase64Bytes += dataStr.length;
 		if (dataStr && usedBytes + dataStr.length <= maxTotalBase64Bytes) {
 			usedBytes += dataStr.length;
 			images.push({ mimeType, data: dataStr, ...(pathStr ? { path: pathStr } : {}) });
@@ -140,7 +142,7 @@ export function extractBoundedToolImages(
 			images.push({ mimeType, ...(pathStr ? { path: pathStr } : {}) });
 		}
 	}
-	return { images, truncated };
+	return { images, truncated, totalBase64Bytes };
 }
 
 export class DeltaOffsetTracker {

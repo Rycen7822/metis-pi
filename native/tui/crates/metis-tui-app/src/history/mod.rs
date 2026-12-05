@@ -279,6 +279,15 @@ impl DocEntry {
         self.hydrated.is_none()
     }
 
+    pub fn has_pending_image_rehydration(&self) -> bool {
+        self.durability.is_some()
+            && self.body_ref.is_some()
+            && self
+                .hydrated
+                .as_ref()
+                .is_some_and(|h| h.images.iter().any(|img| img.png_bytes.is_none()))
+    }
+
     pub fn cached_bytes(&self) -> usize {
         self.hydrated.as_ref().map_or(0, |h| h.accounted_bytes)
             + self.rendered.as_ref().map_or(0, |r| r.accounted_bytes)

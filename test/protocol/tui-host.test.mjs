@@ -2742,11 +2742,12 @@ test("cli host preserves terminal assistant message_end error on run.settled and
 		isError: false,
 		result: {
 			content: [
-				{ type: "image", mimeType: "image/png", data: "A".repeat(300 * 1024), path: "huge.png" },
+				{ type: "image", mimeType: "image/png", data: "A".repeat(210 * 1024) },
 			],
 		},
 	});
 	const tfHuge = await harness.nextFrame((f) => f.type === "tool.finished" && f.payload.toolCallId === "tc-img-huge");
 	assert.equal(tfHuge.payload.truncated, true);
-	assert.deepEqual(tfHuge.payload.images, [{ mimeType: "image/png", path: "huge.png" }]);
+	assert.deepEqual(tfHuge.payload.images, [{ mimeType: "image/png" }]);
+	assert.deepEqual(tfHuge.payload.bodyRef, { entryId: "tc-img-huge", totalBytes: 210 * 1024 });
 });

@@ -774,6 +774,7 @@ export class NativeHostServer {
 				this.activeRunToolResults += 1;
 				const preview = summarizeBoundedPreview(event.result, event.previewText, event.totalBytes);
 				const imgRes = extractBoundedToolImages(event.result);
+				const totalBytes = preview.totalBytes + imgRes.totalBase64Bytes;
 				this.emit("data", "tool.finished", {
 					runId: event.runId ?? this.activeRunId ?? "run-unknown",
 					liveId: event.liveId ?? event.toolCallId,
@@ -783,8 +784,8 @@ export class NativeHostServer {
 					isError: Boolean(event.isError),
 					previewText: preview.previewText,
 					truncated: preview.truncated || imgRes.truncated,
-					...(preview.totalBytes > 0
-						? { bodyRef: { entryId: event.toolCallId, totalBytes: preview.totalBytes } }
+					...(totalBytes > 0
+						? { bodyRef: { entryId: event.toolCallId, totalBytes } }
 						: {}),
 					...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
 					...(imgRes.images.length > 0 ? { images: imgRes.images } : {}),

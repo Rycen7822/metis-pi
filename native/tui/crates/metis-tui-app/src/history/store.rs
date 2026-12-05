@@ -762,7 +762,7 @@ impl DocStore {
             if let Some(data) = find_tool_card_mut(body, &payload.tool_call_id) {
                 data.card.output_preview = payload.preview_text;
                 data.card.truncated = payload.truncated;
-                data.body_ref = payload.body_ref;
+                data.body_ref = payload.body_ref.clone();
             }
         });
     }
@@ -814,10 +814,21 @@ impl DocStore {
                     data.card.output_preview = payload.preview_text;
                 }
                 data.card.truncated = payload.truncated;
-                data.body_ref = payload.body_ref;
+                data.body_ref = payload.body_ref.clone();
             }
             if !hydrated_images.is_empty() {
+                let has_placeholder = hydrated_images.iter().any(|img| img.png_bytes.is_none());
                 body.images.extend(hydrated_images);
+                if has_placeholder && entry.body_ref.is_none() {
+                    entry.body_ref = payload.body_ref.clone().or_else(|| {
+                        Some(BodyRef {
+                            entry_id: entry.id.clone(),
+                            block_id: None,
+                            total_bytes: 0,
+                            mime_type: None,
+                        })
+                    });
+                }
             }
             if body.tool_card.as_ref().is_some_and(|c| {
                 matches!(
@@ -907,6 +918,9 @@ impl DocStore {
         self.entries[idx].durability = Some(durability);
         self.id_to_index.remove(&old_id);
         self.id_to_index.insert(entry_id.clone(), idx);
+        if let Some(bref) = &mut self.entries[idx].body_ref {
+            bref.entry_id = entry_id.clone();
+        }
         if let Some(anchor) = &mut self.anchor
             && anchor.entry_id == old_id
         {
@@ -976,7 +990,9 @@ impl DocStore {
             return;
         };
         let was_dehydrated = self.entries[idx].hydrated.is_none();
+        let needs_image_rehydrate = self.entries[idx].has_pending_image_rehydration();
         let needs_buffer = was_dehydrated
+            || needs_image_rehydrate
             || self.pending_body_chunks.contains_key(&part.entry_id)
             || (part.byte_offset == 0
                 && !part.eof
@@ -1007,7 +1023,7 @@ impl DocStore {
             part.text = Some(assembled);
             part.byte_offset = 0;
         }
-        if was_dehydrated
+        if (was_dehydrated || needs_image_rehydrate)
             && part.byte_offset == 0
             && part.eof
             && let Some(raw) = part.text.as_deref()
@@ -1021,15 +1037,26 @@ impl DocStore {
                 let old_bytes = entry.cached_bytes();
                 entry.last_touch = touch;
                 entry.truncated = part.truncated;
-                entry.hydrated = Some(rehydrated);
+                if was_dehydrated {
+                    entry.hydrated = Some(rehydrated);
+                } else if let Some(existing) = &mut entry.hydrated {
+                    if !rehydrated.images.is_empty() {
+                        existing.images = rehydrated.images;
+                    }
+                    existing.recompute_bytes();
+                    entry.body_ref = None;
+                }
                 entry.rendered = None;
                 let new_bytes = entry.cached_bytes();
                 self.cached_bytes = self.cached_bytes.saturating_sub(old_bytes) + new_bytes;
-                if matches!(kind, EntryKind::ToolResult | EntryKind::ToolCall) {
+                if was_dehydrated && matches!(kind, EntryKind::ToolResult | EntryKind::ToolCall) {
                     self.reconcile_tool_result_with_assistant_call(idx);
                 }
                 return;
             }
+        }
+        if needs_image_rehydrate {
+            self.entries[idx].body_ref = None;
         }
         if was_dehydrated
             && part.byte_offset == 0
@@ -1277,7 +1304,7 @@ impl DocStore {
         let end = range.end.min(self.entries.len());
         self.entries[start..end]
             .iter()
-            .filter(|e| e.is_dehydrated() && e.body_ref.is_some())
+            .filter(|e| e.body_ref.is_some() && (e.is_dehydrated() || e.has_pending_image_rehydration()))
             .map(|e| e.id.clone())
             .collect()
     }

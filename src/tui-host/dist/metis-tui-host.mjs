@@ -1175,10 +1175,11 @@ function summarizeBoundedPreview(value, explicitPreview, explicitBytes, maxChars
 var DEFAULT_MAX_TOOL_INLINE_IMAGE_BYTES = 192 * 1024;
 function extractBoundedToolImages(value, maxTotalBase64Bytes = DEFAULT_MAX_TOOL_INLINE_IMAGE_BYTES) {
   if (!value || typeof value !== "object" || !("content" in value) || !Array.isArray(value.content)) {
-    return { images: [], truncated: false };
+    return { images: [], truncated: false, totalBase64Bytes: 0 };
   }
   const images = [];
   let usedBytes = 0;
+  let totalBase64Bytes = 0;
   let truncated = false;
   for (const block of value.content) {
     if (!block || typeof block !== "object") continue;
@@ -1187,6 +1188,7 @@ function extractBoundedToolImages(value, maxTotalBase64Bytes = DEFAULT_MAX_TOOL_
     const mimeType = typeof rec.mimeType === "string" && rec.mimeType ? rec.mimeType : typeof rec.mime_type === "string" && rec.mime_type ? rec.mime_type : "image/png";
     const pathStr = typeof rec.path === "string" && rec.path ? rec.path : void 0;
     const dataStr = typeof rec.data === "string" && rec.data ? rec.data : void 0;
+    if (dataStr) totalBase64Bytes += dataStr.length;
     if (dataStr && usedBytes + dataStr.length <= maxTotalBase64Bytes) {
       usedBytes += dataStr.length;
       images.push({ mimeType, data: dataStr, ...pathStr ? { path: pathStr } : {} });
@@ -1195,7 +1197,7 @@ function extractBoundedToolImages(value, maxTotalBase64Bytes = DEFAULT_MAX_TOOL_
       images.push({ mimeType, ...pathStr ? { path: pathStr } : {} });
     }
   }
-  return { images, truncated };
+  return { images, truncated, totalBase64Bytes };
 }
 var DeltaOffsetTracker = class {
   offsets = /* @__PURE__ */ new Map();
@@ -2021,6 +2023,7 @@ var NativeHostServer = class {
         this.activeRunToolResults += 1;
         const preview = summarizeBoundedPreview(event.result, event.previewText, event.totalBytes);
         const imgRes = extractBoundedToolImages(event.result);
+        const totalBytes = preview.totalBytes + imgRes.totalBase64Bytes;
         this.emit("data", "tool.finished", {
           runId: event.runId ?? this.activeRunId ?? "run-unknown",
           liveId: event.liveId ?? event.toolCallId,
@@ -2030,7 +2033,7 @@ var NativeHostServer = class {
           isError: Boolean(event.isError),
           previewText: preview.previewText,
           truncated: preview.truncated || imgRes.truncated,
-          ...preview.totalBytes > 0 ? { bodyRef: { entryId: event.toolCallId, totalBytes: preview.totalBytes } } : {},
+          ...totalBytes > 0 ? { bodyRef: { entryId: event.toolCallId, totalBytes } } : {},
           ...event.durationMs !== void 0 ? { durationMs: event.durationMs } : {},
           ...imgRes.images.length > 0 ? { images: imgRes.images } : {}
         });

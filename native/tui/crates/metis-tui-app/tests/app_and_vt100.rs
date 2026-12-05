@@ -4164,4 +4164,122 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
     );
     let (_, ansi_live_tool_img) = live_img_app.render_ansi(None, 100, 30, &emitter);
     assert!(ansi_live_tool_img.contains("\x1b_G"), "live tool image must render via Kitty pipeline");
+
+    let mut padded_png = minimal_1x1_png();
+    padded_png.resize(150 * 1024, 0);
+    let large_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &padded_png);
+    assert!(large_b64.len() > 192 * 1024);
+    let record = json!({
+        "type": "message",
+        "message": {
+            "role": "toolResult",
+            "toolName": "read",
+            "toolCallId": "tc-large-img",
+            "content": [{ "type": "image", "mimeType": "image/png", "data": large_b64 }]
+        }
+    })
+    .to_string();
+    assert!(record.len() < 256 * 1024, "full persisted record fits within 256 KiB rehydration budget");
+
+    let mut big_img_app = ready_app();
+    big_img_app.store.doc.set_kitty_graphics(true);
+    let _ = big_img_app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(10),
+        Message::ToolFinished(ToolFinishedPayload {
+            run_id: "r-big-img".into(),
+            live_id: "tc-large-img".into(),
+            tool_call_id: "tc-large-img".into(),
+            parent_tool_call_id: None,
+            tool_name: "read".into(),
+            is_error: false,
+            preview_text: String::new(),
+            truncated: true,
+            body_ref: Some(metis_tui_protocol::BodyRef {
+                entry_id: "tc-large-img".into(),
+                block_id: None,
+                total_bytes: large_b64.len() as u64,
+                mime_type: None,
+            }),
+            duration_ms: Some(12),
+            images: vec![metis_tui_protocol::ToolImagePayload {
+                mime_type: "image/png".into(),
+                data: None,
+                path: None,
+            }],
+        }),
+    ));
+    let link_cmds = big_img_app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(11),
+        Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
+            live_id: Some("tc-large-img".into()),
+            entry_id: "entry-large-img".into(),
+            parent_id: None,
+            entry_type: "message".into(),
+            durability: metis_tui_protocol::Durability::Written,
+            store_generation: 1,
+            snapshot_leaf_id: Some("entry-large-img".into()),
+        }),
+    ));
+    let mut next_offset = link_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) => match &e.message {
+                Message::BodyPart(bp) if bp.entry_id == "entry-large-img" => Some(bp.byte_offset),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("EntryLink on truncated live tool image must trigger body.part rehydration");
+    let mut seq = 12u64;
+    loop {
+        let start = next_offset as usize;
+        let end = (start + 64 * 1024).min(record.len());
+        let eof = end >= record.len();
+        let chunk_cmds = big_img_app.handle_host_envelope(WireEnvelope::data(
+            None,
+            Some(seq),
+            Message::BodyPartResult(metis_tui_protocol::BodyPartResultPayload {
+                entry_id: "entry-large-img".into(),
+                block_id: None,
+                byte_offset: next_offset,
+                total_bytes: record.len() as u64,
+                text: Some(record[start..end].to_string()),
+                blob_id: None,
+                eof,
+                truncated: false,
+            }),
+        ));
+        seq += 1;
+        if eof {
+            break;
+        }
+        next_offset = chunk_cmds
+            .iter()
+            .find_map(|c| match c {
+                AppCommand::SendEnvelope(e) => match &e.message {
+                    Message::BodyPart(bp) if bp.entry_id == "entry-large-img" => Some(bp.byte_offset),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("non-eof chunk must request next body.part offset");
+    }
+    let upgraded = big_img_app
+        .store
+        .doc
+        .entries()
+        .iter()
+        .find(|e| e.id == "entry-large-img")
+        .expect("linked large image entry");
+    assert!(
+        upgraded
+            .hydrated
+            .as_ref()
+            .is_some_and(|h| h.images.len() == 1 && h.images[0].png_bytes.is_some()),
+        "chunked body.part must upgrade placeholder image to real PNG bytes"
+    );
+    let (_, ansi_big_img) = big_img_app.render_ansi(None, 100, 30, &emitter);
+    assert!(ansi_big_img.contains("\x1b_G"), "rehydrated live tool image must render via Kitty pipeline");
 }
