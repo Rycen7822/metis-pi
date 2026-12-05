@@ -1139,12 +1139,8 @@ impl DocStore {
                 let new_bytes = entry.cached_bytes();
                 self.cached_bytes = self.cached_bytes.saturating_sub(old_bytes) + new_bytes;
                 if was_dehydrated {
-                    self.index_entry(idx);
-                    if matches!(kind, EntryKind::ToolResult | EntryKind::ToolCall) {
-                        self.reconcile_tool_result_with_assistant_call(idx);
-                    } else if kind == EntryKind::Assistant {
-                        self.reconcile_assistant_child_tools(idx);
-                    }
+                    self.index_hydrated_tools(idx);
+                    self.reconcile_tool_results_for_slice(idx..idx + 1);
                 }
                 self.invalidate_row_starts();
                 return;
@@ -1618,10 +1614,6 @@ impl DocStore {
         (needed, cancelled_reqs)
     }
 
-    pub fn take_needed_tool_expansions(&mut self, max_in_flight: usize) -> Vec<(SnapshotKey, String)> {
-        self.take_needed_tool_expansions_in_range(0..self.entries.len(), max_in_flight)
-    }
-
     pub fn take_needed_tool_expansions_in_viewport(
         &mut self,
         viewport_height: usize,
@@ -1630,30 +1622,17 @@ impl DocStore {
         if self.entries.is_empty() || self.in_flight_body_reloads.len() >= max_in_flight {
             return Vec::new();
         }
+        let Some(snapshot) = self.snapshot.clone() else {
+            return Vec::new();
+        };
         let (vis_start, vis_end) = {
             let cache = self.ensure_row_starts();
             let top = self.resolve_scroll_top_with_starts(&cache.starts, cache.total_rows, viewport_height);
             let end = (top + viewport_height).min(cache.total_rows);
             self.find_visible_entry_range(&cache.starts, top, end)
         };
-        let scan_start = vis_start.saturating_sub(DEFAULT_OVERSCAN_ENTRIES);
-        let scan_end = (vis_end + DEFAULT_OVERSCAN_ENTRIES).min(self.entries.len());
-        self.take_needed_tool_expansions_in_range(scan_start..scan_end, max_in_flight)
-    }
-
-    fn take_needed_tool_expansions_in_range(
-        &mut self,
-        range: Range<usize>,
-        max_in_flight: usize,
-    ) -> Vec<(SnapshotKey, String)> {
-        if self.entries.is_empty() || self.in_flight_body_reloads.len() >= max_in_flight {
-            return Vec::new();
-        }
-        let Some(snapshot) = self.snapshot.clone() else {
-            return Vec::new();
-        };
-        let start = range.start.min(self.entries.len());
-        let end = range.end.min(self.entries.len());
+        let start = vis_start.saturating_sub(DEFAULT_OVERSCAN_ENTRIES);
+        let end = (vis_end + DEFAULT_OVERSCAN_ENTRIES).min(self.entries.len());
         let mut needed = Vec::new();
         for entry in self.entries[start..end].iter().rev() {
             if self.in_flight_body_reloads.len() >= max_in_flight {
@@ -2032,31 +2011,23 @@ impl DocStore {
             *idx += added;
         }
         for idx in 0..added {
-            self.index_entry_before(idx);
+            self.index_entry(idx);
         }
     }
 
-    fn index_entry_before(&mut self, idx: usize) {
+    fn index_hydrated_tools(&mut self, idx: usize) {
         let entry = &self.entries[idx];
-        self.id_to_index.insert(entry.id.clone(), idx);
-        if let Some(lid) = &entry.live_id {
-            self.live_id_to_index.insert(lid.clone(), idx);
-        }
-        if entry.is_live {
-            self.live_indices.push(idx);
-        }
+        let Some(body) = &entry.hydrated else {
+            return;
+        };
         let is_assistant = entry.kind == EntryKind::Assistant;
-        if let Some(body) = &entry.hydrated {
-            if let Some(data) = &body.tool_card {
-                self.tool_id_to_index.entry(data.card.tool_call_id.clone()).or_insert(idx);
-            }
-            for child in &body.child_tools {
-                self.tool_id_to_index.entry(child.card.tool_call_id.clone()).or_insert(idx);
-                if is_assistant && !child.card.tool_call_id.is_empty() {
-                    self.pending_child_tool_owner
-                        .entry(child.card.tool_call_id.clone())
-                        .or_insert(idx);
-                }
+        if let Some(data) = &body.tool_card {
+            upsert_max_index(&mut self.tool_id_to_index, &data.card.tool_call_id, idx);
+        }
+        for child in &body.child_tools {
+            upsert_max_index(&mut self.tool_id_to_index, &child.card.tool_call_id, idx);
+            if is_assistant && !child.card.tool_call_id.is_empty() {
+                upsert_max_index(&mut self.pending_child_tool_owner, &child.card.tool_call_id, idx);
             }
         }
     }
@@ -2070,19 +2041,7 @@ impl DocStore {
         if entry.is_live {
             self.live_indices.push(idx);
         }
-        let is_assistant = entry.kind == EntryKind::Assistant;
-        if let Some(body) = &entry.hydrated {
-            if let Some(data) = &body.tool_card {
-                self.tool_id_to_index.insert(data.card.tool_call_id.clone(), idx);
-            }
-            for child in &body.child_tools {
-                self.tool_id_to_index.insert(child.card.tool_call_id.clone(), idx);
-                if is_assistant && !child.card.tool_call_id.is_empty() {
-                    self.pending_child_tool_owner
-                        .insert(child.card.tool_call_id.clone(), idx);
-                }
-            }
-        }
+        self.index_hydrated_tools(idx);
     }
 
     fn rebuild_indices(&mut self) {
@@ -2564,4 +2523,12 @@ fn find_tool_card_mut<'a>(body: &'a mut HydratedBody, tool_call_id: &str) -> Opt
     body.child_tools
         .iter_mut()
         .find(|c| c.card.tool_call_id == tool_call_id)
+}
+
+fn upsert_max_index(map: &mut HashMap<String, usize>, key: &str, idx: usize) {
+    if let Some(cur) = map.get_mut(key) {
+        *cur = (*cur).max(idx);
+    } else {
+        map.insert(key.to_string(), idx);
+    }
 }

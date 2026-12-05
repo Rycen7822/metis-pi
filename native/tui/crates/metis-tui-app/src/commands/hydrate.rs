@@ -1,11 +1,11 @@
 use metis_tui_protocol::{
-    Message, NotifyLevel, ResponsePayload, SessionOpPayload, TreeChildrenRequestPayload,
+    Message, NotifyLevel, ResponsePayload, SessionOpPayload, TreeChildItem, TreeChildrenRequestPayload,
     TreeChildrenResultPayload,
 };
 use metis_tui_widgets::{
     AuthLoginModal, CredentialChoice, LogoutSelector, ModelChoice, ModelSelector, ResumeScope,
     ResumeSessionItem, ScopedModelEntry, ScopedModelsSelector, SettingItem, SettingKind,
-    SettingsSelector, TreeNode,
+    SettingsSelector, TreeNode, TreeSelector,
 };
 use serde_json::{Value, json};
 
@@ -217,53 +217,7 @@ pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayloa
         .map(|n| n.entry_id.clone());
 
     if result.window_complete == Some(true) {
-        let mut parent_by_id: std::collections::HashMap<&str, Option<&str>> =
-            std::collections::HashMap::with_capacity(result.items.len());
-        for item in &result.items {
-            parent_by_id.insert(item.entry_id.as_str(), item.parent_id.as_deref());
-        }
-        let mut active_branch_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
-        let mut cur = result.snapshot.snapshot_leaf_id.as_deref();
-        while let Some(id) = cur {
-            if !active_branch_ids.insert(id) {
-                break;
-            }
-            cur = parent_by_id.get(id).copied().flatten();
-        }
-
-        let mut depth_by_id: std::collections::HashMap<&str, usize> =
-            std::collections::HashMap::with_capacity(result.items.len());
-        let mut nodes = Vec::with_capacity(result.items.len());
-        for item in &result.items {
-            let depth = item
-                .parent_id
-                .as_deref()
-                .and_then(|pid| depth_by_id.get(pid).copied())
-                .map_or(0, |d| d + 1);
-            depth_by_id.insert(item.entry_id.as_str(), depth);
-            nodes.push(TreeNode {
-                entry_id: item.entry_id.clone(),
-                parent_id: item.parent_id.clone(),
-                depth,
-                entry_type: item.entry_type.clone(),
-                role: item.role.clone(),
-                timestamp: item.timestamp.clone(),
-                label: item.label.clone(),
-                preview: item.preview.clone().unwrap_or_default(),
-                is_active_branch: active_branch_ids.contains(item.entry_id.as_str()),
-                has_children: item.child_count > 0,
-            });
-        }
-        existing.nodes = nodes;
-        let vis = existing.visible_indices();
-        let target_id = selected_id.as_deref().or(result.snapshot.snapshot_leaf_id.as_deref());
-        if let Some(tid) = target_id
-            && let Some(vpos) = vis.iter().position(|&idx| existing.nodes[idx].entry_id == tid)
-        {
-            existing.selected = vpos;
-        } else {
-            existing.selected = vis.len().saturating_sub(1);
-        }
+        apply_tree_window(existing, &result, selected_id.as_deref());
         return Vec::new();
     }
 
@@ -339,21 +293,9 @@ pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayloa
             Some((0, 0))
         };
         let (pos, depth) = insert_at.unwrap_or((existing.nodes.len(), 0));
-        let is_active = active_branch_ids.contains(&item.entry_id);
         existing.nodes.insert(
             pos,
-            TreeNode {
-                entry_id: item.entry_id.clone(),
-                parent_id: item.parent_id.clone(),
-                depth,
-                entry_type: item.entry_type.clone(),
-                role: item.role.clone(),
-                timestamp: item.timestamp.clone(),
-                label: item.label.clone(),
-                preview: item.preview.clone().unwrap_or_default(),
-                is_active_branch: is_active,
-                has_children: item.child_count > 0,
-            },
+            tree_node_from_item(item, depth, active_branch_ids.contains(&item.entry_id)),
         );
         for v in id_to_idx.values_mut() {
             if *v >= pos {
@@ -407,6 +349,63 @@ pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayloa
         ));
     }
     cmds
+}
+
+fn tree_node_from_item(item: &TreeChildItem, depth: usize, is_active_branch: bool) -> TreeNode {
+    TreeNode {
+        entry_id: item.entry_id.clone(),
+        parent_id: item.parent_id.clone(),
+        depth,
+        entry_type: item.entry_type.clone(),
+        role: item.role.clone(),
+        timestamp: item.timestamp.clone(),
+        label: item.label.clone(),
+        preview: item.preview.clone().unwrap_or_default(),
+        is_active_branch,
+        has_children: item.child_count > 0,
+    }
+}
+
+fn apply_tree_window(
+    existing: &mut TreeSelector,
+    result: &TreeChildrenResultPayload,
+    selected_id: Option<&str>,
+) {
+    let parent_by_id: std::collections::HashMap<&str, Option<&str>> = result
+        .items
+        .iter()
+        .map(|item| (item.entry_id.as_str(), item.parent_id.as_deref()))
+        .collect();
+    let mut active_branch_ids = std::collections::HashSet::new();
+    let mut cur = result.snapshot.snapshot_leaf_id.as_deref();
+    while let Some(id) = cur {
+        if !active_branch_ids.insert(id) {
+            break;
+        }
+        cur = parent_by_id.get(id).copied().flatten();
+    }
+
+    let mut depth_by_id: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::with_capacity(result.items.len());
+    existing.nodes = result
+        .items
+        .iter()
+        .map(|item| {
+            let depth = item
+                .parent_id
+                .as_deref()
+                .and_then(|pid| depth_by_id.get(pid).copied())
+                .map_or(0, |d| d + 1);
+            depth_by_id.insert(item.entry_id.as_str(), depth);
+            tree_node_from_item(item, depth, active_branch_ids.contains(item.entry_id.as_str()))
+        })
+        .collect();
+
+    let vis = existing.visible_indices();
+    let target_id = selected_id.or(result.snapshot.snapshot_leaf_id.as_deref());
+    existing.selected = target_id
+        .and_then(|tid| vis.iter().position(|&idx| existing.nodes[idx].entry_id == tid))
+        .unwrap_or_else(|| vis.len().saturating_sub(1));
 }
 
 fn parse_string_list(v: &Value, keys: &[&str]) -> Vec<String> {

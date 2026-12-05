@@ -806,15 +806,7 @@ export class HistoryViewService {
 				(all[0]?.id === idx.firstId && all[idx.indexedCount - 1]?.id === idx.lastId))
 		) {
 			if (idx.indexedCount < all.length) {
-				for (let i = idx.indexedCount; i < all.length; i++) {
-					const entry = all[i]!;
-					let list = idx.childrenByParent.get(entry.parentId);
-					if (!list) {
-						list = [];
-						idx.childrenByParent.set(entry.parentId, list);
-					}
-					list.push(entry);
-				}
+				appendTreeChildren(idx.childrenByParent, all, idx.indexedCount);
 				idx.indexedCount = all.length;
 				idx.firstId = all[0]?.id;
 				idx.lastId = all[all.length - 1]?.id;
@@ -825,15 +817,7 @@ export class HistoryViewService {
 		}
 
 		const childrenByParent = new Map<string | null, HistoryEntryMetadata[]>();
-		for (let i = 0; i < all.length; i++) {
-			const entry = all[i]!;
-			let list = childrenByParent.get(entry.parentId);
-			if (!list) {
-				list = [];
-				childrenByParent.set(entry.parentId, list);
-			}
-			list.push(entry);
-		}
+		appendTreeChildren(childrenByParent, all, 0);
 		this.treeIndex = {
 			sessionId,
 			storeGeneration,
@@ -875,10 +859,6 @@ export class HistoryViewService {
 	): TreeChildrenResultPayload {
 		const limit = Math.min(Math.max(1, req.maxItems || DEFAULT_MAX_PAGE_ITEMS), 512);
 		const branch = this.projectedSequence("branch", req.snapshot.snapshotLeafId);
-		const picked = new Map<string, HistoryEntryMetadata>();
-		const branchIdx = new Map<string, number>();
-		for (let i = 0; i < branch.length; i++) branchIdx.set(branch[i]!.id, i);
-
 		if (branch.length === 0) {
 			const roots = (childrenByParent.get(null) ?? []).slice(0, limit);
 			return {
@@ -889,58 +869,39 @@ export class HistoryViewService {
 			};
 		}
 
+		const branchIds = new Set(branch.map((m) => m.id));
+		const picked = new Set<string>();
 		const tailBudget = Math.min(branch.length, Math.min(limit, Math.max(1, Math.floor(limit * 0.7))));
 		const tailStart = branch.length - tailBudget;
 		for (let i = tailStart; i < branch.length; i++) {
-			const meta = branch[i]!;
-			picked.set(meta.id, meta);
+			picked.add(branch[i]!.id);
 		}
 
-		for (let i = tailStart - 1; i >= 0 && picked.size < limit; i--) {
+		for (let i = branch.length - 1; i >= 0 && picked.size < limit; i--) {
 			const meta = branch[i]!;
 			const children = childrenByParent.get(meta.id);
 			const isBranchPoint = children !== undefined && children.length > 1;
-			const hasLabel = this.source.getLabel?.(meta.id) !== undefined;
-			if (!isBranchPoint && !hasLabel) continue;
-			picked.set(meta.id, meta);
+			if (i < tailStart) {
+				if (!isBranchPoint && this.source.getLabel?.(meta.id) === undefined) continue;
+				picked.add(meta.id);
+			}
 			if (isBranchPoint) {
 				for (const child of children) {
 					if (picked.size >= limit) break;
-					if (!branchIdx.has(child.id)) picked.set(child.id, child);
+					if (!branchIds.has(child.id)) picked.add(child.id);
 				}
 			}
 		}
-
-		if (picked.size < limit && branch.length > 0 && !picked.has(branch[0]!.id)) {
-			picked.set(branch[0]!.id, branch[0]!);
-		}
+		if (picked.size < limit) picked.add(branch[0]!.id);
 
 		const ordered: HistoryEntryMetadata[] = [];
-		const emitted = new Set<string>();
-		const pushWithSideChildren = (meta: HistoryEntryMetadata) => {
-			if (emitted.has(meta.id)) return;
-			emitted.add(meta.id);
+		for (const meta of branch) {
+			if (!picked.has(meta.id)) continue;
 			ordered.push(meta);
 			const children = childrenByParent.get(meta.id);
-			if (!children || children.length <= 1) return;
+			if (!children || children.length <= 1) continue;
 			for (const child of children) {
-				if (ordered.length >= limit) break;
-				if (!branchIdx.has(child.id) && !emitted.has(child.id)) {
-					emitted.add(child.id);
-					ordered.push(child);
-				}
-			}
-		};
-
-		for (let i = 0; i < branch.length && ordered.length < limit; i++) {
-			const meta = branch[i]!;
-			if (picked.has(meta.id)) pushWithSideChildren(meta);
-		}
-		for (const meta of picked.values()) {
-			if (ordered.length >= limit) break;
-			if (!emitted.has(meta.id)) {
-				emitted.add(meta.id);
-				ordered.push(meta);
+				if (!branchIds.has(child.id) && picked.has(child.id)) ordered.push(child);
 			}
 		}
 
@@ -974,5 +935,21 @@ export class HistoryViewService {
 			...(hasMore ? { nextCursor: String(nextOffset) } : {}),
 			hasMore,
 		};
+	}
+}
+
+function appendTreeChildren(
+	childrenByParent: Map<string | null, HistoryEntryMetadata[]>,
+	entries: readonly HistoryEntryMetadata[],
+	fromIndex: number,
+): void {
+	for (let i = fromIndex; i < entries.length; i++) {
+		const entry = entries[i]!;
+		let list = childrenByParent.get(entry.parentId);
+		if (!list) {
+			list = [];
+			childrenByParent.set(entry.parentId, list);
+		}
+		list.push(entry);
 	}
 }
