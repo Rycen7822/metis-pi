@@ -105,6 +105,48 @@ function stampKey(stamp: MetisConfigStamp | null): string {
   return stamp ? `${stamp.device}:${stamp.inode}:${stamp.length}:${stamp.modified_ns}:${stamp.changed_ns}` : "ENOENT";
 }
 
+function loadCachedMetisConfig(agentDir: string): { stamp: string; config: MetisConfig; present: boolean; cached: boolean } {
+  const path = metisConfigPath(agentDir);
+  const resolved = resolve(path);
+  const stamp = stampKey(configStamp(resolved));
+  const hit = configReadCache.get(resolved);
+  if (hit && hit.stamp === stamp) {
+    return { stamp, config: hit.config, present: hit.present, cached: true };
+  }
+  const text = readMetisConfigText(agentDir, readOptionalConfigFile);
+  const afterStamp = stampKey(configStamp(resolved));
+  const merged = text === undefined ? defaultMetisConfig() : mergeMetisConfig(defaultMetisConfig(), parseMetisConfig(text, path));
+  const present = text !== undefined;
+  if (afterStamp === stamp) {
+    if (configReadCache.size >= MAX_CACHED_CONFIG_PATHS && !configReadCache.has(resolved)) {
+      const oldest = configReadCache.keys().next().value;
+      if (oldest !== undefined) configReadCache.delete(oldest);
+    }
+    configReadCache.set(resolved, { stamp, config: merged, present });
+    return { stamp, config: merged, present, cached: true };
+  }
+  return { stamp: afterStamp, config: merged, present, cached: false };
+}
+
+/** Read the stat stamp of the global TOML without cloning or parsing unchanged content. */
+export function readMetisConfigStamp(agentDir: string): string {
+  return stampKey(configStamp(resolve(metisConfigPath(agentDir))));
+}
+
+/** Read and clone a single top-level TOML section without deep-cloning unrelated sections. */
+export function readMetisConfigSection(
+  agentDir: string,
+  section: string,
+): { value: unknown; present: boolean; stamp: string } {
+  const loaded = loadCachedMetisConfig(agentDir);
+  const raw = loaded.config[section];
+  return {
+    value: loaded.cached ? cloneConfigValue(raw) : raw,
+    present: loaded.present,
+    stamp: loaded.stamp,
+  };
+}
+
 /** Read the single global TOML, or defaults when it is absent. */
 export function readMetisConfig(
   agentDir: string,
@@ -118,25 +160,11 @@ export function readMetisConfig(
       present: text !== undefined,
     };
   }
-  const resolved = resolve(path);
-  const stamp = stampKey(configStamp(resolved));
-  const cached = configReadCache.get(resolved);
-  if (cached && cached.stamp === stamp) {
-    return { config: cloneConfigValue(cached.config) as MetisConfig, present: cached.present };
-  }
-  const text = readMetisConfigText(agentDir, read);
-  const afterStamp = stampKey(configStamp(resolved));
-  const merged = text === undefined ? defaultMetisConfig() : mergeMetisConfig(defaultMetisConfig(), parseMetisConfig(text, path));
-  const present = text !== undefined;
-  if (afterStamp === stamp) {
-    if (configReadCache.size >= MAX_CACHED_CONFIG_PATHS && !configReadCache.has(resolved)) {
-      const oldest = configReadCache.keys().next().value;
-      if (oldest !== undefined) configReadCache.delete(oldest);
-    }
-    configReadCache.set(resolved, { stamp, config: merged, present });
-    return { config: cloneConfigValue(merged) as MetisConfig, present };
-  }
-  return { config: merged, present };
+  const loaded = loadCachedMetisConfig(agentDir);
+  return {
+    config: loaded.cached ? (cloneConfigValue(loaded.config) as MetisConfig) : loaded.config,
+    present: loaded.present,
+  };
 }
 
 export interface MetisConfigStamp {

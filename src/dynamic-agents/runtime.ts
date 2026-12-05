@@ -1,4 +1,4 @@
-import { isMetisConfigTable, metisConfigPath, readMetisConfig } from "../configuration/store.ts";
+import { isMetisConfigTable, metisConfigPath, readMetisConfigSection } from "../configuration/store.ts";
 import { readHistoryEntries } from "../session-history.ts";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { hasMetisHostSDK } from "../pi-sdk/host.ts";
@@ -15,7 +15,7 @@ export default function dynamicAgents(pi: ExtensionAPI): void {
   const configPath = metisConfigPath(getAgentDir());
   const configured = () => {
     try {
-      const section = readMetisConfig(getAgentDir()).config.dynamicAgents;
+      const section = readMetisConfigSection(getAgentDir(), "dynamicAgents").value;
       return isMetisConfigTable(section) && section.enabled === true;
     }
     catch { return true; } // Invalid config must surface and restore a previously selected policy.
@@ -23,6 +23,7 @@ export default function dynamicAgents(pi: ExtensionAPI): void {
   let sources = new Set(globalPaths(getAgentDir()));
   let snapshot: Snapshot | undefined;
   let lastNoticeKey = "";
+  let lastPersistedSourcesKey: string | undefined;
   let dirty = true;
   let preparing = false;
   let nativeGlobal: AgentFile | undefined;
@@ -59,13 +60,16 @@ export default function dynamicAgents(pi: ExtensionAPI): void {
 
   const restore = (ctx: ExtensionContext) => {
     sources = new Set(globalPaths(getAgentDir()));
+    let latestPersisted: unknown;
     for (const entry of readHistoryEntries(ctx.sessionManager, "branch", reference => reference.type === "custom"
       && reference.customType === DYNAMIC_AGENTS_STATE)) {
       if (entry.type !== "custom" || entry.customType !== DYNAMIC_AGENTS_STATE) continue;
+      latestPersisted = entry.data;
       const data = entry.data as { sources?: unknown };
       if (Array.isArray(data?.sources))
         for (const path of data.sources) if (typeof path === "string") sources.add(path);
     }
+    lastPersistedSourcesKey = latestPersisted !== undefined ? JSON.stringify(latestPersisted) : undefined;
     snapshot = undefined;
     lastOptions = undefined;
     dirty = true;
@@ -86,10 +90,11 @@ export default function dynamicAgents(pi: ExtensionAPI): void {
       : `Dynamic agents: ${policy.group ?? "native global"}${policy.file ? ` (${policy.file.path})` : ""}`;
     const noticeKey = JSON.stringify([policy.group, policy.error, snapshot.replacement]);
     const paths = [...sources];
-    const previous = [...readHistoryEntries(ctx.sessionManager, "branch", entry => entry.type === "custom"
-      && entry.customType === DYNAMIC_AGENTS_STATE)].at(-1);
-    if (JSON.stringify(previous?.type === "custom" ? previous.data : undefined) !== JSON.stringify({ sources: paths }))
+    const nextPersistedKey = JSON.stringify({ sources: paths });
+    if (lastPersistedSourcesKey !== nextPersistedKey) {
       pi.appendEntry(DYNAMIC_AGENTS_STATE, { sources: paths });
+      lastPersistedSourcesKey = nextPersistedKey;
+    }
     if (noticeKey !== lastNoticeKey && (policy.error || policy.notify))
       ctx.ui.notify(notice, policy.error ? "warning" : "info");
     lastNoticeKey = noticeKey;

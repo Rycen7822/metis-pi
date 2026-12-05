@@ -4,6 +4,7 @@ import {
   convertToLlm, estimateTokens, serializeConversation, type ExtensionAPI, type ExtensionContext, type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { MARKER } from "../remote-compaction/checkpoint.ts";
+import { reverseBranchEntryReferences } from "../session-history.ts";
 import { boundedKeyFiles, decodeHandoff, handoffPrompt, renderHandoff } from "./handoff.ts";
 
 type SummaryEntry = Extract<SessionEntry, { type: "compaction" | "branch_summary" }>;
@@ -92,18 +93,47 @@ function projectMessage(message: SummaryMessage, entry: SummaryEntry, manager: M
 
 /** Match persisted carriers only; context edits and extension replacements win. */
 export function projectSummaries(messages: AgentMessage[], manager: Manager): AgentMessage[] {
-  const timestamps = new Set(messages.filter(isSummaryMessage).map(message => message.timestamp));
+  const timestamps = new Set<number>();
+  for (const message of messages) {
+    if (isSummaryMessage(message)) timestamps.add(message.timestamp);
+  }
   if (!timestamps.size) return messages;
   const sources = new Map<number, SummaryEntry[]>();
-  for (const ref of manager.getContextEntriesMetadata()) {
-    if (ref.type !== "compaction" && ref.type !== "branch_summary") continue;
-    const time = Date.parse(ref.timestamp);
-    if (!timestamps.has(time)) continue;
-    const entry = manager.getEntry(ref.id);
-    if (!isSummary(entry)) continue;
-    const entries = sources.get(time) ?? [];
-    entries.push(entry);
-    sources.set(time, entries);
+  let stopAtFirstKeptId: string | undefined;
+  let sawCompaction = false;
+  for (const ref of reverseBranchEntryReferences(manager)) {
+    if (ref.type === "compaction") {
+      if (!sawCompaction) {
+        sawCompaction = true;
+        const time = Date.parse(ref.timestamp);
+        if (timestamps.has(time)) {
+          const entry = manager.getEntry(ref.id);
+          if (isSummary(entry)) {
+            const entries = sources.get(time) ?? [];
+            entries.push(entry);
+            sources.set(time, entries);
+          }
+        }
+        // Only walk past the active compaction if we still need kept branch_summary timestamps.
+        if (sources.size >= timestamps.size || !ref.firstKeptEntryId) break;
+        stopAtFirstKeptId = ref.firstKeptEntryId;
+        continue;
+      }
+      if (stopAtFirstKeptId && ref.id === stopAtFirstKeptId) break;
+      continue;
+    }
+    if (ref.type === "branch_summary") {
+      const time = Date.parse(ref.timestamp);
+      if (timestamps.has(time)) {
+        const entry = manager.getEntry(ref.id);
+        if (isSummary(entry)) {
+          const entries = sources.get(time) ?? [];
+          entries.push(entry);
+          sources.set(time, entries);
+        }
+      }
+    }
+    if (stopAtFirstKeptId && ref.id === stopAtFirstKeptId) break;
   }
   return messages.map(message => {
     if (!isSummaryMessage(message)) return message;

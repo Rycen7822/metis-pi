@@ -1,8 +1,25 @@
 import { createRequire } from "node:module";
 import type { ExtensionAPI, ToolDefinition, ToolInfo } from "@earendil-works/pi-coding-agent";
-import { renderToolSignature, resolveSchemaRef } from "@earendil-works/pi-codemode";
+import type {
+  renderToolSignature as RenderToolSignature,
+  resolveSchemaRef as ResolveSchemaRef,
+} from "@earendil-works/pi-codemode/declarations";
 import { Type, type Static } from "typebox";
+import { loadHostPackageSync } from "../lazy-extension.ts";
 import { safeText, toolBullet } from "../presentation/terminal-text.ts";
+
+type CodemodeDeclarations = {
+  renderToolSignature: typeof RenderToolSignature;
+  resolveSchemaRef: typeof ResolveSchemaRef;
+};
+let cachedCodemodeDecl: CodemodeDeclarations | undefined;
+const loadCodemodeDecl = () =>
+  (cachedCodemodeDecl ??= loadHostPackageSync<CodemodeDeclarations>(
+    import.meta.url,
+    "@earendil-works/pi-codemode/declarations",
+  ));
+const renderToolSignature: typeof RenderToolSignature = (...args) => loadCodemodeDecl().renderToolSignature(...args);
+const resolveSchemaRef: typeof ResolveSchemaRef = (...args) => loadCodemodeDecl().resolveSchemaRef(...args);
 import {
   DEFAULT_TOOL_SEARCH_LIMIT, TOOL_SEARCH_NAME, describeToolText, isCallable, isLoadable, isVisible,
   rankTools, scriptName,

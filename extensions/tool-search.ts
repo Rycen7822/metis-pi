@@ -2,6 +2,7 @@ import { getCurrentTools, type SystemMessage } from "@earendil-works/pi-ai";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext, type SessionEntry, type ToolInfo } from "@earendil-works/pi-coding-agent";
 import { METIS_EVENTS, isCompactionToolRetentionRequest } from "../src/collaboration.ts";
 import { OWNED_TOOL_SEARCH_ENTRY } from "../src/presentation/tool-source.mjs";
+import { reverseBranchEntryReferences } from "../src/session-history.ts";
 import { catalogNotice, snapshot, type CatalogSnapshot } from "../src/tool-discovery/context.ts";
 import { createToolSearchDefinition } from "../src/tool-discovery/definition.ts";
 import {
@@ -50,18 +51,30 @@ function hasEntryAfter(
 function findRetentionRecord(
   manager: ExtensionContext["sessionManager"],
   compactionId: string,
-  branch: BranchMetadata = manager.getBranchMetadata(),
+  branch?: BranchMetadata,
 ): { readonly record: ToolRetentionRecord; readonly baseNotice?: string } | undefined {
   let latest: ToolRetentionRecord | undefined;
   let baseNotice: string | undefined;
-  for (let i = branch.length - 1; i >= 0; i--) {
-    const ref = branch[i]!;
-    if (ref.type === "compaction") break;
-    if (ref.type !== "custom" || ref.customType !== TOOL_RETENTION_ENTRY) continue;
-    const entry = manager.getEntry(ref.id);
-    if (entry?.type === "custom" && isToolRetentionRecord(entry.data) && entry.data.compactionId === compactionId) {
-      latest ??= entry.data;
-      if (entry.data.notice !== undefined) baseNotice = entry.data.notice;
+  if (branch) {
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const ref = branch[i]!;
+      if (ref.type === "compaction") break;
+      if (ref.type !== "custom" || ref.customType !== TOOL_RETENTION_ENTRY) continue;
+      const entry = manager.getEntry(ref.id);
+      if (entry?.type === "custom" && isToolRetentionRecord(entry.data) && entry.data.compactionId === compactionId) {
+        latest ??= entry.data;
+        if (entry.data.notice !== undefined) baseNotice = entry.data.notice;
+      }
+    }
+  } else {
+    for (const ref of reverseBranchEntryReferences(manager)) {
+      if (ref.type === "compaction") break;
+      if (ref.type !== "custom" || ref.customType !== TOOL_RETENTION_ENTRY) continue;
+      const entry = manager.getEntry(ref.id);
+      if (entry?.type === "custom" && isToolRetentionRecord(entry.data) && entry.data.compactionId === compactionId) {
+        latest ??= entry.data;
+        if (entry.data.notice !== undefined) baseNotice = entry.data.notice;
+      }
     }
   }
   return latest ? { record: latest, ...(baseNotice !== undefined ? { baseNotice } : {}) } : undefined;
@@ -492,18 +505,17 @@ export function createToolSearchExtension(options: ToolSearchExtensionOptions = 
     pi.on("context_with_system", (event, ctx) => {
       const tools = pi.getAllTools();
       if (!ctx?.sessionManager || !owned(tools.find(tool => tool.name === TOOL_SEARCH_NAME))) return;
-      const branch = ctx.sessionManager.getBranchMetadata();
-      let latestCompaction: BranchMetadata[number] | undefined;
-      for (let i = branch.length - 1; i >= 0; i--) {
-        if (branch[i]!.type === "compaction") { latestCompaction = branch[i]; break; }
+      let latestCompactionId: string | undefined;
+      for (const entry of reverseBranchEntryReferences(ctx.sessionManager)) {
+        if (entry.type === "compaction") { latestCompactionId = entry.id; break; }
       }
-      if (!latestCompaction) return;
+      if (!latestCompactionId) return;
       const sessionId = ctx.sessionManager.getSessionId();
-      if (!cachedRetention || cachedRetention.sessionId !== sessionId || cachedRetention.compactionId !== latestCompaction.id) {
-        const found = findRetentionRecord(ctx.sessionManager, latestCompaction.id, branch);
+      if (!cachedRetention || cachedRetention.sessionId !== sessionId || cachedRetention.compactionId !== latestCompactionId) {
+        const found = findRetentionRecord(ctx.sessionManager, latestCompactionId);
         cachedRetention = {
           sessionId,
-          compactionId: latestCompaction.id,
+          compactionId: latestCompactionId,
           record: found?.record,
           baseNotice: found?.baseNotice,
         };

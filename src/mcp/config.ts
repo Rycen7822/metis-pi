@@ -13,7 +13,16 @@ import {
   type McpServerEntry,
   type RegisteredMcpServer,
 } from "@earendil-works/pi-coding-agent";
-import { validateMcpServerConfig as validateServerFields } from "@earendil-works/pi-mcp";
+import type { validateMcpServerConfig as ValidateServerFields } from "@earendil-works/pi-mcp";
+import { loadHostPackageSync } from "../lazy-extension.ts";
+let cachedPiMcp: { validateMcpServerConfig: typeof ValidateServerFields } | undefined;
+const loadPiMcp = () =>
+  (cachedPiMcp ??= loadHostPackageSync<{ validateMcpServerConfig: typeof ValidateServerFields }>(
+    import.meta.url,
+    "@earendil-works/pi-mcp",
+  ));
+const validateServerFields: typeof ValidateServerFields = (...args) =>
+  loadPiMcp().validateMcpServerConfig(...args);
 const MCP_EXPOSURES: readonly string[] = ["codemode", "deferred", "direct", "hidden"];
 const LOOPBACK_HOSTS = ["localhost", "127.0.0.1", "[::1]"];
 export interface McpPolicy { enabled: boolean; idleTimeoutSeconds: number; keepAliveServers: string[] }

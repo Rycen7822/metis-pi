@@ -1,5 +1,5 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { isMetisConfigTable, readMetisConfig } from "../configuration/store.ts";
+import { isMetisConfigTable, readMetisConfigSection } from "../configuration/store.ts";
 
 export interface GuidanceFields {
 	promptSnippet?: string;
@@ -115,7 +115,7 @@ export function formatKeySpecForDisplay(spec: CollapseKeySpec): string {
 }
 
 export function loadConfig(): AskUserQuestionConfig {
-	const section = readMetisConfig(getAgentDir()).config.askUserQuestion;
+	const section = readMetisConfigSection(getAgentDir(), "askUserQuestion").value;
 	if (!isMetisConfigTable(section)) throw new Error("askUserQuestion must be a TOML table");
 	if (typeof section.enabled !== "boolean") throw new Error("askUserQuestion.enabled must be a boolean");
 	return {

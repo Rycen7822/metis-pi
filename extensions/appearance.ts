@@ -60,6 +60,7 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 	let mode: "uninitialized" | "native-ui" | "tui" = "uninitialized";
 	let nativeBridge: AppearanceMetricsBridge | undefined;
 	let stopNativeEvents: (() => void) | undefined;
+	let unsubMessageUpdate: (() => void) | undefined;
 
 	let tuiCommandHandler: CommandHandler | undefined;
 	const tuiProxy = createEventProxy(fullApi as ExtensionAPI, {
@@ -174,6 +175,8 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 			pi.on("session_start", (event, ctx) => {
 				if (isNativeUiMode(ctx)) {
 					mode = "native-ui";
+					unsubMessageUpdate?.();
+					unsubMessageUpdate = undefined;
 					const bridge = ensureNativeBridge(
 						(ctx as { ui?: unknown })?.ui,
 						APPEARANCE_BRIDGE_ID,
@@ -191,6 +194,13 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 						model: c.model as Record<string, unknown> | undefined,
 						thinkingLevel: typeof c.thinkingLevel === "string" ? c.thinkingLevel : fullApi.getThinkingLevel?.(),
 						getContextUsage: typeof c.getContextUsage === "function" ? () => (c.getContextUsage as () => unknown)() : undefined,
+						getContextUsageStamp: () => {
+							const sid = typeof sm.getSessionId === "function" ? (sm.getSessionId as () => string)() : "";
+							const leaf = typeof sm.getLeafId === "function" ? String((sm.getLeafId as () => string | null)() ?? "") : "";
+							const gen = typeof sm.getStoreGeneration === "function" ? String((sm.getStoreGeneration as () => number)()) : "0";
+							const ep = typeof sm.getBranchViewEpoch === "function" ? String((sm.getBranchViewEpoch as () => number)()) : "0";
+							return `${sid}\0${leaf}\0${gen}\0${ep}`;
+						},
 						getSessionEntries:
 							typeof sm.getEntriesMetadata === "function"
 								? () => (sm.getEntriesMetadata as () => unknown[])()
@@ -207,7 +217,7 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 			});
 			continue;
 		}
-		pi.on(eventName as never, (event: unknown, ctx: unknown) => {
+		const unsub = pi.on(eventName as never, (event: unknown, ctx: unknown) => {
 			if (mode === "native-ui") {
 				handleNativeEvent(eventName, event, ctx);
 				return;
@@ -217,6 +227,9 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 			}
 			return undefined;
 		});
+		if (eventName === "message_update" && typeof unsub === "function") {
+			unsubMessageUpdate = unsub as () => void;
+		}
 	}
 
 	fullApi.registerCommand?.("codex-ui", {

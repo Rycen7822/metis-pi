@@ -148,11 +148,16 @@ export function extractBoundedToolImages(
 export class DeltaOffsetTracker {
 	private readonly offsets = new Map<string, number>();
 
-	nextOffset(liveId: string, partId: string, delta: string): number {
+	advance(liveId: string, partId: string, delta: string): { offset: number; utf8Bytes: number } {
 		const key = `${liveId}:${partId}`;
 		const offset = this.offsets.get(key) ?? 0;
-		this.offsets.set(key, offset + Buffer.byteLength(delta, "utf8"));
-		return offset;
+		const utf8Bytes = Buffer.byteLength(delta, "utf8");
+		this.offsets.set(key, offset + utf8Bytes);
+		return { offset, utf8Bytes };
+	}
+
+	nextOffset(liveId: string, partId: string, delta: string): number {
+		return this.advance(liveId, partId, delta).offset;
 	}
 
 	clear(): void {

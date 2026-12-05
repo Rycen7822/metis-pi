@@ -3000,6 +3000,37 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     const revision = projectedRevision;
     const leaf = ctx.sessionManager.getLeafId();
     const signal = ctx.signal;
+    if (!currentConfig.value.enabled && releasedToolResults.size === 0 && indexFailure === undefined) {
+      let hasActiveDurableSummary = false;
+      let stopAtFirstKeptId: string | undefined;
+      let sawCompaction = false;
+      for (const ref of reverseBranchEntryReferences(ctx.sessionManager)) {
+        if (ref.type === "custom_message" && ref.customType === CUSTOM_TYPE_SUMMARY) {
+          hasActiveDurableSummary = true;
+          break;
+        }
+        if (ref.type === "compaction") {
+          if (!sawCompaction) {
+            sawCompaction = true;
+            if (!ref.firstKeptEntryId) break;
+            stopAtFirstKeptId = ref.firstKeptEntryId;
+            continue;
+          }
+          if (stopAtFirstKeptId && ref.id === stopAtFirstKeptId) break;
+          continue;
+        }
+        if (stopAtFirstKeptId && ref.id === stopAtFirstKeptId) break;
+      }
+      if (!hasActiveDurableSummary) {
+        const cap = imageLimitFor(currentConfig.value.maxImagesPerRequest, ctx.model?.api);
+        const capped = cap === null ? undefined : capImages(event.messages, cap);
+        const finalMessages = capped ?? event.messages;
+        requestRevision = revision;
+        preparedCacheRequest = undefined;
+        occ.observeRequest(finalMessages);
+        return capped ? { messages: capped } : undefined;
+      }
+    }
     let projection: NativeProjection;
     try {
       projection = await readProjection(ctx, signal);

@@ -12,6 +12,7 @@
     "extensions": [
       "./extensions/*.ts"
     ],
+    "extensionBundle": "./src/extensions-bundle/dist/metis-extensions.mjs",
     "themes": [
       "./themes/metis-pi.json"
     ],
@@ -56,7 +57,8 @@
     "verify:neural-engine": "node scripts/neural-engine.mjs verify",
     "verify:native-assets": "node scripts/verify-native-assets.mjs",
     "build:tui-host": "node scripts/build-tui-host.mjs",
-    "prepack": "npm run verify:pi-sdk && npm run verify:native-assets && npm run build:tui-host && npm run build:web-access && npm run prepare:subagents",
+    "build:extensions": "node scripts/build-extensions.mjs",
+    "prepack": "npm run verify:pi-sdk && npm run verify:native-assets && npm run build:tui-host && npm run build:web-access && npm run prepare:subagents && npm run build:extensions",
     "test:subagents": "node scripts/python.mjs -m pytest -q test/subagents -n 4 --dist=worksteal -o cache_dir=.work/test-cache/subagents",
     "build:web-access": "node scripts/build-web-access.mjs",
     "test:web-access": "node scripts/test.mjs web-access",

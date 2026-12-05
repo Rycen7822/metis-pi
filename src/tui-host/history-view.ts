@@ -110,12 +110,19 @@ export function selectCompactionAwareBranch(
 	if (compactionIdx < 0) return [...branch];
 	const compaction = branch[compactionIdx]!;
 	const out: HistoryEntryMetadata[] = [compaction];
-	let foundFirstKept = false;
-	for (let i = 0; i < compactionIdx; i++) {
-		const entry = branch[i]!;
-		if (entry.id === compaction.firstKeptEntryId) foundFirstKept = true;
-		if (foundFirstKept && !(entry.type === "message" && entry.message?.role === "system")) {
-			out.push(entry);
+	let firstKeptIdx = -1;
+	for (let i = compactionIdx - 1; i >= 0; i--) {
+		if (branch[i]!.id === compaction.firstKeptEntryId) {
+			firstKeptIdx = i;
+			break;
+		}
+	}
+	if (firstKeptIdx >= 0) {
+		for (let i = firstKeptIdx; i < compactionIdx; i++) {
+			const entry = branch[i]!;
+			if (!(entry.type === "message" && entry.message?.role === "system")) {
+				out.push(entry);
+			}
 		}
 	}
 	for (let i = compactionIdx + 1; i < branch.length; i++) {

@@ -305,6 +305,13 @@ var KNOWN_RESET_REASONS = [
   "lane_overflow",
   "protocol_desync"
 ];
+var BINARY_BLOB_KIND = {
+  IMAGE: 1,
+  BODY_CHUNK: 2,
+  ATTACHMENT: 3,
+  BLOCK_DELTA: 4
+};
+var BINARY_BLOCK_DELTA_CAPABILITY = "binary_block_delta";
 function defaultWireLimits() {
   return {
     maxJsonLineBytes: DEFAULT_MAX_JSON_LINE_BYTES,
@@ -475,12 +482,19 @@ function selectCompactionAwareBranch(branch) {
   if (compactionIdx < 0) return [...branch];
   const compaction = branch[compactionIdx];
   const out = [compaction];
-  let foundFirstKept = false;
-  for (let i = 0; i < compactionIdx; i++) {
-    const entry = branch[i];
-    if (entry.id === compaction.firstKeptEntryId) foundFirstKept = true;
-    if (foundFirstKept && !(entry.type === "message" && entry.message?.role === "system")) {
-      out.push(entry);
+  let firstKeptIdx = -1;
+  for (let i = compactionIdx - 1; i >= 0; i--) {
+    if (branch[i].id === compaction.firstKeptEntryId) {
+      firstKeptIdx = i;
+      break;
+    }
+  }
+  if (firstKeptIdx >= 0) {
+    for (let i = firstKeptIdx; i < compactionIdx; i++) {
+      const entry = branch[i];
+      if (!(entry.type === "message" && entry.message?.role === "system")) {
+        out.push(entry);
+      }
     }
   }
   for (let i = compactionIdx + 1; i < branch.length; i++) {
@@ -1190,6 +1204,9 @@ function appendTreeChildren(childrenByParent, entries, fromIndex) {
   }
 }
 
+// src/tui-host/metis-bridges/appearance.ts
+var APPEARANCE_BRIDGE_ID = "appearance";
+
 // src/tui-host/metis-bridges/bridge-helpers.ts
 function registerInMap(map, key, value) {
   map.set(key, value);
@@ -1471,11 +1488,15 @@ function extractBoundedToolImages(value, maxTotalBase64Bytes = DEFAULT_MAX_TOOL_
 }
 var DeltaOffsetTracker = class {
   offsets = /* @__PURE__ */ new Map();
-  nextOffset(liveId, partId, delta) {
+  advance(liveId, partId, delta) {
     const key = `${liveId}:${partId}`;
     const offset = this.offsets.get(key) ?? 0;
-    this.offsets.set(key, offset + Buffer.byteLength(delta, "utf8"));
-    return offset;
+    const utf8Bytes = Buffer.byteLength(delta, "utf8");
+    this.offsets.set(key, offset + utf8Bytes);
+    return { offset, utf8Bytes };
+  }
+  nextOffset(liveId, partId, delta) {
+    return this.advance(liveId, partId, delta).offset;
   }
   clear() {
     this.offsets.clear();
@@ -1797,6 +1818,7 @@ var NativeHostServer = class {
   seq = 0;
   sessionEpoch = 0;
   negotiated = false;
+  binaryBlockDeltaEnabled = false;
   disposed = false;
   readerAttached = false;
   bootstrapStarted = false;
@@ -1804,6 +1826,7 @@ var NativeHostServer = class {
   activeRunId;
   activeRunAssistantSeq = 0;
   currentAssistantLiveId;
+  lastStreamDeltaBlockKind;
   activeRunTurns = 0;
   activeRunMessages = 0;
   activeRunToolResults = 0;
@@ -1816,6 +1839,7 @@ var NativeHostServer = class {
   historyView;
   unsubscribeSession;
   unsubscribeEntryLink;
+  controlledGcTimer;
   releaseNativeHostLease;
   constructor(options) {
     this.releaseNativeHostLease = acquireNativeUiHostLease();
@@ -1855,7 +1879,7 @@ var NativeHostServer = class {
       getSessionEpoch: () => this.sessionEpoch,
       setWorking: (visible, message, hiddenThinkingLabel) => this.uiController.setWorkingState(visible, message, hiddenThinkingLabel),
       emitStreamStarted: (payload) => this.emit("control", "run.started", payload),
-      emitBlockDelta: (payload) => this.emit("data", "block.delta", payload),
+      emitBlockDelta: (payload) => this.emitBlockDeltaFast(payload),
       emitToolStarted: (payload) => this.emit("data", "tool.started", payload),
       emitToolPreview: (payload) => this.emit("data", "tool.preview", payload),
       emitToolFinished: (payload) => this.emit("data", "tool.finished", payload),
@@ -1878,6 +1902,49 @@ var NativeHostServer = class {
   }
   getAckedSeq(lane) {
     return this.ackedSeqByLane.get(lane) ?? 0;
+  }
+  hasBoundedSemiSpace() {
+    const tokens = [];
+    for (let i = 0; i < process.execArgv.length; i += 1) {
+      const arg = process.execArgv[i];
+      if (arg === "-e" || arg === "--eval" || arg === "-p" || arg === "--print") {
+        i += 1;
+        continue;
+      }
+      tokens.push(arg);
+    }
+    if (process.env.NODE_OPTIONS) {
+      tokens.push(...process.env.NODE_OPTIONS.trim().split(/\s+/));
+    }
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok === "--optimize-for-size") return true;
+      if (tok.startsWith("--max-semi-space-size=")) {
+        const sizeMiB = Number(tok.slice("--max-semi-space-size=".length));
+        if (Number.isFinite(sizeMiB) && sizeMiB > 0 && sizeMiB <= 16) return true;
+      } else if (tok === "--max-semi-space-size" && i + 1 < tokens.length) {
+        const sizeMiB = Number(tokens[i + 1]);
+        if (Number.isFinite(sizeMiB) && sizeMiB > 0 && sizeMiB <= 16) return true;
+      }
+    }
+    return false;
+  }
+  scheduleControlledGc(delayMs = 200) {
+    if (this.disposed || process.env.METIS_CONTROLLED_GC !== "1") return;
+    const gcFn = globalThis.gc;
+    if (typeof gcFn !== "function") return;
+    if (process.env.METIS_CONTROLLED_GC_FORCE !== "1" && !this.hasBoundedSemiSpace()) return;
+    if (this.controlledGcTimer) clearTimeout(this.controlledGcTimer);
+    this.controlledGcTimer = setTimeout(() => {
+      this.controlledGcTimer = void 0;
+      if (this.disposed || this.activeRunId) return;
+      try {
+        gcFn();
+      } catch {
+        return;
+      }
+    }, delayMs);
+    this.controlledGcTimer.unref?.();
   }
   attachTransport() {
     if (this.readerAttached) return;
@@ -1907,6 +1974,25 @@ var NativeHostServer = class {
       payload
     };
     this.transport.sendEnvelope(env, this.historyView?.currentSnapshotKey("chat"));
+  }
+  emitBlockDeltaFast(payload, utf8Bytes) {
+    if (this.disposed) return;
+    if (this.binaryBlockDeltaEnabled) {
+      const bytes = utf8Bytes ?? Buffer.byteLength(payload.delta, "utf8");
+      this.transport.sendBlockDelta(
+        this.nextSeq(),
+        payload.runId,
+        payload.liveId,
+        payload.partId,
+        payload.blockKind,
+        payload.offset,
+        payload.delta,
+        bytes,
+        this.historyView?.currentSnapshotKey("chat")
+      );
+      return;
+    }
+    this.emit("data", "block.delta", payload);
   }
   sendResponse(requestId, ok, result, error) {
     this.emit("control", "response", {
@@ -2082,6 +2168,9 @@ var NativeHostServer = class {
       return;
     }
     this.negotiated = true;
+    const clientCaps = Array.isArray(payload.capabilities) ? payload.capabilities : [];
+    this.binaryBlockDeltaEnabled = clientCaps.includes(BINARY_BLOCK_DELTA_CAPABILITY);
+    const negotiatedCaps = this.binaryBlockDeltaEnabled ? [...NATIVE_UI_CAPABILITIES, BINARY_BLOCK_DELTA_CAPABILITY] : [...NATIVE_UI_CAPABILITIES];
     this.emit(
       "control",
       "negotiated",
@@ -2091,7 +2180,7 @@ var NativeHostServer = class {
         release: this.release,
         connectionId: this.connectionId,
         mode: "native-ui",
-        capabilities: [...NATIVE_UI_CAPABILITIES],
+        capabilities: negotiatedCaps,
         limits: this.limits
       },
       requestId
@@ -2124,6 +2213,7 @@ var NativeHostServer = class {
         ...cwd ? { cwd } : {},
         diagnostics: session.diagnostics ?? []
       });
+      this.scheduleControlledGc();
       if (!this.disposed) {
         void Promise.resolve(session.onReady?.()).catch((error) => {
           if (this.disposed) return;
@@ -2226,6 +2316,7 @@ var NativeHostServer = class {
         this.activeRunId = incomingRunId;
         this.activeRunAssistantSeq = 0;
         this.currentAssistantLiveId = void 0;
+        this.lastStreamDeltaBlockKind = void 0;
         this.activeRunTurns = 0;
         this.activeRunMessages = 0;
         this.activeRunToolResults = 0;
@@ -2242,18 +2333,46 @@ var NativeHostServer = class {
           const runId = event.runId ?? this.activeRunId ?? "run-unknown";
           this.activeRunAssistantSeq += 1;
           this.currentAssistantLiveId = event.liveId ?? `${runId}:msg:${this.activeRunAssistantSeq}`;
+          this.lastStreamDeltaBlockKind = void 0;
         }
         return;
       }
       case "message_update": {
         const delta = event.delta ?? event.assistantMessageEvent?.delta;
-        if (!delta) return;
+        if (!delta) {
+          if (event.assistantMessageEvent) {
+            this.lastStreamDeltaBlockKind = void 0;
+            this.bridges.get(APPEARANCE_BRIDGE_ID)?.onMessageUpdate({
+              message: event.message,
+              assistantMessageEvent: event.assistantMessageEvent
+            });
+          }
+          return;
+        }
         const runId = event.runId ?? this.activeRunId ?? "run-unknown";
         const liveId = event.liveId ?? this.currentAssistantLiveId ?? `${runId}:msg:1`;
         const partId = event.partId ?? String(event.assistantMessageEvent?.contentIndex ?? 0);
         const blockKind = event.blockKind ?? event.assistantMessageEvent?.type ?? "text";
-        const offset = this.partByteOffsets.nextOffset(liveId, partId, delta);
-        this.emit("data", "block.delta", { runId, liveId, partId, blockKind, offset, delta });
+        if (blockKind !== this.lastStreamDeltaBlockKind) {
+          this.lastStreamDeltaBlockKind = blockKind;
+          this.bridges.get(APPEARANCE_BRIDGE_ID)?.onStreamDeltaPhase(blockKind);
+        }
+        const { offset, utf8Bytes } = this.partByteOffsets.advance(liveId, partId, delta);
+        if (this.binaryBlockDeltaEnabled) {
+          this.transport.sendBlockDelta(
+            this.nextSeq(),
+            runId,
+            liveId,
+            partId,
+            blockKind,
+            offset,
+            delta,
+            utf8Bytes,
+            this.historyView?.currentSnapshotKey("chat")
+          );
+        } else {
+          this.emit("data", "block.delta", { runId, liveId, partId, blockKind, offset, delta });
+        }
         return;
       }
       case "tool_args_received": {
@@ -2356,7 +2475,9 @@ var NativeHostServer = class {
           ...event.error ? { error: event.error } : {}
         });
         this.activeRunId = void 0;
+        this.lastStreamDeltaBlockKind = void 0;
         this.partByteOffsets.clear();
+        this.scheduleControlledGc();
         return;
       }
     }
@@ -2416,6 +2537,7 @@ var NativeHostServer = class {
       case "turn.compact":
         await session.compact?.(env.payload.customInstructions, signal);
         this.ackOk(env.id);
+        this.scheduleControlledGc();
         return;
       case "turn.abort_compaction":
         await session.abortCompaction?.();
@@ -2506,6 +2628,10 @@ var NativeHostServer = class {
   async shutdown(reason = "shutdown") {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.controlledGcTimer) {
+      clearTimeout(this.controlledGcTimer);
+      this.controlledGcTimer = void 0;
+    }
     for (const [requestId, pending] of this.pendingBootDecisions) {
       this.consumedBootRequestIds.add(requestId);
       if (pending.timer) clearTimeout(pending.timer);
@@ -2549,6 +2675,12 @@ import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import net from "node:net";
 import path2 from "node:path";
 var MULTIPLEX_BINARY_PREFIX_BYTES = 1 + BINARY_HEADER_BYTES;
+var BINARY_BLOCK_DELTA_HEADER_BYTES = 23;
+var BINARY_BLOCK_KIND_TEXT = 0;
+var BINARY_BLOCK_KIND_THINKING = 1;
+var BINARY_BLOCK_KIND_CUSTOM = 255;
+var DEFAULT_BINARY_DELTA_COALESCE_MS = 16;
+var DEFAULT_BINARY_DELTA_MAX_BYTES = 32 * 1024;
 var UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 var WireFrameError = class extends Error {
   code;
@@ -2663,6 +2795,47 @@ function encodeWireFrame(frame, maxLineBytes = DEFAULT_MAX_JSON_LINE_BYTES, maxB
   const out = Buffer.allocUnsafe(1 + encoded.length);
   out[0] = BINARY_FRAME_SENTINEL;
   encoded.copy(out, 1);
+  return out;
+}
+function encodeBinaryBlockDeltaWireFrame(seq, payload, maxBinaryBytes = DEFAULT_MAX_BINARY_FRAME_BYTES) {
+  const safeRunId = toWellFormedUtf8(payload.runId);
+  const safeLiveId = toWellFormedUtf8(payload.liveId);
+  const safePartId = toWellFormedUtf8(payload.partId);
+  const safeDelta = toWellFormedUtf8(payload.delta);
+  const blockKindCode = payload.blockKind === "text" ? BINARY_BLOCK_KIND_TEXT : payload.blockKind === "thinking" ? BINARY_BLOCK_KIND_THINKING : BINARY_BLOCK_KIND_CUSTOM;
+  const safeCustomKind = blockKindCode === BINARY_BLOCK_KIND_CUSTOM ? toWellFormedUtf8(payload.blockKind) : "";
+  const runIdBytes = Buffer.byteLength(safeRunId, "utf8");
+  const liveIdBytes = Buffer.byteLength(safeLiveId, "utf8");
+  const partIdBytes = Buffer.byteLength(safePartId, "utf8");
+  const customKindBytes = blockKindCode === BINARY_BLOCK_KIND_CUSTOM ? Buffer.byteLength(safeCustomKind, "utf8") : 0;
+  const deltaBytes = Buffer.byteLength(safeDelta, "utf8");
+  if (runIdBytes > 65535 || liveIdBytes > 65535 || partIdBytes > 65535 || customKindBytes > 65535) {
+    throw new WireFrameError("BINARY_TOO_LARGE", "binary block.delta metadata exceeds u16 field limit");
+  }
+  const payloadLen = BINARY_BLOCK_DELTA_HEADER_BYTES + runIdBytes + liveIdBytes + partIdBytes + (blockKindCode === BINARY_BLOCK_KIND_CUSTOM ? 2 + customKindBytes : 0) + deltaBytes;
+  if (payloadLen > maxBinaryBytes || payloadLen > 4294967295) {
+    throw new WireFrameError("BINARY_TOO_LARGE", `binary frame exceeds limit (${payloadLen} > ${maxBinaryBytes})`);
+  }
+  const out = Buffer.allocUnsafe(MULTIPLEX_BINARY_PREFIX_BYTES + payloadLen);
+  out[0] = BINARY_FRAME_SENTINEL;
+  out.writeUInt32LE(payloadLen, 1);
+  out[5] = BINARY_BLOB_KIND.BLOCK_DELTA;
+  out.writeBigUInt64LE(BigInt(Math.max(0, Math.floor(seq))), 6);
+  out.writeBigUInt64LE(BigInt(Math.max(0, Math.floor(payload.offset))), 14);
+  out[22] = blockKindCode;
+  out.writeUInt16LE(runIdBytes, 23);
+  out.writeUInt16LE(liveIdBytes, 25);
+  out.writeUInt16LE(partIdBytes, 27);
+  let pos = 29;
+  if (runIdBytes > 0) pos += out.write(safeRunId, pos, runIdBytes, "utf8");
+  if (liveIdBytes > 0) pos += out.write(safeLiveId, pos, liveIdBytes, "utf8");
+  if (partIdBytes > 0) pos += out.write(safePartId, pos, partIdBytes, "utf8");
+  if (blockKindCode === BINARY_BLOCK_KIND_CUSTOM) {
+    out.writeUInt16LE(customKindBytes, pos);
+    pos += 2;
+    if (customKindBytes > 0) pos += out.write(safeCustomKind, pos, customKindBytes, "utf8");
+  }
+  if (deltaBytes > 0) out.write(safeDelta, pos, deltaBytes, "utf8");
   return out;
 }
 var WireStreamDecoder = class {
@@ -3018,11 +3191,22 @@ var DualLaneScheduler = class {
   enqueueBinary(frame, latestSnapshot) {
     const encoded = encodeWireFrame({ kind: "binary", frame }, this.maxLineBytes, this.maxBinaryBytes);
     if (this.dataInReset || this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes) {
-      const droppedThroughSeq = this.dataQueue[this.dataQueue.length - 1]?.envelope?.seq;
+      const lastItem = this.dataQueue[this.dataQueue.length - 1];
+      const droppedThroughSeq = lastItem?.seq ?? lastItem?.envelope?.seq;
       return this.triggerDataReset(droppedThroughSeq, latestSnapshot);
     }
     this.dataQueuedBytes += encoded.length;
     this.dataQueue.push({ kind: "binary", binaryFrame: frame, encoded, byteLength: encoded.length });
+    return "enqueued";
+  }
+  enqueuePreEncodedBinary(encoded, seq, latestSnapshot) {
+    if (this.dataInReset || this.maxDataCreditWindow > 0 && encoded.length > this.maxDataCreditWindow || this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes) {
+      const lastItem = this.dataQueue[this.dataQueue.length - 1];
+      const droppedThroughSeq = seq ?? lastItem?.seq ?? lastItem?.envelope?.seq;
+      return this.triggerDataReset(droppedThroughSeq, latestSnapshot);
+    }
+    this.dataQueuedBytes += encoded.length;
+    this.dataQueue.push({ kind: "binary", encoded, byteLength: encoded.length, seq });
     return "enqueued";
   }
   popNext() {
@@ -3075,6 +3259,11 @@ var NativeHostTransport = class {
   socketPath;
   decoder;
   scheduler;
+  maxBinaryBytes;
+  binaryDeltaCoalesceMs;
+  binaryDeltaMaxBytes;
+  pendingBinaryDelta;
+  binaryDeltaTimer;
   callbacks;
   leaseCleanup;
   closed = false;
@@ -3082,6 +3271,11 @@ var NativeHostTransport = class {
   constructor(options = {}) {
     const maxLine = options.maxLineBytes ?? DEFAULT_MAX_JSON_LINE_BYTES;
     const maxBinary = options.maxBinaryBytes ?? DEFAULT_MAX_BINARY_FRAME_BYTES;
+    const dataCredit = options.dataCreditBytes ?? DEFAULT_DATA_CREDIT_BYTES;
+    this.maxBinaryBytes = maxBinary;
+    this.binaryDeltaCoalesceMs = options.binaryDeltaCoalesceMs ?? DEFAULT_BINARY_DELTA_COALESCE_MS;
+    const capByWindow = Math.max(1024, Math.min(maxBinary, dataCredit) - 256);
+    this.binaryDeltaMaxBytes = Math.min(options.binaryDeltaMaxBytes ?? DEFAULT_BINARY_DELTA_MAX_BYTES, capByWindow);
     this.decoder = new WireStreamDecoder(maxLine, maxBinary);
     this.scheduler = new DualLaneScheduler({ ...options, maxLineBytes: maxLine, maxBinaryBytes: maxBinary });
     if (options.stdinLease !== void 0 && options.stdinLease !== null) {
@@ -3193,6 +3387,7 @@ var NativeHostTransport = class {
     return this.scheduler.availableCredit(lane);
   }
   clearDataReset() {
+    this.clearPendingBinaryDelta();
     this.scheduler.clearDataReset();
   }
   ackDataReset(throughSeq) {
@@ -3201,12 +3396,92 @@ var NativeHostTransport = class {
   get isDataInReset() {
     return this.scheduler.isDataInReset;
   }
+  clearPendingBinaryDelta() {
+    if (this.binaryDeltaTimer !== void 0) {
+      clearTimeout(this.binaryDeltaTimer);
+      this.binaryDeltaTimer = void 0;
+    }
+    this.pendingBinaryDelta = void 0;
+  }
+  flushPendingBinaryDelta() {
+    if (this.binaryDeltaTimer !== void 0) {
+      clearTimeout(this.binaryDeltaTimer);
+      this.binaryDeltaTimer = void 0;
+    }
+    const pending = this.pendingBinaryDelta;
+    if (!pending) return "enqueued";
+    this.pendingBinaryDelta = void 0;
+    const delta = pending.parts.length === 1 ? pending.parts[0] : pending.parts.join("");
+    const encoded = encodeBinaryBlockDeltaWireFrame(
+      pending.seq,
+      {
+        runId: pending.runId,
+        liveId: pending.liveId,
+        partId: pending.partId,
+        blockKind: pending.blockKind,
+        offset: pending.offset,
+        delta
+      },
+      this.maxBinaryBytes
+    );
+    const outcome = this.scheduler.enqueuePreEncodedBinary(encoded, pending.seq, pending.latestSnapshot);
+    this.flush();
+    return outcome;
+  }
+  sendBlockDelta(seq, runId, liveId, partId, blockKind, offset, delta, utf8Bytes, latestSnapshot) {
+    if (this.closed) return "enqueued";
+    if (this.scheduler.isDataInReset) {
+      this.clearPendingBinaryDelta();
+      return "reset_triggered";
+    }
+    const pending = this.pendingBinaryDelta;
+    if (pending) {
+      if (pending.runId === runId && pending.liveId === liveId && pending.partId === partId && pending.blockKind === blockKind && offset === pending.offset + pending.utf8Bytes && pending.utf8Bytes + utf8Bytes <= this.binaryDeltaMaxBytes) {
+        pending.parts.push(delta);
+        pending.utf8Bytes += utf8Bytes;
+        pending.seq = seq;
+        if (latestSnapshot !== void 0) pending.latestSnapshot = latestSnapshot;
+        if (pending.utf8Bytes >= this.binaryDeltaMaxBytes) {
+          return this.flushPendingBinaryDelta();
+        }
+        return "enqueued";
+      }
+      const flushed = this.flushPendingBinaryDelta();
+      if (flushed === "reset_triggered") return flushed;
+    }
+    this.pendingBinaryDelta = {
+      seq,
+      runId,
+      liveId,
+      partId,
+      blockKind,
+      offset,
+      parts: [delta],
+      utf8Bytes,
+      latestSnapshot
+    };
+    if (this.binaryDeltaCoalesceMs <= 0 || utf8Bytes >= this.binaryDeltaMaxBytes) {
+      return this.flushPendingBinaryDelta();
+    }
+    this.binaryDeltaTimer = setTimeout(() => {
+      this.binaryDeltaTimer = void 0;
+      this.flushPendingBinaryDelta();
+    }, this.binaryDeltaCoalesceMs);
+    this.binaryDeltaTimer.unref?.();
+    return "enqueued";
+  }
   sendEnvelope(envelope, latestSnapshot) {
+    if (this.pendingBinaryDelta !== void 0) {
+      this.flushPendingBinaryDelta();
+    }
     const outcome = this.scheduler.enqueue(envelope, latestSnapshot);
     this.flush();
     return outcome;
   }
   sendBinary(frame, latestSnapshot) {
+    if (this.pendingBinaryDelta !== void 0) {
+      this.flushPendingBinaryDelta();
+    }
     const outcome = this.scheduler.enqueueBinary(frame, latestSnapshot);
     this.flush();
     return outcome;
@@ -3229,6 +3504,7 @@ var NativeHostTransport = class {
   async close(reason = "closed") {
     if (this.closed) return;
     this.closed = true;
+    this.clearPendingBinaryDelta();
     this.leaseCleanup?.();
     this.leaseCleanup = void 0;
     const stream = this.stream;
@@ -3625,6 +3901,7 @@ function extractOpParams(payload) {
 }
 async function resolveAvailableModels(modelRuntime) {
   if (!modelRuntime) return [];
+  await modelRuntime.ensureAllBuiltinsLoaded?.();
   if (typeof modelRuntime.getAvailable === "function") {
     try {
       return await modelRuntime.getAvailable();
@@ -4015,15 +4292,24 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           }
         } else if (type === "message_update") {
           const ame = ev.assistantMessageEvent;
-          if (ame && (ame.type === "text_delta" || ame.type === "thinking_delta") && typeof ame.delta === "string") {
+          const ameType = ame?.type;
+          if (ame && (ameType === "text_delta" || ameType === "thinking_delta") && typeof ame.delta === "string") {
             const liveId = currentAssistantLiveId ?? allocateAssistantLiveId();
             listener({
               type: "message_update",
               runId: currentRunId,
               liveId,
               partId: String(ame.contentIndex ?? 0),
-              blockKind: ame.type === "thinking_delta" ? "thinking" : "text",
+              blockKind: ameType === "thinking_delta" ? "thinking" : "text",
               delta: ame.delta
+            });
+          } else if (ame && (ameType === "thinking_start" || ameType === "thinking_end" || ameType === "text_start" || ameType === "text_end" || ameType === "toolcall_start" || ameType === "toolcall_end")) {
+            listener({
+              type: "message_update",
+              runId: currentRunId,
+              liveId: currentAssistantLiveId,
+              assistantMessageEvent: ame,
+              message: ev.message
             });
           }
         } else if (type === "tool_execution_start") {

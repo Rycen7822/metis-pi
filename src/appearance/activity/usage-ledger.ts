@@ -90,25 +90,55 @@ export class UsageLedger {
   #confirmed = new Map<string, UsageRecord>();
   /** Corrections preserve insertion order: an older request stays older. */
   #lastKey: string | undefined;
-  #totals: UsageRecord | undefined;
+  #totals: UsageRecord = { ...ZERO };
+  #totalsDirty = false;
+  #costCount = 0;
 
   /** Confirm final usage for a request/entry. Same key replaces (correction),
    * never double-counts. Returns false when the usage carried no valid data. */
   confirm(key: string, raw: RawUsage | undefined): boolean {
     const rec = toUsageRecord(raw);
     if (!rec) return false;
-    if (!this.#confirmed.has(key)) this.#lastKey = key;
+    const prev = this.#confirmed.get(key);
+    if (!prev) {
+      this.#lastKey = key;
+      this.#confirmed.set(key, rec);
+      if (!this.#totalsDirty) {
+        addInto(this.#totals, rec);
+        if (rec.costTotal !== undefined) this.#costCount += 1;
+      }
+      return true;
+    }
     this.#confirmed.set(key, rec);
-    this.#totals = undefined;
+    if (!this.#totalsDirty) {
+      if (prev.costTotal !== undefined) {
+        this.#totalsDirty = true;
+      } else {
+        this.#totals.input += rec.input - prev.input;
+        this.#totals.output += rec.output - prev.output;
+        this.#totals.cacheRead += rec.cacheRead - prev.cacheRead;
+        this.#totals.cacheWrite += rec.cacheWrite - prev.cacheWrite;
+        if (rec.costTotal !== undefined) {
+          this.#totals.costTotal = (this.#totals.costTotal ?? 0) + rec.costTotal;
+          this.#costCount += 1;
+        }
+      }
+    }
     return true;
   }
 
-  /** Recompute only after confirmations change; scrolling only copies the
-   * cached totals, so callers cannot mutate the next frame's data. */
+  /** Return a copy of running totals in O(1); only recomputes after a cost correction. */
   totals(): UsageRecord {
-    if (!this.#totals) {
-      this.#totals = { ...ZERO };
-      for (const rec of this.#confirmed.values()) addInto(this.#totals, rec);
+    if (this.#totalsDirty) {
+      const next: UsageRecord = { ...ZERO };
+      let costCount = 0;
+      for (const rec of this.#confirmed.values()) {
+        addInto(next, rec);
+        if (rec.costTotal !== undefined) costCount += 1;
+      }
+      this.#totals = next;
+      this.#costCount = costCount;
+      this.#totalsDirty = false;
     }
     return { ...this.#totals };
   }
@@ -141,7 +171,9 @@ export class UsageLedger {
   reset(): void {
     this.#confirmed.clear();
     this.#lastKey = undefined;
-    this.#totals = undefined;
+    this.#totals = { ...ZERO };
+    this.#totalsDirty = false;
+    this.#costCount = 0;
   }
 
   get confirmedCount(): number {

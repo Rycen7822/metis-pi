@@ -3,6 +3,7 @@ import net, { type Server, type Socket } from "node:net";
 import path from "node:path";
 import type { Duplex, Readable } from "node:stream";
 import {
+	BINARY_BLOB_KIND,
 	BINARY_FRAME_SENTINEL,
 	BINARY_HEADER_BYTES,
 	type BinaryFrame,
@@ -21,6 +22,12 @@ import {
 } from "./protocol-types.ts";
 
 const MULTIPLEX_BINARY_PREFIX_BYTES = 1 + BINARY_HEADER_BYTES;
+const BINARY_BLOCK_DELTA_HEADER_BYTES = 23;
+const BINARY_BLOCK_KIND_TEXT = 0;
+const BINARY_BLOCK_KIND_THINKING = 1;
+const BINARY_BLOCK_KIND_CUSTOM = 255;
+const DEFAULT_BINARY_DELTA_COALESCE_MS = 16;
+const DEFAULT_BINARY_DELTA_MAX_BYTES = 32 * 1024;
 const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
 export type WireFrameErrorCode =
@@ -193,6 +200,121 @@ export function encodeWireFrame(
 	out[0] = BINARY_FRAME_SENTINEL;
 	encoded.copy(out, 1);
 	return out;
+}
+
+export function encodeBinaryBlockDeltaWireFrame(
+	seq: number,
+	payload: BlockDeltaPayload,
+	maxBinaryBytes: number = DEFAULT_MAX_BINARY_FRAME_BYTES,
+): Buffer {
+	const safeRunId = toWellFormedUtf8(payload.runId);
+	const safeLiveId = toWellFormedUtf8(payload.liveId);
+	const safePartId = toWellFormedUtf8(payload.partId);
+	const safeDelta = toWellFormedUtf8(payload.delta);
+	const blockKindCode =
+		payload.blockKind === "text"
+			? BINARY_BLOCK_KIND_TEXT
+			: payload.blockKind === "thinking"
+				? BINARY_BLOCK_KIND_THINKING
+				: BINARY_BLOCK_KIND_CUSTOM;
+	const safeCustomKind = blockKindCode === BINARY_BLOCK_KIND_CUSTOM ? toWellFormedUtf8(payload.blockKind) : "";
+
+	const runIdBytes = Buffer.byteLength(safeRunId, "utf8");
+	const liveIdBytes = Buffer.byteLength(safeLiveId, "utf8");
+	const partIdBytes = Buffer.byteLength(safePartId, "utf8");
+	const customKindBytes = blockKindCode === BINARY_BLOCK_KIND_CUSTOM ? Buffer.byteLength(safeCustomKind, "utf8") : 0;
+	const deltaBytes = Buffer.byteLength(safeDelta, "utf8");
+
+	if (runIdBytes > 0xffff || liveIdBytes > 0xffff || partIdBytes > 0xffff || customKindBytes > 0xffff) {
+		throw new WireFrameError("BINARY_TOO_LARGE", "binary block.delta metadata exceeds u16 field limit");
+	}
+
+	const payloadLen =
+		BINARY_BLOCK_DELTA_HEADER_BYTES +
+		runIdBytes +
+		liveIdBytes +
+		partIdBytes +
+		(blockKindCode === BINARY_BLOCK_KIND_CUSTOM ? 2 + customKindBytes : 0) +
+		deltaBytes;
+	if (payloadLen > maxBinaryBytes || payloadLen > 0xffffffff) {
+		throw new WireFrameError("BINARY_TOO_LARGE", `binary frame exceeds limit (${payloadLen} > ${maxBinaryBytes})`);
+	}
+
+	const out = Buffer.allocUnsafe(MULTIPLEX_BINARY_PREFIX_BYTES + payloadLen);
+	out[0] = BINARY_FRAME_SENTINEL;
+	out.writeUInt32LE(payloadLen, 1);
+	out[5] = BINARY_BLOB_KIND.BLOCK_DELTA;
+	out.writeBigUInt64LE(BigInt(Math.max(0, Math.floor(seq))), 6);
+	out.writeBigUInt64LE(BigInt(Math.max(0, Math.floor(payload.offset))), 14);
+	out[22] = blockKindCode;
+	out.writeUInt16LE(runIdBytes, 23);
+	out.writeUInt16LE(liveIdBytes, 25);
+	out.writeUInt16LE(partIdBytes, 27);
+
+	let pos = 29;
+	if (runIdBytes > 0) pos += out.write(safeRunId, pos, runIdBytes, "utf8");
+	if (liveIdBytes > 0) pos += out.write(safeLiveId, pos, liveIdBytes, "utf8");
+	if (partIdBytes > 0) pos += out.write(safePartId, pos, partIdBytes, "utf8");
+	if (blockKindCode === BINARY_BLOCK_KIND_CUSTOM) {
+		out.writeUInt16LE(customKindBytes, pos);
+		pos += 2;
+		if (customKindBytes > 0) pos += out.write(safeCustomKind, pos, customKindBytes, "utf8");
+	}
+	if (deltaBytes > 0) out.write(safeDelta, pos, deltaBytes, "utf8");
+	return out;
+}
+
+export function decodeBinaryBlockDeltaPayload(raw: Uint8Array): { seq: number; payload: BlockDeltaPayload } {
+	if (raw.byteLength < BINARY_BLOCK_DELTA_HEADER_BYTES) {
+		throw new WireFrameError("TRUNCATED_BINARY", "truncated binary block.delta header");
+	}
+	const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+	const seq = Number(view.getBigUint64(0, true));
+	const offset = Number(view.getBigUint64(8, true));
+	const blockKindCode = raw[16]!;
+	const runIdLen = view.getUint16(17, true);
+	const liveIdLen = view.getUint16(19, true);
+	const partIdLen = view.getUint16(21, true);
+	let pos = BINARY_BLOCK_DELTA_HEADER_BYTES;
+	if (pos + runIdLen + liveIdLen + partIdLen > raw.byteLength) {
+		throw new WireFrameError("TRUNCATED_BINARY", "truncated binary block.delta metadata");
+	}
+	let runId: string;
+	let liveId: string;
+	let partId: string;
+	let blockKind: string;
+	let delta: string;
+	try {
+		runId = UTF8_DECODER.decode(raw.subarray(pos, pos + runIdLen));
+		pos += runIdLen;
+		liveId = UTF8_DECODER.decode(raw.subarray(pos, pos + liveIdLen));
+		pos += liveIdLen;
+		partId = UTF8_DECODER.decode(raw.subarray(pos, pos + partIdLen));
+		pos += partIdLen;
+		if (blockKindCode === BINARY_BLOCK_KIND_TEXT) {
+			blockKind = "text";
+		} else if (blockKindCode === BINARY_BLOCK_KIND_THINKING) {
+			blockKind = "thinking";
+		} else if (blockKindCode === BINARY_BLOCK_KIND_CUSTOM) {
+			if (pos + 2 > raw.byteLength) {
+				throw new WireFrameError("TRUNCATED_BINARY", "truncated custom blockKind length");
+			}
+			const kindLen = view.getUint16(pos, true);
+			pos += 2;
+			if (pos + kindLen > raw.byteLength) {
+				throw new WireFrameError("TRUNCATED_BINARY", "truncated custom blockKind");
+			}
+			blockKind = UTF8_DECODER.decode(raw.subarray(pos, pos + kindLen));
+			pos += kindLen;
+		} else {
+			throw new WireFrameError("INVALID_JSON", `unknown binary blockKind code ${blockKindCode}`);
+		}
+		delta = UTF8_DECODER.decode(raw.subarray(pos));
+	} catch (error) {
+		if (error instanceof WireFrameError) throw error;
+		throw new WireFrameError("INVALID_UTF8", error instanceof Error ? error.message : String(error));
+	}
+	return { seq, payload: { runId, liveId, partId, blockKind, offset, delta } };
 }
 
 export class WireStreamDecoder {
@@ -432,6 +554,7 @@ interface PendingWireItem {
 	binaryFrame?: BinaryFrame;
 	encoded?: Buffer;
 	byteLength: number;
+	seq?: number;
 	deltaParts?: string[];
 	deltaUtf8Bytes?: number;
 	deltaJsonBytes?: number;
@@ -656,11 +779,31 @@ export class DualLaneScheduler {
 	enqueueBinary(frame: BinaryFrame, latestSnapshot?: SnapshotKey): "enqueued" | "reset_triggered" {
 		const encoded = encodeWireFrame({ kind: "binary", frame }, this.maxLineBytes, this.maxBinaryBytes);
 		if (this.dataInReset || this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes) {
-			const droppedThroughSeq = this.dataQueue[this.dataQueue.length - 1]?.envelope?.seq;
+			const lastItem = this.dataQueue[this.dataQueue.length - 1];
+			const droppedThroughSeq = lastItem?.seq ?? lastItem?.envelope?.seq;
 			return this.triggerDataReset(droppedThroughSeq, latestSnapshot);
 		}
 		this.dataQueuedBytes += encoded.length;
 		this.dataQueue.push({ kind: "binary", binaryFrame: frame, encoded, byteLength: encoded.length });
+		return "enqueued";
+	}
+
+	enqueuePreEncodedBinary(
+		encoded: Buffer,
+		seq?: number,
+		latestSnapshot?: SnapshotKey,
+	): "enqueued" | "reset_triggered" {
+		if (
+			this.dataInReset ||
+			(this.maxDataCreditWindow > 0 && encoded.length > this.maxDataCreditWindow) ||
+			this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes
+		) {
+			const lastItem = this.dataQueue[this.dataQueue.length - 1];
+			const droppedThroughSeq = seq ?? lastItem?.seq ?? lastItem?.envelope?.seq;
+			return this.triggerDataReset(droppedThroughSeq, latestSnapshot);
+		}
+		this.dataQueuedBytes += encoded.length;
+		this.dataQueue.push({ kind: "binary", encoded, byteLength: encoded.length, seq });
 		return "enqueued";
 	}
 
@@ -723,6 +866,20 @@ export interface TransportCallbacks {
 
 export interface NativeHostTransportOptions extends DualLaneOptions {
 	stdinLease?: Readable | null;
+	binaryDeltaCoalesceMs?: number;
+	binaryDeltaMaxBytes?: number;
+}
+
+interface PendingBinaryDelta {
+	seq: number;
+	runId: string;
+	liveId: string;
+	partId: string;
+	blockKind: string;
+	offset: number;
+	parts: string[];
+	utf8Bytes: number;
+	latestSnapshot?: SnapshotKey;
 }
 
 export class NativeHostTransport {
@@ -731,6 +888,11 @@ export class NativeHostTransport {
 	private socketPath: string | undefined;
 	private readonly decoder: WireStreamDecoder;
 	private readonly scheduler: DualLaneScheduler;
+	private readonly maxBinaryBytes: number;
+	private readonly binaryDeltaCoalesceMs: number;
+	private readonly binaryDeltaMaxBytes: number;
+	private pendingBinaryDelta: PendingBinaryDelta | undefined;
+	private binaryDeltaTimer: ReturnType<typeof setTimeout> | undefined;
 	private callbacks: TransportCallbacks | undefined;
 	private leaseCleanup: (() => void) | undefined;
 	private closed = false;
@@ -739,6 +901,11 @@ export class NativeHostTransport {
 	constructor(options: NativeHostTransportOptions = {}) {
 		const maxLine = options.maxLineBytes ?? DEFAULT_MAX_JSON_LINE_BYTES;
 		const maxBinary = options.maxBinaryBytes ?? DEFAULT_MAX_BINARY_FRAME_BYTES;
+		const dataCredit = options.dataCreditBytes ?? DEFAULT_DATA_CREDIT_BYTES;
+		this.maxBinaryBytes = maxBinary;
+		this.binaryDeltaCoalesceMs = options.binaryDeltaCoalesceMs ?? DEFAULT_BINARY_DELTA_COALESCE_MS;
+		const capByWindow = Math.max(1024, Math.min(maxBinary, dataCredit) - 256);
+		this.binaryDeltaMaxBytes = Math.min(options.binaryDeltaMaxBytes ?? DEFAULT_BINARY_DELTA_MAX_BYTES, capByWindow);
 		this.decoder = new WireStreamDecoder(maxLine, maxBinary);
 		this.scheduler = new DualLaneScheduler({ ...options, maxLineBytes: maxLine, maxBinaryBytes: maxBinary });
 		if (options.stdinLease !== undefined && options.stdinLease !== null) {
@@ -863,6 +1030,7 @@ export class NativeHostTransport {
 	}
 
 	clearDataReset(): void {
+		this.clearPendingBinaryDelta();
 		this.scheduler.clearDataReset();
 	}
 
@@ -874,13 +1042,113 @@ export class NativeHostTransport {
 		return this.scheduler.isDataInReset;
 	}
 
+	private clearPendingBinaryDelta(): void {
+		if (this.binaryDeltaTimer !== undefined) {
+			clearTimeout(this.binaryDeltaTimer);
+			this.binaryDeltaTimer = undefined;
+		}
+		this.pendingBinaryDelta = undefined;
+	}
+
+	flushPendingBinaryDelta(): "enqueued" | "reset_triggered" {
+		if (this.binaryDeltaTimer !== undefined) {
+			clearTimeout(this.binaryDeltaTimer);
+			this.binaryDeltaTimer = undefined;
+		}
+		const pending = this.pendingBinaryDelta;
+		if (!pending) return "enqueued";
+		this.pendingBinaryDelta = undefined;
+		const delta = pending.parts.length === 1 ? pending.parts[0]! : pending.parts.join("");
+		const encoded = encodeBinaryBlockDeltaWireFrame(
+			pending.seq,
+			{
+				runId: pending.runId,
+				liveId: pending.liveId,
+				partId: pending.partId,
+				blockKind: pending.blockKind,
+				offset: pending.offset,
+				delta,
+			},
+			this.maxBinaryBytes,
+		);
+		const outcome = this.scheduler.enqueuePreEncodedBinary(encoded, pending.seq, pending.latestSnapshot);
+		this.flush();
+		return outcome;
+	}
+
+	sendBlockDelta(
+		seq: number,
+		runId: string,
+		liveId: string,
+		partId: string,
+		blockKind: string,
+		offset: number,
+		delta: string,
+		utf8Bytes: number,
+		latestSnapshot?: SnapshotKey,
+	): "enqueued" | "reset_triggered" {
+		if (this.closed) return "enqueued";
+		if (this.scheduler.isDataInReset) {
+			this.clearPendingBinaryDelta();
+			return "reset_triggered";
+		}
+		const pending = this.pendingBinaryDelta;
+		if (pending) {
+			if (
+				pending.runId === runId &&
+				pending.liveId === liveId &&
+				pending.partId === partId &&
+				pending.blockKind === blockKind &&
+				offset === pending.offset + pending.utf8Bytes &&
+				pending.utf8Bytes + utf8Bytes <= this.binaryDeltaMaxBytes
+			) {
+				pending.parts.push(delta);
+				pending.utf8Bytes += utf8Bytes;
+				pending.seq = seq;
+				if (latestSnapshot !== undefined) pending.latestSnapshot = latestSnapshot;
+				if (pending.utf8Bytes >= this.binaryDeltaMaxBytes) {
+					return this.flushPendingBinaryDelta();
+				}
+				return "enqueued";
+			}
+			const flushed = this.flushPendingBinaryDelta();
+			if (flushed === "reset_triggered") return flushed;
+		}
+		this.pendingBinaryDelta = {
+			seq,
+			runId,
+			liveId,
+			partId,
+			blockKind,
+			offset,
+			parts: [delta],
+			utf8Bytes,
+			latestSnapshot,
+		};
+		if (this.binaryDeltaCoalesceMs <= 0 || utf8Bytes >= this.binaryDeltaMaxBytes) {
+			return this.flushPendingBinaryDelta();
+		}
+		this.binaryDeltaTimer = setTimeout(() => {
+			this.binaryDeltaTimer = undefined;
+			this.flushPendingBinaryDelta();
+		}, this.binaryDeltaCoalesceMs);
+		(this.binaryDeltaTimer as unknown as { unref?: () => void }).unref?.();
+		return "enqueued";
+	}
+
 	sendEnvelope(envelope: WireEnvelope, latestSnapshot?: SnapshotKey): "enqueued" | "reset_triggered" {
+		if (this.pendingBinaryDelta !== undefined) {
+			this.flushPendingBinaryDelta();
+		}
 		const outcome = this.scheduler.enqueue(envelope, latestSnapshot);
 		this.flush();
 		return outcome;
 	}
 
 	sendBinary(frame: BinaryFrame, latestSnapshot?: SnapshotKey): "enqueued" | "reset_triggered" {
+		if (this.pendingBinaryDelta !== undefined) {
+			this.flushPendingBinaryDelta();
+		}
 		const outcome = this.scheduler.enqueueBinary(frame, latestSnapshot);
 		this.flush();
 		return outcome;
@@ -906,6 +1174,7 @@ export class NativeHostTransport {
 	async close(reason: string = "closed"): Promise<void> {
 		if (this.closed) return;
 		this.closed = true;
+		this.clearPendingBinaryDelta();
 		this.leaseCleanup?.();
 		this.leaseCleanup = undefined;
 

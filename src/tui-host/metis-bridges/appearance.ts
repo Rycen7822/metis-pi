@@ -97,6 +97,7 @@ export interface AppearanceSessionContextLike {
 	};
 	thinkingLevel?: unknown;
 	getContextUsage?: () => unknown;
+	getContextUsageStamp?: () => string;
 	getSessionEntries?: () => unknown[];
 	getToolSource?: (toolName: string) => string | undefined;
 }
@@ -315,7 +316,7 @@ export class AppearanceMetricsBridge implements MetisBridge {
 	private lastPublishedToolsVersion = -1;
 	private lastPublishedAt: number | undefined;
 	private coalesceTimer: ReturnType<typeof setTimeout> | undefined;
-	private cachedContextUsage: { at: number; value: ContextUsageTelemetry | undefined } | undefined;
+	private cachedContextUsage: { at: number; stamp?: string; value: ContextUsageTelemetry | undefined } | undefined;
 
 	constructor(options: AppearanceBridgeOptions = {}) {
 		this.now = options.now ?? (() => performance.now());
@@ -374,12 +375,14 @@ export class AppearanceMetricsBridge implements MetisBridge {
 		this.condenseTokens = undefined;
 		this.routedResponseModel = undefined;
 		this.throughput = undefined;
+		this.cachedContextUsage = undefined;
 		this.publishTelemetry();
 	}
 
 	onSessionStructureChange(entries?: unknown[]): void {
 		this.condenseTokens = undefined;
 		this.throughput = undefined;
+		this.cachedContextUsage = undefined;
 		const source = entries ?? this.context?.getSessionEntries?.();
 		if (Array.isArray(source)) this.ledger.rebuild(source);
 		this.publishTelemetry();
@@ -419,6 +422,15 @@ export class AppearanceMetricsBridge implements MetisBridge {
 		const role = nonEmptyString(message?.role);
 		if (role === "user") this.metrics.uiPromptEnd();
 		if (role) this.outcome.messageStart(role);
+	}
+
+	onStreamDeltaPhase(blockKind: string): void {
+		if (blockKind === "thinking") {
+			this.metrics.thinkingStart();
+		} else {
+			this.metrics.thinkingEnd();
+			this.metrics.setPhase("working");
+		}
 	}
 
 	onMessageUpdate(event: {
@@ -596,7 +608,9 @@ export class AppearanceMetricsBridge implements MetisBridge {
 			}
 		}
 		this.pendingSafetyNotice = openAISafetyNotice(lastAssistant);
-		this.cachedContextUsage = undefined;
+		if (!this.context?.getContextUsageStamp) {
+			this.cachedContextUsage = undefined;
+		}
 		this.suppressTickPublish = true;
 		try {
 			this.metrics.agentEnd();
@@ -635,7 +649,16 @@ export class AppearanceMetricsBridge implements MetisBridge {
 
 	private readContextUsage(allowCached: boolean): ContextUsageTelemetry | undefined {
 		const nowMs = this.now();
-		if (allowCached && this.cachedContextUsage !== undefined && nowMs - this.cachedContextUsage.at < 1000) {
+		const baseStamp = this.context?.getContextUsageStamp?.();
+		const stamp =
+			baseStamp !== undefined
+				? `${baseStamp}\0${nonEmptyString(this.context?.model?.provider) ?? ""}:${nonEmptyString(this.context?.model?.id) ?? ""}`
+				: undefined;
+		if (stamp !== undefined) {
+			if (this.cachedContextUsage !== undefined && this.cachedContextUsage.stamp === stamp) {
+				return this.cachedContextUsage.value;
+			}
+		} else if (allowCached && this.cachedContextUsage !== undefined && nowMs - this.cachedContextUsage.at < 1000) {
 			return this.cachedContextUsage.value;
 		}
 		let raw: unknown;
@@ -645,7 +668,7 @@ export class AppearanceMetricsBridge implements MetisBridge {
 			raw = undefined;
 		}
 		const value = toContextUsage(raw);
-		this.cachedContextUsage = { at: nowMs, value };
+		this.cachedContextUsage = { at: nowMs, ...(stamp !== undefined ? { stamp } : {}), value };
 		return value;
 	}
 

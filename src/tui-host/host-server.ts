@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { type HistorySessionSource, HistoryViewService } from "./history-view.ts";
+import { APPEARANCE_BRIDGE_ID, type AppearanceMetricsBridge } from "./metis-bridges/appearance.ts";
 import { emptyCompletionResult } from "./metis-bridges/bridge-helpers.ts";
 import { MetisBridgeRegistry } from "./metis-bridges/registry.ts";
 import {
@@ -22,6 +23,8 @@ import {
 import {
 	type AckPayload,
 	type ActionPayload,
+	BINARY_BLOCK_DELTA_CAPABILITY,
+	type BlockDeltaPayload,
 	type BlockedKind,
 	type BodyPartRequestPayload,
 	type BootDecisionKind,
@@ -95,7 +98,14 @@ export type HeadlessSessionEvent =
 			partId?: string;
 			blockKind?: string;
 			delta?: string;
-			assistantMessageEvent?: { type?: string; delta?: string; contentIndex?: number };
+			message?: Record<string, unknown>;
+			assistantMessageEvent?: {
+				type?: string;
+				delta?: string;
+				contentIndex?: number;
+				toolCall?: { name?: unknown };
+				partial?: { content?: Array<Record<string, unknown>> };
+			};
 	  }
 	| {
 			type: "tool_args_received";
@@ -224,6 +234,7 @@ export class NativeHostServer {
 	private seq = 0;
 	private sessionEpoch = 0;
 	private negotiated = false;
+	private binaryBlockDeltaEnabled = false;
 	private disposed = false;
 	private readerAttached = false;
 	private bootstrapStarted = false;
@@ -231,6 +242,7 @@ export class NativeHostServer {
 	private activeRunId: string | undefined;
 	private activeRunAssistantSeq = 0;
 	private currentAssistantLiveId: string | undefined;
+	private lastStreamDeltaBlockKind: string | undefined;
 	private activeRunTurns = 0;
 	private activeRunMessages = 0;
 	private activeRunToolResults = 0;
@@ -244,6 +256,7 @@ export class NativeHostServer {
 	private historyView: HistoryViewService | undefined;
 	private unsubscribeSession: (() => void) | undefined;
 	private unsubscribeEntryLink: (() => void) | undefined;
+	private controlledGcTimer: ReturnType<typeof setTimeout> | undefined;
 	private readonly releaseNativeHostLease: () => void;
 
 	constructor(options: NativeHostServerOptions) {
@@ -289,7 +302,7 @@ export class NativeHostServer {
 			setWorking: (visible, message, hiddenThinkingLabel) =>
 				this.uiController.setWorkingState(visible, message, hiddenThinkingLabel),
 			emitStreamStarted: (payload) => this.emit("control", "run.started", payload),
-			emitBlockDelta: (payload) => this.emit("data", "block.delta", payload),
+			emitBlockDelta: (payload) => this.emitBlockDeltaFast(payload),
 			emitToolStarted: (payload) => this.emit("data", "tool.started", payload),
 			emitToolPreview: (payload) => this.emit("data", "tool.preview", payload),
 			emitToolFinished: (payload) => this.emit("data", "tool.finished", payload),
@@ -317,6 +330,51 @@ export class NativeHostServer {
 
 	getAckedSeq(lane: Lane): number {
 		return this.ackedSeqByLane.get(lane) ?? 0;
+	}
+
+	private hasBoundedSemiSpace(): boolean {
+		const tokens: string[] = [];
+		for (let i = 0; i < process.execArgv.length; i += 1) {
+			const arg = process.execArgv[i]!;
+			if (arg === "-e" || arg === "--eval" || arg === "-p" || arg === "--print") {
+				i += 1;
+				continue;
+			}
+			tokens.push(arg);
+		}
+		if (process.env.NODE_OPTIONS) {
+			tokens.push(...process.env.NODE_OPTIONS.trim().split(/\s+/));
+		}
+		for (let i = 0; i < tokens.length; i += 1) {
+			const tok = tokens[i]!;
+			if (tok === "--optimize-for-size") return true;
+			if (tok.startsWith("--max-semi-space-size=")) {
+				const sizeMiB = Number(tok.slice("--max-semi-space-size=".length));
+				if (Number.isFinite(sizeMiB) && sizeMiB > 0 && sizeMiB <= 16) return true;
+			} else if (tok === "--max-semi-space-size" && i + 1 < tokens.length) {
+				const sizeMiB = Number(tokens[i + 1]);
+				if (Number.isFinite(sizeMiB) && sizeMiB > 0 && sizeMiB <= 16) return true;
+			}
+		}
+		return false;
+	}
+
+	private scheduleControlledGc(delayMs = 200): void {
+		if (this.disposed || process.env.METIS_CONTROLLED_GC !== "1") return;
+		const gcFn = (globalThis as { gc?: () => void }).gc;
+		if (typeof gcFn !== "function") return;
+		if (process.env.METIS_CONTROLLED_GC_FORCE !== "1" && !this.hasBoundedSemiSpace()) return;
+		if (this.controlledGcTimer) clearTimeout(this.controlledGcTimer);
+		this.controlledGcTimer = setTimeout(() => {
+			this.controlledGcTimer = undefined;
+			if (this.disposed || this.activeRunId) return;
+			try {
+				gcFn();
+			} catch {
+				return;
+			}
+		}, delayMs);
+		this.controlledGcTimer.unref?.();
 	}
 
 	private attachTransport(): void {
@@ -354,6 +412,26 @@ export class NativeHostServer {
 			payload,
 		};
 		this.transport.sendEnvelope(env, this.historyView?.currentSnapshotKey("chat"));
+	}
+
+	private emitBlockDeltaFast(payload: BlockDeltaPayload, utf8Bytes?: number): void {
+		if (this.disposed) return;
+		if (this.binaryBlockDeltaEnabled) {
+			const bytes = utf8Bytes ?? Buffer.byteLength(payload.delta, "utf8");
+			this.transport.sendBlockDelta(
+				this.nextSeq(),
+				payload.runId,
+				payload.liveId,
+				payload.partId,
+				payload.blockKind,
+				payload.offset,
+				payload.delta,
+				bytes,
+				this.historyView?.currentSnapshotKey("chat"),
+			);
+			return;
+		}
+		this.emit("data", "block.delta", payload);
 	}
 
 	private sendResponse(requestId: string, ok: boolean, result?: unknown, error?: ProtocolError): void {
@@ -542,6 +620,11 @@ export class NativeHostServer {
 		}
 
 		this.negotiated = true;
+		const clientCaps = Array.isArray(payload.capabilities) ? payload.capabilities : [];
+		this.binaryBlockDeltaEnabled = clientCaps.includes(BINARY_BLOCK_DELTA_CAPABILITY);
+		const negotiatedCaps = this.binaryBlockDeltaEnabled
+			? [...NATIVE_UI_CAPABILITIES, BINARY_BLOCK_DELTA_CAPABILITY]
+			: [...NATIVE_UI_CAPABILITIES];
 		this.emit(
 			"control",
 			"negotiated",
@@ -551,7 +634,7 @@ export class NativeHostServer {
 				release: this.release,
 				connectionId: this.connectionId,
 				mode: "native-ui",
-				capabilities: [...NATIVE_UI_CAPABILITIES],
+				capabilities: negotiatedCaps,
 				limits: this.limits,
 			},
 			requestId,
@@ -587,6 +670,7 @@ export class NativeHostServer {
 				...(cwd ? { cwd } : {}),
 				diagnostics: session.diagnostics ?? [],
 			});
+			this.scheduleControlledGc();
 			if (!this.disposed) {
 				void Promise.resolve(session.onReady?.()).catch((error: unknown) => {
 					if (this.disposed) return;
@@ -699,6 +783,7 @@ export class NativeHostServer {
 				this.activeRunId = incomingRunId;
 				this.activeRunAssistantSeq = 0;
 				this.currentAssistantLiveId = undefined;
+				this.lastStreamDeltaBlockKind = undefined;
 				this.activeRunTurns = 0;
 				this.activeRunMessages = 0;
 				this.activeRunToolResults = 0;
@@ -715,18 +800,46 @@ export class NativeHostServer {
 					const runId = event.runId ?? this.activeRunId ?? "run-unknown";
 					this.activeRunAssistantSeq += 1;
 					this.currentAssistantLiveId = event.liveId ?? `${runId}:msg:${this.activeRunAssistantSeq}`;
+					this.lastStreamDeltaBlockKind = undefined;
 				}
 				return;
 			}
 			case "message_update": {
 				const delta = event.delta ?? event.assistantMessageEvent?.delta;
-				if (!delta) return;
+				if (!delta) {
+					if (event.assistantMessageEvent) {
+						this.lastStreamDeltaBlockKind = undefined;
+						this.bridges.get<AppearanceMetricsBridge>(APPEARANCE_BRIDGE_ID)?.onMessageUpdate({
+							message: event.message,
+							assistantMessageEvent: event.assistantMessageEvent,
+						});
+					}
+					return;
+				}
 				const runId = event.runId ?? this.activeRunId ?? "run-unknown";
 				const liveId = event.liveId ?? this.currentAssistantLiveId ?? `${runId}:msg:1`;
 				const partId = event.partId ?? String(event.assistantMessageEvent?.contentIndex ?? 0);
 				const blockKind = event.blockKind ?? event.assistantMessageEvent?.type ?? "text";
-				const offset = this.partByteOffsets.nextOffset(liveId, partId, delta);
-				this.emit("data", "block.delta", { runId, liveId, partId, blockKind, offset, delta });
+				if (blockKind !== this.lastStreamDeltaBlockKind) {
+					this.lastStreamDeltaBlockKind = blockKind;
+					this.bridges.get<AppearanceMetricsBridge>(APPEARANCE_BRIDGE_ID)?.onStreamDeltaPhase(blockKind);
+				}
+				const { offset, utf8Bytes } = this.partByteOffsets.advance(liveId, partId, delta);
+				if (this.binaryBlockDeltaEnabled) {
+					this.transport.sendBlockDelta(
+						this.nextSeq(),
+						runId,
+						liveId,
+						partId,
+						blockKind,
+						offset,
+						delta,
+						utf8Bytes,
+						this.historyView?.currentSnapshotKey("chat"),
+					);
+				} else {
+					this.emit("data", "block.delta", { runId, liveId, partId, blockKind, offset, delta });
+				}
 				return;
 			}
 			case "tool_args_received": {
@@ -833,7 +946,9 @@ export class NativeHostServer {
 					...(event.error ? { error: event.error } : {}),
 				});
 				this.activeRunId = undefined;
+				this.lastStreamDeltaBlockKind = undefined;
 				this.partByteOffsets.clear();
+				this.scheduleControlledGc();
 				return;
 			}
 		}
@@ -894,6 +1009,7 @@ export class NativeHostServer {
 			case "turn.compact":
 				await session.compact?.((env.payload as { customInstructions?: string }).customInstructions, signal);
 				this.ackOk(env.id);
+				this.scheduleControlledGc();
 				return;
 			case "turn.abort_compaction":
 				await session.abortCompaction?.();
@@ -991,6 +1107,10 @@ export class NativeHostServer {
 	async shutdown(reason: string = "shutdown"): Promise<void> {
 		if (this.disposed) return;
 		this.disposed = true;
+		if (this.controlledGcTimer) {
+			clearTimeout(this.controlledGcTimer);
+			this.controlledGcTimer = undefined;
+		}
 
 		for (const [requestId, pending] of this.pendingBootDecisions) {
 			this.consumedBootRequestIds.add(requestId);

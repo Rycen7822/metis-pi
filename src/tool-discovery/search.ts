@@ -1,5 +1,13 @@
 import type { ToolInfo } from "@earendil-works/pi-coding-agent";
-import { toCodemodeIdentifier } from "@earendil-works/pi-codemode";
+import type { toCodemodeIdentifier as ToCodemodeIdentifier } from "@earendil-works/pi-codemode/declarations";
+import { loadHostPackageSync } from "../lazy-extension.ts";
+
+let cachedCodemodeDecl: { toCodemodeIdentifier: typeof ToCodemodeIdentifier } | undefined;
+const toCodemodeIdentifier: typeof ToCodemodeIdentifier = (...args) =>
+  (cachedCodemodeDecl ??= loadHostPackageSync<{ toCodemodeIdentifier: typeof ToCodemodeIdentifier }>(
+    import.meta.url,
+    "@earendil-works/pi-codemode/declarations",
+  )).toCodemodeIdentifier(...args);
 
 export const TOOL_SEARCH_NAME = "tool_search";
 export const DEFAULT_TOOL_SEARCH_LIMIT = 8;

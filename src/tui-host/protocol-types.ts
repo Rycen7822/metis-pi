@@ -93,8 +93,11 @@ export const BINARY_BLOB_KIND = {
 	IMAGE: 1,
 	BODY_CHUNK: 2,
 	ATTACHMENT: 3,
+	BLOCK_DELTA: 4,
 } as const;
 export type BinaryBlobKindByte = number;
+
+export const BINARY_BLOCK_DELTA_CAPABILITY = "binary_block_delta" as const;
 
 export interface WireLimits {
 	maxJsonLineBytes: number;

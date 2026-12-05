@@ -22,7 +22,8 @@ export function registerAskUserQuestionReconciler(pi: ExtensionAPI): void {
 		fault = message;
 	};
 	const reconcile = (ctx: ExtensionContext, start = false) => {
-		const current = pi.getAllTools().find(tool => tool.name === ASK_USER_QUESTION_TOOL_NAME);
+		let allTools = pi.getAllTools();
+		const current = allTools.find(tool => tool.name === ASK_USER_QUESTION_TOOL_NAME);
 		if (current && current.sourceInfo.path !== ownerPath) {
 			diagnose(ctx, "Metis questions inactive: another ask_user_question provider is loaded; " +
 				"remove the old plugin before enabling this tool.");
@@ -43,26 +44,32 @@ export function registerAskUserQuestionReconciler(pi: ExtensionAPI): void {
 		if (exposure !== next || start) {
 			registerAskUserQuestionTool(pi, next, config, ctx.mode === "tui");
 			exposure = next;
+			allTools = pi.getAllTools();
 		}
-		const owned = pi.getAllTools().some(tool =>
+		const owned = allTools.some(tool =>
 			tool.name === ASK_USER_QUESTION_TOOL_NAME && tool.sourceInfo.path === ownerPath);
 		if (next === "hidden" || !owned) {
 			diagnose(ctx);
 			return false;
 		}
-		const discovery = pi.getAllTools().filter(tool =>
+		const discovery = allTools.filter(tool =>
 			(tool.name === "codemode" && tool.sourceInfo.path === "builtin:codemode") ||
 			isToolSearch(tool));
-		const active = pi.getActiveTools();
-		if (start && !discovery.some(tool => active.includes(tool.name))) {
+		let active = pi.getActiveTools();
+		let activeSet = new Set(active);
+		if (start && !discovery.some(tool => activeSet.has(tool.name))) {
 			const gateway = discovery.find(tool => tool.name === "codemode") ??
 				discovery.find(tool => tool.name === "tool_search");
-			if (gateway) pi.setActiveTools([...active, gateway.name]);
+			if (gateway) {
+				pi.setActiveTools([...active, gateway.name]);
+				active = pi.getActiveTools();
+				activeSet = new Set(active);
+			}
 		}
-		const ready = discovery.find(tool => pi.getActiveTools().includes(tool.name));
+		const ready = discovery.find(tool => activeSet.has(tool.name));
 		diagnose(ctx, ready ? undefined : "Metis questions need codemode or tool_search for discovery.");
 		if (!ready) return false;
-		const search = discovery.find(tool => isToolSearch(tool) && pi.getActiveTools().includes(tool.name));
+		const search = discovery.find(tool => isToolSearch(tool) && activeSet.has(tool.name));
 		return search?.sourceInfo.path === OWNED_TOOL_SEARCH_ENTRY ? searchGuidance : search ? nativeSearchGuidance : guidance;
 	};
 	pi.on("session_start", (_event, ctx) => {

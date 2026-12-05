@@ -1,10 +1,92 @@
+import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export type LazyHandler = (...args: unknown[]) => unknown;
 export type CapturedCommand = { handler: (args: string, ctx: unknown) => Promise<void> | void };
 export type CapturedShortcut = { handler: (ctx: unknown) => Promise<void> | void };
+
+function parsePackageSpecifier(specifier: string): { pkgName: string; subpath: string } | undefined {
+  if (!specifier || specifier.startsWith(".") || specifier.startsWith("/") || specifier.startsWith("node:")) {
+    return undefined;
+  }
+  const parts = specifier.split("/");
+  if (specifier.startsWith("@")) {
+    if (parts.length < 2) return undefined;
+    const pkgName = `${parts[0]}/${parts[1]}`;
+    const rest = parts.slice(2).join("/");
+    return { pkgName, subpath: rest ? `./${rest}` : "." };
+  }
+  const pkgName = parts[0]!;
+  const rest = parts.slice(1).join("/");
+  return { pkgName, subpath: rest ? `./${rest}` : "." };
+}
+
+function pickEsmExportTarget(entry: unknown): string | undefined {
+  if (typeof entry === "string") return entry;
+  if (!entry || typeof entry !== "object") return undefined;
+  const rec = entry as Record<string, unknown>;
+  for (const key of ["import", "node", "default"]) {
+    const target = pickEsmExportTarget(rec[key]);
+    if (target) return target;
+  }
+  return undefined;
+}
+
+function resolveEsmExportPath(metaUrl: string, specifier: string): string | undefined {
+  const parsed = parsePackageSpecifier(specifier);
+  if (!parsed) return undefined;
+  const searchDirs: string[] = [];
+  try {
+    let dir = path.dirname(metaUrl.startsWith("file:") ? fileURLToPath(metaUrl) : path.resolve(metaUrl));
+    while (true) {
+      searchDirs.push(path.join(dir, "node_modules"));
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch {
+  }
+  const nodePath = process.env["NODE_PATH"];
+  if (nodePath) {
+    for (const entry of nodePath.split(path.delimiter)) {
+      if (entry) searchDirs.push(entry);
+    }
+  }
+  for (const nmDir of searchDirs) {
+    const pkgDir = path.join(nmDir, ...parsed.pkgName.split("/"));
+    const pkgJsonPath = path.join(pkgDir, "package.json");
+    if (!existsSync(pkgJsonPath)) continue;
+    try {
+      const pkg = JSON.parse(readFileSync(pkgJsonPath, "utf8")) as {
+        exports?: unknown;
+        main?: unknown;
+      };
+      let target: string | undefined;
+      if (pkg.exports && typeof pkg.exports === "object" && !Array.isArray(pkg.exports)) {
+        const exportsMap = pkg.exports as Record<string, unknown>;
+        if (Object.hasOwn(exportsMap, parsed.subpath)) {
+          target = pickEsmExportTarget(exportsMap[parsed.subpath]);
+        } else if (parsed.subpath === ".") {
+          target = pickEsmExportTarget(pkg.exports);
+        }
+      } else if (parsed.subpath === "." && typeof pkg.exports === "string") {
+        target = pkg.exports;
+      }
+      if (!target && parsed.subpath === "." && typeof pkg.main === "string") {
+        target = pkg.main;
+      }
+      if (target) {
+        const resolved = path.resolve(pkgDir, target);
+        if (existsSync(resolved)) return resolved;
+      }
+    } catch {
+    }
+  }
+  return undefined;
+}
 
 export function loadHostPackageSync<T>(
   metaUrl: string,
@@ -20,6 +102,8 @@ export function loadHostPackageSync<T>(
       try {
         return req(fileURLToPath(import.meta.resolve(specifier))) as T;
       } catch (resolveErr) {
+        const directPath = resolveEsmExportPath(metaUrl, specifier);
+        if (directPath) return req(directPath) as T;
         const resolveCode =
           resolveErr && typeof resolveErr === "object" ? (resolveErr as { code?: unknown }).code : undefined;
         if (hostRequire && (resolveCode === "ERR_MODULE_NOT_FOUND" || resolveCode === "MODULE_NOT_FOUND")) {

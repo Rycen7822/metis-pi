@@ -87,11 +87,11 @@ export default function subagents(pi: ExtensionAPI) {
   let active = false;
   let generation = 0;
   let warnedCodemode = false;
-  const codemodeReady = (ctx: ExtensionContext, activate = false) => {
+  const codemodeReady = (ctx: ExtensionContext, activate = false, allTools = pi.getAllTools()) => {
     const activeTools = pi.getActiveTools();
-    const native = pi.getAllTools().some(tool => tool.name === "codemode" && tool.sourceInfo.path === "builtin:codemode");
+    const native = allTools.some(tool => tool.name === "codemode" && tool.sourceInfo.path === "builtin:codemode");
     if (native && activate && !activeTools.includes("codemode")) pi.setActiveTools([...activeTools, "codemode"]);
-    const ready = native && pi.getActiveTools().includes("codemode");
+    const ready = native && (activate ? pi.getActiveTools() : activeTools).includes("codemode");
     if (!ready && !warnedCodemode) {
       ctx.ui.notify("Metis subagents use deferred tools and need native codemode. Enable builtin:codemode and allow the codemode tool.", "warning");
       warnedCodemode = true;
@@ -99,16 +99,15 @@ export default function subagents(pi: ExtensionAPI) {
     return ready;
   };
   const ownPath = fileURLToPath(import.meta.url);
-  const hasTools = () => pi.getAllTools().some(tool => ownNames.has(tool.name) && tool.sourceInfo.path === ownPath && tool.exposure === "deferred");
-  const conflict = () =>
-    pi
-      .getAllTools()
-      .some(
-        (tool) =>
-          /(?:^|\/)pi-subagents(?:\/|$)/.test(tool.sourceInfo.path) ||
-          ["Agent", "SubagentWorkflow", "subagent"].includes(tool.name) ||
-          (ownNames.has(tool.name.replace(/^pi_/, "subagents_")) && tool.sourceInfo.path !== ownPath),
-      );
+  const hasTools = (allTools = pi.getAllTools()) =>
+    allTools.some(tool => ownNames.has(tool.name) && tool.sourceInfo.path === ownPath && tool.exposure === "deferred");
+  const conflict = (allTools = pi.getAllTools()) =>
+    allTools.some(
+      (tool) =>
+        /(?:^|\/)pi-subagents(?:\/|$)/.test(tool.sourceInfo.path) ||
+        ["Agent", "SubagentWorkflow", "subagent"].includes(tool.name) ||
+        (ownNames.has(tool.name.replace(/^pi_/, "subagents_")) && tool.sourceInfo.path !== ownPath),
+    );
   pi.on("session_start", async (_event, ctx) => {
     active = true;
     const epoch = ++generation;
@@ -203,17 +202,18 @@ export default function subagents(pi: ExtensionAPI) {
   });
   pi.on("before_agent_start", async (event, ctx) => {
     delete event.systemPromptOptions.sections.metis_subagents;
-    if (conflict()) {
+    const allTools = pi.getAllTools();
+    if (conflict(allTools)) {
       blocked = true;
       await owner?.close();
       owner = undefined;
       for (const definition of definitions)
-        if (pi.getAllTools().some((tool) => tool.name === definition.name && tool.sourceInfo.path === ownPath))
+        if (allTools.some((tool) => tool.name === definition.name && tool.sourceInfo.path === ownPath))
           pi.registerTool({ ...definition, exposure: "hidden" });
     }
     owner?.update(ctx);
-    if (owner && hasTools() && codemodeReady(ctx)) {
-      const unified = pi.getAllTools().some(tool => tool.name === "tool_search" && tool.sourceInfo.path === OWNED_TOOL_SEARCH_ENTRY);
+    if (owner && hasTools(allTools) && codemodeReady(ctx, false, allTools)) {
+      const unified = allTools.some(tool => tool.name === "tool_search" && tool.sourceInfo.path === OWNED_TOOL_SEARCH_ENTRY);
       event.systemPromptOptions.sections.metis_subagents = "Subagent tools are deferred in the subagents namespace. " +
         (unified ? searchGuidance : lookupGuidance) + guidance;
     }

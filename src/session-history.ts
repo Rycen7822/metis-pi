@@ -13,14 +13,23 @@ export function sourceEntryReference(reader: Pick<HistoryReader, "getEntryMetada
 
 /** Walk only as far as a reverse lookup needs. */
 export function* reverseBranchEntryReferences(
-  reader: Pick<HistoryReader, "getLeafId" | "getEntryMetadata">,
+  reader: Pick<HistoryReader, "getLeafId" | "getEntryMetadata"> & Partial<Pick<HistoryReader, "getBranchMetadata">>,
 ): IterableIterator<SessionEntryReference> {
-  let id = reader.getLeafId();
-  while (id) {
-    const entry = reader.getEntryMetadata(id);
-    if (!entry) return;
-    yield entry;
-    id = entry.parentId;
+  if (typeof reader.getLeafId === "function" && typeof reader.getEntryMetadata === "function") {
+    let id = reader.getLeafId();
+    while (id) {
+      const entry = reader.getEntryMetadata(id);
+      if (!entry) return;
+      yield entry;
+      id = entry.parentId;
+    }
+    return;
+  }
+  if (typeof reader.getBranchMetadata === "function") {
+    const branch = reader.getBranchMetadata();
+    for (let i = branch.length - 1; i >= 0; i--) {
+      yield branch[i]!;
+    }
   }
 }
 

@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { adaptRuntimeToAdapter, createBootPrompter } from "../../src/tui-host/cli.ts";
 import {
 	BINARY_BLOB_KIND,
+	BINARY_BLOCK_DELTA_CAPABILITY,
 	DualLaneScheduler,
 	HistoryViewService,
 	NativeHostServer,
@@ -19,8 +20,10 @@ import {
 	PROTOCOL_SCHEMA_MANIFEST,
 	WireFrameError,
 	WireStreamDecoder,
+	decodeBinaryBlockDeltaPayload,
 	decodeBinaryFrame,
 	decodeJsonLine,
+	encodeBinaryBlockDeltaWireFrame,
 	encodeBinaryFrame,
 	encodeJsonLine,
 	encodeWireFrame,
@@ -3079,4 +3082,126 @@ test("HistoryViewService caches projections & treeIndex and serves bounded /tree
 	const fresh = view.open({ viewKind: "chat", maxItems: 5, maxBytes: 128 * 1024, viewportGeneration: 2 });
 	assert.equal(branchCalls, 3, "bumpBranchViewEpoch must invalidate projectedSequence cache");
 	assert.equal(fresh.items.at(-1)?.entryId, "e-120");
+});
+
+test("binary block.delta encodes compactly, coalesces contiguous chunks, and flushes before non-delta frames", async (t) => {
+	const rawText = encodeBinaryBlockDeltaWireFrame(42, {
+		runId: "run-9",
+		liveId: "run-9:msg:1",
+		partId: "0",
+		blockKind: "text",
+		offset: 12,
+		delta: "hello 正常\uD800world",
+	});
+	const decoder = new WireStreamDecoder(4096, 4096);
+	const [frame] = decoder.push(rawText);
+	assert.equal(frame.kind, "binary");
+	assert.equal(frame.frame.kind, BINARY_BLOB_KIND.BLOCK_DELTA);
+	const decoded = decodeBinaryBlockDeltaPayload(frame.frame.payload);
+	assert.equal(decoded.seq, 42);
+	assert.deepEqual(decoded.payload, {
+		runId: "run-9",
+		liveId: "run-9:msg:1",
+		partId: "0",
+		blockKind: "text",
+		offset: 12,
+		delta: "hello 正常\uFFFDworld",
+	});
+
+	const rawCustom = encodeBinaryBlockDeltaWireFrame(43, {
+		runId: "run-9",
+		liveId: "run-9:msg:1",
+		partId: "1",
+		blockKind: "custom_stream",
+		offset: 0,
+		delta: "x",
+	});
+	const [customFrame] = decoder.push(rawCustom);
+	assert.equal(decodeBinaryBlockDeltaPayload(customFrame.frame.payload).payload.blockKind, "custom_stream");
+
+	const transport = new NativeHostTransport({ stdinLease: null, binaryDeltaCoalesceMs: 16 });
+	t.after(() => transport.close("test_done"));
+	const wire = new PassThrough();
+	const receivedFrames = [];
+	const outDecoder = new WireStreamDecoder(64 * 1024, 64 * 1024);
+	wire.on("data", (chunk) => {
+		receivedFrames.push(...outDecoder.push(chunk));
+	});
+	transport.attachStream(wire);
+
+	transport.sendBlockDelta(1, "run-1", "live-1", "0", "text", 0, "abc", 3);
+	transport.sendBlockDelta(2, "run-1", "live-1", "0", "text", 3, "def", 3);
+	assert.equal(receivedFrames.length, 0, "contiguous deltas should stay coalesced within 16ms window");
+
+	transport.sendEnvelope({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		seq: 3,
+		type: "run.settled",
+		payload: { runId: "run-1", aborted: false, willRetry: false, turnCount: 1, messageCount: 1, toolResultCount: 0 },
+	});
+	await new Promise((resolve) => setImmediate(resolve));
+
+	assert.equal(receivedFrames.length, 2, "pending binary delta must flush immediately before control frame");
+	assert.equal(receivedFrames[0].kind, "binary");
+	assert.equal(receivedFrames[0].frame.kind, BINARY_BLOB_KIND.BLOCK_DELTA);
+	const merged = decodeBinaryBlockDeltaPayload(receivedFrames[0].frame.payload);
+	assert.equal(merged.seq, 2);
+	assert.equal(merged.payload.offset, 0);
+	assert.equal(merged.payload.delta, "abcdef");
+	assert.equal(receivedFrames[1].kind, "json");
+	assert.equal(receivedFrames[1].envelope.type, "run.settled");
+	assert.equal(BINARY_BLOCK_DELTA_CAPABILITY, "binary_block_delta");
+});
+
+test("NativeHostServer controlled GC requires bounded semi-space unless forced", async (t) => {
+	const origEnv = {
+		gc: process.env.METIS_CONTROLLED_GC,
+		force: process.env.METIS_CONTROLLED_GC_FORCE,
+		nodeOpts: process.env.NODE_OPTIONS,
+	};
+	const origGc = globalThis.gc;
+	let gcCalls = 0;
+	let onGcCalled;
+	const gcDone = new Promise((resolve) => {
+		onGcCalled = resolve;
+	});
+	globalThis.gc = () => {
+		gcCalls += 1;
+		onGcCalled?.();
+	};
+	t.after(() => {
+		if (origEnv.gc === undefined) delete process.env.METIS_CONTROLLED_GC;
+		else process.env.METIS_CONTROLLED_GC = origEnv.gc;
+		if (origEnv.force === undefined) delete process.env.METIS_CONTROLLED_GC_FORCE;
+		else process.env.METIS_CONTROLLED_GC_FORCE = origEnv.force;
+		if (origEnv.nodeOpts === undefined) delete process.env.NODE_OPTIONS;
+		else process.env.NODE_OPTIONS = origEnv.nodeOpts;
+		if (origGc === undefined) delete globalThis.gc;
+		else globalThis.gc = origGc;
+	});
+
+	process.env.METIS_CONTROLLED_GC = "1";
+	delete process.env.METIS_CONTROLLED_GC_FORCE;
+	delete process.env.NODE_OPTIONS;
+
+	const transport = new NativeHostTransport({ stdinLease: null });
+	const server = new NativeHostServer({
+		release: "test",
+		transport,
+		bootstrap: async () => {
+			throw new Error("unused");
+		},
+	});
+	t.after(() => server.shutdown("test_done"));
+
+	server.scheduleControlledGc(0);
+	assert.equal(server.controlledGcTimer, undefined);
+	assert.equal(gcCalls, 0);
+
+	process.env.NODE_OPTIONS = "--max-semi-space-size=4";
+	server.scheduleControlledGc(0);
+	assert.notEqual(server.controlledGcTimer, undefined);
+	await gcDone;
+	assert.equal(gcCalls, 1);
 });

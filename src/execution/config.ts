@@ -1,5 +1,12 @@
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { defaultMetisConfig, isMetisConfigTable, metisConfigPath, readMetisConfig, updateMetisConfig } from "../configuration/store.ts";
+import {
+  defaultMetisConfig,
+  isMetisConfigTable,
+  metisConfigPath,
+  readMetisConfigSection,
+  readMetisConfigStamp,
+  updateMetisConfig,
+} from "../configuration/store.ts";
 
 export type ExecutionConfig = {
   tools: { autoReasoning: boolean; customRustBinariesDir: string };
@@ -8,8 +15,13 @@ export type ExecutionConfig = {
 };
 export const EXECUTION_DEFAULTS = defaultMetisConfig()["execution"] as ExecutionConfig;
 export const executionConfigPath = () => metisConfigPath(getAgentDir());
+export const executionConfigStamp = () => readMetisConfigStamp(getAgentDir());
 export function readExecutionConfig(): ExecutionConfig {
-  const config = structuredClone(EXECUTION_DEFAULTS), section = readMetisConfig(getAgentDir()).config["execution"];
+  const config: ExecutionConfig = {
+    tools: { ...EXECUTION_DEFAULTS.tools },
+    ui: { ...EXECUTION_DEFAULTS.ui },
+  };
+  const section = readMetisConfigSection(getAgentDir(), "execution").value;
   for (const group of ["tools", "ui"] as const) for (const key of Object.keys(config[group])) {
     const source = isMetisConfigTable(section) ? section[group] : undefined;
     const value = isMetisConfigTable(source) ? source[key] : undefined, target = config[group] as Record<string, unknown>;

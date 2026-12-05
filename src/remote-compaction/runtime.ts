@@ -59,22 +59,47 @@ type ActiveResult = {
 };
 const activeCache = new WeakMap<object, { compactionId: string; editSig: string; entry: object; result: ActiveResult | undefined }>();
 
-function active({ sessionManager }: { sessionManager: CodexCompactionOwnerRequest["sessionManager"] }): ActiveResult | undefined {
-  const branch = sessionManager.getBranchMetadata();
-  const entryIndex = branch.findLastIndex(e => e.type === "compaction");
-  if (entryIndex < 0) return;
-  const compactionId = branch[entryIndex]!.id;
+type ActiveSessionManager = CodexCompactionOwnerRequest["sessionManager"]
+  & Partial<Pick<ExtensionContext["sessionManager"], "getLeafId" | "getEntryMetadata">>;
+
+function active({ sessionManager }: { sessionManager: ActiveSessionManager }): ActiveResult | undefined {
+  let compactionId: string | undefined;
+  let editSig = "";
+  let cachedBranch: ReturnType<CodexCompactionOwnerRequest["sessionManager"]["getBranchMetadata"]> | undefined;
+  if (typeof sessionManager.getLeafId === "function" && typeof sessionManager.getEntryMetadata === "function") {
+    const reader = sessionManager as Pick<ExtensionContext["sessionManager"], "getLeafId" | "getEntryMetadata">;
+    for (const item of reverseBranchEntryReferences(reader)) {
+      if (item.type === "compaction") {
+        compactionId = item.id;
+        break;
+      }
+      if (item.type === "context_edit" || item.type === "branch_summary") {
+        editSig += `${item.id},`;
+      }
+    }
+  } else {
+    cachedBranch = sessionManager.getBranchMetadata();
+    for (let i = cachedBranch.length - 1; i >= 0; i--) {
+      const item = cachedBranch[i]!;
+      if (item.type === "compaction") {
+        compactionId = item.id;
+        break;
+      }
+      if (item.type === "context_edit" || item.type === "branch_summary") {
+        editSig += `${item.id},`;
+      }
+    }
+  }
+  if (!compactionId) return;
   const entry = sessionManager.getEntry(compactionId);
   if (!entry || !ours(entry)) return;
-  let editSig = "";
-  for (let i = entryIndex + 1; i < branch.length; i++) {
-    const item = branch[i]!;
-    if (item.type === "context_edit" || item.type === "branch_summary") editSig += `${item.id},`;
-  }
   const cached = activeCache.get(sessionManager);
   if (cached && cached.compactionId === compactionId && cached.editSig === editSig && cached.entry === entry) {
     return cached.result;
   }
+  const branch = cachedBranch ?? sessionManager.getBranchMetadata();
+  const entryIndex = branch.findLastIndex(e => e.id === compactionId);
+  if (entryIndex < 0) return;
   const projection = sessionManager.buildSessionProjection({ entries: "message-sources" });
   const wrapper = projection.entries.find(e => e.sourceEntry.id === entry.id && e.messages.length);
   if (!wrapper) {
@@ -84,9 +109,16 @@ function active({ sessionManager }: { sessionManager: CodexCompactionOwnerReques
   const data = cachedCheckpoint(entry);
   // A context edit of the summary invalidates its opaque history.
   const message = wrapper.messages.find(m => m.role === "compactionSummary");
-  const covered = new Set(branch.slice(0, branch.findIndex(e => e.id === entry.firstKeptEntryId)).map(e => e.id));
+  let firstKeptIdx = -1;
+  for (let i = entryIndex - 1; i >= 0; i--) {
+    if (branch[i]!.id === entry.firstKeptEntryId) { firstKeptIdx = i; break; }
+  }
+  const covered = new Set(branch.slice(0, Math.max(0, firstKeptIdx)).map(e => e.id));
   const edited = branch.slice(entryIndex + 1).some(e => e.type === "context_edit" && covered.has(e.targetId));
-  const origin = branch.slice(0, entryIndex).findLast(e => e.type === "model_change");
+  let origin: (typeof branch)[number] | undefined;
+  for (let i = entryIndex - 1; i >= 0; i--) {
+    if (branch[i]!.type === "model_change") { origin = branch[i]; break; }
+  }
   const result: ActiveResult = { entry, origin: origin?.type === "model_change" ? origin : undefined,
     data: !edited && message?.role === "compactionSummary" && message.summary === entry.summary ? data : undefined };
   activeCache.set(sessionManager, { compactionId, editSig, entry, result });

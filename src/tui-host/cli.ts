@@ -139,6 +139,7 @@ export interface PiModelLike {
 }
 
 export interface PiModelRuntimeLike extends PiAuthRuntimeLike {
+	ensureAllBuiltinsLoaded?(): Promise<void>;
 	getAvailable?(): Promise<readonly PiModelLike[]>;
 	getAvailableSnapshot?(): readonly PiModelLike[];
 	getAllModels?(): readonly PiModelLike[];
@@ -603,6 +604,7 @@ function extractOpParams(payload: unknown): Record<string, unknown> {
 
 async function resolveAvailableModels(modelRuntime: PiModelRuntimeLike | undefined): Promise<readonly PiModelLike[]> {
 	if (!modelRuntime) return [];
+	await modelRuntime.ensureAllBuiltinsLoaded?.();
 	if (typeof modelRuntime.getAvailable === "function") {
 		try {
 			return await modelRuntime.getAvailable();
@@ -1067,17 +1069,40 @@ export function adaptRuntimeToAdapter(
 					}
 				} else if (type === "message_update") {
 					const ame = ev.assistantMessageEvent as
-						| { type?: string; delta?: string; contentIndex?: number }
+						| {
+								type?: string;
+								delta?: string;
+								contentIndex?: number;
+								toolCall?: { name?: unknown };
+								partial?: { content?: Array<Record<string, unknown>> };
+						  }
 						| undefined;
-					if (ame && (ame.type === "text_delta" || ame.type === "thinking_delta") && typeof ame.delta === "string") {
+					const ameType = ame?.type;
+					if (ame && (ameType === "text_delta" || ameType === "thinking_delta") && typeof ame.delta === "string") {
 						const liveId = currentAssistantLiveId ?? allocateAssistantLiveId();
 						listener({
 							type: "message_update",
 							runId: currentRunId,
 							liveId,
 							partId: String(ame.contentIndex ?? 0),
-							blockKind: ame.type === "thinking_delta" ? "thinking" : "text",
+							blockKind: ameType === "thinking_delta" ? "thinking" : "text",
 							delta: ame.delta,
+						});
+					} else if (
+						ame &&
+						(ameType === "thinking_start" ||
+							ameType === "thinking_end" ||
+							ameType === "text_start" ||
+							ameType === "text_end" ||
+							ameType === "toolcall_start" ||
+							ameType === "toolcall_end")
+					) {
+						listener({
+							type: "message_update",
+							runId: currentRunId,
+							liveId: currentAssistantLiveId,
+							assistantMessageEvent: ame,
+							message: ev.message as Record<string, unknown> | undefined,
 						});
 					}
 				} else if (type === "tool_execution_start") {

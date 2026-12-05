@@ -7,6 +7,7 @@ import { ensureNativeBridge, isNativeUiMode } from "../src/tui-host/metis-bridge
 type ExecutionConfigModule = typeof import("../src/execution/config.ts");
 type ExecutionModules = {
   readExecutionConfig: ExecutionConfigModule["readExecutionConfig"];
+  executionConfigStamp: ExecutionConfigModule["executionConfigStamp"];
   createExecSessionManager: (typeof import("../src/execution/exec/session-manager.ts"))["createExecSessionManager"];
   getBundledToolBinaryPath: (typeof import("../src/execution/native/binary.ts"))["getBundledToolBinaryPath"];
   createExecCommandTool: (typeof import("../src/execution/exec/command-tool.ts"))["createExecCommandTool"];
@@ -29,6 +30,7 @@ const loadExecutionModules = lazyModule<ExecutionModules>(() =>
     import("../src/collaboration.ts"),
   ]).then(([config, manager, binary, commandTool, writeStdinTool, autoReasoning, collaboration]) => ({
     readExecutionConfig: config.readExecutionConfig,
+    executionConfigStamp: config.executionConfigStamp,
     createExecSessionManager: manager.createExecSessionManager,
     getBundledToolBinaryPath: binary.getBundledToolBinaryPath,
     createExecCommandTool: commandTool.createExecCommandTool,
@@ -85,12 +87,22 @@ export default function execution(pi: ExtensionAPI): void {
         }
       }
     });
+    let lastConfigStamp = mods.executionConfigStamp();
+    let lastReasoningExposure: "deferred" | "hidden" | undefined;
     const refresh = (_event: unknown, ctx: ExtensionContext, forceCore = false) => {
-      const config = mods.readExecutionConfig();
-      const changed = JSON.stringify(config) !== JSON.stringify(runtime.config);
-      runtime.config = config;
-      if (changed || forceCore) registerCore();
-      pi.registerTool({ ...reasoning.tool, exposure: config.tools.autoReasoning && ctx.model?.reasoning ? "deferred" : "hidden" });
+      const nextStamp = mods.executionConfigStamp();
+      if (forceCore || nextStamp !== lastConfigStamp) {
+        const config = mods.readExecutionConfig();
+        const changed = JSON.stringify(config) !== JSON.stringify(runtime.config);
+        runtime.config = config;
+        lastConfigStamp = nextStamp;
+        if (changed || forceCore) registerCore();
+      }
+      const nextExposure = runtime.config.tools.autoReasoning && ctx.model?.reasoning ? "deferred" : "hidden";
+      if (forceCore || nextExposure !== lastReasoningExposure) {
+        lastReasoningExposure = nextExposure;
+        pi.registerTool({ ...reasoning.tool, exposure: nextExposure });
+      }
     };
     if (nativeUi) {
       let nativeBridge: BgShellBridge | undefined;

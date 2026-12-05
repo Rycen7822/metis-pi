@@ -1,8 +1,9 @@
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { commandChoices } from "../src/command-completions.ts";
-import { isMetisConfigTable, readMetisConfig } from "../src/configuration/store.ts";
+import { isMetisConfigTable, readMetisConfigSection } from "../src/configuration/store.ts";
 import { createEventProxy, lazyModule, type CapturedCommand } from "../src/lazy-extension.ts";
 import { hasMetisHostSDK } from "../src/pi-sdk/host.ts";
+import { reverseBranchEntryReferences } from "../src/session-history.ts";
 
 const loadDynamicAgentsModule = lazyModule(() => import("../src/dynamic-agents/runtime.ts"));
 
@@ -10,7 +11,7 @@ const DYNAMIC_AGENTS_STATE = "metis-dynamic-agents";
 
 function isConfigured(): boolean {
   try {
-    const section = readMetisConfig(getAgentDir()).config.dynamicAgents;
+    const section = readMetisConfigSection(getAgentDir(), "dynamicAgents").value;
     return isMetisConfigTable(section) && section.enabled === true;
   } catch {
     return true;
@@ -18,9 +19,19 @@ function isConfigured(): boolean {
 }
 
 function hasBranchState(ctx: ExtensionContext): boolean {
-  return ctx.sessionManager
-    .getBranchMetadata()
-    .some((entry) => entry.type === "custom" && entry.customType === DYNAMIC_AGENTS_STATE);
+  const sm = ctx.sessionManager;
+  if (typeof sm.getLeafId === "function" && typeof sm.getEntryMetadata === "function") {
+    for (const entry of reverseBranchEntryReferences(sm)) {
+      if (entry.type === "custom" && entry.customType === DYNAMIC_AGENTS_STATE) return true;
+    }
+    return false;
+  }
+  const branch = sm.getBranchMetadata();
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i]!;
+    if (entry.type === "custom" && entry.customType === DYNAMIC_AGENTS_STATE) return true;
+  }
+  return false;
 }
 
 export default function dynamicAgents(pi: ExtensionAPI): void {
