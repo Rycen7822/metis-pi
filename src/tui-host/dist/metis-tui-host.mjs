@@ -2,14 +2,252 @@
 import { createRequire as __metisCreateRequire } from "node:module"; const require = __metisCreateRequire(import.meta.url);
 
 // src/tui-host/cli.ts
-import { randomUUID as randomUUID3 } from "node:crypto";
+import { randomUUID as randomUUID4 } from "node:crypto";
 import { existsSync as existsSync2, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path3 from "node:path";
 import { fileURLToPath } from "node:url";
 
+// src/tui-host/auth-ops.ts
+import { randomUUID } from "node:crypto";
+function isInteractiveProvider(provider) {
+  return Boolean(provider.auth?.oauth || typeof provider.auth?.apiKey?.login === "function");
+}
+function deliverStep(tx, step) {
+  if (tx.waiter) {
+    const wake = tx.waiter;
+    tx.waiter = void 0;
+    wake(step);
+  } else {
+    tx.queuedStep = step;
+  }
+}
+function waitForNextStep(tx) {
+  if (tx.queuedStep !== void 0) {
+    const next = tx.queuedStep;
+    tx.queuedStep = void 0;
+    return next instanceof Error ? Promise.reject(next) : Promise.resolve(next);
+  }
+  return new Promise((resolve, reject) => {
+    tx.waiter = (step) => {
+      if (step instanceof Error) reject(step);
+      else resolve(step);
+    };
+  });
+}
+var NativeAuthController = class {
+  deps;
+  pending = /* @__PURE__ */ new Map();
+  constructor(deps) {
+    this.deps = deps;
+  }
+  listProviders() {
+    const runtime = this.deps.getModelRuntime();
+    const all = runtime?.getProviders?.() ?? [];
+    const providers = all.filter(isInteractiveProvider).map((p) => ({
+      id: p.id,
+      provider: p.id,
+      name: p.name,
+      hasOAuth: Boolean(p.auth?.oauth),
+      hasApiKey: typeof p.auth?.apiKey?.login === "function",
+      configured: Boolean(runtime?.hasConfiguredAuth?.(p.id))
+    }));
+    return { providers };
+  }
+  async listCredentials() {
+    const runtime = this.deps.getModelRuntime();
+    if (!runtime?.listCredentials) return { credentials: [] };
+    const creds = await runtime.listCredentials({ signal: AbortSignal.timeout(15e3) });
+    return {
+      credentials: creds.map((c) => ({
+        provider: c.providerId,
+        kind: c.type,
+        label: c.type === "oauth" ? "OAuth" : "API key"
+      }))
+    };
+  }
+  async logout(providerId) {
+    const runtime = this.deps.getModelRuntime();
+    if (!runtime?.logout) throw new Error("Provider logout is unavailable in this runtime");
+    await runtime.logout(providerId, { signal: AbortSignal.timeout(15e3) });
+    return { loggedOut: true, provider: providerId };
+  }
+  async loginBegin(providerArg) {
+    const runtime = this.deps.getModelRuntime();
+    if (!runtime?.login) throw new Error("Interactive login is unavailable in this runtime");
+    const provider = this.findProvider(runtime, providerArg);
+    if (!provider) throw new Error(`Unknown provider: ${providerArg}`);
+    const hasOAuth = Boolean(provider.auth?.oauth);
+    const hasApiKey = typeof provider.auth?.apiKey?.login === "function";
+    if (!hasOAuth && !hasApiKey) {
+      throw new Error(`${provider.name} is configured outside interactive login (use environment or config)`);
+    }
+    let authType = hasApiKey ? "api_key" : "oauth";
+    const ui = this.deps.getUiContext();
+    if (hasOAuth && hasApiKey && ui) {
+      const oauthLabel = provider.auth?.oauth?.name || "OAuth";
+      const apiKeyLabel = provider.auth?.apiKey?.name || "API key";
+      const picked = await ui.select(`Log in to ${provider.name}`, [oauthLabel, apiKeyLabel]);
+      if (!picked) return { done: true, cancelled: true, provider: provider.id };
+      authType = picked === oauthLabel ? "oauth" : "api_key";
+    }
+    const loginId = `login-${randomUUID().slice(0, 8)}`;
+    const abortController = new AbortController();
+    const tx = {
+      loginId,
+      providerId: provider.id,
+      providerName: provider.name,
+      abortController,
+      settled: false
+    };
+    this.pending.set(loginId, tx);
+    const promptHandler = async (authPrompt) => {
+      if (authPrompt.type === "select" && authPrompt.options && authPrompt.options.length > 0 && ui) {
+        const labels = authPrompt.options.map((o) => o.label);
+        const chosen = await ui.select(authPrompt.message, labels);
+        const match = chosen ? authPrompt.options.find((o) => o.label === chosen) : void 0;
+        if (!match) throw new Error("Login cancelled");
+        return match.id;
+      }
+      return new Promise((resolve, reject) => {
+        const onAbort = () => {
+          tx.pendingPrompt = void 0;
+          reject(new Error("Login cancelled"));
+        };
+        const cleanup = () => {
+          authPrompt.signal?.removeEventListener("abort", onAbort);
+          abortController.signal.removeEventListener("abort", onAbort);
+        };
+        if (authPrompt.signal?.aborted || abortController.signal.aborted) {
+          reject(new Error("Login cancelled"));
+          return;
+        }
+        authPrompt.signal?.addEventListener("abort", onAbort, { once: true });
+        abortController.signal.addEventListener("abort", onAbort, { once: true });
+        tx.pendingPrompt = {
+          resolve: (val) => {
+            cleanup();
+            resolve(val);
+          },
+          reject: (err) => {
+            cleanup();
+            reject(err);
+          }
+        };
+        const isOAuthCode = authPrompt.type === "manual_code" || Boolean(tx.lastAuthUrl);
+        deliverStep(tx, {
+          done: false,
+          loginId,
+          provider: provider.id,
+          mode: isOAuthCode ? "oauth" : "api_key",
+          prompt: authPrompt.message,
+          ...tx.lastAuthUrl ? { authUrl: tx.lastAuthUrl } : {},
+          ...isOAuthCode ? { instructions: authPrompt.message } : {}
+        });
+      });
+    };
+    const notifyHandler = (event) => {
+      if (event.type === "auth_url") {
+        tx.lastAuthUrl = event.url;
+        tx.lastInstructions = event.instructions;
+        setTimeout(() => {
+          if (!tx.settled && tx.waiter && !tx.pendingPrompt) {
+            deliverStep(tx, {
+              done: false,
+              loginId,
+              provider: provider.id,
+              mode: "oauth",
+              authUrl: event.url,
+              instructions: event.instructions ?? "Complete login in your browser..."
+            });
+          }
+        }, 25);
+      } else if (event.type === "device_code") {
+        deliverStep(tx, {
+          done: false,
+          loginId,
+          provider: provider.id,
+          mode: "device_code",
+          userCode: event.userCode,
+          verificationUrl: event.verificationUri,
+          status: "Waiting for authorization..."
+        });
+      } else if (event.type === "info" || event.type === "progress") {
+        ui?.notify(event.message, "info");
+      }
+    };
+    void runtime.login(
+      provider.id,
+      authType,
+      { signal: abortController.signal, prompt: promptHandler, notify: notifyHandler },
+      this.deps.getDeviceId ? { getDeviceId: this.deps.getDeviceId } : void 0
+    ).then(async () => {
+      tx.settled = true;
+      this.pending.delete(loginId);
+      const model = await this.deps.onAuthenticated?.(provider.id);
+      if (tx.waiter) {
+        deliverStep(tx, {
+          done: true,
+          provider: provider.id,
+          ...model ? { model } : {}
+        });
+      } else {
+        ui?.notify(`Logged in to ${provider.name}`, "info");
+      }
+    }).catch((error) => {
+      tx.settled = true;
+      this.pending.delete(loginId);
+      const err = error instanceof Error ? error : new Error(String(error));
+      if (tx.waiter) {
+        deliverStep(tx, err);
+      } else if (!abortController.signal.aborted) {
+        ui?.notify(`Login failed for ${provider.name}: ${err.message}`, "error");
+      }
+    });
+    return waitForNextStep(tx);
+  }
+  async loginReply(loginId, value, cancelled) {
+    const tx = this.pending.get(loginId);
+    if (!tx) throw new Error(`No active login session: ${loginId}`);
+    if (cancelled) {
+      this.loginCancel(loginId);
+      return { done: true, cancelled: true, provider: tx.providerId };
+    }
+    if (!tx.pendingPrompt) {
+      throw new Error("Login session is not waiting for input");
+    }
+    const pendingPrompt = tx.pendingPrompt;
+    tx.pendingPrompt = void 0;
+    const nextStep = waitForNextStep(tx);
+    pendingPrompt.resolve(value ?? "");
+    return nextStep;
+  }
+  loginCancel(loginId) {
+    const tx = this.pending.get(loginId);
+    if (!tx) return { cancelled: false };
+    this.pending.delete(loginId);
+    tx.settled = true;
+    tx.abortController.abort();
+    tx.pendingPrompt?.reject(new Error("Login cancelled"));
+    tx.pendingPrompt = void 0;
+    return { cancelled: true };
+  }
+  dispose() {
+    for (const loginId of [...this.pending.keys()]) {
+      this.loginCancel(loginId);
+    }
+  }
+  findProvider(runtime, query) {
+    const direct = runtime.getProvider?.(query);
+    if (direct) return direct;
+    const lower = query.trim().toLowerCase();
+    const providers = runtime.getProviders?.() ?? [];
+    return providers.find((p) => p.id.toLowerCase() === lower || p.name.toLowerCase() === lower);
+  }
+};
+
 // src/tui-host/host-server.ts
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 import path from "node:path";
 
 // src/tui-host/protocol-types.ts
@@ -895,7 +1133,7 @@ var DeltaOffsetTracker = class {
 };
 
 // src/tui-host/native-ui-context.ts
-import { randomUUID } from "node:crypto";
+import { randomUUID as randomUUID2 } from "node:crypto";
 var NATIVE_UI_CAPABILITIES = ["dialogs", "forms", "actions", "completions", "views"];
 var NativeUiUnsupportedError = class extends Error {
   code = "NATIVE_UI_UNSUPPORTED";
@@ -980,7 +1218,7 @@ var NativeUiController = class {
     this.bridge.sendWorking(this.workingVisible, this.workingMessage, this.hiddenThinkingLabel);
   }
   openDecisionInternal(spec, opts) {
-    const requestId = `dec-${randomUUID()}`;
+    const requestId = `dec-${randomUUID2()}`;
     if (!this.bridge.isConnected() || opts?.signal?.aborted) {
       return Promise.resolve({ requestId, cancelled: true, confirmed: false });
     }
@@ -1019,7 +1257,7 @@ var NativeUiController = class {
     });
   }
   readEditorTextInternal(signal) {
-    const requestId = `ed-${randomUUID()}`;
+    const requestId = `ed-${randomUUID2()}`;
     if (!this.bridge.isConnected() || signal?.aborted) {
       return Promise.resolve({ requestId, draftRev: 0, text: "", cancelled: true });
     }
@@ -1103,7 +1341,7 @@ var NativeUiController = class {
       },
       openDecision: (payload, opts) => this.openDecisionInternal(payload, opts),
       openView: (kind, title, state, customId) => {
-        const viewId = customId ?? `view-${randomUUID()}`;
+        const viewId = customId ?? `view-${randomUUID2()}`;
         const generation = (this.viewGenerations.get(viewId) ?? 0) + 1;
         this.viewGenerations.set(viewId, generation);
         this.bridge.sendViewOpen(viewId, kind, title, generation, state);
@@ -1208,6 +1446,8 @@ var NativeHostServer = class {
   bootstrapStarted = false;
   ackedSeqByLane = /* @__PURE__ */ new Map();
   activeRunId;
+  activeRunAssistantSeq = 0;
+  currentAssistantLiveId;
   activeRunTurns = 0;
   activeRunMessages = 0;
   activeRunToolResults = 0;
@@ -1223,8 +1463,8 @@ var NativeHostServer = class {
   releaseNativeHostLease;
   constructor(options) {
     this.releaseNativeHostLease = acquireNativeUiHostLease();
-    this.connectionId = `conn-${randomUUID2()}`;
-    this.bootId = `boot-${randomUUID2()}`;
+    this.connectionId = `conn-${randomUUID3()}`;
+    this.bootId = `boot-${randomUUID3()}`;
     this.release = options.release;
     this.transport = options.transport;
     this.bootstrapFn = options.bootstrap;
@@ -1258,7 +1498,7 @@ var NativeHostServer = class {
       getViewGeneration: (viewId) => this.uiController.getViewGeneration(viewId),
       getSessionEpoch: () => this.sessionEpoch,
       setWorking: (visible, message, hiddenThinkingLabel) => this.uiController.setWorkingState(visible, message, hiddenThinkingLabel),
-      emitStreamStarted: (payload) => this.emit("data", "run.started", payload),
+      emitStreamStarted: (payload) => this.emit("control", "run.started", payload),
       emitBlockDelta: (payload) => this.emit("data", "block.delta", payload),
       emitToolStarted: (payload) => this.emit("data", "tool.started", payload),
       emitToolPreview: (payload) => this.emit("data", "tool.preview", payload),
@@ -1322,7 +1562,7 @@ var NativeHostServer = class {
   }
   /** Requests a pre-session bootstrap decision bound to canonical cwd + bootId + one-shot requestId. */
   requestBootDecision(req) {
-    const requestId = `boot-dec-${randomUUID2()}`;
+    const requestId = `boot-dec-${randomUUID3()}`;
     const canonicalCwd = path.resolve(req.cwd);
     if (this.disposed || !this.transport.isConnected) {
       return Promise.resolve({ accepted: false, cancelled: true, timedOut: false, reason: "disconnected" });
@@ -1525,6 +1765,15 @@ var NativeHostServer = class {
         projectTrusted: session.projectTrusted,
         diagnostics: session.diagnostics ?? []
       });
+      if (!this.disposed) {
+        void Promise.resolve(session.onReady?.()).catch((error) => {
+          if (this.disposed) return;
+          this.emit("control", "notify", {
+            level: "error",
+            message: error instanceof Error ? error.message : String(error)
+          });
+        });
+      }
     } catch (error) {
       this.emit("control", "notify", {
         level: "error",
@@ -1606,23 +1855,33 @@ var NativeHostServer = class {
     if (this.disposed || !this.session) return;
     switch (event.type) {
       case "agent_start": {
-        this.activeRunId = event.runId ?? `run-${randomUUID2()}`;
+        this.activeRunId = event.runId ?? `run-${randomUUID3()}`;
+        this.activeRunAssistantSeq = 0;
+        this.currentAssistantLiveId = void 0;
         this.activeRunTurns = 0;
         this.activeRunMessages = 0;
         this.activeRunToolResults = 0;
         this.partByteOffsets.clear();
-        this.emit("data", "run.started", {
+        this.emit("control", "run.started", {
           runId: this.activeRunId,
           sessionId: this.session.sessionManager.getSessionId(),
           streamKind: "main"
         });
         return;
       }
+      case "message_start": {
+        if (event.role === "assistant") {
+          const runId = event.runId ?? this.activeRunId ?? "run-unknown";
+          this.activeRunAssistantSeq += 1;
+          this.currentAssistantLiveId = event.liveId ?? `${runId}:msg:${this.activeRunAssistantSeq}`;
+        }
+        return;
+      }
       case "message_update": {
         const delta = event.delta ?? event.assistantMessageEvent?.delta;
         if (!delta) return;
         const runId = event.runId ?? this.activeRunId ?? "run-unknown";
-        const liveId = event.liveId ?? `${runId}:msg`;
+        const liveId = event.liveId ?? this.currentAssistantLiveId ?? `${runId}:msg:1`;
         const partId = event.partId ?? String(event.assistantMessageEvent?.contentIndex ?? 0);
         const blockKind = event.blockKind ?? event.assistantMessageEvent?.type ?? "text";
         const offset = this.partByteOffsets.nextOffset(liveId, partId, delta);
@@ -2455,17 +2714,30 @@ var UnsupportedControlOpError = class extends Error {
     this.name = "UnsupportedControlOpError";
   }
 };
-function resolvePairedPiNativeHostUrl(baseUrl = import.meta.url) {
+function resolvePairedPiModuleUrl(relPath, baseUrl = import.meta.url) {
   const candidates = [
-    new URL("../@earendil-works/pi-coding-agent/dist/modes/native-host/index.js", baseUrl),
-    new URL("../../../node_modules/@earendil-works/pi-coding-agent/dist/modes/native-host/index.js", baseUrl)
+    new URL(`../@earendil-works/pi-coding-agent/dist/${relPath}`, baseUrl),
+    new URL(`../../../node_modules/@earendil-works/pi-coding-agent/dist/${relPath}`, baseUrl)
   ];
   for (const url of candidates) {
     if (existsSync2(fileURLToPath(url))) return url.href;
   }
   return void 0;
 }
-async function loadPiNativeHostModule() {
+function resolvePairedPiNativeHostUrl(baseUrl = import.meta.url) {
+  return resolvePairedPiModuleUrl("modes/native-host/index.js", baseUrl);
+}
+async function loadPiHeadlessModule() {
+  const headlessUrl = resolvePairedPiModuleUrl("headless.js", import.meta.url);
+  if (headlessUrl) {
+    const mod2 = await import(headlessUrl);
+    if (typeof mod2.bootstrapNativeHostRuntime === "function") return mod2;
+  }
+  try {
+    const mod2 = await import("@earendil-works/pi-coding-agent/headless");
+    if (typeof mod2.bootstrapNativeHostRuntime === "function") return mod2;
+  } catch {
+  }
   const pairedUrl = resolvePairedPiNativeHostUrl(import.meta.url);
   const specifier = pairedUrl ?? "@earendil-works/pi-coding-agent/native-host";
   const mod = await import(specifier);
@@ -2474,7 +2746,22 @@ async function loadPiNativeHostModule() {
   }
   return mod;
 }
-function createBootPrompter(ctx) {
+function firstLinePreview(text, maxChars) {
+  if (!text) return "";
+  const line = text.trim().split(/\r?\n/, 1)[0]?.trim() ?? "";
+  if (line.length <= maxChars) return line;
+  return `${line.slice(0, Math.max(1, maxChars - 1))}\u2026`;
+}
+function toEpochMs(value) {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+function createBootPrompter(ctx, listSessions) {
   return {
     createProjectTrustContext({ cwd }) {
       return {
@@ -2541,18 +2828,30 @@ function createBootPrompter(ctx) {
       if (reply.choiceId === "continue" || reply.choiceId === "fork") return reply.choiceId;
       return void 0;
     },
-    selectResumeSession: async (cwd) => {
+    selectResumeSession: async (cwd, sessionDir) => {
+      const sessions = listSessions ? await listSessions(cwd, sessionDir) : [];
+      if (sessions.length === 0) {
+        ctx.uiContext.notify("No sessions found to resume", "warning");
+        return void 0;
+      }
+      const options = sessions.map((s) => {
+        const name = s.name?.trim();
+        const preview = firstLinePreview(s.firstMessage, 72);
+        const count = `${s.messageCount} msg${s.messageCount === 1 ? "" : "s"}`;
+        const description = name && preview ? `${count} \xB7 ${firstLinePreview(s.firstMessage, 60)}` : count;
+        return { id: s.path, label: name || preview || s.id, description };
+      });
       const reply = await ctx.requestBootDecision({
         kind: "resume",
         cwd,
         title: "Resume session",
-        options: []
+        options
       });
       return reply.accepted ? reply.choiceId : void 0;
     }
   };
 }
-function adaptSessionManager(getSm) {
+function adaptSessionManager(getSm, resolveLiveId) {
   return {
     getSessionId: () => getSm().getSessionId(),
     getLeafId: () => getSm().getLeafId(),
@@ -2571,11 +2870,13 @@ function adaptSessionManager(getSm) {
       if (!sm.onEntryAppended) return () => {
       };
       return sm.onEntryAppended((ev) => {
+        const liveId = resolveLiveId?.(ev.entry);
         listener({
           entryId: ev.entry.id,
           parentId: ev.entry.parentId ?? null,
           entryType: ev.entry.type,
           durability: ev.durability,
+          ...liveId !== void 0 ? { liveId } : {},
           message: ev.entry.message
         });
       });
@@ -2639,9 +2940,90 @@ function serializeModelChoice(m, current) {
     isCurrent
   };
 }
-function adaptRuntimeToAdapter(runtime, startupDiagnostics) {
+function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
   const currentSession = () => runtime.session;
   let currentRunId;
+  let assistantMsgSeq = 0;
+  let currentAssistantLiveId;
+  let boundUiContext;
+  let startupPromptConsumed = false;
+  const pendingAssistantLiveIds = [];
+  const sessionPathById = /* @__PURE__ */ new Map();
+  const auth = new NativeAuthController({
+    getModelRuntime: () => runtime.services.modelRuntime,
+    getUiContext: () => boundUiContext,
+    getDeviceId: runtime.services.settingsManager.getOrCreateDeviceId ? () => runtime.services.settingsManager.getOrCreateDeviceId() : void 0,
+    onAuthenticated: async (providerId) => {
+      const session = currentSession();
+      const mr = runtime.services.modelRuntime;
+      await mr?.refresh?.({ providers: [providerId], signal: AbortSignal.timeout(15e3) }).catch(() => {
+      });
+      if (!session.model && session.setModel) {
+        const available = await resolveAvailableModels(mr);
+        const first = available.find((m) => m.provider === providerId);
+        if (first) {
+          await session.setModel(first);
+          return serializeModelChoice(first, first);
+        }
+      }
+      return void 0;
+    }
+  });
+  const listAvailableSessions = async () => {
+    if (!options.listSessions) return [];
+    const sm = currentSession().sessionManager;
+    const cwd = sm.getCwd?.() ?? process.cwd();
+    const dir = sm.getCustomSessionDir ? sm.getCustomSessionDir() : options.sessionDir;
+    const sessions = await options.listSessions(cwd, dir);
+    for (const s of sessions) {
+      sessionPathById.set(s.id, s.path);
+      sessionPathById.set(s.path, s.path);
+    }
+    return sessions;
+  };
+  const startPromptRun = (text, images, expandTemplates) => {
+    const session = currentSession();
+    const runId = `run-${randomUUID4().slice(0, 8)}`;
+    currentRunId = runId;
+    const promptOptions = {
+      ...images && images.length > 0 ? { images } : {},
+      ...expandTemplates !== void 0 ? { expandPromptTemplates: expandTemplates } : {}
+    };
+    const done = session.prompt(text, Object.keys(promptOptions).length > 0 ? promptOptions : void 0).catch((error) => {
+      if (currentRunId !== runId) return;
+      currentRunId = void 0;
+      emitEvent({
+        type: "agent_settled",
+        runId,
+        aborted: false,
+        error: error instanceof Error ? error.message : String(error)
+      });
+    });
+    return { runId, done };
+  };
+  const allocateAssistantLiveId = () => {
+    currentRunId = currentRunId ?? `run-${randomUUID4().slice(0, 8)}`;
+    assistantMsgSeq += 1;
+    const liveId = `${currentRunId}:msg:${assistantMsgSeq}`;
+    currentAssistantLiveId = liveId;
+    pendingAssistantLiveIds.push(liveId);
+    return liveId;
+  };
+  const resolveLiveId = (entry) => {
+    if (entry.type !== "message" || !entry.message || typeof entry.message !== "object") return void 0;
+    const msg = entry.message;
+    if (msg.role === "assistant") {
+      const liveId = pendingAssistantLiveIds.shift();
+      if (liveId && currentAssistantLiveId === liveId) {
+        currentAssistantLiveId = void 0;
+      }
+      return liveId;
+    }
+    if (msg.role === "toolResult" && typeof msg.toolCallId === "string" && msg.toolCallId.length > 0) {
+      return msg.toolCallId;
+    }
+    return void 0;
+  };
   const boundSessions = /* @__PURE__ */ new WeakSet();
   const listeners = /* @__PURE__ */ new Set();
   const emitEvent = (event) => {
@@ -2653,7 +3035,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics) {
     await target.bindExtensions({ uiContext, mode, uiCapabilities });
   };
   return {
-    sessionManager: adaptSessionManager(() => currentSession().sessionManager),
+    sessionManager: adaptSessionManager(() => currentSession().sessionManager, resolveLiveId),
     get hasModel() {
       return Boolean(currentSession().model);
     },
@@ -2666,14 +3048,25 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics) {
       const unsub = currentSession().subscribe((ev) => {
         const type = String(ev.type ?? "");
         if (type === "agent_start") {
-          currentRunId = currentRunId ?? `run-${randomUUID3().slice(0, 8)}`;
+          currentRunId = currentRunId ?? `run-${randomUUID4().slice(0, 8)}`;
+          assistantMsgSeq = 0;
+          currentAssistantLiveId = void 0;
+          pendingAssistantLiveIds.length = 0;
           listener({ type: "agent_start", runId: currentRunId });
+        } else if (type === "message_start") {
+          const msg = ev.message;
+          if (msg?.role === "assistant") {
+            const liveId = allocateAssistantLiveId();
+            listener({ type: "message_start", runId: currentRunId, liveId, role: "assistant" });
+          }
         } else if (type === "message_update") {
           const ame = ev.assistantMessageEvent;
           if (ame && (ame.type === "text_delta" || ame.type === "thinking_delta") && typeof ame.delta === "string") {
+            const liveId = currentAssistantLiveId ?? allocateAssistantLiveId();
             listener({
               type: "message_update",
               runId: currentRunId,
+              liveId,
               partId: String(ame.contentIndex ?? 0),
               blockKind: ame.type === "thinking_delta" ? "thinking" : "text",
               delta: ame.delta
@@ -2712,6 +3105,9 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics) {
         } else if (type === "agent_end") {
           const settledRunId = currentRunId;
           currentRunId = void 0;
+          assistantMsgSeq = 0;
+          currentAssistantLiveId = void 0;
+          pendingAssistantLiveIds.length = 0;
           listener({
             type: "agent_settled",
             runId: settledRunId,
@@ -2726,10 +3122,22 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics) {
       };
     },
     async bindExtensions(uiContext, mode) {
+      boundUiContext = uiContext;
       runtime.setRebindSession?.(async (nextSession) => {
         await ensureBound(nextSession, uiContext, mode, uiContext.capabilities);
       });
       await ensureBound(currentSession(), uiContext, mode, uiContext.capabilities);
+    },
+    async onReady() {
+      if (startupPromptConsumed || !options.initialPrompt) return;
+      startupPromptConsumed = true;
+      const { text, images, extraMessages } = options.initialPrompt;
+      if (text && text.length > 0 || images && images.length > 0) {
+        await startPromptRun(text ?? "", images).done;
+      }
+      for (const msg of extraMessages ?? []) {
+        if (msg.length > 0) await startPromptRun(msg).done;
+      }
     },
     async prompt(req) {
       const session = currentSession();
@@ -2745,24 +3153,8 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics) {
           return { disposition: "queued" };
         }
       }
-      const runId = `run-${randomUUID3().slice(0, 8)}`;
-      currentRunId = runId;
-      const promptOptions = {
-        ...images ? { images } : {},
-        ...req.expandTemplates !== void 0 ? { expandPromptTemplates: req.expandTemplates } : {}
-      };
-      void session.prompt(req.text, Object.keys(promptOptions).length > 0 ? promptOptions : void 0).catch(
-        (error) => {
-          if (currentRunId !== runId) return;
-          currentRunId = void 0;
-          emitEvent({
-            type: "agent_settled",
-            runId,
-            aborted: false,
-            error: error instanceof Error ? error.message : String(error)
-          });
-        }
-      );
+      const { runId, done } = startPromptRun(req.text, images, req.expandTemplates);
+      void done;
       return { disposition: "started", runId };
     },
     async steer(req) {
@@ -2824,15 +3216,66 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics) {
         case "thinking.cycle":
           if (!session.cycleThinkingLevel) throw new UnsupportedControlOpError(type);
           return { level: session.cycleThinkingLevel() };
+        case "session.list": {
+          const cwd = session.sessionManager.getCwd?.() ?? process.cwd();
+          const resolvedCwd = path3.resolve(cwd);
+          const sessions = await listAvailableSessions();
+          return {
+            sessions: sessions.map((s) => ({
+              sessionId: s.id,
+              id: s.id,
+              path: s.path,
+              cwd: s.cwd,
+              ...s.name ? { name: s.name } : {},
+              updatedAtMs: toEpochMs(s.modified),
+              messageCount: s.messageCount,
+              preview: firstLinePreview(s.firstMessage, 120) || s.id,
+              isLocal: !s.cwd || path3.resolve(s.cwd) === resolvedCwd
+            }))
+          };
+        }
         case "session.new":
           if (!runtime.newSession) throw new UnsupportedControlOpError(type);
           return runReplaceOp(await runtime.newSession());
-        case "session.switch":
-          if (typeof params.sessionPath !== "string" || !runtime.switchSession) throw new UnsupportedControlOpError(type);
-          return runReplaceOp(await runtime.switchSession(params.sessionPath));
-        case "session.fork":
-          if (typeof params.entryId !== "string" || !runtime.fork) throw new UnsupportedControlOpError(type);
-          return runReplaceOp(await runtime.fork(params.entryId));
+        case "session.switch": {
+          if (!runtime.switchSession) throw new UnsupportedControlOpError(type);
+          let targetPath = typeof params.sessionPath === "string" && params.sessionPath ? params.sessionPath : void 0;
+          if (!targetPath && typeof params.sessionId === "string" && params.sessionId) {
+            targetPath = sessionPathById.get(params.sessionId);
+            if (!targetPath) {
+              const listed = await listAvailableSessions();
+              targetPath = listed.find((s) => s.id === params.sessionId || s.path === params.sessionId)?.path;
+            }
+          }
+          if (!targetPath) throw new Error(`Session not found: ${String(params.sessionId ?? "")}`);
+          return runReplaceOp(await runtime.switchSession(targetPath));
+        }
+        case "session.fork": {
+          if (!runtime.fork) throw new UnsupportedControlOpError(type);
+          let entryId = typeof params.entryId === "string" && params.entryId ? params.entryId : void 0;
+          if (!entryId) {
+            const forkable = session.getUserMessagesForForking?.() ?? [];
+            if (forkable.length === 0) throw new Error("No messages to fork from");
+            if (!boundUiContext) throw new Error("session.fork requires entryId");
+            const labels = forkable.map((m, idx2) => `${idx2 + 1}. ${firstLinePreview(m.text, 80) || m.entryId}`);
+            const picked = await boundUiContext.select("Select message to fork from", labels);
+            if (!picked) return { cancelled: true, replaced: false };
+            const idx = labels.indexOf(picked);
+            if (idx < 0) return { cancelled: true, replaced: false };
+            entryId = forkable[idx].entryId;
+          }
+          const forked = await runtime.fork(entryId);
+          if (!forked.cancelled && forked.selectedText && boundUiContext) {
+            boundUiContext.setEditorText(forked.selectedText);
+          }
+          return runReplaceOp(forked);
+        }
+        case "session.clone": {
+          if (!runtime.fork) throw new UnsupportedControlOpError(type);
+          const leafId = session.sessionManager.getLeafId();
+          if (!leafId) throw new Error("Nothing to clone yet");
+          return runReplaceOp(await runtime.fork(leafId, { position: "at" }));
+        }
         case "session.navigate_tree":
           if (typeof params.targetId !== "string" || !session.navigateTree) throw new UnsupportedControlOpError(type);
           return session.navigateTree(params.targetId);
@@ -2847,11 +3290,36 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics) {
         case "session.stats":
           if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
           return session.getSessionStats();
+        case "auth.list_providers":
+          return auth.listProviders();
+        case "auth.list_credentials":
+          return auth.listCredentials();
+        case "auth.login_begin": {
+          const provider = typeof params.provider === "string" ? params.provider.trim() : "";
+          if (!provider) throw new Error("auth.login_begin requires a provider");
+          return auth.loginBegin(provider);
+        }
+        case "auth.login_reply": {
+          const loginId = typeof params.loginId === "string" ? params.loginId : "";
+          if (!loginId) throw new Error("auth.login_reply requires loginId");
+          const value = typeof params.value === "string" ? params.value : void 0;
+          return auth.loginReply(loginId, value, Boolean(params.cancelled));
+        }
+        case "auth.login_cancel": {
+          const loginId = typeof params.loginId === "string" ? params.loginId : "";
+          return auth.loginCancel(loginId);
+        }
+        case "auth.logout": {
+          const provider = typeof params.provider === "string" ? params.provider.trim() : "";
+          if (!provider) throw new Error("auth.logout requires a provider");
+          return auth.logout(provider);
+        }
         default:
           throw new UnsupportedControlOpError(type);
       }
     },
     async dispose() {
+      auth.dispose();
       runtime.setRebindSession?.(void 0);
       await runtime.dispose();
     }
@@ -2859,16 +3327,31 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics) {
 }
 function createPiNativeHostBootstrap(cliArgs) {
   return async (ctx) => {
-    const mod = await loadPiNativeHostModule();
+    const mod = await loadPiHeadlessModule();
+    const listSessions = mod.SessionManager ? (cwd, sessionDir) => mod.SessionManager.list(cwd, sessionDir) : void 0;
     const result = await mod.bootstrapNativeHostRuntime(cliArgs.piArgs, {
       cwd: process.cwd(),
-      prompter: createBootPrompter(ctx)
+      prompter: createBootPrompter(ctx, listSessions)
     });
     const diagnostics = (result.startupDiagnostics ?? []).map((d) => ({
       level: d.type === "error" ? "error" : d.type === "warning" ? "warning" : "info",
       message: d.message
     }));
-    return adaptRuntimeToAdapter(result.runtime, diagnostics);
+    let initialPrompt;
+    const parsed = result.parsed;
+    if (parsed && ((parsed.messages?.length ?? 0) > 0 || (parsed.fileArgs?.length ?? 0) > 0)) {
+      const prepared = mod.prepareInitialMessage ? await mod.prepareInitialMessage(parsed) : { initialMessage: parsed.messages?.shift(), initialImages: void 0 };
+      initialPrompt = {
+        ...prepared.initialMessage !== void 0 ? { text: prepared.initialMessage } : {},
+        ...prepared.initialImages ? { images: prepared.initialImages } : {},
+        ...parsed.messages && parsed.messages.length > 0 ? { extraMessages: [...parsed.messages] } : {}
+      };
+    }
+    return adaptRuntimeToAdapter(result.runtime, diagnostics, {
+      listSessions,
+      sessionDir: result.sessionDir,
+      initialPrompt
+    });
   };
 }
 async function runNativeHostCli(argv = process.argv.slice(2)) {

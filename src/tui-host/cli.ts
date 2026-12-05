@@ -184,7 +184,7 @@ async function loadPiHeadlessModule(): Promise<PiHeadlessModule> {
 		if (typeof mod.bootstrapNativeHostRuntime === "function") return mod as PiHeadlessModule;
 	}
 	try {
-		const mod = (await import("@earendil-works/pi-coding-agent/headless")) as Partial<PiHeadlessModule>;
+		const mod = (await import("@earendil-works/pi-coding-agent/headless")) as unknown as Partial<PiHeadlessModule>;
 		if (typeof mod.bootstrapNativeHostRuntime === "function") return mod as PiHeadlessModule;
 	} catch {}
 	const pairedUrl = resolvePairedPiNativeHostUrl(import.meta.url);
