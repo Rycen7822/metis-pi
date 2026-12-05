@@ -674,6 +674,7 @@ pub fn process_stdin_events(
                         {
                             paste_burst.extend_window(now);
                             state.composer.insert_newline();
+                            state.mark_full_dirty();
                             continue;
                         }
                     } else if seq == "\t" && paste_burst.append_control_char_if_active('\t', now) {
@@ -692,6 +693,7 @@ pub fn process_stdin_events(
                                     paste_burst.decide_begin_buffer(now, before, usize::from(retro_chars))
                                 {
                                     state.composer.remove_before_cursor(grab.start_byte);
+                                    state.mark_full_dirty();
                                     paste_burst.append_char_to_buffer(ch, now);
                                     continue;
                                 }

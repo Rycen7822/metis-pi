@@ -1260,6 +1260,9 @@ impl DocStore {
         let Some(idx) = target_idx else {
             return false;
         };
+        if self.entries[idx].hydrated.is_none() {
+            return false;
+        }
         let mut updated = false;
         self.mutate_entry_body(idx, None, |_, body| {
             for img in loaded {

@@ -729,4 +729,49 @@ mod tests {
         assert_eq!(p3.total_rows, v3.total_rows);
         assert_eq!(p3.visible_entry_range, v3.visible_entry_range);
     }
+
+    #[test]
+    fn late_turn_images_never_corrupt_dehydrated_entry() {
+        let theme = Theme::metis_default();
+        let mut store = DocStore::new(12 * 1024);
+        let items: Vec<HistoryItem> = (0..40)
+            .map(|i| make_history_item(&format!("e{i:03}"), "assistant", &"payload word ".repeat(30)))
+            .collect();
+        let req_id = "open-dehyd".to_string();
+        let generation = store.register_page_request(req_id.clone(), PageDirection::Initial);
+        let _ = store.apply_history_page(
+            Some(&req_id),
+            HistoryPagePayload {
+                snapshot: sample_snapshot("e039"),
+                items,
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: false,
+                high_water_seq: 1,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: generation,
+            },
+        );
+        let _ = store.build_viewport(80, 12, &theme, false, ThinkingDisplayMode::Hidden);
+        assert!(store.entries()[0].is_dehydrated());
+        assert!(store.entries()[0].body_ref.is_some());
+
+        let img = EntryImage::from_raw(
+            99,
+            "image/png".into(),
+            Some("/tmp/late.png".into()),
+            Some(&[0x89, b'P', b'N', b'G']),
+        );
+        assert!(!store.apply_loaded_turn_images("e000", vec![img]));
+        assert!(store.entries()[0].is_dehydrated());
+        assert!(store.entries()[0].body_ref.is_some());
+
+        store.jump_to_ratio(0.0, 12);
+        let (needed, _) = store.take_needed_rehydrations(12, 4);
+        assert!(needed.iter().any(|(_, id)| id == "e000"));
+    }
 }
