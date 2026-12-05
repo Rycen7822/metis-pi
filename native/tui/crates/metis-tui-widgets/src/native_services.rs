@@ -474,7 +474,10 @@ mod windows_pipe {
             let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
             loop {
                 if cancel.is_signaled() {
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "named pipe connect cancelled"));
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "named pipe connect cancelled",
+                    ));
                 }
                 // SAFETY: `wide` is NUL-terminated UTF-16 and flags request an overlapped local pipe.
                 let handle = unsafe {
@@ -536,7 +539,10 @@ mod windows_pipe {
 
         fn remaining_timeout(&self) -> io::Result<Duration> {
             if self.cancel.is_signaled() {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "named pipe I/O cancelled"));
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "named pipe I/O cancelled",
+                ));
             }
             let Some(deadline) = self.deadline else {
                 return Ok(self.timeout);
@@ -585,7 +591,10 @@ mod windows_pipe {
                 return Ok(transferred as usize);
             }
             if cancelled {
-                Err(io::Error::new(io::ErrorKind::Interrupted, "named pipe I/O cancelled"))
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "named pipe I/O cancelled",
+                ))
             } else {
                 Err(io::Error::new(io::ErrorKind::TimedOut, "named pipe I/O timed out"))
             }
@@ -1153,5 +1162,108 @@ impl SearchWorkerConn {
             }),
             Err(e) => ServiceOutcome::Unavailable(format!("invalid files payload: {e}")),
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::ffi::{OsStr, c_void};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_WAIT: u32 = 0x0000_0000;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateNamedPipeW(
+            lp_name: *const u16,
+            dw_open_mode: u32,
+            dw_pipe_mode: u32,
+            n_max_instances: u32,
+            n_out_buffer_size: u32,
+            n_in_buffer_size: u32,
+            n_default_time_out: u32,
+            lp_security_attributes: *mut c_void,
+        ) -> isize;
+        fn ConnectNamedPipe(h_named_pipe: isize, lp_overlapped: *mut c_void) -> i32;
+        fn DisconnectNamedPipe(h_named_pipe: isize) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    #[test]
+    fn windows_pipe_write_all_aborts_without_retrying_when_cancelled() {
+        let pipe_name = format!(r"\\.\pipe\metis-test-write-cancel-{}", std::process::id());
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let srv_name = pipe_name.clone();
+        let srv = thread::spawn(move || {
+            let wide: Vec<u16> = OsStr::new(&srv_name).encode_wide().chain(Some(0)).collect();
+            let pipe = unsafe {
+                CreateNamedPipeW(
+                    wide.as_ptr(),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                    1,
+                    64,
+                    64,
+                    0,
+                    ptr::null_mut(),
+                )
+            };
+            assert_ne!(pipe, INVALID_HANDLE_VALUE);
+            let _ = ready_tx.send(());
+            let connected = unsafe {
+                ConnectNamedPipe(pipe, ptr::null_mut()) != 0 || GetLastError() == ERROR_PIPE_CONNECTED
+            };
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            if connected {
+                unsafe {
+                    let _ = DisconnectNamedPipe(pipe);
+                }
+            }
+            unsafe {
+                let _ = CloseHandle(pipe as *mut c_void);
+            }
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).expect("pipe ready");
+
+        let cancel = CancelSignal::new();
+        let mut pipe = windows_pipe::OverlappedPipe::connect(
+            &pipe_name,
+            Duration::from_secs(5),
+            cancel.clone(),
+        )
+        .expect("connect overlapped pipe");
+        pipe.set_deadline(Instant::now() + Duration::from_secs(5));
+
+        let cancel_bg = cancel.clone();
+        let trigger = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            cancel_bg.signal();
+        });
+
+        let payload = vec![b'a'; 256 * 1024];
+        let start = Instant::now();
+        let err = pipe.write_all(&payload).expect_err("blocked write_all must abort on cancel");
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let _ = trigger.join();
+
+        let pre_start = Instant::now();
+        let pre_err = write_ndjson_line(&mut pipe, &json!({ "op": "git_changes" }))
+            .expect_err("pre-cancelled write_ndjson_line must not retry");
+        assert!(pre_err.contains("cancelled"), "unexpected error: {pre_err}");
+        assert!(pre_start.elapsed() < Duration::from_millis(200));
+
+        drop(pipe);
+        let _ = release_tx.send(());
+        let _ = srv.join();
     }
 }

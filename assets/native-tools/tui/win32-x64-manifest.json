@@ -3,11 +3,11 @@
   "target": "x86_64-pc-windows-msvc",
   "source": {
     "root": "native/tui",
-    "baseRevision": "186be0189ad772a18cf717055fb17092f93b74f5",
-    "baseRef": "semantic-cpu-linux-x64-20261204.2-128-g186be01",
+    "baseRevision": "2718d80d1d68b5bc588199e10c16694a9805981f",
+    "baseRef": "semantic-cpu-linux-x64-20261204.2-129-g2718d80",
     "modified": true,
     "verification": "Requires a source checkout; installed packages contain binary bytes only.",
-    "sha256": "4d02e75223e885284e00d4b9381d93aaa4d41ba7ac23c078e8f260d675e90e7b",
+    "sha256": "f5f895a63b3c165f303de771b15d6ca63cbf83cd82b69bf28eff6506d547b5ca",
     "inputs": [
       {
         "path": "native/tui/Cargo.lock",
@@ -367,7 +367,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-widgets/src/native_services.rs",
-        "sha256": "f64e710214a523d03629a06d9f1da881b53afc3d9a56029b3f9169e6a8336032"
+        "sha256": "9f84fcb322fe1e5fffd5bab1f2eab0b3135b5cfaac4eed7f8f3fee104d032438"
       },
       {
         "path": "native/tui/crates/metis-tui-widgets/src/questionnaire.rs",
@@ -455,7 +455,7 @@
   "assets": [
     {
       "path": "assets/native-tools/tui/win32-x64/metis.exe",
-      "sha256": "c54bfc6cb1390464a525b9870722b8b8e5db010f51dbe290499b9c1f862c793a",
+      "sha256": "ff50015cfbfd4668184649346df31b703ecf1b81287e9c13d8b8e5e7a998cc32",
       "bytes": 7917056,
       "abi": {
         "machine": "x86-64",
