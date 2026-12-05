@@ -438,74 +438,89 @@ impl Composer {
         self.bump_rev();
     }
 
-    /// Move cursor left by one grapheme (jumping atomically over paste markers).
-    pub fn move_left(&mut self) {
+    fn reset_cursor_move_state(&mut self, clear_preferred_col: bool) {
         self.coalesce_kind = EditCoalesceKind::None;
         self.last_action = LastAction::Other;
-        self.preferred_col = None;
+        if clear_preferred_col {
+            self.preferred_col = None;
+        }
+    }
+
+    fn finish_cursor_move(&mut self, prev_cursor: usize) {
+        if self.cursor != prev_cursor {
+            self.autocomplete = None;
+            self.bump_rev();
+        }
+    }
+
+    /// Move cursor left by one grapheme (jumping atomically over paste markers).
+    pub fn move_left(&mut self) {
+        self.reset_cursor_move_state(true);
         if self.cursor == 0 {
             return;
         }
+        let prev = self.cursor;
         if let Some(span) = self.marker_containing_or_ending_at(self.cursor) {
             self.cursor = span.start;
         } else {
             self.cursor = self.prev_grapheme_boundary(self.cursor);
         }
+        self.finish_cursor_move(prev);
     }
 
     /// Move cursor right by one grapheme (jumping atomically over paste markers).
     pub fn move_right(&mut self) {
-        self.coalesce_kind = EditCoalesceKind::None;
-        self.last_action = LastAction::Other;
-        self.preferred_col = None;
+        self.reset_cursor_move_state(true);
         if self.cursor >= self.buffer.len() {
             return;
         }
+        let prev = self.cursor;
         if let Some(span) = self.marker_starting_at_or_containing(self.cursor) {
             self.cursor = span.end;
         } else {
             self.cursor = self.next_grapheme_boundary(self.cursor);
         }
+        self.finish_cursor_move(prev);
     }
 
     pub fn move_line_start(&mut self) {
-        self.coalesce_kind = EditCoalesceKind::None;
-        self.last_action = LastAction::Other;
-        self.preferred_col = None;
+        self.reset_cursor_move_state(true);
+        let prev = self.cursor;
         self.cursor = self.current_line_start();
+        self.finish_cursor_move(prev);
     }
 
     pub fn move_line_end(&mut self) {
-        self.coalesce_kind = EditCoalesceKind::None;
-        self.last_action = LastAction::Other;
-        self.preferred_col = None;
+        self.reset_cursor_move_state(true);
+        let prev = self.cursor;
         self.cursor = self.current_line_end();
+        self.finish_cursor_move(prev);
     }
 
     pub fn move_word_left(&mut self) {
-        self.coalesce_kind = EditCoalesceKind::None;
-        self.last_action = LastAction::Other;
-        self.preferred_col = None;
+        self.reset_cursor_move_state(true);
+        let prev = self.cursor;
         self.cursor = self.find_prev_word_start(self.cursor);
         self.snap_cursor_out_of_marker(false);
+        self.finish_cursor_move(prev);
     }
 
     pub fn move_word_right(&mut self) {
-        self.coalesce_kind = EditCoalesceKind::None;
-        self.last_action = LastAction::Other;
-        self.preferred_col = None;
+        self.reset_cursor_move_state(true);
+        let prev = self.cursor;
         self.cursor = self.find_next_word_end(self.cursor);
         self.snap_cursor_out_of_marker(true);
+        self.finish_cursor_move(prev);
     }
 
     /// Sticky-column vertical navigation UP (falls back to history navigation on first line).
     pub fn move_up(&mut self) -> bool {
-        self.coalesce_kind = EditCoalesceKind::None;
-        self.last_action = LastAction::Other;
+        self.reset_cursor_move_state(false);
         let line_start = self.current_line_start();
         if line_start == 0 {
             return self.history_prev();
         }
+        let prev = self.cursor;
         let col = self
             .preferred_col
             .unwrap_or_else(|| display_width(&self.buffer[line_start..self.cursor]));
@@ -514,18 +529,19 @@ impl Composer {
         let prev_start = self.buffer[..prev_end].rfind('\n').map_or(0, |p| p + 1);
         self.cursor = byte_offset_for_display_col(&self.buffer[prev_start..prev_end], col) + prev_start;
         self.snap_cursor_out_of_marker(false);
+        self.finish_cursor_move(prev);
         true
     }
 
     /// Sticky-column vertical navigation DOWN (falls back to history navigation on last line).
     pub fn move_down(&mut self) -> bool {
-        self.coalesce_kind = EditCoalesceKind::None;
-        self.last_action = LastAction::Other;
+        self.reset_cursor_move_state(false);
         let line_start = self.current_line_start();
         let line_end = self.current_line_end();
         if line_end >= self.buffer.len() {
             return self.history_next();
         }
+        let prev = self.cursor;
         let col = self
             .preferred_col
             .unwrap_or_else(|| display_width(&self.buffer[line_start..self.cursor]));
@@ -536,6 +552,7 @@ impl Composer {
             .map_or(self.buffer.len(), |off| next_start + off);
         self.cursor = byte_offset_for_display_col(&self.buffer[next_start..next_end], col) + next_start;
         self.snap_cursor_out_of_marker(true);
+        self.finish_cursor_move(prev);
         true
     }
 
@@ -770,6 +787,17 @@ impl Composer {
         let before = &line[..cursor_in_line];
         let utf16_cursor = utf8_byte_to_utf16_col(line, cursor_in_line);
 
+        let make_query = |trigger: CompletionTrigger, prefix: String| CompletionQueryPayload {
+            session_epoch,
+            draft_rev: self.draft_rev,
+            trigger,
+            cursor: utf16_cursor,
+            coord_unit: CoordUnit::Utf16CodeUnit,
+            prefix,
+            line_text: line.to_string(),
+            limit: 20,
+        };
+
         if line_start == 0 && before.starts_with('/') {
             let (trigger, prefix) = if let Some(space_pos) = before.find(char::is_whitespace) {
                 let ws_len = before[space_pos..].chars().next().map_or(1, char::len_utf8);
@@ -780,36 +808,15 @@ impl Composer {
             } else {
                 (CompletionTrigger::Slash, before[1..].to_string())
             };
-            return Some(CompletionQueryPayload {
-                session_epoch,
-                draft_rev: self.draft_rev,
-                trigger,
-                cursor: utf16_cursor,
-                coord_unit: CoordUnit::Utf16CodeUnit,
-                prefix,
-                line_text: line.to_string(),
-                limit: 20,
-            });
+            return Some(make_query(trigger, prefix));
         }
 
         let token_start = before
             .rfind(char::is_whitespace)
             .map_or(0, |ws| ws + before[ws..].chars().next().map_or(1, char::len_utf8));
-        let token = &before[token_start..];
-        if let Some(prefix) = token.strip_prefix('@') {
-            return Some(CompletionQueryPayload {
-                session_epoch,
-                draft_rev: self.draft_rev,
-                trigger: CompletionTrigger::Mention,
-                cursor: utf16_cursor,
-                coord_unit: CoordUnit::Utf16CodeUnit,
-                prefix: prefix.to_string(),
-                line_text: line.to_string(),
-                limit: 20,
-            });
-        }
-
-        None
+        before[token_start..]
+            .strip_prefix('@')
+            .map(|prefix| make_query(CompletionTrigger::Mention, prefix.to_string()))
     }
 
     /// Apply a host `completion.result` strictly checking `draft_rev` to reject stale results.
@@ -1306,5 +1313,27 @@ mod tests {
         let slash_q = c.detect_completion_query(3).expect("detect slash argument after U+3000");
         assert_eq!(slash_q.trigger, CompletionTrigger::Argument);
         assert_eq!(slash_q.prefix, "arg");
+    }
+
+    #[test]
+    fn cursor_movement_invalidates_pending_completion_and_never_replaces_wrong_line() {
+        let mut c = Composer::new();
+        c.set_text("first line intact\n@src/li".into());
+        let query = c.detect_completion_query(1).expect("detect @mention on line 2");
+        assert!(c.move_up());
+        assert!(!c.apply_completion_result(CompletionResultPayload {
+            draft_rev: query.draft_rev,
+            coord_unit: CoordUnit::Utf16CodeUnit,
+            replace_start: 0,
+            replace_end: 7,
+            items: vec![CompletionItem {
+                value: "@src/lib.rs".into(),
+                label: "src/lib.rs".into(),
+                description: None,
+                kind: None,
+            }],
+        }));
+        assert!(!c.accept_completion());
+        assert_eq!(c.text(), "first line intact\n@src/li");
     }
 }

@@ -870,8 +870,13 @@ export class NativeHostServer {
 				return;
 			}
 			case "turn.prompt": {
-				const ack = await session.prompt(env.payload as TurnPromptPayload, signal, env.id);
-				this.emit("control", "turn.ack", ack, env.id);
+				try {
+					const ack = await session.prompt(env.payload as TurnPromptPayload, signal, env.id);
+					this.emit("control", "turn.ack", ack, env.id);
+				} catch (err) {
+					const error = err instanceof Error ? err.message : String(err);
+					this.emit("control", "turn.ack", { disposition: "error", error }, env.id);
+				}
 				return;
 			}
 			case "turn.steer":

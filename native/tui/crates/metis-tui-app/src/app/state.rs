@@ -230,6 +230,25 @@ impl AppState {
         }
     }
 
+    pub(crate) fn restore_pending_prompt_on_error(&mut self, request_id: &str) {
+        if let Some(idx) = self.pending_prompts.iter().position(|(id, _, _)| id == request_id)
+            && let Some((_, submitted, attached)) = self.pending_prompts.remove(idx)
+        {
+            self.restore_submitted_prompt(submitted, attached);
+        }
+    }
+
+    fn restore_submitted_prompt(&mut self, submitted: String, attached: Vec<PastedImageFile>) {
+        if submitted.is_empty() && attached.is_empty() {
+            return;
+        }
+        if self.composer.is_empty() {
+            self.composer.restore_draft(submitted, attached);
+        } else {
+            self.composer.record_history_with_images(&submitted, attached);
+        }
+    }
+
     pub fn update_cell_dimensions(&mut self, dims: CellDimensions) {
         self.store.doc.set_cell_dims(dims);
     }
@@ -515,13 +534,7 @@ impl AppState {
                                 }
                             }
                             TurnDisposition::Error | TurnDisposition::Unknown(_) => {
-                                if !submitted.is_empty() || !attached.is_empty() {
-                                    if self.composer.is_empty() {
-                                        self.composer.restore_draft(submitted, attached);
-                                    } else {
-                                        self.composer.record_history_with_images(&submitted, attached);
-                                    }
-                                }
+                                self.restore_submitted_prompt(submitted, attached);
                                 if let Some(err) = ack.error {
                                     self.store.push_notification(NotifyLevel::Error, err);
                                 }

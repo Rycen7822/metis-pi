@@ -449,6 +449,7 @@ var PROTOCOL_SCHEMA_MANIFEST = {
 var DEFAULT_MAX_WALK_STEPS = 2048;
 var DEFAULT_MAX_INLINE_ENTRY_BYTES = 64 * 1024;
 var DEFAULT_MAX_PREVIEW_CHARS = 2048;
+var DEFAULT_MAX_TREE_PREVIEW_CHARS = 160;
 function encodeCursor(cursor) {
   return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
 }
@@ -569,7 +570,17 @@ ${out}` : `$ ${cmd}` : out;
   } else if (record.type === "compaction" || record.type === "branch_summary") {
     if (typeof record.summary === "string") rawText = record.summary;
   } else if (record.type === "custom_message") {
-    if (typeof record.content === "string") rawText = record.content;
+    if (typeof record.content === "string") {
+      rawText = record.content;
+    } else if (Array.isArray(record.content)) {
+      const parts = [];
+      for (const block of record.content) {
+        if (block && typeof block === "object" && typeof block.text === "string") {
+          parts.push(block.text);
+        }
+      }
+      rawText = parts.join("\n");
+    }
   }
   if (rawText.length > maxChars) {
     return {
@@ -900,15 +911,29 @@ var HistoryViewService = class {
     const startOffset = req.cursor ? Math.max(0, Number(req.cursor) || 0) : 0;
     const limit = Math.min(Math.max(1, req.maxItems || DEFAULT_MAX_PAGE_ITEMS), DEFAULT_MAX_PAGE_ITEMS);
     const slice = matching.slice(startOffset, startOffset + limit);
-    const items = slice.map((meta) => ({
-      entryId: meta.id,
-      parentId: meta.parentId,
-      entryType: meta.type,
-      ...meta.message?.role ? { role: meta.message.role } : {},
-      timestamp: meta.timestamp,
-      ...this.source.getLabel?.(meta.id) ? { label: this.source.getLabel(meta.id) } : {},
-      childCount: childCounts.get(meta.id) ?? 0
-    }));
+    const items = slice.map((meta) => {
+      let preview;
+      const rawBytes = this.source.getRawLineByteLength?.(meta.id);
+      if (rawBytes === void 0 || rawBytes <= this.maxInlineEntryBytes) {
+        const entry = this.source.getEntryForScan(meta.id);
+        const extracted = extractEntryPreview(entry, DEFAULT_MAX_TREE_PREVIEW_CHARS);
+        if (extracted.previewText) {
+          const compact = extracted.previewText.replace(/\s+/g, " ").trim();
+          if (compact) preview = extracted.truncated ? `${compact}\u2026` : compact;
+        }
+      }
+      const label = this.source.getLabel?.(meta.id);
+      return {
+        entryId: meta.id,
+        parentId: meta.parentId,
+        entryType: meta.type,
+        ...meta.message?.role ? { role: meta.message.role } : {},
+        timestamp: meta.timestamp,
+        ...label ? { label } : {},
+        ...preview ? { preview } : {},
+        childCount: childCounts.get(meta.id) ?? 0
+      };
+    });
     const nextOffset = startOffset + slice.length;
     const hasMore = nextOffset < matching.length;
     return {
@@ -2122,8 +2147,13 @@ var NativeHostServer = class {
         return;
       }
       case "turn.prompt": {
-        const ack = await session.prompt(env.payload, signal, env.id);
-        this.emit("control", "turn.ack", ack, env.id);
+        try {
+          const ack = await session.prompt(env.payload, signal, env.id);
+          this.emit("control", "turn.ack", ack, env.id);
+        } catch (err) {
+          const error = err instanceof Error ? err.message : String(err);
+          this.emit("control", "turn.ack", { disposition: "error", error }, env.id);
+        }
         return;
       }
       case "turn.steer":

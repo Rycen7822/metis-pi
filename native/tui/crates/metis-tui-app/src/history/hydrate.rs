@@ -277,6 +277,14 @@ fn extract_tool_diff(details: Option<&Value>, language: Option<String>) -> Optio
     None
 }
 
+fn join_text_json_array(arr: &[Value]) -> Option<String> {
+    let parts: Vec<&str> = arr
+        .iter()
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
 fn extract_body_text(val: &Value) -> Option<String> {
     if let Some(content) = val.get("message").and_then(|m| m.get("content")) {
         if let Some(s) = content.as_str()
@@ -284,29 +292,18 @@ fn extract_body_text(val: &Value) -> Option<String> {
         {
             return Some(s.to_string());
         }
-        if let Some(arr) = content.as_array() {
-            let parts: Vec<&str> = arr
-                .iter()
-                .filter_map(|b| b.get("text").and_then(Value::as_str))
-                .collect();
-            if !parts.is_empty() {
-                return Some(parts.join("\n"));
-            }
+        if let Some(arr) = content.as_array()
+            && let Some(joined) = join_text_json_array(arr)
+        {
+            return Some(joined);
         }
     }
     if let Some(text) = str_field(val, &["summary", "content"]).filter(|s| !s.is_empty()) {
         return Some(text);
     }
-    if let Some(arr) = val.get("content").and_then(Value::as_array) {
-        let parts: Vec<&str> = arr
-            .iter()
-            .filter_map(|b| b.get("text").and_then(Value::as_str))
-            .collect();
-        if !parts.is_empty() {
-            return Some(parts.join("\n"));
-        }
-    }
-    None
+    val.get("content")
+        .and_then(Value::as_array)
+        .and_then(|arr| join_text_json_array(arr))
 }
 
 fn oversized_placeholder(item: &HistoryItem) -> String {

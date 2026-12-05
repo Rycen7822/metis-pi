@@ -17,6 +17,7 @@ import {
 export const DEFAULT_MAX_WALK_STEPS = 2048;
 export const DEFAULT_MAX_INLINE_ENTRY_BYTES = 64 * 1024;
 export const DEFAULT_MAX_PREVIEW_CHARS = 2048;
+export const DEFAULT_MAX_TREE_PREVIEW_CHARS = 160;
 
 export interface HistoryEntryMetadata {
 	id: string;
@@ -218,7 +219,17 @@ function extractEntryPreview(entry: unknown, maxChars: number): {
 	} else if (record.type === "compaction" || record.type === "branch_summary") {
 		if (typeof record.summary === "string") rawText = record.summary;
 	} else if (record.type === "custom_message") {
-		if (typeof record.content === "string") rawText = record.content;
+		if (typeof record.content === "string") {
+			rawText = record.content;
+		} else if (Array.isArray(record.content)) {
+			const parts: string[] = [];
+			for (const block of record.content) {
+				if (block && typeof block === "object" && typeof (block as Record<string, unknown>).text === "string") {
+					parts.push((block as Record<string, unknown>).text as string);
+				}
+			}
+			rawText = parts.join("\n");
+		}
 	}
 
 	if (rawText.length > maxChars) {
@@ -624,15 +635,29 @@ export class HistoryViewService {
 		const startOffset = req.cursor ? Math.max(0, Number(req.cursor) || 0) : 0;
 		const limit = Math.min(Math.max(1, req.maxItems || DEFAULT_MAX_PAGE_ITEMS), DEFAULT_MAX_PAGE_ITEMS);
 		const slice = matching.slice(startOffset, startOffset + limit);
-		const items: TreeChildItem[] = slice.map((meta) => ({
-			entryId: meta.id,
-			parentId: meta.parentId,
-			entryType: meta.type,
-			...(meta.message?.role ? { role: meta.message.role } : {}),
-			timestamp: meta.timestamp,
-			...(this.source.getLabel?.(meta.id) ? { label: this.source.getLabel(meta.id) } : {}),
-			childCount: childCounts.get(meta.id) ?? 0,
-		}));
+		const items: TreeChildItem[] = slice.map((meta) => {
+			let preview: string | undefined;
+			const rawBytes = this.source.getRawLineByteLength?.(meta.id);
+			if (rawBytes === undefined || rawBytes <= this.maxInlineEntryBytes) {
+				const entry = this.source.getEntryForScan(meta.id);
+				const extracted = extractEntryPreview(entry, DEFAULT_MAX_TREE_PREVIEW_CHARS);
+				if (extracted.previewText) {
+					const compact = extracted.previewText.replace(/\s+/g, " ").trim();
+					if (compact) preview = extracted.truncated ? `${compact}…` : compact;
+				}
+			}
+			const label = this.source.getLabel?.(meta.id);
+			return {
+				entryId: meta.id,
+				parentId: meta.parentId,
+				entryType: meta.type,
+				...(meta.message?.role ? { role: meta.message.role } : {}),
+				timestamp: meta.timestamp,
+				...(label ? { label } : {}),
+				...(preview ? { preview } : {}),
+				childCount: childCounts.get(meta.id) ?? 0,
+			};
+		});
 		const nextOffset = startOffset + slice.length;
 		const hasMore = nextOffset < matching.length;
 		return {

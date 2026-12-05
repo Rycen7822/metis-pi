@@ -461,6 +461,14 @@ mod windows_pipe {
         }
     }
 
+    fn cancel_error(msg: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::ConnectionAborted, msg)
+    }
+
+    fn timeout_error(msg: &'static str) -> io::Error {
+        io::Error::new(io::ErrorKind::TimedOut, msg)
+    }
+
     impl OverlappedPipe {
         pub(super) fn connect(endpoint: &str, timeout: Duration, cancel: CancelSignal) -> io::Result<Self> {
             if !is_local_named_pipe(endpoint) {
@@ -474,10 +482,7 @@ mod windows_pipe {
             let flags = FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
             loop {
                 if cancel.is_signaled() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::ConnectionAborted,
-                        "named pipe connect cancelled",
-                    ));
+                    return Err(cancel_error("named pipe connect cancelled"));
                 }
                 // SAFETY: `wide` is NUL-terminated UTF-16 and flags request an overlapped local pipe.
                 let handle = unsafe {
@@ -520,7 +525,7 @@ mod windows_pipe {
                 if err == ERROR_PIPE_BUSY {
                     let rem = connect_deadline.saturating_duration_since(Instant::now());
                     if rem.is_zero() {
-                        return Err(io::Error::new(io::ErrorKind::TimedOut, "named pipe busy timeout"));
+                        return Err(timeout_error("named pipe busy timeout"));
                     }
                     let wait_ms = rem.min(Duration::from_millis(50)).as_millis().max(1) as u32;
                     // SAFETY: `wide` is NUL-terminated UTF-16 and `wait_ms` is a bounded timeout.
@@ -537,19 +542,26 @@ mod windows_pipe {
             self.deadline = Some(deadline);
         }
 
+        fn new_overlapped(&self) -> Overlapped {
+            Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: self.io_event.handle(),
+            }
+        }
+
         fn remaining_timeout(&self) -> io::Result<Duration> {
             if self.cancel.is_signaled() {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "named pipe I/O cancelled",
-                ));
+                return Err(cancel_error("named pipe I/O cancelled"));
             }
             let Some(deadline) = self.deadline else {
                 return Ok(self.timeout);
             };
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, "named pipe I/O timed out"));
+                return Err(timeout_error("named pipe I/O timed out"));
             }
             Ok(rem)
         }
@@ -590,14 +602,33 @@ mod windows_pipe {
             if completed && !cancelled {
                 return Ok(transferred as usize);
             }
-            if cancelled {
-                Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "named pipe I/O cancelled",
-                ))
+            Err(if cancelled {
+                cancel_error("named pipe I/O cancelled")
             } else {
-                Err(io::Error::new(io::ErrorKind::TimedOut, "named pipe I/O timed out"))
+                timeout_error("named pipe I/O timed out")
+            })
+        }
+
+        fn complete_io(
+            &self,
+            ok: i32,
+            err: u32,
+            transferred: u32,
+            ov: &mut Overlapped,
+            wait_limit: Duration,
+            broken_pipe_is_eof: bool,
+        ) -> io::Result<usize> {
+            if ok != 0 {
+                return Ok(transferred as usize);
             }
+            if err != ERROR_IO_PENDING {
+                return if broken_pipe_is_eof && err == ERROR_BROKEN_PIPE {
+                    Ok(0)
+                } else {
+                    Err(io::Error::from_raw_os_error(err as i32))
+                };
+            }
+            self.finish_overlapped(ov, wait_limit, broken_pipe_is_eof)
         }
     }
 
@@ -605,13 +636,7 @@ mod windows_pipe {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             let wait_limit = self.remaining_timeout()?;
             let to_read = buf.len().min(u32::MAX as usize) as u32;
-            let mut ov = Overlapped {
-                internal: 0,
-                internal_high: 0,
-                offset: 0,
-                offset_high: 0,
-                h_event: self.io_event.handle(),
-            };
+            let mut ov = self.new_overlapped();
             let mut transferred = 0u32;
             // SAFETY: `self.handle`, `buf`, and `ov` stay live until `finish_overlapped` completes.
             let (ok, err) = unsafe {
@@ -620,17 +645,7 @@ mod windows_pipe {
                 let err = if ok == 0 { GetLastError() } else { 0 };
                 (ok, err)
             };
-            if ok != 0 {
-                return Ok(transferred as usize);
-            }
-            if err != ERROR_IO_PENDING {
-                return if err == ERROR_BROKEN_PIPE {
-                    Ok(0)
-                } else {
-                    Err(io::Error::from_raw_os_error(err as i32))
-                };
-            }
-            self.finish_overlapped(&mut ov, wait_limit, true)
+            self.complete_io(ok, err, transferred, &mut ov, wait_limit, true)
         }
     }
 
@@ -638,13 +653,7 @@ mod windows_pipe {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             let wait_limit = self.remaining_timeout()?;
             let to_write = buf.len().min(u32::MAX as usize) as u32;
-            let mut ov = Overlapped {
-                internal: 0,
-                internal_high: 0,
-                offset: 0,
-                offset_high: 0,
-                h_event: self.io_event.handle(),
-            };
+            let mut ov = self.new_overlapped();
             let mut transferred = 0u32;
             // SAFETY: `self.handle`, `buf`, and `ov` stay live until `finish_overlapped` completes.
             let (ok, err) = unsafe {
@@ -653,13 +662,7 @@ mod windows_pipe {
                 let err = if ok == 0 { GetLastError() } else { 0 };
                 (ok, err)
             };
-            if ok != 0 {
-                return Ok(transferred as usize);
-            }
-            if err != ERROR_IO_PENDING {
-                return Err(io::Error::from_raw_os_error(err as i32));
-            }
-            self.finish_overlapped(&mut ov, wait_limit, false)
+            self.complete_io(ok, err, transferred, &mut ov, wait_limit, false)
         }
 
         fn flush(&mut self) -> io::Result<()> {

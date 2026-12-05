@@ -781,6 +781,10 @@ test("history-view enforces K invalidation, tail-first doubly-bounded paging, hi
 	assert.equal(roots.items.length, 1);
 	assert.equal(roots.items[0].entryId, "m1");
 	assert.equal(roots.items[0].childCount, 1);
+	assert.equal(roots.items[0].preview, "old before compaction");
+	const branchChildren = view.readTreeChildren({ snapshot: fresh.snapshot, parentId: "m1", maxItems: 10 });
+	assert.equal(branchChildren.items.length, 1);
+	assert.equal(branchChildren.items[0].preview, "kept-start");
 });
 
 test("history-view preserves multi-byte UTF-8 CJK/emoji boundaries in body.part and avoids page-tail stub degradation", () => {
@@ -2287,6 +2291,19 @@ test("cli host handles external user/custom messages, startup preflight error, n
 	const imgAck = await harness.nextFrame((f) => f.type === "turn.ack" && f.id === "p-img");
 	assert.equal(imgAck.payload.disposition, "started");
 	assert.equal(lastPromptOpts?.clientSubmissionId, "local-p-img");
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "p-missing-img",
+		type: "turn.prompt",
+		payload: {
+			text: "Keep my draft",
+			images: [{ id: "img-missing", mimeType: "image/png", byteLen: 12, path: "/nonexistent/metis-missing-img.png" }],
+		},
+	});
+	const missingImgAck = await harness.nextFrame((f) => f.type === "turn.ack" && f.id === "p-missing-img");
+	assert.equal(missingImgAck.payload.disposition, "error");
+	assert.match(missingImgAck.payload.error ?? "", /ENOENT|no such file/i);
 	const resizedEntry = {
 		id: "usr-img-1",
 		type: "message",
