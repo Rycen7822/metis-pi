@@ -496,3 +496,54 @@ test("standalone metis launcher resolves managed release and fails explicitly on
   }
   await h.preserved();
 });
+
+test("ensureSDK registers physical metis command launchers next to pi entrypoint and preserves non-Metis binaries", async t => {
+  const h = await fixture(t);
+  const publicBin = path.join(h.dir, "local-bin");
+  await mkdir(publicBin, { recursive: true });
+  const piEntry = path.join(publicBin, process.platform === "win32" ? "pi.cmd" : "pi");
+  await writeFile(piEntry, "pi-entrypoint\n");
+  await writeFile(h.markerPath, JSON.stringify({ ...managedMarker, entrypoint: { type: "symlink", path: piEntry } }));
+
+  const first = await h.ensureSDK({ managedRoot: h.managedRoot });
+  const agentLauncher = path.join(path.dirname(h.managedRoot), "bin", process.platform === "win32" ? "metis.cmd" : "metis");
+  const publicLauncher = path.join(publicBin, process.platform === "win32" ? "metis.cmd" : "metis");
+  assert.deepEqual(first.metisLaunchers, [agentLauncher, publicLauncher]);
+  assert.equal(first.launcherWarning, undefined);
+  for (const launcherPath of first.metisLaunchers) {
+    const stat = await fs.lstat(launcherPath);
+    assert.ok(stat.isFile() && !stat.isSymbolicLink(), `launcher must be physical: ${launcherPath}`);
+    assert.match(await readFile(launcherPath, "utf8"), /metis-managed-launcher-v1/);
+  }
+
+  if (process.platform === "linux" && process.arch === "x64") {
+    const out = await run(publicLauncher, ["--version"], {
+      timeout: 30_000,
+      env: { ...process.env, PI_MANAGED_INSTALL_ROOT: "", METIS_NODE_BIN: process.execPath },
+    });
+    assert.equal(out.stdout.trim(), releaseVersion);
+  }
+
+  await writeFile(publicLauncher, "#!/bin/sh\necho foreign-metis\n");
+  const second = await h.ensureSDK({ managedRoot: h.managedRoot });
+  assert.equal(second.status, "current");
+  assert.deepEqual(second.metisLaunchers, [agentLauncher]);
+  assert.match(second.launcherWarning ?? "", /Preserved existing non-Metis command/);
+  assert.equal(await readFile(publicLauncher, "utf8"), "#!/bin/sh\necho foreign-metis\n");
+
+  const missingDir = path.join(h.dir, "missing-bin");
+  await writeFile(h.markerPath, JSON.stringify({
+    ...managedMarker,
+    entrypoint: { type: "symlink", path: path.join(missingDir, process.platform === "win32" ? "pi.cmd" : "pi") },
+  }));
+  await h.ensureSDK({ managedRoot: h.managedRoot });
+  await assert.rejects(fs.lstat(missingDir), { code: "ENOENT" });
+
+  const win = await h.ensureSDK({ managedRoot: h.managedRoot, platform: "win32", arch: "x64" });
+  const winCmd = path.join(path.dirname(h.managedRoot), "bin", "metis.cmd");
+  assert.ok(win.metisLaunchers.includes(winCmd));
+  const winBody = await readFile(winCmd, "utf8");
+  assert.match(winBody, /:: metis-managed-launcher-v1\r\n/);
+  assert.match(winBody, /node_modules\\\.bin\\metis\.exe/);
+  await h.preserved();
+});

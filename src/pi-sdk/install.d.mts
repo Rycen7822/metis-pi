@@ -6,7 +6,9 @@ export type SDKInstallation =
       packageDir: string;
       metisBin: string;
       metisHostEntry: string;
+      metisLaunchers: string[];
       patches: number;
+      launcherWarning?: string;
       cleanupWarning?: string;
     };
 export function ensureSDK(options?: {

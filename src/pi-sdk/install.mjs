@@ -12,6 +12,7 @@ import {
   materializeMetisReleaseBin,
   metisReleasePayloadHash,
   releaseMetisBinName,
+  syncMetisCommandLaunchers,
   validRelease,
 } from "./metis-launcher.mjs";
 import { pruneReleases } from "./retention.mjs";
@@ -205,10 +206,16 @@ export async function ensureSDK({ managedRoot, runningPackageDir, platform = pro
       try { await pruneReleases(releases, { active, previous, runningRelease }); }
       catch (error) { cleanupWarning = `Old Metis SDK releases could not be fully cleaned up: ${error.message}`; }
     }
+    const synced = await syncMetisCommandLaunchers({
+      managedRoot: canonical, entrypointPath: entrypoint, platform, arch,
+    });
+    const launcherWarning = synced.warnings.length ? synced.warnings.join(" ") : undefined;
     const currentPackage = sdkPackageDir(path.join(releases, active), "coding-agent");
     return { status: activated ? "installed" : "current",
       restartRequired: Boolean(running && path.relative(running, currentPackage)),
-      packageDir: currentPackage, metisBin, metisHostEntry, patches: distribution.patches.length,
+      packageDir: currentPackage, metisBin, metisHostEntry, metisLaunchers: synced.launchers,
+      patches: distribution.patches.length,
+      ...(launcherWarning ? { launcherWarning } : {}),
       ...(cleanupWarning ? { cleanupWarning } : {}) };
   } catch (error) { failure = error; throw error; }
   finally {
@@ -231,6 +238,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     if (result.status === "unmanaged") console.warn("Metis SDK: no managed Pi installation found; SDK patches were not installed.");
     else {
       console.log(`Metis SDK: ${result.patches} patches ${result.status}; new Pi processes use the patched SDK.`);
+      if (result.metisLaunchers?.length) {
+        console.log(`Metis CLI: run 'metis' (${result.metisLaunchers.at(-1)})`);
+      }
+      if (result.launcherWarning) console.warn(result.launcherWarning);
       if (result.cleanupWarning) console.warn(result.cleanupWarning);
     }
   } catch (error) { console.error(`Metis SDK installation failed: ${error.message}`); process.exitCode = 1; }

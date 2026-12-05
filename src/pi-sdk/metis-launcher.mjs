@@ -1,10 +1,14 @@
 #!/usr/bin/env node
+import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmod, copyFile, lstat, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { digest } from "./artifact.mjs";
+
+export const METIS_LAUNCHER_MARKER = "metis-managed-launcher-v1";
+const MAX_LAUNCHER_BYTES = 4096;
 
 export const validRelease = (value) =>
 	typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$/.test(value);
@@ -96,6 +100,165 @@ export async function materializeMetisReleaseBin(
 	const escaped = message.replaceAll("'", "'\\''");
 	await writeFile(shPath, `#!/bin/sh\nprintf '%s\\n' '${escaped}' >&2\nexit 1\n`, { mode: 0o755 });
 	return { supported: false, metisBin: shPath, hostEntry: hostTarget };
+}
+
+function renderPosixLauncher(managedRoot, { binName = "metis", win32 = false } = {}) {
+	const defaultRoot = (win32 ? managedRoot.replaceAll("\\", "/") : managedRoot).replaceAll("'", "'\\''");
+	const nodePathSnippet = win32
+		? [
+				'if [ -n "${LOCALAPPDATA:-}" ] && [ -x "$LOCALAPPDATA/pi-node/current/node.exe" ]; then',
+				'  PATH=$LOCALAPPDATA/pi-node/current:$PATH',
+				"  export PATH",
+				"fi",
+			]
+		: [
+				'pi_node_bin=${XDG_DATA_HOME:-$HOME/.local/share}/pi-node/current/bin',
+				'if [ -x "$pi_node_bin/node" ]; then',
+				"  PATH=$pi_node_bin:$PATH",
+				"  export PATH",
+				"fi",
+			];
+	return [
+		"#!/bin/sh",
+		`# ${METIS_LAUNCHER_MARKER}`,
+		`metis_root='${defaultRoot}'`,
+		'if [ -n "${PI_MANAGED_INSTALL_ROOT:-}" ]; then metis_root=$PI_MANAGED_INSTALL_ROOT; fi',
+		"metis_current_file=$metis_root/current-version",
+		'if ! IFS= read -r metis_current_version < "$metis_current_file"; then',
+		"  printf 'Could not read managed Pi version from %s.\\n' \"$metis_current_file\" >&2",
+		"  exit 1",
+		"fi",
+		...(win32 ? ['cr=$(printf "\\r")', 'metis_current_version=${metis_current_version%"$cr"}'] : []),
+		'case "$metis_current_version" in',
+		'  ""|.|..|*[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz._+-]*)',
+		"    printf 'Managed Pi version file is invalid: %s\\n' \"$metis_current_file\" >&2",
+		"    exit 1",
+		"    ;;",
+		"esac",
+		`metis_release_bin=$metis_root/releases/$metis_current_version/node_modules/.bin/${binName}`,
+		'if [ ! -x "$metis_release_bin" ]; then',
+		"  printf 'Managed Metis executable is missing: %s\\n' \"$metis_release_bin\" >&2",
+		"  printf 'Run \"pi update --extensions\" to install Metis for this Pi release.\\n' >&2",
+		"  exit 1",
+		"fi",
+		...nodePathSnippet,
+		"PI_MANAGED_INSTALL_ROOT=$metis_root",
+		"export PI_MANAGED_INSTALL_ROOT",
+		'exec "$metis_release_bin" "$@"',
+		"",
+	].join("\n");
+}
+
+function renderWindowsCmdLauncher(managedRoot, binName) {
+	const invoke = binName.endsWith(".cmd") ? 'call "%METIS_RELEASE_BIN%" %*' : '"%METIS_RELEASE_BIN%" %*';
+	const invalidChecks = ['"%METIS_CURRENT_VERSION%"==""', ...["..", "\\", "/"].map(
+		(bad) => `"%METIS_CURRENT_VERSION%" neq "%METIS_CURRENT_VERSION:${bad}=%"`,
+	)].flatMap((cond) => [
+		`if ${cond} (`,
+		'  echo Managed Pi version file is invalid: %METIS_CURRENT_FILE% 1>&2',
+		"  exit /b 1",
+		")",
+	]);
+	return [
+		"@echo off",
+		`:: ${METIS_LAUNCHER_MARKER}`,
+		"setlocal",
+		'set "METIS_ROOT=%PI_MANAGED_INSTALL_ROOT%"',
+		`if "%METIS_ROOT%"=="" set "METIS_ROOT=${managedRoot.replaceAll("%", "%%")}"`,
+		'set "METIS_CURRENT_FILE=%METIS_ROOT%\\current-version"',
+		'if not exist "%METIS_CURRENT_FILE%" (',
+		'  echo Could not read managed Pi version from %METIS_CURRENT_FILE%. 1>&2',
+		"  exit /b 1",
+		")",
+		'set "METIS_CURRENT_VERSION="',
+		'for /f "usebackq delims=" %%v in ("%METIS_CURRENT_FILE%") do if not defined METIS_CURRENT_VERSION set "METIS_CURRENT_VERSION=%%v"',
+		...invalidChecks,
+		`set "METIS_RELEASE_BIN=%METIS_ROOT%\\releases\\%METIS_CURRENT_VERSION%\\node_modules\\.bin\\${binName}"`,
+		'if not exist "%METIS_RELEASE_BIN%" (',
+		'  echo Managed Metis executable is missing: %METIS_RELEASE_BIN% 1>&2',
+		'  echo Run "pi update --extensions" to install Metis for this Pi release. 1>&2',
+		"  exit /b 1",
+		")",
+		'if defined LOCALAPPDATA if exist "%LOCALAPPDATA%\\pi-node\\current\\node.exe" set "PATH=%LOCALAPPDATA%\\pi-node\\current;%PATH%"',
+		'set "PI_MANAGED_INSTALL_ROOT=%METIS_ROOT%"',
+		invoke,
+		"exit /b %ERRORLEVEL%",
+		"",
+	].join("\r\n");
+}
+
+const canonicalDir = (dir) => realpath(dir).catch(() => path.resolve(dir));
+
+async function resolveLauncherDirs({ managedRoot, entrypointPath, platform }) {
+	const primary = path.join(path.dirname(managedRoot), "bin");
+	if (platform !== process.platform || typeof entrypointPath !== "string") return [primary];
+	const trimmed = entrypointPath.trim();
+	const absolute = platform === "win32" ? /^(?:[A-Za-z]:\\|\\\\)/.test(trimmed) : trimmed.startsWith("/");
+	if (!absolute || !(await lstat(trimmed).catch(() => undefined))) return [primary];
+	const sibling = path.dirname(trimmed);
+	const [primaryKey, siblingKey] = await Promise.all([canonicalDir(primary), canonicalDir(sibling)]);
+	const same = platform === "win32" ? primaryKey.toLowerCase() === siblingKey.toLowerCase() : primaryKey === siblingKey;
+	return same ? [primary] : [primary, sibling];
+}
+
+async function writeManagedLauncherFile(targetPath, content, { executable }) {
+	try {
+		const stat = await lstat(targetPath);
+		const ownedByMetis = !stat.isSymbolicLink() && stat.isFile() && stat.size <= MAX_LAUNCHER_BYTES;
+		const existing = ownedByMetis ? await readFile(targetPath, "utf8") : "";
+		if (!existing.includes(METIS_LAUNCHER_MARKER)) {
+			return { status: "skipped", warning: `Preserved existing non-Metis command at ${targetPath}.` };
+		}
+		if (existing === content && (!executable || (stat.mode & 0o111) === 0o111)) return { status: "current" };
+	} catch (error) {
+		if (error.code !== "ENOENT") throw error;
+	}
+
+	const temporary = path.join(path.dirname(targetPath), `.metis-launcher-${randomUUID()}.tmp`);
+	let owned = false;
+	try {
+		await writeFile(temporary, content, { encoding: "utf8", flag: "wx", mode: executable ? 0o755 : 0o644 });
+		owned = true;
+		if (executable) await chmod(temporary, 0o755);
+		await rename(temporary, targetPath);
+		owned = false;
+		return { status: "installed" };
+	} finally {
+		if (owned) await rm(temporary, { force: true }).catch(() => {});
+	}
+}
+
+export async function syncMetisCommandLaunchers({
+	managedRoot,
+	entrypointPath,
+	platform = process.platform,
+	arch = process.arch,
+}) {
+	const binName = releaseMetisBinName(platform, arch);
+	const files = platform === "win32"
+		? [
+				{ name: "metis.cmd", content: renderWindowsCmdLauncher(managedRoot, binName), executable: false, primary: true },
+				{ name: "metis", content: renderPosixLauncher(managedRoot, { binName, win32: true }), executable: false, primary: false },
+			]
+		: [{ name: "metis", content: renderPosixLauncher(managedRoot, { binName }), executable: true, primary: true }];
+
+	const dirs = await resolveLauncherDirs({ managedRoot, entrypointPath, platform });
+	const launchers = [];
+	const warnings = [];
+	for (const dir of dirs) {
+		try {
+			await mkdir(dir, { recursive: true });
+			for (const entry of files) {
+				const targetPath = path.join(dir, entry.name);
+				const result = await writeManagedLauncherFile(targetPath, entry.content, { executable: entry.executable });
+				if (result.warning) warnings.push(result.warning);
+				else if (entry.primary) launchers.push(targetPath);
+			}
+		} catch (error) {
+			warnings.push(`Could not register 'metis' command in ${dir}: ${error.message}`);
+		}
+	}
+	return { launchers, warnings };
 }
 
 export async function resolveManagedMetisBin({
