@@ -181,6 +181,19 @@ impl DocStore {
         }
     }
 
+    pub fn invalidate_all_renders(&mut self) {
+        let mut changed = false;
+        for entry in &mut self.entries {
+            if let Some(rendered) = entry.rendered.take() {
+                self.cached_bytes = self.cached_bytes.saturating_sub(rendered.accounted_bytes);
+                changed = true;
+            }
+        }
+        if changed {
+            self.invalidate_row_starts();
+        }
+    }
+
     pub fn cell_dims(&self) -> CellDimensions {
         self.cell_dims
     }

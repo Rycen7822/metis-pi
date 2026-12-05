@@ -2,6 +2,7 @@ use crate::provenance::StyledSpan;
 use crate::text::{SanitizeMode, sanitize_untrusted};
 use crate::theme::{Style, Theme, ThemeToken};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
 pub const MAX_HIGHLIGHT_BYTES: usize = 512 * 1024;
@@ -10,6 +11,7 @@ pub const MAX_HIGHLIGHT_LINE_BYTES: usize = 4 * 1024;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static SCOPE_MATCHERS: OnceLock<ScopeMatchers> = OnceLock::new();
+static DEFER_UNTIL_WARM: AtomicBool = AtomicBool::new(false);
 
 struct ScopeMatchers {
     comment: Scope,
@@ -80,9 +82,14 @@ fn syntax_set() -> &'static SyntaxSet {
     SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
+pub fn set_defer_highlight_until_warm(defer: bool) {
+    DEFER_UNTIL_WARM.store(defer, Ordering::Release);
+}
+
 pub fn warm_highlighter() {
     let _ = syntax_set();
     let _ = scope_matchers();
+    DEFER_UNTIL_WARM.store(false, Ordering::Release);
 }
 
 /// Resolve a language identifier or file extension to a bundled `syntect` syntax.
@@ -91,7 +98,11 @@ pub fn find_syntax(lang: &str) -> Option<&'static SyntaxReference> {
     if trimmed.is_empty() {
         return None;
     }
-    let ss = syntax_set();
+    let ss = if DEFER_UNTIL_WARM.load(Ordering::Acquire) {
+        SYNTAX_SET.get()?
+    } else {
+        syntax_set()
+    };
     if let Some(syn) = ss.find_syntax_by_token(trimmed) {
         return Some(syn);
     }

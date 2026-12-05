@@ -8,6 +8,7 @@ pub mod input_bridge;
 pub mod ipc;
 pub(crate) mod json_util;
 pub mod layout;
+pub mod local_session;
 pub mod modals;
 pub mod panels;
 pub mod store;

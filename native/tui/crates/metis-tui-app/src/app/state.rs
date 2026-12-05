@@ -216,6 +216,10 @@ impl AppState {
         self.pending_search.is_some()
     }
 
+    pub fn has_pending_prompts(&self) -> bool {
+        !self.pending_prompts.is_empty()
+    }
+
     pub fn apply_search_daemon_result(
         &mut self,
         outcome: ServiceOutcome<FileAutocompleteResult>,

@@ -86,6 +86,7 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
                 exit_dump: app.exit_dump,
             }]
         }
+        "/hibernate" => vec![AppCommand::Hibernate],
         "/model" => {
             if let Some((provider, model_id)) = arg.split_once('/')
                 && !provider.trim().is_empty()

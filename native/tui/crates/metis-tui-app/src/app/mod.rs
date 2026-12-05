@@ -37,6 +37,7 @@ pub enum AppCommand {
         local_entry_id: String,
         images: Vec<(u32, std::path::PathBuf)>,
     },
+    Hibernate,
     Quit { exit_dump: bool },
 }
 

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use metis_tui_protocol::{BinaryBlobKind, NotifyLevel};
+use metis_tui_protocol::{BinaryBlobKind, Message, NotifyLevel, SessionOpPayload, WireEnvelope};
 use metis_tui_render::{DiffEmitter, DiffOptions};
 use metis_tui_tty::keys::{KeyContext, matches_key};
 use metis_tui_tty::mouse::{WheelScrollAccelerator, WheelScrollLines, parse_mouse_event};
@@ -32,7 +32,12 @@ use crate::backend::{BackendError, BackendLaunchConfig, BackendSupervisor};
 use crate::cli::{ENV_METIS_RELEASE, PairedCommand, exit_dump_enabled};
 use crate::input_bridge::extract_plain_char;
 use crate::ipc::{IpcClient, IpcEndpoint, IpcEvent};
+use crate::local_session::{
+    LocalSessionPlan, LocalSessionReader, build_wake_passthrough_args, hibernate_idle_duration,
+    read_local_chrome_defaults, resolve_session_plan, zero_node_enabled,
+};
 use crate::modals::FocusTarget;
+use crate::store::{ConnectionState, WorkingState};
 
 use super::{
     AppCommand, AppState, clamp_animation_deadline, copy_to_clipboard, detect_kitty_graphics,
@@ -279,9 +284,27 @@ fn resolve_search_daemon_endpoint(env: &impl EnvLookup) -> Option<String> {
     Some(shared_search_daemon_endpoint(&bin.to_string_lossy()))
 }
 
+type WakeJoinHandle = tokio::task::JoinHandle<Result<(BackendSupervisor, IpcClient), BackendError>>;
+
 struct TuiRuntime<'a, E: EnvLookup> {
     state: AppState,
-    ipc: IpcClient,
+    supervisor: Option<BackendSupervisor>,
+    ipc: Option<IpcClient>,
+    host_cmd: PairedCommand,
+    passthrough_args: Vec<OsString>,
+    release: String,
+    launch_cwd: PathBuf,
+    local_reader: Option<LocalSessionReader>,
+    known_session_path: Option<PathBuf>,
+    known_leaf_id: Option<String>,
+    session_persisted: bool,
+    wake_task: Option<WakeJoinHandle>,
+    pending_wake_envelopes: VecDeque<WireEnvelope>,
+    awaiting_post_wake_history: bool,
+    awaiting_leaf_restore_req: Option<String>,
+    hibernate_idle_after: Option<Duration>,
+    last_activity_at: Instant,
+    hibernate_requested: bool,
     tty: TtySession<NativeTty>,
     clipboard: ClipboardSession,
     services: NativeServicesRuntime,
@@ -289,6 +312,27 @@ struct TuiRuntime<'a, E: EnvLookup> {
     pause_gate: Arc<StdinPauseGate>,
     image_tx: mpsc::UnboundedSender<(String, Vec<crate::history::EntryImage>)>,
     size: TerminalSize,
+}
+
+fn is_bootstrap_control_envelope(msg: &Message) -> bool {
+    matches!(
+        msg,
+        Message::Hello(_)
+            | Message::BootReply(_)
+            | Message::HistoryOpen(_)
+            | Message::SettingsGet(_)
+            | Message::Ack(_)
+            | Message::Credit(_)
+            | Message::OpCancel(_)
+            | Message::SessionNavigateTree(_)
+    )
+}
+
+fn is_ignorable_while_dormant(msg: &Message) -> bool {
+    matches!(
+        msg,
+        Message::CompletionQuery(_) | Message::OpCancel(_) | Message::Credit(_) | Message::Ack(_)
+    )
 }
 
 impl<E: EnvLookup> TuiRuntime<'_, E> {
@@ -301,12 +345,266 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         res
     }
 
+    fn note_activity(&mut self) {
+        self.last_activity_at = Instant::now();
+    }
+
+    fn hibernation_blocker(&self) -> Option<&'static str> {
+        if self.ipc.is_none() || self.supervisor.is_none() {
+            return Some("host is not running");
+        }
+        if !self.state.store.connection.is_ready() {
+            return Some("host is not ready");
+        }
+        if !self.session_persisted || self.known_session_path.is_none() {
+            return Some("in-memory session has no persisted file on disk");
+        }
+        if self.state.store.active_run_id.is_some() || self.state.store.stopping_run {
+            return Some("active turn in progress");
+        }
+        if self.state.has_pending_prompts() || !self.state.pending_ops.is_empty() {
+            return Some("pending host requests in flight");
+        }
+        if self.state.active_bash_entry_id.is_some() {
+            return Some("foreground bash command running");
+        }
+        if !self.state.store.pending_steering.is_empty() || !self.state.store.pending_follow_up.is_empty() {
+            return Some("queued steering/follow-up prompts");
+        }
+        if self.state.store.working.visible || self.state.store.working_indicator.snapshot.active {
+            return Some("host working activity active");
+        }
+        if self.state.modals.has_blocking_modal()
+            || self.state.modals.selector.is_some()
+            || !self.state.modals.overlays.is_empty()
+        {
+            return Some("interactive modal or overlay open");
+        }
+        if !self.state.store.subagent_widget.agents.is_empty() {
+            return Some("subagent widget active");
+        }
+        if !self.state.store.bg_shell.sessions.is_empty() {
+            return Some("background shell session running");
+        }
+        if self.state.store.condense_progress.active {
+            return Some("condense operation in progress");
+        }
+        None
+    }
+
+    fn hibernate_deadline(&self) -> Option<Instant> {
+        let idle_after = self.hibernate_idle_after?;
+        if self.hibernation_blocker().is_some() {
+            return None;
+        }
+        Some(self.last_activity_at + idle_after)
+    }
+
+    fn begin_lazy_wake(&mut self) {
+        if self.ipc.is_some() || self.wake_task.is_some() {
+            return;
+        }
+        let endpoint = match IpcEndpoint::for_invocation() {
+            Ok(ep) => ep,
+            Err(err) => {
+                self.state
+                    .store
+                    .push_notification(NotifyLevel::Error, format!("Failed to create host endpoint: {err}"));
+                return;
+            }
+        };
+        let wake_args = build_wake_passthrough_args(&self.passthrough_args, self.known_session_path.as_deref());
+        let launch_cfg = BackendLaunchConfig::new(
+            self.host_cmd.clone(),
+            endpoint,
+            self.release.clone(),
+            self.launch_cwd.clone(),
+            wake_args,
+        );
+        self.wake_task = Some(tokio::spawn(async move {
+            BackendSupervisor::spawn_and_connect(launch_cfg).await
+        }));
+        self.state.store.connection = ConnectionState::Connecting;
+        self.state.store.working = WorkingState {
+            visible: true,
+            message: Some("Waking Pi backend…".to_string()),
+        };
+        self.state.mark_full_dirty();
+        self.tty.pacer_mut().request_immediate(Instant::now());
+    }
+
+    async fn perform_hibernate(&mut self, explicit: bool) {
+        if let Some(reason) = self.hibernation_blocker() {
+            if explicit {
+                self.state
+                    .store
+                    .push_notification(NotifyLevel::Warning, format!("Cannot hibernate: {reason}"));
+                self.state.mark_full_dirty();
+                self.tty.pacer_mut().request_immediate(Instant::now());
+            } else {
+                self.note_activity();
+            }
+            return;
+        }
+        if self.known_leaf_id.is_none()
+            && let Some(snap) = self.state.store.doc.snapshot()
+            && snap.snapshot_leaf_id.is_some()
+        {
+            self.known_leaf_id = snap.snapshot_leaf_id.clone();
+        }
+        let session_id = self
+            .state
+            .store
+            .doc
+            .snapshot()
+            .map(|s| s.session_id.clone())
+            .unwrap_or_else(|| "hibernated-session".to_string());
+        let ipc = self.ipc.take();
+        if let Some(mut sup) = self.supervisor.take() {
+            let _ = sup.graceful_shutdown(ipc.as_ref(), "idle_hibernate").await;
+        }
+        drop(ipc);
+        self.awaiting_post_wake_history = false;
+        self.awaiting_leaf_restore_req = None;
+        self.local_reader = self.known_session_path.clone().map(|p| {
+            LocalSessionReader::open_for_pagination(p, session_id, self.known_leaf_id.clone())
+        });
+        self.state.store.connection = ConnectionState::Dormant { hibernated: true };
+        self.state.store.push_notification(
+            NotifyLevel::Info,
+            "Host hibernated (0 MiB Node RAM) — submit a prompt to wake seamlessly",
+        );
+        self.state.mark_full_dirty();
+        self.tty.pacer_mut().request_immediate(Instant::now());
+    }
+
+    fn flush_pending_wake_envelopes(&mut self) {
+        let Some(ipc) = &self.ipc else {
+            return;
+        };
+        while let Some(env_msg) = self.pending_wake_envelopes.pop_front() {
+            let _ = ipc.try_send_envelope(env_msg);
+        }
+        self.note_activity();
+    }
+
+    fn handle_host_envelope_with_lifecycle(&mut self, env_msg: WireEnvelope) -> io::Result<()> {
+        let mut trigger_leaf_restore: Option<String> = None;
+        let mut is_history_page = false;
+        let mut resolved_leaf_restore = false;
+
+        match &env_msg.message {
+            Message::HostReady(p) => {
+                self.state.store.working = WorkingState::default();
+                let host_leaf = p.snapshot.snapshot_leaf_id.clone();
+                if let Some(wanted) = &self.known_leaf_id
+                    && host_leaf.as_deref() != Some(wanted.as_str())
+                {
+                    trigger_leaf_restore = Some(wanted.clone());
+                } else if host_leaf.is_some() {
+                    self.known_leaf_id = host_leaf;
+                }
+                if !self.pending_wake_envelopes.is_empty() || trigger_leaf_restore.is_some() {
+                    self.awaiting_post_wake_history = true;
+                }
+            }
+            Message::HistoryPage(page) => {
+                if page.snapshot.snapshot_leaf_id.is_some() {
+                    self.known_leaf_id = page.snapshot.snapshot_leaf_id.clone();
+                }
+                is_history_page = true;
+            }
+            Message::EntryLink(link) => {
+                if link.snapshot_leaf_id.is_some() {
+                    self.known_leaf_id = link.snapshot_leaf_id.clone();
+                }
+            }
+            Message::SessionReplaced(rep) => {
+                self.known_leaf_id = rep.snapshot.snapshot_leaf_id.clone();
+            }
+            Message::Response(resp) => {
+                if self.awaiting_leaf_restore_req.as_deref() == Some(resp.request_id.as_str()) {
+                    self.awaiting_leaf_restore_req = None;
+                    resolved_leaf_restore = true;
+                }
+            }
+            _ => {}
+        }
+
+        let cmds = self.state.handle_host_envelope(env_msg);
+        self.execute_commands(cmds)?;
+
+        if let Some(target_leaf) = trigger_leaf_restore
+            && let Some(ipc) = &self.ipc
+        {
+            let req_id = self.state.next_req_id("wakeleaf");
+            self.awaiting_leaf_restore_req = Some(req_id.clone());
+            let nav_env = WireEnvelope::control(
+                Some(req_id),
+                None,
+                Message::SessionNavigateTree(SessionOpPayload {
+                    params: serde_json::json!({ "targetId": target_leaf }),
+                }),
+            );
+            let _ = ipc.try_send_envelope(nav_env);
+        }
+
+        if (is_history_page || resolved_leaf_restore)
+            && self.awaiting_post_wake_history
+            && self.awaiting_leaf_restore_req.is_none()
+            && !self.state.store.doc.awaiting_initial_open()
+        {
+            self.awaiting_post_wake_history = false;
+            self.flush_pending_wake_envelopes();
+        }
+        self.note_activity();
+        Ok(())
+    }
+
     fn execute_commands(&mut self, cmds: Vec<AppCommand>) -> io::Result<()> {
         let mut queue: VecDeque<AppCommand> = cmds.into();
         while let Some(cmd) = queue.pop_front() {
             match cmd {
                 AppCommand::SendEnvelope(env_msg) => {
-                    let _ = self.ipc.try_send_envelope(*env_msg);
+                    if let Some(ipc) = &self.ipc {
+                        let ready_to_send = self.state.store.connection.is_ready()
+                            && !self.awaiting_post_wake_history
+                            && self.awaiting_leaf_restore_req.is_none();
+                        if ready_to_send || is_bootstrap_control_envelope(&env_msg.message) {
+                            let _ = ipc.try_send_envelope(*env_msg);
+                            self.note_activity();
+                        } else {
+                            self.pending_wake_envelopes.push_back(*env_msg);
+                        }
+                    } else if self.wake_task.is_none() {
+                        if let Message::HistoryBefore(req) = &env_msg.message
+                            && let Some(reader) = &mut self.local_reader
+                            && let Ok(page) = reader.read_before(req)
+                        {
+                            let resp = WireEnvelope::data(env_msg.id.clone(), None, Message::HistoryPage(page));
+                            queue.extend(self.state.handle_host_envelope(resp));
+                            continue;
+                        }
+                        if let Message::BodyPart(req) = &env_msg.message
+                            && let Some(reader) = &self.local_reader
+                            && let Some(part) = reader.read_body_part(req)
+                        {
+                            let resp =
+                                WireEnvelope::data(env_msg.id.clone(), None, Message::BodyPartResult(part));
+                            queue.extend(self.state.handle_host_envelope(resp));
+                            continue;
+                        }
+                        if is_ignorable_while_dormant(&env_msg.message) {
+                            continue;
+                        }
+                        self.pending_wake_envelopes.push_back(*env_msg);
+                        self.begin_lazy_wake();
+                    } else if !is_ignorable_while_dormant(&env_msg.message) {
+                        self.pending_wake_envelopes.push_back(*env_msg);
+                    }
+                }
+                AppCommand::Hibernate => {
+                    self.hibernate_requested = true;
                 }
                 AppCommand::SetTitle(title) => {
                     let _ = self.tty.set_title(&title);
@@ -417,12 +715,38 @@ pub async fn run_tui(
         .get(ENV_METIS_RELEASE)
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
-    let endpoint = IpcEndpoint::for_invocation()?;
-    let launch_cfg = BackendLaunchConfig::new(host_cmd, endpoint, release.clone(), cwd.clone(), passthrough_args);
 
-    let (mut supervisor, ipc) = BackendSupervisor::spawn_and_connect(launch_cfg)
-        .await
-        .map_err(|e: BackendError| Box::new(e) as Box<dyn std::error::Error>)?;
+    let zero_node = zero_node_enabled(&env);
+    let hibernate_idle_after = hibernate_idle_duration(&env);
+    let session_plan = resolve_session_plan(&passthrough_args, &cwd, &env);
+
+    let mut known_session_path: Option<PathBuf> = match &session_plan {
+        LocalSessionPlan::ExistingFile(p) => Some(p.clone()),
+        _ => None,
+    };
+    let mut session_persisted = !matches!(session_plan, LocalSessionPlan::Empty { persisted: false });
+    let mut known_leaf_id: Option<String> = None;
+    let mut local_reader: Option<LocalSessionReader> = None;
+
+    let mut supervisor: Option<BackendSupervisor> = None;
+    let mut ipc: Option<IpcClient> = None;
+
+    let start_dormant = zero_node && !matches!(session_plan, LocalSessionPlan::EagerHost);
+    if !start_dormant {
+        let endpoint = IpcEndpoint::for_invocation()?;
+        let launch_cfg = BackendLaunchConfig::new(
+            host_cmd.clone(),
+            endpoint,
+            release.clone(),
+            cwd.clone(),
+            passthrough_args.clone(),
+        );
+        let (sup, client) = BackendSupervisor::spawn_and_connect(launch_cfg)
+            .await
+            .map_err(|e: BackendError| Box::new(e) as Box<dyn std::error::Error>)?;
+        supervisor = Some(sup);
+        ipc = Some(client);
+    }
 
     #[cfg(unix)]
     let native_tty = NativeTty::stdio();
@@ -437,10 +761,59 @@ pub async fn run_tui(
     let mut state = AppState::new(cwd.display().to_string(), exit_dump_enabled(&env));
     state.store.doc.set_kitty_graphics(detect_kitty_graphics(&env));
     state.search_daemon_enabled = services.has_search();
-    services.request_git(cwd);
+    services.request_git(cwd.clone());
 
-    let hello = state.build_hello_envelope(release);
-    ipc.send_control(hello.id.clone(), hello.message).await?;
+    if start_dormant {
+        match &session_plan {
+            LocalSessionPlan::ExistingFile(path) => match LocalSessionReader::open(path.clone(), &env) {
+                Ok(boot) => {
+                    if let Some(session_cwd) = boot.cwd {
+                        state.cwd_path = PathBuf::from(&session_cwd);
+                        state.cwd_display = session_cwd.clone();
+                        state.store.set_cwd(&session_cwd, None);
+                    }
+                    state
+                        .store
+                        .set_model_info(boot.provider, boot.model_id, None, false);
+                    state.store.set_thinking_level(boot.thinking_level);
+                    state.store.set_session_name(boot.session_name);
+                    if let Some(win) = boot.context_window {
+                        let pct = boot
+                            .context_tokens
+                            .map(|tok| ((tok as f64) / (win.max(1) as f64)) * 100.0);
+                        state.store.set_context_usage(boot.context_tokens, win, pct);
+                    }
+                    let _ = state.store.doc.apply_history_page(None, boot.initial_page);
+                    state.store.connection = ConnectionState::Dormant { hibernated: false };
+                    known_session_path = Some(boot.session_path);
+                    known_leaf_id = boot.leaf_id;
+                    local_reader = Some(boot.reader);
+                    session_persisted = true;
+                }
+                Err(_) => {
+                    let defaults = read_local_chrome_defaults(&env);
+                    state
+                        .store
+                        .set_model_info(defaults.provider, defaults.model_id, None, false);
+                    state.store.set_thinking_level(defaults.thinking_level);
+                    state.store.connection = ConnectionState::Dormant { hibernated: false };
+                }
+            },
+            LocalSessionPlan::Empty { persisted } => {
+                let defaults = read_local_chrome_defaults(&env);
+                state
+                    .store
+                    .set_model_info(defaults.provider, defaults.model_id, None, false);
+                state.store.set_thinking_level(defaults.thinking_level);
+                state.store.connection = ConnectionState::Dormant { hibernated: false };
+                session_persisted = *persisted;
+            }
+            LocalSessionPlan::EagerHost => {}
+        }
+    } else if let Some(client) = &ipc {
+        let hello = state.build_hello_envelope(release.clone());
+        client.send_control(hello.id.clone(), hello.message).await?;
+    }
 
     let emitter = DiffEmitter::new(DiffOptions::default());
     let mut wheel = WheelScrollAccelerator::from_env(WheelScrollLines::Auto, &env);
@@ -451,16 +824,39 @@ pub async fn run_tui(
     let pause_gate = Arc::new(StdinPauseGate::new());
     let reader_handle = spawn_stdin_reader_thread(stdin_tx, Arc::clone(&stop_reader), Arc::clone(&pause_gate));
 
+    if start_dormant {
+        metis_tui_render::set_defer_highlight_until_warm(true);
+    }
     let size = tty.size().unwrap_or_default();
     let initial_ansi = state.render_ansi_reused(size.cols, size.rows, &emitter);
     tty.write_frame(initial_ansi)?;
     tty.pacer_mut().mark_emitted(Instant::now());
-    tokio::task::spawn_blocking(metis_tui_render::warm_highlighter);
+    let (highlight_tx, highlight_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        metis_tui_render::warm_highlighter();
+        let _ = highlight_tx.send(());
+    });
 
     let (image_tx, mut image_rx) = mpsc::unbounded_channel::<(String, Vec<crate::history::EntryImage>)>();
     let mut rt = TuiRuntime {
         state,
+        supervisor,
         ipc,
+        host_cmd,
+        passthrough_args,
+        release,
+        launch_cwd: cwd,
+        local_reader,
+        known_session_path,
+        known_leaf_id,
+        session_persisted,
+        wake_task: None,
+        pending_wake_envelopes: VecDeque::new(),
+        awaiting_post_wake_history: false,
+        awaiting_leaf_restore_req: None,
+        hibernate_idle_after,
+        last_activity_at: Instant::now(),
+        hibernate_requested: false,
         tty,
         clipboard: ClipboardSession::new(ClipboardEnv::detect()),
         services,
@@ -470,17 +866,20 @@ pub async fn run_tui(
         size,
     };
 
+    let mut highlight_rx = Some(highlight_rx);
     let mut next_anim_at: Option<Instant> = None;
 
     while !rt.state.should_quit {
         let now = Instant::now();
         next_anim_at = clamp_animation_deadline(next_anim_at, now, rt.state.next_animation_interval());
         let service_deadline = rt.services.fallback_deadline();
+        let hibernate_deadline = rt.hibernate_deadline();
         let wait_until = [
             rt.tty.next_deadline(),
             paste_burst.handoff_deadline(),
             next_anim_at,
             service_deadline,
+            hibernate_deadline,
         ]
         .into_iter()
         .flatten()
@@ -497,6 +896,7 @@ pub async fn run_tui(
         tokio::select! {
             Some(msg) = stdin_rx.recv() => match msg {
                 StdinMsg::Bytes(bytes) => {
+                    rt.note_activity();
                     let ts = Instant::now();
                     let events = rt.tty.feed_bytes(&bytes, ts)?;
                     let ctx = rt.tty.key_context();
@@ -505,6 +905,7 @@ pub async fn run_tui(
                     rt.tty.pacer_mut().request_immediate(Instant::now());
                 }
                 StdinMsg::Resize => {
+                    rt.note_activity();
                     if let Ok(new_size) = rt.tty.size()
                         && new_size != rt.size
                     {
@@ -517,10 +918,14 @@ pub async fn run_tui(
                     }
                 }
             },
-            Some(ev) = rt.ipc.recv() => match ev {
+            Some(ev) = async {
+                match &mut rt.ipc {
+                    Some(client) => client.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => match ev {
                 IpcEvent::Envelope(env_msg) => {
-                    let cmds = rt.state.handle_host_envelope(*env_msg);
-                    rt.execute_commands(cmds)?;
+                    rt.handle_host_envelope_with_lifecycle(*env_msg)?;
                     rt.tty.pacer_mut().schedule(Instant::now());
                 }
                 IpcEvent::Binary(bin) => {
@@ -543,14 +948,70 @@ pub async fn run_tui(
                     rt.tty.pacer_mut().schedule(Instant::now());
                 }
                 IpcEvent::Disconnected { reason } => {
-                    let diag = supervisor.diagnostics_snapshot();
+                    let diag = rt
+                        .supervisor
+                        .as_ref()
+                        .map_or_else(String::new, BackendSupervisor::diagnostics_snapshot);
+                    rt.ipc = None;
+                    rt.supervisor = None;
+                    rt.pending_wake_envelopes.clear();
+                    rt.awaiting_post_wake_history = false;
+                    rt.awaiting_leaf_restore_req = None;
                     rt.state.handle_host_disconnected(reason, diag);
                     rt.tty.pacer_mut().request_immediate(Instant::now());
                 }
             },
+            wake_res = async {
+                match &mut rt.wake_task {
+                    Some(handle) => handle.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                rt.wake_task = None;
+                match wake_res {
+                    Ok(Ok((sup, client))) => {
+                        let hello = rt.state.build_hello_envelope(rt.release.clone());
+                        if let Err(err) = client.send_control(hello.id.clone(), hello.message).await {
+                            let diag = sup.diagnostics_snapshot();
+                            rt.pending_wake_envelopes.clear();
+                            rt.state.handle_host_disconnected(format!("hello failed: {err}"), diag);
+                        } else {
+                            rt.supervisor = Some(sup);
+                            rt.ipc = Some(client);
+                            rt.local_reader = None;
+                            rt.note_activity();
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        rt.pending_wake_envelopes.clear();
+                        rt.state
+                            .handle_host_disconnected(format!("lazy wake failed: {err}"), String::new());
+                    }
+                    Err(join_err) => {
+                        rt.pending_wake_envelopes.clear();
+                        rt.state
+                            .handle_host_disconnected(format!("lazy wake task panicked: {join_err}"), String::new());
+                    }
+                }
+                rt.state.mark_full_dirty();
+                rt.tty.pacer_mut().request_immediate(Instant::now());
+            },
             Some((local_entry_id, loaded_images)) = image_rx.recv() => {
                 rt.state.apply_loaded_turn_images(&local_entry_id, loaded_images);
                 rt.tty.pacer_mut().schedule(Instant::now());
+            },
+            _ = async {
+                match &mut highlight_rx {
+                    Some(rx) => { let _ = rx.await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                highlight_rx = None;
+                if !rt.state.store.doc.is_empty() {
+                    rt.state.store.doc.invalidate_all_renders();
+                    rt.state.mark_full_dirty();
+                    rt.tty.pacer_mut().schedule(Instant::now());
+                }
             },
             _ = service_notify.notified(), if rt.services.has_pending_poll() => {},
             _ = timer_fut => {}
@@ -578,6 +1039,15 @@ pub async fn run_tui(
                 rt.tty.pacer_mut().request_immediate(Instant::now());
             }
             FlushResult::None => {}
+        }
+
+        if rt.hibernate_requested {
+            rt.hibernate_requested = false;
+            rt.perform_hibernate(true).await;
+        } else if let Some(due) = rt.hibernate_deadline()
+            && Instant::now() >= due
+        {
+            rt.perform_hibernate(false).await;
         }
 
         if let Some(due) = next_anim_at
@@ -627,7 +1097,13 @@ pub async fn run_tui(
     rt.clipboard.pasted_images().cleanup();
 
     let _ = rt.tty.stop();
-    let _ = supervisor.graceful_shutdown(Some(&rt.ipc), "user_quit").await;
+    if let Some(handle) = rt.wake_task.take() {
+        handle.abort();
+    }
+    let ipc = rt.ipc.take();
+    if let Some(mut sup) = rt.supervisor.take() {
+        let _ = sup.graceful_shutdown(ipc.as_ref(), "user_quit").await;
+    }
 
     if let Some(text) = dump_text
         && !text.trim().is_empty()

@@ -12,7 +12,10 @@ pub use canvas::{
     KITTY_DELETE_PLACEMENTS, KittyImageSlot, Rect, SearchMatch, SelectionHighlight,
 };
 pub use diff::{DiffMode, DiffRenderOptions, render_diff, render_unified_diff};
-pub use highlight::{find_syntax, highlight_code, highlight_lines_coherent, warm_highlighter};
+pub use highlight::{
+    find_syntax, highlight_code, highlight_lines_coherent, set_defer_highlight_until_warm,
+    warm_highlighter,
+};
 pub use markdown::{
     FenceKind, FenceTracker, MarkdownHooks, MarkdownOptions, NoopMarkdownHooks, StreamingMarkdown,
     TableHoldbackScanner, TableHoldbackState, render_markdown, strip_blockquote_prefix,

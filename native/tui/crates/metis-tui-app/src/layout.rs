@@ -845,6 +845,13 @@ fn build_effective_footer_snapshot(store: &AppStore) -> metis_tui_widgets::Foote
     let mut snap = store.footer_snapshot.clone();
     let mut status_badges = Vec::new();
     match &store.connection {
+        ConnectionState::Dormant { hibernated } => {
+            status_badges.push(if *hibernated {
+                "[hibernated · 0 MiB]".to_string()
+            } else {
+                "[dormant · 0 MiB]".to_string()
+            });
+        }
         ConnectionState::Connecting => status_badges.push("[connecting…]".to_string()),
         ConnectionState::Negotiated { .. } => status_badges.push("[bootstrapping…]".to_string()),
         ConnectionState::Ready { project_trusted, needs_login, .. } => {
