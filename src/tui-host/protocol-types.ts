@@ -324,6 +324,7 @@ export interface TreeChildrenRequestPayload {
 	parentId?: string;
 	maxItems: number;
 	cursor?: string;
+	window?: boolean;
 }
 
 export interface TreeChildrenResultPayload {
@@ -331,6 +332,7 @@ export interface TreeChildrenResultPayload {
 	items: TreeChildItem[];
 	nextCursor?: string;
 	hasMore: boolean;
+	windowComplete?: boolean;
 }
 
 export interface SessionOpPayload {

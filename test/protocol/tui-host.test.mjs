@@ -3006,3 +3006,77 @@ test("WireStreamDecoder and NativeHostTransport batch multi-frame chunks without
 	await new Promise((resolve) => queueMicrotask(resolve));
 	assert.deepEqual(delivered, ["b1", "bin", "b2"]);
 });
+
+test("HistoryViewService caches projections & treeIndex and serves bounded /tree window in one call", () => {
+	const sm = new FakeSessionManager("sess-window");
+	let branchCalls = 0;
+	let allEntriesCalls = 0;
+	const origGetBranch = sm.getBranchMetadata.bind(sm);
+	const origGetEntries = sm.getEntriesMetadata.bind(sm);
+	sm.getBranchMetadata = (fromId) => {
+		branchCalls++;
+		return origGetBranch(fromId);
+	};
+	sm.getEntriesMetadata = () => {
+		allEntriesCalls++;
+		return origGetEntries();
+	};
+	const labels = new Map();
+	sm.getLabel = (id) => labels.get(id);
+
+	for (let i = 1; i <= 120; i++) {
+		sm.append({
+			id: `e-${i}`,
+			type: "message",
+			message: { role: i % 2 === 1 ? "user" : "assistant", content: `Turn ${i}` },
+		});
+		if (i === 40) {
+			labels.set("e-40", "milestone-40");
+			sm.append({
+				id: "side-40",
+				parentId: "e-40",
+				type: "message",
+				message: { role: "assistant", content: "Side branch from 40" },
+			});
+			sm.leafId = "e-40";
+		}
+	}
+
+	const view = new HistoryViewService(sm, { connectionId: "conn-win" });
+	const p1 = view.open({ viewKind: "chat", maxItems: 10, maxBytes: 128 * 1024, viewportGeneration: 1 });
+	assert.equal(branchCalls, 1);
+	const p2 = view.before({
+		snapshot: p1.snapshot,
+		cursor: p1.olderCursor,
+		maxItems: 10,
+		maxBytes: 128 * 1024,
+		viewportGeneration: 1,
+	});
+	const p3 = view.before({
+		snapshot: p1.snapshot,
+		cursor: p2.olderCursor,
+		maxItems: 10,
+		maxBytes: 128 * 1024,
+		viewportGeneration: 1,
+	});
+	assert.equal(p3.items.length, 10);
+	assert.equal(branchCalls, 1, "subsequent before() pages must reuse cached projectedSequence");
+
+	const w1 = view.readTreeChildren({ snapshot: p1.snapshot, maxItems: 40, window: true });
+	assert.equal(w1.windowComplete, true);
+	assert.equal(w1.hasMore, false);
+	assert.ok(w1.items.length <= 40);
+	const ids = w1.items.map((it) => it.entryId);
+	assert.ok(ids.includes("e-120"), "window must include active leaf");
+	assert.ok(ids.includes("e-40"), "window must include labeled branch point");
+	assert.ok(ids.includes("side-40"), "window must include side branch child");
+	assert.equal(allEntriesCalls, 1);
+
+	view.readTreeChildren({ snapshot: p1.snapshot, parentId: "e-40", maxItems: 10 });
+	assert.equal(allEntriesCalls, 1, "unchanged snapshot must reuse cached treeIndex without rescanning");
+
+	view.bumpBranchViewEpoch();
+	const fresh = view.open({ viewKind: "chat", maxItems: 5, maxBytes: 128 * 1024, viewportGeneration: 2 });
+	assert.equal(branchCalls, 3, "bumpBranchViewEpoch must invalidate projectedSequence cache");
+	assert.equal(fresh.items.at(-1)?.entryId, "e-120");
+});
