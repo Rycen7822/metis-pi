@@ -24,6 +24,7 @@ import {
 	encodeBinaryFrame,
 	encodeJsonLine,
 	encodeWireFrame,
+	sanitizeJsonValue,
 	toWellFormedUtf8,
 } from "../../src/tui-host/entry.ts";
 
@@ -2814,4 +2815,150 @@ test("cli host preserves terminal assistant message_end error on run.settled and
 	assert.equal(tfHuge.payload.truncated, true);
 	assert.deepEqual(tfHuge.payload.images, [{ mimeType: "image/png" }]);
 	assert.deepEqual(tfHuge.payload.bodyRef, { entryId: "tc-img-huge", totalBytes: 210 * 1024 });
+});
+
+test("sanitizeJsonValue uses copy-on-write for well-formed vs unpaired-surrogate nested payloads", () => {
+	const cleanPayload = {
+		v: PROTOCOL_MAJOR,
+		lane: "data",
+		type: "block.delta",
+		payload: {
+			runId: "r1",
+			text: "hello 世界 🚀",
+			items: [{ k: "v1" }, "ok", 42, true, null],
+			optional: undefined,
+		},
+	};
+	assert.equal(sanitizeJsonValue(cleanPayload), cleanPayload);
+	assert.equal(sanitizeJsonValue(cleanPayload.payload), cleanPayload.payload);
+	assert.equal(sanitizeJsonValue(cleanPayload.payload.items), cleanPayload.payload.items);
+
+	const sharedCleanBranch = { label: "untouched", nested: [1, "two", "🚀"] };
+	const dirtyRoot = {
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		type: "notify",
+		payload: {
+			clean: sharedCleanBranch,
+			badArr: ["ok", { msg: "bad\uD800end" }],
+			["key\uDC00bad"]: "val",
+		},
+	};
+	const sanitized = sanitizeJsonValue(dirtyRoot);
+	assert.notEqual(sanitized, dirtyRoot);
+	assert.notEqual(sanitized.payload, dirtyRoot.payload);
+	assert.equal(sanitized.payload.clean, sharedCleanBranch);
+	assert.equal(sanitized.payload.clean.nested, sharedCleanBranch.nested);
+	assert.notEqual(sanitized.payload.badArr, dirtyRoot.payload.badArr);
+	assert.equal(sanitized.payload.badArr[0], "ok");
+	assert.equal(sanitized.payload.badArr[1].msg, "bad\uFFFDend");
+	assert.equal(sanitized.payload["key\uFFFDbad"], "val");
+	assert.deepEqual(Object.keys(sanitized), ["v", "lane", "type", "payload"]);
+});
+
+test("DualLaneScheduler.enqueue computes exact byte bounds on escaped/surrogate deltas and triggers reset", () => {
+	const base = {
+		v: PROTOCOL_MAJOR,
+		lane: "data",
+		seq: 9,
+		type: "block.delta",
+		payload: { runId: "r1", liveId: "l1", partId: "0", blockKind: "text", offset: 0, delta: "" },
+	};
+	const d1Delta = 'a"\\\n\x1b中🚀';
+	const d1 = { ...base, payload: { ...base.payload, delta: d1Delta } };
+	const d1ExactBytes = encodeJsonLine(d1, 4096).length;
+
+	const d2Delta = "\uD800";
+	const d2Offset = Buffer.byteLength(d1Delta, "utf8");
+	const d2 = { ...base, seq: 10, payload: { ...base.payload, offset: d2Offset, delta: d2Delta } };
+	const merged12 = {
+		...d2,
+		payload: { ...d1.payload, delta: d1Delta + d2Delta },
+	};
+	const merged12Bytes = encodeJsonLine(merged12, 4096).length;
+
+	const exactSched = new DualLaneScheduler({
+		dataCreditBytes: merged12Bytes,
+		maxDataQueueBytes: merged12Bytes,
+		maxLineBytes: merged12Bytes - 1,
+	});
+	assert.equal(exactSched.enqueue(d1), "enqueued");
+	assert.equal(exactSched.enqueue(d2), "enqueued");
+	assert.equal(exactSched.pendingDataCount, 1);
+	const out12 = exactSched.popNext();
+	assert.equal(out12?.encoded.length, merged12Bytes);
+	assert.equal(out12?.encoded[out12.encoded.length - 1], 0x0a);
+	assert.equal(out12?.envelope.seq, 10);
+	assert.equal(out12?.envelope.payload.delta, d1Delta + "\uD800");
+	const rawText = out12.encoded.toString("utf8");
+	assert.ok(rawText.indexOf('"type"') < rawText.indexOf('"payload"'));
+
+	const tightSched = new DualLaneScheduler({
+		dataCreditBytes: merged12Bytes - 1,
+		maxDataQueueBytes: merged12Bytes - 1,
+		maxLineBytes: 4096,
+	});
+	assert.equal(d1ExactBytes <= merged12Bytes - 1, true);
+	assert.equal(tightSched.enqueue(d1), "enqueued");
+	assert.equal(tightSched.enqueue(d2), "reset_triggered");
+	assert.equal(tightSched.isDataInReset, true);
+	assert.equal(tightSched.popNext()?.envelope.type, "reset_required");
+
+	const splitHigh = { ...base, seq: 1, payload: { ...base.payload, offset: 0, delta: "\uD800" } };
+	const splitLow = { ...base, seq: 2, payload: { ...base.payload, offset: 3, delta: "\uDC00" } };
+	const splitSched = new DualLaneScheduler({ dataCreditBytes: 4096, maxDataQueueBytes: 4096 });
+	assert.equal(splitSched.enqueue(splitHigh), "enqueued");
+	assert.equal(splitSched.enqueue(splitLow), "enqueued");
+	assert.equal(splitSched.pendingDataCount, 1);
+	const splitOut = splitSched.popNext();
+	const expectedSplitBytes = encodeJsonLine({
+		...splitLow,
+		payload: { ...splitHigh.payload, delta: "\uD800\uDC00" },
+	}).length;
+	assert.equal(splitOut?.encoded.length, expectedSplitBytes);
+});
+
+test("WireStreamDecoder and NativeHostTransport batch multi-frame chunks without O(N^2) concat", async (t) => {
+	const env1 = { v: PROTOCOL_MAJOR, lane: "control", id: "b1", type: "notify", payload: { level: "info", message: "m".repeat(400) } };
+	const env2 = { v: PROTOCOL_MAJOR, lane: "control", id: "b2", type: "notify", payload: { level: "info", message: "second" } };
+	const bin = { kind: BINARY_BLOB_KIND.ATTACHMENT, payload: Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8]) };
+
+	const wire = Buffer.concat([
+		encodeWireFrame({ kind: "json", envelope: env1 }),
+		encodeWireFrame({ kind: "binary", frame: bin }),
+		encodeWireFrame({ kind: "json", envelope: env2 }),
+	]);
+
+	const decoder = new WireStreamDecoder(4096, 4096);
+	const splitAt = Math.floor(wire.length / 3);
+	const firstFrames = decoder.push(wire.subarray(0, splitAt));
+	assert.equal(firstFrames.length, 0);
+	assert.equal(decoder.bufferedBytes, splitAt);
+	const restFrames = decoder.push(wire.subarray(splitAt));
+	assert.equal(decoder.bufferedBytes, 0);
+	assert.equal(restFrames.length, 3);
+	assert.equal(restFrames[0].kind, "json");
+	assert.equal(restFrames[0].envelope.id, "b1");
+	assert.equal(restFrames[1].kind, "binary");
+	assert.deepEqual(Array.from(restFrames[1].frame.payload), [1, 2, 3, 4, 5, 6, 7, 8]);
+	assert.equal(restFrames[2].kind, "json");
+	assert.equal(restFrames[2].envelope.id, "b2");
+
+	const transport = new NativeHostTransport({ stdinLease: null });
+	t.after(() => transport.close("test_done"));
+	const delivered = [];
+	const stream = new PassThrough();
+	transport.setCallbacks({
+		onFrame(frame) {
+			delivered.push(frame.kind === "json" ? frame.envelope.id : "bin");
+			if (frame.kind === "json" && frame.envelope.id === "b1") {
+				throw new Error("sync frame error must not drop remaining frames in batch");
+			}
+		},
+	});
+	transport.attachStream(stream);
+	stream.write(wire);
+	await new Promise((resolve) => queueMicrotask(resolve));
+	await new Promise((resolve) => queueMicrotask(resolve));
+	assert.deepEqual(delivered, ["b1", "bin", "b2"]);
 });

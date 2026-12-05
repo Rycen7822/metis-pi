@@ -42,21 +42,62 @@ export class WireFrameError extends Error {
 	}
 }
 
+const STR_IS_WELL_FORMED = (String.prototype as unknown as { isWellFormed?: (this: string) => boolean }).isWellFormed;
+const STR_TO_WELL_FORMED = (String.prototype as unknown as { toWellFormed?: (this: string) => string }).toWellFormed;
+const SURROGATE_RE = /[\uD800-\uDFFF]/;
+
 /** Replaces unpaired UTF-16 surrogates with U+FFFD so Rust UTF-8 decoding never fails. */
 export function toWellFormedUtf8(text: string): string {
-	const native = (String.prototype as unknown as { toWellFormed?: (this: string) => string }).toWellFormed;
-	return typeof native === "function" ? native.call(text) : Buffer.from(text, "utf8").toString("utf8");
+	if (typeof STR_IS_WELL_FORMED === "function") {
+		if (STR_IS_WELL_FORMED.call(text)) return text;
+		return typeof STR_TO_WELL_FORMED === "function"
+			? STR_TO_WELL_FORMED.call(text)
+			: Buffer.from(text, "utf8").toString("utf8");
+	}
+	if (!SURROGATE_RE.test(text)) return text;
+	return typeof STR_TO_WELL_FORMED === "function"
+		? STR_TO_WELL_FORMED.call(text)
+		: Buffer.from(text, "utf8").toString("utf8");
 }
 
-function sanitizeJsonValue(value: unknown): unknown {
+export function sanitizeJsonValue(value: unknown): unknown {
 	if (typeof value === "string") return toWellFormedUtf8(value);
-	if (Array.isArray(value)) return value.map(sanitizeJsonValue);
-	if (value && typeof value === "object") {
-		const out: Record<string, unknown> = {};
-		for (const [key, item] of Object.entries(value)) {
-			if (item !== undefined) out[toWellFormedUtf8(key)] = sanitizeJsonValue(item);
+	if (Array.isArray(value)) {
+		let cloned: unknown[] | undefined;
+		for (let i = 0; i < value.length; i++) {
+			const item = value[i];
+			const safe = sanitizeJsonValue(item);
+			if (cloned !== undefined) {
+				cloned.push(safe);
+			} else if (!Object.is(safe, item)) {
+				cloned = value.slice(0, i);
+				cloned.push(safe);
+			}
 		}
-		return out;
+		return cloned ?? value;
+	}
+	if (value && typeof value === "object") {
+		const rec = value as Record<string, unknown>;
+		const keys = Object.keys(rec);
+		let cloned: Record<string, unknown> | undefined;
+		for (let i = 0; i < keys.length; i++) {
+			const key = keys[i]!;
+			const item = rec[key];
+			const safeKey = toWellFormedUtf8(key);
+			const safeItem = item === undefined ? undefined : sanitizeJsonValue(item);
+			if (cloned !== undefined) {
+				if (safeItem !== undefined) cloned[safeKey] = safeItem;
+			} else if (safeKey !== key || !Object.is(safeItem, item)) {
+				cloned = {};
+				for (let j = 0; j < i; j++) {
+					const prevKey = keys[j]!;
+					const prevVal = rec[prevKey];
+					if (prevVal !== undefined) cloned[prevKey] = prevVal;
+				}
+				if (safeItem !== undefined) cloned[safeKey] = safeItem;
+			}
+		}
+		return cloned ?? value;
 	}
 	return value;
 }
@@ -164,7 +205,9 @@ export function encodeWireFrame(
 export class WireStreamDecoder {
 	private readonly maxLineBytes: number;
 	private readonly maxBinaryBytes: number;
-	private buf: Buffer = Buffer.alloc(0);
+	private chunks: Buffer[] = [];
+	private totalBytes = 0;
+	private binaryTotal = 0;
 
 	constructor(
 		maxLineBytes: number = DEFAULT_MAX_JSON_LINE_BYTES,
@@ -175,37 +218,43 @@ export class WireStreamDecoder {
 	}
 
 	get bufferedBytes(): number {
-		return this.buf.length;
+		return this.totalBytes;
 	}
 
-	private readDeclaredBinaryTotal(): number {
-		const declared = this.buf.readUInt32LE(1);
-		if (declared > this.maxBinaryBytes) {
-			this.buf = Buffer.alloc(0);
-			throw new WireFrameError("BINARY_TOO_LARGE", `binary frame exceeds limit (${declared} > ${this.maxBinaryBytes})`);
-		}
-		return MULTIPLEX_BINARY_PREFIX_BYTES + declared;
+	private resetBuffer(): void {
+		this.chunks.length = 0;
+		this.totalBytes = 0;
+		this.binaryTotal = 0;
 	}
 
 	private consumeJsonChunk(remaining: Buffer, frames: WireFrame[]): number {
 		const nl = remaining.indexOf(0x0a);
 		if (nl !== -1) {
-			const totalLen = this.buf.length + nl;
+			const totalLen = this.totalBytes + nl;
 			if (totalLen > this.maxLineBytes) {
-				this.buf = Buffer.alloc(0);
+				this.resetBuffer();
 				throw new WireFrameError("LINE_TOO_LARGE", `JSONL line exceeds limit (${totalLen} > ${this.maxLineBytes})`);
 			}
-			const line = this.buf.length === 0 ? remaining.subarray(0, nl) : Buffer.concat([this.buf, remaining.subarray(0, nl)]);
-			this.buf = Buffer.alloc(0);
+			let line: Buffer;
+			if (this.totalBytes === 0) {
+				line = remaining.subarray(0, nl);
+			} else {
+				if (nl > 0) this.chunks.push(remaining.subarray(0, nl));
+				line = Buffer.concat(this.chunks, totalLen);
+				this.resetBuffer();
+			}
 			frames.push({ kind: "json", envelope: decodeJsonLine(line, this.maxLineBytes) });
 			return nl + 1;
 		}
-		const nextLen = this.buf.length + remaining.length;
+		const nextLen = this.totalBytes + remaining.length;
 		if (nextLen > this.maxLineBytes) {
-			this.buf = Buffer.alloc(0);
+			this.resetBuffer();
 			throw new WireFrameError("LINE_TOO_LARGE", `JSONL line exceeds limit (${nextLen} > ${this.maxLineBytes})`);
 		}
-		this.buf = this.buf.length === 0 ? Buffer.from(remaining) : Buffer.concat([this.buf, remaining]);
+		if (remaining.length > 0) {
+			this.chunks.push(Buffer.from(remaining));
+			this.totalBytes = nextLen;
+		}
 		return remaining.length;
 	}
 
@@ -216,11 +265,29 @@ export class WireStreamDecoder {
 
 		while (cursor < input.length) {
 			const remaining = input.subarray(cursor);
-			if (this.buf.length === 0) {
+			if (this.totalBytes === 0) {
 				const lead = remaining[0]!;
 				if (lead === BINARY_FRAME_SENTINEL) {
+					if (remaining.length >= MULTIPLEX_BINARY_PREFIX_BYTES) {
+						const declared = remaining.readUInt32LE(1);
+						if (declared > this.maxBinaryBytes) {
+							throw new WireFrameError(
+								"BINARY_TOO_LARGE",
+								`binary frame exceeds limit (${declared} > ${this.maxBinaryBytes})`,
+							);
+						}
+						const total = MULTIPLEX_BINARY_PREFIX_BYTES + declared;
+						if (remaining.length >= total) {
+							const kind = remaining[5]!;
+							const payload = Buffer.from(remaining.subarray(MULTIPLEX_BINARY_PREFIX_BYTES, total));
+							frames.push({ kind: "binary", frame: { kind, payload } });
+							cursor += total;
+							continue;
+						}
+					}
 					const take = Math.min(remaining.length, MULTIPLEX_BINARY_PREFIX_BYTES);
-					this.buf = Buffer.from(remaining.subarray(0, take));
+					this.chunks.push(Buffer.from(remaining.subarray(0, take)));
+					this.totalBytes = take;
 					cursor += take;
 				} else if (lead === 0x7b) {
 					cursor += this.consumeJsonChunk(remaining, frames);
@@ -228,36 +295,46 @@ export class WireStreamDecoder {
 				} else {
 					throw new WireFrameError("UNEXPECTED_LEADING_BYTE", `unexpected leading wire byte 0x${lead.toString(16)}`);
 				}
-			} else if (this.buf[0] === BINARY_FRAME_SENTINEL) {
-				const headerNeed = Math.max(0, MULTIPLEX_BINARY_PREFIX_BYTES - this.buf.length);
-				if (headerNeed > 0) {
+			} else if (this.chunks[0]![0] === BINARY_FRAME_SENTINEL) {
+				if (this.totalBytes < MULTIPLEX_BINARY_PREFIX_BYTES) {
+					const headerNeed = MULTIPLEX_BINARY_PREFIX_BYTES - this.totalBytes;
 					const take = Math.min(remaining.length, headerNeed);
-					this.buf = Buffer.concat([this.buf, remaining.subarray(0, take)]);
+					this.chunks.push(Buffer.from(remaining.subarray(0, take)));
+					this.totalBytes += take;
 					cursor += take;
 				}
-				if (this.buf.length >= MULTIPLEX_BINARY_PREFIX_BYTES) {
-					const total = this.readDeclaredBinaryTotal();
-					const bodyNeed = Math.max(0, total - this.buf.length);
-					if (bodyNeed > 0 && cursor < input.length) {
-						const rest = input.subarray(cursor);
-						const take = Math.min(rest.length, bodyNeed);
-						this.buf = Buffer.concat([this.buf, rest.subarray(0, take)]);
-						cursor += take;
+				if (this.totalBytes >= MULTIPLEX_BINARY_PREFIX_BYTES && this.binaryTotal === 0) {
+					const hdr = this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks, this.totalBytes);
+					if (this.chunks.length > 1) this.chunks = [hdr];
+					const declared = hdr.readUInt32LE(1);
+					if (declared > this.maxBinaryBytes) {
+						this.resetBuffer();
+						throw new WireFrameError(
+							"BINARY_TOO_LARGE",
+							`binary frame exceeds limit (${declared} > ${this.maxBinaryBytes})`,
+						);
 					}
+					this.binaryTotal = MULTIPLEX_BINARY_PREFIX_BYTES + declared;
+				}
+				if (this.binaryTotal > 0 && this.totalBytes < this.binaryTotal && cursor < input.length) {
+					const rest = input.subarray(cursor);
+					const bodyNeed = this.binaryTotal - this.totalBytes;
+					const take = Math.min(rest.length, bodyNeed);
+					this.chunks.push(Buffer.from(rest.subarray(0, take)));
+					this.totalBytes += take;
+					cursor += take;
 				}
 			} else {
 				cursor += this.consumeJsonChunk(remaining, frames);
 				continue;
 			}
 
-			if (this.buf.length >= MULTIPLEX_BINARY_PREFIX_BYTES && this.buf[0] === BINARY_FRAME_SENTINEL) {
-				const total = this.readDeclaredBinaryTotal();
-				if (this.buf.length >= total) {
-					const kind = this.buf[5]!;
-					const payload = Buffer.from(this.buf.subarray(MULTIPLEX_BINARY_PREFIX_BYTES, total));
-					this.buf = this.buf.length > total ? Buffer.from(this.buf.subarray(total)) : Buffer.alloc(0);
-					frames.push({ kind: "binary", frame: { kind, payload } });
-				}
+			if (this.binaryTotal > 0 && this.totalBytes >= this.binaryTotal) {
+				const full = this.chunks.length === 1 ? this.chunks[0]! : Buffer.concat(this.chunks, this.totalBytes);
+				const kind = full[5]!;
+				const payload = Buffer.from(full.subarray(MULTIPLEX_BINARY_PREFIX_BYTES, this.binaryTotal));
+				this.resetBuffer();
+				frames.push({ kind: "binary", frame: { kind, payload } });
 			}
 		}
 
@@ -265,11 +342,112 @@ export class WireStreamDecoder {
 	}
 }
 
+interface DeltaByteStats {
+	jsonBytes: number;
+	utf8Bytes: number;
+	endsWithHighSurrogate: boolean;
+}
+
+function measureDeltaBytes(text: string): DeltaByteStats {
+	const len = text.length;
+	let i = 0;
+	while (i < len) {
+		const c = text.charCodeAt(i);
+		if (c < 0x20 || c > 0x7f || c === 0x22 || c === 0x5c) break;
+		i++;
+	}
+	if (i === len) {
+		return { jsonBytes: len, utf8Bytes: len, endsWithHighSurrogate: false };
+	}
+	let jsonBytes = i;
+	let utf8Bytes = i;
+	for (; i < len; i++) {
+		const c = text.charCodeAt(i);
+		if (c >= 0x20 && c <= 0x7f && c !== 0x22 && c !== 0x5c) {
+			jsonBytes += 1;
+			utf8Bytes += 1;
+		} else if (c < 0x20) {
+			utf8Bytes += 1;
+			jsonBytes += c === 0x08 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d ? 2 : 6;
+		} else if (c === 0x22 || c === 0x5c) {
+			utf8Bytes += 1;
+			jsonBytes += 2;
+		} else if (c <= 0x7ff) {
+			utf8Bytes += 2;
+			jsonBytes += 2;
+		} else if (c >= 0xd800 && c <= 0xdbff) {
+			if (i + 1 < len) {
+				const next = text.charCodeAt(i + 1);
+				if (next >= 0xdc00 && next <= 0xdfff) {
+					utf8Bytes += 4;
+					jsonBytes += 4;
+					i++;
+					continue;
+				}
+			}
+			utf8Bytes += 3;
+			jsonBytes += 3;
+		} else {
+			utf8Bytes += 3;
+			jsonBytes += 3;
+		}
+	}
+	const lastCode = len > 0 ? text.charCodeAt(len - 1) : 0;
+	const endsWithHighSurrogate =
+		lastCode >= 0xd800 &&
+		lastCode <= 0xdbff &&
+		!(len >= 2 && text.charCodeAt(len - 2) >= 0xd800 && text.charCodeAt(len - 2) <= 0xdbff);
+	return { jsonBytes, utf8Bytes, endsWithHighSurrogate };
+}
+
+function jsonIntBytes(n: number): number {
+	if (Number.isInteger(n) && n >= 0) {
+		if (n < 10) return 1;
+		if (n < 100) return 2;
+		if (n < 1000) return 3;
+		if (n < 10000) return 4;
+		if (n < 100000) return 5;
+		if (n < 1000000) return 6;
+	}
+	return String(n).length;
+}
+
+function hasOnlyStandardEnvelopeKeys(env: WireEnvelope): boolean {
+	for (const k in env) {
+		if (k !== "v" && k !== "lane" && k !== "seq" && k !== "id" && k !== "type" && k !== "payload") {
+			return false;
+		}
+	}
+	return true;
+}
+
+function computeBlockDeltaShellBytes(envelope: WireEnvelope, payload: BlockDeltaPayload): number {
+	const shell: WireEnvelope = {
+		...envelope,
+		payload: { ...payload, delta: "" },
+	};
+	return Buffer.byteLength(JSON.stringify(sanitizeJsonValue(shell)), "utf8");
+}
+
 interface QueuedWireItem {
 	kind: "json" | "binary";
 	envelope?: WireEnvelope;
 	binaryFrame?: BinaryFrame;
 	encoded: Buffer;
+}
+
+interface PendingWireItem {
+	kind: "json" | "binary";
+	envelope?: WireEnvelope;
+	binaryFrame?: BinaryFrame;
+	encoded?: Buffer;
+	byteLength: number;
+	deltaParts?: string[];
+	deltaUtf8Bytes?: number;
+	deltaJsonBytes?: number;
+	shellBytes?: number;
+	endsWithHighSurrogate?: boolean;
+	standardTopKeys?: boolean;
 }
 
 export interface DualLaneOptions {
@@ -295,8 +473,8 @@ export class DualLaneScheduler {
 	private readonly maxDataQueueBytes: number;
 	private readonly maxLineBytes: number;
 	private readonly maxBinaryBytes: number;
-	private readonly controlQueue: QueuedWireItem[] = [];
-	private readonly dataQueue: QueuedWireItem[] = [];
+	private readonly controlQueue: PendingWireItem[] = [];
+	private readonly dataQueue: PendingWireItem[] = [];
 	private dataQueuedBytes = 0;
 	private dataInReset = false;
 	private resetDroppedSeq: number | undefined;
@@ -370,41 +548,104 @@ export class DualLaneScheduler {
 	enqueue(envelope: WireEnvelope, latestSnapshot?: SnapshotKey): "enqueued" | "reset_triggered" {
 		if (envelope.lane === "control") {
 			const encoded = encodeJsonLine(envelope, this.maxLineBytes);
-			this.controlQueue.push({ kind: "json", envelope, encoded });
+			this.controlQueue.push({ kind: "json", envelope, encoded, byteLength: encoded.length });
 			return "enqueued";
 		}
 
-		if (!this.dataInReset && envelope.type === "block.delta" && this.dataQueue.length > 0) {
-			const last = this.dataQueue[this.dataQueue.length - 1]!;
-			if (last.kind === "json" && last.envelope?.type === "block.delta") {
-				const prev = last.envelope.payload as BlockDeltaPayload;
-				const next = envelope.payload as BlockDeltaPayload;
-				const expectedOffset = prev.offset + Buffer.byteLength(prev.delta, "utf8");
-				if (
-					prev.runId === next.runId &&
-					prev.liveId === next.liveId &&
-					prev.partId === next.partId &&
-					prev.blockKind === next.blockKind &&
-					next.offset === expectedOffset
-				) {
-					const mergedEnvelope: WireEnvelope = {
-						...envelope,
-						payload: { ...prev, delta: prev.delta + next.delta },
-					};
-					const maxCoalescedBytes =
-						this.maxDataCreditWindow > 0 ? Math.min(this.maxLineBytes, this.maxDataCreditWindow) : this.maxLineBytes;
-					const mergedEncoded = tryEncodeJsonLine(mergedEnvelope, maxCoalescedBytes);
-					if (mergedEncoded && (this.maxDataCreditWindow === 0 || mergedEncoded.length <= this.maxDataCreditWindow)) {
-						const nextBytes = this.dataQueuedBytes - last.encoded.length + mergedEncoded.length;
-						if (nextBytes <= this.maxDataQueueBytes) {
-							this.dataQueuedBytes = nextBytes;
-							last.envelope = mergedEnvelope;
-							last.encoded = mergedEncoded;
-							return "enqueued";
+		if (envelope.type === "block.delta") {
+			const next = envelope.payload as BlockDeltaPayload;
+			const nextStats = measureDeltaBytes(next.delta);
+
+			if (!this.dataInReset && this.dataQueue.length > 0) {
+				const last = this.dataQueue[this.dataQueue.length - 1]!;
+				if (last.kind === "json" && last.envelope?.type === "block.delta" && last.deltaParts !== undefined) {
+					const prev = last.envelope.payload as BlockDeltaPayload;
+					const expectedOffset = prev.offset + last.deltaUtf8Bytes!;
+					if (
+						prev.runId === next.runId &&
+						prev.liveId === next.liveId &&
+						prev.partId === next.partId &&
+						prev.blockKind === next.blockKind &&
+						next.offset === expectedOffset
+					) {
+						const lastEnv = last.envelope;
+						const nextTopStandard = hasOnlyStandardEnvelopeKeys(envelope);
+						const sameShape =
+							last.standardTopKeys === true &&
+							nextTopStandard &&
+							envelope.v === lastEnv.v &&
+							envelope.lane === lastEnv.lane &&
+							envelope.type === lastEnv.type &&
+							envelope.id === lastEnv.id &&
+							typeof envelope.seq === "number" &&
+							typeof lastEnv.seq === "number";
+						const newShellBytes = sameShape
+							? last.shellBytes! + jsonIntBytes(envelope.seq!) - jsonIntBytes(lastEnv.seq!)
+							: computeBlockDeltaShellBytes(envelope, prev);
+						const pairFix =
+							last.endsWithHighSurrogate === true &&
+							next.delta.length > 0 &&
+							next.delta.charCodeAt(0) >= 0xdc00 &&
+							next.delta.charCodeAt(0) <= 0xdfff
+								? -2
+								: 0;
+						const mergedDeltaJsonBytes = last.deltaJsonBytes! + nextStats.jsonBytes + pairFix;
+						const mergedBodyBytes = newShellBytes + mergedDeltaJsonBytes;
+						const mergedLineBytes = mergedBodyBytes + 1;
+						const maxCoalescedBytes =
+							this.maxDataCreditWindow > 0 ? Math.min(this.maxLineBytes, this.maxDataCreditWindow) : this.maxLineBytes;
+						if (
+							mergedBodyBytes <= maxCoalescedBytes &&
+							(this.maxDataCreditWindow === 0 || mergedLineBytes <= this.maxDataCreditWindow)
+						) {
+							const nextBytes = this.dataQueuedBytes - last.byteLength + mergedLineBytes;
+							if (nextBytes <= this.maxDataQueueBytes) {
+								this.dataQueuedBytes = nextBytes;
+								last.byteLength = mergedLineBytes;
+								last.shellBytes = newShellBytes;
+								last.deltaJsonBytes = mergedDeltaJsonBytes;
+								last.deltaUtf8Bytes = last.deltaUtf8Bytes! + nextStats.utf8Bytes + pairFix;
+								last.deltaParts.push(next.delta);
+								if (next.delta.length > 0) {
+									last.endsWithHighSurrogate = nextStats.endsWithHighSurrogate;
+								}
+								last.standardTopKeys = nextTopStandard;
+								last.envelope = { ...envelope, payload: prev };
+								return "enqueued";
+							}
 						}
 					}
 				}
 			}
+
+			const shellBytes = computeBlockDeltaShellBytes(envelope, next);
+			const bodyBytes = shellBytes + nextStats.jsonBytes;
+			if (bodyBytes > this.maxLineBytes) {
+				throw new WireFrameError("LINE_TOO_LARGE", `JSONL frame exceeds limit (${bodyBytes} > ${this.maxLineBytes})`);
+			}
+			const lineBytes = bodyBytes + 1;
+			if (
+				this.dataInReset ||
+				(this.maxDataCreditWindow > 0 && lineBytes > this.maxDataCreditWindow) ||
+				this.dataQueuedBytes + lineBytes > this.maxDataQueueBytes
+			) {
+				const droppedThroughSeq = envelope.seq ?? this.dataQueue[this.dataQueue.length - 1]?.envelope?.seq;
+				return this.triggerDataReset(droppedThroughSeq, latestSnapshot);
+			}
+
+			this.dataQueuedBytes += lineBytes;
+			this.dataQueue.push({
+				kind: "json",
+				envelope,
+				byteLength: lineBytes,
+				deltaParts: [next.delta],
+				deltaUtf8Bytes: nextStats.utf8Bytes,
+				deltaJsonBytes: nextStats.jsonBytes,
+				shellBytes,
+				endsWithHighSurrogate: nextStats.endsWithHighSurrogate,
+				standardTopKeys: hasOnlyStandardEnvelopeKeys(envelope),
+			});
+			return "enqueued";
 		}
 
 		const encoded = encodeJsonLine(envelope, this.maxLineBytes);
@@ -418,7 +659,7 @@ export class DualLaneScheduler {
 		}
 
 		this.dataQueuedBytes += encoded.length;
-		this.dataQueue.push({ kind: "json", envelope, encoded });
+		this.dataQueue.push({ kind: "json", envelope, encoded, byteLength: encoded.length });
 		return "enqueued";
 	}
 
@@ -429,7 +670,7 @@ export class DualLaneScheduler {
 			return this.triggerDataReset(droppedThroughSeq, latestSnapshot);
 		}
 		this.dataQueuedBytes += encoded.length;
-		this.dataQueue.push({ kind: "binary", binaryFrame: frame, encoded });
+		this.dataQueue.push({ kind: "binary", binaryFrame: frame, encoded, byteLength: encoded.length });
 		return "enqueued";
 	}
 
@@ -437,12 +678,12 @@ export class DualLaneScheduler {
 		const ctrl = this.controlQueue[0];
 		if (
 			ctrl &&
-			(this.controlCredit >= ctrl.encoded.length ||
-				(ctrl.encoded.length > this.maxControlCreditWindow && this.controlCredit > 0))
+			(this.controlCredit >= ctrl.byteLength ||
+				(ctrl.byteLength > this.maxControlCreditWindow && this.controlCredit > 0))
 		) {
 			this.controlQueue.shift();
-			this.controlCredit -= ctrl.encoded.length;
-			return ctrl;
+			this.controlCredit -= ctrl.byteLength;
+			return { kind: ctrl.kind, envelope: ctrl.envelope, binaryFrame: ctrl.binaryFrame, encoded: ctrl.encoded! };
 		}
 		if (this.pendingReset) {
 			const resetEnv: WireEnvelope = {
@@ -456,11 +697,21 @@ export class DualLaneScheduler {
 			return { kind: "json", envelope: resetEnv, encoded };
 		}
 		const data = this.dataQueue[0];
-		if (data && this.dataCredit >= data.encoded.length) {
+		if (data && this.dataCredit >= data.byteLength) {
 			this.dataQueue.shift();
-			this.dataCredit -= data.encoded.length;
-			this.dataQueuedBytes = Math.max(0, this.dataQueuedBytes - data.encoded.length);
-			return data;
+			this.dataCredit -= data.byteLength;
+			this.dataQueuedBytes = Math.max(0, this.dataQueuedBytes - data.byteLength);
+			if (!data.encoded) {
+				const prev = data.envelope!.payload as BlockDeltaPayload;
+				const fullDelta = data.deltaParts!.length === 1 ? data.deltaParts![0]! : data.deltaParts!.join("");
+				const envelope: WireEnvelope = {
+					...data.envelope!,
+					payload: { ...prev, delta: fullDelta },
+				};
+				const encoded = encodeJsonLine(envelope, this.maxLineBytes);
+				return { kind: "json", envelope, encoded };
+			}
+			return { kind: data.kind, envelope: data.envelope, binaryFrame: data.binaryFrame, encoded: data.encoded };
 		}
 		return undefined;
 	}
@@ -581,10 +832,21 @@ export class NativeHostTransport {
 				void this.close(`protocol_error:${frameErr.code}`);
 				return;
 			}
-			for (const frame of frames) {
+			if (frames.length === 1) {
+				const frame = frames[0]!;
 				queueMicrotask(() => {
 					void Promise.resolve(this.callbacks?.onFrame(frame)).catch(() => {
 					});
+				});
+			} else if (frames.length > 1) {
+				queueMicrotask(() => {
+					for (const frame of frames) {
+						try {
+							void Promise.resolve(this.callbacks?.onFrame(frame)).catch(() => {
+							});
+						} catch {
+						}
+					}
 				});
 			}
 		});

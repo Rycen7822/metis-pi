@@ -504,6 +504,77 @@ function isChatVisibleMetadata(meta, index, isVisibleCustomType) {
       return false;
   }
 }
+function jsonStringUtf8Bytes(text) {
+  const len = text.length;
+  let i = 0;
+  while (i < len) {
+    const c = text.charCodeAt(i);
+    if (c < 32 || c > 127 || c === 34 || c === 92) break;
+    i++;
+  }
+  if (i === len) return len + 2;
+  let bytes = i + 2;
+  for (; i < len; i++) {
+    const c = text.charCodeAt(i);
+    if (c >= 32 && c <= 127 && c !== 34 && c !== 92) {
+      bytes += 1;
+    } else if (c < 32) {
+      bytes += c === 8 || c === 9 || c === 10 || c === 12 || c === 13 ? 2 : 6;
+    } else if (c === 34 || c === 92) {
+      bytes += 2;
+    } else if (c <= 2047) {
+      bytes += 2;
+    } else if (c >= 55296 && c <= 56319) {
+      if (i + 1 < len) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 56320 && next <= 57343) {
+          bytes += 4;
+          i++;
+          continue;
+        }
+      }
+      bytes += 3;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+function estimateJsonUtf8Bytes(value, depth = 0) {
+  if (value === null || value === void 0) return 4;
+  const t = typeof value;
+  if (t === "string") return jsonStringUtf8Bytes(value);
+  if (t === "boolean") return value ? 4 : 5;
+  if (t === "number") return Number.isFinite(value) ? String(value).length : 4;
+  if (t !== "object") return 4;
+  if (depth > 48 || typeof value.toJSON === "function") {
+    return Buffer.byteLength(JSON.stringify(value) ?? "null", "utf8");
+  }
+  if (Array.isArray(value)) {
+    let total2 = 2;
+    for (let i = 0; i < value.length; i++) {
+      if (i > 0) total2 += 1;
+      const item = value[i];
+      if (item === void 0 || typeof item === "function" || typeof item === "symbol") {
+        total2 += 4;
+      } else {
+        total2 += estimateJsonUtf8Bytes(item, depth + 1);
+      }
+    }
+    return total2;
+  }
+  const rec = value;
+  let total = 2;
+  let count = 0;
+  for (const key of Object.keys(rec)) {
+    const item = rec[key];
+    if (item === void 0 || typeof item === "function" || typeof item === "symbol") continue;
+    if (count > 0) total += 1;
+    total += jsonStringUtf8Bytes(key) + 1 + estimateJsonUtf8Bytes(item, depth + 1);
+    count++;
+  }
+  return total;
+}
 function estimateUtf8Bytes(value) {
   return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
@@ -664,6 +735,7 @@ var HistoryViewService = class {
   storeGeneration = 1;
   branchViewEpoch = 1;
   projectionRev = 1;
+  treeIndex;
   constructor(source, options) {
     this.source = source;
     this.connectionId = options.connectionId;
@@ -679,10 +751,12 @@ var HistoryViewService = class {
     this.storeGeneration++;
     this.branchViewEpoch++;
     this.projectionRev++;
+    this.treeIndex = void 0;
     return this.currentSnapshotKey("chat");
   }
   bumpStoreGeneration() {
     this.storeGeneration++;
+    this.treeIndex = void 0;
   }
   bumpBranchViewEpoch() {
     this.branchViewEpoch++;
@@ -747,14 +821,27 @@ var HistoryViewService = class {
         rawBytes,
         bodyRef: { entryId: meta.id, totalBytes: rawBytes }
       };
-      return { item: item2, itemBytes: estimateUtf8Bytes(item2) };
+      return { item: item2, itemBytes: estimateJsonUtf8Bytes(item2) };
     }
     const fullEntry = this.source.getEntryForScan(meta.id);
-    const measuredBytes = rawBytes ?? estimateUtf8Bytes(fullEntry);
+    let measuredBytes;
+    let fullEntryJsonBytes;
+    if (rawBytes !== void 0) {
+      measuredBytes = rawBytes;
+    } else {
+      const est = estimateJsonUtf8Bytes(fullEntry);
+      if (Math.abs(est - this.maxInlineEntryBytes) <= 1024) {
+        fullEntryJsonBytes = estimateUtf8Bytes(fullEntry);
+        measuredBytes = fullEntryJsonBytes;
+      } else {
+        fullEntryJsonBytes = est;
+        measuredBytes = est;
+      }
+    }
     const preview = extractEntryPreview(fullEntry, this.maxPreviewChars);
     const oversized = measuredBytes > this.maxInlineEntryBytes;
     const includeFullBody = !oversized;
-    const item = {
+    const itemBase = {
       entryId: meta.id,
       parentId: meta.parentId,
       entryType: meta.type,
@@ -768,10 +855,15 @@ var HistoryViewService = class {
       truncated: preview.truncated || !includeFullBody,
       oversized,
       rawBytes: measuredBytes,
-      ...!includeFullBody || preview.truncated ? { bodyRef: { entryId: meta.id, totalBytes: measuredBytes } } : {},
-      ...includeFullBody ? { body: fullEntry } : {}
+      ...!includeFullBody || preview.truncated ? { bodyRef: { entryId: meta.id, totalBytes: measuredBytes } } : {}
     };
-    return { item, itemBytes: estimateUtf8Bytes(item) };
+    const baseBytes = estimateJsonUtf8Bytes(itemBase);
+    if (!includeFullBody || fullEntry === void 0) {
+      return { item: itemBase, itemBytes: baseBytes };
+    }
+    const bodyBytes = fullEntryJsonBytes ?? estimateJsonUtf8Bytes(fullEntry);
+    const item = { ...itemBase, body: fullEntry };
+    return { item, itemBytes: baseBytes + 8 + bodyBytes };
   }
   buildPage(snapshot, viewportGeneration, fields = {}) {
     return {
@@ -925,20 +1017,55 @@ var HistoryViewService = class {
       truncated: !eof
     };
   }
+  getTreeChildrenIndex() {
+    const all = this.source.getEntriesMetadata();
+    const sessionId = this.source.getSessionId();
+    const storeGeneration = this.effectiveStoreGeneration();
+    const idx = this.treeIndex;
+    if (idx !== void 0 && idx.sessionId === sessionId && idx.storeGeneration === storeGeneration && idx.indexedCount <= all.length && (idx.indexedCount === 0 || all[0]?.id === idx.firstId && all[idx.indexedCount - 1]?.id === idx.lastId)) {
+      if (idx.indexedCount < all.length) {
+        for (let i = idx.indexedCount; i < all.length; i++) {
+          const entry = all[i];
+          let list = idx.childrenByParent.get(entry.parentId);
+          if (!list) {
+            list = [];
+            idx.childrenByParent.set(entry.parentId, list);
+          }
+          list.push(entry);
+        }
+        idx.indexedCount = all.length;
+        idx.firstId = all[0]?.id;
+        idx.lastId = all[all.length - 1]?.id;
+      }
+      return idx.childrenByParent;
+    }
+    const childrenByParent = /* @__PURE__ */ new Map();
+    for (let i = 0; i < all.length; i++) {
+      const entry = all[i];
+      let list = childrenByParent.get(entry.parentId);
+      if (!list) {
+        list = [];
+        childrenByParent.set(entry.parentId, list);
+      }
+      list.push(entry);
+    }
+    this.treeIndex = {
+      sessionId,
+      storeGeneration,
+      indexedCount: all.length,
+      firstId: all[0]?.id,
+      lastId: all[all.length - 1]?.id,
+      childrenByParent
+    };
+    return childrenByParent;
+  }
   readTreeChildren(req) {
     if (!this.isSnapshotValid(req.snapshot)) {
       throw new Error("SnapshotKey is stale; re-open tree view");
     }
-    const all = this.source.getEntriesMetadata();
-    const childCounts = /* @__PURE__ */ new Map();
-    const matching = [];
+    const childrenByParent = this.getTreeChildrenIndex();
     const targetParent = req.parentId ?? null;
-    for (const entry of all) {
-      if (entry.parentId !== null) {
-        childCounts.set(entry.parentId, (childCounts.get(entry.parentId) ?? 0) + 1);
-      }
-      if (entry.parentId === targetParent) matching.push(entry);
-    }
+    const matching = childrenByParent.get(targetParent) ?? [];
     const startOffset = req.cursor ? Math.max(0, Number(req.cursor) || 0) : 0;
     const limit = Math.min(Math.max(1, req.maxItems || DEFAULT_MAX_PAGE_ITEMS), DEFAULT_MAX_PAGE_ITEMS);
     const slice = matching.slice(startOffset, startOffset + limit);
@@ -957,7 +1084,7 @@ var HistoryViewService = class {
         timestamp: meta.timestamp,
         ...label ? { label } : {},
         ...preview ? { preview } : {},
-        childCount: childCounts.get(meta.id) ?? 0
+        childCount: childrenByParent.get(meta.id)?.length ?? 0
       };
     });
     const nextOffset = startOffset + slice.length;
@@ -2339,19 +2466,55 @@ var WireFrameError = class extends Error {
     this.code = code;
   }
 };
+var STR_IS_WELL_FORMED = String.prototype.isWellFormed;
+var STR_TO_WELL_FORMED = String.prototype.toWellFormed;
+var SURROGATE_RE = /[\uD800-\uDFFF]/;
 function toWellFormedUtf8(text) {
-  const native = String.prototype.toWellFormed;
-  return typeof native === "function" ? native.call(text) : Buffer.from(text, "utf8").toString("utf8");
+  if (typeof STR_IS_WELL_FORMED === "function") {
+    if (STR_IS_WELL_FORMED.call(text)) return text;
+    return typeof STR_TO_WELL_FORMED === "function" ? STR_TO_WELL_FORMED.call(text) : Buffer.from(text, "utf8").toString("utf8");
+  }
+  if (!SURROGATE_RE.test(text)) return text;
+  return typeof STR_TO_WELL_FORMED === "function" ? STR_TO_WELL_FORMED.call(text) : Buffer.from(text, "utf8").toString("utf8");
 }
 function sanitizeJsonValue(value) {
   if (typeof value === "string") return toWellFormedUtf8(value);
-  if (Array.isArray(value)) return value.map(sanitizeJsonValue);
-  if (value && typeof value === "object") {
-    const out = {};
-    for (const [key, item] of Object.entries(value)) {
-      if (item !== void 0) out[toWellFormedUtf8(key)] = sanitizeJsonValue(item);
+  if (Array.isArray(value)) {
+    let cloned;
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      const safe = sanitizeJsonValue(item);
+      if (cloned !== void 0) {
+        cloned.push(safe);
+      } else if (!Object.is(safe, item)) {
+        cloned = value.slice(0, i);
+        cloned.push(safe);
+      }
     }
-    return out;
+    return cloned ?? value;
+  }
+  if (value && typeof value === "object") {
+    const rec = value;
+    const keys = Object.keys(rec);
+    let cloned;
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const item = rec[key];
+      const safeKey = toWellFormedUtf8(key);
+      const safeItem = item === void 0 ? void 0 : sanitizeJsonValue(item);
+      if (cloned !== void 0) {
+        if (safeItem !== void 0) cloned[safeKey] = safeItem;
+      } else if (safeKey !== key || !Object.is(safeItem, item)) {
+        cloned = {};
+        for (let j = 0; j < i; j++) {
+          const prevKey = keys[j];
+          const prevVal = rec[prevKey];
+          if (prevVal !== void 0) cloned[prevKey] = prevVal;
+        }
+        if (safeItem !== void 0) cloned[safeKey] = safeItem;
+      }
+    }
+    return cloned ?? value;
   }
   return value;
 }
@@ -2419,41 +2582,49 @@ function encodeWireFrame(frame, maxLineBytes = DEFAULT_MAX_JSON_LINE_BYTES, maxB
 var WireStreamDecoder = class {
   maxLineBytes;
   maxBinaryBytes;
-  buf = Buffer.alloc(0);
+  chunks = [];
+  totalBytes = 0;
+  binaryTotal = 0;
   constructor(maxLineBytes = DEFAULT_MAX_JSON_LINE_BYTES, maxBinaryBytes = DEFAULT_MAX_BINARY_FRAME_BYTES) {
     this.maxLineBytes = maxLineBytes;
     this.maxBinaryBytes = maxBinaryBytes;
   }
   get bufferedBytes() {
-    return this.buf.length;
+    return this.totalBytes;
   }
-  readDeclaredBinaryTotal() {
-    const declared = this.buf.readUInt32LE(1);
-    if (declared > this.maxBinaryBytes) {
-      this.buf = Buffer.alloc(0);
-      throw new WireFrameError("BINARY_TOO_LARGE", `binary frame exceeds limit (${declared} > ${this.maxBinaryBytes})`);
-    }
-    return MULTIPLEX_BINARY_PREFIX_BYTES + declared;
+  resetBuffer() {
+    this.chunks.length = 0;
+    this.totalBytes = 0;
+    this.binaryTotal = 0;
   }
   consumeJsonChunk(remaining, frames) {
     const nl = remaining.indexOf(10);
     if (nl !== -1) {
-      const totalLen = this.buf.length + nl;
+      const totalLen = this.totalBytes + nl;
       if (totalLen > this.maxLineBytes) {
-        this.buf = Buffer.alloc(0);
+        this.resetBuffer();
         throw new WireFrameError("LINE_TOO_LARGE", `JSONL line exceeds limit (${totalLen} > ${this.maxLineBytes})`);
       }
-      const line = this.buf.length === 0 ? remaining.subarray(0, nl) : Buffer.concat([this.buf, remaining.subarray(0, nl)]);
-      this.buf = Buffer.alloc(0);
+      let line;
+      if (this.totalBytes === 0) {
+        line = remaining.subarray(0, nl);
+      } else {
+        if (nl > 0) this.chunks.push(remaining.subarray(0, nl));
+        line = Buffer.concat(this.chunks, totalLen);
+        this.resetBuffer();
+      }
       frames.push({ kind: "json", envelope: decodeJsonLine(line, this.maxLineBytes) });
       return nl + 1;
     }
-    const nextLen = this.buf.length + remaining.length;
+    const nextLen = this.totalBytes + remaining.length;
     if (nextLen > this.maxLineBytes) {
-      this.buf = Buffer.alloc(0);
+      this.resetBuffer();
       throw new WireFrameError("LINE_TOO_LARGE", `JSONL line exceeds limit (${nextLen} > ${this.maxLineBytes})`);
     }
-    this.buf = this.buf.length === 0 ? Buffer.from(remaining) : Buffer.concat([this.buf, remaining]);
+    if (remaining.length > 0) {
+      this.chunks.push(Buffer.from(remaining));
+      this.totalBytes = nextLen;
+    }
     return remaining.length;
   }
   push(chunk) {
@@ -2462,11 +2633,29 @@ var WireStreamDecoder = class {
     let cursor = 0;
     while (cursor < input.length) {
       const remaining = input.subarray(cursor);
-      if (this.buf.length === 0) {
+      if (this.totalBytes === 0) {
         const lead = remaining[0];
         if (lead === BINARY_FRAME_SENTINEL) {
+          if (remaining.length >= MULTIPLEX_BINARY_PREFIX_BYTES) {
+            const declared = remaining.readUInt32LE(1);
+            if (declared > this.maxBinaryBytes) {
+              throw new WireFrameError(
+                "BINARY_TOO_LARGE",
+                `binary frame exceeds limit (${declared} > ${this.maxBinaryBytes})`
+              );
+            }
+            const total = MULTIPLEX_BINARY_PREFIX_BYTES + declared;
+            if (remaining.length >= total) {
+              const kind = remaining[5];
+              const payload = Buffer.from(remaining.subarray(MULTIPLEX_BINARY_PREFIX_BYTES, total));
+              frames.push({ kind: "binary", frame: { kind, payload } });
+              cursor += total;
+              continue;
+            }
+          }
           const take = Math.min(remaining.length, MULTIPLEX_BINARY_PREFIX_BYTES);
-          this.buf = Buffer.from(remaining.subarray(0, take));
+          this.chunks.push(Buffer.from(remaining.subarray(0, take)));
+          this.totalBytes = take;
           cursor += take;
         } else if (lead === 123) {
           cursor += this.consumeJsonChunk(remaining, frames);
@@ -2474,40 +2663,124 @@ var WireStreamDecoder = class {
         } else {
           throw new WireFrameError("UNEXPECTED_LEADING_BYTE", `unexpected leading wire byte 0x${lead.toString(16)}`);
         }
-      } else if (this.buf[0] === BINARY_FRAME_SENTINEL) {
-        const headerNeed = Math.max(0, MULTIPLEX_BINARY_PREFIX_BYTES - this.buf.length);
-        if (headerNeed > 0) {
+      } else if (this.chunks[0][0] === BINARY_FRAME_SENTINEL) {
+        if (this.totalBytes < MULTIPLEX_BINARY_PREFIX_BYTES) {
+          const headerNeed = MULTIPLEX_BINARY_PREFIX_BYTES - this.totalBytes;
           const take = Math.min(remaining.length, headerNeed);
-          this.buf = Buffer.concat([this.buf, remaining.subarray(0, take)]);
+          this.chunks.push(Buffer.from(remaining.subarray(0, take)));
+          this.totalBytes += take;
           cursor += take;
         }
-        if (this.buf.length >= MULTIPLEX_BINARY_PREFIX_BYTES) {
-          const total = this.readDeclaredBinaryTotal();
-          const bodyNeed = Math.max(0, total - this.buf.length);
-          if (bodyNeed > 0 && cursor < input.length) {
-            const rest = input.subarray(cursor);
-            const take = Math.min(rest.length, bodyNeed);
-            this.buf = Buffer.concat([this.buf, rest.subarray(0, take)]);
-            cursor += take;
+        if (this.totalBytes >= MULTIPLEX_BINARY_PREFIX_BYTES && this.binaryTotal === 0) {
+          const hdr = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks, this.totalBytes);
+          if (this.chunks.length > 1) this.chunks = [hdr];
+          const declared = hdr.readUInt32LE(1);
+          if (declared > this.maxBinaryBytes) {
+            this.resetBuffer();
+            throw new WireFrameError(
+              "BINARY_TOO_LARGE",
+              `binary frame exceeds limit (${declared} > ${this.maxBinaryBytes})`
+            );
           }
+          this.binaryTotal = MULTIPLEX_BINARY_PREFIX_BYTES + declared;
+        }
+        if (this.binaryTotal > 0 && this.totalBytes < this.binaryTotal && cursor < input.length) {
+          const rest = input.subarray(cursor);
+          const bodyNeed = this.binaryTotal - this.totalBytes;
+          const take = Math.min(rest.length, bodyNeed);
+          this.chunks.push(Buffer.from(rest.subarray(0, take)));
+          this.totalBytes += take;
+          cursor += take;
         }
       } else {
         cursor += this.consumeJsonChunk(remaining, frames);
         continue;
       }
-      if (this.buf.length >= MULTIPLEX_BINARY_PREFIX_BYTES && this.buf[0] === BINARY_FRAME_SENTINEL) {
-        const total = this.readDeclaredBinaryTotal();
-        if (this.buf.length >= total) {
-          const kind = this.buf[5];
-          const payload = Buffer.from(this.buf.subarray(MULTIPLEX_BINARY_PREFIX_BYTES, total));
-          this.buf = this.buf.length > total ? Buffer.from(this.buf.subarray(total)) : Buffer.alloc(0);
-          frames.push({ kind: "binary", frame: { kind, payload } });
-        }
+      if (this.binaryTotal > 0 && this.totalBytes >= this.binaryTotal) {
+        const full = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks, this.totalBytes);
+        const kind = full[5];
+        const payload = Buffer.from(full.subarray(MULTIPLEX_BINARY_PREFIX_BYTES, this.binaryTotal));
+        this.resetBuffer();
+        frames.push({ kind: "binary", frame: { kind, payload } });
       }
     }
     return frames;
   }
 };
+function measureDeltaBytes(text) {
+  const len = text.length;
+  let i = 0;
+  while (i < len) {
+    const c = text.charCodeAt(i);
+    if (c < 32 || c > 127 || c === 34 || c === 92) break;
+    i++;
+  }
+  if (i === len) {
+    return { jsonBytes: len, utf8Bytes: len, endsWithHighSurrogate: false };
+  }
+  let jsonBytes = i;
+  let utf8Bytes = i;
+  for (; i < len; i++) {
+    const c = text.charCodeAt(i);
+    if (c >= 32 && c <= 127 && c !== 34 && c !== 92) {
+      jsonBytes += 1;
+      utf8Bytes += 1;
+    } else if (c < 32) {
+      utf8Bytes += 1;
+      jsonBytes += c === 8 || c === 9 || c === 10 || c === 12 || c === 13 ? 2 : 6;
+    } else if (c === 34 || c === 92) {
+      utf8Bytes += 1;
+      jsonBytes += 2;
+    } else if (c <= 2047) {
+      utf8Bytes += 2;
+      jsonBytes += 2;
+    } else if (c >= 55296 && c <= 56319) {
+      if (i + 1 < len) {
+        const next = text.charCodeAt(i + 1);
+        if (next >= 56320 && next <= 57343) {
+          utf8Bytes += 4;
+          jsonBytes += 4;
+          i++;
+          continue;
+        }
+      }
+      utf8Bytes += 3;
+      jsonBytes += 3;
+    } else {
+      utf8Bytes += 3;
+      jsonBytes += 3;
+    }
+  }
+  const lastCode = len > 0 ? text.charCodeAt(len - 1) : 0;
+  const endsWithHighSurrogate = lastCode >= 55296 && lastCode <= 56319 && !(len >= 2 && text.charCodeAt(len - 2) >= 55296 && text.charCodeAt(len - 2) <= 56319);
+  return { jsonBytes, utf8Bytes, endsWithHighSurrogate };
+}
+function jsonIntBytes(n) {
+  if (Number.isInteger(n) && n >= 0) {
+    if (n < 10) return 1;
+    if (n < 100) return 2;
+    if (n < 1e3) return 3;
+    if (n < 1e4) return 4;
+    if (n < 1e5) return 5;
+    if (n < 1e6) return 6;
+  }
+  return String(n).length;
+}
+function hasOnlyStandardEnvelopeKeys(env) {
+  for (const k in env) {
+    if (k !== "v" && k !== "lane" && k !== "seq" && k !== "id" && k !== "type" && k !== "payload") {
+      return false;
+    }
+  }
+  return true;
+}
+function computeBlockDeltaShellBytes(envelope, payload) {
+  const shell = {
+    ...envelope,
+    payload: { ...payload, delta: "" }
+  };
+  return Buffer.byteLength(JSON.stringify(sanitizeJsonValue(shell)), "utf8");
+}
 var DualLaneScheduler = class {
   controlCredit;
   maxControlCreditWindow;
@@ -2582,33 +2855,70 @@ var DualLaneScheduler = class {
   enqueue(envelope, latestSnapshot) {
     if (envelope.lane === "control") {
       const encoded2 = encodeJsonLine(envelope, this.maxLineBytes);
-      this.controlQueue.push({ kind: "json", envelope, encoded: encoded2 });
+      this.controlQueue.push({ kind: "json", envelope, encoded: encoded2, byteLength: encoded2.length });
       return "enqueued";
     }
-    if (!this.dataInReset && envelope.type === "block.delta" && this.dataQueue.length > 0) {
-      const last = this.dataQueue[this.dataQueue.length - 1];
-      if (last.kind === "json" && last.envelope?.type === "block.delta") {
-        const prev = last.envelope.payload;
-        const next = envelope.payload;
-        const expectedOffset = prev.offset + Buffer.byteLength(prev.delta, "utf8");
-        if (prev.runId === next.runId && prev.liveId === next.liveId && prev.partId === next.partId && prev.blockKind === next.blockKind && next.offset === expectedOffset) {
-          const mergedEnvelope = {
-            ...envelope,
-            payload: { ...prev, delta: prev.delta + next.delta }
-          };
-          const maxCoalescedBytes = this.maxDataCreditWindow > 0 ? Math.min(this.maxLineBytes, this.maxDataCreditWindow) : this.maxLineBytes;
-          const mergedEncoded = tryEncodeJsonLine(mergedEnvelope, maxCoalescedBytes);
-          if (mergedEncoded && (this.maxDataCreditWindow === 0 || mergedEncoded.length <= this.maxDataCreditWindow)) {
-            const nextBytes = this.dataQueuedBytes - last.encoded.length + mergedEncoded.length;
-            if (nextBytes <= this.maxDataQueueBytes) {
-              this.dataQueuedBytes = nextBytes;
-              last.envelope = mergedEnvelope;
-              last.encoded = mergedEncoded;
-              return "enqueued";
+    if (envelope.type === "block.delta") {
+      const next = envelope.payload;
+      const nextStats = measureDeltaBytes(next.delta);
+      if (!this.dataInReset && this.dataQueue.length > 0) {
+        const last = this.dataQueue[this.dataQueue.length - 1];
+        if (last.kind === "json" && last.envelope?.type === "block.delta" && last.deltaParts !== void 0) {
+          const prev = last.envelope.payload;
+          const expectedOffset = prev.offset + last.deltaUtf8Bytes;
+          if (prev.runId === next.runId && prev.liveId === next.liveId && prev.partId === next.partId && prev.blockKind === next.blockKind && next.offset === expectedOffset) {
+            const lastEnv = last.envelope;
+            const nextTopStandard = hasOnlyStandardEnvelopeKeys(envelope);
+            const sameShape = last.standardTopKeys === true && nextTopStandard && envelope.v === lastEnv.v && envelope.lane === lastEnv.lane && envelope.type === lastEnv.type && envelope.id === lastEnv.id && typeof envelope.seq === "number" && typeof lastEnv.seq === "number";
+            const newShellBytes = sameShape ? last.shellBytes + jsonIntBytes(envelope.seq) - jsonIntBytes(lastEnv.seq) : computeBlockDeltaShellBytes(envelope, prev);
+            const pairFix = last.endsWithHighSurrogate === true && next.delta.length > 0 && next.delta.charCodeAt(0) >= 56320 && next.delta.charCodeAt(0) <= 57343 ? -2 : 0;
+            const mergedDeltaJsonBytes = last.deltaJsonBytes + nextStats.jsonBytes + pairFix;
+            const mergedBodyBytes = newShellBytes + mergedDeltaJsonBytes;
+            const mergedLineBytes = mergedBodyBytes + 1;
+            const maxCoalescedBytes = this.maxDataCreditWindow > 0 ? Math.min(this.maxLineBytes, this.maxDataCreditWindow) : this.maxLineBytes;
+            if (mergedBodyBytes <= maxCoalescedBytes && (this.maxDataCreditWindow === 0 || mergedLineBytes <= this.maxDataCreditWindow)) {
+              const nextBytes = this.dataQueuedBytes - last.byteLength + mergedLineBytes;
+              if (nextBytes <= this.maxDataQueueBytes) {
+                this.dataQueuedBytes = nextBytes;
+                last.byteLength = mergedLineBytes;
+                last.shellBytes = newShellBytes;
+                last.deltaJsonBytes = mergedDeltaJsonBytes;
+                last.deltaUtf8Bytes = last.deltaUtf8Bytes + nextStats.utf8Bytes + pairFix;
+                last.deltaParts.push(next.delta);
+                if (next.delta.length > 0) {
+                  last.endsWithHighSurrogate = nextStats.endsWithHighSurrogate;
+                }
+                last.standardTopKeys = nextTopStandard;
+                last.envelope = { ...envelope, payload: prev };
+                return "enqueued";
+              }
             }
           }
         }
       }
+      const shellBytes = computeBlockDeltaShellBytes(envelope, next);
+      const bodyBytes = shellBytes + nextStats.jsonBytes;
+      if (bodyBytes > this.maxLineBytes) {
+        throw new WireFrameError("LINE_TOO_LARGE", `JSONL frame exceeds limit (${bodyBytes} > ${this.maxLineBytes})`);
+      }
+      const lineBytes = bodyBytes + 1;
+      if (this.dataInReset || this.maxDataCreditWindow > 0 && lineBytes > this.maxDataCreditWindow || this.dataQueuedBytes + lineBytes > this.maxDataQueueBytes) {
+        const droppedThroughSeq = envelope.seq ?? this.dataQueue[this.dataQueue.length - 1]?.envelope?.seq;
+        return this.triggerDataReset(droppedThroughSeq, latestSnapshot);
+      }
+      this.dataQueuedBytes += lineBytes;
+      this.dataQueue.push({
+        kind: "json",
+        envelope,
+        byteLength: lineBytes,
+        deltaParts: [next.delta],
+        deltaUtf8Bytes: nextStats.utf8Bytes,
+        deltaJsonBytes: nextStats.jsonBytes,
+        shellBytes,
+        endsWithHighSurrogate: nextStats.endsWithHighSurrogate,
+        standardTopKeys: hasOnlyStandardEnvelopeKeys(envelope)
+      });
+      return "enqueued";
     }
     const encoded = encodeJsonLine(envelope, this.maxLineBytes);
     if (this.dataInReset || this.maxDataCreditWindow > 0 && encoded.length > this.maxDataCreditWindow || this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes) {
@@ -2616,7 +2926,7 @@ var DualLaneScheduler = class {
       return this.triggerDataReset(droppedThroughSeq, latestSnapshot);
     }
     this.dataQueuedBytes += encoded.length;
-    this.dataQueue.push({ kind: "json", envelope, encoded });
+    this.dataQueue.push({ kind: "json", envelope, encoded, byteLength: encoded.length });
     return "enqueued";
   }
   enqueueBinary(frame, latestSnapshot) {
@@ -2626,15 +2936,15 @@ var DualLaneScheduler = class {
       return this.triggerDataReset(droppedThroughSeq, latestSnapshot);
     }
     this.dataQueuedBytes += encoded.length;
-    this.dataQueue.push({ kind: "binary", binaryFrame: frame, encoded });
+    this.dataQueue.push({ kind: "binary", binaryFrame: frame, encoded, byteLength: encoded.length });
     return "enqueued";
   }
   popNext() {
     const ctrl = this.controlQueue[0];
-    if (ctrl && (this.controlCredit >= ctrl.encoded.length || ctrl.encoded.length > this.maxControlCreditWindow && this.controlCredit > 0)) {
+    if (ctrl && (this.controlCredit >= ctrl.byteLength || ctrl.byteLength > this.maxControlCreditWindow && this.controlCredit > 0)) {
       this.controlQueue.shift();
-      this.controlCredit -= ctrl.encoded.length;
-      return ctrl;
+      this.controlCredit -= ctrl.byteLength;
+      return { kind: ctrl.kind, envelope: ctrl.envelope, binaryFrame: ctrl.binaryFrame, encoded: ctrl.encoded };
     }
     if (this.pendingReset) {
       const resetEnv = {
@@ -2648,11 +2958,21 @@ var DualLaneScheduler = class {
       return { kind: "json", envelope: resetEnv, encoded };
     }
     const data = this.dataQueue[0];
-    if (data && this.dataCredit >= data.encoded.length) {
+    if (data && this.dataCredit >= data.byteLength) {
       this.dataQueue.shift();
-      this.dataCredit -= data.encoded.length;
-      this.dataQueuedBytes = Math.max(0, this.dataQueuedBytes - data.encoded.length);
-      return data;
+      this.dataCredit -= data.byteLength;
+      this.dataQueuedBytes = Math.max(0, this.dataQueuedBytes - data.byteLength);
+      if (!data.encoded) {
+        const prev = data.envelope.payload;
+        const fullDelta = data.deltaParts.length === 1 ? data.deltaParts[0] : data.deltaParts.join("");
+        const envelope = {
+          ...data.envelope,
+          payload: { ...prev, delta: fullDelta }
+        };
+        const encoded = encodeJsonLine(envelope, this.maxLineBytes);
+        return { kind: "json", envelope, encoded };
+      }
+      return { kind: data.kind, envelope: data.envelope, binaryFrame: data.binaryFrame, encoded: data.encoded };
     }
     return void 0;
   }
@@ -2749,10 +3069,21 @@ var NativeHostTransport = class {
         void this.close(`protocol_error:${frameErr.code}`);
         return;
       }
-      for (const frame of frames) {
+      if (frames.length === 1) {
+        const frame = frames[0];
         queueMicrotask(() => {
           void Promise.resolve(this.callbacks?.onFrame(frame)).catch(() => {
           });
+        });
+      } else if (frames.length > 1) {
+        queueMicrotask(() => {
+          for (const frame of frames) {
+            try {
+              void Promise.resolve(this.callbacks?.onFrame(frame)).catch(() => {
+              });
+            } catch {
+            }
+          }
         });
       }
     });
@@ -3186,17 +3517,18 @@ async function loadPromptImages(req) {
   const extra = req;
   const refs = req.images ?? extra.attachments;
   if (!Array.isArray(refs) || refs.length === 0) return void 0;
-  const images = [];
-  for (const ref of refs) {
-    if (!ref?.path) continue;
-    const bytes = await readFile(ref.path);
-    images.push({
-      type: "image",
-      data: bytes.toString("base64"),
-      mimeType: ref.mimeType || "image/png"
-    });
-  }
-  return images.length > 0 ? images : void 0;
+  const validRefs = refs.filter((ref) => Boolean(ref?.path));
+  if (validRefs.length === 0) return void 0;
+  return Promise.all(
+    validRefs.map(async (ref) => {
+      const bytes = await readFile(ref.path);
+      return {
+        type: "image",
+        data: bytes.toString("base64"),
+        mimeType: ref.mimeType || "image/png"
+      };
+    })
+  );
 }
 function extractOpParams(payload) {
   const data = payload ?? {};
@@ -3293,9 +3625,65 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
   const pendingClientPrompts = [];
   const sessionPathById = /* @__PURE__ */ new Map();
   const cachedSessionLists = /* @__PURE__ */ new Map();
+  let cachedSlashCommands;
+  const invalidateSlashCommandCache = () => {
+    cachedSlashCommands = void 0;
+  };
+  const getSlashCommands = (session) => {
+    if (cachedSlashCommands && cachedSlashCommands.session === session && cachedSlashCommands.extRunner === session.extensionRunner && cachedSlashCommands.templates === session.promptTemplates && cachedSlashCommands.resourceLoader === session.resourceLoader) {
+      return cachedSlashCommands;
+    }
+    const commands = /* @__PURE__ */ new Map();
+    for (const builtin of BUILTIN_SLASH_COMMAND_CATALOG) {
+      commands.set(builtin.name, {
+        name: builtin.name,
+        lowerName: builtin.name.toLowerCase(),
+        description: builtin.description
+      });
+    }
+    for (const extCmd of session.extensionRunner?.getRegisteredCommands?.() ?? []) {
+      const name = extCmd.invocationName || extCmd.name;
+      if (!name) continue;
+      commands.set(name, {
+        name,
+        lowerName: name.toLowerCase(),
+        ...extCmd.description ? { description: extCmd.description } : {},
+        ...extCmd.getArgumentCompletions ? { getArgumentCompletions: extCmd.getArgumentCompletions } : {}
+      });
+    }
+    for (const tpl of session.promptTemplates ?? []) {
+      if (tpl.name && !commands.has(tpl.name)) {
+        commands.set(tpl.name, {
+          name: tpl.name,
+          lowerName: tpl.name.toLowerCase(),
+          ...tpl.description ? { description: tpl.description } : {}
+        });
+      }
+    }
+    for (const skill of session.resourceLoader?.getSkills?.().skills ?? []) {
+      const name = `skill:${skill.name}`;
+      if (skill.name && !commands.has(name)) {
+        commands.set(name, {
+          name,
+          lowerName: name.toLowerCase(),
+          ...skill.description ? { description: skill.description } : {}
+        });
+      }
+    }
+    cachedSlashCommands = {
+      session,
+      extRunner: session.extensionRunner,
+      templates: session.promptTemplates,
+      resourceLoader: session.resourceLoader,
+      commands,
+      list: [...commands.values()]
+    };
+    return cachedSlashCommands;
+  };
   const invalidateSessionListCache = () => {
     cachedSessionLists.clear();
     pendingClientPrompts.length = 0;
+    invalidateSlashCommandCache();
   };
   const extractUserText = (message) => {
     if (typeof message.content === "string") return message.content;
@@ -3624,6 +4012,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     async bindExtensions(uiContext, mode) {
       boundUiContext = uiContext;
       runtime.setRebindSession?.(async (nextSession) => {
+        invalidateSlashCommandCache();
         await ensureBound(nextSession, uiContext, mode, uiContext.capabilities);
       });
       await ensureBound(currentSession(), uiContext, mode, uiContext.capabilities);
@@ -3956,13 +4345,19 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             options.persistProjectTrust?.(cwd, trusted);
           }
           await session.reload?.();
+          invalidateSlashCommandCache();
           const currentTrusted = Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? trusted);
           return { cwd, trusted: currentTrusted };
         }
         case "session.reload":
           if (!session.reload) throw new UnsupportedControlOpError(type);
           lastScopedSnapshot = void 0;
-          await session.reload();
+          invalidateSlashCommandCache();
+          try {
+            await session.reload();
+          } finally {
+            invalidateSlashCommandCache();
+          }
           return { reloaded: true };
         case "session.set_name":
           if (typeof params.name !== "string") throw new UnsupportedControlOpError(type);
@@ -4049,36 +4444,13 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       const beforeCursor = line.slice(0, cursorUtf16);
       if (!beforeCursor.startsWith("/")) return empty();
       const session = currentSession();
-      const commands = /* @__PURE__ */ new Map();
-      for (const builtin of BUILTIN_SLASH_COMMAND_CATALOG) {
-        commands.set(builtin.name, { name: builtin.name, description: builtin.description });
-      }
-      for (const extCmd of session.extensionRunner?.getRegisteredCommands?.() ?? []) {
-        const name = extCmd.invocationName || extCmd.name;
-        if (!name) continue;
-        commands.set(name, {
-          name,
-          ...extCmd.description ? { description: extCmd.description } : {},
-          ...extCmd.getArgumentCompletions ? { getArgumentCompletions: extCmd.getArgumentCompletions } : {}
-        });
-      }
-      for (const tpl of session.promptTemplates ?? []) {
-        if (tpl.name && !commands.has(tpl.name)) {
-          commands.set(tpl.name, { name: tpl.name, ...tpl.description ? { description: tpl.description } : {} });
-        }
-      }
-      for (const skill of session.resourceLoader?.getSkills?.().skills ?? []) {
-        const name = `skill:${skill.name}`;
-        if (skill.name && !commands.has(name)) {
-          commands.set(name, { name, ...skill.description ? { description: skill.description } : {} });
-        }
-      }
+      const { commands, list } = getSlashCommands(session);
       const wsIdx = beforeCursor.search(/\s/);
       if (wsIdx === -1) {
         const needle = beforeCursor.slice(1).toLowerCase();
-        const matched = [...commands.values()].filter((c) => needle.length === 0 || c.name.toLowerCase().includes(needle)).sort((a, b) => {
-          const aPrefix = a.name.toLowerCase().startsWith(needle) ? 0 : 1;
-          const bPrefix = b.name.toLowerCase().startsWith(needle) ? 0 : 1;
+        const matched = list.filter((c) => needle.length === 0 || c.lowerName.includes(needle)).sort((a, b) => {
+          const aPrefix = a.lowerName.startsWith(needle) ? 0 : 1;
+          const bPrefix = b.lowerName.startsWith(needle) ? 0 : 1;
           return aPrefix - bPrefix || a.name.localeCompare(b.name);
         }).slice(0, limit);
         const items2 = matched.map((c) => ({

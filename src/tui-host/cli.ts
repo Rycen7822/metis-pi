@@ -579,17 +579,18 @@ async function loadPromptImages(req: TurnPromptPayload): Promise<PiImageContent[
 	const extra = req as TurnPromptPayload & { attachments?: AttachmentRef[] };
 	const refs = req.images ?? extra.attachments;
 	if (!Array.isArray(refs) || refs.length === 0) return undefined;
-	const images: PiImageContent[] = [];
-	for (const ref of refs) {
-		if (!ref?.path) continue;
-		const bytes = await readFile(ref.path);
-		images.push({
-			type: "image",
-			data: bytes.toString("base64"),
-			mimeType: ref.mimeType || "image/png",
-		});
-	}
-	return images.length > 0 ? images : undefined;
+	const validRefs = refs.filter((ref): ref is AttachmentRef & { path: string } => Boolean(ref?.path));
+	if (validRefs.length === 0) return undefined;
+	return Promise.all(
+		validRefs.map(async (ref): Promise<PiImageContent> => {
+			const bytes = await readFile(ref.path);
+			return {
+				type: "image",
+				data: bytes.toString("base64"),
+				mimeType: ref.mimeType || "image/png",
+			};
+		}),
+	);
 }
 
 function extractOpParams(payload: unknown): Record<string, unknown> {
@@ -696,9 +697,86 @@ export function adaptRuntimeToAdapter(
 	const pendingClientPrompts: Array<{ liveId: string; text: string }> = [];
 	const sessionPathById = new Map<string, string>();
 	const cachedSessionLists = new Map<string, { expiresAt: number; sessions: readonly PiSessionInfoLike[] }>();
+	type SlashCommandEntry = {
+		name: string;
+		lowerName: string;
+		description?: string;
+		getArgumentCompletions?: PiRegisteredCommandLike["getArgumentCompletions"];
+	};
+	let cachedSlashCommands:
+		| {
+				session: PiAgentSessionLike;
+				extRunner: PiAgentSessionLike["extensionRunner"];
+				templates: PiAgentSessionLike["promptTemplates"];
+				resourceLoader: PiAgentSessionLike["resourceLoader"];
+				commands: Map<string, SlashCommandEntry>;
+				list: SlashCommandEntry[];
+		  }
+		| undefined;
+	const invalidateSlashCommandCache = () => {
+		cachedSlashCommands = undefined;
+	};
+	const getSlashCommands = (session: PiAgentSessionLike) => {
+		if (
+			cachedSlashCommands &&
+			cachedSlashCommands.session === session &&
+			cachedSlashCommands.extRunner === session.extensionRunner &&
+			cachedSlashCommands.templates === session.promptTemplates &&
+			cachedSlashCommands.resourceLoader === session.resourceLoader
+		) {
+			return cachedSlashCommands;
+		}
+		const commands = new Map<string, SlashCommandEntry>();
+		for (const builtin of BUILTIN_SLASH_COMMAND_CATALOG) {
+			commands.set(builtin.name, {
+				name: builtin.name,
+				lowerName: builtin.name.toLowerCase(),
+				description: builtin.description,
+			});
+		}
+		for (const extCmd of session.extensionRunner?.getRegisteredCommands?.() ?? []) {
+			const name = extCmd.invocationName || extCmd.name;
+			if (!name) continue;
+			commands.set(name, {
+				name,
+				lowerName: name.toLowerCase(),
+				...(extCmd.description ? { description: extCmd.description } : {}),
+				...(extCmd.getArgumentCompletions ? { getArgumentCompletions: extCmd.getArgumentCompletions } : {}),
+			});
+		}
+		for (const tpl of session.promptTemplates ?? []) {
+			if (tpl.name && !commands.has(tpl.name)) {
+				commands.set(tpl.name, {
+					name: tpl.name,
+					lowerName: tpl.name.toLowerCase(),
+					...(tpl.description ? { description: tpl.description } : {}),
+				});
+			}
+		}
+		for (const skill of session.resourceLoader?.getSkills?.().skills ?? []) {
+			const name = `skill:${skill.name}`;
+			if (skill.name && !commands.has(name)) {
+				commands.set(name, {
+					name,
+					lowerName: name.toLowerCase(),
+					...(skill.description ? { description: skill.description } : {}),
+				});
+			}
+		}
+		cachedSlashCommands = {
+			session,
+			extRunner: session.extensionRunner,
+			templates: session.promptTemplates,
+			resourceLoader: session.resourceLoader,
+			commands,
+			list: [...commands.values()],
+		};
+		return cachedSlashCommands;
+	};
 	const invalidateSessionListCache = () => {
 		cachedSessionLists.clear();
 		pendingClientPrompts.length = 0;
+		invalidateSlashCommandCache();
 	};
 	const extractUserText = (message: { content?: unknown }): string => {
 		if (typeof message.content === "string") return message.content;
@@ -1079,6 +1157,7 @@ export function adaptRuntimeToAdapter(
 		async bindExtensions(uiContext, mode) {
 			boundUiContext = uiContext;
 			runtime.setRebindSession?.(async (nextSession) => {
+				invalidateSlashCommandCache();
 				await ensureBound(nextSession, uiContext, mode, uiContext.capabilities);
 			});
 			await ensureBound(currentSession(), uiContext, mode, uiContext.capabilities);
@@ -1432,13 +1511,19 @@ export function adaptRuntimeToAdapter(
 						options.persistProjectTrust?.(cwd, trusted);
 					}
 					await session.reload?.();
+					invalidateSlashCommandCache();
 					const currentTrusted = Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? trusted);
 					return { cwd, trusted: currentTrusted };
 				}
 				case "session.reload":
 					if (!session.reload) throw new UnsupportedControlOpError(type);
 					lastScopedSnapshot = undefined;
-					await session.reload();
+					invalidateSlashCommandCache();
+					try {
+						await session.reload();
+					} finally {
+						invalidateSlashCommandCache();
+					}
 					return { reloaded: true };
 				case "session.set_name":
 					if (typeof params.name !== "string") throw new UnsupportedControlOpError(type);
@@ -1534,42 +1619,16 @@ export function adaptRuntimeToAdapter(
 			if (!beforeCursor.startsWith("/")) return empty();
 
 			const session = currentSession();
-			const commands = new Map<
-				string,
-				{ name: string; description?: string; getArgumentCompletions?: PiRegisteredCommandLike["getArgumentCompletions"] }
-			>();
-			for (const builtin of BUILTIN_SLASH_COMMAND_CATALOG) {
-				commands.set(builtin.name, { name: builtin.name, description: builtin.description });
-			}
-			for (const extCmd of session.extensionRunner?.getRegisteredCommands?.() ?? []) {
-				const name = extCmd.invocationName || extCmd.name;
-				if (!name) continue;
-				commands.set(name, {
-					name,
-					...(extCmd.description ? { description: extCmd.description } : {}),
-					...(extCmd.getArgumentCompletions ? { getArgumentCompletions: extCmd.getArgumentCompletions } : {}),
-				});
-			}
-			for (const tpl of session.promptTemplates ?? []) {
-				if (tpl.name && !commands.has(tpl.name)) {
-					commands.set(tpl.name, { name: tpl.name, ...(tpl.description ? { description: tpl.description } : {}) });
-				}
-			}
-			for (const skill of session.resourceLoader?.getSkills?.().skills ?? []) {
-				const name = `skill:${skill.name}`;
-				if (skill.name && !commands.has(name)) {
-					commands.set(name, { name, ...(skill.description ? { description: skill.description } : {}) });
-				}
-			}
+			const { commands, list } = getSlashCommands(session);
 
 			const wsIdx = beforeCursor.search(/\s/);
 			if (wsIdx === -1) {
 				const needle = beforeCursor.slice(1).toLowerCase();
-				const matched = [...commands.values()]
-					.filter((c) => needle.length === 0 || c.name.toLowerCase().includes(needle))
+				const matched = list
+					.filter((c) => needle.length === 0 || c.lowerName.includes(needle))
 					.sort((a, b) => {
-						const aPrefix = a.name.toLowerCase().startsWith(needle) ? 0 : 1;
-						const bPrefix = b.name.toLowerCase().startsWith(needle) ? 0 : 1;
+						const aPrefix = a.lowerName.startsWith(needle) ? 0 : 1;
+						const bPrefix = b.lowerName.startsWith(needle) ? 0 : 1;
 						return aPrefix - bPrefix || a.name.localeCompare(b.name);
 					})
 					.slice(0, limit);

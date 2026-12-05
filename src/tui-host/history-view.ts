@@ -145,6 +145,79 @@ export function isChatVisibleMetadata(
 	}
 }
 
+function jsonStringUtf8Bytes(text: string): number {
+	const len = text.length;
+	let i = 0;
+	while (i < len) {
+		const c = text.charCodeAt(i);
+		if (c < 0x20 || c > 0x7f || c === 0x22 || c === 0x5c) break;
+		i++;
+	}
+	if (i === len) return len + 2;
+	let bytes = i + 2;
+	for (; i < len; i++) {
+		const c = text.charCodeAt(i);
+		if (c >= 0x20 && c <= 0x7f && c !== 0x22 && c !== 0x5c) {
+			bytes += 1;
+		} else if (c < 0x20) {
+			bytes += c === 0x08 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d ? 2 : 6;
+		} else if (c === 0x22 || c === 0x5c) {
+			bytes += 2;
+		} else if (c <= 0x7ff) {
+			bytes += 2;
+		} else if (c >= 0xd800 && c <= 0xdbff) {
+			if (i + 1 < len) {
+				const next = text.charCodeAt(i + 1);
+				if (next >= 0xdc00 && next <= 0xdfff) {
+					bytes += 4;
+					i++;
+					continue;
+				}
+			}
+			bytes += 3;
+		} else {
+			bytes += 3;
+		}
+	}
+	return bytes;
+}
+
+function estimateJsonUtf8Bytes(value: unknown, depth = 0): number {
+	if (value === null || value === undefined) return 4;
+	const t = typeof value;
+	if (t === "string") return jsonStringUtf8Bytes(value as string);
+	if (t === "boolean") return value ? 4 : 5;
+	if (t === "number") return Number.isFinite(value as number) ? String(value).length : 4;
+	if (t !== "object") return 4;
+	if (depth > 48 || typeof (value as { toJSON?: unknown }).toJSON === "function") {
+		return Buffer.byteLength(JSON.stringify(value) ?? "null", "utf8");
+	}
+	if (Array.isArray(value)) {
+		let total = 2;
+		for (let i = 0; i < value.length; i++) {
+			if (i > 0) total += 1;
+			const item = value[i];
+			if (item === undefined || typeof item === "function" || typeof item === "symbol") {
+				total += 4;
+			} else {
+				total += estimateJsonUtf8Bytes(item, depth + 1);
+			}
+		}
+		return total;
+	}
+	const rec = value as Record<string, unknown>;
+	let total = 2;
+	let count = 0;
+	for (const key of Object.keys(rec)) {
+		const item = rec[key];
+		if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;
+		if (count > 0) total += 1;
+		total += jsonStringUtf8Bytes(key) + 1 + estimateJsonUtf8Bytes(item, depth + 1);
+		count++;
+	}
+	return total;
+}
+
 function estimateUtf8Bytes(value: unknown): number {
 	return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
@@ -322,6 +395,16 @@ export class HistoryViewService {
 	private storeGeneration = 1;
 	private branchViewEpoch = 1;
 	private projectionRev = 1;
+	private treeIndex:
+		| {
+				sessionId: string;
+				storeGeneration: number;
+				indexedCount: number;
+				firstId: string | undefined;
+				lastId: string | undefined;
+				childrenByParent: Map<string | null, HistoryEntryMetadata[]>;
+		  }
+		| undefined;
 
 	constructor(source: HistorySessionSource, options: HistoryViewOptions) {
 		this.source = source;
@@ -339,11 +422,13 @@ export class HistoryViewService {
 		this.storeGeneration++;
 		this.branchViewEpoch++;
 		this.projectionRev++;
+		this.treeIndex = undefined;
 		return this.currentSnapshotKey("chat");
 	}
 
 	bumpStoreGeneration(): void {
 		this.storeGeneration++;
+		this.treeIndex = undefined;
 	}
 
 	bumpBranchViewEpoch(): void {
@@ -422,16 +507,29 @@ export class HistoryViewService {
 				rawBytes,
 				bodyRef: { entryId: meta.id, totalBytes: rawBytes },
 			};
-			return { item, itemBytes: estimateUtf8Bytes(item) };
+			return { item, itemBytes: estimateJsonUtf8Bytes(item) };
 		}
 
 		const fullEntry = this.source.getEntryForScan(meta.id);
-		const measuredBytes = rawBytes ?? estimateUtf8Bytes(fullEntry);
+		let measuredBytes: number;
+		let fullEntryJsonBytes: number | undefined;
+		if (rawBytes !== undefined) {
+			measuredBytes = rawBytes;
+		} else {
+			const est = estimateJsonUtf8Bytes(fullEntry);
+			if (Math.abs(est - this.maxInlineEntryBytes) <= 1024) {
+				fullEntryJsonBytes = estimateUtf8Bytes(fullEntry);
+				measuredBytes = fullEntryJsonBytes;
+			} else {
+				fullEntryJsonBytes = est;
+				measuredBytes = est;
+			}
+		}
 		const preview = extractEntryPreview(fullEntry, this.maxPreviewChars);
 		const oversized = measuredBytes > this.maxInlineEntryBytes;
 		const includeFullBody = !oversized;
 
-		const item: HistoryItem = {
+		const itemBase: HistoryItem = {
 			entryId: meta.id,
 			parentId: meta.parentId,
 			entryType: meta.type,
@@ -448,9 +546,14 @@ export class HistoryViewService {
 			...(!includeFullBody || preview.truncated
 				? { bodyRef: { entryId: meta.id, totalBytes: measuredBytes } }
 				: {}),
-			...(includeFullBody ? { body: fullEntry } : {}),
 		};
-		return { item, itemBytes: estimateUtf8Bytes(item) };
+		const baseBytes = estimateJsonUtf8Bytes(itemBase);
+		if (!includeFullBody || fullEntry === undefined) {
+			return { item: itemBase, itemBytes: baseBytes };
+		}
+		const bodyBytes = fullEntryJsonBytes ?? estimateJsonUtf8Bytes(fullEntry);
+		const item: HistoryItem = { ...itemBase, body: fullEntry };
+		return { item, itemBytes: baseBytes + 8 + bodyBytes };
 	}
 
 	private buildPage(
@@ -655,20 +758,64 @@ export class HistoryViewService {
 		};
 	}
 
+	private getTreeChildrenIndex(): Map<string | null, HistoryEntryMetadata[]> {
+		const all = this.source.getEntriesMetadata();
+		const sessionId = this.source.getSessionId();
+		const storeGeneration = this.effectiveStoreGeneration();
+		const idx = this.treeIndex;
+		if (
+			idx !== undefined &&
+			idx.sessionId === sessionId &&
+			idx.storeGeneration === storeGeneration &&
+			idx.indexedCount <= all.length &&
+			(idx.indexedCount === 0 ||
+				(all[0]?.id === idx.firstId && all[idx.indexedCount - 1]?.id === idx.lastId))
+		) {
+			if (idx.indexedCount < all.length) {
+				for (let i = idx.indexedCount; i < all.length; i++) {
+					const entry = all[i]!;
+					let list = idx.childrenByParent.get(entry.parentId);
+					if (!list) {
+						list = [];
+						idx.childrenByParent.set(entry.parentId, list);
+					}
+					list.push(entry);
+				}
+				idx.indexedCount = all.length;
+				idx.firstId = all[0]?.id;
+				idx.lastId = all[all.length - 1]?.id;
+			}
+			return idx.childrenByParent;
+		}
+
+		const childrenByParent = new Map<string | null, HistoryEntryMetadata[]>();
+		for (let i = 0; i < all.length; i++) {
+			const entry = all[i]!;
+			let list = childrenByParent.get(entry.parentId);
+			if (!list) {
+				list = [];
+				childrenByParent.set(entry.parentId, list);
+			}
+			list.push(entry);
+		}
+		this.treeIndex = {
+			sessionId,
+			storeGeneration,
+			indexedCount: all.length,
+			firstId: all[0]?.id,
+			lastId: all[all.length - 1]?.id,
+			childrenByParent,
+		};
+		return childrenByParent;
+	}
+
 	readTreeChildren(req: TreeChildrenRequestPayload): TreeChildrenResultPayload {
 		if (!this.isSnapshotValid(req.snapshot)) {
 			throw new Error("SnapshotKey is stale; re-open tree view");
 		}
-		const all = this.source.getEntriesMetadata();
-		const childCounts = new Map<string, number>();
-		const matching: HistoryEntryMetadata[] = [];
+		const childrenByParent = this.getTreeChildrenIndex();
 		const targetParent = req.parentId ?? null;
-		for (const entry of all) {
-			if (entry.parentId !== null) {
-				childCounts.set(entry.parentId, (childCounts.get(entry.parentId) ?? 0) + 1);
-			}
-			if (entry.parentId === targetParent) matching.push(entry);
-		}
+		const matching = childrenByParent.get(targetParent) ?? [];
 		const startOffset = req.cursor ? Math.max(0, Number(req.cursor) || 0) : 0;
 		const limit = Math.min(Math.max(1, req.maxItems || DEFAULT_MAX_PAGE_ITEMS), DEFAULT_MAX_PAGE_ITEMS);
 		const slice = matching.slice(startOffset, startOffset + limit);
@@ -687,7 +834,7 @@ export class HistoryViewService {
 				timestamp: meta.timestamp,
 				...(label ? { label } : {}),
 				...(preview ? { preview } : {}),
-				childCount: childCounts.get(meta.id) ?? 0,
+				childCount: childrenByParent.get(meta.id)?.length ?? 0,
 			};
 		});
 		const nextOffset = startOffset + slice.length;

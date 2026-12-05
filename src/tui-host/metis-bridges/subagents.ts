@@ -49,10 +49,28 @@ function summarizeMessageBody(msg: Record<string, unknown>): string {
 	return parts.join("\n");
 }
 
-function clampInspectionEntry(entry: unknown, maxBytes: number): { value: unknown; bytes: number; truncated: boolean } {
+interface ClampedInspectionEntry {
+	value: unknown;
+	bytes: number;
+	truncated: boolean;
+}
+
+const clampedInspectionCache = new WeakMap<object, ClampedInspectionEntry>();
+
+function clampInspectionEntry(entry: unknown, maxBytes: number): ClampedInspectionEntry {
+	const useCache = maxBytes === MAX_SINGLE_ENTRY_BYTES && entry !== null && typeof entry === "object";
+	if (useCache) {
+		const cached = clampedInspectionCache.get(entry);
+		if (cached !== undefined) return cached;
+	}
+
 	const rawJson = JSON.stringify(entry) ?? "null";
 	const rawBytes = Buffer.byteLength(rawJson, "utf8");
-	if (rawBytes <= maxBytes) return { value: entry, bytes: rawBytes, truncated: false };
+	if (rawBytes <= maxBytes) {
+		const res: ClampedInspectionEntry = { value: entry, bytes: rawBytes, truncated: false };
+		if (useCache) clampedInspectionCache.set(entry, res);
+		return res;
+	}
 
 	const textBudget = Math.max(256, Math.floor(maxBytes / 2));
 	let candidate: unknown;
@@ -97,7 +115,14 @@ function clampInspectionEntry(entry: unknown, maxBytes: number): { value: unknow
 		candidate = { text: `${truncateUtf8(rawJson, Math.max(128, Math.floor(maxBytes / 4)))} …(truncated)` };
 		clampedBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
 	}
-	return { value: candidate, bytes: clampedBytes, truncated: true };
+	const res: ClampedInspectionEntry = { value: candidate, bytes: clampedBytes, truncated: true };
+	if (useCache) {
+		clampedInspectionCache.set(entry, res);
+		if (candidate !== null && typeof candidate === "object") {
+			clampedInspectionCache.set(candidate, res);
+		}
+	}
+	return res;
 }
 
 function boundInspectionEntries(entries: readonly unknown[]): { entries: unknown[]; truncated: boolean } {

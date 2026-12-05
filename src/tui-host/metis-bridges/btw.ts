@@ -25,21 +25,34 @@ function truncateUtf8ForView(text: string, maxBytes: number): string {
 	return `${text.slice(0, end)}${suffix}`;
 }
 
+interface ClampedBtwEntry {
+	bounded: BtwThreadItem;
+	itemBytes: number;
+}
+
+const clampedBtwCache = new WeakMap<BtwThreadItem, ClampedBtwEntry>();
+
 function boundThreadForView(items: readonly BtwThreadItem[]): BtwThreadItem[] {
 	const recent = items.slice(-MAX_BTW_THREAD_ITEMS);
 	const out: BtwThreadItem[] = [];
 	let usedBytes = 0;
 	for (let i = recent.length - 1; i >= 0; i--) {
 		const src = recent[i]!;
-		const bounded: BtwThreadItem = {
-			...src,
-			question: truncateUtf8ForView(src.question, MAX_BTW_VIEW_ITEM_TEXT_BYTES),
-			answer: truncateUtf8ForView(src.answer, MAX_BTW_VIEW_ITEM_TEXT_BYTES),
-		};
-		const itemBytes = Buffer.byteLength(JSON.stringify(bounded), "utf8") + 2;
-		if (out.length > 0 && usedBytes + itemBytes > MAX_BTW_VIEW_THREAD_BYTES) break;
-		out.push(bounded);
-		usedBytes += itemBytes;
+		let cached = clampedBtwCache.get(src);
+		if (cached === undefined) {
+			const question = truncateUtf8ForView(src.question, MAX_BTW_VIEW_ITEM_TEXT_BYTES);
+			const answer = truncateUtf8ForView(src.answer, MAX_BTW_VIEW_ITEM_TEXT_BYTES);
+			const bounded: BtwThreadItem =
+				question === src.question && answer === src.answer
+					? src
+					: { ...src, question, answer };
+			const itemBytes = Buffer.byteLength(JSON.stringify(bounded), "utf8") + 2;
+			cached = { bounded, itemBytes };
+			clampedBtwCache.set(src, cached);
+		}
+		if (out.length > 0 && usedBytes + cached.itemBytes > MAX_BTW_VIEW_THREAD_BYTES) break;
+		out.push(cached.bounded);
+		usedBytes += cached.itemBytes;
 	}
 	out.reverse();
 	return out;
