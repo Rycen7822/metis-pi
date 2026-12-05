@@ -55,6 +55,7 @@ fn ready_app() -> AppState {
             has_model: true,
             needs_login: false,
             project_trusted: true,
+            cwd: None,
             diagnostics: Vec::new(),
         }),
     ));
@@ -1825,6 +1826,7 @@ fn needs_login_starts_real_host_auth_transaction_and_never_fakes_success() {
             has_model: false,
             needs_login: true,
             project_trusted: true,
+            cwd: None,
             diagnostics: vec![],
         }),
     ));
@@ -1940,6 +1942,7 @@ fn scrolling_back_to_evicted_history_entry_rehydrates_via_body_part_and_renders_
             has_model: true,
             needs_login: false,
             project_trusted: true,
+            cwd: None,
             diagnostics: vec![],
         }),
     ));
@@ -2098,6 +2101,7 @@ fn rehydration_preserves_user_link_tool_status_and_drains_visible_viewport_in_on
             has_model: true,
             needs_login: false,
             project_trusted: true,
+            cwd: None,
             diagnostics: vec![],
         }),
     ));
@@ -3656,4 +3660,145 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
     assert!(fetched.contains("Readable output"), "projected readable text");
     assert!(fetched.contains("output truncated"), "includes truncation notice");
     assert!(!fetched.contains("\"type\":\"message\""), "must not leak raw JSONL metadata");
+
+    let mut app3 = ready_app();
+    app3.composer.set_text("/session".into());
+    let sess_cmds = app3.handle_key_sequence("\r", ctx, now + Duration::from_millis(100));
+    assert_eq!(sess_cmds.len(), 1, "/session must issue a single session.stats scan");
+    let stats_req = sess_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::SessionStats(_)) => e.id.clone(),
+            _ => None,
+        })
+        .expect("SessionStats emitted");
+    let _ = app3.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(30),
+        Message::Response(ResponsePayload {
+            request_id: stats_req,
+            ok: true,
+            result: Some(json!({
+                "userMessages": 3,
+                "assistantMessages": 3,
+                "toolCalls": 5,
+                "totalMessages": 11,
+                "tokens": { "input": 12000, "output": 2400, "cacheRead": 8000, "cacheWrite": 1000, "total": 23400 },
+                "cost": 0.145,
+                "contextUsage": { "tokens": 15000, "contextWindow": 200000, "percent": 7.5 }
+            })),
+            error: None,
+        }),
+    ));
+    if let Some(ActiveSelector::SessionStats(modal)) = &app3.modals.selector {
+        assert_eq!(modal.data.turns, 3);
+        assert_eq!(modal.data.messages, 11);
+        assert_eq!(modal.data.tool_calls, 5);
+        assert_eq!(modal.data.input_tokens, 12_000);
+        assert_eq!(modal.data.output_tokens, 2_400);
+        assert_eq!(modal.data.cache_read_tokens, 8_000);
+        assert_eq!(modal.data.cache_write_tokens, 1_000);
+        assert!((modal.data.total_cost_usd - 0.145).abs() < 1e-6);
+        assert!(modal.data.cache_hit_pct.is_some());
+    } else {
+        panic!("expected SessionStats modal open");
+    }
+    assert_eq!(
+        app3.store.footer_snapshot.context_usage.as_ref().and_then(|c| c.tokens),
+        Some(15_000)
+    );
+
+    let mut app4 = AppState::new("/launch/dir".into(), false);
+    let _ = app4.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(1),
+        Message::HostReady(HostReadyPayload {
+            snapshot: sample_snapshot(),
+            has_model: true,
+            needs_login: false,
+            project_trusted: true,
+            cwd: Some("/resumed/session/dir".into()),
+            diagnostics: Vec::new(),
+        }),
+    ));
+    assert_eq!(app4.cwd_display, "/resumed/session/dir");
+
+    app4.composer.set_text("first prompt".into());
+    let c1 = app4.handle_key_sequence("\r", ctx, now + Duration::from_millis(120));
+    let id1 = c1
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::TurnPrompt(_)) => e.id.clone(),
+            _ => None,
+        })
+        .expect("first TurnPrompt");
+    app4.composer.set_text("second prompt".into());
+    let c2 = app4.handle_key_sequence("\r", ctx, now + Duration::from_millis(125));
+    let id2 = c2
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::TurnPrompt(_)) => e.id.clone(),
+            _ => None,
+        })
+        .expect("second TurnPrompt");
+    let _ = app4.handle_host_envelope(WireEnvelope::control(
+        Some(id1),
+        Some(2),
+        Message::TurnAck(metis_tui_protocol::TurnAckPayload {
+            disposition: metis_tui_protocol::TurnDisposition::Started,
+            run_id: Some("r-1".into()),
+            error: None,
+        }),
+    ));
+    let _ = app4.handle_host_envelope(WireEnvelope::control(
+        Some(id2),
+        Some(3),
+        Message::TurnAck(metis_tui_protocol::TurnAckPayload {
+            disposition: metis_tui_protocol::TurnDisposition::Queued,
+            run_id: Some("r-1".into()),
+            error: None,
+        }),
+    ));
+    assert!(app4.store.doc.entries().iter().any(|e| e
+        .hydrated
+        .as_ref()
+        .is_some_and(|h| h.blocks.iter().any(|b| b.text == "first prompt"))));
+
+    let mut btw_store = metis_tui_app::store::AppStore::default();
+    let _ = btw_store.reduce_envelope(WireEnvelope::control(
+        None,
+        Some(1),
+        Message::RunStarted(metis_tui_protocol::RunStartedPayload {
+            run_id: "btw-stream-42".into(),
+            session_id: "s1".into(),
+            stream_kind: metis_tui_protocol::StreamKind::Btw,
+        }),
+    ));
+    let _ = btw_store.reduce_envelope(WireEnvelope::control(
+        None,
+        Some(2),
+        Message::RunSettled(metis_tui_protocol::RunSettledPayload {
+            run_id: "btw-stream-42".into(),
+            aborted: false,
+            will_retry: false,
+            turn_count: 1,
+            message_count: 1,
+            tool_result_count: 0,
+            stop_reason: Some("stop".into()),
+            error: None,
+        }),
+    ));
+    let late_fx = btw_store.reduce_envelope(WireEnvelope::data(
+        None,
+        Some(3),
+        Message::BlockDelta(metis_tui_protocol::BlockDeltaPayload {
+            run_id: "btw-stream-42".into(),
+            live_id: "btw-stream-42:msg".into(),
+            part_id: "0".into(),
+            block_kind: "text".into(),
+            offset: 0,
+            delta: "late duplicate".into(),
+        }),
+    ));
+    assert!(late_fx.is_empty(), "late BTW deltas after run.settled must be ignored");
 }

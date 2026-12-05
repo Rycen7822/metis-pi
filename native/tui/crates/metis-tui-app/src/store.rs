@@ -348,6 +348,10 @@ impl AppStore {
                     needs_login: p.needs_login,
                     project_trusted: p.project_trusted,
                 };
+                if let Some(cwd) = p.cwd {
+                    self.set_cwd(&cwd, None);
+                    effects.push(StoreEffect::SessionCwdChanged(cwd));
+                }
                 effects.push(StoreEffect::RequestHistoryOpen {
                     view_kind: HistoryViewKind::Chat,
                 });
@@ -418,7 +422,10 @@ impl AppStore {
             }
             Message::BlockDelta(p) => {
                 if self.is_btw_run(&p.run_id) {
-                    if p.block_kind != "thinking" && !p.delta.is_empty() {
+                    if !self.settled_runs.iter().any(|id| id == &p.run_id)
+                        && p.block_kind != "thinking"
+                        && !p.delta.is_empty()
+                    {
                         effects.push(StoreEffect::BtwStreamUpdate {
                             delta: Some(p.delta),
                             status: None,
@@ -452,11 +459,13 @@ impl AppStore {
             }
             Message::ToolStarted(p) => {
                 if self.is_btw_run(&p.run_id) {
-                    effects.push(StoreEffect::BtwStreamUpdate {
-                        delta: None,
-                        status: Some(format!("Running tool: {}...", p.tool_name)),
-                        clear: false,
-                    });
+                    if !self.settled_runs.iter().any(|id| id == &p.run_id) {
+                        effects.push(StoreEffect::BtwStreamUpdate {
+                            delta: None,
+                            status: Some(format!("Running tool: {}...", p.tool_name)),
+                            clear: false,
+                        });
+                    }
                     return effects;
                 }
                 if !self.active_tools.iter().any(|t| t == &p.tool_name) {
@@ -866,6 +875,7 @@ mod tests {
                 has_model: false,
                 needs_login: true,
                 project_trusted: true,
+                cwd: None,
                 diagnostics: Vec::new(),
             }),
         ));
@@ -1017,6 +1027,7 @@ mod tests {
                 has_model: true,
                 needs_login: false,
                 project_trusted: true,
+                cwd: None,
                 diagnostics: Vec::new(),
             }),
         ));
@@ -1059,6 +1070,7 @@ mod tests {
                 has_model: true,
                 needs_login: false,
                 project_trusted: true,
+                cwd: None,
                 diagnostics: Vec::new(),
             }),
         ));

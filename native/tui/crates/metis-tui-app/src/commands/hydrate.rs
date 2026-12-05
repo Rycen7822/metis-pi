@@ -3,9 +3,9 @@ use metis_tui_protocol::{
     TreeChildrenResultPayload,
 };
 use metis_tui_widgets::{
-    AuthLoginModal, CacheWasteBreakdown, CredentialChoice, LogoutSelector, ModelChoice,
-    ModelSelector, ResumeSelector, ResumeSessionItem, ScopedModelEntry, ScopedModelsSelector,
-    SettingItem, SettingKind, SettingsSelector, TreeNode,
+    AuthLoginModal, CredentialChoice, LogoutSelector, ModelChoice, ModelSelector, ResumeSelector,
+    ResumeSessionItem, ScopedModelEntry, ScopedModelsSelector, SettingItem, SettingKind,
+    SettingsSelector, TreeNode,
 };
 use serde_json::{Value, json};
 
@@ -152,16 +152,6 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
         }
         PendingControlOp::SessionStats => {
             apply_session_stats_response(app, &result);
-        }
-        PendingControlOp::SessionContextUsage => {
-            let tokens = u64_field(&result, &["tokens", "usedTokens", "used"]);
-            let window = u64_field(&result, &["contextWindow", "context_window", "limit"]).unwrap_or(200_000);
-            let pct = f64_field(&result, &["percent"])
-                .or_else(|| tokens.map(|t| (t as f64) * 100.0 / (window.max(1) as f64)));
-            app.store.set_context_usage(tokens, window, pct);
-        }
-        PendingControlOp::SessionCacheWaste => {
-            apply_cache_waste_response(app, &result);
         }
         PendingControlOp::Bash { entry_id } => {
             let output = str_field(&result, &["output", "stdout", "text"]).unwrap_or_default();
@@ -564,12 +554,38 @@ fn parse_auth_login_modal(provider: &str, v: &Value) -> Option<AuthLoginModal> {
 }
 
 fn apply_session_stats_response(app: &mut AppState, v: &Value) {
-    let input = u64_field(v, &["inputTokens", "input_tokens"]).unwrap_or(0);
-    let output = u64_field(v, &["outputTokens", "output_tokens"]).unwrap_or(0);
-    let cache_read = u64_field(v, &["cacheReadTokens", "cache_read_tokens"]).unwrap_or(0);
-    let cache_write = u64_field(v, &["cacheWriteTokens", "cache_write_tokens"]).unwrap_or(0);
-    let hit_pct = f64_field(v, &["cacheHitPct", "cache_hit_pct"]);
-    let cost = f64_field(v, &["totalCostUsd", "costUsd", "total_cost_usd"]);
+    let tokens_obj = v.get("tokens").filter(|t| t.is_object());
+    let input = tokens_obj
+        .and_then(|t| u64_field(t, &["input"]))
+        .or_else(|| u64_field(v, &["inputTokens", "input_tokens"]))
+        .unwrap_or(0);
+    let output = tokens_obj
+        .and_then(|t| u64_field(t, &["output"]))
+        .or_else(|| u64_field(v, &["outputTokens", "output_tokens"]))
+        .unwrap_or(0);
+    let cache_read = tokens_obj
+        .and_then(|t| u64_field(t, &["cacheRead", "cache_read"]))
+        .or_else(|| u64_field(v, &["cacheReadTokens", "cache_read_tokens"]))
+        .unwrap_or(0);
+    let cache_write = tokens_obj
+        .and_then(|t| u64_field(t, &["cacheWrite", "cache_write"]))
+        .or_else(|| u64_field(v, &["cacheWriteTokens", "cache_write_tokens"]))
+        .unwrap_or(0);
+    let hit_pct = f64_field(v, &["cacheHitPct", "cache_hit_pct"]).or_else(|| {
+        let denom = input.saturating_add(cache_read).saturating_add(cache_write);
+        (cache_read > 0 && denom > 0).then(|| (cache_read as f64) * 100.0 / (denom as f64))
+    });
+    let cost = f64_field(v, &["cost", "totalCostUsd", "costUsd", "total_cost_usd"]);
+
+    if let Some(ctx) = v.get("contextUsage").filter(|c| c.is_object()) {
+        let used = u64_field(ctx, &["tokens", "usedTokens", "used"]);
+        let window = u64_field(ctx, &["contextWindow", "context_window", "limit"]).unwrap_or(0);
+        let pct = f64_field(ctx, &["percent"])
+            .or_else(|| used.filter(|_| window > 0).map(|t| (t as f64) * 100.0 / (window as f64)));
+        if window > 0 {
+            app.store.set_context_usage(used, window, pct);
+        }
+    }
 
     app.store.footer_snapshot.session_input_tokens = input;
     app.store.footer_snapshot.session_output_tokens = output;
@@ -581,9 +597,12 @@ fn apply_session_stats_response(app: &mut AppState, v: &Value) {
     }
 
     if let Some(ActiveSelector::SessionStats(modal)) = &mut app.modals.selector {
-        modal.data.turns = u64_field(v, &["turns", "turnCount"]).unwrap_or(modal.data.turns as u64) as u32;
-        modal.data.messages = u64_field(v, &["messages", "messageCount"]).unwrap_or(modal.data.messages as u64) as u32;
-        modal.data.tool_calls = u64_field(v, &["toolCalls", "tool_calls"]).unwrap_or(modal.data.tool_calls as u64) as u32;
+        modal.data.turns = u64_field(v, &["turns", "turnCount", "userMessages", "assistantMessages"])
+            .unwrap_or(modal.data.turns as u64) as u32;
+        modal.data.messages = u64_field(v, &["messages", "messageCount", "totalMessages"])
+            .unwrap_or(modal.data.messages as u64) as u32;
+        modal.data.tool_calls =
+            u64_field(v, &["toolCalls", "tool_calls"]).unwrap_or(modal.data.tool_calls as u64) as u32;
         modal.data.input_tokens = input;
         modal.data.output_tokens = output;
         modal.data.cache_read_tokens = cache_read;
@@ -592,24 +611,5 @@ fn apply_session_stats_response(app: &mut AppState, v: &Value) {
         if let Some(c) = cost {
             modal.data.total_cost_usd = c;
         }
-    }
-}
-
-fn apply_cache_waste_response(app: &mut AppState, v: &Value) {
-    let Some(items) = array_field(v, &["breakdown", "items"]) else {
-        return;
-    };
-    let waste: Vec<CacheWasteBreakdown> = items
-        .iter()
-        .filter_map(|item| {
-            Some(CacheWasteBreakdown {
-                reason: str_field(item, &["reason", "kind", "label"])?,
-                wasted_tokens: u64_field(item, &["wastedTokens", "wasted_tokens", "tokens"])?,
-                occurrences: u64_field(item, &["occurrences", "count"]).unwrap_or(1) as u32,
-            })
-        })
-        .collect();
-    if let Some(ActiveSelector::SessionStats(modal)) = &mut app.modals.selector {
-        modal.data.cache_waste = waste;
     }
 }

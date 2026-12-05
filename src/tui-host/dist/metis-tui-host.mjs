@@ -1812,11 +1812,13 @@ var NativeHostServer = class {
       }
       await this.bindSession(session);
       const snapshot = this.historyView.currentSnapshotKey("chat");
+      const cwd = session.sessionManager.getCwd?.();
       this.emit("control", "host.ready", {
         snapshot,
         hasModel: session.hasModel,
         needsLogin: !session.hasModel,
         projectTrusted: session.projectTrusted,
+        ...cwd ? { cwd } : {},
         diagnostics: session.diagnostics ?? []
       });
       if (!this.disposed) {
@@ -3845,16 +3847,12 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
           return session.getSessionStats();
         case "session.context_usage": {
-          const usage = session.getContextUsage?.() ?? session.getSessionStats?.()?.contextUsage;
+          const usage = session.getContextUsage?.();
           if (usage && typeof usage === "object") return usage;
           return { tokens: 0, contextWindow: 0, percent: 0 };
         }
-        case "session.cache_waste": {
-          const stats = session.getSessionStats?.();
-          if (stats?.cacheWaste && typeof stats.cacheWaste === "object") return stats.cacheWaste;
-          if (Array.isArray(stats?.breakdown)) return { breakdown: stats.breakdown };
-          return { breakdown: [] };
-        }
+        case "session.cache_waste":
+          return { breakdown: [], supported: false };
         case "session.export_html": {
           if (!session.exportToHtml) throw new UnsupportedControlOpError(type);
           const outPath = typeof params.path === "string" && params.path.trim() ? params.path.trim() : void 0;

@@ -1389,20 +1389,12 @@ export function adaptRuntimeToAdapter(
 					if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
 					return session.getSessionStats();
 				case "session.context_usage": {
-					const usage =
-						session.getContextUsage?.() ??
-						((session.getSessionStats?.() as { contextUsage?: unknown } | undefined)?.contextUsage as
-							| { tokens?: number; contextWindow?: number; percent?: number }
-							| undefined);
+					const usage = session.getContextUsage?.();
 					if (usage && typeof usage === "object") return usage;
 					return { tokens: 0, contextWindow: 0, percent: 0 };
 				}
-				case "session.cache_waste": {
-					const stats = session.getSessionStats?.() as { cacheWaste?: unknown; breakdown?: unknown } | undefined;
-					if (stats?.cacheWaste && typeof stats.cacheWaste === "object") return stats.cacheWaste;
-					if (Array.isArray(stats?.breakdown)) return { breakdown: stats.breakdown };
-					return { breakdown: [] };
-				}
+				case "session.cache_waste":
+					return { breakdown: [], supported: false };
 				case "session.export_html": {
 					if (!session.exportToHtml) throw new UnsupportedControlOpError(type);
 					const outPath = typeof params.path === "string" && params.path.trim() ? params.path.trim() : undefined;

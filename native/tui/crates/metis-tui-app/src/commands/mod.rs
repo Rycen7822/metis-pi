@@ -44,8 +44,6 @@ pub enum PendingControlOp {
     TrustGet,
     TrustSet,
     SessionStats,
-    SessionContextUsage,
-    SessionCacheWaste,
     Bash { entry_id: String },
     Notice(&'static str),
 }
@@ -441,26 +439,12 @@ pub fn open_session_stats(app: &mut AppState) -> Vec<AppCommand> {
         cache_waste: Vec::new(),
     };
     app.modals.selector = Some(ActiveSelector::SessionStats(SessionStatsModal::new(initial)));
-    let mut cmds = Vec::new();
-    cmds.extend(send_control_op(
+    send_control_op(
         app,
         "stats",
         Message::SessionStats(SessionOpPayload { params: json!({}) }),
         PendingControlOp::SessionStats,
-    ));
-    cmds.extend(send_control_op(
-        app,
-        "ctx",
-        Message::SessionContextUsage(SessionOpPayload { params: json!({}) }),
-        PendingControlOp::SessionContextUsage,
-    ));
-    cmds.extend(send_control_op(
-        app,
-        "cwaste",
-        Message::SessionCacheWaste(SessionOpPayload { params: json!({}) }),
-        PendingControlOp::SessionCacheWaste,
-    ));
-    cmds
+    )
 }
 
 pub fn open_changelog(app: &mut AppState) {

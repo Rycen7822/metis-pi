@@ -73,6 +73,8 @@ pub struct HostReadyPayload {
     pub has_model: bool,
     pub needs_login: bool,
     pub project_trusted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     #[serde(default)]
     pub diagnostics: Vec<DiagnosticItem>,
 }

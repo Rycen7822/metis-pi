@@ -573,11 +573,13 @@ export class NativeHostServer {
 			}
 			await this.bindSession(session);
 			const snapshot = this.historyView!.currentSnapshotKey("chat");
+			const cwd = session.sessionManager.getCwd?.();
 			this.emit("control", "host.ready", {
 				snapshot,
 				hasModel: session.hasModel,
 				needsLogin: !session.hasModel,
 				projectTrusted: session.projectTrusted,
+				...(cwd ? { cwd } : {}),
 				diagnostics: session.diagnostics ?? [],
 			});
 			if (!this.disposed) {

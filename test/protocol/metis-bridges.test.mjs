@@ -1719,7 +1719,7 @@ test("MCP extension wires native toggle handler to disable and re-enable servers
 			{
 				name: "demo-srv",
 				source: "test",
-				config: { command: "nonexistent-mcp-bin-for-test", args: [], enabled: false },
+				config: { url: "https://mcp.example.test/sse", enabled: false },
 			},
 		],
 	};
@@ -1743,6 +1743,13 @@ test("MCP extension wires native toggle handler to disable and re-enable servers
 	assert.equal(res.handled, true);
 	assert.equal(res.result.servers[0].enabled, false);
 	assert.equal(res.result.servers[0].status, "disabled");
+	const authRes = await registry.dispatchAction(
+		{ target: MCP_VIEW_ID, generation: 0, kind: "auth", payload: { server: "demo-srv", mode: "login" } },
+		new AbortController().signal,
+	);
+	assert.equal(authRes.handled, true);
+	const authNotify = await harness.nextFrame((f) => f.type === "notify" && f.payload.message.includes("pi mcp login demo-srv"));
+	assert.ok(authNotify);
 	await handlers.get("session_shutdown")?.();
 });
 

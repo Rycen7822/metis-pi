@@ -261,6 +261,7 @@ export interface HostReadyPayload {
 	hasModel: boolean;
 	needsLogin: boolean;
 	projectTrusted: boolean;
+	cwd?: string;
 	diagnostics: DiagnosticItem[];
 }
 

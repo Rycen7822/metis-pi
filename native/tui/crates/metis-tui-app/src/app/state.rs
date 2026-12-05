@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -75,7 +75,7 @@ pub struct AppState {
     last_esc_at: Option<Instant>,
     last_anim_tick: Option<Instant>,
     started_at: Instant,
-    pending_prompt: Option<(String, String, Vec<PastedImageFile>)>,
+    pending_prompts: VecDeque<(String, String, Vec<PastedImageFile>)>,
     pending_search: Option<PendingSearchQuery>,
     btw_stream_buf: String,
     btw_stream_row_count: usize,
@@ -114,7 +114,7 @@ impl AppState {
             last_esc_at: None,
             last_anim_tick: None,
             started_at: Instant::now(),
-            pending_prompt: None,
+            pending_prompts: VecDeque::new(),
             pending_search: None,
             btw_stream_buf: String::new(),
             btw_stream_row_count: 0,
@@ -470,13 +470,15 @@ impl AppState {
                     self.composer.apply_completion_result(res);
                 }
                 StoreEffect::HandleTurnAck { request_id, ack } => {
-                    let matched = match (&self.pending_prompt, request_id.as_deref()) {
-                        (Some((pending_id, _, _)), Some(rid)) => pending_id == rid,
-                        (Some(_), None) => true,
-                        (None, _) => false,
+                    let matched_entry = match request_id.as_deref() {
+                        Some(rid) => self
+                            .pending_prompts
+                            .iter()
+                            .position(|(pending_id, _, _)| pending_id == rid)
+                            .and_then(|idx| self.pending_prompts.remove(idx)),
+                        None => self.pending_prompts.pop_front(),
                     };
-                    if matched {
-                        let (req_id, submitted, attached) = self.pending_prompt.take().unwrap();
+                    if let Some((req_id, submitted, attached)) = matched_entry {
                         match ack.disposition {
                             TurnDisposition::Started | TurnDisposition::Queued | TurnDisposition::Handled => {
                                 if ack.disposition == TurnDisposition::Started
@@ -591,7 +593,7 @@ impl AppState {
     }
 
     pub fn handle_host_disconnected(&mut self, reason: String, diagnostics: String) {
-        self.pending_prompt = None;
+        self.pending_prompts.clear();
         self.pending_ops.clear();
         self.active_bash_entry_id = None;
         self.btw_stream_buf.clear();
@@ -1343,7 +1345,8 @@ impl AppState {
                     let attached_files = self.composer.attached_images().to_vec();
                     self.composer
                         .reset_after_submit_with_images(&text, attached_files.clone());
-                    self.pending_prompt = Some((req_id.clone(), text.clone(), attached_files));
+                    self.pending_prompts
+                        .push_back((req_id.clone(), text.clone(), attached_files));
                     return vec![AppCommand::control(
                         Some(req_id),
                         Message::TurnPrompt(TurnPromptPayload {

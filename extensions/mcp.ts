@@ -133,6 +133,18 @@ export default function mcp(pi: ExtensionAPI) {
         const selected = [...servers.values()].filter((s) => !serverName || s.entry.name === serverName);
         await Promise.all(selected.map((s) => s.refresh().catch(() => {})));
       },
+      authenticate: async (serverName, mode) => {
+        const actionVerb = mode === "logout" ? "sign out of" : "sign in to";
+        current?.ui.notify(
+          `Run \`pi mcp ${mode} ${serverName}\` in a terminal to ${actionVerb} ${serverName}, then press r to refresh.`,
+          "info",
+        );
+        const target = servers.get(serverName);
+        if (target && (await target.authorizationChanged().catch(() => false))) {
+          await target.discover(true).catch(() => {});
+          sync();
+        }
+      },
       toggle: async (serverName, enabled) => {
         await toggleServer(serverName, enabled);
       },
