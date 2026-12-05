@@ -123,12 +123,19 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
             Message::SessionNew(SessionOpPayload { params: json!({}) }),
             PendingControlOp::Notice("Started new session"),
         ),
-        "/fork" => send_control_op(
-            app,
-            "sfork",
-            Message::SessionFork(SessionOpPayload { params: json!({}) }),
-            PendingControlOp::Notice("Forked session"),
-        ),
+        "/fork" => {
+            let params = if arg.is_empty() {
+                json!({})
+            } else {
+                json!({ "entryId": arg })
+            };
+            send_control_op(
+                app,
+                "sfork",
+                Message::SessionFork(SessionOpPayload { params }),
+                PendingControlOp::Notice("Forked session"),
+            )
+        }
         "/clone" => send_control_op(
             app,
             "sclone",

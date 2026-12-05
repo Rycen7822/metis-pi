@@ -7,7 +7,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { adaptRuntimeToAdapter } from "../../src/tui-host/cli.ts";
+import { adaptRuntimeToAdapter, createBootPrompter } from "../../src/tui-host/cli.ts";
 import {
 	BINARY_BLOB_KIND,
 	DualLaneScheduler,
@@ -1383,4 +1383,165 @@ test("adaptRuntimeToAdapter allocates distinct liveIds across assistant -> tool 
 	assert.equal(l2.payload.liveId, d2.payload.liveId);
 	assert.equal(settled.lane, "control");
 	assert.equal(settled.payload.runId, started.payload.runId);
+});
+
+test("cli host adapter handles --resume, /resume (sessionId -> path), /fork, /clone, and startup prompt", async (t) => {
+	const sessions = [
+		{
+			id: "sess-a",
+			path: "/tmp/sessions/sess-a.jsonl",
+			cwd: "/repo/app",
+			name: "Alpha Work",
+			modified: new Date("2026-12-01T10:00:00.000Z"),
+			messageCount: 4,
+			firstMessage: "First alpha message\nsecond line",
+		},
+		{
+			id: "sess-b",
+			path: "/tmp/sessions/sess-b.jsonl",
+			cwd: "/repo/app",
+			modified: new Date("2026-12-02T10:00:00.000Z"),
+			messageCount: 1,
+			firstMessage: "Beta question",
+		},
+	];
+	const bootDecisions = [];
+	const bootPrompter = createBootPrompter(
+		{
+			bootId: "b1",
+			connectionId: "c1",
+			uiContext: { notify() {} },
+			requestBootDecision: async (req) => {
+				bootDecisions.push(req);
+				return { accepted: true, choiceId: req.options[0]?.id, cancelled: false, timedOut: false };
+			},
+		},
+		async () => sessions,
+	);
+	const chosenResumePath = await bootPrompter.selectResumeSession("/repo/app", "/tmp/sessions");
+	assert.equal(chosenResumePath, "/tmp/sessions/sess-a.jsonl");
+	assert.equal(bootDecisions.length, 1);
+	assert.equal(bootDecisions[0].kind, "resume");
+	assert.equal(bootDecisions[0].options.length, 2);
+	assert.equal(bootDecisions[0].options[0].id, "/tmp/sessions/sess-a.jsonl");
+	assert.equal(bootDecisions[0].options[0].label, "Alpha Work");
+
+	const sm = new FakeSessionManager("sess-init");
+	sm.append({ id: "u1", type: "message", message: { role: "user", content: "First turn" } }, { emitAppend: false });
+	sm.append({ id: "a1", type: "message", message: { role: "assistant", content: "Reply" } }, { emitAppend: false });
+	const switchedPaths = [];
+	const forkCalls = [];
+	const promptCalls = [];
+	const runtime = {
+		session: {
+			sessionManager: {
+				getSessionId: () => sm.getSessionId(),
+				getLeafId: () => sm.getLeafId(),
+				getCwd: () => "/repo/app",
+				getCustomSessionDir: () => "/tmp/sessions",
+				getEntryMetadata: (id) => sm.getEntryMetadata(id),
+				getEntriesMetadata: () => sm.getEntriesMetadata(),
+				getBranchMetadata: (fromId) => sm.getBranchMetadata(fromId),
+				getStoreGeneration: () => sm.getStoreGeneration(),
+				getBranchViewEpoch: () => sm.getBranchViewEpoch(),
+			},
+			model: { provider: "openai", id: "gpt-5.4" },
+			subscribe: () => () => {},
+			bindExtensions: async () => {},
+			getUserMessagesForForking: () => [{ entryId: "u1", text: "First turn" }],
+			prompt: async (text, opts) => {
+				promptCalls.push({ text, opts });
+			},
+			abort: async () => {},
+		},
+		services: { settingsManager: { isProjectTrusted: () => true } },
+		async switchSession(sessionPath) {
+			switchedPaths.push(sessionPath);
+			sm.sessionId = "sess-a";
+			return { cancelled: false };
+		},
+		async fork(entryId, opts) {
+			forkCalls.push({ entryId, opts });
+			sm.sessionId = opts?.position === "at" ? "sess-cloned" : "sess-forked";
+			return { cancelled: false, selectedText: opts?.position === "at" ? undefined : "First turn" };
+		},
+		dispose: async () => {},
+	};
+
+	const harness = await createIpcHarness(t, (transport) =>
+		new NativeHostServer({
+			transport,
+			release: "0.25.0",
+			bootstrap: async () =>
+				adaptRuntimeToAdapter(runtime, [], {
+					listSessions: async () => sessions,
+					sessionDir: "/tmp/sessions",
+					initialPrompt: {
+						text: "Summarize attached image",
+						images: [{ type: "image", data: "AA==", mimeType: "image/png" }],
+						extraMessages: ["Follow up task"],
+					},
+				}),
+		}),
+	);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "hello-s4",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+	});
+	await harness.nextFrame((f) => f.type === "host.ready");
+	await new Promise((r) => setTimeout(r, 20));
+	assert.equal(promptCalls.length, 2);
+	assert.equal(promptCalls[0].text, "Summarize attached image");
+	assert.equal(promptCalls[0].opts?.images?.[0]?.mimeType, "image/png");
+	assert.equal(promptCalls[1].text, "Follow up task");
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "list-1", type: "session.list", payload: { params: {} } });
+	const listResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "list-1");
+	assert.equal(listResp.payload.ok, true);
+	assert.equal(listResp.payload.result.sessions.length, 2);
+	assert.equal(listResp.payload.result.sessions[0].sessionId, "sess-a");
+	assert.equal(listResp.payload.result.sessions[0].path, "/tmp/sessions/sess-a.jsonl");
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "switch-1",
+		type: "session.switch",
+		payload: { params: { sessionId: "sess-a" } },
+	});
+	const switchReplaced = await harness.nextFrame((f) => f.type === "session.replaced" && f.payload.reason === "session.switch");
+	const switchResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "switch-1");
+	assert.equal(switchResp.payload.ok, true);
+	assert.equal(switchReplaced.payload.snapshot.sessionId, "sess-a");
+	assert.deepEqual(switchedPaths, ["/tmp/sessions/sess-a.jsonl"]);
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "fork-1", type: "session.fork", payload: { params: {} } });
+	const forkDialog = await harness.nextFrame((f) => f.type === "decision.open");
+	assert.equal(forkDialog.payload.kind, "select");
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		type: "decision.reply",
+		payload: { requestId: forkDialog.payload.requestId, accepted: true, choiceId: forkDialog.payload.options[0].id },
+	});
+	const editorSet = await harness.nextFrame((f) => f.type === "editor.set_text");
+	const forkReplaced = await harness.nextFrame((f) => f.type === "session.replaced" && f.payload.reason === "session.fork");
+	const forkResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "fork-1");
+	assert.equal(editorSet.payload.text, "First turn");
+	assert.equal(forkReplaced.payload.snapshot.sessionId, "sess-forked");
+	assert.equal(forkResp.payload.ok, true);
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "clone-1", type: "session.clone", payload: { params: {} } });
+	const cloneReplaced = await harness.nextFrame((f) => f.type === "session.replaced" && f.payload.reason === "session.clone");
+	const cloneResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "clone-1");
+	assert.equal(cloneReplaced.payload.snapshot.sessionId, "sess-cloned");
+	assert.equal(cloneResp.payload.ok, true);
+	assert.deepEqual(forkCalls, [
+		{ entryId: "u1", opts: undefined },
+		{ entryId: "a1", opts: { position: "at" } },
+	]);
 });

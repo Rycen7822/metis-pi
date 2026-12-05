@@ -128,7 +128,9 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) {
             }
         }
         PendingControlOp::Notice(msg) => {
-            app.store.push_notification(NotifyLevel::Info, msg);
+            if bool_field(&result, &["cancelled"]) != Some(true) {
+                app.store.push_notification(NotifyLevel::Info, msg);
+            }
         }
     }
 }

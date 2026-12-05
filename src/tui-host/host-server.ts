@@ -163,6 +163,7 @@ export interface HeadlessSessionAdapter {
 	abortBash?(): Promise<void>;
 	queryCompletions?(query: CompletionQueryPayload, signal: AbortSignal): Promise<CompletionResultPayload>;
 	handleControlOp?(type: string, payload: unknown, signal: AbortSignal): Promise<unknown>;
+	onReady?(): Promise<void> | void;
 	dispose?(): Promise<void>;
 }
 
@@ -575,6 +576,15 @@ export class NativeHostServer {
 				projectTrusted: session.projectTrusted,
 				diagnostics: session.diagnostics ?? [],
 			});
+			if (!this.disposed) {
+				void Promise.resolve(session.onReady?.()).catch((error: unknown) => {
+					if (this.disposed) return;
+					this.emit("control", "notify", {
+						level: "error",
+						message: error instanceof Error ? error.message : String(error),
+					});
+				});
+			}
 		} catch (error) {
 			this.emit("control", "notify", {
 				level: "error",
