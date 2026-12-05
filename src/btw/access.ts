@@ -4,15 +4,9 @@ import {
   SettingsManager,
   type LoadExtensionsResult,
 } from "@earendil-works/pi-coding-agent";
+import { checkBtwToolAccess, type BtwAccess } from "./access-policy.ts";
 
-export type BtwAccess = "read" | "write";
-
-const READ_TOOLS = ["read", "grep", "find", "ls"];
-const WRITE_TOOLS = [...READ_TOOLS, "bash", "edit", "write"];
-
-export function btwTools(access: BtwAccess): string[] {
-  return [...(access === "write" ? WRITE_TOOLS : READ_TOOLS)];
-}
+export { btwTools, checkBtwToolAccess, isBtwAccess, isBtwToolAllowed, type BtwAccess } from "./access-policy.ts";
 
 /** A dedicated native execution hook, not an instruction the model can override. */
 export async function loadBtwAccessGuard(cwd: string, getAccess: () => BtwAccess): Promise<LoadExtensionsResult> {
@@ -27,11 +21,7 @@ export async function loadBtwAccessGuard(cwd: string, getAccess: () => BtwAccess
     noContextFiles: true,
     systemPrompt: "",
     extensionFactories: [pi => {
-      pi.on("tool_call", event => {
-        if (getAccess() === "read" && !READ_TOOLS.includes(event.toolName)) {
-          return { block: true, reason: "BTW read mode: switch to write in the BTW page before using this tool." };
-        }
-      });
+      pi.on("tool_call", event => checkBtwToolAccess(getAccess(), event.toolName));
     }],
   });
   await loader.reload();

@@ -1,8 +1,22 @@
+import { createRequire } from "node:module";
 import type { AgentToolResult, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { keyHint, truncateToVisualLines } from "@earendil-works/pi-coding-agent";
-import { Text, truncateToWidth } from "@earendil-works/pi-tui";
-import { toolCall, toolResultBody } from "../../presentation/components/tool-layout.ts";
-import { renderTextWithImages } from "./media.ts";
+import { loadHostPackageSync } from "../../lazy-extension.ts";
+
+type AuxHostSdk = Pick<typeof import("@earendil-works/pi-coding-agent"), "keyHint" | "truncateToVisualLines">;
+type AuxUi = typeof import("./auxiliary-tool-tui.ts") & AuxHostSdk;
+
+let cachedAuxUi: AuxUi | undefined;
+
+function loadAuxUiSync(): AuxUi {
+	if (!cachedAuxUi) {
+		const hostRequire = typeof require === "function" ? require : undefined;
+		const req = hostRequire ?? createRequire(import.meta.url);
+		const tui = req("./auxiliary-tool-tui.ts") as typeof import("./auxiliary-tool-tui.ts");
+		const sdk = loadHostPackageSync<AuxHostSdk>(import.meta.url, "@earendil-works/pi-coding-agent", hostRequire);
+		cachedAuxUi = { ...tui, keyHint: sdk.keyHint, truncateToVisualLines: sdk.truncateToVisualLines };
+	}
+	return cachedAuxUi;
+}
 
 interface AuxiliaryToolPresentation {
 	active: string;
@@ -20,12 +34,14 @@ export function auxiliaryToolRenderers(
 ): Required<Pick<ToolDefinition, "renderCall" | "renderResult">> {
 	return {
 		renderCall(args, theme, context) {
+			const { toolCall } = loadAuxUiSync();
 			const view = present(displayRecord(args));
 			const title = context.isError ? theme.fg("error", failureTitle) : context.isPartial ? view.active : view.complete;
 			const target = inlineToolText(view.target);
 			return toolCall(theme.fg("toolTitle", theme.bold(title)), target ? [theme.fg("accent", target)] : [], theme, context);
 		},
 		renderResult(result, { expanded, isPartial }, theme, context) {
+			const { keyHint, truncateToVisualLines, Text, toolResultBody, renderTextWithImages } = loadAuxUiSync();
 			if (isPartial) return new Text("", 0, 0);
 			const view = present(displayRecord(context.args), result);
 			const body = context.isError ? toolResultText(result) : view.body ?? toolResultText(result);
@@ -56,7 +72,9 @@ export function displayRecord(value: unknown): Record<string, unknown> {
 }
 
 export function inlineToolText(value: unknown): string | undefined {
-	return typeof value === "string" && value.trim() ? truncateToWidth(value.replace(/\s+/g, " ").trim(), 100, "…") : undefined;
+	if (typeof value !== "string" || !value.trim()) return undefined;
+	const { truncateToWidth } = loadAuxUiSync();
+	return truncateToWidth(value.replace(/\s+/g, " ").trim(), 100, "…");
 }
 
 function toolResultText(result: AgentToolResult<unknown>): string {

@@ -1,4 +1,3 @@
-import { Text } from "@earendil-works/pi-tui";
 import { Type, type TProperties, type TObject, type Static } from "typebox";
 import {
   createEditToolDefinition,
@@ -9,11 +8,17 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { resolveNativeMutationPath } from "../src/file-changes/path.ts";
 export { resolveNativeMutationPath } from "../src/file-changes/path.ts";
-import { lazyModule } from "../src/lazy-extension.ts";
+import { lazyModule, lazyRequireSync } from "../src/lazy-extension.ts";
 
 const loadActionFusion = lazyModule(() => import("../src/execution/action-fusion.ts"));
 const loadActionFusionCommand = lazyModule(() => import("../src/execution/action-fusion-command.ts"));
 const loadFileDiff = lazyModule(() => import("../src/file-changes/diff.ts"));
+const loadPiTui = lazyRequireSync<typeof import("@earendil-works/pi-tui")>(
+  import.meta.url,
+  "@earendil-works/pi-tui",
+  typeof require === "function" ? require : undefined,
+);
+const loadTextSync = () => loadPiTui().Text;
 
 const THEN_RUN_SCHEMA = Type.Optional(
   Type.Object(
@@ -77,6 +82,7 @@ function wrapNative<P extends TProperties, D, S>(base: ToolDefinition<TObject<P>
     renderCall: (args, theme, context) => base.renderCall!(args as Static<TObject<P>>, theme, context as never),
     renderResult: (result, options, theme, context) => {
       if (result.details && typeof result.details === "object" && "metisActionFusion" in result.details) {
+        const Text = loadTextSync();
         return new Text(result.content.filter(b => b.type === "text").map(b => b.text).join("\n"), 0, 0);
       }
       return base.renderResult!(result as never, options, theme, context as never);

@@ -1,0 +1,1233 @@
+mod hydrate;
+
+use std::fs;
+use std::path::PathBuf;
+
+use metis_tui_protocol::{
+    AuthLoginCancelPayload, AuthLoginReplyPayload, AuthProviderPayload, BashPayload,
+    CycleDirection, Message, ModelCyclePayload, ModelSetPayload, NotifyLevel, OpCancelPayload,
+    ScopedModelsSetPayload, SessionOpPayload, SettingsUpdatePayload, ThinkingSetPayload,
+    TreeChildrenRequestPayload, TrustGetPayload, TrustSetPayload, TurnCompactPayload,
+};
+use metis_tui_widgets::{
+    AuthLoginAction, AuthLoginModal, HotkeyEntry, HotkeysModal, KeyCode, KeyEvent, LogoutAction,
+    LogoutSelector, ModelChoice, ModelSelector, ModelSelectorAction, MouseEvent, ResumeScope,
+    ResumeSelector, ResumeSelectorAction, ScopedModelsAction, ScopedModelsSelector,
+    SearchOverlayAction, SelectorOutcome, SessionStatsData, SessionStatsModal, SettingItem,
+    SettingKind, SettingsAction, SettingsSelector, ThinkingDisplayMode, ThinkingSelector,
+    ThinkingSelectorAction, TreeNode, TreeSelector, TreeSelectorAction,
+};
+use serde_json::{Value, json};
+
+use crate::app::{AppCommand, AppState};
+use crate::history::EntryKind;
+use crate::layout::ScrollbarMode;
+use crate::modals::ActiveSelector;
+
+pub use hydrate::{handle_control_response, handle_tree_children};
+
+#[derive(Debug, Clone)]
+pub enum PendingControlOp {
+    ModelsList(u64),
+    ModelCycle,
+    ModelSet,
+    ThinkingCycle,
+    ThinkingSet,
+    ScopedModelsGet(u64),
+    ScopedModelsSet,
+    SessionList { scope: ResumeScope, generation: u64 },
+    StartupSettingsSync,
+    SettingsGet(u64),
+    AuthListProviders(u64),
+    AuthListCredentials(u64),
+    AuthLoginBegin { provider: String },
+    AuthLoginReply { provider: String },
+    TrustGet,
+    TrustSet,
+    SessionStats,
+    Bash { entry_id: String },
+    Notice(&'static str),
+}
+
+/// Dispatch a built-in Pi slash command or `!`/`!!` bash command if recognized.
+/// Returns `None` for unrecognized slash commands (e.g. lazy extension commands) so they forward
+/// untouched to the host.
+pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<Vec<AppCommand>> {
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("!!") {
+        let cmd = rest.trim();
+        if !cmd.is_empty() {
+            app.composer.reset_after_submit(raw_text);
+            return Some(run_bash_command(app, cmd.to_string(), true));
+        }
+    } else if let Some(rest) = trimmed.strip_prefix('!') {
+        let cmd = rest.trim();
+        if !cmd.is_empty() {
+            app.composer.reset_after_submit(raw_text);
+            return Some(run_bash_command(app, cmd.to_string(), false));
+        }
+    }
+
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let head = parts.next()?.to_ascii_lowercase();
+    let arg = parts.next().map(str::trim).unwrap_or("");
+
+    let cmds = match head.as_str() {
+        "/quit" | "/exit" => {
+            app.should_quit = true;
+            vec![AppCommand::Quit {
+                exit_dump: app.exit_dump,
+            }]
+        }
+        "/model" => {
+            if let Some((provider, model_id)) = arg.split_once('/')
+                && !provider.trim().is_empty()
+                && !model_id.trim().is_empty()
+            {
+                apply_model_selection(app, provider.trim().to_string(), model_id.trim().to_string(), false)
+            } else {
+                open_model_selector(app)
+            }
+        }
+        "/thinking" => {
+            if arg.is_empty() {
+                open_thinking_selector(app);
+                Vec::new()
+            } else {
+                send_thinking_set(app, arg.to_string(), false)
+            }
+        }
+        "/scoped-models" => open_scoped_models(app),
+        "/tree" => open_tree_selector(app),
+        "/resume" => open_resume_selector(app),
+        "/settings" => open_settings_selector(app),
+        "/login" => open_login_flow(app, arg),
+        "/logout" => open_logout_flow(app, arg),
+        "/trust" => dispatch_trust(app, arg),
+        "/reload" => send_control_op(
+            app,
+            "reload",
+            Message::SessionReload(SessionOpPayload { params: json!({}) }),
+            PendingControlOp::Notice("Session reloaded"),
+        ),
+        "/hotkeys" => {
+            app.modals.selector = Some(ActiveSelector::Hotkeys(HotkeysModal::new(default_hotkeys())));
+            Vec::new()
+        }
+        "/session" => open_session_stats(app),
+        "/changelog" => {
+            open_changelog(app);
+            Vec::new()
+        }
+        "/new" => send_control_op(
+            app,
+            "snew",
+            Message::SessionNew(SessionOpPayload { params: json!({}) }),
+            PendingControlOp::Notice("Started new session"),
+        ),
+        "/fork" => {
+            let params = if arg.is_empty() {
+                json!({})
+            } else {
+                json!({ "entryId": arg })
+            };
+            send_control_op(
+                app,
+                "sfork",
+                Message::SessionFork(SessionOpPayload { params }),
+                PendingControlOp::Notice("Forked session"),
+            )
+        }
+        "/clone" => send_control_op(
+            app,
+            "sclone",
+            Message::SessionClone(SessionOpPayload { params: json!({}) }),
+            PendingControlOp::Notice("Cloned session"),
+        ),
+        "/compact" => {
+            let custom_instructions = (!arg.is_empty()).then(|| arg.to_string());
+            send_control_op(
+                app,
+                "compact",
+                Message::TurnCompact(TurnCompactPayload {
+                    custom_instructions,
+                }),
+                PendingControlOp::Notice("Context compaction requested"),
+            )
+        }
+        "/name" => {
+            if arg.is_empty() {
+                app.store
+                    .push_notification(NotifyLevel::Warning, "Usage: /name <session name>");
+                Vec::new()
+            } else {
+                app.store.set_session_name(Some(arg.to_string()));
+                send_control_op(
+                    app,
+                    "sname",
+                    Message::SessionSetName(SessionOpPayload {
+                        params: json!({ "name": arg }),
+                    }),
+                    PendingControlOp::Notice("Session renamed"),
+                )
+            }
+        }
+        "/copy" => copy_selection_or_latest_assistant(app),
+        "/export" => {
+            let path = (!arg.is_empty()).then(|| arg.to_string());
+            let is_jsonl = path.as_deref().is_some_and(|p| p.ends_with(".jsonl"));
+            let params = path.map_or_else(|| json!({}), |p| json!({ "path": p }));
+            let msg = if is_jsonl {
+                Message::SessionExportJsonl(SessionOpPayload { params })
+            } else {
+                Message::SessionExportHtml(SessionOpPayload { params })
+            };
+            send_control_op(app, "export", msg, PendingControlOp::Notice("Session exported"))
+        }
+        "/import" => {
+            if arg.is_empty() {
+                app.store
+                    .push_notification(NotifyLevel::Warning, "Usage: /import <path.jsonl>");
+                Vec::new()
+            } else {
+                send_control_op(
+                    app,
+                    "import",
+                    Message::SessionImportJsonl(SessionOpPayload {
+                        params: json!({ "path": arg }),
+                    }),
+                    PendingControlOp::Notice("Session imported"),
+                )
+            }
+        }
+        _ => return None,
+    };
+    app.composer.reset_after_submit(raw_text);
+    Some(cmds)
+}
+
+pub fn open_model_selector(app: &mut AppState) -> Vec<AppCommand> {
+    let mut initial = Vec::new();
+    if let Some(model_id) = app.store.footer_snapshot.model_id.clone() {
+        initial.push(ModelChoice {
+            provider: app
+                .store
+                .footer_snapshot
+                .provider
+                .clone()
+                .unwrap_or_else(|| "default".to_string()),
+            display_name: model_id.clone(),
+            model_id,
+            context_window: app
+                .store
+                .footer_snapshot
+                .context_usage
+                .as_ref()
+                .map(|c| c.context_window),
+            input_cost_per_m: None,
+            output_cost_per_m: None,
+            is_subscription: app.store.footer_snapshot.is_subscription,
+            is_current: true,
+        });
+    }
+    let sel_gen = app.modals.open_selector(ActiveSelector::Model(ModelSelector::new(initial)));
+    send_control_op(
+        app,
+        "models",
+        Message::ModelsList(SessionOpPayload { params: json!({}) }),
+        PendingControlOp::ModelsList(sel_gen),
+    )
+}
+
+pub fn cycle_model(app: &mut AppState, direction: CycleDirection) -> Vec<AppCommand> {
+    send_control_op(
+        app,
+        "mcycle",
+        Message::ModelCycle(ModelCyclePayload { direction }),
+        PendingControlOp::ModelCycle,
+    )
+}
+
+pub fn cycle_thinking_level(app: &mut AppState) -> Vec<AppCommand> {
+    send_control_op(
+        app,
+        "tcycle",
+        Message::ThinkingCycle(SessionOpPayload { params: json!({}) }),
+        PendingControlOp::ThinkingCycle,
+    )
+}
+
+pub fn open_thinking_selector(app: &mut AppState) {
+    let current = app
+        .store
+        .footer_snapshot
+        .thinking_level
+        .as_deref()
+        .unwrap_or("off");
+    app.modals.selector = Some(ActiveSelector::Thinking(ThinkingSelector::default_levels(current)));
+}
+
+pub fn open_scoped_models(app: &mut AppState) -> Vec<AppCommand> {
+    let sel_gen = app
+        .modals
+        .open_selector(ActiveSelector::ScopedModels(ScopedModelsSelector::new(Vec::new())));
+    send_control_op(
+        app,
+        "scoped",
+        Message::ScopedModelsGet(SessionOpPayload { params: json!({}) }),
+        PendingControlOp::ScopedModelsGet(sel_gen),
+    )
+}
+
+pub fn open_tree_selector(app: &mut AppState) -> Vec<AppCommand> {
+    let fallback_nodes = build_local_tree_nodes(app);
+    let initial_selected = fallback_nodes.len().saturating_sub(1);
+    let mut selector = TreeSelector::new(fallback_nodes);
+    selector.selected = initial_selected;
+    app.modals.selector = Some(ActiveSelector::Tree(selector));
+    let Some(snapshot) = app.store.doc.snapshot().cloned() else {
+        return Vec::new();
+    };
+    if app.store.connection.is_disconnected() {
+        return Vec::new();
+    }
+    let req_id = app.next_req_id("tree");
+    vec![AppCommand::control(
+        Some(req_id),
+        Message::TreeChildren(TreeChildrenRequestPayload {
+            snapshot,
+            parent_id: None,
+            max_items: 200,
+            cursor: None,
+        }),
+    )]
+}
+
+pub(super) fn resume_scope_str(scope: ResumeScope) -> &'static str {
+    match scope {
+        ResumeScope::Local => "local",
+        ResumeScope::Global => "global",
+    }
+}
+
+fn cancel_pending_session_list(app: &mut AppState, reason: &str) -> Vec<AppCommand> {
+    let stale_ids: Vec<String> = app
+        .pending_ops
+        .iter()
+        .filter(|(_, op)| matches!(op, PendingControlOp::SessionList { .. }))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut cmds = Vec::with_capacity(stale_ids.len());
+    for target_request_id in stale_ids {
+        app.pending_ops.remove(&target_request_id);
+        cmds.push(AppCommand::control(
+            None,
+            Message::OpCancel(OpCancelPayload {
+                target_request_id,
+                reason: Some(reason.to_string()),
+            }),
+        ));
+    }
+    cmds
+}
+
+fn request_resume_scope(app: &mut AppState, scope: ResumeScope, generation: u64) -> Vec<AppCommand> {
+    let mut cmds = cancel_pending_session_list(app, "resume_scope_changed");
+    cmds.extend(send_control_op(
+        app,
+        "slist",
+        Message::SessionList(SessionOpPayload {
+            params: json!({ "scope": resume_scope_str(scope) }),
+        }),
+        PendingControlOp::SessionList { scope, generation },
+    ));
+    cmds
+}
+
+pub fn open_resume_selector(app: &mut AppState) -> Vec<AppCommand> {
+    let selector = ResumeSelector::new(Vec::new()).with_mutations_enabled(false);
+    let generation = selector.list_gen;
+    app.modals.selector = Some(ActiveSelector::Resume(selector));
+    request_resume_scope(app, ResumeScope::Local, generation)
+}
+
+pub fn open_settings_selector(app: &mut AppState) -> Vec<AppCommand> {
+    let items = build_local_settings(app);
+    let sel_gen = app.modals.open_selector(ActiveSelector::Settings(SettingsSelector::new(items)));
+    send_control_op(
+        app,
+        "settings",
+        Message::SettingsGet(SessionOpPayload { params: json!({}) }),
+        PendingControlOp::SettingsGet(sel_gen),
+    )
+}
+
+pub(crate) fn request_startup_settings_sync(app: &mut AppState) -> Vec<AppCommand> {
+    send_control_op(
+        app,
+        "set",
+        Message::SettingsGet(SessionOpPayload { params: json!({}) }),
+        PendingControlOp::StartupSettingsSync,
+    )
+}
+
+pub fn open_login_flow(app: &mut AppState, provider_arg: &str) -> Vec<AppCommand> {
+    if !provider_arg.is_empty() {
+        let provider = provider_arg.to_string();
+        app.modals.selector = Some(ActiveSelector::AuthLogin(AuthLoginModal::progress(
+            provider.clone(),
+            "",
+            format!("Starting login for {provider}..."),
+        )));
+        return send_control_op(
+            app,
+            "login",
+            Message::AuthLoginBegin(AuthProviderPayload {
+                provider: provider.clone(),
+            }),
+            PendingControlOp::AuthLoginBegin { provider },
+        );
+    }
+    let sel_gen = app.modals.open_selector(ActiveSelector::AuthLogin(AuthLoginModal::progress(
+        "auth",
+        "",
+        "Loading login providers...",
+    )));
+    send_control_op(
+        app,
+        "providers",
+        Message::AuthListProviders(SessionOpPayload { params: json!({}) }),
+        PendingControlOp::AuthListProviders(sel_gen),
+    )
+}
+
+pub fn open_logout_flow(app: &mut AppState, provider_arg: &str) -> Vec<AppCommand> {
+    if !provider_arg.is_empty() {
+        return send_control_op(
+            app,
+            "logout",
+            Message::AuthLogout(AuthProviderPayload {
+                provider: provider_arg.to_string(),
+            }),
+            PendingControlOp::Notice("Logged out provider"),
+        );
+    }
+    let sel_gen = app.modals.open_selector(ActiveSelector::Logout(LogoutSelector::new(Vec::new())));
+    send_control_op(
+        app,
+        "creds",
+        Message::AuthListCredentials(SessionOpPayload { params: json!({}) }),
+        PendingControlOp::AuthListCredentials(sel_gen),
+    )
+}
+
+pub fn dispatch_trust(app: &mut AppState, arg: &str) -> Vec<AppCommand> {
+    let lower = arg.to_ascii_lowercase();
+    if matches!(lower.as_str(), "on" | "true" | "trust" | "yes") {
+        return send_control_op(
+            app,
+            "trust",
+            Message::TrustSet(TrustSetPayload {
+                cwd: app.cwd_display.clone(),
+                trusted: true,
+                remember: true,
+            }),
+            PendingControlOp::TrustSet,
+        );
+    }
+    if matches!(lower.as_str(), "off" | "false" | "deny" | "no" | "revoke") {
+        return send_control_op(
+            app,
+            "trust",
+            Message::TrustSet(TrustSetPayload {
+                cwd: app.cwd_display.clone(),
+                trusted: false,
+                remember: true,
+            }),
+            PendingControlOp::TrustSet,
+        );
+    }
+    send_control_op(
+        app,
+        "trustget",
+        Message::TrustGet(TrustGetPayload {
+            cwd: Some(app.cwd_display.clone()),
+        }),
+        PendingControlOp::TrustGet,
+    )
+}
+
+pub fn open_session_stats(app: &mut AppState) -> Vec<AppCommand> {
+    let snap = &app.store.footer_snapshot;
+    let initial = SessionStatsData {
+        session_name: snap.session_name.clone(),
+        model_id: snap.model_id.clone(),
+        turns: 0,
+        messages: app.store.doc.entries().len() as u32,
+        tool_calls: app
+            .store
+            .doc
+            .entries()
+            .iter()
+            .filter(|e| matches!(e.kind, EntryKind::ToolCall | EntryKind::ToolResult))
+            .count() as u32,
+        input_tokens: snap.session_input_tokens,
+        output_tokens: snap.session_output_tokens,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        cache_hit_pct: snap.cache_hit_pct,
+        total_cost_usd: snap.cost_usd.unwrap_or(0.0),
+        cache_waste: Vec::new(),
+    };
+    app.modals.selector = Some(ActiveSelector::SessionStats(SessionStatsModal::new(initial)));
+    send_control_op(
+        app,
+        "stats",
+        Message::SessionStats(SessionOpPayload { params: json!({}) }),
+        PendingControlOp::SessionStats,
+    )
+}
+
+pub fn open_changelog(app: &mut AppState) {
+    let lines = find_changelog_lines(&app.cwd_path).unwrap_or_else(|| {
+        vec![
+            "No CHANGELOG.md found near workspace.".to_string(),
+            format!("metis-tui v{}", env!("CARGO_PKG_VERSION")),
+        ]
+    });
+    app.modals.selector = Some(ActiveSelector::Changelog {
+        title: "Changelog".to_string(),
+        lines,
+        scroll: 0,
+    });
+}
+
+pub fn copy_selection_or_latest_assistant(app: &mut AppState) -> Vec<AppCommand> {
+    if app.selection.has_selection()
+        && let Some(text) = app.selection.extract_text(&app.last_transcript_rows)
+    {
+        app.selection.clear();
+        let chars = text.chars().count();
+        app.store
+            .push_notification(NotifyLevel::Info, format!("Copied {chars} chars"));
+        return vec![AppCommand::CopyToClipboard(text)];
+    }
+    if let Some(text) = app.store.doc.latest_assistant_text() {
+        let chars = text.chars().count();
+        app.store.push_notification(
+            NotifyLevel::Info,
+            format!("Copied latest assistant message ({chars} chars)"),
+        );
+        return vec![AppCommand::CopyToClipboard(text)];
+    }
+    app.store
+        .push_notification(NotifyLevel::Warning, "No assistant message to copy");
+    Vec::new()
+}
+
+pub fn open_search_overlay(app: &mut AppState) {
+    let rows = current_searchable_rows(app);
+    let mut overlay = app.modals.search.take().unwrap_or_default();
+    overlay.update_matches(&rows);
+    app.modals.search = Some(overlay);
+}
+
+pub fn run_bash_command(
+    app: &mut AppState,
+    command: String,
+    exclude_from_context: bool,
+) -> Vec<AppCommand> {
+    if app.store.connection.is_disconnected() {
+        app.store.push_notification(
+            NotifyLevel::Error,
+            "Backend disconnected — cannot run bash commands",
+        );
+        return Vec::new();
+    }
+    let req_id = app.next_req_id("bash");
+    let entry_id = format!("bash-{req_id}");
+    app.store
+        .doc
+        .push_bash_entry(entry_id.clone(), command.clone(), exclude_from_context);
+    app.store.doc.jump_to_bottom();
+    app.active_bash_entry_id = Some(entry_id.clone());
+    app.pending_ops
+        .insert(req_id.clone(), PendingControlOp::Bash { entry_id });
+    vec![AppCommand::control(
+        Some(req_id),
+        Message::Bash(BashPayload {
+            command,
+            exclude_from_context,
+        }),
+    )]
+}
+
+pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand> {
+    let Some(mut selector) = app.modals.selector.take() else {
+        return Vec::new();
+    };
+    let mut keep = true;
+    let mut cmds = Vec::new();
+
+    match &mut selector {
+        ActiveSelector::Model(m) => match m.handle_key(key) {
+            SelectorOutcome::Closed => keep = false,
+            SelectorOutcome::Action(ModelSelectorAction::Select {
+                provider,
+                model_id,
+                persist,
+            }) => {
+                keep = false;
+                cmds.extend(apply_model_selection(app, provider, model_id, persist));
+            }
+            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
+        },
+        ActiveSelector::Thinking(t) => match t.handle_key(key) {
+            SelectorOutcome::Closed => keep = false,
+            SelectorOutcome::Action(ThinkingSelectorAction::Select { level, persist }) => {
+                keep = false;
+                cmds.extend(send_thinking_set(app, level, persist));
+            }
+            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
+        },
+        ActiveSelector::ScopedModels(s) => match s.handle_key(key) {
+            SelectorOutcome::Closed => keep = false,
+            SelectorOutcome::Action(ScopedModelsAction::Save { models }) => {
+                keep = false;
+                cmds.extend(send_control_op(
+                    app,
+                    "scopedset",
+                    Message::ScopedModelsSet(ScopedModelsSetPayload { models }),
+                    PendingControlOp::ScopedModelsSet,
+                ));
+            }
+            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
+        },
+        ActiveSelector::Tree(t) => match t.handle_key(key) {
+            SelectorOutcome::Closed => keep = false,
+            SelectorOutcome::Action(TreeSelectorAction::Navigate {
+                entry_id,
+                summarize,
+            }) => {
+                keep = false;
+                cmds.extend(send_control_op(
+                    app,
+                    "tnav",
+                    Message::SessionNavigateTree(SessionOpPayload {
+                        params: json!({ "targetId": entry_id, "summarize": summarize }),
+                    }),
+                    PendingControlOp::Notice("Navigated session tree"),
+                ));
+            }
+            SelectorOutcome::Action(TreeSelectorAction::SetLabel { entry_id, label }) => {
+                cmds.extend(send_control_op(
+                    app,
+                    "tlabel",
+                    Message::SessionSetLabel(SessionOpPayload {
+                        params: json!({ "entryId": entry_id, "label": label }),
+                    }),
+                    PendingControlOp::Notice("Updated tree label"),
+                ));
+            }
+            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
+        },
+        ActiveSelector::Resume(r) => match r.handle_key(key) {
+            SelectorOutcome::Closed => {
+                keep = false;
+                cmds.extend(cancel_pending_session_list(app, "resume_closed"));
+            }
+            SelectorOutcome::Action(ResumeSelectorAction::ScopeChanged(scope)) => {
+                r.list_gen = r.list_gen.saturating_add(1);
+                let already_loaded = match scope {
+                    ResumeScope::Local => r.local_loaded,
+                    ResumeScope::Global => r.global_loaded,
+                };
+                if already_loaded {
+                    cmds.extend(cancel_pending_session_list(app, "resume_scope_changed"));
+                } else {
+                    cmds.extend(request_resume_scope(app, scope, r.list_gen));
+                }
+            }
+            SelectorOutcome::Action(ResumeSelectorAction::Resume { session_id }) => {
+                keep = false;
+                cmds.extend(cancel_pending_session_list(app, "resume_selected"));
+                cmds.extend(send_control_op(
+                    app,
+                    "sswitch",
+                    Message::SessionSwitch(SessionOpPayload {
+                        params: json!({ "sessionId": session_id }),
+                    }),
+                    PendingControlOp::Notice("Switched session"),
+                ));
+            }
+            SelectorOutcome::Action(ResumeSelectorAction::Rename { session_id, name }) => {
+                cmds.extend(send_control_op(
+                    app,
+                    "srename",
+                    Message::SessionRename(SessionOpPayload {
+                        params: json!({ "sessionId": session_id, "name": name }),
+                    }),
+                    PendingControlOp::Notice("Renamed session"),
+                ));
+            }
+            SelectorOutcome::Action(ResumeSelectorAction::Delete { session_id }) => {
+                cmds.extend(send_control_op(
+                    app,
+                    "sdel",
+                    Message::SessionDelete(SessionOpPayload {
+                        params: json!({ "sessionId": session_id }),
+                    }),
+                    PendingControlOp::Notice("Deleted session"),
+                ));
+            }
+            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
+        },
+        ActiveSelector::Settings(s) => match s.handle_key(key) {
+            SelectorOutcome::Closed => keep = false,
+            SelectorOutcome::Action(SettingsAction::Update { id, value }) => {
+                apply_local_setting(app, &id, &value);
+                cmds.extend(send_control_op(
+                    app,
+                    "setupdate",
+                    Message::SettingsUpdate(SettingsUpdatePayload {
+                        patch: json!({ id: value }),
+                    }),
+                    PendingControlOp::Notice("Setting updated"),
+                ));
+            }
+            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
+        },
+        ActiveSelector::AuthLogin(a) => {
+            let active_login_id = a.login_id().map(ToString::to_string);
+            match a.handle_key(key) {
+                SelectorOutcome::Closed => keep = false,
+                SelectorOutcome::Action(AuthLoginAction::Cancel { login_id }) => {
+                    keep = false;
+                    if let Some(lid) = login_id {
+                        app.pending_ops.remove(&format!("auth-done:{lid}"));
+                        cmds.push(AppCommand::control(
+                            None,
+                            Message::AuthLoginCancel(AuthLoginCancelPayload { login_id: lid }),
+                        ));
+                    }
+                }
+                SelectorOutcome::Action(AuthLoginAction::SelectProvider { provider }) => {
+                    *a = AuthLoginModal::progress(
+                        provider.clone(),
+                        "",
+                        format!("Starting login for {provider}..."),
+                    );
+                    cmds.extend(send_control_op(
+                        app,
+                        "login",
+                        Message::AuthLoginBegin(AuthProviderPayload {
+                            provider: provider.clone(),
+                        }),
+                        PendingControlOp::AuthLoginBegin { provider },
+                    ));
+                }
+                SelectorOutcome::Action(AuthLoginAction::SubmitApiKey { provider, api_key }) => {
+                    let Some(login_id) = active_login_id else {
+                        app.store.push_notification(
+                            NotifyLevel::Error,
+                            "No active login transaction — run /login <provider>",
+                        );
+                        return cmds;
+                    };
+                    *a = AuthLoginModal::progress(
+                        provider.clone(),
+                        login_id.clone(),
+                        format!("Saving credentials for {provider}..."),
+                    );
+                    cmds.extend(send_control_op(
+                        app,
+                        "lreply",
+                        Message::AuthLoginReply(AuthLoginReplyPayload {
+                            login_id,
+                            value: Some(api_key),
+                            cancelled: false,
+                        }),
+                        PendingControlOp::AuthLoginReply { provider },
+                    ));
+                }
+                SelectorOutcome::Action(AuthLoginAction::CopyUrl(url)) => {
+                    cmds.push(AppCommand::CopyToClipboard(url));
+                    app.store.push_notification(NotifyLevel::Info, "Authorization URL copied to clipboard");
+                }
+                SelectorOutcome::Action(AuthLoginAction::SubmitOAuthCode { login_id, code }) => {
+                    let provider = match &a.phase {
+                        metis_tui_widgets::AuthLoginPhase::OAuth { provider, .. } => provider.clone(),
+                        _ => "oauth".to_string(),
+                    };
+                    *a = AuthLoginModal::progress(
+                        provider.clone(),
+                        login_id.clone(),
+                        "Verifying authorization code...",
+                    );
+                    cmds.extend(send_control_op(
+                        app,
+                        "lreply",
+                        Message::AuthLoginReply(AuthLoginReplyPayload {
+                            login_id,
+                            value: Some(code),
+                            cancelled: false,
+                        }),
+                        PendingControlOp::AuthLoginReply { provider },
+                    ));
+                }
+                SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
+            }
+        }
+        ActiveSelector::Logout(l) => match l.handle_key(key) {
+            SelectorOutcome::Closed => keep = false,
+            SelectorOutcome::Action(LogoutAction::Logout { provider }) => {
+                keep = false;
+                cmds.extend(send_control_op(
+                    app,
+                    "logout",
+                    Message::AuthLogout(AuthProviderPayload { provider }),
+                    PendingControlOp::Notice("Logged out provider"),
+                ));
+            }
+            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
+        },
+        ActiveSelector::Hotkeys(h) => {
+            if matches!(h.handle_key(key), SelectorOutcome::Closed) {
+                keep = false;
+            }
+        }
+        ActiveSelector::SessionStats(s) => {
+            if matches!(s.handle_key(key), SelectorOutcome::Closed) {
+                keep = false;
+            }
+        }
+        ActiveSelector::Changelog { lines, scroll, .. } => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => keep = false,
+            KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                *scroll = (*scroll + 1).min(lines.len().saturating_sub(1));
+            }
+            KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+            KeyCode::PageDown => {
+                *scroll = (*scroll + 10).min(lines.len().saturating_sub(1));
+            }
+            _ => {}
+        },
+    }
+
+    if keep {
+        app.modals.selector = Some(selector);
+    } else {
+        app.modals.close_selector();
+    }
+    cmds
+}
+
+pub fn handle_selector_mouse(app: &mut AppState, event: MouseEvent) -> Vec<AppCommand> {
+    let Some(mut selector) = app.modals.selector.take() else {
+        return Vec::new();
+    };
+    let mut keep = true;
+    let mut cmds = Vec::new();
+
+    match &mut selector {
+        ActiveSelector::Model(m) => match m.handle_mouse(event) {
+            SelectorOutcome::Closed => keep = false,
+            SelectorOutcome::Action(ModelSelectorAction::Select {
+                provider,
+                model_id,
+                persist,
+            }) => {
+                keep = false;
+                cmds.extend(apply_model_selection(app, provider, model_id, persist));
+            }
+            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
+        },
+        ActiveSelector::Thinking(t) => match t.handle_mouse(event) {
+            SelectorOutcome::Closed => keep = false,
+            SelectorOutcome::Action(ThinkingSelectorAction::Select { level, persist }) => {
+                keep = false;
+                cmds.extend(send_thinking_set(app, level, persist));
+            }
+            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
+        },
+        _ => {}
+    }
+
+    if keep {
+        app.modals.selector = Some(selector);
+    } else {
+        app.modals.close_selector();
+    }
+    cmds
+}
+
+pub fn handle_search_key(app: &mut AppState, key: KeyEvent) {
+    let rows = current_searchable_rows(app);
+    let Some(mut overlay) = app.modals.search.take() else {
+        return;
+    };
+    let view_h = usize::from(app.last_geometry.transcript.height.max(1));
+    match overlay.handle_key(key, &rows) {
+        SelectorOutcome::Closed => {}
+        SelectorOutcome::Action(SearchOverlayAction::JumpToRow { row, .. }) => {
+            app.store.doc.jump_to_viewport_row(row, view_h);
+            app.modals.search = Some(overlay);
+        }
+        SelectorOutcome::Handled | SelectorOutcome::Ignored => {
+            app.modals.search = Some(overlay);
+        }
+    }
+}
+
+pub fn handle_search_mouse(app: &mut AppState, event: MouseEvent) -> bool {
+    let Some(mut overlay) = app.modals.search.take() else {
+        return false;
+    };
+    let view_h = usize::from(app.last_geometry.transcript.height.max(1));
+    match overlay.handle_mouse(event) {
+        SelectorOutcome::Closed => true,
+        SelectorOutcome::Action(SearchOverlayAction::JumpToRow { row, .. }) => {
+            app.store.doc.jump_to_viewport_row(row, view_h);
+            app.modals.search = Some(overlay);
+            true
+        }
+        SelectorOutcome::Handled => {
+            app.modals.search = Some(overlay);
+            true
+        }
+        SelectorOutcome::Ignored => {
+            app.modals.search = Some(overlay);
+            false
+        }
+    }
+}
+
+fn apply_model_selection(
+    app: &mut AppState,
+    provider: String,
+    model_id: String,
+    persist: bool,
+) -> Vec<AppCommand> {
+    app.store
+        .set_model_info(Some(provider.clone()), Some(model_id.clone()), None, false);
+    send_control_op(
+        app,
+        "mset",
+        Message::ModelSet(ModelSetPayload {
+            provider,
+            model_id,
+            persist,
+        }),
+        PendingControlOp::ModelSet,
+    )
+}
+
+fn send_thinking_set(app: &mut AppState, level: String, persist: bool) -> Vec<AppCommand> {
+    app.store.set_thinking_level(Some(level.clone()));
+    send_control_op(
+        app,
+        "tset",
+        Message::ThinkingSet(ThinkingSetPayload { level, persist }),
+        PendingControlOp::ThinkingSet,
+    )
+}
+
+pub(super) fn send_control_op(
+    app: &mut AppState,
+    prefix: &str,
+    message: Message,
+    op: PendingControlOp,
+) -> Vec<AppCommand> {
+    if app.store.connection.is_disconnected() {
+        app.store.push_notification(
+            NotifyLevel::Error,
+            "Backend disconnected — control commands unavailable in read-only mode",
+        );
+        return Vec::new();
+    }
+    let req_id = app.next_req_id(prefix);
+    app.pending_ops.insert(req_id.clone(), op);
+    vec![AppCommand::control(Some(req_id), message)]
+}
+
+fn current_searchable_rows(app: &mut AppState) -> Vec<metis_tui_render::StyledRow> {
+    let mut pairs = app.store.doc.all_rendered_rows();
+    if pairs.is_empty() && !app.store.doc.entries().is_empty() {
+        let width = app.last_geometry.transcript.width.max(40);
+        let _ = app.store.doc.build_viewport(
+            width,
+            40,
+            &app.theme,
+            app.store.tools_expanded,
+            app.store.thinking_mode,
+        );
+        pairs = app.store.doc.all_rendered_rows();
+    }
+    let Some(max_abs) = pairs.iter().map(|(r, _)| *r).max() else {
+        return Vec::new();
+    };
+    let mut rows = vec![
+        metis_tui_render::StyledRow::decoration(Vec::new(), metis_tui_render::RowBreakKind::HardNewline);
+        max_abs + 1
+    ];
+    for (abs_row, row) in pairs {
+        if abs_row < rows.len() {
+            rows[abs_row] = row;
+        }
+    }
+    rows
+}
+
+fn build_local_tree_nodes(app: &AppState) -> Vec<TreeNode> {
+    app.store
+        .doc
+        .entries()
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let (entry_type, role) = match &e.kind {
+                EntryKind::User => ("message".to_string(), Some("user".to_string())),
+                EntryKind::Assistant => ("message".to_string(), Some("assistant".to_string())),
+                EntryKind::ToolCall => ("toolCall".to_string(), Some("assistant".to_string())),
+                EntryKind::ToolResult => ("toolResult".to_string(), Some("toolResult".to_string())),
+                EntryKind::Compaction => ("compaction".to_string(), None),
+                EntryKind::BranchSummary => ("branch_summary".to_string(), None),
+                EntryKind::Bash => ("bash".to_string(), Some("user".to_string())),
+                EntryKind::Custom(name) => (name.clone(), None),
+                EntryKind::Notice => ("notice".to_string(), None),
+            };
+            let body_preview = e
+                .hydrated
+                .as_ref()
+                .and_then(|h| {
+                    h.blocks
+                        .iter()
+                        .find(|b| !b.text.trim().is_empty())
+                        .map(|b| b.text.as_str())
+                        .or_else(|| h.tool_card.as_ref().map(|t| t.card.tool_name.as_str()))
+                        .or_else(|| h.bash_card.as_ref().map(|b| b.command.as_str()))
+                })
+                .unwrap_or(&e.id);
+            let preview = body_preview
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .collect();
+            TreeNode {
+                entry_id: e.id.clone(),
+                parent_id: e.parent_id.clone(),
+                depth: i.min(1),
+                entry_type,
+                role,
+                timestamp: e.timestamp.clone(),
+                label: None,
+                preview,
+                is_active_branch: true,
+                has_children: i + 1 < app.store.doc.entries().len(),
+            }
+        })
+        .collect()
+}
+
+pub(super) fn build_local_settings(app: &AppState) -> Vec<SettingItem> {
+    let show = app.store.footer.show;
+    let thinking_idx = match app.store.thinking_mode {
+        ThinkingDisplayMode::Hidden => 0,
+        ThinkingDisplayMode::Peek => 1,
+        ThinkingDisplayMode::Expanded => 2,
+    };
+    let scroll_idx = match app.layout_cfg.scrollbar {
+        ScrollbarMode::Auto => 0,
+        ScrollbarMode::Always => 1,
+        ScrollbarMode::Never => 2,
+    };
+    vec![
+        SettingItem {
+            id: "ui.toolsExpanded".into(),
+            label: "Expand tool outputs".into(),
+            description: "Show full tool previews & diffs inline (Ctrl+O)".into(),
+            kind: SettingKind::Bool(app.store.tools_expanded),
+        },
+        SettingItem {
+            id: "ui.thinkingMode".into(),
+            label: "Thinking display".into(),
+            description: "Hidden, Peek (tail lines), or Expanded reasoning blocks (Ctrl+T)".into(),
+            kind: SettingKind::Choice {
+                options: vec!["hidden".into(), "peek".into(), "expanded".into()],
+                index: thinking_idx,
+            },
+        },
+        SettingItem {
+            id: "ui.scrollbar".into(),
+            label: "Scrollbar mode".into(),
+            description: "Transcript scrollbar visibility (auto / always / never)".into(),
+            kind: SettingKind::Choice {
+                options: vec!["auto".into(), "always".into(), "never".into()],
+                index: scroll_idx,
+            },
+        },
+        SettingItem {
+            id: "ui.reducedMotion".into(),
+            label: "Reduced motion".into(),
+            description: "Disable 32ms comet shimmer animation in WorkingIndicator".into(),
+            kind: SettingKind::Bool(app.store.working_indicator.reduced_motion),
+        },
+        SettingItem {
+            id: "footer".into(),
+            label: "Footer metrics".into(),
+            description: "Toggle CodexFooter details, cache, git changes, speed, and cost".into(),
+            kind: SettingKind::Submenu(vec![
+                SettingItem {
+                    id: "footer.details".into(),
+                    label: "Show footer details".into(),
+                    description: "Display second metrics row in CodexFooter".into(),
+                    kind: SettingKind::Bool(show.details),
+                },
+                SettingItem {
+                    id: "footer.showCache".into(),
+                    label: "Show cache hit rate".into(),
+                    description: "Display prompt cache hit percentage".into(),
+                    kind: SettingKind::Bool(show.show_cache),
+                },
+                SettingItem {
+                    id: "footer.showChanges".into(),
+                    label: "Show git diff stats".into(),
+                    description: "Display +add -del ~files from metis_serve_ipc".into(),
+                    kind: SettingKind::Bool(show.show_changes),
+                },
+                SettingItem {
+                    id: "footer.showSpeed".into(),
+                    label: "Show output speed".into(),
+                    description: "Display live tok/s output velocity".into(),
+                    kind: SettingKind::Bool(show.show_speed),
+                },
+                SettingItem {
+                    id: "footer.showCost".into(),
+                    label: "Show estimated cost".into(),
+                    description: "Display session USD cost estimate".into(),
+                    kind: SettingKind::Bool(show.show_cost),
+                },
+            ]),
+        },
+    ]
+}
+
+fn apply_local_setting(app: &mut AppState, id: &str, value: &Value) {
+    match id {
+        "ui.toolsExpanded" => {
+            if let Some(b) = value.as_bool() {
+                app.store.tools_expanded = b;
+            }
+        }
+        "ui.thinkingMode" => {
+            if let Some(s) = value.as_str() {
+                app.store.thinking_mode = match s {
+                    "peek" => ThinkingDisplayMode::Peek,
+                    "expanded" => ThinkingDisplayMode::Expanded,
+                    _ => ThinkingDisplayMode::Hidden,
+                };
+            }
+        }
+        "ui.scrollbar" => {
+            if let Some(s) = value.as_str() {
+                app.layout_cfg.scrollbar = match s {
+                    "always" => ScrollbarMode::Always,
+                    "never" => ScrollbarMode::Never,
+                    _ => ScrollbarMode::Auto,
+                };
+            }
+        }
+        "ui.reducedMotion" => {
+            if let Some(b) = value.as_bool() {
+                app.store.working_indicator.reduced_motion = b;
+                app.store.subagent_widget.reduced_motion = b;
+            }
+        }
+        "footer.details" => {
+            if let Some(b) = value.as_bool() {
+                app.store.footer.show.details = b;
+            }
+        }
+        "footer.showCache" => {
+            if let Some(b) = value.as_bool() {
+                app.store.footer.show.show_cache = b;
+            }
+        }
+        "footer.showChanges" => {
+            if let Some(b) = value.as_bool() {
+                app.store.footer.show.show_changes = b;
+            }
+        }
+        "footer.showSpeed" => {
+            if let Some(b) = value.as_bool() {
+                app.store.footer.show.show_speed = b;
+            }
+        }
+        "footer.showCost" => {
+            if let Some(b) = value.as_bool() {
+                app.store.footer.show.show_cost = b;
+            }
+        }
+        "showImages" => {
+            if let Some(b) = value.as_bool() {
+                app.store.doc.set_show_images(b);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn default_hotkeys() -> Vec<HotkeyEntry> {
+    [
+        ("Navigation", "Ctrl+Up / Ctrl+Down", "Jump to previous / next user prompt (OSC 133)"),
+        ("Navigation", "PageUp / PageDown", "Scroll transcript one page"),
+        ("Navigation", "Ctrl+Shift+F", "Search transcript (whitespace-normalized)"),
+        ("Navigation", "Esc Esc", "Open session branch tree (/tree)"),
+        ("Model", "Ctrl+L", "Open model selector (/model)"),
+        ("Model", "Ctrl+P / Shift+Ctrl+P", "Cycle scoped model forward / backward"),
+        ("Model", "Shift+Tab", "Cycle thinking level (/thinking)"),
+        ("Display", "Ctrl+O", "Toggle expanded tool outputs & diffs"),
+        ("Display", "Ctrl+T", "Cycle thinking display (hidden / peek / expanded)"),
+        ("Composer", "Shift+Enter / Ctrl+J", "Insert newline in composer"),
+        ("Composer", "Ctrl+G", "Edit draft in external $EDITOR"),
+        ("Composer", "Ctrl+V / Alt+V", "Paste clipboard image or text"),
+        ("Composer", "Ctrl+X", "Copy active selection or latest assistant message"),
+        ("Composer", "Ctrl+W / Ctrl+K / Ctrl+U", "Kill word / to line end / to line start"),
+        ("Composer", "Ctrl+Y / Alt+Y / Ctrl+_", "Yank / yank-pop / fish-style undo"),
+        ("Metis", "Ctrl+]", "Hide or reopen active Questionnaire modal"),
+        ("Metis", "Alt+W / Alt+Q / Alt+E / Alt+R", "Background shells: fold / prev / next / close"),
+        ("Session", "Esc", "Cancel modal, selection, autocomplete, or active run"),
+        ("Session", "Ctrl+C Ctrl+C", "Clear draft (first) / exit Metis (second)"),
+        ("Session", "Ctrl+Z", "Suspend TUI to background shell"),
+    ]
+    .into_iter()
+    .map(|(cat, key, desc)| HotkeyEntry {
+        category: cat.to_string(),
+        shortcut: key.to_string(),
+        description: desc.to_string(),
+    })
+    .collect()
+}
+
+fn find_changelog_lines(cwd: &std::path::Path) -> Option<Vec<String>> {
+    let mut candidates: Vec<PathBuf> = cwd.ancestors().take(5).map(|p| p.join("CHANGELOG.md")).collect();
+    if let Ok(exe) = std::env::current_exe() {
+        candidates.extend(exe.ancestors().take(6).map(|p| p.join("CHANGELOG.md")));
+    }
+    for path in candidates {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            return Some(raw.lines().take(400).map(ToString::to_string).collect());
+        }
+    }
+    None
+}

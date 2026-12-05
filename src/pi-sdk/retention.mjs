@@ -26,7 +26,7 @@ async function linuxInUse(root, obsolete) {
     if (!/^\d+$/.test(pid) || Number(pid) === process.pid) continue;
     const dir = "/proc/" + pid;
     const name = (await readProc(dir + "/comm"))?.trim();
-    if (!name || !/^(pi(?:-rpc)?|node(?:js)?|bun)$/.test(name)) continue;
+    if (!name || !/^(pi(?:-rpc)?|metis|node(?:js)?|bun)$/.test(name)) continue;
     const owner = await lstat(dir).catch(error => { if (error.code !== "ENOENT") throw error; });
     if (owner?.uid !== uid) continue;
     const command = await readProc(dir + "/cmdline");
@@ -46,7 +46,8 @@ async function linuxInUse(root, obsolete) {
 async function windowsInUse(obsolete) {
   // Windows retains the executable command line even when Pi changes the console title.
   const script = "$ErrorActionPreference='Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; " +
-    "$p = @(Get-CimInstance Win32_Process -Filter \"Name='node.exe' OR Name='bun.exe' OR Name='pi.exe' OR Name='pi-rpc.exe'\" | " +
+    "$p = @(Get-CimInstance Win32_Process -Filter \"Name='node.exe' OR Name='bun.exe' OR " +
+    "Name='pi.exe' OR Name='pi-rpc.exe' OR Name='metis.exe'\" | " +
     "Select-Object ProcessId, CommandLine); ConvertTo-Json -InputObject $p -Compress";
   const shell = path.join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
   const { stdout } = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", script],

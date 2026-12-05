@@ -1,0 +1,681 @@
+mod hydrate;
+mod render;
+mod store;
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use metis_tui_protocol::{BodyRef, Durability, WireEnvelope};
+use metis_tui_render::StyledRow;
+use metis_tui_visual::{
+    CellDimensions, ImageCellSize, ImageDecodeLimits, ImageDimensions, ImageFormatKind,
+    parse_image_dimensions, transcode_to_png,
+};
+use metis_tui_widgets::{
+    BashExecutionCard, CompactToolCard, ThinkingDisplayMode, ToolDiffPayload,
+};
+use serde_json::Value;
+
+pub use store::DocStore;
+
+pub const DEFAULT_DOC_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_CONCURRENT_PAGE_REQUESTS: usize = 2;
+pub const DEFAULT_OVERSCAN_ENTRIES: usize = 4;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryKind {
+    User,
+    Assistant,
+    ToolCall,
+    ToolResult,
+    Compaction,
+    BranchSummary,
+    Bash,
+    Custom(String),
+    Notice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCardData {
+    pub card: CompactToolCard,
+    pub body_ref: Option<BodyRef>,
+    pub fetched_text: Option<String>,
+}
+
+impl ToolCardData {
+    pub(crate) fn accounted_bytes(&self) -> usize {
+        self.card.tool_call_id.capacity()
+            + self.card.parent_tool_call_id.as_ref().map_or(0, String::capacity)
+            + self.card.tool_name.capacity()
+            + self.card.args_summary.as_ref().map_or(0, String::capacity)
+            + self.card.output_preview.capacity()
+            + self.card.language.as_ref().map_or(0, String::capacity)
+            + self.fetched_text.as_ref().map_or(0, String::capacity)
+            + match &self.card.diff {
+                Some(ToolDiffPayload::BeforeAfter { old, new, .. }) => old.capacity() + new.capacity(),
+                Some(ToolDiffPayload::Unified { diff, .. }) => diff.capacity(),
+                None => 0,
+            }
+            + 160
+    }
+
+    pub(crate) fn to_render_card(&self) -> CompactToolCard {
+        let mut out = self.card.clone();
+        if let Some(fetched) = &self.fetched_text {
+            out.output_preview = fetched.clone();
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContentBlock {
+    pub part_id: String,
+    pub block_kind: String,
+    pub text: String,
+    pub next_byte_offset: u64,
+}
+
+impl ContentBlock {
+    fn accounted_bytes(&self) -> usize {
+        self.part_id.capacity() + self.block_kind.capacity() + self.text.capacity() + 64
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EntryImage {
+    pub image_id: u32,
+    pub generation: u64,
+    pub mime_type: String,
+    pub path: Option<String>,
+    pub png_bytes: Option<Arc<Vec<u8>>>,
+    pub dims: Option<ImageDimensions>,
+    pub accounted_bytes: usize,
+}
+
+impl EntryImage {
+    pub fn from_raw(
+        image_id: u32,
+        mime_type: String,
+        path: Option<String>,
+        raw_bytes: Option<&[u8]>,
+    ) -> Self {
+        let limits = ImageDecodeLimits::default();
+        let hint = ImageFormatKind::from_mime(&mime_type);
+        let (png_bytes, dims): (Option<Arc<Vec<u8>>>, Option<ImageDimensions>) = match raw_bytes {
+            Some(raw) if !raw.is_empty() => {
+                if let Ok((png, d)) = transcode_to_png(raw, hint, &limits) {
+                    (Some(Arc::new(png)), Some(d))
+                } else {
+                    (None, parse_image_dimensions(raw, hint).map(|(_, d)| d))
+                }
+            }
+            _ => (None, None),
+        };
+        let png_len = png_bytes.as_ref().map_or(0, |b| b.len());
+        let decoded = dims.map_or(0, |d| d.decoded_rgba_bytes().min(usize::MAX as u64) as usize);
+        let accounted_bytes = png_len.saturating_add(decoded).saturating_add(128);
+        Self {
+            image_id,
+            generation: 1,
+            mime_type,
+            path,
+            png_bytes,
+            dims,
+            accounted_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HydratedBody {
+    pub blocks: Vec<ContentBlock>,
+    pub images: Vec<EntryImage>,
+    pub tool_card: Option<ToolCardData>,
+    pub child_tools: Vec<ToolCardData>,
+    pub bash_card: Option<BashExecutionCard>,
+    pub custom_payload: Option<Value>,
+    pub fetched_body: Option<String>,
+    pub accounted_bytes: usize,
+}
+
+impl HydratedBody {
+    pub(crate) fn empty() -> Self {
+        Self {
+            blocks: Vec::new(),
+            images: Vec::new(),
+            tool_card: None,
+            child_tools: Vec::new(),
+            bash_card: None,
+            custom_payload: None,
+            fetched_body: None,
+            accounted_bytes: 64,
+        }
+    }
+
+    pub fn recompute_bytes(&mut self) -> usize {
+        let mut total = 64usize;
+        for b in &self.blocks {
+            total += b.accounted_bytes();
+        }
+        for img in &self.images {
+            total += img.accounted_bytes;
+        }
+        if let Some(card) = &self.tool_card {
+            total += card.accounted_bytes();
+        }
+        for child in &self.child_tools {
+            total += child.accounted_bytes();
+        }
+        if let Some(bash) = &self.bash_card {
+            total += bash.command.capacity() + bash.output.capacity() + 96;
+        }
+        if let Some(fetched) = &self.fetched_body {
+            total += fetched.capacity();
+        }
+        self.accounted_bytes = total;
+        total
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderedImagePlacement {
+    pub image_id: u32,
+    pub generation: u64,
+    pub local_start_row: usize,
+    pub cell_size: ImageCellSize,
+    pub dims: ImageDimensions,
+    pub png_bytes: Arc<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ViewportImagePlacement {
+    pub image_id: u32,
+    pub generation: u64,
+    pub abs_start_row: usize,
+    pub cell_size: ImageCellSize,
+    pub dims: ImageDimensions,
+    pub png_bytes: Arc<Vec<u8>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderedEntryCache {
+    pub width: u16,
+    pub tools_expanded: bool,
+    pub thinking_mode: ThinkingDisplayMode,
+    pub kitty_graphics: bool,
+    pub cell_dims: CellDimensions,
+    pub is_live: bool,
+    pub rows: Vec<StyledRow>,
+    pub images: Vec<RenderedImagePlacement>,
+    pub accounted_bytes: usize,
+}
+
+impl RenderedEntryCache {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        width: u16,
+        tools_expanded: bool,
+        thinking_mode: ThinkingDisplayMode,
+        kitty_graphics: bool,
+        cell_dims: CellDimensions,
+        is_live: bool,
+        rows: Vec<StyledRow>,
+        images: Vec<RenderedImagePlacement>,
+    ) -> Self {
+        let accounted_bytes = render::estimate_rows_bytes(&rows) + images.len() * 96;
+        Self {
+            width,
+            tools_expanded,
+            thinking_mode,
+            kitty_graphics,
+            cell_dims,
+            is_live,
+            rows,
+            images,
+            accounted_bytes,
+        }
+    }
+
+    pub(crate) fn matches(
+        &self,
+        width: u16,
+        tools_expanded: bool,
+        thinking_mode: ThinkingDisplayMode,
+        kitty_graphics: bool,
+        cell_dims: CellDimensions,
+        is_live: bool,
+    ) -> bool {
+        self.width == width
+            && self.tools_expanded == tools_expanded
+            && self.thinking_mode == thinking_mode
+            && self.kitty_graphics == kitty_graphics
+            && self.cell_dims == cell_dims
+            && self.is_live == is_live
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DocEntry {
+    pub id: String,
+    pub live_id: Option<String>,
+    pub parent_id: Option<String>,
+    pub kind: EntryKind,
+    pub timestamp: String,
+    pub durability: Option<Durability>,
+    pub raw_bytes: u64,
+    pub oversized: bool,
+    pub truncated: bool,
+    pub body_ref: Option<BodyRef>,
+    pub image_rehydration_exhausted: bool,
+    pub last_touch: u64,
+    pub estimated_rows: usize,
+    pub is_live: bool,
+    pub hydrated: Option<HydratedBody>,
+    pub rendered: Option<RenderedEntryCache>,
+}
+
+impl DocEntry {
+    pub fn is_dehydrated(&self) -> bool {
+        self.hydrated.is_none()
+    }
+
+    pub fn has_pending_image_rehydration(&self) -> bool {
+        !self.image_rehydration_exhausted
+            && self.durability.is_some()
+            && self.body_ref.is_some()
+            && self
+                .hydrated
+                .as_ref()
+                .is_some_and(|h| h.images.iter().any(|img| img.png_bytes.is_none()))
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        self.hydrated.as_ref().map_or(0, |h| h.accounted_bytes)
+            + self.rendered.as_ref().map_or(0, |r| r.accounted_bytes)
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.rendered
+            .as_ref()
+            .map_or_else(|| self.estimated_rows.max(1), |r| r.rows.len().max(1))
+    }
+
+    pub fn first_user_line(&self) -> Option<String> {
+        if self.kind != EntryKind::User {
+            return None;
+        }
+        let body = self.hydrated.as_ref()?;
+        for block in &body.blocks {
+            if let Some(line) = block.text.lines().find(|l| !l.trim().is_empty()) {
+                return Some(line.trim().to_string());
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrollAnchor {
+    pub entry_id: String,
+    pub row_offset: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageDirection {
+    Initial,
+    Before,
+    After,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InflightPageRequest {
+    pub direction: PageDirection,
+    pub viewport_generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PageApplyOutcome {
+    Applied {
+        added_entries: usize,
+        drained_live_events: Vec<WireEnvelope>,
+    },
+    IgnoredObsoleteGeneration,
+    StaleNeedReopen,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClickableTranscriptCard {
+    pub entry_id: String,
+    pub custom_type: String,
+    pub start_row_in_viewport: usize,
+    pub end_row_in_viewport: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct RenderedTranscriptView {
+    pub rows: Vec<StyledRow>,
+    pub total_rows: usize,
+    pub scroll_top: usize,
+    pub visible_entry_range: Range<usize>,
+    pub sticky_prompt: Option<String>,
+    pub images: Vec<ViewportImagePlacement>,
+    pub clickable_cards: Vec<ClickableTranscriptCard>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use metis_tui_protocol::{
+        BlockDeltaPayload, EntryLinkPayload, HistoryItem, HistoryPagePayload, HistoryViewKind,
+        SnapshotKey, ToolPhase, ToolPreviewPayload, ToolStartedPayload,
+    };
+    use metis_tui_render::Theme;
+    use serde_json::json;
+
+    fn sample_snapshot(leaf: &str) -> SnapshotKey {
+        SnapshotKey {
+            connection_id: "conn-1".into(),
+            session_id: "sess-1".into(),
+            store_generation: 1,
+            branch_view_epoch: 1,
+            snapshot_leaf_id: Some(leaf.into()),
+            view_kind: HistoryViewKind::Chat,
+            projection_rev: 1,
+        }
+    }
+
+    fn make_history_item(id: &str, role: &str, text: &str) -> HistoryItem {
+        HistoryItem {
+            entry_id: id.into(),
+            parent_id: None,
+            entry_type: "message".into(),
+            role: Some(role.into()),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            custom_type: None,
+            tool_call_id: None,
+            parent_tool_call_id: None,
+            group_key: None,
+            preview_text: Some(text.into()),
+            truncated: false,
+            oversized: false,
+            raw_bytes: text.len() as u64,
+            body_ref: Some(BodyRef {
+                entry_id: id.into(),
+                block_id: None,
+                total_bytes: text.len() as u64,
+                mime_type: None,
+            }),
+            body: Some(json!({
+                "id": id,
+                "type": "message",
+                "message": { "role": role, "content": text }
+            })),
+        }
+    }
+
+    #[test]
+    fn lru_eviction_drops_offscreen_bodies_and_rendered_rows_together_under_tight_budget() {
+        let theme = Theme::metis_default();
+        let mut store = DocStore::new(12 * 1024);
+        let items: Vec<HistoryItem> = (0..40)
+            .map(|i| make_history_item(&format!("e{i:03}"), "assistant", &"payload word ".repeat(30)))
+            .collect();
+        let req_id = "open-1".to_string();
+        let generation = store.register_page_request(req_id.clone(), PageDirection::Initial);
+        let outcome = store.apply_history_page(
+            Some(&req_id),
+            HistoryPagePayload {
+                snapshot: sample_snapshot("e039"),
+                items,
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: false,
+                high_water_seq: 1,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: generation,
+            },
+        );
+        assert!(matches!(outcome, PageApplyOutcome::Applied { added_entries: 40, .. }));
+
+        let view = store.build_viewport(80, 12, &theme, false, ThinkingDisplayMode::Hidden);
+        assert!(store.eviction_count() > 0, "must evict offscreen entries under tight budget");
+        assert!(
+            store.cached_bytes() <= store.max_budget_bytes() + 16 * 1024,
+            "cached bytes should stay bounded near viewport working set"
+        );
+        assert!(store.entries()[0].is_dehydrated());
+        assert!(store.entries()[0].rendered.is_none());
+        let evicted_est_rows = store.entries()[0].estimated_rows;
+        let evictions_after_first = store.eviction_count();
+        let tail_idx = view.visible_entry_range.end - 1;
+        assert!(!store.entries()[tail_idx].is_dehydrated());
+
+        for _ in 0..5 {
+            let _ = store.build_viewport(80, 12, &theme, false, ThinkingDisplayMode::Hidden);
+            assert!(store.entries()[0].is_dehydrated());
+            assert!(store.entries()[0].rendered.is_none());
+            assert_eq!(store.entries()[0].estimated_rows, evicted_est_rows);
+            assert_eq!(store.eviction_count(), evictions_after_first);
+        }
+
+        assert!(store.entries()[0].body_ref.is_some());
+        store.jump_to_ratio(0.0, 12);
+        let (needed, _) = store.take_needed_rehydrations(12, 4);
+        assert!(needed.iter().any(|(_, id)| id == "e000"));
+        assert!(
+            !store
+                .take_needed_rehydrations(12, 4)
+                .0
+                .iter()
+                .any(|(_, id)| id == "e000")
+        );
+        store.apply_body_part(metis_tui_protocol::BodyPartResultPayload {
+            entry_id: "e000".into(),
+            block_id: None,
+            byte_offset: 0,
+            total_bytes: 28,
+            text: Some("Recovered body for entry 000".into()),
+            blob_id: None,
+            eof: true,
+            truncated: false,
+        });
+        assert!(!store.entries()[0].is_dehydrated());
+        let recovered_view = store.build_viewport(80, 12, &theme, false, ThinkingDisplayMode::Hidden);
+        let rendered_text: String = recovered_view
+            .rows
+            .iter()
+            .map(|r| r.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered_text.contains("Recovered body for entry 000"));
+        assert!(!rendered_text.contains("[e000 dehydrated"));
+    }
+
+    #[test]
+    fn scroll_anchor_stays_stable_across_prepend_and_width_resize() {
+        let theme = Theme::metis_default();
+        let mut store = DocStore::default();
+
+        let tail_items: Vec<HistoryItem> = (50..60)
+            .map(|i| {
+                make_history_item(
+                    &format!("e{i:03}"),
+                    "assistant",
+                    &format!("Entry {i} with enough prose words to wrap across multiple rows on narrow screens."),
+                )
+            })
+            .collect();
+        let r1 = "r-open".to_string();
+        let g1 = store.register_page_request(r1.clone(), PageDirection::Initial);
+        store.apply_history_page(
+            Some(&r1),
+            HistoryPagePayload {
+                snapshot: sample_snapshot("e059"),
+                items: tail_items,
+                older_cursor: Some("cur-49".into()),
+                newer_cursor: None,
+                has_more_older: true,
+                has_more_newer: false,
+                high_water_seq: 10,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: g1,
+            },
+        );
+        let _ = store.build_viewport(80, 10, &theme, false, ThinkingDisplayMode::Hidden);
+        store.scroll_by(-12, 10);
+        assert!(!store.follow_tail());
+        let anchor_before = store.anchor().cloned().expect("must have content-relative anchor");
+        let view_before = store.build_viewport(80, 10, &theme, false, ThinkingDisplayMode::Hidden);
+        let top_text_before = view_before.rows[0].plain_text();
+
+        let older_items: Vec<HistoryItem> = (30..50)
+            .map(|i| make_history_item(&format!("e{i:03}"), "user", &format!("Older prompt {i}")))
+            .collect();
+        let r2 = "r-before".to_string();
+        let g2 = store.register_page_request(r2.clone(), PageDirection::Before);
+        store.apply_history_page(
+            Some(&r2),
+            HistoryPagePayload {
+                snapshot: sample_snapshot("e059"),
+                items: older_items,
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: true,
+                high_water_seq: 10,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: g2,
+            },
+        );
+
+        let view_after_prepend = store.build_viewport(80, 10, &theme, false, ThinkingDisplayMode::Hidden);
+        assert_eq!(store.anchor(), Some(&anchor_before));
+        assert!(view_after_prepend.scroll_top > view_before.scroll_top);
+        assert_eq!(view_after_prepend.rows[0].plain_text(), top_text_before);
+
+        let _view_after_resize = store.build_viewport(42, 10, &theme, false, ThinkingDisplayMode::Hidden);
+        assert_eq!(
+            store.anchor().map(|a| a.entry_id.as_str()),
+            Some(anchor_before.entry_id.as_str())
+        );
+    }
+
+    #[test]
+    fn entry_link_rebinds_live_entry_and_tool_preview_replaces_snapshot() {
+        let mut store = DocStore::default();
+        store.apply_block_delta(BlockDeltaPayload {
+            run_id: "run-1".into(),
+            live_id: "live-msg-1".into(),
+            part_id: "0".into(),
+            block_kind: "text".into(),
+            offset: 0,
+            delta: "Hello ".into(),
+        });
+        store.apply_block_delta(BlockDeltaPayload {
+            run_id: "run-1".into(),
+            live_id: "live-msg-1".into(),
+            part_id: "0".into(),
+            block_kind: "text".into(),
+            offset: 6,
+            delta: "Metis".into(),
+        });
+        store.apply_entry_link(EntryLinkPayload {
+            live_id: Some("live-msg-1".into()),
+            entry_id: "persisted-001".into(),
+            parent_id: None,
+            entry_type: "message".into(),
+            durability: Durability::Written,
+            snapshot_leaf_id: Some("persisted-001".into()),
+            store_generation: 2,
+        });
+        assert!(store.get_entry("persisted-001").is_some());
+        assert!(store.get_entry("live-msg-1").is_none());
+
+        store.apply_tool_started(ToolStartedPayload {
+            run_id: "run-1".into(),
+            live_id: "tc-parent".into(),
+            tool_call_id: "tc-parent".into(),
+            parent_tool_call_id: None,
+            tool_name: "codemode".into(),
+            phase: ToolPhase::ArgsReceived,
+            args_summary: Some("script.ts".into()),
+        });
+        store.apply_tool_preview(ToolPreviewPayload {
+            run_id: "run-1".into(),
+            live_id: "tc-parent".into(),
+            tool_call_id: "tc-parent".into(),
+            parent_tool_call_id: None,
+            replace: true,
+            preview_text: "first snapshot".into(),
+            truncated: false,
+            body_ref: None,
+        });
+        store.apply_tool_preview(ToolPreviewPayload {
+            run_id: "run-1".into(),
+            live_id: "tc-parent".into(),
+            tool_call_id: "tc-parent".into(),
+            parent_tool_call_id: None,
+            replace: true,
+            preview_text: "replaced snapshot".into(),
+            truncated: false,
+            body_ref: None,
+        });
+        store.apply_tool_started(ToolStartedPayload {
+            run_id: "run-1".into(),
+            live_id: "tc-child".into(),
+            tool_call_id: "tc-child".into(),
+            parent_tool_call_id: Some("tc-parent".into()),
+            tool_name: "read".into(),
+            phase: ToolPhase::Executing,
+            args_summary: None,
+        });
+        let parent = store.get_entry("tc-parent").expect("parent tool entry");
+        let hydrated = parent.hydrated.as_ref().expect("hydrated");
+        assert_eq!(
+            hydrated.tool_card.as_ref().unwrap().card.output_preview,
+            "replaced snapshot"
+        );
+        assert_eq!(hydrated.child_tools.len(), 1);
+        assert_eq!(hydrated.child_tools[0].card.tool_name, "read");
+    }
+
+    #[test]
+    fn viewport_generation_cancels_obsolete_page_responses() {
+        let mut store = DocStore::default();
+        let req1 = "req-old".to_string();
+        let gen1 = store.register_page_request(req1.clone(), PageDirection::Before);
+        let cancelled = store.bump_viewport_generation();
+        assert_eq!(cancelled, vec![req1.clone()]);
+
+        let res = store.apply_history_page(
+            Some(&req1),
+            HistoryPagePayload {
+                snapshot: sample_snapshot("e001"),
+                items: vec![make_history_item("e001", "user", "stale")],
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: false,
+                high_water_seq: 1,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: gen1,
+            },
+        );
+        assert_eq!(res, PageApplyOutcome::IgnoredObsoleteGeneration);
+        assert!(store.is_empty());
+    }
+}

@@ -15,10 +15,18 @@ import {
   PROGRESS_WIDGET_ID,
 } from "./types.ts";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { lazyRequireSync } from "../lazy-extension.ts";
 import { saveConfig, persistConfig } from "./config.ts";
 import { formatTokens, formatCharProgress, formatCompactCount } from "./stats.ts";
-import { Text } from "@earendil-works/pi-tui";
 import { openPrunerSettings, protectedToolsDisplay } from "./settings.ts";
+import { isNativeUiMode } from "../tui-host/metis-bridges/native-hook.ts";
+
+const loadPiTui = lazyRequireSync<typeof import("@earendil-works/pi-tui")>(
+  import.meta.url,
+  "@earendil-works/pi-tui",
+  typeof require === "function" ? require : undefined,
+);
+const loadCondenseTextSync = () => loadPiTui().Text;
 import {
   optionLabel, optionValues, parseScalar, rowDescription, scalarRow,
   type ScalarValue, writeScalar,
@@ -272,6 +280,42 @@ function startPrunerWidget(
     requestRender?.();
   };
 
+  const formatRows = (): string[] =>
+    rows.map((row) => {
+      const count = `${row.toolCallCount} tool call${row.toolCallCount === 1 ? "" : "s"}`;
+      if (row.status === "running") {
+        const frame = SPINNER_FRAMES[Math.floor(Date.now() / SPINNER_INTERVAL_MS) % SPINNER_FRAMES.length];
+        const chars =
+          row.receivedChars > 0
+            ? ` · ${formatCharProgress(row.receivedChars, row.rawChars)}`
+            : "";
+        return `${frame} ${row.label} · ${count}${chars}`;
+      } else if (row.status === "done") {
+        return `✓ ${row.label} · ${count} · ${formatCharProgress(row.receivedChars, row.rawChars)}`;
+      } else if (row.status === "skipped") {
+        return `⚠ ${row.label} · ${count} · skipped`;
+      } else {
+        return `○ ${row.label} · ${count} · pending`;
+      }
+    });
+
+  if (isNativeUiMode(ctx)) {
+    const pushLines = () => ctx.ui.setWidget(PROGRESS_WIDGET_ID, formatRows(), { placement: "aboveEditor" });
+    pushLines();
+    return {
+      updateRow(index: number, status: RowStatus, chars?: number) {
+        if (index >= 0 && index < rows.length) {
+          rows[index].status = status;
+          if (chars !== undefined) rows[index].receivedChars = chars;
+          pushLines();
+        }
+      },
+      clearWidget() {
+        ctx.ui.setWidget(PROGRESS_WIDGET_ID, undefined);
+      },
+    };
+  }
+
   ctx.ui.setWidget(
     PROGRESS_WIDGET_ID,
     (tui, _theme) => {
@@ -280,23 +324,7 @@ function startPrunerWidget(
       return {
         invalidate() {},
         render(_width: number): string[] {
-          return rows.map((row) => {
-            const count = `${row.toolCallCount} tool call${row.toolCallCount === 1 ? "" : "s"}`;
-            if (row.status === "running") {
-              const frame = SPINNER_FRAMES[Math.floor(Date.now() / SPINNER_INTERVAL_MS) % SPINNER_FRAMES.length];
-              const chars =
-                row.receivedChars > 0
-                  ? ` · ${formatCharProgress(row.receivedChars, row.rawChars)}`
-                  : "";
-              return `${frame} ${row.label} · ${count}${chars}`;
-            } else if (row.status === "done") {
-              return `✓ ${row.label} · ${count} · ${formatCharProgress(row.receivedChars, row.rawChars)}`;
-            } else if (row.status === "skipped") {
-              return `⚠ ${row.label} · ${count} · skipped`;
-            } else {
-              return `○ ${row.label} · ${count} · pending`;
-            }
-          });
+          return formatRows();
         },
       };
     },
@@ -804,6 +832,7 @@ export function registerCommands(
     const turnIndex = details?.turnIndex ?? "?";
     const toolCount = normalizeSummaryToolCallRefs(details).length;
     const header = theme.fg("accent", `[pruner] Turn ${turnIndex} summary (${toolCount} tool${toolCount === 1 ? "" : "s"})`);
+    const Text = loadCondenseTextSync();
     if (expanded) {
       return new Text(header + "\n" + message.content, 0, 0);
     }

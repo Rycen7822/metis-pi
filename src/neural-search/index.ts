@@ -7,6 +7,8 @@ import { scanOptOutReason } from "./native/paths.ts";
 import { loadConfig } from "./config.ts";
 import { createMentionWrapper } from "./ui/mentions.ts";
 import { SearchRuntime } from "./session.ts";
+import { COMPLETION_BRIDGE_ID, CompletionBridge } from "../tui-host/metis-bridges/completions.ts";
+import { ensureNativeBridge, isNativeUiMode } from "../tui-host/metis-bridges/native-hook.ts";
 
 export const SEARCH_TOOL_NAME = "neural_search";
 
@@ -104,6 +106,28 @@ export default function createNeuralSearch(pi: ExtensionAPI, isAvailable?: () =>
     if (config.mentions && ctx.mode === "tui") ctx.ui.addAutocompleteProvider(
       createMentionWrapper(runtime, () => epoch === sessionEpoch && isActive()),
     );
+    else if (config.mentions && isNativeUiMode(ctx)) {
+      ensureNativeBridge(ctx.ui, COMPLETION_BRIDGE_ID, () => new CompletionBridge())
+        ?.setMentionSource(async (query, signal, limit) => {
+        if (signal.aborted || epoch !== sessionEpoch || !isActive()) return [];
+        try {
+          const scope = runtime.current();
+          const finder = await runtime.ensureMain(scope, signal);
+          runtime.assertCurrent(scope);
+          if (signal.aborted || epoch !== sessionEpoch || !isActive()) return [];
+          const result = await finder.mixedSearch(query, { pageSize: limit });
+          runtime.assertCurrent(scope);
+          if (signal.aborted || !result.ok) return [];
+          return result.value.items.slice(0, limit).map((mixed) => ({
+            relativePath: mixed.item.relativePath,
+            label: mixed.type === "directory" ? mixed.item.dirName : mixed.item.fileName,
+            kind: mixed.type === "directory" ? "directory" : "file",
+          }));
+        } catch {
+          return [];
+        }
+      });
+    }
   });
   pi.on("before_agent_start", (_event, ctx) => { if (isActive()) runtime.bind(ctx); });
   pi.on("session_shutdown", () => { active = false; runtime.shutdown(); });

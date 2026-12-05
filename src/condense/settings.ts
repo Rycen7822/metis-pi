@@ -1,41 +1,14 @@
 import type { ContextPruneConfig } from "./types.ts";
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { DynamicBorder, getSettingsListTheme } from "@earendil-works/pi-coding-agent";
-import { Container, Text, SettingsList, type SettingItem } from "@earendil-works/pi-tui";
+import type { SettingItem, SettingsList } from "@earendil-works/pi-tui";
 import {
   SCALAR_ROWS, displayValue, fallbackValue, optionValues, parseScalar,
   rowDescription, type ScalarRow, writeScalar,
 } from "./setting-fields.ts";
 import { persistConfig } from "./config.ts";
-
-/**
- * Wraps a SettingsList with a border + title, delegating all input handling
- * to the inner list. Container alone doesn't handle input, so we must
- * forward handleInput manually.
- */
-class SettingsOverlay extends Container {
-  private readonly settingsList: SettingsList;
-
-  constructor(
-    title: string,
-    settingsList: SettingsList,
-  ) {
-    super();
-    this.settingsList = settingsList;
-    this.addChild(new DynamicBorder());
-    this.addChild(new Text(title, 0, 0));
-    this.addChild(settingsList);
-    this.addChild(new DynamicBorder());
-  }
-
-  handleInput(data: string) {
-    this.settingsList.handleInput(data);
-  }
-
-  invalidate() {
-    this.settingsList.invalidate();
-  }
-}
+import { openCondenseSettingsForm } from "../tui-host/metis-bridges/condense-form.ts";
+import { isNativeUiMode } from "../tui-host/metis-bridges/native-hook.ts";
+import type { NativeExtensionUIContext } from "../tui-host/native-ui-context.ts";
 
 export function protectedToolsDisplay(list: string[]): string {
   return list.length === 0 ? "(none)" : list.join(", ");
@@ -73,6 +46,43 @@ export async function openPrunerSettings(
 ): Promise<void> {
   const config = currentConfig.value;
   const availableModels = ctx.modelRegistry?.getAvailable() ?? [];
+
+  if (isNativeUiMode(ctx)) {
+    const nativeUi = ctx.ui as unknown as NativeExtensionUIContext;
+    await openCondenseSettingsForm(nativeUi, {
+      config,
+      availableModels: availableModels.map((m) => ({ id: m.id, provider: m.provider, name: m.name })),
+      applyConfig,
+      save: async (next) => {
+        await persistConfig((m, t) => ctx.ui.notify(m, t), next, save);
+      },
+      refreshStatus,
+      signal: ctx.signal,
+    });
+    return;
+  }
+
+  const [{ DynamicBorder, getSettingsListTheme }, { Container, Text, SettingsList: SettingsListClass }] = await Promise.all([
+    import("@earendil-works/pi-coding-agent"),
+    import("@earendil-works/pi-tui"),
+  ]);
+  class SettingsOverlay extends Container {
+    private readonly settingsList: SettingsList;
+    constructor(title: string, list: SettingsList) {
+      super();
+      this.settingsList = list;
+      this.addChild(new DynamicBorder());
+      this.addChild(new Text(title, 0, 0));
+      this.addChild(list);
+      this.addChild(new DynamicBorder());
+    }
+    handleInput(data: string) {
+      this.settingsList.handleInput(data);
+    }
+    override invalidate() {
+      this.settingsList.invalidate();
+    }
+  }
 
   const itemOf = (row: ScalarRow): SettingItem => ({
     id: row.id,
@@ -112,7 +122,7 @@ export async function openPrunerSettings(
             };
           }),
         ];
-        return new SettingsList(
+        return new SettingsListClass(
           modelItems,
           15,
           getSettingsListTheme(),
@@ -170,7 +180,7 @@ export async function openPrunerSettings(
     settingsList?.invalidate();
   };
 
-  settingsList = new SettingsList(
+  settingsList = new SettingsListClass(
     items,
     10,
     getSettingsListTheme(),

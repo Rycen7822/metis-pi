@@ -149,6 +149,7 @@ class PiNotifications:
                 continue
             if any(scope == sid and (ids is None or row["run_id"] in ids) for scope, ids, _ in self.waits.values()):
                 continue
+            ui_method = w.run.ui[row["ui_id"]].get("method") if row["ui_id"] and w and row["ui_id"] in w.run.ui else None
             result.append(
                 {
                     "notification_id": row["id"],
@@ -158,6 +159,7 @@ class PiNotifications:
                     "event": row["kind"],
                     "state": row["run_state"],
                     **({"ui_request_id": row["ui_id"]} if row["ui_id"] else {}),
+                    **({"question_method": ui_method} if ui_method else {}),
                 }
             )
         return result

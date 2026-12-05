@@ -8,29 +8,46 @@ import type { SubagentSession } from "../src/subagents/host/session.ts";
 import { OWNED_TOOL_SEARCH_ENTRY } from "../src/extension-paths.ts";
 import { commandChoices } from "../src/command-completions.ts";
 import { lazyModule } from "../src/lazy-extension.ts";
+import { isNativeUiMode } from "../src/tui-host/metis-bridges/native-hook.ts";
 
+type SubagentUiModules = {
+  subagentAttentionRenderer: (typeof import("../src/subagents/ui/rendering.ts"))["subagentAttentionRenderer"];
+  subagentToolRenderers: (typeof import("../src/subagents/ui/rendering.ts"))["subagentToolRenderers"];
+  subagentWidget: (typeof import("../src/subagents/ui/widget.ts"))["subagentWidget"];
+  WIDGET_FRAME_MS: (typeof import("../src/subagents/ui/widget.ts"))["WIDGET_FRAME_MS"];
+  SubagentViewer: (typeof import("../src/subagents/ui/viewer.ts"))["SubagentViewer"];
+};
 type SubagentModules = {
   loadConfig: (typeof import("../src/appearance/config.ts"))["loadConfig"];
   runtimePackage: (typeof import("../src/subagents/host/runtime-package.ts"))["runtimePackage"];
-  subagentAttentionRenderer: (typeof import("../src/subagents/ui/rendering.ts"))["subagentAttentionRenderer"];
-  subagentToolRenderers: (typeof import("../src/subagents/ui/rendering.ts"))["subagentToolRenderers"];
   SubagentSession: (typeof import("../src/subagents/host/session.ts"))["SubagentSession"];
   METIS_EVENTS: (typeof import("../src/collaboration.ts"))["METIS_EVENTS"];
   isSubagentsStatusRequest: (typeof import("../src/collaboration.ts"))["isSubagentsStatusRequest"];
 };
 
+const loadSubagentUiModules = lazyModule<SubagentUiModules>(() =>
+  Promise.all([
+    import("../src/subagents/ui/rendering.ts"),
+    import("../src/subagents/ui/widget.ts"),
+    import("../src/subagents/ui/viewer.ts"),
+  ]).then(([rendering, widget, viewer]) => ({
+    subagentAttentionRenderer: rendering.subagentAttentionRenderer,
+    subagentToolRenderers: rendering.subagentToolRenderers,
+    subagentWidget: widget.subagentWidget,
+    WIDGET_FRAME_MS: widget.WIDGET_FRAME_MS,
+    SubagentViewer: viewer.SubagentViewer,
+  })),
+);
+
 const loadSubagentModules = lazyModule<SubagentModules>(() =>
   Promise.all([
     import("../src/appearance/config.ts"),
     import("../src/subagents/host/runtime-package.ts"),
-    import("../src/subagents/ui/rendering.ts"),
     import("../src/subagents/host/session.ts"),
     import("../src/collaboration.ts"),
-  ]).then(([appearance, pkg, rendering, session, collaboration]) => ({
+  ]).then(([appearance, pkg, session, collaboration]) => ({
     loadConfig: appearance.loadConfig,
     runtimePackage: pkg.runtimePackage,
-    subagentAttentionRenderer: rendering.subagentAttentionRenderer,
-    subagentToolRenderers: rendering.subagentToolRenderers,
     SubagentSession: session.SubagentSession,
     METIS_EVENTS: collaboration.METIS_EVENTS,
     isSubagentsStatusRequest: collaboration.isSubagentsStatusRequest,
@@ -99,8 +116,11 @@ export default function subagents(pi: ExtensionAPI) {
     owner = undefined;
     warnedCodemode = false;
     let mods: SubagentModules;
+    let uiMods: SubagentUiModules | undefined;
     try {
+      const nativeUi = isNativeUiMode(ctx);
       mods = await loadSubagentModules();
+      if (!nativeUi) uiMods = await loadSubagentUiModules();
       if (!active || epoch !== generation) return;
       if (!runtime) {
         runtime = mods.runtimePackage();
@@ -115,7 +135,7 @@ export default function subagents(pi: ExtensionAPI) {
           namespace,
           exposure: "deferred",
           executionMode: "parallel",
-          ...mods.subagentToolRenderers(tool.name),
+          ...(uiMods ? uiMods.subagentToolRenderers(tool.name) : {}),
           execute: async (id, args, signal, _update, callCtx) => {
             if (blocked || conflict())
               throw new Error("Another subagent provider is enabled; choose one in pi config and reload");
@@ -124,8 +144,8 @@ export default function subagents(pi: ExtensionAPI) {
           },
         }));
       }
-      if (!rendererRegistered) {
-        pi.registerMessageRenderer("metis-subagent-attention", mods.subagentAttentionRenderer);
+      if (!rendererRegistered && uiMods) {
+        pi.registerMessageRenderer("metis-subagent-attention", uiMods.subagentAttentionRenderer);
         rendererRegistered = true;
       }
     } catch (error) {
@@ -165,7 +185,7 @@ export default function subagents(pi: ExtensionAPI) {
       request.activeCount += summary.count;
       request.activeIds.push(...summary.ids);
     });
-    owner = new mods.SubagentSession(pi, runtime, ctx, agentDir, readAppearance);
+    owner = new mods.SubagentSession(pi, runtime, ctx, agentDir, readAppearance, uiMods);
     if (hasTools()) codemodeReady(ctx, true);
   });
   pi.on("resources_discover", () => {

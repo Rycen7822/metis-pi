@@ -1,4 +1,5 @@
 // Upstream: https://github.com/nicobailon/pi-web-access (see src/pi-web-access/METIS.md).
+import { createRequire } from "node:module";
 import { hasMetisHostSDK } from "../src/pi-sdk/host.ts";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { KeyId } from "@earendil-works/pi-tui";
@@ -12,12 +13,23 @@ import {
 import {
   createEventProxy,
   lazyModule,
+  loadHostPackageSync,
   placeholderAction,
   type CapturedCommand,
   type CapturedShortcut,
 } from "../src/lazy-extension.ts";
 
 const loadWebAccessModule = lazyModule(() => import("../src/pi-web-access/dist/index.js"));
+const loadHostWebPiTui = () =>
+  loadHostPackageSync<typeof import("@earendil-works/pi-tui")>(
+    import.meta.url,
+    "@earendil-works/pi-tui",
+    typeof require === "function" ? require : undefined,
+  );
+const loadHostWebToolLayout = () => {
+  const req = typeof require === "function" ? require : createRequire(import.meta.url);
+  return req("../src/presentation/components/tool-layout.ts") as typeof import("../src/presentation/components/tool-layout.ts");
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -97,6 +109,8 @@ export default function webAccess(pi: ExtensionAPI): void {
           registerTool: (action: string, tool: ActionTool) => { loadedActions.set(action, tool); },
           toolName: "web_access",
           formatStoredContentCall: (args: string) => `tools.web_access({ action: "content", params: { ${args} } })`,
+          loadPiTui: loadHostWebPiTui,
+          loadToolLayout: loadHostWebToolLayout,
         });
         actions.clear();
         for (const [key, value] of loadedActions) actions.set(key, value);

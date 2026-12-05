@@ -36,11 +36,12 @@
     "check:entries": "node node_modules/tsc-native/bin/tsc -p tsconfig.json",
     "check:test": "node node_modules/tsc-native/bin/tsc -p config/typescript/test.json",
     "lint:tests": "node node_modules/oxlint/bin/oxlint test src/pi-web-access/test",
-    "lint:comments": "node node_modules/oxlint/bin/oxlint extensions src/pi-session-recall && node scripts/lint-semantic-comments.mjs",
+    "lint:comments": "node node_modules/oxlint/bin/oxlint extensions src/pi-session-recall src/tui-host src/btw/access-policy.ts src/condense/scalar-config.ts native/tui scripts/build-tui-host.mjs scripts/lint-tui-comments.mjs scripts/pty-verify-metis.mjs src/pi-sdk/metis-launcher.mjs test/protocol && node scripts/lint-semantic-comments.mjs && node scripts/lint-tui-comments.mjs",
     "lint:types": "node scripts/lint-types.mjs",
     "verify": "npm run build:plugins && npm run prepare:subagents && npm run check && npm run check:test && npm test && npm run test:plugins && npm run test:subagents",
     "preview": "node --experimental-strip-types scripts/preview.mjs",
     "test:pty": "node --experimental-strip-types scripts/pty-verify.mjs",
+    "test:pty:metis": "node --experimental-strip-types scripts/pty-verify-metis.mjs",
     "test:pty:strict": "node --experimental-strip-types scripts/pty-verify.mjs --strict",
     "check:execution": "node node_modules/tsc-native/bin/tsc -p config/typescript/execution.json",
     "check:condense": "node node_modules/tsc-native/bin/tsc -p config/typescript/condense.json",
@@ -54,7 +55,8 @@
     "build:recall": "node scripts/build-session-recall.mjs",
     "verify:neural-engine": "node scripts/neural-engine.mjs verify",
     "verify:native-assets": "node scripts/verify-native-assets.mjs",
-    "prepack": "npm run verify:pi-sdk && npm run verify:native-assets && npm run build:web-access && npm run prepare:subagents",
+    "build:tui-host": "node scripts/build-tui-host.mjs",
+    "prepack": "npm run verify:pi-sdk && npm run verify:native-assets && npm run build:tui-host && npm run build:web-access && npm run prepare:subagents",
     "test:subagents": "node scripts/python.mjs -m pytest -q test/subagents -n 4 --dist=worksteal -o cache_dir=.work/test-cache/subagents",
     "build:web-access": "node scripts/build-web-access.mjs",
     "test:web-access": "node scripts/test.mjs web-access",
@@ -170,6 +172,7 @@
     }
   },
   "bin": {
+    "metis": "src/pi-sdk/metis-launcher.mjs",
     "pi-web-access-mcp": "src/pi-web-access/dist/mcp-cli.js"
   }
 }

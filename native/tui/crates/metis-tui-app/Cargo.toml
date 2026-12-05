@@ -1,0 +1,30 @@
+[package]
+name = "metis-tui-app"
+version = "0.25.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Metis fullscreen Rust TUI frontend binary (metis) with isolated Node host supervisor"
+
+[[bin]]
+name = "metis"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+metis-tui-protocol = { path = "../metis-tui-protocol" }
+metis-tui-render = { path = "../metis-tui-render" }
+metis-tui-tty = { path = "../metis-tui-tty" }
+metis-tui-visual = { path = "../metis-tui-visual" }
+metis-tui-widgets = { path = "../metis-tui-widgets" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "io-util", "time", "sync", "process", "macros"] }
+unicode-segmentation = "1.12"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+tokio = { version = "1", features = ["net"] }
+
+[dev-dependencies]
+vt100 = "0.15"

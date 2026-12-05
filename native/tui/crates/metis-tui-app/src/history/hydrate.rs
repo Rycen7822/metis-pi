@@ -1,0 +1,418 @@
+use base64::Engine as _;
+use metis_tui_protocol::HistoryItem;
+use metis_tui_visual::KittyIdAllocator;
+use metis_tui_widgets::{BashExecutionCard, CompactToolCard, ToolCardStatus, ToolDiffPayload};
+use serde_json::Value;
+
+use crate::json_util::{bool_field, i32_field, str_field};
+
+use super::{ContentBlock, EntryImage, EntryKind, HydratedBody, ToolCardData};
+
+pub(super) fn classify_entry_kind(item: &HistoryItem) -> EntryKind {
+    match item.entry_type.as_str() {
+        "compaction" => EntryKind::Compaction,
+        "branch_summary" => EntryKind::BranchSummary,
+        "custom" | "custom_message" => {
+            EntryKind::Custom(item.custom_type.clone().unwrap_or_else(|| "custom".into()))
+        }
+        "message" => match item.role.as_deref() {
+            Some("user") => EntryKind::User,
+            Some("toolResult") => EntryKind::ToolResult,
+            Some("bashExecution") => EntryKind::Bash,
+            _ => EntryKind::Assistant,
+        },
+        other => EntryKind::Custom(other.to_string()),
+    }
+}
+
+pub(super) fn hydrate_from_history_item(
+    item: &HistoryItem,
+    kind: &EntryKind,
+    image_ids: &mut KittyIdAllocator,
+) -> Option<HydratedBody> {
+    if item.body.is_none()
+        && item.preview_text.as_deref().is_none_or(str::is_empty)
+        && item.body_ref.is_some()
+    {
+        return None;
+    }
+    let mut body = HydratedBody::empty();
+
+    if matches!(kind, EntryKind::Bash) {
+        let msg = item.body.as_ref().and_then(|v| v.get("message"));
+        let command = msg.and_then(|m| str_field(m, &["command"])).unwrap_or_default();
+        let mut output = msg
+            .and_then(|m| str_field(m, &["output"]))
+            .unwrap_or_else(|| extract_preview_text_from_item(item));
+        let exit_code = msg.and_then(|m| i32_field(m, &["exitCode"]));
+        let exclude_from_context = msg
+            .and_then(|m| bool_field(m, &["excludeFromContext"]))
+            .unwrap_or(false);
+        let cancelled = msg.and_then(|m| bool_field(m, &["cancelled"])).unwrap_or(false);
+        let truncated = msg.and_then(|m| bool_field(m, &["truncated"])).unwrap_or(false);
+        if cancelled {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str("(cancelled)");
+        } else if truncated {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            if let Some(full_path) = msg.and_then(|m| str_field(m, &["fullOutputPath"])) {
+                output.push_str(&format!("(output truncated; full output: {full_path})"));
+            } else {
+                output.push_str("(output truncated)");
+            }
+        }
+        let mut card = BashExecutionCard::new(command, exclude_from_context);
+        card.running = false;
+        card.exit_code = exit_code;
+        card.output = output;
+        body.bash_card = Some(card);
+        body.recompute_bytes();
+        return Some(body);
+    }
+
+    if matches!(kind, EntryKind::ToolResult | EntryKind::ToolCall) {
+        let preview = extract_preview_text_from_item(item);
+        let msg = item.body.as_ref().and_then(|v| v.get("message"));
+        let details = msg.and_then(|m| m.get("details"));
+        let tool_name = msg
+            .and_then(|m| str_field(m, &["toolName"]))
+            .unwrap_or_else(|| "tool".into());
+        let is_error = msg.and_then(|m| bool_field(m, &["isError"])).unwrap_or(false);
+        let args_summary = details.and_then(|d| str_field(d, &["path", "command", "summary"]));
+        let language = args_summary.as_deref().and_then(infer_language_from_summary);
+        let diff = extract_tool_diff(details, language.clone());
+        let exit_code = details.and_then(|d| i32_field(d, &["exitCode"]));
+        let status = if is_error {
+            ToolCardStatus::Failed {
+                duration_ms: None,
+                exit_code,
+            }
+        } else {
+            ToolCardStatus::Succeeded { duration_ms: None }
+        };
+        body.tool_card = Some(ToolCardData {
+            card: CompactToolCard {
+                tool_call_id: item.tool_call_id.clone().unwrap_or_else(|| item.entry_id.clone()),
+                parent_tool_call_id: item.parent_tool_call_id.clone(),
+                tool_name,
+                args_summary,
+                status,
+                output_preview: preview,
+                diff,
+                language,
+                truncated: item.truncated,
+                total_lines: None,
+                expanded_override: None,
+            },
+            body_ref: item.body_ref.clone(),
+            fetched_text: None,
+        });
+        hydrate_image_blocks(msg.and_then(|m| m.get("content")), image_ids, &mut body.images);
+        body.recompute_bytes();
+        return Some(body);
+    }
+
+    if let Some(content) = item
+        .body
+        .as_ref()
+        .and_then(|v| v.get("message"))
+        .and_then(|m| m.get("content"))
+    {
+        if let Some(s) = content.as_str() {
+            body.blocks.push(ContentBlock {
+                part_id: "0".into(),
+                block_kind: "text".into(),
+                text: s.to_string(),
+                next_byte_offset: s.len() as u64,
+            });
+        } else if let Some(arr) = content.as_array() {
+            for (i, block) in arr.iter().enumerate() {
+                let btype = block.get("type").and_then(Value::as_str).unwrap_or("text");
+                match btype {
+                    "text" => {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            body.blocks.push(ContentBlock {
+                                part_id: i.to_string(),
+                                block_kind: "text".into(),
+                                text: t.to_string(),
+                                next_byte_offset: t.len() as u64,
+                            });
+                        }
+                    }
+                    "thinking" => {
+                        if let Some(t) = block.get("thinking").and_then(Value::as_str) {
+                            body.blocks.push(ContentBlock {
+                                part_id: i.to_string(),
+                                block_kind: "thinking".into(),
+                                text: t.to_string(),
+                                next_byte_offset: t.len() as u64,
+                            });
+                        }
+                    }
+                    "toolCall" => {
+                        let name = str_field(block, &["name"]).unwrap_or_else(|| "tool".into());
+                        let id = str_field(block, &["id"]).unwrap_or_default();
+                        let args_summary = block
+                            .get("arguments")
+                            .and_then(|a| str_field(a, &["path", "command", "pattern"]));
+                        let language = args_summary.as_deref().and_then(infer_language_from_summary);
+                        body.child_tools.push(ToolCardData {
+                            card: CompactToolCard {
+                                tool_call_id: id,
+                                parent_tool_call_id: None,
+                                tool_name: name,
+                                args_summary,
+                                status: ToolCardStatus::Pending,
+                                output_preview: String::new(),
+                                diff: None,
+                                language,
+                                truncated: false,
+                                total_lines: None,
+                                expanded_override: None,
+                            },
+                            body_ref: None,
+                            fetched_text: None,
+                        });
+                    }
+                    "image" => {
+                        if let Some(img) = hydrate_image_block(block, image_ids) {
+                            body.images.push(img);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if body.blocks.is_empty() && body.tool_card.is_none() {
+        let text = extract_body_or_preview_text(item);
+        if !text.is_empty() {
+            body.blocks.push(ContentBlock {
+                part_id: "0".into(),
+                block_kind: "text".into(),
+                text: text.clone(),
+                next_byte_offset: text.len() as u64,
+            });
+        }
+    }
+
+    if matches!(kind, EntryKind::Custom(_)) {
+        body.custom_payload = item.body.clone();
+    }
+
+    body.recompute_bytes();
+    Some(body)
+}
+
+fn hydrate_image_block(block: &Value, image_ids: &mut KittyIdAllocator) -> Option<EntryImage> {
+    if block.get("type").and_then(Value::as_str) != Some("image") {
+        return None;
+    }
+    let mime = str_field(block, &["mimeType", "mime_type"]).unwrap_or_else(|| "image/png".into());
+    let path = str_field(block, &["path"]);
+    let raw = block
+        .get("data")
+        .and_then(Value::as_str)
+        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok());
+    let id = image_ids.allocate();
+    Some(EntryImage::from_raw(id, mime, path, raw.as_deref()))
+}
+
+fn hydrate_image_blocks(content: Option<&Value>, image_ids: &mut KittyIdAllocator, out: &mut Vec<EntryImage>) {
+    let Some(arr) = content.and_then(Value::as_array) else {
+        return;
+    };
+    for block in arr {
+        if let Some(img) = hydrate_image_block(block, image_ids) {
+            out.push(img);
+        }
+    }
+}
+
+pub(super) fn infer_language_from_summary(summary: &str) -> Option<String> {
+    let token = summary.split_whitespace().next()?;
+    let ext = token.rsplit('.').next()?;
+    if ext == token {
+        return None;
+    }
+    let lang = match ext.to_ascii_lowercase().as_str() {
+        "rs" => "rs",
+        "ts" | "mts" | "cts" | "tsx" => "ts",
+        "js" | "mjs" | "cjs" | "jsx" => "js",
+        "py" => "py",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" => "md",
+        "sh" | "bash" => "sh",
+        "go" => "go",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "hpp" => "cpp",
+        _ => return None,
+    };
+    Some(lang.to_string())
+}
+
+fn extract_tool_diff(details: Option<&Value>, language: Option<String>) -> Option<ToolDiffPayload> {
+    let details = details?;
+    if let Some(unified) = details.get("diff").and_then(Value::as_str)
+        && !unified.trim().is_empty()
+    {
+        return Some(ToolDiffPayload::Unified {
+            diff: unified.to_string(),
+            language,
+        });
+    }
+    if let (Some(old), Some(new)) = (
+        str_field(details, &["oldText", "old"]),
+        str_field(details, &["newText", "new"]),
+    ) {
+        return Some(ToolDiffPayload::BeforeAfter { old, new, language });
+    }
+    None
+}
+
+fn join_text_json_array(arr: &[Value]) -> Option<String> {
+    let parts: Vec<&str> = arr
+        .iter()
+        .filter_map(|b| b.get("text").and_then(Value::as_str))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
+fn extract_body_text(val: &Value) -> Option<String> {
+    if let Some(content) = val.get("message").and_then(|m| m.get("content")) {
+        if let Some(s) = content.as_str()
+            && !s.is_empty()
+        {
+            return Some(s.to_string());
+        }
+        if let Some(arr) = content.as_array()
+            && let Some(joined) = join_text_json_array(arr)
+        {
+            return Some(joined);
+        }
+    }
+    if let Some(text) = str_field(val, &["summary", "content"]).filter(|s| !s.is_empty()) {
+        return Some(text);
+    }
+    val.get("content")
+        .and_then(Value::as_array)
+        .and_then(|arr| join_text_json_array(arr))
+}
+
+fn oversized_placeholder(item: &HistoryItem) -> String {
+    if item.oversized {
+        format!(
+            "[oversized entry {} ({} bytes) — press Ctrl+O or load body]",
+            item.entry_id, item.raw_bytes
+        )
+    } else {
+        String::new()
+    }
+}
+
+fn extract_preview_text_from_item(item: &HistoryItem) -> String {
+    if let Some(preview) = &item.preview_text {
+        return preview.clone();
+    }
+    if let Some(text) = item.body.as_ref().and_then(extract_body_text) {
+        return text;
+    }
+    oversized_placeholder(item)
+}
+
+fn extract_body_or_preview_text(item: &HistoryItem) -> String {
+    if let Some(text) = item.body.as_ref().and_then(extract_body_text) {
+        return text;
+    }
+    if let Some(preview) = &item.preview_text {
+        return preview.clone();
+    }
+    oversized_placeholder(item)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn make_history_item(
+        entry_id: &str,
+        entry_type: &str,
+        custom_type: Option<&str>,
+        preview_text: Option<String>,
+        body: Option<Value>,
+    ) -> HistoryItem {
+        HistoryItem {
+            entry_id: entry_id.into(),
+            parent_id: None,
+            entry_type: entry_type.into(),
+            role: None,
+            timestamp: "2026-12-05T00:00:00Z".into(),
+            custom_type: custom_type.map(ToString::to_string),
+            tool_call_id: None,
+            parent_tool_call_id: None,
+            group_key: None,
+            preview_text,
+            truncated: true,
+            oversized: false,
+            raw_bytes: 4096,
+            body_ref: None,
+            body,
+        }
+    }
+
+    #[test]
+    fn hydrates_complete_body_for_long_compaction_branch_summary_and_custom_messages() {
+        let full_text = format!("{}TAIL_MARKER", "x".repeat(3000));
+        let truncated_preview = full_text[..2048].to_string();
+        let mut ids = KittyIdAllocator::default();
+
+        let compaction = make_history_item(
+            "c1",
+            "compaction",
+            None,
+            Some(truncated_preview.clone()),
+            Some(json!({ "type": "compaction", "summary": full_text })),
+        );
+        let c_body = hydrate_from_history_item(&compaction, &EntryKind::Compaction, &mut ids).unwrap();
+        assert_eq!(c_body.blocks[0].text, full_text);
+
+        let branch = make_history_item(
+            "b1",
+            "branch_summary",
+            None,
+            Some(truncated_preview.clone()),
+            Some(json!({ "type": "branch_summary", "summary": full_text })),
+        );
+        let b_body = hydrate_from_history_item(&branch, &EntryKind::BranchSummary, &mut ids).unwrap();
+        assert_eq!(b_body.blocks[0].text, full_text);
+
+        let custom = make_history_item(
+            "m1",
+            "custom_message",
+            Some("note"),
+            Some(truncated_preview.clone()),
+            Some(json!({ "type": "custom_message", "customType": "note", "content": full_text })),
+        );
+        let m_body =
+            hydrate_from_history_item(&custom, &EntryKind::Custom("note".into()), &mut ids).unwrap();
+        assert_eq!(m_body.blocks[0].text, full_text);
+
+        let fallback = make_history_item(
+            "c2",
+            "compaction",
+            None,
+            Some(truncated_preview.clone()),
+            None,
+        );
+        let f_body = hydrate_from_history_item(&fallback, &EntryKind::Compaction, &mut ids).unwrap();
+        assert_eq!(f_body.blocks[0].text, truncated_preview);
+    }
+}

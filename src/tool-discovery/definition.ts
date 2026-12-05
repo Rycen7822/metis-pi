@@ -1,13 +1,28 @@
+import { createRequire } from "node:module";
 import type { ExtensionAPI, ToolDefinition, ToolInfo } from "@earendil-works/pi-coding-agent";
 import { renderToolSignature, resolveSchemaRef } from "@earendil-works/pi-codemode";
 import { Type, type Static } from "typebox";
-import { createHangingText } from "../presentation/components/rows.ts";
-import { toolResultBody } from "../presentation/components/tool-layout.ts";
 import { safeText, toolBullet } from "../presentation/terminal-text.ts";
 import {
   DEFAULT_TOOL_SEARCH_LIMIT, TOOL_SEARCH_NAME, describeToolText, isCallable, isLoadable, isVisible,
   rankTools, scriptName,
 } from "./search.ts";
+
+let cachedToolSearchUi:
+  | {
+      createHangingText: (typeof import("../presentation/components/rows.ts"))["createHangingText"];
+      toolResultBody: (typeof import("../presentation/components/tool-layout.ts"))["toolResultBody"];
+    }
+  | undefined;
+function loadToolSearchUiSync() {
+  if (!cachedToolSearchUi) {
+    const req = typeof require === "function" ? require : createRequire(import.meta.url);
+    const rows = req("../presentation/components/rows.ts") as typeof import("../presentation/components/rows.ts");
+    const layout = req("../presentation/components/tool-layout.ts") as typeof import("../presentation/components/tool-layout.ts");
+    cachedToolSearchUi = { createHangingText: rows.createHangingText, toolResultBody: layout.toolResultBody };
+  }
+  return cachedToolSearchUi;
+}
 
 const MAX_LIMIT = 25;
 
@@ -157,6 +172,7 @@ export function createToolSearchDefinition(
       return toolResult(discoveryResult(tools, input, onDescribe));
     },
     renderCall(input, theme, context) {
+      const { createHangingText } = loadToolSearchUiSync();
       const label = input.action === "describe" ? `describe ${input.name ?? ""}` : `search ${input.query ?? ""}`;
       const scope = input.namespace ? ` namespace=${input.namespace}` : "";
       const limit = input.limit === undefined ? "" : ` limit=${input.limit}`;
@@ -165,6 +181,7 @@ export function createToolSearchDefinition(
       return createHangingText(`${toolBullet(context, theme)} ${theme.fg("toolTitle", TOOL_SEARCH_NAME)} ${theme.fg("text", content)}`);
     },
     renderResult(result, options, theme) {
+      const { toolResultBody } = loadToolSearchUiSync();
       const details = result.details;
       if (!details || !Array.isArray(details.matches) || !Array.isArray(details.activated)) {
         const message = safeText(result.content.flatMap(block => block.type === "text" ? [block.text] : []).join("\n"));
