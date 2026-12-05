@@ -872,10 +872,13 @@ fn fetch_git_changes_with_cancel(
     }
 }
 
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 struct CoalescingWorker<Req: Send + 'static, Res: Send + 'static> {
     slot: Arc<(Mutex<Option<Req>>, Condvar)>,
     cancel: CancelSignal,
     rx: mpsc::Receiver<Res>,
+    wake_cb: Arc<Mutex<Option<WakeCallback>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -893,8 +896,10 @@ impl<Req: Send + 'static, Res: Send + 'static> CoalescingWorker<Req, Res> {
         let slot = Arc::new((Mutex::new(None::<Req>), Condvar::new()));
         let cancel = CancelSignal::new();
         let (tx, rx) = mpsc::channel();
+        let wake_cb: Arc<Mutex<Option<WakeCallback>>> = Arc::new(Mutex::new(None));
         let slot_bg = Arc::clone(&slot);
         let cancel_bg = cancel.clone();
+        let wake_bg = Arc::clone(&wake_cb);
 
         let worker = thread::Builder::new()
             .name(thread_name.to_string())
@@ -923,6 +928,10 @@ impl<Req: Send + 'static, Res: Send + 'static> CoalescingWorker<Req, Res> {
                         if tx.send(res).is_err() {
                             break;
                         }
+                        let cb = wake_bg.lock().ok().and_then(|g| g.as_ref().cloned());
+                        if let Some(cb) = cb {
+                            cb();
+                        }
                     }
                 }
                 on_exit(&mut state);
@@ -933,7 +942,14 @@ impl<Req: Send + 'static, Res: Send + 'static> CoalescingWorker<Req, Res> {
             slot,
             cancel,
             rx,
+            wake_cb,
             worker,
+        }
+    }
+
+    fn set_wake_cb(&self, cb: Option<WakeCallback>) {
+        if let Ok(mut guard) = self.wake_cb.lock() {
+            *guard = cb;
         }
     }
 
@@ -1008,6 +1024,15 @@ impl ServeIpcClient {
         Self { worker }
     }
 
+    pub fn set_wake_cb(&self, cb: Option<WakeCallback>) {
+        self.worker.set_wake_cb(cb);
+    }
+
+    pub fn with_wake_cb(self, cb: WakeCallback) -> Self {
+        self.worker.set_wake_cb(Some(cb));
+        self
+    }
+
     /// Schedule a non-blocking git summary refresh for `cwd` (latest-wins coalescing).
     pub fn request_git_changes(&self, cwd: PathBuf) {
         self.worker.enqueue(cwd);
@@ -1049,6 +1074,15 @@ impl SearchDaemonClient {
             worker,
             next_gen: AtomicU64::new(1),
         }
+    }
+
+    pub fn set_wake_cb(&self, cb: Option<WakeCallback>) {
+        self.worker.set_wake_cb(cb);
+    }
+
+    pub fn with_wake_cb(self, cb: WakeCallback) -> Self {
+        self.worker.set_wake_cb(Some(cb));
+        self
     }
 
     /// Enqueue an asynchronous `@` fuzzy file search (never blocks; supersedes older unstarted query).

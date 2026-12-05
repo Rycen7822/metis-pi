@@ -273,6 +273,57 @@ fn serve_ipc_client_preserves_full_env_snapshot_across_requests() {
 }
 
 #[test]
+fn native_services_invoke_wake_callback_on_completion() {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let tmp = std::env::temp_dir().join(format!("metis-wake-cb-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(tmp.join(".git")).unwrap();
+    fs::write(tmp.join(".git/HEAD"), "ref: refs/heads/wake-test\n").unwrap();
+
+    let missing = tmp.join("missing.sock").to_string_lossy().into_owned();
+    let serve_flag = Arc::new((Mutex::new(false), Condvar::new()));
+    let serve_flag_cb = Arc::clone(&serve_flag);
+    let serve = ServeIpcClient::with_timeout(missing.clone(), Duration::from_millis(50))
+        .with_wake_cb(Arc::new(move || {
+            let (lock, cv) = &*serve_flag_cb;
+            if let Ok(mut g) = lock.lock() {
+                *g = true;
+                cv.notify_all();
+            }
+        }));
+    serve.request_git_changes(tmp.clone());
+    let (lock, cv) = &*serve_flag;
+    let guard = lock.lock().unwrap();
+    let (guard, _) = cv
+        .wait_timeout_while(guard, Duration::from_secs(2), |woken| !*woken)
+        .unwrap();
+    assert!(*guard, "ServeIpcClient wake callback was not invoked");
+    assert!(matches!(serve.poll_git_changes(), Some(ServiceOutcome::Unavailable(_))));
+
+    let search_flag = Arc::new((Mutex::new(false), Condvar::new()));
+    let search_flag_cb = Arc::clone(&search_flag);
+    let search = SearchDaemonClient::with_timeout(missing, Duration::from_millis(50));
+    search.set_wake_cb(Some(Arc::new(move || {
+        let (lock, cv) = &*search_flag_cb;
+        if let Ok(mut g) = lock.lock() {
+            *g = true;
+            cv.notify_all();
+        }
+    })));
+    let _ = search.request_file_search(tmp.clone(), "lib".into(), 10);
+    let (slock, scv) = &*search_flag;
+    let sguard = slock.lock().unwrap();
+    let (sguard, _) = scv
+        .wait_timeout_while(sguard, Duration::from_secs(2), |woken| !*woken)
+        .unwrap();
+    assert!(*sguard, "SearchDaemonClient wake callback was not invoked");
+    assert!(matches!(search.poll_file_search(), Some(ServiceOutcome::Unavailable(_))));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn all_widgets_render_cleanly_without_panics_across_narrow_and_wide_viewports() {
     let theme = Theme::metis_default();
     let emitter = DiffEmitter::default();
