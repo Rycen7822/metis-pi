@@ -185,12 +185,15 @@ var NativeAuthController = class {
       tx.settled = true;
       this.pending.delete(loginId);
       const model = await this.deps.onAuthenticated?.(provider.id);
+      const finalStep = {
+        done: true,
+        provider: provider.id,
+        ...model ? { model } : {}
+      };
       if (tx.waiter) {
-        deliverStep(tx, {
-          done: true,
-          provider: provider.id,
-          ...model ? { model } : {}
-        });
+        deliverStep(tx, finalStep);
+      } else if (this.deps.onAsyncFinish) {
+        this.deps.onAsyncFinish(loginId, true, finalStep);
       } else {
         ui?.notify(`Logged in to ${provider.name}`, "info");
       }
@@ -201,7 +204,11 @@ var NativeAuthController = class {
       if (tx.waiter) {
         deliverStep(tx, err);
       } else if (!abortController.signal.aborted) {
-        ui?.notify(`Login failed for ${provider.name}: ${err.message}`, "error");
+        if (this.deps.onAsyncFinish) {
+          this.deps.onAsyncFinish(loginId, false, void 0, err.message);
+        } else {
+          ui?.notify(`Login failed for ${provider.name}: ${err.message}`, "error");
+        }
       }
     });
     return waitForNextStep(tx);
@@ -1750,7 +1757,8 @@ var NativeHostServer = class {
         bootId: this.bootId,
         connectionId: this.connectionId,
         uiContext: this.uiController.context,
-        requestBootDecision: (req) => this.requestBootDecision(req)
+        requestBootDecision: (req) => this.requestBootDecision(req),
+        sendAuthResult: (loginId, ok, result, error) => this.sendResponse(`auth-done:${loginId}`, ok, result, error)
       });
       if (this.disposed) {
         await session.dispose?.();
@@ -2351,6 +2359,7 @@ var WireStreamDecoder = class {
 var DualLaneScheduler = class {
   controlCredit;
   dataCredit;
+  maxDataCreditWindow;
   maxDataQueueBytes;
   maxLineBytes;
   maxBinaryBytes;
@@ -2363,14 +2372,19 @@ var DualLaneScheduler = class {
   constructor(options = {}) {
     this.controlCredit = options.controlCreditBytes ?? DEFAULT_CONTROL_CREDIT_BYTES;
     this.dataCredit = options.dataCreditBytes ?? DEFAULT_DATA_CREDIT_BYTES;
+    this.maxDataCreditWindow = this.dataCredit;
     this.maxDataQueueBytes = options.maxDataQueueBytes ?? DEFAULT_DATA_CREDIT_BYTES * 2;
     this.maxLineBytes = options.maxLineBytes ?? DEFAULT_MAX_JSON_LINE_BYTES;
     this.maxBinaryBytes = options.maxBinaryBytes ?? DEFAULT_MAX_BINARY_FRAME_BYTES;
   }
   grantCredit(lane, bytes) {
     if (!Number.isFinite(bytes) || bytes <= 0) return;
-    if (lane === "control") this.controlCredit += Math.floor(bytes);
-    else if (lane === "data") this.dataCredit += Math.floor(bytes);
+    const inc = Math.floor(bytes);
+    if (lane === "control") this.controlCredit += inc;
+    else if (lane === "data") {
+      this.dataCredit += inc;
+      if (this.dataCredit > this.maxDataCreditWindow) this.maxDataCreditWindow = this.dataCredit;
+    }
   }
   availableCredit(lane) {
     if (lane === "control") return this.controlCredit;
@@ -2426,8 +2440,9 @@ var DualLaneScheduler = class {
             ...envelope,
             payload: { ...prev, delta: prev.delta + next.delta }
           };
-          const mergedEncoded = tryEncodeJsonLine(mergedEnvelope, this.maxLineBytes);
-          if (mergedEncoded) {
+          const maxCoalescedBytes = this.maxDataCreditWindow > 0 ? Math.min(this.maxLineBytes, this.maxDataCreditWindow) : this.maxLineBytes;
+          const mergedEncoded = tryEncodeJsonLine(mergedEnvelope, maxCoalescedBytes);
+          if (mergedEncoded && (this.maxDataCreditWindow === 0 || mergedEncoded.length <= this.maxDataCreditWindow)) {
             const nextBytes = this.dataQueuedBytes - last.encoded.length + mergedEncoded.length;
             if (nextBytes <= this.maxDataQueueBytes) {
               this.dataQueuedBytes = nextBytes;
@@ -2440,7 +2455,7 @@ var DualLaneScheduler = class {
       }
     }
     const encoded = encodeJsonLine(envelope, this.maxLineBytes);
-    if (this.dataInReset || this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes) {
+    if (this.dataInReset || this.maxDataCreditWindow > 0 && encoded.length > this.maxDataCreditWindow || this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes) {
       const droppedThroughSeq = envelope.seq ?? this.dataQueue[this.dataQueue.length - 1]?.envelope?.seq;
       return this.triggerDataReset(droppedThroughSeq, latestSnapshot);
     }
@@ -2707,6 +2722,8 @@ async function startNativeHost(cliArgs, bootstrap) {
 }
 
 // src/tui-host/cli.ts
+var RESUME_PAGE_MAX_BYTES = 64 * 1024;
+var RESUME_PAGE_MIN_BYTES = 4 * 1024;
 var UnsupportedControlOpError = class extends Error {
   code = "UNSUPPORTED_MESSAGE";
   constructor(op) {
@@ -2834,20 +2851,61 @@ function createBootPrompter(ctx, listSessions) {
         ctx.uiContext.notify("No sessions found to resume", "warning");
         return void 0;
       }
-      const options = sessions.map((s) => {
-        const name = s.name?.trim();
-        const preview = firstLinePreview(s.firstMessage, 72);
-        const count = `${s.messageCount} msg${s.messageCount === 1 ? "" : "s"}`;
-        const description = name && preview ? `${count} \xB7 ${firstLinePreview(s.firstMessage, 60)}` : count;
-        return { id: s.path, label: name || preview || s.id, description };
-      });
-      const reply = await ctx.requestBootDecision({
-        kind: "resume",
-        cwd,
-        title: "Resume session",
-        options
-      });
-      return reply.accepted ? reply.choiceId : void 0;
+      const pageStarts = [0];
+      let pageIdx = 0;
+      for (; ; ) {
+        const start = pageStarts[pageIdx] ?? 0;
+        const options = [];
+        let usedBytes = 0;
+        const budget = RESUME_PAGE_MAX_BYTES - 1024;
+        if (pageIdx > 0) {
+          const prevOpt = { id: `__prev__:${pageIdx - 1}`, label: "\u2190 Previous sessions" };
+          options.push(prevOpt);
+          usedBytes += Buffer.byteLength(JSON.stringify(prevOpt), "utf8") + 2;
+        }
+        let nextStart = start;
+        while (nextStart < sessions.length) {
+          const s = sessions[nextStart];
+          const name = s.name?.trim();
+          const preview = firstLinePreview(s.firstMessage, 72);
+          const count = `${s.messageCount} msg${s.messageCount === 1 ? "" : "s"}`;
+          const description = name && preview ? `${count} \xB7 ${firstLinePreview(s.firstMessage, 60)}` : count;
+          const opt = { id: s.path, label: name || preview || s.id, description };
+          const itemBytes = Buffer.byteLength(JSON.stringify(opt), "utf8") + 2;
+          if (nextStart > start && usedBytes + itemBytes > budget) break;
+          options.push(opt);
+          usedBytes += itemBytes;
+          nextStart += 1;
+        }
+        if (nextStart < sessions.length) {
+          options.push({
+            id: `__more__:${nextStart}`,
+            label: `More sessions (${sessions.length - nextStart} remaining) \u2192`,
+            description: `Showing ${start + 1}-${nextStart} of ${sessions.length}`
+          });
+        }
+        const reply = await ctx.requestBootDecision({
+          kind: "resume",
+          cwd,
+          title: sessions.length > nextStart || pageIdx > 0 ? `Resume session (${start + 1}-${nextStart} of ${sessions.length})` : "Resume session",
+          options
+        });
+        if (!reply.accepted || !reply.choiceId) return void 0;
+        if (reply.choiceId.startsWith("__more__:")) {
+          const nextOff = Number(reply.choiceId.slice("__more__:".length));
+          if (!Number.isInteger(nextOff) || nextOff <= start || nextOff >= sessions.length) return void 0;
+          pageIdx += 1;
+          pageStarts[pageIdx] = nextOff;
+          continue;
+        }
+        if (reply.choiceId.startsWith("__prev__:")) {
+          const prevPage = Number(reply.choiceId.slice("__prev__:".length));
+          if (!Number.isInteger(prevPage) || prevPage < 0 || prevPage >= pageIdx) return void 0;
+          pageIdx = prevPage;
+          continue;
+        }
+        return reply.choiceId;
+      }
     }
   };
 }
@@ -2926,6 +2984,48 @@ async function resolveAvailableModels(modelRuntime) {
   }
   return [];
 }
+function readHostSettings(sm) {
+  const out = {};
+  const setIf = (key, val) => {
+    if (typeof val === "boolean" || typeof val === "number" && Number.isFinite(val)) {
+      out[key] = val;
+    }
+  };
+  setIf("compactionEnabled", sm.getCompactionEnabled?.());
+  setIf("retryEnabled", sm.getRetryEnabled?.());
+  setIf("hideThinkingBlock", sm.getHideThinkingBlock?.());
+  setIf("showImages", sm.getShowImages?.());
+  setIf("imageAutoResize", sm.getImageAutoResize?.());
+  setIf("blockImages", sm.getBlockImages?.());
+  setIf("enableSkillCommands", sm.getEnableSkillCommands?.());
+  setIf("fullscreenCopyOnSelect", sm.getFullscreenCopyOnSelect?.());
+  setIf("showHardwareCursor", sm.getShowHardwareCursor?.());
+  setIf("editorPaddingX", sm.getEditorPaddingX?.());
+  setIf("autocompleteMaxVisible", sm.getAutocompleteMaxVisible?.());
+  if (Object.keys(out).length === 0 && sm.getSettings) {
+    for (const [k, v] of Object.entries(sm.getSettings())) setIf(k, v);
+  }
+  return out;
+}
+async function applyHostSettingsPatch(sm, patch) {
+  for (const [key, val] of Object.entries(patch)) {
+    if (key === "compactionEnabled" && typeof val === "boolean") sm.setCompactionEnabled?.(val);
+    else if (key === "retryEnabled" && typeof val === "boolean") sm.setRetryEnabled?.(val);
+    else if (key === "hideThinkingBlock" && typeof val === "boolean") sm.setHideThinkingBlock?.(val);
+    else if (key === "showImages" && typeof val === "boolean") sm.setShowImages?.(val);
+    else if (key === "imageAutoResize" && typeof val === "boolean") sm.setImageAutoResize?.(val);
+    else if (key === "blockImages" && typeof val === "boolean") sm.setBlockImages?.(val);
+    else if (key === "enableSkillCommands" && typeof val === "boolean") sm.setEnableSkillCommands?.(val);
+    else if (key === "fullscreenCopyOnSelect" && typeof val === "boolean") sm.setFullscreenCopyOnSelect?.(val);
+    else if (key === "showHardwareCursor" && typeof val === "boolean") sm.setShowHardwareCursor?.(val);
+    else if (key === "editorPaddingX" && typeof val === "number") sm.setEditorPaddingX?.(val);
+    else if (key === "autocompleteMaxVisible" && typeof val === "number") sm.setAutocompleteMaxVisible?.(val);
+    else if (key === "ui.thinkingMode" && typeof val === "string") sm.setHideThinkingBlock?.(val === "hidden");
+    else if (key === "ui.scrollbar" && typeof val === "string") sm.setFullscreenScrollbar?.(val);
+    else if (!key.startsWith("ui.") && !key.startsWith("footer.")) sm.applyOverrides?.({ [key]: val });
+  }
+  await sm.flush?.();
+}
 function serializeModelChoice(m, current) {
   const isCurrent = Boolean(current && current.provider === m.provider && current.id === m.id);
   return {
@@ -2967,7 +3067,15 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         }
       }
       return void 0;
-    }
+    },
+    onAsyncFinish: options.sendAuthResult ? (loginId, ok, result, error) => {
+      options.sendAuthResult(
+        loginId,
+        ok,
+        result,
+        ok ? void 0 : { code: "AUTH_ERROR", message: error ?? "Authentication failed" }
+      );
+    } : void 0
   });
   const listAvailableSessions = async () => {
     if (!options.listSessions) return [];
@@ -3103,6 +3211,12 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             toolResults: Array.isArray(ev.toolResults) ? ev.toolResults : void 0
           });
         } else if (type === "agent_end") {
+          listener({
+            type: "agent_end",
+            messages: Array.isArray(ev.messages) ? ev.messages : void 0,
+            willRetry: Boolean(ev.willRetry)
+          });
+        } else if (type === "agent_settled") {
           const settledRunId = currentRunId;
           currentRunId = void 0;
           assistantMsgSeq = 0;
@@ -3112,7 +3226,9 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             type: "agent_settled",
             runId: settledRunId,
             aborted: Boolean(ev.aborted),
-            willRetry: Boolean(ev.willRetry)
+            willRetry: Boolean(ev.willRetry),
+            ...typeof ev.stopReason === "string" ? { stopReason: ev.stopReason } : {},
+            ...typeof ev.error === "string" ? { error: ev.error } : {}
           });
         }
       });
@@ -3220,8 +3336,16 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           const cwd = session.sessionManager.getCwd?.() ?? process.cwd();
           const resolvedCwd = path3.resolve(cwd);
           const sessions = await listAvailableSessions();
-          return {
-            sessions: sessions.map((s) => ({
+          const rawCursor = typeof params.cursor === "string" ? Number(params.cursor) : Number(params.offset ?? 0);
+          const start = Number.isInteger(rawCursor) && rawCursor >= 0 ? Math.min(rawCursor, sessions.length) : 0;
+          const requestedBytes = typeof params.maxBytes === "number" ? Math.floor(params.maxBytes) : RESUME_PAGE_MAX_BYTES;
+          const byteBudget = Math.min(Math.max(requestedBytes, RESUME_PAGE_MIN_BYTES), RESUME_PAGE_MAX_BYTES);
+          const page = [];
+          let usedBytes = 256;
+          let next = start;
+          while (next < sessions.length) {
+            const s = sessions[next];
+            const item = {
               sessionId: s.id,
               id: s.id,
               path: s.path,
@@ -3231,7 +3355,20 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
               messageCount: s.messageCount,
               preview: firstLinePreview(s.firstMessage, 120) || s.id,
               isLocal: !s.cwd || path3.resolve(s.cwd) === resolvedCwd
-            }))
+            };
+            const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8") + 2;
+            if (page.length > 0 && usedBytes + itemBytes > byteBudget) break;
+            page.push(item);
+            usedBytes += itemBytes;
+            next += 1;
+          }
+          const hasMore = next < sessions.length;
+          return {
+            sessions: page,
+            total: sessions.length,
+            hasMore,
+            ...hasMore ? { nextCursor: String(next) } : {},
+            capabilities: { rename: false, delete: false }
           };
         }
         case "session.new":
@@ -3290,6 +3427,13 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         case "session.stats":
           if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
           return session.getSessionStats();
+        case "settings.get":
+          return readHostSettings(runtime.services.settingsManager);
+        case "settings.update": {
+          const patch = params.patch && typeof params.patch === "object" ? params.patch : params;
+          await applyHostSettingsPatch(runtime.services.settingsManager, patch);
+          return { updated: true, settings: readHostSettings(runtime.services.settingsManager) };
+        }
         case "auth.list_providers":
           return auth.listProviders();
         case "auth.list_credentials":
@@ -3350,7 +3494,8 @@ function createPiNativeHostBootstrap(cliArgs) {
     return adaptRuntimeToAdapter(result.runtime, diagnostics, {
       listSessions,
       sessionDir: result.sessionDir,
-      initialPrompt
+      initialPrompt,
+      sendAuthResult: ctx.sendAuthResult
     });
   };
 }

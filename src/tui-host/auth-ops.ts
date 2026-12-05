@@ -87,6 +87,7 @@ export interface NativeAuthControllerDeps {
 	getUiContext: () => NativeExtensionUIContext | undefined;
 	getDeviceId?: () => string;
 	onAuthenticated?: (providerId: string) => Promise<unknown>;
+	onAsyncFinish?: (loginId: string, ok: boolean, result?: AuthStepResult, error?: string) => void;
 }
 
 function isInteractiveProvider(provider: PiProviderLike): boolean {
@@ -289,12 +290,15 @@ export class NativeAuthController {
 				tx.settled = true;
 				this.pending.delete(loginId);
 				const model = await this.deps.onAuthenticated?.(provider.id);
+				const finalStep: AuthStepResult = {
+					done: true,
+					provider: provider.id,
+					...(model ? { model } : {}),
+				};
 				if (tx.waiter) {
-					deliverStep(tx, {
-						done: true,
-						provider: provider.id,
-						...(model ? { model } : {}),
-					});
+					deliverStep(tx, finalStep);
+				} else if (this.deps.onAsyncFinish) {
+					this.deps.onAsyncFinish(loginId, true, finalStep);
 				} else {
 					ui?.notify(`Logged in to ${provider.name}`, "info");
 				}
@@ -306,7 +310,11 @@ export class NativeAuthController {
 				if (tx.waiter) {
 					deliverStep(tx, err);
 				} else if (!abortController.signal.aborted) {
-					ui?.notify(`Login failed for ${provider.name}: ${err.message}`, "error");
+					if (this.deps.onAsyncFinish) {
+						this.deps.onAsyncFinish(loginId, false, undefined, err.message);
+					} else {
+						ui?.notify(`Login failed for ${provider.name}: ${err.message}`, "error");
+					}
 				}
 			});
 

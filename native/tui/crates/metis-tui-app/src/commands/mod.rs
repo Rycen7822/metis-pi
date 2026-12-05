@@ -298,7 +298,9 @@ pub fn open_tree_selector(app: &mut AppState) -> Vec<AppCommand> {
 }
 
 pub fn open_resume_selector(app: &mut AppState) -> Vec<AppCommand> {
-    app.modals.selector = Some(ActiveSelector::Resume(ResumeSelector::new(Vec::new())));
+    app.modals.selector = Some(ActiveSelector::Resume(
+        ResumeSelector::new(Vec::new()).with_mutations_enabled(false),
+    ));
     send_control_op(
         app,
         "slist",
@@ -649,6 +651,7 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
                 SelectorOutcome::Action(AuthLoginAction::Cancel { login_id }) => {
                     keep = false;
                     if let Some(lid) = login_id {
+                        app.pending_ops.remove(&format!("auth-done:{lid}"));
                         cmds.push(AppCommand::control(
                             None,
                             Message::AuthLoginCancel(AuthLoginCancelPayload { login_id: lid }),
@@ -869,7 +872,7 @@ fn send_thinking_set(app: &mut AppState, level: String, persist: bool) -> Vec<Ap
     )
 }
 
-fn send_control_op(
+pub(super) fn send_control_op(
     app: &mut AppState,
     prefix: &str,
     message: Message,

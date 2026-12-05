@@ -218,10 +218,24 @@ fn extract_text_from_item(item: &HistoryItem) -> String {
     if let Some(preview) = &item.preview_text {
         return preview.clone();
     }
-    if let Some(val) = &item.body
-        && let Some(text) = str_field(val, &["summary", "content"])
-    {
-        return text;
+    if let Some(val) = &item.body {
+        if let Some(content) = val.get("message").and_then(|m| m.get("content")) {
+            if let Some(s) = content.as_str() {
+                return s.to_string();
+            }
+            if let Some(arr) = content.as_array() {
+                let parts: Vec<&str> = arr
+                    .iter()
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect();
+                if !parts.is_empty() {
+                    return parts.join("\n");
+                }
+            }
+        }
+        if let Some(text) = str_field(val, &["summary", "content"]) {
+            return text;
+        }
     }
     if item.oversized {
         format!(

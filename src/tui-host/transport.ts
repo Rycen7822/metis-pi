@@ -290,6 +290,7 @@ export interface DualLaneOptions {
 export class DualLaneScheduler {
 	private controlCredit: number;
 	private dataCredit: number;
+	private maxDataCreditWindow: number;
 	private readonly maxDataQueueBytes: number;
 	private readonly maxLineBytes: number;
 	private readonly maxBinaryBytes: number;
@@ -303,6 +304,7 @@ export class DualLaneScheduler {
 	constructor(options: DualLaneOptions = {}) {
 		this.controlCredit = options.controlCreditBytes ?? DEFAULT_CONTROL_CREDIT_BYTES;
 		this.dataCredit = options.dataCreditBytes ?? DEFAULT_DATA_CREDIT_BYTES;
+		this.maxDataCreditWindow = this.dataCredit;
 		this.maxDataQueueBytes = options.maxDataQueueBytes ?? DEFAULT_DATA_CREDIT_BYTES * 2;
 		this.maxLineBytes = options.maxLineBytes ?? DEFAULT_MAX_JSON_LINE_BYTES;
 		this.maxBinaryBytes = options.maxBinaryBytes ?? DEFAULT_MAX_BINARY_FRAME_BYTES;
@@ -310,8 +312,12 @@ export class DualLaneScheduler {
 
 	grantCredit(lane: Lane, bytes: number): void {
 		if (!Number.isFinite(bytes) || bytes <= 0) return;
-		if (lane === "control") this.controlCredit += Math.floor(bytes);
-		else if (lane === "data") this.dataCredit += Math.floor(bytes);
+		const inc = Math.floor(bytes);
+		if (lane === "control") this.controlCredit += inc;
+		else if (lane === "data") {
+			this.dataCredit += inc;
+			if (this.dataCredit > this.maxDataCreditWindow) this.maxDataCreditWindow = this.dataCredit;
+		}
 	}
 
 	availableCredit(lane: Lane): number {
@@ -381,8 +387,10 @@ export class DualLaneScheduler {
 						...envelope,
 						payload: { ...prev, delta: prev.delta + next.delta },
 					};
-					const mergedEncoded = tryEncodeJsonLine(mergedEnvelope, this.maxLineBytes);
-					if (mergedEncoded) {
+					const maxCoalescedBytes =
+						this.maxDataCreditWindow > 0 ? Math.min(this.maxLineBytes, this.maxDataCreditWindow) : this.maxLineBytes;
+					const mergedEncoded = tryEncodeJsonLine(mergedEnvelope, maxCoalescedBytes);
+					if (mergedEncoded && (this.maxDataCreditWindow === 0 || mergedEncoded.length <= this.maxDataCreditWindow)) {
 						const nextBytes = this.dataQueuedBytes - last.encoded.length + mergedEncoded.length;
 						if (nextBytes <= this.maxDataQueueBytes) {
 							this.dataQueuedBytes = nextBytes;
@@ -396,7 +404,11 @@ export class DualLaneScheduler {
 		}
 
 		const encoded = encodeJsonLine(envelope, this.maxLineBytes);
-		if (this.dataInReset || this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes) {
+		if (
+			this.dataInReset ||
+			(this.maxDataCreditWindow > 0 && encoded.length > this.maxDataCreditWindow) ||
+			this.dataQueuedBytes + encoded.length > this.maxDataQueueBytes
+		) {
 			const droppedThroughSeq = envelope.seq ?? this.dataQueue[this.dataQueue.length - 1]?.envelope?.seq;
 			return this.triggerDataReset(droppedThroughSeq, latestSnapshot);
 		}

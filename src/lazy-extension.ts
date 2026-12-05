@@ -13,8 +13,17 @@ export function lazyRequireSync<T>(
   let cached: T | undefined;
   return () => {
     if (cached !== undefined) return cached;
-    const req = hostRequire ?? createRequire(metaUrl);
-    cached = req(specifier) as T;
+    if (hostRequire) {
+      try {
+        cached = hostRequire(specifier) as T;
+        return cached;
+      } catch (error) {
+        if (!error || typeof error !== "object" || (error as { code?: unknown }).code !== "MODULE_NOT_FOUND") {
+          throw error;
+        }
+      }
+    }
+    cached = createRequire(metaUrl)(specifier) as T;
     return cached;
   };
 }

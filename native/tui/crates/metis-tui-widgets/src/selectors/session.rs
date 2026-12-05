@@ -429,6 +429,7 @@ pub struct ResumeSelector {
     pub query: TextField,
     rename_input: TextField,
     mode: ResumeMode,
+    pub mutations_enabled: bool,
     pub selected: usize,
     pub scroll: usize,
 }
@@ -444,8 +445,22 @@ impl ResumeSelector {
             query: TextField::single_line(),
             rename_input: TextField::single_line(),
             mode: ResumeMode::Browse,
+            mutations_enabled: true,
             selected: 0,
             scroll: 0,
+        }
+    }
+
+    pub fn with_mutations_enabled(mut self, enabled: bool) -> Self {
+        self.mutations_enabled = enabled;
+        self
+    }
+
+    pub fn append_sessions(&mut self, more: Vec<ResumeSessionItem>) {
+        for item in more {
+            if !self.sessions.iter().any(|s| s.session_id == item.session_id) {
+                self.sessions.push(item);
+            }
         }
     }
 
@@ -507,9 +522,6 @@ impl ResumeSelector {
                 match self.rename_input.handle_inline_edit_key(key) {
                     InlineEditEvent::Cancelled => self.mode = ResumeMode::Browse,
                     InlineEditEvent::Submitted(name) => {
-                        if let Some(s) = self.sessions.iter_mut().find(|s| s.session_id == sid) {
-                            s.name = (!name.is_empty()).then(|| name.clone());
-                        }
                         self.mode = ResumeMode::Browse;
                         return SelectorOutcome::Action(ResumeSelectorAction::Rename {
                             session_id: sid,
@@ -527,10 +539,7 @@ impl ResumeSelector {
                 }
                 if key.code == KeyCode::Enter || key.is_plain_char('y') || key.is_plain_char('Y') {
                     let sid = session_id.clone();
-                    self.sessions.retain(|s| s.session_id != sid);
                     self.mode = ResumeMode::Browse;
-                    let vis = self.visible_indices();
-                    self.selected = self.selected.min(vis.len().saturating_sub(1));
                     return SelectorOutcome::Action(ResumeSelectorAction::Delete {
                         session_id: sid,
                     });
@@ -566,7 +575,7 @@ impl ResumeSelector {
             return SelectorOutcome::Handled;
         }
         let vis = self.visible_indices();
-        if key.is_ctrl('r') {
+        if self.mutations_enabled && key.is_ctrl('r') {
             if let Some(&idx) = vis.get(self.selected) {
                 let s = &self.sessions[idx];
                 self.rename_input.set_text(s.name.clone().unwrap_or_default());
@@ -574,7 +583,7 @@ impl ResumeSelector {
             }
             return SelectorOutcome::Handled;
         }
-        if key.is_ctrl('d') {
+        if self.mutations_enabled && key.is_ctrl('d') {
             if let Some(&idx) = vis.get(self.selected) {
                 self.mode = ResumeMode::DeleteConfirm {
                     session_id: self.sessions[idx].session_id.clone(),
@@ -654,14 +663,12 @@ impl ResumeSelector {
             let fy = inner.bottom() - 1;
             match &self.mode {
                 ResumeMode::Browse => {
-                    paint_clipped(
-                        buf,
-                        inner.x,
-                        fy,
-                        inner.width,
-                        "Tab scope · Ctrl+S sort · Ctrl+N named · Ctrl+P path · Ctrl+R rename · Ctrl+D delete",
-                        dim,
-                    );
+                    let footer = if self.mutations_enabled {
+                        "Tab scope · Ctrl+S sort · Ctrl+N named · Ctrl+P path · Ctrl+R rename · Ctrl+D delete"
+                    } else {
+                        "Tab scope · Ctrl+S sort · Ctrl+N named · Ctrl+P path · Enter resume"
+                    };
+                    paint_clipped(buf, inner.x, fy, inner.width, footer, dim);
                 }
                 ResumeMode::Rename { .. } => {
                     paint_clipped(

@@ -94,10 +94,41 @@ export interface PiModelRuntimeLike extends PiAuthRuntimeLike {
 	refresh?(options?: { allowNetwork?: boolean; providers?: readonly string[]; signal?: AbortSignal }): Promise<unknown>;
 }
 
+export interface PiSettingsManagerLike {
+	isProjectTrusted?(): boolean;
+	getOrCreateDeviceId?(): string;
+	getSettings?(): Record<string, unknown>;
+	applyOverrides?(overrides: Record<string, unknown>): void;
+	flush?(): Promise<void>;
+	getCompactionEnabled?(): boolean;
+	setCompactionEnabled?(enabled: boolean): void;
+	getRetryEnabled?(): boolean;
+	setRetryEnabled?(enabled: boolean): void;
+	getHideThinkingBlock?(): boolean;
+	setHideThinkingBlock?(hide: boolean): void;
+	getShowImages?(): boolean;
+	setShowImages?(show: boolean): void;
+	getImageAutoResize?(): boolean;
+	setImageAutoResize?(enabled: boolean): void;
+	getBlockImages?(): boolean;
+	setBlockImages?(blocked: boolean): void;
+	getEnableSkillCommands?(): boolean;
+	setEnableSkillCommands?(enabled: boolean): void;
+	getFullscreenCopyOnSelect?(): boolean;
+	setFullscreenCopyOnSelect?(enabled: boolean): void;
+	getShowHardwareCursor?(): boolean;
+	setShowHardwareCursor?(enabled: boolean): void;
+	getEditorPaddingX?(): number;
+	setEditorPaddingX?(padding: number): void;
+	getAutocompleteMaxVisible?(): number;
+	setAutocompleteMaxVisible?(maxVisible: number): void;
+	setFullscreenScrollbar?(mode: string): void;
+}
+
 export interface PiRuntimeLike {
 	readonly session: PiAgentSessionLike;
 	readonly services: {
-		settingsManager: { isProjectTrusted?(): boolean; getOrCreateDeviceId?(): string };
+		settingsManager: PiSettingsManagerLike;
 		modelRuntime?: PiModelRuntimeLike;
 	};
 	setRebindSession?(fn?: (session: PiAgentSessionLike) => Promise<void>): void;
@@ -129,7 +160,11 @@ export interface AdaptRuntimeOptions {
 	listSessions?: PiSessionLister;
 	sessionDir?: string;
 	initialPrompt?: StartupPromptSpec;
+	sendAuthResult?: HostBootstrapContext["sendAuthResult"];
 }
+
+const RESUME_PAGE_MAX_BYTES = 64 * 1024;
+const RESUME_PAGE_MIN_BYTES = 4 * 1024;
 
 interface PiParsedArgsLike {
 	messages?: string[];
@@ -286,20 +321,64 @@ export function createBootPrompter(ctx: HostBootstrapContext, listSessions?: PiS
 				ctx.uiContext.notify("No sessions found to resume", "warning");
 				return undefined;
 			}
-			const options = sessions.map((s) => {
-				const name = s.name?.trim();
-				const preview = firstLinePreview(s.firstMessage, 72);
-				const count = `${s.messageCount} msg${s.messageCount === 1 ? "" : "s"}`;
-				const description = name && preview ? `${count} · ${firstLinePreview(s.firstMessage, 60)}` : count;
-				return { id: s.path, label: name || preview || s.id, description };
-			});
-			const reply = await ctx.requestBootDecision({
-				kind: "resume",
-				cwd,
-				title: "Resume session",
-				options,
-			});
-			return reply.accepted ? reply.choiceId : undefined;
+			const pageStarts: number[] = [0];
+			let pageIdx = 0;
+			for (;;) {
+				const start = pageStarts[pageIdx] ?? 0;
+				const options: Array<{ id: string; label: string; description?: string }> = [];
+				let usedBytes = 0;
+				const budget = RESUME_PAGE_MAX_BYTES - 1024;
+				if (pageIdx > 0) {
+					const prevOpt = { id: `__prev__:${pageIdx - 1}`, label: "← Previous sessions" };
+					options.push(prevOpt);
+					usedBytes += Buffer.byteLength(JSON.stringify(prevOpt), "utf8") + 2;
+				}
+				let nextStart = start;
+				while (nextStart < sessions.length) {
+					const s = sessions[nextStart]!;
+					const name = s.name?.trim();
+					const preview = firstLinePreview(s.firstMessage, 72);
+					const count = `${s.messageCount} msg${s.messageCount === 1 ? "" : "s"}`;
+					const description = name && preview ? `${count} · ${firstLinePreview(s.firstMessage, 60)}` : count;
+					const opt = { id: s.path, label: name || preview || s.id, description };
+					const itemBytes = Buffer.byteLength(JSON.stringify(opt), "utf8") + 2;
+					if (nextStart > start && usedBytes + itemBytes > budget) break;
+					options.push(opt);
+					usedBytes += itemBytes;
+					nextStart += 1;
+				}
+				if (nextStart < sessions.length) {
+					options.push({
+						id: `__more__:${nextStart}`,
+						label: `More sessions (${sessions.length - nextStart} remaining) →`,
+						description: `Showing ${start + 1}-${nextStart} of ${sessions.length}`,
+					});
+				}
+				const reply = await ctx.requestBootDecision({
+					kind: "resume",
+					cwd,
+					title:
+						sessions.length > nextStart || pageIdx > 0
+							? `Resume session (${start + 1}-${nextStart} of ${sessions.length})`
+							: "Resume session",
+					options,
+				});
+				if (!reply.accepted || !reply.choiceId) return undefined;
+				if (reply.choiceId.startsWith("__more__:")) {
+					const nextOff = Number(reply.choiceId.slice("__more__:".length));
+					if (!Number.isInteger(nextOff) || nextOff <= start || nextOff >= sessions.length) return undefined;
+					pageIdx += 1;
+					pageStarts[pageIdx] = nextOff;
+					continue;
+				}
+				if (reply.choiceId.startsWith("__prev__:")) {
+					const prevPage = Number(reply.choiceId.slice("__prev__:".length));
+					if (!Number.isInteger(prevPage) || prevPage < 0 || prevPage >= pageIdx) return undefined;
+					pageIdx = prevPage;
+					continue;
+				}
+				return reply.choiceId;
+			}
 		},
 	};
 }
@@ -385,6 +464,50 @@ async function resolveAvailableModels(modelRuntime: PiModelRuntimeLike | undefin
 	return [];
 }
 
+function readHostSettings(sm: PiSettingsManagerLike): Record<string, boolean | number> {
+	const out: Record<string, boolean | number> = {};
+	const setIf = (key: string, val: unknown) => {
+		if (typeof val === "boolean" || (typeof val === "number" && Number.isFinite(val))) {
+			out[key] = val;
+		}
+	};
+	setIf("compactionEnabled", sm.getCompactionEnabled?.());
+	setIf("retryEnabled", sm.getRetryEnabled?.());
+	setIf("hideThinkingBlock", sm.getHideThinkingBlock?.());
+	setIf("showImages", sm.getShowImages?.());
+	setIf("imageAutoResize", sm.getImageAutoResize?.());
+	setIf("blockImages", sm.getBlockImages?.());
+	setIf("enableSkillCommands", sm.getEnableSkillCommands?.());
+	setIf("fullscreenCopyOnSelect", sm.getFullscreenCopyOnSelect?.());
+	setIf("showHardwareCursor", sm.getShowHardwareCursor?.());
+	setIf("editorPaddingX", sm.getEditorPaddingX?.());
+	setIf("autocompleteMaxVisible", sm.getAutocompleteMaxVisible?.());
+	if (Object.keys(out).length === 0 && sm.getSettings) {
+		for (const [k, v] of Object.entries(sm.getSettings())) setIf(k, v);
+	}
+	return out;
+}
+
+async function applyHostSettingsPatch(sm: PiSettingsManagerLike, patch: Record<string, unknown>): Promise<void> {
+	for (const [key, val] of Object.entries(patch)) {
+		if (key === "compactionEnabled" && typeof val === "boolean") sm.setCompactionEnabled?.(val);
+		else if (key === "retryEnabled" && typeof val === "boolean") sm.setRetryEnabled?.(val);
+		else if (key === "hideThinkingBlock" && typeof val === "boolean") sm.setHideThinkingBlock?.(val);
+		else if (key === "showImages" && typeof val === "boolean") sm.setShowImages?.(val);
+		else if (key === "imageAutoResize" && typeof val === "boolean") sm.setImageAutoResize?.(val);
+		else if (key === "blockImages" && typeof val === "boolean") sm.setBlockImages?.(val);
+		else if (key === "enableSkillCommands" && typeof val === "boolean") sm.setEnableSkillCommands?.(val);
+		else if (key === "fullscreenCopyOnSelect" && typeof val === "boolean") sm.setFullscreenCopyOnSelect?.(val);
+		else if (key === "showHardwareCursor" && typeof val === "boolean") sm.setShowHardwareCursor?.(val);
+		else if (key === "editorPaddingX" && typeof val === "number") sm.setEditorPaddingX?.(val);
+		else if (key === "autocompleteMaxVisible" && typeof val === "number") sm.setAutocompleteMaxVisible?.(val);
+		else if (key === "ui.thinkingMode" && typeof val === "string") sm.setHideThinkingBlock?.(val === "hidden");
+		else if (key === "ui.scrollbar" && typeof val === "string") sm.setFullscreenScrollbar?.(val);
+		else if (!key.startsWith("ui.") && !key.startsWith("footer.")) sm.applyOverrides?.({ [key]: val });
+	}
+	await sm.flush?.();
+}
+
 function serializeModelChoice(m: PiModelLike, current?: { provider?: string; id?: string }) {
 	const isCurrent = Boolean(current && current.provider === m.provider && current.id === m.id);
 	return {
@@ -433,6 +556,16 @@ export function adaptRuntimeToAdapter(
 			}
 			return undefined;
 		},
+		onAsyncFinish: options.sendAuthResult
+			? (loginId, ok, result, error) => {
+					options.sendAuthResult!(
+						loginId,
+						ok,
+						result,
+						ok ? undefined : { code: "AUTH_ERROR", message: error ?? "Authentication failed" },
+					);
+				}
+			: undefined,
 	});
 	const listAvailableSessions = async (): Promise<readonly PiSessionInfoLike[]> => {
 		if (!options.listSessions) return [];
@@ -582,6 +715,12 @@ export function adaptRuntimeToAdapter(
 						toolResults: Array.isArray(ev.toolResults) ? ev.toolResults : undefined,
 					});
 				} else if (type === "agent_end") {
+					listener({
+						type: "agent_end",
+						messages: Array.isArray(ev.messages) ? ev.messages : undefined,
+						willRetry: Boolean(ev.willRetry),
+					});
+				} else if (type === "agent_settled") {
 					const settledRunId = currentRunId;
 					currentRunId = undefined;
 					assistantMsgSeq = 0;
@@ -592,6 +731,8 @@ export function adaptRuntimeToAdapter(
 						runId: settledRunId,
 						aborted: Boolean(ev.aborted),
 						willRetry: Boolean(ev.willRetry),
+						...(typeof ev.stopReason === "string" ? { stopReason: ev.stopReason } : {}),
+						...(typeof ev.error === "string" ? { error: ev.error } : {}),
 					});
 				}
 			});
@@ -702,8 +843,16 @@ export function adaptRuntimeToAdapter(
 					const cwd = session.sessionManager.getCwd?.() ?? process.cwd();
 					const resolvedCwd = path.resolve(cwd);
 					const sessions = await listAvailableSessions();
-					return {
-						sessions: sessions.map((s) => ({
+					const rawCursor = typeof params.cursor === "string" ? Number(params.cursor) : Number(params.offset ?? 0);
+					const start = Number.isInteger(rawCursor) && rawCursor >= 0 ? Math.min(rawCursor, sessions.length) : 0;
+					const requestedBytes = typeof params.maxBytes === "number" ? Math.floor(params.maxBytes) : RESUME_PAGE_MAX_BYTES;
+					const byteBudget = Math.min(Math.max(requestedBytes, RESUME_PAGE_MIN_BYTES), RESUME_PAGE_MAX_BYTES);
+					const page: Array<Record<string, unknown>> = [];
+					let usedBytes = 256;
+					let next = start;
+					while (next < sessions.length) {
+						const s = sessions[next]!;
+						const item = {
 							sessionId: s.id,
 							id: s.id,
 							path: s.path,
@@ -713,7 +862,20 @@ export function adaptRuntimeToAdapter(
 							messageCount: s.messageCount,
 							preview: firstLinePreview(s.firstMessage, 120) || s.id,
 							isLocal: !s.cwd || path.resolve(s.cwd) === resolvedCwd,
-						})),
+						};
+						const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8") + 2;
+						if (page.length > 0 && usedBytes + itemBytes > byteBudget) break;
+						page.push(item);
+						usedBytes += itemBytes;
+						next += 1;
+					}
+					const hasMore = next < sessions.length;
+					return {
+						sessions: page,
+						total: sessions.length,
+						hasMore,
+						...(hasMore ? { nextCursor: String(next) } : {}),
+						capabilities: { rename: false, delete: false },
 					};
 				}
 				case "session.new":
@@ -772,6 +934,16 @@ export function adaptRuntimeToAdapter(
 				case "session.stats":
 					if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
 					return session.getSessionStats();
+				case "settings.get":
+					return readHostSettings(runtime.services.settingsManager);
+				case "settings.update": {
+					const patch =
+						params.patch && typeof params.patch === "object"
+							? (params.patch as Record<string, unknown>)
+							: params;
+					await applyHostSettingsPatch(runtime.services.settingsManager, patch);
+					return { updated: true, settings: readHostSettings(runtime.services.settingsManager) };
+				}
 				case "auth.list_providers":
 					return auth.listProviders();
 				case "auth.list_credentials":
@@ -838,6 +1010,7 @@ export function createPiNativeHostBootstrap(cliArgs: NativeHostCliArgs) {
 			listSessions,
 			sessionDir: result.sessionDir,
 			initialPrompt,
+			sendAuthResult: ctx.sendAuthResult,
 		});
 	};
 }

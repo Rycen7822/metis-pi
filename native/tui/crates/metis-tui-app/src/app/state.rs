@@ -321,6 +321,24 @@ impl AppState {
 
     pub fn handle_host_envelope(&mut self, env: WireEnvelope) -> Vec<AppCommand> {
         let was_idle = self.next_animation_interval().is_none();
+        let continue_rehydration = matches!(
+            &env.message,
+            Message::BodyPartResult(_) | Message::HistoryPage(_)
+        ) || matches!(&env.message, Message::Response(r) if !r.ok);
+        let next_body_chunk = match &env.message {
+            Message::BodyPartResult(part)
+                if !part.eof
+                    && part.byte_offset.saturating_add(
+                        part.text.as_ref().map_or(0, |t| t.len() as u64),
+                    ) < 256 * 1024 =>
+            {
+                let next_offset = part
+                    .byte_offset
+                    .saturating_add(part.text.as_ref().map_or(0, |t| t.len() as u64));
+                (next_offset > part.byte_offset).then(|| (part.entry_id.clone(), part.block_id.clone(), next_offset))
+            }
+            _ => None,
+        };
         let effects = self.store.reduce_envelope(env);
         let mut cmds = Vec::new();
         for effect in effects {
@@ -462,8 +480,9 @@ impl AppState {
                         match ack.disposition {
                             TurnDisposition::Started | TurnDisposition::Queued | TurnDisposition::Handled => {
                                 self.composer.reset_after_submit(&submitted);
-                                if ack.disposition == TurnDisposition::Started {
-                                    let entry_id = format!("local-{req_id}");
+                                if ack.disposition == TurnDisposition::Started
+                                    || ack.disposition == TurnDisposition::Queued
+                                {
                                     let entry_images: Vec<EntryImage> = attached
                                         .into_iter()
                                         .map(|img| {
@@ -477,14 +496,21 @@ impl AppState {
                                             )
                                         })
                                         .collect();
-                                    self.store.doc.push_local_entry_with_images(
-                                        entry_id,
-                                        EntryKind::User,
-                                        submitted,
-                                        entry_images,
-                                        false,
-                                    );
-                                    self.store.doc.jump_to_bottom();
+                                    if ack.disposition == TurnDisposition::Started {
+                                        let entry_id = format!("local-{req_id}");
+                                        self.store.doc.push_local_entry_with_images(
+                                            entry_id,
+                                            EntryKind::User,
+                                            submitted,
+                                            entry_images,
+                                            false,
+                                        );
+                                        self.store.doc.jump_to_bottom();
+                                    } else {
+                                        self.store
+                                            .doc
+                                            .queue_pending_user_prompt(submitted, entry_images);
+                                    }
                                 }
                             }
                             TurnDisposition::Error | TurnDisposition::Unknown(_) => {
@@ -498,10 +524,10 @@ impl AppState {
                     }
                 }
                 StoreEffect::HandleResponse { response } => {
-                    commands::handle_control_response(self, response);
+                    cmds.extend(commands::handle_control_response(self, response));
                 }
                 StoreEffect::HandleTreeChildren(res) => {
-                    commands::handle_tree_children(self, res);
+                    cmds.extend(commands::handle_tree_children(self, res));
                 }
                 StoreEffect::BtwStreamUpdate { delta, status, clear } => {
                     self.apply_btw_stream_update(delta, status, clear);
@@ -513,6 +539,30 @@ impl AppState {
                     cmds.push(AppCommand::SetTitle(title));
                 }
             }
+        }
+        if let Some((entry_id, block_id, byte_offset)) = next_body_chunk
+            && !self.store.connection.is_disconnected()
+            && let Some(snapshot) = self.store.doc.snapshot().cloned()
+        {
+            let max_bytes = self.store.limits.max_page_bytes.min(DEFAULT_MAX_PAGE_BYTES);
+            let req_id = self.next_req_id("bpart");
+            self.store
+                .doc
+                .register_body_request(req_id.clone(), entry_id.clone());
+            cmds.push(AppCommand::control(
+                Some(req_id),
+                Message::BodyPart(BodyPartRequestPayload {
+                    snapshot,
+                    entry_id,
+                    block_id,
+                    byte_offset,
+                    max_bytes,
+                }),
+            ));
+        }
+        if continue_rehydration {
+            let view_h = usize::from(self.last_geometry.transcript.height.max(6));
+            cmds.extend(self.maybe_rehydrate_visible_cmds(view_h));
         }
         let now_active = self.next_animation_interval().is_some();
         if was_idle && now_active {
@@ -829,7 +879,11 @@ impl AppState {
                 NotifyLevel::Info,
                 if expanded { "Tool outputs expanded" } else { "Tool outputs collapsed" },
             );
-            return Vec::new();
+            return if expanded {
+                self.maybe_expand_truncated_tools_cmds()
+            } else {
+                Vec::new()
+            };
         }
         if matches_key(seq, "ctrl+t", ctx) {
             let label = match self.store.cycle_thinking_mode() {
@@ -1364,6 +1418,34 @@ impl AppState {
         let mut cmds = self.maybe_prefetch_older_cmd(viewport_height);
         cmds.extend(self.maybe_rehydrate_visible_cmds(viewport_height));
         cmds
+    }
+
+    fn maybe_expand_truncated_tools_cmds(&mut self) -> Vec<AppCommand> {
+        if self.store.connection.is_disconnected() {
+            return Vec::new();
+        }
+        let max_bytes = self.store.limits.max_page_bytes.min(DEFAULT_MAX_PAGE_BYTES);
+        self.store
+            .doc
+            .take_needed_tool_expansions(8)
+            .into_iter()
+            .map(|(snapshot, entry_id)| {
+                let req_id = self.next_req_id("bpart");
+                self.store
+                    .doc
+                    .register_body_request(req_id.clone(), entry_id.clone());
+                AppCommand::control(
+                    Some(req_id),
+                    Message::BodyPart(BodyPartRequestPayload {
+                        snapshot,
+                        entry_id,
+                        block_id: None,
+                        byte_offset: 0,
+                        max_bytes,
+                    }),
+                )
+            })
+            .collect()
     }
 
     fn maybe_rehydrate_visible_cmds(&mut self, viewport_height: usize) -> Vec<AppCommand> {

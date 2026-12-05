@@ -1366,7 +1366,8 @@ test("adaptRuntimeToAdapter allocates distinct liveIds across assistant -> tool 
 		assistantMessageEvent: { type: "text_delta", delta: "All done", contentIndex: 0 },
 	});
 	emitPiAppend({ id: "e-a2", type: "message", message: { role: "assistant", content: [] } });
-	piSub({ type: "agent_end", aborted: false, willRetry: false });
+	piSub({ type: "agent_end", messages: [{ role: "assistant" }], willRetry: false });
+	piSub({ type: "agent_settled", aborted: false, willRetry: false });
 
 	const started = await harness.nextFrame((f) => f.type === "run.started");
 	assert.equal(started.lane, "control");
@@ -1671,4 +1672,319 @@ test("cli host adapter runs real auth.list_providers, auth.login_begin, auth.log
 	const outResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "ao-1");
 	assert.equal(outResp.payload.ok, true);
 	assert.equal(storedCreds.has("openai"), false);
+});
+
+test("session.list and --resume paginate >256 KiB catalogs under control credit and stay reachable", async (t) => {
+	const total = 900;
+	const hugeSessions = Array.from({ length: total }, (_, i) => ({
+		id: `sess-${String(i).padStart(4, "0")}`,
+		path: `/home/runner/workspace/long-project-path/.pi/sessions/sess-${String(i).padStart(4, "0")}.jsonl`,
+		cwd: "/home/runner/workspace/long-project-path",
+		name: `Session #${i}`,
+		modified: new Date(1_700_000_000_000 + i * 1000),
+		messageCount: i + 1,
+		firstMessage: `Prompt ${i}: ${"x".repeat(110)}`,
+	}));
+	assert.ok(Buffer.byteLength(JSON.stringify(hugeSessions), "utf8") > 256 * 1024);
+
+	let bootPageCount = 0;
+	const bootPrompter = createBootPrompter(
+		{
+			bootId: "b-huge",
+			connectionId: "c-huge",
+			uiContext: { notify() {} },
+			requestBootDecision: async (req) => {
+				bootPageCount += 1;
+				const frameBytes = Buffer.byteLength(JSON.stringify(req), "utf8");
+				assert.ok(frameBytes < 68 * 1024, `boot.decision frame exceeded budget: ${frameBytes}`);
+				const last = req.options[req.options.length - 1];
+				if (last?.id.startsWith("__more__:")) {
+					return { accepted: true, choiceId: last.id, cancelled: false, timedOut: false };
+				}
+				return { accepted: true, choiceId: last.id, cancelled: false, timedOut: false };
+			},
+		},
+		async () => hugeSessions,
+	);
+	const pickedPath = await bootPrompter.selectResumeSession("/home/runner/workspace/long-project-path");
+	assert.ok(bootPageCount >= 2);
+	assert.equal(pickedPath, hugeSessions[total - 1].path);
+
+	const sm = new FakeSessionManager("sess-init");
+	const switched = [];
+	const runtime = {
+		session: {
+			sessionManager: sm,
+			model: { provider: "openai", id: "gpt-5.4" },
+			subscribe: () => () => {},
+			bindExtensions: async () => {},
+			prompt: async () => {},
+			abort: async () => {},
+		},
+		services: { settingsManager: { isProjectTrusted: () => true } },
+		async switchSession(p) {
+			switched.push(p);
+			sm.sessionId = "sess-0899";
+			return { cancelled: false };
+		},
+		dispose: async () => {},
+	};
+	const harness = await createIpcHarness(t, (transport) =>
+		new NativeHostServer({
+			transport,
+			release: "0.25.0",
+			bootstrap: async () => adaptRuntimeToAdapter(runtime, [], { listSessions: async () => hugeSessions }),
+		}),
+	);
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "h-huge",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+	});
+	await harness.nextFrame((f) => f.type === "host.ready");
+
+	const collected = [];
+	let cursor;
+	let pages = 0;
+	for (;;) {
+		const id = `sl-${pages}`;
+		harness.send({
+			v: PROTOCOL_MAJOR,
+			lane: "control",
+			id,
+			type: "session.list",
+			payload: { params: cursor ? { cursor } : {} },
+		});
+		const resp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === id);
+		assert.equal(resp.payload.ok, true);
+		const wireBytes = Buffer.byteLength(JSON.stringify(resp), "utf8") + 1;
+		assert.ok(wireBytes < 68 * 1024, `session.list frame exceeded budget: ${wireBytes}`);
+		harness.send({ v: PROTOCOL_MAJOR, lane: "control", type: "credit", payload: { lane: "control", bytes: wireBytes } });
+		assert.deepEqual(resp.payload.result.capabilities, { rename: false, delete: false });
+		collected.push(...resp.payload.result.sessions);
+		pages += 1;
+		if (!resp.payload.result.hasMore) break;
+		cursor = resp.payload.result.nextCursor;
+	}
+	assert.ok(pages >= 4);
+	assert.equal(collected.length, total);
+	assert.equal(collected[total - 1].sessionId, "sess-0899");
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "sw-last",
+		type: "session.switch",
+		payload: { params: { sessionId: "sess-0899" } },
+	});
+	const swResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "sw-last");
+	assert.equal(swResp.payload.ok, true);
+	assert.deepEqual(switched, [hugeSessions[total - 1].path]);
+});
+
+test("async device_code OAuth pushes terminal response on success, failure, and stays silent on cancel", async (t) => {
+	let activeModel = undefined;
+	let resolveLogin;
+	let rejectLogin;
+	const catalog = [{ provider: "github-copilot", id: "gpt-4.1", name: "GPT-4.1" }];
+	const modelRuntime = {
+		getProviders: () => [
+			{ id: "github-copilot", name: "GitHub Copilot", auth: { oauth: { name: "GitHub OAuth" } } },
+		],
+		getProvider(id) {
+			return this.getProviders().find((p) => p.id === id);
+		},
+		getAvailable: async () => catalog,
+		refresh: async () => ({ aborted: false, errors: new Map() }),
+		async login(_providerId, _type, interaction) {
+			interaction.notify({
+				type: "device_code",
+				userCode: "ABCD-1234",
+				verificationUri: "https://github.com/login/device",
+			});
+			await new Promise((resolve, reject) => {
+				resolveLogin = resolve;
+				rejectLogin = reject;
+				interaction.signal.addEventListener("abort", () => reject(new Error("Login cancelled")), { once: true });
+			});
+			return { type: "oauth", access: "tok" };
+		},
+	};
+	const sm = new FakeSessionManager("sess-oauth");
+	const runtime = {
+		session: {
+			sessionManager: sm,
+			get model() {
+				return activeModel;
+			},
+			subscribe: () => () => {},
+			bindExtensions: async () => {},
+			prompt: async () => {},
+			abort: async () => {},
+			async setModel(m) {
+				activeModel = m;
+			},
+		},
+		services: { settingsManager: { isProjectTrusted: () => true }, modelRuntime },
+		dispose: async () => {},
+	};
+	const harness = await createIpcHarness(t, (transport) =>
+		new NativeHostServer({
+			transport,
+			release: "0.25.0",
+			bootstrap: async (ctx) => adaptRuntimeToAdapter(runtime, [], { sendAuthResult: ctx.sendAuthResult }),
+		}),
+	);
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "h-oauth",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+	});
+	await harness.nextFrame((f) => f.type === "host.ready");
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "dc-1", type: "auth.login_begin", payload: { provider: "github-copilot" } });
+	const b1 = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "dc-1");
+	assert.equal(b1.payload.ok, true);
+	assert.equal(b1.payload.result.mode, "device_code");
+	const lid1 = b1.payload.result.loginId;
+	resolveLogin();
+	const done1 = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === `auth-done:${lid1}`);
+	assert.equal(done1.payload.ok, true);
+	assert.equal(done1.payload.result.done, true);
+	assert.equal(done1.payload.result.model.modelId, "gpt-4.1");
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "dc-2", type: "auth.login_begin", payload: { provider: "github-copilot" } });
+	const b2 = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "dc-2");
+	const lid2 = b2.payload.result.loginId;
+	rejectLogin(new Error("Device code expired"));
+	const fail2 = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === `auth-done:${lid2}`);
+	assert.equal(fail2.payload.ok, false);
+	assert.match(fail2.payload.error.message, /Device code expired/);
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "dc-3", type: "auth.login_begin", payload: { provider: "github-copilot" } });
+	const b3 = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "dc-3");
+	const lid3 = b3.payload.result.loginId;
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "dc-cancel", type: "auth.login_cancel", payload: { loginId: lid3 } });
+	const cancelResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "dc-cancel");
+	assert.equal(cancelResp.payload.ok, true);
+	assert.equal(cancelResp.payload.result.cancelled, true);
+});
+
+test("DualLaneScheduler caps coalesced block.delta frames at the data-credit window", () => {
+	const windowBytes = 512 * 1024;
+	const scheduler = new DualLaneScheduler({
+		dataCreditBytes: windowBytes,
+		maxDataQueueBytes: windowBytes * 2,
+		maxLineBytes: 1024 * 1024,
+	});
+	const chunk = "a".repeat(100_000);
+	for (let i = 0; i < 6; i++) {
+		const res = scheduler.enqueue({
+			v: PROTOCOL_MAJOR,
+			lane: "data",
+			seq: i + 1,
+			type: "block.delta",
+			payload: { runId: "r1", liveId: "m1", partId: "0", blockKind: "text", offset: i * 100_000, delta: chunk },
+		});
+		assert.equal(res, "enqueued");
+	}
+	let totalDeltaBytes = 0;
+	let frames = 0;
+	for (;;) {
+		const item = scheduler.popNext();
+		if (!item) break;
+		assert.ok(item.encoded.length <= windowBytes);
+		totalDeltaBytes += Buffer.byteLength(item.envelope.payload.delta, "utf8");
+		frames += 1;
+		scheduler.grantCredit("data", item.encoded.length);
+	}
+	assert.equal(totalDeltaBytes, 600_000);
+	assert.ok(frames >= 2);
+});
+
+test("cli host adapter waits for real agent_settled (not agent_end) and persists settings.get/update", async (t) => {
+	let piSub = null;
+	let compactionEnabled = true;
+	let hideThinking = false;
+	let flushed = 0;
+	const sm = new FakeSessionManager("sess-settle");
+	const runtime = {
+		session: {
+			sessionManager: sm,
+			model: { provider: "openai", id: "gpt-5.4" },
+			subscribe(fn) {
+				piSub = fn;
+				return () => {
+					piSub = null;
+				};
+			},
+			bindExtensions: async () => {},
+			prompt: async () => {},
+			abort: async () => {},
+		},
+		services: {
+			settingsManager: {
+				isProjectTrusted: () => true,
+				getCompactionEnabled: () => compactionEnabled,
+				setCompactionEnabled: (v) => {
+					compactionEnabled = v;
+				},
+				getHideThinkingBlock: () => hideThinking,
+				setHideThinkingBlock: (v) => {
+					hideThinking = v;
+				},
+				flush: async () => {
+					flushed += 1;
+				},
+			},
+		},
+		dispose: async () => {},
+	};
+	const harness = await createIpcHarness(t, (transport) =>
+		new NativeHostServer({
+			transport,
+			release: "0.25.0",
+			bootstrap: async () => adaptRuntimeToAdapter(runtime, []),
+		}),
+	);
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "h-settle",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+	});
+	await harness.nextFrame((f) => f.type === "host.ready");
+
+	piSub({ type: "agent_start" });
+	const started = await harness.nextFrame((f) => f.type === "run.started");
+	piSub({ type: "agent_end", messages: [{ role: "assistant" }], willRetry: true });
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "sg-1", type: "settings.get", payload: { params: {} } });
+	const sgResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "sg-1");
+	assert.equal(sgResp.payload.ok, true);
+	assert.equal(sgResp.payload.result.compactionEnabled, true);
+	assert.equal(sgResp.payload.result.hideThinkingBlock, false);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "su-1",
+		type: "settings.update",
+		payload: { patch: { compactionEnabled: false, "ui.thinkingMode": "hidden" } },
+	});
+	const suResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "su-1");
+	assert.equal(suResp.payload.ok, true);
+	assert.equal(compactionEnabled, false);
+	assert.equal(hideThinking, true);
+	assert.equal(flushed, 1);
+
+	piSub({ type: "agent_settled", aborted: true, willRetry: false });
+	const settled = await harness.nextFrame((f) => f.type === "run.settled");
+	assert.equal(settled.payload.runId, started.payload.runId);
+	assert.equal(settled.payload.aborted, true);
 });

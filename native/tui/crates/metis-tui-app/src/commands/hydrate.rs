@@ -1,20 +1,21 @@
-use std::collections::HashMap;
-
-use metis_tui_protocol::{NotifyLevel, ResponsePayload, TreeChildrenResultPayload};
+use metis_tui_protocol::{
+    Message, NotifyLevel, ResponsePayload, SessionOpPayload, TreeChildrenRequestPayload,
+    TreeChildrenResultPayload,
+};
 use metis_tui_widgets::{
     AuthLoginModal, CacheWasteBreakdown, CredentialChoice, LogoutSelector, ModelChoice,
     ModelSelector, ResumeSelector, ResumeSessionItem, ScopedModelEntry, ScopedModelsSelector,
     SettingItem, SettingKind, SettingsSelector, TreeNode, TreeSelector,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::app::AppState;
+use crate::app::{AppCommand, AppState};
 use crate::json_util::{array_field, bool_field, f64_field, i32_field, str_field, u64_field};
 use crate::modals::ActiveSelector;
 
-use super::{PendingControlOp, build_local_settings};
+use super::{PendingControlOp, build_local_settings, send_control_op};
 
-pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) {
+pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) -> Vec<AppCommand> {
     let op = app.pending_ops.remove(&response.request_id);
     if !response.ok {
         app.store.doc.fail_body_request(&response.request_id);
@@ -40,13 +41,14 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) {
             }
         }
         app.store.push_notification(NotifyLevel::Error, msg);
-        return;
+        return Vec::new();
     }
 
     let Some(op) = op else {
-        return;
+        return Vec::new();
     };
     let result = response.result.unwrap_or(Value::Null);
+    let mut cmds = Vec::new();
 
     match op {
         PendingControlOp::ModelsList => {
@@ -75,7 +77,33 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) {
         }
         PendingControlOp::SessionList => {
             let sessions = parse_resume_sessions(&result, &app.cwd_display);
-            app.modals.selector = Some(ActiveSelector::Resume(ResumeSelector::new(sessions)));
+            let mutations_enabled = result
+                .get("capabilities")
+                .map(|c| {
+                    bool_field(c, &["rename"]).unwrap_or(false)
+                        || bool_field(c, &["delete"]).unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if let Some(ActiveSelector::Resume(existing)) = &mut app.modals.selector {
+                existing.mutations_enabled = mutations_enabled;
+                existing.append_sessions(sessions);
+                if bool_field(&result, &["hasMore", "has_more"]) == Some(true)
+                    && let Some(cursor) = str_field(&result, &["nextCursor", "next_cursor"])
+                {
+                    cmds.extend(send_control_op(
+                        app,
+                        "slist",
+                        Message::SessionList(SessionOpPayload {
+                            params: json!({ "cursor": cursor }),
+                        }),
+                        PendingControlOp::SessionList,
+                    ));
+                }
+            } else {
+                app.modals.selector = Some(ActiveSelector::Resume(
+                    ResumeSelector::new(sessions).with_mutations_enabled(mutations_enabled),
+                ));
+            }
         }
         PendingControlOp::SettingsGet => {
             let mut items = build_local_settings(app);
@@ -152,34 +180,116 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) {
             }
         }
     }
+    cmds
 }
 
-pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayload) {
-    let mut depth_by_id = HashMap::<String, usize>::new();
-    let mut nodes = Vec::with_capacity(result.items.len());
-    for item in result.items {
-        let depth = item
-            .parent_id
-            .as_ref()
-            .and_then(|pid| depth_by_id.get(pid).map(|d| d + 1))
-            .unwrap_or(0);
-        depth_by_id.insert(item.entry_id.clone(), depth);
-        nodes.push(TreeNode {
-            entry_id: item.entry_id,
-            parent_id: item.parent_id,
-            depth,
-            entry_type: item.entry_type,
-            role: item.role,
-            timestamp: item.timestamp,
-            label: item.label,
-            preview: item.preview.unwrap_or_default(),
-            is_active_branch: true,
-            has_children: item.child_count > 0,
-        });
+pub fn handle_tree_children(app: &mut AppState, result: TreeChildrenResultPayload) -> Vec<AppCommand> {
+    if result.items.is_empty() {
+        return Vec::new();
     }
+    const MAX_TREE_NODES: usize = 500;
+    let is_root_batch = result.items.iter().all(|i| i.parent_id.is_none());
+    let batch_parent_id = result.items.first().and_then(|i| i.parent_id.clone());
+
+    let mut nodes: Vec<TreeNode> = if !is_root_batch
+        && let Some(ActiveSelector::Tree(existing)) = &app.modals.selector
+    {
+        existing.nodes.clone()
+    } else if is_root_batch
+        && let Some(ActiveSelector::Tree(existing)) = &app.modals.selector
+        && existing.nodes.iter().any(|n| n.parent_id.is_none())
+        && result.items.iter().any(|i| existing.nodes.iter().all(|e| e.entry_id != i.entry_id))
+        && existing.nodes.iter().all(|n| n.parent_id.is_none())
+    {
+        existing.nodes.clone()
+    } else {
+        Vec::new()
+    };
+
+    let mut existing_ids: std::collections::HashSet<String> =
+        nodes.iter().map(|n| n.entry_id.clone()).collect();
+    let mut children_to_fetch = Vec::new();
+
+    for item in &result.items {
+        if nodes.len() >= MAX_TREE_NODES {
+            break;
+        }
+        if item.child_count > 0 {
+            children_to_fetch.push(item.entry_id.clone());
+        }
+        if !existing_ids.insert(item.entry_id.clone()) {
+            continue;
+        }
+        let insert_at = if let Some(pid) = &item.parent_id {
+            if let Some(pidx) = nodes.iter().position(|n| &n.entry_id == pid) {
+                let pdepth = nodes[pidx].depth;
+                let mut pos = pidx + 1;
+                while pos < nodes.len() && nodes[pos].depth > pdepth {
+                    pos += 1;
+                }
+                Some((pos, pdepth + 1))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (pos, depth) = insert_at.unwrap_or((nodes.len(), 0));
+        nodes.insert(
+            pos,
+            TreeNode {
+                entry_id: item.entry_id.clone(),
+                parent_id: item.parent_id.clone(),
+                depth,
+                entry_type: item.entry_type.clone(),
+                role: item.role.clone(),
+                timestamp: item.timestamp.clone(),
+                label: item.label.clone(),
+                preview: item.preview.clone().unwrap_or_default(),
+                is_active_branch: true,
+                has_children: item.child_count > 0,
+            },
+        );
+    }
+
     if !nodes.is_empty() {
-        app.modals.selector = Some(ActiveSelector::Tree(TreeSelector::new(nodes)));
+        app.modals.selector = Some(ActiveSelector::Tree(TreeSelector::new(nodes.clone())));
     }
+
+    let mut cmds = Vec::new();
+    if app.store.connection.is_disconnected() || nodes.len() >= MAX_TREE_NODES {
+        return cmds;
+    }
+    if result.has_more
+        && let Some(cursor) = result.next_cursor
+    {
+        let req_id = app.next_req_id("tree");
+        cmds.push(AppCommand::control(
+            Some(req_id),
+            Message::TreeChildren(TreeChildrenRequestPayload {
+                snapshot: result.snapshot.clone(),
+                parent_id: batch_parent_id,
+                max_items: 200,
+                cursor: Some(cursor),
+            }),
+        ));
+    }
+    for parent_id in children_to_fetch {
+        if nodes.len() + cmds.len() >= MAX_TREE_NODES {
+            break;
+        }
+        let req_id = app.next_req_id("tree");
+        cmds.push(AppCommand::control(
+            Some(req_id),
+            Message::TreeChildren(TreeChildrenRequestPayload {
+                snapshot: result.snapshot.clone(),
+                parent_id: Some(parent_id),
+                max_items: 200,
+                cursor: None,
+            }),
+        ));
+    }
+    cmds
 }
 
 fn parse_string_list(v: &Value, keys: &[&str]) -> Vec<String> {
@@ -334,13 +444,20 @@ fn parse_credentials(v: &Value) -> Vec<CredentialChoice> {
 }
 
 fn apply_auth_step_response(app: &mut AppState, provider: &str, v: &Value) {
+    let login_id = str_field(v, &["loginId", "login_id"]);
     if bool_field(v, &["cancelled"]) == Some(true) {
+        if let Some(lid) = &login_id {
+            app.pending_ops.remove(&format!("auth-done:{lid}"));
+        }
         if matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_))) {
             app.modals.selector = None;
         }
         return;
     }
     if bool_field(v, &["done"]) == Some(true) {
+        if let Some(lid) = &login_id {
+            app.pending_ops.remove(&format!("auth-done:{lid}"));
+        }
         if matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_))) {
             app.modals.selector = None;
         }
@@ -363,6 +480,14 @@ fn apply_auth_step_response(app: &mut AppState, provider: &str, v: &Value) {
         return;
     }
     if let Some(modal) = parse_auth_login_modal(provider, v) {
+        if let Some(lid) = modal.login_id() {
+            app.pending_ops.insert(
+                format!("auth-done:{lid}"),
+                PendingControlOp::AuthLoginReply {
+                    provider: provider.to_string(),
+                },
+            );
+        }
         app.modals.selector = Some(ActiveSelector::AuthLogin(modal));
     } else {
         if matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_))) {

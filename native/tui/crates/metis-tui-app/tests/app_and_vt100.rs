@@ -2034,3 +2034,493 @@ fn scrolling_back_to_evicted_history_entry_rehydrates_via_body_part_and_renders_
     assert!(dump.contains("Rehydrated readable entry 00 text!"));
     assert!(!dump.contains("[ev-00 dehydrated"));
 }
+
+#[test]
+fn async_device_code_completion_closes_login_modal_and_updates_model_without_esc() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let now = Instant::now();
+    app.composer.set_text("/login github-copilot".into());
+    let cmds = app.handle_key_sequence("\r", ctx, now);
+    let begin_id = cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::AuthLoginBegin(_)) => e.id.clone(),
+            _ => None,
+        })
+        .expect("/login must emit auth.login_begin");
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(20),
+        Message::Response(ResponsePayload {
+            request_id: begin_id,
+            ok: true,
+            result: Some(json!({
+                "done": false,
+                "loginId": "login-dc-9",
+                "provider": "github-copilot",
+                "mode": "device_code",
+                "userCode": "WXYZ-9999",
+                "verificationUrl": "https://github.com/login/device"
+            })),
+            error: None,
+        }),
+    ));
+    assert!(matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_))));
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(21),
+        Message::Response(ResponsePayload {
+            request_id: "auth-done:login-dc-9".into(),
+            ok: true,
+            result: Some(json!({
+                "done": true,
+                "provider": "github-copilot",
+                "model": { "provider": "github-copilot", "modelId": "gpt-4.1" }
+            })),
+            error: None,
+        }),
+    ));
+    assert!(app.modals.selector.is_none());
+    assert_eq!(app.store.footer_snapshot.model_id.as_deref(), Some("gpt-4.1"));
+}
+
+#[test]
+fn rehydration_preserves_user_link_tool_status_and_drains_visible_viewport_in_one_jump() {
+    let mut app = ready_app();
+    app.store.doc = metis_tui_app::history::DocStore::new(4 * 1024);
+    let ready_cmds = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(30),
+        Message::HostReady(HostReadyPayload {
+            snapshot: sample_snapshot(),
+            has_model: true,
+            needs_login: false,
+            project_trusted: true,
+            diagnostics: vec![],
+        }),
+    ));
+    let (hopen_id, hopen_gen) = ready_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) => match &e.message {
+                Message::HistoryOpen(p) => Some((e.id.clone(), p.viewport_generation)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("HostReady must emit HistoryOpen");
+
+    let mut items = Vec::new();
+    for i in 0..24 {
+        let is_fail_tool = i == 1;
+        items.push(metis_tui_protocol::HistoryItem {
+            entry_id: format!("h-{i:02}"),
+            parent_id: (i > 0).then(|| format!("h-{:02}", i - 1)),
+            entry_type: "message".into(),
+            role: Some(if is_fail_tool { "toolResult" } else { "assistant" }.into()),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            custom_type: None,
+            tool_call_id: is_fail_tool.then(|| "tc-fail".into()),
+            parent_tool_call_id: None,
+            group_key: None,
+            preview_text: Some(format!("Entry {i:02} {}", "Q".repeat(500))),
+            body: Some(if is_fail_tool {
+                json!({
+                    "id": "h-01",
+                    "type": "message",
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": "tc-fail",
+                        "toolName": "bash",
+                        "isError": true,
+                        "details": { "command": "false", "exitCode": 1 },
+                        "content": [{ "type": "text", "text": "bash stderr: failed cleanly" }]
+                    }
+                })
+            } else {
+                json!({
+                    "id": format!("h-{i:02}"),
+                    "type": "message",
+                    "message": { "role": "assistant", "content": format!("Line {i:02} {}", "Q".repeat(500)) }
+                })
+            }),
+            truncated: false,
+            oversized: false,
+            raw_bytes: 600,
+            body_ref: None,
+        });
+    }
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        hopen_id,
+        Some(31),
+        Message::HistoryPage(metis_tui_protocol::HistoryPagePayload {
+            snapshot: sample_snapshot(),
+            items,
+            older_cursor: None,
+            newer_cursor: None,
+            has_more_older: false,
+            has_more_newer: false,
+            high_water_seq: 31,
+            active_run_ids: vec![],
+            skipped_hidden: 0,
+            budget_exhausted: false,
+            stale: false,
+            viewport_generation: hopen_gen,
+        }),
+    ));
+
+    let ctx = KeyContext::new(false, false);
+    let now = Instant::now();
+    app.composer.set_text("Persist and rehydrate my user prompt".into());
+    let prompt_cmds = app.handle_key_sequence("\r", ctx, now);
+    let prompt_req_id = prompt_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::TurnPrompt(_)) => e.id.clone(),
+            _ => None,
+        })
+        .expect("composer enter must emit turn.prompt");
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        Some(prompt_req_id),
+        Some(32),
+        Message::TurnAck(TurnAckPayload {
+            disposition: TurnDisposition::Started,
+            run_id: Some("r-u".into()),
+            error: None,
+        }),
+    ));
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(33),
+        Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
+            live_id: None,
+            entry_id: "persisted-user-99".into(),
+            parent_id: Some("h-23".into()),
+            entry_type: "message".into(),
+            durability: metis_tui_protocol::Durability::Written,
+            snapshot_leaf_id: Some("persisted-user-99".into()),
+            store_generation: 1,
+        }),
+    ));
+    assert!(app.store.doc.entries().iter().any(|e| e.id == "persisted-user-99"));
+
+    let emitter = DiffEmitter::new(DiffOptions::default());
+    let _ = app.render_ansi(None, 80, 26, &emitter);
+    assert!(app.store.doc.entries()[0].is_dehydrated());
+    assert!(app.store.doc.entries()[1].is_dehydrated());
+
+    let mut wheel = WheelScrollAccelerator::default();
+    let click_top = MouseEvent {
+        x: app.last_geometry.scrollbar.x,
+        y: app.last_geometry.scrollbar.y,
+        button: MouseButton::Left,
+        action: MouseAction::Press,
+        modifiers: MouseModifiers::default(),
+        raw_button: 0,
+    };
+    let mut pending = app.handle_mouse(click_top, &mut wheel, now);
+    let mut seq = 40u64;
+    let mut seen_ids = Vec::new();
+    while !pending.is_empty() {
+        let batch = std::mem::take(&mut pending);
+        for cmd in batch {
+            if let AppCommand::SendEnvelope(e) = cmd
+                && let Message::BodyPart(req) = e.message
+            {
+                seen_ids.push(req.entry_id.clone());
+                seq += 1;
+                let payload_text = if req.entry_id == "h-01" {
+                    json!({
+                        "id": "h-01",
+                        "type": "message",
+                        "message": {
+                            "role": "toolResult",
+                            "toolCallId": "tc-fail",
+                            "toolName": "bash",
+                            "isError": true,
+                            "details": { "command": "false", "exitCode": 1 },
+                            "content": [{ "type": "text", "text": "bash stderr: failed cleanly" }]
+                        }
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "id": req.entry_id,
+                        "type": "message",
+                        "message": { "role": "assistant", "content": format!("Restored {}", req.entry_id) }
+                    })
+                    .to_string()
+                };
+                pending.extend(app.handle_host_envelope(WireEnvelope::data(
+                    e.id,
+                    Some(seq),
+                    Message::BodyPartResult(metis_tui_protocol::BodyPartResultPayload {
+                        entry_id: req.entry_id,
+                        block_id: None,
+                        byte_offset: 0,
+                        total_bytes: payload_text.len() as u64,
+                        text: Some(payload_text),
+                        blob_id: None,
+                        eof: true,
+                        truncated: false,
+                    }),
+                )));
+            }
+        }
+    }
+    assert!(seen_ids.len() >= 10, "single jump must drain all visible entries across batches");
+    assert_eq!(seen_ids[0], "h-00", "visible entries must be requested before overscan");
+    let tool_entry = app.store.doc.entries().iter().find(|e| e.id == "h-01").unwrap();
+    let card = &tool_entry.hydrated.as_ref().unwrap().tool_card.as_ref().unwrap().card;
+    assert_eq!(card.tool_name, "bash");
+    assert!(matches!(card.status, metis_tui_widgets::ToolCardStatus::Failed { exit_code: Some(1), .. }));
+    assert_eq!(card.output_preview, "bash stderr: failed cleanly");
+}
+
+#[test]
+fn resume_selector_paginates_and_disables_unimplemented_mutations() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let now = Instant::now();
+    app.composer.set_text("/resume".into());
+    let open_cmds = app.handle_key_sequence("\r", ctx, now);
+    let req1 = open_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::SessionList(_)) => e.id.clone(),
+            _ => None,
+        })
+        .expect("/resume must send session.list");
+    let page2_cmds = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(50),
+        Message::Response(ResponsePayload {
+            request_id: req1,
+            ok: true,
+            result: Some(json!({
+                "sessions": [{ "sessionId": "s-1", "path": "/tmp/s-1.jsonl", "cwd": "/repo/metis-pi", "messageCount": 2, "preview": "First" }],
+                "hasMore": true,
+                "nextCursor": "1",
+                "capabilities": { "rename": false, "delete": false }
+            })),
+            error: None,
+        }),
+    ));
+    let req2 = page2_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::SessionList(_)) => e.id.clone(),
+            _ => None,
+        })
+        .expect("hasMore must request next session.list page");
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(51),
+        Message::Response(ResponsePayload {
+            request_id: req2,
+            ok: true,
+            result: Some(json!({
+                "sessions": [{ "sessionId": "s-2", "path": "/tmp/s-2.jsonl", "cwd": "/repo/metis-pi", "messageCount": 3, "preview": "Second" }],
+                "hasMore": false,
+                "capabilities": { "rename": false, "delete": false }
+            })),
+            error: None,
+        }),
+    ));
+
+    let _ = app.handle_key_sequence("\x12", ctx, now);
+    let _ = app.handle_key_sequence("\x04", ctx, now);
+    if let Some(ActiveSelector::Resume(r)) = &app.modals.selector {
+        assert_eq!(r.sessions.len(), 2);
+        assert!(!r.mutations_enabled);
+        assert!(!r.is_confirming_delete());
+    } else {
+        panic!("expected ResumeSelector open");
+    }
+}
+
+#[test]
+fn queued_prompt_tree_descendants_and_ctrl_o_tool_body_fetch_all_work_end_to_end() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let now = Instant::now();
+
+    app.composer.set_text("Queued follow-up prompt".into());
+    let q_cmds = app.handle_key_sequence("\r", ctx, now);
+    let q_id = q_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::TurnPrompt(_)) => e.id.clone(),
+            _ => None,
+        })
+        .expect("composer enter emits turn.prompt");
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        Some(q_id),
+        Some(60),
+        Message::TurnAck(TurnAckPayload {
+            disposition: TurnDisposition::Queued,
+            run_id: None,
+            error: None,
+        }),
+    ));
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(61),
+        Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
+            live_id: None,
+            entry_id: "queued-user-1".into(),
+            parent_id: None,
+            entry_type: "message".into(),
+            durability: metis_tui_protocol::Durability::Written,
+            snapshot_leaf_id: Some("queued-user-1".into()),
+            store_generation: 1,
+        }),
+    ));
+    let dump = app.store.doc.plain_transcript_dump(50);
+    assert!(dump.contains("Queued follow-up prompt"));
+
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(62),
+        Message::ToolStarted(ToolStartedPayload {
+            run_id: "r-exp".into(),
+            live_id: "tc-big".into(),
+            tool_call_id: "tc-big".into(),
+            parent_tool_call_id: None,
+            tool_name: "bash".into(),
+            phase: ToolPhase::Executing,
+            args_summary: Some("cat big.log".into()),
+        }),
+    ));
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(63),
+        Message::ToolFinished(ToolFinishedPayload {
+            run_id: "r-exp".into(),
+            live_id: "tc-big".into(),
+            tool_call_id: "tc-big".into(),
+            parent_tool_call_id: None,
+            tool_name: "bash".into(),
+            is_error: false,
+            preview_text: "prefix only...".into(),
+            truncated: true,
+            body_ref: Some(metis_tui_protocol::BodyRef {
+                entry_id: "tool-entry-1".into(),
+                block_id: None,
+                total_bytes: 9000,
+                mime_type: None,
+            }),
+            duration_ms: Some(12),
+        }),
+    ));
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(64),
+        Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
+            live_id: Some("tc-big".into()),
+            entry_id: "tool-entry-1".into(),
+            parent_id: Some("queued-user-1".into()),
+            entry_type: "message".into(),
+            durability: metis_tui_protocol::Durability::Written,
+            snapshot_leaf_id: Some("tool-entry-1".into()),
+            store_generation: 1,
+        }),
+    ));
+    let expand_cmds = app.handle_key_sequence("\x0f", ctx, now);
+    let body_req = expand_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) => match &e.message {
+                Message::BodyPart(req) => Some(req.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("Ctrl+O must request body.part for truncated tool output");
+    assert_eq!(body_req.entry_id, "tool-entry-1");
+    let full_json = json!({
+        "id": "tool-entry-1",
+        "type": "message",
+        "message": {
+            "role": "toolResult",
+            "toolCallId": "tc-big",
+            "toolName": "bash",
+            "content": [{ "type": "text", "text": "FULL EXPANDED TOOL BODY" }]
+        }
+    })
+    .to_string();
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(65),
+        Message::BodyPartResult(metis_tui_protocol::BodyPartResultPayload {
+            entry_id: "tool-entry-1".into(),
+            block_id: None,
+            byte_offset: 0,
+            total_bytes: full_json.len() as u64,
+            text: Some(full_json),
+            blob_id: None,
+            eof: true,
+            truncated: false,
+        }),
+    ));
+    let t_entry = app.store.doc.entries().iter().find(|e| e.id == "tool-entry-1").unwrap();
+    let t_card = t_entry.hydrated.as_ref().unwrap().tool_card.as_ref().unwrap();
+    assert_eq!(t_card.fetched_text.as_deref(), Some("FULL EXPANDED TOOL BODY"));
+
+    app.composer.set_text("/tree".into());
+    let _ = app.handle_key_sequence("\r", ctx, now);
+    let root_cmds = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(66),
+        Message::TreeChildrenResult(TreeChildrenResultPayload {
+            snapshot: sample_snapshot(),
+            items: vec![TreeChildItem {
+                entry_id: "root-1".into(),
+                parent_id: None,
+                entry_type: "message".into(),
+                role: Some("user".into()),
+                timestamp: "2026-01-01T00:00:00Z".into(),
+                label: None,
+                preview: Some("Root prompt".into()),
+                child_count: 1,
+            }],
+            next_cursor: None,
+            has_more: false,
+        }),
+    ));
+    assert!(root_cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e)
+            if matches!(&e.message, Message::TreeChildren(r) if r.parent_id.as_deref() == Some("root-1"))
+    )));
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(67),
+        Message::TreeChildrenResult(TreeChildrenResultPayload {
+            snapshot: sample_snapshot(),
+            items: vec![TreeChildItem {
+                entry_id: "child-2".into(),
+                parent_id: Some("root-1".into()),
+                entry_type: "message".into(),
+                role: Some("assistant".into()),
+                timestamp: "2026-01-01T00:00:01Z".into(),
+                label: None,
+                preview: Some("Child answer".into()),
+                child_count: 0,
+            }],
+            next_cursor: None,
+            has_more: false,
+        }),
+    ));
+    if let Some(ActiveSelector::Tree(tree)) = &app.modals.selector {
+        assert_eq!(tree.nodes.len(), 2);
+        assert_eq!(tree.nodes[0].entry_id, "root-1");
+        assert_eq!(tree.nodes[0].depth, 0);
+        assert_eq!(tree.nodes[1].entry_id, "child-2");
+        assert_eq!(tree.nodes[1].depth, 1);
+    } else {
+        panic!("expected TreeSelector open with descendants");
+    }
+}

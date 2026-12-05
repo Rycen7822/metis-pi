@@ -172,6 +172,7 @@ export interface HostBootstrapContext {
 	readonly connectionId: string;
 	readonly uiContext: NativeExtensionUIContext;
 	requestBootDecision(req: BootDecisionRequest): Promise<BootDecisionOutcome>;
+	sendAuthResult?(loginId: string, ok: boolean, result?: unknown, error?: ProtocolError): void;
 }
 
 export interface NativeHostServerOptions {
@@ -562,6 +563,8 @@ export class NativeHostServer {
 				connectionId: this.connectionId,
 				uiContext: this.uiController.context,
 				requestBootDecision: (req) => this.requestBootDecision(req),
+				sendAuthResult: (loginId, ok, result, error) =>
+					this.sendResponse(`auth-done:${loginId}`, ok, result, error),
 			});
 			if (this.disposed) {
 				await session.dispose?.();
