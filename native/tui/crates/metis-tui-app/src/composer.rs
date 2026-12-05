@@ -36,10 +36,17 @@ pub struct MarkerSpan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposerHistoryEntry {
+    pub text: String,
+    pub images: Vec<PastedImageFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct UndoSnapshot {
     buffer: String,
     cursor: usize,
     pastes: Vec<FoldedPaste>,
+    attached_images: Vec<PastedImageFile>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,7 +138,7 @@ pub struct Composer {
     kill_ring: VecDeque<String>,
     last_action: LastAction,
 
-    history: VecDeque<String>,
+    history: VecDeque<ComposerHistoryEntry>,
     history_cursor: Option<usize>,
     saved_draft: Option<UndoSnapshot>,
     attached_images: Vec<PastedImageFile>,
@@ -184,12 +191,14 @@ impl Composer {
 
     pub fn attach_image(&mut self, image: PastedImageFile) {
         self.attached_images.push(image);
+        self.history_cursor = None;
         self.bump_rev();
     }
 
     pub fn clear_attached_images(&mut self) {
         if !self.attached_images.is_empty() {
             self.attached_images.clear();
+            self.history_cursor = None;
             self.bump_rev();
         }
     }
@@ -220,7 +229,7 @@ impl Composer {
         &self.pastes
     }
 
-    pub fn history(&self) -> &VecDeque<String> {
+    pub fn history(&self) -> &VecDeque<ComposerHistoryEntry> {
         &self.history
     }
 
@@ -258,6 +267,14 @@ impl Composer {
         self.reset_transient_edit_state();
     }
 
+    pub fn restore_draft(&mut self, text: String, images: Vec<PastedImageFile>) {
+        self.push_undo_snapshot();
+        self.buffer = text;
+        self.cursor = self.buffer.len();
+        self.attached_images = images;
+        self.reset_transient_edit_state();
+    }
+
     /// Clear the draft and paste registry (records undo snapshot unless empty).
     pub fn clear(&mut self) {
         if self.buffer.is_empty() && self.pastes.is_empty() && self.attached_images.is_empty() {
@@ -271,7 +288,11 @@ impl Composer {
     }
 
     pub fn reset_after_submit(&mut self, submitted_text: &str) {
-        self.record_history(submitted_text);
+        self.reset_after_submit_with_images(submitted_text, Vec::new());
+    }
+
+    pub fn reset_after_submit_with_images(&mut self, submitted_text: &str, images: Vec<PastedImageFile>) {
+        self.record_history_with_images(submitted_text, images);
         self.buffer.clear();
         self.cursor = 0;
         self.attached_images.clear();
@@ -649,17 +670,27 @@ impl Composer {
     }
 
     pub fn record_history(&mut self, text: &str) {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
+        self.record_history_with_images(text, Vec::new());
+    }
+
+    pub fn record_history_with_images(&mut self, text: &str, images: Vec<PastedImageFile>) {
+        if text.trim().is_empty() && images.is_empty() {
             return;
         }
-        if self.history.back().is_some_and(|last| last == text) {
+        if self
+            .history
+            .back()
+            .is_some_and(|last| last.text == text && last.images == images)
+        {
             return;
         }
         if self.history.len() >= MAX_HISTORY_ENTRIES {
             self.history.pop_front();
         }
-        self.history.push_back(text.to_string());
+        self.history.push_back(ComposerHistoryEntry {
+            text: text.to_string(),
+            images,
+        });
     }
 
     pub fn history_prev(&mut self) -> bool {
@@ -675,8 +706,10 @@ impl Composer {
             Some(i) => i - 1,
         };
         self.history_cursor = Some(next_idx);
-        self.buffer = self.history[next_idx].clone();
+        let entry = &self.history[next_idx];
+        self.buffer = entry.text.clone();
         self.cursor = self.buffer.len();
+        self.attached_images = entry.images.clone();
         self.pastes.clear();
         self.preferred_col = None;
         self.autocomplete = None;
@@ -691,8 +724,10 @@ impl Composer {
         if cur + 1 < self.history.len() {
             let next_idx = cur + 1;
             self.history_cursor = Some(next_idx);
-            self.buffer = self.history[next_idx].clone();
+            let entry = &self.history[next_idx];
+            self.buffer = entry.text.clone();
             self.cursor = self.buffer.len();
+            self.attached_images = entry.images.clone();
             self.pastes.clear();
         } else {
             self.history_cursor = None;
@@ -701,6 +736,7 @@ impl Composer {
             } else {
                 self.buffer.clear();
                 self.cursor = 0;
+                self.attached_images.clear();
                 self.pastes.clear();
             }
         }
@@ -1014,6 +1050,7 @@ impl Composer {
             buffer: self.buffer.clone(),
             cursor: self.cursor,
             pastes: self.pastes.clone(),
+            attached_images: self.attached_images.clone(),
         }
     }
 
@@ -1021,6 +1058,7 @@ impl Composer {
         self.buffer = snap.buffer;
         self.cursor = snap.cursor.min(self.buffer.len());
         self.pastes = snap.pastes;
+        self.attached_images = snap.attached_images;
     }
 
     fn push_undo_snapshot(&mut self) {
@@ -1187,7 +1225,7 @@ mod tests {
             c.record_history(&format!("prompt-{i}"));
         }
         assert_eq!(c.history().len(), 100);
-        assert_eq!(c.history().front().map(String::as_str), Some("prompt-16"));
+        assert_eq!(c.history().front().map(|e| e.text.as_str()), Some("prompt-16"));
 
         c.set_text("unsent".into());
         assert!(c.move_up());

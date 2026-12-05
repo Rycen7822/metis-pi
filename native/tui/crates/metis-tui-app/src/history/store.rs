@@ -1853,6 +1853,27 @@ fn hydrate_truncated_json_entry(entry: &DocEntry, raw: &str, total_bytes: u64) -
     let texts = extract_json_string_field_values(trimmed, "text", 8);
     let mut body = HydratedBody::empty();
 
+    if matches!(entry.kind, EntryKind::Bash) {
+        let command = extract_json_string_field_values(trimmed, "command", 1)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let output = extract_json_string_field_values(trimmed, "output", 1)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| {
+                format!("[output truncated — entry exceeds 256 KiB inline preview ({total_kib} KiB total)]")
+            });
+        let exclude = trimmed.contains("\"excludeFromContext\":true")
+            || trimmed.contains("\"excludeFromContext\": true");
+        let mut card = BashExecutionCard::new(command, exclude);
+        card.running = false;
+        card.output = output;
+        body.bash_card = Some(card);
+        body.recompute_bytes();
+        return Some(body);
+    }
+
     if matches!(entry.kind, EntryKind::ToolCall | EntryKind::ToolResult) {
         let tool_name = extract_json_string_field_values(trimmed, "toolName", 1)
             .into_iter()

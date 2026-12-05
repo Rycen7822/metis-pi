@@ -463,10 +463,71 @@ test("cli host adapter: permission blockedKind, prompt error/attachments/steer, 
 	const link = await waitFor((f) => f.type === "entry.link" && f.payload.entryId === "entry-s2-1", "s2 entry.link");
 	assert.equal(link.payload.entryId, "entry-s2-1");
 
-	send({ v: 1, lane: "control", id: "bad-op", type: "session.import_jsonl", payload: {} });
+	send({ v: 1, lane: "control", id: "bad-op", type: "session.unknown_op", payload: {} });
 	const badResp = await waitFor((f) => f.type === "response" && f.payload.requestId === "bad-op", "unsupported response");
 	assert.equal(badResp.payload.ok, false);
 	assert.equal(badResp.payload.error.code, "UNSUPPORTED_MESSAGE");
+});
+
+test("real SDK exportToJsonl exports only active branch and re-openable in-memory sessions", async (t) => {
+	const headlessUrl = pathToFileURL(path.join(codingAgentDist, "headless.js")).href;
+	const mod = await import(headlessUrl);
+	const tmp = mkdtempSync(path.join(os.tmpdir(), "metis-sdk-export-jsonl-"));
+	t.after(() => rmSync(tmp, { recursive: true, force: true }));
+
+	const makeSession = async (sessionManager) => {
+		const { session } = await mod.createAgentSession({
+			cwd: tmp,
+			agentDir: path.join(tmp, "agent"),
+			sessionManager,
+			settingsManager: mod.SettingsManager.inMemory(),
+		});
+		return session;
+	};
+
+	const sm = mod.SessionManager.create(tmp, path.join(tmp, "sessions"));
+	const rootId = sm.appendMessage({ role: "user", content: "root prompt", timestamp: 1 });
+	sm.appendMessage({ role: "assistant", content: [{ type: "text", text: "discarded branch" }], timestamp: 2 });
+	sm.branch(rootId);
+	sm.appendMessage({ role: "assistant", content: [{ type: "text", text: "active branch" }], timestamp: 3 });
+
+	const branchExportPath = path.join(tmp, "branch-only.jsonl");
+	const branchSession = await makeSession(sm);
+	const branchAdapter = adaptRuntimeToAdapter({
+		session: branchSession,
+		services: { settingsManager: {} },
+		dispose: async () => branchSession.dispose(),
+	});
+	t.after(() => branchSession.dispose());
+	const res = await branchAdapter.handleControlOp(
+		"session.export_jsonl",
+		{ params: { path: branchExportPath } },
+		new AbortController().signal,
+	);
+	assert.equal(res.path, branchExportPath);
+	const reopened = mod.SessionManager.open(branchExportPath, path.join(tmp, "sessions"));
+	const texts = reopened.getBranch().map((e) => JSON.stringify(e));
+	assert.ok(texts.some((s) => s.includes("active branch")));
+	assert.equal(texts.some((s) => s.includes("discarded branch")), false);
+
+	const mem = mod.SessionManager.inMemory(tmp);
+	mem.appendMessage({ role: "user", content: "mem hello", timestamp: 10 });
+	const memOut = path.join(tmp, "mem-export.jsonl");
+	const memSession = await makeSession(mem);
+	t.after(() => memSession.dispose());
+	const memAdapter = adaptRuntimeToAdapter({
+		session: memSession,
+		services: { settingsManager: {} },
+		dispose: async () => memSession.dispose(),
+	});
+	const memRes = await memAdapter.handleControlOp(
+		"session.export_jsonl",
+		{ params: { path: memOut } },
+		new AbortController().signal,
+	);
+	assert.equal(memRes.path, memOut);
+	const reopenedMem = mod.SessionManager.open(memOut, path.join(tmp, "sessions"));
+	assert.ok(reopenedMem.getBranch().some((e) => JSON.stringify(e).includes("mem hello")));
 });
 
 test("live metis-tui-host.mjs with all 26 jiti extensions loads zero pi-tui, emits telemetry, and serves models.list", async (t) => {
@@ -587,7 +648,8 @@ process.on("exit", () => {
 			"--",
 			"--agent-dir",
 			agentDir,
-			"--no-session",
+			"--session-dir",
+			path.join(tempRoot, "sessions"),
 			"--no-skills",
 			"--no-prompt-templates",
 			"--offline",
@@ -725,11 +787,58 @@ process.on("exit", () => {
 	assert.equal(trOff.payload.result.trusted, false);
 
 	socket.write(encodeJsonLine({ v: 1, lane: "control", id: "sn-tr", type: "session.new", payload: {} }));
+	await waitFor((e) => e.type === "session.replaced", "session.replaced after session.new");
 	await waitFor((e) => e.type === "response" && e.payload?.requestId === "sn-tr", "session.new after revoke");
 	socket.write(encodeJsonLine({ v: 1, lane: "control", id: "tr-chk", type: "trust.get", payload: {} }));
 	const trChk = await waitFor((e) => e.type === "response" && e.payload?.requestId === "tr-chk", "trust.get after session.new");
 	assert.equal(trChk.payload.ok, true);
 	assert.equal(trChk.payload.result.trusted, false);
+
+	socket.write(
+		encodeJsonLine({
+			v: 1,
+			lane: "control",
+			id: "cmp-live",
+			type: "completion.query",
+			payload: {
+				sessionEpoch: 2,
+				draftRev: 1,
+				trigger: "slash",
+				cursor: 4,
+				coordUnit: "utf16_code_unit",
+				prefix: "mod",
+				lineText: "/mod",
+			},
+		}),
+	);
+	const cmpLive = await waitFor((e) => e.type === "completion.result" && e.id === "cmp-live", "live completion.result");
+	assert.ok(cmpLive.payload.items.some((item) => item.value === "/model "));
+
+	const liveExportPath = path.join(tempRoot, "live-export.jsonl");
+	socket.write(
+		encodeJsonLine({
+			v: 1,
+			lane: "control",
+			id: "exp-live",
+			type: "session.export_jsonl",
+			payload: { params: { path: liveExportPath } },
+		}),
+	);
+	const expLive = await waitFor((e) => e.type === "response" && e.payload?.requestId === "exp-live", "live export_jsonl");
+	assert.equal(expLive.payload.ok, true);
+	assert.ok(existsSync(liveExportPath));
+
+	socket.write(
+		encodeJsonLine({
+			v: 1,
+			lane: "control",
+			id: "imp-live",
+			type: "session.import_jsonl",
+			payload: { params: { path: liveExportPath } },
+		}),
+	);
+	const impLive = await waitFor((e) => e.type === "response" && e.payload?.requestId === "imp-live", "live import_jsonl");
+	assert.equal(impLive.payload.ok, true, `live import_jsonl failed: ${JSON.stringify(impLive.payload)}`);
 
 	child.stdin.end();
 	const exitCode = await new Promise((resolve) => {

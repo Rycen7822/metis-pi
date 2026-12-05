@@ -912,6 +912,7 @@ export class NativeHostServer {
 			case "session.switch":
 			case "session.fork":
 			case "session.clone":
+			case "session.import_jsonl":
 			case "session.navigate_tree":
 			case "session.reload": {
 				await this.runSerializedSwitch(async () => {

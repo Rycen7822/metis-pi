@@ -188,25 +188,31 @@ function extractEntryPreview(entry: unknown, maxChars: number): {
 		if (typeof msg.toolCallId === "string") toolCallId = msg.toolCallId;
 		if (typeof msg.parentToolCallId === "string") parentToolCallId = msg.parentToolCallId;
 		if (toolCallId) groupKey = parentToolCallId ?? toolCallId;
-		const content = msg.content;
-		if (typeof content === "string") {
-			rawText = content;
-		} else if (Array.isArray(content)) {
-			const parts: string[] = [];
-			for (const block of content) {
-				if (!block || typeof block !== "object") continue;
-				const b = block as Record<string, unknown>;
-				if (b.type === "text" && typeof b.text === "string") parts.push(b.text);
-				else if (b.type === "thinking" && typeof b.thinking === "string") parts.push(b.thinking);
-				else if (b.type === "toolCall") {
-					if (!toolCallId && typeof b.id === "string") {
-						toolCallId = b.id;
-						groupKey ??= b.id;
+		if (msg.role === "bashExecution") {
+			const cmd = typeof msg.command === "string" ? msg.command : "";
+			const out = typeof msg.output === "string" ? msg.output : "";
+			rawText = cmd ? (out ? `$ ${cmd}\n${out}` : `$ ${cmd}`) : out;
+		} else {
+			const content = msg.content;
+			if (typeof content === "string") {
+				rawText = content;
+			} else if (Array.isArray(content)) {
+				const parts: string[] = [];
+				for (const block of content) {
+					if (!block || typeof block !== "object") continue;
+					const b = block as Record<string, unknown>;
+					if (b.type === "text" && typeof b.text === "string") parts.push(b.text);
+					else if (b.type === "thinking" && typeof b.thinking === "string") parts.push(b.thinking);
+					else if (b.type === "toolCall") {
+						if (!toolCallId && typeof b.id === "string") {
+							toolCallId = b.id;
+							groupKey ??= b.id;
+						}
+						parts.push(`[tool:${String(b.name ?? "unknown")}]`);
 					}
-					parts.push(`[tool:${String(b.name ?? "unknown")}]`);
 				}
+				rawText = parts.join("\n");
 			}
-			rawText = parts.join("\n");
 		}
 	} else if (record.type === "compaction" || record.type === "branch_summary") {
 		if (typeof record.summary === "string") rawText = record.summary;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -1661,4 +1661,87 @@ test("MetisBridgeRegistry isolates failing op and bridge handlers during session
 
 	await registry.onSessionTransition("switch");
 	assert.deepEqual(called, ["op-fail", "op-ok:switch", "bridge-fail", "bridge-ok:switch"]);
+});
+
+test("BtwBridge bounds large thread state below the control credit window", async () => {
+	const btw = new BtwBridge();
+	const items = Array.from({ length: 40 }, (_, i) => ({
+		question: `Question ${i}`,
+		answer: `A${i}: ${"x".repeat(8000)}`,
+		timestamp: 1000 + i,
+		provider: "openai",
+		model: "gpt-5.4",
+		thinkingLevel: "medium",
+	}));
+	btw.restoreThread(items);
+	const state = btw.getState();
+	const bytes = Buffer.byteLength(JSON.stringify(state), "utf8");
+	assert.ok(bytes < 256 * 1024, `expected bounded BTW view state < 256 KiB, got ${bytes}`);
+	assert.ok(state.thread.length > 0);
+	assert.equal(state.thread[state.thread.length - 1].question, "Question 39");
+});
+
+test("MCP extension wires native toggle handler to disable and re-enable servers", async (t) => {
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const tmpAgent = mkdtempSync(path.join(os.tmpdir(), "metis-mcp-toggle-test-"));
+	writeFileSync(path.join(tmpAgent, "metis-pi.toml"), "[mcp]\nenabled = true\n", "utf8");
+	process.env.PI_CODING_AGENT_DIR = tmpAgent;
+	t.after(() => {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		rmSync(tmpAgent, { recursive: true, force: true });
+	});
+
+	const harness = await createBridgeHarness(t);
+	const registry = getNativeBridgeRegistry(harness.ui);
+	assert.ok(registry);
+	const { default: mcpExtension } = await import("../../extensions/mcp.ts");
+	const handlers = new Map();
+	const commands = new Map();
+	const registeredTools = new Map();
+	let activeTools = [];
+	const pi = {
+		on(event, fn) {
+			handlers.set(event, fn);
+		},
+		registerCommand(name, cmd) {
+			commands.set(name, cmd);
+		},
+		registerTool(tool) {
+			registeredTools.set(tool.name, tool);
+		},
+		getAllTools: () => [...registeredTools.values()],
+		getActiveTools: () => [...activeTools],
+		setActiveTools: (next) => {
+			activeTools = [...next];
+		},
+		getMcpServers: () => [
+			{
+				name: "demo-srv",
+				source: "test",
+				config: { command: "nonexistent-mcp-bin-for-test", args: [], enabled: false },
+			},
+		],
+	};
+	mcpExtension(pi);
+	const ctx = {
+		cwd: process.cwd(),
+		mode: "native-ui",
+		isProjectTrusted: () => true,
+		ui: harness.ui,
+	};
+	await handlers.get("session_start")?.({}, ctx);
+	await commands.get("mcp")?.handler("", ctx);
+	const bridge = registry.get("mcp");
+	assert.ok(bridge, "MCP bridge registered");
+	assert.equal(bridge.getState().servers.length, 1);
+	assert.equal(bridge.getState().servers[0].enabled, false);
+	const res = await registry.dispatchAction(
+		{ target: MCP_VIEW_ID, generation: 0, kind: "toggle", payload: { server: "demo-srv", enabled: false } },
+		new AbortController().signal,
+	);
+	assert.equal(res.handled, true);
+	assert.equal(res.result.servers[0].enabled, false);
+	assert.equal(res.result.servers[0].status, "disabled");
+	await handlers.get("session_shutdown")?.();
 });

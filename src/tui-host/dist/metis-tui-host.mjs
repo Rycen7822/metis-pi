@@ -4,7 +4,7 @@ import { createRequire as __metisCreateRequire } from "node:module"; const requi
 // src/tui-host/cli.ts
 import { randomUUID as randomUUID4 } from "node:crypto";
 import { existsSync as existsSync2, realpathSync } from "node:fs";
-import { copyFile, readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path3 from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -539,25 +539,32 @@ function extractEntryPreview(entry, maxChars) {
     if (typeof msg.toolCallId === "string") toolCallId = msg.toolCallId;
     if (typeof msg.parentToolCallId === "string") parentToolCallId = msg.parentToolCallId;
     if (toolCallId) groupKey = parentToolCallId ?? toolCallId;
-    const content = msg.content;
-    if (typeof content === "string") {
-      rawText = content;
-    } else if (Array.isArray(content)) {
-      const parts = [];
-      for (const block of content) {
-        if (!block || typeof block !== "object") continue;
-        const b = block;
-        if (b.type === "text" && typeof b.text === "string") parts.push(b.text);
-        else if (b.type === "thinking" && typeof b.thinking === "string") parts.push(b.thinking);
-        else if (b.type === "toolCall") {
-          if (!toolCallId && typeof b.id === "string") {
-            toolCallId = b.id;
-            groupKey ??= b.id;
+    if (msg.role === "bashExecution") {
+      const cmd = typeof msg.command === "string" ? msg.command : "";
+      const out = typeof msg.output === "string" ? msg.output : "";
+      rawText = cmd ? out ? `$ ${cmd}
+${out}` : `$ ${cmd}` : out;
+    } else {
+      const content = msg.content;
+      if (typeof content === "string") {
+        rawText = content;
+      } else if (Array.isArray(content)) {
+        const parts = [];
+        for (const block of content) {
+          if (!block || typeof block !== "object") continue;
+          const b = block;
+          if (b.type === "text" && typeof b.text === "string") parts.push(b.text);
+          else if (b.type === "thinking" && typeof b.thinking === "string") parts.push(b.thinking);
+          else if (b.type === "toolCall") {
+            if (!toolCallId && typeof b.id === "string") {
+              toolCallId = b.id;
+              groupKey ??= b.id;
+            }
+            parts.push(`[tool:${String(b.name ?? "unknown")}]`);
           }
-          parts.push(`[tool:${String(b.name ?? "unknown")}]`);
         }
+        rawText = parts.join("\n");
       }
-      rawText = parts.join("\n");
     }
   } else if (record.type === "compaction" || record.type === "branch_summary") {
     if (typeof record.summary === "string") rawText = record.summary;
@@ -2125,6 +2132,7 @@ var NativeHostServer = class {
       case "session.switch":
       case "session.fork":
       case "session.clone":
+      case "session.import_jsonl":
       case "session.navigate_tree":
       case "session.reload": {
         await this.runSerializedSwitch(async () => {
@@ -2404,6 +2412,7 @@ var WireStreamDecoder = class {
 };
 var DualLaneScheduler = class {
   controlCredit;
+  maxControlCreditWindow;
   dataCredit;
   maxDataCreditWindow;
   maxDataQueueBytes;
@@ -2417,6 +2426,7 @@ var DualLaneScheduler = class {
   pendingReset;
   constructor(options = {}) {
     this.controlCredit = options.controlCreditBytes ?? DEFAULT_CONTROL_CREDIT_BYTES;
+    this.maxControlCreditWindow = this.controlCredit;
     this.dataCredit = options.dataCreditBytes ?? DEFAULT_DATA_CREDIT_BYTES;
     this.maxDataCreditWindow = this.dataCredit;
     this.maxDataQueueBytes = options.maxDataQueueBytes ?? DEFAULT_DATA_CREDIT_BYTES * 2;
@@ -2426,8 +2436,10 @@ var DualLaneScheduler = class {
   grantCredit(lane, bytes) {
     if (!Number.isFinite(bytes) || bytes <= 0) return;
     const inc = Math.floor(bytes);
-    if (lane === "control") this.controlCredit += inc;
-    else if (lane === "data") {
+    if (lane === "control") {
+      this.controlCredit += inc;
+      if (this.controlCredit > this.maxControlCreditWindow) this.maxControlCreditWindow = this.controlCredit;
+    } else if (lane === "data") {
       this.dataCredit += inc;
       if (this.dataCredit > this.maxDataCreditWindow) this.maxDataCreditWindow = this.dataCredit;
     }
@@ -2521,7 +2533,7 @@ var DualLaneScheduler = class {
   }
   popNext() {
     const ctrl = this.controlQueue[0];
-    if (ctrl && this.controlCredit >= ctrl.encoded.length) {
+    if (ctrl && (this.controlCredit >= ctrl.encoded.length || ctrl.encoded.length > this.maxControlCreditWindow && this.controlCredit > 0)) {
       this.controlQueue.shift();
       this.controlCredit -= ctrl.encoded.length;
       return ctrl;
@@ -2767,9 +2779,95 @@ async function startNativeHost(cliArgs, bootstrap) {
   return { transport, server, endpoint };
 }
 
+// src/skills/tokens.ts
+var SKILL_TRIGGER = "(?:\\/skill:|\uFFE5)";
+var SKILL_HEAD_TOKEN = new RegExp(`^${SKILL_TRIGGER}(\\S+)\\s+`);
+var SKILL_TOKEN_EOL = new RegExp(`^${SKILL_TRIGGER}(\\S+)(\\s+|$)`);
+
+// src/tui-host/metis-bridges/completions.ts
+function utf8ByteOffsetToUtf16(text, byteOffset) {
+  if (Number.isNaN(byteOffset) || byteOffset <= 0 || text.length === 0) return 0;
+  let bytes = 0;
+  let utf16 = 0;
+  while (utf16 < text.length) {
+    const cp = text.codePointAt(utf16);
+    const charBytes = cp <= 127 ? 1 : cp <= 2047 ? 2 : cp <= 65535 ? 3 : 4;
+    const charUnits = cp > 65535 ? 2 : 1;
+    if (bytes + charBytes > byteOffset) break;
+    bytes += charBytes;
+    utf16 += charUnits;
+    if (bytes === byteOffset) break;
+  }
+  return utf16;
+}
+function utf16ToUtf8ByteOffset(text, utf16Offset) {
+  if (Number.isNaN(utf16Offset) || utf16Offset <= 0) return 0;
+  const clamped = Math.max(0, Math.min(text.length, utf16Offset));
+  return Buffer.byteLength(text.slice(0, clamped), "utf8");
+}
+
 // src/tui-host/cli.ts
 var RESUME_PAGE_MAX_BYTES = 64 * 1024;
 var RESUME_PAGE_MIN_BYTES = 4 * 1024;
+var THINKING_LEVEL_SUFFIXES = /* @__PURE__ */ new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
+var THINKING_LEVEL_LIST = ["off", "minimal", "low", "medium", "high", "xhigh"];
+var BUILTIN_SLASH_COMMAND_CATALOG = [
+  { name: "settings", description: "Open settings menu" },
+  { name: "model", description: "Select model (opens selector UI)" },
+  { name: "tree", description: "Navigate session tree (switch branches)" },
+  { name: "thinking", description: "Set thinking level" },
+  { name: "scoped-models", description: "Enable/disable models for Ctrl+P cycling" },
+  { name: "export", description: "Export session (.html default, or specify .jsonl)" },
+  { name: "import", description: "Import a JSONL session" },
+  { name: "share", description: "Share session" },
+  { name: "bug", description: "Report a bug" },
+  { name: "copy", description: "Copy last agent message to clipboard" },
+  { name: "name", description: "Set session display name" },
+  { name: "session", description: "Show session info and stats" },
+  { name: "changelog", description: "Show changelog entries" },
+  { name: "hotkeys", description: "Show all keyboard shortcuts" },
+  { name: "fork", description: "Create a new fork from a previous user message" },
+  { name: "clone", description: "Duplicate the current session at the current position" },
+  { name: "trust", description: "Save project trust decision for future sessions" },
+  { name: "login", description: "Configure provider authentication" },
+  { name: "logout", description: "Remove provider authentication" },
+  { name: "new", description: "Start a new session" },
+  { name: "compact", description: "Manually compact the session context" },
+  { name: "resume", description: "Resume another session" },
+  { name: "reload", description: "Reload extensions, skills, prompts, and settings" },
+  { name: "quit", description: "Quit session" }
+];
+function splitModelThinkingSuffix(pattern) {
+  const idx = pattern.lastIndexOf(":");
+  if (idx <= 0) return { base: pattern };
+  const suffix = pattern.slice(idx + 1).trim();
+  if (!THINKING_LEVEL_SUFFIXES.has(suffix)) return { base: pattern };
+  return { base: pattern.slice(0, idx), thinkingLevel: suffix };
+}
+function globMatchesModel(value, pattern) {
+  if (!pattern.includes("*") && !pattern.includes("?")) {
+    return value.toLowerCase() === pattern.toLowerCase();
+  }
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`, "i").test(value);
+}
+function resolveModelScopeFallback(patterns, available) {
+  const resolved = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const pattern of patterns) {
+    const { base, thinkingLevel } = splitModelThinkingSuffix(pattern.trim());
+    if (!base) continue;
+    for (const model of available) {
+      const ref = `${model.provider}/${model.id}`;
+      if (seen.has(ref)) continue;
+      if (globMatchesModel(ref, base) || globMatchesModel(model.id, base)) {
+        seen.add(ref);
+        resolved.push({ model, ...thinkingLevel ? { thinkingLevel } : {} });
+      }
+    }
+  }
+  return resolved;
+}
 var UnsupportedControlOpError = class extends Error {
   code = "UNSUPPORTED_MESSAGE";
   constructor(op) {
@@ -3272,6 +3370,18 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     return void 0;
   };
   const boundSessions = /* @__PURE__ */ new WeakSet();
+  let lastScopedSnapshot;
+  const resolveActiveScopedModels = async (session, available) => {
+    const activeScoped = session.scopedModels ?? [];
+    if (activeScoped.length > 0) return { hasScope: true, entries: activeScoped };
+    const enabledPatterns = runtime.services.settingsManager.getEnabledModels?.();
+    if (!enabledPatterns || enabledPatterns.length === 0) return { hasScope: false, entries: [] };
+    if (options.resolveModelScope && runtime.services.modelRuntime) {
+      const res = await options.resolveModelScope(enabledPatterns, runtime.services.modelRuntime);
+      return { hasScope: true, entries: res.scopedModels };
+    }
+    return { hasScope: true, entries: resolveModelScopeFallback(enabledPatterns, available) };
+  };
   const listeners = /* @__PURE__ */ new Set();
   const emitEvent = (event) => {
     for (const listener of listeners) listener(event);
@@ -3458,6 +3568,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         case "models.list":
           return listSerializedModels();
         case "models.refresh":
+          lastScopedSnapshot = void 0;
           await runtime.services.modelRuntime?.refresh?.();
           return listSerializedModels();
         case "model.set": {
@@ -3481,35 +3592,87 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           return { level: params.level };
         case "scoped_models.get": {
           const available = await resolveAvailableModels(runtime.services.modelRuntime);
-          const enabledPatterns = runtime.services.settingsManager.getEnabledModels?.();
-          const activeScoped = session.scopedModels ?? [];
-          const enabledKeys = new Set(
-            enabledPatterns && enabledPatterns.length > 0 ? enabledPatterns : activeScoped.map((s) => `${s.model.provider}/${s.model.id}`)
-          );
-          const hasScope = enabledKeys.size > 0;
+          const { hasScope, entries } = await resolveActiveScopedModels(session, available);
+          const enabledRefs = /* @__PURE__ */ new Set();
+          const thinkingByRef = /* @__PURE__ */ new Map();
+          if (hasScope) {
+            for (const entry of entries) {
+              const ref = `${entry.model.provider}/${entry.model.id}`;
+              enabledRefs.add(ref);
+              if (entry.thinkingLevel) thinkingByRef.set(ref, entry.thinkingLevel);
+            }
+          } else {
+            for (const m of available) enabledRefs.add(`${m.provider}/${m.id}`);
+          }
+          lastScopedSnapshot = { enabledRefs: new Set(enabledRefs), thinkingByRef };
           return {
             models: available.map((m) => {
               const ref = `${m.provider}/${m.id}`;
               return {
                 provider: m.provider,
                 modelId: m.id,
-                enabled: hasScope ? enabledKeys.has(ref) || enabledKeys.has(m.id) : true
+                enabled: enabledRefs.has(ref)
               };
             })
           };
         }
         case "scoped_models.set": {
           const rawModels = Array.isArray(params.models) ? params.models.filter((m) => typeof m === "string" && m.trim().length > 0) : [];
+          const available = await resolveAvailableModels(runtime.services.modelRuntime);
+          const modelByRef = /* @__PURE__ */ new Map();
+          const modelById = /* @__PURE__ */ new Map();
+          for (const m of available) {
+            modelByRef.set(`${m.provider}/${m.id}`, m);
+            if (!modelById.has(m.id)) modelById.set(m.id, m);
+          }
+          const nextRefs = /* @__PURE__ */ new Set();
+          const explicitThinking = /* @__PURE__ */ new Map();
+          const orderedTargets = [];
+          for (const raw of rawModels) {
+            const { base, thinkingLevel } = splitModelThinkingSuffix(raw.trim());
+            const model = modelByRef.get(base) ?? modelById.get(base);
+            const ref = model ? `${model.provider}/${model.id}` : base;
+            if (nextRefs.has(ref)) continue;
+            nextRefs.add(ref);
+            if (thinkingLevel) explicitThinking.set(ref, thinkingLevel);
+            orderedTargets.push({ ref, model, raw: raw.trim() });
+          }
+          if (lastScopedSnapshot && nextRefs.size === lastScopedSnapshot.enabledRefs.size && [...nextRefs].every((ref) => lastScopedSnapshot.enabledRefs.has(ref))) {
+            return { models: rawModels, unchanged: true };
+          }
+          const thinkingByRef = new Map(lastScopedSnapshot?.thinkingByRef);
+          if (thinkingByRef.size === 0) {
+            const active = await resolveActiveScopedModels(session, available);
+            for (const entry of active.entries) {
+              if (entry.thinkingLevel) {
+                thinkingByRef.set(`${entry.model.provider}/${entry.model.id}`, entry.thinkingLevel);
+              }
+            }
+          }
+          const persistedPatterns = [];
+          const nextScoped = [];
+          const nextThinkingByRef = /* @__PURE__ */ new Map();
+          for (const item of orderedTargets) {
+            const thinking = explicitThinking.get(item.ref) ?? thinkingByRef.get(item.ref);
+            if (thinking) nextThinkingByRef.set(item.ref, thinking);
+            persistedPatterns.push(thinking ? `${item.ref}:${thinking}` : item.ref);
+            if (item.model) {
+              nextScoped.push({ model: item.model, ...thinking ? { thinkingLevel: thinking } : {} });
+            }
+          }
+          const allAvailableEnabled = available.length > 0 && available.every((m) => nextRefs.has(`${m.provider}/${m.id}`)) && nextThinkingByRef.size === 0;
           const smgr = runtime.services.settingsManager;
-          smgr.setEnabledModels?.(rawModels.length > 0 ? rawModels : void 0);
+          const storedPatterns = persistedPatterns.length === 0 || allAvailableEnabled ? void 0 : persistedPatterns;
+          smgr.setEnabledModels?.(storedPatterns);
           await smgr.flush?.();
           if (session.setScopedModels) {
-            const available = await resolveAvailableModels(runtime.services.modelRuntime);
-            const wanted = new Set(rawModels);
-            const nextScoped = available.filter((m) => wanted.has(`${m.provider}/${m.id}`) || wanted.has(m.id)).map((model) => ({ model }));
-            session.setScopedModels(nextScoped);
+            session.setScopedModels(storedPatterns ? nextScoped : []);
           }
-          return { models: rawModels };
+          lastScopedSnapshot = {
+            enabledRefs: storedPatterns ? nextRefs : new Set(available.map((m) => `${m.provider}/${m.id}`)),
+            thinkingByRef: nextThinkingByRef
+          };
+          return { models: storedPatterns ?? [] };
         }
         case "thinking.cycle":
           if (!session.cycleThinkingLevel) throw new UnsupportedControlOpError(type);
@@ -3556,6 +3719,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         }
         case "session.new":
           if (!runtime.newSession) throw new UnsupportedControlOpError(type);
+          lastScopedSnapshot = void 0;
           invalidateSessionListCache();
           return runReplaceOp(await runtime.newSession());
         case "session.switch": {
@@ -3569,8 +3733,31 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             }
           }
           if (!targetPath) throw new Error(`Session not found: ${String(params.sessionId ?? "")}`);
+          lastScopedSnapshot = void 0;
           invalidateSessionListCache();
           return runReplaceOp(await runtime.switchSession(targetPath));
+        }
+        case "session.import_jsonl": {
+          if (!runtime.importFromJsonl) throw new UnsupportedControlOpError(type);
+          const inputPath = typeof params.path === "string" ? params.path.trim() : "";
+          if (!inputPath) throw new Error("Usage: /import <path.jsonl>");
+          const cwdOverride = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : void 0;
+          lastScopedSnapshot = void 0;
+          invalidateSessionListCache();
+          try {
+            return runReplaceOp(await runtime.importFromJsonl(inputPath, cwdOverride));
+          } catch (err) {
+            const fallbackCwd = err && typeof err === "object" ? err.issue?.fallbackCwd : void 0;
+            if (typeof fallbackCwd === "string" && fallbackCwd && !cwdOverride && boundUiContext) {
+              const ok = await boundUiContext.confirm(
+                "Imported session directory not found",
+                `Continue importing using ${fallbackCwd}?`
+              );
+              if (!ok) return { cancelled: true, replaced: false };
+              return runReplaceOp(await runtime.importFromJsonl(inputPath, fallbackCwd));
+            }
+            throw err;
+          }
         }
         case "session.fork": {
           if (!runtime.fork) throw new UnsupportedControlOpError(type);
@@ -3628,6 +3815,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         }
         case "session.reload":
           if (!session.reload) throw new UnsupportedControlOpError(type);
+          lastScopedSnapshot = void 0;
           await session.reload();
           return { reloaded: true };
         case "session.set_name":
@@ -3644,25 +3832,10 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           return { path: written };
         }
         case "session.export_jsonl": {
-          const cwd = session.sessionManager.getCwd?.() ?? process.cwd();
-          const defaultName = `pi-session-${session.sessionManager.getSessionId()}.jsonl`;
-          const rawPath = typeof params.path === "string" && params.path.trim() ? params.path.trim() : defaultName;
-          const targetPath = path3.isAbsolute(rawPath) ? rawPath : path3.resolve(cwd, rawPath);
-          const sessionFile = session.sessionManager.getSessionFile?.();
-          if (sessionFile && existsSync2(sessionFile)) {
-            await copyFile(sessionFile, targetPath);
-          } else {
-            const metas = session.sessionManager.getEntriesMetadata();
-            const lines = [];
-            for (const meta of metas) {
-              if (!meta.id) continue;
-              const entry = session.sessionManager.getEntry?.(meta.id) ?? session.sessionManager.getEntryForScan?.(meta.id);
-              if (entry) lines.push(JSON.stringify(entry));
-            }
-            await writeFile(targetPath, lines.length > 0 ? `${lines.join("\n")}
-` : "", "utf8");
-          }
-          return { path: targetPath };
+          if (!session.exportToJsonl) throw new UnsupportedControlOpError(type);
+          const outPath = typeof params.path === "string" && params.path.trim() ? params.path.trim() : void 0;
+          const written = session.exportToJsonl(outPath);
+          return { path: written };
         }
         case "settings.get":
           return readHostSettings(runtime.services.settingsManager);
@@ -3698,6 +3871,110 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         default:
           throw new UnsupportedControlOpError(type);
       }
+    },
+    async queryCompletions(req, signal) {
+      const limit = Math.max(1, Math.min(100, req.limit ?? 20));
+      const line = req.lineText ?? "";
+      const cursorUtf16 = req.coordUnit === "utf8_byte" ? utf8ByteOffsetToUtf16(line, req.cursor) : Math.max(0, Math.min(line.length, req.cursor));
+      const toWirePos = (utf16Pos) => req.coordUnit === "utf8_byte" ? utf16ToUtf8ByteOffset(line, utf16Pos) : utf16Pos;
+      const empty = () => ({
+        draftRev: req.draftRev,
+        coordUnit: req.coordUnit,
+        replaceStart: req.cursor,
+        replaceEnd: req.cursor,
+        items: []
+      });
+      if (signal.aborted) return empty();
+      const beforeCursor = line.slice(0, cursorUtf16);
+      if (!beforeCursor.startsWith("/")) return empty();
+      const session = currentSession();
+      const commands = /* @__PURE__ */ new Map();
+      for (const builtin of BUILTIN_SLASH_COMMAND_CATALOG) {
+        commands.set(builtin.name, { name: builtin.name, description: builtin.description });
+      }
+      for (const extCmd of session.extensionRunner?.getRegisteredCommands?.() ?? []) {
+        const name = extCmd.invocationName || extCmd.name;
+        if (!name) continue;
+        commands.set(name, {
+          name,
+          ...extCmd.description ? { description: extCmd.description } : {},
+          ...extCmd.getArgumentCompletions ? { getArgumentCompletions: extCmd.getArgumentCompletions } : {}
+        });
+      }
+      for (const tpl of session.promptTemplates ?? []) {
+        if (tpl.name && !commands.has(tpl.name)) {
+          commands.set(tpl.name, { name: tpl.name, ...tpl.description ? { description: tpl.description } : {} });
+        }
+      }
+      for (const skill of session.resourceLoader?.getSkills?.().skills ?? []) {
+        const name = `skill:${skill.name}`;
+        if (skill.name && !commands.has(name)) {
+          commands.set(name, { name, ...skill.description ? { description: skill.description } : {} });
+        }
+      }
+      const wsIdx = beforeCursor.search(/\s/);
+      if (wsIdx === -1) {
+        const needle = beforeCursor.slice(1).toLowerCase();
+        const matched = [...commands.values()].filter((c) => needle.length === 0 || c.name.toLowerCase().includes(needle)).sort((a, b) => {
+          const aPrefix = a.name.toLowerCase().startsWith(needle) ? 0 : 1;
+          const bPrefix = b.name.toLowerCase().startsWith(needle) ? 0 : 1;
+          return aPrefix - bPrefix || a.name.localeCompare(b.name);
+        }).slice(0, limit);
+        const items2 = matched.map((c) => ({
+          value: `/${c.name} `,
+          label: `/${c.name}`,
+          ...c.description ? { description: c.description } : {},
+          kind: "command"
+        }));
+        return {
+          draftRev: req.draftRev,
+          coordUnit: req.coordUnit,
+          replaceStart: toWirePos(0),
+          replaceEnd: toWirePos(cursorUtf16),
+          items: items2
+        };
+      }
+      const cmdName = beforeCursor.slice(1, wsIdx);
+      const argStartUtf16 = wsIdx + 1;
+      const argPrefix = beforeCursor.slice(argStartUtf16);
+      let rawArgs = [];
+      const cmd = commands.get(cmdName);
+      if (cmd?.getArgumentCompletions) {
+        const resolved = await cmd.getArgumentCompletions(argPrefix);
+        if (signal.aborted) return empty();
+        if (Array.isArray(resolved)) rawArgs = resolved;
+      } else if (cmdName === "thinking") {
+        const needle = argPrefix.trim().toLowerCase();
+        rawArgs = THINKING_LEVEL_LIST.filter((lvl) => !needle || lvl.startsWith(needle)).map((lvl) => ({
+          value: lvl,
+          label: lvl
+        }));
+      } else if (cmdName === "model") {
+        const needle = argPrefix.trim().toLowerCase();
+        const available = await resolveAvailableModels(runtime.services.modelRuntime);
+        if (signal.aborted) return empty();
+        rawArgs = available.filter((m) => {
+          const ref = `${m.provider}/${m.id}`.toLowerCase();
+          return !needle || ref.includes(needle) || m.id.toLowerCase().includes(needle);
+        }).map((m) => ({
+          value: `${m.provider}/${m.id}`,
+          label: `${m.provider}/${m.id}`,
+          ...m.name ? { description: m.name } : {}
+        }));
+      }
+      const items = rawArgs.slice(0, limit).map((item) => ({
+        value: item.value,
+        label: item.label ?? item.value,
+        ...item.description ? { description: item.description } : {},
+        kind: "argument"
+      }));
+      return {
+        draftRev: req.draftRev,
+        coordUnit: req.coordUnit,
+        replaceStart: toWirePos(argStartUtf16),
+        replaceEnd: toWirePos(cursorUtf16),
+        items
+      };
     },
     async dispose() {
       auth.dispose();
@@ -3741,7 +4018,8 @@ function createPiNativeHostBootstrap(cliArgs) {
       initialPrompt,
       sendAuthResult: ctx.sendAuthResult,
       persistProjectTrust,
-      setProjectTrust: result.setProjectTrust
+      setProjectTrust: result.setProjectTrust,
+      resolveModelScope: mod.resolveModelScopeWithDiagnostics
     });
   };
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
-import { copyFile, readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { NativeAuthController, type PiAuthRuntimeLike } from "./auth-ops.ts";
@@ -13,7 +13,15 @@ import type {
 } from "./host-server.ts";
 import type { NativeExtensionUIContext } from "./native-ui-context.ts";
 import { type NativeHostCliArgs, parseNativeHostArgs, startNativeHost } from "./launch.ts";
-import type { AttachmentRef, DiagnosticItem, TurnPromptPayload } from "./protocol-types.ts";
+import { utf16ToUtf8ByteOffset, utf8ByteOffsetToUtf16 } from "./metis-bridges/completions.ts";
+import type {
+	AttachmentRef,
+	CompletionItem,
+	CompletionQueryPayload,
+	CompletionResultPayload,
+	DiagnosticItem,
+	TurnPromptPayload,
+} from "./protocol-types.ts";
 
 interface PiEntryAppendedEvent {
 	entry: {
@@ -59,10 +67,30 @@ interface PiImageContent {
 	mimeType: string;
 }
 
+interface PiRegisteredCommandLike {
+	name: string;
+	invocationName?: string;
+	description?: string;
+	getArgumentCompletions?: (
+		argumentPrefix: string,
+	) =>
+		| Array<{ value: string; label?: string; description?: string }>
+		| null
+		| undefined
+		| Promise<Array<{ value: string; label?: string; description?: string }> | null | undefined>;
+}
+
 export interface PiAgentSessionLike {
 	readonly sessionManager: PiSessionManagerLike;
 	readonly model?: { provider?: string; id?: string; name?: string };
 	readonly isStreaming?: boolean;
+	readonly extensionRunner?: {
+		getRegisteredCommands?(): readonly PiRegisteredCommandLike[];
+	};
+	readonly promptTemplates?: ReadonlyArray<{ name: string; description?: string }>;
+	readonly resourceLoader?: {
+		getSkills?(): { skills?: ReadonlyArray<{ name: string; description?: string }> };
+	};
 	subscribe(listener: (event: Record<string, unknown>) => void): () => void;
 	bindExtensions(bindings: { uiContext: unknown; mode: "native-ui"; uiCapabilities?: readonly string[] }): Promise<void>;
 	prompt(
@@ -92,6 +120,7 @@ export interface PiAgentSessionLike {
 	readonly scopedModels?: ReadonlyArray<{ model: PiModelLike; thinkingLevel?: string }>;
 	setScopedModels?(scopedModels: Array<{ model: PiModelLike; thinkingLevel?: string }>): void;
 	exportToHtml?(outputPath?: string): Promise<string>;
+	exportToJsonl?(outputPath?: string): string;
 	navigateTree?(targetId: string, options?: Record<string, unknown>): Promise<unknown>;
 	getUserMessagesForForking?(): Array<{ entryId: string; text: string }>;
 	getSessionStats?(): unknown;
@@ -158,6 +187,7 @@ export interface PiRuntimeLike {
 	setRebindSession?(fn?: (session: PiAgentSessionLike) => Promise<void>): void;
 	newSession?(): Promise<{ cancelled: boolean }>;
 	switchSession?(sessionPath: string): Promise<{ cancelled: boolean }>;
+	importFromJsonl?(inputPath: string, cwdOverride?: string): Promise<{ cancelled: boolean }>;
 	fork?(entryId: string, options?: { position?: "before" | "at" }): Promise<{ cancelled: boolean; selectedText?: string }>;
 	dispose(): Promise<void>;
 }
@@ -180,6 +210,12 @@ export interface StartupPromptSpec {
 	extraMessages?: string[];
 }
 
+export type PiScopedModelEntry = { model: PiModelLike; thinkingLevel?: string };
+export type PiModelScopeResolver = (
+	patterns: string[],
+	modelRuntime: PiModelRuntimeLike,
+) => Promise<{ scopedModels: readonly PiScopedModelEntry[] }>;
+
 export interface AdaptRuntimeOptions {
 	listSessions?: PiSessionLister;
 	sessionDir?: string;
@@ -187,6 +223,7 @@ export interface AdaptRuntimeOptions {
 	sendAuthResult?: HostBootstrapContext["sendAuthResult"];
 	persistProjectTrust?: (cwd: string, trusted: boolean) => void;
 	setProjectTrust?: (cwd: string, trusted: boolean, remember?: boolean) => Promise<boolean>;
+	resolveModelScope?: PiModelScopeResolver;
 }
 
 const RESUME_PAGE_MAX_BYTES = 64 * 1024;
@@ -227,6 +264,74 @@ interface PiHeadlessModule {
 		revoke?(cwd: string): void;
 	};
 	getAgentDir?(): string;
+	resolveModelScopeWithDiagnostics?: PiModelScopeResolver;
+}
+
+const THINKING_LEVEL_SUFFIXES = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
+const THINKING_LEVEL_LIST = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+
+const BUILTIN_SLASH_COMMAND_CATALOG: ReadonlyArray<{ name: string; description: string }> = [
+	{ name: "settings", description: "Open settings menu" },
+	{ name: "model", description: "Select model (opens selector UI)" },
+	{ name: "tree", description: "Navigate session tree (switch branches)" },
+	{ name: "thinking", description: "Set thinking level" },
+	{ name: "scoped-models", description: "Enable/disable models for Ctrl+P cycling" },
+	{ name: "export", description: "Export session (.html default, or specify .jsonl)" },
+	{ name: "import", description: "Import a JSONL session" },
+	{ name: "share", description: "Share session" },
+	{ name: "bug", description: "Report a bug" },
+	{ name: "copy", description: "Copy last agent message to clipboard" },
+	{ name: "name", description: "Set session display name" },
+	{ name: "session", description: "Show session info and stats" },
+	{ name: "changelog", description: "Show changelog entries" },
+	{ name: "hotkeys", description: "Show all keyboard shortcuts" },
+	{ name: "fork", description: "Create a new fork from a previous user message" },
+	{ name: "clone", description: "Duplicate the current session at the current position" },
+	{ name: "trust", description: "Save project trust decision for future sessions" },
+	{ name: "login", description: "Configure provider authentication" },
+	{ name: "logout", description: "Remove provider authentication" },
+	{ name: "new", description: "Start a new session" },
+	{ name: "compact", description: "Manually compact the session context" },
+	{ name: "resume", description: "Resume another session" },
+	{ name: "reload", description: "Reload extensions, skills, prompts, and settings" },
+	{ name: "quit", description: "Quit session" },
+];
+
+function splitModelThinkingSuffix(pattern: string): { base: string; thinkingLevel?: string } {
+	const idx = pattern.lastIndexOf(":");
+	if (idx <= 0) return { base: pattern };
+	const suffix = pattern.slice(idx + 1).trim();
+	if (!THINKING_LEVEL_SUFFIXES.has(suffix)) return { base: pattern };
+	return { base: pattern.slice(0, idx), thinkingLevel: suffix };
+}
+
+function globMatchesModel(value: string, pattern: string): boolean {
+	if (!pattern.includes("*") && !pattern.includes("?")) {
+		return value.toLowerCase() === pattern.toLowerCase();
+	}
+	const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+	return new RegExp(`^${escaped}$`, "i").test(value);
+}
+
+function resolveModelScopeFallback(
+	patterns: readonly string[],
+	available: readonly PiModelLike[],
+): PiScopedModelEntry[] {
+	const resolved: PiScopedModelEntry[] = [];
+	const seen = new Set<string>();
+	for (const pattern of patterns) {
+		const { base, thinkingLevel } = splitModelThinkingSuffix(pattern.trim());
+		if (!base) continue;
+		for (const model of available) {
+			const ref = `${model.provider}/${model.id}`;
+			if (seen.has(ref)) continue;
+			if (globMatchesModel(ref, base) || globMatchesModel(model.id, base)) {
+				seen.add(ref);
+				resolved.push({ model, ...(thinkingLevel ? { thinkingLevel } : {}) });
+			}
+		}
+	}
+	return resolved;
 }
 
 class UnsupportedControlOpError extends Error {
@@ -781,6 +886,21 @@ export function adaptRuntimeToAdapter(
 		return undefined;
 	};
 	const boundSessions = new WeakSet<PiAgentSessionLike>();
+	let lastScopedSnapshot: { enabledRefs: Set<string>; thinkingByRef: Map<string, string> } | undefined;
+	const resolveActiveScopedModels = async (
+		session: PiAgentSessionLike,
+		available: readonly PiModelLike[],
+	): Promise<{ hasScope: boolean; entries: readonly PiScopedModelEntry[] }> => {
+		const activeScoped = session.scopedModels ?? [];
+		if (activeScoped.length > 0) return { hasScope: true, entries: activeScoped };
+		const enabledPatterns = runtime.services.settingsManager.getEnabledModels?.();
+		if (!enabledPatterns || enabledPatterns.length === 0) return { hasScope: false, entries: [] };
+		if (options.resolveModelScope && runtime.services.modelRuntime) {
+			const res = await options.resolveModelScope(enabledPatterns, runtime.services.modelRuntime);
+			return { hasScope: true, entries: res.scopedModels };
+		}
+		return { hasScope: true, entries: resolveModelScopeFallback(enabledPatterns, available) };
+	};
 	const listeners = new Set<(event: HeadlessSessionEvent) => void>();
 	const emitEvent = (event: HeadlessSessionEvent) => {
 		for (const listener of listeners) listener(event);
@@ -976,6 +1096,7 @@ export function adaptRuntimeToAdapter(
 				case "models.list":
 					return listSerializedModels();
 				case "models.refresh":
+					lastScopedSnapshot = undefined;
 					await runtime.services.modelRuntime?.refresh?.();
 					return listSerializedModels();
 				case "model.set": {
@@ -1001,21 +1122,26 @@ export function adaptRuntimeToAdapter(
 					return { level: params.level };
 				case "scoped_models.get": {
 					const available = await resolveAvailableModels(runtime.services.modelRuntime);
-					const enabledPatterns = runtime.services.settingsManager.getEnabledModels?.();
-					const activeScoped = session.scopedModels ?? [];
-					const enabledKeys = new Set<string>(
-						enabledPatterns && enabledPatterns.length > 0
-							? enabledPatterns
-							: activeScoped.map((s) => `${s.model.provider}/${s.model.id}`),
-					);
-					const hasScope = enabledKeys.size > 0;
+					const { hasScope, entries } = await resolveActiveScopedModels(session, available);
+					const enabledRefs = new Set<string>();
+					const thinkingByRef = new Map<string, string>();
+					if (hasScope) {
+						for (const entry of entries) {
+							const ref = `${entry.model.provider}/${entry.model.id}`;
+							enabledRefs.add(ref);
+							if (entry.thinkingLevel) thinkingByRef.set(ref, entry.thinkingLevel);
+						}
+					} else {
+						for (const m of available) enabledRefs.add(`${m.provider}/${m.id}`);
+					}
+					lastScopedSnapshot = { enabledRefs: new Set(enabledRefs), thinkingByRef };
 					return {
 						models: available.map((m) => {
 							const ref = `${m.provider}/${m.id}`;
 							return {
 								provider: m.provider,
 								modelId: m.id,
-								enabled: hasScope ? enabledKeys.has(ref) || enabledKeys.has(m.id) : true,
+								enabled: enabledRefs.has(ref),
 							};
 						}),
 					};
@@ -1024,18 +1150,68 @@ export function adaptRuntimeToAdapter(
 					const rawModels = Array.isArray(params.models)
 						? params.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
 						: [];
+					const available = await resolveAvailableModels(runtime.services.modelRuntime);
+					const modelByRef = new Map<string, PiModelLike>();
+					const modelById = new Map<string, PiModelLike>();
+					for (const m of available) {
+						modelByRef.set(`${m.provider}/${m.id}`, m);
+						if (!modelById.has(m.id)) modelById.set(m.id, m);
+					}
+					const nextRefs = new Set<string>();
+					const explicitThinking = new Map<string, string>();
+					const orderedTargets: Array<{ ref: string; model?: PiModelLike; raw: string }> = [];
+					for (const raw of rawModels) {
+						const { base, thinkingLevel } = splitModelThinkingSuffix(raw.trim());
+						const model = modelByRef.get(base) ?? modelById.get(base);
+						const ref = model ? `${model.provider}/${model.id}` : base;
+						if (nextRefs.has(ref)) continue;
+						nextRefs.add(ref);
+						if (thinkingLevel) explicitThinking.set(ref, thinkingLevel);
+						orderedTargets.push({ ref, model, raw: raw.trim() });
+					}
+					if (
+						lastScopedSnapshot &&
+						nextRefs.size === lastScopedSnapshot.enabledRefs.size &&
+						[...nextRefs].every((ref) => lastScopedSnapshot!.enabledRefs.has(ref))
+					) {
+						return { models: rawModels, unchanged: true };
+					}
+					const thinkingByRef = new Map<string, string>(lastScopedSnapshot?.thinkingByRef);
+					if (thinkingByRef.size === 0) {
+						const active = await resolveActiveScopedModels(session, available);
+						for (const entry of active.entries) {
+							if (entry.thinkingLevel) {
+								thinkingByRef.set(`${entry.model.provider}/${entry.model.id}`, entry.thinkingLevel);
+							}
+						}
+					}
+					const persistedPatterns: string[] = [];
+					const nextScoped: PiScopedModelEntry[] = [];
+					const nextThinkingByRef = new Map<string, string>();
+					for (const item of orderedTargets) {
+						const thinking = explicitThinking.get(item.ref) ?? thinkingByRef.get(item.ref);
+						if (thinking) nextThinkingByRef.set(item.ref, thinking);
+						persistedPatterns.push(thinking ? `${item.ref}:${thinking}` : item.ref);
+						if (item.model) {
+							nextScoped.push({ model: item.model, ...(thinking ? { thinkingLevel: thinking } : {}) });
+						}
+					}
+					const allAvailableEnabled =
+						available.length > 0 &&
+						available.every((m) => nextRefs.has(`${m.provider}/${m.id}`)) &&
+						nextThinkingByRef.size === 0;
 					const smgr = runtime.services.settingsManager;
-					smgr.setEnabledModels?.(rawModels.length > 0 ? rawModels : undefined);
+					const storedPatterns = persistedPatterns.length === 0 || allAvailableEnabled ? undefined : persistedPatterns;
+					smgr.setEnabledModels?.(storedPatterns);
 					await smgr.flush?.();
 					if (session.setScopedModels) {
-						const available = await resolveAvailableModels(runtime.services.modelRuntime);
-						const wanted = new Set(rawModels);
-						const nextScoped = available
-							.filter((m) => wanted.has(`${m.provider}/${m.id}`) || wanted.has(m.id))
-							.map((model) => ({ model }));
-						session.setScopedModels(nextScoped);
+						session.setScopedModels(storedPatterns ? nextScoped : []);
 					}
-					return { models: rawModels };
+					lastScopedSnapshot = {
+						enabledRefs: storedPatterns ? nextRefs : new Set(available.map((m) => `${m.provider}/${m.id}`)),
+						thinkingByRef: nextThinkingByRef,
+					};
+					return { models: storedPatterns ?? [] };
 				}
 				case "thinking.cycle":
 					if (!session.cycleThinkingLevel) throw new UnsupportedControlOpError(type);
@@ -1082,6 +1258,7 @@ export function adaptRuntimeToAdapter(
 				}
 				case "session.new":
 					if (!runtime.newSession) throw new UnsupportedControlOpError(type);
+					lastScopedSnapshot = undefined;
 					invalidateSessionListCache();
 					return runReplaceOp(await runtime.newSession());
 				case "session.switch": {
@@ -1095,8 +1272,34 @@ export function adaptRuntimeToAdapter(
 						}
 					}
 					if (!targetPath) throw new Error(`Session not found: ${String(params.sessionId ?? "")}`);
+					lastScopedSnapshot = undefined;
 					invalidateSessionListCache();
 					return runReplaceOp(await runtime.switchSession(targetPath));
+				}
+				case "session.import_jsonl": {
+					if (!runtime.importFromJsonl) throw new UnsupportedControlOpError(type);
+					const inputPath = typeof params.path === "string" ? params.path.trim() : "";
+					if (!inputPath) throw new Error("Usage: /import <path.jsonl>");
+					const cwdOverride = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
+					lastScopedSnapshot = undefined;
+					invalidateSessionListCache();
+					try {
+						return runReplaceOp(await runtime.importFromJsonl(inputPath, cwdOverride));
+					} catch (err) {
+						const fallbackCwd =
+							err && typeof err === "object"
+								? (err as { issue?: { fallbackCwd?: unknown } }).issue?.fallbackCwd
+								: undefined;
+						if (typeof fallbackCwd === "string" && fallbackCwd && !cwdOverride && boundUiContext) {
+							const ok = await boundUiContext.confirm(
+								"Imported session directory not found",
+								`Continue importing using ${fallbackCwd}?`,
+							);
+							if (!ok) return { cancelled: true, replaced: false };
+							return runReplaceOp(await runtime.importFromJsonl(inputPath, fallbackCwd));
+						}
+						throw err;
+					}
 				}
 				case "session.fork": {
 					if (!runtime.fork) throw new UnsupportedControlOpError(type);
@@ -1154,6 +1357,7 @@ export function adaptRuntimeToAdapter(
 				}
 				case "session.reload":
 					if (!session.reload) throw new UnsupportedControlOpError(type);
+					lastScopedSnapshot = undefined;
 					await session.reload();
 					return { reloaded: true };
 				case "session.set_name":
@@ -1170,24 +1374,10 @@ export function adaptRuntimeToAdapter(
 					return { path: written };
 				}
 				case "session.export_jsonl": {
-					const cwd = session.sessionManager.getCwd?.() ?? process.cwd();
-					const defaultName = `pi-session-${session.sessionManager.getSessionId()}.jsonl`;
-					const rawPath = typeof params.path === "string" && params.path.trim() ? params.path.trim() : defaultName;
-					const targetPath = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
-					const sessionFile = session.sessionManager.getSessionFile?.();
-					if (sessionFile && existsSync(sessionFile)) {
-						await copyFile(sessionFile, targetPath);
-					} else {
-						const metas = session.sessionManager.getEntriesMetadata() as Array<{ id?: string }>;
-						const lines: string[] = [];
-						for (const meta of metas) {
-							if (!meta.id) continue;
-							const entry = session.sessionManager.getEntry?.(meta.id) ?? session.sessionManager.getEntryForScan?.(meta.id);
-							if (entry) lines.push(JSON.stringify(entry));
-						}
-						await writeFile(targetPath, lines.length > 0 ? `${lines.join("\n")}\n` : "", "utf8");
-					}
-					return { path: targetPath };
+					if (!session.exportToJsonl) throw new UnsupportedControlOpError(type);
+					const outPath = typeof params.path === "string" && params.path.trim() ? params.path.trim() : undefined;
+					const written = session.exportToJsonl(outPath);
+					return { path: written };
 				}
 				case "settings.get":
 					return readHostSettings(runtime.services.settingsManager);
@@ -1226,6 +1416,127 @@ export function adaptRuntimeToAdapter(
 				default:
 					throw new UnsupportedControlOpError(type);
 			}
+		},
+		async queryCompletions(req: CompletionQueryPayload, signal: AbortSignal): Promise<CompletionResultPayload> {
+			const limit = Math.max(1, Math.min(100, req.limit ?? 20));
+			const line = req.lineText ?? "";
+			const cursorUtf16 =
+				req.coordUnit === "utf8_byte"
+					? utf8ByteOffsetToUtf16(line, req.cursor)
+					: Math.max(0, Math.min(line.length, req.cursor));
+			const toWirePos = (utf16Pos: number) =>
+				req.coordUnit === "utf8_byte" ? utf16ToUtf8ByteOffset(line, utf16Pos) : utf16Pos;
+			const empty = (): CompletionResultPayload => ({
+				draftRev: req.draftRev,
+				coordUnit: req.coordUnit,
+				replaceStart: req.cursor,
+				replaceEnd: req.cursor,
+				items: [],
+			});
+			if (signal.aborted) return empty();
+
+			const beforeCursor = line.slice(0, cursorUtf16);
+			if (!beforeCursor.startsWith("/")) return empty();
+
+			const session = currentSession();
+			const commands = new Map<
+				string,
+				{ name: string; description?: string; getArgumentCompletions?: PiRegisteredCommandLike["getArgumentCompletions"] }
+			>();
+			for (const builtin of BUILTIN_SLASH_COMMAND_CATALOG) {
+				commands.set(builtin.name, { name: builtin.name, description: builtin.description });
+			}
+			for (const extCmd of session.extensionRunner?.getRegisteredCommands?.() ?? []) {
+				const name = extCmd.invocationName || extCmd.name;
+				if (!name) continue;
+				commands.set(name, {
+					name,
+					...(extCmd.description ? { description: extCmd.description } : {}),
+					...(extCmd.getArgumentCompletions ? { getArgumentCompletions: extCmd.getArgumentCompletions } : {}),
+				});
+			}
+			for (const tpl of session.promptTemplates ?? []) {
+				if (tpl.name && !commands.has(tpl.name)) {
+					commands.set(tpl.name, { name: tpl.name, ...(tpl.description ? { description: tpl.description } : {}) });
+				}
+			}
+			for (const skill of session.resourceLoader?.getSkills?.().skills ?? []) {
+				const name = `skill:${skill.name}`;
+				if (skill.name && !commands.has(name)) {
+					commands.set(name, { name, ...(skill.description ? { description: skill.description } : {}) });
+				}
+			}
+
+			const wsIdx = beforeCursor.search(/\s/);
+			if (wsIdx === -1) {
+				const needle = beforeCursor.slice(1).toLowerCase();
+				const matched = [...commands.values()]
+					.filter((c) => needle.length === 0 || c.name.toLowerCase().includes(needle))
+					.sort((a, b) => {
+						const aPrefix = a.name.toLowerCase().startsWith(needle) ? 0 : 1;
+						const bPrefix = b.name.toLowerCase().startsWith(needle) ? 0 : 1;
+						return aPrefix - bPrefix || a.name.localeCompare(b.name);
+					})
+					.slice(0, limit);
+				const items: CompletionItem[] = matched.map((c) => ({
+					value: `/${c.name} `,
+					label: `/${c.name}`,
+					...(c.description ? { description: c.description } : {}),
+					kind: "command",
+				}));
+				return {
+					draftRev: req.draftRev,
+					coordUnit: req.coordUnit,
+					replaceStart: toWirePos(0),
+					replaceEnd: toWirePos(cursorUtf16),
+					items,
+				};
+			}
+
+			const cmdName = beforeCursor.slice(1, wsIdx);
+			const argStartUtf16 = wsIdx + 1;
+			const argPrefix = beforeCursor.slice(argStartUtf16);
+			let rawArgs: Array<{ value: string; label?: string; description?: string }> = [];
+			const cmd = commands.get(cmdName);
+			if (cmd?.getArgumentCompletions) {
+				const resolved = await cmd.getArgumentCompletions(argPrefix);
+				if (signal.aborted) return empty();
+				if (Array.isArray(resolved)) rawArgs = resolved;
+			} else if (cmdName === "thinking") {
+				const needle = argPrefix.trim().toLowerCase();
+				rawArgs = THINKING_LEVEL_LIST.filter((lvl) => !needle || lvl.startsWith(needle)).map((lvl) => ({
+					value: lvl,
+					label: lvl,
+				}));
+			} else if (cmdName === "model") {
+				const needle = argPrefix.trim().toLowerCase();
+				const available = await resolveAvailableModels(runtime.services.modelRuntime);
+				if (signal.aborted) return empty();
+				rawArgs = available
+					.filter((m) => {
+						const ref = `${m.provider}/${m.id}`.toLowerCase();
+						return !needle || ref.includes(needle) || m.id.toLowerCase().includes(needle);
+					})
+					.map((m) => ({
+						value: `${m.provider}/${m.id}`,
+						label: `${m.provider}/${m.id}`,
+						...(m.name ? { description: m.name } : {}),
+					}));
+			}
+
+			const items: CompletionItem[] = rawArgs.slice(0, limit).map((item) => ({
+				value: item.value,
+				label: item.label ?? item.value,
+				...(item.description ? { description: item.description } : {}),
+				kind: "argument",
+			}));
+			return {
+				draftRev: req.draftRev,
+				coordUnit: req.coordUnit,
+				replaceStart: toWirePos(argStartUtf16),
+				replaceEnd: toWirePos(cursorUtf16),
+				items,
+			};
 		},
 		async dispose() {
 			auth.dispose();
@@ -1278,6 +1589,7 @@ export function createPiNativeHostBootstrap(cliArgs: NativeHostCliArgs) {
 			sendAuthResult: ctx.sendAuthResult,
 			persistProjectTrust,
 			setProjectTrust: result.setProjectTrust,
+			resolveModelScope: mod.resolveModelScopeWithDiagnostics,
 		});
 	};
 }

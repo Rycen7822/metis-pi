@@ -3361,3 +3361,170 @@ fn round4_external_handoff_custom_message_tool_merge_over_256k_and_buffered_delt
         other => panic!("expected Applied with preserved live delta, got {other:?}"),
     }
 }
+
+#[test]
+fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_card() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let now = Instant::now();
+    let img = metis_tui_visual::PastedImageFile {
+        path: std::path::PathBuf::from("/tmp/metis-r6-shot.png"),
+        dimensions: metis_tui_visual::ImageDimensions {
+            width_px: 100,
+            height_px: 80,
+        },
+        byte_len: 1234,
+    };
+
+    app.composer.set_text("check screenshot".into());
+    app.composer.attach_image(img.clone());
+    let send_cmds = app.handle_key_sequence("\r", ctx, now);
+    let req1 = send_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::TurnPrompt(_)) => e.id.clone(),
+            _ => None,
+        })
+        .expect("TurnPrompt emitted");
+    assert!(app.composer.is_empty());
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        Some(req1),
+        Some(10),
+        Message::TurnAck(metis_tui_protocol::TurnAckPayload {
+            disposition: metis_tui_protocol::TurnDisposition::Error,
+            run_id: None,
+            error: Some("auth expired".into()),
+        }),
+    ));
+    assert_eq!(app.composer.text(), "check screenshot");
+    assert_eq!(app.composer.attached_images(), std::slice::from_ref(&img));
+
+    app.composer.clear();
+    app.composer.attach_image(img.clone());
+    let img_only_cmds = app.handle_key_sequence("\r", ctx, now + Duration::from_millis(20));
+    let req2 = img_only_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::TurnPrompt(_)) => e.id.clone(),
+            _ => None,
+        })
+        .expect("image-only TurnPrompt emitted");
+    assert!(app.composer.is_empty());
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        Some(req2),
+        Some(11),
+        Message::TurnAck(metis_tui_protocol::TurnAckPayload {
+            disposition: metis_tui_protocol::TurnDisposition::Error,
+            run_id: None,
+            error: Some("no model".into()),
+        }),
+    ));
+    assert_eq!(app.composer.text(), "");
+    assert_eq!(app.composer.attached_images(), std::slice::from_ref(&img));
+
+    let send3 = app.handle_key_sequence("\r", ctx, now + Duration::from_millis(40));
+    let req3 = send3
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::TurnPrompt(_)) => e.id.clone(),
+            _ => None,
+        })
+        .expect("third TurnPrompt emitted");
+    app.composer.set_text("fresh draft".into());
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        Some(req3),
+        Some(12),
+        Message::TurnAck(metis_tui_protocol::TurnAckPayload {
+            disposition: metis_tui_protocol::TurnDisposition::Error,
+            run_id: None,
+            error: Some("still unauthorized".into()),
+        }),
+    ));
+    assert_eq!(app.composer.text(), "fresh draft");
+    assert!(app.composer.attached_images().is_empty());
+    assert!(app.composer.history_prev());
+    assert_eq!(app.composer.text(), "");
+    assert_eq!(app.composer.attached_images(), std::slice::from_ref(&img));
+    assert!(app.composer.history_next());
+    assert_eq!(app.composer.text(), "fresh draft");
+    assert!(app.composer.attached_images().is_empty());
+
+    let mut store = metis_tui_app::history::DocStore::default();
+    let _ = store.apply_history_page(
+        None,
+        metis_tui_protocol::HistoryPagePayload {
+            snapshot: sample_snapshot(),
+            items: vec![metis_tui_protocol::HistoryItem {
+                entry_id: "bash-1".into(),
+                parent_id: None,
+                entry_type: "message".into(),
+                role: Some("bashExecution".into()),
+                timestamp: "2026-12-05T10:00:00Z".into(),
+                custom_type: None,
+                tool_call_id: None,
+                parent_tool_call_id: None,
+                group_key: None,
+                preview_text: None,
+                body: Some(json!({
+                    "id": "bash-1",
+                    "type": "message",
+                    "message": {
+                        "role": "bashExecution",
+                        "command": "echo hi",
+                        "output": "hi\n",
+                        "exitCode": 0,
+                        "cancelled": false,
+                        "truncated": false,
+                        "excludeFromContext": true
+                    }
+                })),
+                truncated: false,
+                oversized: false,
+                raw_bytes: 160,
+                body_ref: None,
+            }],
+            older_cursor: None,
+            newer_cursor: None,
+            has_more_older: false,
+            has_more_newer: false,
+            high_water_seq: 1,
+            active_run_ids: Vec::new(),
+            skipped_hidden: 0,
+            budget_exhausted: false,
+            stale: false,
+            viewport_generation: 0,
+        },
+    );
+    let entry = store.entries().iter().find(|e| e.id == "bash-1").expect("bash entry");
+    assert_eq!(entry.kind, metis_tui_app::history::EntryKind::Bash);
+    let card = entry
+        .hydrated
+        .as_ref()
+        .and_then(|h| h.bash_card.as_ref())
+        .expect("hydrated bash card");
+    assert_eq!(card.command, "echo hi");
+    assert_eq!(card.output, "hi\n");
+    assert_eq!(card.exit_code, Some(0));
+    assert!(card.exclude_from_context);
+    assert!(!card.running);
+
+    app.composer.set_text("/qu".into());
+    let draft_rev = app.composer.draft_rev();
+    assert!(app.composer.apply_completion_result(metis_tui_protocol::CompletionResultPayload {
+        draft_rev,
+        coord_unit: metis_tui_protocol::CoordUnit::Utf16CodeUnit,
+        replace_start: 0,
+        replace_end: 3,
+        items: vec![metis_tui_protocol::CompletionItem {
+            value: "/quit ".into(),
+            label: "/quit".into(),
+            description: Some("Quit session".into()),
+            kind: Some("command".into()),
+        }],
+    }));
+    let quit_cmds = app.handle_key_sequence("\r", ctx, now + Duration::from_millis(60));
+    assert!(
+        quit_cmds.iter().any(|c| matches!(c, AppCommand::Quit { .. })),
+        "Enter on slash command completion must accept and immediately submit"
+    );
+}

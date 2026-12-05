@@ -187,6 +187,13 @@ fn paste_burst_holds_ascii_but_never_holds_cjk_ime_input() {
     let t_flush = t0 + PasteBurst::recommended_flush_delay() + Duration::from_millis(1);
     assert_eq!(ascii.flush_if_due(t_flush), FlushResult::Typed('a'));
     assert!(!ascii.is_active());
+    assert_eq!(ascii.handoff_deadline(), None);
+
+    let mut no_hold = PasteBurst::new();
+    assert_eq!(no_hold.on_plain_char_no_hold(t0), None);
+    assert!(no_hold.handoff_deadline().is_some());
+    assert_eq!(no_hold.flush_if_due(t_flush), FlushResult::None);
+    assert_eq!(no_hold.handoff_deadline(), None);
 
     let mut burst = PasteBurst::new();
     assert_eq!(burst.on_plain_char('a', t0), CharDecision::RetainFirstChar);
@@ -196,7 +203,10 @@ fn paste_burst_holds_ascii_but_never_holds_cjk_ime_input() {
     let t2 = t1 + PasteBurst::recommended_active_flush_delay() + Duration::from_millis(1);
     assert_eq!(burst.flush_if_due(t2), FlushResult::Paste("ab".to_string()));
     assert!(burst.newline_should_insert_instead_of_submit(t2));
-    assert!(!burst.newline_should_insert_instead_of_submit(t1 + PASTE_ENTER_SUPPRESS_WINDOW + Duration::from_millis(1)));
+    let t3 = t1 + PASTE_ENTER_SUPPRESS_WINDOW + Duration::from_millis(1);
+    assert!(!burst.newline_should_insert_instead_of_submit(t3));
+    assert_eq!(burst.flush_if_due(t3), FlushResult::None);
+    assert_eq!(burst.handoff_deadline(), None);
 
     let mut ime = PasteBurst::new();
     assert_eq!(ime.on_char('你', t0), None);

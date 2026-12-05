@@ -1,7 +1,7 @@
 use base64::Engine as _;
 use metis_tui_protocol::HistoryItem;
 use metis_tui_visual::KittyIdAllocator;
-use metis_tui_widgets::{CompactToolCard, ToolCardStatus, ToolDiffPayload};
+use metis_tui_widgets::{BashExecutionCard, CompactToolCard, ToolCardStatus, ToolDiffPayload};
 use serde_json::Value;
 
 use crate::json_util::{bool_field, i32_field, str_field};
@@ -18,6 +18,7 @@ pub(super) fn classify_entry_kind(item: &HistoryItem) -> EntryKind {
         "message" => match item.role.as_deref() {
             Some("user") => EntryKind::User,
             Some("toolResult") => EntryKind::ToolResult,
+            Some("bashExecution") => EntryKind::Bash,
             _ => EntryKind::Assistant,
         },
         other => EntryKind::Custom(other.to_string()),
@@ -36,6 +37,42 @@ pub(super) fn hydrate_from_history_item(
         return None;
     }
     let mut body = HydratedBody::empty();
+
+    if matches!(kind, EntryKind::Bash) {
+        let msg = item.body.as_ref().and_then(|v| v.get("message"));
+        let command = msg.and_then(|m| str_field(m, &["command"])).unwrap_or_default();
+        let mut output = msg
+            .and_then(|m| str_field(m, &["output"]))
+            .unwrap_or_else(|| extract_text_from_item(item));
+        let exit_code = msg.and_then(|m| i32_field(m, &["exitCode"]));
+        let exclude_from_context = msg
+            .and_then(|m| bool_field(m, &["excludeFromContext"]))
+            .unwrap_or(false);
+        let cancelled = msg.and_then(|m| bool_field(m, &["cancelled"])).unwrap_or(false);
+        let truncated = msg.and_then(|m| bool_field(m, &["truncated"])).unwrap_or(false);
+        if cancelled {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str("(cancelled)");
+        } else if truncated {
+            if !output.is_empty() && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            if let Some(full_path) = msg.and_then(|m| str_field(m, &["fullOutputPath"])) {
+                output.push_str(&format!("(output truncated; full output: {full_path})"));
+            } else {
+                output.push_str("(output truncated)");
+            }
+        }
+        let mut card = BashExecutionCard::new(command, exclude_from_context);
+        card.running = false;
+        card.exit_code = exit_code;
+        card.output = output;
+        body.bash_card = Some(card);
+        body.recompute_bytes();
+        return Some(body);
+    }
 
     if matches!(kind, EntryKind::ToolResult | EntryKind::ToolCall) {
         let preview = extract_text_from_item(item);

@@ -126,6 +126,9 @@ impl PasteBurst {
 
     /// Flush buffered burst or held first char when elapsed time strictly exceeds the timeout (`>`).
     pub fn flush_if_due(&mut self, now: Instant) -> FlushResult {
+        if self.burst_window_until.is_some_and(|until| now > until) {
+            self.burst_window_until = None;
+        }
         let timeout = if self.is_active_internal() {
             PASTE_BURST_ACTIVE_IDLE_TIMEOUT
         } else {
@@ -137,10 +140,10 @@ impl PasteBurst {
 
     /// Flush immediately while preserving the typed-char vs. paste distinction.
     pub fn flush_pending(&mut self) -> FlushResult {
+        self.last_plain_char_time = None;
+        self.consecutive_plain_char_burst = 0;
         if self.is_active_internal() {
             self.active = false;
-            self.last_plain_char_time = None;
-            self.consecutive_plain_char_burst = 0;
             FlushResult::Paste(std::mem::take(&mut self.buffer))
         } else if let Some((ch, _)) = self.pending_first_char.take() {
             FlushResult::Typed(ch)

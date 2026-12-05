@@ -11,6 +11,39 @@ export const BTW_ENTRY_TYPE = "btw-thread-entry";
 export const BTW_RESET_TYPE = "btw-thread-reset";
 
 const MAX_BTW_THREAD_ITEMS = 64;
+const MAX_BTW_VIEW_THREAD_BYTES = 128 * 1024;
+const MAX_BTW_VIEW_ITEM_TEXT_BYTES = 32 * 1024;
+
+function truncateUtf8ForView(text: string, maxBytes: number): string {
+	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	const suffix = "\n… (truncated)";
+	const budget = Math.max(64, maxBytes - Buffer.byteLength(suffix, "utf8"));
+	let end = Math.min(text.length, budget);
+	while (end > 0 && Buffer.byteLength(text.slice(0, end), "utf8") > budget) {
+		end = Math.max(0, end - Math.max(1, Math.floor((Buffer.byteLength(text.slice(0, end), "utf8") - budget) / 2)));
+	}
+	return `${text.slice(0, end)}${suffix}`;
+}
+
+function boundThreadForView(items: readonly BtwThreadItem[]): BtwThreadItem[] {
+	const recent = items.slice(-MAX_BTW_THREAD_ITEMS);
+	const out: BtwThreadItem[] = [];
+	let usedBytes = 0;
+	for (let i = recent.length - 1; i >= 0; i--) {
+		const src = recent[i]!;
+		const bounded: BtwThreadItem = {
+			...src,
+			question: truncateUtf8ForView(src.question, MAX_BTW_VIEW_ITEM_TEXT_BYTES),
+			answer: truncateUtf8ForView(src.answer, MAX_BTW_VIEW_ITEM_TEXT_BYTES),
+		};
+		const itemBytes = Buffer.byteLength(JSON.stringify(bounded), "utf8") + 2;
+		if (out.length > 0 && usedBytes + itemBytes > MAX_BTW_VIEW_THREAD_BYTES) break;
+		out.push(bounded);
+		usedBytes += itemBytes;
+	}
+	out.reverse();
+	return out;
+}
 
 export interface BtwThreadItem {
 	question: string;
@@ -180,7 +213,7 @@ export class BtwBridge implements MetisBridge {
 			busy: this.pendingRun !== null,
 			streamId: this.activeStreamId,
 			model,
-			thread: this.thread.slice(-MAX_BTW_THREAD_ITEMS),
+			thread: boundThreadForView(this.thread),
 			pendingQuestion: this.pendingQuestion,
 			draft: this.draft,
 		};

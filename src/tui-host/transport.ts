@@ -289,6 +289,7 @@ export interface DualLaneOptions {
  */
 export class DualLaneScheduler {
 	private controlCredit: number;
+	private maxControlCreditWindow: number;
 	private dataCredit: number;
 	private maxDataCreditWindow: number;
 	private readonly maxDataQueueBytes: number;
@@ -303,6 +304,7 @@ export class DualLaneScheduler {
 
 	constructor(options: DualLaneOptions = {}) {
 		this.controlCredit = options.controlCreditBytes ?? DEFAULT_CONTROL_CREDIT_BYTES;
+		this.maxControlCreditWindow = this.controlCredit;
 		this.dataCredit = options.dataCreditBytes ?? DEFAULT_DATA_CREDIT_BYTES;
 		this.maxDataCreditWindow = this.dataCredit;
 		this.maxDataQueueBytes = options.maxDataQueueBytes ?? DEFAULT_DATA_CREDIT_BYTES * 2;
@@ -313,8 +315,10 @@ export class DualLaneScheduler {
 	grantCredit(lane: Lane, bytes: number): void {
 		if (!Number.isFinite(bytes) || bytes <= 0) return;
 		const inc = Math.floor(bytes);
-		if (lane === "control") this.controlCredit += inc;
-		else if (lane === "data") {
+		if (lane === "control") {
+			this.controlCredit += inc;
+			if (this.controlCredit > this.maxControlCreditWindow) this.maxControlCreditWindow = this.controlCredit;
+		} else if (lane === "data") {
 			this.dataCredit += inc;
 			if (this.dataCredit > this.maxDataCreditWindow) this.maxDataCreditWindow = this.dataCredit;
 		}
@@ -431,7 +435,11 @@ export class DualLaneScheduler {
 
 	popNext(): QueuedWireItem | undefined {
 		const ctrl = this.controlQueue[0];
-		if (ctrl && this.controlCredit >= ctrl.encoded.length) {
+		if (
+			ctrl &&
+			(this.controlCredit >= ctrl.encoded.length ||
+				(ctrl.encoded.length > this.maxControlCreditWindow && this.controlCredit > 0))
+		) {
 			this.controlQueue.shift();
 			this.controlCredit -= ctrl.encoded.length;
 			return ctrl;

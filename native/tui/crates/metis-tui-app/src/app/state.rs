@@ -514,8 +514,12 @@ impl AppState {
                                 }
                             }
                             TurnDisposition::Error | TurnDisposition::Unknown(_) => {
-                                if self.composer.text().is_empty() && !submitted.is_empty() {
-                                    self.composer.set_text(submitted);
+                                if !submitted.is_empty() || !attached.is_empty() {
+                                    if self.composer.is_empty() {
+                                        self.composer.restore_draft(submitted, attached);
+                                    } else {
+                                        self.composer.record_history_with_images(&submitted, attached);
+                                    }
                                 }
                                 if let Some(err) = ack.error {
                                     self.store.push_notification(NotifyLevel::Error, err);
@@ -936,9 +940,23 @@ impl AppState {
                 }
                 return Vec::new();
             }
-            if matches_key(seq, "tab", ctx) || matches_key(seq, "enter", ctx) {
+            if matches_key(seq, "tab", ctx) {
                 self.composer.accept_completion();
                 return Vec::new();
+            }
+            if matches_key(seq, "enter", ctx) {
+                let submits_command = self
+                    .composer
+                    .autocomplete
+                    .as_ref()
+                    .and_then(|m| m.selected_item())
+                    .is_some_and(|item| item.kind.as_deref() == Some("command"))
+                    && self.composer.text().starts_with('/')
+                    && !self.composer.text().contains(char::is_whitespace);
+                self.composer.accept_completion();
+                if !submits_command {
+                    return Vec::new();
+                }
             }
         }
 
@@ -1313,7 +1331,8 @@ impl AppState {
                     }
                     let req_id = self.next_req_id("turn");
                     let attached_files = self.composer.attached_images().to_vec();
-                    self.composer.reset_after_submit(&text);
+                    self.composer
+                        .reset_after_submit_with_images(&text, attached_files.clone());
                     self.pending_prompt = Some((req_id.clone(), text.clone(), attached_files));
                     return vec![AppCommand::control(
                         Some(req_id),

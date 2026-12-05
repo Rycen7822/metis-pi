@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -2302,6 +2302,8 @@ test("cli host handles external user/custom messages, startup preflight error, n
 	let enabledModels = ["openai/gpt-5.4"];
 	let scopedSet = null;
 	let htmlExportPath = null;
+	let jsonlExportPath = null;
+	let importedPath = null;
 	runtime.services.modelRuntime = {
 		getAvailable: async () => [
 			{ provider: "openai", id: "gpt-5.4", name: "GPT-5.4" },
@@ -2324,6 +2326,28 @@ test("cli host handles external user/custom messages, startup preflight error, n
 	runtime.session.exportToHtml = async (p) => {
 		htmlExportPath = p ?? "default.html";
 		return htmlExportPath;
+	};
+	runtime.session.exportToJsonl = (p) => {
+		jsonlExportPath = p ?? "default.jsonl";
+		writeFileSync(jsonlExportPath, '{"type":"session","version":3,"id":"sess-r5"}\n', "utf8");
+		return jsonlExportPath;
+	};
+	runtime.session.extensionRunner = {
+		getRegisteredCommands: () => [
+			{
+				name: "mcp",
+				invocationName: "mcp",
+				description: "Manage MCP",
+				getArgumentCompletions: (prefix) =>
+					["reload", "refresh"]
+						.filter((v) => v.startsWith(prefix))
+						.map((v) => ({ value: v, label: v })),
+			},
+		],
+	};
+	runtime.importFromJsonl = async (p) => {
+		importedPath = p;
+		return { cancelled: false };
 	};
 	harness.send({
 		v: PROTOCOL_MAJOR,
@@ -2390,5 +2414,101 @@ test("cli host handles external user/custom messages, startup preflight error, n
 	const expJsonl = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "exp-jsonl");
 	assert.equal(expJsonl.payload.ok, true);
 	assert.equal(expJsonl.payload.result.path, jsonlOut);
+	assert.equal(jsonlExportPath, jsonlOut);
 	assert.ok(existsSync(jsonlOut));
+
+	enabledModels = ["anthropic/*:high"];
+	let setEnabledCalls = 0;
+	runtime.services.settingsManager.setEnabledModels = (v) => {
+		setEnabledCalls += 1;
+		enabledModels = v ?? [];
+	};
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "smget-glob", type: "scoped_models.get", payload: { params: {} } });
+	const smGlob = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "smget-glob");
+	assert.equal(smGlob.payload.ok, true);
+	assert.equal(smGlob.payload.result.models[0].enabled, false);
+	assert.equal(smGlob.payload.result.models[1].enabled, true);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "smset-same",
+		type: "scoped_models.set",
+		payload: { models: ["anthropic/claude-4"] },
+	});
+	const smSame = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "smset-same");
+	assert.equal(smSame.payload.ok, true);
+	assert.equal(smSame.payload.result.unchanged, true);
+	assert.equal(setEnabledCalls, 0);
+	assert.deepEqual(enabledModels, ["anthropic/*:high"]);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "smset-keep-think",
+		type: "scoped_models.set",
+		payload: { models: ["anthropic/claude-4", "openai/gpt-5.4"] },
+	});
+	const smKeep = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "smset-keep-think");
+	assert.equal(smKeep.payload.ok, true);
+	assert.deepEqual(enabledModels, ["anthropic/claude-4:high", "openai/gpt-5.4"]);
+	assert.equal(scopedSet?.[0]?.thinkingLevel, "high");
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "comp-cmd",
+		type: "completion.query",
+		payload: { sessionEpoch: 1, draftRev: 1, trigger: "slash", cursor: 4, coordUnit: "utf16_code_unit", prefix: "mod", lineText: "/mod" },
+	});
+	const compCmd = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "comp-cmd");
+	assert.ok(compCmd.payload.items.some((i) => i.value === "/model "));
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "comp-arg",
+		type: "completion.query",
+		payload: {
+			sessionEpoch: 1,
+			draftRev: 2,
+			trigger: "argument",
+			cursor: 8,
+			coordUnit: "utf16_code_unit",
+			prefix: "ref",
+			lineText: "/mcp ref",
+		},
+	});
+	const compArg = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "comp-arg");
+	assert.deepEqual(compArg.payload.items.map((i) => i.value), ["refresh"]);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "imp-1",
+		type: "session.import_jsonl",
+		payload: { params: { path: jsonlOut } },
+	});
+	const impReplaced = await harness.nextFrame((f) => f.type === "session.replaced");
+	assert.equal(impReplaced.payload.reason, "session.import_jsonl");
+	const impResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "imp-1");
+	assert.equal(impResp.payload.ok, true);
+	assert.equal(importedPath, jsonlOut);
+
+	const scheduler = new DualLaneScheduler({ controlCreditBytes: 256 * 1024 });
+	const bigCtrl = {
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		type: "view.open",
+		payload: { viewId: "btw", kind: "btw", generation: 1, state: { blob: "x".repeat(320 * 1024) } },
+	};
+	scheduler.enqueue(bigCtrl);
+	scheduler.enqueue({ v: PROTOCOL_MAJOR, lane: "control", type: "notify", payload: { level: "info", message: "after" } });
+	const firstOut = scheduler.popNext();
+	assert.ok(firstOut, "oversized control frame within maxLineBytes must not deadlock");
+	assert.equal(scheduler.popNext(), undefined, "follow-up frame waits while credit is negative");
+	scheduler.grantCredit("control", firstOut.encoded.length);
+	assert.equal(scheduler.availableCredit("control"), 256 * 1024);
+	const secondOut = scheduler.popNext();
+	assert.equal(secondOut?.envelope?.type, "notify");
 });
