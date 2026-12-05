@@ -21,6 +21,17 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) {
             .error
             .map(|e| e.message)
             .unwrap_or_else(|| "Control operation failed".to_string());
+        if matches!(
+            op,
+            Some(
+                PendingControlOp::AuthListProviders
+                    | PendingControlOp::AuthLoginBegin { .. }
+                    | PendingControlOp::AuthLoginReply { .. }
+            )
+        ) && matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_)))
+        {
+            app.modals.selector = None;
+        }
         if let Some(PendingControlOp::Bash { entry_id }) = op {
             app.store.doc.finish_bash_entry(&entry_id, msg.clone(), Some(1), None);
             if app.active_bash_entry_id.as_deref() == Some(entry_id.as_str()) {
@@ -72,12 +83,18 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) {
         }
         PendingControlOp::AuthListProviders => {
             let providers = parse_string_list(&result, &["providers", "items"]);
-            if let Some(first) = providers.first() {
-                let prompt = format!("Providers: {} — enter API key:", providers.join(", "));
-                app.modals.selector = Some(ActiveSelector::AuthLogin(AuthLoginModal::api_key(
-                    first.clone(),
-                    prompt,
-                )));
+            if providers.is_empty() {
+                if matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_))) {
+                    app.modals.selector = None;
+                }
+                app.store.push_notification(
+                    NotifyLevel::Warning,
+                    "No interactive login providers available — set an API key env var or run `pi /login`",
+                );
+            } else {
+                app.modals.selector = Some(ActiveSelector::AuthLogin(
+                    AuthLoginModal::pick_provider(providers),
+                ));
             }
         }
         PendingControlOp::AuthListCredentials => {
@@ -85,9 +102,10 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) {
             app.modals.selector = Some(ActiveSelector::Logout(LogoutSelector::new(creds)));
         }
         PendingControlOp::AuthLoginBegin { provider } => {
-            if let Some(modal) = parse_auth_login_modal(&provider, &result) {
-                app.modals.selector = Some(ActiveSelector::AuthLogin(modal));
-            }
+            apply_auth_step_response(app, &provider, &result);
+        }
+        PendingControlOp::AuthLoginReply { provider } => {
+            apply_auth_step_response(app, &provider, &result);
         }
         PendingControlOp::TrustGet | PendingControlOp::TrustSet => {
             let trusted = bool_field(&result, &["trusted"]).unwrap_or(false);
@@ -314,8 +332,50 @@ fn parse_credentials(v: &Value) -> Vec<CredentialChoice> {
         .collect()
 }
 
+fn apply_auth_step_response(app: &mut AppState, provider: &str, v: &Value) {
+    if bool_field(v, &["cancelled"]) == Some(true) {
+        if matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_))) {
+            app.modals.selector = None;
+        }
+        return;
+    }
+    if bool_field(v, &["done"]) == Some(true) {
+        if matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_))) {
+            app.modals.selector = None;
+        }
+        if let crate::store::ConnectionState::Ready {
+            has_model,
+            needs_login,
+            ..
+        } = &mut app.store.connection
+        {
+            *needs_login = false;
+            if v.get("model").is_some() {
+                *has_model = true;
+            }
+        }
+        if v.get("model").is_some() {
+            apply_model_response(app, v);
+        }
+        app.store
+            .push_notification(NotifyLevel::Info, format!("Logged in to {provider}"));
+        return;
+    }
+    if let Some(modal) = parse_auth_login_modal(provider, v) {
+        app.modals.selector = Some(ActiveSelector::AuthLogin(modal));
+    } else {
+        if matches!(app.modals.selector, Some(ActiveSelector::AuthLogin(_))) {
+            app.modals.selector = None;
+        }
+        app.store.push_notification(
+            NotifyLevel::Error,
+            format!("Login flow for {provider} did not return a valid session"),
+        );
+    }
+}
+
 fn parse_auth_login_modal(provider: &str, v: &Value) -> Option<AuthLoginModal> {
-    let login_id = str_field(v, &["loginId", "login_id"]).unwrap_or_else(|| provider.to_string());
+    let login_id = str_field(v, &["loginId", "login_id"])?;
     let mode = str_field(v, &["mode", "kind", "flow"]).unwrap_or_default();
     if mode.eq_ignore_ascii_case("oauth") || v.get("authUrl").is_some() || v.get("auth_url").is_some() {
         let auth_url = str_field(v, &["authUrl", "auth_url", "url"]).unwrap_or_default();
@@ -344,7 +404,7 @@ fn parse_auth_login_modal(provider: &str, v: &Value) -> Option<AuthLoginModal> {
     }
     let prompt = str_field(v, &["prompt", "message"])
         .unwrap_or_else(|| format!("Enter API key for {provider}:"));
-    Some(AuthLoginModal::api_key(provider, prompt))
+    Some(AuthLoginModal::api_key_with_login_id(provider, login_id, prompt))
 }
 
 fn apply_session_stats_response(app: &mut AppState, v: &Value) {

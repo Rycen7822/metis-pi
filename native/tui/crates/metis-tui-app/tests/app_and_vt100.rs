@@ -1813,3 +1813,117 @@ fn regression_extension_slash_commands_route_through_turn_prompt() {
         Some(ActiveMetisPanel::SubagentViewer { .. })
     ));
 }
+
+#[test]
+fn needs_login_starts_real_host_auth_transaction_and_never_fakes_success() {
+    let mut app = AppState::new("/repo".into(), false);
+    let ready_cmds = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(1),
+        Message::HostReady(HostReadyPayload {
+            snapshot: sample_snapshot(),
+            has_model: false,
+            needs_login: true,
+            project_trusted: true,
+            diagnostics: vec![],
+        }),
+    ));
+    assert!(app.modals.login.is_none());
+    let prov_req_id = ready_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::AuthListProviders(_)) => {
+                e.id.clone()
+            }
+            _ => None,
+        })
+        .expect("needsLogin must request auth.list_providers");
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(3),
+        Message::Response(ResponsePayload {
+            request_id: prov_req_id,
+            ok: true,
+            result: Some(json!({ "providers": [{ "id": "openai", "name": "OpenAI" }] })),
+            error: None,
+        }),
+    ));
+
+    let ctx = KeyContext::new(false, false);
+    let now = Instant::now();
+    let pick_cmds = app.handle_key_sequence("\r", ctx, now);
+    let begin_req_id = pick_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e)
+                if matches!(&e.message, Message::AuthLoginBegin(p) if p.provider == "openai") =>
+            {
+                e.id.clone()
+            }
+            _ => None,
+        })
+        .expect("selecting provider must send auth.login_begin");
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(4),
+        Message::Response(ResponsePayload {
+            request_id: begin_req_id,
+            ok: true,
+            result: Some(json!({
+                "done": false,
+                "loginId": "login-real-1",
+                "provider": "openai",
+                "mode": "api_key",
+                "prompt": "Enter OpenAI API key:"
+            })),
+            error: None,
+        }),
+    ));
+
+    for ch in "sk-test-999".chars() {
+        let _ = app.handle_key_sequence(&ch.to_string(), ctx, now);
+    }
+    let submit_cmds = app.handle_key_sequence("\r", ctx, now);
+    let reply_req_id = submit_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e)
+                if matches!(
+                    &e.message,
+                    Message::AuthLoginReply(r)
+                        if r.login_id == "login-real-1"
+                            && r.value.as_deref() == Some("sk-test-999")
+                ) =>
+            {
+                e.id.clone()
+            }
+            _ => None,
+        })
+        .expect("submitting API key must send tracked auth.login_reply with host login_id");
+    assert!(
+        !app.store
+            .notifications
+            .iter()
+            .any(|n| n.message.contains("submitted") || n.message.contains("Logged in"))
+    );
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(5),
+        Message::Response(ResponsePayload {
+            request_id: reply_req_id,
+            ok: true,
+            result: Some(json!({
+                "done": true,
+                "provider": "openai",
+                "model": { "provider": "openai", "modelId": "gpt-5.4" }
+            })),
+            error: None,
+        }),
+    ));
+    assert!(app.modals.selector.is_none());
+    assert_eq!(app.store.footer_snapshot.model_id.as_deref(), Some("gpt-5.4"));
+    assert!(app.store.notifications.iter().any(|n| n.message.contains("Logged in to openai")));
+}

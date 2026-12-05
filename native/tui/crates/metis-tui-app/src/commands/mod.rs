@@ -40,6 +40,7 @@ pub enum PendingControlOp {
     AuthListProviders,
     AuthListCredentials,
     AuthLoginBegin { provider: String },
+    AuthLoginReply { provider: String },
     TrustGet,
     TrustSet,
     SessionStats,
@@ -320,9 +321,10 @@ pub fn open_settings_selector(app: &mut AppState) -> Vec<AppCommand> {
 pub fn open_login_flow(app: &mut AppState, provider_arg: &str) -> Vec<AppCommand> {
     if !provider_arg.is_empty() {
         let provider = provider_arg.to_string();
-        app.modals.selector = Some(ActiveSelector::AuthLogin(AuthLoginModal::api_key(
+        app.modals.selector = Some(ActiveSelector::AuthLogin(AuthLoginModal::progress(
             provider.clone(),
-            format!("Enter API key for {provider} (or wait for host OAuth flow):"),
+            "",
+            format!("Starting login for {provider}..."),
         )));
         return send_control_op(
             app,
@@ -333,9 +335,10 @@ pub fn open_login_flow(app: &mut AppState, provider_arg: &str) -> Vec<AppCommand
             PendingControlOp::AuthLoginBegin { provider },
         );
     }
-    app.modals.selector = Some(ActiveSelector::AuthLogin(AuthLoginModal::api_key(
-        "default",
-        "Enter provider API key (or specify `/login <provider>`):",
+    app.modals.selector = Some(ActiveSelector::AuthLogin(AuthLoginModal::progress(
+        "auth",
+        "",
+        "Loading login providers...",
     )));
     send_control_op(
         app,
@@ -639,45 +642,82 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
             }
             SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
         },
-        ActiveSelector::AuthLogin(a) => match a.handle_key(key) {
-            SelectorOutcome::Closed => keep = false,
-            SelectorOutcome::Action(AuthLoginAction::Cancel { login_id }) => {
-                keep = false;
-                if let Some(lid) = login_id {
-                    cmds.push(AppCommand::control(
-                        None,
-                        Message::AuthLoginCancel(AuthLoginCancelPayload { login_id: lid }),
+        ActiveSelector::AuthLogin(a) => {
+            let active_login_id = a.login_id().map(ToString::to_string);
+            match a.handle_key(key) {
+                SelectorOutcome::Closed => keep = false,
+                SelectorOutcome::Action(AuthLoginAction::Cancel { login_id }) => {
+                    keep = false;
+                    if let Some(lid) = login_id {
+                        cmds.push(AppCommand::control(
+                            None,
+                            Message::AuthLoginCancel(AuthLoginCancelPayload { login_id: lid }),
+                        ));
+                    }
+                }
+                SelectorOutcome::Action(AuthLoginAction::SelectProvider { provider }) => {
+                    *a = AuthLoginModal::progress(
+                        provider.clone(),
+                        "",
+                        format!("Starting login for {provider}..."),
+                    );
+                    cmds.extend(send_control_op(
+                        app,
+                        "login",
+                        Message::AuthLoginBegin(AuthProviderPayload {
+                            provider: provider.clone(),
+                        }),
+                        PendingControlOp::AuthLoginBegin { provider },
                     ));
                 }
+                SelectorOutcome::Action(AuthLoginAction::SubmitApiKey { provider, api_key }) => {
+                    let Some(login_id) = active_login_id else {
+                        app.store.push_notification(
+                            NotifyLevel::Error,
+                            "No active login transaction — run /login <provider>",
+                        );
+                        return cmds;
+                    };
+                    *a = AuthLoginModal::progress(
+                        provider.clone(),
+                        login_id.clone(),
+                        format!("Saving credentials for {provider}..."),
+                    );
+                    cmds.extend(send_control_op(
+                        app,
+                        "lreply",
+                        Message::AuthLoginReply(AuthLoginReplyPayload {
+                            login_id,
+                            value: Some(api_key),
+                            cancelled: false,
+                        }),
+                        PendingControlOp::AuthLoginReply { provider },
+                    ));
+                }
+                SelectorOutcome::Action(AuthLoginAction::SubmitOAuthCode { login_id, code }) => {
+                    let provider = match &a.phase {
+                        metis_tui_widgets::AuthLoginPhase::OAuth { provider, .. } => provider.clone(),
+                        _ => "oauth".to_string(),
+                    };
+                    *a = AuthLoginModal::progress(
+                        provider.clone(),
+                        login_id.clone(),
+                        "Verifying authorization code...",
+                    );
+                    cmds.extend(send_control_op(
+                        app,
+                        "lreply",
+                        Message::AuthLoginReply(AuthLoginReplyPayload {
+                            login_id,
+                            value: Some(code),
+                            cancelled: false,
+                        }),
+                        PendingControlOp::AuthLoginReply { provider },
+                    ));
+                }
+                SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
             }
-            SelectorOutcome::Action(AuthLoginAction::SubmitApiKey { provider, api_key }) => {
-                keep = false;
-                cmds.push(AppCommand::control(
-                    None,
-                    Message::AuthLoginReply(AuthLoginReplyPayload {
-                        login_id: provider,
-                        value: Some(api_key),
-                        cancelled: false,
-                    }),
-                ));
-                app.store
-                    .push_notification(NotifyLevel::Info, "API key submitted");
-            }
-            SelectorOutcome::Action(AuthLoginAction::SubmitOAuthCode { login_id, code }) => {
-                keep = false;
-                cmds.push(AppCommand::control(
-                    None,
-                    Message::AuthLoginReply(AuthLoginReplyPayload {
-                        login_id,
-                        value: Some(code),
-                        cancelled: false,
-                    }),
-                ));
-                app.store
-                    .push_notification(NotifyLevel::Info, "OAuth verification code submitted");
-            }
-            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
-        },
+        }
         ActiveSelector::Logout(l) => match l.handle_key(key) {
             SelectorOutcome::Closed => keep = false,
             SelectorOutcome::Action(LogoutAction::Logout { provider }) => {

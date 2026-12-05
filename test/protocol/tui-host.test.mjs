@@ -1545,3 +1545,130 @@ test("cli host adapter handles --resume, /resume (sessionId -> path), /fork, /cl
 		{ entryId: "a1", opts: { position: "at" } },
 	]);
 });
+
+test("cli host adapter runs real auth.list_providers, auth.login_begin, auth.login_reply, and auth.logout", async (t) => {
+	const storedCreds = new Map();
+	let activeModel = undefined;
+	const catalog = [{ provider: "openai", id: "gpt-5.4", name: "GPT-5.4" }];
+	const modelRuntime = {
+		getProviders: () => [
+			{ id: "openai", name: "OpenAI", auth: { apiKey: { name: "OpenAI API key", login: async () => {} } } },
+			{ id: "ambient-only", name: "Ambient", auth: { apiKey: { name: "Env only" } } },
+		],
+		getProvider(id) {
+			return this.getProviders().find((p) => p.id === id);
+		},
+		hasConfiguredAuth: (id) => storedCreds.has(id),
+		listCredentials: async () => [...storedCreds.entries()].map(([providerId, type]) => ({ providerId, type })),
+		getAvailable: async () => (storedCreds.has("openai") ? catalog : []),
+		refresh: async () => ({ aborted: false, errors: new Map() }),
+		async login(providerId, type, interaction) {
+			const secret = await interaction.prompt({ type: "secret", message: `Enter ${providerId} API key:` });
+			if (!secret.startsWith("sk-")) throw new Error("Invalid API key format");
+			storedCreds.set(providerId, type);
+			return { type, key: secret };
+		},
+		async logout(providerId) {
+			storedCreds.delete(providerId);
+		},
+	};
+	const sm = new FakeSessionManager("sess-auth");
+	const runtime = {
+		session: {
+			sessionManager: sm,
+			get model() {
+				return activeModel;
+			},
+			subscribe: () => () => {},
+			bindExtensions: async () => {},
+			prompt: async () => {},
+			abort: async () => {},
+			async setModel(m) {
+				activeModel = m;
+			},
+		},
+		services: { settingsManager: { isProjectTrusted: () => true }, modelRuntime },
+		dispose: async () => {},
+	};
+
+	const harness = await createIpcHarness(t, (transport) =>
+		new NativeHostServer({
+			transport,
+			release: "0.25.0",
+			bootstrap: async () => adaptRuntimeToAdapter(runtime, []),
+		}),
+	);
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "hello-auth",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+	});
+	const ready = await harness.nextFrame((f) => f.type === "host.ready");
+	assert.equal(ready.payload.needsLogin, true);
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "ap-1", type: "auth.list_providers", payload: { params: {} } });
+	const provResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "ap-1");
+	assert.equal(provResp.payload.ok, true);
+	assert.deepEqual(
+		provResp.payload.result.providers.map((p) => p.id),
+		["openai"],
+	);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "ab-1",
+		type: "auth.login_begin",
+		payload: { provider: "openai" },
+	});
+	const beginResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "ab-1");
+	assert.equal(beginResp.payload.ok, true);
+	assert.equal(beginResp.payload.result.done, false);
+	assert.equal(beginResp.payload.result.mode, "api_key");
+	assert.ok(beginResp.payload.result.loginId);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "ar-bad",
+		type: "auth.login_reply",
+		payload: { loginId: beginResp.payload.result.loginId, value: "bad-key", cancelled: false },
+	});
+	const badResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "ar-bad");
+	assert.equal(badResp.payload.ok, false);
+	assert.match(badResp.payload.error.message, /Invalid API key format/);
+	assert.equal(storedCreds.has("openai"), false);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "ab-2",
+		type: "auth.login_begin",
+		payload: { provider: "openai" },
+	});
+	const begin2 = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "ab-2");
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "ar-ok",
+		type: "auth.login_reply",
+		payload: { loginId: begin2.payload.result.loginId, value: "sk-valid-123", cancelled: false },
+	});
+	const okResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "ar-ok");
+	assert.equal(okResp.payload.ok, true);
+	assert.equal(okResp.payload.result.done, true);
+	assert.equal(okResp.payload.result.model.modelId, "gpt-5.4");
+	assert.equal(storedCreds.get("openai"), "api_key");
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "ac-1", type: "auth.list_credentials", payload: { params: {} } });
+	const credsResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "ac-1");
+	assert.equal(credsResp.payload.ok, true);
+	assert.equal(credsResp.payload.result.credentials[0].provider, "openai");
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "ao-1", type: "auth.logout", payload: { provider: "openai" } });
+	const outResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "ao-1");
+	assert.equal(outResp.payload.ok, true);
+	assert.equal(storedCreds.has("openai"), false);
+});

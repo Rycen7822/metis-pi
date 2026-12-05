@@ -31,7 +31,7 @@ use crate::layout::{
     render_fullscreen_frame,
 };
 use crate::modals::{
-    ActiveSelector, BootDecisionModal, DecisionModal, FocusTarget, LoginModal, ModalStack,
+    ActiveSelector, BootDecisionModal, DecisionModal, FocusTarget, ModalStack,
 };
 use crate::panels::{self, ActiveMetisPanel, MetisOverlayEntry};
 use crate::store::{AppStore, StoreEffect};
@@ -328,8 +328,8 @@ impl AppState {
                     self.modals.boot = Some(BootDecisionModal::new(payload));
                 }
                 StoreEffect::OpenRestrictedLogin => {
-                    if self.modals.login.is_none() {
-                        self.modals.login = Some(LoginModal::restricted_default());
+                    if self.modals.login.is_none() && self.modals.selector.is_none() {
+                        cmds.extend(commands::open_login_flow(self, ""));
                     }
                 }
                 StoreEffect::RequestHistoryOpen { view_kind } => {
@@ -1137,14 +1137,18 @@ impl AppState {
         }
         if matches_key(seq, "enter", ctx) {
             let login_id = login.login_id.clone();
+            let provider = login.provider.clone();
             let secret = login.take_secret();
             if secret.is_empty() {
                 return Vec::new();
             }
             self.modals.login = None;
             if let Some(lid) = login_id {
+                let req_id = self.next_req_id("lreply");
+                self.pending_ops
+                    .insert(req_id.clone(), commands::PendingControlOp::AuthLoginReply { provider });
                 return vec![AppCommand::control(
-                    None,
+                    Some(req_id),
                     Message::AuthLoginReply(AuthLoginReplyPayload {
                         login_id: lid,
                         value: Some(secret),
@@ -1152,8 +1156,10 @@ impl AppState {
                     }),
                 )];
             }
-            self.store
-                .push_notification(NotifyLevel::Info, "Credential submitted to backend login flow");
+            self.store.push_notification(
+                NotifyLevel::Error,
+                "No active backend login session — run /login <provider>",
+            );
             return Vec::new();
         }
         if let Some(ch) = extract_plain_char(seq) {

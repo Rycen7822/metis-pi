@@ -4,6 +4,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { NativeAuthController, type PiAuthRuntimeLike } from "./auth-ops.ts";
 import type {
 	HeadlessSessionAdapter,
 	HeadlessSessionEvent,
@@ -85,18 +86,18 @@ export interface PiModelLike {
 	cost?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
 }
 
-export interface PiModelRuntimeLike {
+export interface PiModelRuntimeLike extends PiAuthRuntimeLike {
 	getAvailable?(): Promise<readonly PiModelLike[]>;
 	getAvailableSnapshot?(): readonly PiModelLike[];
 	getAllModels?(): readonly PiModelLike[];
 	getModel?(providerId: string, modelId: string): PiModelLike | undefined;
-	refresh?(options?: { allowNetwork?: boolean }): Promise<unknown>;
+	refresh?(options?: { allowNetwork?: boolean; providers?: readonly string[]; signal?: AbortSignal }): Promise<unknown>;
 }
 
 export interface PiRuntimeLike {
 	readonly session: PiAgentSessionLike;
 	readonly services: {
-		settingsManager: { isProjectTrusted?(): boolean };
+		settingsManager: { isProjectTrusted?(): boolean; getOrCreateDeviceId?(): string };
 		modelRuntime?: PiModelRuntimeLike;
 	};
 	setRebindSession?(fn?: (session: PiAgentSessionLike) => Promise<void>): void;
@@ -412,6 +413,27 @@ export function adaptRuntimeToAdapter(
 	let startupPromptConsumed = false;
 	const pendingAssistantLiveIds: string[] = [];
 	const sessionPathById = new Map<string, string>();
+	const auth = new NativeAuthController({
+		getModelRuntime: () => runtime.services.modelRuntime,
+		getUiContext: () => boundUiContext,
+		getDeviceId: runtime.services.settingsManager.getOrCreateDeviceId
+			? () => runtime.services.settingsManager.getOrCreateDeviceId!()
+			: undefined,
+		onAuthenticated: async (providerId) => {
+			const session = currentSession();
+			const mr = runtime.services.modelRuntime;
+			await mr?.refresh?.({ providers: [providerId], signal: AbortSignal.timeout(15_000) }).catch(() => {});
+			if (!session.model && session.setModel) {
+				const available = await resolveAvailableModels(mr);
+				const first = available.find((m) => m.provider === providerId);
+				if (first) {
+					await session.setModel(first);
+					return serializeModelChoice(first, first);
+				}
+			}
+			return undefined;
+		},
+	});
 	const listAvailableSessions = async (): Promise<readonly PiSessionInfoLike[]> => {
 		if (!options.listSessions) return [];
 		const sm = currentSession().sessionManager;
@@ -750,11 +772,36 @@ export function adaptRuntimeToAdapter(
 				case "session.stats":
 					if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
 					return session.getSessionStats();
+				case "auth.list_providers":
+					return auth.listProviders();
+				case "auth.list_credentials":
+					return auth.listCredentials();
+				case "auth.login_begin": {
+					const provider = typeof params.provider === "string" ? params.provider.trim() : "";
+					if (!provider) throw new Error("auth.login_begin requires a provider");
+					return auth.loginBegin(provider);
+				}
+				case "auth.login_reply": {
+					const loginId = typeof params.loginId === "string" ? params.loginId : "";
+					if (!loginId) throw new Error("auth.login_reply requires loginId");
+					const value = typeof params.value === "string" ? params.value : undefined;
+					return auth.loginReply(loginId, value, Boolean(params.cancelled));
+				}
+				case "auth.login_cancel": {
+					const loginId = typeof params.loginId === "string" ? params.loginId : "";
+					return auth.loginCancel(loginId);
+				}
+				case "auth.logout": {
+					const provider = typeof params.provider === "string" ? params.provider.trim() : "";
+					if (!provider) throw new Error("auth.logout requires a provider");
+					return auth.logout(provider);
+				}
 				default:
 					throw new UnsupportedControlOpError(type);
 			}
 		},
 		async dispose() {
+			auth.dispose();
 			runtime.setRebindSession?.(undefined);
 			await runtime.dispose();
 		},

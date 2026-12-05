@@ -235,8 +235,13 @@ impl SettingsSelector {
 
 #[derive(Debug, Clone)]
 pub enum AuthLoginPhase {
+    PickProvider {
+        providers: Vec<String>,
+        selected: usize,
+    },
     ApiKey {
         provider: String,
+        login_id: Option<String>,
         prompt: String,
         input: TextField,
     },
@@ -263,6 +268,7 @@ pub enum AuthLoginPhase {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthLoginAction {
+    SelectProvider { provider: String },
     SubmitApiKey { provider: String, api_key: String },
     SubmitOAuthCode { login_id: String, code: String },
     Cancel { login_id: Option<String> },
@@ -274,13 +280,50 @@ pub struct AuthLoginModal {
 }
 
 impl AuthLoginModal {
+    pub fn pick_provider(providers: Vec<String>) -> Self {
+        Self {
+            phase: AuthLoginPhase::PickProvider {
+                providers,
+                selected: 0,
+            },
+        }
+    }
+
     pub fn api_key(provider: impl Into<String>, prompt: impl Into<String>) -> Self {
         Self {
             phase: AuthLoginPhase::ApiKey {
                 provider: provider.into(),
+                login_id: None,
                 prompt: prompt.into(),
                 input: TextField::secret(),
             },
+        }
+    }
+
+    pub fn api_key_with_login_id(
+        provider: impl Into<String>,
+        login_id: impl Into<String>,
+        prompt: impl Into<String>,
+    ) -> Self {
+        Self {
+            phase: AuthLoginPhase::ApiKey {
+                provider: provider.into(),
+                login_id: Some(login_id.into()),
+                prompt: prompt.into(),
+                input: TextField::secret(),
+            },
+        }
+    }
+
+    pub fn login_id(&self) -> Option<&str> {
+        match &self.phase {
+            AuthLoginPhase::PickProvider { .. } => None,
+            AuthLoginPhase::ApiKey { login_id, .. } => login_id.as_deref(),
+            AuthLoginPhase::OAuth { login_id, .. }
+            | AuthLoginPhase::DeviceCode { login_id, .. }
+            | AuthLoginPhase::Progress { login_id, .. } => {
+                (!login_id.is_empty()).then_some(login_id.as_str())
+            }
         }
     }
 
@@ -339,15 +382,33 @@ impl AuthLoginModal {
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<AuthLoginAction> {
         if key.code == KeyCode::Esc && key.modifiers.is_empty() {
-            let login_id = match &self.phase {
-                AuthLoginPhase::ApiKey { .. } => None,
-                AuthLoginPhase::OAuth { login_id, .. }
-                | AuthLoginPhase::DeviceCode { login_id, .. }
-                | AuthLoginPhase::Progress { login_id, .. } => Some(login_id.clone()),
-            };
+            let login_id = self.login_id().map(ToString::to_string);
             return SelectorOutcome::Action(AuthLoginAction::Cancel { login_id });
         }
         match &mut self.phase {
+            AuthLoginPhase::PickProvider { providers, selected } => {
+                if providers.is_empty() {
+                    return SelectorOutcome::Handled;
+                }
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *selected = selected.saturating_sub(1);
+                        return SelectorOutcome::Handled;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *selected = (*selected + 1).min(providers.len().saturating_sub(1));
+                        return SelectorOutcome::Handled;
+                    }
+                    KeyCode::Enter if key.modifiers.is_empty() => {
+                        if let Some(provider) = providers.get(*selected).cloned() {
+                            return SelectorOutcome::Action(AuthLoginAction::SelectProvider {
+                                provider,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
             AuthLoginPhase::ApiKey { provider, input, .. } => {
                 if key.code == KeyCode::Enter && key.modifiers.is_empty() {
                     let key_val = input.take();
@@ -386,6 +447,7 @@ impl AuthLoginModal {
     pub fn render(&self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
         let modal = self.modal_rect(area);
         let title = match &self.phase {
+            AuthLoginPhase::PickProvider { .. } => "Login · Select Provider".to_string(),
             AuthLoginPhase::ApiKey { provider, .. } => format!("Login · {provider}"),
             AuthLoginPhase::OAuth { provider, .. } => format!("OAuth Login · {provider}"),
             AuthLoginPhase::DeviceCode { provider, .. } => format!("Device Login · {provider}"),
@@ -400,6 +462,31 @@ impl AuthLoginModal {
         let dim = theme.fg(ThemeToken::Dim);
 
         match &self.phase {
+            AuthLoginPhase::PickProvider { providers, selected } => {
+                paint_clipped(
+                    buf,
+                    inner.x,
+                    inner.y,
+                    inner.width,
+                    "Select a provider (Up/Down + Enter):",
+                    dim,
+                );
+                let visible = usize::from(inner.height.saturating_sub(1));
+                let start = selected.saturating_sub(visible.saturating_sub(1));
+                for (row, idx) in (start..providers.len()).take(visible).enumerate() {
+                    let is_sel = idx == *selected;
+                    let prefix = if is_sel { "> " } else { "  " };
+                    let line = format!("{prefix}{}", providers[idx]);
+                    paint_clipped(
+                        buf,
+                        inner.x,
+                        inner.y + 1 + row as u16,
+                        inner.width,
+                        &line,
+                        if is_sel { accent } else { text_s },
+                    );
+                }
+            }
             AuthLoginPhase::ApiKey { prompt, input, .. } => {
                 paint_clipped(buf, inner.x, inner.y, inner.width, prompt, dim);
                 if inner.height >= 2 {
