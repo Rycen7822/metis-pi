@@ -459,31 +459,19 @@ export class HistoryViewService {
 		const storeGeneration = this.effectiveStoreGeneration();
 		const branchViewEpoch = this.effectiveBranchViewEpoch();
 		const snapshotLeafId = leafOverride !== undefined ? leafOverride : this.source.getLeafId();
-		if (viewKind === "chat" && leafOverride === undefined) {
-			const prev = this.cachedChatSnapshotKey;
-			if (
-				prev !== undefined &&
-				prev.sessionId === sessionId &&
-				prev.storeGeneration === storeGeneration &&
-				prev.branchViewEpoch === branchViewEpoch &&
-				prev.snapshotLeafId === snapshotLeafId &&
-				prev.projectionRev === this.projectionRev
-			) {
-				return prev;
-			}
-			const next: SnapshotKey = {
-				connectionId: this.connectionId,
-				sessionId,
-				storeGeneration,
-				branchViewEpoch,
-				snapshotLeafId,
-				viewKind: "chat",
-				projectionRev: this.projectionRev,
-			};
-			this.cachedChatSnapshotKey = next;
-			return next;
+		const cacheable = viewKind === "chat" && leafOverride === undefined;
+		const prev = cacheable ? this.cachedChatSnapshotKey : undefined;
+		if (
+			prev !== undefined &&
+			prev.sessionId === sessionId &&
+			prev.storeGeneration === storeGeneration &&
+			prev.branchViewEpoch === branchViewEpoch &&
+			prev.snapshotLeafId === snapshotLeafId &&
+			prev.projectionRev === this.projectionRev
+		) {
+			return prev;
 		}
-		return {
+		const key: SnapshotKey = {
 			connectionId: this.connectionId,
 			sessionId,
 			storeGeneration,
@@ -492,6 +480,8 @@ export class HistoryViewService {
 			viewKind,
 			projectionRev: this.projectionRev,
 		};
+		if (cacheable) this.cachedChatSnapshotKey = key;
+		return key;
 	}
 
 	/** Validates K; pure tail appends keep older frozen snapshotLeafIds valid on the same branch epoch. */
