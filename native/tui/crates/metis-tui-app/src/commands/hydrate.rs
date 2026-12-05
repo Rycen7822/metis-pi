@@ -118,7 +118,11 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
                 }
             }
         }
+        PendingControlOp::StartupSettingsSync => {
+            apply_host_display_settings(app, &result);
+        }
         PendingControlOp::SettingsGet(sel_gen) => {
+            apply_host_display_settings(app, &result);
             if app.modals.selector_gen == sel_gen
                 && matches!(app.modals.selector, Some(ActiveSelector::Settings(_)))
             {
@@ -632,5 +636,12 @@ fn apply_session_stats_response(app: &mut AppState, v: &Value) {
         if let Some(c) = cost {
             modal.data.total_cost_usd = c;
         }
+    }
+}
+
+fn apply_host_display_settings(app: &mut AppState, result: &Value) {
+    let settings = result.get("settings").filter(|v| v.is_object()).unwrap_or(result);
+    if let Some(show_images) = settings.get("showImages").and_then(Value::as_bool) {
+        app.store.doc.set_show_images(show_images);
     }
 }

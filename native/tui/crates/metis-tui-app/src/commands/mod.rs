@@ -36,6 +36,7 @@ pub enum PendingControlOp {
     ScopedModelsGet(u64),
     ScopedModelsSet,
     SessionList { scope: ResumeScope, generation: u64 },
+    StartupSettingsSync,
     SettingsGet(u64),
     AuthListProviders(u64),
     AuthListCredentials(u64),
@@ -365,6 +366,15 @@ pub fn open_settings_selector(app: &mut AppState) -> Vec<AppCommand> {
         "settings",
         Message::SettingsGet(SessionOpPayload { params: json!({}) }),
         PendingControlOp::SettingsGet(sel_gen),
+    )
+}
+
+pub(crate) fn request_startup_settings_sync(app: &mut AppState) -> Vec<AppCommand> {
+    send_control_op(
+        app,
+        "set",
+        Message::SettingsGet(SessionOpPayload { params: json!({}) }),
+        PendingControlOp::StartupSettingsSync,
     )
 }
 
@@ -1162,6 +1172,11 @@ fn apply_local_setting(app: &mut AppState, id: &str, value: &Value) {
         "footer.showCost" => {
             if let Some(b) = value.as_bool() {
                 app.store.footer.show.show_cost = b;
+            }
+        }
+        "showImages" => {
+            if let Some(b) = value.as_bool() {
+                app.store.doc.set_show_images(b);
             }
         }
         _ => {}

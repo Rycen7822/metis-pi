@@ -10,6 +10,7 @@ import { Type, type TSchema } from "typebox";
 import { webPreferencesPath } from "./config.ts";
 import type { ExtractedContent } from "./content.ts";
 import {
+	configureWebToolRenderLoaders,
 	loadWebPiTuiSync,
 	loadWebToolLayoutSync,
 	renderFetchCall,
@@ -282,7 +283,10 @@ export default function (pi: ExtensionAPI, options: {
 	registerTool?: <T extends TSchema, D = unknown>(action: string, tool: ToolDefinition<T, D>) => void;
 	toolName?: string;
 	formatStoredContentCall?: (args: string) => string;
+	loadPiTui?: () => typeof import("@earendil-works/pi-tui");
+	loadToolLayout?: () => typeof import("../presentation/components/tool-layout.ts");
 } = {}) {
+	configureWebToolRenderLoaders(options);
 	let widgetVisible = false;
 	let widgetUnsubscribe: (() => void) | null = null;
 	const pendingCurates = new Map<string, PendingCurate>();

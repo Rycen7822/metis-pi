@@ -350,6 +350,9 @@ impl AppState {
                 StoreEffect::RequestHistoryOpen { view_kind } => {
                     cmds.push(self.build_history_open_cmd(view_kind));
                 }
+                StoreEffect::SyncHostSettings => {
+                    cmds.extend(commands::request_startup_settings_sync(self));
+                }
                 StoreEffect::CancelOps(req_ids) => {
                     for target_request_id in req_ids {
                         cmds.push(AppCommand::control(

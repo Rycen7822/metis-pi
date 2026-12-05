@@ -1929,3 +1929,49 @@ test("SubagentsBridge bounds multi-page tool output by UTF-8 bytes without dropp
 		assert.equal(resp.payload.result.inspection.entries.at(-1).id, `p${step}-m7`);
 	}
 });
+
+test("patchView preserves view lifecycle generation so racing close succeeds and reopen advances generation", async (t) => {
+	const harness = await createBridgeHarness(t);
+	let openCount = 0;
+	const mcpBridge = new McpPanelBridge({
+		listServers: async () => [{ name: "srv", status: "connected", toolCount: 2, enabled: true }],
+		refresh: async () => [{ name: "srv", status: "connected", toolCount: 3, enabled: true }],
+	});
+	harness.server.bridges.register(mcpBridge);
+
+	await mcpBridge.open();
+	const open1 = await harness.nextFrame((f) => f.type === "view.open" && f.payload.viewId === MCP_VIEW_ID);
+	openCount += 1;
+	const gen1 = open1.payload.generation;
+
+	const refreshResp = await harness.request("action", {
+		target: MCP_VIEW_ID,
+		kind: "refresh",
+		generation: gen1,
+	});
+	assert.equal(refreshResp.payload.ok, true);
+	const patchFrame = await harness.nextFrame((f) => f.type === "view.state_patch" && f.payload.viewId === MCP_VIEW_ID);
+	assert.equal(patchFrame.payload.generation, gen1, "state patches must keep active view lifecycle generation stable");
+
+	const closeResp = await harness.request("action", {
+		target: MCP_VIEW_ID,
+		kind: "close",
+		generation: gen1,
+	});
+	assert.equal(closeResp.payload.ok, true, "close racing a state patch must not fail with STALE_GENERATION");
+	await harness.nextFrame((f) => f.type === "view.close" && f.payload.viewId === MCP_VIEW_ID);
+
+	await mcpBridge.open();
+	const open2 = await harness.nextFrame((f) => f.type === "view.open" && f.payload.viewId === MCP_VIEW_ID);
+	openCount += 1;
+	assert.equal(openCount, 2);
+	assert.ok(open2.payload.generation > gen1, "reopening a closed view must advance its lifecycle generation");
+
+	const staleResp = await harness.request("action", {
+		target: MCP_VIEW_ID,
+		kind: "refresh",
+		generation: gen1,
+	});
+	assert.equal(staleResp.payload.ok, false);
+	assert.equal(staleResp.payload.error.code, "STALE_GENERATION");
+});

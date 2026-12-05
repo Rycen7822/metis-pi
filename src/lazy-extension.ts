@@ -1,9 +1,39 @@
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export type LazyHandler = (...args: unknown[]) => unknown;
 export type CapturedCommand = { handler: (args: string, ctx: unknown) => Promise<void> | void };
 export type CapturedShortcut = { handler: (ctx: unknown) => Promise<void> | void };
+
+export function loadHostPackageSync<T>(
+  metaUrl: string,
+  specifier: string,
+  hostRequire?: (id: string) => unknown,
+): T {
+  const req = createRequire(metaUrl);
+  try {
+    return req(specifier) as T;
+  } catch (error) {
+    const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+    if (code === "ERR_PACKAGE_PATH_NOT_EXPORTED") {
+      try {
+        return req(fileURLToPath(import.meta.resolve(specifier))) as T;
+      } catch (resolveErr) {
+        const resolveCode =
+          resolveErr && typeof resolveErr === "object" ? (resolveErr as { code?: unknown }).code : undefined;
+        if (hostRequire && (resolveCode === "ERR_MODULE_NOT_FOUND" || resolveCode === "MODULE_NOT_FOUND")) {
+          return hostRequire(specifier) as T;
+        }
+        throw resolveErr;
+      }
+    }
+    if (hostRequire && code === "MODULE_NOT_FOUND") {
+      return hostRequire(specifier) as T;
+    }
+    throw error;
+  }
+}
 
 export function lazyRequireSync<T>(
   metaUrl: string,

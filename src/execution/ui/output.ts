@@ -1,5 +1,5 @@
-import { keyHint } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { loadHostPackageSync } from "../../lazy-extension.ts";
 import { cachedRowsComponent } from "../../presentation/components/rows.ts";
 import { asRecord } from "../../presentation/tool-names.ts";
 import { stripAnsi, wrapWithProvenance, type ProvenanceRow } from "../../selection-copy/wrap.ts";
@@ -20,9 +20,22 @@ export function trimOutputTail(output: string, maxChars: number, maxLines: numbe
   return { output: lines.slice(-maxLines).join("\n"), truncated: clipped || lines.length > maxLines };
 }
 
+let cachedKeyHint: typeof import("@earendil-works/pi-coding-agent").keyHint | undefined;
+
 function expandHint(): string {
-  try { return keyHint("app.tools.expand", "to expand"); }
-  catch { return "ctrl+o to expand"; }
+  try {
+    if (!cachedKeyHint) {
+      const hostRequire = typeof require === "function" ? require : undefined;
+      cachedKeyHint = loadHostPackageSync<typeof import("@earendil-works/pi-coding-agent")>(
+        import.meta.url,
+        "@earendil-works/pi-coding-agent",
+        hostRequire,
+      ).keyHint;
+    }
+    return cachedKeyHint("app.tools.expand", "to expand");
+  } catch {
+    return "ctrl+o to expand";
+  }
 }
 
 /** Wrap the body before adding the gutter so soft wraps cannot escape it. */

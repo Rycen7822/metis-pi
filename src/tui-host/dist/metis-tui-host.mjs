@@ -1232,6 +1232,7 @@ var NativeUiController = class {
   pendingDecisions = /* @__PURE__ */ new Map();
   pendingEditorReads = /* @__PURE__ */ new Map();
   viewGenerations = /* @__PURE__ */ new Map();
+  nextViewGeneration = /* @__PURE__ */ new Map();
   workingVisible = true;
   workingMessage;
   hiddenThinkingLabel;
@@ -1422,14 +1423,19 @@ var NativeUiController = class {
       openDecision: (payload, opts) => this.openDecisionInternal(payload, opts),
       openView: (kind, title, state, customId) => {
         const viewId = customId ?? `view-${randomUUID2()}`;
-        const generation = (this.viewGenerations.get(viewId) ?? 0) + 1;
+        const generation = (this.nextViewGeneration.get(viewId) ?? 0) + 1;
+        this.nextViewGeneration.set(viewId, generation);
         this.viewGenerations.set(viewId, generation);
         this.bridge.sendViewOpen(viewId, kind, title, generation, state);
         return { viewId, generation };
       },
       patchView: (viewId, patch) => {
-        const generation = (this.viewGenerations.get(viewId) ?? 0) + 1;
-        this.viewGenerations.set(viewId, generation);
+        let generation = this.viewGenerations.get(viewId);
+        if (generation === void 0) {
+          generation = (this.nextViewGeneration.get(viewId) ?? 0) + 1;
+          this.nextViewGeneration.set(viewId, generation);
+          this.viewGenerations.set(viewId, generation);
+        }
         this.bridge.sendViewStatePatch(viewId, generation, patch);
         return generation;
       },

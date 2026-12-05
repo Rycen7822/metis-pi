@@ -1,12 +1,19 @@
 import { createRequire } from "node:module";
 import type { AgentToolResult, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { loadHostPackageSync } from "../../lazy-extension.ts";
 
-let cachedAuxUi: typeof import("./auxiliary-tool-tui.ts") | undefined;
+type AuxHostSdk = Pick<typeof import("@earendil-works/pi-coding-agent"), "keyHint" | "truncateToVisualLines">;
+type AuxUi = typeof import("./auxiliary-tool-tui.ts") & AuxHostSdk;
 
-function loadAuxUiSync(): typeof import("./auxiliary-tool-tui.ts") {
+let cachedAuxUi: AuxUi | undefined;
+
+function loadAuxUiSync(): AuxUi {
 	if (!cachedAuxUi) {
-		const req = typeof require === "function" ? require : createRequire(import.meta.url);
-		cachedAuxUi = req("./auxiliary-tool-tui.ts") as typeof import("./auxiliary-tool-tui.ts");
+		const hostRequire = typeof require === "function" ? require : undefined;
+		const req = hostRequire ?? createRequire(import.meta.url);
+		const tui = req("./auxiliary-tool-tui.ts") as typeof import("./auxiliary-tool-tui.ts");
+		const sdk = loadHostPackageSync<AuxHostSdk>(import.meta.url, "@earendil-works/pi-coding-agent", hostRequire);
+		cachedAuxUi = { ...tui, keyHint: sdk.keyHint, truncateToVisualLines: sdk.truncateToVisualLines };
 	}
 	return cachedAuxUi;
 }

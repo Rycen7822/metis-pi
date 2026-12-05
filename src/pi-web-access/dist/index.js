@@ -90,9 +90,6 @@ import {
   webCredentialsPath,
   webPreferencesPath
 } from "./chunk-U3C4JCC5.js";
-import {
-  __require
-} from "./chunk-3RG5ZIWI.js";
 
 // src/presentation/terminal-text.ts
 function safeText(text) {
@@ -259,20 +256,35 @@ function buildSearchErrorPlan(details) {
 
 // src/pi-web-access/pi-tool-rendering.ts
 var cachedPiTui;
+var injectedPiTuiLoader;
+var cachedToolLayout;
+var injectedToolLayoutLoader;
+function configureWebToolRenderLoaders(loaders) {
+  if (loaders.loadPiTui) {
+    injectedPiTuiLoader = loaders.loadPiTui;
+    cachedPiTui = void 0;
+  }
+  if (loaders.loadToolLayout) {
+    injectedToolLayoutLoader = loaders.loadToolLayout;
+    cachedToolLayout = void 0;
+  }
+}
 function loadWebPiTuiSync() {
   if (!cachedPiTui) {
-    const req = typeof __require === "function" ? __require : createRequire(import.meta.url);
-    cachedPiTui = req("@earendil-works/pi-tui");
+    cachedPiTui = injectedPiTuiLoader ? injectedPiTuiLoader() : createRequire(import.meta.url)("@earendil-works/pi-tui");
   }
   return cachedPiTui;
 }
-var cachedToolLayout;
 function loadWebToolLayoutSync() {
   if (!cachedToolLayout) {
-    const req = typeof __require === "function" ? __require : createRequire(import.meta.url);
-    const localPath = fileURLToPath(new URL("../presentation/components/tool-layout.ts", import.meta.url));
-    const distPath = fileURLToPath(new URL("../../presentation/components/tool-layout.ts", import.meta.url));
-    cachedToolLayout = req(existsSync(localPath) ? localPath : distPath);
+    if (injectedToolLayoutLoader) {
+      cachedToolLayout = injectedToolLayoutLoader();
+    } else {
+      const req = createRequire(import.meta.url);
+      const localPath = fileURLToPath(new URL("../presentation/components/tool-layout.ts", import.meta.url));
+      const distPath = fileURLToPath(new URL("../../presentation/components/tool-layout.ts", import.meta.url));
+      cachedToolLayout = req(existsSync(localPath) ? localPath : distPath);
+    }
   }
   return cachedToolLayout;
 }
@@ -7748,7 +7760,7 @@ function expandQueryString(query) {
 }
 var extractModulePromise;
 async function fetchAllContent(urls, signal, options) {
-  const extractModule = await (extractModulePromise ??= import("./chunk-QPDFHGHU.js"));
+  const extractModule = await (extractModulePromise ??= import("./chunk-V5FMEC7V.js"));
   return extractModule.fetchAllContent(urls, signal, options);
 }
 async function fetchUncoveredContent(urls, provided, fetchPages) {
@@ -8796,7 +8808,7 @@ function registerWebSearchCommand(pi, buildSearchReturn) {
         }, { triggerTurn: true, deliverAs: "followUp" });
       }
       try {
-        const { startCuratorServer } = await import("./chunk-KBERFYIE.js");
+        const { startCuratorServer } = await import("./chunk-UEYZPLIL.js");
         if (!isCommandActive()) return;
         const handle = await startCuratorServer(
           {
@@ -9270,6 +9282,7 @@ function formatEntryLine(entry, fg, clip) {
 }
 var liveInstances = /* @__PURE__ */ new Map();
 function index_default(pi, options = {}) {
+  configureWebToolRenderLoaders(options);
   let widgetVisible = false;
   let widgetUnsubscribe = null;
   const pendingCurates = /* @__PURE__ */ new Map();
@@ -9512,7 +9525,7 @@ Open manually: ${handle.url}` }],
       pc.phase = "curating";
       const searchAbort = new AbortController();
       const addSearchSignal = pc.signal ? AbortSignal.any([pc.signal, searchAbort.signal]) : searchAbort.signal;
-      const { startCuratorServer } = await import("./chunk-KBERFYIE.js");
+      const { startCuratorServer } = await import("./chunk-UEYZPLIL.js");
       if (pendingCurates.get(callId) !== pc) return;
       const sessionToken = randomUUID4();
       handle = await startCuratorServer(
@@ -9738,7 +9751,7 @@ Open manually: ${handle.url}` }],
     widgetUnsubscribe = null;
     if (liveInstances.size === 0) {
       activityMonitor.clear();
-      void import("./chunk-HBDG4YYP.js").then(({ shutdownNativeWebWorker }) => shutdownNativeWebWorker()).catch(() => {
+      void import("./chunk-XKVHG3EU.js").then(({ shutdownNativeWebWorker }) => shutdownNativeWebWorker()).catch(() => {
       });
     }
     widgetVisible = false;

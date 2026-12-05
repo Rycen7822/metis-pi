@@ -63,6 +63,7 @@ pub struct DocStore {
     streaming_md_key: Option<(String, String)>,
     image_ids: KittyIdAllocator,
     kitty_graphics: bool,
+    show_images: bool,
     cell_dims: CellDimensions,
     home_dir: Option<String>,
 }
@@ -123,6 +124,7 @@ impl DocStore {
             streaming_md_key: None,
             image_ids: KittyIdAllocator::default(),
             kitty_graphics: false,
+            show_images: true,
             cell_dims: CellDimensions::default(),
             home_dir,
         }
@@ -133,7 +135,31 @@ impl DocStore {
     }
 
     pub fn set_kitty_graphics(&mut self, enabled: bool) {
-        self.kitty_graphics = enabled;
+        if self.kitty_graphics != enabled {
+            self.kitty_graphics = enabled;
+            self.invalidate_image_renders();
+        }
+    }
+
+    pub fn show_images(&self) -> bool {
+        self.show_images
+    }
+
+    pub fn set_show_images(&mut self, enabled: bool) {
+        if self.show_images != enabled {
+            self.show_images = enabled;
+            self.invalidate_image_renders();
+        }
+    }
+
+    fn invalidate_image_renders(&mut self) {
+        for entry in &mut self.entries {
+            if entry.hydrated.as_ref().is_some_and(|h| !h.images.is_empty())
+                && let Some(rendered) = entry.rendered.take()
+            {
+                self.cached_bytes = self.cached_bytes.saturating_sub(rendered.accounted_bytes);
+            }
+        }
     }
 
     pub fn cell_dims(&self) -> CellDimensions {
@@ -1228,7 +1254,7 @@ impl DocStore {
         let (mut vis_start, mut vis_end) = self.find_visible_entry_range(&entry_starts, scroll_top, view_end);
 
         let mut rendered_extra = false;
-        let kitty_graphics = self.kitty_graphics;
+        let kitty_graphics = self.kitty_graphics && self.show_images;
         let cell_dims = self.cell_dims;
         for idx in vis_start..vis_end {
             let entry_is_live = self.entries[idx].is_live;
@@ -1780,7 +1806,7 @@ impl DocStore {
         tools_expanded: bool,
         thinking_mode: ThinkingDisplayMode,
     ) {
-        let kitty_graphics = self.kitty_graphics;
+        let kitty_graphics = self.kitty_graphics && self.show_images;
         let cell_dims = self.cell_dims;
         let entry_is_live = self.entries[idx].is_live;
         let needs_render = self.entries[idx].rendered.as_ref().is_none_or(|r| {

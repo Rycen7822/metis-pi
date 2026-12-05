@@ -287,6 +287,7 @@ pub struct SubagentViewer {
     pub active_tab: usize,
     pub answer_input: TextField,
     pub answering: bool,
+    last_wrapped_len: usize,
     hits: Vec<HitTarget<ViewerHit>>,
 }
 
@@ -300,6 +301,7 @@ impl SubagentViewer {
             active_tab,
             answer_input: TextField::single_line(),
             answering: false,
+            last_wrapped_len: 0,
             hits: Vec::new(),
         }
     }
@@ -361,15 +363,18 @@ impl SubagentViewer {
         if !self.tabs.is_empty() {
             if matches!(key.code, KeyCode::Tab | KeyCode::Right) && key.modifiers.is_empty() {
                 self.active_tab = wrap_step(self.active_tab, self.tabs.len(), 1);
+                self.last_wrapped_len = 0;
                 return self.inspect_active();
             }
             if key.code == KeyCode::BackTab || (key.code == KeyCode::Left && key.modifiers.is_empty()) {
                 self.active_tab = wrap_step(self.active_tab, self.tabs.len(), -1);
+                self.last_wrapped_len = 0;
                 return self.inspect_active();
             }
         }
+        let wrapped_len = self.last_wrapped_len;
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            let max_s = tab.rows.len();
+            let max_s = wrapped_len.max(tab.rows.len());
             if handle_scroll_key(key, &mut tab.scroll, max_s, 8) {
                 return SelectorOutcome::Handled;
             }
@@ -378,8 +383,9 @@ impl SubagentViewer {
     }
 
     pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<SubagentViewerAction> {
+        let wrapped_len = self.last_wrapped_len;
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            let max_s = tab.rows.len();
+            let max_s = wrapped_len.max(tab.rows.len());
             if handle_wheel_scroll(event, &mut tab.scroll, max_s, 3) {
                 return SelectorOutcome::Handled;
             }
@@ -388,6 +394,7 @@ impl SubagentViewer {
             return match hit_test(&self.hits, event.x, event.y).copied() {
                 Some(ViewerHit::Tab(idx)) if idx < self.tabs.len() => {
                     self.active_tab = idx;
+                    self.last_wrapped_len = 0;
                     self.inspect_active()
                 }
                 Some(ViewerHit::Interrupt) => self.active().map_or(SelectorOutcome::Handled, |t| {
@@ -453,9 +460,12 @@ impl SubagentViewer {
         }
         let body_h = inner.height.saturating_sub(2);
         let body_rect = Rect::new(inner.x, inner.y + 1, inner.width, body_h);
-        if let Some(tab) = self.tabs.get(self.active_tab) {
-            let max_s = tab.rows.len().saturating_sub(usize::from(body_h));
-            buf.paint_rows(&tab.rows, body_rect, tab.scroll.min(max_s));
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            let wrapped = super::wrap_panel_rows(&tab.rows, usize::from(body_rect.width));
+            self.last_wrapped_len = wrapped.len();
+            let max_s = wrapped.len().saturating_sub(usize::from(body_h));
+            tab.scroll = tab.scroll.min(max_s);
+            buf.paint_rows(&wrapped, body_rect, tab.scroll);
         }
 
         let fy = inner.bottom() - 1;

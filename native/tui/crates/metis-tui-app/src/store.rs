@@ -71,6 +71,7 @@ pub enum StoreEffect {
     OpenBootDecision(BootDecisionPayload),
     OpenRestrictedLogin,
     RequestHistoryOpen { view_kind: HistoryViewKind },
+    SyncHostSettings,
     CancelOps(Vec<String>),
     AckDataReset { through_seq: Option<u64> },
     ReplenishDataCredit(u32),
@@ -355,6 +356,7 @@ impl AppStore {
                 effects.push(StoreEffect::RequestHistoryOpen {
                     view_kind: HistoryViewKind::Chat,
                 });
+                effects.push(StoreEffect::SyncHostSettings);
                 if p.needs_login {
                     effects.push(StoreEffect::OpenRestrictedLogin);
                 }
@@ -546,6 +548,7 @@ impl AppStore {
                 effects.push(StoreEffect::RequestHistoryOpen {
                     view_kind: HistoryViewKind::Chat,
                 });
+                effects.push(StoreEffect::SyncHostSettings);
             }
             Message::SessionReplaced(p) => {
                 self.session_epoch = self.session_epoch.saturating_add(1);
@@ -569,6 +572,7 @@ impl AppStore {
                 effects.push(StoreEffect::RequestHistoryOpen {
                     view_kind: HistoryViewKind::Chat,
                 });
+                effects.push(StoreEffect::SyncHostSettings);
             }
             Message::ResetRequired(p) => {
                 let cancelled = self.doc.bump_viewport_generation();

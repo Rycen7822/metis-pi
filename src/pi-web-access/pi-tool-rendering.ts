@@ -7,22 +7,47 @@ import { normalizeFetchContentParams, type FetchContentParams } from "./fetch-pa
 import { formatSeconds } from "./media-errors.ts";
 import { buildSearchErrorPlan, type SearchErrorPlan } from "./render-search-error.ts";
 
-let cachedPiTui: typeof import("@earendil-works/pi-tui") | undefined;
-export function loadWebPiTuiSync(): typeof import("@earendil-works/pi-tui") {
+type WebPiTui = typeof import("@earendil-works/pi-tui");
+type WebToolLayout = typeof import("../presentation/components/tool-layout.ts");
+
+let cachedPiTui: WebPiTui | undefined;
+let injectedPiTuiLoader: (() => WebPiTui) | undefined;
+let cachedToolLayout: WebToolLayout | undefined;
+let injectedToolLayoutLoader: (() => WebToolLayout) | undefined;
+
+export function configureWebToolRenderLoaders(loaders: {
+	loadPiTui?: () => WebPiTui;
+	loadToolLayout?: () => WebToolLayout;
+}): void {
+	if (loaders.loadPiTui) {
+		injectedPiTuiLoader = loaders.loadPiTui;
+		cachedPiTui = undefined;
+	}
+	if (loaders.loadToolLayout) {
+		injectedToolLayoutLoader = loaders.loadToolLayout;
+		cachedToolLayout = undefined;
+	}
+}
+
+export function loadWebPiTuiSync(): WebPiTui {
 	if (!cachedPiTui) {
-		const req = typeof require === "function" ? require : createRequire(import.meta.url);
-		cachedPiTui = req("@earendil-works/pi-tui") as typeof import("@earendil-works/pi-tui");
+		cachedPiTui = injectedPiTuiLoader
+			? injectedPiTuiLoader()
+			: (createRequire(import.meta.url)("@earendil-works/pi-tui") as WebPiTui);
 	}
 	return cachedPiTui;
 }
 
-let cachedToolLayout: typeof import("../presentation/components/tool-layout.ts") | undefined;
-export function loadWebToolLayoutSync(): typeof import("../presentation/components/tool-layout.ts") {
+export function loadWebToolLayoutSync(): WebToolLayout {
 	if (!cachedToolLayout) {
-		const req = typeof require === "function" ? require : createRequire(import.meta.url);
-		const localPath = fileURLToPath(new URL("../presentation/components/tool-layout.ts", import.meta.url));
-		const distPath = fileURLToPath(new URL("../../presentation/components/tool-layout.ts", import.meta.url));
-		cachedToolLayout = req(existsSync(localPath) ? localPath : distPath) as typeof import("../presentation/components/tool-layout.ts");
+		if (injectedToolLayoutLoader) {
+			cachedToolLayout = injectedToolLayoutLoader();
+		} else {
+			const req = createRequire(import.meta.url);
+			const localPath = fileURLToPath(new URL("../presentation/components/tool-layout.ts", import.meta.url));
+			const distPath = fileURLToPath(new URL("../../presentation/components/tool-layout.ts", import.meta.url));
+			cachedToolLayout = req(existsSync(localPath) ? localPath : distPath) as WebToolLayout;
+		}
 	}
 	return cachedToolLayout;
 }

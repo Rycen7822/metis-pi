@@ -20,13 +20,24 @@ import { searchFiles, searchLines } from "./search.ts";
 import { loadQueryHistory } from "./query-history.ts";
 import { recallScope, searchRecall } from "./runtime.ts";
 import { safeText } from "../presentation/terminal-text.ts";
+import { loadHostPackageSync } from "../lazy-extension.ts";
 
-let cachedRecallUi: typeof import("./render-tui.ts") | undefined;
+type RecallUi = typeof import("./render-tui.ts") &
+	Pick<typeof import("@earendil-works/pi-coding-agent"), "getMarkdownTheme">;
 
-function loadRecallUiSync(): typeof import("./render-tui.ts") {
+let cachedRecallUi: RecallUi | undefined;
+
+function loadRecallUiSync(): RecallUi {
 	if (!cachedRecallUi) {
-		const req = typeof require === "function" ? require : createRequire(import.meta.url);
-		cachedRecallUi = req("./render-tui.ts") as typeof import("./render-tui.ts");
+		const hostRequire = typeof require === "function" ? require : undefined;
+		const req = hostRequire ?? createRequire(import.meta.url);
+		const tui = req("./render-tui.ts") as typeof import("./render-tui.ts");
+		const sdk = loadHostPackageSync<Pick<typeof import("@earendil-works/pi-coding-agent"), "getMarkdownTheme">>(
+			import.meta.url,
+			"@earendil-works/pi-coding-agent",
+			hostRequire,
+		);
+		cachedRecallUi = { ...tui, getMarkdownTheme: sdk.getMarkdownTheme };
 	}
 	return cachedRecallUi;
 }

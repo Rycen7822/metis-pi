@@ -4454,4 +4454,118 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
             .is_some_and(|c| c.fetched_text.is_none() && c.card.output_preview == "clean preview"),
         "budget-exhausted image rehydration must not corrupt tool card output with raw JSON"
     );
+
+    let mut sub_viewer = metis_tui_widgets::SubagentViewer::new(
+        vec![metis_tui_widgets::SubagentViewerTab {
+            agent_id: "ag-wrap".into(),
+            name: "worker".into(),
+            state: "running".into(),
+            model: None,
+            rows: vec![metis_tui_render::StyledRow::from_parts(
+                vec![(
+                    metis_tui_render::StyledSpan::new(
+                        format!("HEAD {} SUBAGENT_TAIL_END", "token ".repeat(80)),
+                        theme.fg(metis_tui_render::ThemeToken::Text),
+                    ),
+                    metis_tui_render::CopySpanKind::Literal("subagent".into()),
+                )],
+                metis_tui_render::RowBreakKind::HardNewline,
+            )],
+            next_cursor: None,
+            scroll: 0,
+        }],
+        Some("ag-wrap"),
+    );
+    let mut sub_buf = metis_tui_render::CellBuffer::new(60, 14);
+    sub_viewer.render(&mut sub_buf, metis_tui_render::Rect::new(0, 0, 60, 14), &theme);
+    for _ in 0..3 {
+        let _ = sub_viewer.handle_key(metis_tui_widgets::KeyEvent::named(metis_tui_widgets::KeyCode::PageDown));
+    }
+    sub_buf.clear();
+    sub_viewer.render(&mut sub_buf, metis_tui_render::Rect::new(0, 0, 60, 14), &theme);
+    let sub_text: String = (0..14)
+        .map(|y| (0..60).map(|x| sub_buf.get(x, y).map_or(" ", |c| c.grapheme.as_str())).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        sub_text.contains("SUBAGENT_TAIL_END"),
+        "wrapped SubagentViewer rows must scroll to reveal tail; rendered=\n{sub_text}"
+    );
+
+    let mut img_pref_app = AppState::new("/repo/metis-pi".into(), false);
+    img_pref_app.store.doc.set_kitty_graphics(true);
+    let ready_cmds = img_pref_app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(1),
+        Message::HostReady(HostReadyPayload {
+            snapshot: sample_snapshot(),
+            has_model: true,
+            needs_login: false,
+            project_trusted: true,
+            cwd: None,
+            diagnostics: Vec::new(),
+        }),
+    ));
+    let settings_req = ready_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::SettingsGet(_)) => e.id.clone(),
+            _ => None,
+        })
+        .expect("HostReady must sync persisted host settings");
+    let _ = img_pref_app.handle_host_envelope(WireEnvelope::data(
+        Some("hopen-1".into()),
+        Some(2),
+        Message::HistoryPage(metis_tui_protocol::HistoryPagePayload {
+            snapshot: sample_snapshot(),
+            items: Vec::new(),
+            older_cursor: None,
+            newer_cursor: None,
+            has_more_older: false,
+            has_more_newer: false,
+            high_water_seq: 2,
+            active_run_ids: Vec::new(),
+            skipped_hidden: 0,
+            budget_exhausted: false,
+            stale: false,
+            viewport_generation: 2,
+        }),
+    ));
+    let _ = img_pref_app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(3),
+        Message::Response(ResponsePayload {
+            request_id: settings_req,
+            ok: true,
+            result: Some(json!({ "settings": { "showImages": false } })),
+            error: None,
+        }),
+    ));
+    assert!(!img_pref_app.store.doc.show_images());
+    let _ = img_pref_app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(4),
+        Message::ToolFinished(ToolFinishedPayload {
+            run_id: "r-img-pref".into(),
+            live_id: "tc-img-pref".into(),
+            tool_call_id: "tc-img-pref".into(),
+            parent_tool_call_id: None,
+            tool_name: "read".into(),
+            is_error: false,
+            preview_text: "ok".into(),
+            truncated: false,
+            body_ref: None,
+            duration_ms: Some(5),
+            images: vec![metis_tui_protocol::ToolImagePayload {
+                mime_type: "image/png".into(),
+                data: Some(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, minimal_1x1_png())),
+                path: None,
+            }],
+        }),
+    ));
+    let (_, ansi_hidden) = img_pref_app.render_ansi(None, 100, 30, &emitter);
+    assert!(!ansi_hidden.contains("\x1b_G"), "showImages=false must suppress Kitty graphics");
+    img_pref_app.store.doc.set_show_images(true);
+    let (_, ansi_shown) = img_pref_app.render_ansi(None, 100, 30, &emitter);
+    assert!(ansi_shown.contains("\x1b_G"), "re-enabling showImages must invalidate cache and emit Kitty graphics");
 }

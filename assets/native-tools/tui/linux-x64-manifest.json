@@ -3,11 +3,11 @@
   "target": "x86_64-unknown-linux-musl",
   "source": {
     "root": "native/tui",
-    "baseRevision": "d11a3a09c500bea6941131b6fc6443dadb0b0a6b",
-    "baseRef": "semantic-cpu-linux-x64-20261204.2-125-gd11a3a0",
+    "baseRevision": "7bf03092af998aec5926049044fe8e3d01f884fc",
+    "baseRef": "semantic-cpu-linux-x64-20261204.2-126-g7bf0309",
     "modified": true,
     "verification": "Requires a source checkout; installed packages contain binary bytes only.",
-    "sha256": "ffe793eb3ed8aee4474566be170d6bbf8f5b7a52b7c22dcd8dabdfd737a26d3f",
+    "sha256": "cb4fa64c90298a3a0db52dd032cc53282af93c06615e59bc61986f78e0d929af",
     "inputs": [
       {
         "path": "native/tui/Cargo.lock",
@@ -39,7 +39,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/app/state.rs",
-        "sha256": "3208109797f5dbbd70352423f46124be785c682d68a4f10c27ce535ce1801afb"
+        "sha256": "c8dbcac74f1bf4cb275f923f910b9c83654fa7d451e786838e9ad4b6c8c64fd5"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/backend.rs",
@@ -51,11 +51,11 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/commands/hydrate.rs",
-        "sha256": "49a32da4c677f411cf4edce402cc6a4076d4c9ca864e9fa8dfcc379b82172aee"
+        "sha256": "97af89e2fcc13dff4eb48ec1fe988ac1cc537c9ab246a1875c2ebc2192284a1a"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/commands/mod.rs",
-        "sha256": "0209aab0101558fb0dcaf387b5631d26936d66febed3afd4755f102d4e49f4c1"
+        "sha256": "63fd748aa6e3e79b1cfae6165959842dd18d99c075e92a84533fb70bc52602ea"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/composer.rs",
@@ -75,7 +75,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/history/store.rs",
-        "sha256": "ffda58b9fd00e56086dcf74eb5f7dbcff7f729a773a0c20b119b70b161421869"
+        "sha256": "46025ae98727841007bb543d3f631a9651ce9793d3db7647c23ba3924ad169aa"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/input_bridge.rs",
@@ -115,11 +115,11 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/store.rs",
-        "sha256": "84035076201202cbdcb2aa31bd03eb62b96978ab2bdd104e67ec5ab363985e90"
+        "sha256": "86e16edec9bbda312103d3a2344cf8d6a612021d63a9fab5cc14dfb81cd8439c"
       },
       {
         "path": "native/tui/crates/metis-tui-app/tests/app_and_vt100.rs",
-        "sha256": "06624c724cb92052ac6ca6d9ba27de5c95a3b2e2cc7d19c5c45f7df3fb23fe82"
+        "sha256": "ccae13985eefc936a42c1c13a888fa8da6778ce38222574d9875a666dce4257b"
       },
       {
         "path": "native/tui/crates/metis-tui-app/tests/node_host_e2e.rs",
@@ -343,7 +343,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-widgets/src/metis_panels/btw.rs",
-        "sha256": "079e532d65759fcd52474d7e096c8193b7cb8f1119541ac4d464eb9c4f1d8fb5"
+        "sha256": "6361f15dad3f2f143955165a40c9220f5c7455c096e9dca48d0c2d96a1c1707f"
       },
       {
         "path": "native/tui/crates/metis-tui-widgets/src/metis_panels/condense.rs",
@@ -359,11 +359,11 @@
       },
       {
         "path": "native/tui/crates/metis-tui-widgets/src/metis_panels/mod.rs",
-        "sha256": "3336700922fe2e40fb33d45b82ebb69935278e743c22a067eed38ea3c516c53c"
+        "sha256": "08a30672641abb53768b9df7add81a8b55c0d75bc20bd6177bae01dcee500c25"
       },
       {
         "path": "native/tui/crates/metis-tui-widgets/src/metis_panels/subagents.rs",
-        "sha256": "fadf1280cef7323d21a33b7f83ac4004919905b76494783b828a7c954877a6d6"
+        "sha256": "fd70991e6880b14cd2d9bcd6d7f63eb9568e5e47ba0946153dd9aeb4d0452009"
       },
       {
         "path": "native/tui/crates/metis-tui-widgets/src/native_services.rs",
@@ -456,7 +456,7 @@
   "assets": [
     {
       "path": "assets/native-tools/tui/linux-x64/metis",
-      "sha256": "65f673fba34e7dedaa210e300e0765daec6893596f815f7820f74cf124558846",
+      "sha256": "37225f9625399b6392a2f04127456a62ed1d328968d5f98fc4a6273334bb0db2",
       "bytes": 7675264,
       "abi": {
         "machine": "x86-64",
