@@ -1976,7 +1976,7 @@ mod tests {
             0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 0, b'I', b'E',
             b'N', b'D', 0xae, 0x42, 0x60, 0x82,
         ];
-        std::fs::write(&path, &png).unwrap();
+        std::fs::write(&path, png).unwrap();
         st.attach_pasted_image(PastedImageFile {
             path: path.clone(),
             dimensions: ImageDimensions {

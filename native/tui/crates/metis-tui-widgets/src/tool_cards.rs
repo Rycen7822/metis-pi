@@ -915,8 +915,8 @@ impl ToolCardRowCache {
         if rows.len() > TOOL_CARD_MAX_CACHED_ROWS {
             return;
         }
-        if self.map.contains_key(&key) {
-            self.map.insert(key, rows);
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = rows;
             return;
         }
         while self.order.len() >= TOOL_CARD_CACHE_CAP {

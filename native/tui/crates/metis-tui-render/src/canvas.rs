@@ -546,7 +546,7 @@ impl CellBuffer {
         style: Style,
         hyperlink: Option<&str>,
     ) -> u16 {
-        self.write_str_inner(x, y, max_right, text, style, hyperlink, true)
+        self.write_str_inner((x, y), max_right, text, style, hyperlink, true)
     }
 
     pub fn write_str_sanitized(
@@ -558,13 +558,12 @@ impl CellBuffer {
         style: Style,
         hyperlink: Option<&str>,
     ) -> u16 {
-        self.write_str_inner(x, y, max_right, text, style, hyperlink, false)
+        self.write_str_inner((x, y), max_right, text, style, hyperlink, false)
     }
 
     fn write_str_inner(
         &mut self,
-        x: u16,
-        y: u16,
+        (x, y): (u16, u16),
         max_right: u16,
         text: &str,
         style: Style,
@@ -944,35 +943,35 @@ impl<'a, 'out> EmitState<'a, 'out> {
         };
 
         if removed.contains(Modifiers::BOLD) || removed.contains(Modifiers::DIM) {
-            push_num(&mut self.out, 22);
+            push_num(self.out, 22);
             // Re-enable whichever of bold/dim should remain on after 22 turns both off.
             if target.modifiers.contains(Modifiers::BOLD) {
-                push_num(&mut self.out, 1);
+                push_num(self.out, 1);
             }
             if target.modifiers.contains(Modifiers::DIM) {
-                push_num(&mut self.out, 2);
+                push_num(self.out, 2);
             }
         } else {
             if added.contains(Modifiers::BOLD) {
-                push_num(&mut self.out, 1);
+                push_num(self.out, 1);
             }
             if added.contains(Modifiers::DIM) {
-                push_num(&mut self.out, 2);
+                push_num(self.out, 2);
             }
         }
         for (flag, on_code, off_code) in MOD_SGR {
             if removed.contains(flag) {
-                push_num(&mut self.out, off_code);
+                push_num(self.out, off_code);
             } else if added.contains(flag) {
-                push_num(&mut self.out, on_code);
+                push_num(self.out, on_code);
             }
         }
 
         if old.fg != target.fg {
-            write_sgr_color(&mut self.out, &mut started, target.fg, false);
+            write_sgr_color(self.out, &mut started, target.fg, false);
         }
         if old.bg != target.bg {
-            write_sgr_color(&mut self.out, &mut started, target.bg, true);
+            write_sgr_color(self.out, &mut started, target.bg, true);
         }
         if started {
             self.out.push('m');
