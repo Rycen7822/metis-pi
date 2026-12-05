@@ -785,6 +785,53 @@ test("history-view enforces K invalidation, tail-first doubly-bounded paging, hi
 	const branchChildren = view.readTreeChildren({ snapshot: fresh.snapshot, parentId: "m1", maxItems: 10 });
 	assert.equal(branchChildren.items.length, 1);
 	assert.equal(branchChildren.items[0].preview, "kept-start");
+
+	const smThink = new FakeSessionManager("sess-think");
+	const longThinking = "Let me reason step by step. ".repeat(12);
+	smThink.append({ id: "u1", type: "message", message: { role: "user", content: "Compare A vs B" } });
+	smThink.append({
+		id: "a1",
+		parentId: "u1",
+		type: "message",
+		message: {
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: longThinking },
+				{ type: "text", text: "Recommend option A" },
+			],
+		},
+	});
+	smThink.append({
+		id: "a2",
+		parentId: "u1",
+		type: "message",
+		message: {
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: longThinking },
+				{ type: "text", text: "Recommend option B" },
+			],
+		},
+	});
+	smThink.append({
+		id: "a3",
+		parentId: "u1",
+		type: "message",
+		message: {
+			role: "assistant",
+			content: [
+				{ type: "thinking", thinking: longThinking },
+				{ type: "toolCall", id: "tc-1", name: "read" },
+			],
+		},
+	});
+	const thinkView = new HistoryViewService(smThink, { connectionId: "conn-think" });
+	const thinkOpen = thinkView.open({ viewKind: "tree", maxItems: 10, maxBytes: 128 * 1024 });
+	const replies = thinkView.readTreeChildren({ snapshot: thinkOpen.snapshot, parentId: "u1", maxItems: 10 });
+	assert.deepEqual(
+		replies.items.map((it) => it.preview),
+		["Recommend option A", "Recommend option B", "[tool:read]"],
+	);
 });
 
 test("history-view preserves multi-byte UTF-8 CJK/emoji boundaries in body.part and avoids page-tail stub degradation", () => {

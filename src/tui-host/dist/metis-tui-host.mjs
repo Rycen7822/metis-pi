@@ -599,6 +599,37 @@ ${out}` : `$ ${cmd}` : out;
     truncated: false
   };
 }
+function extractTreePreview(entry, maxChars) {
+  if (!entry || typeof entry !== "object") return void 0;
+  const record = entry;
+  let rawText = "";
+  if (record.type === "message" && record.message && typeof record.message === "object") {
+    const msg = record.message;
+    if (Array.isArray(msg.content)) {
+      const texts = [];
+      const tools = [];
+      const thinking = [];
+      for (const block of msg.content) {
+        if (!block || typeof block !== "object") continue;
+        const b = block;
+        if (b.type === "text" && typeof b.text === "string" && b.text.trim()) texts.push(b.text);
+        else if (b.type === "toolCall") tools.push(`[tool:${String(b.name ?? "unknown")}]`);
+        else if (b.type === "thinking" && typeof b.thinking === "string" && b.thinking.trim()) {
+          thinking.push(b.thinking);
+        }
+      }
+      const errMsg = typeof msg.errorMessage === "string" && msg.errorMessage.trim() ? msg.errorMessage : "";
+      rawText = texts.length > 0 ? texts.join(" ") : tools.length > 0 ? tools.join(" ") : errMsg || thinking.join(" ");
+    } else {
+      rawText = extractEntryPreview(entry, maxChars + 1).previewText ?? "";
+    }
+  } else {
+    rawText = extractEntryPreview(entry, maxChars + 1).previewText ?? "";
+  }
+  const compact = rawText.replace(/\s+/g, " ").trim();
+  if (!compact) return void 0;
+  return compact.length > maxChars ? `${compact.slice(0, maxChars)}\u2026` : compact;
+}
 function extractBodyText(entry, blockId) {
   if (!entry || typeof entry !== "object") return "";
   const record = entry;
@@ -915,12 +946,7 @@ var HistoryViewService = class {
       let preview;
       const rawBytes = this.source.getRawLineByteLength?.(meta.id);
       if (rawBytes === void 0 || rawBytes <= this.maxInlineEntryBytes) {
-        const entry = this.source.getEntryForScan(meta.id);
-        const extracted = extractEntryPreview(entry, DEFAULT_MAX_TREE_PREVIEW_CHARS);
-        if (extracted.previewText) {
-          const compact = extracted.previewText.replace(/\s+/g, " ").trim();
-          if (compact) preview = extracted.truncated ? `${compact}\u2026` : compact;
-        }
+        preview = extractTreePreview(this.source.getEntryForScan(meta.id), DEFAULT_MAX_TREE_PREVIEW_CHARS);
       }
       const label = this.source.getLabel?.(meta.id);
       return {
