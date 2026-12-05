@@ -4,12 +4,13 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use metis_tui_protocol::{
-    AckPayload, AuthLoginCancelPayload, AuthLoginReplyPayload, CompletionItem,
-    CompletionResultPayload, CompletionTrigger, CoordUnit, CreditPayload, CycleDirection,
-    DEFAULT_MAX_PAGE_BYTES, DEFAULT_MAX_PAGE_ITEMS, DecisionKind, EditorReadTextReplyPayload,
-    HelloPayload, HistoryOpenPayload, HistoryPageRequestPayload, HistoryViewKind, Lane, Message,
-    NativeViewKind, NotifyLevel, OpCancelPayload, PROTOCOL_MAJOR, PROTOCOL_MINOR, SessionOpPayload,
-    TurnAbortPayload, TurnDisposition, TurnPromptPayload, WireEnvelope, WireLimits,
+    AckPayload, AuthLoginCancelPayload, AuthLoginReplyPayload, BodyPartRequestPayload,
+    CompletionItem, CompletionResultPayload, CompletionTrigger, CoordUnit, CreditPayload,
+    CycleDirection, DEFAULT_MAX_PAGE_BYTES, DEFAULT_MAX_PAGE_ITEMS, DecisionKind,
+    EditorReadTextReplyPayload, HelloPayload, HistoryOpenPayload, HistoryPageRequestPayload,
+    HistoryViewKind, Lane, Message, NativeViewKind, NotifyLevel, OpCancelPayload, PROTOCOL_MAJOR,
+    PROTOCOL_MINOR, SessionOpPayload, TurnAbortPayload, TurnDisposition, TurnPromptPayload,
+    WireEnvelope, WireLimits,
 };
 use metis_tui_render::{CellBuffer, DiffEmitter, StyledRow, Theme};
 use metis_tui_tty::keys::{KeyContext, is_key_release, matches_key};
@@ -734,6 +735,8 @@ impl AppState {
             }
             if let Some(wk) = tty_seq_to_widget_key(seq, ctx) {
                 commands::handle_search_key(self, wk);
+                let view_h = usize::from(self.last_geometry.transcript.height.max(6));
+                return self.maybe_rehydrate_visible_cmds(view_h);
             }
             return Vec::new();
         }
@@ -813,12 +816,12 @@ impl AppState {
         if matches_key(seq, "ctrl+up", ctx) {
             let view_h = usize::from(self.last_geometry.transcript.height.max(6));
             self.store.doc.jump_to_prompt(-1, view_h);
-            return Vec::new();
+            return self.sync_viewport_history_cmds(view_h);
         }
         if matches_key(seq, "ctrl+down", ctx) {
             let view_h = usize::from(self.last_geometry.transcript.height.max(6));
             self.store.doc.jump_to_prompt(1, view_h);
-            return Vec::new();
+            return self.sync_viewport_history_cmds(view_h);
         }
         if matches_key(seq, "ctrl+o", ctx) {
             let expanded = self.store.toggle_tools_expanded();
@@ -855,12 +858,12 @@ impl AppState {
         if matches_key(seq, "pageUp", ctx) {
             let step = usize::from(self.last_geometry.transcript.height.max(6));
             self.store.doc.scroll_by(-(step as i32), step);
-            return self.maybe_prefetch_older_cmd(step);
+            return self.sync_viewport_history_cmds(step);
         }
         if matches_key(seq, "pageDown", ctx) {
             let step = usize::from(self.last_geometry.transcript.height.max(6));
             self.store.doc.scroll_by(step as i32, step);
-            return Vec::new();
+            return self.maybe_rehydrate_visible_cmds(step);
         }
 
         if self.composer.autocomplete.is_some() {
@@ -952,7 +955,8 @@ impl AppState {
                         ..click
                     },
                 );
-                return Vec::new();
+                let view_h = usize::from(self.last_geometry.transcript.height.max(6));
+                return self.maybe_rehydrate_visible_cmds(view_h);
             }
         }
         let scrollbar = self.last_geometry.scrollbar;
@@ -981,9 +985,9 @@ impl AppState {
             self.selection.clear();
             self.store.doc.scroll_by(delta, view_h);
             return if delta < 0 {
-                self.maybe_prefetch_older_cmd(view_h)
+                self.sync_viewport_history_cmds(view_h)
             } else {
-                Vec::new()
+                self.maybe_rehydrate_visible_cmds(view_h)
             };
         }
 
@@ -996,7 +1000,7 @@ impl AppState {
                     let ratio = f64::from(event.y.saturating_sub(scrollbar.y))
                         / f64::from(scrollbar.height.saturating_sub(1).max(1));
                     self.store.doc.jump_to_ratio(ratio, view_h);
-                    return self.maybe_prefetch_older_cmd(view_h);
+                    return self.sync_viewport_history_cmds(view_h);
                 }
                 if transcript.contains(event.x, event.y) {
                     let col = usize::from(event.x - transcript.x);
@@ -1013,7 +1017,7 @@ impl AppState {
                     let ratio = f64::from(clamped_y - scrollbar.y)
                         / f64::from(scrollbar.height.saturating_sub(1).max(1));
                     self.store.doc.jump_to_ratio(ratio, view_h);
-                    return self.maybe_prefetch_older_cmd(view_h);
+                    return self.sync_viewport_history_cmds(view_h);
                 }
                 if self.selection.dragging && !transcript.is_empty() {
                     let cx = event.x.clamp(transcript.x, transcript.right().saturating_sub(1));
@@ -1354,6 +1358,47 @@ impl AppState {
                 viewport_generation,
             }),
         )
+    }
+
+    fn sync_viewport_history_cmds(&mut self, viewport_height: usize) -> Vec<AppCommand> {
+        let mut cmds = self.maybe_prefetch_older_cmd(viewport_height);
+        cmds.extend(self.maybe_rehydrate_visible_cmds(viewport_height));
+        cmds
+    }
+
+    fn maybe_rehydrate_visible_cmds(&mut self, viewport_height: usize) -> Vec<AppCommand> {
+        if self.store.connection.is_disconnected() {
+            return Vec::new();
+        }
+        let max_bytes = self.store.limits.max_page_bytes.min(DEFAULT_MAX_PAGE_BYTES);
+        let (needed, cancelled) = self.store.doc.take_needed_rehydrations(viewport_height, 8);
+        let mut cmds = Vec::with_capacity(cancelled.len() + needed.len());
+        for target_request_id in cancelled {
+            cmds.push(AppCommand::control(
+                None,
+                Message::OpCancel(OpCancelPayload {
+                    target_request_id,
+                    reason: Some("rehydration_offscreen".into()),
+                }),
+            ));
+        }
+        for (snapshot, entry_id) in needed {
+            let req_id = self.next_req_id("bpart");
+            self.store
+                .doc
+                .register_body_request(req_id.clone(), entry_id.clone());
+            cmds.push(AppCommand::control(
+                Some(req_id),
+                Message::BodyPart(BodyPartRequestPayload {
+                    snapshot,
+                    entry_id,
+                    block_id: None,
+                    byte_offset: 0,
+                    max_bytes,
+                }),
+            ));
+        }
+        cmds
     }
 
     fn maybe_prefetch_older_cmd(&mut self, viewport_height: usize) -> Vec<AppCommand> {

@@ -1927,3 +1927,110 @@ fn needs_login_starts_real_host_auth_transaction_and_never_fakes_success() {
     assert_eq!(app.store.footer_snapshot.model_id.as_deref(), Some("gpt-5.4"));
     assert!(app.store.notifications.iter().any(|n| n.message.contains("Logged in to openai")));
 }
+
+#[test]
+fn scrolling_back_to_evicted_history_entry_rehydrates_via_body_part_and_renders_readable_text() {
+    let mut app = ready_app();
+    app.store.doc = metis_tui_app::history::DocStore::new(4 * 1024);
+    let ready_cmds = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(10),
+        Message::HostReady(HostReadyPayload {
+            snapshot: sample_snapshot(),
+            has_model: true,
+            needs_login: false,
+            project_trusted: true,
+            diagnostics: vec![],
+        }),
+    ));
+    let (hopen_id, hopen_gen) = ready_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) => match &e.message {
+                Message::HistoryOpen(p) => Some((e.id.clone(), p.viewport_generation)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("HostReady must emit HistoryOpen");
+    let items: Vec<metis_tui_protocol::HistoryItem> = (0..30)
+        .map(|i| metis_tui_protocol::HistoryItem {
+            entry_id: format!("ev-{i:02}"),
+            parent_id: (i > 0).then(|| format!("ev-{:02}", i - 1)),
+            entry_type: "message".into(),
+            role: Some("assistant".into()),
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            custom_type: None,
+            tool_call_id: None,
+            parent_tool_call_id: None,
+            group_key: None,
+            preview_text: Some(format!("Evictable entry {i:02}: {}", "X".repeat(600))),
+            body: Some(json!({
+                "message": { "role": "assistant", "content": format!("Evictable entry {i:02}: {}", "X".repeat(600)) }
+            })),
+            truncated: false,
+            oversized: false,
+            raw_bytes: 700,
+            body_ref: None,
+        })
+        .collect();
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        hopen_id,
+        Some(11),
+        Message::HistoryPage(metis_tui_protocol::HistoryPagePayload {
+            snapshot: sample_snapshot(),
+            items,
+            older_cursor: None,
+            newer_cursor: None,
+            has_more_older: false,
+            has_more_newer: false,
+            high_water_seq: 11,
+            active_run_ids: vec![],
+            skipped_hidden: 0,
+            budget_exhausted: false,
+            stale: false,
+            viewport_generation: hopen_gen,
+        }),
+    ));
+    let emitter = DiffEmitter::new(DiffOptions::default());
+    let _ = app.render_ansi(None, 80, 14, &emitter);
+    assert!(app.store.doc.entries()[0].is_dehydrated());
+
+    let ctx = KeyContext::new(false, false);
+    let now = Instant::now();
+    let mut requested_ev00 = false;
+    for _ in 0..80 {
+        let cmds = app.handle_key_sequence("\x1b[5~", ctx, now);
+        for cmd in cmds {
+            if let AppCommand::SendEnvelope(e) = cmd
+                && let Message::BodyPart(req) = e.message
+                && req.entry_id == "ev-00"
+            {
+                requested_ev00 = true;
+            }
+        }
+        if requested_ev00 {
+            break;
+        }
+    }
+    assert!(requested_ev00, "scrolling back must request body.part for evicted ev-00");
+
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(12),
+        Message::BodyPartResult(metis_tui_protocol::BodyPartResultPayload {
+            entry_id: "ev-00".into(),
+            block_id: None,
+            byte_offset: 0,
+            total_bytes: 34,
+            text: Some("Rehydrated readable entry 00 text!".into()),
+            blob_id: None,
+            eof: true,
+            truncated: false,
+        }),
+    ));
+    let _ = app.render_ansi(None, 80, 14, &emitter);
+    let dump = app.store.doc.plain_transcript_dump(200);
+    assert!(dump.contains("Rehydrated readable entry 00 text!"));
+    assert!(!dump.contains("[ev-00 dehydrated"));
+}

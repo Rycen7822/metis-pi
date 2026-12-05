@@ -1,10 +1,10 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
 use metis_tui_protocol::{
-    BlockDeltaPayload, BodyPartResultPayload, Durability, EntryLinkPayload, HistoryItem,
+    BlockDeltaPayload, BodyPartResultPayload, BodyRef, Durability, EntryLinkPayload, HistoryItem,
     HistoryPagePayload, SnapshotKey, ToolFinishedPayload, ToolPhase, ToolPreviewPayload,
     ToolStartedPayload, WireEnvelope,
 };
@@ -42,6 +42,8 @@ pub struct DocStore {
     high_water_seq: u64,
     viewport_generation: u64,
     inflight_pages: HashMap<String, InflightPageRequest>,
+    in_flight_body_reloads: HashSet<String>,
+    in_flight_body_reqs: HashMap<String, String>,
     awaiting_initial_open: bool,
     pending_live_events: VecDeque<WireEnvelope>,
 
@@ -99,6 +101,8 @@ impl DocStore {
             high_water_seq: 0,
             viewport_generation: 1,
             inflight_pages: HashMap::new(),
+            in_flight_body_reloads: HashSet::new(),
+            in_flight_body_reqs: HashMap::new(),
             awaiting_initial_open: false,
             pending_live_events: VecDeque::new(),
             follow_tail: true,
@@ -219,7 +223,9 @@ impl DocStore {
     }
 
     pub fn reset_for_session(&mut self, snapshot: Option<SnapshotKey>) -> Vec<String> {
-        let cancelled = self.bump_viewport_generation();
+        let mut cancelled = self.bump_viewport_generation();
+        cancelled.extend(self.in_flight_body_reqs.drain().map(|(req_id, _)| req_id));
+        self.in_flight_body_reloads.clear();
         self.entries.clear();
         self.id_to_index.clear();
         self.live_id_to_index.clear();
@@ -774,6 +780,8 @@ impl DocStore {
     }
 
     pub fn apply_body_part(&mut self, part: BodyPartResultPayload) {
+        self.in_flight_body_reloads.remove(&part.entry_id);
+        self.in_flight_body_reqs.retain(|_, eid| eid != &part.entry_id);
         let Some(&idx) = self
             .id_to_index
             .get(&part.entry_id)
@@ -781,23 +789,71 @@ impl DocStore {
         else {
             return;
         };
+        let was_dehydrated = self.entries[idx].hydrated.is_none();
         self.mutate_entry_body(idx, None, |entry, body| {
-            if let Some(text) = part.text {
-                if let Some(data) = find_tool_card_mut(body, &part.entry_id) {
-                    let target = data.fetched_text.get_or_insert_with(String::new);
-                    if part.byte_offset == 0 {
-                        target.clear();
-                    }
-                    target.push_str(&text);
-                    data.card.truncated = part.truncated;
+            let Some(text) = part.text else {
+                return;
+            };
+            if was_dehydrated {
+                if matches!(entry.kind, EntryKind::ToolCall | EntryKind::ToolResult) {
+                    body.tool_card = Some(ToolCardData {
+                        card: CompactToolCard {
+                            tool_call_id: entry.id.clone(),
+                            parent_tool_call_id: None,
+                            tool_name: "tool".into(),
+                            args_summary: None,
+                            status: ToolCardStatus::Succeeded { duration_ms: None },
+                            output_preview: text,
+                            diff: None,
+                            language: None,
+                            truncated: part.truncated,
+                            total_lines: None,
+                            expanded_override: None,
+                        },
+                        body_ref: entry.body_ref.clone(),
+                        fetched_text: None,
+                    });
                 } else {
-                    let target = body.fetched_body.get_or_insert_with(String::new);
-                    if part.byte_offset == 0 {
-                        target.clear();
+                    let parsed_blocks = (part.byte_offset == 0 && part.eof)
+                        .then(|| parse_rehydrated_jsonl_blocks(&text))
+                        .flatten();
+                    if let Some(blocks) = parsed_blocks {
+                        body.blocks = blocks;
+                    } else {
+                        let next_byte_offset = text.len() as u64;
+                        body.blocks.push(ContentBlock {
+                            part_id: "0".into(),
+                            block_kind: "text".into(),
+                            text,
+                            next_byte_offset,
+                        });
                     }
-                    target.push_str(&text);
-                    entry.truncated = part.truncated;
                 }
+                entry.truncated = part.truncated;
+                return;
+            }
+            if let Some(data) = find_tool_card_mut(body, &part.entry_id) {
+                let target = data.fetched_text.get_or_insert_with(String::new);
+                if part.byte_offset == 0 {
+                    target.clear();
+                }
+                target.push_str(&text);
+                data.card.truncated = part.truncated;
+            } else if part.byte_offset > 0
+                && body.fetched_body.is_none()
+                && body.blocks.len() == 1
+                && body.blocks[0].part_id == "0"
+            {
+                body.blocks[0].text.push_str(&text);
+                body.blocks[0].next_byte_offset = body.blocks[0].text.len() as u64;
+                entry.truncated = part.truncated;
+            } else {
+                let target = body.fetched_body.get_or_insert_with(String::new);
+                if part.byte_offset == 0 {
+                    target.clear();
+                }
+                target.push_str(&text);
+                entry.truncated = part.truncated;
             }
         });
     }
@@ -960,6 +1016,63 @@ impl DocStore {
             .collect()
     }
 
+    pub fn take_needed_rehydrations(
+        &mut self,
+        viewport_height: usize,
+        max_in_flight: usize,
+    ) -> (Vec<(SnapshotKey, String)>, Vec<String>) {
+        if self.entries.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let Some(snapshot) = self.snapshot.clone() else {
+            return (Vec::new(), Vec::new());
+        };
+        let (starts, total_rows) = self.compute_entry_row_starts();
+        let top = self.resolve_scroll_top_with_starts(&starts, total_rows, viewport_height);
+        let end = (top + viewport_height).min(total_rows);
+        let (vis_start, vis_end) = self.find_visible_entry_range(&starts, top, end);
+        let scan_start = vis_start.saturating_sub(DEFAULT_OVERSCAN_ENTRIES);
+        let scan_end = (vis_end + DEFAULT_OVERSCAN_ENTRIES).min(self.entries.len());
+        let visible_ids: HashSet<&str> = self.entries[scan_start..scan_end]
+            .iter()
+            .map(|e| e.id.as_str())
+            .collect();
+
+        let mut cancelled_reqs = Vec::new();
+        self.in_flight_body_reqs.retain(|req_id, eid| {
+            if visible_ids.contains(eid.as_str()) {
+                true
+            } else {
+                cancelled_reqs.push(req_id.clone());
+                false
+            }
+        });
+        self.in_flight_body_reloads
+            .retain(|eid| visible_ids.contains(eid.as_str()));
+
+        let mut needed = Vec::new();
+        for entry_id in self.dehydrated_entries_in_range(scan_start..scan_end) {
+            if self.in_flight_body_reloads.len() >= max_in_flight {
+                break;
+            }
+            if self.in_flight_body_reloads.insert(entry_id.clone()) {
+                needed.push((snapshot.clone(), entry_id));
+            }
+        }
+        (needed, cancelled_reqs)
+    }
+
+    pub fn register_body_request(&mut self, req_id: String, entry_id: String) {
+        self.in_flight_body_reloads.insert(entry_id.clone());
+        self.in_flight_body_reqs.insert(req_id, entry_id);
+    }
+
+    pub fn fail_body_request(&mut self, req_id: &str) {
+        if let Some(entry_id) = self.in_flight_body_reqs.remove(req_id) {
+            self.in_flight_body_reloads.remove(&entry_id);
+        }
+    }
+
     pub fn scroll_by(&mut self, delta: i32, viewport_height: usize) {
         let (starts, total_rows) = self.compute_entry_row_starts();
         let max_top = total_rows.saturating_sub(viewport_height);
@@ -1044,6 +1157,14 @@ impl DocStore {
             let freed = entry.cached_bytes();
             entry.hydrated = None;
             entry.rendered = None;
+            if entry.body_ref.is_none() {
+                entry.body_ref = Some(BodyRef {
+                    entry_id: entry.id.clone(),
+                    block_id: None,
+                    total_bytes: entry.raw_bytes.max(freed as u64),
+                    mime_type: None,
+                });
+            }
             self.cached_bytes = self.cached_bytes.saturating_sub(freed);
             self.eviction_count = self.eviction_count.saturating_add(1);
         }
@@ -1293,6 +1414,48 @@ impl DocStore {
             rendered: None,
         }
     }
+}
+
+fn parse_rehydrated_jsonl_blocks(raw: &str) -> Option<Vec<ContentBlock>> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let content = val.get("message")?.get("content")?;
+    let mut blocks = Vec::new();
+    if let Some(s) = content.as_str() {
+        blocks.push(ContentBlock {
+            part_id: "0".into(),
+            block_kind: "text".into(),
+            text: s.to_string(),
+            next_byte_offset: s.len() as u64,
+        });
+    } else if let Some(arr) = content.as_array() {
+        for (i, item) in arr.iter().enumerate() {
+            let btype = item.get("type").and_then(serde_json::Value::as_str).unwrap_or("text");
+            if btype == "text"
+                && let Some(t) = item.get("text").and_then(serde_json::Value::as_str)
+            {
+                blocks.push(ContentBlock {
+                    part_id: i.to_string(),
+                    block_kind: "text".into(),
+                    text: t.to_string(),
+                    next_byte_offset: t.len() as u64,
+                });
+            } else if btype == "thinking"
+                && let Some(t) = item.get("thinking").and_then(serde_json::Value::as_str)
+            {
+                blocks.push(ContentBlock {
+                    part_id: i.to_string(),
+                    block_kind: "thinking".into(),
+                    text: t.to_string(),
+                    next_byte_offset: t.len() as u64,
+                });
+            }
+        }
+    }
+    (!blocks.is_empty()).then_some(blocks)
 }
 
 fn find_tool_card_mut<'a>(body: &'a mut HydratedBody, tool_call_id: &str) -> Option<&'a mut ToolCardData> {

@@ -445,6 +445,38 @@ mod tests {
             assert_eq!(store.entries()[0].estimated_rows, evicted_est_rows);
             assert_eq!(store.eviction_count(), evictions_after_first);
         }
+
+        assert!(store.entries()[0].body_ref.is_some());
+        store.jump_to_ratio(0.0, 12);
+        let (needed, _) = store.take_needed_rehydrations(12, 4);
+        assert!(needed.iter().any(|(_, id)| id == "e000"));
+        assert!(
+            !store
+                .take_needed_rehydrations(12, 4)
+                .0
+                .iter()
+                .any(|(_, id)| id == "e000")
+        );
+        store.apply_body_part(metis_tui_protocol::BodyPartResultPayload {
+            entry_id: "e000".into(),
+            block_id: None,
+            byte_offset: 0,
+            total_bytes: 28,
+            text: Some("Recovered body for entry 000".into()),
+            blob_id: None,
+            eof: true,
+            truncated: false,
+        });
+        assert!(!store.entries()[0].is_dehydrated());
+        let recovered_view = store.build_viewport(80, 12, &theme, false, ThinkingDisplayMode::Hidden);
+        let rendered_text: String = recovered_view
+            .rows
+            .iter()
+            .map(|r| r.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered_text.contains("Recovered body for entry 000"));
+        assert!(!rendered_text.contains("[e000 dehydrated"));
     }
 
     #[test]

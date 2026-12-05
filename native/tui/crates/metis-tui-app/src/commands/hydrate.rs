@@ -17,6 +17,7 @@ use super::{PendingControlOp, build_local_settings};
 pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) {
     let op = app.pending_ops.remove(&response.request_id);
     if !response.ok {
+        app.store.doc.fail_body_request(&response.request_id);
         let msg = response
             .error
             .map(|e| e.message)
