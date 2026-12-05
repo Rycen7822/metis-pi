@@ -270,6 +270,9 @@ impl UnixTty {
             if (fds[0].revents & libc::POLLNVAL) != 0 {
                 return Err(io::Error::from_raw_os_error(libc::EBADF));
             }
+            if (fds[0].revents & libc::POLLERR) != 0 {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
             return Ok(0);
         }
         let n = unsafe { libc::read(self.stdin_fd, buf.as_mut_ptr().cast(), buf.len()) };
@@ -279,6 +282,9 @@ impl UnixTty {
                 return Ok(0);
             }
             return Err(err);
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "stdin EOF"));
         }
         Ok(n as usize)
     }

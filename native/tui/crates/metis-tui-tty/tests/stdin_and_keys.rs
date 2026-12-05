@@ -378,3 +378,43 @@ fn matches_key_case_insensitive_modifiers_order_and_plus_key() {
     assert!(!matches_key("a", "ctrl+", legacy));
     assert!(!matches_key("a", "", legacy));
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_interruptible_read_distinguishes_wake_from_buffered_data_and_pipe_eof() {
+    use std::io::ErrorKind;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use metis_tui_tty::platform::unix::{UnixTty, WakePipe};
+
+    let mut fds = [-1i32; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let rx = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let tx = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    let wake = WakePipe::new().expect("wake pipe");
+
+    let mut tty = UnixTty::from_fds(rx.as_raw_fd(), rx.as_raw_fd());
+    let mut buf = [0u8; 32];
+
+    wake.wake();
+    let woken = tty
+        .read_bytes_interruptible(&mut buf, Some(wake.read_fd()), Some(Duration::from_millis(200)))
+        .expect("wake pipe should return Ok(0)");
+    assert_eq!(woken, 0);
+
+    let msg = b"abc";
+    assert_eq!(
+        unsafe { libc::write(tx.as_raw_fd(), msg.as_ptr().cast(), msg.len()) },
+        msg.len() as isize
+    );
+    drop(tx);
+
+    let read_n = tty
+        .read_bytes_interruptible(&mut buf, Some(wake.read_fd()), Some(Duration::from_millis(200)))
+        .expect("buffered bytes before EOF must still be read");
+    assert_eq!(&buf[..read_n], msg);
+
+    let eof_err = tty
+        .read_bytes_interruptible(&mut buf, Some(wake.read_fd()), Some(Duration::from_millis(200)))
+        .expect_err("closed pipe write-end must return UnexpectedEof");
+    assert_eq!(eof_err.kind(), ErrorKind::UnexpectedEof);
+}
