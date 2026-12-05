@@ -10,6 +10,7 @@ const ESC: char = '\x1b';
 const ESC_STR: &str = "\x1b";
 const BRACKETED_PASTE_START: &str = "\x1b[200~";
 const BRACKETED_PASTE_END: &str = "\x1b[201~";
+const MAX_RETAINED_SCRATCH_CAP: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StdinEvent {
@@ -219,8 +220,46 @@ fn scan_control_string(remaining: &str, allow_bel: bool, terminal_reply: bool) -
     ControlScan::Incomplete
 }
 
-fn extract_complete_sequences(buffer: &str) -> (Vec<String>, String) {
-    let mut sequences = Vec::new();
+fn emit_single_char_into(
+    ch: char,
+    pending_kitty_cp: &mut Option<u32>,
+    events: &mut Vec<StdinEvent>,
+) {
+    if Some(ch as u32) == *pending_kitty_cp {
+        *pending_kitty_cp = None;
+        return;
+    }
+    *pending_kitty_cp = None;
+    let mut s = String::with_capacity(ch.len_utf8());
+    s.push(ch);
+    events.push(StdinEvent::Data(s));
+}
+
+fn emit_data_sequence_into(
+    sequence: String,
+    pending_kitty_cp: &mut Option<u32>,
+    events: &mut Vec<StdinEvent>,
+) {
+    let mut chars = sequence.chars();
+    let single_cp = match (chars.next(), chars.next()) {
+        (Some(ch), None) => Some(ch as u32),
+        _ => None,
+    };
+    if let Some(cp) = single_cp
+        && Some(cp) == *pending_kitty_cp
+    {
+        *pending_kitty_cp = None;
+        return;
+    }
+    *pending_kitty_cp = parse_unmodified_kitty_printable_codepoint(&sequence);
+    events.push(StdinEvent::Data(sequence));
+}
+
+fn extract_complete_sequences_into(
+    buffer: &str,
+    pending_kitty_cp: &mut Option<u32>,
+    events: &mut Vec<StdinEvent>,
+) -> usize {
     let mut pos = 0usize;
 
     while pos < buffer.len() {
@@ -229,13 +268,13 @@ fn extract_complete_sequences(buffer: &str) -> (Vec<String>, String) {
 
         if bytes[0] != 0x1b {
             let ch = remaining.chars().next().expect("non-empty UTF-8 slice");
-            sequences.push(ch.to_string());
+            emit_single_char_into(ch, pending_kitty_cp, events);
             pos += ch.len_utf8();
             continue;
         }
 
         if remaining.len() == 1 {
-            return (sequences, remaining.to_string());
+            return pos;
         }
 
         match bytes[1] {
@@ -245,14 +284,18 @@ fn extract_complete_sequences(buffer: &str) -> (Vec<String>, String) {
                     let mut chars = remaining.char_indices();
                     if let Some((end, ch)) = chars.nth(5) {
                         let seq_len = end + ch.len_utf8();
-                        sequences.push(remaining[..seq_len].to_string());
+                        emit_data_sequence_into(
+                            remaining[..seq_len].to_string(),
+                            pending_kitty_cp,
+                            events,
+                        );
                         pos += seq_len;
                         continue;
                     }
-                    return (sequences, remaining.to_string());
+                    return pos;
                 }
                 if remaining.len() < 3 {
-                    return (sequences, remaining.to_string());
+                    return pos;
                 }
                 let mut found_end = None;
                 let mut i = 2usize;
@@ -274,10 +317,14 @@ fn extract_complete_sequences(buffer: &str) -> (Vec<String>, String) {
                     i += 1;
                 }
                 if let Some(seq_len) = found_end {
-                    sequences.push(remaining[..seq_len].to_string());
+                    emit_data_sequence_into(
+                        remaining[..seq_len].to_string(),
+                        pending_kitty_cp,
+                        events,
+                    );
                     pos += seq_len;
                 } else {
-                    return (sequences, remaining.to_string());
+                    return pos;
                 }
             }
             b']' | b'P' | b'_' => {
@@ -285,7 +332,11 @@ fn extract_complete_sequences(buffer: &str) -> (Vec<String>, String) {
                 let terminal_reply = has_recognized_terminal_reply_header(remaining);
                 match scan_control_string(remaining, allow_bel, terminal_reply) {
                     ControlScan::Complete(seq_len) => {
-                        sequences.push(remaining[..seq_len].to_string());
+                        emit_data_sequence_into(
+                            remaining[..seq_len].to_string(),
+                            pending_kitty_cp,
+                            events,
+                        );
                         pos += seq_len;
                     }
                     ControlScan::Cancelled(advance) => {
@@ -295,7 +346,7 @@ fn extract_complete_sequences(buffer: &str) -> (Vec<String>, String) {
                         pos += esc_offset;
                     }
                     ControlScan::Incomplete => {
-                        return (sequences, remaining.to_string());
+                        return pos;
                     }
                 }
             }
@@ -304,10 +355,14 @@ fn extract_complete_sequences(buffer: &str) -> (Vec<String>, String) {
                 let mut chars = remaining[2..].chars();
                 if let Some(ch) = chars.next() {
                     let seq_len = 2 + ch.len_utf8();
-                    sequences.push(remaining[..seq_len].to_string());
+                    emit_data_sequence_into(
+                        remaining[..seq_len].to_string(),
+                        pending_kitty_cp,
+                        events,
+                    );
                     pos += seq_len;
                 } else {
-                    return (sequences, remaining.to_string());
+                    return pos;
                 }
             }
             _ => {
@@ -320,26 +375,31 @@ fn extract_complete_sequences(buffer: &str) -> (Vec<String>, String) {
                 if candidate == "\x1b\x1b"
                     && matches!(bytes.get(seq_len), Some(b'[' | b']' | b'O' | b'P' | b'_'))
                 {
-                    sequences.push(ESC_STR.to_string());
+                    emit_data_sequence_into(ESC_STR.to_string(), pending_kitty_cp, events);
                     pos += 1;
                 } else {
-                    sequences.push(candidate.to_string());
+                    emit_data_sequence_into(candidate.to_string(), pending_kitty_cp, events);
                     pos += seq_len;
                 }
             }
         }
     }
 
-    (sequences, String::new())
+    pos
 }
 
-fn paste_tail_slice(text: &str) -> String {
-    let keep = BRACKETED_PASTE_END.len().saturating_sub(1);
-    let mut start = text.len().saturating_sub(keep);
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
+fn find_bracketed_paste_end(haystack: &str, scan_start: usize) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    let needle = BRACKETED_PASTE_END.as_bytes();
+    let mut offset = scan_start.min(bytes.len());
+    while let Some(rel) = memchr::memchr(0x1b, &bytes[offset..]) {
+        let pos = offset + rel;
+        if bytes[pos..].starts_with(needle) {
+            return Some(pos);
+        }
+        offset = pos + 1;
     }
-    text[start..].to_string()
+    None
 }
 
 /// Buffers raw terminal stdin chunks and emits complete escape sequences and bracketed pastes.
@@ -355,7 +415,8 @@ pub struct StdinBuffer {
     buffer_deadline: Option<Instant>,
     paste_mode: bool,
     paste_buffer: String,
-    paste_tail: String,
+    decode_scratch: String,
+    search_scratch: String,
     pending_kitty_printable_codepoint: Option<u32>,
 }
 
@@ -375,7 +436,8 @@ impl StdinBuffer {
             buffer_deadline: None,
             paste_mode: false,
             paste_buffer: String::new(),
-            paste_tail: String::new(),
+            decode_scratch: String::new(),
+            search_scratch: String::new(),
             pending_kitty_printable_codepoint: None,
         }
     }
@@ -420,17 +482,27 @@ impl StdinBuffer {
             && bytes[0] > 127
             && !(0xC2..=0xF4).contains(&bytes[0])
         {
-            let mut s = String::with_capacity(2);
-            s.push(ESC);
-            s.push((bytes[0] - 128) as char);
-            self.process_str_into(&s, now, &mut events);
+            let stack = [0x1b_u8, bytes[0] - 128];
+            let s = std::str::from_utf8(&stack).expect("valid ASCII meta sequence");
+            self.process_str_into(s, now, &mut events);
+            return events;
+        }
+
+        if self.utf8_pending.is_empty()
+            && let Ok(valid) = std::str::from_utf8(bytes)
+        {
+            self.utf8_deadline = None;
+            if !valid.is_empty() {
+                self.process_str_into(valid, now, &mut events);
+            }
             return events;
         }
 
         self.utf8_pending.extend_from_slice(bytes);
         self.utf8_deadline = None;
 
-        let mut decoded = String::new();
+        let mut decoded = std::mem::take(&mut self.decode_scratch);
+        decoded.clear();
         loop {
             match std::str::from_utf8(&self.utf8_pending) {
                 Ok(valid) => {
@@ -471,6 +543,10 @@ impl StdinBuffer {
         if !decoded.is_empty() {
             self.process_str_into(&decoded, now, &mut events);
         }
+        decoded.clear();
+        if decoded.capacity() <= MAX_RETAINED_SCRATCH_CAP {
+            self.decode_scratch = decoded;
+        }
         events
     }
 
@@ -488,51 +564,82 @@ impl StdinBuffer {
             return;
         }
 
-        self.buffer.push_str(data);
-
         if self.paste_mode {
-            let mut searched = String::with_capacity(self.paste_tail.len() + self.buffer.len());
-            searched.push_str(&self.paste_tail);
-            searched.push_str(&self.buffer);
-
-            let found = searched.find(BRACKETED_PASTE_END);
-            let end_index = found.map(|idx| self.paste_buffer.len() - self.paste_tail.len() + idx);
-
-            self.paste_buffer.push_str(&self.buffer);
-            self.paste_tail = paste_tail_slice(&searched);
-            self.buffer.clear();
-
-            if let Some(end_idx) = end_index {
+            let prev_len = self.paste_buffer.len();
+            self.paste_buffer.push_str(data);
+            let scan_start = prev_len.saturating_sub(BRACKETED_PASTE_END.len() - 1);
+            if let Some(end_idx) = find_bracketed_paste_end(&self.paste_buffer, scan_start) {
                 self.finish_paste_at(end_idx, now, events);
             }
             return;
         }
 
-        if let Some(start_idx) = self.buffer.find(BRACKETED_PASTE_START) {
-            if start_idx > 0 {
-                let before = self.buffer[..start_idx].to_string();
-                let (seqs, _rem) = extract_complete_sequences(&before);
-                for seq in seqs {
-                    self.emit_data_sequence(seq, events);
+        if self.buffer.is_empty() {
+            if let Some(start_idx) = data.find(BRACKETED_PASTE_START) {
+                if start_idx > 0 {
+                    extract_complete_sequences_into(
+                        &data[..start_idx],
+                        &mut self.pending_kitty_printable_codepoint,
+                        events,
+                    );
                 }
+                self.pending_kitty_printable_codepoint = None;
+                let after_start = &data[start_idx + BRACKETED_PASTE_START.len()..];
+                self.paste_mode = true;
+                self.paste_buffer.clear();
+                self.paste_buffer.push_str(after_start);
+                if let Some(end_idx) = find_bracketed_paste_end(&self.paste_buffer, 0) {
+                    self.finish_paste_at(end_idx, now, events);
+                }
+                return;
             }
-            self.pending_kitty_printable_codepoint = None;
-            let after_start = self.buffer[start_idx + BRACKETED_PASTE_START.len()..].to_string();
-            self.buffer.clear();
-            self.paste_mode = true;
-            self.paste_tail = paste_tail_slice(&after_start);
-            self.paste_buffer = after_start;
-
-            if let Some(end_idx) = self.paste_buffer.find(BRACKETED_PASTE_END) {
-                self.finish_paste_at(end_idx, now, events);
+            let consumed = extract_complete_sequences_into(
+                data,
+                &mut self.pending_kitty_printable_codepoint,
+                events,
+            );
+            if consumed < data.len() {
+                self.buffer.push_str(&data[consumed..]);
             }
-            return;
-        }
-
-        let (sequences, remainder) = extract_complete_sequences(&self.buffer);
-        self.buffer = remainder;
-        for seq in sequences {
-            self.emit_data_sequence(seq, events);
+        } else {
+            self.buffer.push_str(data);
+            if let Some(start_idx) = self.buffer.find(BRACKETED_PASTE_START) {
+                let mut buf = std::mem::take(&mut self.buffer);
+                if start_idx > 0 {
+                    extract_complete_sequences_into(
+                        &buf[..start_idx],
+                        &mut self.pending_kitty_printable_codepoint,
+                        events,
+                    );
+                }
+                self.pending_kitty_printable_codepoint = None;
+                let after_start = &buf[start_idx + BRACKETED_PASTE_START.len()..];
+                self.paste_mode = true;
+                self.paste_buffer.clear();
+                self.paste_buffer.push_str(after_start);
+                buf.clear();
+                if buf.capacity() <= MAX_RETAINED_SCRATCH_CAP {
+                    self.buffer = buf;
+                }
+                if let Some(end_idx) = find_bracketed_paste_end(&self.paste_buffer, 0) {
+                    self.finish_paste_at(end_idx, now, events);
+                }
+                return;
+            }
+            let mut buf = std::mem::take(&mut self.buffer);
+            let consumed = extract_complete_sequences_into(
+                &buf,
+                &mut self.pending_kitty_printable_codepoint,
+                events,
+            );
+            if consumed == buf.len() {
+                buf.clear();
+            } else if consumed > 0 {
+                buf.drain(..consumed);
+            }
+            if buf.capacity() <= MAX_RETAINED_SCRATCH_CAP || !buf.is_empty() {
+                self.buffer = buf;
+            }
         }
 
         if !self.buffer.is_empty() {
@@ -552,15 +659,25 @@ impl StdinBuffer {
     }
 
     fn finish_paste_at(&mut self, end_idx: usize, now: Instant, events: &mut Vec<StdinEvent>) {
-        let pasted = self.paste_buffer[..end_idx].to_string();
-        let remaining = self.paste_buffer[end_idx + BRACKETED_PASTE_END.len()..].to_string();
+        self.search_scratch.clear();
+        let rem_start = end_idx + BRACKETED_PASTE_END.len();
+        if rem_start < self.paste_buffer.len() {
+            self.search_scratch.push_str(&self.paste_buffer[rem_start..]);
+        }
+        let mut pasted = std::mem::take(&mut self.paste_buffer);
+        pasted.truncate(end_idx);
         self.paste_mode = false;
-        self.paste_buffer.clear();
-        self.paste_tail.clear();
         self.pending_kitty_printable_codepoint = None;
         events.push(StdinEvent::Paste(pasted));
-        if !remaining.is_empty() {
+        if !self.search_scratch.is_empty() {
+            let mut remaining = std::mem::take(&mut self.search_scratch);
             self.process_str_into(&remaining, now, events);
+            remaining.clear();
+            if remaining.capacity() <= MAX_RETAINED_SCRATCH_CAP
+                && self.search_scratch.capacity() < remaining.capacity()
+            {
+                self.search_scratch = remaining;
+            }
         }
     }
 
@@ -626,23 +743,12 @@ impl StdinBuffer {
         self.buffer_deadline = None;
         self.paste_mode = false;
         self.paste_buffer.clear();
-        self.paste_tail.clear();
+        self.decode_scratch.clear();
+        self.search_scratch.clear();
         self.pending_kitty_printable_codepoint = None;
     }
 
     fn emit_data_sequence(&mut self, sequence: String, events: &mut Vec<StdinEvent>) {
-        let mut chars = sequence.chars();
-        let single_cp = match (chars.next(), chars.next()) {
-            (Some(ch), None) => Some(ch as u32),
-            _ => None,
-        };
-        if let Some(cp) = single_cp
-            && Some(cp) == self.pending_kitty_printable_codepoint
-        {
-            self.pending_kitty_printable_codepoint = None;
-            return;
-        }
-        self.pending_kitty_printable_codepoint = parse_unmodified_kitty_printable_codepoint(&sequence);
-        events.push(StdinEvent::Data(sequence));
+        emit_data_sequence_into(sequence, &mut self.pending_kitty_printable_codepoint, events);
     }
 }

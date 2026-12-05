@@ -288,4 +288,63 @@ mod tests {
         assert!(seen.contains("entry.link"));
         assert!(seen.contains("reset_required"));
     }
+
+    #[test]
+    fn wire_envelope_deserializes_type_first_payload_first_omitted_and_unknown_fields() {
+        let type_first = concat!(
+            r#"{"v":1,"lane":"data","seq":9,"id":null,"extra":{"nested":[1,2]},"type":"block.delta","#,
+            r#""payload":{"runId":"r","liveId":"l","partId":"p","blockKind":"text","offset":0,"delta":"hi"}}"#,
+        )
+        .as_bytes();
+        let payload_first = concat!(
+            r#"{"payload":{"runId":"r","liveId":"l","partId":"p","blockKind":"text","offset":0,"delta":"hi"},"#,
+            r#""v":1,"id":null,"lane":"data","type":"block.delta","seq":9}"#,
+        )
+        .as_bytes();
+        let a = decode_json_line(type_first, 4096).expect("type-first");
+        let b = decode_json_line(payload_first, 4096).expect("payload-first");
+        assert_eq!(a, b);
+        assert_eq!(a.seq, Some(9));
+        assert_eq!(a.id, None);
+
+        let unknown_payload_first = br#"{"payload":{"k":7},"type":"future.msg","v":1,"lane":"control"}"#;
+        let u = decode_json_line(unknown_payload_first, 4096).expect("unknown payload-first");
+        assert_eq!(
+            u.message,
+            Message::Unknown { msg_type: "future.msg".into(), payload: json!({"k": 7}) }
+        );
+
+        let omitted_payload = br#"{"v":1,"lane":"control","type":"host.shutdown"}"#;
+        let s = decode_json_line(omitted_payload, 4096).expect("omitted payload");
+        assert_eq!(s.message, Message::HostShutdown(HostShutdownPayload { reason: None }));
+
+        let dup_type = br#"{"v":1,"lane":"control","type":"host.shutdown","type":"host.shutdown","payload":{}}"#;
+        assert!(matches!(decode_json_line(dup_type, 4096), Err(FrameError::InvalidJson(_))));
+
+        let dup_payload = br#"{"v":1,"lane":"control","type":"host.shutdown","payload":{},"payload":{}}"#;
+        assert!(matches!(decode_json_line(dup_payload, 4096), Err(FrameError::InvalidJson(_))));
+
+        let null_payload = br#"{"v":1,"lane":"control","type":"host.shutdown","payload":null}"#;
+        assert!(matches!(decode_json_line(null_payload, 4096), Err(FrameError::InvalidJson(_))));
+
+        let mut decoder = WireDecoder::new(128 * 1024, 1024);
+        let big_delta = "x".repeat(80 * 1024);
+        let big_line = format!(
+            concat!(
+                r#"{{"v":1,"lane":"data","type":"block.delta","payload":"#,
+                r#"{{"runId":"r","liveId":"l","partId":"p","blockKind":"text","offset":0,"delta":"{}"}}}}"#,
+                "\n",
+            ),
+            big_delta
+        );
+        let mid = big_line.len() / 2;
+        assert!(decoder.push(&big_line.as_bytes()[..mid]).expect("first half").is_empty());
+        let out = decoder.push(&big_line.as_bytes()[mid..]).expect("second half");
+        assert_eq!(out.len(), 1);
+        assert_eq!(decoder.buffered_len(), 0);
+        let small = decoder.push(omitted_payload).expect("partial small");
+        assert!(small.is_empty());
+        let done = decoder.push(b"\n").expect("finish small");
+        assert_eq!(done.len(), 1);
+    }
 }

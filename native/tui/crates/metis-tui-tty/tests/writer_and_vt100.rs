@@ -705,3 +705,61 @@ fn unix_real_pty_termios_winsize_write_read_and_drain() {
     assert_eq!(restored.c_cflag, initial.c_cflag);
     assert_eq!(restored.c_lflag, initial.c_lflag);
 }
+
+#[test]
+fn replace_control_characters_borrows_clean_strings_and_owns_dirty_strings() {
+    use std::borrow::Cow;
+    use metis_tui_tty::writer::replace_control_characters;
+
+    let clean_ascii = "hello world 123 !@#";
+    assert!(matches!(replace_control_characters(clean_ascii), Cow::Borrowed(s) if s == clean_ascii));
+
+    let clean_utf8 = "你好世界 🎉 café — naïve";
+    assert!(matches!(replace_control_characters(clean_utf8), Cow::Borrowed(s) if s == clean_utf8));
+
+    let dirty_c0 = replace_control_characters("a\x07\x1bb");
+    assert!(matches!(dirty_c0, Cow::Owned(_)));
+    assert_eq!(dirty_c0.as_ref(), "a b");
+
+    let dirty_del = replace_control_characters("a\x7fb");
+    assert_eq!(dirty_del.as_ref(), "a b");
+
+    let dirty_c1 = replace_control_characters("a\u{0080}\u{009B}b");
+    assert_eq!(dirty_c1.as_ref(), "a b");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_interruptible_read_wakes_on_wake_pipe_and_sigwinch() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use metis_tui_tty::platform::unix::{
+        UnixTty, WakePipe, install_sigwinch_handler, refresh_terminal_dimensions, take_resize_pending,
+    };
+
+    let (rx, _tx) = UnixStream::pair().expect("pair");
+    let wake = Arc::new(WakePipe::new().expect("wake pipe"));
+    let wake_bg = Arc::clone(&wake);
+
+    let mut tty = UnixTty::from_fds(rx.as_raw_fd(), rx.as_raw_fd());
+    let mut buf = [0u8; 32];
+    let join = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        wake_bg.wake();
+    });
+    let n = tty
+        .read_bytes_interruptible(&mut buf, Some(wake.read_fd()), Some(Duration::from_secs(2)))
+        .expect("wake pipe interrupt");
+    assert_eq!(n, 0);
+    join.join().expect("join wake thread");
+
+    install_sigwinch_handler().expect("install sigwinch");
+    let _ = take_resize_pending();
+    refresh_terminal_dimensions();
+    let n_sig = tty
+        .read_bytes_interruptible(&mut buf, Some(wake.read_fd()), Some(Duration::from_millis(200)))
+        .expect("sigwinch interrupt");
+    assert_eq!(n_sig, 0);
+    assert!(take_resize_pending());
+}

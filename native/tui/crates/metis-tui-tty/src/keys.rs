@@ -612,66 +612,93 @@ fn legacy_sequence_key_id(data: &str) -> Option<&'static str> {
     LEGACY_KEYS.iter().find_map(|&(seq, _, _, id)| (seq == data).then_some(id))
 }
 
-fn nav_or_fn_key(key: &str) -> Option<KittyKey> {
-    Some(match key {
-        "insert" => KittyKey::Insert,
-        "delete" => KittyKey::Delete,
-        "home" => KittyKey::Home,
-        "end" => KittyKey::End,
-        "pageup" => KittyKey::PageUp,
-        "pagedown" => KittyKey::PageDown,
-        "up" => KittyKey::Up,
-        "down" => KittyKey::Down,
-        "left" => KittyKey::Left,
-        "right" => KittyKey::Right,
-        "f1" => KittyKey::F(1),
-        "f2" => KittyKey::F(2),
-        "f3" => KittyKey::F(3),
-        "f4" => KittyKey::F(4),
-        "f5" => KittyKey::F(5),
-        "f6" => KittyKey::F(6),
-        "f7" => KittyKey::F(7),
-        "f8" => KittyKey::F(8),
-        "f9" => KittyKey::F(9),
-        "f10" => KittyKey::F(10),
-        "f11" => KittyKey::F(11),
-        "f12" => KittyKey::F(12),
-        _ => return None,
-    })
+fn nav_or_fn_key(key: &str) -> Option<(KittyKey, &'static str)> {
+    if key.eq_ignore_ascii_case("insert") {
+        Some((KittyKey::Insert, "insert"))
+    } else if key.eq_ignore_ascii_case("delete") {
+        Some((KittyKey::Delete, "delete"))
+    } else if key.eq_ignore_ascii_case("home") {
+        Some((KittyKey::Home, "home"))
+    } else if key.eq_ignore_ascii_case("end") {
+        Some((KittyKey::End, "end"))
+    } else if key.eq_ignore_ascii_case("pageup") {
+        Some((KittyKey::PageUp, "pageup"))
+    } else if key.eq_ignore_ascii_case("pagedown") {
+        Some((KittyKey::PageDown, "pagedown"))
+    } else if key.eq_ignore_ascii_case("up") {
+        Some((KittyKey::Up, "up"))
+    } else if key.eq_ignore_ascii_case("down") {
+        Some((KittyKey::Down, "down"))
+    } else if key.eq_ignore_ascii_case("left") {
+        Some((KittyKey::Left, "left"))
+    } else if key.eq_ignore_ascii_case("right") {
+        Some((KittyKey::Right, "right"))
+    } else if let Some(rest) = key
+        .as_bytes()
+        .strip_prefix(b"f")
+        .or_else(|| key.as_bytes().strip_prefix(b"F"))
+    {
+        match rest {
+            b"1" => Some((KittyKey::F(1), "f1")),
+            b"2" => Some((KittyKey::F(2), "f2")),
+            b"3" => Some((KittyKey::F(3), "f3")),
+            b"4" => Some((KittyKey::F(4), "f4")),
+            b"5" => Some((KittyKey::F(5), "f5")),
+            b"6" => Some((KittyKey::F(6), "f6")),
+            b"7" => Some((KittyKey::F(7), "f7")),
+            b"8" => Some((KittyKey::F(8), "f8")),
+            b"9" => Some((KittyKey::F(9), "f9")),
+            b"10" => Some((KittyKey::F(10), "f10")),
+            b"11" => Some((KittyKey::F(11), "f11")),
+            b"12" => Some((KittyKey::F(12), "f12")),
+            _ => None,
+        }
+    } else {
+        None
+    }
 }
 
-struct ParsedKeyId {
-    key: String,
+struct ParsedKeyId<'a> {
+    key: &'a str,
     modifier: u32,
 }
 
-fn parse_key_id(key_id: &str) -> Option<ParsedKeyId> {
-    let lower = key_id.to_ascii_lowercase();
-    let mut rest = lower.as_str();
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &[u8]) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    if bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn parse_key_id(key_id: &str) -> Option<ParsedKeyId<'_>> {
+    let mut rest = key_id;
     let mut modifier = 0u32;
     loop {
-        let matched = [
-            ("shift+", MOD_SHIFT),
-            ("alt+", MOD_ALT),
-            ("ctrl+", MOD_CTRL),
-            ("super+", MOD_SUPER),
-        ]
-        .into_iter()
-        .find(|(prefix, _)| rest.starts_with(prefix));
+        let next = if let Some(tail) = strip_prefix_ignore_ascii_case(rest, b"shift+") {
+            Some((tail, MOD_SHIFT))
+        } else if let Some(tail) = strip_prefix_ignore_ascii_case(rest, b"alt+") {
+            Some((tail, MOD_ALT))
+        } else if let Some(tail) = strip_prefix_ignore_ascii_case(rest, b"ctrl+") {
+            Some((tail, MOD_CTRL))
+        } else {
+            strip_prefix_ignore_ascii_case(rest, b"super+").map(|tail| (tail, MOD_SUPER))
+        };
 
-        let Some((prefix, bit)) = matched else {
+        let Some((tail, bit)) = next else {
             break;
         };
         if (modifier & bit) != 0 {
             return None;
         }
         modifier |= bit;
-        rest = &rest[prefix.len()..];
+        rest = tail;
     }
     if rest.is_empty() || (rest.contains('+') && rest != "+") {
         return None;
     }
-    Some(ParsedKeyId { key: rest.to_string(), modifier })
+    Some(ParsedKeyId { key: rest, modifier })
 }
 
 /// Match raw terminal input against a key identifier (e.g. `"ctrl+c"`, `"shift+enter"`, `"ctrl++"`).
@@ -680,111 +707,112 @@ pub fn matches_key(data: &str, key_id: &str, ctx: KeyContext) -> bool {
         return false;
     };
 
-    match key.as_str() {
-        "escape" | "esc" => {
-            modifier == 0
-                && (data == "\x1b"
-                    || matches_kitty(data, KittyKey::Codepoint(CP_ESCAPE), 0)
-                    || matches_modify_other_keys(data, CP_ESCAPE, 0))
-        }
-        "space" => {
-            if (!ctx.kitty_active
-                && ((modifier == MOD_CTRL && data == "\x00") || (modifier == MOD_ALT && data == "\x1b ")))
-                || (modifier == 0 && data == " ")
-            {
-                return true;
-            }
-            matches_kitty(data, KittyKey::Codepoint(CP_SPACE), modifier)
-                || matches_modify_other_keys(data, CP_SPACE, modifier)
-        }
-        "tab" => {
-            if (modifier == MOD_SHIFT && data == "\x1b[Z") || (modifier == 0 && data == "\t") {
-                return true;
-            }
-            matches_kitty(data, KittyKey::Codepoint(CP_TAB), modifier)
-                || (modifier != 0 && matches_modify_other_keys(data, CP_TAB, modifier))
-        }
-        "enter" | "return" => {
-            if (modifier == MOD_SHIFT && ctx.kitty_active && matches!(data, "\x1b\r" | "\n"))
-                || (modifier == MOD_ALT && !ctx.kitty_active && data == "\x1b\r")
-                || (modifier == 0
-                    && (data == "\r" || (!ctx.kitty_active && data == "\n") || data == "\x1bOM"))
-            {
-                return true;
-            }
-            matches_kitty(data, KittyKey::Codepoint(CP_ENTER), modifier)
-                || matches_kitty(data, KittyKey::Codepoint(CP_KP_ENTER), modifier)
-                || (modifier != 0 && matches_modify_other_keys(data, CP_ENTER, modifier))
-        }
-        "backspace" => {
-            if (modifier == MOD_ALT && matches!(data, "\x1b\x7f" | "\x1b\x08"))
-                || (matches!(modifier, 0 | MOD_CTRL) && matches_raw_backspace(data, modifier, ctx))
-            {
-                return true;
-            }
-            matches_kitty(data, KittyKey::Codepoint(CP_BACKSPACE), modifier)
-                || matches_modify_other_keys(data, CP_BACKSPACE, modifier)
-        }
-        "clear" => matches_legacy_key(data, "clear", modifier),
-        k if nav_or_fn_key(k).is_some() => {
-            let kitty_key = nav_or_fn_key(k).unwrap();
-            let extra_alt = !ctx.kitty_active
-                && modifier == MOD_ALT
-                && ((k == "left" && data == "\x1bB") || (k == "right" && data == "\x1bF"));
-            extra_alt || matches_legacy_key(data, k, modifier) || matches_kitty(data, kitty_key, modifier)
-        }
-        single => {
-            let mut chars = single.chars();
-            let (Some(ch), None) = (chars.next(), chars.next()) else {
-                return false;
-            };
-            let is_letter = ch.is_ascii_lowercase();
-            let is_digit = ch.is_ascii_digit();
-            let is_sym = is_symbol_char(ch);
-            if !(is_letter || is_digit || is_sym) {
-                return false;
-            }
-            let cp = ch as u32;
-            let raw_ctrl = raw_ctrl_char(ch);
-
-            if modifier == (MOD_CTRL | MOD_ALT)
-                && !ctx.kitty_active
-                && let Some(rc) = raw_ctrl
-                && data.len() == 2
-                && data.as_bytes()[0] == 0x1b
-                && data.as_bytes()[1] == rc as u8
-            {
-                return true;
-            }
-            if modifier == MOD_ALT
-                && !ctx.kitty_active
-                && data.len() == 2
-                && data.as_bytes()[0] == 0x1b
-                && data.as_bytes()[1] == ch as u8
-            {
-                return true;
-            }
-            if modifier == MOD_CTRL
-                && let Some(rc) = raw_ctrl
-                && data.len() == 1
-                && data.as_bytes()[0] == rc as u8
-            {
-                return true;
-            }
-            if modifier == MOD_SHIFT
-                && is_letter
-                && data.len() == 1
-                && data.as_bytes()[0] == ch.to_ascii_uppercase() as u8
-            {
-                return true;
-            }
-            if modifier == 0 && data == single {
-                return true;
-            }
-            matches_kitty(data, KittyKey::Codepoint(cp), modifier)
-                || matches_printable_modify_other_keys(data, cp, modifier)
-        }
+    if key.eq_ignore_ascii_case("escape") || key.eq_ignore_ascii_case("esc") {
+        return modifier == 0
+            && (data == "\x1b"
+                || matches_kitty(data, KittyKey::Codepoint(CP_ESCAPE), 0)
+                || matches_modify_other_keys(data, CP_ESCAPE, 0));
     }
+    if key.eq_ignore_ascii_case("space") {
+        if (!ctx.kitty_active
+            && ((modifier == MOD_CTRL && data == "\x00") || (modifier == MOD_ALT && data == "\x1b ")))
+            || (modifier == 0 && data == " ")
+        {
+            return true;
+        }
+        return matches_kitty(data, KittyKey::Codepoint(CP_SPACE), modifier)
+            || matches_modify_other_keys(data, CP_SPACE, modifier);
+    }
+    if key.eq_ignore_ascii_case("tab") {
+        if (modifier == MOD_SHIFT && data == "\x1b[Z") || (modifier == 0 && data == "\t") {
+            return true;
+        }
+        return matches_kitty(data, KittyKey::Codepoint(CP_TAB), modifier)
+            || (modifier != 0 && matches_modify_other_keys(data, CP_TAB, modifier));
+    }
+    if key.eq_ignore_ascii_case("enter") || key.eq_ignore_ascii_case("return") {
+        if (modifier == MOD_SHIFT && ctx.kitty_active && matches!(data, "\x1b\r" | "\n"))
+            || (modifier == MOD_ALT && !ctx.kitty_active && data == "\x1b\r")
+            || (modifier == 0
+                && (data == "\r" || (!ctx.kitty_active && data == "\n") || data == "\x1bOM"))
+        {
+            return true;
+        }
+        return matches_kitty(data, KittyKey::Codepoint(CP_ENTER), modifier)
+            || matches_kitty(data, KittyKey::Codepoint(CP_KP_ENTER), modifier)
+            || (modifier != 0 && matches_modify_other_keys(data, CP_ENTER, modifier));
+    }
+    if key.eq_ignore_ascii_case("backspace") {
+        if (modifier == MOD_ALT && matches!(data, "\x1b\x7f" | "\x1b\x08"))
+            || (matches!(modifier, 0 | MOD_CTRL) && matches_raw_backspace(data, modifier, ctx))
+        {
+            return true;
+        }
+        return matches_kitty(data, KittyKey::Codepoint(CP_BACKSPACE), modifier)
+            || matches_modify_other_keys(data, CP_BACKSPACE, modifier);
+    }
+    if key.eq_ignore_ascii_case("clear") {
+        return matches_legacy_key(data, "clear", modifier);
+    }
+    if let Some((kitty_key, canonical)) = nav_or_fn_key(key) {
+        let extra_alt = !ctx.kitty_active
+            && modifier == MOD_ALT
+            && ((canonical == "left" && data == "\x1bB") || (canonical == "right" && data == "\x1bF"));
+        return extra_alt
+            || matches_legacy_key(data, canonical, modifier)
+            || matches_kitty(data, kitty_key, modifier);
+    }
+
+    let mut chars = key.chars();
+    let (Some(raw_ch), None) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    let ch = raw_ch.to_ascii_lowercase();
+    let is_letter = ch.is_ascii_lowercase();
+    let is_digit = ch.is_ascii_digit();
+    let is_sym = is_symbol_char(ch);
+    if !(is_letter || is_digit || is_sym) {
+        return false;
+    }
+    let cp = ch as u32;
+    let raw_ctrl = raw_ctrl_char(ch);
+
+    if modifier == (MOD_CTRL | MOD_ALT)
+        && !ctx.kitty_active
+        && let Some(rc) = raw_ctrl
+        && data.len() == 2
+        && data.as_bytes()[0] == 0x1b
+        && data.as_bytes()[1] == rc as u8
+    {
+        return true;
+    }
+    if modifier == MOD_ALT
+        && !ctx.kitty_active
+        && data.len() == 2
+        && data.as_bytes()[0] == 0x1b
+        && data.as_bytes()[1] == ch as u8
+    {
+        return true;
+    }
+    if modifier == MOD_CTRL
+        && let Some(rc) = raw_ctrl
+        && data.len() == 1
+        && data.as_bytes()[0] == rc as u8
+    {
+        return true;
+    }
+    if modifier == MOD_SHIFT
+        && is_letter
+        && data.len() == 1
+        && data.as_bytes()[0] == ch.to_ascii_uppercase() as u8
+    {
+        return true;
+    }
+    if modifier == 0 && data.len() == 1 && data.as_bytes()[0] == ch as u8 {
+        return true;
+    }
+    matches_kitty(data, KittyKey::Codepoint(cp), modifier)
+        || matches_printable_modify_other_keys(data, cp, modifier)
 }
 
 fn format_key_name_with_modifiers(key_name: &str, modifier: u32) -> Option<String> {

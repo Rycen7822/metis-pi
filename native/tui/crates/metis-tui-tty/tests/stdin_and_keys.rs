@@ -357,3 +357,24 @@ fn keys_rejects_out_of_range_codepoints_without_negative_sentinel_wraparound() {
         assert!(!matches_key(seq, "up", legacy), "{seq:?} must never masquerade as up");
     }
 }
+
+#[test]
+fn matches_key_case_insensitive_modifiers_order_and_plus_key() {
+    let kitty = KeyContext::new(true, false);
+    let legacy = KeyContext::new(false, false);
+
+    assert!(matches_key("\x1b[112;6u", "CTRL+SHIFT+P", kitty));
+    assert!(matches_key("\x1b[112;6u", "Shift+Ctrl+p", kitty));
+    assert!(matches_key("\x1b[5~", "pageUp", legacy));
+    assert!(matches_key("\x1b[5~", "PAGEUP", legacy));
+    assert!(matches_key("\x1b[6~", "PageDown", legacy));
+    assert!(matches_key("\x1b[15~", "F5", legacy));
+    assert!(matches_key("\x1b[61:43;6u", "Ctrl++", kitty));
+    assert!(matches_key("A", "Shift+A", legacy));
+    assert!(matches_key("\x1ba", "ALT+A", legacy));
+    assert!(matches_key("a", "A", legacy));
+    assert!(!matches_key("A", "A", legacy));
+    assert!(!matches_key("\x1b[97;5u", "ctrl+ctrl+a", kitty));
+    assert!(!matches_key("a", "ctrl+", legacy));
+    assert!(!matches_key("a", "", legacy));
+}

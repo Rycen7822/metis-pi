@@ -1,5 +1,7 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::io;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -143,9 +145,38 @@ pub fn format_move_by(lines: i32) -> String {
     }
 }
 
+fn has_control_byte(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b <= 0x1F || b == 0x7F {
+                return true;
+            }
+            i += 1;
+        } else if b == 0xC2 {
+            if i + 1 < bytes.len() && bytes[i + 1] <= 0x9F {
+                return true;
+            }
+            i += 2;
+        } else if b < 0xE0 {
+            i += 2;
+        } else if b < 0xF0 {
+            i += 3;
+        } else {
+            i += 4;
+        }
+    }
+    false
+}
+
 /// Replace each contiguous run of C0 (`0x00..=0x1F`) and DEL/C1 (`0x7F..=0x9F`) control characters
 /// with a single ASCII space.
-pub fn replace_control_characters(input: &str) -> String {
+pub fn replace_control_characters(input: &str) -> Cow<'_, str> {
+    if !has_control_byte(input) {
+        return Cow::Borrowed(input);
+    }
     let mut out = String::with_capacity(input.len());
     let mut in_ctrl = false;
     for ch in input.chars() {
@@ -160,7 +191,7 @@ pub fn replace_control_characters(input: &str) -> String {
             out.push(ch);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Format an OSC 0 window title sequence with C0/C1 control characters sanitized.
@@ -493,11 +524,23 @@ pub fn split_conpty_chunks_with_cap(data: &[u8], max_chunk_bytes: usize) -> ConP
     ConPtyChunks { remaining: data, max_chunk_bytes: cap }
 }
 
+const MAX_FRAME_SCRATCH_CAPACITY: usize = 256 * 1024;
+
+#[derive(Debug, Default)]
+struct FrameScratch(Mutex<Vec<u8>>);
+
+impl Clone for FrameScratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TerminalWriter {
     sync_policy: SyncOutputPolicy,
     max_chunk_bytes: usize,
     tmux_renew_interval: Duration,
+    frame_scratch: FrameScratch,
 }
 
 impl Default for TerminalWriter {
@@ -512,6 +555,7 @@ impl TerminalWriter {
             sync_policy,
             max_chunk_bytes: MAX_CONPTY_WRITE_CHUNK_BYTES,
             tmux_renew_interval: TMUX_SYNC_RENEWAL_INTERVAL,
+            frame_scratch: FrameScratch::default(),
         }
     }
 
@@ -556,7 +600,22 @@ impl TerminalWriter {
         let begin = BEGIN_SYNCHRONIZED_OUTPUT.as_bytes();
         let end = END_SYNCHRONIZED_OUTPUT.as_bytes();
         if begin.len() + frame.len() + end.len() <= self.max_chunk_bytes {
-            let mut combined = Vec::with_capacity(begin.len() + frame.len() + end.len());
+            let total = begin.len() + frame.len() + end.len();
+            if let Ok(mut scratch) = self.frame_scratch.0.try_lock() {
+                scratch.clear();
+                scratch.reserve(total);
+                scratch.extend_from_slice(begin);
+                scratch.extend_from_slice(frame);
+                scratch.extend_from_slice(end);
+                let res = sink(&scratch);
+                if scratch.capacity() > MAX_FRAME_SCRATCH_CAPACITY {
+                    *scratch = Vec::new();
+                } else {
+                    scratch.clear();
+                }
+                return res;
+            }
+            let mut combined = Vec::with_capacity(total);
             combined.extend_from_slice(begin);
             combined.extend_from_slice(frame);
             combined.extend_from_slice(end);

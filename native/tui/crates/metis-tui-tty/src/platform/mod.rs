@@ -7,6 +7,8 @@ use std::time::Duration;
 
 #[cfg(unix)]
 pub mod unix;
+#[cfg(unix)]
+pub use unix::{WakePipe, sigwinch_wake_fd};
 #[cfg(windows)]
 pub mod windows;
 

@@ -1,6 +1,7 @@
 use std::ffi::c_void;
 use std::io;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{TerminalSize, TtyBackend, env_fallback_size};
@@ -129,10 +130,18 @@ struct SavedWindowsConsole {
 }
 
 static EMERGENCY_STATE: Mutex<Option<SavedWindowsConsole>> = Mutex::new(None);
+static UTF8_CODE_PAGES_ENSURED: AtomicBool = AtomicBool::new(false);
+
+pub fn reset_utf8_code_pages_cache() {
+    UTF8_CODE_PAGES_ENSURED.store(false, Ordering::Release);
+}
 
 /// Re-assert UTF-8 console code pages (CP 65001) before writing so child processes cannot cause
 /// OEM mojibake. A reading of 0 indicates no attached console and is left unchanged.
 pub fn ensure_utf8_code_pages() {
+    if UTF8_CODE_PAGES_ENSURED.load(Ordering::Acquire) {
+        return;
+    }
     // SAFETY: plain Win32 console code-page queries/setters without pointers.
     unsafe {
         let out_cp = GetConsoleOutputCP();
@@ -143,14 +152,17 @@ pub fn ensure_utf8_code_pages() {
         if in_cp != 0 && in_cp != CP_UTF8 {
             let _ = SetConsoleCP(CP_UTF8);
         }
+        if out_cp != 0 || in_cp != 0 {
+            UTF8_CODE_PAGES_ENSURED.store(true, Ordering::Release);
+        }
     }
 }
 
 pub(crate) fn write_all_console(handle: Handle, data: &[u8]) -> io::Result<()> {
+    ensure_utf8_code_pages();
     for chunk in crate::writer::split_conpty_chunks(data) {
         let mut offset = 0usize;
         while offset < chunk.len() {
-            ensure_utf8_code_pages();
             let slice = &chunk[offset..];
             let mut written = 0u32;
             // SAFETY: `handle` is a valid console handle, `slice` is initialized, synchronous call.
@@ -199,6 +211,7 @@ pub(crate) fn emergency_restore_raw(teardown_seq: &[u8]) {
                 let _ = SetConsoleOutputCP(s.out_cp);
             }
         }
+        reset_utf8_code_pages_cache();
     }
 }
 
@@ -276,6 +289,7 @@ impl TtyBackend for WindowsTty {
                 return Err(err);
             }
         }
+        reset_utf8_code_pages_cache();
         ensure_utf8_code_pages();
 
         let saved = SavedWindowsConsole {
@@ -316,6 +330,7 @@ impl TtyBackend for WindowsTty {
                 let _ = SetConsoleOutputCP(s.out_cp);
             }
         }
+        reset_utf8_code_pages_cache();
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),

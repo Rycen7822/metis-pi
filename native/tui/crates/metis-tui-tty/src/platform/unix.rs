@@ -1,14 +1,90 @@
 use std::io;
 use std::mem::MaybeUninit;
-use std::os::fd::RawFd;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Duration;
 
 use super::{TerminalSize, TtyBackend, env_fallback_size};
 
 static RESIZE_PENDING: AtomicBool = AtomicBool::new(false);
 static JOB_RESUMED: AtomicBool = AtomicBool::new(false);
+
+struct SigwinchPipe {
+    read: UnixStream,
+    _write: UnixStream,
+}
+
+static SIGWINCH_PIPE: OnceLock<Option<SigwinchPipe>> = OnceLock::new();
+static SIGWINCH_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+fn ensure_sigwinch_pipe() -> Option<RawFd> {
+    SIGWINCH_PIPE
+        .get_or_init(|| {
+            let (read, write) = UnixStream::pair().ok()?;
+            read.set_nonblocking(true).ok()?;
+            write.set_nonblocking(true).ok()?;
+            SIGWINCH_WRITE_FD.store(write.as_raw_fd(), Ordering::Release);
+            Some(SigwinchPipe { read, _write: write })
+        })
+        .as_ref()
+        .map(|p| p.read.as_raw_fd())
+}
+
+pub fn sigwinch_wake_fd() -> Option<RawFd> {
+    ensure_sigwinch_pipe()
+}
+
+pub struct WakePipe {
+    read: UnixStream,
+    write: UnixStream,
+}
+
+impl WakePipe {
+    pub fn new() -> io::Result<Self> {
+        let (read, write) = UnixStream::pair()?;
+        read.set_nonblocking(true)?;
+        write.set_nonblocking(true)?;
+        Ok(Self { read, write })
+    }
+
+    pub fn read_fd(&self) -> RawFd {
+        self.read.as_raw_fd()
+    }
+
+    pub fn wake(&self) {
+        let mut w = &self.write;
+        let _ = io::Write::write(&mut w, &[1u8]);
+    }
+
+    pub fn drain(&self) {
+        let mut r = &self.read;
+        let mut buf = [0u8; 64];
+        loop {
+            match io::Read::read(&mut r, &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+fn drain_fd_nonblocking(fd: RawFd) {
+    let mut discard = [0u8; 64];
+    loop {
+        let n = unsafe { libc::read(fd, discard.as_mut_ptr().cast(), discard.len()) };
+        if n > 0 {
+            continue;
+        }
+        if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break;
+    }
+}
 
 #[derive(Clone, Copy)]
 struct SavedUnixTty {
@@ -21,6 +97,13 @@ static EMERGENCY_STATE: Mutex<Option<SavedUnixTty>> = Mutex::new(None);
 
 extern "C" fn handle_sigwinch(_sig: libc::c_int) {
     RESIZE_PENDING.store(true, Ordering::Release);
+    let fd = SIGWINCH_WRITE_FD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let byte = [1u8; 1];
+        unsafe {
+            let _ = libc::write(fd, byte.as_ptr().cast(), 1);
+        }
+    }
 }
 
 extern "C" fn handle_sigcont(_sig: libc::c_int) {
@@ -29,6 +112,7 @@ extern "C" fn handle_sigcont(_sig: libc::c_int) {
 
 /// Install the `SIGWINCH` signal handler so [`take_resize_pending`] reports terminal resizes.
 pub fn install_sigwinch_handler() -> io::Result<()> {
+    let _ = ensure_sigwinch_pipe();
     // SAFETY: `sigaction` is zero-initialized before populating valid handler fields.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     action.sa_sigaction = handle_sigwinch as *const () as usize;
@@ -124,6 +208,79 @@ impl UnixTty {
 
     pub fn stdout_fd(&self) -> RawFd {
         self.stdout_fd
+    }
+
+    pub fn read_bytes_interruptible(
+        &mut self,
+        buf: &mut [u8],
+        extra_wake_fd: Option<RawFd>,
+        timeout: Option<Duration>,
+    ) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let timeout_ms = match timeout {
+            Some(d) => d.as_millis().min(i32::MAX as u128) as libc::c_int,
+            None => -1,
+        };
+        let mut fds = [
+            libc::pollfd { fd: self.stdin_fd, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 },
+            libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 },
+        ];
+        let mut nfds = 1usize;
+        let sig_idx = if let Some(sig_fd) = ensure_sigwinch_pipe() {
+            let idx = nfds;
+            fds[idx].fd = sig_fd;
+            nfds += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        let wake_idx = if let Some(wake_fd) = extra_wake_fd {
+            let idx = nfds;
+            fds[idx].fd = wake_fd;
+            nfds += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                return Ok(0);
+            }
+            return Err(err);
+        }
+        if ready == 0 {
+            return Ok(0);
+        }
+        if let Some(idx) = sig_idx
+            && (fds[idx].revents & libc::POLLIN) != 0
+        {
+            drain_fd_nonblocking(fds[idx].fd);
+        }
+        if let Some(idx) = wake_idx
+            && (fds[idx].revents & libc::POLLIN) != 0
+        {
+            drain_fd_nonblocking(fds[idx].fd);
+        }
+        if (fds[0].revents & (libc::POLLIN | libc::POLLHUP)) == 0 {
+            if (fds[0].revents & libc::POLLNVAL) != 0 {
+                return Err(io::Error::from_raw_os_error(libc::EBADF));
+            }
+            return Ok(0);
+        }
+        let n = unsafe { libc::read(self.stdin_fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(err.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
+                return Ok(0);
+            }
+            return Err(err);
+        }
+        Ok(n as usize)
     }
 }
 

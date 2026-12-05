@@ -705,6 +705,32 @@ macro_rules! define_messages {
                     other => Ok(Self::Unknown { msg_type: other.to_owned(), payload }),
                 }
             }
+
+            pub fn deserialize_payload_seed<'de, D: serde::Deserializer<'de>>(
+                msg_type: &str,
+                deserializer: D,
+            ) -> Result<Self, D::Error> {
+                match msg_type {
+                    $($wire => Ok(Self::$variant(<$payload>::deserialize(deserializer)?)),)+
+                    other => Ok(Self::Unknown {
+                        msg_type: other.to_owned(),
+                        payload: Value::deserialize(deserializer)?,
+                    }),
+                }
+            }
+
+            pub fn from_wire_json_str(
+                msg_type: &str,
+                raw_json: &str,
+            ) -> Result<Self, serde_json::Error> {
+                match msg_type {
+                    $($wire => Ok(Self::$variant(serde_json::from_str(raw_json)?)),)+
+                    other => Ok(Self::Unknown {
+                        msg_type: other.to_owned(),
+                        payload: serde_json::from_str(raw_json)?,
+                    }),
+                }
+            }
         }
     };
 }
@@ -831,20 +857,170 @@ impl WireEnvelope {
     }
 }
 
-#[derive(Deserialize)]
-struct RawWireEnvelope {
-    v: u16,
-    lane: Lane,
-    seq: Option<u64>,
-    id: Option<String>,
-    #[serde(rename = "type")]
-    msg_type: String,
-    #[serde(default = "default_empty_object")]
-    payload: Value,
-}
-
 fn default_empty_object() -> Value {
     Value::Object(serde_json::Map::new())
+}
+
+struct MessagePayloadSeed<'a>(&'a str);
+
+impl<'de> serde::de::DeserializeSeed<'de> for MessagePayloadSeed<'_> {
+    type Value = Message;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<Self::Value, D::Error> {
+        Message::deserialize_payload_seed(self.0, deserializer)
+    }
+}
+
+enum EnvelopeField {
+    V,
+    Lane,
+    Seq,
+    Id,
+    Type,
+    Payload,
+    Ignore,
+}
+
+impl<'de> Deserialize<'de> for EnvelopeField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldVisitor;
+
+        impl serde::de::Visitor<'_> for FieldVisitor {
+            type Value = EnvelopeField;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("field identifier")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<EnvelopeField, E> {
+                Ok(match value {
+                    "v" => EnvelopeField::V,
+                    "lane" => EnvelopeField::Lane,
+                    "seq" => EnvelopeField::Seq,
+                    "id" => EnvelopeField::Id,
+                    "type" => EnvelopeField::Type,
+                    "payload" => EnvelopeField::Payload,
+                    _ => EnvelopeField::Ignore,
+                })
+            }
+        }
+
+        deserializer.deserialize_identifier(FieldVisitor)
+    }
+}
+
+struct WireEnvelopeVisitor;
+
+impl<'de> serde::de::Visitor<'de> for WireEnvelopeVisitor {
+    type Value = WireEnvelope;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("struct WireEnvelope")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+        self,
+        mut seq_acc: A,
+    ) -> Result<WireEnvelope, A::Error> {
+        let v: u16 = seq_acc
+            .next_element()?
+            .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+        let lane: Lane = seq_acc
+            .next_element()?
+            .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+        let seq: Option<u64> = seq_acc
+            .next_element()?
+            .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+        let id: Option<String> = seq_acc
+            .next_element()?
+            .ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+        let msg_type: String = seq_acc
+            .next_element()?
+            .ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
+        let message = match seq_acc.next_element_seed(MessagePayloadSeed(&msg_type))? {
+            Some(msg) => msg,
+            None => Message::from_wire_parts(&msg_type, default_empty_object())
+                .map_err(serde::de::Error::custom)?,
+        };
+        Ok(WireEnvelope { v, lane, seq, id, message })
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(
+        self,
+        mut map: A,
+    ) -> Result<WireEnvelope, A::Error> {
+        let mut v: Option<u16> = None;
+        let mut lane: Option<Lane> = None;
+        let mut seq: Option<Option<u64>> = None;
+        let mut id: Option<Option<String>> = None;
+        let mut msg_type: Option<String> = None;
+        let mut message: Option<Message> = None;
+        let mut deferred_payload: Option<Box<serde_json::value::RawValue>> = None;
+
+        while let Some(key) = map.next_key::<EnvelopeField>()? {
+            match key {
+                EnvelopeField::V => {
+                    if v.is_some() {
+                        return Err(serde::de::Error::duplicate_field("v"));
+                    }
+                    v = Some(map.next_value()?);
+                }
+                EnvelopeField::Lane => {
+                    if lane.is_some() {
+                        return Err(serde::de::Error::duplicate_field("lane"));
+                    }
+                    lane = Some(map.next_value()?);
+                }
+                EnvelopeField::Seq => {
+                    if seq.is_some() {
+                        return Err(serde::de::Error::duplicate_field("seq"));
+                    }
+                    seq = Some(map.next_value()?);
+                }
+                EnvelopeField::Id => {
+                    if id.is_some() {
+                        return Err(serde::de::Error::duplicate_field("id"));
+                    }
+                    id = Some(map.next_value()?);
+                }
+                EnvelopeField::Type => {
+                    if msg_type.is_some() {
+                        return Err(serde::de::Error::duplicate_field("type"));
+                    }
+                    msg_type = Some(map.next_value()?);
+                }
+                EnvelopeField::Payload => {
+                    if message.is_some() || deferred_payload.is_some() {
+                        return Err(serde::de::Error::duplicate_field("payload"));
+                    }
+                    if let Some(ty) = msg_type.as_deref() {
+                        message = Some(map.next_value_seed(MessagePayloadSeed(ty))?);
+                    } else {
+                        deferred_payload = Some(map.next_value()?);
+                    }
+                }
+                EnvelopeField::Ignore => {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+
+        let v = v.ok_or_else(|| serde::de::Error::missing_field("v"))?;
+        let lane = lane.ok_or_else(|| serde::de::Error::missing_field("lane"))?;
+        let msg_type = msg_type.ok_or_else(|| serde::de::Error::missing_field("type"))?;
+        let message = if let Some(msg) = message {
+            msg
+        } else if let Some(raw) = deferred_payload {
+            Message::from_wire_json_str(&msg_type, raw.get()).map_err(serde::de::Error::custom)?
+        } else {
+            Message::from_wire_parts(&msg_type, default_empty_object())
+                .map_err(serde::de::Error::custom)?
+        };
+        Ok(WireEnvelope { v, lane, seq: seq.flatten(), id: id.flatten(), message })
+    }
 }
 
 struct MessagePayloadRef<'a>(&'a Message);
@@ -876,9 +1052,7 @@ impl Serialize for WireEnvelope {
 
 impl<'de> Deserialize<'de> for WireEnvelope {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = RawWireEnvelope::deserialize(deserializer)?;
-        let message = Message::from_wire_parts(&raw.msg_type, raw.payload)
-            .map_err(serde::de::Error::custom)?;
-        Ok(Self { v: raw.v, lane: raw.lane, seq: raw.seq, id: raw.id, message })
+        const FIELDS: &[&str] = &["v", "lane", "seq", "id", "type", "payload"];
+        deserializer.deserialize_struct("WireEnvelope", FIELDS, WireEnvelopeVisitor)
     }
 }
