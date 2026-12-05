@@ -43,6 +43,7 @@ pub struct DocStore {
     id_to_index: HashMap<String, usize>,
     live_id_to_index: HashMap<String, usize>,
     tool_id_to_index: HashMap<String, usize>,
+    pending_child_tool_owner: HashMap<String, usize>,
     live_indices: Vec<usize>,
     row_starts_cache: RefCell<RowStartsCache>,
 
@@ -109,6 +110,7 @@ impl DocStore {
             id_to_index: HashMap::new(),
             live_id_to_index: HashMap::new(),
             tool_id_to_index: HashMap::new(),
+            pending_child_tool_owner: HashMap::new(),
             live_indices: Vec::new(),
             row_starts_cache: RefCell::new(RowStartsCache::default()),
             snapshot: None,
@@ -284,6 +286,7 @@ impl DocStore {
         self.id_to_index.clear();
         self.live_id_to_index.clear();
         self.tool_id_to_index.clear();
+        self.pending_child_tool_owner.clear();
         self.live_indices.clear();
         {
             let cache = self.row_starts_cache.get_mut();
@@ -404,8 +407,8 @@ impl DocStore {
                         self.entries.push(live);
                     }
                 }
-                self.reconcile_all_tool_results();
                 self.rebuild_indices();
+                self.reconcile_tool_results_for_slice(0..self.entries.len());
                 self.invalidate_row_starts();
             }
             PageDirection::Before => {
@@ -422,16 +425,18 @@ impl DocStore {
                     added_entries += 1;
                 }
                 if !prepended.is_empty() {
+                    let added = prepended.len();
                     prepended.append(&mut self.entries);
                     self.entries = prepended;
-                    self.reconcile_all_tool_results();
-                    self.rebuild_indices();
+                    self.shift_indices_after_prepend(added);
+                    self.reconcile_tool_results_for_slice(0..added);
                     self.invalidate_row_starts();
                 }
             }
             PageDirection::After => {
                 self.newer_cursor = page.newer_cursor;
                 self.has_more_newer = page.has_more_newer;
+                let start_idx = self.entries.len();
                 for item in page.items {
                     if self.id_to_index.contains_key(&item.entry_id) {
                         continue;
@@ -442,8 +447,10 @@ impl DocStore {
                     added_entries += 1;
                 }
                 if added_entries > 0 {
-                    self.reconcile_all_tool_results();
-                    self.rebuild_indices();
+                    for idx in start_idx..self.entries.len() {
+                        self.index_entry(idx);
+                    }
+                    self.reconcile_tool_results_for_slice(start_idx..self.entries.len());
                     self.invalidate_row_starts();
                 }
             }
@@ -692,12 +699,12 @@ impl DocStore {
     }
 
     pub fn jump_to_viewport_row(&mut self, abs_row: usize, viewport_height: usize) {
-        let (starts, total_rows) = {
+        let target = {
             let cache = self.ensure_row_starts();
-            (cache.starts.clone(), cache.total_rows)
+            let max_top = cache.total_rows.saturating_sub(viewport_height);
+            self.compute_scroll_target(&cache.starts, abs_row.min(max_top), max_top)
         };
-        let max_top = total_rows.saturating_sub(viewport_height);
-        self.set_scroll_top_from_starts(&starts, abs_row.min(max_top), max_top);
+        self.apply_scroll_target(target);
     }
 
     pub fn all_rendered_rows(&self) -> Vec<(usize, StyledRow)> {
@@ -1131,8 +1138,13 @@ impl DocStore {
                 entry.rendered = None;
                 let new_bytes = entry.cached_bytes();
                 self.cached_bytes = self.cached_bytes.saturating_sub(old_bytes) + new_bytes;
-                if was_dehydrated && matches!(kind, EntryKind::ToolResult | EntryKind::ToolCall) {
-                    self.reconcile_tool_result_with_assistant_call(idx);
+                if was_dehydrated {
+                    self.index_entry(idx);
+                    if matches!(kind, EntryKind::ToolResult | EntryKind::ToolCall) {
+                        self.reconcile_tool_result_with_assistant_call(idx);
+                    } else if kind == EntryKind::Assistant {
+                        self.reconcile_assistant_child_tools(idx);
+                    }
                 }
                 self.invalidate_row_starts();
                 return;
@@ -1664,24 +1676,24 @@ impl DocStore {
     }
 
     pub fn scroll_by(&mut self, delta: i32, viewport_height: usize) {
-        let (starts, total_rows) = {
+        let target = {
             let cache = self.ensure_row_starts();
-            (cache.starts.clone(), cache.total_rows)
+            let max_top = cache.total_rows.saturating_sub(viewport_height);
+            let current = self.resolve_scroll_top_with_starts(&cache.starts, cache.total_rows, viewport_height);
+            let next = (current as i64 + i64::from(delta)).clamp(0, max_top as i64) as usize;
+            self.compute_scroll_target(&cache.starts, next, max_top)
         };
-        let max_top = total_rows.saturating_sub(viewport_height);
-        let current = self.resolve_scroll_top_with_starts(&starts, total_rows, viewport_height);
-        let next = (current as i64 + i64::from(delta)).clamp(0, max_top as i64) as usize;
-        self.set_scroll_top_from_starts(&starts, next, max_top);
+        self.apply_scroll_target(target);
     }
 
     pub fn jump_to_ratio(&mut self, ratio: f64, viewport_height: usize) {
-        let (starts, total_rows) = {
+        let target = {
             let cache = self.ensure_row_starts();
-            (cache.starts.clone(), cache.total_rows)
+            let max_top = cache.total_rows.saturating_sub(viewport_height);
+            let row = ((max_top as f64) * ratio.clamp(0.0, 1.0)).round() as usize;
+            self.compute_scroll_target(&cache.starts, row.min(max_top), max_top)
         };
-        let max_top = total_rows.saturating_sub(viewport_height);
-        let target = ((max_top as f64) * ratio.clamp(0.0, 1.0)).round() as usize;
-        self.set_scroll_top_from_starts(&starts, target.min(max_top), max_top);
+        self.apply_scroll_target(target);
     }
 
     pub fn jump_to_bottom(&mut self) {
@@ -1705,28 +1717,40 @@ impl DocStore {
     }
 
     pub fn plain_transcript_dump(&self, max_lines: usize) -> String {
-        let mut lines = Vec::new();
-        for entry in &self.entries {
+        if max_lines == 0 {
+            return String::new();
+        }
+        let mut rev_lines = Vec::with_capacity(max_lines.min(512));
+        'outer: for entry in self.entries.iter().rev() {
             if let Some(rendered) = &entry.rendered {
-                for row in &rendered.rows {
-                    lines.push(row.plain_text());
+                for row in rendered.rows.iter().rev() {
+                    rev_lines.push(row.plain_text());
+                    if rev_lines.len() >= max_lines {
+                        break 'outer;
+                    }
                 }
             } else if let Some(body) = &entry.hydrated {
-                for b in &body.blocks {
+                for b in body.blocks.iter().rev() {
                     if b.block_kind != "thinking" || self.last_thinking_mode == ThinkingDisplayMode::Expanded {
-                        lines.extend(b.text.lines().map(ToString::to_string));
+                        for line in b.text.lines().rev() {
+                            rev_lines.push(line.to_string());
+                            if rev_lines.len() >= max_lines {
+                                break 'outer;
+                            }
+                        }
                     }
                 }
             }
         }
-        let start = lines.len().saturating_sub(max_lines);
-        lines[start..].join("\n")
+        rev_lines.reverse();
+        rev_lines.join("\n")
     }
 
     pub fn enforce_budget(&mut self, protected: Range<usize>) {
         if self.cached_bytes <= self.max_budget_bytes {
             return;
         }
+        let target_bytes = (self.max_budget_bytes * 3) / 4;
         let anchor_id = self.anchor.as_ref().map(|a| a.entry_id.as_str());
         let mut candidates: Vec<(u64, usize)> = self
             .entries
@@ -1745,12 +1769,21 @@ impl DocStore {
 
         let mut evicted_any = false;
         for (_, idx) in candidates {
-            if self.cached_bytes <= self.max_budget_bytes {
+            if self.cached_bytes <= target_bytes {
                 break;
             }
             let entry = &mut self.entries[idx];
             if let Some(rendered) = &entry.rendered {
                 entry.estimated_rows = rendered.rows.len().max(1);
+            }
+            if entry.kind == EntryKind::Assistant
+                && let Some(body) = &entry.hydrated
+            {
+                for child in &body.child_tools {
+                    if self.pending_child_tool_owner.get(&child.card.tool_call_id) == Some(&idx) {
+                        self.pending_child_tool_owner.remove(&child.card.tool_call_id);
+                    }
+                }
             }
             let freed = entry.cached_bytes();
             entry.hydrated = None;
@@ -1853,10 +1886,37 @@ impl DocStore {
         self.touch_clock
     }
 
-    fn reconcile_all_tool_results(&mut self) {
-        for idx in 0..self.entries.len() {
-            if matches!(self.entries[idx].kind, EntryKind::ToolResult | EntryKind::ToolCall) {
-                self.reconcile_tool_result_with_assistant_call(idx);
+    fn reconcile_tool_results_for_slice(&mut self, range: Range<usize>) {
+        for idx in range {
+            match self.entries[idx].kind {
+                EntryKind::Assistant => self.reconcile_assistant_child_tools(idx),
+                EntryKind::ToolResult | EntryKind::ToolCall => {
+                    self.reconcile_tool_result_with_assistant_call(idx);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn reconcile_assistant_child_tools(&mut self, assistant_idx: usize) {
+        let Some(child_ids): Option<Vec<String>> = self
+            .entries
+            .get(assistant_idx)
+            .and_then(|e| e.hydrated.as_ref())
+            .filter(|b| !b.child_tools.is_empty())
+            .map(|b| b.child_tools.iter().map(|c| c.card.tool_call_id.clone()).collect())
+        else {
+            return;
+        };
+        for tool_call_id in child_ids {
+            if let Some(&result_idx) = self.tool_id_to_index.get(&tool_call_id)
+                && result_idx > assistant_idx
+                && matches!(
+                    self.entries[result_idx].kind,
+                    EntryKind::ToolResult | EntryKind::ToolCall
+                )
+            {
+                self.reconcile_tool_result_with_assistant_call(result_idx);
             }
         }
     }
@@ -1874,23 +1934,21 @@ impl DocStore {
         if tool_call_id.is_empty() {
             return;
         }
-        let mut matched: Option<(usize, usize)> = None;
-        for a_idx in (0..result_idx).rev() {
-            if self.entries[a_idx].kind != EntryKind::Assistant {
-                continue;
-            }
-            if let Some(pos) = self.entries[a_idx]
-                .hydrated
-                .as_ref()
-                .and_then(|b| b.child_tools.iter().position(|c| c.card.tool_call_id == tool_call_id))
-            {
-                matched = Some((a_idx, pos));
-                break;
-            }
-        }
-        let Some((a_idx, child_pos)) = matched else {
+        let Some(&a_idx) = self.pending_child_tool_owner.get(&tool_call_id) else {
             return;
         };
+        if a_idx >= result_idx || self.entries.get(a_idx).is_none_or(|e| e.kind != EntryKind::Assistant) {
+            return;
+        }
+        let Some(child_pos) = self.entries[a_idx]
+            .hydrated
+            .as_ref()
+            .and_then(|b| b.child_tools.iter().position(|c| c.card.tool_call_id == tool_call_id))
+        else {
+            self.pending_child_tool_owner.remove(&tool_call_id);
+            return;
+        };
+        self.pending_child_tool_owner.remove(&tool_call_id);
         let old_a_bytes = self.entries[a_idx].cached_bytes();
         let removed = self.entries[a_idx]
             .hydrated
@@ -1928,27 +1986,84 @@ impl DocStore {
         self.invalidate_row_starts();
     }
 
+    fn shift_indices_after_prepend(&mut self, added: usize) {
+        for idx in self.id_to_index.values_mut() {
+            *idx += added;
+        }
+        for idx in self.live_id_to_index.values_mut() {
+            *idx += added;
+        }
+        for idx in self.tool_id_to_index.values_mut() {
+            *idx += added;
+        }
+        for idx in self.pending_child_tool_owner.values_mut() {
+            *idx += added;
+        }
+        for idx in &mut self.live_indices {
+            *idx += added;
+        }
+        for idx in 0..added {
+            self.index_entry_before(idx);
+        }
+    }
+
+    fn index_entry_before(&mut self, idx: usize) {
+        let entry = &self.entries[idx];
+        self.id_to_index.insert(entry.id.clone(), idx);
+        if let Some(lid) = &entry.live_id {
+            self.live_id_to_index.insert(lid.clone(), idx);
+        }
+        if entry.is_live {
+            self.live_indices.push(idx);
+        }
+        let is_assistant = entry.kind == EntryKind::Assistant;
+        if let Some(body) = &entry.hydrated {
+            if let Some(data) = &body.tool_card {
+                self.tool_id_to_index.entry(data.card.tool_call_id.clone()).or_insert(idx);
+            }
+            for child in &body.child_tools {
+                self.tool_id_to_index.entry(child.card.tool_call_id.clone()).or_insert(idx);
+                if is_assistant && !child.card.tool_call_id.is_empty() {
+                    self.pending_child_tool_owner
+                        .entry(child.card.tool_call_id.clone())
+                        .or_insert(idx);
+                }
+            }
+        }
+    }
+
+    fn index_entry(&mut self, idx: usize) {
+        let entry = &self.entries[idx];
+        self.id_to_index.insert(entry.id.clone(), idx);
+        if let Some(lid) = &entry.live_id {
+            self.live_id_to_index.insert(lid.clone(), idx);
+        }
+        if entry.is_live {
+            self.live_indices.push(idx);
+        }
+        let is_assistant = entry.kind == EntryKind::Assistant;
+        if let Some(body) = &entry.hydrated {
+            if let Some(data) = &body.tool_card {
+                self.tool_id_to_index.insert(data.card.tool_call_id.clone(), idx);
+            }
+            for child in &body.child_tools {
+                self.tool_id_to_index.insert(child.card.tool_call_id.clone(), idx);
+                if is_assistant && !child.card.tool_call_id.is_empty() {
+                    self.pending_child_tool_owner
+                        .insert(child.card.tool_call_id.clone(), idx);
+                }
+            }
+        }
+    }
+
     fn rebuild_indices(&mut self) {
         self.id_to_index.clear();
         self.live_id_to_index.clear();
         self.tool_id_to_index.clear();
+        self.pending_child_tool_owner.clear();
         self.live_indices.clear();
-        for (idx, entry) in self.entries.iter().enumerate() {
-            self.id_to_index.insert(entry.id.clone(), idx);
-            if let Some(lid) = &entry.live_id {
-                self.live_id_to_index.insert(lid.clone(), idx);
-            }
-            if entry.is_live {
-                self.live_indices.push(idx);
-            }
-            if let Some(body) = &entry.hydrated {
-                if let Some(data) = &body.tool_card {
-                    self.tool_id_to_index.insert(data.card.tool_call_id.clone(), idx);
-                }
-                for child in &body.child_tools {
-                    self.tool_id_to_index.insert(child.card.tool_call_id.clone(), idx);
-                }
-            }
+        for idx in 0..self.entries.len() {
+            self.index_entry(idx);
         }
     }
 
@@ -2012,23 +2127,31 @@ impl DocStore {
         max_top
     }
 
-    fn set_scroll_top_from_starts(&mut self, starts: &[usize], target_row: usize, max_top: usize) {
+    fn compute_scroll_target(&self, starts: &[usize], target_row: usize, max_top: usize) -> Option<ScrollAnchor> {
         if target_row >= max_top || self.entries.is_empty() {
-            self.follow_tail = true;
-            self.anchor = None;
-            self.unread_count = 0;
-            return;
+            return None;
         }
-        self.follow_tail = false;
         let idx = match starts.binary_search(&target_row) {
             Ok(i) => i,
             Err(i) => i.saturating_sub(1),
         };
-        if let Some(entry) = self.entries.get(idx) {
-            self.anchor = Some(ScrollAnchor {
-                entry_id: entry.id.clone(),
-                row_offset: target_row.saturating_sub(starts[idx]),
-            });
+        self.entries.get(idx).map(|entry| ScrollAnchor {
+            entry_id: entry.id.clone(),
+            row_offset: target_row.saturating_sub(starts[idx]),
+        })
+    }
+
+    fn apply_scroll_target(&mut self, target: Option<ScrollAnchor>) {
+        match target {
+            None => {
+                self.follow_tail = true;
+                self.anchor = None;
+                self.unread_count = 0;
+            }
+            Some(anchor) => {
+                self.follow_tail = false;
+                self.anchor = Some(anchor);
+            }
         }
     }
 

@@ -774,4 +774,111 @@ mod tests {
         let (needed, _) = store.take_needed_rehydrations(12, 4);
         assert!(needed.iter().any(|(_, id)| id == "e000"));
     }
+
+    #[test]
+    fn before_page_reconciles_cross_boundary_tool_call_and_preserves_dump_order() {
+        let mut store = DocStore::new(1024 * 1024);
+        let result_item = HistoryItem {
+            entry_id: "tr-1".into(),
+            parent_id: Some("a-1".into()),
+            entry_type: "message".into(),
+            role: Some("toolResult".into()),
+            timestamp: "2026-12-01T00:00:02Z".into(),
+            custom_type: None,
+            tool_call_id: Some("call-1".into()),
+            parent_tool_call_id: None,
+            group_key: Some("call-1".into()),
+            preview_text: Some("ok".into()),
+            body: Some(serde_json::json!({
+                "type": "message",
+                "id": "tr-1",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "call-1",
+                    "toolName": "tool",
+                    "content": [{ "type": "text", "text": "ok" }]
+                }
+            })),
+            body_ref: None,
+            truncated: false,
+            oversized: false,
+            raw_bytes: 120,
+        };
+        let r0 = "open-tool".to_string();
+        let generation = store.register_page_request(r0.clone(), PageDirection::Initial);
+        let _ = store.apply_history_page(
+            Some(&r0),
+            HistoryPagePayload {
+                snapshot: sample_snapshot("tr-1"),
+                items: vec![result_item, make_history_item("u-tail", "user", "line-a\nline-b\nline-c")],
+                older_cursor: Some("cur-1".into()),
+                newer_cursor: None,
+                has_more_older: true,
+                has_more_newer: false,
+                high_water_seq: 1,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: generation,
+            },
+        );
+
+        let assistant_item = HistoryItem {
+            entry_id: "a-1".into(),
+            parent_id: None,
+            entry_type: "message".into(),
+            role: Some("assistant".into()),
+            timestamp: "2026-12-01T00:00:01Z".into(),
+            custom_type: None,
+            tool_call_id: Some("call-1".into()),
+            parent_tool_call_id: None,
+            group_key: Some("call-1".into()),
+            preview_text: Some("running".into()),
+            body: Some(serde_json::json!({
+                "type": "message",
+                "id": "a-1",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "text", "text": "before-line" },
+                        { "type": "toolCall", "id": "call-1", "name": "bash", "arguments": { "command": "ls" } }
+                    ]
+                }
+            })),
+            body_ref: None,
+            truncated: false,
+            oversized: false,
+            raw_bytes: 200,
+        };
+        let r1 = "before-tool".to_string();
+        let _ = store.register_page_request(r1.clone(), PageDirection::Before);
+        let _ = store.apply_history_page(
+            Some(&r1),
+            HistoryPagePayload {
+                snapshot: sample_snapshot("tr-1"),
+                items: vec![assistant_item],
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: false,
+                high_water_seq: 1,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: generation,
+            },
+        );
+
+        let a_entry = store.get_entry("a-1").expect("assistant present");
+        assert!(a_entry.hydrated.as_ref().expect("hydrated").child_tools.is_empty());
+        let tr_entry = store.get_entry("tr-1").expect("toolResult present");
+        let card = &tr_entry.hydrated.as_ref().expect("hydrated").tool_card.as_ref().expect("card").card;
+        assert_eq!(card.tool_name, "bash");
+        assert_eq!(card.args_summary.as_deref(), Some("ls"));
+
+        assert_eq!(store.plain_transcript_dump(2), "line-b\nline-c");
+        assert_eq!(store.plain_transcript_dump(4), "before-line\nline-a\nline-b\nline-c");
+    }
 }
