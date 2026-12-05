@@ -2584,4 +2584,111 @@ test("cli host handles external user/custom messages, startup preflight error, n
 	assert.equal(scheduler.availableCredit("control"), 256 * 1024);
 	const secondOut = scheduler.popNext();
 	assert.equal(secondOut?.envelope?.type, "notify");
+
+	const labelEdits = [];
+	piSm.appendLabelChange = (targetId, label) => {
+		labelEdits.push({ targetId, label });
+		return `lbl-${labelEdits.length}`;
+	};
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "lbl-1",
+		type: "session.set_label",
+		payload: { params: { entryId: "e-42", label: "checkpoint" } },
+	});
+	const lblResp1 = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "lbl-1");
+	assert.equal(lblResp1.payload.ok, true);
+	assert.deepEqual(lblResp1.payload.result, { entryId: "e-42", label: "checkpoint" });
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "lbl-2",
+		type: "session.set_label",
+		payload: { params: { entryId: "e-42", label: "   " } },
+	});
+	const lblResp2 = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "lbl-2");
+	assert.equal(lblResp2.payload.ok, true);
+	assert.deepEqual(lblResp2.payload.result, { entryId: "e-42", label: null });
+	assert.deepEqual(labelEdits, [
+		{ targetId: "e-42", label: "checkpoint" },
+		{ targetId: "e-42", label: undefined },
+	]);
+});
+
+test("cli host preserves terminal assistant message_end error on run.settled and clears after retry success", async (t) => {
+	let sub;
+	const runtime = {
+		session: {
+			sessionManager: {
+				getSessionId: () => "s-err",
+				getLeafId: () => null,
+				getCwd: () => "/repo/proj-a",
+				getEntryMetadata: () => undefined,
+				getEntriesMetadata: () => [],
+				getBranchMetadata: () => [],
+			},
+			model: { provider: "openai", id: "gpt-5.4" },
+			subscribe(fn) {
+				sub = fn;
+				return () => {};
+			},
+			bindExtensions: async () => {},
+			prompt: async () => {},
+			abort: async () => {},
+		},
+		services: { settingsManager: { isProjectTrusted: () => true } },
+		dispose: async () => {},
+	};
+
+	const harness = await createIpcHarness(t, (transport) =>
+		new NativeHostServer({
+			transport,
+			release: "0.25.0",
+			bootstrap: async () =>
+				adaptRuntimeToAdapter(runtime, [], {
+					listSessions: async () => [
+						{ id: "loc-1", path: "/s/loc.jsonl", cwd: "/repo/proj-a", messageCount: 2, firstMessage: "local" },
+						{ id: "oth-1", path: "/s/oth.jsonl", cwd: "/repo/proj-b", messageCount: 3, firstMessage: "other" },
+					],
+				}),
+		}),
+	);
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "h-err",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+	});
+	await harness.nextFrame((f) => f.type === "host.ready");
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "sl-all", type: "session.list", payload: { params: {} } });
+	const slResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "sl-all");
+	assert.equal(slResp.payload.ok, true);
+	assert.deepEqual(
+		slResp.payload.result.sessions.map((s) => ({ id: s.id, isLocal: s.isLocal })),
+		[
+			{ id: "loc-1", isLocal: true },
+			{ id: "oth-1", isLocal: false },
+		],
+	);
+
+	sub({ type: "agent_start" });
+	sub({ type: "message_start", message: { role: "assistant" } });
+	sub({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "Invalid API key" } });
+	sub({ type: "agent_settled", aborted: false });
+	const settledErr = await harness.nextFrame((f) => f.type === "run.settled");
+	assert.equal(settledErr.payload.stopReason, "error");
+	assert.equal(settledErr.payload.error, "Invalid API key");
+
+	sub({ type: "agent_start" });
+	sub({ type: "message_start", message: { role: "assistant" } });
+	sub({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "429 rate limit" } });
+	sub({ type: "message_start", message: { role: "assistant" } });
+	sub({ type: "message_end", message: { role: "assistant", stopReason: "stop" } });
+	sub({ type: "agent_settled", aborted: false });
+	const settledOk = await harness.nextFrame((f) => f.type === "run.settled");
+	assert.equal(settledOk.payload.stopReason, "stop");
+	assert.equal(settledOk.payload.error, undefined);
 });

@@ -111,6 +111,7 @@ pub(super) fn hydrate_from_history_item(
             body_ref: item.body_ref.clone(),
             fetched_text: None,
         });
+        hydrate_image_blocks(msg.and_then(|m| m.get("content")), image_ids, &mut body.images);
         body.recompute_bytes();
         return Some(body);
     }
@@ -178,15 +179,9 @@ pub(super) fn hydrate_from_history_item(
                         });
                     }
                     "image" => {
-                        let mime = str_field(block, &["mimeType", "mime_type"])
-                            .unwrap_or_else(|| "image/png".into());
-                        let path = str_field(block, &["path"]);
-                        let raw = block
-                            .get("data")
-                            .and_then(Value::as_str)
-                            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok());
-                        let id = image_ids.allocate();
-                        body.images.push(EntryImage::from_raw(id, mime, path, raw.as_deref()));
+                        if let Some(img) = hydrate_image_block(block, image_ids) {
+                            body.images.push(img);
+                        }
                     }
                     _ => {}
                 }
@@ -212,6 +207,31 @@ pub(super) fn hydrate_from_history_item(
 
     body.recompute_bytes();
     Some(body)
+}
+
+fn hydrate_image_block(block: &Value, image_ids: &mut KittyIdAllocator) -> Option<EntryImage> {
+    if block.get("type").and_then(Value::as_str) != Some("image") {
+        return None;
+    }
+    let mime = str_field(block, &["mimeType", "mime_type"]).unwrap_or_else(|| "image/png".into());
+    let path = str_field(block, &["path"]);
+    let raw = block
+        .get("data")
+        .and_then(Value::as_str)
+        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok());
+    let id = image_ids.allocate();
+    Some(EntryImage::from_raw(id, mime, path, raw.as_deref()))
+}
+
+fn hydrate_image_blocks(content: Option<&Value>, image_ids: &mut KittyIdAllocator, out: &mut Vec<EntryImage>) {
+    let Some(arr) = content.and_then(Value::as_array) else {
+        return;
+    };
+    for block in arr {
+        if let Some(img) = hydrate_image_block(block, image_ids) {
+            out.push(img);
+        }
+    }
 }
 
 pub(super) fn infer_language_from_summary(summary: &str) -> Option<String> {

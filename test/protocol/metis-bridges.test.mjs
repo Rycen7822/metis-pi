@@ -1872,3 +1872,60 @@ test("BtwBridge normalizes text/thinking deltas and filters toolcall_delta; Goal
 	assert.equal(resetInspect.inspection.entries.length, 0);
 	assert.equal(resetInspect.inspection.truncated, false);
 });
+
+test("SubagentsBridge bounds multi-page tool output by UTF-8 bytes without dropping frames", async (t) => {
+	const harness = await createBridgeHarness(t);
+	let pageNum = 0;
+	const bigPagesBridge = new SubagentsBridge({
+		viewAgent: async (_agentId, after) => {
+			pageNum += 1;
+			const baseCursor = typeof after === "number" ? after : 0;
+			const messages = Array.from({ length: 8 }, (_, idx) => ({
+				id: `p${pageNum}-m${idx}`,
+				message: {
+					role: "toolResult",
+					toolName: "bash",
+					content: [{ type: "text", text: `page-${pageNum}-item-${idx}: ` + "x".repeat(24 * 1024) }],
+				},
+			}));
+			return mapPiViewResponse({
+				agent: { id: "ag-big", name: "heavy-worker", state: "running" },
+				messages,
+				next_cursor: baseCursor + 200_000,
+				has_more: false,
+				history_pruned: false,
+			});
+		},
+		answerAgent: async () => ({}),
+		interruptAgent: async () => ({}),
+	});
+	harness.server.bridges.register(bigPagesBridge);
+	await bigPagesBridge.open();
+	await harness.nextFrame((f) => f.type === "view.open" && f.payload.viewId === SUBAGENTS_VIEW_ID);
+
+	for (let step = 1; step <= 6; step += 1) {
+		harness.send({
+			v: PROTOCOL_MAJOR,
+			lane: "control",
+			type: "credit",
+			payload: { lane: "control", bytes: 256 * 1024 },
+		});
+		const resp = await harness.request("action", {
+			target: SUBAGENTS_VIEW_ID,
+			kind: step === 1 ? "inspect" : "poll_inspect",
+			payload: { agentId: "ag-big" },
+		});
+		assert.equal(resp.payload.ok, true);
+		const patch = await harness.nextFrame(
+			(f) => f.type === "view.state_patch" && f.payload.viewId === SUBAGENTS_VIEW_ID && f.payload.patch?.inspection?.loading === false,
+		);
+		const respBytes = Buffer.byteLength(JSON.stringify(resp), "utf8");
+		const patchBytes = Buffer.byteLength(JSON.stringify(patch), "utf8");
+		assert.ok(respBytes < 96 * 1024, `step ${step} action response exceeded byte budget: ${respBytes}`);
+		assert.ok(patchBytes < 96 * 1024, `step ${step} view.patch exceeded byte budget: ${patchBytes}`);
+		assert.equal(resp.payload.result.inspection.cursor, step * 200_000);
+		assert.equal(resp.payload.result.inspection.truncated, true);
+		assert.ok(resp.payload.result.inspection.entries.length > 0);
+		assert.equal(resp.payload.result.inspection.entries.at(-1).id, `p${step}-m7`);
+	}
+});

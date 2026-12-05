@@ -16,6 +16,109 @@ export const SUBAGENTS_WIDGET_KEY = "metis-subagents";
 export const SUBAGENTS_RECOVERY_STATUS_KEY = "metis-subagent-recovery";
 
 const MAX_STREAMED_VIEW_ENTRIES = 200;
+const MAX_STREAMED_VIEW_BYTES = 64 * 1024;
+const MAX_SINGLE_ENTRY_BYTES = 12 * 1024;
+
+function truncateUtf8(text: string, maxBytes: number): string {
+	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	let lo = 0;
+	let hi = text.length;
+	while (lo < hi) {
+		const mid = (lo + hi + 1) >> 1;
+		if (Buffer.byteLength(text.slice(0, mid), "utf8") <= maxBytes) lo = mid;
+		else hi = mid - 1;
+	}
+	if (lo > 0 && text.charCodeAt(lo - 1) >= 0xd800 && text.charCodeAt(lo - 1) <= 0xdbff) lo -= 1;
+	return text.slice(0, lo);
+}
+
+function summarizeMessageBody(msg: Record<string, unknown>): string {
+	const parts: string[] = [];
+	if (typeof msg.content === "string" && msg.content) {
+		parts.push(msg.content);
+	} else if (Array.isArray(msg.content)) {
+		for (const block of msg.content) {
+			if (!block || typeof block !== "object") continue;
+			const rec = block as Record<string, unknown>;
+			if (typeof rec.text === "string" && rec.text) parts.push(rec.text);
+			else if (typeof rec.thinking === "string" && rec.thinking) parts.push(rec.thinking);
+			else if (typeof rec.name === "string" && rec.name) parts.push(`[tool: ${rec.name}]`);
+		}
+	}
+	if (typeof msg.errorMessage === "string" && msg.errorMessage) parts.push(`error: ${msg.errorMessage}`);
+	return parts.join("\n");
+}
+
+function clampInspectionEntry(entry: unknown, maxBytes: number): { value: unknown; bytes: number; truncated: boolean } {
+	const rawJson = JSON.stringify(entry) ?? "null";
+	const rawBytes = Buffer.byteLength(rawJson, "utf8");
+	if (rawBytes <= maxBytes) return { value: entry, bytes: rawBytes, truncated: false };
+
+	const textBudget = Math.max(256, Math.floor(maxBytes / 2));
+	let candidate: unknown;
+	if (typeof entry === "string") {
+		candidate = `${truncateUtf8(entry, textBudget)} …(truncated)`;
+	} else if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+		const rec = entry as Record<string, unknown>;
+		const msg = rec.message && typeof rec.message === "object" && !Array.isArray(rec.message)
+			? (rec.message as Record<string, unknown>)
+			: undefined;
+		if (msg) {
+			const body = summarizeMessageBody(msg) || rawJson;
+			candidate = {
+				...(typeof rec.id === "string" || typeof rec.id === "number" ? { id: rec.id } : {}),
+				message: {
+					...(typeof msg.role === "string" ? { role: truncateUtf8(msg.role, 64) } : {}),
+					...(typeof msg.toolName === "string" ? { toolName: truncateUtf8(msg.toolName, 128) } : {}),
+					content: [{ type: "text", text: `${truncateUtf8(body, textBudget)}\n…(truncated)` }],
+				},
+			};
+		} else {
+			const preview =
+				typeof rec.text === "string"
+					? rec.text
+					: typeof rec.summary === "string"
+						? rec.summary
+						: typeof rec.content === "string"
+							? rec.content
+							: rawJson;
+			candidate = {
+				...(typeof rec.id === "string" || typeof rec.id === "number" ? { id: rec.id } : {}),
+				...(typeof rec.role === "string" ? { role: truncateUtf8(rec.role, 64) } : {}),
+				text: `${truncateUtf8(preview, textBudget)} …(truncated)`,
+			};
+		}
+	} else {
+		candidate = `${truncateUtf8(rawJson, textBudget)} …(truncated)`;
+	}
+
+	let clampedBytes = Buffer.byteLength(JSON.stringify(candidate) ?? "null", "utf8");
+	if (clampedBytes > maxBytes) {
+		candidate = { text: `${truncateUtf8(rawJson, Math.max(128, Math.floor(maxBytes / 4)))} …(truncated)` };
+		clampedBytes = Buffer.byteLength(JSON.stringify(candidate), "utf8");
+	}
+	return { value: candidate, bytes: clampedBytes, truncated: true };
+}
+
+function boundInspectionEntries(entries: readonly unknown[]): { entries: unknown[]; truncated: boolean } {
+	let truncated = entries.length > MAX_STREAMED_VIEW_ENTRIES;
+	const recent = truncated ? entries.slice(-MAX_STREAMED_VIEW_ENTRIES) : entries;
+	const kept: unknown[] = [];
+	let usedBytes = 2;
+	for (let i = recent.length - 1; i >= 0; i -= 1) {
+		const clamped = clampInspectionEntry(recent[i], MAX_SINGLE_ENTRY_BYTES);
+		if (clamped.truncated) truncated = true;
+		const nextBytes = usedBytes + clamped.bytes + (kept.length > 0 ? 1 : 0);
+		if (nextBytes > MAX_STREAMED_VIEW_BYTES) {
+			truncated = true;
+			break;
+		}
+		kept.push(clamped.value);
+		usedBytes = nextBytes;
+	}
+	kept.reverse();
+	return { entries: kept, truncated };
+}
 
 export interface SubagentTreeNode {
 	id: string;
@@ -243,10 +346,8 @@ export class SubagentsBridge implements MetisBridge {
 			const incoming = Array.isArray(delta.entries) ? delta.entries : [];
 			const didReset = delta.reset === true;
 			const merged = didReset ? [...incoming] : [...(previous?.entries ?? []), ...incoming];
-			const truncated = Boolean(
-				(!didReset && previous?.truncated) || delta.truncated || merged.length > MAX_STREAMED_VIEW_ENTRIES,
-			);
-			const bounded = merged.length > MAX_STREAMED_VIEW_ENTRIES ? merged.slice(-MAX_STREAMED_VIEW_ENTRIES) : merged;
+			const { entries: bounded, truncated: entriesTruncated } = boundInspectionEntries(merged);
+			const truncated = Boolean((!didReset && previous?.truncated) || delta.truncated || entriesTruncated);
 			if (delta.agent) {
 				const idx = this.agents.findIndex((a) => a.id === delta.agent!.id);
 				if (idx >= 0) this.agents[idx] = delta.agent;

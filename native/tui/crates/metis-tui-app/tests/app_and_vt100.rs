@@ -3904,4 +3904,69 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
         agents_screen.contains("assistant: Subagent finished check"),
         "native subagent viewer must format pi_view messages cleanly; screen=\n{agents_screen}"
     );
+
+    let mut composer = metis_tui_app::composer::Composer::new();
+    let big_paste = (1..=14).map(|i| format!("paste line {i}")).collect::<Vec<_>>().join("\n");
+    composer.insert_paste(&big_paste);
+    assert!(composer.text().contains("[paste #1"), "large paste must fold into marker");
+    composer.kill_to_line_start();
+    assert!(composer.text().is_empty());
+    composer.yank();
+    assert_eq!(composer.expand_text(), big_paste, "kill + yank must preserve full folded paste content");
+
+    let mut img_app = AppState::new("/repo".into(), false);
+    img_app.store.doc.set_kitty_graphics(true);
+    let png_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, minimal_1x1_png());
+    let _ = img_app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(1),
+        Message::HistoryPage(metis_tui_protocol::HistoryPagePayload {
+            snapshot: sample_snapshot(),
+            items: vec![metis_tui_protocol::HistoryItem {
+                entry_id: "tr-img-1".into(),
+                parent_id: None,
+                entry_type: "message".into(),
+                role: Some("toolResult".into()),
+                custom_type: None,
+                timestamp: "2026-12-05T12:00:00Z".into(),
+                body: Some(json!({
+                    "type": "message",
+                    "message": {
+                        "role": "toolResult",
+                        "toolName": "web_video",
+                        "content": [
+                            { "type": "text", "text": "Captured thumbnail" },
+                            { "type": "image", "mimeType": "image/png", "data": png_b64, "path": "thumb.png" }
+                        ]
+                    }
+                })),
+                preview_text: Some("Captured thumbnail".into()),
+                raw_bytes: 512,
+                oversized: false,
+                truncated: false,
+                body_ref: None,
+                tool_call_id: Some("tc-img-1".into()),
+                parent_tool_call_id: None,
+                group_key: None,
+            }],
+            older_cursor: None,
+            newer_cursor: None,
+            has_more_older: false,
+            has_more_newer: false,
+            high_water_seq: 1,
+            active_run_ids: Vec::new(),
+            skipped_hidden: 0,
+            budget_exhausted: false,
+            stale: false,
+            viewport_generation: 0,
+        }),
+    ));
+    let tool_entry = img_app.store.doc.entries().first().expect("hydrated toolResult entry");
+    assert_eq!(
+        tool_entry.hydrated.as_ref().map(|h| h.images.len()),
+        Some(1),
+        "persisted toolResult must hydrate image blocks into body.images"
+    );
+    let (_, ansi_tool_img) = img_app.render_ansi(None, 100, 30, &emitter);
+    assert!(ansi_tool_img.contains("\x1b_G"), "hydrated toolResult image must render via Kitty pipeline");
 }

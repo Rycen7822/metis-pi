@@ -3407,9 +3407,13 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     diagnostics: startupDiagnostics,
     subscribe(listener) {
       listeners.add(listener);
+      let lastAssistantStopReason;
+      let lastAssistantError;
       const unsub = currentSession().subscribe((ev) => {
         const type = String(ev.type ?? "");
         if (type === "agent_start") {
+          lastAssistantStopReason = void 0;
+          lastAssistantError = void 0;
           if (!currentRunId) {
             if (pendingPromptStarter) {
               pendingPromptStarter("started");
@@ -3428,8 +3432,18 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         } else if (type === "message_start") {
           const msg = ev.message;
           if (msg?.role === "assistant") {
+            lastAssistantStopReason = void 0;
+            lastAssistantError = void 0;
             const liveId = allocateAssistantLiveId();
             listener({ type: "message_start", runId: currentRunId, liveId, role: "assistant" });
+          }
+        } else if (type === "message_end") {
+          const msg = ev.message;
+          if (msg?.role === "assistant") {
+            const stopReason = typeof msg.stopReason === "string" && msg.stopReason ? msg.stopReason : void 0;
+            const errorMessage = typeof msg.errorMessage === "string" && msg.errorMessage ? msg.errorMessage : void 0;
+            lastAssistantStopReason = stopReason;
+            lastAssistantError = stopReason === "error" || errorMessage && stopReason !== "aborted" ? errorMessage ?? "Assistant request failed" : void 0;
           }
         } else if (type === "message_update") {
           const ame = ev.assistantMessageEvent;
@@ -3482,18 +3496,23 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           });
         } else if (type === "agent_settled") {
           const settledRunId = currentRunId;
+          const aborted = Boolean(ev.aborted);
+          const stopReason = typeof ev.stopReason === "string" ? ev.stopReason : lastAssistantStopReason;
+          const error = typeof ev.error === "string" ? ev.error : !aborted && stopReason !== "aborted" ? lastAssistantError : void 0;
           currentRunId = void 0;
           runStartedEmittedForId = void 0;
           assistantMsgSeq = 0;
           currentAssistantLiveId = void 0;
           pendingAssistantLiveIds.length = 0;
+          lastAssistantStopReason = void 0;
+          lastAssistantError = void 0;
           listener({
             type: "agent_settled",
             runId: settledRunId,
-            aborted: Boolean(ev.aborted),
+            aborted,
             willRetry: Boolean(ev.willRetry),
-            ...typeof ev.stopReason === "string" ? { stopReason: ev.stopReason } : {},
-            ...typeof ev.error === "string" ? { error: ev.error } : {}
+            ...stopReason ? { stopReason } : {},
+            ...error ? { error } : {}
           });
         }
       });
@@ -3843,6 +3862,14 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           if (typeof params.name !== "string") throw new UnsupportedControlOpError(type);
           session.sessionManager.appendSessionInfo?.(params.name);
           return { name: params.name };
+        case "session.set_label": {
+          const entryId = typeof params.entryId === "string" ? params.entryId.trim() : "";
+          if (!entryId || !session.sessionManager.appendLabelChange) throw new UnsupportedControlOpError(type);
+          const rawLabel = typeof params.label === "string" ? params.label.trim() : "";
+          const label = rawLabel.length > 0 ? rawLabel : void 0;
+          session.sessionManager.appendLabelChange(entryId, label);
+          return { entryId, label: label ?? null };
+        }
         case "session.stats":
           if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
           return session.getSessionStats();
@@ -4014,10 +4041,11 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
 function createPiNativeHostBootstrap(cliArgs) {
   return async (ctx) => {
     const mod = await loadPiHeadlessModule();
-    const listSessions = mod.SessionManager ? (cwd, sessionDir) => mod.SessionManager.list(cwd, sessionDir, void 0, void 0, { includeMessageText: false }) : void 0;
+    const listLocalSessions = mod.SessionManager ? (cwd, sessionDir) => mod.SessionManager.list(cwd, sessionDir, void 0, void 0, { includeMessageText: false }) : void 0;
+    const listAllSessions = mod.SessionManager ? (cwd, sessionDir) => mod.SessionManager.listAll ? mod.SessionManager.listAll(sessionDir, void 0, void 0, { includeMessageText: false }) : mod.SessionManager.list(cwd, sessionDir, void 0, void 0, { includeMessageText: false }) : void 0;
     const result = await mod.bootstrapNativeHostRuntime(cliArgs.piArgs, {
       cwd: process.cwd(),
-      prompter: createBootPrompter(ctx, listSessions)
+      prompter: createBootPrompter(ctx, listLocalSessions)
     });
     const diagnostics = (result.startupDiagnostics ?? []).map((d) => ({
       level: d.type === "error" ? "error" : d.type === "warning" ? "warning" : "info",
@@ -4041,7 +4069,7 @@ function createPiNativeHostBootstrap(cliArgs) {
       else if (!trusted && store.revoke) store.revoke(cwd);
     } : void 0;
     return adaptRuntimeToAdapter(result.runtime, diagnostics, {
-      listSessions,
+      listSessions: listAllSessions,
       sessionDir: result.sessionDir,
       initialPrompt,
       sendAuthResult: ctx.sendAuthResult,

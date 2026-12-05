@@ -239,7 +239,11 @@ impl Composer {
 
     /// Expand all folded `[paste #N +L lines]` markers back into their full original text.
     pub fn expand_text(&self) -> String {
-        let mut out = self.buffer.clone();
+        self.expand_pastes_in(&self.buffer)
+    }
+
+    fn expand_pastes_in(&self, text: &str) -> String {
+        let mut out = text.to_string();
         for paste in &self.pastes {
             let marker = paste.marker();
             if let Some(pos) = out.find(&marker) {
@@ -1012,10 +1016,22 @@ impl Composer {
         self.cursor = new_cursor.min(self.buffer.len());
     }
 
-    fn kill_range(&mut self, start: usize, end: usize, forward: bool) {
+    fn kill_range(&mut self, mut start: usize, mut end: usize, forward: bool) {
         self.push_undo_snapshot();
         self.coalesce_kind = EditCoalesceKind::None;
-        let killed = self.buffer[start..end].to_string();
+        if let Some(span) = self.marker_containing_or_ending_at(start)
+            && start > span.start
+            && start < span.end
+        {
+            start = span.start;
+        }
+        if let Some(span) = self.marker_starting_at_or_containing(end)
+            && end > span.start
+            && end < span.end
+        {
+            end = span.end;
+        }
+        let killed = self.expand_pastes_in(&self.buffer[start..end]);
         self.buffer.replace_range(start..end, "");
         self.cursor = start;
         self.renumber_pastes();

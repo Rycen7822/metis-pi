@@ -59,6 +59,7 @@ interface PiSessionManagerLike {
 	getBranchViewEpoch?(): number;
 	onEntryAppended?(listener: (event: PiEntryAppendedEvent) => void): () => void;
 	appendSessionInfo?(name: string): void;
+	appendLabelChange?(targetId: string, label: string | undefined): string;
 }
 
 interface PiImageContent {
@@ -251,6 +252,12 @@ interface PiHeadlessModule {
 			cwd: string,
 			sessionDir?: string,
 			onProgress?: unknown,
+			signal?: AbortSignal,
+			options?: { includeMessageText?: boolean },
+		): Promise<PiSessionInfoLike[]>;
+		listAll?(
+			sessionDirOrOnProgress?: string | unknown,
+			onProgressOrSignal?: unknown,
 			signal?: AbortSignal,
 			options?: { includeMessageText?: boolean },
 		): Promise<PiSessionInfoLike[]>;
@@ -927,9 +934,13 @@ export function adaptRuntimeToAdapter(
 		diagnostics: startupDiagnostics,
 		subscribe(listener: (event: HeadlessSessionEvent) => void) {
 			listeners.add(listener);
+			let lastAssistantStopReason: string | undefined;
+			let lastAssistantError: string | undefined;
 			const unsub = currentSession().subscribe((ev) => {
 				const type = String(ev.type ?? "");
 				if (type === "agent_start") {
+					lastAssistantStopReason = undefined;
+					lastAssistantError = undefined;
 					if (!currentRunId) {
 						if (pendingPromptStarter) {
 							pendingPromptStarter("started");
@@ -948,8 +959,22 @@ export function adaptRuntimeToAdapter(
 				} else if (type === "message_start") {
 					const msg = ev.message as { role?: unknown } | undefined;
 					if (msg?.role === "assistant") {
+						lastAssistantStopReason = undefined;
+						lastAssistantError = undefined;
 						const liveId = allocateAssistantLiveId();
 						listener({ type: "message_start", runId: currentRunId, liveId, role: "assistant" });
+					}
+				} else if (type === "message_end") {
+					const msg = ev.message as { role?: unknown; stopReason?: unknown; errorMessage?: unknown } | undefined;
+					if (msg?.role === "assistant") {
+						const stopReason = typeof msg.stopReason === "string" && msg.stopReason ? msg.stopReason : undefined;
+						const errorMessage =
+							typeof msg.errorMessage === "string" && msg.errorMessage ? msg.errorMessage : undefined;
+						lastAssistantStopReason = stopReason;
+						lastAssistantError =
+							stopReason === "error" || (errorMessage && stopReason !== "aborted")
+								? (errorMessage ?? "Assistant request failed")
+								: undefined;
 					}
 				} else if (type === "message_update") {
 					const ame = ev.assistantMessageEvent as
@@ -1004,18 +1029,28 @@ export function adaptRuntimeToAdapter(
 					});
 				} else if (type === "agent_settled") {
 					const settledRunId = currentRunId;
+					const aborted = Boolean(ev.aborted);
+					const stopReason = typeof ev.stopReason === "string" ? ev.stopReason : lastAssistantStopReason;
+					const error =
+						typeof ev.error === "string"
+							? ev.error
+							: !aborted && stopReason !== "aborted"
+								? lastAssistantError
+								: undefined;
 					currentRunId = undefined;
 					runStartedEmittedForId = undefined;
 					assistantMsgSeq = 0;
 					currentAssistantLiveId = undefined;
 					pendingAssistantLiveIds.length = 0;
+					lastAssistantStopReason = undefined;
+					lastAssistantError = undefined;
 					listener({
 						type: "agent_settled",
 						runId: settledRunId,
-						aborted: Boolean(ev.aborted),
+						aborted,
 						willRetry: Boolean(ev.willRetry),
-						...(typeof ev.stopReason === "string" ? { stopReason: ev.stopReason } : {}),
-						...(typeof ev.error === "string" ? { error: ev.error } : {}),
+						...(stopReason ? { stopReason } : {}),
+						...(error ? { error } : {}),
 					});
 				}
 			});
@@ -1385,6 +1420,14 @@ export function adaptRuntimeToAdapter(
 					if (typeof params.name !== "string") throw new UnsupportedControlOpError(type);
 					session.sessionManager.appendSessionInfo?.(params.name);
 					return { name: params.name };
+				case "session.set_label": {
+					const entryId = typeof params.entryId === "string" ? params.entryId.trim() : "";
+					if (!entryId || !session.sessionManager.appendLabelChange) throw new UnsupportedControlOpError(type);
+					const rawLabel = typeof params.label === "string" ? params.label.trim() : "";
+					const label = rawLabel.length > 0 ? rawLabel : undefined;
+					session.sessionManager.appendLabelChange(entryId, label);
+					return { entryId, label: label ?? null };
+				}
 				case "session.stats":
 					if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
 					return session.getSessionStats();
@@ -1577,13 +1620,19 @@ export function adaptRuntimeToAdapter(
 export function createPiNativeHostBootstrap(cliArgs: NativeHostCliArgs) {
 	return async (ctx: HostBootstrapContext): Promise<HeadlessSessionAdapter> => {
 		const mod = await loadPiHeadlessModule();
-		const listSessions: PiSessionLister | undefined = mod.SessionManager
+		const listLocalSessions: PiSessionLister | undefined = mod.SessionManager
 			? (cwd, sessionDir) =>
 					mod.SessionManager!.list(cwd, sessionDir, undefined, undefined, { includeMessageText: false })
 			: undefined;
+		const listAllSessions: PiSessionLister | undefined = mod.SessionManager
+			? (cwd, sessionDir) =>
+					mod.SessionManager!.listAll
+						? mod.SessionManager!.listAll(sessionDir, undefined, undefined, { includeMessageText: false })
+						: mod.SessionManager!.list(cwd, sessionDir, undefined, undefined, { includeMessageText: false })
+			: undefined;
 		const result = await mod.bootstrapNativeHostRuntime(cliArgs.piArgs, {
 			cwd: process.cwd(),
-			prompter: createBootPrompter(ctx, listSessions),
+			prompter: createBootPrompter(ctx, listLocalSessions),
 		});
 		const diagnostics: DiagnosticItem[] = (result.startupDiagnostics ?? []).map((d) => ({
 			level: d.type === "error" ? "error" : d.type === "warning" ? "warning" : "info",
@@ -1611,7 +1660,7 @@ export function createPiNativeHostBootstrap(cliArgs: NativeHostCliArgs) {
 				}
 			: undefined;
 		return adaptRuntimeToAdapter(result.runtime, diagnostics, {
-			listSessions,
+			listSessions: listAllSessions,
 			sessionDir: result.sessionDir,
 			initialPrompt,
 			sendAuthResult: ctx.sendAuthResult,
