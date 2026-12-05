@@ -40,6 +40,7 @@
 | `0037` | 抽出无 `pi-tui` 依赖的 `cli/runtime-bootstrap.ts` 与 `modes/native-host/index.ts`，支持启动前交互与 `prepareSessionRestore(false)`。 |
 | `0038` | 向 `SessionManager` / `SessionEntryStore` 提供有界历史分页只读视图、冷记录字节切片读与持久写入后的权威 `onEntryAppended` 通知。 |
 | `0039` | 支持 `ExtensionMode = "native-ui"`，提供零 `pi-tui` 顶层导入的 `./headless` 与 `./native-host` 出口，并按需延迟加载互动渲染器。 |
+| `0040` | 缓存 `SessionManager` 活动分支元数据，`SessionEntryStore` 扁平化记录位置、复用带空闲关闭的只读 fd，并在 `native-ui` 下惰性提取树预览与按需使用旁路增量索引。 |
 
 按编号顺序应用现有补丁；被上游覆盖或并入其它补丁的编号留空。
 保留上游的会话目录及 cwd 恢复规则、model/thinking 分离记录、树切换后的 thinking 恢复及 clamp 判断；

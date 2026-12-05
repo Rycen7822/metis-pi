@@ -1,0 +1,867 @@
+diff --git a/packages/coding-agent/src/core/agent-session.ts b/packages/coding-agent/src/core/agent-session.ts
+index 9a3866e..2daf5a8 100644
+--- a/packages/coding-agent/src/core/agent-session.ts
++++ b/packages/coding-agent/src/core/agent-session.ts
+@@ -1448,7 +1448,9 @@ export class AgentSession {
+ 	private _findPersistedMessageEntryId(message: AgentMessage): string | undefined {
+ 		const mapped = this._entryIdsByMessage.get(message);
+ 		if (mapped) return mapped;
+-		for (const metadata of this.sessionManager.getBranchMetadata().reverse()) {
++		const branch = this.sessionManager.getBranchMetadata();
++		for (let i = branch.length - 1; i >= 0; i--) {
++			const metadata = branch[i];
+ 			if (metadata.type !== "message" || metadata.message.role !== message.role) continue;
+ 			const entry = this.sessionManager.getEntry(metadata.id);
+ 			if (entry?.type === "message" && entry.message === message) return entry.id;
+diff --git a/packages/coding-agent/src/core/session-entry-store.ts b/packages/coding-agent/src/core/session-entry-store.ts
+index bd3ffbc..cb55859 100644
+--- a/packages/coding-agent/src/core/session-entry-store.ts
++++ b/packages/coding-agent/src/core/session-entry-store.ts
+@@ -3,6 +3,12 @@ import { setImmediate } from "node:timers/promises";
+ import { appendFileSync, closeSync, openSync, readSync, statSync, writeFileSync } from "fs";
+ import { type SessionEntryMetadata, toSessionEntryMetadata } from "./session-entry-metadata.ts";
+ import { type SessionEntryLocation, scanSessionFile } from "./session-file-reader.ts";
++import {
++	readSessionIndexCache,
++	SESSION_INDEX_MIN_BYTES,
++	SESSION_INDEX_REWRITE_TAIL_BYTES,
++	writeSessionIndexCache,
++} from "./session-index-cache.ts";
+ import { createSessionTreeMessagePreview, type SessionTreeMessagePreview } from "./session-tree-preview.ts";
+ import type { FileEntry, SessionEntry, SessionHeader } from "./session-types.ts";
+ 
+@@ -10,13 +16,20 @@ import type { FileEntry, SessionEntry, SessionHeader } from "./session-types.ts"
+ const MAX_CACHED_SESSION_ENTRY_BYTES = 16 * 1024 * 1024;
+ // Reuse one bounded workspace for ordinary reads instead of churning native Buffer allocations per record.
+ const MAX_REUSED_ENTRY_READ_BYTES = 1024 * 1024;
++const READ_FD_IDLE_CLOSE_MS = 2000;
++
++export interface SessionEntryStoreOpenOptions {
++	/** Retain 200-char tree previews in memory for JS TUI tree search (default true). */
++	retainTreePreviews?: boolean;
++}
+ 
+ interface StoredSessionEntry {
+ 	kind: "entry";
+ 	metadata: SessionEntryMetadata;
+ 	treePreview?: SessionTreeMessagePreview;
+ 	body?: SessionEntry;
+-	location?: SessionEntryLocation;
++	offset?: number;
++	length?: number;
+ }
+ 
+ type StoredRecord = StoredSessionEntry | { kind: "header"; header: SessionHeader };
+@@ -60,33 +73,98 @@ export class SessionEntryStore {
+ 	private cachedBytes = 0;
+ 	private cacheEpoch = 0;
+ 	private entryReadBuffer?: Buffer;
++	private readFd?: number;
++	private readFdEpoch = -1;
++	private readFdTimer?: ReturnType<typeof setTimeout>;
+ 	private rewriteEpoch = 0;
++	private retainTreePreviews = true;
+ 	private sourceIsCurrent?: () => boolean;
+ 
+-	constructor(entries: FileEntry[] = [], path?: string) {
++	constructor(entries: FileEntry[] = [], path?: string, options?: SessionEntryStoreOpenOptions) {
+ 		this.path = path;
++		this.retainTreePreviews = options?.retainTreePreviews ?? true;
+ 		for (const entry of entries) this.add(entry);
+ 	}
+ 
+-	static open(path: string): SessionEntryStore {
+-		const store = new SessionEntryStore();
+-		store.path = path;
++	static open(path: string, options?: SessionEntryStoreOpenOptions): SessionEntryStore {
++		const retainTreePreviews = options?.retainTreePreviews ?? true;
++		const store = new SessionEntryStore([], path, { retainTreePreviews });
++		if (!retainTreePreviews) {
++			const cached = readSessionIndexCache(path);
++			if (cached) {
++				store.loadFromIndexCache(cached.header, cached.offsets, cached.lengths, cached.metadata);
++				if (cached.fileSize > cached.indexedBytes) {
++					scanSessionFile(path, (entry, location) => store.add(entry, location), {
++						startOffset: cached.indexedBytes,
++					});
++					if (cached.fileSize - cached.indexedBytes >= SESSION_INDEX_REWRITE_TAIL_BYTES) {
++						store.persistIndexCache();
++					}
++				}
++				return store;
++			}
++		}
+ 		scanSessionFile(path, (entry, location) => store.add(entry, location));
++		if (!retainTreePreviews && store.records.length > 0) {
++			store.persistIndexCache();
++		}
+ 		return store;
+ 	}
+ 
++	private loadFromIndexCache(
++		header: SessionHeader,
++		offsets: number[],
++		lengths: number[],
++		metadata: SessionEntryMetadata[],
++	): void {
++		this.records.push({ kind: "header", header });
++		for (let i = 0; i < metadata.length; i++) {
++			const meta = metadata[i]!;
++			const record: StoredSessionEntry = {
++				kind: "entry",
++				metadata: meta,
++				offset: offsets[i],
++				length: lengths[i],
++			};
++			this.records.push(record);
++			this.byId.set(meta.id, record);
++		}
++	}
++
++	private persistIndexCache(): void {
++		if (!this.path) return;
++		const header = this.getHeader();
++		if (!header || (header.version ?? 1) < 3) return;
++		try {
++			if (statSync(this.path).size < SESSION_INDEX_MIN_BYTES) return;
++		} catch {
++			return;
++		}
++		const offsets: number[] = [];
++		const lengths: number[] = [];
++		const metadata: SessionEntryMetadata[] = [];
++		for (const record of this.records) {
++			if (record.kind !== "entry") continue;
++			if (record.offset === undefined || record.length === undefined) return;
++			offsets.push(record.offset);
++			lengths.push(record.length);
++			metadata.push(record.metadata);
++		}
++		writeSessionIndexCache(this.path, header, offsets, lengths, metadata);
++	}
++
+ 	private add(entry: FileEntry, location?: SessionEntryLocation): void {
+ 		if (entry.type === "session") {
+ 			this.records.push({ kind: "header", header: entry });
+ 			return;
+ 		}
+-		const treePreview = entry.type === "message" ? createSessionTreeMessagePreview(entry.message) : undefined;
++		const treePreview =
++			this.retainTreePreviews && entry.type === "message" ? createSessionTreeMessagePreview(entry.message) : undefined;
+ 		const record: StoredSessionEntry = {
+ 			kind: "entry",
+ 			metadata: toSessionEntryMetadata(entry, treePreview?.toolCalls.length),
+ 			...(treePreview ? { treePreview } : {}),
+-			location,
+-			...(location ? {} : { body: entry }),
++			...(location ? { offset: location.offset, length: location.length } : { body: entry }),
+ 		};
+ 		this.records.push(record);
+ 		this.byId.set(entry.id, record);
+@@ -138,7 +216,7 @@ export class SessionEntryStore {
+ 
+ 	/** Serialized UTF-8 line byte length on disk for a persisted record, or undefined if only in memory. */
+ 	getRawLineByteLength(id: string): number | undefined {
+-		return this.byId.get(id)?.location?.length;
++		return this.byId.get(id)?.length;
+ 	}
+ 
+ 	/**
+@@ -152,33 +230,28 @@ export class SessionEntryStore {
+ 		maxBytes: number,
+ 	): { bytes: Buffer; totalBytes: number; eof: boolean } | undefined {
+ 		const record = this.byId.get(id);
+-		if (!record || !this.path || !record.location) return undefined;
++		if (!record || !this.path || record.offset === undefined || record.length === undefined) return undefined;
+ 		this.assertReadableSource();
+-		const totalBytes = record.location.length;
++		const totalBytes = record.length;
+ 		const start = Math.max(0, Math.min(Math.floor(byteOffset), totalBytes));
+ 		const limit = Math.max(0, Math.min(Math.floor(maxBytes), totalBytes - start));
+ 		if (limit === 0) {
+ 			return { bytes: Buffer.alloc(0), totalBytes, eof: start >= totalBytes };
+ 		}
+ 		const rawBytes = Buffer.allocUnsafe(limit);
+-		const fd = openSync(this.path, "r");
+-		try {
+-			let read = 0;
+-			while (read < limit) {
+-				const count = readSync(fd, rawBytes, read, limit - read, record.location.offset + start + read);
+-				if (count === 0) throw new Error(`Session entry was truncated: ${id}`);
+-				read += count;
+-			}
+-		} finally {
+-			closeSync(fd);
+-		}
++		this.readBytesAt(rawBytes, limit, record.offset + start, id);
+ 		const rawEof = start + limit >= totalBytes;
+ 		const bytes = trimIncompleteUtf8Tail(rawBytes, rawEof);
+ 		return { bytes, totalBytes, eof: start + bytes.length >= totalBytes };
+ 	}
+ 
+ 	getTreeMessagePreview(id: string): SessionTreeMessagePreview | undefined {
+-		return this.byId.get(id)?.treePreview;
++		const record = this.byId.get(id);
++		if (!record) return undefined;
++		if (record.treePreview) return record.treePreview;
++		if (record.metadata.type !== "message") return undefined;
++		const entry = this.read(record, "transient");
++		return entry.type === "message" ? createSessionTreeMessagePreview(entry.message) : undefined;
+ 	}
+ 
+ 	getEntriesMetadata(): SessionEntryMetadata[] {
+@@ -223,7 +296,7 @@ export class SessionEntryStore {
+ 			if (!selected.delete(path[i].id)) continue;
+ 			const record = this.byId.get(path[i].id);
+ 			if (!record) throw new Error(`Session entry not found: ${path[i].id}`);
+-			const bytes = record.body ? 0 : (record.location?.length ?? 0);
++			const bytes = record.body ? 0 : (record.length ?? 0);
+ 			if (bytes > MAX_CACHED_SESSION_ENTRY_BYTES) continue;
+ 			if (bytes > remaining) break;
+ 			admitted.add(record);
+@@ -257,8 +330,8 @@ export class SessionEntryStore {
+ 		// A miss must not evict a still-unread hit from this same projection.
+ 		for (const entry of entries) {
+ 			const record = this.byId.get(entry.id);
+-			if (record?.location && admitted.has(record) && !this.cachedEntry(record)) {
+-				this.remember(record, entry, record.location.length);
++			if (record && record.length !== undefined && admitted.has(record) && !this.cachedEntry(record)) {
++				this.remember(record, entry, record.length);
+ 			}
+ 		}
+ 	}
+@@ -292,8 +365,10 @@ export class SessionEntryStore {
+ 				const cached = this.cachedEntry(record);
+ 				if (cached) entries.push(cached);
+ 				else {
+-					if (!this.path || !record.location) throw new Error(`Session entry has no body: ${record.metadata.id}`);
+-					const { offset, length } = record.location;
++					if (!this.path || record.offset === undefined || record.length === undefined)
++						throw new Error(`Session entry has no body: ${record.metadata.id}`);
++					const offset = record.offset;
++					const length = record.length;
+ 					if (!file) {
+ 						this.assertReadableSource();
+ 						file = await open(this.path, "r");
+@@ -391,12 +466,60 @@ export class SessionEntryStore {
+ 		if (this.sourceIsCurrent && !this.sourceIsCurrent()) throw new SessionEntryStoreChangedError();
+ 	}
+ 
++	closeReadFd(): void {
++		if (this.readFdTimer) {
++			clearTimeout(this.readFdTimer);
++			this.readFdTimer = undefined;
++		}
++		if (this.readFd !== undefined) {
++			const fd = this.readFd;
++			this.readFd = undefined;
++			this.readFdEpoch = -1;
++			try {
++				closeSync(fd);
++			} catch {
++				// Ignore close errors on already-closed descriptors.
++			}
++		}
++	}
++
++	private acquireReadFd(): number {
++		if (!this.path) throw new Error("Session store has no backing file");
++		if (this.readFd === undefined || this.readFdEpoch !== this.rewriteEpoch) {
++			this.closeReadFd();
++			this.readFd = openSync(this.path, "r");
++			this.readFdEpoch = this.rewriteEpoch;
++		}
++		if (this.readFdTimer) clearTimeout(this.readFdTimer);
++		this.readFdTimer = setTimeout(() => this.closeReadFd(), READ_FD_IDLE_CLOSE_MS);
++		this.readFdTimer.unref();
++		return this.readFd;
++	}
++
++	private readBytesAt(target: Buffer, length: number, fileOffset: number, entryId: string): void {
++		const fd = this.acquireReadFd();
++		let read = 0;
++		try {
++			while (read < length) {
++				const count = readSync(fd, target, read, length - read, fileOffset + read);
++				if (count === 0) throw new Error(`Session entry was truncated: ${entryId}`);
++				read += count;
++			}
++		} catch (error) {
++			this.closeReadFd();
++			throw error;
++		}
++	}
++
+ 	private read(record: StoredSessionEntry, cacheMiss: "retain" | "transient" = "retain"): SessionEntry {
+ 		const cached = this.cachedEntry(record);
+ 		if (cached) return cached;
+ 		this.assertReadableSource();
+-		if (!this.path || !record.location) throw new Error(`Session entry has no body: ${record.metadata.id}`);
+-		const { offset, length } = record.location;
++		if (!this.path || record.offset === undefined || record.length === undefined) {
++			throw new Error(`Session entry has no body: ${record.metadata.id}`);
++		}
++		const offset = record.offset;
++		const length = record.length;
+ 		let bytes: Buffer;
+ 		if (length <= MAX_REUSED_ENTRY_READ_BYTES) {
+ 			this.entryReadBuffer ??= Buffer.allocUnsafe(MAX_REUSED_ENTRY_READ_BYTES);
+@@ -404,17 +527,7 @@ export class SessionEntryStore {
+ 		} else {
+ 			bytes = Buffer.allocUnsafe(length);
+ 		}
+-		const fd = openSync(this.path, "r");
+-		try {
+-			let read = 0;
+-			while (read < length) {
+-				const count = readSync(fd, bytes, read, length - read, offset + read);
+-				if (count === 0) throw new Error(`Session entry was truncated: ${record.metadata.id}`);
+-				read += count;
+-			}
+-		} finally {
+-			closeSync(fd);
+-		}
++		this.readBytesAt(bytes, length, offset, record.metadata.id);
+ 		return this.decode(record, bytes, length, cacheMiss);
+ 	}
+ 
+@@ -465,13 +578,14 @@ export class SessionEntryStore {
+ 
+ 	/** Rewrites explicitly materialize before truncation, so old offsets cannot refer into an overwritten source. */
+ 	writeToFile(path: string, flag: "w" | "wx"): void {
+-		this.rewriteEpoch++;
+ 		const files = this.records.map((record) =>
+ 			record.kind === "header"
+ 				? { kind: "header" as const, entry: record.header }
+ 				: { kind: "entry" as const, record, entry: this.read(record) },
+ 		);
+-		const written: { record: StoredSessionEntry; entry: SessionEntry; location: SessionEntryLocation }[] = [];
++		this.rewriteEpoch++;
++		this.closeReadFd();
++		const written: { record: StoredSessionEntry; entry: SessionEntry; offset: number; length: number }[] = [];
+ 		let offset = 0;
+ 		const fd = openSync(path, flag);
+ 		try {
+@@ -482,7 +596,8 @@ export class SessionEntryStore {
+ 					written.push({
+ 						record: file.record,
+ 						entry: file.entry,
+-						location: { offset, length: bytes.length - 1 },
++						offset,
++						length: bytes.length - 1,
+ 					});
+ 				offset += bytes.length;
+ 			}
+@@ -492,10 +607,11 @@ export class SessionEntryStore {
+ 		this.path = path;
+ 		this.cache.clear();
+ 		this.cachedBytes = 0;
+-		for (const { record, entry, location } of written) {
+-			record.location = location;
++		for (const { record, entry, offset: recOffset, length: recLength } of written) {
++			record.offset = recOffset;
++			record.length = recLength;
+ 			record.body = undefined;
+-			this.remember(record, entry, location.length);
++			this.remember(record, entry, recLength);
+ 		}
+ 	}
+ 
+@@ -506,8 +622,9 @@ export class SessionEntryStore {
+ 		const bytes = Buffer.from(`${JSON.stringify(entry)}\n`, "utf8");
+ 		const offset = statSync(this.path).size;
+ 		appendFileSync(this.path, bytes);
+-		record.location = { offset, length: bytes.length - 1 };
++		record.offset = offset;
++		record.length = bytes.length - 1;
+ 		record.body = undefined;
+-		this.remember(record, entry, record.location.length);
++		this.remember(record, entry, record.length);
+ 	}
+ }
+diff --git a/packages/coding-agent/src/core/session-file-reader.ts b/packages/coding-agent/src/core/session-file-reader.ts
+index 660c3cb..3d039d0 100644
+--- a/packages/coding-agent/src/core/session-file-reader.ts
++++ b/packages/coding-agent/src/core/session-file-reader.ts
+@@ -21,30 +21,38 @@ export function parseSessionEntryLine(line: string): FileEntry | null {
+ 	}
+ }
+ 
++export interface ScanSessionFileOptions {
++	/** Resume scanning from a previously validated byte offset (skips initial header check). */
++	startOffset?: number;
++}
++
+ /** Visits validated-session JSONL records one at a time; malformed lines retain the legacy skip contract. */
+ export function scanSessionFile(
+ 	filePath: string,
+ 	visit: (entry: FileEntry, location: SessionEntryLocation) => void,
++	options?: ScanSessionFileOptions,
+ ): number {
+ 	const path = normalizePath(filePath);
+ 	if (!existsSync(path)) return 0;
++	const startOffset = options?.startOffset ?? 0;
++	const requireHeader = startOffset === 0;
+ 	let count = 0;
+ 	const accept = (bytes: Buffer, offset: number): boolean => {
+ 		const entry = parseSessionEntryLine(bytes.toString("utf8"));
+ 		if (!entry) return true;
+-		if (count === 0 && (entry.type !== "session" || typeof entry.id !== "string")) return false;
++		if (requireHeader && count === 0 && (entry.type !== "session" || typeof entry.id !== "string")) return false;
+ 		visit(entry, { offset, length: bytes.length });
+ 		count++;
+ 		return true;
+ 	};
+ 	const fd = openSync(path, "r");
+ 	let parts: Buffer[] = [];
+-	let fileOffset = 0;
+-	let recordOffset = 0;
++	let fileOffset = startOffset;
++	let recordOffset = startOffset;
+ 	try {
+ 		const buffer = Buffer.allocUnsafe(SESSION_SCAN_CHUNK_BYTES);
+ 		while (true) {
+-			const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
++			const bytesRead = readSync(fd, buffer, 0, buffer.length, fileOffset);
+ 			if (bytesRead === 0) break;
+ 			let start = 0;
+ 			let end = buffer.indexOf(NEWLINE_BYTE, start);
+@@ -70,6 +78,6 @@ export function scanSessionFile(
+ 		closeSync(fd);
+ 	}
+ 	// Preserve loadEntriesFromFile's repair only after accepting a real session header.
+-	if (count > 0 && parts.length) appendFileSync(path, "\n");
++	if ((count > 0 || !requireHeader) && parts.length) appendFileSync(path, "\n");
+ 	return count;
+ }
+diff --git a/packages/coding-agent/src/core/session-index-cache.ts b/packages/coding-agent/src/core/session-index-cache.ts
+new file mode 100644
+index 0000000..1fc20b5
+--- /dev/null
++++ b/packages/coding-agent/src/core/session-index-cache.ts
+@@ -0,0 +1,153 @@
++import { createHash, randomUUID } from "crypto";
++import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, unlinkSync, writeFileSync } from "fs";
++import { join } from "path";
++import { getAgentDir } from "../config.ts";
++import { normalizePath } from "../utils/paths.ts";
++import type { SessionEntryMetadata } from "./session-entry-metadata.ts";
++import type { SessionHeader } from "./session-types.ts";
++
++const INDEX_VERSION = 1;
++const BOUNDARY_SAMPLE_BYTES = 256;
++export const SESSION_INDEX_MIN_BYTES = 4 * 1024 * 1024;
++export const SESSION_INDEX_REWRITE_TAIL_BYTES = 2 * 1024 * 1024;
++
++export interface SessionIndexCachePayload {
++	version: number;
++	indexedBytes: number;
++	headHex: string;
++	midHex: string;
++	tailHex: string;
++	header: SessionHeader;
++	offsets: number[];
++	lengths: number[];
++	metadata: SessionEntryMetadata[];
++}
++
++export interface LoadedSessionIndexCache {
++	indexedBytes: number;
++	fileSize: number;
++	header: SessionHeader;
++	offsets: number[];
++	lengths: number[];
++	metadata: SessionEntryMetadata[];
++}
++
++function indexCachePath(filePath: string): string {
++	const key = createHash("sha256").update(normalizePath(filePath)).digest("hex");
++	return join(getAgentDir(), "cache", "session-index", `${key}.v${INDEX_VERSION}.json`);
++}
++
++function readBoundaryHex(
++	filePath: string,
++	indexedBytes: number,
++): { headHex: string; midHex: string; tailHex: string } | undefined {
++	if (indexedBytes <= 0) return undefined;
++	const sampleLen = Math.min(BOUNDARY_SAMPLE_BYTES, indexedBytes);
++	const head = Buffer.allocUnsafe(sampleLen);
++	const mid = Buffer.allocUnsafe(sampleLen);
++	const tail = Buffer.allocUnsafe(sampleLen);
++	const midOffset = Math.max(0, Math.floor((indexedBytes - sampleLen) / 2));
++	const fd = openSync(filePath, "r");
++	try {
++		if (readSync(fd, head, 0, sampleLen, 0) !== sampleLen) return undefined;
++		if (readSync(fd, mid, 0, sampleLen, midOffset) !== sampleLen) return undefined;
++		if (readSync(fd, tail, 0, sampleLen, indexedBytes - sampleLen) !== sampleLen) return undefined;
++	} finally {
++		closeSync(fd);
++	}
++	return { headHex: head.toString("hex"), midHex: mid.toString("hex"), tailHex: tail.toString("hex") };
++}
++
++/** Loads and validates a sidecar metadata index for large persisted sessions; returns undefined on any mismatch. */
++export function readSessionIndexCache(filePath: string): LoadedSessionIndexCache | undefined {
++	try {
++		const path = normalizePath(filePath);
++		const stat = statSync(path);
++		if (!stat.isFile() || stat.size < SESSION_INDEX_MIN_BYTES) return undefined;
++		const cacheFile = indexCachePath(path);
++		if (!existsSync(cacheFile)) return undefined;
++		const parsed = JSON.parse(readFileSync(cacheFile, "utf8")) as Partial<SessionIndexCachePayload>;
++		if (
++			parsed.version !== INDEX_VERSION ||
++			typeof parsed.indexedBytes !== "number" ||
++			!Number.isSafeInteger(parsed.indexedBytes) ||
++			parsed.indexedBytes <= 0 ||
++			parsed.indexedBytes > stat.size ||
++			typeof parsed.headHex !== "string" ||
++			typeof parsed.midHex !== "string" ||
++			typeof parsed.tailHex !== "string" ||
++			!parsed.header ||
++			parsed.header.type !== "session" ||
++			typeof parsed.header.id !== "string" ||
++			!Array.isArray(parsed.offsets) ||
++			!Array.isArray(parsed.lengths) ||
++			!Array.isArray(parsed.metadata) ||
++			parsed.offsets.length !== parsed.lengths.length ||
++			parsed.offsets.length !== parsed.metadata.length
++		) {
++			return undefined;
++		}
++		const boundary = readBoundaryHex(path, parsed.indexedBytes);
++		if (
++			!boundary ||
++			boundary.headHex !== parsed.headHex ||
++			boundary.midHex !== parsed.midHex ||
++			boundary.tailHex !== parsed.tailHex
++		) {
++			return undefined;
++		}
++		return {
++			indexedBytes: parsed.indexedBytes,
++			fileSize: stat.size,
++			header: parsed.header,
++			offsets: parsed.offsets,
++			lengths: parsed.lengths,
++			metadata: parsed.metadata,
++		};
++	} catch {
++		return undefined;
++	}
++}
++
++/** Atomically writes a best-effort sidecar metadata index under <agentDir>/cache/session-index/. */
++export function writeSessionIndexCache(
++	filePath: string,
++	header: SessionHeader,
++	offsets: number[],
++	lengths: number[],
++	metadata: SessionEntryMetadata[],
++): void {
++	let tmpFile: string | undefined;
++	try {
++		const path = normalizePath(filePath);
++		const stat = statSync(path);
++		if (!stat.isFile() || stat.size < SESSION_INDEX_MIN_BYTES) return;
++		const boundary = readBoundaryHex(path, stat.size);
++		if (!boundary) return;
++		const cacheFile = indexCachePath(path);
++		mkdirSync(join(getAgentDir(), "cache", "session-index"), { recursive: true });
++		tmpFile = `${cacheFile}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
++		const payload: SessionIndexCachePayload = {
++			version: INDEX_VERSION,
++			indexedBytes: stat.size,
++			headHex: boundary.headHex,
++			midHex: boundary.midHex,
++			tailHex: boundary.tailHex,
++			header,
++			offsets,
++			lengths,
++			metadata,
++		};
++		writeFileSync(tmpFile, JSON.stringify(payload), "utf8");
++		renameSync(tmpFile, cacheFile);
++		tmpFile = undefined;
++	} catch {
++		if (tmpFile) {
++			try {
++				unlinkSync(tmpFile);
++			} catch {
++				// Best-effort cleanup.
++			}
++		}
++	}
++}
+diff --git a/packages/coding-agent/src/core/session-manager.ts b/packages/coding-agent/src/core/session-manager.ts
+index e268052..95d900b 100644
+--- a/packages/coding-agent/src/core/session-manager.ts
++++ b/packages/coding-agent/src/core/session-manager.ts
+@@ -26,6 +26,7 @@ import { createInterface } from "readline";
+ import { StringDecoder } from "string_decoder";
+ import { APP_NAME, getAgentDir as getDefaultAgentDir, getSessionsDir } from "../config.ts";
+ import { normalizePath, pathsEqual, resolvePath } from "../utils/paths.ts";
++import { isNativeHostExtensionMode } from "./extensions/loader.ts";
+ import {
+ 	type BashExecutionMessage,
+ 	type CustomMessage,
+@@ -912,6 +913,11 @@ export class SessionManager {
+ 	private storeGeneration = 0;
+ 	private branchViewEpoch = 0;
+ 	private entryAppendedListeners = new Set<SessionEntryAppendedListener>();
++	private activeBranch?: SessionEntryMetadata[];
++	private activeBranchSnapshot?: SessionEntryMetadata[];
++	private activeBranchStoreGen = -1;
++	private activeBranchViewEpoch = -1;
++	private activeBranchLeafId: string | null = null;
+ 	private restoreContext?: SessionContext;
+ 	private restoreDisplay?: Map<string, SessionEntry>;
+ 
+@@ -957,7 +963,7 @@ export class SessionManager {
+ 		if (existsSync(this.sessionFile)) {
+ 			const store = preloadedFileEntries
+ 				? new SessionEntryStore(preloadedFileEntries, this.sessionFile)
+-				: SessionEntryStore.open(this.sessionFile);
++				: SessionEntryStore.open(this.sessionFile, { retainTreePreviews: !isNativeHostExtensionMode() });
+ 
+ 			// If file was empty, initialize it with a valid session header. If it was
+ 			// non-empty but did not parse as a pi session, fail without modifying it.
+@@ -997,9 +1003,11 @@ export class SessionManager {
+ 			cwd: this.cwd,
+ 			parentSession: options?.parentSession,
+ 		};
++		this.store.closeReadFd();
+ 		this.store = new SessionEntryStore([header]);
+ 		this.storeGeneration++;
+ 		this.branchViewEpoch++;
++		this.invalidateBranchCache();
+ 		this.labelsById.clear();
+ 		this.labelTimestampsById.clear();
+ 		this.leafId = null;
+@@ -1015,10 +1023,12 @@ export class SessionManager {
+ 	private _loadStore(store: SessionEntryStore, options?: NewSessionOptions): void {
+ 		const header = store.getHeader();
+ 		if (header) {
++			if (this.store !== store) this.store.closeReadFd();
+ 			this.store = store;
+ 			this.sessionId = header.id;
+ 			this.storeGeneration++;
+ 			this.branchViewEpoch++;
++			this.invalidateBranchCache();
+ 			if ((header.version ?? 1) < CURRENT_SESSION_VERSION) {
+ 				const entries = store.getFileEntries();
+ 				migrateToCurrentVersion(entries);
+@@ -1036,7 +1046,8 @@ export class SessionManager {
+ 		this.labelsById.clear();
+ 		this.labelTimestampsById.clear();
+ 		this.leafId = null;
+-		for (const entry of this.store.getEntriesMetadata()) {
++		this.invalidateBranchCache();
++		for (const entry of this.store.getIndexedMetadata()) {
+ 			this.leafId = entry.id;
+ 			if (entry.type === "label") {
+ 				if (entry.label) {
+@@ -1055,6 +1066,15 @@ export class SessionManager {
+ 		mkdirSync(dirname(this.sessionFile), { recursive: true });
+ 		this.store.writeToFile(this.sessionFile, "w");
+ 		this.storeGeneration++;
++		this.invalidateBranchCache();
++	}
++
++	private invalidateBranchCache(): void {
++		this.activeBranch = undefined;
++		this.activeBranchSnapshot = undefined;
++		this.activeBranchStoreGen = -1;
++		this.activeBranchViewEpoch = -1;
++		this.activeBranchLeafId = null;
+ 	}
+ 
+ 	getStoreGeneration(): number {
+@@ -1123,9 +1143,15 @@ export class SessionManager {
+ 	 * first assistant reply) keeps the prompt on disk if the first turn never completes (#10000).
+ 	 */
+ 	private _hasConversation(): boolean {
+-		return this.store
+-			.getEntriesMetadata()
+-			.some((e) => e.type === "message" && (e.message.role === "user" || e.message.role === "assistant"));
++		let found = false;
++		this.store.scanMetadataBackwards((e) => {
++			if (e.type === "message" && (e.message.role === "user" || e.message.role === "assistant")) {
++				found = true;
++				return true;
++			}
++			return false;
++		});
++		return found;
+ 	}
+ 
+ 	_persist(entry: SessionEntry): void {
+@@ -1157,6 +1183,25 @@ export class SessionManager {
+ 		if (entry.type === "compaction" || entry.type === "context_edit") {
+ 			this.branchViewEpoch++;
+ 		}
++		const currentStoreGen = this.getStoreGeneration();
++		if (
++			this.activeBranch !== undefined &&
++			this.activeBranchStoreGen === currentStoreGen &&
++			this.activeBranchLeafId === previousLeafId &&
++			entry.parentId === previousLeafId
++		) {
++			const meta = this.store.getMetadata(entry.id);
++			if (meta) {
++				this.activeBranch.push(meta);
++				this.activeBranchLeafId = entry.id;
++				this.activeBranchViewEpoch = this.branchViewEpoch;
++				this.activeBranchSnapshot = undefined;
++			} else {
++				this.invalidateBranchCache();
++			}
++		} else {
++			this.invalidateBranchCache();
++		}
+ 		if (this.entryAppendedListeners.size > 0) {
+ 			const event: SessionEntryAppendedEvent = {
+ 				entry,
+@@ -1405,7 +1450,24 @@ export class SessionManager {
+ 
+ 	/** Facts on the requested branch, in root-to-leaf order. */
+ 	getBranchMetadata(fromId?: string): SessionEntryMetadata[] {
+-		return this.branchMetadata(this.store, fromId ?? this.leafId);
++		const targetId = fromId ?? this.leafId;
++		if (targetId === this.leafId) {
++			const storeGen = this.getStoreGeneration();
++			if (
++				this.activeBranch === undefined ||
++				this.activeBranchStoreGen !== storeGen ||
++				this.activeBranchViewEpoch !== this.branchViewEpoch ||
++				this.activeBranchLeafId !== this.leafId
++			) {
++				this.activeBranch = this.branchMetadata(this.store, this.leafId);
++				this.activeBranchStoreGen = storeGen;
++				this.activeBranchViewEpoch = this.branchViewEpoch;
++				this.activeBranchLeafId = this.leafId;
++				this.activeBranchSnapshot = undefined;
++			}
++			return (this.activeBranchSnapshot ??= this.activeBranch.slice());
++		}
++		return this.branchMetadata(this.store, targetId);
+ 	}
+ 
+ 	private branchMetadata(store: SessionEntryStore, startId: string | null): SessionEntryMetadata[] {
+@@ -1910,6 +1972,7 @@ export class SessionManager {
+ 		this.discardPreparedRestore();
+ 		this.leafId = branchFromId;
+ 		this.branchViewEpoch++;
++		this.invalidateBranchCache();
+ 	}
+ 
+ 	/**
+@@ -1921,6 +1984,7 @@ export class SessionManager {
+ 		this.discardPreparedRestore();
+ 		this.leafId = null;
+ 		this.branchViewEpoch++;
++		this.invalidateBranchCache();
+ 	}
+ 
+ 	/**
+@@ -1941,6 +2005,7 @@ export class SessionManager {
+ 		const fromId = this.leafId ?? "root";
+ 		this.leafId = branchFromId;
+ 		this.branchViewEpoch++;
++		this.invalidateBranchCache();
+ 		const entry: BranchSummaryEntry = {
+ 			type: "branch_summary",
+ 			id: generateId(this.store),
+diff --git a/packages/coding-agent/test/session-manager/lazy-body-cache.test.ts b/packages/coding-agent/test/session-manager/lazy-body-cache.test.ts
+index d28d3bf..e6f8fd8 100644
+--- a/packages/coding-agent/test/session-manager/lazy-body-cache.test.ts
++++ b/packages/coding-agent/test/session-manager/lazy-body-cache.test.ts
+@@ -1,7 +1,8 @@
+-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
++import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+ import { tmpdir } from "node:os";
+ import { join } from "node:path";
+ import { afterEach, beforeEach, describe, expect, it } from "vitest";
++import { setNativeHostExtensionMode } from "../../src/core/extensions/loader.ts";
+ import { SessionManager } from "../../src/core/session-manager.ts";
+ import { assistantMsg, userMsg } from "../utilities.ts";
+ 
+@@ -218,4 +219,78 @@ describe("persisted session body cache", () => {
+ 		const nextId = reopened.appendMessage(userMsg("after migration"));
+ 		expect(SessionManager.open(file).getEntry(nextId)?.parentId).toBe(bodies[1].id);
+ 	});
++
++	it("caches active getBranchMetadata snapshots safely across appends and branch switches", () => {
++		const session = SessionManager.create(directory, directory);
++		const id1 = session.appendMessage(userMsg("first"));
++		const id2 = session.appendMessage(assistantMsg("second"));
++
++		const snapA = session.getBranchMetadata();
++		const snapB = session.getBranchMetadata();
++		expect(snapB).toBe(snapA);
++		expect(snapA.map((e) => e.id)).toEqual([id1, id2]);
++
++		const id3 = session.appendMessage(userMsg("third"));
++		const snapC = session.getBranchMetadata();
++		expect(snapA.map((e) => e.id)).toEqual([id1, id2]);
++		expect(snapC.map((e) => e.id)).toEqual([id1, id2, id3]);
++
++		session.branch(id1);
++		expect(session.getBranchMetadata().map((e) => e.id)).toEqual([id1]);
++		const id4 = session.appendMessage(assistantMsg("side"));
++		expect(session.getBranchMetadata().map((e) => e.id)).toEqual([id1, id4]);
++
++		session.resetLeaf();
++		expect(session.getBranchMetadata()).toEqual([]);
++	});
++
++	it("reuses sidecar index with incremental tail appends and invalidates on mid-file edit in native-ui mode", () => {
++		const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
++		process.env.PI_CODING_AGENT_DIR = join(directory, "agent");
++		setNativeHostExtensionMode(true);
++		try {
++			const seed = SessionManager.create(directory, directory);
++			const payload = "x".repeat(120_000);
++			let lastId = "";
++			for (let i = 0; i < 40; i++) {
++				lastId = seed.appendMessage(userMsg(`msg-${i}-${payload}`));
++			}
++			const file = seed.getSessionFile()!;
++			const cold = SessionManager.open(file);
++			expect(cold.getEntryCount()).toBe(40);
++			expect(cold.getLeafId()).toBe(lastId);
++			expect(cold.getTreeSource().readMessagePreview?.(lastId)?.content.startsWith("msg-39-")).toBe(true);
++
++			const tailEntry = {
++				type: "message",
++				id: "tail-appended",
++				parentId: lastId,
++				timestamp: new Date().toISOString(),
++				message: userMsg("fresh tail"),
++			};
++			appendFileSync(file, `${JSON.stringify(tailEntry)}\n`, "utf8");
++
++			const warm = SessionManager.open(file);
++			expect(warm.getEntryCount()).toBe(41);
++			expect(warm.getLeafId()).toBe("tail-appended");
++			expect(warm.getEntry("tail-appended")).toMatchObject({ message: { content: "fresh tail" } });
++
++			// Rewriting a byte inside the mid-file sample window must invalidate the cached index and rescan cleanly.
++			const raw = readFileSync(file, "utf8");
++			const midWindowStart = Math.floor((raw.length - 256) / 2);
++			const targetPos = raw.indexOf("x", midWindowStart);
++			expect(targetPos).toBeGreaterThanOrEqual(midWindowStart);
++			expect(targetPos).toBeLessThan(midWindowStart + 256);
++			const mutated = `${raw.slice(0, targetPos)}y${raw.slice(targetPos + 1)}`;
++			writeFileSync(file, mutated, "utf8");
++			const rescanned = SessionManager.open(file);
++			expect(rescanned.getEntryCount()).toBe(41);
++			expect(rescanned.getLeafId()).toBe("tail-appended");
++			expect(rescanned.getEntry("tail-appended")).toMatchObject({ message: { content: "fresh tail" } });
++		} finally {
++			setNativeHostExtensionMode(false);
++			if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
++			else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
++		}
++	});
+ });

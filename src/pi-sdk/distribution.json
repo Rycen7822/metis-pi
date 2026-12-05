@@ -130,13 +130,17 @@
     {
       "file": "0039-native-ui-extension-mode.patch",
       "sha256": "60fecba7114b9d1a2b685adf24255328e6b425116e4651b0c4e21e23cebfd554"
+    },
+    {
+      "file": "0040-optimize-session-store-and-branch-cache.patch",
+      "sha256": "b6f3bcc6013f7438e68ea4dc01db35940ce316d030655692f72c1e9e23d04d7f"
     }
   ],
-  "patchSet": "efe3509af8764b9b2b69dd794a73545bdaf04b7325dd723b04236531d780af51",
+  "patchSet": "0e0805ba834e0948a6a282682c403bf57271c2d1eef657bf54f65e7945d5e7ea",
   "archive": {
     "file": "pi-1.8.0.tgz",
-    "sha256": "c16b60468c18df017de9a2ce00026e414c504877c51c4121d3451dd5e367738a",
-    "bytes": 6297564,
-    "unpackedBytes": 28031197
+    "sha256": "f6823dcf0e4e548cddebd60dac5e392ff33855eda4e296e3992340a46e94727e",
+    "bytes": 6306310,
+    "unpackedBytes": 28078642
   }
 }
