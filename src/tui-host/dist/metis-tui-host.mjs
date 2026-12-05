@@ -3200,9 +3200,9 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
   const pendingAssistantLiveIds = [];
   const pendingClientPrompts = [];
   const sessionPathById = /* @__PURE__ */ new Map();
-  let cachedSessionList;
+  const cachedSessionLists = /* @__PURE__ */ new Map();
   const invalidateSessionListCache = () => {
-    cachedSessionList = void 0;
+    cachedSessionLists.clear();
     pendingClientPrompts.length = 0;
   };
   const extractUserText = (message) => {
@@ -3245,18 +3245,20 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       );
     } : void 0
   });
-  const listAvailableSessions = async (forceRefresh = false) => {
-    if (!options.listSessions) return [];
+  const listAvailableSessions = async (scope, forceRefresh = false, signal) => {
+    const lister = scope === "all" ? options.listAllSessions ?? options.listSessions : options.listSessions;
+    if (!lister) return [];
     const sm = currentSession().sessionManager;
     const cwd = sm.getCwd?.() ?? process.cwd();
     const dir = sm.getCustomSessionDir ? sm.getCustomSessionDir() : options.sessionDir;
-    const key = `${cwd}\0${dir ?? ""}`;
+    const key = `${scope}\0${cwd}\0${dir ?? ""}`;
     const now = Date.now();
-    if (!forceRefresh && cachedSessionList && cachedSessionList.key === key && cachedSessionList.expiresAt > now) {
-      return cachedSessionList.sessions;
+    const cached = cachedSessionLists.get(key);
+    if (!forceRefresh && cached && cached.expiresAt > now) {
+      return cached.sessions;
     }
-    const sessions = await options.listSessions(cwd, dir);
-    cachedSessionList = { key, expiresAt: now + 3e4, sessions };
+    const sessions = await lister(cwd, dir, signal);
+    cachedSessionLists.set(key, { expiresAt: now + 3e4, sessions });
     for (const s of sessions) {
       sessionPathById.set(s.id, s.path);
       sessionPathById.set(s.path, s.path);
@@ -3494,6 +3496,12 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             messages: Array.isArray(ev.messages) ? ev.messages : void 0,
             willRetry: Boolean(ev.willRetry)
           });
+        } else if (type === "queue_update") {
+          listener({
+            type: "queue_update",
+            steering: Array.isArray(ev.steering) ? ev.steering.map(String) : [],
+            followUp: Array.isArray(ev.followUp) ? ev.followUp.map(String) : []
+          });
         } else if (type === "agent_settled") {
           const settledRunId = currentRunId;
           const aborted = Boolean(ev.aborted);
@@ -3577,7 +3585,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     async abortBash() {
       currentSession().abortBash?.();
     },
-    async handleControlOp(type, payload) {
+    async handleControlOp(type, payload, signal) {
       const session = currentSession();
       const params = extractOpParams(payload);
       const listSerializedModels = async () => {
@@ -3718,9 +3726,10 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         case "session.list": {
           const cwd = session.sessionManager.getCwd?.() ?? process.cwd();
           const resolvedCwd = path3.resolve(cwd);
+          const scope = params.scope === "global" || params.scope === "all" ? "all" : "local";
           const rawCursor = typeof params.cursor === "string" ? Number(params.cursor) : Number(params.offset ?? 0);
           const start = Number.isInteger(rawCursor) && rawCursor >= 0 ? rawCursor : 0;
-          const sessions = await listAvailableSessions(start === 0);
+          const sessions = await listAvailableSessions(scope, start === 0, signal);
           const clampedStart = Math.min(start, sessions.length);
           const requestedBytes = typeof params.maxBytes === "number" ? Math.floor(params.maxBytes) : RESUME_PAGE_MAX_BYTES;
           const byteBudget = Math.min(Math.max(requestedBytes, RESUME_PAGE_MIN_BYTES), RESUME_PAGE_MAX_BYTES);
@@ -3748,6 +3757,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           }
           const hasMore = next < sessions.length;
           return {
+            scope: scope === "all" ? "global" : "local",
             sessions: page,
             total: sessions.length,
             hasMore,
@@ -3766,8 +3776,12 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           if (!targetPath && typeof params.sessionId === "string" && params.sessionId) {
             targetPath = sessionPathById.get(params.sessionId);
             if (!targetPath) {
-              const listed = await listAvailableSessions(true);
+              const listed = await listAvailableSessions("local", true, signal);
               targetPath = listed.find((s) => s.id === params.sessionId || s.path === params.sessionId)?.path;
+            }
+            if (!targetPath && options.listAllSessions) {
+              const listedAll = await listAvailableSessions("all", true, signal);
+              targetPath = listedAll.find((s) => s.id === params.sessionId || s.path === params.sessionId)?.path;
             }
           }
           if (!targetPath) throw new Error(`Session not found: ${String(params.sessionId ?? "")}`);
@@ -4041,8 +4055,8 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
 function createPiNativeHostBootstrap(cliArgs) {
   return async (ctx) => {
     const mod = await loadPiHeadlessModule();
-    const listLocalSessions = mod.SessionManager ? (cwd, sessionDir) => mod.SessionManager.list(cwd, sessionDir, void 0, void 0, { includeMessageText: false }) : void 0;
-    const listAllSessions = mod.SessionManager ? (cwd, sessionDir) => mod.SessionManager.listAll ? mod.SessionManager.listAll(sessionDir, void 0, void 0, { includeMessageText: false }) : mod.SessionManager.list(cwd, sessionDir, void 0, void 0, { includeMessageText: false }) : void 0;
+    const listLocalSessions = mod.SessionManager ? (cwd, sessionDir, signal) => mod.SessionManager.list(cwd, sessionDir, void 0, signal, { includeMessageText: false }) : void 0;
+    const listAllSessions = mod.SessionManager ? (cwd, sessionDir, signal) => mod.SessionManager.listAll ? mod.SessionManager.listAll(sessionDir, void 0, signal, { includeMessageText: false }) : mod.SessionManager.list(cwd, sessionDir, void 0, signal, { includeMessageText: false }) : void 0;
     const result = await mod.bootstrapNativeHostRuntime(cliArgs.piArgs, {
       cwd: process.cwd(),
       prompter: createBootPrompter(ctx, listLocalSessions)
@@ -4069,7 +4083,8 @@ function createPiNativeHostBootstrap(cliArgs) {
       else if (!trusted && store.revoke) store.revoke(cwd);
     } : void 0;
     return adaptRuntimeToAdapter(result.runtime, diagnostics, {
-      listSessions: listAllSessions,
+      listSessions: listLocalSessions,
+      listAllSessions,
       sessionDir: result.sessionDir,
       initialPrompt,
       sendAuthResult: ctx.sendAuthResult,

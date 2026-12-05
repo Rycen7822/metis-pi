@@ -2641,16 +2641,25 @@ test("cli host preserves terminal assistant message_end error on run.settled and
 		dispose: async () => {},
 	};
 
+	let localListCalls = 0;
+	let globalListCalls = 0;
 	const harness = await createIpcHarness(t, (transport) =>
 		new NativeHostServer({
 			transport,
 			release: "0.25.0",
 			bootstrap: async () =>
 				adaptRuntimeToAdapter(runtime, [], {
-					listSessions: async () => [
-						{ id: "loc-1", path: "/s/loc.jsonl", cwd: "/repo/proj-a", messageCount: 2, firstMessage: "local" },
-						{ id: "oth-1", path: "/s/oth.jsonl", cwd: "/repo/proj-b", messageCount: 3, firstMessage: "other" },
-					],
+					listSessions: async () => {
+						localListCalls += 1;
+						return [{ id: "loc-1", path: "/s/loc.jsonl", cwd: "/repo/proj-a", messageCount: 2, firstMessage: "local" }];
+					},
+					listAllSessions: async () => {
+						globalListCalls += 1;
+						return [
+							{ id: "loc-1", path: "/s/loc.jsonl", cwd: "/repo/proj-a", messageCount: 2, firstMessage: "local" },
+							{ id: "oth-1", path: "/s/oth.jsonl", cwd: "/repo/proj-b", messageCount: 3, firstMessage: "other" },
+						];
+					},
 				}),
 		}),
 	);
@@ -2663,9 +2672,21 @@ test("cli host preserves terminal assistant message_end error on run.settled and
 	});
 	await harness.nextFrame((f) => f.type === "host.ready");
 
-	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "sl-all", type: "session.list", payload: { params: {} } });
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "sl-loc", type: "session.list", payload: { params: { scope: "local" } } });
+	const slLocal = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "sl-loc");
+	assert.equal(slLocal.payload.ok, true);
+	assert.equal(localListCalls, 1);
+	assert.equal(globalListCalls, 0);
+	assert.deepEqual(
+		slLocal.payload.result.sessions.map((s) => ({ id: s.id, isLocal: s.isLocal })),
+		[{ id: "loc-1", isLocal: true }],
+	);
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "sl-all", type: "session.list", payload: { params: { scope: "global" } } });
 	const slResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "sl-all");
 	assert.equal(slResp.payload.ok, true);
+	assert.equal(localListCalls, 1);
+	assert.equal(globalListCalls, 1);
 	assert.deepEqual(
 		slResp.payload.result.sessions.map((s) => ({ id: s.id, isLocal: s.isLocal })),
 		[
@@ -2691,4 +2712,11 @@ test("cli host preserves terminal assistant message_end error on run.settled and
 	const settledOk = await harness.nextFrame((f) => f.type === "run.settled");
 	assert.equal(settledOk.payload.stopReason, "stop");
 	assert.equal(settledOk.payload.error, undefined);
+
+	sub({ type: "queue_update", steering: ["steer now"], followUp: ["follow 1", "follow 2"] });
+	const qFrame1 = await harness.nextFrame((f) => f.type === "queue_update");
+	assert.deepEqual(qFrame1.payload, { steering: ["steer now"], followUp: ["follow 1", "follow 2"] });
+	sub({ type: "queue_update", steering: [], followUp: ["follow 2"] });
+	const qFrame2 = await harness.nextFrame((f) => f.type === "queue_update");
+	assert.deepEqual(qFrame2.payload, { steering: [], followUp: ["follow 2"] });
 });

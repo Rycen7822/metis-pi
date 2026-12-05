@@ -421,11 +421,9 @@ impl AppStore {
                 });
             }
             Message::BlockDelta(p) => {
+                let is_settled = self.settled_runs.iter().any(|id| id == &p.run_id);
                 if self.is_btw_run(&p.run_id) {
-                    if !self.settled_runs.iter().any(|id| id == &p.run_id)
-                        && p.block_kind != "thinking"
-                        && !p.delta.is_empty()
-                    {
+                    if !is_settled && p.block_kind != "thinking" && !p.delta.is_empty() {
                         effects.push(StoreEffect::BtwStreamUpdate {
                             delta: Some(p.delta),
                             status: None,
@@ -434,28 +432,30 @@ impl AppStore {
                     }
                     return effects;
                 }
-                let delta_chars = p.delta.chars().count() as u64;
-                let is_thinking = p.block_kind == "thinking";
-                self.streamed_output_chars = self.streamed_output_chars.saturating_add(delta_chars);
-                let est_tokens = self.streamed_output_chars / 4;
-                if let Some(started) = self.run_started_at {
-                    let elapsed_ms = Instant::now().saturating_duration_since(started).as_millis() as u64;
-                    if est_tokens > 0 {
-                        self.speed_tracker.record(elapsed_ms, est_tokens);
+                if !is_settled {
+                    let delta_chars = p.delta.chars().count() as u64;
+                    let is_thinking = p.block_kind == "thinking";
+                    self.streamed_output_chars = self.streamed_output_chars.saturating_add(delta_chars);
+                    let est_tokens = self.streamed_output_chars / 4;
+                    if let Some(started) = self.run_started_at {
+                        let elapsed_ms = Instant::now().saturating_duration_since(started).as_millis() as u64;
+                        if est_tokens > 0 {
+                            self.speed_tracker.record(elapsed_ms, est_tokens);
+                        }
+                        self.working_indicator.snapshot.elapsed_ms = elapsed_ms;
                     }
-                    self.working_indicator.snapshot.elapsed_ms = elapsed_ms;
+                    self.working_indicator.snapshot.phase = if is_thinking {
+                        ActivityPhase::Working
+                    } else {
+                        ActivityPhase::Writing
+                    };
+                    self.working_indicator.snapshot.thinking_open = is_thinking;
+                    self.working_indicator.snapshot.output_tokens = est_tokens;
+                    self.working_indicator.snapshot.tokens_per_sec =
+                        self.speed_tracker.sample().map(|s| s.tokens_per_sec);
+                    self.footer_snapshot.speed = self.speed_tracker.sample();
                 }
-                self.working_indicator.snapshot.phase = if is_thinking {
-                    ActivityPhase::Working
-                } else {
-                    ActivityPhase::Writing
-                };
-                self.working_indicator.snapshot.thinking_open = is_thinking;
-                self.working_indicator.snapshot.output_tokens = est_tokens;
-                self.working_indicator.snapshot.tokens_per_sec =
-                    self.speed_tracker.sample().map(|s| s.tokens_per_sec);
-                self.footer_snapshot.speed = self.speed_tracker.sample();
-                self.doc.apply_block_delta(p);
+                self.doc.apply_block_delta_with_live(p, !is_settled);
             }
             Message::ToolStarted(p) => {
                 if self.is_btw_run(&p.run_id) {

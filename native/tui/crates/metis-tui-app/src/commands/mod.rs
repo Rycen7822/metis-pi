@@ -5,16 +5,16 @@ use std::path::PathBuf;
 
 use metis_tui_protocol::{
     AuthLoginCancelPayload, AuthLoginReplyPayload, AuthProviderPayload, BashPayload,
-    CycleDirection, Message, ModelCyclePayload, ModelSetPayload, NotifyLevel,
+    CycleDirection, Message, ModelCyclePayload, ModelSetPayload, NotifyLevel, OpCancelPayload,
     ScopedModelsSetPayload, SessionOpPayload, SettingsUpdatePayload, ThinkingSetPayload,
     TreeChildrenRequestPayload, TrustGetPayload, TrustSetPayload, TurnCompactPayload,
 };
 use metis_tui_widgets::{
     AuthLoginAction, AuthLoginModal, HotkeyEntry, HotkeysModal, KeyCode, KeyEvent, LogoutAction,
-    LogoutSelector, ModelChoice, ModelSelector, ModelSelectorAction, MouseEvent, ResumeSelector,
-    ResumeSelectorAction, ScopedModelsAction, ScopedModelsSelector, SearchOverlayAction,
-    SelectorOutcome, SessionStatsData, SessionStatsModal, SettingItem, SettingKind,
-    SettingsAction, SettingsSelector, ThinkingDisplayMode, ThinkingSelector,
+    LogoutSelector, ModelChoice, ModelSelector, ModelSelectorAction, MouseEvent, ResumeScope,
+    ResumeSelector, ResumeSelectorAction, ScopedModelsAction, ScopedModelsSelector,
+    SearchOverlayAction, SelectorOutcome, SessionStatsData, SessionStatsModal, SettingItem,
+    SettingKind, SettingsAction, SettingsSelector, ThinkingDisplayMode, ThinkingSelector,
     ThinkingSelectorAction, TreeNode, TreeSelector, TreeSelectorAction,
 };
 use serde_json::{Value, json};
@@ -35,7 +35,7 @@ pub enum PendingControlOp {
     ThinkingSet,
     ScopedModelsGet,
     ScopedModelsSet,
-    SessionList,
+    SessionList { scope: ResumeScope, generation: u64 },
     SettingsGet,
     AuthListProviders,
     AuthListCredentials,
@@ -307,16 +307,52 @@ pub fn open_tree_selector(app: &mut AppState) -> Vec<AppCommand> {
     )]
 }
 
-pub fn open_resume_selector(app: &mut AppState) -> Vec<AppCommand> {
-    app.modals.selector = Some(ActiveSelector::Resume(
-        ResumeSelector::new(Vec::new()).with_mutations_enabled(false),
-    ));
-    send_control_op(
+pub(super) fn resume_scope_str(scope: ResumeScope) -> &'static str {
+    match scope {
+        ResumeScope::Local => "local",
+        ResumeScope::Global => "global",
+    }
+}
+
+fn cancel_pending_session_list(app: &mut AppState, reason: &str) -> Vec<AppCommand> {
+    let stale_ids: Vec<String> = app
+        .pending_ops
+        .iter()
+        .filter(|(_, op)| matches!(op, PendingControlOp::SessionList { .. }))
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut cmds = Vec::with_capacity(stale_ids.len());
+    for target_request_id in stale_ids {
+        app.pending_ops.remove(&target_request_id);
+        cmds.push(AppCommand::control(
+            None,
+            Message::OpCancel(OpCancelPayload {
+                target_request_id,
+                reason: Some(reason.to_string()),
+            }),
+        ));
+    }
+    cmds
+}
+
+fn request_resume_scope(app: &mut AppState, scope: ResumeScope, generation: u64) -> Vec<AppCommand> {
+    let mut cmds = cancel_pending_session_list(app, "resume_scope_changed");
+    cmds.extend(send_control_op(
         app,
         "slist",
-        Message::SessionList(SessionOpPayload { params: json!({}) }),
-        PendingControlOp::SessionList,
-    )
+        Message::SessionList(SessionOpPayload {
+            params: json!({ "scope": resume_scope_str(scope) }),
+        }),
+        PendingControlOp::SessionList { scope, generation },
+    ));
+    cmds
+}
+
+pub fn open_resume_selector(app: &mut AppState) -> Vec<AppCommand> {
+    let selector = ResumeSelector::new(Vec::new()).with_mutations_enabled(false);
+    let generation = selector.list_gen;
+    app.modals.selector = Some(ActiveSelector::Resume(selector));
+    request_resume_scope(app, ResumeScope::Local, generation)
 }
 
 pub fn open_settings_selector(app: &mut AppState) -> Vec<AppCommand> {
@@ -591,9 +627,25 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
             SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
         },
         ActiveSelector::Resume(r) => match r.handle_key(key) {
-            SelectorOutcome::Closed => keep = false,
+            SelectorOutcome::Closed => {
+                keep = false;
+                cmds.extend(cancel_pending_session_list(app, "resume_closed"));
+            }
+            SelectorOutcome::Action(ResumeSelectorAction::ScopeChanged(scope)) => {
+                r.list_gen = r.list_gen.saturating_add(1);
+                let already_loaded = match scope {
+                    ResumeScope::Local => r.local_loaded,
+                    ResumeScope::Global => r.global_loaded,
+                };
+                if already_loaded {
+                    cmds.extend(cancel_pending_session_list(app, "resume_scope_changed"));
+                } else {
+                    cmds.extend(request_resume_scope(app, scope, r.list_gen));
+                }
+            }
             SelectorOutcome::Action(ResumeSelectorAction::Resume { session_id }) => {
                 keep = false;
+                cmds.extend(cancel_pending_session_list(app, "resume_selected"));
                 cmds.extend(send_control_op(
                     app,
                     "sswitch",

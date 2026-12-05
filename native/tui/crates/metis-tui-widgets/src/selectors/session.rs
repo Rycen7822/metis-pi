@@ -410,6 +410,7 @@ pub enum ResumeSelectorAction {
     Resume { session_id: String },
     Rename { session_id: String, name: String },
     Delete { session_id: String },
+    ScopeChanged(ResumeScope),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -430,6 +431,9 @@ pub struct ResumeSelector {
     rename_input: TextField,
     mode: ResumeMode,
     pub mutations_enabled: bool,
+    pub local_loaded: bool,
+    pub global_loaded: bool,
+    pub list_gen: u64,
     pub selected: usize,
     pub scroll: usize,
 }
@@ -446,6 +450,9 @@ impl ResumeSelector {
             rename_input: TextField::single_line(),
             mode: ResumeMode::Browse,
             mutations_enabled: true,
+            local_loaded: false,
+            global_loaded: false,
+            list_gen: 1,
             selected: 0,
             scroll: 0,
         }
@@ -558,7 +565,7 @@ impl ResumeSelector {
                 ResumeScope::Global => ResumeScope::Local,
             };
             self.selected = 0;
-            return SelectorOutcome::Handled;
+            return SelectorOutcome::Action(ResumeSelectorAction::ScopeChanged(self.scope));
         }
         if key.is_ctrl('s') {
             self.sort = self.sort.next();

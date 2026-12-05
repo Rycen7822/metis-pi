@@ -3,7 +3,7 @@ use metis_tui_protocol::{
     TreeChildrenResultPayload,
 };
 use metis_tui_widgets::{
-    AuthLoginModal, CredentialChoice, LogoutSelector, ModelChoice, ModelSelector, ResumeSelector,
+    AuthLoginModal, CredentialChoice, LogoutSelector, ModelChoice, ModelSelector, ResumeScope,
     ResumeSessionItem, ScopedModelEntry, ScopedModelsSelector, SettingItem, SettingKind,
     SettingsSelector, TreeNode,
 };
@@ -13,7 +13,7 @@ use crate::app::{AppCommand, AppState};
 use crate::json_util::{array_field, bool_field, f64_field, i32_field, str_field, u64_field};
 use crate::modals::ActiveSelector;
 
-use super::{PendingControlOp, build_local_settings, send_control_op};
+use super::{PendingControlOp, build_local_settings, resume_scope_str, send_control_op};
 
 pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) -> Vec<AppCommand> {
     let op = app.pending_ops.remove(&response.request_id);
@@ -75,7 +75,7 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
             app.store
                 .push_notification(NotifyLevel::Info, "Scoped models saved");
         }
-        PendingControlOp::SessionList => {
+        PendingControlOp::SessionList { scope, generation } => {
             let sessions = parse_resume_sessions(&result, &app.cwd_display);
             let mutations_enabled = result
                 .get("capabilities")
@@ -85,6 +85,9 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
                 })
                 .unwrap_or(false);
             if let Some(ActiveSelector::Resume(existing)) = &mut app.modals.selector {
+                if existing.list_gen != generation {
+                    return cmds;
+                }
                 existing.mutations_enabled = mutations_enabled;
                 existing.append_sessions(sessions);
                 if bool_field(&result, &["hasMore", "has_more"]) == Some(true)
@@ -94,15 +97,16 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
                         app,
                         "slist",
                         Message::SessionList(SessionOpPayload {
-                            params: json!({ "cursor": cursor }),
+                            params: json!({ "scope": resume_scope_str(scope), "cursor": cursor }),
                         }),
-                        PendingControlOp::SessionList,
+                        PendingControlOp::SessionList { scope, generation },
                     ));
+                } else {
+                    match scope {
+                        ResumeScope::Local => existing.local_loaded = true,
+                        ResumeScope::Global => existing.global_loaded = true,
+                    }
                 }
-            } else {
-                app.modals.selector = Some(ActiveSelector::Resume(
-                    ResumeSelector::new(sessions).with_mutations_enabled(mutations_enabled),
-                ));
             }
         }
         PendingControlOp::SettingsGet => {

@@ -204,7 +204,11 @@ export interface PiSessionInfoLike {
 	firstMessage: string;
 }
 
-export type PiSessionLister = (cwd: string, sessionDir?: string) => Promise<readonly PiSessionInfoLike[]>;
+export type PiSessionLister = (
+	cwd: string,
+	sessionDir?: string,
+	signal?: AbortSignal,
+) => Promise<readonly PiSessionInfoLike[]>;
 
 export interface StartupPromptSpec {
 	text?: string;
@@ -220,6 +224,7 @@ export type PiModelScopeResolver = (
 
 export interface AdaptRuntimeOptions {
 	listSessions?: PiSessionLister;
+	listAllSessions?: PiSessionLister;
 	sessionDir?: string;
 	initialPrompt?: StartupPromptSpec;
 	sendAuthResult?: HostBootstrapContext["sendAuthResult"];
@@ -690,9 +695,9 @@ export function adaptRuntimeToAdapter(
 	const pendingAssistantLiveIds: string[] = [];
 	const pendingClientPrompts: Array<{ liveId: string; text: string }> = [];
 	const sessionPathById = new Map<string, string>();
-	let cachedSessionList: { key: string; expiresAt: number; sessions: readonly PiSessionInfoLike[] } | undefined;
+	const cachedSessionLists = new Map<string, { expiresAt: number; sessions: readonly PiSessionInfoLike[] }>();
 	const invalidateSessionListCache = () => {
-		cachedSessionList = undefined;
+		cachedSessionLists.clear();
 		pendingClientPrompts.length = 0;
 	};
 	const extractUserText = (message: { content?: unknown }): string => {
@@ -742,18 +747,24 @@ export function adaptRuntimeToAdapter(
 				}
 			: undefined,
 	});
-	const listAvailableSessions = async (forceRefresh: boolean = false): Promise<readonly PiSessionInfoLike[]> => {
-		if (!options.listSessions) return [];
+	const listAvailableSessions = async (
+		scope: "local" | "all",
+		forceRefresh: boolean = false,
+		signal?: AbortSignal,
+	): Promise<readonly PiSessionInfoLike[]> => {
+		const lister = scope === "all" ? (options.listAllSessions ?? options.listSessions) : options.listSessions;
+		if (!lister) return [];
 		const sm = currentSession().sessionManager;
 		const cwd = sm.getCwd?.() ?? process.cwd();
 		const dir = sm.getCustomSessionDir ? sm.getCustomSessionDir() : options.sessionDir;
-		const key = `${cwd}\0${dir ?? ""}`;
+		const key = `${scope}\0${cwd}\0${dir ?? ""}`;
 		const now = Date.now();
-		if (!forceRefresh && cachedSessionList && cachedSessionList.key === key && cachedSessionList.expiresAt > now) {
-			return cachedSessionList.sessions;
+		const cached = cachedSessionLists.get(key);
+		if (!forceRefresh && cached && cached.expiresAt > now) {
+			return cached.sessions;
 		}
-		const sessions = await options.listSessions(cwd, dir);
-		cachedSessionList = { key, expiresAt: now + 30_000, sessions };
+		const sessions = await lister(cwd, dir, signal);
+		cachedSessionLists.set(key, { expiresAt: now + 30_000, sessions });
 		for (const s of sessions) {
 			sessionPathById.set(s.id, s.path);
 			sessionPathById.set(s.path, s.path);
@@ -1027,6 +1038,12 @@ export function adaptRuntimeToAdapter(
 						messages: Array.isArray(ev.messages) ? ev.messages : undefined,
 						willRetry: Boolean(ev.willRetry),
 					});
+				} else if (type === "queue_update") {
+					listener({
+						type: "queue_update",
+						steering: Array.isArray(ev.steering) ? ev.steering.map(String) : [],
+						followUp: Array.isArray(ev.followUp) ? ev.followUp.map(String) : [],
+					});
 				} else if (type === "agent_settled") {
 					const settledRunId = currentRunId;
 					const aborted = Boolean(ev.aborted);
@@ -1115,7 +1132,7 @@ export function adaptRuntimeToAdapter(
 		async abortBash() {
 			currentSession().abortBash?.();
 		},
-		async handleControlOp(type, payload) {
+		async handleControlOp(type, payload, signal) {
 			const session = currentSession();
 			const params = extractOpParams(payload);
 			const listSerializedModels = async () => {
@@ -1273,9 +1290,11 @@ export function adaptRuntimeToAdapter(
 				case "session.list": {
 					const cwd = session.sessionManager.getCwd?.() ?? process.cwd();
 					const resolvedCwd = path.resolve(cwd);
+					const scope: "local" | "all" =
+						params.scope === "global" || params.scope === "all" ? "all" : "local";
 					const rawCursor = typeof params.cursor === "string" ? Number(params.cursor) : Number(params.offset ?? 0);
 					const start = Number.isInteger(rawCursor) && rawCursor >= 0 ? rawCursor : 0;
-					const sessions = await listAvailableSessions(start === 0);
+					const sessions = await listAvailableSessions(scope, start === 0, signal);
 					const clampedStart = Math.min(start, sessions.length);
 					const requestedBytes = typeof params.maxBytes === "number" ? Math.floor(params.maxBytes) : RESUME_PAGE_MAX_BYTES;
 					const byteBudget = Math.min(Math.max(requestedBytes, RESUME_PAGE_MIN_BYTES), RESUME_PAGE_MAX_BYTES);
@@ -1303,6 +1322,7 @@ export function adaptRuntimeToAdapter(
 					}
 					const hasMore = next < sessions.length;
 					return {
+						scope: scope === "all" ? "global" : "local",
 						sessions: page,
 						total: sessions.length,
 						hasMore,
@@ -1321,8 +1341,12 @@ export function adaptRuntimeToAdapter(
 					if (!targetPath && typeof params.sessionId === "string" && params.sessionId) {
 						targetPath = sessionPathById.get(params.sessionId);
 						if (!targetPath) {
-							const listed = await listAvailableSessions(true);
+							const listed = await listAvailableSessions("local", true, signal);
 							targetPath = listed.find((s) => s.id === params.sessionId || s.path === params.sessionId)?.path;
+						}
+						if (!targetPath && options.listAllSessions) {
+							const listedAll = await listAvailableSessions("all", true, signal);
+							targetPath = listedAll.find((s) => s.id === params.sessionId || s.path === params.sessionId)?.path;
 						}
 					}
 					if (!targetPath) throw new Error(`Session not found: ${String(params.sessionId ?? "")}`);
@@ -1621,14 +1645,14 @@ export function createPiNativeHostBootstrap(cliArgs: NativeHostCliArgs) {
 	return async (ctx: HostBootstrapContext): Promise<HeadlessSessionAdapter> => {
 		const mod = await loadPiHeadlessModule();
 		const listLocalSessions: PiSessionLister | undefined = mod.SessionManager
-			? (cwd, sessionDir) =>
-					mod.SessionManager!.list(cwd, sessionDir, undefined, undefined, { includeMessageText: false })
+			? (cwd, sessionDir, signal) =>
+					mod.SessionManager!.list(cwd, sessionDir, undefined, signal, { includeMessageText: false })
 			: undefined;
 		const listAllSessions: PiSessionLister | undefined = mod.SessionManager
-			? (cwd, sessionDir) =>
+			? (cwd, sessionDir, signal) =>
 					mod.SessionManager!.listAll
-						? mod.SessionManager!.listAll(sessionDir, undefined, undefined, { includeMessageText: false })
-						: mod.SessionManager!.list(cwd, sessionDir, undefined, undefined, { includeMessageText: false })
+						? mod.SessionManager!.listAll(sessionDir, undefined, signal, { includeMessageText: false })
+						: mod.SessionManager!.list(cwd, sessionDir, undefined, signal, { includeMessageText: false })
 			: undefined;
 		const result = await mod.bootstrapNativeHostRuntime(cliArgs.piArgs, {
 			cwd: process.cwd(),
@@ -1660,7 +1684,8 @@ export function createPiNativeHostBootstrap(cliArgs: NativeHostCliArgs) {
 				}
 			: undefined;
 		return adaptRuntimeToAdapter(result.runtime, diagnostics, {
-			listSessions: listAllSessions,
+			listSessions: listLocalSessions,
+			listAllSessions,
 			sessionDir: result.sessionDir,
 			initialPrompt,
 			sendAuthResult: ctx.sendAuthResult,

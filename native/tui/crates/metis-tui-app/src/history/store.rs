@@ -509,6 +509,10 @@ impl DocStore {
     }
 
     pub fn apply_block_delta(&mut self, payload: BlockDeltaPayload) {
+        self.apply_block_delta_with_live(payload, true);
+    }
+
+    pub fn apply_block_delta_with_live(&mut self, payload: BlockDeltaPayload, is_live: bool) {
         let idx = if let Some(&i) = self
             .live_id_to_index
             .get(&payload.live_id)
@@ -518,14 +522,14 @@ impl DocStore {
         } else {
             let mut body = HydratedBody::empty();
             body.recompute_bytes();
-            let new_idx = self.push_entry(payload.live_id.clone(), EntryKind::Assistant, true, 0, body);
+            let new_idx = self.push_entry(payload.live_id.clone(), EntryKind::Assistant, is_live, 0, body);
             if !self.follow_tail {
                 self.unread_count = self.unread_count.saturating_add(1);
             }
             new_idx
         };
 
-        self.mutate_entry_body(idx, Some(true), |_, body| {
+        self.mutate_entry_body(idx, Some(is_live), |_, body| {
             let block = if let Some(b) = body
                 .blocks
                 .iter_mut()

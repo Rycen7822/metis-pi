@@ -2294,10 +2294,16 @@ fn resume_selector_paginates_and_disables_unimplemented_mutations() {
     let req1 = open_cmds
         .iter()
         .find_map(|c| match c {
-            AppCommand::SendEnvelope(e) if matches!(e.message, Message::SessionList(_)) => e.id.clone(),
+            AppCommand::SendEnvelope(e) => match &e.message {
+                Message::SessionList(p) => {
+                    assert_eq!(p.params["scope"], "local");
+                    e.id.clone()
+                }
+                _ => None,
+            },
             _ => None,
         })
-        .expect("/resume must send session.list");
+        .expect("/resume must send local session.list");
     let page2_cmds = app.handle_host_envelope(WireEnvelope::control(
         None,
         Some(50),
@@ -2316,10 +2322,39 @@ fn resume_selector_paginates_and_disables_unimplemented_mutations() {
     let req2 = page2_cmds
         .iter()
         .find_map(|c| match c {
-            AppCommand::SendEnvelope(e) if matches!(e.message, Message::SessionList(_)) => e.id.clone(),
+            AppCommand::SendEnvelope(e) => match &e.message {
+                Message::SessionList(p) => {
+                    assert_eq!(p.params["scope"], "local");
+                    assert_eq!(p.params["cursor"], "1");
+                    e.id.clone()
+                }
+                _ => None,
+            },
             _ => None,
         })
-        .expect("hasMore must request next session.list page");
+        .expect("hasMore must request next local session.list page");
+    let tab_cmds = app.handle_key_sequence("\t", ctx, now);
+    assert!(
+        tab_cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SendEnvelope(e)
+                if matches!(&e.message, Message::OpCancel(p) if p.target_request_id == req2)
+        )),
+        "switching to global mid-pagination must cancel in-flight local page"
+    );
+    let req_global = tab_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) => match &e.message {
+                Message::SessionList(p) => {
+                    assert_eq!(p.params["scope"], "global");
+                    e.id.clone()
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("Tab to global must request global session.list");
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,
         Some(51),
@@ -2327,7 +2362,33 @@ fn resume_selector_paginates_and_disables_unimplemented_mutations() {
             request_id: req2,
             ok: true,
             result: Some(json!({
-                "sessions": [{ "sessionId": "s-2", "path": "/tmp/s-2.jsonl", "cwd": "/repo/metis-pi", "messageCount": 3, "preview": "Second" }],
+                "sessions": [{
+                    "sessionId": "s-stale", "path": "/tmp/s-stale.jsonl",
+                    "cwd": "/repo/metis-pi", "messageCount": 1, "preview": "Stale"
+                }],
+                "hasMore": false,
+                "capabilities": { "rename": false, "delete": false }
+            })),
+            error: None,
+        }),
+    ));
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(52),
+        Message::Response(ResponsePayload {
+            request_id: req_global,
+            ok: true,
+            result: Some(json!({
+                "sessions": [
+                    {
+                        "sessionId": "s-1", "path": "/tmp/s-1.jsonl",
+                        "cwd": "/repo/metis-pi", "messageCount": 2, "preview": "First", "isLocal": true
+                    },
+                    {
+                        "sessionId": "s-other", "path": "/tmp/s-other.jsonl",
+                        "cwd": "/repo/other", "messageCount": 3, "preview": "Other", "isLocal": false
+                    }
+                ],
                 "hasMore": false,
                 "capabilities": { "rename": false, "delete": false }
             })),
@@ -2339,6 +2400,8 @@ fn resume_selector_paginates_and_disables_unimplemented_mutations() {
     let _ = app.handle_key_sequence("\x04", ctx, now);
     if let Some(ActiveSelector::Resume(r)) = &app.modals.selector {
         assert_eq!(r.sessions.len(), 2);
+        assert!(r.sessions.iter().any(|s| s.session_id == "s-other"));
+        assert!(!r.sessions.iter().any(|s| s.session_id == "s-stale"));
         assert!(!r.mutations_enabled);
         assert!(!r.is_confirming_delete());
     } else {
@@ -3969,4 +4032,102 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
     );
     let (_, ansi_tool_img) = img_app.render_ansi(None, 100, 30, &emitter);
     assert!(ansi_tool_img.contains("\x1b_G"), "hydrated toolResult image must render via Kitty pipeline");
+
+    let mut late_app = AppState::new("/repo".into(), false);
+    let _ = late_app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(1),
+        Message::RunStarted(metis_tui_protocol::RunStartedPayload {
+            run_id: "r-late-delta".into(),
+            session_id: "s1".into(),
+            stream_kind: metis_tui_protocol::StreamKind::Main,
+        }),
+    ));
+    let _ = late_app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(2),
+        Message::BlockDelta(metis_tui_protocol::BlockDeltaPayload {
+            run_id: "r-late-delta".into(),
+            live_id: "r-late-delta:msg:1".into(),
+            part_id: "0".into(),
+            block_kind: "text".into(),
+            offset: 0,
+            delta: "```mermaid\ngraph LR\n  ".into(),
+        }),
+    ));
+    let _ = late_app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(3),
+        Message::RunSettled(metis_tui_protocol::RunSettledPayload {
+            run_id: "r-late-delta".into(),
+            aborted: false,
+            will_retry: false,
+            turn_count: 1,
+            message_count: 1,
+            tool_result_count: 0,
+            stop_reason: Some("stop".into()),
+            error: None,
+        }),
+    ));
+    let _ = late_app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(4),
+        Message::BlockDelta(metis_tui_protocol::BlockDeltaPayload {
+            run_id: "r-late-delta".into(),
+            live_id: "r-late-delta:msg:1".into(),
+            part_id: "0".into(),
+            block_kind: "text".into(),
+            offset: 22,
+            delta: "Src --> Dst\n```\n".into(),
+        }),
+    ));
+    let settled_entry = late_app.store.doc.entries().first().expect("delayed delta entry");
+    assert!(!settled_entry.is_live, "delayed delta after run.settled must not reopen is_live");
+    let (_, ansi_late) = late_app.render_ansi(None, 100, 30, &emitter);
+    let mut vt_late = vt100::Parser::new(30, 100, 0);
+    vt_late.process(ansi_late.as_bytes());
+    let late_screen = vt_late.screen().contents();
+    assert!(
+        !late_screen.contains("graph LR")
+            && late_screen.contains("Src")
+            && late_screen.contains("Dst"),
+        "delayed mermaid delta after run.settled must render as completed diagram; screen=\n{late_screen}"
+    );
+
+    let mut search_app = ready_app();
+    search_app.search_daemon_enabled = true;
+    let _ = search_app.handle_paste("@foo");
+    search_app.set_pending_search_daemon_gen(2);
+    assert!(search_app.has_pending_search());
+    let stale_cmd = search_app.apply_search_daemon_result(metis_tui_widgets::ServiceOutcome::Ready(
+        metis_tui_widgets::FileAutocompleteResult {
+            generation: 1,
+            query: "foo".into(),
+            total_matched: 1,
+            total_files: 1,
+            items: vec![metis_tui_widgets::SearchFileCandidate {
+                relative_path: "old.rs".into(),
+                git_status: String::new(),
+                total_frecency_score: 0,
+            }],
+        },
+    ));
+    assert!(stale_cmd.is_none());
+    assert!(search_app.has_pending_search(), "stale generation must keep pending search active");
+    let fresh_cmd = search_app.apply_search_daemon_result(metis_tui_widgets::ServiceOutcome::Ready(
+        metis_tui_widgets::FileAutocompleteResult {
+            generation: 2,
+            query: "foo".into(),
+            total_matched: 1,
+            total_files: 1,
+            items: vec![metis_tui_widgets::SearchFileCandidate {
+                relative_path: "foo.rs".into(),
+                git_status: String::new(),
+                total_frecency_score: 0,
+            }],
+        },
+    ));
+    assert!(fresh_cmd.is_none());
+    assert!(!search_app.has_pending_search(), "matching generation must clear pending search");
+    assert!(search_app.composer.autocomplete.is_some());
 }

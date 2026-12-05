@@ -3,11 +3,11 @@
   "target": "x86_64-unknown-linux-musl",
   "source": {
     "root": "native/tui",
-    "baseRevision": "98ea1c4117f71b42e7d01bf9fa8a7bdb9859c49f",
-    "baseRef": "semantic-cpu-linux-x64-20261204.2-121-g98ea1c4",
+    "baseRevision": "f1342cd47507d972d37f09e612190f952ab552a5",
+    "baseRef": "semantic-cpu-linux-x64-20261204.2-122-gf1342cd",
     "modified": true,
     "verification": "Requires a source checkout; installed packages contain binary bytes only.",
-    "sha256": "97c91e030fc2825b25ba02271bc6fc78f783693b33bdc65d590ebf812221065f",
+    "sha256": "92eea82c095a8a96eb9f4a1c622dd8c41fb317e33680dc858d16736ffed5d476",
     "inputs": [
       {
         "path": "native/tui/Cargo.lock",
@@ -35,11 +35,11 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/app/runtime.rs",
-        "sha256": "92bd48a0d3d8e810dfdada36327cf25ec15c460173bd332663d4202cc023da72"
+        "sha256": "d326c8b95e776d89c66954f143a53a23676a2b4fa1dbfc28b4a364243125049a"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/app/state.rs",
-        "sha256": "d4b7fe64354755b7d69b6793eb0b9d8a71b8c59dd57fb55f627a2406c73412db"
+        "sha256": "e9321947ef0f71ff1fe3fd081ca48cb7bcd0d5670b3ab0e929cd8c20722f90e1"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/backend.rs",
@@ -51,11 +51,11 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/commands/hydrate.rs",
-        "sha256": "0213860e375b44d02b66f35152137e9f5fb9fc2aba9df5786ace78831a7d1765"
+        "sha256": "2473ce5ecda4657e30fb853fe016eae9a32fa3eea0eec63eda6f462f30c5a279"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/commands/mod.rs",
-        "sha256": "cbd612517b7e51fe3f68819c22c11d8bd9e93f12c2c892f4b07ec69f8d733e2a"
+        "sha256": "243de8eec99a3e1bd6a8d8e6cf35c18c58086da68f3f085d963e5e4f3c5ac43b"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/composer.rs",
@@ -75,7 +75,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/history/store.rs",
-        "sha256": "31f23d336ff5f752840a5fd5bfb4ae68a91bdbc6925356a7a5e49b51c633e01b"
+        "sha256": "9c32cae9d83a3820b2eda611944bfbab9ee33514f1c1d3e66688d4d94e18f6a7"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/input_bridge.rs",
@@ -115,11 +115,11 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/store.rs",
-        "sha256": "f5e21106ad9149f0a48e3f0d98655f94dffc90420cb21e915591fb7012150e05"
+        "sha256": "84035076201202cbdcb2aa31bd03eb62b96978ab2bdd104e67ec5ab363985e90"
       },
       {
         "path": "native/tui/crates/metis-tui-app/tests/app_and_vt100.rs",
-        "sha256": "0fa939ef5b62320c9ae9169f46cb1f997239a34f48a63b89775a1340534b976b"
+        "sha256": "ea7d69eff0a1dd4587353763dd687d41c620de783ff1106218f3cdc0334b5d8e"
       },
       {
         "path": "native/tui/crates/metis-tui-app/tests/node_host_e2e.rs",
@@ -395,7 +395,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-widgets/src/selectors/session.rs",
-        "sha256": "45fa94956429c1c3eb76c97cdfaca18a22de99e9172c745ef9aaf0ae212bf323"
+        "sha256": "c86770c4d2f7a8cd69a7ad7abbbd21bf9194019fdcd3a60e0e16f1f764b19316"
       },
       {
         "path": "native/tui/crates/metis-tui-widgets/src/selectors/settings_auth.rs",
@@ -456,8 +456,8 @@
   "assets": [
     {
       "path": "assets/native-tools/tui/linux-x64/metis",
-      "sha256": "de74ca5c970c230012b209d666aa717be4a3977c64213e685d0b9e157985b6f8",
-      "bytes": 7642496,
+      "sha256": "8063dc71aabd3b3b9ab29ce66239fb728d2b2fa6a15e6ccb80430d9718ae9b88",
+      "bytes": 7646592,
       "abi": {
         "machine": "x86-64",
         "type": "static-pie",

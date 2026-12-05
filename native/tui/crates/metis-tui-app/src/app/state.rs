@@ -182,6 +182,10 @@ impl AppState {
         }
     }
 
+    pub fn has_pending_search(&self) -> bool {
+        self.pending_search.is_some()
+    }
+
     pub fn apply_search_daemon_result(
         &mut self,
         outcome: ServiceOutcome<FileAutocompleteResult>,

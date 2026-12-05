@@ -128,14 +128,16 @@ impl NativeServicesRuntime {
             }
             state.apply_git_changes(outcome);
         }
-        if self.search_pending
+        while self.search_pending
             && let Some(client) = &self.search
             && let Some(outcome) = client.poll_file_search()
         {
-            self.search_pending = false;
-            dirty = true;
             if let Some(cmd) = state.apply_search_daemon_result(outcome) {
                 cmds.push(cmd);
+            }
+            self.search_pending = state.has_pending_search();
+            if !self.search_pending {
+                dirty = true;
             }
         }
         (dirty, cmds)
