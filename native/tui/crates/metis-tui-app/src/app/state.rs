@@ -479,7 +479,6 @@ impl AppState {
                         let (req_id, submitted, attached) = self.pending_prompt.take().unwrap();
                         match ack.disposition {
                             TurnDisposition::Started | TurnDisposition::Queued | TurnDisposition::Handled => {
-                                self.composer.reset_after_submit(&submitted);
                                 if ack.disposition == TurnDisposition::Started
                                     || ack.disposition == TurnDisposition::Queued
                                 {
@@ -515,6 +514,9 @@ impl AppState {
                                 }
                             }
                             TurnDisposition::Error | TurnDisposition::Unknown(_) => {
+                                if self.composer.text().is_empty() && !submitted.is_empty() {
+                                    self.composer.set_text(submitted);
+                                }
                                 if let Some(err) = ack.error {
                                     self.store.push_notification(NotifyLevel::Error, err);
                                 }
@@ -1311,6 +1313,7 @@ impl AppState {
                     }
                     let req_id = self.next_req_id("turn");
                     let attached_files = self.composer.attached_images().to_vec();
+                    self.composer.reset_after_submit(&text);
                     self.pending_prompt = Some((req_id.clone(), text.clone(), attached_files));
                     return vec![AppCommand::control(
                         Some(req_id),

@@ -3137,6 +3137,192 @@ fn round4_external_handoff_custom_message_tool_merge_over_256k_and_buffered_delt
     assert!(!huge_text.contains("\"mimeType\""));
     assert!(!huge_text.contains("AAAAAAAAAA"));
 
+    app.store.doc.apply_history_page(
+        None,
+        metis_tui_protocol::HistoryPagePayload {
+            snapshot: sample_snapshot(),
+            items: vec![metis_tui_protocol::HistoryItem {
+                entry_id: "u-cjk-huge".into(),
+                parent_id: None,
+                entry_type: "message".into(),
+                role: Some("user".into()),
+                timestamp: "2026-01-01T00:00:03Z".into(),
+                custom_type: None,
+                tool_call_id: None,
+                parent_tool_call_id: None,
+                group_key: None,
+                preview_text: None,
+                body: None,
+                truncated: true,
+                oversized: true,
+                raw_bytes: 300_000,
+                body_ref: Some(metis_tui_protocol::BodyRef {
+                    entry_id: "u-cjk-huge".into(),
+                    block_id: None,
+                    total_bytes: 300_000,
+                    mime_type: None,
+                }),
+            }],
+            older_cursor: None,
+            newer_cursor: None,
+            has_more_older: false,
+            has_more_newer: false,
+            high_water_seq: 35,
+            active_run_ids: Vec::new(),
+            skipped_hidden: 0,
+            budget_exhausted: false,
+            stale: false,
+            viewport_generation: 0,
+        },
+    );
+    let cjk_prefix = format!(
+        "{{\"id\":\"u-cjk-huge\",\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"x{}",
+        "中文测试🚀".repeat(25_000)
+    );
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(36),
+        Message::BodyPartResult(metis_tui_protocol::BodyPartResultPayload {
+            entry_id: "u-cjk-huge".into(),
+            block_id: None,
+            byte_offset: 0,
+            total_bytes: 300_000,
+            text: Some(cjk_prefix),
+            blob_id: None,
+            eof: false,
+            truncated: true,
+        }),
+    ));
+    let cjk_text = &app.store.doc.entries()[0].hydrated.as_ref().unwrap().blocks[0].text;
+    assert!(cjk_text.contains("中文测试🚀"));
+    assert!(cjk_text.len() <= 4096);
+
+    app.composer.set_text("First message".into());
+    let pending_cmds = app.handle_key_sequence("\r", ctx, now);
+    let pending_id = pending_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::TurnPrompt(_)) => e.id.clone(),
+            _ => None,
+        })
+        .unwrap();
+    app.composer.set_text("Draft typed before ack".into());
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        Some(pending_id),
+        Some(37),
+        Message::TurnAck(TurnAckPayload {
+            disposition: TurnDisposition::Started,
+            run_id: Some("r-draft".into()),
+            error: None,
+        }),
+    ));
+    assert_eq!(app.composer.text(), "Draft typed before ack");
+
+    let frozen_leaf = app.store.doc.snapshot().unwrap().snapshot_leaf_id.clone();
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(38),
+        Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
+            live_id: Some("external-user:tail-1".into()),
+            entry_id: "tail-1".into(),
+            parent_id: frozen_leaf.clone(),
+            entry_type: "message".into(),
+            durability: metis_tui_protocol::Durability::Written,
+            snapshot_leaf_id: Some("tail-1".into()),
+            store_generation: 99,
+        }),
+    ));
+    assert_eq!(app.store.doc.snapshot().unwrap().snapshot_leaf_id, frozen_leaf);
+
+    let mut replaced_store = metis_tui_app::history::DocStore::default();
+    let _ = replaced_store.reset_for_session(None);
+    replaced_store.buffer_live_event(WireEnvelope::data(
+        None,
+        Some(10),
+        Message::BlockDelta(metis_tui_protocol::BlockDeltaPayload {
+            run_id: "old-session-run".into(),
+            live_id: "old-session-run:msg:1".into(),
+            part_id: "0".into(),
+            block_kind: "text".into(),
+            offset: 0,
+            delta: "Stale delta from old session".into(),
+        }),
+    ));
+    match replaced_store.apply_history_page(
+        None,
+        metis_tui_protocol::HistoryPagePayload {
+            snapshot: sample_snapshot(),
+            items: Vec::new(),
+            older_cursor: None,
+            newer_cursor: None,
+            has_more_older: false,
+            has_more_newer: false,
+            high_water_seq: 15,
+            active_run_ids: Vec::new(),
+            skipped_hidden: 0,
+            budget_exhausted: false,
+            stale: false,
+            viewport_generation: 0,
+        },
+    ) {
+        metis_tui_app::history::PageApplyOutcome::Applied { drained_live_events, .. } => {
+            assert!(drained_live_events.is_empty());
+        }
+        other => panic!("expected empty drained events for replaced session, got {other:?}"),
+    }
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(39),
+        Message::DecisionOpen(metis_tui_protocol::DecisionOpenPayload {
+            request_id: "pruner-r5".into(),
+            kind: metis_tui_protocol::DecisionKind::Form,
+            title: "Pruner Settings".into(),
+            message: None,
+            options: Vec::new(),
+            fields: vec![metis_tui_protocol::DecisionField {
+                id: "compactionSummaryMaxTokens".into(),
+                label: "Compaction summary max tokens".into(),
+                kind: "select".into(),
+                required: false,
+                secret: false,
+                placeholder: None,
+                default_value: Some(json!(8000)),
+                options: vec![
+                    metis_tui_protocol::DecisionOption {
+                        id: "0".into(),
+                        label: "0".into(),
+                        description: None,
+                        preview_markdown: None,
+                    },
+                    metis_tui_protocol::DecisionOption {
+                        id: "4096".into(),
+                        label: "4096".into(),
+                        description: None,
+                        preview_markdown: None,
+                    },
+                ],
+            }],
+            prefill: None,
+            placeholder: None,
+            deadline_ms: None,
+            blocked_kind: BlockedKind::Input,
+            cancellable: true,
+        }),
+    ));
+    let save_cmds = app.handle_key_sequence("\x13", ctx, now + Duration::from_millis(50));
+    let saved = save_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) => match &e.message {
+                Message::DecisionReply(r) if r.request_id == "pruner-r5" => r.values.clone(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("Ctrl+S on pruner decision form must emit DecisionReply");
+    assert_eq!(saved["compactionSummaryMaxTokens"], json!(8000));
+
     let mut store = metis_tui_app::history::DocStore::default();
     let _ = store.reset_for_session(None);
     store.buffer_live_event(WireEnvelope::data(

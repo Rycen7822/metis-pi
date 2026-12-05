@@ -416,22 +416,22 @@ impl DocStore {
                         Message::BlockDelta(d) => {
                             !linked_in_page.contains(&d.live_id)
                                 && !self.id_to_index.contains_key(&d.live_id)
-                                && (active_runs.is_empty() || active_runs.contains(d.run_id.as_str()))
+                                && active_runs.contains(d.run_id.as_str())
                         }
                         Message::ToolStarted(t) => {
                             !self.tool_id_to_index.contains_key(&t.tool_call_id)
                                 && !linked_in_page.contains(&t.live_id)
-                                && (active_runs.is_empty() || active_runs.contains(t.run_id.as_str()))
+                                && active_runs.contains(t.run_id.as_str())
                         }
                         Message::ToolPreview(t) => {
                             !self.tool_id_to_index.contains_key(&t.tool_call_id)
                                 && !linked_in_page.contains(&t.live_id)
-                                && (active_runs.is_empty() || active_runs.contains(t.run_id.as_str()))
+                                && active_runs.contains(t.run_id.as_str())
                         }
                         Message::ToolFinished(t) => {
                             !self.tool_id_to_index.contains_key(&t.tool_call_id)
                                 && !linked_in_page.contains(&t.live_id)
-                                && (active_runs.is_empty() || active_runs.contains(t.run_id.as_str()))
+                                && active_runs.contains(t.run_id.as_str())
                         }
                         _ => false,
                     }
@@ -812,11 +812,6 @@ impl DocStore {
     }
 
     pub fn apply_entry_link(&mut self, payload: EntryLinkPayload) {
-        if let Some(snap) = &mut self.snapshot {
-            snap.snapshot_leaf_id = payload.snapshot_leaf_id.clone();
-            snap.store_generation = payload.store_generation;
-        }
-
         let Some(live_id) = payload.live_id.as_deref() else {
             return;
         };
@@ -1827,7 +1822,11 @@ fn extract_json_string_field_values(raw: &str, key: &str, max_items: usize) -> V
             }
             rest = &after_colon[end + 1..];
         } else {
-            let truncated_slice = &after_colon[1..after_colon.len().min(4096)];
+            let mut end_idx = after_colon.len().min(4096);
+            while end_idx > 1 && !after_colon.is_char_boundary(end_idx) {
+                end_idx -= 1;
+            }
+            let truncated_slice = &after_colon[1..end_idx];
             let cleaned = truncated_slice
                 .replace("\\n", "\n")
                 .replace("\\t", "\t")

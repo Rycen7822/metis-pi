@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { copyFile, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { NativeAuthController, type PiAuthRuntimeLike } from "./auth-ops.ts";
@@ -25,6 +25,7 @@ interface PiEntryAppendedEvent {
 		display?: boolean;
 	};
 	durability: "memory" | "written" | "synced";
+	clientSubmissionId?: string;
 }
 
 interface PiSessionManagerLike {
@@ -32,6 +33,7 @@ interface PiSessionManagerLike {
 	getLeafId(): string | null;
 	getCwd?(): string;
 	getSessionDir?(): string;
+	getSessionFile?(): string | undefined;
 	getCustomSessionDir?(): string | undefined;
 	getEntryMetadata(id: string): unknown;
 	getEntriesMetadata(): unknown[];
@@ -70,6 +72,7 @@ export interface PiAgentSessionLike {
 			expandPromptTemplates?: boolean;
 			streamingBehavior?: "steer" | "followUp";
 			preflightResult?: (result: "handled" | "queued" | "started") => void;
+			clientSubmissionId?: string;
 		},
 	): Promise<void>;
 	steer?(text: string, images?: PiImageContent[]): Promise<void>;
@@ -82,10 +85,13 @@ export interface PiAgentSessionLike {
 		options?: { excludeFromContext?: boolean; signal?: AbortSignal },
 	): Promise<unknown>;
 	abortBash?(): void;
-	setModel?(model: unknown): Promise<void>;
+	setModel?(model: unknown, options?: { persist?: boolean }): Promise<void>;
 	cycleModel?(direction?: "forward" | "backward"): Promise<unknown>;
-	setThinkingLevel?(level: string): void;
+	setThinkingLevel?(level: string, options?: { persist?: boolean }): void;
 	cycleThinkingLevel?(): unknown;
+	readonly scopedModels?: ReadonlyArray<{ model: PiModelLike; thinkingLevel?: string }>;
+	setScopedModels?(scopedModels: Array<{ model: PiModelLike; thinkingLevel?: string }>): void;
+	exportToHtml?(outputPath?: string): Promise<string>;
 	navigateTree?(targetId: string, options?: Record<string, unknown>): Promise<unknown>;
 	getUserMessagesForForking?(): Array<{ entryId: string; text: string }>;
 	getSessionStats?(): unknown;
@@ -139,6 +145,8 @@ export interface PiSettingsManagerLike {
 	getAutocompleteMaxVisible?(): number;
 	setAutocompleteMaxVisible?(maxVisible: number): void;
 	setFullscreenScrollbar?(mode: string): void;
+	getEnabledModels?(): string[] | undefined;
+	setEnabledModels?(patterns: string[] | undefined): void;
 }
 
 export interface PiRuntimeLike {
@@ -178,6 +186,7 @@ export interface AdaptRuntimeOptions {
 	initialPrompt?: StartupPromptSpec;
 	sendAuthResult?: HostBootstrapContext["sendAuthResult"];
 	persistProjectTrust?: (cwd: string, trusted: boolean) => void;
+	setProjectTrust?: (cwd: string, trusted: boolean, remember?: boolean) => Promise<boolean>;
 }
 
 const RESUME_PAGE_MAX_BYTES = 64 * 1024;
@@ -197,6 +206,7 @@ interface PiHeadlessModule {
 		sessionDir?: string;
 		parsed?: PiParsedArgsLike;
 		startupDiagnostics?: Array<{ type: "error" | "warning" | "info"; message: string }>;
+		setProjectTrust?(cwd: string, trusted: boolean, remember?: boolean): Promise<boolean>;
 	}>;
 	SessionManager?: {
 		list(
@@ -415,7 +425,7 @@ export function createBootPrompter(ctx: HostBootstrapContext, listSessions?: PiS
 
 function adaptSessionManager(
 	getSm: () => PiSessionManagerLike,
-	resolveLiveId?: (entry: PiEntryAppendedEvent["entry"]) => string | undefined,
+	resolveLiveId?: (entry: PiEntryAppendedEvent["entry"], clientSubmissionId?: string) => string | undefined,
 ): HeadlessSessionAdapter["sessionManager"] {
 	return {
 		getSessionId: () => getSm().getSessionId(),
@@ -434,7 +444,7 @@ function adaptSessionManager(
 			const sm = getSm();
 			if (!sm.onEntryAppended) return () => {};
 			return sm.onEntryAppended((ev) => {
-				const liveId = resolveLiveId?.(ev.entry);
+				const liveId = resolveLiveId?.(ev.entry, ev.clientSubmissionId);
 				listener({
 					entryId: ev.entry.id,
 					parentId: ev.entry.parentId ?? null,
@@ -688,6 +698,7 @@ export function adaptRuntimeToAdapter(
 			...(images && images.length > 0 ? { images } : {}),
 			...(expandTemplates !== undefined ? { expandPromptTemplates: expandTemplates } : {}),
 			...(streamingBehavior ? { streamingBehavior } : {}),
+			...(submitLiveId ? { clientSubmissionId: submitLiveId } : {}),
 			preflightResult: finishPreflight,
 		};
 		const done = Promise.resolve()
@@ -729,7 +740,14 @@ export function adaptRuntimeToAdapter(
 		pendingAssistantLiveIds.push(liveId);
 		return liveId;
 	};
-	const resolveLiveId = (entry: PiEntryAppendedEvent["entry"]): string | undefined => {
+	const resolveLiveId = (
+		entry: PiEntryAppendedEvent["entry"],
+		clientSubmissionId?: string,
+	): string | undefined => {
+		if (clientSubmissionId) {
+			removePendingPrompt(clientSubmissionId);
+			return clientSubmissionId;
+		}
 		if (entry.type === "custom_message" && entry.display !== false) {
 			const customType = typeof entry.customType === "string" && entry.customType ? entry.customType : "custom";
 			return `external-custom:${customType}`;
@@ -738,7 +756,10 @@ export function adaptRuntimeToAdapter(
 		const msg = entry.message as { role?: unknown; toolCallId?: unknown; content?: unknown };
 		if (msg.role === "user") {
 			const entryText = extractUserText(msg).trim();
-			let idx = pendingClientPrompts.findIndex((p) => p.text.trim() === entryText);
+			let idx = pendingClientPrompts.findIndex((p) => {
+				const raw = p.text.trim();
+				return raw === entryText || (raw.length > 0 && entryText.startsWith(`${raw}\n\n`));
+			});
 			if (idx < 0 && entryText.length > 0) {
 				idx = pendingClientPrompts.findIndex((p) => p.text.trimStart().startsWith("/"));
 			}
@@ -966,7 +987,7 @@ export function adaptRuntimeToAdapter(
 						models.find((m) => m.provider === provider && m.id === modelId) ??
 						runtime.services.modelRuntime?.getModel?.(provider, modelId);
 					if (!found) throw new Error(`Model not found: ${provider}/${modelId}`);
-					await session.setModel(found);
+					await session.setModel(found, params.persist === true ? { persist: true } : undefined);
 					return serializeModelChoice(found, found);
 				}
 				case "model.cycle": {
@@ -976,8 +997,46 @@ export function adaptRuntimeToAdapter(
 				}
 				case "thinking.set":
 					if (typeof params.level !== "string" || !session.setThinkingLevel) throw new UnsupportedControlOpError(type);
-					session.setThinkingLevel(params.level);
+					session.setThinkingLevel(params.level, params.persist === true ? { persist: true } : undefined);
 					return { level: params.level };
+				case "scoped_models.get": {
+					const available = await resolveAvailableModels(runtime.services.modelRuntime);
+					const enabledPatterns = runtime.services.settingsManager.getEnabledModels?.();
+					const activeScoped = session.scopedModels ?? [];
+					const enabledKeys = new Set<string>(
+						enabledPatterns && enabledPatterns.length > 0
+							? enabledPatterns
+							: activeScoped.map((s) => `${s.model.provider}/${s.model.id}`),
+					);
+					const hasScope = enabledKeys.size > 0;
+					return {
+						models: available.map((m) => {
+							const ref = `${m.provider}/${m.id}`;
+							return {
+								provider: m.provider,
+								modelId: m.id,
+								enabled: hasScope ? enabledKeys.has(ref) || enabledKeys.has(m.id) : true,
+							};
+						}),
+					};
+				}
+				case "scoped_models.set": {
+					const rawModels = Array.isArray(params.models)
+						? params.models.filter((m): m is string => typeof m === "string" && m.trim().length > 0)
+						: [];
+					const smgr = runtime.services.settingsManager;
+					smgr.setEnabledModels?.(rawModels.length > 0 ? rawModels : undefined);
+					await smgr.flush?.();
+					if (session.setScopedModels) {
+						const available = await resolveAvailableModels(runtime.services.modelRuntime);
+						const wanted = new Set(rawModels);
+						const nextScoped = available
+							.filter((m) => wanted.has(`${m.provider}/${m.id}`) || wanted.has(m.id))
+							.map((model) => ({ model }));
+						session.setScopedModels(nextScoped);
+					}
+					return { models: rawModels };
+				}
 				case "thinking.cycle":
 					if (!session.cycleThinkingLevel) throw new UnsupportedControlOpError(type);
 					return { level: session.cycleThinkingLevel() };
@@ -1080,8 +1139,13 @@ export function adaptRuntimeToAdapter(
 				case "trust.set": {
 					const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : (session.sessionManager.getCwd?.() ?? process.cwd());
 					const trusted = Boolean(params.trusted);
+					const remember = params.remember !== false;
+					if (options.setProjectTrust) {
+						const currentTrusted = await options.setProjectTrust(cwd, trusted, remember);
+						return { cwd, trusted: currentTrusted };
+					}
 					runtime.services.settingsManager.setProjectTrusted?.(trusted);
-					if (params.remember !== false) {
+					if (remember) {
 						options.persistProjectTrust?.(cwd, trusted);
 					}
 					await session.reload?.();
@@ -1099,6 +1163,32 @@ export function adaptRuntimeToAdapter(
 				case "session.stats":
 					if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
 					return session.getSessionStats();
+				case "session.export_html": {
+					if (!session.exportToHtml) throw new UnsupportedControlOpError(type);
+					const outPath = typeof params.path === "string" && params.path.trim() ? params.path.trim() : undefined;
+					const written = await session.exportToHtml(outPath);
+					return { path: written };
+				}
+				case "session.export_jsonl": {
+					const cwd = session.sessionManager.getCwd?.() ?? process.cwd();
+					const defaultName = `pi-session-${session.sessionManager.getSessionId()}.jsonl`;
+					const rawPath = typeof params.path === "string" && params.path.trim() ? params.path.trim() : defaultName;
+					const targetPath = path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath);
+					const sessionFile = session.sessionManager.getSessionFile?.();
+					if (sessionFile && existsSync(sessionFile)) {
+						await copyFile(sessionFile, targetPath);
+					} else {
+						const metas = session.sessionManager.getEntriesMetadata() as Array<{ id?: string }>;
+						const lines: string[] = [];
+						for (const meta of metas) {
+							if (!meta.id) continue;
+							const entry = session.sessionManager.getEntry?.(meta.id) ?? session.sessionManager.getEntryForScan?.(meta.id);
+							if (entry) lines.push(JSON.stringify(entry));
+						}
+						await writeFile(targetPath, lines.length > 0 ? `${lines.join("\n")}\n` : "", "utf8");
+					}
+					return { path: targetPath };
+				}
 				case "settings.get":
 					return readHostSettings(runtime.services.settingsManager);
 				case "settings.update": {
@@ -1187,6 +1277,7 @@ export function createPiNativeHostBootstrap(cliArgs: NativeHostCliArgs) {
 			initialPrompt,
 			sendAuthResult: ctx.sendAuthResult,
 			persistProjectTrust,
+			setProjectTrust: result.setProjectTrust,
 		});
 	};
 }

@@ -595,10 +595,20 @@ pub(super) fn apply_condense_values(form: &mut CondenseFormModal, v: &Value) {
         return;
     };
     for field in &mut form.fields {
-        if let Some(val) = map.get(&field.id)
-            && let Some(pos) = field.options.iter().position(|o| &o.value == val)
-        {
-            field.selected = pos;
+        if let Some(val) = map.get(&field.id) {
+            if let Some(pos) = field.options.iter().position(|o| &o.value == val) {
+                field.selected = pos;
+            } else if !val.is_null() {
+                let label = match val {
+                    Value::String(s) => format!("{s} (current)"),
+                    other => format!("{other} (current)"),
+                };
+                field.options.push(metis_tui_widgets::CondenseOption {
+                    label,
+                    value: val.clone(),
+                });
+                field.selected = field.options.len() - 1;
+            }
         }
     }
 }

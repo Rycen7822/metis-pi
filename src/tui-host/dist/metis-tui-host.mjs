@@ -4,7 +4,7 @@ import { createRequire as __metisCreateRequire } from "node:module"; const requi
 // src/tui-host/cli.ts
 import { randomUUID as randomUUID4 } from "node:crypto";
 import { existsSync as existsSync2, realpathSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { copyFile, readFile, writeFile } from "node:fs/promises";
 import path3 from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -2974,7 +2974,7 @@ function adaptSessionManager(getSm, resolveLiveId) {
       if (!sm.onEntryAppended) return () => {
       };
       return sm.onEntryAppended((ev) => {
-        const liveId = resolveLiveId?.(ev.entry);
+        const liveId = resolveLiveId?.(ev.entry, ev.clientSubmissionId);
         listener({
           entryId: ev.entry.id,
           parentId: ev.entry.parentId ?? null,
@@ -3193,6 +3193,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       ...images && images.length > 0 ? { images } : {},
       ...expandTemplates !== void 0 ? { expandPromptTemplates: expandTemplates } : {},
       ...streamingBehavior ? { streamingBehavior } : {},
+      ...submitLiveId ? { clientSubmissionId: submitLiveId } : {},
       preflightResult: finishPreflight
     };
     const done = Promise.resolve().then(() => session.prompt(text, promptOptions)).then(() => {
@@ -3231,7 +3232,11 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     pendingAssistantLiveIds.push(liveId);
     return liveId;
   };
-  const resolveLiveId = (entry) => {
+  const resolveLiveId = (entry, clientSubmissionId) => {
+    if (clientSubmissionId) {
+      removePendingPrompt(clientSubmissionId);
+      return clientSubmissionId;
+    }
     if (entry.type === "custom_message" && entry.display !== false) {
       const customType = typeof entry.customType === "string" && entry.customType ? entry.customType : "custom";
       return `external-custom:${customType}`;
@@ -3240,7 +3245,12 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     const msg = entry.message;
     if (msg.role === "user") {
       const entryText = extractUserText(msg).trim();
-      let idx = pendingClientPrompts.findIndex((p) => p.text.trim() === entryText);
+      let idx = pendingClientPrompts.findIndex((p) => {
+        const raw = p.text.trim();
+        return raw === entryText || raw.length > 0 && entryText.startsWith(`${raw}
+
+`);
+      });
       if (idx < 0 && entryText.length > 0) {
         idx = pendingClientPrompts.findIndex((p) => p.text.trimStart().startsWith("/"));
       }
@@ -3457,7 +3467,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           const models = await resolveAvailableModels(runtime.services.modelRuntime);
           const found = models.find((m) => m.provider === provider && m.id === modelId) ?? runtime.services.modelRuntime?.getModel?.(provider, modelId);
           if (!found) throw new Error(`Model not found: ${provider}/${modelId}`);
-          await session.setModel(found);
+          await session.setModel(found, params.persist === true ? { persist: true } : void 0);
           return serializeModelChoice(found, found);
         }
         case "model.cycle": {
@@ -3467,8 +3477,40 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         }
         case "thinking.set":
           if (typeof params.level !== "string" || !session.setThinkingLevel) throw new UnsupportedControlOpError(type);
-          session.setThinkingLevel(params.level);
+          session.setThinkingLevel(params.level, params.persist === true ? { persist: true } : void 0);
           return { level: params.level };
+        case "scoped_models.get": {
+          const available = await resolveAvailableModels(runtime.services.modelRuntime);
+          const enabledPatterns = runtime.services.settingsManager.getEnabledModels?.();
+          const activeScoped = session.scopedModels ?? [];
+          const enabledKeys = new Set(
+            enabledPatterns && enabledPatterns.length > 0 ? enabledPatterns : activeScoped.map((s) => `${s.model.provider}/${s.model.id}`)
+          );
+          const hasScope = enabledKeys.size > 0;
+          return {
+            models: available.map((m) => {
+              const ref = `${m.provider}/${m.id}`;
+              return {
+                provider: m.provider,
+                modelId: m.id,
+                enabled: hasScope ? enabledKeys.has(ref) || enabledKeys.has(m.id) : true
+              };
+            })
+          };
+        }
+        case "scoped_models.set": {
+          const rawModels = Array.isArray(params.models) ? params.models.filter((m) => typeof m === "string" && m.trim().length > 0) : [];
+          const smgr = runtime.services.settingsManager;
+          smgr.setEnabledModels?.(rawModels.length > 0 ? rawModels : void 0);
+          await smgr.flush?.();
+          if (session.setScopedModels) {
+            const available = await resolveAvailableModels(runtime.services.modelRuntime);
+            const wanted = new Set(rawModels);
+            const nextScoped = available.filter((m) => wanted.has(`${m.provider}/${m.id}`) || wanted.has(m.id)).map((model) => ({ model }));
+            session.setScopedModels(nextScoped);
+          }
+          return { models: rawModels };
+        }
         case "thinking.cycle":
           if (!session.cycleThinkingLevel) throw new UnsupportedControlOpError(type);
           return { level: session.cycleThinkingLevel() };
@@ -3571,8 +3613,13 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         case "trust.set": {
           const cwd = typeof params.cwd === "string" && params.cwd ? params.cwd : session.sessionManager.getCwd?.() ?? process.cwd();
           const trusted = Boolean(params.trusted);
+          const remember = params.remember !== false;
+          if (options.setProjectTrust) {
+            const currentTrusted2 = await options.setProjectTrust(cwd, trusted, remember);
+            return { cwd, trusted: currentTrusted2 };
+          }
           runtime.services.settingsManager.setProjectTrusted?.(trusted);
-          if (params.remember !== false) {
+          if (remember) {
             options.persistProjectTrust?.(cwd, trusted);
           }
           await session.reload?.();
@@ -3590,6 +3637,33 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         case "session.stats":
           if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
           return session.getSessionStats();
+        case "session.export_html": {
+          if (!session.exportToHtml) throw new UnsupportedControlOpError(type);
+          const outPath = typeof params.path === "string" && params.path.trim() ? params.path.trim() : void 0;
+          const written = await session.exportToHtml(outPath);
+          return { path: written };
+        }
+        case "session.export_jsonl": {
+          const cwd = session.sessionManager.getCwd?.() ?? process.cwd();
+          const defaultName = `pi-session-${session.sessionManager.getSessionId()}.jsonl`;
+          const rawPath = typeof params.path === "string" && params.path.trim() ? params.path.trim() : defaultName;
+          const targetPath = path3.isAbsolute(rawPath) ? rawPath : path3.resolve(cwd, rawPath);
+          const sessionFile = session.sessionManager.getSessionFile?.();
+          if (sessionFile && existsSync2(sessionFile)) {
+            await copyFile(sessionFile, targetPath);
+          } else {
+            const metas = session.sessionManager.getEntriesMetadata();
+            const lines = [];
+            for (const meta of metas) {
+              if (!meta.id) continue;
+              const entry = session.sessionManager.getEntry?.(meta.id) ?? session.sessionManager.getEntryForScan?.(meta.id);
+              if (entry) lines.push(JSON.stringify(entry));
+            }
+            await writeFile(targetPath, lines.length > 0 ? `${lines.join("\n")}
+` : "", "utf8");
+          }
+          return { path: targetPath };
+        }
         case "settings.get":
           return readHostSettings(runtime.services.settingsManager);
         case "settings.update": {
@@ -3666,7 +3740,8 @@ function createPiNativeHostBootstrap(cliArgs) {
       sessionDir: result.sessionDir,
       initialPrompt,
       sendAuthResult: ctx.sendAuthResult,
-      persistProjectTrust
+      persistProjectTrust,
+      setProjectTrust: result.setProjectTrust
     });
   };
 }

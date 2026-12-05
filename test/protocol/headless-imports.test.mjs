@@ -463,7 +463,7 @@ test("cli host adapter: permission blockedKind, prompt error/attachments/steer, 
 	const link = await waitFor((f) => f.type === "entry.link" && f.payload.entryId === "entry-s2-1", "s2 entry.link");
 	assert.equal(link.payload.entryId, "entry-s2-1");
 
-	send({ v: 1, lane: "control", id: "bad-op", type: "session.export_jsonl", payload: {} });
+	send({ v: 1, lane: "control", id: "bad-op", type: "session.import_jsonl", payload: {} });
 	const badResp = await waitFor((f) => f.type === "response" && f.payload.requestId === "bad-op", "unsupported response");
 	assert.equal(badResp.payload.ok, false);
 	assert.equal(badResp.payload.error.code, "UNSUPPORTED_MESSAGE");
@@ -718,6 +718,18 @@ process.on("exit", () => {
 	const setResp = await waitFor((e) => e.type === "response" && e.payload?.requestId === "ms1", "model.set response");
 	assert.equal(setResp.payload.ok, true);
 	assert.equal(setResp.payload.result.modelId, "offline-beta");
+
+	socket.write(encodeJsonLine({ v: 1, lane: "control", id: "tr-off", type: "trust.set", payload: { trusted: false, remember: true } }));
+	const trOff = await waitFor((e) => e.type === "response" && e.payload?.requestId === "tr-off", "trust.set false");
+	assert.equal(trOff.payload.ok, true);
+	assert.equal(trOff.payload.result.trusted, false);
+
+	socket.write(encodeJsonLine({ v: 1, lane: "control", id: "sn-tr", type: "session.new", payload: {} }));
+	await waitFor((e) => e.type === "response" && e.payload?.requestId === "sn-tr", "session.new after revoke");
+	socket.write(encodeJsonLine({ v: 1, lane: "control", id: "tr-chk", type: "trust.get", payload: {} }));
+	const trChk = await waitFor((e) => e.type === "response" && e.payload?.requestId === "tr-chk", "trust.get after session.new");
+	assert.equal(trChk.payload.ok, true);
+	assert.equal(trChk.payload.result.trusted, false);
 
 	child.stdin.end();
 	const exitCode = await new Promise((resolve) => {

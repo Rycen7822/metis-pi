@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -2277,4 +2277,118 @@ test("cli host handles external user/custom messages, startup preflight error, n
 	assert.equal(tsResp.payload.result.trusted, true);
 	assert.deepEqual(persistedTrust, { cwd: "/repo/r4", val: true });
 	assert.equal(reloaded, 1);
+
+	let lastPromptOpts = null;
+	runtime.session.prompt = async (_text, opts) => {
+		lastPromptOpts = opts;
+		opts?.preflightResult?.("started");
+	};
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "p-img", type: "turn.prompt", payload: { text: "Check screenshot" } });
+	const imgAck = await harness.nextFrame((f) => f.type === "turn.ack" && f.id === "p-img");
+	assert.equal(imgAck.payload.disposition, "started");
+	assert.equal(lastPromptOpts?.clientSubmissionId, "local-p-img");
+	const resizedEntry = {
+		id: "usr-img-1",
+		type: "message",
+		message: { role: "user", content: "Check screenshot\n\n[Image: original 2560x1440, scaled to 1568x882]" },
+	};
+	sm.append(resizedEntry, { emitAppend: false });
+	for (const fn of rawAppendListeners) fn({ entry: resizedEntry, durability: "written", clientSubmissionId: "local-p-img" });
+	const imgLink = await harness.nextFrame((f) => f.type === "entry.link" && f.payload.entryId === "usr-img-1");
+	assert.equal(imgLink.payload.liveId, "local-p-img");
+
+	let savedModelOpts = null;
+	let savedThinkingOpts = null;
+	let enabledModels = ["openai/gpt-5.4"];
+	let scopedSet = null;
+	let htmlExportPath = null;
+	runtime.services.modelRuntime = {
+		getAvailable: async () => [
+			{ provider: "openai", id: "gpt-5.4", name: "GPT-5.4" },
+			{ provider: "anthropic", id: "claude-4", name: "Claude 4" },
+		],
+	};
+	runtime.services.settingsManager.getEnabledModels = () => enabledModels;
+	runtime.services.settingsManager.setEnabledModels = (v) => {
+		enabledModels = v ?? [];
+	};
+	runtime.session.setModel = async (_m, opts) => {
+		savedModelOpts = opts;
+	};
+	runtime.session.setThinkingLevel = (_lvl, opts) => {
+		savedThinkingOpts = opts;
+	};
+	runtime.session.setScopedModels = (s) => {
+		scopedSet = s;
+	};
+	runtime.session.exportToHtml = async (p) => {
+		htmlExportPath = p ?? "default.html";
+		return htmlExportPath;
+	};
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "mset-1",
+		type: "model.set",
+		payload: { provider: "openai", modelId: "gpt-5.4", persist: true },
+	});
+	const msetResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "mset-1");
+	assert.equal(msetResp.payload.ok, true);
+	assert.deepEqual(savedModelOpts, { persist: true });
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "tset-1",
+		type: "thinking.set",
+		payload: { level: "high", persist: true },
+	});
+	const tsetResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "tset-1");
+	assert.equal(tsetResp.payload.ok, true);
+	assert.deepEqual(savedThinkingOpts, { persist: true });
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "smget-1", type: "scoped_models.get", payload: { params: {} } });
+	const smgetResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "smget-1");
+	assert.equal(smgetResp.payload.ok, true);
+	assert.equal(smgetResp.payload.result.models.length, 2);
+	assert.equal(smgetResp.payload.result.models[0].enabled, true);
+	assert.equal(smgetResp.payload.result.models[1].enabled, false);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "smset-1",
+		type: "scoped_models.set",
+		payload: { models: ["anthropic/claude-4"] },
+	});
+	const smsetResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "smset-1");
+	assert.equal(smsetResp.payload.ok, true);
+	assert.deepEqual(enabledModels, ["anthropic/claude-4"]);
+	assert.equal(scopedSet?.length, 1);
+
+	const jsonlOut = path.join(os.tmpdir(), `metis-export-${process.pid}-${Date.now()}.jsonl`);
+	t.after(() => rmSync(jsonlOut, { force: true }));
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "exp-html",
+		type: "session.export_html",
+		payload: { params: { path: "out.html" } },
+	});
+	const expHtml = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "exp-html");
+	assert.equal(expHtml.payload.ok, true);
+	assert.equal(expHtml.payload.result.path, "out.html");
+	assert.equal(htmlExportPath, "out.html");
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "exp-jsonl",
+		type: "session.export_jsonl",
+		payload: { params: { path: jsonlOut } },
+	});
+	const expJsonl = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "exp-jsonl");
+	assert.equal(expJsonl.payload.ok, true);
+	assert.equal(expJsonl.payload.result.path, jsonlOut);
+	assert.ok(existsSync(jsonlOut));
 });

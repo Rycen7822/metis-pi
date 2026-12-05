@@ -192,7 +192,7 @@ pub fn build_condense_form_from_decision(payload: &DecisionOpenPayload) -> Conde
         .fields
         .iter()
         .map(|f| {
-            let options: Vec<CondenseOption> = if !f.options.is_empty() {
+            let mut options: Vec<CondenseOption> = if !f.options.is_empty() {
                 f.options
                     .iter()
                     .map(|o| CondenseOption {
@@ -228,15 +228,26 @@ pub fn build_condense_form_from_decision(payload: &DecisionOpenPayload) -> Conde
                 }
                 opts
             };
-            let selected = f
-                .default_value
-                .as_ref()
-                .and_then(|def| {
-                    options
-                        .iter()
-                        .position(|o| &o.value == def || (def.as_str() == Some(o.label.as_str())))
-                })
-                .unwrap_or(0);
+            let selected = if let Some(def) = f.default_value.as_ref() {
+                let def_str = def.as_str().map(str::to_string).unwrap_or_else(|| def.to_string());
+                if let Some(pos) = options.iter().position(|o| {
+                    &o.value == def
+                        || o.value.as_str() == Some(def_str.as_str())
+                        || o.label == def_str
+                }) {
+                    pos
+                } else if !def.is_null() {
+                    options.push(CondenseOption {
+                        value: def.clone(),
+                        label: format!("{def_str} (current)"),
+                    });
+                    options.len() - 1
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
             CondenseField {
                 id: f.id.clone(),
                 label: f.label.clone(),
