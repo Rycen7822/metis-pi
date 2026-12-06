@@ -3,7 +3,7 @@ import { createRequire as __metisCreateRequire } from "node:module"; const requi
 
 // src/tui-host/cli.ts
 import { randomUUID as randomUUID4 } from "node:crypto";
-import { existsSync as existsSync2, realpathSync } from "node:fs";
+import { existsSync as existsSync2, readdirSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path3 from "node:path";
 import { fileURLToPath } from "node:url";
@@ -249,7 +249,7 @@ var NativeAuthController = class {
     if (direct) return direct;
     const lower = query.trim().toLowerCase();
     const providers = runtime.getProviders?.() ?? [];
-    return providers.find((p) => p.id.toLowerCase() === lower || p.name.toLowerCase() === lower);
+    return providers.find((p) => p.id.toLowerCase() === lower || p.name.toLowerCase() === lower) ?? providers.find((p) => p.id.toLowerCase().startsWith(lower) || p.name.toLowerCase().startsWith(lower)) ?? providers.find((p) => p.id.toLowerCase().includes(lower) || p.name.toLowerCase().includes(lower));
   }
 };
 
@@ -758,7 +758,7 @@ var HistoryViewService = class {
     this.maxWalkSteps = options.maxWalkSteps ?? DEFAULT_MAX_WALK_STEPS;
     this.maxInlineEntryBytes = options.maxInlineEntryBytes ?? DEFAULT_MAX_INLINE_ENTRY_BYTES;
     this.maxPreviewChars = options.maxPreviewChars ?? DEFAULT_MAX_PREVIEW_CHARS;
-    this.isVisibleCustomType = options.isVisibleCustomType ?? (() => false);
+    this.isVisibleCustomType = options.isVisibleCustomType ?? ((ct) => ct === "metis-pi:interaction-summary:v1" || ct === "metis-turn-summary");
     this.getHighWaterSeq = options.getHighWaterSeq ?? (() => 0);
     this.getActiveRunIds = options.getActiveRunIds ?? (() => []);
   }
@@ -1416,6 +1416,63 @@ function summarizeToolArgs(args, maxChars = DEFAULT_MAX_TOOL_ARGS_SUMMARY_CHARS)
   } catch {
     return void 0;
   }
+}
+function formatReadRangeSuffix(offset, limit) {
+  const start = typeof offset === "number" && Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : void 0;
+  const count = typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : void 0;
+  if (start !== void 0 && count !== void 0) return `:${start}-${start + count - 1}`;
+  if (start !== void 0) return `:${start}`;
+  if (count !== void 0) return `:1-${count}`;
+  return "";
+}
+function summarizeToolArgsFor(toolName, args, maxChars = DEFAULT_MAX_TOOL_ARGS_SUMMARY_CHARS) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) {
+    return summarizeToolArgs(args, maxChars);
+  }
+  const rec = args;
+  const lower = toolName.trim().toLowerCase();
+  if (lower === "read") {
+    const p = typeof rec.path === "string" ? rec.path : typeof rec.file_path === "string" ? rec.file_path : "";
+    if (p) {
+      const suffix = formatReadRangeSuffix(rec.offset, rec.limit);
+      return boundSingleLine(`${p}${suffix}`, maxChars);
+    }
+  }
+  if (lower === "bash" || lower === "powershell") {
+    const cmd = typeof rec.command === "string" ? rec.command.replace(/\r\n?/g, "\n").trim() : "";
+    if (cmd) {
+      const cap = Math.max(maxChars, 600);
+      return cmd.length > cap ? `${cmd.slice(0, cap - 1)}\u2026` : cmd;
+    }
+  }
+  if (lower === "grep" || lower === "ffgrep" || lower === "neural_search" || lower === "neural-search") {
+    const params = (lower === "neural_search" || lower === "neural-search") && rec.params && typeof rec.params === "object" ? rec.params : rec;
+    const pat = typeof params.pattern === "string" ? params.pattern : "";
+    const p = typeof params.path === "string" ? params.path : "";
+    if (pat && p) return boundSingleLine(`${JSON.stringify(pat)} in ${p}`, maxChars);
+    if (pat) return boundSingleLine(JSON.stringify(pat), maxChars);
+  }
+  return summarizeToolArgs(args, maxChars);
+}
+function extractBoundedToolDiff(value, maxChars = 65536) {
+  if (!value || typeof value !== "object") return void 0;
+  const details = value.details;
+  if (!details || typeof details !== "object") return void 0;
+  const diff = details.diff;
+  if (typeof diff !== "string" || !diff.trim()) return void 0;
+  return diff.length > maxChars ? diff.slice(0, maxChars) : diff;
+}
+function extractToolLivePreview(toolName, args, maxChars = 16384) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return void 0;
+  const rec = args;
+  const lower = toolName.trim().toLowerCase();
+  if (lower === "write" && typeof rec.content === "string" && rec.content.length > 0) {
+    return rec.content.length > maxChars ? rec.content.slice(rec.content.length - maxChars) : rec.content;
+  }
+  if (lower === "codemode" && typeof rec.code === "string" && rec.code.length > 0) {
+    return rec.code.length > maxChars ? rec.code.slice(0, maxChars) : rec.code;
+  }
+  return void 0;
 }
 function summarizeBoundedPreview(value, explicitPreview, explicitBytes, maxChars = DEFAULT_MAX_TOOL_PREVIEW_CHARS) {
   if (explicitPreview !== void 0) {
@@ -2391,7 +2448,7 @@ var NativeHostServer = class {
         return;
       }
       case "tool_execution_start": {
-        const argsSummary = summarizeToolArgs(event.args);
+        const argsSummary = summarizeToolArgsFor(event.toolName, event.args);
         this.emit("data", "tool.started", {
           runId: event.runId ?? this.activeRunId ?? "run-unknown",
           liveId: event.liveId ?? event.toolCallId,
@@ -2401,6 +2458,18 @@ var NativeHostServer = class {
           phase: "executing",
           ...argsSummary ? { argsSummary } : {}
         });
+        const livePreview = extractToolLivePreview(event.toolName, event.args);
+        if (livePreview) {
+          this.emit("data", "tool.preview", {
+            runId: event.runId ?? this.activeRunId ?? "run-unknown",
+            liveId: event.liveId ?? event.toolCallId,
+            toolCallId: event.toolCallId,
+            ...event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {},
+            replace: true,
+            previewText: livePreview,
+            truncated: false
+          });
+        }
         return;
       }
       case "tool_execution_update": {
@@ -2421,6 +2490,7 @@ var NativeHostServer = class {
         this.activeRunToolResults += 1;
         const preview = summarizeBoundedPreview(event.result, event.previewText, event.totalBytes);
         const imgRes = extractBoundedToolImages(event.result);
+        const diffText = extractBoundedToolDiff(event.result);
         const totalBytes = preview.totalBytes + imgRes.totalBase64Bytes;
         this.emit("data", "tool.finished", {
           runId: event.runId ?? this.activeRunId ?? "run-unknown",
@@ -2433,7 +2503,8 @@ var NativeHostServer = class {
           truncated: preview.truncated || imgRes.truncated,
           ...totalBytes > 0 ? { bodyRef: { entryId: event.toolCallId, totalBytes } } : {},
           ...event.durationMs !== void 0 ? { durationMs: event.durationMs } : {},
-          ...imgRes.images.length > 0 ? { images: imgRes.images } : {}
+          ...imgRes.images.length > 0 ? { images: imgRes.images } : {},
+          ...diffText ? { diff: diffText } : {}
         });
         return;
       }
@@ -2533,10 +2604,11 @@ var NativeHostServer = class {
         await session.followUp?.(env.payload);
         this.ackOk(env.id);
         return;
-      case "turn.clear_queue":
-        await session.clearQueue?.();
-        this.ackOk(env.id);
+      case "turn.clear_queue": {
+        const cleared = await session.clearQueue?.();
+        this.ackOk(env.id, cleared ?? { steering: [], followUp: [] });
         return;
+      }
       case "turn.compact":
         await session.compact?.(env.payload.customInstructions, signal);
         this.ackOk(env.id);
@@ -3603,8 +3675,15 @@ function utf16ToUtf8ByteOffset(text, utf16Offset) {
 // src/tui-host/cli.ts
 var RESUME_PAGE_MAX_BYTES = 64 * 1024;
 var RESUME_PAGE_MIN_BYTES = 4 * 1024;
-var THINKING_LEVEL_SUFFIXES = /* @__PURE__ */ new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
-var THINKING_LEVEL_LIST = ["off", "minimal", "low", "medium", "high", "xhigh"];
+var THINKING_LEVEL_SUFFIXES = /* @__PURE__ */ new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+var THINKING_LEVEL_LIST = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+function stripSurroundingQuotes(raw) {
+  const t = raw.trim();
+  if (t.length >= 2 && (t.startsWith('"') && t.endsWith('"') || t.startsWith("'") && t.endsWith("'"))) {
+    return t.slice(1, -1).trim();
+  }
+  return t;
+}
 var BUILTIN_SLASH_COMMAND_CATALOG = [
   { name: "settings", description: "Open settings menu" },
   { name: "model", description: "Select model (opens selector UI)" },
@@ -3613,6 +3692,7 @@ var BUILTIN_SLASH_COMMAND_CATALOG = [
   { name: "scoped-models", description: "Enable/disable models for Ctrl+P cycling" },
   { name: "export", description: "Export session (.html default, or specify .jsonl)" },
   { name: "import", description: "Import a JSONL session" },
+  { name: "share", description: "Share session info / export path" },
   { name: "copy", description: "Copy last agent message to clipboard" },
   { name: "name", description: "Set session display name" },
   { name: "session", description: "Show session info and stats" },
@@ -3627,7 +3707,11 @@ var BUILTIN_SLASH_COMMAND_CATALOG = [
   { name: "compact", description: "Manually compact the session context" },
   { name: "resume", description: "Resume another session" },
   { name: "reload", description: "Reload extensions, skills, prompts, and settings" },
-  { name: "quit", description: "Quit session" }
+  { name: "hibernate", description: "Hibernate Node backend (0 MiB idle RAM)" },
+  { name: "bug", description: "Report an issue or inspect diagnostics" },
+  { name: "debug", description: "Show native TUI and session diagnostics" },
+  { name: "quit", description: "Quit session" },
+  { name: "exit", description: "Quit session" }
 ];
 function splitModelThinkingSuffix(pattern) {
   const idx = pattern.lastIndexOf(":");
@@ -3927,7 +4011,7 @@ async function resolveAvailableModels(modelRuntime) {
 function readHostSettings(sm) {
   const out = {};
   const setIf = (key, val) => {
-    if (typeof val === "boolean" || typeof val === "number" && Number.isFinite(val)) {
+    if (typeof val === "boolean" || typeof val === "string" || typeof val === "number" && Number.isFinite(val)) {
       out[key] = val;
     }
   };
@@ -3942,6 +4026,10 @@ function readHostSettings(sm) {
   setIf("showHardwareCursor", sm.getShowHardwareCursor?.());
   setIf("editorPaddingX", sm.getEditorPaddingX?.());
   setIf("autocompleteMaxVisible", sm.getAutocompleteMaxVisible?.());
+  setIf("doubleEscapeAction", sm.getDoubleEscapeAction?.());
+  setIf("theme", sm.getTheme?.());
+  setIf("steeringMode", sm.getSteeringMode?.());
+  setIf("followUpMode", sm.getFollowUpMode?.());
   if (Object.keys(out).length === 0 && sm.getSettings) {
     for (const [k, v] of Object.entries(sm.getSettings())) setIf(k, v);
   }
@@ -3960,6 +4048,10 @@ async function applyHostSettingsPatch(sm, patch) {
     else if (key === "showHardwareCursor" && typeof val === "boolean") sm.setShowHardwareCursor?.(val);
     else if (key === "editorPaddingX" && typeof val === "number") sm.setEditorPaddingX?.(val);
     else if (key === "autocompleteMaxVisible" && typeof val === "number") sm.setAutocompleteMaxVisible?.(val);
+    else if (key === "doubleEscapeAction" && typeof val === "string") sm.setDoubleEscapeAction?.(val);
+    else if (key === "theme" && typeof val === "string") sm.setTheme?.(val);
+    else if (key === "steeringMode" && typeof val === "string") sm.setSteeringMode?.(val);
+    else if (key === "followUpMode" && typeof val === "string") sm.setFollowUpMode?.(val);
     else if (key === "ui.thinkingMode" && typeof val === "string") sm.setHideThinkingBlock?.(val === "hidden");
     else if (key === "ui.scrollbar" && typeof val === "string") sm.setFullscreenScrollbar?.(val);
     else if (!key.startsWith("ui.") && !key.startsWith("footer.")) sm.applyOverrides?.({ [key]: val });
@@ -4430,14 +4522,32 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       const images = await loadPromptImages(req);
       await currentSession().followUp?.(req.text, images);
     },
+    async clearQueue() {
+      const cleared = currentSession().clearQueue?.();
+      return cleared ?? { steering: [], followUp: [] };
+    },
     async abort() {
       await currentSession().abort();
+      currentSession().abortCompaction?.();
+      currentSession().abortRetry?.();
+    },
+    async abortCompaction() {
+      currentSession().abortCompaction?.();
+    },
+    async abortRetry() {
+      currentSession().abortRetry?.();
     },
     async compact(customInstructions) {
       await currentSession().compact?.(customInstructions);
     },
     async runBash(command, excludeFromContext, signal) {
-      return currentSession().executeBash?.(command, void 0, { excludeFromContext, signal });
+      return currentSession().executeBash?.(
+        command,
+        (chunk) => {
+          if (chunk) boundUiContext?.setStatus("metis:bash-chunk", chunk.slice(-2048));
+        },
+        { excludeFromContext, signal }
+      );
     },
     async abortBash() {
       currentSession().abortBash?.();
@@ -4475,10 +4585,12 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           const dir = params.direction === "backward" ? "backward" : "forward";
           return await session.cycleModel(dir) ?? { unchanged: true };
         }
-        case "thinking.set":
+        case "thinking.set": {
           if (typeof params.level !== "string" || !session.setThinkingLevel) throw new UnsupportedControlOpError(type);
           session.setThinkingLevel(params.level, params.persist === true ? { persist: true } : void 0);
-          return { level: params.level };
+          const actual = session.getThinkingLevel?.() ?? session.thinkingLevel ?? params.level;
+          return { level: actual };
+        }
         case "scoped_models.get": {
           const available = await resolveAvailableModels(runtime.services.modelRuntime);
           const { hasScope, entries } = await resolveActiveScopedModels(session, available);
@@ -4648,7 +4760,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         }
         case "session.import_jsonl": {
           if (!runtime.importFromJsonl) throw new UnsupportedControlOpError(type);
-          const inputPath = typeof params.path === "string" ? params.path.trim() : "";
+          const inputPath = typeof params.path === "string" ? stripSurroundingQuotes(params.path) : "";
           if (!inputPath) throw new Error("Usage: /import <path.jsonl>");
           const cwdOverride = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : void 0;
           lastScopedSnapshot = void 0;
@@ -4698,8 +4810,15 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         }
         case "session.navigate_tree": {
           if (typeof params.targetId !== "string" || !session.navigateTree) throw new UnsupportedControlOpError(type);
-          const navOpts = typeof params.summarize === "boolean" ? { summarize: params.summarize } : void 0;
-          return navOpts ? session.navigateTree(params.targetId, navOpts) : session.navigateTree(params.targetId);
+          if (session.isStreaming) {
+            await session.abort();
+          }
+          const navOpts = {};
+          if (typeof params.summarize === "boolean") navOpts.summarize = params.summarize;
+          if (typeof params.customInstructions === "string" && params.customInstructions.trim()) {
+            navOpts.customInstructions = params.customInstructions.trim();
+          }
+          return Object.keys(navOpts).length > 0 ? session.navigateTree(params.targetId, navOpts) : session.navigateTree(params.targetId);
         }
         case "trust.get": {
           const activeCwd = session.sessionManager.getCwd?.();
@@ -4759,15 +4878,41 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           return { breakdown: [], supported: false };
         case "session.export_html": {
           if (!session.exportToHtml) throw new UnsupportedControlOpError(type);
-          const outPath = typeof params.path === "string" && params.path.trim() ? params.path.trim() : void 0;
+          const rawPath = typeof params.path === "string" ? stripSurroundingQuotes(params.path) : "";
+          const outPath = rawPath || void 0;
           const written = await session.exportToHtml(outPath);
           return { path: written };
         }
         case "session.export_jsonl": {
           if (!session.exportToJsonl) throw new UnsupportedControlOpError(type);
-          const outPath = typeof params.path === "string" && params.path.trim() ? params.path.trim() : void 0;
+          const rawPath = typeof params.path === "string" ? stripSurroundingQuotes(params.path) : "";
+          const outPath = rawPath || void 0;
           const written = session.exportToJsonl(outPath);
           return { path: written };
+        }
+        case "shortcut.invoke": {
+          const rawKey = typeof params.key === "string" ? params.key.trim().toLowerCase() : "";
+          if (!rawKey) return { handled: false };
+          const rawShortcuts = session.extensionRunner?.getShortcuts?.();
+          let entry;
+          if (rawShortcuts instanceof Map) {
+            for (const [k, v] of rawShortcuts.entries()) {
+              if (k.toLowerCase() === rawKey) {
+                entry = v;
+                break;
+              }
+            }
+          } else if (rawShortcuts && typeof rawShortcuts === "object") {
+            for (const [k, v] of Object.entries(rawShortcuts)) {
+              if (k.toLowerCase() === rawKey) {
+                entry = v;
+                break;
+              }
+            }
+          }
+          if (!entry?.handler) return { handled: false };
+          await entry.handler({ ui: boundUiContext, sessionManager: session.sessionManager });
+          return { handled: true };
         }
         case "settings.get":
           return readHostSettings(runtime.services.settingsManager);
@@ -4818,7 +4963,39 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       });
       if (signal.aborted) return empty();
       const beforeCursor = line.slice(0, cursorUtf16);
-      if (!beforeCursor.startsWith("/")) return empty();
+      if (!beforeCursor.startsWith("/")) {
+        const atMatch = /(?:^|\s)@([^\s]*)$/.exec(beforeCursor);
+        if (!atMatch) return empty();
+        const rawPrefix = atMatch[1] ?? "";
+        const tokenStart = beforeCursor.length - rawPrefix.length - 1;
+        const cwd = currentSession().sessionManager.getCwd?.() ?? process.cwd();
+        const slashIdx = rawPrefix.lastIndexOf("/");
+        const dirRel = slashIdx >= 0 ? rawPrefix.slice(0, slashIdx + 1) : "";
+        const basePrefix = (slashIdx >= 0 ? rawPrefix.slice(slashIdx + 1) : rawPrefix).toLowerCase();
+        const scanDir = path3.resolve(cwd, dirRel || ".");
+        const items2 = [];
+        try {
+          for (const ent of readdirSync(scanDir, { withFileTypes: true })) {
+            if (ent.name.startsWith(".") && !basePrefix.startsWith(".")) continue;
+            if (basePrefix && !ent.name.toLowerCase().includes(basePrefix)) continue;
+            const rel = `${dirRel}${ent.name}${ent.isDirectory() ? "/" : ""}`;
+            items2.push({
+              value: `@${rel}${ent.isDirectory() ? "" : " "}`,
+              label: rel,
+              kind: ent.isDirectory() ? "directory" : "file"
+            });
+            if (items2.length >= limit) break;
+          }
+        } catch {
+        }
+        return {
+          draftRev: req.draftRev,
+          coordUnit: req.coordUnit,
+          replaceStart: toWirePos(tokenStart),
+          replaceEnd: toWirePos(cursorUtf16),
+          items: items2
+        };
+      }
       const session = currentSession();
       const { commands, list } = getSlashCommands(session);
       const wsIdx = beforeCursor.search(/\s/);
@@ -4854,9 +5031,19 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         if (Array.isArray(resolved)) rawArgs = resolved;
       } else if (cmdName === "thinking") {
         const needle = argPrefix.trim().toLowerCase();
-        rawArgs = THINKING_LEVEL_LIST.filter((lvl) => !needle || lvl.startsWith(needle)).map((lvl) => ({
+        const supported = session.getAvailableThinkingLevels?.();
+        const levels = supported && supported.length > 0 ? supported : THINKING_LEVEL_LIST;
+        rawArgs = levels.filter((lvl) => !needle || lvl.startsWith(needle)).map((lvl) => ({
           value: lvl,
           label: lvl
+        }));
+      } else if (cmdName === "login") {
+        const needle = argPrefix.trim().toLowerCase();
+        const { providers } = auth.listProviders();
+        rawArgs = providers.filter((p) => !needle || p.id.toLowerCase().includes(needle) || p.name.toLowerCase().includes(needle)).map((p) => ({
+          value: p.id,
+          label: p.id,
+          description: p.name
         }));
       } else if (cmdName === "model") {
         const needle = argPrefix.trim().toLowerCase();

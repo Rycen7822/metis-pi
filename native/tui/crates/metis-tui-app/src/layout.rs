@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use metis_tui_protocol::{BootDecisionKind, DecisionKind, NotifyLevel};
 use metis_tui_render::{
-    CellBuffer, MarkdownOptions, Rect, SearchMatch, SelectionExtractor, SelectionHighlight,
+    CellBuffer, Color, MarkdownOptions, Rect, SearchMatch, SelectionExtractor, SelectionHighlight,
     SelectionPoint, SelectionRange, Style, StyledRow, Theme, ThemeToken, display_width,
     render_markdown, truncate_to_width as render_truncate_to_width,
 };
@@ -20,7 +20,9 @@ use crate::panels::{ActiveMetisPanel, MetisOverlayEntry};
 use crate::store::{AppStore, ConnectionState};
 
 const MAX_COMPOSER_VISIBLE_LINES: u16 = 8;
+const MAX_TOAST_ROWS: usize = 12;
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
+const DARK_SURFACE_BG: Color = Color::Rgb(31, 31, 31);
 
 fn truncate_to_width(text: &str, max_width: usize) -> String {
     render_truncate_to_width(text, max_width, "…")
@@ -37,14 +39,26 @@ pub enum ScrollbarMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayoutConfig {
     pub max_content_width: Option<u16>,
+    pub margin_x: u16,
+    pub min_margin_width: u16,
+    pub composer_surface: bool,
+    pub composer_prompt_prefix: bool,
+    pub footer_enabled: bool,
     pub scrollbar: ScrollbarMode,
+    pub autocomplete_max_visible: usize,
 }
 
 impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
             max_content_width: None,
+            margin_x: 2,
+            min_margin_width: 72,
+            composer_surface: true,
+            composer_prompt_prefix: true,
+            footer_enabled: true,
             scrollbar: ScrollbarMode::Auto,
+            autocomplete_max_visible: 6,
         }
     }
 }
@@ -182,6 +196,7 @@ pub struct RenderedFrameMeta {
     pub visible_entry_range: std::ops::Range<usize>,
     pub total_transcript_rows: usize,
     pub clickable_cards: Vec<ClickableTranscriptCard>,
+    pub sticky_prompt_entry_id: Option<String>,
     pub kitty_deletions: String,
     pub working_rect: Option<Rect>,
     pub shimmer_eligible: bool,
@@ -230,11 +245,20 @@ pub fn render_fullscreen_frame_into(
     let theme = ctx.theme;
     let cfg = ctx.cfg;
 
-    let content_w = cfg.max_content_width.map_or(cols, |max_w| cols.min(max_w.max(20)));
-    let content_x = (cols - content_w) / 2;
+    let margin = if cfg.margin_x > 0
+        && cols >= cfg.min_margin_width.max(cfg.margin_x.saturating_mul(2).saturating_add(20))
+    {
+        cfg.margin_x
+    } else {
+        0
+    };
+    let avail_w = cols.saturating_sub(margin.saturating_mul(2)).max(16);
+    let content_w = cfg.max_content_width.map_or(avail_w, |max_w| avail_w.min(max_w.max(20)));
+    let content_x = (cols.saturating_sub(content_w)) / 2;
     let content = Rect::new(content_x, 0, content_w, rows);
 
-    let composer_inner_w = content_w.saturating_sub(4).max(4);
+    let prefix_w: u16 = if cfg.composer_prompt_prefix { 2 } else { 1 };
+    let composer_inner_w = content_w.saturating_sub(prefix_w + 1).max(4);
     let (comp_lines, cursor_row, cursor_col) = ctx.composer.visual_lines_and_cursor_arc(usize::from(composer_inner_w));
     let composer_box_h = (comp_lines.len() as u16).clamp(1, MAX_COMPOSER_VISIBLE_LINES) + 2;
 
@@ -245,11 +269,18 @@ pub fn render_fullscreen_frame_into(
         ctx.store.footer_snapshot.cwd = ctx.cwd_display.to_string();
     }
     let footer_snapshot = build_effective_footer_snapshot(ctx.store);
-    let footer_rows = ctx
-        .store
-        .footer
-        .render_rows_at(&footer_snapshot, content_x, 0, usize::from(content_w), theme);
-    let footer_h = (footer_rows.len() as u16).clamp(1, 4);
+    let footer_rows = if cfg.footer_enabled {
+        ctx.store
+            .footer
+            .render_rows_at(&footer_snapshot, content_x, 0, usize::from(content_w), theme)
+    } else {
+        Vec::new()
+    };
+    let footer_h = if cfg.footer_enabled {
+        (footer_rows.len() as u16).clamp(1, rows.saturating_div(2).max(6))
+    } else {
+        0
+    };
 
     let subagent_rows = ctx
         .store
@@ -260,8 +291,19 @@ pub fn render_fullscreen_frame_into(
     let bg_shell_h = (bg_shell_rows.len() as u16).min(8);
 
     let disconnected_h = u16::from(ctx.store.connection.is_disconnected());
-    let toast_h = u16::from(!ctx.store.notifications.is_empty());
-    let queue_h = u16::from(!ctx.store.pending_steering.is_empty() || !ctx.store.pending_follow_up.is_empty());
+    let toast_lines = ctx
+        .store
+        .notifications
+        .back()
+        .map(|n| wrap_notification_lines(&n.message, usize::from(content_w), MAX_TOAST_ROWS))
+        .unwrap_or_default();
+    let toast_h = toast_lines.len() as u16;
+    let queue_lines = build_queued_preview_lines(
+        &ctx.store.pending_steering,
+        &ctx.store.pending_follow_up,
+        usize::from(content_w),
+    );
+    let queue_h = queue_lines.len() as u16;
     let attach_h = u16::from(!ctx.composer.attached_images().is_empty());
     let working_h = u16::from(
         ctx.store.active_run_id.is_some()
@@ -300,10 +342,15 @@ pub fn render_fullscreen_frame_into(
     let upper_h = rows.saturating_sub(dock_h);
 
     let reserve_scrollbar = cfg.scrollbar != ScrollbarMode::Never && content_w > 12;
-    let transcript_w = if reserve_scrollbar { content_w - 1 } else { content_w };
-
-    let header_rows = ctx.store.header.render_rows(usize::from(content_w), theme);
     let has_sticky = upper_h >= 3 && ctx.store.doc.has_sticky_prompt(usize::from(upper_h));
+    let show_startup_header = !has_sticky
+        && !ctx.store.doc.has_more_older()
+        && ctx.store.doc.is_at_document_top(usize::from(upper_h));
+    let header_rows = if show_startup_header {
+        ctx.store.header.render_rows(usize::from(content_w), theme)
+    } else {
+        Vec::new()
+    };
     let top_chrome_h: u16 = if has_sticky {
         1
     } else if !header_rows.is_empty() && upper_h >= (header_rows.len() as u16 + 3) {
@@ -313,18 +360,18 @@ pub fn render_fullscreen_frame_into(
     };
     let transcript_h = upper_h.saturating_sub(top_chrome_h);
 
-    let view = ctx.store.doc.prepare_viewport(
-        transcript_w,
+    let initial_transcript_w = if cfg.scrollbar == ScrollbarMode::Always && reserve_scrollbar {
+        content_w - 1
+    } else {
+        content_w
+    };
+    let mut view = ctx.store.doc.prepare_viewport(
+        initial_transcript_w,
         usize::from(transcript_h.max(1)),
         theme,
         ctx.store.tools_expanded,
         ctx.store.thinking_mode,
     );
-    let mut transcript_rows = Vec::new();
-    if collect_transcript_rows {
-        ctx.store.doc.collect_prepared_rows(&view, &mut transcript_rows);
-    }
-
     let show_scrollbar = match cfg.scrollbar {
         ScrollbarMode::Never => false,
         ScrollbarMode::Always => reserve_scrollbar,
@@ -333,6 +380,19 @@ pub fn render_fullscreen_frame_into(
                 && (view.total_rows > usize::from(transcript_h) || ctx.store.doc.has_more_older())
         }
     };
+    if show_scrollbar && initial_transcript_w == content_w {
+        view = ctx.store.doc.prepare_viewport(
+            content_w - 1,
+            usize::from(transcript_h.max(1)),
+            theme,
+            ctx.store.tools_expanded,
+            ctx.store.thinking_mode,
+        );
+    }
+    let mut transcript_rows = Vec::new();
+    if collect_transcript_rows {
+        ctx.store.doc.collect_prepared_rows(&view, &mut transcript_rows);
+    }
 
     let sticky_header = Rect::new(content_x, 0, content_w, top_chrome_h);
     let transcript = Rect::new(
@@ -346,10 +406,10 @@ pub fn render_fullscreen_frame_into(
 
     if has_sticky && let Some(prompt) = &view.sticky_prompt {
         let bg = theme.color(ThemeToken::UserMessageBg);
-        let style = theme.fg(ThemeToken::Muted).bg(bg);
+        let style = theme.fg(ThemeToken::UserMessageText).bg(bg);
         buf.fill_rect(sticky_header, ' ', style);
-        let label = format!("› {}", truncate_to_width(prompt, usize::from(content_w.saturating_sub(4))));
-        buf.write_str(sticky_header.x + 1, sticky_header.y, sticky_header.right(), &label, style, None);
+        let label = format!("↑ {}", truncate_to_width(prompt, usize::from(content_w.saturating_sub(2))));
+        buf.write_str(sticky_header.x, sticky_header.y, sticky_header.right(), &label, style, None);
     } else if top_chrome_h > 0 {
         let _ = paint_rows_clamped(buf, sticky_header, &header_rows);
     }
@@ -367,7 +427,15 @@ pub fn render_fullscreen_frame_into(
     }
 
     if !scrollbar.is_empty() {
-        paint_scrollbar(buf, scrollbar, view.total_rows, view.scroll_top, usize::from(transcript_h), theme);
+        paint_scrollbar(
+            buf,
+            scrollbar,
+            view.total_rows,
+            view.scroll_top,
+            usize::from(transcript_h),
+            ctx.selection.dragging_scrollbar,
+            theme,
+        );
     }
 
     let mut y = dock.y;
@@ -380,7 +448,6 @@ pub fn render_fullscreen_frame_into(
     }
 
     if toast_h > 0
-        && y < dock.bottom()
         && let Some(toast) = ctx.store.notifications.back()
     {
         let tok = match toast.level {
@@ -388,26 +455,25 @@ pub fn render_fullscreen_frame_into(
             NotifyLevel::Warning => ThemeToken::Warning,
             NotifyLevel::Info | NotifyLevel::Unknown(_) => ThemeToken::Accent,
         };
-        let line = format!("● {}", toast.message);
-        buf.write_str(content_x, y, content.right(), &truncate_to_width(&line, usize::from(content_w)), theme.fg(tok), None);
-        y += 1;
+        let style = theme.fg(tok);
+        for line in &toast_lines {
+            if y >= dock.bottom() {
+                break;
+            }
+            buf.write_str(content_x, y, content.right(), line, style, None);
+            y += 1;
+        }
     }
 
-    if queue_h > 0 && y < dock.bottom() {
-        let q_text = format!(
-            "Queued: {} steer · {} follow-up",
-            ctx.store.pending_steering.len(),
-            ctx.store.pending_follow_up.len()
-        );
-        buf.write_str(
-            content_x,
-            y,
-            content.right(),
-            &truncate_to_width(&q_text, usize::from(content_w)),
-            theme.fg(ThemeToken::Warning),
-            None,
-        );
-        y += 1;
+    if queue_h > 0 {
+        let style = theme.fg(ThemeToken::Dim);
+        for line in &queue_lines {
+            if y >= dock.bottom() {
+                break;
+            }
+            buf.write_str(content_x, y, content.right(), line, style, None);
+            y += 1;
+        }
     }
 
     if attach_h > 0 && y < dock.bottom() {
@@ -503,9 +569,9 @@ pub fn render_fullscreen_frame_into(
     let actual_comp_h = composer_box_h.min(avail_for_composer);
     let composer_box = Rect::new(content_x, y, content_w, actual_comp_h);
     let composer_inner = Rect::new(
-        content_x + 2,
+        content_x + prefix_w,
         y + u16::from(actual_comp_h >= 3),
-        content_w.saturating_sub(3),
+        content_w.saturating_sub(prefix_w + 1).max(1),
         actual_comp_h.saturating_sub(if actual_comp_h >= 3 { 2 } else { 0 }).max(1),
     );
     let hardware_cursor = paint_composer(
@@ -519,6 +585,9 @@ pub fn render_fullscreen_frame_into(
             cursor_col,
             disconnected: ctx.store.connection.is_disconnected(),
             modal_blocks_focus: ctx.modals.has_blocking_modal() || !ctx.modals.overlays.is_empty(),
+            surface: cfg.composer_surface,
+            prompt_prefix: cfg.composer_prompt_prefix,
+            thinking_level: ctx.store.footer_snapshot.thinking_level.as_deref(),
             theme,
         },
     );
@@ -534,12 +603,17 @@ pub fn render_fullscreen_frame_into(
         theme.fg(ThemeToken::Dim),
     );
 
-    let actual_footer_h = footer_h.min(rows.saturating_sub(y).max(1));
-    let footer = Rect::new(content_x, rows.saturating_sub(actual_footer_h), content_w, actual_footer_h);
-    let _ = ctx
-        .store
-        .footer
-        .paint_precomputed(buf, footer, footer.y, &footer_rows);
+    let footer = if cfg.footer_enabled && footer_h > 0 {
+        let actual_footer_h = footer_h.min(rows.saturating_sub(y).max(1));
+        let rect = Rect::new(content_x, rows.saturating_sub(actual_footer_h), content_w, actual_footer_h);
+        let _ = ctx
+            .store
+            .footer
+            .paint_precomputed(buf, rect, rect.y, &footer_rows);
+        rect
+    } else {
+        Rect::default()
+    };
 
     let mut overlay_rects: Vec<Rect> = Vec::new();
     if let Some(search) = &mut ctx.modals.search
@@ -576,7 +650,7 @@ pub fn render_fullscreen_frame_into(
         && ctx.modals.overlays.is_empty()
         && ctx.modals.search.is_none()
         && let Some(menu) = &ctx.composer.autocomplete
-        && let Some(r) = paint_autocomplete(buf, composer_box, menu, theme)
+        && let Some(r) = paint_autocomplete(buf, composer_box, menu, cfg.autocomplete_max_visible, theme)
     {
         overlay_rects.push(r);
     }
@@ -671,6 +745,7 @@ pub fn render_fullscreen_frame_into(
             visible_entry_range: view.visible_entry_range,
             total_transcript_rows: view.total_rows,
             clickable_cards: view.clickable_cards,
+            sticky_prompt_entry_id: if has_sticky { view.sticky_prompt_entry_id } else { None },
             kitty_deletions,
             working_rect: working_rect_drawn,
             shimmer_eligible,
@@ -737,6 +812,7 @@ fn paint_scrollbar(
     total_rows: usize,
     scroll_top: usize,
     viewport_h: usize,
+    dragging: bool,
     theme: &Theme,
 ) {
     let track_h = usize::from(area.height);
@@ -747,22 +823,117 @@ fn paint_scrollbar(
     let thumb_style = theme.fg(ThemeToken::ScrollbarThumb);
 
     let effective_total = total_rows.max(viewport_h).max(1);
-    let thumb_h = ((viewport_h * track_h) / effective_total).clamp(1, track_h);
+    let thumb_h = ((viewport_h * track_h) + effective_total / 2)
+        .checked_div(effective_total)
+        .unwrap_or(1)
+        .clamp(1, track_h);
     let max_scroll = total_rows.saturating_sub(viewport_h);
     let max_thumb_top = track_h.saturating_sub(thumb_h);
-    let thumb_top = (scroll_top * max_thumb_top)
-        .checked_div(max_scroll)
-        .unwrap_or(max_thumb_top);
+    let thumb_top = if max_scroll == 0 {
+        max_thumb_top
+    } else {
+        ((scroll_top * max_thumb_top) + max_scroll / 2) / max_scroll
+    }
+    .min(max_thumb_top);
+    let thumb_glyph = if dragging { "█" } else { "┃" };
 
     for dy in 0..track_h {
         let y = area.y + dy as u16;
         let is_thumb = dy >= thumb_top && dy < thumb_top + thumb_h;
         let (glyph, style) = if is_thumb {
-            ("█", thumb_style)
+            (thumb_glyph, thumb_style)
         } else {
             ("│", track_style)
         };
         buf.set_cell(area.x, y, glyph, 1, style, 0);
+    }
+}
+
+fn wrap_notification_lines(message: &str, max_width: usize, max_rows: usize) -> Vec<String> {
+    if max_width == 0 || max_rows == 0 {
+        return Vec::new();
+    }
+    let body_w = max_width.saturating_sub(2).max(1);
+    let mut out = Vec::new();
+    for (line_idx, raw_line) in message.lines().enumerate() {
+        let trimmed_end = raw_line.trim_end();
+        let prefix = if line_idx == 0 { "● " } else { "  " };
+        if trimmed_end.is_empty() {
+            if out.len() < max_rows {
+                out.push(prefix.trim_end().to_string());
+            }
+            continue;
+        }
+        let mut rest = trimmed_end;
+        let mut first_wrap = true;
+        while !rest.is_empty() && out.len() < max_rows {
+            let pfx = if first_wrap { prefix } else { "  " };
+            first_wrap = false;
+            if display_width(rest) <= body_w {
+                out.push(format!("{pfx}{rest}"));
+                break;
+            }
+            let mut split_at = 0usize;
+            let mut w = 0usize;
+            for (i, ch) in rest.char_indices() {
+                let mut b = [0u8; 4];
+                let cw = display_width(ch.encode_utf8(&mut b));
+                if w + cw > body_w && split_at > 0 {
+                    break;
+                }
+                w += cw;
+                split_at = i + ch.len_utf8();
+            }
+            if split_at == 0 {
+                split_at = rest.chars().next().map_or(rest.len(), char::len_utf8);
+            }
+            out.push(format!("{pfx}{}", &rest[..split_at]));
+            rest = &rest[split_at..];
+        }
+    }
+    if out.is_empty() {
+        out.push("●".to_string());
+    }
+    out
+}
+
+fn build_queued_preview_lines(
+    steering: &[String],
+    follow_up: &[String],
+    max_width: usize,
+) -> Vec<String> {
+    if steering.is_empty() && follow_up.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for msg in steering.iter().take(2) {
+        let single = msg.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+        out.push(truncate_to_width(&format!("Steering: {single}"), max_width));
+    }
+    for msg in follow_up.iter().take(2) {
+        let single = msg.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+        out.push(truncate_to_width(&format!("Follow-up: {single}"), max_width));
+    }
+    let total = steering.len() + follow_up.len();
+    let hint = if total > 4 {
+        format!("  ↳ +{} more · Alt+Up to edit queued messages", total - 4)
+    } else {
+        "  ↳ Alt+Up to edit queued messages".to_string()
+    };
+    out.push(truncate_to_width(&hint, max_width));
+    out
+}
+
+fn thinking_border_token(level: Option<&str>) -> ThemeToken {
+    match level.unwrap_or("") {
+        "off" => ThemeToken::ThinkingOff,
+        "minimal" => ThemeToken::ThinkingMinimal,
+        "low" => ThemeToken::ThinkingLow,
+        "medium" => ThemeToken::ThinkingMedium,
+        "high" => ThemeToken::ThinkingHigh,
+        "xhigh" => ThemeToken::ThinkingXhigh,
+        "max" => ThemeToken::ThinkingMax,
+        _ => ThemeToken::BorderAccent,
     }
 }
 
@@ -775,56 +946,97 @@ struct ComposerPaintCtx<'a> {
     cursor_col: usize,
     disconnected: bool,
     modal_blocks_focus: bool,
+    surface: bool,
+    prompt_prefix: bool,
+    thinking_level: Option<&'a str>,
     theme: &'a Theme,
 }
 
 fn paint_composer(buf: &mut CellBuffer, ctx: &ComposerPaintCtx<'_>) -> Option<(u16, u16)> {
-    let border_tok = if ctx.disconnected {
-        ThemeToken::Error
-    } else if ctx.modal_blocks_focus {
-        ThemeToken::BorderMuted
-    } else {
-        ThemeToken::BorderAccent
-    };
-    let border_style = ctx.theme.fg(border_tok);
-    if ctx.outer.height >= 3 {
-        let rule = "─".repeat(usize::from(ctx.outer.width));
-        buf.write_str(ctx.outer.x, ctx.outer.y, ctx.outer.right(), &rule, border_style, None);
-        buf.write_str(ctx.outer.x, ctx.outer.bottom() - 1, ctx.outer.right(), &rule, border_style, None);
-    }
-
+    let is_bash = ctx.composer.text().starts_with('!');
     let visible_h = usize::from(ctx.inner.height.max(1));
     let scroll_y = if ctx.cursor_row >= visible_h {
         ctx.cursor_row + 1 - visible_h
     } else {
         0
     };
+    let below_more = ctx.visual_lines.len().saturating_sub(scroll_y + visible_h);
+    let surface_bg = if ctx.surface { Some(DARK_SURFACE_BG) } else { None };
+    let apply_bg = |st: Style| match surface_bg {
+        Some(bg) => st.bg(bg),
+        None => st,
+    };
 
-    buf.write_str(
-        ctx.outer.x,
-        ctx.inner.y,
-        ctx.inner.x,
-        "› ",
-        ctx.theme.fg(ThemeToken::Accent).bold(),
-        None,
-    );
+    if ctx.surface {
+        buf.fill_rect(ctx.outer, ' ', Style::default().bg(DARK_SURFACE_BG));
+        if ctx.outer.height >= 3 {
+            let dim_bg = apply_bg(ctx.theme.fg(ThemeToken::Dim));
+            if scroll_y > 0 {
+                let top_hint = format!("  ↑ {scroll_y} more");
+                buf.write_str(ctx.outer.x, ctx.outer.y, ctx.outer.right(), &truncate_to_width(&top_hint, usize::from(ctx.outer.width)), dim_bg, None);
+            }
+            if below_more > 0 {
+                let bot_hint = format!("  ↓ {below_more} more");
+                buf.write_str(
+                    ctx.outer.x,
+                    ctx.outer.bottom() - 1,
+                    ctx.outer.right(),
+                    &truncate_to_width(&bot_hint, usize::from(ctx.outer.width)),
+                    dim_bg,
+                    None,
+                );
+            }
+        }
+    } else if ctx.outer.height >= 3 {
+        let border_tok = if ctx.disconnected {
+            ThemeToken::Error
+        } else if ctx.modal_blocks_focus {
+            ThemeToken::BorderMuted
+        } else if is_bash {
+            ThemeToken::BashMode
+        } else {
+            thinking_border_token(ctx.thinking_level)
+        };
+        let border_style = ctx.theme.fg(border_tok);
+        let rule = "─".repeat(usize::from(ctx.outer.width));
+        buf.write_str(ctx.outer.x, ctx.outer.y, ctx.outer.right(), &rule, border_style, None);
+        buf.write_str(ctx.outer.x, ctx.outer.bottom() - 1, ctx.outer.right(), &rule, border_style, None);
+    }
+
+    if ctx.prompt_prefix {
+        let prefix_tok = if ctx.disconnected {
+            ThemeToken::Error
+        } else if is_bash {
+            ThemeToken::BashMode
+        } else {
+            ThemeToken::Accent
+        };
+        buf.write_str(
+            ctx.outer.x,
+            ctx.inner.y,
+            ctx.inner.x,
+            "> ",
+            apply_bg(ctx.theme.fg(prefix_tok)),
+            None,
+        );
+    }
 
     if ctx.composer.is_empty() {
         let placeholder = if ctx.disconnected {
             "Disconnected (read-only)"
         } else {
-            "Message Metis… (/ commands, @ files, Shift+Enter newline, Ctrl+G $EDITOR)"
+            "Ask anything..."
         };
         buf.write_str(
             ctx.inner.x,
             ctx.inner.y,
             ctx.inner.right(),
             &truncate_to_width(placeholder, usize::from(ctx.inner.width)),
-            ctx.theme.fg(ThemeToken::Dim),
+            apply_bg(ctx.theme.fg(ThemeToken::Dim)),
             None,
         );
     } else {
-        let text_style = ctx.theme.fg(ThemeToken::Text);
+        let text_style = apply_bg(ctx.theme.fg(ThemeToken::Text));
         for dy in 0..visible_h {
             if let Some(line) = ctx.visual_lines.get(scroll_y + dy) {
                 buf.write_str(ctx.inner.x, ctx.inner.y + dy as u16, ctx.inner.right(), line, text_style, None);
@@ -876,11 +1088,21 @@ fn build_effective_footer_snapshot(store: &AppStore) -> metis_tui_widgets::Foote
     snap
 }
 
-fn paint_autocomplete(buf: &mut CellBuffer, composer_box: Rect, menu: &AutocompleteMenu, theme: &Theme) -> Option<Rect> {
+fn paint_autocomplete(
+    buf: &mut CellBuffer,
+    composer_box: Rect,
+    menu: &AutocompleteMenu,
+    max_visible: usize,
+    theme: &Theme,
+) -> Option<Rect> {
     if menu.items.is_empty() || composer_box.y < 3 {
         return None;
     }
-    let max_items = menu.items.len().min(6).min(usize::from(composer_box.y.saturating_sub(2)));
+    let max_items = menu
+        .items
+        .len()
+        .min(max_visible.clamp(3, 20))
+        .min(usize::from(composer_box.y.saturating_sub(2)));
     if max_items == 0 {
         return None;
     }
@@ -1373,10 +1595,49 @@ mod tests {
             cwd_display: "~/repo",
         };
         let frame = render_fullscreen_frame(180, 40, &mut ctx);
-        assert_eq!(frame.geometry.content.x, 0);
-        assert_eq!(frame.geometry.content.width, 180);
-        assert_eq!(frame.geometry.dock.x, 0);
-        assert_eq!(frame.geometry.dock.width, 180);
-        assert_eq!(frame.geometry.composer_box.width, 180);
+        assert_eq!(frame.geometry.content.x, 2);
+        assert_eq!(frame.geometry.content.width, 176);
+        assert_eq!(frame.geometry.dock.x, 2);
+        assert_eq!(frame.geometry.dock.width, 176);
+        assert_eq!(frame.geometry.composer_box.width, 176);
+
+        let zero_margin = LayoutConfig { margin_x: 0, ..LayoutConfig::default() };
+        let mut ctx0 = FrameRenderCtx { cfg: &zero_margin, ..ctx };
+        let frame0 = render_fullscreen_frame(180, 40, &mut ctx0);
+        assert_eq!(frame0.geometry.content.x, 0);
+        assert_eq!(frame0.geometry.content.width, 180);
+    }
+
+    #[test]
+    fn composer_surface_fills_dark_gray_and_multiline_notifications_wrap() {
+        let mut store = AppStore::default();
+        store.push_notification(NotifyLevel::Info, "line1\nline2\nline3");
+        let composer = Composer::default();
+        let mut modals = ModalStack::default();
+        let selection = MouseSelectionState::default();
+        let mut kitty_cache = KittyImageCache::default();
+        let theme = Theme::metis_default();
+        let cfg = LayoutConfig::default();
+        let mut ctx = FrameRenderCtx {
+            store: &mut store,
+            composer: &composer,
+            modals: &mut modals,
+            selection: &selection,
+            kitty_cache: &mut kitty_cache,
+            theme: &theme,
+            cfg: &cfg,
+            cwd_display: "~/repo",
+        };
+        let frame = render_fullscreen_frame(100, 30, &mut ctx);
+        let cell = frame.buffer.get(frame.geometry.composer_box.x, frame.geometry.composer_box.y).unwrap();
+        assert_eq!(cell.style().bg, DARK_SURFACE_BG);
+        assert_eq!(cell.grapheme, " ");
+        let plain: String = (0..30)
+            .map(|y| (0..100).map(|x| frame.buffer.get(x, y).unwrap().grapheme.as_str()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(plain.contains("line1"));
+        assert!(plain.contains("line2"));
+        assert!(plain.contains("line3"));
     }
 }

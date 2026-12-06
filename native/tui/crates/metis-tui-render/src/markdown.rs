@@ -746,6 +746,80 @@ fn may_contain_link_ref_def(src: &str) -> bool {
     false
 }
 
+fn normalize_latex_delimiters(src: &str) -> std::borrow::Cow<'_, str> {
+    if !src.contains("\\(") && !src.contains("\\[") {
+        return std::borrow::Cow::Borrowed(src);
+    }
+    let mut out = String::with_capacity(src.len() + 16);
+    let mut tracker = FenceTracker::new();
+    for segment in src.split_inclusive('\n') {
+        let line = segment.strip_suffix('\n').unwrap_or(segment);
+        let has_nl = segment.ends_with('\n');
+        if tracker.kind() != FenceKind::Outside {
+            out.push_str(segment);
+            tracker.advance(line);
+            continue;
+        }
+        tracker.advance(line);
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        let mut in_code = false;
+        while i < bytes.len() {
+            if bytes[i] == b'`' {
+                in_code = !in_code;
+                out.push('`');
+                i += 1;
+                continue;
+            }
+            if !in_code && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                match bytes[i + 1] {
+                    b'(' | b')' => {
+                        out.push('$');
+                        i += 2;
+                        continue;
+                    }
+                    b'[' | b']' => {
+                        out.push_str("$$");
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        if has_nl {
+            out.push('\n');
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn block_starts_with_list(src: &str) -> bool {
+    let trimmed = src.trim_start();
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+        return true;
+    }
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0
+        && trimmed.len() > digits + 1
+        && matches!(trimmed.as_bytes()[digits], b'.' | b')')
+        && trimmed.as_bytes()[digits + 1] == b' '
+}
+
+fn block_is_plain_paragraph(src: &str) -> bool {
+    let t = src.trim_start();
+    !t.is_empty()
+        && !t.starts_with('#')
+        && !t.starts_with("```")
+        && !t.starts_with("~~~")
+        && !t.starts_with('>')
+        && !t.starts_with('|')
+        && !block_starts_with_list(t)
+}
+
 pub fn render_markdown(
     markdown: &str,
     width: usize,
@@ -755,7 +829,8 @@ pub fn render_markdown(
 ) -> Vec<StyledRow> {
     let width = width.max(1);
     let sanitized = sanitize_untrusted(markdown, SanitizeMode::Multiline);
-    let prepared = sanitized.as_ref();
+    let normalized = normalize_latex_delimiters(sanitized.as_ref());
+    let prepared = normalized.as_ref();
     if prepared.trim().is_empty() {
         return Vec::new();
     }
@@ -764,7 +839,11 @@ pub fn render_markdown(
     let mut output = Vec::new();
     for (idx, range) in blocks.iter().enumerate() {
         let block_src = &prepared[range.start..range.end];
-        output.extend(render_block_markdown(block_src, width, theme, options, hooks, idx + 1 < total));
+        let next_is_list = blocks
+            .get(idx + 1)
+            .is_some_and(|nr| block_starts_with_list(&prepared[nr.start..nr.end]));
+        let trailing_spacer = idx + 1 < total && !(block_is_plain_paragraph(block_src) && next_is_list);
+        output.extend(render_block_markdown(block_src, width, theme, options, hooks, trailing_spacer));
     }
     output
 }

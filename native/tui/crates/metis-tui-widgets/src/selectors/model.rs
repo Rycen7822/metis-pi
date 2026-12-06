@@ -80,6 +80,14 @@ impl ModelSelector {
         self.scroll = 0;
     }
 
+    pub fn set_query(&mut self, text: &str) {
+        self.query = TextField::single_line();
+        if !text.is_empty() {
+            let _ = self.query.insert_str_nonempty(text);
+        }
+        self.refilter();
+    }
+
     pub fn handle_paste(&mut self, text: &str) -> bool {
         if self.query.insert_str_nonempty(text) {
             self.refilter();
@@ -275,6 +283,10 @@ impl ThinkingSelector {
     }
 
     pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<ThinkingSelectorAction> {
+        let max_idx = self.items.len().saturating_sub(1);
+        if handle_wheel_scroll(event, &mut self.selected, max_idx, 1) {
+            return SelectorOutcome::Handled;
+        }
         if event.kind == MouseKind::Click
             && event.is_plain_left()
             && let Some(&idx) = hit_test(&self.row_targets, event.x, event.y)
@@ -349,6 +361,7 @@ pub struct ScopedModelsSelector {
     filtered: Vec<usize>,
     pub selected: usize,
     pub scroll: usize,
+    row_targets: Vec<HitTarget<usize>>,
 }
 
 impl ScopedModelsSelector {
@@ -360,6 +373,7 @@ impl ScopedModelsSelector {
             filtered,
             selected: 0,
             scroll: 0,
+            row_targets: Vec::new(),
         }
     }
 
@@ -384,6 +398,14 @@ impl ScopedModelsSelector {
         if self.selected >= self.filtered.len() {
             self.selected = self.filtered.len().saturating_sub(1);
         }
+    }
+
+    pub fn set_query(&mut self, text: &str) {
+        self.query = TextField::single_line();
+        if !text.is_empty() {
+            let _ = self.query.insert_str_nonempty(text);
+        }
+        self.refilter();
     }
 
     pub fn handle_paste(&mut self, text: &str) -> bool {
@@ -450,6 +472,22 @@ impl ScopedModelsSelector {
             self.toggle_provider_group();
             return SelectorOutcome::Handled;
         }
+        if key.is_ctrl('a') {
+            for &idx in &self.filtered {
+                if let Some(item) = self.items.get_mut(idx) {
+                    item.enabled = true;
+                }
+            }
+            return SelectorOutcome::Handled;
+        }
+        if key.is_ctrl('x') {
+            for &idx in &self.filtered {
+                if let Some(item) = self.items.get_mut(idx) {
+                    item.enabled = false;
+                }
+            }
+            return SelectorOutcome::Handled;
+        }
         if (key.modifiers.alt || key.modifiers.shift) && key.code == KeyCode::Up {
             self.reorder_selected(-1);
             return SelectorOutcome::Handled;
@@ -472,7 +510,24 @@ impl ScopedModelsSelector {
         SelectorOutcome::Ignored
     }
 
+    pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<ScopedModelsAction> {
+        let max_idx = self.filtered.len().saturating_sub(1);
+        if handle_wheel_scroll(event, &mut self.selected, max_idx, 3) {
+            return SelectorOutcome::Handled;
+        }
+        if event.kind == MouseKind::Click
+            && event.is_plain_left()
+            && let Some(&idx) = hit_test(&self.row_targets, event.x, event.y)
+        {
+            self.selected = idx;
+            self.toggle_current();
+            return SelectorOutcome::Handled;
+        }
+        SelectorOutcome::Ignored
+    }
+
     pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
+        self.row_targets.clear();
         let modal = self.modal_rect(area);
         let inner = draw_panel_box(
             buf,
@@ -502,14 +557,16 @@ impl ScopedModelsSelector {
             let y = list_y + dy as u16;
             let check = if item.enabled { "[x]" } else { "[ ]" };
             let line = format!("{check} {} / {}", item.provider, item.model_id);
+            let row_rect = Rect::new(inner.x, y, inner.width, 1);
             paint_selectable_row(
                 buf,
-                Rect::new(inner.x, y, inner.width, 1),
+                row_rect,
                 &line,
                 idx == self.selected,
                 text_s,
                 sel_bg,
             );
+            self.row_targets.push(HitTarget::new(row_rect, idx));
         }
     }
 }

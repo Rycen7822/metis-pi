@@ -188,7 +188,7 @@ fn resolve_node_v8_args(env: &impl EnvLookup) -> Vec<OsString> {
     }
 }
 
-fn resolve_agent_dir_for_spawn(passthrough_args: &[OsString], env: &impl EnvLookup) -> Option<PathBuf> {
+pub(crate) fn resolve_agent_dir_for_spawn(passthrough_args: &[OsString], env: &impl EnvLookup) -> Option<PathBuf> {
     let mut i = 0usize;
     while i < passthrough_args.len() {
         let Some(tok) = passthrough_args[i].to_str() else {

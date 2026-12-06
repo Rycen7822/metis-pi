@@ -10,9 +10,9 @@ pub mod ui;
 pub use chrome::{
     ActivityPhase, CodexFooter, CodexHeader, ContextUsageDisplay, ContextUsageSource,
     ExtensionStatus, FooterAction, FooterShow, FooterSnapshot, FooterTarget, GitChangeSummary,
-    INTERRUPT_HINT, METIS_CONDENSE_STATUS_ID, METIS_GOAL_STATUS_ID, OutputSpeedSample,
-    OutputSpeedTracker, ShimmerPhase, WORKING_TICK_INTERVAL, WorkingIndicator, WorkingShow,
-    WorkingSnapshot, shimmer_cell_color, shimmer_phase,
+    INTERRUPT_HINT, METIS_CONDENSE_STATUS_ID, METIS_GOAL_STATUS_ID, OutputSpeedKind,
+    OutputSpeedSample, OutputSpeedTracker, ShimmerPhase, WORKING_TICK_INTERVAL, WorkingIndicator,
+    WorkingShow, WorkingSnapshot, shimmer_cell_color, shimmer_phase,
 };
 pub use input::{
     InlineEditEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseKind,
@@ -54,9 +54,12 @@ pub use selectors::{
     normalize_search_whitespace,
 };
 pub use tool_cards::{
-    BashExecutionCard, COLLAPSED_PREVIEW_LINES, CardDisplayState, CodemodeTreeCard,
-    CompactToolCard, EXPANDED_MAX_LINES, GENERIC_FALLBACK_MAX_LINES, KnownToolKind,
-    THINKING_PEEK_LINES, ThinkingBlockCard, ThinkingDisplayMode, ToolCardStatus, ToolDiffPayload,
+    BASH_USER_PREVIEW_LINES, BashExecutionCard, CODEMODE_NESTED_CAP, CODEMODE_SCRIPT_PREVIEW_ROWS,
+    COLLAPSED_PREVIEW_LINES, CardDisplayState, CodemodeTreeCard, CompactToolCard,
+    EXPANDED_MAX_LINES, ExplorationGroupCard, ExplorationMember, GENERIC_FALLBACK_MAX_LINES,
+    KnownToolKind, THINKING_PEEK_LINES, ThinkingBlockCard, ThinkingDisplayMode,
+    ThinkingRenderOptions, ToolCardStatus, ToolDiffPayload, WRITE_PREVIEW_DEFAULT_ROWS,
+    is_exploration_tool_name,
 };
 pub use ui::{
     CODEX_ORANGE, CODEX_SURFACE_BG, HitTarget, SelectorOutcome, centered_percent_rect,

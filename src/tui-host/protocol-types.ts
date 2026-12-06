@@ -602,6 +602,7 @@ export interface ToolFinishedPayload {
 	bodyRef?: BodyRef;
 	durationMs?: number;
 	images?: ToolImagePayload[];
+	diff?: string;
 }
 
 export interface EntryLinkPayload {

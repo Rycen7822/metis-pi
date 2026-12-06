@@ -10,8 +10,8 @@ use metis_tui_protocol::{
 use metis_tui_widgets::{
     ActivityPhase, BackgroundShellWidget, CodexFooter, CodexHeader, CondenseProgressWidget,
     ContextUsageDisplay, ContextUsageSource, ExtensionStatus, FooterSnapshot, GitChangeSummary,
-    OutputSpeedSample, OutputSpeedTracker, SubagentWidget, ThinkingDisplayMode, WorkingIndicator,
-    WorkingSnapshot,
+    OutputSpeedKind, OutputSpeedSample, OutputSpeedTracker, SubagentWidget, ThinkingDisplayMode,
+    WorkingIndicator, WorkingSnapshot,
 };
 
 use crate::history::{DocStore, EntryKind, PageApplyOutcome};
@@ -101,6 +101,7 @@ pub enum StoreEffect {
     RefreshGitChanges,
     SessionCwdChanged(String),
     SetTerminalTitle(String),
+    BashOutputChunk(String),
 }
 
 #[derive(Debug)]
@@ -122,6 +123,9 @@ pub struct AppStore {
     pub footer_snapshot: FooterSnapshot,
     pub speed_tracker: OutputSpeedTracker,
     pub run_started_at: Option<Instant>,
+    thinking_started_at: Option<Instant>,
+    accumulated_thinking_ms: u64,
+    has_calibrated_speed_for_run: bool,
     pub active_tools: Vec<String>,
     pub streamed_output_chars: u64,
     pub statuses: Vec<(String, String)>,
@@ -165,6 +169,9 @@ impl AppStore {
             footer_snapshot: FooterSnapshot::default(),
             speed_tracker: OutputSpeedTracker::default(),
             run_started_at: None,
+            thinking_started_at: None,
+            accumulated_thinking_ms: 0,
+            has_calibrated_speed_for_run: false,
             active_tools: Vec::new(),
             streamed_output_chars: 0,
             statuses: Vec::new(),
@@ -237,11 +244,23 @@ impl AppStore {
     fn sync_active_tools(&mut self) {
         self.working_indicator.snapshot.active_tool_first = self.active_tools.first().cloned();
         self.working_indicator.snapshot.active_tool_count = self.active_tools.len();
+        if self.working_indicator.snapshot.phase != ActivityPhase::WaitingForInput {
+            let writing_tool = self.active_tools.iter().any(|t| t.eq_ignore_ascii_case("write"));
+            self.working_indicator.snapshot.phase = if writing_tool {
+                ActivityPhase::Writing
+            } else {
+                ActivityPhase::Working
+            };
+        }
     }
 
     pub fn sync_working_elapsed(&mut self, now: Instant) {
         if let Some(started) = self.run_started_at {
             self.working_indicator.snapshot.elapsed_ms = now.saturating_duration_since(started).as_millis() as u64;
+        }
+        if let Some(t_start) = self.thinking_started_at {
+            let live_t = now.saturating_duration_since(t_start).as_millis() as u64;
+            self.working_indicator.snapshot.thinking_ms = self.accumulated_thinking_ms.saturating_add(live_t);
         }
         self.sync_active_tools();
         self.working_indicator.snapshot.tokens_per_sec = self.speed_tracker.sample().map(|s| s.tokens_per_sec);
@@ -424,6 +443,9 @@ impl AppStore {
                 self.stopping_run = false;
                 self.working.visible = true;
                 self.run_started_at = Some(now);
+                self.thinking_started_at = None;
+                self.accumulated_thinking_ms = 0;
+                self.has_calibrated_speed_for_run = false;
                 self.streamed_output_chars = 0;
                 self.active_tools.clear();
                 self.working_indicator.set_snapshot(WorkingSnapshot {
@@ -445,27 +467,35 @@ impl AppStore {
                     return effects;
                 }
                 if !is_settled {
+                    let now = Instant::now();
                     let delta_chars = p.delta.chars().count() as u64;
                     let is_thinking = p.block_kind == "thinking";
                     self.streamed_output_chars = self.streamed_output_chars.saturating_add(delta_chars);
                     let est_tokens = self.streamed_output_chars / 4;
                     if let Some(started) = self.run_started_at {
-                        let elapsed_ms = Instant::now().saturating_duration_since(started).as_millis() as u64;
+                        let elapsed_ms = now.saturating_duration_since(started).as_millis() as u64;
                         if est_tokens > 0 {
                             self.speed_tracker.record(elapsed_ms, est_tokens);
                         }
                         self.working_indicator.snapshot.elapsed_ms = elapsed_ms;
                     }
-                    self.working_indicator.snapshot.phase = if is_thinking {
-                        ActivityPhase::Working
-                    } else {
-                        ActivityPhase::Writing
-                    };
+                    if is_thinking {
+                        let t_start = *self.thinking_started_at.get_or_insert(now);
+                        let live_t = now.saturating_duration_since(t_start).as_millis() as u64;
+                        self.working_indicator.snapshot.thinking_ms =
+                            self.accumulated_thinking_ms.saturating_add(live_t);
+                    } else if let Some(t_start) = self.thinking_started_at.take() {
+                        let chunk = now.saturating_duration_since(t_start).as_millis() as u64;
+                        self.accumulated_thinking_ms = self.accumulated_thinking_ms.saturating_add(chunk);
+                        self.working_indicator.snapshot.thinking_ms = self.accumulated_thinking_ms;
+                    }
                     self.working_indicator.snapshot.thinking_open = is_thinking;
                     self.working_indicator.snapshot.output_tokens = est_tokens;
                     self.working_indicator.snapshot.tokens_per_sec =
                         self.speed_tracker.sample().map(|s| s.tokens_per_sec);
-                    self.footer_snapshot.speed = self.speed_tracker.sample();
+                    if !self.has_calibrated_speed_for_run {
+                        self.footer_snapshot.speed = self.speed_tracker.sample();
+                    }
                 }
                 self.doc.apply_block_delta_with_live(p, !is_settled);
             }
@@ -522,15 +552,27 @@ impl AppStore {
                 }
                 self.stopping_run = false;
                 self.working.visible = false;
+                self.thinking_started_at = None;
+                self.accumulated_thinking_ms = 0;
                 if let Some(started) = self.run_started_at.take() {
                     let elapsed_ms = Instant::now().saturating_duration_since(started).as_millis() as u64;
                     let est_tokens = self.streamed_output_chars / 4;
-                    self.speed_tracker.record_completed(est_tokens, elapsed_ms);
-                    self.footer_snapshot.speed = self.speed_tracker.sample();
-                    self.footer_snapshot.session_output_tokens = self
-                        .footer_snapshot
-                        .session_output_tokens
-                        .saturating_add(est_tokens);
+                    if !self.has_calibrated_speed_for_run
+                        && self
+                            .footer_snapshot
+                            .speed
+                            .is_none_or(|s| s.kind != OutputSpeedKind::Calibrated)
+                        && est_tokens > 0
+                        && elapsed_ms >= 250
+                    {
+                        let tps = (est_tokens as f64) / ((elapsed_ms as f64) / 1000.0);
+                        self.footer_snapshot.speed = Some(OutputSpeedSample {
+                            tokens_per_sec: tps,
+                            estimated: true,
+                            kind: OutputSpeedKind::Estimated,
+                            sample_count: 1,
+                        });
+                    }
                 }
                 self.active_tools.clear();
                 self.working_indicator.set_snapshot(WorkingSnapshot::default());
@@ -564,8 +606,29 @@ impl AppStore {
                 self.session_epoch = self.session_epoch.saturating_add(1);
                 self.active_run_id = None;
                 self.stopping_run = false;
+                self.working.visible = false;
+                self.working.message = None;
+                self.run_started_at = None;
+                self.thinking_started_at = None;
+                self.accumulated_thinking_ms = 0;
+                self.has_calibrated_speed_for_run = false;
+                self.active_tools.clear();
+                self.working_indicator.set_snapshot(WorkingSnapshot::default());
                 self.pending_steering.clear();
                 self.pending_follow_up.clear();
+                self.set_session_name(None);
+                self.footer_snapshot.session_input_tokens = 0;
+                self.footer_snapshot.session_output_tokens = 0;
+                self.footer_snapshot.cache_hit_pct = None;
+                self.footer_snapshot.cost_usd = None;
+                self.footer_snapshot.context_usage = None;
+                self.footer_snapshot.speed = None;
+                self.speed_tracker.reset();
+                self.statuses.clear();
+                self.widgets_above.clear();
+                self.widgets_below.clear();
+                self.condense_progress.active = false;
+                self.sync_footer_statuses();
                 if let Some(trusted) = p.project_trusted
                     && let ConnectionState::Ready { project_trusted, .. } = &mut self.connection
                 {
@@ -637,6 +700,10 @@ impl AppStore {
                 if p.key == "metis:telemetry" {
                     if let Some(raw) = p.text.as_deref() {
                         self.apply_appearance_telemetry(raw);
+                    }
+                } else if p.key == "metis:bash-chunk" {
+                    if let Some(chunk) = p.text.as_deref() {
+                        effects.push(StoreEffect::BashOutputChunk(chunk.to_string()));
                     }
                 } else {
                     if p.key == "metis-condense" {
@@ -802,9 +869,20 @@ impl AppStore {
                 self.speed_tracker.record_completed(out_tok, dur_ms);
             }
             if let Some(tps) = f64_field(tp, &["tokensPerSecond"]).filter(|x| x.is_finite() && *x > 0.0) {
+                let kind = match tp.get("kind").and_then(serde_json::Value::as_str) {
+                    Some("live") => OutputSpeedKind::Live,
+                    Some("estimated") => OutputSpeedKind::Estimated,
+                    _ => OutputSpeedKind::Calibrated,
+                };
+                let sample_count = u64_field(tp, &["sampleCount"]).unwrap_or(1).clamp(1, 99) as u16;
+                if kind == OutputSpeedKind::Calibrated {
+                    self.has_calibrated_speed_for_run = true;
+                }
                 self.footer_snapshot.speed = Some(OutputSpeedSample {
                     tokens_per_sec: tps,
-                    estimated: false,
+                    estimated: kind != OutputSpeedKind::Calibrated,
+                    kind,
+                    sample_count,
                 });
                 self.working_indicator.snapshot.tokens_per_sec = Some(tps);
             }
@@ -819,6 +897,20 @@ impl AppStore {
         if let Some(act) = v.get("activity").filter(|a| a.is_object()) {
             if let Some(elapsed) = u64_field(act, &["elapsedMs"]) {
                 self.working_indicator.snapshot.elapsed_ms = elapsed;
+            }
+            if let Some(t_ms) = u64_field(act, &["thinkingMs"]) {
+                self.working_indicator.snapshot.thinking_ms = t_ms;
+            }
+            if let Some(t_open) = bool_field(act, &["thinkingOpen"]) {
+                self.working_indicator.snapshot.thinking_open = t_open;
+            }
+            if let Some(usage) = act.get("usage").filter(|u| u.is_object()) {
+                if let Some(inp) = u64_field(usage, &["input"]) {
+                    self.working_indicator.snapshot.input_tokens = inp;
+                }
+                if let Some(out) = u64_field(usage, &["output"]) {
+                    self.working_indicator.snapshot.output_tokens = out;
+                }
             }
             if let Some(phase_str) = act.get("phase").and_then(serde_json::Value::as_str) {
                 let phase = match phase_str {

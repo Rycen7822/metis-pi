@@ -165,6 +165,29 @@ pub fn classify_cli_args(args: &[OsString], stdin_is_tty: bool, stdout_is_tty: b
             continue;
         }
 
+        if token == "--tui-mode" {
+            if let Some(val) = args.get(i + 1).and_then(|s| s.to_str())
+                && val.eq_ignore_ascii_case("regular")
+            {
+                return CliRoute::NonInteractive {
+                    reason: PassthroughReason::ModeFlag,
+                    args: args.to_vec(),
+                };
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = token.strip_prefix("--tui-mode=") {
+            if val.eq_ignore_ascii_case("regular") {
+                return CliRoute::NonInteractive {
+                    reason: PassthroughReason::ModeFlag,
+                    args: args.to_vec(),
+                };
+            }
+            i += 1;
+            continue;
+        }
+
         if takes_separate_value(token) {
             i += 2;
             continue;
@@ -214,9 +237,15 @@ fn takes_separate_value(flag: &str) -> bool {
     matches!(
         flag,
         "-e" | "--extension"
+            | "-n"
+            | "--name"
+            | "-t"
+            | "-xt"
             | "--skill"
             | "--theme"
+            | "--use-theme"
             | "--model"
+            | "--models"
             | "--provider"
             | "--thinking"
             | "--api-key"
@@ -231,6 +260,7 @@ fn takes_separate_value(flag: &str) -> bool {
             | "--system-prompt"
             | "--append-system-prompt"
             | "--prompt-template"
+            | "--tui-mode"
     )
 }
 
@@ -568,7 +598,7 @@ mod tests {
         fs::write(&cli_js, "console.log('ok');\n").unwrap();
         let resolved = resolve_paired_pi_cli(Some(&exe_path), &empty_env).expect("resolve cli.js");
         assert_eq!(resolved.program, PathBuf::from("node"));
-        assert_eq!(resolved.prefix_args, vec![cli_js.clone().into_os_string()]);
+        assert_eq!(resolved.prefix_args, vec![cli_js.into_os_string()]);
 
         let override_js = dir.join("custom-pi.mjs");
         fs::write(&override_js, "export {};\n").unwrap();

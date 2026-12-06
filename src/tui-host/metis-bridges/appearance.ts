@@ -140,29 +140,35 @@ function formatDurationCompact(ms: number): string {
 	if (totalSeconds < 60) return `${totalSeconds}s`;
 	const minutes = Math.floor(totalSeconds / 60);
 	const seconds = totalSeconds % 60;
-	if (minutes < 60) return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+	if (minutes < 60) return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
 	const hours = Math.floor(minutes / 60);
 	const remMin = minutes % 60;
-	return remMin > 0 ? `${hours}h ${remMin}m` : `${hours}h`;
+	return `${hours}h ${String(remMin).padStart(2, "0")}m ${String(seconds).padStart(2, "0")}s`;
+}
+
+function formatCompactTokens(n: number): string {
+	if (n < 1000) return String(Math.round(n));
+	if (n < 10000) return `${(n / 1000).toFixed(1)}k`;
+	if (n < 1_000_000) return `${Math.round(n / 1000)}k`;
+	return `${(n / 1_000_000).toFixed(1)}M`;
 }
 
 function formatSummaryLine(snapshot: InteractionSnapshot, outcome: InteractionOutcome): string {
-	const verb =
+	const dur = formatDurationCompact(snapshot.elapsedMs);
+	const head =
 		outcome === "failed"
-			? "Failed"
+			? `Failed after ${dur}`
 			: outcome === "interrupted"
-				? "Interrupted"
+				? `Interrupted after ${dur}`
 				: outcome === "incomplete"
-					? "Incomplete"
-					: "Worked";
-	const parts = [`${verb} for ${formatDurationCompact(snapshot.elapsedMs)}`];
+					? `Ended after ${dur}`
+					: `Worked for ${dur}`;
+	const parts = [head];
 	if (snapshot.thinkingMs >= 1000) {
-		parts.push(`thought ${formatDurationCompact(snapshot.thinkingMs)}`);
+		parts.push(`thought for ${formatDurationCompact(snapshot.thinkingMs)}`);
 	}
-	const uncached = snapshot.usage.input + snapshot.usage.output;
-	if (uncached > 0) {
-		parts.push(`${uncached.toLocaleString("en-US")} tok`);
-	}
+	if (snapshot.usage.output > 0) parts.push(`↓${formatCompactTokens(snapshot.usage.output)}`);
+	if (snapshot.usage.input > 0) parts.push(`↑${formatCompactTokens(snapshot.usage.input)}`);
 	return parts.join(" · ");
 }
 

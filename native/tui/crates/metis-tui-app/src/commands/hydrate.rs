@@ -35,11 +35,22 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
         {
             app.modals.selector = None;
         }
-        if let Some(PendingControlOp::Bash { entry_id }) = op {
-            app.store.doc.finish_bash_entry(&entry_id, msg.clone(), Some(1), None);
+        if let Some(PendingControlOp::Bash { entry_id }) = &op {
+            app.store.doc.finish_bash_entry(entry_id, msg.clone(), Some(1), None);
             if app.active_bash_entry_id.as_deref() == Some(entry_id.as_str()) {
                 app.active_bash_entry_id = None;
             }
+        }
+        if let Some(PendingControlOp::ModelSet {
+            prev_provider,
+            prev_model_id,
+        }) = &op
+        {
+            app.store
+                .set_model_info(prev_provider.clone(), prev_model_id.clone(), None, false);
+        }
+        if let Some(PendingControlOp::ThinkingSet { prev_level }) = &op {
+            app.store.set_thinking_level(prev_level.clone());
         }
         app.store.push_notification(NotifyLevel::Error, msg);
         return Vec::new();
@@ -52,20 +63,24 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
     let mut cmds = Vec::new();
 
     match op {
-        PendingControlOp::ModelsList(sel_gen) => {
+        PendingControlOp::ModelsList { sel_gen, prefill } => {
             if app.modals.selector_gen == sel_gen
                 && matches!(app.modals.selector, Some(ActiveSelector::Model(_)))
             {
                 let choices = parse_model_choices(&result, app.store.footer_snapshot.model_id.as_deref());
                 if !choices.is_empty() {
-                    app.modals.selector = Some(ActiveSelector::Model(ModelSelector::new(choices)));
+                    let mut selector = ModelSelector::new(choices);
+                    if let Some(q) = prefill.as_deref() {
+                        selector.set_query(q);
+                    }
+                    app.modals.selector = Some(ActiveSelector::Model(selector));
                 }
             }
         }
-        PendingControlOp::ModelCycle | PendingControlOp::ModelSet => {
+        PendingControlOp::ModelCycle | PendingControlOp::ModelSet { .. } => {
             apply_model_response(app, &result);
         }
-        PendingControlOp::ThinkingCycle | PendingControlOp::ThinkingSet => {
+        PendingControlOp::ThinkingCycle | PendingControlOp::ThinkingSet { .. } => {
             if let Some(lvl) = str_field(&result, &["level", "thinkingLevel", "thinking_level"]) {
                 app.store.set_thinking_level(Some(lvl.clone()));
                 app.store
@@ -191,6 +206,52 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
                 .finish_bash_entry(&entry_id, output, exit_code, duration_ms);
             if app.active_bash_entry_id.as_deref() == Some(entry_id.as_str()) {
                 app.active_bash_entry_id = None;
+            }
+        }
+        PendingControlOp::Export => {
+            let msg = match str_field(&result, &["path", "outputPath", "file"]) {
+                Some(path) => format!("Session exported to {path}"),
+                None => "Session exported".to_string(),
+            };
+            app.store.push_notification(NotifyLevel::Info, msg);
+        }
+        PendingControlOp::TreeNavigate => {
+            if bool_field(&result, &["cancelled"]) != Some(true) {
+                if let Some(editor_text) = str_field(&result, &["editorText", "selectedText"])
+                    && !editor_text.is_empty()
+                {
+                    app.composer.set_text(editor_text);
+                }
+                app.store
+                    .push_notification(NotifyLevel::Info, "Navigated session tree");
+            }
+        }
+        PendingControlOp::ClearQueue => {
+            let mut restored: Vec<String> = Vec::new();
+            for key in ["steering", "followUp"] {
+                if let Some(arr) = array_field(&result, &[key]) {
+                    for item in arr {
+                        if let Some(s) = item.as_str().filter(|s| !s.trim().is_empty()) {
+                            restored.push(s.to_string());
+                        }
+                    }
+                }
+            }
+            if restored.is_empty() {
+                restored.append(&mut app.store.pending_steering);
+                restored.append(&mut app.store.pending_follow_up);
+            } else {
+                app.store.pending_steering.clear();
+                app.store.pending_follow_up.clear();
+            }
+            if !restored.is_empty() {
+                let existing = app.composer.text().trim().to_string();
+                let mut combined = restored.join("\n\n");
+                if !existing.is_empty() {
+                    combined.push_str("\n\n");
+                    combined.push_str(&existing);
+                }
+                app.composer.set_text(combined);
             }
         }
         PendingControlOp::Notice(msg) => {
@@ -711,5 +772,31 @@ fn apply_host_display_settings(app: &mut AppState, result: &Value) {
     let settings = result.get("settings").filter(|v| v.is_object()).unwrap_or(result);
     if let Some(show_images) = settings.get("showImages").and_then(Value::as_bool) {
         app.store.doc.set_show_images(show_images);
+    }
+    if let Some(hide_thinking) = settings.get("hideThinkingBlock").and_then(Value::as_bool) {
+        app.store.thinking_mode = if hide_thinking {
+            metis_tui_widgets::ThinkingDisplayMode::Hidden
+        } else {
+            match app.appearance.thinking_completed {
+                crate::appearance_config::ThinkingCompletedPolicy::Full => {
+                    metis_tui_widgets::ThinkingDisplayMode::Expanded
+                }
+                crate::appearance_config::ThinkingCompletedPolicy::Collapsed => {
+                    metis_tui_widgets::ThinkingDisplayMode::Hidden
+                }
+            }
+        };
+    }
+    if let Some(copy_sel) = settings.get("fullscreenCopyOnSelect").and_then(Value::as_bool) {
+        app.copy_on_select = copy_sel;
+    }
+    if let Some(hw_cursor) = settings.get("showHardwareCursor").and_then(Value::as_bool) {
+        app.show_hardware_cursor = hw_cursor;
+    }
+    if let Some(ac_max) = settings.get("autocompleteMaxVisible").and_then(Value::as_u64) {
+        app.layout_cfg.autocomplete_max_visible = (ac_max as usize).clamp(3, 20);
+    }
+    if let Some(dbl_esc) = settings.get("doubleEscapeAction").and_then(Value::as_str) {
+        app.double_escape_action = dbl_esc.to_string();
     }
 }

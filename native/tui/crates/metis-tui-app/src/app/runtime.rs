@@ -30,7 +30,10 @@ use metis_tui_widgets::{
 };
 use tokio::sync::{Notify, mpsc};
 
-use crate::backend::{BackendError, BackendLaunchConfig, BackendSupervisor};
+use crate::appearance_config::{
+    AppearanceConfig, detect_color_capability, extract_cli_theme_name, load_theme, resolve_package_root,
+};
+use crate::backend::{BackendError, BackendLaunchConfig, BackendSupervisor, resolve_agent_dir_for_spawn};
 use crate::cli::{ENV_METIS_RELEASE, PairedCommand, exit_dump_enabled};
 use crate::input_bridge::extract_plain_char;
 use crate::ipc::{IpcClient, IpcEndpoint, IpcEvent};
@@ -506,6 +509,13 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
     }
 
     fn flush_pending_wake_envelopes(&mut self) {
+        if matches!(
+            self.state.store.connection,
+            ConnectionState::Ready { needs_login: true, .. }
+        ) || self.state.modals.login.is_some()
+        {
+            return;
+        }
         let Some(ipc) = &self.ipc else {
             return;
         };
@@ -566,12 +576,25 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                 let new_sid = rep.snapshot.session_id.clone();
                 if self.known_session_id.as_deref() != Some(new_sid.as_str()) {
                     self.known_session_id = Some(new_sid.clone());
+                    let lookup_cwd = rep
+                        .cwd
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| self.launch_cwd.clone());
                     let resolved = resolve_session_file_by_id(
                         &new_sid,
                         &self.passthrough_args,
-                        &self.launch_cwd,
+                        &lookup_cwd,
                         self.env,
-                    );
+                    )
+                    .or_else(|| {
+                        resolve_session_file_by_id(
+                            &new_sid,
+                            &self.passthrough_args,
+                            &self.launch_cwd,
+                            self.env,
+                        )
+                    });
                     self.known_idx_path = resolved
                         .as_ref()
                         .and_then(|rp| idx_cache_path_for(rp, &self.passthrough_args, self.env));
@@ -876,6 +899,15 @@ pub async fn run_tui(
 
     let mut services = NativeServicesRuntime::from_env(&env);
     let mut state = AppState::new(cwd.display().to_string(), exit_dump_enabled(&env));
+    let agent_dir = resolve_agent_dir_for_spawn(&passthrough_args, &env);
+    let appearance_cfg = AppearanceConfig::load_from_agent_dir(agent_dir.as_deref());
+    let color_cap = detect_color_capability(&env);
+    let cli_theme = extract_cli_theme_name(&passthrough_args);
+    let exe_path = std::env::current_exe().ok();
+    let pkg_root = resolve_package_root(exe_path.as_deref(), &env);
+    let theme = load_theme(cli_theme.as_deref(), agent_dir.as_deref(), pkg_root.as_deref());
+    let glyph_presenter = appearance_cfg.glyph_presenter();
+    state.apply_appearance(appearance_cfg, theme, color_cap);
     state.store.doc.set_kitty_graphics(detect_kitty_graphics(&env));
     state.search_daemon_enabled = services.has_search();
     services.request_git(cwd.clone());
@@ -941,7 +973,11 @@ pub async fn run_tui(
         client.send_control(hello.id.clone(), hello.message).await?;
     }
 
-    let emitter = DiffEmitter::new(DiffOptions::default());
+    let emitter = DiffEmitter::new(DiffOptions {
+        color_cap,
+        glyph_presenter,
+        ..DiffOptions::default()
+    });
     let mut wheel = WheelScrollAccelerator::from_env(WheelScrollLines::Auto, &env);
     let mut paste_burst = PasteBurst::new();
 
@@ -1259,11 +1295,23 @@ pub async fn run_tui(
         let _ = sup.graceful_shutdown(ipc.as_ref(), "user_quit").await;
     }
 
+    let resume_session_id = (!has_no_session_flag(&rt.passthrough_args))
+        .then(|| {
+            rt.known_session_id
+                .clone()
+                .or_else(|| rt.state.store.doc.snapshot().map(|s| s.session_id.clone()))
+        })
+        .flatten()
+        .filter(|id| !id.is_empty() && !id.starts_with("hibernated-") && !id.starts_with("local-"));
+
     if let Some(text) = dump_text
         && !text.trim().is_empty()
     {
         let mut stdout = io::stdout().lock();
         let _ = writeln!(stdout, "{text}");
+    } else if let Some(sid) = resume_session_id {
+        let mut stdout = io::stdout().lock();
+        let _ = writeln!(stdout, "To resume this session: metis --session {sid}");
     }
 
     Ok(0)

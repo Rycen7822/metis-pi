@@ -9,10 +9,18 @@ use metis_tui_protocol::{
     HistoryPagePayload, Message, SnapshotKey, ToolFinishedPayload, ToolPhase, ToolPreviewPayload,
     ToolStartedPayload, WireEnvelope,
 };
-use metis_tui_render::{CellBuffer, MarkdownOptions, Rect, RowBreakKind, StreamingMarkdown, StyledRow, Theme};
+use metis_tui_render::{
+    CellBuffer, ColorCapability, MarkdownOptions, Rect, RowBreakKind, StreamingMarkdown,
+    StyledRow, Theme,
+};
 use metis_tui_visual::{CellDimensions, KittyIdAllocator};
 use metis_tui_widgets::{
-    BashExecutionCard, CompactToolCard, ThinkingDisplayMode, ToolCardStatus,
+    BashExecutionCard, CompactToolCard, ExplorationMember, THINKING_PEEK_LINES,
+    ThinkingDisplayMode, ToolCardStatus, ToolDiffPayload, is_exploration_tool_name,
+};
+
+use crate::appearance_config::{
+    AppearanceConfig, ThinkingCompletedPolicy, ThinkingStreamingPolicy,
 };
 
 use super::hydrate::{classify_entry_kind, hydrate_from_history_item, infer_language_from_summary};
@@ -69,6 +77,14 @@ pub struct DocStore {
     last_render_width: u16,
     last_thinking_mode: ThinkingDisplayMode,
     eviction_count: u64,
+    thinking_streaming_policy: ThinkingDisplayMode,
+    thinking_completed_policy: ThinkingDisplayMode,
+    thinking_rail: bool,
+    thinking_peek_lines: usize,
+    color_cap: ColorCapability,
+    thinking_overrides: HashMap<String, ThinkingDisplayMode>,
+    thinking_peek_scroll: HashMap<String, Option<usize>>,
+    local_expanded_entries: HashSet<String>,
 
     streaming_md: StreamingMarkdown,
     streaming_md_key: Option<(String, String)>,
@@ -134,6 +150,14 @@ impl DocStore {
             last_render_width: 80,
             last_thinking_mode: ThinkingDisplayMode::Hidden,
             eviction_count: 0,
+            thinking_streaming_policy: ThinkingDisplayMode::Peek,
+            thinking_completed_policy: ThinkingDisplayMode::Hidden,
+            thinking_rail: true,
+            thinking_peek_lines: THINKING_PEEK_LINES,
+            color_cap: ColorCapability::TrueColor,
+            thinking_overrides: HashMap::new(),
+            thinking_peek_scroll: HashMap::new(),
+            local_expanded_entries: HashSet::new(),
             streaming_md: StreamingMarkdown::new(MarkdownOptions::default()),
             streaming_md_key: None,
             image_ids: KittyIdAllocator::default(),
@@ -164,6 +188,104 @@ impl DocStore {
             self.show_images = enabled;
             self.invalidate_image_renders();
         }
+    }
+
+    pub fn configure_appearance(&mut self, cfg: &AppearanceConfig, color_cap: ColorCapability) {
+        self.thinking_streaming_policy = match cfg.thinking_streaming {
+            ThinkingStreamingPolicy::Peek => ThinkingDisplayMode::Peek,
+            ThinkingStreamingPolicy::Full => ThinkingDisplayMode::Expanded,
+            ThinkingStreamingPolicy::Collapsed => ThinkingDisplayMode::Hidden,
+        };
+        self.thinking_completed_policy = match cfg.thinking_completed {
+            ThinkingCompletedPolicy::Full => ThinkingDisplayMode::Expanded,
+            ThinkingCompletedPolicy::Collapsed => ThinkingDisplayMode::Hidden,
+        };
+        self.thinking_rail = cfg.thinking_rail;
+        self.thinking_peek_lines = cfg.thinking_peek_lines.max(1);
+        self.color_cap = color_cap;
+        self.invalidate_all_renders();
+    }
+
+    pub fn click_thinking_entry(&mut self, entry_id: &str, right_click: bool) -> bool {
+        let Some(&idx) = self.id_to_index.get(entry_id) else {
+            return false;
+        };
+        let current = self.effective_thinking_mode(&self.entries[idx], self.last_thinking_mode);
+        let next = if right_click {
+            if current == ThinkingDisplayMode::Expanded {
+                ThinkingDisplayMode::Hidden
+            } else {
+                ThinkingDisplayMode::Expanded
+            }
+        } else {
+            match current {
+                ThinkingDisplayMode::Hidden => ThinkingDisplayMode::Peek,
+                ThinkingDisplayMode::Peek => ThinkingDisplayMode::Hidden,
+                ThinkingDisplayMode::Expanded => ThinkingDisplayMode::Expanded,
+            }
+        };
+        if next == current {
+            return false;
+        }
+        self.thinking_overrides.insert(entry_id.to_string(), next);
+        if next == ThinkingDisplayMode::Hidden {
+            self.thinking_peek_scroll.remove(entry_id);
+        }
+        if let Some(rendered) = self.entries[idx].rendered.take() {
+            self.cached_bytes = self.cached_bytes.saturating_sub(rendered.accounted_bytes);
+        }
+        self.invalidate_row_starts();
+        true
+    }
+
+    pub fn scroll_thinking_peek(&mut self, entry_id: &str, delta: i32) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let Some(&idx) = self.id_to_index.get(entry_id) else {
+            return false;
+        };
+        let Some(rendered) = &self.entries[idx].rendered else {
+            return false;
+        };
+        if rendered.thinking_mode != ThinkingDisplayMode::Peek
+            || rendered.thinking_body_rows <= self.thinking_peek_lines
+        {
+            return false;
+        }
+        let max_top = rendered.thinking_body_rows.saturating_sub(self.thinking_peek_lines);
+        let current = self
+            .thinking_peek_scroll
+            .get(entry_id)
+            .copied()
+            .flatten()
+            .unwrap_or(max_top)
+            .min(max_top);
+        let next = (current as i64 + i64::from(delta)).clamp(0, max_top as i64) as usize;
+        if next == current {
+            return false;
+        }
+        let stored = if next >= max_top { None } else { Some(next) };
+        self.thinking_peek_scroll.insert(entry_id.to_string(), stored);
+        if let Some(old) = self.entries[idx].rendered.take() {
+            self.cached_bytes = self.cached_bytes.saturating_sub(old.accounted_bytes);
+        }
+        self.invalidate_row_starts();
+        true
+    }
+
+    pub fn toggle_entry_expanded(&mut self, entry_id: &str) -> bool {
+        let Some(&idx) = self.id_to_index.get(entry_id) else {
+            return false;
+        };
+        if !self.local_expanded_entries.remove(entry_id) {
+            self.local_expanded_entries.insert(entry_id.to_string());
+        }
+        if let Some(old) = self.entries[idx].rendered.take() {
+            self.cached_bytes = self.cached_bytes.saturating_sub(old.accounted_bytes);
+        }
+        self.invalidate_row_starts();
+        true
     }
 
     fn invalidate_image_renders(&mut self) {
@@ -319,6 +441,9 @@ impl DocStore {
         self.follow_tail = true;
         self.anchor = None;
         self.unread_count = 0;
+        self.thinking_overrides.clear();
+        self.thinking_peek_scroll.clear();
+        self.local_expanded_entries.clear();
         self.streaming_md.invalidate();
         self.streaming_md_key = None;
         cancelled
@@ -639,6 +764,28 @@ impl DocStore {
         self.jump_to_bottom();
     }
 
+    pub fn append_bash_chunk(&mut self, id: &str, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        let Some(&idx) = self.id_to_index.get(id).or_else(|| self.live_id_to_index.get(id)) else {
+            return;
+        };
+        self.mutate_entry_body(idx, Some(true), |_, body| {
+            if let Some(card) = &mut body.bash_card {
+                card.output.push_str(chunk);
+                if card.output.len() > 64 * 1024 {
+                    let drop_to = card.output.len() - 64 * 1024;
+                    let mut boundary = drop_to;
+                    while boundary < card.output.len() && !card.output.is_char_boundary(boundary) {
+                        boundary += 1;
+                    }
+                    card.output.drain(..boundary);
+                }
+            }
+        });
+    }
+
     pub fn finish_bash_entry(
         &mut self,
         id: &str,
@@ -905,6 +1052,12 @@ impl DocStore {
                 if !payload.preview_text.is_empty() || data.card.output_preview.is_empty() {
                     data.card.output_preview = payload.preview_text;
                 }
+                if let Some(diff_text) = payload.diff.filter(|d| !d.trim().is_empty()) {
+                    data.card.diff = Some(ToolDiffPayload::Unified {
+                        diff: diff_text,
+                        language: data.card.language.clone(),
+                    });
+                }
                 data.card.truncated = payload.truncated;
                 data.body_ref = payload.body_ref.clone();
             }
@@ -1061,6 +1214,8 @@ impl DocStore {
         for entry in &mut self.entries {
             if entry.is_live {
                 entry.is_live = false;
+                self.thinking_overrides.remove(&entry.id);
+                self.thinking_peek_scroll.remove(&entry.id);
                 if let Some(rendered) = entry.rendered.take() {
                     self.cached_bytes = self.cached_bytes.saturating_sub(rendered.accounted_bytes);
                 }
@@ -1308,6 +1463,14 @@ impl DocStore {
         self.find_sticky_prompt(&cache.starts, scroll_top).is_some()
     }
 
+    pub fn is_at_document_top(&self, viewport_height: usize) -> bool {
+        if self.entries.is_empty() {
+            return true;
+        }
+        let cache = self.ensure_row_starts();
+        self.resolve_scroll_top_with_starts(&cache.starts, cache.total_rows, viewport_height) == 0
+    }
+
     pub fn build_viewport(
         &mut self,
         width: u16,
@@ -1325,6 +1488,7 @@ impl DocStore {
             scroll_top: prepared.scroll_top,
             visible_entry_range: prepared.visible_entry_range,
             sticky_prompt: prepared.sticky_prompt,
+            sticky_prompt_entry_id: prepared.sticky_prompt_entry_id,
             images: prepared.images,
             clickable_cards: prepared.clickable_cards,
         }
@@ -1349,6 +1513,7 @@ impl DocStore {
                 scroll_top: 0,
                 visible_entry_range: 0..0,
                 sticky_prompt: None,
+                sticky_prompt_entry_id: None,
                 images: Vec::new(),
                 clickable_cards: Vec::new(),
             };
@@ -1396,10 +1561,28 @@ impl DocStore {
         let mut rendered_extra = false;
         let kitty_graphics = self.kitty_graphics && self.show_images;
         let cell_dims = self.cell_dims;
+        let color_cap = self.color_cap;
         for idx in vis_start..vis_end {
             let entry_is_live = self.entries[idx].is_live;
+            let sep_before = self.preceding_entry_was_tool(idx);
+            let eff_thinking = self.effective_thinking_mode(&self.entries[idx], thinking_mode);
+            let local_exp = self.local_expanded_entries.contains(&self.entries[idx].id);
+            let peek_scroll = self.thinking_peek_scroll.get(&self.entries[idx].id).copied().flatten();
+            let (_, _, exp_hash) = self.exploration_group_for(idx);
             if self.entries[idx].rendered.as_ref().is_none_or(|r| {
-                !r.matches(width, tools_expanded, thinking_mode, kitty_graphics, cell_dims, entry_is_live)
+                !r.matches(
+                    width,
+                    tools_expanded,
+                    eff_thinking,
+                    kitty_graphics,
+                    cell_dims,
+                    entry_is_live,
+                    sep_before,
+                    local_exp,
+                    peek_scroll,
+                    exp_hash,
+                    color_cap,
+                )
             }) {
                 self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_mode);
                 rendered_extra = true;
@@ -1420,7 +1603,7 @@ impl DocStore {
             self.entries[idx].last_touch = touch;
         }
 
-        let (visible_images, clickable_cards, sticky_prompt) = {
+        let (visible_images, clickable_cards, sticky_prompt_entry_id, sticky_prompt) = {
             let cache = self.ensure_row_starts();
             let mut visible_images = Vec::new();
             let mut clickable_cards = Vec::new();
@@ -1435,16 +1618,30 @@ impl DocStore {
                         vp_row_cursor += overlap_end - overlap_start;
                     }
                     let end_vp_row = vp_row_cursor;
-                    if end_vp_row > first_vp_row
-                        && let EntryKind::Custom(ref custom_type) = self.entries[idx].kind
-                        && custom_type == "goal-judge-summary"
-                    {
-                        clickable_cards.push(ClickableTranscriptCard {
-                            entry_id: self.entries[idx].id.clone(),
-                            custom_type: custom_type.clone(),
-                            start_row_in_viewport: first_vp_row,
-                            end_row_in_viewport: end_vp_row,
-                        });
+                    if end_vp_row > first_vp_row {
+                        let card_type = match &self.entries[idx].kind {
+                            EntryKind::Custom(ct) if ct == "goal-judge-summary" => Some(ct.clone()),
+                            EntryKind::Custom(ct) if ct == "context-prune-summary" => Some("collapsible".into()),
+                            EntryKind::Compaction | EntryKind::BranchSummary => Some("collapsible".into()),
+                            EntryKind::ToolCall | EntryKind::ToolResult => Some("collapsible".into()),
+                            EntryKind::Assistant
+                                if self.entries[idx]
+                                    .hydrated
+                                    .as_ref()
+                                    .is_some_and(|h| h.blocks.iter().any(|b| b.block_kind == "thinking" && !b.text.is_empty())) =>
+                            {
+                                Some("thinking".into())
+                            }
+                            _ => None,
+                        };
+                        if let Some(custom_type) = card_type {
+                            clickable_cards.push(ClickableTranscriptCard {
+                                entry_id: self.entries[idx].id.clone(),
+                                custom_type,
+                                start_row_in_viewport: first_vp_row,
+                                end_row_in_viewport: end_vp_row,
+                            });
+                        }
                     }
                     for img in &rendered.images {
                         let abs_start_row = r_start + img.local_start_row;
@@ -1462,8 +1659,11 @@ impl DocStore {
                     }
                 }
             }
-            let sticky_prompt = self.find_sticky_prompt(&cache.starts, scroll_top);
-            (visible_images, clickable_cards, sticky_prompt)
+            let (sticky_prompt_entry_id, sticky_prompt) = match self.find_sticky_prompt(&cache.starts, scroll_top) {
+                Some((id, text)) => (Some(id), Some(text)),
+                None => (None, None),
+            };
+            (visible_images, clickable_cards, sticky_prompt_entry_id, sticky_prompt)
         };
 
         self.enforce_budget(protected_start..protected_end);
@@ -1473,6 +1673,7 @@ impl DocStore {
             scroll_top,
             visible_entry_range: vis_start..vis_end,
             sticky_prompt,
+            sticky_prompt_entry_id,
             images: visible_images,
             clickable_cards,
         }
@@ -1861,12 +2062,17 @@ impl DocStore {
         body: HydratedBody,
     ) -> usize {
         let touch = self.next_touch();
+        let timestamp = if kind == EntryKind::User {
+            super::render::now_utc_iso_string()
+        } else {
+            String::new()
+        };
         let entry = DocEntry {
             id: id.clone(),
             live_id: if is_live { Some(id) } else { None },
             parent_id: self.entries.last().map(|e| e.id.clone()),
             kind,
-            timestamp: String::new(),
+            timestamp,
             durability: None,
             raw_bytes,
             oversized: false,
@@ -2156,14 +2362,26 @@ impl DocStore {
         }
     }
 
-    fn find_sticky_prompt(&self, starts: &[usize], scroll_top: usize) -> Option<String> {
+    pub fn jump_to_entry_top(&mut self, entry_id: &str) -> bool {
+        if !self.entries.iter().any(|e| e.id == entry_id) {
+            return false;
+        }
+        self.follow_tail = false;
+        self.anchor = Some(ScrollAnchor {
+            entry_id: entry_id.to_string(),
+            row_offset: 0,
+        });
+        true
+    }
+
+    fn find_sticky_prompt(&self, starts: &[usize], scroll_top: usize) -> Option<(String, String)> {
         if scroll_top == 0 {
             return None;
         }
         let limit = starts.partition_point(|&s| s < scroll_top);
         for idx in (0..limit).rev() {
             if let Some(line) = self.entries[idx].first_user_line() {
-                return Some(line);
+                return Some((self.entries[idx].id.clone(), line));
             }
         }
         None
@@ -2188,6 +2406,150 @@ impl DocStore {
         }
     }
 
+    fn preceding_entry_was_tool(&self, idx: usize) -> bool {
+        if idx == 0 || self.entries[idx].kind != EntryKind::Assistant {
+            return false;
+        }
+        for prev_idx in (0..idx).rev() {
+            let prev = &self.entries[prev_idx];
+            match &prev.kind {
+                EntryKind::ToolCall | EntryKind::ToolResult => return true,
+                EntryKind::Assistant => {
+                    if let Some(body) = &prev.hydrated {
+                        let has_text = body.blocks.iter().any(|b| b.block_kind != "thinking" && !b.text.is_empty());
+                        if !body.child_tools.is_empty() {
+                            return true;
+                        }
+                        if has_text {
+                            return false;
+                        }
+                    }
+                }
+                EntryKind::User | EntryKind::Compaction | EntryKind::BranchSummary => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn effective_thinking_mode(&self, entry: &DocEntry, global_mode: ThinkingDisplayMode) -> ThinkingDisplayMode {
+        if let Some(&override_mode) = self.thinking_overrides.get(&entry.id) {
+            return override_mode;
+        }
+        if global_mode != ThinkingDisplayMode::Hidden {
+            return global_mode;
+        }
+        let actively_thinking = entry.is_live
+            && entry.hydrated.as_ref().is_some_and(|h| {
+                h.child_tools.is_empty()
+                    && h.blocks
+                        .last()
+                        .is_some_and(|b| b.block_kind == "thinking")
+            });
+        if actively_thinking {
+            self.thinking_streaming_policy
+        } else {
+            self.thinking_completed_policy
+        }
+    }
+
+    fn is_empty_assistant_placeholder(&self, idx: usize) -> bool {
+        let entry = &self.entries[idx];
+        if entry.kind != EntryKind::Assistant {
+            return false;
+        }
+        let Some(body) = &entry.hydrated else {
+            return false;
+        };
+        let has_text = body.blocks.iter().any(|b| b.block_kind != "thinking" && !b.text.is_empty());
+        let has_thinking = body.blocks.iter().any(|b| b.block_kind == "thinking" && !b.text.is_empty());
+        let has_stop = matches!(body.stop_reason.as_deref(), Some("length" | "aborted" | "error"));
+        !has_text
+            && !has_thinking
+            && body.child_tools.is_empty()
+            && body.images.is_empty()
+            && body.fetched_body.as_deref().is_none_or(str::is_empty)
+            && !has_stop
+    }
+
+    fn is_exploration_entry(&self, idx: usize) -> bool {
+        let entry = &self.entries[idx];
+        if !matches!(entry.kind, EntryKind::ToolCall | EntryKind::ToolResult) {
+            return false;
+        }
+        let Some(body) = &entry.hydrated else {
+            return false;
+        };
+        if !body.child_tools.is_empty() {
+            return false;
+        }
+        if self.kitty_graphics
+            && self.show_images
+            && body.images.iter().any(|img| img.png_bytes.is_some())
+        {
+            return false;
+        }
+        body.tool_card
+            .as_ref()
+            .is_some_and(|t| is_exploration_tool_name(&t.card.tool_name, t.card.args_summary.as_deref()))
+    }
+
+    fn exploration_group_for(&self, idx: usize) -> (bool, Option<Vec<ExplorationMember>>, u64) {
+        if !self.is_exploration_entry(idx) {
+            return (false, None, 0);
+        }
+        let mut prev = idx;
+        while prev > 0 {
+            prev -= 1;
+            if self.is_empty_assistant_placeholder(prev) {
+                continue;
+            }
+            if self.is_exploration_entry(prev) {
+                return (true, None, 1);
+            }
+            break;
+        }
+        let mut members = Vec::new();
+        let mut hash = 0xcbf29ce484222325u64;
+        let mut cur = idx;
+        while cur < self.entries.len() {
+            if self.is_empty_assistant_placeholder(cur) {
+                cur += 1;
+                continue;
+            }
+            if !self.is_exploration_entry(cur) {
+                break;
+            }
+            if let Some(body) = &self.entries[cur].hydrated
+                && let Some(data) = &body.tool_card
+            {
+                let card = data.to_render_card();
+                let img_count = body.images.len();
+                for &b in card.tool_call_id.as_bytes() {
+                    hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+                }
+                let st_tag = match card.status {
+                    ToolCardStatus::Pending => 1u64,
+                    ToolCardStatus::Running => 2,
+                    ToolCardStatus::Succeeded { .. } => 3,
+                    ToolCardStatus::Failed { .. } => 4,
+                };
+                hash = (hash ^ st_tag ^ (card.output_preview.len() as u64) ^ (img_count as u64))
+                    .wrapping_mul(0x100000001b3);
+                members.push(ExplorationMember {
+                    tool_call_id: card.tool_call_id,
+                    tool_name: card.tool_name,
+                    args_summary: card.args_summary,
+                    status: card.status,
+                    output_preview: card.output_preview,
+                    image_count: img_count,
+                });
+            }
+            cur += 1;
+        }
+        (false, Some(members), hash.max(2))
+    }
+
     fn ensure_entry_rendered(
         &mut self,
         idx: usize,
@@ -2198,9 +2560,31 @@ impl DocStore {
     ) {
         let kitty_graphics = self.kitty_graphics && self.show_images;
         let cell_dims = self.cell_dims;
+        let color_cap = self.color_cap;
         let entry_is_live = self.entries[idx].is_live;
+        let separator_before = self.preceding_entry_was_tool(idx);
+        let eff_thinking = self.effective_thinking_mode(&self.entries[idx], thinking_mode);
+        let local_expanded = self.local_expanded_entries.contains(&self.entries[idx].id);
+        let peek_scroll_top = self
+            .thinking_peek_scroll
+            .get(&self.entries[idx].id)
+            .copied()
+            .flatten();
+        let (absorbed_by_exploration, exploration_members, exploration_hash) = self.exploration_group_for(idx);
         let needs_render = self.entries[idx].rendered.as_ref().is_none_or(|r| {
-            !r.matches(width, tools_expanded, thinking_mode, kitty_graphics, cell_dims, entry_is_live)
+            !r.matches(
+                width,
+                tools_expanded,
+                eff_thinking,
+                kitty_graphics,
+                cell_dims,
+                entry_is_live,
+                separator_before,
+                local_expanded,
+                peek_scroll_top,
+                exploration_hash,
+                color_cap,
+            )
         });
         if !needs_render {
             return;
@@ -2211,12 +2595,20 @@ impl DocStore {
             width: usize::from(width),
             theme,
             tools_expanded,
-            thinking_mode,
+            local_expanded,
+            thinking_mode: eff_thinking,
+            thinking_rail: self.thinking_rail,
+            thinking_peek_lines: self.thinking_peek_lines,
+            thinking_peek_scroll_top: peek_scroll_top,
+            color_cap,
             kitty_graphics,
             cell_dims,
             home_dir: self.home_dir.as_deref(),
+            separator_before,
+            exploration_members,
+            absorbed_by_exploration,
         };
-        let (rows, images) = render_doc_entry(
+        let (rows, images, thinking_body_rows) = render_doc_entry(
             &self.entries[idx],
             &ctx,
             &mut self.streaming_md,
@@ -2225,16 +2617,22 @@ impl DocStore {
         let cache = RenderedEntryCache::new(
             width,
             tools_expanded,
-            thinking_mode,
+            eff_thinking,
             kitty_graphics,
             cell_dims,
             entry_is_live,
+            separator_before,
+            local_expanded,
+            peek_scroll_top,
+            exploration_hash,
+            color_cap,
+            thinking_body_rows,
             rows,
             images,
         );
         let new_row_bytes = cache.accounted_bytes;
         if self.entries[idx].hydrated.is_some() {
-            self.entries[idx].estimated_rows = cache.rows.len().max(1);
+            self.entries[idx].estimated_rows = cache.rows.len();
         }
         self.entries[idx].rendered = Some(cache);
         let new_rows = self.entries[idx].row_count();

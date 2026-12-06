@@ -344,6 +344,7 @@ fn vt100_full_frame_snapshots_render_transcript_tools_modals_and_mask_secrets() 
             body_ref: None,
             duration_ms: Some(120),
             images: Vec::new(),
+            diff: None,
         }),
     ));
 
@@ -352,7 +353,7 @@ fn vt100_full_frame_snapshots_render_transcript_tools_modals_and_mask_secrets() 
     vt.process(ansi1.as_bytes());
     let screen1 = vt.screen().contents();
     assert!(screen1.contains("Check Cargo workspace"));
-    assert!(screen1.contains("Thinking") && screen1.contains("Ctrl+T"));
+    assert!(screen1.contains("Thought"));
     assert!(!screen1.contains("Secret internal reasoning chain"));
     assert!(screen1.contains("compiled cleanly."));
     assert!(screen1.contains("Ran"));
@@ -705,7 +706,7 @@ fn visual_pipeline_renders_latex_mermaid_kitty_image_with_occlusion_and_paste_cl
 
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let paste_dir = std::env::temp_dir().join(format!("metis-paste-test-{}-{nanos}", std::process::id()));
-    let store = PastedImageStore::new(paste_dir.clone(), true);
+    let store = PastedImageStore::new(paste_dir, true);
     let pasted = store
         .save_png(&png, ImageDimensions { width_px: 1, height_px: 1 })
         .expect("persist pasted png");
@@ -776,8 +777,15 @@ fn codex_footer_working_shimmer_zero_idle_and_native_search_fallback() {
     let mut vt = vt100::Parser::new(24, 110, 0);
     vt.process(ansi.as_bytes());
     let screen = vt.screen().contents();
-    assert!(screen.contains("feat/rust-tui") && screen.contains("+42") && screen.contains("-7"));
+    assert!(screen.contains("+42") && screen.contains("-7"));
     assert!(screen.contains("Ship Rust TUI"));
+    app.store.footer.location_expanded = true;
+    let (_, ansi_loc) = app.render_ansi(None, 110, 24, &emitter);
+    let mut vt_loc = vt100::Parser::new(24, 110, 0);
+    vt_loc.process(ansi_loc.as_bytes());
+    assert!(vt_loc.screen().contents().contains("feat/rust-tui"));
+    app.store.footer.location_expanded = false;
+    let _ = app.render_ansi(None, 110, 24, &emitter);
 
     let goal_target = app
         .store
@@ -2485,6 +2493,7 @@ fn queued_prompt_tree_descendants_and_ctrl_o_tool_body_fetch_all_work_end_to_end
             }),
             duration_ms: Some(12),
             images: Vec::new(),
+            diff: None,
         }),
     ));
     let _ = app.handle_host_envelope(WireEnvelope::data(
@@ -4159,6 +4168,7 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
                 data: Some(png_b64),
                 path: Some("screenshot.png".into()),
             }],
+            diff: None,
         }),
     ));
     let live_tool_entry = live_img_app.store.doc.entries().first().expect("live tool entry");
@@ -4212,6 +4222,7 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
                 data: None,
                 path: None,
             }],
+            diff: None,
         }),
     ));
     let link_cmds = big_img_app.handle_host_envelope(WireEnvelope::data(
@@ -4380,6 +4391,7 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
                 data: None,
                 path: None,
             }],
+            diff: None,
         }),
     ));
     let link_cmds = giant_img_app.handle_host_envelope(WireEnvelope::data(
@@ -4566,6 +4578,7 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
                 data: Some(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, minimal_1x1_png())),
                 path: None,
             }],
+            diff: None,
         }),
     ));
     let (_, ansi_hidden) = img_pref_app.render_ansi(None, 100, 30, &emitter);
@@ -4735,4 +4748,96 @@ fn tree_window_mode_loads_active_tail_and_branches_with_zero_followup_rpcs() {
     assert_eq!(tree.nodes[tree.selected].entry_id, "e-900");
     assert!(tree.nodes.iter().any(|n| n.entry_id == "e-900" && n.is_active_branch));
     assert!(tree.nodes.iter().any(|n| n.entry_id == "side-400" && n.depth == 1 && !n.is_active_branch));
+}
+
+#[test]
+fn phase5_shortcuts_streaming_steer_followup_clear_queue_and_commands() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let now = Instant::now();
+
+    app.composer.set_text("ab".into());
+    app.composer.move_left();
+    let del_cmds = app.handle_key_sequence("\x04", ctx, now);
+    assert!(del_cmds.is_empty());
+    assert_eq!(app.composer.text(), "a");
+
+    app.composer.clear();
+    let quit_cmds = app.handle_key_sequence("\x04", ctx, now);
+    assert!(quit_cmds.iter().any(|c| matches!(c, AppCommand::Quit { .. })));
+    app.should_quit = false;
+
+    app.store.active_run_id = Some("run-live".into());
+    app.composer.set_text("steer now".into());
+    let steer_cmds = app.handle_key_sequence("\r", ctx, now);
+    assert!(steer_cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e) if matches!(&e.message, Message::TurnSteer(p) if p.text == "steer now")
+    )));
+
+    app.composer.set_text("later".into());
+    let fu_cmds = app.handle_key_sequence("\x1b\r", ctx, now);
+    assert!(fu_cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e) if matches!(&e.message, Message::TurnFollowUp(p) if p.text == "later")
+    )));
+
+    app.store.pending_steering = vec!["queued-one".into()];
+    let clear_cmds = app.handle_key_sequence("\x1b[1;3A", ctx, now);
+    let clear_id = clear_cmds
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::TurnClearQueue(_)) => e.id.clone(),
+            _ => None,
+        })
+        .expect("Alt+Up emits TurnClearQueue");
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(90),
+        Message::Response(metis_tui_protocol::ResponsePayload {
+            request_id: clear_id,
+            ok: true,
+            result: Some(serde_json::json!({ "steering": ["queued-one"], "followUp": ["queued-two"] })),
+            error: None,
+        }),
+    ));
+    assert!(app.composer.text().contains("queued-one"));
+    assert!(app.composer.text().contains("queued-two"));
+
+    app.store.active_run_id = None;
+    app.composer.clear();
+    app.double_escape_action = "none".into();
+    let _ = app.handle_key_sequence("\x1b", ctx, now);
+    let _ = app.handle_key_sequence("\x1b", ctx, now + Duration::from_millis(100));
+    assert!(app.modals.selector.is_none());
+
+    app.composer.set_text("/model claude".into());
+    let _ = app.handle_key_sequence("\r", ctx, now + Duration::from_millis(200));
+    let Some(ActiveSelector::Model(ms)) = &app.modals.selector else {
+        panic!("expected ModelSelector");
+    };
+    assert_eq!(ms.query.text(), "claude");
+    app.modals.selector = None;
+
+    app.composer.set_text("/debug".into());
+    let _ = app.handle_key_sequence("\r", ctx, now + Duration::from_millis(250));
+    assert!(app
+        .store
+        .notifications
+        .iter()
+        .any(|n| n.message.contains("conn:") && n.message.contains("viewport:")));
+
+    app.composer.set_text("/share".into());
+    let share_cmds = app.handle_key_sequence("\r", ctx, now + Duration::from_millis(300));
+    assert!(share_cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e) if matches!(e.message, Message::SessionExportHtml(_))
+    )));
+
+    let mut dormant = AppState::new("/tmp/metis-dormant".into(), false);
+    dormant.store.connection = metis_tui_app::store::ConnectionState::Dormant { hibernated: false };
+    let _ = dormant.handle_key_sequence("/", ctx, now);
+    let _ = dormant.handle_key_sequence("d", ctx, now);
+    let menu = dormant.composer.autocomplete.as_ref().expect("dormant slash completion");
+    assert!(menu.items.iter().any(|i| i.label == "/debug"));
 }

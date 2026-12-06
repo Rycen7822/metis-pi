@@ -5,10 +5,12 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use metis_tui_render::{
-    CellBuffer, ColorCapability, CopySpanKind, DiffMode, DiffRenderOptions, Rect, RowBreakKind,
-    SanitizeMode, Style, StyledRow, StyledSpan, Theme, ThemeToken, WrapInputSpan, WrapOptions,
-    clip_styled_spans, highlight_lines_coherent, render_diff, render_unified_diff,
-    sanitize_untrusted, truncate_to_width, wrap_spans,
+    CellBuffer, Color, ColorCapability, CopySpanKind, DiffMode, DiffRenderOptions, MarkdownOptions,
+    Modifiers, NoopMarkdownHooks, Rect, RowBreakKind, SanitizeMode, Style, StyledRow, StyledSpan,
+    Theme, ThemeToken, WrapInputSpan, WrapOptions, clip_styled_spans, diff_stats_from_before_after,
+    diff_stats_from_unified, highlight_lines_coherent, render_codex_before_after_window,
+    render_codex_unified_window, render_markdown, sanitize_untrusted, truncate_to_width,
+    wrap_spans,
 };
 
 use crate::input::KeyEvent;
@@ -17,7 +19,214 @@ use crate::ui::{format_duration_ms, paint_rows_clamped};
 pub const COLLAPSED_PREVIEW_LINES: usize = 5;
 pub const GENERIC_FALLBACK_MAX_LINES: usize = 40;
 pub const EXPANDED_MAX_LINES: usize = 200;
-pub const THINKING_PEEK_LINES: usize = 2;
+pub const THINKING_PEEK_LINES: usize = 6;
+pub const WRITE_PREVIEW_DEFAULT_ROWS: usize = 8;
+pub const BASH_USER_PREVIEW_LINES: usize = 20;
+pub const CODEMODE_SCRIPT_PREVIEW_ROWS: usize = 12;
+pub const CODEMODE_NESTED_CAP: usize = 8;
+
+const CODEX_CYAN: Color = Color::Rgb(58, 150, 221);
+const CODEMODE_ORANGE: Color = Color::Rgb(217, 119, 6);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThinkingRenderOptions {
+    pub peek_lines: usize,
+    pub show_rail: bool,
+    pub is_streaming: bool,
+    pub peek_scroll_top: Option<usize>,
+    pub color_cap: ColorCapability,
+}
+
+impl Default for ThinkingRenderOptions {
+    fn default() -> Self {
+        Self {
+            peek_lines: THINKING_PEEK_LINES,
+            show_rail: true,
+            is_streaming: false,
+            peek_scroll_top: None,
+            color_cap: ColorCapability::TrueColor,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplorationMember {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub args_summary: Option<String>,
+    pub status: ToolCardStatus,
+    pub output_preview: String,
+    pub image_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExplorationGroupCard {
+    pub members: Vec<ExplorationMember>,
+}
+
+pub fn is_exploration_tool_name(name: &str, args_summary: Option<&str>) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "read" | "grep" | "find" | "ls" | "ffgrep" | "fffind" | "neural_search" | "neural-search"
+    ) {
+        return true;
+    }
+    if lower == "bash"
+        && let Some(cmd) = args_summary
+    {
+        return is_readonly_bash_command(cmd);
+    }
+    false
+}
+
+fn is_readonly_bash_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return false;
+    }
+    if trimmed.contains('>')
+        || trimmed.contains("&&")
+        || trimmed.contains(';')
+        || trimmed.contains("$(")
+        || trimmed.contains('`')
+    {
+        return false;
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    if matches!(
+        first,
+        "ls" | "cat" | "head" | "tail" | "rg" | "grep" | "fd" | "find" | "wc" | "stat" | "file"
+            | "tree" | "pwd" | "which" | "bat"
+    ) {
+        return true;
+    }
+    if first == "git" {
+        let sub = trimmed.split_whitespace().nth(1).unwrap_or("");
+        return matches!(sub, "status" | "log" | "diff" | "show" | "branch" | "rev-parse");
+    }
+    false
+}
+
+fn exploration_verb(name: &str) -> &'static str {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "read" => "Read",
+        "grep" | "ffgrep" | "neural_search" | "neural-search" => "Search",
+        "find" | "fffind" => "Find",
+        "ls" => "List",
+        "bash" | "powershell" => "Run",
+        _ => "Read",
+    }
+}
+
+impl ExplorationGroupCard {
+    pub fn render_rows(
+        &self,
+        width: usize,
+        theme: &Theme,
+        global_expanded: bool,
+        color_cap: ColorCapability,
+    ) -> Vec<StyledRow> {
+        if width == 0 || self.members.is_empty() {
+            return Vec::new();
+        }
+        let dim = theme.fg(ThemeToken::Dim);
+        let cyan = Style::new().fg(CODEX_CYAN.downgrade(color_cap));
+        let any_err = self.members.iter().any(|m| m.status.is_error());
+        let any_running = self
+            .members
+            .iter()
+            .any(|m| matches!(m.status, ToolCardStatus::Pending | ToolCardStatus::Running));
+        let bullet_tok = if any_err {
+            ThemeToken::Error
+        } else if any_running {
+            ThemeToken::Dim
+        } else {
+            ThemeToken::Success
+        };
+        let title = if any_err {
+            "Exploration failed"
+        } else if any_running {
+            "Exploring"
+        } else {
+            "Explored"
+        };
+
+        let mut rows = vec![StyledRow::decoration(
+            clip_styled_spans(
+                &[
+                    StyledSpan::new("• ", theme.fg(bullet_tok)),
+                    StyledSpan::new(title, theme.fg(ThemeToken::ToolTitle).bold()),
+                ],
+                width,
+            ),
+            RowBreakKind::HardNewline,
+        )];
+
+        let mut total_images = 0usize;
+        for (idx, member) in self.members.iter().enumerate() {
+            total_images = total_images.saturating_add(member.image_count);
+            let gutter = if idx == 0 { "  └ " } else { "    " };
+            let verb = exploration_verb(&member.tool_name);
+            let target = member
+                .args_summary
+                .as_deref()
+                .map(|s| sanitize_untrusted(s.trim(), SanitizeMode::SingleLine).into_owned())
+                .unwrap_or_default();
+            let mut spans = vec![
+                StyledSpan::new(gutter, dim),
+                StyledSpan::new(format!("{verb} "), cyan),
+            ];
+            if let Some((pat, path_part)) = target.split_once(" in ") {
+                spans.push(StyledSpan::new(pat.to_string(), theme.fg(ThemeToken::Text)));
+                spans.push(StyledSpan::new(" in ", dim));
+                spans.push(StyledSpan::new(path_part.to_string(), theme.fg(ThemeToken::Text)));
+            } else if !target.is_empty() {
+                spans.push(StyledSpan::new(target, theme.fg(ThemeToken::Text)));
+            }
+            rows.push(StyledRow::decoration(
+                clip_styled_spans(&spans, width),
+                RowBreakKind::HardNewline,
+            ));
+
+            let show_body = (member.status.is_error() || global_expanded) && !member.output_preview.trim().is_empty();
+            if show_body {
+                let clean = sanitize_untrusted(&member.output_preview, SanitizeMode::Multiline);
+                let out_style = if member.status.is_error() {
+                    theme.fg(ThemeToken::Error)
+                } else {
+                    theme.fg(ThemeToken::ToolOutput)
+                };
+                let cap = if global_expanded { EXPANDED_MAX_LINES } else { COLLAPSED_PREVIEW_LINES };
+                let lines: Vec<&str> = clean.lines().collect();
+                let prefix = vec![(StyledSpan::new("      ", dim), CopySpanKind::Decoration)];
+                let opts = WrapOptions {
+                    first_prefix: prefix.clone(),
+                    continuation_prefix: prefix,
+                    final_break: RowBreakKind::HardNewline,
+                    preserve_whitespace: true,
+                };
+                let mut single = [WrapInputSpan::content("", out_style)];
+                for line in lines.iter().take(cap) {
+                    single[0].span.text.clear();
+                    single[0].span.text.push_str(line);
+                    rows.extend(wrap_spans(&single, width.max(8), &opts));
+                }
+            }
+        }
+
+        if total_images > 0 && !any_running {
+            let label = format!("    {total_images} image{}", if total_images == 1 { "" } else { "s" });
+            rows.push(StyledRow::decoration(
+                vec![StyledSpan::new(truncate_to_width(&label, width, "…"), dim)],
+                RowBreakKind::HardNewline,
+            ));
+        }
+
+        rows
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolCardStatus {
@@ -234,40 +443,83 @@ impl CompactToolCard {
         let muted = theme.fg(ThemeToken::Muted);
         let title_style = theme.fg(ThemeToken::ToolTitle).bold();
         let bullet_style = match self.status {
-            ToolCardStatus::Pending | ToolCardStatus::Running => theme.fg(ThemeToken::Accent),
+            ToolCardStatus::Pending | ToolCardStatus::Running => dim,
             ToolCardStatus::Succeeded { .. } => theme.fg(ThemeToken::Success),
             ToolCardStatus::Failed { .. } => theme.fg(ThemeToken::Error),
         };
-        let bullet = match self.status {
-            ToolCardStatus::Pending => "◦",
-            ToolCardStatus::Running => "•",
-            ToolCardStatus::Succeeded { .. } => "✓",
-            ToolCardStatus::Failed { .. } => "✗",
+        let bullet = "•";
+
+        if kind == KnownToolKind::Bash || kind == KnownToolKind::ExecCommand {
+            return self.render_shell_card(ctx, header_prefix, body_prefix, expanded, running, is_err);
+        }
+        if kind == KnownToolKind::Write && running {
+            return self.render_live_write_card(ctx, header_prefix, body_prefix, expanded);
+        }
+
+        let diff_stats = self.diff.as_ref().map(|payload| match payload {
+            ToolDiffPayload::BeforeAfter { old, new, .. } => diff_stats_from_before_after(old, new),
+            ToolDiffPayload::Unified { diff, .. } => diff_stats_from_unified(diff),
+        });
+
+        let verb = match kind {
+            KnownToolKind::Edit if is_err => "Failed".to_string(),
+            KnownToolKind::Write if is_err => "Failed".to_string(),
+            KnownToolKind::Write if !running => match diff_stats {
+                Some(s) if s.added > 0 && s.removed == 0 && self.output_preview.contains("Successfully wrote") => {
+                    "Added".to_string()
+                }
+                Some(s) if s.added > 0 || s.removed > 0 => "Edited".to_string(),
+                _ => "Wrote".to_string(),
+            },
+            _ => kind.verb(running, &self.tool_name),
         };
 
-        let verb = kind.verb(running, &self.tool_name);
         let mut header_spans: Vec<StyledSpan> = Vec::new();
         if !header_prefix.is_empty() {
             header_spans.push(StyledSpan::new(header_prefix, dim));
         }
         header_spans.push(StyledSpan::new(format!("{bullet} "), bullet_style));
-        header_spans.push(StyledSpan::new(verb, title_style));
+        let effective_title_style = if kind == KnownToolKind::Codemode {
+            Style::new().fg(CODEMODE_ORANGE.downgrade(ctx.color_cap)).bold()
+        } else {
+            title_style
+        };
+        header_spans.push(StyledSpan::new(verb, effective_title_style));
 
         if let Some(summary) = self.args_summary.as_deref().filter(|s| !s.trim().is_empty()) {
             let clean = sanitize_untrusted(summary.trim(), SanitizeMode::SingleLine);
-            header_spans.push(StyledSpan::new(format!(" {clean}"), theme.fg(ThemeToken::Text)));
+            header_spans.push(StyledSpan::new(format!(" {clean}"), theme.fg(ThemeToken::ToolTitle)));
+        }
+
+        if !is_err
+            && let Some(stats) = diff_stats
+        {
+            if kind == KnownToolKind::Edit {
+                header_spans.push(StyledSpan::new(" (", dim));
+                header_spans.push(StyledSpan::new(format!("+{}", stats.added), theme.fg(ThemeToken::ToolDiffAdded)));
+                header_spans.push(StyledSpan::new(" ", dim));
+                header_spans.push(StyledSpan::new(format!("-{}", stats.removed), theme.fg(ThemeToken::ToolDiffRemoved)));
+                header_spans.push(StyledSpan::new(")", dim));
+            } else if kind == KnownToolKind::Write && !running {
+                if stats.added == 0 && stats.removed == 0 {
+                    header_spans.push(StyledSpan::new(" (unchanged)", muted));
+                } else {
+                    header_spans.push(StyledSpan::new(format!(" +{}", stats.added), theme.fg(ThemeToken::ToolDiffAdded)));
+                    header_spans.push(StyledSpan::new(format!(" -{}", stats.removed), theme.fg(ThemeToken::ToolDiffRemoved)));
+                }
+            }
         }
 
         let mut meta = Vec::new();
         if let ToolCardStatus::Failed { exit_code: Some(code), .. } = self.status {
             meta.push(format!("exit {code}"));
         }
-        if let Some(ms) = self.status.duration_ms()
-            && ms >= 100
-        {
-            meta.push(format_duration_ms(ms));
-        }
         if kind == KnownToolKind::Generic {
+            if let Some(ms) = self.status.duration_ms()
+                && ms >= 100
+            {
+                meta.push(format_duration_ms(ms));
+            }
             meta.push("ext".to_string());
         }
         if !meta.is_empty() {
@@ -279,12 +531,9 @@ impl CompactToolCard {
             RowBreakKind::HardNewline,
         )];
 
-        let prefix_w = metis_tui_render::display_width(body_prefix);
-        let rail_str = format!("{body_prefix}  │ ");
-        let rail_w = metis_tui_render::display_width(&rail_str);
-        let inner_w = width.saturating_sub(rail_w).max(1);
-
         if let Some(diff_payload) = &self.diff {
+            let prefix_w = metis_tui_render::display_width(body_prefix);
+            let inner_w = width.saturating_sub(prefix_w).max(1);
             let diff_opts = DiffRenderOptions {
                 width: inner_w,
                 mode: DiffMode::Unified,
@@ -298,42 +547,81 @@ impl CompactToolCard {
                 color_cap: ctx.color_cap,
                 show_backgrounds: ctx.color_cap != ColorCapability::Ansi16
                     && ctx.color_cap != ColorCapability::Mono,
+                codex_style: true,
             };
-            let mut diff_rows = match diff_payload {
-                ToolDiffPayload::BeforeAfter { old, new, .. } => render_diff(old, new, &diff_opts, theme),
-                ToolDiffPayload::Unified { diff, .. } => render_unified_diff(diff, &diff_opts, theme),
+            let max_lines = if expanded { EXPANDED_MAX_LINES } else { COLLAPSED_PREVIEW_LINES };
+            let (diff_rows, has_more) = match diff_payload {
+                ToolDiffPayload::BeforeAfter { old, new, .. } => {
+                    render_codex_before_after_window(old, new, &diff_opts, theme, expanded, max_lines)
+                }
+                ToolDiffPayload::Unified { diff, .. } => {
+                    render_codex_unified_window(diff, &diff_opts, theme, expanded, max_lines)
+                }
             };
-            let max_lines = if expanded { EXPANDED_MAX_LINES } else { COLLAPSED_PREVIEW_LINES + 3 };
-            let hidden = diff_rows.len().saturating_sub(max_lines);
-            diff_rows.truncate(max_lines);
             for mut r in diff_rows {
-                r.prepend(&[(StyledSpan::new(rail_str.clone(), dim), CopySpanKind::Decoration)]);
+                if !body_prefix.is_empty() {
+                    r.prepend(&[(StyledSpan::new(body_prefix, dim), CopySpanKind::Decoration)]);
+                }
                 rows.push(r);
             }
-            if hidden > 0 {
-                rows.push(rail_notice_row(
-                    body_prefix,
-                    "  ⎿ ",
-                    format!("… {hidden} more diff lines (Ctrl+O to expand)"),
-                    width,
-                    dim,
-                    muted,
+            if has_more && !expanded {
+                rows.push(StyledRow::decoration(
+                    vec![StyledSpan::new(
+                        truncate_to_width(&format!("{body_prefix}  … (click to expand)"), width, "…"),
+                        dim,
+                    )],
+                    RowBreakKind::HardNewline,
                 ));
             }
             return rows;
         }
 
+        let prefix_w = metis_tui_render::display_width(body_prefix);
+        let rail_str = format!("{body_prefix}  │ ");
         let clean_body = sanitize_untrusted(&self.output_preview, SanitizeMode::Multiline);
         let all_lines: Vec<&str> = clean_body.lines().collect();
         if all_lines.is_empty() {
             if is_err {
                 rows.push(rail_notice_row(
                     body_prefix,
-                    "  ⎿ ",
+                    "  └ ",
                     "failed",
                     width,
                     dim,
                     theme.fg(ThemeToken::Error),
+                ));
+            }
+            return rows;
+        }
+
+        if kind == KnownToolKind::Codemode {
+            let orange = Style::new().fg(CODEMODE_ORANGE.downgrade(ctx.color_cap));
+            let cm_rail = format!("{body_prefix}│ ");
+            let cm_prefix = vec![(StyledSpan::new(cm_rail, orange), CopySpanKind::Decoration)];
+            let opts = WrapOptions {
+                first_prefix: cm_prefix.clone(),
+                continuation_prefix: cm_prefix,
+                final_break: RowBreakKind::HardNewline,
+                preserve_whitespace: true,
+            };
+            let cap = if expanded { EXPANDED_MAX_LINES } else { CODEMODE_SCRIPT_PREVIEW_ROWS };
+            let mut single = [WrapInputSpan::content("", theme.fg(ThemeToken::ToolOutput))];
+            for line in all_lines.iter().take(cap) {
+                single[0].span.text.clear();
+                single[0].span.text.push_str(line);
+                rows.extend(wrap_spans(&single, width.max(prefix_w + 4), &opts));
+            }
+            if all_lines.len() > cap && !expanded {
+                rows.push(StyledRow::decoration(
+                    vec![StyledSpan::new(
+                        truncate_to_width(
+                            &format!("{body_prefix}  … +{} lines (click to expand)", all_lines.len() - cap),
+                            width,
+                            "…",
+                        ),
+                        dim,
+                    )],
+                    RowBreakKind::HardNewline,
                 ));
             }
             return rows;
@@ -347,27 +635,11 @@ impl CompactToolCard {
             COLLAPSED_PREVIEW_LINES
         };
 
-        let show_tail = matches!(kind, KnownToolKind::Bash | KnownToolKind::ExecCommand) && !expanded;
         let (shown_slice, hidden_count) = if all_lines.len() > cap {
-            if show_tail {
-                (&all_lines[all_lines.len() - cap..], all_lines.len() - cap)
-            } else {
-                (&all_lines[..cap], all_lines.len() - cap)
-            }
+            (&all_lines[..cap], all_lines.len() - cap)
         } else {
             (&all_lines[..], 0)
         };
-
-        if show_tail && hidden_count > 0 {
-            rows.push(rail_notice_row(
-                body_prefix,
-                "  │ ",
-                format!("… {hidden_count} earlier lines (Ctrl+O to expand)"),
-                width,
-                dim,
-                muted,
-            ));
-        }
 
         let out_style = if is_err {
             theme.fg(ThemeToken::Error)
@@ -380,11 +652,7 @@ impl CompactToolCard {
             && !is_err;
         let wrap_w = width.max(prefix_w + 5);
         let rail_prefix = vec![(StyledSpan::new(rail_str, dim), CopySpanKind::Decoration)];
-        let preserve_ws = use_highlight
-            || matches!(
-                kind,
-                KnownToolKind::Bash | KnownToolKind::ExecCommand | KnownToolKind::Read
-            );
+        let preserve_ws = use_highlight || matches!(kind, KnownToolKind::Read);
         let opts = WrapOptions {
             first_prefix: rail_prefix.clone(),
             continuation_prefix: rail_prefix,
@@ -414,16 +682,262 @@ impl CompactToolCard {
         let extra_truncated = self
             .total_lines
             .map_or(0, |t| t.saturating_sub(all_lines.len()));
-        let remaining = if show_tail { extra_truncated } else { hidden_count + extra_truncated };
+        let remaining = hidden_count + extra_truncated;
         if remaining > 0 || self.truncated {
             let hint = if remaining > 0 {
-                format!("… {remaining} more lines (Ctrl+O to expand)")
+                format!("… +{remaining} lines (Ctrl+O to expand)")
             } else {
                 "… output truncated (Ctrl+O to expand)".to_string()
             };
-            rows.push(rail_notice_row(body_prefix, "  ⎿ ", hint, width, dim, muted));
+            rows.push(rail_notice_row(body_prefix, "  └ ", hint, width, dim, muted));
         }
 
+        rows
+    }
+
+    fn render_live_write_card(
+        &self,
+        ctx: &CardRenderCtx<'_>,
+        header_prefix: &str,
+        body_prefix: &str,
+        expanded: bool,
+    ) -> Vec<StyledRow> {
+        let width = ctx.width;
+        let theme = ctx.theme;
+        let dim = theme.fg(ThemeToken::Dim);
+        let title_style = theme.fg(ThemeToken::ToolTitle).bold();
+        let path_text = self
+            .args_summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| sanitize_untrusted(s.trim(), SanitizeMode::SingleLine).into_owned());
+        let mut header = Vec::new();
+        if !header_prefix.is_empty() {
+            header.push(StyledSpan::new(header_prefix, dim));
+        }
+        header.push(StyledSpan::new("• ", dim));
+        header.push(StyledSpan::new("Writing ", title_style));
+        match path_text {
+            Some(p) => header.push(StyledSpan::new(p, theme.fg(ThemeToken::ToolTitle))),
+            None => header.push(StyledSpan::new("(path pending…)", dim)),
+        }
+        let mut rows = vec![StyledRow::decoration(
+            clip_styled_spans(&header, width),
+            RowBreakKind::HardNewline,
+        )];
+
+        let stage_msg = match self.status {
+            ToolCardStatus::Pending if self.output_preview.is_empty() => "Receiving arguments…",
+            ToolCardStatus::Pending => "Receiving content · preview, not yet committed",
+            _ => "Writing file…",
+        };
+        let gutter = format!("{body_prefix}  │ ");
+        rows.push(StyledRow::decoration(
+            vec![StyledSpan::new(
+                truncate_to_width(&format!("{gutter}{stage_msg}"), width, "…"),
+                dim,
+            )],
+            RowBreakKind::HardNewline,
+        ));
+
+        let clean = sanitize_untrusted(&self.output_preview, SanitizeMode::Multiline);
+        let all_lines: Vec<&str> = clean.lines().collect();
+        if all_lines.is_empty() {
+            return rows;
+        }
+        let budget = if expanded { EXPANDED_MAX_LINES } else { WRITE_PREVIEW_DEFAULT_ROWS.saturating_sub(1).max(1) };
+        let start_idx = all_lines.len().saturating_sub(budget);
+        let num_w = all_lines.len().to_string().len().max(1);
+        let out_style = theme.fg(ThemeToken::ToolOutput);
+        let gutter_style = theme.fg(ThemeToken::ToolTitle);
+        for (i, line) in all_lines[start_idx..].iter().enumerate() {
+            let ln = start_idx + i + 1;
+            let first_pref = format!("{gutter}{ln:>num_w$} ");
+            let cont_pref = format!("{gutter}{:>num_w$} ", "");
+            let opts = WrapOptions {
+                first_prefix: vec![(StyledSpan::new(first_pref, gutter_style), CopySpanKind::Decoration)],
+                continuation_prefix: vec![(StyledSpan::new(cont_pref, gutter_style), CopySpanKind::Decoration)],
+                final_break: RowBreakKind::HardNewline,
+                preserve_whitespace: true,
+            };
+            rows.extend(wrap_spans(&[WrapInputSpan::content(*line, out_style)], width.max(8), &opts));
+        }
+        if start_idx > 0 && !expanded {
+            rows.push(StyledRow::decoration(
+                vec![StyledSpan::new(
+                    truncate_to_width(
+                        &format!("{gutter}… earlier output ({start_idx} lines elided)"),
+                        width,
+                        "…",
+                    ),
+                    dim,
+                )],
+                RowBreakKind::HardNewline,
+            ));
+        }
+        rows
+    }
+
+    fn render_shell_card(
+        &self,
+        ctx: &CardRenderCtx<'_>,
+        header_prefix: &str,
+        body_prefix: &str,
+        expanded: bool,
+        running: bool,
+        is_err: bool,
+    ) -> Vec<StyledRow> {
+        let width = ctx.width;
+        let theme = ctx.theme;
+        let dim = theme.fg(ThemeToken::Dim);
+        let bullet_style = match self.status {
+            ToolCardStatus::Pending | ToolCardStatus::Running => dim,
+            ToolCardStatus::Succeeded { .. } => theme.fg(ThemeToken::Success),
+            ToolCardStatus::Failed { .. } => theme.fg(ThemeToken::Error),
+        };
+        let verb = if is_err {
+            "Failed"
+        } else if running {
+            "Running"
+        } else {
+            "Ran"
+        };
+
+        let raw_cmd = self.args_summary.as_deref().unwrap_or("").trim();
+        let clean_cmd = sanitize_untrusted(raw_cmd, SanitizeMode::Multiline);
+        let cmd_lines: Vec<&str> = clean_cmd.lines().collect();
+        let highlighted_cmd = if !cmd_lines.is_empty() {
+            highlight_lines_coherent(&cmd_lines, Some("sh"), theme, theme.fg(ThemeToken::Text))
+        } else {
+            Vec::new()
+        };
+
+        let mut header_spans: Vec<StyledSpan> = Vec::new();
+        if !header_prefix.is_empty() {
+            header_spans.push(StyledSpan::new(header_prefix, dim));
+        }
+        header_spans.push(StyledSpan::new("• ", bullet_style));
+        header_spans.push(StyledSpan::new(verb, theme.fg(ThemeToken::ToolTitle).bold()));
+        if let Some(first_spans) = highlighted_cmd.first() {
+            header_spans.push(StyledSpan::new(" ", theme.fg(ThemeToken::Text)));
+            header_spans.extend(first_spans.iter().cloned());
+        }
+        if let ToolCardStatus::Failed { exit_code: Some(code), .. } = self.status {
+            header_spans.push(StyledSpan::new(format!(" · exit {code}"), dim));
+        }
+        let mut rows = vec![StyledRow::decoration(
+            clip_styled_spans(&header_spans, width),
+            RowBreakKind::HardNewline,
+        )];
+
+        let cont_cap = if expanded { cmd_lines.len() } else { 2 };
+        let cont_prefix = format!("{body_prefix}  │ ");
+        for spans in highlighted_cmd.iter().skip(1).take(cont_cap) {
+            let mut line_spans = vec![StyledSpan::new(cont_prefix.clone(), dim)];
+            line_spans.extend(spans.iter().cloned());
+            rows.push(StyledRow::decoration(
+                clip_styled_spans(&line_spans, width),
+                RowBreakKind::HardNewline,
+            ));
+        }
+        if !expanded && highlighted_cmd.len() > cont_cap + 1 {
+            let hidden = highlighted_cmd.len() - (cont_cap + 1);
+            rows.push(StyledRow::decoration(
+                vec![StyledSpan::new(
+                    truncate_to_width(
+                        &format!("{cont_prefix}… +{hidden} more command line{}", if hidden == 1 { "" } else { "s" }),
+                        width,
+                        "…",
+                    ),
+                    dim,
+                )],
+                RowBreakKind::HardNewline,
+            ));
+        }
+
+        let raw_out = &self.output_preview;
+        if raw_out.trim().is_empty() {
+            if is_err {
+                rows.push(rail_notice_row(
+                    body_prefix,
+                    "  └ ",
+                    "Tool failed (no text output)",
+                    width,
+                    dim,
+                    theme.fg(ThemeToken::Error),
+                ));
+            } else if !running {
+                rows.push(rail_notice_row(body_prefix, "  └ ", "(no output)", width, dim, dim));
+            }
+            return rows;
+        }
+
+        let base_out = if is_err {
+            theme.fg(ThemeToken::Error)
+        } else {
+            theme.fg(ThemeToken::ToolOutput).dim()
+        };
+        let first_pref = format!("{body_prefix}  └ ");
+        let next_pref = format!("{body_prefix}    ");
+        let wrap_w = width.max(metis_tui_render::display_width(&first_pref) + 4);
+
+        let mut physical: Vec<StyledRow> = Vec::new();
+        for (line_idx, raw_line) in raw_out.lines().enumerate() {
+            let parsed = parse_safe_sgr_spans(raw_line, base_out, ctx.color_cap);
+            let inputs: Vec<WrapInputSpan> = parsed
+                .into_iter()
+                .map(|s| WrapInputSpan::content(s.text, s.style))
+                .collect();
+            let pref = if line_idx == 0 { first_pref.clone() } else { next_pref.clone() };
+            let opts = WrapOptions {
+                first_prefix: vec![(StyledSpan::new(pref, dim), CopySpanKind::Decoration)],
+                continuation_prefix: vec![(StyledSpan::new(next_pref.clone(), dim), CopySpanKind::Decoration)],
+                final_break: RowBreakKind::HardNewline,
+                preserve_whitespace: true,
+            };
+            physical.extend(wrap_spans(&inputs, wrap_w, &opts));
+            if expanded && physical.len() >= EXPANDED_MAX_LINES {
+                break;
+            }
+        }
+
+        if expanded {
+            physical.truncate(EXPANDED_MAX_LINES);
+            rows.extend(physical);
+            return rows;
+        }
+
+        let budget = COLLAPSED_PREVIEW_LINES;
+        if physical.len() <= budget {
+            rows.extend(physical);
+        } else if running {
+            let omitted = physical.len() - budget;
+            rows.push(StyledRow::decoration(
+                vec![StyledSpan::new(
+                    truncate_to_width(&format!("{first_pref}… +{omitted} earlier lines"), width, "…"),
+                    dim,
+                )],
+                RowBreakKind::HardNewline,
+            ));
+            rows.extend(physical.drain(physical.len() - budget..));
+        } else {
+            let head_n = (budget.saturating_sub(1)) / 2;
+            let tail_n = budget.saturating_sub(1).saturating_sub(head_n);
+            let omitted = physical.len().saturating_sub(head_n + tail_n);
+            rows.extend(physical[..head_n].iter().cloned());
+            rows.push(StyledRow::decoration(
+                vec![StyledSpan::new(
+                    truncate_to_width(
+                        &format!("{next_pref}… +{omitted} lines (Ctrl+O to expand)"),
+                        width,
+                        "…",
+                    ),
+                    dim,
+                )],
+                RowBreakKind::HardNewline,
+            ));
+            rows.extend(physical[physical.len() - tail_n..].iter().cloned());
+        }
         rows
     }
 
@@ -541,12 +1055,46 @@ impl CodemodeTreeCard {
             return;
         }
         out.extend(self.root.render_rows_prefixed(ctx, header_prefix, body_prefix));
+        let is_codemode = self.root.kind() == KnownToolKind::Codemode;
+        let expanded = self.root.is_expanded(ctx.global_expanded);
         let count = self.children.len();
-        for (idx, child) in self.children.iter().enumerate() {
+        if is_codemode && !expanded && count > CODEMODE_NESTED_CAP {
+            let hidden = count - CODEMODE_NESTED_CAP;
+            out.push(StyledRow::decoration(
+                vec![StyledSpan::new(
+                    truncate_to_width(
+                        &format!("{body_prefix}  … +{hidden} earlier calls (click to expand)"),
+                        ctx.width,
+                        "…",
+                    ),
+                    ctx.theme.fg(ThemeToken::Dim),
+                )],
+                RowBreakKind::HardNewline,
+            ));
+        }
+        let start = if is_codemode && !expanded && count > CODEMODE_NESTED_CAP {
+            count - CODEMODE_NESTED_CAP
+        } else {
+            0
+        };
+        for (idx, child) in self.children.iter().enumerate().skip(start) {
             let is_last = idx + 1 == count;
             let child_header = format!("{body_prefix}{}", if is_last { "└─ " } else { "├─ " });
             let child_body = format!("{body_prefix}{}", if is_last { "   " } else { "│  " });
             child.render_recursive(ctx, &child_header, &child_body, out, depth + 1);
+        }
+        if is_codemode && let Some(ms) = self.root.status.duration_ms() {
+            let running = matches!(self.root.status, ToolCardStatus::Pending | ToolCardStatus::Running);
+            let label = format!(
+                "{body_prefix}  {} {}",
+                if running { "Elapsed" } else { "Took" },
+                format_duration_ms(ms)
+            );
+            let orange = Style::new().fg(CODEMODE_ORANGE.downgrade(ctx.color_cap));
+            out.push(StyledRow::decoration(
+                vec![StyledSpan::new(truncate_to_width(&label, ctx.width, "…"), orange)],
+                RowBreakKind::HardNewline,
+            ));
         }
     }
 
@@ -677,6 +1225,16 @@ impl ThinkingBlockCard {
         self.render_rows_arc(width, theme, mode).to_vec()
     }
 
+    pub fn render_rows_with_options(
+        &self,
+        width: usize,
+        theme: &Theme,
+        mode: ThinkingDisplayMode,
+        opts: ThinkingRenderOptions,
+    ) -> (Vec<StyledRow>, usize) {
+        self.render_rows_uncached(width, theme, mode, opts)
+    }
+
     pub fn render_rows_arc(
         &self,
         width: usize,
@@ -687,7 +1245,9 @@ impl ThinkingBlockCard {
             return Arc::from([]);
         }
         let key = cache_key_thinking(self, width, theme, mode);
-        cached_rows_or_build(key, || self.render_rows_uncached(width, theme, mode))
+        cached_rows_or_build(key, || {
+            self.render_rows_uncached(width, theme, mode, ThinkingRenderOptions::default()).0
+        })
     }
 
     fn render_rows_uncached(
@@ -695,70 +1255,199 @@ impl ThinkingBlockCard {
         width: usize,
         theme: &Theme,
         mode: ThinkingDisplayMode,
-    ) -> Vec<StyledRow> {
+        opts: ThinkingRenderOptions,
+    ) -> (Vec<StyledRow>, usize) {
         if width == 0 {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let dim = theme.fg(ThemeToken::Dim);
         let thinking_style = theme.fg(ThemeToken::ThinkingText).italic();
-        let dur = self
-            .duration_ms
-            .map(|ms| format!(" ({})", format_duration_ms(ms)))
-            .unwrap_or_default();
+        let rail_style = Style::new().fg(CODEX_CYAN.downgrade(opts.color_cap));
+        let rail_w = if opts.show_rail { 2usize } else { 0usize };
+        let body_w = width.saturating_sub(rail_w).max(1);
+
+        let thought_label = match self.duration_ms {
+            Some(ms) => format!("Thought for {}", format_thinking_duration(ms)),
+            None => "Thought".to_string(),
+        };
+        let streaming_label = match self.duration_ms {
+            Some(ms) if ms >= 1000 => format!("thinking {}", format_thinking_duration(ms)),
+            _ => "thinking".to_string(),
+        };
 
         match mode {
             ThinkingDisplayMode::Hidden => {
-                let label = format!("▸ Thinking{dur} · Ctrl+T to peek");
-                vec![StyledRow::decoration(
-                    vec![StyledSpan::new(truncate_to_width(&label, width, "…"), dim)],
+                let row = StyledRow::decoration(
+                    vec![StyledSpan::new(truncate_to_width(&thought_label, width, "…"), thinking_style)],
                     RowBreakKind::HardNewline,
-                )]
+                );
+                (vec![row], 0)
             }
             ThinkingDisplayMode::Peek => {
-                let mut rows = vec![StyledRow::decoration(
-                    vec![StyledSpan::new(
-                        truncate_to_width(&format!("▾ Thinking{dur} (peek · Ctrl+T to expand)"), width, "…"),
-                        dim,
-                    )],
-                    RowBreakKind::HardNewline,
-                )];
-                let clean = sanitize_untrusted(&self.text, SanitizeMode::Multiline);
-                let avail = width.saturating_sub(4).max(1);
-                for line in clean.lines().filter(|l| !l.trim().is_empty()).take(THINKING_PEEK_LINES) {
+                let mut rows = Vec::new();
+                if opts.is_streaming {
                     rows.push(StyledRow::decoration(
-                        vec![
-                            StyledSpan::new("  ▏ ", dim),
-                            StyledSpan::new(truncate_to_width(line.trim(), avail, "…"), thinking_style),
-                        ],
+                        vec![StyledSpan::new(truncate_to_width(&streaming_label, width, "…"), dim)],
                         RowBreakKind::HardNewline,
                     ));
                 }
-                rows
+                let md_opts = MarkdownOptions {
+                    base_style: thinking_style,
+                    ..MarkdownOptions::default()
+                };
+                let body_rows = render_markdown(&self.text, body_w, theme, &md_opts, &NoopMarkdownHooks);
+                let total = body_rows.len();
+                let window = opts.peek_lines.max(1);
+                let max_top = total.saturating_sub(window);
+                let top = opts.peek_scroll_top.map_or(max_top, |t| t.min(max_top));
+                let end = (top + window).min(total);
+                let above = top;
+                let below = total.saturating_sub(end);
+                if above > 0 || below > 0 {
+                    let mut hidden = Vec::new();
+                    if above > 0 {
+                        hidden.push(format!("{above} above"));
+                    }
+                    if below > 0 {
+                        hidden.push(format!("{below} below"));
+                    }
+                    let hint = format!("… {} of {total} lines (scroll · right-click for all)", hidden.join(", "));
+                    rows.push(StyledRow::decoration(
+                        vec![StyledSpan::new(truncate_to_width(&hint, width, "…"), dim)],
+                        RowBreakKind::HardNewline,
+                    ));
+                }
+                for body_row in &body_rows[top..end] {
+                    let mut spans = Vec::with_capacity(body_row.cells.len() + 1);
+                    if opts.show_rail {
+                        spans.push(StyledSpan::new("│ ", rail_style));
+                    }
+                    spans.extend(body_row.cells.iter().cloned());
+                    rows.push(StyledRow::decoration(
+                        clip_styled_spans(&spans, width),
+                        RowBreakKind::HardNewline,
+                    ));
+                }
+                if rows.is_empty() {
+                    rows.push(StyledRow::decoration(
+                        vec![StyledSpan::new(truncate_to_width(&thought_label, width, "…"), thinking_style)],
+                        RowBreakKind::HardNewline,
+                    ));
+                }
+                (rows, total)
             }
             ThinkingDisplayMode::Expanded => {
-                let mut rows = vec![StyledRow::decoration(
-                    vec![StyledSpan::new(
-                        truncate_to_width(&format!("▾ Thinking{dur} (Ctrl+T to collapse)"), width, "…"),
-                        dim,
-                    )],
-                    RowBreakKind::HardNewline,
-                )];
-                let clean = sanitize_untrusted(&self.text, SanitizeMode::Multiline);
-                let opts = WrapOptions {
-                    first_prefix: vec![(StyledSpan::new("  ▏ ", dim), CopySpanKind::Decoration)],
-                    continuation_prefix: vec![(StyledSpan::new("  ▏ ", dim), CopySpanKind::Decoration)],
-                    final_break: RowBreakKind::HardNewline,
-                    preserve_whitespace: false,
-                };
-                let mut single = [WrapInputSpan::content("", thinking_style)];
-                for line in clean.lines().take(EXPANDED_MAX_LINES) {
-                    single[0].span.text.clear();
-                    single[0].span.text.push_str(line);
-                    rows.extend(wrap_spans(&single, width.max(5), &opts));
+                let mut rows = Vec::new();
+                if opts.is_streaming {
+                    rows.push(StyledRow::decoration(
+                        vec![StyledSpan::new(truncate_to_width(&streaming_label, width, "…"), dim)],
+                        RowBreakKind::HardNewline,
+                    ));
                 }
-                rows
+                let md_opts = MarkdownOptions {
+                    base_style: thinking_style,
+                    ..MarkdownOptions::default()
+                };
+                let mut body_rows = render_markdown(&self.text, body_w, theme, &md_opts, &NoopMarkdownHooks);
+                let total = body_rows.len();
+                body_rows.truncate(EXPANDED_MAX_LINES);
+                for mut body_row in body_rows {
+                    if opts.show_rail {
+                        body_row.prepend(&[(StyledSpan::new("│ ", rail_style), CopySpanKind::Decoration)]);
+                    }
+                    rows.push(body_row);
+                }
+                (rows, total)
             }
         }
+    }
+}
+
+fn format_thinking_duration(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    if total_secs < 60 {
+        return format!("{total_secs}s");
+    }
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    if mins < 60 {
+        return format!("{mins}m {secs:02}s");
+    }
+    format!("{}h {:02}m {:02}s", mins / 60, mins % 60, secs)
+}
+
+fn parse_safe_sgr_spans(line: &str, base: Style, cap: ColorCapability) -> Vec<StyledSpan> {
+    let mut out = Vec::new();
+    let mut cur_style = base;
+    let mut buf = String::new();
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
+            let mut j = i + 2;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b';') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'm' {
+                if !buf.is_empty() {
+                    out.push(StyledSpan::new(std::mem::take(&mut buf), cur_style));
+                }
+                let params = &line[i + 2..j];
+                apply_sgr_params(params, &mut cur_style, base, cap);
+                i = j + 1;
+                continue;
+            }
+        }
+        let Some(ch) = line[i..].chars().next() else {
+            break;
+        };
+        let code = ch as u32;
+        if ch == '\t' {
+            buf.push_str("    ");
+        } else if code >= 0x20 && !(0x7f..0xa0).contains(&code) && !(0x202a..=0x202e).contains(&code) {
+            buf.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    if !buf.is_empty() || out.is_empty() {
+        out.push(StyledSpan::new(buf, cur_style));
+    }
+    out
+}
+
+fn apply_sgr_params(params: &str, style: &mut Style, base: Style, cap: ColorCapability) {
+    if params.is_empty() || params == "0" {
+        *style = base;
+        return;
+    }
+    let nums: Vec<u16> = params.split(';').filter_map(|p| p.parse::<u16>().ok()).collect();
+    let mut idx = 0usize;
+    while idx < nums.len() {
+        match nums[idx] {
+            0 => *style = base,
+            1 => style.modifiers = style.modifiers.union(Modifiers::BOLD),
+            2 => style.modifiers = style.modifiers.union(Modifiers::DIM),
+            3 => style.modifiers = style.modifiers.union(Modifiers::ITALIC),
+            22 => style.modifiers = style.modifiers.difference(Modifiers::BOLD),
+            30..=37 => style.fg = Color::Ansi16((nums[idx] - 30) as u8).downgrade(cap),
+            39 => style.fg = base.fg,
+            90..=97 => style.fg = Color::Ansi16((nums[idx] - 90 + 8) as u8).downgrade(cap),
+            38 => {
+                if nums.get(idx + 1) == Some(&5)
+                    && let Some(&c) = nums.get(idx + 2)
+                {
+                    style.fg = Color::Indexed256(c.min(255) as u8).downgrade(cap);
+                    idx += 2;
+                } else if nums.get(idx + 1) == Some(&2)
+                    && let (Some(&r), Some(&g), Some(&b)) = (nums.get(idx + 2), nums.get(idx + 3), nums.get(idx + 4))
+                {
+                    style.fg = Color::Rgb(r.min(255) as u8, g.min(255) as u8, b.min(255) as u8).downgrade(cap);
+                    idx += 4;
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
     }
 }
 
@@ -811,13 +1500,16 @@ impl BashExecutionCard {
         if width == 0 {
             return Vec::new();
         }
-        let bash_style = theme.fg(ThemeToken::BashMode).bold();
         let dim = theme.fg(ThemeToken::Dim);
+        let rule_style = if self.exclude_from_context {
+            dim
+        } else {
+            theme.fg(ThemeToken::BashMode)
+        };
         let out_style = theme.fg(ThemeToken::ToolOutput);
         let err_style = theme.fg(ThemeToken::Error);
         let ok_style = theme.fg(ThemeToken::Success);
 
-        let prefix = if self.exclude_from_context { "!!" } else { "!" };
         let status_span = if self.running {
             StyledSpan::new(" running", theme.fg(ThemeToken::Warning))
         } else if self.exit_code == Some(0) {
@@ -833,23 +1525,26 @@ impl BashExecutionCard {
         let ctx_tag = if self.exclude_from_context { " · no-context" } else { "" };
         let clean_cmd = sanitize_untrusted(&self.command, SanitizeMode::SingleLine);
 
+        let rule_row = StyledRow::decoration(
+            vec![StyledSpan::new("─".repeat(width), rule_style)],
+            RowBreakKind::HardNewline,
+        );
         let header = StyledRow::decoration(
-            vec![
-                StyledSpan::new(format!("{prefix} "), bash_style),
-                StyledSpan::new(
-                    truncate_to_width(&clean_cmd, width.saturating_sub(24).max(4), "…"),
-                    theme.fg(ThemeToken::Text),
-                ),
-                status_span,
-                StyledSpan::new(format!("{dur}{ctx_tag}"), dim),
-            ],
+            clip_styled_spans(
+                &[
+                    StyledSpan::new(" $ ", rule_style.bold()),
+                    StyledSpan::new(clean_cmd.into_owned(), theme.fg(ThemeToken::Text).bold()),
+                    status_span,
+                    StyledSpan::new(format!("{dur}{ctx_tag}"), dim),
+                ],
+                width,
+            ),
             RowBreakKind::HardNewline,
         );
 
-        let mut rows = vec![header];
-        let clean_out = sanitize_untrusted(&self.output, SanitizeMode::Multiline);
-        let lines: Vec<&str> = clean_out.lines().collect();
-        let limit = if self.expanded { 200 } else { 6 };
+        let mut rows = vec![rule_row.clone(), header];
+        let lines: Vec<&str> = self.output.lines().collect();
+        let limit = if self.expanded { EXPANDED_MAX_LINES } else { BASH_USER_PREVIEW_LINES };
         let skipped = lines.len().saturating_sub(limit);
         let slice = if skipped > 0 && !self.expanded {
             &lines[lines.len() - limit..]
@@ -860,7 +1555,7 @@ impl BashExecutionCard {
         if skipped > 0 && !self.expanded {
             rows.push(StyledRow::decoration(
                 vec![StyledSpan::new(
-                    format!("  │ … {skipped} earlier lines (Ctrl+O to expand)"),
+                    format!("  … {skipped} earlier lines (Ctrl+O to expand)"),
                     dim,
                 )],
                 RowBreakKind::HardNewline,
@@ -868,17 +1563,20 @@ impl BashExecutionCard {
         }
 
         let opts = WrapOptions {
-            first_prefix: vec![(StyledSpan::new("  │ ", dim), CopySpanKind::Decoration)],
-            continuation_prefix: vec![(StyledSpan::new("  │ ", dim), CopySpanKind::Decoration)],
+            first_prefix: vec![(StyledSpan::new(" ", dim), CopySpanKind::Decoration)],
+            continuation_prefix: vec![(StyledSpan::new(" ", dim), CopySpanKind::Decoration)],
             final_break: RowBreakKind::HardNewline,
             preserve_whitespace: true,
         };
-        let mut single = [WrapInputSpan::content("", out_style)];
         for line in slice {
-            single[0].span.text.clear();
-            single[0].span.text.push_str(line);
-            rows.extend(wrap_spans(&single, width.max(6), &opts));
+            let parsed = parse_safe_sgr_spans(line, out_style, ColorCapability::TrueColor);
+            let inputs: Vec<WrapInputSpan> = parsed
+                .into_iter()
+                .map(|s| WrapInputSpan::content(s.text, s.style))
+                .collect();
+            rows.extend(wrap_spans(&inputs, width.max(6), &opts));
         }
+        rows.push(rule_row);
         rows
     }
 

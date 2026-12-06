@@ -6,9 +6,11 @@ import { emptyCompletionResult } from "./metis-bridges/bridge-helpers.ts";
 import { MetisBridgeRegistry } from "./metis-bridges/registry.ts";
 import {
 	DeltaOffsetTracker,
+	extractBoundedToolDiff,
 	extractBoundedToolImages,
+	extractToolLivePreview,
 	summarizeBoundedPreview,
-	summarizeToolArgs,
+	summarizeToolArgsFor,
 } from "./stream-helpers.ts";
 import {
 	METIS_BRIDGE_REGISTRY_SYMBOL,
@@ -170,7 +172,7 @@ export interface HeadlessSessionAdapter {
 	): Promise<{ disposition: "started" | "queued" | "handled" | "error"; runId?: string; error?: string }>;
 	steer?(req: TurnPromptPayload): Promise<void>;
 	followUp?(req: TurnPromptPayload): Promise<void>;
-	clearQueue?(): Promise<void>;
+	clearQueue?(): Promise<unknown>;
 	abort(targetRunId?: string): Promise<void>;
 	compact?(customInstructions?: string, signal?: AbortSignal): Promise<void>;
 	abortCompaction?(): Promise<void>;
@@ -855,7 +857,7 @@ export class NativeHostServer {
 				return;
 			}
 			case "tool_execution_start": {
-				const argsSummary = summarizeToolArgs(event.args);
+				const argsSummary = summarizeToolArgsFor(event.toolName, event.args);
 				this.emit("data", "tool.started", {
 					runId: event.runId ?? this.activeRunId ?? "run-unknown",
 					liveId: event.liveId ?? event.toolCallId,
@@ -865,6 +867,18 @@ export class NativeHostServer {
 					phase: "executing",
 					...(argsSummary ? { argsSummary } : {}),
 				});
+				const livePreview = extractToolLivePreview(event.toolName, event.args);
+				if (livePreview) {
+					this.emit("data", "tool.preview", {
+						runId: event.runId ?? this.activeRunId ?? "run-unknown",
+						liveId: event.liveId ?? event.toolCallId,
+						toolCallId: event.toolCallId,
+						...(event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {}),
+						replace: true,
+						previewText: livePreview,
+						truncated: false,
+					});
+				}
 				return;
 			}
 			case "tool_execution_update": {
@@ -887,6 +901,7 @@ export class NativeHostServer {
 				this.activeRunToolResults += 1;
 				const preview = summarizeBoundedPreview(event.result, event.previewText, event.totalBytes);
 				const imgRes = extractBoundedToolImages(event.result);
+				const diffText = extractBoundedToolDiff(event.result);
 				const totalBytes = preview.totalBytes + imgRes.totalBase64Bytes;
 				this.emit("data", "tool.finished", {
 					runId: event.runId ?? this.activeRunId ?? "run-unknown",
@@ -902,6 +917,7 @@ export class NativeHostServer {
 						: {}),
 					...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
 					...(imgRes.images.length > 0 ? { images: imgRes.images } : {}),
+					...(diffText ? { diff: diffText } : {}),
 				});
 				return;
 			}
@@ -1002,10 +1018,11 @@ export class NativeHostServer {
 				await session.followUp?.(env.payload as TurnPromptPayload);
 				this.ackOk(env.id);
 				return;
-			case "turn.clear_queue":
-				await session.clearQueue?.();
-				this.ackOk(env.id);
+			case "turn.clear_queue": {
+				const cleared = await session.clearQueue?.();
+				this.ackOk(env.id, cleared ?? { steering: [], followUp: [] });
 				return;
+			}
 			case "turn.compact":
 				await session.compact?.((env.payload as { customInstructions?: string }).customInstructions, signal);
 				this.ackOk(env.id);

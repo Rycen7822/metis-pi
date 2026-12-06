@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -88,6 +88,9 @@ export interface PiAgentSessionLike {
 	readonly isStreaming?: boolean;
 	readonly extensionRunner?: {
 		getRegisteredCommands?(): readonly PiRegisteredCommandLike[];
+		getShortcuts?():
+			| ReadonlyMap<string, { handler?: (ctx: unknown) => Promise<void> | void }>
+			| Record<string, { handler?: (ctx: unknown) => Promise<void> | void }>;
 	};
 	readonly promptTemplates?: ReadonlyArray<{ name: string; description?: string }>;
 	readonly resourceLoader?: {
@@ -107,7 +110,10 @@ export interface PiAgentSessionLike {
 	): Promise<void>;
 	steer?(text: string, images?: PiImageContent[]): Promise<void>;
 	followUp?(text: string, images?: PiImageContent[]): Promise<void>;
+	clearQueue?(): { steering: string[]; followUp: string[] } | void;
 	abort(): Promise<void>;
+	abortCompaction?(): void;
+	abortRetry?(): void;
 	compact?(customInstructions?: string): Promise<unknown>;
 	executeBash?(
 		command: string,
@@ -117,8 +123,12 @@ export interface PiAgentSessionLike {
 	abortBash?(): void;
 	setModel?(model: unknown, options?: { persist?: boolean }): Promise<void>;
 	cycleModel?(direction?: "forward" | "backward"): Promise<unknown>;
+	readonly thinkingLevel?: string;
+	getThinkingLevel?(): string;
+	getAvailableThinkingLevels?(): readonly string[];
 	setThinkingLevel?(level: string, options?: { persist?: boolean }): void;
 	cycleThinkingLevel?(): unknown;
+	readonly sessionName?: string;
 	readonly scopedModels?: ReadonlyArray<{ model: PiModelLike; thinkingLevel?: string }>;
 	setScopedModels?(scopedModels: Array<{ model: PiModelLike; thinkingLevel?: string }>): void;
 	exportToHtml?(outputPath?: string): Promise<string>;
@@ -178,6 +188,14 @@ export interface PiSettingsManagerLike {
 	getAutocompleteMaxVisible?(): number;
 	setAutocompleteMaxVisible?(maxVisible: number): void;
 	setFullscreenScrollbar?(mode: string): void;
+	getDoubleEscapeAction?(): string;
+	setDoubleEscapeAction?(action: string): void;
+	getTheme?(): string | undefined;
+	setTheme?(theme: string): void;
+	getSteeringMode?(): string;
+	setSteeringMode?(mode: string): void;
+	getFollowUpMode?(): string;
+	setFollowUpMode?(mode: string): void;
 	getEnabledModels?(): string[] | undefined;
 	setEnabledModels?(patterns: string[] | undefined): void;
 }
@@ -282,8 +300,16 @@ interface PiHeadlessModule {
 	resolveModelScopeWithDiagnostics?: PiModelScopeResolver;
 }
 
-const THINKING_LEVEL_SUFFIXES = new Set(["off", "minimal", "low", "medium", "high", "xhigh"]);
-const THINKING_LEVEL_LIST = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+const THINKING_LEVEL_SUFFIXES = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const THINKING_LEVEL_LIST = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+function stripSurroundingQuotes(raw: string): string {
+	const t = raw.trim();
+	if (t.length >= 2 && ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'")))) {
+		return t.slice(1, -1).trim();
+	}
+	return t;
+}
 
 const BUILTIN_SLASH_COMMAND_CATALOG: ReadonlyArray<{ name: string; description: string }> = [
 	{ name: "settings", description: "Open settings menu" },
@@ -293,6 +319,7 @@ const BUILTIN_SLASH_COMMAND_CATALOG: ReadonlyArray<{ name: string; description: 
 	{ name: "scoped-models", description: "Enable/disable models for Ctrl+P cycling" },
 	{ name: "export", description: "Export session (.html default, or specify .jsonl)" },
 	{ name: "import", description: "Import a JSONL session" },
+	{ name: "share", description: "Share session info / export path" },
 	{ name: "copy", description: "Copy last agent message to clipboard" },
 	{ name: "name", description: "Set session display name" },
 	{ name: "session", description: "Show session info and stats" },
@@ -307,7 +334,11 @@ const BUILTIN_SLASH_COMMAND_CATALOG: ReadonlyArray<{ name: string; description: 
 	{ name: "compact", description: "Manually compact the session context" },
 	{ name: "resume", description: "Resume another session" },
 	{ name: "reload", description: "Reload extensions, skills, prompts, and settings" },
+	{ name: "hibernate", description: "Hibernate Node backend (0 MiB idle RAM)" },
+	{ name: "bug", description: "Report an issue or inspect diagnostics" },
+	{ name: "debug", description: "Show native TUI and session diagnostics" },
 	{ name: "quit", description: "Quit session" },
+	{ name: "exit", description: "Quit session" },
 ];
 
 function splitModelThinkingSuffix(pattern: string): { base: string; thinkingLevel?: string } {
@@ -626,10 +657,14 @@ async function resolveAvailableModels(modelRuntime: PiModelRuntimeLike | undefin
 	return [];
 }
 
-function readHostSettings(sm: PiSettingsManagerLike): Record<string, boolean | number> {
-	const out: Record<string, boolean | number> = {};
+function readHostSettings(sm: PiSettingsManagerLike): Record<string, boolean | number | string> {
+	const out: Record<string, boolean | number | string> = {};
 	const setIf = (key: string, val: unknown) => {
-		if (typeof val === "boolean" || (typeof val === "number" && Number.isFinite(val))) {
+		if (
+			typeof val === "boolean" ||
+			typeof val === "string" ||
+			(typeof val === "number" && Number.isFinite(val))
+		) {
 			out[key] = val;
 		}
 	};
@@ -644,6 +679,10 @@ function readHostSettings(sm: PiSettingsManagerLike): Record<string, boolean | n
 	setIf("showHardwareCursor", sm.getShowHardwareCursor?.());
 	setIf("editorPaddingX", sm.getEditorPaddingX?.());
 	setIf("autocompleteMaxVisible", sm.getAutocompleteMaxVisible?.());
+	setIf("doubleEscapeAction", sm.getDoubleEscapeAction?.());
+	setIf("theme", sm.getTheme?.());
+	setIf("steeringMode", sm.getSteeringMode?.());
+	setIf("followUpMode", sm.getFollowUpMode?.());
 	if (Object.keys(out).length === 0 && sm.getSettings) {
 		for (const [k, v] of Object.entries(sm.getSettings())) setIf(k, v);
 	}
@@ -663,6 +702,10 @@ async function applyHostSettingsPatch(sm: PiSettingsManagerLike, patch: Record<s
 		else if (key === "showHardwareCursor" && typeof val === "boolean") sm.setShowHardwareCursor?.(val);
 		else if (key === "editorPaddingX" && typeof val === "number") sm.setEditorPaddingX?.(val);
 		else if (key === "autocompleteMaxVisible" && typeof val === "number") sm.setAutocompleteMaxVisible?.(val);
+		else if (key === "doubleEscapeAction" && typeof val === "string") sm.setDoubleEscapeAction?.(val);
+		else if (key === "theme" && typeof val === "string") sm.setTheme?.(val);
+		else if (key === "steeringMode" && typeof val === "string") sm.setSteeringMode?.(val);
+		else if (key === "followUpMode" && typeof val === "string") sm.setFollowUpMode?.(val);
 		else if (key === "ui.thinkingMode" && typeof val === "string") sm.setHideThinkingBlock?.(val === "hidden");
 		else if (key === "ui.scrollbar" && typeof val === "string") sm.setFullscreenScrollbar?.(val);
 		else if (!key.startsWith("ui.") && !key.startsWith("footer.")) sm.applyOverrides?.({ [key]: val });
@@ -1226,14 +1269,32 @@ export function adaptRuntimeToAdapter(
 			const images = await loadPromptImages(req);
 			await currentSession().followUp?.(req.text, images);
 		},
+		async clearQueue() {
+			const cleared = currentSession().clearQueue?.();
+			return cleared ?? { steering: [], followUp: [] };
+		},
 		async abort() {
 			await currentSession().abort();
+			currentSession().abortCompaction?.();
+			currentSession().abortRetry?.();
+		},
+		async abortCompaction() {
+			currentSession().abortCompaction?.();
+		},
+		async abortRetry() {
+			currentSession().abortRetry?.();
 		},
 		async compact(customInstructions) {
 			await currentSession().compact?.(customInstructions);
 		},
 		async runBash(command, excludeFromContext, signal) {
-			return currentSession().executeBash?.(command, undefined, { excludeFromContext, signal });
+			return currentSession().executeBash?.(
+				command,
+				(chunk) => {
+					if (chunk) boundUiContext?.setStatus("metis:bash-chunk", chunk.slice(-2048));
+				},
+				{ excludeFromContext, signal },
+			);
 		},
 		async abortBash() {
 			currentSession().abortBash?.();
@@ -1274,10 +1335,12 @@ export function adaptRuntimeToAdapter(
 					const dir = params.direction === "backward" ? "backward" : "forward";
 					return (await session.cycleModel(dir)) ?? { unchanged: true };
 				}
-				case "thinking.set":
+				case "thinking.set": {
 					if (typeof params.level !== "string" || !session.setThinkingLevel) throw new UnsupportedControlOpError(type);
 					session.setThinkingLevel(params.level, params.persist === true ? { persist: true } : undefined);
-					return { level: params.level };
+					const actual = session.getThinkingLevel?.() ?? session.thinkingLevel ?? params.level;
+					return { level: actual };
+				}
 				case "scoped_models.get": {
 					const available = await resolveAvailableModels(runtime.services.modelRuntime);
 					const { hasScope, entries } = await resolveActiveScopedModels(session, available);
@@ -1462,7 +1525,7 @@ export function adaptRuntimeToAdapter(
 				}
 				case "session.import_jsonl": {
 					if (!runtime.importFromJsonl) throw new UnsupportedControlOpError(type);
-					const inputPath = typeof params.path === "string" ? params.path.trim() : "";
+					const inputPath = typeof params.path === "string" ? stripSurroundingQuotes(params.path) : "";
 					if (!inputPath) throw new Error("Usage: /import <path.jsonl>");
 					const cwdOverride = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
 					lastScopedSnapshot = undefined;
@@ -1515,8 +1578,17 @@ export function adaptRuntimeToAdapter(
 				}
 				case "session.navigate_tree": {
 					if (typeof params.targetId !== "string" || !session.navigateTree) throw new UnsupportedControlOpError(type);
-					const navOpts = typeof params.summarize === "boolean" ? { summarize: params.summarize } : undefined;
-					return navOpts ? session.navigateTree(params.targetId, navOpts) : session.navigateTree(params.targetId);
+					if (session.isStreaming) {
+						await session.abort();
+					}
+					const navOpts: Record<string, unknown> = {};
+					if (typeof params.summarize === "boolean") navOpts.summarize = params.summarize;
+					if (typeof params.customInstructions === "string" && params.customInstructions.trim()) {
+						navOpts.customInstructions = params.customInstructions.trim();
+					}
+					return Object.keys(navOpts).length > 0
+						? session.navigateTree(params.targetId, navOpts)
+						: session.navigateTree(params.targetId);
 				}
 				case "trust.get": {
 					const activeCwd = session.sessionManager.getCwd?.();
@@ -1576,15 +1648,41 @@ export function adaptRuntimeToAdapter(
 					return { breakdown: [], supported: false };
 				case "session.export_html": {
 					if (!session.exportToHtml) throw new UnsupportedControlOpError(type);
-					const outPath = typeof params.path === "string" && params.path.trim() ? params.path.trim() : undefined;
+					const rawPath = typeof params.path === "string" ? stripSurroundingQuotes(params.path) : "";
+					const outPath = rawPath || undefined;
 					const written = await session.exportToHtml(outPath);
 					return { path: written };
 				}
 				case "session.export_jsonl": {
 					if (!session.exportToJsonl) throw new UnsupportedControlOpError(type);
-					const outPath = typeof params.path === "string" && params.path.trim() ? params.path.trim() : undefined;
+					const rawPath = typeof params.path === "string" ? stripSurroundingQuotes(params.path) : "";
+					const outPath = rawPath || undefined;
 					const written = session.exportToJsonl(outPath);
 					return { path: written };
+				}
+				case "shortcut.invoke": {
+					const rawKey = typeof params.key === "string" ? params.key.trim().toLowerCase() : "";
+					if (!rawKey) return { handled: false };
+					const rawShortcuts = session.extensionRunner?.getShortcuts?.();
+					let entry: { handler?: (ctx: unknown) => Promise<void> | void } | undefined;
+					if (rawShortcuts instanceof Map) {
+						for (const [k, v] of rawShortcuts.entries()) {
+							if (k.toLowerCase() === rawKey) {
+								entry = v;
+								break;
+							}
+						}
+					} else if (rawShortcuts && typeof rawShortcuts === "object") {
+						for (const [k, v] of Object.entries(rawShortcuts)) {
+							if (k.toLowerCase() === rawKey) {
+								entry = v;
+								break;
+							}
+						}
+					}
+					if (!entry?.handler) return { handled: false };
+					await entry.handler({ ui: boundUiContext, sessionManager: session.sessionManager });
+					return { handled: true };
 				}
 				case "settings.get":
 					return readHostSettings(runtime.services.settingsManager);
@@ -1643,7 +1741,38 @@ export function adaptRuntimeToAdapter(
 			if (signal.aborted) return empty();
 
 			const beforeCursor = line.slice(0, cursorUtf16);
-			if (!beforeCursor.startsWith("/")) return empty();
+			if (!beforeCursor.startsWith("/")) {
+				const atMatch = /(?:^|\s)@([^\s]*)$/.exec(beforeCursor);
+				if (!atMatch) return empty();
+				const rawPrefix = atMatch[1] ?? "";
+				const tokenStart = beforeCursor.length - rawPrefix.length - 1;
+				const cwd = currentSession().sessionManager.getCwd?.() ?? process.cwd();
+				const slashIdx = rawPrefix.lastIndexOf("/");
+				const dirRel = slashIdx >= 0 ? rawPrefix.slice(0, slashIdx + 1) : "";
+				const basePrefix = (slashIdx >= 0 ? rawPrefix.slice(slashIdx + 1) : rawPrefix).toLowerCase();
+				const scanDir = path.resolve(cwd, dirRel || ".");
+				const items: CompletionItem[] = [];
+				try {
+					for (const ent of readdirSync(scanDir, { withFileTypes: true })) {
+						if (ent.name.startsWith(".") && !basePrefix.startsWith(".")) continue;
+						if (basePrefix && !ent.name.toLowerCase().includes(basePrefix)) continue;
+						const rel = `${dirRel}${ent.name}${ent.isDirectory() ? "/" : ""}`;
+						items.push({
+							value: `@${rel}${ent.isDirectory() ? "" : " "}`,
+							label: rel,
+							kind: ent.isDirectory() ? "directory" : "file",
+						});
+						if (items.length >= limit) break;
+					}
+				} catch {}
+				return {
+					draftRev: req.draftRev,
+					coordUnit: req.coordUnit,
+					replaceStart: toWirePos(tokenStart),
+					replaceEnd: toWirePos(cursorUtf16),
+					items,
+				};
+			}
 
 			const session = currentSession();
 			const { commands, list } = getSlashCommands(session);
@@ -1685,10 +1814,22 @@ export function adaptRuntimeToAdapter(
 				if (Array.isArray(resolved)) rawArgs = resolved;
 			} else if (cmdName === "thinking") {
 				const needle = argPrefix.trim().toLowerCase();
-				rawArgs = THINKING_LEVEL_LIST.filter((lvl) => !needle || lvl.startsWith(needle)).map((lvl) => ({
+				const supported = session.getAvailableThinkingLevels?.();
+				const levels = supported && supported.length > 0 ? supported : THINKING_LEVEL_LIST;
+				rawArgs = levels.filter((lvl) => !needle || lvl.startsWith(needle)).map((lvl) => ({
 					value: lvl,
 					label: lvl,
 				}));
+			} else if (cmdName === "login") {
+				const needle = argPrefix.trim().toLowerCase();
+				const { providers } = auth.listProviders();
+				rawArgs = providers
+					.filter((p) => !needle || p.id.toLowerCase().includes(needle) || p.name.toLowerCase().includes(needle))
+					.map((p) => ({
+						value: p.id,
+						label: p.id,
+						description: p.name,
+					}));
 			} else if (cmdName === "model") {
 				const needle = argPrefix.trim().toLowerCase();
 				const available = await resolveAvailableModels(runtime.services.modelRuntime);

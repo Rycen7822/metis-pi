@@ -11,7 +11,11 @@ pub use canvas::{
     Cell, CellBuffer, DiffEmitter, DiffOptions, GraphemeStr, HyperlinkTable,
     KITTY_DELETE_PLACEMENTS, KittyImageSlot, Rect, SearchMatch, SelectionHighlight,
 };
-pub use diff::{DiffMode, DiffRenderOptions, render_diff, render_unified_diff};
+pub use diff::{
+    DiffMode, DiffRenderOptions, DiffSummary, diff_stats_from_before_after,
+    diff_stats_from_unified, render_codex_before_after_window, render_codex_unified_window,
+    render_diff, render_unified_diff,
+};
 pub use highlight::{
     find_syntax, highlight_code, highlight_lines_coherent, set_defer_highlight_until_warm,
     warm_highlighter,

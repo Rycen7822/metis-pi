@@ -1,27 +1,257 @@
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use metis_tui_render::{
-    ColorCapability, CopySpan, CopySpanKind, MarkdownOptions, RowBreakKind, StreamingMarkdown,
-    StyledRow, StyledSpan, Theme, ThemeToken, WrapInputSpan, WrapOptions, render_markdown,
-    wrap_spans,
+    Color, ColorCapability, CopySpan, CopySpanKind, MarkdownHooks, MarkdownOptions,
+    NoopMarkdownHooks, RowBreakKind, StreamingMarkdown, Style, StyledRow, StyledSpan, Theme,
+    ThemeToken, WrapInputSpan, WrapOptions, render_markdown, wrap_spans,
 };
 use metis_tui_visual::{
     CellDimensions, VisualMarkdownHooks, calculate_image_cell_size, image_fallback_row,
 };
 use metis_tui_widgets::{
-    CodemodeTreeCard, CompactToolCard, ThinkingBlockCard, ThinkingDisplayMode,
+    CodemodeTreeCard, CompactToolCard, ExplorationGroupCard, ExplorationMember, ThinkingBlockCard,
+    ThinkingDisplayMode, ThinkingRenderOptions,
 };
+use serde_json::Value;
 
 use super::{ContentBlock, DocEntry, EntryKind, RenderedImagePlacement, ToolCardData};
+
+const OUTPUT_PAD: usize = 1;
 
 pub(super) struct EntryRenderCtx<'a> {
     pub width: usize,
     pub theme: &'a Theme,
     pub tools_expanded: bool,
+    pub local_expanded: bool,
     pub thinking_mode: ThinkingDisplayMode,
+    pub thinking_rail: bool,
+    pub thinking_peek_lines: usize,
+    pub thinking_peek_scroll_top: Option<usize>,
+    pub color_cap: ColorCapability,
     pub kitty_graphics: bool,
     pub cell_dims: CellDimensions,
     pub home_dir: Option<&'a str>,
+    pub separator_before: bool,
+    pub exploration_members: Option<Vec<ExplorationMember>>,
+    pub absorbed_by_exploration: bool,
+}
+
+pub(super) fn now_utc_iso_string() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (y, m, d, hh, mm, ss) = unix_secs_to_civil(secs);
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+pub(super) fn format_beijing_timestamp(raw: &str) -> Option<String> {
+    let secs = parse_timestamp_to_unix_secs(raw)?;
+    let (y, m, d, hh, mm, ss) = unix_secs_to_civil(secs + 8 * 3600);
+    Some(format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}"))
+}
+
+fn format_beijing_epoch_ms(ms: i64) -> String {
+    let (y, m, d, hh, mm, ss) = unix_secs_to_civil(ms.div_euclid(1000) + 8 * 3600);
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
+}
+
+fn parse_timestamp_to_unix_secs(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(num) = trimmed.parse::<i64>() {
+        return Some(if num > 10_000_000_000 { num / 1000 } else { num });
+    }
+    if trimmed.len() < 19 {
+        return None;
+    }
+    let y: i64 = trimmed.get(0..4)?.parse().ok()?;
+    let m: u32 = trimmed.get(5..7)?.parse().ok()?;
+    let d: u32 = trimmed.get(8..10)?.parse().ok()?;
+    let hh: i64 = trimmed.get(11..13)?.parse().ok()?;
+    let mm: i64 = trimmed.get(14..16)?.parse().ok()?;
+    let ss: i64 = trimmed.get(17..19)?.parse().ok()?;
+    let days = days_from_civil(y, m, d)?;
+    Some(days * 86_400 + hh * 3_600 + mm * 60 + ss)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let y = y - i64::from(m <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m_adj = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * m_adj + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe as i64 - 719_468)
+}
+
+fn unix_secs_to_civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400) as u32;
+    let hh = rem / 3_600;
+    let mm = (rem % 3_600) / 60;
+    let ss = rem % 60;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let y = y + i64::from(m <= 2);
+    (y, m, d, hh, mm, ss)
+}
+
+fn pad_row_left(row: &mut StyledRow, pad: usize, bg: Option<Color>) {
+    if pad == 0 {
+        return;
+    }
+    let style = match bg {
+        Some(c) => Style::default().bg(c),
+        None => Style::default(),
+    };
+    let prefix = vec![(StyledSpan::new(" ".repeat(pad), style), CopySpanKind::Decoration)];
+    row.prepend(&prefix);
+}
+
+fn pad_row_full_bg(row: &mut StyledRow, width: usize, bg: Color) {
+    for span in &mut row.cells {
+        if span.style.bg == Color::Default {
+            span.style = span.style.bg(bg);
+        }
+    }
+    let used = row.display_width();
+    if used < width {
+        let pad_len = width - used;
+        row.cells.push(StyledSpan::new(" ".repeat(pad_len), Style::default().bg(bg)));
+        row.copy_spans.push(CopySpan {
+            col_start: used,
+            col_end: width,
+            kind: CopySpanKind::Decoration,
+        });
+    }
+}
+
+fn full_bg_blank_row(width: usize, bg: Color) -> StyledRow {
+    StyledRow::decoration(
+        vec![StyledSpan::new(" ".repeat(width), Style::default().bg(bg))],
+        RowBreakKind::HardNewline,
+    )
+}
+
+fn format_compact_duration(ms: u64) -> String {
+    let total_secs = ms / 1000;
+    if total_secs < 60 {
+        return format!("{total_secs}s");
+    }
+    let mins = total_secs / 60;
+    let secs = total_secs % 60;
+    if mins < 60 {
+        return format!("{mins}m {secs:02}s");
+    }
+    let hours = mins / 60;
+    let rem_min = mins % 60;
+    format!("{hours}h {rem_min:02}m {secs:02}s")
+}
+
+fn format_compact_tokens(n: u64) -> String {
+    if n < 1000 {
+        return n.to_string();
+    }
+    if n < 10_000 {
+        return format!("{:.1}k", n as f64 / 1000.0);
+    }
+    if n < 1_000_000 {
+        return format!("{}k", (n + 500) / 1000);
+    }
+    format!("{:.1}M", n as f64 / 1_000_000.0)
+}
+
+fn render_turn_summary_rows(
+    payload: Option<&Value>,
+    fallback_timestamp: &str,
+    theme: &Theme,
+) -> Vec<StyledRow> {
+    let data = payload
+        .and_then(|v| v.get("data").or_else(|| v.get("details")))
+        .or(payload);
+    let elapsed_ms = data
+        .and_then(|d| d.get("elapsedMs"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let thinking_ms = data
+        .and_then(|d| d.get("thinkingMs"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let outcome = data
+        .and_then(|d| d.get("outcome"))
+        .and_then(Value::as_str)
+        .unwrap_or("completed");
+    let dur = format_compact_duration(elapsed_ms);
+    let head = match outcome {
+        "failed" | "error" => format!("Failed after {dur}"),
+        "interrupted" | "aborted" => format!("Interrupted after {dur}"),
+        "incomplete" | "length" => format!("Ended after {dur}"),
+        _ => format!("Worked for {dur}"),
+    };
+    let mut parts = vec![head];
+    if thinking_ms >= 1000 {
+        parts.push(format!("thought for {}", format_compact_duration(thinking_ms)));
+    }
+    let usage = data.and_then(|d| d.get("usage"));
+    let out_tok = usage.and_then(|u| u.get("output")).and_then(Value::as_u64).unwrap_or(0);
+    let in_tok = usage.and_then(|u| u.get("input")).and_then(Value::as_u64).unwrap_or(0);
+    if out_tok > 0 {
+        parts.push(format!("↓{}", format_compact_tokens(out_tok)));
+    }
+    if in_tok > 0 {
+        parts.push(format!("↑{}", format_compact_tokens(in_tok)));
+    }
+    let dim = theme.fg(ThemeToken::Dim);
+    let mut rows = vec![StyledRow::decoration(
+        vec![StyledSpan::new(format!(" {}", parts.join(" · ")), dim)],
+        RowBreakKind::HardNewline,
+    )];
+    let ts_label = data
+        .and_then(|d| d.get("replyEndedAt"))
+        .and_then(Value::as_i64)
+        .map(format_beijing_epoch_ms)
+        .or_else(|| format_beijing_timestamp(fallback_timestamp));
+    if let Some(ts) = ts_label {
+        rows.push(StyledRow::decoration(
+            vec![StyledSpan::new(format!(" {ts}"), dim)],
+            RowBreakKind::BlockBoundary,
+        ));
+    }
+    rows
+}
+
+fn render_markdown_padded(
+    text: &str,
+    width: usize,
+    theme: &Theme,
+    opts: &MarkdownOptions,
+    hooks: &dyn MarkdownHooks,
+    pad: usize,
+    bg: Option<Color>,
+) -> Vec<StyledRow> {
+    let inner_w = width.saturating_sub(pad * 2).max(1);
+    let mut out = render_markdown(text, inner_w, theme, opts, hooks);
+    for row in &mut out {
+        pad_row_left(row, pad, bg);
+        if let Some(c) = bg {
+            pad_row_full_bg(row, width, c);
+        }
+    }
+    out
 }
 
 pub(super) fn render_doc_entry(
@@ -29,11 +259,57 @@ pub(super) fn render_doc_entry(
     ctx: &EntryRenderCtx<'_>,
     streaming_md: &mut StreamingMarkdown,
     streaming_md_key: &mut Option<(String, String)>,
-) -> (Vec<StyledRow>, Vec<RenderedImagePlacement>) {
+) -> (Vec<StyledRow>, Vec<RenderedImagePlacement>, usize) {
     let width = ctx.width.max(8);
     let theme = ctx.theme;
     let mut rows = Vec::new();
     let mut images = Vec::new();
+    let mut thinking_body_rows = 0usize;
+
+    if ctx.absorbed_by_exploration {
+        return (rows, images, 0);
+    }
+
+    if let Some(members) = &ctx.exploration_members {
+        let group = ExplorationGroupCard { members: members.clone() };
+        rows.extend(group.render_rows(
+            width,
+            theme,
+            ctx.tools_expanded || ctx.local_expanded,
+            ctx.color_cap,
+        ));
+        if ctx.kitty_graphics
+            && let Some(body) = &entry.hydrated
+        {
+            for img in &body.images {
+                if let (Some(png), Some(dims)) = (&img.png_bytes, img.dims) {
+                    let cell_size = calculate_image_cell_size(
+                        dims,
+                        width.min(u16::MAX as usize) as u16,
+                        Some(24),
+                        ctx.cell_dims,
+                        true,
+                    );
+                    let local_start_row = rows.len();
+                    images.push(RenderedImagePlacement {
+                        image_id: img.image_id,
+                        generation: img.generation,
+                        local_start_row,
+                        cell_size,
+                        dims,
+                        png_bytes: Arc::clone(png),
+                    });
+                    for _ in 0..usize::from(cell_size.rows.max(1)) {
+                        rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::HardNewline));
+                    }
+                }
+            }
+        }
+        if !rows.is_empty() {
+            rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::BlockBoundary));
+        }
+        return (rows, images, 0);
+    }
 
     let Some(body) = &entry.hydrated else {
         let label = format!("⋯ [{} dehydrated, {} bytes]", entry.id, entry.raw_bytes);
@@ -41,50 +317,127 @@ pub(super) fn render_doc_entry(
             vec![StyledSpan::new(label, theme.fg(ThemeToken::Dim))],
             RowBreakKind::BlockBoundary,
         ));
-        return (rows, images);
+        return (rows, images, 0);
     };
+
+    let effective_expanded = ctx.tools_expanded || ctx.local_expanded;
 
     match &entry.kind {
         EntryKind::User => {
             let bg = theme.color(ThemeToken::UserMessageBg);
-            let fg_style = theme.fg(ThemeToken::UserMessageText).bg(bg);
-            let opts = WrapOptions {
-                first_prefix: vec![(
-                    StyledSpan::new("› ", theme.fg(ThemeToken::Accent).bg(bg).bold()),
-                    CopySpanKind::Decoration,
-                )],
-                continuation_prefix: vec![(
-                    StyledSpan::new("  ", fg_style),
-                    CopySpanKind::Decoration,
-                )],
-                final_break: RowBreakKind::BlockBoundary,
-                preserve_whitespace: false,
+            let md_opts = MarkdownOptions {
+                base_style: theme.fg(ThemeToken::UserMessageText).bg(bg),
+                ..MarkdownOptions::default()
             };
+            let hooks = NoopMarkdownHooks;
             let text = join_text_blocks(&body.blocks);
-            rows.extend(wrap_spans(&[WrapInputSpan::content(text, fg_style)], width, &opts));
+            let mut body_rows = render_markdown_padded(&text, width, theme, &md_opts, &hooks, OUTPUT_PAD, Some(bg));
+            if body_rows.is_empty() {
+                let mut empty_row = StyledRow::decoration(Vec::new(), RowBreakKind::HardNewline);
+                pad_row_full_bg(&mut empty_row, width, bg);
+                body_rows.push(empty_row);
+            }
+            rows.push(full_bg_blank_row(width, bg));
+            rows.extend(body_rows);
+            rows.push(full_bg_blank_row(width, bg));
+            if let Some(ts) = format_beijing_timestamp(&entry.timestamp) {
+                rows.push(StyledRow::decoration(
+                    vec![StyledSpan::new(format!(" {ts}"), theme.fg(ThemeToken::Dim))],
+                    RowBreakKind::BlockBoundary,
+                ));
+            }
         }
         EntryKind::Assistant => {
+            let has_text = body.blocks.iter().any(|b| b.block_kind != "thinking" && !b.text.is_empty());
+            let has_thinking = body.blocks.iter().any(|b| b.block_kind == "thinking" && !b.text.is_empty());
+            let has_stop_notice = matches!(
+                body.stop_reason.as_deref(),
+                Some("length" | "aborted" | "error")
+            );
+            if !has_text
+                && !has_thinking
+                && body.child_tools.is_empty()
+                && body.images.is_empty()
+                && body.fetched_body.as_deref().is_none_or(str::is_empty)
+                && !has_stop_notice
+            {
+                return (rows, images, 0);
+            }
+
             let md_opts = MarkdownOptions::default();
+            let inner_w = width.saturating_sub(OUTPUT_PAD * 2).max(1);
+            let mut sep_emitted = false;
+            let mut prev_was_thinking = false;
             for block in &body.blocks {
                 if block.block_kind == "thinking" {
                     let card = ThinkingBlockCard::new(&block.text, None);
-                    rows.extend(card.render_rows(width, theme, ctx.thinking_mode));
+                    let t_opts = ThinkingRenderOptions {
+                        peek_lines: ctx.thinking_peek_lines,
+                        show_rail: ctx.thinking_rail,
+                        is_streaming: entry.is_live,
+                        peek_scroll_top: ctx.thinking_peek_scroll_top,
+                        color_cap: ctx.color_cap,
+                    };
+                    let (t_rows, total_body) = card.render_rows_with_options(width, theme, ctx.thinking_mode, t_opts);
+                    thinking_body_rows = thinking_body_rows.max(total_body);
+                    if !t_rows.is_empty() {
+                        rows.extend(t_rows);
+                        prev_was_thinking = true;
+                    }
                 } else if !block.text.is_empty() {
+                    if ctx.separator_before && !sep_emitted {
+                        sep_emitted = true;
+                        rows.push(StyledRow::decoration(
+                            vec![StyledSpan::new("─".repeat(width), theme.fg(ThemeToken::Dim))],
+                            RowBreakKind::HardNewline,
+                        ));
+                    } else if prev_was_thinking {
+                        rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::HardNewline));
+                    }
+                    prev_was_thinking = false;
                     let hooks = VisualMarkdownHooks::enabled().with_streaming(entry.is_live);
-                    if entry.is_live {
+                    let mut md_rows = if entry.is_live {
                         let key = (entry.id.clone(), block.part_id.clone());
                         if streaming_md_key.as_ref() != Some(&key) {
                             streaming_md.invalidate();
                             *streaming_md_key = Some(key);
                         }
-                        rows.extend(streaming_md.render(&block.text, width, theme, &hooks, false));
+                        streaming_md.render(&block.text, inner_w, theme, &hooks, false)
                     } else {
-                        rows.extend(render_markdown(&block.text, width, theme, &md_opts, &hooks));
+                        render_markdown(&block.text, inner_w, theme, &md_opts, &hooks)
+                    };
+                    for row in &mut md_rows {
+                        pad_row_left(row, OUTPUT_PAD, None);
                     }
+                    rows.extend(md_rows);
+                }
+            }
+            if has_stop_notice {
+                let notice = match body.stop_reason.as_deref() {
+                    Some("length") => "Response was truncated before completion.".to_string(),
+                    Some("aborted") => body
+                        .error_message
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "Operation aborted".to_string()),
+                    Some("error") => {
+                        let msg = body.error_message.as_deref().unwrap_or("Unknown error");
+                        format!("Error: {msg}")
+                    }
+                    _ => String::new(),
+                };
+                if !notice.is_empty() {
+                    if !rows.is_empty() {
+                        rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::HardNewline));
+                    }
+                    rows.push(StyledRow::decoration(
+                        vec![StyledSpan::new(format!(" {notice}"), theme.fg(ThemeToken::Error))],
+                        RowBreakKind::BlockBoundary,
+                    ));
                 }
             }
             if !body.child_tools.is_empty() {
-                rows.extend(render_tool_tree(&body.child_tools, width, theme, ctx.tools_expanded));
+                rows.extend(render_tool_tree(&body.child_tools, width, theme, effective_expanded, ctx.color_cap));
             }
         }
         EntryKind::ToolCall | EntryKind::ToolResult => {
@@ -93,45 +446,103 @@ pub(super) fn render_doc_entry(
                 flat.push(card.clone());
             }
             flat.extend(body.child_tools.iter().cloned());
-            rows.extend(render_tool_tree(&flat, width, theme, ctx.tools_expanded));
+            rows.extend(render_tool_tree(&flat, width, theme, effective_expanded, ctx.color_cap));
         }
         EntryKind::Bash => {
             if let Some(card) = &body.bash_card {
                 let mut view_card = card.clone();
-                if ctx.tools_expanded {
+                if effective_expanded {
                     view_card.expanded = true;
                 }
                 rows.extend(view_card.render_rows(width, theme));
             }
         }
         EntryKind::Compaction | EntryKind::BranchSummary => {
-            let title = if entry.kind == EntryKind::Compaction {
-                "── Compaction Summary ──"
+            let is_compaction = entry.kind == EntryKind::Compaction;
+            let tag = if is_compaction { "[compaction]" } else { "[branch]" };
+            let tokens_before = body
+                .custom_payload
+                .as_ref()
+                .and_then(|v| v.get("tokensBefore"))
+                .and_then(Value::as_u64);
+            let summary_line = if is_compaction {
+                match tokens_before {
+                    Some(tok) => format!("Compacted · estimated context: {tok} tokens (Ctrl+O to expand)"),
+                    None => "Compacted summary (Ctrl+O to expand)".to_string(),
+                }
             } else {
-                "── Branch Summary ──"
+                "Branch summary (Ctrl+O to expand)".to_string()
             };
             rows.push(StyledRow::decoration(
-                vec![StyledSpan::new(title, theme.fg(ThemeToken::CustomMessageLabel).bold())],
+                vec![
+                    StyledSpan::new(format!(" {tag} "), theme.fg(ThemeToken::CustomMessageLabel).bold()),
+                    StyledSpan::new(summary_line, theme.fg(ThemeToken::Muted)),
+                ],
                 RowBreakKind::HardNewline,
             ));
-            let muted = theme.fg(ThemeToken::Muted);
-            let opts = WrapOptions {
-                first_prefix: vec![(StyledSpan::new("  ", muted), CopySpanKind::Decoration)],
-                continuation_prefix: vec![(StyledSpan::new("  ", muted), CopySpanKind::Decoration)],
-                final_break: RowBreakKind::BlockBoundary,
-                preserve_whitespace: false,
+            if effective_expanded {
+                let text = join_text_blocks(&body.blocks);
+                if !text.is_empty() {
+                    let md_opts = MarkdownOptions::default();
+                    let hooks = NoopMarkdownHooks;
+                    rows.extend(render_markdown_padded(&text, width, theme, &md_opts, &hooks, OUTPUT_PAD, None));
+                }
+            }
+        }
+        EntryKind::Custom(label) if label == "metis-pi:interaction-summary:v1" || label == "metis-turn-summary" => {
+            rows.extend(render_turn_summary_rows(body.custom_payload.as_ref(), &entry.timestamp, theme));
+        }
+        EntryKind::Custom(label) if label == "context-prune-summary" => {
+            let details = body.custom_payload.as_ref().and_then(|v| v.get("details"));
+            let summary = details
+                .and_then(|d| d.get("summaryLine"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| "Pruned turn summary (Ctrl+O to expand)".to_string());
+            rows.push(StyledRow::decoration(
+                vec![
+                    StyledSpan::new(" [pruner] ", theme.fg(ThemeToken::Accent).bold()),
+                    StyledSpan::new(summary, theme.fg(ThemeToken::Muted)),
+                ],
+                RowBreakKind::HardNewline,
+            ));
+            if effective_expanded {
+                let text = body
+                    .fetched_body
+                    .clone()
+                    .unwrap_or_else(|| join_text_blocks(&body.blocks));
+                if !text.is_empty() {
+                    let md_opts = MarkdownOptions::default();
+                    let hooks = NoopMarkdownHooks;
+                    rows.extend(render_markdown_padded(&text, width, theme, &md_opts, &hooks, OUTPUT_PAD, None));
+                }
+            }
+        }
+        EntryKind::Custom(label) if label == "goal-judge-summary" => {
+            let details = body.custom_payload.as_ref().and_then(|v| v.get("details"));
+            let verdict = details.and_then(|d| d.get("verdict")).and_then(Value::as_str).unwrap_or("");
+            let tok = match verdict {
+                "pass" | "passed" | "completed" => ThemeToken::Success,
+                "fail" | "failed" | "blocked" => ThemeToken::Error,
+                _ => ThemeToken::Accent,
             };
-            let text = join_text_blocks(&body.blocks);
-            rows.extend(wrap_spans(&[WrapInputSpan::content(text, muted)], width, &opts));
+            let title = details
+                .and_then(|d| d.get("summaryLine"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| format!(" ▸ {s} (click to inspect)"))
+                .unwrap_or_else(|| " ▸ Goal Judge Summary (click to inspect)".to_string());
+            rows.push(StyledRow::decoration(
+                vec![StyledSpan::new(title, theme.fg(tok).bold())],
+                RowBreakKind::BlockBoundary,
+            ));
         }
         EntryKind::Custom(label) => {
-            let (header_text, header_tok) = if label == "goal-judge-summary" {
-                ("▸ Goal Judge Summary (click to inspect)".to_string(), ThemeToken::Accent)
-            } else {
-                (format!("[{label}]"), ThemeToken::CustomMessageLabel)
-            };
             rows.push(StyledRow::decoration(
-                vec![StyledSpan::new(header_text, theme.fg(header_tok).bold())],
+                vec![StyledSpan::new(
+                    format!(" [{label}]"),
+                    theme.fg(ThemeToken::CustomMessageLabel).bold(),
+                )],
                 RowBreakKind::HardNewline,
             ));
             let text = body
@@ -139,21 +550,16 @@ pub(super) fn render_doc_entry(
                 .clone()
                 .unwrap_or_else(|| join_text_blocks(&body.blocks));
             if !text.is_empty() {
-                rows.extend(wrap_spans(
-                    &[WrapInputSpan::content(text, theme.fg(ThemeToken::CustomMessageText))],
-                    width,
-                    &WrapOptions {
-                        final_break: RowBreakKind::BlockBoundary,
-                        ..WrapOptions::default()
-                    },
-                ));
+                let md_opts = MarkdownOptions::default();
+                let hooks = NoopMarkdownHooks;
+                rows.extend(render_markdown_padded(&text, width, theme, &md_opts, &hooks, OUTPUT_PAD, None));
             }
         }
         EntryKind::Notice => {
             let warn = theme.fg(ThemeToken::Warning);
             let opts = WrapOptions {
-                first_prefix: vec![(StyledSpan::new("! ", warn.bold()), CopySpanKind::Decoration)],
-                continuation_prefix: vec![(StyledSpan::new("  ", warn), CopySpanKind::Decoration)],
+                first_prefix: vec![(StyledSpan::new(" ! ", warn.bold()), CopySpanKind::Decoration)],
+                continuation_prefix: vec![(StyledSpan::new("   ", warn), CopySpanKind::Decoration)],
                 final_break: RowBreakKind::BlockBoundary,
                 preserve_whitespace: false,
             };
@@ -212,8 +618,10 @@ pub(super) fn render_doc_entry(
         }
     }
 
-    rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::BlockBoundary));
-    (rows, images)
+    if !rows.is_empty() {
+        rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::BlockBoundary));
+    }
+    (rows, images, thinking_body_rows)
 }
 
 fn render_tool_tree(
@@ -221,6 +629,7 @@ fn render_tool_tree(
     width: usize,
     theme: &Theme,
     expanded: bool,
+    color_cap: ColorCapability,
 ) -> Vec<StyledRow> {
     if cards.is_empty() {
         return Vec::new();
@@ -229,7 +638,7 @@ fn render_tool_tree(
     let trees = CodemodeTreeCard::from_flat_calls(compact);
     let mut rows = Vec::new();
     for tree in trees {
-        rows.extend(tree.render_rows(width, theme, expanded, ColorCapability::TrueColor));
+        rows.extend(tree.render_rows(width, theme, expanded, color_cap));
     }
     rows
 }
@@ -260,14 +669,23 @@ pub(super) fn estimate_rows_bytes(rows: &[StyledRow]) -> usize {
             }
         }
         total += row.copy_spans.capacity() * std::mem::size_of::<CopySpan>();
-        for cs in &row.copy_spans {
-            match &cs.kind {
-                CopySpanKind::LogicalRange { text, .. }
-                | CopySpanKind::Literal(text)
-                | CopySpanKind::Separator(text) => total += text.capacity(),
-                CopySpanKind::Decoration => {}
-            }
-        }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beijing_timestamp_converts_utc_iso_to_utc_plus_8() {
+        assert_eq!(
+            format_beijing_timestamp("2026-12-06T06:00:01.000Z").as_deref(),
+            Some("2026-12-06 14:00:01")
+        );
+        assert_eq!(
+            format_beijing_timestamp("2026-12-06T18:30:05.000Z").as_deref(),
+            Some("2026-12-07 02:30:05")
+        );
+    }
 }

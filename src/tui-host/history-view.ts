@@ -424,7 +424,9 @@ export class HistoryViewService {
 		this.maxWalkSteps = options.maxWalkSteps ?? DEFAULT_MAX_WALK_STEPS;
 		this.maxInlineEntryBytes = options.maxInlineEntryBytes ?? DEFAULT_MAX_INLINE_ENTRY_BYTES;
 		this.maxPreviewChars = options.maxPreviewChars ?? DEFAULT_MAX_PREVIEW_CHARS;
-		this.isVisibleCustomType = options.isVisibleCustomType ?? (() => false);
+		this.isVisibleCustomType =
+			options.isVisibleCustomType ??
+			((ct) => ct === "metis-pi:interaction-summary:v1" || ct === "metis-turn-summary");
 		this.getHighWaterSeq = options.getHighWaterSeq ?? (() => 0);
 		this.getActiveRunIds = options.getActiveRunIds ?? (() => []);
 	}

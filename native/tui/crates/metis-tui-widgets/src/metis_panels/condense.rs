@@ -4,10 +4,10 @@ use metis_tui_render::{
 };
 use serde_json::{Map, Value, json};
 
-use crate::input::{KeyCode, KeyEvent};
+use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind};
 use crate::ui::{
-    SelectorOutcome, centered_rect, draw_panel_box, format_tokens_compact, paint_clipped,
-    paint_selectable_row, scroll_window, wrap_step,
+    HitTarget, SelectorOutcome, centered_rect, draw_panel_box, format_tokens_compact, hit_test,
+    paint_clipped, paint_selectable_row, scroll_window, wrap_step,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,11 +52,12 @@ pub struct CondenseFormModal {
     pub selected: usize,
     pub scroll: usize,
     pub dirty: bool,
+    row_targets: Vec<HitTarget<usize>>,
 }
 
 impl CondenseFormModal {
     pub fn new(fields: Vec<CondenseField>) -> Self {
-        Self { fields, selected: 0, scroll: 0, dirty: false }
+        Self { fields, selected: 0, scroll: 0, dirty: false, row_targets: Vec::new() }
     }
 
     pub fn modal_rect(&self, area: Rect) -> Rect {
@@ -189,7 +190,38 @@ impl CondenseFormModal {
         SelectorOutcome::Ignored
     }
 
+    pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<CondenseFormAction> {
+        if self.fields.is_empty() {
+            return SelectorOutcome::Ignored;
+        }
+        match event.kind {
+            MouseKind::WheelUp => {
+                self.selected = self.selected.saturating_sub(1);
+                return SelectorOutcome::Handled;
+            }
+            MouseKind::WheelDown => {
+                self.selected = (self.selected + 1).min(self.fields.len().saturating_sub(1));
+                return SelectorOutcome::Handled;
+            }
+            MouseKind::Click if event.is_plain_left() => {
+                if let Some(&idx) = hit_test(&self.row_targets, event.x, event.y) {
+                    self.selected = idx;
+                    if let Some(f) = self.fields.get_mut(idx)
+                        && !f.options.is_empty()
+                    {
+                        f.selected = wrap_step(f.selected, f.options.len(), 1);
+                        self.dirty = true;
+                    }
+                    return SelectorOutcome::Handled;
+                }
+            }
+            _ => {}
+        }
+        SelectorOutcome::Ignored
+    }
+
     pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
+        self.row_targets.clear();
         let modal = self.modal_rect(area);
         let badge = if self.dirty { "modified · Ctrl+S save" } else { "Ctrl+S save · Ctrl+R reset" };
         let inner = draw_panel_box(buf, modal, "Context Pruner (/pruner)", Some(badge), theme);
@@ -209,14 +241,16 @@ impl CondenseFormModal {
             };
             let y = inner.y + dy as u16;
             let line = format!("{:<24}  <{}>", f.label, f.current_label());
+            let row_rect = Rect::new(inner.x, y, inner.width, 1);
             paint_selectable_row(
                 buf,
-                Rect::new(inner.x, y, inner.width, 1),
+                row_rect,
                 &line,
                 idx == self.selected,
                 text_s,
                 sel_bg,
             );
+            self.row_targets.push(HitTarget::new(row_rect, idx));
         }
         if inner.height >= 2
             && let Some(f) = self.fields.get(self.selected)

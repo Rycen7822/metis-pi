@@ -28,11 +28,16 @@ pub use hydrate::{handle_control_response, handle_tree_children};
 
 #[derive(Debug, Clone)]
 pub enum PendingControlOp {
-    ModelsList(u64),
+    ModelsList { sel_gen: u64, prefill: Option<String> },
     ModelCycle,
-    ModelSet,
+    ModelSet {
+        prev_provider: Option<String>,
+        prev_model_id: Option<String>,
+    },
     ThinkingCycle,
-    ThinkingSet,
+    ThinkingSet {
+        prev_level: Option<String>,
+    },
     ScopedModelsGet(u64),
     ScopedModelsSet,
     SessionList { scope: ResumeScope, generation: u64 },
@@ -46,6 +51,9 @@ pub enum PendingControlOp {
     TrustSet,
     SessionStats,
     Bash { entry_id: String },
+    Export,
+    TreeNavigate,
+    ClearQueue,
     Notice(&'static str),
 }
 
@@ -93,6 +101,8 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
                 && !model_id.trim().is_empty()
             {
                 apply_model_selection(app, provider.trim().to_string(), model_id.trim().to_string(), false)
+            } else if !arg.is_empty() {
+                open_model_selector_with_query(app, Some(arg.to_string()))
             } else {
                 open_model_selector(app)
             }
@@ -165,8 +175,11 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
         }
         "/name" => {
             if arg.is_empty() {
-                app.store
-                    .push_notification(NotifyLevel::Warning, "Usage: /name <session name>");
+                let msg = match app.store.footer_snapshot.session_name.as_deref().filter(|s| !s.is_empty()) {
+                    Some(name) => format!("Session name: {name}"),
+                    None => "Session has no name. Usage: /name <session name>".to_string(),
+                };
+                app.store.push_notification(NotifyLevel::Info, msg);
                 Vec::new()
             } else {
                 app.store.set_session_name(Some(arg.to_string()));
@@ -181,8 +194,61 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
             }
         }
         "/copy" => copy_selection_or_latest_assistant(app),
+        "/share" => {
+            send_control_op(
+                app,
+                "share",
+                Message::SessionExportHtml(SessionOpPayload { params: json!({}) }),
+                PendingControlOp::Export,
+            )
+        }
+        "/bug" => {
+            let info = format!(
+                "metis {} (pi {})\nReport issues: https://github.com/rycen7822/metis-pi/issues",
+                env!("CARGO_PKG_VERSION"),
+                app.store.header.pi_version
+            );
+            app.store.push_notification(NotifyLevel::Info, info.clone());
+            vec![AppCommand::CopyToClipboard(info)]
+        }
+        "/debug" => {
+            let sid = app
+                .store
+                .doc
+                .snapshot()
+                .map(|s| s.session_id.as_str())
+                .unwrap_or("none");
+            let model = app
+                .store
+                .footer_snapshot
+                .model_id
+                .as_deref()
+                .unwrap_or("none");
+            let thinking = app
+                .store
+                .footer_snapshot
+                .thinking_level
+                .as_deref()
+                .unwrap_or("off");
+            let msg = format!(
+                "metis {} (pi {})\nconn: {:?} · session: {}\nmodel: {} · thinking: {}\nentries: {} · cache: {} KiB · viewport: {}x{}",
+                env!("CARGO_PKG_VERSION"),
+                app.store.header.pi_version,
+                app.store.connection,
+                sid,
+                model,
+                thinking,
+                app.store.doc.len(),
+                app.store.doc.cached_bytes() / 1024,
+                app.last_geometry.screen.width,
+                app.last_geometry.screen.height,
+            );
+            app.store.push_notification(NotifyLevel::Info, msg);
+            Vec::new()
+        }
         "/export" => {
-            let path = (!arg.is_empty()).then(|| arg.to_string());
+            let clean = strip_quotes(arg);
+            let path = (!clean.is_empty()).then(|| clean.to_string());
             let is_jsonl = path.as_deref().is_some_and(|p| p.ends_with(".jsonl"));
             let params = path.map_or_else(|| json!({}), |p| json!({ "path": p }));
             let msg = if is_jsonl {
@@ -190,10 +256,11 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
             } else {
                 Message::SessionExportHtml(SessionOpPayload { params })
             };
-            send_control_op(app, "export", msg, PendingControlOp::Notice("Session exported"))
+            send_control_op(app, "export", msg, PendingControlOp::Export)
         }
         "/import" => {
-            if arg.is_empty() {
+            let clean = strip_quotes(arg);
+            if clean.is_empty() {
                 app.store
                     .push_notification(NotifyLevel::Warning, "Usage: /import <path.jsonl>");
                 Vec::new()
@@ -202,7 +269,7 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
                     app,
                     "import",
                     Message::SessionImportJsonl(SessionOpPayload {
-                        params: json!({ "path": arg }),
+                        params: json!({ "path": clean }),
                     }),
                     PendingControlOp::Notice("Session imported"),
                 )
@@ -215,6 +282,10 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
 }
 
 pub fn open_model_selector(app: &mut AppState) -> Vec<AppCommand> {
+    open_model_selector_with_query(app, None)
+}
+
+pub fn open_model_selector_with_query(app: &mut AppState, prefill: Option<String>) -> Vec<AppCommand> {
     let mut initial = Vec::new();
     if let Some(model_id) = app.store.footer_snapshot.model_id.clone() {
         initial.push(ModelChoice {
@@ -238,13 +309,28 @@ pub fn open_model_selector(app: &mut AppState) -> Vec<AppCommand> {
             is_current: true,
         });
     }
-    let sel_gen = app.modals.open_selector(ActiveSelector::Model(ModelSelector::new(initial)));
+    let mut selector = ModelSelector::new(initial);
+    if let Some(q) = prefill.as_deref() {
+        selector.set_query(q);
+    }
+    let sel_gen = app.modals.open_selector(ActiveSelector::Model(selector));
     send_control_op(
         app,
         "models",
         Message::ModelsList(SessionOpPayload { params: json!({}) }),
-        PendingControlOp::ModelsList(sel_gen),
+        PendingControlOp::ModelsList { sel_gen, prefill },
     )
+}
+
+fn strip_quotes(raw: &str) -> &str {
+    let t = raw.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        t[1..t.len() - 1].trim()
+    } else {
+        t
+    }
 }
 
 pub fn cycle_model(app: &mut AppState, direction: CycleDirection) -> Vec<AppCommand> {
@@ -554,6 +640,13 @@ pub fn run_bash_command(
         );
         return Vec::new();
     }
+    if app.active_bash_entry_id.is_some() {
+        app.store.push_notification(
+            NotifyLevel::Warning,
+            "A bash command is already running (press Esc to abort)",
+        );
+        return Vec::new();
+    }
     let req_id = app.next_req_id("bash");
     let entry_id = format!("bash-{req_id}");
     app.store
@@ -626,7 +719,7 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
                     Message::SessionNavigateTree(SessionOpPayload {
                         params: json!({ "targetId": entry_id, "summarize": summarize }),
                     }),
-                    PendingControlOp::Notice("Navigated session tree"),
+                    PendingControlOp::TreeNavigate,
                 ));
             }
             SelectorOutcome::Action(TreeSelectorAction::SetLabel { entry_id, label }) => {
@@ -861,6 +954,55 @@ pub fn handle_selector_mouse(app: &mut AppState, event: MouseEvent) -> Vec<AppCo
             }
             SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
         },
+        ActiveSelector::ScopedModels(s) => match s.handle_mouse(event) {
+            SelectorOutcome::Closed => keep = false,
+            SelectorOutcome::Action(ScopedModelsAction::Save { models }) => {
+                keep = false;
+                cmds.extend(send_control_op(
+                    app,
+                    "scopedset",
+                    Message::ScopedModelsSet(ScopedModelsSetPayload { models }),
+                    PendingControlOp::ScopedModelsSet,
+                ));
+            }
+            SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
+        },
+        ActiveSelector::Tree(t) => {
+            let max_idx = t.visible_indices().len().saturating_sub(1);
+            match event.kind {
+                metis_tui_widgets::MouseKind::WheelUp => t.selected = t.selected.saturating_sub(3),
+                metis_tui_widgets::MouseKind::WheelDown => {
+                    t.selected = (t.selected + 3).min(max_idx);
+                }
+                _ => {}
+            }
+        }
+        ActiveSelector::Resume(r) => match event.kind {
+            metis_tui_widgets::MouseKind::WheelUp => r.selected = r.selected.saturating_sub(3),
+            metis_tui_widgets::MouseKind::WheelDown => {
+                r.selected = r.selected.saturating_add(3);
+            }
+            _ => {}
+        },
+        ActiveSelector::Settings(s) => match event.kind {
+            metis_tui_widgets::MouseKind::WheelUp => s.selected = s.selected.saturating_sub(1),
+            metis_tui_widgets::MouseKind::WheelDown => {
+                s.selected = s.selected.saturating_add(1);
+            }
+            _ => {}
+        },
+        ActiveSelector::Hotkeys(h) => match event.kind {
+            metis_tui_widgets::MouseKind::WheelUp => h.scroll = h.scroll.saturating_sub(3),
+            metis_tui_widgets::MouseKind::WheelDown => h.scroll = h.scroll.saturating_add(3),
+            _ => {}
+        },
+        ActiveSelector::Changelog { lines, scroll, .. } => match event.kind {
+            metis_tui_widgets::MouseKind::WheelUp => *scroll = scroll.saturating_sub(3),
+            metis_tui_widgets::MouseKind::WheelDown => {
+                *scroll = (*scroll + 3).min(lines.len().saturating_sub(1));
+            }
+            _ => {}
+        },
         _ => {}
     }
 
@@ -950,6 +1092,8 @@ fn apply_model_selection(
     model_id: String,
     persist: bool,
 ) -> Vec<AppCommand> {
+    let prev_provider = app.store.footer_snapshot.provider.clone();
+    let prev_model_id = app.store.footer_snapshot.model_id.clone();
     app.store
         .set_model_info(Some(provider.clone()), Some(model_id.clone()), None, false);
     send_control_op(
@@ -960,17 +1104,21 @@ fn apply_model_selection(
             model_id,
             persist,
         }),
-        PendingControlOp::ModelSet,
+        PendingControlOp::ModelSet {
+            prev_provider,
+            prev_model_id,
+        },
     )
 }
 
 fn send_thinking_set(app: &mut AppState, level: String, persist: bool) -> Vec<AppCommand> {
+    let prev_level = app.store.footer_snapshot.thinking_level.clone();
     app.store.set_thinking_level(Some(level.clone()));
     send_control_op(
         app,
         "tset",
         Message::ThinkingSet(ThinkingSetPayload { level, persist }),
-        PendingControlOp::ThinkingSet,
+        PendingControlOp::ThinkingSet { prev_level },
     )
 }
 
@@ -1202,6 +1350,35 @@ fn apply_local_setting(app: &mut AppState, id: &str, value: &Value) {
         "showImages" => {
             if let Some(b) = value.as_bool() {
                 app.store.doc.set_show_images(b);
+            }
+        }
+        "hideThinkingBlock" => {
+            if let Some(b) = value.as_bool() {
+                app.store.thinking_mode = if b {
+                    ThinkingDisplayMode::Hidden
+                } else {
+                    ThinkingDisplayMode::Expanded
+                };
+            }
+        }
+        "fullscreenCopyOnSelect" => {
+            if let Some(b) = value.as_bool() {
+                app.copy_on_select = b;
+            }
+        }
+        "showHardwareCursor" => {
+            if let Some(b) = value.as_bool() {
+                app.show_hardware_cursor = b;
+            }
+        }
+        "autocompleteMaxVisible" => {
+            if let Some(n) = value.as_u64() {
+                app.layout_cfg.autocomplete_max_visible = (n as usize).clamp(3, 20);
+            }
+        }
+        "doubleEscapeAction" => {
+            if let Some(s) = value.as_str() {
+                app.double_escape_action = s.to_string();
             }
         }
         _ => {}

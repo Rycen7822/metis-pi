@@ -360,6 +360,10 @@ export class NativeAuthController {
 		if (direct) return direct;
 		const lower = query.trim().toLowerCase();
 		const providers = runtime.getProviders?.() ?? [];
-		return providers.find((p) => p.id.toLowerCase() === lower || p.name.toLowerCase() === lower);
+		return (
+			providers.find((p) => p.id.toLowerCase() === lower || p.name.toLowerCase() === lower) ??
+			providers.find((p) => p.id.toLowerCase().startsWith(lower) || p.name.toLowerCase().startsWith(lower)) ??
+			providers.find((p) => p.id.toLowerCase().includes(lower) || p.name.toLowerCase().includes(lower))
+		);
 	}
 }

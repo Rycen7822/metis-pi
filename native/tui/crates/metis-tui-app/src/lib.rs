@@ -1,4 +1,5 @@
 pub mod app;
+pub mod appearance_config;
 pub mod backend;
 pub mod cli;
 pub mod commands;

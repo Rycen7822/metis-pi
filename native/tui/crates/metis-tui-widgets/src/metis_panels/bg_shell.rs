@@ -71,25 +71,46 @@ impl BackgroundShellWidget {
         Some(0)
     }
 
-    /// Handle `alt+w` (toggle fold), `alt+q` (prev), `alt+e` (next), `alt+r` (close).
-    pub fn handle_key(&mut self, key: KeyEvent) -> Option<BgShellAction> {
+    pub fn trigger_toggle(&mut self) -> Option<BgShellAction> {
         if self.sessions.is_empty() {
             return None;
         }
-        if key.is_alt('w') {
-            self.folded = !self.folded;
-            return Some(BgShellAction::ToggledFold(self.folded));
+        self.folded = !self.folded;
+        Some(BgShellAction::ToggledFold(self.folded))
+    }
+
+    pub fn trigger_step(&mut self, delta: isize) -> Option<BgShellAction> {
+        if self.sessions.is_empty() {
+            return None;
         }
-        if key.is_alt('q') || key.is_alt('e') {
-            let idx = self.resolve_active_index()?;
-            let next = wrap_step(idx, self.sessions.len(), if key.is_alt('q') { -1 } else { 1 });
-            let id = self.sessions[next].id;
-            self.active_session_id = Some(id);
-            return Some(BgShellAction::SelectedSession(id));
+        let idx = self.resolve_active_index()?;
+        let next = wrap_step(idx, self.sessions.len(), delta);
+        let id = self.sessions[next].id;
+        self.active_session_id = Some(id);
+        Some(BgShellAction::SelectedSession(id))
+    }
+
+    pub fn trigger_close(&mut self) -> Option<BgShellAction> {
+        if self.sessions.is_empty() {
+            return None;
+        }
+        let idx = self.resolve_active_index()?;
+        Some(BgShellAction::CloseSession(self.sessions[idx].id))
+    }
+
+    /// Handle `alt+w` (toggle fold), `alt+q` (prev), `alt+e` (next), `alt+r` (close).
+    pub fn handle_key(&mut self, key: KeyEvent) -> Option<BgShellAction> {
+        if key.is_alt('w') {
+            return self.trigger_toggle();
+        }
+        if key.is_alt('q') {
+            return self.trigger_step(-1);
+        }
+        if key.is_alt('e') {
+            return self.trigger_step(1);
         }
         if key.is_alt('r') {
-            let idx = self.resolve_active_index()?;
-            return Some(BgShellAction::CloseSession(self.sessions[idx].id));
+            return self.trigger_close();
         }
         None
     }

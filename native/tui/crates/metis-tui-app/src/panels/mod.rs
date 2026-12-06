@@ -479,7 +479,9 @@ pub fn handle_metis_overlay_mouse(app: &mut AppState, event: MouseEvent) -> Vec<
             MouseKind::WheelDown => ov.scroll_y = ov.scroll_y.saturating_add(3),
             _ => {}
         },
-        ActiveMetisPanel::CondenseForm { .. } => {}
+        ActiveMetisPanel::CondenseForm { form, .. } => {
+            let _ = form.handle_mouse(event);
+        }
     }
 
     if keep {

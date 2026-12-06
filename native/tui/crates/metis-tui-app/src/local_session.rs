@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use metis_session_idx::{
     NO_IDX, OVERSIZED_LINE_BYTES, Record64, SessionIndex, TreeWindowItem, build_index,
-    cache_path_for_session, is_chat_visible_record, trim_incomplete_utf8_tail,
+    cache_path_for_session, format::ETYPE_CUSTOM, is_chat_visible_record,
+    trim_incomplete_utf8_tail,
 };
 use metis_tui_protocol::{
     BodyPartRequestPayload, BodyPartResultPayload, BodyRef, DEFAULT_MAX_PAGE_BYTES,
@@ -197,9 +198,15 @@ fn flag_takes_value(flag: &str) -> bool {
     matches!(
         flag,
         "-e" | "--extension"
+            | "-n"
+            | "--name"
+            | "-t"
+            | "-xt"
             | "--skill"
             | "--theme"
+            | "--use-theme"
             | "--model"
+            | "--models"
             | "--provider"
             | "--thinking"
             | "--api-key"
@@ -211,6 +218,7 @@ fn flag_takes_value(flag: &str) -> bool {
             | "--append-system-prompt"
             | "--prompt-template"
             | "--mode"
+            | "--tui-mode"
     )
 }
 
@@ -408,6 +416,58 @@ pub fn build_wake_passthrough_args(
     out
 }
 
+fn apply_cli_chrome_overrides(args: &[OsString], out: &mut LocalChromeDefaults) {
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(tok) = args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if tok == "--" {
+            break;
+        }
+        if tok == "--provider" {
+            if let Some(val) = args.get(i + 1).and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()) {
+                out.provider = Some(val.trim().to_string());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = tok.strip_prefix("--provider=").filter(|s| !s.trim().is_empty()) {
+            out.provider = Some(val.trim().to_string());
+        } else if tok == "--model" {
+            if let Some(val) = args.get(i + 1).and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()) {
+                apply_model_override(val.trim(), out);
+            }
+            i += 2;
+            continue;
+        } else if let Some(val) = tok.strip_prefix("--model=").filter(|s| !s.trim().is_empty()) {
+            apply_model_override(val.trim(), out);
+        } else if matches!(tok, "--thinking" | "-t" | "-xt") {
+            if let Some(val) = args.get(i + 1).and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()) {
+                out.thinking_level = Some(val.trim().to_string());
+            }
+            i += 2;
+            continue;
+        } else if let Some(val) = tok.strip_prefix("--thinking=").filter(|s| !s.trim().is_empty()) {
+            out.thinking_level = Some(val.trim().to_string());
+        }
+        i += 1;
+    }
+}
+
+fn apply_model_override(raw: &str, out: &mut LocalChromeDefaults) {
+    if let Some((prov, mid)) = raw.split_once('/')
+        && !prov.is_empty()
+        && !mid.is_empty()
+    {
+        out.provider = Some(prov.to_string());
+        out.model_id = Some(mid.to_string());
+    } else {
+        out.model_id = Some(raw.to_string());
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct LocalChromeDefaults {
     pub provider: Option<String>,
@@ -434,6 +494,7 @@ pub fn read_local_chrome_defaults(
             .and_then(Value::as_str)
             .map(String::from);
     }
+    apply_cli_chrome_overrides(passthrough_args, &mut out);
     if let (Some(prov), Some(mid)) = (&out.provider, &out.model_id)
         && let Ok(raw) = fs::read_to_string(agent_dir.join("models.json"))
         && let Ok(val) = serde_json::from_str::<Value>(&raw)
@@ -818,7 +879,8 @@ impl LocalSessionReader {
         while cursor >= 0 && items_rev.len() < max_items {
             let pos = cursor as usize;
             let (_, rec) = seq[pos];
-            if !is_chat_visible_record(&rec, pos) {
+            let maybe_visible_custom = rec.entry_type == ETYPE_CUSTOM && rec.line_len <= 4096;
+            if !is_chat_visible_record(&rec, pos) && !maybe_visible_custom {
                 skipped_hidden = skipped_hidden.saturating_add(1);
                 cursor -= 1;
                 continue;
@@ -834,6 +896,11 @@ impl LocalSessionReader {
                 cursor -= 1;
                 continue;
             };
+            if !entry.is_chat_visible {
+                skipped_hidden = skipped_hidden.saturating_add(1);
+                cursor -= 1;
+                continue;
+            }
             if let Some(ch) = chrome.as_deref_mut() {
                 update_chrome_from_entry(ch, &entry);
             }
@@ -1297,6 +1364,10 @@ fn parse_entry_line(raw: &[u8], offset: u64, raw_len: usize) -> Option<ParsedLin
         "message" => role.as_deref() != Some("system"),
         "compaction" | "branch_summary" => true,
         "custom_message" => val.get("display").and_then(Value::as_bool) != Some(false),
+        "custom" => matches!(
+            custom_type.as_deref(),
+            Some("metis-pi:interaction-summary:v1" | "metis-turn-summary")
+        ),
         _ => false,
     };
 
@@ -1710,7 +1781,7 @@ mod tests {
             &jsonl,
             &idx_path,
             &TreeChildrenRequestPayload {
-                snapshot: idx_boot.initial_page.snapshot.clone(),
+                snapshot: idx_boot.initial_page.snapshot,
                 parent_id: None,
                 max_items: 256,
                 cursor: None,

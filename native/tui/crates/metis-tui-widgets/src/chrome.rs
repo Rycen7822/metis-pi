@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use metis_tui_render::{
     CellBuffer, Color, ColorCapability, Rect, RowBreakKind, SanitizeMode, Style, StyledRow,
-    StyledSpan, Theme, ThemeToken, clip_styled_spans, display_width, sanitize_untrusted,
-    truncate_to_width,
+    StyledSpan, Theme, ThemeToken, WrapInputSpan, WrapOptions, clip_styled_spans, display_width,
+    sanitize_untrusted, truncate_to_width, wrap_spans,
 };
 
 use crate::input::{MouseEvent, MouseKind};
@@ -134,6 +134,7 @@ pub struct WorkingIndicator {
     pub show: WorkingShow,
     pub reduced_motion: bool,
     pub color_cap: ColorCapability,
+    pub tick_interval: Duration,
     frame: usize,
 }
 
@@ -150,6 +151,7 @@ impl WorkingIndicator {
             show: WorkingShow::default(),
             reduced_motion: false,
             color_cap: ColorCapability::TrueColor,
+            tick_interval: WORKING_TICK_INTERVAL,
             frame: 0,
         }
     }
@@ -173,7 +175,7 @@ impl WorkingIndicator {
     /// Returns `Some(32ms)` while animating, or `None` when idle or in reduced-motion mode.
     /// Callers MUST cancel any timer when this returns `None` (zero idle timers invariant).
     pub fn next_tick_interval(&self) -> Option<Duration> {
-        self.is_animating().then_some(WORKING_TICK_INTERVAL)
+        self.is_animating().then_some(self.tick_interval.max(WORKING_TICK_INTERVAL))
     }
 
     /// Advance animation by one 32ms frame. Returns `true` if visual state changed.
@@ -254,7 +256,14 @@ impl WorkingIndicator {
             spans.push(StyledSpan::new(details.as_str(), dim));
         }
 
-        let clipped = clip_styled_spans(spans, width);
+        let total_w: usize = spans.iter().map(|s| display_width(&s.text)).sum();
+        let clipped = if total_w > width && width >= 2 {
+            let mut out = clip_styled_spans(spans, width - 1);
+            out.push(StyledSpan::new("…", dim));
+            out
+        } else {
+            clip_styled_spans(spans, width)
+        };
         Some(StyledRow::decoration(clipped, RowBreakKind::HardNewline))
     }
 
@@ -317,63 +326,21 @@ impl WorkingIndicator {
         let normal = theme.fg(ThemeToken::Text);
         let accent = theme.fg(ThemeToken::Accent);
         let y = clip.y;
-        let limit = clip.right();
+        let width = usize::from(clip.width);
+        let mut details = String::with_capacity(64);
+        let mut spans = Vec::with_capacity(24);
+        let Some(row) = self.render_row_with_scratch(width, theme, &mut details, &mut spans) else {
+            return false;
+        };
         let mut col = clip.x;
-
-        if self.is_animating() {
-            let phase = shimmer_phase(self.frame, message.chars().count());
-            let (br, bg, bb) = BULLET_SHADES[phase.bullet_step % BULLET_SHADES.len()];
-            col = buf.write_str_sanitized(col, y, limit, "•", Style::new().fg(Color::Rgb(br, bg, bb)), None);
-            col = buf.write_str_sanitized(col, y, limit, " ", Style::new(), None);
-            let mut run_start: Option<usize> = None;
-            let mut run_style = Style::new();
-            for (i, (byte_idx, _)) in message.char_indices().enumerate() {
-                let style = shimmer_cell_color(phase.head - (i as f64))
-                    .map_or(dim, |c| Style::new().fg(c));
-                if let Some(start) = run_start {
-                    if style != run_style {
-                        col = buf.write_str_sanitized(col, y, limit, &message[start..byte_idx], run_style, None);
-                        if col >= limit {
-                            return true;
-                        }
-                        run_start = Some(byte_idx);
-                        run_style = style;
-                    }
-                } else {
-                    run_start = Some(byte_idx);
-                    run_style = style;
-                }
+        let limit = clip.right();
+        for span in &row.cells {
+            if col >= limit {
+                break;
             }
-            if let Some(start) = run_start {
-                col = buf.write_str_sanitized(col, y, limit, &message[start..], run_style, None);
-            }
-        } else {
-            col = buf.write_str_sanitized(col, y, limit, "•", accent, None);
-            col = buf.write_str_sanitized(col, y, limit, " ", Style::new(), None);
-            col = buf.write_str_sanitized(col, y, limit, message, normal, None);
+            col = buf.write_str_sanitized(col, y, limit, &span.text, span.style, None);
         }
-
-        if col < limit {
-            let mut details = String::with_capacity(64);
-            self.write_details_into(&mut details);
-            let next_col = buf.write_str_sanitized(col, y, limit, &details, dim, None);
-            let expected_end = col.saturating_add(display_width(&details) as u16);
-            col = next_col;
-            if col < limit
-                && next_col >= expected_end
-                && self.show.tool
-                && let Some(first) = &self.snapshot.active_tool_first
-            {
-                let clean = sanitize_untrusted(first, SanitizeMode::SingleLine);
-                details.clear();
-                details.push_str(" · ");
-                details.push_str(&clean);
-                if self.snapshot.active_tool_count > 1 {
-                    let _ = write!(details, " +{}", self.snapshot.active_tool_count - 1);
-                }
-                let _ = buf.write_str_sanitized(col, y, limit, &details, dim, None);
-            }
-        }
+        let _ = (message, dim, normal, accent);
         true
     }
 }
@@ -480,20 +447,63 @@ impl OutputSpeedTracker {
                 return Some(OutputSpeedSample {
                     tokens_per_sec: (dtok as f64) / ((dt as f64) / 1000.0),
                     estimated: true,
+                    kind: OutputSpeedKind::Live,
+                    sample_count: 1,
                 });
             }
         }
         self.calibrated_tps.map(|tps| OutputSpeedSample {
             tokens_per_sec: tps,
             estimated: false,
+            kind: OutputSpeedKind::Calibrated,
+            sample_count: 1,
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OutputSpeedKind {
+    Live,
+    Estimated,
+    #[default]
+    Calibrated,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OutputSpeedSample {
     pub tokens_per_sec: f64,
     pub estimated: bool,
+    pub kind: OutputSpeedKind,
+    pub sample_count: u16,
+}
+
+impl OutputSpeedSample {
+    pub fn format_label(&self) -> String {
+        match self.kind {
+            OutputSpeedKind::Live => "gen≈(live)".to_string(),
+            OutputSpeedKind::Estimated => "gen≈(est)".to_string(),
+            OutputSpeedKind::Calibrated if self.sample_count > 1 => {
+                format!("gen≈(avg{})", self.sample_count)
+            }
+            OutputSpeedKind::Calibrated => "gen≈(last)".to_string(),
+        }
+    }
+
+    pub fn format_value(&self) -> String {
+        let tps = self.tokens_per_sec;
+        if !tps.is_finite() || tps <= 0.0 {
+            return String::new();
+        }
+        if tps >= 100.0 {
+            return format!("{}", tps.round() as u64);
+        }
+        let rounded = (tps * 10.0).round() / 10.0;
+        if (rounded - rounded.trunc()).abs() < 1e-6 {
+            format!("{}", rounded as u64)
+        } else {
+            format!("{rounded:.1}")
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -515,96 +525,33 @@ impl CodexHeader {
             return Vec::new();
         }
         let dim = theme.fg(ThemeToken::Dim);
-        let accent = theme.fg(ThemeToken::Accent);
-        let text = theme.fg(ThemeToken::Text);
-        let add_style = theme.fg(ThemeToken::ToolDiffAdded);
-        let del_style = theme.fg(ThemeToken::ToolDiffRemoved);
-
-        let mut line1: Vec<StyledSpan> = Vec::new();
-        let mut identity = Vec::new();
+        let mut line1_parts = Vec::new();
         if !self.pi_version.is_empty() {
-            identity.push(format!("Pi {}", sanitize_untrusted(&self.pi_version, SanitizeMode::SingleLine)));
+            line1_parts.push(format!("Pi {}", sanitize_untrusted(&self.pi_version, SanitizeMode::SingleLine)));
         }
         if !self.metis_version.is_empty() {
-            identity.push(format!(
+            line1_parts.push(format!(
                 "metis-pi {}",
                 sanitize_untrusted(&self.metis_version, SanitizeMode::SingleLine)
             ));
         }
-        if !identity.is_empty() {
-            line1.push(StyledSpan::new(identity.join(" · "), dim));
-        }
-        if let Some(name) = self.session_name.as_deref().filter(|s| !s.trim().is_empty()) {
-            if !line1.is_empty() {
-                line1.push(StyledSpan::new(" · ", dim));
-            }
-            line1.push(StyledSpan::new(
-                sanitize_untrusted(name.trim(), SanitizeMode::SingleLine),
-                accent,
-            ));
-        }
 
-        let mut line2: Vec<StyledSpan> = Vec::new();
+        let mut line2_parts = Vec::new();
         if let Some(model) = self.model_id.as_deref().filter(|s| !s.is_empty()) {
-            line2.push(StyledSpan::new(
-                sanitize_untrusted(model, SanitizeMode::SingleLine),
-                text,
-            ));
-            if let Some(routed) = self
-                .routed_model_id
-                .as_deref()
-                .filter(|r| !r.is_empty() && *r != model)
-            {
-                line2.push(StyledSpan::new(" → ", dim));
-                line2.push(StyledSpan::new(
-                    sanitize_untrusted(routed, SanitizeMode::SingleLine),
-                    accent,
-                ));
-            }
-            if self.is_subscription {
-                line2.push(StyledSpan::new(" (sub)", accent));
-            }
-        }
-        if let Some(thinking) = self.thinking_level.as_deref().filter(|s| !s.is_empty()) {
-            if !line2.is_empty() {
-                line2.push(StyledSpan::new(" · ", dim));
-            }
-            line2.push(StyledSpan::new(
-                sanitize_untrusted(thinking, SanitizeMode::SingleLine),
-                accent,
-            ));
+            line2_parts.push(sanitize_untrusted(model, SanitizeMode::SingleLine).into_owned());
         }
         if !self.cwd.is_empty() {
-            if !line2.is_empty() {
-                line2.push(StyledSpan::new(" · ", dim));
-            }
-            let dir = shorten_home(&sanitize_untrusted(&self.cwd, SanitizeMode::SingleLine));
-            line2.push(StyledSpan::new(dir, dim));
-        }
-        if let Some(git) = &self.git {
-            if let Some(branch) = git.branch.as_deref().filter(|b| !b.is_empty()) {
-                line2.push(StyledSpan::new(
-                    format!(" ({})", sanitize_untrusted(branch, SanitizeMode::SingleLine)),
-                    dim,
-                ));
-            }
-            if git.has_changes() {
-                line2.push(StyledSpan::new(" ", dim));
-                line2.push(StyledSpan::new(format!("+{}", git.additions), add_style));
-                line2.push(StyledSpan::new(" ", dim));
-                line2.push(StyledSpan::new(format!("-{}", git.deletions), del_style));
-                if git.modified_files > 0 {
-                    line2.push(StyledSpan::new(format!(" ~{}", git.modified_files), dim));
-                }
-            }
+            line2_parts.push(shorten_home(&sanitize_untrusted(&self.cwd, SanitizeMode::SingleLine)));
         }
 
         let mut rows = Vec::new();
-        if !line1.is_empty() {
-            rows.push(StyledRow::decoration(clip_styled_spans(&line1, width), RowBreakKind::HardNewline));
+        if !line1_parts.is_empty() {
+            let spans = vec![StyledSpan::new(line1_parts.join(" · "), dim)];
+            rows.push(StyledRow::decoration(clip_styled_spans(&spans, width), RowBreakKind::HardNewline));
         }
-        if !line2.is_empty() {
-            rows.push(StyledRow::decoration(clip_styled_spans(&line2, width), RowBreakKind::HardNewline));
+        if !line2_parts.is_empty() {
+            let spans = vec![StyledSpan::new(line2_parts.join(" · "), dim)];
+            rows.push(StyledRow::decoration(clip_styled_spans(&spans, width), RowBreakKind::HardNewline));
         }
         rows
     }
@@ -661,7 +608,7 @@ impl Default for FooterShow {
             show_cache: true,
             show_changes: true,
             show_speed: true,
-            show_cost: true,
+            show_cost: false,
         }
     }
 }
@@ -1033,28 +980,12 @@ fn layout_footer_fields(snapshot: &FooterSnapshot, show: FooterShow, width: usiz
     let space = || Seg::new(" ", Tone::Dim);
     let mut fields: Vec<FooterField> = Vec::new();
 
-    if let Some(name) = snapshot.session_name.as_deref().filter(|s| !s.trim().is_empty()) {
-        fields.push(FooterField {
-            segs: vec![Seg::new(sanitize_untrusted(name.trim(), SanitizeMode::SingleLine), Tone::Accent)],
-            sep: sep(),
-        });
-    }
-
     if show.metadata {
         if let Some(model) = snapshot.model_id.as_deref().filter(|s| !s.is_empty()) {
-            let mut m = vec![Seg::new(sanitize_untrusted(model, SanitizeMode::SingleLine), Tone::Normal)];
-            if let Some(routed) = snapshot
-                .routed_model_id
-                .as_deref()
-                .filter(|r| !r.is_empty() && *r != model)
-            {
-                m.push(Seg::new("→", Tone::Dim));
-                m.push(Seg::new(sanitize_untrusted(routed, SanitizeMode::SingleLine), Tone::Accent));
-            }
-            if snapshot.is_subscription {
-                m.push(Seg::new(" (sub)", Tone::Accent));
-            }
-            fields.push(FooterField { segs: m, sep: sep() });
+            fields.push(FooterField {
+                segs: vec![Seg::new(sanitize_untrusted(model, SanitizeMode::SingleLine), Tone::Normal)],
+                sep: sep(),
+            });
         }
         if let Some(thinking) = snapshot.thinking_level.as_deref().filter(|s| !s.is_empty()) {
             fields.push(FooterField {
@@ -1119,30 +1050,28 @@ fn layout_footer_fields(snapshot: &FooterSnapshot, show: FooterShow, width: usiz
 
     if show.show_speed
         && let Some(speed) = snapshot.speed
-        && speed.tokens_per_sec.is_finite()
-        && speed.tokens_per_sec > 0.0
     {
-        let prefix = if speed.estimated { "~" } else { "" };
-        fields.push(FooterField {
-            segs: vec![
-                Seg::new(format!("{prefix}{:.1}", speed.tokens_per_sec), Tone::Normal),
-                Seg::new(" tok/s", Tone::Dim),
-            ],
-            sep: sep(),
-        });
+        let val = speed.format_value();
+        if !val.is_empty() {
+            fields.push(FooterField {
+                segs: vec![
+                    Seg::new(format!("{} ", speed.format_label()), Tone::Dim),
+                    Seg::new(val, Tone::Normal),
+                    Seg::new(" tok/s", Tone::Dim),
+                ],
+                sep: sep(),
+            });
+        }
     }
 
     if show.show_changes
         && let Some(git) = &snapshot.git
-        && git.has_changes()
+        && (git.additions > 0 || git.deletions > 0)
     {
-        let mut segs = vec![
+        let segs = vec![
             Seg::new(format!("+{}", git.additions), Tone::Add),
             Seg::new(format!(" -{}", git.deletions), Tone::Del),
         ];
-        if git.modified_files > 0 {
-            segs.push(Seg::new(format!(" ~{}", git.modified_files), Tone::Dim));
-        }
         fields.push(FooterField { segs, sep: space() });
     }
 
@@ -1288,12 +1217,19 @@ fn append_disclosure(
 
 fn append_plain_dim_lines(text: &str, width: usize, theme: &Theme, rows: &mut Vec<StyledRow>) {
     let dim = theme.fg(ThemeToken::Dim);
+    let opts = WrapOptions {
+        final_break: RowBreakKind::HardNewline,
+        preserve_whitespace: false,
+        ..WrapOptions::default()
+    };
     for raw_line in text.lines() {
         let clean = sanitize_untrusted(raw_line, SanitizeMode::SingleLine);
-        let clipped = truncate_to_width(&clean, width, "…");
-        rows.push(StyledRow::decoration(
-            vec![StyledSpan::new(clipped, dim)],
-            RowBreakKind::HardNewline,
-        ));
+        if clean.is_empty() {
+            continue;
+        }
+        let wrapped = wrap_spans(&[WrapInputSpan::decoration(clean.into_owned(), dim)], width.max(1), &opts);
+        for row in wrapped {
+            rows.push(StyledRow::decoration(row.cells, RowBreakKind::HardNewline));
+        }
     }
 }

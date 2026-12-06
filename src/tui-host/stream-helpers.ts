@@ -45,6 +45,74 @@ export function summarizeToolArgs(
 	}
 }
 
+function formatReadRangeSuffix(offset: unknown, limit: unknown): string {
+	const start = typeof offset === "number" && Number.isFinite(offset) && offset > 0 ? Math.floor(offset) : undefined;
+	const count = typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : undefined;
+	if (start !== undefined && count !== undefined) return `:${start}-${start + count - 1}`;
+	if (start !== undefined) return `:${start}`;
+	if (count !== undefined) return `:1-${count}`;
+	return "";
+}
+
+export function summarizeToolArgsFor(
+	toolName: string,
+	args: unknown,
+	maxChars: number = DEFAULT_MAX_TOOL_ARGS_SUMMARY_CHARS,
+): string | undefined {
+	if (!args || typeof args !== "object" || Array.isArray(args)) {
+		return summarizeToolArgs(args, maxChars);
+	}
+	const rec = args as Record<string, unknown>;
+	const lower = toolName.trim().toLowerCase();
+	if (lower === "read") {
+		const p = typeof rec.path === "string" ? rec.path : typeof rec.file_path === "string" ? rec.file_path : "";
+		if (p) {
+			const suffix = formatReadRangeSuffix(rec.offset, rec.limit);
+			return boundSingleLine(`${p}${suffix}`, maxChars);
+		}
+	}
+	if (lower === "bash" || lower === "powershell") {
+		const cmd = typeof rec.command === "string" ? rec.command.replace(/\r\n?/g, "\n").trim() : "";
+		if (cmd) {
+			const cap = Math.max(maxChars, 600);
+			return cmd.length > cap ? `${cmd.slice(0, cap - 1)}…` : cmd;
+		}
+	}
+	if (lower === "grep" || lower === "ffgrep" || lower === "neural_search" || lower === "neural-search") {
+		const params =
+			(lower === "neural_search" || lower === "neural-search") && rec.params && typeof rec.params === "object"
+				? (rec.params as Record<string, unknown>)
+				: rec;
+		const pat = typeof params.pattern === "string" ? params.pattern : "";
+		const p = typeof params.path === "string" ? params.path : "";
+		if (pat && p) return boundSingleLine(`${JSON.stringify(pat)} in ${p}`, maxChars);
+		if (pat) return boundSingleLine(JSON.stringify(pat), maxChars);
+	}
+	return summarizeToolArgs(args, maxChars);
+}
+
+export function extractBoundedToolDiff(value: unknown, maxChars = 65536): string | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	const details = (value as { details?: unknown }).details;
+	if (!details || typeof details !== "object") return undefined;
+	const diff = (details as { diff?: unknown }).diff;
+	if (typeof diff !== "string" || !diff.trim()) return undefined;
+	return diff.length > maxChars ? diff.slice(0, maxChars) : diff;
+}
+
+export function extractToolLivePreview(toolName: string, args: unknown, maxChars = 16384): string | undefined {
+	if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
+	const rec = args as Record<string, unknown>;
+	const lower = toolName.trim().toLowerCase();
+	if (lower === "write" && typeof rec.content === "string" && rec.content.length > 0) {
+		return rec.content.length > maxChars ? rec.content.slice(rec.content.length - maxChars) : rec.content;
+	}
+	if (lower === "codemode" && typeof rec.code === "string" && rec.code.length > 0) {
+		return rec.code.length > maxChars ? rec.code.slice(0, maxChars) : rec.code;
+	}
+	return undefined;
+}
+
 export interface BoundedPreview {
 	previewText: string;
 	truncated: boolean;

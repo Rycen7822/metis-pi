@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use metis_tui_protocol::{BodyRef, Durability, WireEnvelope};
-use metis_tui_render::StyledRow;
+use metis_tui_render::{ColorCapability, StyledRow};
 use metis_tui_visual::{
     CellDimensions, ImageCellSize, ImageDecodeLimits, ImageDimensions, ImageFormatKind,
     parse_image_dimensions, transcode_to_png,
@@ -136,6 +136,8 @@ pub struct HydratedBody {
     pub bash_card: Option<BashExecutionCard>,
     pub custom_payload: Option<Value>,
     pub fetched_body: Option<String>,
+    pub stop_reason: Option<String>,
+    pub error_message: Option<String>,
     pub accounted_bytes: usize,
 }
 
@@ -149,6 +151,8 @@ impl HydratedBody {
             bash_card: None,
             custom_payload: None,
             fetched_body: None,
+            stop_reason: None,
+            error_message: None,
             accounted_bytes: 64,
         }
     }
@@ -206,6 +210,12 @@ pub struct RenderedEntryCache {
     pub kitty_graphics: bool,
     pub cell_dims: CellDimensions,
     pub is_live: bool,
+    pub separator_before: bool,
+    pub local_expanded: bool,
+    pub peek_scroll_top: Option<usize>,
+    pub exploration_hash: u64,
+    pub color_cap: ColorCapability,
+    pub thinking_body_rows: usize,
     pub rows: Vec<StyledRow>,
     pub images: Vec<RenderedImagePlacement>,
     pub accounted_bytes: usize,
@@ -220,6 +230,12 @@ impl RenderedEntryCache {
         kitty_graphics: bool,
         cell_dims: CellDimensions,
         is_live: bool,
+        separator_before: bool,
+        local_expanded: bool,
+        peek_scroll_top: Option<usize>,
+        exploration_hash: u64,
+        color_cap: ColorCapability,
+        thinking_body_rows: usize,
         rows: Vec<StyledRow>,
         images: Vec<RenderedImagePlacement>,
     ) -> Self {
@@ -231,12 +247,19 @@ impl RenderedEntryCache {
             kitty_graphics,
             cell_dims,
             is_live,
+            separator_before,
+            local_expanded,
+            peek_scroll_top,
+            exploration_hash,
+            color_cap,
+            thinking_body_rows,
             rows,
             images,
             accounted_bytes,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn matches(
         &self,
         width: u16,
@@ -245,6 +268,11 @@ impl RenderedEntryCache {
         kitty_graphics: bool,
         cell_dims: CellDimensions,
         is_live: bool,
+        separator_before: bool,
+        local_expanded: bool,
+        peek_scroll_top: Option<usize>,
+        exploration_hash: u64,
+        color_cap: ColorCapability,
     ) -> bool {
         self.width == width
             && self.tools_expanded == tools_expanded
@@ -252,6 +280,11 @@ impl RenderedEntryCache {
             && self.kitty_graphics == kitty_graphics
             && self.cell_dims == cell_dims
             && self.is_live == is_live
+            && self.separator_before == separator_before
+            && self.local_expanded == local_expanded
+            && self.peek_scroll_top == peek_scroll_top
+            && self.exploration_hash == exploration_hash
+            && self.color_cap == color_cap
     }
 }
 
@@ -298,7 +331,7 @@ impl DocEntry {
     pub fn row_count(&self) -> usize {
         self.rendered
             .as_ref()
-            .map_or_else(|| self.estimated_rows.max(1), |r| r.rows.len().max(1))
+            .map_or_else(|| self.estimated_rows.max(1), |r| r.rows.len())
     }
 
     pub fn first_user_line(&self) -> Option<String> {
@@ -306,12 +339,20 @@ impl DocEntry {
             return None;
         }
         let body = self.hydrated.as_ref()?;
+        let mut parts = Vec::new();
         for block in &body.blocks {
-            if let Some(line) = block.text.lines().find(|l| !l.trim().is_empty()) {
-                return Some(line.trim().to_string());
+            for line in block.text.lines() {
+                let t = line.trim();
+                if !t.is_empty() {
+                    parts.push(t);
+                }
             }
         }
-        None
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" "))
+        }
     }
 }
 
@@ -358,6 +399,7 @@ pub struct PreparedViewport {
     pub scroll_top: usize,
     pub visible_entry_range: Range<usize>,
     pub sticky_prompt: Option<String>,
+    pub sticky_prompt_entry_id: Option<String>,
     pub images: Vec<ViewportImagePlacement>,
     pub clickable_cards: Vec<ClickableTranscriptCard>,
 }
@@ -369,6 +411,7 @@ pub struct RenderedTranscriptView {
     pub scroll_top: usize,
     pub visible_entry_range: Range<usize>,
     pub sticky_prompt: Option<String>,
+    pub sticky_prompt_entry_id: Option<String>,
     pub images: Vec<ViewportImagePlacement>,
     pub clickable_cards: Vec<ClickableTranscriptCard>,
 }

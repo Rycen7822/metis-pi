@@ -838,6 +838,7 @@ impl Composer {
             .map_or(0, |ws| ws + before[ws..].chars().next().map_or(1, char::len_utf8));
         before[token_start..]
             .strip_prefix('@')
+            .or_else(|| before[token_start..].strip_prefix('￥'))
             .map(|prefix| make_query(CompletionTrigger::Mention, prefix.to_string()))
     }
 

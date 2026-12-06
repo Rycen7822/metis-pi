@@ -107,9 +107,8 @@ fn codex_header_and_footer_disclosures_speed_and_goal_click() {
     };
     let hrows = header.render_rows(120, &theme);
     assert_eq!(hrows.len(), 2);
-    assert!(hrows[0].plain_text().contains("Pi 1.8.0 · metis-pi 0.9.0 · rust-tui"));
-    assert!(hrows[1].plain_text().contains("claude-sonnet-4 → claude-opus-4 (sub)"));
-    assert!(hrows[1].plain_text().contains("~/repo (feat/rust-tui) +42 -7 ~3"));
+    assert_eq!(hrows[0].plain_text(), "Pi 1.8.0 · metis-pi 0.9.0");
+    assert_eq!(hrows[1].plain_text(), "claude-sonnet-4 · ~/repo");
 
     let mut tracker = OutputSpeedTracker::default();
     tracker.record(1_000, 10);
@@ -162,10 +161,11 @@ fn codex_header_and_footer_disclosures_speed_and_goal_click() {
     let painted = footer.render(&mut buf, bounds, &snap, &theme);
     assert!(painted >= 3);
     let rendered = buf_text(&buf);
-    assert!(rendered.contains("claude-sonnet→claude-opus (sub)"), "{rendered}");
+    assert!(rendered.contains("claude-sonnet · high · anthropic"), "{rendered}");
     assert!(rendered.contains("cache 91.2%"), "{rendered}");
-    assert!(rendered.contains("60.0 tok/s"), "{rendered}");
-    assert!(rendered.contains("+15 -4 ~2"), "{rendered}");
+    assert!(rendered.contains("gen≈(last) 60 tok/s"), "{rendered}");
+    assert!(rendered.contains("+15 -4"), "{rendered}");
+    assert!(!rendered.contains("+15 -4 ~2"), "{rendered}");
     assert!(!rendered.contains("~/repo (main)"));
 
     let loc_rect = footer
@@ -261,8 +261,9 @@ fn tool_cards_all_builtin_verbs_generic_cap_and_nested_codemode_tree() {
     let rows = trees[0].render_rows(90, &theme, false, ColorCapability::TrueColor);
     let joined: String = rows.iter().map(StyledRow::plain_text).collect::<Vec<_>>().join("\n");
     assert!(joined.contains("Codemode batch inspect"), "{joined}");
-    assert!(joined.contains("├─ ✓ Read src/lib.rs"), "{joined}");
-    assert!(joined.contains("└─ ✓ Searched WorkingIndicator"), "{joined}");
+    assert!(joined.contains("├─ • Read src/lib.rs"), "{joined}");
+    assert!(joined.contains("└─ • Searched WorkingIndicator"), "{joined}");
+    assert!(joined.contains("Took "), "{joined}");
 }
 
 #[test]
@@ -313,6 +314,60 @@ fn diff_card_and_thinking_block_copy_provenance_exclude_gutters_and_hidden_text(
     let exp_copied = SelectionExtractor::extract(&exp_rows, SelectionRange::new(0, 0, exp_rows.len() - 1, 80))
         .expect("expanded thinking copyable");
     assert_eq!(exp_copied, "SECRET_CHAIN_OF_THOUGHT_LINE");
+
+    let long_thinking = ThinkingBlockCard::new(
+        (1..=12).map(|i| format!("step {i}\n")).collect::<Vec<_>>().join("\n"),
+        Some(4_000),
+    );
+    let (tail_peek, total_body) = long_thinking.render_rows_with_options(
+        80,
+        &theme,
+        ThinkingDisplayMode::Peek,
+        ThinkingRenderOptions::default(),
+    );
+    assert!(total_body > THINKING_PEEK_LINES);
+    assert!(tail_peek[0].plain_text().contains("above of"));
+    assert!(tail_peek.last().unwrap().plain_text().contains("step 12"));
+
+    let group = ExplorationGroupCard {
+        members: vec![
+            ExplorationMember {
+                tool_call_id: "e1".into(),
+                tool_name: "read".into(),
+                args_summary: Some("src/lib.rs:1-40".into()),
+                status: ToolCardStatus::Succeeded { duration_ms: Some(5) },
+                output_preview: "hidden body".into(),
+                image_count: 1,
+            },
+            ExplorationMember {
+                tool_call_id: "e2".into(),
+                tool_name: "grep".into(),
+                args_summary: Some("\"foo\" in src/".into()),
+                status: ToolCardStatus::Succeeded { duration_ms: Some(9) },
+                output_preview: "hidden match".into(),
+                image_count: 0,
+            },
+        ],
+    };
+    let g_rows = group.render_rows(90, &theme, false, ColorCapability::TrueColor);
+    let g_text: String = g_rows.iter().map(StyledRow::plain_text).collect::<Vec<_>>().join("\n");
+    assert!(g_text.contains("• Explored"), "{g_text}");
+    assert!(g_text.contains("  └ Read src/lib.rs:1-40"), "{g_text}");
+    assert!(g_text.contains("    Search \"foo\" in src/"), "{g_text}");
+    assert!(g_text.contains("1 image"), "{g_text}");
+    assert!(!g_text.contains("hidden body"), "{g_text}");
+
+    let mut shell = CompactToolCard::new("sh-1", "bash");
+    shell.args_summary = Some("echo a\necho b\necho c\necho d".into());
+    shell.status = ToolCardStatus::Succeeded { duration_ms: Some(15) };
+    shell.output_preview = (1..=10).map(|i| format!("line-{i}")).collect::<Vec<_>>().join("\n");
+    let sh_rows = shell.render_rows(80, &theme, false, ColorCapability::TrueColor);
+    let sh_text: String = sh_rows.iter().map(StyledRow::plain_text).collect::<Vec<_>>().join("\n");
+    assert!(sh_text.contains("• Ran echo a"), "{sh_text}");
+    assert!(sh_text.contains("  │ echo b"), "{sh_text}");
+    assert!(sh_text.contains("  └ line-1"), "{sh_text}");
+    assert!(sh_text.contains("line-10"), "{sh_text}");
+    assert!(sh_text.contains("… +6 lines"), "{sh_text}");
 }
 
 #[test]
@@ -609,8 +664,10 @@ fn pi_selectors_state_transitions_and_host_actions() {
     bash.exit_code = Some(0);
     bash.output = "file1.rs\nfile2.rs".into();
     let brows = bash.render_rows(80, &theme);
-    assert!(brows[0].plain_text().contains("!! ls -la"));
-    assert!(brows[0].plain_text().contains("no-context"));
+    assert!(brows[0].plain_text().contains("────"));
+    assert!(brows[1].plain_text().contains("$ ls -la"));
+    assert!(brows[1].plain_text().contains("no-context"));
+    assert!(brows.last().unwrap().plain_text().contains("────"));
     let copied = SelectionExtractor::extract(&brows, SelectionRange::new(0, 0, brows.len() - 1, 80)).unwrap();
     assert_eq!(copied, "file1.rs\nfile2.rs");
 }

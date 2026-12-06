@@ -2573,7 +2573,10 @@ test("cli host handles external user/custom messages, startup preflight error, n
 		payload: { sessionEpoch: 1, draftRev: 1, trigger: "slash", cursor: 1, coordUnit: "utf16_code_unit", prefix: "", lineText: "/", limit: 50 },
 	});
 	const compAll = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "comp-unimpl");
-	assert.equal(compAll.payload.items.some((i) => i.label === "/share" || i.label === "/bug"), false);
+	assert.equal(compAll.payload.items.some((i) => i.label === "/share"), true);
+	assert.equal(compAll.payload.items.some((i) => i.label === "/bug"), true);
+	assert.equal(compAll.payload.items.some((i) => i.label === "/debug"), true);
+	assert.equal(compAll.payload.items.some((i) => i.label === "/hibernate"), true);
 
 	harness.send({
 		v: PROTOCOL_MAJOR,

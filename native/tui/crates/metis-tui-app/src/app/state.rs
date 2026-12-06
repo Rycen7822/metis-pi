@@ -8,8 +8,8 @@ use metis_tui_protocol::{
     CycleDirection, DEFAULT_MAX_PAGE_BYTES, DEFAULT_MAX_PAGE_ITEMS, DecisionKind,
     EditorReadTextReplyPayload, HelloPayload, HistoryOpenPayload, HistoryPageRequestPayload,
     HistoryViewKind, Lane, Message, NativeViewKind, NotifyLevel, OpCancelPayload, PROTOCOL_MAJOR,
-    PROTOCOL_MINOR, SessionOpPayload, TurnAbortPayload, TurnDisposition, TurnPromptPayload,
-    WireEnvelope, WireLimits,
+    PROTOCOL_MINOR, SessionOpPayload, ShortcutInvokePayload, TurnAbortPayload, TurnDisposition,
+    TurnPromptPayload, WireEnvelope, WireLimits,
 };
 use metis_tui_render::{CellBuffer, DiffEmitter, Rect, StyledRow, StyledSpan, Theme};
 use metis_tui_tty::keys::{KeyContext, is_key_release, matches_key};
@@ -21,6 +21,7 @@ use metis_tui_widgets::{
     ServiceOutcome, SubagentWidgetAction, ThinkingDisplayMode, find_git_root_and_branch,
 };
 
+use crate::appearance_config::AppearanceConfig;
 use crate::commands::{self, PendingControlOp};
 use crate::composer::{Composer, EnterOutcome};
 use crate::history::{ClickableTranscriptCard, DocStore, EntryImage, EntryKind, PageDirection};
@@ -37,8 +38,38 @@ use crate::store::{AppStore, StoreEffect};
 
 use super::AppCommand;
 
-const DOUBLE_CTRL_C_WINDOW: Duration = Duration::from_millis(1500);
+const DOUBLE_CTRL_C_WINDOW: Duration = Duration::from_millis(500);
 const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(500);
+
+const DORMANT_SLASH_CATALOG: &[(&str, &str)] = &[
+    ("/settings", "Open settings menu"),
+    ("/model", "Select model (opens selector)"),
+    ("/scoped-models", "Enable/disable models for Ctrl+P cycling"),
+    ("/thinking", "Select thinking level"),
+    ("/export", "Export session to HTML or JSONL"),
+    ("/import", "Import a JSONL session file"),
+    ("/share", "Export shareable HTML session"),
+    ("/copy", "Copy last assistant message to clipboard"),
+    ("/name", "Set session display name"),
+    ("/session", "Show session info and stats"),
+    ("/changelog", "Show changelog entries"),
+    ("/hotkeys", "Show all keyboard shortcuts"),
+    ("/fork", "Create a new fork from a previous message"),
+    ("/tree", "Navigate session tree"),
+    ("/login", "Login with OAuth or API key"),
+    ("/logout", "Logout from provider"),
+    ("/new", "Start a new session"),
+    ("/compact", "Manually compact the session context"),
+    ("/resume", "Resume a different session"),
+    ("/clone", "Clone the current session"),
+    ("/reload", "Reload keybindings, extensions, skills, prompts, and themes"),
+    ("/trust", "Manage project trust status"),
+    ("/hibernate", "Hibernate Node host while keeping transcript open"),
+    ("/bug", "Show issue reporting info"),
+    ("/debug", "Show TUI runtime diagnostics"),
+    ("/quit", "Quit metis"),
+    ("/exit", "Quit metis"),
+];
 
 #[derive(Debug, Clone)]
 struct PendingSearchQuery {
@@ -56,19 +87,25 @@ pub struct AppState {
     pub selection: MouseSelectionState,
     pub kitty_cache: KittyImageCache,
     pub theme: Theme,
+    pub appearance: AppearanceConfig,
     pub layout_cfg: LayoutConfig,
     pub cwd_display: String,
     pub cwd_path: PathBuf,
     pub exit_dump: bool,
     pub should_quit: bool,
     pub search_daemon_enabled: bool,
+    pub double_escape_action: String,
+    pub copy_on_select: bool,
+    pub show_hardware_cursor: bool,
 
     pub last_geometry: FrameGeometry,
     pub last_transcript_rows: Vec<StyledRow>,
     pub last_clickable_cards: Vec<ClickableTranscriptCard>,
+    pub last_sticky_entry_id: Option<String>,
     pub pending_ops: HashMap<String, PendingControlOp>,
     pub active_bash_entry_id: Option<String>,
     last_left_press: Option<(u16, u16)>,
+    last_right_press: Option<(u16, u16)>,
     last_ctrl_c_at: Option<Instant>,
     last_esc_at: Option<Instant>,
     last_anim_tick: Option<Instant>,
@@ -108,18 +145,24 @@ impl AppState {
             selection: MouseSelectionState::default(),
             kitty_cache: KittyImageCache::default(),
             theme: Theme::metis_default(),
+            appearance: AppearanceConfig::default(),
             layout_cfg: LayoutConfig::default(),
             cwd_display,
             cwd_path,
             exit_dump,
             should_quit: false,
             search_daemon_enabled: false,
+            double_escape_action: "tree".to_string(),
+            copy_on_select: false,
+            show_hardware_cursor: false,
             last_geometry: FrameGeometry::default(),
             last_transcript_rows: Vec::new(),
             last_clickable_cards: Vec::new(),
+            last_sticky_entry_id: None,
             pending_ops: HashMap::new(),
             active_bash_entry_id: None,
             last_left_press: None,
+            last_right_press: None,
             last_ctrl_c_at: None,
             last_esc_at: None,
             last_anim_tick: None,
@@ -142,6 +185,35 @@ impl AppState {
             shimmer_spans_scratch: Vec::with_capacity(32),
             last_transcript_rows_stale: false,
         }
+    }
+
+    pub fn apply_appearance(&mut self, cfg: AppearanceConfig, theme: Theme, color_cap: metis_tui_render::ColorCapability) {
+        self.theme = theme;
+        self.layout_cfg.margin_x = if cfg.enabled { cfg.fullscreen_margin_x } else { 0 };
+        self.layout_cfg.min_margin_width = cfg.fullscreen_min_width;
+        self.layout_cfg.composer_surface = cfg.enabled && cfg.composer_surface;
+        self.layout_cfg.composer_prompt_prefix = cfg.composer_prompt_prefix;
+        self.layout_cfg.footer_enabled = !cfg.enabled || cfg.footer_enabled;
+        self.store.footer.location_expanded = cfg.footer_location_expanded;
+        self.store.footer.prune_expanded = cfg.footer_prune_expanded;
+        self.store.footer.show.metadata = cfg.composer_metadata;
+        self.store.footer.show.details = cfg.footer_details;
+        self.store.footer.show.show_cache = cfg.footer_show_cache;
+        self.store.footer.show.show_changes = cfg.footer_show_changes;
+        self.store.footer.show.show_speed = cfg.footer_show_speed;
+        self.store.footer.show.show_cost = false;
+        self.store.working_indicator.show.elapsed = cfg.working_elapsed;
+        self.store.working_indicator.show.thought = cfg.working_thought;
+        self.store.working_indicator.show.tool = cfg.working_tool;
+        self.store.working_indicator.show.tokens = cfg.working_tokens;
+        self.store.working_indicator.show.speed = false;
+        self.store.working_indicator.reduced_motion = !cfg.working_animation;
+        self.store.working_indicator.tick_interval =
+            Duration::from_millis(cfg.working_animation_interval_ms.max(32));
+        self.store.working_indicator.color_cap = color_cap;
+        self.store.doc.configure_appearance(&cfg, color_cap);
+        self.appearance = cfg;
+        self.mark_full_dirty();
     }
 
     pub fn next_animation_interval(&self) -> Option<Duration> {
@@ -453,6 +525,7 @@ impl AppState {
         self.last_geometry = meta.geometry;
         self.last_transcript_rows = transcript_rows;
         self.last_clickable_cards = meta.clickable_cards;
+        self.last_sticky_entry_id = meta.sticky_prompt_entry_id;
         self.last_working_rect = meta.working_rect;
         self.last_shimmer_eligible = meta.shimmer_eligible;
         self.last_transcript_rows_stale = false;
@@ -509,6 +582,7 @@ impl AppState {
         let (meta, _) = render_fullscreen_frame_into(cols, rows, &mut ctx, &mut self.back_buf, false);
         self.last_geometry = meta.geometry;
         self.last_clickable_cards = meta.clickable_cards;
+        self.last_sticky_entry_id = meta.sticky_prompt_entry_id;
         self.last_working_rect = meta.working_rect;
         self.last_shimmer_eligible = meta.shimmer_eligible;
         self.last_transcript_rows_stale = true;
@@ -771,6 +845,11 @@ impl AppState {
                 }
                 StoreEffect::SetTerminalTitle(title) => {
                     cmds.push(AppCommand::SetTitle(title));
+                }
+                StoreEffect::BashOutputChunk(chunk) => {
+                    if let Some(id) = self.active_bash_entry_id.clone() {
+                        self.store.doc.append_bash_chunk(&id, &chunk);
+                    }
                 }
             }
         }
@@ -1040,6 +1119,18 @@ impl AppState {
         }
         self.last_ctrl_c_at = None;
 
+        if matches_key(seq, "ctrl+d", ctx) {
+            self.last_esc_at = None;
+            if self.composer.is_empty() && self.store.active_run_id.is_none() {
+                self.should_quit = true;
+                return vec![AppCommand::Quit {
+                    exit_dump: self.exit_dump,
+                }];
+            }
+            self.composer.delete_forward();
+            return self.maybe_completion_query_cmd();
+        }
+
         if matches_key(seq, "escape", ctx) {
             if self.selection.has_selection() {
                 self.selection.clear();
@@ -1053,13 +1144,40 @@ impl AppState {
             if let Some(run_id) = self.store.active_run_id.clone() {
                 self.last_esc_at = None;
                 self.store.stopping_run = true;
-                let id = self.next_req_id("abort");
-                return vec![AppCommand::control(
-                    Some(id),
+                let mut cmds = vec![AppCommand::control(
+                    Some(self.next_req_id("abort")),
                     Message::TurnAbort(TurnAbortPayload {
                         target_run_id: Some(run_id),
                     }),
                 )];
+                if !self.store.pending_steering.is_empty() || !self.store.pending_follow_up.is_empty() {
+                    let req_id = self.next_req_id("clearq");
+                    self.pending_ops.insert(req_id.clone(), PendingControlOp::ClearQueue);
+                    cmds.push(AppCommand::control(
+                        Some(req_id),
+                        Message::TurnClearQueue(SessionOpPayload {
+                            params: serde_json::json!({}),
+                        }),
+                    ));
+                }
+                return cmds;
+            }
+            if self.store.condense_progress.active {
+                self.last_esc_at = None;
+                return vec![
+                    AppCommand::control(
+                        None,
+                        Message::TurnAbortCompaction(SessionOpPayload {
+                            params: serde_json::json!({}),
+                        }),
+                    ),
+                    AppCommand::control(
+                        None,
+                        Message::TurnAbortRetry(SessionOpPayload {
+                            params: serde_json::json!({}),
+                        }),
+                    ),
+                ];
             }
             if self.active_bash_entry_id.is_some() {
                 self.last_esc_at = None;
@@ -1071,13 +1189,22 @@ impl AppState {
                     }),
                 )];
             }
+            if self.composer.text().starts_with('!') {
+                self.last_esc_at = None;
+                self.composer.clear();
+                return Vec::new();
+            }
             if self.composer.is_empty() {
                 if self
                     .last_esc_at
                     .is_some_and(|prev| now.duration_since(prev) <= DOUBLE_ESC_WINDOW)
                 {
                     self.last_esc_at = None;
-                    return commands::open_tree_selector(self);
+                    return match self.double_escape_action.as_str() {
+                        "none" => Vec::new(),
+                        "fork" => commands::dispatch_composer_command(self, "/fork").unwrap_or_default(),
+                        _ => commands::open_tree_selector(self),
+                    };
                 }
                 self.last_esc_at = Some(now);
             } else {
@@ -1090,11 +1217,26 @@ impl AppState {
         if matches_key(seq, "ctrl+l", ctx) {
             return commands::open_model_selector(self);
         }
-        if matches_key(seq, "ctrl+shift+p", ctx) || matches_key(seq, "shift+ctrl+p", ctx) {
+        if matches_key(seq, "ctrl+shift+p", ctx)
+            || matches_key(seq, "shift+ctrl+p", ctx)
+            || matches_key(seq, "alt+p", ctx)
+        {
             return commands::cycle_model(self, CycleDirection::Backward);
         }
         if matches_key(seq, "ctrl+p", ctx) {
             return commands::cycle_model(self, CycleDirection::Forward);
+        }
+        if matches_key(seq, "alt+up", ctx)
+            && (!self.store.pending_steering.is_empty() || !self.store.pending_follow_up.is_empty())
+        {
+            let req_id = self.next_req_id("clearq");
+            self.pending_ops.insert(req_id.clone(), PendingControlOp::ClearQueue);
+            return vec![AppCommand::control(
+                Some(req_id),
+                Message::TurnClearQueue(SessionOpPayload {
+                    params: serde_json::json!({}),
+                }),
+            )];
         }
         if matches_key(seq, "shift+tab", ctx) {
             return commands::cycle_thinking_level(self);
@@ -1146,11 +1288,32 @@ impl AppState {
         if matches_key(seq, "ctrl+z", ctx) {
             return vec![AppCommand::Suspend];
         }
-        if !self.store.bg_shell.sessions.is_empty()
-            && let Some(wk) = tty_seq_to_widget_key(seq, ctx)
-            && let Some(act) = self.store.bg_shell.handle_key(wk)
-        {
-            return panels::handle_bg_shell_action(self, act);
+        if !self.store.bg_shell.sessions.is_empty() {
+            let act = if matches_key(seq, &self.appearance.bg_shell_toggle_shortcut, ctx) {
+                self.store.bg_shell.trigger_toggle()
+            } else if matches_key(seq, &self.appearance.bg_shell_prev_shortcut, ctx) {
+                self.store.bg_shell.trigger_step(-1)
+            } else if matches_key(seq, &self.appearance.bg_shell_next_shortcut, ctx) {
+                self.store.bg_shell.trigger_step(1)
+            } else if matches_key(seq, &self.appearance.bg_shell_close_shortcut, ctx) {
+                self.store.bg_shell.trigger_close()
+            } else {
+                tty_seq_to_widget_key(seq, ctx).and_then(|wk| self.store.bg_shell.handle_key(wk))
+            };
+            if let Some(act) = act {
+                return panels::handle_bg_shell_action(self, act);
+            }
+        }
+        for ext_key in ["ctrl+shift+s", "ctrl+shift+w", "ctrl+shift+g", "ctrl+shift+b"] {
+            if matches_key(seq, ext_key, ctx) {
+                return vec![AppCommand::control(
+                    None,
+                    Message::ShortcutInvoke(ShortcutInvokePayload {
+                        key: ext_key.to_string(),
+                        session_epoch: self.store.session_epoch,
+                    }),
+                )];
+            }
         }
         if matches_key(seq, "pageUp", ctx) {
             let step = usize::from(self.last_geometry.transcript.height.max(6));
@@ -1219,10 +1382,23 @@ impl AppState {
         now: Instant,
     ) -> Vec<AppCommand> {
         self.mark_full_dirty();
-        if self.modals.boot.is_some()
-            || self.modals.login.is_some()
-            || !self.modals.decisions.is_empty()
-        {
+        if let Some(boot) = &mut self.modals.boot {
+            if event.action == MouseAction::WheelUp {
+                boot.move_up();
+            } else if event.action == MouseAction::WheelDown {
+                boot.move_down();
+            }
+            return Vec::new();
+        }
+        if self.modals.login.is_some() {
+            return Vec::new();
+        }
+        if let Some(decision) = self.modals.active_decision_mut() {
+            if event.action == MouseAction::WheelUp {
+                decision.move_up();
+            } else if event.action == MouseAction::WheelDown {
+                decision.move_down();
+            }
             return Vec::new();
         }
         if let Some(q) = &self.modals.questionnaire {
@@ -1243,6 +1419,26 @@ impl AppState {
         if !self.modals.overlays.is_empty() {
             let w_ev = self.translate_widget_mouse(event);
             return panels::handle_metis_overlay_mouse(self, w_ev);
+        }
+
+        let sticky_header = self.last_geometry.sticky_header;
+        if !sticky_header.is_empty()
+            && sticky_header.contains(event.x, event.y)
+            && self.last_sticky_entry_id.is_some()
+        {
+            if event.action == MouseAction::Press && event.button == MouseButton::Left {
+                self.last_left_press = Some((event.x, event.y));
+                return Vec::new();
+            }
+            if event.action == MouseAction::Release
+                && self.last_left_press.take() == Some((event.x, event.y))
+                && let Some(entry_id) = self.last_sticky_entry_id.clone()
+            {
+                self.selection.clear();
+                self.store.doc.jump_to_entry_top(&entry_id);
+                let view_h = usize::from(self.last_geometry.transcript.height.max(6));
+                return self.sync_viewport_history_cmds(view_h);
+            }
         }
 
         let transcript = self.last_geometry.transcript;
@@ -1294,6 +1490,22 @@ impl AppState {
 
         let now_ms = now.saturating_duration_since(self.started_at).as_secs_f64() * 1000.0;
         if let Some(delta) = wheel.signed_delta(&event, now_ms) {
+            if transcript.contains(event.x, event.y) {
+                let local_row = usize::from(event.y - transcript.y);
+                if let Some(card) = self
+                    .last_clickable_cards
+                    .iter()
+                    .find(|c| {
+                        c.custom_type == "thinking"
+                            && local_row >= c.start_row_in_viewport
+                            && local_row < c.end_row_in_viewport
+                    })
+                    .cloned()
+                    && self.store.doc.scroll_thinking_peek(&card.entry_id, delta)
+                {
+                    return Vec::new();
+                }
+            }
             self.selection.clear();
             self.store.doc.scroll_by(delta, view_h);
             return if delta < 0 {
@@ -1304,6 +1516,9 @@ impl AppState {
         }
 
         match event.action {
+            MouseAction::Press if event.button == MouseButton::Right => {
+                self.last_right_press = Some((event.x, event.y));
+            }
             MouseAction::Press if event.button == MouseButton::Left => {
                 self.last_left_press = Some((event.x, event.y));
                 if !scrollbar.is_empty() && scrollbar.contains(event.x, event.y) {
@@ -1340,8 +1555,43 @@ impl AppState {
                 }
             }
             MouseAction::Release => {
+                let right_pos = self.last_right_press.take();
+                if right_pos == Some((event.x, event.y)) {
+                    if self.last_geometry.composer_box.contains(event.x, event.y) {
+                        return vec![AppCommand::PasteFromClipboard];
+                    }
+                    if transcript.contains(event.x, event.y) {
+                        let local_row = usize::from(event.y - transcript.y);
+                        if let Some(card) = self
+                            .last_clickable_cards
+                            .iter()
+                            .find(|c| {
+                                c.custom_type == "thinking"
+                                    && local_row >= c.start_row_in_viewport
+                                    && local_row < c.end_row_in_viewport
+                            })
+                            .cloned()
+                        {
+                            self.selection.clear();
+                            self.store.doc.click_thinking_entry(&card.entry_id, true);
+                            return Vec::new();
+                        }
+                    }
+                }
                 let clicked_pos = self.last_left_press.take();
                 self.selection.on_release();
+                if clicked_pos != Some((event.x, event.y))
+                    && self.copy_on_select
+                    && self.selection.has_selection()
+                {
+                    self.sync_last_transcript_rows();
+                    if let Some(text) = self.selection.extract_text(&self.last_transcript_rows) {
+                        let chars = text.chars().count();
+                        self.store
+                            .push_notification(NotifyLevel::Info, format!("Copied {chars} chars"));
+                        return vec![AppCommand::CopyToClipboard(text)];
+                    }
+                }
                 if clicked_pos == Some((event.x, event.y)) {
                     let click_ev = WidgetMouseEvent {
                         x: event.x,
@@ -1368,10 +1618,19 @@ impl AppState {
                                     && local_row < c.end_row_in_viewport
                             })
                             .cloned()
-                            && card.custom_type == "goal-judge-summary"
                         {
                             self.selection.clear();
-                            return panels::open_goal_judge_from_entry(self, &card.entry_id);
+                            if card.custom_type == "goal-judge-summary" {
+                                return panels::open_goal_judge_from_entry(self, &card.entry_id);
+                            }
+                            if card.custom_type == "thinking" {
+                                self.store.doc.click_thinking_entry(&card.entry_id, false);
+                                return Vec::new();
+                            }
+                            if card.custom_type == "collapsible" {
+                                self.store.doc.toggle_entry_expanded(&card.entry_id);
+                                return Vec::new();
+                            }
                         }
                     }
                 }
@@ -1540,6 +1799,13 @@ impl AppState {
     }
 
     fn handle_composer_key(&mut self, seq: &str, ctx: KeyContext) -> Vec<AppCommand> {
+        if matches_key(seq, "tab", ctx) && self.composer.autocomplete.is_none() && !self.composer.is_empty() {
+            return self.maybe_completion_query_cmd();
+        }
+        if matches_key(seq, "alt+enter", ctx) && self.store.active_run_id.is_some() {
+            let text = self.composer.expand_text();
+            return self.submit_composer_text(text, true);
+        }
         if matches_key(seq, "shift+enter", ctx)
             || matches_key(seq, "alt+enter", ctx)
             || matches_key(seq, "ctrl+j", ctx)
@@ -1550,53 +1816,7 @@ impl AppState {
         if matches_key(seq, "enter", ctx) {
             match self.composer.handle_enter() {
                 EnterOutcome::InsertedNewline => return Vec::new(),
-                EnterOutcome::Submit(text) => {
-                    let attached_refs = self.composer.build_attachment_refs();
-                    if text.trim().is_empty() && attached_refs.is_empty() {
-                        return Vec::new();
-                    }
-                    if attached_refs.is_empty()
-                        && let Some(cmd_results) = commands::dispatch_composer_command(self, &text)
-                    {
-                        return cmd_results;
-                    }
-                    if self.store.connection.is_disconnected() {
-                        self.store.push_notification(
-                            NotifyLevel::Error,
-                            "Backend disconnected — cannot submit prompts in read-only mode",
-                        );
-                        return Vec::new();
-                    }
-                    let req_id = self.next_req_id("turn");
-                    let prompt_env = WireEnvelope::control(
-                        Some(req_id.clone()),
-                        None,
-                        Message::TurnPrompt(TurnPromptPayload {
-                            text: text.clone(),
-                            images: attached_refs,
-                            expand_templates: None,
-                        }),
-                    );
-                    if let Err(err) = metis_tui_protocol::encode_json_line(
-                        &prompt_env,
-                        self.store.limits.max_json_line_bytes,
-                    ) {
-                        self.store.push_notification(
-                            NotifyLevel::Error,
-                            format!(
-                                "Prompt exceeds {} KiB frame limit ({err}) — draft preserved",
-                                self.store.limits.max_json_line_bytes / 1024
-                            ),
-                        );
-                        return Vec::new();
-                    }
-                    let attached_files = self.composer.attached_images().to_vec();
-                    self.composer
-                        .reset_after_submit_with_images(&text, attached_files.clone());
-                    self.pending_prompts
-                        .push_back((req_id, text, attached_files));
-                    return vec![AppCommand::SendEnvelope(Box::new(prompt_env))];
-                }
+                EnterOutcome::Submit(text) => return self.submit_composer_text(text, false),
             }
         }
 
@@ -1674,6 +1894,68 @@ impl AppState {
             return self.maybe_completion_query_cmd();
         }
         Vec::new()
+    }
+
+    fn submit_composer_text(&mut self, text: String, follow_up: bool) -> Vec<AppCommand> {
+        let attached_refs = self.composer.build_attachment_refs();
+        if text.trim().is_empty() && attached_refs.is_empty() {
+            return Vec::new();
+        }
+        if !follow_up
+            && attached_refs.is_empty()
+            && let Some(cmd_results) = commands::dispatch_composer_command(self, &text)
+        {
+            return cmd_results;
+        }
+        if self.store.connection.is_disconnected() {
+            self.store.push_notification(
+                NotifyLevel::Error,
+                "Backend disconnected — cannot submit prompts in read-only mode",
+            );
+            return Vec::new();
+        }
+        let is_streaming_message = self.store.active_run_id.is_some() && !text.trim_start().starts_with('/');
+        let req_id = self.next_req_id(if follow_up {
+            "followup"
+        } else if is_streaming_message {
+            "steer"
+        } else {
+            "turn"
+        });
+        let payload = TurnPromptPayload {
+            text: text.clone(),
+            images: attached_refs,
+            expand_templates: None,
+        };
+        let msg = if follow_up && self.store.active_run_id.is_some() {
+            Message::TurnFollowUp(payload)
+        } else if is_streaming_message {
+            Message::TurnSteer(payload)
+        } else {
+            Message::TurnPrompt(payload)
+        };
+        let is_turn_prompt = matches!(msg, Message::TurnPrompt(_));
+        let prompt_env = WireEnvelope::control(Some(req_id.clone()), None, msg);
+        if let Err(err) = metis_tui_protocol::encode_json_line(
+            &prompt_env,
+            self.store.limits.max_json_line_bytes,
+        ) {
+            self.store.push_notification(
+                NotifyLevel::Error,
+                format!(
+                    "Prompt exceeds {} KiB frame limit ({err}) — draft preserved",
+                    self.store.limits.max_json_line_bytes / 1024
+                ),
+            );
+            return Vec::new();
+        }
+        let attached_files = self.composer.attached_images().to_vec();
+        self.composer
+            .reset_after_submit_with_images(&text, attached_files.clone());
+        if is_turn_prompt {
+            self.pending_prompts.push_back((req_id, text, attached_files));
+        }
+        vec![AppCommand::SendEnvelope(Box::new(prompt_env))]
     }
 
     fn build_history_open_cmd(&mut self, view_kind: HistoryViewKind) -> AppCommand {
@@ -1789,7 +2071,7 @@ impl AppState {
     }
 
     fn maybe_completion_query_cmd(&mut self) -> Vec<AppCommand> {
-        if self.store.connection.is_disconnected() || !self.store.connection.is_ready() {
+        if self.store.connection.is_disconnected() {
             self.composer.autocomplete = None;
             self.pending_search = None;
             return Vec::new();
@@ -1799,17 +2081,15 @@ impl AppState {
             self.pending_search = None;
             return Vec::new();
         };
-        let req_id = self.next_req_id("comp");
-        let trigger = query.trigger.clone();
-        let prefix = query.prefix.clone();
-        let draft_rev = query.draft_rev;
-        let cursor = query.cursor;
-        let limit = query.limit;
-        let host_env = WireEnvelope::control(Some(req_id), None, Message::CompletionQuery(query));
-
-        if trigger == CompletionTrigger::Mention && self.search_daemon_enabled {
+        if query.trigger == CompletionTrigger::Mention && self.search_daemon_enabled {
+            let req_id = self.next_req_id("comp");
+            let prefix = query.prefix.clone();
+            let draft_rev = query.draft_rev;
+            let cursor = query.cursor;
+            let limit = query.limit;
             let token_utf16_len = 1u32.saturating_add(prefix.encode_utf16().count() as u32);
             let replace_start = cursor.saturating_sub(token_utf16_len);
+            let host_env = WireEnvelope::control(Some(req_id), None, Message::CompletionQuery(query));
             self.pending_search = Some(PendingSearchQuery {
                 daemon_gen: None,
                 draft_rev,
@@ -1822,7 +2102,36 @@ impl AppState {
                 limit,
             }];
         }
-
+        if !self.store.connection.is_ready() {
+            if query.trigger == CompletionTrigger::Slash {
+                let needle = query.prefix.to_ascii_lowercase();
+                let items: Vec<CompletionItem> = DORMANT_SLASH_CATALOG
+                    .iter()
+                    .filter(|(cmd, _)| cmd.trim_start_matches('/').starts_with(&needle))
+                    .take(query.limit as usize)
+                    .map(|(cmd, desc)| CompletionItem {
+                        value: format!("{cmd} "),
+                        label: (*cmd).to_string(),
+                        description: Some((*desc).to_string()),
+                        kind: Some("command".to_string()),
+                    })
+                    .collect();
+                let token_utf16_len = 1u32.saturating_add(query.prefix.encode_utf16().count() as u32);
+                self.composer.apply_completion_result(CompletionResultPayload {
+                    draft_rev: query.draft_rev,
+                    replace_start: query.cursor.saturating_sub(token_utf16_len),
+                    replace_end: query.cursor,
+                    coord_unit: CoordUnit::Utf16CodeUnit,
+                    items,
+                });
+            } else {
+                self.composer.autocomplete = None;
+            }
+            self.pending_search = None;
+            return Vec::new();
+        }
+        let req_id = self.next_req_id("comp");
+        let host_env = WireEnvelope::control(Some(req_id), None, Message::CompletionQuery(query));
         self.pending_search = None;
         vec![AppCommand::SendEnvelope(Box::new(host_env))]
     }
@@ -2001,7 +2310,7 @@ mod tests {
             .expect("submit envelope id");
 
         let ack_cmds = st.handle_host_envelope(WireEnvelope::control(
-            Some(req_id.clone()),
+            Some(req_id),
             None,
             Message::TurnAck(TurnAckPayload {
                 disposition: TurnDisposition::Started,

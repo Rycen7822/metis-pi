@@ -158,7 +158,7 @@ pub(super) fn hydrate_from_history_item(
                         let id = str_field(block, &["id"]).unwrap_or_default();
                         let args_summary = block
                             .get("arguments")
-                            .and_then(|a| str_field(a, &["path", "command", "pattern"]));
+                            .and_then(|a| format_tool_args_summary(&name, a));
                         let language = args_summary.as_deref().and_then(infer_language_from_summary);
                         body.child_tools.push(ToolCardData {
                             card: CompactToolCard {
@@ -189,7 +189,12 @@ pub(super) fn hydrate_from_history_item(
         }
     }
 
-    if body.blocks.is_empty() && body.tool_card.is_none() {
+    if let Some(msg) = item.body.as_ref().and_then(|v| v.get("message")) {
+        body.stop_reason = str_field(msg, &["stopReason"]);
+        body.error_message = str_field(msg, &["errorMessage"]);
+    }
+
+    if body.blocks.is_empty() && body.tool_card.is_none() && body.child_tools.is_empty() {
         let text = extract_body_or_preview_text(item);
         if !text.is_empty() {
             body.blocks.push(ContentBlock {
@@ -201,7 +206,7 @@ pub(super) fn hydrate_from_history_item(
         }
     }
 
-    if matches!(kind, EntryKind::Custom(_)) {
+    if matches!(kind, EntryKind::Custom(_) | EntryKind::Compaction | EntryKind::BranchSummary) {
         body.custom_payload = item.body.clone();
     }
 
@@ -232,6 +237,34 @@ fn hydrate_image_blocks(content: Option<&Value>, image_ids: &mut KittyIdAllocato
             out.push(img);
         }
     }
+}
+
+fn format_tool_args_summary(tool_name: &str, args: &Value) -> Option<String> {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    if lower == "read"
+        && let Some(p) = str_field(args, &["path", "file_path"])
+    {
+        let offset = args.get("offset").and_then(Value::as_u64).filter(|&n| n > 0);
+        let limit = args.get("limit").and_then(Value::as_u64).filter(|&n| n > 0);
+        let suffix = match (offset, limit) {
+            (Some(s), Some(l)) => format!(":{s}-{}", s + l - 1),
+            (Some(s), None) => format!(":{s}"),
+            (None, Some(l)) => format!(":1-{l}"),
+            (None, None) => String::new(),
+        };
+        return Some(format!("{p}{suffix}"));
+    }
+    if lower == "grep" || lower == "ffgrep" {
+        let pat = str_field(args, &["pattern"]);
+        let path = str_field(args, &["path"]);
+        if let (Some(pat), Some(p)) = (&pat, &path) {
+            return Some(format!("\"{pat}\" in {p}"));
+        }
+        if let Some(pat) = pat {
+            return Some(format!("\"{pat}\""));
+        }
+    }
+    str_field(args, &["path", "file_path", "command", "pattern"])
 }
 
 pub(super) fn infer_language_from_summary(summary: &str) -> Option<String> {
