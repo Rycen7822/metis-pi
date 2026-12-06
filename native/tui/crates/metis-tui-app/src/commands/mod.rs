@@ -180,7 +180,7 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
                 Message::TurnCompact(TurnCompactPayload {
                     custom_instructions,
                 }),
-                PendingControlOp::Notice("Context compaction requested"),
+                PendingControlOp::Notice("Context compacted"),
             )
         }
         "/name" => {

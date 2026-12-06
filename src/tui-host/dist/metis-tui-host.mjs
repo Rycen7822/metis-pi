@@ -5849,7 +5849,6 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
   let compactionInFlight;
   let startupPromptConsumed = false;
   const clearCompactionIndicator = () => {
-    boundUiContext?.setWidget("metis-condense-progress", void 0);
     if (!currentRunId) {
       boundUiContext?.setWorkingMessage(void 0);
       boundUiContext?.setWorkingVisible(false);
@@ -6348,8 +6347,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             ...error ? { error } : {}
           });
         } else if (type === "compaction_start") {
-          const label = ev.reason === "manual" ? "Compacting context\u2026 (esc to cancel)" : "Auto-compacting context\u2026 (esc to cancel)";
-          boundUiContext?.setWidget("metis-condense-progress", [label], { placement: "aboveEditor" });
+          const label = ev.reason === "manual" ? "Compacting context\u2026" : "Auto-compacting context\u2026";
           boundUiContext?.setWorkingMessage(label);
           boundUiContext?.setWorkingVisible(true);
         } else if (type === "compaction_end") {

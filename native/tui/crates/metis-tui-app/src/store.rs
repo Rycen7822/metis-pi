@@ -121,6 +121,7 @@ pub struct AppStore {
     pub footer_snapshot: FooterSnapshot,
     pub speed_tracker: OutputSpeedTracker,
     pub run_started_at: Option<Instant>,
+    working_started_at: Option<Instant>,
     thinking_started_at: Option<Instant>,
     accumulated_thinking_ms: u64,
     has_calibrated_speed_for_run: bool,
@@ -171,6 +172,7 @@ impl AppStore {
             footer_snapshot: FooterSnapshot::default(),
             speed_tracker: OutputSpeedTracker::default(),
             run_started_at: None,
+            working_started_at: None,
             thinking_started_at: None,
             accumulated_thinking_ms: 0,
             has_calibrated_speed_for_run: false,
@@ -250,7 +252,10 @@ impl AppStore {
     fn sync_active_tools(&mut self) {
         self.working_indicator.snapshot.active_tool_first = self.active_tools.first().cloned();
         self.working_indicator.snapshot.active_tool_count = self.active_tools.len();
-        if self.working_indicator.snapshot.phase != ActivityPhase::WaitingForInput {
+        if !matches!(
+            self.working_indicator.snapshot.phase,
+            ActivityPhase::WaitingForInput | ActivityPhase::Compacting
+        ) {
             let writing_tool = self.active_tools.iter().any(|t| t.eq_ignore_ascii_case("write"));
             self.working_indicator.snapshot.phase = if writing_tool {
                 ActivityPhase::Writing
@@ -261,7 +266,7 @@ impl AppStore {
     }
 
     pub fn sync_working_elapsed(&mut self, now: Instant) {
-        if let Some(started) = self.run_started_at {
+        if let Some(started) = self.run_started_at.or(self.working_started_at) {
             self.working_indicator.snapshot.elapsed_ms = now.saturating_duration_since(started).as_millis() as u64;
         }
         if let Some(t_start) = self.thinking_started_at {
@@ -371,6 +376,7 @@ impl AppStore {
         self.working.visible = false;
         self.working.message = None;
         self.run_started_at = None;
+        self.working_started_at = None;
         self.active_tools.clear();
         self.working_indicator.set_snapshot(WorkingSnapshot::default());
         let summary = summarize_disconnect_diagnostics(&diagnostics);
@@ -701,6 +707,7 @@ impl AppStore {
                 self.working.visible = false;
                 self.working.message = None;
                 self.run_started_at = None;
+                self.working_started_at = None;
                 self.thinking_started_at = None;
                 self.accumulated_thinking_ms = 0;
                 self.has_calibrated_speed_for_run = false;
@@ -868,23 +875,49 @@ impl AppStore {
                 }
             }
             Message::Working(p) => {
+                let was_visible = self.working.visible;
                 self.working.visible = p.visible;
                 if p.message.is_some() {
                     self.working.message = p.message.clone();
+                } else if !p.visible {
+                    self.working.message = None;
                 }
-                let mut snap = self.working_indicator.snapshot.clone();
-                snap.active = p.visible || self.active_run_id.is_some();
-                if let Some(msg) = p.message.as_deref() {
-                    let lower = msg.to_ascii_lowercase();
-                    if lower.contains("waiting") || lower.contains("input") {
-                        snap.phase = ActivityPhase::WaitingForInput;
-                    } else if lower.contains("writing") {
-                        snap.phase = ActivityPhase::Writing;
+                if !p.visible {
+                    self.working_started_at = None;
+                    if self.active_run_id.is_none() {
+                        self.working_indicator.set_snapshot(WorkingSnapshot::default());
                     } else {
-                        snap.phase = ActivityPhase::Working;
+                        let mut snap = self.working_indicator.snapshot.clone();
+                        snap.active = true;
+                        if snap.phase == ActivityPhase::Compacting {
+                            snap.phase = ActivityPhase::Working;
+                        }
+                        self.working_indicator.set_snapshot(snap);
                     }
+                } else {
+                    if !was_visible || self.working_started_at.is_none() {
+                        self.working_started_at = Some(Instant::now());
+                    }
+                    let mut snap = if self.active_run_id.is_some() {
+                        self.working_indicator.snapshot.clone()
+                    } else {
+                        WorkingSnapshot::default()
+                    };
+                    snap.active = true;
+                    if let Some(msg) = p.message.as_deref() {
+                        let lower = msg.to_ascii_lowercase();
+                        if lower.contains("compact") {
+                            snap.phase = ActivityPhase::Compacting;
+                        } else if lower.contains("waiting") || lower.contains("input") {
+                            snap.phase = ActivityPhase::WaitingForInput;
+                        } else if lower.contains("writing") {
+                            snap.phase = ActivityPhase::Writing;
+                        } else {
+                            snap.phase = ActivityPhase::Working;
+                        }
+                    }
+                    self.working_indicator.set_snapshot(snap);
                 }
-                self.working_indicator.set_snapshot(snap);
             }
             Message::Title(p) => {
                 effects.push(StoreEffect::SetTerminalTitle(p.title));

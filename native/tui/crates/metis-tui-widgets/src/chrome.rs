@@ -48,6 +48,7 @@ pub enum ActivityPhase {
     Working,
     Writing,
     WaitingForInput,
+    Compacting,
 }
 
 impl ActivityPhase {
@@ -56,6 +57,14 @@ impl ActivityPhase {
             Self::Working => "Working",
             Self::Writing => "Writing",
             Self::WaitingForInput => "Waiting for input",
+            Self::Compacting => "Compacting context…",
+        }
+    }
+
+    pub const fn interrupt_hint(self) -> &'static str {
+        match self {
+            Self::Compacting => "esc to cancel",
+            _ => INTERRUPT_HINT,
         }
     }
 }
@@ -311,7 +320,7 @@ impl WorkingIndicator {
         if has_item {
             details.push_str(" · ");
         }
-        details.push_str(INTERRUPT_HINT);
+        details.push_str(self.snapshot.phase.interrupt_hint());
         details.push(')');
     }
 

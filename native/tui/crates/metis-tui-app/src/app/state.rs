@@ -16,9 +16,9 @@ use metis_tui_tty::keys::{KeyContext, is_key_release, matches_key};
 use metis_tui_tty::mouse::{MouseAction, MouseButton, MouseEvent, WheelScrollAccelerator};
 use metis_tui_visual::{CellDimensions, KittyImageCache, PastedImageFile};
 use metis_tui_widgets::{
-    FileAutocompleteResult, FooterAction, GitChangeSummary, MouseButton as WidgetMouseButton,
-    MouseEvent as WidgetMouseEvent, MouseKind as WidgetMouseKind, QuestionnaireOutcome,
-    ServiceOutcome, SubagentWidgetAction, find_git_root_and_branch,
+    ActivityPhase, FileAutocompleteResult, FooterAction, GitChangeSummary,
+    MouseButton as WidgetMouseButton, MouseEvent as WidgetMouseEvent, MouseKind as WidgetMouseKind,
+    QuestionnaireOutcome, ServiceOutcome, SubagentWidgetAction, find_git_root_and_branch,
 };
 
 use crate::appearance_config::AppearanceConfig;
@@ -1370,7 +1370,10 @@ impl AppState {
                 }
                 return cmds;
             }
-            if self.store.condense_progress.active {
+            if self.store.condense_progress.active
+                || (self.store.working_indicator.snapshot.active
+                    && self.store.working_indicator.snapshot.phase == ActivityPhase::Compacting)
+            {
                 self.last_esc_at = None;
                 return vec![
                     AppCommand::control(
