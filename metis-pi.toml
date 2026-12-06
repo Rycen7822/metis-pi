@@ -445,3 +445,11 @@ hnswRetentionDays = 15
 # API key/token、认证请求头保留在同目录 web-search.json，可继续用 $ENV / !command；不要写在 TOML。
 # [webAccess.ssrf]
 # trustEnvProxy = false               # true 将远端 DNS 安全交给可信代理；否则代理须支持 CONNECT
+
+# =============================================================================
+# 9. 自定义模型 Provider / Custom providers
+# =============================================================================
+[customProviders]
+enabled = true
+# 启动会话时是否后台自动同步已绑定 models.dev 的自定义 provider 目录。
+autoSync = true
