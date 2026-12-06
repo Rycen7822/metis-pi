@@ -99,6 +99,10 @@ pub struct AppState {
     pub double_escape_action: String,
     pub copy_on_select: bool,
     pub show_hardware_cursor: bool,
+    pub external_editor: Option<String>,
+    pub available_thinking_levels: Vec<String>,
+    pub extension_shortcuts: Vec<(String, String)>,
+    pub keybinding_overrides: HashMap<String, Vec<String>>,
 
     pub last_geometry: FrameGeometry,
     pub last_transcript_rows: Vec<StyledRow>,
@@ -158,7 +162,11 @@ impl AppState {
             search_daemon_enabled: false,
             double_escape_action: "tree".to_string(),
             copy_on_select: false,
-            show_hardware_cursor: false,
+            show_hardware_cursor: true,
+            external_editor: None,
+            available_thinking_levels: Vec::new(),
+            extension_shortcuts: Vec::new(),
+            keybinding_overrides: load_keybinding_overrides(),
             last_geometry: FrameGeometry::default(),
             last_transcript_rows: Vec::new(),
             last_clickable_cards: Vec::new(),
@@ -554,7 +562,8 @@ impl AppState {
             ansi.push_str(&meta.kitty_deletions);
         }
         ansi.push_str(&emitter.emit(prev, &buf));
-        Self::append_cursor_escape(meta.geometry.hardware_cursor, &mut ansi);
+        let cursor = self.show_hardware_cursor.then_some(meta.geometry.hardware_cursor).flatten();
+        Self::append_cursor_escape(cursor, &mut ansi);
         (buf, ansi)
     }
 
@@ -578,7 +587,11 @@ impl AppState {
                 self.ansi_buf.clear();
                 emitter.emit_into(&self.front_buf, &self.back_buf, false, &mut self.ansi_buf);
                 if !self.ansi_buf.is_empty() {
-                    Self::append_cursor_escape(self.last_geometry.hardware_cursor, &mut self.ansi_buf);
+                    let cursor = self
+                        .show_hardware_cursor
+                        .then_some(self.last_geometry.hardware_cursor)
+                        .flatten();
+                    Self::append_cursor_escape(cursor, &mut self.ansi_buf);
                 }
                 std::mem::swap(&mut self.front_buf, &mut self.back_buf);
                 self.shimmer_only_pending = false;
@@ -610,7 +623,8 @@ impl AppState {
         }
         let full_redraw = !self.has_front_buf;
         emitter.emit_into(&self.front_buf, &self.back_buf, full_redraw, &mut self.ansi_buf);
-        Self::append_cursor_escape(meta.geometry.hardware_cursor, &mut self.ansi_buf);
+        let cursor = self.show_hardware_cursor.then_some(meta.geometry.hardware_cursor).flatten();
+        Self::append_cursor_escape(cursor, &mut self.ansi_buf);
 
         std::mem::swap(&mut self.front_buf, &mut self.back_buf);
         self.has_front_buf = true;
@@ -1134,7 +1148,11 @@ impl AppState {
                 .map_or_else(Vec::new, |wk| panels::handle_metis_overlay_key(self, wk));
         }
 
-        if matches_key(seq, "ctrl+c", ctx) && self.selection.has_selection() {
+        if matches_key(seq, "ctrl+c", ctx)
+            && self.selection.has_selection()
+            && self.appearance.selection_copy_enabled
+            && self.appearance.selection_copy_ctrl_c
+        {
             self.sync_last_transcript_rows();
             let copied = self.selection.extract_text(&self.last_transcript_rows);
             self.selection.clear();
@@ -1261,19 +1279,35 @@ impl AppState {
         }
         self.last_esc_at = None;
 
-        if matches_key(seq, "ctrl+l", ctx) {
+        if !self.extension_shortcuts.is_empty() {
+            for (ext_key, _) in &self.extension_shortcuts {
+                if matches_key(seq, ext_key, ctx) {
+                    return vec![AppCommand::control(
+                        None,
+                        Message::ShortcutInvoke(ShortcutInvokePayload {
+                            key: ext_key.clone(),
+                            session_epoch: self.store.session_epoch,
+                        }),
+                    )];
+                }
+            }
+        }
+
+        if self.matches_action("selectModel", &["ctrl+l"], seq, ctx) {
             return commands::open_model_selector(self);
         }
-        if matches_key(seq, "ctrl+shift+p", ctx)
-            || matches_key(seq, "shift+ctrl+p", ctx)
-            || matches_key(seq, "alt+p", ctx)
-        {
+        if self.matches_action(
+            "cycleModelBackward",
+            &["ctrl+shift+p", "shift+ctrl+p", "alt+p"],
+            seq,
+            ctx,
+        ) {
             return commands::cycle_model(self, CycleDirection::Backward);
         }
-        if matches_key(seq, "ctrl+p", ctx) {
+        if self.matches_action("cycleModelForward", &["ctrl+p"], seq, ctx) {
             return commands::cycle_model(self, CycleDirection::Forward);
         }
-        if matches_key(seq, "alt+up", ctx) || matches_key(seq, "alt+q", ctx) {
+        if self.matches_action("dequeue", &["alt+up", "alt+q"], seq, ctx) {
             if !self.store.pending_steering.is_empty() || !self.store.pending_follow_up.is_empty() {
                 let req_id = self.next_req_id("clearq");
                 self.pending_ops.insert(req_id.clone(), PendingControlOp::ClearQueue);
@@ -1290,10 +1324,10 @@ impl AppState {
                 return Vec::new();
             }
         }
-        if matches_key(seq, "shift+tab", ctx) {
+        if self.matches_action("cycleThinkingLevel", &["shift+tab"], seq, ctx) {
             return commands::cycle_thinking_level(self);
         }
-        if matches_key(seq, "ctrl+x", ctx) {
+        if self.matches_action("copy", &["ctrl+x"], seq, ctx) {
             return commands::copy_selection_or_latest_assistant(self);
         }
         if matches_key(seq, "ctrl+shift+f", ctx)
@@ -1317,7 +1351,7 @@ impl AppState {
             self.store.doc.jump_to_ratio(0.0, view_h);
             return self.sync_viewport_history_cmds(view_h);
         }
-        if matches_key(seq, "ctrl+o", ctx) {
+        if self.matches_action("expandTools", &["ctrl+o"], seq, ctx) {
             let expanded = self.store.toggle_tools_expanded();
             self.store.push_notification(
                 NotifyLevel::Info,
@@ -1329,7 +1363,7 @@ impl AppState {
                 Vec::new()
             };
         }
-        if matches_key(seq, "ctrl+t", ctx) {
+        if self.matches_action("toggleThinking", &["ctrl+t"], seq, ctx) {
             let expanded = self.store.toggle_thinking_visible();
             self.store.push_notification(
                 NotifyLevel::Info,
@@ -1347,13 +1381,13 @@ impl AppState {
             }
             return cmds;
         }
-        if matches_key(seq, "ctrl+v", ctx) || matches_key(seq, "alt+v", ctx) {
+        if self.matches_action("pasteImage", &["ctrl+v", "alt+v"], seq, ctx) {
             return vec![AppCommand::PasteFromClipboard];
         }
-        if matches_key(seq, "ctrl+g", ctx) {
+        if self.matches_action("externalEditor", &["ctrl+g"], seq, ctx) {
             return vec![AppCommand::OpenExternalEditor];
         }
-        if matches_key(seq, "ctrl+z", ctx) {
+        if self.matches_action("suspend", &["ctrl+z"], seq, ctx) {
             return vec![AppCommand::Suspend];
         }
         if !self.store.bg_shell.sessions.is_empty() {
@@ -1372,15 +1406,17 @@ impl AppState {
                 return panels::handle_bg_shell_action(self, act);
             }
         }
-        for ext_key in ["ctrl+shift+s", "ctrl+shift+w", "ctrl+shift+g", "ctrl+shift+b"] {
-            if matches_key(seq, ext_key, ctx) {
-                return vec![AppCommand::control(
-                    None,
-                    Message::ShortcutInvoke(ShortcutInvokePayload {
-                        key: ext_key.to_string(),
-                        session_epoch: self.store.session_epoch,
-                    }),
-                )];
+        if self.extension_shortcuts.is_empty() {
+            for ext_key in ["ctrl+shift+s", "ctrl+shift+w", "ctrl+shift+g", "ctrl+shift+b"] {
+                if matches_key(seq, ext_key, ctx) {
+                    return vec![AppCommand::control(
+                        None,
+                        Message::ShortcutInvoke(ShortcutInvokePayload {
+                            key: ext_key.to_string(),
+                            session_epoch: self.store.session_epoch,
+                        }),
+                    )];
+                }
             }
         }
         if self.composer.autocomplete.is_some() {
@@ -1774,6 +1810,7 @@ impl AppState {
                 let clicked_pos = self.last_left_press.take();
                 self.selection.on_release();
                 if clicked_pos != Some((event.x, event.y))
+                    && self.appearance.selection_copy_enabled
                     && self.copy_on_select
                     && self.selection.has_selection()
                 {
@@ -2422,6 +2459,51 @@ impl AppState {
         self.pending_search = None;
         vec![AppCommand::SendEnvelope(Box::new(host_env))]
     }
+
+    fn matches_action(&self, action: &str, defaults: &[&str], seq: &str, ctx: KeyContext) -> bool {
+        if let Some(overrides) = self.keybinding_overrides.get(action) {
+            return overrides.iter().any(|k| matches_key(seq, k, ctx));
+        }
+        defaults.iter().any(|k| matches_key(seq, k, ctx))
+    }
+}
+
+fn load_keybinding_overrides() -> HashMap<String, Vec<String>> {
+    let agent_dir = std::env::var("PI_CODING_AGENT_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok()
+                .map(|h| PathBuf::from(h).join(".pi").join("agent"))
+        });
+    let Some(path) = agent_dir.map(|d| d.join("keybindings.json")) else {
+        return HashMap::new();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::new();
+    for (action, val) in map {
+        let keys: Vec<String> = match val {
+            serde_json::Value::String(s) => vec![s.trim().to_ascii_lowercase()],
+            serde_json::Value::Array(arr) => arr
+                .into_iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                .filter(|s| !s.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !keys.is_empty() {
+            out.insert(action, keys);
+        }
+    }
+    out
 }
 
 fn is_subsequence(needle: &str, haystack: &str) -> bool {

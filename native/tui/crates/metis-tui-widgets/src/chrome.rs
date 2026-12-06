@@ -494,6 +494,15 @@ impl OutputSpeedSample {
         if !tps.is_finite() || tps <= 0.0 {
             return String::new();
         }
+        if tps < 0.1 {
+            let exp = tps.log10().floor() as i32;
+            let scale = 10f64.powi(1 - exp);
+            let rounded = (tps * scale).round() / scale;
+            let decimals = (1 - exp).max(0) as usize;
+            let formatted = format!("{rounded:.decimals$}");
+            let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+            return trimmed.to_string();
+        }
         if tps >= 100.0 {
             return format!("{}", tps.round() as u64);
         }
@@ -541,7 +550,7 @@ impl CodexHeader {
             line2_parts.push(sanitize_untrusted(model, SanitizeMode::SingleLine).into_owned());
         }
         if !self.cwd.is_empty() {
-            line2_parts.push(shorten_home(&sanitize_untrusted(&self.cwd, SanitizeMode::SingleLine)));
+            line2_parts.push(sanitize_untrusted(&self.cwd, SanitizeMode::SingleLine).into_owned());
         }
 
         let mut rows = Vec::new();
@@ -580,7 +589,9 @@ pub struct FooterSnapshot {
     pub provider: Option<String>,
     pub is_subscription: bool,
     pub thinking_level: Option<String>,
+    pub model_context_window: Option<u64>,
     pub context_usage: Option<ContextUsageDisplay>,
+    pub has_session_usage: bool,
     pub session_input_tokens: u64,
     pub session_output_tokens: u64,
     pub cache_hit_pct: Option<f64>,
@@ -1004,10 +1015,25 @@ fn layout_footer_fields(snapshot: &FooterSnapshot, show: FooterShow, width: usiz
             if !ctx_segs.is_empty() {
                 fields.push(FooterField { segs: ctx_segs, sep: sep() });
             }
+        } else if let Some(win) = snapshot.model_context_window.filter(|&w| w > 0) {
+            let fallback = ContextUsageDisplay {
+                tokens: None,
+                context_window: win,
+                percent: None,
+                source: ContextUsageSource::Live,
+            };
+            let ctx_segs = format_context_field(&fallback);
+            if !ctx_segs.is_empty() {
+                fields.push(FooterField { segs: ctx_segs, sep: sep() });
+            }
         }
     }
 
-    if show.details && (snapshot.session_input_tokens > 0 || snapshot.session_output_tokens > 0) {
+    if show.details
+        && (snapshot.has_session_usage
+            || snapshot.session_input_tokens > 0
+            || snapshot.session_output_tokens > 0)
+    {
         let mut inp = String::with_capacity(10);
         inp.push('↑');
         write_tokens_compact(&mut inp, snapshot.session_input_tokens);

@@ -108,7 +108,7 @@ fn codex_header_and_footer_disclosures_speed_and_goal_click() {
     let hrows = header.render_rows(120, &theme);
     assert_eq!(hrows.len(), 2);
     assert_eq!(hrows[0].plain_text(), "Pi 1.8.0 · metis-pi 0.9.0");
-    assert_eq!(hrows[1].plain_text(), "claude-sonnet-4 · ~/repo");
+    assert_eq!(hrows[1].plain_text(), "claude-sonnet-4 · /home/alice/repo");
 
     let mut tracker = OutputSpeedTracker::default();
     tracker.record(1_000, 10);
@@ -129,12 +129,14 @@ fn codex_header_and_footer_disclosures_speed_and_goal_click() {
         provider: Some("anthropic".into()),
         is_subscription: true,
         thinking_level: Some("high".into()),
+        model_context_window: None,
         context_usage: Some(ContextUsageDisplay {
             tokens: Some(165_000),
             context_window: 200_000,
             percent: Some(82.5),
             source: ContextUsageSource::Live,
         }),
+        has_session_usage: false,
         session_input_tokens: 18_500,
         session_output_tokens: 2_300,
         cache_hit_pct: Some(91.2),
@@ -1710,4 +1712,60 @@ fn parity_batch2_exploration_cards_diff_cap_and_uncapped_thinking() {
     assert!(tb_hidden[0].plain_text().contains("Thought for 13s"), "{}", tb_hidden[0].plain_text());
     let tb_expanded = tb.render_rows(90, &theme, ThinkingDisplayMode::Expanded);
     assert!(tb_expanded.len() > 220, "expanded thinking must not cap at 200 rows: {}", tb_expanded.len());
+}
+
+#[test]
+fn parity_batch3_footer_fallback_speed_thinking_filter_and_session_models() {
+    let theme = Theme::metis_default();
+    let slow = OutputSpeedSample {
+        tokens_per_sec: 0.0567,
+        estimated: false,
+        kind: OutputSpeedKind::Calibrated,
+        sample_count: 1,
+    };
+    assert_eq!(slow.format_value(), "0.057");
+
+    let mut footer = CodexFooter::default();
+    let snap = FooterSnapshot {
+        cwd: "/repo".into(),
+        model_id: Some("gpt-5".into()),
+        model_context_window: Some(200_000),
+        has_session_usage: true,
+        cache_hit_pct: Some(0.0),
+        ..Default::default()
+    };
+    let rows = footer.render_rows_at(&snap, 0, 0, 120, &theme);
+    let line = rows[0].plain_text();
+    assert!(line.contains("ctx —/200k"), "{line}");
+    assert!(line.contains("↑0"), "{line}");
+    assert!(line.contains("cache 0%"), "{line}");
+
+    let mut ts = ThinkingSelector::for_levels(&["off".into(), "medium".into(), "high".into()], "medium");
+    assert_eq!(ts.filtered_len(), 3);
+    ts.handle_key(KeyEvent::char('h'));
+    ts.handle_key(KeyEvent::char('i'));
+    assert_eq!(ts.filtered_len(), 1);
+    assert_eq!(
+        ts.handle_key(KeyEvent::named(KeyCode::Enter)),
+        SelectorOutcome::Action(ThinkingSelectorAction::Select {
+            level: "high".into(),
+            persist: false,
+        })
+    );
+    assert_eq!(ts.handle_key(KeyEvent::ctrl('c')), SelectorOutcome::Handled);
+    assert_eq!(ts.filtered_len(), 3);
+    assert_eq!(ts.handle_key(KeyEvent::ctrl('c')), SelectorOutcome::Closed);
+
+    let stats = SessionStatsModal::new(SessionStatsData {
+        model_id: Some("gpt-5".into()),
+        by_model: vec![ModelCostBreakdown {
+            model: "gpt-5".into(),
+            input_tokens: 12_000,
+            output_tokens: 3_500,
+            cost_usd: 0.042,
+        }],
+        ..Default::default()
+    });
+    assert!(stats.lines().iter().any(|l| l.contains("Per-Model Usage:")));
+    assert!(stats.lines().iter().any(|l| l.contains("gpt-5 — ↑12k ↓3.5k · $0.0420")));
 }

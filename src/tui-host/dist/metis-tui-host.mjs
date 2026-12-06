@@ -4339,6 +4339,7 @@ function readHostSettings(sm) {
   setIf("theme", sm.getTheme?.());
   setIf("steeringMode", sm.getSteeringMode?.());
   setIf("followUpMode", sm.getFollowUpMode?.());
+  setIf("externalEditor", sm.getExternalEditor?.());
   if (Object.keys(out).length === 0 && sm.getSettings) {
     for (const [k, v] of Object.entries(sm.getSettings())) setIf(k, v);
   }
@@ -4361,6 +4362,7 @@ async function applyHostSettingsPatch(sm, patch) {
     else if (key === "theme" && typeof val === "string") sm.setTheme?.(val);
     else if (key === "steeringMode" && typeof val === "string") sm.setSteeringMode?.(val);
     else if (key === "followUpMode" && typeof val === "string") sm.setFollowUpMode?.(val);
+    else if (key === "externalEditor" && typeof val === "string") sm.setExternalEditor?.(val);
     else if (key === "ui.thinkingMode" && typeof val === "string") sm.setHideThinkingBlock?.(val === "hidden");
     else if (key === "ui.scrollbar" && typeof val === "string") sm.setFullscreenScrollbar?.(val);
     else if (!key.startsWith("ui.") && !key.startsWith("footer.")) sm.applyOverrides?.({ [key]: val });
@@ -5175,6 +5177,16 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           const inputPath = typeof params.path === "string" ? stripSurroundingQuotes(params.path) : "";
           if (!inputPath) throw new Error("Usage: /import <path.jsonl>");
           const cwdOverride = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : void 0;
+          if (params.confirm === true && params.confirmed !== true && boundUiContext) {
+            const existing = session.sessionManager.getEntriesMetadata?.() ?? [];
+            if (existing.length > 0) {
+              const proceed = await boundUiContext.confirm(
+                "Import session",
+                `Replace current session with ${path3.basename(inputPath)}?`
+              );
+              if (!proceed) return { cancelled: true, replaced: false };
+            }
+          }
           lastScopedSnapshot = void 0;
           invalidateSessionListCache();
           try {
@@ -5182,12 +5194,21 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           } catch (err) {
             const fallbackCwd = err && typeof err === "object" ? err.issue?.fallbackCwd : void 0;
             if (typeof fallbackCwd === "string" && fallbackCwd && !cwdOverride && boundUiContext) {
-              const ok = await boundUiContext.confirm(
+              const currentCwd = session.sessionManager.getCwd?.() || process.cwd();
+              const optFallback = `Use fallback directory (${fallbackCwd})`;
+              const optCurrent = `Use current directory (${currentCwd})`;
+              const optionsList = fallbackCwd === currentCwd ? [optFallback, "Cancel"] : [optFallback, optCurrent, "Cancel"];
+              const picked = await boundUiContext.select(
                 "Imported session directory not found",
-                `Continue importing using ${fallbackCwd}?`
+                optionsList
               );
-              if (!ok) return { cancelled: true, replaced: false };
-              return runReplaceOp(await runtime.importFromJsonl(inputPath, fallbackCwd));
+              if (picked === optFallback) {
+                return runReplaceOp(await runtime.importFromJsonl(inputPath, fallbackCwd));
+              }
+              if (picked === optCurrent) {
+                return runReplaceOp(await runtime.importFromJsonl(inputPath, currentCwd));
+              }
+              return { cancelled: true, replaced: false };
             }
             throw err;
           }
@@ -5278,9 +5299,40 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           session.sessionManager.appendLabelChange(entryId, label);
           return { entryId, label: label ?? null };
         }
-        case "session.stats":
+        case "session.stats": {
           if (!session.getSessionStats) throw new UnsupportedControlOpError(type);
-          return session.getSessionStats();
+          const rawStats = session.getSessionStats();
+          if (!rawStats || typeof rawStats !== "object") return rawStats;
+          const base = { ...rawStats };
+          const rawSm = session.sessionManager;
+          const entries = rawSm.getEntries?.() ?? rawSm.getEntriesMetadata?.() ?? [];
+          const byModelMap = /* @__PURE__ */ new Map();
+          for (const rawEntry of entries) {
+            const rec = rawEntry;
+            if (rec?.type !== "message" || rec.message?.role !== "assistant") continue;
+            const usage = rec.message.usage;
+            if (!usage || typeof usage !== "object") continue;
+            const modelName = typeof rec.message.responseModel === "string" && rec.message.responseModel || typeof rec.message.model === "string" && rec.message.model || session.model?.id || "unknown";
+            const cur = byModelMap.get(modelName) ?? {
+              model: modelName,
+              input: 0,
+              output: 0,
+              cacheRead: 0,
+              cacheWrite: 0,
+              cost: 0
+            };
+            if (typeof usage.input === "number") cur.input += usage.input;
+            if (typeof usage.output === "number") cur.output += usage.output;
+            if (typeof usage.cacheRead === "number") cur.cacheRead += usage.cacheRead;
+            if (typeof usage.cacheWrite === "number") cur.cacheWrite += usage.cacheWrite;
+            if (typeof usage.cost?.total === "number") cur.cost += usage.cost.total;
+            byModelMap.set(modelName, cur);
+          }
+          if (byModelMap.size > 0 && !Array.isArray(base.byModel)) {
+            base.byModel = [...byModelMap.values()];
+          }
+          return base;
+        }
         case "session.context_usage": {
           const usage = session.getContextUsage?.();
           if (usage && typeof usage === "object") return usage;
@@ -5326,8 +5378,28 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           await entry.handler({ ui: boundUiContext, sessionManager: session.sessionManager });
           return { handled: true };
         }
-        case "settings.get":
-          return readHostSettings(runtime.services.settingsManager);
+        case "settings.get": {
+          const settings = readHostSettings(runtime.services.settingsManager);
+          const rawShortcuts = session.extensionRunner?.getShortcuts?.();
+          const extensionShortcuts = [];
+          const collectShortcut = (key, val) => {
+            const k = key.trim().toLowerCase();
+            if (!k) return;
+            const desc = val && typeof val === "object" && typeof val.description === "string" ? String(val.description) : "Extension shortcut";
+            extensionShortcuts.push({ key: k, description: desc });
+          };
+          if (rawShortcuts instanceof Map) {
+            for (const [k, v] of rawShortcuts.entries()) collectShortcut(String(k), v);
+          } else if (rawShortcuts && typeof rawShortcuts === "object") {
+            for (const [k, v] of Object.entries(rawShortcuts)) collectShortcut(k, v);
+          }
+          const availableThinkingLevels = typeof session.getAvailableThinkingLevels === "function" ? [...session.getAvailableThinkingLevels()] : session.model?.reasoning === false ? ["off"] : void 0;
+          return {
+            ...settings,
+            ...extensionShortcuts.length > 0 ? { extensionShortcuts } : {},
+            ...availableThinkingLevels && availableThinkingLevels.length > 0 ? { availableThinkingLevels } : {}
+          };
+        }
         case "settings.update": {
           const patch = params.patch && typeof params.patch === "object" ? params.patch : params;
           await applyHostSettingsPatch(runtime.services.settingsManager, patch);

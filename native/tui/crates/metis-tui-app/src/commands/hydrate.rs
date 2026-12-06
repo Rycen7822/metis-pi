@@ -196,7 +196,19 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
         PendingControlOp::AuthLoginReply { provider } => {
             apply_auth_step_response(app, &provider, &result);
         }
-        PendingControlOp::TrustGet | PendingControlOp::TrustSet => {
+        PendingControlOp::TrustGet => {
+            let trusted = bool_field(&result, &["trusted"]).unwrap_or(false);
+            let cwd = str_field(&result, &["cwd"]).unwrap_or_else(|| app.cwd_display.clone());
+            if let crate::store::ConnectionState::Ready { project_trusted, .. } = &mut app.store.connection {
+                *project_trusted = trusted;
+            }
+            app.modals.selector = Some(ActiveSelector::Trust {
+                cwd,
+                current_trusted: trusted,
+                selected: if trusted { 0 } else { 2 },
+            });
+        }
+        PendingControlOp::TrustSet => {
             let trusted = bool_field(&result, &["trusted"]).unwrap_or(false);
             if let crate::store::ConnectionState::Ready { project_trusted, .. } = &mut app.store.connection {
                 *project_trusted = trusted;
@@ -796,6 +808,20 @@ fn apply_session_stats_response(app: &mut AppState, v: &Value) {
         if let Some(c) = cost {
             modal.data.total_cost_usd = c;
         }
+        if let Some(arr) = array_field(v, &["byModel", "by_model"]) {
+            modal.data.by_model = arr
+                .iter()
+                .filter_map(|item| {
+                    let model = str_field(item, &["model", "modelId", "id"])?;
+                    Some(metis_tui_widgets::ModelCostBreakdown {
+                        model,
+                        input_tokens: u64_field(item, &["input", "inputTokens"]).unwrap_or(0),
+                        output_tokens: u64_field(item, &["output", "outputTokens"]).unwrap_or(0),
+                        cost_usd: f64_field(item, &["cost", "costUsd"]).unwrap_or(0.0),
+                    })
+                })
+                .collect();
+        }
     }
 }
 
@@ -829,5 +855,31 @@ fn apply_host_display_settings(app: &mut AppState, result: &Value) {
     }
     if let Some(dbl_esc) = settings.get("doubleEscapeAction").and_then(Value::as_str) {
         app.double_escape_action = dbl_esc.to_string();
+    }
+    if let Some(editor) = settings.get("externalEditor").and_then(Value::as_str) {
+        app.external_editor = (!editor.trim().is_empty()).then(|| editor.to_string());
+    }
+    if let Some(levels) = result.get("availableThinkingLevels").and_then(Value::as_array) {
+        let parsed: Vec<String> = levels
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToString::to_string)
+            .collect();
+        if !parsed.is_empty() {
+            app.available_thinking_levels = parsed;
+        }
+    }
+    if let Some(shortcuts) = result.get("extensionShortcuts").and_then(Value::as_array) {
+        app.extension_shortcuts = shortcuts
+            .iter()
+            .filter_map(|item| {
+                let key = str_field(item, &["key"])?.trim().to_ascii_lowercase();
+                if key.is_empty() {
+                    return None;
+                }
+                let desc = str_field(item, &["description"]).unwrap_or_else(|| "Extension shortcut".into());
+                Some((key, desc))
+            })
+            .collect();
     }
 }

@@ -74,6 +74,7 @@ export interface InteractionSummaryTelemetry {
 export interface AppearanceTelemetrySnapshot {
 	revision: number;
 	appearanceVersion?: string;
+	piVersion?: string;
 	sessionId?: string;
 	cwd?: string;
 	model?: RoutedModelTelemetry;
@@ -100,6 +101,7 @@ export interface AppearanceSessionUsageRollup {
 
 export interface AppearanceSessionContextLike {
 	appearanceVersion?: string;
+	piVersion?: string;
 	sessionId?: string;
 	cwd?: string;
 	model?: {
@@ -110,6 +112,7 @@ export interface AppearanceSessionContextLike {
 	};
 	thinkingLevel?: unknown;
 	getContextUsage?: () => unknown;
+	getPreviousRequestTokens?: () => number | null | undefined;
 	getContextUsageStamp?: () => string;
 	getSessionUsageRollup?: () => AppearanceSessionUsageRollup | undefined;
 	getSessionEntries?: () => unknown[];
@@ -233,6 +236,7 @@ function toolMetaListsEqual(a: readonly ToolCallMetadataTelemetry[], b: readonly
 function telemetrySnapshotsEqual(a: AppearanceTelemetrySnapshot, b: AppearanceTelemetrySnapshot): boolean {
 	if (
 		a.appearanceVersion !== b.appearanceVersion ||
+		a.piVersion !== b.piVersion ||
 		a.sessionId !== b.sessionId ||
 		a.cwd !== b.cwd ||
 		a.cacheLastPct !== b.cacheLastPct ||
@@ -701,7 +705,12 @@ export class AppearanceMetricsBridge implements MetisBridge {
 		} catch {
 			raw = undefined;
 		}
-		const value = toContextUsage(raw);
+		const rawValue = toContextUsage(raw);
+		const previous = rawValue ? this.context?.getPreviousRequestTokens?.() : undefined;
+		const value: ContextUsageTelemetry | undefined =
+			rawValue && previous !== undefined
+				? { ...rawValue, tokens: previous, percent: null, source: "previous-request" }
+				: rawValue;
 		this.cachedContextUsage = { at: nowMs, ...(stamp !== undefined ? { stamp } : {}), value };
 		return value;
 	}
@@ -724,15 +733,17 @@ export class AppearanceMetricsBridge implements MetisBridge {
 				: baseContext;
 		const totals = this.ledger.totals();
 		const hasLedger = totals.input > 0 || totals.output > 0 || totals.cacheRead > 0 || totals.cacheWrite > 0;
+		const hasSession = hasLedger || Boolean(this.context?.sessionId);
 		const cacheLastPct = this.ledger.cacheRateLast();
 		return {
 			revision: this.revision,
 			...(this.context?.appearanceVersion ? { appearanceVersion: this.context.appearanceVersion } : {}),
+			...(this.context?.piVersion ? { piVersion: this.context.piVersion } : {}),
 			...(this.context?.sessionId ? { sessionId: this.context.sessionId } : {}),
 			...(this.context?.cwd ? { cwd: this.context.cwd } : {}),
 			...(model ? { model } : {}),
 			...(contextUsage ? { contextUsage } : {}),
-			...(hasLedger ? { sessionUsage: totals } : {}),
+			...(hasSession ? { sessionUsage: totals } : {}),
 			...(cacheLastPct !== undefined ? { cacheLastPct } : {}),
 			...(this.throughput ? { throughput: { ...this.throughput } } : {}),
 			activity: this.metrics.snapshot(),

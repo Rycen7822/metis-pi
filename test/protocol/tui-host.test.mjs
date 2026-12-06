@@ -3473,3 +3473,72 @@ test("NativeHostServer emits independent mutation status and stacked fusion bash
 	assert.equal(cmdFinished.payload.isError, true);
 	assert.equal(cmdFinished.payload.previewText, "FAIL src/a.test.ts");
 });
+
+test("cli host exposes extensionShortcuts, availableThinkingLevels, externalEditor, and session.stats byModel", async (t) => {
+	const sm = new FakeSessionManager("sess-b3");
+	const fullEntries = [
+		{
+			id: "a-b3",
+			type: "message",
+			message: {
+				role: "assistant",
+				model: "gpt-5.4",
+				usage: { input: 2000, output: 500, cacheRead: 1000, cacheWrite: 0, cost: { total: 0.015 } },
+				content: [{ type: "text", text: "ok" }],
+			},
+		},
+	];
+	sm.append(fullEntries[0]);
+	sm.getEntries = () => fullEntries;
+	const runtime = {
+		session: {
+			sessionManager: sm,
+			model: { provider: "openai", id: "gpt-5.4", reasoning: true },
+			subscribe: () => () => {},
+			bindExtensions: async () => {},
+			prompt: async () => {},
+			abort: async () => {},
+			getAvailableThinkingLevels: () => ["off", "low", "high"],
+			getSessionStats: () => ({ turns: 1, messages: 1, toolCalls: 0, tokens: { input: 2000, output: 500 } }),
+			extensionRunner: {
+				getShortcuts: () => new Map([["alt+k", { description: "Custom action", handler: () => {} }]]),
+			},
+		},
+		services: {
+			settingsManager: {
+				isProjectTrusted: () => true,
+				getExternalEditor: () => "nvim",
+			},
+		},
+		dispose: async () => {},
+	};
+	const harness = await createIpcHarness(t, (transport) =>
+		new NativeHostServer({
+			transport,
+			release: "0.25.0",
+			bootstrap: async () => adaptRuntimeToAdapter(runtime, []),
+		}),
+	);
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "h-b3",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+	});
+	await harness.nextFrame((f) => f.type === "host.ready");
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "sg-b3", type: "settings.get", payload: { params: {} } });
+	const sgResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "sg-b3");
+	assert.equal(sgResp.payload.ok, true);
+	assert.equal(sgResp.payload.result.externalEditor, "nvim");
+	assert.deepEqual(sgResp.payload.result.availableThinkingLevels, ["off", "low", "high"]);
+	assert.deepEqual(sgResp.payload.result.extensionShortcuts, [{ key: "alt+k", description: "Custom action" }]);
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "ss-b3", type: "session.stats", payload: { params: {} } });
+	const ssResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "ss-b3");
+	assert.equal(ssResp.payload.ok, true);
+	assert.equal(ssResp.payload.result.byModel?.[0]?.model, "gpt-5.4");
+	assert.equal(ssResp.payload.result.byModel?.[0]?.input, 2000);
+	assert.equal(ssResp.payload.result.byModel?.[0]?.cost, 0.015);
+});

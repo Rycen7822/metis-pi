@@ -43,7 +43,8 @@ pub use questionnaire::{
 pub use selectors::{
     AuthLoginAction, AuthLoginModal, AuthLoginPhase, CacheWasteBreakdown, CredentialChoice,
     FuzzyMatch, FuzzyScratch, HotkeyEntry, HotkeysModal, LogoutAction, LogoutSelector, ModelChoice,
-    ModelSelector, ModelSelectorAction, NormalizedSearchQuery, ResumeScope, ResumeSelector,
+    ModelCostBreakdown, ModelSelector, ModelSelectorAction, NormalizedSearchQuery, ResumeScope,
+    ResumeSelector,
     ResumeSelectorAction, ResumeSessionItem, ResumeSort, ScopedModelEntry, ScopedModelsAction,
     ScopedModelsSelector, SearchButton, SearchOverlay, SearchOverlayAction, SearchScratch,
     SessionStatsData, SessionStatsModal, SettingItem, SettingKind, SettingsAction,

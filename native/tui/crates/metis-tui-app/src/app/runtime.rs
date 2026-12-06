@@ -778,7 +778,11 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                     Ok(pasted) => self.state.attach_pasted_image(pasted),
                     Err(_) => match self.clipboard.paste_text() {
                         Ok(text) if !text.is_empty() => {
-                            queue.extend(self.state.handle_paste(&text));
+                            if let Some(pasted) = try_load_clipboard_image_path(&text) {
+                                self.state.attach_pasted_image(pasted);
+                            } else {
+                                queue.extend(self.state.handle_paste(&text));
+                            }
                         }
                         Ok(_) | Err(ClipboardError::NoContent) => {
                             self.state.store.push_notification(NotifyLevel::Info, "Clipboard is empty");
@@ -1426,9 +1430,11 @@ fn run_external_editor_for_text(
     env: &impl EnvLookup,
     initial_text: &str,
 ) -> io::Result<(Option<String>, TerminalSize)> {
-    let editor_str = env
-        .get("VISUAL")
+    let editor_str = state
+        .external_editor
+        .clone()
         .filter(|s| !s.trim().is_empty())
+        .or_else(|| env.get("VISUAL").filter(|s| !s.trim().is_empty()))
         .or_else(|| env.get("EDITOR").filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| if cfg!(windows) { "notepad.exe".into() } else { "vi".into() });
     let Some((program, mut args)) = parse_editor_argv(&editor_str) else {
@@ -1467,6 +1473,38 @@ fn run_external_editor_for_text(
             Ok((None, tty.size()?))
         }
     }
+}
+
+fn try_load_clipboard_image_path(raw: &str) -> Option<metis_tui_visual::PastedImageFile> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+        return None;
+    }
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(trimmed);
+    let cleaned = unquoted.strip_prefix("file://").unwrap_or(unquoted);
+    let path = PathBuf::from(cleaned);
+    if !path.is_file() {
+        return None;
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+        return None;
+    }
+    let meta = fs::metadata(&path).ok()?;
+    if meta.len() == 0 || meta.len() > 24 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
+    let (_, dimensions) = metis_tui_visual::parse_image_dimensions(&bytes, None)?;
+    Some(metis_tui_visual::PastedImageFile {
+        path,
+        dimensions,
+        byte_len: bytes.len(),
+    })
 }
 
 fn write_private_temp(path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {

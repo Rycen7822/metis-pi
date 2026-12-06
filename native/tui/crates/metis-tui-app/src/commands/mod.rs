@@ -129,7 +129,15 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
             PendingControlOp::Notice("Session reloaded"),
         ),
         "/hotkeys" => {
-            app.modals.selector = Some(ActiveSelector::Hotkeys(HotkeysModal::new(default_hotkeys())));
+            let mut keys = default_hotkeys();
+            for (shortcut, desc) in &app.extension_shortcuts {
+                keys.push(HotkeyEntry {
+                    category: "Extension".into(),
+                    shortcut: shortcut.clone(),
+                    description: desc.clone(),
+                });
+            }
+            app.modals.selector = Some(ActiveSelector::Hotkeys(HotkeysModal::new(keys)));
             Vec::new()
         }
         "/session" => open_session_stats(app),
@@ -230,7 +238,7 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
                 .thinking_level
                 .as_deref()
                 .unwrap_or("off");
-            let msg = format!(
+            let summary = format!(
                 "metis {} (pi {})\nconn: {:?} · session: {}\nmodel: {} · thinking: {}\nentries: {} · cache: {} KiB · viewport: {}x{}",
                 env!("CARGO_PKG_VERSION"),
                 app.store.header.pi_version,
@@ -243,7 +251,11 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
                 app.last_geometry.screen.width,
                 app.last_geometry.screen.height,
             );
-            app.store.push_notification(NotifyLevel::Info, msg);
+            let dump_note = match write_debug_dump(app, &summary) {
+                Ok(path) => format!("{summary}\nSaved debug dump: {}", path.display()),
+                Err(_) => summary,
+            };
+            app.store.push_notification(NotifyLevel::Info, dump_note);
             Vec::new()
         }
         "/export" => {
@@ -269,7 +281,7 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
                     app,
                     "import",
                     Message::SessionImportJsonl(SessionOpPayload {
-                        params: json!({ "path": clean }),
+                        params: json!({ "path": clean, "confirm": true }),
                     }),
                     PendingControlOp::Notice("Session imported"),
                 )
@@ -358,7 +370,10 @@ pub fn open_thinking_selector(app: &mut AppState) {
         .thinking_level
         .as_deref()
         .unwrap_or("off");
-    app.modals.selector = Some(ActiveSelector::Thinking(ThinkingSelector::default_levels(current)));
+    app.modals.selector = Some(ActiveSelector::Thinking(ThinkingSelector::for_levels(
+        &app.available_thinking_levels,
+        current,
+    )));
 }
 
 pub fn open_scoped_models(app: &mut AppState) -> Vec<AppCommand> {
@@ -573,6 +588,7 @@ pub fn open_session_stats(app: &mut AppState) -> Vec<AppCommand> {
         cache_write_tokens: 0,
         cache_hit_pct: snap.cache_hit_pct,
         total_cost_usd: snap.cost_usd.unwrap_or(0.0),
+        by_model: Vec::new(),
         cache_waste: Vec::new(),
     };
     app.modals.selector = Some(ActiveSelector::SessionStats(SessionStatsModal::new(initial)));
@@ -918,6 +934,37 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
         ActiveSelector::SessionStats(s) => {
             if matches!(s.handle_key(key), SelectorOutcome::Closed) {
                 keep = false;
+            }
+        }
+        ActiveSelector::Trust { cwd, selected, .. } => {
+            let mut apply_choice: Option<(String, bool, bool)> = None;
+            if (key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c') {
+                keep = false;
+            } else if matches!(key.code, KeyCode::Up | KeyCode::Char('k')) && key.modifiers.is_empty() {
+                *selected = (*selected + 2) % 3;
+            } else if matches!(key.code, KeyCode::Down | KeyCode::Char('j')) && key.modifiers.is_empty() {
+                *selected = (*selected + 1) % 3;
+            } else if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+                let (trusted, remember) = match *selected {
+                    0 => (true, true),
+                    1 => (true, false),
+                    _ => (false, true),
+                };
+                apply_choice = Some((cwd.clone(), trusted, remember));
+                keep = false;
+            }
+            if let Some((target_cwd, trusted, remember)) = apply_choice {
+                app.modals.selector = None;
+                return send_control_op(
+                    app,
+                    "trust",
+                    Message::TrustSet(TrustSetPayload {
+                        cwd: target_cwd,
+                        trusted,
+                        remember,
+                    }),
+                    PendingControlOp::TrustSet,
+                );
             }
         }
         ActiveSelector::Changelog { lines, scroll, .. } => match key.code {
@@ -1412,6 +1459,37 @@ fn apply_local_setting(app: &mut AppState, id: &str, value: &Value) {
         }
         _ => {}
     }
+}
+
+fn write_debug_dump(app: &AppState, summary: &str) -> std::io::Result<std::path::PathBuf> {
+    let base_dir = std::env::var("PI_CODING_AGENT_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|d| std::path::PathBuf::from(d).join("debug"))
+        .or_else(|| {
+            std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .ok()
+                .map(|h| std::path::PathBuf::from(h).join(".pi").join("agent").join("debug"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&base_dir)?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = base_dir.join(format!("metis-debug-{ts}.txt"));
+    let mut out = String::new();
+    out.push_str(summary);
+    out.push_str("\n\n--- TRANSCRIPT TAIL ---\n");
+    out.push_str(&app.store.doc.plain_transcript_dump(120));
+    out.push_str("\n\n--- VISIBLE ROWS ---\n");
+    for row in &app.last_transcript_rows {
+        out.push_str(&row.plain_text());
+        out.push('\n');
+    }
+    std::fs::write(&path, out)?;
+    Ok(path)
 }
 
 fn default_hotkeys() -> Vec<HotkeyEntry> {

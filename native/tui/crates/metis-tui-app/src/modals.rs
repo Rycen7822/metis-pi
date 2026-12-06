@@ -44,6 +44,11 @@ pub enum ActiveSelector {
     Logout(LogoutSelector),
     Hotkeys(HotkeysModal),
     SessionStats(SessionStatsModal),
+    Trust {
+        cwd: String,
+        current_trusted: bool,
+        selected: usize,
+    },
     Changelog {
         title: String,
         lines: Vec<String>,

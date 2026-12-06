@@ -109,6 +109,14 @@ pub struct CacheWasteBreakdown {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelCostBreakdown {
+    pub model: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionStatsData {
     pub session_name: Option<String>,
     pub model_id: Option<String>,
@@ -121,6 +129,7 @@ pub struct SessionStatsData {
     pub cache_write_tokens: u64,
     pub cache_hit_pct: Option<f64>,
     pub total_cost_usd: f64,
+    pub by_model: Vec<ModelCostBreakdown>,
     pub cache_waste: Vec<CacheWasteBreakdown>,
 }
 
@@ -142,11 +151,14 @@ impl SessionStatsModal {
     }
 
     pub fn line_count(&self) -> usize {
-        if self.data.cache_waste.is_empty() {
-            6
-        } else {
-            8 + self.data.cache_waste.len()
+        let mut count = 6;
+        if !self.data.by_model.is_empty() {
+            count += 2 + self.data.by_model.len();
         }
+        if !self.data.cache_waste.is_empty() {
+            count += 2 + self.data.cache_waste.len();
+        }
+        count
     }
 
     pub fn modal_rect(&self, area: Rect) -> Rect {
@@ -172,6 +184,19 @@ impl SessionStatsModal {
             ),
             format!("Est Cost:  ${:.4}", d.total_cost_usd),
         ];
+        if !d.by_model.is_empty() {
+            out.push(String::new());
+            out.push("Per-Model Usage:".to_string());
+            for m in &d.by_model {
+                out.push(format!(
+                    "  • {} — ↑{} ↓{} · ${:.4}",
+                    m.model,
+                    format_tokens_compact(m.input_tokens),
+                    format_tokens_compact(m.output_tokens),
+                    m.cost_usd,
+                ));
+            }
+        }
         if !d.cache_waste.is_empty() {
             out.push(String::new());
             out.push(format!(

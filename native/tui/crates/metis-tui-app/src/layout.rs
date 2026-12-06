@@ -1603,6 +1603,30 @@ fn paint_selector(
             s.render(buf, content, theme);
             s.modal_rect(content)
         }
+        ActiveSelector::Trust {
+            cwd,
+            current_trusted,
+            selected,
+        } => {
+            let status = if *current_trusted { "trusted" } else { "untrusted" };
+            let opts = [
+                "Trust this project (remember)",
+                "Trust for this session only",
+                "Deny / revoke trust",
+            ];
+            let mut lines = vec![
+                format!("Workspace: {cwd}"),
+                format!("Current status: {status}"),
+                String::new(),
+            ];
+            for (i, opt) in opts.iter().enumerate() {
+                let mark = if i == *selected { "▸" } else { " " };
+                lines.push(format!("{mark} {opt}"));
+            }
+            lines.push(String::new());
+            lines.push("↑/↓ select · Enter apply · Esc cancel".to_string());
+            paint_text_box_overlay(buf, content, "Project Trust", &lines, 0, (72, 12), theme)
+        }
         ActiveSelector::Changelog { title, lines, scroll } => {
             paint_text_box_overlay(buf, content, title, lines, *scroll, (92, 24), theme)
         }

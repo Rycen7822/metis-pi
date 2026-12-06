@@ -290,12 +290,18 @@ pub enum ThinkingSelectorAction {
 #[derive(Debug, Clone)]
 pub struct ThinkingSelector {
     pub items: Vec<ThinkingLevelChoice>,
+    pub query: TextField,
     pub selected: usize,
+    filtered: Vec<usize>,
     row_targets: Vec<HitTarget<usize>>,
 }
 
 impl ThinkingSelector {
     pub fn default_levels(current: &str) -> Self {
+        Self::for_levels(&[], current)
+    }
+
+    pub fn for_levels(allowed: &[String], current: &str) -> Self {
         let defs = [
             ("off", "No explicit reasoning"),
             ("minimal", "Minimal reasoning budget"),
@@ -305,29 +311,74 @@ impl ThinkingSelector {
             ("xhigh", "Extended high-depth reasoning"),
             ("max", "Maximum available reasoning budget"),
         ];
-        let items = defs
+        let mut items: Vec<ThinkingLevelChoice> = defs
             .into_iter()
+            .filter(|(lvl, _)| {
+                allowed.is_empty() || allowed.iter().any(|a| a.eq_ignore_ascii_case(lvl))
+            })
             .map(|(lvl, desc)| ThinkingLevelChoice {
                 level: lvl.to_string(),
                 description: desc.to_string(),
                 is_current: lvl.eq_ignore_ascii_case(current),
             })
             .collect();
+        for extra in allowed {
+            if !items.iter().any(|it| it.level.eq_ignore_ascii_case(extra)) {
+                items.push(ThinkingLevelChoice {
+                    level: extra.clone(),
+                    description: "Model-supported reasoning level".to_string(),
+                    is_current: extra.eq_ignore_ascii_case(current),
+                });
+            }
+        }
         Self::new(items)
     }
 
     pub fn new(items: Vec<ThinkingLevelChoice>) -> Self {
         let selected = items.iter().position(|i| i.is_current).unwrap_or(0);
-        Self { items, selected, row_targets: Vec::new() }
+        let filtered: Vec<usize> = (0..items.len()).collect();
+        Self {
+            items,
+            query: TextField::single_line(),
+            selected,
+            filtered,
+            row_targets: Vec::new(),
+        }
+    }
+
+    fn refilter(&mut self) {
+        let q = self.query.text();
+        self.filtered = fuzzy_filter_indices_into(&self.items, q, |item, buf| {
+            buf.push_str(&item.level);
+            buf.push(' ');
+            buf.push_str(&item.description);
+        });
+        if self.filtered.is_empty() {
+            self.selected = 0;
+        } else if self.selected >= self.filtered.len() {
+            self.selected = self.filtered.len() - 1;
+        }
+    }
+
+    pub fn filtered_len(&self) -> usize {
+        self.filtered.len()
     }
 
     pub fn modal_rect(&self, area: Rect) -> Rect {
-        let h = (self.items.len() as u16 + 4).min(area.height);
+        let h = (self.items.len() as u16 + 5).min(area.height);
         centered_rect(area, area.width.min(64), h)
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<ThinkingSelectorAction> {
-        if (key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c') {
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            return SelectorOutcome::Closed;
+        }
+        if key.is_ctrl('c') {
+            if !self.query.text().is_empty() {
+                self.query.clear();
+                self.refilter();
+                return SelectorOutcome::Handled;
+            }
             return SelectorOutcome::Closed;
         }
         if key.is_ctrl('s') {
@@ -336,14 +387,25 @@ impl ThinkingSelector {
         if key.code == KeyCode::Enter && key.modifiers.is_empty() {
             return self.confirm(false);
         }
-        if move_list_selection(key, self.items.len(), &mut self.selected, 5) {
+        if matches!(key.code, KeyCode::Home | KeyCode::End)
+            && key.modifiers.is_empty()
+            && !self.query.text().is_empty()
+            && self.query.handle_key(key)
+        {
+            return SelectorOutcome::Handled;
+        }
+        if move_list_selection(key, self.filtered.len(), &mut self.selected, 5) {
+            return SelectorOutcome::Handled;
+        }
+        if self.query.handle_key(key) {
+            self.refilter();
             return SelectorOutcome::Handled;
         }
         SelectorOutcome::Ignored
     }
 
     pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<ThinkingSelectorAction> {
-        let max_idx = self.items.len().saturating_sub(1);
+        let max_idx = self.filtered.len().saturating_sub(1);
         if handle_wheel_scroll(event, &mut self.selected, max_idx, 1) {
             return SelectorOutcome::Handled;
         }
@@ -358,7 +420,10 @@ impl ThinkingSelector {
     }
 
     fn confirm(&self, persist: bool) -> SelectorOutcome<ThinkingSelectorAction> {
-        let Some(item) = self.items.get(self.selected) else {
+        let Some(&orig_idx) = self.filtered.get(self.selected) else {
+            return SelectorOutcome::Handled;
+        };
+        let Some(item) = self.items.get(orig_idx) else {
             return SelectorOutcome::Handled;
         };
         SelectorOutcome::Action(ThinkingSelectorAction::Select {
@@ -374,24 +439,39 @@ impl ThinkingSelector {
             buf,
             modal,
             "Thinking Level",
-            Some("Enter apply · Ctrl+S save"),
+            Some("Type to filter · Enter apply · Ctrl+S save"),
             theme,
         );
         if inner.is_empty() {
             return;
         }
+        let dim = theme.fg(ThemeToken::Dim);
         let text_s = theme.fg(ThemeToken::Text);
         let sel_bg = theme.color(ThemeToken::SelectedBg);
-        for (idx, item) in self.items.iter().enumerate() {
-            let y = inner.y + idx as u16;
+        let search_line = if self.query.text().is_empty() {
+            "Search: (type to filter)".to_string()
+        } else {
+            format!("Search: {}", self.query.text())
+        };
+        paint_clipped(
+            buf,
+            inner.x,
+            inner.y,
+            inner.width,
+            &search_line,
+            if self.query.text().is_empty() { dim } else { text_s },
+        );
+        for (vis_idx, &orig_idx) in self.filtered.iter().enumerate() {
+            let y = inner.y + 1 + vis_idx as u16;
             if y >= inner.bottom() {
                 break;
             }
+            let item = &self.items[orig_idx];
             let mark = if item.is_current { "●" } else { " " };
             let line = format!("{mark} {:<8} {}", item.level, item.description);
             let row_rect = Rect::new(inner.x, y, inner.width, 1);
-            paint_selectable_row(buf, row_rect, &line, idx == self.selected, text_s, sel_bg);
-            self.row_targets.push(HitTarget::new(row_rect, idx));
+            paint_selectable_row(buf, row_rect, &line, vis_idx == self.selected, text_s, sel_bg);
+            self.row_targets.push(HitTarget::new(row_rect, vis_idx));
         }
     }
 }

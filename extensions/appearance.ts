@@ -51,6 +51,61 @@ function readAppearanceVersion(): string | undefined {
 	return cachedAppearanceVersion || undefined;
 }
 
+let cachedPiVersion: string | undefined;
+function readPiVersion(): string | undefined {
+	if (cachedPiVersion !== undefined) return cachedPiVersion || undefined;
+	for (const rel of [
+		"../node_modules/@earendil-works/pi-coding-agent/package.json",
+		"../../@earendil-works/pi-coding-agent/package.json",
+	]) {
+		try {
+			const raw = readFileSync(new URL(rel, import.meta.url), "utf8");
+			const version = (JSON.parse(raw) as { version?: unknown }).version;
+			if (typeof version === "string" && version.length > 0) {
+				cachedPiVersion = version;
+				return version;
+			}
+		} catch {}
+	}
+	cachedPiVersion = "";
+	return undefined;
+}
+
+const CONDENSE_REWRITE_CUSTOM_TYPES = new Set([
+	"context-prune-summary",
+	"context-prune-reset",
+	"context-prune-truncate",
+]);
+
+function readPreviousRequestTokens(sm: Record<string, unknown>): number | null | undefined {
+	if (typeof sm.getLeafId !== "function" || typeof sm.getEntryMetadata !== "function") return undefined;
+	let leaf = (sm.getLeafId as () => string | null)();
+	let rewritten = false;
+	for (let hops = 0; hops < 256 && leaf; hops += 1) {
+		const entry = asRecord((sm.getEntryMetadata as (id: string) => unknown)(leaf));
+		const type = typeof entry.type === "string" ? entry.type : "";
+		if (!type || type === "compaction" || type === "branch_summary") break;
+		leaf = typeof entry.parentId === "string" ? entry.parentId : null;
+		const customType = typeof entry.customType === "string" ? entry.customType : "";
+		if ((type === "custom" || type === "custom_message") && CONDENSE_REWRITE_CUSTOM_TYPES.has(customType)) {
+			rewritten = true;
+		}
+		if (type !== "message") continue;
+		const msg = asRecord(entry.message);
+		if (msg.role !== "assistant" || msg.stopReason === "error" || msg.stopReason === "aborted") continue;
+		const usage = asRecord(msg.usage);
+		const total = typeof usage.totalTokens === "number" && Number.isFinite(usage.totalTokens) ? usage.totalTokens : 0;
+		const sum =
+			(typeof usage.input === "number" ? usage.input : 0) +
+			(typeof usage.output === "number" ? usage.output : 0) +
+			(typeof usage.cacheRead === "number" ? usage.cacheRead : 0) +
+			(typeof usage.cacheWrite === "number" ? usage.cacheWrite : 0);
+		const tokens = total > 0 ? total : sum;
+		if (Number.isFinite(tokens) && tokens > 0) return rewritten ? tokens : undefined;
+	}
+	return rewritten ? null : undefined;
+}
+
 function asRecord(value: unknown): Record<string, unknown> {
 	return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
 }
@@ -189,11 +244,13 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 					const sm = asRecord(c.sessionManager);
 					bridge.onSessionStart({
 						appearanceVersion: readAppearanceVersion(),
+						piVersion: readPiVersion(),
 						sessionId: typeof sm.getSessionId === "function" ? (sm.getSessionId as () => string)() : undefined,
 						cwd: typeof c.cwd === "string" ? c.cwd : undefined,
 						model: c.model as Record<string, unknown> | undefined,
 						thinkingLevel: typeof c.thinkingLevel === "string" ? c.thinkingLevel : fullApi.getThinkingLevel?.(),
 						getContextUsage: typeof c.getContextUsage === "function" ? () => (c.getContextUsage as () => unknown)() : undefined,
+						getPreviousRequestTokens: () => readPreviousRequestTokens(sm),
 						getContextUsageStamp: () => {
 							const sid = typeof sm.getSessionId === "function" ? (sm.getSessionId as () => string)() : "";
 							const leaf = typeof sm.getLeafId === "function" ? String((sm.getLeafId as () => string | null)() ?? "") : "";

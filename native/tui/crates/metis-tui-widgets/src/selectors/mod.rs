@@ -11,7 +11,9 @@ pub use fuzzy::{
     FuzzyMatch, FuzzyScratch, fuzzy_filter, fuzzy_filter_indices, fuzzy_filter_indices_into,
     fuzzy_filter_indices_with_scratch, fuzzy_match, fuzzy_match_with_scratch,
 };
-pub use info::{CacheWasteBreakdown, HotkeyEntry, HotkeysModal, SessionStatsData, SessionStatsModal};
+pub use info::{
+    CacheWasteBreakdown, HotkeyEntry, HotkeysModal, ModelCostBreakdown, SessionStatsData, SessionStatsModal,
+};
 pub use model::{
     ModelChoice, ModelSelector, ModelSelectorAction, ScopedModelEntry, ScopedModelsAction,
     ScopedModelsSelector, ThinkingLevelChoice, ThinkingSelector, ThinkingSelectorAction,

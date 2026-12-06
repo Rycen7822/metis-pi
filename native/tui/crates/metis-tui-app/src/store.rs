@@ -878,6 +878,9 @@ impl AppStore {
         if let Some(ver) = str_field(&v, &["appearanceVersion"]).filter(|s| !s.is_empty()) {
             self.header.metis_version = ver;
         }
+        if let Some(pi_ver) = str_field(&v, &["piVersion"]).filter(|s| !s.is_empty()) {
+            self.header.pi_version = pi_ver;
+        }
         if let Some(cwd) = str_field(&v, &["cwd"]).filter(|s| !s.is_empty())
             && self.header.cwd.is_empty()
         {
@@ -900,6 +903,9 @@ impl AppStore {
             if let Some(lvl) = str_field(model, &["thinkingLevel"]) {
                 self.set_thinking_level(Some(lvl));
             }
+            if let Some(win) = u64_field(model, &["contextWindow"]).filter(|&w| w > 0) {
+                self.footer_snapshot.model_context_window = Some(win);
+            }
         }
         if let Some(ctx) = v.get("contextUsage").filter(|c| c.is_object())
             && let Some(window) = u64_field(ctx, &["contextWindow"])
@@ -917,6 +923,7 @@ impl AppStore {
             });
         }
         if let Some(usage) = v.get("sessionUsage").filter(|u| u.is_object()) {
+            self.footer_snapshot.has_session_usage = true;
             if let Some(inp) = u64_field(usage, &["input"]) {
                 self.footer_snapshot.session_input_tokens = inp;
             }

@@ -765,13 +765,17 @@ pub(super) fn render_doc_entry(
             }
         }
         EntryKind::Custom(label) => {
-            rows.push(StyledRow::decoration(
+            let custom_bg = {
+                let c = theme.color(ThemeToken::CustomMessageBg);
+                (c != Color::Default).then_some(c)
+            };
+            let mut custom_rows = vec![StyledRow::decoration(
                 vec![StyledSpan::new(
                     format!(" [{label}]"),
                     theme.fg(ThemeToken::CustomMessageLabel).bold(),
                 )],
                 RowBreakKind::HardNewline,
-            ));
+            )];
             let text = body
                 .fetched_body
                 .clone()
@@ -779,8 +783,22 @@ pub(super) fn render_doc_entry(
             if !text.is_empty() {
                 let md_opts = MarkdownOptions::default();
                 let hooks = NoopMarkdownHooks;
-                rows.extend(render_markdown_padded(&text, width, theme, &md_opts, &hooks, OUTPUT_PAD, None));
+                custom_rows.extend(render_markdown_padded(
+                    &text,
+                    width,
+                    theme,
+                    &md_opts,
+                    &hooks,
+                    OUTPUT_PAD,
+                    custom_bg,
+                ));
             }
+            if let Some(bg) = custom_bg {
+                for row in &mut custom_rows {
+                    pad_row_full_bg(row, width, bg);
+                }
+            }
+            rows.extend(custom_rows);
         }
         EntryKind::Notice => {
             let text = join_text_blocks(&body.blocks);
