@@ -602,7 +602,13 @@ impl AppStore {
                 }
                 self.stopping_run = false;
                 self.working.visible = false;
-                self.thinking_started_at = None;
+                let final_thinking_ms = {
+                    let mut total = self.accumulated_thinking_ms;
+                    if let Some(t_start) = self.thinking_started_at.take() {
+                        total = total.saturating_add(Instant::now().saturating_duration_since(t_start).as_millis() as u64);
+                    }
+                    (total > 0).then_some(total)
+                };
                 self.accumulated_thinking_ms = 0;
                 if let Some(started) = self.run_started_at.take() {
                     let elapsed_ms = Instant::now().saturating_duration_since(started).as_millis() as u64;
@@ -626,7 +632,17 @@ impl AppStore {
                 }
                 self.active_tools.clear();
                 self.working_indicator.set_snapshot(WorkingSnapshot::default());
-                self.doc.mark_live_settled();
+                let settled_stop = p.stop_reason.clone().or_else(|| {
+                    if p.error.is_some() {
+                        Some("error".to_string())
+                    } else if p.aborted {
+                        Some("aborted".to_string())
+                    } else {
+                        None
+                    }
+                });
+                self.doc
+                    .mark_live_settled_with_outcome(settled_stop, p.error.clone(), final_thinking_ms);
                 effects.push(StoreEffect::RefreshGitChanges);
                 if let Some(err) = p.error {
                     self.push_notification(NotifyLevel::Error, err);

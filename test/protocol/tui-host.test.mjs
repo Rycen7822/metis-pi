@@ -3369,4 +3369,107 @@ test("stream-helpers summarize exec_command, write_stdin, subagents, and extract
 		},
 	});
 	assert.equal(diff, "@@ -1,2 +1,2 @@\n line 1\n-old\n+new");
+
+	assert.equal(
+		summarizeToolArgsFor("neural_search", { action: "grep", params: { pattern: "foo", path: "src" } }),
+		'grep "foo" in src',
+	);
+	assert.equal(summarizeToolArgsFor("tool_search", { query: "browser" }), '"browser"');
+	assert.equal(summarizeToolArgsFor("web_access", { action: "search", query: "pi tui" }), "search pi tui");
+	assert.equal(summarizeToolArgsFor("session_recall", { action: "search", query: "codemode" }), "search codemode");
+
+	const realNumDiff = extractBoundedToolDiff({
+		details: {
+			metisWriteDiff: {
+				kind: "edit",
+				rows: [
+					{ kind: "context", oldNumber: 40, newNumber: 40, content: "a" },
+					{ kind: "add", newNumber: 41, content: "b" },
+					{ kind: "separator" },
+					{ kind: "remove", oldNumber: 80, content: "c" },
+				],
+			},
+		},
+	});
+	assert.equal(realNumDiff, "@@ -40,1 +40,2 @@\n a\n+b\n@@ -80,1 +0,0 @@\n-c");
+
+	const addedDiff = extractBoundedToolDiff({
+		details: {
+			metisWriteDiff: {
+				kind: "add",
+				rows: [{ kind: "add", newNumber: 1, content: "hello" }],
+			},
+		},
+	});
+	assert.equal(addedDiff, "@@ -0,0 +1,1 @@\n+hello");
+});
+
+test("NativeHostServer emits independent mutation status and stacked fusion bash card for metisActionFusion", async (t) => {
+	const sm = new FakeSessionManager("sess-fusion");
+	const sessionListeners = new Set();
+	const runtime = {
+		session: {
+			sessionManager: sm,
+			model: { provider: "openai", id: "gpt-5.4" },
+			subscribe: (fn) => {
+				sessionListeners.add(fn);
+				return () => sessionListeners.delete(fn);
+			},
+			bindExtensions: async () => {},
+			prompt: async () => {},
+			abort: async () => {},
+		},
+		services: { settingsManager: { isProjectTrusted: () => true } },
+		dispose: async () => {},
+	};
+	const harness = await createIpcHarness(t, (transport) =>
+		new NativeHostServer({
+			transport,
+			release: "0.25.0",
+			bootstrap: async () => adaptRuntimeToAdapter(runtime, []),
+		}),
+	);
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "h-fus",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+	});
+	await harness.nextFrame((f) => f.type === "host.ready");
+
+	for (const fn of sessionListeners) {
+		fn({
+			type: "tool_execution_end",
+			toolCallId: "tc-fus-1",
+			toolName: "write",
+			isError: true,
+			result: {
+				content: [
+					{ type: "text", text: "Wrote src/a.ts" },
+					{ type: "text", text: "[then_run:failed] npm test" },
+					{ type: "text", text: "FAIL src/a.test.ts" },
+				],
+				details: {
+					metisActionFusion: {
+						version: 1,
+						mutationStatus: "success",
+						command: { command: "npm test", status: "failed", exitCode: 1, outputBlock: 2 },
+					},
+				},
+			},
+		});
+	}
+
+	const mutFinished = await harness.nextFrame((f) => f.type === "tool.finished" && f.payload.toolCallId === "tc-fus-1");
+	assert.equal(mutFinished.payload.isError, false);
+	assert.equal(mutFinished.payload.previewText, "Wrote src/a.ts");
+
+	const cmdStarted = await harness.nextFrame((f) => f.type === "tool.started" && f.payload.toolCallId === "tc-fus-1::fusion");
+	assert.equal(cmdStarted.payload.toolName, "bash");
+	assert.equal(cmdStarted.payload.argsSummary, "npm test");
+
+	const cmdFinished = await harness.nextFrame((f) => f.type === "tool.finished" && f.payload.toolCallId === "tc-fus-1::fusion");
+	assert.equal(cmdFinished.payload.isError, true);
+	assert.equal(cmdFinished.payload.previewText, "FAIL src/a.test.ts");
 });

@@ -1655,3 +1655,59 @@ fn parity_batch1_model_scope_scoped_enter_tree_search_and_ctrl_c() {
         })
     );
 }
+
+#[test]
+fn parity_batch2_exploration_cards_diff_cap_and_uncapped_thinking() {
+    let theme = Theme::metis_default();
+    assert!(is_exploration_tool_name("neural_search", Some("find Cargo.toml")));
+    assert!(is_exploration_tool_name("neural_search", Some("grep foo src/")));
+    assert!(!is_exploration_tool_name("neural_search", Some("search semantic")));
+    assert!(is_exploration_tool_name("bash", Some("git status && rg foo src/")));
+    assert!(!is_exploration_tool_name("bash", Some("git status && rm -rf tmp")));
+
+    let mut ts = CompactToolCard::new("ts-1", "tool_search");
+    ts.args_summary = Some("browser".into());
+    ts.status = ToolCardStatus::Succeeded { duration_ms: Some(15) };
+    ts.output_preview = r#"{"tools":[{"name":"browser_open"},{"name":"browser_click"}]}"#.into();
+    let ts_rows: Vec<String> = ts
+        .render_rows(90, &theme, false, ColorCapability::TrueColor)
+        .iter()
+        .map(|r| r.plain_text())
+        .collect();
+    assert!(ts_rows.iter().any(|l| l.contains("2 tools: browser_open, browser_click")), "{ts_rows:?}");
+
+    let mut web = CompactToolCard::new("web-1", "web_search");
+    web.args_summary = Some("rust ratatui".into());
+    web.status = ToolCardStatus::Succeeded { duration_ms: None };
+    web.output_preview = "1. Ratatui docs\n2. Ratatui guide".into();
+    let web_rows: Vec<String> = web
+        .render_rows(90, &theme, false, ColorCapability::TrueColor)
+        .iter()
+        .map(|r| r.plain_text())
+        .collect();
+    assert!(web_rows[0].contains("Web"), "{web_rows:?}");
+
+    let mut add_w = CompactToolCard::new("w-add", "write");
+    add_w.args_summary = Some("new.rs".into());
+    add_w.status = ToolCardStatus::Succeeded { duration_ms: None };
+    add_w.diff = Some(ToolDiffPayload::Unified {
+        diff: "@@ -0,0 +1,8 @@\n+l1\n+l2\n+l3\n+l4\n+l5\n+l6\n+l7\n+l8".into(),
+        language: Some("rs".into()),
+    });
+    let add_rows: Vec<String> = add_w
+        .render_rows(90, &theme, false, ColorCapability::TrueColor)
+        .iter()
+        .map(|r| r.plain_text())
+        .collect();
+    assert!(add_rows[0].contains("Added"), "{add_rows:?}");
+    let diff_body_rows = &add_rows[1..];
+    assert_eq!(diff_body_rows.len(), 5, "collapsed diff must be 5 rows total: {diff_body_rows:?}");
+    assert!(diff_body_rows[4].contains("… (click to expand)"), "{diff_body_rows:?}");
+
+    let long_thinking = (1..=230).map(|i| format!("- thought line {i}")).collect::<Vec<_>>().join("\n");
+    let tb = ThinkingBlockCard::new(&long_thinking, Some(13_400));
+    let tb_hidden = tb.render_rows(90, &theme, ThinkingDisplayMode::Hidden);
+    assert!(tb_hidden[0].plain_text().contains("Thought for 13s"), "{}", tb_hidden[0].plain_text());
+    let tb_expanded = tb.render_rows(90, &theme, ThinkingDisplayMode::Expanded);
+    assert!(tb_expanded.len() > 220, "expanded thinking must not cap at 200 rows: {}", tb_expanded.len());
+}

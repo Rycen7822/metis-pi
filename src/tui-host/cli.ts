@@ -3,10 +3,12 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { appendFile, readFile, unlink } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { matchSkillContext } from "../skills/input.ts";
 import { NativeAuthController, type PiAuthRuntimeLike } from "./auth-ops.ts";
+import { extractToolLivePreview, summarizeToolArgsFor } from "./stream-helpers.ts";
 import type {
 	HeadlessSessionAdapter,
 	HeadlessSessionEvent,
@@ -1288,6 +1290,35 @@ export function adaptRuntimeToAdapter(
 							blockKind: ameType === "thinking_delta" ? "thinking" : "text",
 							delta: ame.delta,
 						});
+					} else if (ame && ameType === "toolcall_delta") {
+						const idx = typeof ame.contentIndex === "number" ? ame.contentIndex : -1;
+						const tc = idx >= 0 ? ame.partial?.content?.[idx] : undefined;
+						const tcName = typeof tc?.name === "string" ? tc.name : "";
+						const tcId = typeof tc?.id === "string" && tc.id ? tc.id : idx >= 0 ? `tc-live-${idx}` : "";
+						const lowerTc = tcName.toLowerCase();
+						if (tcId && (lowerTc === "write" || lowerTc === "codemode")) {
+							const args = tc?.arguments;
+							const livePreview = extractToolLivePreview(tcName, args);
+							const argsSummary = summarizeToolArgsFor(tcName, args);
+							if (livePreview || argsSummary) {
+								listener({
+									type: "tool_args_received",
+									runId: currentRunId,
+									toolCallId: tcId,
+									toolName: tcName,
+									...(argsSummary ? { argsSummary } : {}),
+								});
+								if (livePreview) {
+									listener({
+										type: "tool_execution_update",
+										runId: currentRunId,
+										toolCallId: tcId,
+										toolName: tcName,
+										previewText: livePreview,
+									});
+								}
+							}
+						}
 					} else if (
 						ame &&
 						(ameType === "thinking_start" ||

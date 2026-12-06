@@ -77,14 +77,18 @@ pub(super) fn hydrate_from_history_item(
     }
 
     if matches!(kind, EntryKind::ToolResult | EntryKind::ToolCall) {
-        let preview = extract_preview_text_from_item(item);
+        let mut preview = extract_preview_text_from_item(item);
         let msg = item.body.as_ref().and_then(|v| v.get("message"));
         let details = msg.and_then(|m| m.get("details"));
         let tool_name = msg
             .and_then(|m| str_field(m, &["toolName"]))
             .unwrap_or_else(|| "tool".into());
         let is_codemode = tool_name.eq_ignore_ascii_case("codemode");
-        let is_error = msg.and_then(|m| bool_field(m, &["isError"])).unwrap_or(false);
+        let fusion = details.and_then(|d| d.get("metisActionFusion"));
+        let mut is_error = msg.and_then(|m| bool_field(m, &["isError"])).unwrap_or(false);
+        if let Some(m_status) = fusion.and_then(|f| str_field(f, &["mutationStatus"])) {
+            is_error = m_status != "success";
+        }
         let args_summary = if is_codemode {
             None
         } else {
@@ -111,6 +115,39 @@ pub(super) fn hydrate_from_history_item(
         let tool_call_id = item.tool_call_id.clone().unwrap_or_else(|| item.entry_id.clone());
         if is_codemode {
             hydrate_codemode_nested_calls(msg, details, &tool_call_id, &mut body.child_tools);
+            if let Some(summary) = details.and_then(|d| d.get("callSummary")) {
+                let omitted = summary.get("omitted").and_then(Value::as_u64).unwrap_or(0);
+                let total = summary.get("total").and_then(Value::as_u64).unwrap_or(0);
+                let failed = summary.get("error").and_then(Value::as_u64).unwrap_or(0);
+                if omitted > 0 {
+                    if !preview.is_empty() && !preview.ends_with('\n') {
+                        preview.push('\n');
+                    }
+                    preview.push_str(&format!(
+                        "… {omitted} earlier call previews not retained ({total} total, {failed} failed)"
+                    ));
+                }
+                let unfinished = summary.get("unfinished").and_then(Value::as_u64).unwrap_or(0);
+                if unfinished > 0 {
+                    if !preview.is_empty() && !preview.ends_with('\n') {
+                        preview.push('\n');
+                    }
+                    preview.push_str(&format!("{unfinished} unfinished calls; external results unknown"));
+                }
+            }
+            if let Some(full_path) = details.and_then(|d| str_field(d, &["fullOutputPath"]))
+                && !preview.contains(&full_path)
+            {
+                if !preview.is_empty() && !preview.ends_with('\n') {
+                    preview.push('\n');
+                }
+                preview.push_str(&format!("Full output: {full_path}"));
+            }
+        } else if let Some(fusion_val) = fusion
+            && let Some((sliced_preview, fused_card)) = hydrate_action_fusion_command(msg, fusion_val, &tool_call_id)
+        {
+            preview = sliced_preview;
+            body.child_tools.push(fused_card);
         }
         body.tool_card = Some(ToolCardData {
             card: CompactToolCard {
@@ -293,9 +330,11 @@ fn hydrate_codemode_nested_calls(
             }
         }
     }
-    let Some(recorded) = details.and_then(|d| d.get("calls")).and_then(Value::as_array) else {
-        return;
-    };
+    let recorded = details
+        .and_then(|d| d.get("calls"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
     for (idx, call) in recorded.iter().enumerate() {
         let Some(name) = str_field(call, &["name"]) else {
             continue;
@@ -345,6 +384,176 @@ fn hydrate_codemode_nested_calls(
             fetched_text: None,
         });
     }
+    if let Some(helper_calls) = details
+        .and_then(|d| d.get("codemodeActions"))
+        .and_then(|a| a.get("calls"))
+        .and_then(Value::as_array)
+    {
+        for (idx, action) in helper_calls.iter().enumerate() {
+            let Some(name) = str_field(action, &["name"]) else {
+                continue;
+            };
+            let id = str_field(action, &["id"]).unwrap_or_else(|| format!("{parent_id}/action/{}", idx + 1));
+            let args_summary = action
+                .get("arguments")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .filter(|s| !s.is_empty());
+            let status = match str_field(action, &["status"]).as_deref() {
+                Some("running") => ToolCardStatus::Running,
+                Some("error" | "cancelled") => ToolCardStatus::Failed {
+                    duration_ms: None,
+                    exit_code: None,
+                },
+                _ => ToolCardStatus::Succeeded { duration_ms: None },
+            };
+            let output_preview = str_field(action, &["error"]).unwrap_or_else(|| {
+                action
+                    .get("discovery")
+                    .and_then(|disc| {
+                        let count = disc.get("count").and_then(Value::as_u64)?;
+                        let names: Vec<&str> = disc
+                            .get("names")
+                            .and_then(Value::as_array)
+                            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                            .unwrap_or_default();
+                        if names.is_empty() {
+                            Some(format!("{count} tools"))
+                        } else {
+                            Some(format!("{count} tools: {}", names.join(", ")))
+                        }
+                    })
+                    .unwrap_or_default()
+            });
+            out.push(ToolCardData {
+                card: CompactToolCard {
+                    tool_call_id: id,
+                    parent_tool_call_id: Some(parent_id.to_string()),
+                    tool_name: name,
+                    args_summary,
+                    codemode_script: None,
+                    status,
+                    output_preview,
+                    diff: None,
+                    language: None,
+                    truncated: false,
+                    total_lines: None,
+                    expanded_override: None,
+                    history_missing_result: false,
+                },
+                body_ref: None,
+                fetched_text: None,
+            });
+        }
+    }
+    if let Some(stored) = details
+        .and_then(|d| d.get("metisStoredChanges"))
+        .and_then(Value::as_array)
+    {
+        for (idx, change) in stored.iter().enumerate() {
+            let Some(path) = str_field(change, &["path"]) else {
+                continue;
+            };
+            let language = infer_language_from_summary(&path);
+            let is_added = matches!(str_field(change, &["kind"]).as_deref(), Some("add" | "added"));
+            let diff = change
+                .get("rows")
+                .and_then(Value::as_array)
+                .and_then(|rows| build_unified_from_metis_write_rows(rows, is_added))
+                .map(|unified| ToolDiffPayload::Unified {
+                    diff: unified,
+                    language: language.clone(),
+                });
+            out.push(ToolCardData {
+                card: CompactToolCard {
+                    tool_call_id: format!("{parent_id}/stored/{}", idx + 1),
+                    parent_tool_call_id: Some(parent_id.to_string()),
+                    tool_name: "write".into(),
+                    args_summary: Some(path),
+                    codemode_script: None,
+                    status: ToolCardStatus::Succeeded { duration_ms: None },
+                    output_preview: String::new(),
+                    diff,
+                    language,
+                    truncated: false,
+                    total_lines: None,
+                    expanded_override: None,
+                    history_missing_result: false,
+                },
+                body_ref: None,
+                fetched_text: None,
+            });
+        }
+    }
+}
+
+fn hydrate_action_fusion_command(
+    msg: Option<&Value>,
+    fusion: &Value,
+    parent_id: &str,
+) -> Option<(String, ToolCardData)> {
+    let cmd = fusion.get("command")?;
+    let command_text = str_field(cmd, &["command"])?;
+    let output_block = cmd.get("outputBlock").and_then(Value::as_u64).map(|n| n as usize);
+    let content_blocks = msg.and_then(|m| m.get("content")).and_then(Value::as_array);
+    let mut mutation_preview = String::new();
+    let mut cmd_output = String::new();
+    if let (Some(blocks), Some(idx)) = (content_blocks, output_block) {
+        let mut_end = idx.saturating_sub(1).min(blocks.len());
+        if let Some(text) = join_text_json_array(&blocks[..mut_end]) {
+            mutation_preview = text;
+        }
+        if let Some(text) = blocks.get(idx).and_then(|b| b.get("text")).and_then(Value::as_str) {
+            cmd_output = text.to_string();
+        }
+    }
+    if cmd_output.is_empty()
+        && let Some(err) = str_field(cmd, &["error"])
+    {
+        cmd_output = err;
+    }
+    if let Some(full_path) = str_field(cmd, &["fullOutputPath"])
+        && !cmd_output.contains(&full_path)
+    {
+        if !cmd_output.is_empty() && !cmd_output.ends_with('\n') {
+            cmd_output.push('\n');
+        }
+        cmd_output.push_str(&format!("Full output: {full_path}"));
+    }
+    let exit_code = i32_field(cmd, &["exitCode"]);
+    let status_str = str_field(cmd, &["status"]);
+    let status = match status_str.as_deref() {
+        Some("ok" | "success" | "succeeded") => ToolCardStatus::Succeeded { duration_ms: None },
+        _ => ToolCardStatus::Failed {
+            duration_ms: None,
+            exit_code,
+        },
+    };
+    let card = ToolCardData {
+        card: CompactToolCard {
+            tool_call_id: format!("{parent_id}::fusion"),
+            parent_tool_call_id: None,
+            tool_name: "bash".into(),
+            args_summary: Some(command_text),
+            codemode_script: None,
+            status,
+            output_preview: cmd_output,
+            diff: None,
+            language: None,
+            truncated: cmd.get("truncated").and_then(Value::as_bool).unwrap_or(false),
+            total_lines: None,
+            expanded_override: None,
+            history_missing_result: false,
+        },
+        body_ref: None,
+        fetched_text: None,
+    };
+    Some((mutation_preview, card))
 }
 
 fn format_tool_args_summary(tool_name: &str, args: &Value) -> Option<String> {
@@ -411,11 +620,71 @@ fn format_tool_args_summary(tool_name: &str, args: &Value) -> Option<String> {
             return Some(format!("\"{pat}\""));
         }
     }
-    str_field(args, &["path", "file_path", "command", "cmd", "pattern"])
+    if lower == "neural_search" || lower == "neural-search" {
+        let action = str_field(args, &["action"]).unwrap_or_default();
+        let params = args.get("params").unwrap_or(args);
+        let target = str_field(params, &["query", "pattern", "path", "symbol"])
+            .or_else(|| {
+                params
+                    .get("patterns")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .take(3)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .filter(|s| !s.is_empty())
+            })
+            .or_else(|| str_field(args, &["query", "pattern", "path"]));
+        return match (action.is_empty(), target) {
+            (false, Some(t)) => Some(format!("{action} {t}")),
+            (false, None) => Some(action),
+            (true, Some(t)) => Some(t),
+            (true, None) => None,
+        };
+    }
+    if lower == "tool_search" || lower == "tool-search" {
+        return str_field(args, &["query", "name", "server", "namespace"]);
+    }
+    if matches!(
+        lower.as_str(),
+        "web_access" | "web-access" | "web_search" | "fetch_content" | "get_search_content" | "source_check"
+    ) {
+        let action = str_field(args, &["action"]);
+        let target = str_field(args, &["query", "url", "searchId"])
+            .or_else(|| {
+                args.get("queries")
+                    .or_else(|| args.get("urls"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string)
+            });
+        return match (action, target) {
+            (Some(a), Some(t)) => Some(format!("{a} {t}")),
+            (Some(a), None) => Some(a),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
+        };
+    }
+    if matches!(lower.as_str(), "session_recall" | "session-recall" | "session_search" | "session_query") {
+        let action = str_field(args, &["action"]);
+        let target = str_field(args, &["query", "sessionId", "session_id", "path"]);
+        return match (action, target) {
+            (Some(a), Some(t)) => Some(format!("{a} {t}")),
+            (Some(a), None) => Some(a),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
+        };
+    }
+    str_field(args, &["path", "file_path", "command", "cmd", "pattern", "query", "url"])
 }
 
 pub(super) fn infer_language_from_summary(summary: &str) -> Option<String> {
-    let token = summary.split_whitespace().next()?;
+    let raw_token = summary.split_whitespace().next()?;
+    let token = strip_line_range_suffix(raw_token);
     let ext = token.rsplit('.').next()?;
     if ext == token {
         return None;
@@ -448,16 +717,16 @@ fn extract_tool_diff(details: Option<&Value>, language: Option<String>) -> Optio
             language,
         });
     }
-    if let Some(rows) = details
-        .get("metisWriteDiff")
-        .and_then(|w| w.get("rows"))
-        .and_then(Value::as_array)
-        && let Some(unified) = build_unified_from_metis_write_rows(rows)
+    if let Some(write_diff) = details.get("metisWriteDiff")
+        && let Some(rows) = write_diff.get("rows").and_then(Value::as_array)
     {
-        return Some(ToolDiffPayload::Unified {
-            diff: unified,
-            language,
-        });
+        let is_added = matches!(str_field(write_diff, &["kind"]).as_deref(), Some("add" | "added"));
+        if let Some(unified) = build_unified_from_metis_write_rows(rows, is_added) {
+            return Some(ToolDiffPayload::Unified {
+                diff: unified,
+                language,
+            });
+        }
     }
     if let (Some(old), Some(new)) = (
         str_field(details, &["oldText", "old"]),
@@ -468,39 +737,115 @@ fn extract_tool_diff(details: Option<&Value>, language: Option<String>) -> Optio
     None
 }
 
-fn build_unified_from_metis_write_rows(rows: &[Value]) -> Option<String> {
+fn strip_line_range_suffix(token: &str) -> &str {
+    let Some((head, tail)) = token.rsplit_once(':') else {
+        return token;
+    };
+    if tail.is_empty() {
+        return token;
+    }
+    let valid_range = if let Some((a, b)) = tail.split_once('-') {
+        !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit())
+    } else {
+        tail.bytes().all(|c| c.is_ascii_digit())
+    };
+    if valid_range { head } else { token }
+}
+
+fn build_unified_from_metis_write_rows(rows: &[Value], is_added_file: bool) -> Option<String> {
+    let mut hunks: Vec<String> = Vec::new();
+    let mut cur_lines: Vec<String> = Vec::new();
+    let mut old_start: Option<u64> = None;
+    let mut new_start: Option<u64> = None;
     let mut old_count = 0usize;
     let mut new_count = 0usize;
-    let mut lines = Vec::with_capacity(rows.len());
+    let flush = |hunks: &mut Vec<String>,
+                 cur_lines: &mut Vec<String>,
+                 old_start: &mut Option<u64>,
+                 new_start: &mut Option<u64>,
+                 old_count: &mut usize,
+                 new_count: &mut usize| {
+        if cur_lines.is_empty() {
+            return;
+        }
+        let os = if is_added_file && *old_count == 0 {
+            0
+        } else {
+            old_start.unwrap_or(u64::from(*old_count > 0))
+        };
+        let ns = new_start.unwrap_or(u64::from(*new_count > 0));
+        hunks.push(format!(
+            "@@ -{os},{} +{ns},{} @@\n{}",
+            *old_count,
+            *new_count,
+            cur_lines.join("\n")
+        ));
+        cur_lines.clear();
+        *old_start = None;
+        *new_start = None;
+        *old_count = 0;
+        *new_count = 0;
+    };
     for row in rows {
         let kind = row.get("kind").and_then(Value::as_str).unwrap_or("");
+        if kind == "separator" {
+            flush(
+                &mut hunks,
+                &mut cur_lines,
+                &mut old_start,
+                &mut new_start,
+                &mut old_count,
+                &mut new_count,
+            );
+            continue;
+        }
         let content = row.get("content").and_then(Value::as_str).unwrap_or("");
+        let old_num = row
+            .get("oldNumber")
+            .or_else(|| row.get("lineNumber"))
+            .and_then(Value::as_u64);
+        let new_num = row
+            .get("newNumber")
+            .or_else(|| row.get("lineNumber"))
+            .and_then(Value::as_u64);
         match kind {
             "add" => {
+                if new_start.is_none() {
+                    new_start = new_num;
+                }
                 new_count += 1;
-                lines.push(format!("+{content}"));
+                cur_lines.push(format!("+{content}"));
             }
             "remove" => {
+                if old_start.is_none() {
+                    old_start = old_num;
+                }
                 old_count += 1;
-                lines.push(format!("-{content}"));
+                cur_lines.push(format!("-{content}"));
             }
             "context" => {
+                if old_start.is_none() {
+                    old_start = old_num;
+                }
+                if new_start.is_none() {
+                    new_start = new_num;
+                }
                 old_count += 1;
                 new_count += 1;
-                lines.push(format!(" {content}"));
+                cur_lines.push(format!(" {content}"));
             }
             _ => {}
         }
     }
-    if lines.is_empty() {
-        return None;
-    }
-    let old_start = usize::from(old_count > 0);
-    let new_start = usize::from(new_count > 0);
-    Some(format!(
-        "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n{}",
-        lines.join("\n")
-    ))
+    flush(
+        &mut hunks,
+        &mut cur_lines,
+        &mut old_start,
+        &mut new_start,
+        &mut old_count,
+        &mut new_count,
+    );
+    (!hunks.is_empty()).then(|| hunks.join("\n"))
 }
 
 fn join_text_json_array(arr: &[Value]) -> Option<String> {

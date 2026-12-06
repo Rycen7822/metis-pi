@@ -108,15 +108,74 @@ export function summarizeToolArgsFor(
 		if (direct) return boundSingleLine(direct, maxChars);
 		return undefined;
 	}
-	if (lower === "grep" || lower === "ffgrep" || lower === "neural_search" || lower === "neural-search") {
-		const params =
-			(lower === "neural_search" || lower === "neural-search") && rec.params && typeof rec.params === "object"
-				? (rec.params as Record<string, unknown>)
-				: rec;
-		const pat = typeof params.pattern === "string" ? params.pattern : "";
-		const p = typeof params.path === "string" ? params.path : "";
+	if (lower === "grep" || lower === "ffgrep") {
+		const pat = typeof rec.pattern === "string" ? rec.pattern : "";
+		const p = typeof rec.path === "string" ? rec.path : "";
 		if (pat && p) return boundSingleLine(`${JSON.stringify(pat)} in ${p}`, maxChars);
 		if (pat) return boundSingleLine(JSON.stringify(pat), maxChars);
+	}
+	if (lower === "neural_search" || lower === "neural-search") {
+		const action = typeof rec.action === "string" ? rec.action.trim() : "";
+		const params = rec.params && typeof rec.params === "object" ? (rec.params as Record<string, unknown>) : rec;
+		const pat =
+			typeof params.pattern === "string"
+				? params.pattern
+				: typeof params.query === "string"
+					? params.query
+					: Array.isArray(params.patterns)
+						? params.patterns.filter((x): x is string => typeof x === "string").join(", ")
+						: "";
+		const p = typeof params.path === "string" ? params.path : "";
+		const parts = [action, pat ? JSON.stringify(pat) : "", p ? `in ${p}` : ""].filter(Boolean);
+		if (parts.length > 0) return boundSingleLine(parts.join(" "), maxChars);
+	}
+	if (lower === "tool_search" || lower === "tool-search") {
+		const action = typeof rec.action === "string" ? rec.action.trim() : "";
+		const target = typeof rec.query === "string" ? JSON.stringify(rec.query) : typeof rec.name === "string" ? rec.name : "";
+		const ns = typeof rec.namespace === "string" ? `namespace=${rec.namespace}` : "";
+		const parts = [action, target, ns].filter(Boolean);
+		if (parts.length > 0) return boundSingleLine(parts.join(" "), maxChars);
+	}
+	if (
+		lower === "web_access" ||
+		lower === "web-access" ||
+		lower === "web_search" ||
+		lower === "fetch_content" ||
+		lower === "get_search_content" ||
+		lower === "source_check"
+	) {
+		const action = typeof rec.action === "string" ? rec.action.trim() : "";
+		const params = rec.params && typeof rec.params === "object" ? (rec.params as Record<string, unknown>) : rec;
+		const detail =
+			Array.isArray(params.queries) && params.queries.length > 0
+				? params.queries.filter((x): x is string => typeof x === "string").join(", ")
+				: typeof params.query === "string"
+					? params.query
+					: Array.isArray(params.urls) && params.urls.length > 0
+						? params.urls.filter((x): x is string => typeof x === "string").join(", ")
+						: typeof params.url === "string"
+							? params.url
+							: typeof params.claim === "string"
+								? params.claim
+								: typeof params.responseId === "string"
+									? params.responseId
+									: "";
+		const parts = [action, detail].filter(Boolean);
+		if (parts.length > 0) return boundSingleLine(parts.join(" "), maxChars);
+	}
+	if (lower === "session_recall" || lower === "session-recall" || lower === "session_search" || lower === "session_query") {
+		const action = typeof rec.action === "string" ? rec.action.trim() : "";
+		const params = rec.params && typeof rec.params === "object" ? (rec.params as Record<string, unknown>) : rec;
+		const detail =
+			typeof params.query === "string"
+				? params.query
+				: typeof params.question === "string"
+					? params.question
+					: typeof params.sessionPath === "string"
+						? params.sessionPath
+						: "";
+		const parts = [action, detail].filter(Boolean);
+		if (parts.length > 0) return boundSingleLine(parts.join(" "), maxChars);
 	}
 	return summarizeToolArgs(args, maxChars);
 }
@@ -125,27 +184,76 @@ function formatMetisWriteDiff(raw: unknown): string | undefined {
 	if (!raw || typeof raw !== "object") return undefined;
 	const rows = (raw as { rows?: unknown }).rows;
 	if (!Array.isArray(rows) || rows.length === 0) return undefined;
-	let oldCount = 0;
-	let newCount = 0;
-	const body: string[] = [];
+	const isAddedFile = (raw as { kind?: unknown }).kind === "add" || (raw as { kind?: unknown }).kind === "added";
+	const hunks: string[] = [];
+	let hunkLines: string[] = [];
+	let hunkOldStart = 0;
+	let hunkNewStart = 0;
+	let hunkOldCount = 0;
+	let hunkNewCount = 0;
+	let prevOld = 0;
+	let prevNew = 0;
+	const flushHunk = () => {
+		if (hunkLines.length === 0) return;
+		const os = isAddedFile && hunkOldCount === 0 ? 0 : Math.max(1, hunkOldStart || 1);
+		const ns = hunkNewCount === 0 ? 0 : Math.max(1, hunkNewStart || 1);
+		hunks.push(`@@ -${os},${hunkOldCount} +${ns},${hunkNewCount} @@\n${hunkLines.join("\n")}`);
+		hunkLines = [];
+		hunkOldStart = 0;
+		hunkNewStart = 0;
+		hunkOldCount = 0;
+		hunkNewCount = 0;
+	};
 	for (const entry of rows) {
 		if (!entry || typeof entry !== "object") continue;
-		const rec = entry as { kind?: unknown; content?: unknown };
+		const rec = entry as { kind?: unknown; content?: unknown; oldNumber?: unknown; newNumber?: unknown; lineNumber?: unknown };
+		if (rec.kind === "separator") {
+			flushHunk();
+			continue;
+		}
+		if (rec.kind !== "add" && rec.kind !== "remove" && rec.kind !== "context") continue;
 		const content = typeof rec.content === "string" ? rec.content : "";
+		const oldNum =
+			typeof rec.oldNumber === "number"
+				? rec.oldNumber
+				: rec.kind !== "add" && typeof rec.lineNumber === "number"
+					? rec.lineNumber
+					: undefined;
+		const newNum =
+			typeof rec.newNumber === "number"
+				? rec.newNumber
+				: rec.kind !== "remove" && typeof rec.lineNumber === "number"
+					? rec.lineNumber
+					: undefined;
+		if (
+			hunkLines.length > 0 &&
+			((oldNum !== undefined && prevOld > 0 && oldNum > prevOld + 1) ||
+				(newNum !== undefined && prevNew > 0 && newNum > prevNew + 1))
+		) {
+			flushHunk();
+		}
+		if (hunkLines.length === 0) {
+			hunkOldStart = oldNum ?? (isAddedFile ? 0 : 1);
+			hunkNewStart = newNum ?? 1;
+		}
 		if (rec.kind === "add") {
-			newCount += 1;
-			body.push(`+${content}`);
+			hunkNewCount += 1;
+			if (newNum !== undefined) prevNew = newNum;
+			hunkLines.push(`+${content}`);
 		} else if (rec.kind === "remove") {
-			oldCount += 1;
-			body.push(`-${content}`);
-		} else if (rec.kind === "context") {
-			oldCount += 1;
-			newCount += 1;
-			body.push(` ${content}`);
+			hunkOldCount += 1;
+			if (oldNum !== undefined) prevOld = oldNum;
+			hunkLines.push(`-${content}`);
+		} else {
+			hunkOldCount += 1;
+			hunkNewCount += 1;
+			if (oldNum !== undefined) prevOld = oldNum;
+			if (newNum !== undefined) prevNew = newNum;
+			hunkLines.push(` ${content}`);
 		}
 	}
-	if (body.length === 0) return undefined;
-	return `@@ -${oldCount > 0 ? 1 : 0},${oldCount} +${newCount > 0 ? 1 : 0},${newCount} @@\n${body.join("\n")}`;
+	flushHunk();
+	return hunks.length > 0 ? hunks.join("\n") : undefined;
 }
 
 export function extractBoundedToolDiff(value: unknown, maxChars = 65536): string | undefined {

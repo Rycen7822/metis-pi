@@ -139,6 +139,7 @@ pub struct HydratedBody {
     pub fetched_body: Option<String>,
     pub stop_reason: Option<String>,
     pub error_message: Option<String>,
+    pub thinking_duration_ms: Option<u64>,
     pub accounted_bytes: usize,
 }
 
@@ -154,6 +155,7 @@ impl HydratedBody {
             fetched_body: None,
             stop_reason: None,
             error_message: None,
+            thinking_duration_ms: None,
             accounted_bytes: 64,
         }
     }
@@ -1211,5 +1213,254 @@ mod tests {
             w_entry.hydrated.as_ref().unwrap().tool_card.as_ref().unwrap().card.diff.is_some(),
             "metisWriteDiff must hydrate into card.diff"
         );
+    }
+
+    #[test]
+    fn parity_batch2_action_fusion_skill_custom_messages_codemode_and_line_numbers() {
+        let mut store = DocStore::default();
+        let theme = Theme::metis_default();
+        let _ = store.reset_for_session(Some(sample_snapshot("b2-end")));
+        let req = "req-b2".to_string();
+        let generation = store.register_page_request(req.clone(), PageDirection::Initial);
+
+        let items = vec![
+            make_history_item(
+                "u-skill",
+                "user",
+                "<skill name=\"alpha\" location=\"/a\"><skill name=\"beta\">body</skill></skill>\n\nfix bug",
+            ),
+            HistoryItem {
+                entry_id: "a-call".into(),
+                parent_id: Some("u-skill".into()),
+                entry_type: "message".into(),
+                role: Some("assistant".into()),
+                timestamp: "2026-12-06T08:00:00Z".into(),
+                custom_type: None,
+                tool_call_id: None,
+                parent_tool_call_id: None,
+                group_key: None,
+                preview_text: None,
+                body: Some(serde_json::json!({
+                    "type": "message",
+                    "id": "a-call",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "toolCall",
+                                "id": "tc-read",
+                                "name": "read",
+                                "arguments": { "path": "src/main.rs", "offset": 10, "limit": 11 }
+                            },
+                            { "type": "toolCall", "id": "tc-fus", "name": "write", "arguments": { "path": "src/lib.rs" } }
+                        ]
+                    }
+                })),
+                body_ref: None,
+                truncated: false,
+                oversized: false,
+                raw_bytes: 200,
+            },
+            HistoryItem {
+                entry_id: "tr-read".into(),
+                parent_id: Some("a-call".into()),
+                entry_type: "message".into(),
+                role: Some("toolResult".into()),
+                timestamp: "2026-12-06T08:00:01Z".into(),
+                custom_type: None,
+                tool_call_id: Some("tc-read".into()),
+                parent_tool_call_id: None,
+                group_key: Some("tc-read".into()),
+                preview_text: Some("fn main() {}".into()),
+                body: Some(serde_json::json!({
+                    "type": "message",
+                    "id": "tr-read",
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": "tc-read",
+                        "toolName": "read",
+                        "isError": false,
+                        "content": [{ "type": "text", "text": "fn main() {}" }]
+                    }
+                })),
+                body_ref: None,
+                truncated: false,
+                oversized: false,
+                raw_bytes: 120,
+            },
+            HistoryItem {
+                entry_id: "tr-fus".into(),
+                parent_id: Some("tr-read".into()),
+                entry_type: "message".into(),
+                role: Some("toolResult".into()),
+                timestamp: "2026-12-06T08:00:02Z".into(),
+                custom_type: None,
+                tool_call_id: Some("tc-fus".into()),
+                parent_tool_call_id: None,
+                group_key: Some("tc-fus".into()),
+                preview_text: None,
+                body: Some(serde_json::json!({
+                    "type": "message",
+                    "id": "tr-fus",
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": "tc-fus",
+                        "toolName": "write",
+                        "isError": true,
+                        "content": [
+                            { "type": "text", "text": "Wrote src/lib.rs" },
+                            { "type": "text", "text": "[then_run:failed] cargo test" },
+                            { "type": "text", "text": "test failed on line 9" }
+                        ],
+                        "details": {
+                            "metisWriteDiff": {
+                                "kind": "edit",
+                                "rows": [
+                                    { "kind": "context", "oldNumber": 40, "newNumber": 40, "content": "fn f() {" },
+                                    { "kind": "remove", "oldNumber": 41, "content": "  1" },
+                                    { "kind": "add", "newNumber": 41, "content": "  2" },
+                                    { "kind": "add", "newNumber": 42, "content": "  3" }
+                                ]
+                            },
+                            "metisActionFusion": {
+                                "version": 1,
+                                "mutationStatus": "success",
+                                "command": {
+                                    "command": "cargo test",
+                                    "status": "failed",
+                                    "exitCode": 101,
+                                    "outputBlock": 2
+                                }
+                            }
+                        }
+                    }
+                })),
+                body_ref: None,
+                truncated: false,
+                oversized: false,
+                raw_bytes: 400,
+            },
+            HistoryItem {
+                entry_id: "cm-goal-cont".into(),
+                parent_id: Some("tr-fus".into()),
+                entry_type: "custom_message".into(),
+                role: None,
+                timestamp: "2026-12-06T08:00:03Z".into(),
+                custom_type: Some("goal-continuation".into()),
+                tool_call_id: None,
+                parent_tool_call_id: None,
+                group_key: None,
+                preview_text: Some("long internal prompt".into()),
+                body: Some(serde_json::json!({
+                    "type": "custom_message",
+                    "id": "cm-goal-cont",
+                    "customType": "goal-continuation",
+                    "content": "long internal prompt"
+                })),
+                body_ref: None,
+                truncated: false,
+                oversized: false,
+                raw_bytes: 120,
+            },
+            HistoryItem {
+                entry_id: "cm-sub-att".into(),
+                parent_id: Some("cm-goal-cont".into()),
+                entry_type: "custom_message".into(),
+                role: None,
+                timestamp: "2026-12-06T08:00:04Z".into(),
+                custom_type: Some("metis-subagent-attention".into()),
+                tool_call_id: None,
+                parent_tool_call_id: None,
+                group_key: None,
+                preview_text: None,
+                body: Some(serde_json::json!({
+                    "type": "custom_message",
+                    "id": "cm-sub-att",
+                    "customType": "metis-subagent-attention",
+                    "content": "Subagent update\n{\"summary\":\"worker-1 completed\"}"
+                })),
+                body_ref: None,
+                truncated: false,
+                oversized: false,
+                raw_bytes: 120,
+            },
+            HistoryItem {
+                entry_id: "cm-sum-b2".into(),
+                parent_id: Some("cm-sub-att".into()),
+                entry_type: "custom".into(),
+                role: None,
+                timestamp: "2026-12-06T08:00:05Z".into(),
+                custom_type: Some("metis-pi:interaction-summary:v1".into()),
+                tool_call_id: None,
+                parent_tool_call_id: None,
+                group_key: None,
+                preview_text: None,
+                body: Some(serde_json::json!({
+                    "type": "custom",
+                    "id": "cm-sum-b2",
+                    "customType": "metis-pi:interaction-summary:v1",
+                    "data": {
+                        "schemaVersion": 2,
+                        "elapsedMs": 68_400,
+                        "outcome": "completed",
+                        "usage": { "input": 15_500, "output": 5_000 }
+                    }
+                })),
+                body_ref: None,
+                truncated: false,
+                oversized: false,
+                raw_bytes: 140,
+            },
+        ];
+
+        let _ = store.apply_history_page(
+            Some(&req),
+            HistoryPagePayload {
+                snapshot: sample_snapshot("cm-sum-b2"),
+                items,
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: false,
+                high_water_seq: 1,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: generation,
+            },
+        );
+
+        let read_card = &store.get_entry("tr-read").unwrap().hydrated.as_ref().unwrap().tool_card.as_ref().unwrap().card;
+        assert_eq!(read_card.args_summary.as_deref(), Some("src/main.rs:10-20"));
+        assert_eq!(read_card.language.as_deref(), Some("rs"));
+
+        let fus_body = store.get_entry("tr-fus").unwrap().hydrated.as_ref().unwrap();
+        let fus_mut = &fus_body.tool_card.as_ref().unwrap().card;
+        assert!(matches!(fus_mut.status, metis_tui_widgets::ToolCardStatus::Succeeded { .. }));
+        if let Some(metis_tui_widgets::ToolDiffPayload::Unified { diff, language }) = &fus_mut.diff {
+            assert!(diff.starts_with("@@ -40,2 +40,3 @@"), "real line numbers preserved: {diff}");
+            assert_eq!(language.as_deref(), Some("rs"));
+        } else {
+            panic!("expected unified diff on fused write");
+        }
+        assert_eq!(fus_body.child_tools.len(), 1);
+        assert_eq!(fus_body.child_tools[0].card.tool_name, "bash");
+        assert_eq!(fus_body.child_tools[0].card.args_summary.as_deref(), Some("cargo test"));
+        assert!(matches!(
+            fus_body.child_tools[0].card.status,
+            metis_tui_widgets::ToolCardStatus::Failed { exit_code: Some(101), .. }
+        ));
+
+        let vp = store.build_viewport(120, 80, &theme, false, ThinkingDisplayMode::Hidden);
+        let joined = vp.rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("[skill] alpha + beta (Ctrl+O to expand)"), "{joined}");
+        assert!(joined.contains("fix bug"), "{joined}");
+        assert!(!joined.contains("<skill name="), "{joined}");
+        assert!(joined.contains("Goal continuation prompt injected"), "{joined}");
+        assert!(joined.contains("Subagents · worker-1 completed (Ctrl+O to expand)"), "{joined}");
+        assert!(joined.contains("Worked for 1m 08s"), "{joined}");
+        assert!(joined.contains("↑15.5k"), "{joined}");
+        assert!(joined.contains("↓5.0k"), "{joined}");
     }
 }

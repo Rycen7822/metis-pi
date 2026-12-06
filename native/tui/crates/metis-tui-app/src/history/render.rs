@@ -110,6 +110,60 @@ fn unix_secs_to_civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     (y, m, d, hh, mm, ss)
 }
 
+fn parse_skill_blocks(text: &str) -> Option<(String, String, String)> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("<skill ") {
+        return None;
+    }
+    let end_tag = "</skill>";
+    let close_pos = trimmed.rfind(end_tag)?;
+    let skill_block = &trimmed[..close_pos + end_tag.len()];
+    let remainder = trimmed[close_pos + end_tag.len()..].trim().to_string();
+    let mut names: Vec<String> = Vec::new();
+    let mut search = skill_block;
+    while let Some(pos) = search.find("<skill ") {
+        let rest = &search[pos + "<skill ".len()..];
+        let Some(tag_end) = rest.find('>') else {
+            break;
+        };
+        let attrs = &rest[..tag_end];
+        if let Some(n_pos) = attrs.find("name=\"") {
+            let n_rest = &attrs[n_pos + "name=\"".len()..];
+            if let Some(q_end) = n_rest.find('"') {
+                let name = n_rest[..q_end].trim();
+                if !name.is_empty() && !names.iter().any(|existing| existing == name) {
+                    names.push(name.to_string());
+                }
+            }
+        }
+        search = &rest[tag_end + 1..];
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let body_start = skill_block.find('>').map_or(0, |p| p + 1);
+    let body = skill_block[body_start..skill_block.len() - end_tag.len()].trim().to_string();
+    Some((names.join(" + "), body, remainder))
+}
+
+fn summarize_subagent_attention(text: &str) -> String {
+    let json_slice = text.split_once('\n').map_or(text.trim(), |(_, rest)| rest.trim());
+    if let Ok(val) = serde_json::from_str::<Value>(json_slice) {
+        if let Some(summary) = val.get("summary").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            return summary.trim().to_string();
+        }
+        if let Some(events) = val.get("events").and_then(Value::as_array)
+            && !events.is_empty()
+        {
+            return format!("{} subagent update(s)", events.len());
+        }
+        if let Some(st) = val.get("status").and_then(Value::as_str) {
+            return st.to_string();
+        }
+    }
+    text.lines().next().unwrap_or("attention update").trim().to_string()
+}
+
 fn pad_row_left(row: &mut StyledRow, pad: usize, bg: Option<Color>) {
     if pad == 0 {
         return;
@@ -148,18 +202,18 @@ fn full_bg_blank_row(width: usize, bg: Color) -> StyledRow {
 }
 
 fn format_compact_duration(ms: u64) -> String {
-    let total_secs = (ms + 500) / 1000;
+    let total_secs = ms / 1000;
     if total_secs < 60 {
         return format!("{total_secs}s");
     }
     let mins = total_secs / 60;
     let secs = total_secs % 60;
     if mins < 60 {
-        return format!("{mins}m {secs}s");
+        return format!("{mins}m {secs:02}s");
     }
     let hours = mins / 60;
     let rem_min = mins % 60;
-    format!("{hours}h {rem_min}m {secs}s")
+    format!("{hours}h {rem_min:02}m {secs:02}s")
 }
 
 fn json_ms(v: &Value, key: &str) -> Option<u64> {
@@ -184,17 +238,28 @@ fn format_with_commas(n: u64) -> String {
     out
 }
 
+fn format_scaled_unit(value: f64, unit: &str) -> String {
+    if value >= 100.0 {
+        return format!("{}{unit}", value.round() as u64);
+    }
+    if value >= 10.0 {
+        let tenths = (value * 10.0).round() as u64;
+        if tenths.is_multiple_of(10) {
+            return format!("{}{unit}", tenths / 10);
+        }
+        return format!("{}.{}{unit}", tenths / 10, tenths % 10);
+    }
+    format!("{value:.1}{unit}")
+}
+
 fn format_compact_tokens(n: u64) -> String {
-    if n < 1000 {
-        return n.to_string();
+    if n >= 1_000_000 {
+        return format_scaled_unit(n as f64 / 1_000_000.0, "M");
     }
-    if n < 10_000 {
-        return format!("{:.1}k", n as f64 / 1000.0);
+    if n >= 1000 {
+        return format_scaled_unit(n as f64 / 1000.0, "k");
     }
-    if n < 1_000_000 {
-        return format!("{}k", (n + 500) / 1000);
-    }
-    format!("{:.1}M", n as f64 / 1_000_000.0)
+    n.to_string()
 }
 
 fn render_turn_summary_rows(
@@ -248,7 +313,7 @@ fn render_turn_summary_rows(
         RowBreakKind::HardNewline,
     )];
     let ts_label = data
-        .and_then(|d| d.get("replyEndedAt"))
+        .and_then(|d| d.get("replyEndedAt").or_else(|| d.get("settledAt")))
         .and_then(Value::as_i64)
         .map(format_beijing_epoch_ms)
         .or_else(|| format_beijing_timestamp(fallback_timestamp));
@@ -351,22 +416,53 @@ pub(super) fn render_doc_entry(
 
     match &entry.kind {
         EntryKind::User => {
-            let bg = theme.color(ThemeToken::UserMessageBg);
-            let md_opts = MarkdownOptions {
-                base_style: theme.fg(ThemeToken::UserMessageText).bg(bg),
-                ..MarkdownOptions::default()
-            };
-            let hooks = NoopMarkdownHooks;
             let text = join_text_blocks(&body.blocks);
-            let mut body_rows = render_markdown_padded(&text, width, theme, &md_opts, &hooks, OUTPUT_PAD, Some(bg));
-            if body_rows.is_empty() {
-                let mut empty_row = StyledRow::decoration(Vec::new(), RowBreakKind::HardNewline);
-                pad_row_full_bg(&mut empty_row, width, bg);
-                body_rows.push(empty_row);
+            let user_text = if let Some((skill_title, skill_body, remainder)) = parse_skill_blocks(&text) {
+                rows.push(StyledRow::decoration(
+                    vec![
+                        StyledSpan::new(" [skill] ", theme.fg(ThemeToken::CustomMessageLabel).bold()),
+                        StyledSpan::new(
+                            format!("{skill_title} (Ctrl+O to expand)"),
+                            theme.fg(ThemeToken::Muted),
+                        ),
+                    ],
+                    RowBreakKind::HardNewline,
+                ));
+                if effective_expanded && !skill_body.is_empty() {
+                    let md_opts = MarkdownOptions::default();
+                    let hooks = NoopMarkdownHooks;
+                    rows.extend(render_markdown_padded(
+                        &skill_body,
+                        width,
+                        theme,
+                        &md_opts,
+                        &hooks,
+                        OUTPUT_PAD,
+                        None,
+                    ));
+                }
+                remainder
+            } else {
+                text
+            };
+            if !user_text.trim().is_empty() || rows.is_empty() {
+                let bg = theme.color(ThemeToken::UserMessageBg);
+                let md_opts = MarkdownOptions {
+                    base_style: theme.fg(ThemeToken::UserMessageText).bg(bg),
+                    ..MarkdownOptions::default()
+                };
+                let hooks = NoopMarkdownHooks;
+                let mut body_rows =
+                    render_markdown_padded(&user_text, width, theme, &md_opts, &hooks, OUTPUT_PAD, Some(bg));
+                if body_rows.is_empty() {
+                    let mut empty_row = StyledRow::decoration(Vec::new(), RowBreakKind::HardNewline);
+                    pad_row_full_bg(&mut empty_row, width, bg);
+                    body_rows.push(empty_row);
+                }
+                rows.push(full_bg_blank_row(width, bg));
+                rows.extend(body_rows);
+                rows.push(full_bg_blank_row(width, bg));
             }
-            rows.push(full_bg_blank_row(width, bg));
-            rows.extend(body_rows);
-            rows.push(full_bg_blank_row(width, bg));
             if let Some(ts) = format_beijing_timestamp(&entry.timestamp) {
                 rows.push(StyledRow::decoration(
                     vec![StyledSpan::new(format!(" {ts}"), theme.fg(ThemeToken::Dim))],
@@ -411,7 +507,7 @@ pub(super) fn render_doc_entry(
                         b_idx += 1;
                     }
                     if !combined.is_empty() {
-                        let card = ThinkingBlockCard::new(&combined, None);
+                        let card = ThinkingBlockCard::new(&combined, body.thinking_duration_ms);
                         let t_opts = ThinkingRenderOptions {
                             peek_lines: ctx.thinking_peek_lines,
                             show_rail: ctx.thinking_rail,
@@ -599,13 +695,55 @@ pub(super) fn render_doc_entry(
                 }
             }
         }
+        EntryKind::Custom(label)
+            if matches!(
+                label.as_str(),
+                "goal-continuation" | "goal-agent-edit" | "goal-agent-resume" | "goal-openai-safety-recovery"
+            ) =>
+        {
+            let (summary, tok) = match label.as_str() {
+                "goal-continuation" => ("Goal continuation prompt injected", ThemeToken::Muted),
+                "goal-agent-edit" => ("Goal updated", ThemeToken::Muted),
+                "goal-agent-resume" => ("Goal resumed", ThemeToken::Muted),
+                _ => ("Goal safety recovery triggered", ThemeToken::Warning),
+            };
+            rows.push(StyledRow::decoration(
+                vec![StyledSpan::new(format!(" {summary}"), theme.fg(tok))],
+                RowBreakKind::HardNewline,
+            ));
+            if effective_expanded {
+                let text = body.fetched_body.clone().unwrap_or_else(|| join_text_blocks(&body.blocks));
+                if !text.is_empty() {
+                    let md_opts = MarkdownOptions::default();
+                    let hooks = NoopMarkdownHooks;
+                    rows.extend(render_markdown_padded(&text, width, theme, &md_opts, &hooks, OUTPUT_PAD, None));
+                }
+            }
+        }
+        EntryKind::Custom(label) if label == "metis-subagent-attention" => {
+            let text = body.fetched_body.clone().unwrap_or_else(|| join_text_blocks(&body.blocks));
+            let status = summarize_subagent_attention(&text);
+            rows.push(StyledRow::decoration(
+                vec![
+                    StyledSpan::new(" Subagents · ", theme.fg(ThemeToken::Accent).bold()),
+                    StyledSpan::new(format!("{status} (Ctrl+O to expand)"), theme.fg(ThemeToken::Muted)),
+                ],
+                RowBreakKind::HardNewline,
+            ));
+            if effective_expanded && !text.is_empty() {
+                let md_opts = MarkdownOptions::default();
+                let hooks = NoopMarkdownHooks;
+                rows.extend(render_markdown_padded(&text, width, theme, &md_opts, &hooks, OUTPUT_PAD, None));
+            }
+        }
         EntryKind::Custom(label) if label == "goal-judge-summary" => {
             let details = body.custom_payload.as_ref().and_then(|v| v.get("details"));
             let verdict = details.and_then(|d| d.get("verdict")).and_then(Value::as_str).unwrap_or("");
             let tok = match verdict {
-                "pass" | "passed" | "completed" => ThemeToken::Success,
-                "fail" | "failed" | "blocked" => ThemeToken::Error,
-                _ => ThemeToken::Accent,
+                "done" | "pass" | "passed" | "completed" => ThemeToken::Success,
+                "blocked" | "paused" => ThemeToken::Warning,
+                "fail" | "failed" => ThemeToken::Error,
+                _ => ThemeToken::Muted,
             };
             let title = details
                 .and_then(|d| d.get("summaryLine"))
@@ -617,6 +755,14 @@ pub(super) fn render_doc_entry(
                 vec![StyledSpan::new(title, theme.fg(tok).bold())],
                 RowBreakKind::BlockBoundary,
             ));
+            if effective_expanded {
+                let text = body.fetched_body.clone().unwrap_or_else(|| join_text_blocks(&body.blocks));
+                if !text.is_empty() {
+                    let md_opts = MarkdownOptions::default();
+                    let hooks = NoopMarkdownHooks;
+                    rows.extend(render_markdown_padded(&text, width, theme, &md_opts, &hooks, OUTPUT_PAD, None));
+                }
+            }
         }
         EntryKind::Custom(label) => {
             rows.push(StyledRow::decoration(

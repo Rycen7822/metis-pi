@@ -1227,9 +1227,35 @@ impl DocStore {
     }
 
     pub fn mark_live_settled(&mut self) {
+        self.mark_live_settled_with_outcome(None, None, None);
+    }
+
+    pub fn mark_live_settled_with_outcome(
+        &mut self,
+        stop_reason: Option<String>,
+        error_message: Option<String>,
+        thinking_ms: Option<u64>,
+    ) {
         let mut settled_any = false;
-        for entry in &mut self.entries {
+        let last_live_assistant = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.is_live && entry.kind == EntryKind::Assistant);
+        for (idx, entry) in self.entries.iter_mut().enumerate() {
             if entry.is_live {
+                if Some(idx) == last_live_assistant
+                    && let Some(body) = entry.hydrated.as_mut()
+                {
+                    if let Some(reason) = stop_reason.clone() {
+                        body.stop_reason = Some(reason);
+                    }
+                    if let Some(err) = error_message.clone() {
+                        body.error_message = Some(err);
+                    }
+                    if let Some(ms) = thinking_ms {
+                        body.thinking_duration_ms = Some(ms);
+                    }
+                }
                 entry.is_live = false;
                 self.thinking_overrides.remove(&entry.id);
                 self.thinking_peek_scroll.remove(&entry.id);
@@ -2225,6 +2251,18 @@ impl DocStore {
                 }
                 if card.card.language.is_none() {
                     card.card.language = call_data.card.language;
+                }
+                if let Some(lang) = card.card.language.as_ref()
+                    && let Some(diff) = card.card.diff.as_mut()
+                {
+                    match diff {
+                        metis_tui_widgets::ToolDiffPayload::Unified { language, .. }
+                        | metis_tui_widgets::ToolDiffPayload::BeforeAfter { language, .. } => {
+                            if language.is_none() {
+                                *language = Some(lang.clone());
+                            }
+                        }
+                    }
                 }
             }
             body.recompute_bytes();

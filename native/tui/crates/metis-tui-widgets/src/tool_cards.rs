@@ -66,11 +66,15 @@ pub struct ExplorationGroupCard {
 
 pub fn is_exploration_tool_name(name: &str, args_summary: Option<&str>) -> bool {
     let lower = name.trim().to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "read" | "grep" | "find" | "ls" | "ffgrep" | "fffind" | "neural_search" | "neural-search"
-    ) {
+    if matches!(lower.as_str(), "read" | "grep" | "find" | "ls" | "ffgrep" | "fffind") {
         return true;
+    }
+    if lower == "neural_search" || lower == "neural-search" {
+        let act = args_summary
+            .and_then(|s| s.split_whitespace().next())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        return act.is_empty() || matches!(act.as_str(), "find" | "grep" | "multi_grep");
     }
     if lower == "bash"
         && let Some(cmd) = args_summary
@@ -80,13 +84,10 @@ pub fn is_exploration_tool_name(name: &str, args_summary: Option<&str>) -> bool 
     false
 }
 
-fn is_readonly_bash_command(cmd: &str) -> bool {
-    let trimmed = cmd.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') {
-        return false;
-    }
-    if trimmed.contains('>')
-        || trimmed.contains("&&")
+fn is_readonly_bash_segment(seg: &str) -> bool {
+    let trimmed = seg.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('>')
         || trimmed.contains(';')
         || trimmed.contains("$(")
         || trimmed.contains('`')
@@ -108,11 +109,25 @@ fn is_readonly_bash_command(cmd: &str) -> bool {
     false
 }
 
-fn exploration_verb(name: &str) -> &'static str {
+fn is_readonly_bash_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return false;
+    }
+    trimmed.split("&&").all(is_readonly_bash_segment)
+}
+
+fn exploration_verb(name: &str, args_summary: Option<&str>) -> &'static str {
     let lower = name.trim().to_ascii_lowercase();
     match lower.as_str() {
         "read" => "Read",
-        "grep" | "ffgrep" | "neural_search" | "neural-search" => "Search",
+        "neural_search" | "neural-search" => {
+            let first = args_summary
+                .and_then(|s| s.split_whitespace().next())
+                .unwrap_or("");
+            if first.eq_ignore_ascii_case("find") { "Find" } else { "Search" }
+        }
+        "grep" | "ffgrep" => "Search",
         "find" | "fffind" => "Find",
         "ls" => "List",
         "bash" | "powershell" => "Run",
@@ -168,7 +183,7 @@ impl ExplorationGroupCard {
         for (idx, member) in self.members.iter().enumerate() {
             total_images = total_images.saturating_add(member.image_count);
             let gutter = if idx == 0 { "  └ " } else { "    " };
-            let verb = exploration_verb(&member.tool_name);
+            let verb = exploration_verb(&member.tool_name, member.args_summary.as_deref());
             let target = member
                 .args_summary
                 .as_deref()
@@ -314,9 +329,17 @@ impl KnownToolKind {
             Self::NeuralSearch
         } else if name.eq_ignore_ascii_case("session_recall")
             || name.eq_ignore_ascii_case("session-recall")
+            || name.eq_ignore_ascii_case("session_search")
+            || name.eq_ignore_ascii_case("session_query")
         {
             Self::SessionRecall
-        } else if name.eq_ignore_ascii_case("web-access") || name.eq_ignore_ascii_case("web_access") {
+        } else if name.eq_ignore_ascii_case("web-access")
+            || name.eq_ignore_ascii_case("web_access")
+            || name.eq_ignore_ascii_case("web_search")
+            || name.eq_ignore_ascii_case("fetch_content")
+            || name.eq_ignore_ascii_case("get_search_content")
+            || name.eq_ignore_ascii_case("source_check")
+        {
             Self::WebAccess
         } else if name.eq_ignore_ascii_case("condense") || name.eq_ignore_ascii_case("context_prune") {
             Self::Condense
@@ -464,6 +487,36 @@ impl CompactToolCard {
         if kind == KnownToolKind::Subagents {
             return self.render_subagent_card(ctx, header_prefix, body_prefix, expanded, running, is_err);
         }
+        if kind == KnownToolKind::ToolSearch && !expanded && !is_err && !running {
+            return self.render_compact_summary_card(
+                ctx,
+                header_prefix,
+                body_prefix,
+                bullet_style,
+                title_style,
+                summarize_tool_search_json(&self.output_preview),
+            );
+        }
+        if kind == KnownToolKind::SessionRecall && !expanded && !is_err && !running {
+            return self.render_compact_summary_card(
+                ctx,
+                header_prefix,
+                body_prefix,
+                bullet_style,
+                title_style,
+                summarize_session_recall(&self.output_preview),
+            );
+        }
+        if kind == KnownToolKind::WebAccess && !expanded && !is_err && !running {
+            return self.render_compact_summary_card(
+                ctx,
+                header_prefix,
+                body_prefix,
+                bullet_style,
+                title_style,
+                summarize_web_access(&self.output_preview),
+            );
+        }
 
         let diff_stats = self.diff.as_ref().map(|payload| match payload {
             ToolDiffPayload::BeforeAfter { old, new, .. } => diff_stats_from_before_after(old, new),
@@ -473,13 +526,19 @@ impl CompactToolCard {
         let verb = match kind {
             KnownToolKind::Edit if is_err => "Failed".to_string(),
             KnownToolKind::Write if is_err => "Failed".to_string(),
-            KnownToolKind::Write if !running => match diff_stats {
-                Some(s) if s.added > 0 && s.removed == 0 && self.output_preview.contains("Successfully wrote") => {
-                    "Added".to_string()
+            KnownToolKind::Write if !running => {
+                let is_added_diff = matches!(
+                    &self.diff,
+                    Some(ToolDiffPayload::Unified { diff, .. }) if diff.starts_with("@@ -0,0 +")
+                );
+                match diff_stats {
+                    Some(s) if is_added_diff || (s.added > 0 && s.removed == 0 && self.output_preview.contains("Successfully wrote")) => {
+                        "Added".to_string()
+                    }
+                    Some(s) if s.added > 0 || s.removed > 0 => "Edited".to_string(),
+                    _ => "Wrote".to_string(),
                 }
-                Some(s) if s.added > 0 || s.removed > 0 => "Edited".to_string(),
-                _ => "Wrote".to_string(),
-            },
+            }
             _ => kind.verb(running, &self.tool_name),
         };
 
@@ -554,7 +613,7 @@ impl CompactToolCard {
                 codex_style: true,
             };
             let max_lines = if expanded { EXPANDED_MAX_LINES } else { COLLAPSED_PREVIEW_LINES };
-            let (diff_rows, has_more) = match diff_payload {
+            let (mut diff_rows, has_more) = match diff_payload {
                 ToolDiffPayload::BeforeAfter { old, new, .. } => {
                     render_codex_before_after_window(old, new, &diff_opts, theme, expanded, max_lines)
                 }
@@ -562,6 +621,9 @@ impl CompactToolCard {
                     render_codex_unified_window(diff, &diff_opts, theme, expanded, max_lines)
                 }
             };
+            if has_more && !expanded && diff_rows.len() >= COLLAPSED_PREVIEW_LINES {
+                diff_rows.truncate(COLLAPSED_PREVIEW_LINES.saturating_sub(1));
+            }
             for mut r in diff_rows {
                 if !body_prefix.is_empty() {
                     r.prepend(&[(StyledSpan::new(body_prefix, dim), CopySpanKind::Decoration)]);
@@ -1035,6 +1097,46 @@ impl CompactToolCard {
         rows
     }
 
+    fn render_compact_summary_card(
+        &self,
+        ctx: &CardRenderCtx<'_>,
+        header_prefix: &str,
+        body_prefix: &str,
+        bullet_style: Style,
+        title_style: Style,
+        summary: Option<String>,
+    ) -> Vec<StyledRow> {
+        let width = ctx.width;
+        let theme = ctx.theme;
+        let dim = theme.fg(ThemeToken::Dim);
+        let verb = self.kind().verb(false, &self.tool_name);
+        let mut header_spans: Vec<StyledSpan> = Vec::new();
+        if !header_prefix.is_empty() {
+            header_spans.push(StyledSpan::new(header_prefix, dim));
+        }
+        header_spans.push(StyledSpan::new("• ", bullet_style));
+        header_spans.push(StyledSpan::new(verb, title_style));
+        if let Some(args) = self.args_summary.as_deref().filter(|s| !s.trim().is_empty()) {
+            let clean = sanitize_untrusted(args.trim(), SanitizeMode::SingleLine);
+            header_spans.push(StyledSpan::new(format!(" {clean}"), theme.fg(ThemeToken::ToolTitle)));
+        }
+        let mut rows = vec![StyledRow::decoration(
+            clip_styled_spans(&header_spans, width),
+            RowBreakKind::HardNewline,
+        )];
+        if let Some(line) = summary.filter(|s| !s.trim().is_empty()) {
+            rows.push(rail_notice_row(
+                body_prefix,
+                "  └ ",
+                line,
+                width,
+                dim,
+                theme.fg(ThemeToken::Muted),
+            ));
+        }
+        rows
+    }
+
     fn render_subagent_card(
         &self,
         ctx: &CardRenderCtx<'_>,
@@ -1426,6 +1528,80 @@ impl CodemodeTreeCard {
         let rows = self.render_rows_arc(usize::from(area.width), theme, global_expanded, color_cap);
         paint_rows_clamped(buf, area, &rows)
     }
+}
+
+fn summarize_tool_search_json(raw: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let obj = v.as_object()?;
+    if let Some(matches) = obj.get("matches").and_then(|m| m.as_array()) {
+        let count = matches.len();
+        let activated = obj.get("activated").and_then(|a| a.as_array()).map_or(0, Vec::len);
+        return Some(if activated > 0 {
+            format!("{count} match{}, activated {activated}", if count == 1 { "" } else { "es" })
+        } else {
+            format!("{count} match{}", if count == 1 { "" } else { "es" })
+        });
+    }
+    if let Some(tools) = obj.get("tools").and_then(|t| t.as_array()) {
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|item| item.get("name").and_then(|n| n.as_str()).or_else(|| item.as_str()))
+            .take(5)
+            .collect();
+        let count = tools.len();
+        return Some(if names.is_empty() {
+            format!("{count} tool{}", if count == 1 { "" } else { "s" })
+        } else {
+            format!("{count} tool{}: {}", if count == 1 { "" } else { "s" }, names.join(", "))
+        });
+    }
+    if let Some(name) = obj.get("name").and_then(|n| n.as_str()) {
+        let desc = obj.get("description").and_then(|d| d.as_str()).unwrap_or("described");
+        let first = desc.lines().next().unwrap_or(desc).trim();
+        return Some(format!("{name}: {first}"));
+    }
+    None
+}
+
+fn summarize_session_recall(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((_, after)) = trimmed.split_once("\n---\n") {
+        let first = after
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))?;
+        return Some(first.to_string());
+    }
+    trimmed
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_string)
+}
+
+fn summarize_web_access(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Some(obj) = v.as_object()
+    {
+        if let Some(s) = obj.get("summary").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
+            return Some(s.lines().next().unwrap_or(s).trim().to_string());
+        }
+        if let Some(urls) = obj.get("urls").and_then(|u| u.as_array()) {
+            return Some(format!("{} URL(s) fetched", urls.len()));
+        }
+    }
+    trimmed
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(str::to_string)
 }
 
 fn subagent_suffix(name: &str) -> Option<String> {
@@ -1971,9 +2147,8 @@ impl ThinkingBlockCard {
                     base_style: thinking_style,
                     ..MarkdownOptions::default()
                 };
-                let mut body_rows = render_markdown(&self.text, body_w, theme, &md_opts, &NoopMarkdownHooks);
+                let body_rows = render_markdown(&self.text, body_w, theme, &md_opts, &NoopMarkdownHooks);
                 let total = body_rows.len();
-                body_rows.truncate(EXPANDED_MAX_LINES);
                 for mut body_row in body_rows {
                     if opts.show_rail {
                         body_row.prepend(&[(StyledSpan::new("│ ", rail_style), CopySpanKind::Decoration)]);
