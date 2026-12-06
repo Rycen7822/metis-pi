@@ -3345,7 +3345,12 @@ test("NativeHostServer controlled GC requires bounded semi-space unless forced",
 	process.env.NODE_OPTIONS = "--max-semi-space-size=4";
 	server.scheduleControlledGc(0);
 	assert.notEqual(server.controlledGcTimer, undefined);
-	await gcDone;
+	const keepAlive = setTimeout(() => {}, 2000);
+	try {
+		await gcDone;
+	} finally {
+		clearTimeout(keepAlive);
+	}
 	assert.equal(gcCalls, 1);
 });
 

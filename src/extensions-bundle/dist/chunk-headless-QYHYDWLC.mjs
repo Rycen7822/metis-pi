@@ -1,1 +1,0 @@
-import"./chunk-chunk-AYWJPTYE.mjs";var __m=globalThis[globalThis.Symbol.for("pi.host-modules.v1")]?.["@earendil-works/pi-coding-agent/headless"]??await require_headless(),headless_default=__m.default??__m;export{headless_default as default};

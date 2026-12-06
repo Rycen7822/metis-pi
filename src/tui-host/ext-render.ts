@@ -601,7 +601,7 @@ export class ExtensionRenderHost {
 	private readonly customOverlays = new Map<string, MountedCustomOverlay>();
 	private autocompleteProvider: AutocompleteProviderLike = {
 		getSuggestions: () => null,
-		applyCompletion: (lines: string[], cursorLine: number, cursorCol: number) => ({ lines, cursorLine, cursorCol }),
+		applyCompletion: (lines, cursorLine, cursorCol) => ({ lines, cursorLine, cursorCol }),
 	};
 	private autocompleteRegistered = false;
 	private unregisterRenderAction: (() => void) | undefined;

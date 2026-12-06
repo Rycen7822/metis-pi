@@ -384,7 +384,8 @@ export function createCondenseLazyFacade(
         }
         registerFacadeTools();
       },
-      shouldHydrateOnEvent: ({ ctx }) => !externalOwnerBlocked && isCondenseConfigActive(ctx),
+      shouldHydrateOnEvent: ({ eventName, ctx }) =>
+        !externalOwnerBlocked && (eventName === "session_before_compact" || isCondenseConfigActive(ctx)),
     });
     return facade(pi);
   };
@@ -412,12 +413,38 @@ export function createSubagentsLazyFacade(
       return;
     }
     const subagentSkillPath = fileURLToPath(new URL("../../skills/subagent-delegation/SKILL.md", import.meta.url));
+    const ownNames = new Set(descriptor.tools.map((tool) => tool.name));
+    const hasConflict = (allTools: ReturnType<ExtensionAPI["getAllTools"]>) =>
+      allTools.some(
+        (tool) =>
+          /(?:^|\/)pi-subagents(?:\/|$)/.test(tool.sourceInfo?.path ?? "") ||
+          ["Agent", "SubagentWorkflow", "subagent"].includes(tool.name) ||
+          (ownNames.has(tool.name.replace(/^pi_/, "subagents_")) && !isOwnToolPath(tool.sourceInfo?.path, descriptor.rel)),
+      );
+    const hasOwnTools = (allTools: ReturnType<ExtensionAPI["getAllTools"]>) =>
+      allTools.some(
+        (tool) =>
+          ownNames.has(tool.name) &&
+          tool.exposure === "deferred" &&
+          isOwnToolPath(tool.sourceInfo?.path, descriptor.rel),
+      );
     const facade = createLazyExtensionFacade(descriptor, loadRealModule, {
-      onLightSessionStart: ({ pi: hostPi }) => {
+      deferToolsUntilSessionStart: true,
+      onLightSessionStart: ({ pi: hostPi, ctx, registerFacadeTools }) => {
+        if (hasConflict(hostPi.getAllTools())) {
+          ctx.ui.notify(
+            "Metis subagents inactive: another provider is loaded. Choose one in pi config and reload.",
+            "warning",
+          );
+          return;
+        }
+        registerFacadeTools();
+        const afterTools = hostPi.getAllTools();
+        if (!hasOwnTools(afterTools)) return;
         const active = hostPi.getActiveTools();
         if (
           !active.includes("codemode") &&
-          hostPi.getAllTools().some((tool) => tool.name === "codemode" && tool.sourceInfo?.path === "builtin:codemode")
+          afterTools.some((tool) => tool.name === "codemode" && tool.sourceInfo?.path === "builtin:codemode")
         ) {
           hostPi.setActiveTools([...active, "codemode"]);
         }
@@ -426,16 +453,8 @@ export function createSubagentsLazyFacade(
       handleUnhydratedEvent: ({ pi: hostPi, eventName }) => {
         if (eventName !== "resources_discover") return undefined;
         const allTools = hostPi.getAllTools();
-        const hasConflict = allTools.some(
-          (tool) =>
-            /(?:^|\/)pi-subagents(?:\/|$)/.test(tool.sourceInfo?.path ?? "") ||
-            ["Agent", "SubagentWorkflow", "subagent"].includes(tool.name),
-        );
-        if (hasConflict) return undefined;
-        const hasOwn = allTools.some(
-          (tool) => tool.name.startsWith("subagents_") && tool.exposure === "deferred" && isOwnToolPath(tool.sourceInfo?.path, descriptor.rel),
-        );
-        return hasOwn ? { skillPaths: [subagentSkillPath] } : undefined;
+        if (hasConflict(allTools)) return undefined;
+        return hasOwnTools(allTools) ? { skillPaths: [subagentSkillPath] } : undefined;
       },
     });
     return facade(pi);

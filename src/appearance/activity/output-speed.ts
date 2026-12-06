@@ -178,7 +178,14 @@ const MIN_WINDOW_MS = 100;
 
 /** Observe the SDK producer, not queued UI callbacks. Keep counts, never copies of text or encrypted thinking. */
 function observeOutput() {
-  const prototype = Object.getPrototypeOf(createAssistantMessageEventStream());
+  const hostPiAi = (
+    globalThis as Record<
+      symbol,
+      Record<string, { createAssistantMessageEventStream?: typeof createAssistantMessageEventStream }> | undefined
+    >
+  )[Symbol.for("pi.host-modules.v1")]?.["@earendil-works/pi-ai"];
+  const createStream = hostPiAi?.createAssistantMessageEventStream ?? createAssistantMessageEventStream;
+  const prototype = Object.getPrototypeOf(createStream());
   // This symbol is written only by copies of this observer sharing the host SDK prototype.
   let installation = Object.getOwnPropertyDescriptor(prototype, OWNER)?.value as Installation | undefined;
   if (!installation) {

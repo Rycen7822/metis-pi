@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AppearanceAPI } from "../src/appearance/runtime.ts";
-import { createEventProxy, lazyRequireSync } from "../src/lazy-extension.ts";
+import { createEventProxy, lazyModule, lazyRequireSync } from "../src/lazy-extension.ts";
 import {
 	APPEARANCE_BRIDGE_ID,
 	AppearanceMetricsBridge,
@@ -32,6 +32,7 @@ const APPEARANCE_EVENTS = [
 	"message_end",
 ] as const;
 
+const loadTuiEntryAsync = lazyModule(() => import("../src/appearance/tui-entry.ts"));
 const loadTuiEntryMod = lazyRequireSync<{ default: (pi: AppearanceAPI) => void }>(
 	import.meta.url,
 	"../src/appearance/tui-entry.ts",
@@ -142,6 +143,15 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 		tuiLoaded = true;
 		loadTuiEntryMod().default(tuiProxy.pi as unknown as AppearanceAPI);
 	};
+	const ensureTuiLoadedAsync = async (): Promise<void> => {
+		if (tuiLoaded) return;
+		const mod = await loadTuiEntryAsync();
+		if (tuiLoaded) return;
+		tuiLoaded = true;
+		mod.default(tuiProxy.pi as unknown as AppearanceAPI);
+	};
+	const hasHostModules = (): boolean =>
+		Boolean((globalThis as Record<symbol, unknown>)[Symbol.for("pi.host-modules.v1")]);
 
 	const resolveToolSource = (toolName: string): string | undefined => {
 		try {
@@ -300,6 +310,9 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 					return;
 				}
 				mode = "tui";
+				if (!tuiLoaded && hasHostModules()) {
+					return ensureTuiLoadedAsync().then(() => tuiProxy.run("session_start", event, ctx)) as never;
+				}
 				ensureTuiLoaded();
 				return tuiProxy.run("session_start", event, ctx) as never;
 			});
@@ -334,7 +347,11 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 				ctx.ui.notify(lines.join("\n"), "info");
 				return;
 			}
-			ensureTuiLoaded();
+			if (!tuiLoaded && hasHostModules()) {
+				await ensureTuiLoadedAsync();
+			} else {
+				ensureTuiLoaded();
+			}
 			await tuiCommandHandler?.(args, ctx);
 		},
 	});

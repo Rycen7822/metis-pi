@@ -133,6 +133,7 @@ export type HeadlessSessionEvent =
 			liveId?: string;
 			toolCallId: string;
 			parentToolCallId?: string;
+			toolName?: string;
 			partialResult?: unknown;
 			previewText?: string;
 			totalBytes?: number;

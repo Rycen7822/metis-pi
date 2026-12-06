@@ -292,7 +292,6 @@ test("lazy facade tools omit renderCall/renderResult/renderShell until hydrated 
   const facade = createLazyExtensionFacade(
     {
       rel: "extensions/fake.ts",
-      events: [],
       commands: [],
       shortcuts: [],
       messageRenderers: [],
@@ -307,15 +306,15 @@ test("lazy facade tools omit renderCall/renderResult/renderShell until hydrated 
       ],
     },
     async () => ({
-      default(pi: { registerTool(t: Record<string, unknown>): void }) {
+      default(pi) {
         pi.registerTool({
           name: "fake_lazy_tool",
           label: "Fake Lazy Tool",
           description: "Lazy tool",
-          parameters: { type: "object", properties: {} },
+          parameters: { type: "object", properties: {} } as never,
           renderShell: "self",
-          renderCall: realRenderCall,
-          renderResult: realRenderResult,
+          renderCall: realRenderCall as never,
+          renderResult: realRenderResult as never,
           async execute() {
             return { content: [{ type: "text", text: "ok" }], details: {} };
           },

@@ -1,1 +1,0 @@
-import{sdkVersion}from"./chunk-chunk-IAKITSFG.mjs";import{SessionManager,VERSION}from"./chunk-chunk-5DHWDZJ7.mjs";function hasMetisHostSDK(){return VERSION===sdkVersion&&typeof SessionManager.prototype.getBranchMetadata=="function"}export{hasMetisHostSDK};

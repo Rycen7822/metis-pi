@@ -6125,8 +6125,10 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     const branch = sm.getBranchMetadata?.() ?? sm.getEntriesMetadata?.() ?? [];
     for (let i = branch.length - 1; i >= 0 && i >= branch.length - 200; i--) {
       const meta = branch[i];
-      if (!meta || meta.type !== "message" || meta.message?.role !== "assistant") continue;
-      const raw = sm.getEntryForScan?.(meta.id) ?? sm.getEntry(meta.id);
+      if (!meta || meta.type !== "message" || meta.message?.role !== "assistant" || typeof meta.id !== "string") {
+        continue;
+      }
+      const raw = sm.getEntryForScan?.(meta.id) ?? sm.getEntry?.(meta.id);
       const content = raw?.message?.content;
       if (!Array.isArray(content)) continue;
       for (const block of content) {
@@ -6143,7 +6145,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     getThemeName: () => runtime.services.settingsManager.getTheme?.(),
     getEntryById: (entryId) => {
       const sm = currentSession().sessionManager;
-      return sm.getEntryForScan?.(entryId) ?? sm.getEntry(entryId);
+      return sm.getEntryForScan?.(entryId) ?? sm.getEntry?.(entryId);
     },
     findToolArgs: findToolArgsFromSession,
     themeSearchDirs,

@@ -92,7 +92,7 @@ interface PiRegisteredCommandLike {
 
 export interface PiAgentSessionLike {
 	readonly sessionManager: PiSessionManagerLike;
-	readonly model?: { provider?: string; id?: string; name?: string };
+	readonly model?: { provider?: string; id?: string; name?: string; reasoning?: boolean };
 	readonly isStreaming?: boolean;
 	readonly extensionRunner?: {
 		getRegisteredCommands?(): readonly PiRegisteredCommandLike[];
@@ -1222,9 +1222,11 @@ export function adaptRuntimeToAdapter(
 		const sm = currentSession().sessionManager;
 		const branch = sm.getBranchMetadata?.() ?? sm.getEntriesMetadata?.() ?? [];
 		for (let i = branch.length - 1; i >= 0 && i >= branch.length - 200; i--) {
-			const meta = branch[i];
-			if (!meta || meta.type !== "message" || meta.message?.role !== "assistant") continue;
-			const raw = (sm.getEntryForScan?.(meta.id) ?? sm.getEntry(meta.id)) as
+			const meta = branch[i] as { id?: unknown; type?: unknown; message?: { role?: unknown } } | undefined;
+			if (!meta || meta.type !== "message" || meta.message?.role !== "assistant" || typeof meta.id !== "string") {
+				continue;
+			}
+			const raw = (sm.getEntryForScan?.(meta.id) ?? sm.getEntry?.(meta.id)) as
 				| { message?: { content?: unknown } }
 				| undefined;
 			const content = raw?.message?.content;
@@ -1250,7 +1252,7 @@ export function adaptRuntimeToAdapter(
 					getThemeName: () => runtime.services.settingsManager.getTheme?.(),
 					getEntryById: (entryId) => {
 						const sm = currentSession().sessionManager;
-						return sm.getEntryForScan?.(entryId) ?? sm.getEntry(entryId);
+						return sm.getEntryForScan?.(entryId) ?? sm.getEntry?.(entryId);
 					},
 					findToolArgs: findToolArgsFromSession,
 					themeSearchDirs,

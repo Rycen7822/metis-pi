@@ -10,6 +10,7 @@ import {
   type TurnEndEvent,
   type ExtensionAPI,
   type ExtensionContext,
+  type SessionEntry,
   type ToolDefinition,
   type ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";

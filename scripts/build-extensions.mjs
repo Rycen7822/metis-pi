@@ -24,6 +24,8 @@ const HOST_SPECIFIERS = new Set([
   "@earendil-works/pi-coding-agent/headless",
   "@mariozechner/pi-coding-agent",
   "@mariozechner/pi-coding-agent/headless",
+  "@earendil-works/pi-tui",
+  "@mariozechner/pi-tui",
   "@earendil-works/pi-agent-core",
   "@mariozechner/pi-agent-core",
   "@earendil-works/pi-ai",
@@ -435,9 +437,12 @@ const virtualEntryPlugin = {
 const hostBridgePlugin = {
   name: "metis-host-modules-bridge",
   setup(b) {
-    b.onResolve({ filter: /.*/ }, (args) =>
-      HOST_SPECIFIERS.has(args.path) ? { namespace: "metis-host-mod", path: args.path } : undefined,
-    );
+    b.onResolve({ filter: /.*/ }, (args) => {
+      if (args.namespace === "metis-host-mod") {
+        return { path: args.path, external: true };
+      }
+      return HOST_SPECIFIERS.has(args.path) ? { namespace: "metis-host-mod", path: args.path } : undefined;
+    });
     b.onLoad({ filter: /.*/, namespace: "metis-host-mod" }, (args) => {
       const spec = args.path;
       const canonical = fallbackSpecFor(spec);

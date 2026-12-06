@@ -4,18 +4,6 @@ import { isVisible } from "./search.ts";
 
 const MAX_NAMES = 8;
 const MAX_MESSAGE = 360;
-const serializedParamsCache = new WeakMap<object, string>();
-
-function serializeToolParameters(parameters: unknown): string {
-  if (parameters && typeof parameters === "object") {
-    const cached = serializedParamsCache.get(parameters);
-    if (cached !== undefined) return cached;
-    const serialized = JSON.stringify(parameters);
-    serializedParamsCache.set(parameters, serialized);
-    return serialized;
-  }
-  return JSON.stringify(parameters);
-}
 
 export interface CatalogSnapshot {
   names: Set<string>;
@@ -29,7 +17,7 @@ export function snapshot(tools: readonly ToolInfo[], activeNames: readonly strin
     if (!isVisible(tool, active)) continue;
     names.add(tool.name);
     if (previous && (active.has(tool.name) || previous.parameters.has(tool.name)))
-      parameters.set(tool.name, serializeToolParameters(tool.parameters));
+      parameters.set(tool.name, JSON.stringify(tool.parameters));
   }
   return { names, parameters };
 }
