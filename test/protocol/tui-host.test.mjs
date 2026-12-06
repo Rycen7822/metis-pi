@@ -2609,6 +2609,83 @@ test("cli host handles external user/custom messages, startup preflight error, n
 	const compArg = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "comp-arg");
 	assert.deepEqual(compArg.payload.items.map((i) => i.value), ["refresh"]);
 
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "comp-model-empty",
+		type: "completion.query",
+		payload: {
+			sessionEpoch: 1,
+			draftRev: 3,
+			trigger: "argument",
+			cursor: 7,
+			coordUnit: "utf16_code_unit",
+			prefix: "",
+			lineText: "/model ",
+		},
+	});
+	const compModelEmpty = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "comp-model-empty");
+	assert.deepEqual(compModelEmpty.payload.items, [
+		{ value: "openai/gpt-5.4", label: "gpt-5.4", description: "openai", kind: "argument" },
+		{ value: "anthropic/claude-4", label: "claude-4", description: "anthropic", kind: "argument" },
+	]);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "comp-model-fuzzy",
+		type: "completion.query",
+		payload: {
+			sessionEpoch: 1,
+			draftRev: 4,
+			trigger: "argument",
+			cursor: 10,
+			coordUnit: "utf16_code_unit",
+			prefix: "g54",
+			lineText: "/model g54",
+		},
+	});
+	const compModelFuzzy = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "comp-model-fuzzy");
+	assert.deepEqual(compModelFuzzy.payload.items.map((i) => i.value), ["openai/gpt-5.4"]);
+
+	runtime.session.scopedModels = [{ model: { provider: "anthropic", id: "claude-4", name: "Claude 4" } }];
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "comp-model-scoped",
+		type: "completion.query",
+		payload: {
+			sessionEpoch: 1,
+			draftRev: 5,
+			trigger: "argument",
+			cursor: 7,
+			coordUnit: "utf16_code_unit",
+			prefix: "",
+			lineText: "/model ",
+		},
+	});
+	const compModelScoped = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "comp-model-scoped");
+	assert.deepEqual(compModelScoped.payload.items.map((i) => i.value), ["anthropic/claude-4"]);
+	runtime.session.scopedModels = undefined;
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "comp-think-fuzzy",
+		type: "completion.query",
+		payload: {
+			sessionEpoch: 1,
+			draftRev: 6,
+			trigger: "argument",
+			cursor: 12,
+			coordUnit: "utf16_code_unit",
+			prefix: "hg",
+			lineText: "/thinking hg",
+		},
+	});
+	const compThinkFuzzy = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "comp-think-fuzzy");
+	assert.deepEqual(compThinkFuzzy.payload.items.map((i) => i.value), ["high", "xhigh"]);
+
 	let activeCwd = "/repo/r4";
 	piSm.getCwd = () => activeCwd;
 	runtime.importFromJsonl = async (p) => {

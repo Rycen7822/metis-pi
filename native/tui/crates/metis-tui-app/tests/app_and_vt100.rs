@@ -4875,6 +4875,67 @@ fn phase5_shortcuts_streaming_steer_followup_clear_queue_and_commands() {
     let menu = dormant.composer.autocomplete.as_ref().expect("dormant slash completion");
     assert!(menu.items.iter().any(|i| i.label == "/debug"));
 
+    let mut arg_app = ready_app();
+    let _ = arg_app.handle_key_sequence("/", ctx, now);
+    let _ = arg_app.handle_key_sequence("m", ctx, now);
+    let _ = arg_app.handle_key_sequence("o", ctx, now);
+    let slash_rev = arg_app.composer.draft_rev();
+    assert!(arg_app.composer.apply_completion_result(metis_tui_protocol::CompletionResultPayload {
+        draft_rev: slash_rev,
+        coord_unit: metis_tui_protocol::CoordUnit::Utf16CodeUnit,
+        replace_start: 0,
+        replace_end: 3,
+        items: vec![metis_tui_protocol::CompletionItem {
+            value: "/model ".into(),
+            label: "/model".into(),
+            description: Some("<provider/model> — Select model".into()),
+            kind: Some("command".into()),
+        }],
+    }));
+    let tab_arg_cmds = arg_app.handle_key_sequence("\t", ctx, now);
+    assert_eq!(arg_app.composer.text(), "/model ");
+    assert!(tab_arg_cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e) if matches!(
+            &e.message,
+            Message::CompletionQuery(q) if q.trigger == metis_tui_protocol::CompletionTrigger::Argument
+                && q.line_text == "/model "
+                && q.prefix.is_empty()
+        )
+    )), "Tab accepting /model must immediately query argument completions");
+    let _ = arg_app.handle_key_sequence("g", ctx, now);
+    let _ = arg_app.handle_key_sequence("p", ctx, now);
+    let _ = arg_app.handle_key_sequence("t", ctx, now);
+    let arg_rev = arg_app.composer.draft_rev();
+    assert!(arg_app.composer.apply_completion_result(metis_tui_protocol::CompletionResultPayload {
+        draft_rev: arg_rev,
+        coord_unit: metis_tui_protocol::CoordUnit::Utf16CodeUnit,
+        replace_start: 7,
+        replace_end: 10,
+        items: vec![metis_tui_protocol::CompletionItem {
+            value: "openai/gpt-5.4".into(),
+            label: "gpt-5.4".into(),
+            description: Some("openai".into()),
+            kind: Some("argument".into()),
+        }],
+    }));
+    let ctrl_w_cmds = arg_app.handle_key_sequence("\x17", ctx, now);
+    assert_eq!(arg_app.composer.text(), "/model ");
+    assert!(arg_app.composer.autocomplete.is_none(), "Ctrl+W must clear stale autocomplete");
+    assert!(ctrl_w_cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e) if matches!(
+            &e.message,
+            Message::CompletionQuery(q) if q.trigger == metis_tui_protocol::CompletionTrigger::Argument
+                && q.line_text == "/model "
+                && q.prefix.is_empty()
+        )
+    )), "Ctrl+W back to /model  must immediately requery argument completions");
+    let ctrl_u_cmds = arg_app.handle_key_sequence("\x15", ctx, now);
+    assert_eq!(arg_app.composer.text(), "");
+    assert!(arg_app.composer.autocomplete.is_none());
+    assert!(ctrl_u_cmds.is_empty());
+
     let mut resume_app = AppState::new("/work/proj".into(), false);
     let boot_payload = BootDecisionPayload {
         request_id: "boot-r1".into(),

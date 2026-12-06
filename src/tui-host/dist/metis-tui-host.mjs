@@ -5267,32 +5267,31 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         if (signal.aborted) return empty();
         if (Array.isArray(resolved)) rawArgs = resolved;
       } else if (cmdName === "thinking") {
-        const needle = argPrefix.trim().toLowerCase();
         const supported = session.getAvailableThinkingLevels?.();
         const levels = supported && supported.length > 0 ? supported : THINKING_LEVEL_LIST;
-        rawArgs = levels.filter((lvl) => !needle || lvl.startsWith(needle)).map((lvl) => ({
+        rawArgs = fuzzyFilterSlash(levels, argPrefix, (lvl) => lvl).map((lvl) => ({
           value: lvl,
           label: lvl
         }));
       } else if (cmdName === "login") {
-        const needle = argPrefix.trim().toLowerCase();
         const { providers } = auth.listProviders();
-        rawArgs = providers.filter((p) => !needle || p.id.toLowerCase().includes(needle) || p.name.toLowerCase().includes(needle)).map((p) => ({
+        rawArgs = fuzzyFilterSlash(providers, argPrefix, (p) => `${p.id} ${p.name}`).map((p) => ({
           value: p.id,
           label: p.id,
           description: p.name
         }));
       } else if (cmdName === "model") {
-        const needle = argPrefix.trim().toLowerCase();
-        const available = await resolveAvailableModels(runtime.services.modelRuntime);
+        const scoped = session.scopedModels ?? [];
+        const models = scoped.length > 0 ? scoped.map((entry) => entry.model) : await resolveAvailableModels(runtime.services.modelRuntime);
         if (signal.aborted) return empty();
-        rawArgs = available.filter((m) => {
-          const ref = `${m.provider}/${m.id}`.toLowerCase();
-          return !needle || ref.includes(needle) || m.id.toLowerCase().includes(needle);
-        }).map((m) => ({
+        rawArgs = fuzzyFilterSlash(
+          models,
+          argPrefix,
+          (m) => `${m.id} ${m.provider} ${m.provider}/${m.id}${m.name ? ` ${m.name}` : ""}`
+        ).map((m) => ({
           value: `${m.provider}/${m.id}`,
-          label: `${m.provider}/${m.id}`,
-          ...m.name ? { description: m.name } : {}
+          label: m.id,
+          description: m.provider
         }));
       }
       const items = rawArgs.slice(0, limit).map((item) => ({

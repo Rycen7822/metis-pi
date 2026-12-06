@@ -706,6 +706,7 @@ impl Composer {
             ring_index: 0,
         };
         self.preferred_col = None;
+        self.autocomplete = None;
         self.bump_rev();
     }
 
@@ -728,6 +729,7 @@ impl Composer {
             ring_index: next_idx,
         };
         self.preferred_col = None;
+        self.autocomplete = None;
         self.bump_rev();
         true
     }
@@ -1206,6 +1208,7 @@ impl Composer {
             LastAction::KillBackward
         };
         self.preferred_col = None;
+        self.autocomplete = None;
         self.bump_rev();
     }
 

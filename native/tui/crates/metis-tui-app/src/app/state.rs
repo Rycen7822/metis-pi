@@ -2048,31 +2048,31 @@ impl AppState {
         }
         if matches_key(seq, "ctrl+k", ctx) {
             self.composer.kill_to_line_end();
-            return Vec::new();
+            return self.maybe_completion_query_cmd();
         }
         if matches_key(seq, "ctrl+u", ctx) {
             self.composer.kill_to_line_start();
-            return Vec::new();
+            return self.maybe_completion_query_cmd();
         }
         if matches_key(seq, "ctrl+w", ctx) || matches_key(seq, "alt+backspace", ctx) {
             self.composer.kill_word_backward();
-            return Vec::new();
+            return self.maybe_completion_query_cmd();
         }
         if matches_key(seq, "alt+d", ctx) {
             self.composer.kill_word_forward();
-            return Vec::new();
+            return self.maybe_completion_query_cmd();
         }
         if matches_key(seq, "ctrl+y", ctx) {
             self.composer.yank();
-            return Vec::new();
+            return self.maybe_completion_query_cmd();
         }
         if matches_key(seq, "alt+y", ctx) {
             self.composer.yank_pop();
-            return Vec::new();
+            return self.maybe_completion_query_cmd();
         }
         if matches_key(seq, "ctrl+-", ctx) || matches_key(seq, "ctrl+_", ctx) {
             self.composer.undo();
-            return Vec::new();
+            return self.maybe_completion_query_cmd();
         }
 
         if let Some(ch) = extract_plain_char(seq) {
