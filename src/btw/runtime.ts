@@ -433,16 +433,19 @@ export default function (pi: ExtensionAPI) {
 			return null;
 		}
 		session.setActiveToolsByName(btwTools(access));
-		const [{ createTranscriptSurface }, { detectColorLevel }] = await Promise.all([
-			import("../appearance/transcript/surface.ts"),
-			import("../presentation/palette.ts"),
-		]);
-		const surface = presentation?.surface ?? createTranscriptSurface(detectColorLevel(), sourceInfoFor);
+		let surface = presentation?.surface;
+		if (!surface && !isNativeUiMode(ctx)) {
+			const [{ createTranscriptSurface }, { detectColorLevel }] = await Promise.all([
+				import("../appearance/transcript/surface.ts"),
+				import("../presentation/palette.ts"),
+			]);
+			surface = createTranscriptSurface(detectColorLevel(), sourceInfoFor);
+		}
 		const messages = threadMessages(ctx, thread);
 		const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
 			const side = activeSideSession;
 			if (side?.session !== session) return;
-			surface.observe(event, ctx.cwd);
+			surface?.observe(event, ctx.cwd);
 			if (event.type === "message_end") {
 				messages.push(event.message);
 				pending?.messages.push(event.message);

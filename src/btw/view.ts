@@ -15,7 +15,7 @@ import type { BtwAccess } from "./access.ts";
 
 export interface BtwSessionView {
   session: Core.AgentSession;
-  surface: TranscriptSurface;
+  surface?: TranscriptSurface;
   presentation?: EmbeddedTranscript;
   messages: AgentMessage[];
   partial?: AssistantMessage;
@@ -115,7 +115,7 @@ export class BtwOverlay implements Component, Focusable {
     this.sessionView = view;
     this.embedded.clearInteraction();
     this.embedded.setRoot(this.root, view?.presentation);
-    if (view) {
+    if (view?.surface) {
       this.transcript = new ConversationDocument(this.document, {
         ui: this.tui, settings: view.session.settingsManager, state: view.surface.transcript,
         cwd: view.session.sessionManager.getCwd(), timestamps: view.presentation !== undefined,

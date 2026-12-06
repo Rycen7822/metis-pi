@@ -396,7 +396,7 @@ function bucketForPath(rel) {
     CLASSIC_TUI_FILES.has(rel) ||
     rel.startsWith("src/subagents/ui/") ||
     rel.startsWith("src/ask-user-question/state/") ||
-    (rel.startsWith("src/appearance/") && rel !== "src/appearance/config.ts" && rel !== "src/appearance/transcript/surface.ts")
+    (rel.startsWith("src/appearance/") && rel !== "src/appearance/config.ts")
   ) {
     return "classic-tui";
   }
@@ -692,8 +692,16 @@ for (const pattern of forbiddenEager) {
   if ([...eagerInputs].some((p) => p.includes(pattern))) violations.push(`eager-input:${pattern}`);
   if ([...eagerStaticImports].some((p) => p === pattern || p.startsWith(`${pattern}/`))) violations.push(`eager-import:${pattern}`);
 }
+for (const [outPath, meta] of Object.entries(result.metafile.outputs)) {
+  if (path.basename(outPath).startsWith("classic-tui-")) continue;
+  const hasTuiInput = Object.keys(meta.inputs).some((p) => p.includes("@earendil-works/pi-tui"));
+  const hasTuiStatic = meta.imports.some((imp) => imp.kind === "import-statement" && imp.path === "@earendil-works/pi-tui");
+  if (hasTuiInput || hasTuiStatic) {
+    violations.push(`non-classic-tui-chunk-leaks-pi-tui:${path.basename(outPath)}`);
+  }
+}
 if (violations.length > 0) {
-  throw new Error(`metis-extensions bundle leaked forbidden eager dependencies:\n${violations.join("\n")}`);
+  throw new Error(`metis-extensions bundle leaked forbidden dependencies:\n${violations.join("\n")}`);
 }
 
 const chunkCount = Object.keys(result.metafile.outputs).length - 1;
