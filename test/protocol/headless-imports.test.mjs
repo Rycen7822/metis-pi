@@ -530,7 +530,7 @@ test("real SDK exportToJsonl exports only active branch and re-openable in-memor
 	assert.ok(reopenedMem.getBranch().some((e) => JSON.stringify(e).includes("mem hello")));
 });
 
-test("live metis-tui-host.mjs with all 26 jiti extensions loads zero pi-tui, emits telemetry, and serves models.list", async (t) => {
+test("live metis-tui-host.mjs with all 27 jiti extensions loads zero pi-tui, emits telemetry, and serves models.list", async (t) => {
 	const hostBundle = path.join(repoRoot, "src", "tui-host", "dist", "metis-tui-host.mjs");
 	assert.ok(existsSync(hostBundle), "Run npm run build:tui-host to materialize src/tui-host/dist/metis-tui-host.mjs");
 
@@ -632,7 +632,7 @@ process.on("exit", () => {
 	const extFiles = readdirSync(path.join(repoRoot, "extensions"))
 		.filter((name) => name.endsWith(".ts"))
 		.sort();
-	assert.equal(extFiles.length, 26, `Expected 26 Metis extensions, found ${extFiles.length}`);
+	assert.equal(extFiles.length, 27, `Expected 27 Metis extensions, found ${extFiles.length}`);
 
 	const fakeHome = path.join(tempRoot, "home");
 	mkdirSync(fakeHome, { recursive: true });
@@ -749,7 +749,7 @@ process.on("exit", () => {
 	const extErrors = (ready.payload.diagnostics ?? []).filter(
 		(d) => d.level === "error" && String(d.message).includes("Failed to load extension"),
 	);
-	assert.deepEqual(extErrors, [], `All 26 extensions must load cleanly; diagnostics=${JSON.stringify(ready.payload.diagnostics)}`);
+	assert.deepEqual(extErrors, [], `All 27 extensions must load cleanly; diagnostics=${JSON.stringify(ready.payload.diagnostics)}`);
 
 	const telemetryFrame = await waitFor(
 		(e) => e.type === "status" && e.payload?.key === "metis:telemetry" && typeof e.payload?.text === "string",
@@ -848,7 +848,7 @@ process.on("exit", () => {
 	assert.equal(exitCode, 0, `metis-tui-host should exit cleanly on stdin EOF; stderr=${stderr}`);
 	assert.equal(stderr.includes("FORBIDDEN_PI_TUI"), false, stderr);
 	const report = JSON.parse(readFileSync(reportFile, "utf8"));
-	assert.deepEqual(report.piTuiHits, [], `Expected 0 pi-tui loads across all 26 extensions: ${JSON.stringify(report.piTuiHits)}`);
+	assert.deepEqual(report.piTuiHits, [], `Expected 0 pi-tui loads across all 27 extensions: ${JSON.stringify(report.piTuiHits)}`);
 	assert.equal(
 		report.codingAgentHits.some((h) => h.specifier.endsWith("/dist/index.js")),
 		false,

@@ -2006,3 +2006,72 @@ test("AppearanceMetricsBridge catches throwing getContextUsage and caches period
 	assert.equal(bridge.getSnapshot(true).contextUsage?.tokens, 1234);
 	assert.equal(usageCalls, callsAfterFresh + 1, "expired cache must re-evaluate context usage");
 });
+
+test("custom-providers extension exposes only /providers and opens native CustomProvidersBridge", async (t) => {
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const tmpAgent = mkdtempSync(path.join(os.tmpdir(), "metis-custom-providers-bridge-"));
+	writeFileSync(
+		path.join(tmpAgent, "custom-providers.json"),
+		JSON.stringify({
+			providers: {
+				"custom.demo": {
+					baseUrl: "https://demo.test/v1",
+					api: "openai-completions",
+					models: [{ id: "demo-1", contextWindow: 128000, maxTokens: 8192 }],
+				},
+			},
+		}),
+		"utf8",
+	);
+	process.env.PI_CODING_AGENT_DIR = tmpAgent;
+	t.after(() => {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		rmSync(tmpAgent, { recursive: true, force: true });
+	});
+
+	const harness = await createBridgeHarness(t);
+	const registry = getNativeBridgeRegistry(harness.ui);
+	assert.ok(registry);
+	const { default: customProvidersExt } = await import("../../extensions/custom-providers.ts");
+	const commands = new Map();
+	const handlers = new Map();
+	const registered = new Map();
+	const pi = {
+		on(event, fn) {
+			handlers.set(event, fn);
+		},
+		registerCommand(name, cmd) {
+			commands.set(name, cmd);
+		},
+		registerProvider(name, config) {
+			if (typeof name === "string") registered.set(name, config);
+		},
+		unregisterProvider(name) {
+			registered.delete(name);
+		},
+	};
+	customProvidersExt(pi);
+	assert.deepEqual([...commands.keys()], ["providers"]);
+	assert.ok(registered.has("custom.demo"));
+
+	const ctx = { cwd: process.cwd(), mode: "native-ui", isProjectTrusted: () => true, ui: harness.ui };
+	await commands.get("providers")?.handler("", ctx);
+	const openFrame = await harness.nextFrame((f) => f.type === "view.open" && f.payload.kind === "custom_providers");
+	assert.equal(openFrame.payload.state.screen, "providers");
+	assert.equal(openFrame.payload.state.items[0].value, "custom.demo");
+
+	const selectRes = await registry.dispatchAction(
+		{ target: "custom_providers", generation: openFrame.payload.generation, kind: "select", payload: { value: "custom.demo" } },
+		new AbortController().signal,
+	);
+	assert.equal(selectRes.handled, true);
+	const modelsPatch = await harness.nextFrame((f) => f.type === "view.state_patch" && f.payload.patch?.screen === "models");
+	assert.equal(modelsPatch.payload.patch.items[0].value, "demo-1");
+
+	await registry.dispatchAction(
+		{ target: "custom_providers", generation: openFrame.payload.generation, kind: "close", payload: {} },
+		new AbortController().signal,
+	);
+	await handlers.get("session_shutdown")?.();
+});

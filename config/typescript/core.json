@@ -14,6 +14,7 @@
   },
   "include": [
     "../../src/**/*.ts",
+    "../../extensions/custom-providers.ts",
     "../../extensions/mcp.ts",
     "../../extensions/subagents.ts",
     "../../extensions/context-compaction.ts"
