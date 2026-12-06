@@ -5412,3 +5412,294 @@ fn pi_keybindings_compat_unbind_undo_shift_tab_reload_and_extension_shortcut_pas
         AppCommand::SendEnvelope(e) if matches!(&e.message, Message::SettingsGet(_))
     )));
 }
+
+#[test]
+fn thinking_block_live_timer_auto_fold_exact_hit_area_and_left_right_clicks() {
+    let mut app = ready_app();
+    let mut wheel = WheelScrollAccelerator::default();
+    let t0 = Instant::now();
+    let thinking_lines = (1..=10)
+        .map(|i| format!("- reasoning step {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(1),
+        Message::RunStarted(RunStartedPayload {
+            run_id: "run-think-1".into(),
+            session_id: "sess-1".into(),
+            stream_kind: metis_tui_protocol::StreamKind::Main,
+        }),
+    ));
+    app.store.doc.apply_block_delta_at(
+        BlockDeltaPayload {
+            run_id: "run-think-1".into(),
+            live_id: "run-think-1:msg:1".into(),
+            part_id: "0".into(),
+            block_kind: "thinking".into(),
+            offset: 0,
+            delta: thinking_lines.clone(),
+        },
+        true,
+        t0,
+    );
+    app.mark_full_dirty();
+
+    assert!(app.store.doc.has_active_thinking());
+    assert!(app.next_animation_interval().is_some());
+
+    let f_live = app.render_frame(100, 32);
+    let live_texts: Vec<String> = f_live.transcript_rows.iter().map(|r| r.plain_text()).collect();
+    assert!(
+        live_texts.iter().any(|l| l.starts_with("thinking 0s")),
+        "expected live thinking header: {live_texts:?}"
+    );
+    assert!(
+        live_texts.iter().any(|l| l.contains("│ … 4 above of 10 lines")),
+        "expected railed peek hint while streaming: {live_texts:?}"
+    );
+    assert!(live_texts.iter().any(|l| l.contains("reasoning step 10")));
+    assert!(!live_texts.iter().any(|l| l.contains("reasoning step 1\n") || l.trim() == "│ reasoning step 1"));
+
+    let (tick_dirty, _) = app.tick_animations(t0 + Duration::from_secs(4));
+    assert!(tick_dirty, "advancing thinking second must invalidate transcript");
+
+    app.store.doc.apply_block_delta_at(
+        BlockDeltaPayload {
+            run_id: "run-think-1".into(),
+            live_id: "run-think-1:msg:1".into(),
+            part_id: "1".into(),
+            block_kind: "text".into(),
+            offset: 0,
+            delta: "Final assistant answer line.".into(),
+        },
+        true,
+        t0 + Duration::from_secs(4),
+    );
+    app.mark_full_dirty();
+    assert!(!app.store.doc.has_active_thinking());
+
+    let f_folded = app.render_frame(100, 32);
+    let folded_texts: Vec<String> = f_folded.transcript_rows.iter().map(|r| r.plain_text()).collect();
+    assert!(
+        folded_texts.iter().any(|l| l.trim() == "Thought for 4s"),
+        "thinking block must auto-fold with duration on text start: {folded_texts:?}"
+    );
+    assert!(folded_texts.iter().any(|l| l.contains("Final assistant answer line.")));
+    assert!(
+        !folded_texts.iter().any(|l| l.contains("reasoning step 10")),
+        "folded thinking body must stay hidden: {folded_texts:?}"
+    );
+
+    let think_card = app
+        .last_clickable_cards
+        .iter()
+        .find(|c| c.custom_type == "thinking")
+        .expect("thinking clickable card")
+        .clone();
+    assert_eq!(
+        think_card.end_row_in_viewport - think_card.start_row_in_viewport,
+        1,
+        "folded thinking hit area must cover only the summary row, not assistant reply text"
+    );
+
+    let transcript = app.last_geometry.transcript;
+    let answer_local_row = folded_texts
+        .iter()
+        .position(|l| l.contains("Final assistant answer line."))
+        .expect("answer row");
+    let answer_y = transcript.y + answer_local_row as u16;
+    let click_x = transcript.x + 2;
+    let left_press = |x: u16, y: u16| MouseEvent {
+        action: MouseAction::Press,
+        button: MouseButton::Left,
+        x,
+        y,
+        modifiers: MouseModifiers::default(),
+        raw_button: 0,
+    };
+    let left_release = |x: u16, y: u16| MouseEvent {
+        action: MouseAction::Release,
+        button: MouseButton::Left,
+        x,
+        y,
+        modifiers: MouseModifiers::default(),
+        raw_button: 0,
+    };
+    let right_press = |x: u16, y: u16| MouseEvent {
+        action: MouseAction::Press,
+        button: MouseButton::Right,
+        x,
+        y,
+        modifiers: MouseModifiers::default(),
+        raw_button: 2,
+    };
+
+    let _ = app.handle_mouse(left_press(click_x, answer_y), &mut wheel, t0 + Duration::from_secs(5));
+    let _ = app.handle_mouse(left_release(click_x, answer_y), &mut wheel, t0 + Duration::from_secs(5));
+    let f_after_answer_click = app.render_frame(100, 32);
+    assert!(
+        !f_after_answer_click
+            .transcript_rows
+            .iter()
+            .any(|r| r.plain_text().contains("reasoning step 10")),
+        "clicking assistant reply text must not toggle thinking"
+    );
+
+    let think_y = transcript.y + think_card.start_row_in_viewport as u16;
+    let _ = app.handle_mouse(left_press(click_x, think_y), &mut wheel, t0 + Duration::from_secs(6));
+    let _ = app.handle_mouse(left_release(click_x, think_y), &mut wheel, t0 + Duration::from_secs(6));
+    let f_peek = app.render_frame(100, 32);
+    let peek_texts: Vec<String> = f_peek.transcript_rows.iter().map(|r| r.plain_text()).collect();
+    assert!(
+        peek_texts.iter().any(|l| l.contains("│ … 4 above of 10 lines")),
+        "left-click on Thought label must expand to peek block: {peek_texts:?}"
+    );
+    assert!(peek_texts.iter().any(|l| l.contains("reasoning step 10")));
+    assert!(!peek_texts.iter().any(|l| l.contains("reasoning step 1\n") || l.trim() == "│ reasoning step 1"));
+
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(2),
+        Message::EntryLink(metis_tui_protocol::EntryLinkPayload {
+            live_id: Some("run-think-1:msg:1".into()),
+            entry_id: "persisted-msg-1".into(),
+            parent_id: None,
+            entry_type: "message".into(),
+            durability: metis_tui_protocol::Durability::Written,
+            snapshot_leaf_id: Some("persisted-msg-1".into()),
+            store_generation: 1,
+        }),
+    ));
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(3),
+        Message::RunSettled(RunSettledPayload {
+            run_id: "run-think-1".into(),
+            aborted: false,
+            will_retry: false,
+            error: None,
+            turn_count: 1,
+            message_count: 1,
+            tool_result_count: 0,
+            stop_reason: Some("stop".into()),
+        }),
+    ));
+    let f_settled = app.render_frame(100, 32);
+    assert!(
+        f_settled
+            .transcript_rows
+            .iter()
+            .any(|r| r.plain_text().contains("│ … 4 above of 10 lines")),
+        "post-thinking click override must survive EntryLink rebind and RunSettled"
+    );
+
+    let peek_card = app
+        .last_clickable_cards
+        .iter()
+        .find(|c| c.custom_type == "thinking")
+        .expect("peek thinking card")
+        .clone();
+    let peek_y = transcript.y + peek_card.start_row_in_viewport as u16;
+    let _ = app.handle_mouse(left_press(click_x, peek_y), &mut wheel, t0 + Duration::from_secs(7));
+    let _ = app.handle_mouse(left_release(click_x, peek_y), &mut wheel, t0 + Duration::from_secs(7));
+    let f_reclosed = app.render_frame(100, 32);
+    assert!(
+        f_reclosed
+            .transcript_rows
+            .iter()
+            .any(|r| r.plain_text().trim() == "Thought for 4s"),
+        "second left-click on peek block must close back to Thought for 4s"
+    );
+
+    let closed_card = app
+        .last_clickable_cards
+        .iter()
+        .find(|c| c.custom_type == "thinking")
+        .expect("closed thinking card")
+        .clone();
+    let closed_y = transcript.y + closed_card.start_row_in_viewport as u16;
+    let _ = app.handle_mouse(right_press(click_x, closed_y), &mut wheel, t0 + Duration::from_secs(8));
+    let f_full = app.render_frame(100, 32);
+    let full_texts: Vec<String> = f_full.transcript_rows.iter().map(|r| r.plain_text()).collect();
+    assert!(
+        full_texts.iter().any(|l| l.contains("reasoning step 1"))
+            && full_texts.iter().any(|l| l.contains("reasoning step 10")),
+        "right-click press without release must fully expand thinking block: {full_texts:?}"
+    );
+    assert!(!full_texts.iter().any(|l| l.contains("above of")));
+
+    let full_card = app
+        .last_clickable_cards
+        .iter()
+        .find(|c| c.custom_type == "thinking")
+        .expect("full thinking card")
+        .clone();
+    let full_y = transcript.y + full_card.start_row_in_viewport as u16;
+    let _ = app.handle_mouse(right_press(click_x, full_y), &mut wheel, t0 + Duration::from_secs(9));
+    let f_collapsed_again = app.render_frame(100, 32);
+    assert!(
+        f_collapsed_again
+            .transcript_rows
+            .iter()
+            .any(|r| r.plain_text().trim() == "Thought for 4s"),
+        "second right-click on expanded thinking block must collapse back to Thought for 4s"
+    );
+}
+
+#[test]
+fn thinking_block_folds_immediately_on_tool_start_and_keeps_per_message_durations() {
+    let mut app = ready_app();
+    let t0 = Instant::now();
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(1),
+        Message::RunStarted(RunStartedPayload {
+            run_id: "run-tool-think".into(),
+            session_id: "sess-1".into(),
+            stream_kind: metis_tui_protocol::StreamKind::Main,
+        }),
+    ));
+    app.store.doc.apply_block_delta_at(
+        BlockDeltaPayload {
+            run_id: "run-tool-think".into(),
+            live_id: "run-tool-think:msg:1".into(),
+            part_id: "0".into(),
+            block_kind: "thinking".into(),
+            offset: 0,
+            delta: "First turn reasoning".into(),
+        },
+        true,
+        t0 - Duration::from_secs(6),
+    );
+    assert!(app.store.doc.has_active_thinking());
+
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(2),
+        Message::ToolStarted(ToolStartedPayload {
+            run_id: "run-tool-think".into(),
+            live_id: "tc-1".into(),
+            tool_call_id: "tc-1".into(),
+            parent_tool_call_id: None,
+            tool_name: "bash".into(),
+            phase: ToolPhase::Executing,
+            args_summary: Some("echo ok".into()),
+            rendered_lines: None,
+            rendered_width: None,
+        }),
+    ));
+    assert!(
+        !app.store.doc.has_active_thinking(),
+        "ToolStarted must close active thinking immediately"
+    );
+
+    let f_mid = app.render_frame(100, 32);
+    let mid_texts: Vec<String> = f_mid.transcript_rows.iter().map(|r| r.plain_text()).collect();
+    assert!(
+        mid_texts.iter().any(|l| l.trim().starts_with("Thought for 6s")),
+        "first assistant thinking must fold with its 6s duration when tool starts: {mid_texts:?}"
+    );
+}

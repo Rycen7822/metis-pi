@@ -254,11 +254,17 @@ impl AppState {
             .questionnaire
             .as_ref()
             .and_then(|q| q.remaining_skip_ms().map(|_| Duration::from_secs(1)));
+        let thinking_tick = self
+            .store
+            .doc
+            .has_active_thinking()
+            .then_some(Duration::from_millis(250));
         [
             self.store.working_indicator.next_tick_interval(),
             self.store.subagent_widget.next_tick_interval(),
             self.store.transient_banner_remaining(Instant::now()),
             q_tick,
+            thinking_tick,
         ]
         .into_iter()
         .flatten()
@@ -284,6 +290,9 @@ impl AppState {
             other_dirty = true;
         }
         if self.store.expire_transient_banner(now) {
+            other_dirty = true;
+        }
+        if self.store.doc.tick_active_thinking(now) {
             other_dirty = true;
         }
         let mut cmds = Vec::new();
@@ -1918,7 +1927,7 @@ impl AppState {
                             && local_row < c.end_row_in_viewport
                     })
                     .cloned()
-                    && self.store.doc.scroll_thinking_peek(&card.entry_id, delta)
+                    && self.store.doc.scroll_thinking_peek(&card.entry_id, card.run_index, delta)
                 {
                     return Vec::new();
                 }
@@ -1934,6 +1943,24 @@ impl AppState {
 
         match event.action {
             MouseAction::Press if event.button == MouseButton::Right => {
+                if transcript.contains(event.x, event.y) {
+                    let local_row = usize::from(event.y - transcript.y);
+                    if let Some(card) = self
+                        .last_clickable_cards
+                        .iter()
+                        .find(|c| {
+                            c.custom_type == "thinking"
+                                && local_row >= c.start_row_in_viewport
+                                && local_row < c.end_row_in_viewport
+                        })
+                        .cloned()
+                    {
+                        self.selection.clear();
+                        self.last_right_press = None;
+                        self.store.doc.click_thinking_entry(&card.entry_id, card.run_index, true);
+                        return Vec::new();
+                    }
+                }
                 self.last_right_press = Some((event.x, event.y));
             }
             MouseAction::Press if event.button == MouseButton::Left => {
@@ -1973,27 +2000,10 @@ impl AppState {
             }
             MouseAction::Release => {
                 let right_pos = self.last_right_press.take();
-                if right_pos == Some((event.x, event.y)) {
-                    if self.last_geometry.composer_box.contains(event.x, event.y) {
-                        return vec![AppCommand::PasteFromClipboard];
-                    }
-                    if transcript.contains(event.x, event.y) {
-                        let local_row = usize::from(event.y - transcript.y);
-                        if let Some(card) = self
-                            .last_clickable_cards
-                            .iter()
-                            .find(|c| {
-                                c.custom_type == "thinking"
-                                    && local_row >= c.start_row_in_viewport
-                                    && local_row < c.end_row_in_viewport
-                            })
-                            .cloned()
-                        {
-                            self.selection.clear();
-                            self.store.doc.click_thinking_entry(&card.entry_id, true);
-                            return Vec::new();
-                        }
-                    }
+                if right_pos == Some((event.x, event.y))
+                    && self.last_geometry.composer_box.contains(event.x, event.y)
+                {
+                    return vec![AppCommand::PasteFromClipboard];
                 }
                 let clicked_pos = self.last_left_press.take();
                 self.selection.on_release();
@@ -2037,13 +2047,15 @@ impl AppState {
                             })
                             .cloned()
                         {
+                            if card.custom_type == "thinking" {
+                                if self.store.doc.click_thinking_entry(&card.entry_id, card.run_index, false) {
+                                    self.selection.clear();
+                                }
+                                return Vec::new();
+                            }
                             self.selection.clear();
                             if card.custom_type == "goal-judge-summary" {
                                 return panels::open_goal_judge_from_entry(self, &card.entry_id);
-                            }
-                            if card.custom_type == "thinking" {
-                                self.store.doc.click_thinking_entry(&card.entry_id, false);
-                                return Vec::new();
                             }
                             if card.custom_type == "collapsible" {
                                 self.store.doc.toggle_entry_expanded(&card.entry_id);

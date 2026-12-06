@@ -2094,14 +2094,22 @@ impl ThinkingBlockCard {
             None => "Thought".to_string(),
         };
         let streaming_label = match self.duration_ms {
-            Some(ms) if ms >= 1000 => format!("thinking {}", format_thinking_duration(ms)),
-            _ => "thinking".to_string(),
+            Some(ms) => format!("thinking {}", format_thinking_duration(ms)),
+            None => "thinking".to_string(),
+        };
+        let collapsed_label = if opts.is_streaming {
+            match self.duration_ms {
+                Some(ms) => format!("Thinking… {}", format_thinking_duration(ms)),
+                None => "Thinking...".to_string(),
+            }
+        } else {
+            thought_label.clone()
         };
 
         match mode {
             ThinkingDisplayMode::Hidden => {
                 let row = StyledRow::decoration(
-                    vec![StyledSpan::new(truncate_to_width(&thought_label, width, "…"), thinking_style)],
+                    vec![StyledSpan::new(truncate_to_width(&collapsed_label, width, "…"), thinking_style)],
                     RowBreakKind::HardNewline,
                 );
                 (vec![row], 0)
@@ -2135,8 +2143,13 @@ impl ThinkingBlockCard {
                         hidden.push(format!("{below} below"));
                     }
                     let hint = format!("… {} of {total} lines (scroll · right-click for all)", hidden.join(", "));
+                    let mut hint_spans = Vec::with_capacity(2);
+                    if opts.show_rail {
+                        hint_spans.push(StyledSpan::new("│ ", rail_style));
+                    }
+                    hint_spans.push(StyledSpan::new(truncate_to_width(&hint, body_w, "…"), dim));
                     rows.push(StyledRow::decoration(
-                        vec![StyledSpan::new(truncate_to_width(&hint, width, "…"), dim)],
+                        clip_styled_spans(&hint_spans, width),
                         RowBreakKind::HardNewline,
                     ));
                 }

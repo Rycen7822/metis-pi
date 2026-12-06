@@ -4,6 +4,7 @@ mod store;
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use metis_tui_protocol::{BodyRef, Durability, WireEnvelope};
 use metis_tui_render::{ColorCapability, StyledRow};
@@ -134,6 +135,48 @@ impl EntryImage {
 }
 
 #[derive(Debug, Clone)]
+pub struct ThinkingRunClock {
+    pub started_at: Option<Instant>,
+    pub ended_at: Option<Instant>,
+    pub duration_ms: Option<u64>,
+    pub folded_on_end: bool,
+}
+
+impl ThinkingRunClock {
+    pub fn active(now: Instant) -> Self {
+        Self {
+            started_at: Some(now),
+            ended_at: None,
+            duration_ms: None,
+            folded_on_end: false,
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.started_at.is_some() && self.ended_at.is_none()
+    }
+
+    pub fn elapsed_ms(&self, now: Instant) -> Option<u64> {
+        if let Some(ms) = self.duration_ms {
+            return Some(ms);
+        }
+        self.started_at
+            .map(|start| self.ended_at.unwrap_or(now).saturating_duration_since(start).as_millis() as u64)
+    }
+
+    pub fn close(&mut self, now: Instant) -> bool {
+        if self.ended_at.is_some() {
+            return false;
+        }
+        self.ended_at = Some(now);
+        if let Some(start) = self.started_at {
+            self.duration_ms = Some(now.saturating_duration_since(start).as_millis() as u64);
+        }
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct HydratedBody {
     pub blocks: Vec<ContentBlock>,
     pub images: Vec<EntryImage>,
@@ -145,7 +188,7 @@ pub struct HydratedBody {
     pub fetched_body: Option<String>,
     pub stop_reason: Option<String>,
     pub error_message: Option<String>,
-    pub thinking_duration_ms: Option<u64>,
+    pub thinking_runs: Vec<ThinkingRunClock>,
     pub accounted_bytes: usize,
 }
 
@@ -162,7 +205,7 @@ impl HydratedBody {
             fetched_body: None,
             stop_reason: None,
             error_message: None,
-            thinking_duration_ms: None,
+            thinking_runs: Vec::new(),
             accounted_bytes: 64,
         }
     }
@@ -215,20 +258,30 @@ pub struct ViewportImagePlacement {
     pub png_bytes: Arc<Vec<u8>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThinkingRunRenderMeta {
+    pub run_index: usize,
+    pub local_start_row: usize,
+    pub local_end_row: usize,
+    pub mode: ThinkingDisplayMode,
+    pub body_rows: usize,
+    pub is_active: bool,
+    pub displayed_secs: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderedEntryCache {
     pub width: u16,
     pub tools_expanded: bool,
-    pub thinking_mode: ThinkingDisplayMode,
+    pub thinking_state_hash: u64,
     pub kitty_graphics: bool,
     pub cell_dims: CellDimensions,
     pub is_live: bool,
     pub separator_before: bool,
     pub local_expanded: bool,
-    pub peek_scroll_top: Option<usize>,
     pub exploration_hash: u64,
     pub color_cap: ColorCapability,
-    pub thinking_body_rows: usize,
+    pub thinking_runs: Vec<ThinkingRunRenderMeta>,
     pub rows: Vec<StyledRow>,
     pub images: Vec<RenderedImagePlacement>,
     pub accounted_bytes: usize,
@@ -239,33 +292,31 @@ impl RenderedEntryCache {
     pub(crate) fn new(
         width: u16,
         tools_expanded: bool,
-        thinking_mode: ThinkingDisplayMode,
+        thinking_state_hash: u64,
         kitty_graphics: bool,
         cell_dims: CellDimensions,
         is_live: bool,
         separator_before: bool,
         local_expanded: bool,
-        peek_scroll_top: Option<usize>,
         exploration_hash: u64,
         color_cap: ColorCapability,
-        thinking_body_rows: usize,
+        thinking_runs: Vec<ThinkingRunRenderMeta>,
         rows: Vec<StyledRow>,
         images: Vec<RenderedImagePlacement>,
     ) -> Self {
-        let accounted_bytes = render::estimate_rows_bytes(&rows) + images.len() * 96;
+        let accounted_bytes = render::estimate_rows_bytes(&rows) + images.len() * 96 + thinking_runs.len() * 48;
         Self {
             width,
             tools_expanded,
-            thinking_mode,
+            thinking_state_hash,
             kitty_graphics,
             cell_dims,
             is_live,
             separator_before,
             local_expanded,
-            peek_scroll_top,
             exploration_hash,
             color_cap,
-            thinking_body_rows,
+            thinking_runs,
             rows,
             images,
             accounted_bytes,
@@ -277,25 +328,23 @@ impl RenderedEntryCache {
         &self,
         width: u16,
         tools_expanded: bool,
-        thinking_mode: ThinkingDisplayMode,
+        thinking_state_hash: u64,
         kitty_graphics: bool,
         cell_dims: CellDimensions,
         is_live: bool,
         separator_before: bool,
         local_expanded: bool,
-        peek_scroll_top: Option<usize>,
         exploration_hash: u64,
         color_cap: ColorCapability,
     ) -> bool {
         self.width == width
             && self.tools_expanded == tools_expanded
-            && self.thinking_mode == thinking_mode
+            && self.thinking_state_hash == thinking_state_hash
             && self.kitty_graphics == kitty_graphics
             && self.cell_dims == cell_dims
             && self.is_live == is_live
             && self.separator_before == separator_before
             && self.local_expanded == local_expanded
-            && self.peek_scroll_top == peek_scroll_top
             && self.exploration_hash == exploration_hash
             && self.color_cap == color_cap
     }
@@ -402,6 +451,7 @@ pub enum PageApplyOutcome {
 pub struct ClickableTranscriptCard {
     pub entry_id: String,
     pub custom_type: String,
+    pub run_index: usize,
     pub start_row_in_viewport: usize,
     pub end_row_in_viewport: usize,
 }

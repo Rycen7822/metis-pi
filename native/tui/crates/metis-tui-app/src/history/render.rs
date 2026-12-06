@@ -15,9 +15,17 @@ use metis_tui_widgets::{
 };
 use serde_json::Value;
 
-use super::{ContentBlock, DocEntry, EntryKind, RenderedImagePlacement, ToolCardData};
+use super::{ContentBlock, DocEntry, EntryKind, RenderedImagePlacement, ThinkingRunRenderMeta, ToolCardData};
 
 const OUTPUT_PAD: usize = 1;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ThinkingRunRenderInput {
+    pub mode: ThinkingDisplayMode,
+    pub duration_ms: Option<u64>,
+    pub is_active: bool,
+    pub peek_scroll_top: Option<usize>,
+}
 
 pub(super) struct EntryRenderCtx<'a> {
     pub width: usize,
@@ -27,7 +35,7 @@ pub(super) struct EntryRenderCtx<'a> {
     pub thinking_mode: ThinkingDisplayMode,
     pub thinking_rail: bool,
     pub thinking_peek_lines: usize,
-    pub thinking_peek_scroll_top: Option<usize>,
+    pub thinking_run_inputs: &'a [ThinkingRunRenderInput],
     pub color_cap: ColorCapability,
     pub kitty_graphics: bool,
     pub cell_dims: CellDimensions,
@@ -312,15 +320,15 @@ pub(super) fn render_doc_entry(
     ctx: &EntryRenderCtx<'_>,
     streaming_md: &mut StreamingMarkdown,
     streaming_md_key: &mut Option<(String, String)>,
-) -> (Vec<StyledRow>, Vec<RenderedImagePlacement>, usize) {
+) -> (Vec<StyledRow>, Vec<RenderedImagePlacement>, Vec<ThinkingRunRenderMeta>) {
     let width = ctx.width.max(8);
     let theme = ctx.theme;
     let mut rows = Vec::new();
     let mut images = Vec::new();
-    let mut thinking_body_rows = 0usize;
+    let mut thinking_runs = Vec::new();
 
     if ctx.absorbed_by_exploration {
-        return (rows, images, 0);
+        return (rows, images, thinking_runs);
     }
 
     if let Some(members) = &ctx.exploration_members {
@@ -361,7 +369,7 @@ pub(super) fn render_doc_entry(
         if !rows.is_empty() {
             rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::BlockBoundary));
         }
-        return (rows, images, 0);
+        return (rows, images, thinking_runs);
     }
 
     let Some(body) = &entry.hydrated else {
@@ -370,7 +378,7 @@ pub(super) fn render_doc_entry(
             vec![StyledSpan::new(label, theme.fg(ThemeToken::Dim))],
             RowBreakKind::BlockBoundary,
         ));
-        return (rows, images, 0);
+        return (rows, images, thinking_runs);
     };
 
     let effective_expanded = ctx.tools_expanded || ctx.local_expanded;
@@ -445,13 +453,14 @@ pub(super) fn render_doc_entry(
                 && body.fetched_body.as_deref().is_none_or(str::is_empty)
                 && !has_stop_notice
             {
-                return (rows, images, 0);
+                return (rows, images, thinking_runs);
             }
 
             let md_opts = MarkdownOptions::default();
             let inner_w = width.saturating_sub(OUTPUT_PAD * 2).max(1);
             let mut sep_emitted = false;
             let mut prev_was_thinking = false;
+            let mut thinking_ordinal = 0usize;
             let mut b_idx = 0usize;
             while b_idx < body.blocks.len() {
                 let block = &body.blocks[b_idx];
@@ -468,18 +477,49 @@ pub(super) fn render_doc_entry(
                         b_idx += 1;
                     }
                     if !combined.is_empty() {
-                        let card = ThinkingBlockCard::new(&combined, body.thinking_duration_ms);
+                        let run_index = thinking_ordinal;
+                        thinking_ordinal += 1;
+                        let run_input = ctx.thinking_run_inputs.get(run_index).copied().unwrap_or(
+                            ThinkingRunRenderInput {
+                                mode: ctx.thinking_mode,
+                                duration_ms: None,
+                                is_active: false,
+                                peek_scroll_top: None,
+                            },
+                        );
+                        let card = ThinkingBlockCard::new(&combined, run_input.duration_ms);
                         let t_opts = ThinkingRenderOptions {
                             peek_lines: ctx.thinking_peek_lines,
                             show_rail: ctx.thinking_rail,
-                            is_streaming: entry.is_live,
-                            peek_scroll_top: ctx.thinking_peek_scroll_top,
+                            is_streaming: run_input.is_active,
+                            peek_scroll_top: run_input.peek_scroll_top,
                             color_cap: ctx.color_cap,
                         };
-                        let (t_rows, total_body) = card.render_rows_with_options(width, theme, ctx.thinking_mode, t_opts);
-                        thinking_body_rows = thinking_body_rows.max(total_body);
+                        let render_w = if run_input.mode == ThinkingDisplayMode::Hidden {
+                            width.saturating_sub(OUTPUT_PAD).max(1)
+                        } else {
+                            width
+                        };
+                        let (mut t_rows, total_body) =
+                            card.render_rows_with_options(render_w, theme, run_input.mode, t_opts);
+                        if run_input.mode == ThinkingDisplayMode::Hidden {
+                            for row in &mut t_rows {
+                                pad_row_left(row, OUTPUT_PAD, None);
+                            }
+                        }
                         if !t_rows.is_empty() {
+                            let local_start_row = rows.len();
                             rows.extend(t_rows);
+                            let local_end_row = rows.len();
+                            thinking_runs.push(ThinkingRunRenderMeta {
+                                run_index,
+                                local_start_row,
+                                local_end_row,
+                                mode: run_input.mode,
+                                body_rows: total_body,
+                                is_active: run_input.is_active,
+                                displayed_secs: run_input.duration_ms.map(|ms| ms / 1000),
+                            });
                             prev_was_thinking = true;
                         }
                     }
@@ -860,7 +900,7 @@ pub(super) fn render_doc_entry(
     if !rows.is_empty() {
         rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::BlockBoundary));
     }
-    (rows, images, thinking_body_rows)
+    (rows, images, thinking_runs)
 }
 
 fn render_tool_tree(

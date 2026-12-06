@@ -124,6 +124,7 @@ pub struct AppStore {
     working_started_at: Option<Instant>,
     thinking_started_at: Option<Instant>,
     accumulated_thinking_ms: u64,
+    host_thinking_open: bool,
     has_calibrated_speed_for_run: bool,
     pub active_tools: Vec<String>,
     pub streamed_output_chars: u64,
@@ -175,6 +176,7 @@ impl AppStore {
             working_started_at: None,
             thinking_started_at: None,
             accumulated_thinking_ms: 0,
+            host_thinking_open: false,
             has_calibrated_speed_for_run: false,
             active_tools: Vec::new(),
             streamed_output_chars: 0,
@@ -340,6 +342,15 @@ impl AppStore {
         self.tools_expanded
     }
 
+    fn close_thinking_clock(&mut self, now: Instant) {
+        if let Some(t_start) = self.thinking_started_at.take() {
+            let chunk = now.saturating_duration_since(t_start).as_millis() as u64;
+            self.accumulated_thinking_ms = self.accumulated_thinking_ms.saturating_add(chunk);
+            self.working_indicator.snapshot.thinking_ms = self.accumulated_thinking_ms;
+        }
+        self.working_indicator.snapshot.thinking_open = false;
+    }
+
     pub fn toggle_thinking_visible(&mut self) -> bool {
         let expanded = self.thinking_mode != ThinkingDisplayMode::Expanded;
         self.thinking_mode = if expanded {
@@ -347,6 +358,7 @@ impl AppStore {
         } else {
             ThinkingDisplayMode::Hidden
         };
+        self.doc.clear_thinking_overrides();
         expanded
     }
 
@@ -377,6 +389,10 @@ impl AppStore {
         self.working.message = None;
         self.run_started_at = None;
         self.working_started_at = None;
+        self.thinking_started_at = None;
+        self.accumulated_thinking_ms = 0;
+        self.host_thinking_open = false;
+        self.doc.close_active_thinking(Instant::now());
         self.active_tools.clear();
         self.working_indicator.set_snapshot(WorkingSnapshot::default());
         let summary = summarize_disconnect_diagnostics(&diagnostics);
@@ -520,6 +536,7 @@ impl AppStore {
                 self.run_started_at = Some(now);
                 self.thinking_started_at = None;
                 self.accumulated_thinking_ms = 0;
+                self.host_thinking_open = false;
                 self.has_calibrated_speed_for_run = false;
                 self.streamed_output_chars = 0;
                 self.active_tools.clear();
@@ -585,6 +602,9 @@ impl AppStore {
                     }
                     return effects;
                 }
+                let now = Instant::now();
+                self.close_thinking_clock(now);
+                self.doc.close_active_thinking(now);
                 if !self.active_tools.iter().any(|t| t == &p.tool_name) {
                     self.active_tools.push(p.tool_name.clone());
                 }
@@ -642,6 +662,7 @@ impl AppStore {
                     (total > 0).then_some(total)
                 };
                 self.accumulated_thinking_ms = 0;
+                self.host_thinking_open = false;
                 if let Some(started) = self.run_started_at.take() {
                     let elapsed_ms = Instant::now().saturating_duration_since(started).as_millis() as u64;
                     let est_tokens = self.streamed_output_chars / 4;
@@ -710,6 +731,7 @@ impl AppStore {
                 self.working_started_at = None;
                 self.thinking_started_at = None;
                 self.accumulated_thinking_ms = 0;
+                self.host_thinking_open = false;
                 self.has_calibrated_speed_for_run = false;
                 self.active_tools.clear();
                 self.working_indicator.set_snapshot(WorkingSnapshot::default());
@@ -1063,7 +1085,14 @@ impl AppStore {
                 self.working_indicator.snapshot.thinking_ms = t_ms;
             }
             if let Some(t_open) = bool_field(act, &["thinkingOpen"]) {
+                let was_open = self.host_thinking_open;
+                self.host_thinking_open = t_open;
                 self.working_indicator.snapshot.thinking_open = t_open;
+                if was_open && !t_open {
+                    let now = Instant::now();
+                    self.close_thinking_clock(now);
+                    self.doc.close_active_thinking(now);
+                }
             }
             if let Some(usage) = act.get("usage").filter(|u| u.is_object()) {
                 if let Some(inp) = u64_field(usage, &["input"]) {
