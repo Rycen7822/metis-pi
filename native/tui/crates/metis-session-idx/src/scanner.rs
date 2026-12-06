@@ -44,7 +44,7 @@ pub struct ScannedEntry {
 }
 
 #[inline]
-fn skip_ws(buf: &[u8], mut i: usize) -> usize {
+pub(crate) fn skip_ws(buf: &[u8], mut i: usize) -> usize {
     while i < buf.len() {
         match buf[i] {
             b' ' | b'\t' | b'\r' | b'\n' => i += 1,
@@ -79,7 +79,7 @@ fn skip_json_string(buf: &[u8], open_quote: usize) -> Option<usize> {
 }
 
 #[inline]
-fn scan_json_string_raw(buf: &[u8], open_quote: usize) -> Option<(&[u8], bool, usize)> {
+pub(crate) fn scan_json_string_raw(buf: &[u8], open_quote: usize) -> Option<(&[u8], bool, usize)> {
     let end = skip_json_string(buf, open_quote)?;
     let inner = &buf[open_quote + 1..end - 1];
     let has_esc = memchr(b'\\', inner).is_some();
@@ -107,7 +107,7 @@ fn decode_string_owned(raw: &[u8], has_esc: bool) -> Vec<u8> {
     }
 }
 
-fn skip_json_value(buf: &[u8], pos: usize) -> Option<usize> {
+pub(crate) fn skip_json_value(buf: &[u8], pos: usize) -> Option<usize> {
     let b = *buf.get(pos)?;
     match b {
         b'"' => skip_json_string(buf, pos),

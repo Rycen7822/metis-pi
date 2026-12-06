@@ -1,10 +1,16 @@
 pub mod builder;
+pub mod catalog;
 pub mod format;
 pub mod io_ext;
 pub mod reader;
 pub mod scanner;
 
 pub use builder::{BuildStats, build_index, build_index_bytes, compute_boundary_crcs};
+pub use catalog::{
+    CatalogListResult, CatalogScanStats, SessionCatalog, SessionCatalogEntry, catalog_cache_path,
+    default_session_dir_for_cwd, list_all_sessions, list_local_sessions, local_uncached_bytes,
+    paths_equal, session_cwd_matches,
+};
 pub use format::{
     HFLAG_HAS_COMPACTION, HFLAG_HAS_LABELS, HFLAG_HAS_SESSION_NAME, HFLAG_HAS_SIDE_BRANCHES,
     HFLAG_HAS_SPARSE_SPECIAL, HFLAG_HAS_THINKING_ENTRY, IDX_FORMAT_MINOR_V1_1, IDX_HEADER_SIZE,

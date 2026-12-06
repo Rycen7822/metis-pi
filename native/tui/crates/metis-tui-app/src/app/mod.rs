@@ -37,6 +37,16 @@ pub enum AppCommand {
         local_entry_id: String,
         images: Vec<(u32, std::path::PathBuf)>,
     },
+    LocalBootResumeSelect {
+        session_path: std::path::PathBuf,
+        session_cwd: Option<String>,
+    },
+    LocalBootResumeScope {
+        scope: metis_tui_widgets::ResumeScope,
+    },
+    LocalBootResumeDelete {
+        session_path: std::path::PathBuf,
+    },
     Hibernate,
     Quit { exit_dump: bool },
 }

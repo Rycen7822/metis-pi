@@ -456,6 +456,39 @@ fn request_resume_scope(app: &mut AppState, scope: ResumeScope, generation: u64)
     cmds
 }
 
+fn resume_session_params(
+    sessions: &[metis_tui_widgets::ResumeSessionItem],
+    session_id: &str,
+) -> Value {
+    let mut params = json!({ "sessionId": session_id });
+    if let Some(path) = sessions
+        .iter()
+        .find(|s| s.session_id == session_id)
+        .map(|s| s.path.as_str())
+        .filter(|p| !p.is_empty())
+    {
+        params["sessionPath"] = json!(path);
+    }
+    params
+}
+
+fn dispatch_resume_switch(
+    app: &mut AppState,
+    sessions: &[metis_tui_widgets::ResumeSessionItem],
+    session_id: &str,
+) -> Vec<AppCommand> {
+    let mut cmds = cancel_pending_session_list(app, "resume_selected");
+    cmds.extend(send_control_op(
+        app,
+        "sswitch",
+        Message::SessionSwitch(SessionOpPayload {
+            params: resume_session_params(sessions, session_id),
+        }),
+        PendingControlOp::Notice("Switched session"),
+    ));
+    cmds
+}
+
 pub fn open_resume_selector(app: &mut AppState) -> Vec<AppCommand> {
     let mut selector = ResumeSelector::new(Vec::new()).with_capabilities(false, false);
     selector.loading = true;
@@ -935,37 +968,28 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
             }
             SelectorOutcome::Action(ResumeSelectorAction::Resume { session_id }) => {
                 keep = false;
-                cmds.extend(cancel_pending_session_list(app, "resume_selected"));
-                cmds.extend(send_control_op(
-                    app,
-                    "sswitch",
-                    Message::SessionSwitch(SessionOpPayload {
-                        params: json!({ "sessionId": session_id }),
-                    }),
-                    PendingControlOp::Notice("Switched session"),
-                ));
+                cmds.extend(dispatch_resume_switch(app, &r.sessions, &session_id));
             }
             SelectorOutcome::Action(ResumeSelectorAction::Rename { session_id, name }) => {
+                let mut params = resume_session_params(&r.sessions, &session_id);
+                params["name"] = json!(name);
                 if let Some(item) = r.sessions.iter_mut().find(|s| s.session_id == session_id) {
                     item.name = if name.trim().is_empty() { None } else { Some(name.clone()) };
                 }
                 cmds.extend(send_control_op(
                     app,
                     "srename",
-                    Message::SessionRename(SessionOpPayload {
-                        params: json!({ "sessionId": session_id, "name": name }),
-                    }),
+                    Message::SessionRename(SessionOpPayload { params }),
                     PendingControlOp::Notice("Renamed session"),
                 ));
             }
             SelectorOutcome::Action(ResumeSelectorAction::Delete { session_id }) => {
+                let params = resume_session_params(&r.sessions, &session_id);
                 r.sessions.retain(|s| s.session_id != session_id);
                 cmds.extend(send_control_op(
                     app,
                     "sdel",
-                    Message::SessionDelete(SessionOpPayload {
-                        params: json!({ "sessionId": session_id }),
-                    }),
+                    Message::SessionDelete(SessionOpPayload { params }),
                     PendingControlOp::Notice("Deleted session"),
                 ));
             }
@@ -1201,15 +1225,7 @@ pub fn handle_selector_mouse(app: &mut AppState, event: MouseEvent) -> Vec<AppCo
             }
             SelectorOutcome::Action(ResumeSelectorAction::Resume { session_id }) => {
                 keep = false;
-                cmds.extend(cancel_pending_session_list(app, "resume_selected"));
-                cmds.extend(send_control_op(
-                    app,
-                    "sswitch",
-                    Message::SessionSwitch(SessionOpPayload {
-                        params: json!({ "sessionId": session_id }),
-                    }),
-                    PendingControlOp::Notice("Switched session"),
-                ));
+                cmds.extend(dispatch_resume_switch(app, &r.sessions, &session_id));
             }
             _ => {}
         },

@@ -135,6 +135,26 @@ pub struct AppState {
     last_transcript_rows_stale: bool,
 }
 
+fn boot_resume_confirm_cmd(modal: BootDecisionModal, session_id: String) -> AppCommand {
+    if modal.local_native {
+        let chosen = modal.resume.as_ref().and_then(|r| {
+            r.sessions
+                .iter()
+                .find(|s| s.session_id == session_id || s.path == session_id)
+        });
+        let session_path = std::path::PathBuf::from(
+            chosen.map(|s| s.path.as_str()).unwrap_or(session_id.as_str()),
+        );
+        let session_cwd = chosen.map(|s| s.cwd.clone()).filter(|c| !c.is_empty());
+        return AppCommand::LocalBootResumeSelect {
+            session_path,
+            session_cwd,
+        };
+    }
+    let reply = modal.confirm_choice_id(session_id);
+    AppCommand::control(None, Message::BootReply(reply))
+}
+
 impl AppState {
     pub fn new(cwd_display: String, exit_dump: bool) -> Self {
         let cwd_path = PathBuf::from(&cwd_display);
@@ -1683,8 +1703,7 @@ impl AppState {
             )) = outcome
                 && let Some(modal) = self.modals.boot.take()
             {
-                let reply = modal.confirm_choice_id(session_id);
-                return vec![AppCommand::control(None, Message::BootReply(reply))];
+                return vec![boot_resume_confirm_cmd(modal, session_id)];
             }
             return Vec::new();
         }
@@ -2046,6 +2065,7 @@ impl AppState {
             let Some(key) = tty_seq_to_widget_key(seq, ctx) else {
                 return Vec::new();
             };
+            let local_native = self.modals.boot.as_ref().is_some_and(|m| m.local_native);
             let outcome = self
                 .modals
                 .boot
@@ -2055,6 +2075,13 @@ impl AppState {
             match outcome {
                 Some(metis_tui_widgets::SelectorOutcome::Closed) => {
                     if let Some(modal) = self.modals.boot.take() {
+                        if modal.local_native {
+                            self.store.boot_resume_loading = false;
+                            self.boot_resume_cancelling = true;
+                            self.boot_exit_message = Some("No session selected".to_string());
+                            self.should_quit = true;
+                            return Vec::new();
+                        }
                         self.boot_resume_cancelling = true;
                         let reply = modal.cancel("user_cancelled");
                         return vec![AppCommand::control(None, Message::BootReply(reply))];
@@ -2065,11 +2092,27 @@ impl AppState {
                     match action {
                         ResumeSelectorAction::Resume { session_id } => {
                             if let Some(modal) = self.modals.boot.take() {
-                                let reply = modal.confirm_choice_id(session_id);
-                                return vec![AppCommand::control(None, Message::BootReply(reply))];
+                                return vec![boot_resume_confirm_cmd(modal, session_id)];
                             }
                         }
                         ResumeSelectorAction::ScopeChanged(scope) => {
+                            if local_native {
+                                if let Some(resume) =
+                                    self.modals.boot.as_mut().and_then(|m| m.resume.as_mut())
+                                {
+                                    let loaded = match scope {
+                                        ResumeScope::Local => resume.local_loaded,
+                                        ResumeScope::Global => resume.global_loaded,
+                                    };
+                                    if loaded {
+                                        resume.loading = false;
+                                        return Vec::new();
+                                    }
+                                    resume.loading = true;
+                                    return vec![AppCommand::LocalBootResumeScope { scope }];
+                                }
+                                return Vec::new();
+                            }
                             if let Some(modal) = self.modals.boot.take() {
                                 self.store.boot_resume_loading = true;
                                 let tag = match scope {
@@ -2081,6 +2124,21 @@ impl AppState {
                             }
                         }
                         ResumeSelectorAction::Delete { session_id } => {
+                            if local_native {
+                                if let Some(resume) =
+                                    self.modals.boot.as_mut().and_then(|m| m.resume.as_mut())
+                                    && let Some(idx) = resume
+                                        .sessions
+                                        .iter()
+                                        .position(|s| s.session_id == session_id || s.path == session_id)
+                                {
+                                    let removed = resume.sessions.remove(idx);
+                                    return vec![AppCommand::LocalBootResumeDelete {
+                                        session_path: std::path::PathBuf::from(removed.path),
+                                    }];
+                                }
+                                return Vec::new();
+                            }
                             if !session_id.starts_with("__")
                                 && let Some(modal) = self.modals.boot.take()
                             {

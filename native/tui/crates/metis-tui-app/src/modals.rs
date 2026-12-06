@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::fmt;
 
 use metis_tui_protocol::{
-    BootDecisionKind, BootDecisionPayload, BootReplyPayload, DecisionField, DecisionKind,
-    DecisionOpenPayload, DecisionReplyPayload, NativeViewKind, ViewOpenPayload,
+    BlockedKind, BootDecisionKind, BootDecisionPayload, BootReplyPayload, DecisionField,
+    DecisionKind, DecisionOpenPayload, DecisionReplyPayload, NativeViewKind, ViewOpenPayload,
     ViewStatePatchPayload,
 };
 use metis_tui_render::Theme;
@@ -62,6 +62,7 @@ pub struct BootDecisionModal {
     pub payload: BootDecisionPayload,
     pub selected: usize,
     pub resume: Option<ResumeSelector>,
+    pub local_native: bool,
 }
 
 impl BootDecisionModal {
@@ -71,6 +72,31 @@ impl BootDecisionModal {
             payload,
             selected: 0,
             resume,
+            local_native: false,
+        }
+    }
+
+    pub fn local_resume(cwd: String, sessions: Vec<ResumeSessionItem>, loading: bool) -> Self {
+        let mut selector = ResumeSelector::new(sessions).with_capabilities(false, true);
+        selector.scope = ResumeScope::Local;
+        selector.loading = loading;
+        selector.local_loaded = !loading;
+        selector.global_loaded = false;
+        Self {
+            payload: BootDecisionPayload {
+                request_id: "local-boot-resume".to_string(),
+                boot_id: "local-boot".to_string(),
+                kind: BootDecisionKind::Resume,
+                canonical_cwd: cwd,
+                title: "Resume session".to_string(),
+                message: Some("scope:local".to_string()),
+                deadline_ms: None,
+                blocked_kind: BlockedKind::Input,
+                options: Vec::new(),
+            },
+            selected: 0,
+            resume: Some(selector),
+            local_native: true,
         }
     }
 

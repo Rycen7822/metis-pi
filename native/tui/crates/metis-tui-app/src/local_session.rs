@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use metis_session_idx::{
-    NO_IDX, OVERSIZED_LINE_BYTES, Record64, SessionIndex, TreeWindowItem, build_index,
-    cache_path_for_session, format::ETYPE_CUSTOM, is_chat_visible_record,
-    trim_incomplete_utf8_tail,
+    NO_IDX, OVERSIZED_LINE_BYTES, Record64, SessionCatalog, SessionCatalogEntry, SessionIndex,
+    TreeWindowItem, build_index, cache_path_for_session, catalog_cache_path,
+    default_session_dir_for_cwd as idx_default_session_dir, format::ETYPE_CUSTOM,
+    is_chat_visible_record, list_all_sessions, list_local_sessions, local_uncached_bytes,
+    session_cwd_matches, trim_incomplete_utf8_tail,
 };
 use metis_tui_protocol::{
     BodyPartRequestPayload, BodyPartResultPayload, BodyRef, DEFAULT_MAX_PAGE_BYTES,
@@ -17,12 +19,15 @@ use metis_tui_protocol::{
     TreeChildrenResultPayload,
 };
 use metis_tui_tty::writer::EnvLookup;
+use metis_tui_widgets::{ResumeScope, ResumeSessionItem};
 use serde_json::{Value, json};
 
 pub const ENV_METIS_ZERO_NODE: &str = "METIS_ZERO_NODE";
 pub const ENV_METIS_HIBERNATE_IDLE_MS: &str = "METIS_HIBERNATE_IDLE_MS";
 pub const ENV_METIS_DIRECT_TREE: &str = "METIS_DIRECT_TREE";
+pub const ENV_METIS_DIRECT_SESSION_LIST: &str = "METIS_DIRECT_SESSION_LIST";
 pub const IDX_BUILD_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+pub const SYNC_RESUME_UNCACHED_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 
 const INITIAL_TAIL_CHUNK_BYTES: u64 = 64 * 1024;
 const INITIAL_ZERO_NODE_MAX_ITEMS: usize = 12;
@@ -58,15 +63,26 @@ pub fn zero_node_enabled(env: &impl EnvLookup) -> bool {
 pub fn should_start_dormant(mode: ZeroNodeMode, plan: &LocalSessionPlan) -> bool {
     match mode {
         ZeroNodeMode::Off => false,
-        ZeroNodeMode::Default => matches!(plan, LocalSessionPlan::ExistingFile(_)),
-        ZeroNodeMode::Force => {
-            matches!(plan, LocalSessionPlan::ExistingFile(_) | LocalSessionPlan::Empty { persisted: true })
-        }
+        ZeroNodeMode::Default => matches!(
+            plan,
+            LocalSessionPlan::ExistingFile(_) | LocalSessionPlan::ResumePicker { .. }
+        ),
+        ZeroNodeMode::Force => matches!(
+            plan,
+            LocalSessionPlan::ExistingFile(_)
+                | LocalSessionPlan::Empty { persisted: true }
+                | LocalSessionPlan::ResumePicker { .. }
+        ),
     }
 }
 
 pub fn direct_tree_enabled(env: &impl EnvLookup) -> bool {
     !env.get(ENV_METIS_DIRECT_TREE)
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+}
+
+pub fn direct_session_list_enabled(env: &impl EnvLookup) -> bool {
+    !env.get(ENV_METIS_DIRECT_SESSION_LIST)
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
 }
 
@@ -87,6 +103,7 @@ pub enum LocalSessionPlan {
     EagerHost,
     Empty { persisted: bool },
     ExistingFile(PathBuf),
+    ResumePicker { custom_session_dir: Option<PathBuf> },
 }
 
 pub fn resolve_session_plan(
@@ -97,6 +114,7 @@ pub fn resolve_session_plan(
     let mut session_arg: Option<String> = None;
     let mut session_dir_arg: Option<PathBuf> = None;
     let mut continue_recent = false;
+    let mut resume_requested = false;
     let mut i = 0usize;
 
     while i < passthrough_args.len() {
@@ -110,8 +128,12 @@ pub fn resolve_session_plan(
             break;
         }
         match tok {
-            "--no-session" | "-r" | "--resume" | "--fork" | "--session-id" => {
+            "--no-session" | "--fork" | "--session-id" | "-n" | "--name" | "--cwd" => {
                 return LocalSessionPlan::EagerHost;
+            }
+            "-r" | "--resume" => {
+                resume_requested = true;
+                i += 1;
             }
             "-c" | "--continue" => {
                 continue_recent = true;
@@ -141,7 +163,9 @@ pub fn resolve_session_plan(
             }
             t if t.starts_with("--resume=")
                 || t.starts_with("--fork=")
-                || t.starts_with("--session-id=") =>
+                || t.starts_with("--session-id=")
+                || t.starts_with("--name=")
+                || t.starts_with("--cwd=") =>
             {
                 return LocalSessionPlan::EagerHost;
             }
@@ -153,6 +177,18 @@ pub fn resolve_session_plan(
             }
             _ => return LocalSessionPlan::EagerHost,
         }
+    }
+
+    if resume_requested {
+        if session_arg.is_some() || continue_recent {
+            return LocalSessionPlan::EagerHost;
+        }
+        if resolve_agent_dir_with_args(passthrough_args, env).is_none() {
+            return LocalSessionPlan::EagerHost;
+        }
+        let custom_session_dir = session_dir_arg
+            .or_else(|| resolve_effective_custom_session_dir(passthrough_args, env));
+        return LocalSessionPlan::ResumePicker { custom_session_dir };
     }
 
     if let Some(raw) = session_arg {
@@ -168,7 +204,9 @@ pub fn resolve_session_plan(
         return LocalSessionPlan::EagerHost;
     }
     if continue_recent {
-        let dir = session_dir_arg.or_else(|| default_session_dir_for_cwd(cwd, passthrough_args, env));
+        let dir = session_dir_arg
+            .or_else(|| resolve_effective_custom_session_dir(passthrough_args, env))
+            .or_else(|| default_session_dir_for_cwd(cwd, passthrough_args, env));
         if let Some(dir) = dir
             && let Some(latest) = find_latest_jsonl(&dir)
         {
@@ -310,13 +348,7 @@ fn default_session_dir_for_cwd(
     env: &impl EnvLookup,
 ) -> Option<PathBuf> {
     let agent_dir = resolve_agent_dir_with_args(passthrough_args, env)?;
-    let cwd_str = cwd.to_string_lossy();
-    let trimmed = cwd_str.trim_start_matches(['/', '\\']);
-    let safe: String = trimmed
-        .chars()
-        .map(|c| if matches!(c, '/' | '\\' | ':') { '-' } else { c })
-        .collect();
-    Some(agent_dir.join("sessions").join(format!("--{safe}--")))
+    Some(idx_default_session_dir(&agent_dir, cwd))
 }
 
 pub fn resolve_session_file_by_id(
@@ -400,7 +432,7 @@ pub fn build_wake_passthrough_args(
                 out.push(original[i].clone());
                 i += 1;
             }
-            Some("-c") | Some("--continue") => {
+            Some("-c") | Some("--continue") | Some("-r") | Some("--resume") => {
                 i += 1;
             }
             _ => {
@@ -414,6 +446,180 @@ pub fn build_wake_passthrough_args(
         out.push(path.as_os_str().to_os_string());
     }
     out
+}
+
+fn expand_tilde_path(raw: &str, env: &impl EnvLookup) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~"
+        && let Some(home) = env.get("HOME").or_else(|| env.get("USERPROFILE"))
+    {
+        return PathBuf::from(home);
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\"))
+        && let Some(home) = env.get("HOME").or_else(|| env.get("USERPROFILE"))
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(trimmed)
+}
+
+pub fn resolve_effective_custom_session_dir(
+    passthrough_args: &[OsString],
+    env: &impl EnvLookup,
+) -> Option<PathBuf> {
+    if let Some(cli) = resolve_session_dir_from_args(passthrough_args) {
+        return Some(expand_tilde_path(&cli.to_string_lossy(), env));
+    }
+    if let Some(env_dir) = env
+        .get("PI_CODING_AGENT_SESSION_DIR")
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(expand_tilde_path(&env_dir, env));
+    }
+    let agent_dir = resolve_agent_dir_with_args(passthrough_args, env)?;
+    let raw = fs::read_to_string(agent_dir.join("settings.json")).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let configured = val
+        .get("sessionDir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(expand_tilde_path(configured, env))
+}
+
+fn first_line_preview(text: &str, max_chars: usize) -> String {
+    let line = text
+        .trim()
+        .split(['\n', '\r'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if line.chars().count() <= max_chars {
+        return line.to_string();
+    }
+    let prefix: String = line.chars().take(max_chars.saturating_sub(1).max(1)).collect();
+    format!("{prefix}…")
+}
+
+pub fn catalog_entry_to_resume_item(
+    entry: &SessionCatalogEntry,
+    resolved_cwd: &Path,
+    preview_max_chars: usize,
+    use_path_as_id: bool,
+) -> ResumeSessionItem {
+    let preview_line = first_line_preview(&entry.first_message, preview_max_chars);
+    let preview = if preview_line.is_empty() {
+        entry.id.clone()
+    } else {
+        preview_line
+    };
+    let path_str = entry.path.to_string_lossy().to_string();
+    let is_local = entry.cwd.is_empty() || session_cwd_matches(&entry.cwd, resolved_cwd);
+    ResumeSessionItem {
+        session_id: if use_path_as_id {
+            path_str.clone()
+        } else {
+            entry.id.clone()
+        },
+        name: entry.name.clone(),
+        cwd: entry.cwd.clone(),
+        path: path_str,
+        updated_at_ms: entry.modified_ms.max(0) as u64,
+        message_count: entry.message_count,
+        preview,
+        is_local,
+        parent_session_path: entry.parent_session_path.clone(),
+    }
+}
+
+pub fn local_resume_uncached_bytes(
+    agent_dir: &Path,
+    cwd: &Path,
+    custom_session_dir: Option<&Path>,
+) -> u64 {
+    local_uncached_bytes(agent_dir, cwd, custom_session_dir)
+}
+
+pub fn list_resume_items(
+    agent_dir: &Path,
+    cwd: &Path,
+    custom_session_dir: Option<&Path>,
+    scope: ResumeScope,
+    threads: usize,
+    use_path_as_id: bool,
+) -> Vec<ResumeSessionItem> {
+    let preview_len = if use_path_as_id { 72 } else { 120 };
+    let res = match scope {
+        ResumeScope::Local => list_local_sessions(agent_dir, cwd, custom_session_dir, threads),
+        ResumeScope::Global => list_all_sessions(agent_dir, custom_session_dir, threads),
+    };
+    res.entries
+        .iter()
+        .map(|e| catalog_entry_to_resume_item(e, cwd, preview_len, use_path_as_id))
+        .collect()
+}
+
+pub fn delete_session_file_local(session_path: &Path, agent_dir: Option<&Path>) -> io::Result<()> {
+    let path_str = session_path.to_string_lossy();
+    let mut cmd = std::process::Command::new("trash");
+    if path_str.starts_with('-') {
+        cmd.arg("--");
+    }
+    cmd.arg(session_path);
+    let trashed = cmd
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !trashed && session_path.exists() {
+        fs::remove_file(session_path)?;
+    }
+    if let Some(ad) = agent_dir {
+        let cache_path = catalog_cache_path(ad);
+        let mut catalog = SessionCatalog::load(&cache_path);
+        if catalog.remove_path(session_path) {
+            let _ = catalog.save(&cache_path);
+        }
+    }
+    Ok(())
+}
+
+pub fn build_session_list_response_json(
+    scope: &str,
+    items: &[ResumeSessionItem],
+    current_session_path: Option<&Path>,
+) -> Value {
+    let sessions: Vec<Value> = items
+        .iter()
+        .map(|s| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("sessionId".into(), json!(s.session_id));
+            obj.insert("id".into(), json!(s.session_id));
+            obj.insert("path".into(), json!(s.path));
+            obj.insert("cwd".into(), json!(s.cwd));
+            if let Some(name) = &s.name {
+                obj.insert("name".into(), json!(name));
+            }
+            if let Some(parent) = &s.parent_session_path {
+                obj.insert("parentSessionPath".into(), json!(parent));
+            }
+            obj.insert("updatedAtMs".into(), json!(s.updated_at_ms));
+            obj.insert("messageCount".into(), json!(s.message_count));
+            obj.insert("preview".into(), json!(s.preview));
+            obj.insert("isLocal".into(), json!(s.is_local));
+            Value::Object(obj)
+        })
+        .collect();
+    let mut out = serde_json::Map::new();
+    out.insert("scope".into(), json!(scope));
+    out.insert("sessions".into(), Value::Array(sessions));
+    out.insert("total".into(), json!(items.len()));
+    out.insert("hasMore".into(), json!(false));
+    if let Some(cur) = current_session_path {
+        out.insert("currentSessionPath".into(), json!(cur.to_string_lossy()));
+    }
+    out.insert("capabilities".into(), json!({ "rename": true, "delete": true }));
+    Value::Object(out)
 }
 
 fn apply_cli_chrome_overrides(args: &[OsString], out: &mut LocalChromeDefaults) {
@@ -1670,6 +1876,33 @@ mod tests {
         assert_eq!(empty_plan, LocalSessionPlan::Empty { persisted: true });
         assert!(!should_start_dormant(zero_node_mode(&default_env), &empty_plan));
         assert!(should_start_dormant(zero_node_mode(&force_env), &empty_plan));
+
+        let resume_env = MapEnv(HashMap::from([("PI_CODING_AGENT_DIR".into(), dir.display().to_string())]));
+        let resume_plan = resolve_session_plan(&[OsString::from("-r")], &dir, &resume_env);
+        assert_eq!(resume_plan, LocalSessionPlan::ResumePicker { custom_session_dir: None });
+        assert!(should_start_dormant(zero_node_mode(&resume_env), &resume_plan));
+        assert!(!should_start_dormant(zero_node_mode(&off_env), &resume_plan));
+
+        let resume_conflict = resolve_session_plan(
+            &[OsString::from("-r"), OsString::from("--name"), OsString::from("foo")],
+            &dir,
+            &resume_env,
+        );
+        assert_eq!(resume_conflict, LocalSessionPlan::EagerHost);
+
+        let wake = build_wake_passthrough_args(
+            &[OsString::from("-r"), OsString::from("--model"), OsString::from("m1")],
+            Some(Path::new("/tmp/chosen.jsonl")),
+        );
+        assert_eq!(
+            wake,
+            vec![
+                OsString::from("--model"),
+                OsString::from("m1"),
+                OsString::from("--session"),
+                OsString::from("/tmp/chosen.jsonl"),
+            ]
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

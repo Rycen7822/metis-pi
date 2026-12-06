@@ -25,8 +25,8 @@ use metis_tui_tty::writer::{EnvLookup, ProcessEnv};
 use metis_tui_tty::{SessionOptions, TtySession};
 use metis_tui_visual::{ClipboardEnv, ClipboardError, ClipboardSession, parse_csi_16t_response};
 use metis_tui_widgets::{
-    SearchDaemonClient, ServeIpcClient, ServiceOutcome, WakeCallback, shared_search_daemon_endpoint,
-    shared_serve_ipc_endpoint,
+    ResumeScope, ResumeSessionItem, SearchDaemonClient, ServeIpcClient, ServiceOutcome,
+    WakeCallback, shared_search_daemon_endpoint, shared_serve_ipc_endpoint,
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -38,12 +38,16 @@ use crate::cli::{ENV_METIS_RELEASE, PairedCommand, exit_dump_enabled};
 use crate::input_bridge::extract_plain_char;
 use crate::ipc::{IpcClient, IpcEndpoint, IpcEvent};
 use crate::local_session::{
-    IDX_BUILD_THRESHOLD_BYTES, LocalSessionPlan, LocalSessionReader, build_wake_passthrough_args,
-    default_index_threads, direct_tree_enabled, has_no_session_flag, hibernate_idle_duration,
-    idx_cache_path_for, read_local_chrome_defaults, resolve_session_file_by_id,
-    resolve_session_plan, should_start_dormant, try_direct_tree_children, zero_node_mode,
+    IDX_BUILD_THRESHOLD_BYTES, LocalSessionBootstrap, LocalSessionPlan, LocalSessionReader,
+    SYNC_RESUME_UNCACHED_THRESHOLD_BYTES, build_session_list_response_json,
+    build_wake_passthrough_args, default_index_threads, delete_session_file_local,
+    direct_session_list_enabled, direct_tree_enabled, has_no_session_flag,
+    hibernate_idle_duration, idx_cache_path_for, list_resume_items, local_resume_uncached_bytes,
+    read_local_chrome_defaults, resolve_agent_dir_with_args, resolve_effective_custom_session_dir,
+    resolve_session_file_by_id, resolve_session_plan, should_start_dormant,
+    try_direct_tree_children, zero_node_mode,
 };
-use crate::modals::FocusTarget;
+use crate::modals::{BootDecisionModal, FocusTarget};
 use crate::store::{ConnectionState, WorkingState};
 
 use super::{
@@ -293,6 +297,16 @@ fn resolve_search_daemon_endpoint(env: &impl EnvLookup) -> Option<String> {
 
 type WakeJoinHandle = tokio::task::JoinHandle<Result<(BackendSupervisor, IpcClient), BackendError>>;
 
+enum LocalCatalogReply {
+    BootLocal(Vec<ResumeSessionItem>),
+    BootAll(Vec<ResumeSessionItem>),
+    SelectorList {
+        req_id: String,
+        scope: ResumeScope,
+        items: Vec<ResumeSessionItem>,
+    },
+}
+
 struct TuiRuntime<'a, E: EnvLookup> {
     state: AppState,
     supervisor: Option<BackendSupervisor>,
@@ -301,6 +315,8 @@ struct TuiRuntime<'a, E: EnvLookup> {
     passthrough_args: Vec<OsString>,
     release: String,
     launch_cwd: PathBuf,
+    agent_dir: Option<PathBuf>,
+    custom_session_dir: Option<PathBuf>,
     local_reader: Option<LocalSessionReader>,
     known_session_id: Option<String>,
     known_session_path: Option<PathBuf>,
@@ -308,6 +324,10 @@ struct TuiRuntime<'a, E: EnvLookup> {
     known_leaf_id: Option<String>,
     session_persisted: bool,
     direct_tree: bool,
+    direct_session_list: bool,
+    boot_all_inflight: bool,
+    idx_build_rx: Option<tokio::sync::oneshot::Receiver<PathBuf>>,
+    catalog_tx: mpsc::UnboundedSender<LocalCatalogReply>,
     wake_task: Option<WakeJoinHandle>,
     pending_wake_envelopes: VecDeque<WireEnvelope>,
     awaiting_post_wake_history: bool,
@@ -343,6 +363,65 @@ fn is_ignorable_while_dormant(msg: &Message) -> bool {
         msg,
         Message::CompletionQuery(_) | Message::OpCancel(_) | Message::Credit(_) | Message::Ack(_)
     )
+}
+
+fn apply_local_bootstrap_to_state(state: &mut AppState, boot: &LocalSessionBootstrap) {
+    if let Some(session_cwd) = &boot.cwd {
+        state.cwd_path = PathBuf::from(session_cwd);
+        state.cwd_display = session_cwd.clone();
+        state.store.set_cwd(session_cwd, None);
+    }
+    state
+        .store
+        .set_model_info(boot.provider.clone(), boot.model_id.clone(), None, false);
+    state.store.set_thinking_level(boot.thinking_level.clone());
+    state.store.set_session_name(boot.session_name.clone());
+    if let Some(win) = boot.context_window {
+        let pct = boot
+            .context_tokens
+            .map(|tok| ((tok as f64) / (win.max(1) as f64)) * 100.0);
+        state.store.set_context_usage(boot.context_tokens, win, pct);
+    }
+    let _ = state
+        .store
+        .doc
+        .apply_history_page(None, boot.initial_page.clone());
+    state.store.connection = ConnectionState::Dormant { hibernated: false };
+}
+
+fn spawn_boot_catalog_task(
+    tx: mpsc::UnboundedSender<LocalCatalogReply>,
+    agent_dir: PathBuf,
+    cwd: PathBuf,
+    custom_dir: Option<PathBuf>,
+    fetch_local: bool,
+    fetch_all: bool,
+) {
+    let threads = default_index_threads();
+    tokio::task::spawn_blocking(move || {
+        if fetch_local {
+            let items = list_resume_items(
+                &agent_dir,
+                &cwd,
+                custom_dir.as_deref(),
+                ResumeScope::Local,
+                threads,
+                true,
+            );
+            let _ = tx.send(LocalCatalogReply::BootLocal(items));
+        }
+        if fetch_all {
+            let items = list_resume_items(
+                &agent_dir,
+                &cwd,
+                custom_dir.as_deref(),
+                ResumeScope::Global,
+                threads,
+                true,
+            );
+            let _ = tx.send(LocalCatalogReply::BootAll(items));
+        }
+    });
 }
 
 impl<E: EnvLookup> TuiRuntime<'_, E> {
@@ -641,11 +720,72 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         Ok(())
     }
 
+    fn apply_local_session_bootstrap(&mut self, boot: LocalSessionBootstrap) {
+        apply_local_bootstrap_to_state(&mut self.state, &boot);
+        if boot.needs_background_idx_build
+            && let Some(ip) = boot.idx_path.clone()
+        {
+            self.spawn_background_idx_build(boot.session_path.clone(), ip);
+        }
+        self.known_session_id = Some(boot.session_id);
+        self.known_session_path = Some(boot.session_path);
+        self.known_idx_path = boot.idx_path;
+        self.known_leaf_id = boot.leaf_id;
+        self.local_reader = Some(boot.reader);
+        self.session_persisted = true;
+        self.state.mark_full_dirty();
+        self.tty.pacer_mut().request_immediate(Instant::now());
+    }
+
+    fn spawn_background_idx_build(&mut self, jsonl_p: PathBuf, idx_p: PathBuf) {
+        let (tx, rx) = tokio::sync::oneshot::channel::<PathBuf>();
+        let threads = default_index_threads();
+        tokio::task::spawn_blocking(move || {
+            if metis_session_idx::build_index(&jsonl_p, &idx_p, threads).is_ok() {
+                let _ = tx.send(idx_p);
+            }
+        });
+        self.idx_build_rx = Some(rx);
+    }
+
+    fn spawn_direct_session_list(&self, req_id: String, scope: ResumeScope) -> bool {
+        if !self.direct_session_list {
+            return false;
+        }
+        let Some(agent_dir) = self.agent_dir.clone() else {
+            return false;
+        };
+        let cwd = self.state.cwd_path.clone();
+        let custom_dir = self.custom_session_dir.clone();
+        let tx = self.catalog_tx.clone();
+        let threads = default_index_threads();
+        tokio::task::spawn_blocking(move || {
+            let items = list_resume_items(&agent_dir, &cwd, custom_dir.as_deref(), scope, threads, false);
+            let _ = tx.send(LocalCatalogReply::SelectorList {
+                req_id,
+                scope,
+                items,
+            });
+        });
+        true
+    }
+
     fn execute_commands(&mut self, cmds: Vec<AppCommand>) -> io::Result<()> {
         let mut queue: VecDeque<AppCommand> = cmds.into();
         while let Some(cmd) = queue.pop_front() {
             match cmd {
                 AppCommand::SendEnvelope(env_msg) => {
+                    if let Message::SessionList(req) = &env_msg.message
+                        && let Some(req_id) = env_msg.id.clone()
+                    {
+                        let scope = match req.params.get("scope").and_then(|v| v.as_str()) {
+                            Some("global" | "all") => ResumeScope::Global,
+                            _ => ResumeScope::Local,
+                        };
+                        if self.spawn_direct_session_list(req_id, scope) {
+                            continue;
+                        }
+                    }
                     if let Some(ipc) = &self.ipc {
                         if self.direct_tree
                             && let Message::TreeChildren(req) = &env_msg.message
@@ -719,6 +859,44 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                             queue.extend(self.state.handle_host_envelope(resp));
                             continue;
                         }
+                        if let Message::SessionSwitch(req) = &env_msg.message
+                            && let Some(path_str) = req
+                                .params
+                                .get("sessionPath")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                        {
+                            let target_path = PathBuf::from(path_str);
+                            if target_path.is_file()
+                                && let Ok(boot) = LocalSessionReader::open(
+                                    target_path.clone(),
+                                    &self.passthrough_args,
+                                    self.env,
+                                )
+                            {
+                                let cwd_ok = boot
+                                    .cwd
+                                    .as_deref()
+                                    .is_none_or(|c| c.is_empty() || std::path::Path::new(c).is_dir());
+                                if cwd_ok {
+                                    self.apply_local_session_bootstrap(boot);
+                                    if let Some(req_id) = env_msg.id.clone() {
+                                        let resp = WireEnvelope::control(
+                                            Some(req_id.clone()),
+                                            None,
+                                            Message::Response(ResponsePayload {
+                                                request_id: req_id,
+                                                ok: true,
+                                                result: Some(serde_json::json!({ "ok": true })),
+                                                error: None,
+                                            }),
+                                        );
+                                        queue.extend(self.state.handle_host_envelope(resp));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
                         if is_ignorable_while_dormant(&env_msg.message) {
                             continue;
                         }
@@ -727,6 +905,64 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                     } else if !is_ignorable_while_dormant(&env_msg.message) {
                         self.pending_wake_envelopes.push_back(*env_msg);
                     }
+                }
+                AppCommand::LocalBootResumeSelect {
+                    session_path,
+                    session_cwd,
+                } => {
+                    let cwd_missing = session_cwd
+                        .as_deref()
+                        .is_some_and(|c| !c.is_empty() && !std::path::Path::new(c).is_dir());
+                    if !cwd_missing
+                        && let Ok(boot) = LocalSessionReader::open(
+                            session_path.clone(),
+                            &self.passthrough_args,
+                            self.env,
+                        )
+                    {
+                        self.apply_local_session_bootstrap(boot);
+                        continue;
+                    }
+                    self.known_session_path = Some(session_path);
+                    self.begin_lazy_wake();
+                }
+                AppCommand::LocalBootResumeScope { scope } => {
+                    if let Some(agent_dir) = self.agent_dir.clone() {
+                        match scope {
+                            ResumeScope::Global if !self.boot_all_inflight => {
+                                self.boot_all_inflight = true;
+                                spawn_boot_catalog_task(
+                                    self.catalog_tx.clone(),
+                                    agent_dir,
+                                    self.launch_cwd.clone(),
+                                    self.custom_session_dir.clone(),
+                                    false,
+                                    true,
+                                );
+                            }
+                            ResumeScope::Local => {
+                                spawn_boot_catalog_task(
+                                    self.catalog_tx.clone(),
+                                    agent_dir,
+                                    self.launch_cwd.clone(),
+                                    self.custom_session_dir.clone(),
+                                    true,
+                                    false,
+                                );
+                            }
+                            ResumeScope::Global => {}
+                        }
+                    }
+                }
+                AppCommand::LocalBootResumeDelete { session_path } => {
+                    let agent_dir = self.agent_dir.clone();
+                    if let Err(err) = delete_session_file_local(&session_path, agent_dir.as_deref()) {
+                        self.state
+                            .store
+                            .push_notification(NotifyLevel::Error, format!("Failed to delete session: {err}"));
+                    }
+                    self.state.mark_full_dirty();
+                    self.tty.pacer_mut().request_immediate(Instant::now());
                 }
                 AppCommand::Hibernate => {
                     self.hibernate_requested = true;
@@ -847,8 +1083,11 @@ pub async fn run_tui(
 
     let zn_mode = zero_node_mode(&env);
     let direct_tree = direct_tree_enabled(&env);
+    let direct_session_list = direct_session_list_enabled(&env);
     let hibernate_idle_after = hibernate_idle_duration(&env);
     let session_plan = resolve_session_plan(&passthrough_args, &cwd, &env);
+    let resolved_agent_dir = resolve_agent_dir_with_args(&passthrough_args, &env);
+    let custom_session_dir = resolve_effective_custom_session_dir(&passthrough_args, &env);
 
     let mut known_session_id: Option<String> = None;
     let mut known_session_path: Option<PathBuf> = match &session_plan {
@@ -914,37 +1153,59 @@ pub async fn run_tui(
     state.apply_appearance(appearance_cfg, theme, color_cap);
     state.store.doc.set_kitty_graphics(detect_kitty_graphics(&env));
     state.search_daemon_enabled = services.has_search();
-    if passthrough_args.iter().any(|a| {
-        let s = a.to_string_lossy();
-        s == "-r" || s == "--resume"
-    }) {
+    let (catalog_tx, mut catalog_rx) = mpsc::unbounded_channel::<LocalCatalogReply>();
+    let mut boot_all_inflight = false;
+    let is_local_boot_resume = start_dormant && matches!(session_plan, LocalSessionPlan::ResumePicker { .. });
+    if !is_local_boot_resume
+        && passthrough_args.iter().any(|a| {
+            let s = a.to_string_lossy();
+            s == "-r" || s == "--resume"
+        })
+    {
         state.store.boot_resume_loading = true;
     }
     services.request_git(cwd.clone());
 
     if start_dormant {
         match &session_plan {
+            LocalSessionPlan::ResumePicker {
+                custom_session_dir: picker_dir,
+            } => {
+                let defaults = read_local_chrome_defaults(&passthrough_args, &env);
+                state
+                    .store
+                    .set_model_info(defaults.provider, defaults.model_id, None, false);
+                state.store.set_thinking_level(defaults.thinking_level);
+                state.store.connection = ConnectionState::Dormant { hibernated: false };
+                if let Some(ad) = resolved_agent_dir.clone() {
+                    let threads = default_index_threads();
+                    let uncached = local_resume_uncached_bytes(&ad, &cwd, picker_dir.as_deref());
+                    let sync_local = uncached <= SYNC_RESUME_UNCACHED_THRESHOLD_BYTES;
+                    let initial_items = if sync_local {
+                        list_resume_items(&ad, &cwd, picker_dir.as_deref(), ResumeScope::Local, threads, true)
+                    } else {
+                        Vec::new()
+                    };
+                    state.modals.boot = Some(BootDecisionModal::local_resume(
+                        cwd.display().to_string(),
+                        initial_items,
+                        !sync_local,
+                    ));
+                    boot_all_inflight = true;
+                    spawn_boot_catalog_task(
+                        catalog_tx.clone(),
+                        ad,
+                        cwd.clone(),
+                        picker_dir.clone(),
+                        !sync_local,
+                        true,
+                    );
+                }
+            }
             LocalSessionPlan::ExistingFile(path) => {
                 match LocalSessionReader::open(path.clone(), &passthrough_args, &env) {
                     Ok(boot) => {
-                        if let Some(session_cwd) = boot.cwd {
-                            state.cwd_path = PathBuf::from(&session_cwd);
-                            state.cwd_display = session_cwd.clone();
-                            state.store.set_cwd(&session_cwd, None);
-                        }
-                        state
-                            .store
-                            .set_model_info(boot.provider, boot.model_id, None, false);
-                        state.store.set_thinking_level(boot.thinking_level);
-                        state.store.set_session_name(boot.session_name);
-                        if let Some(win) = boot.context_window {
-                            let pct = boot
-                                .context_tokens
-                                .map(|tok| ((tok as f64) / (win.max(1) as f64)) * 100.0);
-                            state.store.set_context_usage(boot.context_tokens, win, pct);
-                        }
-                        let _ = state.store.doc.apply_history_page(None, boot.initial_page);
-                        state.store.connection = ConnectionState::Dormant { hibernated: false };
+                        apply_local_bootstrap_to_state(&mut state, &boot);
                         if boot.needs_background_idx_build
                             && let Some(ip) = boot.idx_path.clone()
                         {
@@ -1009,7 +1270,7 @@ pub async fn run_tui(
         let _ = highlight_tx.send(());
     });
 
-    let mut idx_build_rx = bg_idx_build_target.map(|(jsonl_p, idx_p)| {
+    let idx_build_rx = bg_idx_build_target.map(|(jsonl_p, idx_p)| {
         let (tx, rx) = tokio::sync::oneshot::channel::<PathBuf>();
         let threads = default_index_threads();
         tokio::task::spawn_blocking(move || {
@@ -1029,6 +1290,8 @@ pub async fn run_tui(
         passthrough_args,
         release,
         launch_cwd: cwd,
+        agent_dir: resolved_agent_dir,
+        custom_session_dir,
         local_reader,
         known_session_id,
         known_session_path,
@@ -1036,6 +1299,10 @@ pub async fn run_tui(
         known_leaf_id,
         session_persisted,
         direct_tree,
+        direct_session_list,
+        boot_all_inflight,
+        idx_build_rx,
+        catalog_tx,
         wake_task: None,
         pending_wake_envelopes: VecDeque::new(),
         awaiting_post_wake_history: false,
@@ -1199,13 +1466,71 @@ pub async fn run_tui(
                     rt.tty.pacer_mut().schedule(Instant::now());
                 }
             },
+            Some(reply) = catalog_rx.recv() => {
+                match reply {
+                    LocalCatalogReply::BootLocal(items) => {
+                        if let Some(modal) = &mut rt.state.modals.boot
+                            && modal.local_native
+                            && let Some(resume) = &mut modal.resume
+                        {
+                            resume.append_sessions(items);
+                            resume.local_loaded = true;
+                            if resume.scope == ResumeScope::Local {
+                                resume.loading = false;
+                            }
+                            rt.state.mark_full_dirty();
+                            rt.tty.pacer_mut().request_immediate(Instant::now());
+                        }
+                    }
+                    LocalCatalogReply::BootAll(items) => {
+                        rt.boot_all_inflight = false;
+                        if let Some(modal) = &mut rt.state.modals.boot
+                            && modal.local_native
+                            && let Some(resume) = &mut modal.resume
+                        {
+                            resume.append_sessions(items);
+                            resume.global_loaded = true;
+                            if resume.scope == ResumeScope::Global {
+                                resume.loading = false;
+                            }
+                            rt.state.mark_full_dirty();
+                            rt.tty.pacer_mut().request_immediate(Instant::now());
+                        }
+                    }
+                    LocalCatalogReply::SelectorList { req_id, scope, items } => {
+                        let scope_str = match scope {
+                            ResumeScope::Local => "local",
+                            ResumeScope::Global => "global",
+                        };
+                        let payload = build_session_list_response_json(
+                            scope_str,
+                            &items,
+                            rt.known_session_path.as_deref(),
+                        );
+                        let resp = WireEnvelope::control(
+                            Some(req_id.clone()),
+                            None,
+                            Message::Response(ResponsePayload {
+                                request_id: req_id,
+                                ok: true,
+                                result: Some(payload),
+                                error: None,
+                            }),
+                        );
+                        let cmds = rt.state.handle_host_envelope(resp);
+                        rt.execute_commands(cmds)?;
+                        rt.state.mark_full_dirty();
+                        rt.tty.pacer_mut().request_immediate(Instant::now());
+                    }
+                }
+            },
             idx_res = async {
-                match &mut idx_build_rx {
+                match &mut rt.idx_build_rx {
                     Some(rx) => rx.await.ok(),
                     None => std::future::pending().await,
                 }
             } => {
-                idx_build_rx = None;
+                rt.idx_build_rx = None;
                 if let Some(built_path) = idx_res {
                     rt.known_idx_path = Some(built_path.clone());
                     if let Some(reader) = &mut rt.local_reader {
