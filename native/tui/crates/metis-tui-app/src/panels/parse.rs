@@ -7,7 +7,7 @@ use metis_tui_widgets::{
     CustomProvidersState, GoalGateView,
     GoalJudgeViewer, GoalPopup, GoalSnapshot, GoalStatus, GoalWaitBarrier, JudgeTurnView,
     McpServerItem, McpServerStatus, QuestionData, QuestionMode, QuestionOption, QuestionParams,
-    SubagentSummary, SubagentViewer, SubagentViewerTab,
+    SubagentSummary, SubagentViewer, SubagentViewerTab, UsagePanelState,
 };
 use serde_json::Value;
 
@@ -729,6 +729,10 @@ pub(super) fn parse_custom_providers_state(v: &Value, fallback_title: &str) -> C
         }
     }
     state
+}
+
+pub(super) fn parse_usage_state(v: &Value) -> UsagePanelState {
+    serde_json::from_value(v.clone()).unwrap_or_default()
 }
 
 pub(super) fn plain_styled_row(line: &str, theme: &Theme) -> StyledRow {

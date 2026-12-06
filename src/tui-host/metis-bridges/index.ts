@@ -127,3 +127,9 @@ export {
 	CustomProvidersBridge,
 	type CustomProvidersController,
 } from "./custom-providers.ts";
+export {
+	USAGE_BRIDGE_ID,
+	USAGE_VIEW_ID,
+	UsageBridge,
+	type UsageBridgeController,
+} from "./usage.ts";

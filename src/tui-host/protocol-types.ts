@@ -47,7 +47,7 @@ export type DecisionKind = (typeof KNOWN_DECISION_KINDS)[number] | (string & {})
 export const KNOWN_BLOCKED_KINDS = ["permission", "question", "login", "input"] as const;
 export type BlockedKind = (typeof KNOWN_BLOCKED_KINDS)[number] | (string & {});
 
-export const KNOWN_NATIVE_VIEW_KINDS = ["btw", "agents", "goal", "bg_shell", "mcp", "custom_providers"] as const;
+export const KNOWN_NATIVE_VIEW_KINDS = ["btw", "agents", "goal", "bg_shell", "mcp", "custom_providers", "usage"] as const;
 export type NativeViewKind = (typeof KNOWN_NATIVE_VIEW_KINDS)[number] | (string & {});
 
 export const KNOWN_NOTIFY_LEVELS = ["info", "warning", "error"] as const;

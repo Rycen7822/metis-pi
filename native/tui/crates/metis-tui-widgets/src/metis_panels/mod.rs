@@ -5,6 +5,7 @@ mod custom_providers;
 mod goal;
 mod mcp;
 mod subagents;
+mod usage;
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -29,6 +30,7 @@ pub use subagents::{
     SUBAGENT_FRAME_MS, SubagentSummary, SubagentViewer, SubagentViewerAction, SubagentViewerTab,
     SubagentWidget, SubagentWidgetAction,
 };
+pub use usage::{UsageAction, UsagePanel, UsagePanelState};
 
 pub(super) fn rows_fingerprint(rows: &[StyledRow]) -> (usize, u64, u64) {
     let mut h1 = DefaultHasher::new();

@@ -14,7 +14,7 @@ use metis_tui_widgets::{
     CustomProvidersPanel, GoalAction, GoalJudgeAction, GoalJudgeViewer, GoalPopup, JudgeTurnView,
     KeyCode, KeyEvent, McpAction, McpPanel, MouseEvent, MouseKind, QuestionnaireModal,
     QuestionnaireOutcome, QuestionnaireResult, SKIP_TIMEOUT_MS, SelectorOutcome, SubagentViewer,
-    SubagentViewerAction, SubagentViewerTab, validate_question_params,
+    SubagentViewerAction, SubagentViewerTab, UsageAction, UsagePanel, validate_question_params,
 };
 use serde_json::{Map, Value, json};
 
@@ -26,7 +26,7 @@ use parse::{
     SubagentQuestionRef, apply_btw_state, apply_condense_values, apply_goal_patch,
     apply_subagent_viewer_patch, build_goal_or_judge_panel, parse_condense_form,
     parse_custom_providers_state, parse_judge_turns, parse_mcp_servers, parse_question_params,
-    parse_subagent_viewer, plain_styled_row,
+    parse_subagent_viewer, parse_usage_state, plain_styled_row,
 };
 pub use parse::{
     parse_bg_shell_lines, parse_bg_shells_json, parse_condense_progress,
@@ -59,6 +59,7 @@ pub enum ActiveMetisPanel {
     },
     Mcp(McpPanel),
     CustomProviders(Box<CustomProvidersPanel>),
+    Usage(Box<UsagePanel>),
     ExtCustom(ExtCustomOverlay),
     Generic(NativeOverlayView),
 }
@@ -91,6 +92,9 @@ impl MetisOverlayEntry {
             NativeViewKind::Mcp => ActiveMetisPanel::Mcp(McpPanel::new(parse_mcp_servers(&payload.state))),
             NativeViewKind::CustomProviders => ActiveMetisPanel::CustomProviders(Box::new(
                 CustomProvidersPanel::new(parse_custom_providers_state(&payload.state, &payload.title)),
+            )),
+            NativeViewKind::Usage => ActiveMetisPanel::Usage(Box::new(
+                UsagePanel::new(parse_usage_state(&payload.state)),
             )),
             NativeViewKind::Unknown(k)
                 if k.eq_ignore_ascii_case("pruner") || k.eq_ignore_ascii_case("condense") =>
@@ -170,6 +174,7 @@ impl MetisOverlayEntry {
                 let title = panel.state.title.clone();
                 panel.apply_state(parse_custom_providers_state(&patch.patch, &title));
             }
+            ActiveMetisPanel::Usage(panel) => panel.apply_state(parse_usage_state(&patch.patch)),
             ActiveMetisPanel::ExtCustom(ov) => ov.apply_patch(patch),
             ActiveMetisPanel::Generic(ov) => ov.apply_patch(patch),
         }
@@ -442,6 +447,9 @@ pub fn handle_metis_overlay_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCom
         ActiveMetisPanel::CustomProviders(panel) => apply_outcome(panel.handle_key(key), &mut keep, |act, k| {
             handle_custom_providers_action(app, generation, act, k, &mut cmds);
         }),
+        ActiveMetisPanel::Usage(panel) => apply_outcome(panel.handle_key(key), &mut keep, |act, k| {
+            handle_usage_action(app, generation, act, k, &mut cmds);
+        }),
         ActiveMetisPanel::ExtCustom(ov) => {
             if let Some(data) = encode_key_to_vt(key) {
                 cmds.push(build_action_cmd(
@@ -505,6 +513,9 @@ pub fn handle_metis_overlay_mouse(app: &mut AppState, event: MouseEvent) -> Vec<
         ActiveMetisPanel::CustomProviders(panel) => apply_outcome(panel.handle_mouse(event), &mut keep, |act, k| {
             handle_custom_providers_action(app, generation, act, k, &mut cmds);
         }),
+        ActiveMetisPanel::Usage(panel) => apply_outcome(panel.handle_mouse(event), &mut keep, |act, k| {
+            handle_usage_action(app, generation, act, k, &mut cmds);
+        }),
         ActiveMetisPanel::ExtCustom(ov) => {
             let kind = match event.kind {
                 MouseKind::Click => "click",
@@ -563,6 +574,12 @@ pub fn handle_metis_overlay_paste(app: &mut AppState, text: &str) -> Vec<AppComm
         }
         ActiveMetisPanel::CustomProviders(panel) => {
             panel.handle_paste(text);
+            None
+        }
+        ActiveMetisPanel::Usage(panel) => {
+            if let SelectorOutcome::Action(UsageAction::Send { kind, payload }) = panel.handle_paste(text) {
+                cmds.push(build_action_cmd(app, "usage", generation, &kind, payload));
+            }
             None
         }
         ActiveMetisPanel::ExtCustom(ov) => Some(ov.view_id.clone()),
@@ -973,6 +990,28 @@ fn handle_custom_providers_action(
         CustomProvidersAction::Close => {
             *keep = false;
             cmds.push(build_action_cmd(app, "custom_providers", generation, "close", json!({})));
+        }
+    }
+}
+
+fn handle_usage_action(
+    app: &mut AppState,
+    generation: u64,
+    action: UsageAction,
+    keep: &mut bool,
+    cmds: &mut Vec<AppCommand>,
+) {
+    match action {
+        UsageAction::Send { kind, payload } => {
+            cmds.push(build_action_cmd(app, "usage", generation, &kind, payload));
+        }
+        UsageAction::CopyText(text) => {
+            cmds.push(AppCommand::CopyToClipboard(text));
+            app.store.push_notification(NotifyLevel::Info, "Usage summary copied to clipboard");
+        }
+        UsageAction::Close => {
+            *keep = false;
+            cmds.push(build_action_cmd(app, "usage", generation, "close", json!({})));
         }
     }
 }

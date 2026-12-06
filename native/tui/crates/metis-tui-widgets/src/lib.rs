@@ -26,7 +26,8 @@ pub use metis_panels::{
     GoalAction, GoalControlKind, GoalGateView, GoalJudgeAction, GoalJudgeViewer, GoalPopup,
     GoalSnapshot, GoalStatus, GoalWaitBarrier, JudgeTurnView, MAX_JUDGE_VIEWER_LINES, McpAction,
     McpPanel, McpServerItem, McpServerStatus, SUBAGENT_FRAME_MS, SubagentSummary, SubagentViewer,
-    SubagentViewerAction, SubagentViewerTab, SubagentWidget, SubagentWidgetAction,
+    SubagentViewerAction, SubagentViewerTab, SubagentWidget, SubagentWidgetAction, UsageAction,
+    UsagePanel, UsagePanelState,
 };
 pub use native_services::{
     FileAutocompleteResult, SearchDaemonClient, SearchFileCandidate, ServeGitChangeStat,
