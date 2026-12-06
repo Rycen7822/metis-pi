@@ -440,7 +440,8 @@ fn request_resume_scope(app: &mut AppState, scope: ResumeScope, generation: u64)
 }
 
 pub fn open_resume_selector(app: &mut AppState) -> Vec<AppCommand> {
-    let selector = ResumeSelector::new(Vec::new()).with_mutations_enabled(false);
+    let mut selector = ResumeSelector::new(Vec::new()).with_capabilities(false, false);
+    selector.loading = true;
     let generation = selector.list_gen;
     app.modals.selector = Some(ActiveSelector::Resume(selector));
     request_resume_scope(app, ResumeScope::Local, generation)
@@ -746,8 +747,10 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
                     ResumeScope::Global => r.global_loaded,
                 };
                 if already_loaded {
+                    r.loading = false;
                     cmds.extend(cancel_pending_session_list(app, "resume_scope_changed"));
                 } else {
+                    r.loading = true;
                     cmds.extend(request_resume_scope(app, scope, r.list_gen));
                 }
             }
@@ -764,6 +767,9 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
                 ));
             }
             SelectorOutcome::Action(ResumeSelectorAction::Rename { session_id, name }) => {
+                if let Some(item) = r.sessions.iter_mut().find(|s| s.session_id == session_id) {
+                    item.name = if name.trim().is_empty() { None } else { Some(name.clone()) };
+                }
                 cmds.extend(send_control_op(
                     app,
                     "srename",
@@ -774,6 +780,7 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
                 ));
             }
             SelectorOutcome::Action(ResumeSelectorAction::Delete { session_id }) => {
+                r.sessions.retain(|s| s.session_id != session_id);
                 cmds.extend(send_control_op(
                     app,
                     "sdel",
@@ -977,10 +984,22 @@ pub fn handle_selector_mouse(app: &mut AppState, event: MouseEvent) -> Vec<AppCo
                 _ => {}
             }
         }
-        ActiveSelector::Resume(r) => match event.kind {
-            metis_tui_widgets::MouseKind::WheelUp => r.selected = r.selected.saturating_sub(3),
-            metis_tui_widgets::MouseKind::WheelDown => {
-                r.selected = r.selected.saturating_add(3);
+        ActiveSelector::Resume(r) => match r.handle_mouse(event) {
+            SelectorOutcome::Closed => {
+                keep = false;
+                cmds.extend(cancel_pending_session_list(app, "resume_closed"));
+            }
+            SelectorOutcome::Action(ResumeSelectorAction::Resume { session_id }) => {
+                keep = false;
+                cmds.extend(cancel_pending_session_list(app, "resume_selected"));
+                cmds.extend(send_control_op(
+                    app,
+                    "sswitch",
+                    Message::SessionSwitch(SessionOpPayload {
+                        params: json!({ "sessionId": session_id }),
+                    }),
+                    PendingControlOp::Notice("Switched session"),
+                ));
             }
             _ => {}
         },

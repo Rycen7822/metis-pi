@@ -207,6 +207,7 @@ export interface NativeHostServerOptions {
 interface PendingBootDecision {
 	requestId: string;
 	bootId: string;
+	kind: BootDecisionKind;
 	canonicalCwd: string;
 	allowedChoiceIds: ReadonlySet<string>;
 	resolve: (outcome: BootDecisionOutcome) => void;
@@ -457,6 +458,7 @@ export class NativeHostServer {
 			const entry: PendingBootDecision = {
 				requestId,
 				bootId: this.bootId,
+				kind: req.kind,
 				canonicalCwd,
 				allowedChoiceIds: new Set(req.options.map((opt) => opt.id)),
 				resolve,
@@ -507,7 +509,13 @@ export class NativeHostServer {
 			});
 			return;
 		}
-		if (!pending.allowedChoiceIds.has(reply.choiceId)) {
+		const resumeMetaAllowed =
+			pending.kind === "resume" &&
+			(reply.choiceId === "__scope__:local" ||
+				reply.choiceId === "__scope__:all" ||
+				(reply.choiceId.startsWith("__delete__:") &&
+					pending.allowedChoiceIds.has(reply.choiceId.slice("__delete__:".length))));
+		if (!pending.allowedChoiceIds.has(reply.choiceId) && !resumeMetaAllowed) {
 			pending.resolve({ accepted: false, cancelled: true, timedOut: false, reason: "invalid_choice" });
 			return;
 		}
@@ -683,9 +691,18 @@ export class NativeHostServer {
 				});
 			}
 		} catch (error) {
+			const code =
+				error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
+					? (error as { code: string }).code
+					: undefined;
+			const msg = error instanceof Error ? error.message : String(error);
+			if (code === "BOOT_CANCELLED") {
+				await this.shutdown(`boot_cancelled:${msg}`);
+				return;
+			}
 			this.emit("control", "notify", {
 				level: "error",
-				message: error instanceof Error ? error.message : String(error),
+				message: msg,
 			});
 			await this.shutdown("bootstrap_failed");
 		}

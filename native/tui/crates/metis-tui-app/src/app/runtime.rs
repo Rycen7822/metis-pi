@@ -910,6 +910,12 @@ pub async fn run_tui(
     state.apply_appearance(appearance_cfg, theme, color_cap);
     state.store.doc.set_kitty_graphics(detect_kitty_graphics(&env));
     state.search_daemon_enabled = services.has_search();
+    if passthrough_args.iter().any(|a| {
+        let s = a.to_string_lossy();
+        s == "-r" || s == "--resume"
+    }) {
+        state.store.boot_resume_loading = true;
+    }
     services.request_git(cwd.clone());
 
     if start_dormant {
@@ -1293,6 +1299,12 @@ pub async fn run_tui(
     let ipc = rt.ipc.take();
     if let Some(mut sup) = rt.supervisor.take() {
         let _ = sup.graceful_shutdown(ipc.as_ref(), "user_quit").await;
+    }
+
+    if let Some(msg) = rt.state.boot_exit_message.take() {
+        let mut stdout = io::stdout().lock();
+        let _ = writeln!(stdout, "\x1b[2m{msg}\x1b[0m");
+        return Ok(0);
     }
 
     let resume_session_id = (!has_no_session_flag(&rt.passthrough_args))

@@ -4837,7 +4837,104 @@ fn phase5_shortcuts_streaming_steer_followup_clear_queue_and_commands() {
     let mut dormant = AppState::new("/tmp/metis-dormant".into(), false);
     dormant.store.connection = metis_tui_app::store::ConnectionState::Dormant { hibernated: false };
     let _ = dormant.handle_key_sequence("/", ctx, now);
+    let full_frame = dormant.render_frame(120, 30);
+    let ac = full_frame.geometry.autocomplete;
+    assert!(!ac.is_empty(), "slash menu must render inline");
+    assert_eq!(ac.y, full_frame.geometry.composer_box.bottom(), "slash menu must sit directly below composer");
+    assert_eq!(ac.width, full_frame.geometry.composer_box.width, "slash menu must span full composer width");
+    assert!(ac.bottom() <= full_frame.geometry.footer.y, "slash menu must stay above footer");
+    let screen_text: String = (0..30)
+        .map(|y| (0..120).map(|x| full_frame.buffer.get(x, y).map_or(" ", |c| c.grapheme.as_str())).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!screen_text.contains("Completions (Tab/Enter)"), "must not render floating blue popup box");
+    assert!(screen_text.contains("→ settings"), "first canonical slash command must show bare name with arrow");
+    assert!(screen_text.contains("(1/"), "must render (selected/total) scroll indicator");
+
+    let _ = dormant.handle_key_sequence("\x1b[6~", ctx, now);
+    assert_eq!(dormant.composer.autocomplete.as_ref().unwrap().selected, 5, "PageDown pages autocomplete");
+    let _ = dormant.handle_key_sequence("\x1b[5~", ctx, now);
+    assert_eq!(dormant.composer.autocomplete.as_ref().unwrap().selected, 0, "PageUp pages autocomplete");
+
+    let mut wheel = WheelScrollAccelerator::default();
+    let _ = dormant.handle_mouse(
+        MouseEvent {
+            x: ac.x + 2,
+            y: ac.y + 1,
+            button: MouseButton::None,
+            action: MouseAction::WheelDown,
+            modifiers: MouseModifiers::default(),
+            raw_button: 65,
+        },
+        &mut wheel,
+        now,
+    );
+    assert_eq!(dormant.composer.autocomplete.as_ref().unwrap().selected, 1, "wheel scrolls autocomplete");
+
     let _ = dormant.handle_key_sequence("d", ctx, now);
     let menu = dormant.composer.autocomplete.as_ref().expect("dormant slash completion");
     assert!(menu.items.iter().any(|i| i.label == "/debug"));
+
+    let mut resume_app = AppState::new("/work/proj".into(), false);
+    let boot_payload = BootDecisionPayload {
+        request_id: "boot-r1".into(),
+        boot_id: "b1".into(),
+        kind: BootDecisionKind::Resume,
+        canonical_cwd: "/work/proj".into(),
+        title: "Resume session".into(),
+        message: Some("scope:local".into()),
+        options: vec![
+            BootDecisionOption {
+                id: "/home/u/.pi/s1.jsonl".into(),
+                label: "Alpha Fix".into(),
+                description: Some(r#"{"n":"Alpha Fix","p":"fix bug","m":7,"t":1765000000000,"c":"/work/proj","l":true}"#.into()),
+                destructive: false,
+            },
+            BootDecisionOption {
+                id: "/home/u/.pi/s2.jsonl".into(),
+                label: "Beta Task".into(),
+                description: Some(r#"{"p":"beta task","m":3,"t":1764990000000,"c":"/work/proj","l":true}"#.into()),
+                destructive: false,
+            },
+        ],
+        deadline_ms: None,
+        blocked_kind: BlockedKind::Question,
+    };
+    let _ = resume_app.handle_host_envelope(WireEnvelope::control(None, None, Message::BootDecision(boot_payload.clone())));
+    let rframe = resume_app.render_frame(120, 28);
+    let rscreen: String = (0..28)
+        .map(|y| (0..120).map(|x| rframe.buffer.get(x, y).map_or(" ", |c| c.grapheme.as_str())).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rscreen.contains("Resume Session (Current Folder)"), "must render Classic TS resume header");
+    assert!(rscreen.contains("◉ Current Folder"), "must show scope indicator");
+    assert!(rscreen.contains("Sort: Threaded"), "must show Classic TS Threaded sort");
+    assert!(rscreen.contains("› Alpha Fix"), "must render selected session with › cursor");
+    assert!(!rscreen.contains("Ask anything..."), "boot resume must render full-screen without chat composer");
+
+    let _ = resume_app.handle_key_sequence("b", ctx, now);
+    let _ = resume_app.handle_key_sequence("e", ctx, now);
+    let _ = resume_app.handle_key_sequence("t", ctx, now);
+    let enter_cmds = resume_app.handle_key_sequence("\r", ctx, now);
+    assert!(enter_cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e) if matches!(&e.message, Message::BootReply(r) if r.choice_id.as_deref() == Some("/home/u/.pi/s2.jsonl"))
+    )));
+
+    let _ = resume_app.handle_host_envelope(WireEnvelope::control(None, None, Message::BootDecision(boot_payload.clone())));
+    let tab_cmds = resume_app.handle_key_sequence("\t", ctx, now);
+    assert!(tab_cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e) if matches!(&e.message, Message::BootReply(r) if r.choice_id.as_deref() == Some("__scope__:all"))
+    )));
+
+    let _ = resume_app.handle_host_envelope(WireEnvelope::control(None, None, Message::BootDecision(boot_payload)));
+    let esc_cmds = resume_app.handle_key_sequence("\x1b", ctx, now);
+    assert!(esc_cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e) if matches!(&e.message, Message::BootReply(r) if r.cancelled)
+    )));
+    resume_app.handle_host_disconnected("eof".into(), String::new());
+    assert!(resume_app.should_quit, "cancelling -r must exit cleanly instead of stuck disconnected");
+    assert_eq!(resume_app.boot_exit_message.as_deref(), Some("No session selected"));
 }

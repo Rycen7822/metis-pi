@@ -81,6 +81,7 @@ pub struct AutocompleteMenu {
     pub replace_end: u32,
     pub items: Vec<CompletionItem>,
     pub selected: usize,
+    pub is_slash_command: bool,
 }
 
 impl AutocompleteMenu {
@@ -100,6 +101,53 @@ impl AutocompleteMenu {
             return;
         }
         self.selected = (self.selected + 1) % self.items.len();
+    }
+
+    pub fn page_up(&mut self, page_size: usize) {
+        if self.items.is_empty() {
+            return;
+        }
+        self.selected = self.selected.saturating_sub(page_size.max(1));
+    }
+
+    pub fn page_down(&mut self, page_size: usize) {
+        if self.items.is_empty() {
+            return;
+        }
+        self.selected = (self.selected + page_size.max(1)).min(self.items.len() - 1);
+    }
+
+    pub fn scroll_by(&mut self, delta: i32) {
+        if self.items.is_empty() || delta == 0 {
+            return;
+        }
+        if delta < 0 {
+            self.selected = self.selected.saturating_sub(1);
+        } else {
+            self.selected = (self.selected + 1).min(self.items.len() - 1);
+        }
+    }
+
+    pub fn visible_item_rows(&self, max_visible: usize, max_rows: usize) -> usize {
+        let cap = max_visible.clamp(3, 20);
+        if self.items.len() > cap && max_rows >= 2 {
+            cap.min(max_rows - 1)
+        } else {
+            cap.min(max_rows)
+        }
+        .max(1)
+    }
+
+    pub fn visible_range(&self, max_visible: usize) -> (usize, usize) {
+        let cap = max_visible.max(1);
+        if self.items.len() <= cap {
+            return (0, self.items.len());
+        }
+        let start = self
+            .selected
+            .saturating_sub(cap / 2)
+            .min(self.items.len() - cap);
+        (start, (start + cap).min(self.items.len()))
     }
 
     pub fn selected_item(&self) -> Option<&CompletionItem> {
@@ -801,6 +849,16 @@ impl Composer {
         }
     }
 
+    pub fn is_in_slash_command_name_context(&self) -> bool {
+        let line_start = self.current_line_start();
+        if line_start != 0 {
+            return false;
+        }
+        let before = &self.buffer[..self.cursor];
+        let trimmed = before.trim_start();
+        trimmed.starts_with('/') && !trimmed.contains(char::is_whitespace)
+    }
+
     pub fn detect_completion_query(&self, session_epoch: u64) -> Option<CompletionQueryPayload> {
         let line_start = self.current_line_start();
         let line_end = self.current_line_end();
@@ -809,7 +867,7 @@ impl Composer {
         let before = &line[..cursor_in_line];
         let utf16_cursor = utf8_byte_to_utf16_col(line, cursor_in_line);
 
-        let make_query = |trigger: CompletionTrigger, prefix: String| CompletionQueryPayload {
+        let make_query = |trigger: CompletionTrigger, prefix: String, limit: u32| CompletionQueryPayload {
             session_epoch,
             draft_rev: self.draft_rev,
             trigger,
@@ -817,29 +875,41 @@ impl Composer {
             coord_unit: CoordUnit::Utf16CodeUnit,
             prefix,
             line_text: line.to_string(),
-            limit: 20,
+            limit,
         };
 
-        if line_start == 0 && before.starts_with('/') {
-            let (trigger, prefix) = if let Some(space_pos) = before.find(char::is_whitespace) {
-                let ws_len = before[space_pos..].chars().next().map_or(1, char::len_utf8);
-                (
-                    CompletionTrigger::Argument,
-                    before[space_pos + ws_len..].trim_start().to_string(),
-                )
-            } else {
-                (CompletionTrigger::Slash, before[1..].to_string())
-            };
-            return Some(make_query(trigger, prefix));
+        if line_start == 0 {
+            let trimmed = before.trim_start();
+            if let Some(after_slash) = trimmed.strip_prefix('/') {
+                let (trigger, prefix) = if let Some(space_pos) = after_slash.find(char::is_whitespace) {
+                    let ws_len = after_slash[space_pos..].chars().next().map_or(1, char::len_utf8);
+                    (
+                        CompletionTrigger::Argument,
+                        after_slash[space_pos + ws_len..].trim_start().to_string(),
+                    )
+                } else {
+                    (CompletionTrigger::Slash, after_slash.to_string())
+                };
+                return Some(make_query(trigger, prefix, 200));
+            }
         }
 
         let token_start = before
             .rfind(char::is_whitespace)
             .map_or(0, |ws| ws + before[ws..].chars().next().map_or(1, char::len_utf8));
-        before[token_start..]
-            .strip_prefix('@')
-            .or_else(|| before[token_start..].strip_prefix('￥'))
-            .map(|prefix| make_query(CompletionTrigger::Mention, prefix.to_string()))
+        if let Some(prefix) = before[token_start..].strip_prefix('@') {
+            return Some(make_query(CompletionTrigger::Mention, prefix.to_string(), 20));
+        }
+        if let Some(prefix) = before[token_start..].strip_prefix('￥') {
+            return Some(make_query(CompletionTrigger::Slash, prefix.to_string(), 200));
+        }
+        if line_start == 0
+            && before.trim_start().starts_with('￥')
+            && let Some(prefix) = before[token_start..].strip_prefix('/')
+        {
+            return Some(make_query(CompletionTrigger::Slash, prefix.to_string(), 200));
+        }
+        None
     }
 
     /// Apply a host `completion.result` strictly checking `draft_rev` to reject stale results.
@@ -851,13 +921,22 @@ impl Composer {
             self.autocomplete = None;
             return true;
         }
+        let line_start = self.current_line_start();
+        let before = &self.buffer[line_start..self.cursor];
+        let is_slash_command = self.is_in_slash_command_name_context()
+            && result
+                .items
+                .first()
+                .is_none_or(|it| it.kind.as_deref() == Some("command") || it.kind.is_none());
+        let selected = best_completion_match_index(&result.items, before, is_slash_command);
         self.autocomplete = Some(AutocompleteMenu {
             draft_rev: result.draft_rev,
             coord_unit: result.coord_unit,
             replace_start: result.replace_start,
             replace_end: result.replace_end,
             items: result.items,
-            selected: 0,
+            selected,
+            is_slash_command,
         });
         true
     }
@@ -1228,6 +1307,35 @@ impl Composer {
         }
         self.buffer.len()
     }
+}
+
+fn best_completion_match_index(items: &[CompletionItem], before: &str, is_slash_command: bool) -> usize {
+    let prefix = if is_slash_command {
+        before.trim_start().strip_prefix('/').unwrap_or("")
+    } else if let Some(idx) = before.rfind(char::is_whitespace) {
+        let ws_len = before[idx..].chars().next().map_or(1, char::len_utf8);
+        &before[idx + ws_len..]
+    } else {
+        before
+    };
+    if prefix.is_empty() {
+        return 0;
+    }
+    let mut first_prefix = None;
+    for (i, item) in items.iter().enumerate() {
+        let candidate = if is_slash_command {
+            item.label.strip_prefix('/').unwrap_or(&item.label)
+        } else {
+            item.value.trim_end()
+        };
+        if candidate == prefix {
+            return i;
+        }
+        if first_prefix.is_none() && candidate.starts_with(prefix) {
+            first_prefix = Some(i);
+        }
+    }
+    first_prefix.unwrap_or(0)
 }
 
 fn snap_utf8_boundary(s: &str, idx: usize) -> usize {

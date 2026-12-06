@@ -1,9 +1,11 @@
 #!/usr/bin/env node
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, realpathSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { appendFile, readFile, unlink } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { matchSkillContext } from "../skills/input.ts";
 import { NativeAuthController, type PiAuthRuntimeLike } from "./auth-ops.ts";
 import type {
 	HeadlessSessionAdapter,
@@ -73,6 +75,7 @@ interface PiRegisteredCommandLike {
 	name: string;
 	invocationName?: string;
 	description?: string;
+	argumentHint?: string;
 	getArgumentCompletions?: (
 		argumentPrefix: string,
 	) =>
@@ -222,6 +225,7 @@ export interface PiSessionInfoLike {
 	modified?: Date | string | number;
 	messageCount: number;
 	firstMessage: string;
+	parentSessionPath?: string;
 }
 
 export type PiSessionLister = (
@@ -311,15 +315,20 @@ function stripSurroundingQuotes(raw: string): string {
 	return t;
 }
 
-const BUILTIN_SLASH_COMMAND_CATALOG: ReadonlyArray<{ name: string; description: string }> = [
+const BUILTIN_SLASH_COMMAND_CATALOG: ReadonlyArray<{
+	name: string;
+	description: string;
+	argumentHint?: string;
+}> = [
 	{ name: "settings", description: "Open settings menu" },
-	{ name: "model", description: "Select model (opens selector UI)" },
+	{ name: "model", description: "Select model (opens selector UI)", argumentHint: "<provider/model>" },
 	{ name: "tree", description: "Navigate session tree (switch branches)" },
-	{ name: "thinking", description: "Set thinking level" },
+	{ name: "thinking", description: "Set thinking level", argumentHint: "<level>" },
 	{ name: "scoped-models", description: "Enable/disable models for Ctrl+P cycling" },
-	{ name: "export", description: "Export session (.html default, or specify .jsonl)" },
-	{ name: "import", description: "Import a JSONL session" },
+	{ name: "export", description: "Export session (HTML default, or specify path: .html/.jsonl)" },
+	{ name: "import", description: "Import a JSONL session, preserving its ID and working directory" },
 	{ name: "share", description: "Share session info / export path" },
+	{ name: "bug", description: "Report an issue or inspect diagnostics", argumentHint: "<description>" },
 	{ name: "copy", description: "Copy last agent message to clipboard" },
 	{ name: "name", description: "Set session display name" },
 	{ name: "session", description: "Show session info and stats" },
@@ -328,18 +337,84 @@ const BUILTIN_SLASH_COMMAND_CATALOG: ReadonlyArray<{ name: string; description: 
 	{ name: "fork", description: "Create a new fork from a previous user message" },
 	{ name: "clone", description: "Duplicate the current session at the current position" },
 	{ name: "trust", description: "Save project trust decision for future sessions" },
-	{ name: "login", description: "Configure provider authentication" },
+	{ name: "login", description: "Configure provider authentication", argumentHint: "<provider>" },
 	{ name: "logout", description: "Remove provider authentication" },
 	{ name: "new", description: "Start a new session" },
 	{ name: "compact", description: "Manually compact the session context" },
 	{ name: "resume", description: "Resume another session" },
-	{ name: "reload", description: "Reload extensions, skills, prompts, and settings" },
+	{ name: "reload", description: "Reload keybindings, extensions, skills, prompts, themes, and context files" },
 	{ name: "hibernate", description: "Hibernate Node backend (0 MiB idle RAM)" },
-	{ name: "bug", description: "Report an issue or inspect diagnostics" },
 	{ name: "debug", description: "Show native TUI and session diagnostics" },
-	{ name: "quit", description: "Quit session" },
-	{ name: "exit", description: "Quit session" },
+	{ name: "quit", description: "Quit metis" },
+	{ name: "exit", description: "Quit metis" },
 ];
+
+function formatSlashDescription(description?: string, argumentHint?: string): string | undefined {
+	const desc = description?.trim() ?? "";
+	const hint = argumentHint?.trim() ?? "";
+	if (hint && desc) return `${hint} — ${desc}`;
+	return hint || desc || undefined;
+}
+
+function fuzzyScoreQuery(needleLower: string, textLower: string): number | null {
+	if (needleLower.length === 0) return 0;
+	if (needleLower.length > textLower.length) return null;
+	const positions: number[] = [];
+	let last = -1;
+	for (let i = 0; i < needleLower.length; i += 1) {
+		const idx = textLower.indexOf(needleLower[i]!, last + 1);
+		if (idx === -1) return null;
+		positions.push(idx);
+		last = idx;
+	}
+	const scoreAt = (pos: readonly number[]) => {
+		let score = 0;
+		let prev = -1;
+		let run = 0;
+		for (const p of pos) {
+			if (prev === p - 1) {
+				run += 1;
+				score -= run * 5;
+			} else {
+				run = 0;
+				if (prev >= 0) score += (p - prev - 1) * 2;
+			}
+			if (p === 0 || /[\s\-_./:]/.test(textLower[p - 1]!)) score -= 10;
+			score += p * 0.1;
+			prev = p;
+		}
+		return score;
+	};
+	let best = scoreAt(positions);
+	for (let start = textLower.indexOf(needleLower); start !== -1; start = textLower.indexOf(needleLower, start + 1)) {
+		const contig = positions.map((_, k) => start + k);
+		best = Math.min(best, scoreAt(contig));
+	}
+	if (needleLower === textLower) best -= 100;
+	return best;
+}
+
+function fuzzyFilterSlash<T>(items: readonly T[], query: string, getText: (item: T) => string): T[] {
+	const tokens = query.trim().toLowerCase().split(/[\s/]+/).filter(Boolean);
+	if (tokens.length === 0) return [...items];
+	const scored: Array<{ item: T; score: number }> = [];
+	for (const item of items) {
+		const textLower = getText(item).toLowerCase();
+		let total = 0;
+		let ok = true;
+		for (const tok of tokens) {
+			const s = fuzzyScoreQuery(tok, textLower);
+			if (s === null) {
+				ok = false;
+				break;
+			}
+			total += s;
+		}
+		if (ok) scored.push({ item, score: total });
+	}
+	scored.sort((a, b) => a.score - b.score);
+	return scored.map((entry) => entry.item);
+}
 
 function splitModelThinkingSuffix(pattern: string): { base: string; thinkingLevel?: string } {
 	const idx = pattern.lastIndexOf(":");
@@ -437,7 +512,44 @@ function toEpochMs(value: Date | string | number | undefined): number {
 	return 0;
 }
 
-export function createBootPrompter(ctx: HostBootstrapContext, listSessions?: PiSessionLister) {
+async function deleteSessionFileOnDisk(sessionPath: string): Promise<void> {
+	const trashArgs = sessionPath.startsWith("-") ? ["--", sessionPath] : [sessionPath];
+	const trashRes = spawnSync("trash", trashArgs, { encoding: "utf-8" });
+	if (trashRes.status === 0 || !existsSync(sessionPath)) return;
+	await unlink(sessionPath);
+}
+
+async function renameSessionFileOnDisk(sessionPath: string, name: string): Promise<void> {
+	const entry = {
+		type: "session_info",
+		id: randomUUID().slice(0, 8),
+		parentId: null,
+		timestamp: new Date().toISOString(),
+		name: name.trim(),
+	};
+	await appendFile(sessionPath, `${JSON.stringify(entry)}\n`, "utf8");
+}
+
+function encodeBootResumeMeta(s: PiSessionInfoLike, resolvedCwd: string): string {
+	const preview = firstLinePreview(s.firstMessage, 72);
+	const payload: Record<string, unknown> = {
+		m: s.messageCount,
+		t: toEpochMs(s.modified),
+		l: !s.cwd || path.resolve(s.cwd) === resolvedCwd,
+	};
+	if (s.name?.trim()) payload.n = s.name.trim();
+	if (preview) payload.p = preview;
+	if (s.cwd) payload.c = s.cwd;
+	if (s.parentSessionPath) payload.r = s.parentSessionPath;
+	return JSON.stringify(payload);
+}
+
+export function createBootPrompter(
+	ctx: HostBootstrapContext,
+	listSessions?: PiSessionLister,
+	listAllSessions?: PiSessionLister,
+	onBootCancelled?: (message: string) => void,
+) {
 	return {
 		createProjectTrustContext({ cwd }: { cwd: string }) {
 			return {
@@ -505,14 +617,19 @@ export function createBootPrompter(ctx: HostBootstrapContext, listSessions?: PiS
 			return undefined;
 		},
 		selectResumeSession: async (cwd: string, sessionDir?: string) => {
-			const sessions = listSessions ? await listSessions(cwd, sessionDir) : [];
-			if (sessions.length === 0) {
+			const resolvedCwd = path.resolve(cwd);
+			let scope: "local" | "all" = "local";
+			let localSessions: PiSessionInfoLike[] = listSessions ? [...(await listSessions(cwd, sessionDir))] : [];
+			let allSessions: PiSessionInfoLike[] | undefined;
+			if (localSessions.length === 0 && !listAllSessions) {
 				ctx.uiContext.notify("No sessions found to resume", "warning");
+				onBootCancelled?.("No sessions found to resume");
 				return undefined;
 			}
-			const pageStarts: number[] = [0];
+			let pageStarts: number[] = [0];
 			let pageIdx = 0;
 			for (;;) {
+				const sessions = scope === "all" ? (allSessions ?? localSessions) : localSessions;
 				const start = pageStarts[pageIdx] ?? 0;
 				const options: Array<{ id: string; label: string; description?: string }> = [];
 				let usedBytes = 0;
@@ -527,8 +644,7 @@ export function createBootPrompter(ctx: HostBootstrapContext, listSessions?: PiS
 					const s = sessions[nextStart]!;
 					const name = s.name?.trim();
 					const preview = firstLinePreview(s.firstMessage, 72);
-					const count = `${s.messageCount} msg${s.messageCount === 1 ? "" : "s"}`;
-					const description = name && preview ? `${count} · ${firstLinePreview(s.firstMessage, 60)}` : count;
+					const description = encodeBootResumeMeta(s, resolvedCwd);
 					const opt = { id: s.path, label: name || preview || s.id, description };
 					const itemBytes = Buffer.byteLength(JSON.stringify(opt), "utf8") + 2;
 					if (nextStart > start && usedBytes + itemBytes > budget) break;
@@ -550,9 +666,39 @@ export function createBootPrompter(ctx: HostBootstrapContext, listSessions?: PiS
 						sessions.length > nextStart || pageIdx > 0
 							? `Resume session (${start + 1}-${nextStart} of ${sessions.length})`
 							: "Resume session",
+					message: `scope:${scope}`,
 					options,
 				});
-				if (!reply.accepted || !reply.choiceId) return undefined;
+				if (!reply.accepted || !reply.choiceId) {
+					onBootCancelled?.("No session selected");
+					return undefined;
+				}
+				if (reply.choiceId === "__scope__:all" && listAllSessions) {
+					scope = "all";
+					allSessions ??= [...(await listAllSessions(cwd, sessionDir))];
+					pageStarts = [0];
+					pageIdx = 0;
+					continue;
+				}
+				if (reply.choiceId === "__scope__:local") {
+					scope = "local";
+					pageStarts = [0];
+					pageIdx = 0;
+					continue;
+				}
+				if (reply.choiceId.startsWith("__delete__:")) {
+					const targetPath = reply.choiceId.slice("__delete__:".length);
+					try {
+						await deleteSessionFileOnDisk(targetPath);
+						localSessions = localSessions.filter((s) => s.path !== targetPath);
+						if (allSessions) allSessions = allSessions.filter((s) => s.path !== targetPath);
+					} catch (err) {
+						ctx.uiContext.notify(err instanceof Error ? err.message : String(err), "error");
+					}
+					pageStarts = [0];
+					pageIdx = 0;
+					continue;
+				}
 				if (reply.choiceId.startsWith("__more__:")) {
 					const nextOff = Number(reply.choiceId.slice("__more__:".length));
 					if (!Number.isInteger(nextOff) || nextOff <= start || nextOff >= sessions.length) return undefined;
@@ -775,20 +921,11 @@ export function adaptRuntimeToAdapter(
 		}
 		const commands = new Map<string, SlashCommandEntry>();
 		for (const builtin of BUILTIN_SLASH_COMMAND_CATALOG) {
+			const desc = formatSlashDescription(builtin.description, builtin.argumentHint);
 			commands.set(builtin.name, {
 				name: builtin.name,
 				lowerName: builtin.name.toLowerCase(),
-				description: builtin.description,
-			});
-		}
-		for (const extCmd of session.extensionRunner?.getRegisteredCommands?.() ?? []) {
-			const name = extCmd.invocationName || extCmd.name;
-			if (!name) continue;
-			commands.set(name, {
-				name,
-				lowerName: name.toLowerCase(),
-				...(extCmd.description ? { description: extCmd.description } : {}),
-				...(extCmd.getArgumentCompletions ? { getArgumentCompletions: extCmd.getArgumentCompletions } : {}),
+				...(desc ? { description: desc } : {}),
 			});
 		}
 		for (const tpl of session.promptTemplates ?? []) {
@@ -798,6 +935,22 @@ export function adaptRuntimeToAdapter(
 					lowerName: tpl.name.toLowerCase(),
 					...(tpl.description ? { description: tpl.description } : {}),
 				});
+			}
+		}
+		for (const extCmd of session.extensionRunner?.getRegisteredCommands?.() ?? []) {
+			const name = extCmd.invocationName || extCmd.name;
+			if (!name) continue;
+			const desc = formatSlashDescription(extCmd.description, extCmd.argumentHint);
+			if (!commands.has(name)) {
+				commands.set(name, {
+					name,
+					lowerName: name.toLowerCase(),
+					...(desc ? { description: desc } : {}),
+					...(extCmd.getArgumentCompletions ? { getArgumentCompletions: extCmd.getArgumentCompletions } : {}),
+				});
+			} else if (extCmd.getArgumentCompletions) {
+				const existing = commands.get(name)!;
+				existing.getArgumentCompletions = extCmd.getArgumentCompletions;
 			}
 		}
 		for (const skill of session.resourceLoader?.getSkills?.().skills ?? []) {
@@ -1478,6 +1631,7 @@ export function adaptRuntimeToAdapter(
 							path: s.path,
 							cwd: s.cwd,
 							...(s.name ? { name: s.name } : {}),
+							...(s.parentSessionPath ? { parentSessionPath: s.parentSessionPath } : {}),
 							updatedAtMs: toEpochMs(s.modified),
 							messageCount: s.messageCount,
 							preview: firstLinePreview(s.firstMessage, 120) || s.id,
@@ -1496,8 +1650,38 @@ export function adaptRuntimeToAdapter(
 						total: sessions.length,
 						hasMore,
 						...(hasMore ? { nextCursor: String(next) } : {}),
-						capabilities: { rename: false, delete: false },
+						currentSessionPath: session.sessionManager.getSessionFile?.(),
+						capabilities: { rename: true, delete: true },
 					};
+				}
+				case "session.rename":
+				case "session.delete": {
+					const targetId = typeof params.sessionId === "string" ? params.sessionId : "";
+					let targetPath = typeof params.sessionPath === "string" && params.sessionPath ? params.sessionPath : undefined;
+					if (!targetPath && targetId) targetPath = sessionPathById.get(targetId);
+					const currentPath = session.sessionManager.getSessionFile?.();
+					const isCurrent = Boolean(
+						currentPath &&
+							((targetPath && path.resolve(currentPath) === path.resolve(targetPath)) ||
+								(targetId && targetId === session.sessionManager.getSessionId())),
+					);
+					if (type === "session.rename") {
+						const nextName = typeof params.name === "string" ? params.name.trim() : "";
+						if (isCurrent) {
+							session.sessionManager.appendSessionInfo?.(nextName);
+						} else if (targetPath && existsSync(targetPath)) {
+							await renameSessionFileOnDisk(targetPath, nextName);
+						} else {
+							throw new Error(`Session not found: ${targetId}`);
+						}
+						invalidateSessionListCache();
+						return { ok: true, name: nextName };
+					}
+					if (isCurrent) throw new Error("Cannot delete the currently active session");
+					if (!targetPath || !existsSync(targetPath)) throw new Error(`Session not found: ${targetId}`);
+					await deleteSessionFileOnDisk(targetPath);
+					invalidateSessionListCache();
+					return { ok: true, deleted: targetPath };
 				}
 				case "session.new":
 					if (!runtime.newSession) throw new UnsupportedControlOpError(type);
@@ -1723,7 +1907,8 @@ export function adaptRuntimeToAdapter(
 			}
 		},
 		async queryCompletions(req: CompletionQueryPayload, signal: AbortSignal): Promise<CompletionResultPayload> {
-			const limit = Math.max(1, Math.min(100, req.limit ?? 20));
+			const rawLimit = req.limit ?? (req.trigger === "slash" || req.trigger === "argument" ? 200 : 20);
+			const limit = Math.max(1, Math.min(500, rawLimit));
 			const line = req.lineText ?? "";
 			const cursorUtf16 =
 				req.coordUnit === "utf8_byte"
@@ -1741,7 +1926,32 @@ export function adaptRuntimeToAdapter(
 			if (signal.aborted) return empty();
 
 			const beforeCursor = line.slice(0, cursorUtf16);
-			if (!beforeCursor.startsWith("/")) {
+			const skillCtx = matchSkillContext(beforeCursor);
+			if (skillCtx) {
+				const skills = currentSession().resourceLoader?.getSkills?.().skills ?? [];
+				const needle = skillCtx.needle.toLowerCase();
+				const prefix = skillCtx.trigger === "/" ? "/skill:" : "￥";
+				const items: CompletionItem[] = skills
+					.filter((s) => needle.length === 0 || s.name.toLowerCase().includes(needle))
+					.slice(0, 20)
+					.map((s) => ({
+						value: `${prefix}${s.name} `,
+						label: `skill:${s.name}`,
+						...(s.description ? { description: s.description } : {}),
+						kind: "skill",
+					}));
+				return {
+					draftRev: req.draftRev,
+					coordUnit: req.coordUnit,
+					replaceStart: toWirePos(cursorUtf16 - skillCtx.partial.length),
+					replaceEnd: toWirePos(cursorUtf16),
+					items,
+				};
+			}
+
+			const trimmedBefore = beforeCursor.trimStart();
+			const leadingWs = beforeCursor.length - trimmedBefore.length;
+			if (!trimmedBefore.startsWith("/")) {
 				const atMatch = /(?:^|\s)@([^\s]*)$/.exec(beforeCursor);
 				if (!atMatch) return empty();
 				const rawPrefix = atMatch[1] ?? "";
@@ -1777,18 +1987,25 @@ export function adaptRuntimeToAdapter(
 			const session = currentSession();
 			const { commands, list } = getSlashCommands(session);
 
-			const wsIdx = beforeCursor.search(/\s/);
+			const wsIdx = trimmedBefore.search(/\s/);
 			if (wsIdx === -1) {
-				const needle = beforeCursor.slice(1).toLowerCase();
-				const matched = list
-					.filter((c) => needle.length === 0 || c.lowerName.includes(needle))
-					.sort((a, b) => {
-						const aPrefix = a.lowerName.startsWith(needle) ? 0 : 1;
-						const bPrefix = b.lowerName.startsWith(needle) ? 0 : 1;
-						return aPrefix - bPrefix || a.name.localeCompare(b.name);
-					})
-					.slice(0, limit);
-				const items: CompletionItem[] = matched.map((c) => ({
+				const needle = trimmedBefore.slice(1);
+				let matched: SlashCommandEntry[];
+				if (needle.length === 0) {
+					matched = list;
+				} else {
+					const bareMatches = fuzzyFilterSlash(list, needle, (c) =>
+						c.name.startsWith("skill:") ? c.name.slice("skill:".length) : c.name,
+					);
+					const bareSet = new Set(bareMatches);
+					const fullOnly = fuzzyFilterSlash(
+						list.filter((c) => c.name.startsWith("skill:") && !bareSet.has(c)),
+						needle,
+						(c) => c.name,
+					);
+					matched = [...bareMatches, ...fullOnly];
+				}
+				const items: CompletionItem[] = matched.slice(0, limit).map((c) => ({
 					value: `/${c.name} `,
 					label: `/${c.name}`,
 					...(c.description ? { description: c.description } : {}),
@@ -1797,14 +2014,14 @@ export function adaptRuntimeToAdapter(
 				return {
 					draftRev: req.draftRev,
 					coordUnit: req.coordUnit,
-					replaceStart: toWirePos(0),
+					replaceStart: toWirePos(leadingWs),
 					replaceEnd: toWirePos(cursorUtf16),
 					items,
 				};
 			}
 
-			const cmdName = beforeCursor.slice(1, wsIdx);
-			const argStartUtf16 = wsIdx + 1;
+			const cmdName = trimmedBefore.slice(1, wsIdx);
+			const argStartUtf16 = leadingWs + wsIdx + 1;
 			const argPrefix = beforeCursor.slice(argStartUtf16);
 			let rawArgs: Array<{ value: string; label?: string; description?: string }> = [];
 			const cmd = commands.get(cmdName);
@@ -1881,10 +2098,23 @@ export function createPiNativeHostBootstrap(cliArgs: NativeHostCliArgs) {
 						? mod.SessionManager!.listAll(sessionDir, undefined, signal, { includeMessageText: false })
 						: mod.SessionManager!.list(cwd, sessionDir, undefined, signal, { includeMessageText: false })
 			: undefined;
-		const result = await mod.bootstrapNativeHostRuntime(cliArgs.piArgs, {
-			cwd: process.cwd(),
-			prompter: createBootPrompter(ctx, listLocalSessions),
-		});
+		let bootCancelledMessage: string | undefined;
+		let result: Awaited<ReturnType<PiHeadlessModule["bootstrapNativeHostRuntime"]>>;
+		try {
+			result = await mod.bootstrapNativeHostRuntime(cliArgs.piArgs, {
+				cwd: process.cwd(),
+				prompter: createBootPrompter(ctx, listLocalSessions, listAllSessions, (msg) => {
+					bootCancelledMessage = msg;
+				}),
+			});
+		} catch (err) {
+			if (bootCancelledMessage) {
+				const cancelledErr = new Error(bootCancelledMessage) as Error & { code: string };
+				cancelledErr.code = "BOOT_CANCELLED";
+				throw cancelledErr;
+			}
+			throw err;
+		}
 		const diagnostics: DiagnosticItem[] = (result.startupDiagnostics ?? []).map((d) => ({
 			level: d.type === "error" ? "error" : d.type === "warning" ? "warning" : "info",
 			message: d.message,

@@ -102,18 +102,25 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
         }
         PendingControlOp::SessionList { scope, generation } => {
             let sessions = parse_resume_sessions(&result, &app.cwd_display);
-            let mutations_enabled = result
+            let rename_enabled = result
                 .get("capabilities")
-                .map(|c| {
-                    bool_field(c, &["rename"]).unwrap_or(false)
-                        || bool_field(c, &["delete"]).unwrap_or(false)
-                })
+                .and_then(|c| bool_field(c, &["rename"]))
                 .unwrap_or(false);
+            let delete_enabled = result
+                .get("capabilities")
+                .and_then(|c| bool_field(c, &["delete"]))
+                .unwrap_or(false);
+            let current_session_path = str_field(&result, &["currentSessionPath", "current_session_path"]);
             if let Some(ActiveSelector::Resume(existing)) = &mut app.modals.selector {
                 if existing.list_gen != generation {
                     return cmds;
                 }
-                existing.mutations_enabled = mutations_enabled;
+                existing.rename_enabled = rename_enabled;
+                existing.delete_enabled = delete_enabled;
+                existing.mutations_enabled = rename_enabled || delete_enabled;
+                if current_session_path.is_some() {
+                    existing.current_session_path = current_session_path;
+                }
                 existing.append_sessions(sessions);
                 if bool_field(&result, &["hasMore", "has_more"]) == Some(true)
                     && let Some(cursor) = str_field(&result, &["nextCursor", "next_cursor"])
@@ -127,6 +134,7 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
                         PendingControlOp::SessionList { scope, generation },
                     ));
                 } else {
+                    existing.loading = false;
                     match scope {
                         ResumeScope::Local => existing.local_loaded = true,
                         ResumeScope::Global => existing.global_loaded = true,
@@ -571,6 +579,7 @@ fn parse_resume_sessions(v: &Value, current_cwd: &str) -> Vec<ResumeSessionItem>
                 message_count: u64_field(item, &["messageCount", "message_count", "messages"]).unwrap_or(0) as u32,
                 preview: str_field(item, &["preview", "firstMessage"]).unwrap_or(session_id),
                 is_local,
+                parent_session_path: str_field(item, &["parentSessionPath", "parent_session_path"]),
             })
         })
         .collect()

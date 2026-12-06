@@ -58,7 +58,7 @@ impl Default for LayoutConfig {
             composer_prompt_prefix: true,
             footer_enabled: true,
             scrollbar: ScrollbarMode::Auto,
-            autocomplete_max_visible: 6,
+            autocomplete_max_visible: 5,
         }
     }
 }
@@ -73,6 +73,7 @@ pub struct FrameGeometry {
     pub dock: Rect,
     pub composer_box: Rect,
     pub composer_inner: Rect,
+    pub autocomplete: Rect,
     pub footer: Rect,
     pub hardware_cursor: Option<(u16, u16)>,
 }
@@ -326,6 +327,21 @@ pub fn render_fullscreen_frame_into(
         .sum::<u16>()
         .min(3);
 
+    let autocomplete_menu = if !ctx.modals.has_blocking_modal()
+        && ctx.modals.overlays.is_empty()
+        && ctx.modals.search.is_none()
+    {
+        ctx.composer.autocomplete.as_ref().filter(|m| !m.items.is_empty())
+    } else {
+        None
+    };
+    let ac_max_visible = cfg.autocomplete_max_visible.clamp(3, 20);
+    let autocomplete_h: u16 = autocomplete_menu.map_or(0, |menu| {
+        let vis = menu.items.len().min(ac_max_visible);
+        let scroll_row = usize::from(menu.items.len() > vis);
+        (vis + scroll_row) as u16
+    });
+
     let raw_dock_h = disconnected_h
         + toast_h
         + queue_h
@@ -336,6 +352,7 @@ pub fn render_fullscreen_frame_into(
         + bg_shell_h
         + above_widget_h
         + composer_box_h
+        + autocomplete_h
         + below_widget_h
         + footer_h;
     let dock_h = raw_dock_h.min(rows.saturating_sub(2));
@@ -584,7 +601,9 @@ pub fn render_fullscreen_frame_into(
             cursor_row,
             cursor_col,
             disconnected: ctx.store.connection.is_disconnected(),
-            modal_blocks_focus: ctx.modals.has_blocking_modal() || !ctx.modals.overlays.is_empty(),
+            modal_blocks_focus: ctx.modals.has_blocking_modal()
+                || !ctx.modals.overlays.is_empty()
+                || ctx.store.boot_resume_loading,
             surface: cfg.composer_surface,
             prompt_prefix: cfg.composer_prompt_prefix,
             thinking_level: ctx.store.footer_snapshot.thinking_level.as_deref(),
@@ -592,6 +611,21 @@ pub fn render_fullscreen_frame_into(
         },
     );
     y = composer_box.bottom();
+
+    let autocomplete = if let Some(menu) = autocomplete_menu {
+        let avail_for_ac = dock.bottom().saturating_sub(y + below_widget_h + footer_h);
+        let actual_ac_h = autocomplete_h.min(avail_for_ac);
+        if actual_ac_h > 0 {
+            let rect = Rect::new(content_x, y, content_w, actual_ac_h);
+            paint_autocomplete_inline(buf, rect, menu, ac_max_visible, cfg.composer_surface, theme);
+            y = rect.bottom();
+            rect
+        } else {
+            Rect::default()
+        }
+    } else {
+        Rect::default()
+    };
 
     y = paint_extension_widgets(
         buf,
@@ -646,15 +680,6 @@ pub fn render_fullscreen_frame_into(
         overlay_rects.push(bar);
     }
 
-    if !ctx.modals.has_blocking_modal()
-        && ctx.modals.overlays.is_empty()
-        && ctx.modals.search.is_none()
-        && let Some(menu) = &ctx.composer.autocomplete
-        && let Some(r) = paint_autocomplete(buf, composer_box, menu, cfg.autocomplete_max_visible, theme)
-    {
-        overlay_rects.push(r);
-    }
-
     if let Some(overlay) = ctx.modals.overlays.last_mut() {
         overlay_rects.push(paint_metis_overlay(buf, content, overlay, theme));
     }
@@ -676,8 +701,13 @@ pub fn render_fullscreen_frame_into(
     if let Some(login) = &ctx.modals.login {
         overlay_rects.push(paint_login_modal(buf, content, login, theme));
     }
-    if let Some(boot) = &ctx.modals.boot {
+    if let Some(boot) = &mut ctx.modals.boot {
         overlay_rects.push(paint_boot_modal(buf, content, boot, theme));
+    } else if ctx.store.boot_resume_loading {
+        let mut loading_sel = metis_tui_widgets::ResumeSelector::new(Vec::new()).with_capabilities(false, true);
+        loading_sel.loading = true;
+        loading_sel.render_fullscreen(buf, content, theme);
+        overlay_rects.push(content);
     }
 
     let mut prepared_slots = Vec::new();
@@ -739,6 +769,7 @@ pub fn render_fullscreen_frame_into(
                 dock,
                 composer_box,
                 composer_inner,
+                autocomplete,
                 footer,
                 hardware_cursor,
             },
@@ -1088,64 +1119,138 @@ fn build_effective_footer_snapshot(store: &AppStore) -> metis_tui_widgets::Foote
     snap
 }
 
-fn paint_autocomplete(
+fn normalize_single_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_nl = false;
+    for ch in text.chars() {
+        if ch == '\r' || ch == '\n' {
+            if !prev_nl {
+                out.push(' ');
+                prev_nl = true;
+            }
+        } else {
+            out.push(ch);
+            prev_nl = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn autocomplete_display_label(item: &metis_tui_protocol::CompletionItem) -> &str {
+    let raw = if item.label.is_empty() {
+        item.value.as_str()
+    } else {
+        item.label.as_str()
+    };
+    if item.kind.as_deref() == Some("command") {
+        raw.strip_prefix('/').unwrap_or(raw)
+    } else {
+        raw
+    }
+}
+
+fn paint_autocomplete_inline(
     buf: &mut CellBuffer,
-    composer_box: Rect,
+    area: Rect,
     menu: &AutocompleteMenu,
     max_visible: usize,
+    surface: bool,
     theme: &Theme,
-) -> Option<Rect> {
-    if menu.items.is_empty() || composer_box.y < 3 {
-        return None;
+) {
+    if area.is_empty() || menu.items.is_empty() {
+        return;
     }
-    let max_items = menu
-        .items
-        .len()
-        .min(max_visible.clamp(3, 20))
-        .min(usize::from(composer_box.y.saturating_sub(2)));
-    if max_items == 0 {
-        return None;
+    let apply_bg = |st: Style| if surface { st.bg(DARK_SURFACE_BG) } else { st };
+    if surface {
+        buf.fill_rect(area, ' ', Style::default().bg(DARK_SURFACE_BG));
     }
-    let box_h = max_items as u16 + 2;
-    let box_w = composer_box.width.clamp(16, 64);
-    let dest = Rect::new(composer_box.x, composer_box.y - box_h, box_w, box_h);
-    let mut overlay = build_box_buffer(box_w, box_h, "Completions (Tab/Enter)", theme, ThemeToken::BorderAccent);
 
-    let scroll = if menu.selected >= max_items {
-        menu.selected + 1 - max_items
+    let padding_x = 2u16.min(area.width.saturating_sub(1) / 2);
+    let list_x = area.x + padding_x;
+    let list_w = usize::from(area.width.saturating_sub(padding_x * 2)).max(1);
+    let list_right = list_x + list_w as u16;
+
+    let total = menu.items.len();
+    let max_rows = usize::from(area.height);
+    let item_rows = menu.visible_item_rows(max_visible, max_rows);
+    let (start, end) = menu.visible_range(item_rows);
+    let show_scroll = (start > 0 || end < total) && (end - start) < max_rows;
+
+    let primary_col_w = if menu.is_slash_command {
+        menu.items
+            .iter()
+            .map(|it| display_width(autocomplete_display_label(it)) + 2)
+            .max()
+            .unwrap_or(12)
+            .clamp(12, 32)
     } else {
-        0
+        32
     };
-    for idx in 0..max_items {
-        let item_idx = scroll + idx;
+
+    let selected_style = apply_bg(theme.fg(ThemeToken::Accent));
+    let normal_style = apply_bg(theme.fg(ThemeToken::Text));
+    let muted_style = apply_bg(theme.fg(ThemeToken::Muted));
+
+    for (row_idx, item_idx) in (start..end).enumerate() {
         let Some(item) = menu.items.get(item_idx) else {
             break;
         };
-        let row_style = if item_idx == menu.selected {
-            theme.fg(ThemeToken::Text).bg(theme.color(ThemeToken::SelectedBg)).bold()
-        } else {
-            theme.fg(ThemeToken::Text)
-        };
-        let y = 1 + idx as u16;
-        overlay.fill_rect(Rect::new(1, y, box_w - 2, 1), ' ', row_style);
-        let text = match &item.description {
-            Some(desc) => format!("{} — {desc}", item.label),
-            None => item.label.clone(),
-        };
-        overlay.write_str(
-            2,
-            y,
-            box_w - 1,
-            &truncate_to_width(&text, usize::from(box_w.saturating_sub(3))),
-            row_style,
-            None,
-        );
+        let y = area.y + row_idx as u16;
+        let is_selected = item_idx == menu.selected;
+        let prefix = if is_selected { "→ " } else { "  " };
+        let label = autocomplete_display_label(item);
+        let desc = item
+            .description
+            .as_deref()
+            .map(normalize_single_line)
+            .filter(|d| !d.is_empty());
+
+        if let Some(desc_text) = desc
+            && list_w > 40
+        {
+            let eff_primary = primary_col_w.min(list_w.saturating_sub(6)).max(1);
+            let max_primary = eff_primary.saturating_sub(2).max(1);
+            let trunc_label = render_truncate_to_width(label, max_primary, "");
+            let trunc_w = display_width(&trunc_label);
+            let spacing = eff_primary.saturating_sub(trunc_w).max(1);
+            let desc_start = 2 + trunc_w + spacing;
+            let remaining = list_w.saturating_sub(desc_start + 2);
+            if remaining > 10 {
+                let trunc_desc = render_truncate_to_width(&desc_text, remaining, "");
+                let pad = " ".repeat(spacing);
+                if is_selected {
+                    let full = format!("{prefix}{trunc_label}{pad}{trunc_desc}");
+                    buf.write_str(list_x, y, list_right, &full, selected_style, None);
+                } else {
+                    let head = format!("{prefix}{trunc_label}");
+                    let next_x = buf.write_str(list_x, y, list_right, &head, normal_style, None);
+                    let tail = format!("{pad}{trunc_desc}");
+                    buf.write_str(next_x, y, list_right, &tail, muted_style, None);
+                }
+                continue;
+            }
+        }
+
+        let max_w = list_w.saturating_sub(4).max(1);
+        let trunc_label = render_truncate_to_width(label, max_w, "");
+        let line = format!("{prefix}{trunc_label}");
+        let st = if is_selected { selected_style } else { normal_style };
+        buf.write_str(list_x, y, list_right, &line, st, None);
     }
-    buf.composite(&overlay, dest, buf.bounds());
-    Some(dest)
+
+    if show_scroll {
+        let scroll_y = area.y + (end - start) as u16;
+        let scroll_text = format!("  ({}/{})", menu.selected + 1, total);
+        let clipped = render_truncate_to_width(&scroll_text, list_w.saturating_sub(2).max(1), "");
+        buf.write_str(list_x, scroll_y, list_right, &clipped, muted_style, None);
+    }
 }
 
-fn paint_boot_modal(buf: &mut CellBuffer, content: Rect, modal: &BootDecisionModal, theme: &Theme) -> Rect {
+fn paint_boot_modal(buf: &mut CellBuffer, content: Rect, modal: &mut BootDecisionModal, theme: &Theme) -> Rect {
+    if let Some(resume) = &mut modal.resume {
+        resume.render_fullscreen(buf, content, theme);
+        return content;
+    }
     let box_w = content.width.clamp(36, 78);
     let box_h = (8 + modal.payload.options.len() as u16).min(content.height.saturating_sub(2)).max(8);
     let dest = centered_rect(content, box_w, box_h);
@@ -1178,10 +1283,14 @@ fn paint_boot_modal(buf: &mut CellBuffer, content: Rect, modal: &BootDecisionMod
     }
     y += 1;
 
-    for (idx, opt) in modal.payload.options.iter().enumerate() {
-        if y >= box_h.saturating_sub(2) {
-            break;
-        }
+    let max_opt_rows = usize::from(box_h.saturating_sub(2).saturating_sub(y)).max(1);
+    let total_opts = modal.payload.options.len();
+    let scroll_start = if total_opts <= max_opt_rows {
+        0
+    } else {
+        modal.selected.saturating_sub(max_opt_rows / 2).min(total_opts - max_opt_rows)
+    };
+    for (idx, opt) in modal.payload.options.iter().enumerate().skip(scroll_start).take(max_opt_rows) {
         let is_sel = idx == modal.selected;
         let style = if is_sel {
             theme.fg(ThemeToken::Text).bg(theme.color(ThemeToken::SelectedBg)).bold()
@@ -1192,7 +1301,12 @@ fn paint_boot_modal(buf: &mut CellBuffer, content: Rect, modal: &BootDecisionMod
         };
         ov.fill_rect(Rect::new(1, y, box_w - 2, 1), ' ', style);
         let prefix = if is_sel { "▸ " } else { "  " };
-        let label = format!("{prefix}{}. {}", idx + 1, opt.label);
+        let label = match &opt.description {
+            Some(desc) if !desc.is_empty() && !desc.starts_with('{') => {
+                format!("{prefix}{}. {} — {desc}", idx + 1, opt.label)
+            }
+            _ => format!("{prefix}{}. {}", idx + 1, opt.label),
+        };
         ov.write_str(2, y, box_w - 2, &truncate_to_width(&label, inner_w), style, None);
         y += 1;
     }

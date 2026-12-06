@@ -11,9 +11,9 @@ use metis_tui_protocol::{
 };
 use metis_tui_render::Theme;
 use metis_tui_widgets::{
-    AuthLoginModal, HotkeysModal, LogoutSelector, ModelSelector, QuestionnaireModal,
-    ResumeSelector, ScopedModelsSelector, SearchOverlay, SessionStatsModal, SettingsSelector,
-    ThinkingSelector, TreeSelector, wrap_step,
+    AuthLoginModal, HotkeysModal, LogoutSelector, ModelSelector, QuestionnaireModal, ResumeScope,
+    ResumeSelector, ResumeSessionItem, ScopedModelsSelector, SearchOverlay, SessionStatsModal,
+    SettingsSelector, ThinkingSelector, TreeSelector, wrap_step,
 };
 use serde_json::{Map, Value};
 
@@ -56,11 +56,17 @@ pub enum ActiveSelector {
 pub struct BootDecisionModal {
     pub payload: BootDecisionPayload,
     pub selected: usize,
+    pub resume: Option<ResumeSelector>,
 }
 
 impl BootDecisionModal {
     pub fn new(payload: BootDecisionPayload) -> Self {
-        Self { payload, selected: 0 }
+        let resume = (payload.kind == BootDecisionKind::Resume).then(|| build_boot_resume_selector(&payload));
+        Self {
+            payload,
+            selected: 0,
+            resume,
+        }
     }
 
     pub fn is_trust(&self) -> bool {
@@ -84,17 +90,21 @@ impl BootDecisionModal {
         }
     }
 
-    /// Build a reply strictly constrained to `payload.options` (allowlist) and exact cwd/boot binding.
-    pub fn confirm_selected(&self) -> Option<BootReplyPayload> {
-        let opt = self.payload.options.get(self.selected)?;
-        Some(BootReplyPayload {
+    pub fn confirm_choice_id(&self, choice_id: String) -> BootReplyPayload {
+        BootReplyPayload {
             request_id: self.payload.request_id.clone(),
             boot_id: self.payload.boot_id.clone(),
             canonical_cwd: self.payload.canonical_cwd.clone(),
-            choice_id: Some(opt.id.clone()),
+            choice_id: Some(choice_id),
             cancelled: false,
             reason: None,
-        })
+        }
+    }
+
+    /// Build a reply strictly constrained to `payload.options` (allowlist) and exact cwd/boot binding.
+    pub fn confirm_selected(&self) -> Option<BootReplyPayload> {
+        let opt = self.payload.options.get(self.selected)?;
+        Some(self.confirm_choice_id(opt.id.clone()))
     }
 
     /// Fail-closed cancellation reply (`choice_id = None, cancelled = true`).
@@ -108,6 +118,70 @@ impl BootDecisionModal {
             reason: Some(reason.to_string()),
         }
     }
+}
+
+fn build_boot_resume_selector(payload: &BootDecisionPayload) -> ResumeSelector {
+    let scope = match payload.message.as_deref() {
+        Some("scope:all") => ResumeScope::Global,
+        _ => ResumeScope::Local,
+    };
+    let sessions: Vec<ResumeSessionItem> = payload
+        .options
+        .iter()
+        .map(|opt| {
+            let meta = opt
+                .description
+                .as_deref()
+                .filter(|d| d.starts_with('{'))
+                .and_then(|d| serde_json::from_str::<Value>(d).ok());
+            let name = meta
+                .as_ref()
+                .and_then(|v| v.get("n").and_then(Value::as_str))
+                .map(ToString::to_string);
+            let preview = meta
+                .as_ref()
+                .and_then(|v| v.get("p").and_then(Value::as_str))
+                .map(ToString::to_string)
+                .unwrap_or_else(|| opt.label.clone());
+            let message_count = meta
+                .as_ref()
+                .and_then(|v| v.get("m").and_then(Value::as_u64))
+                .unwrap_or(0) as u32;
+            let updated_at_ms = meta
+                .as_ref()
+                .and_then(|v| v.get("t").and_then(Value::as_u64))
+                .unwrap_or(0);
+            let cwd = meta
+                .as_ref()
+                .and_then(|v| v.get("c").and_then(Value::as_str))
+                .unwrap_or(&payload.canonical_cwd)
+                .to_string();
+            let parent_session_path = meta
+                .as_ref()
+                .and_then(|v| v.get("r").and_then(Value::as_str))
+                .map(ToString::to_string);
+            let is_local = meta
+                .as_ref()
+                .and_then(|v| v.get("l").and_then(Value::as_bool))
+                .unwrap_or(scope == ResumeScope::Local);
+            ResumeSessionItem {
+                session_id: opt.id.clone(),
+                name,
+                cwd,
+                path: opt.id.clone(),
+                updated_at_ms,
+                message_count,
+                preview,
+                is_local,
+                parent_session_path,
+            }
+        })
+        .collect();
+    let mut selector = ResumeSelector::new(sessions).with_capabilities(false, true);
+    selector.scope = scope;
+    selector.local_loaded = scope == ResumeScope::Local;
+    selector.global_loaded = scope == ResumeScope::Global;
+    selector
 }
 
 /// Restricted login modal for secret API key / OAuth code entry when no model is configured.

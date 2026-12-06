@@ -404,6 +404,7 @@ fn all_widgets_render_cleanly_without_panics_across_narrow_and_wide_viewports() 
             message_count: 3,
             preview: "hi".into(),
             is_local: true,
+            parent_session_path: None,
         }])
         .render(&mut buf, area, &theme);
 

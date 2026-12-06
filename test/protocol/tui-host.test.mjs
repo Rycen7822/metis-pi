@@ -1817,7 +1817,7 @@ test("session.list and --resume paginate >256 KiB catalogs under control credit 
 		const wireBytes = Buffer.byteLength(JSON.stringify(resp), "utf8") + 1;
 		assert.ok(wireBytes < 68 * 1024, `session.list frame exceeded budget: ${wireBytes}`);
 		harness.send({ v: PROTOCOL_MAJOR, lane: "control", type: "credit", payload: { lane: "control", bytes: wireBytes } });
-		assert.deepEqual(resp.payload.result.capabilities, { rename: false, delete: false });
+		assert.deepEqual(resp.payload.result.capabilities, { rename: true, delete: true });
 		collected.push(...resp.payload.result.sessions);
 		pages += 1;
 		if (!resp.payload.result.hasMore) break;
@@ -2573,10 +2573,23 @@ test("cli host handles external user/custom messages, startup preflight error, n
 		payload: { sessionEpoch: 1, draftRev: 1, trigger: "slash", cursor: 1, coordUnit: "utf16_code_unit", prefix: "", lineText: "/", limit: 50 },
 	});
 	const compAll = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "comp-unimpl");
+	assert.equal(compAll.payload.items[0]?.label, "/settings");
+	assert.equal(compAll.payload.items[1]?.label, "/model");
+	assert.ok(compAll.payload.items[1]?.description?.includes("<provider/model>"));
 	assert.equal(compAll.payload.items.some((i) => i.label === "/share"), true);
 	assert.equal(compAll.payload.items.some((i) => i.label === "/bug"), true);
 	assert.equal(compAll.payload.items.some((i) => i.label === "/debug"), true);
 	assert.equal(compAll.payload.items.some((i) => i.label === "/hibernate"), true);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "comp-fuzzy",
+		type: "completion.query",
+		payload: { sessionEpoch: 1, draftRev: 1, trigger: "slash", cursor: 3, coordUnit: "utf16_code_unit", prefix: "sm", lineText: "/sm" },
+	});
+	const compFuzzy = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "comp-fuzzy");
+	assert.ok(compFuzzy.payload.items.some((i) => i.label === "/scoped-models"));
 
 	harness.send({
 		v: PROTOCOL_MAJOR,

@@ -43,30 +43,30 @@ const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(500);
 
 const DORMANT_SLASH_CATALOG: &[(&str, &str)] = &[
     ("/settings", "Open settings menu"),
-    ("/model", "Select model (opens selector)"),
+    ("/model", "<provider/model> — Select model (opens selector UI)"),
+    ("/tree", "Navigate session tree (switch branches)"),
+    ("/thinking", "<level> — Set thinking level"),
     ("/scoped-models", "Enable/disable models for Ctrl+P cycling"),
-    ("/thinking", "Select thinking level"),
-    ("/export", "Export session to HTML or JSONL"),
-    ("/import", "Import a JSONL session file"),
-    ("/share", "Export shareable HTML session"),
-    ("/copy", "Copy last assistant message to clipboard"),
+    ("/export", "Export session (HTML default, or specify path: .html/.jsonl)"),
+    ("/import", "Import a JSONL session, preserving its ID and working directory"),
+    ("/share", "Share session info / export path"),
+    ("/bug", "<description> — Report an issue or inspect diagnostics"),
+    ("/copy", "Copy last agent message to clipboard"),
     ("/name", "Set session display name"),
     ("/session", "Show session info and stats"),
     ("/changelog", "Show changelog entries"),
     ("/hotkeys", "Show all keyboard shortcuts"),
-    ("/fork", "Create a new fork from a previous message"),
-    ("/tree", "Navigate session tree"),
-    ("/login", "Login with OAuth or API key"),
-    ("/logout", "Logout from provider"),
+    ("/fork", "Create a new fork from a previous user message"),
+    ("/clone", "Duplicate the current session at the current position"),
+    ("/trust", "Save project trust decision for future sessions"),
+    ("/login", "<provider> — Configure provider authentication"),
+    ("/logout", "Remove provider authentication"),
     ("/new", "Start a new session"),
     ("/compact", "Manually compact the session context"),
-    ("/resume", "Resume a different session"),
-    ("/clone", "Clone the current session"),
-    ("/reload", "Reload keybindings, extensions, skills, prompts, and themes"),
-    ("/trust", "Manage project trust status"),
-    ("/hibernate", "Hibernate Node host while keeping transcript open"),
-    ("/bug", "Show issue reporting info"),
-    ("/debug", "Show TUI runtime diagnostics"),
+    ("/resume", "Resume another session"),
+    ("/reload", "Reload keybindings, extensions, skills, prompts, themes, and context files"),
+    ("/hibernate", "Hibernate Node backend (0 MiB idle RAM)"),
+    ("/debug", "Show native TUI and session diagnostics"),
     ("/quit", "Quit metis"),
     ("/exit", "Quit metis"),
 ];
@@ -93,6 +93,8 @@ pub struct AppState {
     pub cwd_path: PathBuf,
     pub exit_dump: bool,
     pub should_quit: bool,
+    pub boot_resume_cancelling: bool,
+    pub boot_exit_message: Option<String>,
     pub search_daemon_enabled: bool,
     pub double_escape_action: String,
     pub copy_on_select: bool,
@@ -151,6 +153,8 @@ impl AppState {
             cwd_path,
             exit_dump,
             should_quit: false,
+            boot_resume_cancelling: false,
+            boot_exit_message: None,
             search_daemon_enabled: false,
             double_escape_action: "tree".to_string(),
             copy_on_select: false,
@@ -851,6 +855,13 @@ impl AppState {
                         self.store.doc.append_bash_chunk(&id, &chunk);
                     }
                 }
+                StoreEffect::BootCancelledExit(msg) => {
+                    self.modals.boot = None;
+                    self.store.boot_resume_loading = false;
+                    self.boot_resume_cancelling = true;
+                    self.boot_exit_message = Some(msg);
+                    self.should_quit = true;
+                }
             }
         }
         if let Some((entry_id, block_id)) = body_part_target
@@ -889,6 +900,13 @@ impl AppState {
 
     pub fn handle_host_disconnected(&mut self, reason: String, diagnostics: String) {
         self.mark_full_dirty();
+        self.store.boot_resume_loading = false;
+        if self.boot_resume_cancelling {
+            self.boot_exit_message
+                .get_or_insert_with(|| "No session selected".to_string());
+            self.should_quit = true;
+            return;
+        }
         self.pending_prompts.clear();
         self.pending_ops.clear();
         self.active_bash_entry_id = None;
@@ -1043,7 +1061,14 @@ impl AppState {
                 Vec::new()
             }
             FocusTarget::OverlayView => panels::handle_metis_overlay_paste(self, text),
-            FocusTarget::BootModal => Vec::new(),
+            FocusTarget::BootModal => {
+                if let Some(boot) = &mut self.modals.boot
+                    && let Some(resume) = &mut boot.resume
+                {
+                    let _ = resume.handle_paste(text);
+                }
+                Vec::new()
+            }
             FocusTarget::Autocomplete | FocusTarget::Composer => {
                 self.composer.insert_paste(text);
                 self.maybe_completion_query_cmd()
@@ -1059,6 +1084,15 @@ impl AppState {
 
         if self.modals.boot.is_some() {
             return self.handle_boot_modal_key(seq, ctx);
+        }
+        if self.store.boot_resume_loading
+            && (matches_key(seq, "escape", ctx) || matches_key(seq, "ctrl+c", ctx))
+        {
+            self.store.boot_resume_loading = false;
+            self.boot_resume_cancelling = true;
+            self.boot_exit_message = Some("No session selected".to_string());
+            self.should_quit = true;
+            return vec![AppCommand::Quit { exit_dump: false }];
         }
         if self.modals.login.is_some() {
             return self.handle_login_modal_key(seq, ctx);
@@ -1315,18 +1349,8 @@ impl AppState {
                 )];
             }
         }
-        if matches_key(seq, "pageUp", ctx) {
-            let step = usize::from(self.last_geometry.transcript.height.max(6));
-            self.store.doc.scroll_by(-(step as i32), step);
-            return self.sync_viewport_history_cmds(step);
-        }
-        if matches_key(seq, "pageDown", ctx) {
-            let step = usize::from(self.last_geometry.transcript.height.max(6));
-            self.store.doc.scroll_by(step as i32, step);
-            return self.maybe_rehydrate_visible_cmds(step);
-        }
-
         if self.composer.autocomplete.is_some() {
+            let page_size = self.layout_cfg.autocomplete_max_visible.clamp(3, 20);
             if matches_key(seq, "up", ctx) {
                 if let Some(m) = &mut self.composer.autocomplete {
                     m.move_up();
@@ -1339,8 +1363,28 @@ impl AppState {
                 }
                 return Vec::new();
             }
+            if matches_key(seq, "pageUp", ctx) {
+                if let Some(m) = &mut self.composer.autocomplete {
+                    m.page_up(page_size);
+                }
+                return Vec::new();
+            }
+            if matches_key(seq, "pageDown", ctx) {
+                if let Some(m) = &mut self.composer.autocomplete {
+                    m.page_down(page_size);
+                }
+                return Vec::new();
+            }
             if matches_key(seq, "tab", ctx) {
+                let was_slash_name = self
+                    .composer
+                    .autocomplete
+                    .as_ref()
+                    .is_some_and(|m| m.is_slash_command);
                 self.composer.accept_completion();
+                if was_slash_name {
+                    return self.maybe_completion_query_cmd();
+                }
                 return Vec::new();
             }
             if matches_key(seq, "enter", ctx) {
@@ -1348,15 +1392,27 @@ impl AppState {
                     .composer
                     .autocomplete
                     .as_ref()
-                    .and_then(|m| m.selected_item())
-                    .is_some_and(|item| item.kind.as_deref() == Some("command"))
-                    && self.composer.text().starts_with('/')
-                    && !self.composer.text().contains(char::is_whitespace);
+                    .is_some_and(|m| {
+                        m.is_slash_command
+                            && m.selected_item()
+                                .is_some_and(|item| item.kind.as_deref() == Some("command"))
+                    });
                 self.composer.accept_completion();
                 if !submits_command {
                     return Vec::new();
                 }
             }
+        }
+
+        if matches_key(seq, "pageUp", ctx) {
+            let step = usize::from(self.last_geometry.transcript.height.max(6));
+            self.store.doc.scroll_by(-(step as i32), step);
+            return self.sync_viewport_history_cmds(step);
+        }
+        if matches_key(seq, "pageDown", ctx) {
+            let step = usize::from(self.last_geometry.transcript.height.max(6));
+            self.store.doc.scroll_by(step as i32, step);
+            return self.maybe_rehydrate_visible_cmds(step);
         }
 
         self.handle_composer_key(seq, ctx)
@@ -1382,6 +1438,24 @@ impl AppState {
         now: Instant,
     ) -> Vec<AppCommand> {
         self.mark_full_dirty();
+        if self.modals.boot.as_ref().is_some_and(|b| b.resume.is_some()) {
+            let w_ev = self.translate_widget_mouse(event);
+            let outcome = self
+                .modals
+                .boot
+                .as_mut()
+                .and_then(|b| b.resume.as_mut())
+                .map(|r| r.handle_mouse(w_ev));
+            if let Some(metis_tui_widgets::SelectorOutcome::Action(
+                metis_tui_widgets::ResumeSelectorAction::Resume { session_id },
+            )) = outcome
+                && let Some(modal) = self.modals.boot.take()
+            {
+                let reply = modal.confirm_choice_id(session_id);
+                return vec![AppCommand::control(None, Message::BootReply(reply))];
+            }
+            return Vec::new();
+        }
         if let Some(boot) = &mut self.modals.boot {
             if event.action == MouseAction::WheelUp {
                 boot.move_up();
@@ -1419,6 +1493,65 @@ impl AppState {
         if !self.modals.overlays.is_empty() {
             let w_ev = self.translate_widget_mouse(event);
             return panels::handle_metis_overlay_mouse(self, w_ev);
+        }
+
+        let ac_rect = self.last_geometry.autocomplete;
+        if let Some(item_rows) = self
+            .composer
+            .autocomplete
+            .as_ref()
+            .filter(|_| !ac_rect.is_empty() && ac_rect.contains(event.x, event.y))
+            .map(|m| m.visible_item_rows(self.layout_cfg.autocomplete_max_visible, usize::from(ac_rect.height)))
+        {
+            match event.action {
+                MouseAction::WheelUp => {
+                    if let Some(m) = &mut self.composer.autocomplete {
+                        m.scroll_by(-1);
+                    }
+                    return Vec::new();
+                }
+                MouseAction::WheelDown => {
+                    if let Some(m) = &mut self.composer.autocomplete {
+                        m.scroll_by(1);
+                    }
+                    return Vec::new();
+                }
+                MouseAction::Press if event.button == MouseButton::Left => {
+                    let local_row = usize::from(event.y - ac_rect.y);
+                    if let Some(m) = &mut self.composer.autocomplete {
+                        let (start, end) = m.visible_range(item_rows);
+                        let item_idx = start + local_row;
+                        if item_idx < end {
+                            m.selected = item_idx;
+                            self.last_left_press = Some((event.x, event.y));
+                        }
+                    }
+                    return Vec::new();
+                }
+                MouseAction::Release => {
+                    if self.last_left_press.take() == Some((event.x, event.y)) {
+                        let local_row = usize::from(event.y - ac_rect.y);
+                        let clicked = self.composer.autocomplete.as_mut().and_then(|m| {
+                            let (start, end) = m.visible_range(item_rows);
+                            let item_idx = start + local_row;
+                            if item_idx < end {
+                                m.selected = item_idx;
+                                Some(m.is_slash_command)
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(was_slash_name) = clicked {
+                            self.composer.accept_completion();
+                            if was_slash_name {
+                                return self.maybe_completion_query_cmd();
+                            }
+                        }
+                    }
+                    return Vec::new();
+                }
+                _ => return Vec::new(),
+            }
         }
 
         let sticky_header = self.last_geometry.sticky_header;
@@ -1660,6 +1793,59 @@ impl AppState {
     }
 
     fn handle_boot_modal_key(&mut self, seq: &str, ctx: KeyContext) -> Vec<AppCommand> {
+        if self.modals.boot.as_ref().is_some_and(|m| m.resume.is_some()) {
+            let Some(key) = tty_seq_to_widget_key(seq, ctx) else {
+                return Vec::new();
+            };
+            let outcome = self
+                .modals
+                .boot
+                .as_mut()
+                .and_then(|m| m.resume.as_mut())
+                .map(|r| r.handle_key(key));
+            match outcome {
+                Some(metis_tui_widgets::SelectorOutcome::Closed) => {
+                    if let Some(modal) = self.modals.boot.take() {
+                        self.boot_resume_cancelling = true;
+                        let reply = modal.cancel("user_cancelled");
+                        return vec![AppCommand::control(None, Message::BootReply(reply))];
+                    }
+                }
+                Some(metis_tui_widgets::SelectorOutcome::Action(action)) => {
+                    use metis_tui_widgets::{ResumeScope, ResumeSelectorAction};
+                    match action {
+                        ResumeSelectorAction::Resume { session_id } => {
+                            if let Some(modal) = self.modals.boot.take() {
+                                let reply = modal.confirm_choice_id(session_id);
+                                return vec![AppCommand::control(None, Message::BootReply(reply))];
+                            }
+                        }
+                        ResumeSelectorAction::ScopeChanged(scope) => {
+                            if let Some(modal) = self.modals.boot.take() {
+                                self.store.boot_resume_loading = true;
+                                let tag = match scope {
+                                    ResumeScope::Local => "__scope__:local",
+                                    ResumeScope::Global => "__scope__:all",
+                                };
+                                let reply = modal.confirm_choice_id(tag.to_string());
+                                return vec![AppCommand::control(None, Message::BootReply(reply))];
+                            }
+                        }
+                        ResumeSelectorAction::Delete { session_id } => {
+                            if !session_id.starts_with("__")
+                                && let Some(modal) = self.modals.boot.take()
+                            {
+                                let reply = modal.confirm_choice_id(format!("__delete__:{session_id}"));
+                                return vec![AppCommand::control(None, Message::BootReply(reply))];
+                            }
+                        }
+                        ResumeSelectorAction::Rename { .. } => {}
+                    }
+                }
+                _ => {}
+            }
+            return Vec::new();
+        }
         let Some(modal) = &mut self.modals.boot else {
             return Vec::new();
         };
@@ -2103,16 +2289,38 @@ impl AppState {
             }];
         }
         if !self.store.connection.is_ready() {
-            if query.trigger == CompletionTrigger::Slash {
+            if query.trigger == CompletionTrigger::Slash && query.line_text.trim_start().starts_with('/') {
                 let needle = query.prefix.to_ascii_lowercase();
-                let items: Vec<CompletionItem> = DORMANT_SLASH_CATALOG
+                let mut scored: Vec<(usize, i32, (&str, &str))> = DORMANT_SLASH_CATALOG
                     .iter()
-                    .filter(|(cmd, _)| cmd.trim_start_matches('/').starts_with(&needle))
-                    .take(query.limit as usize)
-                    .map(|(cmd, desc)| CompletionItem {
+                    .enumerate()
+                    .filter_map(|(idx, &(cmd, desc))| {
+                        let bare = cmd.trim_start_matches('/');
+                        let score = if needle.is_empty() {
+                            0
+                        } else if bare == needle {
+                            -200
+                        } else if bare.starts_with(&needle) {
+                            -100
+                        } else if bare.contains(&needle) {
+                            -50
+                        } else if is_subsequence(&needle, bare) {
+                            0
+                        } else {
+                            return None;
+                        };
+                        Some((idx, score, (cmd, desc)))
+                    })
+                    .collect();
+                if !needle.is_empty() {
+                    scored.sort_by_key(|&(idx, score, _)| (score, idx));
+                }
+                let items: Vec<CompletionItem> = scored
+                    .into_iter()
+                    .map(|(_, _, (cmd, desc))| CompletionItem {
                         value: format!("{cmd} "),
-                        label: (*cmd).to_string(),
-                        description: Some((*desc).to_string()),
+                        label: cmd.to_string(),
+                        description: Some(desc.to_string()),
                         kind: Some("command".to_string()),
                     })
                     .collect();
@@ -2135,6 +2343,16 @@ impl AppState {
         self.pending_search = None;
         vec![AppCommand::SendEnvelope(Box::new(host_env))]
     }
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut hay = haystack.chars();
+    for nc in needle.chars() {
+        if !hay.any(|hc| hc == nc) {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]

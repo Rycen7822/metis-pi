@@ -535,6 +535,7 @@ fn pi_selectors_state_transitions_and_host_actions() {
             message_count: 5,
             preview: "first".into(),
             is_local: true,
+            parent_session_path: None,
         },
         ResumeSessionItem {
             session_id: "s2".into(),
@@ -545,6 +546,7 @@ fn pi_selectors_state_transitions_and_host_actions() {
             message_count: 20,
             preview: "global".into(),
             is_local: false,
+            parent_session_path: None,
         },
     ]);
     assert_eq!(rs.visible_indices().len(), 1);

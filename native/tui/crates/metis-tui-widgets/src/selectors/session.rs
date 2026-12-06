@@ -1,14 +1,15 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use metis_tui_render::{CellBuffer, Rect, Theme, ThemeToken};
+use metis_tui_render::{CellBuffer, Rect, Style, Theme, ThemeToken, display_width, truncate_to_width};
 
-use crate::input::{InlineEditEvent, KeyCode, KeyEvent, TextField};
+use crate::input::{InlineEditEvent, KeyCode, KeyEvent, MouseButton, MouseEvent, MouseKind, TextField};
 use crate::ui::{
     SelectorOutcome, centered_rect, draw_panel_box, move_list_selection, paint_clipped,
     paint_selectable_row, scroll_window, shorten_home,
 };
 
-use super::fuzzy::fuzzy_filter_indices_into;
+use super::fuzzy::fuzzy_match;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TreeFilterMode {
@@ -378,25 +379,25 @@ pub enum ResumeScope {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ResumeSort {
     #[default]
+    Threaded,
     Recent,
-    Name,
-    Messages,
+    Fuzzy,
 }
 
 impl ResumeSort {
     pub const fn next(self) -> Self {
         match self {
-            Self::Recent => Self::Name,
-            Self::Name => Self::Messages,
-            Self::Messages => Self::Recent,
+            Self::Threaded => Self::Recent,
+            Self::Recent => Self::Fuzzy,
+            Self::Fuzzy => Self::Threaded,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Recent => "recent",
-            Self::Name => "name",
-            Self::Messages => "messages",
+            Self::Threaded => "Threaded",
+            Self::Recent => "Recent",
+            Self::Fuzzy => "Fuzzy",
         }
     }
 }
@@ -411,6 +412,7 @@ pub struct ResumeSessionItem {
     pub message_count: u32,
     pub preview: String,
     pub is_local: bool,
+    pub parent_session_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -429,6 +431,14 @@ enum ResumeMode {
 }
 
 #[derive(Debug, Clone)]
+struct DisplaySessionRow {
+    idx: usize,
+    depth: usize,
+    is_last: bool,
+    ancestor_continues: Vec<bool>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ResumeSelector {
     pub sessions: Vec<ResumeSessionItem>,
     pub scope: ResumeScope,
@@ -439,11 +449,19 @@ pub struct ResumeSelector {
     rename_input: TextField,
     mode: ResumeMode,
     pub mutations_enabled: bool,
+    pub rename_enabled: bool,
+    pub delete_enabled: bool,
+    pub current_session_path: Option<String>,
+    pub loading: bool,
+    pub status_message: Option<(String, bool)>,
     pub local_loaded: bool,
     pub global_loaded: bool,
     pub list_gen: u64,
     pub selected: usize,
     pub scroll: usize,
+    last_list_area: Rect,
+    last_start_index: usize,
+    last_end_index: usize,
 }
 
 impl ResumeSelector {
@@ -451,23 +469,37 @@ impl ResumeSelector {
         Self {
             sessions,
             scope: ResumeScope::Local,
-            sort: ResumeSort::Recent,
+            sort: ResumeSort::Threaded,
             named_only: false,
             show_paths: false,
             query: TextField::single_line(),
             rename_input: TextField::single_line(),
             mode: ResumeMode::Browse,
             mutations_enabled: true,
+            rename_enabled: true,
+            delete_enabled: true,
+            current_session_path: None,
+            loading: false,
+            status_message: None,
             local_loaded: false,
             global_loaded: false,
             list_gen: 1,
             selected: 0,
             scroll: 0,
+            last_list_area: Rect::default(),
+            last_start_index: 0,
+            last_end_index: 0,
         }
     }
 
-    pub fn with_mutations_enabled(mut self, enabled: bool) -> Self {
-        self.mutations_enabled = enabled;
+    pub fn with_mutations_enabled(self, enabled: bool) -> Self {
+        self.with_capabilities(enabled, enabled)
+    }
+
+    pub fn with_capabilities(mut self, rename: bool, delete: bool) -> Self {
+        self.rename_enabled = rename;
+        self.delete_enabled = delete;
+        self.mutations_enabled = rename || delete;
         self
     }
 
@@ -480,11 +512,12 @@ impl ResumeSelector {
     }
 
     pub fn modal_rect(&self, area: Rect) -> Rect {
-        centered_rect(area, area.width.min(96), area.height.min(24))
+        let h = area.height.min(22).max(12.min(area.height));
+        Rect::new(area.x, area.y, area.width, h)
     }
 
-    pub fn visible_indices(&self) -> Vec<usize> {
-        let mut base: Vec<usize> = self
+    fn display_rows(&self) -> Vec<DisplaySessionRow> {
+        let base: Vec<usize> = self
             .sessions
             .iter()
             .enumerate()
@@ -495,37 +528,55 @@ impl ResumeSelector {
             .map(|(i, _)| i)
             .collect();
 
-        match self.sort {
-            ResumeSort::Recent => base.sort_by(|&a, &b| {
-                self.sessions[b].updated_at_ms.cmp(&self.sessions[a].updated_at_ms)
-            }),
-            ResumeSort::Name => base.sort_by(|&a, &b| {
-                let na = self.sessions[a].name.as_deref().unwrap_or(&self.sessions[a].session_id);
-                let nb = self.sessions[b].name.as_deref().unwrap_or(&self.sessions[b].session_id);
-                na.to_lowercase().cmp(&nb.to_lowercase())
-            }),
-            ResumeSort::Messages => base.sort_by(|&a, &b| {
-                self.sessions[b].message_count.cmp(&self.sessions[a].message_count)
-            }),
-        }
-
         let q = self.query.text().trim();
         if q.is_empty() {
-            return base;
-        }
-        let filtered = fuzzy_filter_indices_into(&base, q, |&idx, buf| {
-            let s = &self.sessions[idx];
-            if let Some(name) = s.name.as_deref() {
-                buf.push_str(name);
+            if self.sort == ResumeSort::Threaded {
+                return build_flattened_session_tree(&self.sessions, &base);
             }
-            buf.push(' ');
-            buf.push_str(&s.preview);
-            buf.push(' ');
-            buf.push_str(&s.cwd);
-            buf.push(' ');
-            buf.push_str(&s.session_id);
-        });
-        filtered.into_iter().map(|pos| base[pos]).collect()
+            let mut sorted = base;
+            sorted.sort_by(|&a, &b| {
+                self.sessions[b].updated_at_ms.cmp(&self.sessions[a].updated_at_ms)
+            });
+            return sorted
+                .into_iter()
+                .map(|idx| DisplaySessionRow {
+                    idx,
+                    depth: 0,
+                    is_last: true,
+                    ancestor_continues: Vec::new(),
+                })
+                .collect();
+        }
+
+        let mut scored: Vec<(usize, i32)> = base
+            .iter()
+            .filter_map(|&idx| match_resume_query(&self.sessions[idx], q).map(|score| (idx, score)))
+            .collect();
+        match self.sort {
+            ResumeSort::Fuzzy => scored.sort_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| self.sessions[b.0].updated_at_ms.cmp(&self.sessions[a.0].updated_at_ms))
+            }),
+            ResumeSort::Threaded | ResumeSort::Recent => scored.sort_by(|a, b| {
+                self.sessions[b.0]
+                    .updated_at_ms
+                    .cmp(&self.sessions[a.0].updated_at_ms)
+                    .then_with(|| a.1.cmp(&b.1))
+            }),
+        }
+        scored
+            .into_iter()
+            .map(|(idx, _)| DisplaySessionRow {
+                idx,
+                depth: 0,
+                is_last: true,
+                ancestor_continues: Vec::new(),
+            })
+            .collect()
+    }
+
+    pub fn visible_indices(&self) -> Vec<usize> {
+        self.display_rows().into_iter().map(|r| r.idx).collect()
     }
 
     pub fn handle_paste(&mut self, text: &str) -> bool {
@@ -548,6 +599,27 @@ impl ResumeSelector {
         matches!(self.mode, ResumeMode::DeleteConfirm { .. })
     }
 
+    fn is_current_session(&self, item: &ResumeSessionItem) -> bool {
+        self.current_session_path
+            .as_deref()
+            .is_some_and(|cur| !cur.is_empty() && cur == item.path)
+    }
+
+    fn start_delete_confirm(&mut self, vis: &[usize]) {
+        let Some(&idx) = vis.get(self.selected) else {
+            return;
+        };
+        let item = &self.sessions[idx];
+        if self.is_current_session(item) {
+            self.status_message = Some(("Cannot delete the currently active session".to_string(), true));
+            return;
+        }
+        self.status_message = None;
+        self.mode = ResumeMode::DeleteConfirm {
+            session_id: item.session_id.clone(),
+        };
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<ResumeSelectorAction> {
         match &self.mode {
             ResumeMode::Rename { session_id } => {
@@ -566,7 +638,7 @@ impl ResumeSelector {
                 return SelectorOutcome::Handled;
             }
             ResumeMode::DeleteConfirm { session_id } => {
-                if key.code == KeyCode::Esc || key.is_plain_char('n') || key.is_plain_char('N') {
+                if key.code == KeyCode::Esc || key.is_ctrl('c') || key.is_plain_char('n') || key.is_plain_char('N') {
                     self.mode = ResumeMode::Browse;
                     return SelectorOutcome::Handled;
                 }
@@ -582,9 +654,10 @@ impl ResumeSelector {
             ResumeMode::Browse => {}
         }
 
-        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+        if (key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c') {
             return SelectorOutcome::Closed;
         }
+        self.status_message = None;
         if key.code == KeyCode::Tab || key.is_ctrl('g') {
             self.scope = match self.scope {
                 ResumeScope::Local => ResumeScope::Global,
@@ -608,7 +681,7 @@ impl ResumeSelector {
             return SelectorOutcome::Handled;
         }
         let vis = self.visible_indices();
-        if self.mutations_enabled && key.is_ctrl('r') {
+        if self.rename_enabled && key.is_ctrl('r') {
             if let Some(&idx) = vis.get(self.selected) {
                 let s = &self.sessions[idx];
                 self.rename_input.set_text(s.name.clone().unwrap_or_default());
@@ -616,12 +689,16 @@ impl ResumeSelector {
             }
             return SelectorOutcome::Handled;
         }
-        if self.mutations_enabled && key.is_ctrl('d') {
-            if let Some(&idx) = vis.get(self.selected) {
-                self.mode = ResumeMode::DeleteConfirm {
-                    session_id: self.sessions[idx].session_id.clone(),
-                };
-            }
+        if self.delete_enabled && key.is_ctrl('d') {
+            self.start_delete_confirm(&vis);
+            return SelectorOutcome::Handled;
+        }
+        if self.delete_enabled
+            && key.code == KeyCode::Backspace
+            && key.modifiers.ctrl
+            && self.query.text().is_empty()
+        {
+            self.start_delete_confirm(&vis);
             return SelectorOutcome::Handled;
         }
         if key.code == KeyCode::Enter && key.modifiers.is_empty() {
@@ -642,88 +719,582 @@ impl ResumeSelector {
         SelectorOutcome::Ignored
     }
 
+    pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<ResumeSelectorAction> {
+        let vis = self.visible_indices();
+        match event.kind {
+            MouseKind::WheelUp => {
+                self.selected = self.selected.saturating_sub(1);
+                SelectorOutcome::Handled
+            }
+            MouseKind::WheelDown => {
+                if !vis.is_empty() {
+                    self.selected = (self.selected + 1).min(vis.len() - 1);
+                }
+                SelectorOutcome::Handled
+            }
+            MouseKind::Press if event.button == MouseButton::Left => {
+                if self.last_list_area.contains(event.x, event.y) {
+                    let row = self.last_start_index + usize::from(event.y - self.last_list_area.y);
+                    if row < self.last_end_index && row < vis.len() {
+                        self.selected = row;
+                    }
+                }
+                SelectorOutcome::Handled
+            }
+            MouseKind::Click if event.button == MouseButton::Left => {
+                if self.last_list_area.contains(event.x, event.y) {
+                    let row = self.last_start_index + usize::from(event.y - self.last_list_area.y);
+                    if row < self.last_end_index && let Some(&idx) = vis.get(row) {
+                        self.selected = row;
+                        return SelectorOutcome::Action(ResumeSelectorAction::Resume {
+                            session_id: self.sessions[idx].session_id.clone(),
+                        });
+                    }
+                }
+                SelectorOutcome::Handled
+            }
+            _ => SelectorOutcome::Ignored,
+        }
+    }
+
     pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
         let modal = self.modal_rect(area);
-        let scope_lbl = if self.scope == ResumeScope::Local { "local" } else { "global" };
-        let badge = format!(
-            "{scope_lbl} · sort:{}{}",
-            self.sort.label(),
-            if self.named_only { " · named" } else { "" }
-        );
-        let inner = draw_panel_box(buf, modal, "Resume Session", Some(&badge), theme);
-        if inner.is_empty() {
+        self.render_in_rect(buf, modal, theme);
+    }
+
+    pub fn render_fullscreen(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
+        buf.fill_rect(area, ' ', Style::default());
+        let start_y = area.y.saturating_add(u16::from(area.height > 16));
+        let rect = Rect::new(area.x, start_y, area.width, area.height.saturating_sub(start_y - area.y));
+        self.render_in_rect(buf, rect, theme);
+    }
+
+    fn render_in_rect(&mut self, buf: &mut CellBuffer, rect: Rect, theme: &Theme) {
+        if rect.is_empty() || rect.height < 4 {
             return;
         }
+        buf.fill_rect(rect, ' ', Style::default());
+
+        let width = usize::from(rect.width);
+        let accent = theme.fg(ThemeToken::Accent);
+        let accent_bold = accent.bold();
         let text_s = theme.fg(ThemeToken::Text);
+        let text_bold = text_s.bold();
+        let muted = theme.fg(ThemeToken::Muted);
         let dim = theme.fg(ThemeToken::Dim);
-        let warn = theme.fg(ThemeToken::Warning).bold();
+        let warn = theme.fg(ThemeToken::Warning);
+        let err = theme.fg(ThemeToken::Error);
         let sel_bg = theme.color(ThemeToken::SelectedBg);
 
-        paint_clipped(buf, inner.x, inner.y, inner.width, &format!("> {}", self.query.display_text()), text_s);
-        if inner.height < 2 {
+        let rule = "─".repeat(width);
+        let mut y = rect.y;
+        buf.write_str(rect.x, y, rect.right(), &rule, accent, None);
+        y += 1;
+        if y >= rect.bottom().saturating_sub(1) {
             return;
         }
-        let vis = self.visible_indices();
-        let list_y = inner.y + 1;
-        let list_h = usize::from(inner.height.saturating_sub(2).max(1));
-        self.scroll = scroll_window(vis.len(), self.selected, list_h, self.scroll);
+        y += 1;
 
-        for dy in 0..list_h {
-            let v_idx = self.scroll + dy;
-            let Some(&idx) = vis.get(v_idx) else {
-                break;
-            };
-            let s = &self.sessions[idx];
-            let y = list_y + dy as u16;
-            let title = s.name.as_deref().unwrap_or(&s.preview);
-            let extra = if self.show_paths {
-                format!(" · {}", shorten_home(&s.path))
+        if y < rect.bottom().saturating_sub(1) {
+            let title = if self.scope == ResumeScope::Local {
+                "Resume Session (Current Folder)"
             } else {
-                String::new()
+                "Resume Session (All)"
             };
-            let line = format!("{title} ({} msgs){extra}", s.message_count);
-            paint_selectable_row(
-                buf,
-                Rect::new(inner.x, y, inner.width, 1),
-                &line,
-                v_idx == self.selected,
-                text_s,
-                sel_bg,
-            );
+            let scope_parts: Vec<(String, Style)> = if self.loading {
+                vec![
+                    ("○ Current Folder | ".to_string(), muted),
+                    ("Loading ...".to_string(), accent),
+                ]
+            } else if self.scope == ResumeScope::Local {
+                vec![
+                    ("◉ Current Folder".to_string(), accent),
+                    (" | ○ All".to_string(), muted),
+                ]
+            } else {
+                vec![
+                    ("○ Current Folder | ".to_string(), muted),
+                    ("◉ All".to_string(), accent),
+                ]
+            };
+            let name_lbl = if self.named_only { "Named" } else { "All" };
+            let mut right_parts = scope_parts;
+            right_parts.push(("  Name: ".to_string(), muted));
+            right_parts.push((name_lbl.to_string(), accent));
+            right_parts.push(("  Sort: ".to_string(), muted));
+            right_parts.push((self.sort.label().to_string(), accent));
+            let right_w: usize = right_parts.iter().map(|(s, _)| display_width(s)).sum();
+
+            let avail_left = width.saturating_sub(right_w + 1);
+            let left_clipped = truncate_to_width(title, avail_left, "");
+            let mut x = buf.write_str(rect.x, y, rect.right(), &left_clipped, text_bold, None);
+            let target_rx = rect.x + width.saturating_sub(right_w) as u16;
+            if target_rx > x {
+                x = target_rx;
+            }
+            for (seg, st) in &right_parts {
+                x = buf.write_str(x, y, rect.right(), seg, *st, None);
+            }
+            y += 1;
         }
 
-        if inner.height >= 3 {
-            let fy = inner.bottom() - 1;
+        if y < rect.bottom().saturating_sub(1) {
             match &self.mode {
-                ResumeMode::Browse => {
-                    let footer = if self.mutations_enabled {
-                        "Tab scope · Ctrl+S sort · Ctrl+N named · Ctrl+P path · Ctrl+R rename · Ctrl+D delete"
-                    } else {
-                        "Tab scope · Ctrl+S sort · Ctrl+N named · Ctrl+P path · Enter resume"
-                    };
-                    paint_clipped(buf, inner.x, fy, inner.width, footer, dim);
+                ResumeMode::DeleteConfirm { .. } => {
+                    let msg = "Delete session? enter confirm · esc cancel";
+                    buf.write_str(rect.x, y, rect.right(), &truncate_to_width(msg, width, "…"), err, None);
+                    y += 2;
                 }
                 ResumeMode::Rename { .. } => {
-                    paint_clipped(
-                        buf,
-                        inner.x,
-                        fy,
-                        inner.width,
-                        &format!("Rename: {} (Enter save · Esc cancel)", self.rename_input.display_text()),
-                        warn,
-                    );
+                    let msg = format!("Rename: {}  (enter save · esc cancel)", self.rename_input.display_text());
+                    buf.write_str(rect.x, y, rect.right(), &truncate_to_width(&msg, width, "…"), accent, None);
+                    y += 2;
                 }
-                ResumeMode::DeleteConfirm { session_id } => {
-                    paint_clipped(
-                        buf,
-                        inner.x,
-                        fy,
-                        inner.width,
-                        &format!("Delete session {session_id}? [y/Enter] confirm · [n/Esc] cancel"),
-                        warn,
-                    );
+                ResumeMode::Browse => {
+                    if let Some((msg, is_err)) = &self.status_message {
+                        let st = if *is_err { err } else { accent };
+                        buf.write_str(rect.x, y, rect.right(), &truncate_to_width(msg, width, "…"), st, None);
+                        y += 2;
+                    } else {
+                        let h1 = "tab scope · re:<pattern> regex · \"phrase\" exact";
+                        buf.write_str(rect.x, y, rect.right(), &truncate_to_width(h1, width, "…"), muted, None);
+                        y += 1;
+                        if y < rect.bottom().saturating_sub(1) {
+                            let path_state = if self.show_paths { "(on)" } else { "(off)" };
+                            let mut parts = vec!["ctrl+s sort", "ctrl+n named"];
+                            if self.delete_enabled {
+                                parts.push("ctrl+d delete");
+                            }
+                            let path_part = format!("ctrl+p path {path_state}");
+                            parts.push(&path_part);
+                            if self.rename_enabled {
+                                parts.push("ctrl+r rename");
+                            }
+                            let h2 = parts.join(" · ");
+                            buf.write_str(rect.x, y, rect.right(), &truncate_to_width(&h2, width, "…"), muted, None);
+                            y += 1;
+                        }
+                    }
                 }
             }
         }
+
+        if y < rect.bottom().saturating_sub(1) {
+            y += 1;
+        }
+        if y < rect.bottom().saturating_sub(1) {
+            let search_line = format!("> {}", self.query.display_text());
+            buf.write_str(rect.x, y, rect.right(), &truncate_to_width(&search_line, width, "…"), text_s, None);
+            y += 1;
+        }
+        if y < rect.bottom().saturating_sub(1) {
+            y += 1;
+        }
+
+        let rows = self.display_rows();
+        let total = rows.len();
+        if total > 0 && self.selected >= total {
+            self.selected = total - 1;
+        }
+
+        let remaining_rows = usize::from(rect.bottom().saturating_sub(y).saturating_sub(2));
+        let max_vis = remaining_rows.clamp(1, 10);
+        let now_ms = current_epoch_ms();
+        let confirming_id = match &self.mode {
+            ResumeMode::DeleteConfirm { session_id } => Some(session_id.as_str()),
+            _ => None,
+        };
+
+        if total == 0 {
+            self.last_list_area = Rect::default();
+            self.last_start_index = 0;
+            self.last_end_index = 0;
+            if y < rect.bottom().saturating_sub(1) {
+                let empty_msg = if self.loading {
+                    "  Waiting for the session list…"
+                } else if self.named_only {
+                    if self.scope == ResumeScope::Global {
+                        "  No named sessions found. Press ctrl+n to show all."
+                    } else {
+                        "  No named sessions in current folder. Press ctrl+n to show all, or tab to view all."
+                    }
+                } else if self.scope == ResumeScope::Global {
+                    "  No sessions found"
+                } else {
+                    "  No sessions in current folder. Press tab to view all."
+                };
+                buf.write_str(rect.x, y, rect.right(), &truncate_to_width(empty_msg, width, "…"), muted, None);
+                y += 1;
+            }
+        } else {
+            let start = if total <= max_vis {
+                0
+            } else {
+                self.selected.saturating_sub(max_vis / 2).min(total - max_vis)
+            };
+            let end = (start + max_vis).min(total);
+            self.scroll = start;
+            self.last_list_area = Rect::new(rect.x, y, rect.width, (end - start) as u16);
+            self.last_start_index = start;
+            self.last_end_index = end;
+
+            for (row_idx, disp) in rows[start..end].iter().enumerate() {
+                if y >= rect.bottom().saturating_sub(1) {
+                    break;
+                }
+                let s = &self.sessions[disp.idx];
+                let is_sel = start + row_idx == self.selected;
+                let is_del = confirming_id.is_some_and(|cid| cid == s.session_id);
+                let is_cur = self.is_current_session(s);
+                let has_name = s.name.as_deref().is_some_and(|n| !n.trim().is_empty());
+
+                let apply_sel = |st: Style| if is_sel { st.bg(sel_bg) } else { st };
+                if is_sel {
+                    buf.fill_rect(Rect::new(rect.x, y, rect.width, 1), ' ', Style::default().bg(sel_bg));
+                }
+
+                let tree_prefix = build_tree_prefix(disp);
+                let raw_text = s.name.as_deref().filter(|n| !n.trim().is_empty()).unwrap_or(&s.preview);
+                let norm_msg = normalize_session_text(raw_text);
+
+                let age = format_session_age(s.updated_at_ms, now_ms);
+                let mut right_part = format!("{} {age}", s.message_count);
+                if self.scope == ResumeScope::Global && !s.cwd.is_empty() {
+                    right_part = format!("{} {right_part}", shorten_home(&s.cwd));
+                }
+                if self.show_paths && !s.path.is_empty() {
+                    right_part = format!("{} {right_part}", shorten_home(&s.path));
+                }
+
+                let prefix_w = display_width(&tree_prefix);
+                let right_w = display_width(&right_part);
+                let avail_msg = width.saturating_sub(2 + prefix_w + right_w + 2).max(10);
+                let trunc_msg = truncate_to_width(&norm_msg, avail_msg, "…");
+
+                let msg_base = if is_del {
+                    err
+                } else if is_cur {
+                    accent
+                } else if has_name {
+                    warn
+                } else {
+                    text_s
+                };
+                let msg_style = apply_sel(if is_sel { msg_base.bold() } else { msg_base });
+
+                let mut x = if is_sel {
+                    buf.write_str(rect.x, y, rect.right(), "› ", apply_sel(accent_bold), None)
+                } else {
+                    buf.write_str(rect.x, y, rect.right(), "  ", apply_sel(text_s), None)
+                };
+                if !tree_prefix.is_empty() {
+                    x = buf.write_str(x, y, rect.right(), &tree_prefix, apply_sel(dim), None);
+                }
+                let after_msg_x = buf.write_str(x, y, rect.right(), &trunc_msg, msg_style, None);
+                let right_start = rect.x + width.saturating_sub(right_w) as u16;
+                if right_start > after_msg_x {
+                    let right_st = apply_sel(if is_del { err } else { dim });
+                    buf.write_str(right_start, y, rect.right(), &right_part, right_st, None);
+                }
+                y += 1;
+            }
+
+            if (start > 0 || end < total) && y < rect.bottom().saturating_sub(1) {
+                let scroll_text = format!("  ({}/{})", self.selected + 1, total);
+                buf.write_str(rect.x, y, rect.right(), &truncate_to_width(&scroll_text, width, ""), muted, None);
+                y += 1;
+            }
+        }
+
+        let bottom_y = (y + 1).min(rect.bottom().saturating_sub(1));
+        buf.write_str(rect.x, bottom_y, rect.right(), &rule, accent, None);
     }
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn format_session_age(updated_at_ms: u64, now_ms: u64) -> String {
+    if updated_at_ms == 0 || now_ms <= updated_at_ms {
+        return "now".to_string();
+    }
+    let diff_ms = now_ms.saturating_sub(updated_at_ms);
+    let mins = diff_ms / 60_000;
+    let hours = diff_ms / 3_600_000;
+    let days = diff_ms / 86_400_000;
+    if mins < 1 {
+        "now".to_string()
+    } else if mins < 60 {
+        format!("{mins}m")
+    } else if hours < 24 {
+        format!("{hours}h")
+    } else if days < 7 {
+        format!("{days}d")
+    } else if days < 30 {
+        format!("{}w", days / 7)
+    } else if days < 365 {
+        format!("{}mo", days / 30)
+    } else {
+        format!("{}y", days / 365)
+    }
+}
+
+fn normalize_session_text(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn build_tree_prefix(row: &DisplaySessionRow) -> String {
+    if row.depth == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for &cont in &row.ancestor_continues {
+        out.push_str(if cont { "│  " } else { "   " });
+    }
+    out.push_str(if row.is_last { "└─ " } else { "├─ " });
+    out
+}
+
+fn build_flattened_session_tree(sessions: &[ResumeSessionItem], indices: &[usize]) -> Vec<DisplaySessionRow> {
+    let mut path_to_pos: HashMap<&str, usize> = HashMap::with_capacity(indices.len());
+    for (pos, &idx) in indices.iter().enumerate() {
+        let p = sessions[idx].path.as_str();
+        if !p.is_empty() {
+            path_to_pos.insert(p, pos);
+        }
+    }
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); indices.len()];
+    let mut roots: Vec<usize> = Vec::new();
+    for (pos, &idx) in indices.iter().enumerate() {
+        if let Some(parent_path) = sessions[idx].parent_session_path.as_deref()
+            && let Some(&parent_pos) = path_to_pos.get(parent_path)
+            && parent_pos != pos
+        {
+            children[parent_pos].push(pos);
+        } else {
+            roots.push(pos);
+        }
+    }
+    let mut latest = vec![0u64; indices.len()];
+    let mut visited = vec![false; indices.len()];
+    fn compute_latest(
+        pos: usize,
+        indices: &[usize],
+        sessions: &[ResumeSessionItem],
+        children: &[Vec<usize>],
+        latest: &mut [u64],
+        visited: &mut [bool],
+    ) -> u64 {
+        if visited[pos] {
+            return latest[pos];
+        }
+        visited[pos] = true;
+        let mut best = sessions[indices[pos]].updated_at_ms;
+        for &c in &children[pos] {
+            best = best.max(compute_latest(c, indices, sessions, children, latest, visited));
+        }
+        latest[pos] = best;
+        best
+    }
+    for &r in &roots {
+        compute_latest(r, indices, sessions, &children, &mut latest, &mut visited);
+    }
+    for pos in 0..indices.len() {
+        if !visited[pos] {
+            roots.push(pos);
+            compute_latest(pos, indices, sessions, &children, &mut latest, &mut visited);
+        }
+    }
+    roots.sort_by(|&a, &b| latest[b].cmp(&latest[a]));
+    for list in &mut children {
+        list.sort_by(|&a, &b| latest[b].cmp(&latest[a]));
+    }
+    struct TreeWalkState {
+        emitted: Vec<bool>,
+        out: Vec<DisplaySessionRow>,
+    }
+    fn walk(
+        indices: &[usize],
+        children: &[Vec<usize>],
+        state: &mut TreeWalkState,
+        pos: usize,
+        depth: usize,
+        is_last: bool,
+        ancestors: &[bool],
+    ) {
+        if state.emitted[pos] {
+            return;
+        }
+        state.emitted[pos] = true;
+        state.out.push(DisplaySessionRow {
+            idx: indices[pos],
+            depth,
+            is_last,
+            ancestor_continues: ancestors.to_vec(),
+        });
+        let kids = &children[pos];
+        for (i, &kid) in kids.iter().enumerate() {
+            let mut next_anc = ancestors.to_vec();
+            if depth > 0 {
+                next_anc.push(!is_last);
+            }
+            walk(indices, children, state, kid, depth + 1, i + 1 == kids.len(), &next_anc);
+        }
+    }
+    let mut state = TreeWalkState {
+        emitted: vec![false; indices.len()],
+        out: Vec::with_capacity(indices.len()),
+    };
+    for (i, &r) in roots.iter().enumerate() {
+        walk(indices, &children, &mut state, r, 0, i + 1 == roots.len(), &[]);
+    }
+    state.out
+}
+
+fn match_resume_query(session: &ResumeSessionItem, query: &str) -> Option<i32> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    let name_lower = session.name.as_deref().unwrap_or("").to_lowercase();
+    let preview_lower = session.preview.to_lowercase();
+    let cwd_lower = session.cwd.to_lowercase();
+    let id_lower = session.session_id.to_lowercase();
+
+    if let Some(pat) = trimmed.strip_prefix("re:") {
+        let pat_trimmed = pat.trim().to_lowercase();
+        if pat_trimmed.is_empty() {
+            return None;
+        }
+        if simple_regex_match(&pat_trimmed, &name_lower) {
+            return Some(0);
+        }
+        if simple_regex_match(&pat_trimmed, &id_lower)
+            || simple_regex_match(&pat_trimmed, &preview_lower)
+            || simple_regex_match(&pat_trimmed, &cwd_lower)
+        {
+            return Some(1_000_000);
+        }
+        return None;
+    }
+
+    let tokens = tokenize_resume_query(trimmed);
+    let mut total = 0i32;
+    for (is_phrase, tok) in tokens {
+        let tok_lower = tok.to_lowercase();
+        let score = if name_lower.contains(&tok_lower) {
+            let m = fuzzy_match(&tok_lower, &name_lower);
+            if m.matches { (m.score * 10.0) as i32 } else { 0 }
+        } else if id_lower.contains(&tok_lower)
+            || preview_lower.contains(&tok_lower)
+            || cwd_lower.contains(&tok_lower)
+        {
+            1_000_000
+        } else if !is_phrase {
+            let best_fuzzy = [name_lower.as_str(), cwd_lower.as_str()]
+                .into_iter()
+                .filter_map(|field| {
+                    let m = fuzzy_match(&tok_lower, field);
+                    m.matches.then_some((m.score * 10.0) as i32)
+                })
+                .min()?;
+            2_000_000 + best_fuzzy
+        } else {
+            return None;
+        };
+        total = total.saturating_add(score);
+    }
+    Some(total)
+}
+
+fn tokenize_resume_query(query: &str) -> Vec<(bool, String)> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut in_quote = false;
+    for ch in query.chars() {
+        if ch == '"' {
+            let trimmed = buf.trim().to_string();
+            buf.clear();
+            if !trimmed.is_empty() {
+                out.push((in_quote, trimmed));
+            }
+            in_quote = !in_quote;
+        } else if !in_quote && ch.is_whitespace() {
+            let trimmed = buf.trim().to_string();
+            buf.clear();
+            if !trimmed.is_empty() {
+                out.push((false, trimmed));
+            }
+        } else {
+            buf.push(ch);
+        }
+    }
+    if in_quote {
+        return query
+            .split_whitespace()
+            .map(|s| (false, s.to_string()))
+            .collect();
+    }
+    let trimmed = buf.trim().to_string();
+    if !trimmed.is_empty() {
+        out.push((false, trimmed));
+    }
+    out
+}
+
+fn simple_regex_match(pattern: &str, text: &str) -> bool {
+    pattern.split('|').any(|branch| simple_regex_branch(branch, text))
+}
+
+fn simple_regex_branch(branch: &str, text: &str) -> bool {
+    let anchored_start = branch.starts_with('^');
+    let body = branch.strip_prefix('^').unwrap_or(branch);
+    let anchored_end = body.ends_with('$');
+    let core = body.strip_suffix('$').unwrap_or(body);
+    let pat: Vec<char> = core.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    if anchored_start {
+        match_here(&pat, &txt, anchored_end)
+    } else {
+        (0..=txt.len()).any(|start| match_here(&pat, &txt[start..], anchored_end))
+    }
+}
+
+fn match_here(pat: &[char], txt: &[char], anchored_end: bool) -> bool {
+    if pat.is_empty() {
+        return !anchored_end || txt.is_empty();
+    }
+    if pat.len() >= 2 && matches!(pat[1], '*' | '+' | '?') {
+        let ch = pat[0];
+        let quant = pat[1];
+        let rest = &pat[2..];
+        if quant == '?' {
+            if !txt.is_empty() && (ch == '.' || txt[0] == ch) && match_here(rest, &txt[1..], anchored_end) {
+                return true;
+            }
+            return match_here(rest, txt, anchored_end);
+        }
+        let min = usize::from(quant == '+');
+        let mut count = 0usize;
+        while count < txt.len() && (ch == '.' || txt[count] == ch) {
+            count += 1;
+        }
+        for n in (min..=count).rev() {
+            if match_here(rest, &txt[n..], anchored_end) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if !txt.is_empty() && (pat[0] == '.' || pat[0] == txt[0]) {
+        return match_here(&pat[1..], &txt[1..], anchored_end);
+    }
+    false
 }

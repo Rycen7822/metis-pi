@@ -102,6 +102,7 @@ pub enum StoreEffect {
     SessionCwdChanged(String),
     SetTerminalTitle(String),
     BashOutputChunk(String),
+    BootCancelledExit(String),
 }
 
 #[derive(Debug)]
@@ -137,6 +138,7 @@ pub struct AppStore {
     pub notifications: VecDeque<ToastNotification>,
     pub tools_expanded: bool,
     pub thinking_mode: ThinkingDisplayMode,
+    pub boot_resume_loading: bool,
 }
 
 impl Default for AppStore {
@@ -189,6 +191,7 @@ impl AppStore {
             notifications: VecDeque::new(),
             tools_expanded: false,
             thinking_mode: ThinkingDisplayMode::Hidden,
+            boot_resume_loading: false,
         }
     }
 
@@ -360,9 +363,11 @@ impl AppStore {
                 };
             }
             Message::BootDecision(p) => {
+                self.boot_resume_loading = false;
                 effects.push(StoreEffect::OpenBootDecision(p));
             }
             Message::HostReady(p) => {
+                self.boot_resume_loading = false;
                 self.session_epoch = self.session_epoch.saturating_add(1);
                 let conn_id = p.snapshot.connection_id.clone();
                 for diag in p.diagnostics {
@@ -776,7 +781,12 @@ impl AppStore {
             }
             Message::HostShutdown(p) => {
                 if let Some(reason) = p.reason {
-                    self.push_notification(NotifyLevel::Info, format!("Host shutting down: {reason}"));
+                    if let Some(msg) = reason.strip_prefix("boot_cancelled:") {
+                        let clean = if msg.is_empty() { "No session selected" } else { msg };
+                        effects.push(StoreEffect::BootCancelledExit(clean.to_string()));
+                    } else {
+                        self.push_notification(NotifyLevel::Info, format!("Host shutting down: {reason}"));
+                    }
                 }
             }
             Message::Response(resp) => {
