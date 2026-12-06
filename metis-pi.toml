@@ -464,3 +464,14 @@ rememberView = false
 rememberPeriod = false
 # [e] 导出 CSV/JSON 的目标目录；留空时默认导出到系统临时目录。
 exportDir = ""
+
+# =============================================================================
+# 11. 上下文透视 / Context inspector (/context)
+# =============================================================================
+[contextView]
+enabled = true
+# 占用网格图图标风格：Square / Circle / CC / Nerd（面板内按 i 可切换并自动保存）。
+iconStyle = "Square"
+# 占用网格图默认列数与行数（4..64，渲染时随终端尺寸自动裁剪）。
+mapCols = 16
+mapRows = 16
