@@ -107,6 +107,7 @@ open_string_enum!(NativeViewKind {
     Goal => "goal",
     BgShell => "bg_shell",
     Mcp => "mcp",
+    CustomProviders => "custom_providers",
 });
 
 open_string_enum!(NotifyLevel {

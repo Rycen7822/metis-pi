@@ -121,3 +121,9 @@ export {
 	type McpServerConnectionStatus,
 	type McpServerPanelItem,
 } from "./mcp-panel.ts";
+export {
+	CUSTOM_PROVIDERS_BRIDGE_ID,
+	CUSTOM_PROVIDERS_VIEW_ID,
+	CustomProvidersBridge,
+	type CustomProvidersController,
+} from "./custom-providers.ts";

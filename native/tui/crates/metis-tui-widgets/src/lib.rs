@@ -21,6 +21,8 @@ pub use input::{
 pub use metis_panels::{
     BackgroundShellWidget, BgShellAction, BgShellSession, BtwAccess, BtwAction, BtwPanel,
     CondenseField, CondenseFormAction, CondenseFormModal, CondenseOption, CondenseProgressWidget,
+    CpActionSpec, CpDetailField, CpDetailSection, CpFieldEditor, CpItem, CustomProvidersAction,
+    CustomProvidersPanel, CustomProvidersState,
     GoalAction, GoalControlKind, GoalGateView, GoalJudgeAction, GoalJudgeViewer, GoalPopup,
     GoalSnapshot, GoalStatus, GoalWaitBarrier, JudgeTurnView, MAX_JUDGE_VIEWER_LINES, McpAction,
     McpPanel, McpServerItem, McpServerStatus, SUBAGENT_FRAME_MS, SubagentSummary, SubagentViewer,

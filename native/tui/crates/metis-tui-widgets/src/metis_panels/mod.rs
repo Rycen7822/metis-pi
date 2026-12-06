@@ -1,6 +1,7 @@
 mod bg_shell;
 mod btw;
 mod condense;
+mod custom_providers;
 mod goal;
 mod mcp;
 mod subagents;
@@ -14,6 +15,10 @@ pub use bg_shell::{BackgroundShellWidget, BgShellAction, BgShellSession};
 pub use btw::{BtwAccess, BtwAction, BtwPanel};
 pub use condense::{
     CondenseField, CondenseFormAction, CondenseFormModal, CondenseOption, CondenseProgressWidget,
+};
+pub use custom_providers::{
+    CpActionSpec, CpDetailField, CpDetailSection, CpFieldEditor, CpItem, CustomProvidersAction,
+    CustomProvidersPanel, CustomProvidersState,
 };
 pub use goal::{
     GoalAction, GoalControlKind, GoalGateView, GoalJudgeAction, GoalJudgeViewer, GoalPopup,

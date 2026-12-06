@@ -1666,6 +1666,7 @@ fn paint_metis_overlay(
             panel.render(buf, content, theme);
             panel.modal_rect(content)
         }
+        ActiveMetisPanel::CustomProviders(panel) => panel.render(buf, content, theme),
         ActiveMetisPanel::ExtCustom(ov) => paint_ext_custom_overlay(buf, content, ov, theme),
         ActiveMetisPanel::Generic(ov) => paint_overlay(buf, content, ov, theme),
     }
