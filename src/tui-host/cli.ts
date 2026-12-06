@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { matchSkillContext } from "../skills/input.ts";
 import { NativeAuthController, type PiAuthRuntimeLike } from "./auth-ops.ts";
+import { ExtensionRenderHost, type ExtensionRunnerLike } from "./ext-render.ts";
 import { extractToolLivePreview, summarizeToolArgsFor } from "./stream-helpers.ts";
 import type {
 	HeadlessSessionAdapter,
@@ -15,7 +16,8 @@ import type {
 	HostBootstrapContext,
 	SessionAppendNotification,
 } from "./host-server.ts";
-import type { NativeExtensionUIContext } from "./native-ui-context.ts";
+import type { MetisBridgeRegistry } from "./metis-bridges/registry.ts";
+import type { NativeExtensionUIContext, NativeUiController } from "./native-ui-context.ts";
 import { type NativeHostCliArgs, parseNativeHostArgs, startNativeHost } from "./launch.ts";
 import { utf16ToUtf8ByteOffset, utf8ByteOffsetToUtf16 } from "./metis-bridges/completions.ts";
 import type {
@@ -259,6 +261,9 @@ export interface AdaptRuntimeOptions {
 	persistProjectTrust?: (cwd: string, trusted: boolean) => void;
 	setProjectTrust?: (cwd: string, trusted: boolean, remember?: boolean) => Promise<boolean>;
 	resolveModelScope?: PiModelScopeResolver;
+	uiController?: NativeUiController;
+	bridges?: MetisBridgeRegistry;
+	agentDir?: string;
 }
 
 const RESUME_PAGE_MAX_BYTES = 64 * 1024;
@@ -1207,6 +1212,63 @@ export function adaptRuntimeToAdapter(
 	const emitEvent = (event: HeadlessSessionEvent) => {
 		for (const listener of listeners) listener(event);
 	};
+	const themeSearchDirs: string[] = [];
+	if (options.agentDir) themeSearchDirs.push(path.join(options.agentDir, "themes"));
+	const piThemeUrl = resolvePairedPiModuleUrl("modes/interactive/theme/dark.json", import.meta.url);
+	if (piThemeUrl) themeSearchDirs.push(path.dirname(fileURLToPath(piThemeUrl)));
+	const findToolArgsFromSession = (toolCallId: string): unknown => {
+		const sm = currentSession().sessionManager;
+		const branch = sm.getBranchMetadata?.() ?? sm.getEntriesMetadata?.() ?? [];
+		for (let i = branch.length - 1; i >= 0 && i >= branch.length - 200; i--) {
+			const meta = branch[i];
+			if (!meta || meta.type !== "message" || meta.message?.role !== "assistant") continue;
+			const raw = (sm.getEntryForScan?.(meta.id) ?? sm.getEntry(meta.id)) as
+				| { message?: { content?: unknown } }
+				| undefined;
+			const content = raw?.message?.content;
+			if (!Array.isArray(content)) continue;
+			for (const block of content) {
+				if (
+					block &&
+					typeof block === "object" &&
+					(block as { type?: unknown }).type === "toolCall" &&
+					(block as { id?: unknown }).id === toolCallId
+				) {
+					return (block as { arguments?: unknown }).arguments ?? {};
+				}
+			}
+		}
+		return undefined;
+	};
+	const extRender =
+		options.uiController && options.bridges
+			? new ExtensionRenderHost({
+					getRunner: () => currentSession().extensionRunner as ExtensionRunnerLike | undefined,
+					getCwd: () => currentSession().sessionManager.getCwd?.() ?? process.cwd(),
+					getThemeName: () => runtime.services.settingsManager.getTheme?.(),
+					getEntryById: (entryId) => {
+						const sm = currentSession().sessionManager;
+						return sm.getEntryForScan?.(entryId) ?? sm.getEntry(entryId);
+					},
+					findToolArgs: findToolArgsFromSession,
+					themeSearchDirs,
+					ui: options.uiController.context,
+					uiBridge: options.uiController.uiBridge,
+					bridges: options.bridges,
+				})
+			: undefined;
+	if (extRender && options.uiController) {
+		options.uiController.attachExtensionAdapter({
+			getTheme: () => extRender.currentTheme,
+			getThemeByName: (name) => extRender.getThemeByName(name),
+			listThemes: () => extRender.listThemes(),
+			setComponentWidget: (key, factory, placement) =>
+				extRender.setComponentWidget(key, factory as never, placement),
+			openCustomOverlay: (factory, opts) => extRender.openCustomOverlay(factory as never, opts as never),
+			addAutocompleteProvider: (factory) => extRender.addAutocompleteProvider(factory as never),
+			setToolsExpanded: (expanded) => extRender.setToolsExpanded(expanded),
+		});
+	}
 	const ensureBound = async (
 		target: PiAgentSessionLike,
 		uiContext: unknown,
@@ -1354,11 +1416,13 @@ export function adaptRuntimeToAdapter(
 					});
 				} else if (type === "tool_execution_update") {
 					const parentToolCallId = nonEmptyString(ev.parentToolCallId);
+					const toolName = nonEmptyString(ev.toolName);
 					listener({
 						type: "tool_execution_update",
 						runId: currentRunId,
 						toolCallId: String(ev.toolCallId ?? ""),
 						...(parentToolCallId ? { parentToolCallId } : {}),
+						...(toolName ? { toolName } : {}),
 						partialResult: ev.partialResult,
 					});
 				} else if (type === "tool_execution_end") {
@@ -1996,7 +2060,10 @@ export function adaptRuntimeToAdapter(
 				case "shortcut.invoke": {
 					const rawKey = typeof params.key === "string" ? params.key.trim().toLowerCase() : "";
 					if (!rawKey) return { handled: false };
-					const rawShortcuts = session.extensionRunner?.getShortcuts?.();
+					let rawShortcuts: unknown;
+					try {
+						rawShortcuts = session.extensionRunner?.getShortcuts?.({});
+					} catch {}
 					let entry: { handler?: (ctx: unknown) => Promise<void> | void } | undefined;
 					if (rawShortcuts instanceof Map) {
 						for (const [k, v] of rawShortcuts.entries()) {
@@ -2019,7 +2086,10 @@ export function adaptRuntimeToAdapter(
 				}
 				case "settings.get": {
 					const settings = readHostSettings(runtime.services.settingsManager);
-					const rawShortcuts = session.extensionRunner?.getShortcuts?.();
+					let rawShortcuts: unknown;
+					try {
+						rawShortcuts = session.extensionRunner?.getShortcuts?.({});
+					} catch {}
 					const extensionShortcuts: Array<{ key: string; description: string }> = [];
 					const collectShortcut = (key: string, val: unknown) => {
 						const k = key.trim().toLowerCase();
@@ -2053,6 +2123,7 @@ export function adaptRuntimeToAdapter(
 							? (params.patch as Record<string, unknown>)
 							: params;
 					await applyHostSettingsPatch(runtime.services.settingsManager, patch);
+					if (typeof patch.theme === "string") extRender?.refreshTheme(patch.theme);
 					return { updated: true, settings: readHostSettings(runtime.services.settingsManager) };
 				}
 				case "auth.list_providers":
@@ -2333,7 +2404,29 @@ export function adaptRuntimeToAdapter(
 				items,
 			};
 		},
+		enrichHistoryItem(entry, entryId, findToolArgs) {
+			if (!extRender) return entry;
+			return extRender.enrichHistoryBody(entry, entryId, findToolArgs).body;
+		},
+		renderLiveTool(input) {
+			if (!extRender) return undefined;
+			if (input.args !== undefined) {
+				extRender.recordToolArgs(input.toolCallId, input.toolName, input.args);
+			}
+			const lines = extRender.renderTool({
+				toolCallId: input.toolCallId,
+				toolName: input.toolName,
+				args: input.args,
+				result: input.result,
+				isError: input.isError,
+				isPartial: input.isPartial,
+				durationMs: input.durationMs,
+			});
+			return lines ? { lines, width: extRender.currentWidth } : undefined;
+		},
 		async dispose() {
+			extRender?.dispose("session_dispose");
+			options.uiController?.attachExtensionAdapter(undefined);
 			auth.dispose();
 			runtime.setRebindSession?.(undefined);
 			await runtime.dispose();
@@ -2405,6 +2498,9 @@ export function createPiNativeHostBootstrap(cliArgs: NativeHostCliArgs) {
 			persistProjectTrust,
 			setProjectTrust: result.setProjectTrust,
 			resolveModelScope: mod.resolveModelScopeWithDiagnostics,
+			uiController: ctx.uiController,
+			bridges: ctx.bridges,
+			agentDir: mod.getAgentDir?.(),
 		});
 	};
 }

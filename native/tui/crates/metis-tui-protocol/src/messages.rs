@@ -540,6 +540,10 @@ pub struct ToolStartedPayload {
     pub phase: ToolPhase,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_lines: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_width: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -557,6 +561,10 @@ pub struct ToolPreviewPayload {
     pub truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body_ref: Option<BodyRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_lines: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_width: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -589,6 +597,10 @@ pub struct ToolFinishedPayload {
     pub images: Vec<ToolImagePayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_lines: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_width: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1769,3 +1769,48 @@ fn parity_batch3_footer_fallback_speed_thinking_filter_and_session_models() {
     assert!(stats.lines().iter().any(|l| l.contains("Per-Model Usage:")));
     assert!(stats.lines().iter().any(|l| l.contains("gpt-5 — ↑12k ↓3.5k · $0.0420")));
 }
+
+#[test]
+fn ext_render_custom_tool_card_mcp_fallback_and_ansi_footer_status() {
+    let theme = Theme::metis_default();
+    let mut custom = CompactToolCard::new("tc-canary", "canary_probe");
+    custom.status = ToolCardStatus::Succeeded { duration_ms: Some(12) };
+    custom.custom_rendered_lines = Some(vec![
+        "\x1b[38;2;180;120;240m◆ CanaryProbe\x1b[39m src/main.rs".into(),
+        "line1\nline2".into(),
+    ]);
+    let rows = custom.render_rows(80, &theme, false, ColorCapability::TrueColor);
+    let plain: Vec<String> = rows.iter().map(|r| r.plain_text()).collect();
+    assert_eq!(plain, vec!["◆ CanaryProbe src/main.rs", "line1", "line2"]);
+    assert_eq!(rows[0].cells[0].style.fg, metis_tui_render::Color::Rgb(180, 120, 240));
+
+    let mut mcp = CompactToolCard::new("tc-mcp", "mcp__demo__fetch");
+    mcp.status = ToolCardStatus::Succeeded { duration_ms: None };
+    mcp.output_preview = "{\"status\":200}".into();
+    let mcp_rows = mcp.render_rows(80, &theme, false, ColorCapability::TrueColor);
+    assert!(mcp_rows[0].plain_text().contains("demo/fetch"), "{}", mcp_rows[0].plain_text());
+    assert!(!mcp_rows[0].plain_text().contains("· ext"), "{}", mcp_rows[0].plain_text());
+
+    let mut footer = CodexFooter::default();
+    let snap = FooterSnapshot {
+        cwd: "/repo".into(),
+        model_id: Some("mock-1".into()),
+        extension_statuses: vec![ExtensionStatus {
+            key: "canary".into(),
+            text: "\x1b[38;2;80;200;120m● canary:ready\x1b[39m".into(),
+        }],
+        ..Default::default()
+    };
+    let f_rows = footer.render_rows_at(&snap, 0, 0, 100, &theme);
+    let status_row = f_rows
+        .iter()
+        .find(|r| r.plain_text().contains("canary:ready"))
+        .expect("extension status row");
+    assert!(
+        status_row
+            .cells
+            .iter()
+            .any(|s| s.text.contains("canary:ready") && s.style.fg == metis_tui_render::Color::Rgb(80, 200, 120)),
+        "extension status must preserve ANSI SGR color"
+    );
+}

@@ -54,6 +54,7 @@ pub enum PendingControlOp {
     Export,
     TreeNavigate,
     ClearQueue,
+    ExtRender,
     Notice(&'static str),
 }
 

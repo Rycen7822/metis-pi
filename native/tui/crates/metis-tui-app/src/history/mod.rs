@@ -51,6 +51,11 @@ impl ToolCardData {
             + self.card.codemode_script.as_ref().map_or(0, String::capacity)
             + self.card.output_preview.capacity()
             + self.card.language.as_ref().map_or(0, String::capacity)
+            + self
+                .card
+                .custom_rendered_lines
+                .as_ref()
+                .map_or(0, |v| v.iter().map(String::capacity).sum::<usize>())
             + self.fetched_text.as_ref().map_or(0, String::capacity)
             + match &self.card.diff {
                 Some(ToolDiffPayload::BeforeAfter { old, new, .. }) => old.capacity() + new.capacity(),
@@ -136,6 +141,7 @@ pub struct HydratedBody {
     pub child_tools: Vec<ToolCardData>,
     pub bash_card: Option<BashExecutionCard>,
     pub custom_payload: Option<Value>,
+    pub custom_rendered_lines: Option<Vec<String>>,
     pub fetched_body: Option<String>,
     pub stop_reason: Option<String>,
     pub error_message: Option<String>,
@@ -152,6 +158,7 @@ impl HydratedBody {
             child_tools: Vec::new(),
             bash_card: None,
             custom_payload: None,
+            custom_rendered_lines: None,
             fetched_body: None,
             stop_reason: None,
             error_message: None,
@@ -176,6 +183,9 @@ impl HydratedBody {
         }
         if let Some(bash) = &self.bash_card {
             total += bash.command.capacity() + bash.output.capacity() + 96;
+        }
+        if let Some(lines) = &self.custom_rendered_lines {
+            total += lines.iter().map(String::capacity).sum::<usize>() + lines.len() * 24;
         }
         if let Some(fetched) = &self.fetched_body {
             total += fetched.capacity();
@@ -666,6 +676,8 @@ mod tests {
             tool_name: "codemode".into(),
             phase: ToolPhase::ArgsReceived,
             args_summary: Some("script.ts".into()),
+            rendered_lines: None,
+            rendered_width: None,
         });
         store.apply_tool_preview(ToolPreviewPayload {
             run_id: "run-1".into(),
@@ -676,6 +688,8 @@ mod tests {
             preview_text: "first snapshot".into(),
             truncated: false,
             body_ref: None,
+            rendered_lines: None,
+            rendered_width: None,
         });
         store.apply_tool_preview(ToolPreviewPayload {
             run_id: "run-1".into(),
@@ -686,6 +700,8 @@ mod tests {
             preview_text: "replaced snapshot".into(),
             truncated: false,
             body_ref: None,
+            rendered_lines: None,
+            rendered_width: None,
         });
         store.apply_tool_started(ToolStartedPayload {
             run_id: "run-1".into(),
@@ -695,6 +711,8 @@ mod tests {
             tool_name: "read".into(),
             phase: ToolPhase::Executing,
             args_summary: None,
+            rendered_lines: None,
+            rendered_width: None,
         });
         let parent = store.get_entry("tc-parent").expect("parent tool entry");
         let hydrated = parent.hydrated.as_ref().expect("hydrated");

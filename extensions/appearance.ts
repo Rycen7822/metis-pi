@@ -54,16 +54,28 @@ function readAppearanceVersion(): string | undefined {
 let cachedPiVersion: string | undefined;
 function readPiVersion(): string | undefined {
 	if (cachedPiVersion !== undefined) return cachedPiVersion || undefined;
-	for (const rel of [
-		"../node_modules/@earendil-works/pi-coding-agent/package.json",
-		"../../@earendil-works/pi-coding-agent/package.json",
-	]) {
+	const candidates: (string | URL)[] = [];
+	if (typeof process.argv[1] === "string" && process.argv[1].length > 0) {
 		try {
-			const raw = readFileSync(new URL(rel, import.meta.url), "utf8");
-			const version = (JSON.parse(raw) as { version?: unknown }).version;
-			if (typeof version === "string" && version.length > 0) {
-				cachedPiVersion = version;
-				return version;
+			const entryUrl = new URL(`file://${process.argv[1]}`);
+			candidates.push(
+				new URL("../@earendil-works/pi-coding-agent/package.json", entryUrl),
+				new URL("../../@earendil-works/pi-coding-agent/package.json", entryUrl),
+				new URL("../package.json", entryUrl),
+			);
+		} catch {}
+	}
+	candidates.push(
+		new URL("../node_modules/@earendil-works/pi-coding-agent/package.json", import.meta.url),
+		new URL("../../@earendil-works/pi-coding-agent/package.json", import.meta.url),
+	);
+	for (const candidate of candidates) {
+		try {
+			const raw = readFileSync(candidate, "utf8");
+			const parsed = JSON.parse(raw) as { name?: unknown; version?: unknown };
+			if (parsed.name === "@earendil-works/pi-coding-agent" && typeof parsed.version === "string" && parsed.version.length > 0) {
+				cachedPiVersion = parsed.version;
+				return parsed.version;
 			}
 		} catch {}
 	}

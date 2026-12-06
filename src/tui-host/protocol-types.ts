@@ -571,6 +571,8 @@ export interface ToolStartedPayload {
 	toolName: string;
 	phase: ToolPhase;
 	argsSummary?: string;
+	renderedLines?: string[];
+	renderedWidth?: number;
 }
 
 export interface ToolPreviewPayload {
@@ -582,6 +584,8 @@ export interface ToolPreviewPayload {
 	previewText: string;
 	truncated: boolean;
 	bodyRef?: BodyRef;
+	renderedLines?: string[];
+	renderedWidth?: number;
 }
 
 export interface ToolImagePayload {
@@ -603,6 +607,8 @@ export interface ToolFinishedPayload {
 	durationMs?: number;
 	images?: ToolImagePayload[];
 	diff?: string;
+	renderedLines?: string[];
+	renderedWidth?: number;
 }
 
 export interface EntryLinkPayload {

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use metis_tui_protocol::{
     Message, NotifyLevel, ResponsePayload, SessionOpPayload, TreeChildItem, TreeChildrenRequestPayload,
     TreeChildrenResultPayload,
@@ -280,6 +282,27 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
                     combined.push_str(&existing);
                 }
                 app.composer.set_text(combined);
+            }
+        }
+        PendingControlOp::ExtRender => {
+            if let Some(obj) = result.get("rendered").and_then(Value::as_object) {
+                let mut map: HashMap<String, Vec<String>> = HashMap::with_capacity(obj.len());
+                for (id, val) in obj {
+                    if let Some(arr) = val.as_array() {
+                        let lines: Vec<String> = arr
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect();
+                        if !lines.is_empty() {
+                            map.insert(id.clone(), lines);
+                        }
+                    }
+                }
+                if !map.is_empty() {
+                    app.store.doc.apply_custom_rendered_map(&map);
+                    app.mark_full_dirty();
+                }
             }
         }
         PendingControlOp::Notice(msg) => {

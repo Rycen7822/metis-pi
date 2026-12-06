@@ -38,6 +38,20 @@ export interface NativeUiWidgetOptions {
 	placement?: "aboveEditor" | "belowEditor";
 }
 
+export interface NativeUiExtensionAdapter {
+	getTheme(): unknown;
+	getThemeByName(name: string): unknown;
+	listThemes(): { name: string; path: string | undefined }[];
+	setComponentWidget(
+		key: string,
+		factory: ((...args: unknown[]) => unknown) | undefined,
+		placement: WidgetPlacement,
+	): void;
+	openCustomOverlay<T>(factory: (...args: unknown[]) => unknown, options?: unknown): Promise<T>;
+	addAutocompleteProvider(factory: (...args: unknown[]) => unknown): void;
+	setToolsExpanded(expanded: boolean): void;
+}
+
 export interface NativeExtensionUIContext {
 	readonly mode: "native-ui";
 	readonly capabilities: readonly NativeUiCapability[];
@@ -65,12 +79,12 @@ export interface NativeExtensionUIContext {
 	setEditorText(text: string): void;
 	getEditorText(): string;
 	readEditorText(signal?: AbortSignal): Promise<EditorReadTextReplyPayload>;
-	addAutocompleteProvider(_factory: unknown): never;
+	addAutocompleteProvider(_factory: unknown): void;
 	setEditorComponent(_factory: unknown): never;
 	getEditorComponent(): undefined;
-	readonly theme: undefined;
+	readonly theme: unknown;
 	getAllThemes(): { name: string; path: string | undefined }[];
-	getTheme(_name: string): undefined;
+	getTheme(_name: string): unknown;
 	setTheme(_theme: unknown): { success: boolean; error?: string };
 	getToolsExpanded(): boolean;
 	setToolsExpanded(expanded: boolean): void;
@@ -113,11 +127,20 @@ export class NativeUiController {
 	private workingMessage: string | undefined;
 	private hiddenThinkingLabel: string | undefined;
 	private toolsExpanded = false;
+	private extensionAdapter: NativeUiExtensionAdapter | undefined;
 	readonly context: NativeExtensionUIContext;
 
 	constructor(bridge: NativeUiBridge) {
 		this.bridge = bridge;
 		this.context = this.buildContext();
+	}
+
+	get uiBridge(): NativeUiBridge {
+		return this.bridge;
+	}
+
+	attachExtensionAdapter(adapter: NativeUiExtensionAdapter | undefined): void {
+		this.extensionAdapter = adapter;
 	}
 
 	handleDecisionReply(reply: DecisionReplyPayload): boolean {
@@ -248,6 +271,7 @@ export class NativeUiController {
 	}
 
 	private buildContext(): NativeExtensionUIContext {
+		const self = this;
 		return {
 			mode: "native-ui",
 			capabilities: NATIVE_UI_CAPABILITIES,
@@ -355,13 +379,21 @@ export class NativeUiController {
 				this.bridge.sendWorking(this.workingVisible, this.workingMessage, this.hiddenThinkingLabel);
 			},
 			setWidget: (key, content, options) => {
+				const placement: WidgetPlacement = options?.placement === "belowEditor" ? "below_editor" : "above_editor";
 				if (typeof content === "function") {
+					if (this.extensionAdapter) {
+						this.extensionAdapter.setComponentWidget(key, content, placement);
+						return;
+					}
 					throw new NativeUiUnsupportedError(
 						"setWidget(component)",
 						"only string[] widgets are supported in mode \"native-ui\"",
 					);
 				}
-				const placement: WidgetPlacement = options?.placement === "belowEditor" ? "below_editor" : "above_editor";
+				if (content === undefined && this.extensionAdapter) {
+					this.extensionAdapter.setComponentWidget(key, undefined, placement);
+					return;
+				}
 				this.bridge.sendWidget(key, content ?? null, placement);
 			},
 			setFooter: () => {
@@ -373,7 +405,15 @@ export class NativeUiController {
 			setTitle: (title) => {
 				this.bridge.sendTitle(title);
 			},
-			custom: () => Promise.reject(new NativeUiUnsupportedError("custom")),
+			custom: <T>(factory: unknown, options?: unknown): Promise<T> => {
+				if (this.extensionAdapter && typeof factory === "function") {
+					return this.extensionAdapter.openCustomOverlay<T>(
+						factory as (...args: unknown[]) => unknown,
+						options,
+					);
+				}
+				return Promise.reject(new NativeUiUnsupportedError("custom"));
+			},
 			onTerminalInput: () => {
 				throw new NativeUiUnsupportedError("onTerminalInput");
 			},
@@ -385,20 +425,27 @@ export class NativeUiController {
 			},
 			getEditorText: () => "",
 			readEditorText: (signal) => this.readEditorTextInternal(signal),
-			addAutocompleteProvider: () => {
+			addAutocompleteProvider: (factory) => {
+				if (this.extensionAdapter && typeof factory === "function") {
+					this.extensionAdapter.addAutocompleteProvider(factory as (...args: unknown[]) => unknown);
+					return;
+				}
 				throw new NativeUiUnsupportedError("addAutocompleteProvider");
 			},
 			setEditorComponent: () => {
 				throw new NativeUiUnsupportedError("setEditorComponent");
 			},
 			getEditorComponent: () => undefined,
-			theme: undefined,
-			getAllThemes: () => [],
-			getTheme: () => undefined,
+			get theme() {
+				return self.extensionAdapter?.getTheme();
+			},
+			getAllThemes: () => this.extensionAdapter?.listThemes() ?? [],
+			getTheme: (name) => this.extensionAdapter?.getThemeByName(name),
 			setTheme: () => ({ success: false, error: 'Theme rendering is owned by the native client in mode "native-ui"' }),
 			getToolsExpanded: () => this.toolsExpanded,
 			setToolsExpanded: (expanded) => {
 				this.toolsExpanded = expanded;
+				this.extensionAdapter?.setToolsExpanded(expanded);
 			},
 		};
 	}

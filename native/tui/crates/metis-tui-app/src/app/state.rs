@@ -660,9 +660,12 @@ impl AppState {
                     }
                 }
                 StoreEffect::RequestHistoryOpen { view_kind } => {
+                    cmds.extend(self.build_ext_viewport_cmd());
                     cmds.push(self.build_history_open_cmd(view_kind));
                 }
                 StoreEffect::SyncHostSettings => {
+                    cmds.extend(self.build_ext_viewport_cmd());
+                    cmds.extend(self.request_ext_render_entries_cmds(true));
                     cmds.extend(commands::request_startup_settings_sync(self));
                 }
                 StoreEffect::CancelOps(req_ids) => {
@@ -882,6 +885,9 @@ impl AppState {
                         self.store.doc.append_bash_chunk(&id, &chunk);
                     }
                 }
+                StoreEffect::SyncExtRender => {
+                    cmds.extend(self.request_ext_render_entries_cmds(true));
+                }
                 StoreEffect::BootCancelledExit(msg) => {
                     self.modals.boot = None;
                     self.store.boot_resume_loading = false;
@@ -1014,9 +1020,33 @@ impl AppState {
     }
 
     pub fn handle_resize(&mut self) -> Vec<AppCommand> {
+        self.handle_resize_to(self.last_geometry.screen.width, self.last_geometry.screen.height)
+    }
+
+    fn content_width_for_cols(&self, cols: u16) -> u16 {
+        let cfg = &self.layout_cfg;
+        let margin = if cfg.margin_x > 0
+            && cols >= cfg.min_margin_width.max(cfg.margin_x.saturating_mul(2).saturating_add(20))
+        {
+            cfg.margin_x
+        } else {
+            0
+        };
+        let avail_w = cols.saturating_sub(margin.saturating_mul(2)).max(16);
+        cfg.max_content_width
+            .map_or(avail_w, |max_w| avail_w.min(max_w.max(20)))
+    }
+
+    pub fn handle_resize_to(&mut self, cols: u16, rows: u16) -> Vec<AppCommand> {
         self.mark_full_dirty();
         self.selection.clear();
-        self.store
+        if cols > 0 && rows > 0 {
+            self.last_geometry.screen.width = cols;
+            self.last_geometry.screen.height = rows;
+            self.last_geometry.transcript.width = self.content_width_for_cols(cols);
+        }
+        let mut cmds: Vec<AppCommand> = self
+            .store
             .doc
             .bump_viewport_generation()
             .into_iter()
@@ -1029,7 +1059,77 @@ impl AppState {
                     }),
                 )
             })
-            .collect()
+            .collect();
+        cmds.extend(self.build_ext_viewport_cmd());
+        cmds.extend(self.request_ext_render_entries_cmds(false));
+        cmds
+    }
+
+    fn effective_ext_render_width(&self) -> u16 {
+        let w = if self.last_geometry.transcript.width >= 20 {
+            self.last_geometry.transcript.width
+        } else if self.last_geometry.screen.width >= 20 {
+            self.content_width_for_cols(self.last_geometry.screen.width)
+        } else {
+            120
+        };
+        w.max(20)
+    }
+
+    pub(crate) fn build_ext_viewport_cmd(&mut self) -> Vec<AppCommand> {
+        if !self.store.connection.is_ready() {
+            return Vec::new();
+        }
+        let width = self.effective_ext_render_width();
+        let widget_width = width;
+        let height = self.last_geometry.screen.height.max(8);
+        let req_id = self.next_req_id("extvp");
+        vec![AppCommand::control(
+            Some(req_id),
+            Message::Action(metis_tui_protocol::ActionPayload {
+                target: "ext_render".into(),
+                generation: 0,
+                kind: "set_viewport".into(),
+                payload: serde_json::json!({
+                    "width": width,
+                    "widgetWidth": widget_width,
+                    "height": height,
+                    "toolsExpanded": self.store.tools_expanded,
+                }),
+            }),
+        )]
+    }
+
+    pub(crate) fn request_ext_render_entries_cmds(&mut self, include_unrendered: bool) -> Vec<AppCommand> {
+        if !self.store.connection.is_ready() {
+            return Vec::new();
+        }
+        let ids = self.store.doc.custom_renderable_entry_ids(include_unrendered);
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let width = self.effective_ext_render_width();
+        let items: Vec<serde_json::Value> = ids
+            .into_iter()
+            .take(64)
+            .map(|id| serde_json::json!({ "id": id, "entryId": id }))
+            .collect();
+        let req_id = self.next_req_id("extren");
+        self.pending_ops
+            .insert(req_id.clone(), commands::PendingControlOp::ExtRender);
+        vec![AppCommand::control(
+            Some(req_id),
+            Message::Action(metis_tui_protocol::ActionPayload {
+                target: "ext_render".into(),
+                generation: 0,
+                kind: "render_entries".into(),
+                payload: serde_json::json!({
+                    "width": width,
+                    "expanded": self.store.tools_expanded,
+                    "items": items,
+                }),
+            }),
+        )]
     }
 
     pub fn handle_paste(&mut self, text: &str) -> Vec<AppCommand> {
@@ -1357,11 +1457,11 @@ impl AppState {
                 NotifyLevel::Info,
                 if expanded { "Tool outputs expanded" } else { "Tool outputs collapsed" },
             );
-            return if expanded {
-                self.maybe_expand_truncated_tools_cmds()
-            } else {
-                Vec::new()
-            };
+            let mut cmds = self.request_ext_render_entries_cmds(false);
+            if expanded {
+                cmds.extend(self.maybe_expand_truncated_tools_cmds());
+            }
+            return cmds;
         }
         if self.matches_action("toggleThinking", &["ctrl+t"], seq, ctx) {
             let expanded = self.store.toggle_thinking_visible();

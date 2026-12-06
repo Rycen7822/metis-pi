@@ -1098,7 +1098,7 @@ pub async fn run_tui(
                         rt.size = new_size;
                         rt.state.invalidate_frame_cache();
                         let _ = rt.tty.write_raw(CELL_PIXEL_SIZE_QUERY.as_bytes());
-                        let cmds = rt.state.handle_resize();
+                        let cmds = rt.state.handle_resize_to(new_size.cols, new_size.rows);
                         rt.execute_commands(cmds)?;
                         rt.tty.pacer_mut().request_immediate(Instant::now());
                     }

@@ -149,6 +149,7 @@ pub(super) fn hydrate_from_history_item(
             preview = sliced_preview;
             body.child_tools.push(fused_card);
         }
+        let custom_rendered_lines = extract_metis_rendered_lines(item.body.as_ref());
         body.tool_card = Some(ToolCardData {
             card: CompactToolCard {
                 tool_call_id,
@@ -164,6 +165,7 @@ pub(super) fn hydrate_from_history_item(
                 total_lines: None,
                 expanded_override: None,
                 history_missing_result: false,
+                custom_rendered_lines,
             },
             body_ref: item.body_ref.clone(),
             fetched_text: None,
@@ -244,6 +246,7 @@ pub(super) fn hydrate_from_history_item(
                                 total_lines: None,
                                 expanded_override: None,
                                 history_missing_result: false,
+                                custom_rendered_lines: None,
                             },
                             body_ref: None,
                             fetched_text: None,
@@ -278,11 +281,25 @@ pub(super) fn hydrate_from_history_item(
     }
 
     if matches!(kind, EntryKind::Custom(_) | EntryKind::Compaction | EntryKind::BranchSummary) {
+        body.custom_rendered_lines = extract_metis_rendered_lines(item.body.as_ref());
         body.custom_payload = item.body.clone();
     }
 
     body.recompute_bytes();
     Some(body)
+}
+
+fn extract_metis_rendered_lines(body: Option<&Value>) -> Option<Vec<String>> {
+    let arr = body?.get("__metisRenderedLines")?.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(ToString::to_string)
+        .collect();
+    (!lines.is_empty()).then_some(lines)
 }
 
 fn hydrate_image_block(block: &Value, image_ids: &mut KittyIdAllocator) -> Option<EntryImage> {
@@ -379,6 +396,7 @@ fn hydrate_codemode_nested_calls(
                 total_lines: None,
                 expanded_override: None,
                 history_missing_result,
+                custom_rendered_lines: None,
             },
             body_ref: None,
             fetched_text: None,
@@ -445,6 +463,7 @@ fn hydrate_codemode_nested_calls(
                     total_lines: None,
                     expanded_override: None,
                     history_missing_result: false,
+                    custom_rendered_lines: None,
                 },
                 body_ref: None,
                 fetched_text: None,
@@ -484,6 +503,7 @@ fn hydrate_codemode_nested_calls(
                     total_lines: None,
                     expanded_override: None,
                     history_missing_result: false,
+                    custom_rendered_lines: None,
                 },
                 body_ref: None,
                 fetched_text: None,
@@ -549,6 +569,7 @@ fn hydrate_action_fusion_command(
             total_lines: None,
             expanded_override: None,
             history_missing_result: false,
+            custom_rendered_lines: None,
         },
         body_ref: None,
         fetched_text: None,

@@ -8,9 +8,9 @@ use metis_tui_render::{
     CellBuffer, Color, ColorCapability, CopySpanKind, DiffMode, DiffRenderOptions, MarkdownOptions,
     Modifiers, NoopMarkdownHooks, Rect, RowBreakKind, SanitizeMode, Style, StyledRow, StyledSpan,
     Theme, ThemeToken, WrapInputSpan, WrapOptions, clip_styled_spans, diff_stats_from_before_after,
-    diff_stats_from_unified, highlight_lines_coherent, render_codex_before_after_window,
-    render_codex_unified_window, render_markdown, sanitize_untrusted, truncate_to_width,
-    wrap_spans,
+    diff_stats_from_unified, display_width, highlight_lines_coherent, parse_ansi_lines,
+    render_codex_before_after_window, render_codex_unified_window, render_markdown,
+    sanitize_untrusted, truncate_to_width, wrap_spans,
 };
 
 use crate::input::KeyEvent;
@@ -372,6 +372,13 @@ impl KnownToolKind {
             Self::Subagents => "Subagents".to_string(),
             Self::Generic => {
                 let clean = sanitize_untrusted(raw_name, SanitizeMode::SingleLine);
+                if let Some(rest) = clean.strip_prefix("mcp__")
+                    && let Some((server, tool)) = rest.split_once("__")
+                    && !server.is_empty()
+                    && !tool.is_empty()
+                {
+                    return format!("{server}/{tool}");
+                }
                 if clean.is_empty() { "Tool".to_string() } else { clean.into_owned() }
             }
         }
@@ -393,6 +400,7 @@ pub struct CompactToolCard {
     pub total_lines: Option<usize>,
     pub expanded_override: Option<bool>,
     pub history_missing_result: bool,
+    pub custom_rendered_lines: Option<Vec<String>>,
 }
 
 impl CompactToolCard {
@@ -411,6 +419,7 @@ impl CompactToolCard {
             total_lines: None,
             expanded_override: None,
             history_missing_result: false,
+            custom_rendered_lines: None,
         }
     }
 
@@ -459,6 +468,23 @@ impl CompactToolCard {
         let theme = ctx.theme;
         if width == 0 {
             return Vec::new();
+        }
+        if let Some(custom_lines) = self.custom_rendered_lines.as_deref()
+            && !custom_lines.is_empty()
+        {
+            let prefix_w = display_width(body_prefix).max(display_width(header_prefix));
+            let inner_w = width.saturating_sub(prefix_w).max(1);
+            let mut rows = parse_ansi_lines(custom_lines, inner_w, theme.fg(ThemeToken::Text), true);
+            if !header_prefix.is_empty() || !body_prefix.is_empty() {
+                let dim = theme.fg(ThemeToken::Dim);
+                for (idx, row) in rows.iter_mut().enumerate() {
+                    let pfx = if idx == 0 { header_prefix } else { body_prefix };
+                    if !pfx.is_empty() {
+                        row.prepend(&[(StyledSpan::new(pfx, dim), CopySpanKind::Decoration)]);
+                    }
+                }
+            }
+            return rows;
         }
         let kind = self.kind();
         let expanded = self.is_expanded(ctx.global_expanded);
@@ -577,13 +603,11 @@ impl CompactToolCard {
         if let ToolCardStatus::Failed { exit_code: Some(code), .. } = self.status {
             meta.push(format!("exit {code}"));
         }
-        if kind == KnownToolKind::Generic {
-            if let Some(ms) = self.status.duration_ms()
-                && ms >= 100
-            {
-                meta.push(format_duration_ms(ms));
-            }
-            meta.push("ext".to_string());
+        if kind == KnownToolKind::Generic
+            && let Some(ms) = self.status.duration_ms()
+            && ms >= 100
+        {
+            meta.push(format_duration_ms(ms));
         }
         if !meta.is_empty() {
             header_spans.push(StyledSpan::new(format!(" · {}", meta.join(" · ")), dim));
@@ -2525,6 +2549,16 @@ impl DualHasher {
         self.write_u64(u64::from(card.truncated));
         self.write_u64(u64::from(card.history_missing_result));
         self.write_u64(card.total_lines.unwrap_or(usize::MAX) as u64);
+        match &card.custom_rendered_lines {
+            None => self.write_u64(0),
+            Some(lines) => {
+                self.write_u64(1);
+                self.write_u64(lines.len() as u64);
+                for line in lines {
+                    self.write_str(line);
+                }
+            }
+        }
         self.write_u64(match card.expanded_override {
             None => 0,
             Some(false) => 1,

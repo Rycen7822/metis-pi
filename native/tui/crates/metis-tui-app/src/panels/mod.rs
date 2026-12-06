@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 
 use crate::app::{AppCommand, AppState};
 use crate::json_util::{bool_field, str_field, u64_field};
-use crate::modals::NativeOverlayView;
+use crate::modals::{ExtCustomOverlay, NativeOverlayView};
 
 use parse::{
     SubagentQuestionRef, apply_btw_state, apply_condense_values, apply_goal_patch,
@@ -57,6 +57,7 @@ pub enum ActiveMetisPanel {
         decision_request_id: Option<String>,
     },
     Mcp(McpPanel),
+    ExtCustom(ExtCustomOverlay),
     Generic(NativeOverlayView),
 }
 
@@ -93,6 +94,9 @@ impl MetisOverlayEntry {
                     form: parse_condense_form(&payload.state),
                     decision_request_id: None,
                 }
+            }
+            NativeViewKind::Unknown(k) if k.eq_ignore_ascii_case("ext_custom") => {
+                ActiveMetisPanel::ExtCustom(ExtCustomOverlay::from_open(payload))
             }
             _ => ActiveMetisPanel::Generic(NativeOverlayView::from_open(payload)),
         };
@@ -157,6 +161,7 @@ impl MetisOverlayEntry {
                     panel.selected = panel.selected.min(panel.servers.len().saturating_sub(1));
                 }
             }
+            ActiveMetisPanel::ExtCustom(ov) => ov.apply_patch(patch),
             ActiveMetisPanel::Generic(ov) => ov.apply_patch(patch),
         }
     }
@@ -425,6 +430,17 @@ pub fn handle_metis_overlay_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCom
         ActiveMetisPanel::Mcp(panel) => apply_outcome(panel.handle_key(key), &mut keep, |act, k| {
             handle_mcp_action(app, generation, act, k, &mut cmds);
         }),
+        ActiveMetisPanel::ExtCustom(ov) => {
+            if let Some(data) = encode_key_to_vt(key) {
+                cmds.push(build_action_cmd(
+                    app,
+                    &ov.view_id,
+                    generation,
+                    "input",
+                    json!({ "data": data }),
+                ));
+            }
+        }
         ActiveMetisPanel::Generic(ov) => match key.code {
             KeyCode::Esc | KeyCode::Char('q') => keep = false,
             KeyCode::Up | KeyCode::Char('k') => ov.scroll_y = ov.scroll_y.saturating_sub(1),
@@ -474,6 +490,24 @@ pub fn handle_metis_overlay_mouse(app: &mut AppState, event: MouseEvent) -> Vec<
         ActiveMetisPanel::Mcp(panel) => apply_outcome(panel.handle_mouse(event), &mut keep, |act, k| {
             handle_mcp_action(app, generation, act, k, &mut cmds);
         }),
+        ActiveMetisPanel::ExtCustom(ov) => {
+            let kind = match event.kind {
+                MouseKind::Click => "click",
+                MouseKind::Press => "press",
+                MouseKind::Release => "release",
+                MouseKind::Drag => "drag",
+                MouseKind::Move => "move",
+                MouseKind::WheelUp => "wheel_up",
+                MouseKind::WheelDown => "wheel_down",
+            };
+            cmds.push(build_action_cmd(
+                app,
+                &ov.view_id,
+                generation,
+                "mouse",
+                json!({ "type": kind, "x": event.x, "y": event.y, "button": "left" }),
+            ));
+        }
         ActiveMetisPanel::Generic(ov) => match event.kind {
             MouseKind::WheelUp => ov.scroll_y = ov.scroll_y.saturating_sub(3),
             MouseKind::WheelDown => ov.scroll_y = ov.scroll_y.saturating_add(3),
@@ -497,22 +531,69 @@ pub fn handle_metis_overlay_paste(app: &mut AppState, text: &str) -> Vec<AppComm
     let Some(entry) = app.modals.overlays.last_mut() else {
         return Vec::new();
     };
-    match &mut entry.panel {
+    let mut cmds = Vec::new();
+    let generation = entry.generation;
+    let ext_custom_target = match &mut entry.panel {
         ActiveMetisPanel::Btw(btw) => {
             btw.handle_paste(text);
+            None
         }
         ActiveMetisPanel::Goal { popup, .. } => {
             popup.handle_paste(text);
+            None
         }
         ActiveMetisPanel::SubagentViewer { viewer, .. } => {
             viewer.handle_paste(text);
+            None
         }
+        ActiveMetisPanel::ExtCustom(ov) => Some(ov.view_id.clone()),
         ActiveMetisPanel::GoalJudge(_)
         | ActiveMetisPanel::CondenseForm { .. }
         | ActiveMetisPanel::Mcp(_)
-        | ActiveMetisPanel::Generic(_) => {}
+        | ActiveMetisPanel::Generic(_) => None,
+    };
+    if let Some(target) = ext_custom_target {
+        cmds.push(build_action_cmd(
+            app,
+            &target,
+            generation,
+            "input",
+            json!({ "data": text }),
+        ));
     }
-    Vec::new()
+    cmds
+}
+
+fn encode_key_to_vt(key: KeyEvent) -> Option<String> {
+    let s = match key.code {
+        KeyCode::Char(c) if key.modifiers.ctrl => {
+            let lower = c.to_ascii_lowercase();
+            if lower.is_ascii_lowercase() {
+                ((lower as u8 - b'a' + 1) as char).to_string()
+            } else {
+                return None;
+            }
+        }
+        KeyCode::Char(c) if key.modifiers.alt => format!("\x1b{c}"),
+        KeyCode::Char(c) => c.to_string(),
+        KeyCode::Enter if key.modifiers.alt || key.modifiers.shift => "\x1b\r".to_string(),
+        KeyCode::Enter => "\r".to_string(),
+        KeyCode::Esc => "\x1b".to_string(),
+        KeyCode::Backspace => "\x7f".to_string(),
+        KeyCode::Delete => "\x1b[3~".to_string(),
+        KeyCode::Tab if key.modifiers.shift => "\x1b[Z".to_string(),
+        KeyCode::Tab => "\t".to_string(),
+        KeyCode::BackTab => "\x1b[Z".to_string(),
+        KeyCode::Up => "\x1b[A".to_string(),
+        KeyCode::Down => "\x1b[B".to_string(),
+        KeyCode::Right => "\x1b[C".to_string(),
+        KeyCode::Left => "\x1b[D".to_string(),
+        KeyCode::Home => "\x1b[H".to_string(),
+        KeyCode::End => "\x1b[F".to_string(),
+        KeyCode::PageUp => "\x1b[5~".to_string(),
+        KeyCode::PageDown => "\x1b[6~".to_string(),
+    };
+    Some(s)
 }
 
 pub fn handle_bg_shell_action(app: &mut AppState, action: BgShellAction) -> Vec<AppCommand> {

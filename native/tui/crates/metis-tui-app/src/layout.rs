@@ -4,7 +4,7 @@ use metis_tui_protocol::{BootDecisionKind, DecisionKind, NotifyLevel};
 use metis_tui_render::{
     CellBuffer, Color, MarkdownOptions, Rect, SearchMatch, SelectionExtractor, SelectionHighlight,
     SelectionPoint, SelectionRange, Style, StyledRow, Theme, ThemeToken, display_width,
-    render_markdown, truncate_to_width as render_truncate_to_width,
+    parse_ansi_line_clipped, render_markdown, truncate_to_width as render_truncate_to_width,
 };
 use metis_tui_visual::{
     KittyImageCache, VisualMarkdownHooks, apply_kitty_slots_with_occlusion, compute_vertical_crop,
@@ -14,7 +14,8 @@ use metis_tui_widgets::{centered_rect, paint_rows_clamped};
 use crate::composer::{AutocompleteMenu, Composer};
 use crate::history::ClickableTranscriptCard;
 use crate::modals::{
-    ActiveSelector, BootDecisionModal, DecisionModal, LoginModal, ModalStack, NativeOverlayView,
+    ActiveSelector, BootDecisionModal, DecisionModal, ExtCustomOverlay, LoginModal, ModalStack,
+    NativeOverlayView,
 };
 use crate::panels::{ActiveMetisPanel, MetisOverlayEntry};
 use crate::store::{AppStore, ConnectionState};
@@ -850,19 +851,14 @@ fn paint_extension_widgets(
     style: Style,
 ) -> u16 {
     let mut painted = 0u16;
+    let width = usize::from(content.width);
     for (_, lines) in widgets {
         for line in lines {
             if painted >= max_rows || y >= y_limit {
                 return y;
             }
-            buf.write_str(
-                content.x,
-                y,
-                content.right(),
-                &truncate_to_width(line, usize::from(content.width)),
-                style,
-                None,
-            );
+            let row = parse_ansi_line_clipped(line, style, width, false);
+            buf.paint_rows(std::slice::from_ref(&row), Rect::new(content.x, y, content.width, 1), 0);
             y += 1;
             painted += 1;
         }
@@ -1661,8 +1657,50 @@ fn paint_metis_overlay(
             panel.render(buf, content, theme);
             panel.modal_rect(content)
         }
+        ActiveMetisPanel::ExtCustom(ov) => paint_ext_custom_overlay(buf, content, ov, theme),
         ActiveMetisPanel::Generic(ov) => paint_overlay(buf, content, ov, theme),
     }
+}
+
+fn paint_ext_custom_overlay(
+    buf: &mut CellBuffer,
+    content: Rect,
+    overlay: &ExtCustomOverlay,
+    theme: &Theme,
+) -> Rect {
+    if overlay.hidden || content.is_empty() {
+        return Rect::default();
+    }
+    let line_count = overlay.lines.len().max(1);
+    let box_w = if overlay.overlay {
+        overlay.width.min(content.width).max(20).min(content.width)
+    } else {
+        content.width
+    };
+    let box_h = (line_count as u16).min(content.height.saturating_sub(2).max(1));
+    let dest = if overlay.overlay {
+        centered_rect(content, box_w, box_h)
+    } else {
+        Rect::new(
+            content.x,
+            content.bottom().saturating_sub(box_h + 1).max(content.y),
+            box_w,
+            box_h,
+        )
+    };
+    let base_bg = theme.color(ThemeToken::UserMessageBg);
+    let base_style = theme.fg(ThemeToken::Text).bg(base_bg);
+    let mut ov = CellBuffer::new(dest.width, dest.height);
+    ov.fill_rect(Rect::new(0, 0, dest.width, dest.height), ' ', base_style);
+    let rows: Vec<StyledRow> = overlay
+        .lines
+        .iter()
+        .take(usize::from(dest.height))
+        .map(|l| parse_ansi_line_clipped(l, base_style, usize::from(dest.width), false))
+        .collect();
+    ov.paint_rows(&rows, Rect::new(0, 0, dest.width, dest.height), 0);
+    buf.composite(&ov, dest, buf.bounds());
+    dest
 }
 
 fn paint_overlay(buf: &mut CellBuffer, content: Rect, overlay: &NativeOverlayView, theme: &Theme) -> Rect {
@@ -1687,14 +1725,8 @@ fn paint_text_box_overlay(
     let inner_w = usize::from(box_w.saturating_sub(4));
     let body_h = usize::from(box_h.saturating_sub(3));
     for (dy, line) in lines.iter().skip(scroll).take(body_h).enumerate() {
-        ov.write_str(
-            2,
-            1 + dy as u16,
-            box_w - 2,
-            &truncate_to_width(line, inner_w),
-            theme.fg(ThemeToken::Text),
-            None,
-        );
+        let row = parse_ansi_line_clipped(line, theme.fg(ThemeToken::Text), inner_w, false);
+        ov.paint_rows(std::slice::from_ref(&row), Rect::new(2, 1 + dy as u16, inner_w as u16, 1), 0);
     }
     ov.write_str(
         2,

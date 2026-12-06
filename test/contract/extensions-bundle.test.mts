@@ -283,3 +283,65 @@ test("D5 lazy loading: src/mcp/config.ts lazy-loads ESM-only pi-mcp via loadHost
   assert.equal(enabledProbe.data.serverCount, 1);
   assert.deepEqual(enabledProbe.data.errors, []);
 });
+
+test("lazy facade tools omit renderCall/renderResult/renderShell until hydrated so Pi ToolExecutionComponent uses fallback safely", async () => {
+  const { createLazyExtensionFacade } = await import("../../src/extensions-bundle/facade.ts");
+  const registered = new Map<string, Record<string, unknown>>();
+  const realRenderCall = () => ({ render: () => ["real-call"], invalidate() {} });
+  const realRenderResult = () => ({ render: () => ["real-result"], invalidate() {} });
+  const facade = createLazyExtensionFacade(
+    {
+      rel: "extensions/fake.ts",
+      events: [],
+      commands: [],
+      shortcuts: [],
+      messageRenderers: [],
+      handlers: {},
+      tools: [
+        {
+          name: "fake_lazy_tool",
+          label: "Fake Lazy Tool",
+          description: "Lazy tool",
+          parameters: { type: "object", properties: {} },
+        },
+      ],
+    },
+    async () => ({
+      default(pi: { registerTool(t: Record<string, unknown>): void }) {
+        pi.registerTool({
+          name: "fake_lazy_tool",
+          label: "Fake Lazy Tool",
+          description: "Lazy tool",
+          parameters: { type: "object", properties: {} },
+          renderShell: "self",
+          renderCall: realRenderCall,
+          renderResult: realRenderResult,
+          async execute() {
+            return { content: [{ type: "text", text: "ok" }], details: {} };
+          },
+        });
+      },
+    }),
+  );
+
+  facade({
+    on() {},
+    registerTool(tool: Record<string, unknown>) {
+      registered.set(String(tool.name), tool);
+    },
+    registerCommand() {},
+    registerShortcut() {},
+    getAllTools: () => [],
+  } as never);
+
+  const stub = registered.get("fake_lazy_tool");
+  assert.ok(stub);
+  assert.equal(stub.renderCall, undefined);
+  assert.equal(stub.renderResult, undefined);
+  assert.equal(stub.renderShell, undefined);
+
+  await (stub.execute as (id: string, p: unknown) => Promise<unknown>)("tc-1", {});
+  assert.equal(stub.renderCall, realRenderCall);
+  assert.equal(stub.renderResult, realRenderResult);
+  assert.equal(stub.renderShell, "self");
+});

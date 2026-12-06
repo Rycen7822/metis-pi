@@ -1,3 +1,4 @@
+pub mod ansi;
 pub mod canvas;
 pub mod diff;
 pub mod highlight;
@@ -7,6 +8,7 @@ pub mod provenance;
 pub mod text;
 pub mod theme;
 
+pub use ansi::{parse_ansi_line, parse_ansi_line_clipped, parse_ansi_lines};
 pub use canvas::{
     Cell, CellBuffer, DiffEmitter, DiffOptions, GraphemeStr, HyperlinkTable,
     KITTY_DELETE_PLACEMENTS, KittyImageSlot, Rect, SearchMatch, SelectionHighlight,

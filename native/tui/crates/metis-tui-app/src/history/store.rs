@@ -938,6 +938,7 @@ impl DocStore {
                             total_lines: None,
                             expanded_override: None,
                             history_missing_result: false,
+                            custom_rendered_lines: payload.rendered_lines,
                         },
                         body_ref: None,
                         fetched_text: None,
@@ -957,6 +958,9 @@ impl DocStore {
                     }
                     if language.is_some() {
                         data.card.language = language;
+                    }
+                    if payload.rendered_lines.is_some() {
+                        data.card.custom_rendered_lines = payload.rendered_lines;
                     }
                 }
             });
@@ -980,6 +984,7 @@ impl DocStore {
                 total_lines: None,
                 expanded_override: None,
                 history_missing_result: false,
+                custom_rendered_lines: payload.rendered_lines,
             },
             body_ref: None,
             fetched_text: None,
@@ -1016,6 +1021,9 @@ impl DocStore {
                 data.card.output_preview = payload.preview_text;
                 data.card.truncated = payload.truncated;
                 data.body_ref = payload.body_ref.clone();
+                if payload.rendered_lines.is_some() {
+                    data.card.custom_rendered_lines = payload.rendered_lines;
+                }
             }
         });
     }
@@ -1030,6 +1038,8 @@ impl DocStore {
                 tool_name: payload.tool_name.clone(),
                 phase: ToolPhase::Executing,
                 args_summary: None,
+                rendered_lines: None,
+                rendered_width: None,
             });
         }
         let Some(&idx) = self.tool_id_to_index.get(&payload.tool_call_id) else {
@@ -1077,6 +1087,9 @@ impl DocStore {
                 }
                 data.card.truncated = payload.truncated;
                 data.body_ref = payload.body_ref.clone();
+                if payload.rendered_lines.is_some() {
+                    data.card.custom_rendered_lines = payload.rendered_lines;
+                }
             }
             if !hydrated_images.is_empty() {
                 let has_placeholder = hydrated_images.iter().any(|img| img.png_bytes.is_none());
@@ -1403,6 +1416,7 @@ impl DocStore {
                             total_lines: None,
                             expanded_override: None,
                             history_missing_result: false,
+                            custom_rendered_lines: None,
                         },
                         body_ref: entry.body_ref.clone(),
                         fetched_text: None,
@@ -2356,6 +2370,75 @@ impl DocStore {
         self.row_starts_cache.borrow()
     }
 
+    pub fn custom_renderable_entry_ids(&self, include_unrendered_candidates: bool) -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            if entry.is_live {
+                continue;
+            }
+            if let Some(body) = &entry.hydrated {
+                let has_custom = body.custom_rendered_lines.is_some()
+                    || body
+                        .tool_card
+                        .as_ref()
+                        .is_some_and(|c| c.card.custom_rendered_lines.is_some());
+                if has_custom {
+                    out.push(entry.id.clone());
+                    continue;
+                }
+            }
+            if include_unrendered_candidates {
+                match &entry.kind {
+                    EntryKind::ToolResult => {
+                        if let Some(card) = entry.hydrated.as_ref().and_then(|b| b.tool_card.as_ref()) {
+                            let lower = card.card.tool_name.to_ascii_lowercase();
+                            if !matches!(
+                                lower.as_str(),
+                                "read"
+                                    | "edit"
+                                    | "write"
+                                    | "bash"
+                                    | "exec_command"
+                                    | "write_stdin"
+                                    | "find"
+                                    | "grep"
+                                    | "ls"
+                                    | "codemode"
+                            ) {
+                                out.push(entry.id.clone());
+                            }
+                        }
+                    }
+                    EntryKind::Custom(ct)
+                        if ct != "metis-pi:interaction-summary:v1" && ct != "metis-turn-summary" =>
+                    {
+                        out.push(entry.id.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    pub fn apply_custom_rendered_map(&mut self, rendered: &HashMap<String, Vec<String>>) {
+        for (entry_id, lines) in rendered {
+            let Some(&idx) = self.id_to_index.get(entry_id) else {
+                continue;
+            };
+            let lines_owned = lines.clone();
+            self.mutate_entry_body(idx, None, |entry, body| {
+                if matches!(entry.kind, EntryKind::ToolResult | EntryKind::ToolCall) {
+                    if let Some(card) = &mut body.tool_card {
+                        card.card.custom_rendered_lines = Some(lines_owned);
+                    }
+                } else if matches!(entry.kind, EntryKind::Custom(_)) {
+                    body.custom_rendered_lines = Some(lines_owned);
+                }
+            });
+        }
+    }
+
     fn update_row_start_for_entry(&mut self, idx: usize, old_rows: usize, new_rows: usize) {
         if old_rows == new_rows {
             return;
@@ -2884,6 +2967,7 @@ fn hydrate_truncated_json_entry(entry: &DocEntry, raw: &str, total_bytes: u64) -
                 total_lines: None,
                 expanded_override: None,
                 history_missing_result: false,
+                custom_rendered_lines: None,
             },
             body_ref: entry.body_ref.clone(),
             fetched_text: None,

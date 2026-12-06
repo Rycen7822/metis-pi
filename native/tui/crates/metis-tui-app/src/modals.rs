@@ -582,6 +582,58 @@ impl DecisionModal {
 }
 
 #[derive(Debug, Clone)]
+pub struct ExtCustomOverlay {
+    pub view_id: String,
+    pub generation: u64,
+    pub lines: Vec<String>,
+    pub width: u16,
+    pub overlay: bool,
+    pub hidden: bool,
+}
+
+impl ExtCustomOverlay {
+    pub fn from_open(payload: ViewOpenPayload) -> Self {
+        let mut out = Self {
+            view_id: payload.view_id,
+            generation: payload.generation,
+            lines: Vec::new(),
+            width: 80,
+            overlay: false,
+            hidden: false,
+        };
+        out.apply_state_value(&payload.state);
+        out
+    }
+
+    pub fn apply_patch(&mut self, patch: ViewStatePatchPayload) {
+        if patch.generation < self.generation {
+            return;
+        }
+        self.generation = patch.generation;
+        self.apply_state_value(&patch.patch);
+    }
+
+    fn apply_state_value(&mut self, val: &Value) {
+        if let Some(arr) = val.get("lines").and_then(Value::as_array) {
+            self.lines = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect();
+        }
+        if let Some(w) = val.get("width").and_then(Value::as_u64) {
+            self.width = (w.clamp(20, u64::from(u16::MAX))) as u16;
+        }
+        if let Some(ov) = val.get("overlay").and_then(Value::as_bool) {
+            self.overlay = ov;
+        }
+        if let Some(h) = val.get("hidden").and_then(Value::as_bool) {
+            self.hidden = h;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct NativeOverlayView {
     pub view_id: String,
     pub kind: NativeViewKind,
@@ -655,7 +707,7 @@ impl ModalStack {
             FocusTarget::DecisionModal
         } else if self.selector.is_some() {
             FocusTarget::SelectorModal
-        } else if !self.overlays.is_empty() {
+        } else if self.has_visible_overlay() {
             FocusTarget::OverlayView
         } else if self.search.is_some() {
             FocusTarget::SearchOverlay
@@ -664,6 +716,15 @@ impl ModalStack {
         } else {
             FocusTarget::Composer
         }
+    }
+
+    pub fn has_visible_overlay(&self) -> bool {
+        self.overlays.iter().any(|entry| {
+            !matches!(
+                &entry.panel,
+                crate::panels::ActiveMetisPanel::ExtCustom(ov) if ov.hidden
+            )
+        })
     }
 
     pub fn has_blocking_modal(&self) -> bool {

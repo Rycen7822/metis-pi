@@ -56,6 +56,7 @@ export interface HistoryViewOptions {
 	isVisibleCustomType?: (customType: string) => boolean;
 	getHighWaterSeq?: () => number;
 	getActiveRunIds?: () => string[];
+	enrichHistoryItem?: (entry: unknown, entryId: string, findToolArgs: (toolCallId: string) => unknown) => unknown;
 }
 
 interface EncodedCursor {
@@ -400,6 +401,9 @@ export class HistoryViewService {
 	private readonly isVisibleCustomType: (customType: string) => boolean;
 	private readonly getHighWaterSeq: () => number;
 	private readonly getActiveRunIds: () => string[];
+	private enrichHistoryItem:
+		| ((entry: unknown, entryId: string, findToolArgs: (toolCallId: string) => unknown) => unknown)
+		| undefined;
 	private storeGeneration = 1;
 	private branchViewEpoch = 1;
 	private projectionRev = 1;
@@ -429,6 +433,13 @@ export class HistoryViewService {
 			((ct) => ct === "metis-pi:interaction-summary:v1" || ct === "metis-turn-summary");
 		this.getHighWaterSeq = options.getHighWaterSeq ?? (() => 0);
 		this.getActiveRunIds = options.getActiveRunIds ?? (() => []);
+		this.enrichHistoryItem = options.enrichHistoryItem;
+	}
+
+	setEnrichHistoryItem(
+		fn: ((entry: unknown, entryId: string, findToolArgs: (toolCallId: string) => unknown) => unknown) | undefined,
+	): void {
+		this.enrichHistoryItem = fn;
 	}
 
 	replaceSessionSource(source: HistorySessionSource): SnapshotKey {
@@ -547,7 +558,37 @@ export class HistoryViewService {
 		return isChatVisibleMetadata(meta, index, this.isVisibleCustomType);
 	}
 
-	private materializeItem(meta: HistoryEntryMetadata): { item: HistoryItem; itemBytes: number } {
+	private findToolArgsInSequence(
+		sequence: readonly HistoryEntryMetadata[],
+		fromIdx: number,
+		toolCallId: string,
+	): unknown {
+		const lower = Math.max(0, fromIdx - 24);
+		for (let i = fromIdx - 1; i >= lower; i--) {
+			const candidate = sequence[i];
+			if (!candidate || candidate.type !== "message" || candidate.message?.role !== "assistant") continue;
+			const raw = this.source.getEntryForScan(candidate.id) as { message?: { content?: unknown } } | undefined;
+			const content = raw?.message?.content;
+			if (!Array.isArray(content)) continue;
+			for (const block of content) {
+				if (
+					block &&
+					typeof block === "object" &&
+					(block as { type?: unknown }).type === "toolCall" &&
+					(block as { id?: unknown }).id === toolCallId
+				) {
+					return (block as { arguments?: unknown }).arguments ?? {};
+				}
+			}
+		}
+		return undefined;
+	}
+
+	private materializeItem(
+		meta: HistoryEntryMetadata,
+		sequence?: readonly HistoryEntryMetadata[],
+		seqIdx?: number,
+	): { item: HistoryItem; itemBytes: number } {
 		const rawBytes = this.source.getRawLineByteLength?.(meta.id);
 		if (rawBytes !== undefined && rawBytes > this.maxInlineEntryBytes) {
 			const item: HistoryItem = {
@@ -606,8 +647,15 @@ export class HistoryViewService {
 		if (!includeFullBody || fullEntry === undefined) {
 			return { item: itemBase, itemBytes: baseBytes };
 		}
-		const bodyBytes = fullEntryJsonBytes ?? estimateJsonUtf8Bytes(fullEntry);
-		const item: HistoryItem = { ...itemBase, body: fullEntry };
+		const enrichedBody =
+			this.enrichHistoryItem && meta.type !== "compaction"
+				? this.enrichHistoryItem(fullEntry, meta.id, (tcId) =>
+						sequence && seqIdx !== undefined ? this.findToolArgsInSequence(sequence, seqIdx, tcId) : undefined,
+					)
+				: fullEntry;
+		const bodyBytes =
+			enrichedBody === fullEntry ? (fullEntryJsonBytes ?? estimateJsonUtf8Bytes(fullEntry)) : estimateJsonUtf8Bytes(enrichedBody);
+		const item: HistoryItem = { ...itemBase, body: enrichedBody };
 		return { item, itemBytes: baseBytes + 8 + bodyBytes };
 	}
 
@@ -714,7 +762,7 @@ export class HistoryViewService {
 				cursorIdx += direction;
 				continue;
 			}
-			const { item, itemBytes } = this.materializeItem(meta);
+			const { item, itemBytes } = this.materializeItem(meta, sequence, cursorIdx);
 			if (items.length > 0 && usedBytes + itemBytes > maxBytes) break;
 			items.push(item);
 			usedBytes += itemBytes;

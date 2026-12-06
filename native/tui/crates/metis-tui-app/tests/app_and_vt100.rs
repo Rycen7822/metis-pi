@@ -313,6 +313,8 @@ fn vt100_full_frame_snapshots_render_transcript_tools_modals_and_mask_secrets() 
             tool_name: "bash".into(),
             phase: ToolPhase::Executing,
             args_summary: None,
+            rendered_lines: None,
+            rendered_width: None,
         }),
     ));
     let _ = app.handle_host_envelope(WireEnvelope::data(
@@ -327,6 +329,8 @@ fn vt100_full_frame_snapshots_render_transcript_tools_modals_and_mask_secrets() 
             preview_text: "test result: ok. 42 passed".into(),
             truncated: false,
             body_ref: None,
+            rendered_lines: None,
+            rendered_width: None,
         }),
     ));
     let _ = app.handle_host_envelope(WireEnvelope::data(
@@ -345,6 +349,8 @@ fn vt100_full_frame_snapshots_render_transcript_tools_modals_and_mask_secrets() 
             duration_ms: Some(120),
             images: Vec::new(),
             diff: None,
+            rendered_lines: None,
+            rendered_width: None,
         }),
     ));
 
@@ -2475,6 +2481,8 @@ fn queued_prompt_tree_descendants_and_ctrl_o_tool_body_fetch_all_work_end_to_end
             tool_name: "bash".into(),
             phase: ToolPhase::Executing,
             args_summary: Some("cat big.log".into()),
+            rendered_lines: None,
+            rendered_width: None,
         }),
     ));
     let _ = app.handle_host_envelope(WireEnvelope::data(
@@ -2498,6 +2506,8 @@ fn queued_prompt_tree_descendants_and_ctrl_o_tool_body_fetch_all_work_end_to_end
             duration_ms: Some(12),
             images: Vec::new(),
             diff: None,
+            rendered_lines: None,
+            rendered_width: None,
         }),
     ));
     let _ = app.handle_host_envelope(WireEnvelope::data(
@@ -4173,6 +4183,8 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
                 path: Some("screenshot.png".into()),
             }],
             diff: None,
+            rendered_lines: None,
+            rendered_width: None,
         }),
     ));
     let live_tool_entry = live_img_app.store.doc.entries().first().expect("live tool entry");
@@ -4227,6 +4239,8 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
                 path: None,
             }],
             diff: None,
+            rendered_lines: None,
+            rendered_width: None,
         }),
     ));
     let link_cmds = big_img_app.handle_host_envelope(WireEnvelope::data(
@@ -4396,6 +4410,8 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
                 path: None,
             }],
             diff: None,
+            rendered_lines: None,
+            rendered_width: None,
         }),
     ));
     let link_cmds = giant_img_app.handle_host_envelope(WireEnvelope::data(
@@ -4583,6 +4599,8 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
                 path: None,
             }],
             diff: None,
+            rendered_lines: None,
+            rendered_width: None,
         }),
     ));
     let (_, ansi_hidden) = img_pref_app.render_ansi(None, 100, 30, &emitter);
@@ -5197,4 +5215,91 @@ fn parity_batch1_leaks_ctrl_f_ctrl_t_alt_enter_and_wrapped_mentions() {
     let q2 = app.composer.detect_completion_query(1).expect("quoted @ mention");
     assert_eq!(q2.trigger, metis_tui_protocol::CompletionTrigger::Mention);
     assert_eq!(q2.prefix, "my docs/re");
+}
+
+#[test]
+fn ext_render_resize_viewport_tools_expanded_sync_and_custom_overlay_roundtrip() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let now = Instant::now();
+
+    let resize_100 = app.handle_resize_to(100, 32);
+    assert_eq!(app.last_geometry.transcript.width, 96);
+    assert!(resize_100.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e)
+            if matches!(
+                &e.message,
+                Message::Action(a)
+                    if a.target == "ext_render"
+                        && a.kind == "set_viewport"
+                        && a.payload.get("width").and_then(|v| v.as_u64()) == Some(96)
+                        && a.payload.get("widgetWidth").and_then(|v| v.as_u64()) == Some(96)
+            )
+    )));
+    let resize_80 = app.handle_resize_to(80, 24);
+    assert_eq!(app.last_geometry.transcript.width, 76);
+    assert!(resize_80.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e)
+            if matches!(
+                &e.message,
+                Message::Action(a)
+                    if a.target == "ext_render"
+                        && a.kind == "set_viewport"
+                        && a.payload.get("width").and_then(|v| v.as_u64()) == Some(76)
+                        && a.payload.get("widgetWidth").and_then(|v| v.as_u64()) == Some(76)
+            )
+    )));
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(2),
+        Message::Status(metis_tui_protocol::StatusPayload {
+            key: "metis:tools-expanded".into(),
+            text: Some("1".into()),
+        }),
+    ));
+    assert!(app.store.tools_expanded);
+    assert!(!app.store.statuses.iter().any(|(k, _)| k == "metis:tools-expanded"));
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(3),
+        Message::ViewOpen(ViewOpenPayload {
+            view_id: "ext-custom-1".into(),
+            kind: NativeViewKind::Unknown("ext_custom".into()),
+            generation: 1,
+            title: "Canary".into(),
+            state: serde_json::json!({
+                "overlay": true,
+                "hidden": false,
+                "lines": ["\x1b[32mOption A\x1b[39m", "Option B"],
+                "width": 40,
+            }),
+        }),
+    ));
+    assert!(app.modals.has_visible_overlay());
+    let key_cmds = app.handle_key_sequence("j", ctx, now);
+    assert!(key_cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e)
+            if matches!(
+                &e.message,
+                Message::Action(a)
+                    if a.target == "ext-custom-1"
+                        && a.kind == "input"
+                        && a.payload.get("data").and_then(|v| v.as_str()) == Some("j")
+            )
+    )));
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(4),
+        Message::ViewClose(ViewClosePayload {
+            view_id: "ext-custom-1".into(),
+            reason: Some("done".into()),
+        }),
+    ));
+    assert!(!app.modals.has_visible_overlay());
 }

@@ -241,18 +241,23 @@ export function createLazyExtensionFacade(
             return real.execute(id, params, signal, onUpdate, ctx);
           },
         };
-        const renderFacade = facadeTool as ToolDefinition & {
-          renderCall?: (...args: unknown[]) => unknown;
-          renderResult?: (...args: unknown[]) => unknown;
-        };
-        renderFacade.renderCall = (...args: unknown[]) => {
-          const real = realTools.get(toolDesc.name) as { renderCall?: (...a: unknown[]) => unknown } | undefined;
-          return real?.renderCall?.(...args);
-        };
-        renderFacade.renderResult = (...args: unknown[]) => {
-          const real = realTools.get(toolDesc.name) as { renderResult?: (...a: unknown[]) => unknown } | undefined;
-          return real?.renderResult?.(...args);
-        };
+        Object.defineProperties(facadeTool, {
+          renderCall: {
+            enumerable: true,
+            configurable: true,
+            get: () => (realTools.get(toolDesc.name) as { renderCall?: unknown } | undefined)?.renderCall,
+          },
+          renderResult: {
+            enumerable: true,
+            configurable: true,
+            get: () => (realTools.get(toolDesc.name) as { renderResult?: unknown } | undefined)?.renderResult,
+          },
+          renderShell: {
+            enumerable: true,
+            configurable: true,
+            get: () => (realTools.get(toolDesc.name) as { renderShell?: unknown } | undefined)?.renderShell,
+          },
+        });
         pi.registerTool(facadeTool);
       }
     };

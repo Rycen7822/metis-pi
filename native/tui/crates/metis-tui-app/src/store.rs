@@ -102,6 +102,7 @@ pub enum StoreEffect {
     SessionCwdChanged(String),
     SetTerminalTitle(String),
     BashOutputChunk(String),
+    SyncExtRender,
     BootCancelledExit(String),
 }
 
@@ -584,7 +585,14 @@ impl AppStore {
                 effects.push(StoreEffect::RefreshGitChanges);
             }
             Message::EntryLink(p) => {
+                let is_ext_custom = p
+                    .live_id
+                    .as_deref()
+                    .is_some_and(|id| id.starts_with("external-custom:"));
                 self.doc.apply_entry_link(p);
+                if is_ext_custom {
+                    effects.push(StoreEffect::SyncExtRender);
+                }
             }
             Message::RunSettled(p) => {
                 self.record_settled_run(&p.run_id);
@@ -770,6 +778,12 @@ impl AppStore {
                 } else if p.key == "metis:bash-chunk" {
                     if let Some(chunk) = p.text.as_deref() {
                         effects.push(StoreEffect::BashOutputChunk(chunk.to_string()));
+                    }
+                } else if p.key == "metis:tools-expanded" {
+                    let expanded = p.text.as_deref() == Some("1") || p.text.as_deref() == Some("true");
+                    if self.tools_expanded != expanded {
+                        self.tools_expanded = expanded;
+                        effects.push(StoreEffect::SyncExtRender);
                     }
                 } else if p.key == "codex-summary" {
                 } else {
@@ -1331,6 +1345,8 @@ mod tests {
                 tool_name: "read".into(),
                 phase: metis_tui_protocol::ToolPhase::Executing,
                 args_summary: None,
+                rendered_lines: None,
+                rendered_width: None,
             }),
         ));
         assert!(tool_fx.iter().any(|e| matches!(e, StoreEffect::BtwStreamUpdate { status: Some(_), .. })));

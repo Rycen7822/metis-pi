@@ -3,11 +3,11 @@ import { createRequire as __metisCreateRequire } from "node:module"; const requi
 
 // src/tui-host/cli.ts
 import { spawnSync } from "node:child_process";
-import { randomUUID as randomUUID4 } from "node:crypto";
-import { existsSync as existsSync2, readdirSync, realpathSync } from "node:fs";
+import { randomUUID as randomUUID5 } from "node:crypto";
+import { existsSync as existsSync3, readdirSync as readdirSync2, realpathSync } from "node:fs";
 import { appendFile, readFile, unlink } from "node:fs/promises";
 import os from "node:os";
-import path3 from "node:path";
+import path4 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/skills/tokens.ts
@@ -287,6 +287,1110 @@ var NativeAuthController = class {
     const lower = query.trim().toLowerCase();
     const providers = runtime.getProviders?.() ?? [];
     return providers.find((p) => p.id.toLowerCase() === lower || p.name.toLowerCase() === lower) ?? providers.find((p) => p.id.toLowerCase().startsWith(lower) || p.name.toLowerCase().startsWith(lower)) ?? providers.find((p) => p.id.toLowerCase().includes(lower) || p.name.toLowerCase().includes(lower));
+  }
+};
+
+// src/tui-host/ext-render.ts
+import { randomUUID as randomUUID2 } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+var NATIVE_FAST_PATH_TOOLS = /* @__PURE__ */ new Set([
+  "read",
+  "edit",
+  "write",
+  "bash",
+  "exec_command",
+  "write_stdin",
+  "find",
+  "grep",
+  "ls",
+  "codemode"
+]);
+var DEFAULT_KEYBINDING_TEXT = {
+  "app.tools.expand": "ctrl+o",
+  "app.thinking.toggle": "ctrl+t",
+  "app.interrupt": "esc",
+  "tui.select.confirm": "enter",
+  "tui.select.cancel": "esc",
+  "tui.select.up": "up",
+  "tui.select.down": "down"
+};
+var KEYBINDING_MATCH_SEQUENCES = {
+  "tui.select.up": ["\x1B[A", ""],
+  "tui.select.down": ["\x1B[B", ""],
+  "tui.select.confirm": ["\r", "\n"],
+  "tui.select.cancel": ["\x1B", ""],
+  "tui.select.pageUp": ["\x1B[5~"],
+  "tui.select.pageDown": ["\x1B[6~"],
+  "tui.editor.submit": ["\r", "\n"],
+  "tui.editor.newLine": ["\x1B\r", "\x1B\n"],
+  "tui.editor.deleteCharBackward": ["\x7F", "\b"],
+  "tui.editor.cursorLeft": ["\x1B[D", ""],
+  "tui.editor.cursorRight": ["\x1B[C", ""],
+  "tui.editor.cursorLineStart": ["", "\x1B[H"],
+  "tui.editor.cursorLineEnd": ["", "\x1B[F"],
+  "tui.input.tab": ["	"],
+  "tui.input.shiftTab": ["\x1B[Z"],
+  "app.interrupt": ["\x1B"],
+  "app.tools.expand": [""],
+  "app.thinking.toggle": [""]
+};
+var FALLBACK_DARK_COLORS = {
+  accent: "okhsl(295 50% 67%)",
+  border: "okhsl(231 57% 65%)",
+  borderAccent: "okhsl(295 53% 64%)",
+  borderMuted: "okhsl(229 8% 53%)",
+  success: "okhsl(159 59% 67%)",
+  error: "okhsl(20 72% 67%)",
+  warning: "okhsl(83 88% 67%)",
+  muted: "okhsl(229 6% 67%)",
+  dim: "okhsl(229 8% 56%)",
+  text: "okhsl(234 3% 89%)",
+  thinkingText: "okhsl(226 7% 65%)",
+  selectedBg: "okhsl(233 41% 24%)",
+  userMessageBg: "okhsl(233 41% 24%)",
+  userMessageText: "okhsl(234 3% 89%)",
+  customMessageBg: "okhsl(295 42% 24%)",
+  customMessageText: "okhsl(229 6% 67%)",
+  customMessageLabel: "okhsl(295 50% 67%)",
+  toolPendingBg: "okhsl(229 5% 24%)",
+  toolSuccessBg: "okhsl(158 46% 25%)",
+  toolErrorBg: "okhsl(19 54% 25%)",
+  toolTitle: "okhsl(234 3% 89%)",
+  toolOutput: "okhsl(229 6% 67%)",
+  mdHeading: "okhsl(83 88% 67%)",
+  mdLink: "okhsl(232 54% 67%)",
+  mdLinkUrl: "okhsl(229 6% 67%)",
+  mdCode: "okhsl(295 50% 67%)",
+  mdCodeBlock: "okhsl(159 59% 67%)",
+  mdCodeBlockBorder: "okhsl(229 6% 67%)",
+  mdQuote: "okhsl(229 6% 67%)",
+  mdQuoteBorder: "okhsl(229 6% 67%)",
+  mdHr: "okhsl(229 6% 67%)",
+  mdListBullet: "okhsl(295 50% 67%)",
+  toolDiffAdded: "okhsl(159 59% 67%)",
+  toolDiffRemoved: "okhsl(20 72% 67%)",
+  toolDiffContext: "okhsl(229 6% 67%)",
+  thinkingOff: "okhsl(229 8% 49%)",
+  thinkingMinimal: "okhsl(232 20% 52%)",
+  thinkingLow: "okhsl(232 45% 54%)",
+  thinkingMedium: "okhsl(263 59% 56%)",
+  thinkingHigh: "okhsl(295 73% 59%)",
+  thinkingXhigh: "okhsl(337 81% 61%)",
+  thinkingMax: "okhsl(20 99% 63%)",
+  bashMode: "okhsl(159 64% 65%)"
+};
+var FALLBACK_LIGHT_COLORS = {
+  accent: "okhsl(295 60% 46%)",
+  border: "okhsl(231 67% 55%)",
+  borderAccent: "okhsl(295 59% 55%)",
+  borderMuted: "okhsl(235 7% 66%)",
+  success: "okhsl(159 75% 46%)",
+  error: "okhsl(20 91% 47%)",
+  warning: "okhsl(83 99% 47%)",
+  muted: "okhsl(229 8% 47%)",
+  dim: "okhsl(229 7% 59%)",
+  text: "okhsl(225 5% 27%)",
+  thinkingText: "okhsl(234 8% 55%)",
+  selectedBg: "okhsl(235 19% 91%)",
+  userMessageBg: "okhsl(235 19% 91%)",
+  userMessageText: "okhsl(225 5% 27%)",
+  customMessageBg: "okhsl(295 25% 91%)",
+  customMessageText: "okhsl(229 8% 47%)",
+  customMessageLabel: "okhsl(295 60% 46%)",
+  toolPendingBg: "okhsl(248 3% 91%)",
+  toolSuccessBg: "okhsl(156 21% 91%)",
+  toolErrorBg: "okhsl(24 23% 91%)",
+  toolTitle: "okhsl(225 5% 27%)",
+  toolOutput: "okhsl(229 8% 47%)",
+  mdHeading: "okhsl(83 99% 47%)",
+  mdLink: "okhsl(231 68% 47%)",
+  mdLinkUrl: "okhsl(229 8% 47%)",
+  mdCode: "okhsl(295 60% 46%)",
+  mdCodeBlock: "okhsl(159 75% 46%)",
+  mdCodeBlockBorder: "okhsl(229 8% 47%)",
+  mdQuote: "okhsl(229 8% 47%)",
+  mdQuoteBorder: "okhsl(229 8% 47%)",
+  mdHr: "okhsl(229 8% 47%)",
+  mdListBullet: "okhsl(295 60% 46%)",
+  toolDiffAdded: "okhsl(159 75% 46%)",
+  toolDiffRemoved: "okhsl(20 91% 47%)",
+  toolDiffContext: "okhsl(229 8% 47%)",
+  thinkingOff: "okhsl(223 5% 80%)",
+  thinkingMinimal: "okhsl(229 14% 78%)",
+  thinkingLow: "okhsl(232 33% 76%)",
+  thinkingMedium: "okhsl(264 48% 74%)",
+  thinkingHigh: "okhsl(295 62% 72%)",
+  thinkingXhigh: "okhsl(337 74% 70%)",
+  thinkingMax: "okhsl(20 98% 68%)",
+  bashMode: "okhsl(159 74% 55%)"
+};
+function clamp01(v) {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
+function srgbTransfer(c) {
+  const v = clamp01(c);
+  return v >= 31308e-7 ? 1.055 * Math.pow(v, 1 / 2.4) - 0.055 : 12.92 * v;
+}
+function oklabToRgb(L, a, b) {
+  const l_ = L + 0.3963377774 * a + 0.2158037573 * b;
+  const m_ = L - 0.1055613458 * a - 0.0638541728 * b;
+  const s_ = L - 0.0894841775 * a - 1.291485548 * b;
+  const l = l_ * l_ * l_;
+  const m = m_ * m_ * m_;
+  const s = s_ * s_ * s_;
+  const r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+  const g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+  const bl = -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s;
+  return [
+    Math.round(srgbTransfer(r) * 255),
+    Math.round(srgbTransfer(g) * 255),
+    Math.round(srgbTransfer(bl) * 255)
+  ];
+}
+function toeInv(x) {
+  const k1 = 0.206;
+  const k2 = 0.03;
+  const k3 = (1 + k1) / (1 + k2);
+  return (x * x + k1 * x) / (k3 * (x + k2));
+}
+function computeMaxSaturation(a, b) {
+  let k0, k1, k2, k3, k4, wl, wm, ws;
+  if (-1.88170328 * a - 0.80936493 * b > 1) {
+    k0 = 1.19086277;
+    k1 = 1.76576728;
+    k2 = 0.59662641;
+    k3 = 0.75515197;
+    k4 = 0.56771245;
+    wl = 4.0767416621;
+    wm = -3.3077115913;
+    ws = 0.2309699292;
+  } else if (1.81444104 * a - 1.19445276 * b > 1) {
+    k0 = 0.73956515;
+    k1 = -0.45954404;
+    k2 = 0.08285427;
+    k3 = 0.1254107;
+    k4 = 0.14503204;
+    wl = -1.2684380046;
+    wm = 2.6097574011;
+    ws = -0.3413193965;
+  } else {
+    k0 = 1.35733652;
+    k1 = -915799e-8;
+    k2 = -1.1513021;
+    k3 = -0.50559606;
+    k4 = 692167e-8;
+    wl = -0.0041960863;
+    wm = -0.7034186147;
+    ws = 1.707614701;
+  }
+  let S = k0 + k1 * a + k2 * b + k3 * a * a + k4 * a * b;
+  const kl = 0.3963377774 * a + 0.2158037573 * b;
+  const km = -0.1055613458 * a - 0.0638541728 * b;
+  const ks = -0.0894841775 * a - 1.291485548 * b;
+  const l_ = 1 + S * kl, m_ = 1 + S * km, s_ = 1 + S * ks;
+  const l = l_ * l_ * l_, m = m_ * m_ * m_, s = s_ * s_ * s_;
+  const lds = 3 * kl * l_ * l_, mds = 3 * km * m_ * m_, sds = 3 * ks * s_ * s_;
+  const lds2 = 6 * kl * kl * l_, mds2 = 6 * km * km * m_, sds2 = 6 * ks * ks * s_;
+  const f = wl * l + wm * m + ws * s;
+  const f1 = wl * lds + wm * mds + ws * sds;
+  const f2 = wl * lds2 + wm * mds2 + ws * sds2;
+  S -= f * f1 / (f1 * f1 - 0.5 * f * f2);
+  return S;
+}
+function findCusp(a, b) {
+  const S = computeMaxSaturation(a, b);
+  const l_ = 1 + S * (0.3963377774 * a + 0.2158037573 * b);
+  const m_ = 1 + S * (-0.1055613458 * a - 0.0638541728 * b);
+  const s_ = 1 + S * (-0.0894841775 * a - 1.291485548 * b);
+  const l = l_ * l_ * l_, m = m_ * m_ * m_, s = s_ * s_ * s_;
+  const r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+  const g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+  const bl = -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s;
+  const L = Math.cbrt(1 / Math.max(r, g, bl));
+  return [L, L * S];
+}
+function findGamutIntersection(a, b, L1, C1, L0, cusp) {
+  const [cuspL, cuspC] = cusp;
+  if ((L1 - L0) * cuspC - (cuspL - L0) * C1 <= 0) {
+    return cuspC * L0 / (C1 * cuspL + cuspC * (L0 - L1));
+  }
+  let t = cuspC * (L0 - 1) / (C1 * (cuspL - 1) + cuspC * (L0 - L1));
+  const dL = L1 - L0, dC = C1;
+  const kl = 0.3963377774 * a + 0.2158037573 * b;
+  const km = -0.1055613458 * a - 0.0638541728 * b;
+  const ks = -0.0894841775 * a - 1.291485548 * b;
+  const ldt = dL + dC * kl, mdt = dL + dC * km, sdt = dL + dC * ks;
+  const L = L0 * (1 - t) + t * L1, C = t * C1;
+  const l_ = L + C * kl, m_ = L + C * km, s_ = L + C * ks;
+  const l = l_ * l_ * l_, m = m_ * m_ * m_, s = s_ * s_ * s_;
+  const ldt1 = 3 * ldt * l_ * l_, mdt1 = 3 * mdt * m_ * m_, sdt1 = 3 * sdt * s_ * s_;
+  const ldt2 = 6 * ldt * ldt * l_, mdt2 = 6 * mdt * mdt * m_, sdt2 = 6 * sdt * sdt * s_;
+  const r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s - 1;
+  const r1 = 4.0767416621 * ldt1 - 3.3077115913 * mdt1 + 0.2309699292 * sdt1;
+  const r2 = 4.0767416621 * ldt2 - 3.3077115913 * mdt2 + 0.2309699292 * sdt2;
+  const ur = r1 / (r1 * r1 - 0.5 * r * r2), tr = r1 > 0 ? -r * ur : 1e6;
+  const g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s - 1;
+  const g1 = -1.2684380046 * ldt1 + 2.6097574011 * mdt1 - 0.3413193965 * sdt1;
+  const g2 = -1.2684380046 * ldt2 + 2.6097574011 * mdt2 - 0.3413193965 * sdt2;
+  const ug = g1 / (g1 * g1 - 0.5 * g * g2), tg = g1 > 0 ? -g * ug : 1e6;
+  const bl = -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s - 1;
+  const b1 = -0.0041960863 * ldt1 - 0.7034186147 * mdt1 + 1.707614701 * sdt1;
+  const b2 = -0.0041960863 * ldt2 - 0.7034186147 * mdt2 + 1.707614701 * sdt2;
+  const ub = b1 / (b1 * b1 - 0.5 * bl * b2), tb = b1 > 0 ? -bl * ub : 1e6;
+  return t + Math.min(tr, tg, tb);
+}
+function okhslToRgb(hDeg, sPct, lPct) {
+  const l = clamp01(lPct / 100);
+  const s = clamp01(sPct / 100);
+  if (l === 1) return [255, 255, 255];
+  if (l === 0) return [0, 0, 0];
+  const rad = (hDeg % 360 + 360) % 360 * (Math.PI / 180);
+  const a_ = Math.cos(rad), b_ = Math.sin(rad);
+  const L = toeInv(l);
+  const cusp = findCusp(a_, b_);
+  const STmax = [cusp[1] / cusp[0], cusp[1] / (1 - cusp[0])];
+  const S0 = 0.5;
+  const k = 1 - S0 / STmax[0];
+  const C0 = L * STmax[0] / (1 - k * S0);
+  const Cmid = 0.9 * (cusp[1] * Math.min(L / cusp[0], (1 - L) / (1 - cusp[0])));
+  const Cmax = findGamutIntersection(a_, b_, L, 1, L, cusp);
+  const mid = 0.8;
+  let C;
+  if (s < mid) {
+    const t = s / mid;
+    const k1 = mid * C0;
+    const k2 = 1 - k1 / Math.max(1e-6, Cmid);
+    C = t * k1 / (1 - k2 * t);
+  } else {
+    const t = (s - mid) / (1 - mid);
+    const k0 = Cmid;
+    const k1 = (1 - mid) * Cmid * Cmid * mid * C0 / Math.max(1e-6, C0 * (Cmid - mid * C0) || 1);
+    const k2 = 1 - k1 / Math.max(1e-6, Cmax - Cmid);
+    C = k0 + t * k1 / (1 - k2 * t);
+  }
+  return oklabToRgb(L, C * a_, C * b_);
+}
+function parseColorSpec(spec) {
+  if (typeof spec === "number" && Number.isInteger(spec) && spec >= 0 && spec <= 255) {
+    return `5;${spec}`;
+  }
+  if (typeof spec !== "string") return "";
+  const trimmed = spec.trim();
+  if (!trimmed) return "";
+  const hex = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.exec(trimmed);
+  if (hex) {
+    const h = hex[1];
+    const full = h.length === 3 ? h.split("").map((c) => c + c).join("") : h;
+    const r = Number.parseInt(full.slice(0, 2), 16);
+    const g = Number.parseInt(full.slice(2, 4), 16);
+    const b = Number.parseInt(full.slice(4, 6), 16);
+    return `2;${r};${g};${b}`;
+  }
+  const okhsl = /^okhsl\(\s*([0-9.]+)(?:deg)?\s+([0-9.]+)%\s+([0-9.]+)%\s*\)$/i.exec(trimmed);
+  if (okhsl) {
+    const [r, g, b] = okhslToRgb(Number(okhsl[1]), Number(okhsl[2]), Number(okhsl[3]));
+    return `2;${r};${g};${b}`;
+  }
+  return "";
+}
+function resolveColorMap(rawColors, vars) {
+  const out = /* @__PURE__ */ new Map();
+  const resolve = (val, depth = 0) => {
+    if (depth > 8) return "";
+    if (typeof val === "string" && Object.hasOwn(vars, val)) {
+      return resolve(vars[val], depth + 1);
+    }
+    return parseColorSpec(val);
+  };
+  for (const [key, val] of Object.entries(rawColors)) {
+    const code = resolve(val);
+    if (code) out.set(key, code);
+  }
+  return out;
+}
+var HeadlessTheme = class {
+  name;
+  sourcePath;
+  appearance;
+  colorCodes;
+  constructor(name, colorCodes, appearance, sourcePath) {
+    this.name = name;
+    this.colorCodes = colorCodes;
+    this.appearance = appearance;
+    this.sourcePath = sourcePath;
+  }
+  getColorMode() {
+    return "truecolor";
+  }
+  getFgAnsi(color) {
+    const code = this.colorCodes.get(color);
+    return code ? `\x1B[38;${code}m` : "";
+  }
+  getBgAnsi(color) {
+    const code = this.colorCodes.get(color);
+    return code ? `\x1B[48;${code}m` : "";
+  }
+  fg(color, text) {
+    const ansi = this.getFgAnsi(color);
+    return ansi ? `${ansi}${text}\x1B[39m` : text;
+  }
+  bg(color, text) {
+    const ansi = this.getBgAnsi(color);
+    return ansi ? `${ansi}${text}\x1B[49m` : text;
+  }
+  bold(text) {
+    return `\x1B[1m${text}\x1B[22m`;
+  }
+  italic(text) {
+    return `\x1B[3m${text}\x1B[23m`;
+  }
+  underline(text) {
+    return `\x1B[4m${text}\x1B[24m`;
+  }
+  inverse(text) {
+    return `\x1B[7m${text}\x1B[27m`;
+  }
+  strikethrough(text) {
+    return `\x1B[9m${text}\x1B[29m`;
+  }
+  getThinkingBorderColor(level) {
+    const key = `thinking${level.charAt(0).toUpperCase()}${level.slice(1)}`;
+    return (str) => this.fg(this.colorCodes.has(key) ? key : "thinkingMedium", str);
+  }
+  getBashModeBorderColor() {
+    return (str) => this.fg("bashMode", str);
+  }
+};
+function loadHeadlessTheme(themeName, searchDirs) {
+  const requested = (themeName || "dark").trim() || "dark";
+  for (const dir of searchDirs) {
+    const candidate = path.join(dir, `${requested}.json`);
+    if (!existsSync(candidate)) continue;
+    try {
+      const parsed = JSON.parse(readFileSync(candidate, "utf8"));
+      const appearance = parsed.appearance === "light" ? "light" : "dark";
+      const baseColors = appearance === "light" ? FALLBACK_LIGHT_COLORS : FALLBACK_DARK_COLORS;
+      const merged = { ...baseColors, ...parsed.colors ?? {} };
+      return new HeadlessTheme(
+        typeof parsed.name === "string" && parsed.name ? parsed.name : requested,
+        resolveColorMap(merged, parsed.vars ?? {}),
+        appearance,
+        candidate
+      );
+    } catch {
+    }
+  }
+  const isLight = requested.toLowerCase().includes("light");
+  return new HeadlessTheme(
+    requested,
+    resolveColorMap(isLight ? FALLBACK_LIGHT_COLORS : FALLBACK_DARK_COLORS, {}),
+    isLight ? "light" : "dark"
+  );
+}
+function listAvailableThemeFiles(searchDirs) {
+  const seen = /* @__PURE__ */ new Map([
+    ["dark", void 0],
+    ["light", void 0]
+  ]);
+  for (const dir of searchDirs) {
+    if (!existsSync(dir)) continue;
+    try {
+      for (const entry of readdirSync(dir)) {
+        if (!entry.endsWith(".json")) continue;
+        const name = entry.slice(0, -5);
+        seen.set(name, path.join(dir, entry));
+      }
+    } catch {
+    }
+  }
+  return [...seen.entries()].map(([name, filePath]) => ({ name, path: filePath }));
+}
+var ANSI_STRIP_RE = /\x1b(?:\[[0-9:;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
+function charDisplayWidth(cp) {
+  if (cp < 32 || cp === 127) return 0;
+  if (cp >= 4352 && cp <= 4447 || cp >= 11904 && cp <= 12350 || cp >= 12353 && cp <= 13311 || cp >= 13312 && cp <= 19903 || cp >= 19968 && cp <= 40959 || cp >= 44032 && cp <= 55203 || cp >= 63744 && cp <= 64255 || cp >= 65040 && cp <= 65135 || cp >= 65281 && cp <= 65376 || cp >= 127744 && cp <= 129791) {
+    return 2;
+  }
+  return 1;
+}
+function visibleWidth(text) {
+  const clean = text.replace(ANSI_STRIP_RE, "");
+  let w = 0;
+  for (const ch of clean) {
+    w += charDisplayWidth(ch.codePointAt(0) ?? 0);
+  }
+  return w;
+}
+function applyBgFill(line, width, padX, bgAnsi) {
+  const padStr = " ".repeat(padX);
+  const vis = visibleWidth(line);
+  const trail = Math.max(0, width - padX - vis);
+  const body = `${padStr}${line}${" ".repeat(trail)}`;
+  if (!bgAnsi) return body;
+  const patched = body.replaceAll("\x1B[49m", bgAnsi).replaceAll("\x1B[0m", `\x1B[0m${bgAnsi}`);
+  return `${bgAnsi}${patched}\x1B[0m`;
+}
+function makeKeybindingsAdapter() {
+  return {
+    matches(data, keybinding) {
+      const seqs = KEYBINDING_MATCH_SEQUENCES[keybinding];
+      return seqs ? seqs.includes(data) : false;
+    },
+    getKeys(keybinding) {
+      const text = DEFAULT_KEYBINDING_TEXT[keybinding];
+      return text ? [text] : [];
+    }
+  };
+}
+var MAX_RENDER_CACHE = 256;
+var MAX_TOOL_ARGS_CACHE = 512;
+var MAX_COLLAPSED_LINES = 256;
+var MAX_EXPANDED_LINES = 4096;
+var ExtensionRenderHost = class {
+  opts;
+  theme;
+  viewportWidth = 120;
+  widgetWidth = 120;
+  viewportHeight = 40;
+  toolsExpanded = false;
+  renderCache = /* @__PURE__ */ new Map();
+  toolArgsById = /* @__PURE__ */ new Map();
+  componentWidgets = /* @__PURE__ */ new Map();
+  customOverlays = /* @__PURE__ */ new Map();
+  autocompleteProvider = {
+    getSuggestions: () => null,
+    applyCompletion: (lines, cursorLine, cursorCol) => ({ lines, cursorLine, cursorCol })
+  };
+  autocompleteRegistered = false;
+  unregisterRenderAction;
+  constructor(opts) {
+    this.opts = opts;
+    this.theme = loadHeadlessTheme(opts.getThemeName?.(), opts.themeSearchDirs);
+    this.unregisterRenderAction = opts.bridges.registerActionHandler("ext_render", async (action) => {
+      return this.handleRenderAction(action.kind, action.payload);
+    });
+  }
+  get currentTheme() {
+    return this.theme;
+  }
+  get currentWidth() {
+    return this.viewportWidth;
+  }
+  get isToolsExpanded() {
+    return this.toolsExpanded;
+  }
+  refreshTheme(themeName) {
+    const nextName = themeName ?? this.opts.getThemeName?.();
+    if (nextName && nextName === this.theme.name) return;
+    this.theme = loadHeadlessTheme(nextName, this.opts.themeSearchDirs);
+    this.renderCache.clear();
+    this.rerenderAllComponentWidgets();
+    this.rerenderAllCustomOverlays();
+  }
+  listThemes() {
+    return listAvailableThemeFiles(this.opts.themeSearchDirs);
+  }
+  getThemeByName(name) {
+    return loadHeadlessTheme(name, this.opts.themeSearchDirs);
+  }
+  recordToolArgs(toolCallId, toolName, args) {
+    if (!toolCallId) return;
+    this.toolArgsById.delete(toolCallId);
+    this.toolArgsById.set(toolCallId, { toolName, args });
+    if (this.toolArgsById.size > MAX_TOOL_ARGS_CACHE) {
+      const oldest = this.toolArgsById.keys().next().value;
+      if (oldest !== void 0) this.toolArgsById.delete(oldest);
+    }
+  }
+  recordAssistantEntryToolCalls(entry) {
+    if (!entry || typeof entry !== "object") return;
+    const msg = entry.message;
+    if (!msg || typeof msg !== "object") return;
+    const content = msg.content;
+    if (!Array.isArray(content)) return;
+    for (const block of content) {
+      if (!block || typeof block !== "object") continue;
+      const rec = block;
+      if (rec.type === "toolCall" && typeof rec.id === "string" && typeof rec.name === "string") {
+        this.recordToolArgs(rec.id, rec.name, rec.arguments ?? {});
+      }
+    }
+  }
+  resolveCustomToolDef(toolName) {
+    const runner = this.opts.getRunner();
+    if (!runner) return void 0;
+    const baseDef = runner.getToolDefinition?.(toolName);
+    const isFastPath = NATIVE_FAST_PATH_TOOLS.has(toolName.toLowerCase());
+    if (isFastPath) {
+      const src = baseDef?.sourceInfo?.source;
+      if (!src || src === "builtin") return void 0;
+    }
+    const resolved = runner.resolveToolRenderers ? runner.resolveToolRenderers(toolName, () => baseDef) : baseDef;
+    if (!resolved || typeof resolved !== "object") return void 0;
+    if (typeof resolved.renderCall !== "function" && typeof resolved.renderResult !== "function") {
+      return void 0;
+    }
+    return resolved;
+  }
+  hasCustomToolRenderer(toolName) {
+    return this.resolveCustomToolDef(toolName) !== void 0;
+  }
+  hasCustomMessageRenderer(customType) {
+    const runner = this.opts.getRunner();
+    return typeof runner?.getMessageRenderer?.(customType) === "function";
+  }
+  makeKeyText() {
+    return (id) => DEFAULT_KEYBINDING_TEXT[id] ?? id;
+  }
+  makeKeyHint() {
+    const kt = this.makeKeyText();
+    return (id, desc) => `${this.theme.fg("dim", kt(id))} ${this.theme.fg("muted", desc)}`;
+  }
+  putCache(key, lines) {
+    this.renderCache.delete(key);
+    this.renderCache.set(key, lines);
+    if (this.renderCache.size > MAX_RENDER_CACHE) {
+      const oldest = this.renderCache.keys().next().value;
+      if (oldest !== void 0) this.renderCache.delete(oldest);
+    }
+    return lines;
+  }
+  renderTool(input) {
+    const def = this.resolveCustomToolDef(input.toolName);
+    if (!def) return void 0;
+    const width = Math.max(20, Math.floor(input.width ?? this.viewportWidth));
+    const expanded = input.expanded ?? this.toolsExpanded;
+    const cacheKey = !input.isPartial && input.cacheKey ? `tool|${input.cacheKey}|${width}|${expanded ? 1 : 0}|${this.theme.name}` : void 0;
+    if (cacheKey) {
+      const cached = this.renderCache.get(cacheKey);
+      if (cached) return cached;
+    }
+    const recorded = this.toolArgsById.get(input.toolCallId);
+    const args = input.args !== void 0 ? input.args : recorded?.args ?? this.opts.findToolArgs?.(input.toolCallId) ?? {};
+    const outputPad = 1;
+    const shell = def.renderShell ?? "default";
+    const innerWidth = shell === "self" ? width : Math.max(1, width - outputPad * 2);
+    const ctx = {
+      args,
+      toolCallId: input.toolCallId,
+      invalidate: () => {
+      },
+      state: {},
+      cwd: this.opts.getCwd(),
+      executionStarted: true,
+      argsComplete: !input.isPartial,
+      argsReceived: true,
+      isPartial: input.isPartial,
+      expanded,
+      showImages: false,
+      isError: input.isError,
+      durationMs: input.isPartial ? void 0 : input.durationMs,
+      outputPad,
+      keyText: this.makeKeyText(),
+      keyHint: this.makeKeyHint()
+    };
+    const rawLines = [];
+    try {
+      if (typeof def.renderCall === "function") {
+        const callComp = def.renderCall(args, this.theme, ctx);
+        if (callComp && typeof callComp.render === "function") {
+          const rendered = callComp.render(innerWidth);
+          if (Array.isArray(rendered)) {
+            for (const item of rendered) rawLines.push(...String(item).split(/\r?\n/));
+          }
+        }
+      }
+    } catch {
+    }
+    if (input.result) {
+      try {
+        if (typeof def.renderResult === "function") {
+          const normalizedResult = {
+            content: Array.isArray(input.result.content) ? input.result.content : [],
+            details: input.result.details
+          };
+          const resComp = def.renderResult(normalizedResult, { expanded, isPartial: input.isPartial }, this.theme, ctx);
+          if (resComp && typeof resComp.render === "function") {
+            const rendered = resComp.render(innerWidth);
+            if (Array.isArray(rendered)) {
+              for (const item of rendered) rawLines.push(...String(item).split(/\r?\n/));
+            }
+          }
+        }
+      } catch {
+      }
+    }
+    if (rawLines.length === 0) return void 0;
+    const cap = expanded ? MAX_EXPANDED_LINES : MAX_COLLAPSED_LINES;
+    const clipped = rawLines.length > cap ? rawLines.slice(0, cap) : rawLines;
+    let finalLines;
+    if (shell === "self") {
+      finalLines = clipped;
+    } else {
+      const bgToken = input.isPartial ? "toolPendingBg" : input.isError ? "toolErrorBg" : "toolSuccessBg";
+      const bgAnsi = this.theme.getBgAnsi(bgToken);
+      const blank = applyBgFill("", width, outputPad, bgAnsi);
+      finalLines = [blank, ...clipped.map((l) => applyBgFill(l, width, outputPad, bgAnsi)), blank];
+    }
+    return cacheKey ? this.putCache(cacheKey, finalLines) : finalLines;
+  }
+  renderCustomMessage(input) {
+    const runner = this.opts.getRunner();
+    const renderer = runner?.getMessageRenderer?.(input.customType);
+    if (typeof renderer !== "function") return void 0;
+    const width = Math.max(20, Math.floor(input.width ?? this.viewportWidth));
+    const expanded = input.expanded ?? this.toolsExpanded;
+    const cacheKey = `msg|${input.entryId}|${width}|${expanded ? 1 : 0}|${this.theme.name}`;
+    const cached = this.renderCache.get(cacheKey);
+    if (cached) return cached;
+    const message = {
+      role: "custom",
+      customType: input.customType,
+      content: input.content,
+      display: true,
+      details: input.details,
+      timestamp: input.timestamp ? Date.parse(input.timestamp) || Date.now() : Date.now()
+    };
+    try {
+      const comp = renderer(
+        message,
+        { expanded, outputPad: 1, keyText: this.makeKeyText(), keyHint: this.makeKeyHint() },
+        this.theme
+      );
+      if (!comp || typeof comp.render !== "function") return void 0;
+      const rendered = comp.render(width);
+      if (!Array.isArray(rendered) || rendered.length === 0) return void 0;
+      const cap = expanded ? MAX_EXPANDED_LINES : MAX_COLLAPSED_LINES;
+      const flat = [];
+      for (const item of rendered) {
+        for (const part of String(item).split(/\r?\n/)) {
+          flat.push(part);
+          if (flat.length >= cap) break;
+        }
+        if (flat.length >= cap) break;
+      }
+      return this.putCache(cacheKey, flat);
+    } catch {
+      return void 0;
+    }
+  }
+  enrichHistoryBody(entry, entryId, findToolArgs) {
+    if (!entry || typeof entry !== "object") return { body: entry };
+    const rec = entry;
+    if (rec.type === "message") {
+      const msg = rec.message;
+      if (msg?.role === "assistant") {
+        this.recordAssistantEntryToolCalls(entry);
+        return { body: entry };
+      }
+      if (msg?.role === "toolResult" && typeof msg.toolName === "string") {
+        const toolCallId = typeof msg.toolCallId === "string" ? msg.toolCallId : entryId;
+        const scannedArgs = this.toolArgsById.has(toolCallId) ? void 0 : findToolArgs?.(toolCallId);
+        if (scannedArgs !== void 0) {
+          this.recordToolArgs(toolCallId, msg.toolName, scannedArgs);
+        }
+        const lines = this.renderTool({
+          toolCallId,
+          toolName: msg.toolName,
+          ...scannedArgs !== void 0 ? { args: scannedArgs } : {},
+          result: { content: msg.content, details: msg.details },
+          isError: Boolean(msg.isError),
+          isPartial: false,
+          durationMs: typeof msg.durationMs === "number" ? msg.durationMs : void 0,
+          cacheKey: entryId
+        });
+        if (lines && lines.length > 0) {
+          return {
+            body: { ...rec, __metisRenderedLines: lines, __metisRenderedWidth: this.viewportWidth },
+            renderedLines: lines
+          };
+        }
+      }
+    } else if (rec.type === "custom_message" && typeof rec.customType === "string") {
+      const lines = this.renderCustomMessage({
+        entryId,
+        customType: rec.customType,
+        content: rec.content,
+        details: rec.details,
+        timestamp: typeof rec.timestamp === "string" ? rec.timestamp : void 0
+      });
+      if (lines && lines.length > 0) {
+        return {
+          body: { ...rec, __metisRenderedLines: lines, __metisRenderedWidth: this.viewportWidth },
+          renderedLines: lines
+        };
+      }
+    }
+    return { body: entry };
+  }
+  setComponentWidget(key, factory, placement) {
+    const prev = this.componentWidgets.get(key);
+    if (prev) {
+      if (prev.pendingTimer) clearTimeout(prev.pendingTimer);
+      try {
+        prev.component.dispose?.();
+      } catch {
+      }
+      this.componentWidgets.delete(key);
+    }
+    if (!factory) {
+      this.opts.uiBridge.sendWidget(key, null, placement);
+      return;
+    }
+    const mounted = {
+      key,
+      placement,
+      component: { render: () => [] }
+    };
+    const virtualTui = {
+      requestRender: () => {
+        if (mounted.pendingTimer) return;
+        mounted.pendingTimer = setTimeout(() => {
+          mounted.pendingTimer = void 0;
+          this.pushComponentWidget(mounted);
+        }, 16);
+        mounted.pendingTimer.unref?.();
+      },
+      terminal: {
+        get columns() {
+          return selfWidth();
+        },
+        get rows() {
+          return selfHeight();
+        }
+      }
+    };
+    const selfWidth = () => this.viewportWidth;
+    const selfHeight = () => this.viewportHeight;
+    try {
+      const comp = factory(virtualTui, this.theme);
+      if (!comp || typeof comp.render !== "function") {
+        this.opts.uiBridge.sendWidget(key, null, placement);
+        return;
+      }
+      mounted.component = comp;
+      this.componentWidgets.set(key, mounted);
+      this.pushComponentWidget(mounted);
+    } catch (err) {
+      this.opts.ui.notify(
+        `Widget "${key}" failed: ${err instanceof Error ? err.message : String(err)}`,
+        "warning"
+      );
+    }
+  }
+  pushComponentWidget(mounted) {
+    try {
+      const lines = mounted.component.render(this.widgetWidth);
+      const normalized = [];
+      if (Array.isArray(lines)) {
+        for (const item of lines) {
+          for (const part of String(item).split(/\r?\n/)) {
+            normalized.push(part);
+            if (normalized.length >= 32) break;
+          }
+          if (normalized.length >= 32) break;
+        }
+      }
+      this.opts.uiBridge.sendWidget(mounted.key, normalized.length > 0 ? normalized : null, mounted.placement);
+    } catch {
+    }
+  }
+  rerenderAllComponentWidgets() {
+    for (const mounted of this.componentWidgets.values()) {
+      this.pushComponentWidget(mounted);
+    }
+  }
+  computeOverlayWidth(overlay, overlayOptions) {
+    const resolved = typeof overlayOptions === "function" ? overlayOptions() : overlayOptions;
+    const rec = resolved && typeof resolved === "object" ? resolved : void 0;
+    const spec = rec?.width;
+    let w = overlay ? Math.min(this.viewportWidth, 84) : this.viewportWidth;
+    if (typeof spec === "number" && Number.isFinite(spec)) {
+      w = Math.floor(spec);
+    } else if (typeof spec === "string" && spec.endsWith("%")) {
+      const pct = Number.parseFloat(spec.slice(0, -1));
+      if (Number.isFinite(pct) && pct > 0) w = Math.floor(this.viewportWidth * pct / 100);
+    }
+    return Math.max(20, Math.min(this.viewportWidth, w));
+  }
+  openCustomOverlay(factory, options) {
+    const viewId = `ext-custom-${randomUUID2().slice(0, 8)}`;
+    const overlay = Boolean(options?.overlay);
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const mounted = {
+        viewId,
+        title: "Extension",
+        overlay,
+        overlayOptions: options?.overlayOptions,
+        hidden: false,
+        width: this.computeOverlayWidth(overlay, options?.overlayOptions),
+        finish: (value) => {
+          if (settled) return;
+          settled = true;
+          if (mounted.pendingTimer) clearTimeout(mounted.pendingTimer);
+          mounted.unregisterAction?.();
+          this.customOverlays.delete(viewId);
+          try {
+            mounted.component?.dispose?.();
+          } catch {
+          }
+          this.opts.ui.closeView(viewId, "done");
+          resolve(value);
+        }
+      };
+      const renderNow = () => {
+        if (settled || !mounted.component) return;
+        mounted.width = this.computeOverlayWidth(mounted.overlay, mounted.overlayOptions);
+        let lines = [];
+        try {
+          const raw = mounted.component.render(mounted.width);
+          if (Array.isArray(raw)) lines = raw.slice(0, 256).map(String);
+        } catch {
+        }
+        this.opts.ui.patchView(viewId, {
+          lines,
+          width: mounted.width,
+          overlay: mounted.overlay,
+          hidden: mounted.hidden
+        });
+      };
+      const virtualTui = {
+        requestRender: () => {
+          if (settled || mounted.pendingTimer) return;
+          mounted.pendingTimer = setTimeout(() => {
+            mounted.pendingTimer = void 0;
+            renderNow();
+          }, 16);
+          mounted.pendingTimer.unref?.();
+        },
+        terminal: {
+          columns: this.viewportWidth,
+          rows: this.viewportHeight
+        }
+      };
+      const done = (result) => mounted.finish(result);
+      Promise.resolve().then(() => factory(virtualTui, this.theme, makeKeybindingsAdapter(), done)).then((comp) => {
+        if (settled) {
+          comp?.dispose?.();
+          return;
+        }
+        mounted.component = comp;
+        this.customOverlays.set(viewId, mounted);
+        let initialLines = [];
+        try {
+          const raw = comp.render(mounted.width);
+          if (Array.isArray(raw)) initialLines = raw.slice(0, 256).map(String);
+        } catch {
+        }
+        this.opts.ui.openView(
+          "ext_custom",
+          mounted.title,
+          {
+            lines: initialLines,
+            width: mounted.width,
+            overlay: mounted.overlay,
+            hidden: mounted.hidden
+          },
+          viewId
+        );
+        mounted.unregisterAction = this.opts.bridges.registerActionHandler(viewId, (action) => {
+          if (settled) return { ok: false };
+          const p = action.payload ?? {};
+          if (action.kind === "input" && typeof p.data === "string") {
+            try {
+              mounted.component?.handleInput?.(p.data);
+            } catch {
+            }
+            if (!settled) renderNow();
+            return { ok: true };
+          }
+          if (action.kind === "mouse") {
+            try {
+              mounted.component?.handleMouse?.(p);
+            } catch {
+            }
+            if (!settled) renderNow();
+            return { ok: true };
+          }
+          if (action.kind === "resize") {
+            if (typeof p.width === "number" && p.width >= 20) {
+              this.viewportWidth = Math.floor(p.width);
+            }
+            if (typeof p.height === "number" && p.height >= 8) {
+              this.viewportHeight = Math.floor(p.height);
+            }
+            if (!settled) renderNow();
+            return { ok: true };
+          }
+          if (action.kind === "close") {
+            mounted.finish(void 0);
+            return { ok: true };
+          }
+          return { ok: false };
+        });
+        options?.onHandle?.({
+          hide: () => mounted.finish(void 0),
+          setHidden: (h) => {
+            mounted.hidden = Boolean(h);
+            renderNow();
+          },
+          isHidden: () => mounted.hidden,
+          focus: () => {
+          },
+          unfocus: () => {
+          },
+          isFocused: () => !mounted.hidden
+        });
+      }).catch((err) => {
+        if (!settled) {
+          settled = true;
+          reject(err);
+        }
+      });
+    });
+  }
+  rerenderAllCustomOverlays() {
+    for (const mounted of this.customOverlays.values()) {
+      if (!mounted.component) continue;
+      mounted.width = this.computeOverlayWidth(mounted.overlay, mounted.overlayOptions);
+      try {
+        const raw = mounted.component.render(mounted.width);
+        const lines = Array.isArray(raw) ? raw.slice(0, 256).map(String) : [];
+        this.opts.ui.patchView(mounted.viewId, {
+          lines,
+          width: mounted.width,
+          overlay: mounted.overlay,
+          hidden: mounted.hidden
+        });
+      } catch {
+      }
+    }
+  }
+  addAutocompleteProvider(factory) {
+    this.autocompleteProvider = factory(this.autocompleteProvider);
+    if (this.autocompleteRegistered) return;
+    this.autocompleteRegistered = true;
+    this.opts.bridges.registerCompletionProvider({
+      id: "ext-autocomplete",
+      priority: 5,
+      query: async (query, signal) => {
+        const res = await this.autocompleteProvider.getSuggestions?.([query.lineText], 0, query.cursor, {
+          signal
+        });
+        if (!res || !Array.isArray(res.items) || res.items.length === 0) {
+          return {
+            draftRev: query.draftRev,
+            coordUnit: query.coordUnit,
+            replaceStart: query.cursor,
+            replaceEnd: query.cursor,
+            items: []
+          };
+        }
+        const prefixLen = typeof res.prefix === "string" ? res.prefix.length : query.prefix.length;
+        const items = res.items.slice(0, query.limit || 50).map((it) => ({
+          value: String(it.value),
+          label: String(it.label ?? it.value),
+          ...typeof it.description === "string" ? { description: it.description } : {}
+        }));
+        return {
+          draftRev: query.draftRev,
+          coordUnit: query.coordUnit,
+          replaceStart: Math.max(0, query.cursor - prefixLen),
+          replaceEnd: query.cursor,
+          items
+        };
+      }
+    });
+  }
+  setToolsExpanded(expanded) {
+    this.toolsExpanded = expanded;
+    this.opts.uiBridge.sendStatus("metis:tools-expanded", expanded ? "1" : "0");
+  }
+  handleRenderAction(name, payload) {
+    const p = payload && typeof payload === "object" ? payload : {};
+    if (name === "set_viewport") {
+      const nextW = typeof p.width === "number" && p.width >= 20 ? Math.floor(p.width) : this.viewportWidth;
+      const nextWidgetW = typeof p.widgetWidth === "number" && p.widgetWidth >= 20 ? Math.floor(p.widgetWidth) : nextW;
+      const nextH = typeof p.height === "number" && p.height >= 8 ? Math.floor(p.height) : this.viewportHeight;
+      const widthChanged = nextW !== this.viewportWidth || nextWidgetW !== this.widgetWidth;
+      this.viewportWidth = nextW;
+      this.widgetWidth = nextWidgetW;
+      this.viewportHeight = nextH;
+      if (typeof p.toolsExpanded === "boolean") {
+        this.toolsExpanded = p.toolsExpanded;
+      }
+      if (widthChanged) {
+        this.rerenderAllComponentWidgets();
+        this.rerenderAllCustomOverlays();
+      }
+      return { width: this.viewportWidth, widgetWidth: this.widgetWidth, height: this.viewportHeight };
+    }
+    if (name === "render_entries") {
+      const width = typeof p.width === "number" && p.width >= 20 ? Math.floor(p.width) : this.viewportWidth;
+      const expanded = typeof p.expanded === "boolean" ? p.expanded : this.toolsExpanded;
+      this.viewportWidth = width;
+      this.toolsExpanded = expanded;
+      const items = Array.isArray(p.items) ? p.items : [];
+      const rendered = {};
+      for (const item of items.slice(0, 64)) {
+        const id = typeof item.id === "string" ? item.id : "";
+        if (!id) continue;
+        const entryId = typeof item.entryId === "string" ? item.entryId : id;
+        const entry = this.opts.getEntryById?.(entryId);
+        if (!entry) continue;
+        if (entry.type === "message") {
+          const msg = entry.message;
+          if (msg?.role === "toolResult" && typeof msg.toolName === "string") {
+            const toolCallId = typeof msg.toolCallId === "string" ? msg.toolCallId : entryId;
+            const lines = this.renderTool({
+              toolCallId,
+              toolName: msg.toolName,
+              result: { content: msg.content, details: msg.details },
+              isError: Boolean(msg.isError),
+              isPartial: false,
+              durationMs: typeof msg.durationMs === "number" ? msg.durationMs : void 0,
+              width,
+              expanded,
+              cacheKey: entryId
+            });
+            if (lines && lines.length > 0) rendered[id] = lines;
+          }
+        } else if (entry.type === "custom_message" && typeof entry.customType === "string") {
+          const lines = this.renderCustomMessage({
+            entryId,
+            customType: entry.customType,
+            content: entry.content,
+            details: entry.details,
+            timestamp: typeof entry.timestamp === "string" ? entry.timestamp : void 0,
+            width,
+            expanded
+          });
+          if (lines && lines.length > 0) rendered[id] = lines;
+        }
+      }
+      return { rendered, width, expanded };
+    }
+    return {};
+  }
+  dispose(reason = "dispose") {
+    this.unregisterRenderAction?.();
+    this.unregisterRenderAction = void 0;
+    for (const w of this.componentWidgets.values()) {
+      if (w.pendingTimer) clearTimeout(w.pendingTimer);
+      try {
+        w.component.dispose?.();
+      } catch {
+      }
+    }
+    this.componentWidgets.clear();
+    for (const ov of [...this.customOverlays.values()]) {
+      ov.finish(void 0);
+    }
+    this.customOverlays.clear();
+    this.renderCache.clear();
+    void reason;
   }
 };
 
@@ -586,8 +1690,8 @@ var DeltaOffsetTracker = class {
 };
 
 // src/tui-host/host-server.ts
-import { randomUUID as randomUUID3 } from "node:crypto";
-import path from "node:path";
+import { randomUUID as randomUUID4 } from "node:crypto";
+import path2 from "node:path";
 
 // src/tui-host/protocol-types.ts
 var PROTOCOL_MAJOR = 1;
@@ -1078,6 +2182,7 @@ var HistoryViewService = class {
   isVisibleCustomType;
   getHighWaterSeq;
   getActiveRunIds;
+  enrichHistoryItem;
   storeGeneration = 1;
   branchViewEpoch = 1;
   projectionRev = 1;
@@ -1093,6 +2198,10 @@ var HistoryViewService = class {
     this.isVisibleCustomType = options.isVisibleCustomType ?? ((ct) => ct === "metis-pi:interaction-summary:v1" || ct === "metis-turn-summary");
     this.getHighWaterSeq = options.getHighWaterSeq ?? (() => 0);
     this.getActiveRunIds = options.getActiveRunIds ?? (() => []);
+    this.enrichHistoryItem = options.enrichHistoryItem;
+  }
+  setEnrichHistoryItem(fn) {
+    this.enrichHistoryItem = fn;
   }
   replaceSessionSource(source) {
     this.source = source;
@@ -1187,7 +2296,23 @@ var HistoryViewService = class {
     }
     return isChatVisibleMetadata(meta, index, this.isVisibleCustomType);
   }
-  materializeItem(meta) {
+  findToolArgsInSequence(sequence, fromIdx, toolCallId) {
+    const lower = Math.max(0, fromIdx - 24);
+    for (let i = fromIdx - 1; i >= lower; i--) {
+      const candidate = sequence[i];
+      if (!candidate || candidate.type !== "message" || candidate.message?.role !== "assistant") continue;
+      const raw = this.source.getEntryForScan(candidate.id);
+      const content = raw?.message?.content;
+      if (!Array.isArray(content)) continue;
+      for (const block of content) {
+        if (block && typeof block === "object" && block.type === "toolCall" && block.id === toolCallId) {
+          return block.arguments ?? {};
+        }
+      }
+    }
+    return void 0;
+  }
+  materializeItem(meta, sequence, seqIdx) {
     const rawBytes = this.source.getRawLineByteLength?.(meta.id);
     if (rawBytes !== void 0 && rawBytes > this.maxInlineEntryBytes) {
       const item2 = {
@@ -1242,8 +2367,13 @@ var HistoryViewService = class {
     if (!includeFullBody || fullEntry === void 0) {
       return { item: itemBase, itemBytes: baseBytes };
     }
-    const bodyBytes = fullEntryJsonBytes ?? estimateJsonUtf8Bytes(fullEntry);
-    const item = { ...itemBase, body: fullEntry };
+    const enrichedBody = this.enrichHistoryItem && meta.type !== "compaction" ? this.enrichHistoryItem(
+      fullEntry,
+      meta.id,
+      (tcId) => sequence && seqIdx !== void 0 ? this.findToolArgsInSequence(sequence, seqIdx, tcId) : void 0
+    ) : fullEntry;
+    const bodyBytes = enrichedBody === fullEntry ? fullEntryJsonBytes ?? estimateJsonUtf8Bytes(fullEntry) : estimateJsonUtf8Bytes(enrichedBody);
+    const item = { ...itemBase, body: enrichedBody };
     return { item, itemBytes: baseBytes + 8 + bodyBytes };
   }
   buildPage(snapshot, viewportGeneration, fields = {}) {
@@ -1309,7 +2439,7 @@ var HistoryViewService = class {
         cursorIdx += direction;
         continue;
       }
-      const { item, itemBytes } = this.materializeItem(meta);
+      const { item, itemBytes } = this.materializeItem(meta, sequence, cursorIdx);
       if (items.length > 0 && usedBytes + itemBytes > maxBytes) break;
       items.push(item);
       usedBytes += itemBytes;
@@ -1709,7 +2839,7 @@ var MetisBridgeRegistry = class {
 };
 
 // src/tui-host/native-ui-context.ts
-import { randomUUID as randomUUID2 } from "node:crypto";
+import { randomUUID as randomUUID3 } from "node:crypto";
 var NATIVE_UI_CAPABILITIES = ["dialogs", "forms", "actions", "completions", "views"];
 var NativeUiUnsupportedError = class extends Error {
   code = "NATIVE_UI_UNSUPPORTED";
@@ -1733,10 +2863,17 @@ var NativeUiController = class {
   workingMessage;
   hiddenThinkingLabel;
   toolsExpanded = false;
+  extensionAdapter;
   context;
   constructor(bridge) {
     this.bridge = bridge;
     this.context = this.buildContext();
+  }
+  get uiBridge() {
+    return this.bridge;
+  }
+  attachExtensionAdapter(adapter) {
+    this.extensionAdapter = adapter;
   }
   handleDecisionReply(reply) {
     const pending = this.pendingDecisions.get(reply.requestId);
@@ -1795,7 +2932,7 @@ var NativeUiController = class {
     this.bridge.sendWorking(this.workingVisible, this.workingMessage, this.hiddenThinkingLabel);
   }
   openDecisionInternal(spec, opts) {
-    const requestId = `dec-${randomUUID2()}`;
+    const requestId = `dec-${randomUUID3()}`;
     if (!this.bridge.isConnected() || opts?.signal?.aborted) {
       return Promise.resolve({ requestId, cancelled: true, confirmed: false });
     }
@@ -1834,7 +2971,7 @@ var NativeUiController = class {
     });
   }
   readEditorTextInternal(signal) {
-    const requestId = `ed-${randomUUID2()}`;
+    const requestId = `ed-${randomUUID3()}`;
     if (!this.bridge.isConnected() || signal?.aborted) {
       return Promise.resolve({ requestId, draftRev: 0, text: "", cancelled: true });
     }
@@ -1853,6 +2990,7 @@ var NativeUiController = class {
     });
   }
   buildContext() {
+    const self = this;
     return {
       mode: "native-ui",
       capabilities: NATIVE_UI_CAPABILITIES,
@@ -1918,7 +3056,7 @@ var NativeUiController = class {
       },
       openDecision: (payload, opts) => this.openDecisionInternal(payload, opts),
       openView: (kind, title, state, customId) => {
-        const viewId = customId ?? `view-${randomUUID2()}`;
+        const viewId = customId ?? `view-${randomUUID3()}`;
         const generation = (this.nextViewGeneration.get(viewId) ?? 0) + 1;
         this.nextViewGeneration.set(viewId, generation);
         this.viewGenerations.set(viewId, generation);
@@ -1960,13 +3098,21 @@ var NativeUiController = class {
         this.bridge.sendWorking(this.workingVisible, this.workingMessage, this.hiddenThinkingLabel);
       },
       setWidget: (key, content, options) => {
+        const placement = options?.placement === "belowEditor" ? "below_editor" : "above_editor";
         if (typeof content === "function") {
+          if (this.extensionAdapter) {
+            this.extensionAdapter.setComponentWidget(key, content, placement);
+            return;
+          }
           throw new NativeUiUnsupportedError(
             "setWidget(component)",
             'only string[] widgets are supported in mode "native-ui"'
           );
         }
-        const placement = options?.placement === "belowEditor" ? "below_editor" : "above_editor";
+        if (content === void 0 && this.extensionAdapter) {
+          this.extensionAdapter.setComponentWidget(key, void 0, placement);
+          return;
+        }
         this.bridge.sendWidget(key, content ?? null, placement);
       },
       setFooter: () => {
@@ -1978,7 +3124,15 @@ var NativeUiController = class {
       setTitle: (title) => {
         this.bridge.sendTitle(title);
       },
-      custom: () => Promise.reject(new NativeUiUnsupportedError("custom")),
+      custom: (factory, options) => {
+        if (this.extensionAdapter && typeof factory === "function") {
+          return this.extensionAdapter.openCustomOverlay(
+            factory,
+            options
+          );
+        }
+        return Promise.reject(new NativeUiUnsupportedError("custom"));
+      },
       onTerminalInput: () => {
         throw new NativeUiUnsupportedError("onTerminalInput");
       },
@@ -1990,20 +3144,27 @@ var NativeUiController = class {
       },
       getEditorText: () => "",
       readEditorText: (signal) => this.readEditorTextInternal(signal),
-      addAutocompleteProvider: () => {
+      addAutocompleteProvider: (factory) => {
+        if (this.extensionAdapter && typeof factory === "function") {
+          this.extensionAdapter.addAutocompleteProvider(factory);
+          return;
+        }
         throw new NativeUiUnsupportedError("addAutocompleteProvider");
       },
       setEditorComponent: () => {
         throw new NativeUiUnsupportedError("setEditorComponent");
       },
       getEditorComponent: () => void 0,
-      theme: void 0,
-      getAllThemes: () => [],
-      getTheme: () => void 0,
+      get theme() {
+        return self.extensionAdapter?.getTheme();
+      },
+      getAllThemes: () => this.extensionAdapter?.listThemes() ?? [],
+      getTheme: (name) => this.extensionAdapter?.getThemeByName(name),
       setTheme: () => ({ success: false, error: 'Theme rendering is owned by the native client in mode "native-ui"' }),
       getToolsExpanded: () => this.toolsExpanded,
       setToolsExpanded: (expanded) => {
         this.toolsExpanded = expanded;
+        this.extensionAdapter?.setToolsExpanded(expanded);
       }
     };
   }
@@ -2048,8 +3209,8 @@ var NativeHostServer = class {
   releaseNativeHostLease;
   constructor(options) {
     this.releaseNativeHostLease = acquireNativeUiHostLease();
-    this.connectionId = `conn-${randomUUID3()}`;
-    this.bootId = `boot-${randomUUID3()}`;
+    this.connectionId = `conn-${randomUUID4()}`;
+    this.bootId = `boot-${randomUUID4()}`;
     this.release = options.release;
     this.transport = options.transport;
     this.bootstrapFn = options.bootstrap;
@@ -2209,8 +3370,8 @@ var NativeHostServer = class {
   }
   /** Requests a pre-session bootstrap decision bound to canonical cwd + bootId + one-shot requestId. */
   requestBootDecision(req) {
-    const requestId = `boot-dec-${randomUUID3()}`;
-    const canonicalCwd = path.resolve(req.cwd);
+    const requestId = `boot-dec-${randomUUID4()}`;
+    const canonicalCwd = path2.resolve(req.cwd);
     if (this.disposed || !this.transport.isConnected) {
       return Promise.resolve({ accepted: false, cancelled: true, timedOut: false, reason: "disconnected" });
     }
@@ -2249,7 +3410,7 @@ var NativeHostServer = class {
     if (this.consumedBootRequestIds.has(reply.requestId)) return;
     const pending = this.pendingBootDecisions.get(reply.requestId);
     if (!pending) return;
-    const replyCwd = path.resolve(reply.canonicalCwd);
+    const replyCwd = path2.resolve(reply.canonicalCwd);
     if (reply.bootId !== pending.bootId || replyCwd !== pending.canonicalCwd) {
       this.pendingBootDecisions.delete(reply.requestId);
       this.consumedBootRequestIds.add(reply.requestId);
@@ -2402,6 +3563,8 @@ var NativeHostServer = class {
         bootId: this.bootId,
         connectionId: this.connectionId,
         uiContext: this.uiController.context,
+        uiController: this.uiController,
+        bridges: this.bridges,
         requestBootDecision: (req) => this.requestBootDecision(req),
         sendAuthResult: (loginId, ok, result, error) => this.sendResponse(`auth-done:${loginId}`, ok, result, error)
       });
@@ -2454,10 +3617,12 @@ var NativeHostServer = class {
         connectionId: this.connectionId,
         ...this.historyOptions,
         getHighWaterSeq: () => this.seq,
-        getActiveRunIds: () => this.activeRunId ? [this.activeRunId] : []
+        getActiveRunIds: () => this.activeRunId ? [this.activeRunId] : [],
+        enrichHistoryItem: session.enrichHistoryItem
       });
     } else {
       this.historyView.replaceSessionSource(session.sessionManager);
+      this.historyView.setEnrichHistoryItem(session.enrichHistoryItem);
     }
     this.unsubscribeEntryLink = session.sessionManager.onEntryAppended?.((info) => {
       this.handleEntryAppended(info);
@@ -2521,7 +3686,7 @@ var NativeHostServer = class {
     if (this.disposed || !this.session) return;
     switch (event.type) {
       case "agent_start": {
-        const incomingRunId = event.runId ?? `run-${randomUUID3()}`;
+        const incomingRunId = event.runId ?? `run-${randomUUID4()}`;
         if (this.activeRunId && this.activeRunId === incomingRunId) {
           this.currentAssistantLiveId = void 0;
           return;
@@ -2602,6 +3767,13 @@ var NativeHostServer = class {
       }
       case "tool_execution_start": {
         const argsSummary = summarizeToolArgsFor(event.toolName, event.args);
+        const customStart = this.session?.renderLiveTool?.({
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          args: event.args,
+          isError: false,
+          isPartial: true
+        });
         this.emit("data", "tool.started", {
           runId: event.runId ?? this.activeRunId ?? "run-unknown",
           liveId: event.liveId ?? event.toolCallId,
@@ -2609,7 +3781,8 @@ var NativeHostServer = class {
           ...event.parentToolCallId ? { parentToolCallId: event.parentToolCallId } : {},
           toolName: event.toolName,
           phase: "executing",
-          ...argsSummary ? { argsSummary } : {}
+          ...argsSummary ? { argsSummary } : {},
+          ...customStart ? { renderedLines: customStart.lines, renderedWidth: customStart.width } : {}
         });
         const livePreview = extractToolLivePreview(event.toolName, event.args);
         if (livePreview) {
@@ -2627,6 +3800,14 @@ var NativeHostServer = class {
       }
       case "tool_execution_update": {
         const preview = summarizeBoundedPreview(event.partialResult, event.previewText, event.totalBytes);
+        const partialObj = event.partialResult && typeof event.partialResult === "object" ? event.partialResult : void 0;
+        const customUpdate = event.toolName && partialObj ? this.session?.renderLiveTool?.({
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          result: partialObj,
+          isError: false,
+          isPartial: true
+        }) : void 0;
         this.emit("data", "tool.preview", {
           runId: event.runId ?? this.activeRunId ?? "run-unknown",
           liveId: event.liveId ?? event.toolCallId,
@@ -2635,7 +3816,8 @@ var NativeHostServer = class {
           replace: true,
           previewText: preview.previewText,
           truncated: preview.truncated,
-          ...preview.totalBytes > 0 ? { bodyRef: { entryId: event.toolCallId, totalBytes: preview.totalBytes } } : {}
+          ...preview.totalBytes > 0 ? { bodyRef: { entryId: event.toolCallId, totalBytes: preview.totalBytes } } : {},
+          ...customUpdate ? { renderedLines: customUpdate.lines, renderedWidth: customUpdate.width } : {}
         });
         return;
       }
@@ -2652,6 +3834,15 @@ var NativeHostServer = class {
         const imgRes = extractBoundedToolImages(mutationResult);
         const diffText = extractBoundedToolDiff(event.result);
         const totalBytes = preview.totalBytes + imgRes.totalBase64Bytes;
+        const resultObj = mutationResult && typeof mutationResult === "object" ? mutationResult : void 0;
+        const customFinished = !fusionReceipt ? this.session?.renderLiveTool?.({
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          result: resultObj,
+          isError: mutationIsError,
+          isPartial: false,
+          durationMs: event.durationMs
+        }) : void 0;
         this.emit("data", "tool.finished", {
           runId,
           liveId: event.liveId ?? event.toolCallId,
@@ -2664,7 +3855,8 @@ var NativeHostServer = class {
           ...totalBytes > 0 ? { bodyRef: { entryId: event.toolCallId, totalBytes } } : {},
           ...event.durationMs !== void 0 ? { durationMs: event.durationMs } : {},
           ...imgRes.images.length > 0 ? { images: imgRes.images } : {},
-          ...diffText ? { diff: diffText } : {}
+          ...diffText ? { diff: diffText } : {},
+          ...customFinished ? { renderedLines: customFinished.lines, renderedWidth: customFinished.width } : {}
         });
         if (fusionCmd && typeof fusionCmd.command === "string" && fusionCmd.command.trim()) {
           const fusionId = `${event.toolCallId}::fusion`;
@@ -2932,9 +4124,9 @@ var NativeHostServer = class {
 };
 
 // src/tui-host/transport.ts
-import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync as existsSync2, mkdirSync, unlinkSync } from "node:fs";
 import net from "node:net";
-import path2 from "node:path";
+import path3 from "node:path";
 var MULTIPLEX_BINARY_PREFIX_BYTES = 1 + BINARY_HEADER_BYTES;
 var BINARY_BLOCK_DELTA_HEADER_BYTES = 23;
 var BINARY_BLOCK_KIND_TEXT = 0;
@@ -3562,7 +4754,7 @@ var NativeHostTransport = class {
   async listen(endpoint) {
     const isWinPipe = endpoint.startsWith("\\\\.\\pipe\\") || endpoint.startsWith("//./pipe/");
     if (!isWinPipe) {
-      const dir = path2.dirname(endpoint);
+      const dir = path3.dirname(endpoint);
       mkdirSync(dir, { recursive: true, mode: 448 });
       if (process.platform !== "win32") {
         try {
@@ -3570,7 +4762,7 @@ var NativeHostTransport = class {
         } catch {
         }
       }
-      if (existsSync(endpoint)) unlinkSync(endpoint);
+      if (existsSync2(endpoint)) unlinkSync(endpoint);
       this.socketPath = endpoint;
     }
     const server = net.createServer((socket) => {
@@ -3780,7 +4972,7 @@ var NativeHostTransport = class {
         server.close(() => resolve());
       });
     }
-    if (this.socketPath && existsSync(this.socketPath)) {
+    if (this.socketPath && existsSync2(this.socketPath)) {
       try {
         unlinkSync(this.socketPath);
       } catch {
@@ -4002,7 +5194,7 @@ function resolvePairedPiModuleUrl(relPath, baseUrl = import.meta.url) {
     new URL(`../../../node_modules/@earendil-works/pi-coding-agent/dist/${relPath}`, baseUrl)
   ];
   for (const url of candidates) {
-    if (existsSync2(fileURLToPath(url))) return url.href;
+    if (existsSync3(fileURLToPath(url))) return url.href;
   }
   return void 0;
 }
@@ -4046,13 +5238,13 @@ function toEpochMs(value) {
 async function deleteSessionFileOnDisk(sessionPath) {
   const trashArgs = sessionPath.startsWith("-") ? ["--", sessionPath] : [sessionPath];
   const trashRes = spawnSync("trash", trashArgs, { encoding: "utf-8" });
-  if (trashRes.status === 0 || !existsSync2(sessionPath)) return;
+  if (trashRes.status === 0 || !existsSync3(sessionPath)) return;
   await unlink(sessionPath);
 }
 async function renameSessionFileOnDisk(sessionPath, name) {
   const entry = {
     type: "session_info",
-    id: randomUUID4().slice(0, 8),
+    id: randomUUID5().slice(0, 8),
     parentId: null,
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
     name: name.trim()
@@ -4065,7 +5257,7 @@ function encodeBootResumeMeta(s, resolvedCwd) {
   const payload = {
     m: s.messageCount,
     t: toEpochMs(s.modified),
-    l: !s.cwd || path3.resolve(s.cwd) === resolvedCwd
+    l: !s.cwd || path4.resolve(s.cwd) === resolvedCwd
   };
   if (s.name?.trim()) payload.n = s.name.trim();
   if (preview) payload.p = preview;
@@ -4141,7 +5333,7 @@ function createBootPrompter(ctx, listSessions, listAllSessions, onBootCancelled)
       return void 0;
     },
     selectResumeSession: async (cwd, sessionDir) => {
-      const resolvedCwd = path3.resolve(cwd);
+      const resolvedCwd = path4.resolve(cwd);
       let scope = "local";
       let localSessions = listSessions ? [...await listSessions(cwd, sessionDir)] : [];
       let allSessions;
@@ -4525,7 +5717,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
   let pendingPromptStarter;
   const startPromptRun = (text, images, expandTemplates, streamingBehavior, submitLiveId) => {
     const session = currentSession();
-    const candidateRunId = `run-${randomUUID4().slice(0, 8)}`;
+    const candidateRunId = `run-${randomUUID5().slice(0, 8)}`;
     let settled = false;
     let startedRun = false;
     if (submitLiveId) {
@@ -4587,7 +5779,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     return { ack, done };
   };
   const allocateAssistantLiveId = () => {
-    currentRunId = currentRunId ?? `run-${randomUUID4().slice(0, 8)}`;
+    currentRunId = currentRunId ?? `run-${randomUUID5().slice(0, 8)}`;
     assistantMsgSeq += 1;
     const liveId = `${currentRunId}:msg:${assistantMsgSeq}`;
     currentAssistantLiveId = liveId;
@@ -4650,6 +5842,52 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
   const emitEvent = (event) => {
     for (const listener of listeners) listener(event);
   };
+  const themeSearchDirs = [];
+  if (options.agentDir) themeSearchDirs.push(path4.join(options.agentDir, "themes"));
+  const piThemeUrl = resolvePairedPiModuleUrl("modes/interactive/theme/dark.json", import.meta.url);
+  if (piThemeUrl) themeSearchDirs.push(path4.dirname(fileURLToPath(piThemeUrl)));
+  const findToolArgsFromSession = (toolCallId) => {
+    const sm = currentSession().sessionManager;
+    const branch = sm.getBranchMetadata?.() ?? sm.getEntriesMetadata?.() ?? [];
+    for (let i = branch.length - 1; i >= 0 && i >= branch.length - 200; i--) {
+      const meta = branch[i];
+      if (!meta || meta.type !== "message" || meta.message?.role !== "assistant") continue;
+      const raw = sm.getEntryForScan?.(meta.id) ?? sm.getEntry(meta.id);
+      const content = raw?.message?.content;
+      if (!Array.isArray(content)) continue;
+      for (const block of content) {
+        if (block && typeof block === "object" && block.type === "toolCall" && block.id === toolCallId) {
+          return block.arguments ?? {};
+        }
+      }
+    }
+    return void 0;
+  };
+  const extRender = options.uiController && options.bridges ? new ExtensionRenderHost({
+    getRunner: () => currentSession().extensionRunner,
+    getCwd: () => currentSession().sessionManager.getCwd?.() ?? process.cwd(),
+    getThemeName: () => runtime.services.settingsManager.getTheme?.(),
+    getEntryById: (entryId) => {
+      const sm = currentSession().sessionManager;
+      return sm.getEntryForScan?.(entryId) ?? sm.getEntry(entryId);
+    },
+    findToolArgs: findToolArgsFromSession,
+    themeSearchDirs,
+    ui: options.uiController.context,
+    uiBridge: options.uiController.uiBridge,
+    bridges: options.bridges
+  }) : void 0;
+  if (extRender && options.uiController) {
+    options.uiController.attachExtensionAdapter({
+      getTheme: () => extRender.currentTheme,
+      getThemeByName: (name) => extRender.getThemeByName(name),
+      listThemes: () => extRender.listThemes(),
+      setComponentWidget: (key, factory, placement) => extRender.setComponentWidget(key, factory, placement),
+      openCustomOverlay: (factory, opts) => extRender.openCustomOverlay(factory, opts),
+      addAutocompleteProvider: (factory) => extRender.addAutocompleteProvider(factory),
+      setToolsExpanded: (expanded) => extRender.setToolsExpanded(expanded)
+    });
+  }
   const ensureBound = async (target, uiContext, mode, uiCapabilities) => {
     if (boundSessions.has(target)) return;
     boundSessions.add(target);
@@ -4679,7 +5917,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             if (pendingPromptStarter) {
               pendingPromptStarter("started");
             }
-            currentRunId = currentRunId ?? `run-${randomUUID4().slice(0, 8)}`;
+            currentRunId = currentRunId ?? `run-${randomUUID5().slice(0, 8)}`;
           }
           if (runStartedEmittedForId !== currentRunId) {
             runStartedEmittedForId = currentRunId;
@@ -4771,11 +6009,13 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           });
         } else if (type === "tool_execution_update") {
           const parentToolCallId = nonEmptyString(ev.parentToolCallId);
+          const toolName = nonEmptyString(ev.toolName);
           listener({
             type: "tool_execution_update",
             runId: currentRunId,
             toolCallId: String(ev.toolCallId ?? ""),
             ...parentToolCallId ? { parentToolCallId } : {},
+            ...toolName ? { toolName } : {},
             partialResult: ev.partialResult
           });
         } else if (type === "tool_execution_end") {
@@ -5079,7 +6319,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           return { level: session.cycleThinkingLevel() };
         case "session.list": {
           const cwd = session.sessionManager.getCwd?.() ?? process.cwd();
-          const resolvedCwd = path3.resolve(cwd);
+          const resolvedCwd = path4.resolve(cwd);
           const scope = params.scope === "global" || params.scope === "all" ? "all" : "local";
           const rawCursor = typeof params.cursor === "string" ? Number(params.cursor) : Number(params.offset ?? 0);
           const start = Number.isInteger(rawCursor) && rawCursor >= 0 ? rawCursor : 0;
@@ -5102,7 +6342,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
               updatedAtMs: toEpochMs(s.modified),
               messageCount: s.messageCount,
               preview: firstLinePreview(s.firstMessage, 120) || s.id,
-              isLocal: !s.cwd || path3.resolve(s.cwd) === resolvedCwd
+              isLocal: !s.cwd || path4.resolve(s.cwd) === resolvedCwd
             };
             const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8") + 2;
             if (page.length > 0 && usedBytes + itemBytes > byteBudget) break;
@@ -5128,13 +6368,13 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           if (!targetPath && targetId) targetPath = sessionPathById.get(targetId);
           const currentPath = session.sessionManager.getSessionFile?.();
           const isCurrent = Boolean(
-            currentPath && (targetPath && path3.resolve(currentPath) === path3.resolve(targetPath) || targetId && targetId === session.sessionManager.getSessionId())
+            currentPath && (targetPath && path4.resolve(currentPath) === path4.resolve(targetPath) || targetId && targetId === session.sessionManager.getSessionId())
           );
           if (type === "session.rename") {
             const nextName = typeof params.name === "string" ? params.name.trim() : "";
             if (isCurrent) {
               session.sessionManager.appendSessionInfo?.(nextName);
-            } else if (targetPath && existsSync2(targetPath)) {
+            } else if (targetPath && existsSync3(targetPath)) {
               await renameSessionFileOnDisk(targetPath, nextName);
             } else {
               throw new Error(`Session not found: ${targetId}`);
@@ -5143,7 +6383,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             return { ok: true, name: nextName };
           }
           if (isCurrent) throw new Error("Cannot delete the currently active session");
-          if (!targetPath || !existsSync2(targetPath)) throw new Error(`Session not found: ${targetId}`);
+          if (!targetPath || !existsSync3(targetPath)) throw new Error(`Session not found: ${targetId}`);
           await deleteSessionFileOnDisk(targetPath);
           invalidateSessionListCache();
           return { ok: true, deleted: targetPath };
@@ -5182,7 +6422,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             if (existing.length > 0) {
               const proceed = await boundUiContext.confirm(
                 "Import session",
-                `Replace current session with ${path3.basename(inputPath)}?`
+                `Replace current session with ${path4.basename(inputPath)}?`
               );
               if (!proceed) return { cancelled: true, replaced: false };
             }
@@ -5357,7 +6597,11 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         case "shortcut.invoke": {
           const rawKey = typeof params.key === "string" ? params.key.trim().toLowerCase() : "";
           if (!rawKey) return { handled: false };
-          const rawShortcuts = session.extensionRunner?.getShortcuts?.();
+          let rawShortcuts;
+          try {
+            rawShortcuts = session.extensionRunner?.getShortcuts?.({});
+          } catch {
+          }
           let entry;
           if (rawShortcuts instanceof Map) {
             for (const [k, v] of rawShortcuts.entries()) {
@@ -5380,7 +6624,11 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         }
         case "settings.get": {
           const settings = readHostSettings(runtime.services.settingsManager);
-          const rawShortcuts = session.extensionRunner?.getShortcuts?.();
+          let rawShortcuts;
+          try {
+            rawShortcuts = session.extensionRunner?.getShortcuts?.({});
+          } catch {
+          }
           const extensionShortcuts = [];
           const collectShortcut = (key, val) => {
             const k = key.trim().toLowerCase();
@@ -5403,6 +6651,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         case "settings.update": {
           const patch = params.patch && typeof params.patch === "object" ? params.patch : params;
           await applyHostSettingsPatch(runtime.services.settingsManager, patch);
+          if (typeof patch.theme === "string") extRender?.refreshTheme(patch.theme);
           return { updated: true, settings: readHostSettings(runtime.services.settingsManager) };
         }
         case "auth.list_providers":
@@ -5484,15 +6733,15 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         const items2 = [];
         const hasDirSep = rawPrefix.includes("/") || rawPrefix.startsWith("~/") || rawPrefix.startsWith(".");
         if (hasDirSep) {
-          const expandedPrefix = rawPrefix.startsWith("~/") ? path3.join(os.homedir(), rawPrefix.slice(2)) : rawPrefix;
+          const expandedPrefix = rawPrefix.startsWith("~/") ? path4.join(os.homedir(), rawPrefix.slice(2)) : rawPrefix;
           const slashIdx = expandedPrefix.lastIndexOf("/");
           const dirPart = slashIdx >= 0 ? expandedPrefix.slice(0, slashIdx + 1) : "";
           const origSlashIdx = rawPrefix.lastIndexOf("/");
           const displayDir = origSlashIdx >= 0 ? rawPrefix.slice(0, origSlashIdx + 1) : "";
           const baseNeedle = (slashIdx >= 0 ? expandedPrefix.slice(slashIdx + 1) : expandedPrefix).toLowerCase();
-          const scanDir = path3.isAbsolute(dirPart) ? dirPart : path3.resolve(cwd, dirPart || ".");
+          const scanDir = path4.isAbsolute(dirPart) ? dirPart : path4.resolve(cwd, dirPart || ".");
           try {
-            for (const ent of readdirSync(scanDir, { withFileTypes: true })) {
+            for (const ent of readdirSync2(scanDir, { withFileTypes: true })) {
               if (ent.name.startsWith(".") && !baseNeedle.startsWith(".")) continue;
               if (baseNeedle && !ent.name.toLowerCase().includes(baseNeedle)) continue;
               const isDir = ent.isDirectory();
@@ -5519,7 +6768,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             const cur = queue.shift();
             let entries;
             try {
-              entries = readdirSync(cur.abs, { withFileTypes: true });
+              entries = readdirSync2(cur.abs, { withFileTypes: true });
             } catch {
               continue;
             }
@@ -5545,7 +6794,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
                 candidates.push({ name: `${ent.name}${isDir ? "/" : ""}`, rel, isDir, score });
               }
               if (isDir && cur.depth < 4 && (needle.length > 0 || cur.depth < 1)) {
-                queue.push({ abs: path3.join(cur.abs, ent.name), rel: cur.rel ? `${cur.rel}/${ent.name}` : ent.name, depth: cur.depth + 1 });
+                queue.push({ abs: path4.join(cur.abs, ent.name), rel: cur.rel ? `${cur.rel}/${ent.name}` : ent.name, depth: cur.depth + 1 });
               }
             }
           }
@@ -5656,7 +6905,29 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         items
       };
     },
+    enrichHistoryItem(entry, entryId, findToolArgs) {
+      if (!extRender) return entry;
+      return extRender.enrichHistoryBody(entry, entryId, findToolArgs).body;
+    },
+    renderLiveTool(input) {
+      if (!extRender) return void 0;
+      if (input.args !== void 0) {
+        extRender.recordToolArgs(input.toolCallId, input.toolName, input.args);
+      }
+      const lines = extRender.renderTool({
+        toolCallId: input.toolCallId,
+        toolName: input.toolName,
+        args: input.args,
+        result: input.result,
+        isError: input.isError,
+        isPartial: input.isPartial,
+        durationMs: input.durationMs
+      });
+      return lines ? { lines, width: extRender.currentWidth } : void 0;
+    },
     async dispose() {
+      extRender?.dispose("session_dispose");
+      options.uiController?.attachExtensionAdapter(void 0);
       auth.dispose();
       runtime.setRebindSession?.(void 0);
       await runtime.dispose();
@@ -5714,7 +6985,10 @@ function createPiNativeHostBootstrap(cliArgs) {
       sendAuthResult: ctx.sendAuthResult,
       persistProjectTrust,
       setProjectTrust: result.setProjectTrust,
-      resolveModelScope: mod.resolveModelScopeWithDiagnostics
+      resolveModelScope: mod.resolveModelScopeWithDiagnostics,
+      uiController: ctx.uiController,
+      bridges: ctx.bridges,
+      agentDir: mod.getAgentDir?.()
     });
   };
 }
@@ -5728,7 +7002,7 @@ function isMainModule(entryArg, moduleUrl) {
   try {
     return realpathSync(entryArg) === realpathSync(target);
   } catch {
-    return path3.resolve(entryArg) === path3.resolve(target);
+    return path4.resolve(entryArg) === path4.resolve(target);
   }
 }
 if (isMainModule(process.argv[1], import.meta.url)) {

@@ -5,7 +5,7 @@ use std::time::Duration;
 use metis_tui_render::{
     CellBuffer, Color, ColorCapability, Rect, RowBreakKind, SanitizeMode, Style, StyledRow,
     StyledSpan, Theme, ThemeToken, WrapInputSpan, WrapOptions, clip_styled_spans, display_width,
-    sanitize_untrusted, truncate_to_width, wrap_spans,
+    parse_ansi_line_clipped, sanitize_untrusted, truncate_to_width, wrap_spans,
 };
 
 use crate::input::{MouseEvent, MouseKind};
@@ -846,16 +846,12 @@ impl CodexFooter {
                 (raw, "")
             };
             let foldable = is_condense && !detail.is_empty();
-            let summary_clean = sanitize_untrusted(summary, SanitizeMode::SingleLine);
             let avail = if foldable { width.saturating_sub(2) } else { width };
-            let clipped = truncate_to_width(&summary_clean, avail, "…");
-            let summary_w = display_width(&clipped) as u16;
             let dim = theme.fg(ThemeToken::Dim);
+            let row = parse_ansi_line_clipped(summary, dim, avail, false);
+            let summary_w = row.display_width() as u16;
             let row_idx = rows.len();
-            rows.push(StyledRow::decoration(
-                vec![StyledSpan::new(clipped, dim)],
-                RowBreakKind::HardNewline,
-            ));
+            rows.push(row);
 
             if status.key == METIS_GOAL_STATUS_ID && summary_w > 0 {
                 self.targets.push(HitTarget::new(

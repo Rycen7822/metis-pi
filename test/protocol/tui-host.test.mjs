@@ -3542,3 +3542,234 @@ test("cli host exposes extensionShortcuts, availableThinkingLevels, externalEdit
 	assert.equal(ssResp.payload.result.byModel?.[0]?.input, 2000);
 	assert.equal(ssResp.payload.result.byModel?.[0]?.cost, 0.015);
 });
+
+test("ExtensionRenderHost renders custom tools/messages, component widgets on resize, ui.custom, setToolsExpanded, and autocomplete", async (t) => {
+	const sm = new FakeSessionManager("sess-ext-render");
+	sm.append({
+		id: "e-call",
+		type: "message",
+		message: {
+			role: "assistant",
+			content: [{ type: "toolCall", id: "tc-1", name: "canary_tool", arguments: { target: "lib.rs" } }],
+		},
+	});
+	sm.append({
+		id: "e-res",
+		type: "message",
+		message: {
+			role: "toolResult",
+			toolCallId: "tc-1",
+			toolName: "canary_tool",
+			content: [{ type: "text", text: "row1\nrow2\nrow3" }],
+			details: {},
+			isError: false,
+		},
+	});
+	sm.append({
+		id: "e-msg",
+		type: "custom_message",
+		customType: "canary-note",
+		content: "body-a\nbody-b",
+		display: true,
+		details: { tag: "v2" },
+	});
+
+	let uiCtx;
+	const tools = new Map([
+		[
+			"canary_tool",
+			{
+				name: "canary_tool",
+				renderShell: "self",
+				renderCall(args, theme) {
+					return { render: () => [theme.fg("accent", `◆ Canary ${args?.target ?? ""}`)], invalidate() {} };
+				},
+				renderResult(result, { expanded }, theme) {
+					const text = result.content?.[0]?.text ?? "";
+					return {
+						render: () => [theme.fg("success", expanded ? `EXP\n${text}` : "COMPACT")],
+						invalidate() {},
+					};
+				},
+			},
+		],
+	]);
+	const msgRenderers = new Map([
+		[
+			"canary-note",
+			(msg, { expanded }, theme) => ({
+				render: () =>
+					expanded
+						? [theme.fg("accent", `[note:${msg.details?.tag}]`), ...String(msg.content).split("\n")]
+						: [theme.fg("accent", `[note:${msg.details?.tag}]`)],
+				invalidate() {},
+			}),
+		],
+	]);
+	const runtime = {
+		session: {
+			sessionManager: sm,
+			model: { provider: "openai", id: "gpt-5.4", reasoning: true },
+			subscribe: () => () => {},
+			bindExtensions: async ({ uiContext }) => {
+				uiCtx = uiContext;
+			},
+			prompt: async () => {},
+			abort: async () => {},
+			extensionRunner: {
+				getToolDefinition: (name) => tools.get(name),
+				resolveToolRenderers: (_name, base) => base(),
+				getMessageRenderer: (customType) => msgRenderers.get(customType),
+				getShortcuts: (kb) => {
+					assert.equal(typeof kb, "object");
+					return new Map();
+				},
+			},
+		},
+		services: { settingsManager: { isProjectTrusted: () => true, getTheme: () => "dark" } },
+		dispose: async () => {},
+	};
+
+	const harness = await createIpcHarness(t, (transport) =>
+		new NativeHostServer({
+			transport,
+			release: "0.25.0",
+			bootstrap: async (ctx) => adaptRuntimeToAdapter(runtime, [], ctx),
+		}),
+	);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "h-ext",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+	});
+	await harness.nextFrame((f) => f.type === "host.ready");
+
+	uiCtx.setWidget(
+		"comp-w",
+		(_tui, theme) => ({
+			render: (w) => [theme.fg("warning", `comp(w=${w})`)],
+			invalidate() {},
+		}),
+		{ placement: "belowEditor" },
+	);
+	const w1 = await harness.nextFrame((f) => f.type === "widget" && f.payload.key === "comp-w");
+	assert.ok(w1.payload.lines[0].includes("comp(w="));
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "vp-1",
+		type: "action",
+		payload: { target: "ext_render", generation: 0, kind: "set_viewport", payload: { width: 96, widgetWidth: 96, height: 32 } },
+	});
+	const w2 = await harness.nextFrame(
+		(f) => f.type === "widget" && f.payload.key === "comp-w" && f.payload.lines[0].includes("w=96"),
+	);
+	assert.ok(w2.payload.lines[0].includes("comp(w=96)"));
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "ren-c",
+		type: "action",
+		payload: {
+			target: "ext_render",
+			generation: 0,
+			kind: "render_entries",
+			payload: { width: 96, expanded: false, items: [{ id: "e-res" }, { id: "e-msg" }] },
+		},
+	});
+	const renC = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "ren-c");
+	assert.equal(renC.payload.ok, true);
+	assert.ok(renC.payload.result.rendered["e-res"].some((l) => l.includes("◆ Canary lib.rs")));
+	assert.ok(renC.payload.result.rendered["e-res"].some((l) => l.includes("COMPACT")));
+	assert.equal(renC.payload.result.rendered["e-msg"].length, 1);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "ren-e",
+		type: "action",
+		payload: {
+			target: "ext_render",
+			generation: 0,
+			kind: "render_entries",
+			payload: { width: 96, expanded: true, items: [{ id: "e-res" }, { id: "e-msg" }] },
+		},
+	});
+	const renE = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "ren-e");
+	assert.equal(renE.payload.ok, true);
+	assert.ok(renE.payload.result.rendered["e-res"].some((l) => l.includes("row3")));
+	assert.equal(renE.payload.result.rendered["e-msg"].length, 3);
+
+	uiCtx.setToolsExpanded(true);
+	const st = await harness.nextFrame((f) => f.type === "status" && f.payload.key === "metis:tools-expanded");
+	assert.equal(st.payload.text, "1");
+	assert.equal(uiCtx.getToolsExpanded(), true);
+
+	uiCtx.addAutocompleteProvider(() => ({
+		getSuggestions: () => ({ items: [{ value: "canary-item", label: "Canary Item" }], prefix: "can" }),
+	}));
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "cq-ext",
+		type: "completion.query",
+		payload: {
+			sessionEpoch: 1,
+			draftRev: 1,
+			trigger: "mention",
+			cursor: 4,
+			coordUnit: "utf16_code_unit",
+			prefix: "can",
+			lineText: "@can",
+			limit: 10,
+		},
+	});
+	const cqRes = await harness.nextFrame((f) => f.type === "completion.result" && f.payload.draftRev === 1);
+	assert.ok(cqRes.payload.items.some((i) => i.value === "canary-item"));
+
+	const customPromise = uiCtx.custom(
+		(tui, theme, _kb, done) => {
+			let sel = "A";
+			return {
+				render: () => [theme.fg("accent", `Choice:${sel}`)],
+				handleInput(data) {
+					if (data === "j") {
+						sel = "B";
+						tui.requestRender();
+					} else if (data === "\r") {
+						done(sel);
+					}
+				},
+			};
+		},
+		{ overlay: true },
+	);
+	const openView = await harness.nextFrame((f) => f.type === "view.open" && f.payload.kind === "ext_custom");
+	const viewId = openView.payload.viewId;
+	assert.ok(openView.payload.state.lines[0].includes("Choice:A"));
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "in-j",
+		type: "action",
+		payload: { target: viewId, generation: 1, kind: "input", payload: { data: "j" } },
+	});
+	const patchView = await harness.nextFrame((f) => f.type === "view.state_patch" && f.payload.viewId === viewId);
+	assert.ok(patchView.payload.patch.lines[0].includes("Choice:B"));
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "in-enter",
+		type: "action",
+		payload: { target: viewId, generation: 1, kind: "input", payload: { data: "\r" } },
+	});
+	await harness.nextFrame((f) => f.type === "view.close" && f.payload.viewId === viewId);
+	assert.equal(await customPromise, "B");
+});

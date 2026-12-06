@@ -181,6 +181,16 @@ export interface HeadlessSessionAdapter {
 	abortBash?(): Promise<void>;
 	queryCompletions?(query: CompletionQueryPayload, signal: AbortSignal): Promise<CompletionResultPayload>;
 	handleControlOp?(type: string, payload: unknown, signal: AbortSignal): Promise<unknown>;
+	enrichHistoryItem?(entry: unknown, entryId: string, findToolArgs: (toolCallId: string) => unknown): unknown;
+	renderLiveTool?(input: {
+		toolCallId: string;
+		toolName: string;
+		args?: unknown;
+		result?: { content?: unknown; details?: unknown };
+		isError: boolean;
+		isPartial: boolean;
+		durationMs?: number;
+	}): { lines: string[]; width: number } | undefined;
 	onReady?(): Promise<void> | void;
 	dispose?(): Promise<void>;
 }
@@ -189,6 +199,8 @@ export interface HostBootstrapContext {
 	readonly bootId: string;
 	readonly connectionId: string;
 	readonly uiContext: NativeExtensionUIContext;
+	readonly uiController: NativeUiController;
+	readonly bridges: MetisBridgeRegistry;
 	requestBootDecision(req: BootDecisionRequest): Promise<BootDecisionOutcome>;
 	sendAuthResult?(loginId: string, ok: boolean, result?: unknown, error?: ProtocolError): void;
 }
@@ -661,6 +673,8 @@ export class NativeHostServer {
 				bootId: this.bootId,
 				connectionId: this.connectionId,
 				uiContext: this.uiController.context,
+				uiController: this.uiController,
+				bridges: this.bridges,
 				requestBootDecision: (req) => this.requestBootDecision(req),
 				sendAuthResult: (loginId, ok, result, error) =>
 					this.sendResponse(`auth-done:${loginId}`, ok, result, error),
@@ -720,9 +734,11 @@ export class NativeHostServer {
 				...this.historyOptions,
 				getHighWaterSeq: () => this.seq,
 				getActiveRunIds: () => (this.activeRunId ? [this.activeRunId] : []),
+				enrichHistoryItem: session.enrichHistoryItem,
 			});
 		} else {
 			this.historyView.replaceSessionSource(session.sessionManager);
+			this.historyView.setEnrichHistoryItem(session.enrichHistoryItem);
 		}
 
 		this.unsubscribeEntryLink = session.sessionManager.onEntryAppended?.((info) => {
@@ -875,6 +891,13 @@ export class NativeHostServer {
 			}
 			case "tool_execution_start": {
 				const argsSummary = summarizeToolArgsFor(event.toolName, event.args);
+				const customStart = this.session?.renderLiveTool?.({
+					toolCallId: event.toolCallId,
+					toolName: event.toolName,
+					args: event.args,
+					isError: false,
+					isPartial: true,
+				});
 				this.emit("data", "tool.started", {
 					runId: event.runId ?? this.activeRunId ?? "run-unknown",
 					liveId: event.liveId ?? event.toolCallId,
@@ -883,6 +906,7 @@ export class NativeHostServer {
 					toolName: event.toolName,
 					phase: "executing",
 					...(argsSummary ? { argsSummary } : {}),
+					...(customStart ? { renderedLines: customStart.lines, renderedWidth: customStart.width } : {}),
 				});
 				const livePreview = extractToolLivePreview(event.toolName, event.args);
 				if (livePreview) {
@@ -900,6 +924,20 @@ export class NativeHostServer {
 			}
 			case "tool_execution_update": {
 				const preview = summarizeBoundedPreview(event.partialResult, event.previewText, event.totalBytes);
+				const partialObj =
+					event.partialResult && typeof event.partialResult === "object"
+						? (event.partialResult as { content?: unknown; details?: unknown })
+						: undefined;
+				const customUpdate =
+					event.toolName && partialObj
+						? this.session?.renderLiveTool?.({
+								toolCallId: event.toolCallId,
+								toolName: event.toolName,
+								result: partialObj,
+								isError: false,
+								isPartial: true,
+							})
+						: undefined;
 				this.emit("data", "tool.preview", {
 					runId: event.runId ?? this.activeRunId ?? "run-unknown",
 					liveId: event.liveId ?? event.toolCallId,
@@ -911,6 +949,7 @@ export class NativeHostServer {
 					...(preview.totalBytes > 0
 						? { bodyRef: { entryId: event.toolCallId, totalBytes: preview.totalBytes } }
 						: {}),
+					...(customUpdate ? { renderedLines: customUpdate.lines, renderedWidth: customUpdate.width } : {}),
 				});
 				return;
 			}
@@ -944,6 +983,20 @@ export class NativeHostServer {
 				const imgRes = extractBoundedToolImages(mutationResult);
 				const diffText = extractBoundedToolDiff(event.result);
 				const totalBytes = preview.totalBytes + imgRes.totalBase64Bytes;
+				const resultObj =
+					mutationResult && typeof mutationResult === "object"
+						? (mutationResult as { content?: unknown; details?: unknown })
+						: undefined;
+				const customFinished = !fusionReceipt
+					? this.session?.renderLiveTool?.({
+							toolCallId: event.toolCallId,
+							toolName: event.toolName,
+							result: resultObj,
+							isError: mutationIsError,
+							isPartial: false,
+							durationMs: event.durationMs,
+						})
+					: undefined;
 				this.emit("data", "tool.finished", {
 					runId,
 					liveId: event.liveId ?? event.toolCallId,
@@ -959,6 +1012,7 @@ export class NativeHostServer {
 					...(event.durationMs !== undefined ? { durationMs: event.durationMs } : {}),
 					...(imgRes.images.length > 0 ? { images: imgRes.images } : {}),
 					...(diffText ? { diff: diffText } : {}),
+					...(customFinished ? { renderedLines: customFinished.lines, renderedWidth: customFinished.width } : {}),
 				});
 				if (fusionCmd && typeof fusionCmd.command === "string" && fusionCmd.command.trim()) {
 					const fusionId = `${event.toolCallId}::fusion`;

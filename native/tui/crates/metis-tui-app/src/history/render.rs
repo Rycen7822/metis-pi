@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use metis_tui_render::{
     Color, ColorCapability, CopySpan, CopySpanKind, MarkdownHooks, MarkdownOptions,
     NoopMarkdownHooks, RowBreakKind, StreamingMarkdown, Style, StyledRow, StyledSpan, Theme,
-    ThemeToken, WrapInputSpan, WrapOptions, render_markdown, wrap_spans,
+    ThemeToken, WrapInputSpan, WrapOptions, parse_ansi_lines, render_markdown, wrap_spans,
 };
 use metis_tui_visual::{
     CellDimensions, VisualMarkdownHooks, calculate_image_cell_size, image_fallback_row,
@@ -656,6 +656,16 @@ pub(super) fn render_doc_entry(
         EntryKind::Custom(label) if label == "metis-pi:interaction-summary:v1" || label == "metis-turn-summary" => {
             rows.extend(render_turn_summary_rows(body.custom_payload.as_ref(), &entry.timestamp, theme));
         }
+        EntryKind::Custom(_)
+            if body
+                .custom_rendered_lines
+                .as_deref()
+                .is_some_and(|l| !l.is_empty()) =>
+        {
+            if let Some(lines) = body.custom_rendered_lines.as_deref() {
+                rows.extend(parse_ansi_lines(lines, width, theme.fg(ThemeToken::Text), true));
+            }
+        }
         EntryKind::Custom(label) if label == "context-prune-summary" => {
             let details = body.custom_payload.as_ref().and_then(|v| v.get("details"));
             let summary = details
@@ -769,21 +779,25 @@ pub(super) fn render_doc_entry(
                 let c = theme.color(ThemeToken::CustomMessageBg);
                 (c != Color::Default).then_some(c)
             };
-            let mut custom_rows = vec![StyledRow::decoration(
-                vec![StyledSpan::new(
-                    format!(" [{label}]"),
-                    theme.fg(ThemeToken::CustomMessageLabel).bold(),
-                )],
-                RowBreakKind::HardNewline,
-            )];
+            let mut custom_rows = vec![
+                StyledRow::decoration(Vec::new(), RowBreakKind::HardNewline),
+                StyledRow::decoration(
+                    vec![StyledSpan::new(
+                        format!(" [{label}]"),
+                        theme.fg(ThemeToken::CustomMessageLabel).bold(),
+                    )],
+                    RowBreakKind::HardNewline,
+                ),
+            ];
             let text = body
                 .fetched_body
                 .clone()
                 .unwrap_or_else(|| join_text_blocks(&body.blocks));
             if !text.is_empty() {
+                custom_rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::HardNewline));
                 let md_opts = MarkdownOptions::default();
                 let hooks = NoopMarkdownHooks;
-                custom_rows.extend(render_markdown_padded(
+                let mut body_rows = render_markdown_padded(
                     &text,
                     width,
                     theme,
@@ -791,8 +805,21 @@ pub(super) fn render_doc_entry(
                     &hooks,
                     OUTPUT_PAD,
                     custom_bg,
-                ));
+                );
+                let default_fg = theme.color(ThemeToken::Text);
+                let custom_fg = theme.color(ThemeToken::CustomMessageText);
+                if custom_fg != Color::Default {
+                    for row in &mut body_rows {
+                        for span in &mut row.cells {
+                            if span.style.fg == Color::Default || span.style.fg == default_fg {
+                                span.style.fg = custom_fg;
+                            }
+                        }
+                    }
+                }
+                custom_rows.extend(body_rows);
             }
+            custom_rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::BlockBoundary));
             if let Some(bg) = custom_bg {
                 for row in &mut custom_rows {
                     pad_row_full_bg(row, width, bg);
