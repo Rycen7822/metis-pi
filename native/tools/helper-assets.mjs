@@ -33,7 +33,7 @@ function publish(path, write) {
 }
 
 // The manifest and installation rules are shared. Each entry point owns its toolchain and ABI policy.
-export function runHelperAssets({ platform, target, targetDirectory, cargoOptions = [], configure, inspectAbi }) {
+export function runHelperAssets({ platform, target, targetDirectory, cargoOptions = [], configure, inspectAbi, buildOverride }) {
   const mode = process.argv[2] ?? "build";
   if (process.argv.length > 3 || !["build", "verify"].includes(mode)) {
     throw new Error(`Usage: node native/tools/build-${platform}-x64.mjs [build|verify]`);
@@ -70,40 +70,56 @@ export function runHelperAssets({ platform, target, targetDirectory, cargoOption
     return;
   }
 
-  const output = resolve(root, targetDirectory);
-  const environment = { ...process.env, CARGO_TARGET_DIR: output, CARGO_ENCODED_RUSTFLAGS: rustFlags.join("\x1f") };
-  const linkerInfo = configure(environment, rustFlags);
   const builds = crates.map(({ directory, bins }) => [
     "build", "--manifest-path", `${directory}/Cargo.toml`, "--release", "--locked", "--target", target, ...cargoOptions,
     ...bins.flatMap(bin => ["--bin", bin]),
   ]);
-  for (const args of builds) execFileSync("cargo", args, { cwd: root, stdio: "inherit", env: environment });
-  if (JSON.stringify(collectInputs()) !== JSON.stringify(inputs)) throw new Error("Native source changed while building");
-
-  const release = join(output, target, "release");
-  const assets = helpers.map(({ name, path }) => {
-    const file = join(release, name);
-    return { path, sha256: fileHash(file), bytes: statSync(file).size, abi: inspectAbi(file) };
-  });
-  const manifest = {
-    schemaVersion: 1, target,
-    source: { root: "native", baseRevision: checkoutCommand("git", ["rev-parse", "HEAD"]),
-      baseRef: checkoutCommand("git", ["describe", "--tags", "--always", "HEAD"]),
-      modified: Boolean(checkoutCommand("git", ["status", "--porcelain", "--", ...crates.map(crate => crate.directory)])),
-      verification: "Requires a source checkout; installed packages contain helper bytes only.",
-      sha256: sourceDigest, inputs },
-    build: { commands: builds.map(args => ["cargo", ...args]),
-      rustc: checkoutCommand("rustc", ["--version"]), cargo: checkoutCommand("cargo", ["--version"]), ...linkerInfo, rustFlags },
-    assets,
-  };
-  for (const { path, name } of helpers) {
-    const destination = join(root, path);
-    mkdirSync(dirname(destination), { recursive: true });
-    publish(destination, file => {
-      copyFileSync(join(release, name), file);
-      if (platform === "linux") chmodSync(file, 0o755);
-    });
+  let release;
+  let buildMeta;
+  let cleanup = () => {};
+  const override = buildOverride?.({ root, crates, target, rustFlags, cargoOptions, builds });
+  if (override) {
+    release = override.releaseDir;
+    buildMeta = override.buildMeta;
+    cleanup = override.cleanup ?? cleanup;
+  } else {
+    const output = resolve(root, targetDirectory);
+    const environment = { ...process.env, CARGO_TARGET_DIR: output, CARGO_ENCODED_RUSTFLAGS: rustFlags.join("\x1f") };
+    const linkerInfo = configure(environment, rustFlags);
+    for (const args of builds) execFileSync("cargo", args, { cwd: root, stdio: "inherit", env: environment });
+    release = join(output, target, "release");
+    buildMeta = {
+      commands: builds.map(args => ["cargo", ...args]),
+      rustc: checkoutCommand("rustc", ["--version"]), cargo: checkoutCommand("cargo", ["--version"]), ...linkerInfo, rustFlags,
+    };
   }
-  publish(manifestPath, file => writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`));
-  verify(manifest);
+  try {
+    if (JSON.stringify(collectInputs()) !== JSON.stringify(inputs)) throw new Error("Native source changed while building");
+    const assets = helpers.map(({ name, path }) => {
+      const file = join(release, name);
+      return { path, sha256: fileHash(file), bytes: statSync(file).size, abi: inspectAbi(file) };
+    });
+    const manifest = {
+      schemaVersion: 1, target,
+      source: { root: "native", baseRevision: checkoutCommand("git", ["rev-parse", "HEAD"]),
+        baseRef: checkoutCommand("git", ["describe", "--tags", "--always", "HEAD"]),
+        modified: Boolean(checkoutCommand("git", ["status", "--porcelain", "--", ...crates.map(crate => crate.directory)])),
+        verification: "Requires a source checkout; installed packages contain helper bytes only.",
+        sha256: sourceDigest, inputs },
+      build: buildMeta,
+      assets,
+    };
+    for (const { path, name } of helpers) {
+      const destination = join(root, path);
+      mkdirSync(dirname(destination), { recursive: true });
+      publish(destination, file => {
+        copyFileSync(join(release, name), file);
+        if (platform === "linux") chmodSync(file, 0o755);
+      });
+    }
+    publish(manifestPath, file => writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`));
+    verify(manifest);
+  } finally {
+    cleanup();
+  }
 }

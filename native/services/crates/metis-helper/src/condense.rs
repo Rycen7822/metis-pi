@@ -1,6 +1,7 @@
 mod condense_engine;
 mod condense_index;
 mod condense_legacy;
+mod mtsx_reader;
 mod result_hash;
 
 use std::io::{self, BufRead, BufWriter, Write};

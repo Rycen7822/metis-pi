@@ -13,6 +13,7 @@ use serde_json::{Value, json, value::RawValue};
 use sha2::{Digest, Sha256};
 
 use crate::condense_legacy::AliasSources;
+use crate::mtsx_reader;
 
 use crate::condense_engine::{
     ParsedDedupAlias, RecordMetadata, SummaryBodySnapshot, SummaryToolCallRef, format_occ_key,
@@ -20,7 +21,7 @@ use crate::condense_engine::{
 };
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Index,
     Summary,
     Chain,
@@ -31,12 +32,12 @@ enum Kind {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Header {
-    id: Option<String>,
-    parent_id: Option<String>,
+pub(crate) struct Header {
+    pub(crate) id: Option<String>,
+    pub(crate) parent_id: Option<String>,
     #[serde(rename = "type")]
-    ty: String,
-    custom_type: Option<String>,
+    pub(crate) ty: String,
+    pub(crate) custom_type: Option<String>,
 }
 
 impl Header {
@@ -52,16 +53,217 @@ impl Header {
     }
 }
 
+pub(crate) fn parse_header(line: &[u8]) -> Result<Header> {
+    Ok(serde_json::from_slice::<Header>(line)?)
+}
+
+#[inline]
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+fn scan_json_str(b: &[u8], open: usize) -> Option<(String, usize)> {
+    if b.get(open) != Some(&b'"') {
+        return None;
+    }
+    let mut i = open + 1;
+    let mut has_escape = false;
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                let raw = &b[open + 1..i];
+                let text = if !has_escape {
+                    std::str::from_utf8(raw).ok()?.to_owned()
+                } else {
+                    serde_json::from_slice::<String>(&b[open..=i]).ok()?
+                };
+                return Some((text, i + 1));
+            }
+            b'\\' => {
+                has_escape = true;
+                i = i.checked_add(2)?;
+            }
+            0..=0x1f => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_val(b: &[u8], start: usize) -> Option<usize> {
+    let first = *b.get(start)?;
+    match first {
+        b'"' => {
+            let mut i = start + 1;
+            while i < b.len() {
+                match b[i] {
+                    b'"' => return Some(i + 1),
+                    b'\\' => i = i.checked_add(2)?,
+                    _ => i += 1,
+                }
+            }
+            None
+        }
+        b'{' | b'[' => {
+            let close = if first == b'{' { b'}' } else { b']' };
+            let mut depth = 1usize;
+            let mut i = start + 1;
+            while i < b.len() && depth > 0 {
+                match b[i] {
+                    b'"' => {
+                        i += 1;
+                        while i < b.len() {
+                            match b[i] {
+                                b'"' => {
+                                    i += 1;
+                                    break;
+                                }
+                                b'\\' => i = i.checked_add(2)?,
+                                _ => i += 1,
+                            }
+                        }
+                    }
+                    c if c == first => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    c if c == close => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            (depth == 0).then_some(i)
+        }
+        _ => {
+            let mut i = start + 1;
+            while i < b.len() && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            }
+            Some(i)
+        }
+    }
+}
+
+pub(crate) fn parse_header_fast(line: &[u8], prefix_only: bool) -> Option<Header> {
+    let mut trimmed = line;
+    while trimmed.last().is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    let start = skip_ws(trimmed, 0);
+    let body = trimmed.get(start..)?;
+    if body.first() != Some(&b'{') || (!prefix_only && body.last() != Some(&b'}')) {
+        return None;
+    }
+
+    let mut i = skip_ws(body, 1);
+    let mut ty: Option<String> = None;
+    let mut id: Option<String> = None;
+    let mut parent_id: Option<String> = None;
+    let mut saw_parent = false;
+    let mut custom_type: Option<String> = None;
+
+    while i < body.len() && body[i] != b'}' {
+        let (key, next) = scan_json_str(body, i)?;
+        i = skip_ws(body, next);
+        if body.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(body, i + 1);
+        match key.as_str() {
+            "type" => {
+                let (val, next) = scan_json_str(body, i)?;
+                ty = Some(val);
+                i = next;
+            }
+            "id" => {
+                if body.get(i) == Some(&b'"') {
+                    let (val, next) = scan_json_str(body, i)?;
+                    id = Some(val);
+                    i = next;
+                } else if body[i..].starts_with(b"null") {
+                    i += 4;
+                } else {
+                    return None;
+                }
+            }
+            "parentId" => {
+                saw_parent = true;
+                if body.get(i) == Some(&b'"') {
+                    let (val, next) = scan_json_str(body, i)?;
+                    parent_id = Some(val);
+                    i = next;
+                } else if body[i..].starts_with(b"null") {
+                    parent_id = None;
+                    i += 4;
+                } else {
+                    return None;
+                }
+            }
+            "customType" => {
+                if body.get(i) == Some(&b'"') {
+                    let (val, next) = scan_json_str(body, i)?;
+                    custom_type = Some(val);
+                    i = next;
+                } else if body[i..].starts_with(b"null") {
+                    i += 4;
+                } else {
+                    return None;
+                }
+            }
+            _ => {
+                if let Some(ref t) = ty {
+                    let needs_custom = t == "custom" || t == "custom_message";
+                    if id.is_some() && saw_parent && (!needs_custom || custom_type.is_some()) {
+                        return Some(Header {
+                            id,
+                            parent_id,
+                            ty: t.clone(),
+                            custom_type,
+                        });
+                    }
+                }
+                i = skip_json_val(body, i)?;
+            }
+        }
+        i = skip_ws(body, i);
+        match body.get(i) {
+            Some(b',') => i = skip_ws(body, i + 1),
+            Some(b'}') => break,
+            _ => return None,
+        }
+    }
+    Some(Header {
+        id,
+        parent_id,
+        ty: ty?,
+        custom_type,
+    })
+}
+
+fn parse_line_header(line: &[u8]) -> Result<Header> {
+    if line.len() > 4096
+        && let Some(header) = parse_header_fast(line, false)
+    {
+        return Ok(header);
+    }
+    parse_header(line)
+}
+
 #[derive(Clone, Copy)]
-enum Location {
+pub(crate) enum Location {
     File { offset: u64, bytes: usize },
     Memory,
 }
 
-struct Node {
-    parent: Option<String>,
-    kind: Kind,
-    location: Location,
+pub(crate) struct Node {
+    pub(crate) parent: Option<String>,
+    pub(crate) kind: Kind,
+    pub(crate) location: Location,
 }
 
 struct Journal {
@@ -101,7 +303,7 @@ impl Journal {
         let file = self.file.as_file_mut();
         let remaining = file.metadata()?.len().saturating_sub(self.offset);
         file.seek(SeekFrom::Start(self.offset))?;
-        let mut input = BufReader::with_capacity(64 * 1024, file.take(remaining));
+        let mut input = BufReader::with_capacity(256 * 1024, file.take(remaining));
         let mut line = Vec::new();
         loop {
             line.clear();
@@ -110,7 +312,7 @@ impl Journal {
             }
             // Pi skips torn rows, including one made newline-terminated on
             // reopen. Selection still requires every parent of the requested leaf.
-            if let Ok(header) = serde_json::from_slice::<Header>(&line) {
+            if let Ok(header) = parse_line_header(&line) {
                 let kind = header.kind();
                 if let Some(id) = header.id {
                     nodes.insert(
@@ -726,6 +928,15 @@ impl CondenseIndex {
                 self.memory.clear();
                 self.leaf = None;
                 self.directory = Directory::default();
+                if let Some(seed) = mtsx_reader::try_seed_journal(
+                    &next.path,
+                    next.file.as_file_mut(),
+                    len,
+                    &mut self.nodes,
+                ) {
+                    next.offset = seed.offset;
+                    next.end_marker = seed.end_marker;
+                }
             }
             next.tail(&mut self.nodes)?;
             self.journal = Some(next);
