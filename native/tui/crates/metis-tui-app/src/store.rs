@@ -61,6 +61,15 @@ impl ConnectionState {
 pub struct ToastNotification {
     pub level: NotifyLevel,
     pub message: String,
+    pub expires_at: Instant,
+}
+
+fn toast_ttl(level: &NotifyLevel) -> std::time::Duration {
+    match level {
+        NotifyLevel::Error => std::time::Duration::from_secs(8),
+        NotifyLevel::Warning => std::time::Duration::from_secs(6),
+        NotifyLevel::Info | NotifyLevel::Unknown(_) => std::time::Duration::from_secs(4),
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -294,10 +303,28 @@ impl AppStore {
         if self.notifications.len() >= MAX_NOTIFICATIONS {
             self.notifications.pop_front();
         }
+        let expires_at = Instant::now() + toast_ttl(&level);
         self.notifications.push_back(ToastNotification {
             level,
             message: message.into(),
+            expires_at,
         });
+    }
+
+    pub fn notification_remaining(&self, now: Instant) -> Option<std::time::Duration> {
+        let toast = self.notifications.back()?;
+        Some(
+            toast
+                .expires_at
+                .saturating_duration_since(now)
+                .max(std::time::Duration::from_millis(16)),
+        )
+    }
+
+    pub fn expire_notifications(&mut self, now: Instant) -> bool {
+        let before = self.notifications.len();
+        self.notifications.retain(|n| now < n.expires_at);
+        self.notifications.len() != before
     }
 
     fn flush_startup_diagnostics_into_doc(&mut self) {

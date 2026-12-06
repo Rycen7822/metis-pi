@@ -259,10 +259,12 @@ impl AppState {
             .doc
             .has_active_thinking()
             .then_some(Duration::from_millis(250));
+        let now = Instant::now();
         [
             self.store.working_indicator.next_tick_interval(),
             self.store.subagent_widget.next_tick_interval(),
-            self.store.transient_banner_remaining(Instant::now()),
+            self.store.transient_banner_remaining(now),
+            self.store.notification_remaining(now),
             q_tick,
             thinking_tick,
         ]
@@ -290,6 +292,9 @@ impl AppState {
             other_dirty = true;
         }
         if self.store.expire_transient_banner(now) {
+            other_dirty = true;
+        }
+        if self.store.expire_notifications(now) {
             other_dirty = true;
         }
         if self.store.doc.tick_active_thinking(now) {

@@ -521,7 +521,7 @@ pub fn render_fullscreen_frame_into(
         let tok = match toast.level {
             NotifyLevel::Error => ThemeToken::Error,
             NotifyLevel::Warning => ThemeToken::Warning,
-            NotifyLevel::Info | NotifyLevel::Unknown(_) => ThemeToken::Accent,
+            NotifyLevel::Info | NotifyLevel::Unknown(_) => ThemeToken::Dim,
         };
         let style = theme.fg(tok);
         for line in &toast_lines {
@@ -938,7 +938,7 @@ fn wrap_notification_lines(message: &str, max_width: usize, max_rows: usize) -> 
     let mut out = Vec::new();
     for (line_idx, raw_line) in message.lines().enumerate() {
         let trimmed_end = raw_line.trim_end();
-        let prefix = if line_idx == 0 { "● " } else { "  " };
+        let prefix = if line_idx == 0 { "• " } else { "  " };
         if trimmed_end.is_empty() {
             if out.len() < max_rows {
                 out.push(prefix.trim_end().to_string());
@@ -973,7 +973,7 @@ fn wrap_notification_lines(message: &str, max_width: usize, max_rows: usize) -> 
         }
     }
     if out.is_empty() {
-        out.push("●".to_string());
+        out.push("•".to_string());
     }
     out
 }

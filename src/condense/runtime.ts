@@ -118,11 +118,15 @@ function chainGain(counts: TokenComparison): number {
   return Math.min(counts.piBefore - counts.piAfter, counts.proxyDelta);
 }
 
+const isInteractiveUi = (ctx: { mode?: unknown }): boolean => ctx.mode === "tui" || ctx.mode === "native-ui";
+
 /** Let the TUI read cooperatively; publication guards remain synchronous and content-based. */
 async function readProjection(ctx: ExtensionContext, signal = ctx.signal): Promise<NativeProjection> {
   const manager = ctx.sessionManager;
   signal?.throwIfAborted();
-  if (ctx.mode !== "tui") return manager.buildSessionProjection(MESSAGE_SOURCES);
+  if (!isInteractiveUi(ctx) || typeof manager.buildSessionProjectionAsync !== "function") {
+    return manager.buildSessionProjection(MESSAGE_SOURCES);
+  }
   const leaf = manager.getLeafId();
   const projection = await manager.buildSessionProjectionAsync({ ...MESSAGE_SOURCES, signal });
   signal?.throwIfAborted();
@@ -348,7 +352,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     const version = lifecycle;
     try {
       const tokens = await occ.rewrite(ctx, before);
-      if (version === lifecycle && published && ctx.mode === "tui" && tokens !== undefined) reportProjectedUsage(ctx, tokens);
+      if (version === lifecycle && published && isInteractiveUi(ctx) && tokens !== undefined) reportProjectedUsage(ctx, tokens);
     } catch (error) {
       if (version === lifecycle && !isStaleContextError(error)) {
         console.error("pi-condense: could not measure the committed rewrite", error);
@@ -410,7 +414,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
   const notifyPruneActions = (ctx: ExtensionContext, actions: {
     batches?: number; argumentGroups?: number; dedupedCalls?: number; chains?: number; spilledCalls?: number;
   }) => {
-    if (ctx.mode !== "tui") return;
+    if (!isInteractiveUi(ctx)) return;
     const parts = [
       actions.batches ? `pruned ${actions.batches} tool batch${actions.batches === 1 ? "" : "es"}` : "",
       actions.argumentGroups ? `pruned ${actions.argumentGroups} argument group${actions.argumentGroups === 1 ? "" : "s"}` : "",
@@ -418,7 +422,12 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       actions.chains ? `compacted ${actions.chains} chain${actions.chains === 1 ? "" : "s"}` : "",
       actions.spilledCalls ? `pruned ${actions.spilledCalls} tool output${actions.spilledCalls === 1 ? "" : "s"} to recovery stubs` : "",
     ].filter(Boolean);
-    if (parts.length) safeNotify(ctx, `pruner: ${parts.join("; ")}`, "info");
+    if (!parts.length) return;
+    if (ctx.mode === "native-ui") {
+      if (actions.spilledCalls || actions.chains) updatePruneStatus(ctx, parts.join("; "));
+      return;
+    }
+    safeNotify(ctx, `pruner: ${parts.join("; ")}`, "info");
   };
 
   const trimBatchToPendingRange = (batch: CapturedBatch, summarized: ReadonlySet<string>): CapturedBatch | null => {
@@ -792,7 +801,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     };
     // Cached measurements may resolve in microtasks. Give input/timers a real
     // opportunity between candidates, before starting another source read.
-    if (ctx.mode === "tui") await setImmediate(undefined, { signal });
+    if (isInteractiveUi(ctx)) await setImmediate(undefined, { signal });
     // The flush validates this view after planning and synchronously before publication.
     const refs = await archiveBatches([batch], { indexer, appendEntry, ...archiveOptions(ctx.sessionManager),
       assertValid: () => signal.throwIfAborted() });
@@ -868,7 +877,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     };
     const abort = new AbortController();
     const signal = options.signal ? AbortSignal.any([options.signal, abort.signal]) : abort.signal;
-    const yieldToUi = ctx.mode === "tui";
+    const yieldToUi = isInteractiveUi(ctx);
     let sliceStartedAt = performance.now();
     let beforeRewrite = 0;
 
@@ -1275,7 +1284,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       // plus the batch's own calls when the batch was actually indexed.
       const floorSources = records.flatMap((record) => record.deduped);
       const allowPaid = trigger === "manual" || paidPressure(ctx, options.closingMessage);
-      const deferPaid = !options.idle && trigger !== "manual" && ctx.mode === "tui" && !ctx.isIdle();
+      const deferPaid = !options.idle && trigger !== "manual" && isInteractiveUi(ctx) && !ctx.isIdle();
       const waitingForWork = trigger !== "manual" && rewriteBudget.waitingForWork(currentConfig.value.chainCompression);
       const workKind = (record: BatchRecord) => {
         if (record.deduped.length > 0 && record.batch.toolCalls.length === 0) return "deduped";
@@ -1731,7 +1740,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
 
       // Preserve non-TUI notices. In TUI, skips are disclosure, automatic
       // actions are aggregated in finally, and manual commands reply themselves.
-      if (!currentConfig.value.quietOversizedSkips && ctx.mode !== "tui") {
+      if (!currentConfig.value.quietOversizedSkips && !isInteractiveUi(ctx)) {
         const notify = (message: string) => safeNotify(ctx, message, "info");
         for (const message of deferredMessages) notify(`pruner: ${message}; frontier did not advance over them`);
         for (const record of trivialBatches) {
@@ -1909,7 +1918,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     restoreArguments(ctx);
   };
   const warmJsonSizes = async (ctx: ExtensionContext, version: number, projection: NativeProjection) => {
-    if (ctx.mode !== "tui" || !currentConfig.value.enabled) return;
+    if (!isInteractiveUi(ctx) || !currentConfig.value.enabled) return;
     let slice = performance.now();
     try {
       for (const { sourceEntry } of projection.entries) {
@@ -2207,7 +2216,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
         pushedBatch = true;
         const detail = queuedDetail(++pendingCount);
         updatePruneStatus(ctx, detail);
-        if (currentConfig.value.showPruneStatusLine && ctx.mode !== "tui") {
+        if (currentConfig.value.showPruneStatusLine && !isInteractiveUi(ctx)) {
           safeNotify(ctx, `pruner: ${detail()}`, "info");
         }
       }
@@ -2252,7 +2261,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
         ? `${reason} — compacting ${n} pending turn${n === 1 ? "" : "s"}`
         : `${reason} — compacting work recovered after reload`;
       updatePruneStatus(ctx, detail);
-      if (ctx.mode !== "tui") safeNotify(ctx, `pruner: ${detail}`, "info");
+      if (!isInteractiveUi(ctx)) safeNotify(ctx, `pruner: ${detail}`, "info");
       await flushPending(ctx, {
         delivery: "session",
         trigger: n === 0 ? "rearmed" : budgetHit ? "budget" : deltaHit ? "delta" : "frontier-gap",
@@ -2680,7 +2689,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       if (occ.isCapacityWaiting() || deferToNative(ctx)) throw new Error("Chain maintenance waiting for Native compaction");
     };
     maintenanceTask = (async () => {
-      if (ctx.mode === "tui") {
+      if (isInteractiveUi(ctx)) {
         // Background work must not occupy the frame that clears Working. Keep
         // the promise visible to stopMaintenance/OCC even while it is deferred.
         do {
@@ -2712,15 +2721,15 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
         const views = await sharedCandidates(entry, raw, ctx, analysis);
         if (!views.length) { sharedValidations.delete(entry.blockId); continue; }
         const baseline = singleBaseline ??= await sharedRenderBaseline(raw, ctx, sourceView, singles);
-        if (ctx.mode === "tui" && frozenSource) await cooperate();
+        if (isInteractiveUi(ctx) && frozenSource) await cooperate();
         const shape = baseline.shape(views);
         if (sharedValidations.get(entry.blockId)?.shape === shape) continue;
         sharedValidations.delete(entry.blockId);
         const source = frozenSource ?? captureSharedSource(raw);
-        if (ctx.mode === "tui") await cooperate();
+        if (isInteractiveUi(ctx)) await cooperate();
         const after = (await projectContext(raw, ctx.model?.api,
           { ctx, source: sourceView, chainViews: singles.concat(views), probe: true })).messages;
-        if (ctx.mode === "tui") await cooperate();
+        if (isInteractiveUi(ctx)) await cooperate();
         const counts = await tokenEstimator.compare(baseline.messages, after, signal);
         assertValid();
         if (!counts) continue; // A failed measurement is retryable, not a negative verdict.
@@ -2976,7 +2985,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     })();
   });
   pi.on("context", async (event, ctx) => {
-    if (ctx.mode === "tui" && !ctx.isIdle()) stopIdleFlush("retry");
+    if (isInteractiveUi(ctx) && !ctx.isIdle()) stopIdleFlush("retry");
     await nativeCompaction?.done;
     await awaitRecovery();
     let indexFailure: unknown;
@@ -2985,7 +2994,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       catch (error) { indexFailure = error; }
     }
     if (!projectionContext || activeSessionId !== ctx.sessionManager.getSessionId()) return;
-    if (ctx.mode === "tui" && currentConfig.value.enabled) {
+    if (isInteractiveUi(ctx) && currentConfig.value.enabled) {
       // Agent activity is already real, but chained microtasks can starve its
       // first frame. Yield a frame before reading fresh source/protection state.
       const version = lifecycle;
@@ -3008,7 +3017,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     // subsequent request arrives and pressure now admits paid work.
     if (currentConfig.value.enabled && currentConfig.value.pruneOn === "agent-message" && deferredFinal && paidPressure(ctx)) {
       const work = { trigger: "context", closedKeys: deferredFinal.keys } as const;
-      if (ctx.mode === "tui" && !ctx.isIdle()) idleWork ??= work;
+      if (isInteractiveUi(ctx) && !ctx.isIdle()) idleWork ??= work;
       else {
         const flush = await flushPending(ctx, { ...work, delivery: "session", signal: ctx.signal });
         if (flush.ok ? flush.reason !== "partial" : flush.reason === "empty") deferredFinal = undefined;

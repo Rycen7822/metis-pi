@@ -3,11 +3,11 @@
   "target": "x86_64-unknown-linux-musl",
   "source": {
     "root": "native/tui",
-    "baseRevision": "8c2dbd7f5a71d78a149105e96ab5801277d47acb",
-    "baseRef": "semantic-cpu-linux-x64-20261204.2-208-g8c2dbd7f",
+    "baseRevision": "11e7f41eff15f67ef4b79832f8659d1223b92a9d",
+    "baseRef": "semantic-cpu-linux-x64-20261204.2-209-g11e7f41e",
     "modified": true,
     "verification": "Requires a source checkout; installed packages contain binary bytes only.",
-    "sha256": "726298a46b8921ce0e20af8a2231a7a6a82f4b1db82da9b2c4e4b20bb8cdbe06",
+    "sha256": "dd916fc42c7c7cba280ded2e8fc0d33d6d944e9f41a8a99f87893343317bc083",
     "inputs": [
       {
         "path": "native/tui/Cargo.lock",
@@ -71,7 +71,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/app/state.rs",
-        "sha256": "fca376c777646acbae9cce01b21147e79147e686e070f70b4447b4edca552dd1"
+        "sha256": "144816f52d3562bc3fe69ef8d0f91b59221903f7dfe52754d5601711c1b37699"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/appearance_config.rs",
@@ -131,7 +131,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/layout.rs",
-        "sha256": "37e816b2be35a78f122bd223bfc174e31870cd76da62a9b25e7d86165d3003e6"
+        "sha256": "73765f53b3a871bdc8f47bfe1f28c31305b1781a201ced9845c5ea813e3f67f3"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/lib.rs",
@@ -159,7 +159,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/store.rs",
-        "sha256": "f2362843c5feb00d293bd164f991c4596d1ba9e81789cbb104db6a6b7dfa53d2"
+        "sha256": "3a1728ef638540bee228888f199ff5ff929407477b3df36cc98c0dae1af60a61"
       },
       {
         "path": "native/tui/crates/metis-tui-app/tests/app_and_vt100.rs",
@@ -512,7 +512,7 @@
   "assets": [
     {
       "path": "assets/native-tools/tui/linux-x64/metis",
-      "sha256": "98d6429f82e10af0a7d2fad56ec6568a5353aedb7c4b4b615b69b2dbe997c9c2",
+      "sha256": "d04b6d5d023b36260b373dca9674d83340406a5aeb3dd1055342187cf27fd3bd",
       "bytes": 10010496,
       "abi": {
         "machine": "x86-64",
