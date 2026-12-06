@@ -414,3 +414,11 @@ JSON 仅提供凭据，普通字段始终不参与偏好解析；凭据 JSON 中
 provider 缓存用 `/reload` 刷新；独立 MCP 需重启。普通环境变量覆盖继续有效。
 
 需要沿用已有缓存父目录时显式设置 `webAccess.cacheRoot`；不会搬动或删除缓存数据。
+
+## 9. 自定义 Provider、用量仪表盘与上下文透视
+
+| 配置段与字段 | 说明 |
+| --- | --- |
+| `[customProviders].enabled` / `autoSync` | 启用 `/providers` 自定义 Provider 管理及会话启动后台 `models.dev` 目录同步。 |
+| `[usage].enabled` / `rememberView` / `rememberPeriod` / `exportDir` | 启用 `/usage` 用量仪表盘；可选跨会话记忆上次视图与时间窗口，并指定 `[e]` 导出 CSV/JSON 的目录（留空默认系统临时目录）。 |
+| `[contextView].enabled` / `iconStyle` / `mapCols` / `mapRows` | 启用 `/context [usage\|injections]` 上下文透视；`iconStyle` 支持 `Square` / `Circle` / `CC` / `Nerd`（面板内按 `i` 自动保存），网格维度范围 `4..64`。 |

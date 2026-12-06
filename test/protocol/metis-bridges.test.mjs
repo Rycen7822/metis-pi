@@ -2141,3 +2141,71 @@ test("usage extension exposes /usage, opens native UsageBridge, and handles view
 	);
 	await handlers.get("session_shutdown")?.();
 });
+
+test("context-view extension exposes /context, opens native ContextViewBridge, and switches Usage/Injections tabs", async (t) => {
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const tmpAgent = mkdtempSync(path.join(os.tmpdir(), "metis-context-view-bridge-"));
+	process.env.PI_CODING_AGENT_DIR = tmpAgent;
+	t.after(() => {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		rmSync(tmpAgent, { recursive: true, force: true });
+	});
+
+	const harness = await createBridgeHarness(t);
+	const registry = getNativeBridgeRegistry(harness.ui);
+	assert.ok(registry);
+	const { default: contextViewExt } = await import("../../extensions/context-view.ts");
+	const commands = new Map();
+	const handlers = new Map();
+	const pi = {
+		on(event, fn) {
+			const list = handlers.get(event) ?? [];
+			list.push(fn);
+			handlers.set(event, list);
+		},
+		registerCommand(name, cmd) {
+			commands.set(name, cmd);
+		},
+		getAllTools: () => [],
+		getActiveTools: () => [],
+		getCommands: () => [],
+		getSettings: () => ({}),
+	};
+	contextViewExt(pi);
+	assert.deepEqual([...commands.keys()], ["context"]);
+
+	const ctx = {
+		cwd: process.cwd(),
+		mode: "native-ui",
+		hasUI: true,
+		model: { provider: "anthropic", api: "anthropic-messages", id: "claude-opus" },
+		getSystemPrompt: () => "You are Pi.\n<cwd>\n/repo\n</cwd>",
+		getSystemPromptOptions: () => ({}),
+		getContextUsage: () => ({ tokens: 500, contextWindow: 100_000, percent: 0.5 }),
+		sessionManager: {
+			getLeafId: () => "leaf-1",
+			buildSessionProjection: () => ({ messages: [{ role: "user", content: "hello", timestamp: 1 }] }),
+		},
+		isProjectTrusted: () => true,
+		ui: harness.ui,
+	};
+	await commands.get("context")?.handler("", ctx);
+	const openFrame = await harness.nextFrame((f) => f.type === "view.open" && f.payload.kind === "context_view");
+	assert.equal(openFrame.payload.state.tab, "usage");
+	assert.equal(openFrame.payload.state.sourceBadge, "Live projection");
+
+	const toggleRes = await registry.dispatchAction(
+		{ target: "context_view", generation: openFrame.payload.generation, kind: "toggle_tab", payload: {} },
+		new AbortController().signal,
+	);
+	assert.equal(toggleRes.handled, true);
+	const injPatch = await harness.nextFrame((f) => f.type === "view.state_patch" && f.payload.patch?.tab === "injections");
+	assert.ok(injPatch.payload.patch.injections.rows.length >= 2);
+
+	await registry.dispatchAction(
+		{ target: "context_view", generation: openFrame.payload.generation, kind: "close", payload: {} },
+		new AbortController().signal,
+	);
+	for (const fn of handlers.get("session_shutdown") ?? []) await fn();
+});
