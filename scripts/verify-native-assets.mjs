@@ -7,7 +7,10 @@ import { fileHash, hash } from "./lib/native-assets.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 for (const platform of ["linux", "win32"]) {
-  for (const directory of ["assets/native-tools", "assets/native-tools/addon", "assets/native-tools/tui", "src/neural-search/assets"]) {
+  for (const directory of [
+    "assets/native-tools", "assets/native-tools/addon", "assets/native-tools/subagent",
+    "assets/native-tools/tui", "src/neural-search/assets",
+  ]) {
     const path = `${directory}/${platform}-x64-manifest.json`;
     const manifest = JSON.parse(readFileSync(join(root, path), "utf8"));
     assert.equal(hash(JSON.stringify(manifest.source.inputs)), manifest.source.sha256, `${path}: source digest`);
@@ -25,6 +28,7 @@ if (process.arch !== "x64" || !["linux", "win32"].includes(process.platform))
 const builders = [
   ...["native/tools", "native/tui", "src/neural-search/engine"].map(directory => `${directory}/build-${process.platform}-x64.mjs`),
   `native/tools/build-addon-${process.platform}-x64.mjs`,
+  `native/tools/build-subagent-${process.platform}-x64.mjs`,
   "scripts/build-session-recall.mjs",
 ];
 for (const script of builders) {

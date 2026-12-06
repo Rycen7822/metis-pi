@@ -1,8 +1,11 @@
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -77,6 +80,7 @@ impl std::fmt::Display for AgentError {
 
 impl std::error::Error for AgentError {}
 
+#[cfg(unix)]
 pub fn expand_user(path: &Path) -> PathBuf {
     let raw = path.as_os_str().as_bytes();
     if raw == b"~" {
@@ -91,6 +95,23 @@ pub fn expand_user(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+#[cfg(windows)]
+pub fn expand_user(path: &Path) -> PathBuf {
+    if let Some(s) = path.to_str() {
+        if s == "~" {
+            if let Some(home) = home_dir() {
+                return home;
+            }
+        } else if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
+            if let Some(home) = home_dir() {
+                return home.join(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+#[cfg(unix)]
 pub fn home_dir() -> Option<PathBuf> {
     if let Some(home) = std::env::var_os("HOME") {
         if !home.is_empty() {
@@ -107,6 +128,14 @@ pub fn home_dir() -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(windows)]
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
 }
 
 /// Resolve a path like Python's `Path.resolve(strict=False)`: resolve symlinks on the longest
@@ -157,6 +186,7 @@ pub fn resolve_path(path: &Path) -> io::Result<PathBuf> {
     Ok(out)
 }
 
+#[cfg(unix)]
 pub fn private_dir(path: &Path) -> Result<(), AgentError> {
     fs::create_dir_all(path)
         .map_err(|e| AgentError::new("unsafe_path", format!("Cannot create directory {}: {e}", path.display())))?;
@@ -174,19 +204,37 @@ pub fn private_dir(path: &Path) -> Result<(), AgentError> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub fn private_dir(path: &Path) -> Result<(), AgentError> {
+    fs::create_dir_all(path)
+        .map_err(|e| AgentError::new("unsafe_path", format!("Cannot create directory {}: {e}", path.display())))?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| AgentError::new("unsafe_path", format!("Cannot stat directory {}: {e}", path.display())))?;
+    if !meta.file_type().is_dir() || crate::win_os::is_reparse_point(path) {
+        return Err(AgentError::new(
+            "unsafe_path",
+            format!("Not an owned directory: {}", path.display()),
+        ));
+    }
+    Ok(())
+}
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn random_hex_16() -> String {
-    let mut bytes = [0u8; 16];
-    let filled = unsafe {
-        libc::getrandom(
-            bytes.as_mut_ptr() as *mut libc::c_void,
-            bytes.len(),
-            0,
-        )
-    };
-    if filled == bytes.len() as isize {
-        return hex_lower(&bytes);
+    #[cfg(unix)]
+    {
+        let mut bytes = [0u8; 16];
+        let filled = unsafe {
+            libc::getrandom(
+                bytes.as_mut_ptr() as *mut libc::c_void,
+                bytes.len(),
+                0,
+            )
+        };
+        if filled == bytes.len() as isize {
+            return hex_lower(&bytes);
+        }
     }
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -230,10 +278,11 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), AgentError> {
     }
 
     let mut guard = TmpGuard(&tmp, true);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts
         .open(&tmp)
         .map_err(|e| AgentError::new("io_error", format!("Cannot create temp file: {e}")))?;
     file.write_all(data)
@@ -246,21 +295,24 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), AgentError> {
         .map_err(|e| AgentError::new("io_error", format!("Cannot replace {}: {e}", path.display())))?;
     guard.1 = false;
 
-    // fsync parent directory matching common.py:161-163
-    let parent_c = std::ffi::CString::new(parent.as_os_str().as_bytes())
-        .map_err(|_| AgentError::new("unsafe_path", "Parent path contains NUL"))?;
-    let dir_fd = unsafe {
-        libc::open(
-            parent_c.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-        )
-    };
-    if dir_fd >= 0 {
-        let rc = unsafe { libc::fsync(dir_fd) };
-        let err = io::Error::last_os_error();
-        unsafe { libc::close(dir_fd) };
-        if rc != 0 {
-            return Err(AgentError::new("io_error", format!("Cannot fsync directory: {err}")));
+    #[cfg(unix)]
+    {
+        // fsync parent directory matching common.py:161-163
+        let parent_c = std::ffi::CString::new(parent.as_os_str().as_bytes())
+            .map_err(|_| AgentError::new("unsafe_path", "Parent path contains NUL"))?;
+        let dir_fd = unsafe {
+            libc::open(
+                parent_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dir_fd >= 0 {
+            let rc = unsafe { libc::fsync(dir_fd) };
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(dir_fd) };
+            if rc != 0 {
+                return Err(AgentError::new("io_error", format!("Cannot fsync directory: {err}")));
+            }
         }
     }
     Ok(())
@@ -272,6 +324,7 @@ pub fn atomic_json(path: &Path, value: &Value) -> Result<(), AgentError> {
     atomic_write(path, &bytes)
 }
 
+#[cfg(unix)]
 pub fn socket_path(home: &Path) -> Result<PathBuf, AgentError> {
     let runtime_root = match std::env::var_os("XDG_RUNTIME_DIR") {
         Some(val) => PathBuf::from(val),
@@ -286,6 +339,24 @@ pub fn socket_path(home: &Path) -> Result<PathBuf, AgentError> {
     Ok(base.join(format!("{}.sock", &digest[..20])))
 }
 
+#[cfg(windows)]
+pub fn pipe_address(home: &Path) -> Result<String, AgentError> {
+    let resolved = resolve_path(home).unwrap_or_else(|_| home.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(normalized.as_bytes());
+    let digest = hex_lower(&hasher.finalize());
+    Ok(format!(r"\\.\pipe\metis-subagent-{}", &digest[..24]))
+}
+
+#[cfg(unix)]
 pub fn open_lock_file(path: &Path) -> io::Result<OwnedFd> {
     let cpath = std::ffi::CString::new(path.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "lock path contains NUL"))?;
@@ -302,6 +373,12 @@ pub fn open_lock_file(path: &Path) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+#[cfg(windows)]
+pub fn open_lock_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().read(true).write(true).create(true).open(path)
+}
+
+#[cfg(unix)]
 pub fn try_lock(fd: RawFd) -> io::Result<bool> {
     let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
     if rc == 0 {
@@ -314,6 +391,7 @@ pub fn try_lock(fd: RawFd) -> io::Result<bool> {
     Err(err)
 }
 
+#[cfg(unix)]
 pub fn unlock(fd: RawFd) -> io::Result<()> {
     let rc = unsafe { libc::flock(fd, libc::LOCK_UN) };
     if rc == 0 {
@@ -365,6 +443,7 @@ pub fn linux_boot_id() -> Option<String> {
 /// Exact parity with `metis_subagent.common.process_identity(pid)`.
 /// Returns `None` if process does not exist or is zombie (`Z`), `Some("<boot_id>:<starttime>")`
 /// when verifiable, or `Some("unknown")` when unreadable/unparseable.
+#[cfg(unix)]
 pub fn process_identity(pid: i32) -> Option<String> {
     if pid <= 0 {
         return None;
@@ -399,6 +478,11 @@ pub fn process_identity(pid: i32) -> Option<String> {
         Some(boot) => Some(format!("{boot}:{starttime}")),
         None => Some("unknown".to_string()),
     }
+}
+
+#[cfg(windows)]
+pub fn process_identity(pid: i32) -> Option<String> {
+    crate::win_os::process_identity(pid)
 }
 
 /// Exact parity with `metis_subagent.common.live_identity(pid, identity)`.
@@ -497,11 +581,13 @@ pub fn is_truthy(val: Option<&Value>) -> bool {
 }
 
 /// Helper to create a `File` from `OwnedFd` if needed without dropping early.
+#[cfg(unix)]
 #[allow(dead_code)]
 pub fn fd_as_raw(fd: &OwnedFd) -> RawFd {
     fd.as_raw_fd()
 }
 
+#[cfg(unix)]
 #[allow(dead_code)]
 pub fn open_append_log(path: &Path) -> io::Result<File> {
     OpenOptions::new().create(true).append(true).mode(0o600).open(path)

@@ -4,6 +4,8 @@ mod ipc;
 mod pi_host;
 mod process;
 mod schema;
+#[cfg(windows)]
+mod win_os;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

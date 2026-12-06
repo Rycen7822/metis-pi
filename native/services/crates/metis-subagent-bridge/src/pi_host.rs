@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -9,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
+#[cfg(unix)]
 use tokio::io::Interest;
+#[cfg(unix)]
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{Mutex, Notify, oneshot};
 use tokio::task::JoinHandle;
@@ -22,14 +25,17 @@ use crate::schema::{
     validate_question,
 };
 
+#[cfg(unix)]
 struct NonClosingFd(RawFd);
 
+#[cfg(unix)]
 impl AsRawFd for NonClosingFd {
     fn as_raw_fd(&self) -> RawFd {
         self.0
     }
 }
 
+#[cfg(unix)]
 fn get_fd_flags(fd: RawFd) -> io::Result<libc::c_int> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 {
@@ -39,6 +45,7 @@ fn get_fd_flags(fd: RawFd) -> io::Result<libc::c_int> {
     }
 }
 
+#[cfg(unix)]
 fn set_fd_flags(fd: RawFd, flags: libc::c_int) -> io::Result<()> {
     let rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
     if rc < 0 {
@@ -48,11 +55,13 @@ fn set_fd_flags(fd: RawFd, flags: libc::c_int) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 enum OutBackend {
     Async(AsyncFd<NonClosingFd>),
     Sync(RawFd),
 }
 
+#[cfg(unix)]
 pub struct StdioWriter {
     fd: RawFd,
     orig_flags: Option<libc::c_int>,
@@ -62,6 +71,7 @@ pub struct StdioWriter {
     shutdown: Arc<Notify>,
 }
 
+#[cfg(unix)]
 impl StdioWriter {
     pub fn open(fd: RawFd, shutdown: Arc<Notify>) -> io::Result<Self> {
         let orig = get_fd_flags(fd).ok();
@@ -212,6 +222,7 @@ impl StdioWriter {
     }
 }
 
+#[cfg(unix)]
 impl Drop for StdioWriter {
     fn drop(&mut self) {
         if let Some(flags) = self.orig_flags {
@@ -220,11 +231,13 @@ impl Drop for StdioWriter {
     }
 }
 
+#[cfg(unix)]
 enum InBackend {
     Async(AsyncFd<NonClosingFd>),
     Sync(RawFd),
 }
 
+#[cfg(unix)]
 pub struct StdioReader {
     fd: RawFd,
     orig_flags: Option<libc::c_int>,
@@ -233,6 +246,7 @@ pub struct StdioReader {
     eof: bool,
 }
 
+#[cfg(unix)]
 impl StdioReader {
     pub fn open(fd: RawFd) -> io::Result<Self> {
         let orig = get_fd_flags(fd).ok();
@@ -327,10 +341,130 @@ impl StdioReader {
     }
 }
 
+#[cfg(unix)]
 impl Drop for StdioReader {
     fn drop(&mut self) {
         if let Some(flags) = self.orig_flags {
             let _ = set_fd_flags(self.fd, flags);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub struct StdioWriter {
+    lock: Mutex<()>,
+    closed: AtomicBool,
+    shutdown: Arc<Notify>,
+}
+
+#[cfg(windows)]
+impl StdioWriter {
+    pub fn open_stdio(shutdown: Arc<Notify>) -> io::Result<Self> {
+        Ok(Self {
+            lock: Mutex::new(()),
+            closed: AtomicBool::new(false),
+            shutdown,
+        })
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub fn mark_closed(&self) {
+        if !self.closed.swap(true, Ordering::SeqCst) {
+            self.shutdown.notify_waiters();
+        }
+    }
+
+    pub async fn output(&self, value: &Value, timeout: Duration) -> Result<(), RequestError> {
+        let _guard = self.lock.lock().await;
+        if self.is_closed() {
+            return Err(RequestError::OutputClosed);
+        }
+        let mut data = match serde_json::to_vec(value) {
+            Ok(v) => v,
+            Err(_) => {
+                self.mark_closed();
+                return Err(RequestError::OutputClosed);
+            }
+        };
+        data.push(b'\n');
+        if data.len() > MAX_FRAME {
+            self.mark_closed();
+            return Err(RequestError::OutputClosed);
+        }
+        let res = tokio::time::timeout(timeout, tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            let stdout = io::stdout();
+            let mut lock = stdout.lock();
+            lock.write_all(&data)?;
+            lock.flush()
+        }))
+        .await;
+        match res {
+            Ok(Ok(Ok(()))) => Ok(()),
+            _ => {
+                self.mark_closed();
+                Err(RequestError::OutputClosed)
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub struct StdioReader {
+    rx: tokio::sync::mpsc::Receiver<Result<Option<Vec<u8>>, ReadLineError>>,
+}
+
+#[cfg(windows)]
+impl StdioReader {
+    pub fn open_stdio(max_bytes: usize) -> io::Result<Self> {
+        let (tx, rx) = tokio::sync::mpsc::channel(32);
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            let stdin = io::stdin();
+            let mut reader = io::BufReader::with_capacity(64 * 1024, stdin.lock());
+            loop {
+                let mut buf = Vec::new();
+                let res = loop {
+                    let available = match reader.fill_buf() {
+                        Ok(a) => a,
+                        Err(e) => break Err(ReadLineError::Io(e)),
+                    };
+                    if available.is_empty() {
+                        break Ok(if buf.is_empty() { None } else { Some(buf) });
+                    }
+                    if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                        let take = pos + 1;
+                        if buf.len() + take > max_bytes {
+                            reader.consume(take);
+                            break Err(ReadLineError::TooLarge);
+                        }
+                        buf.extend_from_slice(&available[..take]);
+                        reader.consume(take);
+                        break Ok(Some(buf));
+                    }
+                    let len = available.len();
+                    if buf.len() + len > max_bytes {
+                        break Err(ReadLineError::TooLarge);
+                    }
+                    buf.extend_from_slice(available);
+                    reader.consume(len);
+                };
+                let done = matches!(res, Ok(None) | Err(_));
+                if tx.blocking_send(res).is_err() || done {
+                    break;
+                }
+            }
+        });
+        Ok(Self { rx })
+    }
+
+    pub async fn read_line_bounded(&mut self, _max_bytes: usize) -> Result<Option<Vec<u8>>, ReadLineError> {
+        match self.rx.recv().await {
+            Some(item) => item,
+            None => Ok(None),
         }
     }
 }
@@ -755,10 +889,9 @@ async fn dispatch_inner(
 }
 
 fn write_stderr_sanitized(kind: &str) {
+    use std::io::Write;
     let msg = format!("metis subagent bridge: {kind}\n");
-    unsafe {
-        let _ = libc::write(2, msg.as_ptr().cast::<libc::c_void>(), msg.len());
-    }
+    let _ = io::stderr().write_all(msg.as_bytes());
 }
 
 async fn run_dispatch_task(
@@ -837,6 +970,7 @@ async fn run_dispatch_task(
     state.borrow_mut().tasks.remove(&rid);
 }
 
+#[cfg(unix)]
 pub async fn serve_pi_on_fds(cfg: PiHostConfig, stdin_fd: RawFd, stdout_fd: RawFd) -> io::Result<()> {
     // Ignore SIGPIPE so closed stdout pipes return EPIPE and trigger clean pi_uncertain/pi_detach.
     unsafe {
@@ -845,7 +979,24 @@ pub async fn serve_pi_on_fds(cfg: PiHostConfig, stdin_fd: RawFd, stdout_fd: RawF
 
     let shutdown = Arc::new(Notify::new());
     let stdio = Rc::new(StdioWriter::open(stdout_fd, Arc::clone(&shutdown))?);
-    let mut reader = StdioReader::open(stdin_fd)?;
+    let reader = StdioReader::open(stdin_fd)?;
+    serve_pi_loop(cfg, shutdown, stdio, reader).await
+}
+
+#[cfg(windows)]
+pub async fn serve_pi(cfg: PiHostConfig) -> io::Result<()> {
+    let shutdown = Arc::new(Notify::new());
+    let stdio = Rc::new(StdioWriter::open_stdio(Arc::clone(&shutdown))?);
+    let reader = StdioReader::open_stdio(MAX_FRAME)?;
+    serve_pi_loop(cfg, shutdown, stdio, reader).await
+}
+
+async fn serve_pi_loop(
+    cfg: PiHostConfig,
+    shutdown: Arc<Notify>,
+    stdio: Rc<StdioWriter>,
+    mut reader: StdioReader,
+) -> io::Result<()> {
     let cfg = Rc::new(cfg);
     let state = Rc::new(RefCell::new(HostState {
         source: None,
@@ -956,6 +1107,7 @@ pub async fn serve_pi_on_fds(cfg: PiHostConfig, stdin_fd: RawFd, stdout_fd: RawF
     Ok(())
 }
 
+#[cfg(unix)]
 pub async fn serve_pi(cfg: PiHostConfig) -> io::Result<()> {
     serve_pi_on_fds(cfg, 0, 1).await
 }

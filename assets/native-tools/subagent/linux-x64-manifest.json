@@ -1,0 +1,111 @@
+{
+  "schemaVersion": 1,
+  "target": "x86_64-unknown-linux-musl",
+  "source": {
+    "root": "native",
+    "baseRevision": "b0b1f3d01bd4b6e0f9fe5cb48eb4b633f86882ee",
+    "baseRef": "semantic-cpu-linux-x64-20261204.2-184-gb0b1f3d0",
+    "modified": true,
+    "verification": "Requires a source checkout; installed packages contain bridge bytes only.",
+    "sha256": "b742849dc4829748f0f19f454ae87ff57a8a080aeedf5aeaac3ba9d3cac86da6",
+    "inputs": [
+      {
+        "path": "native/services/crates/metis-subagent-bridge/Cargo.lock",
+        "sha256": "0a8f2607ce75316ebaea6509af4823cdeb8314b23e5dde64e421b35261d128e3"
+      },
+      {
+        "path": "native/services/crates/metis-subagent-bridge/Cargo.toml",
+        "sha256": "b721125ff97eac5f77c2d36731b3687845948b156f68397c23859871974d7657"
+      },
+      {
+        "path": "native/services/crates/metis-subagent-bridge/src/config.rs",
+        "sha256": "64201f3615eb51262a00ee2098b7dd3f0dcb762d7b74c81df3648f88b9a62181"
+      },
+      {
+        "path": "native/services/crates/metis-subagent-bridge/src/guard.rs",
+        "sha256": "ec8a6a428d61cf4e5b252139208f0ddb726e0354fb60bc74d31056ebf82279a2"
+      },
+      {
+        "path": "native/services/crates/metis-subagent-bridge/src/ipc.rs",
+        "sha256": "0ed0d22c99937fe7f95e6db7dba14b7d52f2ae6e831fc14fcaad4899d65ba3fc"
+      },
+      {
+        "path": "native/services/crates/metis-subagent-bridge/src/main.rs",
+        "sha256": "607dc9e3b85222345d0140b8740ca5cc3ec21c78fe6b36ba3da9bca7af2e621d"
+      },
+      {
+        "path": "native/services/crates/metis-subagent-bridge/src/pi_host.rs",
+        "sha256": "4ea8dbc19ba48bcdc68a419f2aaf6766e5339a08366654ba9a087672cb03ac10"
+      },
+      {
+        "path": "native/services/crates/metis-subagent-bridge/src/process.rs",
+        "sha256": "05675739dd97a6569225dd299343fd7f4ef62e4f8215b4cb8f45951f4849e30a"
+      },
+      {
+        "path": "native/services/crates/metis-subagent-bridge/src/schema.rs",
+        "sha256": "7613edbc8c33953bfa00c241569d05245e6ace71cc101dc6e0dd6219904932af"
+      },
+      {
+        "path": "native/services/crates/metis-subagent-bridge/src/win_os.rs",
+        "sha256": "ad32b47f4b2fb314bec24c5dce44f03a66b88a5a75213e3490a7ffcb6a9c73e6"
+      },
+      {
+        "path": "native/services/crates/metis-subagent-bridge/tests/bridge_integration.rs",
+        "sha256": "304f85d2f28ca820c56bb9f407175c44ff328eeebe0fe284605b8f6adff54914"
+      },
+      {
+        "path": "native/tools/build-subagent-linux-x64.mjs",
+        "sha256": "29bff0b025bd088a54388b2042dc07c762357f7e7499a3eca4af727cf124c711"
+      },
+      {
+        "path": "native/tools/build-subagent-win32-x64.mjs",
+        "sha256": "38cecdc170a640b013b0bae4a6972555f5ed213f602530671f60e82793b89d98"
+      },
+      {
+        "path": "native/tools/subagent-assets.mjs",
+        "sha256": "03bad5328c77b4d9a6e4bc3a7b7cf9966e81d0ecd9c3ce7fb072a63030e7a5e8"
+      },
+      {
+        "path": "scripts/lib/native-assets.mjs",
+        "sha256": "5a4a865a01a3683dc9dcc13d057f2b4c45b569faf51640cf97f2b9046bdd4d82"
+      }
+    ]
+  },
+  "build": {
+    "commands": [
+      [
+        "cargo",
+        "build",
+        "--manifest-path",
+        "native/services/crates/metis-subagent-bridge/Cargo.toml",
+        "--release",
+        "--locked",
+        "--target",
+        "x86_64-unknown-linux-musl",
+        "--bin",
+        "metis_subagent_bridge"
+      ]
+    ],
+    "rustc": "rustc 1.94.0 (4a4ef493e 2026-03-02)",
+    "cargo": "cargo 1.94.0 (85eff7c80 2026-01-15)",
+    "linker": "/usr/bin/musl-gcc",
+    "rustFlags": [
+      "-C",
+      "target-feature=+crt-static",
+      "-C",
+      "target-cpu=x86-64"
+    ]
+  },
+  "asset": {
+    "path": "assets/native-tools/subagent/linux-x64/metis_subagent_bridge",
+    "sha256": "04058ea7a2f936c30a27f950bd940825f784afc3ac621eb0f209825b81a1f2e4",
+    "bytes": 1090312,
+    "abi": {
+      "format": "elf64-x86-64-static",
+      "libc": "musl",
+      "dynamicLoader": null,
+      "neededLibraries": [],
+      "glibcSymbols": false
+    }
+  }
+}

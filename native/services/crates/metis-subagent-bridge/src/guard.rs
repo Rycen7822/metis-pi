@@ -2,22 +2,36 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
+#[cfg(unix)]
 use crate::process::{
     atomic_json, is_truthy, live_identity, open_lock_file, owner_from_previous_boot,
     process_identity, try_lock,
 };
+#[cfg(windows)]
+use crate::process::{
+    atomic_json, is_truthy, live_identity, open_lock_file, owner_from_previous_boot,
+    process_identity,
+};
 
+#[cfg(unix)]
 static STOP_SIGNAL: AtomicI32 = AtomicI32::new(0);
+#[cfg(unix)]
 static SIG_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
 
+#[cfg(unix)]
 extern "C" fn handle_stop_signal(sig: libc::c_int) {
     STOP_SIGNAL.store(sig, Ordering::SeqCst);
     let fd = SIG_PIPE_WR.load(Ordering::Acquire);
@@ -29,6 +43,7 @@ extern "C" fn handle_stop_signal(sig: libc::c_int) {
     }
 }
 
+#[cfg(unix)]
 extern "C" fn handle_sigchld(_sig: libc::c_int) {
     let fd = SIG_PIPE_WR.load(Ordering::Acquire);
     if fd >= 0 {
@@ -39,6 +54,7 @@ extern "C" fn handle_sigchld(_sig: libc::c_int) {
     }
 }
 
+#[cfg(unix)]
 fn install_signal_handler(sig: libc::c_int, handler: extern "C" fn(libc::c_int)) -> io::Result<()> {
     unsafe {
         let mut sa: libc::sigaction = std::mem::zeroed();
@@ -53,6 +69,7 @@ fn install_signal_handler(sig: libc::c_int, handler: extern "C" fn(libc::c_int))
     Ok(())
 }
 
+#[cfg(unix)]
 fn create_signal_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0 as libc::c_int; 2];
     let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) };
@@ -62,6 +79,7 @@ fn create_signal_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
+#[cfg(unix)]
 fn drain_pipe(fd: RawFd) {
     let mut buf = [0u8; 64];
     loop {
@@ -72,6 +90,7 @@ fn drain_pipe(fd: RawFd) {
     }
 }
 
+#[cfg(unix)]
 fn wait_status_to_exit_code(status: libc::c_int) -> i32 {
     if libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)
@@ -119,6 +138,7 @@ pub fn check_previous(owner_path: &Path) -> Result<(), String> {
 
 /// Reap and stop all direct and adopted orphan children via `/proc/<pid>/task/<pid>/children`.
 /// Must be called on a single-threaded guard process where no other thread calls `waitpid`.
+#[cfg(unix)]
 pub fn stop_children() -> &'static str {
     let my_pid = std::process::id();
     let children_path = format!("/proc/{my_pid}/task/{my_pid}/children");
@@ -224,6 +244,7 @@ fn parse_spec(spec_path: &Path) -> Result<LaunchSpec, String> {
 
 /// Entry point for `metis_subagent_bridge worker-guard <spec_path>`.
 /// Returns `Ok(exit_code)` for normal/signal child completion, or `Err(msg)` which exits 75.
+#[cfg(unix)]
 pub fn run_worker_guard(spec_path: &Path) -> Result<i32, String> {
     let spec = parse_spec(spec_path)?;
     let dir = spec_path
@@ -400,6 +421,85 @@ pub fn run_worker_guard(spec_path: &Path) -> Result<i32, String> {
 
     // Keep session.lock held until after final owner.json write completes.
     drop(lock_fd);
+
+    match (run_result, write_res) {
+        (Ok(code), Ok(())) => Ok(code),
+        (Err(e), _) => Err(e),
+        (Ok(_), Err(e)) => Err(e),
+    }
+}
+
+#[cfg(windows)]
+pub fn run_worker_guard(spec_path: &Path) -> Result<i32, String> {
+    let spec = parse_spec(spec_path)?;
+    let dir = spec_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let lock_file = open_lock_file(&dir.join("session.lock"))
+        .map_err(|e| format!("Cannot open session.lock: {e}"))?;
+    let locked = crate::win_os::try_lock_file(&lock_file)
+        .map_err(|e| format!("Cannot lock session.lock: {e}"))?;
+    if !locked {
+        return Err("Session lease is already owned".to_string());
+    }
+    let job = crate::win_os::JobObject::create_kill_on_close()
+        .map_err(|e| format!("Cannot enable managed child reaping: {e}"))?;
+    let owner_path = dir.join("owner.json");
+    check_previous(&owner_path)?;
+
+    let my_pid = std::process::id() as i32;
+    let mut owner = Map::new();
+    owner.insert("guard_pid".to_string(), json!(my_pid));
+    owner.insert(
+        "guard_identity".to_string(),
+        process_identity(my_pid).map(Value::String).unwrap_or(Value::Null),
+    );
+    owner.insert("generation".to_string(), spec.generation);
+    owner.insert("spawning".to_string(), Value::Bool(true));
+    owner.insert("descendants_cleanup".to_string(), Value::String("pending".to_string()));
+    atomic_json(&owner_path, &Value::Object(owner.clone())).map_err(|e| e.to_string())?;
+
+    let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    for (k, v) in spec.env {
+        env.insert(OsString::from(k), OsString::from(v));
+    }
+    env.insert(OsString::from("PI_AGENTS_MANAGED_CHILD"), OsString::from("1"));
+
+    let run_result: Result<i32, String> = (|| {
+        let mut child = Command::new(&spec.argv[0])
+            .args(&spec.argv[1..])
+            .current_dir(&spec.cwd)
+            .env_clear()
+            .envs(&env)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("Cannot spawn child {}: {e}", spec.argv[0]))?;
+        let child_pid = child.id() as i32;
+        if let Err(e) = job.assign(child.as_raw_handle().cast()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Cannot assign child to job object: {e}"));
+        }
+        owner.insert("pi_pid".to_string(), json!(child_pid));
+        owner.insert(
+            "pi_identity".to_string(),
+            process_identity(child_pid).map(Value::String).unwrap_or(Value::Null),
+        );
+        owner.insert("spawning".to_string(), Value::Bool(false));
+        atomic_json(&owner_path, &Value::Object(owner.clone())).map_err(|e| e.to_string())?;
+        let status = child.wait().map_err(|e| format!("wait failed: {e}"))?;
+        Ok(status.code().unwrap_or(1))
+    })();
+
+    job.terminate(1);
+    drop(job);
+    owner.insert("descendants_cleanup".to_string(), Value::String("verified".to_string()));
+    owner.insert("spawning".to_string(), Value::Bool(false));
+    let write_res = atomic_json(&owner_path, &Value::Object(owner)).map_err(|e| e.to_string());
+    drop(lock_file);
 
     match (run_result, write_res) {
         (Ok(code), Ok(())) => Ok(code),

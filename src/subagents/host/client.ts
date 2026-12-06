@@ -11,7 +11,7 @@ import { getPythonCommand } from "./python.ts";
 function isExecutableFile(path: string): boolean {
   try {
     if (!statSync(path).isFile()) return false;
-    accessSync(path, constants.X_OK);
+    if (process.platform !== "win32") accessSync(path, constants.X_OK);
     return true;
   } catch {
     return false;
@@ -19,13 +19,14 @@ function isExecutableFile(path: string): boolean {
 }
 
 export function resolveSubagentBridgeBin(): string | undefined {
-  if (process.platform !== "linux" || process.arch !== "x64") return undefined;
+  if ((process.platform !== "linux" && process.platform !== "win32") || process.arch !== "x64") return undefined;
   if (process.env.METIS_SUBAGENT_BRIDGE_BIN !== undefined) {
     const override = process.env.METIS_SUBAGENT_BRIDGE_BIN.trim();
     return override && isExecutableFile(override) ? override : undefined;
   }
+  const exe = process.platform === "win32" ? "metis_subagent_bridge.exe" : "metis_subagent_bridge";
   const bundled = fileURLToPath(
-    new URL("../../../assets/native-tools/subagent/linux-x64/metis_subagent_bridge", import.meta.url),
+    new URL(`../../../assets/native-tools/subagent/${process.platform}-x64/${exe}`, import.meta.url),
   );
   return isExecutableFile(bundled) ? bundled : undefined;
 }

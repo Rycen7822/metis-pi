@@ -1,21 +1,33 @@
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixStream;
+#[cfg(windows)]
+use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 use tokio::process::Command;
 
 use crate::config::boot_budget;
+#[cfg(unix)]
 use crate::process::{
     AgentError, MAX_FRAME, PROTOCOL_VERSION, open_lock_file, private_dir, socket_path, try_lock,
     unlock,
+};
+#[cfg(windows)]
+use crate::process::{
+    AgentError, MAX_FRAME, PROTOCOL_VERSION, open_lock_file, pipe_address, private_dir,
 };
 use crate::schema::DELIVERY_OPS;
 
@@ -97,6 +109,12 @@ pub struct DaemonLauncher {
     pub package_dir: Option<PathBuf>,
 }
 
+#[cfg(unix)]
+type IpcStream = UnixStream;
+#[cfg(windows)]
+type IpcStream = NamedPipeClient;
+
+#[cfg(unix)]
 pub fn check_peer_cred(stream: &UnixStream) -> Result<(), AgentError> {
     let cred = stream
         .peer_cred()
@@ -111,8 +129,10 @@ pub fn check_peer_cred(stream: &UnixStream) -> Result<(), AgentError> {
     Ok(())
 }
 
-async fn connect_once(sock: &Path) -> Result<UnixStream, ConnectAttemptError> {
-    match UnixStream::connect(sock).await {
+#[cfg(unix)]
+async fn connect_once(home: &Path) -> Result<IpcStream, ConnectAttemptError> {
+    let sock = socket_path(home).map_err(ConnectAttemptError::Agent)?;
+    match UnixStream::connect(&sock).await {
         Ok(stream) => {
             check_peer_cred(&stream).map_err(ConnectAttemptError::Agent)?;
             Ok(stream)
@@ -127,6 +147,44 @@ async fn connect_once(sock: &Path) -> Result<UnixStream, ConnectAttemptError> {
         }
         Err(e) => Err(ConnectAttemptError::Io(e)),
     }
+}
+
+#[cfg(windows)]
+async fn connect_once(home: &Path) -> Result<IpcStream, ConnectAttemptError> {
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let pipe = pipe_address(home).map_err(ConnectAttemptError::Agent)?;
+    let mut attempts = 0usize;
+    let client = loop {
+        match ClientOptions::new()
+            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
+            .open(&pipe)
+        {
+            Ok(c) => break c,
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 20 => {
+                attempts += 1;
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(ConnectAttemptError::Unavailable);
+            }
+            Err(e) => return Err(ConnectAttemptError::Io(e)),
+        }
+    };
+    let pid = crate::win_os::named_pipe_server_pid(client.as_raw_handle().cast())
+        .map_err(|_| ConnectAttemptError::Agent(AgentError::new("permission_denied", "Cannot identify the IPC peer")))?;
+    let server_sid = crate::win_os::process_sid(pid)
+        .map_err(|_| ConnectAttemptError::Agent(AgentError::new("permission_denied", "Cannot identify the IPC peer")))?;
+    let my_sid = crate::win_os::current_user_sid()
+        .map_err(|_| ConnectAttemptError::Agent(AgentError::new("permission_denied", "Cannot identify the IPC peer")))?;
+    if server_sid != my_sid {
+        return Err(ConnectAttemptError::Agent(AgentError::new(
+            "permission_denied",
+            "IPC peer belongs to another user",
+        )));
+    }
+    Ok(client)
 }
 
 enum ConnectAttemptError {
@@ -146,12 +204,11 @@ fn spawn_daemon(
             "Cannot autostart daemon without --backend-main",
         )
     })?;
-    let log_out = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(log_path)
-        .map_err(RequestError::Io)?;
+    let mut log_opts = OpenOptions::new();
+    log_opts.create(true).append(true);
+    #[cfg(unix)]
+    log_opts.mode(0o600);
+    let log_out = log_opts.open(log_path).map_err(RequestError::Io)?;
     let log_err = log_out.try_clone().map_err(RequestError::Io)?;
 
     let mut cmd = Command::new(&launcher.python);
@@ -167,14 +224,21 @@ fn spawn_daemon(
         .stderr(Stdio::from(log_err))
         .kill_on_drop(false);
 
-    // Equivalent to Python's start_new_session=True.
+    #[cfg(unix)]
     unsafe {
+        // Equivalent to Python's start_new_session=True.
         cmd.pre_exec(|| {
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
             Ok(())
         });
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
 
     cmd.spawn().map_err(RequestError::Io)
@@ -184,9 +248,8 @@ pub async fn connect_daemon(
     home: &Path,
     autostart: bool,
     launcher: &DaemonLauncher,
-) -> Result<UnixStream, RequestError> {
-    let sock = socket_path(home)?;
-    match connect_once(&sock).await {
+) -> Result<IpcStream, RequestError> {
+    match connect_once(home).await {
         Ok(stream) => return Ok(stream),
         Err(ConnectAttemptError::Agent(e)) => return Err(RequestError::Agent(e)),
         Err(ConnectAttemptError::Io(e)) => return Err(RequestError::Io(e)),
@@ -214,15 +277,22 @@ pub async fn connect_daemon(
     let stream = loop {
         if process.is_none() {
             let lock_fd = open_lock_file(&home.join("daemon.lock")).map_err(RequestError::Io)?;
-            if try_lock(lock_fd.as_raw_fd()).map_err(RequestError::Io)? {
+            #[cfg(unix)]
+            let acquired = try_lock(lock_fd.as_raw_fd()).map_err(RequestError::Io)?;
+            #[cfg(windows)]
+            let acquired = crate::win_os::try_lock_file(&lock_fd).map_err(RequestError::Io)?;
+            if acquired {
                 // Probe only: release before spawn so the child acquires its own lease.
+                #[cfg(unix)]
                 let _ = unlock(lock_fd.as_raw_fd());
+                #[cfg(windows)]
+                let _ = crate::win_os::unlock_file(&lock_fd);
                 process = Some(spawn_daemon(home, &log_path, launcher)?);
             }
             drop(lock_fd);
         }
 
-        match connect_once(&sock).await {
+        match connect_once(home).await {
             Ok(s) => break s,
             Err(ConnectAttemptError::Agent(e)) => return Err(RequestError::Agent(e)),
             Err(ConnectAttemptError::Io(e)) => return Err(RequestError::Io(e)),
@@ -233,8 +303,15 @@ pub async fn connect_daemon(
                             let rc = match status.code() {
                                 Some(c) => c,
                                 None => {
-                                    use std::os::unix::process::ExitStatusExt;
-                                    status.signal().map(|s| -s).unwrap_or(-1)
+                                    #[cfg(unix)]
+                                    {
+                                        use std::os::unix::process::ExitStatusExt;
+                                        status.signal().map(|s| -s).unwrap_or(-1)
+                                    }
+                                    #[cfg(not(unix))]
+                                    {
+                                        -1
+                                    }
                                 }
                             };
                             return Err(RequestError::Agent(AgentError::new(
@@ -297,7 +374,7 @@ where
 
     let outcome = tokio::time::timeout(deadline, async {
         let stream = connect_daemon(home, autostart, launcher).await?;
-        let (read_half, mut write_half) = stream.into_split();
+        let (read_half, mut write_half) = tokio::io::split(stream);
         let mut reader = BufReader::with_capacity(64 * 1024, read_half);
 
         write_half.write_all(&wire).await.map_err(RequestError::Io)?;
@@ -393,6 +470,7 @@ mod tests {
         assert!(matches!(read_line_bounded(&mut cursor, 16).await, Err(ReadLineError::TooLarge)));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn check_peer_cred_accepts_same_uid_unix_peer() {
         let (a, _b) = UnixStream::pair().unwrap();

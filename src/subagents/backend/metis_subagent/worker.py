@@ -354,16 +354,18 @@ def guard_environment(child_env):
 
 
 def resolve_subagent_bridge_bin() -> Path | None:
-    if sys.platform != 'linux' or platform.machine().lower() not in ('x86_64', 'amd64'):
+    if sys.platform not in ('linux', 'win32') or platform.machine().lower() not in ('x86_64', 'amd64'):
         return None
     if 'METIS_SUBAGENT_BRIDGE_BIN' in os.environ:
         override = os.environ['METIS_SUBAGENT_BRIDGE_BIN'].strip()
         if not override:
             return None
         candidate = Path(override)
-        return candidate if candidate.is_file() and os.access(candidate, os.X_OK) else None
-    bundled = PACKAGE_DIR / 'assets' / 'native-tools' / 'subagent' / 'linux-x64' / 'metis_subagent_bridge'
-    if bundled.is_file() and os.access(bundled, os.X_OK):
+        return candidate if candidate.is_file() and (IS_WINDOWS or os.access(candidate, os.X_OK)) else None
+    plat_dir = 'win32-x64' if IS_WINDOWS else 'linux-x64'
+    exe = 'metis_subagent_bridge.exe' if IS_WINDOWS else 'metis_subagent_bridge'
+    bundled = PACKAGE_DIR / 'assets' / 'native-tools' / 'subagent' / plat_dir / exe
+    if bundled.is_file() and (IS_WINDOWS or os.access(bundled, os.X_OK)):
         return bundled
     return None
 
