@@ -1,6 +1,7 @@
 mod bg_shell;
 mod btw;
 mod condense;
+mod context_view;
 mod custom_providers;
 mod goal;
 mod mcp;
@@ -17,6 +18,7 @@ pub use btw::{BtwAccess, BtwAction, BtwPanel};
 pub use condense::{
     CondenseField, CondenseFormAction, CondenseFormModal, CondenseOption, CondenseProgressWidget,
 };
+pub use context_view::{ContextViewAction, ContextViewPanel, ContextViewState};
 pub use custom_providers::{
     CpActionSpec, CpDetailField, CpDetailSection, CpFieldEditor, CpItem, CustomProvidersAction,
     CustomProvidersPanel, CustomProvidersState,

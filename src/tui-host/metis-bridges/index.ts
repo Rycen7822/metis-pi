@@ -133,3 +133,9 @@ export {
 	UsageBridge,
 	type UsageBridgeController,
 } from "./usage.ts";
+export {
+	CONTEXT_VIEW_BRIDGE_ID,
+	CONTEXT_VIEW_ID,
+	ContextViewBridge,
+	type ContextViewBridgeController,
+} from "./context-view.ts";

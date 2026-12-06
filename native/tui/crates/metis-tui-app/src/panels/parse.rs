@@ -4,7 +4,7 @@ use metis_tui_protocol::DecisionOpenPayload;
 use metis_tui_render::{CopySpanKind, RowBreakKind, StyledRow, StyledSpan, Theme, ThemeToken};
 use metis_tui_widgets::{
     BgShellSession, BtwAccess, BtwPanel, CondenseFormModal, CondenseProgressWidget,
-    CustomProvidersState, GoalGateView,
+    ContextViewState, CustomProvidersState, GoalGateView,
     GoalJudgeViewer, GoalPopup, GoalSnapshot, GoalStatus, GoalWaitBarrier, JudgeTurnView,
     McpServerItem, McpServerStatus, QuestionData, QuestionMode, QuestionOption, QuestionParams,
     SubagentSummary, SubagentViewer, SubagentViewerTab, UsagePanelState,
@@ -732,6 +732,10 @@ pub(super) fn parse_custom_providers_state(v: &Value, fallback_title: &str) -> C
 }
 
 pub(super) fn parse_usage_state(v: &Value) -> UsagePanelState {
+    serde_json::from_value(v.clone()).unwrap_or_default()
+}
+
+pub(super) fn parse_context_view_state(v: &Value) -> ContextViewState {
     serde_json::from_value(v.clone()).unwrap_or_default()
 }
 

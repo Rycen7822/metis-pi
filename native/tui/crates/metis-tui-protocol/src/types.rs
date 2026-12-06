@@ -109,6 +109,7 @@ open_string_enum!(NativeViewKind {
     Mcp => "mcp",
     CustomProviders => "custom_providers",
     Usage => "usage",
+    ContextView => "context_view",
 });
 
 open_string_enum!(NotifyLevel {

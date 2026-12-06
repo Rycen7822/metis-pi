@@ -773,6 +773,12 @@ impl AppState {
                             self.btw_stream_tail.clear();
                             self.btw_stream_row_count = 0;
                         }
+                        if patch.view_id == "context_view"
+                            && let Some(copy) = patch.patch.get("copyText").and_then(|v| v.as_str())
+                            && !copy.is_empty()
+                        {
+                            cmds.push(AppCommand::CopyToClipboard(copy.to_string()));
+                        }
                         self.modals.patch_overlay(patch, &self.theme);
                     } else if patch.patch.get("sessions").is_some() {
                         panels::apply_bg_shell_state(&mut self.store.bg_shell, &patch.patch);
