@@ -2000,7 +2000,7 @@ var KNOWN_DECISION_KINDS = [
   "questionnaire"
 ];
 var KNOWN_BLOCKED_KINDS = ["permission", "question", "login", "input"];
-var KNOWN_NATIVE_VIEW_KINDS = ["btw", "agents", "goal", "bg_shell", "mcp", "custom_providers"];
+var KNOWN_NATIVE_VIEW_KINDS = ["btw", "agents", "goal", "bg_shell", "mcp", "custom_providers", "usage"];
 var KNOWN_INVALIDATION_REASONS = [
   "compaction",
   "context_edit",

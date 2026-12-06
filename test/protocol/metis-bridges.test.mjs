@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -2071,6 +2071,72 @@ test("custom-providers extension exposes only /providers and opens native Custom
 
 	await registry.dispatchAction(
 		{ target: "custom_providers", generation: openFrame.payload.generation, kind: "close", payload: {} },
+		new AbortController().signal,
+	);
+	await handlers.get("session_shutdown")?.();
+});
+
+test("usage extension exposes /usage, opens native UsageBridge, and handles view/period actions", async (t) => {
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	const tmpAgent = mkdtempSync(path.join(os.tmpdir(), "metis-usage-bridge-"));
+	const sessionsDir = path.join(tmpAgent, "sessions");
+	mkdirSync(sessionsDir, { recursive: true });
+	const nowMs = Date.now();
+	writeFileSync(
+		path.join(sessionsDir, "s1.jsonl"),
+		`${JSON.stringify({ type: "session", id: "s1", cwd: process.cwd() })}\n${JSON.stringify({
+			type: "message",
+			timestamp: nowMs,
+			message: {
+				role: "assistant",
+				provider: "openai",
+				model: "gpt-5",
+				timestamp: nowMs,
+				usage: { input: 1000, output: 200, cacheRead: 0, cacheWrite: 0, cost: { total: 0.5 } },
+			},
+		})}\n`,
+		"utf8",
+	);
+	process.env.PI_CODING_AGENT_DIR = tmpAgent;
+	t.after(() => {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+		rmSync(tmpAgent, { recursive: true, force: true });
+	});
+
+	const harness = await createBridgeHarness(t);
+	const registry = getNativeBridgeRegistry(harness.ui);
+	assert.ok(registry);
+	const { default: usageExt } = await import("../../extensions/usage.ts");
+	const commands = new Map();
+	const handlers = new Map();
+	const pi = {
+		on(event, fn) {
+			handlers.set(event, fn);
+		},
+		registerCommand(name, cmd) {
+			commands.set(name, cmd);
+		},
+	};
+	usageExt(pi);
+	assert.deepEqual([...commands.keys()], ["usage"]);
+
+	const ctx = { cwd: process.cwd(), mode: "native-ui", isProjectTrusted: () => true, ui: harness.ui };
+	await commands.get("usage")?.handler("", ctx);
+	const openFrame = await harness.nextFrame((f) => f.type === "view.open" && f.payload.kind === "usage");
+	const readyPatch = await harness.nextFrame((f) => f.type === "view.state_patch" && f.payload.patch?.status === "ready");
+	assert.equal(readyPatch.payload.patch.view, "graph");
+
+	const res = await registry.dispatchAction(
+		{ target: "usage", generation: openFrame.payload.generation, kind: "set_view", payload: { view: "table" } },
+		new AbortController().signal,
+	);
+	assert.equal(res.handled, true);
+	const tablePatch = await harness.nextFrame((f) => f.type === "view.state_patch" && f.payload.patch?.view === "table");
+	assert.equal(tablePatch.payload.patch.table.rows[0].provider, "openai");
+
+	await registry.dispatchAction(
+		{ target: "usage", generation: openFrame.payload.generation, kind: "close", payload: {} },
 		new AbortController().signal,
 	);
 	await handlers.get("session_shutdown")?.();

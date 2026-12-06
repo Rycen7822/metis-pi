@@ -45,7 +45,7 @@ process.stdout.write("\\n__BUNDLE_PROBE__" + JSON.stringify({ loadedUrls: [...lo
   return JSON.parse(child.stdout.slice(idx + marker.length).trim()) as ProbeOutput<T>;
 }
 
-test("package.json pi.extensionBundle is a physical file covering all 27 extensions with zero heavy eager loads", (t) => {
+test("package.json pi.extensionBundle is a physical file covering all 28 extensions with zero heavy eager loads", (t) => {
   const pkg = JSON.parse(readFileSync(join(rootDir, "package.json"), "utf8")) as {
     pi?: { extensions?: string[]; extensionBundle?: string };
   };
