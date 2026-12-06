@@ -8,7 +8,7 @@ import { existsSync as existsSync4, readdirSync as readdirSync2, realpathSync } 
 import { appendFile, readFile, unlink } from "node:fs/promises";
 import os2 from "node:os";
 import path5 from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // src/skills/tokens.ts
 var SKILL_TRIGGER = "(?:\\/skill:|\uFFE5)";
@@ -3704,7 +3704,7 @@ var NativeHostServer = class {
       });
       return;
     }
-    const resumeMetaAllowed = pending.kind === "resume" && (reply.choiceId === "__scope__:local" || reply.choiceId === "__scope__:all" || reply.choiceId.startsWith("__delete__:") && pending.allowedChoiceIds.has(reply.choiceId.slice("__delete__:".length)));
+    const resumeMetaAllowed = pending.kind === "resume" && (reply.choiceId === "__scope__:local" || reply.choiceId === "__scope__:all" || reply.choiceId.startsWith("__delete__:") && pending.allowedChoiceIds.has(reply.choiceId.slice("__delete__:".length)) || reply.choiceId.startsWith("__session__:") && pending.allowedChoiceIds.has("__prewarm_resume__"));
     if (!pending.allowedChoiceIds.has(reply.choiceId) && !resumeMetaAllowed) {
       pending.resolve({ accepted: false, cancelled: true, timedOut: false, reason: "invalid_choice" });
       return;
@@ -7252,15 +7252,53 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     }
   };
 }
-function createPiNativeHostBootstrap(cliArgs) {
+var extensionsBundlePreloaded = false;
+function preloadExtensionsBundleBestEffort() {
+  if (extensionsBundlePreloaded) return;
+  extensionsBundlePreloaded = true;
+  try {
+    const here = path5.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      path5.resolve(here, "../../extensions-bundle/dist/metis-extensions.mjs"),
+      path5.resolve(here, "../extensions-bundle/dist/metis-extensions.mjs")
+    ];
+    for (const candidate of candidates) {
+      if (existsSync4(candidate)) {
+        void import(pathToFileURL(candidate).href).catch(() => {
+        });
+        return;
+      }
+    }
+  } catch {
+  }
+}
+function createPiNativeHostBootstrap(cliArgs, options) {
   return async (ctx) => {
-    const mod = await loadPiHeadlessModule();
+    const mod = await (options?.preloadedHeadless ?? loadPiHeadlessModule());
     const listLocalSessions = mod.SessionManager ? (cwd, sessionDir, signal) => mod.SessionManager.list(cwd, sessionDir, void 0, signal, { includeMessageText: false }) : void 0;
     const listAllSessions = mod.SessionManager ? (cwd, sessionDir, signal) => mod.SessionManager.listAll ? mod.SessionManager.listAll(sessionDir, void 0, signal, { includeMessageText: false }) : mod.SessionManager.list(cwd, sessionDir, void 0, signal, { includeMessageText: false }) : void 0;
+    let effectivePiArgs = cliArgs.piArgs;
+    if (effectivePiArgs.includes("--prewarm-resume")) {
+      preloadExtensionsBundleBestEffort();
+      const stripped = effectivePiArgs.filter((arg) => arg !== "--prewarm-resume" && arg !== "-r" && arg !== "--resume");
+      const pick = await ctx.requestBootDecision({
+        kind: "resume",
+        cwd: process.cwd(),
+        title: "__metis_prewarm_resume__",
+        options: [{ id: "__prewarm_resume__", label: "Prewarm Resume" }]
+      });
+      if (!pick.accepted || pick.cancelled || !pick.choiceId?.startsWith("__session__:")) {
+        const cancelledErr = new Error("Resume cancelled");
+        cancelledErr.code = "BOOT_CANCELLED";
+        throw cancelledErr;
+      }
+      const selectedPath = pick.choiceId.slice("__session__:".length);
+      effectivePiArgs = [...stripped, "--session", selectedPath];
+    }
     let bootCancelledMessage;
     let result;
     try {
-      result = await mod.bootstrapNativeHostRuntime(cliArgs.piArgs, {
+      result = await mod.bootstrapNativeHostRuntime(effectivePiArgs, {
         cwd: process.cwd(),
         prompter: createBootPrompter(ctx, listLocalSessions, listAllSessions, (msg) => {
           bootCancelledMessage = msg;
@@ -7312,7 +7350,13 @@ function createPiNativeHostBootstrap(cliArgs) {
 }
 async function runNativeHostCli(argv = process.argv.slice(2)) {
   const cliArgs = parseNativeHostArgs(argv);
-  await startNativeHost(cliArgs, createPiNativeHostBootstrap(cliArgs));
+  const preloadedHeadless = loadPiHeadlessModule();
+  preloadedHeadless.catch(() => {
+  });
+  if (cliArgs.piArgs.includes("--prewarm-resume")) {
+    preloadExtensionsBundleBestEffort();
+  }
+  await startNativeHost(cliArgs, createPiNativeHostBootstrap(cliArgs, { preloadedHeadless }));
 }
 function isMainModule(entryArg, moduleUrl) {
   if (!entryArg) return false;

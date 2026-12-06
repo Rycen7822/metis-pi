@@ -32,7 +32,7 @@ pub const ENV_METIS_NODE_V8_ARGS: &str = "METIS_NODE_V8_ARGS";
 pub const ENV_METIS_CONTROLLED_GC: &str = "METIS_CONTROLLED_GC";
 pub const ENV_NODE_COMPILE_CACHE: &str = "NODE_COMPILE_CACHE";
 pub const DEFAULT_NODE_V8_ARGS: &[&str] = &[
-    "--max-semi-space-size=4",
+    "--max-semi-space-size=8",
     "--expose-gc",
 ];
 
@@ -717,7 +717,7 @@ mod tests {
         assert_eq!(
             cfg.command.prefix_args,
             vec![
-                OsString::from("--max-semi-space-size=4"),
+                OsString::from("--max-semi-space-size=8"),
                 OsString::from("--expose-gc"),
                 OsString::from("/opt/metis-tui-host.mjs"),
             ]
@@ -735,7 +735,7 @@ mod tests {
         }
 
         let mut custom_map = std::collections::HashMap::new();
-        custom_map.insert("METIS_NODE_V8_ARGS".into(), "--max-semi-space-size=8".into());
+        custom_map.insert("METIS_NODE_V8_ARGS".into(), "--max-semi-space-size=16".into());
         custom_map.insert("METIS_CONTROLLED_GC".into(), "0".into());
         custom_map.insert("NODE_COMPILE_CACHE".into(), "/custom/cache".into());
         let custom_env = MapEnv(custom_map);
@@ -753,7 +753,7 @@ mod tests {
         assert_eq!(
             custom_cfg.command.prefix_args,
             vec![
-                OsString::from("--max-semi-space-size=8"),
+                OsString::from("--max-semi-space-size=16"),
                 OsString::from("metis-tui-host.mjs"),
             ]
         );

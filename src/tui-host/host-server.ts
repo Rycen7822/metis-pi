@@ -527,7 +527,9 @@ export class NativeHostServer {
 			(reply.choiceId === "__scope__:local" ||
 				reply.choiceId === "__scope__:all" ||
 				(reply.choiceId.startsWith("__delete__:") &&
-					pending.allowedChoiceIds.has(reply.choiceId.slice("__delete__:".length))));
+					pending.allowedChoiceIds.has(reply.choiceId.slice("__delete__:".length))) ||
+				(reply.choiceId.startsWith("__session__:") &&
+					pending.allowedChoiceIds.has("__prewarm_resume__")));
 		if (!pending.allowedChoiceIds.has(reply.choiceId) && !resumeMetaAllowed) {
 			pending.resolve({ accepted: false, cancelled: true, timedOut: false, reason: "invalid_choice" });
 			return;

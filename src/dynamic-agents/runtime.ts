@@ -1,5 +1,5 @@
 import { isMetisConfigTable, metisConfigPath, readMetisConfigSection } from "../configuration/store.ts";
-import { readHistoryEntries } from "../session-history.ts";
+import { readBranchCustomEntries } from "../session-history.ts";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { hasMetisHostSDK } from "../pi-sdk/host.ts";
 import { commandChoices } from "../command-completions.ts";
@@ -61,9 +61,7 @@ export default function dynamicAgents(pi: ExtensionAPI): void {
   const restore = (ctx: ExtensionContext) => {
     sources = new Set(globalPaths(getAgentDir()));
     let latestPersisted: unknown;
-    for (const entry of readHistoryEntries(ctx.sessionManager, "branch", reference => reference.type === "custom"
-      && reference.customType === DYNAMIC_AGENTS_STATE)) {
-      if (entry.type !== "custom" || entry.customType !== DYNAMIC_AGENTS_STATE) continue;
+    for (const entry of readBranchCustomEntries(ctx.sessionManager, DYNAMIC_AGENTS_STATE)) {
       latestPersisted = entry.data;
       const data = entry.data as { sources?: unknown };
       if (Array.isArray(data?.sources))

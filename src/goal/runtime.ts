@@ -16,7 +16,7 @@ import {
 } from "../collaboration.ts";
 import { isOpenAICybersecurityRefusal, type OpenAISafetyMessage } from "../openai-safety.ts";
 import { hasMetisHostSDK } from "../pi-sdk/host.ts";
-import { readHistoryEntries } from "../session-history.ts";
+import { readBranchCustomEntries } from "../session-history.ts";
 import { readGoalConfig, type GoalConfig } from "./config.ts";
 import {
   MAX_NESTED_CALL_METADATA, MAX_RECENT_TURNS, extractEvidenceWindow, hasNonTextContent, isToolResultFailed,
@@ -1038,14 +1038,11 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
 
     function reconstructState(ctx: ExtensionContext): void {
       resetRuntimeState();
-      const customEntries = [
-        ...readHistoryEntries(ctx.sessionManager, "branch", entry => entry.type === "custom", {
-          cacheAdmission: "bypass",
-        }),
-      ];
-      state.restore(customEntries);
-      for (const entry of customEntries) {
-        if (entry.type === "custom" && entry.customType === "goal-user-note" && entry.data && typeof entry.data === "object") {
+      const bypass = { cacheAdmission: "bypass" as const };
+      const sm = ctx.sessionManager;
+      state.restore(readBranchCustomEntries(sm, "goal", bypass));
+      for (const entry of readBranchCustomEntries(sm, "goal-user-note", bypass)) {
+        if (entry.data && typeof entry.data === "object") {
           const d = entry.data as { goalId?: unknown; note?: unknown };
           if (typeof d.goalId === "string" && typeof d.note === "string" && d.note.trim()) {
             const list = goalNotesById.get(d.goalId) ?? [];
@@ -1054,9 +1051,16 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           }
         }
       }
-      planStore.restore(customEntries, state.current?.id);
+      planStore.restore(readBranchCustomEntries(sm, GOAL_PLAN_ENTRY, bypass), state.current?.id);
       judgeStream = state.current
-        ? restoreJudgeStream(customEntries, state.current.id, state.current.revision)
+        ? restoreJudgeStream(
+            [
+              ...readBranchCustomEntries(sm, GOAL_JUDGE_TURN_ENTRY, bypass),
+              ...readBranchCustomEntries(sm, GOAL_JUDGE_FOLD_ENTRY, bypass),
+            ],
+            state.current.id,
+            state.current.revision,
+          )
         : { turns: [], allTurns: [] };
       syncUpdatePlanVisibility();
       if (isNativeUiMode(ctx)) ensureNativeGoalBridge(ctx);

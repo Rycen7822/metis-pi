@@ -8,7 +8,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use metis_tui_protocol::{
-    BinaryBlobKind, Message, NotifyLevel, ResponsePayload, SessionOpPayload, WireEnvelope,
+    BinaryBlobKind, BootReplyPayload, Message, NotifyLevel, ResponsePayload, SessionOpPayload,
+    WireEnvelope,
 };
 use metis_tui_render::{DiffEmitter, DiffOptions};
 use metis_tui_tty::keys::{KeyContext, matches_key};
@@ -39,8 +40,8 @@ use crate::input_bridge::extract_plain_char;
 use crate::ipc::{IpcClient, IpcEndpoint, IpcEvent};
 use crate::local_session::{
     IDX_BUILD_THRESHOLD_BYTES, LocalSessionBootstrap, LocalSessionPlan, LocalSessionReader,
-    SYNC_RESUME_UNCACHED_THRESHOLD_BYTES, build_session_list_response_json,
-    build_wake_passthrough_args, default_index_threads, delete_session_file_local,
+    SYNC_RESUME_UNCACHED_THRESHOLD_BYTES, build_prewarm_resume_args,
+    build_session_list_response_json, build_wake_passthrough_args, default_index_threads, delete_session_file_local,
     direct_session_list_enabled, direct_tree_enabled, has_no_session_flag,
     hibernate_idle_duration, idx_cache_path_for, list_resume_items, local_resume_uncached_bytes,
     read_local_chrome_defaults, resolve_agent_dir_with_args, resolve_effective_custom_session_dir,
@@ -56,6 +57,7 @@ use super::{
 
 const SERVICE_FALLBACK_TIMEOUT: Duration = Duration::from_secs(2);
 const EXIT_DUMP_MAX_LINES: usize = 500;
+const PREWARM_RESUME_TITLE: &str = "__metis_prewarm_resume__";
 
 struct StdinPauseGate {
     paused: AtomicBool,
@@ -297,6 +299,12 @@ fn resolve_search_daemon_endpoint(env: &impl EnvLookup) -> Option<String> {
 
 type WakeJoinHandle = tokio::task::JoinHandle<Result<(BackendSupervisor, IpcClient), BackendError>>;
 
+struct PrewarmBootReq {
+    request_id: String,
+    boot_id: String,
+    canonical_cwd: String,
+}
+
 enum LocalCatalogReply {
     BootLocal(Vec<ResumeSessionItem>),
     BootAll(Vec<ResumeSessionItem>),
@@ -330,6 +338,9 @@ struct TuiRuntime<'a, E: EnvLookup> {
     idx_build_rx: Option<tokio::sync::oneshot::Receiver<PathBuf>>,
     catalog_tx: mpsc::UnboundedSender<LocalCatalogReply>,
     wake_task: Option<WakeJoinHandle>,
+    prewarm_active: bool,
+    prewarm_boot_req: Option<PrewarmBootReq>,
+    prewarm_selected_session: Option<PathBuf>,
     pending_wake_envelopes: VecDeque<WireEnvelope>,
     awaiting_post_wake_history: bool,
     awaiting_leaf_restore_req: Option<String>,
@@ -490,28 +501,21 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         Some(self.last_activity_at + idle_after)
     }
 
-    fn begin_wake(&mut self, show_working_spinner: bool) {
-        if show_working_spinner && self.ipc.is_none() && !self.state.store.working.visible {
-            self.state.store.working = WorkingState {
-                visible: true,
-                message: Some("Waking Pi backend…".to_string()),
-            };
-            self.state.mark_full_dirty();
-            self.tty.pacer_mut().request_immediate(Instant::now());
-        }
+    fn spawn_wake_task(&mut self, wake_args: Vec<OsString>) -> bool {
         if self.ipc.is_some() || self.wake_task.is_some() {
-            return;
+            return false;
         }
         let endpoint = match IpcEndpoint::for_invocation() {
             Ok(ep) => ep,
             Err(err) => {
-                self.state
-                    .store
-                    .push_notification(NotifyLevel::Error, format!("Failed to create host endpoint: {err}"));
-                return;
+                if !self.prewarm_active {
+                    self.state
+                        .store
+                        .push_notification(NotifyLevel::Error, format!("Failed to create host endpoint: {err}"));
+                }
+                return false;
             }
         };
-        let wake_args = build_wake_passthrough_args(&self.passthrough_args, self.known_session_path.as_deref());
         let mut launch_cfg = BackendLaunchConfig::new(
             self.host_cmd.clone(),
             endpoint,
@@ -523,6 +527,68 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         self.wake_task = Some(tokio::spawn(async move {
             BackendSupervisor::spawn_and_connect(launch_cfg).await
         }));
+        true
+    }
+
+    fn begin_prewarm_resume(&mut self) {
+        let args = build_prewarm_resume_args(&self.passthrough_args);
+        self.prewarm_active = true;
+        if !self.spawn_wake_task(args) {
+            self.prewarm_active = false;
+        }
+    }
+
+    fn clear_prewarm_state(&mut self) {
+        self.prewarm_active = false;
+        self.prewarm_boot_req = None;
+        self.prewarm_selected_session = None;
+    }
+
+    fn handle_prewarm_or_host_failure(&mut self, reason: String, diag: String, reset_dormant: bool) {
+        let silent = self.prewarm_active && self.state.modals.boot.is_some();
+        self.clear_prewarm_state();
+        if silent {
+            if reset_dormant {
+                self.state.store.connection = ConnectionState::Dormant { hibernated: false };
+            }
+        } else {
+            self.state.handle_host_disconnected(reason, diag);
+        }
+    }
+
+    fn send_prewarm_session_reply(&mut self, req: PrewarmBootReq, session_path: &std::path::Path) {
+        self.prewarm_active = false;
+        if let Some(ipc) = &self.ipc {
+            let reply = WireEnvelope::control(
+                None,
+                None,
+                Message::BootReply(BootReplyPayload {
+                    request_id: req.request_id,
+                    boot_id: req.boot_id,
+                    canonical_cwd: req.canonical_cwd,
+                    choice_id: Some(format!("__session__:{}", session_path.display())),
+                    cancelled: false,
+                    reason: None,
+                }),
+            );
+            let _ = ipc.try_send_envelope(reply);
+            self.note_activity();
+        }
+    }
+
+    fn begin_wake(&mut self, show_working_spinner: bool) {
+        if show_working_spinner && self.ipc.is_none() && !self.state.store.working.visible {
+            self.state.store.working = WorkingState {
+                visible: true,
+                message: Some("Waking Pi backend…".to_string()),
+            };
+            self.state.mark_full_dirty();
+            self.tty.pacer_mut().request_immediate(Instant::now());
+        }
+        let wake_args = build_wake_passthrough_args(&self.passthrough_args, self.known_session_path.as_deref());
+        if !self.spawn_wake_task(wake_args) {
+            return;
+        }
         self.state.store.connection = ConnectionState::Connecting;
         self.state.mark_full_dirty();
         self.tty.pacer_mut().request_immediate(Instant::now());
@@ -610,12 +676,30 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
     }
 
     fn handle_host_envelope_with_lifecycle(&mut self, env_msg: WireEnvelope) -> io::Result<()> {
+        if self.prewarm_active
+            && let Message::BootDecision(p) = &env_msg.message
+            && p.title == PREWARM_RESUME_TITLE
+        {
+            let req = PrewarmBootReq {
+                request_id: p.request_id.clone(),
+                boot_id: p.boot_id.clone(),
+                canonical_cwd: p.canonical_cwd.clone(),
+            };
+            if let Some(selected) = self.prewarm_selected_session.take() {
+                self.send_prewarm_session_reply(req, &selected);
+            } else {
+                self.prewarm_boot_req = Some(req);
+            }
+            return Ok(());
+        }
+
         let mut trigger_leaf_restore: Option<String> = None;
         let mut is_history_page = false;
         let mut resolved_leaf_restore = false;
 
         match &env_msg.message {
             Message::HostReady(p) => {
+                self.local_reader = None;
                 self.state.store.working = WorkingState::default();
                 let new_sid = p.snapshot.session_id.clone();
                 if self.known_session_id.as_deref() != Some(new_sid.as_str()) {
@@ -900,14 +984,32 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                     let cwd_missing = session_cwd
                         .as_deref()
                         .is_some_and(|c| !c.is_empty() && !std::path::Path::new(c).is_dir());
-                    if !cwd_missing
-                        && let Ok(boot) = LocalSessionReader::open(
-                            session_path.clone(),
-                            &self.passthrough_args,
-                            self.env,
-                        )
-                    {
-                        self.apply_local_session_bootstrap(boot);
+                    let local_opened = !cwd_missing
+                        && LocalSessionReader::open(session_path.clone(), &self.passthrough_args, self.env)
+                            .map(|boot| self.apply_local_session_bootstrap(boot))
+                            .is_ok();
+                    if self.prewarm_active && (self.ipc.is_some() || self.wake_task.is_some()) {
+                        self.known_session_path = Some(session_path.clone());
+                        self.state.store.connection = ConnectionState::Connecting;
+                        if !local_opened {
+                            self.state.store.working = WorkingState {
+                                visible: true,
+                                message: Some("Waking Pi backend…".to_string()),
+                            };
+                        }
+                        if let Some(req) = self.prewarm_boot_req.take()
+                            && self.ipc.is_some()
+                        {
+                            self.send_prewarm_session_reply(req, &session_path);
+                        } else {
+                            self.prewarm_selected_session = Some(session_path);
+                        }
+                        self.state.mark_full_dirty();
+                        self.tty.pacer_mut().request_immediate(Instant::now());
+                        continue;
+                    }
+                    self.clear_prewarm_state();
+                    if local_opened {
                         if self.auto_wake_backend {
                             self.begin_wake(false);
                         }
@@ -1300,6 +1402,9 @@ pub async fn run_tui(
         idx_build_rx,
         catalog_tx,
         wake_task: None,
+        prewarm_active: false,
+        prewarm_boot_req: None,
+        prewarm_selected_session: None,
         pending_wake_envelopes: VecDeque::new(),
         awaiting_post_wake_history: false,
         awaiting_leaf_restore_req: None,
@@ -1317,6 +1422,8 @@ pub async fn run_tui(
 
     if defer_immediate_wake {
         rt.begin_wake(false);
+    } else if is_local_boot_resume && auto_wake_backend {
+        rt.begin_prewarm_resume();
     }
 
     let mut highlight_rx = Some(highlight_rx);
@@ -1410,7 +1517,7 @@ pub async fn run_tui(
                     rt.pending_wake_envelopes.clear();
                     rt.awaiting_post_wake_history = false;
                     rt.awaiting_leaf_restore_req = None;
-                    rt.state.handle_host_disconnected(reason, diag);
+                    rt.handle_prewarm_or_host_failure(reason, diag, true);
                     rt.tty.pacer_mut().request_immediate(Instant::now());
                 }
             },
@@ -1427,23 +1534,27 @@ pub async fn run_tui(
                         if let Err(err) = client.send_control(hello.id.clone(), hello.message).await {
                             let diag = sup.diagnostics_snapshot();
                             rt.pending_wake_envelopes.clear();
-                            rt.state.handle_host_disconnected(format!("hello failed: {err}"), diag);
+                            rt.handle_prewarm_or_host_failure(format!("hello failed: {err}"), diag, false);
                         } else {
                             rt.supervisor = Some(sup);
                             rt.ipc = Some(client);
-                            rt.local_reader = None;
+                            if !rt.prewarm_active {
+                                rt.local_reader = None;
+                            }
                             rt.note_activity();
                         }
                     }
                     Ok(Err(err)) => {
                         rt.pending_wake_envelopes.clear();
-                        rt.state
-                            .handle_host_disconnected(format!("lazy wake failed: {err}"), String::new());
+                        rt.handle_prewarm_or_host_failure(format!("lazy wake failed: {err}"), String::new(), false);
                     }
                     Err(join_err) => {
                         rt.pending_wake_envelopes.clear();
-                        rt.state
-                            .handle_host_disconnected(format!("lazy wake task panicked: {join_err}"), String::new());
+                        rt.handle_prewarm_or_host_failure(
+                            format!("lazy wake task panicked: {join_err}"),
+                            String::new(),
+                            false,
+                        );
                     }
                 }
                 rt.state.mark_full_dirty();

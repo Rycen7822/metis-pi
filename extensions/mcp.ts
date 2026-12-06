@@ -198,7 +198,6 @@ export default function mcp(pi: ExtensionAPI) {
     ready = new Map();
     sync();
     await Promise.allSettled(old.map((server) => server.shutdown()));
-    runtime ??= await load();
     if (epoch !== generation) return;
     config = readMcpConfiguration(agentDir, ctx.cwd, trusted, pi.getMcpServers());
     if (config.errors.length) ctx.ui.notify(config.errors.join("\n"), "warning");
@@ -206,14 +205,25 @@ export default function mcp(pi: ExtensionAPI) {
       sync();
       return;
     }
+    const activeEntries = config.servers.filter(
+      (entry) =>
+        isServerEnabled(entry) &&
+        !(
+          entry.config.exposure === "hidden" &&
+          !Object.values(entry.config.toolExposure ?? {}).some((exposure) => exposure !== "hidden")
+        ),
+    );
+    if (activeEntries.length === 0) {
+      sync();
+      if (isNativeUiMode(ctx)) {
+        void ensureNativeMcpBridge(ctx)?.refresh();
+      }
+      return;
+    }
+    runtime ??= await load();
+    if (epoch !== generation) return;
     const cache = new runtime.CatalogCache(agentDir);
-    for (const entry of config.servers) {
-      if (
-        !isServerEnabled(entry) ||
-        (entry.config.exposure === "hidden" &&
-          !Object.values(entry.config.toolExposure ?? {}).some((exposure) => exposure !== "hidden"))
-      )
-        continue;
+    for (const entry of activeEntries) {
       const server = new runtime.McpServerSession(
         entry,
         ctx.cwd,
@@ -236,27 +246,26 @@ export default function mcp(pi: ExtensionAPI) {
       ready.set(server.entry.name, promise);
       return { server, done };
     });
-    const discover = (async () => {
-      const missing: typeof pending = [];
-      await Promise.all(pending.map(async task => {
-        const restored = await task.server.restore().catch(() => false);
-        if (restored || task.server.closed || epoch !== generation) task.done();
-        else missing.push(task);
-      }));
-      let index = 0;
-      await Promise.all([0, 1].map(async () => {
-        while (index < missing.length && epoch === generation) {
-          const task = missing[index++];
-          if (!task.server.closed) await task.server.discover(true).catch(() => {});
-          task.done();
-        }
-      }));
-      // A reload/shutdown also releases callers waiting for queued servers that never opened.
-      for (const task of missing) task.done();
-    })();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try { await Promise.race([discover, new Promise<void>(resolve => { timer = setTimeout(resolve, 3_000); timer.unref(); })]); }
-    finally { clearTimeout(timer); }
+    const missing: typeof pending = [];
+    await Promise.all(pending.map(async task => {
+      const restored = await task.server.restore().catch(() => false);
+      if (restored || task.server.closed || epoch !== generation) task.done();
+      else missing.push(task);
+    }));
+    if (missing.length > 0 && epoch === generation) {
+      void (async () => {
+        let index = 0;
+        await Promise.all([0, 1].map(async () => {
+          while (index < missing.length && epoch === generation) {
+            const task = missing[index++];
+            if (!task.server.closed) await task.server.discover(true).catch(() => {});
+            task.done();
+          }
+        }));
+        // A reload/shutdown also releases callers waiting for queued servers that never opened.
+        for (const task of missing) task.done();
+      })();
+    }
   }
   pi.on("session_start", (_event, ctx) => reset(ctx));
   pi.on("mcp_servers_change", (_event, ctx) => reset(ctx));

@@ -449,6 +449,18 @@ pub fn build_wake_passthrough_args(
     out
 }
 
+pub fn build_prewarm_resume_args(original: &[OsString]) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(original.len() + 1);
+    for arg in original {
+        if matches!(arg.to_str(), Some("-r" | "--resume" | "-c" | "--continue")) {
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    out.push(OsString::from("--prewarm-resume"));
+    out
+}
+
 fn expand_tilde_path(raw: &str, env: &impl EnvLookup) -> PathBuf {
     let trimmed = raw.trim();
     if trimmed == "~"
@@ -1906,6 +1918,14 @@ mod tests {
                 OsString::from("m1"),
                 OsString::from("--session"),
                 OsString::from("/tmp/chosen.jsonl"),
+            ]
+        );
+        assert_eq!(
+            build_prewarm_resume_args(&[OsString::from("-r"), OsString::from("--model"), OsString::from("m1")]),
+            vec![
+                OsString::from("--model"),
+                OsString::from("m1"),
+                OsString::from("--prewarm-resume"),
             ]
         );
 

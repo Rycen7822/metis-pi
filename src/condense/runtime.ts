@@ -1929,7 +1929,27 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     return { projection, leaf: ctx.sessionManager.getLeafId(),
       source: capture ? { capture, snapshot: capture(projection.messages) } : undefined };
   };
-  const startSession = async (ctx: ExtensionContext) => {
+  const trackRecovery = (task: Promise<void>, version = lifecycle) => {
+    const guarded = task.catch(error => { if (version === lifecycle) throw error; });
+    recoveryTask = guarded;
+    return guarded.finally(() => { if (recoveryTask === guarded) recoveryTask = undefined; });
+  };
+  const isDeferredLargeBoot = (ctx: ExtensionContext): boolean => {
+    if (!ctx.hasUI) return false;
+    const sm = ctx.sessionManager as ExtensionContext["sessionManager"] & {
+      getActiveWindowBranch?: () => { stoppedAtHotTail?: boolean };
+    };
+    return Boolean(sm.getActiveWindowBranch?.().stoppedAtHotTail);
+  };
+  const showPrunerBootWidget = (ctx: ExtensionContext) => {
+    if (!currentConfig.value.showPruneStatusLine) return;
+    ctx.ui.setWidget("pruner-boot", [
+      `pruner loaded — pruning ${currentConfig.value.enabled ? "ON" : "OFF"} | model: ${currentConfig.value.summarizerModel}`,
+    ], { placement: "belowEditor" });
+    bootTimer = setTimeout(clearBoot, 10000);
+    bootTimer.unref?.();
+  };
+  const resetForStart = (ctx: ExtensionContext, clearBootWidget: boolean): number => {
     const version = ++lifecycle;
     stopIdleFlush();
     maintenanceAbort?.abort();
@@ -1940,18 +1960,21 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     lastMaintenanceSource = undefined;
     maintenanceNext = undefined;
     activeFlushAbort?.abort();
-    clearBoot();
+    if (clearBootWidget) clearBoot();
     activeSessionId = undefined; projectionContext = undefined;
     restore(ctx);
-    const config = await loadConfig();
-    if (version !== lifecycle) return;
-    currentConfig.value = config;
-    pricing.start(ctx.modelRegistry.getAll());
+    return version;
+  };
+  const finishSessionRecovery = async (
+    ctx: ExtensionContext,
+    version: number,
+    options: { resetFallback: boolean; showBootAfter: boolean },
+  ) => {
     await recoverBranchIndex(ctx, version);
     groupAttempts.restore(ctx.sessionManager);
     const projection = await readProjection(ctx);
     assertCurrent(version);
-    fallbackController = new FallbackController();
+    if (options.resetFallback) fallbackController = new FallbackController();
     const prepared = await prepareRecoveryProjection(ctx, projection);
     await restoreBranchPending(ctx, projection);
     assertCurrent(version);
@@ -1961,48 +1984,44 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     // not on the first completed answer of a resumed large session.
     await warmJsonSizes(ctx, version, projection);
     if (version !== lifecycle) return;
-    if (currentConfig.value.showPruneStatusLine) {
-      ctx.ui.setWidget("pruner-boot", [
-        `pruner loaded — pruning ${currentConfig.value.enabled ? "ON" : "OFF"} | model: ${currentConfig.value.summarizerModel}`,
-      ], { placement: "belowEditor" });
-      bootTimer = setTimeout(clearBoot, 10000);
-      bootTimer.unref?.();
-    }
+    if (options.showBootAfter) showPrunerBootWidget(ctx);
     await revalidateSharedChains(ctx, version, prepared);
   };
-  const restoreTree = async (ctx: ExtensionContext) => {
-    const version = ++lifecycle;
-    stopIdleFlush();
-    maintenanceAbort?.abort();
-    tokenEstimator.clear();
-    sharedValidations.clear();
-    resetRewriteState();
-    deferredFinal = undefined;
-    lastMaintenanceSource = undefined;
-    maintenanceNext = undefined;
-    activeFlushAbort?.abort();
-    activeSessionId = undefined; projectionContext = undefined;
-    restore(ctx);
-    await recoverBranchIndex(ctx, version);
+  const startSession = async (ctx: ExtensionContext) => {
+    const version = resetForStart(ctx, true);
+    const config = await loadConfig();
+    if (version !== lifecycle) return;
+    currentConfig.value = config;
+    pricing.start(ctx.modelRegistry.getAll());
+    await finishSessionRecovery(ctx, version, { resetFallback: true, showBootAfter: true });
+  };
+  const startSessionDeferred = async (ctx: ExtensionContext) => {
+    const version = resetForStart(ctx, true);
+    const config = await loadConfig();
+    if (version !== lifecycle) return;
+    currentConfig.value = config;
+    pricing.start(ctx.modelRegistry.getAll());
+    statsAccum.reconstructFromSession(ctx);
     groupAttempts.restore(ctx.sessionManager);
-    const projection = await readProjection(ctx);
-    assertCurrent(version);
-    const prepared = await prepareRecoveryProjection(ctx, projection);
-    await restoreBranchPending(ctx, projection);
-    assertCurrent(version);
+    frontier.reconstructFromSession(ctx);
+    fallbackController = new FallbackController();
     activeSessionId = ctx.sessionManager.getSessionId();
     projectionContext = ctx;
-    await warmJsonSizes(ctx, version, projection);
-    if (version !== lifecycle) return;
-    await revalidateSharedChains(ctx, version, prepared);
+    updatePruneStatus(ctx);
+    showPrunerBootWidget(ctx);
+    void trackRecovery(
+      finishSessionRecovery(ctx, version, { resetFallback: true, showBootAfter: false }),
+      version,
+    ).catch(error => {
+      if (version === lifecycle) console.error("pi-condense: background recovery failed", error);
+    });
   };
-
-  const trackRecovery = (task: Promise<void>, version = lifecycle) => {
-    const guarded = task.catch(error => { if (version === lifecycle) throw error; });
-    recoveryTask = guarded;
-    return guarded.finally(() => { if (recoveryTask === guarded) recoveryTask = undefined; });
+  const restoreTree = async (ctx: ExtensionContext) => {
+    const version = resetForStart(ctx, false);
+    await finishSessionRecovery(ctx, version, { resetFallback: false, showBootAfter: false });
   };
-  const start = (ctx: ExtensionContext) => trackRecovery(startSession(ctx));
+  const start = (ctx: ExtensionContext) =>
+    isDeferredLargeBoot(ctx) ? startSessionDeferred(ctx) : trackRecovery(startSession(ctx));
   const tree = (ctx: ExtensionContext) => trackRecovery(restoreTree(ctx));
 
   // Cache is a per-model prefix; these three moments are cold regardless, so

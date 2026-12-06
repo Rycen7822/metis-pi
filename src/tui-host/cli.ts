@@ -5,7 +5,7 @@ import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { appendFile, readFile, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { matchSkillContext } from "../skills/input.ts";
 import { NativeAuthController, type PiAuthRuntimeLike } from "./auth-ops.ts";
 import { ExtensionRenderHost, type ExtensionRunnerLike } from "./ext-render.ts";
@@ -2483,9 +2483,32 @@ export function adaptRuntimeToAdapter(
 	};
 }
 
-export function createPiNativeHostBootstrap(cliArgs: NativeHostCliArgs) {
+let extensionsBundlePreloaded = false;
+
+function preloadExtensionsBundleBestEffort(): void {
+	if (extensionsBundlePreloaded) return;
+	extensionsBundlePreloaded = true;
+	try {
+		const here = path.dirname(fileURLToPath(import.meta.url));
+		const candidates = [
+			path.resolve(here, "../../extensions-bundle/dist/metis-extensions.mjs"),
+			path.resolve(here, "../extensions-bundle/dist/metis-extensions.mjs"),
+		];
+		for (const candidate of candidates) {
+			if (existsSync(candidate)) {
+				void import(pathToFileURL(candidate).href).catch(() => {});
+				return;
+			}
+		}
+	} catch {}
+}
+
+export function createPiNativeHostBootstrap(
+	cliArgs: NativeHostCliArgs,
+	options?: { preloadedHeadless?: Promise<PiHeadlessModule> },
+) {
 	return async (ctx: HostBootstrapContext): Promise<HeadlessSessionAdapter> => {
-		const mod = await loadPiHeadlessModule();
+		const mod = await (options?.preloadedHeadless ?? loadPiHeadlessModule());
 		const listLocalSessions: PiSessionLister | undefined = mod.SessionManager
 			? (cwd, sessionDir, signal) =>
 					mod.SessionManager!.list(cwd, sessionDir, undefined, signal, { includeMessageText: false })
@@ -2496,10 +2519,28 @@ export function createPiNativeHostBootstrap(cliArgs: NativeHostCliArgs) {
 						? mod.SessionManager!.listAll(sessionDir, undefined, signal, { includeMessageText: false })
 						: mod.SessionManager!.list(cwd, sessionDir, undefined, signal, { includeMessageText: false })
 			: undefined;
+		let effectivePiArgs = cliArgs.piArgs;
+		if (effectivePiArgs.includes("--prewarm-resume")) {
+			preloadExtensionsBundleBestEffort();
+			const stripped = effectivePiArgs.filter((arg) => arg !== "--prewarm-resume" && arg !== "-r" && arg !== "--resume");
+			const pick = await ctx.requestBootDecision({
+				kind: "resume",
+				cwd: process.cwd(),
+				title: "__metis_prewarm_resume__",
+				options: [{ id: "__prewarm_resume__", label: "Prewarm Resume" }],
+			});
+			if (!pick.accepted || pick.cancelled || !pick.choiceId?.startsWith("__session__:")) {
+				const cancelledErr = new Error("Resume cancelled") as Error & { code: string };
+				cancelledErr.code = "BOOT_CANCELLED";
+				throw cancelledErr;
+			}
+			const selectedPath = pick.choiceId.slice("__session__:".length);
+			effectivePiArgs = [...stripped, "--session", selectedPath];
+		}
 		let bootCancelledMessage: string | undefined;
 		let result: Awaited<ReturnType<PiHeadlessModule["bootstrapNativeHostRuntime"]>>;
 		try {
-			result = await mod.bootstrapNativeHostRuntime(cliArgs.piArgs, {
+			result = await mod.bootstrapNativeHostRuntime(effectivePiArgs, {
 				cwd: process.cwd(),
 				prompter: createBootPrompter(ctx, listLocalSessions, listAllSessions, (msg) => {
 					bootCancelledMessage = msg;
@@ -2556,7 +2597,12 @@ export function createPiNativeHostBootstrap(cliArgs: NativeHostCliArgs) {
 
 export async function runNativeHostCli(argv: readonly string[] = process.argv.slice(2)): Promise<void> {
 	const cliArgs = parseNativeHostArgs(argv);
-	await startNativeHost(cliArgs, createPiNativeHostBootstrap(cliArgs));
+	const preloadedHeadless = loadPiHeadlessModule();
+	preloadedHeadless.catch(() => {});
+	if (cliArgs.piArgs.includes("--prewarm-resume")) {
+		preloadExtensionsBundleBestEffort();
+	}
+	await startNativeHost(cliArgs, createPiNativeHostBootstrap(cliArgs, { preloadedHeadless }));
 }
 
 function isMainModule(entryArg: string | undefined, moduleUrl: string): boolean {

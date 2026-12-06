@@ -10,7 +10,7 @@ import {
 import { archiveBatches } from "./spill.ts";
 import { shouldDeferToNative } from "./budget.ts";
 import { readHistoryEntries, reverseBranchEntryReferences } from "../session-history.ts";
-import { customEntries } from "./custom-entries.ts";
+import { customEntries, reverseCustomEntries } from "./custom-entries.ts";
 import { createCompactionOutputLimiter } from "./output-limit.ts";
 import { hasUnavailableNestedEvidence, isProtected } from "./protected.ts";
 import { captureBatch, captureUnindexedBatchesFromSession, projectBranchMessages, readMessageBranch } from "./batch-capture.ts";
@@ -459,17 +459,22 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
   function restore(ctx: ExtensionContext) {
     outputLimiter?.release(); outputLimiter = undefined;
     lifecycle++;
-    sessionId = ctx.sessionManager.getSessionId();
-    const last = [...customEntries(ctx.sessionManager, STATE)].at(-1);
+    const sm = ctx.sessionManager as ExtensionContext["sessionManager"] & { hasCustomType?(t: string): boolean };
+    sessionId = sm.getSessionId();
     spentRequests.clear();
-    for (const entry of readHistoryEntries(ctx.sessionManager, "session", reference => reference.type === "custom"
-      && reference.customType === STATE)) {
-      if (entry.type === "custom" && entry.customType === STATE) {
-        const request = (entry.data as MaintenanceState)?.spentRequest;
-        if (typeof request === "string") spentRequests.add(request);
+    if (typeof sm.hasCustomType === "function" && !sm.hasCustomType(STATE)) {
+      state = fresh();
+    } else {
+      const last = reverseCustomEntries(sm, STATE).next().value;
+      for (const entry of readHistoryEntries(sm, "session", reference => reference.type === "custom"
+        && reference.customType === STATE)) {
+        if (entry.type === "custom" && entry.customType === STATE) {
+          const request = (entry.data as MaintenanceState)?.spentRequest;
+          if (typeof request === "string") spentRequests.add(request);
+        }
       }
+      state = last?.type === "custom" ? { ...fresh(), ...last.data as MaintenanceState } : fresh();
     }
-    state = last?.type === "custom" ? { ...fresh(), ...last.data as MaintenanceState } : fresh();
     showStatus(ctx, state.lastOutcome);
     ready = running = cancelled = false;
     boundaryTokens = undefined;
