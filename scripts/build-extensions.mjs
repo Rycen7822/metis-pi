@@ -369,6 +369,79 @@ for (const spec of HOST_SPECIFIERS) {
   }
 }
 
+const INLINE_DYNAMIC_TARGETS = new Set([
+  "src/configuration/store.ts",
+  "src/usage/collector.ts",
+  "src/deferred-action-tool.ts",
+  "src/file-changes/diff.ts",
+  "@earendil-works/pi-coding-agent",
+]);
+
+const IMPORT_CALL_RE = /\bimport\(\s*(["'])([^"']+)\1\s*\)/g;
+const CLASSIC_TUI_FILES = new Set([
+  "src/execution/ui/background-shell.ts",
+  "src/goal/view.ts",
+  "src/btw/view.ts",
+  "src/appearance/transcript/embedded-host.ts",
+  "@earendil-works/pi-tui",
+]);
+
+function bucketForPath(rel) {
+  if (rel === "src/pi-web-access/dist/index.js" || INLINE_DYNAMIC_TARGETS.has(rel)) return undefined;
+  if (rel === "extensions/condense.ts" || rel.startsWith("src/condense/") || rel.startsWith("src/pi-session-recall/")) {
+    return "condense";
+  }
+  if (rel.startsWith("src/mcp/")) return "mcp";
+  if (
+    CLASSIC_TUI_FILES.has(rel) ||
+    rel.startsWith("src/subagents/ui/") ||
+    rel.startsWith("src/ask-user-question/state/") ||
+    (rel.startsWith("src/appearance/") && rel !== "src/appearance/config.ts" && rel !== "src/appearance/transcript/surface.ts")
+  ) {
+    return "classic-tui";
+  }
+  if (rel.startsWith("extensions/") || rel.startsWith("src/")) return "runtime";
+  return undefined;
+}
+
+function isRuntimeImportMatch(src, match, offset) {
+  const before = src.slice(Math.max(0, offset - 20), offset);
+  if (/\btypeof\s+$/.test(before)) return false;
+  const after = src.slice(offset + match.length, offset + match.length + 24);
+  return !/^\s*\.(?!then\b|catch\b|finally\b)[A-Za-z_$]/.test(after);
+}
+
+function resolveImportTarget(full, spec) {
+  return spec.startsWith(".") ? path.relative(root, path.resolve(path.dirname(full), spec)).replaceAll("\\", "/") : spec;
+}
+
+const callerBucketForPath = (rel) => (rel.startsWith("extensions/") && !LAZY_FACADES.has(rel) ? undefined : bucketForPath(rel));
+
+const bucketSets = new Map([["runtime", new Set()], ["condense", new Set()], ["mcp", new Set()], ["classic-tui", new Set()]]);
+for (const rel of lazyTargets) {
+  const b = bucketForPath(rel);
+  if (b) bucketSets.get(b).add(rel);
+}
+for (const full of [...walkSourceFiles(extDir), ...walkSourceFiles(path.join(root, "src"))]) {
+  const rel = path.relative(root, full).replaceAll("\\", "/");
+  if (rel.startsWith("src/pi-web-access/") || rel.startsWith("src/tui-host/") || rel.startsWith("src/extensions-bundle/")) continue;
+  const src = readFileSync(full, "utf8");
+  if (!src.includes("import(")) continue;
+  const callerBucket = callerBucketForPath(rel);
+  for (const m of src.matchAll(IMPORT_CALL_RE)) {
+    if (!isRuntimeImportMatch(src, m[0], m.index)) continue;
+    const targetKey = resolveImportTarget(full, m[2]);
+    const bucket = bucketForPath(targetKey);
+    if (bucket && bucket !== callerBucket) bucketSets.get(bucket).add(targetKey);
+  }
+}
+
+const LAZY_BUCKETS = new Map([...bucketSets].map(([name, set]) => [name, [...set].sort()]));
+const TARGET_TO_BUCKET = new Map();
+for (const [bucket, targets] of LAZY_BUCKETS) {
+  targets.forEach((target, index) => TARGET_TO_BUCKET.set(target, { bucket, exportName: `m${index}` }));
+}
+
 const staticImports = [];
 const bundleEntries = [];
 for (let i = 0; i < extFiles.length; i++) {
@@ -377,9 +450,12 @@ for (let i = 0; i < extFiles.length; i++) {
   const helperName = LAZY_FACADES.get(rel);
   if (helperName) {
     const descJson = JSON.stringify(descriptors[rel]);
-    const modSpec = JSON.stringify(`../../../extensions/${file}`);
+    const info = TARGET_TO_BUCKET.get(rel);
+    const loaderCode = info
+      ? `() => import(${JSON.stringify(`virtual:metis-bucket/${info.bucket}`)}).then((__b) => __b.${info.exportName})`
+      : `() => import(${JSON.stringify(`../../../extensions/${file}`)})`;
     bundleEntries.push(
-      `  { relativePath: ${JSON.stringify(rel)}, factory: ${helperName}(${descJson}, () => import(${modSpec})) },`,
+      `  { relativePath: ${JSON.stringify(rel)}, factory: ${helperName}(${descJson}, ${loaderCode}) },`,
     );
   } else {
     staticImports.push(`import ext_${i} from ${JSON.stringify(`../../../extensions/${file}`)};`);
@@ -451,16 +527,61 @@ const hostBridgePlugin = {
   },
 };
 
+const lazyBucketPlugin = {
+  name: "metis-lazy-buckets",
+  setup(b) {
+    b.onResolve({ filter: /^virtual:metis-bucket\// }, (args) => {
+      const name = args.path.slice("virtual:metis-bucket/".length);
+      return { path: path.join(outDir, `${name}.ts`), namespace: "metis-bucket", pluginData: { name } };
+    });
+    b.onLoad({ filter: /.*/, namespace: "metis-bucket" }, (args) => {
+      const name = args.pluginData.name;
+      const targets = LAZY_BUCKETS.get(name) ?? [];
+      const lines = targets.map((target, index) => {
+        const spec = target.startsWith("@") ? target : `./${target}`;
+        return `export * as m${index} from ${JSON.stringify(spec)};`;
+      });
+      return { contents: lines.join("\n"), loader: "js", resolveDir: root };
+    });
+  },
+};
+
+function rewriteDynamicImports(full, src) {
+  if (!src.includes("import(")) return src;
+  const callerBucket = callerBucketForPath(path.relative(root, full).replaceAll("\\", "/"));
+  const inlineImports = new Map();
+  let inlineCounter = 0;
+  const rewritten = src.replace(IMPORT_CALL_RE, (match, _quote, spec, offset) => {
+    if (!isRuntimeImportMatch(src, match, offset)) return match;
+    const targetKey = resolveImportTarget(full, spec);
+    const targetBucket = bucketForPath(targetKey);
+    if (INLINE_DYNAMIC_TARGETS.has(targetKey) || (targetBucket && callerBucket && targetBucket === callerBucket)) {
+      let alias = inlineImports.get(spec);
+      if (!alias) {
+        alias = `__metis_inline_${inlineCounter++}`;
+        inlineImports.set(spec, alias);
+      }
+      return `Promise.resolve(${alias})`;
+    }
+    const info = TARGET_TO_BUCKET.get(targetKey);
+    return info ? `(import(${JSON.stringify(`virtual:metis-bucket/${info.bucket}`)}).then((__b) => __b.${info.exportName}))` : match;
+  });
+  if (inlineImports.size === 0) return rewritten;
+  const header = [...inlineImports.entries()].map(([spec, alias]) => `import * as ${alias} from ${JSON.stringify(spec)};`).join("\n");
+  return `${header}\n${rewritten}`;
+}
+
 const preserveImportMetaUrlPlugin = {
   name: "preserve-import-meta-url",
   setup(b) {
     b.onLoad({ filter: /\.(?:ts|tsx|mts|mjs|js)$/ }, (args) => {
       const full = path.resolve(args.path);
       if (!full.startsWith(root) || full.startsWith(outDir)) return undefined;
-      let src = readFileSync(full, "utf8");
+      const orig = readFileSync(full, "utf8");
+      let src = rewriteDynamicImports(full, orig);
       const hasMetaUrl = src.includes("import.meta.url");
       const hasTypeofRequire = src.includes('typeof require === "function"');
-      if (!hasMetaUrl && !hasTypeofRequire) return undefined;
+      if (src === orig && !hasMetaUrl && !hasTypeofRequire) return undefined;
       if (hasMetaUrl) {
         const relFromOutDir = path.relative(outDir, full).replaceAll("\\", "/");
         src = src.replaceAll("import.meta.url", `(new URL(${JSON.stringify(relFromOutDir)}, import.meta.url).href)`);
@@ -516,9 +637,9 @@ const result = await build({
   minifyWhitespace: true,
   outdir: outDir,
   outExtension: { ".js": ".mjs" },
-  chunkNames: "chunk-[name]-[hash]",
+  chunkNames: "[name]-[hash]",
   platform: "node",
-  plugins: [virtualEntryPlugin, externalPrebuiltPlugin, hostBridgePlugin, preserveImportMetaUrlPlugin],
+  plugins: [virtualEntryPlugin, lazyBucketPlugin, externalPrebuiltPlugin, hostBridgePlugin, preserveImportMetaUrlPlugin],
   sourcemap: false,
   splitting: true,
   target: "node22.19",
@@ -527,17 +648,17 @@ const result = await build({
 
 const emittedFiles = new Set(Object.keys(result.metafile.outputs).map((file) => path.basename(file)));
 for (const existing of readdirSync(outDir)) {
-  if (/^chunk-.*\.mjs$/.test(existing) && !emittedFiles.has(existing)) {
+  if (existing.endsWith(".mjs") && !emittedFiles.has(existing)) {
     rmSync(path.join(outDir, existing), { force: true });
   }
 }
 
 const entryKey = Object.keys(result.metafile.outputs).find((key) => key.endsWith("metis-extensions.mjs"));
 if (!entryKey) throw new Error("Missing metis-extensions.mjs build output");
-const entryMeta = result.metafile.outputs[entryKey];
 const visitedOutputs = new Set();
 const eagerInputs = new Set();
 const eagerStaticImports = new Set();
+let eagerBytes = 0;
 const queue = [entryKey];
 while (queue.length > 0) {
   const key = queue.shift();
@@ -545,6 +666,7 @@ while (queue.length > 0) {
   visitedOutputs.add(key);
   const meta = result.metafile.outputs[key];
   if (!meta) continue;
+  eagerBytes += meta.bytes;
   for (const inp of Object.keys(meta.inputs)) eagerInputs.add(inp);
   for (const imp of meta.imports) {
     if (imp.kind !== "import-statement") continue;
@@ -575,7 +697,8 @@ if (violations.length > 0) {
 }
 
 const chunkCount = Object.keys(result.metafile.outputs).length - 1;
-const entryKiB = (entryMeta.bytes / 1024).toFixed(1);
+const eagerKiB = (eagerBytes / 1024).toFixed(1);
 console.log(
-  `Built src/extensions-bundle/dist/metis-extensions.mjs (${entryKiB} KiB + ${chunkCount} lazy chunks, 0 pi-tui/heavy eager imports)`,
+  `Built src/extensions-bundle/dist/metis-extensions.mjs ` +
+    `(${visitedOutputs.size} eager files / ${eagerKiB} KiB, ${chunkCount} lazy/shared chunks, 0 pi-tui/heavy eager imports)`,
 );

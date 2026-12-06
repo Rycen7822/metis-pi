@@ -2,10 +2,9 @@ import { getAgentDir, type ExtensionAPI, type ExtensionCommandContext } from "@e
 import { lazyModule } from "../src/lazy-extension.ts";
 import { ensureNativeBridge, isNativeUiMode } from "../src/tui-host/metis-bridges/native-hook.ts";
 import { USAGE_BRIDGE_ID, UsageBridge } from "../src/tui-host/metis-bridges/usage.ts";
-import { readUsageSettings } from "../src/usage/collector.ts";
+import { collectUsageData, readUsageSettings } from "../src/usage/collector.ts";
 
 const loadUsageController = lazyModule(() => import("../src/usage/controller.ts"));
-const loadUsageCollector = lazyModule(() => import("../src/usage/collector.ts"));
 
 export default function usageExtension(pi: ExtensionAPI): void {
   const agentDir = getAgentDir();
@@ -35,10 +34,7 @@ export default function usageExtension(pi: ExtensionAPI): void {
         await openNativePanel(ctx);
         return;
       }
-      const [{ collectUsageData }, { formatUsageTextSummary }] = await Promise.all([
-        loadUsageCollector(),
-        loadUsageController(),
-      ]);
+      const { formatUsageTextSummary } = await loadUsageController();
       const data = await collectUsageData({ agentDir, cwd: ctx.cwd });
       ctx.ui.notify(data ? formatUsageTextSummary(data, "thisWeek") : "Usage scan cancelled.", "info");
     },

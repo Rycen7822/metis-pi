@@ -10,7 +10,6 @@
 // The standalone MCP bin (dist/mcp-cli.js) bundles typebox: it stays a
 // pi-hosted peer for the extension, but the bin must run without Pi installed.
 import { chmodSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 
@@ -53,13 +52,12 @@ const options = {
   logLevel: "info",
 };
 const dist = new URL(`../${options.outdir}/`, import.meta.url);
-const { metafile } = await build({
+await build({
   ...options, plugins: [extensionSources], entryPoints: ["src/pi-web-access/index.ts"], external: externals,
-  splitting: true, chunkNames: "chunk-[hash]", metafile: true,
+  splitting: false,
 });
-const emitted = new Set(Object.keys(metafile.outputs).map(file => basename(file)));
 for (const name of readdirSync(dist)) {
-  if (/^chunk-[A-Z0-9]{8}\.js$/.test(name) && !emitted.has(name)) rmSync(new URL(name, dist));
+  if (/^chunk-[A-Z0-9]{8}\.js$/.test(name)) rmSync(new URL(name, dist));
 }
 await build({
   ...options,
