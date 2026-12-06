@@ -33,6 +33,21 @@ impl TreeFilterMode {
             Self::ActiveBranch => "active-branch",
         }
     }
+
+    pub const fn cycle(self, forward: bool) -> Self {
+        match (self, forward) {
+            (Self::Default, true) => Self::NoTools,
+            (Self::NoTools, true) => Self::UserOnly,
+            (Self::UserOnly, true) => Self::LabeledOnly,
+            (Self::LabeledOnly, true) => Self::All,
+            (Self::All | Self::ActiveBranch, true) => Self::Default,
+            (Self::Default, false) => Self::All,
+            (Self::NoTools, false) => Self::Default,
+            (Self::UserOnly, false) => Self::NoTools,
+            (Self::LabeledOnly, false) => Self::UserOnly,
+            (Self::All | Self::ActiveBranch, false) => Self::LabeledOnly,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,8 +66,16 @@ pub struct TreeNode {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TreeSelectorAction {
-    Navigate { entry_id: String, summarize: bool },
-    SetLabel { entry_id: String, label: Option<String> },
+    Navigate {
+        entry_id: String,
+        summarize: bool,
+        custom_instructions: Option<String>,
+    },
+    SetLabel {
+        entry_id: String,
+        label: Option<String>,
+    },
+    CopyText(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +83,7 @@ enum TreeMode {
     Browse,
     EditLabel { entry_id: String },
     SummarizePrompt { entry_id: String, choice: usize },
+    CustomSummarize { entry_id: String },
 }
 
 #[derive(Debug, Clone)]
@@ -68,9 +92,11 @@ pub struct TreeSelector {
     pub filter: TreeFilterMode,
     pub show_timestamps: bool,
     pub folded: HashSet<String>,
+    pub query: TextField,
     pub selected: usize,
     pub scroll: usize,
     label_input: TextField,
+    custom_prompt_input: TextField,
     mode: TreeMode,
 }
 
@@ -81,9 +107,11 @@ impl TreeSelector {
             filter: TreeFilterMode::Default,
             show_timestamps: false,
             folded: HashSet::new(),
+            query: TextField::single_line(),
             selected: 0,
             scroll: 0,
             label_input: TextField::single_line(),
+            custom_prompt_input: TextField::single_line(),
             mode: TreeMode::Browse,
         }
     }
@@ -114,21 +142,57 @@ impl TreeSelector {
     }
 
     fn matches_filter(&self, node: &TreeNode) -> bool {
-        match self.filter {
+        let passes_mode = match self.filter {
             TreeFilterMode::All => true,
-            TreeFilterMode::Default => node.entry_type != "custom_metadata",
+            TreeFilterMode::Default => !matches!(
+                node.entry_type.as_str(),
+                "custom_metadata"
+                    | "thinking_level_change"
+                    | "model_change"
+                    | "custom"
+                    | "session"
+                    | "label"
+                    | "context_edit"
+            ),
             TreeFilterMode::NoTools => {
-                !matches!(node.role.as_deref(), Some("toolResult" | "tool"))
-                    && node.entry_type != "tool_result"
+                !matches!(
+                    node.entry_type.as_str(),
+                    "custom_metadata"
+                        | "thinking_level_change"
+                        | "model_change"
+                        | "custom"
+                        | "session"
+                        | "label"
+                        | "context_edit"
+                        | "tool_result"
+                ) && !matches!(node.role.as_deref(), Some("toolResult" | "tool"))
             }
             TreeFilterMode::UserOnly => node.role.as_deref() == Some("user"),
             TreeFilterMode::LabeledOnly => node.label.as_deref().is_some_and(|l| !l.is_empty()),
             TreeFilterMode::ActiveBranch => node.is_active_branch,
+        };
+        if !passes_mode {
+            return false;
         }
+        let q = self.query.text().trim();
+        if q.is_empty() {
+            return true;
+        }
+        let mut hay = String::new();
+        if let Some(role) = node.role.as_deref() {
+            hay.push_str(role);
+            hay.push(' ');
+        }
+        if let Some(lbl) = node.label.as_deref() {
+            hay.push_str(lbl);
+            hay.push(' ');
+        }
+        hay.push_str(&node.preview);
+        fuzzy_match(q, &hay).matches
     }
 
     pub fn is_prompting_summarize(&self) -> bool {
-        matches!(self.mode, TreeMode::SummarizePrompt { .. })
+        matches!(self.mode, TreeMode::SummarizePrompt { .. } | TreeMode::CustomSummarize { .. })
     }
 
     pub fn is_editing_label(&self) -> bool {
@@ -136,10 +200,17 @@ impl TreeSelector {
     }
 
     pub fn handle_paste(&mut self, text: &str) -> bool {
-        if matches!(self.mode, TreeMode::EditLabel { .. }) {
-            self.label_input.insert_str_nonempty(text)
-        } else {
-            false
+        match &self.mode {
+            TreeMode::EditLabel { .. } => self.label_input.insert_str_nonempty(text),
+            TreeMode::CustomSummarize { .. } => self.custom_prompt_input.insert_str_nonempty(text),
+            TreeMode::Browse => {
+                let changed = self.query.insert_str_nonempty(text);
+                if changed {
+                    self.selected = 0;
+                }
+                changed
+            }
+            TreeMode::SummarizePrompt { .. } => false,
         }
     }
 
@@ -164,8 +235,25 @@ impl TreeSelector {
                 }
                 return SelectorOutcome::Handled;
             }
+            TreeMode::CustomSummarize { entry_id } => {
+                match self.custom_prompt_input.handle_inline_edit_key(key) {
+                    InlineEditEvent::Cancelled => self.mode = TreeMode::Browse,
+                    InlineEditEvent::Submitted(raw) => {
+                        let target_id = entry_id.clone();
+                        let custom = (!raw.trim().is_empty()).then(|| raw.trim().to_string());
+                        self.mode = TreeMode::Browse;
+                        return SelectorOutcome::Action(TreeSelectorAction::Navigate {
+                            entry_id: target_id,
+                            summarize: true,
+                            custom_instructions: custom,
+                        });
+                    }
+                    InlineEditEvent::Continue => {}
+                }
+                return SelectorOutcome::Handled;
+            }
             TreeMode::SummarizePrompt { entry_id, choice } => {
-                if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+                if (key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c') {
                     self.mode = TreeMode::Browse;
                     return SelectorOutcome::Handled;
                 }
@@ -174,45 +262,69 @@ impl TreeSelector {
                     return SelectorOutcome::Handled;
                 }
                 if key.code == KeyCode::Down || key.code == KeyCode::Right {
-                    *choice = (*choice + 1).min(2);
+                    *choice = (*choice + 1).min(3);
                     return SelectorOutcome::Handled;
                 }
                 if key.code == KeyCode::Enter && key.modifiers.is_empty() {
                     let target_id = entry_id.clone();
                     let picked = *choice;
-                    self.mode = TreeMode::Browse;
-                    return match picked {
-                        0 => SelectorOutcome::Action(TreeSelectorAction::Navigate {
-                            entry_id: target_id,
-                            summarize: true,
-                        }),
-                        1 => SelectorOutcome::Action(TreeSelectorAction::Navigate {
-                            entry_id: target_id,
-                            summarize: false,
-                        }),
-                        _ => SelectorOutcome::Handled,
-                    };
+                    match picked {
+                        0 => {
+                            self.mode = TreeMode::Browse;
+                            return SelectorOutcome::Action(TreeSelectorAction::Navigate {
+                                entry_id: target_id,
+                                summarize: false,
+                                custom_instructions: None,
+                            });
+                        }
+                        1 => {
+                            self.mode = TreeMode::Browse;
+                            return SelectorOutcome::Action(TreeSelectorAction::Navigate {
+                                entry_id: target_id,
+                                summarize: true,
+                                custom_instructions: None,
+                            });
+                        }
+                        2 => {
+                            self.custom_prompt_input.clear();
+                            self.mode = TreeMode::CustomSummarize { entry_id: target_id };
+                            return SelectorOutcome::Handled;
+                        }
+                        _ => {
+                            self.mode = TreeMode::Browse;
+                            return SelectorOutcome::Handled;
+                        }
+                    }
                 }
                 return SelectorOutcome::Handled;
             }
             TreeMode::Browse => {}
         }
 
-        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+        if (key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c') {
+            if !self.query.text().is_empty() {
+                self.query.clear();
+                let vis = self.visible_indices();
+                self.selected = self.selected.min(vis.len().saturating_sub(1));
+                return SelectorOutcome::Handled;
+            }
             return SelectorOutcome::Closed;
         }
+        let toggle_filter = |current: TreeFilterMode, target: TreeFilterMode| {
+            if current == target { TreeFilterMode::Default } else { target }
+        };
         let new_filter = if key.is_ctrl('d') {
             Some(TreeFilterMode::Default)
         } else if key.is_ctrl('t') {
-            Some(TreeFilterMode::NoTools)
+            Some(toggle_filter(self.filter, TreeFilterMode::NoTools))
         } else if key.is_ctrl('u') {
-            Some(TreeFilterMode::UserOnly)
+            Some(toggle_filter(self.filter, TreeFilterMode::UserOnly))
         } else if key.is_ctrl('l') {
-            Some(TreeFilterMode::LabeledOnly)
+            Some(toggle_filter(self.filter, TreeFilterMode::LabeledOnly))
         } else if key.is_ctrl('a') {
-            Some(TreeFilterMode::All)
-        } else if key.is_ctrl('o') {
-            Some(TreeFilterMode::ActiveBranch)
+            Some(toggle_filter(self.filter, TreeFilterMode::All))
+        } else if key.modifiers.ctrl && matches!(key.code, KeyCode::Char('o') | KeyCode::Char('O')) {
+            Some(self.filter.cycle(!key.modifiers.shift))
         } else {
             None
         };
@@ -222,12 +334,20 @@ impl TreeSelector {
             self.selected = self.selected.min(vis.len().saturating_sub(1));
             return SelectorOutcome::Handled;
         }
-        if key.is_shift_char('T') {
+        if key.is_shift_char('T') && self.query.text().is_empty() {
             self.show_timestamps = !self.show_timestamps;
             return SelectorOutcome::Handled;
         }
         let vis = self.visible_indices();
-        if key.is_shift_char('L') {
+        if key.is_ctrl('x') {
+            if let Some(&idx) = vis.get(self.selected) {
+                return SelectorOutcome::Action(TreeSelectorAction::CopyText(
+                    self.nodes[idx].preview.clone(),
+                ));
+            }
+            return SelectorOutcome::Handled;
+        }
+        if key.is_shift_char('L') && self.query.text().is_empty() {
             if let Some(&idx) = vis.get(self.selected) {
                 let node = &self.nodes[idx];
                 self.label_input.set_text(node.label.clone().unwrap_or_default());
@@ -235,30 +355,29 @@ impl TreeSelector {
             }
             return SelectorOutcome::Handled;
         }
+        if (key.modifiers.ctrl || key.modifiers.alt) && key.code == KeyCode::Left {
+            if let Some(&idx) = vis.get(self.selected)
+                && self.nodes[idx].has_children
+            {
+                self.folded.insert(self.nodes[idx].entry_id.clone());
+            }
+            return SelectorOutcome::Handled;
+        }
+        if (key.modifiers.ctrl || key.modifiers.alt) && key.code == KeyCode::Right {
+            if let Some(&idx) = vis.get(self.selected) {
+                self.folded.remove(&self.nodes[idx].entry_id);
+            }
+            return SelectorOutcome::Handled;
+        }
         if key.modifiers.is_empty() {
             match key.code {
-                KeyCode::Left => {
-                    if let Some(&idx) = vis.get(self.selected)
-                        && self.nodes[idx].has_children
-                    {
-                        self.folded.insert(self.nodes[idx].entry_id.clone());
-                    }
+                KeyCode::Left if self.query.text().is_empty() => {
+                    self.selected = self.selected.saturating_sub(10);
                     return SelectorOutcome::Handled;
                 }
-                KeyCode::Right => {
-                    if let Some(&idx) = vis.get(self.selected) {
-                        self.folded.remove(&self.nodes[idx].entry_id);
-                    }
-                    return SelectorOutcome::Handled;
-                }
-                KeyCode::Char(' ') => {
-                    if let Some(&idx) = vis.get(self.selected)
-                        && self.nodes[idx].has_children
-                    {
-                        let id = self.nodes[idx].entry_id.clone();
-                        if !self.folded.remove(&id) {
-                            self.folded.insert(id);
-                        }
+                KeyCode::Right if self.query.text().is_empty() => {
+                    if !vis.is_empty() {
+                        self.selected = (self.selected + 10).min(vis.len() - 1);
                     }
                     return SelectorOutcome::Handled;
                 }
@@ -271,10 +390,19 @@ impl TreeSelector {
                     }
                     return SelectorOutcome::Handled;
                 }
+                KeyCode::Home | KeyCode::End if !self.query.text().is_empty() => {
+                    let _ = self.query.handle_key(key);
+                    return SelectorOutcome::Handled;
+                }
                 _ => {}
             }
         }
         if move_list_selection(key, vis.len(), &mut self.selected, 10) {
+            return SelectorOutcome::Handled;
+        }
+        if self.query.handle_key(key) {
+            let new_vis = self.visible_indices();
+            self.selected = self.selected.min(new_vis.len().saturating_sub(1));
             return SelectorOutcome::Handled;
         }
         SelectorOutcome::Ignored
@@ -293,8 +421,11 @@ impl TreeSelector {
         let sel_bg = theme.color(ThemeToken::SelectedBg);
 
         let vis = self.visible_indices();
+        let search_line = format!("Type to search: {}", self.query.display_text());
+        paint_clipped(buf, inner.x, inner.y, inner.width, &search_line, text_s);
+        let list_top = inner.y.saturating_add(1);
         let footer_h = if matches!(self.mode, TreeMode::Browse) { 1 } else { 2 };
-        let list_h = usize::from(inner.height.saturating_sub(footer_h).max(1));
+        let list_h = usize::from(inner.height.saturating_sub(footer_h + 1).max(1));
         self.scroll = scroll_window(vis.len(), self.selected, list_h, self.scroll);
 
         for dy in 0..list_h {
@@ -303,7 +434,7 @@ impl TreeSelector {
                 break;
             };
             let node = &self.nodes[node_idx];
-            let y = inner.y + dy as u16;
+            let y = list_top + dy as u16;
             let indent = "  ".repeat(node.depth.min(8));
             let branch = if node.depth > 0 { "├─ " } else { "" };
             let fold = if node.has_children {
@@ -342,7 +473,7 @@ impl TreeSelector {
                     inner.x,
                     fy,
                     inner.width,
-                    "Ctrl+D/T/U/L/A/O filter · ←/→ fold · Shift+L label · Shift+T time · Enter jump",
+                    "Ctrl+O cycle · Ctrl+D/T/U/L/A filter · Ctrl+←/→ fold · Ctrl+X copy · Enter jump",
                     dim,
                 );
             }
@@ -356,8 +487,21 @@ impl TreeSelector {
                     accent,
                 );
             }
+            TreeMode::CustomSummarize { .. } => {
+                paint_clipped(
+                    buf,
+                    inner.x,
+                    fy,
+                    inner.width,
+                    &format!(
+                        "Custom instructions: {} (Enter run · Esc cancel)",
+                        self.custom_prompt_input.display_text()
+                    ),
+                    accent,
+                );
+            }
             TreeMode::SummarizePrompt { choice, .. } => {
-                let opts = ["[Summarize branch]", "[Jump without summary]", "[Cancel]"];
+                let opts = ["[No summary]", "[Summarize]", "[Summarize with custom prompt]", "[Cancel]"];
                 let rendered: Vec<String> = opts
                     .iter()
                     .enumerate()
@@ -707,6 +851,10 @@ impl ResumeSelector {
                     session_id: self.sessions[idx].session_id.clone(),
                 });
             }
+            return SelectorOutcome::Handled;
+        }
+        if matches!(key.code, KeyCode::Home | KeyCode::End) && key.modifiers.is_empty() {
+            let _ = self.query.handle_key(key);
             return SelectorOutcome::Handled;
         }
         if move_list_selection(key, vis.len(), &mut self.selected, 10) {

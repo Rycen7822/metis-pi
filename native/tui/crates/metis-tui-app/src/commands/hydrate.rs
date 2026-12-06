@@ -20,6 +20,13 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
     if !response.ok {
         app.store.doc.fail_body_request(&response.request_id);
         app.restore_pending_prompt_on_error(&response.request_id);
+        let is_cancelled = response
+            .error
+            .as_ref()
+            .is_some_and(|e| e.code.eq_ignore_ascii_case("CANCELLED"));
+        if is_cancelled {
+            return Vec::new();
+        }
         let msg = response
             .error
             .map(|e| e.message)
@@ -68,8 +75,9 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
                 && matches!(app.modals.selector, Some(ActiveSelector::Model(_)))
             {
                 let choices = parse_model_choices(&result, app.store.footer_snapshot.model_id.as_deref());
+                let scoped_keys = parse_string_list(&result, &["scopedModels", "scoped_models"]);
                 if !choices.is_empty() {
-                    let mut selector = ModelSelector::new(choices);
+                    let mut selector = ModelSelector::with_scoped_keys(choices, scoped_keys);
                     if let Some(q) = prefill.as_deref() {
                         selector.set_query(q);
                     }
@@ -600,6 +608,20 @@ fn parse_host_settings(v: &Value) -> Vec<SettingItem> {
                 max: i.max(1000),
                 step: 1,
             }
+        } else if let Some(s) = val.as_str() {
+            let mut options: Vec<String> = match k.as_str() {
+                "doubleEscapeAction" => vec!["tree".into(), "fork".into(), "none".into()],
+                "steeringMode" | "followUpMode" => vec!["one-at-a-time".into(), "all".into()],
+                "theme" => vec!["dark".into(), "light".into()],
+                _ => vec![s.to_string()],
+            };
+            let index = if let Some(pos) = options.iter().position(|o| o == s) {
+                pos
+            } else {
+                options.insert(0, s.to_string());
+                0
+            };
+            SettingKind::Choice { options, index }
         } else {
             continue;
         };

@@ -18,7 +18,7 @@ use metis_tui_visual::{CellDimensions, KittyImageCache, PastedImageFile};
 use metis_tui_widgets::{
     FileAutocompleteResult, FooterAction, GitChangeSummary, MouseButton as WidgetMouseButton,
     MouseEvent as WidgetMouseEvent, MouseKind as WidgetMouseKind, QuestionnaireOutcome,
-    ServiceOutcome, SubagentWidgetAction, ThinkingDisplayMode, find_git_root_and_branch,
+    ServiceOutcome, SubagentWidgetAction, find_git_root_and_branch,
 };
 
 use crate::appearance_config::AppearanceConfig;
@@ -317,11 +317,24 @@ impl AppState {
                     let items = res
                         .items
                         .into_iter()
-                        .map(|c| CompletionItem {
-                            value: format!("@{} ", c.relative_path),
-                            label: c.relative_path,
-                            description: (!c.git_status.is_empty()).then_some(c.git_status),
-                            kind: Some("file".to_string()),
+                        .map(|c| {
+                            let is_dir = c.relative_path.ends_with('/');
+                            let label = c
+                                .relative_path
+                                .trim_end_matches('/')
+                                .rsplit('/')
+                                .next()
+                                .unwrap_or(&c.relative_path);
+                            CompletionItem {
+                                value: if is_dir {
+                                    format!("@{}", c.relative_path)
+                                } else {
+                                    format!("@{} ", c.relative_path)
+                                },
+                                label: if is_dir { format!("{label}/") } else { label.to_string() },
+                                description: Some(c.relative_path),
+                                kind: Some(if is_dir { "directory" } else { "file" }.to_string()),
+                            }
                         })
                         .collect();
                     self.composer.apply_completion_result(CompletionResultPayload {
@@ -1135,8 +1148,8 @@ impl AppState {
         }
 
         if self.modals.search.is_some() {
-            if matches_key(seq, "ctrl+shift+f", ctx) {
-                commands::open_search_overlay(self);
+            if matches_key(seq, "ctrl+shift+f", ctx) || matches_key(seq, "ctrl+f", ctx) {
+                self.modals.search = None;
                 return Vec::new();
             }
             if let Some(wk) = tty_seq_to_widget_key(seq, ctx) {
@@ -1155,7 +1168,7 @@ impl AppState {
 
         if matches_key(seq, "ctrl+d", ctx) {
             self.last_esc_at = None;
-            if self.composer.is_empty() && self.store.active_run_id.is_none() {
+            if self.composer.is_empty() {
                 self.should_quit = true;
                 return vec![AppCommand::Quit {
                     exit_dump: self.exit_dump,
@@ -1223,7 +1236,7 @@ impl AppState {
                     }),
                 )];
             }
-            if self.composer.text().starts_with('!') {
+            if self.composer.text().trim_start().starts_with('!') {
                 self.last_esc_at = None;
                 self.composer.clear();
                 return Vec::new();
@@ -1260,17 +1273,22 @@ impl AppState {
         if matches_key(seq, "ctrl+p", ctx) {
             return commands::cycle_model(self, CycleDirection::Forward);
         }
-        if matches_key(seq, "alt+up", ctx)
-            && (!self.store.pending_steering.is_empty() || !self.store.pending_follow_up.is_empty())
-        {
-            let req_id = self.next_req_id("clearq");
-            self.pending_ops.insert(req_id.clone(), PendingControlOp::ClearQueue);
-            return vec![AppCommand::control(
-                Some(req_id),
-                Message::TurnClearQueue(SessionOpPayload {
-                    params: serde_json::json!({}),
-                }),
-            )];
+        if matches_key(seq, "alt+up", ctx) || matches_key(seq, "alt+q", ctx) {
+            if !self.store.pending_steering.is_empty() || !self.store.pending_follow_up.is_empty() {
+                let req_id = self.next_req_id("clearq");
+                self.pending_ops.insert(req_id.clone(), PendingControlOp::ClearQueue);
+                return vec![AppCommand::control(
+                    Some(req_id),
+                    Message::TurnClearQueue(SessionOpPayload {
+                        params: serde_json::json!({}),
+                    }),
+                )];
+            }
+            if matches_key(seq, "alt+up", ctx) || self.store.bg_shell.sessions.is_empty() {
+                self.store
+                    .push_notification(NotifyLevel::Info, "No queued messages to restore");
+                return Vec::new();
+            }
         }
         if matches_key(seq, "shift+tab", ctx) {
             return commands::cycle_thinking_level(self);
@@ -1278,18 +1296,25 @@ impl AppState {
         if matches_key(seq, "ctrl+x", ctx) {
             return commands::copy_selection_or_latest_assistant(self);
         }
-        if matches_key(seq, "ctrl+shift+f", ctx) {
+        if matches_key(seq, "ctrl+shift+f", ctx)
+            || (matches_key(seq, "ctrl+f", ctx) && self.composer.is_empty())
+        {
             commands::open_search_overlay(self);
             return Vec::new();
         }
-        if matches_key(seq, "ctrl+up", ctx) {
+        if matches_key(seq, "ctrl+up", ctx) || matches_key(seq, "ctrl+shift+up", ctx) {
             let view_h = usize::from(self.last_geometry.transcript.height.max(6));
             self.store.doc.jump_to_prompt(-1, view_h);
             return self.sync_viewport_history_cmds(view_h);
         }
-        if matches_key(seq, "ctrl+down", ctx) {
+        if matches_key(seq, "ctrl+down", ctx) || matches_key(seq, "ctrl+shift+down", ctx) {
             let view_h = usize::from(self.last_geometry.transcript.height.max(6));
             self.store.doc.jump_to_prompt(1, view_h);
+            return self.sync_viewport_history_cmds(view_h);
+        }
+        if matches_key(seq, "ctrl+home", ctx) {
+            let view_h = usize::from(self.last_geometry.transcript.height.max(6));
+            self.store.doc.jump_to_ratio(0.0, view_h);
             return self.sync_viewport_history_cmds(view_h);
         }
         if matches_key(seq, "ctrl+o", ctx) {
@@ -1305,13 +1330,22 @@ impl AppState {
             };
         }
         if matches_key(seq, "ctrl+t", ctx) {
-            let label = match self.store.cycle_thinking_mode() {
-                ThinkingDisplayMode::Hidden => "Thinking hidden",
-                ThinkingDisplayMode::Peek => "Thinking peek (last lines)",
-                ThinkingDisplayMode::Expanded => "Thinking expanded",
-            };
-            self.store.push_notification(NotifyLevel::Info, label);
-            return Vec::new();
+            let expanded = self.store.toggle_thinking_visible();
+            self.store.push_notification(
+                NotifyLevel::Info,
+                if expanded { "Thinking blocks: shown" } else { "Thinking blocks: hidden" },
+            );
+            let mut cmds = Vec::new();
+            if self.store.connection.is_ready() {
+                let req_id = self.next_req_id("setthink");
+                cmds.push(AppCommand::control(
+                    Some(req_id),
+                    Message::SettingsUpdate(metis_tui_protocol::SettingsUpdatePayload {
+                        patch: serde_json::json!({ "hideThinkingBlock": !expanded }),
+                    }),
+                ));
+            }
+            return cmds;
         }
         if matches_key(seq, "ctrl+v", ctx) || matches_key(seq, "alt+v", ctx) {
             return vec![AppCommand::PasteFromClipboard];
@@ -1387,7 +1421,8 @@ impl AppState {
                 }
                 return Vec::new();
             }
-            if matches_key(seq, "enter", ctx) {
+            if matches_key(seq, "enter", ctx) || matches_key(seq, "alt+enter", ctx) {
+                let is_follow_up = matches_key(seq, "alt+enter", ctx);
                 let submits_command = self
                     .composer
                     .autocomplete
@@ -1398,7 +1433,10 @@ impl AppState {
                                 .is_some_and(|item| item.kind.as_deref() == Some("command"))
                     });
                 self.composer.accept_completion();
-                if !submits_command {
+                if !submits_command && !is_follow_up {
+                    return Vec::new();
+                }
+                if is_follow_up && !submits_command {
                     return Vec::new();
                 }
             }
@@ -2008,16 +2046,23 @@ impl AppState {
 
     fn handle_composer_key(&mut self, seq: &str, ctx: KeyContext) -> Vec<AppCommand> {
         if matches_key(seq, "tab", ctx) && self.composer.autocomplete.is_none() && !self.composer.is_empty() {
-            return self.maybe_completion_query_cmd();
+            let cmds = self.maybe_completion_query_cmd();
+            if !cmds.is_empty() || self.composer.autocomplete.is_some() {
+                return cmds;
+            }
+            if let Some(q) = self.composer.detect_tab_path_completion_query(self.store.session_epoch)
+                && self.store.connection.is_ready()
+            {
+                let req_id = self.next_req_id("comp");
+                return vec![AppCommand::control(Some(req_id), Message::CompletionQuery(q))];
+            }
+            return Vec::new();
         }
-        if matches_key(seq, "alt+enter", ctx) && self.store.active_run_id.is_some() {
+        if matches_key(seq, "alt+enter", ctx) || matches_key(seq, "ctrl+q", ctx) {
             let text = self.composer.expand_text();
-            return self.submit_composer_text(text, true);
+            return self.submit_composer_text(text, self.store.active_run_id.is_some());
         }
-        if matches_key(seq, "shift+enter", ctx)
-            || matches_key(seq, "alt+enter", ctx)
-            || matches_key(seq, "ctrl+j", ctx)
-        {
+        if matches_key(seq, "shift+enter", ctx) || matches_key(seq, "ctrl+j", ctx) {
             self.composer.insert_newline();
             return Vec::new();
         }
@@ -2026,6 +2071,18 @@ impl AppState {
                 EnterOutcome::InsertedNewline => return Vec::new(),
                 EnterOutcome::Submit(text) => return self.submit_composer_text(text, false),
             }
+        }
+        if matches_key(seq, "ctrl+b", ctx) {
+            self.composer.move_left();
+            return Vec::new();
+        }
+        if matches_key(seq, "ctrl+f", ctx) {
+            self.composer.move_right();
+            return Vec::new();
+        }
+        if matches_key(seq, "alt+delete", ctx) {
+            self.composer.kill_word_forward();
+            return self.maybe_completion_query_cmd();
         }
 
         if matches_key(seq, "backspace", ctx) {
@@ -2122,10 +2179,10 @@ impl AppState {
             );
             return Vec::new();
         }
-        let is_streaming_message = self.store.active_run_id.is_some() && !text.trim_start().starts_with('/');
-        let req_id = self.next_req_id(if follow_up {
+        let is_streaming = self.store.active_run_id.is_some();
+        let req_id = self.next_req_id(if follow_up && is_streaming {
             "followup"
-        } else if is_streaming_message {
+        } else if is_streaming {
             "steer"
         } else {
             "turn"
@@ -2135,9 +2192,9 @@ impl AppState {
             images: attached_refs,
             expand_templates: None,
         };
-        let msg = if follow_up && self.store.active_run_id.is_some() {
+        let msg = if follow_up && is_streaming {
             Message::TurnFollowUp(payload)
-        } else if is_streaming_message {
+        } else if is_streaming {
             Message::TurnSteer(payload)
         } else {
             Message::TurnPrompt(payload)

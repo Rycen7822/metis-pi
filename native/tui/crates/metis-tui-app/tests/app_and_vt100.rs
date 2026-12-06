@@ -837,7 +837,11 @@ fn codex_footer_working_shimmer_zero_idle_and_native_search_fallback() {
     assert!(fb_none.is_none());
     assert_eq!(
         app.composer.autocomplete.as_ref().unwrap().items[0].label,
-        "src/main.rs"
+        "main.rs"
+    );
+    assert_eq!(
+        app.composer.autocomplete.as_ref().unwrap().items[0].description.as_deref(),
+        Some("src/main.rs")
     );
 
     let _ = app.handle_key_sequence("a", ctx, t0);
@@ -5112,4 +5116,85 @@ fn parity_startup_diagnostics_scroll_in_transcript_and_jump_to_latest_pill() {
     assert!(!app.store.doc.follow_tail());
     let _ = app.handle_key_sequence("\x1b[8^", ctx, now);
     assert!(app.store.doc.follow_tail(), "Ctrl+End must jump to latest message");
+}
+
+#[test]
+fn parity_batch1_leaks_ctrl_f_ctrl_t_alt_enter_and_wrapped_mentions() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let now = Instant::now();
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(10),
+        Message::Status(metis_tui_protocol::StatusPayload {
+            key: "codex-summary".into(),
+            text: Some("Interrupted after 1s".into()),
+        }),
+    ));
+    assert!(
+        !app.store.statuses.iter().any(|(k, _)| k == "codex-summary"),
+        "codex-summary must not leak into footer statuses"
+    );
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(11),
+        Message::Response(ResponsePayload {
+            request_id: "slist-cancel".into(),
+            ok: false,
+            result: None,
+            error: Some(metis_tui_protocol::ProtocolError {
+                code: "CANCELLED".into(),
+                message: "resume_closed".into(),
+                retryable: false,
+                details: None,
+            }),
+        }),
+    ));
+    assert!(
+        !app.store.notifications.iter().any(|n| n.message.contains("resume_closed")),
+        "CANCELLED op responses must not leak raw cancel reasons into toast dock"
+    );
+
+    let _ = app.handle_key_sequence("\x06", ctx, now);
+    assert!(app.modals.search.is_some(), "Ctrl+F on empty composer must open search");
+    let _ = app.handle_key_sequence("\x06", ctx, now);
+    assert!(app.modals.search.is_none(), "second Ctrl+F must toggle search closed");
+
+    let ctrl_t_cmds = app.handle_key_sequence("\x14", ctx, now);
+    assert_eq!(app.store.thinking_mode, metis_tui_widgets::ThinkingDisplayMode::Expanded);
+    assert!(
+        ctrl_t_cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SendEnvelope(e) if matches!(&e.message, Message::SettingsUpdate(_))
+        )),
+        "Ctrl+T must persist hideThinkingBlock via SettingsUpdate"
+    );
+    let _ = app.handle_key_sequence("\x14", ctx, now);
+    assert_eq!(app.store.thinking_mode, metis_tui_widgets::ThinkingDisplayMode::Hidden);
+
+    app.composer.set_text(" !ls".into());
+    let _ = app.handle_key_sequence("\x1b", ctx, now);
+    assert!(app.composer.is_empty(), "Esc must clear leading-space ! bash command");
+
+    app.composer.set_text("hello idle".into());
+    let alt_enter_cmds = app.handle_key_sequence("\x1b\r", ctx, now);
+    assert!(
+        alt_enter_cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SendEnvelope(e) if matches!(&e.message, Message::TurnPrompt(p) if p.text == "hello idle")
+        )),
+        "Alt+Enter when idle must submit prompt instead of inserting newline"
+    );
+
+    app.composer.set_text("check (@src/ma".into());
+    let q = app.composer.detect_completion_query(1).expect("wrapped @ mention");
+    assert_eq!(q.trigger, metis_tui_protocol::CompletionTrigger::Mention);
+    assert_eq!(q.prefix, "src/ma");
+
+    app.composer.set_text("see @\"my docs/re".into());
+    let q2 = app.composer.detect_completion_query(1).expect("quoted @ mention");
+    assert_eq!(q2.trigger, metis_tui_protocol::CompletionTrigger::Mention);
+    assert_eq!(q2.prefix, "my docs/re");
 }

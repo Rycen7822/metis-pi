@@ -755,6 +755,7 @@ impl AppStore {
                     if let Some(chunk) = p.text.as_deref() {
                         effects.push(StoreEffect::BashOutputChunk(chunk.to_string()));
                     }
+                } else if p.key == "codex-summary" {
                 } else {
                     if p.key == "metis-condense" {
                         match p.text.as_deref() {
@@ -837,6 +838,7 @@ impl AppStore {
             Message::Response(resp) => {
                 if !resp.ok
                     && let Some(err) = &resp.error
+                    && !err.code.eq_ignore_ascii_case("CANCELLED")
                 {
                     self.push_notification(NotifyLevel::Error, format!("{}: {}", err.code, err.message));
                 }

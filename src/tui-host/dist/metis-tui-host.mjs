@@ -4751,11 +4751,29 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     },
     async steer(req) {
       const images = await loadPromptImages(req);
-      await currentSession().steer?.(req.text, images);
+      const sess = currentSession();
+      if (req.text.trimStart().startsWith("/") && sess.prompt) {
+        await sess.prompt(req.text, {
+          images,
+          streamingBehavior: "steer",
+          ...req.expandTemplates !== void 0 ? { expandPromptTemplates: req.expandTemplates } : {}
+        });
+        return;
+      }
+      await sess.steer?.(req.text, images);
     },
     async followUp(req) {
       const images = await loadPromptImages(req);
-      await currentSession().followUp?.(req.text, images);
+      const sess = currentSession();
+      if (req.text.trimStart().startsWith("/") && sess.prompt) {
+        await sess.prompt(req.text, {
+          images,
+          streamingBehavior: "followUp",
+          ...req.expandTemplates !== void 0 ? { expandPromptTemplates: req.expandTemplates } : {}
+        });
+        return;
+      }
+      await sess.followUp?.(req.text, images);
     },
     async clearQueue() {
       const cleared = currentSession().clearQueue?.();
@@ -4792,7 +4810,11 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       const params = extractOpParams(payload);
       const listSerializedModels = async () => {
         const models = await resolveAvailableModels(runtime.services.modelRuntime);
-        return { models: models.map((m) => serializeModelChoice(m, session.model)) };
+        const scoped = await resolveActiveScopedModels(session, models);
+        return {
+          models: models.map((m) => serializeModelChoice(m, session.model)),
+          ...scoped.hasScope ? { scopedModels: scoped.entries.map((e) => `${e.model.provider}/${e.model.id}`) } : {}
+        };
       };
       const runReplaceOp = async (res) => ({
         ...res,
@@ -5250,29 +5272,96 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       const trimmedBefore = beforeCursor.trimStart();
       const leadingWs = beforeCursor.length - trimmedBefore.length;
       if (!trimmedBefore.startsWith("/")) {
-        const atMatch = /(?:^|\s)@([^\s]*)$/.exec(beforeCursor);
-        if (!atMatch) return empty();
-        const rawPrefix = atMatch[1] ?? "";
-        const tokenStart = beforeCursor.length - rawPrefix.length - 1;
+        const quotedAt = /(?:^|[\s([{"'`])@"([^"]*)$/.exec(beforeCursor);
+        const bareAt = quotedAt ? null : /(?:^|[\s([{"'`])@([^\s"'`)\]}]*)$/.exec(beforeCursor);
+        const isPathTrigger = req.trigger === "path" || req.trigger === "manual";
+        const pathMatch = !quotedAt && !bareAt && isPathTrigger ? /(?:^|[\s([{"'`])([^\s"'`)\]}]*)$/.exec(beforeCursor) : null;
+        if (!quotedAt && !bareAt && !pathMatch) return empty();
+        const isAt = Boolean(quotedAt || bareAt);
+        const isQuoted = Boolean(quotedAt);
+        const rawPrefix = (quotedAt?.[1] ?? bareAt?.[1] ?? pathMatch?.[1] ?? "").replace(/\\/g, "/");
+        const tokenLen = isQuoted ? rawPrefix.length + 2 : isAt ? rawPrefix.length + 1 : rawPrefix.length;
+        const tokenStart = Math.max(0, beforeCursor.length - tokenLen);
         const cwd = currentSession().sessionManager.getCwd?.() ?? process.cwd();
-        const slashIdx = rawPrefix.lastIndexOf("/");
-        const dirRel = slashIdx >= 0 ? rawPrefix.slice(0, slashIdx + 1) : "";
-        const basePrefix = (slashIdx >= 0 ? rawPrefix.slice(slashIdx + 1) : rawPrefix).toLowerCase();
-        const scanDir = path3.resolve(cwd, dirRel || ".");
         const items2 = [];
-        try {
-          for (const ent of readdirSync(scanDir, { withFileTypes: true })) {
-            if (ent.name.startsWith(".") && !basePrefix.startsWith(".")) continue;
-            if (basePrefix && !ent.name.toLowerCase().includes(basePrefix)) continue;
-            const rel = `${dirRel}${ent.name}${ent.isDirectory() ? "/" : ""}`;
-            items2.push({
-              value: `@${rel}${ent.isDirectory() ? "" : " "}`,
-              label: rel,
-              kind: ent.isDirectory() ? "directory" : "file"
-            });
-            if (items2.length >= limit) break;
+        const hasDirSep = rawPrefix.includes("/") || rawPrefix.startsWith("~/") || rawPrefix.startsWith(".");
+        if (hasDirSep) {
+          const expandedPrefix = rawPrefix.startsWith("~/") ? path3.join(os.homedir(), rawPrefix.slice(2)) : rawPrefix;
+          const slashIdx = expandedPrefix.lastIndexOf("/");
+          const dirPart = slashIdx >= 0 ? expandedPrefix.slice(0, slashIdx + 1) : "";
+          const origSlashIdx = rawPrefix.lastIndexOf("/");
+          const displayDir = origSlashIdx >= 0 ? rawPrefix.slice(0, origSlashIdx + 1) : "";
+          const baseNeedle = (slashIdx >= 0 ? expandedPrefix.slice(slashIdx + 1) : expandedPrefix).toLowerCase();
+          const scanDir = path3.isAbsolute(dirPart) ? dirPart : path3.resolve(cwd, dirPart || ".");
+          try {
+            for (const ent of readdirSync(scanDir, { withFileTypes: true })) {
+              if (ent.name.startsWith(".") && !baseNeedle.startsWith(".")) continue;
+              if (baseNeedle && !ent.name.toLowerCase().includes(baseNeedle)) continue;
+              const isDir = ent.isDirectory();
+              const rel = `${displayDir}${ent.name}${isDir ? "/" : ""}`;
+              const needsQuote = isQuoted || rel.includes(" ");
+              const val = isAt ? needsQuote ? `@"${rel}${isDir ? "" : '" '}` : `@${rel}${isDir ? "" : " "}` : needsQuote ? `"${rel}${isDir ? "" : '" '}` : `${rel}${isDir ? "" : " "}`;
+              items2.push({
+                value: val,
+                label: `${ent.name}${isDir ? "/" : ""}`,
+                description: rel,
+                kind: isDir ? "directory" : "file"
+              });
+              if (items2.length >= limit) break;
+            }
+          } catch {
           }
-        } catch {
+        } else {
+          const needle = rawPrefix.toLowerCase();
+          const skipDirs = /* @__PURE__ */ new Set([".git", "node_modules", "target", ".work", "dist", ".next", "__pycache__"]);
+          const candidates = [];
+          const queue = [{ abs: cwd, rel: "", depth: 0 }];
+          let visited = 0;
+          while (queue.length > 0 && visited < 2500) {
+            const cur = queue.shift();
+            let entries;
+            try {
+              entries = readdirSync(cur.abs, { withFileTypes: true });
+            } catch {
+              continue;
+            }
+            for (const ent of entries) {
+              visited += 1;
+              if (ent.name.startsWith(".") && !needle.startsWith(".")) continue;
+              const isDir = ent.isDirectory();
+              if (isDir && skipDirs.has(ent.name)) continue;
+              const rel = cur.rel ? `${cur.rel}/${ent.name}${isDir ? "/" : ""}` : `${ent.name}${isDir ? "/" : ""}`;
+              const lowerName = ent.name.toLowerCase();
+              const lowerRel = rel.toLowerCase();
+              let score = -1;
+              if (!needle) {
+                score = cur.depth === 0 ? 100 : -1;
+              } else if (lowerName.startsWith(needle)) {
+                score = 300 - cur.depth * 10 - rel.length * 0.01;
+              } else if (lowerName.includes(needle)) {
+                score = 200 - cur.depth * 10 - rel.length * 0.01;
+              } else if (lowerRel.includes(needle)) {
+                score = 120 - cur.depth * 10 - rel.length * 0.01;
+              }
+              if (score >= 0) {
+                candidates.push({ name: `${ent.name}${isDir ? "/" : ""}`, rel, isDir, score });
+              }
+              if (isDir && cur.depth < 4 && (needle.length > 0 || cur.depth < 1)) {
+                queue.push({ abs: path3.join(cur.abs, ent.name), rel: cur.rel ? `${cur.rel}/${ent.name}` : ent.name, depth: cur.depth + 1 });
+              }
+            }
+          }
+          candidates.sort((a, b) => b.score - a.score || a.rel.localeCompare(b.rel));
+          for (const c of candidates.slice(0, limit)) {
+            const needsQuote = isQuoted || c.rel.includes(" ");
+            const val = isAt ? needsQuote ? `@"${c.rel}${c.isDir ? "" : '" '}` : `@${c.rel}${c.isDir ? "" : " "}` : needsQuote ? `"${c.rel}${c.isDir ? "" : '" '}` : `${c.rel}${c.isDir ? "" : " "}`;
+            items2.push({
+              value: val,
+              label: c.name,
+              description: c.rel,
+              kind: c.isDir ? "directory" : "file"
+            });
+          }
         }
         return {
           draftRev: req.draftRev,

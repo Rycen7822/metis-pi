@@ -588,7 +588,13 @@ impl Composer {
         self.reset_cursor_move_state(false);
         let line_start = self.current_line_start();
         if line_start == 0 {
-            return self.history_prev();
+            if self.buffer.is_empty() || self.history_cursor.is_some() || self.cursor == 0 {
+                return self.history_prev();
+            }
+            let prev = self.cursor;
+            self.cursor = 0;
+            self.finish_cursor_move(prev);
+            return true;
         }
         let prev = self.cursor;
         let col = self
@@ -609,7 +615,16 @@ impl Composer {
         let line_start = self.current_line_start();
         let line_end = self.current_line_end();
         if line_end >= self.buffer.len() {
-            return self.history_next();
+            if self.history_cursor.is_some() {
+                return self.history_next();
+            }
+            if self.cursor < line_end {
+                let prev = self.cursor;
+                self.cursor = line_end;
+                self.finish_cursor_move(prev);
+                return true;
+            }
+            return false;
         }
         let prev = self.cursor;
         let col = self
@@ -897,8 +912,20 @@ impl Composer {
         }
 
         let token_start = before
-            .rfind(char::is_whitespace)
+            .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'' | '`'))
             .map_or(0, |ws| ws + before[ws..].chars().next().map_or(1, char::len_utf8));
+        if let Some(at_pos) = before.rfind("@\"")
+            && (at_pos == 0
+                || before[..at_pos]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '\'' | '`')))
+        {
+            let rest = &before[at_pos + 2..];
+            if !rest.contains('"') {
+                return Some(make_query(CompletionTrigger::Mention, rest.to_string(), 20));
+            }
+        }
         if let Some(prefix) = before[token_start..].strip_prefix('@') {
             return Some(make_query(CompletionTrigger::Mention, prefix.to_string(), 20));
         }
@@ -912,6 +939,32 @@ impl Composer {
             return Some(make_query(CompletionTrigger::Slash, prefix.to_string(), 200));
         }
         None
+    }
+
+    pub fn detect_tab_path_completion_query(&self, session_epoch: u64) -> Option<CompletionQueryPayload> {
+        let line_start = self.current_line_start();
+        let line_end = self.current_line_end();
+        let line = &self.buffer[line_start..line_end];
+        let cursor_in_line = self.cursor.saturating_sub(line_start);
+        let before = &line[..cursor_in_line];
+        let utf16_cursor = utf8_byte_to_utf16_col(line, cursor_in_line);
+        let token_start = before
+            .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'' | '`'))
+            .map_or(0, |ws| ws + before[ws..].chars().next().map_or(1, char::len_utf8));
+        let prefix = before[token_start..].to_string();
+        if prefix.is_empty() && line.trim().is_empty() {
+            return None;
+        }
+        Some(CompletionQueryPayload {
+            session_epoch,
+            draft_rev: self.draft_rev,
+            trigger: CompletionTrigger::Path,
+            cursor: utf16_cursor,
+            coord_unit: CoordUnit::Utf16CodeUnit,
+            prefix,
+            line_text: line.to_string(),
+            limit: 20,
+        })
     }
 
     /// Apply a host `completion.result` strictly checking `draft_rev` to reject stale results.
@@ -1424,6 +1477,9 @@ mod tests {
         assert_eq!(c.history().front().map(|e| e.text.as_str()), Some("prompt-16"));
 
         c.set_text("unsent".into());
+        assert!(c.move_up());
+        assert_eq!(c.text(), "unsent");
+        assert_eq!(c.cursor(), 0);
         assert!(c.move_up());
         assert_eq!(c.text(), "prompt-115");
         assert!(c.move_up());

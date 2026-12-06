@@ -509,16 +509,16 @@ fn pi_selectors_state_transitions_and_host_actions() {
             has_children: false,
         },
     ]);
-    tree.handle_key(KeyEvent::named(KeyCode::Left));
+    tree.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::CTRL));
     assert_eq!(tree.visible_indices(), vec![0]);
-    tree.handle_key(KeyEvent::named(KeyCode::Right));
+    tree.handle_key(KeyEvent::new(KeyCode::Right, KeyModifiers::CTRL));
     assert_eq!(tree.visible_indices(), vec![0, 1]);
     tree.handle_key(KeyEvent::ctrl('l'));
     assert_eq!(tree.visible_indices(), vec![1]);
     tree.handle_key(KeyEvent::ctrl('u'));
     assert_eq!(tree.visible_indices(), vec![0]);
     tree.handle_key(KeyEvent::ctrl('o'));
-    assert_eq!(tree.visible_indices(), vec![0]);
+    assert_eq!(tree.visible_indices(), vec![1]);
     tree.handle_key(KeyEvent::ctrl('t'));
     assert_eq!(tree.visible_indices(), vec![0]);
     tree.handle_key(KeyEvent::ctrl('a'));
@@ -539,11 +539,13 @@ fn pi_selectors_state_transitions_and_host_actions() {
     );
     tree.handle_key(KeyEvent::named(KeyCode::Enter));
     assert!(tree.is_prompting_summarize());
+    tree.handle_key(KeyEvent::named(KeyCode::Down));
     assert_eq!(
         tree.handle_key(KeyEvent::named(KeyCode::Enter)),
         SelectorOutcome::Action(TreeSelectorAction::Navigate {
             entry_id: "e1".into(),
             summarize: true,
+            custom_instructions: None,
         })
     );
 
@@ -690,7 +692,7 @@ fn pi_selectors_state_transitions_and_host_actions() {
     let brows = bash.render_rows(80, &theme);
     assert!(brows[0].plain_text().contains("────"));
     assert!(brows[1].plain_text().contains("$ ls -la"));
-    assert!(brows[1].plain_text().contains("no-context"));
+    assert!(!brows[1].plain_text().contains(" ok"));
     assert!(brows.last().unwrap().plain_text().contains("────"));
     let copied = SelectionExtractor::extract(&brows, SelectionRange::new(0, 0, brows.len() - 1, 80)).unwrap();
     assert_eq!(copied, "file1.rs\nfile2.rs");
@@ -1563,5 +1565,93 @@ fn parity_exec_command_write_stdin_subagent_and_codemode_missing_result() {
             .any(|l| l.contains("Nested results unavailable (history or display cache limit)")),
         "got: {:?}",
         tree_text
+    );
+}
+
+#[test]
+fn parity_batch1_model_scope_scoped_enter_tree_search_and_ctrl_c() {
+    let mut ms = ModelSelector::with_scoped_keys(
+        vec![
+            ModelChoice {
+                provider: "openai".into(),
+                model_id: "gpt-6.2".into(),
+                display_name: "GPT 6.2".into(),
+                context_window: None,
+                input_cost_per_m: None,
+                output_cost_per_m: None,
+                is_subscription: false,
+                is_current: true,
+            },
+            ModelChoice {
+                provider: "anthropic".into(),
+                model_id: "claude-opus".into(),
+                display_name: "Opus".into(),
+                context_window: None,
+                input_cost_per_m: None,
+                output_cost_per_m: None,
+                is_subscription: false,
+                is_current: false,
+            },
+        ],
+        vec!["openai/gpt-6.2".into()],
+    );
+    assert_eq!(ms.filtered_len(), 1);
+    ms.handle_key(KeyEvent::named(KeyCode::Tab));
+    assert_eq!(ms.filtered_len(), 2);
+    ms.handle_key(KeyEvent::char('o'));
+    assert_eq!(ms.handle_key(KeyEvent::ctrl('c')), SelectorOutcome::Handled);
+    assert!(ms.query.text().is_empty());
+    assert_eq!(ms.handle_key(KeyEvent::ctrl('c')), SelectorOutcome::Closed);
+
+    let mut sm = ScopedModelsSelector::new(vec![
+        ScopedModelEntry { provider: "openai".into(), model_id: "a".into(), enabled: false },
+        ScopedModelEntry { provider: "openai".into(), model_id: "b".into(), enabled: false },
+    ]);
+    assert_eq!(sm.handle_key(KeyEvent::named(KeyCode::Enter)), SelectorOutcome::Handled);
+    assert_eq!(sm.enabled_models(), vec!["openai/a"]);
+    sm.handle_key(KeyEvent::char(' '));
+    assert_eq!(sm.query.text(), " ");
+    assert_eq!(sm.handle_key(KeyEvent::ctrl('c')), SelectorOutcome::Handled);
+    assert_eq!(sm.handle_key(KeyEvent::ctrl('c')), SelectorOutcome::Closed);
+
+    let mut tree = TreeSelector::new(vec![
+        TreeNode {
+            entry_id: "t1".into(),
+            parent_id: None,
+            depth: 0,
+            entry_type: "thinking_level_change".into(),
+            role: None,
+            timestamp: "10:00".into(),
+            label: None,
+            preview: String::new(),
+            is_active_branch: true,
+            has_children: true,
+        },
+        TreeNode {
+            entry_id: "u1".into(),
+            parent_id: Some("t1".into()),
+            depth: 1,
+            entry_type: "message".into(),
+            role: Some("user".into()),
+            timestamp: "10:01".into(),
+            label: None,
+            preview: "hello world".into(),
+            is_active_branch: true,
+            has_children: false,
+        },
+    ]);
+    assert_eq!(tree.visible_indices(), vec![1]);
+    assert_eq!(
+        tree.handle_key(KeyEvent::ctrl('x')),
+        SelectorOutcome::Action(TreeSelectorAction::CopyText("hello world".into()))
+    );
+    tree.handle_key(KeyEvent::named(KeyCode::Enter));
+    assert_eq!(
+        tree.handle_key(KeyEvent::named(KeyCode::Enter)),
+        SelectorOutcome::Action(TreeSelectorAction::Navigate {
+            entry_id: "u1".into(),
+            summarize: false,
+            custom_instructions: None,
+        })
     );
 }

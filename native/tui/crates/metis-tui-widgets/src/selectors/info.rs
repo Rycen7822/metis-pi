@@ -54,8 +54,17 @@ impl HotkeysModal {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<()> {
-        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+        if (key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c') {
+            if !self.query.text().is_empty() {
+                self.query.clear();
+                self.scroll = 0;
+                return SelectorOutcome::Handled;
+            }
             return SelectorOutcome::Closed;
+        }
+        if matches!(key.code, KeyCode::Home | KeyCode::End) && key.modifiers.is_empty() {
+            let _ = self.query.handle_key(key);
+            return SelectorOutcome::Handled;
         }
         let len = if self.query.text().trim().is_empty() {
             self.entries.len()
@@ -182,7 +191,7 @@ impl SessionStatsModal {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<()> {
-        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+        if (key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c') {
             return SelectorOutcome::Closed;
         }
         if move_list_selection(key, self.line_count(), &mut self.scroll, 6) {

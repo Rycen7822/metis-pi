@@ -117,7 +117,12 @@ impl SettingsSelector {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<SettingsAction> {
-        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+        if (key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c') {
+            if !self.query.text().is_empty() {
+                self.query.clear();
+                self.selected = 0;
+                return SelectorOutcome::Handled;
+            }
             if self.path.pop().is_some() {
                 self.query.clear();
                 self.selected = 0;
@@ -126,8 +131,10 @@ impl SettingsSelector {
             return SelectorOutcome::Closed;
         }
         let filtered = self.filtered_indices();
+        let query_empty = self.query.text().is_empty();
         if key.modifiers.is_empty()
-            && matches!(key.code, KeyCode::Enter | KeyCode::Right | KeyCode::Char(' '))
+            && (key.code == KeyCode::Enter
+                || (query_empty && matches!(key.code, KeyCode::Right | KeyCode::Char(' '))))
             && let Some(&item_idx) = filtered.get(self.selected)
         {
             if matches!(self.current_items()[item_idx].kind, SettingKind::Submenu(_)) {
@@ -138,7 +145,7 @@ impl SettingsSelector {
             }
             return self.cycle_item(item_idx, 1);
         }
-        if key.code == KeyCode::Left && key.modifiers.is_empty() {
+        if key.code == KeyCode::Left && key.modifiers.is_empty() && query_empty {
             if let Some(&item_idx) = filtered.get(self.selected)
                 && !matches!(self.current_items()[item_idx].kind, SettingKind::Submenu(_))
             {
@@ -149,6 +156,10 @@ impl SettingsSelector {
                 self.selected = 0;
                 return SelectorOutcome::Handled;
             }
+        }
+        if matches!(key.code, KeyCode::Home | KeyCode::End) && key.modifiers.is_empty() {
+            let _ = self.query.handle_key(key);
+            return SelectorOutcome::Handled;
         }
         if move_list_selection(key, filtered.len(), &mut self.selected, 8) {
             return SelectorOutcome::Handled;
@@ -421,7 +432,7 @@ impl AuthLoginModal {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<AuthLoginAction> {
-        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+        if (key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c') {
             let login_id = self.login_id().map(ToString::to_string);
             return SelectorOutcome::Action(AuthLoginAction::Cancel { login_id });
         }
@@ -609,7 +620,7 @@ impl LogoutSelector {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<LogoutAction> {
-        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+        if (key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c') {
             return SelectorOutcome::Closed;
         }
         if key.code == KeyCode::Enter && key.modifiers.is_empty() {

@@ -340,15 +340,18 @@ impl SearchOverlay {
         key: KeyEvent,
         rows: &[StyledRow],
     ) -> SelectorOutcome<SearchOverlayAction> {
-        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+        if (key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c') {
             return SelectorOutcome::Closed;
         }
         if (key.code == KeyCode::Enter && key.modifiers.shift)
             || (key.code == KeyCode::Up && key.modifiers.is_empty())
+            || (key.modifiers.ctrl && key.modifiers.shift && matches!(key.code, KeyCode::Char('g') | KeyCode::Char('G')))
         {
             return self.prev_match().map_or(SelectorOutcome::Handled, SelectorOutcome::Action);
         }
-        if matches!(key.code, KeyCode::Enter | KeyCode::Down) && key.modifiers.is_empty() {
+        if (matches!(key.code, KeyCode::Enter | KeyCode::Down) && key.modifiers.is_empty())
+            || (key.is_ctrl('g') && !key.modifiers.shift)
+        {
             return self.next_match().map_or(SelectorOutcome::Handled, SelectorOutcome::Action);
         }
         if self.query.handle_key(key) {

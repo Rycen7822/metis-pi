@@ -2131,37 +2131,24 @@ impl BashExecutionCard {
         };
         let out_style = theme.fg(ThemeToken::ToolOutput);
         let err_style = theme.fg(ThemeToken::Error);
-        let ok_style = theme.fg(ThemeToken::Success);
-
-        let status_span = if self.running {
-            StyledSpan::new(" running", theme.fg(ThemeToken::Warning))
-        } else if self.exit_code == Some(0) {
-            StyledSpan::new(" ok", ok_style)
-        } else {
-            let code = self.exit_code.map_or_else(|| "?".to_string(), |c| c.to_string());
-            StyledSpan::new(format!(" exit {code}"), err_style)
-        };
-        let dur = self
-            .duration_ms
-            .map(|ms| format!(" · {}", format_duration_ms(ms)))
-            .unwrap_or_default();
-        let ctx_tag = if self.exclude_from_context { " · no-context" } else { "" };
         let clean_cmd = sanitize_untrusted(&self.command, SanitizeMode::SingleLine);
+        let mut header_spans = vec![
+            StyledSpan::new(" $ ", rule_style.bold()),
+            StyledSpan::new(clean_cmd.into_owned(), theme.fg(ThemeToken::Text).bold()),
+        ];
+        if self.running {
+            header_spans.push(StyledSpan::new(" running", theme.fg(ThemeToken::Warning)));
+        }
+        if let Some(ms) = self.duration_ms {
+            header_spans.push(StyledSpan::new(format!(" · {}", format_duration_ms(ms)), dim));
+        }
 
         let rule_row = StyledRow::decoration(
             vec![StyledSpan::new("─".repeat(width), rule_style)],
             RowBreakKind::HardNewline,
         );
         let header = StyledRow::decoration(
-            clip_styled_spans(
-                &[
-                    StyledSpan::new(" $ ", rule_style.bold()),
-                    StyledSpan::new(clean_cmd.into_owned(), theme.fg(ThemeToken::Text).bold()),
-                    status_span,
-                    StyledSpan::new(format!("{dur}{ctx_tag}"), dim),
-                ],
-                width,
-            ),
+            clip_styled_spans(&header_spans, width),
             RowBreakKind::HardNewline,
         );
 
@@ -2174,16 +2161,6 @@ impl BashExecutionCard {
         } else {
             &lines[..lines.len().min(limit)]
         };
-
-        if skipped > 0 && !self.expanded {
-            rows.push(StyledRow::decoration(
-                vec![StyledSpan::new(
-                    format!("  … {skipped} earlier lines (Ctrl+O to expand)"),
-                    dim,
-                )],
-                RowBreakKind::HardNewline,
-            ));
-        }
 
         let opts = WrapOptions {
             first_prefix: vec![(StyledSpan::new(" ", dim), CopySpanKind::Decoration)],
@@ -2198,6 +2175,22 @@ impl BashExecutionCard {
                 .map(|s| WrapInputSpan::content(s.text, s.style))
                 .collect();
             rows.extend(wrap_spans(&inputs, width.max(6), &opts));
+        }
+        if skipped > 0 && !self.expanded {
+            rows.push(StyledRow::decoration(
+                vec![StyledSpan::new(
+                    format!(" ... {skipped} more lines (Ctrl+O to expand)"),
+                    dim,
+                )],
+                RowBreakKind::HardNewline,
+            ));
+        }
+        if !self.running && self.exit_code != Some(0) {
+            let code = self.exit_code.map_or_else(|| "?".to_string(), |c| c.to_string());
+            rows.push(StyledRow::decoration(
+                vec![StyledSpan::new(format!(" (exit {code})"), err_style)],
+                RowBreakKind::HardNewline,
+            ));
         }
         rows.push(rule_row);
         rows

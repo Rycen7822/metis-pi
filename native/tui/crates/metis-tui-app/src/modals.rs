@@ -331,9 +331,17 @@ impl DecisionModal {
             }
             field_values.push(init);
         }
+        let selected_option = if matches!(payload.kind, DecisionKind::Select)
+            && !payload.options.is_empty()
+            && payload.title.to_ascii_lowercase().contains("fork from")
+        {
+            payload.options.len() - 1
+        } else {
+            0
+        };
         Self {
             payload,
-            selected_option: 0,
+            selected_option,
             confirm_yes: false,
             text_input,
             active_field: 0,

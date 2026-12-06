@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use metis_tui_render::{CellBuffer, Rect, Theme, ThemeToken};
 
 use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind, TextField};
@@ -34,6 +36,8 @@ pub enum ModelSelectorAction {
 pub struct ModelSelector {
     pub items: Vec<ModelChoice>,
     pub query: TextField,
+    scoped_keys: HashSet<String>,
+    pub scoped_only: bool,
     filtered: Vec<usize>,
     pub selected: usize,
     pub scroll: usize,
@@ -42,16 +46,35 @@ pub struct ModelSelector {
 
 impl ModelSelector {
     pub fn new(items: Vec<ModelChoice>) -> Self {
-        let selected = items.iter().position(|m| m.is_current).unwrap_or(0);
-        let filtered = (0..items.len()).collect();
-        Self {
+        Self::with_scoped_keys(items, Vec::new())
+    }
+
+    pub fn with_scoped_keys(items: Vec<ModelChoice>, scoped_keys: Vec<String>) -> Self {
+        let scoped_set: HashSet<String> = scoped_keys
+            .into_iter()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+        let scoped_only = !scoped_set.is_empty();
+        let mut sel = Self {
             items,
             query: TextField::single_line(),
-            filtered,
-            selected,
+            scoped_keys: scoped_set,
+            scoped_only,
+            filtered: Vec::new(),
+            selected: 0,
             scroll: 0,
             row_targets: Vec::new(),
+        };
+        sel.refilter();
+        if let Some(pos) = sel
+            .filtered
+            .iter()
+            .position(|&i| sel.items.get(i).is_some_and(|m| m.is_current))
+        {
+            sel.selected = pos;
         }
+        sel
     }
 
     pub fn modal_rect(&self, area: Rect) -> Rect {
@@ -66,14 +89,26 @@ impl ModelSelector {
         self.filtered.get(self.selected).and_then(|&i| self.items.get(i))
     }
 
+    fn matches_scope(&self, m: &ModelChoice) -> bool {
+        if !self.scoped_only || self.scoped_keys.is_empty() {
+            return true;
+        }
+        let key = format!("{}/{}", m.provider, m.model_id).to_ascii_lowercase();
+        self.scoped_keys.contains(&key)
+    }
+
     fn refilter(&mut self) {
-        self.filtered = fuzzy_filter_indices_into(&self.items, self.query.text(), |m, buf| {
+        let raw = fuzzy_filter_indices_into(&self.items, self.query.text(), |m, buf| {
             buf.push_str(&m.provider);
             buf.push(' ');
             buf.push_str(&m.model_id);
             buf.push(' ');
             buf.push_str(&m.display_name);
         });
+        self.filtered = raw
+            .into_iter()
+            .filter(|&i| self.items.get(i).is_some_and(|m| self.matches_scope(m)))
+            .collect();
         if self.selected >= self.filtered.len() {
             self.selected = self.filtered.len().saturating_sub(1);
         }
@@ -98,14 +133,28 @@ impl ModelSelector {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<ModelSelectorAction> {
-        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+        if (key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c') {
+            if !self.query.text().is_empty() {
+                self.query.clear();
+                self.refilter();
+                return SelectorOutcome::Handled;
+            }
             return SelectorOutcome::Closed;
+        }
+        if key.code == KeyCode::Tab && key.modifiers.is_empty() && !self.scoped_keys.is_empty() {
+            self.scoped_only = !self.scoped_only;
+            self.refilter();
+            return SelectorOutcome::Handled;
         }
         if key.is_ctrl('s') {
             return self.confirm(true);
         }
         if key.code == KeyCode::Enter && key.modifiers.is_empty() {
             return self.confirm(false);
+        }
+        if matches!(key.code, KeyCode::Home | KeyCode::End) && key.modifiers.is_empty() {
+            let _ = self.query.handle_key(key);
+            return SelectorOutcome::Handled;
         }
         if move_list_selection(key, self.filtered.len(), &mut self.selected, 10) {
             return SelectorOutcome::Handled;
@@ -209,7 +258,18 @@ impl ModelSelector {
 
         if inner.height >= 3 {
             let footer_y = inner.bottom() - 1;
-            let count = format!("{}/{} models · Esc close", self.filtered.len(), self.items.len());
+            let scope_hint = if self.scoped_keys.is_empty() {
+                String::new()
+            } else if self.scoped_only {
+                " · Scope: scoped (Tab all)".to_string()
+            } else {
+                " · Scope: all (Tab scoped)".to_string()
+            };
+            let count = format!(
+                "{}/{} models{scope_hint} · Esc/Ctrl+C close",
+                self.filtered.len(),
+                self.items.len()
+            );
             paint_clipped(buf, inner.x, footer_y, inner.width, &count, accent.dim());
         }
     }
@@ -267,7 +327,7 @@ impl ThinkingSelector {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<ThinkingSelectorAction> {
-        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+        if (key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c') {
             return SelectorOutcome::Closed;
         }
         if key.is_ctrl('s') {
@@ -460,13 +520,22 @@ impl ScopedModelsSelector {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<ScopedModelsAction> {
-        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+        if (key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c') {
+            if !self.query.text().is_empty() {
+                self.query.clear();
+                self.refilter();
+                return SelectorOutcome::Handled;
+            }
             return SelectorOutcome::Closed;
         }
-        if key.is_ctrl('s') || (key.code == KeyCode::Enter && key.modifiers.is_empty()) {
+        if key.is_ctrl('s') {
             return SelectorOutcome::Action(ScopedModelsAction::Save {
                 models: self.enabled_models(),
             });
+        }
+        if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+            self.toggle_current();
+            return SelectorOutcome::Handled;
         }
         if key.is_ctrl('p') {
             self.toggle_provider_group();
@@ -496,8 +565,8 @@ impl ScopedModelsSelector {
             self.reorder_selected(1);
             return SelectorOutcome::Handled;
         }
-        if key.is_plain_char(' ') {
-            self.toggle_current();
+        if matches!(key.code, KeyCode::Home | KeyCode::End) && key.modifiers.is_empty() {
+            let _ = self.query.handle_key(key);
             return SelectorOutcome::Handled;
         }
         if move_list_selection(key, self.filtered.len(), &mut self.selected, 10) {

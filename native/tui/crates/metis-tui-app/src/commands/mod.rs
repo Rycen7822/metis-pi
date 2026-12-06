@@ -697,7 +697,6 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
         ActiveSelector::ScopedModels(s) => match s.handle_key(key) {
             SelectorOutcome::Closed => keep = false,
             SelectorOutcome::Action(ScopedModelsAction::Save { models }) => {
-                keep = false;
                 cmds.extend(send_control_op(
                     app,
                     "scopedset",
@@ -712,14 +711,19 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
             SelectorOutcome::Action(TreeSelectorAction::Navigate {
                 entry_id,
                 summarize,
+                custom_instructions,
             }) => {
                 keep = false;
+                let mut params = json!({ "targetId": entry_id, "summarize": summarize });
+                if let Some(instr) = custom_instructions
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("customInstructions".into(), json!(instr));
+                }
                 cmds.extend(send_control_op(
                     app,
                     "tnav",
-                    Message::SessionNavigateTree(SessionOpPayload {
-                        params: json!({ "targetId": entry_id, "summarize": summarize }),
-                    }),
+                    Message::SessionNavigateTree(SessionOpPayload { params }),
                     PendingControlOp::TreeNavigate,
                 ));
             }
@@ -732,6 +736,11 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
                     }),
                     PendingControlOp::Notice("Updated tree label"),
                 ));
+            }
+            SelectorOutcome::Action(TreeSelectorAction::CopyText(text)) => {
+                app.store
+                    .push_notification(NotifyLevel::Info, format!("Copied {} chars", text.chars().count()));
+                cmds.push(AppCommand::CopyToClipboard(text));
             }
             SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
         },
@@ -1038,10 +1047,11 @@ pub fn handle_search_key(app: &mut AppState, key: KeyEvent) {
         return;
     };
     let view_h = usize::from(app.last_geometry.transcript.height.max(1));
-    let is_nav = (key.code == KeyCode::Esc && key.modifiers.is_empty())
+    let is_nav = ((key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c'))
         || (key.code == KeyCode::Enter && key.modifiers.shift)
         || (matches!(key.code, KeyCode::Enter | KeyCode::Up | KeyCode::Down)
-            && key.modifiers.is_empty());
+            && key.modifiers.is_empty())
+        || (key.modifiers.ctrl && matches!(key.code, KeyCode::Char('g') | KeyCode::Char('G')));
     if is_nav {
         match overlay.handle_key(key, &[]) {
             SelectorOutcome::Closed => {}

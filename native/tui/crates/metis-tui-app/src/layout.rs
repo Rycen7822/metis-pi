@@ -636,7 +636,6 @@ pub fn render_fullscreen_frame_into(
                 || ctx.store.boot_resume_loading,
             surface: cfg.composer_surface,
             prompt_prefix: cfg.composer_prompt_prefix,
-            thinking_level: ctx.store.footer_snapshot.thinking_level.as_deref(),
             theme,
         },
     );
@@ -989,19 +988,6 @@ fn build_queued_preview_lines(
     out
 }
 
-fn thinking_border_token(level: Option<&str>) -> ThemeToken {
-    match level.unwrap_or("") {
-        "off" => ThemeToken::ThinkingOff,
-        "minimal" => ThemeToken::ThinkingMinimal,
-        "low" => ThemeToken::ThinkingLow,
-        "medium" => ThemeToken::ThinkingMedium,
-        "high" => ThemeToken::ThinkingHigh,
-        "xhigh" => ThemeToken::ThinkingXhigh,
-        "max" => ThemeToken::ThinkingMax,
-        _ => ThemeToken::BorderAccent,
-    }
-}
-
 struct ComposerPaintCtx<'a> {
     outer: Rect,
     inner: Rect,
@@ -1013,12 +999,11 @@ struct ComposerPaintCtx<'a> {
     modal_blocks_focus: bool,
     surface: bool,
     prompt_prefix: bool,
-    thinking_level: Option<&'a str>,
     theme: &'a Theme,
 }
 
 fn paint_composer(buf: &mut CellBuffer, ctx: &ComposerPaintCtx<'_>) -> Option<(u16, u16)> {
-    let is_bash = ctx.composer.text().starts_with('!');
+    let is_bash = ctx.composer.text().trim_start().starts_with('!');
     let visible_h = usize::from(ctx.inner.height.max(1));
     let scroll_y = if ctx.cursor_row >= visible_h {
         ctx.cursor_row + 1 - visible_h
@@ -1060,7 +1045,7 @@ fn paint_composer(buf: &mut CellBuffer, ctx: &ComposerPaintCtx<'_>) -> Option<(u
         } else if is_bash {
             ThemeToken::BashMode
         } else {
-            thinking_border_token(ctx.thinking_level)
+            ThemeToken::Accent
         };
         let border_style = ctx.theme.fg(border_tok);
         let rule = "─".repeat(usize::from(ctx.outer.width));
@@ -1068,7 +1053,7 @@ fn paint_composer(buf: &mut CellBuffer, ctx: &ComposerPaintCtx<'_>) -> Option<(u
         buf.write_str(ctx.outer.x, ctx.outer.bottom() - 1, ctx.outer.right(), &rule, border_style, None);
     }
 
-    if ctx.prompt_prefix {
+    if ctx.prompt_prefix && ctx.surface {
         let prefix_tok = if ctx.disconnected {
             ThemeToken::Error
         } else if is_bash {
@@ -1595,8 +1580,8 @@ fn paint_selector(
             t.modal_rect(content)
         }
         ActiveSelector::Resume(r) => {
-            r.render(buf, content, theme);
-            r.modal_rect(content)
+            r.render_fullscreen(buf, content, theme);
+            content
         }
         ActiveSelector::Settings(s) => {
             s.render(buf, content, theme);
