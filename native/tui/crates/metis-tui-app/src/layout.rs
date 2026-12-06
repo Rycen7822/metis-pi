@@ -487,6 +487,25 @@ pub fn render_fullscreen_frame_into(
         Rect::default()
     };
 
+    if !show_jump_pill
+        && let Some((banner, _)) = &ctx.store.transient_banner
+        && transcript.height >= 1
+        && transcript.width >= 12
+        && !ctx.modals.has_blocking_modal()
+        && ctx.modals.overlays.is_empty()
+        && ctx.modals.selector.is_none()
+    {
+        let pill_text = truncate_to_width(&format!(" {banner} "), usize::from(transcript.width));
+        let pill_w = (display_width(&pill_text) as u16).min(transcript.width);
+        let pill_y = transcript.bottom().saturating_sub(1);
+        let pill_rect = Rect::new(transcript.x, pill_y, pill_w, 1);
+        let pill_style = Style::new()
+            .fg(theme.color(ThemeToken::Dim))
+            .bg(theme.color(ThemeToken::UserMessageBg));
+        buf.fill_rect(pill_rect, ' ', pill_style);
+        buf.write_str(pill_rect.x, pill_rect.y, pill_rect.right(), &pill_text, pill_style, None);
+    }
+
     let mut y = dock.y;
     if disconnected_h > 0 && y < dock.bottom() {
         let banner_style = theme.fg(ThemeToken::Text).bg(theme.color(ThemeToken::Error)).bold();

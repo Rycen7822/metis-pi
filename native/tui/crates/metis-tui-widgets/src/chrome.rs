@@ -16,8 +16,8 @@ use crate::ui::{
 
 pub const WORKING_TICK_INTERVAL: Duration = Duration::from_millis(32);
 pub const INTERRUPT_HINT: &str = "esc to interrupt";
-pub const METIS_GOAL_STATUS_ID: &str = "metis-goal";
-pub const METIS_CONDENSE_STATUS_ID: &str = "metis-condense";
+pub const METIS_GOAL_STATUS_ID: &str = "goal";
+pub const METIS_CONDENSE_STATUS_ID: &str = "context-prune";
 
 const SHIMMER_TRAIL: f64 = 5.0;
 const SHIMMER_CELLS_PER_FRAME: f64 = 0.25;
@@ -836,7 +836,7 @@ impl CodexFooter {
             } else {
                 status.text.as_str()
             };
-            let is_condense = status.key == METIS_CONDENSE_STATUS_ID;
+            let is_condense = matches!(status.key.as_str(), METIS_CONDENSE_STATUS_ID | "metis-condense");
             let (summary, detail) = if is_condense {
                 match raw.split_once('\n') {
                     Some((first, rest)) => (first, rest),
@@ -853,7 +853,7 @@ impl CodexFooter {
             let row_idx = rows.len();
             rows.push(row);
 
-            if status.key == METIS_GOAL_STATUS_ID && summary_w > 0 {
+            if matches!(status.key.as_str(), METIS_GOAL_STATUS_ID | "metis-goal") && summary_w > 0 {
                 self.targets.push(HitTarget::new(
                     Rect::new(origin_x, origin_y + row_idx as u16, summary_w, 1),
                     FooterTarget::Goal,

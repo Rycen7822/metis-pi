@@ -257,6 +257,7 @@ impl AppState {
         [
             self.store.working_indicator.next_tick_interval(),
             self.store.subagent_widget.next_tick_interval(),
+            self.store.transient_banner_remaining(Instant::now()),
             q_tick,
         ]
         .into_iter()
@@ -280,6 +281,9 @@ impl AppState {
         let working_dirty = self.store.advance_working_animation(now);
         let mut other_dirty = false;
         if self.store.subagent_widget.tick(delta) {
+            other_dirty = true;
+        }
+        if self.store.expire_transient_banner(now) {
             other_dirty = true;
         }
         let mut cmds = Vec::new();
@@ -1878,14 +1882,20 @@ impl AppState {
         if !footer.is_empty() && footer.contains(event.x, event.y) {
             let w_ev = tty_mouse_to_widget_mouse(event, None);
             let mut cmds = Vec::new();
-            if let Some(FooterAction::OpenGoal) = self.store.footer.handle_mouse(w_ev) {
-                cmds.push(panels::build_action_cmd(
-                    self,
-                    "goal",
-                    0,
-                    "open",
-                    serde_json::json!({}),
-                ));
+            match self.store.footer.handle_mouse(w_ev) {
+                Some(FooterAction::OpenGoal) => {
+                    cmds.push(panels::build_action_cmd(
+                        self,
+                        "goal",
+                        0,
+                        "open",
+                        serde_json::json!({}),
+                    ));
+                }
+                Some(FooterAction::ToggledLocation(_)) | Some(FooterAction::ToggledPrune(_)) => {
+                    self.mark_full_dirty();
+                }
+                None => {}
             }
             if !cmds.is_empty() || matches!(event.action, MouseAction::Press | MouseAction::Release) {
                 return cmds;

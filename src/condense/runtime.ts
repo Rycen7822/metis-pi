@@ -1895,7 +1895,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     if (!bootTimer) return;
     clearTimeout(bootTimer);
     bootTimer = undefined;
-    try { projectionContext?.ui.setWidget("pruner-boot", undefined); } catch { /* Previous UI may be gone. */ }
+    try { projectionContext?.ui.setWidget("pruner-boot", undefined, { placement: "belowEditor" }); } catch { /* Previous UI may be gone. */ }
   };
   const releasedToolResults = new Map<string, { deltaChars: number; stubText: string; entryId?: string }>();
   const restore = (ctx: ExtensionContext) => {
@@ -1943,10 +1943,11 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
   };
   const showPrunerBootWidget = (ctx: ExtensionContext) => {
     if (!currentConfig.value.showPruneStatusLine) return;
+    if (bootTimer) clearTimeout(bootTimer);
     ctx.ui.setWidget("pruner-boot", [
       `pruner loaded — pruning ${currentConfig.value.enabled ? "ON" : "OFF"} | model: ${currentConfig.value.summarizerModel}`,
     ], { placement: "belowEditor" });
-    bootTimer = setTimeout(clearBoot, 10000);
+    bootTimer = setTimeout(clearBoot, 4000);
     bootTimer.unref?.();
   };
   const resetForStart = (ctx: ExtensionContext, clearBootWidget: boolean): number => {

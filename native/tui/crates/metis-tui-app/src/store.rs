@@ -133,6 +133,8 @@ pub struct AppStore {
     pub bg_shell: BackgroundShellWidget,
     pub condense_progress: CondenseProgressWidget,
     pub notifications: VecDeque<ToastNotification>,
+    pub transient_banner: Option<(String, Instant)>,
+    transient_banner_shown: bool,
     pending_startup_diagnostics: Vec<(NotifyLevel, String)>,
     pub tools_expanded: bool,
     pub thinking_mode: ThinkingDisplayMode,
@@ -187,6 +189,8 @@ impl AppStore {
                 saved_tokens: 0,
             },
             notifications: VecDeque::new(),
+            transient_banner: None,
+            transient_banner_shown: false,
             pending_startup_diagnostics: Vec::new(),
             tools_expanded: false,
             thinking_mode: ThinkingDisplayMode::Hidden,
@@ -344,6 +348,21 @@ impl AppStore {
     pub fn advance_working_animation(&mut self, now: Instant) -> bool {
         self.sync_working_elapsed(now);
         self.working_indicator.tick()
+    }
+
+    pub fn transient_banner_remaining(&self, now: Instant) -> Option<std::time::Duration> {
+        let (_, expires_at) = self.transient_banner.as_ref()?;
+        Some(expires_at.saturating_duration_since(now).max(std::time::Duration::from_millis(16)))
+    }
+
+    pub fn expire_transient_banner(&mut self, now: Instant) -> bool {
+        if let Some((_, expires_at)) = self.transient_banner
+            && now >= expires_at
+        {
+            self.transient_banner = None;
+            return true;
+        }
+        false
     }
 
     pub fn mark_disconnected(&mut self, reason: String, diagnostics: String) {
@@ -701,6 +720,7 @@ impl AppStore {
                 self.widgets_above.clear();
                 self.widgets_below.clear();
                 self.condense_progress.active = false;
+                self.transient_banner = None;
                 self.sync_footer_statuses();
                 if let Some(trusted) = p.project_trusted
                     && let ConnectionState::Ready { project_trusted, .. } = &mut self.connection
@@ -786,7 +806,7 @@ impl AppStore {
                     }
                 } else if p.key == "codex-summary" {
                 } else {
-                    if p.key == "metis-condense" {
+                    if matches!(p.key.as_str(), "context-prune" | "metis-condense") {
                         match p.text.as_deref() {
                             Some(txt)
                                 if txt.trim_start().starts_with('{')
@@ -822,6 +842,21 @@ impl AppStore {
                         }
                         _ => self.condense_progress.active = false,
                     }
+                } else if p.key == "pruner-boot" {
+                    match p.lines.as_deref() {
+                        Some(lines) if !lines.is_empty() && !self.transient_banner_shown => {
+                            let text = lines.join(" · ");
+                            if !text.trim().is_empty() {
+                                self.transient_banner_shown = true;
+                                self.transient_banner = Some((text, Instant::now() + std::time::Duration::from_secs(4)));
+                            }
+                        }
+                        None => self.transient_banner = None,
+                        _ => {}
+                    }
+                } else if p.lines.as_ref().is_none_or(Vec::is_empty) {
+                    upsert_keyed(&mut self.widgets_above, p.key.clone(), None);
+                    upsert_keyed(&mut self.widgets_below, p.key, None);
                 } else {
                     let target = match p.placement {
                         WidgetPlacement::BelowEditor => &mut self.widgets_below,
