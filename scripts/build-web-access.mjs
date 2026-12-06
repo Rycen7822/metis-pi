@@ -61,5 +61,10 @@ const emitted = new Set(Object.keys(metafile.outputs).map(file => basename(file)
 for (const name of readdirSync(dist)) {
   if (/^chunk-[A-Z0-9]{8}\.js$/.test(name) && !emitted.has(name)) rmSync(new URL(name, dist));
 }
-await build({ ...options, plugins: [standaloneConfig], entryPoints: ["src/pi-web-access/mcp-cli.ts"], external: externals.filter((name) => name !== "typebox") });
+await build({
+  ...options,
+  plugins: [standaloneConfig],
+  entryPoints: ["src/pi-web-access/mcp-cli.ts"],
+  external: externals.filter((name) => name !== "typebox"),
+});
 chmodSync(new URL("../src/pi-web-access/dist/mcp-cli.js", import.meta.url), 0o755);

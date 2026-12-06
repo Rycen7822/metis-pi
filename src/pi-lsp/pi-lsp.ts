@@ -15,7 +15,8 @@ const lspTool = defineTool({
   description: "Use configured LSP servers: diagnostics checks files; fix applies source fixes or organizes imports (preview unless write=true).",
   promptSnippet: "Get LSP diagnostics or preview/apply source actions",
   promptGuidelines: [
-    "Use lsp action=diagnostics for configured-server diagnostics, or action=fix for supported source actions; set kind for actions such as source.organizeImports.",
+    "Use lsp action=diagnostics for configured-server diagnostics, or action=fix for supported source actions; " +
+      "set kind for actions such as source.organizeImports.",
     "Set server only for a user-requested server or ambiguous routing. Diagnostics accepts multiple servers; fix accepts one.",
     "If a configured command is missing, report it and suggest installing it or updating metis-pi.toml [lsp].",
   ],
@@ -56,7 +57,11 @@ const lspTool = defineTool({
     const results = [];
     for (const route of routes) {
       signal?.throwIfAborted();
-      const result = await runDiagnostics(route.adapter, { root, paths: params.paths, limit: params.limit, files: route.files }, timeoutMs, signal, ctx, STATUS_KEY);
+      const result = await runDiagnostics(
+        route.adapter,
+        { root, paths: params.paths, limit: params.limit, files: route.files },
+        timeoutMs, signal, ctx, STATUS_KEY,
+      );
       signal?.throwIfAborted();
       results.push({ route, result });
     }
@@ -65,7 +70,13 @@ const lspTool = defineTool({
     return textResult(sections.join("\n\n---\n\n"), {
       root,
       skipped: skipped.map(route => ({ server: route.adapter.name, reason: route.reason, files: route.files })),
-      routes: results.map(({ route, result }) => ({ server: route.adapter.name, backend: route.adapter.name, reason: route.reason, files: route.files, details: result.details })),
+      routes: results.map(({ route, result }) => ({
+        server: route.adapter.name,
+        backend: route.adapter.name,
+        reason: route.reason,
+        files: route.files,
+        details: result.details,
+      })),
     });
   },
 });

@@ -1,9 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { join, isAbsolute } from "node:path";
 import { tmpdir } from "node:os";
 import { readExecutionConfig, writeExecutionConfig, executionConfigPath } from "../../src/execution/config.ts";
+import { getBundledToolBinaryPath } from "../../src/execution/native/binary.ts";
 import { parseMetisConfig } from "../../src/configuration/store.ts";
 
 test("execution is global only and section writes preserve other values", t => {
@@ -28,4 +29,13 @@ test("execution is global only and section writes preserve other values", t => {
   assert.equal(saved.appearance.enabled, false); assert.equal(saved.future.value, 7);
   writeExecutionConfig({ tools: { autoReasoning: true } });
   assert.equal(readExecutionConfig().tools.autoReasoning, true);
+});
+
+test("bundled helper resolution returns an absolute path without mutating PATH", () => {
+  const pathBefore = process.env.PATH;
+  const resolved = getBundledToolBinaryPath("metis_exec_bridge", { platform: "linux", arch: "x64" });
+  assert.ok(resolved && isAbsolute(resolved), "bundled helper must resolve to an absolute path");
+  assert.equal(process.env.PATH, pathBefore, "helper resolution must never inject directories into PATH");
+  const source = readFileSync(new URL("../../src/execution/native/binary.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /\bPATH\b/, "src/execution/native/binary.ts must not touch PATH");
 });

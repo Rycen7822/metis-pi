@@ -58,7 +58,7 @@ stop_when: All tests pass with zero warnings
 
 ## 只读监督 Judge 与防打转护栏
 
-全局配置 `[goal]` 与 `[goal.judge]` 定义轮次上限与 Judge 行为，详见 [参数说明](../metis-pi-config.md#goal-与-goaljudge)：
+全局配置 `[goal]` 与 `[goal.judge]` 定义轮次上限与 Judge 行为，详见 [参数说明](../../metis-pi-config.md#goal-与-goaljudge)：
 
 ```toml
 [goal]

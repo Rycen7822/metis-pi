@@ -9,7 +9,8 @@ export const METIS_CONFIG_GUIDE = "metis-pi-config.md";
 export type MetisConfig = Record<string, unknown>;
 export type ReadConfigFile = (path: string) => string | undefined;
 export const metisConfigPath = (agentDir: string) => join(agentDir, METIS_CONFIG_FILE);
-export const isMetisConfigTable = (value: unknown): value is MetisConfig => !!value && typeof value === "object" && !Array.isArray(value) && !(value instanceof Date);
+export const isMetisConfigTable = (value: unknown): value is MetisConfig =>
+  !!value && typeof value === "object" && !Array.isArray(value) && !(value instanceof Date);
 export const readOptionalConfigFile: ReadConfigFile = path => {
   try { return readFileSync(path, "utf8"); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
@@ -76,8 +77,10 @@ export function mergeMetisConfig(base: MetisConfig, overrides: MetisConfig): Met
   for (const [key, value] of Object.entries(overrides)) {
     if (value === undefined || value === null) continue;
     // Retain TOML date/time classes and unknown fields, without mutating the inputs.
-    Object.defineProperty(result, key, { value: isMetisConfigTable(value) && isMetisConfigTable(result[key]) ? mergeMetisConfig(result[key], value) : value,
-      enumerable: true, writable: true, configurable: true });
+    Object.defineProperty(result, key, {
+      value: isMetisConfigTable(value) && isMetisConfigTable(result[key]) ? mergeMetisConfig(result[key], value) : value,
+      enumerable: true, writable: true, configurable: true,
+    });
   }
   return result;
 }

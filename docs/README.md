@@ -15,5 +15,5 @@
 ## 维护
 
 - 用户侧：[支持的环境](compatibility.md)、[诊断](diagnostics.md)、[子代理生命周期](subagents/lifecycle.md)。
-- 开发者：[架构](architecture.md)、[开发与验证](development.md)、[Pi 文档指引](PI_Documentation_Guide.md)。
+- 开发者：[架构](architecture.md)、[架构决策](decisions.md)、[开发与验证](development.md)、[Pi 文档指引](PI_Documentation_Guide.md)。
 - 来源与许可：[执行模块](provenance/execution/README.md)、[子代理](provenance/subagents/README.md)、[NOTICE](../NOTICE)。

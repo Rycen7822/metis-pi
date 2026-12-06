@@ -130,7 +130,7 @@ jobs:
         if: matrix.lane.name == 'Checks'
         run: >-
           npm run lint:tests && npm run lint:comments && npm run lint:types &&
-          npm run verify:native-assets && npm run check && npm run check:test
+          npm run lint:repo && npm run verify:native-assets && npm run check && npm run check:test
       - name: Require rebuilt Web Access bundles to match the checkout
         if: runner.os == 'Linux' && matrix.lane.name == 'Web 1'
         run: |

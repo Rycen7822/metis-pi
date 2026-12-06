@@ -19,7 +19,7 @@ text(await tools.tool_search({ action: "describe", name: "neural_search" }));
 
 ## 压缩边界工具保留
 
-默认全局启用 `[toolRetention]`，覆盖普通会话与 Goal 会话中的全部 deferred 工具（含 MCP）。详见 [参数说明](../metis-pi-config.md#toolretention)。
+默认全局启用 `[toolRetention]`，覆盖普通会话与 Goal 会话中的全部 deferred 工具（含 MCP）。详见 [参数说明](../../metis-pi-config.md#toolretention)。
 
 - 上下文压缩完成后，Metis 统计上轮压缩窗口内的直接工具调用、`codemode` 嵌套调用及 `tool_search(action="describe")` 记录，按顺序合并保留：末尾 `recencyTurns`（默认 2）轮内用过或 `describe` 过的工具优先，其次是窗口调用频次前 `topK`（默认 5）个工具。
 - 使用 Metis 文本压缩时，摘要模型可额外在尾部输出 `<metis-keep-tools>` JSON 数组推荐最多 5 个工具名，经已注册 deferred 白名单校验后按模型顺序追加合并；合并后的 deferred 工具总上限为 `maxRetained`（默认 8）。所有非 `deferred` 基础工具、`tool_search`、`codemode` 及活跃 Goal 的 `update_plan` 豁免裁剪。
