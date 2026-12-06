@@ -102,7 +102,7 @@ pub struct AppState {
     pub external_editor: Option<String>,
     pub available_thinking_levels: Vec<String>,
     pub extension_shortcuts: Vec<(String, String)>,
-    pub keybinding_overrides: HashMap<String, Vec<String>>,
+    pub keybindings: crate::keybindings::KeybindingsConfig,
 
     pub last_geometry: FrameGeometry,
     pub last_transcript_rows: Vec<StyledRow>,
@@ -166,7 +166,7 @@ impl AppState {
             external_editor: None,
             available_thinking_levels: Vec::new(),
             extension_shortcuts: Vec::new(),
-            keybinding_overrides: load_keybinding_overrides(),
+            keybindings: crate::keybindings::KeybindingsConfig::load(),
             last_geometry: FrameGeometry::default(),
             last_transcript_rows: Vec::new(),
             last_clickable_cards: Vec::new(),
@@ -1240,15 +1240,14 @@ impl AppState {
             return self.handle_decision_modal_key(seq, ctx);
         }
         if self.modals.selector.is_some() {
-            return tty_seq_to_widget_key(seq, ctx)
-                .map_or_else(Vec::new, |wk| commands::handle_selector_key(self, wk));
+            return commands::handle_selector_key_seq(self, seq, ctx);
         }
         if !self.modals.overlays.is_empty() {
             return tty_seq_to_widget_key(seq, ctx)
                 .map_or_else(Vec::new, |wk| panels::handle_metis_overlay_key(self, wk));
         }
 
-        if matches_key(seq, "ctrl+c", ctx)
+        if self.matches_action("tui.input.copy", seq, ctx)
             && self.selection.has_selection()
             && self.appearance.selection_copy_enabled
             && self.appearance.selection_copy_ctrl_c
@@ -1266,9 +1265,22 @@ impl AppState {
         }
 
         if self.modals.search.is_some() {
-            if matches_key(seq, "ctrl+shift+f", ctx) || matches_key(seq, "ctrl+f", ctx) {
+            if self.matches_action("tui.altScreen.search", seq, ctx)
+                || self.matches_action("tui.altScreen.searchClose", seq, ctx)
+                || matches_key(seq, "ctrl+f", ctx)
+            {
                 self.modals.search = None;
                 return Vec::new();
+            }
+            if self.matches_action("tui.altScreen.searchPrevious", seq, ctx) {
+                commands::handle_search_key(self, metis_tui_widgets::KeyEvent::named(metis_tui_widgets::KeyCode::BackTab));
+                let view_h = usize::from(self.last_geometry.transcript.height.max(6));
+                return self.maybe_rehydrate_visible_cmds(view_h);
+            }
+            if self.matches_action("tui.altScreen.searchNext", seq, ctx) {
+                commands::handle_search_key(self, metis_tui_widgets::KeyEvent::named(metis_tui_widgets::KeyCode::Enter));
+                let view_h = usize::from(self.last_geometry.transcript.height.max(6));
+                return self.maybe_rehydrate_visible_cmds(view_h);
             }
             if let Some(wk) = tty_seq_to_widget_key(seq, ctx) {
                 commands::handle_search_key(self, wk);
@@ -1278,13 +1290,13 @@ impl AppState {
             return Vec::new();
         }
 
-        if matches_key(seq, "ctrl+c", ctx) {
+        if self.matches_action("app.clear", seq, ctx) {
             self.last_esc_at = None;
             return self.handle_ctrl_c(now);
         }
         self.last_ctrl_c_at = None;
 
-        if matches_key(seq, "ctrl+d", ctx) {
+        if self.matches_action("app.exit", seq, ctx) {
             self.last_esc_at = None;
             if self.composer.is_empty() {
                 self.should_quit = true;
@@ -1292,11 +1304,14 @@ impl AppState {
                     exit_dump: self.exit_dump,
                 }];
             }
-            self.composer.delete_forward();
-            return self.maybe_completion_query_cmd();
+            if self.matches_action("tui.editor.deleteCharForward", seq, ctx) {
+                self.composer.delete_forward();
+                return self.maybe_completion_query_cmd();
+            }
+            return Vec::new();
         }
 
-        if matches_key(seq, "escape", ctx) {
+        if self.matches_action("app.interrupt", seq, ctx) {
             if self.selection.has_selection() {
                 self.selection.clear();
                 self.last_esc_at = None;
@@ -1393,21 +1408,16 @@ impl AppState {
             }
         }
 
-        if self.matches_action("selectModel", &["ctrl+l"], seq, ctx) {
+        if self.matches_action("app.model.select", seq, ctx) {
             return commands::open_model_selector(self);
         }
-        if self.matches_action(
-            "cycleModelBackward",
-            &["ctrl+shift+p", "shift+ctrl+p", "alt+p"],
-            seq,
-            ctx,
-        ) {
+        if self.matches_action("app.model.cycleBackward", seq, ctx) {
             return commands::cycle_model(self, CycleDirection::Backward);
         }
-        if self.matches_action("cycleModelForward", &["ctrl+p"], seq, ctx) {
+        if self.matches_action("app.model.cycleForward", seq, ctx) {
             return commands::cycle_model(self, CycleDirection::Forward);
         }
-        if self.matches_action("dequeue", &["alt+up", "alt+q"], seq, ctx) {
+        if self.matches_action("app.message.dequeue", seq, ctx) {
             if !self.store.pending_steering.is_empty() || !self.store.pending_follow_up.is_empty() {
                 let req_id = self.next_req_id("clearq");
                 self.pending_ops.insert(req_id.clone(), PendingControlOp::ClearQueue);
@@ -1424,34 +1434,48 @@ impl AppState {
                 return Vec::new();
             }
         }
-        if self.matches_action("cycleThinkingLevel", &["shift+tab"], seq, ctx) {
+        if self.matches_action("app.thinking.cycle", seq, ctx) {
             return commands::cycle_thinking_level(self);
         }
-        if self.matches_action("copy", &["ctrl+x"], seq, ctx) {
+        if self.matches_action("app.message.copy", seq, ctx) {
             return commands::copy_selection_or_latest_assistant(self);
         }
-        if matches_key(seq, "ctrl+shift+f", ctx)
-            || (matches_key(seq, "ctrl+f", ctx) && self.composer.is_empty())
+        if self.matches_action("app.session.new", seq, ctx) {
+            return commands::dispatch_composer_command(self, "/new").unwrap_or_default();
+        }
+        if self.matches_action("app.session.tree", seq, ctx) {
+            return commands::open_tree_selector(self);
+        }
+        if self.matches_action("app.session.fork", seq, ctx) {
+            return commands::dispatch_composer_command(self, "/fork").unwrap_or_default();
+        }
+        if self.matches_action("app.session.resume", seq, ctx) {
+            return commands::dispatch_composer_command(self, "/resume").unwrap_or_default();
+        }
+        if (self.matches_action("tui.altScreen.search", seq, ctx) && (!matches_key(seq, "ctrl+f", ctx) || self.composer.is_empty()))
+            || (matches_key(seq, "ctrl+f", ctx)
+                && self.composer.is_empty()
+                && !self.keybindings.is_overridden_or_non_default("tui.altScreen.search"))
         {
             commands::open_search_overlay(self);
             return Vec::new();
         }
-        if matches_key(seq, "ctrl+up", ctx) || matches_key(seq, "ctrl+shift+up", ctx) {
+        if self.matches_action("tui.altScreen.previousPrompt", seq, ctx) {
             let view_h = usize::from(self.last_geometry.transcript.height.max(6));
             self.store.doc.jump_to_prompt(-1, view_h);
             return self.sync_viewport_history_cmds(view_h);
         }
-        if matches_key(seq, "ctrl+down", ctx) || matches_key(seq, "ctrl+shift+down", ctx) {
+        if self.matches_action("tui.altScreen.nextPrompt", seq, ctx) {
             let view_h = usize::from(self.last_geometry.transcript.height.max(6));
             self.store.doc.jump_to_prompt(1, view_h);
             return self.sync_viewport_history_cmds(view_h);
         }
-        if matches_key(seq, "ctrl+home", ctx) {
+        if self.matches_action("tui.altScreen.top", seq, ctx) {
             let view_h = usize::from(self.last_geometry.transcript.height.max(6));
             self.store.doc.jump_to_ratio(0.0, view_h);
             return self.sync_viewport_history_cmds(view_h);
         }
-        if self.matches_action("expandTools", &["ctrl+o"], seq, ctx) {
+        if self.matches_action("app.tools.expand", seq, ctx) {
             let expanded = self.store.toggle_tools_expanded();
             self.store.push_notification(
                 NotifyLevel::Info,
@@ -1463,7 +1487,7 @@ impl AppState {
             }
             return cmds;
         }
-        if self.matches_action("toggleThinking", &["ctrl+t"], seq, ctx) {
+        if self.matches_action("app.thinking.toggle", seq, ctx) {
             let expanded = self.store.toggle_thinking_visible();
             self.store.push_notification(
                 NotifyLevel::Info,
@@ -1481,13 +1505,13 @@ impl AppState {
             }
             return cmds;
         }
-        if self.matches_action("pasteImage", &["ctrl+v", "alt+v"], seq, ctx) {
+        if self.matches_action("app.clipboard.pasteImage", seq, ctx) {
             return vec![AppCommand::PasteFromClipboard];
         }
-        if self.matches_action("externalEditor", &["ctrl+g"], seq, ctx) {
+        if self.matches_action("app.editor.external", seq, ctx) {
             return vec![AppCommand::OpenExternalEditor];
         }
-        if self.matches_action("suspend", &["ctrl+z"], seq, ctx) {
+        if self.matches_action("app.suspend", seq, ctx) {
             return vec![AppCommand::Suspend];
         }
         if !self.store.bg_shell.sessions.is_empty() {
@@ -1521,31 +1545,35 @@ impl AppState {
         }
         if self.composer.autocomplete.is_some() {
             let page_size = self.layout_cfg.autocomplete_max_visible.clamp(3, 20);
-            if matches_key(seq, "up", ctx) {
+            if self.matches_action("tui.select.up", seq, ctx) {
                 if let Some(m) = &mut self.composer.autocomplete {
                     m.move_up();
                 }
                 return Vec::new();
             }
-            if matches_key(seq, "down", ctx) {
+            if self.matches_action("tui.select.down", seq, ctx) {
                 if let Some(m) = &mut self.composer.autocomplete {
                     m.move_down();
                 }
                 return Vec::new();
             }
-            if matches_key(seq, "pageUp", ctx) {
+            if self.matches_action("tui.select.pageUp", seq, ctx) {
                 if let Some(m) = &mut self.composer.autocomplete {
                     m.page_up(page_size);
                 }
                 return Vec::new();
             }
-            if matches_key(seq, "pageDown", ctx) {
+            if self.matches_action("tui.select.pageDown", seq, ctx) {
                 if let Some(m) = &mut self.composer.autocomplete {
                     m.page_down(page_size);
                 }
                 return Vec::new();
             }
-            if matches_key(seq, "tab", ctx) {
+            if self.matches_action("tui.select.cancel", seq, ctx) {
+                self.composer.autocomplete = None;
+                return Vec::new();
+            }
+            if self.matches_action("tui.input.tab", seq, ctx) {
                 let was_slash_name = self
                     .composer
                     .autocomplete
@@ -1557,8 +1585,10 @@ impl AppState {
                 }
                 return Vec::new();
             }
-            if matches_key(seq, "enter", ctx) || matches_key(seq, "alt+enter", ctx) {
-                let is_follow_up = matches_key(seq, "alt+enter", ctx);
+            if self.matches_action("tui.select.confirm", seq, ctx)
+                || self.matches_action("app.message.followUp", seq, ctx)
+            {
+                let is_follow_up = self.matches_action("app.message.followUp", seq, ctx);
                 let submits_command = self
                     .composer
                     .autocomplete
@@ -1578,17 +1608,39 @@ impl AppState {
             }
         }
 
-        if matches_key(seq, "pageUp", ctx) {
+        if self.matches_action("tui.altScreen.pageUp", seq, ctx) {
             let step = usize::from(self.last_geometry.transcript.height.max(6));
             self.store.doc.scroll_by(-(step as i32), step);
             return self.sync_viewport_history_cmds(step);
         }
-        if matches_key(seq, "pageDown", ctx) {
+        if self.matches_action("tui.altScreen.pageDown", seq, ctx) {
             let step = usize::from(self.last_geometry.transcript.height.max(6));
             self.store.doc.scroll_by(step as i32, step);
             return self.maybe_rehydrate_visible_cmds(step);
         }
-        if matches_key(seq, "ctrl+end", ctx) {
+        if self.matches_action("tui.altScreen.halfPageUp", seq, ctx) {
+            let view_h = usize::from(self.last_geometry.transcript.height.max(6));
+            let step = (view_h / 2).max(1);
+            self.store.doc.scroll_by(-(step as i32), view_h);
+            return self.sync_viewport_history_cmds(view_h);
+        }
+        if self.matches_action("tui.altScreen.halfPageDown", seq, ctx) {
+            let view_h = usize::from(self.last_geometry.transcript.height.max(6));
+            let step = (view_h / 2).max(1);
+            self.store.doc.scroll_by(step as i32, view_h);
+            return self.maybe_rehydrate_visible_cmds(view_h);
+        }
+        if self.matches_action("tui.altScreen.lineUp", seq, ctx) {
+            let view_h = usize::from(self.last_geometry.transcript.height.max(6));
+            self.store.doc.scroll_by(-1, view_h);
+            return self.sync_viewport_history_cmds(view_h);
+        }
+        if self.matches_action("tui.altScreen.lineDown", seq, ctx) {
+            let view_h = usize::from(self.last_geometry.transcript.height.max(6));
+            self.store.doc.scroll_by(1, view_h);
+            return self.maybe_rehydrate_visible_cmds(view_h);
+        }
+        if self.matches_action("tui.altScreen.bottom", seq, ctx) {
             self.selection.clear();
             self.store.doc.jump_to_bottom();
             let step = usize::from(self.last_geometry.transcript.height.max(6));
@@ -2182,7 +2234,10 @@ impl AppState {
     }
 
     fn handle_composer_key(&mut self, seq: &str, ctx: KeyContext) -> Vec<AppCommand> {
-        if matches_key(seq, "tab", ctx) && self.composer.autocomplete.is_none() && !self.composer.is_empty() {
+        if self.matches_action("tui.input.tab", seq, ctx)
+            && self.composer.autocomplete.is_none()
+            && !self.composer.is_empty()
+        {
             let cmds = self.maybe_completion_query_cmd();
             if !cmds.is_empty() || self.composer.autocomplete.is_some() {
                 return cmds;
@@ -2195,98 +2250,93 @@ impl AppState {
             }
             return Vec::new();
         }
-        if matches_key(seq, "alt+enter", ctx) || matches_key(seq, "ctrl+q", ctx) {
+        if self.matches_action("app.message.followUp", seq, ctx) {
             let text = self.composer.expand_text();
             return self.submit_composer_text(text, self.store.active_run_id.is_some());
         }
-        if matches_key(seq, "shift+enter", ctx) || matches_key(seq, "ctrl+j", ctx) {
+        if self.matches_action("tui.input.newLine", seq, ctx) {
             self.composer.insert_newline();
             return Vec::new();
         }
-        if matches_key(seq, "enter", ctx) {
+        if self.matches_action("tui.input.submit", seq, ctx) {
             match self.composer.handle_enter() {
                 EnterOutcome::InsertedNewline => return Vec::new(),
                 EnterOutcome::Submit(text) => return self.submit_composer_text(text, false),
             }
         }
-        if matches_key(seq, "ctrl+b", ctx) {
-            self.composer.move_left();
+        if self.matches_action("tui.editor.historyPrevious", seq, ctx) {
+            self.composer.history_prev();
             return Vec::new();
         }
-        if matches_key(seq, "ctrl+f", ctx) {
-            self.composer.move_right();
+        if self.matches_action("tui.editor.historyNext", seq, ctx) {
+            self.composer.history_next();
             return Vec::new();
         }
-        if matches_key(seq, "alt+delete", ctx) {
-            self.composer.kill_word_forward();
-            return self.maybe_completion_query_cmd();
-        }
-
-        if matches_key(seq, "backspace", ctx) {
+        if self.matches_action("tui.editor.deleteCharBackward", seq, ctx) {
             self.composer.backspace();
             return self.maybe_completion_query_cmd();
         }
-        if matches_key(seq, "delete", ctx) {
+        if self.matches_action("tui.editor.deleteCharForward", seq, ctx) {
             self.composer.delete_forward();
             return self.maybe_completion_query_cmd();
         }
-        if matches_key(seq, "alt+left", ctx) || matches_key(seq, "ctrl+left", ctx) || matches_key(seq, "alt+b", ctx) {
+        if self.matches_action("tui.editor.cursorWordLeft", seq, ctx) {
             self.composer.move_word_left();
             return Vec::new();
         }
-        if matches_key(seq, "alt+right", ctx) || matches_key(seq, "ctrl+right", ctx) || matches_key(seq, "alt+f", ctx) {
+        if self.matches_action("tui.editor.cursorWordRight", seq, ctx) {
             self.composer.move_word_right();
             return Vec::new();
         }
-        if matches_key(seq, "left", ctx) {
+        if self.matches_action("tui.editor.cursorLeft", seq, ctx) {
             self.composer.move_left();
             return Vec::new();
         }
-        if matches_key(seq, "right", ctx) {
+        if self.matches_action("tui.editor.cursorRight", seq, ctx) {
             self.composer.move_right();
             return Vec::new();
         }
-        if matches_key(seq, "up", ctx) {
+        if self.matches_action("tui.editor.cursorUp", seq, ctx) {
             self.composer.move_up();
             return Vec::new();
         }
-        if matches_key(seq, "down", ctx) {
+        if self.matches_action("tui.editor.cursorDown", seq, ctx) {
             self.composer.move_down();
             return Vec::new();
         }
-        if matches_key(seq, "home", ctx) || matches_key(seq, "ctrl+a", ctx) {
+        if self.matches_action("tui.editor.cursorLineStart", seq, ctx) {
             self.composer.move_line_start();
             return Vec::new();
         }
-        if matches_key(seq, "end", ctx) || matches_key(seq, "ctrl+e", ctx) {
+        if self.matches_action("tui.editor.cursorLineEnd", seq, ctx) {
             self.composer.move_line_end();
             return Vec::new();
         }
-        if matches_key(seq, "ctrl+k", ctx) {
+        if self.matches_action("tui.editor.deleteToLineEnd", seq, ctx) {
             self.composer.kill_to_line_end();
             return self.maybe_completion_query_cmd();
         }
-        if matches_key(seq, "ctrl+u", ctx) {
+        if self.matches_action("tui.editor.deleteToLineStart", seq, ctx) {
             self.composer.kill_to_line_start();
             return self.maybe_completion_query_cmd();
         }
-        if matches_key(seq, "ctrl+w", ctx) || matches_key(seq, "alt+backspace", ctx) {
+        if self.matches_action("tui.editor.deleteWordBackward", seq, ctx) {
             self.composer.kill_word_backward();
             return self.maybe_completion_query_cmd();
         }
-        if matches_key(seq, "alt+d", ctx) {
+        if self.matches_action("tui.editor.deleteWordForward", seq, ctx) {
             self.composer.kill_word_forward();
             return self.maybe_completion_query_cmd();
         }
-        if matches_key(seq, "ctrl+y", ctx) {
+        if self.matches_action("tui.editor.yank", seq, ctx) {
             self.composer.yank();
             return self.maybe_completion_query_cmd();
         }
-        if matches_key(seq, "alt+y", ctx) {
+        if self.matches_action("tui.editor.yankPop", seq, ctx) {
             self.composer.yank_pop();
             return self.maybe_completion_query_cmd();
         }
-        if matches_key(seq, "ctrl+-", ctx) || matches_key(seq, "ctrl+_", ctx) {
+        if self.matches_action("tui.editor.undo", seq, ctx) {
             self.composer.undo();
             return self.maybe_completion_query_cmd();
         }
@@ -2560,50 +2610,9 @@ impl AppState {
         vec![AppCommand::SendEnvelope(Box::new(host_env))]
     }
 
-    fn matches_action(&self, action: &str, defaults: &[&str], seq: &str, ctx: KeyContext) -> bool {
-        if let Some(overrides) = self.keybinding_overrides.get(action) {
-            return overrides.iter().any(|k| matches_key(seq, k, ctx));
-        }
-        defaults.iter().any(|k| matches_key(seq, k, ctx))
+    fn matches_action(&self, action: &str, seq: &str, ctx: KeyContext) -> bool {
+        self.keybindings.matches(action, seq, ctx)
     }
-}
-
-fn load_keybinding_overrides() -> HashMap<String, Vec<String>> {
-    let agent_dir = std::env::var("PI_CODING_AGENT_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .or_else(|_| std::env::var("USERPROFILE"))
-                .ok()
-                .map(|h| PathBuf::from(h).join(".pi").join("agent"))
-        });
-    let Some(path) = agent_dir.map(|d| d.join("keybindings.json")) else {
-        return HashMap::new();
-    };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return HashMap::new();
-    };
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return HashMap::new();
-    };
-    let mut out = HashMap::new();
-    for (action, val) in map {
-        let keys: Vec<String> = match val {
-            serde_json::Value::String(s) => vec![s.trim().to_ascii_lowercase()],
-            serde_json::Value::Array(arr) => arr
-                .into_iter()
-                .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
-                .filter(|s| !s.is_empty())
-                .collect(),
-            _ => Vec::new(),
-        };
-        if !keys.is_empty() {
-            out.insert(action, keys);
-        }
-    }
-    out
 }
 
 fn is_subsequence(needle: &str, haystack: &str) -> bool {

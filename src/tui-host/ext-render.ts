@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import {
+	canonicalKeybindingAction,
+	loadEffectivePiKeybindings,
+	matchVtDataToKeyId,
+} from "./keybindings-config.ts";
 import type { MetisBridgeRegistry } from "./metis-bridges/registry.ts";
 import type { NativeExtensionUIContext, NativeUiBridge } from "./native-ui-context.ts";
 import type { CompletionItem, CompletionQueryPayload, CompletionResultPayload, WidgetPlacement } from "./protocol-types.ts";
@@ -508,14 +513,27 @@ function applyBgFill(line: string, width: number, padX: number, bgAnsi: string):
 }
 
 function makeKeybindingsAdapter() {
+	const effective = loadEffectivePiKeybindings();
 	return {
 		matches(data: string, keybinding: string): boolean {
+			const action = canonicalKeybindingAction(keybinding);
+			const keys = effective[action];
+			if (keys) {
+				return keys.some((k) => matchVtDataToKeyId(data, k));
+			}
 			const seqs = KEYBINDING_MATCH_SEQUENCES[keybinding];
 			return seqs ? seqs.includes(data) : false;
 		},
 		getKeys(keybinding: string): string[] {
+			const action = canonicalKeybindingAction(keybinding);
+			if (Object.hasOwn(effective, action)) {
+				return [...(effective[action] ?? [])];
+			}
 			const text = DEFAULT_KEYBINDING_TEXT[keybinding];
 			return text ? [text] : [];
+		},
+		getEffectiveConfig(): Record<string, string[]> {
+			return { ...effective };
 		},
 	};
 }

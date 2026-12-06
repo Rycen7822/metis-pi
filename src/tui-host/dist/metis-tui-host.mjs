@@ -4,10 +4,10 @@ import { createRequire as __metisCreateRequire } from "node:module"; const requi
 // src/tui-host/cli.ts
 import { spawnSync } from "node:child_process";
 import { randomUUID as randomUUID5 } from "node:crypto";
-import { existsSync as existsSync3, readdirSync as readdirSync2, realpathSync } from "node:fs";
+import { existsSync as existsSync4, readdirSync as readdirSync2, realpathSync } from "node:fs";
 import { appendFile, readFile, unlink } from "node:fs/promises";
-import os from "node:os";
-import path4 from "node:path";
+import os2 from "node:os";
+import path5 from "node:path";
 import { fileURLToPath } from "node:url";
 
 // src/skills/tokens.ts
@@ -292,8 +292,269 @@ var NativeAuthController = class {
 
 // src/tui-host/ext-render.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync as existsSync2, readdirSync, readFileSync as readFileSync2 } from "node:fs";
+import path2 from "node:path";
+
+// src/tui-host/keybindings-config.ts
+import { existsSync, readFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
+var LEGACY_ACTION_MAP = {
+  cursorUp: "tui.editor.cursorUp",
+  cursorDown: "tui.editor.cursorDown",
+  cursorLeft: "tui.editor.cursorLeft",
+  cursorRight: "tui.editor.cursorRight",
+  cursorWordLeft: "tui.editor.cursorWordLeft",
+  cursorWordRight: "tui.editor.cursorWordRight",
+  cursorLineStart: "tui.editor.cursorLineStart",
+  cursorLineEnd: "tui.editor.cursorLineEnd",
+  jumpForward: "tui.editor.jumpForward",
+  jumpBackward: "tui.editor.jumpBackward",
+  pageUp: "tui.editor.pageUp",
+  pageDown: "tui.editor.pageDown",
+  deleteCharBackward: "tui.editor.deleteCharBackward",
+  deleteCharForward: "tui.editor.deleteCharForward",
+  deleteWordBackward: "tui.editor.deleteWordBackward",
+  deleteWordForward: "tui.editor.deleteWordForward",
+  deleteToLineStart: "tui.editor.deleteToLineStart",
+  deleteToLineEnd: "tui.editor.deleteToLineEnd",
+  yank: "tui.editor.yank",
+  yankPop: "tui.editor.yankPop",
+  undo: "tui.editor.undo",
+  newLine: "tui.input.newLine",
+  submit: "tui.input.submit",
+  tab: "tui.input.tab",
+  copy: "app.message.copy",
+  selectUp: "tui.select.up",
+  selectDown: "tui.select.down",
+  selectPageUp: "tui.select.pageUp",
+  selectPageDown: "tui.select.pageDown",
+  selectConfirm: "tui.select.confirm",
+  selectCancel: "tui.select.cancel",
+  interrupt: "app.interrupt",
+  clear: "app.clear",
+  exit: "app.exit",
+  suspend: "app.suspend",
+  cycleThinkingLevel: "app.thinking.cycle",
+  cycleModelForward: "app.model.cycleForward",
+  cycleModelBackward: "app.model.cycleBackward",
+  selectModel: "app.model.select",
+  expandTools: "app.tools.expand",
+  toggleThinking: "app.thinking.toggle",
+  toggleSessionNamedFilter: "app.session.toggleNamedFilter",
+  externalEditor: "app.editor.external",
+  followUp: "app.message.followUp",
+  dequeue: "app.message.dequeue",
+  pasteImage: "app.clipboard.pasteImage",
+  newSession: "app.session.new",
+  tree: "app.session.tree",
+  fork: "app.session.fork",
+  resume: "app.session.resume",
+  treeFoldOrUp: "app.tree.foldOrUp",
+  treeUnfoldOrDown: "app.tree.unfoldOrDown",
+  treeEditLabel: "app.tree.editLabel",
+  treeToggleLabelTimestamp: "app.tree.toggleLabelTimestamp",
+  toggleSessionPath: "app.session.togglePath",
+  toggleSessionSort: "app.session.toggleSort",
+  renameSession: "app.session.rename",
+  deleteSession: "app.session.delete",
+  deleteSessionNoninvasive: "app.session.deleteNoninvasive"
+};
+function canonicalKeybindingAction(raw) {
+  return LEGACY_ACTION_MAP[raw] ?? raw;
+}
+function normalizeKeyId(raw) {
+  const parts = raw.trim().toLowerCase().split("+").filter(Boolean);
+  if (parts.length === 0) return "";
+  let shift = false;
+  let ctrl = false;
+  let alt = false;
+  let sup = false;
+  const keys = [];
+  for (const p of parts) {
+    if (p === "shift") shift = true;
+    else if (p === "ctrl" || p === "control") ctrl = true;
+    else if (p === "alt" || p === "meta" || p === "opt" || p === "option") alt = true;
+    else if (p === "super" || p === "cmd" || p === "command") sup = true;
+    else keys.push(p === "esc" ? "escape" : p === "return" ? "enter" : p);
+  }
+  const key = keys.join("+");
+  const mods = [];
+  if (shift) mods.push("shift");
+  if (ctrl) mods.push("ctrl");
+  if (alt) mods.push("alt");
+  if (sup) mods.push("super");
+  if (key) mods.push(key);
+  return mods.join("+");
+}
+function useWindowsKeybindings(platform = process.platform, env = process.env) {
+  return platform === "win32" || platform === "linux" && Boolean(env.WSL_DISTRO_NAME || env.WSL_INTEROP);
+}
+function defaultPiKeybindings(platform = process.platform, env = process.env) {
+  const win = useWindowsKeybindings(platform, env);
+  const isWin32 = platform === "win32";
+  const isDarwin = platform === "darwin";
+  return {
+    "tui.editor.cursorUp": ["up"],
+    "tui.editor.cursorDown": ["down"],
+    "tui.editor.historyPrevious": [],
+    "tui.editor.historyNext": [],
+    "tui.editor.cursorLeft": ["left", "ctrl+b"],
+    "tui.editor.cursorRight": ["right", "ctrl+f"],
+    "tui.editor.cursorWordLeft": ["alt+left", "ctrl+left", "alt+b"],
+    "tui.editor.cursorWordRight": ["alt+right", "ctrl+right", "alt+f"],
+    "tui.editor.cursorLineStart": ["home", "ctrl+a"],
+    "tui.editor.cursorLineEnd": ["end", "ctrl+e"],
+    "tui.editor.jumpForward": ["ctrl+]"],
+    "tui.editor.jumpBackward": ["ctrl+alt+]"],
+    "tui.editor.pageUp": ["pageup", "ctrl+pageup"],
+    "tui.editor.pageDown": ["pagedown", "ctrl+pagedown"],
+    "tui.editor.deleteCharBackward": ["backspace"],
+    "tui.editor.deleteCharForward": ["delete", "ctrl+d"],
+    "tui.editor.deleteWordBackward": ["ctrl+w", "alt+backspace"],
+    "tui.editor.deleteWordForward": ["alt+d", "alt+delete"],
+    "tui.editor.deleteToLineStart": ["ctrl+u"],
+    "tui.editor.deleteToLineEnd": ["ctrl+k"],
+    "tui.editor.yank": ["ctrl+y"],
+    "tui.editor.yankPop": ["alt+y"],
+    "tui.editor.undo": isWin32 ? ["ctrl+z"] : win ? ["alt+z"] : ["ctrl+-"],
+    "tui.input.newLine": ["shift+enter", "ctrl+j"],
+    "tui.input.submit": ["enter"],
+    "tui.input.tab": ["tab"],
+    "tui.input.copy": ["ctrl+c"],
+    "tui.select.up": ["up"],
+    "tui.select.down": ["down"],
+    "tui.select.pageUp": ["pageup"],
+    "tui.select.pageDown": ["pagedown"],
+    "tui.select.confirm": ["enter"],
+    "tui.select.cancel": ["escape", "ctrl+c"],
+    "tui.altScreen.pageUp": ["pageup"],
+    "tui.altScreen.pageDown": ["pagedown"],
+    "tui.altScreen.halfPageUp": [],
+    "tui.altScreen.halfPageDown": [],
+    "tui.altScreen.lineUp": [],
+    "tui.altScreen.lineDown": [],
+    "tui.altScreen.previousPrompt": win ? ["ctrl+up"] : ["ctrl+shift+up", "ctrl+up"],
+    "tui.altScreen.nextPrompt": win ? ["ctrl+down"] : ["ctrl+shift+down", "ctrl+down"],
+    "tui.altScreen.search": win ? ["ctrl+f"] : ["ctrl+shift+f"],
+    "tui.altScreen.searchNext": ["enter", "ctrl+g"],
+    "tui.altScreen.searchPrevious": ["shift+enter", "ctrl+shift+g"],
+    "tui.altScreen.searchClose": ["escape"],
+    "tui.altScreen.top": ["ctrl+home"],
+    "tui.altScreen.bottom": ["ctrl+end"],
+    "app.interrupt": ["escape"],
+    "app.clear": ["ctrl+c"],
+    "app.exit": ["ctrl+d"],
+    "app.suspend": isWin32 ? [] : ["ctrl+z"],
+    "app.thinking.cycle": ["shift+tab"],
+    "app.thinking.save": ["ctrl+s"],
+    "app.model.cycleForward": ["ctrl+p"],
+    "app.model.cycleBackward": win ? ["alt+p"] : ["shift+ctrl+p"],
+    "app.model.select": ["ctrl+l"],
+    "app.tools.expand": ["ctrl+o"],
+    "app.thinking.toggle": ["ctrl+t"],
+    "app.session.toggleNamedFilter": ["ctrl+n"],
+    "app.editor.external": ["ctrl+g"],
+    "app.message.copy": ["ctrl+x"],
+    "app.message.followUp": win ? ["ctrl+q"] : ["alt+enter"],
+    "app.message.dequeue": win ? ["alt+q"] : ["alt+up"],
+    "app.clipboard.pasteImage": win ? ["alt+v", "ctrl+v"] : ["ctrl+v"],
+    "app.session.new": [],
+    "app.session.tree": [],
+    "app.session.fork": [],
+    "app.session.resume": [],
+    "app.tree.foldOrUp": isDarwin ? ["alt+left", "ctrl+left"] : ["ctrl+left", "alt+left"],
+    "app.tree.unfoldOrDown": isDarwin ? ["alt+right", "ctrl+right"] : ["ctrl+right", "alt+right"],
+    "app.tree.editLabel": ["shift+l"],
+    "app.tree.toggleLabelTimestamp": ["shift+t"],
+    "app.session.togglePath": ["ctrl+p"],
+    "app.session.toggleSort": ["ctrl+s"],
+    "app.session.rename": ["ctrl+r"],
+    "app.session.delete": ["ctrl+d"],
+    "app.session.deleteNoninvasive": ["ctrl+backspace"],
+    "app.models.save": ["ctrl+s"],
+    "app.models.enableAll": ["ctrl+a"],
+    "app.models.clearAll": ["ctrl+x"],
+    "app.models.toggleProvider": ["ctrl+p"],
+    "app.models.reorderUp": ["alt+up"],
+    "app.models.reorderDown": ["alt+down"],
+    "app.tree.filter.default": ["ctrl+d"],
+    "app.tree.filter.noTools": ["ctrl+t"],
+    "app.tree.filter.userOnly": ["ctrl+u"],
+    "app.tree.filter.labeledOnly": ["ctrl+l"],
+    "app.tree.filter.all": ["ctrl+a"],
+    "app.tree.filter.cycleForward": ["ctrl+o"],
+    "app.tree.filter.cycleBackward": ["shift+ctrl+o"]
+  };
+}
+function parseBindingList(val) {
+  if (typeof val === "string") {
+    const trimmed = val.trim().toLowerCase();
+    return trimmed ? [trimmed] : [];
+  }
+  if (Array.isArray(val) && val.every((x) => typeof x === "string")) {
+    const out = [];
+    for (const item of val) {
+      const trimmed = item.trim().toLowerCase();
+      if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+    }
+    return out;
+  }
+  return void 0;
+}
+function loadEffectivePiKeybindings(agentDir) {
+  const base = defaultPiKeybindings();
+  const resolvedDir = agentDir || (process.env.PI_CODING_AGENT_DIR?.trim() ? process.env.PI_CODING_AGENT_DIR.trim() : path.join(os.homedir(), ".pi", "agent"));
+  const filePath = path.join(resolvedDir, "keybindings.json");
+  if (!existsSync(filePath)) return base;
+  try {
+    const raw = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return base;
+    const map = parsed;
+    for (const [rawKey, val] of Object.entries(map)) {
+      if (rawKey === "$schema") continue;
+      const canonical = canonicalKeybindingAction(rawKey);
+      if (canonical !== rawKey && Object.hasOwn(map, canonical)) continue;
+      const list = parseBindingList(val);
+      if (list !== void 0) base[canonical] = list;
+    }
+  } catch {
+  }
+  return base;
+}
+function matchVtDataToKeyId(data, keyId) {
+  const norm = normalizeKeyId(keyId);
+  if (!norm) return false;
+  if (norm === "escape") return data === "\x1B";
+  if (norm === "enter") return data === "\r" || data === "\n";
+  if (norm === "shift+enter") return data === "\x1B[13;2u" || data === "\x1B\r";
+  if (norm === "alt+enter") return data === "\x1B\r" || data === "\x1B\n";
+  if (norm === "tab") return data === "	";
+  if (norm === "shift+tab") return data === "\x1B[Z" || data === "\x1B[1;2Z" || data === "\x1B[9;2u";
+  if (norm === "backspace") return data === "\x7F" || data === "\b";
+  if (norm === "delete") return data === "\x1B[3~";
+  if (norm === "up") return data === "\x1B[A";
+  if (norm === "down") return data === "\x1B[B";
+  if (norm === "right") return data === "\x1B[C";
+  if (norm === "left") return data === "\x1B[D";
+  if (norm === "home") return data === "\x1B[H" || data === "\x1B[1~";
+  if (norm === "end") return data === "\x1B[F" || data === "\x1B[4~";
+  if (norm === "pageup") return data === "\x1B[5~";
+  if (norm === "pagedown") return data === "\x1B[6~";
+  if (norm === "space") return data === " ";
+  if (norm.startsWith("ctrl+") && norm.length === 6) {
+    const code = norm.charCodeAt(5);
+    if (code >= 97 && code <= 122) return data === String.fromCharCode(code - 96);
+  }
+  if (norm.startsWith("alt+") && norm.length === 5) {
+    return data === `\x1B${norm[4]}`;
+  }
+  if (norm.length === 1) return data === norm;
+  return false;
+}
+
+// src/tui-host/ext-render.ts
 var NATIVE_FAST_PATH_TOOLS = /* @__PURE__ */ new Set([
   "read",
   "edit",
@@ -665,10 +926,10 @@ var HeadlessTheme = class {
 function loadHeadlessTheme(themeName, searchDirs) {
   const requested = (themeName || "dark").trim() || "dark";
   for (const dir of searchDirs) {
-    const candidate = path.join(dir, `${requested}.json`);
-    if (!existsSync(candidate)) continue;
+    const candidate = path2.join(dir, `${requested}.json`);
+    if (!existsSync2(candidate)) continue;
     try {
-      const parsed = JSON.parse(readFileSync(candidate, "utf8"));
+      const parsed = JSON.parse(readFileSync2(candidate, "utf8"));
       const appearance = parsed.appearance === "light" ? "light" : "dark";
       const baseColors = appearance === "light" ? FALLBACK_LIGHT_COLORS : FALLBACK_DARK_COLORS;
       const merged = { ...baseColors, ...parsed.colors ?? {} };
@@ -694,12 +955,12 @@ function listAvailableThemeFiles(searchDirs) {
     ["light", void 0]
   ]);
   for (const dir of searchDirs) {
-    if (!existsSync(dir)) continue;
+    if (!existsSync2(dir)) continue;
     try {
       for (const entry of readdirSync(dir)) {
         if (!entry.endsWith(".json")) continue;
         const name = entry.slice(0, -5);
-        seen.set(name, path.join(dir, entry));
+        seen.set(name, path2.join(dir, entry));
       }
     } catch {
     }
@@ -732,14 +993,27 @@ function applyBgFill(line, width, padX, bgAnsi) {
   return `${bgAnsi}${patched}\x1B[0m`;
 }
 function makeKeybindingsAdapter() {
+  const effective = loadEffectivePiKeybindings();
   return {
     matches(data, keybinding) {
+      const action = canonicalKeybindingAction(keybinding);
+      const keys = effective[action];
+      if (keys) {
+        return keys.some((k) => matchVtDataToKeyId(data, k));
+      }
       const seqs = KEYBINDING_MATCH_SEQUENCES[keybinding];
       return seqs ? seqs.includes(data) : false;
     },
     getKeys(keybinding) {
+      const action = canonicalKeybindingAction(keybinding);
+      if (Object.hasOwn(effective, action)) {
+        return [...effective[action] ?? []];
+      }
       const text = DEFAULT_KEYBINDING_TEXT[keybinding];
       return text ? [text] : [];
+    },
+    getEffectiveConfig() {
+      return { ...effective };
     }
   };
 }
@@ -1532,9 +1806,9 @@ function formatMetisWriteDiff(raw) {
   let prevNew = 0;
   const flushHunk = () => {
     if (hunkLines.length === 0) return;
-    const os2 = isAddedFile && hunkOldCount === 0 ? 0 : Math.max(1, hunkOldStart || 1);
+    const os3 = isAddedFile && hunkOldCount === 0 ? 0 : Math.max(1, hunkOldStart || 1);
     const ns = hunkNewCount === 0 ? 0 : Math.max(1, hunkNewStart || 1);
-    hunks.push(`@@ -${os2},${hunkOldCount} +${ns},${hunkNewCount} @@
+    hunks.push(`@@ -${os3},${hunkOldCount} +${ns},${hunkNewCount} @@
 ${hunkLines.join("\n")}`);
     hunkLines = [];
     hunkOldStart = 0;
@@ -1691,7 +1965,7 @@ var DeltaOffsetTracker = class {
 
 // src/tui-host/host-server.ts
 import { randomUUID as randomUUID4 } from "node:crypto";
-import path2 from "node:path";
+import path3 from "node:path";
 
 // src/tui-host/protocol-types.ts
 var PROTOCOL_MAJOR = 1;
@@ -3371,7 +3645,7 @@ var NativeHostServer = class {
   /** Requests a pre-session bootstrap decision bound to canonical cwd + bootId + one-shot requestId. */
   requestBootDecision(req) {
     const requestId = `boot-dec-${randomUUID4()}`;
-    const canonicalCwd = path2.resolve(req.cwd);
+    const canonicalCwd = path3.resolve(req.cwd);
     if (this.disposed || !this.transport.isConnected) {
       return Promise.resolve({ accepted: false, cancelled: true, timedOut: false, reason: "disconnected" });
     }
@@ -3410,7 +3684,7 @@ var NativeHostServer = class {
     if (this.consumedBootRequestIds.has(reply.requestId)) return;
     const pending = this.pendingBootDecisions.get(reply.requestId);
     if (!pending) return;
-    const replyCwd = path2.resolve(reply.canonicalCwd);
+    const replyCwd = path3.resolve(reply.canonicalCwd);
     if (reply.bootId !== pending.bootId || replyCwd !== pending.canonicalCwd) {
       this.pendingBootDecisions.delete(reply.requestId);
       this.consumedBootRequestIds.add(reply.requestId);
@@ -4124,9 +4398,9 @@ var NativeHostServer = class {
 };
 
 // src/tui-host/transport.ts
-import { chmodSync, existsSync as existsSync2, mkdirSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync as existsSync3, mkdirSync, unlinkSync } from "node:fs";
 import net from "node:net";
-import path3 from "node:path";
+import path4 from "node:path";
 var MULTIPLEX_BINARY_PREFIX_BYTES = 1 + BINARY_HEADER_BYTES;
 var BINARY_BLOCK_DELTA_HEADER_BYTES = 23;
 var BINARY_BLOCK_KIND_TEXT = 0;
@@ -4754,7 +5028,7 @@ var NativeHostTransport = class {
   async listen(endpoint) {
     const isWinPipe = endpoint.startsWith("\\\\.\\pipe\\") || endpoint.startsWith("//./pipe/");
     if (!isWinPipe) {
-      const dir = path3.dirname(endpoint);
+      const dir = path4.dirname(endpoint);
       mkdirSync(dir, { recursive: true, mode: 448 });
       if (process.platform !== "win32") {
         try {
@@ -4762,7 +5036,7 @@ var NativeHostTransport = class {
         } catch {
         }
       }
-      if (existsSync2(endpoint)) unlinkSync(endpoint);
+      if (existsSync3(endpoint)) unlinkSync(endpoint);
       this.socketPath = endpoint;
     }
     const server = net.createServer((socket) => {
@@ -4972,7 +5246,7 @@ var NativeHostTransport = class {
         server.close(() => resolve());
       });
     }
-    if (this.socketPath && existsSync2(this.socketPath)) {
+    if (this.socketPath && existsSync3(this.socketPath)) {
       try {
         unlinkSync(this.socketPath);
       } catch {
@@ -5194,7 +5468,7 @@ function resolvePairedPiModuleUrl(relPath, baseUrl = import.meta.url) {
     new URL(`../../../node_modules/@earendil-works/pi-coding-agent/dist/${relPath}`, baseUrl)
   ];
   for (const url of candidates) {
-    if (existsSync3(fileURLToPath(url))) return url.href;
+    if (existsSync4(fileURLToPath(url))) return url.href;
   }
   return void 0;
 }
@@ -5238,7 +5512,7 @@ function toEpochMs(value) {
 async function deleteSessionFileOnDisk(sessionPath) {
   const trashArgs = sessionPath.startsWith("-") ? ["--", sessionPath] : [sessionPath];
   const trashRes = spawnSync("trash", trashArgs, { encoding: "utf-8" });
-  if (trashRes.status === 0 || !existsSync3(sessionPath)) return;
+  if (trashRes.status === 0 || !existsSync4(sessionPath)) return;
   await unlink(sessionPath);
 }
 async function renameSessionFileOnDisk(sessionPath, name) {
@@ -5257,7 +5531,7 @@ function encodeBootResumeMeta(s, resolvedCwd) {
   const payload = {
     m: s.messageCount,
     t: toEpochMs(s.modified),
-    l: !s.cwd || path4.resolve(s.cwd) === resolvedCwd
+    l: !s.cwd || path5.resolve(s.cwd) === resolvedCwd
   };
   if (s.name?.trim()) payload.n = s.name.trim();
   if (preview) payload.p = preview;
@@ -5333,7 +5607,7 @@ function createBootPrompter(ctx, listSessions, listAllSessions, onBootCancelled)
       return void 0;
     },
     selectResumeSession: async (cwd, sessionDir) => {
-      const resolvedCwd = path4.resolve(cwd);
+      const resolvedCwd = path5.resolve(cwd);
       let scope = "local";
       let localSessions = listSessions ? [...await listSessions(cwd, sessionDir)] : [];
       let allSessions;
@@ -5843,9 +6117,9 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     for (const listener of listeners) listener(event);
   };
   const themeSearchDirs = [];
-  if (options.agentDir) themeSearchDirs.push(path4.join(options.agentDir, "themes"));
+  if (options.agentDir) themeSearchDirs.push(path5.join(options.agentDir, "themes"));
   const piThemeUrl = resolvePairedPiModuleUrl("modes/interactive/theme/dark.json", import.meta.url);
-  if (piThemeUrl) themeSearchDirs.push(path4.dirname(fileURLToPath(piThemeUrl)));
+  if (piThemeUrl) themeSearchDirs.push(path5.dirname(fileURLToPath(piThemeUrl)));
   const findToolArgsFromSession = (toolCallId) => {
     const sm = currentSession().sessionManager;
     const branch = sm.getBranchMetadata?.() ?? sm.getEntriesMetadata?.() ?? [];
@@ -6314,12 +6588,14 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           };
           return { models: storedPatterns ?? [] };
         }
-        case "thinking.cycle":
+        case "thinking.cycle": {
           if (!session.cycleThinkingLevel) throw new UnsupportedControlOpError(type);
-          return { level: session.cycleThinkingLevel() };
+          const level = session.cycleThinkingLevel();
+          return { level: level ?? null, supported: level !== void 0 };
+        }
         case "session.list": {
           const cwd = session.sessionManager.getCwd?.() ?? process.cwd();
-          const resolvedCwd = path4.resolve(cwd);
+          const resolvedCwd = path5.resolve(cwd);
           const scope = params.scope === "global" || params.scope === "all" ? "all" : "local";
           const rawCursor = typeof params.cursor === "string" ? Number(params.cursor) : Number(params.offset ?? 0);
           const start = Number.isInteger(rawCursor) && rawCursor >= 0 ? rawCursor : 0;
@@ -6342,7 +6618,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
               updatedAtMs: toEpochMs(s.modified),
               messageCount: s.messageCount,
               preview: firstLinePreview(s.firstMessage, 120) || s.id,
-              isLocal: !s.cwd || path4.resolve(s.cwd) === resolvedCwd
+              isLocal: !s.cwd || path5.resolve(s.cwd) === resolvedCwd
             };
             const itemBytes = Buffer.byteLength(JSON.stringify(item), "utf8") + 2;
             if (page.length > 0 && usedBytes + itemBytes > byteBudget) break;
@@ -6368,13 +6644,13 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           if (!targetPath && targetId) targetPath = sessionPathById.get(targetId);
           const currentPath = session.sessionManager.getSessionFile?.();
           const isCurrent = Boolean(
-            currentPath && (targetPath && path4.resolve(currentPath) === path4.resolve(targetPath) || targetId && targetId === session.sessionManager.getSessionId())
+            currentPath && (targetPath && path5.resolve(currentPath) === path5.resolve(targetPath) || targetId && targetId === session.sessionManager.getSessionId())
           );
           if (type === "session.rename") {
             const nextName = typeof params.name === "string" ? params.name.trim() : "";
             if (isCurrent) {
               session.sessionManager.appendSessionInfo?.(nextName);
-            } else if (targetPath && existsSync3(targetPath)) {
+            } else if (targetPath && existsSync4(targetPath)) {
               await renameSessionFileOnDisk(targetPath, nextName);
             } else {
               throw new Error(`Session not found: ${targetId}`);
@@ -6383,7 +6659,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             return { ok: true, name: nextName };
           }
           if (isCurrent) throw new Error("Cannot delete the currently active session");
-          if (!targetPath || !existsSync3(targetPath)) throw new Error(`Session not found: ${targetId}`);
+          if (!targetPath || !existsSync4(targetPath)) throw new Error(`Session not found: ${targetId}`);
           await deleteSessionFileOnDisk(targetPath);
           invalidateSessionListCache();
           return { ok: true, deleted: targetPath };
@@ -6422,7 +6698,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             if (existing.length > 0) {
               const proceed = await boundUiContext.confirm(
                 "Import session",
-                `Replace current session with ${path4.basename(inputPath)}?`
+                `Replace current session with ${path5.basename(inputPath)}?`
               );
               if (!proceed) return { cancelled: true, replaced: false };
             }
@@ -6594,39 +6870,78 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           const written = session.exportToJsonl(outPath);
           return { path: written };
         }
-        case "shortcut.invoke": {
-          const rawKey = typeof params.key === "string" ? params.key.trim().toLowerCase() : "";
-          if (!rawKey) return { handled: false };
+        case "shortcuts.list": {
+          const effectiveKeybindings = loadEffectivePiKeybindings();
           let rawShortcuts;
           try {
-            rawShortcuts = session.extensionRunner?.getShortcuts?.({});
+            rawShortcuts = session.extensionRunner?.getShortcuts?.(effectiveKeybindings);
+          } catch {
+          }
+          const shortcuts = [];
+          const add = (key, val) => {
+            const k = key.trim().toLowerCase();
+            if (!k) return;
+            const desc = val && typeof val === "object" && typeof val.description === "string" ? String(val.description) : "Extension shortcut";
+            shortcuts.push({ key: k, description: desc });
+          };
+          if (rawShortcuts instanceof Map) {
+            for (const [k, v] of rawShortcuts.entries()) add(String(k), v);
+          } else if (rawShortcuts && typeof rawShortcuts === "object") {
+            for (const [k, v] of Object.entries(rawShortcuts)) add(k, v);
+          }
+          return { shortcuts, effectiveKeybindings };
+        }
+        case "shortcut.invoke": {
+          const rawKey = typeof params.key === "string" ? normalizeKeyId(params.key) : "";
+          if (!rawKey) return { handled: false };
+          const effectiveKeybindings = loadEffectivePiKeybindings();
+          let rawShortcuts;
+          try {
+            rawShortcuts = session.extensionRunner?.getShortcuts?.(effectiveKeybindings);
           } catch {
           }
           let entry;
           if (rawShortcuts instanceof Map) {
             for (const [k, v] of rawShortcuts.entries()) {
-              if (k.toLowerCase() === rawKey) {
+              if (normalizeKeyId(String(k)) === rawKey) {
                 entry = v;
                 break;
               }
             }
           } else if (rawShortcuts && typeof rawShortcuts === "object") {
             for (const [k, v] of Object.entries(rawShortcuts)) {
-              if (k.toLowerCase() === rawKey) {
+              if (normalizeKeyId(k) === rawKey) {
                 entry = v;
                 break;
               }
             }
           }
           if (!entry?.handler) return { handled: false };
-          await entry.handler({ ui: boundUiContext, sessionManager: session.sessionManager });
+          const ctx = session.extensionRunner?.createContext?.() ?? {
+            ui: boundUiContext,
+            mode: "native-ui",
+            hasUI: Boolean(boundUiContext),
+            cwd: session.sessionManager.getCwd?.() ?? process.cwd(),
+            sessionManager: session.sessionManager,
+            model: session.model,
+            scopedModels: session.scopedModels ?? [],
+            thinkingLevel: session.getThinkingLevel?.() ?? session.thinkingLevel ?? "off",
+            isIdle: () => !session.isStreaming,
+            isProjectTrusted: () => Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? true),
+            hasPendingMessages: () => false,
+            abort: () => {
+              void session.abort?.();
+            }
+          };
+          await entry.handler(ctx);
           return { handled: true };
         }
         case "settings.get": {
           const settings = readHostSettings(runtime.services.settingsManager);
+          const effectiveKeybindings = loadEffectivePiKeybindings();
           let rawShortcuts;
           try {
-            rawShortcuts = session.extensionRunner?.getShortcuts?.({});
+            rawShortcuts = session.extensionRunner?.getShortcuts?.(effectiveKeybindings);
           } catch {
           }
           const extensionShortcuts = [];
@@ -6644,6 +6959,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           const availableThinkingLevels = typeof session.getAvailableThinkingLevels === "function" ? [...session.getAvailableThinkingLevels()] : session.model?.reasoning === false ? ["off"] : void 0;
           return {
             ...settings,
+            effectiveKeybindings,
             ...extensionShortcuts.length > 0 ? { extensionShortcuts } : {},
             ...availableThinkingLevels && availableThinkingLevels.length > 0 ? { availableThinkingLevels } : {}
           };
@@ -6733,13 +7049,13 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
         const items2 = [];
         const hasDirSep = rawPrefix.includes("/") || rawPrefix.startsWith("~/") || rawPrefix.startsWith(".");
         if (hasDirSep) {
-          const expandedPrefix = rawPrefix.startsWith("~/") ? path4.join(os.homedir(), rawPrefix.slice(2)) : rawPrefix;
+          const expandedPrefix = rawPrefix.startsWith("~/") ? path5.join(os2.homedir(), rawPrefix.slice(2)) : rawPrefix;
           const slashIdx = expandedPrefix.lastIndexOf("/");
           const dirPart = slashIdx >= 0 ? expandedPrefix.slice(0, slashIdx + 1) : "";
           const origSlashIdx = rawPrefix.lastIndexOf("/");
           const displayDir = origSlashIdx >= 0 ? rawPrefix.slice(0, origSlashIdx + 1) : "";
           const baseNeedle = (slashIdx >= 0 ? expandedPrefix.slice(slashIdx + 1) : expandedPrefix).toLowerCase();
-          const scanDir = path4.isAbsolute(dirPart) ? dirPart : path4.resolve(cwd, dirPart || ".");
+          const scanDir = path5.isAbsolute(dirPart) ? dirPart : path5.resolve(cwd, dirPart || ".");
           try {
             for (const ent of readdirSync2(scanDir, { withFileTypes: true })) {
               if (ent.name.startsWith(".") && !baseNeedle.startsWith(".")) continue;
@@ -6794,7 +7110,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
                 candidates.push({ name: `${ent.name}${isDir ? "/" : ""}`, rel, isDir, score });
               }
               if (isDir && cur.depth < 4 && (needle.length > 0 || cur.depth < 1)) {
-                queue.push({ abs: path4.join(cur.abs, ent.name), rel: cur.rel ? `${cur.rel}/${ent.name}` : ent.name, depth: cur.depth + 1 });
+                queue.push({ abs: path5.join(cur.abs, ent.name), rel: cur.rel ? `${cur.rel}/${ent.name}` : ent.name, depth: cur.depth + 1 });
               }
             }
           }
@@ -7002,7 +7318,7 @@ function isMainModule(entryArg, moduleUrl) {
   try {
     return realpathSync(entryArg) === realpathSync(target);
   } catch {
-    return path4.resolve(entryArg) === path4.resolve(target);
+    return path5.resolve(entryArg) === path5.resolve(target);
   }
 }
 if (isMainModule(process.argv[1], import.meta.url)) {

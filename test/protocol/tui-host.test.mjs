@@ -3773,3 +3773,108 @@ test("ExtensionRenderHost renders custom tools/messages, component widgets on re
 	await harness.nextFrame((f) => f.type === "view.close" && f.payload.viewId === viewId);
 	assert.equal(await customPromise, "B");
 });
+
+test("cli host loads keybindings.json, forwards extension shortcuts with full context, and reports unsupported thinking.cycle", async (t) => {
+	const tmpAgentDir = mkdtempSync(path.join(os.tmpdir(), "metis-kb-test-"));
+	t.after(() => rmSync(tmpAgentDir, { recursive: true, force: true }));
+	writeFileSync(
+		path.join(tmpAgentDir, "keybindings.json"),
+		JSON.stringify({ "tui.editor.undo": "ctrl+z", "app.suspend": [], cycleThinkingLevel: "alt+t" }),
+	);
+	const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = tmpAgentDir;
+	t.after(() => {
+		if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+	});
+
+	const sm = new FakeSessionManager("sess-kb");
+	let capturedResolvedKb;
+	let invokedCtx;
+	let cycleReturn = undefined;
+	const runtime = {
+		session: {
+			sessionManager: sm,
+			model: { provider: "openai", id: "non-reasoning", reasoning: false },
+			subscribe: () => () => {},
+			bindExtensions: async () => {},
+			prompt: async () => {},
+			abort: async () => {},
+			cycleThinkingLevel: () => cycleReturn,
+			extensionRunner: {
+				getShortcuts: (resolvedKb) => {
+					capturedResolvedKb = resolvedKb;
+					return new Map([
+						[
+							"shift+ctrl+k",
+							{
+								description: "Custom user shortcut",
+								handler: (ctx) => {
+									invokedCtx = ctx;
+								},
+							},
+						],
+					]);
+				},
+			},
+		},
+		services: { settingsManager: { isProjectTrusted: () => true } },
+		dispose: async () => {},
+	};
+
+	const harness = await createIpcHarness(t, (transport) =>
+		new NativeHostServer({
+			transport,
+			release: "0.25.0",
+			bootstrap: async (ctx) => adaptRuntimeToAdapter(runtime, [], ctx),
+		}),
+	);
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "h-kb",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+	});
+	await harness.nextFrame((f) => f.type === "host.ready");
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "sg-kb", type: "settings.get", payload: { params: {} } });
+	const sg = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "sg-kb");
+	assert.equal(sg.payload.ok, true);
+	assert.deepEqual(sg.payload.result.effectiveKeybindings["app.suspend"], []);
+	assert.deepEqual(sg.payload.result.effectiveKeybindings["tui.editor.undo"], ["ctrl+z"]);
+	assert.deepEqual(sg.payload.result.effectiveKeybindings["app.thinking.cycle"], ["alt+t"]);
+	assert.deepEqual(capturedResolvedKb["app.suspend"], []);
+	assert.equal(sg.payload.result.extensionShortcuts?.[0]?.key, "shift+ctrl+k");
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "sl-kb", type: "shortcuts.list", payload: { params: {} } });
+	const sl = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "sl-kb");
+	assert.equal(sl.payload.ok, true);
+	assert.equal(sl.payload.result.shortcuts[0].key, "shift+ctrl+k");
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "si-kb",
+		type: "shortcut.invoke",
+		payload: { key: "ctrl+shift+k", sessionEpoch: 1 },
+	});
+	const si = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "si-kb");
+	assert.equal(si.payload.ok, true);
+	assert.equal(si.payload.result.handled, true);
+	assert.equal(invokedCtx?.model?.id, "non-reasoning");
+	assert.equal(typeof invokedCtx?.isIdle, "function");
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "tc-no", type: "thinking.cycle", payload: { params: {} } });
+	const tcNo = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "tc-no");
+	assert.equal(tcNo.payload.ok, true);
+	assert.equal(tcNo.payload.result.level, null);
+	assert.equal(tcNo.payload.result.supported, false);
+
+	cycleReturn = "high";
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "tc-yes", type: "thinking.cycle", payload: { params: {} } });
+	const tcYes = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "tc-yes");
+	assert.equal(tcYes.payload.ok, true);
+	assert.equal(tcYes.payload.result.level, "high");
+	assert.equal(tcYes.payload.result.supported, true);
+});

@@ -724,7 +724,7 @@ pub fn matches_key(data: &str, key_id: &str, ctx: KeyContext) -> bool {
             || matches_modify_other_keys(data, CP_SPACE, modifier);
     }
     if key.eq_ignore_ascii_case("tab") {
-        if (modifier == MOD_SHIFT && data == "\x1b[Z") || (modifier == 0 && data == "\t") {
+        if (modifier == MOD_SHIFT && matches!(data, "\x1b[Z" | "\x1b[1;2Z")) || (modifier == 0 && data == "\t") {
             return true;
         }
         return matches_kitty(data, KittyKey::Codepoint(CP_TAB), modifier)
@@ -923,7 +923,7 @@ pub fn parse_key(data: &str, ctx: KeyContext) -> Option<String> {
                 if ctx.is_windows_terminal { "ctrl+backspace" } else { "backspace" }.to_string(),
             );
         }
-        "\x1b[Z" => return Some("shift+tab".to_string()),
+        "\x1b[Z" | "\x1b[1;2Z" => return Some("shift+tab".to_string()),
         "\x1b\r" if !ctx.kitty_active => return Some("alt+enter".to_string()),
         "\x1b " if !ctx.kitty_active => return Some("alt+space".to_string()),
         "\x1b\x7f" | "\x1b\x08" => return Some("alt+backspace".to_string()),

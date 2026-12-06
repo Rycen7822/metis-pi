@@ -55,6 +55,7 @@ pub enum PendingControlOp {
     TreeNavigate,
     ClearQueue,
     ExtRender,
+    SessionReload,
     Notice(&'static str),
 }
 
@@ -127,14 +128,14 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
             app,
             "reload",
             Message::SessionReload(SessionOpPayload { params: json!({}) }),
-            PendingControlOp::Notice("Session reloaded"),
+            PendingControlOp::SessionReload,
         ),
         "/hotkeys" => {
-            let mut keys = default_hotkeys();
+            let mut keys = default_hotkeys(&app.keybindings);
             for (shortcut, desc) in &app.extension_shortcuts {
                 keys.push(HotkeyEntry {
                     category: "Extension".into(),
-                    shortcut: shortcut.clone(),
+                    shortcut: crate::keybindings::format_key_display(shortcut),
                     description: desc.clone(),
                 });
             }
@@ -681,6 +682,158 @@ pub fn run_bash_command(
             exclude_from_context,
         }),
     )]
+}
+
+pub fn handle_selector_key_seq(
+    app: &mut AppState,
+    seq: &str,
+    ctx: metis_tui_tty::keys::KeyContext,
+) -> Vec<AppCommand> {
+    if let Some(mapped) = remap_selector_key(app, seq, ctx) {
+        return handle_selector_key(app, mapped);
+    }
+    crate::input_bridge::tty_seq_to_widget_key(seq, ctx)
+        .map_or_else(Vec::new, |wk| handle_selector_key(app, wk))
+}
+
+fn remap_selector_key(
+    app: &AppState,
+    seq: &str,
+    ctx: metis_tui_tty::keys::KeyContext,
+) -> Option<KeyEvent> {
+    let kb = &app.keybindings;
+    if let Some(selector) = &app.modals.selector {
+        match selector {
+            ActiveSelector::Thinking(_) => {
+                if kb.is_overridden_or_non_default("app.thinking.save") && kb.matches("app.thinking.save", seq, ctx) {
+                    return Some(KeyEvent::ctrl('s'));
+                }
+            }
+            ActiveSelector::ScopedModels(_) => {
+                if kb.is_overridden_or_non_default("app.models.save") && kb.matches("app.models.save", seq, ctx) {
+                    return Some(KeyEvent::ctrl('s'));
+                }
+                if kb.is_overridden_or_non_default("app.models.enableAll") && kb.matches("app.models.enableAll", seq, ctx) {
+                    return Some(KeyEvent::ctrl('a'));
+                }
+                if kb.is_overridden_or_non_default("app.models.clearAll") && kb.matches("app.models.clearAll", seq, ctx) {
+                    return Some(KeyEvent::ctrl('x'));
+                }
+                if kb.is_overridden_or_non_default("app.models.toggleProvider")
+                    && kb.matches("app.models.toggleProvider", seq, ctx)
+                {
+                    return Some(KeyEvent::ctrl('p'));
+                }
+                if kb.is_overridden_or_non_default("app.models.reorderUp") && kb.matches("app.models.reorderUp", seq, ctx) {
+                    return Some(KeyEvent::new(KeyCode::Up, metis_tui_widgets::KeyModifiers::ALT));
+                }
+                if kb.is_overridden_or_non_default("app.models.reorderDown")
+                    && kb.matches("app.models.reorderDown", seq, ctx)
+                {
+                    return Some(KeyEvent::new(KeyCode::Down, metis_tui_widgets::KeyModifiers::ALT));
+                }
+            }
+            ActiveSelector::Tree(_) => {
+                if kb.is_overridden_or_non_default("app.tree.foldOrUp") && kb.matches("app.tree.foldOrUp", seq, ctx) {
+                    return Some(KeyEvent::new(KeyCode::Left, metis_tui_widgets::KeyModifiers::CTRL));
+                }
+                if kb.is_overridden_or_non_default("app.tree.unfoldOrDown")
+                    && kb.matches("app.tree.unfoldOrDown", seq, ctx)
+                {
+                    return Some(KeyEvent::new(KeyCode::Right, metis_tui_widgets::KeyModifiers::CTRL));
+                }
+                if kb.is_overridden_or_non_default("app.tree.filter.default")
+                    && kb.matches("app.tree.filter.default", seq, ctx)
+                {
+                    return Some(KeyEvent::ctrl('d'));
+                }
+                if kb.is_overridden_or_non_default("app.tree.filter.noTools")
+                    && kb.matches("app.tree.filter.noTools", seq, ctx)
+                {
+                    return Some(KeyEvent::ctrl('t'));
+                }
+                if kb.is_overridden_or_non_default("app.tree.filter.userOnly")
+                    && kb.matches("app.tree.filter.userOnly", seq, ctx)
+                {
+                    return Some(KeyEvent::ctrl('u'));
+                }
+                if kb.is_overridden_or_non_default("app.tree.filter.labeledOnly")
+                    && kb.matches("app.tree.filter.labeledOnly", seq, ctx)
+                {
+                    return Some(KeyEvent::ctrl('l'));
+                }
+                if kb.is_overridden_or_non_default("app.tree.filter.all")
+                    && kb.matches("app.tree.filter.all", seq, ctx)
+                {
+                    return Some(KeyEvent::ctrl('a'));
+                }
+                if kb.is_overridden_or_non_default("app.tree.filter.cycleForward")
+                    && kb.matches("app.tree.filter.cycleForward", seq, ctx)
+                {
+                    return Some(KeyEvent::ctrl('o'));
+                }
+                if kb.is_overridden_or_non_default("app.tree.filter.cycleBackward")
+                    && kb.matches("app.tree.filter.cycleBackward", seq, ctx)
+                {
+                    return Some(KeyEvent::new(
+                        KeyCode::Char('o'),
+                        metis_tui_widgets::KeyModifiers {
+                            ctrl: true,
+                            shift: true,
+                            alt: false,
+                        },
+                    ));
+                }
+            }
+            ActiveSelector::Resume(_) => {
+                if kb.is_overridden_or_non_default("app.session.togglePath")
+                    && kb.matches("app.session.togglePath", seq, ctx)
+                {
+                    return Some(KeyEvent::ctrl('p'));
+                }
+                if kb.is_overridden_or_non_default("app.session.toggleSort")
+                    && kb.matches("app.session.toggleSort", seq, ctx)
+                {
+                    return Some(KeyEvent::ctrl('s'));
+                }
+                if kb.is_overridden_or_non_default("app.session.toggleNamedFilter")
+                    && kb.matches("app.session.toggleNamedFilter", seq, ctx)
+                {
+                    return Some(KeyEvent::ctrl('n'));
+                }
+                if kb.is_overridden_or_non_default("app.session.rename")
+                    && kb.matches("app.session.rename", seq, ctx)
+                {
+                    return Some(KeyEvent::ctrl('r'));
+                }
+                if kb.is_overridden_or_non_default("app.session.delete")
+                    && kb.matches("app.session.delete", seq, ctx)
+                {
+                    return Some(KeyEvent::ctrl('d'));
+                }
+            }
+            _ => {}
+        }
+    }
+    if kb.is_overridden_or_non_default("tui.select.up") && kb.matches("tui.select.up", seq, ctx) {
+        return Some(KeyEvent::named(KeyCode::Up));
+    }
+    if kb.is_overridden_or_non_default("tui.select.down") && kb.matches("tui.select.down", seq, ctx) {
+        return Some(KeyEvent::named(KeyCode::Down));
+    }
+    if kb.is_overridden_or_non_default("tui.select.pageUp") && kb.matches("tui.select.pageUp", seq, ctx) {
+        return Some(KeyEvent::named(KeyCode::PageUp));
+    }
+    if kb.is_overridden_or_non_default("tui.select.pageDown") && kb.matches("tui.select.pageDown", seq, ctx) {
+        return Some(KeyEvent::named(KeyCode::PageDown));
+    }
+    if kb.is_overridden_or_non_default("tui.select.confirm") && kb.matches("tui.select.confirm", seq, ctx) {
+        return Some(KeyEvent::named(KeyCode::Enter));
+    }
+    if kb.is_overridden_or_non_default("tui.select.cancel") && kb.matches("tui.select.cancel", seq, ctx) {
+        return Some(KeyEvent::named(KeyCode::Esc));
+    }
+    None
 }
 
 pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand> {
@@ -1493,36 +1646,96 @@ fn write_debug_dump(app: &AppState, summary: &str) -> std::io::Result<std::path:
     Ok(path)
 }
 
-fn default_hotkeys() -> Vec<HotkeyEntry> {
-    [
-        ("Navigation", "Ctrl+Up / Ctrl+Down", "Jump to previous / next user prompt (OSC 133)"),
-        ("Navigation", "PageUp / PageDown", "Scroll transcript one page"),
-        ("Navigation", "Ctrl+Shift+F", "Search transcript (whitespace-normalized)"),
-        ("Navigation", "Esc Esc", "Open session branch tree (/tree)"),
-        ("Model", "Ctrl+L", "Open model selector (/model)"),
-        ("Model", "Ctrl+P / Shift+Ctrl+P", "Cycle scoped model forward / backward"),
-        ("Model", "Shift+Tab", "Cycle thinking level (/thinking)"),
-        ("Display", "Ctrl+O", "Toggle expanded tool outputs & diffs"),
-        ("Display", "Ctrl+T", "Cycle thinking display (hidden / peek / expanded)"),
-        ("Composer", "Shift+Enter / Ctrl+J", "Insert newline in composer"),
-        ("Composer", "Ctrl+G", "Edit draft in external $EDITOR"),
-        ("Composer", "Ctrl+V / Alt+V", "Paste clipboard image or text"),
-        ("Composer", "Ctrl+X", "Copy active selection or latest assistant message"),
-        ("Composer", "Ctrl+W / Ctrl+K / Ctrl+U", "Kill word / to line end / to line start"),
-        ("Composer", "Ctrl+Y / Alt+Y / Ctrl+_", "Yank / yank-pop / fish-style undo"),
-        ("Metis", "Ctrl+]", "Hide or reopen active Questionnaire modal"),
-        ("Metis", "Alt+W / Alt+Q / Alt+E / Alt+R", "Background shells: fold / prev / next / close"),
-        ("Session", "Esc", "Cancel modal, selection, autocomplete, or active run"),
-        ("Session", "Ctrl+C Ctrl+C", "Clear draft (first) / exit Metis (second)"),
-        ("Session", "Ctrl+Z", "Suspend TUI to background shell"),
-    ]
-    .into_iter()
-    .map(|(cat, key, desc)| HotkeyEntry {
-        category: cat.to_string(),
-        shortcut: key.to_string(),
-        description: desc.to_string(),
-    })
-    .collect()
+fn default_hotkeys(kb: &crate::keybindings::KeybindingsConfig) -> Vec<HotkeyEntry> {
+    let mut entries = vec![
+        (
+            "Navigation",
+            format!(
+                "{} / {}",
+                kb.display_keys("tui.altScreen.previousPrompt"),
+                kb.display_keys("tui.altScreen.nextPrompt")
+            ),
+            "Jump to previous / next user prompt (OSC 133)",
+        ),
+        (
+            "Navigation",
+            format!(
+                "{} / {}",
+                kb.display_keys("tui.altScreen.pageUp"),
+                kb.display_keys("tui.altScreen.pageDown")
+            ),
+            "Scroll transcript one page",
+        ),
+        ("Navigation", kb.display_keys("tui.altScreen.search"), "Search transcript (whitespace-normalized)"),
+        ("Navigation", "Esc Esc".to_string(), "Open session branch tree (/tree)"),
+        ("Model", kb.display_keys("app.model.select"), "Open model selector (/model)"),
+        (
+            "Model",
+            format!(
+                "{} / {}",
+                kb.display_keys("app.model.cycleForward"),
+                kb.display_keys("app.model.cycleBackward")
+            ),
+            "Cycle scoped model forward / backward",
+        ),
+        ("Model", kb.display_keys("app.thinking.cycle"), "Cycle thinking level (/thinking)"),
+        ("Display", kb.display_keys("app.tools.expand"), "Toggle expanded tool outputs & diffs"),
+        ("Display", kb.display_keys("app.thinking.toggle"), "Toggle thinking blocks"),
+        ("Composer", kb.display_keys("tui.input.newLine"), "Insert newline in composer"),
+        ("Composer", kb.display_keys("app.message.followUp"), "Queue follow-up message while streaming"),
+        ("Composer", kb.display_keys("app.message.dequeue"), "Restore queued messages to editor"),
+        ("Composer", kb.display_keys("app.editor.external"), "Edit draft in external $EDITOR"),
+        ("Composer", kb.display_keys("app.clipboard.pasteImage"), "Paste clipboard image or text"),
+        ("Composer", kb.display_keys("app.message.copy"), "Copy active selection or latest assistant message"),
+        (
+            "Composer",
+            format!(
+                "{} / {} / {}",
+                kb.display_keys("tui.editor.deleteWordBackward"),
+                kb.display_keys("tui.editor.deleteToLineEnd"),
+                kb.display_keys("tui.editor.deleteToLineStart")
+            ),
+            "Kill word / to line end / to line start",
+        ),
+        (
+            "Composer",
+            format!(
+                "{} / {} / {}",
+                kb.display_keys("tui.editor.yank"),
+                kb.display_keys("tui.editor.yankPop"),
+                kb.display_keys("tui.editor.undo")
+            ),
+            "Yank / yank-pop / undo",
+        ),
+        ("Metis", "Ctrl+]".to_string(), "Hide or reopen active Questionnaire modal"),
+        ("Metis", "Alt+W / Alt+Q / Alt+E / Alt+R".to_string(), "Background shells: fold / prev / next / close"),
+        ("Session", kb.display_keys("app.interrupt"), "Cancel modal, selection, autocomplete, or active run"),
+        (
+            "Session",
+            format!("{} (twice)", kb.display_keys("app.clear")),
+            "Clear draft (first) / exit Metis (second)",
+        ),
+        ("Session", kb.display_keys("app.exit"), "Exit when editor is empty"),
+        ("Session", kb.display_keys("app.suspend"), "Suspend TUI to background shell"),
+    ];
+    for (action, desc) in [
+        ("app.session.new", "Start a new session (/new)"),
+        ("app.session.tree", "Open session tree (/tree)"),
+        ("app.session.fork", "Fork current session (/fork)"),
+        ("app.session.resume", "Resume a session (/resume)"),
+    ] {
+        if !kb.keys_for(action).is_empty() {
+            entries.push(("Session", kb.display_keys(action), desc));
+        }
+    }
+    entries
+        .into_iter()
+        .map(|(cat, key, desc)| HotkeyEntry {
+            category: cat.to_string(),
+            shortcut: key,
+            description: desc.to_string(),
+        })
+        .collect()
 }
 
 fn find_changelog_lines(cwd: &std::path::Path) -> Option<Vec<String>> {

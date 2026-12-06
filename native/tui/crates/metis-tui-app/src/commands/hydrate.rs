@@ -90,7 +90,18 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
         PendingControlOp::ModelCycle | PendingControlOp::ModelSet { .. } => {
             apply_model_response(app, &result);
         }
-        PendingControlOp::ThinkingCycle | PendingControlOp::ThinkingSet { .. } => {
+        PendingControlOp::ThinkingCycle => {
+            let supported = bool_field(&result, &["supported"]).unwrap_or(true);
+            if let Some(lvl) = str_field(&result, &["level", "thinkingLevel", "thinking_level"]) {
+                app.store.set_thinking_level(Some(lvl.clone()));
+                app.store
+                    .push_notification(NotifyLevel::Info, format!("Thinking level: {lvl}"));
+            } else if !supported {
+                app.store
+                    .push_notification(NotifyLevel::Info, "Current model does not support thinking");
+            }
+        }
+        PendingControlOp::ThinkingSet { .. } => {
             if let Some(lvl) = str_field(&result, &["level", "thinkingLevel", "thinking_level"]) {
                 app.store.set_thinking_level(Some(lvl.clone()));
                 app.store
@@ -304,6 +315,13 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
                     app.mark_full_dirty();
                 }
             }
+        }
+        PendingControlOp::SessionReload => {
+            app.keybindings.reload();
+            if bool_field(&result, &["cancelled"]) != Some(true) {
+                app.store.push_notification(NotifyLevel::Info, "Session reloaded");
+            }
+            cmds.extend(super::request_startup_settings_sync(app));
         }
         PendingControlOp::Notice(msg) => {
             if bool_field(&result, &["cancelled"]) != Some(true) {
@@ -892,6 +910,9 @@ fn apply_host_display_settings(app: &mut AppState, result: &Value) {
             app.available_thinking_levels = parsed;
         }
     }
+    if let Some(kb) = result.get("effectiveKeybindings").and_then(Value::as_object) {
+        app.keybindings.apply_effective_from_host(kb);
+    }
     if let Some(shortcuts) = result.get("extensionShortcuts").and_then(Value::as_array) {
         app.extension_shortcuts = shortcuts
             .iter()
@@ -904,5 +925,7 @@ fn apply_host_display_settings(app: &mut AppState, result: &Value) {
                 Some((key, desc))
             })
             .collect();
+    } else if result.get("effectiveKeybindings").is_some() {
+        app.extension_shortcuts.clear();
     }
 }

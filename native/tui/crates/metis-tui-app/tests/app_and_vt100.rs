@@ -5303,3 +5303,112 @@ fn ext_render_resize_viewport_tools_expanded_sync_and_custom_overlay_roundtrip()
     ));
     assert!(!app.modals.has_visible_overlay());
 }
+
+#[test]
+fn pi_keybindings_compat_unbind_undo_shift_tab_reload_and_extension_shortcut_passthrough() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let now = Instant::now();
+
+    app.keybindings = metis_tui_app::keybindings::KeybindingsConfig::from_json_str(
+        r#"{
+            "tui.editor.undo": "ctrl+z",
+            "app.suspend": [],
+            "app.session.new": "ctrl+shift+n",
+            "app.thinking.save": "alt+s"
+        }"#,
+        false,
+        false,
+        false,
+    );
+
+    let _ = app.handle_key_sequence("a", ctx, now);
+    let _ = app.handle_key_sequence("b", ctx, now);
+    assert_eq!(app.composer.text(), "ab");
+    let undo_cmds = app.handle_key_sequence("\x1a", ctx, now);
+    assert!(
+        !undo_cmds.iter().any(|c| matches!(c, AppCommand::Suspend)),
+        "unbound app.suspend must not suspend on Ctrl+Z"
+    );
+    assert_ne!(app.composer.text(), "ab", "Ctrl+Z mapped to tui.editor.undo must undo composer");
+
+    for seq in ["\x1b[Z", "\x1b[1;2Z", "\x1b[9;2u"] {
+        let cmds = app.handle_key_sequence(seq, ctx, now);
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                AppCommand::SendEnvelope(e) if matches!(&e.message, Message::ThinkingCycle(_))
+            )),
+            "Shift+Tab variant {seq:?} must emit ThinkingCycle"
+        );
+    }
+
+    app.pending_ops.insert("tc-unsup".into(), metis_tui_app::commands::PendingControlOp::ThinkingCycle);
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(10),
+        Message::Response(ResponsePayload {
+            request_id: "tc-unsup".into(),
+            ok: true,
+            result: Some(serde_json::json!({ "level": null, "supported": false })),
+            error: None,
+        }),
+    ));
+    assert!(
+        app.store
+            .notifications
+            .iter()
+            .any(|n| n.message.contains("does not support thinking"))
+    );
+
+    app.pending_ops.insert("sg-kb".into(), metis_tui_app::commands::PendingControlOp::StartupSettingsSync);
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(11),
+        Message::Response(ResponsePayload {
+            request_id: "sg-kb".into(),
+            ok: true,
+            result: Some(serde_json::json!({
+                "effectiveKeybindings": { "app.thinking.cycle": ["alt+t"] },
+                "extensionShortcuts": [{ "key": "alt+k", "description": "User custom shortcut" }]
+            })),
+            error: None,
+        }),
+    ));
+    let remapped = app.handle_key_sequence("\x1bt", ctx, now);
+    assert!(remapped.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e) if matches!(&e.message, Message::ThinkingCycle(_))
+    )));
+    let ext_cmds = app.handle_key_sequence("\x1bk", ctx, now);
+    assert!(ext_cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e)
+            if matches!(&e.message, Message::ShortcutInvoke(p) if p.key == "alt+k")
+    )));
+
+    app.available_thinking_levels = vec!["off".into(), "medium".into(), "high".into()];
+    metis_tui_app::commands::open_thinking_selector(&mut app);
+    let save_cmds = app.handle_key_sequence("\x1bs", ctx, now);
+    assert!(save_cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e)
+            if matches!(&e.message, Message::ThinkingSet(p) if p.persist)
+    )));
+
+    app.pending_ops.insert("rel-1".into(), metis_tui_app::commands::PendingControlOp::SessionReload);
+    let reload_cmds = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(12),
+        Message::Response(ResponsePayload {
+            request_id: "rel-1".into(),
+            ok: true,
+            result: Some(serde_json::json!({})),
+            error: None,
+        }),
+    ));
+    assert!(reload_cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::SendEnvelope(e) if matches!(&e.message, Message::SettingsGet(_))
+    )));
+}

@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { matchSkillContext } from "../skills/input.ts";
 import { NativeAuthController, type PiAuthRuntimeLike } from "./auth-ops.ts";
 import { ExtensionRenderHost, type ExtensionRunnerLike } from "./ext-render.ts";
+import { loadEffectivePiKeybindings, normalizeKeyId } from "./keybindings-config.ts";
 import { extractToolLivePreview, summarizeToolArgsFor } from "./stream-helpers.ts";
 import type {
 	HeadlessSessionAdapter,
@@ -95,9 +96,10 @@ export interface PiAgentSessionLike {
 	readonly isStreaming?: boolean;
 	readonly extensionRunner?: {
 		getRegisteredCommands?(): readonly PiRegisteredCommandLike[];
-		getShortcuts?():
-			| ReadonlyMap<string, { handler?: (ctx: unknown) => Promise<void> | void }>
-			| Record<string, { handler?: (ctx: unknown) => Promise<void> | void }>;
+		getShortcuts?(resolvedKeybindings?: Record<string, string[]>):
+			| ReadonlyMap<string, { description?: string; handler?: (ctx: unknown) => Promise<void> | void }>
+			| Record<string, { description?: string; handler?: (ctx: unknown) => Promise<void> | void }>;
+		createContext?(): unknown;
 	};
 	readonly promptTemplates?: ReadonlyArray<{ name: string; description?: string }>;
 	readonly resourceLoader?: {
@@ -1748,9 +1750,11 @@ export function adaptRuntimeToAdapter(
 					};
 					return { models: storedPatterns ?? [] };
 				}
-				case "thinking.cycle":
+				case "thinking.cycle": {
 					if (!session.cycleThinkingLevel) throw new UnsupportedControlOpError(type);
-					return { level: session.cycleThinkingLevel() };
+					const level = session.cycleThinkingLevel();
+					return { level: level ?? null, supported: level !== undefined };
+				}
 				case "session.list": {
 					const cwd = session.sessionManager.getCwd?.() ?? process.cwd();
 					const resolvedCwd = path.resolve(cwd);
@@ -2057,38 +2061,80 @@ export function adaptRuntimeToAdapter(
 					const written = session.exportToJsonl(outPath);
 					return { path: written };
 				}
-				case "shortcut.invoke": {
-					const rawKey = typeof params.key === "string" ? params.key.trim().toLowerCase() : "";
-					if (!rawKey) return { handled: false };
+				case "shortcuts.list": {
+					const effectiveKeybindings = loadEffectivePiKeybindings();
 					let rawShortcuts: unknown;
 					try {
-						rawShortcuts = session.extensionRunner?.getShortcuts?.({});
+						rawShortcuts = session.extensionRunner?.getShortcuts?.(effectiveKeybindings);
+					} catch {}
+					const shortcuts: Array<{ key: string; description: string }> = [];
+					const add = (key: string, val: unknown) => {
+						const k = key.trim().toLowerCase();
+						if (!k) return;
+						const desc =
+							val && typeof val === "object" && typeof (val as { description?: unknown }).description === "string"
+								? String((val as { description: string }).description)
+								: "Extension shortcut";
+						shortcuts.push({ key: k, description: desc });
+					};
+					if (rawShortcuts instanceof Map) {
+						for (const [k, v] of rawShortcuts.entries()) add(String(k), v);
+					} else if (rawShortcuts && typeof rawShortcuts === "object") {
+						for (const [k, v] of Object.entries(rawShortcuts)) add(k, v);
+					}
+					return { shortcuts, effectiveKeybindings };
+				}
+				case "shortcut.invoke": {
+					const rawKey = typeof params.key === "string" ? normalizeKeyId(params.key) : "";
+					if (!rawKey) return { handled: false };
+					const effectiveKeybindings = loadEffectivePiKeybindings();
+					let rawShortcuts: unknown;
+					try {
+						rawShortcuts = session.extensionRunner?.getShortcuts?.(effectiveKeybindings);
 					} catch {}
 					let entry: { handler?: (ctx: unknown) => Promise<void> | void } | undefined;
 					if (rawShortcuts instanceof Map) {
 						for (const [k, v] of rawShortcuts.entries()) {
-							if (k.toLowerCase() === rawKey) {
+							if (normalizeKeyId(String(k)) === rawKey) {
 								entry = v;
 								break;
 							}
 						}
 					} else if (rawShortcuts && typeof rawShortcuts === "object") {
 						for (const [k, v] of Object.entries(rawShortcuts)) {
-							if (k.toLowerCase() === rawKey) {
+							if (normalizeKeyId(k) === rawKey) {
 								entry = v;
 								break;
 							}
 						}
 					}
 					if (!entry?.handler) return { handled: false };
-					await entry.handler({ ui: boundUiContext, sessionManager: session.sessionManager });
+					const ctx =
+						session.extensionRunner?.createContext?.() ?? {
+							ui: boundUiContext,
+							mode: "native-ui",
+							hasUI: Boolean(boundUiContext),
+							cwd: session.sessionManager.getCwd?.() ?? process.cwd(),
+							sessionManager: session.sessionManager,
+							model: session.model,
+							scopedModels: session.scopedModels ?? [],
+							thinkingLevel: session.getThinkingLevel?.() ?? session.thinkingLevel ?? "off",
+							isIdle: () => !session.isStreaming,
+							isProjectTrusted: () => Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? true),
+							hasPendingMessages: () => false,
+							abort: () => {
+								void session.abort?.();
+							},
+						};
+					await entry.handler(ctx);
 					return { handled: true };
 				}
 				case "settings.get": {
 					const settings = readHostSettings(runtime.services.settingsManager);
+					const effectiveKeybindings = loadEffectivePiKeybindings();
 					let rawShortcuts: unknown;
 					try {
-						rawShortcuts = session.extensionRunner?.getShortcuts?.({});
+						rawShortcuts = session.extensionRunner?.getShortcuts?.(effectiveKeybindings);
 					} catch {}
 					const extensionShortcuts: Array<{ key: string; description: string }> = [];
 					const collectShortcut = (key: string, val: unknown) => {
@@ -2113,6 +2159,7 @@ export function adaptRuntimeToAdapter(
 								: undefined;
 					return {
 						...settings,
+						effectiveKeybindings,
 						...(extensionShortcuts.length > 0 ? { extensionShortcuts } : {}),
 						...(availableThinkingLevels && availableThinkingLevels.length > 0 ? { availableThinkingLevels } : {}),
 					};
