@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 
 use metis_tui_protocol::{
@@ -174,11 +175,18 @@ pub fn utf16_col_to_utf8_byte(line: &str, utf16_col: u32) -> usize {
     line.len()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VisualLineSpan {
+    byte_start: usize,
+    byte_end: usize,
+}
+
 #[derive(Debug, Clone)]
 struct VisualLinesCache {
     draft_rev: u64,
     width: usize,
     lines: Arc<[String]>,
+    spans: Arc<[VisualLineSpan]>,
     cursor_row: usize,
     cursor_col: usize,
 }
@@ -187,6 +195,7 @@ struct VisualLinesCache {
 pub struct Composer {
     buffer: String,
     cursor: usize,
+    selection_anchor: Option<usize>,
     pastes: Vec<FoldedPaste>,
     draft_rev: u64,
     preferred_col: Option<usize>,
@@ -218,6 +227,7 @@ impl Composer {
         Self {
             buffer: String::new(),
             cursor: 0,
+            selection_anchor: None,
             pastes: Vec::new(),
             draft_rev: 1,
             preferred_col: None,
@@ -241,6 +251,104 @@ impl Composer {
 
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    pub fn selection_range(&self) -> Option<Range<usize>> {
+        let anchor = self.selection_anchor?;
+        let a = snap_utf8_boundary(&self.buffer, anchor);
+        let b = snap_utf8_boundary(&self.buffer, self.cursor);
+        (a != b).then_some(a.min(b)..a.max(b))
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection_range().is_some()
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let (start, end) = self.expanded_selection_bounds()?;
+        Some(self.expand_pastes_in(&self.buffer[start..end]))
+    }
+
+    pub fn clear_selection(&mut self) -> bool {
+        self.selection_anchor.take().is_some()
+    }
+
+    pub fn set_cursor_at_byte(&mut self, byte_offset: usize) {
+        self.selection_anchor = None;
+        self.reset_cursor_move_state(true);
+        let prev = self.cursor;
+        self.cursor = snap_utf8_boundary(&self.buffer, byte_offset);
+        self.snap_cursor_out_of_marker(self.cursor >= prev);
+        self.finish_cursor_move(prev);
+    }
+
+    pub fn set_selection(&mut self, anchor: usize, cursor: usize) {
+        let mut a = snap_utf8_boundary(&self.buffer, anchor);
+        let mut b = snap_utf8_boundary(&self.buffer, cursor);
+        for span in self.marker_spans() {
+            if a > span.start && a < span.end {
+                a = if a <= b { span.start } else { span.end };
+            }
+            if b > span.start && b < span.end {
+                b = if b < a { span.start } else { span.end };
+            }
+        }
+        let prev_cursor = self.cursor;
+        let prev_anchor = self.selection_anchor;
+        self.cursor = b;
+        self.selection_anchor = (a != b).then_some(a);
+        self.reset_cursor_move_state(true);
+        if self.cursor != prev_cursor || self.selection_anchor != prev_anchor {
+            self.autocomplete = None;
+            self.bump_rev();
+        }
+    }
+
+    pub fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.expanded_selection_bounds() else {
+            self.selection_anchor = None;
+            return false;
+        };
+        self.push_undo_snapshot();
+        self.coalesce_kind = EditCoalesceKind::None;
+        self.last_action = LastAction::Other;
+        self.remove_byte_range_in_place(start, end);
+        self.preferred_col = None;
+        self.history_cursor = None;
+        self.autocomplete = None;
+        self.bump_rev();
+        true
+    }
+
+    fn expanded_selection_bounds(&self) -> Option<(usize, usize)> {
+        let range = self.selection_range()?;
+        let mut start = snap_utf8_boundary(&self.buffer, range.start);
+        let mut end = snap_utf8_boundary(&self.buffer, range.end);
+        for span in self.marker_spans() {
+            if start > span.start && start < span.end {
+                start = span.start;
+            }
+            if end > span.start && end < span.end {
+                end = span.end;
+            }
+        }
+        (start < end).then_some((start, end))
+    }
+
+    fn remove_byte_range_in_place(&mut self, start: usize, end: usize) {
+        let removed_ids: Vec<usize> = self
+            .marker_spans()
+            .into_iter()
+            .filter(|s| s.start < end && s.end > start)
+            .map(|s| s.id)
+            .collect();
+        self.buffer.replace_range(start..end, "");
+        self.cursor = start;
+        self.selection_anchor = None;
+        if !removed_ids.is_empty() {
+            self.pastes.retain(|p| !removed_ids.contains(&p.id));
+            self.renumber_pastes();
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -304,6 +412,7 @@ impl Composer {
     }
 
     fn reset_transient_edit_state(&mut self) {
+        self.selection_anchor = None;
         self.pastes.clear();
         self.preferred_col = None;
         self.coalesce_kind = EditCoalesceKind::None;
@@ -356,13 +465,18 @@ impl Composer {
     }
 
     pub fn insert_char(&mut self, ch: char) {
+        let sel = self.expanded_selection_bounds();
         let next_kind = if ch.is_whitespace() {
             EditCoalesceKind::SpaceChar
         } else {
             EditCoalesceKind::WordChar
         };
-        if self.coalesce_kind != next_kind || self.last_action != LastAction::Other {
+        if sel.is_some() || self.coalesce_kind != next_kind || self.last_action != LastAction::Other {
             self.push_undo_snapshot();
+        }
+        if let Some((start, end)) = sel {
+            self.remove_byte_range_in_place(start, end);
+            self.autocomplete = None;
         }
         self.coalesce_kind = next_kind;
         self.last_action = LastAction::Other;
@@ -376,6 +490,11 @@ impl Composer {
 
     pub fn insert_newline(&mut self) {
         self.push_undo_snapshot();
+        if let Some((start, end)) = self.expanded_selection_bounds() {
+            self.remove_byte_range_in_place(start, end);
+        } else {
+            self.selection_anchor = None;
+        }
         self.coalesce_kind = EditCoalesceKind::None;
         self.last_action = LastAction::Other;
         self.snap_cursor_out_of_marker(true);
@@ -424,6 +543,11 @@ impl Composer {
         };
 
         self.push_undo_snapshot();
+        if let Some((start, end)) = self.expanded_selection_bounds() {
+            self.remove_byte_range_in_place(start, end);
+        } else {
+            self.selection_anchor = None;
+        }
         self.coalesce_kind = EditCoalesceKind::None;
         self.last_action = LastAction::Other;
         self.snap_cursor_out_of_marker(true);
@@ -453,6 +577,9 @@ impl Composer {
 
     /// Delete one grapheme (or an entire atomic `[paste #N +L lines]` marker) before the cursor.
     pub fn backspace(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         if self.cursor == 0 {
             return;
         }
@@ -476,6 +603,9 @@ impl Composer {
 
     /// Delete one grapheme (or an entire atomic paste marker) at/after the cursor.
     pub fn delete_forward(&mut self) {
+        if self.delete_selection() {
+            return;
+        }
         if self.cursor >= self.buffer.len() {
             return;
         }
@@ -514,6 +644,14 @@ impl Composer {
     /// Move cursor left by one grapheme (jumping atomically over paste markers).
     pub fn move_left(&mut self) {
         self.reset_cursor_move_state(true);
+        if let Some(range) = self.selection_range() {
+            self.selection_anchor = None;
+            let prev = self.cursor;
+            self.cursor = range.start;
+            self.finish_cursor_move(prev);
+            return;
+        }
+        self.selection_anchor = None;
         if self.cursor == 0 {
             return;
         }
@@ -529,6 +667,14 @@ impl Composer {
     /// Move cursor right by one grapheme (jumping atomically over paste markers).
     pub fn move_right(&mut self) {
         self.reset_cursor_move_state(true);
+        if let Some(range) = self.selection_range() {
+            self.selection_anchor = None;
+            let prev = self.cursor;
+            self.cursor = range.end;
+            self.finish_cursor_move(prev);
+            return;
+        }
+        self.selection_anchor = None;
         if self.cursor >= self.buffer.len() {
             return;
         }
@@ -542,6 +688,7 @@ impl Composer {
     }
 
     pub fn move_line_start(&mut self) {
+        self.selection_anchor = None;
         self.reset_cursor_move_state(true);
         let prev = self.cursor;
         self.cursor = self.current_line_start();
@@ -549,6 +696,7 @@ impl Composer {
     }
 
     pub fn move_line_end(&mut self) {
+        self.selection_anchor = None;
         self.reset_cursor_move_state(true);
         let prev = self.cursor;
         self.cursor = self.current_line_end();
@@ -556,6 +704,7 @@ impl Composer {
     }
 
     pub fn move_word_left(&mut self) {
+        self.selection_anchor = None;
         self.reset_cursor_move_state(true);
         let prev = self.cursor;
         self.cursor = self.find_prev_word_start(self.cursor);
@@ -564,6 +713,7 @@ impl Composer {
     }
 
     pub fn move_word_right(&mut self) {
+        self.selection_anchor = None;
         self.reset_cursor_move_state(true);
         let prev = self.cursor;
         self.cursor = self.find_next_word_end(self.cursor);
@@ -571,8 +721,98 @@ impl Composer {
         self.finish_cursor_move(prev);
     }
 
+    fn extend_selection_to(&mut self, target: usize, prefer_end: bool, clear_preferred_col: bool) {
+        let anchor = self.selection_anchor.unwrap_or(self.cursor);
+        self.reset_cursor_move_state(clear_preferred_col);
+        let prev = self.cursor;
+        self.cursor = snap_utf8_boundary(&self.buffer, target);
+        self.snap_cursor_out_of_marker(prefer_end);
+        self.selection_anchor = (anchor != self.cursor).then_some(anchor);
+        self.finish_cursor_move(prev);
+    }
+
+    pub fn select_left(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let target = if let Some(span) = self.marker_containing_or_ending_at(self.cursor) {
+            span.start
+        } else {
+            self.prev_grapheme_boundary(self.cursor)
+        };
+        self.extend_selection_to(target, false, true);
+    }
+
+    pub fn select_right(&mut self) {
+        if self.cursor >= self.buffer.len() {
+            return;
+        }
+        let target = if let Some(span) = self.marker_starting_at_or_containing(self.cursor) {
+            span.end
+        } else {
+            self.next_grapheme_boundary(self.cursor)
+        };
+        self.extend_selection_to(target, true, true);
+    }
+
+    pub fn select_word_left(&mut self) {
+        let target = self.find_prev_word_start(self.cursor);
+        self.extend_selection_to(target, false, true);
+    }
+
+    pub fn select_word_right(&mut self) {
+        let target = self.find_next_word_end(self.cursor);
+        self.extend_selection_to(target, true, true);
+    }
+
+    pub fn select_line_start(&mut self) {
+        let target = self.current_line_start();
+        self.extend_selection_to(target, false, true);
+    }
+
+    pub fn select_line_end(&mut self) {
+        let target = self.current_line_end();
+        self.extend_selection_to(target, true, true);
+    }
+
+    pub fn select_up(&mut self) {
+        let line_start = self.current_line_start();
+        if line_start == 0 {
+            self.extend_selection_to(0, false, false);
+            return;
+        }
+        let col = self
+            .preferred_col
+            .unwrap_or_else(|| display_width(&self.buffer[line_start..self.cursor]));
+        self.preferred_col = Some(col);
+        let prev_end = line_start - 1;
+        let prev_start = self.buffer[..prev_end].rfind('\n').map_or(0, |p| p + 1);
+        let target = byte_offset_for_display_col(&self.buffer[prev_start..prev_end], col) + prev_start;
+        self.extend_selection_to(target, false, false);
+    }
+
+    pub fn select_down(&mut self) {
+        let line_start = self.current_line_start();
+        let line_end = self.current_line_end();
+        if line_end >= self.buffer.len() {
+            self.extend_selection_to(line_end, true, false);
+            return;
+        }
+        let col = self
+            .preferred_col
+            .unwrap_or_else(|| display_width(&self.buffer[line_start..self.cursor]));
+        self.preferred_col = Some(col);
+        let next_start = line_end + 1;
+        let next_end = self.buffer[next_start..]
+            .find('\n')
+            .map_or(self.buffer.len(), |off| next_start + off);
+        let target = byte_offset_for_display_col(&self.buffer[next_start..next_end], col) + next_start;
+        self.extend_selection_to(target, true, false);
+    }
+
     /// Sticky-column vertical navigation UP (falls back to history navigation on first line).
     pub fn move_up(&mut self) -> bool {
+        self.selection_anchor = None;
         self.reset_cursor_move_state(false);
         let line_start = self.current_line_start();
         if line_start == 0 {
@@ -599,6 +839,7 @@ impl Composer {
 
     /// Sticky-column vertical navigation DOWN (falls back to history navigation on last line).
     pub fn move_down(&mut self) -> bool {
+        self.selection_anchor = None;
         self.reset_cursor_move_state(false);
         let line_start = self.current_line_start();
         let line_end = self.current_line_end();
@@ -741,6 +982,7 @@ impl Composer {
         let Some(prev) = self.undo_stack.pop_back() else {
             return false;
         };
+        self.selection_anchor = None;
         self.redo_stack.push(self.snapshot());
         self.restore_snapshot(prev);
         self.coalesce_kind = EditCoalesceKind::None;
@@ -755,6 +997,7 @@ impl Composer {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
+        self.selection_anchor = None;
         self.undo_stack.push_back(self.snapshot());
         self.restore_snapshot(next);
         self.coalesce_kind = EditCoalesceKind::None;
@@ -805,6 +1048,7 @@ impl Composer {
         let entry = &self.history[next_idx];
         self.buffer = entry.text.clone();
         self.cursor = self.buffer.len();
+        self.selection_anchor = None;
         self.attached_images = entry.images.clone();
         self.pastes.clear();
         self.preferred_col = None;
@@ -837,6 +1081,7 @@ impl Composer {
             }
         }
         self.preferred_col = None;
+        self.selection_anchor = None;
         self.autocomplete = None;
         self.bump_rev();
         true
@@ -1037,6 +1282,7 @@ impl Composer {
         }
 
         let mut visual_lines = Vec::new();
+        let mut visual_spans = Vec::new();
         let mut cursor_row = 0usize;
         let mut cursor_col = 0usize;
         let mut offset = 0usize;
@@ -1053,15 +1299,26 @@ impl Composer {
                     cursor_col = 0;
                 }
                 visual_lines.push(String::new());
+                visual_spans.push(VisualLineSpan {
+                    byte_start: offset,
+                    byte_end: offset,
+                });
                 offset = line_end;
                 continue;
             }
 
             if logical.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
                 let base_row = visual_lines.len();
+                let mut chunk_start = offset;
                 for chunk in logical.as_bytes().chunks(width) {
                     let s = std::str::from_utf8(chunk).unwrap_or("");
+                    let chunk_end = chunk_start + chunk.len();
                     visual_lines.push(s.to_string());
+                    visual_spans.push(VisualLineSpan {
+                        byte_start: chunk_start,
+                        byte_end: chunk_end,
+                    });
+                    chunk_start = chunk_end;
                 }
                 if self.cursor >= offset && self.cursor <= line_end {
                     let rel = self.cursor - offset;
@@ -1069,6 +1326,10 @@ impl Composer {
                     cursor_col = rel % width;
                     if self.cursor == line_end && logical.len().is_multiple_of(width) {
                         visual_lines.push(String::new());
+                        visual_spans.push(VisualLineSpan {
+                            byte_start: line_end,
+                            byte_end: line_end,
+                        });
                     }
                 }
                 offset = line_end;
@@ -1078,11 +1339,17 @@ impl Composer {
             let mut cur_line = String::new();
             let mut cur_w = 0usize;
             let mut local_off = offset;
+            let mut row_start = offset;
 
             for g in logical.graphemes(true) {
                 let gw = metis_tui_render::grapheme_width(g).max(1);
                 if cur_w > 0 && cur_w + gw > width {
                     visual_lines.push(std::mem::take(&mut cur_line));
+                    visual_spans.push(VisualLineSpan {
+                        byte_start: row_start,
+                        byte_end: local_off,
+                    });
+                    row_start = local_off;
                     cur_w = 0;
                 }
                 if self.cursor == local_off {
@@ -1097,6 +1364,11 @@ impl Composer {
             if self.cursor == line_end {
                 if cur_w >= width {
                     visual_lines.push(std::mem::take(&mut cur_line));
+                    visual_spans.push(VisualLineSpan {
+                        byte_start: row_start,
+                        byte_end: line_end,
+                    });
+                    row_start = line_end;
                     cursor_row = visual_lines.len();
                     cursor_col = 0;
                 } else {
@@ -1105,21 +1377,147 @@ impl Composer {
                 }
             }
             visual_lines.push(cur_line);
+            visual_spans.push(VisualLineSpan {
+                byte_start: row_start,
+                byte_end: line_end,
+            });
             offset = line_end;
         }
 
         if visual_lines.is_empty() {
             visual_lines.push(String::new());
+            visual_spans.push(VisualLineSpan {
+                byte_start: 0,
+                byte_end: 0,
+            });
         }
         let lines: Arc<[String]> = Arc::from(visual_lines);
+        let spans: Arc<[VisualLineSpan]> = Arc::from(visual_spans);
         *self.visual_cache.borrow_mut() = Some(VisualLinesCache {
             draft_rev: self.draft_rev,
             width,
             lines: Arc::clone(&lines),
+            spans,
             cursor_row,
             cursor_col,
         });
         (lines, cursor_row, cursor_col)
+    }
+
+    pub fn visual_scroll_y(&self, inner_width: usize, inner_height: usize) -> usize {
+        let (_, cursor_row, _) = self.visual_lines_and_cursor_arc(inner_width);
+        let visible_h = inner_height.max(1);
+        if cursor_row >= visible_h {
+            cursor_row + 1 - visible_h
+        } else {
+            0
+        }
+    }
+
+    pub fn byte_offset_at_visual(&self, inner_width: usize, visual_row: usize, visual_col: usize) -> usize {
+        let _ = self.visual_lines_and_cursor_arc(inner_width);
+        let cache_ref = self.visual_cache.borrow();
+        let Some(cached) = cache_ref.as_ref() else {
+            return 0;
+        };
+        if cached.spans.is_empty() {
+            return 0;
+        }
+        let clamped_row = visual_row.min(cached.spans.len() - 1);
+        let span = cached.spans[clamped_row];
+        let slice = &self.buffer[span.byte_start..span.byte_end];
+        let mut cur_w = 0usize;
+        let mut local_off = 0usize;
+        for g in slice.graphemes(true) {
+            let gw = metis_tui_render::grapheme_width(g).max(1);
+            if visual_col < cur_w + gw {
+                return span.byte_start + local_off;
+            }
+            cur_w += gw;
+            local_off += g.len();
+        }
+        span.byte_end
+    }
+
+    pub fn word_range_at_byte(&self, byte_offset: usize) -> Range<usize> {
+        let pos = snap_utf8_boundary(&self.buffer, byte_offset);
+        for span in self.marker_spans() {
+            if pos >= span.start && pos < span.end {
+                return span.start..span.end;
+            }
+        }
+        let line_start = self.buffer[..pos].rfind('\n').map_or(0, |p| p + 1);
+        let line_end = self.buffer[pos..].find('\n').map_or(self.buffer.len(), |off| pos + off);
+        if line_start == line_end {
+            return pos..pos;
+        }
+        let probe = if pos >= line_end {
+            self.prev_grapheme_boundary(line_end).max(line_start)
+        } else {
+            pos
+        };
+        let Some(ch) = self.buffer[probe..line_end].chars().next() else {
+            return pos..pos;
+        };
+        let classify = |c: char| -> u8 {
+            if c.is_alphanumeric() || c == '_' {
+                1
+            } else if c.is_whitespace() {
+                2
+            } else {
+                3
+            }
+        };
+        let cls = classify(ch);
+        let mut start = probe;
+        while start > line_start {
+            let prev = self.prev_grapheme_boundary(start);
+            if self.buffer[prev..start].chars().next().is_some_and(|c| classify(c) == cls) {
+                start = prev;
+            } else {
+                break;
+            }
+        }
+        let mut end = self.next_grapheme_boundary(probe).min(line_end);
+        while end < line_end {
+            let next = self.next_grapheme_boundary(end).min(line_end);
+            if self.buffer[end..next].chars().next().is_some_and(|c| classify(c) == cls) {
+                end = next;
+            } else {
+                break;
+            }
+        }
+        start..end
+    }
+
+    pub fn line_range_at_byte(&self, byte_offset: usize) -> Range<usize> {
+        let pos = snap_utf8_boundary(&self.buffer, byte_offset);
+        let start = self.buffer[..pos].rfind('\n').map_or(0, |p| p + 1);
+        let end = self.buffer[pos..].find('\n').map_or(self.buffer.len(), |off| pos + off);
+        start..end
+    }
+
+    pub fn visual_selection_cols_for_row(&self, inner_width: usize, visual_row: usize) -> Option<(usize, usize)> {
+        let (sel_start, sel_end) = self.expanded_selection_bounds()?;
+        let _ = self.visual_lines_and_cursor_arc(inner_width);
+        let cache_ref = self.visual_cache.borrow();
+        let cached = cache_ref.as_ref()?;
+        let span = *cached.spans.get(visual_row)?;
+        let spans_newline = sel_start <= span.byte_end
+            && sel_end > span.byte_end
+            && self.buffer.as_bytes().get(span.byte_end) == Some(&b'\n');
+        let ov_start = sel_start.max(span.byte_start);
+        let ov_end = sel_end.min(span.byte_end);
+        if ov_start >= ov_end && !spans_newline {
+            return None;
+        }
+        let slice = &self.buffer[span.byte_start..span.byte_end];
+        let col_start = display_width(&slice[..(ov_start - span.byte_start)]);
+        let mut col_end = display_width(&slice[..(ov_end.max(ov_start) - span.byte_start)]);
+        if spans_newline {
+            col_end = (col_end + 1).min(inner_width.max(1));
+        }
+        (col_end > col_start).then_some((col_start, col_end))
     }
 
     pub fn marker_spans(&self) -> Vec<MarkerSpan> {
@@ -1208,6 +1606,7 @@ impl Composer {
     }
 
     fn kill_range(&mut self, mut start: usize, mut end: usize, forward: bool) {
+        self.selection_anchor = None;
         self.push_undo_snapshot();
         self.coalesce_kind = EditCoalesceKind::None;
         if let Some(span) = self.marker_containing_or_ending_at(start)

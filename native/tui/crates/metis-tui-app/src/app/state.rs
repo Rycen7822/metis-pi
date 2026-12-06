@@ -1290,13 +1290,20 @@ impl AppState {
         }
 
         if self.matches_action("tui.input.copy", seq, ctx)
-            && self.selection.has_selection()
+            && (self.selection.has_selection() || self.composer.has_selection())
             && self.appearance.selection_copy_enabled
             && self.appearance.selection_copy_ctrl_c
         {
-            self.sync_last_transcript_rows();
-            let copied = self.selection.extract_text(&self.last_transcript_rows);
-            self.selection.clear();
+            let copied = if self.composer.has_selection() {
+                let text = self.composer.selected_text();
+                self.composer.clear_selection();
+                text
+            } else {
+                self.sync_last_transcript_rows();
+                let text = self.selection.extract_text(&self.last_transcript_rows);
+                self.selection.clear();
+                text
+            };
             if let Some(text) = copied {
                 let chars = text.chars().count();
                 self.store
@@ -1354,8 +1361,9 @@ impl AppState {
         }
 
         if self.matches_action("app.interrupt", seq, ctx) {
-            if self.selection.has_selection() {
+            if self.selection.has_selection() || self.composer.has_selection() {
                 self.selection.clear();
+                self.composer.clear_selection();
                 self.last_esc_at = None;
                 return Vec::new();
             }
@@ -1970,6 +1978,39 @@ impl AppState {
             }
             MouseAction::Press if event.button == MouseButton::Left => {
                 self.last_left_press = Some((event.x, event.y));
+                let comp_box = self.last_geometry.composer_box;
+                let comp_inner = self.last_geometry.composer_inner;
+                if !self.store.connection.is_disconnected()
+                    && comp_box.contains(event.x, event.y)
+                    && !comp_inner.is_empty()
+                {
+                    self.selection.clear();
+                    let inner_w = usize::from(comp_inner.width.max(1));
+                    let inner_h = usize::from(comp_inner.height.max(1));
+                    let scroll_y = self.composer.visual_scroll_y(inner_w, inner_h);
+                    let local_y = usize::from(
+                        event.y.clamp(comp_inner.y, comp_inner.bottom().saturating_sub(1)) - comp_inner.y,
+                    );
+                    let local_x = usize::from(event.x.clamp(comp_inner.x, comp_inner.right()) - comp_inner.x);
+                    let byte_off = self.composer.byte_offset_at_visual(inner_w, scroll_y + local_y, local_x);
+                    match self.selection.next_composer_click_count(event.x, event.y, now) {
+                        2 => {
+                            let range = self.composer.word_range_at_byte(byte_off);
+                            self.composer.set_selection(range.start, range.end);
+                        }
+                        3 => {
+                            let range = self.composer.line_range_at_byte(byte_off);
+                            self.composer.set_selection(range.start, range.end);
+                        }
+                        _ => {
+                            self.composer.set_cursor_at_byte(byte_off);
+                            self.selection.dragging_composer = true;
+                            self.selection.composer_anchor_byte = Some(byte_off);
+                        }
+                    }
+                    return Vec::new();
+                }
+                self.composer.clear_selection();
                 if !scrollbar.is_empty() && scrollbar.contains(event.x, event.y) {
                     self.selection.clear();
                     self.selection.dragging_scrollbar = true;
@@ -1989,6 +2030,25 @@ impl AppState {
                 }
             }
             MouseAction::Drag if event.button == MouseButton::Left => {
+                if self.selection.dragging_composer
+                    && let Some(anchor) = self.selection.composer_anchor_byte
+                {
+                    let comp_inner = self.last_geometry.composer_inner;
+                    if !comp_inner.is_empty() {
+                        let inner_w = usize::from(comp_inner.width.max(1));
+                        let inner_h = usize::from(comp_inner.height.max(1));
+                        let scroll_y = self.composer.visual_scroll_y(inner_w, inner_h);
+                        let local_y = usize::from(
+                            event.y.clamp(comp_inner.y, comp_inner.bottom().saturating_sub(1)) - comp_inner.y,
+                        );
+                        let local_x =
+                            usize::from(event.x.clamp(comp_inner.x, comp_inner.right()) - comp_inner.x);
+                        let cur_off =
+                            self.composer.byte_offset_at_visual(inner_w, scroll_y + local_y, local_x);
+                        self.composer.set_selection(anchor, cur_off);
+                    }
+                    return Vec::new();
+                }
                 if self.selection.dragging_scrollbar && !scrollbar.is_empty() {
                     let clamped_y = event.y.clamp(scrollbar.y, scrollbar.bottom().saturating_sub(1));
                     let ratio = f64::from(clamped_y - scrollbar.y)
@@ -2011,7 +2071,21 @@ impl AppState {
                     return vec![AppCommand::PasteFromClipboard];
                 }
                 let clicked_pos = self.last_left_press.take();
+                let was_composer_drag = self.selection.dragging_composer;
                 self.selection.on_release();
+                if was_composer_drag {
+                    if clicked_pos != Some((event.x, event.y))
+                        && self.appearance.selection_copy_enabled
+                        && self.copy_on_select
+                        && let Some(text) = self.composer.selected_text()
+                    {
+                        let chars = text.chars().count();
+                        self.store
+                            .push_notification(NotifyLevel::Info, format!("Copied {chars} chars"));
+                        return vec![AppCommand::CopyToClipboard(text)];
+                    }
+                    return Vec::new();
+                }
                 if clicked_pos != Some((event.x, event.y))
                     && self.appearance.selection_copy_enabled
                     && self.copy_on_select
@@ -2364,13 +2438,49 @@ impl AppState {
             self.composer.history_next();
             return Vec::new();
         }
-        if self.matches_action("tui.editor.deleteCharBackward", seq, ctx) {
+        if self.matches_action("tui.editor.deleteCharBackward", seq, ctx)
+            || matches_key(seq, "shift+backspace", ctx)
+        {
             self.composer.backspace();
             return self.maybe_completion_query_cmd();
         }
-        if self.matches_action("tui.editor.deleteCharForward", seq, ctx) {
+        if self.matches_action("tui.editor.deleteCharForward", seq, ctx)
+            || matches_key(seq, "shift+delete", ctx)
+        {
             self.composer.delete_forward();
             return self.maybe_completion_query_cmd();
+        }
+        if matches_key(seq, "ctrl+shift+left", ctx) || matches_key(seq, "alt+shift+left", ctx) {
+            self.composer.select_word_left();
+            return Vec::new();
+        }
+        if matches_key(seq, "ctrl+shift+right", ctx) || matches_key(seq, "alt+shift+right", ctx) {
+            self.composer.select_word_right();
+            return Vec::new();
+        }
+        if matches_key(seq, "shift+left", ctx) {
+            self.composer.select_left();
+            return Vec::new();
+        }
+        if matches_key(seq, "shift+right", ctx) {
+            self.composer.select_right();
+            return Vec::new();
+        }
+        if matches_key(seq, "shift+up", ctx) {
+            self.composer.select_up();
+            return Vec::new();
+        }
+        if matches_key(seq, "shift+down", ctx) {
+            self.composer.select_down();
+            return Vec::new();
+        }
+        if matches_key(seq, "shift+home", ctx) {
+            self.composer.select_line_start();
+            return Vec::new();
+        }
+        if matches_key(seq, "shift+end", ctx) {
+            self.composer.select_line_end();
+            return Vec::new();
         }
         if self.matches_action("tui.editor.cursorWordLeft", seq, ctx) {
             self.composer.move_word_left();

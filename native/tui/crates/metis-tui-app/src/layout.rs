@@ -84,17 +84,35 @@ pub struct FrameGeometry {
 pub struct MouseSelectionState {
     pub dragging: bool,
     pub dragging_scrollbar: bool,
+    pub dragging_composer: bool,
+    pub composer_anchor_byte: Option<usize>,
     anchor: Option<SelectionPoint>,
     pub active_range: Option<SelectionRange>,
     last_click: Option<(Instant, u16, u16, u8)>,
+    last_composer_click: Option<(Instant, u16, u16, u8)>,
 }
 
 impl MouseSelectionState {
     pub fn clear(&mut self) {
         self.dragging = false;
         self.dragging_scrollbar = false;
+        self.dragging_composer = false;
+        self.composer_anchor_byte = None;
         self.anchor = None;
         self.active_range = None;
+    }
+
+    pub fn next_composer_click_count(&mut self, x: u16, y: u16, now: Instant) -> u8 {
+        let count = match self.last_composer_click {
+            Some((at, lx, ly, prev))
+                if now.duration_since(at) <= MULTI_CLICK_WINDOW && lx == x && ly == y =>
+            {
+                (prev % 3) + 1
+            }
+            _ => 1,
+        };
+        self.last_composer_click = Some((now, x, y, count));
+        count
     }
 
     pub fn has_selection(&self) -> bool {
@@ -150,6 +168,8 @@ impl MouseSelectionState {
     pub fn on_release(&mut self) {
         self.dragging = false;
         self.dragging_scrollbar = false;
+        self.dragging_composer = false;
+        self.composer_anchor_byte = None;
     }
 
     pub fn extract_text(&self, rows: &[StyledRow]) -> Option<String> {
@@ -1105,9 +1125,31 @@ fn paint_composer(buf: &mut CellBuffer, ctx: &ComposerPaintCtx<'_>) -> Option<(u
         );
     } else {
         let text_style = apply_bg(ctx.theme.fg(ThemeToken::Text));
+        let sel_bg = ctx.theme.color(ThemeToken::SelectedBg);
+        let inner_w = usize::from(ctx.inner.width.max(1));
         for dy in 0..visible_h {
-            if let Some(line) = ctx.visual_lines.get(scroll_y + dy) {
-                buf.write_str(ctx.inner.x, ctx.inner.y + dy as u16, ctx.inner.right(), line, text_style, None);
+            let v_row = scroll_y + dy;
+            if let Some(line) = ctx.visual_lines.get(v_row) {
+                let row_y = ctx.inner.y + dy as u16;
+                buf.write_str(ctx.inner.x, row_y, ctx.inner.right(), line, text_style, None);
+                if let Some((col_start, col_end)) = ctx.composer.visual_selection_cols_for_row(inner_w, v_row) {
+                    let x0 = ctx.inner.x.saturating_add(col_start as u16).min(ctx.inner.right());
+                    let x1 = ctx.inner.x.saturating_add(col_end as u16).min(ctx.inner.right());
+                    for x in x0..x1 {
+                        if let Some(cell) = buf.get(x, row_y).cloned()
+                            && cell.width > 0
+                        {
+                            buf.set_cell(
+                                x,
+                                row_y,
+                                cell.grapheme.as_str(),
+                                cell.width,
+                                cell.style().bg(sel_bg),
+                                cell.hyperlink_id,
+                            );
+                        }
+                    }
+                }
             }
         }
     }

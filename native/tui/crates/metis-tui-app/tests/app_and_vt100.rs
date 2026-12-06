@@ -5703,3 +5703,80 @@ fn thinking_block_folds_immediately_on_tool_start_and_keeps_per_message_duration
         "first assistant thinking must fold with its 6s duration when tool starts: {mid_texts:?}"
     );
 }
+
+#[test]
+fn composer_mouse_and_keyboard_selection_copy_delete_replace_and_highlight() {
+    let mut app = ready_app();
+    let ctx = KeyContext::new(false, false);
+    let mut wheel = WheelScrollAccelerator::default();
+    let t0 = Instant::now();
+
+    app.composer.set_text("hello world\n你好世界 test".into());
+    let f0 = app.render_frame(100, 30);
+    let inner = f0.geometry.composer_inner;
+
+    let mouse_ev = |action: MouseAction, x: u16, y: u16| MouseEvent {
+        action,
+        button: MouseButton::Left,
+        x,
+        y,
+        modifiers: MouseModifiers::default(),
+        raw_button: 0,
+    };
+
+    let _ = app.handle_mouse(mouse_ev(MouseAction::Press, inner.x + 6, inner.y), &mut wheel, t0);
+    let _ = app.handle_mouse(mouse_ev(MouseAction::Drag, inner.x + 11, inner.y), &mut wheel, t0);
+    let _ = app.handle_mouse(mouse_ev(MouseAction::Release, inner.x + 11, inner.y), &mut wheel, t0);
+    assert_eq!(app.composer.selected_text().as_deref(), Some("world"));
+
+    let f_sel = app.render_frame(100, 30);
+    let sel_bg = app.theme.color(metis_tui_render::ThemeToken::SelectedBg);
+    assert_eq!(f_sel.buffer.get(inner.x + 6, inner.y).unwrap().style().bg, sel_bg);
+    assert_ne!(f_sel.buffer.get(inner.x, inner.y).unwrap().style().bg, sel_bg);
+
+    let copy_cmds = app.handle_key_sequence("\x03", ctx, t0 + Duration::from_millis(50));
+    assert!(
+        copy_cmds
+            .iter()
+            .any(|c| matches!(c, AppCommand::CopyToClipboard(s) if s == "world")),
+        "Ctrl+C must copy composer selection: {copy_cmds:?}"
+    );
+    assert_eq!(app.composer.text(), "hello world\n你好世界 test");
+    assert!(!app.composer.has_selection());
+
+    let t_dbl = t0 + Duration::from_secs(1);
+    let _ = app.handle_mouse(mouse_ev(MouseAction::Press, inner.x + 1, inner.y), &mut wheel, t_dbl);
+    let _ = app.handle_mouse(mouse_ev(MouseAction::Release, inner.x + 1, inner.y), &mut wheel, t_dbl);
+    let _ = app.handle_mouse(
+        mouse_ev(MouseAction::Press, inner.x + 1, inner.y),
+        &mut wheel,
+        t_dbl + Duration::from_millis(80),
+    );
+    let _ = app.handle_mouse(
+        mouse_ev(MouseAction::Release, inner.x + 1, inner.y),
+        &mut wheel,
+        t_dbl + Duration::from_millis(80),
+    );
+    assert_eq!(app.composer.selected_text().as_deref(), Some("hello"));
+
+    let _ = app.handle_key_sequence("\x7f", ctx, t_dbl + Duration::from_millis(120));
+    assert_eq!(app.composer.text(), " world\n你好世界 test");
+    assert_eq!(app.composer.cursor(), 0);
+    assert!(app.composer.undo());
+    assert_eq!(app.composer.text(), "hello world\n你好世界 test");
+
+    let _ = app.render_frame(100, 30);
+    let t_cjk = t0 + Duration::from_secs(2);
+    let _ = app.handle_mouse(mouse_ev(MouseAction::Press, inner.x, inner.y + 1), &mut wheel, t_cjk);
+    let _ = app.handle_mouse(mouse_ev(MouseAction::Drag, inner.x + 4, inner.y + 1), &mut wheel, t_cjk);
+    let _ = app.handle_mouse(mouse_ev(MouseAction::Release, inner.x + 4, inner.y + 1), &mut wheel, t_cjk);
+    assert_eq!(app.composer.selected_text().as_deref(), Some("你好"));
+    let _ = app.handle_key_sequence("X", ctx, t_cjk + Duration::from_millis(50));
+    assert_eq!(app.composer.text(), "hello world\nX世界 test");
+
+    let _ = app.handle_key_sequence("\x1b[1;2D", ctx, t_cjk + Duration::from_millis(100));
+    assert_eq!(app.composer.selected_text().as_deref(), Some("X"));
+    let _ = app.handle_key_sequence("\x1b", ctx, t_cjk + Duration::from_millis(150));
+    assert!(!app.composer.has_selection());
+    assert_eq!(app.composer.text(), "hello world\nX世界 test");
+}
