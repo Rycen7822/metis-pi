@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { estimateTokens } from "@earendil-works/pi-coding-agent";
 import modelEncodings from "tiktoken/model_to_encoding.json" with { type: "json" };
+import { loadNativeAddon } from "../native-helper/addon.ts";
 import { getSharedHelperClient, resolveServeIpcBinary, toWellFormedUtf8 } from "../native-helper/client.ts";
 
 const encodings = new Map(Object.entries(modelEncodings));
@@ -35,6 +36,49 @@ export async function queryInputBudget(model: Model<Api>, system: string, inputT
 	const perMessage = model.id === "gpt-3.5-turbo-0301" ? 4 : 3;
 	// Neither pre-tokenizer can join a newline to a following '[' or '#'. Keep trailing newlines on the left.
 	const splitPieces = (text: string) => text.split(/(?<=\n\n)(?=\[|#)/u);
+	const addon = loadNativeAddon();
+	if (addon) {
+		const encoderPath = require.resolve(`tiktoken/encoders/${name}.json`);
+		const countSync = (texts: string[], stopAfter: number): number => {
+			signal?.throwIfAborted();
+			const raw = addon.countTokensJson(JSON.stringify({
+				encoder_path: encoderPath,
+				texts: texts.map(toWellFormedUtf8),
+				...(Number.isFinite(stopAfter) ? { stop_after: stopAfter } : {}),
+				max_bpe_run: MAX_BPE_RUN,
+			}));
+			return (JSON.parse(raw) as { total: number }).total;
+		};
+		try {
+			const fixed = 3 + 2 * perMessage + countSync(["system", "user", system], Infinity);
+			return {
+				name,
+				limit: inputTokens - fixed,
+				unitsPerToken: 1,
+				async measure(text, stopAfter = Infinity) {
+					const pieces = splitPieces(text);
+					if (text.length <= MAX_HELPER_BATCH_UNITS || pieces.length === 1) return countSync(pieces, stopAfter);
+					let total = 0;
+					let batch: string[] = [];
+					let units = 0;
+					for (const piece of pieces) {
+						signal?.throwIfAborted();
+						if (batch.length && units + piece.length > MAX_HELPER_BATCH_UNITS) {
+							total += countSync(batch, stopAfter - total);
+							if (total > stopAfter) return total;
+							batch = [];
+							units = 0;
+						}
+						batch.push(piece);
+						units += piece.length;
+					}
+					return batch.length ? total + countSync(batch, stopAfter - total) : total;
+				},
+			};
+		} catch {
+			signal?.throwIfAborted();
+		}
+	}
 	const helperBin = resolveServeIpcBinary();
 	const sharedClient = helperBin ? getSharedHelperClient(helperBin) : undefined;
 	if (sharedClient) {

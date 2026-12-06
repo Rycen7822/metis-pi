@@ -5,6 +5,13 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[features]
+napi = []
+
+[lib]
+name = "metis_helper"
+path = "src/lib.rs"
+
 [[bin]]
 name = "metis_serve_ipc"
 path = "src/main.rs"

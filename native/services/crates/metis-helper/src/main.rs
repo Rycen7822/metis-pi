@@ -1,12 +1,10 @@
-mod bash_parse;
-mod bpe;
 mod condense_blob;
 mod condense_rewrite;
 mod git_changes;
 mod git_exec;
 mod ipc;
-mod result_hash;
-mod write_diff;
+
+use metis_helper::{bash_parse, bpe, result_hash, write_diff};
 
 use std::env;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};

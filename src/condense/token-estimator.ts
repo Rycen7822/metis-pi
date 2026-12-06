@@ -3,6 +3,7 @@ import { createRequire } from "node:module";
 import { Worker } from "node:worker_threads";
 import { isDeepStrictEqual } from "node:util";
 import { convertToLlm, estimateTokens, type SessionProjection } from "@earendil-works/pi-coding-agent";
+import { loadNativeAddon } from "../native-helper/addon.ts";
 import { getSharedHelperClient, NativeHelperClient, toWellFormedUtf8 } from "../native-helper/client.ts";
 
 export interface TokenComparison {
@@ -142,6 +143,33 @@ export class TokenEstimator {
       // Immutable counted text snapshots queued work now; the worker need not clone objects or serialize it again.
     }
     catch { return Promise.resolve(null); }
+    const addon = loadNativeAddon();
+    if (addon && !this.active && !this.retiring && this.pending.length === 0) {
+      try {
+        const raw = addon.compareTokensJson(JSON.stringify({
+          encoder_path: getO200kEncoderPath(),
+          before: snapshot[0].map(toWellFormedUtf8),
+          after: snapshot[1].map(toWellFormedUtf8),
+          absolute,
+        }));
+        const parsed = JSON.parse(raw) as BackendCompareResult;
+        if (!parsed.error && typeof parsed.delta === "number" && Number.isFinite(parsed.delta)) {
+          const measured: TokenComparison = {
+            piBefore, piAfter,
+            proxyDelta: parsed.delta, proxyBefore: parsed.before, proxyAfter: parsed.after,
+          };
+          this.cache.delete(cacheKey);
+          this.cache.set(cacheKey, {
+            proxyDelta: measured.proxyDelta, proxyBefore: measured.proxyBefore, proxyAfter: measured.proxyAfter,
+          });
+          if (this.cache.size > MAX_CACHED_COMPARISONS) {
+            const oldest = this.cache.keys().next().value;
+            if (oldest !== undefined) this.cache.delete(oldest);
+          }
+          return Promise.resolve(measured);
+        }
+      } catch {}
+    }
     return new Promise(resolve => {
       const job: Job = { id: ++this.nextId, before: snapshot[0], after: snapshot[1], cacheKey, signal, resolve,
         piBefore, piAfter, absolute,

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { isUtf8 } from "node:buffer";
 import { detachString } from "../detach-string.ts";
+import { loadNativeAddon } from "../native-helper/addon.ts";
 import { getSharedHelperClient, toWellFormedUtf8 } from "../native-helper/client.ts";
 export type DiffRowKind = "add" | "remove" | "context" | "separator" | "metadata";
 
@@ -334,6 +335,19 @@ export async function buildDiffRowsAsync(
   beforeText: string,
   afterText: string,
 ): Promise<{ rows: DiffRow[]; added: number; removed: number } | undefined> {
+  const addon = loadNativeAddon();
+  if (addon) {
+    try {
+      const res = JSON.parse(addon.writeDiffRowsJson(toWellFormedUtf8(beforeText), toWellFormedUtf8(afterText))) as {
+        ok: boolean;
+        rows?: DiffRow[];
+        added?: number;
+        removed?: number;
+      };
+      if (!res.ok) return undefined;
+      return { rows: res.rows ?? [], added: res.added ?? 0, removed: res.removed ?? 0 };
+    } catch {}
+  }
   const client = getSharedHelperClient();
   if (client) {
     try {
@@ -363,19 +377,26 @@ export async function computeWriteDiffFileAsync(
   oversizedExpected = false,
 ): Promise<WriteDiff> {
   if (!pre) return { kind: "unavailable", added: 0, removed: 0, reason: "no pre-image captured" };
+  const payload = {
+    preExisted: pre.existed,
+    ...(pre.content !== null ? { preContent: toWellFormedUtf8(pre.content) } : {}),
+    preBinary: pre.binary,
+    preTruncated: pre.truncated,
+    ...(pre.error !== undefined ? { preError: pre.error } : {}),
+    path: absolutePath,
+    ...(expectedContent !== undefined ? { expectedContent: toWellFormedUtf8(expectedContent) } : {}),
+    oversizedExpected,
+  };
+  const addon = loadNativeAddon();
+  if (addon) {
+    try {
+      return JSON.parse(addon.writeDiffFileJson(JSON.stringify(payload))) as WriteDiff;
+    } catch {}
+  }
   const client = getSharedHelperClient();
   if (client) {
     try {
-      return await client.request<WriteDiff>("write_diff_file", {
-        preExisted: pre.existed,
-        ...(pre.content !== null ? { preContent: toWellFormedUtf8(pre.content) } : {}),
-        preBinary: pre.binary,
-        preTruncated: pre.truncated,
-        ...(pre.error !== undefined ? { preError: pre.error } : {}),
-        path: absolutePath,
-        ...(expectedContent !== undefined ? { expectedContent: toWellFormedUtf8(expectedContent) } : {}),
-        oversizedExpected,
-      });
+      return await client.request<WriteDiff>("write_diff_file", payload);
     } catch {
       // Fall back to in-process diff below.
     }

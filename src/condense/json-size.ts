@@ -1,8 +1,23 @@
+import { loadNativeAddon } from "../native-helper/addon.ts";
+
 // Cache only long strings' escaped lengths. The budget counts source UTF-16 code units,
 // not JS heap bytes; it limits dynamic-text retention independently of entry count.
 const MIN_CACHED_STRING_CHARS = 4096;
 const MAX_CACHED_STRINGS = 4096;
 const MAX_CACHED_SOURCE_CHARS = 8 * 1024 * 1024; // 16 MiB at two bytes per UTF-16 code unit.
+const NATIVE_JSON_STRINGIFY = JSON.stringify;
+
+function measureEscapedStringLength(text: string): number {
+  if (JSON.stringify === NATIVE_JSON_STRINGIFY) {
+    const addon = loadNativeAddon(false);
+    if (addon) {
+      try {
+        return addon.jsonEscapedLength(text);
+      } catch {}
+    }
+  }
+  return JSON.stringify(text).length;
+}
 
 function serializedChars(value: unknown, stringChars: (text: string) => number): number {
   let adjustment = 0;
@@ -22,7 +37,7 @@ export function createJsonSizeMeasurer() {
   const measure = (value: unknown): number => serializedChars(value, part => {
     let length = lengths.get(part);
     if (length === undefined) {
-      length = JSON.stringify(part).length;
+      length = measureEscapedStringLength(part);
       // Keep the stable prefix instead of thrashing when projected text exceeds the budget.
       if (lengths.size < MAX_CACHED_STRINGS && retainedChars + part.length <= MAX_CACHED_SOURCE_CHARS) {
         lengths.set(part, length);
@@ -35,7 +50,7 @@ export function createJsonSizeMeasurer() {
   const measureSource = (source: object, value: unknown): number => {
     const cached = sources.get(source);
     if (cached !== undefined) return cached;
-    const length = serializedChars(value, part => JSON.stringify(part).length);
+    const length = serializedChars(value, measureEscapedStringLength);
     sources.set(source, length);
     return length;
   };
