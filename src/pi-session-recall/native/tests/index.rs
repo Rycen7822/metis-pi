@@ -523,3 +523,50 @@ fn root_isolation_excludes_archives_and_rejects_rebinding_or_out_of_scope_paths(
     assert!(index.search("rejected", escaped, 5, || Ok(())).is_err());
     assert!(Index::open(&outside, &f.cache).is_err());
 }
+
+#[test]
+fn large_session_sampled_prefix_resumes_and_skips_non_visible_payloads() {
+    let f = Fixture::new();
+    let big = "z".repeat(12_000);
+    let custom = json!({
+        "type": "custom",
+        "id": "c1",
+        "parentId": "u1",
+        "timestamp": "2026-01-01T00:00:02Z",
+        "customType": "context-prune-index",
+        "data": { "blob": big },
+    })
+    .to_string();
+    let tool = json!({
+        "type": "message",
+        "id": "t1",
+        "parentId": "c1",
+        "timestamp": "2026-01-01T00:00:03Z",
+        "message": { "role": "toolResult", "toolCallId": "call1", "content": big },
+    })
+    .to_string();
+    let path = f.write(
+        "large.jsonl",
+        "/project",
+        &[msg("u1", None, "firstbeacon"), custom, tool, "".into()],
+    );
+    assert!(fs::metadata(&path).unwrap().len() > 24_000);
+
+    let mut index = f.index();
+    assert!(index.refresh(|| Ok(())).unwrap().gaps.is_empty());
+    let initial = hits(&index, "firstbeacon", Scope::All).pop().unwrap();
+
+    append(&path, &format!("{}\n", msg("u2", Some("t1"), "secondbeacon")));
+    assert!(index.refresh(|| Ok(())).unwrap().gaps.is_empty());
+    let after_append = hits(&index, "firstbeacon", Scope::All).pop().unwrap();
+    assert_eq!(after_append.chunk_id, initial.chunk_id);
+    assert_eq!(hits(&index, "secondbeacon", Scope::All).len(), 1);
+
+    let mut bytes = fs::read(&path).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] = if bytes[mid] == b'z' { b'q' } else { b'z' };
+    fs::write(&path, &bytes).unwrap();
+    assert!(index.refresh(|| Ok(())).unwrap().gaps.is_empty());
+    let rebuilt = hits(&index, "firstbeacon", Scope::All).pop().unwrap();
+    assert!(rebuilt.chunk_id > initial.chunk_id);
+}

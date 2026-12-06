@@ -299,7 +299,7 @@ impl Scan<'_> {
     ) -> Result<()> {
         check()?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let prefix = self.reader.prefix();
+        let prefix = self.reader.prefix()?;
         let source = if let Some(id) = self.source {
             if self.clear_tail {
                 // The prior snapshot could index a valid final record without a newline.
