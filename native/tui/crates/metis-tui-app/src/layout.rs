@@ -214,6 +214,7 @@ pub struct FrameRenderCtx<'a> {
     pub theme: &'a Theme,
     pub cfg: &'a LayoutConfig,
     pub cwd_display: &'a str,
+    pub show_hardware_cursor: bool,
 }
 
 pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_>) -> RenderedFrame {
@@ -637,6 +638,7 @@ pub fn render_fullscreen_frame_into(
                 || ctx.store.boot_resume_loading,
             surface: cfg.composer_surface,
             prompt_prefix: cfg.composer_prompt_prefix,
+            show_hardware_cursor: ctx.show_hardware_cursor,
             theme,
         },
     );
@@ -995,6 +997,7 @@ struct ComposerPaintCtx<'a> {
     modal_blocks_focus: bool,
     surface: bool,
     prompt_prefix: bool,
+    show_hardware_cursor: bool,
     theme: &'a Theme,
 }
 
@@ -1095,6 +1098,12 @@ fn paint_composer(buf: &mut CellBuffer, ctx: &ComposerPaintCtx<'_>) -> Option<(u
     } else {
         let cy = ctx.inner.y + (ctx.cursor_row.saturating_sub(scroll_y) as u16).min(ctx.inner.height.saturating_sub(1));
         let cx = ctx.inner.x + (ctx.cursor_col as u16).min(ctx.inner.width.saturating_sub(1));
+        if !ctx.show_hardware_cursor
+            && let Some(cell) = buf.get(cx, cy).cloned()
+            && cell.width > 0
+        {
+            buf.set_cell(cx, cy, cell.grapheme.as_str(), cell.width, cell.style().reverse(), cell.hyperlink_id);
+        }
         Some((cx, cy))
     }
 }
@@ -1782,6 +1791,7 @@ mod tests {
             theme: &theme,
             cfg: &cfg,
             cwd_display: "~/repo",
+            show_hardware_cursor: true,
         };
         let frame = render_fullscreen_frame(180, 40, &mut ctx);
         assert_eq!(frame.geometry.content.x, 2);
@@ -1816,6 +1826,7 @@ mod tests {
             theme: &theme,
             cfg: &cfg,
             cwd_display: "~/repo",
+            show_hardware_cursor: true,
         };
         let frame = render_fullscreen_frame(100, 30, &mut ctx);
         let cell = frame.buffer.get(frame.geometry.composer_box.x, frame.geometry.composer_box.y).unwrap();

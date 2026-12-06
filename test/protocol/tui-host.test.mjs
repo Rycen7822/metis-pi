@@ -3513,6 +3513,8 @@ test("cli host exposes extensionShortcuts, availableThinkingLevels, externalEdit
 			settingsManager: {
 				isProjectTrusted: () => true,
 				getExternalEditor: () => "nvim",
+				getSettings: () => ({}),
+				getShowHardwareCursor: () => false,
 			},
 		},
 		dispose: async () => {},
@@ -3537,6 +3539,7 @@ test("cli host exposes extensionShortcuts, availableThinkingLevels, externalEdit
 	const sgResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "sg-b3");
 	assert.equal(sgResp.payload.ok, true);
 	assert.equal(sgResp.payload.result.externalEditor, "nvim");
+	assert.equal("showHardwareCursor" in sgResp.payload.result, false);
 	assert.deepEqual(sgResp.payload.result.availableThinkingLevels, ["off", "low", "high"]);
 	assert.deepEqual(sgResp.payload.result.extensionShortcuts, [{ key: "alt+k", description: "Custom action" }]);
 

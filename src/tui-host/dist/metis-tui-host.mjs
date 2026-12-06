@@ -5798,7 +5798,11 @@ function readHostSettings(sm) {
   setIf("blockImages", sm.getBlockImages?.());
   setIf("enableSkillCommands", sm.getEnableSkillCommands?.());
   setIf("fullscreenCopyOnSelect", sm.getFullscreenCopyOnSelect?.());
-  setIf("showHardwareCursor", sm.getShowHardwareCursor?.());
+  const explicitHwCursor = sm.getSettings?.()?.showHardwareCursor;
+  if (typeof explicitHwCursor === "boolean") setIf("showHardwareCursor", explicitHwCursor);
+  else if (process.env.PI_HARDWARE_CURSOR === "1" || !sm.getSettings && sm.getShowHardwareCursor?.()) {
+    setIf("showHardwareCursor", true);
+  }
   setIf("editorPaddingX", sm.getEditorPaddingX?.());
   setIf("autocompleteMaxVisible", sm.getAutocompleteMaxVisible?.());
   setIf("doubleEscapeAction", sm.getDoubleEscapeAction?.());

@@ -493,14 +493,16 @@ impl AppState {
             theme: &self.theme,
             cfg: &self.layout_cfg,
             cwd_display: &self.cwd_display,
+            show_hardware_cursor: self.show_hardware_cursor,
         };
         render_fullscreen_frame(cols, rows, &mut ctx)
     }
 
-    fn append_cursor_escape(cursor: Option<(u16, u16)>, ansi: &mut String) {
+    fn append_cursor_escape(cursor: Option<(u16, u16)>, show_hardware_cursor: bool, ansi: &mut String) {
         if let Some((cx, cy)) = cursor {
             use std::fmt::Write as _;
-            let _ = write!(ansi, "\x1b[{};{}H\x1b[?25h", cy + 1, cx + 1);
+            let vis = if show_hardware_cursor { "\x1b[?25h" } else { "\x1b[?25l" };
+            let _ = write!(ansi, "\x1b[{};{}H{vis}", cy + 1, cx + 1);
         } else {
             ansi.push_str("\x1b[?25l");
         }
@@ -565,6 +567,7 @@ impl AppState {
             theme: &self.theme,
             cfg: &self.layout_cfg,
             cwd_display: &self.cwd_display,
+            show_hardware_cursor: self.show_hardware_cursor,
         };
         let (meta, transcript_rows) = render_fullscreen_frame_into(cols, rows, &mut ctx, &mut buf, true);
         self.last_geometry = meta.geometry;
@@ -582,8 +585,7 @@ impl AppState {
             ansi.push_str(&meta.kitty_deletions);
         }
         ansi.push_str(&emitter.emit(prev, &buf));
-        let cursor = self.show_hardware_cursor.then_some(meta.geometry.hardware_cursor).flatten();
-        Self::append_cursor_escape(cursor, &mut ansi);
+        Self::append_cursor_escape(meta.geometry.hardware_cursor, self.show_hardware_cursor, &mut ansi);
         (buf, ansi)
     }
 
@@ -607,11 +609,11 @@ impl AppState {
                 self.ansi_buf.clear();
                 emitter.emit_into(&self.front_buf, &self.back_buf, false, &mut self.ansi_buf);
                 if !self.ansi_buf.is_empty() {
-                    let cursor = self
-                        .show_hardware_cursor
-                        .then_some(self.last_geometry.hardware_cursor)
-                        .flatten();
-                    Self::append_cursor_escape(cursor, &mut self.ansi_buf);
+                    Self::append_cursor_escape(
+                        self.last_geometry.hardware_cursor,
+                        self.show_hardware_cursor,
+                        &mut self.ansi_buf,
+                    );
                 }
                 std::mem::swap(&mut self.front_buf, &mut self.back_buf);
                 self.shimmer_only_pending = false;
@@ -628,6 +630,7 @@ impl AppState {
             theme: &self.theme,
             cfg: &self.layout_cfg,
             cwd_display: &self.cwd_display,
+            show_hardware_cursor: self.show_hardware_cursor,
         };
         let (meta, _) = render_fullscreen_frame_into(cols, rows, &mut ctx, &mut self.back_buf, false);
         self.last_geometry = meta.geometry;
@@ -643,8 +646,7 @@ impl AppState {
         }
         let full_redraw = !self.has_front_buf;
         emitter.emit_into(&self.front_buf, &self.back_buf, full_redraw, &mut self.ansi_buf);
-        let cursor = self.show_hardware_cursor.then_some(meta.geometry.hardware_cursor).flatten();
-        Self::append_cursor_escape(cursor, &mut self.ansi_buf);
+        Self::append_cursor_escape(meta.geometry.hardware_cursor, self.show_hardware_cursor, &mut self.ansi_buf);
 
         std::mem::swap(&mut self.front_buf, &mut self.back_buf);
         self.has_front_buf = true;
@@ -2888,5 +2890,22 @@ mod tests {
         let entry_after = st.store.doc.get_entry(&entry_id).expect("updated entry");
         assert!(entry_after.hydrated.as_ref().unwrap().images[0].png_bytes.is_some());
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn hidden_hardware_cursor_keeps_ime_position_and_paints_software_fallback() {
+        let mut st = AppState::new("~/repo".into(), false);
+        let emitter = DiffEmitter::default();
+
+        let (buf_hw, ansi_hw) = st.render_ansi(None, 80, 24, &emitter);
+        let (cx, cy) = st.last_geometry.hardware_cursor.expect("composer cursor");
+        assert_eq!((cx, cy), (st.last_geometry.composer_inner.x, st.last_geometry.composer_inner.y));
+        assert!(ansi_hw.ends_with(&format!("\x1b[{};{}H\x1b[?25h", cy + 1, cx + 1)));
+        assert!(!buf_hw.get(cx, cy).unwrap().modifiers.contains(metis_tui_render::Modifiers::REVERSE));
+
+        st.show_hardware_cursor = false;
+        let (buf_sw, ansi_sw) = st.render_ansi(Some(&buf_hw), 80, 24, &emitter);
+        assert!(ansi_sw.ends_with(&format!("\x1b[{};{}H\x1b[?25l", cy + 1, cx + 1)));
+        assert!(buf_sw.get(cx, cy).unwrap().modifiers.contains(metis_tui_render::Modifiers::REVERSE));
     }
 }
