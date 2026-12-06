@@ -7310,9 +7310,16 @@ function editDistanceWithin(left, right, maximum) {
   }
   return previous[right.length] <= maximum;
 }
+function isAscii(value) {
+  for (let i = 0; i < value.length; i++) {
+    if (value.charCodeAt(i) > 127) return false;
+  }
+  return true;
+}
 function literalMatches(text, query, caseInsensitive) {
-  const haystack = caseInsensitive ? text.toLocaleLowerCase() : text;
-  const needle = caseInsensitive ? query.toLocaleLowerCase() : query;
+  const ascii = caseInsensitive && isAscii(query);
+  const haystack = !caseInsensitive ? text : ascii ? text.toLowerCase() : text.toLocaleLowerCase();
+  const needle = !caseInsensitive ? query : ascii ? query.toLowerCase() : query.toLocaleLowerCase();
   const matches = [];
   for (let start = haystack.indexOf(needle); start >= 0; start = haystack.indexOf(needle, start + Math.max(needle.length, 1))) {
     matches.push({ start, end: start + query.length });
@@ -7760,7 +7767,7 @@ function expandQueryString(query) {
 }
 var extractModulePromise;
 async function fetchAllContent(urls, signal, options) {
-  const extractModule = await (extractModulePromise ??= import("./chunk-V5FMEC7V.js"));
+  const extractModule = await (extractModulePromise ??= import("./chunk-LN55MOVT.js"));
   return extractModule.fetchAllContent(urls, signal, options);
 }
 async function fetchUncoveredContent(urls, provided, fetchPages) {

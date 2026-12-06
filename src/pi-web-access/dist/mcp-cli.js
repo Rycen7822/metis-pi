@@ -9461,8 +9461,11 @@ function isSchemeBoundary(text, index) {
   return !alphaNumeric && code !== 43 && code !== 45 && code !== 46;
 }
 function findNextDataScheme(text, from) {
-  for (let i = from; i + 5 <= text.length; i++) {
-    if (matchesDataScheme(text, i) && isSchemeBoundary(text, i)) return i;
+  let colon = text.indexOf(":", Math.max(from + 4, 4));
+  while (colon >= 4) {
+    const start = colon - 4;
+    if (matchesDataScheme(text, start) && isSchemeBoundary(text, start)) return start;
+    colon = text.indexOf(":", colon + 1);
   }
   return -1;
 }
@@ -20853,9 +20856,16 @@ function editDistanceWithin(left, right, maximum) {
   }
   return previous[right.length] <= maximum;
 }
+function isAscii(value) {
+  for (let i = 0; i < value.length; i++) {
+    if (value.charCodeAt(i) > 127) return false;
+  }
+  return true;
+}
 function literalMatches(text, query, caseInsensitive) {
-  const haystack = caseInsensitive ? text.toLocaleLowerCase() : text;
-  const needle = caseInsensitive ? query.toLocaleLowerCase() : query;
+  const ascii = caseInsensitive && isAscii(query);
+  const haystack = !caseInsensitive ? text : ascii ? text.toLowerCase() : text.toLocaleLowerCase();
+  const needle = !caseInsensitive ? query : ascii ? query.toLowerCase() : query.toLocaleLowerCase();
   const matches = [];
   for (let start = haystack.indexOf(needle); start >= 0; start = haystack.indexOf(needle, start + Math.max(needle.length, 1))) {
     matches.push({ start, end: start + query.length });

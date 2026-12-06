@@ -444,7 +444,12 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
 
     function latestBranchEntryId(ctx: ExtensionContext): string | undefined {
       try {
-        return ctx.sessionManager.getBranchMetadata().at(-1)?.id;
+        const sm = ctx.sessionManager as unknown as {
+          getLeafId?: () => string | null;
+          getBranchMetadata?: () => ReturnType<ExtensionContext["sessionManager"]["getBranchMetadata"]>;
+        };
+        if (typeof sm.getLeafId === "function") return sm.getLeafId() ?? undefined;
+        return sm.getBranchMetadata?.().at(-1)?.id;
       } catch {
         return undefined;
       }
@@ -472,17 +477,42 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
       return entries;
     }
 
+    function resolveEvidenceRefs(
+      ctx: ExtensionContext,
+      evidenceCursor: string | undefined,
+      cacheLastRefId: string | undefined,
+    ): ReturnType<ExtensionContext["sessionManager"]["getBranchMetadata"]> {
+      const sm = ctx.sessionManager as unknown as {
+        getActiveWindowBranch?: () => {
+          path: ReturnType<ExtensionContext["sessionManager"]["getBranchMetadata"]>;
+          stoppedAtHotTail: boolean;
+        };
+      };
+      if (typeof sm.getActiveWindowBranch === "function") {
+        const win = sm.getActiveWindowBranch();
+        if (!win.stoppedAtHotTail) return win.path;
+        if (cacheLastRefId && win.path.some(ref => ref.id === cacheLastRefId)) return win.path;
+        if (evidenceCursor && win.path.some(ref => ref.id === evidenceCursor)) return win.path;
+      }
+      return ctx.sessionManager.getBranchMetadata();
+    }
+
     function readEvidenceWindow(ctx: ExtensionContext, evidenceCursor?: string): EvidenceWindow {
       try {
-        const refs = ctx.sessionManager.getBranchMetadata();
         const cache = evidenceScanCache;
-        const canIncremental = cache !== undefined
-          && cache.evidenceCursor === evidenceCursor
-          && cache.lastRefIndex >= 0
-          && cache.lastRefIndex < refs.length
-          && refs[cache.lastRefIndex]?.id === cache.lastRefId;
+        const refs = resolveEvidenceRefs(
+          ctx,
+          evidenceCursor,
+          cache && cache.evidenceCursor === evidenceCursor ? cache.lastRefId : undefined,
+        );
+        const cachedIndex = cache !== undefined && cache.evidenceCursor === evidenceCursor && cache.lastRefId
+          ? (cache.lastRefIndex >= 0 && cache.lastRefIndex < refs.length && refs[cache.lastRefIndex]?.id === cache.lastRefId
+            ? cache.lastRefIndex
+            : refs.findIndex(ref => ref.id === cache.lastRefId))
+          : -1;
+        const canIncremental = cache !== undefined && cachedIndex >= 0;
         if (canIncremental) {
-          const deltaEntries = readBranchEntriesFrom(ctx, refs, cache.lastRefIndex + 1);
+          const deltaEntries = readBranchEntriesFrom(ctx, refs, cachedIndex + 1);
           const firstMessageRole = deltaEntries[0]?.type === "message"
             ? (deltaEntries[0].message as { role?: string } | undefined)?.role
             : undefined;

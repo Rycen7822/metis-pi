@@ -699,10 +699,10 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
 
         match &env_msg.message {
             Message::HostReady(p) => {
-                self.local_reader = None;
                 self.state.store.working = WorkingState::default();
                 let new_sid = p.snapshot.session_id.clone();
                 if self.known_session_id.as_deref() != Some(new_sid.as_str()) {
+                    self.local_reader = None;
                     let prev = self.known_session_id.replace(new_sid.clone());
                     if prev.is_some() {
                         let resolved = resolve_session_file_by_id(
@@ -716,6 +716,18 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                             .and_then(|rp| idx_cache_path_for(rp, &self.passthrough_args, self.env));
                         self.known_session_path = resolved;
                     }
+                }
+                if self.local_reader.is_none()
+                    && let (Some(sp), Some(ip)) =
+                        (self.known_session_path.clone(), self.known_idx_path.clone())
+                    && ip.is_file()
+                {
+                    self.local_reader = Some(LocalSessionReader::open_for_pagination(
+                        sp,
+                        Some(ip),
+                        new_sid.clone(),
+                        p.snapshot.snapshot_leaf_id.clone(),
+                    ));
                 }
                 let host_leaf = p.snapshot.snapshot_leaf_id.clone();
                 if let Some(wanted) = &self.known_leaf_id
@@ -743,6 +755,7 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
             Message::SessionReplaced(rep) => {
                 let new_sid = rep.snapshot.session_id.clone();
                 if self.known_session_id.as_deref() != Some(new_sid.as_str()) {
+                    self.local_reader = None;
                     self.known_session_id = Some(new_sid.clone());
                     let lookup_cwd = rep
                         .cwd
@@ -767,6 +780,17 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                         .as_ref()
                         .and_then(|rp| idx_cache_path_for(rp, &self.passthrough_args, self.env));
                     self.known_session_path = resolved;
+                    if let (Some(sp), Some(ip)) =
+                        (self.known_session_path.clone(), self.known_idx_path.clone())
+                        && ip.is_file()
+                    {
+                        self.local_reader = Some(LocalSessionReader::open_for_pagination(
+                            sp,
+                            Some(ip),
+                            new_sid.clone(),
+                            rep.snapshot.snapshot_leaf_id.clone(),
+                        ));
+                    }
                 }
                 self.known_leaf_id = rep.snapshot.snapshot_leaf_id.clone();
             }
@@ -939,6 +963,21 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                         }
                     }
                     if let Some(ipc) = &self.ipc {
+                        if let Message::BodyPart(req) = &env_msg.message
+                            && let Some(part) = self.local_reader.as_ref().and_then(|r| r.read_body_part(req))
+                        {
+                            let resp = WireEnvelope::data(env_msg.id.clone(), None, Message::BodyPartResult(part));
+                            queue.extend(self.state.handle_host_envelope(resp));
+                            continue;
+                        }
+                        if let Message::HistoryBefore(req) = &env_msg.message
+                            && (req.cursor.starts_with("idx:") || req.cursor.starts_with("local:"))
+                            && let Some(Ok(page)) = self.local_reader.as_mut().map(|r| r.read_before(req))
+                        {
+                            let resp = WireEnvelope::data(env_msg.id.clone(), None, Message::HistoryPage(page));
+                            queue.extend(self.state.handle_host_envelope(resp));
+                            continue;
+                        }
                         if self.direct_tree
                             && let Message::TreeChildren(req) = &env_msg.message
                             && req.window == Some(true)
@@ -1538,9 +1577,6 @@ pub async fn run_tui(
                         } else {
                             rt.supervisor = Some(sup);
                             rt.ipc = Some(client);
-                            if !rt.prewarm_active {
-                                rt.local_reader = None;
-                            }
                             rt.note_activity();
                         }
                     }

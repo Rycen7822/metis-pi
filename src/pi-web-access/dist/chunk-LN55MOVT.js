@@ -2892,8 +2892,11 @@ function isSchemeBoundary(text, index) {
   return !alphaNumeric && code !== 43 && code !== 45 && code !== 46;
 }
 function findNextDataScheme(text, from) {
-  for (let i = from; i + 5 <= text.length; i++) {
-    if (matchesDataScheme(text, i) && isSchemeBoundary(text, i)) return i;
+  let colon = text.indexOf(":", Math.max(from + 4, 4));
+  while (colon >= 4) {
+    const start = colon - 4;
+    if (matchesDataScheme(text, start) && isSchemeBoundary(text, start)) return start;
+    colon = text.indexOf(":", colon + 1);
   }
   return -1;
 }

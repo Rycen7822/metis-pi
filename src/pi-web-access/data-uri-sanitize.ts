@@ -60,8 +60,11 @@ function isSchemeBoundary(text: string, index: number): boolean {
 }
 
 function findNextDataScheme(text: string, from: number): number {
-	for (let i = from; i + 5 <= text.length; i++) {
-		if (matchesDataScheme(text, i) && isSchemeBoundary(text, i)) return i;
+	let colon = text.indexOf(":", Math.max(from + 4, 4));
+	while (colon >= 4) {
+		const start = colon - 4;
+		if (matchesDataScheme(text, start) && isSchemeBoundary(text, start)) return start;
+		colon = text.indexOf(":", colon + 1);
 	}
 	return -1;
 }

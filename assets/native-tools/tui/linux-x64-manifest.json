@@ -3,11 +3,11 @@
   "target": "x86_64-unknown-linux-musl",
   "source": {
     "root": "native/tui",
-    "baseRevision": "2f4a1be78093a7e9f5de4bdfd25c119d1a602e03",
-    "baseRef": "semantic-cpu-linux-x64-20261204.2-179-g2f4a1be7",
+    "baseRevision": "0909f777933f9470bb42aa5164eba2a8092b1739",
+    "baseRef": "semantic-cpu-linux-x64-20261204.2-185-g0909f777",
     "modified": true,
     "verification": "Requires a source checkout; installed packages contain binary bytes only.",
-    "sha256": "f92e5bb83a39e173f11590a851d3ad0ec4e7cf90a0e481f0dddc53e9874d7a36",
+    "sha256": "8aa2d7e57a8ca54672bce888497e78647219c48e413d3e84365f94514921e86d",
     "inputs": [
       {
         "path": "native/tui/Cargo.lock",
@@ -67,7 +67,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/app/runtime.rs",
-        "sha256": "75b73c33c0bd8c01c326252a3ec67e548f11826f5fb24299b322529c0b87fe76"
+        "sha256": "b29faa09eeebdc4eeb5274e39d435c26b1929549b4be8a7973c727ad55d380d5"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/app/state.rs",
@@ -504,8 +504,8 @@
   "assets": [
     {
       "path": "assets/native-tools/tui/linux-x64/metis",
-      "sha256": "95aa7b1433589e4b899aa2ce300a8a6eaa04364ee327794824650c5d2333dea1",
-      "bytes": 9527168,
+      "sha256": "212613d8ff44272e96e41e741856d88aa6f45dee915b12fef7122f45ae5207b9",
+      "bytes": 9531264,
       "abi": {
         "machine": "x86-64",
         "type": "static-pie",

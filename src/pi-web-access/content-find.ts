@@ -38,9 +38,17 @@ function editDistanceWithin(left: string, right: string, maximum: number): boole
 	return previous[right.length] <= maximum;
 }
 
+function isAscii(value: string): boolean {
+	for (let i = 0; i < value.length; i++) {
+		if (value.charCodeAt(i) > 0x7f) return false;
+	}
+	return true;
+}
+
 function literalMatches(text: string, query: string, caseInsensitive: boolean): Match[] {
-	const haystack = caseInsensitive ? text.toLocaleLowerCase() : text;
-	const needle = caseInsensitive ? query.toLocaleLowerCase() : query;
+	const ascii = caseInsensitive && isAscii(query);
+	const haystack = !caseInsensitive ? text : ascii ? text.toLowerCase() : text.toLocaleLowerCase();
+	const needle = !caseInsensitive ? query : ascii ? query.toLowerCase() : query.toLocaleLowerCase();
 	const matches: Match[] = [];
 	for (let start = haystack.indexOf(needle); start >= 0; start = haystack.indexOf(needle, start + Math.max(needle.length, 1))) {
 		matches.push({ start, end: start + query.length });
