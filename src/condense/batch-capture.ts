@@ -30,9 +30,32 @@ export function projectBranchMessages(branch: any[]): any[] {
  * Returns -1 when the branch has no projected assistant message (harness-only;
  * a real `turn_end` always follows a persisted assistant message).
  */
+type HotTailAwareManager = ExtensionContext["sessionManager"] & {
+  getActiveWindowBranch?: () => {
+    path: SessionEntryReference[];
+    stoppedAtHotTail: boolean;
+    onIndexedBranch: boolean;
+  };
+  getPreTailRollup?: () => { assistantMessages: number } | undefined;
+};
+
 export function createLiveTurnCounter() {
   let head: SessionEntryReference | undefined, count = 0;
   return (manager: ExtensionContext["sessionManager"]): number => {
+    const aware = manager as HotTailAwareManager;
+    if (!head && typeof aware.getActiveWindowBranch === "function" && typeof aware.getPreTailRollup === "function") {
+      const win = aware.getActiveWindowBranch();
+      const preTail = aware.getPreTailRollup();
+      if (win.stoppedAtHotTail && win.onIndexedBranch && preTail) {
+        let added = preTail.assistantMessages;
+        for (const entry of win.path) {
+          if (entry.type === "message" && entry.message.role === "assistant") added++;
+        }
+        head = win.path.at(-1);
+        count = added;
+        return count - 1;
+      }
+    }
     let next: SessionEntryReference | undefined, added = 0;
     for (const entry of reverseBranchEntryReferences(manager)) {
       next ??= entry;
@@ -56,10 +79,37 @@ export function activeCaptureSource(manager: ExtensionContext["sessionManager"],
   entries: Readonly<ReturnType<ExtensionContext["sessionManager"]["buildSessionProjection"]>["entries"]>) {
   const selected = new Map(entries.filter(entry => entry.messages.length && isProjectableEntry(entry.sourceEntry))
     .map(entry => [entry.sourceEntry.id, entry.sourceEntry]));
+  const resolveReferences = (): { references: SessionEntryReference[]; baseTurn: number } => {
+    const aware = manager as HotTailAwareManager;
+    if (typeof aware.getActiveWindowBranch === "function" && typeof aware.getPreTailRollup === "function") {
+      const win = aware.getActiveWindowBranch();
+      const preTail = aware.getPreTailRollup();
+      if (win.stoppedAtHotTail && win.onIndexedBranch && preTail) {
+        const inWindow = new Set(win.path.map(entry => entry.id));
+        let allInWindow = true;
+        for (const id of selected.keys()) {
+          if (!inWindow.has(id)) { allInWindow = false; break; }
+        }
+        if (allInWindow) {
+          let sawAssistant = false;
+          let needsPriorAssistant = false;
+          for (const entry of win.path) {
+            if (entry.type === "message" && entry.message.role === "assistant") sawAssistant = true;
+            if (selected.has(entry.id) && entry.type === "message" && entry.message.role === "toolResult" && !sawAssistant) {
+              needsPriorAssistant = true;
+              break;
+            }
+          }
+          if (!needsPriorAssistant) return { references: win.path, baseTurn: preTail.assistantMessages };
+        }
+      }
+    }
+    return { references: manager.getBranchMetadata(), baseTurn: 0 };
+  };
   const wanted = new Set(selected.keys());
-  const references = manager.getBranchMetadata();
+  const { references, baseTurn } = resolveReferences();
   const turnIndices = new Map<string, number>(), chainGroups = new Map<string, string>();
-  let assistant: string | undefined, turn = 0;
+  let assistant: string | undefined, turn = baseTurn;
   for (const entry of references) {
     if (entry.type === "message" && entry.message.role === "assistant") {
       assistant = entry.id;

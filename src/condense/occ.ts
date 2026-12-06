@@ -140,8 +140,12 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
   };
   // Identity is not authority: retain the latest accepted user entry ID even
   // after a split-turn compaction or context edit hides its visible contribution.
-  const externalRequest = (ctx: ExtensionContext) => ctx.sessionManager.getBranchMetadata()
-    .filter(e => e.type === "message" && e.message.role === "user").at(-1)?.id;
+  const externalRequest = (ctx: ExtensionContext) => {
+    for (const entry of reverseBranchEntryReferences(ctx.sessionManager)) {
+      if (entry.type === "message" && entry.message.role === "user") return entry.id;
+    }
+    return undefined;
+  };
 
   async function decide(ctx: ExtensionContext): Promise<boolean> {
     if (!enabled()) return false;
