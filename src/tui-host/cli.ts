@@ -123,6 +123,7 @@ export interface PiAgentSessionLike {
 	abort(): Promise<void>;
 	abortCompaction?(): void;
 	abortRetry?(): void;
+	readonly isCompacting?: boolean;
 	compact?(customInstructions?: string): Promise<unknown>;
 	executeBash?(
 		command: string,
@@ -902,7 +903,15 @@ export function adaptRuntimeToAdapter(
 	let assistantMsgSeq = 0;
 	let currentAssistantLiveId: string | undefined;
 	let boundUiContext: NativeExtensionUIContext | undefined;
+	let compactionInFlight: Promise<unknown> | undefined;
 	let startupPromptConsumed = false;
+	const clearCompactionIndicator = () => {
+		boundUiContext?.setWidget("metis-condense-progress", undefined);
+		if (!currentRunId) {
+			boundUiContext?.setWorkingMessage(undefined);
+			boundUiContext?.setWorkingVisible(false);
+		}
+	};
 	const pendingAssistantLiveIds: string[] = [];
 	const pendingClientPrompts: Array<{ liveId: string; text: string }> = [];
 	const sessionPathById = new Map<string, string>();
@@ -1498,6 +1507,14 @@ export function adaptRuntimeToAdapter(
 						...(stopReason ? { stopReason } : {}),
 						...(error ? { error } : {}),
 					});
+				} else if (type === "compaction_start") {
+					const label =
+						ev.reason === "manual" ? "Compacting context… (esc to cancel)" : "Auto-compacting context… (esc to cancel)";
+					boundUiContext?.setWidget("metis-condense-progress", [label], { placement: "aboveEditor" });
+					boundUiContext?.setWorkingMessage(label);
+					boundUiContext?.setWorkingVisible(true);
+				} else if (type === "compaction_end") {
+					clearCompactionIndicator();
 				}
 			});
 			return () => {
@@ -1584,7 +1601,19 @@ export function adaptRuntimeToAdapter(
 			currentSession().abortRetry?.();
 		},
 		async compact(customInstructions) {
-			await currentSession().compact?.(customInstructions);
+			const session = currentSession();
+			if (compactionInFlight || session.isCompacting) {
+				boundUiContext?.notify("Compaction is already in progress (press Esc to cancel)", "info");
+				return;
+			}
+			const task = Promise.resolve(session.compact?.(customInstructions));
+			compactionInFlight = task;
+			try {
+				await task;
+			} finally {
+				if (compactionInFlight === task) compactionInFlight = undefined;
+				clearCompactionIndicator();
+			}
 		},
 		async runBash(command, excludeFromContext, signal) {
 			return currentSession().executeBash?.(

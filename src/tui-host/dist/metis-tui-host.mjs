@@ -5846,7 +5846,15 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
   let assistantMsgSeq = 0;
   let currentAssistantLiveId;
   let boundUiContext;
+  let compactionInFlight;
   let startupPromptConsumed = false;
+  const clearCompactionIndicator = () => {
+    boundUiContext?.setWidget("metis-condense-progress", void 0);
+    if (!currentRunId) {
+      boundUiContext?.setWorkingMessage(void 0);
+      boundUiContext?.setWorkingVisible(false);
+    }
+  };
   const pendingAssistantLiveIds = [];
   const pendingClientPrompts = [];
   const sessionPathById = /* @__PURE__ */ new Map();
@@ -6339,6 +6347,13 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             ...stopReason ? { stopReason } : {},
             ...error ? { error } : {}
           });
+        } else if (type === "compaction_start") {
+          const label = ev.reason === "manual" ? "Compacting context\u2026 (esc to cancel)" : "Auto-compacting context\u2026 (esc to cancel)";
+          boundUiContext?.setWidget("metis-condense-progress", [label], { placement: "aboveEditor" });
+          boundUiContext?.setWorkingMessage(label);
+          boundUiContext?.setWorkingVisible(true);
+        } else if (type === "compaction_end") {
+          clearCompactionIndicator();
         }
       });
       return () => {
@@ -6425,7 +6440,19 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       currentSession().abortRetry?.();
     },
     async compact(customInstructions) {
-      await currentSession().compact?.(customInstructions);
+      const session = currentSession();
+      if (compactionInFlight || session.isCompacting) {
+        boundUiContext?.notify("Compaction is already in progress (press Esc to cancel)", "info");
+        return;
+      }
+      const task = Promise.resolve(session.compact?.(customInstructions));
+      compactionInFlight = task;
+      try {
+        await task;
+      } finally {
+        if (compactionInFlight === task) compactionInFlight = void 0;
+        clearCompactionIndicator();
+      }
     },
     async runBash(command, excludeFromContext, signal) {
       return currentSession().executeBash?.(
