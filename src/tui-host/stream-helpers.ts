@@ -64,6 +64,9 @@ export function summarizeToolArgsFor(
 	}
 	const rec = args as Record<string, unknown>;
 	const lower = toolName.trim().toLowerCase();
+	if (lower === "codemode") {
+		return undefined;
+	}
 	if (lower === "read") {
 		const p = typeof rec.path === "string" ? rec.path : typeof rec.file_path === "string" ? rec.file_path : "";
 		if (p) {

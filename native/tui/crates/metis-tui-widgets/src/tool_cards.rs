@@ -362,6 +362,7 @@ pub struct CompactToolCard {
     pub parent_tool_call_id: Option<String>,
     pub tool_name: String,
     pub args_summary: Option<String>,
+    pub codemode_script: Option<String>,
     pub status: ToolCardStatus,
     pub output_preview: String,
     pub diff: Option<ToolDiffPayload>,
@@ -378,6 +379,7 @@ impl CompactToolCard {
             parent_tool_call_id: None,
             tool_name: tool_name.into(),
             args_summary: None,
+            codemode_script: None,
             status: ToolCardStatus::Running,
             output_preview: String::new(),
             diff: None,
@@ -455,6 +457,9 @@ impl CompactToolCard {
         if kind == KnownToolKind::Write && running {
             return self.render_live_write_card(ctx, header_prefix, body_prefix, expanded);
         }
+        if kind == KnownToolKind::Codemode {
+            return self.render_codemode_card(ctx, header_prefix, body_prefix, expanded);
+        }
 
         let diff_stats = self.diff.as_ref().map(|payload| match payload {
             ToolDiffPayload::BeforeAfter { old, new, .. } => diff_stats_from_before_after(old, new),
@@ -479,12 +484,7 @@ impl CompactToolCard {
             header_spans.push(StyledSpan::new(header_prefix, dim));
         }
         header_spans.push(StyledSpan::new(format!("{bullet} "), bullet_style));
-        let effective_title_style = if kind == KnownToolKind::Codemode {
-            Style::new().fg(CODEMODE_ORANGE.downgrade(ctx.color_cap)).bold()
-        } else {
-            title_style
-        };
-        header_spans.push(StyledSpan::new(verb, effective_title_style));
+        header_spans.push(StyledSpan::new(verb, title_style));
 
         if let Some(summary) = self.args_summary.as_deref().filter(|s| !s.trim().is_empty()) {
             let clean = sanitize_untrusted(summary.trim(), SanitizeMode::SingleLine);
@@ -594,39 +594,6 @@ impl CompactToolCard {
             return rows;
         }
 
-        if kind == KnownToolKind::Codemode {
-            let orange = Style::new().fg(CODEMODE_ORANGE.downgrade(ctx.color_cap));
-            let cm_rail = format!("{body_prefix}│ ");
-            let cm_prefix = vec![(StyledSpan::new(cm_rail, orange), CopySpanKind::Decoration)];
-            let opts = WrapOptions {
-                first_prefix: cm_prefix.clone(),
-                continuation_prefix: cm_prefix,
-                final_break: RowBreakKind::HardNewline,
-                preserve_whitespace: true,
-            };
-            let cap = if expanded { EXPANDED_MAX_LINES } else { CODEMODE_SCRIPT_PREVIEW_ROWS };
-            let mut single = [WrapInputSpan::content("", theme.fg(ThemeToken::ToolOutput))];
-            for line in all_lines.iter().take(cap) {
-                single[0].span.text.clear();
-                single[0].span.text.push_str(line);
-                rows.extend(wrap_spans(&single, width.max(prefix_w + 4), &opts));
-            }
-            if all_lines.len() > cap && !expanded {
-                rows.push(StyledRow::decoration(
-                    vec![StyledSpan::new(
-                        truncate_to_width(
-                            &format!("{body_prefix}  … +{} lines (click to expand)", all_lines.len() - cap),
-                            width,
-                            "…",
-                        ),
-                        dim,
-                    )],
-                    RowBreakKind::HardNewline,
-                ));
-            }
-            return rows;
-        }
-
         let cap = if kind == KnownToolKind::Generic {
             if expanded { GENERIC_FALLBACK_MAX_LINES } else { COLLAPSED_PREVIEW_LINES }
         } else if expanded {
@@ -692,6 +659,79 @@ impl CompactToolCard {
             rows.push(rail_notice_row(body_prefix, "  └ ", hint, width, dim, muted));
         }
 
+        rows
+    }
+
+    fn render_codemode_card(
+        &self,
+        ctx: &CardRenderCtx<'_>,
+        header_prefix: &str,
+        body_prefix: &str,
+        expanded: bool,
+    ) -> Vec<StyledRow> {
+        let width = ctx.width;
+        let theme = ctx.theme;
+        let dim = theme.fg(ThemeToken::Dim);
+        let orange = Style::new().fg(CODEMODE_ORANGE.downgrade(ctx.color_cap));
+        let mut header_spans: Vec<StyledSpan> = Vec::new();
+        if !header_prefix.is_empty() {
+            header_spans.push(StyledSpan::new(header_prefix, dim));
+        }
+        header_spans.push(StyledSpan::new("codemode", orange.bold()));
+        let mut rows = vec![StyledRow::decoration(
+            clip_styled_spans(&header_spans, width),
+            RowBreakKind::HardNewline,
+        )];
+
+        let generating = matches!(self.status, ToolCardStatus::Pending);
+        if (generating || expanded)
+            && let Some(raw_script) = self.codemode_script.as_deref().filter(|s| !s.is_empty())
+        {
+            let clean = sanitize_untrusted(raw_script, SanitizeMode::Multiline);
+            let lines: Vec<&str> = clean.lines().collect();
+            let prefix_w = metis_tui_render::display_width(body_prefix);
+            let cm_prefix = vec![(StyledSpan::new(format!("{body_prefix}│ "), orange), CopySpanKind::Decoration)];
+            let opts = WrapOptions {
+                first_prefix: cm_prefix.clone(),
+                continuation_prefix: cm_prefix,
+                final_break: RowBreakKind::HardNewline,
+                preserve_whitespace: true,
+            };
+            let wrap_w = width.max(prefix_w + 4);
+            if generating && !expanded {
+                let start = lines.len().saturating_sub(CODEMODE_SCRIPT_PREVIEW_ROWS);
+                let mut single = [WrapInputSpan::content("", theme.fg(ThemeToken::Muted))];
+                for line in &lines[start..] {
+                    single[0].span.text.clear();
+                    single[0].span.text.push_str(line);
+                    rows.extend(wrap_spans(&single, wrap_w, &opts));
+                }
+            } else {
+                let slice = &lines[..lines.len().min(EXPANDED_MAX_LINES)];
+                let highlighted = highlight_lines_coherent(slice, Some("js"), theme, theme.fg(ThemeToken::ToolOutput));
+                let mut inputs: Vec<WrapInputSpan> = Vec::new();
+                for spans in highlighted {
+                    inputs.clear();
+                    for s in spans {
+                        inputs.push(WrapInputSpan::content(s.text, s.style));
+                    }
+                    rows.extend(wrap_spans(&inputs, wrap_w, &opts));
+                }
+            }
+        }
+        if generating {
+            rows.push(StyledRow::decoration(
+                vec![StyledSpan::new(
+                    truncate_to_width(
+                        &format!("{body_prefix}• Receiving script from model (not running)"),
+                        width,
+                        "…",
+                    ),
+                    dim,
+                )],
+                RowBreakKind::HardNewline,
+            ));
+        }
         rows
     }
 
@@ -1056,43 +1096,154 @@ impl CodemodeTreeCard {
         }
         out.extend(self.root.render_rows_prefixed(ctx, header_prefix, body_prefix));
         let is_codemode = self.root.kind() == KnownToolKind::Codemode;
+        if !is_codemode {
+            let count = self.children.len();
+            for (idx, child) in self.children.iter().enumerate() {
+                let is_last = idx + 1 == count;
+                let child_header = format!("{body_prefix}{}", if is_last { "└─ " } else { "├─ " });
+                let child_body = format!("{body_prefix}{}", if is_last { "   " } else { "│  " });
+                child.render_recursive(ctx, &child_header, &child_body, out, depth + 1);
+            }
+            return;
+        }
+
         let expanded = self.root.is_expanded(ctx.global_expanded);
+        let running = matches!(self.root.status, ToolCardStatus::Pending | ToolCardStatus::Running);
+        let is_err = self.root.status.is_error();
+        let dim = ctx.theme.fg(ThemeToken::Dim);
         let count = self.children.len();
-        if is_codemode && !expanded && count > CODEMODE_NESTED_CAP {
-            let hidden = count - CODEMODE_NESTED_CAP;
-            out.push(StyledRow::decoration(
-                vec![StyledSpan::new(
-                    truncate_to_width(
-                        &format!("{body_prefix}  … +{hidden} earlier calls (click to expand)"),
-                        ctx.width,
-                        "…",
-                    ),
-                    ctx.theme.fg(ThemeToken::Dim),
-                )],
-                RowBreakKind::HardNewline,
-            ));
-        }
-        let start = if is_codemode && !expanded && count > CODEMODE_NESTED_CAP {
-            count - CODEMODE_NESTED_CAP
+
+        if count == 0 {
+            if !matches!(self.root.status, ToolCardStatus::Pending) {
+                let title = if is_err {
+                    "Script failed"
+                } else if running {
+                    "Running script"
+                } else {
+                    "Ran script"
+                };
+                let mut spans = Vec::new();
+                if !body_prefix.is_empty() {
+                    spans.push(StyledSpan::new(body_prefix, dim));
+                }
+                spans.push(StyledSpan::new("• ", dim));
+                spans.push(StyledSpan::new(title, ctx.theme.fg(ThemeToken::ToolTitle).bold()));
+                out.push(StyledRow::decoration(
+                    clip_styled_spans(&spans, ctx.width),
+                    RowBreakKind::HardNewline,
+                ));
+            }
         } else {
-            0
-        };
-        for (idx, child) in self.children.iter().enumerate().skip(start) {
-            let is_last = idx + 1 == count;
-            let child_header = format!("{body_prefix}{}", if is_last { "└─ " } else { "├─ " });
-            let child_body = format!("{body_prefix}{}", if is_last { "   " } else { "│  " });
-            child.render_recursive(ctx, &child_header, &child_body, out, depth + 1);
+            if !expanded && count > CODEMODE_NESTED_CAP {
+                let hidden = count - CODEMODE_NESTED_CAP;
+                out.push(StyledRow::decoration(
+                    vec![StyledSpan::new(
+                        truncate_to_width(
+                            &format!("{body_prefix}… {hidden} earlier calls (Ctrl+O to expand)"),
+                            ctx.width,
+                            "…",
+                        ),
+                        dim,
+                    )],
+                    RowBreakKind::HardNewline,
+                ));
+            }
+            let start = if !expanded && count > CODEMODE_NESTED_CAP {
+                count - CODEMODE_NESTED_CAP
+            } else {
+                0
+            };
+            let visible = &self.children[start..];
+            let mut i = 0;
+            while i < visible.len() {
+                if is_codemode_exploration_leaf(&visible[i]) {
+                    let mut members = Vec::new();
+                    while i < visible.len() && is_codemode_exploration_leaf(&visible[i]) {
+                        let c = &visible[i].root;
+                        members.push(ExplorationMember {
+                            tool_call_id: c.tool_call_id.clone(),
+                            tool_name: c.tool_name.clone(),
+                            args_summary: c.args_summary.clone(),
+                            status: c.status.clone(),
+                            output_preview: c.output_preview.clone(),
+                            image_count: 0,
+                        });
+                        i += 1;
+                    }
+                    let prefix_w = metis_tui_render::display_width(body_prefix);
+                    let inner_w = ctx.width.saturating_sub(prefix_w).max(1);
+                    let group = ExplorationGroupCard { members };
+                    let mut group_rows = group.render_rows(inner_w, ctx.theme, expanded, ctx.color_cap);
+                    if !body_prefix.is_empty() {
+                        for r in &mut group_rows {
+                            r.prepend(&[(StyledSpan::new(body_prefix, dim), CopySpanKind::Decoration)]);
+                        }
+                    }
+                    out.extend(group_rows);
+                } else {
+                    visible[i].render_recursive(ctx, body_prefix, body_prefix, out, depth + 1);
+                    i += 1;
+                }
+            }
         }
-        if is_codemode && let Some(ms) = self.root.status.duration_ms() {
-            let running = matches!(self.root.status, ToolCardStatus::Pending | ToolCardStatus::Running);
-            let label = format!(
-                "{body_prefix}  {} {}",
-                if running { "Elapsed" } else { "Took" },
-                format_duration_ms(ms)
-            );
+
+        if !running && !self.root.output_preview.trim().is_empty() {
+            let stripped = strip_codemode_output_header(&self.root.output_preview);
+            if expanded && !stripped.trim().is_empty() {
+                out.push(StyledRow::decoration(
+                    vec![StyledSpan::new(
+                        truncate_to_width(&format!("{body_prefix}Script output"), ctx.width, "…"),
+                        dim,
+                    )],
+                    RowBreakKind::HardNewline,
+                ));
+                append_codemode_output_rows(
+                    stripped,
+                    body_prefix,
+                    ctx.width,
+                    ctx.theme,
+                    if is_err { ctx.theme.fg(ThemeToken::Error) } else { ctx.theme.fg(ThemeToken::ToolOutput).dim() },
+                    EXPANDED_MAX_LINES,
+                    out,
+                );
+            } else if !expanded && is_err && !self.children.iter().any(|c| c.root.status.is_error()) {
+                let err_snippet = extract_codemode_error_snippet(stripped);
+                if !err_snippet.is_empty() {
+                    append_codemode_output_rows(
+                        err_snippet,
+                        body_prefix,
+                        ctx.width,
+                        ctx.theme,
+                        ctx.theme.fg(ThemeToken::Error),
+                        COLLAPSED_PREVIEW_LINES,
+                        out,
+                    );
+                }
+            }
+        }
+
+        let effective_ms = self
+            .root
+            .status
+            .duration_ms()
+            .or_else(|| parse_codemode_wall_time_ms(&self.root.output_preview));
+        if !running || effective_ms.is_some() {
             let orange = Style::new().fg(CODEMODE_ORANGE.downgrade(ctx.color_cap));
+            let time_text = match effective_ms {
+                Some(ms) if running => format!("Elapsed {}", format_codemode_duration(ms)),
+                Some(ms) => format!("Took {}", format_codemode_duration(ms)),
+                None => "Took —".to_string(),
+            };
+            let mut footer_spans = Vec::new();
+            if !body_prefix.is_empty() {
+                footer_spans.push(StyledSpan::new(body_prefix, dim));
+            }
+            footer_spans.push(StyledSpan::new(time_text, orange));
+            if is_err {
+                footer_spans.push(StyledSpan::new(" [error]", ctx.theme.fg(ThemeToken::Error)));
+            }
             out.push(StyledRow::decoration(
-                vec![StyledSpan::new(truncate_to_width(&label, ctx.width, "…"), orange)],
+                clip_styled_spans(&footer_spans, ctx.width),
                 RowBreakKind::HardNewline,
             ));
         }
@@ -1111,6 +1262,119 @@ impl CodemodeTreeCard {
         }
         let rows = self.render_rows_arc(usize::from(area.width), theme, global_expanded, color_cap);
         paint_rows_clamped(buf, area, &rows)
+    }
+}
+
+fn format_codemode_duration(ms: u64) -> String {
+    let seconds = ms as f64 / 1000.0;
+    if seconds < 60.0 {
+        return format!("{seconds:.1}s");
+    }
+    let total_seconds = ms / 1000;
+    let minutes = total_seconds / 60;
+    let remainder = total_seconds % 60;
+    if minutes < 60 {
+        return format!("{minutes}m {remainder}s");
+    }
+    format!("{}h {}m {}s", minutes / 60, minutes % 60, remainder)
+}
+
+fn is_codemode_exploration_leaf(node: &CodemodeTreeCard) -> bool {
+    node.children.is_empty()
+        && is_exploration_tool_name(&node.root.tool_name, node.root.args_summary.as_deref())
+}
+
+pub fn parse_codemode_wall_time_ms(text: &str) -> Option<u64> {
+    for line in text.lines().take(4) {
+        if let Some(rest) = line.trim().strip_prefix("Wall time ")
+            && let Some(num) = rest.strip_suffix(" seconds")
+            && let Ok(secs) = num.trim().parse::<f64>()
+            && secs.is_finite()
+            && secs >= 0.0
+        {
+            return Some((secs * 1000.0).round() as u64);
+        }
+    }
+    None
+}
+
+fn strip_codemode_output_header(text: &str) -> &str {
+    let mut lines = text.split_inclusive('\n');
+    let Some(l1) = lines.next() else {
+        return text;
+    };
+    let t1 = l1.trim_end_matches(['\r', '\n']);
+    if t1 != "Script completed" && t1 != "Script failed" {
+        return text;
+    }
+    let Some(l2) = lines.next() else {
+        return "";
+    };
+    let t2 = l2.trim_end_matches(['\r', '\n']);
+    if !t2.starts_with("Wall time ") || !t2.ends_with(" seconds") {
+        return text;
+    }
+    let Some(l3) = lines.next() else {
+        return "";
+    };
+    let t3 = l3.trim_end_matches(['\r', '\n']);
+    if t3 == "Output:" {
+        &text[l1.len() + l2.len() + l3.len()..]
+    } else {
+        &text[l1.len() + l2.len()..]
+    }
+}
+
+fn extract_codemode_error_snippet(stripped: &str) -> &str {
+    if let Some(pos) = stripped.find("Script error:") {
+        return stripped[pos..].trim();
+    }
+    stripped.trim()
+}
+
+fn append_codemode_output_rows(
+    text: &str,
+    body_prefix: &str,
+    width: usize,
+    theme: &Theme,
+    out_style: Style,
+    cap: usize,
+    out: &mut Vec<StyledRow>,
+) {
+    let dim = theme.fg(ThemeToken::Dim);
+    let clean = sanitize_untrusted(text, SanitizeMode::Multiline);
+    let first_pref = format!("{body_prefix}  └ ");
+    let next_pref = format!("{body_prefix}    ");
+    let wrap_w = width.max(metis_tui_render::display_width(&first_pref) + 4);
+    let cont_prefix = vec![(StyledSpan::new(next_pref, dim), CopySpanKind::Decoration)];
+    let first_opts = WrapOptions {
+        first_prefix: vec![(StyledSpan::new(first_pref, dim), CopySpanKind::Decoration)],
+        continuation_prefix: cont_prefix.clone(),
+        final_break: RowBreakKind::HardNewline,
+        preserve_whitespace: true,
+    };
+    let next_opts = WrapOptions {
+        first_prefix: cont_prefix.clone(),
+        continuation_prefix: cont_prefix,
+        final_break: RowBreakKind::HardNewline,
+        preserve_whitespace: true,
+    };
+    let mut emitted = 0usize;
+    let mut single = [WrapInputSpan::content("", out_style)];
+    for (idx, line) in clean.lines().enumerate() {
+        if emitted >= cap {
+            break;
+        }
+        let opts = if idx == 0 { &first_opts } else { &next_opts };
+        single[0].span.text.clear();
+        single[0].span.text.push_str(line);
+        for row in wrap_spans(&single, wrap_w, opts) {
+            if emitted >= cap {
+                break;
+            }
+            out.push(row);
+            emitted += 1;
+        }
     }
 }
 
@@ -1698,6 +1962,7 @@ impl DualHasher {
         self.write_opt_str(card.parent_tool_call_id.as_deref());
         self.write_str(&card.tool_name);
         self.write_opt_str(card.args_summary.as_deref());
+        self.write_opt_str(card.codemode_script.as_deref());
         match card.status {
             ToolCardStatus::Pending => self.write_u64(1),
             ToolCardStatus::Running => self.write_u64(2),

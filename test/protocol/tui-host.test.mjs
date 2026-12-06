@@ -2212,6 +2212,7 @@ test("cli host preserves liveIds on retry, routes streaming commands via prompt,
 test("cli host handles external user/custom messages, startup preflight error, navigate_tree summarize, and trust ops", async (t) => {
 	const sm = new FakeSessionManager("sess-r4");
 	const rawAppendListeners = new Set();
+	const sessionListeners = new Set();
 	const piSm = {
 		getSessionId: () => sm.getSessionId(),
 		getLeafId: () => sm.getLeafId(),
@@ -2239,7 +2240,10 @@ test("cli host handles external user/custom messages, startup preflight error, n
 		session: {
 			sessionManager: piSm,
 			model: { provider: "openai", id: "gpt-5.4" },
-			subscribe: () => () => {},
+			subscribe: (fn) => {
+				sessionListeners.add(fn);
+				return () => sessionListeners.delete(fn);
+			},
 			bindExtensions: async () => {},
 			async prompt(text, opts) {
 				if (failFirstStartup) {
@@ -2685,6 +2689,51 @@ test("cli host handles external user/custom messages, startup preflight error, n
 	});
 	const compThinkFuzzy = await harness.nextFrame((f) => f.type === "completion.result" && f.id === "comp-think-fuzzy");
 	assert.deepEqual(compThinkFuzzy.payload.items.map((i) => i.value), ["high", "xhigh"]);
+
+	for (const fn of sessionListeners) {
+		fn({
+			type: "tool_execution_start",
+			toolCallId: "cm-parent-1",
+			toolName: "codemode",
+			args: { code: "await tools.read({ path: 'README.md', offset: 1, limit: 10 });" },
+		});
+		fn({
+			type: "tool_execution_start",
+			toolCallId: "cm-parent-1/read/1",
+			parentToolCallId: "cm-parent-1",
+			toolName: "read",
+			args: { path: "README.md", offset: 1, limit: 10 },
+		});
+		fn({
+			type: "tool_execution_end",
+			toolCallId: "cm-parent-1/read/1",
+			parentToolCallId: "cm-parent-1",
+			toolName: "read",
+			isError: false,
+			result: { content: [{ type: "text", text: "# README" }] },
+		});
+		fn({
+			type: "tool_execution_end",
+			toolCallId: "cm-parent-1",
+			toolName: "codemode",
+			isError: false,
+			result: { content: [{ type: "text", text: "Script completed\nWall time 0.4 seconds\nOutput:\nok" }] },
+		});
+	}
+	const cmStart = await harness.nextFrame((f) => f.type === "tool.started" && f.payload.toolCallId === "cm-parent-1");
+	assert.equal(cmStart.payload.argsSummary, undefined);
+	const cmChildStart = await harness.nextFrame(
+		(f) => f.type === "tool.started" && f.payload.toolCallId === "cm-parent-1/read/1",
+	);
+	assert.equal(cmChildStart.payload.parentToolCallId, "cm-parent-1");
+	assert.equal(cmChildStart.payload.argsSummary, "README.md:1-10");
+	const cmChildEnd = await harness.nextFrame(
+		(f) => f.type === "tool.finished" && f.payload.toolCallId === "cm-parent-1/read/1",
+	);
+	assert.equal(cmChildEnd.payload.parentToolCallId, "cm-parent-1");
+	assert.equal(typeof cmChildEnd.payload.durationMs, "number");
+	const cmEnd = await harness.nextFrame((f) => f.type === "tool.finished" && f.payload.toolCallId === "cm-parent-1");
+	assert.equal(typeof cmEnd.payload.durationMs, "number");
 
 	let activeCwd = "/repo/r4";
 	piSm.getCwd = () => activeCwd;

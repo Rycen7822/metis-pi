@@ -48,6 +48,7 @@ impl ToolCardData {
             + self.card.parent_tool_call_id.as_ref().map_or(0, String::capacity)
             + self.card.tool_name.capacity()
             + self.card.args_summary.as_ref().map_or(0, String::capacity)
+            + self.card.codemode_script.as_ref().map_or(0, String::capacity)
             + self.card.output_preview.capacity()
             + self.card.language.as_ref().map_or(0, String::capacity)
             + self.fetched_text.as_ref().map_or(0, String::capacity)
@@ -696,9 +697,10 @@ mod tests {
         let parent = store.get_entry("tc-parent").expect("parent tool entry");
         let hydrated = parent.hydrated.as_ref().expect("hydrated");
         assert_eq!(
-            hydrated.tool_card.as_ref().unwrap().card.output_preview,
-            "replaced snapshot"
+            hydrated.tool_card.as_ref().unwrap().card.codemode_script.as_deref(),
+            Some("replaced snapshot")
         );
+        assert!(hydrated.tool_card.as_ref().unwrap().card.output_preview.is_empty());
         assert_eq!(hydrated.child_tools.len(), 1);
         assert_eq!(hydrated.child_tools[0].card.tool_name, "read");
     }
@@ -923,5 +925,106 @@ mod tests {
 
         assert_eq!(store.plain_transcript_dump(2), "line-b\nline-c");
         assert_eq!(store.plain_transcript_dump(4), "before-line\nline-a\nline-b\nline-c");
+    }
+
+    #[test]
+    fn codemode_history_hydrates_nested_calls_and_reconciles_script() {
+        let mut store = DocStore::default();
+        let req = "init-cm".to_string();
+        let generation = store.register_page_request(req.clone(), PageDirection::Initial);
+        let assistant_item = HistoryItem {
+            entry_id: "a-cm".into(),
+            parent_id: None,
+            entry_type: "message".into(),
+            role: Some("assistant".into()),
+            timestamp: "2026-12-06T07:00:00Z".into(),
+            custom_type: None,
+            tool_call_id: None,
+            parent_tool_call_id: None,
+            group_key: None,
+            preview_text: None,
+            body: Some(serde_json::json!({
+                "type": "message",
+                "id": "a-cm",
+                "message": {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "toolCall",
+                        "id": "call-cm-1",
+                        "name": "codemode",
+                        "arguments": { "code": "await tools.read({ path: 'README.md', offset: 1, limit: 85 });" }
+                    }]
+                }
+            })),
+            body_ref: None,
+            truncated: false,
+            oversized: false,
+            raw_bytes: 200,
+        };
+        let result_item = HistoryItem {
+            entry_id: "tr-cm".into(),
+            parent_id: Some("a-cm".into()),
+            entry_type: "message".into(),
+            role: Some("toolResult".into()),
+            timestamp: "2026-12-06T07:00:01Z".into(),
+            custom_type: None,
+            tool_call_id: Some("call-cm-1".into()),
+            parent_tool_call_id: None,
+            group_key: Some("call-cm-1".into()),
+            preview_text: Some("Script completed\nWall time 0.4 seconds\nOutput:\n{\"raw\":1}".into()),
+            body: Some(serde_json::json!({
+                "type": "message",
+                "id": "tr-cm",
+                "message": {
+                    "role": "toolResult",
+                    "toolCallId": "call-cm-1",
+                    "toolName": "codemode",
+                    "isError": false,
+                    "content": [{ "type": "text", "text": "Script completed\nWall time 0.4 seconds\nOutput:\n{\"raw\":1}" }],
+                    "details": {
+                        "calls": [{ "id": "call-cm-1/read/1", "name": "read", "status": "ok", "durationMs": 12 }]
+                    },
+                    "nestedCalls": {
+                        "calls": [{ "id": "call-cm-1/read/1", "name": "read", "arguments": { "path": "README.md", "offset": 1, "limit": 85 } }]
+                    }
+                }
+            })),
+            body_ref: None,
+            truncated: false,
+            oversized: false,
+            raw_bytes: 320,
+        };
+        let _ = store.apply_history_page(
+            Some(&req),
+            HistoryPagePayload {
+                snapshot: sample_snapshot("tr-cm"),
+                items: vec![assistant_item, result_item],
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: false,
+                high_water_seq: 1,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: generation,
+            },
+        );
+        let tr = store.get_entry("tr-cm").expect("codemode toolResult");
+        let body = tr.hydrated.as_ref().expect("hydrated");
+        let root = &body.tool_card.as_ref().expect("root card").card;
+        assert!(root.args_summary.is_none());
+        assert_eq!(
+            root.codemode_script.as_deref(),
+            Some("await tools.read({ path: 'README.md', offset: 1, limit: 85 });")
+        );
+        assert_eq!(
+            root.status,
+            metis_tui_widgets::ToolCardStatus::Succeeded { duration_ms: Some(400) }
+        );
+        assert_eq!(body.child_tools.len(), 1);
+        assert_eq!(body.child_tools[0].card.tool_name, "read");
+        assert_eq!(body.child_tools[0].card.args_summary.as_deref(), Some("README.md:1-85"));
     }
 }

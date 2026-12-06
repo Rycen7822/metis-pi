@@ -59,7 +59,7 @@ pub use tool_cards::{
     EXPANDED_MAX_LINES, ExplorationGroupCard, ExplorationMember, GENERIC_FALLBACK_MAX_LINES,
     KnownToolKind, THINKING_PEEK_LINES, ThinkingBlockCard, ThinkingDisplayMode,
     ThinkingRenderOptions, ToolCardStatus, ToolDiffPayload, WRITE_PREVIEW_DEFAULT_ROWS,
-    is_exploration_tool_name,
+    is_exploration_tool_name, parse_codemode_wall_time_ms,
 };
 pub use ui::{
     CODEX_ORANGE, CODEX_SURFACE_BG, HitTarget, SelectorOutcome, centered_percent_rect,

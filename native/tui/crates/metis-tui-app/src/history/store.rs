@@ -929,6 +929,7 @@ impl DocStore {
                             parent_tool_call_id: Some(parent_id_owned),
                             tool_name: payload.tool_name,
                             args_summary,
+                            codemode_script: None,
                             status,
                             output_preview: String::new(),
                             diff: None,
@@ -969,6 +970,7 @@ impl DocStore {
                 parent_tool_call_id: payload.parent_tool_call_id,
                 tool_name: payload.tool_name,
                 args_summary,
+                codemode_script: None,
                 status,
                 output_preview: String::new(),
                 diff: None,
@@ -999,6 +1001,16 @@ impl DocStore {
         };
         self.mutate_entry_body(idx, None, |_, body| {
             if let Some(data) = find_tool_card_mut(body, &payload.tool_call_id) {
+                if data.card.kind() == metis_tui_widgets::KnownToolKind::Codemode {
+                    if !payload.preview_text.is_empty()
+                        && matches!(data.card.status, ToolCardStatus::Pending | ToolCardStatus::Running)
+                        && !payload.preview_text.starts_with("Script completed")
+                        && !payload.preview_text.starts_with("Script failed")
+                    {
+                        data.card.codemode_script = Some(payload.preview_text);
+                    }
+                    return;
+                }
                 data.card.output_preview = payload.preview_text;
                 data.card.truncated = payload.truncated;
                 data.body_ref = payload.body_ref.clone();
@@ -1039,15 +1051,18 @@ impl DocStore {
                     ToolCardStatus::Failed { exit_code, .. } => exit_code,
                     _ => None,
                 };
+                let duration_ms = payload.duration_ms.or_else(|| {
+                    (data.card.kind() == metis_tui_widgets::KnownToolKind::Codemode)
+                        .then(|| metis_tui_widgets::parse_codemode_wall_time_ms(&payload.preview_text))
+                        .flatten()
+                });
                 data.card.status = if payload.is_error {
                     ToolCardStatus::Failed {
-                        duration_ms: payload.duration_ms,
+                        duration_ms,
                         exit_code: prev_exit,
                     }
                 } else {
-                    ToolCardStatus::Succeeded {
-                        duration_ms: payload.duration_ms,
-                    }
+                    ToolCardStatus::Succeeded { duration_ms }
                 };
                 if !payload.preview_text.is_empty() || data.card.output_preview.is_empty() {
                     data.card.output_preview = payload.preview_text;
@@ -1351,6 +1366,7 @@ impl DocStore {
                             parent_tool_call_id: None,
                             tool_name: "tool".into(),
                             args_summary: None,
+                            codemode_script: None,
                             status: ToolCardStatus::Succeeded { duration_ms: None },
                             output_preview: text,
                             diff: None,
@@ -2201,6 +2217,9 @@ impl DocStore {
                 if card.card.args_summary.is_none() {
                     card.card.args_summary = call_data.card.args_summary;
                 }
+                if card.card.codemode_script.is_none() {
+                    card.card.codemode_script = call_data.card.codemode_script;
+                }
                 if card.card.language.is_none() {
                     card.card.language = call_data.card.language;
                 }
@@ -2808,6 +2827,7 @@ fn hydrate_truncated_json_entry(entry: &DocEntry, raw: &str, total_bytes: u64) -
                 parent_tool_call_id: None,
                 tool_name,
                 args_summary: None,
+                codemode_script: None,
                 status: if is_error {
                     ToolCardStatus::Failed {
                         duration_ms: None,

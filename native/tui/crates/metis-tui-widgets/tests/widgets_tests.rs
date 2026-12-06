@@ -242,12 +242,21 @@ fn tool_cards_all_builtin_verbs_generic_cap_and_nested_codemode_tree() {
     assert!(!expanded[1].plain_text().contains('\x1b'));
 
     let mut root = CompactToolCard::new("cm-1", "codemode");
-    root.args_summary = Some("batch inspect".into());
+    root.args_summary = Some(r#"{"code":"const x = 1;"}"#.into());
+    root.codemode_script = Some("const x = await tools.read({ path: 'src/lib.rs' });\nreturn x;".into());
+    root.output_preview = "Script completed\nWall time 0.4 seconds\nOutput:\n==> text 1/1 <==\n{\"raw\":true}".into();
     root.status = ToolCardStatus::Succeeded { duration_ms: Some(400) };
+
+    let mut child0 = CompactToolCard::new("c-0", "bash");
+    child0.parent_tool_call_id = Some("cm-1".into());
+    child0.args_summary = Some("printf ok".into());
+    child0.output_preview = "ok".into();
+    child0.status = ToolCardStatus::Succeeded { duration_ms: Some(15) };
 
     let mut child1 = CompactToolCard::new("c-1", "read");
     child1.parent_tool_call_id = Some("cm-1".into());
     child1.args_summary = Some("src/lib.rs".into());
+    child1.output_preview = "fn main() {}".into();
     child1.status = ToolCardStatus::Succeeded { duration_ms: Some(12) };
 
     let mut child2 = CompactToolCard::new("c-2", "grep");
@@ -255,15 +264,28 @@ fn tool_cards_all_builtin_verbs_generic_cap_and_nested_codemode_tree() {
     child2.args_summary = Some("WorkingIndicator".into());
     child2.status = ToolCardStatus::Succeeded { duration_ms: Some(18) };
 
-    let trees = CodemodeTreeCard::from_flat_calls(vec![root, child1, child2]);
+    let trees = CodemodeTreeCard::from_flat_calls(vec![root, child0, child1, child2]);
     assert_eq!(trees.len(), 1);
-    assert_eq!(trees[0].children.len(), 2);
+    assert_eq!(trees[0].children.len(), 3);
     let rows = trees[0].render_rows(90, &theme, false, ColorCapability::TrueColor);
     let joined: String = rows.iter().map(StyledRow::plain_text).collect::<Vec<_>>().join("\n");
-    assert!(joined.contains("Codemode batch inspect"), "{joined}");
-    assert!(joined.contains("├─ • Read src/lib.rs"), "{joined}");
-    assert!(joined.contains("└─ • Searched WorkingIndicator"), "{joined}");
-    assert!(joined.contains("Took "), "{joined}");
+    assert_eq!(rows[0].plain_text().trim(), "codemode", "{joined}");
+    assert!(!joined.contains(r#"{"code""#), "must not dump raw JSON args: {joined}");
+    assert!(!joined.contains("Script completed"), "collapsed codemode must hide raw output: {joined}");
+    assert!(!joined.contains("{\"raw\":true}"), "collapsed codemode must hide JSON output: {joined}");
+    assert!(joined.contains("• Ran printf ok"), "{joined}");
+    assert!(joined.contains("• Explored"), "{joined}");
+    assert!(joined.contains("Read src/lib.rs"), "{joined}");
+    assert!(joined.contains("Search WorkingIndicator"), "{joined}");
+    assert!(!joined.contains("fn main() {}"), "collapsed exploration read must hide file body: {joined}");
+    assert!(joined.contains("Took 0.4s"), "{joined}");
+
+    let exp_rows = trees[0].render_rows(90, &theme, true, ColorCapability::TrueColor);
+    let exp_joined: String = exp_rows.iter().map(StyledRow::plain_text).collect::<Vec<_>>().join("\n");
+    assert!(exp_joined.contains("const x = await tools.read"), "expanded codemode shows script: {exp_joined}");
+    assert!(exp_joined.contains("Script output"), "expanded codemode shows script output heading: {exp_joined}");
+    assert!(exp_joined.contains("{\"raw\":true}"), "expanded codemode shows stripped script output: {exp_joined}");
+    assert!(!exp_joined.contains("Script completed"), "expanded codemode strips redundant header: {exp_joined}");
 }
 
 #[test]

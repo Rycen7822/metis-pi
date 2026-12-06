@@ -1,7 +1,9 @@
 use base64::Engine as _;
 use metis_tui_protocol::HistoryItem;
 use metis_tui_visual::KittyIdAllocator;
-use metis_tui_widgets::{BashExecutionCard, CompactToolCard, ToolCardStatus, ToolDiffPayload};
+use metis_tui_widgets::{
+    BashExecutionCard, CompactToolCard, ToolCardStatus, ToolDiffPayload, parse_codemode_wall_time_ms,
+};
 use serde_json::Value;
 
 use crate::json_util::{bool_field, i32_field, str_field};
@@ -81,25 +83,42 @@ pub(super) fn hydrate_from_history_item(
         let tool_name = msg
             .and_then(|m| str_field(m, &["toolName"]))
             .unwrap_or_else(|| "tool".into());
+        let is_codemode = tool_name.eq_ignore_ascii_case("codemode");
         let is_error = msg.and_then(|m| bool_field(m, &["isError"])).unwrap_or(false);
-        let args_summary = details.and_then(|d| str_field(d, &["path", "command", "summary"]));
+        let args_summary = if is_codemode {
+            None
+        } else {
+            details.and_then(|d| str_field(d, &["path", "command", "summary"]))
+        };
         let language = args_summary.as_deref().and_then(infer_language_from_summary);
         let diff = extract_tool_diff(details, language.clone());
         let exit_code = details.and_then(|d| i32_field(d, &["exitCode"]));
+        let duration_ms = if is_codemode {
+            details
+                .and_then(|d| d.get("wallTimeMs").or_else(|| d.get("durationMs")).and_then(Value::as_u64))
+                .or_else(|| parse_codemode_wall_time_ms(&preview))
+        } else {
+            None
+        };
         let status = if is_error {
             ToolCardStatus::Failed {
-                duration_ms: None,
+                duration_ms,
                 exit_code,
             }
         } else {
-            ToolCardStatus::Succeeded { duration_ms: None }
+            ToolCardStatus::Succeeded { duration_ms }
         };
+        let tool_call_id = item.tool_call_id.clone().unwrap_or_else(|| item.entry_id.clone());
+        if is_codemode {
+            hydrate_codemode_nested_calls(msg, details, &tool_call_id, &mut body.child_tools);
+        }
         body.tool_card = Some(ToolCardData {
             card: CompactToolCard {
-                tool_call_id: item.tool_call_id.clone().unwrap_or_else(|| item.entry_id.clone()),
+                tool_call_id,
                 parent_tool_call_id: item.parent_tool_call_id.clone(),
                 tool_name,
                 args_summary,
+                codemode_script: None,
                 status,
                 output_preview: preview,
                 diff,
@@ -156,9 +175,21 @@ pub(super) fn hydrate_from_history_item(
                     "toolCall" => {
                         let name = str_field(block, &["name"]).unwrap_or_else(|| "tool".into());
                         let id = str_field(block, &["id"]).unwrap_or_default();
-                        let args_summary = block
-                            .get("arguments")
-                            .and_then(|a| format_tool_args_summary(&name, a));
+                        let is_codemode = name.eq_ignore_ascii_case("codemode");
+                        let args_summary = if is_codemode {
+                            None
+                        } else {
+                            block
+                                .get("arguments")
+                                .and_then(|a| format_tool_args_summary(&name, a))
+                        };
+                        let codemode_script = if is_codemode {
+                            block
+                                .get("arguments")
+                                .and_then(|a| str_field(a, &["code"]))
+                        } else {
+                            None
+                        };
                         let language = args_summary.as_deref().and_then(infer_language_from_summary);
                         body.child_tools.push(ToolCardData {
                             card: CompactToolCard {
@@ -166,6 +197,7 @@ pub(super) fn hydrate_from_history_item(
                                 parent_tool_call_id: None,
                                 tool_name: name,
                                 args_summary,
+                                codemode_script,
                                 status: ToolCardStatus::Pending,
                                 output_preview: String::new(),
                                 diff: None,
@@ -236,6 +268,78 @@ fn hydrate_image_blocks(content: Option<&Value>, image_ids: &mut KittyIdAllocato
         if let Some(img) = hydrate_image_block(block, image_ids) {
             out.push(img);
         }
+    }
+}
+
+fn hydrate_codemode_nested_calls(
+    msg: Option<&Value>,
+    details: Option<&Value>,
+    parent_id: &str,
+    out: &mut Vec<ToolCardData>,
+) {
+    let mut historical_args: std::collections::HashMap<String, &Value> = std::collections::HashMap::new();
+    if let Some(arr) = msg
+        .and_then(|m| m.get("nestedCalls"))
+        .and_then(|n| n.get("calls"))
+        .and_then(Value::as_array)
+    {
+        for call in arr {
+            if let Some(id) = str_field(call, &["id"])
+                && let Some(args) = call.get("arguments")
+            {
+                historical_args.insert(id, args);
+            }
+        }
+    }
+    let Some(recorded) = details.and_then(|d| d.get("calls")).and_then(Value::as_array) else {
+        return;
+    };
+    for (idx, call) in recorded.iter().enumerate() {
+        let Some(name) = str_field(call, &["name"]) else {
+            continue;
+        };
+        let id = str_field(call, &["id"]).unwrap_or_else(|| format!("{parent_id}/{name}/{}", idx + 1));
+        let parsed_args: Option<Value> = if historical_args.contains_key(&id) {
+            None
+        } else {
+            call.get("args")
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        };
+        let args_val = historical_args.get(&id).copied().or(parsed_args.as_ref());
+        let args_summary = args_val
+            .and_then(|a| format_tool_args_summary(&name, a))
+            .or_else(|| str_field(call, &["args"]));
+        let language = args_summary.as_deref().and_then(infer_language_from_summary);
+        let duration_ms = call.get("durationMs").and_then(Value::as_u64);
+        let status_str = str_field(call, &["status"]);
+        let status = match status_str.as_deref() {
+            Some("running") => ToolCardStatus::Running,
+            Some("error" | "cancelled" | "unfinished") => ToolCardStatus::Failed {
+                duration_ms,
+                exit_code: None,
+            },
+            _ => ToolCardStatus::Succeeded { duration_ms },
+        };
+        let output_preview = str_field(call, &["error"]).unwrap_or_default();
+        out.push(ToolCardData {
+            card: CompactToolCard {
+                tool_call_id: id,
+                parent_tool_call_id: Some(parent_id.to_string()),
+                tool_name: name,
+                args_summary,
+                codemode_script: None,
+                status,
+                output_preview,
+                diff: None,
+                language,
+                truncated: false,
+                total_lines: None,
+                expanded_override: None,
+            },
+            body_ref: None,
+            fetched_text: None,
+        });
     }
 }
 

@@ -1225,6 +1225,8 @@ export function adaptRuntimeToAdapter(
 			listeners.add(listener);
 			let lastAssistantStopReason: string | undefined;
 			let lastAssistantError: string | undefined;
+			const toolStartTimes = new Map<string, number>();
+			const nonEmptyString = (v: unknown): string | undefined => (typeof v === "string" && v ? v : undefined);
 			const unsub = currentSession().subscribe((ev) => {
 				const type = String(ev.type ?? "");
 				if (type === "agent_start") {
@@ -1304,28 +1306,46 @@ export function adaptRuntimeToAdapter(
 						});
 					}
 				} else if (type === "tool_execution_start") {
+					const toolCallId = String(ev.toolCallId ?? "");
+					const parentToolCallId = nonEmptyString(ev.parentToolCallId);
+					if (toolCallId) toolStartTimes.set(toolCallId, Date.now());
 					listener({
 						type: "tool_execution_start",
 						runId: currentRunId,
-						toolCallId: String(ev.toolCallId ?? ""),
+						toolCallId,
+						...(parentToolCallId ? { parentToolCallId } : {}),
 						toolName: String(ev.toolName ?? ""),
 						args: ev.args,
 					});
 				} else if (type === "tool_execution_update") {
+					const parentToolCallId = nonEmptyString(ev.parentToolCallId);
 					listener({
 						type: "tool_execution_update",
 						runId: currentRunId,
 						toolCallId: String(ev.toolCallId ?? ""),
+						...(parentToolCallId ? { parentToolCallId } : {}),
 						partialResult: ev.partialResult,
 					});
 				} else if (type === "tool_execution_end") {
+					const toolCallId = String(ev.toolCallId ?? "");
+					const parentToolCallId = nonEmptyString(ev.parentToolCallId);
+					const startedAt = toolCallId ? toolStartTimes.get(toolCallId) : undefined;
+					if (toolCallId) toolStartTimes.delete(toolCallId);
+					const durationMs =
+						typeof ev.durationMs === "number" && Number.isFinite(ev.durationMs)
+							? Math.max(0, Math.round(ev.durationMs))
+							: startedAt !== undefined
+								? Math.max(0, Date.now() - startedAt)
+								: undefined;
 					listener({
 						type: "tool_execution_end",
 						runId: currentRunId,
-						toolCallId: String(ev.toolCallId ?? ""),
+						toolCallId,
+						...(parentToolCallId ? { parentToolCallId } : {}),
 						toolName: String(ev.toolName ?? ""),
 						isError: Boolean(ev.isError),
 						result: ev.result,
+						...(durationMs !== undefined ? { durationMs } : {}),
 					});
 				} else if (type === "turn_end") {
 					listener({
@@ -1358,6 +1378,7 @@ export function adaptRuntimeToAdapter(
 					currentRunId = undefined;
 					runStartedEmittedForId = undefined;
 					assistantMsgSeq = 0;
+					toolStartTimes.clear();
 					currentAssistantLiveId = undefined;
 					pendingAssistantLiveIds.length = 0;
 					lastAssistantStopReason = undefined;
