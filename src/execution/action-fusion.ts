@@ -1,22 +1,8 @@
 import { realpath } from "node:fs/promises";
 import { basename, dirname, resolve } from "node:path";
-import { Type } from "typebox";
 import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 
 export interface ThenRunInput { command: string; timeout?: number }
-export const THEN_RUN_SCHEMA = Type.Optional(
-  Type.Object(
-    {
-      command: Type.String({ description: "Already-chosen command to run after the entire mutation succeeds" }),
-      timeout: Type.Optional(Type.Number({ description: "Execution timeout in seconds; no default timeout" })),
-    },
-    {
-      additionalProperties: false,
-      description:
-        "Fuse a known follow-up command. Failure keeps the mutation. Omit when the next command requires inspecting the mutation result.",
-    },
-  ),
-);
 
 export interface FusionCommandResult {
   status: "running" | "succeeded" | "failed" | "timed_out" | "cancelled" | "skipped";

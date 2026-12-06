@@ -49,12 +49,10 @@ pub struct AppearanceConfig {
     pub write_preview_enabled: bool,
     pub write_preview_rows: usize,
     pub summary_enabled: bool,
-    pub summary_persist: bool,
     pub selection_copy_enabled: bool,
     pub selection_copy_ctrl_c: bool,
     pub glyphs_text_presentation: bool,
     pub glyphs_include: Vec<char>,
-    pub bg_shell_widget: bool,
     pub bg_shell_toggle_shortcut: String,
     pub bg_shell_prev_shortcut: String,
     pub bg_shell_next_shortcut: String,
@@ -90,12 +88,10 @@ impl Default for AppearanceConfig {
             write_preview_enabled: true,
             write_preview_rows: 8,
             summary_enabled: true,
-            summary_persist: true,
             selection_copy_enabled: true,
             selection_copy_ctrl_c: true,
             glyphs_text_presentation: true,
             glyphs_include: Vec::new(),
-            bg_shell_widget: true,
             bg_shell_toggle_shortcut: "alt+w".to_string(),
             bg_shell_prev_shortcut: "alt+q".to_string(),
             bg_shell_next_shortcut: "alt+e".to_string(),
@@ -284,11 +280,6 @@ impl AppearanceConfig {
                     self.summary_enabled = b;
                 }
             }
-            ("appearance.summary", "persist") => {
-                if let Some(b) = parse_bool(val) {
-                    self.summary_persist = b;
-                }
-            }
             ("appearance.selectionCopy", "enabled") => {
                 if let Some(b) = parse_bool(val) {
                     self.selection_copy_enabled = b;
@@ -318,11 +309,6 @@ impl AppearanceConfig {
                         }
                     }
                     self.glyphs_include = chars;
-                }
-            }
-            ("execution.ui", "backgroundShellWidget") => {
-                if let Some(b) = parse_bool(val) {
-                    self.bg_shell_widget = b;
                 }
             }
             ("execution.ui", "backgroundShellToggleShortcut") => {

@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import lockfile from "proper-lockfile";
 import * as tar from "tar";
-import { readDistribution, replaceSdkPayload, sdkPackageDir, sdkPackages, sdkRuntimePackages, sdkFiles, verifiedArchive } from "./artifact.mjs";
+import { readDistribution, replaceSdkPayload, resolveArchive, sdkPackageDir, sdkPackages, sdkRuntimePackages, sdkFiles } from "./artifact.mjs";
 import {
   formatMetisVersion,
   materializeMetisReleaseBin,
@@ -164,7 +164,7 @@ export async function ensureSDK({ managedRoot, runningPackageDir, platform = pro
     if (installed?.schemaVersion !== 1 || installed.piVersion !== distribution.piVersion
       || installed.patchSet !== distribution.patchSet || installed.archiveHash !== distribution.archive.sha256
       || installed.metisPayloadHash !== metisPayloadHash) {
-      const archive = await verifiedArchive(distribution);
+      const archive = await resolveArchive(distribution);
       staging = await mkdtemp(path.join(releases, ".metis-stage-"));
       const payload = path.join(staging, "payload"), candidate = path.join(staging, "release");
       await mkdir(payload);

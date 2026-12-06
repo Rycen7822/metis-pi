@@ -8,20 +8,6 @@ export interface SummaryMessageDetailsLike {
   toolCallIds?: string[];
 }
 
-const SHORT_ID_PREFIX = "t";
-
-export function buildShortToolCallRefs(
-  calls: { toolCallId: string; resultTimestamp?: number }[],
-  startIndex: number,
-): { refs: SummaryToolCallRef[]; nextIndex: number } {
-  const refs = calls.map((call, offset) => ({
-    shortId: `${SHORT_ID_PREFIX}${startIndex + offset}`,
-    toolCallId: call.toolCallId,
-    ...(call.resultTimestamp !== undefined ? { resultTimestamp: call.resultTimestamp } : {}),
-  }));
-  return { refs, nextIndex: startIndex + refs.length };
-}
-
 export function normalizeSummaryToolCallRefs(details: unknown): SummaryToolCallRef[] {
   if (!details || typeof details !== "object") return [];
 

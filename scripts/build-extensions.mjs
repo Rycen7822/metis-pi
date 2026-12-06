@@ -10,7 +10,6 @@ import { build } from "esbuild";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const extDir = path.join(root, "extensions");
 const outDir = path.join(root, "src/extensions-bundle/dist");
-const entryOut = path.join(outDir, "metis-extensions.mjs");
 const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
 
 const LAZY_FACADES = new Map([
@@ -22,28 +21,16 @@ const LAZY_FACADES = new Map([
 const HOST_SPECIFIERS = new Set([
   "@earendil-works/pi-coding-agent",
   "@earendil-works/pi-coding-agent/headless",
-  "@mariozechner/pi-coding-agent",
-  "@mariozechner/pi-coding-agent/headless",
   "@earendil-works/pi-tui",
-  "@mariozechner/pi-tui",
   "@earendil-works/pi-agent-core",
-  "@mariozechner/pi-agent-core",
   "@earendil-works/pi-ai",
   "@earendil-works/pi-ai/compat",
   "@earendil-works/pi-ai/models",
   "@earendil-works/pi-ai/oauth",
   "@earendil-works/pi-ai/providers/all",
-  "@mariozechner/pi-ai",
-  "@mariozechner/pi-ai/compat",
-  "@mariozechner/pi-ai/models",
-  "@mariozechner/pi-ai/oauth",
-  "@mariozechner/pi-ai/providers/all",
   "typebox",
   "typebox/compile",
   "typebox/value",
-  "@sinclair/typebox",
-  "@sinclair/typebox/compile",
-  "@sinclair/typebox/value",
 ]);
 
 function walkSourceFiles(dir, out = []) {
@@ -361,30 +348,24 @@ const referencedHostExports = collectReferencedHostExports();
 
 // Also collect runtime exports if packages are resolvable from repo root.
 const localReq = createRequire(path.join(root, "package.json"));
-function fallbackSpecFor(spec) {
-  if (spec.startsWith("@mariozechner/")) return spec.replace("@mariozechner/", "@earendil-works/");
-  if (spec.startsWith("@sinclair/typebox")) return spec.replace("@sinclair/typebox", "typebox");
-  return spec;
-}
 
 const runtimeExportCache = new Map();
 for (const spec of HOST_SPECIFIERS) {
-  const canonical = fallbackSpecFor(spec);
-  if (runtimeExportCache.has(canonical)) continue;
+  if (runtimeExportCache.has(spec)) continue;
   try {
     let mod;
     try {
-      mod = await import(canonical);
+      mod = await import(spec);
     } catch {
-      const resolved = localReq.resolve(canonical);
+      const resolved = localReq.resolve(spec);
       mod = await import(pathToFileURL(resolved).href);
     }
     runtimeExportCache.set(
-      canonical,
+      spec,
       Object.keys(mod).filter((k) => k !== "default" && /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)),
     );
   } catch {
-    runtimeExportCache.set(canonical, []);
+    runtimeExportCache.set(spec, []);
   }
 }
 
@@ -445,14 +426,11 @@ const hostBridgePlugin = {
     });
     b.onLoad({ filter: /.*/, namespace: "metis-host-mod" }, (args) => {
       const spec = args.path;
-      const canonical = fallbackSpecFor(spec);
       const names = new Set([
         ...(referencedHostExports.get(spec) ?? []),
-        ...(referencedHostExports.get(canonical) ?? []),
-        ...(runtimeExportCache.get(canonical) ?? []),
+        ...(runtimeExportCache.get(spec) ?? []),
       ]);
-      const isCodingAgentRoot =
-        spec === "@earendil-works/pi-coding-agent" || spec === "@mariozechner/pi-coding-agent";
+      const isCodingAgentRoot = spec === "@earendil-works/pi-coding-agent";
       const loaderExpr = isCodingAgentRoot
         ? `await (async () => {
   const __map = globalThis[globalThis.Symbol.for("pi.host-modules.v1")];
@@ -462,7 +440,7 @@ const hostBridgePlugin = {
   }
   return await import("@earendil-works/pi-coding-agent");
 })()`
-        : `(globalThis[globalThis.Symbol.for("pi.host-modules.v1")]?.[${JSON.stringify(spec)}] ?? await import(${JSON.stringify(canonical)}))`;
+        : `(globalThis[globalThis.Symbol.for("pi.host-modules.v1")]?.[${JSON.stringify(spec)}] ?? await import(${JSON.stringify(spec)}))`;
       const lines = [
         `const __m = ${loaderExpr};`,
         ...[...names].sort().map((k) => `export const ${k} = __m.${k};`),
@@ -504,7 +482,6 @@ const externalDeps = [
   ...Object.keys(pkg.dependencies ?? {}),
   ...Object.keys(pkg.optionalDependencies ?? {}),
   "@earendil-works/pi-tui",
-  "@mariozechner/pi-tui",
   "@earendil-works/pi-mcp",
   "@earendil-works/pi-codemode",
   "@earendil-works/pi-codemode/*",
@@ -577,7 +554,6 @@ while (queue.length > 0) {
 }
 const forbiddenEager = [
   "@earendil-works/pi-tui",
-  "@mariozechner/pi-tui",
   "@earendil-works/pi-mcp",
   "tiktoken",
   "undici",

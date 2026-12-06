@@ -13,9 +13,6 @@ use sha2::{Digest, Sha256};
 #[derive(Deserialize)]
 struct RawEncoderFile {
     bpe_ranks: String,
-    #[serde(default)]
-    #[allow(dead_code)]
-    special_tokens: HashMap<String, u32>,
     pat_str: String,
 }
 

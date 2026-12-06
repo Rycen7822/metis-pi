@@ -485,18 +485,6 @@ export interface IndexEntryData {
   refs?: SummaryToolCallRef[];
 }
 
-/** Legacy duplicate-to-original mapping. Reconstruction recovers the duplicate's
- * own metadata where available, otherwise marks it unknown. The historical
- * hash is optional; original index records can be hashed during replay. */
-export interface DedupAliasEntryData {
-  newToolCallId: string;
-  originalToolCallId: string;
-  /** Occurrence timestamps for each side; absent on pre-upgrade entries. */
-  newResultTimestamp?: number;
-  originalResultTimestamp?: number;
-  hash?: string;
-}
-
 /**
  * Short alias used in the summary message text plus the real toolCallId it
  * maps back to for future recovery through context_tree_query.

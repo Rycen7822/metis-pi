@@ -48,15 +48,6 @@ impl BackgroundShellWidget {
         }
     }
 
-    pub fn active_session(&self) -> Option<&BgShellSession> {
-        if let Some(id) = self.active_session_id
-            && let Some(found) = self.sessions.iter().find(|s| s.id == id)
-        {
-            return Some(found);
-        }
-        self.sessions.first()
-    }
-
     fn resolve_active_index(&mut self) -> Option<usize> {
         if self.sessions.is_empty() {
             self.active_session_id = None;

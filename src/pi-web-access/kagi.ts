@@ -1,4 +1,5 @@
 import { errorMessage } from "./search-error-redaction.ts";
+import { firstString } from "./utils.ts";
 import { SearchHttpError } from "./search-types.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
@@ -55,12 +56,6 @@ function invalidResponse(message: string): Error {
 	return new Error(`Kagi API returned invalid response: ${message}`);
 }
 
-function firstString(...values: unknown[]): string | null {
-	for (const value of values) {
-		if (typeof value === "string" && value.trim()) return value.trim();
-	}
-	return null;
-}
 
 function appendSearchItems(value: unknown, results: SearchResponse["results"], inlineContent?: ExtractedContent[]): void {
 	if (Array.isArray(value)) {

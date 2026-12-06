@@ -27,7 +27,6 @@ export interface NativeCopyArchiveParams {
 
 export interface NativeCopyArchiveResult {
   bytes_written: number;
-  sha256: string;
   head_preview: string;
 }
 
@@ -40,7 +39,6 @@ export interface NativeWriteBlobParams {
 
 export interface NativeWriteBlobResult {
   bytes_written: number;
-  sha256: string;
   head_preview: string;
   content_hash?: string;
 }

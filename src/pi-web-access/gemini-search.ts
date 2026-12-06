@@ -1,4 +1,5 @@
 import { errorMessage } from "./search-error-redaction.ts";
+import { isAbortError } from "./utils.ts";
 import { loadWebAccessConfig } from "./config.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { activityMonitor } from "./activity.ts";
@@ -10,9 +11,6 @@ import { SearchHttpError, type SearchOptions, type SearchResponse, type SearchRe
 import { normalizeDomainFilters } from "./domain-filter-normalization.ts";
 import { filterSearchResponseByDomain } from "./search-response-policy.ts";
 
-function isAbortError(err: unknown): boolean {
-	return errorMessage(err).toLowerCase().includes("abort");
-}
 
 export async function isGeminiWebOptionallyAvailable(): Promise<boolean> {
 	try {

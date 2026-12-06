@@ -6,10 +6,12 @@ import { fileURLToPath } from "node:url";
 import { fileHash, hash } from "./lib/native-assets.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+// Platform builders verify process.platform completely; only check the peer platform manifest here.
 for (const platform of ["linux", "win32"]) {
+  if (platform === process.platform) continue;
   for (const directory of [
     "assets/native-tools", "assets/native-tools/addon", "assets/native-tools/subagent",
-    "assets/native-tools/tui", "src/neural-search/assets",
+    "assets/native-tools/tui",
   ]) {
     const path = `${directory}/${platform}-x64-manifest.json`;
     const manifest = JSON.parse(readFileSync(join(root, path), "utf8"));
@@ -26,7 +28,7 @@ for (const platform of ["linux", "win32"]) {
 if (process.arch !== "x64" || !["linux", "win32"].includes(process.platform))
   throw new Error("Native ABI verification requires Linux x64 or Windows x64.");
 const builders = [
-  ...["native/tools", "native/tui", "src/neural-search/engine"].map(directory => `${directory}/build-${process.platform}-x64.mjs`),
+  ...["native/tools", "native/tui"].map(directory => `${directory}/build-${process.platform}-x64.mjs`),
   `native/tools/build-addon-${process.platform}-x64.mjs`,
   `native/tools/build-subagent-${process.platform}-x64.mjs`,
   "scripts/build-session-recall.mjs",

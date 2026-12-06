@@ -799,17 +799,6 @@ fn serialize_process_env_json() -> String {
     serde_json::to_string(&env_map).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// Perform a single `git_changes` JSON-NDJSON round-trip over `endpoint` (called on worker thread).
-pub fn fetch_git_changes_once(
-    endpoint: &str,
-    cwd: &Path,
-    timeout: Duration,
-) -> ServiceOutcome<GitChangeSummary> {
-    let env_json = serialize_process_env_json();
-    let mut wire_buf = Vec::new();
-    fetch_git_changes_with_cancel(endpoint, cwd, timeout, &CancelSignal::new(), &env_json, &mut wire_buf)
-}
-
 fn fetch_git_changes_with_cancel(
     endpoint: &str,
     cwd: &Path,

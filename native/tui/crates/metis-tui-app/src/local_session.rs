@@ -57,10 +57,6 @@ pub fn zero_node_mode(env: &impl EnvLookup) -> ZeroNodeMode {
     }
 }
 
-pub fn zero_node_enabled(env: &impl EnvLookup) -> bool {
-    zero_node_mode(env) != ZeroNodeMode::Off
-}
-
 pub fn should_start_dormant(mode: ZeroNodeMode, plan: &LocalSessionPlan) -> bool {
     match mode {
         ZeroNodeMode::Off => false,

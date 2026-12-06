@@ -50,9 +50,7 @@ pub struct UsageGraphSeries {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UsageGraphPayload {
-    pub metric: String,
     pub metric_label: String,
-    pub group_by: String,
     pub group_label: String,
     pub cumulative: bool,
     pub bucket_count: usize,
@@ -111,7 +109,6 @@ pub struct UsageTableTotals {
 pub struct UsageTablePayload {
     pub filter: String,
     pub hidden_count: usize,
-    pub sliced: bool,
     pub rows: Vec<UsageTableProviderRow>,
     pub totals: UsageTableTotals,
 }

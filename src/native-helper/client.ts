@@ -726,10 +726,3 @@ export function getSharedHelperClient(
 	sharedHelperClients.set(resolved, client);
 	return client;
 }
-
-/** Retires all process-wide shared `NativeHelperClient` instances (for clean shutdown/tests). */
-export async function disposeSharedHelperClients(): Promise<void> {
-	const clients = [...sharedHelperClients.values()];
-	sharedHelperClients.clear();
-	await Promise.allSettled(clients.map((client) => client.retire()));
-}

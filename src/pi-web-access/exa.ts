@@ -1,5 +1,5 @@
 import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { fetchWithCredentialRedirects, resolveApiBaseUrl } from "./utils.ts";
+import { fetchWithCredentialRedirects, resolveApiBaseUrl, withTimeout } from "./utils.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { activityMonitor } from "./activity.ts";
 import type { ExtractedContent } from "./content.ts";
@@ -83,10 +83,6 @@ function exaApiHeaders(apiKey: string): Record<string, string> {
 	};
 }
 
-function requestSignal(signal?: AbortSignal): AbortSignal {
-	const timeout = AbortSignal.timeout(60000);
-	return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 
 function recencyToStartDate(filter: string): string {
 	const now = new Date();
@@ -211,7 +207,7 @@ export async function callExaMcp(
 				arguments: args,
 			},
 		}),
-		signal: requestSignal(signal),
+		signal: withTimeout(signal, 60000),
 	});
 
 	if (!response.ok) {
@@ -455,7 +451,7 @@ export async function searchWithExa(query: string, options: ExaSearchOptions = {
 					? { text: true, highlights: true }
 					: { highlights: true },
 			}),
-			signal: requestSignal(options.signal),
+			signal: withTimeout(options.signal, 60000),
 		}, ["x-api-key"]);
 
 		if (!response.ok) {

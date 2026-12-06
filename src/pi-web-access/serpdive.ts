@@ -1,4 +1,5 @@
 import { redactSearchFailure } from "./search-error-redaction.ts";
+import { withTimeout } from "./utils.ts";
 import { SearchHttpError } from "./search-types.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { normalizeDomainFilters, matchesDomainFilter, type DomainFilters } from "./domain-filter-normalization.ts";
@@ -96,10 +97,6 @@ function applyRecencyHint(query: string, recencyFilter: SearchOptions["recencyFi
 	return hint ? `${query} ${hint}` : query;
 }
 
-function requestSignal(signal?: AbortSignal): AbortSignal {
-	const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
-	return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 
 // SERPdive has no domain parameter; local filtering can only narrow the results.
 function mapResults(
@@ -178,7 +175,7 @@ export async function searchWithSerpdive(query: string, options: SerpdiveSearchO
 				"Content-Type": "application/json",
 			},
 			body: JSON.stringify(body),
-			signal: requestSignal(options.signal),
+			signal: withTimeout(options.signal, SEARCH_TIMEOUT_MS),
 		});
 	} catch (err) {
 		const failure = redactSearchFailure(err, apiKey);

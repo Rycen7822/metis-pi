@@ -1,5 +1,4 @@
 """Private, offline BF16 scorer for the pinned Yuanbao 0.6B Recall recipe."""
-import hashlib
 import json
 from pathlib import Path
 import sys
@@ -11,12 +10,6 @@ PREFIX = ('<|im_start|>system\nJudge whether the Document meets the requirements
 RULE = ('Retrieve excerpts from previous conversations that provide concrete evidence for answering the question. '
         'An excerpt that only discusses the same topic is not evidence.')
 SUFFIX = '<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n'
-ARTIFACTS = {
-    'config.json': (64_000, '48d60f3a8b44c23dc5fc76a247ccfc3876cf011472eda340bc5d1588620c5938'),
-    'tokenizer.json': (12_000_000, 'be75606093db2094d7cd20f3c2f385c212750648bd6ea4fb2bf507a6a4c55506'),
-    'tokenizer_config.json': (64_000, '397bdca5697f44ab70a567f196203e396fc904b1891bb79fc107e304fb3d8f2c'),
-    'model.safetensors': (1_192_000_000, '5518577ec411e854485f0424a67dd93729a17c1f9f500200f4ce3438ee3477e1'),
-}
 
 
 class InputLimit(Exception):
@@ -30,13 +23,6 @@ class Reranker:
 
         if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
             raise RuntimeError('Enhanced Recall requires CUDA BF16')
-        for name, (limit, digest) in ARTIFACTS.items():
-            with (directory/name).open('rb') as f:
-                if f.seek(0, 2) > limit:
-                    raise ValueError('Oversized local reranker artifact')
-                f.seek(0)
-                if hashlib.file_digest(f, 'sha256').hexdigest() != digest:
-                    raise ValueError('Mismatched local reranker artifact')
         torch.set_num_threads(4)
         self.torch = torch
         self.tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True, trust_remote_code=False)

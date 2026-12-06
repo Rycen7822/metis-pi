@@ -2,7 +2,7 @@ import { errorMessage } from "./search-error-redaction.ts";
 import { SearchHttpError } from "./search-types.ts";
 import { normalizeDomainFilters } from "./domain-filter-normalization.ts";
 import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { fetchWithCredentialRedirects, resolveApiBaseUrl } from "./utils.ts";
+import { fetchWithCredentialRedirects, resolveApiBaseUrl, withTimeout } from "./utils.ts";
 import { activityMonitor } from "./activity.ts";
 import type { ExtractedContent } from "./content.ts";
 import type { SearchOptions, SearchResponse } from "./search-types.ts";
@@ -88,10 +88,6 @@ function mapDomainFilter(domainFilter: string[] | undefined): { include_domains?
 	};
 }
 
-function requestSignal(signal?: AbortSignal): AbortSignal {
-	const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
-	return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 
 function mapResults(results: TavilyResult[] | undefined, numResults: number): SearchResponse["results"] {
 	if (!Array.isArray(results)) return [];
@@ -142,7 +138,7 @@ export async function searchWithTavily(query: string, options: TavilySearchOptio
 		...mapDomainFilter(options.domainFilter),
 	};
 
-	const signal = requestSignal(options.signal);
+	const signal = withTimeout(options.signal, SEARCH_TIMEOUT_MS);
 	const activityId = activityMonitor.logStart({ type: "api", query });
 	let data: TavilyResponse;
 	try {

@@ -1,13 +1,11 @@
 import {
   createDaemonFileFinderStatic,
   resolveDaemonBinaryPath,
-  type AsyncFileFinderApi,
   type AsyncFileFinderStatic,
 } from "./daemon-client.ts";
 
 export const SCAN_TIMEOUT_MS = 15_000;
 export type FileFinderStatic = AsyncFileFinderStatic;
-export type { AsyncFileFinderApi };
 type Sdk = { FileFinder: FileFinderStatic };
 
 // Cache the daemon static factory per binary path, never live finders.

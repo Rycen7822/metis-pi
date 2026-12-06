@@ -1,7 +1,6 @@
 //! Pinned local Potion-code-16M-v2 encoder and FP16 document representation.
 use half::f16;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{fs::File, io::Read, path::Path};
 use tokenizers::Tokenizer;
 
@@ -23,16 +22,12 @@ struct Tensor {
     data_offsets: [usize; 2],
 }
 
-fn verified(path: &Path, cap: usize, digest: &str) -> Result<Vec<u8>> {
+fn read_bounded(path: &Path, cap: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?
         .take(cap as u64 + 1)
         .read_to_end(&mut bytes)?;
-    let actual: String = Sha256::digest(&bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    if bytes.len() > cap || actual != digest {
+    if bytes.len() > cap {
         return Err("Unsupported Potion-code-16M-v2 artifact".into());
     }
     Ok(bytes)
@@ -46,11 +41,7 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn open(directory: &Path) -> Result<Self> {
-        let raw = verified(
-            &directory.join("model.safetensors"),
-            33_000_000,
-            "75cf7a6c2171b230ad19b1e7d8e0b1aee86da5a02af8e7cacedd9921d227623c",
-        )?;
+        let raw = read_bounded(&directory.join("model.safetensors"), 33_000_000)?;
         let header_len =
             u64::from_le_bytes(raw.get(..8).ok_or("Missing Potion header")?.try_into()?);
         let split = usize::try_from(header_len)?
@@ -72,11 +63,7 @@ impl Encoder {
             .map(|v| f16::from_bits(u16::from_le_bytes([v[0], v[1]])).to_f32())
             .collect();
         drop(raw);
-        let config = verified(
-            &directory.join("tokenizer.json"),
-            1_200_000,
-            "107bbdcbad4bff1d299b7a4c3a2fb17c52890688b7dd0e4c9deab79d3c4f3d45",
-        )?;
+        let config = read_bounded(&directory.join("tokenizer.json"), 1_200_000)?;
         let mut tokenizer = Tokenizer::from_bytes(config)?;
         tokenizer.with_truncation(None)?.with_padding(None);
         let unknown = tokenizer

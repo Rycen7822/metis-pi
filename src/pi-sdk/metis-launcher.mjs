@@ -64,8 +64,18 @@ export async function metisReleasePayloadHash({ platform = process.platform, arc
 	if (!asset) {
 		return digest(JSON.stringify({ platform, arch, supported: false, hostHash }));
 	}
-	await assertPhysicalFile(asset.assetPath, "Metis native binary");
-	const binHash = digest(await readFile(asset.assetPath));
+	const stat = await assertPhysicalFile(asset.assetPath, "Metis native binary");
+	let binHash;
+	try {
+		const manifestPath = fileURLToPath(
+			new URL(`../../assets/native-tools/tui/${platform}-${arch}-manifest.json`, import.meta.url),
+		);
+		const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+		if (manifest?.asset?.bytes === stat.size && typeof manifest?.asset?.sha256 === "string") {
+			binHash = manifest.asset.sha256;
+		}
+	} catch {}
+	binHash ??= digest(await readFile(asset.assetPath));
 	return digest(JSON.stringify({ platform, arch, supported: true, binHash, hostHash }));
 }
 

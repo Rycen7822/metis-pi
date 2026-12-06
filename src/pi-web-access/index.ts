@@ -118,8 +118,6 @@ const fetchContentOutputSchema = Type.Object({
 	})),
 });
 
-export type CuratorProvider = SearchProvider;
-
 const TOOL_NAME_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const DEFAULT_SHORTCUTS = { curate: "ctrl+shift+s", activity: "ctrl+shift+w" } satisfies Record<string, KeyId>;
 const FETCH_MODE_DESCRIPTIONS: Record<FetchMode, string> = {

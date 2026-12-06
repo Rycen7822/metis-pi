@@ -666,6 +666,19 @@ async function fetchWithCredentialRedirects(url, init, credentialHeaders, creden
     current = next;
   }
 }
+function withTimeout(signal, timeoutMs) {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+function isAbortError(err) {
+  return (err instanceof Error ? err.message : String(err)).toLowerCase().includes("abort");
+}
+function firstString(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return null;
+}
 var API_REDIRECT_STATUSES, API_REQUEST_BODY_HEADERS, MAX_API_REDIRECTS, GOOGLE_RECENCY_TBS;
 var init_utils = __esm({
   "src/pi-web-access/utils.ts"() {
@@ -1921,10 +1934,6 @@ var init_gemini_adc = __esm({
 function loadConfig3() {
   return cachedConfig3 ??= loadWebAccessConfig();
 }
-function withTimeout(signal, timeoutMs) {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 function normalizeApiKey(value) {
   if (typeof value !== "string") return null;
   const normalized = value.trim();
@@ -2136,7 +2145,7 @@ async function queryGeminiApiWithVideo(prompt, videoUri, options = {}) {
   if (!text) throw new Error("Gemini API returned empty response");
   return text;
 }
-var DEFAULT_API_HOST, API_VERSION, API_BASE, CONFIG_PATH2, DEFAULT_MODEL, cachedConfig3, responseCredentials;
+var DEFAULT_API_HOST, API_VERSION, CONFIG_PATH2, DEFAULT_MODEL, cachedConfig3, responseCredentials;
 var init_gemini_api = __esm({
   "src/pi-web-access/gemini-api.ts"() {
     init_config();
@@ -2145,7 +2154,6 @@ var init_gemini_api = __esm({
     init_gemini_adc();
     DEFAULT_API_HOST = "https://generativelanguage.googleapis.com";
     API_VERSION = "v1beta";
-    API_BASE = `${DEFAULT_API_HOST}/${API_VERSION}`;
     CONFIG_PATH2 = webCredentialsPath();
     DEFAULT_MODEL = "gemini-3.6-flash";
     cachedConfig3 = null;
@@ -2873,7 +2881,7 @@ YouTube video: ${options.youtubeUrl}`;
   return result.text;
 }
 async function runGeminiWebOnce(prompt, cookieMap, model, files, timeoutMs, signal) {
-  const effectiveSignal = withTimeout2(signal, timeoutMs);
+  const effectiveSignal = withTimeout(signal, timeoutMs);
   const cookieHeader = buildCookieHeader2(cookieMap);
   const accessToken = await fetchAccessToken(cookieHeader, effectiveSignal);
   const uploaded = [];
@@ -2987,10 +2995,6 @@ function buildFReqPayload(prompt, uploaded) {
   const innerList = [promptPayload, null, null];
   return JSON.stringify([null, JSON.stringify(innerList)]);
 }
-function withTimeout2(signal, timeoutMs) {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 function buildCookieHeader2(cookieMap) {
   return Object.entries(cookieMap).filter(([, value]) => typeof value === "string" && value.length > 0).map(([name, value]) => `${name}=${value}`).join("; ");
 }
@@ -3042,6 +3046,7 @@ function parseStreamGenerateResponse(rawText) {
 var GEMINI_APP_URL, GEMINI_STREAM_GENERATE_URL, GEMINI_UPLOAD_URL, GEMINI_UPLOAD_PUSH_ID, USER_AGENT, MODEL_HEADER_NAME, DEFAULT_GEMINI_WEB_MODEL, MODEL_HEADERS, REQUIRED_COOKIES, geminiFetchImpl, geminiFetchOverride, GEMINI_MAX_HEADER_SIZE;
 var init_gemini_web = __esm({
   "src/pi-web-access/gemini-web.ts"() {
+    init_utils();
     init_chrome_cookies();
     init_gemini_web_config();
     init_proxy_transport();
@@ -3288,10 +3293,6 @@ function hasParallelApiKey() {
 function isParallelAvailable() {
   return hasParallelApiKey();
 }
-function requestSignal2(signal) {
-  const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS3);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 function activityContext(url, body) {
   if (typeof body.objective === "string" && body.objective.trim().length > 0) {
     return { type: "api", query: body.objective };
@@ -3429,7 +3430,7 @@ async function parallelFetch(url, body, signal) {
         "Content-Type": "application/json"
       },
       body: JSON.stringify(body),
-      signal: requestSignal2(signal)
+      signal: withTimeout(signal, SEARCH_TIMEOUT_MS3)
     }, ["x-api-key"]);
   } catch (err) {
     const message = errorMessage(err);
@@ -3491,10 +3492,6 @@ var init_parallel = __esm({
 });
 
 // src/pi-web-access/parallel-mcp.ts
-function requestSignal3(signal) {
-  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS2);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 function filterResults(results, domainFilter) {
   if (!domainFilter?.length) return results;
   const filters = normalizeDomainFilters(domainFilter);
@@ -3527,7 +3524,7 @@ async function callParallelMcp(toolName, args, signal) {
       method: "POST",
       headers,
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: toolName, arguments: args } }),
-      signal: requestSignal3(signal)
+      signal: withTimeout(signal, REQUEST_TIMEOUT_MS2)
     });
   } catch (err) {
     const message = apiKey ? redactCredential(errorMessage(err), apiKey) : errorMessage(err);
@@ -3665,6 +3662,7 @@ var PARALLEL_MCP_URL, CONFIG_PATH7, REQUEST_TIMEOUT_MS2;
 var init_parallel_mcp = __esm({
   "src/pi-web-access/parallel-mcp.ts"() {
     init_search_error_redaction();
+    init_utils();
     init_activity();
     init_proxy_transport();
     init_credential_source();
@@ -3706,10 +3704,6 @@ function isTinyFishAvailable() {
     environmentValue: process.env.TINYFISH_API_KEY
   });
 }
-function requestSignal4(signal, timeoutMs) {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 function recencyMinutes(filter) {
   if (!filter) return void 0;
   const minutes = {
@@ -3740,7 +3734,7 @@ async function tinyFishJsonRequest(label, url, apiKey, init, timeoutMs, signal) 
         ...init.body ? { "Content-Type": "application/json" } : {},
         ...init.headers
       },
-      signal: requestSignal4(signal, timeoutMs)
+      signal: withTimeout(signal, timeoutMs)
     }, ["X-API-Key", "Authorization", "Cookie"]);
   } catch (err) {
     const message = errorMessage(err);
@@ -3965,10 +3959,6 @@ function isSearch1APIAvailable() {
     environmentValue: process.env.SEARCH1API_KEY
   });
 }
-function requestSignal5(signal, timeoutMs) {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 function buildSearchBody(query, options) {
   const numResults = normalizeSearchResultCount(options.numResults);
   const { include: includeSites, exclude: excludeSites } = normalizeDomainFilters(options.domainFilter);
@@ -3991,7 +3981,7 @@ async function search1APIJsonRequest(label, url, apiKey, body, timeoutMs, signal
         "Content-Type": "application/json"
       },
       body: JSON.stringify(body),
-      signal: requestSignal5(signal, timeoutMs)
+      signal: withTimeout(signal, timeoutMs)
     });
   } catch (err) {
     throw redactSearchFailure(err, apiKey).error;
@@ -4099,6 +4089,7 @@ var SEARCH1API_SEARCH_URL, SEARCH1API_CRAWL_URL, CONFIG_PATH9, SEARCH_TIMEOUT_MS
 var init_search1api = __esm({
   "src/pi-web-access/search1api.ts"() {
     init_search_error_redaction();
+    init_utils();
     init_search_types();
     init_proxy_transport();
     init_domain_filter_normalization();
@@ -4143,10 +4134,6 @@ function isQueritAvailable() {
     configuredValue: loadConfig12().queritApiKey,
     environmentValue: process.env.QUERIT_API_KEY
   });
-}
-function requestSignal7(signal, timeoutMs) {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 function mapRecencyFilter2(value) {
   if (value === "day") return "d1";
@@ -4199,7 +4186,7 @@ async function queritJsonRequest(label, url, apiKey, body, timeoutMs, signal) {
         "Content-Type": "application/json"
       },
       body: JSON.stringify(body),
-      signal: requestSignal7(signal, timeoutMs)
+      signal: withTimeout(signal, timeoutMs)
     });
   } catch (err) {
     const message = errorMessage(err);
@@ -4361,6 +4348,7 @@ var QUERIT_SEARCH_URL, QUERIT_CONTENTS_URL, CONFIG_PATH11, SEARCH_TIMEOUT_MS7, C
 var init_querit = __esm({
   "src/pi-web-access/querit.ts"() {
     init_search_error_redaction();
+    init_utils();
     init_config();
     init_proxy_transport();
     init_activity();
@@ -4814,13 +4802,6 @@ async function getApiKey11(signal) {
     signal
   });
 }
-function requestSignal9(timeoutMs, signal) {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([timeout, signal]) : timeout;
-}
-function isAbortError2(err) {
-  return errorMessage(err).toLowerCase().includes("abort");
-}
 function ssrfOptions(options) {
   const config = loadSsrfConfig();
   return {
@@ -4887,12 +4868,6 @@ function searchBody(query, options, numResults, filters) {
     } : {}
   };
 }
-function firstString(...values) {
-  for (const value of values) {
-    if (typeof value === "string" && value.trim()) return value.trim();
-  }
-  return null;
-}
 function mapSearchResults5(data, numResults, filters, includeContent) {
   const web = Array.isArray(data) ? data : data && typeof data === "object" ? data.web : void 0;
   if (!Array.isArray(web)) throw new Error("Firecrawl search returned an unexpected web result shape");
@@ -4929,7 +4904,7 @@ async function firecrawlFetch(endpoint, body, signal, options, label = endpoint,
       method: "POST",
       headers,
       body: JSON.stringify(body),
-      signal: requestSignal9(options?.timeoutMs ?? EXTRACT_TIMEOUT_MS, signal)
+      signal: withTimeout(signal, options?.timeoutMs ?? EXTRACT_TIMEOUT_MS)
     }, options);
     if (!response.ok) {
       const text = await response.text().catch(() => "");
@@ -4957,7 +4932,7 @@ async function firecrawlFetch(endpoint, body, signal, options, label = endpoint,
     return envelope;
   } catch (err) {
     const message = errorMessage(err), redactedMessage = redactCredential(message, apiKey);
-    if (isAbortError2(err)) activityMonitor.logComplete(activityId, 0);
+    if (isAbortError(err)) activityMonitor.logComplete(activityId, 0);
     else activityMonitor.logError(activityId, redactedMessage);
     if (redactedMessage === message) throw err;
     const redactedError = new Error(redactedMessage);
@@ -5007,10 +4982,11 @@ async function extractWithFirecrawl(url, signal, options) {
   const title = typeof metadataTitle === "string" && metadataTitle.trim() ? metadataTitle.trim() : typeof scrape.title === "string" ? scrape.title.trim() : "";
   return { url, title, content: withPdfTruncationNotice(content, scrape.metadata), error: null };
 }
-var CONFIG_PATH14, DEFAULT_API_VERSION, EXTRACT_TIMEOUT_MS, SEARCH_TIMEOUT_MS10, SUPPORTED_API_VERSIONS, cachedConfig15;
+var DEFAULT_API_VERSION, EXTRACT_TIMEOUT_MS, SEARCH_TIMEOUT_MS10, SUPPORTED_API_VERSIONS, cachedConfig15;
 var init_firecrawl = __esm({
   "src/pi-web-access/firecrawl.ts"() {
     init_search_error_redaction();
+    init_utils();
     init_config();
     init_hostname();
     init_activity();
@@ -5020,7 +4996,6 @@ var init_firecrawl = __esm({
     init_search_answer_formatting();
     init_search_result_count_normalization();
     init_ssrf_protection();
-    CONFIG_PATH14 = webCredentialsPath();
     DEFAULT_API_VERSION = "v2";
     EXTRACT_TIMEOUT_MS = 6e4;
     SEARCH_TIMEOUT_MS10 = 6e4;
@@ -5044,7 +5019,7 @@ async function getApiKey14(signal) {
 async function requireApiKey5(signal) {
   return requireProviderCredential(await getApiKey14(signal), {
     provider: "Kagi",
-    configPath: CONFIG_PATH17,
+    configPath: CONFIG_PATH16,
     configKey: "kagiApiKey",
     envVar: "KAGI_API_KEY",
     keyInstructions: "Create a key at https://kagi.com/settings?p=api"
@@ -5053,12 +5028,6 @@ async function requireApiKey5(signal) {
 function invalidResponse(message) {
   return new Error(`Kagi API returned invalid response: ${message}`);
 }
-function firstString2(...values) {
-  for (const value of values) {
-    if (typeof value === "string" && value.trim()) return value.trim();
-  }
-  return null;
-}
 function appendSearchItems(value, results, inlineContent) {
   if (Array.isArray(value)) {
     for (const item2 of value) appendSearchItems(item2, results, inlineContent);
@@ -5066,13 +5035,13 @@ function appendSearchItems(value, results, inlineContent) {
   }
   if (!value || typeof value !== "object") return;
   const item = value;
-  const url = firstString2(item.url, item.href, item.link);
+  const url = firstString(item.url, item.href, item.link);
   if (!url) return;
-  const title = firstString2(item.title, item.name) ?? url;
-  const snippet = firstString2(item.snippet, item.description, item.summary, item.content, item.markdown, item.text) ?? "";
+  const title = firstString(item.title, item.name) ?? url;
+  const snippet = firstString(item.snippet, item.description, item.summary, item.content, item.markdown, item.text) ?? "";
   results.push({ title, url, snippet });
   if (inlineContent) {
-    const content = firstString2(item.markdown, item.content, item.text);
+    const content = firstString(item.markdown, item.content, item.text);
     if (content) inlineContent.push({ url, title, content, error: null });
   }
 }
@@ -5084,7 +5053,7 @@ function parseErrors(value) {
   const messages = rawErrors.map((entry) => {
     if (!entry || typeof entry !== "object") return String(entry);
     const raw = entry;
-    return firstString2(raw.message, raw.msg, raw.code) ?? JSON.stringify(raw);
+    return firstString(raw.message, raw.msg, raw.code) ?? JSON.stringify(raw);
   });
   return messages.length > 0 ? messages.join("; ") : null;
 }
@@ -5109,11 +5078,11 @@ function parseExtractResponse(value, requestedUrl) {
   for (const candidate of candidates) {
     if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) continue;
     const item = candidate;
-    const content = firstString2(item.markdown, item.content, item.text);
+    const content = firstString(item.markdown, item.content, item.text);
     if (!content) continue;
     return {
-      url: firstString2(item.url, item.href, item.link) ?? requestedUrl,
-      title: firstString2(item.title, item.name) ?? requestedUrl,
+      url: firstString(item.url, item.href, item.link) ?? requestedUrl,
+      title: firstString(item.title, item.name) ?? requestedUrl,
       content,
       error: null
     };
@@ -5236,10 +5205,11 @@ async function extractWithKagi(url, signal, options = {}) {
     throw outgoing;
   }
 }
-var KAGI_SEARCH_URL, KAGI_EXTRACT_URL, CONFIG_PATH17, SEARCH_TIMEOUT_MS13, cachedConfig18;
+var KAGI_SEARCH_URL, KAGI_EXTRACT_URL, CONFIG_PATH16, SEARCH_TIMEOUT_MS13, cachedConfig18;
 var init_kagi = __esm({
   "src/pi-web-access/kagi.ts"() {
     init_search_error_redaction();
+    init_utils();
     init_search_types();
     init_proxy_transport();
     init_config();
@@ -5251,7 +5221,7 @@ var init_kagi = __esm({
     init_ssrf_protection();
     KAGI_SEARCH_URL = "https://kagi.com/api/v1/search";
     KAGI_EXTRACT_URL = "https://kagi.com/api/v1/extract";
-    CONFIG_PATH17 = webCredentialsPath();
+    CONFIG_PATH16 = webCredentialsPath();
     SEARCH_TIMEOUT_MS13 = 6e4;
     cachedConfig18 = null;
   }
@@ -5272,7 +5242,7 @@ async function getApiKey16(signal) {
 async function requireApiKey7(signal) {
   return requireProviderCredential(await getApiKey16(signal), {
     provider: "Ollama",
-    configPath: CONFIG_PATH19,
+    configPath: CONFIG_PATH18,
     configKey: "ollamaApiKey",
     envVar: "OLLAMA_API_KEY",
     keyInstructions: "Create a key at https://ollama.com/settings/keys"
@@ -5422,7 +5392,7 @@ async function extractWithOllama(url, signal, options = {}) {
   if (!content) return null;
   return { url, title: data.title, content, error: null };
 }
-var OLLAMA_SEARCH_URL, OLLAMA_FETCH_URL, CONFIG_PATH19, SEARCH_TIMEOUT_MS15, cachedConfig20;
+var OLLAMA_SEARCH_URL, OLLAMA_FETCH_URL, CONFIG_PATH18, SEARCH_TIMEOUT_MS15, cachedConfig20;
 var init_ollama = __esm({
   "src/pi-web-access/ollama.ts"() {
     init_search_error_redaction();
@@ -5437,7 +5407,7 @@ var init_ollama = __esm({
     init_ssrf_protection();
     OLLAMA_SEARCH_URL = "https://ollama.com/api/web_search";
     OLLAMA_FETCH_URL = "https://ollama.com/api/web_fetch";
-    CONFIG_PATH19 = webCredentialsPath();
+    CONFIG_PATH18 = webCredentialsPath();
     SEARCH_TIMEOUT_MS15 = 6e4;
     cachedConfig20 = null;
   }
@@ -6600,7 +6570,7 @@ async function extractPDFViaDatalab(buffer, options) {
         method: "PUT",
         headers: { "content-type": "application/pdf" },
         body: new Blob([buffer], { type: "application/pdf" }),
-        signal: withTimeout3(options.signal, remaining(deadline))
+        signal: withTimeout(options.signal, remaining(deadline))
       },
       apiKey
     );
@@ -6632,7 +6602,7 @@ async function extractPDFViaDatalab(buffer, options) {
         method: "POST",
         headers: { "x-api-key": apiKey },
         body: form,
-        signal: withTimeout3(options.signal, remaining(deadline))
+        signal: withTimeout(options.signal, remaining(deadline))
       },
       apiKey
     );
@@ -6655,7 +6625,7 @@ async function extractPDFViaDatalab(buffer, options) {
         {
           method: "GET",
           headers: { "x-api-key": apiKey },
-          signal: withTimeout3(options.signal, remaining(deadline))
+          signal: withTimeout(options.signal, remaining(deadline))
         },
         apiKey
       );
@@ -6687,7 +6657,7 @@ async function requestUploadUrl(options) {
         content_type: "application/pdf",
         processing_location: processingLocation
       }),
-      signal: withTimeout3(signal, remaining(deadline))
+      signal: withTimeout(signal, remaining(deadline))
     },
     apiKey
   );
@@ -6699,7 +6669,7 @@ async function confirmUpload(apiKey, fileId, signal, deadline) {
     {
       method: "GET",
       headers: { "x-api-key": apiKey },
-      signal: withTimeout3(signal, remaining(deadline))
+      signal: withTimeout(signal, remaining(deadline))
     },
     apiKey
   );
@@ -6766,10 +6736,6 @@ function getDatalabApiUrl() {
 }
 function remaining(deadline) {
   return Math.max(1, deadline - Date.now());
-}
-function withTimeout3(signal, timeoutMs) {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 function sleep(ms, signal) {
   return new Promise((resolve4, reject) => {
@@ -6862,6 +6828,7 @@ var DEFAULT_API_HOST2, API_PREFIX, DEFAULT_TIMEOUT_MS, DEFAULT_POLL_INTERVAL_MS,
 var init_datalab_pdf_extract = __esm({
   "src/pi-web-access/datalab-pdf-extract.ts"() {
     init_config();
+    init_utils();
     init_proxy_transport();
     init_credential_source();
     DEFAULT_API_HOST2 = "https://www.datalab.to";
@@ -8249,9 +8216,6 @@ function validOwner(owner) {
 function validRepo(repo) {
   return /^[A-Za-z0-9._-]{1,100}$/.test(repo) && repo !== "." && repo !== "..";
 }
-function isAbortError4(err) {
-  return errorMessage(err).toLowerCase().includes("abort");
-}
 function parseGitHubIssuePrUrl(url) {
   let parsed;
   try {
@@ -8485,7 +8449,7 @@ async function restFallback(url, info, options, signal) {
     }
     return { data: { url, owner: info.owner, repo: info.repo, kind: info.kind, number: info.number, anchor: info.anchor, view, reviewThreads, fallbackNotes: notes } };
   } catch (err) {
-    if (signal?.aborted || isAbortError4(err)) return { url, title: "", content: "", error: "Aborted" };
+    if (signal?.aborted || isAbortError(err)) return { url, title: "", content: "", error: "Aborted" };
     const message = errorMessage(err);
     return { url, title: `${info.owner}/${info.repo}#${info.number}`, content: message, error: `GitHub REST fallback failed: ${message}` };
   }
@@ -8806,6 +8770,7 @@ var GH_TIMEOUT_MS, GH_TOTAL_TIMEOUT_MS, MAX_DOC_CHARS, BODY_INLINE_CHARS, COMMEN
 var init_github_issue_pr = __esm({
   "src/pi-web-access/github-issue-pr.ts"() {
     init_search_error_redaction();
+    init_utils();
     init_config();
     init_github_api();
     init_ssrf_protection();
@@ -8899,11 +8864,11 @@ function shouldRethrow3(err) {
   return err instanceof CredentialResolutionError || message.startsWith("Failed to parse ");
 }
 async function extractWithUrlContext(url, signal) {
-  const requestSignal15 = AbortSignal.any([
+  const requestSignal2 = AbortSignal.any([
     AbortSignal.timeout(6e4),
     ...signal ? [signal] : []
   ]);
-  const apiKey = isGeminiAdcAvailable() ? null : await getApiKey(requestSignal15);
+  const apiKey = isGeminiAdcAvailable() ? null : await getApiKey(requestSignal2);
   if (!apiKey && !isGatewayConfigured() && !isGeminiAdcAvailable()) return null;
   const activityId = activityMonitor.logStart({ type: "api", query: `url_context: ${url}` });
   try {
@@ -8916,7 +8881,7 @@ async function extractWithUrlContext(url, signal) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: requestSignal15
+      signal: requestSignal2
     }, apiKey);
     if (!res.ok) {
       activityMonitor.logComplete(activityId, res.status);
@@ -9037,10 +9002,6 @@ async function getApiToken(signal) {
     signal
   });
 }
-function requestSignal13(timeoutMs, signal) {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([timeout, signal]) : timeout;
-}
 function isAbortException(err) {
   return err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError");
 }
@@ -9068,7 +9029,7 @@ async function extractWithCrawl4ai(url, signal, options) {
     method: "POST",
     headers,
     body: JSON.stringify({ url, f: MARKDOWN_FILTER }),
-    signal: requestSignal13(options?.timeoutMs ?? EXTRACT_TIMEOUT_MS2, signal)
+    signal: withTimeout(signal, options?.timeoutMs ?? EXTRACT_TIMEOUT_MS2)
   };
   let seeOther = false;
   const activityId = activityMonitor.logStart({ type: "fetch", url: requestUrl.toString() });
@@ -9120,16 +9081,16 @@ async function extractWithCrawl4ai(url, signal, options) {
     throw err;
   }
 }
-var CONFIG_PATH33, EXTRACT_TIMEOUT_MS2, MARKDOWN_FILTER, cachedConfig39;
+var EXTRACT_TIMEOUT_MS2, MARKDOWN_FILTER, cachedConfig39;
 var init_crawl4ai = __esm({
   "src/pi-web-access/crawl4ai.ts"() {
     init_search_error_redaction();
+    init_utils();
     init_config();
     init_hostname();
     init_activity();
     init_credential_source();
     init_ssrf_protection();
-    CONFIG_PATH33 = webCredentialsPath();
     EXTRACT_TIMEOUT_MS2 = 6e4;
     MARKDOWN_FILTER = "fit";
     cachedConfig39 = null;
@@ -9185,19 +9146,12 @@ async function getApiKey27(signal) {
   if (!apiKey) {
     throw new Error(
       `Bright Data API key not found. Either:
-  1. Create ${CONFIG_PATH34} with { "brightdataApiKey": "your-key" }
+  1. Create ${CONFIG_PATH32} with { "brightdataApiKey": "your-key" }
   2. Set BRIGHTDATA_API_KEY environment variable
 Get a key at https://brightdata.com/cp/setting/users`
     );
   }
   return apiKey;
-}
-function requestSignal14(timeoutMs, signal) {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([timeout, signal]) : timeout;
-}
-function isAbortError5(err) {
-  return errorMessage(err).toLowerCase().includes("abort");
 }
 function ssrfOptions3(options) {
   return {
@@ -9239,7 +9193,7 @@ async function brightDataRequest(url, zone, signal, options) {
       method: "POST",
       headers,
       body: JSON.stringify(unlockerBody(url, zone)),
-      signal: requestSignal14(options?.timeoutMs ?? EXTRACT_TIMEOUT_MS3, signal)
+      signal: withTimeout(signal, options?.timeoutMs ?? EXTRACT_TIMEOUT_MS3)
     }, options);
     if (!response.ok) {
       const errorText = await response.text().catch(() => "");
@@ -9251,7 +9205,7 @@ async function brightDataRequest(url, zone, signal, options) {
   } catch (err) {
     const message = errorMessage(err);
     const redactedMessage = redactCredential(message, apiKey);
-    if (isAbortError5(err)) activityMonitor.logComplete(activityId, 0);
+    if (isAbortError(err)) activityMonitor.logComplete(activityId, 0);
     else activityMonitor.logError(activityId, redactedMessage);
     if (redactedMessage === message) throw err;
     const redactedError = new Error(redactedMessage);
@@ -9280,15 +9234,16 @@ async function extractWithBrightDataUnlocker(url, signal, options) {
   if (!content) return null;
   return { url, title: headingTitle(content), content, error: null };
 }
-var CONFIG_PATH34, BRIGHTDATA_REQUEST_URL, EXTRACT_TIMEOUT_MS3, ZONE_PATTERN2, cachedConfig40;
+var CONFIG_PATH32, BRIGHTDATA_REQUEST_URL, EXTRACT_TIMEOUT_MS3, ZONE_PATTERN2, cachedConfig40;
 var init_brightdata_unlocker = __esm({
   "src/pi-web-access/brightdata-unlocker.ts"() {
     init_search_error_redaction();
+    init_utils();
     init_config();
     init_activity();
     init_credential_source();
     init_ssrf_protection();
-    CONFIG_PATH34 = webCredentialsPath();
+    CONFIG_PATH32 = webCredentialsPath();
     BRIGHTDATA_REQUEST_URL = "https://api.brightdata.com/request";
     EXTRACT_TIMEOUT_MS3 = 6e4;
     ZONE_PATTERN2 = /^[a-z0-9_-]+$/i;
@@ -9770,9 +9725,6 @@ function loadSsrfAllowRanges() {
 function isConfigParseError(err) {
   return errorMessage(err).startsWith("Failed to parse ");
 }
-function isAbortError6(err) {
-  return errorMessage(err).toLowerCase().includes("abort");
-}
 function isAbortException2(err) {
   return err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError");
 }
@@ -10047,7 +9999,7 @@ async function extractContent(url, signal, options) {
   2. Set geminiApiKey in ${webCredentialsPath()} or GEMINI_API_KEY`
       };
     } catch (err) {
-      if (isAbortError6(err)) return abortedResult(url);
+      if (isAbortError(err)) return abortedResult(url);
       return { url, title: "", content: "", error: errorMessage(err) };
     }
   }
@@ -10062,7 +10014,7 @@ async function extractContent(url, signal, options) {
     if (signal?.aborted) return abortedResult(url);
   } catch (err) {
     const message = errorMessage(err);
-    if (isAbortError6(err)) return abortedResult(url);
+    if (isAbortError(err)) return abortedResult(url);
     if (isConfigParseError(err)) {
       return { url, title: "", content: "", error: message };
     }
@@ -10073,7 +10025,7 @@ async function extractContent(url, signal, options) {
     if (signal?.aborted) return abortedResult(url);
   } catch (err) {
     const message = errorMessage(err);
-    if (isAbortError6(err)) return abortedResult(url);
+    if (isAbortError(err)) return abortedResult(url);
     if (isConfigParseError(err)) {
       return { url, title: "", content: "", error: message };
     }
@@ -10092,7 +10044,7 @@ async function extractContent(url, signal, options) {
       if (signal?.aborted) return abortedResult(url);
     } catch (err) {
       const message = errorMessage(err);
-      if (isAbortError6(err)) return abortedResult(url);
+      if (isAbortError(err)) return abortedResult(url);
       return { url, title: "", content: "", error: message };
     }
     return {
@@ -10181,7 +10133,7 @@ async function extractContent(url, signal, options) {
           if (firecrawlResult) return withDeclaredLinks(firecrawlResult);
         }
       } catch (err) {
-        if (isAbortError6(err)) return abortedResult(url);
+        if (isAbortError(err)) return abortedResult(url);
         firecrawlError = errorMessage(err);
         if (isConfigParseError(err)) return parseErrorResult(firecrawlError);
       }
@@ -10218,7 +10170,7 @@ async function extractContent(url, signal, options) {
           if (tinyfishResult) return withDeclaredLinks(tinyfishResult);
         }
       } catch (err) {
-        if (isAbortError6(err)) return abortedResult(url);
+        if (isAbortError(err)) return abortedResult(url);
         tinyfishError = errorMessage(err);
         if (isConfigParseError(err)) return parseErrorResult(tinyfishError);
       }
@@ -10231,7 +10183,7 @@ async function extractContent(url, signal, options) {
           if (search1apiResult) return withDeclaredLinks(search1apiResult);
         }
       } catch (err) {
-        if (isAbortError6(err)) return abortedResult(url);
+        if (isAbortError(err)) return abortedResult(url);
         search1apiError = errorMessage(err);
         if (isConfigParseError(err)) return parseErrorResult(search1apiError);
       }
@@ -10244,7 +10196,7 @@ async function extractContent(url, signal, options) {
           if (queritResult) return withDeclaredLinks(queritResult);
         }
       } catch (err) {
-        if (isAbortError6(err)) return abortedResult(url);
+        if (isAbortError(err)) return abortedResult(url);
         queritError = errorMessage(err);
         if (isConfigParseError(err)) return parseErrorResult(queritError);
       }
@@ -10263,7 +10215,7 @@ async function extractContent(url, signal, options) {
           if (kagiResult) return withDeclaredLinks(kagiResult);
         }
       } catch (err) {
-        if (isAbortError6(err)) return abortedResult(url);
+        if (isAbortError(err)) return abortedResult(url);
         kagiError = errorMessage(err);
         if (isConfigParseError(err)) return parseErrorResult(kagiError);
       }
@@ -10282,7 +10234,7 @@ async function extractContent(url, signal, options) {
           if (ollamaResult) return withDeclaredLinks(ollamaResult);
         }
       } catch (err) {
-        if (isAbortError6(err)) return abortedResult(url);
+        if (isAbortError(err)) return abortedResult(url);
         ollamaError = errorMessage(err);
         if (isConfigParseError(err)) return parseErrorResult(ollamaError);
       }
@@ -10295,7 +10247,7 @@ async function extractContent(url, signal, options) {
           if (parallelResult) return withDeclaredLinks(parallelResult);
         }
       } catch (err) {
-        if (isAbortError6(err)) return abortedResult(url);
+        if (isAbortError(err)) return abortedResult(url);
         parallelError = errorMessage(err);
         if (isConfigParseError(err)) return parseErrorResult(parallelError);
       }
@@ -10306,7 +10258,7 @@ async function extractContent(url, signal, options) {
         const parallelMcpResult = await extractWithParallelMcp(url, signal, options);
         if (parallelMcpResult) return withDeclaredLinks(parallelMcpResult);
       } catch (err) {
-        if (isAbortError6(err)) return abortedResult(url);
+        if (isAbortError(err)) return abortedResult(url);
         parallelMcpError = errorMessage(err);
         if (isConfigParseError(err)) return parseErrorResult(parallelMcpError);
       }
@@ -10325,7 +10277,7 @@ async function extractContent(url, signal, options) {
           if (brightdataResult) return withDeclaredLinks(brightdataResult);
         }
       } catch (err) {
-        if (isAbortError6(err)) return abortedResult(url);
+        if (isAbortError(err)) return abortedResult(url);
         brightdataError = errorMessage(err);
         if (isConfigParseError(err)) return parseErrorResult(brightdataError);
       }
@@ -10336,7 +10288,7 @@ async function extractContent(url, signal, options) {
       try {
         geminiResult = await extractWithUrlContext(url, signal) ?? await extractWithGeminiWeb(url, signal);
       } catch (err) {
-        if (isAbortError6(err)) return abortedResult(url);
+        if (isAbortError(err)) return abortedResult(url);
         if (err instanceof CredentialResolutionError || isConfigParseError(err)) {
           return parseErrorResult(errorMessage(err));
         }
@@ -10719,7 +10671,7 @@ Characters: ${result.chars}`,
               options,
               false
             );
-            if (signal?.aborted || isNonRecoverableHttpError(normal.error) || normal.status === 404 || normal.status === 410 || isAbortError6(normal.error)) {
+            if (signal?.aborted || isNonRecoverableHttpError(normal.error) || normal.status === 404 || normal.status === 410 || isAbortError(normal.error)) {
               return normal;
             }
             const normalHasBody = normal.content.trim() !== appendDeclaredWebLinks("", normal.declaredLinks ?? []).trim();
@@ -10885,7 +10837,7 @@ Characters: ${result.chars}`,
       const markdown = { url, title, content: appendDeclaredWebLinks(text, declaredLinks2), error: null, declaredLinks: declaredLinks2 };
       if (!preferMarkdown || text.trim().length >= MIN_USEFUL_CONTENT2) return markdown;
       const normal = await extractViaHttp(url, Math.max(1, timeoutMs - (Date.now() - startedAt)), signal, options, false);
-      if (signal?.aborted || isNonRecoverableHttpError(normal.error) || normal.status === 404 || normal.status === 410 || isAbortError6(normal.error)) return normal;
+      if (signal?.aborted || isNonRecoverableHttpError(normal.error) || normal.status === 404 || normal.status === 410 || isAbortError(normal.error)) return normal;
       const normalHasBody = normal.content.trim() !== appendDeclaredWebLinks("", normal.declaredLinks ?? []).trim();
       if (normalHasBody || !markdown.content.trim()) return normal;
       return {
@@ -10973,6 +10925,7 @@ async function fetchAllContent(urls, signal, options) {
 var DEFAULT_TIMEOUT_MS3, MAX_CONFIGURED_TIMEOUT_MS, CONCURRENT_LIMIT, WEB_PREFERENCES_PATH3, NON_RECOVERABLE_ERRORS, MIN_USEFUL_CONTENT2, SUPPORTED_IMAGE_TYPES, FETCH_PROVIDERS, DEFAULT_FETCH_PROVIDER_ORDER, REMOTE_HOSTED_FETCH_PROVIDERS, fetchLimit, PDFSizeLimitError, JINA_READER_BASE, BROWSER_ACCEPT, MARKDOWN_FIRST_ACCEPT;
 var init_extract = __esm({
   "src/pi-web-access/extract.ts"() {
+    init_utils();
     init_search_error_redaction();
     init_content();
     init_proxy_transport();
@@ -20748,6 +20701,7 @@ function isValidStoredData(data) {
 
 // src/pi-web-access/web-tool-core.ts
 init_config();
+init_utils();
 init_proxy_transport();
 import pLimit2 from "p-limit";
 
@@ -21064,12 +21018,14 @@ Showing 0 of ${matches.length} matches.`;
 
 // src/pi-web-access/search-router.ts
 init_search_error_redaction();
+init_utils();
 init_config();
 init_credential_source();
 init_gemini_api();
 
 // src/pi-web-access/gemini-search.ts
 init_search_error_redaction();
+init_utils();
 init_config();
 init_proxy_transport();
 init_activity();
@@ -21079,9 +21035,6 @@ init_gemini_adc();
 init_gemini_web();
 init_search_types();
 init_domain_filter_normalization();
-function isAbortError(err) {
-  return errorMessage(err).toLowerCase().includes("abort");
-}
 async function isGeminiWebOptionallyAvailable() {
   try {
     return !!await isGeminiWebAvailable();
@@ -21115,12 +21068,12 @@ async function searchWithGemini(query, options, strictErrors) {
   return null;
 }
 async function searchWithGeminiApi(query, options = {}) {
-  const requestSignal15 = AbortSignal.any([
+  const requestSignal2 = AbortSignal.any([
     AbortSignal.timeout(12e4),
     ...options.signal ? [options.signal] : []
   ]);
   const adcMode = isGeminiAdcAvailable();
-  const apiKey = adcMode ? null : await getApiKey(requestSignal15);
+  const apiKey = adcMode ? null : await getApiKey(requestSignal2);
   if (!apiKey && !isGatewayConfigured() && !adcMode) return null;
   const activityId = activityMonitor.logStart({ type: "api", query });
   try {
@@ -21140,7 +21093,7 @@ async function searchWithGeminiApi(query, options = {}) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: requestSignal15
+      signal: requestSignal2
     }, apiKey);
     if (!res.ok) {
       const errorText = redactGeminiApiResponse(res, await res.text(), apiKey);
@@ -21304,10 +21257,6 @@ function exaApiHeaders(apiKey) {
     "x-exa-integration": "pi-web-access"
   };
 }
-function requestSignal(signal) {
-  const timeout = AbortSignal.timeout(6e4);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 function recencyToStartDate(filter) {
   const now = /* @__PURE__ */ new Date();
   const offsets = {
@@ -21406,7 +21355,7 @@ async function callExaMcp(toolName, args, signal) {
         arguments: args
       }
     }),
-    signal: requestSignal(signal)
+    signal: withTimeout(signal, 6e4)
   });
   if (!response.ok) {
     const errorText = await response.text();
@@ -21600,7 +21549,7 @@ async function searchWithExa(query, options = {}) {
         ...exaSearchArgs(query, options),
         contents: options.includeContent ? { text: true, highlights: true } : { highlights: true }
       }),
-      signal: requestSignal(options.signal)
+      signal: withTimeout(options.signal, 6e4)
     }, ["x-api-key"]);
     if (!response.ok) {
       const errorText = redactCredential(await response.text(), apiKey);
@@ -21922,6 +21871,7 @@ init_search1api();
 
 // src/pi-web-access/searchinfinity.ts
 init_search_error_redaction();
+init_utils();
 init_search_types();
 init_proxy_transport();
 init_domain_filter_normalization();
@@ -21960,10 +21910,6 @@ function isSearchinfinityAvailable() {
     configuredValue: loadConfig11().searchinfinityApiKey,
     environmentValue: process.env.SEARCHINFINITY_API_KEY
   });
-}
-function requestSignal6(signal, timeoutMs) {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 function mapRecencyFilter(recency) {
   if (recency === "day") return "OneDay";
@@ -22005,7 +21951,7 @@ async function searchinfinityJsonRequest(apiKey, body, signal) {
         "Content-Type": "application/json"
       },
       body: JSON.stringify(body),
-      signal: requestSignal6(signal, SEARCH_TIMEOUT_MS6)
+      signal: withTimeout(signal, SEARCH_TIMEOUT_MS6)
     });
   } catch (err) {
     throw redactSearchFailure(err, apiKey).error;
@@ -22127,10 +22073,6 @@ function mapDomainFilter3(domainFilter) {
     ...exclude_domains.length > 0 ? { exclude_domains } : {}
   };
 }
-function requestSignal8(signal) {
-  const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS8);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 function mapResults2(results, numResults) {
   if (!Array.isArray(results)) return [];
   const mapped = [];
@@ -22176,7 +22118,7 @@ async function searchWithTavily(query, options = {}) {
     ...options.recencyFilter ? { time_range: options.recencyFilter } : {},
     ...mapDomainFilter3(options.domainFilter)
   };
-  const signal = requestSignal8(options.signal);
+  const signal = withTimeout(options.signal, SEARCH_TIMEOUT_MS8);
   const activityId = activityMonitor.logStart({ type: "api", query });
   let data;
   try {
@@ -22381,7 +22323,7 @@ init_domain_filter_normalization();
 init_search_answer_formatting();
 init_search_result_count_normalization();
 var JINA_SEARCH_BASE_URL = "https://s.jina.ai/";
-var CONFIG_PATH15 = webCredentialsPath();
+var CONFIG_PATH14 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS11 = 6e4;
 var cachedConfig16 = null;
 function loadConfig16() {
@@ -22398,7 +22340,7 @@ async function getApiKey12(signal) {
 async function requireApiKey3(signal) {
   return requireProviderCredential(await getApiKey12(signal), {
     provider: "Jina Search",
-    configPath: CONFIG_PATH15,
+    configPath: CONFIG_PATH14,
     configKey: "jinaApiKey",
     envVar: "JINA_API_KEY",
     keyInstructions: "Get a key at https://jina.ai/api-dashboard"
@@ -22414,7 +22356,7 @@ function buildSearchRequest(query, options, numResults) {
   for (const domain of filters.include) url.searchParams.append("site", domain);
   return { url: url.toString(), filters };
 }
-function requestSignal10(signal) {
+function requestSignal(signal) {
   const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS11);
   return {
     timeout,
@@ -22479,7 +22421,7 @@ async function searchWithJina(query, options = {}) {
   const numResults = normalizeSearchResultCount(options.numResults);
   const { url, filters } = buildSearchRequest(query, options, numResults);
   const activityId = activityMonitor.logStart({ type: "api", query });
-  const request = requestSignal10(options.signal);
+  const request = requestSignal(options.signal);
   let response;
   try {
     response = await webFetch(url, {
@@ -22538,6 +22480,7 @@ async function searchWithJina(query, options = {}) {
 
 // src/pi-web-access/serpdive.ts
 init_search_error_redaction();
+init_utils();
 init_search_types();
 init_proxy_transport();
 init_domain_filter_normalization();
@@ -22547,7 +22490,7 @@ init_activity();
 init_search_result_count_normalization();
 init_credential_source();
 var SERPDIVE_API_URL = "https://api.serpdive.com/v1/search";
-var CONFIG_PATH16 = webCredentialsPath();
+var CONFIG_PATH15 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS12 = 6e4;
 var MODELS = ["krill", "mako", "moby"];
 var DEFAULT_MODEL2 = "krill";
@@ -22566,7 +22509,7 @@ async function getApiKey13(signal) {
 async function requireApiKey4(signal) {
   return requireProviderCredential(await getApiKey13(signal), {
     provider: "SERPdive",
-    configPath: CONFIG_PATH16,
+    configPath: CONFIG_PATH15,
     configKey: "serpdiveApiKey",
     envVar: "SERPDIVE_API_KEY",
     keyInstructions: "Get a key at https://serpdive.com/dashboard/keys"
@@ -22588,10 +22531,6 @@ function applyRecencyHint(query, recencyFilter) {
   };
   const hint = hints[recencyFilter];
   return hint ? `${query} ${hint}` : query;
-}
-function requestSignal11(signal) {
-  const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS12);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 function mapResults3(results, numResults, filters) {
   if (!Array.isArray(results)) return [];
@@ -22656,7 +22595,7 @@ async function searchWithSerpdive(query, options = {}) {
         "Content-Type": "application/json"
       },
       body: JSON.stringify(body),
-      signal: requestSignal11(options.signal)
+      signal: withTimeout(options.signal, SEARCH_TIMEOUT_MS12)
     });
   } catch (err) {
     const failure = redactSearchFailure(err, apiKey);
@@ -22695,6 +22634,7 @@ init_kagi();
 
 // src/pi-web-access/bocha.ts
 init_search_error_redaction();
+init_utils();
 init_search_types();
 init_proxy_transport();
 init_domain_filter_normalization();
@@ -22704,7 +22644,7 @@ init_activity();
 init_search_answer_formatting();
 init_credential_source();
 var BOCHA_SEARCH_URL = "https://api.bochaai.com/v1/web-search";
-var CONFIG_PATH18 = webCredentialsPath();
+var CONFIG_PATH17 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS14 = 6e4;
 var cachedConfig19 = null;
 function loadConfig19() {
@@ -22721,7 +22661,7 @@ async function getApiKey15(signal) {
 async function requireApiKey6(signal) {
   return requireProviderCredential(await getApiKey15(signal), {
     provider: "Bocha",
-    configPath: CONFIG_PATH18,
+    configPath: CONFIG_PATH17,
     configKey: "bochaApiKey",
     envVar: "BOCHA_API_KEY",
     keyInstructions: "Create a key at https://open.bochaai.com/"
@@ -22744,17 +22684,11 @@ function mapFreshness(value) {
 function invalidResponse2(message) {
   return new Error(`Bocha API returned invalid response: ${message}`);
 }
-function firstString3(...values) {
-  for (const value of values) {
-    if (typeof value === "string" && value.trim()) return value.trim();
-  }
-  return null;
-}
 function parseSearchResponse2(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw invalidResponse2("expected an object envelope");
   const envelope = value;
   if (envelope.code !== void 0 && Number(envelope.code) !== 200) {
-    throw invalidResponse2(`code ${String(envelope.code)}: ${firstString3(envelope.msg) ?? "unknown error"}`);
+    throw invalidResponse2(`code ${String(envelope.code)}: ${firstString(envelope.msg) ?? "unknown error"}`);
   }
   const data = envelope.data;
   const pages = typeof data === "object" && data !== null && !Array.isArray(data) ? data.webPages : void 0;
@@ -22764,10 +22698,10 @@ function parseSearchResponse2(value) {
   for (const item of items) {
     if (!item || typeof item !== "object" || Array.isArray(item)) continue;
     const entry = item;
-    const url = firstString3(entry.url, entry.link, entry.href);
+    const url = firstString(entry.url, entry.link, entry.href);
     if (!url) continue;
-    const title = firstString3(entry.title, entry.name) ?? url;
-    const snippet = firstString3(entry.summary, entry.snippet, entry.description, entry.content) ?? "";
+    const title = firstString(entry.title, entry.name) ?? url;
+    const snippet = firstString(entry.summary, entry.snippet, entry.description, entry.content) ?? "";
     results.push({ title, url, snippet });
   }
   return { results };
@@ -22832,7 +22766,7 @@ init_activity();
 init_ssrf_protection();
 init_search_result_count_normalization();
 init_credential_source();
-var CONFIG_PATH20 = webPreferencesPath();
+var CONFIG_PATH19 = webPreferencesPath();
 var SEARCH_TIMEOUT_MS16 = 3e4;
 var cachedConfig21 = null;
 function loadConfig21() {
@@ -22860,7 +22794,7 @@ function requireBaseUrl2() {
   if (!baseUrl) {
     throw new Error(
       `SearXNG base URL is invalid or missing. Either:
-  1. Set webAccess.searxngBaseUrl = "https://search.example.com" in ${CONFIG_PATH20}
+  1. Set webAccess.searxngBaseUrl = "https://search.example.com" in ${CONFIG_PATH19}
   2. Set SEARXNG_BASE_URL to an HTTP(S) URL`
     );
   }
@@ -22949,7 +22883,7 @@ init_credential_source();
 init_ssrf_protection();
 init_search_answer_formatting();
 init_search_result_count_normalization();
-var CONFIG_PATH21 = webCredentialsPath();
+var CONFIG_PATH20 = webCredentialsPath();
 var DEFAULT_BASE_URL = "https://degoog.org";
 var SEARCH_TIMEOUT_MS17 = 3e4;
 var cachedConfig22 = null;
@@ -23056,7 +22990,7 @@ async function searchWithDegoog(query, options = {}) {
       if (response.status === 401) {
         throw new SearchHttpError(
           response.status,
-          `degoog search error 401: this instance protects search routes. Set degoogApiKey in ${CONFIG_PATH21} or DEGOOG_API_KEY. ${errorText.slice(0, 200)}`
+          `degoog search error 401: this instance protects search routes. Set degoogApiKey in ${CONFIG_PATH20} or DEGOOG_API_KEY. ${errorText.slice(0, 200)}`
         );
       }
       throw new SearchHttpError(response.status, `degoog search error ${response.status}: ${errorText}`);
@@ -23347,7 +23281,7 @@ init_search_answer_formatting();
 init_search_result_count_normalization();
 init_credential_source();
 var XCRAWL_API_URL = "https://run.xcrawl.com/v1/serp";
-var CONFIG_PATH22 = webCredentialsPath();
+var CONFIG_PATH21 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS20 = 6e4;
 var cachedConfig24 = null;
 function loadConfig24() {
@@ -23418,7 +23352,7 @@ async function searchWithXCrawl(query, options = {}) {
   const filters = normalizeDomainFilters(options.domainFilter);
   if (!apiKey) {
     throw new Error(
-      "XCrawl search requires an API key. Set xcrawlApiKey in " + CONFIG_PATH22 + " or export XCRAWL_API_KEY. Get one at https://dash.xcrawl.com/"
+      "XCrawl search requires an API key. Set xcrawlApiKey in " + CONFIG_PATH21 + " or export XCRAWL_API_KEY. Get one at https://dash.xcrawl.com/"
     );
   }
   const body = { engine: "google_search", q: query };
@@ -23490,7 +23424,7 @@ init_domain_filter_normalization();
 init_search_types();
 init_credential_source();
 var XAI_RESPONSES_URL = "https://api.x.ai/v1/responses";
-var CONFIG_PATH23 = webCredentialsPath();
+var CONFIG_PATH22 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS21 = 6e4;
 var WEB_SEARCH_AUTH_MODEL_CANDIDATES = ["grok-4.5", "grok-4.3", "grok-build-0.1"];
 var X_SEARCH_AUTH_MODEL_CANDIDATES = ["grok-4.6", ...WEB_SEARCH_AUTH_MODEL_CANDIDATES];
@@ -23666,7 +23600,7 @@ async function searchWithXai(query, options = {}, ctx) {
     throw new Error(
       `xAI search unavailable. Either:
   1. Use /login to sign in with a SuperGrok or X Premium subscription
-  2. Create ${CONFIG_PATH23} with { "xaiApiKey": "your-key" }
+  2. Create ${CONFIG_PATH22} with { "xaiApiKey": "your-key" }
   3. Set XAI_API_KEY environment variable`
     );
   }
@@ -23733,7 +23667,7 @@ init_search_result_count_normalization();
 init_search_types();
 init_credential_source();
 var BRIGHTDATA_API_URL = "https://api.brightdata.com/request";
-var CONFIG_PATH24 = webCredentialsPath();
+var CONFIG_PATH23 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS22 = 6e4;
 var ZONE_PATTERN = /^[A-Za-z0-9_-]+$/;
 var cachedConfig26 = null;
@@ -23751,7 +23685,7 @@ async function getApiKey19(signal) {
 async function requireApiKey8(signal) {
   return requireProviderCredential(await getApiKey19(signal), {
     provider: "Bright Data",
-    configPath: CONFIG_PATH24,
+    configPath: CONFIG_PATH23,
     configKey: "brightdataApiKey",
     envVar: "BRIGHTDATA_API_KEY",
     keyInstructions: "Get a key at https://brightdata.com/cp/setting/users"
@@ -23804,10 +23738,6 @@ function buildSerpUrl(searchQuery, numResults, recencyFilter) {
   if (tbs) params.set("tbs", tbs);
   params.set("brd_json", "1");
   return `https://www.google.com/search?${params.toString()}`;
-}
-function requestSignal12(signal) {
-  const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS22);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 var STATUS_SHAPED_PATTERN = /\b(?:error|status|http)[\s:=-]{1,4}(\d{3})\b/gi;
 var QUOTA_SHAPED_PATTERN = /rate limit|quota|too many requests/gi;
@@ -23907,7 +23837,7 @@ async function searchWithBrightData(query, options = {}) {
         "Content-Type": "application/json"
       },
       body: JSON.stringify(body),
-      signal: requestSignal12(options.signal)
+      signal: withTimeout(options.signal, SEARCH_TIMEOUT_MS22)
     });
   } catch (err) {
     const message = errorMessage(err);
@@ -23960,7 +23890,7 @@ init_activity();
 init_search_answer_formatting();
 init_credential_source();
 var SERPBASE_API_URL = "https://api.serpbase.dev/google/search";
-var CONFIG_PATH25 = webCredentialsPath();
+var CONFIG_PATH24 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS23 = 6e4;
 var cachedConfig27 = null;
 function loadConfig27() {
@@ -23977,7 +23907,7 @@ async function getApiKey20(signal) {
 async function requireApiKey9(signal) {
   return requireProviderCredential(await getApiKey20(signal), {
     provider: "SerpBase",
-    configPath: CONFIG_PATH25,
+    configPath: CONFIG_PATH24,
     configKey: "serpbaseApiKey",
     envVar: "SERPBASE_API_KEY",
     keyInstructions: "Get a key at https://serpbase.dev"
@@ -24067,7 +23997,7 @@ init_search_answer_formatting();
 init_search_result_count_normalization();
 init_credential_source();
 var SERPAPI_SEARCH_URL = "https://serpapi.com/search.json";
-var CONFIG_PATH26 = webCredentialsPath();
+var CONFIG_PATH25 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS24 = 6e4;
 var cachedConfig28 = null;
 function loadConfig28() {
@@ -24084,7 +24014,7 @@ async function getApiKey21(signal) {
 async function requireApiKey10(signal) {
   return requireProviderCredential(await getApiKey21(signal), {
     provider: "SerpApi",
-    configPath: CONFIG_PATH26,
+    configPath: CONFIG_PATH25,
     configKey: "serpapiApiKey",
     envVar: "SERPAPI_KEY",
     keyInstructions: "Get a key at https://serpapi.com/manage-api-key"
@@ -24172,7 +24102,7 @@ init_search_answer_formatting();
 init_search_result_count_normalization();
 init_credential_source();
 var SERPER_SEARCH_URL = "https://google.serper.dev/search";
-var CONFIG_PATH27 = webCredentialsPath();
+var CONFIG_PATH26 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS25 = 6e4;
 var cachedConfig29 = null;
 function loadConfig29() {
@@ -24189,7 +24119,7 @@ async function getApiKey22(signal) {
 async function requireApiKey11(signal) {
   return requireProviderCredential(await getApiKey22(signal), {
     provider: "Serper",
-    configPath: CONFIG_PATH27,
+    configPath: CONFIG_PATH26,
     configKey: "serperApiKey",
     envVar: "SERPER_API_KEY",
     keyInstructions: "Get a key at https://serper.dev"
@@ -24278,7 +24208,7 @@ init_search_answer_formatting();
 init_search_result_count_normalization();
 init_credential_source();
 var SERPLY_SEARCH_URL = "https://api.serply.io/v1/search";
-var CONFIG_PATH28 = webCredentialsPath();
+var CONFIG_PATH27 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS26 = 6e4;
 var cachedConfig30 = null;
 function loadConfig30() {
@@ -24295,7 +24225,7 @@ async function getApiKey23(signal) {
 async function requireApiKey12(signal) {
   return requireProviderCredential(await getApiKey23(signal), {
     provider: "Serply",
-    configPath: CONFIG_PATH28,
+    configPath: CONFIG_PATH27,
     configKey: "serplyApiKey",
     envVar: "SERPLY_API_KEY",
     keyInstructions: "Get a key at https://serply.io"
@@ -24440,8 +24370,8 @@ async function searchWithBaizhi(query, options = {}) {
     requestInit: { headers },
     fetch: async (url, init) => {
       if (String(url) !== MCP_URL) throw new Error("Baizhi endpoint changed unexpectedly");
-      const requestSignal15 = cleaningUp ? AbortSignal.timeout(1500) : signal;
-      return webFetch(url, { ...init, redirect: "error", signal: !cleaningUp && init?.signal ? AbortSignal.any([init.signal, requestSignal15]) : requestSignal15 });
+      const requestSignal2 = cleaningUp ? AbortSignal.timeout(1500) : signal;
+      return webFetch(url, { ...init, redirect: "error", signal: !cleaningUp && init?.signal ? AbortSignal.any([init.signal, requestSignal2]) : requestSignal2 });
     },
     reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1e3, maxReconnectionDelay: 1e3, reconnectionDelayGrowFactor: 1 }
   });
@@ -24579,8 +24509,8 @@ async function searchWithZai(query, options = {}) {
     requestInit: { headers },
     fetch: async (url, init) => {
       if (String(url) !== mcpUrl) throw new Error("Z.ai endpoint changed unexpectedly");
-      const requestSignal15 = cleaningUp ? AbortSignal.timeout(1500) : signal;
-      return webFetch(url, { ...init, redirect: "error", signal: !cleaningUp && init?.signal ? AbortSignal.any([init.signal, requestSignal15]) : requestSignal15 });
+      const requestSignal2 = cleaningUp ? AbortSignal.timeout(1500) : signal;
+      return webFetch(url, { ...init, redirect: "error", signal: !cleaningUp && init?.signal ? AbortSignal.any([init.signal, requestSignal2]) : requestSignal2 });
     },
     reconnectionOptions: { maxRetries: 0, initialReconnectionDelay: 1e3, maxReconnectionDelay: 1e3, reconnectionDelayGrowFactor: 1 }
   });
@@ -24631,7 +24561,7 @@ init_search_answer_formatting();
 init_search_result_count_normalization();
 init_credential_source();
 var VALYU_SEARCH_URL = "https://api.valyu.ai/v1/search";
-var CONFIG_PATH29 = webCredentialsPath();
+var CONFIG_PATH28 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS29 = 6e4;
 var MAX_SNIPPET_CHARS = 2500;
 var MAX_CONTENT_CHARS = 4e3;
@@ -24650,7 +24580,7 @@ async function getApiKey24(signal) {
 async function requireApiKey13(signal) {
   return requireProviderCredential(await getApiKey24(signal), {
     provider: "Valyu",
-    configPath: CONFIG_PATH29,
+    configPath: CONFIG_PATH28,
     configKey: "valyuApiKey",
     envVar: "VALYU_API_KEY",
     keyInstructions: "Get a key at https://platform.valyu.ai"
@@ -24884,7 +24814,7 @@ init_search_answer_formatting();
 init_search_result_count_normalization();
 init_credential_source();
 var CERAMIC_SEARCH_URL = "https://api.ceramic.ai/search";
-var CONFIG_PATH30 = webCredentialsPath();
+var CONFIG_PATH29 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS31 = 3e4;
 var MAX_REQUEST_RESULTS2 = 20;
 var REQUEST_DESCRIPTION_CHARS = 1e3;
@@ -24901,7 +24831,7 @@ async function requireApiKey14(signal) {
     signal
   }), {
     provider: "Ceramic",
-    configPath: CONFIG_PATH30,
+    configPath: CONFIG_PATH29,
     configKey: "ceramicApiKey",
     envVar: "CERAMIC_API_KEY",
     keyInstructions: "Get a key at https://platform.ceramic.ai/keys"
@@ -25215,13 +25145,13 @@ async function searchWithKimi(query, options = {}, ctx) {
   }
   const activityId = activityMonitor.logStart({ type: "api", query });
   const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS32);
-  const requestSignal15 = options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal;
+  const requestSignal2 = options.signal ? AbortSignal.any([timeoutSignal, options.signal]) : timeoutSignal;
   try {
     const response = await fetchWithCredentialRedirects(KIMI_SEARCH_URL, {
       method: "POST",
       headers: buildRequestHeaders(auth),
       body: JSON.stringify({ text_query: query }),
-      signal: requestSignal15
+      signal: requestSignal2
     }, ["Authorization", ...Object.keys(auth.headers)]);
     if (!response.ok) {
       activityMonitor.logError(activityId, `HTTP ${response.status}`);
@@ -25271,7 +25201,7 @@ init_search_types();
 init_credential_source();
 init_search_result_count_normalization();
 var MISTRAL_CONVERSATIONS_URL = "https://api.mistral.ai/v1/conversations";
-var CONFIG_PATH31 = webCredentialsPath();
+var CONFIG_PATH30 = webCredentialsPath();
 var SEARCH_TIMEOUT_MS33 = 6e4;
 var DEFAULT_SEARCH_MODEL = "mistral-small-latest";
 var DEFAULT_SEARCH_TOOL = "web_search";
@@ -25379,7 +25309,7 @@ async function getApiKey26(signal) {
   if (!apiKey) {
     throw new Error(
       `Mistral API key not found. Either:
-  1. Create ${CONFIG_PATH31} with { "mistralApiKey": "your-key" }
+  1. Create ${CONFIG_PATH30} with { "mistralApiKey": "your-key" }
   2. Set MISTRAL_API_KEY environment variable
 Get a key at https://console.mistral.ai/api-keys`
     );
@@ -25406,7 +25336,7 @@ async function searchWithMistral(query, options = {}) {
   const tool = resolveSearchTool(config.mistralSearchTool);
   const numResults = normalizeSearchResultCount(options.numResults);
   const apiKey = await getApiKey26(options.signal);
-  const requestSignal15 = options.signal ? AbortSignal.any([AbortSignal.timeout(SEARCH_TIMEOUT_MS33), options.signal]) : AbortSignal.timeout(SEARCH_TIMEOUT_MS33);
+  const requestSignal2 = options.signal ? AbortSignal.any([AbortSignal.timeout(SEARCH_TIMEOUT_MS33), options.signal]) : AbortSignal.timeout(SEARCH_TIMEOUT_MS33);
   const activityId = activityMonitor.logStart({ type: "api", query });
   try {
     const response = await webFetch(MISTRAL_CONVERSATIONS_URL, {
@@ -25421,7 +25351,7 @@ async function searchWithMistral(query, options = {}) {
         model,
         tools: [{ type: tool }]
       }),
-      signal: requestSignal15
+      signal: requestSignal2
     });
     if (!response.ok) {
       const errorText = redactCredential(await response.text(), apiKey);
@@ -25466,7 +25396,7 @@ var SearchProviderError = class extends Error {
     this.causeError = cause;
   }
 };
-var CONFIG_PATH32 = webCredentialsPath();
+var CONFIG_PATH31 = webCredentialsPath();
 var VALID_ROUTING_KINDS = ["transient", "quota", "network", "invalid-response", "unsupported"];
 var cachedSearchConfig = null;
 function getSearchConfig() {
@@ -25560,11 +25490,8 @@ function normalizeSearchProviderSelection(value, label = "provider") {
   const normalized = typeof value === "string" ? value.trim().toLowerCase() : "";
   return SEARCH_PROVIDERS.includes(normalized) ? normalized : "auto";
 }
-function isAbortError3(err) {
-  return errorMessage(err).toLowerCase().includes("abort");
-}
 function stopsAutomaticFallback(err) {
-  return err instanceof SearchUnsupportedFilterError || isAbortError3(err);
+  return err instanceof SearchUnsupportedFilterError || isAbortError(err);
 }
 async function tryOpenAIInAuto(query, options, fallbackErrors) {
   try {
@@ -25596,7 +25523,7 @@ function classifyProviderError(provider, err) {
     kind = "invalid-request";
   } else if (err instanceof CredentialResolutionError || /(?:api )?key (?:not found|missing)|credential resolution/.test(lower)) {
     kind = "credential";
-  } else if (isAbortError3(err)) {
+  } else if (isAbortError(err)) {
     kind = "aborted";
   } else if (err instanceof OpenAIAlphaSearchUnsupportedError) {
     kind = "unsupported";
@@ -25679,7 +25606,7 @@ async function searchWithResolvedProvider(provider, query, options, useCurrentMo
     if (result) return { ...result, provider };
     throw new Error(
       `Gemini search unavailable. Either:
-  1. Configure geminiApiKey in ${CONFIG_PATH32} or set GEMINI_API_KEY
+  1. Configure geminiApiKey in ${CONFIG_PATH31} or set GEMINI_API_KEY
   2. Set GOOGLE_GEMINI_BASE_URL + CLOUDFLARE_API_KEY for Cloudflare AI Gateway routing
   3. Set webAccess.geminiAuth to "adc" in metis-pi.toml with a Google Cloud ADC + project/location
   4. Sign into gemini.google.com in a supported Chromium-based browser`
@@ -26010,7 +25937,7 @@ async function searchWithoutDomainProjection(query, options) {
   throw new Error(
     `No search provider available. Either:
   1. Use /login to sign in with a Codex subscription for OpenAI web search
-  2. Set openaiApiKey, braveApiKey, parallelApiKey, tinyfishApiKey, search1apiApiKey, searchinfinityApiKey, queritApiKey, tavilyApiKey, jinaApiKey, serpdiveApiKey, kagiApiKey, ollamaApiKey, perplexityApiKey, exaApiKey, geminiApiKey, bochaApiKey, or cloudflareApiKey in ${CONFIG_PATH32}
+  2. Set openaiApiKey, braveApiKey, parallelApiKey, tinyfishApiKey, search1apiApiKey, searchinfinityApiKey, queritApiKey, tavilyApiKey, jinaApiKey, serpdiveApiKey, kagiApiKey, ollamaApiKey, perplexityApiKey, exaApiKey, geminiApiKey, bochaApiKey, or cloudflareApiKey in ${CONFIG_PATH31}
   3. Set OPENAI_API_KEY, BRAVE_API_KEY, PARALLEL_API_KEY, TINYFISH_API_KEY, SEARCH1API_KEY, SEARCHINFINITY_API_KEY, QUERIT_API_KEY, TAVILY_API_KEY, FIRECRAWL_BASE_URL, JINA_API_KEY, SERPDIVE_API_KEY, KAGI_API_KEY, BOCHA_API_KEY, OLLAMA_API_KEY, SEARXNG_BASE_URL, EXA_API_KEY, PERPLEXITY_API_KEY, GEMINI_API_KEY, or CLOUDFLARE_API_KEY env vars
   4. Set GOOGLE_GEMINI_BASE_URL with CLOUDFLARE_API_KEY for Cloudflare AI Gateway routing
   5. Sign into gemini.google.com in a supported Chromium-based browser
@@ -26296,9 +26223,6 @@ function withRegisteredFetchOptions(options, toolNames, proxy) {
     toolNames,
     ...proxy !== void 0 ? { proxy } : {}
   };
-}
-function isAbortError7(err) {
-  return (err instanceof Error ? err.message : String(err)).toLowerCase().includes("abort");
 }
 var DEFAULT_MAX_INLINE_CONTENT_CHARS = 3e4;
 var MIN_INLINE_CONTENT_CHARS = 1e3;
@@ -26692,7 +26616,7 @@ Full search results are stored as responseId "${searchId}". `;
           const providers = providerResponses?.map((response) => response.provider) ?? [provider];
           return { result: { query, answer, results, error: null, provider, providers }, inlineContent: inlineContent2 };
         } catch (err) {
-          if (signal?.aborted || isAbortError7(err)) throw err;
+          if (signal?.aborted || isAbortError(err)) throw err;
           const message = err instanceof Error ? err.message : String(err);
           const requestedProvider = toCuratorProvider(resolvedProvider);
           return {
@@ -26778,7 +26702,7 @@ Full search results are stored as responseId "${searchId}". `;
             if (!resultsByUrl.has(result.url)) resultsByUrl.set(result.url, result);
           }
         } catch (err) {
-          if (signal?.aborted || isAbortError7(err)) break;
+          if (signal?.aborted || isAbortError(err)) break;
           errors.push({ query, error: err instanceof Error ? err.message : String(err) });
         }
       }
@@ -26789,7 +26713,7 @@ Full search results are stored as responseId "${searchId}". `;
         try {
           fetched = await fetchAllContent2(urls, signal, fetchOptions(void 0, typeof params.proxy === "string" ? params.proxy : void 0));
         } catch (err) {
-          if (signal?.aborted || isAbortError7(err)) throw err;
+          if (signal?.aborted || isAbortError(err)) throw err;
           fetched = urls.map((url) => ({ url, title: "", content: "", error: err instanceof Error ? err.message : String(err) }));
         }
       }

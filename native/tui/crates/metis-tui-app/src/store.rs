@@ -48,10 +48,6 @@ pub enum ConnectionState {
 }
 
 impl ConnectionState {
-    pub fn is_dormant(&self) -> bool {
-        matches!(self, Self::Dormant { .. })
-    }
-
     pub fn is_disconnected(&self) -> bool {
         matches!(self, Self::Disconnected { .. })
     }
@@ -343,11 +339,6 @@ impl AppStore {
             ThinkingDisplayMode::Hidden
         };
         expanded
-    }
-
-    pub fn cycle_thinking_mode(&mut self) -> ThinkingDisplayMode {
-        self.thinking_mode = self.thinking_mode.cycle();
-        self.thinking_mode
     }
 
     pub fn advance_working_animation(&mut self, now: Instant) -> bool {
@@ -748,7 +739,7 @@ impl AppStore {
             Message::DecisionOpen(p) => {
                 effects.push(StoreEffect::OpenDecision(p));
             }
-            Message::DecisionDismiss(p) | Message::DecisionClosed(p) => {
+            Message::DecisionDismiss(p) => {
                 effects.push(StoreEffect::CloseDecision(p));
             }
             Message::ViewOpen(p) => {

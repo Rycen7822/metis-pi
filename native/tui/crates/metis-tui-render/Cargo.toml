@@ -7,7 +7,6 @@ description = "Core terminal text layout, semantic copy provenance, theme, cell 
 
 [dependencies]
 pulldown-cmark = { version = "0.12", default-features = false }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 similar = { version = "2", features = ["inline"] }
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }

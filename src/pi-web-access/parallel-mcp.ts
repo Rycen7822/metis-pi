@@ -1,4 +1,5 @@
 import { errorMessage } from "./search-error-redaction.ts";
+import { withTimeout } from "./utils.ts";
 import { activityMonitor } from "./activity.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { redactCredential } from "./credential-source.ts";
@@ -38,10 +39,6 @@ interface ParallelMcpSearchOptions extends SearchOptions {
 	includeContent?: boolean;
 }
 
-function requestSignal(signal?: AbortSignal): AbortSignal {
-	const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-	return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 
 function filterResults<T extends ParallelMcpSearchResult>(results: T[], domainFilter?: string[]): T[] {
 	if (!domainFilter?.length) return results;
@@ -82,7 +79,7 @@ async function callParallelMcp(
 			method: "POST",
 			headers,
 			body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: toolName, arguments: args } }),
-			signal: requestSignal(signal),
+			signal: withTimeout(signal, REQUEST_TIMEOUT_MS),
 		});
 	} catch (err) {
 		const message = apiKey ? redactCredential(errorMessage(err), apiKey) : errorMessage(err);

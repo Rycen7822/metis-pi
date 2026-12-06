@@ -1,4 +1,5 @@
 import { redactSearchFailure } from "./search-error-redaction.ts";
+import { withTimeout } from "./utils.ts";
 import { SearchHttpError } from "./search-types.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { normalizeDomainFilters } from "./domain-filter-normalization.ts";
@@ -87,10 +88,6 @@ export function isSearchinfinityAvailable(): boolean {
 	});
 }
 
-function requestSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
-	const timeout = AbortSignal.timeout(timeoutMs);
-	return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 
 function mapRecencyFilter(recency: SearchOptions["recencyFilter"]): string | undefined {
 	if (recency === "day") return "OneDay";
@@ -144,7 +141,7 @@ async function searchinfinityJsonRequest(
 				"Content-Type": "application/json",
 			},
 			body: JSON.stringify(body),
-			signal: requestSignal(signal, SEARCH_TIMEOUT_MS),
+			signal: withTimeout(signal, SEARCH_TIMEOUT_MS),
 		});
 	} catch (err) {
 		throw redactSearchFailure(err, apiKey).error;

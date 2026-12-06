@@ -1,6 +1,6 @@
 import { errorMessage } from "./search-error-redaction.ts";
 import { webPreferencesPath, loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { GOOGLE_RECENCY_TBS } from "./utils.ts";
+import { GOOGLE_RECENCY_TBS, withTimeout } from "./utils.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { activityMonitor } from "./activity.ts";
 import { normalizeDomainFilters, matchesDomainFilter, buildSiteFilteredQuery, type DomainFilters } from "./domain-filter-normalization.ts";
@@ -150,10 +150,6 @@ function buildSerpUrl(searchQuery: string, numResults: number, recencyFilter: Se
 	return `https://www.google.com/search?${params.toString()}`;
 }
 
-function requestSignal(signal?: AbortSignal): AbortSignal {
-	const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
-	return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 
 const STATUS_SHAPED_PATTERN = /\b(?:error|status|http)[\s:=-]{1,4}(\d{3})\b/gi;
 
@@ -306,7 +302,7 @@ export async function searchWithBrightData(query: string, options: BrightDataSea
 				"Content-Type": "application/json",
 			},
 			body: JSON.stringify(body),
-			signal: requestSignal(options.signal),
+			signal: withTimeout(options.signal, SEARCH_TIMEOUT_MS),
 		});
 	} catch (err) {
 		const message = errorMessage(err);

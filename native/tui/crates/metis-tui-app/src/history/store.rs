@@ -402,10 +402,6 @@ impl DocStore {
         self.awaiting_initial_open
     }
 
-    pub fn inflight_page_count(&self) -> usize {
-        self.inflight_pages.len()
-    }
-
     pub fn can_request_more_pages(&self) -> bool {
         self.inflight_pages.len() < MAX_CONCURRENT_PAGE_REQUESTS
     }
@@ -886,19 +882,6 @@ impl DocStore {
         self.apply_scroll_target(target);
     }
 
-    pub fn all_rendered_rows(&self) -> Vec<(usize, StyledRow)> {
-        let cache = self.ensure_row_starts();
-        let mut out = Vec::new();
-        for (idx, &start) in cache.starts.iter().enumerate() {
-            if let Some(rendered) = &self.entries[idx].rendered {
-                for (local, row) in rendered.rows.iter().enumerate() {
-                    out.push((start + local, row.clone()));
-                }
-            }
-        }
-        out
-    }
-
     pub fn iter_rendered_rows(&self) -> impl Iterator<Item = &StyledRow> {
         static EMPTY_ROW: OnceLock<StyledRow> = OnceLock::new();
         let empty = EMPTY_ROW
@@ -1256,10 +1239,6 @@ impl DocStore {
             return;
         }
         self.pending_queued_users.insert(local_id, (text, images));
-    }
-
-    pub fn mark_live_settled(&mut self) {
-        self.mark_live_settled_with_outcome(None, None, None);
     }
 
     pub fn mark_live_settled_with_outcome(
@@ -2009,11 +1988,6 @@ impl DocStore {
         let cache = self.ensure_row_starts();
         let top = self.resolve_scroll_top_with_starts(&cache.starts, cache.total_rows, viewport_height);
         top <= viewport_height.max(12)
-    }
-
-    pub fn current_scroll_top(&self, viewport_height: usize) -> usize {
-        let cache = self.ensure_row_starts();
-        self.resolve_scroll_top_with_starts(&cache.starts, cache.total_rows, viewport_height)
     }
 
     pub fn plain_transcript_dump(&self, max_lines: usize) -> String {

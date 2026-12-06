@@ -4,7 +4,7 @@ use crate::input::{InlineEditEvent, KeyCode, KeyEvent, MouseEvent, MouseKind, Te
 use crate::ui::{
     CODEX_ORANGE, CODEX_SURFACE_BG, HitTarget, SelectorOutcome, centered_rect,
     draw_codex_rail_surface, handle_scroll_key, handle_wheel_scroll, hit_test, paint_clipped,
-    wrap_step,
+    paint_hit_bar, wrap_step,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,14 +139,6 @@ impl GoalPopup {
 
     pub fn modal_rect(&self, area: Rect) -> Rect {
         centered_rect(area, area.width.min(92), area.height.min(24))
-    }
-
-    pub fn is_editing_note(&self) -> bool {
-        self.mode == GoalInputMode::Note
-    }
-
-    pub fn is_editing_objective(&self) -> bool {
-        self.mode == GoalInputMode::EditObjective
     }
 
     fn buttons(&self) -> Vec<GoalButton> {
@@ -401,29 +393,24 @@ impl GoalPopup {
             }
             GoalInputMode::View => {
                 let buttons = self.buttons();
-                let mut cx = inner.x;
-                for (i, btn) in buttons.iter().enumerate() {
-                    let owned;
-                    let lbl = match btn {
-                        GoalButton::Edit => "[Edit]",
-                        GoalButton::AddNote => "[Note]",
-                        GoalButton::JudgeLog => "[Judge]",
-                        GoalButton::Control(c) => {
-                            owned = format!("[{}]", c.label());
-                            &owned
-                        }
-                        GoalButton::Close => "[Close]",
-                    };
-                    let st = if i == self.selected_button { text_s.bg(sel_bg).bold() } else { dim };
-                    let end = buf.write_str(cx, bottom_y, inner.right(), lbl, st, None);
-                    if end > cx {
-                        self.button_hits.push(HitTarget::new(Rect::new(cx, bottom_y, end - cx, 1), *btn));
-                    }
-                    cx = end.saturating_add(1);
-                    if cx >= inner.right() {
-                        break;
-                    }
-                }
+                let owned: Vec<(String, metis_tui_render::Style, GoalButton)> = buttons
+                    .iter()
+                    .enumerate()
+                    .map(|(i, btn)| {
+                        let lbl = match btn {
+                            GoalButton::Edit => "[Edit]".to_string(),
+                            GoalButton::AddNote => "[Note]".to_string(),
+                            GoalButton::JudgeLog => "[Judge]".to_string(),
+                            GoalButton::Control(c) => format!("[{}]", c.label()),
+                            GoalButton::Close => "[Close]".to_string(),
+                        };
+                        let st = if i == self.selected_button { text_s.bg(sel_bg).bold() } else { dim };
+                        (lbl, st, *btn)
+                    })
+                    .collect();
+                let items: Vec<(&str, metis_tui_render::Style, GoalButton)> =
+                    owned.iter().map(|(l, s, b)| (l.as_str(), *s, *b)).collect();
+                paint_hit_bar(buf, inner.x, bottom_y, inner.right(), &items, &mut self.button_hits);
             }
         }
     }

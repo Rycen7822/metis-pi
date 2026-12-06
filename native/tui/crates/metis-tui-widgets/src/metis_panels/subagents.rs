@@ -9,7 +9,7 @@ use crate::input::{InlineEditEvent, KeyCode, KeyEvent, MouseEvent, MouseKind, Te
 use crate::ui::{
     CODEX_ORANGE, CODEX_SURFACE_BG, HitTarget, SelectorOutcome, centered_percent_rect,
     draw_codex_rail_surface, format_tokens_compact, handle_scroll_key, handle_wheel_scroll,
-    hit_test, paint_clipped, paint_rows_clamped, wrap_step,
+    hit_test, paint_clipped, paint_hit_bar, paint_rows_clamped, wrap_step,
 };
 
 const SUBAGENT_SPINNER: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
@@ -66,10 +66,6 @@ impl SubagentWidget {
             elapsed_anim_ms: 0,
             hits: Vec::new(),
         }
-    }
-
-    pub fn active_count(&self) -> usize {
-        self.agents.iter().filter(|a| a.is_active()).count()
     }
 
     pub fn attention_count(&self) -> usize {
@@ -443,38 +439,37 @@ impl SubagentViewer {
         let dim = theme.fg(ThemeToken::Dim).bg(bg);
         let sel_bg = theme.color(ThemeToken::SelectedBg);
 
-        let mut cx = inner.x;
         let top_y = inner.y;
         let tab_limit = inner.right().saturating_sub(18).max(inner.x);
-        for (i, tab) in self.tabs.iter().enumerate() {
-            let attn = if tab.state == "needs_input" { "? " } else { "" };
-            let chip = format!(" {attn}{} ", sanitize_untrusted(&tab.name, SanitizeMode::SingleLine));
-            let st = if i == self.active_tab {
-                accent.bg(sel_bg)
-            } else if tab.state == "needs_input" {
-                warn
-            } else {
-                dim
-            };
-            let end = buf.write_str(cx, top_y, tab_limit, &chip, st, None);
-            if end > cx {
-                self.hits.push(HitTarget::new(Rect::new(cx, top_y, end - cx, 1), ViewerHit::Tab(i)));
-            }
-            cx = end.saturating_add(1);
-            if cx >= tab_limit {
-                break;
-            }
-        }
+        let tab_owned: Vec<(String, metis_tui_render::Style, ViewerHit)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, tab)| {
+                let attn = if tab.state == "needs_input" { "? " } else { "" };
+                let chip = format!(" {attn}{} ", sanitize_untrusted(&tab.name, SanitizeMode::SingleLine));
+                let st = if i == self.active_tab {
+                    accent.bg(sel_bg)
+                } else if tab.state == "needs_input" {
+                    warn
+                } else {
+                    dim
+                };
+                (chip, st, ViewerHit::Tab(i))
+            })
+            .collect();
+        let tab_items: Vec<(&str, metis_tui_render::Style, ViewerHit)> =
+            tab_owned.iter().map(|(c, s, h)| (c.as_str(), *s, *h)).collect();
+        paint_hit_bar(buf, inner.x, top_y, tab_limit, &tab_items, &mut self.hits);
         let int_x = inner.right().saturating_sub(15).max(inner.x);
-        let int_end = buf.write_str(int_x, top_y, inner.right(), "[Interrupt]", warn, None);
-        if int_end > int_x {
-            self.hits.push(HitTarget::new(Rect::new(int_x, top_y, int_end - int_x, 1), ViewerHit::Interrupt));
-        }
-        let close_x = inner.right().saturating_sub(3).max(inner.x);
-        let close_end = buf.write_str(close_x, top_y, inner.right(), "[X]", accent, None);
-        if close_end > close_x {
-            self.hits.push(HitTarget::new(Rect::new(close_x, top_y, close_end - close_x, 1), ViewerHit::Close));
-        }
+        paint_hit_bar(
+            buf,
+            int_x,
+            top_y,
+            inner.right(),
+            &[("[Interrupt]", warn, ViewerHit::Interrupt), ("[X]", accent, ViewerHit::Close)],
+            &mut self.hits,
+        );
 
         if inner.height < 3 {
             return;

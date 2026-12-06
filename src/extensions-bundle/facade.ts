@@ -83,7 +83,6 @@ function isOwnToolPath(toolPath: string | undefined, rel: string): boolean {
 }
 
 export function isCondenseConfigActive(ctx: ExtensionContext | undefined): boolean {
-  if (process.env.METIS_CONDENSE_FORCE_HYDRATE === "1") return true;
   try {
     const section = readMetisConfigSection(getAgentDir(), "contextPrune").value;
     if (!isMetisConfigTable(section)) return true;

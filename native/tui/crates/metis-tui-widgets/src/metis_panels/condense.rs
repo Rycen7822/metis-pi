@@ -6,8 +6,8 @@ use serde_json::{Map, Value, json};
 
 use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind};
 use crate::ui::{
-    HitTarget, SelectorOutcome, centered_rect, draw_panel_box, format_tokens_compact, hit_test,
-    paint_clipped, paint_selectable_row, scroll_window, wrap_step,
+    HitTarget, SelectorOutcome, centered_rect, draw_panel_box, format_tokens_compact,
+    handle_wheel_scroll, hit_test, paint_clipped, paint_selectable_row, scroll_window, wrap_step,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -194,15 +194,10 @@ impl CondenseFormModal {
         if self.fields.is_empty() {
             return SelectorOutcome::Ignored;
         }
+        if handle_wheel_scroll(event, &mut self.selected, self.fields.len().saturating_sub(1), 1) {
+            return SelectorOutcome::Handled;
+        }
         match event.kind {
-            MouseKind::WheelUp => {
-                self.selected = self.selected.saturating_sub(1);
-                return SelectorOutcome::Handled;
-            }
-            MouseKind::WheelDown => {
-                self.selected = (self.selected + 1).min(self.fields.len().saturating_sub(1));
-                return SelectorOutcome::Handled;
-            }
             MouseKind::Click if event.is_plain_left() => {
                 if let Some(&idx) = hit_test(&self.row_targets, event.x, event.y) {
                     self.selected = idx;

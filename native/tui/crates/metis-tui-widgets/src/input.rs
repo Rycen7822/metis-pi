@@ -228,6 +228,23 @@ impl fmt::Debug for TextField {
     }
 }
 
+pub fn prev_grapheme_boundary(text: &str, pos: usize) -> usize {
+    text[..pos]
+        .grapheme_indices(true)
+        .next_back()
+        .map_or(0, |(idx, _)| idx)
+}
+
+pub fn next_grapheme_boundary(text: &str, pos: usize) -> usize {
+    if pos >= text.len() {
+        return text.len();
+    }
+    match text[pos..].graphemes(true).next() {
+        Some(g) => pos + g.len(),
+        None => text.len(),
+    }
+}
+
 impl Drop for TextField {
     fn drop(&mut self) {
         if self.secret {
@@ -494,24 +511,11 @@ impl TextField {
     }
 
     fn prev_grapheme_boundary(&self, pos: usize) -> usize {
-        if pos == 0 {
-            return 0;
-        }
-        let mut last = 0;
-        for (idx, _) in self.value[..pos].grapheme_indices(true) {
-            last = idx;
-        }
-        last
+        prev_grapheme_boundary(&self.value, pos)
     }
 
     fn next_grapheme_boundary(&self, pos: usize) -> usize {
-        if pos >= self.value.len() {
-            return self.value.len();
-        }
-        match self.value[pos..].graphemes(true).next() {
-            Some(g) => pos + g.len(),
-            None => self.value.len(),
-        }
+        next_grapheme_boundary(&self.value, pos)
     }
 
     fn wipe(&mut self) {

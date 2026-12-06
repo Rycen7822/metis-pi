@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { withTimeout } from "./utils.ts";
 import { basename } from "node:path";
 import { type BrowserCookieOutcome, type BrowserCookieDiagnosticDetails, type CookieMap, getGoogleCookies } from "./chrome-cookies.ts";
 import { getBrowserCookieSelectionFromConfig, isBrowserCookieAccessAllowed, normalizeChromeProfile } from "./gemini-web-config.ts";
@@ -393,10 +394,6 @@ function buildFReqPayload(
 	return JSON.stringify([null, JSON.stringify(innerList)]);
 }
 
-function withTimeout(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
-	const timeout = AbortSignal.timeout(timeoutMs);
-	return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 
 function buildCookieHeader(cookieMap: CookieMap): string {
 	return Object.entries(cookieMap)

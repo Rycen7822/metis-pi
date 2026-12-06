@@ -257,14 +257,6 @@ impl Composer {
         self.bump_rev();
     }
 
-    pub fn clear_attached_images(&mut self) {
-        if !self.attached_images.is_empty() {
-            self.attached_images.clear();
-            self.history_cursor = None;
-            self.bump_rev();
-        }
-    }
-
     pub fn build_attachment_refs(&self) -> Vec<AttachmentRef> {
         self.attached_images
             .iter()
@@ -277,10 +269,6 @@ impl Composer {
                 path: Some(img.path.display().to_string()),
             })
             .collect()
-    }
-
-    pub fn take_attached_images(&mut self) -> Vec<PastedImageFile> {
-        std::mem::take(&mut self.attached_images)
     }
 
     pub fn draft_rev(&self) -> u64 {
@@ -1304,17 +1292,11 @@ impl Composer {
     }
 
     fn prev_grapheme_boundary(&self, pos: usize) -> usize {
-        self.buffer[..pos]
-            .grapheme_indices(true)
-            .next_back()
-            .map_or(0, |(idx, _)| idx)
+        metis_tui_widgets::input::prev_grapheme_boundary(&self.buffer, pos)
     }
 
     fn next_grapheme_boundary(&self, pos: usize) -> usize {
-        self.buffer[pos..]
-            .grapheme_indices(true)
-            .nth(1)
-            .map_or(self.buffer.len(), |(off, _)| pos + off)
+        metis_tui_widgets::input::next_grapheme_boundary(&self.buffer, pos)
     }
 
     fn find_prev_word_start(&self, pos: usize) -> usize {

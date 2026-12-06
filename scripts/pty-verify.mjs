@@ -13,12 +13,10 @@ const PI_BIN = process.env.PI_BIN ?? execFileSync("which", ["pi"], { encoding: "
 execFileSync(PI_BIN, ["--version"], { stdio: "ignore" });
 execFileSync("tmux", ["-V"], { stdio: "ignore" });
 
-// --strict remains accepted; the default invocation now has the same requirements.
 const JOURNEYS = ["E1", "E2", "E3", "E4", "E6"];
 const requested = process.argv.find((arg) => arg.startsWith("--journey="))?.slice("--journey=".length);
 if (requested && !JOURNEYS.includes(requested)) throw new Error(`Unknown PTY journey: ${requested}`);
 const selected = new Set(requested ? [requested] : JOURNEYS);
-if (process.env.PCX_PTY_SKIP_WHEEL === "1") throw new Error("PTY verification cannot skip wheel scenarios");
 if (selected.has("E1")) execFileSync("git", ["--version"], { stdio: "ignore" });
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "pcx-pty-"));

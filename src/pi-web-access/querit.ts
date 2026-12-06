@@ -1,4 +1,5 @@
 import { errorMessage } from "./search-error-redaction.ts";
+import { withTimeout } from "./utils.ts";
 import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { activityMonitor } from "./activity.ts";
@@ -100,10 +101,6 @@ export function isQueritAvailable(): boolean {
 	});
 }
 
-function requestSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
-	const timeout = AbortSignal.timeout(timeoutMs);
-	return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 
 function mapRecencyFilter(value: SearchOptions["recencyFilter"]): string | undefined {
 	if (value === "day") return "d1";
@@ -168,7 +165,7 @@ async function queritJsonRequest<T>(
 				"Content-Type": "application/json",
 			},
 			body: JSON.stringify(body),
-			signal: requestSignal(signal, timeoutMs),
+			signal: withTimeout(signal, timeoutMs),
 		});
 	} catch (err) {
 		const message = errorMessage(err);

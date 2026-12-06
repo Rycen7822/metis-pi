@@ -1047,10 +1047,6 @@ impl AppState {
         }
     }
 
-    pub fn handle_resize(&mut self) -> Vec<AppCommand> {
-        self.handle_resize_to(self.last_geometry.screen.width, self.last_geometry.screen.height)
-    }
-
     fn content_width_for_cols(&self, cols: u16) -> u16 {
         let cfg = &self.layout_cfg;
         let margin = if cfg.margin_x > 0

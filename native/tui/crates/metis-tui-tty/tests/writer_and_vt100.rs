@@ -11,9 +11,9 @@ use metis_tui_tty::platform::{
 use metis_tui_tty::writer::{
     BEGIN_SYNCHRONIZED_OUTPUT, BlockedKind, CursorShape, ENABLE_ALL_MOTION_MOUSE,
     ENABLE_BUTTON_MOTION_MOUSE, END_SYNCHRONIZED_OUTPUT, EnvLookup, MAX_CONPTY_WRITE_CHUNK_BYTES,
-    ProgramResumeCommand, ProgramResumeSender, ProgramResumeToken, ProgramStatus,
+    ProgramResumeToken, ProgramStatus,
     ProgramStatusState, ProgressState, SyncOutputPolicy, TerminalWriter, format_osc_title,
-    format_program_resume, format_program_resume_clear, format_program_status, format_progress,
+    format_program_status, format_progress,
     mouse_enable_sequence, split_conpty_chunks,
 };
 use metis_tui_tty::{SessionOptions, TtySession};
@@ -249,25 +249,6 @@ fn osc_title_progress_program_status_and_private_osc_7577_resume() {
     let token = ProgramResumeToken::new("super-secret-token".to_string()).expect("non-empty token");
     assert_eq!(format!("{token:?}"), "ProgramResumeToken([REDACTED])");
     assert!(!format!("{token:?}").contains("super-secret-token"));
-
-    let sender = ProgramResumeSender { token, pid: 42, time_secs: 1_700_000_000 };
-    let cmd = ProgramResumeCommand {
-        argv: vec!["metis".to_string(), "--resume".to_string()],
-        cwd: Some("/workspace/project".to_string()),
-    };
-    let seq = format_program_resume(&cmd, &sender).expect("reportable command");
-    assert!(seq.starts_with("\x1b]7577;pid=42:time=1700000000:argv="));
-    assert!(seq.ends_with("\x1b\\"));
-    assert!(!seq.contains("super-secret-token"));
-    assert!(format_program_resume(
-        &ProgramResumeCommand { argv: vec!["./metis".to_string()], cwd: None },
-        &sender
-    ).is_none());
-    assert!(format_program_resume(
-        &ProgramResumeCommand { argv: vec!["metis".to_string(), "bad\narg".to_string()], cwd: None },
-        &sender
-    ).is_none());
-    assert!(format_program_resume_clear(&sender).contains(":clear=1:mac="));
 }
 
 #[test]

@@ -9,7 +9,6 @@ description = "Thin platform TTY backend, ConPTY chunked writer, and VT/Kitty in
 [dependencies]
 base64 = "0.22"
 memchr = "2"
-sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -11,11 +11,6 @@ export function isBtwAccess(value: unknown): value is BtwAccess {
 	return value === "read" || value === "write";
 }
 
-export function isBtwToolAllowed(access: BtwAccess, toolName: string): boolean {
-	if (access === "write") return (BTW_WRITE_TOOLS as readonly string[]).includes(toolName);
-	return (BTW_READ_TOOLS as readonly string[]).includes(toolName);
-}
-
 export function checkBtwToolAccess(access: BtwAccess, toolName: string): { block: true; reason: string } | undefined {
 	if (access === "read" && !(BTW_READ_TOOLS as readonly string[]).includes(toolName)) {
 		return {

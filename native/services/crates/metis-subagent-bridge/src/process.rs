@@ -1,8 +1,10 @@
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
+#[cfg(not(unix))]
+use std::fs::File;
 use std::io::{self, Write};
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
@@ -578,17 +580,4 @@ pub fn is_truthy(val: Option<&Value>) -> bool {
         Some(Value::Array(a)) => !a.is_empty(),
         Some(Value::Object(m)) => !m.is_empty(),
     }
-}
-
-/// Helper to create a `File` from `OwnedFd` if needed without dropping early.
-#[cfg(unix)]
-#[allow(dead_code)]
-pub fn fd_as_raw(fd: &OwnedFd) -> RawFd {
-    fd.as_raw_fd()
-}
-
-#[cfg(unix)]
-#[allow(dead_code)]
-pub fn open_append_log(path: &Path) -> io::Result<File> {
-    OpenOptions::new().create(true).append(true).mode(0o600).open(path)
 }

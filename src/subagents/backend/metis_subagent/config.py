@@ -117,13 +117,11 @@ def launch_spec(config, profile_name, model, cwd, access, thinking=None, host=No
     # PI_BUILTIN_TOOLS); a profile that restricts it requires the shipped
     # activator, and the daemon verifies its report before the boot counts.
     builtins = [t for t in PI_BUILTIN_TOOLS if t in tools]
-    restrict = host is not None or set(builtins) != set(PI_BUILTIN_TOOLS)
     surface = surface_extension_path()
-    if restrict:
-        if not surface.is_file():
-            raise AgentError('invalid_config',f'Restricting built-in tools requires {surface}; restore it or allow every built-in tool')
-        # This first extension slot is backend-owned; profile extensions follow.
-        argv += ['--extension',str(surface)]
+    if not surface.is_file():
+        raise AgentError('invalid_config',f'Restricting built-in tools requires {surface}; restore it or allow every built-in tool')
+    # This first extension slot is backend-owned; profile extensions follow.
+    argv += ['--extension',str(surface)]
     # --extension and --skill are repeatable and additive, so profile entries and
     # inherited entries can coexist without merging flags.
     for flag,key in [('--extension','extensions'),('--skill','skills')]:
@@ -135,13 +133,12 @@ def launch_spec(config, profile_name, model, cwd, access, thinking=None, host=No
             if not resolved.exists(): raise AgentError('invalid_config',f'Missing {key} path: {resolved}')
             argv += [flag,str(resolved)]
     actual_model = model or p.get('model')
-    if host and not actual_model:
+    if not actual_model:
         if not host['model']: raise AgentError('model_unavailable','The Pi parent has no model; select one explicitly')
         actual_model = host['model']['provider']+'/'+host['model']['id']
     if actual_model: argv += ['--model',text(actual_model,'model',512)]
-    if p.get('provider') and not (host and model): argv += ['--provider',text(p['provider'],'provider',128)]
+    if p.get('provider') and not model: argv += ['--provider',text(p['provider'],'provider',128)]
     actual_thinking = thinking if thinking is not None else p.get('thinking')
     if actual_thinking is not None: argv += ['--thinking',text(actual_thinking,'thinking',32)]
     return {'argv':argv,'cwd':cwd,'profile':profile_name,'access':access,'model':actual_model,'env':env,
-            'builtins':builtins,'surface':restrict,
-            **({'host':'pi','sdk_path':host['sdk_path']} if host else {})}
+            'builtins':builtins,'surface':True,'host':'pi','sdk_path':host['sdk_path']}

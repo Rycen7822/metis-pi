@@ -18,7 +18,6 @@ metis-tui-render = { path = "../metis-tui-render" }
 metis-tui-tty = { path = "../metis-tui-tty" }
 metis-tui-visual = { path = "../metis-tui-visual" }
 metis-tui-widgets = { path = "../metis-tui-widgets" }
-serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "io-util", "time", "sync", "process", "macros"] }
 unicode-segmentation = "1.12"

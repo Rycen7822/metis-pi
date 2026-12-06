@@ -1,11 +1,9 @@
-pub mod flow;
 pub mod framing;
 pub mod messages;
 pub mod types;
 
 use serde::Serialize;
 
-pub use flow::{DualLaneScheduler, EnqueueOutcome, QueuedFrame};
 pub use framing::{
     BinaryFrame, FrameError, WireDecoder, WireFrame, decode_binary_block_delta_payload,
     decode_binary_frame, decode_json_line, encode_binary_block_delta_payload, encode_binary_frame,
@@ -117,7 +115,7 @@ mod tests {
         let mut decoder = WireDecoder::new(1024, 16);
         let mut bad_header = vec![BINARY_FRAME_SENTINEL];
         bad_header.extend_from_slice(&32u32.to_le_bytes());
-        bad_header.push(BinaryBlobKind::BodyChunk.to_byte());
+        bad_header.push(BinaryBlobKind::BlockDelta.to_byte());
         assert_eq!(
             decoder.push(&bad_header),
             Err(FrameError::BinaryTooLarge { limit: 16, declared: 32 })
@@ -225,16 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_key_and_completion_coord_unit_and_dual_lane_priority() {
-        let key = SnapshotKey {
-            connection_id: "conn-1".into(),
-            session_id: "sess-1".into(),
-            store_generation: 3,
-            branch_view_epoch: 1,
-            snapshot_leaf_id: Some("leaf-9".into()),
-            view_kind: HistoryViewKind::Chat,
-            projection_rev: 2,
-        };
+    fn completion_coord_unit_roundtrips() {
         let query = WireEnvelope::control(
             Some("c-1".into()),
             None,
@@ -251,78 +240,6 @@ mod tests {
         );
         let raw = encode_json_line(&query, 4096).unwrap();
         assert_eq!(decode_json_line(&raw, 4096).unwrap(), query);
-
-        let mut sched = DualLaneScheduler::new(1024, 100, 120);
-        let d1 = WireEnvelope::data(
-            None,
-            Some(1),
-            Message::BlockDelta(BlockDeltaPayload {
-                run_id: "r1".into(),
-                live_id: "l1".into(),
-                part_id: "p1".into(),
-                block_kind: "text".into(),
-                offset: 0,
-                delta: "abc".into(),
-            }),
-        );
-        let c1 = WireEnvelope::control(
-            Some("abort-1".into()),
-            None,
-            Message::TurnAbort(TurnAbortPayload { target_run_id: Some("r1".into()) }),
-        );
-        assert_eq!(sched.enqueue(d1.clone(), 80, Some(key.clone())), EnqueueOutcome::Enqueued);
-        assert_eq!(sched.enqueue(c1.clone(), 60, Some(key.clone())), EnqueueOutcome::Enqueued);
-        assert_eq!(sched.pop_next(), Some(c1));
-        assert_eq!(sched.pop_next(), Some(d1));
-
-        let d2 = WireEnvelope::data(
-            None,
-            Some(2),
-            Message::BlockDelta(BlockDeltaPayload {
-                run_id: "r1".into(),
-                live_id: "l1".into(),
-                part_id: "p1".into(),
-                block_kind: "text".into(),
-                offset: 3,
-                delta: "oversized".into(),
-            }),
-        );
-        assert_eq!(
-            sched.enqueue(d2, 200, Some(key.clone())),
-            EnqueueOutcome::ResetTriggered { dropped_through_seq: Some(2) }
-        );
-        let reset = sched.pop_next().expect("must emit ResetRequired");
-        assert_eq!(reset.lane, Lane::Control);
-        assert_eq!(
-            reset.message,
-            Message::ResetRequired(ResetRequiredPayload {
-                lane: Lane::Data,
-                reason: ResetReason::SlowConsumer,
-                latest_snapshot: Some(key.clone()),
-                dropped_through_seq: Some(2),
-            })
-        );
-        assert!(sched.is_data_in_reset());
-        let d3 = WireEnvelope::data(
-            None,
-            Some(3),
-            Message::BlockDelta(BlockDeltaPayload {
-                run_id: "r1".into(),
-                live_id: "l1".into(),
-                part_id: "p1".into(),
-                block_kind: "text".into(),
-                offset: 12,
-                delta: "x".into(),
-            }),
-        );
-        assert_eq!(
-            sched.enqueue(d3.clone(), 10, Some(key.clone())),
-            EnqueueOutcome::ResetTriggered { dropped_through_seq: Some(3) }
-        );
-        assert_eq!(sched.pop_next(), None);
-        sched.clear_data_reset();
-        assert_eq!(sched.enqueue(d3.clone(), 10, Some(key)), EnqueueOutcome::Enqueued);
-        assert_eq!(sched.pop_next(), Some(d3));
     }
 
     #[test]

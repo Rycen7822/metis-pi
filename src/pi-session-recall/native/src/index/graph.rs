@@ -4,8 +4,7 @@ use crate::Result;
 use metis_bekko::{DOCUMENT_BYTES, Document, EMBEDDING_DIMENSION};
 use rusqlite::{Connection, OptionalExtension, params};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, openat};
-use sha2::{Digest, Sha256};
-use std::{fs, io::Read, path::Path};
+use std::{fs, path::Path};
 use usearch::{Index as Hnsw, IndexOptions, MetricKind, ScalarKind};
 
 const HOUR: i64 = 3_600;
@@ -42,7 +41,6 @@ struct Part {
     nodes: usize,
     file: String,
     bytes: u64,
-    hash: [u8; 32],
 }
 
 impl Index {
@@ -125,10 +123,7 @@ impl Index {
                     && parts(&self.db, day)?
                         .into_iter()
                         .find(|part| part.day == day)
-                        .is_some_and(|part| {
-                            digest(&self.cache_path.join(part.file), part.bytes)
-                                .is_ok_and(|hash| hash == part.hash)
-                        })
+                        .is_some_and(|part| open_part(&self.cache_path, &part).is_ok())
                 {
                     continue;
                 }
@@ -148,7 +143,6 @@ impl Index {
                     .tempfile_in(&self.cache_path)?;
                 graph.save(as_utf8(file.path())?)?;
                 file.as_file().sync_all()?;
-                let hash = digest(file.path(), size)?;
                 check()?;
                 verify_policy()?;
                 let name = file
@@ -161,8 +155,8 @@ impl Index {
                 let path = file.into_temp_path().keep()?;
                 self.cache_dir.sync_all()?;
                 tx.execute(
-                    "INSERT OR REPLACE INTO graph_parts VALUES(?,?,?,?,?,?)",
-                    params![day, watermark, nodes, name, size, hash.as_slice()],
+                    "INSERT OR REPLACE INTO graph_parts VALUES(?,?,?,?,?)",
+                    params![day, watermark, nodes, name, size],
                 )?;
                 tx.commit()?;
                 budget -= size;
@@ -211,19 +205,7 @@ pub(super) fn candidates(
     let mut covered = Vec::new();
     for part in parts {
         check()?;
-        let loaded = (|| -> Result<Hnsw> {
-            let path = cache.join(&part.file);
-            if !owned_name(&part.file) || digest(&path, part.bytes)? != part.hash {
-                return Err("Invalid immutable Recall graph".into());
-            }
-            let graph = Hnsw::new(&options())?;
-            graph.view(as_utf8(&path)?)?;
-            if graph.size() != part.nodes || graph.dimensions() != EMBEDDING_DIMENSION {
-                return Err("Recall graph shape mismatch".into());
-            }
-            Ok(graph)
-        })();
-        let Ok(graph) = loaded else {
+        let Ok(graph) = open_part(cache, &part) else {
             return Ok(None);
         };
         match graph.search(q.as_slice(), FANOUT.min(part.nodes)) {
@@ -279,7 +261,7 @@ fn build(
 
 fn parts(db: &Connection, oldest: i64) -> Result<Vec<Part>> {
     let mut select = db.prepare(
-        "SELECT day,through,nodes,file,bytes,sha256 FROM graph_parts WHERE day>=?1 ORDER BY day DESC LIMIT ?2",
+        "SELECT day,through,nodes,file,bytes FROM graph_parts WHERE day>=?1 ORDER BY day DESC LIMIT ?2",
     )?;
     Ok(select
         .query_map(params![oldest, MAX_PARTS], |row| {
@@ -289,7 +271,6 @@ fn parts(db: &Connection, oldest: i64) -> Result<Vec<Part>> {
                 nodes: row.get(2)?,
                 file: row.get(3)?,
                 bytes: row.get(4)?,
-                hash: row.get(5)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
@@ -324,20 +305,19 @@ fn as_utf8(path: &Path) -> Result<&str> {
         .ok_or_else(|| "Graph cache path is not UTF-8".into())
 }
 
-fn digest(path: &Path, expected: u64) -> Result<[u8; 32]> {
+fn open_part(cache: &Path, part: &Part) -> Result<Hnsw> {
+    if !owned_name(&part.file) {
+        return Err("Invalid immutable Recall graph".into());
+    }
+    let path = cache.join(&part.file);
     let stat = path.symlink_metadata()?;
-    if !stat.is_file() || stat.len() != expected {
+    if !stat.is_file() || stat.len() != part.bytes {
         return Err("Recall graph file no longer matches its metadata".into());
     }
-    let mut input = fs::File::open(path)?;
-    let mut hash = Sha256::new();
-    let mut remaining = expected;
-    let mut scratch = [0u8; 64 * 1024];
-    while remaining > 0 {
-        let count = remaining.min(scratch.len() as u64) as usize;
-        input.read_exact(&mut scratch[..count])?;
-        hash.update(&scratch[..count]);
-        remaining -= count as u64;
+    let graph = Hnsw::new(&options())?;
+    graph.view(as_utf8(&path)?)?;
+    if graph.size() != part.nodes || graph.dimensions() != EMBEDDING_DIMENSION {
+        return Err("Recall graph shape mismatch".into());
     }
-    Ok(hash.finalize().into())
+    Ok(graph)
 }

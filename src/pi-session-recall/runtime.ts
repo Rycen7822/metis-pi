@@ -58,7 +58,7 @@ const response = Type.Object({
 });
 type RecallResponse = Static<typeof response>;
 
-function settings(agentDir: string) {
+function settings(agentDir: string, includeProof = false) {
   let source: string | undefined;
   const section = readMetisConfig(agentDir, file => (source = readOptionalConfigFile(file))).config.sessionRecall;
   const table = isMetisConfigTable(section) ? section : {};
@@ -72,7 +72,9 @@ function settings(agentDir: string) {
     backgroundIndex: table.backgroundIndex === true,
     enhanced: isMetisConfigTable(table.enhanced) ? table.enhanced : undefined,
     graph: { retentionDays: days, minNodes: mode === "on" ? 2048 : null },
-    proof: { file: metisConfigPath(agentDir), sha256: source === undefined ? null : createHash("sha256").update(source).digest("hex") },
+    ...(includeProof
+      ? { proof: { file: metisConfigPath(agentDir), sha256: source === undefined ? null : createHash("sha256").update(source).digest("hex") } }
+      : {}),
   };
 }
 
@@ -137,9 +139,9 @@ export async function refreshRecall(agentDir: string, sessionDir: string, signal
 export async function maintainRecall(agentDir: string, sessionDir: string, signal: AbortSignal): Promise<RecallResponse | undefined> {
   const dir = join(agentDir, "cache/session-recall");
   if (!(await lstat(dir).catch(() => undefined))?.isDirectory()) return;
-  const options = settings(agentDir);
+  const options = settings(agentDir, true);
   if (!options.backgroundIndex) options.graph.minNodes = null;
-  return runNative(agentDir, await realpath(sessionDir), { type: "maintain", config: options.proof }, signal, options);
+  return runNative(agentDir, await realpath(sessionDir), { type: "maintain", config: options.proof! }, signal, options);
 }
 
 const bekkoCatalog = Type.Object({ models: Type.Object({ bekko128: Type.Object({ directory: Type.String() }) }) });

@@ -26,7 +26,7 @@ use std::{
     time::Duration,
 };
 
-pub const CACHE_SCHEMA: i64 = 4;
+pub const CACHE_SCHEMA: i64 = 5;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum IndexState {

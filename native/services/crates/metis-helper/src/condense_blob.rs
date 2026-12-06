@@ -7,7 +7,6 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::result_hash::hash_tool_result;
 
@@ -69,7 +68,6 @@ fn windows_file_ino_and_mtime_ms(file: &File) -> io::Result<(u64, f64)> {
 }
 
 const STREAM_BUF_BYTES: usize = 64 * 1024;
-const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlobError {
@@ -172,7 +170,6 @@ pub struct CopyArchiveRequest {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct CopyArchiveResult {
     pub bytes_written: u64,
-    pub sha256: String,
     pub head_preview: String,
 }
 
@@ -188,7 +185,6 @@ pub struct WriteBlobRequest {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct WriteBlobResult {
     pub bytes_written: u64,
-    pub sha256: String,
     pub head_preview: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_hash: Option<String>,
@@ -215,20 +211,6 @@ pub struct ReadPageResult {
     pub ino: u64,
     pub size: u64,
     pub mtime_ms: f64,
-}
-
-fn encode_hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX_LOWER[(b >> 4) as usize] as char);
-        out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    encode_hex_lower(&digest)
 }
 
 /// Head of `text` capped at `max_bytes` (UTF-8 safe), preferring a line boundary.
@@ -350,7 +332,6 @@ fn copy_archive_from_reader<R: Read>(
             preview_max_bytes.saturating_add(1)
         };
         let mut preview_buf = Vec::with_capacity(preview_capture_limit.min(8192));
-        let mut hasher = Sha256::new();
         let mut remaining = expected_bytes;
 
         if remaining > 0 {
@@ -362,7 +343,6 @@ fn copy_archive_from_reader<R: Read>(
                     return Err(BlobError::new("Output archive changed during capture"));
                 }
                 let chunk = &buf[..n];
-                hasher.update(chunk);
                 if preview_buf.len() < preview_capture_limit {
                     let take = (preview_capture_limit - preview_buf.len()).min(chunk.len());
                     preview_buf.extend_from_slice(&chunk[..take]);
@@ -378,11 +358,9 @@ fn copy_archive_from_reader<R: Read>(
             return Err(BlobError::new("Output archive changed during capture"));
         }
 
-        let sha256 = encode_hex_lower(&hasher.finalize());
         let head_preview = head_preview_from_prefix(&preview_buf, expected_bytes, preview_max_bytes);
         Ok(CopyArchiveResult {
             bytes_written: expected_bytes,
-            sha256,
             head_preview,
         })
     })();
@@ -437,7 +415,6 @@ pub fn condense_write_blob(req: &WriteBlobRequest) -> Result<WriteBlobResult, Bl
         if target_file.metadata()?.len() != expected_len {
             return Err(BlobError::new("Blob file size changed during write"));
         }
-        let sha256 = sha256_hex(bytes);
         let head_preview = head_preview(&req.text, req.preview_max_bytes);
         let content_hash = req
             .tool_name
@@ -445,7 +422,6 @@ pub fn condense_write_blob(req: &WriteBlobRequest) -> Result<WriteBlobResult, Bl
             .map(|name| hash_tool_result(name, &req.text));
         Ok(WriteBlobResult {
             bytes_written: expected_len,
-            sha256,
             head_preview,
             content_hash,
         })
@@ -646,20 +622,6 @@ mod tests {
     }
 
     #[test]
-    fn sha256_and_tool_result_hash_match_known_vectors() {
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_hex(b"hello"),
-            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
-        );
-        let expected = format!("exact-v1:{}", sha256_hex(b"read\0payload"));
-        assert_eq!(hash_tool_result("read", "payload"), expected);
-    }
-
-    #[test]
     fn copy_archive_streams_exact_bytes_permissions_and_preview() {
         let tmp = TempDir::new("copy");
         let src = tmp.path().join("source.log");
@@ -681,7 +643,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(res.bytes_written, kept.len() as u64);
-        assert_eq!(res.sha256, sha256_hex(kept.as_bytes()));
         assert_eq!(res.head_preview, head_preview(&kept, 40));
         assert_eq!(fs::read_to_string(&target).unwrap(), kept);
 
@@ -708,10 +669,6 @@ mod tests {
         .unwrap();
         assert_eq!(zero.bytes_written, 0);
         assert_eq!(zero.head_preview, "");
-        assert_eq!(
-            zero.sha256,
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
         assert_eq!(fs::read(&empty_dst).unwrap(), b"");
 
         // Incomplete snapshot rejected without creating target.
@@ -765,7 +722,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(res.bytes_written, text.len() as u64);
-        assert_eq!(res.sha256, sha256_hex(text.as_bytes()));
         assert_eq!(res.head_preview, "first line α");
         assert_eq!(res.content_hash, Some(hash_tool_result("bash", text)));
         assert_eq!(fs::read_to_string(&target).unwrap(), text);

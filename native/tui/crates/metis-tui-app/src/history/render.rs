@@ -201,21 +201,6 @@ fn full_bg_blank_row(width: usize, bg: Color) -> StyledRow {
     )
 }
 
-fn format_compact_duration(ms: u64) -> String {
-    let total_secs = ms / 1000;
-    if total_secs < 60 {
-        return format!("{total_secs}s");
-    }
-    let mins = total_secs / 60;
-    let secs = total_secs % 60;
-    if mins < 60 {
-        return format!("{mins}m {secs:02}s");
-    }
-    let hours = mins / 60;
-    let rem_min = mins % 60;
-    format!("{hours}h {rem_min:02}m {secs:02}s")
-}
-
 fn json_ms(v: &Value, key: &str) -> Option<u64> {
     let n = v.get(key)?;
     if let Some(u) = n.as_u64() {
@@ -238,30 +223,6 @@ fn format_with_commas(n: u64) -> String {
     out
 }
 
-fn format_scaled_unit(value: f64, unit: &str) -> String {
-    if value >= 100.0 {
-        return format!("{}{unit}", value.round() as u64);
-    }
-    if value >= 10.0 {
-        let tenths = (value * 10.0).round() as u64;
-        if tenths.is_multiple_of(10) {
-            return format!("{}{unit}", tenths / 10);
-        }
-        return format!("{}.{}{unit}", tenths / 10, tenths % 10);
-    }
-    format!("{value:.1}{unit}")
-}
-
-fn format_compact_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
-        return format_scaled_unit(n as f64 / 1_000_000.0, "M");
-    }
-    if n >= 1000 {
-        return format_scaled_unit(n as f64 / 1000.0, "k");
-    }
-    n.to_string()
-}
-
 fn render_turn_summary_rows(
     payload: Option<&Value>,
     fallback_timestamp: &str,
@@ -280,7 +241,7 @@ fn render_turn_summary_rows(
         .and_then(|d| d.get("outcome"))
         .and_then(Value::as_str)
         .unwrap_or("completed");
-    let dur = format_compact_duration(elapsed_ms);
+    let dur = metis_tui_widgets::format_duration_ms(elapsed_ms);
     let mut parts = Vec::new();
     if schema_ver == 1 && outcome == "failed" {
         parts.push(format!("Ended after {dur}"));
@@ -296,16 +257,16 @@ fn render_turn_summary_rows(
         parts.push(head);
     }
     if thinking_ms > 0 {
-        parts.push(format!("thought for {}", format_compact_duration(thinking_ms)));
+        parts.push(format!("thought for {}", metis_tui_widgets::format_duration_ms(thinking_ms)));
     }
     let usage = data.and_then(|d| d.get("usage"));
     let out_tok = usage.and_then(|u| u.get("output")).and_then(Value::as_u64).unwrap_or(0);
     let in_tok = usage.and_then(|u| u.get("input")).and_then(Value::as_u64).unwrap_or(0);
     if out_tok > 0 {
-        parts.push(format!("↓{}", format_compact_tokens(out_tok)));
+        parts.push(format!("↓{}", metis_tui_widgets::format_tokens_compact(out_tok)));
     }
     if in_tok > 0 {
-        parts.push(format!("↑{}", format_compact_tokens(in_tok)));
+        parts.push(format!("↑{}", metis_tui_widgets::format_tokens_compact(in_tok)));
     }
     let dim = theme.fg(ThemeToken::Dim);
     let mut rows = vec![StyledRow::decoration(

@@ -1,4 +1,5 @@
 import { errorMessage } from "./search-error-redaction.ts";
+import { isAbortError } from "./utils.ts";
 import { webPreferencesPath, loadWebAccessConfig, webCredentialsPath } from "./config.ts";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CredentialResolutionError } from "./credential-source.ts";
@@ -239,9 +240,6 @@ export interface FullSearchOptions extends SearchOptions {
 	category?: string;
 }
 
-function isAbortError(err: unknown): boolean {
-	return errorMessage(err).toLowerCase().includes("abort");
-}
 
 function stopsAutomaticFallback(err: unknown): boolean {
 	return err instanceof SearchUnsupportedFilterError || isAbortError(err);

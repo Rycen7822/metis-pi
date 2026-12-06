@@ -25,11 +25,16 @@ export async function readDistribution() {
   return data;
 }
 
-export async function verifiedArchive(distribution) {
+export async function resolveArchive(distribution) {
   const path = fileURLToPath(new URL(`../../assets/pi-sdk/${distribution.archive.file}`, import.meta.url));
   const stat = await lstat(path);
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== distribution.archive.bytes)
     throw new Error("Metis Pi SDK archive size/type mismatch");
+  return path;
+}
+
+export async function verifiedArchive(distribution) {
+  const path = await resolveArchive(distribution);
   if (digest(await readFile(path)) !== distribution.archive.sha256) throw new Error("Metis Pi SDK archive checksum mismatch");
   return path;
 }

@@ -14,6 +14,19 @@ export function asPayloadRecord(payload: unknown): Record<string, unknown> {
 	return payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
 }
 
+export function truncateUtf8(text: string, maxBytes: number): string {
+	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+	let lo = 0;
+	let hi = text.length;
+	while (lo < hi) {
+		const mid = (lo + hi + 1) >> 1;
+		if (Buffer.byteLength(text.slice(0, mid), "utf8") <= maxBytes) lo = mid;
+		else hi = mid - 1;
+	}
+	if (lo > 0 && text.charCodeAt(lo - 1) >= 0xd800 && text.charCodeAt(lo - 1) <= 0xdbff) lo -= 1;
+	return text.slice(0, lo);
+}
+
 export function registerInMap<K, V>(map: Map<K, V>, key: K, value: V): () => void {
 	map.set(key, value);
 	return () => {

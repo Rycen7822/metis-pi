@@ -1,4 +1,5 @@
 import { redactSearchFailure } from "./search-error-redaction.ts";
+import { withTimeout } from "./utils.ts";
 import { SearchHttpError } from "./search-types.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { normalizeDomainFilters } from "./domain-filter-normalization.ts";
@@ -80,10 +81,6 @@ export function isSearch1APIAvailable(): boolean {
 	});
 }
 
-function requestSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
-	const timeout = AbortSignal.timeout(timeoutMs);
-	return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 
 function buildSearchBody(query: string, options: Search1APISearchOptions): Record<string, unknown> {
 	const numResults = normalizeSearchResultCount(options.numResults);
@@ -115,7 +112,7 @@ async function search1APIJsonRequest<T>(
 				"Content-Type": "application/json",
 			},
 			body: JSON.stringify(body),
-			signal: requestSignal(signal, timeoutMs),
+			signal: withTimeout(signal, timeoutMs),
 		});
 	} catch (err) {
 		throw redactSearchFailure(err, apiKey).error;

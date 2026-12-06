@@ -34,7 +34,7 @@ export function isNativeUiHostActive(): boolean {
 	const count = typeof store[NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL] === "number"
 		? (store[NATIVE_UI_HOST_ACTIVE_COUNT_SYMBOL] as number)
 		: 0;
-	return count > 0 || process.env["METIS_NATIVE_UI"] === "1";
+	return count > 0;
 }
 
 export interface NativeBridgeRegistryLookup {

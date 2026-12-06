@@ -10,7 +10,6 @@ import {
   type TurnEndEvent,
   type ExtensionAPI,
   type ExtensionContext,
-  type SessionEntry,
   type ToolDefinition,
   type ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
@@ -22,7 +21,7 @@ import { activeAgents, cleanLabel as cleanName, isActiveAgent, type WidgetAgent 
 import type { AppearanceConfig } from "../../appearance/config.ts";
 import { requestEmbeddedPresentation } from "../../appearance/transcript/embedded.ts";
 import { installSamplingMailbox } from "./sampling.ts";
-import { readHistoryEntries } from "../../session-history.ts";
+import { readBranchCustomEntries, readHistoryEntries } from "../../session-history.ts";
 import { ensureNativeBridge as ensureRegisteredBridge, isNativeUiMode } from "../../tui-host/metis-bridges/native-hook.ts";
 import {
   mapPiViewResponse,
@@ -93,29 +92,6 @@ export interface SubagentTuiUi {
 }
 
 /** Owns one frontend lease. The daemon remains the sole owner of agents and runs. */
-function readBranchCustomEntries(
-  manager: ExtensionContext["sessionManager"],
-  customType: string,
-): SessionEntry[] {
-  const sm = manager as ExtensionContext["sessionManager"] & {
-    hasCustomType?: (type: string) => boolean;
-    getBranchCustomMetadata?: (type: string) => readonly { id: string }[];
-  };
-  if (typeof sm.hasCustomType === "function") {
-    if (!sm.hasCustomType(customType)) return [];
-    if (typeof sm.getBranchCustomMetadata === "function") {
-      const refs = sm.getBranchCustomMetadata(customType);
-      const out: SessionEntry[] = [];
-      for (const ref of refs) {
-        const entry = manager.getEntry(ref.id);
-        if (entry) out.push(entry);
-      }
-      return out;
-    }
-  }
-  return [...readHistoryEntries(manager, "branch", (entry) => entry.type === "custom" && entry.customType === customType)];
-}
-
 export class SubagentSession {
   private readonly pi: ExtensionAPI;
   private readonly runtime: RuntimePackage;
@@ -223,7 +199,7 @@ export class SubagentSession {
     this.tuiUi = tuiUi;
     this.ctx = ctx;
     this.sessionId = ctx.sessionManager.getSessionId();
-    const binding = readBranchCustomEntries(ctx.sessionManager, BINDING).findLast(
+    const binding = [...readBranchCustomEntries(ctx.sessionManager, BINDING)].findLast(
       (entry) =>
         entry.type === "custom" &&
         entry.customType === BINDING &&
@@ -699,7 +675,7 @@ export class SubagentSession {
         extra = { project_trust: await this.trust(agent.cwd) };
       }
       if (mutation) {
-        const saved = readBranchCustomEntries(ctx.sessionManager, OPERATION).findLast(
+        const saved = [...readBranchCustomEntries(ctx.sessionManager, OPERATION)].findLast(
           (entry) =>
             entry.type === "custom" &&
             entry.customType === OPERATION &&

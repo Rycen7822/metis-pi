@@ -1984,7 +1984,6 @@ var KNOWN_BOOT_DECISION_KINDS = [
   "trust",
   "resume",
   "missing_cwd",
-  "first_time",
   "cross_project_session"
 ];
 var KNOWN_HISTORY_VIEW_KINDS = ["chat", "branch", "tree", "model_projection"];
@@ -2005,20 +2004,12 @@ var KNOWN_INVALIDATION_REASONS = [
   "compaction",
   "context_edit",
   "branch_switch",
-  "session_switch",
   "reload",
   "file_rewrite"
 ];
-var KNOWN_RESET_REASONS = [
-  "slow_consumer",
-  "snapshot_stale",
-  "lane_overflow",
-  "protocol_desync"
-];
+var KNOWN_RESET_REASONS = ["slow_consumer"];
 var BINARY_BLOB_KIND = {
   IMAGE: 1,
-  BODY_CHUNK: 2,
-  ATTACHMENT: 3,
   BLOCK_DELTA: 4
 };
 var BINARY_BLOCK_DELTA_CAPABILITY = "binary_block_delta";
@@ -2048,9 +2039,7 @@ var KNOWN_MESSAGE_TYPES = [
   "body.part.result",
   "tree.children",
   "tree.children.result",
-  "session.search",
   "session.list",
-  "session.search_list",
   "session.rename",
   "session.delete",
   "session.new",
@@ -2058,7 +2047,6 @@ var KNOWN_MESSAGE_TYPES = [
   "session.fork",
   "session.clone",
   "session.navigate_tree",
-  "session.abort_branch_summary",
   "session.set_label",
   "session.import_jsonl",
   "session.export_html",
@@ -2099,7 +2087,6 @@ var KNOWN_MESSAGE_TYPES = [
   "settings.update",
   "trust.get",
   "trust.set",
-  "commands.list",
   "completion.query",
   "completion.result",
   "shortcuts.list",
@@ -2110,7 +2097,6 @@ var KNOWN_MESSAGE_TYPES = [
   "decision.open",
   "decision.reply",
   "decision.dismiss",
-  "decision.closed",
   "view.open",
   "view.state_patch",
   "view.close",

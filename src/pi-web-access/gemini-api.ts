@@ -1,5 +1,5 @@
 import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { fetchWithCredentialRedirects } from "./utils.ts";
+import { fetchWithCredentialRedirects, withTimeout } from "./utils.ts";
 import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
 import {
 	isGeminiAdcAvailable,
@@ -12,7 +12,6 @@ import {
 
 const DEFAULT_API_HOST = "https://generativelanguage.googleapis.com";
 const API_VERSION = "v1beta";
-export const API_BASE = `${DEFAULT_API_HOST}/${API_VERSION}`;
 const CONFIG_PATH = webCredentialsPath();
 export const DEFAULT_MODEL = "gemini-3.6-flash";
 
@@ -26,11 +25,6 @@ let cachedConfig: GeminiApiConfig | null = null;
 
 function loadConfig(): GeminiApiConfig {
 	return cachedConfig ??= loadWebAccessConfig() as GeminiApiConfig;
-}
-
-function withTimeout(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
-	const timeout = AbortSignal.timeout(timeoutMs);
-	return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
 function normalizeApiKey(value: unknown): string | null {
@@ -90,10 +84,6 @@ async function resolveCloudflareApiKey(signal?: AbortSignal): Promise<string | n
 		environmentValue: process.env.CLOUDFLARE_API_KEY,
 		signal,
 	});
-}
-
-export function getCloudflareApiKey(): string | null {
-	return getLegacyCloudflareApiKey();
 }
 
 export function isGatewayConfigured(): boolean {

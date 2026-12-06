@@ -21,11 +21,6 @@ export interface SemanticBudgetSelection {
 export function loadConfig(agentDir = getAgentDir()): NeuralSearchConfig {
   return readNeuralSnapshot(agentDir).config;
 }
-/** Fresh per-request selection. Do not reuse a startup config across edits. */
-export function loadSemanticBudgetSelection(agentDir = getAgentDir()): SemanticBudgetSelection {
-  const { config, source } = readNeuralSnapshot(agentDir);
-  return { budget_mib: config.semantic.cacheBudgetMiB, source: source.path, stamp: source.stamp };
-}
 /** One fresh snapshot owns both service lifetime and corpus policy. */
 export function loadSemanticRequestSettings(agentDir = getAgentDir()) {
   const { config, source } = readNeuralSnapshot(agentDir);

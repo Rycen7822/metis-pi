@@ -1,5 +1,4 @@
-// Out-of-process async client for `metis_search_daemon` (NDJSON over stdio),
-// plus an async adapter around the legacy synchronous FFI finder.
+// Out-of-process async client for `metis_search_daemon` (NDJSON over stdio).
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
@@ -9,7 +8,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   err,
-  type FileFinderApi,
   type GrepOptions,
   type GrepResult,
   type HealthCheck,
@@ -243,38 +241,6 @@ function spawnDetachedSearchIpcDaemon(
       finish();
     });
   });
-}
-
-/** Wrap a synchronous legacy FFI finder behind the async interface. */
-export function wrapSyncFinder(sync: FileFinderApi): AsyncFileFinderApi {
-  return {
-    get isDestroyed(): boolean { return sync.isDestroyed; },
-    destroy(): void { sync.destroy(); },
-    async fileSearch(query: string, options?: SearchOptions): Promise<Result<SearchResult>> {
-      return sync.fileSearch(query, options);
-    },
-    async mixedSearch(query: string, options?: Pick<SearchOptions, "pageSize">): Promise<Result<MixedSearchResult>> {
-      return sync.mixedSearch(query, options);
-    },
-    async grep(pattern: string, options?: GrepOptions): Promise<Result<GrepResult>> {
-      return sync.grep(pattern, options);
-    },
-    async multiGrep(options: MultiGrepOptions): Promise<Result<GrepResult>> {
-      return sync.multiGrep(options);
-    },
-    async scanFiles(): Promise<Result<void>> {
-      return sync.scanFiles();
-    },
-    async getScanProgress(): Promise<Result<ScanProgress>> {
-      return sync.getScanProgress();
-    },
-    waitForScan(timeoutMs?: number): Promise<Result<boolean>> {
-      return sync.waitForScan(timeoutMs);
-    },
-    async healthCheck(testPath?: string): Promise<Result<HealthCheck>> {
-      return sync.healthCheck(testPath);
-    },
-  };
 }
 
 function nonNegInt(value: number | undefined, fallback = 0): number {
@@ -1044,14 +1010,8 @@ class DaemonFileFinder implements AsyncFileFinderApi {
 
 const clientGlobal = globalThis as typeof globalThis & {
   __metisSearchDaemonClientsV1?: Map<string, SearchDaemonClient>;
-  __metisSearchDaemonFailedBinsV1?: Set<string>;
 };
 const sharedClients = clientGlobal.__metisSearchDaemonClientsV1 ??= new Map<string, SearchDaemonClient>();
-const failedDaemonBins = clientGlobal.__metisSearchDaemonFailedBinsV1 ??= new Set<string>();
-
-export function isDaemonBinaryFailed(binaryPath: string): boolean {
-  return failedDaemonBins.has(binaryPath);
-}
 
 export function getSharedDaemonClient(binaryPath: string): SearchDaemonClient {
   let client = sharedClients.get(binaryPath);
@@ -1068,24 +1028,11 @@ export function getSharedDaemonClient(binaryPath: string): SearchDaemonClient {
   return client;
 }
 
-export function createDaemonFileFinderStatic(
-  binaryPath: string,
-  loadFallback?: () => Promise<AsyncFileFinderStatic>,
-): AsyncFileFinderStatic {
+export function createDaemonFileFinderStatic(binaryPath: string): AsyncFileFinderStatic {
   const client = getSharedDaemonClient(binaryPath);
   return {
     async create(options: InitOptions): Promise<Result<AsyncFileFinderApi>> {
-      if (loadFallback && failedDaemonBins.has(binaryPath)) {
-        return (await loadFallback()).create(options);
-      }
-      const { result, startupFailed } = await client.createWithDiagnostics(options);
-      if (result.ok || !startupFailed || !loadFallback) return result;
-      failedDaemonBins.add(binaryPath);
-      try {
-        return await (await loadFallback()).create(options);
-      } catch {
-        return result;
-      }
+      return client.create(options);
     },
   };
 }

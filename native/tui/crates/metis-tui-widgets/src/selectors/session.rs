@@ -5,8 +5,9 @@ use metis_tui_render::{CellBuffer, Rect, Style, Theme, ThemeToken, display_width
 
 use crate::input::{InlineEditEvent, KeyCode, KeyEvent, MouseButton, MouseEvent, MouseKind, TextField};
 use crate::ui::{
-    SelectorOutcome, centered_rect, draw_panel_box, move_list_selection, paint_clipped,
-    paint_selectable_row, scroll_window, shorten_home,
+    FilterListKey, SelectorOutcome, centered_rect, draw_panel_box, handle_filterable_list_key,
+    handle_wheel_scroll, move_list_selection, paint_clipped, paint_selectable_row, scroll_window,
+    shorten_home,
 };
 
 use super::fuzzy::fuzzy_match;
@@ -636,10 +637,6 @@ impl ResumeSelector {
         }
     }
 
-    pub fn with_mutations_enabled(self, enabled: bool) -> Self {
-        self.with_capabilities(enabled, enabled)
-    }
-
     pub fn with_capabilities(mut self, rename: bool, delete: bool) -> Self {
         self.rename_enabled = rename;
         self.delete_enabled = delete;
@@ -853,33 +850,22 @@ impl ResumeSelector {
             }
             return SelectorOutcome::Handled;
         }
-        if matches!(key.code, KeyCode::Home | KeyCode::End) && key.modifiers.is_empty() {
-            let _ = self.query.handle_key(key);
-            return SelectorOutcome::Handled;
+        match handle_filterable_list_key(key, &mut self.query, vis.len(), &mut self.selected, 10) {
+            FilterListKey::Navigated => SelectorOutcome::Handled,
+            FilterListKey::QueryChanged => {
+                self.selected = 0;
+                SelectorOutcome::Handled
+            }
+            FilterListKey::Ignored => SelectorOutcome::Ignored,
         }
-        if move_list_selection(key, vis.len(), &mut self.selected, 10) {
-            return SelectorOutcome::Handled;
-        }
-        if self.query.handle_key(key) {
-            self.selected = 0;
-            return SelectorOutcome::Handled;
-        }
-        SelectorOutcome::Ignored
     }
 
     pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<ResumeSelectorAction> {
         let vis = self.visible_indices();
+        if handle_wheel_scroll(event, &mut self.selected, vis.len().saturating_sub(1), 1) {
+            return SelectorOutcome::Handled;
+        }
         match event.kind {
-            MouseKind::WheelUp => {
-                self.selected = self.selected.saturating_sub(1);
-                SelectorOutcome::Handled
-            }
-            MouseKind::WheelDown => {
-                if !vis.is_empty() {
-                    self.selected = (self.selected + 1).min(vis.len() - 1);
-                }
-                SelectorOutcome::Handled
-            }
             MouseKind::Press if event.button == MouseButton::Left => {
                 if self.last_list_area.contains(event.x, event.y) {
                     let row = self.last_start_index + usize::from(event.y - self.last_list_area.y);

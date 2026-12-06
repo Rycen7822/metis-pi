@@ -1,4 +1,5 @@
 import { redactSearchFailure } from "./search-error-redaction.ts";
+import { firstString } from "./utils.ts";
 import { SearchHttpError } from "./search-types.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import { normalizeDomainFilters, matchesDomainFilter } from "./domain-filter-normalization.ts";
@@ -54,12 +55,6 @@ function invalidResponse(message: string): Error {
 	return new Error(`Bocha API returned invalid response: ${message}`);
 }
 
-function firstString(...values: unknown[]): string | null {
-	for (const value of values) {
-		if (typeof value === "string" && value.trim()) return value.trim();
-	}
-	return null;
-}
 
 function parseSearchResponse(value: unknown): { results: SearchResponse["results"] } {
 	if (!value || typeof value !== "object" || Array.isArray(value)) throw invalidResponse("expected an object envelope");

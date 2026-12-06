@@ -1,6 +1,5 @@
 use metis_tui_render::{
     CellBuffer, Rect, SanitizeMode, Style, Theme, ThemeToken, display_width, sanitize_untrusted,
-    truncate_to_width,
 };
 use serde::Deserialize;
 
@@ -668,7 +667,7 @@ impl CustomProvidersPanel {
         for dy in 0..vis_h {
             let Some((text, style, hit)) = lines.get(self.detail_scroll + dy) else { break };
             let ry = area.y + dy as u16;
-            buf.write_str(area.x, ry, area.right(), &truncate_to_width(text, usize::from(area.width), "…"), *style, None);
+            paint_clipped(buf, area.x, ry, area.width, text, *style);
             if let Some(fidx) = hit {
                 self.hits.push(HitTarget::new(Rect::new(area.x, ry, area.width, 1), CpHit::Field(*fidx)));
             }

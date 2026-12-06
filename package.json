@@ -44,7 +44,6 @@
     "preview": "node --experimental-strip-types scripts/preview.mjs",
     "test:pty": "node --experimental-strip-types scripts/pty-verify.mjs",
     "test:pty:metis": "node --experimental-strip-types scripts/pty-verify-metis.mjs",
-    "test:pty:strict": "node --experimental-strip-types scripts/pty-verify.mjs --strict",
     "check:execution": "node node_modules/tsc-native/bin/tsc -p config/typescript/execution.json",
     "check:condense": "node node_modules/tsc-native/bin/tsc -p config/typescript/condense.json",
     "prepare:subagents": "node --experimental-strip-types scripts/python.mjs scripts/prepare-subagents.py",
@@ -53,9 +52,7 @@
     "build:pi-sdk": "node scripts/pi-sdk.mjs package",
     "verify:pi-sdk": "node scripts/pi-sdk.mjs verify",
     "prepare:pi-sdk": "node scripts/pi-sdk.mjs prepare",
-    "build:neural-engine": "node scripts/neural-engine.mjs",
     "build:recall": "node scripts/build-session-recall.mjs",
-    "verify:neural-engine": "node scripts/neural-engine.mjs verify",
     "verify:native-assets": "node scripts/verify-native-assets.mjs",
     "build:tui-host": "node scripts/build-tui-host.mjs",
     "build:extensions": "node scripts/build-extensions.mjs",
@@ -80,15 +77,9 @@
     "web-tree-sitter": "^0.27.0",
     "@modelcontextprotocol/sdk": "1.32.1",
     "@mozilla/readability": "^0.6.0",
-    "defuddle": "0.19.3",
     "linkedom": "^0.16.0",
     "p-limit": "^6.1.0",
-    "promise.try": "^2.0.1",
-    "turndown": "^7.2.0",
-    "unpdf": "^1.6.2"
-  },
-  "optionalDependencies": {
-    "ffi-rs": "1.3.7"
+    "turndown": "^7.2.0"
   },
   "devDependencies": {
     "@earendil-works/pi-agent-core": "1.8.0",
@@ -112,7 +103,6 @@
     }
   },
   "allowScripts": {
-    "@google/genai@2.32.0": false,
     "esbuild@0.28.2": true,
     "protobufjs@7.6.6": false
   },

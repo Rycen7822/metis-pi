@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { btwTools, isBtwAccess, type BtwAccess } from "../../btw/access-policy.ts";
 import type { ActionPayload } from "../protocol-types.ts";
 import { DeltaOffsetTracker, summarizeBoundedPreview } from "../stream-helpers.ts";
-import { BridgeActionError, ManagedViewSlot, asPayloadRecord } from "./bridge-helpers.ts";
+import { BridgeActionError, ManagedViewSlot, asPayloadRecord, truncateUtf8 } from "./bridge-helpers.ts";
 import type { BridgeActionContext, MetisBridge, MetisBridgeHost } from "./types.ts";
 
 export const BTW_BRIDGE_ID = "btw";
@@ -18,11 +18,7 @@ function truncateUtf8ForView(text: string, maxBytes: number): string {
 	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
 	const suffix = "\n… (truncated)";
 	const budget = Math.max(64, maxBytes - Buffer.byteLength(suffix, "utf8"));
-	let end = Math.min(text.length, budget);
-	while (end > 0 && Buffer.byteLength(text.slice(0, end), "utf8") > budget) {
-		end = Math.max(0, end - Math.max(1, Math.floor((Buffer.byteLength(text.slice(0, end), "utf8") - budget) / 2)));
-	}
-	return `${text.slice(0, end)}${suffix}`;
+	return `${truncateUtf8(text, budget)}${suffix}`;
 }
 
 interface ClampedBtwEntry {

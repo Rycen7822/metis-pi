@@ -283,6 +283,33 @@ pub fn move_list_selection(key: KeyEvent, len: usize, selected: &mut usize, page
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterListKey {
+    Ignored,
+    Navigated,
+    QueryChanged,
+}
+
+pub fn handle_filterable_list_key(
+    key: KeyEvent,
+    query: &mut crate::input::TextField,
+    len: usize,
+    selected: &mut usize,
+    page: usize,
+) -> FilterListKey {
+    if matches!(key.code, KeyCode::Home | KeyCode::End) && key.modifiers.is_empty() {
+        let _ = query.handle_key(key);
+        return FilterListKey::Navigated;
+    }
+    if move_list_selection(key, len, selected, page) {
+        return FilterListKey::Navigated;
+    }
+    if query.handle_key(key) {
+        return FilterListKey::QueryChanged;
+    }
+    FilterListKey::Ignored
+}
+
 /// Handle `Up`/`Down`/`PageUp`/`PageDown` scroll movement clamped to `0..=max_scroll`.
 pub fn handle_scroll_key(key: KeyEvent, scroll: &mut usize, max_scroll: usize, page: usize) -> bool {
     if !key.modifiers.is_empty() {

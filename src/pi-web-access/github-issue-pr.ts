@@ -1,4 +1,5 @@
 import { errorMessage } from "./search-error-redaction.ts";
+import { isAbortError } from "./utils.ts";
 import { loadWebAccessConfig, webPreferencesPath } from "./config.ts";
 import { execFile } from "node:child_process";
 import type { ExtractedContent, ExtractOptions } from "./content.ts";
@@ -94,9 +95,6 @@ function validRepo(repo: string): boolean {
 	return /^[A-Za-z0-9._-]{1,100}$/.test(repo) && repo !== "." && repo !== "..";
 }
 
-function isAbortError(err: unknown): boolean {
-	return errorMessage(err).toLowerCase().includes("abort");
-}
 
 export function parseGitHubIssuePrUrl(url: string): GitHubIssuePrUrlInfo | null {
 	let parsed: URL;

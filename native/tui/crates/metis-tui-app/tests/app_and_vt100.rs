@@ -1627,7 +1627,7 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
     let _ = app.handle_host_envelope(WireEnvelope::control(
         None,
         Some(11),
-        Message::DecisionClosed(DecisionClosePayload {
+        Message::DecisionDismiss(DecisionClosePayload {
             request_id: "pruner-form-2".into(),
             reason: Some("cancelled".into()),
         }),

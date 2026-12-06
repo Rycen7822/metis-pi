@@ -1,12 +1,12 @@
 import { errorMessage } from "./search-error-redaction.ts";
-import { webPreferencesPath, loadWebAccessConfig, webCredentialsPath } from "./config.ts";
+import { withTimeout } from "./utils.ts";
+import { webPreferencesPath, loadWebAccessConfig } from "./config.ts";
 import { isLoopbackHostname } from "./hostname.ts";
 import { activityMonitor } from "./activity.ts";
 import { redactCredential, resolveCredential } from "./credential-source.ts";
 import type { ExtractedContent, ExtractOptions } from "./content.ts";
 import { fetchRemoteUrl, loadSsrfConfig, validateRemoteUrl, type Lookup, type SsrfConfig } from "./ssrf-protection.ts";
 
-const CONFIG_PATH = webCredentialsPath();
 const EXTRACT_TIMEOUT_MS = 60_000;
 const MARKDOWN_FILTER = "fit";
 
@@ -76,10 +76,6 @@ async function getApiToken(signal?: AbortSignal): Promise<string | null> {
 	});
 }
 
-function requestSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
-	const timeout = AbortSignal.timeout(timeoutMs);
-	return signal ? AbortSignal.any([timeout, signal]) : timeout;
-}
 
 function isAbortException(err: unknown): boolean {
 	return err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError");
@@ -116,7 +112,7 @@ export async function extractWithCrawl4ai(
 		method: "POST",
 		headers,
 		body: JSON.stringify({ url, f: MARKDOWN_FILTER }),
-		signal: requestSignal(options?.timeoutMs ?? EXTRACT_TIMEOUT_MS, signal),
+		signal: withTimeout(signal, options?.timeoutMs ?? EXTRACT_TIMEOUT_MS),
 	};
 	let seeOther = false;
 	const activityId = activityMonitor.logStart({ type: "fetch", url: requestUrl.toString() });

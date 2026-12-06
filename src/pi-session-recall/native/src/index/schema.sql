@@ -71,8 +71,7 @@ CREATE TABLE graph_parts (
     through INTEGER NOT NULL,
     nodes INTEGER NOT NULL,
     file TEXT NOT NULL UNIQUE,
-    bytes INTEGER NOT NULL,
-    sha256 BLOB NOT NULL
+    bytes INTEGER NOT NULL
 ) STRICT;
 
 CREATE TABLE graph_poll (

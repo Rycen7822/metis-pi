@@ -6,7 +6,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { checkBtwToolAccess, type BtwAccess } from "./access-policy.ts";
 
-export { btwTools, checkBtwToolAccess, isBtwAccess, isBtwToolAllowed, type BtwAccess } from "./access-policy.ts";
+export { btwTools, checkBtwToolAccess, isBtwAccess, type BtwAccess } from "./access-policy.ts";
 
 /** A dedicated native execution hook, not an instruction the model can override. */
 export async function loadBtwAccessGuard(cwd: string, getAccess: () => BtwAccess): Promise<LoadExtensionsResult> {

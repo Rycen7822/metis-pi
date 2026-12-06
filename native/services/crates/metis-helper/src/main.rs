@@ -1,5 +1,4 @@
 mod condense_blob;
-mod condense_rewrite;
 mod git_changes;
 mod git_exec;
 mod ipc;
@@ -18,7 +17,6 @@ use serde_json::{Value, json};
 
 use crate::bash_parse::BashParser;
 use crate::bpe::{BpeService, TokenCompareRequest, TokenCountRequest};
-use crate::condense_rewrite::{CondensePlanRewriteRequest, plan_rewrite};
 use crate::git_changes::{GitChangesCache, GitChangesRequest, GitChangesResult};
 use crate::git_exec::{ActiveChildren, GitExecRequest, run_git_exec};
 
@@ -392,24 +390,6 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
                     &writer,
                     &RpcResponse::ok(req.id, json!({ "kind": "error" })),
                 ) {
-                    break;
-                }
-            }
-            "condense_plan_rewrite" => {
-                let resp = match serde_json::from_value::<CondensePlanRewriteRequest>(req.payload) {
-                    Ok(params) => {
-                        let mut bpe = runtime.bpe.lock().unwrap_or_else(|e| e.into_inner());
-                        match plan_rewrite(&mut bpe, params) {
-                            Ok(result) => RpcResponse::ok(req.id, serde_json::to_value(result)?),
-                            Err(err) => RpcResponse::err(req.id, err.to_string()),
-                        }
-                    }
-                    Err(err) => RpcResponse::err(
-                        req.id,
-                        format!("invalid condense_plan_rewrite params: {err}"),
-                    ),
-                };
-                if !write_response(&writer, &resp) {
                     break;
                 }
             }

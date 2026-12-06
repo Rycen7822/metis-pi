@@ -7,15 +7,11 @@ import { fileURLToPath } from "node:url";
 import {
   MAX_REQUEST_FRAME_BYTES,
   SearchDaemonClient,
-  createDaemonFileFinderStatic,
   getSharedDaemonClient,
-  isDaemonBinaryFailed,
   resolveDaemonBinaryPath,
-  wrapSyncFinder,
 } from "../../src/neural-search/native/daemon-client.ts";
 import { loadSdk } from "../../src/neural-search/native/sdk.ts";
 import { contentPage, searchContent } from "../../src/neural-search/native/content.ts";
-import type { FileFinderApi } from "../../src/neural-search/native/binding/api.ts";
 
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 
@@ -146,77 +142,6 @@ if (located.explicit && located.path) {
   assert.ok(fs.existsSync(located.path), `METIS_SEARCH_DAEMON_BIN does not exist: ${located.path}`);
 }
 const daemonBin = located.path;
-
-test("wrapSyncFinder adapts legacy synchronous FileFinderApi to Promises", async () => {
-  let destroyed = false;
-  const sync: FileFinderApi = {
-    get isDestroyed() { return destroyed; },
-    destroy() { destroyed = true; },
-    fileSearch(query) {
-      return {
-        ok: true,
-        value: {
-          items: [{ relativePath: `${query}.ts`, gitStatus: "clean", totalFrecencyScore: 5 }],
-          totalMatched: 1, totalFiles: 1, topScore: 100,
-        },
-      };
-    },
-    mixedSearch(query) {
-      return { ok: true, value: { items: [{ type: "file", item: { relativePath: query, fileName: query } }] } };
-    },
-    grep(pattern) {
-      return {
-        ok: true,
-        value: {
-          indexVersion: 1,
-          items: [{ relativePath: "a.ts", gitStatus: "clean", totalFrecencyScore: 0, lineNumber: 1, lineContent: pattern }],
-          totalMatched: 1, totalFilesSearched: 1, totalFiles: 1, filteredFileCount: 1,
-          nextCursor: null, nativeMultilineLimited: false, nativeOutputTruncated: false,
-        },
-      };
-    },
-    multiGrep(options) { return this.grep(options.patterns[0] ?? ""); },
-    scanFiles() { return { ok: true, value: undefined }; },
-    getScanProgress() {
-      return { ok: true, value: { scannedFilesCount: 1, isScanning: false, isWatcherReady: true, isReady: true, indexVersion: 1 } };
-    },
-    async waitForScan() { return { ok: true, value: true }; },
-    healthCheck() {
-      return {
-        ok: true,
-        value: {
-          version: "0.11.0",
-          git: { available: true, repositoryFound: false, libgit2Version: "1.9.0" },
-          filePicker: { initialized: true, indexedFiles: 1 },
-          frecency: { initialized: false },
-          queryTracker: { initialized: false },
-        },
-      };
-    },
-  };
-
-  const asyncFinder = wrapSyncFinder(sync);
-  assert.equal(asyncFinder.isDestroyed, false);
-  const files = await asyncFinder.fileSearch("foo");
-  assert.equal(files.ok, true);
-  if (files.ok) assert.equal(files.value.items[0]?.relativePath, "foo.ts");
-  const mixed = await asyncFinder.mixedSearch("foo");
-  assert.equal(mixed.ok, true);
-  const grep = await asyncFinder.grep("needle");
-  assert.equal(grep.ok, true);
-  const multi = await asyncFinder.multiGrep({ patterns: ["needle"] });
-  assert.equal(multi.ok, true);
-  const scan = await asyncFinder.scanFiles();
-  assert.equal(scan.ok, true);
-  const progress = await asyncFinder.getScanProgress();
-  assert.equal(progress.ok, true);
-  const waited = await asyncFinder.waitForScan(100);
-  assert.deepEqual(waited, { ok: true, value: true });
-  const health = await asyncFinder.healthCheck();
-  assert.equal(health.ok, true);
-  asyncFinder.destroy();
-  assert.equal(asyncFinder.isDestroyed, true);
-});
 
 test("resolveDaemonBinaryPath prefers METIS_SEARCH_DAEMON_BIN and rejects missing paths", t => {
   const prev = process.env.METIS_SEARCH_DAEMON_BIN;
@@ -496,44 +421,8 @@ test("metis_search_daemon exits automatically when idle with no active handles",
   assert.equal(await waitUntil(() => client.activeProcessPid() === null, 2_000), true);
 });
 
-test("daemon client rejects >16 MiB requests locally and falls back to FFI on startup failure", async t => {
-  const dir = createTempDir(t, "metis-search-daemon-fallback-");
-  const badBin = path.join(dir, process.platform === "win32" ? "broken.exe" : "broken_daemon");
-  fs.writeFileSync(badBin, "not-a-valid-binary");
-
-  let fallbackCalls = 0;
-  const fallbackStatic = {
-    async create() {
-      fallbackCalls++;
-      return {
-        ok: true as const,
-        value: wrapSyncFinder({
-          isDestroyed: false,
-          destroy() {},
-          fileSearch: () => ({ ok: true, value: { items: [], totalMatched: 0, totalFiles: 0, topScore: 0 } }),
-          mixedSearch: () => ({ ok: true, value: { items: [] } }),
-          grep: () => ({ ok: false, error: "unused" }),
-          multiGrep: () => ({ ok: false, error: "unused" }),
-          scanFiles: () => ({ ok: true, value: undefined }),
-          getScanProgress: () => ({
-            ok: true,
-            value: { scannedFilesCount: 0, isScanning: false, isWatcherReady: true, isReady: true, indexVersion: 1 },
-          }),
-          waitForScan: async () => ({ ok: true, value: true }),
-          healthCheck: () => ({ ok: false, error: "unused" }),
-        }),
-      };
-    },
-  };
-
-  const finderStatic = createDaemonFileFinderStatic(badBin, async () => fallbackStatic);
-  const first = await finderStatic.create({ basePath: dir });
-  assert.equal(first.ok, true);
-  assert.equal(isDaemonBinaryFailed(badBin), true);
-  const second = await finderStatic.create({ basePath: dir });
-  assert.equal(second.ok, true);
-  assert.equal(fallbackCalls, 2);
-
+test("daemon client rejects >16 MiB requests locally and handles lone surrogates", async t => {
+  const dir = createTempDir(t, "metis-search-daemon-limits-");
   if (daemonBin) {
     const client = new SearchDaemonClient(daemonBin, { idleTimeoutMs: 5_000 });
     beforeTempDirCleanup(t, async () => { await client.shutdown(); });

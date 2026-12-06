@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use sha2::{Digest, Sha256};
 
 /// Hard per-write byte cap for Windows ConPTY hosts, which lose viewport tracking on larger writes.
 pub const MAX_CONPTY_WRITE_CHUNK_BYTES: usize = 16_384;
@@ -18,8 +17,6 @@ pub const ENABLE_AUTOWRAP: &str = "\x1b[?7h";
 pub const HIDE_CURSOR: &str = "\x1b[?25l";
 pub const SHOW_CURSOR: &str = "\x1b[?25h";
 pub const CLEAR_SCREEN_HOME: &str = "\x1b[2J\x1b[H";
-pub const CLEAR_LINE: &str = "\x1b[K";
-pub const CLEAR_FROM_CURSOR: &str = "\x1b[J";
 
 pub const ENABLE_BRACKETED_PASTE: &str = "\x1b[?2004h";
 pub const DISABLE_BRACKETED_PASTE: &str = "\x1b[?2004l";
@@ -35,8 +32,6 @@ pub const PROGRAM_STATUS_QUERY: &str = "\x1b]7501;?\x1b\\";
 pub const PROGRAM_RESUME_TOKEN_ENV: &str = "OSC7577_TOKEN";
 
 const MAX_PROGRAM_STATUS_MESSAGE_BYTES: usize = 2048;
-const MAX_PROGRAM_RESUME_SEQUENCE_BYTES: usize = 2048;
-const MAX_PROGRAM_RESUME_ARGV_ELEMENTS: usize = 64;
 const TMUX_SYNC_RENEWAL_INTERVAL: Duration = Duration::from_millis(200);
 
 pub trait EnvLookup {
@@ -321,10 +316,6 @@ impl ProgramResumeToken {
     pub fn new(token: String) -> Option<Self> {
         if token.is_empty() { None } else { Some(Self(token)) }
     }
-
-    pub(crate) fn as_str(&self) -> &str {
-        &self.0
-    }
 }
 
 impl fmt::Debug for ProgramResumeToken {
@@ -345,97 +336,6 @@ pub unsafe fn take_program_resume_token_from_process_env() -> Option<ProgramResu
         std::env::remove_var(PROGRAM_RESUME_TOKEN_ENV);
     }
     token.and_then(ProgramResumeToken::new)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProgramResumeCommand {
-    pub argv: Vec<String>,
-    pub cwd: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ProgramResumeSender {
-    pub token: ProgramResumeToken,
-    pub pid: u32,
-    pub time_secs: u64,
-}
-
-fn has_control_character(text: &str) -> bool {
-    text.chars().any(|c| {
-        let code = c as u32;
-        code <= 0x1F || (0x7F..=0x9F).contains(&code)
-    })
-}
-
-fn is_absolute_resume_path(path: &str) -> bool {
-    if path.starts_with('/') || path.starts_with("\\\\") {
-        return true;
-    }
-    let bytes = path.as_bytes();
-    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/')
-}
-
-fn is_reportable_resume_command(cmd: &ProgramResumeCommand) -> bool {
-    let Some(program) = cmd.argv.first() else {
-        return false;
-    };
-    if cmd.argv.len() > MAX_PROGRAM_RESUME_ARGV_ELEMENTS {
-        return false;
-    }
-    let is_bare_name =
-        !program.is_empty() && !program.starts_with('-') && !program.contains('/') && !program.contains('\\');
-    if !is_bare_name && !is_absolute_resume_path(program) {
-        return false;
-    }
-    if let Some(cwd) = cmd.cwd.as_deref()
-        && (!is_absolute_resume_path(cwd) || has_control_character(cwd))
-    {
-        return false;
-    }
-    cmd.argv.iter().all(|arg| !has_control_character(arg))
-}
-
-fn format_program_resume_report(pairs: &[String], sender: &ProgramResumeSender) -> String {
-    let mut parts = Vec::with_capacity(2 + pairs.len());
-    parts.push(format!("pid={}", sender.pid));
-    parts.push(format!("time={}", sender.time_secs));
-    parts.extend(pairs.iter().cloned());
-    let body = parts.join(":");
-    // Spec uses plain SHA-256 of `"{body}:{token}"` so shell scripts can compute it with sha256sum.
-    let mut hasher = Sha256::new();
-    hasher.update(body.as_bytes());
-    hasher.update(b":");
-    hasher.update(sender.token.as_str().as_bytes());
-    let digest = hasher.finalize();
-    let mut mac = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut mac, "{byte:02x}");
-    }
-    format!("\x1b]7577;{body}:mac={mac}\x1b\\")
-}
-
-/// Encode an OSC 7577 program resume report. Returns `None` if the command violates protocol limits.
-pub fn format_program_resume(cmd: &ProgramResumeCommand, sender: &ProgramResumeSender) -> Option<String> {
-    if !is_reportable_resume_command(cmd) {
-        return None;
-    }
-    let encoded_argv = cmd
-        .argv
-        .iter()
-        .map(|arg| BASE64_STD.encode(arg.as_bytes()))
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut pairs = vec![format!("argv={encoded_argv}")];
-    if let Some(cwd) = cmd.cwd.as_deref() {
-        pairs.push(format!("cwd={}", BASE64_STD.encode(cwd.as_bytes())));
-    }
-    let seq = format_program_resume_report(&pairs, sender);
-    (seq.len() <= MAX_PROGRAM_RESUME_SEQUENCE_BYTES).then_some(seq)
-}
-
-pub fn format_program_resume_clear(sender: &ProgramResumeSender) -> String {
-    format_program_resume_report(&["clear=1".to_string()], sender)
 }
 
 /// Choose the safe cut point in `data` (strictly `<= max_bytes`) preferring row boundaries (`\n` or

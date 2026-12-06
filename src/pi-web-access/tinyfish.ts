@@ -1,6 +1,6 @@
 import { errorMessage } from "./search-error-redaction.ts";
 import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { fetchWithCredentialRedirects } from "./utils.ts";
+import { fetchWithCredentialRedirects, withTimeout } from "./utils.ts";
 import { activityMonitor } from "./activity.ts";
 import { normalizeDomainFilters, matchesDomainFilter } from "./domain-filter-normalization.ts";
 import type { ExtractedContent, ExtractOptions } from "./content.ts";
@@ -67,10 +67,6 @@ function loadConfig(): WebSearchConfig {
 	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
 }
 
-export function clearTinyFishConfigCache(): void {
-	cachedConfig = null;
-}
-
 async function getApiKey(signal?: AbortSignal): Promise<string> {
 	const key = await resolveCredential({
 		provider: "TinyFish",
@@ -97,10 +93,6 @@ export function isTinyFishAvailable(): boolean {
 	});
 }
 
-function requestSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
-	const timeout = AbortSignal.timeout(timeoutMs);
-	return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 
 function recencyMinutes(filter: SearchOptions["recencyFilter"]): number | undefined {
 	if (!filter) return undefined;
@@ -141,7 +133,7 @@ async function tinyFishJsonRequest<T>(
 				...(init.body ? { "Content-Type": "application/json" } : {}),
 				...init.headers,
 			},
-			signal: requestSignal(signal, timeoutMs),
+			signal: withTimeout(signal, timeoutMs),
 		}, ["X-API-Key", "Authorization", "Cookie"]);
 	} catch (err) {
 		const message = errorMessage(err);

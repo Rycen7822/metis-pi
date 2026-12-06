@@ -1,4 +1,5 @@
 import { readFile, unlink } from "node:fs/promises";
+import { isAbortError } from "./utils.ts";
 import { errorMessage } from "./search-error-redaction.ts";
 import { extractHeadingTitle, type ExtractedContent, type ExtractOptions, type RegisteredToolNames } from "./content.ts";
 import {
@@ -88,9 +89,6 @@ function isConfigParseError(err: unknown): boolean {
 	return errorMessage(err).startsWith("Failed to parse ");
 }
 
-function isAbortError(err: unknown): boolean {
-	return errorMessage(err).toLowerCase().includes("abort");
-}
 
 function isAbortException(err: unknown): boolean {
 	return err instanceof DOMException && (err.name === "AbortError" || err.name === "TimeoutError");

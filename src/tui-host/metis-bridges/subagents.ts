@@ -7,7 +7,7 @@ import {
 	type WidgetAgent,
 } from "../../subagents/host/agent-summary.ts";
 import type { ActionPayload } from "../protocol-types.ts";
-import { BridgeActionError, ManagedViewSlot, asPayloadRecord } from "./bridge-helpers.ts";
+import { BridgeActionError, ManagedViewSlot, asPayloadRecord, truncateUtf8 } from "./bridge-helpers.ts";
 import type { BridgeActionContext, MetisBridge, MetisBridgeHost } from "./types.ts";
 
 export const SUBAGENTS_BRIDGE_ID = "subagents";
@@ -18,19 +18,6 @@ export const SUBAGENTS_RECOVERY_STATUS_KEY = "metis-subagent-recovery";
 const MAX_STREAMED_VIEW_ENTRIES = 200;
 const MAX_STREAMED_VIEW_BYTES = 64 * 1024;
 const MAX_SINGLE_ENTRY_BYTES = 12 * 1024;
-
-function truncateUtf8(text: string, maxBytes: number): string {
-	if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
-	let lo = 0;
-	let hi = text.length;
-	while (lo < hi) {
-		const mid = (lo + hi + 1) >> 1;
-		if (Buffer.byteLength(text.slice(0, mid), "utf8") <= maxBytes) lo = mid;
-		else hi = mid - 1;
-	}
-	if (lo > 0 && text.charCodeAt(lo - 1) >= 0xd800 && text.charCodeAt(lo - 1) <= 0xdbff) lo -= 1;
-	return text.slice(0, lo);
-}
 
 function summarizeMessageBody(msg: Record<string, unknown>): string {
 	const parts: string[] = [];

@@ -2,8 +2,8 @@ use metis_tui_render::{CellBuffer, Rect, Theme, ThemeToken};
 
 use crate::input::{KeyCode, KeyEvent, TextField};
 use crate::ui::{
-    SelectorOutcome, centered_rect, draw_panel_box, format_pct, format_tokens_compact,
-    move_list_selection, paint_clipped,
+    FilterListKey, SelectorOutcome, centered_rect, draw_panel_box, format_pct,
+    format_tokens_compact, handle_filterable_list_key, move_list_selection, paint_clipped,
 };
 
 use super::fuzzy::fuzzy_filter_indices_into;
@@ -62,23 +62,19 @@ impl HotkeysModal {
             }
             return SelectorOutcome::Closed;
         }
-        if matches!(key.code, KeyCode::Home | KeyCode::End) && key.modifiers.is_empty() {
-            let _ = self.query.handle_key(key);
-            return SelectorOutcome::Handled;
-        }
         let len = if self.query.text().trim().is_empty() {
             self.entries.len()
         } else {
             self.filtered().len()
         };
-        if move_list_selection(key, len, &mut self.scroll, 8) {
-            return SelectorOutcome::Handled;
+        match handle_filterable_list_key(key, &mut self.query, len, &mut self.scroll, 8) {
+            FilterListKey::Navigated => SelectorOutcome::Handled,
+            FilterListKey::QueryChanged => {
+                self.scroll = 0;
+                SelectorOutcome::Handled
+            }
+            FilterListKey::Ignored => SelectorOutcome::Ignored,
         }
-        if self.query.handle_key(key) {
-            self.scroll = 0;
-            return SelectorOutcome::Handled;
-        }
-        SelectorOutcome::Ignored
     }
 
     pub fn render(&self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {

@@ -1,6 +1,6 @@
 import { errorMessage } from "./search-error-redaction.ts";
 import { loadWebAccessConfig, webCredentialsPath } from "./config.ts";
-import { fetchWithCredentialRedirects } from "./utils.ts";
+import { fetchWithCredentialRedirects, withTimeout } from "./utils.ts";
 import { activityMonitor } from "./activity.ts";
 import { normalizeDomainFilters } from "./domain-filter-normalization.ts";
 import type { ExtractedContent, ExtractOptions } from "./content.ts";
@@ -56,10 +56,6 @@ let cachedConfig: WebSearchConfig | null = null;
 
 function loadConfig(): WebSearchConfig {
 	return cachedConfig ??= loadWebAccessConfig() as WebSearchConfig;
-}
-
-export function clearParallelConfigCache(): void {
-	cachedConfig = null;
 }
 
 function normalizeApiKey(value: unknown): string | null {
@@ -125,10 +121,6 @@ export function isParallelAvailable(): boolean {
 	return hasParallelApiKey();
 }
 
-function requestSignal(signal?: AbortSignal): AbortSignal {
-	const timeout = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
-	return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 
 function activityContext(
 	url: string,
@@ -296,7 +288,7 @@ async function parallelFetch(
 				"Content-Type": "application/json",
 			},
 			body: JSON.stringify(body),
-			signal: requestSignal(signal),
+			signal: withTimeout(signal, SEARCH_TIMEOUT_MS),
 		}, ["x-api-key"]);
 	} catch (err) {
 		const message = errorMessage(err);

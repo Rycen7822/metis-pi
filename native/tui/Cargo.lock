@@ -324,7 +324,6 @@ dependencies = [
  "metis-tui-tty",
  "metis-tui-visual",
  "metis-tui-widgets",
- "serde",
  "serde_json",
  "tokio",
  "unicode-segmentation",
@@ -344,7 +343,6 @@ name = "metis-tui-render"
 version = "0.1.0"
 dependencies = [
  "pulldown-cmark",
- "serde",
  "serde_json",
  "similar",
  "syntect",
@@ -360,7 +358,6 @@ dependencies = [
  "base64 0.22.1",
  "libc",
  "memchr",
- "sha2",
  "vt100",
 ]
 

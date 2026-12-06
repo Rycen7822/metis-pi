@@ -3,9 +3,8 @@ import assert from "node:assert/strict";
 import { appendFileSync } from "node:fs";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { ToolCallIndexer } from "../../src/condense/indexer.ts";
-import { planCondenseRewrite } from "../../src/condense/native-engine.ts";
 import { projectionFingerprint } from "../../src/condense/token-estimator.ts";
-import { NativeHelperClient, resolveCondenseBinary, resolveServeIpcBinary } from "../../src/native-helper/client.ts";
+import { NativeHelperClient, resolveCondenseBinary } from "../../src/native-helper/client.ts";
 import { record, directoryRows } from "../helpers/condense-query.mjs";
 import { temporaryDirectory } from "../helpers/temp-dir.mjs";
 
@@ -149,32 +148,3 @@ test("the native RPC opens with an acknowledgment and serves exact bounded direc
   assert.equal(missing.missing, true);
   await assert.rejects(window(0, 128), /not been verified/);
 });
-
-test(
-  "condense_plan_rewrite evaluates in-place o200k BPE token delta and payback economics",
-  { skip: !resolveServeIpcBinary() },
-  async () => {
-    const big = "Repeated verbose build log line with diagnostic symbols and paths. ".repeat(400);
-    const small = "[Captured exec_command output retained, ref `t1`.]";
-    const plans = await planCondenseRewrite({
-      candidates: [
-        { id: "big-win", beforeTexts: [big], afterTexts: [small], piBefore: 5000, piAfter: 20 },
-        { id: "tiny-noop", beforeTexts: ["hello"], afterTexts: ["hello"], piBefore: 10, piAfter: 10 },
-      ],
-      currentTokens: 80_000,
-      prefixTokens: 60_000,
-      prices: { input: 3.0, cacheRead: 0.3, cacheWrite: 3.75 },
-      forecastRequests: 8,
-      minGainTokens: 500,
-      minGainFraction: 0.01,
-    });
-    assert.ok(plans && plans.length === 2);
-    assert.equal(plans[0]!.id, "big-win");
-    assert.ok(plans[0]!.proxyBefore > 2_000);
-    assert.ok(plans[0]!.proxyAfter < 50);
-    assert.ok(plans[0]!.proxyDelta > 2_000);
-    assert.equal(plans[1]!.id, "tiny-noop");
-    assert.equal(plans[1]!.proxyDelta, 0);
-    assert.equal(plans[1]!.admitted, false);
-  },
-);

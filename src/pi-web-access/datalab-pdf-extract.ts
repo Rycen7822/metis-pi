@@ -1,4 +1,5 @@
 import { loadWebAccessConfig } from "./config.ts";
+import { withTimeout } from "./utils.ts";
 import { webFetch as fetch } from "./proxy-transport.ts";
 import {
 	hasCredentialSource,
@@ -434,13 +435,6 @@ function remaining(deadline: number): number {
 	return Math.max(1, deadline - Date.now());
 }
 
-function withTimeout(
-	signal: AbortSignal | undefined,
-	timeoutMs: number,
-): AbortSignal {
-	const timeout = AbortSignal.timeout(timeoutMs);
-	return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 	return new Promise((resolve, reject) => {

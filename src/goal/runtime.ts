@@ -2391,5 +2391,3 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
     });
   };
 }
-
-export default createGoalExtension();

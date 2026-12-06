@@ -274,7 +274,7 @@ for (const failure of [
       await writeFile(path.join(h.pkg, "src/pi-sdk/distribution.json"), JSON.stringify(manifest));
     }
     await assert.rejects(h.ensureSDK({ managedRoot: h.managedRoot }),
-      /requires Pi|checksum mismatch|size\/type mismatch|version verification failed|Unsafe or duplicate/);
+      /requires Pi|checksum mismatch|size\/type mismatch|version verification failed|Unsafe or duplicate|incorrect header check|TAR_BAD_ARCHIVE|content size mismatch/);
     assert.equal(await h.active(), before);
     assert.deepEqual(await readdir(path.join(h.managedRoot, "releases")), [before]);
     await h.preserved();

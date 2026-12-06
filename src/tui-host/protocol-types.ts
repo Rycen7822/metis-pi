@@ -19,7 +19,6 @@ export const KNOWN_BOOT_DECISION_KINDS = [
 	"trust",
 	"resume",
 	"missing_cwd",
-	"first_time",
 	"cross_project_session",
 ] as const;
 export type BootDecisionKind = (typeof KNOWN_BOOT_DECISION_KINDS)[number] | (string & {});
@@ -75,24 +74,16 @@ export const KNOWN_INVALIDATION_REASONS = [
 	"compaction",
 	"context_edit",
 	"branch_switch",
-	"session_switch",
 	"reload",
 	"file_rewrite",
 ] as const;
 export type InvalidationReason = (typeof KNOWN_INVALIDATION_REASONS)[number] | (string & {});
 
-export const KNOWN_RESET_REASONS = [
-	"slow_consumer",
-	"snapshot_stale",
-	"lane_overflow",
-	"protocol_desync",
-] as const;
+export const KNOWN_RESET_REASONS = ["slow_consumer"] as const;
 export type ResetReason = (typeof KNOWN_RESET_REASONS)[number] | (string & {});
 
 export const BINARY_BLOB_KIND = {
 	IMAGE: 1,
-	BODY_CHUNK: 2,
-	ATTACHMENT: 3,
 	BLOCK_DELTA: 4,
 } as const;
 export type BinaryBlobKindByte = number;
@@ -688,9 +679,7 @@ export interface PayloadByType {
 	"body.part.result": BodyPartResultPayload;
 	"tree.children": TreeChildrenRequestPayload;
 	"tree.children.result": TreeChildrenResultPayload;
-	"session.search": SessionOpPayload;
 	"session.list": SessionOpPayload;
-	"session.search_list": SessionOpPayload;
 	"session.rename": SessionOpPayload;
 	"session.delete": SessionOpPayload;
 	"session.new": SessionOpPayload;
@@ -698,7 +687,6 @@ export interface PayloadByType {
 	"session.fork": SessionOpPayload;
 	"session.clone": SessionOpPayload;
 	"session.navigate_tree": SessionOpPayload;
-	"session.abort_branch_summary": SessionOpPayload;
 	"session.set_label": SessionOpPayload;
 	"session.import_jsonl": SessionOpPayload;
 	"session.export_html": SessionOpPayload;
@@ -739,7 +727,6 @@ export interface PayloadByType {
 	"settings.update": SettingsUpdatePayload;
 	"trust.get": TrustGetPayload;
 	"trust.set": TrustSetPayload;
-	"commands.list": SessionOpPayload;
 	"completion.query": CompletionQueryPayload;
 	"completion.result": CompletionResultPayload;
 	"shortcuts.list": SessionOpPayload;
@@ -750,7 +737,6 @@ export interface PayloadByType {
 	"decision.open": DecisionOpenPayload;
 	"decision.reply": DecisionReplyPayload;
 	"decision.dismiss": DecisionClosePayload;
-	"decision.closed": DecisionClosePayload;
 	"view.open": ViewOpenPayload;
 	"view.state_patch": ViewStatePatchPayload;
 	"view.close": ViewClosePayload;
@@ -793,9 +779,7 @@ export const KNOWN_MESSAGE_TYPES: readonly KnownMessageType[] = [
 	"body.part.result",
 	"tree.children",
 	"tree.children.result",
-	"session.search",
 	"session.list",
-	"session.search_list",
 	"session.rename",
 	"session.delete",
 	"session.new",
@@ -803,7 +787,6 @@ export const KNOWN_MESSAGE_TYPES: readonly KnownMessageType[] = [
 	"session.fork",
 	"session.clone",
 	"session.navigate_tree",
-	"session.abort_branch_summary",
 	"session.set_label",
 	"session.import_jsonl",
 	"session.export_html",
@@ -844,7 +827,6 @@ export const KNOWN_MESSAGE_TYPES: readonly KnownMessageType[] = [
 	"settings.update",
 	"trust.get",
 	"trust.set",
-	"commands.list",
 	"completion.query",
 	"completion.result",
 	"shortcuts.list",
@@ -855,7 +837,6 @@ export const KNOWN_MESSAGE_TYPES: readonly KnownMessageType[] = [
 	"decision.open",
 	"decision.reply",
 	"decision.dismiss",
-	"decision.closed",
 	"view.open",
 	"view.state_patch",
 	"view.close",

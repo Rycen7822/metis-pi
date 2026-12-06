@@ -415,10 +415,6 @@ impl BackendSupervisor {
         self.child.id()
     }
 
-    pub fn try_wait_exit(&mut self) -> Option<Option<i32>> {
-        self.child.try_wait().ok().flatten().map(|s| s.code())
-    }
-
     pub async fn graceful_shutdown(
         &mut self,
         ipc: Option<&IpcClient>,

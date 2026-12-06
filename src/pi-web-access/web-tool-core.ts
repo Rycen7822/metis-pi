@@ -1,4 +1,5 @@
 import { loadWebAccessConfig, webPreferencesPath } from "./config.ts";
+import { isAbortError } from "./utils.ts";
 import { runWithProxy } from "./proxy-transport.ts";
 // Host-neutral execution core for web_search (non-curator path), fetch_content,
 // get_search_content, and source_check. The Pi extension (index.ts) and the MCP
@@ -272,9 +273,6 @@ export function withRegisteredFetchOptions(
 	};
 }
 
-function isAbortError(err: unknown): boolean {
-	return (err instanceof Error ? err.message : String(err)).toLowerCase().includes("abort");
-}
 
 const DEFAULT_MAX_INLINE_CONTENT_CHARS = 30_000;
 const MIN_INLINE_CONTENT_CHARS = 1_000;

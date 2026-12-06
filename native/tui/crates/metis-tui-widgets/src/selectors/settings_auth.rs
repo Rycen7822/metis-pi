@@ -3,8 +3,8 @@ use serde_json::{Value, json};
 
 use crate::input::{KeyCode, KeyEvent, TextField};
 use crate::ui::{
-    SelectorOutcome, centered_rect, draw_panel_box, move_list_selection, paint_clipped,
-    paint_selectable_row, scroll_window,
+    FilterListKey, SelectorOutcome, centered_rect, draw_panel_box, handle_filterable_list_key,
+    move_list_selection, paint_clipped, paint_selectable_row, scroll_window,
 };
 
 use super::fuzzy::fuzzy_filter_indices_into;
@@ -157,18 +157,14 @@ impl SettingsSelector {
                 return SelectorOutcome::Handled;
             }
         }
-        if matches!(key.code, KeyCode::Home | KeyCode::End) && key.modifiers.is_empty() {
-            let _ = self.query.handle_key(key);
-            return SelectorOutcome::Handled;
+        match handle_filterable_list_key(key, &mut self.query, filtered.len(), &mut self.selected, 8) {
+            FilterListKey::Navigated => SelectorOutcome::Handled,
+            FilterListKey::QueryChanged => {
+                self.selected = 0;
+                SelectorOutcome::Handled
+            }
+            FilterListKey::Ignored => SelectorOutcome::Ignored,
         }
-        if move_list_selection(key, filtered.len(), &mut self.selected, 8) {
-            return SelectorOutcome::Handled;
-        }
-        if self.query.handle_key(key) {
-            self.selected = 0;
-            return SelectorOutcome::Handled;
-        }
-        SelectorOutcome::Ignored
     }
 
     fn cycle_item(&mut self, item_idx: usize, dir: i64) -> SelectorOutcome<SettingsAction> {

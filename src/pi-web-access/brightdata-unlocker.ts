@@ -1,4 +1,5 @@
 import { errorMessage } from "./search-error-redaction.ts";
+import { isAbortError, withTimeout } from "./utils.ts";
 import { webPreferencesPath, loadWebAccessConfig, webCredentialsPath } from "./config.ts";
 import { activityMonitor } from "./activity.ts";
 import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
@@ -28,10 +29,6 @@ let cachedConfig: BrightDataConfig | null = null;
 
 function loadConfig(): BrightDataConfig {
 	return cachedConfig ??= loadWebAccessConfig() as BrightDataConfig;
-}
-
-export function clearBrightDataUnlockerConfigCache(): void {
-	cachedConfig = null;
 }
 
 function normalizeZone(value: unknown): string | null {
@@ -101,14 +98,6 @@ async function getApiKey(signal?: AbortSignal): Promise<string> {
 	return apiKey;
 }
 
-function requestSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
-	const timeout = AbortSignal.timeout(timeoutMs);
-	return signal ? AbortSignal.any([timeout, signal]) : timeout;
-}
-
-function isAbortError(err: unknown): boolean {
-	return errorMessage(err).toLowerCase().includes("abort");
-}
 
 function ssrfOptions(options?: BrightDataExtractOptions): { lookup?: Lookup; allowRanges: string[]; trustEnvProxy: boolean } {
 	return {
@@ -163,7 +152,7 @@ async function brightDataRequest(
 			method: "POST",
 			headers,
 			body: JSON.stringify(unlockerBody(url, zone)),
-			signal: requestSignal(options?.timeoutMs ?? EXTRACT_TIMEOUT_MS, signal),
+			signal: withTimeout(signal, options?.timeoutMs ?? EXTRACT_TIMEOUT_MS),
 		}, options);
 		if (!response.ok) {
 			const errorText = await response.text().catch(() => "");

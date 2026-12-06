@@ -5,7 +5,6 @@ pub const PROTOCOL_MAJOR: u16 = 1;
 pub const PROTOCOL_MINOR: u16 = 0;
 
 pub const DEFAULT_MAX_JSON_LINE_BYTES: usize = 1024 * 1024;
-pub const HARD_MAX_JSON_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_BINARY_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_PAGE_ITEMS: u32 = 64;
 pub const DEFAULT_MAX_PAGE_BYTES: u32 = 128 * 1024;
@@ -62,7 +61,6 @@ open_string_enum!(BootDecisionKind {
     Trust => "trust",
     Resume => "resume",
     MissingCwd => "missing_cwd",
-    FirstTime => "first_time",
     CrossProjectSession => "cross_project_session",
 });
 
@@ -160,23 +158,17 @@ open_string_enum!(InvalidationReason {
     Compaction => "compaction",
     ContextEdit => "context_edit",
     BranchSwitch => "branch_switch",
-    SessionSwitch => "session_switch",
     Reload => "reload",
     FileRewrite => "file_rewrite",
 });
 
 open_string_enum!(ResetReason {
     SlowConsumer => "slow_consumer",
-    SnapshotStale => "snapshot_stale",
-    LaneOverflow => "lane_overflow",
-    ProtocolDesync => "protocol_desync",
 });
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinaryBlobKind {
     Image,
-    BodyChunk,
-    Attachment,
     BlockDelta,
     Unknown(u8),
 }
@@ -185,8 +177,6 @@ impl BinaryBlobKind {
     pub fn to_byte(self) -> u8 {
         match self {
             Self::Image => 1,
-            Self::BodyChunk => 2,
-            Self::Attachment => 3,
             Self::BlockDelta => 4,
             Self::Unknown(b) => b,
         }
@@ -195,8 +185,6 @@ impl BinaryBlobKind {
     pub fn from_byte(byte: u8) -> Self {
         match byte {
             1 => Self::Image,
-            2 => Self::BodyChunk,
-            3 => Self::Attachment,
             4 => Self::BlockDelta,
             other => Self::Unknown(other),
         }

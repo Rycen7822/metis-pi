@@ -37,15 +37,12 @@ pub struct ContextLegendRow {
     pub tokens: u64,
     pub tokens_label: String,
     pub pct_label: String,
-    pub color_key: String,
     pub selectable: bool,
-    pub entry_count: usize,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ContextUsageBlock {
-    pub index: usize,
     pub header: String,
     pub tokens_label: String,
     pub lines: Vec<String>,
@@ -74,10 +71,8 @@ pub struct ContextUsagePayload {
     pub block_tokens_label: String,
     pub cells: Vec<ContextMapCell>,
     pub legend: Vec<ContextLegendRow>,
-    pub category_id: String,
     pub category_label: String,
     pub blocks: Vec<ContextUsageBlock>,
-    pub selected_block: usize,
     pub preview_title: String,
     pub preview_lines: Vec<ContextPreviewLine>,
     pub search_query: String,
@@ -89,7 +84,6 @@ pub struct ContextUsagePayload {
 #[serde(default, rename_all = "camelCase")]
 pub struct ContextInjectionRow {
     pub id: String,
-    pub group_id: String,
     pub depth: u8,
     pub is_last: bool,
     pub label: String,

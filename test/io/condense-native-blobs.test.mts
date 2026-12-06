@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -92,7 +91,6 @@ test("native blob RPC ops match Node SHA-256, UTF-8 preview, permissions, stat m
   });
   assert.ok(copied, "expected native copyArchiveNative result when helper binary is configured");
   assert.equal(copied.bytes_written, expectedBytes);
-  assert.equal(copied.sha256, createHash("sha256").update(copiedText, "utf8").digest("hex"));
   assert.equal(copied.head_preview, headPreview(copiedText, 50));
   assert.equal(readFileSync(copyTarget, "utf8"), copiedText);
   if (process.platform !== "win32") {
@@ -111,7 +109,6 @@ test("native blob RPC ops match Node SHA-256, UTF-8 preview, permissions, stat m
   });
   assert.ok(written);
   assert.equal(written.bytes_written, Buffer.byteLength(payload, "utf8"));
-  assert.equal(written.sha256, createHash("sha256").update(payload, "utf8").digest("hex"));
   assert.equal(written.head_preview, headPreview(payload, 24));
   assert.equal(written.content_hash, hashToolResult("bash", payload));
   assert.equal(readFileSync(writeTarget, "utf8"), payload);

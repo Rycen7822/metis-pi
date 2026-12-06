@@ -1,5 +1,6 @@
 import { errorMessage } from "./search-error-redaction.ts";
-import { webPreferencesPath, loadWebAccessConfig, webCredentialsPath } from "./config.ts";
+import { firstString, isAbortError, withTimeout } from "./utils.ts";
+import { webPreferencesPath, loadWebAccessConfig } from "./config.ts";
 import { isLoopbackHostname } from "./hostname.ts";
 import { activityMonitor } from "./activity.ts";
 import { normalizeDomainFilters, matchesDomainFilter, type DomainFilters } from "./domain-filter-normalization.ts";
@@ -10,7 +11,6 @@ import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
 import { loadSsrfConfig, validateRemoteUrl, fetchRemoteUrl, type Lookup } from "./ssrf-protection.ts";
 
-const CONFIG_PATH = webCredentialsPath();
 const DEFAULT_API_VERSION = "v2";
 const EXTRACT_TIMEOUT_MS = 60_000;
 const SEARCH_TIMEOUT_MS = 60_000;
@@ -68,10 +68,6 @@ let cachedConfig: FirecrawlConfig | null = null;
 
 function loadConfig(): FirecrawlConfig {
 	return cachedConfig ??= loadWebAccessConfig() as FirecrawlConfig;
-}
-
-export function clearFirecrawlConfigCache(): void {
-	cachedConfig = null;
 }
 
 function normalizeBaseUrl(value: unknown): string | null {
@@ -170,14 +166,6 @@ async function getApiKey(signal?: AbortSignal): Promise<string | null> {
 	});
 }
 
-function requestSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
-	const timeout = AbortSignal.timeout(timeoutMs);
-	return signal ? AbortSignal.any([timeout, signal]) : timeout;
-}
-
-function isAbortError(err: unknown): boolean {
-	return errorMessage(err).toLowerCase().includes("abort");
-}
 
 function ssrfOptions(options?: FirecrawlExtractOptions | FirecrawlSearchOptions): { lookup?: Lookup; allowRanges: string[]; trustEnvProxy: boolean } {
 	const config = loadSsrfConfig();
@@ -250,12 +238,6 @@ function searchBody(query: string, options: FirecrawlSearchOptions, numResults: 
 	};
 }
 
-function firstString(...values: unknown[]): string | null {
-	for (const value of values) {
-		if (typeof value === "string" && value.trim()) return value.trim();
-	}
-	return null;
-}
 
 function mapSearchResults(data: unknown, numResults: number, filters: DomainFilters, includeContent?: boolean): {
 	results: SearchResponse["results"];
@@ -306,7 +288,7 @@ async function firecrawlFetch(
 			method: "POST",
 			headers,
 			body: JSON.stringify(body),
-			signal: requestSignal(options?.timeoutMs ?? EXTRACT_TIMEOUT_MS, signal),
+			signal: withTimeout(signal, options?.timeoutMs ?? EXTRACT_TIMEOUT_MS),
 		}, options);
 		if (!response.ok) {
 			const text = await response.text().catch(() => "");

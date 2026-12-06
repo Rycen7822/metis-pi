@@ -33,7 +33,7 @@ pub use metis_panels::{
 pub use native_services::{
     FileAutocompleteResult, SearchDaemonClient, SearchFileCandidate, ServeGitChangeStat,
     ServeGitChangesPayload, ServeIpcClient, ServiceOutcome, WakeCallback, binary_version_tag,
-    fetch_git_changes_once, find_git_root_and_branch, is_local_named_pipe,
+    find_git_root_and_branch, is_local_named_pipe,
     shared_search_daemon_endpoint, shared_search_daemon_endpoint_for, shared_serve_ipc_endpoint,
     shared_serve_ipc_endpoint_for,
 };

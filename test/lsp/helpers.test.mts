@@ -6,12 +6,12 @@ import path from "node:path";
 import os from "node:os";
 import { loadRuntime } from "../../src/pi-lsp/adapters.ts";
 import { commandExists, commandPathValue, mergeEnvironment, resolveCommandPath, resolveSpawnCommand } from "../../src/pi-lsp/command.ts";
-import { collectSupportedFiles, directoryUri, resolveSupportedFile } from "../../src/pi-lsp/files.ts";
-import { selectDiagnosticRoutes, selectFixRoute } from "../../src/pi-lsp/routes.ts";
+import { collectSupportedFilesAsync, directoryUri, resolveSupportedFileAsync } from "../../src/pi-lsp/files.ts";
+import { selectDiagnosticRoutesAsync, selectFixRoute } from "../../src/pi-lsp/routes.ts";
 import { applyTextEdits, collectWorkspaceEdits, hasOverlappingTextEdits, positionAt } from "../../src/pi-lsp/text-edits.ts";
 import type { LspServerAdapter } from "../../src/pi-lsp/types.ts";
 
-test("default catalog routes common languages and skips generated trees", () => {
+test("default catalog routes common languages and skips generated trees", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "pi-lsp-defaults-"));
   const agentDir = path.join(root, "agent");
   const project = path.join(root, "project");
@@ -36,17 +36,17 @@ test("default catalog routes common languages and skips generated trees", () => 
     assert.deepEqual(rustAnalyzer.extensions, [".rs"]);
     assert.equal(rustAnalyzer.pullDiagnosticsGraceMs, 5_000);
     assert.equal(rustAnalyzer.languageIdFor("src/main.rs"), "rust");
-    assert.deepEqual(collectSupportedFiles(rustAnalyzer, project, undefined, 50), [
+    assert.deepEqual(await collectSupportedFilesAsync(rustAnalyzer, project, undefined, 50), [
       path.join(project, "src", "main.rs"),
     ]);
-    assert.deepEqual(collectSupportedFiles(rustAnalyzer, project, ["target"], 50), [
+    assert.deepEqual(await collectSupportedFilesAsync(rustAnalyzer, project, ["target"], 50), [
       path.join(project, "target", "generated.rs"),
     ]);
     assert.deepEqual(gopls.defaultCommand, { command: "gopls", args: [] });
     assert.deepEqual(gopls.extensions, [".go"]);
     assert.equal(gopls.languageIdFor("main.go"), "go");
-    assert.deepEqual(collectSupportedFiles(gopls, project, undefined, 50), [path.join(project, "src", "main.go")]);
-    assert.deepEqual(collectSupportedFiles(gopls, project, ["vendor"], 50), [
+    assert.deepEqual(await collectSupportedFilesAsync(gopls, project, undefined, 50), [path.join(project, "src", "main.go")]);
+    assert.deepEqual(await collectSupportedFilesAsync(gopls, project, ["vendor"], 50), [
       path.join(project, "vendor", "dependency.go"),
     ]);
 
@@ -357,7 +357,7 @@ test("text edit helpers apply reverse-sorted edits and detect overlaps", () => {
   );
 });
 
-test("file helpers collect supported files and reject root escapes", (t) => {
+test("file helpers collect supported files and reject root escapes", async (t) => {
   const root = mkdtempSync(path.join(os.tmpdir(), "pi-lsp-files-"));
   mkdirSync(path.join(root, "src"));
   writeFileSync(path.join(root, "src", "a.ts"), "const a = 1;\n");
@@ -366,27 +366,27 @@ test("file helpers collect supported files and reject root escapes", (t) => {
   const adapter = testAdapter("ts", [".ts"]);
 
   assert.equal(directoryUri(root).startsWith("file://"), true);
-  assert.deepEqual(collectSupportedFiles(adapter, root, ["src"], 10), [path.join(root, "src", "a.ts")]);
-  assert.equal(resolveSupportedFile(adapter, root, "src/a.ts"), path.join(root, "src", "a.ts"));
-  assert.throws(() => collectSupportedFiles(adapter, root, ["../outside"], 10), /escapes workspace root/);
+  assert.deepEqual(await collectSupportedFilesAsync(adapter, root, ["src"], 10), [path.join(root, "src", "a.ts")]);
+  assert.equal(await resolveSupportedFileAsync(adapter, root, "src/a.ts"), path.join(root, "src", "a.ts"));
+  await assert.rejects(() => collectSupportedFilesAsync(adapter, root, ["../outside"], 10), /escapes workspace root/);
 });
 
-test("route selection handles server filters and ambiguous fix routes", (t) => {
+test("route selection handles server filters and ambiguous fix routes", async (t) => {
   const root = mkdtempSync(path.join(os.tmpdir(), "pi-lsp-routes-"));
   writeFileSync(path.join(root, "a.ts"), "const a = 1;\n");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const ts = testAdapter("ts", [".ts"]);
   const alsoTs = testAdapter("also-ts", [".ts"]);
 
-  const diagnostic = selectDiagnosticRoutes([ts, alsoTs], { root, server: ["ts"] }, 50);
+  const diagnostic = await selectDiagnosticRoutesAsync([ts, alsoTs], { root, server: ["ts"] }, 50);
   assert.deepEqual(
     diagnostic.routes.map((route) => route.adapter.name),
     ["ts"],
   );
   assert.throws(() => selectFixRoute([ts, alsoTs], { root, path: "a.ts" }), /Multiple LSP servers/);
   assert.equal(selectFixRoute([ts, alsoTs], { root, path: "a.ts", server: "also-ts" }).adapter.name, "also-ts");
-  assert.throws(
-    () => selectDiagnosticRoutes([ts, alsoTs], { root, server: "missing" }, 50),
+  await assert.rejects(
+    () => selectDiagnosticRoutesAsync([ts, alsoTs], { root, server: "missing" }, 50),
     (error: unknown) =>
       error instanceof Error &&
       error.message ===
@@ -395,7 +395,7 @@ test("route selection handles server filters and ambiguous fix routes", (t) => {
   );
 });
 
-test("diagnostic route caches keep per-server skip policies isolated", () => {
+test("diagnostic route caches keep per-server skip policies isolated", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "pi-lsp-route-cache-"));
   mkdirSync(path.join(root, "generated"));
   mkdirSync(path.join(root, "src"));
@@ -406,7 +406,7 @@ test("diagnostic route caches keep per-server skip policies isolated", () => {
   skipGenerated.skipDirectories.add("generated");
 
   try {
-    const selection = selectDiagnosticRoutes([skipGenerated, includeGenerated], { root }, 50);
+    const selection = await selectDiagnosticRoutesAsync([skipGenerated, includeGenerated], { root }, 50);
     const routes = new Map(selection.routes.map((route) => [route.adapter.name, route.files]));
     assert.deepEqual(routes.get("skip-generated"), [path.join(root, "src", "main.foo")]);
     assert.deepEqual(routes.get("include-generated"), [
@@ -418,7 +418,7 @@ test("diagnostic route caches keep per-server skip policies isolated", () => {
   }
 });
 
-test("diagnostic routes skip missing defaults but preserve explicit selection", () => {
+test("diagnostic routes skip missing defaults but preserve explicit selection", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "pi-lsp-route-availability-"));
   writeFileSync(path.join(root, "main.foo"), "source\n");
   const executable = path.join(root, "available-lsp");
@@ -438,9 +438,7 @@ test("diagnostic routes skip missing defaults but preserve explicit selection", 
   };
 
   try {
-    const selection = selectDiagnosticRoutes([available, missing], { root }, 50) as ReturnType<
-      typeof selectDiagnosticRoutes
-    > & { skipped?: Array<{ adapter: LspServerAdapter }> };
+    const selection = await selectDiagnosticRoutesAsync([available, missing], { root }, 50);
     assert.deepEqual(
       selection.routes.map((route) => route.adapter.name),
       ["available"],
@@ -451,7 +449,7 @@ test("diagnostic routes skip missing defaults but preserve explicit selection", 
     );
     assert.equal(missingFileChecks, 0);
     assert.deepEqual(
-      selectDiagnosticRoutes([missing], { root, server: "missing" }, 50).routes.map((route) => route.adapter.name),
+      (await selectDiagnosticRoutesAsync([missing], { root, server: "missing" }, 50)).routes.map((route) => route.adapter.name),
       ["missing"],
     );
     assert.equal(missingFileChecks > 0, true);
@@ -460,7 +458,7 @@ test("diagnostic routes skip missing defaults but preserve explicit selection", 
     unrelated.defaultCommand = { command: "available-lsp", args: [] };
     unrelated.env = { PATH: root };
     unrelated.isDefault = true;
-    const partiallyUnavailable = selectDiagnosticRoutes([unrelated, missing], { root }, 50);
+    const partiallyUnavailable = await selectDiagnosticRoutesAsync([unrelated, missing], { root }, 50);
     assert.deepEqual(partiallyUnavailable.routes, []);
     assert.deepEqual(
       partiallyUnavailable.skipped.map((route) => route.adapter.name),
@@ -468,7 +466,7 @@ test("diagnostic routes skip missing defaults but preserve explicit selection", 
     );
     assert.equal(missingFileChecks, 0);
 
-    const unavailable = selectDiagnosticRoutes([missing], { root }, 50);
+    const unavailable = await selectDiagnosticRoutesAsync([missing], { root }, 50);
     assert.deepEqual(unavailable.routes, []);
     assert.deepEqual(
       unavailable.skipped.map((route) => route.adapter.name),
