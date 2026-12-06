@@ -3,11 +3,11 @@
   "target": "x86_64-pc-windows-msvc",
   "source": {
     "root": "native/tui",
-    "baseRevision": "cda7c5dad121429556eb30aaff6410805e144480",
-    "baseRef": "semantic-cpu-linux-x64-20261204.2-177-gcda7c5da",
+    "baseRevision": "7f65fe0c256bef58803aac2ccae68fa5ec678e7e",
+    "baseRef": "semantic-cpu-linux-x64-20261204.2-178-g7f65fe0c",
     "modified": true,
     "verification": "Requires a source checkout; installed packages contain binary bytes only.",
-    "sha256": "d5e6f40df88a62e8509e19fa4e9429224a03f1d31cc472c6d343d2932cb1b6ef",
+    "sha256": "94d82617598c828a12d778ed3816e86cb5a908582a5cd070e870361ff0d68908",
     "inputs": [
       {
         "path": "native/tui/Cargo.lock",
@@ -67,7 +67,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/app/runtime.rs",
-        "sha256": "a409e3c88a439bd118f78dd32f9b0403642c1d4b74e424f9f61f7c81f7ba3bf0"
+        "sha256": "c461e00ee573a37f311a81d0712dd139eacf5fdd501a4a16447077f364c2cd8a"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/app/state.rs",
@@ -111,7 +111,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/history/store.rs",
-        "sha256": "e5fcae1ce62cd6431fd8d4906932e531ce8ce4311680082a2746923876be4cf3"
+        "sha256": "f743075090ca9dc8f6ca617767b83e31c48392bf6ba6b93b3bf9ffd33b7b0db1"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/input_bridge.rs",
@@ -139,7 +139,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/local_session.rs",
-        "sha256": "98feeaf72de2942d8e49c54114b578a27f1c24577043901b69e9a9009342e6c6"
+        "sha256": "9f5a6635563e94fb19e1b3d6851d461ac5f2eadbf287dc1b2d0548ca26e44f54"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/main.rs",
@@ -159,7 +159,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/store.rs",
-        "sha256": "4f41c0ee7f37e0a6fd3a57023dc2f4d49392fdf8fd2d9b3b49cf296bc5c15d59"
+        "sha256": "f04ae6678c208f67aef8ff5b84fcd24014fb09a12cfb5384966e1282ef6c91b7"
       },
       {
         "path": "native/tui/crates/metis-tui-app/tests/app_and_vt100.rs",
@@ -503,8 +503,8 @@
   "assets": [
     {
       "path": "assets/native-tools/tui/win32-x64/metis.exe",
-      "sha256": "f2616fe39f0ede6dcb7b2bb5fb91f47961c9b1c295b79e8e067819aeae22a0f9",
-      "bytes": 10171392,
+      "sha256": "b1a1f11268cb8369fb90ae87ad4e929d8072fcf49ff9d94ce33cb5cf5c1157b3",
+      "bytes": 10172416,
       "abi": {
         "machine": "x86-64",
         "crt": "static",

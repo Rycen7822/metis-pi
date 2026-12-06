@@ -26,6 +26,7 @@ pub const ENV_METIS_ZERO_NODE: &str = "METIS_ZERO_NODE";
 pub const ENV_METIS_HIBERNATE_IDLE_MS: &str = "METIS_HIBERNATE_IDLE_MS";
 pub const ENV_METIS_DIRECT_TREE: &str = "METIS_DIRECT_TREE";
 pub const ENV_METIS_DIRECT_SESSION_LIST: &str = "METIS_DIRECT_SESSION_LIST";
+pub const LOCAL_ZERO_NODE_CONNECTION_ID: &str = "local-zero-node";
 pub const IDX_BUILD_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 pub const SYNC_RESUME_UNCACHED_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -63,17 +64,17 @@ pub fn zero_node_enabled(env: &impl EnvLookup) -> bool {
 pub fn should_start_dormant(mode: ZeroNodeMode, plan: &LocalSessionPlan) -> bool {
     match mode {
         ZeroNodeMode::Off => false,
-        ZeroNodeMode::Default => matches!(
-            plan,
-            LocalSessionPlan::ExistingFile(_) | LocalSessionPlan::ResumePicker { .. }
-        ),
-        ZeroNodeMode::Force => matches!(
+        ZeroNodeMode::Default | ZeroNodeMode::Force => matches!(
             plan,
             LocalSessionPlan::ExistingFile(_)
                 | LocalSessionPlan::Empty { persisted: true }
                 | LocalSessionPlan::ResumePicker { .. }
         ),
     }
+}
+
+pub fn should_auto_wake_backend(mode: ZeroNodeMode) -> bool {
+    mode == ZeroNodeMode::Default
 }
 
 pub fn direct_tree_enabled(env: &impl EnvLookup) -> bool {
@@ -1144,7 +1145,7 @@ impl LocalSessionReader {
 
     fn snapshot_key(&self) -> SnapshotKey {
         SnapshotKey {
-            connection_id: "local-zero-node".to_string(),
+            connection_id: LOCAL_ZERO_NODE_CONNECTION_ID.to_string(),
             session_id: self.session_id.clone(),
             store_generation: 1,
             branch_view_epoch: 1,
@@ -1874,8 +1875,12 @@ mod tests {
 
         let empty_plan = resolve_session_plan(&[], &dir, &default_env);
         assert_eq!(empty_plan, LocalSessionPlan::Empty { persisted: true });
-        assert!(!should_start_dormant(zero_node_mode(&default_env), &empty_plan));
+        assert!(should_start_dormant(zero_node_mode(&default_env), &empty_plan));
+        assert!(!should_start_dormant(zero_node_mode(&off_env), &empty_plan));
         assert!(should_start_dormant(zero_node_mode(&force_env), &empty_plan));
+        assert!(should_auto_wake_backend(zero_node_mode(&default_env)));
+        assert!(!should_auto_wake_backend(zero_node_mode(&off_env)));
+        assert!(!should_auto_wake_backend(zero_node_mode(&force_env)));
 
         let resume_env = MapEnv(HashMap::from([("PI_CODING_AGENT_DIR".into(), dir.display().to_string())]));
         let resume_plan = resolve_session_plan(&[OsString::from("-r")], &dir, &resume_env);

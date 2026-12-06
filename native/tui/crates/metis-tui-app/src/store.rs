@@ -416,7 +416,15 @@ impl AppStore {
                     .filter(|d| !d.message.trim().is_empty())
                     .map(|d| (d.level, d.message))
                     .collect();
-                let cancelled = self.doc.reset_for_session(Some(p.snapshot));
+                let same_local_session = self.doc.snapshot().is_some_and(|cur| {
+                    cur.connection_id == crate::local_session::LOCAL_ZERO_NODE_CONNECTION_ID
+                        && cur.session_id == p.snapshot.session_id
+                });
+                let cancelled = if same_local_session && !self.doc.is_empty() {
+                    self.doc.prepare_seamless_reattach(p.snapshot)
+                } else {
+                    self.doc.reset_for_session(Some(p.snapshot))
+                };
                 if !cancelled.is_empty() {
                     effects.push(StoreEffect::CancelOps(cancelled));
                 }
@@ -1377,5 +1385,89 @@ mod tests {
         store.mark_disconnected("eof".into(), diag.into());
         let last = store.notifications.back().expect("disconnect notification");
         assert!(last.message.contains("FATAL ERROR: Reached heap limit Allocation failed"));
+    }
+
+    #[test]
+    fn host_ready_reattaches_local_zero_node_session_without_clearing_entries() {
+        let mut store = AppStore::default();
+        let make_page = |snapshot: SnapshotKey, text: &str, high_water_seq: u64, viewport_generation: u64| {
+            metis_tui_protocol::HistoryPagePayload {
+                snapshot,
+                items: vec![metis_tui_protocol::HistoryItem {
+                    entry_id: "e1".into(),
+                    parent_id: None,
+                    entry_type: "message".into(),
+                    role: Some("user".into()),
+                    timestamp: "2026-12-07T00:00:00Z".into(),
+                    custom_type: None,
+                    tool_call_id: None,
+                    parent_tool_call_id: None,
+                    group_key: None,
+                    preview_text: Some(text.into()),
+                    truncated: false,
+                    oversized: false,
+                    raw_bytes: text.len() as u64,
+                    body_ref: None,
+                    body: Some(serde_json::json!({ "text": text })),
+                }],
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: false,
+                high_water_seq,
+                active_run_ids: Vec::new(),
+                budget_exhausted: false,
+                skipped_hidden: 0,
+                stale: false,
+                viewport_generation,
+            }
+        };
+        let local_snap = SnapshotKey {
+            connection_id: crate::local_session::LOCAL_ZERO_NODE_CONNECTION_ID.into(),
+            ..snap("sess-1", 1)
+        };
+        let _ = store
+            .doc
+            .apply_history_page(None, make_page(local_snap, "hello from local", 0, 1));
+        assert_eq!(store.doc.len(), 1);
+
+        let host_snap = snap("sess-1", 1);
+        let fx = store.reduce_envelope(WireEnvelope::control(
+            None,
+            Some(1),
+            Message::HostReady(HostReadyPayload {
+                snapshot: host_snap.clone(),
+                has_model: true,
+                needs_login: false,
+                project_trusted: true,
+                cwd: None,
+                diagnostics: vec![metis_tui_protocol::DiagnosticItem {
+                    level: NotifyLevel::Info,
+                    message: "Pi ready".into(),
+                }],
+            }),
+        ));
+        assert_eq!(store.doc.len(), 1);
+        assert!(store.doc.awaiting_initial_open());
+        assert!(fx.iter().any(|e| matches!(e, StoreEffect::RequestHistoryOpen { .. })));
+
+        let req_id = "open-1".to_string();
+        let vp_gen = store
+            .doc
+            .register_page_request(req_id.clone(), crate::history::PageDirection::Initial);
+        store.reduce_envelope(WireEnvelope::data(
+            Some(req_id),
+            Some(2),
+            Message::HistoryPage(make_page(host_snap, "hello from host", 2, vp_gen)),
+        ));
+        assert!(!store.doc.awaiting_initial_open());
+        assert_eq!(store.doc.len(), 2);
+        assert!(store.doc.entries().iter().any(|e| {
+            e.id.starts_with("startup-diag-")
+                && e.kind == EntryKind::Notice
+                && e.hydrated
+                    .as_ref()
+                    .is_some_and(|h| h.blocks.iter().any(|b| b.text.contains("Pi ready")))
+        }));
     }
 }

@@ -411,12 +411,7 @@ impl DocStore {
     }
 
     pub fn reset_for_session(&mut self, snapshot: Option<SnapshotKey>) -> Vec<String> {
-        let mut cancelled = self.bump_viewport_generation();
-        cancelled.extend(self.in_flight_body_reqs.drain().map(|(req_id, _)| req_id));
-        self.in_flight_body_reloads.clear();
-        self.pending_body_chunks.clear();
-        self.pending_queued_users.clear();
-        self.unmatched_user_links.clear();
+        let cancelled = self.reset_session_handoff(snapshot);
         self.entries.clear();
         self.id_to_index.clear();
         self.live_id_to_index.clear();
@@ -430,14 +425,10 @@ impl DocStore {
             cache.dirty = false;
         }
         self.cached_bytes = 0;
-        self.snapshot = snapshot;
         self.older_cursor = None;
         self.newer_cursor = None;
         self.has_more_older = false;
         self.has_more_newer = false;
-        self.high_water_seq = 0;
-        self.awaiting_initial_open = true;
-        self.pending_live_events.clear();
         self.follow_tail = true;
         self.anchor = None;
         self.unread_count = 0;
@@ -446,6 +437,24 @@ impl DocStore {
         self.local_expanded_entries.clear();
         self.streaming_md.invalidate();
         self.streaming_md_key = None;
+        cancelled
+    }
+
+    pub fn prepare_seamless_reattach(&mut self, snapshot: SnapshotKey) -> Vec<String> {
+        self.reset_session_handoff(Some(snapshot))
+    }
+
+    fn reset_session_handoff(&mut self, snapshot: Option<SnapshotKey>) -> Vec<String> {
+        let mut cancelled = self.bump_viewport_generation();
+        cancelled.extend(self.in_flight_body_reqs.drain().map(|(req_id, _)| req_id));
+        self.in_flight_body_reloads.clear();
+        self.pending_body_chunks.clear();
+        self.pending_queued_users.clear();
+        self.unmatched_user_links.clear();
+        self.snapshot = snapshot;
+        self.high_water_seq = 0;
+        self.awaiting_initial_open = true;
+        self.pending_live_events.clear();
         cancelled
     }
 
@@ -547,6 +556,16 @@ impl DocStore {
                 }
                 self.rebuild_indices();
                 self.reconcile_tool_results_for_slice(0..self.entries.len());
+                if !self.follow_tail
+                    && self
+                        .anchor
+                        .as_ref()
+                        .is_none_or(|a| !self.id_to_index.contains_key(&a.entry_id))
+                {
+                    self.follow_tail = true;
+                    self.anchor = None;
+                    self.unread_count = 0;
+                }
                 self.invalidate_row_starts();
             }
             PageDirection::Before => {

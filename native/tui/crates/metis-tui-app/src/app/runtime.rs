@@ -44,8 +44,8 @@ use crate::local_session::{
     direct_session_list_enabled, direct_tree_enabled, has_no_session_flag,
     hibernate_idle_duration, idx_cache_path_for, list_resume_items, local_resume_uncached_bytes,
     read_local_chrome_defaults, resolve_agent_dir_with_args, resolve_effective_custom_session_dir,
-    resolve_session_file_by_id, resolve_session_plan, should_start_dormant,
-    try_direct_tree_children, zero_node_mode,
+    resolve_session_file_by_id, resolve_session_plan, should_auto_wake_backend,
+    should_start_dormant, try_direct_tree_children, zero_node_mode,
 };
 use crate::modals::{BootDecisionModal, FocusTarget};
 use crate::store::{ConnectionState, WorkingState};
@@ -323,6 +323,7 @@ struct TuiRuntime<'a, E: EnvLookup> {
     known_idx_path: Option<PathBuf>,
     known_leaf_id: Option<String>,
     session_persisted: bool,
+    auto_wake_backend: bool,
     direct_tree: bool,
     direct_session_list: bool,
     boot_all_inflight: bool,
@@ -489,7 +490,15 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         Some(self.last_activity_at + idle_after)
     }
 
-    fn begin_lazy_wake(&mut self) {
+    fn begin_wake(&mut self, show_working_spinner: bool) {
+        if show_working_spinner && self.ipc.is_none() && !self.state.store.working.visible {
+            self.state.store.working = WorkingState {
+                visible: true,
+                message: Some("Waking Pi backend…".to_string()),
+            };
+            self.state.mark_full_dirty();
+            self.tty.pacer_mut().request_immediate(Instant::now());
+        }
         if self.ipc.is_some() || self.wake_task.is_some() {
             return;
         }
@@ -515,10 +524,6 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
             BackendSupervisor::spawn_and_connect(launch_cfg).await
         }));
         self.state.store.connection = ConnectionState::Connecting;
-        self.state.store.working = WorkingState {
-            visible: true,
-            message: Some("Waking Pi backend…".to_string()),
-        };
         self.state.mark_full_dirty();
         self.tty.pacer_mut().request_immediate(Instant::now());
     }
@@ -770,6 +775,69 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         true
     }
 
+    fn try_handle_local_envelope(&mut self, env_msg: &WireEnvelope) -> Option<WireEnvelope> {
+        match &env_msg.message {
+            Message::HistoryBefore(req) => {
+                let page = self.local_reader.as_mut()?.read_before(req).ok()?;
+                Some(WireEnvelope::data(env_msg.id.clone(), None, Message::HistoryPage(page)))
+            }
+            Message::BodyPart(req) => {
+                let part = self.local_reader.as_ref()?.read_body_part(req)?;
+                Some(WireEnvelope::data(env_msg.id.clone(), None, Message::BodyPartResult(part)))
+            }
+            Message::TreeChildren(req) => {
+                let res = self.local_reader.as_mut()?.read_tree_children(req).ok()?;
+                Some(WireEnvelope::control(env_msg.id.clone(), None, Message::TreeChildrenResult(res)))
+            }
+            Message::SessionStats(_) => {
+                let req_id = env_msg.id.clone()?;
+                let stats_val = self.local_reader.as_ref()?.read_session_stats_json()?;
+                Some(WireEnvelope::control(
+                    Some(req_id.clone()),
+                    None,
+                    Message::Response(ResponsePayload {
+                        request_id: req_id,
+                        ok: true,
+                        result: Some(stats_val),
+                        error: None,
+                    }),
+                ))
+            }
+            Message::SessionSwitch(req) if self.wake_task.is_none() => {
+                let path_str = req
+                    .params
+                    .get("sessionPath")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())?;
+                let target_path = PathBuf::from(path_str);
+                if !target_path.is_file() {
+                    return None;
+                }
+                let boot = LocalSessionReader::open(target_path, &self.passthrough_args, self.env).ok()?;
+                let cwd_ok = boot
+                    .cwd
+                    .as_deref()
+                    .is_none_or(|c| c.is_empty() || std::path::Path::new(c).is_dir());
+                if !cwd_ok {
+                    return None;
+                }
+                self.apply_local_session_bootstrap(boot);
+                let req_id = env_msg.id.clone().unwrap_or_default();
+                Some(WireEnvelope::control(
+                    env_msg.id.clone(),
+                    None,
+                    Message::Response(ResponsePayload {
+                        request_id: req_id,
+                        ok: true,
+                        result: Some(serde_json::json!({ "ok": true })),
+                        error: None,
+                    }),
+                ))
+            }
+            _ => None,
+        }
+    }
+
     fn execute_commands(&mut self, cmds: Vec<AppCommand>) -> io::Result<()> {
         let mut queue: VecDeque<AppCommand> = cmds.into();
         while let Some(cmd) = queue.pop_front() {
@@ -811,99 +879,18 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                         } else {
                             self.pending_wake_envelopes.push_back(*env_msg);
                         }
-                    } else if self.wake_task.is_none() {
-                        if let Message::HistoryBefore(req) = &env_msg.message
-                            && let Some(reader) = &mut self.local_reader
-                            && let Ok(page) = reader.read_before(req)
-                        {
-                            let resp = WireEnvelope::data(env_msg.id.clone(), None, Message::HistoryPage(page));
-                            queue.extend(self.state.handle_host_envelope(resp));
-                            continue;
-                        }
-                        if let Message::BodyPart(req) = &env_msg.message
-                            && let Some(reader) = &self.local_reader
-                            && let Some(part) = reader.read_body_part(req)
-                        {
-                            let resp =
-                                WireEnvelope::data(env_msg.id.clone(), None, Message::BodyPartResult(part));
-                            queue.extend(self.state.handle_host_envelope(resp));
-                            continue;
-                        }
-                        if let Message::TreeChildren(req) = &env_msg.message
-                            && let Some(reader) = &mut self.local_reader
-                            && let Ok(tree_res) = reader.read_tree_children(req)
-                        {
-                            let resp = WireEnvelope::control(
-                                env_msg.id.clone(),
-                                None,
-                                Message::TreeChildrenResult(tree_res),
-                            );
-                            queue.extend(self.state.handle_host_envelope(resp));
-                            continue;
-                        }
-                        if let Message::SessionStats(_) = &env_msg.message
-                            && let Some(req_id) = env_msg.id.clone()
-                            && let Some(reader) = &self.local_reader
-                            && let Some(stats_val) = reader.read_session_stats_json()
-                        {
-                            let resp = WireEnvelope::control(
-                                Some(req_id.clone()),
-                                None,
-                                Message::Response(ResponsePayload {
-                                    request_id: req_id,
-                                    ok: true,
-                                    result: Some(stats_val),
-                                    error: None,
-                                }),
-                            );
-                            queue.extend(self.state.handle_host_envelope(resp));
-                            continue;
-                        }
-                        if let Message::SessionSwitch(req) = &env_msg.message
-                            && let Some(path_str) = req
-                                .params
-                                .get("sessionPath")
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                        {
-                            let target_path = PathBuf::from(path_str);
-                            if target_path.is_file()
-                                && let Ok(boot) = LocalSessionReader::open(
-                                    target_path.clone(),
-                                    &self.passthrough_args,
-                                    self.env,
-                                )
-                            {
-                                let cwd_ok = boot
-                                    .cwd
-                                    .as_deref()
-                                    .is_none_or(|c| c.is_empty() || std::path::Path::new(c).is_dir());
-                                if cwd_ok {
-                                    self.apply_local_session_bootstrap(boot);
-                                    if let Some(req_id) = env_msg.id.clone() {
-                                        let resp = WireEnvelope::control(
-                                            Some(req_id.clone()),
-                                            None,
-                                            Message::Response(ResponsePayload {
-                                                request_id: req_id,
-                                                ok: true,
-                                                result: Some(serde_json::json!({ "ok": true })),
-                                                error: None,
-                                            }),
-                                        );
-                                        queue.extend(self.state.handle_host_envelope(resp));
-                                    }
-                                    continue;
-                                }
+                    } else {
+                        if let Some(resp) = self.try_handle_local_envelope(&env_msg) {
+                            if !matches!(&resp.message, Message::Response(r) if r.request_id.is_empty()) {
+                                queue.extend(self.state.handle_host_envelope(resp));
                             }
+                            continue;
                         }
                         if is_ignorable_while_dormant(&env_msg.message) {
                             continue;
                         }
                         self.pending_wake_envelopes.push_back(*env_msg);
-                        self.begin_lazy_wake();
-                    } else if !is_ignorable_while_dormant(&env_msg.message) {
-                        self.pending_wake_envelopes.push_back(*env_msg);
+                        self.begin_wake(true);
                     }
                 }
                 AppCommand::LocalBootResumeSelect {
@@ -921,10 +908,13 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                         )
                     {
                         self.apply_local_session_bootstrap(boot);
+                        if self.auto_wake_backend {
+                            self.begin_wake(false);
+                        }
                         continue;
                     }
                     self.known_session_path = Some(session_path);
-                    self.begin_lazy_wake();
+                    self.begin_wake(true);
                 }
                 AppCommand::LocalBootResumeScope { scope } => {
                     if let Some(agent_dir) = self.agent_dir.clone() {
@@ -1082,6 +1072,7 @@ pub async fn run_tui(
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
 
     let zn_mode = zero_node_mode(&env);
+    let auto_wake_backend = should_auto_wake_backend(zn_mode);
     let direct_tree = direct_tree_enabled(&env);
     let direct_session_list = direct_session_list_enabled(&env);
     let hibernate_idle_after = hibernate_idle_duration(&env);
@@ -1257,6 +1248,10 @@ pub async fn run_tui(
     let pause_gate = Arc::new(StdinPauseGate::new());
     let reader_handle = spawn_stdin_reader_thread(stdin_tx, Arc::clone(&stop_reader), Arc::clone(&pause_gate));
 
+    let defer_immediate_wake = start_dormant && auto_wake_backend && !is_local_boot_resume;
+    if defer_immediate_wake {
+        state.store.connection = ConnectionState::Connecting;
+    }
     if start_dormant {
         metis_tui_render::set_defer_highlight_until_warm(true);
     }
@@ -1298,6 +1293,7 @@ pub async fn run_tui(
         known_idx_path,
         known_leaf_id,
         session_persisted,
+        auto_wake_backend,
         direct_tree,
         direct_session_list,
         boot_all_inflight,
@@ -1318,6 +1314,10 @@ pub async fn run_tui(
         image_tx,
         size,
     };
+
+    if defer_immediate_wake {
+        rt.begin_wake(false);
+    }
 
     let mut highlight_rx = Some(highlight_rx);
     let mut next_anim_at: Option<Instant> = None;
