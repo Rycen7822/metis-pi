@@ -126,6 +126,7 @@ pub(super) fn hydrate_from_history_item(
                 truncated: item.truncated,
                 total_lines: None,
                 expanded_override: None,
+                history_missing_result: false,
             },
             body_ref: item.body_ref.clone(),
             fetched_text: None,
@@ -205,6 +206,7 @@ pub(super) fn hydrate_from_history_item(
                                 truncated: false,
                                 total_lines: None,
                                 expanded_override: None,
+                                history_missing_result: false,
                             },
                             body_ref: None,
                             fetched_text: None,
@@ -322,6 +324,7 @@ fn hydrate_codemode_nested_calls(
             _ => ToolCardStatus::Succeeded { duration_ms },
         };
         let output_preview = str_field(call, &["error"]).unwrap_or_default();
+        let history_missing_result = output_preview.is_empty() && !matches!(status, ToolCardStatus::Running);
         out.push(ToolCardData {
             card: CompactToolCard {
                 tool_call_id: id,
@@ -336,6 +339,7 @@ fn hydrate_codemode_nested_calls(
                 truncated: false,
                 total_lines: None,
                 expanded_override: None,
+                history_missing_result,
             },
             body_ref: None,
             fetched_text: None,
@@ -358,6 +362,45 @@ fn format_tool_args_summary(tool_name: &str, args: &Value) -> Option<String> {
         };
         return Some(format!("{p}{suffix}"));
     }
+    if lower == "exec_command" || lower == "exec-command" {
+        return str_field(args, &["cmd", "command"]);
+    }
+    if lower == "write_stdin" {
+        let sid = args
+            .get("session_id")
+            .or_else(|| args.get("sessionId"))
+            .and_then(|v| v.as_u64().map(|n| n.to_string()).or_else(|| v.as_str().map(ToString::to_string)));
+        let has_input = args
+            .get("chars")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if let Some(id) = sid {
+            return Some(if has_input { format!("#{id} (input)") } else { format!("#{id}") });
+        }
+        return None;
+    }
+    if lower.starts_with("subagents_") || lower.starts_with("pi_") {
+        if let Some(s) = str_field(args, &["name", "agent_id", "run_id"]) {
+            return Some(s);
+        }
+        if (lower == "subagents_list_agents" || lower == "pi_list_agents")
+            && let Some(q) = str_field(args, &["query"])
+        {
+            return Some(q);
+        }
+        if let Some(arr) = args.get("agent_ids").and_then(Value::as_array) {
+            let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+            if !joined.is_empty() {
+                return Some(joined.join(", "));
+            }
+        }
+        if let Some(arr) = args.get("run_ids").and_then(Value::as_array)
+            && !arr.is_empty()
+        {
+            return Some(format!("{} run(s)", arr.len()));
+        }
+        return None;
+    }
     if lower == "grep" || lower == "ffgrep" {
         let pat = str_field(args, &["pattern"]);
         let path = str_field(args, &["path"]);
@@ -368,7 +411,7 @@ fn format_tool_args_summary(tool_name: &str, args: &Value) -> Option<String> {
             return Some(format!("\"{pat}\""));
         }
     }
-    str_field(args, &["path", "file_path", "command", "pattern"])
+    str_field(args, &["path", "file_path", "command", "cmd", "pattern"])
 }
 
 pub(super) fn infer_language_from_summary(summary: &str) -> Option<String> {
@@ -405,6 +448,17 @@ fn extract_tool_diff(details: Option<&Value>, language: Option<String>) -> Optio
             language,
         });
     }
+    if let Some(rows) = details
+        .get("metisWriteDiff")
+        .and_then(|w| w.get("rows"))
+        .and_then(Value::as_array)
+        && let Some(unified) = build_unified_from_metis_write_rows(rows)
+    {
+        return Some(ToolDiffPayload::Unified {
+            diff: unified,
+            language,
+        });
+    }
     if let (Some(old), Some(new)) = (
         str_field(details, &["oldText", "old"]),
         str_field(details, &["newText", "new"]),
@@ -412,6 +466,41 @@ fn extract_tool_diff(details: Option<&Value>, language: Option<String>) -> Optio
         return Some(ToolDiffPayload::BeforeAfter { old, new, language });
     }
     None
+}
+
+fn build_unified_from_metis_write_rows(rows: &[Value]) -> Option<String> {
+    let mut old_count = 0usize;
+    let mut new_count = 0usize;
+    let mut lines = Vec::with_capacity(rows.len());
+    for row in rows {
+        let kind = row.get("kind").and_then(Value::as_str).unwrap_or("");
+        let content = row.get("content").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "add" => {
+                new_count += 1;
+                lines.push(format!("+{content}"));
+            }
+            "remove" => {
+                old_count += 1;
+                lines.push(format!("-{content}"));
+            }
+            "context" => {
+                old_count += 1;
+                new_count += 1;
+                lines.push(format!(" {content}"));
+            }
+            _ => {}
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let old_start = usize::from(old_count > 0);
+    let new_start = usize::from(new_count > 0);
+    Some(format!(
+        "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n{}",
+        lines.join("\n")
+    ))
 }
 
 fn join_text_json_array(arr: &[Value]) -> Option<String> {

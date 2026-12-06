@@ -1414,6 +1414,12 @@ impl AppState {
             self.store.doc.scroll_by(step as i32, step);
             return self.maybe_rehydrate_visible_cmds(step);
         }
+        if matches_key(seq, "ctrl+end", ctx) {
+            self.selection.clear();
+            self.store.doc.jump_to_bottom();
+            let step = usize::from(self.last_geometry.transcript.height.max(6));
+            return self.maybe_rehydrate_visible_cmds(step);
+        }
 
         self.handle_composer_key(seq, ctx)
     }
@@ -1571,6 +1577,22 @@ impl AppState {
                 self.store.doc.jump_to_entry_top(&entry_id);
                 let view_h = usize::from(self.last_geometry.transcript.height.max(6));
                 return self.sync_viewport_history_cmds(view_h);
+            }
+        }
+
+        let jump_pill = self.last_geometry.jump_to_latest;
+        if !jump_pill.is_empty() && jump_pill.contains(event.x, event.y) {
+            if event.action == MouseAction::Press && event.button == MouseButton::Left {
+                self.last_left_press = Some((event.x, event.y));
+                return Vec::new();
+            }
+            if event.action == MouseAction::Release
+                && self.last_left_press.take() == Some((event.x, event.y))
+            {
+                self.selection.clear();
+                self.store.doc.jump_to_bottom();
+                let view_h = usize::from(self.last_geometry.transcript.height.max(6));
+                return self.maybe_rehydrate_visible_cmds(view_h);
             }
         }
 

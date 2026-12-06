@@ -69,6 +69,7 @@ pub struct FrameGeometry {
     pub content: Rect,
     pub sticky_header: Rect,
     pub transcript: Rect,
+    pub jump_to_latest: Rect,
     pub scrollbar: Rect,
     pub dock: Rect,
     pub composer_box: Rect,
@@ -455,6 +456,35 @@ pub fn render_fullscreen_frame_into(
         );
     }
 
+    let show_jump_pill = !ctx.store.doc.follow_tail()
+        && transcript.height >= 2
+        && transcript.width >= 16
+        && !ctx.modals.has_blocking_modal()
+        && ctx.modals.overlays.is_empty()
+        && ctx.modals.selector.is_none();
+    let jump_to_latest = if show_jump_pill {
+        let unread = ctx.store.doc.unread_count();
+        let label = if unread > 0 {
+            format!(" ↓ Jump to latest ({unread} new) · Ctrl+End ")
+        } else {
+            " ↓ Jump to latest message · Ctrl+End ".to_string()
+        };
+        let pill_text = truncate_to_width(&label, usize::from(transcript.width));
+        let pill_w = (display_width(&pill_text) as u16).min(transcript.width);
+        let pill_x = transcript.x + transcript.width.saturating_sub(pill_w) / 2;
+        let pill_y = transcript.bottom().saturating_sub(1);
+        let pill_rect = Rect::new(pill_x, pill_y, pill_w, 1);
+        let pill_style = Style::new()
+            .fg(theme.color(ThemeToken::Accent))
+            .bg(theme.color(ThemeToken::UserMessageBg))
+            .bold();
+        buf.fill_rect(pill_rect, ' ', pill_style);
+        buf.write_str(pill_rect.x, pill_rect.y, pill_rect.right(), &pill_text, pill_style, None);
+        pill_rect
+    } else {
+        Rect::default()
+    };
+
     let mut y = dock.y;
     if disconnected_h > 0 && y < dock.bottom() {
         let banner_style = theme.fg(ThemeToken::Text).bg(theme.color(ThemeToken::Error)).bold();
@@ -650,6 +680,9 @@ pub fn render_fullscreen_frame_into(
     };
 
     let mut overlay_rects: Vec<Rect> = Vec::new();
+    if !jump_to_latest.is_empty() {
+        overlay_rects.push(jump_to_latest);
+    }
     if let Some(search) = &mut ctx.modals.search
         && !transcript.is_empty()
     {
@@ -765,6 +798,7 @@ pub fn render_fullscreen_frame_into(
                 content,
                 sticky_header,
                 transcript,
+                jump_to_latest,
                 scrollbar,
                 dock,
                 composer_box,

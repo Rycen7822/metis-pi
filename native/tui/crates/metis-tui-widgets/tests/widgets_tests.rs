@@ -1492,3 +1492,76 @@ fn perf_24_batch_paste_helpers_match_char_by_char_input() {
     };
     assert_eq!(res.answers[0].answer.as_deref(), Some("custom pasted"));
 }
+
+#[test]
+fn parity_exec_command_write_stdin_subagent_and_codemode_missing_result() {
+    let theme = Theme::metis_default();
+
+    let mut exec_card = CompactToolCard::new("tc-exec", "exec_command");
+    exec_card.status = ToolCardStatus::Succeeded { duration_ms: Some(120) };
+    exec_card.output_preview =
+        "Command: set -euo pipefail\necho hi\nWall time: 0.1 seconds\nProcess exited with code 0\nOutput:\nhi\n".into();
+    let exec_rows = exec_card.render_rows(90, &theme, false, ColorCapability::TrueColor);
+    let exec_text: Vec<String> = exec_rows.iter().map(|r| r.plain_text()).collect();
+    assert!(exec_text[0].contains("Ran set -euo pipefail"), "got: {:?}", exec_text);
+    assert!(!exec_text.iter().any(|l| l.contains("Command:")), "got: {:?}", exec_text);
+    assert!(exec_text.iter().any(|l| l.contains("hi")), "got: {:?}", exec_text);
+
+    let mut stdin_card = CompactToolCard::new("tc-stdin", "write_stdin");
+    stdin_card.args_summary = Some("session 42 (input)".into());
+    stdin_card.status = ToolCardStatus::Succeeded { duration_ms: None };
+    stdin_card.output_preview = "Output:\ncontinued\n".into();
+    let stdin_text: Vec<String> = stdin_card
+        .render_rows(90, &theme, false, ColorCapability::TrueColor)
+        .iter()
+        .map(|r| r.plain_text())
+        .collect();
+    assert!(
+        stdin_text[0].contains("↳ Interacted with background terminal session 42"),
+        "got: {:?}",
+        stdin_text
+    );
+
+    let mut wait_card = CompactToolCard::new("tc-wait", "subagents_wait_agent");
+    wait_card.args_summary = Some("worker-1".into());
+    wait_card.status = ToolCardStatus::Succeeded { duration_ms: Some(5000) };
+    wait_card.output_preview = r#"{"timed_out":true,"agents":[{"name":"worker-1","status":"running"}]}"#.into();
+    let wait_collapsed: Vec<String> = wait_card
+        .render_rows(90, &theme, false, ColorCapability::TrueColor)
+        .iter()
+        .map(|r| r.plain_text())
+        .collect();
+    assert!(wait_collapsed[0].contains("Waited for subagents worker-1"), "got: {:?}", wait_collapsed);
+    assert!(wait_collapsed.iter().any(|l| l.contains("Wait timed out")), "got: {:?}", wait_collapsed);
+    assert!(!wait_collapsed.iter().any(|l| l.contains("\"timed_out\"")), "got: {:?}", wait_collapsed);
+    let wait_expanded: Vec<String> = wait_card
+        .render_rows(90, &theme, true, ColorCapability::TrueColor)
+        .iter()
+        .map(|r| r.plain_text())
+        .collect();
+    assert!(wait_expanded.iter().any(|l| l.contains("\"timed_out\"")), "got: {:?}", wait_expanded);
+
+    let mut cm_root = CompactToolCard::new("tc-cm", "codemode");
+    cm_root.status = ToolCardStatus::Succeeded { duration_ms: Some(400) };
+    let mut nested_bash = CompactToolCard::new("tc-cm-b", "bash");
+    nested_bash.args_summary = Some("ls -la".into());
+    nested_bash.status = ToolCardStatus::Succeeded { duration_ms: Some(20) };
+    nested_bash.history_missing_result = true;
+    let tree = CodemodeTreeCard {
+        root: cm_root,
+        children: vec![CodemodeTreeCard::new(nested_bash)],
+    };
+    let tree_text: Vec<String> = tree
+        .render_rows(100, &theme, false, ColorCapability::TrueColor)
+        .iter()
+        .map(|r| r.plain_text())
+        .collect();
+    assert!(!tree_text.iter().any(|l| l.contains("(no output)")), "got: {:?}", tree_text);
+    assert!(
+        tree_text
+            .iter()
+            .any(|l| l.contains("Nested results unavailable (history or display cache limit)")),
+        "got: {:?}",
+        tree_text
+    );
+}

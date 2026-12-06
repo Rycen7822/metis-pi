@@ -1027,4 +1027,189 @@ mod tests {
         assert_eq!(body.child_tools[0].card.tool_name, "read");
         assert_eq!(body.child_tools[0].card.args_summary.as_deref(), Some("README.md:1-85"));
     }
+
+    #[test]
+    fn parity_turn_summary_floats_write_diff_thinking_coalesce_compaction_and_pruner() {
+        let mut store = DocStore::default();
+        let theme = Theme::metis_default();
+        let _ = store.reset_for_session(Some(sample_snapshot("p-end")));
+        let req = "req-parity".to_string();
+        let generation = store.register_page_request(req.clone(), PageDirection::Initial);
+
+        let items = vec![
+            HistoryItem {
+                entry_id: "e-think".into(),
+                parent_id: None,
+                entry_type: "message".into(),
+                role: Some("assistant".into()),
+                timestamp: "2026-12-06T07:00:00Z".into(),
+                custom_type: None,
+                tool_call_id: None,
+                parent_tool_call_id: None,
+                group_key: None,
+                preview_text: None,
+                body: Some(serde_json::json!({
+                    "type": "message",
+                    "id": "e-think",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            { "type": "thinking", "thinking": "first thought" },
+                            { "type": "thinking", "thinking": "second thought" },
+                            { "type": "text", "text": "Done." }
+                        ]
+                    }
+                })),
+                body_ref: None,
+                truncated: false,
+                oversized: false,
+                raw_bytes: 180,
+            },
+            HistoryItem {
+                entry_id: "e-write".into(),
+                parent_id: Some("e-think".into()),
+                entry_type: "message".into(),
+                role: Some("toolResult".into()),
+                timestamp: "2026-12-06T07:00:01Z".into(),
+                custom_type: None,
+                tool_call_id: Some("tc-w1".into()),
+                parent_tool_call_id: None,
+                group_key: Some("tc-w1".into()),
+                preview_text: Some("Wrote foo.rs".into()),
+                body: Some(serde_json::json!({
+                    "type": "message",
+                    "id": "e-write",
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": "tc-w1",
+                        "toolName": "write",
+                        "isError": false,
+                        "content": [{ "type": "text", "text": "Wrote foo.rs" }],
+                        "details": {
+                            "metisWriteDiff": {
+                                "kind": "added",
+                                "rows": [
+                                    { "kind": "add", "content": "fn a() {}" },
+                                    { "kind": "add", "content": "fn b() {}" }
+                                ]
+                            }
+                        }
+                    }
+                })),
+                body_ref: None,
+                truncated: false,
+                oversized: false,
+                raw_bytes: 220,
+            },
+            HistoryItem {
+                entry_id: "e-sum".into(),
+                parent_id: Some("e-write".into()),
+                entry_type: "custom".into(),
+                role: None,
+                timestamp: "2026-12-06T07:00:02Z".into(),
+                custom_type: Some("metis-pi:interaction-summary:v1".into()),
+                tool_call_id: None,
+                parent_tool_call_id: None,
+                group_key: None,
+                preview_text: None,
+                body: Some(serde_json::json!({
+                    "type": "custom",
+                    "id": "e-sum",
+                    "customType": "metis-pi:interaction-summary:v1",
+                    "data": {
+                        "schemaVersion": 1,
+                        "elapsedMs": 3289235.919525,
+                        "thinkingMs": 1370412.4,
+                        "outcome": "failed",
+                        "usage": { "input": 11000, "output": 87000 }
+                    }
+                })),
+                body_ref: None,
+                truncated: false,
+                oversized: false,
+                raw_bytes: 160,
+            },
+            HistoryItem {
+                entry_id: "e-comp".into(),
+                parent_id: Some("e-sum".into()),
+                entry_type: "compaction".into(),
+                role: None,
+                timestamp: "2026-12-06T07:00:03Z".into(),
+                custom_type: None,
+                tool_call_id: None,
+                parent_tool_call_id: None,
+                group_key: None,
+                preview_text: Some("Compacted summary".into()),
+                body: Some(serde_json::json!({
+                    "type": "compaction",
+                    "id": "e-comp",
+                    "tokensBefore": 400224,
+                    "summary": "Compacted summary",
+                    "details": {
+                        "usage": { "input": 100000, "cacheRead": 20000, "cacheWrite": 3456 }
+                    }
+                })),
+                body_ref: None,
+                truncated: false,
+                oversized: false,
+                raw_bytes: 160,
+            },
+            HistoryItem {
+                entry_id: "e-pruner".into(),
+                parent_id: Some("e-comp".into()),
+                entry_type: "custom_message".into(),
+                role: None,
+                timestamp: "2026-12-06T07:00:04Z".into(),
+                custom_type: Some("context-prune-summary".into()),
+                tool_call_id: None,
+                parent_tool_call_id: None,
+                group_key: None,
+                preview_text: Some("pruned body".into()),
+                body: Some(serde_json::json!({
+                    "type": "custom_message",
+                    "id": "e-pruner",
+                    "customType": "context-prune-summary",
+                    "content": "pruned body",
+                    "details": { "turnIndex": 3, "toolCallIds": ["tc-1", "tc-2"] }
+                })),
+                body_ref: None,
+                truncated: false,
+                oversized: false,
+                raw_bytes: 140,
+            },
+        ];
+
+        let _ = store.apply_history_page(
+            Some(&req),
+            HistoryPagePayload {
+                snapshot: sample_snapshot("e-pruner"),
+                items,
+                older_cursor: None,
+                newer_cursor: None,
+                has_more_older: false,
+                has_more_newer: false,
+                high_water_seq: 1,
+                active_run_ids: Vec::new(),
+                skipped_hidden: 0,
+                budget_exhausted: false,
+                stale: false,
+                viewport_generation: generation,
+            },
+        );
+        let vp = store.build_viewport(120, 80, &theme, false, ThinkingDisplayMode::Hidden);
+        let joined = vp.rows.iter().map(|r| r.plain_text()).collect::<Vec<_>>().join("\n");
+        assert_eq!(joined.matches("Thought").count(), 1, "consecutive thinking blocks must coalesce:\n{joined}");
+        assert!(joined.contains("Ended after 54m 49s"), "float elapsedMs must format:\n{joined}");
+        assert!(joined.contains("thought for 22m 50s"), "float thinkingMs must format:\n{joined}");
+        assert!(joined.contains("legacy status unverified"), "v1 failed outcome:\n{joined}");
+        assert!(joined.contains("Compacted · estimated context: 400,224 tokens"), "{joined}");
+        assert!(joined.contains("Summary request input (provider-reported): 123,456 tokens"), "{joined}");
+        assert!(joined.contains("[pruner] Turn 3 summary (2 tools)"), "{joined}");
+
+        let w_entry = store.get_entry("e-write").expect("write entry");
+        assert!(
+            w_entry.hydrated.as_ref().unwrap().tool_card.as_ref().unwrap().card.diff.is_some(),
+            "metisWriteDiff must hydrate into card.diff"
+        );
+    }
 }

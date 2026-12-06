@@ -8,6 +8,7 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { adaptRuntimeToAdapter, createBootPrompter } from "../../src/tui-host/cli.ts";
+import { extractBoundedToolDiff, summarizeToolArgsFor } from "../../src/tui-host/stream-helpers.ts";
 import {
 	BINARY_BLOB_KIND,
 	BINARY_BLOCK_DELTA_CAPABILITY,
@@ -3346,4 +3347,26 @@ test("NativeHostServer controlled GC requires bounded semi-space unless forced",
 	assert.notEqual(server.controlledGcTimer, undefined);
 	await gcDone;
 	assert.equal(gcCalls, 1);
+});
+
+test("stream-helpers summarize exec_command, write_stdin, subagents, and extract metisWriteDiff", () => {
+	assert.equal(summarizeToolArgsFor("exec_command", { cmd: "set -euo pipefail\nls -la" }), "set -euo pipefail\nls -la");
+	assert.equal(summarizeToolArgsFor("write_stdin", { session_id: 7, chars: "y\n" }), "#7 (input)");
+	assert.equal(summarizeToolArgsFor("write_stdin", { session_id: 7, chars: "" }), "#7");
+	assert.equal(summarizeToolArgsFor("subagents_wait_agent", { agent_ids: ["a1", "a2"] }), "a1, a2");
+	assert.equal(summarizeToolArgsFor("pi_spawn_agent", { name: "auditor" }), "auditor");
+
+	const diff = extractBoundedToolDiff({
+		details: {
+			metisWriteDiff: {
+				kind: "added",
+				rows: [
+					{ kind: "context", content: "line 1" },
+					{ kind: "remove", content: "old" },
+					{ kind: "add", content: "new" },
+				],
+			},
+		},
+	});
+	assert.equal(diff, "@@ -1,2 +1,2 @@\n line 1\n-old\n+new");
 });

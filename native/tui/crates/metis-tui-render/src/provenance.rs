@@ -561,14 +561,68 @@ fn pop_trailing_spaces(atoms: &mut Vec<Atom<'_>>, cur_w: &mut usize) -> String {
     " ".repeat(count)
 }
 
+fn is_cjk_no_line_start(cluster: &str) -> bool {
+    let Some(ch) = cluster.chars().next() else {
+        return false;
+    };
+    matches!(
+        ch,
+        '、' | '。'
+            | '，'
+            | '；'
+            | '：'
+            | '？'
+            | '！'
+            | '）'
+            | '】'
+            | '》'
+            | '」'
+            | '』'
+            | '〉'
+            | '〕'
+            | '］'
+            | '｝'
+            | '”'
+            | '’'
+            | '…'
+            | '—'
+            | '·'
+            | '％'
+    )
+}
+
 fn tokenize_atoms(atoms: &[Atom<'_>]) -> Vec<Token> {
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<Token> = Vec::new();
     let mut cur_start = 0usize;
     let mut cur_w = 0usize;
     let mut cur_space: Option<bool> = None;
 
     for (idx, atom) in atoms.iter().enumerate() {
         let is_space = atom.grapheme == " ";
+        if !is_space && is_cjk_no_line_start(atom.grapheme) {
+            if idx == cur_start
+                && let Some(prev) = tokens.last_mut()
+                && !prev.is_space
+            {
+                prev.range.end = idx + 1;
+                prev.width += atom.width;
+                cur_start = idx + 1;
+                cur_w = 0;
+                cur_space = None;
+                continue;
+            }
+            if cur_space == Some(false) && idx > cur_start {
+                tokens.push(Token {
+                    range: cur_start..idx + 1,
+                    width: cur_w + atom.width,
+                    is_space: false,
+                });
+                cur_start = idx + 1;
+                cur_w = 0;
+                cur_space = None;
+                continue;
+            }
+        }
         if !is_space && is_cjk_breakable(atom.grapheme) {
             if idx > cur_start {
                 tokens.push(Token {
@@ -988,6 +1042,25 @@ mod tests {
         assert_eq!(
             SelectionExtractor::extract(&dec_rows, SelectionRange::new(0, 0, 1, 10)).as_deref(),
             Some("abcdefgh")
+        );
+    }
+
+    #[test]
+    fn cjk_kinsoku_keeps_closing_and_separating_punctuation_off_line_start() {
+        let sample = "一二三；四五六、七八（九十）。";
+        let rows = wrap_spans(&[WrapInputSpan::content(sample, Style::new())], 6, &WrapOptions::default());
+        assert!(rows.len() >= 3);
+        for row in &rows {
+            let text = row.plain_text();
+            let first = text.chars().next().unwrap_or(' ');
+            assert!(
+                !matches!(first, '；' | '、' | '）' | '。' | '，' | '：'),
+                "line must not start with forbidden CJK punctuation: {text:?}"
+            );
+        }
+        assert_eq!(
+            SelectionExtractor::extract(&rows, SelectionRange::new(0, 0, rows.len() - 1, 12)).as_deref(),
+            Some(sample)
         );
     }
 }

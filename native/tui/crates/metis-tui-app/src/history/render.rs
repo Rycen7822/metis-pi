@@ -148,18 +148,40 @@ fn full_bg_blank_row(width: usize, bg: Color) -> StyledRow {
 }
 
 fn format_compact_duration(ms: u64) -> String {
-    let total_secs = ms / 1000;
+    let total_secs = (ms + 500) / 1000;
     if total_secs < 60 {
         return format!("{total_secs}s");
     }
     let mins = total_secs / 60;
     let secs = total_secs % 60;
     if mins < 60 {
-        return format!("{mins}m {secs:02}s");
+        return format!("{mins}m {secs}s");
     }
     let hours = mins / 60;
     let rem_min = mins % 60;
-    format!("{hours}h {rem_min:02}m {secs:02}s")
+    format!("{hours}h {rem_min}m {secs}s")
+}
+
+fn json_ms(v: &Value, key: &str) -> Option<u64> {
+    let n = v.get(key)?;
+    if let Some(u) = n.as_u64() {
+        return Some(u);
+    }
+    n.as_f64()
+        .filter(|f| f.is_finite() && *f >= 0.0)
+        .map(|f| f.round() as u64)
+}
+
+fn format_with_commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 fn format_compact_tokens(n: u64) -> String {
@@ -183,27 +205,32 @@ fn render_turn_summary_rows(
     let data = payload
         .and_then(|v| v.get("data").or_else(|| v.get("details")))
         .or(payload);
-    let elapsed_ms = data
-        .and_then(|d| d.get("elapsedMs"))
+    let elapsed_ms = data.and_then(|d| json_ms(d, "elapsedMs")).unwrap_or(0);
+    let thinking_ms = data.and_then(|d| json_ms(d, "thinkingMs")).unwrap_or(0);
+    let schema_ver = data
+        .and_then(|d| d.get("schemaVersion"))
         .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let thinking_ms = data
-        .and_then(|d| d.get("thinkingMs"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .unwrap_or(2);
     let outcome = data
         .and_then(|d| d.get("outcome"))
         .and_then(Value::as_str)
         .unwrap_or("completed");
     let dur = format_compact_duration(elapsed_ms);
-    let head = match outcome {
-        "failed" | "error" => format!("Failed after {dur}"),
-        "interrupted" | "aborted" => format!("Interrupted after {dur}"),
-        "incomplete" | "length" => format!("Ended after {dur}"),
-        _ => format!("Worked for {dur}"),
-    };
-    let mut parts = vec![head];
-    if thinking_ms >= 1000 {
+    let mut parts = Vec::new();
+    if schema_ver == 1 && outcome == "failed" {
+        parts.push(format!("Ended after {dur}"));
+        parts.push("legacy status unverified".to_string());
+    } else {
+        let head = match outcome {
+            "failed" | "error" => format!("Failed after {dur}"),
+            "interrupted" | "aborted" => format!("Interrupted after {dur}"),
+            "incomplete" | "length" => format!("Ended after {dur} · output limit"),
+            "unknown" => format!("Ended after {dur}"),
+            _ => format!("Worked for {dur}"),
+        };
+        parts.push(head);
+    }
+    if thinking_ms > 0 {
         parts.push(format!("thought for {}", format_compact_duration(thinking_ms)));
     }
     let usage = data.and_then(|d| d.get("usage"));
@@ -368,23 +395,41 @@ pub(super) fn render_doc_entry(
             let inner_w = width.saturating_sub(OUTPUT_PAD * 2).max(1);
             let mut sep_emitted = false;
             let mut prev_was_thinking = false;
-            for block in &body.blocks {
+            let mut b_idx = 0usize;
+            while b_idx < body.blocks.len() {
+                let block = &body.blocks[b_idx];
                 if block.block_kind == "thinking" {
-                    let card = ThinkingBlockCard::new(&block.text, None);
-                    let t_opts = ThinkingRenderOptions {
-                        peek_lines: ctx.thinking_peek_lines,
-                        show_rail: ctx.thinking_rail,
-                        is_streaming: entry.is_live,
-                        peek_scroll_top: ctx.thinking_peek_scroll_top,
-                        color_cap: ctx.color_cap,
-                    };
-                    let (t_rows, total_body) = card.render_rows_with_options(width, theme, ctx.thinking_mode, t_opts);
-                    thinking_body_rows = thinking_body_rows.max(total_body);
-                    if !t_rows.is_empty() {
-                        rows.extend(t_rows);
-                        prev_was_thinking = true;
+                    let mut combined = String::new();
+                    while b_idx < body.blocks.len() && body.blocks[b_idx].block_kind == "thinking" {
+                        let t = body.blocks[b_idx].text.trim();
+                        if !t.is_empty() {
+                            if !combined.is_empty() {
+                                combined.push_str("\n\n");
+                            }
+                            combined.push_str(t);
+                        }
+                        b_idx += 1;
                     }
-                } else if !block.text.is_empty() {
+                    if !combined.is_empty() {
+                        let card = ThinkingBlockCard::new(&combined, None);
+                        let t_opts = ThinkingRenderOptions {
+                            peek_lines: ctx.thinking_peek_lines,
+                            show_rail: ctx.thinking_rail,
+                            is_streaming: entry.is_live,
+                            peek_scroll_top: ctx.thinking_peek_scroll_top,
+                            color_cap: ctx.color_cap,
+                        };
+                        let (t_rows, total_body) = card.render_rows_with_options(width, theme, ctx.thinking_mode, t_opts);
+                        thinking_body_rows = thinking_body_rows.max(total_body);
+                        if !t_rows.is_empty() {
+                            rows.extend(t_rows);
+                            prev_was_thinking = true;
+                        }
+                    }
+                    continue;
+                }
+                b_idx += 1;
+                if !block.text.is_empty() {
                     if ctx.separator_before && !sep_emitted {
                         sep_emitted = true;
                         rows.push(StyledRow::decoration(
@@ -467,7 +512,10 @@ pub(super) fn render_doc_entry(
                 .and_then(Value::as_u64);
             let summary_line = if is_compaction {
                 match tokens_before {
-                    Some(tok) => format!("Compacted · estimated context: {tok} tokens (Ctrl+O to expand)"),
+                    Some(tok) => format!(
+                        "Compacted · estimated context: {} tokens (Ctrl+O to expand)",
+                        format_with_commas(tok)
+                    ),
                     None => "Compacted summary (Ctrl+O to expand)".to_string(),
                 }
             } else {
@@ -480,6 +528,26 @@ pub(super) fn render_doc_entry(
                 ],
                 RowBreakKind::HardNewline,
             ));
+            if is_compaction
+                && let Some(usage) = body
+                    .custom_payload
+                    .as_ref()
+                    .and_then(|v| v.get("usage").or_else(|| v.get("details").and_then(|d| d.get("usage"))))
+            {
+                let total_in = usage.get("input").and_then(Value::as_u64).unwrap_or(0)
+                    + usage.get("cacheRead").and_then(Value::as_u64).unwrap_or(0)
+                    + usage.get("cacheWrite").and_then(Value::as_u64).unwrap_or(0);
+                if total_in > 0 {
+                    let sub = format!(
+                        " Summary request input (provider-reported): {} tokens",
+                        format_with_commas(total_in)
+                    );
+                    rows.push(StyledRow::decoration(
+                        vec![StyledSpan::new(sub, theme.fg(ThemeToken::Dim))],
+                        RowBreakKind::HardNewline,
+                    ));
+                }
+            }
             if effective_expanded {
                 let text = join_text_blocks(&body.blocks);
                 if !text.is_empty() {
@@ -498,11 +566,24 @@ pub(super) fn render_doc_entry(
                 .and_then(|d| d.get("summaryLine"))
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .unwrap_or_else(|| "Pruned turn summary (Ctrl+O to expand)".to_string());
+                .unwrap_or_else(|| {
+                    let turn = details
+                        .and_then(|d| d.get("turnIndex"))
+                        .and_then(Value::as_u64)
+                        .map_or_else(|| "?".to_string(), |n| n.to_string());
+                    let count = details
+                        .and_then(|d| d.get("toolCallRefs").or_else(|| d.get("toolCallIds")))
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    format!(
+                        "Turn {turn} summary ({count} tool{})",
+                        if count == 1 { "" } else { "s" }
+                    )
+                });
             rows.push(StyledRow::decoration(
                 vec![
                     StyledSpan::new(" [pruner] ", theme.fg(ThemeToken::Accent).bold()),
-                    StyledSpan::new(summary, theme.fg(ThemeToken::Muted)),
+                    StyledSpan::new(summary, theme.fg(ThemeToken::Accent)),
                 ],
                 RowBreakKind::HardNewline,
             ));
@@ -556,15 +637,21 @@ pub(super) fn render_doc_entry(
             }
         }
         EntryKind::Notice => {
-            let warn = theme.fg(ThemeToken::Warning);
+            let text = join_text_blocks(&body.blocks);
+            let style = if text.starts_with("Error:") {
+                theme.fg(ThemeToken::Error)
+            } else if text.starts_with("Warning:") {
+                theme.fg(ThemeToken::Warning)
+            } else {
+                theme.fg(ThemeToken::Muted)
+            };
             let opts = WrapOptions {
-                first_prefix: vec![(StyledSpan::new(" ! ", warn.bold()), CopySpanKind::Decoration)],
-                continuation_prefix: vec![(StyledSpan::new("   ", warn), CopySpanKind::Decoration)],
+                first_prefix: vec![(StyledSpan::new(" ", style), CopySpanKind::Decoration)],
+                continuation_prefix: vec![(StyledSpan::new(" ", style), CopySpanKind::Decoration)],
                 final_break: RowBreakKind::BlockBoundary,
                 preserve_whitespace: false,
             };
-            let text = join_text_blocks(&body.blocks);
-            rows.extend(wrap_spans(&[WrapInputSpan::content(text, warn)], width, &opts));
+            rows.extend(wrap_spans(&[WrapInputSpan::content(text, style)], width, &opts));
         }
     }
 

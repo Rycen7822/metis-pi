@@ -371,7 +371,22 @@ async fn real_rust_to_node_tui_host_full_lifecycle_trust_1050_history_stream_abo
     })
     .await;
     let initial_count = app.store.doc.len();
-    assert!(initial_count > 0 && initial_count <= 64, "tail page must stay bounded (got {initial_count})");
+    let history_count = app
+        .store
+        .doc
+        .entries()
+        .iter()
+        .filter(|e| !matches!(e.kind, metis_tui_app::history::EntryKind::Notice))
+        .count();
+    assert!(history_count > 0 && history_count <= 64, "tail page must stay bounded (got {history_count})");
+    assert!(
+        app.store.doc.get_entry("startup-diag-1-0").is_some(),
+        "startup diagnostics must render in scrollable transcript"
+    );
+    assert!(
+        app.store.notifications.is_empty(),
+        "startup diagnostics must not remain pinned in toast dock"
+    );
     assert!(app.store.doc.has_more_older(), "1,050-entry session must expose older pages");
     assert!(
         app.store.doc.get_entry("e-cold-huge").is_some_and(|e| e.oversized && e.truncated),

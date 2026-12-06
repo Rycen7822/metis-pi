@@ -1477,12 +1477,26 @@ function summarizeToolArgsFor(toolName, args, maxChars = DEFAULT_MAX_TOOL_ARGS_S
       return boundSingleLine(`${p}${suffix}`, maxChars);
     }
   }
-  if (lower === "bash" || lower === "powershell") {
-    const cmd = typeof rec.command === "string" ? rec.command.replace(/\r\n?/g, "\n").trim() : "";
+  if (lower === "bash" || lower === "powershell" || lower === "exec_command" || lower === "exec-command") {
+    const rawCmd = typeof rec.command === "string" ? rec.command : typeof rec.cmd === "string" ? rec.cmd : "";
+    const cmd = rawCmd.replace(/\r\n?/g, "\n").trim();
     if (cmd) {
       const cap = Math.max(maxChars, 600);
       return cmd.length > cap ? `${cmd.slice(0, cap - 1)}\u2026` : cmd;
     }
+  }
+  if (lower === "write_stdin") {
+    const sid = rec.session_id ?? rec.sessionId;
+    const chars = typeof rec.chars === "string" ? rec.chars : "";
+    if (sid !== void 0) {
+      return chars.length > 0 ? `#${sid} (input)` : `#${sid}`;
+    }
+  }
+  if (lower.startsWith("subagents_") || lower.startsWith("pi_")) {
+    const canonical = lower.replace(/^pi_/, "subagents_");
+    const direct = typeof rec.name === "string" ? rec.name : typeof rec.agent_id === "string" ? rec.agent_id : typeof rec.run_id === "string" ? rec.run_id : canonical === "subagents_list_agents" && typeof rec.query === "string" ? rec.query : Array.isArray(rec.agent_ids) ? rec.agent_ids.map(String).join(", ") : Array.isArray(rec.run_ids) ? `${rec.run_ids.length} run(s)` : "";
+    if (direct) return boundSingleLine(direct, maxChars);
+    return void 0;
   }
   if (lower === "grep" || lower === "ffgrep" || lower === "neural_search" || lower === "neural-search") {
     const params = (lower === "neural_search" || lower === "neural-search") && rec.params && typeof rec.params === "object" ? rec.params : rec;
@@ -1493,12 +1507,40 @@ function summarizeToolArgsFor(toolName, args, maxChars = DEFAULT_MAX_TOOL_ARGS_S
   }
   return summarizeToolArgs(args, maxChars);
 }
+function formatMetisWriteDiff(raw) {
+  if (!raw || typeof raw !== "object") return void 0;
+  const rows = raw.rows;
+  if (!Array.isArray(rows) || rows.length === 0) return void 0;
+  let oldCount = 0;
+  let newCount = 0;
+  const body = [];
+  for (const entry of rows) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry;
+    const content = typeof rec.content === "string" ? rec.content : "";
+    if (rec.kind === "add") {
+      newCount += 1;
+      body.push(`+${content}`);
+    } else if (rec.kind === "remove") {
+      oldCount += 1;
+      body.push(`-${content}`);
+    } else if (rec.kind === "context") {
+      oldCount += 1;
+      newCount += 1;
+      body.push(` ${content}`);
+    }
+  }
+  if (body.length === 0) return void 0;
+  return `@@ -${oldCount > 0 ? 1 : 0},${oldCount} +${newCount > 0 ? 1 : 0},${newCount} @@
+${body.join("\n")}`;
+}
 function extractBoundedToolDiff(value, maxChars = 65536) {
   if (!value || typeof value !== "object") return void 0;
   const details = value.details;
   if (!details || typeof details !== "object") return void 0;
-  const diff = details.diff;
-  if (typeof diff !== "string" || !diff.trim()) return void 0;
+  const d = details;
+  const diff = typeof d.diff === "string" && d.diff.trim() ? d.diff : formatMetisWriteDiff(d.metisWriteDiff);
+  if (!diff) return void 0;
   return diff.length > maxChars ? diff.slice(0, maxChars) : diff;
 }
 function extractToolLivePreview(toolName, args, maxChars = 16384) {

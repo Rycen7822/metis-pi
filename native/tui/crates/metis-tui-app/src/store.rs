@@ -136,6 +136,7 @@ pub struct AppStore {
     pub bg_shell: BackgroundShellWidget,
     pub condense_progress: CondenseProgressWidget,
     pub notifications: VecDeque<ToastNotification>,
+    pending_startup_diagnostics: Vec<(NotifyLevel, String)>,
     pub tools_expanded: bool,
     pub thinking_mode: ThinkingDisplayMode,
     pub boot_resume_loading: bool,
@@ -189,6 +190,7 @@ impl AppStore {
                 saved_tokens: 0,
             },
             notifications: VecDeque::new(),
+            pending_startup_diagnostics: Vec::new(),
             tools_expanded: false,
             thinking_mode: ThinkingDisplayMode::Hidden,
             boot_resume_loading: false,
@@ -290,6 +292,43 @@ impl AppStore {
         });
     }
 
+    fn flush_startup_diagnostics_into_doc(&mut self) {
+        if self.pending_startup_diagnostics.is_empty() {
+            return;
+        }
+        let diags = std::mem::take(&mut self.pending_startup_diagnostics);
+        let epoch = self.session_epoch;
+        for (idx, (level, raw_msg)) in diags.into_iter().enumerate() {
+            let trimmed = raw_msg.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let text = match level {
+                NotifyLevel::Error => {
+                    if trimmed.starts_with("Error:") {
+                        trimmed.to_string()
+                    } else {
+                        format!("Error: {trimmed}")
+                    }
+                }
+                NotifyLevel::Warning => {
+                    if trimmed.starts_with("Warning:") {
+                        trimmed.to_string()
+                    } else {
+                        format!("Warning: {trimmed}")
+                    }
+                }
+                NotifyLevel::Info | NotifyLevel::Unknown(_) => trimmed.to_string(),
+            };
+            self.doc.push_local_entry(
+                format!("startup-diag-{epoch}-{idx}"),
+                EntryKind::Notice,
+                text,
+                false,
+            );
+        }
+    }
+
     pub fn toggle_tools_expanded(&mut self) -> bool {
         self.tools_expanded = !self.tools_expanded;
         self.tools_expanded
@@ -370,9 +409,12 @@ impl AppStore {
                 self.boot_resume_loading = false;
                 self.session_epoch = self.session_epoch.saturating_add(1);
                 let conn_id = p.snapshot.connection_id.clone();
-                for diag in p.diagnostics {
-                    self.push_notification(diag.level, diag.message);
-                }
+                self.pending_startup_diagnostics = p
+                    .diagnostics
+                    .into_iter()
+                    .filter(|d| !d.message.trim().is_empty())
+                    .map(|d| (d.level, d.message))
+                    .collect();
                 let cancelled = self.doc.reset_for_session(Some(p.snapshot));
                 if !cancelled.is_empty() {
                     effects.push(StoreEffect::CancelOps(cancelled));
@@ -398,6 +440,9 @@ impl AppStore {
             Message::HistoryPage(page) => {
                 match self.doc.apply_history_page(req_id.as_deref(), page) {
                     PageApplyOutcome::Applied { drained_live_events, .. } => {
+                        if !self.doc.awaiting_initial_open() {
+                            self.flush_startup_diagnostics_into_doc();
+                        }
                         for queued in drained_live_events {
                             effects.extend(self.reduce_envelope(queued));
                         }

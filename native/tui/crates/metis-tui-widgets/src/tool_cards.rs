@@ -322,8 +322,7 @@ impl KnownToolKind {
             Self::Condense
         } else if name.eq_ignore_ascii_case("subagents")
             || name.eq_ignore_ascii_case("subagent")
-            || name.eq_ignore_ascii_case("pi_spawn")
-            || name.eq_ignore_ascii_case("pi_view")
+            || is_subagent_tool_name(name)
         {
             Self::Subagents
         } else {
@@ -370,6 +369,7 @@ pub struct CompactToolCard {
     pub truncated: bool,
     pub total_lines: Option<usize>,
     pub expanded_override: Option<bool>,
+    pub history_missing_result: bool,
 }
 
 impl CompactToolCard {
@@ -387,6 +387,7 @@ impl CompactToolCard {
             truncated: false,
             total_lines: None,
             expanded_override: None,
+            history_missing_result: false,
         }
     }
 
@@ -459,6 +460,9 @@ impl CompactToolCard {
         }
         if kind == KnownToolKind::Codemode {
             return self.render_codemode_card(ctx, header_prefix, body_prefix, expanded);
+        }
+        if kind == KnownToolKind::Subagents {
+            return self.render_subagent_card(ctx, header_prefix, body_prefix, expanded, running, is_err);
         }
 
         let diff_stats = self.diff.as_ref().map(|payload| match payload {
@@ -843,7 +847,57 @@ impl CompactToolCard {
             "Ran"
         };
 
-        let raw_cmd = self.args_summary.as_deref().unwrap_or("").trim();
+        let is_write_stdin = self.tool_name.eq_ignore_ascii_case("write_stdin");
+        if is_write_stdin {
+            let summary_raw = self.args_summary.as_deref().unwrap_or("").trim();
+            let interacted = summary_raw.ends_with("(input)");
+            let subject = summary_raw.strip_suffix("(input)").unwrap_or(summary_raw).trim();
+            let marker = if interacted { "↳ " } else { "• " };
+            let title = if interacted {
+                "Interacted with background terminal"
+            } else {
+                "Waited for background terminal"
+            };
+            let mut header_spans: Vec<StyledSpan> = Vec::new();
+            if !header_prefix.is_empty() {
+                header_spans.push(StyledSpan::new(header_prefix, dim));
+            }
+            header_spans.push(StyledSpan::new(marker, bullet_style));
+            header_spans.push(StyledSpan::new(title, theme.fg(ThemeToken::ToolTitle).bold()));
+            if !subject.is_empty() {
+                header_spans.push(StyledSpan::new(format!(" {subject}"), theme.fg(ThemeToken::Muted)));
+            }
+            let mut rows = vec![StyledRow::decoration(
+                clip_styled_spans(&header_spans, width),
+                RowBreakKind::HardNewline,
+            )];
+            let (_, body_out) = split_exec_command_output(&self.output_preview);
+            if !body_out.trim().is_empty() {
+                append_codemode_output_rows(
+                    body_out,
+                    body_prefix,
+                    width,
+                    theme,
+                    if is_err { theme.fg(ThemeToken::Error) } else { theme.fg(ThemeToken::ToolOutput).dim() },
+                    if expanded { EXPANDED_MAX_LINES } else { COLLAPSED_PREVIEW_LINES },
+                    &mut rows,
+                );
+            }
+            return rows;
+        }
+
+        let (parsed_cmd, stripped_out) = if self.kind() == KnownToolKind::ExecCommand {
+            split_exec_command_output(&self.output_preview)
+        } else {
+            (None, self.output_preview.as_str())
+        };
+        let raw_cmd = self
+            .args_summary
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(parsed_cmd)
+            .unwrap_or("")
+            .trim();
         let clean_cmd = sanitize_untrusted(raw_cmd, SanitizeMode::Multiline);
         let cmd_lines: Vec<&str> = clean_cmd.lines().collect();
         let highlighted_cmd = if !cmd_lines.is_empty() {
@@ -895,7 +949,7 @@ impl CompactToolCard {
             ));
         }
 
-        let raw_out = &self.output_preview;
+        let raw_out = stripped_out;
         if raw_out.trim().is_empty() {
             if is_err {
                 rows.push(rail_notice_row(
@@ -906,7 +960,7 @@ impl CompactToolCard {
                     dim,
                     theme.fg(ThemeToken::Error),
                 ));
-            } else if !running {
+            } else if !running && !self.history_missing_result {
                 rows.push(rail_notice_row(body_prefix, "  └ ", "(no output)", width, dim, dim));
             }
             return rows;
@@ -977,6 +1031,102 @@ impl CompactToolCard {
                 RowBreakKind::HardNewline,
             ));
             rows.extend(physical[physical.len() - tail_n..].iter().cloned());
+        }
+        rows
+    }
+
+    fn render_subagent_card(
+        &self,
+        ctx: &CardRenderCtx<'_>,
+        header_prefix: &str,
+        body_prefix: &str,
+        expanded: bool,
+        running: bool,
+        is_err: bool,
+    ) -> Vec<StyledRow> {
+        let width = ctx.width;
+        let theme = ctx.theme;
+        let dim = theme.fg(ThemeToken::Dim);
+        let bullet_style = match self.status {
+            ToolCardStatus::Pending | ToolCardStatus::Running => dim,
+            ToolCardStatus::Succeeded { .. } => theme.fg(ThemeToken::Success),
+            ToolCardStatus::Failed { .. } => theme.fg(ThemeToken::Error),
+        };
+        let (active, complete) = subagent_tool_titles(&self.tool_name);
+        let title_text = if is_err {
+            format!("{active} failed")
+        } else if running {
+            active.to_string()
+        } else {
+            complete.to_string()
+        };
+        let title_style = if is_err {
+            theme.fg(ThemeToken::Error).bold()
+        } else {
+            theme.fg(ThemeToken::ToolTitle).bold()
+        };
+        let mut header_spans: Vec<StyledSpan> = Vec::new();
+        if !header_prefix.is_empty() {
+            header_spans.push(StyledSpan::new(header_prefix, dim));
+        }
+        header_spans.push(StyledSpan::new("• ", bullet_style));
+        header_spans.push(StyledSpan::new(title_text, title_style));
+        if let Some(target) = self.args_summary.as_deref().filter(|s| !s.trim().is_empty()) {
+            let clean = sanitize_untrusted(target.trim(), SanitizeMode::SingleLine);
+            header_spans.push(StyledSpan::new(format!(" {clean}"), theme.fg(ThemeToken::Accent)));
+        }
+        let mut rows = vec![StyledRow::decoration(
+            clip_styled_spans(&header_spans, width),
+            RowBreakKind::HardNewline,
+        )];
+        if running || self.output_preview.trim().is_empty() {
+            return rows;
+        }
+        if is_err || expanded {
+            append_codemode_output_rows(
+                &self.output_preview,
+                body_prefix,
+                width,
+                theme,
+                if is_err { theme.fg(ThemeToken::Error) } else { theme.fg(ThemeToken::ToolOutput).dim() },
+                if expanded { EXPANDED_MAX_LINES } else { COLLAPSED_PREVIEW_LINES },
+                &mut rows,
+            );
+            return rows;
+        }
+        if let Some((summary_line, warning_line)) = summarize_subagent_json(&self.tool_name, &self.output_preview) {
+            let has_summary = !summary_line.is_empty();
+            if has_summary {
+                rows.push(rail_notice_row(
+                    body_prefix,
+                    "  └ ",
+                    summary_line,
+                    width,
+                    dim,
+                    theme.fg(ThemeToken::Muted),
+                ));
+            }
+            if let Some(warn) = warning_line {
+                let conn = if has_summary { "    " } else { "  └ " };
+                rows.push(rail_notice_row(
+                    body_prefix,
+                    conn,
+                    warn,
+                    width,
+                    dim,
+                    theme.fg(ThemeToken::Warning),
+                ));
+            }
+        } else {
+            append_codemode_output_rows(
+                &self.output_preview,
+                body_prefix,
+                width,
+                theme,
+                theme.fg(ThemeToken::ToolOutput).dim(),
+                COLLAPSED_PREVIEW_LINES,
+                &mut rows,
+            );
         }
         rows
     }
@@ -1185,6 +1335,19 @@ impl CodemodeTreeCard {
                     i += 1;
                 }
             }
+            if visible.iter().any(|c| c.root.history_missing_result) {
+                out.push(StyledRow::decoration(
+                    vec![StyledSpan::new(
+                        truncate_to_width(
+                            &format!("{body_prefix}Nested results unavailable (history or display cache limit)"),
+                            ctx.width,
+                            "…",
+                        ),
+                        dim,
+                    )],
+                    RowBreakKind::HardNewline,
+                ));
+            }
         }
 
         if !running && !self.root.output_preview.trim().is_empty() {
@@ -1263,6 +1426,202 @@ impl CodemodeTreeCard {
         let rows = self.render_rows_arc(usize::from(area.width), theme, global_expanded, color_cap);
         paint_rows_clamped(buf, area, &rows)
     }
+}
+
+fn subagent_suffix(name: &str) -> Option<String> {
+    let lower = name.trim().to_ascii_lowercase();
+    lower
+        .strip_prefix("subagents_")
+        .or_else(|| lower.strip_prefix("pi_"))
+        .map(str::to_string)
+}
+
+fn is_subagent_tool_name(name: &str) -> bool {
+    matches!(
+        subagent_suffix(name).as_deref(),
+        Some(
+            "spawn_agent"
+                | "wait_agent"
+                | "list_agents"
+                | "inspect_agent"
+                | "agent_result"
+                | "answer_agent"
+                | "send_message"
+                | "followup_task"
+                | "interrupt_agent"
+                | "spawn"
+                | "view"
+        )
+    )
+}
+
+fn subagent_tool_titles(name: &str) -> (&'static str, &'static str) {
+    match subagent_suffix(name).as_deref() {
+        Some("spawn_agent" | "spawn") => ("Starting subagent", "Started subagent"),
+        Some("wait_agent") => ("Waiting for subagents", "Waited for subagents"),
+        Some("list_agents") => ("Listing subagents", "Listed subagents"),
+        Some("inspect_agent" | "view") => ("Inspecting subagent", "Inspected subagent"),
+        Some("agent_result") => ("Reading subagent result", "Read subagent result"),
+        Some("answer_agent") => ("Answering subagent", "Answered subagent"),
+        Some("send_message") => ("Messaging subagent", "Messaged subagent"),
+        Some("followup_task") => ("Assigning subagent task", "Assigned subagent task"),
+        Some("interrupt_agent") => ("Interrupting subagent", "Interrupted subagent"),
+        _ => ("Subagents", "Subagents"),
+    }
+}
+
+fn summarize_subagent_json(tool_name: &str, raw: &str) -> Option<(String, Option<String>)> {
+    let data: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let obj = data.as_object()?;
+    let suffix = subagent_suffix(tool_name);
+    let summary = match suffix.as_deref() {
+        Some("list_agents") => {
+            let returned = obj.get("agents").and_then(|v| v.as_array()).map_or(0, Vec::len);
+            let total = obj.get("total").and_then(|v| v.as_u64()).unwrap_or(returned as u64);
+            let matched = obj.get("matched").and_then(|v| v.as_u64());
+            if let Some(m) = matched
+                && m != total
+            {
+                format!("{returned} returned · {m} matches · {total} total subagents")
+            } else {
+                format!("{returned} returned · {total} total subagents")
+            }
+        }
+        Some("wait_agent") => {
+            let states: Vec<String> = obj
+                .get("runs")
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r.as_object())
+                .map(|r| {
+                    let who = r
+                        .get("name")
+                        .or_else(|| r.get("id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("run");
+                    let st = r.get("state").and_then(|v| v.as_str()).unwrap_or("returned");
+                    format!("{who}: {st}")
+                })
+                .collect();
+            if states.is_empty() {
+                obj.get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("No runs returned")
+                    .to_string()
+            } else {
+                states.join("; ")
+            }
+        }
+        Some("inspect_agent" | "agent_result" | "view") => {
+            let agent = obj.get("agent").and_then(|v| v.as_object());
+            let run = obj.get("run").and_then(|v| v.as_object());
+            let who = agent
+                .and_then(|a| a.get("name").or_else(|| a.get("id")))
+                .or_else(|| run.and_then(|r| r.get("name").or_else(|| r.get("id"))))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Subagent");
+            let st = agent
+                .and_then(|a| a.get("state"))
+                .or_else(|| run.and_then(|r| r.get("state")))
+                .and_then(|v| v.as_str())
+                .unwrap_or("result available");
+            format!("{who} · {st}")
+        }
+        Some("answer_agent") => {
+            if obj.get("sent").and_then(|v| v.as_bool()).unwrap_or(false) {
+                "Answer sent".to_string()
+            } else {
+                "Answer not sent".to_string()
+            }
+        }
+        Some("interrupt_agent") => {
+            let prev = obj
+                .get("previous_status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let forced = obj.get("forced").and_then(|v| v.as_bool()).unwrap_or(false);
+            if forced {
+                format!("Previous state: {prev} · forced")
+            } else {
+                format!("Previous state: {prev}")
+            }
+        }
+        _ => {
+            let mut parts = Vec::new();
+            if let Some(who) = obj
+                .get("name")
+                .or_else(|| obj.get("agent_id"))
+                .and_then(|v| v.as_str())
+            {
+                parts.push(who.to_string());
+            }
+            let st = obj
+                .get("state")
+                .or_else(|| obj.get("delivery"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Accepted");
+            parts.push(st.to_string());
+            parts.join(" · ")
+        }
+    };
+    let mut warnings = Vec::new();
+    if obj.get("timed_out").and_then(|v| v.as_bool()).unwrap_or(false) {
+        warnings.push("Wait timed out".to_string());
+    }
+    let failed = obj
+        .get("runs")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|r| r.get("state").and_then(|v| v.as_str()) == Some("failed"))
+        .count();
+    if failed > 0 {
+        warnings.push(format!("{failed} subagent(s) failed"));
+    }
+    let questions = obj.get("questions").and_then(|v| v.as_array()).map_or(0, Vec::len);
+    if questions > 0 {
+        warnings.push(format!("{questions} question(s) awaiting an answer"));
+    }
+    let warning = (!warnings.is_empty()).then(|| warnings.join(" · "));
+    Some((summary, warning))
+}
+
+fn split_exec_command_output(raw: &str) -> (Option<&str>, &str) {
+    if let Some(rest) = raw.strip_prefix("Command: ") {
+        if let Some(out_pos) = rest.find("\nOutput:\n") {
+            let cmd_block = rest[..out_pos].trim_end();
+            let cmd = cmd_block
+                .split("\nChunk ID:")
+                .next()
+                .unwrap_or(cmd_block)
+                .split("\nWall time:")
+                .next()
+                .unwrap_or(cmd_block)
+                .split("\nProcess exited with code ")
+                .next()
+                .unwrap_or(cmd_block)
+                .trim();
+            let body = &rest[out_pos + "\nOutput:\n".len()..];
+            return ((!cmd.is_empty()).then_some(cmd), body);
+        }
+        for marker in ["\nWall time:", "\nProcess exited with code ", "\nChunk ID:"] {
+            if let Some(pos) = rest.find(marker) {
+                let cmd = rest[..pos].trim();
+                return ((!cmd.is_empty()).then_some(cmd), "");
+            }
+        }
+        return (None, raw);
+    }
+    if (raw.starts_with("Chunk ID:") || raw.starts_with("Wall time:") || raw.starts_with("Process exited"))
+        && let Some(out_pos) = raw.find("\nOutput:\n")
+    {
+        return (None, &raw[out_pos + "\nOutput:\n".len()..]);
+    }
+    if let Some(body) = raw.strip_prefix("Output:\n") {
+        return (None, body);
+    }
+    (None, raw)
 }
 
 fn format_codemode_duration(ms: u64) -> String {
@@ -1996,6 +2355,7 @@ impl DualHasher {
         }
         self.write_opt_str(card.language.as_deref());
         self.write_u64(u64::from(card.truncated));
+        self.write_u64(u64::from(card.history_missing_result));
         self.write_u64(card.total_lines.unwrap_or(usize::MAX) as u64);
         self.write_u64(match card.expanded_override {
             None => 0,

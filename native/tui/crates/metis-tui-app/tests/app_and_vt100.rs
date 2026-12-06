@@ -4999,3 +4999,117 @@ fn phase5_shortcuts_streaming_steer_followup_clear_queue_and_commands() {
     assert!(resume_app.should_quit, "cancelling -r must exit cleanly instead of stuck disconnected");
     assert_eq!(resume_app.boot_exit_message.as_deref(), Some("No session selected"));
 }
+
+#[test]
+fn parity_startup_diagnostics_scroll_in_transcript_and_jump_to_latest_pill() {
+    let mut app = AppState::new("/repo/metis-pi".into(), false);
+    let ctx = KeyContext::new(false, false);
+    let now = Instant::now();
+    let mut wheel = WheelScrollAccelerator::default();
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(1),
+        Message::HostReady(HostReadyPayload {
+            snapshot: sample_snapshot(),
+            has_model: true,
+            needs_login: false,
+            project_trusted: true,
+            cwd: None,
+            diagnostics: vec![metis_tui_protocol::DiagnosticItem {
+                level: metis_tui_protocol::NotifyLevel::Warning,
+                message: "Extension /ext/foo.ts could not be loaded".into(),
+            }],
+        }),
+    ));
+    assert!(app.store.notifications.is_empty(), "startup diagnostics must not pin toast dock");
+    let mut items = Vec::new();
+    for i in 0..25 {
+        items.push(metis_tui_protocol::HistoryItem {
+            entry_id: format!("m-{i}"),
+            parent_id: None,
+            entry_type: "message".into(),
+            role: Some(if i % 2 == 0 { "user" } else { "assistant" }.into()),
+            timestamp: "2026-12-06T07:00:00Z".into(),
+            custom_type: None,
+            tool_call_id: None,
+            parent_tool_call_id: None,
+            group_key: None,
+            preview_text: Some(format!("Line {i}")),
+            body: Some(json!({
+                "type": "message",
+                "id": format!("m-{i}"),
+                "message": { "role": if i % 2 == 0 { "user" } else { "assistant" }, "content": format!("Line {i}") }
+            })),
+            body_ref: None,
+            truncated: false,
+            oversized: false,
+            raw_bytes: 64,
+        });
+    }
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        Some("hopen-1".into()),
+        Some(2),
+        Message::HistoryPage(metis_tui_protocol::HistoryPagePayload {
+            snapshot: sample_snapshot(),
+            items,
+            older_cursor: None,
+            newer_cursor: None,
+            has_more_older: false,
+            has_more_newer: false,
+            high_water_seq: 2,
+            active_run_ids: Vec::new(),
+            skipped_hidden: 0,
+            budget_exhausted: false,
+            stale: false,
+            viewport_generation: 2,
+        }),
+    ));
+    let bottom_frame = app.render_frame(100, 20);
+    let bottom_text: String = (0..20)
+        .map(|y| (0..100).map(|x| bottom_frame.buffer.get(x, y).map_or(" ", |c| c.grapheme.as_str())).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(bottom_text.contains("Warning: Extension /ext/foo.ts could not be loaded"), "{bottom_text}");
+    assert!(bottom_frame.geometry.jump_to_latest.is_empty(), "pill must be hidden when following tail");
+
+    let _ = app.handle_key_sequence("\x1b[5~", ctx, now);
+    assert!(!app.store.doc.follow_tail());
+    let scrolled_frame = app.render_frame(100, 20);
+    let pill = scrolled_frame.geometry.jump_to_latest;
+    assert!(!pill.is_empty(), "pill must appear when scrolled up");
+    let pill_row: String = (0..100)
+        .map(|x| scrolled_frame.buffer.get(x, pill.y).map_or(" ", |c| c.grapheme.as_str()))
+        .collect();
+    assert!(pill_row.contains("↓ Jump to latest message · Ctrl+End"), "{pill_row}");
+
+    let _ = app.handle_mouse(
+        MouseEvent {
+            button: MouseButton::Left,
+            action: MouseAction::Press,
+            x: pill.x + 2,
+            y: pill.y,
+            modifiers: metis_tui_tty::mouse::MouseModifiers::default(),
+            raw_button: 0,
+        },
+        &mut wheel,
+        now,
+    );
+    let _ = app.handle_mouse(
+        MouseEvent {
+            button: MouseButton::Left,
+            action: MouseAction::Release,
+            x: pill.x + 2,
+            y: pill.y,
+            modifiers: metis_tui_tty::mouse::MouseModifiers::default(),
+            raw_button: 0,
+        },
+        &mut wheel,
+        now,
+    );
+    assert!(app.store.doc.follow_tail(), "clicking jump-to-latest pill must resume follow_tail");
+
+    let _ = app.handle_key_sequence("\x1b[5~", ctx, now);
+    assert!(!app.store.doc.follow_tail());
+    let _ = app.handle_key_sequence("\x1b[8^", ctx, now);
+    assert!(app.store.doc.follow_tail(), "Ctrl+End must jump to latest message");
+}
