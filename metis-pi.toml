@@ -453,3 +453,14 @@ hnswRetentionDays = 15
 enabled = true
 # 启动会话时是否后台自动同步已绑定 models.dev 的自定义 provider 目录。
 autoSync = true
+
+# =============================================================================
+# 10. 用量仪表盘 / Usage dashboard (/usage)
+# =============================================================================
+[usage]
+enabled = true
+# 是否跨会话记忆上次打开的视图（graphs / table / insights）与时间窗口。
+rememberView = false
+rememberPeriod = false
+# [e] 导出 CSV/JSON 的目标目录；留空时默认导出到系统临时目录。
+exportDir = ""
