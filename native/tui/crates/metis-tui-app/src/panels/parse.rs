@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use metis_tui_protocol::DecisionOpenPayload;
 use metis_tui_render::{CopySpanKind, RowBreakKind, StyledRow, StyledSpan, Theme, ThemeToken};
 use metis_tui_widgets::{
-    BgShellSession, BtwAccess, BtwPanel, CondenseFormModal, CondenseProgressWidget, CpActionSpec,
-    CpDetailField, CpDetailSection, CpFieldEditor, CpItem, CustomProvidersState, GoalGateView,
+    BgShellSession, BtwAccess, BtwPanel, CondenseFormModal, CondenseProgressWidget,
+    CustomProvidersState, GoalGateView,
     GoalJudgeViewer, GoalPopup, GoalSnapshot, GoalStatus, GoalWaitBarrier, JudgeTurnView,
     McpServerItem, McpServerStatus, QuestionData, QuestionMode, QuestionOption, QuestionParams,
     SubagentSummary, SubagentViewer, SubagentViewerTab,
@@ -711,132 +711,24 @@ pub(super) fn parse_mcp_servers(v: &Value) -> Vec<McpServerItem> {
 }
 
 pub(super) fn parse_custom_providers_state(v: &Value, fallback_title: &str) -> CustomProvidersState {
-    let parse_editor = |raw: &Value| -> Option<CpFieldEditor> {
-        match str_field(raw, &["kind"]).as_deref() {
-            Some("text") => Some(CpFieldEditor::Text {
-                value: str_field(raw, &["value"]).unwrap_or_default(),
-                placeholder: str_field(raw, &["placeholder"]).unwrap_or_default(),
-            }),
-            Some("choice") => {
-                let choices = raw
-                    .get("choices")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|c| {
-                                let val = str_field(c, &["value"])?;
-                                let label = str_field(c, &["label"]).unwrap_or_else(|| val.clone());
-                                Some((val, label))
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                Some(CpFieldEditor::Choice {
-                    value: str_field(raw, &["value"]).unwrap_or_default(),
-                    choices,
-                })
-            }
-            _ => None,
-        }
-    };
-
-    let items: Vec<CpItem> = v
-        .get("items")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    let value = str_field(item, &["value"])?;
-                    let label = str_field(item, &["label"]).unwrap_or_else(|| value.clone());
-                    let details = item
-                        .get("details")
-                        .and_then(Value::as_array)
-                        .map(|secs| {
-                            secs.iter()
-                                .map(|sec| {
-                                    let fields = sec
-                                        .get("fields")
-                                        .and_then(Value::as_array)
-                                        .map(|fs| {
-                                            fs.iter()
-                                                .map(|f| CpDetailField {
-                                                    label: str_field(f, &["label"]).unwrap_or_default(),
-                                                    value: str_field(f, &["value"]).unwrap_or_default(),
-                                                    source: str_field(f, &["source"]),
-                                                    action: str_field(f, &["action"]),
-                                                    editor: f.get("editor").and_then(parse_editor),
-                                                })
-                                                .collect()
-                                        })
-                                        .unwrap_or_default();
-                                    let lines = sec
-                                        .get("lines")
-                                        .and_then(Value::as_array)
-                                        .map(|ls| {
-                                            ls.iter()
-                                                .filter_map(Value::as_str)
-                                                .map(ToString::to_string)
-                                                .collect()
-                                        })
-                                        .unwrap_or_default();
-                                    CpDetailSection {
-                                        title: str_field(sec, &["title"]).unwrap_or_default(),
-                                        fields,
-                                        lines,
-                                    }
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    Some(CpItem {
-                        value,
-                        label,
-                        description: str_field(item, &["description"]),
-                        tag: str_field(item, &["tag"]),
-                        mark: str_field(item, &["mark"]),
-                        search_text: str_field(item, &["searchText"]).unwrap_or_default(),
-                        details,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let actions: Vec<CpActionSpec> = v
-        .get("actions")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|act| {
-                    let id = str_field(act, &["id"])?;
-                    let label = str_field(act, &["label"]).unwrap_or_else(|| id.clone());
-                    Some(CpActionSpec {
-                        id,
-                        label,
-                        shortcut: str_field(act, &["shortcut"]),
-                        disabled: bool_field(act, &["disabled"]).unwrap_or(false),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    CustomProvidersState {
-        screen: str_field(v, &["screen"]).unwrap_or_else(|| "providers".into()),
-        title: str_field(v, &["title"]).unwrap_or_else(|| fallback_title.to_string()),
-        subtitle: str_field(v, &["subtitle"]),
-        status: str_field(v, &["status"]),
-        busy: str_field(v, &["busy"]),
-        error: str_field(v, &["error"]),
-        field_error: str_field(v, &["fieldError"]),
-        empty: str_field(v, &["empty"]),
-        form_mode: bool_field(v, &["formMode"]).unwrap_or(false),
-        selectable: bool_field(v, &["selectable"]).unwrap_or(false),
-        selected_value: str_field(v, &["selectedValue"]),
-        items,
-        actions,
-        can_go_back: bool_field(v, &["canGoBack"]).unwrap_or(false),
+    let mut state: CustomProvidersState = serde_json::from_value(v.clone()).unwrap_or_default();
+    if state.screen.is_empty() {
+        state.screen = "providers".into();
     }
+    if state.title.is_empty() {
+        state.title = fallback_title.to_string();
+    }
+    for item in &mut state.items {
+        if item.label.is_empty() {
+            item.label = item.value.clone();
+        }
+    }
+    for act in &mut state.actions {
+        if act.label.is_empty() {
+            act.label = act.id.clone();
+        }
+    }
+    state
 }
 
 pub(super) fn plain_styled_row(line: &str, theme: &Theme) -> StyledRow {

@@ -7,17 +7,8 @@ export type ProviderApi =
 export type ProviderStyle = "openai" | "openai-responses" | "anthropic" | "ollama" | "gemini";
 export type ApiKeyMode = "env" | "literal" | "shell" | "none";
 
-export type ReasoningCeiling = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-export const REASONING_LEVELS: readonly ReasoningCeiling[] = [
-  "off",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-];
-export const PI_THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ReasoningCeiling = (typeof THINKING_LEVELS)[number];
 
 export const PROVIDER_APIS: readonly ProviderApi[] = [
   "openai-completions",
@@ -26,32 +17,12 @@ export const PROVIDER_APIS: readonly ProviderApi[] = [
   "google-generative-ai",
 ];
 
-export type MetadataField =
-  | "contextWindow"
-  | "maxTokens"
-  | "image"
-  | "video"
-  | "reasoning"
-  | "cost"
-  | "alwaysThinking"
-  | "effortOptions";
-
-export type MetadataSourceKind =
-  | "gateway"
-  | "models.dev"
-  | "rule"
-  | "id-hint"
-  | "api-default"
-  | "default"
-  | "saved"
-  | "custom";
+export type MetadataField = "contextWindow" | "maxTokens" | "image" | "reasoning" | "cost";
+export type MetadataSourceKind = "gateway" | "models.dev" | "rule" | "default" | "saved" | "custom";
 
 export interface FieldProvenance {
   source: MetadataSourceKind;
-  match?: string;
   infer?: boolean;
-  referenceModelId?: string;
-  ruleMatch?: string;
 }
 
 export type MetadataProvenance = Partial<Record<MetadataField, FieldProvenance>>;
@@ -67,10 +38,7 @@ export interface ModelProbeInfo {
   contextWindow?: number;
   maxTokens?: number;
   image?: boolean;
-  video?: boolean;
   reasoning?: boolean;
-  alwaysThinking?: boolean;
-  effortOptions?: string[];
   cost?: ModelCostInfo;
   provenance?: MetadataProvenance;
 }
@@ -107,8 +75,6 @@ export interface CustomModelEntry {
   metadataProvenance?: MetadataProvenance;
 }
 
-export type StoredModelEntry = string | CustomModelEntry;
-
 export interface CustomProviderEntry {
   name?: string;
   baseUrl?: string;
@@ -117,40 +83,18 @@ export interface CustomProviderEntry {
   headers?: Record<string, string>;
   authHeader?: boolean;
   compat?: ProviderCompat;
-  models?: StoredModelEntry[];
+  models?: CustomModelEntry[];
 }
 
 export interface CustomProvidersConfigFile {
   providers: Record<string, CustomProviderEntry>;
 }
 
-export interface AuthKeyEntry {
-  type: string;
-  key?: string;
-  [key: string]: unknown;
-}
-
-export type AuthFile = Record<string, AuthKeyEntry>;
-
-export interface ApiKeySpec {
-  mode: ApiKeyMode;
-  value?: string;
-}
-
-export interface ManagedProviderSync {
-  modelsDevProviderId: string;
-  ownedIds: string[];
-  suppressed: string[];
-}
-
-export interface SyncStateFile {
-  autoUpdate?: Record<string, ManagedProviderSync>;
-}
-
-export interface CustomProvidersSettings {
-  enabled: boolean;
-  autoSync: boolean;
-}
+export type AuthFile = Record<string, { type: string; key?: string; [key: string]: unknown }>;
+export interface ApiKeySpec { mode: ApiKeyMode; value?: string }
+export interface ManagedProviderSync { modelsDevProviderId: string; ownedIds: string[]; suppressed: string[] }
+export interface SyncStateFile { autoUpdate?: Record<string, ManagedProviderSync> }
+export interface CustomProvidersSettings { enabled: boolean; autoSync: boolean }
 
 export type FieldEditor =
   | { kind: "text"; value: string; placeholder?: string }
@@ -160,7 +104,6 @@ export interface DetailField {
   label: string;
   value: string;
   source?: string;
-  hint?: string;
   action?: string;
   editor?: FieldEditor;
 }
@@ -174,7 +117,6 @@ export interface DetailSection {
 export interface SelectItem {
   value: string;
   label: string;
-  suffix?: string;
   description?: string;
   searchText?: string;
   tag?: string;
@@ -182,10 +124,48 @@ export interface SelectItem {
   details?: DetailSection[];
 }
 
-export function isProviderApi(value: unknown): value is ProviderApi {
-  return typeof value === "string" && (PROVIDER_APIS as readonly string[]).includes(value);
+export interface WorkbenchActionSpec {
+  id: string;
+  label: string;
+  shortcut?: string;
+  disabled?: boolean;
 }
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
+export interface WorkbenchViewState {
+  screen: string;
+  title: string;
+  subtitle?: string;
+  status?: string;
+  busy?: string;
+  error?: string;
+  notice?: string;
+  empty?: string;
+  formMode?: boolean;
+  selectable?: boolean;
+  selectedValue?: string;
+  items: SelectItem[];
+  actions: WorkbenchActionSpec[];
+  canGoBack?: boolean;
 }
+
+export type WorkbenchDispatchAction =
+  | { kind: "select"; value: string }
+  | { kind: "toggle"; value: string }
+  | { kind: "toggle_all"; values?: string[] }
+  | { kind: "edit_field"; itemValue: string; fieldAction: string; value: string }
+  | { kind: "action"; actionId: string; itemValue?: string }
+  | { kind: "back" }
+  | { kind: "close" };
+
+export interface WorkbenchDispatchResult {
+  closed?: boolean;
+  fieldError?: string;
+  notice?: { level: "info" | "warning" | "error"; message: string };
+  state: WorkbenchViewState;
+}
+
+export const isProviderApi = (v: unknown): v is ProviderApi =>
+  typeof v === "string" && (PROVIDER_APIS as readonly string[]).includes(v);
+
+export const isRecord = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === "object" && !Array.isArray(v);

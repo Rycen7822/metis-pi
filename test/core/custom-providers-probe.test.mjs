@@ -4,12 +4,17 @@ import http from "node:http";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { applyModelMetadata, diffStoredModel, markModelEdits } from "../../src/custom-providers/metadata.ts";
-import { CustomProviderSyncManager } from "../../src/custom-providers/modelsdev-sync.ts";
-import { fetchModelMetadata, probeDeveloperRole } from "../../src/custom-providers/probe/index.ts";
-import { authedRequest, mayForwardCredentials } from "../../src/custom-providers/probe/http.ts";
-import { clearModelsDevMemoryCache, fetchModelsDevProviders } from "../../src/custom-providers/probe/modelsdev.ts";
+import { applyModelMetadata, diffStoredModel, markModelEdits } from "../../src/custom-providers/models.ts";
+import {
+  authedRequest,
+  clearModelsDevMemoryCache,
+  fetchModelMetadata,
+  fetchModelsDevProviders,
+  mayForwardCredentials,
+  probeDeveloperRole,
+} from "../../src/custom-providers/probe.ts";
 import { CustomProviderStore } from "../../src/custom-providers/store.ts";
+import { CustomProviderSyncManager } from "../../src/custom-providers/sync.ts";
 
 function makeTempDir(t) {
   const dir = mkdtempSync(join(tmpdir(), "metis-custom-probe-"));

@@ -3,12 +3,24 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describeApiKey, parseApiKeyInput, resolveApiKeyForProbe, serializeApiKey } from "../../src/custom-providers/api-key.ts";
-import { readCustomProvidersSettings } from "../../src/custom-providers/config.ts";
-import { applyReasoning, buildModelEntry, normalizeModelLimits, readModelOptions } from "../../src/custom-providers/model-entry.ts";
-import { CustomProviderRegistrar } from "../../src/custom-providers/registration.ts";
-import { CustomProviderStore, ensureCustomId } from "../../src/custom-providers/store.ts";
-import { normalizeBaseUrl, suggestProviderId } from "../../src/custom-providers/url.ts";
+import {
+  applyReasoning,
+  buildModelEntry,
+  normalizeBaseUrl,
+  normalizeModelLimits,
+  readModelOptions,
+  suggestProviderId,
+} from "../../src/custom-providers/models.ts";
+import {
+  CustomProviderRegistrar,
+  CustomProviderStore,
+  describeApiKey,
+  ensureCustomId,
+  parseApiKeyInput,
+  readCustomProvidersSettings,
+  resolveApiKeyForProbe,
+  serializeApiKey,
+} from "../../src/custom-providers/store.ts";
 
 function makeTempDir(t) {
   const dir = mkdtempSync(join(tmpdir(), "metis-custom-providers-"));
@@ -16,28 +28,15 @@ function makeTempDir(t) {
   return dir;
 }
 
-test("store normalizes legacy custom- ids, strips inline apiKey to 0600 auth file, and imports legacy models.json selectively", (t) => {
+test("store ensures custom. ids, strips inline apiKey to 0600 auth file, and imports legacy models.json selectively", (t) => {
   const dir = makeTempDir(t);
   const store = new CustomProviderStore(dir);
 
   assert.equal(ensureCustomId("relay"), "custom.relay");
-  assert.equal(ensureCustomId("custom-relay"), "custom.relay");
   assert.equal(ensureCustomId("custom.relay"), "custom.relay");
 
-  writeFileSync(
-    store.paths.storePath,
-    JSON.stringify({
-      providers: {
-        "custom-old": { baseUrl: "https://old.example/v1", api: "openai-completions", models: [{ id: "m1" }] },
-      },
-    }),
-  );
-  writeFileSync(store.paths.authPath, JSON.stringify({ "custom-old": { type: "api_key", key: "sk-old-123456789" } }));
-  assert.equal(store.normalizeStoreIds(), true);
-  assert.ok(store.loadConfig().providers["custom.old"]);
-  assert.equal(store.storedApiKey("custom.old"), "sk-old-123456789");
-
   const config = store.loadConfig();
+  config.providers["custom.old"] = { baseUrl: "https://old.example/v1", api: "openai-completions", models: [{ id: "m1" }] };
   config.providers["custom.inline"] = {
     baseUrl: "https://inline.example/v1",
     api: "openai-completions",

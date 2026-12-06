@@ -1,5 +1,5 @@
-import type { CustomProvidersWorkbench } from "../../custom-providers/workbench-session.ts";
-import type { WorkbenchDispatchAction, WorkbenchViewState } from "../../custom-providers/workbench-protocol.ts";
+import type { WorkbenchDispatchAction, WorkbenchViewState } from "../../custom-providers/types.ts";
+import type { CustomProvidersWorkbench } from "../../custom-providers/workbench.ts";
 import type { ActionPayload } from "../protocol-types.ts";
 import { BridgeActionError, ManagedViewSlot, asPayloadRecord } from "./bridge-helpers.ts";
 import type { BridgeActionContext, MetisBridge, MetisBridgeHost } from "./types.ts";
@@ -14,14 +14,38 @@ export interface CustomProvidersController {
   }): CustomProvidersWorkbench;
 }
 
+const str = (rec: Record<string, unknown>, key: string): string => (typeof rec[key] === "string" ? (rec[key] as string) : "");
+
+function parseAction(action: ActionPayload): WorkbenchDispatchAction {
+  const p = asPayloadRecord(action.payload);
+  switch (action.kind) {
+    case "select":
+      return { kind: "select", value: str(p, "value") };
+    case "toggle":
+      return { kind: "toggle", value: str(p, "value") };
+    case "toggle_all":
+      return { kind: "toggle_all", ...(Array.isArray(p.values) ? { values: p.values.filter((v): v is string => typeof v === "string") } : {}) };
+    case "edit_field":
+      return { kind: "edit_field", itemValue: str(p, "itemValue"), fieldAction: str(p, "fieldAction"), value: str(p, "value") };
+    case "action":
+      return { kind: "action", actionId: str(p, "actionId"), ...(typeof p.itemValue === "string" ? { itemValue: p.itemValue } : {}) };
+    case "back":
+      return { kind: "back" };
+    case "close":
+      return { kind: "close" };
+    default:
+      throw new BridgeActionError("UNKNOWN_CUSTOM_PROVIDERS_ACTION", `Unsupported action "${action.kind}"`);
+  }
+}
+
 export class CustomProvidersBridge implements MetisBridge {
   readonly id = CUSTOM_PROVIDERS_BRIDGE_ID;
 
-  private host: MetisBridgeHost | undefined;
-  private controller: CustomProvidersController | undefined;
-  private workbench: CustomProvidersWorkbench | undefined;
-  private unregisterAction: (() => void) | undefined;
-  private activeAbort: AbortController | undefined;
+  private host?: MetisBridgeHost;
+  private controller?: CustomProvidersController;
+  private workbench?: CustomProvidersWorkbench;
+  private unregisterAction?: () => void;
+  private activeAbort?: AbortController;
   private readonly view = new ManagedViewSlot(CUSTOM_PROVIDERS_VIEW_ID, "custom_providers", "Custom providers");
 
   constructor(controller?: CustomProvidersController) {
@@ -31,27 +55,19 @@ export class CustomProvidersBridge implements MetisBridge {
   attach(host: MetisBridgeHost): void {
     this.host = host;
     this.unregisterAction?.();
-    this.unregisterAction = host.registerActionHandler(CUSTOM_PROVIDERS_VIEW_ID, (action, ctx) =>
-      this.handleAction(action, ctx),
-    );
+    this.unregisterAction = host.registerActionHandler(CUSTOM_PROVIDERS_VIEW_ID, (action, ctx) => this.handleAction(action, ctx));
   }
 
-  setController(controller: CustomProvidersController | undefined): void {
+  setController(controller?: CustomProvidersController): void {
     this.controller = controller;
   }
 
   open(): WorkbenchViewState {
-    if (!this.controller) {
-      throw new BridgeActionError("CUSTOM_PROVIDERS_UNAVAILABLE", "Custom providers controller is unavailable");
-    }
+    if (!this.controller) throw new BridgeActionError("CUSTOM_PROVIDERS_UNAVAILABLE", "Custom providers controller is unavailable");
     this.cancelInFlight();
     this.workbench = this.controller.createWorkbench({
-      onStateChange: (state) => {
-        this.view.patchIfOpen(this.host, () => state);
-      },
-      onNotify: (level, message) => {
-        this.host?.notify(level, message);
-      },
+      onStateChange: (state) => this.view.patchIfOpen(this.host, () => state),
+      onNotify: (level, message) => this.host?.notify(level, message),
     });
     const initial = this.workbench.getViewState();
     return this.view.openOrPatch(this.host, () => initial);
@@ -68,7 +84,7 @@ export class CustomProvidersBridge implements MetisBridge {
   }
 
   dispose(reason: string): void {
-    this.onSessionTransition(reason);
+    this.close(reason);
     this.unregisterAction?.();
     this.unregisterAction = undefined;
     this.host = undefined;
@@ -79,42 +95,6 @@ export class CustomProvidersBridge implements MetisBridge {
     this.activeAbort = undefined;
   }
 
-  private parseAction(action: ActionPayload): WorkbenchDispatchAction {
-    const payload = asPayloadRecord(action.payload);
-    switch (action.kind) {
-      case "select":
-        return { kind: "select", value: typeof payload.value === "string" ? payload.value : "" };
-      case "toggle":
-        return { kind: "toggle", value: typeof payload.value === "string" ? payload.value : "" };
-      case "toggle_all":
-        return {
-          kind: "toggle_all",
-          ...(Array.isArray(payload.values)
-            ? { values: payload.values.filter((v): v is string => typeof v === "string") }
-            : {}),
-        };
-      case "edit_field":
-        return {
-          kind: "edit_field",
-          itemValue: typeof payload.itemValue === "string" ? payload.itemValue : "",
-          fieldAction: typeof payload.fieldAction === "string" ? payload.fieldAction : "",
-          value: typeof payload.value === "string" ? payload.value : "",
-        };
-      case "action":
-        return {
-          kind: "action",
-          actionId: typeof payload.actionId === "string" ? payload.actionId : "",
-          ...(typeof payload.itemValue === "string" ? { itemValue: payload.itemValue } : {}),
-        };
-      case "back":
-        return { kind: "back" };
-      case "close":
-        return { kind: "close" };
-      default:
-        throw new BridgeActionError("UNKNOWN_CUSTOM_PROVIDERS_ACTION", `Unsupported action "${action.kind}"`);
-    }
-  }
-
   private async handleAction(action: ActionPayload, ctx: BridgeActionContext): Promise<unknown> {
     if (action.kind === "open") return this.open();
     if (action.kind === "close") {
@@ -123,29 +103,22 @@ export class CustomProvidersBridge implements MetisBridge {
     }
     if (!this.workbench) return this.open();
 
-    const parsed = this.parseAction(action);
+    const parsed = parseAction(action);
     this.cancelInFlight();
     const ac = new AbortController();
     this.activeAbort = ac;
-    const onParentAbort = () => ac.abort(ctx.signal.reason);
-    ctx.signal.addEventListener("abort", onParentAbort, { once: true });
-
+    const onAbort = () => ac.abort(ctx.signal.reason);
+    ctx.signal.addEventListener("abort", onAbort, { once: true });
     try {
       const res = await this.workbench.dispatch(parsed, ac.signal);
       if (res.closed) {
         this.close("user_closed");
         return { closed: true };
       }
-      this.view.patchIfOpen(this.host, () => ({
-        ...res.state,
-        ...(res.fieldError ? { fieldError: res.fieldError } : {}),
-      }));
-      return {
-        ok: !res.fieldError,
-        ...(res.fieldError ? { fieldError: res.fieldError } : {}),
-      };
+      this.view.patchIfOpen(this.host, () => ({ ...res.state, ...(res.fieldError ? { fieldError: res.fieldError } : {}) }));
+      return { ok: !res.fieldError, ...(res.fieldError ? { fieldError: res.fieldError } : {}) };
     } finally {
-      ctx.signal.removeEventListener("abort", onParentAbort);
+      ctx.signal.removeEventListener("abort", onAbort);
       if (this.activeAbort === ac) this.activeAbort = undefined;
     }
   }

@@ -4,10 +4,10 @@ import http from "node:http";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CustomProviderSyncManager } from "../../src/custom-providers/modelsdev-sync.ts";
-import { clearModelsDevMemoryCache } from "../../src/custom-providers/probe/modelsdev.ts";
+import { clearModelsDevMemoryCache } from "../../src/custom-providers/probe.ts";
 import { CustomProviderStore } from "../../src/custom-providers/store.ts";
-import { CustomProvidersWorkbench } from "../../src/custom-providers/workbench-session.ts";
+import { CustomProviderSyncManager } from "../../src/custom-providers/sync.ts";
+import { CustomProvidersWorkbench } from "../../src/custom-providers/workbench.ts";
 
 function makeTempDir(t) {
   const dir = mkdtempSync(join(tmpdir(), "metis-custom-wb-"));

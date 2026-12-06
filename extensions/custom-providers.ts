@@ -1,18 +1,12 @@
 import { getAgentDir, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { existsSync } from "node:fs";
-import { readCustomProvidersSettings } from "../src/custom-providers/config.ts";
-import { CustomProviderRegistrar } from "../src/custom-providers/registration.ts";
-import { CustomProviderStore } from "../src/custom-providers/store.ts";
+import { CustomProviderRegistrar, CustomProviderStore, readCustomProvidersSettings } from "../src/custom-providers/store.ts";
 import { lazyModule } from "../src/lazy-extension.ts";
-import {
-  CUSTOM_PROVIDERS_BRIDGE_ID,
-  CustomProvidersBridge,
-} from "../src/tui-host/metis-bridges/custom-providers.ts";
+import { CUSTOM_PROVIDERS_BRIDGE_ID, CustomProvidersBridge } from "../src/tui-host/metis-bridges/custom-providers.ts";
 import { ensureNativeBridge, isNativeUiMode } from "../src/tui-host/metis-bridges/native-hook.ts";
 
-const loadSyncModule = lazyModule(() => import("../src/custom-providers/modelsdev-sync.ts"));
-const loadWorkbenchModule = lazyModule(() => import("../src/custom-providers/workbench-session.ts"));
-const loadClassicUi = lazyModule(() => import("../src/custom-providers/classic-ui.ts"));
+const loadSyncModule = lazyModule(() => import("../src/custom-providers/sync.ts"));
+const loadWorkbenchModule = lazyModule(() => import("../src/custom-providers/workbench.ts"));
 
 export default function customProviders(pi: ExtensionAPI): void {
   const agentDir = getAgentDir();
@@ -24,7 +18,6 @@ export default function customProviders(pi: ExtensionAPI): void {
 
   const store = new CustomProviderStore(agentDir);
   const registrar = new CustomProviderRegistrar(store, pi);
-  store.normalizeStoreIds();
   registrar.refresh();
 
   let nativeBridge: CustomProvidersBridge | undefined;
@@ -52,11 +45,11 @@ export default function customProviders(pi: ExtensionAPI): void {
         await openNativePanel(ctx);
         return;
       }
-      const [{ CustomProviderSyncManager }, { CustomProvidersWorkbench }, { runClassicProvidersWorkbench }] =
-        await Promise.all([loadSyncModule(), loadWorkbenchModule(), loadClassicUi()]);
-      const sync = new CustomProviderSyncManager(store);
-      const wb = new CustomProvidersWorkbench({ store, sync });
-      await runClassicProvidersWorkbench(ctx, wb);
+      const entries = Object.entries(store.loadConfig().providers);
+      const summary = entries.length
+        ? entries.map(([id, p]) => `${id} (${p.models?.length ?? 0} models · ${p.baseUrl ?? "no URL"})`).join("; ")
+        : "No custom providers configured. Open Metis TUI and run /providers to add one.";
+      ctx.ui.notify(summary, "info");
     },
   });
 
@@ -70,9 +63,7 @@ export default function customProviders(pi: ExtensionAPI): void {
         const changed = await sync.syncAllManaged();
         registrar.refresh();
         if (changed.length === 0) return;
-        const summary = changed
-          .map(({ providerId, result }) => `${providerId}: ${describeSyncResult(result)}`)
-          .join("; ");
+        const summary = changed.map(({ providerId, result }) => `${providerId}: ${describeSyncResult(result)}`).join("; ");
         ctx.ui.notify(`models.dev sync — ${summary}`, "info");
       } catch {}
     })();
