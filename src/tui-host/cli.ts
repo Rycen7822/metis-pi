@@ -2191,10 +2191,14 @@ export function adaptRuntimeToAdapter(
 					if (!rawStats || typeof rawStats !== "object") return rawStats;
 					const base = { ...(rawStats as Record<string, unknown>) };
 					const rawSm = session.sessionManager as {
+						isHotTailOnly?: () => boolean;
 						getEntries?: () => unknown[];
 						getEntriesMetadata?: () => unknown[];
 					};
-					const entries = rawSm.getEntries?.() ?? rawSm.getEntriesMetadata?.() ?? [];
+					if (Array.isArray(base.byModel) || rawSm.isHotTailOnly?.()) {
+						return base;
+					}
+					const entries = rawSm.getEntriesMetadata?.() ?? rawSm.getEntries?.() ?? [];
 					const byModelMap = new Map<
 						string,
 						{ model: string; input: number; output: number; cacheRead: number; cacheWrite: number; cost: number }
@@ -2232,7 +2236,7 @@ export function adaptRuntimeToAdapter(
 						if (typeof usage.cost?.total === "number") cur.cost += usage.cost.total;
 						byModelMap.set(modelName, cur);
 					}
-					if (byModelMap.size > 0 && !Array.isArray(base.byModel)) {
+					if (byModelMap.size > 0) {
 						base.byModel = [...byModelMap.values()];
 					}
 					return base;

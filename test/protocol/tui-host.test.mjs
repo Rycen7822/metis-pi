@@ -148,7 +148,16 @@ class FakeSessionManager {
 			parentId: record.parentId,
 			type: record.type,
 			timestamp: record.timestamp,
-			...(record.message ? { message: { role: record.message.role } } : {}),
+			...(record.message
+				? {
+						message: {
+							role: record.message.role,
+							...(record.message.model !== undefined ? { model: record.message.model } : {}),
+							...(record.message.responseModel !== undefined ? { responseModel: record.message.responseModel } : {}),
+							...(record.message.usage !== undefined ? { usage: record.message.usage } : {}),
+						},
+					}
+				: {}),
 			...(record.customType ? { customType: record.customType } : {}),
 			...(record.display !== undefined ? { display: record.display } : {}),
 			...(record.firstKeptEntryId ? { firstKeptEntryId: record.firstKeptEntryId } : {}),
@@ -3497,7 +3506,11 @@ test("cli host exposes extensionShortcuts, availableThinkingLevels, externalEdit
 		},
 	];
 	sm.append(fullEntries[0]);
-	sm.getEntries = () => fullEntries;
+	let getEntriesCalls = 0;
+	sm.getEntries = () => {
+		getEntriesCalls += 1;
+		return fullEntries;
+	};
 	const runtime = {
 		session: {
 			sessionManager: sm,
@@ -3552,6 +3565,21 @@ test("cli host exposes extensionShortcuts, availableThinkingLevels, externalEdit
 	assert.equal(ssResp.payload.result.byModel?.[0]?.model, "gpt-5.4");
 	assert.equal(ssResp.payload.result.byModel?.[0]?.input, 2000);
 	assert.equal(ssResp.payload.result.byModel?.[0]?.cost, 0.015);
+	assert.equal(getEntriesCalls, 0, "session.stats must read metadata without full getEntries() materialization");
+
+	let hotTailMetaCalls = 0;
+	const origMeta = sm.getEntriesMetadata.bind(sm);
+	sm.isHotTailOnly = () => true;
+	sm.getEntriesMetadata = () => {
+		hotTailMetaCalls += 1;
+		return origMeta();
+	};
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "ss-hot", type: "session.stats", payload: { params: {} } });
+	const ssHotResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "ss-hot");
+	assert.equal(ssHotResp.payload.ok, true);
+	assert.equal(ssHotResp.payload.result.tokens?.input, 2000);
+	assert.equal(getEntriesCalls, 0, "Hot-Tail session.stats must never call getEntries()");
+	assert.equal(hotTailMetaCalls, 0, "Hot-Tail session.stats must never scan full getEntriesMetadata()");
 });
 
 test("ExtensionRenderHost renders custom tools/messages, component widgets on resize, ui.custom, setToolsExpanded, and autocomplete", async (t) => {

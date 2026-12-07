@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -37,6 +37,100 @@ const MAX_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_INLINE_ENTRY_BYTES: usize = 64 * 1024;
 const MAX_PREVIEW_CHARS: usize = 2048;
 const MAX_HEADER_PROBE_BYTES: usize = 16 * 1024;
+const MAX_STARTUP_BOOKKEEPING_STEPS: usize = 16;
+
+fn is_startup_bookkeeping_extension(path: &Path, wanted_leaf: &str, host_leaf: &str) -> bool {
+    if wanted_leaf == host_leaf {
+        return true;
+    }
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if file_len == 0 {
+        return false;
+    }
+    let start = file_len.saturating_sub(INITIAL_TAIL_CHUNK_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut buf = Vec::with_capacity((file_len - start) as usize);
+    if file.read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let slice = if start > 0 {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => &buf[pos + 1..],
+            None => return false,
+        }
+    } else {
+        &buf[..]
+    };
+
+    let mut bookkeeping_parents: HashMap<String, String> = HashMap::new();
+    for raw_line in slice.split(|&b| b == b'\n') {
+        let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_slice::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(entry_type) = val.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        if !matches!(
+            entry_type,
+            "thinking_level_change" | "model_change" | "session_info" | "custom"
+        ) {
+            continue;
+        }
+        if let (Some(id), Some(parent_id)) = (
+            val.get("id").and_then(Value::as_str),
+            val.get("parentId").and_then(Value::as_str),
+        ) {
+            bookkeeping_parents.insert(id.to_string(), parent_id.to_string());
+        }
+    }
+
+    let mut cur = host_leaf;
+    let mut visited: HashSet<&str> = HashSet::new();
+    for _ in 0..MAX_STARTUP_BOOKKEEPING_STEPS {
+        if !visited.insert(cur) {
+            return false;
+        }
+        let Some(parent) = bookkeeping_parents.get(cur) else {
+            return false;
+        };
+        if parent == wanted_leaf {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+
+pub fn resolve_wake_leaf_restore(
+    restore_requested: bool,
+    session_path: Option<&Path>,
+    wanted_leaf: Option<&str>,
+    host_leaf: Option<&str>,
+) -> Option<String> {
+    if !restore_requested {
+        return None;
+    }
+    let wanted = wanted_leaf?;
+    let host = host_leaf?;
+    if wanted == host {
+        return None;
+    }
+    if session_path.is_some_and(|p| is_startup_bookkeeping_extension(p, wanted, host)) {
+        return None;
+    }
+    Some(wanted.to_string())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ZeroNodeMode {
@@ -734,6 +828,7 @@ pub struct LocalSessionBootstrap {
     pub session_path: PathBuf,
     pub idx_path: Option<PathBuf>,
     pub needs_background_idx_build: bool,
+    pub defer_auto_wake_for_idx: bool,
     pub session_id: String,
     pub leaf_id: Option<String>,
     pub cwd: Option<String>,
@@ -782,12 +877,16 @@ impl LocalSessionReader {
         let idx_path = idx_cache_path_for(&path, passthrough_args, env);
         let defaults = read_local_chrome_defaults(passthrough_args, env);
 
+        let mut has_usable_idx = false;
         if let Some(ref ip) = idx_path
             && let Ok(idx) = SessionIndex::open(&path, ip)
-            && idx.tail_unindexed_bytes == 0
-            && let Ok(boot) = Self::bootstrap_from_index(path.clone(), idx_path.clone(), idx, &defaults)
         {
-            return Ok(boot);
+            if idx.tail_unindexed_bytes == 0
+                && let Ok(boot) = Self::bootstrap_from_index(path.clone(), idx_path.clone(), idx, &defaults)
+            {
+                return Ok(boot);
+            }
+            has_usable_idx = true;
         }
 
         let mut file = File::open(&path)?;
@@ -817,11 +916,13 @@ impl LocalSessionReader {
 
         let needs_background_idx_build =
             file_len >= IDX_BUILD_THRESHOLD_BYTES && idx_path.is_some();
+        let defer_auto_wake_for_idx = needs_background_idx_build && !has_usable_idx;
 
         Ok(LocalSessionBootstrap {
             session_path: path,
             idx_path,
             needs_background_idx_build,
+            defer_auto_wake_for_idx,
             session_id: reader.session_id.clone(),
             leaf_id: reader.leaf_id.clone(),
             cwd: header_cwd,
@@ -880,6 +981,7 @@ impl LocalSessionReader {
             session_path: path,
             idx_path,
             needs_background_idx_build: false,
+            defer_auto_wake_for_idx: false,
             session_id: reader.session_id.clone(),
             leaf_id,
             cwd: header_cwd,
@@ -1843,7 +1945,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use std::io::Write;
 
     struct MapEnv(HashMap<String, String>);
@@ -2076,5 +2177,160 @@ mod tests {
             build_wake_passthrough_args(&explicit, Some(Path::new("/tmp/a.jsonl"))),
             explicit
         );
+    }
+
+    #[test]
+    fn wake_leaf_restore_skips_initial_boot_and_bookkeeping_but_restores_off_tail_branch() {
+        let dir = std::env::temp_dir().join(format!(
+            "metis-wake-leaf-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let jsonl = dir.join("sess.jsonl");
+        let mut f = File::create(&jsonl).unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"session","version":3,"id":"s-wake","timestamp":"2026-12-01T00:00:00Z","cwd":"{}"}}"#,
+            dir.display()
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"message","id":"u1","parentId":null,"timestamp":"2026-12-01T00:00:01Z","message":{{"role":"user","content":"hi"}}}}"#
+        )
+        .unwrap();
+        let side1 = concat!(
+            r#"{"type":"message","id":"side1","parentId":"u1","timestamp":"2026-12-01T00:00:02Z","#,
+            r#""message":{"role":"assistant","content":[{"type":"text","text":"side"}]}}"#
+        );
+        writeln!(f, "{side1}").unwrap();
+        let a1 = concat!(
+            r#"{"type":"message","id":"a1","parentId":"u1","timestamp":"2026-12-01T00:00:03Z","#,
+            r#""message":{"role":"assistant","content":[{"type":"text","text":"main"}]}}"#
+        );
+        writeln!(f, "{a1}").unwrap();
+        let big = "Y".repeat(90 * 1024);
+        writeln!(
+            f,
+            concat!(
+                r#"{{"type":"message","id":"tr-big","parentId":"a1","timestamp":"2026-12-01T00:00:04Z","#,
+                r#""message":{{"role":"toolResult","toolName":"bash","content":[{{"type":"text","text":"{}"}}]}}}}"#
+            ),
+            big
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"model_change","id":"mc1","parentId":"tr-big","timestamp":"2026-12-01T00:00:05Z","provider":"p1","modelId":"m1"}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"thinking_level_change","id":"tl1","parentId":"mc1","timestamp":"2026-12-01T00:00:06Z","thinkingLevel":"high"}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"custom","id":"c1","parentId":"tl1","timestamp":"2026-12-01T00:00:07Z","customType":"state","data":{{}}}}"#
+        )
+        .unwrap();
+        drop(f);
+
+        assert_eq!(
+            resolve_wake_leaf_restore(false, Some(&jsonl), Some("side1"), Some("c1")),
+            None,
+            "initial boot must never trigger SessionNavigateTree"
+        );
+        assert_eq!(
+            resolve_wake_leaf_restore(true, Some(&jsonl), Some("tr-big"), Some("c1")),
+            None,
+            "post-hibernate startup bookkeeping entries above an oversized leaf must not trigger navigateTree"
+        );
+        assert_eq!(
+            resolve_wake_leaf_restore(true, Some(&jsonl), Some("side1"), Some("c1")),
+            Some("side1".to_string()),
+            "post-hibernate off-tail side branch must still be restored"
+        );
+        assert_eq!(
+            resolve_wake_leaf_restore(true, Some(&jsonl), Some("u1"), Some("c1")),
+            Some("u1".to_string()),
+            "post-hibernate ancestor separated by real messages must still be restored"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cold_large_session_defers_auto_wake_for_idx_but_warm_tail_does_not() {
+        let dir = std::env::temp_dir().join(format!(
+            "metis-cold-idx-defer-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let jsonl = dir.join("large.jsonl");
+        {
+            let mut f = File::create(&jsonl).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"session","version":3,"id":"s-large","timestamp":"2026-12-01T00:00:00Z","cwd":"{}"}}"#,
+                dir.display()
+            )
+            .unwrap();
+            let payload = "Z".repeat(512 * 1024);
+            let mut parent = "null".to_string();
+            for i in 0..9 {
+                let id = format!("m{i}");
+                writeln!(
+                    f,
+                    concat!(
+                        r#"{{"type":"message","id":"{}","parentId":{},"#,
+                        r#""timestamp":"2026-12-01T00:00:0{}Z","message":{{"role":"user","content":"{}"}}}}"#
+                    ),
+                    id, parent, i, payload
+                )
+                .unwrap();
+                parent = format!("\"{id}\"");
+            }
+        }
+        assert!(fs::metadata(&jsonl).unwrap().len() >= IDX_BUILD_THRESHOLD_BYTES);
+
+        let env = MapEnv(HashMap::from([("PI_CODING_AGENT_DIR".into(), dir.display().to_string())]));
+        let cold = LocalSessionReader::open(jsonl.clone(), &[], &env).unwrap();
+        assert!(cold.needs_background_idx_build);
+        assert!(
+            cold.defer_auto_wake_for_idx,
+            "cold large session without .v1.idx must defer auto-wake until .v1.idx finishes"
+        );
+
+        let idx_path = cold.idx_path.clone().unwrap();
+        build_index(&jsonl, &idx_path, 1).unwrap();
+        let warm_exact = LocalSessionReader::open(jsonl.clone(), &[], &env).unwrap();
+        assert!(!warm_exact.needs_background_idx_build);
+        assert!(!warm_exact.defer_auto_wake_for_idx);
+
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&jsonl).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"thinking_level_change","id":"tl-tail","parentId":"m8","timestamp":"2026-12-01T00:01:00Z","thinkingLevel":"high"}}"#
+            )
+            .unwrap();
+        }
+        let warm_tail = LocalSessionReader::open(jsonl.clone(), &[], &env).unwrap();
+        assert!(warm_tail.needs_background_idx_build);
+        assert!(
+            !warm_tail.defer_auto_wake_for_idx,
+            "warm session with usable .v1.idx and small tail must not block auto-wake"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

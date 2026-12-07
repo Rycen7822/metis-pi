@@ -45,8 +45,8 @@ use crate::local_session::{
     direct_session_list_enabled, direct_tree_enabled, has_no_session_flag,
     hibernate_idle_duration, idx_cache_path_for, list_resume_items, local_resume_uncached_bytes,
     read_local_chrome_defaults, resolve_agent_dir_with_args, resolve_effective_custom_session_dir,
-    resolve_session_file_by_id, resolve_session_plan, should_auto_wake_backend,
-    should_start_dormant, try_direct_tree_children, zero_node_mode,
+    resolve_session_file_by_id, resolve_session_plan, resolve_wake_leaf_restore,
+    should_auto_wake_backend, should_start_dormant, try_direct_tree_children, zero_node_mode,
 };
 use crate::modals::{BootDecisionModal, FocusTarget};
 use crate::store::{ConnectionState, WorkingState};
@@ -330,8 +330,10 @@ struct TuiRuntime<'a, E: EnvLookup> {
     known_session_path: Option<PathBuf>,
     known_idx_path: Option<PathBuf>,
     known_leaf_id: Option<String>,
+    restore_leaf_on_wake: bool,
     session_persisted: bool,
     auto_wake_backend: bool,
+    pending_auto_wake_after_idx: bool,
     direct_tree: bool,
     direct_session_list: bool,
     boot_all_inflight: bool,
@@ -375,6 +377,27 @@ fn is_ignorable_while_dormant(msg: &Message) -> bool {
         msg,
         Message::CompletionQuery(_) | Message::OpCancel(_) | Message::Credit(_) | Message::Ack(_)
     )
+}
+
+fn decide_post_envelope_wake_flush(
+    is_ready: bool,
+    has_pending_wake: bool,
+    awaiting_post_wake_history: bool,
+    awaiting_leaf_restore: bool,
+    awaiting_initial_open: bool,
+    is_history_page: bool,
+    resolved_leaf_restore: bool,
+) -> (bool, bool) {
+    if !is_ready || awaiting_leaf_restore || awaiting_initial_open {
+        return (false, false);
+    }
+    if (is_history_page || resolved_leaf_restore) && awaiting_post_wake_history {
+        return (true, true);
+    }
+    if has_pending_wake && !awaiting_post_wake_history {
+        return (true, false);
+    }
+    (false, false)
 }
 
 fn apply_local_bootstrap_to_state(state: &mut AppState, boot: &LocalSessionBootstrap) {
@@ -577,6 +600,7 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
     }
 
     fn begin_wake(&mut self, show_working_spinner: bool) {
+        self.pending_auto_wake_after_idx = false;
         if show_working_spinner && self.ipc.is_none() && !self.state.store.working.visible {
             self.state.store.working = WorkingState {
                 visible: true,
@@ -639,8 +663,10 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
             let _ = sup.graceful_shutdown(ipc.as_ref(), "idle_hibernate").await;
         }
         drop(ipc);
+        self.pending_auto_wake_after_idx = false;
         self.awaiting_post_wake_history = false;
         self.awaiting_leaf_restore_req = None;
+        self.restore_leaf_on_wake = self.known_leaf_id.is_some();
         self.local_reader = self.known_session_path.clone().map(|p| {
             LocalSessionReader::open_for_pagination(
                 p,
@@ -729,12 +755,15 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                         p.snapshot.snapshot_leaf_id.clone(),
                     ));
                 }
+                let restore_requested = std::mem::take(&mut self.restore_leaf_on_wake);
                 let host_leaf = p.snapshot.snapshot_leaf_id.clone();
-                if let Some(wanted) = &self.known_leaf_id
-                    && host_leaf.as_deref() != Some(wanted.as_str())
-                {
-                    trigger_leaf_restore = Some(wanted.clone());
-                } else if host_leaf.is_some() {
+                trigger_leaf_restore = resolve_wake_leaf_restore(
+                    restore_requested,
+                    self.known_session_path.as_deref(),
+                    self.known_leaf_id.as_deref(),
+                    host_leaf.as_deref(),
+                );
+                if trigger_leaf_restore.is_none() && host_leaf.is_some() {
                     self.known_leaf_id = host_leaf;
                 }
                 if !self.pending_wake_envelopes.is_empty() || trigger_leaf_restore.is_some() {
@@ -793,6 +822,7 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                     }
                 }
                 self.known_leaf_id = rep.snapshot.snapshot_leaf_id.clone();
+                self.restore_leaf_on_wake = false;
             }
             Message::Response(resp) => {
                 if self.awaiting_leaf_restore_req.as_deref() == Some(resp.request_id.as_str()) {
@@ -821,25 +851,27 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
             let _ = ipc.try_send_envelope(nav_env);
         }
 
-        if (is_history_page || resolved_leaf_restore)
-            && self.awaiting_post_wake_history
-            && self.awaiting_leaf_restore_req.is_none()
-            && !self.state.store.doc.awaiting_initial_open()
-        {
+        let (should_flush, clear_awaiting_history) = decide_post_envelope_wake_flush(
+            self.state.store.connection.is_ready(),
+            !self.pending_wake_envelopes.is_empty(),
+            self.awaiting_post_wake_history,
+            self.awaiting_leaf_restore_req.is_some(),
+            self.state.store.doc.awaiting_initial_open(),
+            is_history_page,
+            resolved_leaf_restore,
+        );
+        if clear_awaiting_history {
             self.awaiting_post_wake_history = false;
-            self.flush_pending_wake_envelopes();
-        } else if !self.pending_wake_envelopes.is_empty()
-            && !self.awaiting_post_wake_history
-            && self.awaiting_leaf_restore_req.is_none()
-            && !self.state.store.doc.awaiting_initial_open()
-        {
+        }
+        if should_flush {
             self.flush_pending_wake_envelopes();
         }
         self.note_activity();
         Ok(())
     }
 
-    fn apply_local_session_bootstrap(&mut self, boot: LocalSessionBootstrap) {
+    fn apply_local_session_bootstrap(&mut self, boot: LocalSessionBootstrap) -> bool {
+        let defer_auto_wake = boot.defer_auto_wake_for_idx;
         apply_local_bootstrap_to_state(&mut self.state, &boot);
         if boot.needs_background_idx_build
             && let Some(ip) = boot.idx_path.clone()
@@ -850,10 +882,12 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
         self.known_session_path = Some(boot.session_path);
         self.known_idx_path = boot.idx_path;
         self.known_leaf_id = boot.leaf_id;
+        self.restore_leaf_on_wake = false;
         self.local_reader = Some(boot.reader);
         self.session_persisted = true;
         self.state.mark_full_dirty();
         self.tty.pacer_mut().request_immediate(Instant::now());
+        defer_auto_wake
     }
 
     fn spawn_background_idx_build(&mut self, jsonl_p: PathBuf, idx_p: PathBuf) {
@@ -1029,10 +1063,15 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                     let cwd_missing = session_cwd
                         .as_deref()
                         .is_some_and(|c| !c.is_empty() && !std::path::Path::new(c).is_dir());
-                    let local_opened = !cwd_missing
-                        && LocalSessionReader::open(session_path.clone(), &self.passthrough_args, self.env)
+                    let local_open = if cwd_missing {
+                        None
+                    } else {
+                        LocalSessionReader::open(session_path.clone(), &self.passthrough_args, self.env)
+                            .ok()
                             .map(|boot| self.apply_local_session_bootstrap(boot))
-                            .is_ok();
+                    };
+                    let local_opened = local_open.is_some();
+                    let defer_for_idx = local_open.unwrap_or(false);
                     if self.prewarm_active && (self.ipc.is_some() || self.wake_task.is_some()) {
                         self.known_session_path = Some(session_path.clone());
                         self.state.store.connection = ConnectionState::Connecting;
@@ -1056,7 +1095,11 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                     self.clear_prewarm_state();
                     if local_opened {
                         if self.auto_wake_backend {
-                            self.begin_wake(false);
+                            if defer_for_idx && self.idx_build_rx.is_some() {
+                                self.pending_auto_wake_after_idx = true;
+                            } else {
+                                self.begin_wake(false);
+                            }
                         }
                         continue;
                     }
@@ -1243,6 +1286,7 @@ pub async fn run_tui(
     let mut known_leaf_id: Option<String> = None;
     let mut local_reader: Option<LocalSessionReader> = None;
     let mut bg_idx_build_target: Option<(PathBuf, PathBuf)> = None;
+    let mut defer_auto_wake_for_idx = false;
 
     let mut supervisor: Option<BackendSupervisor> = None;
     let mut ipc: Option<IpcClient> = None;
@@ -1352,6 +1396,7 @@ pub async fn run_tui(
                         {
                             bg_idx_build_target = Some((boot.session_path.clone(), ip));
                         }
+                        defer_auto_wake_for_idx = boot.defer_auto_wake_for_idx;
                         known_session_id = Some(boot.session_id);
                         known_session_path = Some(boot.session_path);
                         known_idx_path = boot.idx_path;
@@ -1399,7 +1444,9 @@ pub async fn run_tui(
     let reader_handle = spawn_stdin_reader_thread(stdin_tx, Arc::clone(&stop_reader), Arc::clone(&pause_gate));
 
     let defer_immediate_wake = start_dormant && auto_wake_backend && !is_local_boot_resume;
-    if defer_immediate_wake {
+    let wait_for_idx_before_auto_wake =
+        defer_immediate_wake && defer_auto_wake_for_idx && bg_idx_build_target.is_some();
+    if defer_immediate_wake && !wait_for_idx_before_auto_wake {
         state.store.connection = ConnectionState::Connecting;
     }
     if start_dormant {
@@ -1442,8 +1489,10 @@ pub async fn run_tui(
         known_session_path,
         known_idx_path,
         known_leaf_id,
+        restore_leaf_on_wake: false,
         session_persisted,
         auto_wake_backend,
+        pending_auto_wake_after_idx: wait_for_idx_before_auto_wake,
         direct_tree,
         direct_session_list,
         boot_all_inflight,
@@ -1468,7 +1517,7 @@ pub async fn run_tui(
         size,
     };
 
-    if defer_immediate_wake {
+    if defer_immediate_wake && !wait_for_idx_before_auto_wake {
         rt.begin_wake(false);
     } else if is_local_boot_resume && auto_wake_backend {
         rt.begin_prewarm_resume();
@@ -1580,6 +1629,9 @@ pub async fn run_tui(
                     rt.pending_wake_envelopes.clear();
                     rt.awaiting_post_wake_history = false;
                     rt.awaiting_leaf_restore_req = None;
+                    if !rt.prewarm_active && rt.known_leaf_id.is_some() {
+                        rt.restore_leaf_on_wake = true;
+                    }
                     rt.handle_prewarm_or_host_failure(reason, diag, true);
                     rt.tty.pacer_mut().request_immediate(Instant::now());
                 }
@@ -1708,6 +1760,16 @@ pub async fn run_tui(
                     rt.known_idx_path = Some(built_path.clone());
                     if let Some(reader) = &mut rt.local_reader {
                         reader.attach_built_index(built_path);
+                    }
+                }
+                if rt.pending_auto_wake_after_idx {
+                    rt.pending_auto_wake_after_idx = false;
+                    if rt.ipc.is_none()
+                        && rt.wake_task.is_none()
+                        && !rt.hibernate_requested
+                        && !rt.state.should_quit
+                    {
+                        rt.begin_wake(false);
                     }
                 }
             },
@@ -2179,5 +2241,34 @@ mod tests {
             Some(tool)
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn post_hibernate_hello_ack_never_flushes_pending_prompt_before_host_ready() {
+        assert_eq!(
+            decide_post_envelope_wake_flush(false, true, false, false, false, false, false),
+            (false, false),
+            "Negotiated (HelloAck) must not flush queued prompts before HostReady even when doc is populated"
+        );
+        assert_eq!(
+            decide_post_envelope_wake_flush(true, true, true, false, true, false, false),
+            (false, false),
+            "HostReady must wait for initial HistoryPage before flushing queued prompts"
+        );
+        assert_eq!(
+            decide_post_envelope_wake_flush(true, true, true, false, false, true, false),
+            (true, true),
+            "Initial HistoryPage after HostReady must clear wait flag and flush queued prompts"
+        );
+        assert_eq!(
+            decide_post_envelope_wake_flush(true, true, true, true, false, true, false),
+            (false, false),
+            "Pending leaf restore must block prompt flush until navigate_tree finishes"
+        );
+        assert_eq!(
+            decide_post_envelope_wake_flush(true, true, true, false, false, false, true),
+            (true, true),
+            "Leaf restore completion after initial HistoryPage must flush queued prompts"
+        );
     }
 }

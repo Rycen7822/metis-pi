@@ -7107,7 +7107,10 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           if (!rawStats || typeof rawStats !== "object") return rawStats;
           const base = { ...rawStats };
           const rawSm = session.sessionManager;
-          const entries = rawSm.getEntries?.() ?? rawSm.getEntriesMetadata?.() ?? [];
+          if (Array.isArray(base.byModel) || rawSm.isHotTailOnly?.()) {
+            return base;
+          }
+          const entries = rawSm.getEntriesMetadata?.() ?? rawSm.getEntries?.() ?? [];
           const byModelMap = /* @__PURE__ */ new Map();
           for (const rawEntry of entries) {
             const rec = rawEntry;
@@ -7130,7 +7133,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             if (typeof usage.cost?.total === "number") cur.cost += usage.cost.total;
             byModelMap.set(modelName, cur);
           }
-          if (byModelMap.size > 0 && !Array.isArray(base.byModel)) {
+          if (byModelMap.size > 0) {
             base.byModel = [...byModelMap.values()];
           }
           return base;
