@@ -49,6 +49,7 @@ pub enum ActivityPhase {
     Writing,
     WaitingForInput,
     Compacting,
+    Retrying,
 }
 
 impl ActivityPhase {
@@ -58,12 +59,13 @@ impl ActivityPhase {
             Self::Writing => "Writing",
             Self::WaitingForInput => "Waiting for input",
             Self::Compacting => "Compacting context…",
+            Self::Retrying => "Retrying…",
         }
     }
 
     pub const fn interrupt_hint(self) -> &'static str {
         match self {
-            Self::Compacting => "esc to cancel",
+            Self::Compacting | Self::Retrying => "esc to cancel",
             _ => INTERRUPT_HINT,
         }
     }
@@ -73,6 +75,7 @@ impl ActivityPhase {
 pub struct WorkingSnapshot {
     pub active: bool,
     pub phase: ActivityPhase,
+    pub custom_label: Option<String>,
     pub elapsed_ms: u64,
     pub thinking_ms: u64,
     pub thinking_open: bool,
@@ -181,18 +184,27 @@ impl WorkingIndicator {
         self.snapshot.active && !self.reduced_motion && self.color_cap == ColorCapability::TrueColor
     }
 
-    /// Returns `Some(32ms)` while animating, or `None` when idle or in reduced-motion mode.
-    /// Callers MUST cancel any timer when this returns `None` (zero idle timers invariant).
+    /// Returns `Some(32ms)` while animating, `Some(1s)` when active without shimmer (so elapsed
+    /// timers never freeze in reduced-motion or non-truecolor terminals), or `None` when idle.
     pub fn next_tick_interval(&self) -> Option<Duration> {
-        self.is_animating().then_some(self.tick_interval.max(WORKING_TICK_INTERVAL))
+        if !self.snapshot.active {
+            return None;
+        }
+        if self.is_animating() {
+            Some(self.tick_interval.max(WORKING_TICK_INTERVAL))
+        } else {
+            Some(Duration::from_secs(1))
+        }
     }
 
-    /// Advance animation by one 32ms frame. Returns `true` if visual state changed.
+    /// Advance animation by one tick. Returns `true` if visual state changed.
     pub fn tick(&mut self) -> bool {
-        if !self.is_animating() {
+        if !self.snapshot.active {
             return false;
         }
-        self.frame = self.frame.wrapping_add(1);
+        if self.is_animating() {
+            self.frame = self.frame.wrapping_add(1);
+        }
         true
     }
 
@@ -213,7 +225,12 @@ impl WorkingIndicator {
         if !self.snapshot.active || width == 0 {
             return None;
         }
-        let message = self.snapshot.phase.label();
+        let message = self
+            .snapshot
+            .custom_label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.snapshot.phase.label());
         let dim = theme.fg(ThemeToken::Dim);
         let normal = theme.fg(ThemeToken::Text);
         let accent = theme.fg(ThemeToken::Accent);
@@ -330,7 +347,12 @@ impl WorkingIndicator {
         if !self.snapshot.active || clip.is_empty() {
             return false;
         }
-        let message = self.snapshot.phase.label();
+        let message = self
+            .snapshot
+            .custom_label
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.snapshot.phase.label());
         let dim = theme.fg(ThemeToken::Dim);
         let normal = theme.fg(ThemeToken::Text);
         let accent = theme.fg(ThemeToken::Accent);
@@ -915,6 +937,10 @@ impl CodexFooter {
         paint_footer_rows(&mut self.targets, buf, area, y_offset, rows)
     }
 
+    pub fn clear_pressed(&mut self) {
+        self.pressed = None;
+    }
+
     pub fn handle_mouse(&mut self, event: MouseEvent) -> Option<FooterAction> {
         let hit = hit_test(&self.targets, event.x, event.y).copied();
         match event.kind {
@@ -933,7 +959,9 @@ impl CodexFooter {
             MouseKind::Release => {
                 if let Some((target, px, py)) = self.pressed {
                     self.pressed = None;
-                    if event.is_plain_left() && event.x == px && event.y == py && hit == Some(target) {
+                    let is_left_or_x10 = event.is_plain_left()
+                        || (event.button == crate::MouseButton::None && event.modifiers.is_empty());
+                    if is_left_or_x10 && event.x == px && event.y == py && hit == Some(target) {
                         return Some(self.activate(target));
                     }
                 }

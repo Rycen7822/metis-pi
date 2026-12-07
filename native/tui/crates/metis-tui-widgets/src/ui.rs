@@ -242,8 +242,20 @@ pub fn wrap_step(current: usize, len: usize, delta: isize) -> usize {
     ((current as isize + delta).rem_euclid(len as isize)) as usize
 }
 
-/// Handle `Up`/`Down`/`PageUp`/`PageDown`/`Home`/`End` list selection with modular Up/Down wrap.
+/// Handle `Up`/`Down`/`Ctrl+P`/`Ctrl+N`/`PageUp`/`PageDown`/`Home`/`End` list selection with modular Up/Down wrap.
 pub fn move_list_selection(key: KeyEvent, len: usize, selected: &mut usize, page: usize) -> bool {
+    if key.is_ctrl('p') {
+        if len > 0 {
+            *selected = wrap_step(*selected, len, -1);
+        }
+        return true;
+    }
+    if key.is_ctrl('n') {
+        if len > 0 {
+            *selected = wrap_step(*selected, len, 1);
+        }
+        return true;
+    }
     if !key.modifiers.is_empty() {
         return false;
     }
@@ -297,7 +309,10 @@ pub fn handle_filterable_list_key(
     selected: &mut usize,
     page: usize,
 ) -> FilterListKey {
-    if matches!(key.code, KeyCode::Home | KeyCode::End) && key.modifiers.is_empty() {
+    if matches!(key.code, KeyCode::Home | KeyCode::End)
+        && key.modifiers.is_empty()
+        && !query.text().is_empty()
+    {
         let _ = query.handle_key(key);
         return FilterListKey::Navigated;
     }

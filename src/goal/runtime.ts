@@ -2152,7 +2152,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
           }
           if (!state.current || !isResumableNonActive(state.current.status)) {
             const notice = "Agent resume requires a paused, blocked, or usage-limited goal. No authorization was granted.";
-            if (ctx.mode === "tui") ctx.ui.notify(notice, "warning");
+            if (ctx.mode === "tui" || isNativeUiMode(ctx)) ctx.ui.notify(notice, "warning");
             else showGoalMessage(notice);
             return;
           }
@@ -2172,7 +2172,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
             display: true,
             details: { goalId: resumeGrant.goalId, resumeToken: resumeGrant.token },
           }, ctx.isIdle() ? { triggerTurn: true } : { triggerTurn: true, deliverAs: "steer" });
-          if (ctx.mode === "tui") ctx.ui.notify("Goal agent resume authorized for this turn.", "info");
+          if (ctx.mode === "tui" || isNativeUiMode(ctx)) ctx.ui.notify("Goal agent resume authorized for this turn.", "info");
           return;
         }
 
@@ -2183,7 +2183,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
             showGoalMessage("Agent goal editing authorization revoked.");
           } else if (state.current?.status !== "active") {
             const notice = "Agent editing requires an active goal. No authorization was granted.";
-            if (ctx.mode === "tui") ctx.ui.notify(notice, "warning");
+            if (ctx.mode === "tui" || isNativeUiMode(ctx)) ctx.ui.notify(notice, "warning");
             else showGoalMessage(notice);
           } else {
             clearDeferredContinuation();
@@ -2198,7 +2198,7 @@ export function createGoalExtension(options: GoalRuntimeOptions = {}) {
               display: true,
               details: { goalId: editGrant.goalId, editToken: editGrant.token },
             }, ctx.isIdle() ? { triggerTurn: true } : { triggerTurn: true, deliverAs: "steer" });
-            if (ctx.mode === "tui") {
+            if (ctx.mode === "tui" || isNativeUiMode(ctx)) {
               ctx.ui.notify(instructions ? "Goal edit instructions submitted (one-time authorization)."
                 : "Goal agent edit authorized (once).", "info");
             }

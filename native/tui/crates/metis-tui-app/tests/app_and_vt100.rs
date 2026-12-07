@@ -1635,9 +1635,14 @@ fn regression_canonical_host_bridges_wire_contracts_all_panels() {
     assert!(app.modals.overlays.is_empty());
 
     app.search_daemon_enabled = true;
-    let paste_cmds = app.handle_paste("@main");
+    let ctx_type = KeyContext::new(false, false);
+    let mut type_cmds = Vec::new();
+    for ch in "@main".chars() {
+        let s = ch.to_string();
+        type_cmds = app.handle_key_sequence(&s, ctx_type, Instant::now());
+    }
     assert!(matches!(
-        paste_cmds.as_slice(),
+        type_cmds.as_slice(),
         [AppCommand::QuerySearchDaemon { query, .. }] if query == "main"
     ));
 }
@@ -4126,7 +4131,11 @@ fn round6_rejected_attachments_restore_or_recall_and_bash_history_hydrates_into_
 
     let mut search_app = ready_app();
     search_app.search_daemon_enabled = true;
-    let _ = search_app.handle_paste("@foo");
+    let ctx_s = KeyContext::new(false, false);
+    for ch in "@foo".chars() {
+        let s = ch.to_string();
+        let _ = search_app.handle_key_sequence(&s, ctx_s, Instant::now());
+    }
     search_app.set_pending_search_daemon_gen(2);
     assert!(search_app.has_pending_search());
     let stale_cmd = search_app.apply_search_daemon_result(metis_tui_widgets::ServiceOutcome::Ready(
@@ -5779,4 +5788,231 @@ fn composer_mouse_and_keyboard_selection_copy_delete_replace_and_highlight() {
     let _ = app.handle_key_sequence("\x1b", ctx, t_cjk + Duration::from_millis(150));
     assert!(!app.composer.has_selection());
     assert_eq!(app.composer.text(), "hello world\nX世界 test");
+}
+
+#[test]
+fn ts_parity_waves_1_through_5_core_interactions() {
+    let mut app = ready_app();
+    let ctx = KeyContext::default();
+    let t0 = Instant::now();
+
+    let _ = app.handle_paste("@README.md");
+    assert!(
+        app.composer.autocomplete.is_none(),
+        "pasting @mention must not trigger autocomplete"
+    );
+    app.store.notifications.clear();
+    let _ = app.handle_key_sequence("\x03", ctx, t0 + Duration::from_millis(10));
+    assert!(app.composer.text().is_empty());
+    assert!(
+        app.store.notifications.is_empty(),
+        "single Ctrl+C on non-empty draft clears silently without exit toast"
+    );
+
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(1),
+        Message::Status(StatusPayload {
+            key: "custom-ext".into(),
+            text: Some("usage: 0 tokens\n7 pending".into()),
+        }),
+    ));
+    let frame = app.render_frame(100, 30);
+    let rendered: String = (0..30)
+        .map(|y| (0..100).map(|x| frame.buffer.get(x, y).map_or(" ", |c| c.grapheme.as_str())).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("usage: 0 tokens 7 pending"),
+        "multiline extension status must join newlines with a space:\n{rendered}"
+    );
+
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(2),
+        Message::Status(StatusPayload {
+            key: "metis:retry-active".into(),
+            text: Some("Retrying (1/3 in 4s)…".into()),
+        }),
+    ));
+    let retry_esc = app.handle_key_sequence("\x1b", ctx, t0 + Duration::from_millis(50));
+    assert!(
+        retry_esc.iter().any(|c| matches!(
+            c,
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::TurnAbortRetry(_))
+        )),
+        "Esc while retrying must send TurnAbortRetry: {retry_esc:?}"
+    );
+    assert!(
+        !retry_esc.iter().any(|c| matches!(
+            c,
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::TurnAbort(_))
+        )),
+        "Esc while retrying must not abort the main run"
+    );
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(3),
+        Message::Status(StatusPayload {
+            key: "metis:retry-active".into(),
+            text: None,
+        }),
+    ));
+
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(4),
+        Message::Status(StatusPayload {
+            key: "metis:compaction-active".into(),
+            text: Some("Compacting context…".into()),
+        }),
+    ));
+    let compact_esc = app.handle_key_sequence("\x1b", ctx, t0 + Duration::from_millis(100));
+    assert!(
+        compact_esc.iter().any(|c| matches!(
+            c,
+            AppCommand::SendEnvelope(e) if matches!(e.message, Message::TurnAbortCompaction(_))
+        )),
+        "Esc while compacting must send TurnAbortCompaction: {compact_esc:?}"
+    );
+    let _ = app.handle_host_envelope(WireEnvelope::data(
+        None,
+        Some(5),
+        Message::Status(StatusPayload {
+            key: "metis:compaction-active".into(),
+            text: None,
+        }),
+    ));
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(6),
+        Message::DecisionOpen(DecisionOpenPayload {
+            request_id: "ed-1".into(),
+            kind: DecisionKind::Editor,
+            title: "Edit note".into(),
+            message: None,
+            options: Vec::new(),
+            fields: Vec::new(),
+            prefill: Some("hello".into()),
+            placeholder: None,
+            deadline_ms: None,
+            blocked_kind: BlockedKind::Input,
+            cancellable: true,
+        }),
+    ));
+    let _ = app.handle_key_sequence("\x1b[13;2u", ctx, t0 + Duration::from_millis(120));
+    for ch in "world".chars() {
+        let mut s = [0u8; 4];
+        let _ = app.handle_key_sequence(ch.encode_utf8(&mut s), ctx, t0 + Duration::from_millis(130));
+    }
+    let ed_cmds = app.handle_key_sequence("\r", ctx, t0 + Duration::from_millis(140));
+    assert!(
+        ed_cmds.iter().any(|c| matches!(
+            c,
+            AppCommand::SendEnvelope(e)
+                if matches!(&e.message, Message::DecisionReply(r) if r.request_id == "ed-1" && r.value.as_deref() == Some("hello\nworld"))
+        )),
+        "Editor modal must insert newline on Shift+Enter and submit on Enter: {ed_cmds:?}"
+    );
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(7),
+        Message::ViewOpen(ViewOpenPayload {
+            view_id: "goal".into(),
+            kind: NativeViewKind::Goal,
+            title: "Goal".into(),
+            generation: 1,
+            state: json!({ "goal": { "id": "g1", "objective": "Ship parity", "status": "active" } }),
+        }),
+    ));
+    assert!(app.modals.has_visible_overlay());
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(8),
+        Message::ViewStatePatch(ViewStatePatchPayload {
+            view_id: "goal".into(),
+            generation: 2,
+            patch: json!({ "goal": null }),
+        }),
+    ));
+    assert!(
+        !app.modals.has_visible_overlay(),
+        "GoalPopup must close when receiving a goal: null patch"
+    );
+
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(9),
+        Message::ViewOpen(ViewOpenPayload {
+            view_id: "btw".into(),
+            kind: NativeViewKind::Btw,
+            title: "BTW".into(),
+            generation: 1,
+            state: json!({ "busy": true, "status": "Streaming…", "model": "openai/gpt-5" }),
+        }),
+    ));
+    let btw_esc = app.handle_key_sequence("\x1b", ctx, t0 + Duration::from_millis(160));
+    assert!(
+        btw_esc.iter().any(|c| matches!(
+            c,
+            AppCommand::SendEnvelope(e)
+                if matches!(&e.message, Message::Action(a) if a.target == "btw" && a.kind == "abort")
+        )),
+        "Esc on busy BTW panel must emit abort instead of closing: {btw_esc:?}"
+    );
+    assert!(app.modals.has_visible_overlay(), "busy BTW panel must remain open on Esc abort");
+    app.modals.close_overlay("btw");
+
+    let q_params = QuestionParams {
+        mode: QuestionMode::Blocking,
+        questions: vec![QuestionData {
+            header: "Pick".into(),
+            question: "Pick one".into(),
+            multi_select: false,
+            options: vec![
+                QuestionOption {
+                    label: "A".into(),
+                    description: "desc a".into(),
+                    preview: None,
+                },
+                QuestionOption {
+                    label: "B".into(),
+                    description: "desc b".into(),
+                    preview: None,
+                },
+            ],
+        }],
+    };
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(10),
+        Message::DecisionOpen(DecisionOpenPayload {
+            request_id: "q-collapsed-esc".into(),
+            kind: DecisionKind::Questionnaire,
+            title: "Questions".into(),
+            message: None,
+            options: Vec::new(),
+            fields: Vec::new(),
+            prefill: Some(serde_json::to_string(&q_params).unwrap()),
+            placeholder: None,
+            deadline_ms: None,
+            blocked_kind: BlockedKind::Input,
+            cancellable: true,
+        }),
+    ));
+    assert!(app.modals.questionnaire.is_some());
+    let _ = app.handle_key_sequence("\x1d", ctx, t0 + Duration::from_millis(200));
+    assert!(app.modals.questionnaire.as_ref().is_some_and(|q| q.collapsed));
+    let q_esc = app.handle_key_sequence("\x1b", ctx, t0 + Duration::from_millis(220));
+    assert!(app.modals.questionnaire.is_none(), "Esc must cancel collapsed questionnaire");
+    assert!(
+        q_esc.iter().any(|c| matches!(
+            c,
+            AppCommand::SendEnvelope(e)
+                if matches!(&e.message, Message::DecisionReply(r) if r.request_id == "q-collapsed-esc" && r.cancelled)
+        )),
+        "Esc on collapsed questionnaire must emit cancelled DecisionReply: {q_esc:?}"
+    );
 }

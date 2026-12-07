@@ -258,7 +258,7 @@ impl GoalPopup {
             return SelectorOutcome::Handled;
         }
 
-        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+        if (key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('c') {
             if let Some(op_id) = self.goal.active_op_id.clone() {
                 return SelectorOutcome::Action(GoalAction::CancelOp { op_id });
             }
@@ -361,7 +361,8 @@ impl GoalPopup {
         let body = self.body_lines();
         let body_h = inner.height.saturating_sub(2).max(1);
         let max_scroll = body.len().saturating_sub(usize::from(body_h));
-        let scroll = self.scroll.min(max_scroll);
+        self.scroll = self.scroll.min(max_scroll);
+        let scroll = self.scroll;
         for dy in 0..usize::from(body_h) {
             let Some(line) = body.get(scroll + dy) else {
                 break;
@@ -475,7 +476,10 @@ impl GoalJudgeViewer {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<GoalJudgeAction> {
-        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+        if (key.code == KeyCode::Esc && key.modifiers.is_empty())
+            || key.is_ctrl('c')
+            || key.is_plain_char('q')
+        {
             if let Some(op_id) = self.active_op_id.clone() {
                 return SelectorOutcome::Action(GoalJudgeAction::CancelOp { op_id });
             }
@@ -488,7 +492,7 @@ impl GoalJudgeViewer {
         SelectorOutcome::Ignored
     }
 
-    pub fn render(&self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
+    pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
         let modal = self.modal_rect(area);
         let inner = draw_codex_rail_surface(buf, modal, CODEX_ORANGE, CODEX_SURFACE_BG);
         if inner.is_empty() {
@@ -502,7 +506,8 @@ impl GoalJudgeViewer {
         let lines = self.lines();
         let body_h = usize::from(inner.height.saturating_sub(1));
         let max_scroll = lines.len().saturating_sub(body_h);
-        let scroll = self.scroll.min(max_scroll);
+        self.scroll = self.scroll.min(max_scroll);
+        let scroll = self.scroll;
         for dy in 0..body_h {
             let Some(line) = lines.get(scroll + dy) else {
                 break;

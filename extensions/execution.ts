@@ -209,6 +209,7 @@ export default function execution(pi: ExtensionAPI): void {
     values[field.key] = typeof current === "boolean" ? value === "on" : value;
     writeExecutionConfig({ [field.group]: { [field.key]: values[field.key] } });
     state?.refresh(undefined, ctx);
+    state?.runWidget("config_change", undefined, ctx);
     ctx.ui.notify(field.key.endsWith("Shortcut") ? "Saved; restart Pi to apply shortcut changes" : "Execution settings saved", "info");
   } });
 }

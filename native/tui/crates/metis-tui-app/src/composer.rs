@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
@@ -22,12 +22,17 @@ const MAX_UNDO_ENTRIES: usize = 200;
 pub struct FoldedPaste {
     pub id: usize,
     pub lines: usize,
+    pub chars: usize,
     pub content: Arc<str>,
 }
 
 impl FoldedPaste {
     pub fn marker(&self) -> String {
-        format!("[paste #{} +{} lines]", self.id, self.lines)
+        if self.lines <= LARGE_PASTE_MAX_LINES && self.chars > LARGE_PASTE_MAX_CHARS {
+            format!("[paste #{} {} chars]", self.id, self.chars)
+        } else {
+            format!("[paste #{} +{} lines]", self.id, self.lines)
+        }
     }
 }
 
@@ -63,8 +68,7 @@ enum EditCoalesceKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LastAction {
     Other,
-    KillForward,
-    KillBackward,
+    Kill,
     Yank { start: usize, end: usize, ring_index: usize },
 }
 
@@ -212,6 +216,7 @@ pub struct Composer {
     saved_draft: Option<UndoSnapshot>,
     attached_images: Vec<PastedImageFile>,
     visual_cache: RefCell<Option<VisualLinesCache>>,
+    scroll_offset: Cell<usize>,
 
     pub autocomplete: Option<AutocompleteMenu>,
 }
@@ -241,6 +246,7 @@ impl Composer {
             saved_draft: None,
             attached_images: Vec::new(),
             visual_cache: RefCell::new(None),
+            scroll_offset: Cell::new(0),
             autocomplete: None,
         }
     }
@@ -275,6 +281,7 @@ impl Composer {
 
     pub fn set_cursor_at_byte(&mut self, byte_offset: usize) {
         self.selection_anchor = None;
+        self.history_cursor = None;
         self.reset_cursor_move_state(true);
         let prev = self.cursor;
         self.cursor = snap_utf8_boundary(&self.buffer, byte_offset);
@@ -404,8 +411,8 @@ impl Composer {
         let mut out = text.to_string();
         for paste in &self.pastes {
             let marker = paste.marker();
-            if let Some(pos) = out.find(&marker) {
-                out.replace_range(pos..pos + marker.len(), &paste.content);
+            if out.contains(&marker) {
+                out = out.replace(&marker, &paste.content);
             }
         }
         out
@@ -420,6 +427,7 @@ impl Composer {
         self.history_cursor = None;
         self.saved_draft = None;
         self.autocomplete = None;
+        self.scroll_offset.set(0);
         self.bump_rev();
     }
 
@@ -452,6 +460,15 @@ impl Composer {
 
     pub fn reset_after_submit(&mut self, submitted_text: &str) {
         self.reset_after_submit_with_images(submitted_text, Vec::new());
+    }
+
+    pub fn clear_after_command(&mut self) {
+        self.buffer.clear();
+        self.cursor = 0;
+        self.attached_images.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.reset_transient_edit_state();
     }
 
     pub fn reset_after_submit_with_images(&mut self, submitted_text: &str, images: Vec<PastedImageFile>) {
@@ -525,16 +542,16 @@ impl Composer {
         EnterOutcome::Submit(self.expand_text())
     }
 
-    /// Insert pasted text; folds payloads exceeding 10 lines or 1000 chars into `[paste #N +L lines]`.
+    /// Insert pasted text; folds payloads exceeding 10 lines or 1000 chars into `[paste #N ...]`.
     pub fn insert_paste(&mut self, raw: &str) {
         if raw.is_empty() {
             return;
         }
-        let normalized: Cow<'_, str> = if raw.contains('\r') {
-            Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
-        } else {
-            Cow::Borrowed(raw)
-        };
+        let sanitized = sanitize_pasted_text(raw);
+        if sanitized.is_empty() {
+            return;
+        }
+        let normalized: Cow<'_, str> = Cow::Owned(sanitized);
         let line_count = normalized.as_bytes().iter().filter(|&&b| b == b'\n').count() + 1;
         let char_count = if normalized.is_ascii() {
             normalized.len()
@@ -557,6 +574,7 @@ impl Composer {
             let entry = FoldedPaste {
                 id: next_id,
                 lines: line_count.max(1),
+                chars: char_count,
                 content: Arc::from(normalized.as_ref()),
             };
             let marker = entry.marker();
@@ -565,6 +583,11 @@ impl Composer {
             self.cursor += marker.len();
             self.renumber_pastes();
         } else {
+            let needs_space = should_insert_leading_space_for_paste(&self.buffer[..self.cursor], &normalized);
+            if needs_space {
+                self.buffer.insert(self.cursor, ' ');
+                self.cursor += 1;
+            }
             self.buffer.insert_str(self.cursor, &normalized);
             self.cursor += normalized.len();
         }
@@ -586,6 +609,7 @@ impl Composer {
         self.push_undo_snapshot();
         self.coalesce_kind = EditCoalesceKind::None;
         self.last_action = LastAction::Other;
+        self.history_cursor = None;
 
         if let Some(span) = self.marker_containing_or_ending_at(self.cursor) {
             self.buffer.replace_range(span.start..span.end, "");
@@ -612,6 +636,7 @@ impl Composer {
         self.push_undo_snapshot();
         self.coalesce_kind = EditCoalesceKind::None;
         self.last_action = LastAction::Other;
+        self.history_cursor = None;
 
         if let Some(span) = self.marker_starting_at_or_containing(self.cursor) {
             self.buffer.replace_range(span.start..span.end, "");
@@ -776,46 +801,51 @@ impl Composer {
     }
 
     pub fn select_up(&mut self) {
-        let line_start = self.current_line_start();
-        if line_start == 0 {
+        self.select_up_in_width(usize::MAX);
+    }
+
+    pub fn select_up_in_width(&mut self, inner_width: usize) {
+        let width = inner_width.max(1);
+        let (_, cur_row, cur_col) = self.visual_lines_and_cursor_arc(width);
+        let col = self.preferred_col.unwrap_or(cur_col);
+        self.preferred_col = Some(col);
+        if cur_row == 0 {
             self.extend_selection_to(0, false, false);
             return;
         }
-        let col = self
-            .preferred_col
-            .unwrap_or_else(|| display_width(&self.buffer[line_start..self.cursor]));
-        self.preferred_col = Some(col);
-        let prev_end = line_start - 1;
-        let prev_start = self.buffer[..prev_end].rfind('\n').map_or(0, |p| p + 1);
-        let target = byte_offset_for_display_col(&self.buffer[prev_start..prev_end], col) + prev_start;
+        let target = self.byte_offset_at_visual(width, cur_row - 1, col);
         self.extend_selection_to(target, false, false);
     }
 
     pub fn select_down(&mut self) {
-        let line_start = self.current_line_start();
-        let line_end = self.current_line_end();
-        if line_end >= self.buffer.len() {
-            self.extend_selection_to(line_end, true, false);
+        self.select_down_in_width(usize::MAX);
+    }
+
+    pub fn select_down_in_width(&mut self, inner_width: usize) {
+        let width = inner_width.max(1);
+        let (lines, cur_row, cur_col) = self.visual_lines_and_cursor_arc(width);
+        let col = self.preferred_col.unwrap_or(cur_col);
+        self.preferred_col = Some(col);
+        if cur_row + 1 >= lines.len() {
+            let end = self.buffer.len();
+            self.extend_selection_to(end, true, false);
             return;
         }
-        let col = self
-            .preferred_col
-            .unwrap_or_else(|| display_width(&self.buffer[line_start..self.cursor]));
-        self.preferred_col = Some(col);
-        let next_start = line_end + 1;
-        let next_end = self.buffer[next_start..]
-            .find('\n')
-            .map_or(self.buffer.len(), |off| next_start + off);
-        let target = byte_offset_for_display_col(&self.buffer[next_start..next_end], col) + next_start;
+        let target = self.byte_offset_at_visual(width, cur_row + 1, col);
         self.extend_selection_to(target, true, false);
     }
 
-    /// Sticky-column vertical navigation UP (falls back to history navigation on first line).
+    /// Sticky-column vertical navigation UP (falls back to history navigation on first visual line).
     pub fn move_up(&mut self) -> bool {
+        self.move_up_in_width(usize::MAX)
+    }
+
+    pub fn move_up_in_width(&mut self, inner_width: usize) -> bool {
         self.selection_anchor = None;
         self.reset_cursor_move_state(false);
-        let line_start = self.current_line_start();
-        if line_start == 0 {
+        let width = inner_width.max(1);
+        let (_, cur_row, cur_col) = self.visual_lines_and_cursor_arc(width);
+        if cur_row == 0 {
             if self.buffer.is_empty() || self.history_cursor.is_some() || self.cursor == 0 {
                 return self.history_prev();
             }
@@ -825,47 +855,102 @@ impl Composer {
             return true;
         }
         let prev = self.cursor;
-        let col = self
-            .preferred_col
-            .unwrap_or_else(|| display_width(&self.buffer[line_start..self.cursor]));
+        let col = self.preferred_col.unwrap_or(cur_col);
         self.preferred_col = Some(col);
-        let prev_end = line_start - 1;
-        let prev_start = self.buffer[..prev_end].rfind('\n').map_or(0, |p| p + 1);
-        self.cursor = byte_offset_for_display_col(&self.buffer[prev_start..prev_end], col) + prev_start;
+        self.cursor = self.byte_offset_at_visual(width, cur_row - 1, col);
         self.snap_cursor_out_of_marker(false);
         self.finish_cursor_move(prev);
         true
     }
 
-    /// Sticky-column vertical navigation DOWN (falls back to history navigation on last line).
+    /// Sticky-column vertical navigation DOWN (falls back to history navigation on last visual line).
     pub fn move_down(&mut self) -> bool {
+        self.move_down_in_width(usize::MAX)
+    }
+
+    pub fn move_down_in_width(&mut self, inner_width: usize) -> bool {
         self.selection_anchor = None;
         self.reset_cursor_move_state(false);
-        let line_start = self.current_line_start();
-        let line_end = self.current_line_end();
-        if line_end >= self.buffer.len() {
+        let width = inner_width.max(1);
+        let (lines, cur_row, cur_col) = self.visual_lines_and_cursor_arc(width);
+        if cur_row + 1 >= lines.len() {
             if self.history_cursor.is_some() {
                 return self.history_next();
             }
-            if self.cursor < line_end {
+            if self.cursor < self.buffer.len() {
                 let prev = self.cursor;
-                self.cursor = line_end;
+                self.cursor = self.buffer.len();
                 self.finish_cursor_move(prev);
                 return true;
             }
             return false;
         }
         let prev = self.cursor;
-        let col = self
-            .preferred_col
-            .unwrap_or_else(|| display_width(&self.buffer[line_start..self.cursor]));
+        let col = self.preferred_col.unwrap_or(cur_col);
         self.preferred_col = Some(col);
-        let next_start = line_end + 1;
-        let next_end = self.buffer[next_start..]
-            .find('\n')
-            .map_or(self.buffer.len(), |off| next_start + off);
-        self.cursor = byte_offset_for_display_col(&self.buffer[next_start..next_end], col) + next_start;
+        self.cursor = self.byte_offset_at_visual(width, cur_row + 1, col);
         self.snap_cursor_out_of_marker(true);
+        self.finish_cursor_move(prev);
+        true
+    }
+
+    pub fn page_up_in_width(&mut self, inner_width: usize, page_rows: usize) {
+        self.selection_anchor = None;
+        self.reset_cursor_move_state(false);
+        let width = inner_width.max(1);
+        let (_, cur_row, cur_col) = self.visual_lines_and_cursor_arc(width);
+        let col = self.preferred_col.unwrap_or(cur_col);
+        self.preferred_col = Some(col);
+        let target_row = cur_row.saturating_sub(page_rows.max(1));
+        let prev = self.cursor;
+        self.cursor = self.byte_offset_at_visual(width, target_row, col);
+        self.snap_cursor_out_of_marker(false);
+        self.finish_cursor_move(prev);
+    }
+
+    pub fn page_down_in_width(&mut self, inner_width: usize, page_rows: usize) {
+        self.selection_anchor = None;
+        self.reset_cursor_move_state(false);
+        let width = inner_width.max(1);
+        let (lines, cur_row, cur_col) = self.visual_lines_and_cursor_arc(width);
+        let col = self.preferred_col.unwrap_or(cur_col);
+        self.preferred_col = Some(col);
+        let target_row = (cur_row + page_rows.max(1)).min(lines.len().saturating_sub(1));
+        let prev = self.cursor;
+        self.cursor = self.byte_offset_at_visual(width, target_row, col);
+        self.snap_cursor_out_of_marker(true);
+        self.finish_cursor_move(prev);
+    }
+
+    pub fn jump_char_forward(&mut self, target: char) -> bool {
+        self.selection_anchor = None;
+        self.reset_cursor_move_state(true);
+        if self.cursor >= self.buffer.len() {
+            return false;
+        }
+        let next_start = self.next_grapheme_boundary(self.cursor);
+        let Some(rel) = self.buffer[next_start..].find(target) else {
+            return false;
+        };
+        let prev = self.cursor;
+        self.cursor = next_start + rel;
+        self.snap_cursor_out_of_marker(true);
+        self.finish_cursor_move(prev);
+        true
+    }
+
+    pub fn jump_char_backward(&mut self, target: char) -> bool {
+        self.selection_anchor = None;
+        self.reset_cursor_move_state(true);
+        if self.cursor == 0 {
+            return false;
+        }
+        let Some(pos) = self.buffer[..self.cursor].rfind(target) else {
+            return false;
+        };
+        let prev = self.cursor;
+        self.cursor = pos;
+        self.snap_cursor_out_of_marker(false);
         self.finish_cursor_move(prev);
         true
     }
@@ -940,6 +1025,7 @@ impl Composer {
         };
         self.push_undo_snapshot();
         self.coalesce_kind = EditCoalesceKind::None;
+        self.history_cursor = None;
         self.snap_cursor_out_of_marker(true);
         let start = self.cursor;
         self.buffer.insert_str(start, &text);
@@ -956,21 +1042,24 @@ impl Composer {
 
     /// Emacs `Alt+Y`: immediately after `yank`/`yank_pop`, cycle to the next older kill-ring item.
     pub fn yank_pop(&mut self) -> bool {
-        let LastAction::Yank { start, end, ring_index } = self.last_action else {
+        let LastAction::Yank { start, end, ring_index: _ } = self.last_action else {
             return false;
         };
         if self.kill_ring.len() <= 1 || end > self.buffer.len() || start > end {
             return false;
         }
-        let next_idx = (ring_index + 1) % self.kill_ring.len();
-        let replacement = self.kill_ring[next_idx].clone();
+        if let Some(front) = self.kill_ring.pop_front() {
+            self.kill_ring.push_back(front);
+        }
+        let replacement = self.kill_ring[0].clone();
         self.push_undo_snapshot();
+        self.history_cursor = None;
         self.buffer.replace_range(start..end, &replacement);
         self.cursor = start + replacement.len();
         self.last_action = LastAction::Yank {
             start,
             end: self.cursor,
-            ring_index: next_idx,
+            ring_index: 0,
         };
         self.preferred_col = None;
         self.autocomplete = None;
@@ -983,6 +1072,7 @@ impl Composer {
             return false;
         };
         self.selection_anchor = None;
+        self.history_cursor = None;
         self.redo_stack.push(self.snapshot());
         self.restore_snapshot(prev);
         self.coalesce_kind = EditCoalesceKind::None;
@@ -998,6 +1088,7 @@ impl Composer {
             return false;
         };
         self.selection_anchor = None;
+        self.history_cursor = None;
         self.undo_stack.push_back(self.snapshot());
         self.restore_snapshot(next);
         self.coalesce_kind = EditCoalesceKind::None;
@@ -1013,23 +1104,35 @@ impl Composer {
     }
 
     pub fn record_history_with_images(&mut self, text: &str, images: Vec<PastedImageFile>) {
-        if text.trim().is_empty() && images.is_empty() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() && images.is_empty() {
             return;
         }
-        if self
+        if let Some(pos) = self
             .history
-            .back()
-            .is_some_and(|last| last.text == text && last.images == images)
+            .iter()
+            .position(|existing| existing.text == trimmed && existing.images == images)
         {
-            return;
+            self.history.remove(pos);
         }
         if self.history.len() >= MAX_HISTORY_ENTRIES {
             self.history.pop_front();
         }
         self.history.push_back(ComposerHistoryEntry {
-            text: text.to_string(),
+            text: trimmed.to_string(),
             images,
         });
+    }
+
+    pub fn seed_history_from_messages(&mut self, messages: &[String], replace_existing: bool) {
+        if replace_existing {
+            self.history.clear();
+            self.history_cursor = None;
+            self.saved_draft = None;
+        }
+        for msg in messages {
+            self.record_history(msg);
+        }
     }
 
     pub fn history_prev(&mut self) -> bool {
@@ -1038,6 +1141,7 @@ impl Composer {
         }
         let next_idx = match self.history_cursor {
             None => {
+                self.push_undo_snapshot();
                 self.saved_draft = Some(self.snapshot());
                 self.history.len() - 1
             }
@@ -1047,12 +1151,13 @@ impl Composer {
         self.history_cursor = Some(next_idx);
         let entry = &self.history[next_idx];
         self.buffer = entry.text.clone();
-        self.cursor = self.buffer.len();
+        self.cursor = 0;
         self.selection_anchor = None;
         self.attached_images = entry.images.clone();
         self.pastes.clear();
         self.preferred_col = None;
         self.autocomplete = None;
+        self.scroll_offset.set(0);
         self.bump_rev();
         true
     }
@@ -1171,6 +1276,15 @@ impl Composer {
         {
             return Some(make_query(CompletionTrigger::Slash, prefix.to_string(), 200));
         }
+        let token = &before[token_start..];
+        if !token.is_empty()
+            && (token.starts_with("./")
+                || token.starts_with("../")
+                || token.starts_with("~/")
+                || (token.contains('/') && !token.contains("://") && !token.starts_with('/')))
+        {
+            return Some(make_query(CompletionTrigger::Path, token.to_string(), 20));
+        }
         None
     }
 
@@ -1185,9 +1299,6 @@ impl Composer {
             .rfind(|c: char| c.is_whitespace() || matches!(c, '(' | '[' | '{' | '"' | '\'' | '`'))
             .map_or(0, |ws| ws + before[ws..].chars().next().map_or(1, char::len_utf8));
         let prefix = before[token_start..].to_string();
-        if prefix.is_empty() && line.trim().is_empty() {
-            return None;
-        }
         Some(CompletionQueryPayload {
             session_epoch,
             draft_rev: self.draft_rev,
@@ -1254,13 +1365,25 @@ impl Composer {
             ),
         };
         let abs_start = line_start + rel_start.min(rel_end);
-        let abs_end = line_start + rel_end.max(rel_start);
+        let mut abs_end = line_start + rel_end.max(rel_start);
+        if item.value.ends_with('"')
+            && self.buffer[abs_end..].starts_with('"')
+        {
+            abs_end += 1;
+        }
+        let place_inside_quote = item.value.ends_with("/\"")
+            && item.kind.as_deref() == Some("directory");
 
         self.push_undo_snapshot();
         self.coalesce_kind = EditCoalesceKind::None;
         self.last_action = LastAction::Other;
+        self.history_cursor = None;
         self.buffer.replace_range(abs_start..abs_end, &item.value);
-        self.cursor = abs_start + item.value.len();
+        self.cursor = if place_inside_quote {
+            abs_start + item.value.len().saturating_sub(1)
+        } else {
+            abs_start + item.value.len()
+        };
         self.preferred_col = None;
         self.bump_rev();
         true
@@ -1281,6 +1404,7 @@ impl Composer {
             return (Arc::clone(&cached.lines), cached.cursor_row, cached.cursor_col);
         }
 
+        let marker_spans = self.marker_spans();
         let mut visual_lines = Vec::new();
         let mut visual_spans = Vec::new();
         let mut cursor_row = 0usize;
@@ -1307,61 +1431,71 @@ impl Composer {
                 continue;
             }
 
-            if logical.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
-                let base_row = visual_lines.len();
-                let mut chunk_start = offset;
-                for chunk in logical.as_bytes().chunks(width) {
-                    let s = std::str::from_utf8(chunk).unwrap_or("");
-                    let chunk_end = chunk_start + chunk.len();
-                    visual_lines.push(s.to_string());
-                    visual_spans.push(VisualLineSpan {
-                        byte_start: chunk_start,
-                        byte_end: chunk_end,
-                    });
-                    chunk_start = chunk_end;
-                }
-                if self.cursor >= offset && self.cursor <= line_end {
-                    let rel = self.cursor - offset;
-                    cursor_row = base_row + (rel / width);
-                    cursor_col = rel % width;
-                    if self.cursor == line_end && logical.len().is_multiple_of(width) {
-                        visual_lines.push(String::new());
-                        visual_spans.push(VisualLineSpan {
-                            byte_start: line_end,
-                            byte_end: line_end,
-                        });
-                    }
-                }
-                offset = line_end;
-                continue;
-            }
-
+            let tokens = tokenize_for_wrap(logical, offset, &marker_spans);
             let mut cur_line = String::new();
             let mut cur_w = 0usize;
-            let mut local_off = offset;
             let mut row_start = offset;
+            let mut row_end = offset;
+            let mut cursor_set = false;
 
-            for g in logical.graphemes(true) {
-                let gw = metis_tui_render::grapheme_width(g).max(1);
-                if cur_w > 0 && cur_w + gw > width {
+            for tok in tokens {
+                let tok_str = &self.buffer[tok.start..tok.end];
+                let tok_w = tok.width;
+                if cur_w > 0 && cur_w + tok_w > width && !tok.is_whitespace {
                     visual_lines.push(std::mem::take(&mut cur_line));
                     visual_spans.push(VisualLineSpan {
                         byte_start: row_start,
-                        byte_end: local_off,
+                        byte_end: row_end,
                     });
-                    row_start = local_off;
+                    row_start = tok.start;
+                    row_end = tok.start;
                     cur_w = 0;
                 }
-                if self.cursor == local_off {
-                    cursor_row = visual_lines.len();
-                    cursor_col = cur_w;
+                if tok_w <= width || tok.is_atomic {
+                    if cur_w > 0 && cur_w + tok_w > width {
+                        visual_lines.push(std::mem::take(&mut cur_line));
+                        visual_spans.push(VisualLineSpan {
+                            byte_start: row_start,
+                            byte_end: row_end,
+                        });
+                        row_start = tok.start;
+                        cur_w = 0;
+                    }
+                    if !cursor_set && self.cursor >= tok.start && self.cursor < tok.end {
+                        cursor_row = visual_lines.len();
+                        cursor_col = cur_w + display_width(&self.buffer[tok.start..self.cursor]);
+                        cursor_set = true;
+                    }
+                    cur_line.push_str(tok_str);
+                    cur_w += tok_w;
+                    row_end = tok.end;
+                } else {
+                    let mut local_off = tok.start;
+                    for g in tok_str.graphemes(true) {
+                        let gw = metis_tui_render::grapheme_width(g).max(1);
+                        if cur_w > 0 && cur_w + gw > width {
+                            visual_lines.push(std::mem::take(&mut cur_line));
+                            visual_spans.push(VisualLineSpan {
+                                byte_start: row_start,
+                                byte_end: local_off,
+                            });
+                            row_start = local_off;
+                            cur_w = 0;
+                        }
+                        if !cursor_set && self.cursor == local_off {
+                            cursor_row = visual_lines.len();
+                            cursor_col = cur_w;
+                            cursor_set = true;
+                        }
+                        cur_line.push_str(g);
+                        cur_w += gw;
+                        local_off += g.len();
+                        row_end = local_off;
+                    }
                 }
-                cur_line.push_str(g);
-                cur_w += gw;
-                local_off += g.len();
             }
 
-            if self.cursor == line_end {
+            if !cursor_set && self.cursor == line_end {
                 if cur_w >= width {
                     visual_lines.push(std::mem::take(&mut cur_line));
                     visual_spans.push(VisualLineSpan {
@@ -1405,13 +1539,18 @@ impl Composer {
     }
 
     pub fn visual_scroll_y(&self, inner_width: usize, inner_height: usize) -> usize {
-        let (_, cursor_row, _) = self.visual_lines_and_cursor_arc(inner_width);
+        let (lines, cursor_row, _) = self.visual_lines_and_cursor_arc(inner_width);
         let visible_h = inner_height.max(1);
-        if cursor_row >= visible_h {
-            cursor_row + 1 - visible_h
-        } else {
-            0
+        let max_scroll = lines.len().saturating_sub(visible_h);
+        let mut cur = self.scroll_offset.get().min(max_scroll);
+        if cursor_row < cur {
+            cur = cursor_row;
+        } else if cursor_row >= cur + visible_h {
+            cur = cursor_row + 1 - visible_h;
         }
+        let clamped = cur.min(max_scroll);
+        self.scroll_offset.set(clamped);
+        clamped
     }
 
     pub fn byte_offset_at_visual(&self, inner_width: usize, visual_row: usize, visual_col: usize) -> usize {
@@ -1626,10 +1765,7 @@ impl Composer {
         self.cursor = start;
         self.renumber_pastes();
 
-        let consecutive = matches!(
-            (self.last_action, forward),
-            (LastAction::KillForward, true) | (LastAction::KillBackward, false)
-        );
+        let consecutive = self.last_action == LastAction::Kill;
         if consecutive && let Some(front) = self.kill_ring.front_mut() {
             if forward {
                 front.push_str(&killed);
@@ -1642,11 +1778,8 @@ impl Composer {
             }
             self.kill_ring.push_front(killed);
         }
-        self.last_action = if forward {
-            LastAction::KillForward
-        } else {
-            LastAction::KillBackward
-        };
+        self.last_action = LastAction::Kill;
+        self.history_cursor = None;
         self.preferred_col = None;
         self.autocomplete = None;
         self.bump_rev();
@@ -1699,51 +1832,251 @@ impl Composer {
     }
 
     fn find_prev_word_start(&self, pos: usize) -> usize {
-        let slice = &self.buffer[..pos];
+        if pos == 0 {
+            return 0;
+        }
+        let line_start = self.buffer[..pos].rfind('\n').map_or(0, |p| p + 1);
+        if pos == line_start {
+            return pos.saturating_sub(1);
+        }
+        let slice = &self.buffer[line_start..pos];
         let mut iter = slice.char_indices().rev().peekable();
         while let Some(&(_, ch)) = iter.peek() {
-            if is_word_char(ch) {
+            if !ch.is_whitespace() {
                 break;
             }
             iter.next();
         }
-        let mut start = pos;
+        let Some((last_idx, first_ch)) = iter.peek().copied() else {
+            return line_start;
+        };
+        let target_cls = char_word_class(first_ch);
+        let mut start = line_start + last_idx;
+        if target_cls == WordClass::Cjk {
+            return start;
+        }
+        iter.next();
         while let Some(&(idx, ch)) = iter.peek() {
-            if !is_word_char(ch) {
+            if char_word_class(ch) != target_cls {
                 break;
             }
-            start = idx;
+            start = line_start + idx;
             iter.next();
         }
-        if start == pos {
-            slice
-                .char_indices()
-                .rev()
-                .take_while(|&(_, ch)| !is_word_char(ch))
-                .last()
-                .map_or(0, |(idx, _)| idx)
-        } else {
-            start
-        }
+        start
     }
 
     fn find_next_word_end(&self, pos: usize) -> usize {
-        let slice = &self.buffer[pos..];
+        if pos >= self.buffer.len() {
+            return self.buffer.len();
+        }
+        let line_end = self.buffer[pos..]
+            .find('\n')
+            .map_or(self.buffer.len(), |off| pos + off);
+        if pos == line_end {
+            return (pos + 1).min(self.buffer.len());
+        }
+        let slice = &self.buffer[pos..line_end];
         let mut iter = slice.char_indices().peekable();
         while let Some(&(_, ch)) = iter.peek() {
-            if is_word_char(ch) {
+            if !ch.is_whitespace() {
                 break;
             }
             iter.next();
         }
+        let Some((first_off, first_ch)) = iter.peek().copied() else {
+            return line_end;
+        };
+        let target_cls = char_word_class(first_ch);
+        iter.next();
+        if target_cls == WordClass::Cjk {
+            return pos + first_off + first_ch.len_utf8();
+        }
         while let Some(&(off, ch)) = iter.peek() {
-            if !is_word_char(ch) {
+            if char_word_class(ch) != target_cls {
                 return pos + off;
             }
             iter.next();
         }
-        self.buffer.len()
+        line_end
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WordClass {
+    Whitespace,
+    Word,
+    Cjk,
+    Punct,
+}
+
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+fn char_word_class(ch: char) -> WordClass {
+    if ch.is_whitespace() {
+        WordClass::Whitespace
+    } else if is_cjk_char(ch) {
+        WordClass::Cjk
+    } else if ch.is_alphanumeric() || ch == '_' {
+        WordClass::Word
+    } else {
+        WordClass::Punct
+    }
+}
+
+struct WrapToken {
+    start: usize,
+    end: usize,
+    width: usize,
+    is_whitespace: bool,
+    is_atomic: bool,
+}
+
+fn tokenize_for_wrap(logical: &str, line_offset: usize, markers: &[MarkerSpan]) -> Vec<WrapToken> {
+    let mut out = Vec::new();
+    let line_end = line_offset + logical.len();
+    let mut rel = 0usize;
+    while rel < logical.len() {
+        let abs = line_offset + rel;
+        if let Some(m) = markers.iter().find(|m| m.start == abs && m.end <= line_end) {
+            let s = &logical[rel..m.end - line_offset];
+            out.push(WrapToken {
+                start: m.start,
+                end: m.end,
+                width: display_width(s),
+                is_whitespace: false,
+                is_atomic: true,
+            });
+            rel = m.end - line_offset;
+            continue;
+        }
+        let next_marker_rel = markers
+            .iter()
+            .filter(|m| m.start > abs && m.start < line_end)
+            .map(|m| m.start - line_offset)
+            .min()
+            .unwrap_or(logical.len());
+        let segment = &logical[rel..next_marker_rel];
+        let mut g_iter = segment.grapheme_indices(true).peekable();
+        while let Some((g_idx, g)) = g_iter.next() {
+            let first = g.chars().next().unwrap_or(' ');
+            if first.is_whitespace() {
+                let start = rel + g_idx;
+                let mut end = start + g.len();
+                let mut w = metis_tui_render::grapheme_width(g).max(1);
+                while let Some(&(_, ng)) = g_iter.peek() {
+                    if ng.chars().next().is_some_and(char::is_whitespace) {
+                        g_iter.next();
+                        end += ng.len();
+                        w += metis_tui_render::grapheme_width(ng).max(1);
+                    } else {
+                        break;
+                    }
+                }
+                out.push(WrapToken {
+                    start: line_offset + start,
+                    end: line_offset + end,
+                    width: w,
+                    is_whitespace: true,
+                    is_atomic: false,
+                });
+            } else if is_cjk_char(first) {
+                let start = rel + g_idx;
+                let end = start + g.len();
+                out.push(WrapToken {
+                    start: line_offset + start,
+                    end: line_offset + end,
+                    width: metis_tui_render::grapheme_width(g).max(1),
+                    is_whitespace: false,
+                    is_atomic: false,
+                });
+            } else {
+                let start = rel + g_idx;
+                let mut end = start + g.len();
+                let mut w = metis_tui_render::grapheme_width(g).max(1);
+                while let Some(&(_, ng)) = g_iter.peek() {
+                    let nc = ng.chars().next().unwrap_or(' ');
+                    if nc.is_whitespace() || is_cjk_char(nc) {
+                        break;
+                    }
+                    g_iter.next();
+                    end += ng.len();
+                    w += metis_tui_render::grapheme_width(ng).max(1);
+                }
+                out.push(WrapToken {
+                    start: line_offset + start,
+                    end: line_offset + end,
+                    width: w,
+                    is_whitespace: false,
+                    is_atomic: false,
+                });
+            }
+        }
+        rel = next_marker_rel;
+    }
+    out
+}
+
+fn sanitize_pasted_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\t' => out.push_str("    "),
+            '\x1b' => {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    while let Some(&c) = chars.peek() {
+                        chars.next();
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                } else if chars.peek() == Some(&']') {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+            }
+            '\n' => out.push('\n'),
+            c if (c as u32) < 0x20 || c == '\x7f' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn should_insert_leading_space_for_paste(before_cursor: &str, pasted: &str) -> bool {
+    if pasted.contains('\n') || !(pasted.starts_with('/') || pasted.starts_with("~/") || pasted.starts_with("./") || pasted.starts_with("../")) {
+        return false;
+    }
+    let Some(prev) = before_cursor.chars().next_back() else {
+        return false;
+    };
+    prev.is_alphanumeric() || prev == '_'
 }
 
 fn best_completion_match_index(items: &[CompletionItem], before: &str, is_slash_command: bool) -> usize {
@@ -1783,21 +2116,6 @@ fn snap_utf8_boundary(s: &str, idx: usize) -> usize {
     pos
 }
 
-fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
-}
-
-fn byte_offset_for_display_col(line: &str, target_col: usize) -> usize {
-    let mut col = 0usize;
-    for (idx, g) in line.grapheme_indices(true) {
-        if col >= target_col {
-            return idx;
-        }
-        col += metis_tui_render::grapheme_width(g).max(1);
-    }
-    line.len()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1811,13 +2129,13 @@ mod tests {
         c.insert_char(' ');
         c.insert_paste(&big2);
 
-        assert_eq!(c.text(), "[paste #1 +12 lines] [paste #2 +1 lines]");
+        assert_eq!(c.text(), "[paste #1 +12 lines] [paste #2 1200 chars]");
         assert_eq!(c.expand_text(), format!("{big1} {big2}"));
 
         c.move_left();
         c.move_left();
         c.backspace();
-        assert_eq!(c.text(), " [paste #1 +1 lines]");
+        assert_eq!(c.text(), " [paste #1 1200 chars]");
         assert_eq!(c.expand_text(), format!(" {big2}"));
     }
 

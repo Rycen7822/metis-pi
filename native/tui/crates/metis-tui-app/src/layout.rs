@@ -20,9 +20,8 @@ use crate::modals::{
 use crate::panels::{ActiveMetisPanel, MetisOverlayEntry};
 use crate::store::{AppStore, ConnectionState};
 
-const MAX_COMPOSER_VISIBLE_LINES: u16 = 8;
 const MAX_TOAST_ROWS: usize = 12;
-const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
+const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(500);
 const DARK_SURFACE_BG: Color = Color::Rgb(31, 31, 31);
 
 fn truncate_to_width(text: &str, max_width: usize) -> String {
@@ -80,15 +79,31 @@ pub struct FrameGeometry {
     pub hardware_cursor: Option<(u16, u16)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SelectionDragMode {
+    #[default]
+    Char,
+    Word,
+    Line,
+}
+
 #[derive(Debug, Default)]
 pub struct MouseSelectionState {
     pub dragging: bool,
     pub dragging_scrollbar: bool,
+    pub scrollbar_grab_offset: Option<usize>,
+    pub scrollbar_hovered: bool,
+    pub scrollbar_visible_until: Option<Instant>,
     pub dragging_composer: bool,
     pub composer_anchor_byte: Option<usize>,
+    pub drag_mode: SelectionDragMode,
+    pub was_multi_click: bool,
+    pub auto_scroll_dir: i8,
+    pub auto_scroll_col: usize,
     anchor: Option<SelectionPoint>,
+    anchor_span: Option<SelectionRange>,
     pub active_range: Option<SelectionRange>,
-    last_click: Option<(Instant, u16, u16, u8)>,
+    last_click: Option<(Instant, u16, usize, u8)>,
     last_composer_click: Option<(Instant, u16, u16, u8)>,
 }
 
@@ -96,10 +111,46 @@ impl MouseSelectionState {
     pub fn clear(&mut self) {
         self.dragging = false;
         self.dragging_scrollbar = false;
+        self.scrollbar_grab_offset = None;
         self.dragging_composer = false;
         self.composer_anchor_byte = None;
+        self.drag_mode = SelectionDragMode::Char;
+        self.was_multi_click = false;
+        self.auto_scroll_dir = 0;
         self.anchor = None;
+        self.anchor_span = None;
         self.active_range = None;
+    }
+
+    pub fn reveal_scrollbar(&mut self, now: Instant) {
+        self.scrollbar_visible_until = Some(now + Duration::from_millis(1000));
+    }
+
+    pub fn scrollbar_remaining(&self, now: Instant) -> Option<Duration> {
+        let until = self.scrollbar_visible_until?;
+        if self.dragging_scrollbar || self.scrollbar_hovered {
+            return None;
+        }
+        Some(until.saturating_duration_since(now).max(Duration::from_millis(16)))
+    }
+
+    pub fn expire_scrollbar(&mut self, now: Instant) -> bool {
+        if self.dragging_scrollbar || self.scrollbar_hovered {
+            return false;
+        }
+        if let Some(until) = self.scrollbar_visible_until
+            && now >= until
+        {
+            self.scrollbar_visible_until = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn is_scrollbar_auto_visible(&self, now: Instant) -> bool {
+        self.dragging_scrollbar
+            || self.scrollbar_hovered
+            || self.scrollbar_visible_until.is_some_and(|until| now < until)
     }
 
     pub fn next_composer_click_count(&mut self, x: u16, y: u16, now: Instant) -> u8 {
@@ -119,48 +170,108 @@ impl MouseSelectionState {
         self.active_range.is_some()
     }
 
-    pub fn on_transcript_press(&mut self, col: usize, row: usize, rows: &[StyledRow], now: Instant) {
+    pub fn on_transcript_press(
+        &mut self,
+        col: usize,
+        local_row: usize,
+        scroll_top: usize,
+        rows: &[StyledRow],
+        now: Instant,
+    ) {
+        let abs_row = scroll_top + local_row;
         let click_count = match self.last_click {
-            Some((at, lx, ly, count))
+            Some((at, lx, l_abs_row, count))
                 if now.duration_since(at) <= MULTI_CLICK_WINDOW
-                    && usize::from(lx) == col
-                    && usize::from(ly) == row =>
+                    && l_abs_row == abs_row
+                    && usize::from(lx).abs_diff(col) <= 2 =>
             {
                 (count % 3) + 1
             }
             _ => 1,
         };
-        self.last_click = Some((now, col as u16, row as u16, click_count));
+        self.last_click = Some((now, col as u16, abs_row, click_count));
+        self.auto_scroll_dir = 0;
 
         match click_count {
             2 => {
-                self.dragging = false;
-                self.anchor = None;
-                self.active_range = word_range_at(rows, row, col);
+                self.dragging = true;
+                self.drag_mode = SelectionDragMode::Word;
+                self.was_multi_click = true;
+                let span = word_range_at(rows, local_row, col).map(|r| {
+                    SelectionRange::new(abs_row, r.start.col, abs_row, r.end.col)
+                });
+                self.anchor = Some(SelectionPoint { row: abs_row, col });
+                self.anchor_span = span;
+                self.active_range = span;
             }
             3 => {
-                self.dragging = false;
-                self.anchor = None;
-                self.active_range = rows
-                    .get(row)
-                    .map(|r| SelectionRange::new(row, 0, row, r.display_width().max(1)));
+                self.dragging = true;
+                self.drag_mode = SelectionDragMode::Line;
+                self.was_multi_click = true;
+                let span = rows
+                    .get(local_row)
+                    .map(|r| SelectionRange::new(abs_row, 0, abs_row, r.display_width().max(1)));
+                self.anchor = Some(SelectionPoint { row: abs_row, col: 0 });
+                self.anchor_span = span;
+                self.active_range = span;
             }
             _ => {
                 self.dragging = true;
-                self.anchor = Some(SelectionPoint { row, col });
+                self.drag_mode = SelectionDragMode::Char;
+                self.was_multi_click = false;
+                self.anchor = Some(SelectionPoint { row: abs_row, col });
+                self.anchor_span = None;
                 self.active_range = None;
             }
         }
     }
 
-    pub fn on_transcript_drag(&mut self, col: usize, row: usize) {
+    pub fn on_transcript_drag(
+        &mut self,
+        col: usize,
+        local_row: usize,
+        scroll_top: usize,
+        rows: &[StyledRow],
+    ) {
         if !self.dragging {
             return;
         }
-        if let Some(anchor) = self.anchor {
-            let end = SelectionPoint { row, col };
-            if anchor != end {
-                self.active_range = Some(SelectionRange { start: anchor, end });
+        let abs_row = scroll_top + local_row;
+        match self.drag_mode {
+            SelectionDragMode::Char => {
+                if let Some(anchor) = self.anchor {
+                    let end = SelectionPoint { row: abs_row, col };
+                    if anchor != end {
+                        self.active_range = Some(SelectionRange { start: anchor, end });
+                    }
+                }
+            }
+            SelectionDragMode::Word => {
+                let Some(a_span) = self.anchor_span else {
+                    return;
+                };
+                let cur_span = word_range_at(rows, local_row, col)
+                    .map(|r| SelectionRange::new(abs_row, r.start.col, abs_row, r.end.col))
+                    .unwrap_or_else(|| SelectionRange::new(abs_row, col, abs_row, col + 1));
+                let (a_s, a_e) = a_span.normalized();
+                let (c_s, c_e) = cur_span.normalized();
+                let start = if c_s <= a_s { c_s } else { a_s };
+                let end = if c_e >= a_e { c_e } else { a_e };
+                self.active_range = Some(SelectionRange { start, end });
+            }
+            SelectionDragMode::Line => {
+                let Some(a_span) = self.anchor_span else {
+                    return;
+                };
+                let cur_w = rows
+                    .get(local_row)
+                    .map_or(1, |r| r.display_width().max(1));
+                let cur_span = SelectionRange::new(abs_row, 0, abs_row, cur_w);
+                let (a_s, a_e) = a_span.normalized();
+                let (c_s, c_e) = cur_span.normalized();
+                let start = if c_s <= a_s { c_s } else { a_s };
+                let end = if c_e >= a_e { c_e } else { a_e };
+                self.active_range = Some(SelectionRange { start, end });
             }
         }
     }
@@ -168,14 +279,47 @@ impl MouseSelectionState {
     pub fn on_release(&mut self) {
         self.dragging = false;
         self.dragging_scrollbar = false;
+        self.scrollbar_grab_offset = None;
         self.dragging_composer = false;
         self.composer_anchor_byte = None;
+        self.auto_scroll_dir = 0;
+    }
+
+    pub fn extract_text_from_abs_rows(&self, abs_start_row: usize, rows: &[StyledRow]) -> Option<String> {
+        let range = self.active_range?;
+        let (s, e) = range.normalized();
+        if s.row < abs_start_row {
+            return None;
+        }
+        let local_range = SelectionRange {
+            start: SelectionPoint {
+                row: s.row - abs_start_row,
+                col: s.col,
+            },
+            end: SelectionPoint {
+                row: e.row - abs_start_row,
+                col: e.col,
+            },
+        };
+        SelectionExtractor::extract(rows, local_range)
     }
 
     pub fn extract_text(&self, rows: &[StyledRow]) -> Option<String> {
         let range = self.active_range?;
         SelectionExtractor::extract(rows, range)
     }
+}
+
+fn is_cjk_selection_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2FA1F
+    )
 }
 
 fn word_range_at(rows: &[StyledRow], row: usize, col: usize) -> Option<SelectionRange> {
@@ -189,8 +333,15 @@ fn word_range_at(rows: &[StyledRow], row: usize, col: usize) -> Option<Selection
         cur_col += w;
     }
     let idx = cols.iter().position(|(s, e, _)| col >= *s && col < *e)?;
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    if !is_word(cols[idx].2) {
+    let target = cols[idx].2;
+    if is_cjk_selection_char(target) {
+        return Some(SelectionRange::new(row, cols[idx].0, row, cols[idx].1));
+    }
+    let is_word = |c: char| {
+        !is_cjk_selection_char(c)
+            && (c.is_alphanumeric() || matches!(c, '_' | '/' | '-' | '+' | '\\' | '~' | '.'))
+    };
+    if !is_word(target) {
         return Some(SelectionRange::new(row, cols[idx].0, row, cols[idx].1));
     }
     let mut start = idx;
@@ -204,12 +355,39 @@ fn word_range_at(rows: &[StyledRow], row: usize, col: usize) -> Option<Selection
     Some(SelectionRange::new(row, cols[start].0, row, cols[end].1))
 }
 
+pub fn scrollbar_thumb_metrics(
+    total_rows: usize,
+    scroll_top: usize,
+    viewport_h: usize,
+    track_h: usize,
+) -> (usize, usize) {
+    if track_h == 0 {
+        return (0, 0);
+    }
+    let effective_total = total_rows.max(viewport_h).max(1);
+    let min_thumb = 2.min(track_h);
+    let thumb_h = ((viewport_h * track_h) + effective_total / 2)
+        .checked_div(effective_total)
+        .unwrap_or(min_thumb)
+        .clamp(min_thumb, track_h);
+    let max_scroll = total_rows.saturating_sub(viewport_h);
+    let max_thumb_top = track_h.saturating_sub(thumb_h);
+    let thumb_top = if max_scroll == 0 {
+        max_thumb_top
+    } else {
+        ((scroll_top * max_thumb_top) + max_scroll / 2) / max_scroll
+    }
+    .min(max_thumb_top);
+    (thumb_top, thumb_h)
+}
+
 pub struct RenderedFrame {
     pub buffer: CellBuffer,
     pub geometry: FrameGeometry,
     pub transcript_rows: Vec<StyledRow>,
     pub visible_entry_range: std::ops::Range<usize>,
     pub total_transcript_rows: usize,
+    pub scroll_top: usize,
     pub clickable_cards: Vec<ClickableTranscriptCard>,
     pub kitty_deletions: String,
 }
@@ -218,6 +396,7 @@ pub struct RenderedFrameMeta {
     pub geometry: FrameGeometry,
     pub visible_entry_range: std::ops::Range<usize>,
     pub total_transcript_rows: usize,
+    pub scroll_top: usize,
     pub clickable_cards: Vec<ClickableTranscriptCard>,
     pub sticky_prompt_entry_id: Option<String>,
     pub kitty_deletions: String,
@@ -233,6 +412,7 @@ pub struct FrameRenderCtx<'a> {
     pub kitty_cache: &'a mut KittyImageCache,
     pub theme: &'a Theme,
     pub cfg: &'a LayoutConfig,
+    pub keybindings: &'a crate::keybindings::KeybindingsConfig,
     pub cwd_display: &'a str,
     pub show_hardware_cursor: bool,
 }
@@ -246,6 +426,7 @@ pub fn render_fullscreen_frame(cols: u16, rows: u16, ctx: &mut FrameRenderCtx<'_
         transcript_rows,
         visible_entry_range: meta.visible_entry_range,
         total_transcript_rows: meta.total_transcript_rows,
+        scroll_top: meta.scroll_top,
         clickable_cards: meta.clickable_cards,
         kitty_deletions: meta.kitty_deletions,
     }
@@ -284,7 +465,10 @@ pub fn render_fullscreen_frame_into(
     let prefix_w: u16 = if cfg.composer_prompt_prefix { 2 } else { 1 };
     let composer_inner_w = content_w.saturating_sub(prefix_w + 1).max(4);
     let (comp_lines, cursor_row, cursor_col) = ctx.composer.visual_lines_and_cursor_arc(usize::from(composer_inner_w));
-    let composer_box_h = (comp_lines.len() as u16).clamp(1, MAX_COMPOSER_VISIBLE_LINES) + 2;
+    let max_composer_visible = ((usize::from(rows) * 30) / 100)
+        .max(5)
+        .min(usize::from(rows.saturating_sub(6)).max(1)) as u16;
+    let composer_box_h = (comp_lines.len() as u16).clamp(1, max_composer_visible) + 2;
 
     if ctx.store.header.cwd.is_empty() {
         ctx.store.header.cwd = ctx.cwd_display.to_string();
@@ -312,7 +496,7 @@ pub fn render_fullscreen_frame_into(
         .render_rows_at(content_x, 0, usize::from(content_w), theme);
     let subagent_h = (subagent_rows.len() as u16).min(6);
     let bg_shell_rows = ctx.store.bg_shell.render_rows(usize::from(content_w), theme);
-    let bg_shell_h = (bg_shell_rows.len() as u16).min(8);
+    let bg_shell_h = (bg_shell_rows.len() as u16).min(10);
 
     let disconnected_h = u16::from(ctx.store.connection.is_disconnected());
     let toast_lines = ctx
@@ -322,10 +506,13 @@ pub fn render_fullscreen_frame_into(
         .map(|n| wrap_notification_lines(&n.message, usize::from(content_w), MAX_TOAST_ROWS))
         .unwrap_or_default();
     let toast_h = toast_lines.len() as u16;
+    let dequeue_keys = ctx.keybindings.display_keys("app.message.dequeue");
     let queue_lines = build_queued_preview_lines(
         &ctx.store.pending_steering,
         &ctx.store.pending_follow_up,
         usize::from(content_w),
+        &dequeue_keys,
+        usize::from(rows / 3).max(4),
     );
     let queue_h = queue_lines.len() as u16;
     let attach_h = u16::from(!ctx.composer.attached_images().is_empty());
@@ -339,16 +526,16 @@ pub fn render_fullscreen_frame_into(
         .store
         .widgets_above
         .iter()
-        .map(|(_, lines)| lines.len() as u16)
+        .map(|(_, lines)| lines.len().min(10) as u16)
         .sum::<u16>()
-        .min(4);
+        .min(10);
     let below_widget_h = ctx
         .store
         .widgets_below
         .iter()
-        .map(|(_, lines)| lines.len() as u16)
+        .map(|(_, lines)| lines.len().min(10) as u16)
         .sum::<u16>()
-        .min(3);
+        .min(10);
 
     let autocomplete_menu = if !ctx.modals.has_blocking_modal()
         && ctx.modals.overlays.is_empty()
@@ -405,30 +592,26 @@ pub fn render_fullscreen_frame_into(
     } else {
         content_w
     };
-    let mut view = ctx.store.doc.prepare_viewport(
+    let view = ctx.store.doc.prepare_viewport(
         initial_transcript_w,
         usize::from(transcript_h.max(1)),
         theme,
         ctx.store.tools_expanded,
         ctx.store.thinking_mode,
     );
-    let show_scrollbar = match cfg.scrollbar {
+    let scrollable = view.total_rows > usize::from(transcript_h) || ctx.store.doc.has_more_older();
+    let has_scrollbar_hitbox = match cfg.scrollbar {
+        ScrollbarMode::Never => false,
+        ScrollbarMode::Always => reserve_scrollbar,
+        ScrollbarMode::Auto => reserve_scrollbar && scrollable,
+    };
+    let paint_scrollbar_now = match cfg.scrollbar {
         ScrollbarMode::Never => false,
         ScrollbarMode::Always => reserve_scrollbar,
         ScrollbarMode::Auto => {
-            reserve_scrollbar
-                && (view.total_rows > usize::from(transcript_h) || ctx.store.doc.has_more_older())
+            reserve_scrollbar && scrollable && ctx.selection.is_scrollbar_auto_visible(Instant::now())
         }
     };
-    if show_scrollbar && initial_transcript_w == content_w {
-        view = ctx.store.doc.prepare_viewport(
-            content_w - 1,
-            usize::from(transcript_h.max(1)),
-            theme,
-            ctx.store.tools_expanded,
-            ctx.store.thinking_mode,
-        );
-    }
     let mut transcript_rows = Vec::new();
     if collect_transcript_rows {
         ctx.store.doc.collect_prepared_rows(&view, &mut transcript_rows);
@@ -438,10 +621,23 @@ pub fn render_fullscreen_frame_into(
     let transcript = Rect::new(
         content_x,
         top_chrome_h,
-        if show_scrollbar { content_w - 1 } else { content_w },
+        if cfg.scrollbar == ScrollbarMode::Always && reserve_scrollbar {
+            content_w - 1
+        } else {
+            content_w
+        },
         transcript_h,
     );
-    let scrollbar = Rect::new(transcript.right(), top_chrome_h, u16::from(show_scrollbar), transcript_h);
+    let scrollbar = if has_scrollbar_hitbox {
+        Rect::new(
+            content_x + content_w.saturating_sub(1),
+            top_chrome_h,
+            1,
+            transcript_h,
+        )
+    } else {
+        Rect::default()
+    };
     let dock = Rect::new(content_x, upper_h, content_w, dock_h);
 
     if has_sticky && let Some(prompt) = &view.sticky_prompt {
@@ -456,24 +652,36 @@ pub fn render_fullscreen_frame_into(
 
     ctx.store.doc.paint_prepared_viewport(&view, buf, transcript);
     if let Some(sel_range) = ctx.selection.active_range {
-        buf.apply_selection_highlight(
-            sel_range,
-            transcript,
-            SelectionHighlight::ThemeBg {
-                bg: theme.color(ThemeToken::SelectedBg),
-                fg: None,
-            },
-        );
+        let (s, e) = sel_range.normalized();
+        let vp_start = view.scroll_top;
+        let vp_end = view.scroll_top.saturating_add(usize::from(transcript.height));
+        if e.row >= vp_start && s.row < vp_end {
+            let local_start_row = s.row.saturating_sub(vp_start);
+            let local_start_col = if s.row < vp_start { 0 } else { s.col };
+            let local_end_row = e.row.min(vp_end.saturating_sub(1)).saturating_sub(vp_start);
+            let local_end_col = if e.row >= vp_end {
+                usize::from(transcript.width)
+            } else {
+                e.col
+            };
+            let local_range = SelectionRange::new(
+                local_start_row,
+                local_start_col,
+                local_end_row,
+                local_end_col,
+            );
+            buf.apply_selection_highlight(local_range, transcript, SelectionHighlight::ReverseVideo);
+        }
     }
 
-    if !scrollbar.is_empty() {
+    if paint_scrollbar_now && !scrollbar.is_empty() {
         paint_scrollbar(
             buf,
             scrollbar,
             view.total_rows,
             view.scroll_top,
             usize::from(transcript_h),
-            ctx.selection.dragging_scrollbar,
+            ctx.selection.dragging_scrollbar || ctx.selection.scrollbar_hovered,
             theme,
         );
     }
@@ -482,14 +690,15 @@ pub fn render_fullscreen_frame_into(
         && transcript.height >= 2
         && transcript.width >= 16
         && !ctx.modals.has_blocking_modal()
-        && ctx.modals.overlays.is_empty()
+        && !ctx.modals.has_visible_overlay()
         && ctx.modals.selector.is_none();
     let jump_to_latest = if show_jump_pill {
         let unread = ctx.store.doc.unread_count();
+        let bottom_key = ctx.keybindings.display_keys("tui.altScreen.bottom");
         let label = if unread > 0 {
-            format!(" ↓ Jump to latest ({unread} new) · Ctrl+End ")
+            format!(" ↓ Jump to latest ({unread} new) · {bottom_key} ")
         } else {
-            " ↓ Jump to latest message · Ctrl+End ".to_string()
+            format!(" ↓ Jump to latest message · {bottom_key} ")
         };
         let pill_text = truncate_to_width(&label, usize::from(transcript.width));
         let pill_w = (display_width(&pill_text) as u16).min(transcript.width);
@@ -497,9 +706,8 @@ pub fn render_fullscreen_frame_into(
         let pill_y = transcript.bottom().saturating_sub(1);
         let pill_rect = Rect::new(pill_x, pill_y, pill_w, 1);
         let pill_style = Style::new()
-            .fg(theme.color(ThemeToken::Accent))
-            .bg(theme.color(ThemeToken::UserMessageBg))
-            .bold();
+            .fg(theme.color(ThemeToken::Text))
+            .bg(theme.color(ThemeToken::SelectedBg));
         buf.fill_rect(pill_rect, ' ', pill_style);
         buf.write_str(pill_rect.x, pill_rect.y, pill_rect.right(), &pill_text, pill_style, None);
         pill_rect
@@ -760,7 +968,7 @@ pub fn render_fullscreen_frame_into(
     if let Some(selector) = &mut ctx.modals.selector {
         overlay_rects.push(paint_selector(buf, content, selector, theme));
     }
-    if let Some(decision) = ctx.modals.active_decision() {
+    if let Some(decision) = ctx.modals.active_decision_mut() {
         overlay_rects.push(paint_decision_modal(buf, content, decision, theme));
     }
     if let Some(q) = &mut ctx.modals.questionnaire {
@@ -850,6 +1058,7 @@ pub fn render_fullscreen_frame_into(
             },
             visible_entry_range: view.visible_entry_range,
             total_transcript_rows: view.total_rows,
+            scroll_top: view.scroll_top,
             clickable_cards: view.clickable_cards,
             sticky_prompt_entry_id: if has_sticky { view.sticky_prompt_entry_id } else { None },
             kitty_deletions,
@@ -891,18 +1100,27 @@ fn paint_extension_widgets(
     widgets: &[(String, Vec<String>)],
     style: Style,
 ) -> u16 {
-    let mut painted = 0u16;
+    let total_lines: usize = widgets.iter().map(|(_, lines)| lines.len()).sum();
+    let cap = usize::from(max_rows).min(usize::from(y_limit.saturating_sub(y)));
+    let truncated = total_lines > cap && cap >= 2;
+    let body_cap = if truncated { cap - 1 } else { cap };
+    let mut painted = 0usize;
     let width = usize::from(content.width);
-    for (_, lines) in widgets {
+    'outer: for (_, lines) in widgets {
         for line in lines {
-            if painted >= max_rows || y >= y_limit {
-                return y;
+            if painted >= body_cap || y >= y_limit {
+                break 'outer;
             }
             let row = parse_ansi_line_clipped(line, style, width, false);
             buf.paint_rows(std::slice::from_ref(&row), Rect::new(content.x, y, content.width, 1), 0);
             y += 1;
             painted += 1;
         }
+    }
+    if truncated && y < y_limit {
+        let row = parse_ansi_line_clipped("... (widget truncated)", style, width, false);
+        buf.paint_rows(std::slice::from_ref(&row), Rect::new(content.x, y, content.width, 1), 0);
+        y += 1;
     }
     y
 }
@@ -922,20 +1140,7 @@ fn paint_scrollbar(
     }
     let track_style = theme.fg(ThemeToken::ScrollbarTrack);
     let thumb_style = theme.fg(ThemeToken::ScrollbarThumb);
-
-    let effective_total = total_rows.max(viewport_h).max(1);
-    let thumb_h = ((viewport_h * track_h) + effective_total / 2)
-        .checked_div(effective_total)
-        .unwrap_or(1)
-        .clamp(1, track_h);
-    let max_scroll = total_rows.saturating_sub(viewport_h);
-    let max_thumb_top = track_h.saturating_sub(thumb_h);
-    let thumb_top = if max_scroll == 0 {
-        max_thumb_top
-    } else {
-        ((scroll_top * max_thumb_top) + max_scroll / 2) / max_scroll
-    }
-    .min(max_thumb_top);
+    let (thumb_top, thumb_h) = scrollbar_thumb_metrics(total_rows, scroll_top, viewport_h, track_h);
     let thumb_glyph = if dragging { "█" } else { "┃" };
 
     for dy in 0..track_h {
@@ -1002,24 +1207,37 @@ fn build_queued_preview_lines(
     steering: &[String],
     follow_up: &[String],
     max_width: usize,
+    dequeue_key: &str,
+    max_item_rows: usize,
 ) -> Vec<String> {
     if steering.is_empty() && follow_up.is_empty() {
         return Vec::new();
     }
+    let total = steering.len() + follow_up.len();
+    let cap = max_item_rows.max(1);
     let mut out = Vec::new();
-    for msg in steering.iter().take(2) {
+    let mut shown = 0usize;
+    for msg in steering {
+        if shown >= cap {
+            break;
+        }
         let single = msg.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
         out.push(truncate_to_width(&format!("Steering: {single}"), max_width));
+        shown += 1;
     }
-    for msg in follow_up.iter().take(2) {
+    for msg in follow_up {
+        if shown >= cap {
+            break;
+        }
         let single = msg.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
         out.push(truncate_to_width(&format!("Follow-up: {single}"), max_width));
+        shown += 1;
     }
-    let total = steering.len() + follow_up.len();
-    let hint = if total > 4 {
-        format!("  ↳ +{} more · Alt+Up to edit queued messages", total - 4)
+    let hidden = total.saturating_sub(shown);
+    let hint = if hidden > 0 {
+        format!("  ↳ +{hidden} more · {dequeue_key} to edit queued messages")
     } else {
-        "  ↳ Alt+Up to edit queued messages".to_string()
+        format!("  ↳ {dequeue_key} to edit queued messages")
     };
     out.push(truncate_to_width(&hint, max_width));
     out
@@ -1043,11 +1261,9 @@ struct ComposerPaintCtx<'a> {
 fn paint_composer(buf: &mut CellBuffer, ctx: &ComposerPaintCtx<'_>) -> Option<(u16, u16)> {
     let is_bash = ctx.composer.text().trim_start().starts_with('!');
     let visible_h = usize::from(ctx.inner.height.max(1));
-    let scroll_y = if ctx.cursor_row >= visible_h {
-        ctx.cursor_row + 1 - visible_h
-    } else {
-        0
-    };
+    let scroll_y = ctx
+        .composer
+        .visual_scroll_y(usize::from(ctx.inner.width.max(1)), visible_h);
     let below_more = ctx.visual_lines.len().saturating_sub(scroll_y + visible_h);
     let surface_bg = if ctx.surface { Some(DARK_SURFACE_BG) } else { None };
     let apply_bg = |st: Style| match surface_bg {
@@ -1445,7 +1661,7 @@ fn paint_login_modal(buf: &mut CellBuffer, content: Rect, modal: &LoginModal, th
     dest
 }
 
-fn paint_decision_modal(buf: &mut CellBuffer, content: Rect, modal: &DecisionModal, theme: &Theme) -> Rect {
+fn paint_decision_modal(buf: &mut CellBuffer, content: Rect, modal: &mut DecisionModal, theme: &Theme) -> Rect {
     let has_preview = modal
         .payload
         .options
@@ -1458,12 +1674,13 @@ fn paint_decision_modal(buf: &mut CellBuffer, content: Rect, modal: &DecisionMod
     } else if !modal.payload.options.is_empty() {
         (7 + modal.payload.options.len() as u16).min(18)
     } else if modal.payload.kind == DecisionKind::Editor {
-        12
+        14
     } else {
         9
     };
     let box_h = desired_h.min(content.height.saturating_sub(2)).max(7);
     let dest = centered_rect(content, box_w, box_h);
+    modal.last_modal_rect = dest;
     let border_tok = if matches!(modal.payload.kind, DecisionKind::Permission | DecisionKind::Confirm) {
         ThemeToken::Warning
     } else {
@@ -1479,6 +1696,8 @@ fn paint_decision_modal(buf: &mut CellBuffer, content: Rect, modal: &DecisionMod
     }
 
     if modal.is_form_like() {
+        modal.last_list_y = dest.y + y;
+        modal.last_list_h = box_h.saturating_sub(y + 3);
         for (idx, field) in modal.payload.fields.iter().enumerate() {
             if y >= box_h.saturating_sub(3) {
                 break;
@@ -1512,6 +1731,7 @@ fn paint_decision_modal(buf: &mut CellBuffer, content: Rect, modal: &DecisionMod
     } else {
         match modal.payload.kind {
             DecisionKind::Confirm | DecisionKind::Permission => {
+                modal.last_confirm_y = dest.y + y;
                 let no_style = if !modal.confirm_yes {
                     theme.fg(ThemeToken::Text).bg(theme.color(ThemeToken::SelectedBg)).bold()
                 } else {
@@ -1535,11 +1755,22 @@ fn paint_decision_modal(buf: &mut CellBuffer, content: Rect, modal: &DecisionMod
             }
             DecisionKind::Select => {
                 let list_w = if has_preview { box_w / 2 } else { box_w - 2 };
-                for (idx, opt) in modal.payload.options.iter().enumerate() {
-                    let row_y = y + idx as u16;
-                    if row_y >= box_h.saturating_sub(2) {
+                let list_h = usize::from(box_h.saturating_sub(y + 2).max(1));
+                modal.last_list_y = dest.y + y;
+                modal.last_list_h = list_h as u16;
+                let total = modal.payload.options.len();
+                modal.select_scroll = metis_tui_widgets::scroll_window(
+                    total,
+                    modal.selected_option,
+                    list_h,
+                    modal.select_scroll,
+                );
+                for dy in 0..list_h {
+                    let idx = modal.select_scroll + dy;
+                    let Some(opt) = modal.payload.options.get(idx) else {
                         break;
-                    }
+                    };
+                    let row_y = y + dy as u16;
                     let is_sel = idx == modal.selected_option;
                     let style = if is_sel {
                         theme.fg(ThemeToken::Text).bg(theme.color(ThemeToken::SelectedBg)).bold()
@@ -1571,11 +1802,20 @@ fn paint_decision_modal(buf: &mut CellBuffer, content: Rect, modal: &DecisionMod
                     let md_rows = render_markdown(md, usize::from(pw), theme, &MarkdownOptions::default(), &hooks);
                     ov.paint_rows(&md_rows, Rect::new(px, y, pw, ph), 0);
                 }
+                let hint = if total > list_h {
+                    format!(
+                        "({}/{}) ↑/↓ select · Enter choose · Esc cancel",
+                        modal.selected_option + 1,
+                        total
+                    )
+                } else {
+                    "↑/↓ select · Enter choose · Esc cancel".to_string()
+                };
                 ov.write_str(
                     2,
                     box_h - 2,
                     box_w - 2,
-                    &truncate_to_width("↑/↓ select · Enter choose · Esc cancel", inner_w),
+                    &truncate_to_width(&hint, inner_w),
                     theme.fg(ThemeToken::Dim),
                     None,
                 );
@@ -1588,28 +1828,54 @@ fn paint_decision_modal(buf: &mut CellBuffer, content: Rect, modal: &DecisionMod
                     1
                 };
                 ov.fill_rect(Rect::new(2, y, box_w - 4, area_h), ' ', theme.fg(ThemeToken::Text).bg(bg));
-                let display = if modal.text_input.is_empty() {
-                    modal.payload.placeholder.as_deref().unwrap_or("")
-                } else {
-                    modal.text_input.as_str()
-                };
-                let fg = if modal.text_input.is_empty() {
-                    ThemeToken::Dim
-                } else {
-                    ThemeToken::Text
-                };
-                for (i, line) in display.lines().take(usize::from(area_h)).enumerate() {
+                if modal.text_input.is_empty() {
+                    let placeholder = modal.payload.placeholder.as_deref().unwrap_or("");
                     ov.write_str(
                         3,
-                        y + i as u16,
+                        y,
                         box_w - 3,
-                        &truncate_to_width(line, inner_w.saturating_sub(2)),
-                        theme.fg(fg).bg(bg),
+                        &truncate_to_width(placeholder, inner_w.saturating_sub(2)),
+                        theme.fg(ThemeToken::Dim).bg(bg),
                         None,
                     );
+                    ov.write_str(3, y, box_w - 3, "▌", theme.fg(ThemeToken::Accent).bg(bg), None);
+                } else {
+                    let cur = modal.text_cursor.min(modal.text_input.len());
+                    let before = &modal.text_input[..cur];
+                    let cursor_line = before.bytes().filter(|&b| b == b'\n').count();
+                    let mut all_lines: Vec<String> = modal.text_input.split('\n').map(ToString::to_string).collect();
+                    let cur_col_bytes = before.rfind('\n').map_or(before.len(), |p| before.len() - p - 1);
+                    if let Some(l) = all_lines.get_mut(cursor_line) {
+                        let ins = cur_col_bytes.min(l.len());
+                        if l.is_char_boundary(ins) {
+                            l.insert(ins, '│');
+                        }
+                    }
+                    let vis_h = usize::from(area_h);
+                    modal.editor_scroll = metis_tui_widgets::scroll_window(
+                        all_lines.len(),
+                        cursor_line,
+                        vis_h,
+                        modal.editor_scroll,
+                    );
+                    for (i, line) in all_lines
+                        .iter()
+                        .skip(modal.editor_scroll)
+                        .take(vis_h)
+                        .enumerate()
+                    {
+                        ov.write_str(
+                            3,
+                            y + i as u16,
+                            box_w - 3,
+                            &truncate_to_width(line, inner_w.saturating_sub(2)),
+                            theme.fg(ThemeToken::Text).bg(bg),
+                            None,
+                        );
+                    }
                 }
                 let hint = if modal.payload.kind == DecisionKind::Editor {
-                    "Ctrl+S submit · Enter newline · Esc cancel"
+                    "Enter submit · Shift+Enter newline · Esc cancel"
                 } else {
                     "Enter submit · Esc cancel"
                 };
@@ -1738,10 +2004,11 @@ fn paint_metis_overlay(
 fn paint_ext_custom_overlay(
     buf: &mut CellBuffer,
     content: Rect,
-    overlay: &ExtCustomOverlay,
+    overlay: &mut ExtCustomOverlay,
     theme: &Theme,
 ) -> Rect {
     if overlay.hidden || content.is_empty() {
+        overlay.last_rect = Rect::default();
         return Rect::default();
     }
     let line_count = overlay.lines.len().max(1);
@@ -1761,6 +2028,7 @@ fn paint_ext_custom_overlay(
             box_h,
         )
     };
+    overlay.last_rect = dest;
     let base_bg = theme.color(ThemeToken::UserMessageBg);
     let base_style = theme.fg(ThemeToken::Text).bg(base_bg);
     let mut ov = CellBuffer::new(dest.width, dest.height);
@@ -1846,6 +2114,7 @@ mod tests {
         let mut kitty_cache = KittyImageCache::default();
         let theme = Theme::metis_default();
         let cfg = LayoutConfig::default();
+        let keybindings = crate::keybindings::KeybindingsConfig::with_platform_defaults(false, false, false);
         let mut ctx = FrameRenderCtx {
             store: &mut store,
             composer: &composer,
@@ -1854,6 +2123,7 @@ mod tests {
             kitty_cache: &mut kitty_cache,
             theme: &theme,
             cfg: &cfg,
+            keybindings: &keybindings,
             cwd_display: "~/repo",
             show_hardware_cursor: true,
         };
@@ -1881,6 +2151,7 @@ mod tests {
         let mut kitty_cache = KittyImageCache::default();
         let theme = Theme::metis_default();
         let cfg = LayoutConfig::default();
+        let keybindings = crate::keybindings::KeybindingsConfig::with_platform_defaults(false, false, false);
         let mut ctx = FrameRenderCtx {
             store: &mut store,
             composer: &composer,
@@ -1889,6 +2160,7 @@ mod tests {
             kitty_cache: &mut kitty_cache,
             theme: &theme,
             cfg: &cfg,
+            keybindings: &keybindings,
             cwd_display: "~/repo",
             show_hardware_cursor: true,
         };

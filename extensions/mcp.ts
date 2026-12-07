@@ -57,6 +57,8 @@ export default function mcp(pi: ExtensionAPI) {
           status: !enabled ? "disabled" : active ? toPanelStatus(active) : "disconnected",
           enabled,
           toolsCount: active ? active.catalog.tools.length : 0,
+          resourceCount: active ? active.catalog.resources.length : 0,
+          tools: active ? active.catalog.tools.map((t) => t.name) : [],
           cached: active?.cached ?? false,
           ...(active?.error ? { error: active.error } : {}),
           supportsAuth: "url" in entry.config,
@@ -69,6 +71,8 @@ export default function mcp(pi: ExtensionAPI) {
       status: toPanelStatus(server),
       enabled: server.entry.config.enabled !== false,
       toolsCount: server.catalog.tools.length,
+      resourceCount: server.catalog.resources.length,
+      tools: server.catalog.tools.map((t) => t.name),
       cached: server.cached,
       ...(server.error ? { error: server.error } : {}),
       supportsAuth: "url" in server.entry.config,
@@ -187,6 +191,7 @@ export default function mcp(pi: ExtensionAPI) {
     if (config?.autoEnableCodemode && exposures.includes("codemode")) activate("codemode");
     if (exposures.includes("deferred")) activate("tool_search");
     pi.setActiveTools(active);
+    void nativeMcpBridge?.refresh();
   }
   async function reset(ctx: ExtensionContext) {
     const epoch = ++generation;
@@ -203,6 +208,9 @@ export default function mcp(pi: ExtensionAPI) {
     if (config.errors.length) ctx.ui.notify(config.errors.join("\n"), "warning");
     if (!config.policy.enabled) {
       sync();
+      if (isNativeUiMode(ctx)) {
+        void ensureNativeMcpBridge(ctx)?.refresh();
+      }
       return;
     }
     const activeEntries = config.servers.filter(

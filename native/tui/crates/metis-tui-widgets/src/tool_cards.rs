@@ -168,14 +168,15 @@ impl ExplorationGroupCard {
             "Explored"
         };
 
-        let mut rows = vec![StyledRow::decoration(
-            clip_styled_spans(
-                &[
-                    StyledSpan::new("• ", theme.fg(bullet_tok)),
+        let mut rows = vec![build_mixed_row(
+            vec![
+                (StyledSpan::new("• ", theme.fg(bullet_tok)), CopySpanKind::Decoration),
+                (
                     StyledSpan::new(title, theme.fg(ThemeToken::ToolTitle).bold()),
-                ],
-                width,
-            ),
+                    CopySpanKind::Literal(title.to_string()),
+                ),
+            ],
+            width,
             RowBreakKind::HardNewline,
         )];
 
@@ -189,21 +190,33 @@ impl ExplorationGroupCard {
                 .as_deref()
                 .map(|s| sanitize_untrusted(s.trim(), SanitizeMode::SingleLine).into_owned())
                 .unwrap_or_default();
-            let mut spans = vec![
-                StyledSpan::new(gutter, dim),
-                StyledSpan::new(format!("{verb} "), cyan),
+            let mut parts = vec![
+                (StyledSpan::new(gutter, dim), CopySpanKind::Decoration),
+                (
+                    StyledSpan::new(format!("{verb} "), cyan),
+                    CopySpanKind::Literal(format!("{verb} ")),
+                ),
             ];
             if let Some((pat, path_part)) = target.split_once(" in ") {
-                spans.push(StyledSpan::new(pat.to_string(), theme.fg(ThemeToken::Text)));
-                spans.push(StyledSpan::new(" in ", dim));
-                spans.push(StyledSpan::new(path_part.to_string(), theme.fg(ThemeToken::Text)));
+                parts.push((
+                    StyledSpan::new(pat.to_string(), theme.fg(ThemeToken::Text)),
+                    CopySpanKind::Literal(pat.to_string()),
+                ));
+                parts.push((
+                    StyledSpan::new(" in ", dim),
+                    CopySpanKind::Literal(" in ".to_string()),
+                ));
+                parts.push((
+                    StyledSpan::new(path_part.to_string(), theme.fg(ThemeToken::Text)),
+                    CopySpanKind::Literal(path_part.to_string()),
+                ));
             } else if !target.is_empty() {
-                spans.push(StyledSpan::new(target, theme.fg(ThemeToken::Text)));
+                parts.push((
+                    StyledSpan::new(target.clone(), theme.fg(ThemeToken::Text)),
+                    CopySpanKind::Literal(target),
+                ));
             }
-            rows.push(StyledRow::decoration(
-                clip_styled_spans(&spans, width),
-                RowBreakKind::HardNewline,
-            ));
+            rows.push(build_mixed_row(parts, width, RowBreakKind::HardNewline));
 
             let show_body = (member.status.is_error() || global_expanded) && !member.output_preview.trim().is_empty();
             if show_body {
@@ -613,10 +626,20 @@ impl CompactToolCard {
             header_spans.push(StyledSpan::new(format!(" · {}", meta.join(" · ")), dim));
         }
 
-        let mut rows = vec![StyledRow::decoration(
-            clip_styled_spans(&header_spans, width),
-            RowBreakKind::HardNewline,
-        )];
+        let decor_count = usize::from(!header_prefix.is_empty()) + 1;
+        let header_parts: Vec<(StyledSpan, CopySpanKind)> = header_spans
+            .into_iter()
+            .enumerate()
+            .map(|(i, span)| {
+                let kind = if i < decor_count {
+                    CopySpanKind::Decoration
+                } else {
+                    CopySpanKind::Literal(span.text.clone())
+                };
+                (span, kind)
+            })
+            .collect();
+        let mut rows = vec![build_mixed_row(header_parts, width, RowBreakKind::HardNewline)];
 
         if let Some(diff_payload) = &self.diff {
             let prefix_w = metis_tui_render::display_width(body_prefix);
@@ -637,7 +660,7 @@ impl CompactToolCard {
                 codex_style: true,
             };
             let max_lines = if expanded { EXPANDED_MAX_LINES } else { COLLAPSED_PREVIEW_LINES };
-            let (mut diff_rows, has_more) = match diff_payload {
+            let (diff_rows, has_more) = match diff_payload {
                 ToolDiffPayload::BeforeAfter { old, new, .. } => {
                     render_codex_before_after_window(old, new, &diff_opts, theme, expanded, max_lines)
                 }
@@ -645,9 +668,6 @@ impl CompactToolCard {
                     render_codex_unified_window(diff, &diff_opts, theme, expanded, max_lines)
                 }
             };
-            if has_more && !expanded && diff_rows.len() >= COLLAPSED_PREVIEW_LINES {
-                diff_rows.truncate(COLLAPSED_PREVIEW_LINES.saturating_sub(1));
-            }
             for mut r in diff_rows {
                 if !body_prefix.is_empty() {
                     r.prepend(&[(StyledSpan::new(body_prefix, dim), CopySpanKind::Decoration)]);
@@ -953,10 +973,20 @@ impl CompactToolCard {
             if !subject.is_empty() {
                 header_spans.push(StyledSpan::new(format!(" {subject}"), theme.fg(ThemeToken::Muted)));
             }
-            let mut rows = vec![StyledRow::decoration(
-                clip_styled_spans(&header_spans, width),
-                RowBreakKind::HardNewline,
-            )];
+            let decor_n = usize::from(!header_prefix.is_empty()) + 1;
+            let header_parts: Vec<(StyledSpan, CopySpanKind)> = header_spans
+                .into_iter()
+                .enumerate()
+                .map(|(i, span)| {
+                    let kind = if i < decor_n {
+                        CopySpanKind::Decoration
+                    } else {
+                        CopySpanKind::Literal(span.text.clone())
+                    };
+                    (span, kind)
+                })
+                .collect();
+            let mut rows = vec![build_mixed_row(header_parts, width, RowBreakKind::HardNewline)];
             let (_, body_out) = split_exec_command_output(&self.output_preview);
             if !body_out.trim().is_empty() {
                 append_codemode_output_rows(
@@ -1005,20 +1035,29 @@ impl CompactToolCard {
         if let ToolCardStatus::Failed { exit_code: Some(code), .. } = self.status {
             header_spans.push(StyledSpan::new(format!(" · exit {code}"), dim));
         }
-        let mut rows = vec![StyledRow::decoration(
-            clip_styled_spans(&header_spans, width),
-            RowBreakKind::HardNewline,
-        )];
+        let decor_n = usize::from(!header_prefix.is_empty()) + 1;
+        let header_parts: Vec<(StyledSpan, CopySpanKind)> = header_spans
+            .into_iter()
+            .enumerate()
+            .map(|(i, span)| {
+                let kind = if i < decor_n {
+                    CopySpanKind::Decoration
+                } else {
+                    CopySpanKind::Literal(span.text.clone())
+                };
+                (span, kind)
+            })
+            .collect();
+        let mut rows = vec![build_mixed_row(header_parts, width, RowBreakKind::HardNewline)];
 
         let cont_cap = if expanded { cmd_lines.len() } else { 2 };
         let cont_prefix = format!("{body_prefix}  │ ");
         for spans in highlighted_cmd.iter().skip(1).take(cont_cap) {
-            let mut line_spans = vec![StyledSpan::new(cont_prefix.clone(), dim)];
-            line_spans.extend(spans.iter().cloned());
-            rows.push(StyledRow::decoration(
-                clip_styled_spans(&line_spans, width),
-                RowBreakKind::HardNewline,
-            ));
+            let mut parts = vec![(StyledSpan::new(cont_prefix.clone(), dim), CopySpanKind::Decoration)];
+            for sp in spans {
+                parts.push((sp.clone(), CopySpanKind::Literal(sp.text.clone())));
+            }
+            rows.push(build_mixed_row(parts, width, RowBreakKind::HardNewline));
         }
         if !expanded && highlighted_cmd.len() > cont_cap + 1 {
             let hidden = highlighted_cmd.len() - (cont_cap + 1);
@@ -2154,15 +2193,14 @@ impl ThinkingBlockCard {
                     ));
                 }
                 for body_row in &body_rows[top..end] {
-                    let mut spans = Vec::with_capacity(body_row.cells.len() + 1);
+                    let mut parts = Vec::with_capacity(body_row.cells.len() + 1);
                     if opts.show_rail {
-                        spans.push(StyledSpan::new("│ ", rail_style));
+                        parts.push((StyledSpan::new("│ ", rail_style), CopySpanKind::Decoration));
                     }
-                    spans.extend(body_row.cells.iter().cloned());
-                    rows.push(StyledRow::decoration(
-                        clip_styled_spans(&spans, width),
-                        RowBreakKind::HardNewline,
-                    ));
+                    for sp in &body_row.cells {
+                        parts.push((sp.clone(), CopySpanKind::Literal(sp.text.clone())));
+                    }
+                    rows.push(build_mixed_row(parts, width, body_row.line_break));
                 }
                 if rows.is_empty() {
                     rows.push(StyledRow::decoration(
@@ -2359,10 +2397,19 @@ impl BashExecutionCard {
             vec![StyledSpan::new("─".repeat(width), rule_style)],
             RowBreakKind::HardNewline,
         );
-        let header = StyledRow::decoration(
-            clip_styled_spans(&header_spans, width),
-            RowBreakKind::HardNewline,
-        );
+        let header_parts: Vec<(StyledSpan, CopySpanKind)> = header_spans
+            .into_iter()
+            .enumerate()
+            .map(|(i, span)| {
+                let kind = if i == 0 {
+                    CopySpanKind::Decoration
+                } else {
+                    CopySpanKind::Literal(span.text.clone())
+                };
+                (span, kind)
+            })
+            .collect();
+        let header = build_mixed_row(header_parts, width, RowBreakKind::HardNewline);
 
         let mut rows = vec![rule_row.clone(), header];
         let lines: Vec<&str> = self.output.lines().collect();
@@ -2415,6 +2462,46 @@ impl BashExecutionCard {
         let rows = self.render_rows_arc(usize::from(area.width), theme);
         paint_rows_clamped(buf, area, &rows)
     }
+}
+
+fn build_mixed_row(
+    parts: Vec<(StyledSpan, CopySpanKind)>,
+    max_width: usize,
+    break_kind: RowBreakKind,
+) -> StyledRow {
+    if max_width == 0 {
+        return StyledRow::decoration(Vec::new(), break_kind);
+    }
+    let mut clipped: Vec<(StyledSpan, CopySpanKind)> = Vec::with_capacity(parts.len());
+    let mut used = 0usize;
+    for (span, kind) in parts {
+        if used >= max_width {
+            break;
+        }
+        let rem = max_width - used;
+        let w = span.display_width();
+        if w <= rem {
+            used += w;
+            clipped.push((span, kind));
+        } else {
+            let cut = truncate_to_width(&span.text, rem, "…");
+            let cut_kind = match kind {
+                CopySpanKind::Decoration => CopySpanKind::Decoration,
+                CopySpanKind::Literal(_) => CopySpanKind::Literal(cut.clone()),
+                other => other,
+            };
+            clipped.push((
+                StyledSpan {
+                    text: cut,
+                    style: span.style,
+                    hyperlink: span.hyperlink,
+                },
+                cut_kind,
+            ));
+            break;
+        }
+    }
+    StyledRow::from_parts(clipped, break_kind)
 }
 
 const TOOL_CARD_CACHE_CAP: usize = 128;

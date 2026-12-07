@@ -34,6 +34,7 @@ impl BtwAccess {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BtwAction {
     Submit(String),
+    Abort,
     ToggleAccess(BtwAccess),
     Reset,
     Handoff,
@@ -61,9 +62,11 @@ struct BtwWrappedCache {
 pub struct BtwPanel {
     pub access: BtwAccess,
     pub status: String,
+    pub model: Option<String>,
     pub busy: bool,
     pub rows: Vec<StyledRow>,
     pub scroll: usize,
+    pub auto_scroll: bool,
     pub draft: TextField,
     pub tools_expanded: bool,
     pub thinking_visible: bool,
@@ -83,9 +86,11 @@ impl BtwPanel {
         Self {
             access: BtwAccess::ReadOnly,
             status: "idle".to_string(),
+            model: None,
             busy: false,
             rows: Vec::new(),
             scroll: 0,
+            auto_scroll: true,
             draft: TextField::single_line(),
             tools_expanded: false,
             thinking_visible: false,
@@ -105,7 +110,13 @@ impl BtwPanel {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<BtwAction> {
-        if (key.code == KeyCode::Esc && key.modifiers.is_empty()) || key.is_ctrl('d') {
+        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+            if self.busy {
+                return SelectorOutcome::Action(BtwAction::Abort);
+            }
+            return SelectorOutcome::Action(BtwAction::Close);
+        }
+        if key.is_ctrl('d') {
             return SelectorOutcome::Action(BtwAction::Close);
         }
         if key.is_alt('p') {
@@ -113,9 +124,10 @@ impl BtwPanel {
             return SelectorOutcome::Action(BtwAction::ToggleAccess(self.access));
         }
         if key.is_ctrl('r') {
+            self.auto_scroll = true;
             return SelectorOutcome::Action(BtwAction::Reset);
         }
-        if key.is_ctrl('h') {
+        if key.is_ctrl('h') || key.is_alt('h') {
             return SelectorOutcome::Action(BtwAction::Handoff);
         }
         if key.is_ctrl('o') {
@@ -128,8 +140,19 @@ impl BtwPanel {
         }
         if key.modifiers.is_empty() {
             match key.code {
+                KeyCode::Up => {
+                    self.scroll = self.scroll.saturating_sub(1);
+                    self.auto_scroll = false;
+                    return SelectorOutcome::Handled;
+                }
+                KeyCode::Down => {
+                    let max_rows = self.last_wrapped_len.max(self.rows.len());
+                    self.scroll = self.scroll.saturating_add(1).min(max_rows);
+                    return SelectorOutcome::Handled;
+                }
                 KeyCode::PageUp => {
                     self.scroll = self.scroll.saturating_sub(6);
+                    self.auto_scroll = false;
                     return SelectorOutcome::Handled;
                 }
                 KeyCode::PageDown => {
@@ -146,6 +169,7 @@ impl BtwPanel {
                         return SelectorOutcome::Handled;
                     }
                     self.draft.clear();
+                    self.auto_scroll = true;
                     return SelectorOutcome::Action(BtwAction::Submit(prompt));
                 }
                 _ => {}
@@ -160,6 +184,9 @@ impl BtwPanel {
     pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<BtwAction> {
         let max_rows = self.last_wrapped_len.max(self.rows.len());
         if handle_wheel_scroll(event, &mut self.scroll, max_rows, 3) {
+            if event.kind == MouseKind::WheelUp {
+                self.auto_scroll = false;
+            }
             return SelectorOutcome::Handled;
         }
         if event.kind == MouseKind::Click && event.is_plain_left() {
@@ -180,7 +207,8 @@ impl BtwPanel {
     pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) -> Rect {
         self.hits.clear();
         let modal = Self::modal_rect(area);
-        let inner = draw_panel_box(buf, modal, "BTW side chat", None, theme);
+        let badge = self.model.as_deref().filter(|m| !m.is_empty());
+        let inner = draw_panel_box(buf, modal, "BTW side chat", badge, theme);
         if inner.is_empty() {
             return modal;
         }
@@ -231,7 +259,12 @@ impl BtwPanel {
         let wrapped = self.wrapped_cache.as_ref().map_or(&[][..], |c| c.wrapped.as_slice());
         self.last_wrapped_len = wrapped.len();
         let max_scroll = wrapped.len().saturating_sub(usize::from(transcript_h));
-        self.scroll = self.scroll.min(max_scroll);
+        if self.auto_scroll {
+            self.scroll = max_scroll;
+        } else if self.scroll >= max_scroll {
+            self.scroll = max_scroll;
+            self.auto_scroll = true;
+        }
         let scroll = self.scroll;
         if wrapped.is_empty() {
             paint_clipped(buf, transcript_rect.x, transcript_rect.y, transcript_rect.width, "Ask a side question…", dim);

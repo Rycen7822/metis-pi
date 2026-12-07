@@ -286,13 +286,21 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
                 app.store.pending_follow_up.clear();
             }
             if !restored.is_empty() {
-                let existing = app.composer.text().trim().to_string();
+                let count = restored.len();
+                let existing = app.composer.expand_text().trim().to_string();
                 let mut combined = restored.join("\n\n");
                 if !existing.is_empty() {
                     combined.push_str("\n\n");
                     combined.push_str(&existing);
                 }
                 app.composer.set_text(combined);
+                app.store.push_notification(
+                    NotifyLevel::Info,
+                    format!(
+                        "Restored {count} queued message{} to editor",
+                        if count == 1 { "" } else { "s" }
+                    ),
+                );
             }
         }
         PendingControlOp::ExtRender => {
@@ -318,6 +326,12 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
         }
         PendingControlOp::SessionReload => {
             app.keybindings.reload();
+            app.store.statuses.clear();
+            app.store.widgets_above.clear();
+            app.store.widgets_below.clear();
+            app.store.condense_progress.active = false;
+            app.store.transient_banner = None;
+            app.store.sync_footer_statuses();
             if bool_field(&result, &["cancelled"]) != Some(true) {
                 app.store.push_notification(NotifyLevel::Info, "Session reloaded");
             }
@@ -887,6 +901,16 @@ fn apply_host_display_settings(app: &mut AppState, result: &Value) {
     }
     if let Some(copy_sel) = settings.get("fullscreenCopyOnSelect").and_then(Value::as_bool) {
         app.copy_on_select = copy_sel;
+    }
+    if let Some(sb) = settings.get("fullscreenScrollbar").and_then(Value::as_str) {
+        app.layout_cfg.scrollbar = match sb {
+            "always" => crate::layout::ScrollbarMode::Always,
+            "never" | "hidden" => crate::layout::ScrollbarMode::Never,
+            _ => crate::layout::ScrollbarMode::Auto,
+        };
+    }
+    if let Some(lines) = settings.get("fullscreenWheelScrollLines").and_then(Value::as_u64) {
+        app.wheel_scroll_lines = (lines as i32).clamp(1, 20);
     }
     if let Some(hw_cursor) = settings.get("showHardwareCursor").and_then(Value::as_bool) {
         app.show_hardware_cursor = hw_cursor;

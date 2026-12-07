@@ -49,6 +49,7 @@ export interface NativeUiExtensionAdapter {
 	): void;
 	openCustomOverlay<T>(factory: (...args: unknown[]) => unknown, options?: unknown): Promise<T>;
 	addAutocompleteProvider(factory: (...args: unknown[]) => unknown): void;
+	getToolsExpanded?(): boolean;
 	setToolsExpanded(expanded: boolean): void;
 }
 
@@ -442,7 +443,7 @@ export class NativeUiController {
 			getAllThemes: () => this.extensionAdapter?.listThemes() ?? [],
 			getTheme: (name) => this.extensionAdapter?.getThemeByName(name),
 			setTheme: () => ({ success: false, error: 'Theme rendering is owned by the native client in mode "native-ui"' }),
-			getToolsExpanded: () => this.toolsExpanded,
+			getToolsExpanded: () => this.extensionAdapter?.getToolsExpanded?.() ?? this.toolsExpanded,
 			setToolsExpanded: (expanded) => {
 				this.toolsExpanded = expanded;
 				this.extensionAdapter?.setToolsExpanded(expanded);

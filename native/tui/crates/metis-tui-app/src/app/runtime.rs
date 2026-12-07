@@ -1101,6 +1101,9 @@ impl<E: EnvLookup> TuiRuntime<'_, E> {
                 AppCommand::SetTitle(title) => {
                     let _ = self.tty.set_title(&title);
                 }
+                AppCommand::OpenUrl(url) => {
+                    open_url_in_browser(&url);
+                }
                 AppCommand::WriteTerminalRaw(raw) => {
                     let _ = self.tty.write_raw(raw.as_bytes());
                 }
@@ -1467,8 +1470,23 @@ pub async fn run_tui(
 
     let mut highlight_rx = Some(highlight_rx);
     let mut next_anim_at: Option<Instant> = None;
+    let mut last_progress_busy = false;
+    let _ = rt.tty.set_title(&rt.state.store.formatted_window_title());
 
     while !rt.state.should_quit {
+        let progress_busy = rt.state.store.active_run_id.is_some()
+            || rt.state.store.compacting_active
+            || rt.state.store.retrying_active
+            || rt.state.store.working_indicator.snapshot.active;
+        if progress_busy != last_progress_busy {
+            let progress_state = if progress_busy {
+                metis_tui_tty::writer::ProgressState::Indeterminate
+            } else {
+                metis_tui_tty::writer::ProgressState::Clear
+            };
+            let _ = rt.tty.set_progress(progress_state);
+            last_progress_busy = progress_busy;
+        }
         let now = Instant::now();
         next_anim_at = clamp_animation_deadline(next_anim_at, now, rt.state.next_animation_interval());
         let service_deadline = rt.services.fallback_deadline();
@@ -1821,6 +1839,14 @@ pub fn process_stdin_events(
                 cmds.extend(state.handle_paste(&text));
             }
             StdinEvent::Data(seq) => {
+                if seq == "\x1b[I" {
+                    cmds.push(AppCommand::RefreshGitChanges);
+                    continue;
+                }
+                if seq == "\x1b[O" {
+                    state.handle_focus_out();
+                    continue;
+                }
                 if let Some(cell_dims) = parse_csi_16t_response(&seq) {
                     state.update_cell_dimensions(cell_dims);
                     continue;
@@ -1829,8 +1855,13 @@ pub fn process_stdin_events(
                     cmds.extend(state.handle_mouse(mouse, wheel, now));
                     continue;
                 }
-                if state.focus_target() == FocusTarget::Composer {
-                    if matches_key(&seq, "enter", ctx) {
+                let seq = metis_tui_tty::keys::normalize_native_shift_enter(
+                    &seq,
+                    false,
+                    false,
+                );
+                if matches!(state.focus_target(), FocusTarget::Composer | FocusTarget::Autocomplete) {
+                    if matches_key(seq, "enter", ctx) {
                         if paste_burst.append_control_char_if_active('\n', now) {
                             continue;
                         }
@@ -1847,7 +1878,7 @@ pub fn process_stdin_events(
                         continue;
                     }
 
-                    if let Some(ch) = extract_plain_char(&seq) {
+                    if let Some(ch) = extract_plain_char(seq) {
                         match paste_burst.on_plain_char_no_hold(now) {
                             Some(CharDecision::BufferAppend) => {
                                 paste_burst.append_char_to_buffer(ch, now);
@@ -1868,7 +1899,7 @@ pub fn process_stdin_events(
                             | Some(CharDecision::BeginBufferFromPending)
                             | None => {}
                         }
-                        cmds.extend(state.handle_key_sequence(&seq, ctx, now));
+                        cmds.extend(state.handle_key_sequence(seq, ctx, now));
                         continue;
                     }
                 }
@@ -1876,7 +1907,7 @@ pub fn process_stdin_events(
                     cmds.extend(state.handle_paste(&flushed));
                 }
                 paste_burst.clear_window_after_non_char();
-                cmds.extend(state.handle_key_sequence(&seq, ctx, now));
+                cmds.extend(state.handle_key_sequence(seq, ctx, now));
             }
         }
     }
@@ -2080,6 +2111,21 @@ fn spawn_stdin_reader_thread(
             }
         })
         .expect("spawn stdin reader thread")
+}
+
+fn open_url_in_browser(url: &str) {
+    let clean = url.trim();
+    if !(clean.starts_with("https://") || clean.starts_with("http://") || clean.starts_with("mailto:")) {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(clean).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", clean])
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(clean).spawn();
 }
 
 #[cfg(test)]

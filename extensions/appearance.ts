@@ -338,11 +338,17 @@ export default function codexAppearance(pi: AppearanceAPI): void {
 		async handler(args, ctx) {
 			if (isNativeUiMode(ctx) || mode === "native-ui") {
 				const snap = nativeBridge?.getSnapshot();
+				const ctxUsage = snap?.contextUsage;
+				const pct = ctxUsage?.percent !== null && ctxUsage?.percent !== undefined
+					? ctxUsage.percent.toFixed(1)
+					: "0.0";
 				const lines = [
 					"metis-pi native-ui diagnostics",
 					"mode: native-ui (zero pi-tui imports, zero prototype patches)",
-					`model: ${snap?.model?.id ?? "none"}`,
-					`activity: ${snap?.activity.phase ?? "idle"}`,
+					`model: ${snap?.model ? `${snap.model.provider}/${snap.model.id}` : "none"} (thinking: ${snap?.model?.thinkingLevel ?? "off"})`,
+					`activity: ${snap?.activity?.phase ?? "idle"}`,
+					`context: ${ctxUsage?.tokens ?? 0}/${ctxUsage?.contextWindow ?? 0} (${pct}%)`,
+					`active tools: ${snap?.activeTools?.length ?? 0}`,
 				];
 				ctx.ui.notify(lines.join("\n"), "info");
 				return;

@@ -19,6 +19,8 @@ export interface McpServerPanelItem {
 	status: McpServerConnectionStatus;
 	enabled: boolean;
 	toolsCount: number;
+	resourceCount?: number;
+	tools?: string[];
 	cached?: boolean;
 	error?: string;
 	source?: string;

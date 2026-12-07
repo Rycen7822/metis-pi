@@ -42,6 +42,7 @@ fn working_indicator_shimmer_ticks_reduced_motion_and_zero_idle_timers() {
         input_tokens: 12_400,
         output_tokens: 950,
         tokens_per_sec: Some(42.5),
+        custom_label: None,
     });
     assert_eq!(w.next_tick_interval(), Some(WORKING_TICK_INTERVAL));
     let row0 = w.render_row(120, &theme).expect("active row");
@@ -69,8 +70,8 @@ fn working_indicator_shimmer_ticks_reduced_motion_and_zero_idle_timers() {
     assert!(shimmer_phase(10, 7).head > shimmer_phase(0, 7).head);
 
     w.reduced_motion = true;
-    assert_eq!(w.next_tick_interval(), None);
-    assert!(!w.tick());
+    assert_eq!(w.next_tick_interval(), Some(Duration::from_secs(1)));
+    assert!(w.tick());
     let static_row = w.render_row(120, &theme).expect("static row");
     assert!(static_row.plain_text().contains("Writing"));
 
@@ -307,7 +308,7 @@ fn diff_card_and_thinking_block_copy_provenance_exclude_gutters_and_hidden_text(
         .expect("diff body copyable");
     assert!(copied.contains("println!(\"new\");"), "{copied}");
     assert!(!copied.contains("│"), "{copied}");
-    assert!(!copied.contains("Edited src/main.rs"), "{copied}");
+    assert!(copied.contains("Edited src/main.rs"), "{copied}");
 
     let mut state = CardDisplayState::default();
     assert!(state.handle_key(KeyEvent::ctrl('o')));
@@ -331,7 +332,7 @@ fn diff_card_and_thinking_block_copy_provenance_exclude_gutters_and_hidden_text(
     assert!(peek_rows.iter().any(|r| r.plain_text().contains("SECRET_CHAIN_OF_THOUGHT")));
     assert_eq!(
         SelectionExtractor::extract(&peek_rows, SelectionRange::new(0, 0, peek_rows.len() - 1, 80)),
-        None
+        Some("SECRET_CHAIN_OF_THOUGHT_LINE".to_string())
     );
 
     let exp_rows = thinking.render_rows(80, &theme, ThinkingDisplayMode::Expanded);
@@ -697,7 +698,7 @@ fn pi_selectors_state_transitions_and_host_actions() {
     assert!(!brows[1].plain_text().contains(" ok"));
     assert!(brows.last().unwrap().plain_text().contains("────"));
     let copied = SelectionExtractor::extract(&brows, SelectionRange::new(0, 0, brows.len() - 1, 80)).unwrap();
-    assert_eq!(copied, "file1.rs\nfile2.rs");
+    assert_eq!(copied, "ls -la\nfile1.rs\nfile2.rs");
 }
 
 fn sample_two_questions(mode: QuestionMode) -> QuestionParams {
@@ -1037,26 +1038,39 @@ fn metis_feature_panels_key_and_mouse_interactions() {
         other => panic!("expected Save, got {other:?}"),
     }
 
-    let mut mcp = McpPanel::new(vec![McpServerItem {
-        name: "github".into(),
-        transport: "stdio".into(),
-        status: McpServerStatus::Connected,
-        enabled: true,
-        tool_count: 14,
-        resource_count: 2,
-        tools: vec!["create_issue".into(), "list_prs".into()],
-    }]);
+    let mut mcp = McpPanel::new(vec![
+        McpServerItem {
+            name: "github".into(),
+            transport: "stdio".into(),
+            status: McpServerStatus::Connected,
+            enabled: true,
+            tool_count: 14,
+            resource_count: 2,
+            tools: vec!["create_issue".into(), "list_prs".into()],
+        },
+        McpServerItem {
+            name: "remote".into(),
+            transport: "http".into(),
+            status: McpServerStatus::AuthRequired,
+            enabled: true,
+            tool_count: 2,
+            resource_count: 0,
+            tools: vec!["search".into()],
+        },
+    ]);
     assert_eq!(
         mcp.handle_key(KeyEvent::char('r')),
         SelectorOutcome::Action(McpAction::Reconnect { server: "github".into() })
     );
-    assert_eq!(
-        mcp.handle_key(KeyEvent::char('a')),
-        SelectorOutcome::Action(McpAction::Authenticate { server: "github".into() })
-    );
+    assert_eq!(mcp.handle_key(KeyEvent::char('a')), SelectorOutcome::Handled);
     assert_eq!(
         mcp.handle_key(KeyEvent::char('t')),
         SelectorOutcome::Action(McpAction::ToggleEnabled { server: "github".into(), enabled: false })
+    );
+    assert_eq!(mcp.handle_key(KeyEvent::named(KeyCode::Down)), SelectorOutcome::Handled);
+    assert_eq!(
+        mcp.handle_key(KeyEvent::char('a')),
+        SelectorOutcome::Action(McpAction::Authenticate { server: "remote".into() })
     );
 }
 
@@ -1266,6 +1280,7 @@ fn perf_15_working_indicator_render_matches_render_row_and_footer_cache_invalida
         input_tokens: 1_500,
         output_tokens: 320,
         tokens_per_sec: Some(25.4),
+        custom_label: None,
     });
 
     for width in [12u16, 42, 120] {
@@ -1611,8 +1626,10 @@ fn parity_batch1_model_scope_scoped_enter_tree_search_and_ctrl_c() {
     ]);
     assert_eq!(sm.handle_key(KeyEvent::named(KeyCode::Enter)), SelectorOutcome::Handled);
     assert_eq!(sm.enabled_models(), vec!["openai/a"]);
-    sm.handle_key(KeyEvent::char(' '));
-    assert_eq!(sm.query.text(), " ");
+    assert_eq!(sm.handle_key(KeyEvent::char(' ')), SelectorOutcome::Handled);
+    assert!(sm.enabled_models().is_empty());
+    sm.handle_key(KeyEvent::char('o'));
+    assert_eq!(sm.query.text(), "o");
     assert_eq!(sm.handle_key(KeyEvent::ctrl('c')), SelectorOutcome::Handled);
     assert_eq!(sm.handle_key(KeyEvent::ctrl('c')), SelectorOutcome::Closed);
 
@@ -1703,8 +1720,8 @@ fn parity_batch2_exploration_cards_diff_cap_and_uncapped_thinking() {
         .collect();
     assert!(add_rows[0].contains("Added"), "{add_rows:?}");
     let diff_body_rows = &add_rows[1..];
-    assert_eq!(diff_body_rows.len(), 5, "collapsed diff must be 5 rows total: {diff_body_rows:?}");
-    assert!(diff_body_rows[4].contains("… (click to expand)"), "{diff_body_rows:?}");
+    assert_eq!(diff_body_rows.len(), 6, "collapsed diff must show 5 preview rows + expand hint: {diff_body_rows:?}");
+    assert!(diff_body_rows[5].contains("… (click to expand)"), "{diff_body_rows:?}");
 
     let long_thinking = (1..=230).map(|i| format!("- thought line {i}")).collect::<Vec<_>>().join("\n");
     let tb = ThinkingBlockCard::new(&long_thinking, Some(13_400));

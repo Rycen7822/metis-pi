@@ -639,10 +639,21 @@ impl ContextViewPanel {
                     self.preview_scroll = self.preview_scroll.saturating_sub(3);
                 } else if self.state.tab == "usage" && level == 2 {
                     self.block_scroll = self.block_scroll.saturating_sub(3);
+                    self.block_sel = self.block_sel.saturating_sub(1);
                 } else if self.state.tab == "injections" {
                     self.inj_scroll = self.inj_scroll.saturating_sub(3);
+                    self.inj_sel = self.inj_sel.saturating_sub(1);
                 } else {
                     self.legend_scroll = self.legend_scroll.saturating_sub(2);
+                    let selectable: Vec<usize> = self
+                        .state
+                        .usage
+                        .as_ref()
+                        .map(|u| u.legend.iter().enumerate().filter(|(_, r)| r.selectable).map(|(i, _)| i).collect())
+                        .unwrap_or_default();
+                    if let Some(pos) = selectable.iter().position(|&i| i == self.legend_sel) {
+                        self.legend_sel = selectable[pos.saturating_sub(1)];
+                    }
                 }
                 SelectorOutcome::Handled
             }
@@ -651,14 +662,33 @@ impl ContextViewPanel {
                     self.preview_scroll = self.preview_scroll.saturating_add(3);
                 } else if self.state.tab == "usage" && level == 2 {
                     self.block_scroll = self.block_scroll.saturating_add(3);
+                    let len = self.state.usage.as_ref().map_or(0, |u| u.blocks.len());
+                    if len > 0 {
+                        self.block_sel = (self.block_sel + 1).min(len - 1);
+                    }
                 } else if self.state.tab == "injections" {
                     self.inj_scroll = self.inj_scroll.saturating_add(3);
+                    let len = self.state.injections.as_ref().map_or(0, |i| i.rows.len());
+                    if len > 0 {
+                        self.inj_sel = (self.inj_sel + 1).min(len - 1);
+                    }
                 } else {
                     self.legend_scroll = self.legend_scroll.saturating_add(2);
+                    let selectable: Vec<usize> = self
+                        .state
+                        .usage
+                        .as_ref()
+                        .map(|u| u.legend.iter().enumerate().filter(|(_, r)| r.selectable).map(|(i, _)| i).collect())
+                        .unwrap_or_default();
+                    if let Some(pos) = selectable.iter().position(|&i| i == self.legend_sel)
+                        && !selectable.is_empty()
+                    {
+                        self.legend_sel = selectable[(pos + 1).min(selectable.len() - 1)];
+                    }
                 }
                 SelectorOutcome::Handled
             }
-            MouseKind::Click => {
+            MouseKind::Click if event.is_plain_left() => {
                 let Some(hit) = hit_test(&self.hits, event.x, event.y).copied() else {
                     return SelectorOutcome::Ignored;
                 };

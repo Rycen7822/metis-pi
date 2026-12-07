@@ -366,6 +366,7 @@ pub struct DocEntry {
     pub last_touch: u64,
     pub estimated_rows: usize,
     pub is_live: bool,
+    pub cached_prompt_preview: Option<String>,
     pub hydrated: Option<HydratedBody>,
     pub rendered: Option<RenderedEntryCache>,
 }
@@ -400,21 +401,32 @@ impl DocEntry {
         if self.kind != EntryKind::User {
             return None;
         }
-        let body = self.hydrated.as_ref()?;
-        let mut parts = Vec::new();
-        for block in &body.blocks {
-            for line in block.text.lines() {
-                let t = line.trim();
-                if !t.is_empty() {
-                    parts.push(t);
+        if let Some(body) = self.hydrated.as_ref() {
+            let mut parts = Vec::new();
+            for block in &body.blocks {
+                for line in block.text.lines() {
+                    let t = line.trim();
+                    if !t.is_empty() {
+                        parts.push(t);
+                    }
                 }
             }
+            if !parts.is_empty() {
+                return Some(parts.join(" "));
+            }
         }
-        if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join(" "))
+        self.cached_prompt_preview.clone()
+    }
+
+    pub fn is_skill_user_entry(&self) -> bool {
+        if self.kind != EntryKind::User {
+            return false;
         }
+        self.hydrated.as_ref().is_some_and(|b| {
+            b.blocks
+                .iter()
+                .any(|blk| blk.text.contains("<skill ") || blk.text.contains("<skill>"))
+        })
     }
 }
 

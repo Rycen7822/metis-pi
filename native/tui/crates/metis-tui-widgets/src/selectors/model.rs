@@ -580,18 +580,22 @@ impl ScopedModelsSelector {
         true
     }
 
-    /// Reorder the currently selected item up (`delta = -1`) or down (`delta = 1`) when unfiltered.
+    /// Reorder the currently selected item up (`delta = -1`) or down (`delta = 1`).
     pub fn reorder_selected(&mut self, delta: isize) -> bool {
-        if !self.query.text().trim().is_empty() || self.items.len() < 2 {
+        if self.filtered.len() < 2 {
             return false;
         }
-        let target = (self.selected as isize + delta).clamp(0, (self.items.len() - 1) as isize) as usize;
-        if target == self.selected {
+        let target_vis =
+            (self.selected as isize + delta).clamp(0, (self.filtered.len() - 1) as isize) as usize;
+        if target_vis == self.selected {
             return false;
         }
-        self.items.swap(self.selected, target);
-        self.selected = target;
-        self.filtered = (0..self.items.len()).collect();
+        let a = self.filtered[self.selected];
+        let b = self.filtered[target_vis];
+        self.items.swap(a, b);
+        self.selected = target_vis;
+        self.refilter();
+        self.selected = target_vis.min(self.filtered.len().saturating_sub(1));
         true
     }
 
@@ -609,7 +613,7 @@ impl ScopedModelsSelector {
                 models: self.enabled_models(),
             });
         }
-        if key.code == KeyCode::Enter && key.modifiers.is_empty() {
+        if key.modifiers.is_empty() && matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
             self.toggle_current();
             return SelectorOutcome::Handled;
         }

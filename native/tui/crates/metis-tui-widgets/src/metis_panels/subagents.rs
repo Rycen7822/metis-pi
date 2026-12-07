@@ -360,7 +360,10 @@ impl SubagentViewer {
             return SelectorOutcome::Handled;
         }
 
-        if key.code == KeyCode::Esc && key.modifiers.is_empty() {
+        if (key.code == KeyCode::Esc && key.modifiers.is_empty())
+            || key.is_ctrl('c')
+            || key.is_plain_char('q')
+        {
             return SelectorOutcome::Action(SubagentViewerAction::Close);
         }
         if key.is_plain_char('a') {
@@ -474,8 +477,24 @@ impl SubagentViewer {
         if inner.height < 3 {
             return;
         }
-        let body_h = inner.height.saturating_sub(2);
-        let body_rect = Rect::new(inner.x, inner.y + 1, inner.width, body_h);
+        let meta_line = self.active().and_then(|tab| {
+            tab.model.as_deref().filter(|m| !m.is_empty()).map(|m| {
+                format!(
+                    "{} · {}",
+                    sanitize_untrusted(&tab.state, SanitizeMode::SingleLine),
+                    sanitize_untrusted(m, SanitizeMode::SingleLine),
+                )
+            })
+        });
+        let has_meta = meta_line.is_some() && inner.height >= 4;
+        if let Some(meta) = meta_line.as_deref()
+            && has_meta
+        {
+            paint_clipped(buf, inner.x, inner.y + 1, inner.width, meta, dim);
+        }
+        let body_top = inner.y + 1 + u16::from(has_meta);
+        let body_h = inner.height.saturating_sub(2 + u16::from(has_meta));
+        let body_rect = Rect::new(inner.x, body_top, inner.width, body_h);
         if self.active_tab < self.tabs.len() {
             let wrap_w = usize::from(body_rect.width);
             let (rows_len, hash_a, hash_b, agent_id_match) = {

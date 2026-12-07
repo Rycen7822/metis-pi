@@ -138,6 +138,13 @@ fn parse_ansi_line_with_break(
             i += 1;
             continue;
         }
+        if b == b'\n' || b == b'\r' {
+            if !buf.ends_with(' ') && (!buf.is_empty() || !spans.is_empty()) {
+                buf.push(' ');
+            }
+            i += 1;
+            continue;
+        }
         if b < 0x20 || b == 0x7f {
             i += 1;
             continue;

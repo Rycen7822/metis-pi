@@ -86,7 +86,8 @@ pub struct DocStore {
     color_cap: ColorCapability,
     thinking_overrides: HashMap<(String, usize), ThinkingDisplayMode>,
     thinking_peek_scroll: HashMap<(String, usize), Option<usize>>,
-    local_expanded_entries: HashSet<String>,
+    thinking_explicitly_hidden: bool,
+    local_expanded_overrides: HashMap<String, bool>,
 
     streaming_md: StreamingMarkdown,
     streaming_md_key: Option<(String, String)>,
@@ -159,7 +160,8 @@ impl DocStore {
             color_cap: ColorCapability::TrueColor,
             thinking_overrides: HashMap::new(),
             thinking_peek_scroll: HashMap::new(),
-            local_expanded_entries: HashSet::new(),
+            thinking_explicitly_hidden: false,
+            local_expanded_overrides: HashMap::new(),
             streaming_md: StreamingMarkdown::new(MarkdownOptions::default()),
             streaming_md_key: None,
             image_ids: KittyIdAllocator::default(),
@@ -389,18 +391,43 @@ impl DocStore {
         true
     }
 
-    pub fn toggle_entry_expanded(&mut self, entry_id: &str) -> bool {
+    pub fn set_thinking_explicitly_hidden(&mut self, hidden: bool) {
+        if self.thinking_explicitly_hidden != hidden {
+            self.thinking_explicitly_hidden = hidden;
+            self.invalidate_all_renders();
+        }
+    }
+
+    pub fn effective_entry_expanded(&self, entry_id: &str, tools_expanded: bool) -> bool {
+        self.local_expanded_overrides
+            .get(entry_id)
+            .copied()
+            .unwrap_or(tools_expanded)
+    }
+
+    pub fn clear_local_expanded_overrides(&mut self) {
+        if self.local_expanded_overrides.is_empty() {
+            return;
+        }
+        self.local_expanded_overrides.clear();
+        self.invalidate_all_renders();
+    }
+
+    pub fn toggle_entry_expanded(&mut self, entry_id: &str, tools_expanded: bool) -> bool {
         let Some(&idx) = self.id_to_index.get(entry_id) else {
             return false;
         };
-        if !self.local_expanded_entries.remove(entry_id) {
-            self.local_expanded_entries.insert(entry_id.to_string());
+        let next = !self.effective_entry_expanded(entry_id, tools_expanded);
+        if next == tools_expanded {
+            self.local_expanded_overrides.remove(entry_id);
+        } else {
+            self.local_expanded_overrides.insert(entry_id.to_string(), next);
         }
         if let Some(old) = self.entries[idx].rendered.take() {
             self.cached_bytes = self.cached_bytes.saturating_sub(old.accounted_bytes);
         }
         self.invalidate_row_starts();
-        true
+        next
     }
 
     fn invalidate_image_renders(&mut self) {
@@ -471,6 +498,30 @@ impl DocStore {
 
     pub fn get_entry(&self, entry_id: &str) -> Option<&DocEntry> {
         self.id_to_index.get(entry_id).and_then(|&idx| self.entries.get(idx))
+    }
+
+    pub fn user_prompt_texts(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for entry in &self.entries {
+            if entry.kind != EntryKind::User {
+                continue;
+            }
+            let Some(body) = entry.hydrated.as_ref() else {
+                continue;
+            };
+            let text = body
+                .blocks
+                .iter()
+                .filter(|blk| blk.block_kind == "text")
+                .map(|blk| blk.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
     }
 
     pub fn snapshot(&self) -> Option<&SnapshotKey> {
@@ -545,7 +596,7 @@ impl DocStore {
         self.unread_count = 0;
         self.thinking_overrides.clear();
         self.thinking_peek_scroll.clear();
-        self.local_expanded_entries.clear();
+        self.local_expanded_overrides.clear();
         self.streaming_md.invalidate();
         self.streaming_md_key = None;
         cancelled
@@ -1004,18 +1055,28 @@ impl DocStore {
             let total_rows = cache.total_rows;
             let max_top = total_rows.saturating_sub(viewport_height);
             let current = self.resolve_scroll_top_with_starts(starts, total_rows, viewport_height);
+            let is_jump_zone = |e: &DocEntry| -> bool {
+                match e.kind {
+                    EntryKind::User => true,
+                    EntryKind::Assistant => e
+                        .hydrated
+                        .as_ref()
+                        .is_none_or(|b| b.child_tools.is_empty()),
+                    _ => false,
+                }
+            };
             let found = if direction < 0 {
                 self.entries
                     .iter()
                     .enumerate()
                     .rev()
-                    .find(|(i, e)| e.kind == EntryKind::User && starts[*i] < current)
+                    .find(|(i, e)| is_jump_zone(e) && starts[*i] < current)
                     .map(|(i, _)| (i, starts[i]))
             } else {
                 self.entries
                     .iter()
                     .enumerate()
-                    .find(|(i, e)| e.kind == EntryKind::User && starts[*i] > current)
+                    .find(|(i, e)| is_jump_zone(e) && starts[*i] > current)
                     .map(|(i, _)| (i, starts[i]))
             };
             (current, max_top, found)
@@ -1330,6 +1391,7 @@ impl DocStore {
                     last_touch: touch,
                     estimated_rows: 2,
                     is_live: false,
+                    cached_prompt_preview: None,
                     hydrated: None,
                     rendered: None,
                 });
@@ -1380,8 +1442,8 @@ impl DocStore {
             self.thinking_peek_scroll.remove(&(old_id.clone(), run));
             self.thinking_peek_scroll.insert((entry_id.clone(), run), top);
         }
-        if self.local_expanded_entries.remove(&old_id) {
-            self.local_expanded_entries.insert(entry_id.clone());
+        if let Some(exp) = self.local_expanded_overrides.remove(&old_id) {
+            self.local_expanded_overrides.insert(entry_id.clone(), exp);
         }
         if let Some(bref) = &mut self.entries[idx].body_ref {
             bref.entry_id = entry_id.clone();
@@ -1834,7 +1896,7 @@ impl DocStore {
             let entry_is_live = self.entries[idx].is_live;
             let sep_before = self.preceding_entry_was_tool(idx);
             let (_, thinking_hash) = self.thinking_inputs_and_hash(&self.entries[idx], thinking_mode, now);
-            let local_exp = self.local_expanded_entries.contains(&self.entries[idx].id);
+            let local_exp = self.effective_entry_expanded(&self.entries[idx].id, tools_expanded);
             let (_, _, exp_hash) = self.exploration_group_for(idx);
             if self.entries[idx].rendered.as_ref().is_none_or(|r| {
                 !r.matches(
@@ -1906,10 +1968,17 @@ impl DocStore {
                             _ => {
                                 let card_type = match &self.entries[idx].kind {
                                     EntryKind::Custom(ct) if ct == "goal-judge-summary" => Some(ct.clone()),
-                                    EntryKind::Custom(ct) if ct == "context-prune-summary" => {
+                                    EntryKind::Custom(ct)
+                                        if ct == "context-prune-summary" || ct == "metis-subagent-attention" =>
+                                    {
                                         Some("collapsible".into())
                                     }
-                                    EntryKind::Compaction | EntryKind::BranchSummary => Some("collapsible".into()),
+                                    EntryKind::User if self.entries[idx].is_skill_user_entry() => {
+                                        Some("collapsible".into())
+                                    }
+                                    EntryKind::Compaction | EntryKind::BranchSummary | EntryKind::Bash => {
+                                        Some("collapsible".into())
+                                    }
                                     EntryKind::ToolCall | EntryKind::ToolResult => Some("collapsible".into()),
                                     _ => None,
                                 };
@@ -2029,6 +2098,45 @@ impl DocStore {
                 }
             }
         }
+    }
+
+    pub fn collect_rows_range(
+        &mut self,
+        abs_start: usize,
+        abs_end_inclusive: usize,
+        width: u16,
+        theme: &Theme,
+        tools_expanded: bool,
+        thinking_mode: ThinkingDisplayMode,
+    ) -> Vec<StyledRow> {
+        if self.entries.is_empty() || abs_start > abs_end_inclusive {
+            return Vec::new();
+        }
+        let target_end = abs_end_inclusive.saturating_add(1);
+        let (vis_start, vis_end) = {
+            let cache = self.ensure_row_starts();
+            self.find_visible_entry_range(&cache.starts, abs_start, target_end.min(cache.total_rows))
+        };
+        for idx in vis_start..vis_end {
+            self.ensure_entry_rendered(idx, width, theme, tools_expanded, thinking_mode);
+        }
+        let cache = self.ensure_row_starts();
+        let mut out = Vec::new();
+        for idx in vis_start..vis_end {
+            let Some(&r_start) = cache.starts.get(idx) else {
+                break;
+            };
+            let Some(rendered) = &self.entries[idx].rendered else {
+                continue;
+            };
+            for (local_row, row) in rendered.rows.iter().enumerate() {
+                let abs_row = r_start + local_row;
+                if abs_row >= abs_start && abs_row <= abs_end_inclusive {
+                    out.push(row.clone());
+                }
+            }
+        }
+        out
     }
 
     pub fn collect_viewport_rows(
@@ -2344,6 +2452,20 @@ impl DocStore {
         } else {
             String::new()
         };
+        let cached_prompt_preview = if kind == EntryKind::User {
+            let mut parts = Vec::new();
+            for blk in &body.blocks {
+                for line in blk.text.lines() {
+                    let t = line.trim();
+                    if !t.is_empty() {
+                        parts.push(t);
+                    }
+                }
+            }
+            (!parts.is_empty()).then(|| parts.join(" "))
+        } else {
+            None
+        };
         let entry = DocEntry {
             id: id.clone(),
             live_id: if is_live { Some(id) } else { None },
@@ -2359,6 +2481,7 @@ impl DocStore {
             last_touch: touch,
             estimated_rows: 2,
             is_live,
+            cached_prompt_preview,
             hydrated: Some(body),
             rendered: None,
         };
@@ -2805,6 +2928,9 @@ impl DocStore {
         if global_mode != ThinkingDisplayMode::Hidden {
             return global_mode;
         }
+        if self.thinking_explicitly_hidden {
+            return ThinkingDisplayMode::Hidden;
+        }
         let actively_thinking = entry.is_live
             && entry
                 .hydrated
@@ -2981,7 +3107,7 @@ impl DocStore {
         let now = Instant::now();
         let (thinking_run_inputs, thinking_state_hash) =
             self.thinking_inputs_and_hash(&self.entries[idx], thinking_mode, now);
-        let local_expanded = self.local_expanded_entries.contains(&self.entries[idx].id);
+        let effective_expanded = self.effective_entry_expanded(&self.entries[idx].id, tools_expanded);
         let (absorbed_by_exploration, exploration_members, exploration_hash) = self.exploration_group_for(idx);
         let needs_render = self.entries[idx].rendered.as_ref().is_none_or(|r| {
             !r.matches(
@@ -2992,7 +3118,7 @@ impl DocStore {
                 cell_dims,
                 entry_is_live,
                 separator_before,
-                local_expanded,
+                effective_expanded,
                 exploration_hash,
                 color_cap,
             )
@@ -3005,8 +3131,7 @@ impl DocStore {
         let ctx = EntryRenderCtx {
             width: usize::from(width),
             theme,
-            tools_expanded,
-            local_expanded,
+            effective_expanded,
             thinking_mode,
             thinking_rail: self.thinking_rail,
             thinking_peek_lines: self.thinking_peek_lines,
@@ -3033,7 +3158,7 @@ impl DocStore {
             cell_dims,
             entry_is_live,
             separator_before,
-            local_expanded,
+            effective_expanded,
             exploration_hash,
             color_cap,
             thinking_runs,
@@ -3057,6 +3182,22 @@ impl DocStore {
         let estimated_rows = hydrated
             .as_ref()
             .map_or(1, |h| h.blocks.iter().map(|b| b.text.lines().count().max(1)).sum::<usize>().max(2));
+        let cached_prompt_preview = if kind == EntryKind::User {
+            hydrated.as_ref().and_then(|h| {
+                let mut parts = Vec::new();
+                for blk in &h.blocks {
+                    for line in blk.text.lines() {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            parts.push(t);
+                        }
+                    }
+                }
+                (!parts.is_empty()).then(|| parts.join(" "))
+            })
+        } else {
+            None
+        };
         DocEntry {
             id: item.entry_id,
             live_id: None,
@@ -3072,6 +3213,7 @@ impl DocStore {
             last_touch: touch,
             estimated_rows,
             is_live: false,
+            cached_prompt_preview,
             hydrated,
             rendered: None,
         }

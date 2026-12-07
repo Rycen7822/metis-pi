@@ -295,12 +295,19 @@ impl LoginModal {
 pub struct DecisionModal {
     pub payload: DecisionOpenPayload,
     pub selected_option: usize,
+    pub select_scroll: usize,
     pub confirm_yes: bool,
     pub text_input: String,
+    pub text_cursor: usize,
+    pub editor_scroll: usize,
     pub active_field: usize,
     pub field_values: Vec<String>,
     pub field_option_indices: HashMap<usize, usize>,
     pub validation_error: Option<String>,
+    pub last_modal_rect: metis_tui_render::Rect,
+    pub last_list_y: u16,
+    pub last_list_h: u16,
+    pub last_confirm_y: u16,
 }
 
 impl fmt::Debug for DecisionModal {
@@ -370,15 +377,23 @@ impl DecisionModal {
         } else {
             0
         };
+        let text_cursor = text_input.len();
         Self {
             payload,
             selected_option,
+            select_scroll: 0,
             confirm_yes: false,
             text_input,
+            text_cursor,
+            editor_scroll: 0,
             active_field: 0,
             field_values,
             field_option_indices,
             validation_error: None,
+            last_modal_rect: metis_tui_render::Rect::default(),
+            last_list_y: 0,
+            last_list_h: 0,
+            last_confirm_y: 0,
         }
     }
 
@@ -392,11 +407,143 @@ impl DecisionModal {
     }
 
     pub fn move_up(&mut self) {
+        if matches!(self.payload.kind, DecisionKind::Confirm | DecisionKind::Permission) {
+            self.confirm_yes = !self.confirm_yes;
+            return;
+        }
         self.step_selection(-1);
     }
 
     pub fn move_down(&mut self) {
+        if matches!(self.payload.kind, DecisionKind::Confirm | DecisionKind::Permission) {
+            self.confirm_yes = !self.confirm_yes;
+            return;
+        }
         self.step_selection(1);
+    }
+
+    pub fn page_up(&mut self, page: usize) {
+        if matches!(self.payload.kind, DecisionKind::Select) && !self.payload.options.is_empty() {
+            self.selected_option = self.selected_option.saturating_sub(page.max(1));
+        }
+    }
+
+    pub fn page_down(&mut self, page: usize) {
+        if matches!(self.payload.kind, DecisionKind::Select) && !self.payload.options.is_empty() {
+            self.selected_option =
+                (self.selected_option + page.max(1)).min(self.payload.options.len() - 1);
+        }
+    }
+
+    pub fn jump_first(&mut self) {
+        if matches!(self.payload.kind, DecisionKind::Select) {
+            self.selected_option = 0;
+        }
+    }
+
+    pub fn jump_last(&mut self) {
+        if matches!(self.payload.kind, DecisionKind::Select) && !self.payload.options.is_empty() {
+            self.selected_option = self.payload.options.len() - 1;
+        }
+    }
+
+    fn snap_text_cursor(&mut self) {
+        let mut c = self.text_cursor.min(self.text_input.len());
+        while c > 0 && !self.text_input.is_char_boundary(c) {
+            c -= 1;
+        }
+        self.text_cursor = c;
+    }
+
+    pub fn move_cursor_left(&mut self) {
+        self.snap_text_cursor();
+        self.text_cursor = metis_tui_widgets::input::prev_grapheme_boundary(&self.text_input, self.text_cursor);
+    }
+
+    pub fn move_cursor_right(&mut self) {
+        self.snap_text_cursor();
+        self.text_cursor = metis_tui_widgets::input::next_grapheme_boundary(&self.text_input, self.text_cursor);
+    }
+
+    pub fn move_cursor_home(&mut self) {
+        self.snap_text_cursor();
+        self.text_cursor = self.text_input[..self.text_cursor]
+            .rfind('\n')
+            .map_or(0, |p| p + 1);
+    }
+
+    pub fn move_cursor_end(&mut self) {
+        self.snap_text_cursor();
+        self.text_cursor = self.text_input[self.text_cursor..]
+            .find('\n')
+            .map_or(self.text_input.len(), |off| self.text_cursor + off);
+    }
+
+    pub fn delete_forward(&mut self) {
+        self.validation_error = None;
+        if !matches!(self.payload.kind, DecisionKind::Input | DecisionKind::Editor) {
+            return;
+        }
+        self.snap_text_cursor();
+        if self.text_cursor < self.text_input.len() {
+            let next = metis_tui_widgets::input::next_grapheme_boundary(&self.text_input, self.text_cursor);
+            self.text_input.drain(self.text_cursor..next);
+        }
+    }
+
+    pub fn delete_to_start(&mut self) {
+        self.validation_error = None;
+        if !matches!(self.payload.kind, DecisionKind::Input | DecisionKind::Editor) {
+            return;
+        }
+        self.snap_text_cursor();
+        let line_start = self.text_input[..self.text_cursor]
+            .rfind('\n')
+            .map_or(0, |p| p + 1);
+        if self.text_cursor > line_start {
+            self.text_input.drain(line_start..self.text_cursor);
+            self.text_cursor = line_start;
+        }
+    }
+
+    pub fn delete_to_end(&mut self) {
+        self.validation_error = None;
+        if !matches!(self.payload.kind, DecisionKind::Input | DecisionKind::Editor) {
+            return;
+        }
+        self.snap_text_cursor();
+        let line_end = self.text_input[self.text_cursor..]
+            .find('\n')
+            .map_or(self.text_input.len(), |off| self.text_cursor + off);
+        if line_end > self.text_cursor {
+            self.text_input.drain(self.text_cursor..line_end);
+        }
+    }
+
+    pub fn delete_word_backward(&mut self) {
+        self.validation_error = None;
+        if !matches!(self.payload.kind, DecisionKind::Input | DecisionKind::Editor) {
+            return;
+        }
+        self.snap_text_cursor();
+        let line_start = self.text_input[..self.text_cursor]
+            .rfind('\n')
+            .map_or(0, |p| p + 1);
+        let bytes = self.text_input.as_bytes();
+        let mut p = self.text_cursor;
+        while p > line_start && bytes[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        while p > line_start && !bytes[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        while p > line_start && !self.text_input.is_char_boundary(p) {
+            p -= 1;
+        }
+        if p < self.text_cursor {
+            self.text_input.drain(p..self.text_cursor);
+            self.text_cursor = p;
+        }
     }
 
     fn step_selection(&mut self, delta: isize) {
@@ -453,7 +600,9 @@ impl DecisionModal {
                 }
             }
             DecisionKind::Input | DecisionKind::Editor => {
-                self.text_input.push(ch);
+                self.snap_text_cursor();
+                self.text_input.insert(self.text_cursor, ch);
+                self.text_cursor += ch.len_utf8();
             }
             _ => {}
         }
@@ -486,7 +635,9 @@ impl DecisionModal {
                 }
             }
             DecisionKind::Input | DecisionKind::Editor => {
-                self.text_input.push_str(text);
+                self.snap_text_cursor();
+                self.text_input.insert_str(self.text_cursor, text);
+                self.text_cursor += text.len();
             }
             _ => {}
         }
@@ -501,7 +652,12 @@ impl DecisionModal {
             return;
         }
         if matches!(self.payload.kind, DecisionKind::Input | DecisionKind::Editor) {
-            self.text_input.pop();
+            self.snap_text_cursor();
+            if self.text_cursor > 0 {
+                let prev = metis_tui_widgets::input::prev_grapheme_boundary(&self.text_input, self.text_cursor);
+                self.text_input.drain(prev..self.text_cursor);
+                self.text_cursor = prev;
+            }
         }
     }
 
@@ -615,6 +771,7 @@ pub struct ExtCustomOverlay {
     pub width: u16,
     pub overlay: bool,
     pub hidden: bool,
+    pub last_rect: metis_tui_render::Rect,
 }
 
 impl ExtCustomOverlay {
@@ -626,6 +783,7 @@ impl ExtCustomOverlay {
             width: 80,
             overlay: false,
             hidden: false,
+            last_rect: metis_tui_render::Rect::default(),
         };
         out.apply_state_value(&payload.state);
         out
@@ -822,8 +980,11 @@ impl ModalStack {
     }
 
     pub fn patch_overlay(&mut self, patch: ViewStatePatchPayload, theme: &Theme) {
-        if let Some(existing) = self.overlays.iter_mut().find(|v| v.view_id == patch.view_id) {
-            existing.apply_patch(patch, theme);
+        let view_id = patch.view_id.clone();
+        if let Some(existing) = self.overlays.iter_mut().find(|v| v.view_id == view_id)
+            && !existing.apply_patch(patch, theme)
+        {
+            self.overlays.retain(|v| v.view_id != view_id);
         }
     }
 

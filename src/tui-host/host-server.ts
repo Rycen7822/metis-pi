@@ -175,7 +175,7 @@ export interface HeadlessSessionAdapter {
 	followUp?(req: TurnPromptPayload): Promise<void>;
 	clearQueue?(): Promise<unknown>;
 	abort(targetRunId?: string): Promise<void>;
-	compact?(customInstructions?: string, signal?: AbortSignal): Promise<void>;
+	compact?(customInstructions?: string, signal?: AbortSignal): Promise<unknown>;
 	abortCompaction?(): Promise<void>;
 	abortRetry?(): Promise<void>;
 	runBash?(command: string, excludeFromContext: boolean, signal: AbortSignal): Promise<unknown>;

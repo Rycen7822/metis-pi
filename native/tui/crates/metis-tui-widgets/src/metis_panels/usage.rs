@@ -270,7 +270,17 @@ impl UsagePanel {
         }
 
         match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => return SelectorOutcome::Action(UsageAction::Close),
+            KeyCode::Esc => {
+                if self.state.view == "table" && !self.filter_field.text().is_empty() {
+                    self.filter_field.set_text("");
+                    return SelectorOutcome::Action(UsageAction::Send {
+                        kind: "set_filter".into(),
+                        payload: json!({ "filter": "" }),
+                    });
+                }
+                return SelectorOutcome::Action(UsageAction::Close);
+            }
+            KeyCode::Char('q') => return SelectorOutcome::Action(UsageAction::Close),
             KeyCode::Char('v') => {
                 return SelectorOutcome::Action(UsageAction::Send {
                     kind: "cycle_view".into(),
@@ -440,7 +450,10 @@ impl UsagePanel {
         match event.kind {
             MouseKind::WheelUp => {
                 match self.state.view.as_str() {
-                    "table" => self.table_scroll = self.table_scroll.saturating_sub(3),
+                    "table" => {
+                        self.table_scroll = self.table_scroll.saturating_sub(3);
+                        self.table_selected = self.table_selected.saturating_sub(1);
+                    }
                     "insights" => self.insights_scroll = self.insights_scroll.saturating_sub(3),
                     "graph" => {
                         let len = self.state.graph.as_ref().map_or(0, |g| g.series.len());
@@ -454,7 +467,13 @@ impl UsagePanel {
             }
             MouseKind::WheelDown => {
                 match self.state.view.as_str() {
-                    "table" => self.table_scroll = self.table_scroll.saturating_add(3),
+                    "table" => {
+                        self.table_scroll = self.table_scroll.saturating_add(3);
+                        let len = self.state.table.as_ref().map_or(0, |t| t.rows.len());
+                        if len > 0 {
+                            self.table_selected = (self.table_selected + 1).min(len - 1);
+                        }
+                    }
                     "insights" => self.insights_scroll = self.insights_scroll.saturating_add(3),
                     "graph" => {
                         let len = self.state.graph.as_ref().map_or(0, |g| g.series.len());
@@ -466,7 +485,7 @@ impl UsagePanel {
                 }
                 SelectorOutcome::Handled
             }
-            MouseKind::Click => {
+            MouseKind::Click if event.is_plain_left() => {
                 let Some(hit) = hit_test(&self.hits, event.x, event.y).cloned() else {
                     return SelectorOutcome::Ignored;
                 };

@@ -192,6 +192,10 @@ impl TreeSelector {
         fuzzy_match(q, &hay).matches
     }
 
+    pub fn is_browsing(&self) -> bool {
+        matches!(self.mode, TreeMode::Browse)
+    }
+
     pub fn is_prompting_summarize(&self) -> bool {
         matches!(self.mode, TreeMode::SummarizePrompt { .. } | TreeMode::CustomSummarize { .. })
     }
@@ -335,7 +339,7 @@ impl TreeSelector {
             self.selected = self.selected.min(vis.len().saturating_sub(1));
             return SelectorOutcome::Handled;
         }
-        if key.is_shift_char('T') && self.query.text().is_empty() {
+        if key.is_shift_char('T') {
             self.show_timestamps = !self.show_timestamps;
             return SelectorOutcome::Handled;
         }
@@ -348,7 +352,7 @@ impl TreeSelector {
             }
             return SelectorOutcome::Handled;
         }
-        if key.is_shift_char('L') && self.query.text().is_empty() {
+        if key.is_shift_char('L') {
             if let Some(&idx) = vis.get(self.selected) {
                 let node = &self.nodes[idx];
                 self.label_input.set_text(node.label.clone().unwrap_or_default());
@@ -454,8 +458,9 @@ impl TreeSelector {
                 .filter(|l| !l.is_empty())
                 .map(|l| format!("[{l}] "))
                 .unwrap_or_default();
+            let active_dot = if node.is_active_branch { "• " } else { "  " };
             let role = node.role.as_deref().unwrap_or(&node.entry_type);
-            let line = format!("{indent}{branch}{fold}{ts}{lbl}{role}: {}", node.preview);
+            let line = format!("{active_dot}{indent}{branch}{fold}{ts}{lbl}{role}: {}", node.preview);
             paint_selectable_row(
                 buf,
                 Rect::new(inner.x, y, inner.width, 1),
@@ -861,6 +866,9 @@ impl ResumeSelector {
     }
 
     pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<ResumeSelectorAction> {
+        if !matches!(self.mode, ResumeMode::Browse) {
+            return SelectorOutcome::Handled;
+        }
         let vis = self.visible_indices();
         if handle_wheel_scroll(event, &mut self.selected, vis.len().saturating_sub(1), 1) {
             return SelectorOutcome::Handled;

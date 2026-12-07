@@ -146,6 +146,9 @@ pub struct AppStore {
     pub notifications: VecDeque<ToastNotification>,
     pub transient_banner: Option<(String, Instant)>,
     transient_banner_shown: bool,
+    pub compacting_active: bool,
+    pub retrying_active: bool,
+    last_turn_summary: Option<String>,
     pending_startup_diagnostics: Vec<(NotifyLevel, String)>,
     pub tools_expanded: bool,
     pub thinking_mode: ThinkingDisplayMode,
@@ -204,6 +207,9 @@ impl AppStore {
             notifications: VecDeque::new(),
             transient_banner: None,
             transient_banner_shown: false,
+            compacting_active: false,
+            retrying_active: false,
+            last_turn_summary: None,
             pending_startup_diagnostics: Vec::new(),
             tools_expanded: false,
             thinking_mode: ThinkingDisplayMode::Hidden,
@@ -251,6 +257,20 @@ impl AppStore {
         self.footer_snapshot.session_name = name;
     }
 
+    pub fn formatted_window_title(&self) -> String {
+        let base = std::path::Path::new(&self.footer_snapshot.cwd)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.footer_snapshot.cwd.as_str());
+        match self.footer_snapshot.session_name.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(name) if !base.is_empty() => format!("π - {name} - {base}"),
+            Some(name) => format!("π - {name}"),
+            None if !base.is_empty() => format!("π - {base}"),
+            None => "π".to_string(),
+        }
+    }
+
     pub fn set_context_usage(&mut self, tokens: Option<u64>, context_window: u64, percent: Option<f64>) {
         self.footer_snapshot.context_usage = Some(ContextUsageDisplay {
             tokens,
@@ -288,7 +308,7 @@ impl AppStore {
         self.working_indicator.snapshot.tokens_per_sec = self.speed_tracker.sample().map(|s| s.tokens_per_sec);
     }
 
-    fn sync_footer_statuses(&mut self) {
+    pub fn sync_footer_statuses(&mut self) {
         self.footer_snapshot.extension_statuses = self
             .statuses
             .iter()
@@ -366,6 +386,7 @@ impl AppStore {
 
     pub fn toggle_tools_expanded(&mut self) -> bool {
         self.tools_expanded = !self.tools_expanded;
+        self.doc.clear_local_expanded_overrides();
         self.tools_expanded
     }
 
@@ -385,6 +406,7 @@ impl AppStore {
         } else {
             ThinkingDisplayMode::Hidden
         };
+        self.doc.set_thinking_explicitly_hidden(!expanded);
         self.doc.clear_thinking_overrides();
         expanded
     }
@@ -777,6 +799,10 @@ impl AppStore {
                 self.widgets_below.clear();
                 self.condense_progress.active = false;
                 self.transient_banner = None;
+                self.transient_banner_shown = false;
+                self.compacting_active = false;
+                self.retrying_active = false;
+                self.last_turn_summary = None;
                 self.sync_footer_statuses();
                 if let Some(trusted) = p.project_trusted
                     && let ConnectionState::Ready { project_trusted, .. } = &mut self.connection
@@ -860,7 +886,41 @@ impl AppStore {
                         self.tools_expanded = expanded;
                         effects.push(StoreEffect::SyncExtRender);
                     }
+                } else if p.key == "metis:compaction-active" {
+                    self.compacting_active = p.text.as_deref().is_some_and(|s| !s.is_empty());
+                    if !self.compacting_active
+                        && self.working_indicator.snapshot.phase == ActivityPhase::Compacting
+                    {
+                        self.working_indicator.snapshot.custom_label = None;
+                        if self.active_run_id.is_some() {
+                            self.working_indicator.snapshot.phase = ActivityPhase::Working;
+                        } else {
+                            self.working_indicator.set_snapshot(WorkingSnapshot::default());
+                        }
+                    }
+                } else if p.key == "metis:retry-active" {
+                    self.retrying_active = p.text.as_deref().is_some_and(|s| !s.is_empty());
+                    if !self.retrying_active
+                        && self.working_indicator.snapshot.phase == ActivityPhase::Retrying
+                    {
+                        self.working_indicator.snapshot.custom_label = None;
+                        if self.compacting_active {
+                            self.working_indicator.snapshot.phase = ActivityPhase::Compacting;
+                        } else if self.active_run_id.is_some() {
+                            self.working_indicator.snapshot.phase = ActivityPhase::Working;
+                        } else {
+                            self.working_indicator.set_snapshot(WorkingSnapshot::default());
+                        }
+                    }
                 } else if p.key == "codex-summary" {
+                    if let Some(line) = p.text.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                        && self.last_turn_summary.as_deref() != Some(line)
+                    {
+                        self.last_turn_summary = Some(line.to_string());
+                        let id = format!("turn-summary-{}", self.doc.len());
+                        self.doc
+                            .push_local_entry(id, EntryKind::Notice, line.to_string(), false);
+                    }
                 } else {
                     if matches!(p.key.as_str(), "context-prune" | "metis-condense") {
                         match p.text.as_deref() {
@@ -870,8 +930,7 @@ impl AppStore {
                             {
                                 self.condense_progress = parse_condense_progress(txt);
                             }
-                            None => self.condense_progress.active = false,
-                            _ => {}
+                            _ => self.condense_progress.active = false,
                         }
                     }
                     upsert_keyed(&mut self.statuses, p.key, p.text);
@@ -891,7 +950,10 @@ impl AppStore {
                         .as_deref()
                         .map(parse_bg_shell_lines)
                         .unwrap_or_default();
-                } else if p.key == "metis-condense-progress" || p.key == "pruner-progress" {
+                } else if matches!(
+                    p.key.as_str(),
+                    "context-prune-progress" | "metis-condense-progress" | "pruner-progress"
+                ) {
                     match p.lines {
                         Some(lines) if !lines.is_empty() => {
                             self.condense_progress = parse_condense_progress(&lines.join("\n"));
@@ -932,13 +994,17 @@ impl AppStore {
                     self.working.message = None;
                 }
                 if !p.visible {
+                    if self.compacting_active || self.retrying_active {
+                        return effects;
+                    }
                     self.working_started_at = None;
                     if self.active_run_id.is_none() {
                         self.working_indicator.set_snapshot(WorkingSnapshot::default());
                     } else {
                         let mut snap = self.working_indicator.snapshot.clone();
                         snap.active = true;
-                        if snap.phase == ActivityPhase::Compacting {
+                        snap.custom_label = None;
+                        if matches!(snap.phase, ActivityPhase::Compacting | ActivityPhase::Retrying) {
                             snap.phase = ActivityPhase::Working;
                         }
                         self.working_indicator.set_snapshot(snap);
@@ -947,22 +1013,42 @@ impl AppStore {
                     if !was_visible || self.working_started_at.is_none() {
                         self.working_started_at = Some(Instant::now());
                     }
-                    let mut snap = if self.active_run_id.is_some() {
+                    let mut snap = if self.active_run_id.is_some() || self.compacting_active || self.retrying_active {
                         self.working_indicator.snapshot.clone()
                     } else {
                         WorkingSnapshot::default()
                     };
                     snap.active = true;
                     if let Some(msg) = p.message.as_deref() {
-                        let lower = msg.to_ascii_lowercase();
-                        if lower.contains("compact") {
+                        let trimmed = msg.trim();
+                        let lower = trimmed.to_ascii_lowercase();
+                        let is_retry = lower.contains("retrying");
+                        let is_compact = lower.contains("compact") || lower.contains("summarizing branch");
+                        if is_retry {
+                            self.retrying_active = true;
+                            snap.phase = ActivityPhase::Retrying;
+                            snap.custom_label = Some(trimmed.to_string());
+                        } else if is_compact {
+                            self.compacting_active = true;
                             snap.phase = ActivityPhase::Compacting;
-                        } else if lower.contains("waiting") || lower.contains("input") {
-                            snap.phase = ActivityPhase::WaitingForInput;
-                        } else if lower.contains("writing") {
-                            snap.phase = ActivityPhase::Writing;
-                        } else {
+                            snap.custom_label = Some(trimmed.to_string());
+                        } else if self.compacting_active || self.retrying_active {
+                        } else if lower == "working"
+                            || lower.starts_with("working ·")
+                            || lower == "thinking"
+                            || lower.starts_with("thinking ·")
+                        {
                             snap.phase = ActivityPhase::Working;
+                            snap.custom_label = None;
+                        } else if lower == "waiting for input" || lower.starts_with("waiting for input ·") {
+                            snap.phase = ActivityPhase::WaitingForInput;
+                            snap.custom_label = None;
+                        } else if lower == "writing" || lower.starts_with("writing ·") {
+                            snap.phase = ActivityPhase::Writing;
+                            snap.custom_label = None;
+                        } else if !trimmed.is_empty() {
+                            snap.phase = ActivityPhase::Working;
+                            snap.custom_label = Some(trimmed.to_string());
                         }
                     }
                     self.working_indicator.set_snapshot(snap);
@@ -1129,7 +1215,10 @@ impl AppStore {
                     self.working_indicator.snapshot.output_tokens = out;
                 }
             }
-            if let Some(phase_str) = act.get("phase").and_then(serde_json::Value::as_str) {
+            if !self.compacting_active
+                && !self.retrying_active
+                && let Some(phase_str) = act.get("phase").and_then(serde_json::Value::as_str)
+            {
                 let phase = match phase_str {
                     "waiting_for_input" | "waiting-for-input" | "waiting" => ActivityPhase::WaitingForInput,
                     "writing" => ActivityPhase::Writing,

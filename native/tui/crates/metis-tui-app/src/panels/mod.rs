@@ -25,7 +25,7 @@ use crate::modals::{ExtCustomOverlay, NativeOverlayView};
 
 use parse::{
     SubagentQuestionRef, apply_btw_state, apply_condense_values, apply_goal_patch,
-    apply_subagent_viewer_patch, build_goal_or_judge_panel, parse_condense_form,
+    apply_mcp_meta, apply_subagent_viewer_patch, build_goal_or_judge_panel, parse_condense_form,
     parse_context_view_state, parse_custom_providers_state, parse_judge_turns, parse_mcp_servers,
     parse_question_params, parse_subagent_viewer, parse_usage_state, plain_styled_row,
 };
@@ -91,7 +91,11 @@ impl MetisOverlayEntry {
                     ui_request_ids,
                 }
             }
-            NativeViewKind::Mcp => ActiveMetisPanel::Mcp(McpPanel::new(parse_mcp_servers(&payload.state))),
+            NativeViewKind::Mcp => {
+                let mut panel = McpPanel::new(parse_mcp_servers(&payload.state));
+                apply_mcp_meta(&mut panel, &payload.state);
+                ActiveMetisPanel::Mcp(panel)
+            }
             NativeViewKind::CustomProviders => ActiveMetisPanel::CustomProviders(Box::new(
                 CustomProvidersPanel::new(parse_custom_providers_state(&payload.state, &payload.title)),
             )),
@@ -122,9 +126,9 @@ impl MetisOverlayEntry {
         }
     }
 
-    pub fn apply_patch(&mut self, patch: ViewStatePatchPayload, theme: &Theme) {
+    pub fn apply_patch(&mut self, patch: ViewStatePatchPayload, theme: &Theme) -> bool {
         if patch.generation < self.generation {
-            return;
+            return true;
         }
         self.generation = patch.generation;
         match &mut self.panel {
@@ -133,6 +137,9 @@ impl MetisOverlayEntry {
                 popup,
                 original_objective,
             } => {
+                if patch.patch.get("goal").is_some_and(Value::is_null) {
+                    return false;
+                }
                 if patch.patch.get("turns").is_some()
                     || patch.patch.get("view").and_then(Value::as_str) == Some("judge")
                 {
@@ -174,6 +181,7 @@ impl MetisOverlayEntry {
                     panel.servers = servers;
                     panel.selected = panel.selected.min(panel.servers.len().saturating_sub(1));
                 }
+                apply_mcp_meta(panel, &patch.patch);
             }
             ActiveMetisPanel::CustomProviders(panel) => {
                 let title = panel.state.title.clone();
@@ -184,6 +192,7 @@ impl MetisOverlayEntry {
             ActiveMetisPanel::ExtCustom(ov) => ov.apply_patch(patch),
             ActiveMetisPanel::Generic(ov) => ov.apply_patch(patch),
         }
+        true
     }
 }
 
@@ -237,21 +246,14 @@ pub fn build_condense_form_from_decision(payload: &DecisionOpenPayload) -> Conde
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let mut opts = vec![CondenseOption {
+                vec![CondenseOption {
                     value: json!(default_str),
                     label: if default_str.is_empty() {
                         "(none)".into()
                     } else {
-                        default_str.clone()
+                        default_str
                     },
-                }];
-                if !default_str.is_empty() {
-                    opts.push(CondenseOption {
-                        value: json!(""),
-                        label: "(none)".into(),
-                    });
-                }
-                opts
+                }]
             };
             let selected = if let Some(def) = f.default_value.as_ref() {
                 let def_str = def.as_str().map(str::to_string).unwrap_or_else(|| def.to_string());
@@ -424,9 +426,9 @@ pub fn handle_metis_overlay_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCom
                     ));
                 } else {
                     cmds.push(build_action_cmd(app, "pruner", generation, "save", Value::Object(map)));
+                    app.store
+                        .push_notification(NotifyLevel::Info, "Pruner settings saved");
                 }
-                app.store
-                    .push_notification(NotifyLevel::Info, "Pruner settings saved");
             }
             SelectorOutcome::Action(CondenseFormAction::Close) | SelectorOutcome::Closed => {
                 keep = false;
@@ -529,22 +531,24 @@ pub fn handle_metis_overlay_mouse(app: &mut AppState, event: MouseEvent) -> Vec<
             handle_context_view_action(app, generation, act, k, &mut cmds);
         }),
         ActiveMetisPanel::ExtCustom(ov) => {
-            let kind = match event.kind {
-                MouseKind::Click => "click",
-                MouseKind::Press => "press",
-                MouseKind::Release => "release",
-                MouseKind::Drag => "drag",
-                MouseKind::Move => "move",
-                MouseKind::WheelUp => "wheel_up",
-                MouseKind::WheelDown => "wheel_down",
+            let rel_x = event.x.saturating_sub(ov.last_rect.x);
+            let rel_y = event.y.saturating_sub(ov.last_rect.y);
+            let btn = match event.button {
+                metis_tui_widgets::MouseButton::Left => "left",
+                metis_tui_widgets::MouseButton::Middle => "middle",
+                metis_tui_widgets::MouseButton::Right => "right",
+                metis_tui_widgets::MouseButton::None => "none",
             };
-            cmds.push(build_action_cmd(
-                app,
-                &ov.view_id,
-                generation,
-                "mouse",
-                json!({ "type": kind, "x": event.x, "y": event.y, "button": "left" }),
-            ));
+            let payload = match event.kind {
+                MouseKind::WheelUp => json!({ "type": "wheel", "wheelDelta": -1, "x": rel_x, "y": rel_y, "button": "none" }),
+                MouseKind::WheelDown => json!({ "type": "wheel", "wheelDelta": 1, "x": rel_x, "y": rel_y, "button": "none" }),
+                MouseKind::Click => json!({ "type": "click", "x": rel_x, "y": rel_y, "button": btn }),
+                MouseKind::Press => json!({ "type": "press", "x": rel_x, "y": rel_y, "button": btn }),
+                MouseKind::Release => json!({ "type": "release", "x": rel_x, "y": rel_y, "button": btn }),
+                MouseKind::Drag => json!({ "type": "drag", "x": rel_x, "y": rel_y, "button": btn }),
+                MouseKind::Move => json!({ "type": "move", "x": rel_x, "y": rel_y, "button": btn }),
+            };
+            cmds.push(build_action_cmd(app, &ov.view_id, generation, "mouse", payload));
         }
         ActiveMetisPanel::Generic(ov) => match event.kind {
             MouseKind::WheelUp => ov.scroll_y = ov.scroll_y.saturating_sub(3),
@@ -618,14 +622,43 @@ pub fn handle_metis_overlay_paste(app: &mut AppState, text: &str) -> Vec<AppComm
     cmds
 }
 
+fn csi_modifier_param(m: metis_tui_widgets::KeyModifiers) -> Option<u8> {
+    let bits = u8::from(m.shift) | (u8::from(m.alt) << 1) | (u8::from(m.ctrl) << 2);
+    (bits != 0).then_some(bits + 1)
+}
+
 fn encode_key_to_vt(key: KeyEvent) -> Option<String> {
+    let mod_param = csi_modifier_param(key.modifiers);
+    let csi_letter = |letter: char| -> String {
+        match mod_param {
+            Some(m) => format!("\x1b[1;{m}{letter}"),
+            None => format!("\x1b[{letter}"),
+        }
+    };
+    let csi_tilde = |code: u8| -> String {
+        match mod_param {
+            Some(m) => format!("\x1b[{code};{m}~"),
+            None => format!("\x1b[{code}~"),
+        }
+    };
     let s = match key.code {
         KeyCode::Char(c) if key.modifiers.ctrl => {
             let lower = c.to_ascii_lowercase();
-            if lower.is_ascii_lowercase() {
+            let ctrl_str = if lower.is_ascii_lowercase() {
                 ((lower as u8 - b'a' + 1) as char).to_string()
+            } else if c == ']' {
+                "\x1d".to_string()
+            } else if c == '-' || c == '_' {
+                "\x1f".to_string()
+            } else if c == '[' {
+                "\x1b".to_string()
             } else {
                 return None;
+            };
+            if key.modifiers.alt {
+                format!("\x1b{ctrl_str}")
+            } else {
+                ctrl_str
             }
         }
         KeyCode::Char(c) if key.modifiers.alt => format!("\x1b{c}"),
@@ -633,19 +666,21 @@ fn encode_key_to_vt(key: KeyEvent) -> Option<String> {
         KeyCode::Enter if key.modifiers.alt || key.modifiers.shift => "\x1b\r".to_string(),
         KeyCode::Enter => "\r".to_string(),
         KeyCode::Esc => "\x1b".to_string(),
+        KeyCode::Backspace if key.modifiers.alt => "\x1b\x7f".to_string(),
+        KeyCode::Backspace if key.modifiers.ctrl => "\x08".to_string(),
         KeyCode::Backspace => "\x7f".to_string(),
-        KeyCode::Delete => "\x1b[3~".to_string(),
+        KeyCode::Delete => csi_tilde(3),
         KeyCode::Tab if key.modifiers.shift => "\x1b[Z".to_string(),
         KeyCode::Tab => "\t".to_string(),
         KeyCode::BackTab => "\x1b[Z".to_string(),
-        KeyCode::Up => "\x1b[A".to_string(),
-        KeyCode::Down => "\x1b[B".to_string(),
-        KeyCode::Right => "\x1b[C".to_string(),
-        KeyCode::Left => "\x1b[D".to_string(),
-        KeyCode::Home => "\x1b[H".to_string(),
-        KeyCode::End => "\x1b[F".to_string(),
-        KeyCode::PageUp => "\x1b[5~".to_string(),
-        KeyCode::PageDown => "\x1b[6~".to_string(),
+        KeyCode::Up => csi_letter('A'),
+        KeyCode::Down => csi_letter('B'),
+        KeyCode::Right => csi_letter('C'),
+        KeyCode::Left => csi_letter('D'),
+        KeyCode::Home => csi_letter('H'),
+        KeyCode::End => csi_letter('F'),
+        KeyCode::PageUp => csi_tilde(5),
+        KeyCode::PageDown => csi_tilde(6),
     };
     Some(s)
 }
@@ -680,7 +715,7 @@ pub fn apply_bg_shell_state(widget: &mut BackgroundShellWidget, state: &Value) {
 }
 
 pub fn open_goal_judge_from_entry(app: &mut AppState, entry_id: &str) -> Vec<AppCommand> {
-    let payload = app
+    let root = app
         .store
         .doc
         .entries()
@@ -689,6 +724,11 @@ pub fn open_goal_judge_from_entry(app: &mut AppState, entry_id: &str) -> Vec<App
         .and_then(|e| e.hydrated.as_ref())
         .and_then(|h| h.custom_payload.clone())
         .unwrap_or(Value::Null);
+    let payload = root
+        .get("details")
+        .filter(|d| d.is_object())
+        .cloned()
+        .unwrap_or(root);
 
     let turn_id = str_field(&payload, &["turnId", "turn_id"]).or_else(|| {
         payload
@@ -776,6 +816,9 @@ fn handle_btw_action(
     match action {
         BtwAction::Submit(text) => {
             cmds.push(build_action_cmd(app, "btw", generation, "prompt", json!({ "text": text })));
+        }
+        BtwAction::Abort => {
+            cmds.push(build_action_cmd(app, "btw", generation, "abort", json!({})));
         }
         BtwAction::ToggleAccess(access) => {
             let mode = match access {

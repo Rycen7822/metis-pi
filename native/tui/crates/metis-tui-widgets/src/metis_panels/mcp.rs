@@ -2,8 +2,8 @@ use metis_tui_render::{CellBuffer, Rect, SanitizeMode, Theme, ThemeToken, displa
 
 use crate::input::{KeyCode, KeyEvent, MouseEvent, MouseKind};
 use crate::ui::{
-    HitTarget, SelectorOutcome, centered_rect, draw_panel_box, hit_test, paint_clipped,
-    paint_hit_bar, paint_selectable_row, scroll_window, wrap_step,
+    HitTarget, SelectorOutcome, centered_rect, draw_panel_box, handle_wheel_scroll, hit_test,
+    paint_clipped, paint_hit_bar, paint_selectable_row, scroll_window, wrap_step,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +59,8 @@ enum McpHit {
 #[derive(Debug, Clone)]
 pub struct McpPanel {
     pub servers: Vec<McpServerItem>,
+    pub errors: Vec<String>,
+    pub busy_server: Option<String>,
     pub selected: usize,
     pub scroll: usize,
     pub show_tools: bool,
@@ -69,6 +71,8 @@ impl McpPanel {
     pub fn new(servers: Vec<McpServerItem>) -> Self {
         Self {
             servers,
+            errors: Vec::new(),
+            busy_server: None,
             selected: 0,
             scroll: 0,
             show_tools: false,
@@ -121,6 +125,11 @@ impl McpPanel {
     }
 
     pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<McpAction> {
+        if !self.servers.is_empty()
+            && handle_wheel_scroll(event, &mut self.selected, self.servers.len().saturating_sub(1), 1)
+        {
+            return SelectorOutcome::Handled;
+        }
         if event.kind != MouseKind::Click || !event.is_plain_left() {
             return SelectorOutcome::Ignored;
         }
@@ -145,6 +154,9 @@ impl McpPanel {
 
     fn emit_auth(&self) -> SelectorOutcome<McpAction> {
         self.selected_server().map_or(SelectorOutcome::Handled, |s| {
+            if s.transport.eq_ignore_ascii_case("stdio") {
+                return SelectorOutcome::Handled;
+            }
             SelectorOutcome::Action(McpAction::Authenticate { server: s.name.clone() })
         })
     }
@@ -168,7 +180,12 @@ impl McpPanel {
             .iter()
             .filter(|s| s.status == McpServerStatus::Connected)
             .count();
-        let badge = format!("{connected}/{} connected", self.servers.len());
+        let badge = match self.busy_server.as_deref() {
+            Some(busy) if !busy.is_empty() => {
+                format!("{connected}/{} connected · busy: {busy}", self.servers.len())
+            }
+            _ => format!("{connected}/{} connected", self.servers.len()),
+        };
         let inner = draw_panel_box(buf, modal, "MCP Servers (/mcp)", Some(&badge), theme);
         if inner.is_empty() {
             return;
@@ -178,8 +195,9 @@ impl McpPanel {
         let accent = theme.fg(ThemeToken::Accent).bold();
         let sel_bg = theme.color(ThemeToken::SelectedBg);
 
+        let error_h: u16 = u16::from(!self.errors.is_empty() && inner.height >= 4);
         let tool_preview_h: u16 = if self.show_tools { 3 } else { 0 };
-        let list_h = usize::from(inner.height.saturating_sub(1 + tool_preview_h).max(1));
+        let list_h = usize::from(inner.height.saturating_sub(1 + tool_preview_h + error_h).max(1));
         self.scroll = scroll_window(self.servers.len(), self.selected, list_h, self.scroll);
 
         if self.servers.is_empty() {
@@ -224,6 +242,20 @@ impl McpPanel {
                 srv.tools.join(", ")
             };
             paint_clipped(buf, inner.x, py, inner.width, &format!("Tools: {tools_str}"), dim);
+        }
+
+        if error_h > 0
+            && let Some(err) = self.errors.first()
+        {
+            let ey = inner.bottom().saturating_sub(1 + error_h);
+            paint_clipped(
+                buf,
+                inner.x,
+                ey,
+                inner.width,
+                &format!("! {}", sanitize_untrusted(err, SanitizeMode::SingleLine)),
+                theme.fg(ThemeToken::Warning),
+            );
         }
 
         let fy = inner.bottom().saturating_sub(1);

@@ -1430,6 +1430,7 @@ var ExtensionRenderHost = class {
           hidden: mounted.hidden
         });
       };
+      const selfHost = this;
       const virtualTui = {
         requestRender: () => {
           if (settled || mounted.pendingTimer) return;
@@ -1440,8 +1441,12 @@ var ExtensionRenderHost = class {
           mounted.pendingTimer.unref?.();
         },
         terminal: {
-          columns: this.viewportWidth,
-          rows: this.viewportHeight
+          get columns() {
+            return selfHost.viewportWidth;
+          },
+          get rows() {
+            return selfHost.viewportHeight;
+          }
         }
       };
       const done = (result) => mounted.finish(result);
@@ -3421,7 +3426,7 @@ var NativeUiController = class {
       getAllThemes: () => this.extensionAdapter?.listThemes() ?? [],
       getTheme: (name) => this.extensionAdapter?.getThemeByName(name),
       setTheme: () => ({ success: false, error: 'Theme rendering is owned by the native client in mode "native-ui"' }),
-      getToolsExpanded: () => this.toolsExpanded,
+      getToolsExpanded: () => this.extensionAdapter?.getToolsExpanded?.() ?? this.toolsExpanded,
       setToolsExpanded: (expanded) => {
         this.toolsExpanded = expanded;
         this.extensionAdapter?.setToolsExpanded(expanded);
@@ -5502,10 +5507,25 @@ async function deleteSessionFileOnDisk(sessionPath) {
   await unlink(sessionPath);
 }
 async function renameSessionFileOnDisk(sessionPath, name) {
+  let parentId = null;
+  try {
+    const raw = await readFile(sessionPath, "utf8");
+    const lines = raw.trimEnd().split("\n");
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i]?.trim();
+      if (!line) continue;
+      const parsed = JSON.parse(line);
+      if (parsed.type !== "session" && typeof parsed.id === "string" && parsed.id.length > 0) {
+        parentId = parsed.id;
+        break;
+      }
+    }
+  } catch {
+  }
   const entry = {
     type: "session_info",
     id: randomUUID5().slice(0, 8),
-    parentId: null,
+    parentId,
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
     name: name.trim()
   };
@@ -5849,10 +5869,50 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
   let compactionInFlight;
   let startupPromptConsumed = false;
   const clearCompactionIndicator = () => {
-    if (!currentRunId) {
+    boundUiContext?.setStatus("metis:compaction-active", void 0);
+    if (currentRunId) {
+      boundUiContext?.setWorkingMessage("Working");
+      boundUiContext?.setWorkingVisible(true);
+    } else {
       boundUiContext?.setWorkingMessage(void 0);
       boundUiContext?.setWorkingVisible(false);
     }
+  };
+  let retryCountdownTimer;
+  const clearRetryIndicator = () => {
+    if (retryCountdownTimer) {
+      clearInterval(retryCountdownTimer);
+      retryCountdownTimer = void 0;
+    }
+    boundUiContext?.setStatus("metis:retry-active", void 0);
+    if (currentRunId) {
+      boundUiContext?.setWorkingMessage("Working");
+      boundUiContext?.setWorkingVisible(true);
+    } else {
+      boundUiContext?.setWorkingMessage(void 0);
+      boundUiContext?.setWorkingVisible(false);
+    }
+  };
+  const startRetryCountdown = (prefix, delayMs) => {
+    if (retryCountdownTimer) clearInterval(retryCountdownTimer);
+    let remainingSec = Math.max(1, Math.ceil(delayMs / 1e3));
+    const push = () => {
+      boundUiContext?.setStatus("metis:retry-active", "1");
+      boundUiContext?.setWorkingMessage(`${prefix} in ${remainingSec}s\u2026`);
+      boundUiContext?.setWorkingVisible(true);
+    };
+    push();
+    retryCountdownTimer = setInterval(() => {
+      remainingSec = Math.max(0, remainingSec - 1);
+      if (remainingSec <= 0) {
+        if (retryCountdownTimer) {
+          clearInterval(retryCountdownTimer);
+          retryCountdownTimer = void 0;
+        }
+        return;
+      }
+      push();
+    }, 1e3);
   };
   const pendingAssistantLiveIds = [];
   const pendingClientPrompts = [];
@@ -6158,6 +6218,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       setComponentWidget: (key, factory, placement) => extRender.setComponentWidget(key, factory, placement),
       openCustomOverlay: (factory, opts) => extRender.openCustomOverlay(factory, opts),
       addAutocompleteProvider: (factory) => extRender.addAutocompleteProvider(factory),
+      getToolsExpanded: () => extRender.isToolsExpanded,
       setToolsExpanded: (expanded) => extRender.setToolsExpanded(expanded)
     });
   }
@@ -6347,11 +6408,68 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
             ...error ? { error } : {}
           });
         } else if (type === "compaction_start") {
-          const label = ev.reason === "manual" ? "Compacting context\u2026" : "Auto-compacting context\u2026";
+          const reason = typeof ev.reason === "string" ? ev.reason : "manual";
+          const label = reason === "overflow" ? "Context overflow detected, Auto-compacting\u2026" : reason === "manual" ? "Compacting context\u2026" : "Auto-compacting\u2026";
+          boundUiContext?.setStatus("metis:compaction-active", "1");
           boundUiContext?.setWorkingMessage(label);
           boundUiContext?.setWorkingVisible(true);
         } else if (type === "compaction_end") {
           clearCompactionIndicator();
+          const reason = typeof ev.reason === "string" ? ev.reason : "manual";
+          if (ev.aborted) {
+            boundUiContext?.notify(
+              reason === "manual" ? "Compaction cancelled" : "Auto-compaction cancelled",
+              "warning"
+            );
+          } else if (typeof ev.errorMessage === "string" && ev.errorMessage.trim().length > 0) {
+            boundUiContext?.notify(ev.errorMessage, "error");
+          } else if (ev.result && typeof ev.result === "object") {
+            const resObj = ev.result;
+            const usage = resObj.usage;
+            if (usage && typeof usage === "object") {
+              const total = (typeof usage.totalTokens === "number" ? usage.totalTokens : 0) || (typeof usage.input === "number" ? usage.input : 0) + (typeof usage.output === "number" ? usage.output : 0) + (typeof usage.cacheRead === "number" ? usage.cacheRead : 0) + (typeof usage.cacheWrite === "number" ? usage.cacheWrite : 0);
+              const costObj = usage.cost;
+              const costTotal = typeof costObj?.total === "number" ? costObj.total : 0;
+              if (total > 0) {
+                const costPart = costTotal > 0 ? ` (~$${costTotal.toFixed(4)})` : "";
+                boundUiContext?.notify(
+                  `Compaction: ${total.toLocaleString("en-US")} tokens billed${costPart}`,
+                  "info"
+                );
+              }
+            }
+          }
+        } else if (type === "auto_retry_start") {
+          const attempt = typeof ev.attempt === "number" ? ev.attempt : 1;
+          const maxAttempts = typeof ev.maxAttempts === "number" ? ev.maxAttempts : 3;
+          const delayMs = typeof ev.delayMs === "number" ? ev.delayMs : 1e3;
+          startRetryCountdown(`Retrying (${attempt}/${maxAttempts})`, delayMs);
+        } else if (type === "auto_retry_end") {
+          clearRetryIndicator();
+          if (ev.success === false) {
+            const attempts = typeof ev.attempt === "number" ? ev.attempt : 1;
+            const errMsg = typeof ev.finalError === "string" && ev.finalError ? ev.finalError : "Unknown error";
+            boundUiContext?.notify(`Retry failed after ${attempts} attempts: ${errMsg}`, "error");
+          }
+        } else if (type === "summarization_retry_scheduled") {
+          const attempt = typeof ev.attempt === "number" ? ev.attempt : 1;
+          const maxAttempts = typeof ev.maxAttempts === "number" ? ev.maxAttempts : 3;
+          const delayMs = typeof ev.delayMs === "number" ? ev.delayMs : 1e3;
+          const label = ev.operation === "branch_summary" ? "Retrying branch summary" : "Retrying compaction";
+          startRetryCountdown(`${label} (${attempt}/${maxAttempts})`, delayMs);
+        } else if (type === "summarization_retry_attempt_start") {
+          const attempt = typeof ev.attempt === "number" ? ev.attempt : 1;
+          const maxAttempts = typeof ev.maxAttempts === "number" ? ev.maxAttempts : 3;
+          if (retryCountdownTimer) {
+            clearInterval(retryCountdownTimer);
+            retryCountdownTimer = void 0;
+          }
+          const label = ev.operation === "branch_summary" ? `Summarizing branch\u2026 (attempt ${attempt}/${maxAttempts})` : `Compacting context\u2026 (attempt ${attempt}/${maxAttempts})`;
+          boundUiContext?.setStatus("metis:compaction-active", "1");
+          boundUiContext?.setWorkingMessage(label);
+          boundUiContext?.setWorkingVisible(true);
+        } else if (type === "summarization_retry_finished") {
+          clearRetryIndicator();
         }
       });
       return () => {
@@ -6399,7 +6517,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     async steer(req) {
       const images = await loadPromptImages(req);
       const sess = currentSession();
-      if (req.text.trimStart().startsWith("/") && sess.prompt) {
+      if (sess.prompt) {
         await sess.prompt(req.text, {
           images,
           streamingBehavior: "steer",
@@ -6412,7 +6530,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
     async followUp(req) {
       const images = await loadPromptImages(req);
       const sess = currentSession();
-      if (req.text.trimStart().startsWith("/") && sess.prompt) {
+      if (sess.prompt) {
         await sess.prompt(req.text, {
           images,
           streamingBehavior: "followUp",
@@ -6441,19 +6559,33 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       const session = currentSession();
       if (compactionInFlight || session.isCompacting) {
         boundUiContext?.notify("Compaction is already in progress (press Esc to cancel)", "info");
-        return;
+        return { cancelled: true };
       }
       const task = Promise.resolve(session.compact?.(customInstructions));
       compactionInFlight = task;
       try {
-        await task;
+        const res = await task;
+        if (res && typeof res === "object" && res.aborted === true) {
+          return { cancelled: true };
+        }
+        return res;
       } finally {
         if (compactionInFlight === task) compactionInFlight = void 0;
         clearCompactionIndicator();
       }
     },
     async runBash(command, excludeFromContext, signal) {
-      return currentSession().executeBash?.(
+      const sess = currentSession();
+      const userBashResult = await sess.extensionRunner?.emitUserBash?.({
+        type: "user_bash",
+        command,
+        excludeFromContext,
+        cwd: sess.sessionManager.getCwd?.() ?? process.cwd()
+      });
+      if (userBashResult?.result !== void 0) {
+        return userBashResult.result;
+      }
+      return sess.executeBash?.(
         command,
         (chunk) => {
           if (chunk) boundUiContext?.setStatus("metis:bash-chunk", chunk.slice(-2048));
@@ -6877,7 +7009,8 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           if (!session.exportToHtml) throw new UnsupportedControlOpError(type);
           const rawPath = typeof params.path === "string" ? stripSurroundingQuotes(params.path) : "";
           const outPath = rawPath || void 0;
-          const written = await session.exportToHtml(outPath);
+          const themeName = runtime.services.settingsManager.getTheme?.();
+          const written = await session.exportToHtml(outPath, themeName ? { themeName } : void 0);
           return { path: written };
         }
         case "session.export_jsonl": {

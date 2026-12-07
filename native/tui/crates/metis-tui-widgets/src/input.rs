@@ -421,6 +421,50 @@ impl TextField {
         self.cursor = self.value.len();
     }
 
+    pub fn move_word_left(&mut self) {
+        self.snap_cursor();
+        let bytes = self.value.as_bytes();
+        let mut p = self.cursor;
+        while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        while p > 0 && !bytes[p - 1].is_ascii_whitespace() {
+            p -= 1;
+        }
+        while p > 0 && !self.value.is_char_boundary(p) {
+            p -= 1;
+        }
+        self.cursor = p;
+    }
+
+    pub fn move_word_right(&mut self) {
+        self.snap_cursor();
+        let bytes = self.value.as_bytes();
+        let len = bytes.len();
+        let mut p = self.cursor;
+        while p < len && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        while p < len && !bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        while p < len && !self.value.is_char_boundary(p) {
+            p += 1;
+        }
+        self.cursor = p;
+    }
+
+    pub fn delete_word_forward(&mut self) {
+        self.snap_cursor();
+        let start = self.cursor;
+        self.move_word_right();
+        let end = self.cursor;
+        if end > start {
+            self.value.drain(start..end);
+            self.cursor = start;
+        }
+    }
+
     /// Handle standard text editing keys. Returns `true` if the event was consumed.
     pub fn handle_key(&mut self, key: KeyEvent) -> bool {
         if key.is_ctrl('a') || (key.code == KeyCode::Home && key.modifiers.is_empty()) {
@@ -429,6 +473,26 @@ impl TextField {
         }
         if key.is_ctrl('e') || (key.code == KeyCode::End && key.modifiers.is_empty()) {
             self.move_end();
+            return true;
+        }
+        if key.is_ctrl('b') {
+            self.move_left();
+            return true;
+        }
+        if key.is_ctrl('f') {
+            self.move_right();
+            return true;
+        }
+        if key.is_ctrl('d') {
+            self.delete();
+            return true;
+        }
+        if key.is_alt('b') || ((key.modifiers.ctrl || key.modifiers.alt) && key.code == KeyCode::Left) {
+            self.move_word_left();
+            return true;
+        }
+        if key.is_alt('f') || ((key.modifiers.ctrl || key.modifiers.alt) && key.code == KeyCode::Right) {
+            self.move_word_right();
             return true;
         }
         if key.is_ctrl('u') {
@@ -442,8 +506,12 @@ impl TextField {
             self.value.truncate(self.cursor);
             return true;
         }
-        if key.is_ctrl('w') {
+        if key.is_ctrl('w') || (key.modifiers.alt && key.code == KeyCode::Backspace) {
             self.delete_word_backward();
+            return true;
+        }
+        if key.is_alt('d') || (key.modifiers.alt && key.code == KeyCode::Delete) {
+            self.delete_word_forward();
             return true;
         }
         if key.modifiers.is_empty() {
@@ -471,7 +539,7 @@ impl TextField {
                 _ => {}
             }
         }
-        if self.multiline && key.code == KeyCode::Enter && key.modifiers.shift {
+        if self.multiline && key.code == KeyCode::Enter && (key.modifiers.shift || key.modifiers.alt) {
             self.insert_char('\n');
             return true;
         }
@@ -482,9 +550,13 @@ impl TextField {
         false
     }
 
-    /// Handle standard single-line inline-edit flow: unmodified `Esc` clears & cancels,
+    /// Handle standard single-line inline-edit flow: unmodified `Esc` or `Ctrl+C` clears & cancels,
     /// unmodified `Enter` takes & trims the value, other keys forward to `handle_key`.
     pub fn handle_inline_edit_key(&mut self, key: KeyEvent) -> InlineEditEvent {
+        if key.is_ctrl('c') {
+            self.clear();
+            return InlineEditEvent::Cancelled;
+        }
         if key.modifiers.is_empty() {
             match key.code {
                 KeyCode::Esc => {

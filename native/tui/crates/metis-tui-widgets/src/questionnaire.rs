@@ -259,8 +259,8 @@ impl QuestionnaireModal {
             custom_drafts_by_tab: BTreeMap::new(),
             question_notes: BTreeMap::new(),
             global_note: None,
-            inline_input: TextField::single_line(),
-            notes_input: TextField::single_line(),
+            inline_input: TextField::multiline(),
+            notes_input: TextField::multiline(),
             hits: Vec::new(),
             preview_cache: None,
         };
@@ -502,15 +502,18 @@ impl QuestionnaireModal {
                 };
             }
             if key.code == KeyCode::Esc && key.modifiers.is_empty() {
-                if !self.inline_input.is_empty() {
-                    self.inline_input.clear();
-                    self.custom_drafts_by_tab.insert(self.current_tab, String::new());
-                    return QuestionnaireOutcome::Handled;
-                }
                 self.closed = true;
                 return QuestionnaireOutcome::Done(self.build_result(true, false));
             }
-            if key.code == KeyCode::Up && key.modifiers.is_empty() {
+            if key.code == KeyCode::PageUp && key.modifiers.is_empty() {
+            self.preview_scroll = self.preview_scroll.saturating_sub(4);
+            return QuestionnaireOutcome::Handled;
+        }
+        if key.code == KeyCode::PageDown && key.modifiers.is_empty() {
+            self.preview_scroll = self.preview_scroll.saturating_add(4);
+            return QuestionnaireOutcome::Handled;
+        }
+        if key.code == KeyCode::Up && key.modifiers.is_empty() {
                 self.navigate_row(-1);
                 return QuestionnaireOutcome::Handled;
             }
@@ -557,6 +560,14 @@ impl QuestionnaireModal {
             && self.total_tabs() > 1
         {
             self.switch_tab(wrap_step(self.current_tab, self.total_tabs(), -1));
+            return QuestionnaireOutcome::Handled;
+        }
+        if key.code == KeyCode::PageUp && key.modifiers.is_empty() {
+            self.preview_scroll = self.preview_scroll.saturating_sub(4);
+            return QuestionnaireOutcome::Handled;
+        }
+        if key.code == KeyCode::PageDown && key.modifiers.is_empty() {
+            self.preview_scroll = self.preview_scroll.saturating_add(4);
             return QuestionnaireOutcome::Handled;
         }
         if key.code == KeyCode::Up && key.modifiers.is_empty() {
@@ -661,6 +672,14 @@ impl QuestionnaireModal {
         }
         if key.code == KeyCode::BackTab || (key.code == KeyCode::Left && key.modifiers.is_empty()) {
             self.switch_tab(self.params.questions.len().saturating_sub(1));
+            return QuestionnaireOutcome::Handled;
+        }
+        if key.code == KeyCode::PageUp && key.modifiers.is_empty() {
+            self.preview_scroll = self.preview_scroll.saturating_sub(4);
+            return QuestionnaireOutcome::Handled;
+        }
+        if key.code == KeyCode::PageDown && key.modifiers.is_empty() {
+            self.preview_scroll = self.preview_scroll.saturating_add(4);
             return QuestionnaireOutcome::Handled;
         }
         if key.code == KeyCode::Up && key.modifiers.is_empty() {
@@ -1128,7 +1147,8 @@ impl QuestionnaireModal {
                 }
                 let rendered = self.preview_cache.as_ref().map_or(&[][..], |c| c.rows.as_slice());
                 let max_scroll = rendered.len().saturating_sub(usize::from(prect.height));
-                let scroll = self.preview_scroll.min(max_scroll);
+                self.preview_scroll = self.preview_scroll.min(max_scroll);
+                let scroll = self.preview_scroll;
                 buf.paint_rows(rendered, prect, scroll);
             } else {
                 paint_clipped(buf, prect.x, prect.y, prect.width, "No preview available", dim);
@@ -1143,7 +1163,7 @@ impl QuestionnaireModal {
             let has_note = self.question_notes.contains_key(&self.current_tab);
             let note_hint = if has_note { "n edit note" } else { "n add note" };
             let mode_hint = if self.input_mode {
-                "Enter confirm · Ctrl+G $EDITOR · Esc clear"
+                "Enter confirm · Ctrl+G $EDITOR · Esc cancel"
             } else if q.multi_select {
                 "Space toggle · Enter next"
             } else {
@@ -1168,10 +1188,8 @@ impl QuestionnaireModal {
         paint_clipped(buf, area.x, y, area.width, "Review & Submit Answers", accent);
         y += 1;
 
+        let mut review_rows: Vec<(String, metis_tui_render::Style)> = Vec::new();
         for (idx, q) in self.params.questions.iter().enumerate() {
-            if y + 3 >= area.bottom() {
-                break;
-            }
             let summary = match self.answers.get(&idx) {
                 Some(ans) => {
                     let val = match ans.kind {
@@ -1191,14 +1209,30 @@ impl QuestionnaireModal {
                 None => format!("○ {}: (unanswered)", q.header),
             };
             let st = if self.answers.contains_key(&idx) { text_s } else { warn };
-            paint_clipped(buf, area.x, y, area.width, &summary, st);
-            y += 1;
+            review_rows.push((summary, st));
+            if let Some(qnote) = self.question_notes.get(&idx)
+                && !qnote.trim().is_empty()
+            {
+                review_rows.push((
+                    format!("  Note: {}", sanitize_untrusted(qnote, SanitizeMode::SingleLine)),
+                    dim,
+                ));
+            }
+        }
+        if let Some(gnote) = self.global_note.as_deref()
+            && !gnote.trim().is_empty()
+        {
+            review_rows.push((
+                format!("Global note: {}", sanitize_untrusted(gnote, SanitizeMode::SingleLine)),
+                dim,
+            ));
         }
 
-        if let Some(gnote) = self.global_note.as_deref()
-            && y + 2 < area.bottom()
-        {
-            paint_clipped(buf, area.x, y, area.width, &format!("Global note: {gnote}"), dim);
+        let review_budget = usize::from(area.bottom().saturating_sub(y).saturating_sub(3));
+        let max_scroll = review_rows.len().saturating_sub(review_budget);
+        self.preview_scroll = self.preview_scroll.min(max_scroll);
+        for (line, st) in review_rows.iter().skip(self.preview_scroll).take(review_budget) {
+            paint_clipped(buf, area.x, y, area.width, line, *st);
             y += 1;
         }
 

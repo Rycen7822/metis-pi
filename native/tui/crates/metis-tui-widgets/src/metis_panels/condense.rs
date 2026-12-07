@@ -227,7 +227,37 @@ impl CondenseFormModal {
         let dim = theme.fg(ThemeToken::Dim);
         let sel_bg = theme.color(ThemeToken::SelectedBg);
 
-        let list_h = usize::from(inner.height.saturating_sub(2).max(1));
+        let desc_lines: Vec<String> = self
+            .fields
+            .get(self.selected)
+            .map(|f| {
+                let mut out = Vec::new();
+                let max_w = usize::from(inner.width).max(1);
+                let mut cur = String::new();
+                let mut cur_w = 0usize;
+                for word in f.description.split_whitespace() {
+                    let ww = word.chars().count();
+                    let sep = usize::from(!cur.is_empty());
+                    if cur_w + sep + ww > max_w && !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                        cur_w = 0;
+                    }
+                    if !cur.is_empty() {
+                        cur.push(' ');
+                        cur_w += 1;
+                    }
+                    cur.push_str(word);
+                    cur_w += ww;
+                }
+                if !cur.is_empty() {
+                    out.push(cur);
+                }
+                out.truncate(2);
+                out
+            })
+            .unwrap_or_default();
+        let footer_h = (desc_lines.len() as u16).min(inner.height.saturating_sub(1));
+        let list_h = usize::from(inner.height.saturating_sub(footer_h + 1).max(1));
         self.scroll = scroll_window(self.fields.len(), self.selected, list_h, self.scroll);
         for dy in 0..list_h {
             let idx = self.scroll + dy;
@@ -247,10 +277,9 @@ impl CondenseFormModal {
             );
             self.row_targets.push(HitTarget::new(row_rect, idx));
         }
-        if inner.height >= 2
-            && let Some(f) = self.fields.get(self.selected)
-        {
-            paint_clipped(buf, inner.x, inner.bottom() - 1, inner.width, &f.description, dim);
+        for (i, dline) in desc_lines.iter().take(usize::from(footer_h)).enumerate() {
+            let y = inner.bottom().saturating_sub(footer_h) + i as u16;
+            paint_clipped(buf, inner.x, y, inner.width, dline, dim);
         }
     }
 }

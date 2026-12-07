@@ -164,10 +164,12 @@ function formatSummaryLine(snapshot: InteractionSnapshot, outcome: InteractionOu
 			: outcome === "interrupted"
 				? `Interrupted after ${dur}`
 				: outcome === "incomplete"
-					? `Ended after ${dur}`
-					: `Worked for ${dur}`;
+					? `Ended after ${dur} · output limit`
+					: outcome === "unknown"
+						? `Ended after ${dur}`
+						: `Worked for ${dur}`;
 	const parts = [head];
-	if (snapshot.thinkingMs >= 1000) {
+	if (snapshot.thinkingMs > 0) {
 		parts.push(`thought for ${formatDurationCompact(snapshot.thinkingMs)}`);
 	}
 	if (snapshot.usage.output > 0) parts.push(`↓${formatCompactTokens(snapshot.usage.output)}`);

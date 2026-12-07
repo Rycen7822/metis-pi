@@ -301,16 +301,21 @@ function startPrunerWidget(
 
   if (isNativeUiMode(ctx)) {
     const pushLines = () => ctx.ui.setWidget(PROGRESS_WIDGET_ID, formatRows(), { placement: "aboveEditor" });
+    requestRender = pushLines;
     pushLines();
+    syncAnimationLoop();
     return {
       updateRow(index: number, status: RowStatus, chars?: number) {
         if (index >= 0 && index < rows.length) {
           rows[index].status = status;
           if (chars !== undefined) rows[index].receivedChars = chars;
+          syncAnimationLoop();
           pushLines();
         }
       },
       clearWidget() {
+        stopAnimationLoop();
+        requestRender = undefined;
         ctx.ui.setWidget(PROGRESS_WIDGET_ID, undefined);
       },
     };

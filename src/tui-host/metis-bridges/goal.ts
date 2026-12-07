@@ -107,9 +107,9 @@ export interface ActiveGoalOpHandle {
 const DEFAULT_CONTROLS_BY_STATUS: Record<GoalStatus, GoalControlAction[]> = {
 	active: ["pause", "clear"],
 	paused: ["resume", "clear"],
-	blocked: ["resume", "clear"],
-	usageLimited: ["resume", "clear"],
-	budgetLimited: ["resume", "clear"],
+	blocked: ["pause", "resume", "clear"],
+	usageLimited: ["pause", "resume", "clear"],
+	budgetLimited: ["pause", "resume", "clear"],
 	complete: ["clear"],
 };
 

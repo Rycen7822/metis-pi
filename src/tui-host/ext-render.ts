@@ -1075,6 +1075,7 @@ export class ExtensionRenderHost {
 				});
 			};
 
+			const selfHost = this;
 			const virtualTui = {
 				requestRender: () => {
 					if (settled || mounted.pendingTimer) return;
@@ -1085,8 +1086,12 @@ export class ExtensionRenderHost {
 					mounted.pendingTimer.unref?.();
 				},
 				terminal: {
-					columns: this.viewportWidth,
-					rows: this.viewportHeight,
+					get columns() {
+						return selfHost.viewportWidth;
+					},
+					get rows() {
+						return selfHost.viewportHeight;
+					},
 				},
 			};
 

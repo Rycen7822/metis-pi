@@ -145,6 +145,9 @@ export interface SubagentTreeNode {
 	totalTokens: number;
 	thinking: boolean;
 	activity: string;
+	model?: string;
+	cwd?: string;
+	access?: string;
 }
 
 export interface SubagentAttentionNotice {
@@ -166,6 +169,7 @@ export interface SubagentInspectionDelta {
 	status?: string;
 	truncated?: boolean;
 	reset?: boolean;
+	hasMore?: boolean;
 }
 
 export function mapPiViewResponse(res: Record<string, unknown>): SubagentInspectionDelta {
@@ -182,6 +186,7 @@ export function mapPiViewResponse(res: Record<string, unknown>): SubagentInspect
 		agent: res.agent as WidgetAgent | undefined,
 		truncated: res.history_pruned === true || res.truncated === true,
 		reset: res.reset === true,
+		hasMore: res.has_more === true,
 	};
 }
 
@@ -218,6 +223,7 @@ export interface SubagentsBridgeController {
 
 function toTreeNode(agent: WidgetAgent): SubagentTreeNode {
 	const activeTools = [...new Set((agent.active_tools ?? []).filter((t) => typeof t === "string"))];
+	const extra = agent as WidgetAgent & { model?: string; cwd?: string; access?: string };
 	return {
 		id: agent.id,
 		name: cleanLabel(agent.name),
@@ -226,6 +232,9 @@ function toTreeNode(agent: WidgetAgent): SubagentTreeNode {
 		waitingForInput: agent.state === "needs_input",
 		...(agent.cleanup ? { cleanup: agent.cleanup } : {}),
 		...(agent.started !== undefined ? { started: agent.started } : {}),
+		...(typeof extra.model === "string" && extra.model ? { model: extra.model } : {}),
+		...(typeof extra.cwd === "string" && extra.cwd ? { cwd: extra.cwd } : {}),
+		...(typeof extra.access === "string" && extra.access ? { access: extra.access } : {}),
 		activeTools,
 		toolUses: agent.tool_uses ?? 0,
 		totalTokens: agent.total_tokens ?? 0,
@@ -256,6 +265,8 @@ export class SubagentsBridge implements MetisBridge {
 	private selectedAgentId: string | null = null;
 	private inspection: SubagentInspectionState | null = null;
 	private inspectAbort: { controller: AbortController; unregister: () => void } | null = null;
+	private pollTimer: ReturnType<typeof setTimeout> | null = null;
+	private lastHasMore = false;
 
 	constructor(controller?: SubagentsBridgeController) {
 		this.controller = controller;
@@ -309,6 +320,12 @@ export class SubagentsBridge implements MetisBridge {
 	}
 
 	async open(options: { agentId?: string } = {}): Promise<SubagentsViewState> {
+		if (this.agents.length === 0 && this.controller?.listAgents) {
+			try {
+				const listed = await this.controller.listAgents();
+				if (Array.isArray(listed)) this.agents = [...listed];
+			} catch {}
+		}
 		this.view.openOrPatch(this.host, () => this.getState());
 		if (options.agentId) {
 			await this.inspect(options.agentId, { reset: true });
@@ -365,6 +382,7 @@ export class SubagentsBridge implements MetisBridge {
 				if (idx >= 0) this.agents[idx] = delta.agent;
 				else this.agents.push(delta.agent);
 			}
+			this.lastHasMore = delta.hasMore === true;
 			this.inspection = {
 				agentId,
 				cursor: didReset ? undefined : (delta.cursor !== undefined ? delta.cursor : after),
@@ -375,6 +393,7 @@ export class SubagentsBridge implements MetisBridge {
 				readDoesNotConsume: true,
 			};
 		} catch (error) {
+			this.lastHasMore = false;
 			if (!ac.signal.aborted && this.inspectAbort === currentAbort && this.selectedAgentId === agentId && this.inspection) {
 				this.inspection = {
 					...this.inspection,
@@ -388,6 +407,7 @@ export class SubagentsBridge implements MetisBridge {
 			if (this.inspectAbort === currentAbort) {
 				this.inspectAbort = null;
 				this.syncView();
+				this.schedulePoll();
 			}
 		}
 		return this.getState();
@@ -408,6 +428,7 @@ export class SubagentsBridge implements MetisBridge {
 	}
 
 	close(reason = "user_closed"): void {
+		this.clearPollTimer();
 		this.cancelActiveInspect();
 		this.view.close(this.host, reason);
 	}
@@ -428,6 +449,26 @@ export class SubagentsBridge implements MetisBridge {
 		this.unregisterAction?.();
 		this.unregisterAction = undefined;
 		this.host = undefined;
+	}
+
+	private clearPollTimer(): void {
+		if (!this.pollTimer) return;
+		clearTimeout(this.pollTimer);
+		this.pollTimer = null;
+	}
+
+	private schedulePoll(): void {
+		this.clearPollTimer();
+		if (!this.view.isOpen || !this.selectedAgentId || !this.controller) return;
+		const agentId = this.selectedAgentId;
+		const delay = this.lastHasMore ? 250 : 1000;
+		const timer = setTimeout(() => {
+			this.pollTimer = null;
+			if (!this.view.isOpen || this.selectedAgentId !== agentId || this.inspectAbort) return;
+			void this.inspect(agentId, { reset: false });
+		}, delay);
+		timer.unref?.();
+		this.pollTimer = timer;
 	}
 
 	private cancelActiveInspect(): void {

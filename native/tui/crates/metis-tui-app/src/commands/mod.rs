@@ -71,14 +71,12 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
     if let Some(rest) = trimmed.strip_prefix("!!") {
         let cmd = rest.trim();
         if !cmd.is_empty() {
-            app.composer.reset_after_submit(raw_text);
-            return Some(run_bash_command(app, cmd.to_string(), true));
+            return Some(run_bash_command(app, raw_text, cmd.to_string(), true));
         }
     } else if let Some(rest) = trimmed.strip_prefix('!') {
         let cmd = rest.trim();
         if !cmd.is_empty() {
-            app.composer.reset_after_submit(raw_text);
-            return Some(run_bash_command(app, cmd.to_string(), false));
+            return Some(run_bash_command(app, raw_text, cmd.to_string(), false));
         }
     }
 
@@ -124,12 +122,22 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
         "/login" => open_login_flow(app, arg),
         "/logout" => open_logout_flow(app, arg),
         "/trust" => dispatch_trust(app, arg),
-        "/reload" => send_control_op(
-            app,
-            "reload",
-            Message::SessionReload(SessionOpPayload { params: json!({}) }),
-            PendingControlOp::SessionReload,
-        ),
+        "/reload" => {
+            if app.store.active_run_id.is_some() || app.store.compacting_active {
+                app.store.push_notification(
+                    NotifyLevel::Warning,
+                    "Cannot reload while streaming or compacting",
+                );
+                Vec::new()
+            } else {
+                send_control_op(
+                    app,
+                    "reload",
+                    Message::SessionReload(SessionOpPayload { params: json!({}) }),
+                    PendingControlOp::SessionReload,
+                )
+            }
+        }
         "/hotkeys" => {
             let mut keys = default_hotkeys(&app.keybindings);
             for (shortcut, desc) in &app.extension_shortcuts {
@@ -193,17 +201,19 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
                 Vec::new()
             } else {
                 app.store.set_session_name(Some(arg.to_string()));
-                send_control_op(
+                let mut cmds = vec![AppCommand::SetTitle(app.store.formatted_window_title())];
+                cmds.extend(send_control_op(
                     app,
                     "sname",
                     Message::SessionSetName(SessionOpPayload {
                         params: json!({ "name": arg }),
                     }),
                     PendingControlOp::Notice("Session renamed"),
-                )
+                ));
+                cmds
             }
         }
-        "/copy" => copy_selection_or_latest_assistant(app),
+        "/copy" => copy_latest_assistant(app),
         "/share" => {
             send_control_op(
                 app,
@@ -289,9 +299,21 @@ pub fn dispatch_composer_command(app: &mut AppState, raw_text: &str) -> Option<V
                 )
             }
         }
+        "/arminsayshi" => {
+            app.store
+                .push_notification(NotifyLevel::Info, "Armin says hi! 👋");
+            Vec::new()
+        }
+        "/dementedelves" => {
+            app.store.push_notification(
+                NotifyLevel::Info,
+                "The demented elves are hard at work in the terminal mines.",
+            );
+            Vec::new()
+        }
         _ => return None,
     };
-    app.composer.reset_after_submit(raw_text);
+    app.composer.clear_after_command();
     Some(cmds)
 }
 
@@ -649,17 +671,7 @@ pub fn open_changelog(app: &mut AppState) {
     });
 }
 
-pub fn copy_selection_or_latest_assistant(app: &mut AppState) -> Vec<AppCommand> {
-    if app.selection.has_selection() {
-        app.sync_last_transcript_rows();
-        if let Some(text) = app.selection.extract_text(&app.last_transcript_rows) {
-            app.selection.clear();
-            let chars = text.chars().count();
-            app.store
-                .push_notification(NotifyLevel::Info, format!("Copied {chars} chars"));
-            return vec![AppCommand::CopyToClipboard(text)];
-        }
-    }
+pub fn copy_latest_assistant(app: &mut AppState) -> Vec<AppCommand> {
     if let Some(text) = app.store.doc.latest_assistant_text() {
         let chars = text.chars().count();
         app.store.push_notification(
@@ -669,8 +681,20 @@ pub fn copy_selection_or_latest_assistant(app: &mut AppState) -> Vec<AppCommand>
         return vec![AppCommand::CopyToClipboard(text)];
     }
     app.store
-        .push_notification(NotifyLevel::Warning, "No assistant message to copy");
+        .push_notification(NotifyLevel::Warning, "No agent messages to copy yet.");
     Vec::new()
+}
+
+pub fn copy_selection_or_latest_assistant(app: &mut AppState) -> Vec<AppCommand> {
+    if !app.copy_on_select && app.selection.has_selection() {
+        if let Some(text) = app.extract_transcript_selection() {
+            let chars = text.chars().count();
+            app.store
+                .push_notification(NotifyLevel::Info, format!("Copied {chars} chars"));
+            return vec![AppCommand::CopyToClipboard(text)];
+        }
+    }
+    copy_latest_assistant(app)
 }
 
 pub fn open_search_overlay(app: &mut AppState) {
@@ -682,6 +706,7 @@ pub fn open_search_overlay(app: &mut AppState) {
 
 pub fn run_bash_command(
     app: &mut AppState,
+    raw_text: &str,
     command: String,
     exclude_from_context: bool,
 ) -> Vec<AppCommand> {
@@ -699,6 +724,7 @@ pub fn run_bash_command(
         );
         return Vec::new();
     }
+    app.composer.reset_after_submit(raw_text);
     let req_id = app.next_req_id("bash");
     let entry_id = format!("bash-{req_id}");
     app.store
@@ -805,6 +831,31 @@ fn remap_selector_key(
                 {
                     return Some(KeyEvent::ctrl('o'));
                 }
+                if kb.is_overridden_or_non_default("app.tree.editLabel") && kb.matches("app.tree.editLabel", seq, ctx) {
+                    return Some(KeyEvent::new(
+                        KeyCode::Char('L'),
+                        metis_tui_widgets::KeyModifiers {
+                            ctrl: false,
+                            shift: true,
+                            alt: false,
+                        },
+                    ));
+                }
+                if kb.is_overridden_or_non_default("app.tree.toggleLabelTimestamp")
+                    && kb.matches("app.tree.toggleLabelTimestamp", seq, ctx)
+                {
+                    return Some(KeyEvent::new(
+                        KeyCode::Char('T'),
+                        metis_tui_widgets::KeyModifiers {
+                            ctrl: false,
+                            shift: true,
+                            alt: false,
+                        },
+                    ));
+                }
+                if kb.is_overridden_or_non_default("app.message.copy") && kb.matches("app.message.copy", seq, ctx) {
+                    return Some(KeyEvent::ctrl('x'));
+                }
                 if kb.is_overridden_or_non_default("app.tree.filter.cycleBackward")
                     && kb.matches("app.tree.filter.cycleBackward", seq, ctx)
                 {
@@ -838,6 +889,14 @@ fn remap_selector_key(
                     && kb.matches("app.session.rename", seq, ctx)
                 {
                     return Some(KeyEvent::ctrl('r'));
+                }
+                if kb.is_overridden_or_non_default("app.session.deleteNoninvasive")
+                    && kb.matches("app.session.deleteNoninvasive", seq, ctx)
+                {
+                    return Some(KeyEvent::new(
+                        KeyCode::Backspace,
+                        metis_tui_widgets::KeyModifiers::CTRL,
+                    ));
                 }
                 if kb.is_overridden_or_non_default("app.session.delete")
                     && kb.matches("app.session.delete", seq, ctx)
@@ -971,10 +1030,13 @@ pub fn handle_selector_key(app: &mut AppState, key: KeyEvent) -> Vec<AppCommand>
                 cmds.extend(dispatch_resume_switch(app, &r.sessions, &session_id));
             }
             SelectorOutcome::Action(ResumeSelectorAction::Rename { session_id, name }) => {
+                if name.trim().is_empty() {
+                    return Vec::new();
+                }
                 let mut params = resume_session_params(&r.sessions, &session_id);
                 params["name"] = json!(name);
                 if let Some(item) = r.sessions.iter_mut().find(|s| s.session_id == session_id) {
-                    item.name = if name.trim().is_empty() { None } else { Some(name.clone()) };
+                    item.name = Some(name.clone());
                 }
                 cmds.extend(send_control_op(
                     app,
@@ -1209,13 +1271,15 @@ pub fn handle_selector_mouse(app: &mut AppState, event: MouseEvent) -> Vec<AppCo
             SelectorOutcome::Handled | SelectorOutcome::Ignored => {}
         },
         ActiveSelector::Tree(t) => {
-            let max_idx = t.visible_indices().len().saturating_sub(1);
-            match event.kind {
-                metis_tui_widgets::MouseKind::WheelUp => t.selected = t.selected.saturating_sub(3),
-                metis_tui_widgets::MouseKind::WheelDown => {
-                    t.selected = (t.selected + 3).min(max_idx);
+            if t.is_browsing() {
+                let max_idx = t.visible_indices().len().saturating_sub(1);
+                match event.kind {
+                    metis_tui_widgets::MouseKind::WheelUp => t.selected = t.selected.saturating_sub(3),
+                    metis_tui_widgets::MouseKind::WheelDown => {
+                        t.selected = (t.selected + 3).min(max_idx);
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         ActiveSelector::Resume(r) => match r.handle_mouse(event) {
@@ -1229,18 +1293,29 @@ pub fn handle_selector_mouse(app: &mut AppState, event: MouseEvent) -> Vec<AppCo
             }
             _ => {}
         },
-        ActiveSelector::Settings(s) => match event.kind {
-            metis_tui_widgets::MouseKind::WheelUp => s.selected = s.selected.saturating_sub(1),
-            metis_tui_widgets::MouseKind::WheelDown => {
-                s.selected = s.selected.saturating_add(1);
+        ActiveSelector::Settings(s) => {
+            let max_idx = s.filtered_len().saturating_sub(1);
+            match event.kind {
+                metis_tui_widgets::MouseKind::WheelUp => s.selected = s.selected.saturating_sub(1),
+                metis_tui_widgets::MouseKind::WheelDown => {
+                    s.selected = s.selected.saturating_add(1).min(max_idx);
+                }
+                _ => {}
             }
-            _ => {}
-        },
-        ActiveSelector::Hotkeys(h) => match event.kind {
-            metis_tui_widgets::MouseKind::WheelUp => h.scroll = h.scroll.saturating_sub(3),
-            metis_tui_widgets::MouseKind::WheelDown => h.scroll = h.scroll.saturating_add(3),
-            _ => {}
-        },
+        }
+        ActiveSelector::Hotkeys(h) => {
+            let max_scroll = h.entries.len().saturating_sub(1);
+            match event.kind {
+                metis_tui_widgets::MouseKind::WheelUp => h.scroll = h.scroll.saturating_sub(3),
+                metis_tui_widgets::MouseKind::WheelDown => {
+                    h.scroll = h.scroll.saturating_add(3).min(max_scroll);
+                }
+                _ => {}
+            }
+        }
+        ActiveSelector::Logout(l) => {
+            let _ = l.handle_mouse(event);
+        }
         ActiveSelector::Changelog { lines, scroll, .. } => match event.kind {
             metis_tui_widgets::MouseKind::WheelUp => *scroll = scroll.saturating_sub(3),
             metis_tui_widgets::MouseKind::WheelDown => {

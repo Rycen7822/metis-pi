@@ -289,6 +289,14 @@ impl CustomProvidersPanel {
     pub fn handle_paste(&mut self, text: &str) -> bool {
         if let Some(InlineEditor::Text { field, .. }) = &mut self.editor {
             field.insert_str_nonempty(text)
+        } else if !self.state.form_mode && self.focus == FocusPane::List {
+            let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+            if cleaned.is_empty() {
+                return false;
+            }
+            self.query.push_str(&cleaned);
+            self.selected_row = 0;
+            true
         } else {
             false
         }
@@ -457,7 +465,7 @@ impl CustomProvidersPanel {
                 }
                 SelectorOutcome::Handled
             }
-            MouseKind::Click | MouseKind::Press => {
+            MouseKind::Click if event.is_plain_left() => {
                 if let Some(&hit) = hit_test(&self.hits, event.x, event.y) {
                     match hit {
                         CpHit::Row(row) => {
@@ -635,7 +643,13 @@ impl CustomProvidersPanel {
                     match &self.editor {
                         Some(InlineEditor::Text { field: tf, placeholder, .. }) => {
                             let t = tf.display_text();
-                            if t.is_empty() && !placeholder.is_empty() { format!("[| {placeholder}]") } else { format!("[{t}|]") }
+                            if t.is_empty() && !placeholder.is_empty() {
+                                format!("[| {placeholder}]")
+                            } else {
+                                let char_pos = tf.text()[..tf.cursor_byte().min(tf.text().len())].chars().count();
+                                let split = t.char_indices().nth(char_pos).map_or(t.len(), |(i, _)| i);
+                                format!("[{}|{}]", &t[..split], &t[split..])
+                            }
                         }
                         Some(InlineEditor::Choice { choices, index, .. }) => {
                             let lbl = choices.get(*index).map(|c| if c.label.is_empty() { c.value.as_str() } else { c.label.as_str() }).unwrap_or("");
@@ -663,6 +677,11 @@ impl CustomProvidersPanel {
             lines.push((String::new(), theme.fg(ThemeToken::Dim), None));
         }
         let vis_h = usize::from(area.height).max(1);
+        if self.focus == FocusPane::Details
+            && let Some(sel_line) = lines.iter().position(|(_, _, hit)| *hit == Some(self.selected_field))
+        {
+            self.detail_scroll = scroll_window(lines.len(), sel_line, vis_h, self.detail_scroll);
+        }
         self.detail_scroll = self.detail_scroll.min(lines.len().saturating_sub(vis_h));
         for dy in 0..vis_h {
             let Some((text, style, hit)) = lines.get(self.detail_scroll + dy) else { break };

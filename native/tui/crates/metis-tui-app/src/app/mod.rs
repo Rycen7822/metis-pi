@@ -31,6 +31,7 @@ pub enum AppCommand {
     PasteFromClipboard,
     WriteTerminalRaw(String),
     SetTitle(String),
+    OpenUrl(String),
     RefreshGitChanges,
     QuerySearchDaemon { query: String, limit: u32 },
     LoadTurnImages {

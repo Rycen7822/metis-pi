@@ -30,8 +30,7 @@ pub(super) struct ThinkingRunRenderInput {
 pub(super) struct EntryRenderCtx<'a> {
     pub width: usize,
     pub theme: &'a Theme,
-    pub tools_expanded: bool,
-    pub local_expanded: bool,
+    pub effective_expanded: bool,
     pub thinking_mode: ThinkingDisplayMode,
     pub thinking_rail: bool,
     pub thinking_peek_lines: usize,
@@ -336,7 +335,7 @@ pub(super) fn render_doc_entry(
         rows.extend(group.render_rows(
             width,
             theme,
-            ctx.tools_expanded || ctx.local_expanded,
+            ctx.effective_expanded,
             ctx.color_cap,
         ));
         if ctx.kitty_graphics
@@ -367,7 +366,7 @@ pub(super) fn render_doc_entry(
             }
         }
         if !rows.is_empty() {
-            rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::BlockBoundary));
+            rows.push(StyledRow::empty_logical(RowBreakKind::BlockBoundary));
         }
         return (rows, images, thinking_runs);
     }
@@ -381,18 +380,26 @@ pub(super) fn render_doc_entry(
         return (rows, images, thinking_runs);
     };
 
-    let effective_expanded = ctx.tools_expanded || ctx.local_expanded;
+    let effective_expanded = ctx.effective_expanded;
 
     match &entry.kind {
         EntryKind::User => {
             let text = join_text_blocks(&body.blocks);
             let user_text = if let Some((skill_title, skill_body, remainder)) = parse_skill_blocks(&text) {
-                rows.push(StyledRow::decoration(
+                let hint = if effective_expanded {
+                    format!("{skill_title} (Ctrl+O to collapse)")
+                } else {
+                    format!("{skill_title} (Ctrl+O to expand)")
+                };
+                rows.push(StyledRow::from_parts(
                     vec![
-                        StyledSpan::new(" [skill] ", theme.fg(ThemeToken::CustomMessageLabel).bold()),
-                        StyledSpan::new(
-                            format!("{skill_title} (Ctrl+O to expand)"),
-                            theme.fg(ThemeToken::Muted),
+                        (
+                            StyledSpan::new(" [skill] ", theme.fg(ThemeToken::CustomMessageLabel).bold()),
+                            CopySpanKind::Literal("[skill] ".into()),
+                        ),
+                        (
+                            StyledSpan::new(hint, theme.fg(ThemeToken::Muted)),
+                            CopySpanKind::Literal(skill_title.clone()),
                         ),
                     ],
                     RowBreakKind::HardNewline,
@@ -607,21 +614,34 @@ pub(super) fn render_doc_entry(
                 .as_ref()
                 .and_then(|v| v.get("tokensBefore"))
                 .and_then(Value::as_u64);
-            let summary_line = if is_compaction {
+            let custom_bg = {
+                let c = theme.color(ThemeToken::CustomMessageBg);
+                (c != Color::Default).then_some(c)
+            };
+            let summary_title = if is_compaction {
                 match tokens_before {
-                    Some(tok) => format!(
-                        "Compacted · estimated context: {} tokens (Ctrl+O to expand)",
-                        format_with_commas(tok)
-                    ),
-                    None => "Compacted summary (Ctrl+O to expand)".to_string(),
+                    Some(tok) => format!("Compacted · estimated context: {} tokens", format_with_commas(tok)),
+                    None => "Compacted summary".to_string(),
                 }
             } else {
-                "Branch summary (Ctrl+O to expand)".to_string()
+                "Branch summary".to_string()
             };
-            rows.push(StyledRow::decoration(
+            let summary_line = if effective_expanded {
+                summary_title.clone()
+            } else {
+                format!("{summary_title} (Ctrl+O to expand)")
+            };
+            let mut card_rows = Vec::new();
+            card_rows.push(StyledRow::from_parts(
                 vec![
-                    StyledSpan::new(format!(" {tag} "), theme.fg(ThemeToken::CustomMessageLabel).bold()),
-                    StyledSpan::new(summary_line, theme.fg(ThemeToken::Muted)),
+                    (
+                        StyledSpan::new(format!(" {tag} "), theme.fg(ThemeToken::CustomMessageLabel).bold()),
+                        CopySpanKind::Literal(format!("{tag} ")),
+                    ),
+                    (
+                        StyledSpan::new(summary_line, theme.fg(ThemeToken::Muted)),
+                        CopySpanKind::Literal(summary_title),
+                    ),
                 ],
                 RowBreakKind::HardNewline,
             ));
@@ -639,8 +659,11 @@ pub(super) fn render_doc_entry(
                         " Summary request input (provider-reported): {} tokens",
                         format_with_commas(total_in)
                     );
-                    rows.push(StyledRow::decoration(
-                        vec![StyledSpan::new(sub, theme.fg(ThemeToken::Dim))],
+                    card_rows.push(StyledRow::from_parts(
+                        vec![(
+                            StyledSpan::new(sub.clone(), theme.fg(ThemeToken::Dim)),
+                            CopySpanKind::Literal(sub.trim().to_string()),
+                        )],
                         RowBreakKind::HardNewline,
                     ));
                 }
@@ -650,9 +673,19 @@ pub(super) fn render_doc_entry(
                 if !text.is_empty() {
                     let md_opts = MarkdownOptions::default();
                     let hooks = NoopMarkdownHooks;
-                    rows.extend(render_markdown_padded(&text, width, theme, &md_opts, &hooks, OUTPUT_PAD, None));
+                    card_rows.extend(render_markdown_padded(&text, width, theme, &md_opts, &hooks, OUTPUT_PAD, custom_bg));
                 }
             }
+            if let Some(bg) = custom_bg {
+                for r in &mut card_rows {
+                    for cell in &mut r.cells {
+                        if cell.style.bg == Color::Default {
+                            cell.style = cell.style.bg(bg);
+                        }
+                    }
+                }
+            }
+            rows.extend(card_rows);
         }
         EntryKind::Custom(label) if label == "metis-pi:interaction-summary:v1" || label == "metis-turn-summary" => {
             rows.extend(render_turn_summary_rows(body.custom_payload.as_ref(), &entry.timestamp, theme));
@@ -687,10 +720,16 @@ pub(super) fn render_doc_entry(
                         if count == 1 { "" } else { "s" }
                     )
                 });
-            rows.push(StyledRow::decoration(
+            rows.push(StyledRow::from_parts(
                 vec![
-                    StyledSpan::new(" [pruner] ", theme.fg(ThemeToken::Accent).bold()),
-                    StyledSpan::new(summary, theme.fg(ThemeToken::Accent)),
+                    (
+                        StyledSpan::new(" [pruner] ", theme.fg(ThemeToken::Accent).bold()),
+                        CopySpanKind::Literal("[pruner] ".into()),
+                    ),
+                    (
+                        StyledSpan::new(summary.clone(), theme.fg(ThemeToken::Accent)),
+                        CopySpanKind::Literal(summary),
+                    ),
                 ],
                 RowBreakKind::HardNewline,
             ));
@@ -734,10 +773,21 @@ pub(super) fn render_doc_entry(
         EntryKind::Custom(label) if label == "metis-subagent-attention" => {
             let text = body.fetched_body.clone().unwrap_or_else(|| join_text_blocks(&body.blocks));
             let status = summarize_subagent_attention(&text);
-            rows.push(StyledRow::decoration(
+            let attn_hint = if effective_expanded {
+                format!("{status} (Ctrl+O to collapse)")
+            } else {
+                format!("{status} (Ctrl+O to expand)")
+            };
+            rows.push(StyledRow::from_parts(
                 vec![
-                    StyledSpan::new(" Subagents · ", theme.fg(ThemeToken::Accent).bold()),
-                    StyledSpan::new(format!("{status} (Ctrl+O to expand)"), theme.fg(ThemeToken::Muted)),
+                    (
+                        StyledSpan::new(" Subagents · ", theme.fg(ThemeToken::Accent).bold()),
+                        CopySpanKind::Literal("Subagents · ".into()),
+                    ),
+                    (
+                        StyledSpan::new(attn_hint, theme.fg(ThemeToken::Muted)),
+                        CopySpanKind::Literal(status),
+                    ),
                 ],
                 RowBreakKind::HardNewline,
             ));
@@ -898,7 +948,7 @@ pub(super) fn render_doc_entry(
     }
 
     if !rows.is_empty() {
-        rows.push(StyledRow::decoration(Vec::new(), RowBreakKind::BlockBoundary));
+        rows.push(StyledRow::empty_logical(RowBreakKind::BlockBoundary));
     }
     (rows, images, thinking_runs)
 }

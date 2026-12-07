@@ -453,9 +453,12 @@ export class SubagentSession {
           const unconfirmed = (result.parent_notifications as { failed?: number } | undefined)?.failed ?? 0;
           if (unconfirmed !== this.unconfirmed) {
             this.unconfirmed = unconfirmed;
-            this.ctx.ui.setStatus("metis-subagent-recovery", unconfirmed ? `${unconfirmed} subagent deliveries unconfirmed · /subagents` : undefined);
+            this.ctx.ui.setStatus(
+              "metis-subagent-recovery",
+              unconfirmed ? `${unconfirmed} subagent deliveries unconfirmed · /metis-subagents` : undefined,
+            );
             if (unconfirmed) this.ctx.ui.notify(
-              `${unconfirmed} subagent deliveries unconfirmed; use /subagents to read saved sessions. `
+              `${unconfirmed} subagent deliveries unconfirmed; use /metis-subagents to read saved sessions. `
                 + "Reading does not acknowledge delivery.", "warning");
           }
           if (!notifications.length) recovering = false;
@@ -934,7 +937,8 @@ export class SubagentSession {
     if (isNativeUiMode(ctx)) {
       const bridge = this.ensureNativeBridge();
       bridge?.updateSnapshot({ agents, notices: this.lastNotices, unconfirmedDeliveries: this.unconfirmed });
-      await bridge?.open();
+      const initialId = agents.find((a) => isActiveAgent(a))?.id ?? agents[0]?.id;
+      await bridge?.open({ agentId: initialId });
       return;
     }
     if (ctx.mode !== "tui") { ctx.ui.notify(entries.join("\n"), "info"); return; }

@@ -109,6 +109,16 @@ pub fn parse_bg_shells_json(val: &Value) -> Vec<BgShellSession> {
                 .map(|arr| arr.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
                 .or_else(|| str_field(item, &["outputTail", "output_tail", "output"]))
                 .unwrap_or_default();
+            let updated_ago_secs = u64_field(item, &["updatedAgoSecs", "updated_ago_secs"]).unwrap_or_else(|| {
+                u64_field(item, &["updatedAt", "updated_at"])
+                    .map(|ts| {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        now_ms.saturating_sub(ts) / 1000
+                    })
+                    .unwrap_or(0)
+            });
             BgShellSession {
                 id: u64_field(item, &["id", "sessionId"]).unwrap_or((idx + 1) as u64) as u32,
                 command: str_field(item, &["command", "cmd"]).unwrap_or_default(),
@@ -116,7 +126,7 @@ pub fn parse_bg_shells_json(val: &Value) -> Vec<BgShellSession> {
                 terminating,
                 exit_code: i32_field(item, &["exitCode", "exit_code"]),
                 output_tail,
-                updated_ago_secs: u64_field(item, &["updatedAgoSecs", "updated_ago_secs"]).unwrap_or(0),
+                updated_ago_secs,
             }
         })
         .collect()
@@ -208,6 +218,9 @@ pub(super) fn apply_btw_state(btw: &mut BtwPanel, state: &Value, theme: &Theme) 
     }
     if let Some(busy) = bool_field(state, &["busy"]) {
         btw.busy = busy;
+    }
+    if let Some(model_val) = state.get("model") {
+        btw.model = model_val.as_str().filter(|s| !s.is_empty()).map(ToString::to_string);
     }
     if let Some(status) = str_field(state, &["status"]) {
         let busy = bool_field(state, &["busy"]).unwrap_or(btw.busy);
@@ -317,6 +330,32 @@ pub(super) fn apply_goal_patch(goal: &mut GoalSnapshot, root: &Value) {
             None
         } else if let Some(s) = c.as_str() {
             Some(s.to_string())
+        } else if let Some(obj) = c.as_object() {
+            let mut parts = Vec::new();
+            for (k, val) in obj {
+                if val.is_null() {
+                    continue;
+                }
+                let formatted = match val {
+                    Value::String(s) if !s.trim().is_empty() => s.trim().to_string(),
+                    Value::Array(arr) if !arr.is_empty() => arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(str::to_string).or_else(|| serde_json::to_string(x).ok()))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                    Value::Bool(b) => b.to_string(),
+                    Value::Number(n) => n.to_string(),
+                    _ => continue,
+                };
+                if !formatted.is_empty() {
+                    parts.push(format!("{k}: {formatted}"));
+                }
+            }
+            if parts.is_empty() {
+                serde_json::to_string(c).ok()
+            } else {
+                Some(parts.join("\n"))
+            }
         } else {
             serde_json::to_string(c).ok()
         };
@@ -356,10 +395,22 @@ pub(super) fn apply_goal_patch(goal: &mut GoalSnapshot, root: &Value) {
         goal.last_judge_next_step = Some(next);
     }
     if let Some(wb) = v.get("waitBarrier").or_else(|| v.get("wait_barrier")) {
-        goal.wait_barrier = (!wb.is_null()).then(|| GoalWaitBarrier {
-            kind: str_field(wb, &["kind"]).unwrap_or_else(|| "wait".into()),
-            reason: str_field(wb, &["reason"]).unwrap_or_default(),
-            remaining_secs: u64_field(wb, &["remainingSecs", "remaining_secs"]).unwrap_or(0),
+        goal.wait_barrier = (!wb.is_null()).then(|| {
+            let remaining_secs = u64_field(wb, &["remainingSecs", "remaining_secs"]).unwrap_or_else(|| {
+                u64_field(wb, &["untilMs", "until_ms"])
+                    .map(|until| {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        until.saturating_sub(now_ms).div_ceil(1000)
+                    })
+                    .unwrap_or(0)
+            });
+            GoalWaitBarrier {
+                kind: str_field(wb, &["kind"]).unwrap_or_else(|| "wait".into()),
+                reason: str_field(wb, &["reason"]).unwrap_or_default(),
+                remaining_secs,
+            }
         });
     }
     if let Some(notes) = v.get("notes").and_then(Value::as_array) {
@@ -426,7 +477,17 @@ fn parse_subagent_summaries_json(v: &Value) -> Vec<SubagentSummary> {
             tool_uses: u64_field(item, &["toolUses", "tool_uses"]).unwrap_or(0) as u32,
             total_tokens: u64_field(item, &["totalTokens", "total_tokens"]).unwrap_or(0),
             thinking: bool_field(item, &["thinking"]).unwrap_or(false),
-            elapsed_secs: u64_field(item, &["elapsedSecs", "elapsed_secs"]).unwrap_or(0),
+            elapsed_secs: u64_field(item, &["elapsedSecs", "elapsed_secs"]).unwrap_or_else(|| {
+                u64_field(item, &["started", "startedAt", "started_at"])
+                    .map(|ts| {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64);
+                        let ts_ms = if ts < 10_000_000_000 { ts.saturating_mul(1000) } else { ts };
+                        now_ms.saturating_sub(ts_ms) / 1000
+                    })
+                    .unwrap_or(0)
+            }),
             running_elapsed_ms: u64_field(item, &["runningElapsedMs", "running_elapsed_ms"]).unwrap_or(0),
         })
         .collect()
@@ -658,6 +719,15 @@ pub(super) fn apply_condense_values(form: &mut CondenseFormModal, v: &Value) {
                 field.selected = field.options.len() - 1;
             }
         }
+    }
+}
+
+pub(super) fn apply_mcp_meta(panel: &mut metis_tui_widgets::McpPanel, v: &Value) {
+    if let Some(errs) = v.get("errors").and_then(Value::as_array) {
+        panel.errors = errs.iter().filter_map(Value::as_str).map(ToString::to_string).collect();
+    }
+    if let Some(busy) = v.get("busyServer").or_else(|| v.get("busy_server")) {
+        panel.busy_server = busy.as_str().filter(|s| !s.is_empty()).map(ToString::to_string);
     }
 }
 

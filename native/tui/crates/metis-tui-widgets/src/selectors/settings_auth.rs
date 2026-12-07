@@ -1,10 +1,11 @@
 use metis_tui_render::{CellBuffer, Rect, Theme, ThemeToken};
 use serde_json::{Value, json};
 
-use crate::input::{KeyCode, KeyEvent, TextField};
+use crate::input::{KeyCode, KeyEvent, MouseEvent, TextField};
 use crate::ui::{
-    FilterListKey, SelectorOutcome, centered_rect, draw_panel_box, handle_filterable_list_key,
-    move_list_selection, paint_clipped, paint_selectable_row, scroll_window,
+    FilterListKey, SelectorOutcome, centered_rect, draw_panel_box,
+    handle_filterable_list_key, handle_wheel_scroll, move_list_selection, paint_clipped,
+    paint_selectable_row, scroll_window,
 };
 
 use super::fuzzy::fuzzy_filter_indices_into;
@@ -105,6 +106,10 @@ impl SettingsSelector {
             buf.push(' ');
             buf.push_str(&i.description);
         })
+    }
+
+    pub fn filtered_len(&self) -> usize {
+        self.filtered_indices().len()
     }
 
     pub fn handle_paste(&mut self, text: &str) -> bool {
@@ -604,15 +609,24 @@ pub enum LogoutAction {
 pub struct LogoutSelector {
     pub credentials: Vec<CredentialChoice>,
     pub selected: usize,
+    pub scroll: usize,
 }
 
 impl LogoutSelector {
     pub fn new(credentials: Vec<CredentialChoice>) -> Self {
-        Self { credentials, selected: 0 }
+        Self {
+            credentials,
+            selected: 0,
+            scroll: 0,
+        }
     }
 
     pub fn modal_rect(&self, area: Rect) -> Rect {
-        centered_rect(area, area.width.min(68), (self.credentials.len() as u16 + 4).min(area.height))
+        centered_rect(
+            area,
+            area.width.min(68),
+            (self.credentials.len().max(1) as u16 + 4).min(area.height),
+        )
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SelectorOutcome<LogoutAction> {
@@ -633,19 +647,34 @@ impl LogoutSelector {
         SelectorOutcome::Ignored
     }
 
-    pub fn render(&self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
+    pub fn handle_mouse(&mut self, event: MouseEvent) -> SelectorOutcome<LogoutAction> {
+        if handle_wheel_scroll(event, &mut self.selected, self.credentials.len().saturating_sub(1), 1) {
+            return SelectorOutcome::Handled;
+        }
+        SelectorOutcome::Ignored
+    }
+
+    pub fn render(&mut self, buf: &mut CellBuffer, area: Rect, theme: &Theme) {
         let modal = self.modal_rect(area);
         let inner = draw_panel_box(buf, modal, "Logout Provider", Some("Enter remove · Esc cancel"), theme);
         if inner.is_empty() {
             return;
         }
         let text_s = theme.fg(ThemeToken::Text);
+        let dim = theme.fg(ThemeToken::Dim);
         let sel_bg = theme.color(ThemeToken::SelectedBg);
-        for (idx, cred) in self.credentials.iter().enumerate() {
-            let y = inner.y + idx as u16;
-            if y >= inner.bottom() {
+        if self.credentials.is_empty() {
+            paint_clipped(buf, inner.x, inner.y, inner.width, "(no stored credentials)", dim);
+            return;
+        }
+        let list_h = usize::from(inner.height.max(1));
+        self.scroll = scroll_window(self.credentials.len(), self.selected, list_h, self.scroll);
+        for dy in 0..list_h {
+            let idx = self.scroll + dy;
+            let Some(cred) = self.credentials.get(idx) else {
                 break;
-            }
+            };
+            let y = inner.y + dy as u16;
             let line = format!("{} ({}) · {}", cred.provider, cred.kind, cred.label);
             paint_selectable_row(
                 buf,

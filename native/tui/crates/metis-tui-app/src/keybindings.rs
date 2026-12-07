@@ -223,10 +223,25 @@ pub fn format_key_display(key: &str) -> String {
         .join("+")
 }
 
+fn normalize_key_token(raw: &str) -> String {
+    raw.trim()
+        .split('+')
+        .map(|part| match part.trim().to_ascii_lowercase().as_str() {
+            "control" => "ctrl".to_string(),
+            "meta" | "opt" | "option" => "alt".to_string(),
+            "esc" => "escape".to_string(),
+            "return" => "enter".to_string(),
+            other => other.to_string(),
+        })
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 fn parse_binding_value(val: &Value) -> Option<Vec<String>> {
     match val {
         Value::String(s) => {
-            let k = s.trim().to_ascii_lowercase();
+            let k = normalize_key_token(s);
             if k.is_empty() {
                 Some(Vec::new())
             } else {
@@ -236,7 +251,7 @@ fn parse_binding_value(val: &Value) -> Option<Vec<String>> {
         Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
-                let s = item.as_str()?.trim().to_ascii_lowercase();
+                let s = normalize_key_token(item.as_str()?);
                 if !s.is_empty() && !out.contains(&s) {
                     out.push(s);
                 }
@@ -351,8 +366,8 @@ fn base_defaults(
         ("tui.editor.jumpBackward", &["ctrl+alt+]"]),
         ("tui.editor.pageUp", &["pageup", "ctrl+pageup"]),
         ("tui.editor.pageDown", &["pagedown", "ctrl+pagedown"]),
-        ("tui.editor.deleteCharBackward", &["backspace"]),
-        ("tui.editor.deleteCharForward", &["delete", "ctrl+d"]),
+        ("tui.editor.deleteCharBackward", &["backspace", "shift+backspace"]),
+        ("tui.editor.deleteCharForward", &["delete", "shift+delete", "ctrl+d"]),
         ("tui.editor.deleteWordBackward", &["ctrl+w", "alt+backspace"]),
         ("tui.editor.deleteWordForward", &["alt+d", "alt+delete"]),
         ("tui.editor.deleteToLineStart", &["ctrl+u"]),
@@ -360,6 +375,7 @@ fn base_defaults(
         ("tui.editor.yank", &["ctrl+y"]),
         ("tui.editor.yankPop", &["alt+y"]),
         ("tui.editor.undo", undo_keys),
+        ("tui.editor.redo", &["ctrl+shift+z"]),
         ("tui.input.newLine", &["shift+enter", "ctrl+j"]),
         ("tui.input.submit", &["enter"]),
         ("tui.input.tab", &["tab"]),
