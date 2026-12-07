@@ -4,7 +4,58 @@
 
 ## Unreleased
 
-- 原生进程统一使用 `metis_` 前缀。会话归档索引由私有的 `metis_condense` 持有，通用任务由共享的 `metis_serve_ipc` 处理。见[原生进程](docs/diagnostics.md#原生进程)。
+### Pi 1.8.0 与 SDK 补丁
+
+- 仅支持 Pi 1.8.0，要求 Node.js 22.19.0 或更新版本。随包提供 37 个 [SDK 补丁](sdk-patches/pi-1.8.0/README.md)，覆盖独立无头构建、二进制会话索引、热尾存储、模型目录按需加载与已归档工具正文释放。
+- 受管安装和 `pi update --extensions` 会在 `pi` 同目录自动注册 `metis` 命令（Linux x64 与 Windows x64），整体切换到新发行目录并保留上一版供回滚。更新后须完全退出并重启运行中的 Pi、`metis` 和原生服务进程，因为 `/reload` 不会替换运行中的 SDK 与可执行文件。
+
+### 原生 Rust TUI（`metis`）与无头宿主
+
+- 随包新增 Linux x64 与 Windows x64 预编译终端客户端 `metis`（Windows 为 `metis.exe`），与传统 `pi` 前端并存。它连接无头 Node 宿主且不加载 `@earendil-works/pi-tui`，运行 `metis --version` 可同时查看 Metis 与 Pi 版本，其他平台继续使用传统 `pi` 前端。
+- 打开大历史会话时先由本地 Rust 绘制界面，再在后台拉起 Node 宿主。首次打开缺少 `.v1.idx` 二进制索引的大历史时，先在本地后台建完索引再自动拉起宿主。
+- `metis -r` 先由本地 Rust 直接列出项目会话，在用户浏览列表期间于后台预热 Node 宿主。
+- `/hibernate` 可关闭后台 Node 宿主同时保留当前终端界面，下一次发送消息时自动恢复宿主连接。大历史冷打开、Pi 启动元数据记录与热尾会话下的 `/session` 统计不再解码整份历史正文。
+- 输入区支持鼠标和键盘选区、复制与范围删除，以及斜杠命令与参数补全、Pi `keybindings.json` 和扩展快捷键。默认保留终端硬件光标，并将输入法光标定位与渲染光标分开处理。
+- 对话区与状态栏对齐传统 `pi` 前端行为。思考块保留实时计时、自动折叠和左右键切换。压缩期间显示带计时与 `Esc` 取消的单行进度。Condense 状态收进页脚折叠三角，复制渲染后的 GFM 表格时还原为标准 Markdown 表格。
+
+### 新增扩展与原生面板
+
+- 新增自定义提供商工作台 `/providers`（配置段 `[customProviders]`），支持管理自定义 LLM 提供商、探测网关端点并从 `models.dev` 同步模型元数据。在 `metis` 中打开双栏面板，在传统 `pi` 前端输出当前配置摘要。
+- 使用 `/usage`（配置段 `[usage]`）可增量扫描会话用量、统计费用分布并导出结果。在 `metis` 中显示点阵图表面板，在传统 `pi` 前端输出文本摘要。
+- 运行 `/context`（配置段 `[contextView]`）可只读检查最近一次请求的 13 类 token 占比、网格分布和扩展注入来源，支持 `/context usage` 与 `/context injections`。在 `metis` 中显示双标签面板，在传统 `pi` 前端输出文本摘要。
+- 新增默认关闭的本地文本压缩扩展（`extensions/context-compaction.ts`），在全局 `metis-pi.toml` 中开启 `[ContextCompaction].enabled` 后，为 OpenAI 与 Codex 远端压缩之外的路由提供结构化交接摘要。
+- 压缩流程在全局压缩边界保留近期活跃工具定义，不限于本地文本压缩模式。
+
+### Goal v2
+
+- 重构 `/goal`，支持在目标正文中使用内联 `GoalContract` 字段或通过 `/goal draft` 起草契约，并新增只读监督 Judge（`/goal judge`，使用读搜工具独立复核每轮结果）、工具循环防打转护栏与等待屏障（`/goal unwait` 解除等待并立即续跑）。
+- 用户可通过 `/goal gate add [--every-turn]`、`list`、`remove` 和 `clear` 管理 shell 质量门槛，默认在完成候选时执行，加 `--every-turn` 后每轮执行，模型无法修改或绕过。
+- 新增由 Goal 托管的 `update_plan` 工具。该工具仅在目标处于 `active` 状态时对模型可见，目标暂停或结束后隐藏并归档计划。见 [长任务目标](docs/features/goal.md)。
+
+### 原生服务与本地检索
+
+- 以下六个随包原生进程统一采用 `metis_` 前缀，均同时提供 Linux x64 与 Windows x64 预编译二进制。会话独占的 `metis_condense` 持有归档索引，同用户共享的 `metis_serve_ipc` 处理 token 计数、diff 和归档读写，`metis_search_daemon` 在进程外运行路径与文本检索。`metis_web_worker` 负责网页与本地 PDF 提取，`metis_exec_bridge` 托管 PTY 执行，`metis_subagent_bridge` 负责子代理桥接与进程看管。见 [原生进程](docs/diagnostics.md#原生进程)。
+- 新增 Node-API v8 原生插件 `metis_native.node`（Linux x64 与 Windows x64），加速 Bash 解析、BPE 分词、文件 diff 和 JSON 字节长度计算，其他平台自动回退现有实现。
+- Linux x64 语义检索服务 `metis_semantic` 用 Blink-Code-16M INT8 替换旧代码模型并引入 Guarded A 重排，改用列式索引和常驻句柄缓存。安装或更新时自动准备 CPU 运行包并回收退役版本，首次查询按需构建索引，既有 Bekko 文本资产保持兼容。见 [本地搜索](docs/features/neural-search.md)。
+
+### Condense、Session Recall 与运行表现
+
+- Condense 将归档写入、哈希、索引和分页读取移入 `metis_condense`，启动时直接从 `.v1.idx` 二进制索引建表。TypeScript 侧改用热尾采集与 rollup 计数，归档查询改用流水线 IPC，并释放宿主内存中已归档的工具正文。
+- 未打开 `/context` 时延迟物化完整上下文快照，仅在执行 `/context` 查看时按需生成。请求字节统计避免大字符串序列化，降低长会话内存占用。仓库新增可复现的 Condense 基准套件 `benchmarks/condense/`。
+- Session Recall 改为采样前缀恢复、跳过不可见历史记录，并对包含图片的工具结果做有界读取。
+- 输出速度统计恢复生成过程中的 `gen≈(live)` 实时更新（覆盖跨轮次和工具参数增量期间），完成后仍展示校准速度。
+- 可选 MCP 适配器增加无状态协议支持。
+
+### 并发修复与稳定性
+
+- 在 `test/formal/condense/` 下新增 11 个 TLA+ 形式化模型，覆盖二进制索引、TUI 控制面与工具状态对齐、Exec、Codemode、MCP、子代理、Web Access、Goal、BTW、压缩与 `/context`、服务 IPC 及 LSP，并修复模型检出的并发竞态。
+- 修复 Windows 下 `metis_subagent_bridge` 的作业管理与 IPC 故障，以及 `metis_web_worker` 并发读取命名管道时的阻塞问题。
+- 修复 Web Access 在代理重定向与 PDF 或图片抓取时的重复拉取问题。
+
+### 打包与维护
+
+- 扩展与 Web Access 产物通过懒加载拆分为粗粒度分包，减少启动阶段模块加载。
+- 清理全仓死代码、未用依赖、已废弃内部开关与重复逻辑。`npm run lint:repo` 自动校验零软链接、代码行宽、文档相对链接与 `docs/architecture.md` 路径。
 
 ## 0.25.0
 

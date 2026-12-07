@@ -28,7 +28,7 @@
 | `metis_semantic` | 语义搜索与本地模型推理 | 同一用户、同一主目录共享；仅 Linux／WSL x64。 |
 | `metis_web_worker` | 网页抓取、HTML 和 PDF 提取 | 按 Pi 进程复用，空闲后退出。 |
 | `metis_exec_bridge` | 命令执行、PTY、输出归档 | 一个 Pi 内的多条命令复用，不跨 Pi 共享。 |
-| `metis_subagent_bridge` | 子代理桥接及进程看管 | 按需启动；Rust 桥仅 Linux／WSL x64。 |
+| `metis_subagent_bridge` | 子代理桥接及进程看管 | 按需启动；支持 Linux／WSL x64 与 Windows x64。 |
 | `metis_session_recall` | 混合会话检索与索引维护 | 按次启动；仅 Linux／WSL x64。 |
 
 Windows 随包可执行文件带 `.exe`。Linux 的短进程名可能被截断；用 `ps -p "$PID" -o pid,ppid,comm,args` 核对完整命令行。
