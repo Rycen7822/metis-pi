@@ -5405,6 +5405,14 @@ fn pi_keybindings_compat_unbind_undo_shift_tab_reload_and_extension_shortcut_pas
             if matches!(&e.message, Message::ThinkingSet(p) if p.persist)
     )));
 
+    let _ = app.handle_host_envelope(WireEnvelope::control(
+        None,
+        Some(11),
+        Message::Status(metis_tui_protocol::StatusPayload {
+            key: "context-prune".into(),
+            text: Some("│ prune: ON · usage: 0 tokens\nNo pending turns".into()),
+        }),
+    ));
     app.pending_ops.insert("rel-1".into(), metis_tui_app::commands::PendingControlOp::SessionReload);
     let reload_cmds = app.handle_host_envelope(WireEnvelope::control(
         None,
@@ -5420,6 +5428,14 @@ fn pi_keybindings_compat_unbind_undo_shift_tab_reload_and_extension_shortcut_pas
         c,
         AppCommand::SendEnvelope(e) if matches!(&e.message, Message::SettingsGet(_))
     )));
+    assert!(
+        app.store
+            .footer_snapshot
+            .extension_statuses
+            .iter()
+            .any(|s| s.key == "context-prune" && s.text.contains("prune: ON")),
+        "reload ack must not wipe statuses emitted during session_start"
+    );
 }
 
 #[test]

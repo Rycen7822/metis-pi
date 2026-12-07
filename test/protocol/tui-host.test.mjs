@@ -3886,3 +3886,78 @@ test("cli host loads keybindings.json, forwards extension shortcuts with full co
 	assert.equal(tcYes.payload.result.level, "high");
 	assert.equal(tcYes.payload.result.supported, true);
 });
+
+test("session.reload clears stale statuses before session_start and session.switch replays new statuses after session.replaced", async (t) => {
+	const makeSession = (sessionId) => {
+		const sm = new FakeSessionManager(sessionId, []);
+		let boundUi;
+		return {
+			sessionManager: sm,
+			model: { provider: "openai", id: "gpt-5.4", name: "GPT-5.4", contextWindow: 128000 },
+			isStreaming: false,
+			subscribe: () => () => {},
+			bindExtensions: async ({ uiContext }) => {
+				boundUi = uiContext;
+				uiContext.setStatus("context-prune", `│ prune: ON (${sessionId})\nNo pending turns`);
+				if (sessionId === "sess-1") uiContext.setStatus("stale-ext", "stale");
+			},
+			reload: async (opts) => {
+				await opts?.beforeSessionStart?.();
+				boundUi.setStatus("context-prune", "│ prune: ON (reloaded)\nNo pending turns");
+			},
+			prompt: async () => {},
+			abort: async () => {},
+		};
+	};
+	let activeSession = makeSession("sess-1");
+	let rebind;
+	const runtime = {
+		get session() { return activeSession; },
+		services: { settingsManager: { isProjectTrusted: () => true } },
+		setRebindSession: (fn) => { rebind = fn; },
+		switchSession: async () => {
+			activeSession = makeSession("sess-2");
+			await rebind?.(activeSession);
+			return { cancelled: false };
+		},
+		dispose: async () => {},
+	};
+
+	const harness = await createIpcHarness(t, (transport) =>
+		new NativeHostServer({
+			transport,
+			release: "0.25.0",
+			bootstrap: async (ctx) => adaptRuntimeToAdapter(runtime, [], ctx),
+		}),
+	);
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "h-st",
+		type: "hello",
+		payload: { major: PROTOCOL_MAJOR, minor: 0, release: "0.25.0", clientName: "metis-test" },
+	});
+	await harness.nextFrame((f) => f.type === "host.ready");
+
+	harness.send({ v: PROTOCOL_MAJOR, lane: "control", id: "rel-st", type: "session.reload", payload: { params: {} } });
+	const staleCleared = await harness.nextFrame((f) => f.type === "status" && f.payload.key === "stale-ext" && f.payload.text === null);
+	const reloadedStatus = await harness.nextFrame((f) => f.type === "status" && f.payload.key === "context-prune" && f.payload.text?.includes("(reloaded)"));
+	const relResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "rel-st");
+	assert.equal(staleCleared.payload.text, null);
+	assert.ok(reloadedStatus.payload.text.includes("(reloaded)"));
+	assert.equal(relResp.payload.ok, true);
+
+	harness.send({
+		v: PROTOCOL_MAJOR,
+		lane: "control",
+		id: "sw-st",
+		type: "session.switch",
+		payload: { params: { sessionPath: "/tmp/sess-2.jsonl" } },
+	});
+	const replaced = await harness.nextFrame((f) => f.type === "session.replaced" && f.payload.reason === "session.switch");
+	const replayedStatus = await harness.nextFrame((f) => f.type === "status" && f.payload.key === "context-prune" && f.payload.text?.includes("(sess-2)"));
+	const swResp = await harness.nextFrame((f) => f.type === "response" && f.payload.requestId === "sw-st");
+	assert.equal(replaced.payload.snapshot.sessionId, "sess-2");
+	assert.ok(replayedStatus.payload.text.includes("(sess-2)"));
+	assert.equal(swResp.payload.ok, true);
+});

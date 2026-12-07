@@ -151,7 +151,7 @@ export interface PiAgentSessionLike {
 	getUserMessagesForForking?(): Array<{ entryId: string; text: string }>;
 	getSessionStats?(): unknown;
 	getContextUsage?(): { tokens?: number; contextWindow?: number; percent?: number } | undefined;
-	reload?(): Promise<void>;
+	reload?(options?: { beforeSessionStart?: () => Promise<void> | void }): Promise<void>;
 }
 
 export interface PiModelLike {
@@ -1344,6 +1344,14 @@ export function adaptRuntimeToAdapter(
 			setToolsExpanded: (expanded) => extRender.setToolsExpanded(expanded),
 		});
 	}
+	const reloadSession = async (target: PiAgentSessionLike) => {
+		const gen = options.uiController?.markTransitionStart();
+		await target.reload?.({
+			beforeSessionStart: () => {
+				if (gen !== undefined) options.uiController?.clearTrackedUiBefore(gen);
+			},
+		});
+	};
 	const ensureBound = async (
 		target: PiAgentSessionLike,
 		uiContext: unknown,
@@ -2136,7 +2144,7 @@ export function adaptRuntimeToAdapter(
 					if (remember) {
 						options.persistProjectTrust?.(cwd, trusted);
 					}
-					await session.reload?.();
+					await reloadSession(session);
 					invalidateSlashCommandCache();
 					const currentTrusted = Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? trusted);
 					return { cwd, trusted: currentTrusted };
@@ -2146,7 +2154,7 @@ export function adaptRuntimeToAdapter(
 					lastScopedSnapshot = undefined;
 					invalidateSlashCommandCache();
 					try {
-						await session.reload();
+						await reloadSession(session);
 					} finally {
 						invalidateSlashCommandCache();
 					}

@@ -315,13 +315,14 @@ test("shutdown cancels TUI maintenance before its deferred source read", async t
 });
 
 test("queued TUI details retain reclaim metrics without notices; RPC keeps notifications", async t => {
-  for (const mode of ["tui", "rpc"]) await t.test(mode, async t => {
+  for (const mode of ["tui", "native-ui", "rpc"]) await t.test(mode, async t => {
     const f = await fixture(t, { mode, showPruneStatusLine: true });
     assert.match(f.statuses.get("context-prune"), /\nNo pending turns$/);
     f.add("semantic source ".repeat(2000), "unknown-command", "already-pruned");
     await f.finish();
     assert.equal(f.notices.length, mode === "tui" ? 1 : 0, "only TUI gains a confirmed automatic action notice");
     if (mode === "tui") assert.match(f.notices[0][0], /pruner: pruned 1 tool batch/);
+    if (mode === "native-ui") assert.match(f.statuses.get("context-prune"), /\npruned 1 tool batch$/);
     const messages = f.sm.buildSessionProjection().messages;
     await f.emit("context", { messages });
     const summary = f.statuses.get("context-prune").split("\n")[0];
@@ -334,7 +335,7 @@ test("queued TUI details retain reclaim metrics without notices; RPC keeps notif
     const status = f.statuses.get("context-prune");
     assert.equal(status.split("\n")[0], summary, "queue updates must not replace reclaim or usage");
     assert.match(status, /\n7 turns queued — will evaluate packing and summary budget on agent's next text checkpoint$/);
-    assert.equal(f.notices.some(([message]) => /turns? queued/.test(message)), mode !== "tui");
+    assert.equal(f.notices.some(([message]) => /turns? queued/.test(message)), mode === "rpc");
     await f.emit("agent_end");
     assert.equal(f.statuses.get("context-prune"), status, "agent_end must not discard the latest detail");
     for (const trigger of ["on-demand", "agent-message"]) {

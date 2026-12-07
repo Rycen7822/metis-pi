@@ -793,9 +793,11 @@ export class NativeHostServer {
 	}
 
 	async replaceSession(session: HeadlessSessionAdapter, reason: string): Promise<void> {
+		const transitionGen = this.uiController.markTransitionStart();
 		const previousSessionId = this.session?.sessionManager.getSessionId();
 		await this.bindSession(session);
 		this.emitSessionReplaced(reason, previousSessionId);
+		this.uiController.replayTrackedUiSince(transitionGen);
 	}
 
 	notifyViewInvalidated(reason: InvalidationReason): void {
@@ -1196,6 +1198,7 @@ export class NativeHostServer {
 			case "session.navigate_tree":
 			case "session.reload": {
 				await this.runSerializedSwitch(async () => {
+					const transitionGen = this.uiController.markTransitionStart();
 					const previousSessionId = session.sessionManager.getSessionId();
 					this.uiController.cancelAllPending(`session_transition:${env.type}`);
 					await this.bridges.onSessionTransition(`session_transition:${env.type}`);
@@ -1211,6 +1214,7 @@ export class NativeHostServer {
 						if (env.type !== "session.reload" && (currentSessionId !== previousSessionId || explicitlyReplaced)) {
 							await this.bindSession(session);
 							this.emitSessionReplaced(env.type, previousSessionId);
+							this.uiController.replayTrackedUiSince(transitionGen);
 						} else if (env.type === "session.reload" || env.type === "session.navigate_tree") {
 							this.notifyViewInvalidated(env.type === "session.reload" ? "reload" : "branch_switch");
 						}

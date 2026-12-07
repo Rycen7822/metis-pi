@@ -326,12 +326,6 @@ pub fn handle_control_response(app: &mut AppState, response: ResponsePayload) ->
         }
         PendingControlOp::SessionReload => {
             app.keybindings.reload();
-            app.store.statuses.clear();
-            app.store.widgets_above.clear();
-            app.store.widgets_below.clear();
-            app.store.condense_progress.active = false;
-            app.store.transient_banner = None;
-            app.store.sync_footer_statuses();
             if bool_field(&result, &["cancelled"]) != Some(true) {
                 app.store.push_notification(NotifyLevel::Info, "Session reloaded");
             }

@@ -3128,6 +3128,9 @@ var NativeUiController = class {
   workingMessage;
   hiddenThinkingLabel;
   toolsExpanded = false;
+  uiGeneration = 0;
+  trackedStatuses = /* @__PURE__ */ new Map();
+  trackedWidgets = /* @__PURE__ */ new Map();
   extensionAdapter;
   context;
   constructor(bridge) {
@@ -3189,6 +3192,39 @@ var NativeUiController = class {
       enumerable: true,
       writable: false
     });
+  }
+  markTransitionStart() {
+    return ++this.uiGeneration;
+  }
+  clearTrackedUiBefore(gen) {
+    const connected = this.bridge.isConnected();
+    for (const [key, entry] of this.trackedStatuses) {
+      if (entry.gen >= gen) continue;
+      this.trackedStatuses.delete(key);
+      if (connected) this.bridge.sendStatus(key, null);
+    }
+    for (const [key, entry] of this.trackedWidgets) {
+      if (entry.gen >= gen) continue;
+      this.trackedWidgets.delete(key);
+      if (connected) this.bridge.sendWidget(key, null, entry.placement);
+    }
+  }
+  replayTrackedUiSince(gen) {
+    const connected = this.bridge.isConnected();
+    for (const [key, entry] of this.trackedStatuses) {
+      if (entry.gen < gen) {
+        this.trackedStatuses.delete(key);
+      } else if (connected) {
+        this.bridge.sendStatus(key, entry.text);
+      }
+    }
+    for (const [key, entry] of this.trackedWidgets) {
+      if (entry.gen < gen) {
+        this.trackedWidgets.delete(key);
+      } else if (connected) {
+        this.bridge.sendWidget(key, entry.lines, entry.placement);
+      }
+    }
   }
   setWorkingState(visible, message, hiddenThinkingLabel) {
     this.workingVisible = visible;
@@ -3346,6 +3382,10 @@ var NativeUiController = class {
         this.bridge.sendNotify(type, message);
       },
       setStatus: (key, text) => {
+        if (!key.startsWith("metis:") && key !== "codex-summary") {
+          if (text === void 0) this.trackedStatuses.delete(key);
+          else this.trackedStatuses.set(key, { text, gen: this.uiGeneration });
+        }
         this.bridge.sendStatus(key, text ?? null);
       },
       setWorkingMessage: (message) => {
@@ -3375,9 +3415,12 @@ var NativeUiController = class {
           );
         }
         if (content === void 0 && this.extensionAdapter) {
+          this.trackedWidgets.delete(key);
           this.extensionAdapter.setComponentWidget(key, void 0, placement);
           return;
         }
+        if (!content || content.length === 0) this.trackedWidgets.delete(key);
+        else this.trackedWidgets.set(key, { lines: content, placement, gen: this.uiGeneration });
         this.bridge.sendWidget(key, content ?? null, placement);
       },
       setFooter: () => {
@@ -3933,9 +3976,11 @@ var NativeHostServer = class {
     });
   }
   async replaceSession(session, reason) {
+    const transitionGen = this.uiController.markTransitionStart();
     const previousSessionId = this.session?.sessionManager.getSessionId();
     await this.bindSession(session);
     this.emitSessionReplaced(reason, previousSessionId);
+    this.uiController.replayTrackedUiSince(transitionGen);
   }
   notifyViewInvalidated(reason) {
     if (!this.historyView || this.disposed) return;
@@ -4293,6 +4338,7 @@ var NativeHostServer = class {
       case "session.navigate_tree":
       case "session.reload": {
         await this.runSerializedSwitch(async () => {
+          const transitionGen = this.uiController.markTransitionStart();
           const previousSessionId = session.sessionManager.getSessionId();
           this.uiController.cancelAllPending(`session_transition:${env.type}`);
           await this.bridges.onSessionTransition(`session_transition:${env.type}`);
@@ -4308,6 +4354,7 @@ var NativeHostServer = class {
             if (env.type !== "session.reload" && (currentSessionId !== previousSessionId || explicitlyReplaced)) {
               await this.bindSession(session);
               this.emitSessionReplaced(env.type, previousSessionId);
+              this.uiController.replayTrackedUiSince(transitionGen);
             } else if (env.type === "session.reload" || env.type === "session.navigate_tree") {
               this.notifyViewInvalidated(env.type === "session.reload" ? "reload" : "branch_switch");
             }
@@ -6222,6 +6269,14 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
       setToolsExpanded: (expanded) => extRender.setToolsExpanded(expanded)
     });
   }
+  const reloadSession = async (target) => {
+    const gen = options.uiController?.markTransitionStart();
+    await target.reload?.({
+      beforeSessionStart: () => {
+        if (gen !== void 0) options.uiController?.clearTrackedUiBefore(gen);
+      }
+    });
+  };
   const ensureBound = async (target, uiContext, mode, uiCapabilities) => {
     if (boundSessions.has(target)) return;
     boundSessions.add(target);
@@ -6937,7 +6992,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           if (remember) {
             options.persistProjectTrust?.(cwd, trusted);
           }
-          await session.reload?.();
+          await reloadSession(session);
           invalidateSlashCommandCache();
           const currentTrusted = Boolean(runtime.services.settingsManager.isProjectTrusted?.() ?? trusted);
           return { cwd, trusted: currentTrusted };
@@ -6947,7 +7002,7 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
           lastScopedSnapshot = void 0;
           invalidateSlashCommandCache();
           try {
-            await session.reload();
+            await reloadSession(session);
           } finally {
             invalidateSlashCommandCache();
           }

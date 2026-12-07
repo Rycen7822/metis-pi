@@ -128,6 +128,9 @@ export class NativeUiController {
 	private workingMessage: string | undefined;
 	private hiddenThinkingLabel: string | undefined;
 	private toolsExpanded = false;
+	private uiGeneration = 0;
+	private readonly trackedStatuses = new Map<string, { text: string; gen: number }>();
+	private readonly trackedWidgets = new Map<string, { lines: string[]; placement: WidgetPlacement; gen: number }>();
 	private extensionAdapter: NativeUiExtensionAdapter | undefined;
 	readonly context: NativeExtensionUIContext;
 
@@ -198,6 +201,42 @@ export class NativeUiController {
 			enumerable: true,
 			writable: false,
 		});
+	}
+
+	markTransitionStart(): number {
+		return ++this.uiGeneration;
+	}
+
+	clearTrackedUiBefore(gen: number): void {
+		const connected = this.bridge.isConnected();
+		for (const [key, entry] of this.trackedStatuses) {
+			if (entry.gen >= gen) continue;
+			this.trackedStatuses.delete(key);
+			if (connected) this.bridge.sendStatus(key, null);
+		}
+		for (const [key, entry] of this.trackedWidgets) {
+			if (entry.gen >= gen) continue;
+			this.trackedWidgets.delete(key);
+			if (connected) this.bridge.sendWidget(key, null, entry.placement);
+		}
+	}
+
+	replayTrackedUiSince(gen: number): void {
+		const connected = this.bridge.isConnected();
+		for (const [key, entry] of this.trackedStatuses) {
+			if (entry.gen < gen) {
+				this.trackedStatuses.delete(key);
+			} else if (connected) {
+				this.bridge.sendStatus(key, entry.text);
+			}
+		}
+		for (const [key, entry] of this.trackedWidgets) {
+			if (entry.gen < gen) {
+				this.trackedWidgets.delete(key);
+			} else if (connected) {
+				this.bridge.sendWidget(key, entry.lines, entry.placement);
+			}
+		}
 	}
 
 	setWorkingState(visible: boolean, message?: string, hiddenThinkingLabel?: string): void {
@@ -363,6 +402,10 @@ export class NativeUiController {
 				this.bridge.sendNotify(type, message);
 			},
 			setStatus: (key, text) => {
+				if (!key.startsWith("metis:") && key !== "codex-summary") {
+					if (text === undefined) this.trackedStatuses.delete(key);
+					else this.trackedStatuses.set(key, { text, gen: this.uiGeneration });
+				}
 				this.bridge.sendStatus(key, text ?? null);
 			},
 			setWorkingMessage: (message) => {
@@ -392,9 +435,12 @@ export class NativeUiController {
 					);
 				}
 				if (content === undefined && this.extensionAdapter) {
+					this.trackedWidgets.delete(key);
 					this.extensionAdapter.setComponentWidget(key, undefined, placement);
 					return;
 				}
+				if (!content || content.length === 0) this.trackedWidgets.delete(key);
+				else this.trackedWidgets.set(key, { lines: content, placement, gen: this.uiGeneration });
 				this.bridge.sendWidget(key, content ?? null, placement);
 			},
 			setFooter: () => {

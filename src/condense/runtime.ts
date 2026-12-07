@@ -424,7 +424,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     ].filter(Boolean);
     if (!parts.length) return;
     if (ctx.mode === "native-ui") {
-      if (actions.spilledCalls || actions.chains) updatePruneStatus(ctx, parts.join("; "));
+      updatePruneStatus(ctx, parts.join("; "));
       return;
     }
     safeNotify(ctx, `pruner: ${parts.join("; ")}`, "info");
@@ -2003,7 +2003,14 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     if (version !== lifecycle) return;
     currentConfig.value = config;
     pricing.start(ctx.modelRegistry.getAll());
-    await finishSessionRecovery(ctx, version, { resetFallback: true, showBootAfter: true });
+    try {
+      await finishSessionRecovery(ctx, version, { resetFallback: true, showBootAfter: true });
+    } catch (error) {
+      if (version === lifecycle && !isStaleContextError(error)) {
+        updatePruneStatus(ctx, `Recovery failed — ${errorMessage(error)}`);
+      }
+      throw error;
+    }
   };
   const startSessionDeferred = async (ctx: ExtensionContext) => {
     const version = resetForStart(ctx, true);
@@ -2023,7 +2030,12 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       finishSessionRecovery(ctx, version, { resetFallback: true, showBootAfter: false }),
       version,
     ).catch(error => {
-      if (version === lifecycle) console.error("pi-condense: background recovery failed", error);
+      if (version === lifecycle) {
+        console.error("pi-condense: background recovery failed", error);
+        if (!isStaleContextError(error)) {
+          updatePruneStatus(ctx, `Recovery failed — ${errorMessage(error)}`);
+        }
+      }
     });
   };
   const restoreTree = async (ctx: ExtensionContext) => {
