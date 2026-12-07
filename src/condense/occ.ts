@@ -17,6 +17,7 @@ import { captureBatch, captureUnindexedBatchesFromSession, projectBranchMessages
 import { projectionCalls, type ToolCallIndexer } from "./indexer.ts";
 import { occKey } from "./occurrence-key.ts";
 import { ARGUMENT_HISTORY } from "./argument-history.ts";
+import { createJsonSizeMeasurer } from "./json-size.ts";
 import { isDerived, retainSources, type Obligation } from "./occ-protection.ts";
 import type { ContextPruneConfig } from "./types.ts";
 import { fitHandoff } from "../context-compaction/handoff.ts";
@@ -88,6 +89,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
     try { ctx.ui.setStatus("metis-occ", config.value.showOccStatusLine && status ? `OCC: ${status}` : undefined); }
     catch { /* UI teardown must not affect compaction or goal continuation. */ }
   };
+  const jsonSizes = createJsonSizeMeasurer();
   const persist = () => pi.appendEntry(STATE, { ...state });
   const projection = (ctx: ExtensionContext) => ctx.sessionManager.buildSessionProjection({ entries: "message-sources" });
   const visible = (ctx: ExtensionContext, messages = projection(ctx).messages) =>
@@ -103,8 +105,17 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       entries.map(e => [e.sourceEntry.id, e.messages]), [...customEntries(ctx.sessionManager, "goal")].at(-1),
     ]);
   };
-  const chars = async (ctx: ExtensionContext) => JSON.stringify((await visible(ctx)).messages).length;
-  const estimatedTokens = (messages: any[]) => messages.reduce((sum, message) => sum + estimateTokens(message), 0);
+  const chars = async (ctx: ExtensionContext) => jsonSizes.measure((await visible(ctx)).messages);
+  const estimatedTokens = (messages: any[]) => {
+    let sum = 0;
+    const seen = new Map<unknown, number>();
+    for (const message of messages) {
+      let cached = seen.get(message);
+      if (cached === undefined) { cached = estimateTokens(message); seen.set(message, cached); }
+      sum += cached;
+    }
+    return sum;
+  };
   const summaryLimit = (modelMaxTokens: number) => Math.min(
     modelMaxTokens > 0 ? modelMaxTokens : Infinity,
     config.value.compactionSummaryMaxTokens > 0 ? config.value.compactionSummaryMaxTokens : Infinity);
@@ -130,7 +141,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
   const rewrite = async (ctx: ExtensionContext, messages?: unknown[]) => {
     if (!enabled()) return;
     const version = lifecycle;
-    const size = messages ? JSON.stringify(messages).length : await chars(ctx);
+    const size = messages ? jsonSizes.measure(messages) : await chars(ctx);
     if (version !== lifecycle || !enabled()) return;
     ready = false;
     state.phase = "hold";
@@ -150,8 +161,6 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
   async function decide(ctx: ExtensionContext): Promise<boolean> {
     if (!enabled()) return false;
     const version = lifecycle;
-    const size = await chars(ctx);
-    if (version !== lifecycle || !enabled()) return false;
     state.request = externalRequest(ctx);
     const usage = ctx.getContextUsage();
     const tokens = boundaryTokens ?? usage?.tokens;
@@ -166,7 +175,10 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
     }
     if (capacityWaiting) { ready = false; return true; }
     if (state.phase === "hold") {
-      if (state.work - state.atWork < HOLD_WORK || size - state.atChars < Math.max(5000, state.atChars * 0.15)) return true;
+      if (state.work - state.atWork < HOLD_WORK) return true;
+      const size = await chars(ctx);
+      if (version !== lifecycle || !enabled()) return false;
+      if (size - state.atChars < Math.max(5000, state.atChars * 0.15)) return true;
       state.phase = "normal";
     }
     // Soft handoff stops new rewrites, not goal continuation. Pi still takes
@@ -324,7 +336,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
         });
       }
       const protection = JSON.stringify(protectedSources);
-      const before = JSON.stringify(request.messages).length;
+      const before = jsonSizes.measure(request.messages);
       // Protect old summaries verbatim; never ask the model to summarize a summary again.
       const modelMessages = request.messages.filter((m) => !isDerived(m));
       const summaryOutput = summaryLimit(selectedModel.maxTokens);
@@ -360,7 +372,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
       if (running) {
         const saved = (before - upperAfter) / 4;
         const summaryCost = before / 4 * COST_RATIO.input + summaryOutput * COST_RATIO.output;
-        const coldPrefixCost = (upperAfter + JSON.stringify(kept).length) / 4 * (COST_RATIO.input - COST_RATIO.cacheRead);
+        const coldPrefixCost = (upperAfter + jsonSizes.measure(kept)) / 4 * (COST_RATIO.input - COST_RATIO.cacheRead);
         const growth = Math.max(0, ...(state.recentGrowth ?? []).filter(n => Number.isFinite(n) && n > 0));
         const limit = selectedModel.contextWindow - p.settings.reserveTokens;
         const reusableRequests = growth > 0 ? Math.max(0, Math.floor((limit - currentTokens) / growth)) : 0;
@@ -461,6 +473,7 @@ export function registerOcc(pi: ExtensionAPI, indexer: ToolCallIndexer, config: 
   }
 
   function restore(ctx: ExtensionContext) {
+    jsonSizes.clear();
     outputLimiter?.release(); outputLimiter = undefined;
     lifecycle++;
     const sm = ctx.sessionManager as ExtensionContext["sessionManager"] & { hasCustomType?(t: string): boolean };

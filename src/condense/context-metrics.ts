@@ -35,11 +35,9 @@ function messageFact(message: any): MetricFact {
   };
 }
 
-function metricsFromFacts(facts: MetricFact[], frontier: PruneFrontier | null,
-  isSummarized: (key: string) => boolean, protection: ProtectionConfig): ContextMetricsSnapshot {
-  let total = 0, segment = 0, largest = 0, thinking = 0, gap = 0;
+function findFrontierBoundary(facts: MetricFact[], frontier: PruneFrontier | null) {
   let boundary = -1, boundaryEnd = facts.length, turn = 0;
-  const paths = new Map<string, string | undefined>(), excluded = new Set<string>();
+  const excluded = new Set<string>();
   if (frontier) for (let i = 0; i < facts.length; i++) {
     if (!facts[i].assistant || turn++ !== frontier.lastAttemptedTurnIndex) continue;
     const call = facts[i].calls.findIndex(call => call.id === frontier.lastAttemptedToolCallId);
@@ -50,6 +48,15 @@ function metricsFromFacts(facts: MetricFact[], frontier: PruneFrontier | null,
     }
     break; // An unmatched frontier keeps the full gap.
   }
+  return { boundary, boundaryEnd, excluded };
+}
+
+function metricsFromFacts(facts: MetricFact[], frontier: PruneFrontier | null,
+  isSummarized: (key: string) => boolean, protection: ProtectionConfig,
+  precomputed = findFrontierBoundary(facts, frontier)): ContextMetricsSnapshot {
+  let total = 0, segment = 0, largest = 0, thinking = 0, gap = 0;
+  const { boundary, boundaryEnd, excluded } = precomputed;
+  const paths = new Map<string, string | undefined>();
   for (let i = 0; i < facts.length; i++) {
     const fact = facts[i];
     if (fact.boundary) { largest = Math.max(largest, segment); segment = thinking = 0; }
@@ -95,8 +102,14 @@ export class ContextMetricsReader {
         await setImmediate(undefined, { signal }); assertCurrent(); slice = performance.now();
       }
     }
-    const indexed = await summarized(facts.flatMap(fact => fact.result ? [fact.result.key] : []));
+    const boundaryInfo = findFrontierBoundary(facts, frontier);
+    const keys: string[] = [];
+    for (let i = boundaryInfo.boundary + 1; i < facts.length; i++) {
+      const result = facts[i]!.result;
+      if (result && !(i < boundaryInfo.boundaryEnd && boundaryInfo.excluded.has(result.id))) keys.push(result.key);
+    }
+    const indexed = keys.length > 0 ? await summarized(keys) : new Set<string>();
     assertCurrent();
-    return metricsFromFacts(facts, frontier, key => indexed.has(key), protection);
+    return metricsFromFacts(facts, frontier, key => indexed.has(key), protection, boundaryInfo);
   }
 }

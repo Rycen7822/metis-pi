@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -115,7 +115,7 @@ unsafe extern "system" {
 }
 
 static NAPI: OnceLock<NapiApi> = OnceLock::new();
-static BPE: OnceLock<Mutex<BpeService>> = OnceLock::new();
+static BPE: OnceLock<BpeService> = OnceLock::new();
 
 thread_local! {
     static BASH_PARSER: RefCell<Option<BashParser>> = const { RefCell::new(None) };
@@ -176,8 +176,8 @@ fn api() -> &'static NapiApi {
     NAPI.get().expect("napi initialized")
 }
 
-fn bpe_service() -> &'static Mutex<BpeService> {
-    BPE.get_or_init(|| Mutex::new(BpeService::new()))
+fn bpe_service() -> &'static BpeService {
+    BPE.get_or_init(BpeService::new)
 }
 
 unsafe fn throw(env: napi_env, msg: &str) -> napi_value {
@@ -323,8 +323,10 @@ unsafe extern "C" fn fn_count_tokens_json(env: napi_env, info: napi_callback_inf
         Ok(r) => r,
         Err(e) => return unsafe { throw(env, &e.to_string()) },
     };
-    let mut svc = bpe_service().lock().unwrap_or_else(|e| e.into_inner());
-    match svc.token_count(req).and_then(|r| Ok(serde_json::to_string(&r)?)) {
+    match bpe_service()
+        .token_count(req)
+        .and_then(|r| Ok(serde_json::to_string(&r)?))
+    {
         Ok(json) => unsafe { js_str(env, &json) },
         Err(e) => unsafe { throw(env, &e.to_string()) },
     }
@@ -341,8 +343,7 @@ unsafe extern "C" fn fn_compare_tokens_json(env: napi_env, info: napi_callback_i
         Ok(r) => r,
         Err(e) => return unsafe { throw(env, &e.to_string()) },
     };
-    let mut svc = bpe_service().lock().unwrap_or_else(|e| e.into_inner());
-    match svc
+    match bpe_service()
         .token_compare(req)
         .and_then(|r| Ok(serde_json::to_string(&r)?))
     {

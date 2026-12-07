@@ -3,11 +3,11 @@
   "target": "x86_64-pc-windows-msvc",
   "source": {
     "root": "native",
-    "baseRevision": "17e84e873e7208a32f793570310ec4a165bff3f0",
-    "baseRef": "semantic-cpu-linux-x64-20261204.2-218-g17e84e87",
+    "baseRevision": "1d0c45e4f4f6c5065a5646d65f4b5a603dfb03c4",
+    "baseRef": "semantic-cpu-linux-x64-20261204.2-220-g1d0c45e4",
     "modified": true,
     "verification": "Requires a source checkout; installed packages contain helper bytes only.",
-    "sha256": "ed9d972a7ae2c2137bfb0fd28f05bb1b3b4f0995deb6b2190198ae197669d82f",
+    "sha256": "56e5b2ddb4e7eefac27306f036074822707624f1b873bd5a60ccc43597b36b5f",
     "inputs": [
       {
         "path": "native/tools/Cargo.lock",
@@ -139,7 +139,7 @@
       },
       {
         "path": "native/services/crates/metis-helper/src/bpe.rs",
-        "sha256": "82a63553efd0a30fce7c41f7db8bfa6739cf958afb94390b139677253d27ffb6"
+        "sha256": "623ecc538e716175fb729f0d832e212f73c2a95f66a99fbb0fa3f614728d6045"
       },
       {
         "path": "native/services/crates/metis-helper/src/condense.rs",
@@ -147,15 +147,15 @@
       },
       {
         "path": "native/services/crates/metis-helper/src/condense_blob.rs",
-        "sha256": "4b0aa5f547d07b3e8be46627fcfb4aeebf6b77e3ba0bf011d9d84a4244e395b6"
+        "sha256": "7641bb78ce8885af3d6d76366344bc6dcd0fa07fdeed935abdc423dbe491a74c"
       },
       {
         "path": "native/services/crates/metis-helper/src/condense_engine.rs",
-        "sha256": "b4b8204d18bf7ec678918ded2c448a3ca835aa3f09575d2a99e513788cedb0c0"
+        "sha256": "9f266481299dd6b748d637e4dbdd5e5fb0cb17e118ca2d2c0ca47e8ef760a852"
       },
       {
         "path": "native/services/crates/metis-helper/src/condense_index.rs",
-        "sha256": "50999a3b233af59aa1ec375c0fbe4b5d54ff5475de47cefaf610808ead7526da"
+        "sha256": "74795aba73c44edb74bf0ed83b9c18d249b4f883138ad48c13aac6e6487aa2bb"
       },
       {
         "path": "native/services/crates/metis-helper/src/condense_legacy.rs",
@@ -183,7 +183,7 @@
       },
       {
         "path": "native/services/crates/metis-helper/src/main.rs",
-        "sha256": "68195c6db98e0f4e3ccf7adf7ff0b36191901c648676d09f553a2d150a773153"
+        "sha256": "f45a316a642625bd0f4779dd2918411975a556b14affdc99a2cc6b79fe5bf7fa"
       },
       {
         "path": "native/services/crates/metis-helper/src/mtsx_reader.rs",
@@ -191,7 +191,7 @@
       },
       {
         "path": "native/services/crates/metis-helper/src/napi_addon.rs",
-        "sha256": "9631180c6d329c76cf4b5fab8e0b8f48f9261802ee600f4b1444a0be5346dd5e"
+        "sha256": "cc703be51a19ed73166afab36907058b2d7513078ff3d817e1c5c83546c4fccd"
       },
       {
         "path": "native/services/crates/metis-helper/src/result_hash.rs",
@@ -199,7 +199,7 @@
       },
       {
         "path": "native/services/crates/metis-helper/src/write_diff.rs",
-        "sha256": "a0f30b4d2ff93a509bb7d7c85807aa94c1cf93d21eef65280cb4bc1f31481cc7"
+        "sha256": "17bd656a0853e1fa9a4e69b00f0696eb3c670dc5fb3b22ee54a2191f1e56bf93"
       }
     ]
   },
@@ -245,7 +245,7 @@
   "assets": [
     {
       "path": "assets/native-tools/exec/win32-x64/metis_exec_bridge.exe",
-      "sha256": "0ffbe848b33d6bab5acefa5b2958f6cfe5a946b098d8d2fcc12712dc0b33377a",
+      "sha256": "8aabf76b0ea340d22ab23826600f64e382a660913c8960c090cac8f1dc5a66c2",
       "bytes": 1333760,
       "abi": {
         "machine": "x86-64",
@@ -263,8 +263,8 @@
     },
     {
       "path": "assets/native-tools/helper/win32-x64/metis_serve_ipc.exe",
-      "sha256": "b361be4fe820faa245061083f9f46fb640726e15d7c1aef9e9ddc736f5bfcac3",
-      "bytes": 4220416,
+      "sha256": "76149f818e2809c055be4940474c704edf653817a20d82aff83a97e2854623d4",
+      "bytes": 4176896,
       "abi": {
         "machine": "x86-64",
         "crt": "static",
@@ -278,8 +278,8 @@
     },
     {
       "path": "assets/native-tools/helper/win32-x64/metis_condense.exe",
-      "sha256": "6ad9d67ae814b19b8fede0b8608ce67d673634b216d9e87d30431a4b65ee7359",
-      "bytes": 944128,
+      "sha256": "4b64d892d74bcccaa6f19c41558383104de44a2e28893af9322731c194042fab",
+      "bytes": 1019904,
       "abi": {
         "machine": "x86-64",
         "crt": "static",

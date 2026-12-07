@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -16,8 +17,9 @@ use crate::condense_legacy::AliasSources;
 use crate::mtsx_reader;
 
 use crate::condense_engine::{
-    ParsedDedupAlias, RecordMetadata, SummaryBodySnapshot, SummaryToolCallRef, format_occ_key,
-    index_data, parse_dedup_alias, parse_index_entry, parse_record, parse_summary_entry,
+    ParsedDedupAlias, RecordMetadata, StringInterner, SummaryBodySnapshot, SummaryToolCallRef,
+    format_occ_key, index_data, parse_dedup_alias_bytes, parse_index_entry, parse_record,
+    parse_summary_entry_bytes,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -443,7 +445,7 @@ struct ChainRange {
 }
 
 struct IndexedChain {
-    payload: Box<RawValue>,
+    entry_id: Arc<str>,
     ranges: Vec<ChainRange>,
     shared: bool,
 }
@@ -498,11 +500,23 @@ impl IndexedChain {
         Ok(Some((
             block,
             Self {
-                payload: payload.to_owned(),
+                entry_id: Arc::from(id),
                 ranges,
                 shared,
             },
         )))
+    }
+
+    fn extract_payload(id: &str, row: &[u8]) -> Result<Box<RawValue>> {
+        #[derive(Deserialize)]
+        struct Envelope<'a> {
+            id: &'a str,
+            #[serde(borrow)]
+            data: Option<&'a RawValue>,
+        }
+        let entry: Envelope<'_> = serde_json::from_slice(row)?;
+        ensure!(entry.id == id, "archive entry changed");
+        Ok(entry.data.context("chain payload missing")?.to_owned())
     }
 
     fn starts(&self) -> impl Iterator<Item = f64> + '_ {
@@ -553,23 +567,30 @@ struct Record {
     legacy_body: Option<Box<RawValue>>,
 }
 
+const LAYOUT_CHECKPOINT_STRIDE: usize = 256;
+const MAX_CHAIN_CACHE_BYTES: usize = 2 * 1024 * 1024;
+
 struct DirectoryLayout {
     ends: Vec<usize>,
+    checkpoints: Vec<Sha256>,
+    dirty_from: usize,
     version: String,
 }
 
 struct Directory {
-    records: IndexMap<String, Record>,
+    records: IndexMap<Arc<str>, Record>,
     layout: Option<DirectoryLayout>,
-    by_id: FxHashMap<String, Vec<usize>>,
-    by_hash: FxHashMap<String, String>,
-    aliases: FxHashMap<String, String>,
-    refs: FxHashMap<String, String>,
+    by_id: FxHashMap<Arc<str>, Vec<usize>>,
+    by_parent: FxHashMap<Arc<str>, Vec<usize>>,
+    by_hash: FxHashMap<String, Arc<str>>,
+    aliases: FxHashMap<Arc<str>, Arc<str>>,
+    refs: FxHashMap<Arc<str>, Arc<str>>,
     next_ref: u64,
     summaries: Vec<SummaryBodySnapshot>,
-    summary_ids: FxHashMap<String, Vec<usize>>,
+    summary_ids: FxHashMap<Arc<str>, Vec<usize>>,
     chains: IndexMap<String, IndexedChain>,
     legacy: Vec<ParsedDedupAlias>,
+    interner: StringInterner,
 }
 
 impl Default for Directory {
@@ -578,6 +599,7 @@ impl Default for Directory {
             records: IndexMap::new(),
             layout: None,
             by_id: FxHashMap::default(),
+            by_parent: FxHashMap::default(),
             by_hash: FxHashMap::default(),
             aliases: FxHashMap::default(),
             refs: FxHashMap::default(),
@@ -586,25 +608,54 @@ impl Default for Directory {
             summary_ids: FxHashMap::default(),
             chains: IndexMap::new(),
             legacy: Vec::new(),
+            interner: StringInterner::default(),
         }
     }
 }
 
 impl Directory {
-    fn add_record(&mut self, mut record: Record) {
-        self.layout = None;
-        let key = &record.meta.key;
-        if !self.records.contains_key(key) {
-            self.by_id
-                .entry(record.meta.tool_call_id.clone())
-                .or_default()
-                .push(self.records.len());
+    fn mark_layout_dirty(&mut self, index: usize) {
+        if let Some(layout) = &mut self.layout {
+            layout.dirty_from = layout.dirty_from.min(index);
         }
-        if self.summary_ids.contains_key(key) && record.meta.archive_only == Some(true) {
+    }
+
+    fn add_record(&mut self, mut record: Record) {
+        let key = Arc::clone(&record.meta.key);
+        let existing_idx = self.records.get_index_of(key.as_ref());
+        let idx = existing_idx.unwrap_or(self.records.len());
+        self.mark_layout_dirty(idx);
+        if existing_idx.is_none() {
+            self.by_id
+                .entry(Arc::clone(&record.meta.tool_call_id))
+                .or_default()
+                .push(idx);
+            if let Some(parent) = &record.meta.parent_tool_call_id {
+                self.by_parent
+                    .entry(Arc::clone(parent))
+                    .or_default()
+                    .push(idx);
+            }
+        } else if let Some((_, old)) = self.records.get_index(idx)
+            && old.meta.parent_tool_call_id != record.meta.parent_tool_call_id
+        {
+            if let Some(old_parent) = &old.meta.parent_tool_call_id
+                && let Some(list) = self.by_parent.get_mut(old_parent.as_ref())
+            {
+                list.retain(|&i| i != idx);
+            }
+            if let Some(new_parent) = &record.meta.parent_tool_call_id {
+                let list = self.by_parent.entry(Arc::clone(new_parent)).or_default();
+                if let Err(pos) = list.binary_search(&idx) {
+                    list.insert(pos, idx);
+                }
+            }
+        }
+        if self.summary_ids.contains_key(key.as_ref()) && record.meta.archive_only == Some(true) {
             record.activated = true;
         }
         self.remember_original(&record);
-        self.records.insert(key.clone(), record);
+        self.records.insert(key, record);
     }
 
     fn remember_original(&mut self, record: &Record) {
@@ -613,7 +664,7 @@ impl Directory {
         {
             self.by_hash
                 .entry(hash.clone())
-                .or_insert_with(|| record.meta.key.clone());
+                .or_insert_with(|| Arc::clone(&record.meta.key));
         }
     }
 
@@ -622,7 +673,7 @@ impl Directory {
             if item.short_id.is_empty() || item.tool_call_id.is_empty() {
                 continue;
             }
-            let key = format_occ_key(&item.tool_call_id, item.result_timestamp);
+            let key_str = format_occ_key(&item.tool_call_id, item.result_timestamp);
             if let Some(n) = item
                 .short_id
                 .strip_prefix('t')
@@ -630,10 +681,17 @@ impl Directory {
             {
                 self.next_ref = self.next_ref.max(n.saturating_add(1));
             }
-            if item.short_id != key {
-                self.layout = None;
-                self.aliases.insert(item.short_id.clone(), key.clone());
-                self.refs.insert(key, item.short_id);
+            if item.short_id != key_str {
+                let key = if let Some((idx, existing_key, _)) = self.records.get_full(key_str.as_str()) {
+                    let shared = Arc::clone(existing_key);
+                    self.mark_layout_dirty(idx);
+                    shared
+                } else {
+                    Arc::from(key_str)
+                };
+                let short_id: Arc<str> = Arc::from(item.short_id);
+                self.aliases.insert(Arc::clone(&short_id), Arc::clone(&key));
+                self.refs.insert(key, short_id);
             }
         }
     }
@@ -644,11 +702,16 @@ impl Directory {
         }
         let index = self.summaries.len();
         for key in &body.tool_call_ids {
-            let indices = self.summary_ids.entry(key.clone()).or_default();
+            let shared_key = self
+                .records
+                .get_key_value(key.as_ref())
+                .map(|(k, _)| Arc::clone(k))
+                .unwrap_or_else(|| Arc::clone(key));
+            let indices = self.summary_ids.entry(Arc::clone(&shared_key)).or_default();
             if indices.last() != Some(&index) {
                 indices.push(index);
             }
-            if let Some(record) = self.records.get_mut(key)
+            if let Some(record) = self.records.get_mut(shared_key.as_ref())
                 && record.meta.archive_only == Some(true)
                 && !record.activated
             {
@@ -656,7 +719,7 @@ impl Directory {
                 if let Some(hash) = &record.meta.content_hash {
                     self.by_hash
                         .entry(hash.clone())
-                        .or_insert_with(|| key.clone());
+                        .or_insert_with(|| Arc::clone(&shared_key));
                 }
             }
         }
@@ -671,15 +734,18 @@ impl Directory {
 
     fn resolve(&self, input: &str) -> Option<&str> {
         if let Some((key, _)) = self.records.get_key_value(input) {
-            return Some(key);
+            return Some(key.as_ref());
         }
         if let Some(alias) = self.aliases.get(input) {
-            return self.records.contains_key(alias).then_some(alias);
+            return self
+                .records
+                .contains_key(alias.as_ref())
+                .then_some(alias.as_ref());
         }
         let [key] = self.by_id.get(input)?.as_slice() else {
             return None;
         };
-        self.records.get_index(*key).map(|(key, _)| key.as_str())
+        self.records.get_index(*key).map(|(key, _)| key.as_ref())
     }
 
     fn resolve_multi(&self, input: &str) -> Vec<&str> {
@@ -695,7 +761,7 @@ impl Directory {
                 .filter_map(|i| self.records.get_index(*i))
                 .collect::<Vec<_>>();
             sorted.sort_by(|(_, a), (_, b)| a.meta.timestamp.total_cmp(&b.meta.timestamp));
-            return sorted.into_iter().map(|(key, _)| key.as_str()).collect();
+            return sorted.into_iter().map(|(key, _)| key.as_ref()).collect();
         }
         self.resolve(input).into_iter().collect()
     }
@@ -712,7 +778,7 @@ impl Directory {
         } else if self.summarized(&call.tool_call_id)
             && self
                 .by_id
-                .get(&call.tool_call_id)
+                .get(call.tool_call_id.as_str())
                 .is_some_and(|keys| keys.len() == 1)
         {
             &call.tool_call_id
@@ -728,9 +794,9 @@ impl Directory {
         }
         let active = record.activated || meta.archive_only != Some(true);
         Some(ProjectionEvidence {
-            key: chosen,
-            reference: self.refs.get(chosen).map_or(chosen, String::as_str),
-            tool_name: &meta.tool_name,
+            key: chosen.as_ref(),
+            reference: self.refs.get(chosen.as_ref()).map_or(chosen.as_ref(), Arc::as_ref),
+            tool_name: meta.tool_name.as_ref(),
             archive_only: !active,
             metadata_unavailable: meta.metadata_unavailable.unwrap_or(false),
             argument_path: meta.argument_path.as_deref(),
@@ -749,19 +815,20 @@ impl Directory {
     fn summaries(&self, keys: Vec<String>, mode: SummaryMode) -> Result<Value> {
         if matches!(mode, SummaryMode::HasAny) {
             return Ok(json!(
-                keys.iter().any(|key| self.summary_ids.contains_key(key))
+                keys.iter()
+                    .any(|key| self.summary_ids.contains_key(key.as_str()))
             ));
         }
         if matches!(mode, SummaryMode::Refs) {
             return Ok(json!(
                 keys.iter()
-                    .filter_map(|key| self.refs.get(key))
+                    .filter_map(|key| self.refs.get(key.as_str()).map(Arc::as_ref))
                     .collect::<Vec<_>>()
             ));
         }
         let mut indices = keys
             .iter()
-            .filter_map(|key| self.summary_ids.get(key))
+            .filter_map(|key| self.summary_ids.get(key.as_str()))
             .flatten()
             .copied()
             .collect::<Vec<_>>();
@@ -777,7 +844,7 @@ impl Directory {
                 && body
                     .tool_call_ids
                     .iter()
-                    .any(|key| !own.contains(key.as_str()))
+                    .any(|key| !own.contains(key.as_ref()))
             {
                 return Ok(Value::Null);
             }
@@ -829,9 +896,9 @@ impl Directory {
             "OK"
         };
         let row = Line {
-            reference: self.refs.get(key).unwrap_or(key),
-            occurrence: key,
-            tool: &r.tool_name,
+            reference: self.refs.get(key.as_ref()).map_or(key.as_ref(), Arc::as_ref),
+            occurrence: key.as_ref(),
+            tool: r.tool_name.as_ref(),
             parent_tool_call_id: r.parent_tool_call_id.as_deref(),
             status,
             args_preview: &r.args_preview,
@@ -847,50 +914,87 @@ impl Directory {
         Ok(())
     }
 
-    fn directory_layout(&self) -> Result<DirectoryLayout> {
-        let mut hash = Sha256::new();
-        let mut row = Vec::new();
-        let mut ends = Vec::with_capacity(self.records.len());
-        let mut total = 0;
-        for i in 0..self.records.len() {
-            self.directory_line(i, &mut row)?;
-            hash.update(&row);
-            total += row.len();
-            ends.push(total);
+    fn ensure_layout(&mut self) -> Result<&DirectoryLayout> {
+        let len = self.records.len();
+        let needs_rebuild = match &self.layout {
+            Some(layout) => layout.dirty_from < len || layout.ends.len() != len,
+            None => true,
+        };
+        if needs_rebuild {
+            let mut layout = self.layout.take().unwrap_or_else(|| DirectoryLayout {
+                ends: Vec::with_capacity(len),
+                checkpoints: vec![Sha256::new()],
+                dirty_from: 0,
+                version: String::new(),
+            });
+            let dirty = layout.dirty_from.min(layout.ends.len()).min(len);
+            let cp_idx = (dirty / LAYOUT_CHECKPOINT_STRIDE).min(layout.checkpoints.len().saturating_sub(1));
+            let start_row = cp_idx * LAYOUT_CHECKPOINT_STRIDE;
+            layout.ends.truncate(start_row);
+            layout.checkpoints.truncate(cp_idx + 1);
+            let mut hash = layout.checkpoints[cp_idx].clone();
+            let mut total = start_row.checked_sub(1).map_or(0, |p| layout.ends[p]);
+            let mut row = Vec::new();
+            for i in start_row..len {
+                self.directory_line(i, &mut row)?;
+                hash.update(&row);
+                total += row.len();
+                layout.ends.push(total);
+                if (i + 1) % LAYOUT_CHECKPOINT_STRIDE == 0 {
+                    layout.checkpoints.push(hash.clone());
+                }
+            }
+            layout.version = format!("{:x}", hash.finalize());
+            layout.dirty_from = len;
+            self.layout = Some(layout);
         }
-        Ok(DirectoryLayout {
-            ends,
-            version: format!("{:x}", hash.finalize()),
-        })
+        self.layout.as_ref().context("missing directory layout")
     }
 
     fn byte_page(&mut self, offset: usize, bytes: usize) -> Result<Value> {
         ensure!(bytes <= 64 * 1024, "directory page too large");
-        if self.layout.is_none() {
-            self.layout = Some(self.directory_layout()?);
-        }
-        let layout = self.layout.as_ref().context("missing directory layout")?;
-        let i = layout.ends.partition_point(|end| *end <= offset);
+        let (total_bytes, version, start_idx, end_idx, start_byte) = {
+            let layout = self.ensure_layout()?;
+            let i = layout.ends.partition_point(|end| *end <= offset);
+            let end = offset
+                .checked_add(bytes)
+                .context("directory slice overflow")?;
+            let start = i.checked_sub(1).map_or(0, |prev| layout.ends[prev]);
+            let mut j = i;
+            let mut cur = start;
+            while j < layout.ends.len() && cur < end {
+                cur = layout.ends[j];
+                j += 1;
+            }
+            (
+                layout.ends.last().copied().unwrap_or(0),
+                layout.version.clone(),
+                i,
+                j,
+                start,
+            )
+        };
+        let end = offset.checked_add(bytes).context("directory slice overflow")?;
         let mut window = Vec::with_capacity(bytes);
         let mut row = Vec::new();
-        let end = offset
-            .checked_add(bytes)
-            .context("directory slice overflow")?;
-        let mut start = i.checked_sub(1).map_or(0, |prev| layout.ends[prev]);
-        for (j, &row_end) in layout.ends.iter().enumerate().skip(i) {
-            if start >= end {
-                break;
-            }
+        let mut start = start_byte;
+        for j in start_idx..end_idx {
+            let row_end = self.layout.as_ref().unwrap().ends[j];
             self.directory_line(j, &mut row)?;
             let from = offset.saturating_sub(start);
             let to = end.min(row_end) - start;
             window.extend_from_slice(&row[from..to]);
             start = row_end;
         }
-        Ok(
-            json!({ "data": STANDARD.encode(window), "total": layout.ends.last().copied().unwrap_or(0), "version": layout.version }),
-        )
+        Ok(json!({ "data": STANDARD.encode(window), "total": total_bytes, "version": version }))
     }
+}
+
+struct ChunkedRecordCache {
+    leaf: Option<String>,
+    key: String,
+    bytes: Vec<u8>,
+    version: String,
 }
 
 #[derive(Default)]
@@ -901,6 +1005,9 @@ pub struct CondenseIndex {
     leaf: Option<String>,
     ready: bool,
     directory: Directory,
+    active_chunked_record: Option<ChunkedRecordCache>,
+    chain_payload_cache: FxHashMap<Arc<str>, Box<RawValue>>,
+    chain_payload_bytes: usize,
 }
 
 impl CondenseIndex {
@@ -925,9 +1032,14 @@ impl CondenseIndex {
                 next.end_marker.clone_from(&old.end_marker);
             } else {
                 self.nodes.clear();
+                self.nodes.shrink_to_fit();
                 self.memory.clear();
+                self.memory.shrink_to_fit();
                 self.leaf = None;
                 self.directory = Directory::default();
+                self.active_chunked_record = None;
+                self.chain_payload_cache.clear();
+                self.chain_payload_bytes = 0;
                 if let Some(seed) = mtsx_reader::try_seed_journal(
                     &next.path,
                     next.file.as_file_mut(),
@@ -995,10 +1107,45 @@ impl CondenseIndex {
                 next_ref,
                 ..Directory::default()
             };
+            self.chain_payload_cache.clear();
+            self.chain_payload_bytes = 0;
         }
+        self.active_chunked_record = None;
+        let mut actionable: Vec<(&str, Kind, Location)> = Vec::new();
         for id in suffix.iter().rev() {
-            let kind = self.nodes[id].kind;
-            if !matches!(kind, Kind::Other | Kind::Message) {
+            let node = &self.nodes[id];
+            if !matches!(node.kind, Kind::Other | Kind::Message) {
+                actionable.push((id.as_str(), node.kind, node.location));
+            }
+        }
+        let file_count = actionable
+            .iter()
+            .filter(|(_, _, loc)| matches!(loc, Location::File { .. }))
+            .count();
+        if file_count > 1 {
+            let mut file_reads: Vec<(usize, u64, usize)> = actionable
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, (_, _, loc))| match *loc {
+                    Location::File { offset, bytes } => Some((idx, offset, bytes)),
+                    Location::Memory => None,
+                })
+                .collect();
+            file_reads.sort_unstable_by_key(|&(_, offset, _)| offset);
+            let mut prefetched: Vec<Option<Vec<u8>>> = vec![None; actionable.len()];
+            let journal = self.journal.as_mut().context("missing archive file")?;
+            for (idx, offset, bytes) in file_reads {
+                prefetched[idx] = Some(journal.read(offset, bytes)?);
+            }
+            for (idx, (id, kind, _)) in actionable.into_iter().enumerate() {
+                if let Some(buf) = prefetched[idx].take() {
+                    self.apply_bytes(id, kind, &buf)?;
+                } else {
+                    self.apply(id, kind)?;
+                }
+            }
+        } else {
+            for (id, kind, _) in actionable {
                 self.apply(id, kind)?;
             }
         }
@@ -1029,16 +1176,15 @@ impl CondenseIndex {
         }
     }
 
-    fn entry(&mut self, id: &str) -> Result<Value> {
-        let value: Value = serde_json::from_slice(&self.row(id)?)?;
-        ensure!(value["id"].as_str() == Some(id), "archive entry changed");
-        Ok(value)
+    fn apply(&mut self, id: &str, kind: Kind) -> Result<()> {
+        let raw = self.row(id)?.into_owned();
+        self.apply_bytes(id, kind, &raw)
     }
 
-    fn apply(&mut self, id: &str, kind: Kind) -> Result<()> {
+    fn apply_bytes(&mut self, id: &str, kind: Kind, raw: &[u8]) -> Result<()> {
         match kind {
             Kind::Index => {
-                if let Some(parsed) = parse_index_entry(id, &self.row(id)?)? {
+                if let Some(parsed) = parse_index_entry(id, raw, &mut self.directory.interner)? {
                     for meta in parsed.records {
                         self.directory.add_record(Record {
                             meta,
@@ -1052,7 +1198,7 @@ impl CondenseIndex {
                 }
             }
             Kind::Summary => {
-                if let Some(summary) = parse_summary_entry(&self.entry(id)?) {
+                if let Some(summary) = parse_summary_entry_bytes(id, raw)? {
                     self.directory.add_refs(summary.refs);
                     for body in summary.bodies {
                         self.directory.add_summary(body);
@@ -1060,12 +1206,12 @@ impl CondenseIndex {
                 }
             }
             Kind::LegacyAlias => {
-                if let Some(alias) = parse_dedup_alias(self.entry(id)?.get("data")) {
+                if let Some(alias) = parse_dedup_alias_bytes(id, raw)? {
                     self.directory.legacy.push(alias);
                 }
             }
             Kind::Chain => {
-                if let Some((block, chain)) = IndexedChain::from_row(id, &self.row(id)?)? {
+                if let Some((block, chain)) = IndexedChain::from_row(id, raw)? {
                     self.directory.chains.insert(block, chain);
                 }
             }
@@ -1074,9 +1220,28 @@ impl CondenseIndex {
         Ok(())
     }
 
+    fn chain_payload(&mut self, entry_id: &Arc<str>) -> Result<Box<RawValue>> {
+        if let Some(cached) = self.chain_payload_cache.get(entry_id.as_ref()) {
+            return Ok(cached.clone());
+        }
+        let raw = self.row(entry_id.as_ref())?;
+        let payload = IndexedChain::extract_payload(entry_id.as_ref(), &raw)?;
+        let size = payload.get().len();
+        if size <= MAX_CHAIN_CACHE_BYTES {
+            if self.chain_payload_bytes + size > MAX_CHAIN_CACHE_BYTES {
+                self.chain_payload_cache.clear();
+                self.chain_payload_bytes = 0;
+            }
+            self.chain_payload_bytes += size;
+            self.chain_payload_cache
+                .insert(Arc::clone(entry_id), payload.clone());
+        }
+        Ok(payload)
+    }
+
     fn fill_legacy_aliases(&mut self, leaf: Option<&str>) -> Result<()> {
         let mut aliases = std::mem::take(&mut self.directory.legacy);
-        aliases.retain(|alias| !self.directory.records.contains_key(&alias.new_key));
+        aliases.retain(|alias| !self.directory.records.contains_key(alias.new_key.as_str()));
         if aliases.is_empty() {
             return Ok(());
         }
@@ -1141,7 +1306,8 @@ impl CondenseIndex {
     }
 
     fn insert_legacy_body(&mut self, value: Box<RawValue>) -> Result<()> {
-        let meta = parse_record("", 0, &value, false)?;
+        let empty_id = self.directory.interner.intern("");
+        let meta = parse_record(empty_id, 0, &value, false, &mut self.directory.interner)?;
         self.directory.add_record(Record {
             meta,
             activated: false,
@@ -1158,10 +1324,10 @@ impl CondenseIndex {
             return Ok(Some(value.clone()));
         }
         let pos = record.meta.position;
-        let id = record.meta.entry_id.clone();
+        let id = Arc::clone(&record.meta.entry_id);
         let activated = record.activated;
-        let raw = self.row(&id)?;
-        let data = index_data(&id, &raw)?.context("archive occurrence missing")?;
+        let raw = self.row(id.as_ref())?;
+        let data = index_data(id.as_ref(), &raw)?.context("archive occurrence missing")?;
         let result = data
             .tool_calls
             .get(pos)
@@ -1189,7 +1355,7 @@ impl CondenseIndex {
                     .filter(|key| if summarized {
                         d.summarized(key)
                     } else {
-                        d.records.contains_key(key)
+                        d.records.contains_key(key.as_str())
                     })
                     .collect::<Vec<_>>()
             ),
@@ -1217,19 +1383,53 @@ impl CondenseIndex {
                 parent,
                 start,
                 limit,
-            } => json!(
-                d.records
-                    .iter()
-                    .filter(|(_, r)| r.meta.parent_tool_call_id.as_deref() == Some(&parent))
-                    .skip(start)
-                    .take(limit)
-                    .map(|(key, _)| key)
-                    .collect::<Vec<_>>()
-            ),
+            } => {
+                let keys = d
+                    .by_parent
+                    .get(parent.as_str())
+                    .map(|indices| {
+                        indices
+                            .iter()
+                            .skip(start)
+                            .take(limit)
+                            .filter_map(|&idx| d.records.get_index(idx).map(|(k, _)| k.as_ref()))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                json!(keys)
+            }
             Query::Record { key, offset } => {
                 // Only very large *selected* records need chunked transport.
-                // Do not keep an outgoing payload alive between requests.
+                // Release the single-slot chunk buffer immediately once the last chunk is served.
                 const WINDOW: usize = 4 * 1024 * 1024;
+                let encode_chunk = |bytes: &[u8], offset: usize, version: &str| -> Result<(Value, bool)> {
+                    ensure!(offset < bytes.len(), "invalid archive record offset");
+                    let end = offset.saturating_add(WINDOW).min(bytes.len());
+                    Ok((
+                        json!({
+                            "chunk": STANDARD.encode(&bytes[offset..end]),
+                            "total": bytes.len(),
+                            "version": version
+                        }),
+                        end == bytes.len(),
+                    ))
+                };
+                if offset > 0
+                    && self
+                        .active_chunked_record
+                        .as_ref()
+                        .is_some_and(|c| c.leaf == self.leaf && c.key == key)
+                {
+                    let (resp, done) = {
+                        let cached = self.active_chunked_record.as_ref().unwrap();
+                        encode_chunk(&cached.bytes, offset, &cached.version)?
+                    };
+                    if done {
+                        self.active_chunked_record = None;
+                    }
+                    return Ok(serde_json::value::to_raw_value(&resp)?);
+                }
+                self.active_chunked_record = None;
                 let Some(record) = self.read_record(&key)? else {
                     return Ok(serde_json::value::to_raw_value(&json!({ "record": null }))?);
                 };
@@ -1241,15 +1441,22 @@ impl CondenseIndex {
                     }
                     return Ok(serde_json::value::to_raw_value(&WholeRecord { record })?);
                 }
-                ensure!(offset < bytes.len(), "invalid archive record offset");
-                let end = offset.saturating_add(WINDOW).min(bytes.len());
-                json!({ "chunk": STANDARD.encode(&bytes[offset..end]), "total": bytes.len(),
-                    "version": format!("{:x}", Sha256::digest(bytes)) })
+                let version = format!("{:x}", Sha256::digest(bytes));
+                let (resp, done) = encode_chunk(bytes, offset, &version)?;
+                if !done {
+                    self.active_chunked_record = Some(ChunkedRecordCache {
+                        leaf: self.leaf.clone(),
+                        key,
+                        bytes: bytes.to_vec(),
+                        version,
+                    });
+                }
+                resp
             }
             Query::Dedup { hashes } => json!(
                 hashes
                     .iter()
-                    .map(|hash| d.by_hash.get(hash))
+                    .map(|hash| d.by_hash.get(hash).map(Arc::as_ref))
                     .collect::<Vec<_>>()
             ),
             Query::AllocateRefs { calls, reuse } => {
@@ -1257,7 +1464,7 @@ impl CondenseIndex {
                 for call in calls {
                     let key = format_occ_key(&call.tool_call_id, call.result_timestamp);
                     let existing = if reuse {
-                        d.refs.get(&key).cloned()
+                        d.refs.get(key.as_str()).map(|s| s.to_string())
                     } else {
                         None
                     };
@@ -1291,7 +1498,7 @@ impl CondenseIndex {
                 limit,
             } => {
                 let stamps: FxHashSet<u64> = stamps.into_iter().map(f64::to_bits).collect();
-                let chains = d
+                let entry_ids: Vec<Arc<str>> = d
                     .chains
                     .values()
                     .filter(|chain| {
@@ -1301,14 +1508,24 @@ impl CondenseIndex {
                     })
                     .skip(start)
                     .take(limit)
-                    .map(|chain| &chain.payload)
-                    .collect::<Vec<_>>();
+                    .map(|chain| Arc::clone(&chain.entry_id))
+                    .collect();
+                let mut chains = Vec::with_capacity(entry_ids.len());
+                for entry_id in entry_ids {
+                    chains.push(self.chain_payload(&entry_id)?);
+                }
                 return Ok(serde_json::value::to_raw_value(&chains)?);
             }
             Query::Chain { block_id } => {
-                return Ok(serde_json::value::to_raw_value(
-                    &d.chains.get(&block_id).map(|chain| &chain.payload),
-                )?);
+                let entry_id = d
+                    .chains
+                    .get(&block_id)
+                    .map(|chain| Arc::clone(&chain.entry_id));
+                let payload = match entry_id {
+                    Some(id) => Some(self.chain_payload(&id)?),
+                    None => None,
+                };
+                return Ok(serde_json::value::to_raw_value(&payload)?);
             }
             Query::ChainIds => json!(d.chains.keys().collect::<Vec<_>>()),
             Query::ChainStarts => json!(
@@ -1331,5 +1548,71 @@ impl CondenseIndex {
             "condense_index_query" => self.query(serde_json::from_str(raw)?),
             _ => bail!("unsupported index operation"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_rec(dir: &mut Directory, id: &str, ts: f64, parent: Option<&str>) {
+        let key: Arc<str> = Arc::from(format_occ_key(id, Some(ts)));
+        let meta = RecordMetadata {
+            key: Arc::clone(&key),
+            tool_call_id: Arc::from(id),
+            archive_only: Some(false),
+            content_hash: None,
+            tool_name: dir.interner.intern("bash"),
+            parent_tool_call_id: parent.map(|p| dir.interner.intern(p)),
+            is_error: false,
+            metadata_unavailable: None,
+            spill_path: None,
+            spill_bytes: None,
+            archive_complete: Some(true),
+            archive_source: Some(dir.interner.intern("tool-result")),
+            argument_path: None,
+            args_preview: RawValue::from_string("\"{}\"".into()).unwrap(),
+            entry_id: dir.interner.intern("e1"),
+            position: 0,
+            result_preview: None,
+            dedup_source: true,
+            timestamp: ts,
+        };
+        dir.add_record(Record {
+            meta,
+            activated: false,
+            legacy_body: None,
+        });
+    }
+
+    #[test]
+    fn incremental_directory_layout_matches_fresh_sha256_across_checkpoints_and_ref_updates() {
+        let mut dir = Directory::default();
+        for i in 0..300 {
+            make_rec(&mut dir, &format!("c{i}"), i as f64, (i % 10 == 0).then_some("p0"));
+        }
+        let _ = dir.ensure_layout().unwrap();
+        for i in 300..550 {
+            make_rec(&mut dir, &format!("c{i}"), i as f64, (i % 10 == 0).then_some("p0"));
+        }
+        let inc_after_append = dir.ensure_layout().unwrap().version.clone();
+        let inc_ends_append = dir.ensure_layout().unwrap().ends.clone();
+        dir.layout = None;
+        let fresh_after_append = dir.ensure_layout().unwrap().version.clone();
+        let fresh_ends_append = dir.ensure_layout().unwrap().ends.clone();
+        assert_eq!(inc_after_append, fresh_after_append);
+        assert_eq!(inc_ends_append, fresh_ends_append);
+
+        // Mutate a ref in the middle (row 260) and verify bit-identical hash
+        dir.add_refs(vec![SummaryToolCallRef {
+            short_id: "t99".into(),
+            tool_call_id: "c260".into(),
+            result_timestamp: Some(260.0),
+        }]);
+        let inc_after_ref = dir.ensure_layout().unwrap().version.clone();
+        dir.layout = None;
+        let fresh_after_ref = dir.ensure_layout().unwrap().version.clone();
+        assert_eq!(inc_after_ref, fresh_after_ref);
+        assert_eq!(dir.by_parent.get("p0").map(Vec::len), Some(55));
     }
 }

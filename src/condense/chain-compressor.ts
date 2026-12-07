@@ -157,8 +157,9 @@ export function extractChainRecords(
   messages: any[],
   chain: ChainBounds & Pick<ChainRange, "protectedToolCallIds">,
   isIndexed: (occurrenceKey: string) => boolean,
+  resolve?: ReturnType<typeof createRangeResolver>,
 ): ToolCallRecord[] {
-  const range = resolveRange(chain, messages);
+  const range = resolve ? resolve(chain) : resolveRange(chain, messages);
   if (!range) return [];
   const protectedIds = new Set(chain.protectedToolCallIds ?? []);
   const open = new Map<string, { toolName: string; args: unknown }>();
@@ -255,6 +256,7 @@ export async function compressEligible(
   const eligible = selectEligible(chains, rollingWindow, alreadyCompressedTimestamps, inGraceToolCallIds);
 
   const compressedEntries: ChainCompressionEntry[] = [];
+  const resolve = createRangeResolver(deps.messages);
   const publish = async (entry: SingleChainCompressionEntry) => {
     const selected = deps.select ? await deps.select(entry) : entry;
     if (!selected) {
@@ -273,7 +275,7 @@ export async function compressEligible(
     // them before any range drop; archive-only records never authorize stubbing.
     const covered = await deps.indexer.hasPerBatchSummaryCoveringAny(lookupKeys);
     const existing = await deps.indexer.membership(lookupKeys, false);
-    const fresh = extractChainRecords(deps.messages, chain, key => existing.has(key));
+    const fresh = extractChainRecords(deps.messages, chain, key => existing.has(key), resolve);
     if (covered) {
       try {
         if (fresh.length) await deps.indexer.backfillChainRecords(fresh, { ...deps.backfill, appendEntry: deps.appendEntry });
@@ -399,7 +401,7 @@ export async function prepareSharedChain(
     const owned = await deps.indexer.getOwnedSummaryText(keys);
     if (owned === null) continue;
     const existing = await deps.indexer.membership(keys, false);
-    const fresh = extractChainRecords(deps.messages, { ...chain, protectedToolCallIds: [] }, key => existing.has(key));
+    const fresh = extractChainRecords(deps.messages, { ...chain, protectedToolCallIds: [] }, key => existing.has(key), resolve);
     if (fresh.length) {
       try {
         await deps.indexer.backfillChainRecords(fresh, { ...deps.backfill, appendEntry: deps.appendEntry, assertValid });

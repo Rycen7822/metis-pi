@@ -148,3 +148,43 @@ test("the native RPC opens with an acknowledgment and serves exact bounded direc
   assert.equal(missing.missing, true);
   await assert.rejects(window(0, 128), /not been verified/);
 });
+
+test("ToolCallIndexer rejects when METIS_CONDENSE_BIN=0 and auto-recovers after mid-session child crash", async t => {
+  const dir = temporaryDirectory(t, "condense-crash-recover-");
+  const manager = SessionManager.create(dir, dir);
+  manager.appendMessage({ role: "user", content: "Recover after crash", timestamp: 1 });
+  manager.appendCustomEntry("context-prune-index", {
+    toolCalls: [record("c1", "durable body before crash", 2)],
+  });
+
+  const prevBin = process.env.METIS_CONDENSE_BIN;
+  process.env.METIS_CONDENSE_BIN = "0";
+  const disabled = new ToolCallIndexer();
+  t.after(async () => {
+    await disabled.releaseNativeState();
+    if (prevBin === undefined) delete process.env.METIS_CONDENSE_BIN;
+    else process.env.METIS_CONDENSE_BIN = prevBin;
+  });
+  disabled.bindSession(manager);
+  await assert.rejects(disabled.getRecord("c1@2"), /requires the metis_condense index process/);
+  if (prevBin === undefined) delete process.env.METIS_CONDENSE_BIN;
+  else process.env.METIS_CONDENSE_BIN = prevBin;
+
+  const indexer = new ToolCallIndexer();
+  t.after(() => indexer.releaseNativeState());
+  await indexer.reconstructFromSessionAsync({ sessionManager: manager }, () => {});
+  assert.equal((await indexer.getRecord("c1@2"))?.resultText, "durable body before crash");
+
+  const pidBefore = (indexer as unknown as { client?: { pid?: number } }).client?.pid;
+  assert.ok(pidBefore && pidBefore > 0, "metis_condense child should be running");
+  process.kill(pidBefore, "SIGKILL");
+  await new Promise(resolve => setTimeout(resolve, 60));
+
+  manager.appendCustomEntry("context-prune-index", {
+    toolCalls: [record("c2", "durable body after crash", 3)],
+  });
+  assert.equal((await indexer.getRecord("c1@2"))?.resultText, "durable body before crash");
+  assert.equal((await indexer.getRecord("c2@3"))?.resultText, "durable body after crash");
+  const pidAfter = (indexer as unknown as { client?: { pid?: number } }).client?.pid;
+  assert.ok(pidAfter && pidAfter !== pidBefore, "indexer should respawn metis_condense cleanly");
+});

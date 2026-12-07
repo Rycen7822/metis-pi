@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use serde_json::Value;
 
 use crate::result_hash::hash_tool_result;
@@ -530,8 +531,31 @@ pub fn condense_read_page(req: &ReadPageRequest) -> Result<ReadPageResult, BlobE
     })
 }
 
+fn run_raw<Req, Res, F>(op: &str, raw: &str, handler: F) -> Result<Box<serde_json::value::RawValue>, BlobError>
+where
+    Req: for<'de> Deserialize<'de>,
+    Res: Serialize,
+    F: FnOnce(&Req) -> Result<Res, BlobError>,
+{
+    let req = serde_json::from_str::<Req>(raw)
+        .map_err(|e| BlobError::with_code(format!("Invalid {op} params: {e}"), "EINVAL"))?;
+    let res = handler(&req)?;
+    serde_json::value::to_raw_value(&res).map_err(|e| BlobError::new(format!("Serialization failed: {e}")))
+}
+
+/// Dispatch a condense-blob RPC op directly from raw JSON without building an intermediate `Value` DOM.
+pub fn dispatch_op_raw(op: &str, raw: &str) -> Option<Result<Box<serde_json::value::RawValue>, BlobError>> {
+    match op {
+        "condense_copy_archive" => Some(run_raw(op, raw, condense_copy_archive)),
+        "condense_write_blob" => Some(run_raw(op, raw, condense_write_blob)),
+        "condense_read_page" => Some(run_raw(op, raw, condense_read_page)),
+        _ => None,
+    }
+}
+
 /// Dispatch a condense-blob RPC op by name. Returns `None` when `op` is not owned by this module,
 /// allowing the IPC server to compose multiple op handlers.
+#[cfg(test)]
 pub fn dispatch_op(op: &str, payload: Value) -> Option<Result<Value, BlobError>> {
     match op {
         "condense_copy_archive" => Some(

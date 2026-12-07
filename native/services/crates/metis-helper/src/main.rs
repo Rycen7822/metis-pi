@@ -13,7 +13,7 @@ use std::thread;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 
 use crate::bash_parse::BashParser;
 use crate::bpe::{BpeService, TokenCompareRequest, TokenCountRequest};
@@ -24,30 +24,30 @@ const MAX_CONCURRENT_GIT_JOBS: usize = 16;
 const DEFAULT_IPC_IDLE_MS: u64 = 60_000;
 
 #[derive(Deserialize)]
-struct RpcRequest {
+struct RpcHeader<'a> {
     id: Value,
-    op: String,
-    #[serde(flatten)]
-    payload: Value,
+    op: &'a str,
 }
 
 #[derive(Serialize)]
-struct RpcResponse {
+struct RpcResponse<T: Serialize = Value> {
     id: Value,
     ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    result: Option<Value>,
+    result: Option<T>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     code: Option<String>,
 }
 
-impl RpcResponse {
-    fn ok(id: Value, result: Value) -> Self {
+impl<T: Serialize> RpcResponse<T> {
+    fn ok(id: Value, result: T) -> Self {
         Self { id, ok: true, result: Some(result), error: None, code: None }
     }
+}
 
+impl RpcResponse<Value> {
     fn err(id: Value, error: impl Into<String>) -> Self {
         Self { id, ok: false, result: None, error: Some(error.into()), code: None }
     }
@@ -159,7 +159,7 @@ impl Drop for FooterJobs {
 }
 
 pub struct HelperRuntime {
-    pub bpe: Mutex<BpeService>,
+    pub bpe: BpeService,
     pub bash_parser: Mutex<Option<BashParser>>,
     pub active_children: Arc<ActiveChildren>,
     pub git_limiter: Arc<JobLimiter>,
@@ -168,7 +168,7 @@ pub struct HelperRuntime {
 impl HelperRuntime {
     fn new() -> Self {
         Self {
-            bpe: Mutex::new(BpeService::new()),
+            bpe: BpeService::new(),
             bash_parser: Mutex::new(None),
             active_children: Arc::new(ActiveChildren::default()),
             git_limiter: Arc::new(JobLimiter::new(MAX_CONCURRENT_GIT_JOBS)),
@@ -176,7 +176,7 @@ impl HelperRuntime {
     }
 }
 
-fn write_response<W: Write>(writer: &Arc<Mutex<BufWriter<W>>>, resp: &RpcResponse) -> bool {
+fn write_response<W: Write, T: Serialize>(writer: &Arc<Mutex<BufWriter<W>>>, resp: &RpcResponse<T>) -> bool {
     let Ok(mut out) = writer.lock() else {
         return false;
     };
@@ -211,7 +211,7 @@ fn run_token_count_cli(encoder_path: String) -> Result<()> {
         .context("failed to read token_count JSON from stdin")?;
     let req: TokenCountCliInput =
         serde_json::from_str(&input).context("invalid token_count JSON on stdin")?;
-    let mut bpe = BpeService::new();
+    let bpe = BpeService::new();
     let resp = bpe.token_count(TokenCountRequest {
         encoder_path,
         texts: req.texts,
@@ -252,7 +252,7 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
             continue;
         }
 
-        let req: RpcRequest = match serde_json::from_str(trimmed) {
+        let req: RpcHeader<'_> = match serde_json::from_str(trimmed) {
             Ok(req) => req,
             Err(err) => {
                 let _ = write_response(
@@ -263,7 +263,7 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
             }
         };
 
-        match req.op.as_str() {
+        match req.op {
             "ping" => {
                 if !write_response(
                     &writer,
@@ -281,37 +281,31 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
                 break;
             }
             "token_compare" => {
-                let resp = match serde_json::from_value::<TokenCompareRequest>(req.payload) {
-                    Ok(params) => {
-                        let mut bpe = runtime.bpe.lock().unwrap_or_else(|e| e.into_inner());
-                        match bpe.token_compare(params) {
-                            Ok(result) => RpcResponse::ok(req.id, serde_json::to_value(result)?),
-                            Err(err) => RpcResponse::err(req.id, err.to_string()),
-                        }
-                    }
-                    Err(err) => RpcResponse::err(req.id, format!("invalid token_compare params: {err}")),
+                let ok = match serde_json::from_str::<TokenCompareRequest>(trimmed) {
+                    Ok(params) => match runtime.bpe.token_compare(params) {
+                        Ok(result) => write_response(&writer, &RpcResponse::ok(req.id, result)),
+                        Err(err) => write_response(&writer, &RpcResponse::err(req.id, err.to_string())),
+                    },
+                    Err(err) => write_response(&writer, &RpcResponse::err(req.id, format!("invalid token_compare params: {err}"))),
                 };
-                if !write_response(&writer, &resp) {
+                if !ok {
                     break;
                 }
             }
             "token_count" => {
-                let resp = match serde_json::from_value::<TokenCountRequest>(req.payload) {
-                    Ok(params) => {
-                        let mut bpe = runtime.bpe.lock().unwrap_or_else(|e| e.into_inner());
-                        match bpe.token_count(params) {
-                            Ok(result) => RpcResponse::ok(req.id, serde_json::to_value(result)?),
-                            Err(err) => RpcResponse::err(req.id, err.to_string()),
-                        }
-                    }
-                    Err(err) => RpcResponse::err(req.id, format!("invalid token_count params: {err}")),
+                let ok = match serde_json::from_str::<TokenCountRequest>(trimmed) {
+                    Ok(params) => match runtime.bpe.token_count(params) {
+                        Ok(result) => write_response(&writer, &RpcResponse::ok(req.id, result)),
+                        Err(err) => write_response(&writer, &RpcResponse::err(req.id, err.to_string())),
+                    },
+                    Err(err) => write_response(&writer, &RpcResponse::err(req.id, format!("invalid token_count params: {err}"))),
                 };
-                if !write_response(&writer, &resp) {
+                if !ok {
                     break;
                 }
             }
             "parse_bash" => {
-                let resp = match serde_json::from_value::<ParseBashRequest>(req.payload) {
+                let ok = match serde_json::from_str::<ParseBashRequest>(trimmed) {
                     Ok(params) => {
                         let mut guard = runtime.bash_parser.lock().unwrap_or_else(|e| e.into_inner());
                         let parser_res = match guard.as_mut() {
@@ -325,21 +319,27 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
                             },
                         };
                         match parser_res {
-                            Ok(parser) => RpcResponse::ok(
-                                req.id,
-                                json!({ "commands": parser.parse_plain_commands(&params.script) }),
-                            ),
-                            Err(err) => RpcResponse::err(req.id, err.to_string()),
+                            Ok(parser) => {
+                                #[derive(Serialize)]
+                                struct BashResp {
+                                    commands: Option<Vec<Vec<String>>>,
+                                }
+                                write_response(
+                                    &writer,
+                                    &RpcResponse::ok(req.id, BashResp { commands: parser.parse_plain_commands(&params.script) }),
+                                )
+                            }
+                            Err(err) => write_response(&writer, &RpcResponse::err(req.id, err.to_string())),
                         }
                     }
-                    Err(err) => RpcResponse::err(req.id, format!("invalid parse_bash params: {err}")),
+                    Err(err) => write_response(&writer, &RpcResponse::err(req.id, format!("invalid parse_bash params: {err}"))),
                 };
-                if !write_response(&writer, &resp) {
+                if !ok {
                     break;
                 }
             }
             "git_exec" => {
-                let params = match serde_json::from_value::<GitExecRequest>(req.payload) {
+                let params = match serde_json::from_str::<GitExecRequest>(trimmed) {
                     Ok(params) => params,
                     Err(err) => {
                         if !write_response(
@@ -363,12 +363,12 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
                     if let Some(ref touch) = on_act_clone {
                         touch();
                     }
-                    let resp = RpcResponse::ok(req_id, serde_json::to_value(result).unwrap_or(Value::Null));
+                    let resp = RpcResponse::ok(req_id, result);
                     let _ = write_response(&writer_clone, &resp);
                 });
             }
             "git_changes" => {
-                let params = match serde_json::from_value::<GitChangesRequest>(req.payload) {
+                let params = match serde_json::from_str::<GitChangesRequest>(trimmed) {
                     Ok(params) => params,
                     Err(err) => {
                         if !write_response(&writer, &RpcResponse::err(req.id, format!("invalid git_changes params: {err}"))) {
@@ -380,10 +380,7 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
                 if let Some(permit) = runtime.git_limiter.try_acquire() {
                     let writer = Arc::clone(&writer);
                     footer_jobs.submit(params, permit, move |result| {
-                        let resp = match serde_json::to_value(result) {
-                            Ok(value) => RpcResponse::ok(req.id, value),
-                            Err(err) => RpcResponse::err(req.id, err.to_string()),
-                        };
+                        let resp = RpcResponse::ok(req.id, result);
                         let _ = write_response(&writer, &resp);
                     });
                 } else if !write_response(
@@ -394,22 +391,25 @@ pub fn serve_ndjson_stream<R: BufRead, W: Write + Send + 'static>(
                 }
             }
             other => {
-                let resp = if let Some(res) = write_diff::dispatch_op(other, req.payload.clone()) {
+                let ok = if let Some(res) = write_diff::dispatch_op_raw(other, trimmed) {
                     match res {
-                        Ok(result) => RpcResponse::ok(req.id, result),
-                        Err(err) => RpcResponse::err(req.id, err),
+                        Ok(result) => write_response::<_, Box<RawValue>>(&writer, &RpcResponse::ok(req.id, result)),
+                        Err(err) => write_response(&writer, &RpcResponse::err(req.id, err)),
                     }
                 } else {
-                    match condense_blob::dispatch_op(other, req.payload) {
-                        Some(Ok(result)) => RpcResponse::ok(req.id, result),
+                    match condense_blob::dispatch_op_raw(other, trimmed) {
+                        Some(Ok(result)) => write_response::<_, Box<RawValue>>(&writer, &RpcResponse::ok(req.id, result)),
                         Some(Err(err)) => match err.code {
-                            Some(code) => RpcResponse::err_code(req.id, err.message, code),
-                            None => RpcResponse::err(req.id, err.message),
+                            Some(code) => write_response(&writer, &RpcResponse::err_code(req.id, err.message, code)),
+                            None => write_response(&writer, &RpcResponse::err(req.id, err.message)),
                         },
-                        None => RpcResponse::err_code(req.id, format!("unknown op: {other}"), "UNSUPPORTED_OP"),
+                        None => write_response(
+                            &writer,
+                            &RpcResponse::err_code(req.id, format!("unknown op: {other}"), "UNSUPPORTED_OP"),
+                        ),
                     }
                 };
-                if !write_response(&writer, &resp) {
+                if !ok {
                     break;
                 }
             }

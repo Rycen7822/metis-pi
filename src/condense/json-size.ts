@@ -54,8 +54,30 @@ export function createJsonSizeMeasurer() {
     sources.set(source, length);
     return length;
   };
+  const measurePair = (before: readonly unknown[], after: readonly unknown[]) => {
+    const seen = new Map<object, number>();
+    const measureArray = (items: readonly unknown[]): number | undefined => {
+      if (items.length === 0) return 2;
+      let total = 2 + (items.length - 1);
+      for (const item of items) {
+        if (item === null || typeof item !== "object") return undefined;
+        let len = seen.get(item);
+        if (len === undefined) {
+          len = measure(item);
+          seen.set(item, len);
+        }
+        total += len;
+      }
+      return total;
+    };
+    const beforeChars = measureArray(before);
+    const afterChars = beforeChars === undefined ? undefined : measureArray(after);
+    if (beforeChars !== undefined && afterChars !== undefined) return { beforeChars, afterChars };
+    return { beforeChars: measure(before), afterChars: measure(after) };
+  };
   return {
     measure,
+    measurePair,
     measureSource,
     clear() {
       lengths.clear();

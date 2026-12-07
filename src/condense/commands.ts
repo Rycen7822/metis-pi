@@ -300,20 +300,37 @@ function startPrunerWidget(
     });
 
   if (isNativeUiMode(ctx)) {
-    const pushLines = () => ctx.ui.setWidget(PROGRESS_WIDGET_ID, formatRows(), { placement: "aboveEditor" });
+    let lastPushAt = 0;
+    let deferredPush: ReturnType<typeof setTimeout> | undefined;
+    const pushLines = () => {
+      if (deferredPush) { clearTimeout(deferredPush); deferredPush = undefined; }
+      lastPushAt = Date.now();
+      ctx.ui.setWidget(PROGRESS_WIDGET_ID, formatRows(), { placement: "aboveEditor" });
+    };
+    const schedulePush = () => {
+      const elapsed = Date.now() - lastPushAt;
+      if (elapsed >= 50) { pushLines(); return; }
+      if (!deferredPush) {
+        deferredPush = setTimeout(() => { deferredPush = undefined; pushLines(); }, 50 - elapsed);
+        deferredPush.unref?.();
+      }
+    };
     requestRender = pushLines;
     pushLines();
     syncAnimationLoop();
     return {
       updateRow(index: number, status: RowStatus, chars?: number) {
         if (index >= 0 && index < rows.length) {
+          const statusChanged = rows[index].status !== status;
           rows[index].status = status;
           if (chars !== undefined) rows[index].receivedChars = chars;
           syncAnimationLoop();
-          pushLines();
+          if (statusChanged) pushLines();
+          else schedulePush();
         }
       },
       clearWidget() {
+        if (deferredPush) { clearTimeout(deferredPush); deferredPush = undefined; }
         stopAnimationLoop();
         requestRender = undefined;
         ctx.ui.setWidget(PROGRESS_WIDGET_ID, undefined);

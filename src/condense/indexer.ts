@@ -22,6 +22,21 @@ type SyncResult = { missing: boolean; indexed?: string | null; disk: boolean };
 type RecordReply = { record: ToolCallRecord | null } | { chunk: string; total: number; version: string };
 const INDEX_ENTRIES = new Set([CUSTOM_TYPE_INDEX, CUSTOM_TYPE_CHAIN, CUSTOM_TYPE_SUMMARY, CUSTOM_TYPE_DEDUP_ALIAS]);
 const BATCH = 256;
+const PIPELINE_CONCURRENCY = 6;
+
+async function mapPipelined<T, U>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<U>): Promise<U[]> {
+  if (items.length <= 1) return items.length === 1 ? [await fn(items[0]!)] : [];
+  const out = new Array<U>(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const idx = next++;
+      out[idx] = await fn(items[idx]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, worker));
+  return out;
+}
 
 export class CondenseBranchChangedError extends Error {
   constructor() { super("This extension ctx is stale: Condense index branch changed"); }
@@ -115,6 +130,8 @@ export class ToolCallIndexer {
       const synced = this.synced;
       if (!synced || path !== synced.path || !client.isRunning || client.pid !== synced.pid || !retainsIndex(reader, synced.leaf)) {
         await this.sync(client, reader, leaf, path, verify, signal);
+      } else if (synced.leaf !== leaf) {
+        synced.leaf = leaf;
       }
       verify();
       const result = await operation(client);
@@ -176,12 +193,15 @@ export class ToolCallIndexer {
   private batch<T, U>(kind: string, field: string, items: readonly T[], params: Record<string, unknown> = {}): Promise<U[]> {
     if (!items.length) return Promise.resolve([]);
     return this.access(async client => {
-      const results: U[] = [];
-      for (let i = 0; i < items.length; i += BATCH) {
-        const slice = await client.request<U[]>("condense_index_query", { kind, [field]: items.slice(i, i + BATCH), ...params });
-        results.push(...slice);
+      if (items.length <= BATCH) {
+        return client.request<U[]>("condense_index_query", { kind, [field]: items, ...params });
       }
-      return results;
+      const slices: (readonly T[])[] = [];
+      for (let i = 0; i < items.length; i += BATCH) slices.push(items.slice(i, i + BATCH));
+      const pages = await mapPipelined(slices, PIPELINE_CONCURRENCY, slice =>
+        client.request<U[]>("condense_index_query", { kind, [field]: slice, ...params }),
+      );
+      return pages.flat();
     });
   }
 
@@ -247,10 +267,10 @@ export class ToolCallIndexer {
     if (!ids.length) return [];
     return this.access(async client => {
       const keys = await client.request<string[][]>("condense_index_query", { kind: "resolve", ids, multi });
+      const uniqueIds = [...new Set(keys.flat())];
+      const loaded = await mapPipelined(uniqueIds, PIPELINE_CONCURRENCY, id => this.readRecord(client, id));
       const records = new Map<string, ToolCallRecord>();
-      for (const id of new Set(keys.flat())) {
-        records.set(id, await this.readRecord(client, id));
-      }
+      for (let i = 0; i < uniqueIds.length; i++) records.set(uniqueIds[i]!, loaded[i]!);
       return keys.map(group => group.map(key => records.get(key)!));
     });
   }
@@ -262,7 +282,8 @@ export class ToolCallIndexer {
       const records: ToolCallRecord[] = [];
       for (let start = 0;; start += BATCH) {
         const keys = await client.request<string[]>("condense_index_query", { kind: "parent", parent, start, limit: BATCH });
-        for (const key of keys) records.push(await this.readRecord(client, key));
+        const loaded = await mapPipelined(keys, PIPELINE_CONCURRENCY, key => this.readRecord(client, key));
+        records.push(...loaded);
         if (keys.length < BATCH) return records;
       }
     });
@@ -273,8 +294,12 @@ export class ToolCallIndexer {
     return { bytes: Buffer.from(page.data, "base64"), total: page.total, version: page.version };
   }
 
+  async lookupByContentHash(hash: string): Promise<string | undefined> {
+    return (await this.query<(string | null)[]>("dedup", { hashes: [hash] }))[0] ?? undefined;
+  }
+
   async lookupByContent(toolName: string, resultText: string): Promise<string | undefined> {
-    return (await this.query<(string | null)[]>("dedup", { hashes: [hashToolResult(toolName, resultText)] }))[0] ?? undefined;
+    return this.lookupByContentHash(hashToolResult(toolName, resultText));
   }
 
   private reserve(calls: Call[], reuse: boolean) {
@@ -413,19 +438,31 @@ export class ToolCallIndexer {
     assertValid?: () => void;
   }): Promise<SummaryToolCallRef[]> {
     const refs = await this.reserve(records, true);
-    const current = await this.getRecordGroups(records.map(record => occKey(record.toolCallId, record.resultTimestamp)), false);
+    const keys = records.map(record => occKey(record.toolCallId, record.resultTimestamp));
+    const current = await this.getRecordGroups(keys, false);
+    const matchedIndices: number[] = [];
+    for (let i = 0; i < records.length; i++) {
+      const existing = current[i]?.[0];
+      if (existing !== undefined && this.sameArchive(existing, records[i]!)) matchedIndices.push(i);
+    }
+    const existingRefs = matchedIndices.length
+      ? await this.summaries<string[]>(matchedIndices.map(i => [keys[i]!]), "refs")
+      : [];
+    const oldRefByIndex = new Map<number, string | undefined>();
+    for (let j = 0; j < matchedIndices.length; j++) oldRefByIndex.set(matchedIndices[j]!, existingRefs[j]?.[0]);
+
     const chosen: SummaryToolCallRef[] = [], changed: ToolCallRecord[] = [], changedRefs: SummaryToolCallRef[] = [];
     for (const [i, record] of records.entries()) {
       opts.assertValid?.();
       const ref = refs[i]!, existing = current[i]?.[0];
-      const matches = existing !== undefined && this.sameArchive(existing, record);
-      if (matches && await this.archiveExists(existing, record)) {
-        const oldRef = await this.getShortRefForToolCallId(occKey(record.toolCallId, record.resultTimestamp));
+      const matches = oldRefByIndex.has(i);
+      if (matches && existing && await this.archiveExists(existing, record)) {
+        const oldRef = oldRefByIndex.get(i);
         if (oldRef) { chosen.push({ ...ref, shortId: oldRef }); continue; }
       }
       if (record.resultText.length >= opts.spillThreshold) await spillToolResult(record, opts);
       if (!await this.archiveExists(record)) throw Error("Execution archive unavailable");
-      if (matches && !existing.archiveOnly) record.archiveOnly = false;
+      if (matches && existing && !existing.archiveOnly) record.archiveOnly = false;
       chosen.push(ref); changedRefs.push(ref); changed.push(record);
     }
     opts.assertValid?.();

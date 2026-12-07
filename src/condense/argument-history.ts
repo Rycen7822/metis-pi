@@ -22,11 +22,12 @@ export function argumentCandidates(entries: Array<{ sourceEntry: any; messages: 
   const rows = entries.flatMap(entry => entry.messages.map(message => ({ message, entry: entry.sourceEntry })));
   let latest = -1;
   rows.forEach((row, index) => { if (callsOf(row.message).length) latest = index; });
+  const existingStarts = new Set(existing.map(group => group.sourceIds[0]));
   const candidates: Array<{ group: ArgumentHistory; batch: CapturedBatch }> = [];
   for (let i = 0; i < latest; i++) {
     const start = rows[i]!;
     const calls = callsOf(start.message);
-    if (!calls.length || existing.some(group => group.sourceIds[0] === start.entry.id)) continue;
+    if (!calls.length || existingStarts.has(start.entry.id)) continue;
     let end = i + 1;
     while (end < rows.length && rows[end]!.message.role === "toolResult") end++;
     const span = rows.slice(i, end);

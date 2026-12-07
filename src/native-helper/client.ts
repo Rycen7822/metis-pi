@@ -616,19 +616,24 @@ export class NativeHelperClient {
 	}
 
 	private handleChunk(chunk: string, onOverflow: () => void): void {
+		const prevLen = this.stdoutBuffer.length;
 		this.stdoutBuffer += chunk;
 		if (this.stdoutBuffer.length > MAX_STDOUT_LINE_BYTES) {
 			onOverflow();
 			return;
 		}
-		let newline = this.stdoutBuffer.indexOf("\n");
+		let start = 0;
+		let newline = this.stdoutBuffer.indexOf("\n", prevLen);
 		while (newline !== -1) {
-			const line = this.stdoutBuffer.slice(0, newline).trim();
-			this.stdoutBuffer = this.stdoutBuffer.slice(newline + 1);
+			const line = this.stdoutBuffer.slice(start, newline).trim();
+			start = newline + 1;
 			if (line.length > 0) {
 				this.handleResponseLine(line);
 			}
-			newline = this.stdoutBuffer.indexOf("\n");
+			newline = this.stdoutBuffer.indexOf("\n", start);
+		}
+		if (start > 0) {
+			this.stdoutBuffer = start < this.stdoutBuffer.length ? this.stdoutBuffer.slice(start) : "";
 		}
 	}
 

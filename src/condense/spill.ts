@@ -285,9 +285,14 @@ export function blobPathFor(sessionDir: string, sessionId: string, toolCallId: s
 
 /** Head of `text` capped at `maxBytes` (UTF-8 safe), preferring a line boundary. */
 export function headPreview(text: string, maxBytes: number): string {
-  const buf = Buffer.from(text, "utf8");
-  if (buf.length <= maxBytes) return text;
-  let end = maxBytes;
+  if (maxBytes <= 0) return "";
+  // Each UTF-16 code unit encodes to >= 1 UTF-8 byte (lone surrogates to 3 bytes),
+  // so slicing maxBytes + 1 code units is guaranteed to cover maxBytes + 1 UTF-8 bytes
+  // while keeping valid surrogate pairs at the cut intact.
+  const bounded = text.length > maxBytes + 1 ? text.slice(0, maxBytes + 1) : text;
+  const buf = Buffer.from(bounded, "utf8");
+  if (buf.length <= maxBytes && bounded.length === text.length) return text;
+  let end = Math.min(maxBytes, buf.length);
   while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
   let slice = buf.subarray(0, end).toString("utf8");
   const lastNl = slice.lastIndexOf("\n");
@@ -307,26 +312,33 @@ type SpillableRecord = Pick<ToolCallRecord,
 
 /** A later archive attempt must not alter the bytes named by an existing journal row. */
 export async function spillToolResult(record: SpillableRecord, options: {
-  sessionDir: string; sessionId: string; spillPreviewBytes: number; assertValid?: () => void;
+  sessionDir: string; sessionId: string; spillPreviewBytes: number; assertValid?: () => void; contentHash?: string;
 }): Promise<void> {
   const { sessionDir, sessionId, spillPreviewBytes, assertValid } = options;
   const { toolCallId, resultTimestamp, toolName, resultText } = record;
-  const contentHash = hashToolResult(toolName, resultText);
+  let contentHash = options.contentHash;
   const key = occKey(toolCallId, resultTimestamp);
-  const target = blobPathFor(sessionDir, sessionId, `${key}:${contentHash}`);
   const directory = blobDirFor(sessionDir, sessionId);
   const temporary = join(directory, `.pending-${randomUUID()}`);
   let native: NativeWriteBlobResult | undefined;
+  let target: string;
   try {
     assertValid?.();
     if (resultText.length <= MAX_NATIVE_WRITE_BLOB_CHARS) {
-      native = await writeBlobNative({ target_path: temporary, text: resultText, preview_max_bytes: spillPreviewBytes });
+      native = await writeBlobNative({
+        target_path: temporary,
+        text: resultText,
+        ...(contentHash ? {} : { tool_name: toolName }),
+        preview_max_bytes: spillPreviewBytes,
+      });
     }
     if (!native) {
       await mkdir(directory, { recursive: true, mode: 0o700 });
       assertValid?.();
       await writeFile(temporary, resultText, { encoding: "utf-8", mode: 0o600 });
     }
+    contentHash ??= native?.content_hash ?? hashToolResult(toolName, resultText);
+    target = blobPathFor(sessionDir, sessionId, `${key}:${contentHash}`);
     assertValid?.();
     await rename(temporary, target);
   } catch (error) {
@@ -379,8 +391,10 @@ export async function spillOversizedBatch(args: {
 
     const key = occKey(tc.toolCallId, tc.resultTimestamp);
 
+    let precomputedHash: string | undefined;
     if (config.dedupByContentHash) {
-      const original = await indexer.lookupByContent(tc.toolName, tc.resultText);
+      precomputedHash = hashToolResult(tc.toolName, tc.resultText);
+      const original = await indexer.lookupByContentHash(precomputedHash);
       if (original && original !== key) {
         await beforeIndex();
         await indexer.registerDuplicate(key, original, appendEntry, { ...tc, turnIndex: batch.turnIndex, timestamp: batch.timestamp });
@@ -390,7 +404,7 @@ export async function spillOversizedBatch(args: {
     }
 
     try {
-      await spillToolResult(tc, { sessionDir, sessionId, spillPreviewBytes: config.spillPreviewBytes });
+      await spillToolResult(tc, { sessionDir, sessionId, spillPreviewBytes: config.spillPreviewBytes, contentHash: precomputedHash });
     } catch (error) {
       console.error(`spill: failed to write sidecar for ${tc.toolCallId}:`, error);
       continue;

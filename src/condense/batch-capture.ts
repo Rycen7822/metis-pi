@@ -5,7 +5,7 @@ import type { CapturedBatch, CapturedToolCall, BatchingMode } from "./types.ts";
 import { occKey, resultTimestampOf } from "./occurrence-key.ts";
 import { isConversationBoundary } from "./chain-detector.ts";
 import { hasProtectedNestedResults } from "./protected.ts";
-import { prepareBatch } from "./packing.ts";
+import { packToolResult } from "./packing.ts";
 import { detachString } from "../detach-string.ts";
 
 /**
@@ -342,6 +342,16 @@ export function serializeBatchForSummarizer(batch: CapturedBatch, inputChars = S
  */
 export function groupBatchesByMode(batches: CapturedBatch[], mode: BatchingMode, inputChars = SUMMARY_INPUT_CHARS): CapturedBatch[] {
   const out: CapturedBatch[] = [];
+  const packedByCall = new WeakMap<CapturedToolCall, CapturedToolCall>();
+  const packCall = (call: CapturedToolCall): CapturedToolCall => {
+    let cached = packedByCall.get(call);
+    if (!cached) {
+      const packed = packToolResult(call);
+      cached = packed === undefined ? call : { ...call, resultText: packed };
+      packedByCall.set(call, cached);
+    }
+    return cached;
+  };
   for (const batch of batches) {
     if (!batch.toolCalls.length) {
       out.push(batch);
@@ -362,11 +372,14 @@ export function groupBatchesByMode(batches: CapturedBatch[], mode: BatchingMode,
       } : undefined;
       // A text group can contain dozens of tool steps. Limit one model's
       // work so the three-request window can actually shorten final-reply waits.
-      if (candidate && candidate.toolCalls.length <= 24 && serializeBatchForSummarizer(prepareBatch(candidate).candidate, inputChars) !== undefined) {
-        out[out.length - 1] = candidate;
-      } else {
-        out.push({ ...batch, ...sourceTurn, toolCalls: [tc] });
+      if (candidate && candidate.toolCalls.length <= 24) {
+        const packedCandidate = { ...candidate, toolCalls: candidate.toolCalls.map(packCall) };
+        if (serializeBatchForSummarizer(packedCandidate, inputChars) !== undefined) {
+          out[out.length - 1] = candidate;
+          continue;
+        }
       }
+      out.push({ ...batch, ...sourceTurn, toolCalls: [tc] });
     }
   }
   return out;

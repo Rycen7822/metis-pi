@@ -500,10 +500,8 @@ fn unavailable(reason: impl Into<String>) -> WriteDiffResult {
     }
 }
 
-pub fn handle_write_diff_rows(payload: Value) -> Result<Value, String> {
-    let req: DiffRowsRequest =
-        serde_json::from_value(payload).map_err(|e| format!("invalid write_diff_rows params: {e}"))?;
-    let resp = match build_diff_rows(&req.before, &req.after) {
+fn handle_write_diff_rows_req(req: DiffRowsRequest) -> BuildDiffRowsResult {
+    match build_diff_rows(&req.before, &req.after) {
         Some((rows, added, removed)) => BuildDiffRowsResult {
             ok: true,
             rows: Some(rows),
@@ -516,13 +514,16 @@ pub fn handle_write_diff_rows(payload: Value) -> Result<Value, String> {
             added: None,
             removed: None,
         },
-    };
-    serde_json::to_value(resp).map_err(|e| e.to_string())
+    }
 }
 
-pub fn handle_write_diff_file(payload: Value) -> Result<Value, String> {
-    let req: WriteDiffFileRequest =
-        serde_json::from_value(payload).map_err(|e| format!("invalid write_diff_file params: {e}"))?;
+pub fn handle_write_diff_rows(payload: Value) -> Result<Value, String> {
+    let req: DiffRowsRequest =
+        serde_json::from_value(payload).map_err(|e| format!("invalid write_diff_rows params: {e}"))?;
+    serde_json::to_value(handle_write_diff_rows_req(req)).map_err(|e| e.to_string())
+}
+
+fn handle_write_diff_file_req(req: WriteDiffFileRequest) -> Result<WriteDiffResult, String> {
     let post = snapshot_file(&req.path);
     if req.oversized_expected
         && post.error.is_none()
@@ -531,10 +532,9 @@ pub fn handle_write_diff_file(payload: Value) -> Result<Value, String> {
         && post.existed
         && post.content.is_some()
     {
-        return serde_json::to_value(unavailable(
+        return Ok(unavailable(
             "post-write mismatch (content changed by another writer)",
-        ))
-        .map_err(|e| e.to_string());
+        ));
     }
 
     let result = if let Some(err) = req.pre_error {
@@ -555,10 +555,9 @@ pub fn handle_write_diff_file(payload: Value) -> Result<Value, String> {
         let post_content = post.content.as_deref().unwrap_or("");
         if let Some(ref expected) = req.expected_content {
             if post_content != expected.as_str() {
-                return serde_json::to_value(unavailable(
+                return Ok(unavailable(
                     "post-write mismatch (content changed by another writer)",
-                ))
-                .map_err(|e| e.to_string());
+                ));
             }
         }
         let target = req.expected_content.as_deref().unwrap_or(post_content);
@@ -596,7 +595,36 @@ pub fn handle_write_diff_file(payload: Value) -> Result<Value, String> {
         }
     };
 
+    Ok(result)
+}
+
+pub fn handle_write_diff_file(payload: Value) -> Result<Value, String> {
+    let req: WriteDiffFileRequest =
+        serde_json::from_value(payload).map_err(|e| format!("invalid write_diff_file params: {e}"))?;
+    let result = handle_write_diff_file_req(req)?;
     serde_json::to_value(result).map_err(|e| e.to_string())
+}
+
+pub fn dispatch_op_raw(op: &str, raw: &str) -> Option<Result<Box<serde_json::value::RawValue>, String>> {
+    match op {
+        "write_diff_rows" => Some(
+            serde_json::from_str::<DiffRowsRequest>(raw)
+                .map_err(|e| format!("invalid write_diff_rows params: {e}"))
+                .and_then(|req| {
+                    serde_json::value::to_raw_value(&handle_write_diff_rows_req(req))
+                        .map_err(|e| e.to_string())
+                }),
+        ),
+        "write_diff_file" => Some(
+            serde_json::from_str::<WriteDiffFileRequest>(raw)
+                .map_err(|e| format!("invalid write_diff_file params: {e}"))
+                .and_then(|req| {
+                    let value = handle_write_diff_file_req(req)?;
+                    serde_json::value::to_raw_value(&value).map_err(|e| e.to_string())
+                }),
+        ),
+        _ => None,
+    }
 }
 
 pub fn dispatch_op(op: &str, payload: Value) -> Option<Result<Value, String>> {

@@ -98,8 +98,13 @@ export async function pruneMessages(
   const projected = evidence ?? await indexer.projection(projectionCalls(messages));
   let pruned = false;
   const inGrace = inGraceRecoveryToolCallIds(messages, recoveryGraceTurns);
-  const next = messages.map((msg) => {
-    if (msg.role !== "toolResult" || editedToolIds.has(msg.toolCallId)) return msg;
+  let next: any[] | undefined;
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i];
+    if (msg.role !== "toolResult" || editedToolIds.has(msg.toolCallId)) {
+      if (next) next[i] = msg;
+      continue;
+    }
 
     // Fail-closed: when the message carries a timestamp, the occurrence key
     // is tried first. The bare id is consulted only as a fallback, and only
@@ -113,15 +118,19 @@ export async function pruneMessages(
     // Render-time re-check: a record summarized before protectedPaths
     // covered it is repaired here — the raw toolResult still lives in the
     // session JSONL, so skipping the stub restores it verbatim.
-    if (!record || record.archiveOnly || record.metadataUnavailable || inGrace.has(key)) return msg;
-    if (protection && isProtected(record.toolName, { path: record.argumentPath }, protection)) {
-      return msg;
+    if (!record || record.archiveOnly || record.metadataUnavailable || inGrace.has(key)
+      || (protection && isProtected(record.toolName, { path: record.argumentPath }, protection))) {
+      if (next) next[i] = msg;
+      continue;
     }
-    pruned = true;
-    return toolResultStub(msg, record, record.ref);
-  });
+    if (!next) {
+      next = messages.slice();
+      pruned = true;
+    }
+    next[i] = toolResultStub(msg, record, record.ref);
+  }
 
-  let current: any[] = pruned ? next : messages;
+  let current: any[] = next ?? messages;
 
   if (supersede) {
     const afterSupersede = applySupersede(current, supersede.state, supersede.isProtected);

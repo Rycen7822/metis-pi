@@ -120,6 +120,11 @@ function chainGain(counts: TokenComparison): number {
 
 const isInteractiveUi = (ctx: { mode?: unknown }): boolean => ctx.mode === "tui" || ctx.mode === "native-ui";
 
+const asyncProjectionCache = new WeakMap<
+  object,
+  { sessionId: string; leaf: string | null; metaLen: number; projection: NativeProjection }
+>();
+
 /** Let the TUI read cooperatively; publication guards remain synchronous and content-based. */
 async function readProjection(ctx: ExtensionContext, signal = ctx.signal): Promise<NativeProjection> {
   const manager = ctx.sessionManager;
@@ -128,9 +133,20 @@ async function readProjection(ctx: ExtensionContext, signal = ctx.signal): Promi
     return manager.buildSessionProjection(MESSAGE_SOURCES);
   }
   const leaf = manager.getLeafId();
+  const sessionId = manager.getSessionId();
+  const metaLen = typeof manager.getBranchMetadata === "function" ? manager.getBranchMetadata().length : -1;
+  const cached = asyncProjectionCache.get(manager);
+  if (cached && cached.sessionId === sessionId && cached.leaf === leaf && cached.metaLen === metaLen) {
+    return cached.projection;
+  }
   const projection = await manager.buildSessionProjectionAsync({ ...MESSAGE_SOURCES, signal });
   signal?.throwIfAborted();
-  if (leaf === manager.getLeafId()) return projection;
+  const afterLeaf = manager.getLeafId();
+  const afterMetaLen = typeof manager.getBranchMetadata === "function" ? manager.getBranchMetadata().length : -1;
+  if (leaf === afterLeaf) {
+    asyncProjectionCache.set(manager, { sessionId, leaf, metaLen: afterMetaLen, projection });
+    return projection;
+  }
   // Parallel summary receipts can advance the journal without changing the input or source branch.
   for (const entry of reverseBranchEntryReferences(manager)) {
     if (entry.id === leaf) return projection;
@@ -1040,36 +1056,41 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
           candidates.map((candidate) => candidate.group),
           argumentProtection, fingerprints,
         );
-        if (after !== before && JSON.stringify(after).length < JSON.stringify(before).length) {
-          await archiveBatches(
-            candidates.map(({ batch }) => batch),
-            { indexer, ...archiveOptions(ctx.sessionManager), appendEntry: appendEntry! },
-          );
-          assertPendingOwnership();
-          const current = (await projectContext(ctx.sessionManager.buildSessionProjection(MESSAGE_SOURCES).messages,
-            ctx.model?.api, { ctx })).messages;
-          if (
-            currentConfig.value.enabled &&
-            JSON.stringify(effectiveProtection()) === JSON.stringify(argumentProtection) &&
-            JSON.stringify(current) === JSON.stringify(before)
-          ) {
-            for (const { group } of candidates) {
-              appendEntry!(ARGUMENT_HISTORY, group);
-              argumentHistory.push(group);
-              actions.argumentGroups++;
-            }
-            const keys = new Set(candidates.flatMap((candidate) => candidate.group.keys));
-            batches = batches
-              .map((batch) => ({
-                ...batch,
-                toolCalls: batch.toolCalls.filter((call) => !keys.has(occKey(call.toolCallId, call.resultTimestamp))),
-              }))
-              .filter((batch) => batch.toolCalls.length);
-            publishedAliasesOrArchives = true;
-            argumentCharsSaved += JSON.stringify(before).length - JSON.stringify(after).length;
-            firstChangedMessage = before.findIndex(
-              (message: any, index: number) => JSON.stringify(message) !== JSON.stringify(after[index]),
+        if (after !== before) {
+          const argMeasure = jsonSizes.measurePair(before, after);
+          if (argMeasure.afterChars < argMeasure.beforeChars) {
+            await archiveBatches(
+              candidates.map(({ batch }) => batch),
+              { indexer, ...archiveOptions(ctx.sessionManager), appendEntry: appendEntry! },
             );
+            assertPendingOwnership();
+            const current = (await projectContext(ctx.sessionManager.buildSessionProjection(MESSAGE_SOURCES).messages,
+              ctx.model?.api, { ctx })).messages;
+            const sameProjection = current.length === before.length
+              && current.every((m: any, idx: number) => m === before[idx] || JSON.stringify(m) === JSON.stringify(before[idx]));
+            if (
+              currentConfig.value.enabled &&
+              JSON.stringify(effectiveProtection()) === JSON.stringify(argumentProtection) &&
+              sameProjection
+            ) {
+              for (const { group } of candidates) {
+                appendEntry!(ARGUMENT_HISTORY, group);
+                argumentHistory.push(group);
+                actions.argumentGroups++;
+              }
+              const keys = new Set(candidates.flatMap((candidate) => candidate.group.keys));
+              batches = batches
+                .map((batch) => ({
+                  ...batch,
+                  toolCalls: batch.toolCalls.filter((call) => !keys.has(occKey(call.toolCallId, call.resultTimestamp))),
+                }))
+                .filter((batch) => batch.toolCalls.length);
+              publishedAliasesOrArchives = true;
+              argumentCharsSaved += argMeasure.beforeChars - argMeasure.afterChars;
+              firstChangedMessage = before.findIndex(
+                (message: any, index: number) => message !== after[index] && JSON.stringify(message) !== JSON.stringify(after[index]),
+              );
+            }
           }
         }
       }
@@ -1906,7 +1927,10 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     bootTimer = undefined;
     try { projectionContext?.ui.setWidget("pruner-boot", undefined, { placement: "belowEditor" }); } catch { /* Previous UI may be gone. */ }
   };
-  const releasedToolResults = new Map<string, { deltaChars: number; stubText: string; entryId?: string }>();
+  const releasedToolResults = new Map<
+    string,
+    { deltaChars: number; stubText: string; entryId?: string; supersededPath?: string }
+  >();
   const restore = (ctx: ExtensionContext) => {
     indexer.bindSession(ctx.sessionManager);
     resetProjectedUsage();
@@ -2099,6 +2123,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     pendingCount = 0;
     jsonSizes.clear();
     releasedToolResults.clear();
+    supersede.activated.clear();
     queuedSummaryKeys.clear();
     tokenEstimator.clear();
     deferredFinal = undefined;
@@ -2444,7 +2469,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
     // probes during turn_end/settlement. Measure only when the real context
     // consumer requests live-reclaim display data, never for those probes.
     return { messages, changed, measure: () => argumentsChanged || result.pruned
-      ? { beforeChars: jsonSizes.measure(argumentsChanged ? input : pruneInput), afterChars: jsonSizes.measure(messages) }
+      ? jsonSizes.measurePair(argumentsChanged ? input : pruneInput, messages)
       : { beforeChars: 0, afterChars: 0 } };
   };
 
@@ -2769,13 +2794,16 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       const known = new Set(await indexer.getChainStarts());
       const edited = sourceView.changedToolIds;
       const rawResolve = createRangeResolver(raw);
+      const maintenanceAttemptKey = () =>
+        `${manager.getLeafId() ?? ""}|${config}|${[...known].join(",")}|${ctx.model?.id ?? ""}|${ctx.getContextUsage()?.tokens ?? ""}`;
+      if (maintenanceAttemptKey() === lastMaintenanceSource) return;
       const candidates = closedChainCandidates(chains, known);
-      if (candidates.length === 0) return;
+      if (candidates.length === 0) { lastMaintenanceSource = maintenanceAttemptKey(); return; }
       const before = economicMessages((await projectContext(raw, ctx.model?.api, { ctx, source: sourceView, probe: true })).messages);
       const eligible = protectChainWorkingSet(candidates, raw, before, currentConfig.value.chainCompression).filter(chain =>
         !chainMatchesGrace(chain, grace) && chain.finalAssistantTimestamp !== deferredFinal?.timestamp
         && !chain.middleToolCallIds.some(id => edited.has(id)) && findCompressibleRange(chain, raw, rawResolve));
-      if (eligible.length === 0) return;
+      if (eligible.length === 0) { lastMaintenanceSource = maintenanceAttemptKey(); return; }
       const prefixTokens = [0];
       for (const message of before) prefixTokens.push(prefixTokens[prefixTokens.length - 1] + estimateTokens(message));
       const beforeTokens = prefixTokens[prefixTokens.length - 1];
@@ -2810,7 +2838,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       // A lone scoped candidate already has the more permissive forecast; only groups need a fresh fallback decision.
       const fallbackReady = (plans.length !== 1 || !plans[0].policy)
         && rewriteBudget.ready(beforeTokens, upperGain, chainConfig, emergency);
-      if (independent.length === 0 && !fallbackReady) return;
+      if (independent.length === 0 && !fallbackReady) { lastMaintenanceSource = maintenanceAttemptKey(); return; }
       const source = projectionFingerprint(raw);
       const attempt = source + config + [...known].join(",");
       if (attempt === lastMaintenanceSource) return;
@@ -2939,13 +2967,26 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
 
   const withDurableSummaries = async (messages: any[], api: string | undefined,
     options: ProjectionOptions & { source: ReturnType<typeof readSourceEdits> }, prefixOnly = false) => {
-    const durable = (await projectContext(options.source.projection.messages, api, { ...options, probe: true })).messages
+    const sourceMessages = options.source.projection.messages;
+    const sourceSummaries = sourceMessages.filter(
+      (message: any) => message.role === "custom" && message.customType === CUSTOM_TYPE_SUMMARY,
+    );
+    if (sourceSummaries.length === 0) return messages;
+    const existingSummaries = messages.filter(
+      (message: any) => message.role === "custom" && message.customType === CUSTOM_TYPE_SUMMARY,
+    );
+    const existingRefs = new Set<unknown>(existingSummaries);
+    let existingFingerprints: Set<string> | undefined;
+    const hasSummary = (message: any) => {
+      if (existingRefs.has(message)) return true;
+      existingFingerprints ??= new Set(existingSummaries.map((m: any) => projectionFingerprint([m])));
+      return existingFingerprints.has(projectionFingerprint([message]));
+    };
+    if (sourceSummaries.every(hasSummary)) return messages;
+    const durable = (await projectContext(sourceMessages, api, { ...options, probe: true })).messages
       .filter((message: any) => message.role === "custom" && message.customType === CUSTOM_TYPE_SUMMARY);
     if (durable.length === 0) return messages;
-    const identities = new Set(messages
-      .filter(message => message.role === "custom" && message.customType === CUSTOM_TYPE_SUMMARY)
-      .map(message => projectionFingerprint([message])));
-    const missing = durable.filter((message: any) => !identities.has(projectionFingerprint([message])));
+    const missing = durable.filter((message: any) => !hasSummary(message));
     if (!missing.length) return messages;
     if (!prefixOnly) return [...messages, ...missing];
     const sources = new Map<string, number>();
@@ -3016,7 +3057,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       assertCurrent(version);
       const signal = ctx.signal;
       try {
-        await delay(16, undefined, { signal });
+        await setImmediate(undefined, { signal });
       } catch (error) {
         // Cancelling this request is normal, not an extension failure. Use
         // the timer's signal: the host may already expose a newer request's.
@@ -3098,7 +3139,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       const protection = effectiveProtection();
       const inGrace = enabled ? inGraceRecoveryToolCallIds(event.messages, currentConfig.value.recoveryGraceTurns) : undefined;
       const keysToRestore = new Set<string>();
-      for (const key of releasedToolResults.keys()) {
+      for (const [key, released] of releasedToolResults.entries()) {
         if (!enabled) {
           keysToRestore.add(key);
           continue;
@@ -3106,6 +3147,17 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
         const bareId = bareToolCallId(key);
         if (source.editedToolIds.has(bareId) || inGrace?.has(key)) {
           keysToRestore.add(key);
+          continue;
+        }
+        if (released.supersededPath !== undefined) {
+          if (
+            occ.enabled()
+            || source.editedToolIds.size > 0
+            || !supersede.activated.has(key)
+            || !isProtected("read", { path: released.supersededPath }, protection)
+          ) {
+            keysToRestore.add(key);
+          }
           continue;
         }
         const record = evidence.get(key);
@@ -3183,9 +3235,9 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       const messages = cap === null ? baseMessages : capImages(baseMessages, cap) ?? baseMessages;
       return messages === event.messages ? undefined : { messages };
     }
-    const options = { ctx, source, readChainViews: readChainViewsForRequest(ctx, source) };
+    const options = { ctx, source, readChainViews: readChainViewsForRequest(ctx, source), evidence };
     const messages = await withDurableSummaries(baseMessages, ctx.model?.api, options);
-    const result = await projectContext(messages, ctx.model?.api, { ...options, evidence });
+    const result = await projectContext(messages, ctx.model?.api, options);
     assertCurrent(version);
     if (signal?.aborted || leaf !== ctx.sessionManager.getLeafId()) return;
     if (messages !== event.messages) result.changed = true;
@@ -3222,17 +3274,7 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       const protection = effectiveProtection();
       const replacements: { toolCallId: string; timestamp?: number; stubText: string }[] = [];
       let entryIdByKey: Map<string, string> | undefined;
-      for (const msg of baseMessages as any[]) {
-        if (msg?.role !== "toolResult" || keptRefs.has(msg)) continue;
-        const rawChars = estimateToolResultChars(msg);
-        if (rawChars < ARCHIVED_RELEASE_MIN_CHARS) continue;
-        const key = typeof msg.timestamp === "number" ? occKey(msg.toolCallId, msg.timestamp) : msg.toolCallId;
-        if (projectedStubByKey.get(key) === null) continue;
-        const record = evidence.get(key);
-        if (!record || record.archiveOnly || record.metadataUnavailable || record.archiveComplete === false) continue;
-        if (isProtected(record.toolName, { path: record.argumentPath }, protection)) continue;
-        const stubText = projectedStubByKey.get(key) ?? toolResultStub(msg, record, record.ref).content?.[0]?.text;
-        if (typeof stubText !== "string" || stubText.length >= rawChars) continue;
+      const ensureEntryIdByKey = () => {
         if (!entryIdByKey) {
           entryIdByKey = new Map<string, string>();
           for (const entry of projection.entries) {
@@ -3243,12 +3285,49 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
             }
           }
         }
+        return entryIdByKey;
+      };
+      for (const msg of baseMessages as any[]) {
+        if (msg?.role !== "toolResult" || keptRefs.has(msg)) continue;
+        const rawChars = estimateToolResultChars(msg);
+        if (rawChars < ARCHIVED_RELEASE_MIN_CHARS) continue;
+        const key = typeof msg.timestamp === "number" ? occKey(msg.toolCallId, msg.timestamp) : msg.toolCallId;
+        const projectedStub = projectedStubByKey.get(key);
+        if (projectedStub === null) continue;
+        const record = evidence.get(key);
+        let stubText: string | undefined;
+        let supersededPath: string | undefined;
+        if (
+          record && !record.archiveOnly && !record.metadataUnavailable && record.archiveComplete !== false
+          && !isProtected(record.toolName, { path: record.argumentPath }, protection)
+        ) {
+          stubText = projectedStub ?? toolResultStub(msg, record, record.ref).content?.[0]?.text;
+        } else if (
+          !occ.enabled()
+          && supersede.activated.has(key)
+          && typeof projectedStub === "string"
+          && projectedStub.startsWith("[Superseded: ")
+        ) {
+          const match = /^\[Superseded: (.+?) was read again later in this conversation/.exec(projectedStub);
+          const entryId = match ? ensureEntryIdByKey().get(key) : undefined;
+          if (match && entryId) {
+            stubText = projectedStub;
+            supersededPath = match[1];
+          }
+        }
+        if (typeof stubText !== "string" || stubText.length >= rawChars) continue;
+        const entryId = ensureEntryIdByKey().get(key);
         replacements.push({
           toolCallId: msg.toolCallId,
           timestamp: typeof msg.timestamp === "number" ? msg.timestamp : undefined,
           stubText,
         });
-        releasedToolResults.set(key, { deltaChars: rawChars - stubText.length, stubText, entryId: entryIdByKey.get(key) });
+        releasedToolResults.set(key, {
+          deltaChars: rawChars - stubText.length,
+          stubText,
+          entryId,
+          ...(supersededPath !== undefined ? { supersededPath } : {}),
+        });
       }
       if (replacements.length > 0) pi.releaseArchivedToolResults(replacements);
     }
@@ -3322,6 +3401,9 @@ export function createCondenseRuntime(pi: ExtensionAPI) {
       nativeCompaction?.finish();
       contextMetrics.clear();
       jsonSizes.clear();
+      releasedToolResults.clear();
+      argumentHistory = [];
+      supersede.activated.clear();
       maintenanceNext = undefined; maintenanceAbort?.abort(); tokenEstimator.clear(); sharedValidations.clear();
       const closedIndex = indexer.releaseNativeState();
       activeFlushAbort?.abort();

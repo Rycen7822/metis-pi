@@ -272,12 +272,18 @@ export function registerQueryTool(pi: ExtensionAPI, indexer: ToolCallIndexer,
       if (current.selection !== selection || current.index >= selected.length)
         throw new Error("Recall cursor no longer matches this session, branch or selection. Start a new query.");
       const results: Page[] = [];
+      let resultsBodyBytes = 0;
       const render = (pages: Page[], next: Cursor) =>
         JSON.stringify({
           results: pages,
           nextCursor: next.index < selected.length ? encode(next) : null,
           eof: next.index >= selected.length,
         });
+      const renderedBytesWith = (extraPage: Page, next: Cursor): number => {
+        const shellBytes = Buffer.byteLength(render([], next), "utf8");
+        const pageBytes = Buffer.byteLength(JSON.stringify(extraPage), "utf8");
+        return shellBytes + resultsBodyBytes + (results.length > 0 ? 1 : 0) + pageBytes;
+      };
       while (current.index < selected.length) {
         signal?.throwIfAborted();
         const material = selected[current.index]!;
@@ -351,7 +357,7 @@ export function registerQueryTool(pi: ExtensionAPI, indexer: ToolCallIndexer,
             while (low < high) {
               const middle = Math.ceil((low + high) / 2);
               const c = candidate(middle);
-              if (Buffer.byteLength(render([...results, c.page], c.next)) <= budget) low = middle;
+              if (renderedBytesWith(c.page, c.next) <= budget) low = middle;
               else high = middle - 1;
             }
             const chosen = candidate(low);
@@ -363,10 +369,12 @@ export function registerQueryTool(pi: ExtensionAPI, indexer: ToolCallIndexer,
             next = chosen.next;
           }
         }
-        if (Buffer.byteLength(render([...results, page], next)) > budget) {
+        if (renderedBytesWith(page, next) > budget) {
           if (results.length) break;
           throw new Error("Recall metadata exceeds the output budget; use a short ref.");
         }
+        const pageJsonBytes = Buffer.byteLength(JSON.stringify(page), "utf8");
+        resultsBodyBytes += (results.length > 0 ? 1 : 0) + pageJsonBytes;
         results.push(page);
         current = next;
         if (!page.complete && !page.error) break;

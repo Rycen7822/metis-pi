@@ -41,8 +41,9 @@ export function retainSources(
   const legacy = new Map<string, SourceQuote>();
   const retained = new Map<string, Obligation>();
   const history: string[] = [];
+  const effectiveSet = new Set(effective);
   for (const { sourceEntry: entry, messages } of entries) {
-    if (!messages.some(message => isDerived(message) && effective.includes(message))) continue;
+    if (!messages.some(message => isDerived(message) && effectiveSet.has(message))) continue;
     history.push(entry.id);
     const previous = storedSources(entry, messages);
     if (previous) {

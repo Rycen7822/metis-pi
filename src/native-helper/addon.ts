@@ -15,19 +15,25 @@ export interface NativeAddon {
 const require = createRequire(import.meta.url);
 let cachedPath: string | undefined;
 let cachedAddon: NativeAddon | null = null;
+let cachedEnvKey: string | undefined;
+let cachedResolvedPath: string | undefined;
+const BUNDLED_ADDON_PATH = fileURLToPath(
+	new URL(`../../assets/native-tools/addon/${process.platform}-${process.arch}/metis_native.node`, import.meta.url),
+);
 
 function resolveAddonPath(): string | undefined {
 	if (process.env["METIS_DISABLE_NATIVE_ADDON"] === "1") return undefined;
 	const override = process.env["METIS_NATIVE_ADDON_PATH"];
+	const envKey = override === undefined ? "__default__" : `override:${override}`;
+	if (cachedEnvKey === envKey) return cachedResolvedPath;
+	cachedEnvKey = envKey;
 	if (override !== undefined) {
 		const trimmed = override.trim();
-		return trimmed && existsSync(trimmed) ? trimmed : undefined;
+		cachedResolvedPath = trimmed && existsSync(trimmed) ? trimmed : undefined;
+		return cachedResolvedPath;
 	}
-	const { platform, arch } = process;
-	const bundled = fileURLToPath(
-		new URL(`../../assets/native-tools/addon/${platform}-${arch}/metis_native.node`, import.meta.url),
-	);
-	return existsSync(bundled) ? bundled : undefined;
+	cachedResolvedPath = existsSync(BUNDLED_ADDON_PATH) ? BUNDLED_ADDON_PATH : undefined;
+	return cachedResolvedPath;
 }
 
 export function loadNativeAddon(respectHelperOverride = true): NativeAddon | undefined {

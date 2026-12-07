@@ -140,24 +140,49 @@ export function applyChainCompressions(
     resolved.push({ entry, ...range });
   }
 
+  const orderByStart = resolved.map((_, index) => index).sort(
+    (a, b) => resolved[a]!.startIndex - resolved[b]!.startIndex || a - b,
+  );
+  const nested = new Uint8Array(resolved.length);
+  let maxEnd = -1;
+  for (let i = 0; i < orderByStart.length;) {
+    const start = resolved[orderByStart[i]!]!.startIndex;
+    let j = i;
+    while (j < orderByStart.length && resolved[orderByStart[j]!]!.startIndex === start) j++;
+    if (maxEnd > start) {
+      for (let k = i; k < j; k++) nested[orderByStart[k]!] = 1;
+    }
+    for (let k = i; k < j; k++) {
+      const end = resolved[orderByStart[k]!]!.endIndex;
+      if (end > maxEnd) maxEnd = end;
+    }
+    i = j;
+  }
+
   const accepted: typeof resolved = [];
   const claimedStart = new Set<number>();
-  for (const candidate of resolved) {
-    const loser = resolved.find(
-      (other) => other !== candidate && candidate.startIndex > other.startIndex && candidate.startIndex < other.endIndex,
-    );
-    if (loser || claimedStart.has(candidate.startIndex)) {
+  for (let idx = 0; idx < resolved.length; idx++) {
+    const candidate = resolved[idx]!;
+    const isNested = nested[idx] === 1;
+    if (isNested || claimedStart.has(candidate.startIndex)) {
       // Same DiagnosticKind as a genuinely unresolvable boundary, but a
       // distinct dedup-key prefix: this is a benign, expected skip (nested or
       // duplicate range), not a compression failure. Keeping the kind fixed
       // to the spec's set while still making the two cases greppable.
-      diagnostics?.report(
-        "unresolved-range",
-        `overlap:${candidate.entry.blockId}`,
-        loser
-          ? `blockId=${candidate.entry.blockId} skipped: range nests inside blockId=${loser.entry.blockId}`
-          : `blockId=${candidate.entry.blockId} skipped: range duplicates startIndex=${candidate.startIndex} already claimed`,
-      );
+      if (diagnostics) {
+        const loser = isNested
+          ? resolved.find(
+            (other) => other !== candidate && candidate.startIndex > other.startIndex && candidate.startIndex < other.endIndex,
+          )
+          : undefined;
+        diagnostics.report(
+          "unresolved-range",
+          `overlap:${candidate.entry.blockId}`,
+          loser
+            ? `blockId=${candidate.entry.blockId} skipped: range nests inside blockId=${loser.entry.blockId}`
+            : `blockId=${candidate.entry.blockId} skipped: range duplicates startIndex=${candidate.startIndex} already claimed`,
+        );
+      }
       continue;
     }
     claimedStart.add(candidate.startIndex);
@@ -173,7 +198,7 @@ export function applyChainCompressions(
   const droppedBareIds = new Set<string>();
   const droppedOccKeys = new Set<string>();
   const protectedByBlock = new Map<string, { tool: string; text: string }[]>();
-  const groups = new Map<string, { entry: SingleChainCompressionEntry; startIndex: number; bodies: string[] }>();
+  const groups = new Map<string, { entry: SingleChainCompressionEntry; startIndex: number; bodies: string[]; refSet: Set<string> }>();
 
   for (const { entry, startIndex, endIndex } of accepted) {
     // An existing body proves only its original coverage. Never hide additional
@@ -220,12 +245,22 @@ export function applyChainCompressions(
     const group = groups.get(entry.blockId);
     if (group) {
       group.bodies.push(summaryTextForChain(entry));
-      group.entry = { ...group.entry, toolRefs: [...new Set([...group.entry.toolRefs, ...entry.toolRefs])] };
-    } else groups.set(entry.blockId, { entry: { ...entry }, startIndex, bodies: [summaryTextForChain(entry)] });
+      for (const ref of entry.toolRefs) group.refSet.add(ref);
+    } else {
+      groups.set(entry.blockId, {
+        entry: { ...entry },
+        startIndex,
+        bodies: [summaryTextForChain(entry)],
+        refSet: new Set(entry.toolRefs),
+      });
+    }
   }
   for (const [blockId, group] of groups) {
+    const mergedEntry = group.refSet.size === group.entry.toolRefs.length
+      ? group.entry
+      : { ...group.entry, toolRefs: [...group.refSet] };
     insertAfterIndex.set(group.startIndex, buildSyntheticChainMessage(
-      group.entry,
+      mergedEntry,
       group.bodies.join("\n\n"),
       blockSummaryLookup,
       protectedByBlock.get(blockId) ?? [],

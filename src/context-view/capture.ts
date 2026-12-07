@@ -35,36 +35,78 @@ export function saveContextViewIconStyle(agentDir: string, iconStyle: IconStyleN
   } catch {}
 }
 
+interface PendingSnapshot {
+  id: number;
+  wireSummary?: WireSummary;
+  materialize: () => RequestSnapshot;
+}
+
 export class SnapshotStore {
   private latest?: RequestSnapshot;
+  private pending?: PendingSnapshot;
   private readonly listeners = new Set<(snap: RequestSnapshot | undefined) => void>();
 
+  hasListeners(): boolean {
+    return this.listeners.size > 0;
+  }
+
+  private isStaleId(id: number): boolean {
+    const currentId = this.pending?.id ?? this.latest?.id;
+    return currentId !== undefined && id < currentId;
+  }
+
+  private notify(snap: RequestSnapshot | undefined): void {
+    for (const fn of this.listeners) fn(snap);
+  }
+
   get(): RequestSnapshot | undefined {
+    if (this.pending) {
+      const pending = this.pending;
+      this.pending = undefined;
+      const snap = pending.materialize();
+      this.latest = pending.wireSummary && !snap.wireSummary
+        ? { ...snap, wireSummary: pending.wireSummary }
+        : snap;
+    }
     return this.latest;
   }
 
   publish(snapshot: RequestSnapshot): void {
-    if (this.latest && snapshot.id < this.latest.id) return;
+    if (this.isStaleId(snapshot.id)) return;
+    this.pending = undefined;
     this.latest = snapshot;
-    for (const fn of this.listeners) fn(this.latest);
+    this.notify(this.latest);
+  }
+
+  publishLazy(id: number, materialize: () => RequestSnapshot): void {
+    if (this.isStaleId(id)) return;
+    this.latest = undefined;
+    this.pending = { id, materialize };
+    if (this.listeners.size > 0) this.notify(this.get());
   }
 
   enrich(id: number, patch: Pick<RequestSnapshot, "systemChanges" | "conversationChanges">): void {
     if (!this.latest || this.latest.id !== id) return;
     this.latest = { ...this.latest, ...patch };
-    for (const fn of this.listeners) fn(this.latest);
+    this.notify(this.latest);
   }
 
   attachWireSummary(wire: WireSummary): void {
+    if (this.pending) {
+      this.pending.wireSummary = wire;
+      if (this.listeners.size > 0) this.notify(this.get());
+      return;
+    }
     if (!this.latest) return;
     this.latest = { ...this.latest, wireSummary: wire };
-    for (const fn of this.listeners) fn(this.latest);
+    this.notify(this.latest);
   }
 
   clear(): void {
-    if (!this.latest) return;
+    if (!this.latest && !this.pending) return;
     this.latest = undefined;
-    for (const fn of this.listeners) fn(undefined);
+    this.pending = undefined;
+    this.notify(undefined);
   }
 
   subscribe(fn: (snap: RequestSnapshot | undefined) => void): () => void {
@@ -315,6 +357,90 @@ export function diffConversationMessages(
   return changes;
 }
 
+function needsContentRedaction(content: unknown): boolean {
+  if (!Array.isArray(content)) return false;
+  for (const block of content) {
+    if (!block || typeof block !== "object") continue;
+    const b = block as Record<string, unknown>;
+    if ((b.type === "image" && typeof b.data === "string")
+      || (b.type === "text" && "textSignature" in b)
+      || (b.type === "thinking" && typeof b.thinkingSignature === "string")
+      || (b.type === "toolCall" && typeof b.thoughtSignature === "string")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stripHeavyMediaForLazyCapture(msg: RequestMessage): RequestMessage {
+  if (!("content" in msg) || !needsContentRedaction(msg.content)) return msg;
+  return { ...msg, content: redactContentBlocks(msg.content) } as RequestMessage;
+}
+
+function jsonEscapedUtf8Length(text: string): number {
+  let bytes = 2;
+  let chunkStart = 0;
+  const n = text.length;
+  for (let i = 0; i < n; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x20 && code < 0x80 && code !== 0x22 && code !== 0x5c) continue;
+    if (i > chunkStart) bytes += i - chunkStart;
+    if (code === 0x22 || code === 0x5c || code === 0x08 || code === 0x0c || code === 0x0a || code === 0x0d || code === 0x09) {
+      bytes += 2;
+    } else if (code < 0x20) {
+      bytes += 6;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = i + 1 < n ? text.charCodeAt(i + 1) : 0;
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i++;
+      } else {
+        bytes += 6;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      bytes += 6;
+    } else {
+      bytes += 3;
+    }
+    chunkStart = i + 1;
+  }
+  if (n > chunkStart) bytes += n - chunkStart;
+  return bytes;
+}
+
+function jsonUtf8ByteLength(value: unknown): number {
+  let extra = 0;
+  const skeleton = JSON.stringify(value, (_k, v) => {
+    if (typeof v === "string" && v.length >= 2048) {
+      extra += jsonEscapedUtf8Length(v) - 2;
+      return "";
+    }
+    return v;
+  });
+  return skeleton === undefined ? 0 : Buffer.byteLength(skeleton, "utf8") + extra;
+}
+
+function readBaselineAtLeaf(sessionManager: ExtensionContext["sessionManager"], leafId: string | null): readonly RequestMessage[] {
+  const proj = sessionManager.buildSessionProjection() as {
+    messages: readonly RequestMessage[];
+    entries?: readonly { sourceEntry?: { id?: string }; messages?: readonly RequestMessage[] }[];
+  };
+  if (leafId && sessionManager.getLeafId() !== leafId && Array.isArray(proj.entries)) {
+    const idx = proj.entries.findIndex((e) => e.sourceEntry?.id === leafId);
+    if (idx >= 0) {
+      const sliced: RequestMessage[] = [];
+      for (let i = 0; i <= idx; i++) {
+        const msgs = proj.entries[i]?.messages;
+        if (msgs) sliced.push(...msgs);
+      }
+      return sliced;
+    }
+  }
+  return proj.messages;
+}
+
 export function registerContextCapture(pi: ExtensionAPI, store: SnapshotStore, compaction: CompactionGuard): () => void {
   let nextId = 1;
   let sessionEpoch = 0;
@@ -329,7 +455,7 @@ export function registerContextCapture(pi: ExtensionAPI, store: SnapshotStore, c
       try {
         const rec = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
         const tools = Array.isArray(rec.tools) ? rec.tools.length : 0;
-        const payloadBytes = Buffer.byteLength(JSON.stringify(payload), "utf8");
+        const payloadBytes = jsonUtf8ByteLength(payload);
         store.attachWireSummary({
           provider: model.provider,
           api: model.api,
@@ -357,27 +483,49 @@ export function registerContextCapture(pi: ExtensionAPI, store: SnapshotStore, c
     if ((ctx as { signal?: AbortSignal }).signal?.aborted) return;
     const captureId = nextId++;
     const captureEpoch = sessionEpoch;
-    const baseline = ctx.sessionManager.buildSessionProjection().messages;
-    const reqMessages = [...event.messages];
     const leafId = ctx.sessionManager.getLeafId();
     const systemPrompt = ctx.getSystemPrompt();
-    const baselinePrompt = getCurrentSystemPrompt(baseline);
-    const forcedPrompt = baselinePrompt !== undefined && systemPrompt !== baselinePrompt ? systemPrompt : undefined;
     const model: ModelIdentity | undefined = ctx.model
       ? { provider: ctx.model.provider, api: ctx.model.api, id: ctx.model.id }
       : undefined;
     const modelLabel = ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
     const hiddenTools = [...lastHiddenTools];
-
-    store.publish({
+    const baseMeta = {
       id: captureId,
       capturedAt: Date.now(),
       leafId,
       model,
       modelLabel,
       systemPrompt,
-      forcedPrompt,
       hiddenTools,
+    };
+    const forcedPromptFor = (baseline: readonly RequestMessage[]) => {
+      const baselinePrompt = getCurrentSystemPrompt(baseline);
+      return baselinePrompt !== undefined && systemPrompt !== baselinePrompt ? systemPrompt : undefined;
+    };
+
+    if (!store.hasListeners()) {
+      const reqMessages = event.messages.map(stripHeavyMediaForLazyCapture);
+      const sessionManager = ctx.sessionManager;
+      store.publishLazy(captureId, () => {
+        const baseline = readBaselineAtLeaf(sessionManager, leafId);
+        return {
+          ...baseMeta,
+          forcedPrompt: forcedPromptFor(baseline),
+          systemChanges: diffSystemState(baseline, reqMessages),
+          conversationChanges: diffConversationMessages(baseline, reqMessages),
+          requestMessages: reqMessages.map(redactMessage),
+        };
+      });
+      return;
+    }
+
+    const baseline = ctx.sessionManager.buildSessionProjection().messages;
+    const reqMessages = [...event.messages];
+
+    store.publish({
+      ...baseMeta,
+      forcedPrompt: forcedPromptFor(baseline),
       systemChanges: [],
       conversationChanges: [],
       requestMessages: reqMessages.map(redactMessage),
