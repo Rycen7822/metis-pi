@@ -206,11 +206,17 @@ test("packaged hybrid Recall uses Semantic Search's Bekko model and respects a c
   assert.equal(captured.length, 0, "hybrid retrieval cannot call the selected provider");
 });
 
-test("enhanced Recall is explicit, falls back within scope, and the configured path returns anchored branch evidence", async t => {
+test("enhanced Recall is explicit, falls back within scope, and uses shared Blink-code for anchored branch evidence", async t => {
   if (!process.env.METIS_RECALL_RUNTIME_DIR || !process.env.METIS_BEKKO_DIR || process.platform !== "linux") {
     return t.skip("requires a staged native worker and local Bekko");
   }
   const { dir, sessions, tool, ctx, captured } = await queryFixture(t);
+  const previousBlink = process.env.METIS_BLINK_DIR;
+  delete process.env.METIS_BLINK_DIR;
+  t.after(() => {
+    if (previousBlink === undefined) delete process.env.METIS_BLINK_DIR;
+    else process.env.METIS_BLINK_DIR = previousBlink;
+  });
   const manager = SessionManager.inMemory(dir);
   const shared = manager.appendMessage({ role: "user", content: "\x1b[0mCONTROL_TEXT quartz buffer", timestamp: 0 });
   manager.appendMessage({ role: "user", content: "EXCLUDED_ID quartz buffer", timestamp: 0 });
@@ -224,23 +230,29 @@ test("enhanced Recall is explicit, falls back within scope, and the configured p
   }, signal, undefined, ctx);
   const ordinary = await call("enhanced");
   assert.equal(ordinary.details.mode, "hybrid");
-  assert.equal(ordinary.details.enhancedReason, "not_configured");
+  assert.equal(ordinary.details.enhancedReason, "blink_unavailable");
   const text = (result: typeof ordinary) => JSON.stringify(result.content);
   assert.match(text(ordinary), /CURRENT_ID quartz buffer/);
   assert.doesNotMatch(text(ordinary), /EXCLUDED_ID|OTHER_FILE/);
   assert.equal((await call("hybrid")).details.enhancedReason, undefined);
 
-  const { METIS_RECALL_TEST_POTION, METIS_RECALL_TEST_RERANKER } = process.env;
-  if (!METIS_RECALL_TEST_POTION) {
-    t.diagnostic("enhanced Recall worker arm not run without local Potion");
+  const blinkDir = previousBlink ?? process.env.METIS_RECALL_TEST_BLINK;
+  const { METIS_RECALL_TEST_RERANKER } = process.env;
+  if (!blinkDir) {
+    t.diagnostic("enhanced Recall worker arm not run without local Blink-code");
     return;
   }
+  const catalog = join(dir, "metis/neural-search/semantic/linux-x64");
+  mkdirSync(join(catalog, "runtime-fixture"), { recursive: true });
+  writeFileSync(join(catalog, "current"), "runtime-fixture\n");
+  writeFileSync(join(catalog, "runtime-fixture/assets.json"), JSON.stringify({
+    models: { bekko128: { directory: process.env.METIS_BEKKO_DIR }, "blink-code": { directory: blinkDir } },
+  }));
   const config = join(dir, "metis-pi.toml");
-  const configure = (extra = "") => writeFileSync(config, "[sessionRecall.enhanced]\n" +
-    `potionDir = ${JSON.stringify(METIS_RECALL_TEST_POTION)}\n${extra}`);
+  const configure = (extra = "") => writeFileSync(config, extra ? `[sessionRecall.enhanced]\n${extra}` : "");
   const modelLine = METIS_RECALL_TEST_RERANKER ? `modelDir = ${JSON.stringify(METIS_RECALL_TEST_RERANKER)}\n` : "";
   configure(`${modelLine}threads = 0\n`);
-  assert.equal((await call("enhanced")).details.enhancedReason, "not_configured");
+  assert.equal((await call("enhanced")).details.enhancedReason, "invalid_config");
   configure(modelLine);
   const original = readFileSync(sessionPath);
   const enhanced = await call("enhanced");
@@ -252,7 +264,7 @@ test("enhanced Recall is explicit, falls back within scope, and the configured p
   assert.ok(Number(enhanced.details.outputTokens) > 0);
   assert.ok(Number(enhanced.details.outputTokens) <= Number(enhanced.details.outputCap));
 
-  configure(`modelDir = ${JSON.stringify(join(dir, "missing-reranker"))}\n`);
+  configure(`blinkDir = ${JSON.stringify(blinkDir)}\nmodelDir = ${JSON.stringify(join(dir, "missing-reranker"))}\n`);
   const unavailable = await call("enhanced");
   assert.equal(unavailable.details.mode, "hybrid");
   assert.ok(unavailable.details.enhancedReason);

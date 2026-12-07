@@ -10,14 +10,14 @@ Metis loads this `.ts` source through `extensions/session-recall.ts`; references
 - Each query rereads global `[sessionRecall].queryModel`: default follows session, a registered provider/model selects another; absent TOML uses defaults. Preserve native runtime/TOML boundaries when updating.
 - Hybrid search uses a separate native worker and private disposable FTS5/FP16 index.
   It never uses the provider, the Semantic daemon, or raw tool bodies. Every returned excerpt is checked against JSONL.
-- Opt-in enhanced search adds a lazy, cascading Potion vector table to the same bounded SQLite cache; existing v4 cores do not migrate.
+- Opt-in enhanced search adds a lazy, cascading Blink-code-16M-int8 vector table (`blink_v1`) to the same bounded SQLite cache; existing v4/v5 cores do not migrate (legacy `potion_v1` is dropped on first write).
   Frozen exact shortlist views share one SQLite snapshot. Only their bounded center text reaches the bundled offline `fleet-reranker-19m` native CPU scorer inside `metis_session_recall` (zero Python/OpenVINO, zero-copy `mmap` `scorer.fleetbin` with runtime CPUID dispatch across Arrow Lake `AVX-VNNI-INT8`/`AVX-NE-CONVERT`, universal `AVX2+FMA+F16C`, and scalar fallback; 512-token input limit, SHA-256 verified against `manifest.json`).
   After scoring, the worker verifies the original root and every chosen byte span again; success never uses an older source binding.
   Scoring runs inside the request-owned worker process, never inside the Pi host process; local asset/setup failures are disclosed with ordinary scoped hybrid results.
 - The Linux x64 worker and native SmoothQuant `fleet-reranker-19m` weights (`assets/models/fleet-reranker-19m/scorer.fleetbin`) are packaged with the plugin. Build the worker with `npm run build:recall`; release checks verify the worker source fingerprint, payload, native smoke check, and bundled reranker SHA-256 manifest.
-  Recall uses the shared read-only [Semantic asset catalog reader](../neural-search/runtime/catalog.mjs) to locate Bekko128;
+  Recall uses the shared read-only [Semantic asset catalog reader](../neural-search/runtime/catalog.mjs) to locate both Bekko128 and Blink-code-16M-int8;
   Semantic Search owns installation. There is no separate model download or copy. For development,
-  `METIS_RECALL_RUNTIME_DIR` can select an independent worker and `METIS_BEKKO_DIR` can select already prepared weights.
+  `METIS_RECALL_RUNTIME_DIR` can select an independent worker, `METIS_BEKKO_DIR` can select prepared Bekko128 weights, and `METIS_BLINK_DIR` can select prepared Blink-code-16M-int8 weights.
 - Literal search counts matching JSONL lines consistently in rg/grep/streaming Node; reject empty strings, retain literal whitespace. Search/reads are async and cancellable.
 - Query keeps the current-leaf branch, including compacted raw messages and native textual summaries, but no remote checkpoint in the helper request. Whole-file search may match an unselected branch excluded from query.
 - Query windows retain existing word matches and additionally score distinct adjacent Han pairs (isolated Han characters count as single terms).

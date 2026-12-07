@@ -44,29 +44,27 @@ HNSW 默认关闭。显式设置 `backgroundIndex = true` 和 `hnsw = "on"` 后�
 
 ### 增强会话检索
 
-需要 Linux x64、随包原生 worker（内置极轻 C/Rust 推理引擎，零 Python / 零 OpenVINO 依赖）、Bekko128 与随包内置的 `fleet-reranker-19m`（19.19M 参数 `scorer.fleetbin`，已随仓打包在 `src/pi-session-recall/assets/models/fleet-reranker-19m/`，运行时按 CPUID 自动分发 Arrow Lake `AVX-VNNI-INT8`/`AVX-NE-CONVERT`、通用 `AVX2+FMA+F16C` 或标量内核）。仅需准备固定修订的 Potion 权重：
+需要 Linux x64、随包原生 worker（内置极轻 C/Rust 推理引擎，零 Python / 零 OpenVINO 依赖）、Semantic Search 安装流程自动准备的 `Bekko128` 与 `blink-code-16M-int8`（两者均复用 Semantic Search 同一份本地模型，不重复下载或复制），以及随包内置的 `fleet-reranker-19m`（19.19M 参数 `scorer.fleetbin`，打包在 `src/pi-session-recall/assets/models/fleet-reranker-19m/`，运行时按 CPUID 自动分发 Arrow Lake `AVX-VNNI-INT8`/`AVX-NE-CONVERT`、通用 `AVX2+FMA+F16C` 或标量内核）。
 
-- [Potion-code-16M-v2](https://huggingface.co/minishlab/potion-code-16M-v2/tree/e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b)：`model.safetensors`、`tokenizer.json`。
-
-配置 Potion 权重的绝对路径即可（`modelDir` 默认指向随包 `fleet-reranker-19m`，`threads` 默认自动取 `min(CPU 核数, 16)`，无需 Python 解释器）：
+零配置开箱即用：将上例的 `mode: "hybrid"` 改为 `mode: "enhanced"` 即可。如需手动覆写模型路径或线程数，可在 `metis-pi.toml` 中按需配置可选子表：
 
 ```toml
-[sessionRecall.enhanced]
-potionDir = "/opt/recall-models/potion-code"
-# 可选覆盖：
+# 全部字段均为可选覆写：
+# [sessionRecall.enhanced]
+# blinkDir = "/opt/recall-models/blink-code"
 # modelDir = "/path/to/fleet-reranker-19m"
 # threads = 16
 ```
 
-将上例的 `mode: "hybrid"` 改为 `mode: "enhanced"`。增强检索在同一授权范围内运行 BM25、Bekko128 和 Potion，按 25/60/15 融合结果，再由内置 `fleet-reranker-19m` 重排中心候选。结果先保留 K16 实际返回的前五个会话，再用 K64 补充原文。
+增强检索在同一授权范围内运行 BM25、Bekko128 和 Blink-code-16M，按 25/60/15 融合结果，再由内置 `fleet-reranker-19m` 重排中心候选。结果先保留 K16 实际返回的前五个会话，再用 K64 补充原文。
 
 正常增强输出上限为 2,048 token，同时受该题 K16 实际原文预算约束。引文包含原记录和字节跨度，对话处理全程在本机完成。HNSW 与增强评分相互独立。
 
-Potion 缓存随显式增强请求按批准备，并与普通索引共享磁盘上限。现有索引可直接使用，JSONL 保持原格式。
+Blink 缓存（`blink_v1` 表）随显式增强请求按批准备，并与普通索引共享磁盘上限。现有索引可直接使用，JSONL 保持原格式。
 
 以下情况会回退到同一授权范围的普通 hybrid，并在结果中注明原因：首次调用、大范围索引待准备、模型校验或环境不兼容、单条提示对超过 512 token、工作进程失败。回退沿用普通展示额度，结果标记为普通 hybrid。取消请求会直接结束。
 
-显式增强在独立原生 worker 进程内完成重排（零拷贝 `mmap` 加载 `scorer.fleetbin`，无需 Python 或独立显卡）。字面搜索直接扫描 JSONL，普通 hybrid 使用 BM25 / Bekko128；Potion 与内置 reranker 仅由显式增强请求加载。
+显式增强在独立原生 worker 进程内完成重排（零拷贝 `mmap` 加载 `scorer.fleetbin`，无需 Python 或独立显卡）。字面搜索直接扫描 JSONL，普通 hybrid 使用 BM25 / Bekko128；Blink-code-16M 与内置 reranker 仅由显式增强请求加载。
 
 ## BTW 旁路对话
 

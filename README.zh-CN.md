@@ -32,7 +32,7 @@ pi install git:git@github.com:Rycen7822/metis-pi.git
 | [随包 skills](docs/features/skills.md#随包-skills) | `ast-grep`、`commit`、`github`、`uv`；外部 CLI 另装。 |
 | [MCP](docs/configuration.md#mcp) | 默认关闭；缓存发现、懒连接、空闲回收，共用原生 CLI/OAuth 与权限。 |
 | [Neural Search](docs/features/neural-search.md) | 经 `tool_search` 发现 deferred `neural_search`，提供原生路径/内容搜索及 CPU 语义搜索。 |
-| [会话检索](docs/features/managed-plugins.md#会话检索) | deferred `session_recall`：字面 JSONL 搜索、本地 BM25 + Bekko128 混合检索，以及零 Python 原生 `fleet-reranker-19m` 增强重排。 |
+| [会话检索](docs/features/managed-plugins.md#会话检索) | deferred `session_recall`：字面 JSONL 搜索、本地 BM25 + Bekko128 混合检索，以及零配置增强重排（复用 Blink-code-16M + 随包原生 `fleet-reranker-19m`）。 |
 | [LSP](docs/features/lsp.md) | direct `lsp` 诊断/修复，`write: true` 才写入；只读策略请同时检查 `action` 和 `write`。 |
 | [子代理](docs/subagents/native.md) | 持久 Pi 子代理、deferred codemode 工具、问题与完成唤醒；需 Python 3.11+，只启用一个提供者。 |
 | [执行工具](docs/execution.md) | deferred PTY 会话；图片用 Pi `read` + `image()`，provider 和登录归 Pi。 |

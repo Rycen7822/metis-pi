@@ -687,7 +687,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "metis-potion"
+name = "metis-blink"
 version = "0.1.0"
 dependencies = [
  "half",
@@ -704,7 +704,7 @@ dependencies = [
  "jiff",
  "memchr",
  "metis-bekko",
- "metis-potion",
+ "metis-blink",
  "rusqlite",
  "rustix",
  "serde",

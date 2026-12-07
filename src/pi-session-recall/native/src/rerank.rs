@@ -83,7 +83,7 @@ impl IsaTier {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Reranker {
-    pub potion_dir: PathBuf,
+    pub blink_dir: PathBuf,
     pub model_dir: PathBuf,
     #[serde(default)]
     pub threads: Option<u32>,
@@ -284,7 +284,7 @@ impl Reranker {
         reference: &[&EnhancedCenter],
         wide: &[&EnhancedCenter],
     ) -> Result<EnhancedSelection> {
-        if !self.model_dir.is_absolute() || !self.potion_dir.is_absolute() {
+        if !self.model_dir.is_absolute() || !self.blink_dir.is_absolute() {
             return Err("Recall local scorer requires absolute paths".into());
         }
         if reference.is_empty() || reference.len() > 16 || wide.is_empty() || wide.len() > 64 {

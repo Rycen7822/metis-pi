@@ -32,7 +32,7 @@ Use Pi package entry filters to disable features, for example `"extensions": ["-
 | [Bundled skills](docs/features/skills.md#随包-skills) | `ast-grep`, `commit`, `github`, `uv`; external CLIs are installed separately. |
 | [MCP](docs/configuration.md#mcp) | Opt-in cached discovery, lazy connections and idle shutdown; native CLI/OAuth and permissions. |
 | [Neural Search](docs/features/neural-search.md) | Deferred `neural_search`: native path/content search and CPU semantic search, discovered via `tool_search`. |
-| [Session Recall](docs/features/managed-plugins.md#会话检索) | Deferred `session_recall`: literal JSONL search, local hybrid BM25 + Bekko128, and zero-Python native `fleet-reranker-19m` enhanced reranking. |
+| [Session Recall](docs/features/managed-plugins.md#会话检索) | Deferred `session_recall`: literal JSONL search, local hybrid BM25 + Bekko128, and zero-Python enhanced reranking (shared Blink-code-16M + bundled native `fleet-reranker-19m`). |
 | [LSP](docs/features/lsp.md) | Direct `lsp` diagnostics/fix; fixes preview unless `write: true`. Read-only policies must inspect arguments, not just the tool name. |
 | [Subagents](docs/subagents/native.md) | Durable native Pi children, deferred codemode tools, questions and completion wakeups. Requires Python 3.11+ and one active subagent provider. |
 | [Execution](docs/execution.md) | Deferred PTY sessions; images use Pi `read` + `image()`. Pi owns providers and login. |

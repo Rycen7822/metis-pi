@@ -7,7 +7,7 @@ use crate::{
     Result,
     index::{search::Candidate, sync::stamp},
 };
-use metis_potion as potion;
+use metis_blink as blink;
 use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use std::{
@@ -16,10 +16,11 @@ use std::{
     time::Instant,
 };
 
-const POTION_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS potion_v1 (
+const BLINK_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS blink_v1 (
     chunk INTEGER PRIMARY KEY REFERENCES chunks(id) ON DELETE CASCADE,
-    payload BLOB NOT NULL CHECK (length(payload)=516)
-) STRICT";
+    payload BLOB NOT NULL CHECK (length(payload)=512)
+) STRICT;
+DROP TABLE IF EXISTS potion_v1;";
 const WEIGHTS: [f64; 3] = [0.25, 0.60, 0.15];
 
 pub struct EnhancedCenter {
@@ -105,17 +106,17 @@ pub struct EnhancedResult {
 impl Index {
     /// Caller holds the refresh lease and has applied the normal cache growth limit.
     /// Commit each small batch so a later explicit request can resume preparation.
-    pub fn prepare_potion(
+    pub fn prepare_blink(
         &mut self,
         scope: Scope<'_>,
-        model: &potion::Encoder,
+        model: &blink::Encoder,
         deadline: Instant,
     ) -> Result<bool> {
-        self.db.execute_batch(POTION_SCHEMA)?;
+        self.db.execute_batch(BLINK_SCHEMA)?;
         let filter = resolve_scope(&self.db, scope, &mut || Ok(()))?;
         let (project, source, ancestors) = filter;
         let sql = format!("SELECT c.id FROM chunks c JOIN sources s ON s.id=c.source
-            LEFT JOIN potion_v1 p ON p.chunk=c.id WHERE {IN_SCOPE} AND p.chunk IS NULL ORDER BY c.id LIMIT 64");
+            LEFT JOIN blink_v1 b ON b.chunk=c.id WHERE {IN_SCOPE} AND b.chunk IS NULL ORDER BY c.id LIMIT 64");
         while Instant::now() < deadline {
             let batch = {
                 let mut pending = self.db.prepare_cached(&sql)?;
@@ -131,11 +132,11 @@ impl Index {
             {
                 let mut load = tx.prepare_cached(CANDIDATE_BY_ID)?;
                 let mut save =
-                    tx.prepare_cached("INSERT INTO potion_v1(chunk,payload) VALUES (?1,?2)")?;
+                    tx.prepare_cached("INSERT INTO blink_v1(chunk,payload) VALUES (?1,?2)")?;
                 for id in batch {
                     let candidate = load.query_row([id], Candidate::from_row)?;
                     let payload =
-                        potion::document(&model.encode(&self.read_candidate(&candidate, true)?)?);
+                        blink::document(&model.encode(&self.read_candidate(&candidate, true)?)?);
                     save.execute(params![id, &payload[..]])?;
                 }
             }
@@ -148,7 +149,7 @@ impl Index {
         &self,
         query: &str,
         scope: Scope<'_>,
-        potion_model: &potion::Encoder,
+        blink_model: &blink::Encoder,
         rank: impl FnOnce(&[&EnhancedCenter], &[&EnhancedCenter]) -> Result<EnhancedSelection>,
     ) -> Result<EnhancedResult> {
         if query.trim().is_empty() || query.len() > 8192 {
@@ -160,16 +161,16 @@ impl Index {
             .ok_or("Recall requires Bekko")?
             .encode(query)?
             .0;
-        let potion = potion_model.encode(query)?;
+        let blink_query = blink_model.encode(query)?;
         let expression = terms::query(query);
         let (reference, wide, centers) = {
             let tx = self.db.unchecked_transaction()?;
             let filter = resolve_scope(&tx, scope, &mut || Ok(()))?;
             let lane_params = params![filter.0, filter.1, filter.2];
             let mut bk = tx.prepare(&format!(
-                "SELECT c.id,c.source,v.payload,p.payload FROM vectors v
+                "SELECT c.id,c.source,v.payload,b.payload FROM vectors v
                 JOIN chunks c ON c.id=v.chunk JOIN sources s ON s.id=c.source
-                LEFT JOIN potion_v1 p ON p.chunk=c.id WHERE {IN_SCOPE}"
+                LEFT JOIN blink_v1 b ON b.chunk=c.id WHERE {IN_SCOPE}"
             ))?;
             let mut lex = tx.prepare(&format!(
                 "SELECT c.id,c.source,-bm25(chunks_fts) FROM chunks_fts
@@ -194,8 +195,8 @@ impl Index {
                 let id = row.get(0)?;
                 let source = row.get(1)?;
                 let payload = row
-                    .get::<_, Option<[u8; potion::DOCUMENT_BYTES]>>(3)?
-                    .ok_or("Potion index not ready for this scope")?;
+                    .get::<_, Option<[u8; blink::DOCUMENT_BYTES]>>(3)?
+                    .ok_or("Blink index not ready for this scope")?;
                 lanes[1].offer(LaneItem {
                     id,
                     source,
@@ -204,14 +205,16 @@ impl Index {
                 lanes[2].offer(LaneItem {
                     id,
                     source,
-                    score: potion::similarity(&payload, &potion)?,
+                    score: blink::similarity(&payload, &blink_query)?,
                 });
             }
             let views = lanes.map(PairedLane::finish);
             let narrow_lanes = views.each_ref().map(|(old, _)| old);
             let wide_lanes = views.each_ref().map(|(_, wide)| wide);
             let mut components = BTreeMap::new();
-            let mut vector = tx.prepare_cached("SELECT v.payload,p.payload FROM vectors v JOIN potion_v1 p ON p.chunk=v.chunk WHERE v.chunk=?1")?;
+            let mut vector = tx.prepare_cached(
+                "SELECT v.payload,b.payload FROM vectors v JOIN blink_v1 b ON b.chunk=v.chunk WHERE v.chunk=?1",
+            )?;
             let mut bm25 = tx.prepare_cached(
                 "SELECT -bm25(chunks_fts) FROM chunks_fts WHERE chunks_fts MATCH ?1 AND rowid=?2",
             )?;
@@ -220,7 +223,7 @@ impl Index {
                 .flat_map(|lane| lane.iter().copied())
                 .collect::<BTreeSet<_>>();
             for id in ids {
-                let (b, p) = vector.query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                let (b, c) = vector.query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
                 let lexical = if expression.is_empty() {
                     0.0
                 } else {
@@ -233,7 +236,7 @@ impl Index {
                     [
                         lexical,
                         similarity(&b, &bekko)?,
-                        potion::similarity(&p, &potion)?,
+                        blink::similarity(&c, &blink_query)?,
                     ],
                 );
             }

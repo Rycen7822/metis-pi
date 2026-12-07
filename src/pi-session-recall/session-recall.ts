@@ -148,7 +148,7 @@ export default function sessionRecallExtension(pi: ExtensionAPI, options: {
 		label: "Session Search",
 		description:
 			"Find past sessions. Default literal mode matches exact phrase text in JSONL; mode=hybrid searches indexed history " +
-			"with local BM25 and Bekko128. For deeper evidence search use explicit mode=enhanced if local models are configured. " +
+			"with local BM25 and Bekko128. For deeper evidence search use explicit mode=enhanced (BM25 + Bekko128 + Blink-code-16M + bundled reranker). " +
 			"Hybrid and enhanced modes support scope selection. In literal mode: " +
 			"Use one exact token or phrase. Spaces are exact spaces in an exact phrase, " +
 			"so only use spaces for wording you expect appeared in the session, such as an error message. " +

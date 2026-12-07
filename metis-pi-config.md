@@ -343,11 +343,11 @@ provider 请求按 `max(1024, ceil(2 × R))` 预留文本输出空间；思考�
 
 每次 query 重读，缺省/无效/未注册模型跟随会话，损坏 TOML 报错；search 不调用提供商，模型与认证归 Pi。
 
-可选子表 `[sessionRecall.enhanced]` 只用于显式 `search(mode="enhanced")`，不改变任何默认：
+可选子表 `[sessionRecall.enhanced]` 只用于显式 `search(mode="enhanced")` 的可选覆写，不改变任何默认；未配置时自动复用 Semantic Search 已安装的 `blink-code-16M-int8` 与随包内置 `fleet-reranker-19m`：
 
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
-| `potionDir` | 无（必填） | Potion-code-16M-v2 固定修订的本地 tokenizer 和 safetensors 目录绝对路径。 |
+| `blinkDir` | 复用 Semantic Search 的 `blink-code` | 可选覆盖 `blink-code-16M-int8` 本地目录绝对路径（须含 `model.safetensors` 与 `tokenizer.json`）。 |
 | `modelDir` | 随包 `fleet-reranker-19m` | 可选覆盖内置 `fleet-reranker-19m` 原生模型目录的绝对路径（须含 `manifest.json` 与 `scorer.fleetbin`）。 |
 | `threads` | 自动（`min(CPU 核数, 16)`） | 原生 CPU 推理线程数，正整数。 |
 

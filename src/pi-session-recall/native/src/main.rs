@@ -266,9 +266,8 @@ fn run() -> Result<Response> {
     let encoder = Arc::new(Encoder::open(model)?);
     let mut index = Index::open_hybrid(&root, &cache, encoder)?;
     let mut enhanced_reason = attempted.then_some("index_pending");
-    let mut potion = None;
-    let can_read_potion =
-        |options: &rerank::Reranker| metis_potion::Encoder::open(&options.potion_dir);
+    let mut blink = None;
+    let can_read_blink = |options: &rerank::Reranker| metis_blink::Encoder::open(&options.blink_dir);
     if let Some((_lease, remaining)) = admission {
         index.limit_growth(remaining / 2)?;
         let deadline = Instant::now() + Duration::from_millis(millis);
@@ -296,24 +295,24 @@ fn run() -> Result<Response> {
             && reason.is_none()
             && index.coverage()?.complete
         {
-            match can_read_potion(options) {
+            match can_read_blink(options) {
                 Ok(model) => {
                     let deadline = Instant::now() + Duration::from_millis(1500);
-                    match index.prepare_potion(scope.resolve(), &model, deadline) {
-                        Ok(true) => potion = Some(model),
+                    match index.prepare_blink(scope.resolve(), &model, deadline) {
+                        Ok(true) => blink = Some(model),
                         Ok(false) => {}
-                        Err(_) => enhanced_reason = Some("potion_index_unavailable"),
+                        Err(_) => enhanced_reason = Some("blink_index_unavailable"),
                     }
                 }
-                Err(_) => enhanced_reason = Some("potion_unavailable"),
+                Err(_) => enhanced_reason = Some("blink_unavailable"),
             }
         }
     } else if reason.is_none()
         && let Some(options) = &request.reranker
     {
-        match can_read_potion(options) {
-            Ok(model) => potion = Some(model),
-            Err(_) => enhanced_reason = Some("potion_unavailable"),
+        match can_read_blink(options) {
+            Ok(model) => blink = Some(model),
+            Err(_) => enhanced_reason = Some("blink_unavailable"),
         }
     }
     let mut coverage = index.coverage()?;
@@ -324,9 +323,9 @@ fn run() -> Result<Response> {
     let results = match request.operation {
         Operation::Search { query, scope, .. } => {
             if coverage.complete
-                && let (Some(options), Some(potion)) = (&request.reranker, potion)
+                && let (Some(options), Some(blink)) = (&request.reranker, blink)
             {
-                match index.enhanced(&query, scope.resolve(), &potion, |old, wide| {
+                match index.enhanced(&query, scope.resolve(), &blink, |old, wide| {
                     options.rank(&query, old, wide)
                 }) {
                     Ok(enhanced) => {

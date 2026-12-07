@@ -19,7 +19,7 @@ export const recallScope = Type.Union([
 
 type RecallScope = Static<typeof recallScope>;
 interface LocalReranker {
-  potionDir: string;
+  blinkDir: string;
   modelDir: string;
   threads?: number;
 }
@@ -96,19 +96,27 @@ function scopedPath(root: string, requested: string): string {
 
 let enhancementRunning = false;
 
-function resolveReranker(enhanced: Record<string, unknown> | undefined): LocalReranker | undefined {
-  if (!enhanced) return undefined;
-  const { potionDir, modelDir, threads } = enhanced;
+const isAbsolutePath = (value: unknown): value is string => typeof value === "string" && isAbsolute(value);
+
+async function resolveReranker(
+  agentDir: string,
+  enhanced: Record<string, unknown> | undefined,
+): Promise<{ reranker: LocalReranker } | { reason: string }> {
+  const { blinkDir, modelDir, threads } = enhanced ?? {};
   const resolvedModelDir = modelDir ?? fileURLToPath(new URL("./assets/models/fleet-reranker-19m", import.meta.url));
-  if (typeof potionDir !== "string" || !isAbsolute(potionDir)
-    || typeof resolvedModelDir !== "string" || !isAbsolute(resolvedModelDir)) return undefined;
-  if (threads !== undefined && (typeof threads !== "number" || !Number.isSafeInteger(threads) || threads <= 0 || threads > 0xffff_ffff)) {
-    return undefined;
+  if (!isAbsolutePath(resolvedModelDir)
+    || (threads !== undefined && (typeof threads !== "number" || !Number.isSafeInteger(threads) || threads <= 0 || threads > 0xffff_ffff))
+    || (blinkDir !== undefined && !isAbsolutePath(blinkDir))) {
+    return { reason: "invalid_config" };
   }
+  const resolvedBlinkDir = blinkDir ?? await locateBlink(agentDir);
+  if (!isAbsolutePath(resolvedBlinkDir)) return { reason: "blink_unavailable" };
   return {
-    potionDir,
-    modelDir: resolvedModelDir,
-    ...(threads !== undefined ? { threads } : {}),
+    reranker: {
+      blinkDir: resolvedBlinkDir,
+      modelDir: resolvedModelDir,
+      ...(threads !== undefined ? { threads } : {}),
+    },
   };
 }
 
@@ -127,23 +135,20 @@ export async function searchRecall(
   const options = settings(agentDir);
   const search: Operation = { type: "search", query, scope: range, refreshMillis: options.backgroundIndex ? 0 : 200 };
   if (mode === "hybrid") return runNative(agentDir, root, search, signal, options);
-  let enhancedReason = "not_configured";
-  const reranker = resolveReranker(options.enhanced);
-  if (reranker) {
-    if (enhancementRunning) enhancedReason = "reranker_busy";
-    else {
-      enhancementRunning = true;
-      try {
-        const result = await runNative(agentDir, root, { ...search, refreshMillis: 200 }, signal, options, reranker);
-        if (result.enhanced || result.enhancedReason) return result;
-        enhancedReason = "worker_does_not_support_enhanced";
-      } catch (error) {
-        signal?.throwIfAborted();
-        enhancedReason = error instanceof DOMException && error.name === "TimeoutError"
-          ? "enhancement_timeout" : "enhancement_unavailable";
-      } finally {
-        enhancementRunning = false;
-      }
+  const resolved = await resolveReranker(agentDir, options.enhanced);
+  let enhancedReason = "reason" in resolved ? resolved.reason : "reranker_busy";
+  if ("reranker" in resolved && !enhancementRunning) {
+    enhancementRunning = true;
+    try {
+      const result = await runNative(agentDir, root, { ...search, refreshMillis: 200 }, signal, options, resolved.reranker);
+      if (result.enhanced || result.enhancedReason) return result;
+      enhancedReason = "worker_does_not_support_enhanced";
+    } catch (error) {
+      signal?.throwIfAborted();
+      enhancedReason = error instanceof DOMException && error.name === "TimeoutError"
+        ? "enhancement_timeout" : "enhancement_unavailable";
+    } finally {
+      enhancementRunning = false;
     }
   }
   return { ...await runNative(agentDir, root, search, signal, options), enhancedReason };
@@ -161,15 +166,26 @@ export async function maintainRecall(agentDir: string, sessionDir: string, signa
   return runNative(agentDir, await realpath(sessionDir), { type: "maintain", config: options.proof! }, signal, options);
 }
 
-const bekkoCatalog = Type.Object({ models: Type.Object({ bekko128: Type.Object({ directory: Type.String() }) }) });
+const modelDirectory = Type.Object({ directory: Type.String({ minLength: 1 }) });
+const semanticCatalog = Type.Object({
+  models: Type.Object({ bekko128: Type.Optional(modelDirectory), "blink-code": Type.Optional(modelDirectory) }),
+});
 
-async function locateBekko(agentDir: string): Promise<string> {
-  if (process.env.METIS_BEKKO_DIR) return resolve(process.env.METIS_BEKKO_DIR);
+async function locateSemanticModel(agentDir: string, envKey: "METIS_BEKKO_DIR" | "METIS_BLINK_DIR", model: "bekko128" | "blink-code") {
+  const override = process.env[envKey];
+  if (override) return resolve(override);
   const runtime = await selectedRuntime(resolve(agentDir, SEMANTIC_RUNTIME_PATH));
   const catalog = runtime && await readJSON(join(runtime, "assets.json"));
-  if (!Check(bekkoCatalog, catalog)) throw new Error("Missing local Bekko128 asset directory.");
-  return catalog.models.bekko128.directory;
+  return Check(semanticCatalog, catalog) ? catalog.models[model]?.directory : undefined;
 }
+
+async function locateBekko(agentDir: string): Promise<string> {
+  const directory = await locateSemanticModel(agentDir, "METIS_BEKKO_DIR", "bekko128");
+  if (!directory) throw new Error("Missing local Bekko128 asset directory.");
+  return directory;
+}
+
+const locateBlink = (agentDir: string) => locateSemanticModel(agentDir, "METIS_BLINK_DIR", "blink-code").catch(() => undefined);
 
 let active = 0;
 
