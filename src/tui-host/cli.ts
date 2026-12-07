@@ -1440,6 +1440,15 @@ export function adaptRuntimeToAdapter(
 							delta: ame.delta,
 						});
 					} else if (ame && ameType === "toolcall_delta") {
+						if (typeof ame.delta === "string" && ame.delta.length > 0) {
+							listener({
+								type: "message_update",
+								runId: currentRunId,
+								liveId: currentAssistantLiveId,
+								blockKind: "toolcall",
+								toolcallDeltaChars: ame.delta.length,
+							});
+						}
 						const idx = typeof ame.contentIndex === "number" ? ame.contentIndex : -1;
 						const tc = idx >= 0 ? ame.partial?.content?.[idx] : undefined;
 						const tcName = typeof tc?.name === "string" ? tc.name : "";

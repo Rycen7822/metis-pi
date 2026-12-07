@@ -22,6 +22,60 @@ export const APPEARANCE_SUMMARY_STATUS_KEY = "codex-summary";
 
 const MAX_RETAINED_TOOL_META = 128;
 const TELEMETRY_COALESCE_MS = 250;
+const MIN_SPEED_WINDOW_MS = 100;
+const CHARS_PER_ESTIMATED_TOKEN = 4;
+const SHORT_OUTPUT_TOKENS = 64;
+
+interface StreamSpeedWindow {
+	chars: number;
+	timedChars: number;
+	durationMs: number;
+	lastAt: number | undefined;
+	timedBatch: boolean;
+}
+
+interface CalibratedSpeedCounts {
+	estimatedTokens: number;
+	durationMs: number;
+}
+
+function emptySpeedWindow(): StreamSpeedWindow {
+	return { chars: 0, timedChars: 0, durationMs: 0, lastAt: undefined, timedBatch: false };
+}
+
+function isSafeNonNegativeInt(value: unknown): value is number {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function computeSpeedTps(tokens: number, durationMs: number): number | undefined {
+	if (!Number.isFinite(tokens) || tokens <= 0 || tokens > Number.MAX_SAFE_INTEGER) return undefined;
+	if (!Number.isFinite(durationMs) || durationMs <= 0) return undefined;
+	const tps = tokens / (durationMs / 1000);
+	return Number.isFinite(tps) && tps > 0 ? tps : undefined;
+}
+
+function recordSpeedDelta(win: StreamSpeedWindow, now: number, deltaChars: number): void {
+	if (deltaChars <= 0) return;
+	if (win.lastAt === undefined) {
+		win.lastAt = now;
+		win.timedBatch = false;
+	} else {
+		const dt = now - win.lastAt;
+		if (dt > 0) {
+			win.durationMs += dt;
+			win.lastAt = now;
+			win.timedBatch = true;
+		}
+	}
+	win.chars += deltaChars;
+	if (win.timedBatch) {
+		win.timedChars += deltaChars;
+	}
+}
+
+function isMeasurableSpeedWindow(win: StreamSpeedWindow): boolean {
+	return win.durationMs >= MIN_SPEED_WINDOW_MS && win.timedChars > 0 && win.timedChars * 2 >= win.chars;
+}
 
 export interface RoutedModelTelemetry {
 	id: string;
@@ -40,9 +94,12 @@ export interface ContextUsageTelemetry {
 }
 
 export interface OutputThroughputTelemetry {
+	seq?: number;
 	outputTokens: number;
 	durationMs: number;
 	tokensPerSecond: number;
+	kind?: "live" | "estimated" | "calibrated";
+	sampleCount?: number;
 }
 
 export interface ToolCallMetadataTelemetry {
@@ -274,6 +331,9 @@ function telemetrySnapshotsEqual(a: AppearanceTelemetrySnapshot, b: AppearanceTe
 		return false;
 	}
 	if (
+		a.throughput?.seq !== b.throughput?.seq ||
+		a.throughput?.kind !== b.throughput?.kind ||
+		a.throughput?.sampleCount !== b.throughput?.sampleCount ||
 		a.throughput?.outputTokens !== b.throughput?.outputTokens ||
 		a.throughput?.durationMs !== b.throughput?.durationMs ||
 		a.throughput?.tokensPerSecond !== b.throughput?.tokensPerSecond
@@ -329,7 +389,13 @@ export class AppearanceMetricsBridge implements MetisBridge {
 	private condenseTokens: number | undefined;
 	private routedResponseModel: string | undefined;
 	private turnStartedAt: number | undefined;
+	private throughputSeq = 0;
 	private throughput: OutputThroughputTelemetry | undefined;
+	private visibleSpeedWindow: StreamSpeedWindow = emptySpeedWindow();
+	private liveSpeedWindow: StreamSpeedWindow = emptySpeedWindow();
+	private lastSpeedStreamKind: "thinking" | "visible" | undefined;
+	private recentCalibratedSpeeds: CalibratedSpeedCounts[] = [];
+	private recentCalibratedSource: string | undefined;
 	private pendingSafetyNotice: string | undefined;
 	private lastSafetyNotice: string | undefined;
 	private replyEndedAt: number | undefined;
@@ -405,14 +471,14 @@ export class AppearanceMetricsBridge implements MetisBridge {
 		}
 		this.condenseTokens = undefined;
 		this.routedResponseModel = undefined;
-		this.throughput = undefined;
+		this.resetSpeedState();
 		this.cachedContextUsage = undefined;
 		this.publishTelemetry();
 	}
 
 	onSessionStructureChange(entries?: unknown[]): void {
 		this.condenseTokens = undefined;
-		this.throughput = undefined;
+		this.resetSpeedState();
 		this.cachedContextUsage = undefined;
 		if (Array.isArray(entries)) {
 			this.ledger.rebuild(entries);
@@ -439,6 +505,7 @@ export class AppearanceMetricsBridge implements MetisBridge {
 
 	onAgentStart(): void {
 		this.pendingSafetyNotice = undefined;
+		this.resetSpeedWindows();
 		if (!this.metrics.active) {
 			this.outcome.reset();
 			this.replyEndedAt = undefined;
@@ -456,11 +523,16 @@ export class AppearanceMetricsBridge implements MetisBridge {
 
 	onTurnStart(): void {
 		this.turnStartedAt = this.now();
+		this.resetSpeedWindows();
 	}
 
 	onMessageStart(message: Record<string, unknown> | undefined): void {
 		const role = nonEmptyString(message?.role);
 		if (role === "user") this.metrics.uiPromptEnd();
+		if (role === "assistant") {
+			if (this.turnStartedAt === undefined) this.turnStartedAt = this.now();
+			this.resetSpeedWindows();
+		}
 		if (role) this.outcome.messageStart(role);
 	}
 
@@ -473,10 +545,25 @@ export class AppearanceMetricsBridge implements MetisBridge {
 		}
 	}
 
+	onStreamDelta(blockKind: string, deltaChars: number): void {
+		if (deltaChars <= 0) return;
+		const streamKind: "thinking" | "visible" = blockKind === "thinking" ? "thinking" : "visible";
+		if (this.lastSpeedStreamKind !== undefined && this.lastSpeedStreamKind !== streamKind) {
+			this.breakSpeedStreamWindow();
+		}
+		this.lastSpeedStreamKind = streamKind;
+		const now = this.now();
+		recordSpeedDelta(this.liveSpeedWindow, now, deltaChars);
+		if (streamKind === "visible") {
+			recordSpeedDelta(this.visibleSpeedWindow, now, deltaChars);
+		}
+	}
+
 	onMessageUpdate(event: {
 		message?: Record<string, unknown>;
 		assistantMessageEvent?: {
 			type?: string;
+			delta?: string;
 			contentIndex?: number;
 			toolCall?: { name?: unknown };
 			partial?: { content?: Array<Record<string, unknown>> };
@@ -487,6 +574,22 @@ export class AppearanceMetricsBridge implements MetisBridge {
 		const stream = event.assistantMessageEvent;
 		const eventType = nonEmptyString(stream?.type);
 		if (role === "assistant" && eventType) {
+			if (
+				eventType === "text_start" ||
+				eventType === "text_end" ||
+				eventType === "thinking_start" ||
+				eventType === "thinking_end" ||
+				eventType === "toolcall_start" ||
+				eventType === "toolcall_end"
+			) {
+				this.breakSpeedStreamWindow();
+			} else if (
+				(eventType === "text_delta" || eventType === "toolcall_delta" || eventType === "thinking_delta") &&
+				typeof stream?.delta === "string" &&
+				stream.delta.length > 0
+			) {
+				this.onStreamDelta(eventType === "thinking_delta" ? "thinking" : "visible", stream.delta.length);
+			}
 			switch (eventType) {
 				case "thinking_start":
 				case "thinking_delta":
@@ -540,23 +643,18 @@ export class AppearanceMetricsBridge implements MetisBridge {
 		if (responseModel) this.routedResponseModel = responseModel;
 
 		const usage = message.usage as RawUsage | undefined;
+		let outputTokens: number | undefined;
 		if (usage && typeof usage === "object") {
 			const identified = usageKeyOf(message);
 			const key = identified?.key ?? `u-${this.wall()}-${this.revision}`;
 			const sanitized = sanitizeUsage(usage);
 			this.metrics.recordUsage(key, sanitized, identified ? identified.identified : false);
 			this.ledger.confirm(key, usage);
-
-			const explicitDuration = finitePositive(message.durationMs);
-			const elapsed = explicitDuration ?? (this.turnStartedAt !== undefined ? this.now() - this.turnStartedAt : undefined);
-			const outputTokens = sanitized.output;
-			if (outputTokens !== undefined && outputTokens > 0 && elapsed !== undefined && elapsed > 0) {
-				const tps = outputTokens / (elapsed / 1000);
-				if (Number.isFinite(tps) && tps > 0) {
-					this.throughput = { outputTokens, durationMs: elapsed, tokensPerSecond: tps };
-				}
-			}
+			outputTokens = sanitized.output;
 		}
+		const explicitDuration = finitePositive(message.durationMs);
+		const elapsed = explicitDuration ?? (this.turnStartedAt !== undefined ? this.now() - this.turnStartedAt : undefined);
+		this.finalizeTurnSpeed(message, stopReason, usage, outputTokens, elapsed);
 		this.turnStartedAt = undefined;
 		this.metrics.clearPreviewUsage(this.outcome.attemptCount);
 		this.publishTelemetry();
@@ -737,6 +835,8 @@ export class AppearanceMetricsBridge implements MetisBridge {
 		const hasLedger = totals.input > 0 || totals.output > 0 || totals.cacheRead > 0 || totals.cacheWrite > 0;
 		const hasSession = hasLedger || Boolean(this.context?.sessionId);
 		const cacheLastPct = this.ledger.cacheRateLast();
+		const liveThroughput = this.readLiveThroughput();
+		const activeThroughput = liveThroughput ?? this.throughput;
 		return {
 			revision: this.revision,
 			...(this.context?.appearanceVersion ? { appearanceVersion: this.context.appearanceVersion } : {}),
@@ -747,7 +847,7 @@ export class AppearanceMetricsBridge implements MetisBridge {
 			...(contextUsage ? { contextUsage } : {}),
 			...(hasSession ? { sessionUsage: totals } : {}),
 			...(cacheLastPct !== undefined ? { cacheLastPct } : {}),
-			...(this.throughput ? { throughput: { ...this.throughput } } : {}),
+			...(activeThroughput ? { throughput: { ...activeThroughput } } : {}),
 			activity: this.metrics.snapshot(),
 			activeTools: [...this.activeToolMeta.values()].map((item) => ({ ...item })),
 			recentTools: this.recentToolMeta.slice(-16).map((item) => ({ ...item })),
@@ -856,6 +956,163 @@ export class AppearanceMetricsBridge implements MetisBridge {
 		this.onTelemetryCallback?.(snapshot);
 	}
 
+	private resetSpeedWindows(): void {
+		this.visibleSpeedWindow = emptySpeedWindow();
+		this.liveSpeedWindow = emptySpeedWindow();
+		this.lastSpeedStreamKind = undefined;
+	}
+
+	private resetSpeedState(resetSeq = false): void {
+		if (resetSeq) this.throughputSeq = 0;
+		this.throughput = undefined;
+		this.resetSpeedWindows();
+		this.recentCalibratedSpeeds = [];
+		this.recentCalibratedSource = undefined;
+	}
+
+	private recordCompletedThroughput(
+		tokens: number,
+		durationMs: number,
+		kind: "calibrated" | "estimated",
+		sampleCount = 1,
+	): boolean {
+		const tps = computeSpeedTps(tokens, durationMs);
+		if (tps === undefined) return false;
+		this.throughputSeq += 1;
+		this.throughput = {
+			seq: this.throughputSeq,
+			outputTokens: Math.max(1, Math.round(tokens)),
+			durationMs: Math.round(durationMs),
+			tokensPerSecond: tps,
+			kind,
+			sampleCount,
+		};
+		return true;
+	}
+
+	private breakSpeedStreamWindow(): void {
+		this.visibleSpeedWindow.lastAt = undefined;
+		this.visibleSpeedWindow.timedBatch = false;
+		this.liveSpeedWindow.lastAt = undefined;
+		this.liveSpeedWindow.timedBatch = false;
+	}
+
+	private readLiveThroughput(): OutputThroughputTelemetry | undefined {
+		if (!this.metrics.active) return undefined;
+		const win = this.liveSpeedWindow;
+		if (!isMeasurableSpeedWindow(win)) return undefined;
+		const estimatedTokens = win.timedChars / CHARS_PER_ESTIMATED_TOKEN;
+		const tps = computeSpeedTps(estimatedTokens, win.durationMs);
+		if (tps === undefined) return undefined;
+		return {
+			seq: this.throughputSeq,
+			outputTokens: Math.max(1, Math.round(estimatedTokens)),
+			durationMs: Math.round(win.durationMs),
+			tokensPerSecond: tps,
+			kind: "live",
+			sampleCount: 1,
+		};
+	}
+
+	private finalizeTurnSpeed(
+		message: Record<string, unknown>,
+		stopReason: string | undefined,
+		usage: RawUsage | undefined,
+		outputTokens: number | undefined,
+		elapsed: number | undefined,
+	): void {
+		const visibleWin = this.visibleSpeedWindow;
+		const allWin = this.liveSpeedWindow;
+		this.resetSpeedWindows();
+		if (stopReason && stopReason !== "stop" && stopReason !== "length" && stopReason !== "toolUse") {
+			return;
+		}
+		let hasThinking = false;
+		let hasTools = false;
+		if (Array.isArray(message.content)) {
+			for (const entry of message.content) {
+				if (!entry || typeof entry !== "object") continue;
+				const t = (entry as Record<string, unknown>).type;
+				if (t === "thinking") hasThinking = true;
+				else if (t === "toolCall") hasTools = true;
+			}
+		}
+		const rawReasoning = (usage as Record<string, unknown> | undefined)?.reasoning;
+		const canCalibrateVisible =
+			outputTokens !== undefined &&
+			outputTokens > 0 &&
+			isSafeNonNegativeInt(rawReasoning) &&
+			rawReasoning <= outputTokens &&
+			!(rawReasoning === 0 && hasThinking);
+
+		if (isMeasurableSpeedWindow(visibleWin)) {
+			if (canCalibrateVisible) {
+				const visibleTokens = outputTokens - rawReasoning;
+				const current: CalibratedSpeedCounts = {
+					estimatedTokens: (visibleTokens * visibleWin.timedChars) / visibleWin.chars,
+					durationMs: visibleWin.durationMs,
+				};
+				if (computeSpeedTps(current.estimatedTokens, current.durationMs) !== undefined) {
+					let finalTokens = current.estimatedTokens;
+					let finalDuration = current.durationMs;
+					let sampleCount = 1;
+					if (hasTools) {
+						this.recentCalibratedSpeeds = [];
+						this.recentCalibratedSource = undefined;
+					} else {
+						const identity = [message.provider, message.api, message.model];
+						const source = identity.every((v) => typeof v === "string" && v.length > 0)
+							? JSON.stringify([
+									...identity,
+									...[message.responseModel, message.thinkingLevel, message.providerThinkingLevel].map((v) =>
+										typeof v === "string" ? v : null,
+									),
+								])
+							: undefined;
+						if (source === undefined || source !== this.recentCalibratedSource) {
+							this.recentCalibratedSpeeds = [];
+						}
+						this.recentCalibratedSource = source;
+						this.recentCalibratedSpeeds.push(current);
+						if (this.recentCalibratedSpeeds.length > 3) this.recentCalibratedSpeeds.shift();
+						if (visibleTokens <= SHORT_OUTPUT_TOKENS && this.recentCalibratedSpeeds.length > 1) {
+							const sumTokens = this.recentCalibratedSpeeds.reduce((acc, s) => acc + s.estimatedTokens, 0);
+							const sumDur = this.recentCalibratedSpeeds.reduce((acc, s) => acc + s.durationMs, 0);
+							if (computeSpeedTps(sumTokens, sumDur) !== undefined) {
+								finalTokens = sumTokens;
+								finalDuration = sumDur;
+								sampleCount = this.recentCalibratedSpeeds.length;
+							} else {
+								this.recentCalibratedSpeeds = [current];
+							}
+						}
+					}
+					if (this.recordCompletedThroughput(finalTokens, finalDuration, "calibrated", sampleCount)) return;
+				}
+			}
+			if (this.recordCompletedThroughput(visibleWin.timedChars / CHARS_PER_ESTIMATED_TOKEN, visibleWin.durationMs, "estimated")) {
+				return;
+			}
+		}
+
+		if (isMeasurableSpeedWindow(allWin)) {
+			if (
+				outputTokens !== undefined &&
+				outputTokens > 0 &&
+				this.recordCompletedThroughput((outputTokens * allWin.timedChars) / allWin.chars, allWin.durationMs, "calibrated")
+			) {
+				return;
+			}
+			if (this.recordCompletedThroughput(allWin.timedChars / CHARS_PER_ESTIMATED_TOKEN, allWin.durationMs, "estimated")) {
+				return;
+			}
+		}
+
+		if (outputTokens !== undefined && outputTokens > 0 && elapsed !== undefined && elapsed > 0) {
+			this.recordCompletedThroughput(outputTokens, elapsed, "calibrated");
+		}
+	}
+
 	private resetEphemeralState(): void {
 		this.clearCoalesceTimer();
 		this.metrics.reset();
@@ -871,7 +1128,7 @@ export class AppearanceMetricsBridge implements MetisBridge {
 		this.condenseTokens = undefined;
 		this.routedResponseModel = undefined;
 		this.turnStartedAt = undefined;
-		this.throughput = undefined;
+		this.resetSpeedState(true);
 		this.pendingSafetyNotice = undefined;
 		this.lastSafetyNotice = undefined;
 		this.replyEndedAt = undefined;

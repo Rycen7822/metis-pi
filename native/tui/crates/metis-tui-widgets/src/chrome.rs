@@ -462,13 +462,16 @@ impl OutputSpeedTracker {
         self.samples.clear();
     }
 
+    pub fn clear_samples(&mut self) {
+        self.samples.clear();
+    }
+
     pub fn reset(&mut self) {
         self.samples.clear();
         self.calibrated_tps = None;
     }
 
-    /// Current live estimate or latest calibrated completion speed.
-    pub fn sample(&self) -> Option<OutputSpeedSample> {
+    pub fn live_sample(&self) -> Option<OutputSpeedSample> {
         if self.samples.len() >= 2 {
             let first = *self.samples.front()?;
             let last = *self.samples.back()?;
@@ -483,11 +486,18 @@ impl OutputSpeedTracker {
                 });
             }
         }
-        self.calibrated_tps.map(|tps| OutputSpeedSample {
-            tokens_per_sec: tps,
-            estimated: false,
-            kind: OutputSpeedKind::Calibrated,
-            sample_count: 1,
+        None
+    }
+
+    /// Current live estimate or latest calibrated completion speed.
+    pub fn sample(&self) -> Option<OutputSpeedSample> {
+        self.live_sample().or_else(|| {
+            self.calibrated_tps.map(|tps| OutputSpeedSample {
+                tokens_per_sec: tps,
+                estimated: false,
+                kind: OutputSpeedKind::Calibrated,
+                sample_count: 1,
+            })
         })
     }
 }

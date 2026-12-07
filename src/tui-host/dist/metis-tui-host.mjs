@@ -4074,6 +4074,10 @@ var NativeHostServer = class {
         return;
       }
       case "message_update": {
+        if (typeof event.toolcallDeltaChars === "number" && event.toolcallDeltaChars > 0) {
+          this.bridges.get(APPEARANCE_BRIDGE_ID)?.onStreamDelta("toolcall", event.toolcallDeltaChars);
+          return;
+        }
         const delta = event.delta ?? event.assistantMessageEvent?.delta;
         if (!delta) {
           if (event.assistantMessageEvent) {
@@ -4089,10 +4093,12 @@ var NativeHostServer = class {
         const liveId = event.liveId ?? this.currentAssistantLiveId ?? `${runId}:msg:1`;
         const partId = event.partId ?? String(event.assistantMessageEvent?.contentIndex ?? 0);
         const blockKind = event.blockKind ?? event.assistantMessageEvent?.type ?? "text";
+        const appearanceBridge = this.bridges.get(APPEARANCE_BRIDGE_ID);
         if (blockKind !== this.lastStreamDeltaBlockKind) {
           this.lastStreamDeltaBlockKind = blockKind;
-          this.bridges.get(APPEARANCE_BRIDGE_ID)?.onStreamDeltaPhase(blockKind);
+          appearanceBridge?.onStreamDeltaPhase(blockKind);
         }
+        appearanceBridge?.onStreamDelta(blockKind, delta.length);
         const { offset, utf8Bytes } = this.partByteOffsets.advance(liveId, partId, delta);
         if (this.binaryBlockDeltaEnabled) {
           this.transport.sendBlockDelta(
@@ -6409,6 +6415,15 @@ function adaptRuntimeToAdapter(runtime, startupDiagnostics, options = {}) {
               delta: ame.delta
             });
           } else if (ame && ameType === "toolcall_delta") {
+            if (typeof ame.delta === "string" && ame.delta.length > 0) {
+              listener({
+                type: "message_update",
+                runId: currentRunId,
+                liveId: currentAssistantLiveId,
+                blockKind: "toolcall",
+                toolcallDeltaChars: ame.delta.length
+              });
+            }
             const idx = typeof ame.contentIndex === "number" ? ame.contentIndex : -1;
             const tc = idx >= 0 ? ame.partial?.content?.[idx] : void 0;
             const tcName = typeof tc?.name === "string" ? tc.name : "";

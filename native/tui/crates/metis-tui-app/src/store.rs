@@ -135,6 +135,11 @@ pub struct AppStore {
     accumulated_thinking_ms: u64,
     host_thinking_open: bool,
     has_calibrated_speed_for_run: bool,
+    last_throughput_seq: Option<u64>,
+    last_unsequenced_throughput: Option<(u64, u64, u64, OutputSpeedKind)>,
+    host_live_speed: Option<f64>,
+    last_delta_live_id: Option<String>,
+    calibrated_live_id: Option<String>,
     pub active_tools: Vec<String>,
     pub streamed_output_chars: u64,
     pub statuses: Vec<(String, String)>,
@@ -190,6 +195,11 @@ impl AppStore {
             accumulated_thinking_ms: 0,
             host_thinking_open: false,
             has_calibrated_speed_for_run: false,
+            last_throughput_seq: None,
+            last_unsequenced_throughput: None,
+            host_live_speed: None,
+            last_delta_live_id: None,
+            calibrated_live_id: None,
             active_tools: Vec::new(),
             streamed_output_chars: 0,
             statuses: Vec::new(),
@@ -305,7 +315,12 @@ impl AppStore {
             self.working_indicator.snapshot.thinking_ms = self.accumulated_thinking_ms.saturating_add(live_t);
         }
         self.sync_active_tools();
-        self.working_indicator.snapshot.tokens_per_sec = self.speed_tracker.sample().map(|s| s.tokens_per_sec);
+        self.working_indicator.snapshot.tokens_per_sec = self
+            .speed_tracker
+            .live_sample()
+            .map(|s| s.tokens_per_sec)
+            .or(self.host_live_speed)
+            .or_else(|| self.speed_tracker.sample().map(|s| s.tokens_per_sec));
     }
 
     pub fn sync_footer_statuses(&mut self) {
@@ -590,7 +605,11 @@ impl AppStore {
                 self.accumulated_thinking_ms = 0;
                 self.host_thinking_open = false;
                 self.has_calibrated_speed_for_run = false;
+                self.host_live_speed = None;
+                self.last_delta_live_id = None;
+                self.calibrated_live_id = None;
                 self.streamed_output_chars = 0;
+                self.speed_tracker.clear_samples();
                 self.active_tools.clear();
                 self.working_indicator.set_snapshot(WorkingSnapshot {
                     active: true,
@@ -612,6 +631,14 @@ impl AppStore {
                 }
                 if !is_settled {
                     let now = Instant::now();
+                    if self.last_delta_live_id.as_deref() != Some(p.live_id.as_str()) {
+                        self.last_delta_live_id = Some(p.live_id.clone());
+                        if self.calibrated_live_id.as_deref() != Some(p.live_id.as_str()) {
+                            self.has_calibrated_speed_for_run = false;
+                            self.streamed_output_chars = 0;
+                            self.speed_tracker.clear_samples();
+                        }
+                    }
                     let delta_chars = p.delta.chars().count() as u64;
                     let is_thinking = p.block_kind == "thinking";
                     self.streamed_output_chars = self.streamed_output_chars.saturating_add(delta_chars);
@@ -635,10 +662,19 @@ impl AppStore {
                     }
                     self.working_indicator.snapshot.thinking_open = is_thinking;
                     self.working_indicator.snapshot.output_tokens = est_tokens;
-                    self.working_indicator.snapshot.tokens_per_sec =
-                        self.speed_tracker.sample().map(|s| s.tokens_per_sec);
-                    if !self.has_calibrated_speed_for_run {
-                        self.footer_snapshot.speed = self.speed_tracker.sample();
+                    if let Some(live) = self.speed_tracker.live_sample() {
+                        self.host_live_speed = None;
+                        self.working_indicator.snapshot.tokens_per_sec = Some(live.tokens_per_sec);
+                        if !self.has_calibrated_speed_for_run {
+                            self.footer_snapshot.speed = Some(live);
+                        }
+                    } else {
+                        self.working_indicator.snapshot.tokens_per_sec = self
+                            .host_live_speed
+                            .or_else(|| self.speed_tracker.sample().map(|s| s.tokens_per_sec));
+                        if !self.has_calibrated_speed_for_run && self.footer_snapshot.speed.is_none() {
+                            self.footer_snapshot.speed = self.speed_tracker.sample();
+                        }
                     }
                 }
                 self.doc.apply_block_delta_with_live(p, !is_settled);
@@ -718,6 +754,16 @@ impl AppStore {
                 };
                 self.accumulated_thinking_ms = 0;
                 self.host_thinking_open = false;
+                self.host_live_speed = None;
+                self.last_delta_live_id = None;
+                self.calibrated_live_id = None;
+                if let Some(mut speed) = self.footer_snapshot.speed
+                    && speed.kind == OutputSpeedKind::Live
+                {
+                    speed.kind = OutputSpeedKind::Estimated;
+                    speed.estimated = true;
+                    self.footer_snapshot.speed = Some(speed);
+                }
                 if let Some(started) = self.run_started_at.take() {
                     let elapsed_ms = Instant::now().saturating_duration_since(started).as_millis() as u64;
                     let est_tokens = self.streamed_output_chars / 4;
@@ -725,7 +771,7 @@ impl AppStore {
                         && self
                             .footer_snapshot
                             .speed
-                            .is_none_or(|s| s.kind != OutputSpeedKind::Calibrated)
+                            .is_none_or(|s| s.kind != OutputSpeedKind::Calibrated && s.kind != OutputSpeedKind::Estimated)
                         && est_tokens > 0
                         && elapsed_ms >= 250
                     {
@@ -788,6 +834,11 @@ impl AppStore {
                 self.accumulated_thinking_ms = 0;
                 self.host_thinking_open = false;
                 self.has_calibrated_speed_for_run = false;
+                self.last_throughput_seq = None;
+                self.last_unsequenced_throughput = None;
+                self.host_live_speed = None;
+                self.last_delta_live_id = None;
+                self.calibrated_live_id = None;
                 self.active_tools.clear();
                 self.working_indicator.set_snapshot(WorkingSnapshot::default());
                 self.pending_steering.clear();
@@ -1167,9 +1218,7 @@ impl AppStore {
         if let Some(tp) = v.get("throughput").filter(|t| t.is_object()) {
             let out_tok = u64_field(tp, &["outputTokens"]).unwrap_or(0);
             let dur_ms = u64_field(tp, &["durationMs"]).unwrap_or(0);
-            if out_tok > 0 && dur_ms > 0 {
-                self.speed_tracker.record_completed(out_tok, dur_ms);
-            }
+            let seq = u64_field(tp, &["seq"]);
             if let Some(tps) = f64_field(tp, &["tokensPerSecond"]).filter(|x| x.is_finite() && *x > 0.0) {
                 let kind = match tp.get("kind").and_then(serde_json::Value::as_str) {
                     Some("live") => OutputSpeedKind::Live,
@@ -1177,16 +1226,49 @@ impl AppStore {
                     _ => OutputSpeedKind::Calibrated,
                 };
                 let sample_count = u64_field(tp, &["sampleCount"]).unwrap_or(1).clamp(1, 99) as u16;
-                if kind == OutputSpeedKind::Calibrated {
-                    self.has_calibrated_speed_for_run = true;
+                if kind == OutputSpeedKind::Live {
+                    if self.active_run_id.is_some() {
+                        self.has_calibrated_speed_for_run = false;
+                        self.host_live_speed = Some(tps);
+                        self.footer_snapshot.speed = Some(OutputSpeedSample {
+                            tokens_per_sec: tps,
+                            estimated: true,
+                            kind: OutputSpeedKind::Live,
+                            sample_count: 1,
+                        });
+                        self.working_indicator.snapshot.tokens_per_sec = Some(tps);
+                    }
+                } else {
+                    let is_new_completed = match seq {
+                        Some(s) => self.last_throughput_seq.is_none_or(|prev| s > prev),
+                        None => {
+                            let sig = (out_tok, dur_ms, tps.to_bits(), kind);
+                            self.last_unsequenced_throughput != Some(sig)
+                        }
+                    };
+                    if is_new_completed {
+                        if let Some(s) = seq {
+                            self.last_throughput_seq = Some(s);
+                        } else {
+                            self.last_unsequenced_throughput = Some((out_tok, dur_ms, tps.to_bits(), kind));
+                        }
+                        self.host_live_speed = None;
+                        if out_tok > 0 && dur_ms > 0 {
+                            self.speed_tracker.record_completed(out_tok, dur_ms);
+                        } else {
+                            self.speed_tracker.clear_samples();
+                        }
+                        self.has_calibrated_speed_for_run = true;
+                        self.calibrated_live_id = self.last_delta_live_id.clone();
+                        self.footer_snapshot.speed = Some(OutputSpeedSample {
+                            tokens_per_sec: tps,
+                            estimated: kind != OutputSpeedKind::Calibrated,
+                            kind,
+                            sample_count,
+                        });
+                        self.working_indicator.snapshot.tokens_per_sec = Some(tps);
+                    }
                 }
-                self.footer_snapshot.speed = Some(OutputSpeedSample {
-                    tokens_per_sec: tps,
-                    estimated: kind != OutputSpeedKind::Calibrated,
-                    kind,
-                    sample_count,
-                });
-                self.working_indicator.snapshot.tokens_per_sec = Some(tps);
             }
         }
         if let Some(tools) = v.get("activeTools").and_then(serde_json::Value::as_array) {
@@ -1679,5 +1761,194 @@ mod tests {
                     .as_ref()
                     .is_some_and(|h| h.blocks.iter().any(|b| b.text.contains("Pi ready")))
         }));
+    }
+
+    #[test]
+    fn stale_throughput_telemetry_never_blocks_gen_live_across_turns() {
+        use metis_tui_protocol::{RunSettledPayload, RunStartedPayload, StatusPayload};
+        use std::time::Duration;
+
+        let mut store = AppStore::default();
+        store.reduce_envelope(WireEnvelope::control(
+            None,
+            Some(1),
+            Message::RunStarted(RunStartedPayload {
+                run_id: "r1".into(),
+                session_id: "s1".into(),
+                stream_kind: StreamKind::Main,
+            }),
+        ));
+
+        let send_telemetry = |store: &mut AppStore, payload: serde_json::Value| {
+            store.reduce_envelope(WireEnvelope::control(
+                None,
+                None,
+                Message::Status(StatusPayload {
+                    key: "metis:telemetry".into(),
+                    text: Some(payload.to_string()),
+                }),
+            ));
+        };
+
+        send_telemetry(
+            &mut store,
+            serde_json::json!({
+                "throughput": {
+                    "seq": 1,
+                    "outputTokens": 100,
+                    "durationMs": 2000,
+                    "tokensPerSecond": 50.0,
+                    "kind": "calibrated",
+                    "sampleCount": 1
+                }
+            }),
+        );
+        assert_eq!(store.footer_snapshot.speed.unwrap().kind, OutputSpeedKind::Calibrated);
+
+        store.reduce_envelope(WireEnvelope::control(
+            None,
+            Some(2),
+            Message::RunSettled(RunSettledPayload {
+                run_id: "r1".into(),
+                aborted: false,
+                will_retry: false,
+                stop_reason: Some("stop".into()),
+                error: None,
+                turn_count: 1,
+                message_count: 1,
+                tool_result_count: 0,
+            }),
+        ));
+
+        store.reduce_envelope(WireEnvelope::control(
+            None,
+            Some(3),
+            Message::RunStarted(RunStartedPayload {
+                run_id: "r2".into(),
+                session_id: "s1".into(),
+                stream_kind: StreamKind::Main,
+            }),
+        ));
+
+        send_telemetry(
+            &mut store,
+            serde_json::json!({
+                "throughput": {
+                    "seq": 1,
+                    "outputTokens": 100,
+                    "durationMs": 2000,
+                    "tokensPerSecond": 50.0,
+                    "kind": "calibrated",
+                    "sampleCount": 1
+                }
+            }),
+        );
+        assert!(!store.has_calibrated_speed_for_run);
+
+        store.run_started_at = Some(Instant::now() - Duration::from_millis(200));
+        store.reduce_envelope(WireEnvelope::data(
+            None,
+            Some(4),
+            Message::BlockDelta(metis_tui_protocol::BlockDeltaPayload {
+                run_id: "r2".into(),
+                live_id: "r2:msg:1".into(),
+                part_id: "0".into(),
+                block_kind: "text".into(),
+                offset: 0,
+                delta: "x".repeat(80),
+            }),
+        ));
+        store.run_started_at = Some(Instant::now() - Duration::from_millis(500));
+        store.reduce_envelope(WireEnvelope::data(
+            None,
+            Some(5),
+            Message::BlockDelta(metis_tui_protocol::BlockDeltaPayload {
+                run_id: "r2".into(),
+                live_id: "r2:msg:1".into(),
+                part_id: "0".into(),
+                block_kind: "text".into(),
+                offset: 80,
+                delta: "y".repeat(80),
+            }),
+        ));
+        assert_eq!(store.footer_snapshot.speed.unwrap().kind, OutputSpeedKind::Live);
+
+        send_telemetry(
+            &mut store,
+            serde_json::json!({
+                "throughput": {
+                    "seq": 1,
+                    "outputTokens": 100,
+                    "durationMs": 2000,
+                    "tokensPerSecond": 50.0,
+                    "kind": "calibrated",
+                    "sampleCount": 1
+                }
+            }),
+        );
+        assert_eq!(store.footer_snapshot.speed.unwrap().kind, OutputSpeedKind::Live);
+
+        send_telemetry(
+            &mut store,
+            serde_json::json!({
+                "throughput": {
+                    "seq": 2,
+                    "outputTokens": 120,
+                    "durationMs": 1500,
+                    "tokensPerSecond": 80.0,
+                    "kind": "calibrated",
+                    "sampleCount": 2
+                }
+            }),
+        );
+        assert_eq!(store.footer_snapshot.speed.unwrap().kind, OutputSpeedKind::Calibrated);
+        assert_eq!(store.footer_snapshot.speed.unwrap().sample_count, 2);
+
+        store.reduce_envelope(WireEnvelope::data(
+            None,
+            Some(6),
+            Message::BlockDelta(metis_tui_protocol::BlockDeltaPayload {
+                run_id: "r2".into(),
+                live_id: "r2:msg:1".into(),
+                part_id: "0".into(),
+                block_kind: "text".into(),
+                offset: 160,
+                delta: "z".repeat(80),
+            }),
+        ));
+        assert_eq!(store.footer_snapshot.speed.unwrap().kind, OutputSpeedKind::Calibrated);
+
+        send_telemetry(
+            &mut store,
+            serde_json::json!({
+                "throughput": {
+                    "seq": 2,
+                    "outputTokens": 40,
+                    "durationMs": 400,
+                    "tokensPerSecond": 100.0,
+                    "kind": "live",
+                    "sampleCount": 1
+                }
+            }),
+        );
+        assert_eq!(store.footer_snapshot.speed.unwrap().kind, OutputSpeedKind::Live);
+        store.sync_working_elapsed(Instant::now());
+        assert_eq!(store.working_indicator.snapshot.tokens_per_sec, Some(100.0));
+
+        store.reduce_envelope(WireEnvelope::control(
+            None,
+            Some(7),
+            Message::RunSettled(RunSettledPayload {
+                run_id: "r2".into(),
+                aborted: true,
+                will_retry: false,
+                stop_reason: Some("aborted".into()),
+                error: None,
+                turn_count: 2,
+                message_count: 2,
+                tool_result_count: 1,
+            }),
+        ));
+        assert_eq!(store.footer_snapshot.speed.unwrap().kind, OutputSpeedKind::Estimated);
     }
 }

@@ -100,6 +100,7 @@ export type HeadlessSessionEvent =
 			partId?: string;
 			blockKind?: string;
 			delta?: string;
+			toolcallDeltaChars?: number;
 			message?: Record<string, unknown>;
 			assistantMessageEvent?: {
 				type?: string;
@@ -854,6 +855,10 @@ export class NativeHostServer {
 				return;
 			}
 			case "message_update": {
+				if (typeof event.toolcallDeltaChars === "number" && event.toolcallDeltaChars > 0) {
+					this.bridges.get<AppearanceMetricsBridge>(APPEARANCE_BRIDGE_ID)?.onStreamDelta("toolcall", event.toolcallDeltaChars);
+					return;
+				}
 				const delta = event.delta ?? event.assistantMessageEvent?.delta;
 				if (!delta) {
 					if (event.assistantMessageEvent) {
@@ -869,10 +874,12 @@ export class NativeHostServer {
 				const liveId = event.liveId ?? this.currentAssistantLiveId ?? `${runId}:msg:1`;
 				const partId = event.partId ?? String(event.assistantMessageEvent?.contentIndex ?? 0);
 				const blockKind = event.blockKind ?? event.assistantMessageEvent?.type ?? "text";
+				const appearanceBridge = this.bridges.get<AppearanceMetricsBridge>(APPEARANCE_BRIDGE_ID);
 				if (blockKind !== this.lastStreamDeltaBlockKind) {
 					this.lastStreamDeltaBlockKind = blockKind;
-					this.bridges.get<AppearanceMetricsBridge>(APPEARANCE_BRIDGE_ID)?.onStreamDeltaPhase(blockKind);
+					appearanceBridge?.onStreamDeltaPhase(blockKind);
 				}
+				appearanceBridge?.onStreamDelta(blockKind, delta.length);
 				const { offset, utf8Bytes } = this.partByteOffsets.advance(liveId, partId, delta);
 				if (this.binaryBlockDeltaEnabled) {
 					this.transport.sendBlockDelta(

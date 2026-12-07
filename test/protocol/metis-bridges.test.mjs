@@ -2262,3 +2262,71 @@ test("GoalBridge and BtwBridge isolate session transitions, side-session teardow
 	assert.equal(handoffs.length, 0);
 	assert.equal(btw.getState().thread.length, 1);
 });
+
+test("AppearanceMetricsBridge tracks live text/toolcall speed, calibrates without TTFT, pools short turns, and versions seq", () => {
+	let clock = 1000;
+	const bridge = new AppearanceMetricsBridge({ now: () => clock, wall: () => clock });
+	bridge.onSessionStart({
+		sessionId: "sess-speed-1",
+		model: { id: "gpt-5.4", provider: "openai", contextWindow: 200_000 },
+	});
+
+	bridge.onAgentStart();
+	bridge.onTurnStart();
+	bridge.onMessageStart({ role: "assistant" });
+	clock += 3000;
+	bridge.onStreamDelta("text", 40);
+	clock += 200;
+	bridge.onStreamDelta("text", 80);
+	const liveSnap1 = bridge.getSnapshot();
+	assert.equal(liveSnap1.throughput?.kind, "live");
+	assert.equal(liveSnap1.throughput?.seq, 0);
+	assert.ok((liveSnap1.throughput?.tokensPerSecond ?? 0) >= 99 && (liveSnap1.throughput?.tokensPerSecond ?? 0) <= 101);
+
+	bridge.onMessageEnd({
+		role: "assistant",
+		provider: "openai",
+		api: "openai-responses",
+		model: "gpt-5.4",
+		stopReason: "stop",
+		usage: { input: 100, output: 30, reasoning: 0 },
+		content: [{ type: "text", text: "x".repeat(120) }],
+	});
+	const done1 = bridge.getSnapshot();
+	assert.equal(done1.throughput?.kind, "calibrated");
+	assert.equal(done1.throughput?.seq, 1);
+	assert.equal(done1.throughput?.sampleCount, 1);
+	assert.ok((done1.throughput?.tokensPerSecond ?? 0) >= 99 && (done1.throughput?.tokensPerSecond ?? 0) <= 101);
+
+	bridge.onAgentEnd([]);
+	bridge.onAgentSettled({ aborted: false });
+
+	bridge.onAgentStart();
+	bridge.onTurnStart();
+	const ttftSnap = bridge.getSnapshot();
+	assert.equal(ttftSnap.throughput?.seq, 1);
+	assert.equal(ttftSnap.throughput?.kind, "calibrated");
+
+	clock += 500;
+	bridge.onStreamDelta("toolcall", 40);
+	clock += 200;
+	bridge.onStreamDelta("toolcall", 80);
+	const liveToolSnap = bridge.getSnapshot();
+	assert.equal(liveToolSnap.throughput?.kind, "live");
+	assert.equal(liveToolSnap.throughput?.seq, 1);
+	assert.ok((liveToolSnap.throughput?.tokensPerSecond ?? 0) >= 99);
+
+	bridge.onMessageEnd({
+		role: "assistant",
+		provider: "openai",
+		api: "openai-responses",
+		model: "gpt-5.4",
+		stopReason: "stop",
+		usage: { input: 120, output: 30, reasoning: 0 },
+		content: [{ type: "text", text: "y".repeat(120) }],
+	});
+	const done2 = bridge.getSnapshot();
+	assert.equal(done2.throughput?.kind, "calibrated");
+	assert.equal(done2.throughput?.seq, 2);
+	assert.equal(done2.throughput?.sampleCount, 2);
+});
