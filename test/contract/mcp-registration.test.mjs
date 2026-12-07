@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -228,6 +229,13 @@ async function lateNativeSession(t, code, resultConfiguration = {}, serverNames 
   const errors = [];
   await session.bindExtensions({ onError: error => errors.push(error) });
   assert.deepEqual(errors, []);
+  const deadline = Date.now() + 5000;
+  for (const entry of fixtures.values()) {
+    while (!existsSync(entry.log) || !readFileSync(entry.log, "utf8").includes("tools/list")) {
+      if (Date.now() > deadline) throw new Error(`Late MCP fixture did not reach tools/list: ${entry.log}`);
+      await delay(10);
+    }
+  }
   assert.ok(!session.getAllTools().some(tool => tool.name === "mcp__late_docs__echo"), "fixture remains unregistered after startup window");
   return { session, reach, gate, log, errors, fixtures };
 }

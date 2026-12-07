@@ -443,22 +443,25 @@ pub fn run_worker_guard(spec_path: &Path) -> Result<i32, String> {
     if !locked {
         return Err("Session lease is already owned".to_string());
     }
-    let job = crate::win_os::JobObject::create_kill_on_close()
-        .map_err(|e| format!("Cannot enable managed child reaping: {e}"))?;
     let owner_path = dir.join("owner.json");
     check_previous(&owner_path)?;
 
-    let my_pid = std::process::id() as i32;
+    let my_pid = std::process::id();
     let mut owner = Map::new();
-    owner.insert("guard_pid".to_string(), json!(my_pid));
+    owner.insert("guard_pid".to_string(), json!(my_pid as i32));
     owner.insert(
         "guard_identity".to_string(),
-        process_identity(my_pid).map(Value::String).unwrap_or(Value::Null),
+        process_identity(my_pid as i32)
+            .map(Value::String)
+            .unwrap_or(Value::Null),
     );
     owner.insert("generation".to_string(), spec.generation);
     owner.insert("spawning".to_string(), Value::Bool(true));
     owner.insert("descendants_cleanup".to_string(), Value::String("pending".to_string()));
     atomic_json(&owner_path, &Value::Object(owner.clone())).map_err(|e| e.to_string())?;
+
+    let job = crate::win_os::JobObject::create_named_for_self(my_pid)
+        .map_err(|e| format!("Cannot enable managed child reaping: {e}"))?;
 
     let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
     for (k, v) in spec.env {
@@ -478,15 +481,12 @@ pub fn run_worker_guard(spec_path: &Path) -> Result<i32, String> {
             .spawn()
             .map_err(|e| format!("Cannot spawn child {}: {e}", spec.argv[0]))?;
         let child_pid = child.id() as i32;
-        if let Err(e) = job.assign(child.as_raw_handle().cast()) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("Cannot assign child to job object: {e}"));
-        }
         owner.insert("pi_pid".to_string(), json!(child_pid));
         owner.insert(
             "pi_identity".to_string(),
-            process_identity(child_pid).map(Value::String).unwrap_or(Value::Null),
+            crate::win_os::handle_identity(child.as_raw_handle().cast())
+                .map(Value::String)
+                .unwrap_or(Value::Null),
         );
         owner.insert("spawning".to_string(), Value::Bool(false));
         atomic_json(&owner_path, &Value::Object(owner.clone())).map_err(|e| e.to_string())?;
@@ -494,16 +494,31 @@ pub fn run_worker_guard(spec_path: &Path) -> Result<i32, String> {
         Ok(status.code().unwrap_or(1))
     })();
 
-    job.terminate(1);
-    drop(job);
-    owner.insert("descendants_cleanup".to_string(), Value::String("verified".to_string()));
-    owner.insert("spawning".to_string(), Value::Bool(false));
+    let cleanup = match job.members() {
+        Ok(pids) if pids.iter().all(|&p| p == my_pid) => "verified",
+        _ => "pending",
+    };
+    owner.insert("descendants_cleanup".to_string(), Value::String(cleanup.to_string()));
+    if cleanup == "verified" {
+        owner.insert("spawning".to_string(), Value::Bool(false));
+    }
     let write_res = atomic_json(&owner_path, &Value::Object(owner)).map_err(|e| e.to_string());
     drop(lock_file);
 
     match (run_result, write_res) {
-        (Ok(code), Ok(())) => Ok(code),
-        (Err(e), _) => Err(e),
-        (Ok(_), Err(e)) => Err(e),
+        (Ok(rc), Ok(())) => {
+            let code = if rc >= 0 { rc } else { 128 - rc };
+            job.terminate(code as u32);
+            std::mem::forget(job);
+            Ok(code)
+        }
+        (Err(e), _) | (Ok(_), Err(e)) => {
+            use std::io::Write;
+            let _ = writeln!(io::stderr(), "metis-subagent worker guard: {e}");
+            let _ = io::stderr().flush();
+            job.terminate(75);
+            std::mem::forget(job);
+            std::process::exit(75);
+        }
     }
 }

@@ -519,7 +519,7 @@ test("reopened sessions recover quietly once, expose uncertain delivery, then ke
   assert.equal(sent[0].options.triggerTurn, false, "restoring a result must not start another model turn");
   assert.match(sent[0].message.content, /saved result/);
   assert.deepEqual(f.operations.filter(row => row.op === "pi_observe").map(row => row.params.receipt), ["delivery_saved"]);
-  assert.match(statuses.at(-1), /1.*unconfirmed.*\/subagents/);
+  assert.match(statuses.at(-1), /1.*unconfirmed.*\/metis-subagents/);
   assert.equal(f.warnings.length, 1); assert.match(f.warnings[0].text, /unconfirmed/);
   const count = f.operations.length;
   await f.boundary("turn_end"); await f.owner.settled(f.ctx, true);

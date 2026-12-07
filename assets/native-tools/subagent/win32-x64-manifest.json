@@ -3,11 +3,11 @@
   "target": "x86_64-pc-windows-msvc",
   "source": {
     "root": "native",
-    "baseRevision": "3e82b28a28c6bb00b2c5e380575eecd7742e0690",
-    "baseRef": "semantic-cpu-linux-x64-20261204.2-202-g3e82b28a",
+    "baseRevision": "9cb7d78b581cc16b09b6ebcf96b9d8e8389312a4",
+    "baseRef": "semantic-cpu-linux-x64-20261204.2-216-g9cb7d78b",
     "modified": true,
     "verification": "Requires a source checkout; installed packages contain bridge bytes only.",
-    "sha256": "6fbdec33e06a58f29dd729b5fa84d6c1837ba812e61b14b19f185c8b4b1616b1",
+    "sha256": "ef571c313d3551b6de6e245d3162be363fffd904bdaae8d2a42a0b1e6557c165",
     "inputs": [
       {
         "path": "native/services/crates/metis-subagent-bridge/Cargo.lock",
@@ -19,15 +19,15 @@
       },
       {
         "path": "native/services/crates/metis-subagent-bridge/src/config.rs",
-        "sha256": "64201f3615eb51262a00ee2098b7dd3f0dcb762d7b74c81df3648f88b9a62181"
+        "sha256": "6ec64b84b8387d73e6192a12133b43a4ef2e740dcf105b3a3bc84590dd33ff47"
       },
       {
         "path": "native/services/crates/metis-subagent-bridge/src/guard.rs",
-        "sha256": "ec8a6a428d61cf4e5b252139208f0ddb726e0354fb60bc74d31056ebf82279a2"
+        "sha256": "b95314e926e190888767b0ccd92089eaa8de833fbffb59bacacc6ba262c51d35"
       },
       {
         "path": "native/services/crates/metis-subagent-bridge/src/ipc.rs",
-        "sha256": "0ed0d22c99937fe7f95e6db7dba14b7d52f2ae6e831fc14fcaad4899d65ba3fc"
+        "sha256": "fdf2522f7ea069ef9cb81814c185251942902dc72cbe51f63f2e34c37f3aa3ff"
       },
       {
         "path": "native/services/crates/metis-subagent-bridge/src/main.rs",
@@ -35,11 +35,11 @@
       },
       {
         "path": "native/services/crates/metis-subagent-bridge/src/pi_host.rs",
-        "sha256": "4ea8dbc19ba48bcdc68a419f2aaf6766e5339a08366654ba9a087672cb03ac10"
+        "sha256": "86ad05515c59179f13a92fc26df4a6276345ac2519abd0f96394bf4ea7d71923"
       },
       {
         "path": "native/services/crates/metis-subagent-bridge/src/process.rs",
-        "sha256": "43afb5c1af50468a8ba9d31f855f7050e8ba3075cf66f1f4e7fdd05ddbbbbf75"
+        "sha256": "9508ea62c7b3b493553d7d10fdf81d117186564547ff93c815ae6e7b599ec26b"
       },
       {
         "path": "native/services/crates/metis-subagent-bridge/src/schema.rs",
@@ -47,7 +47,7 @@
       },
       {
         "path": "native/services/crates/metis-subagent-bridge/src/win_os.rs",
-        "sha256": "ad32b47f4b2fb314bec24c5dce44f03a66b88a5a75213e3490a7ffcb6a9c73e6"
+        "sha256": "ca1bf983a55da603fe1e018955bd35f381ec74d77ec66f2c825ad7f968498880"
       },
       {
         "path": "native/services/crates/metis-subagent-bridge/tests/bridge_integration.rs",
@@ -98,8 +98,8 @@
   },
   "asset": {
     "path": "assets/native-tools/subagent/win32-x64/metis_subagent_bridge.exe",
-    "sha256": "9136f14c2539f0138986da5bd684ced9539bccd5a116a7c98eea7b4988504f5d",
-    "bytes": 1101312,
+    "sha256": "4554780a5ee20614027db1f6c2d4ffdf9abc0b1a873dbd4c26f62ba76ae549d2",
+    "bytes": 1110016,
     "abi": {
       "machine": "x86-64",
       "crt": "static",

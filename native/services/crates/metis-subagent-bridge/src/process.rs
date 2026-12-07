@@ -140,6 +140,18 @@ pub fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+#[cfg(windows)]
+fn strip_windows_verbatim(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
 /// Resolve a path like Python's `Path.resolve(strict=False)`: resolve symlinks on the longest
 /// existing prefix and lexically normalize remaining non-existent components.
 pub fn resolve_path(path: &Path) -> io::Result<PathBuf> {
@@ -150,6 +162,9 @@ pub fn resolve_path(path: &Path) -> io::Result<PathBuf> {
         std::env::current_dir()?.join(expanded)
     };
     if let Ok(canon) = fs::canonicalize(&abs) {
+        #[cfg(windows)]
+        return Ok(strip_windows_verbatim(canon));
+        #[cfg(not(windows))]
         return Ok(canon);
     }
 
@@ -185,6 +200,9 @@ pub fn resolve_path(path: &Path) -> io::Result<PathBuf> {
             }
         }
     }
+    #[cfg(windows)]
+    return Ok(strip_windows_verbatim(out));
+    #[cfg(not(windows))]
     Ok(out)
 }
 
@@ -293,6 +311,21 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), AgentError> {
         .map_err(|e| AgentError::new("io_error", format!("Cannot write temp file: {e}")))?;
     drop(file);
 
+    #[cfg(windows)]
+    {
+        for attempt in 0..40 {
+            match fs::rename(&tmp, path) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && attempt < 39 => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(e) => {
+                    return Err(AgentError::new("io_error", format!("Cannot replace {}: {e}", path.display())));
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
     fs::rename(&tmp, path)
         .map_err(|e| AgentError::new("io_error", format!("Cannot replace {}: {e}", path.display())))?;
     guard.1 = false;
@@ -343,17 +376,9 @@ pub fn socket_path(home: &Path) -> Result<PathBuf, AgentError> {
 
 #[cfg(windows)]
 pub fn pipe_address(home: &Path) -> Result<String, AgentError> {
-    let resolved = resolve_path(home).unwrap_or_else(|_| home.to_path_buf());
-    let raw = resolved.to_string_lossy();
-    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_owned()
-    } else {
-        raw.into_owned()
-    };
+    let resolved = resolve_path(home).unwrap_or_else(|_| strip_windows_verbatim(home.to_path_buf()));
     let mut hasher = Sha256::new();
-    hasher.update(normalized.as_bytes());
+    hasher.update(resolved.to_string_lossy().as_bytes());
     let digest = hex_lower(&hasher.finalize());
     Ok(format!(r"\\.\pipe\metis-subagent-{}", &digest[..24]))
 }

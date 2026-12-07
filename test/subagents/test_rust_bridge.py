@@ -169,6 +169,7 @@ class RustDeliveryAndParkTests(unittest.IsolatedAsyncioTestCase):
                 proc.kill()
                 await proc.wait()
 
+    @unittest.skipIf(sys.platform == "win32", "pipe capacity/occupancy probes need fcntl/termios")
     async def test_cancelled_delivery_releases_receipt_and_broken_stdout_marks_uncertain(self):
         import array
         import fcntl
@@ -302,12 +303,19 @@ class RustDeliveryAndParkTests(unittest.IsolatedAsyncioTestCase):
                     proc.kill()
                     await proc.wait()
                 from metis_subagent.client import request as py_request
+                from metis_subagent.common import process_identity
+                daemon_pid = None
+                try:
+                    info = await py_request(home, "ping", {}, timeout=5, autostart=False)
+                    daemon_pid = info.get("pid")
+                except Exception:
+                    pass
                 try:
                     await py_request(home, "shutdown", {"force": True}, timeout=5, autostart=False)
                 except Exception:
                     pass
-                # Wait briefly for daemon socket to clean up before tempdir deletion.
-                for _ in range(50):
-                    if not ipc.exists(home):
+                # Wait briefly for daemon socket and process exit before tempdir deletion.
+                for _ in range(100):
+                    if not ipc.exists(home) and (not daemon_pid or process_identity(daemon_pid) is None):
                         break
                     await asyncio.sleep(0.05)

@@ -9,6 +9,8 @@ import { NativeHelperClient, resolveServeIpcBinary } from "../../src/native-help
 const messages = content => [{ role: "user", content, timestamp: 1 }];
 
 function fixture(t) {
+  const prevDisableAddon = process.env.METIS_DISABLE_NATIVE_ADDON;
+  process.env.METIS_DISABLE_NATIVE_ADDON = "1";
   const estimator = new TokenEstimator();
   const useHelper = resolveServeIpcBinary() !== undefined;
   const workers = new Set();
@@ -43,10 +45,15 @@ function fixture(t) {
   const isExited = encoder => (useHelper ? !encoder.isRunning : encoder.threadId === -1);
 
   t.after(async () => {
-    estimator.clear();
-    await Promise.all(retirements.values());
-    if (useHelper) assert.equal(workers.size, 0, "native helper mode must not spawn worker_threads");
-    assert.ok([...encoders].every(isExited), "all owned encoders must exit");
+    try {
+      estimator.clear();
+      await Promise.all(retirements.values());
+      if (useHelper) assert.equal(workers.size, 0, "native helper mode must not spawn worker_threads");
+      assert.ok([...encoders].every(isExited), "all owned encoders must exit");
+    } finally {
+      if (prevDisableAddon === undefined) delete process.env.METIS_DISABLE_NATIVE_ADDON;
+      else process.env.METIS_DISABLE_NATIVE_ADDON = prevDisableAddon;
+    }
   });
   return { estimator, encoders, workers, retirements, isExited, useHelper };
 }

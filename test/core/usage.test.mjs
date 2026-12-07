@@ -150,7 +150,7 @@ test("buildGraphModel and UsageController filter, hide, memoize, and export CSV/
   const sessionsDir = join(dir, "sessions");
   const exportDir = join(dir, "exports");
   mkdirSync(sessionsDir, { recursive: true });
-  writeFileSync(join(dir, "metis-pi.toml"), `[usage]\nrememberView = true\nrememberPeriod = true\nexportDir = "${exportDir}"\n`);
+  writeFileSync(join(dir, "metis-pi.toml"), `[usage]\nrememberView = true\nrememberPeriod = true\nexportDir = ${JSON.stringify(exportDir)}\n`);
 
   const now = new Date("2026-06-15T15:00:00Z");
   const h1 = new Date("2026-06-15T11:00:00Z").getTime();

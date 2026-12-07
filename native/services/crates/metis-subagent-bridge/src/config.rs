@@ -521,8 +521,8 @@ pub fn compute_runtime_revision(backend_main: &Path) -> Result<String, String> {
     digest.update(canonical.as_bytes());
 
     let mut files = vec![
-        package_dir.join("src/extension-paths.ts"),
-        package_dir.join("src/presentation/tool-source.mjs"),
+        package_dir.join("src").join("extension-paths.ts"),
+        package_dir.join("src").join("presentation").join("tool-source.mjs"),
         entrypoint.clone(),
     ];
     files.extend(sorted_files_with_ext(&module_dir, ".py")?);

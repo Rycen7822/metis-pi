@@ -25,6 +25,19 @@ use crate::schema::{
     validate_question,
 };
 
+struct WriteAbortGuard<'a> {
+    writer: &'a StdioWriter,
+    armed: bool,
+}
+
+impl Drop for WriteAbortGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.writer.mark_closed();
+        }
+    }
+}
+
 #[cfg(unix)]
 struct NonClosingFd(RawFd);
 
@@ -127,18 +140,6 @@ impl StdioWriter {
         if data.len() > MAX_FRAME {
             self.mark_closed();
             return Err(RequestError::OutputClosed);
-        }
-
-        struct WriteAbortGuard<'a> {
-            writer: &'a StdioWriter,
-            armed: bool,
-        }
-        impl Drop for WriteAbortGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.writer.mark_closed();
-                }
-            }
         }
 
         let mut abort_guard = WriteAbortGuard {
@@ -394,6 +395,10 @@ impl StdioWriter {
             self.mark_closed();
             return Err(RequestError::OutputClosed);
         }
+        let mut abort_guard = WriteAbortGuard {
+            writer: self,
+            armed: true,
+        };
         let res = tokio::time::timeout(timeout, tokio::task::spawn_blocking(move || {
             use std::io::Write;
             let stdout = io::stdout();
@@ -403,11 +408,11 @@ impl StdioWriter {
         }))
         .await;
         match res {
-            Ok(Ok(Ok(()))) => Ok(()),
-            _ => {
-                self.mark_closed();
-                Err(RequestError::OutputClosed)
+            Ok(Ok(Ok(()))) => {
+                abort_guard.armed = false;
+                Ok(())
             }
+            _ => Err(RequestError::OutputClosed),
         }
     }
 }
@@ -985,6 +990,7 @@ pub async fn serve_pi_on_fds(cfg: PiHostConfig, stdin_fd: RawFd, stdout_fd: RawF
 
 #[cfg(windows)]
 pub async fn serve_pi(cfg: PiHostConfig) -> io::Result<()> {
+    crate::win_os::disable_stdio_inheritance();
     let shutdown = Arc::new(Notify::new());
     let stdio = Rc::new(StdioWriter::open_stdio(Arc::clone(&shutdown))?);
     let reader = StdioReader::open_stdio(MAX_FRAME)?;
