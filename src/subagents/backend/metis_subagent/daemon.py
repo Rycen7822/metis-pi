@@ -47,6 +47,7 @@ async def serve(home: Path):
             job = None
             disconnected = None
             reservation = None
+            track_delivery = False
             delivered = None
             op = None
             try:
@@ -141,7 +142,10 @@ async def serve(home: Path):
             finally:
                 if disconnected:
                     disconnected.cancel()
-                runtime.parent_notifications.release_delivery(reservation)
+                if runtime.parent_notifications.release_delivery(
+                    reservation, delivered=(not track_delivery or delivered is not None)
+                ):
+                    runtime.notify()
                 try:
                     await close_writer(writer)
                 finally:

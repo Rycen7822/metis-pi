@@ -632,6 +632,9 @@ impl DocStore {
                 true
             }
         });
+        stale_ids.extend(self.in_flight_body_reqs.drain().map(|(req_id, _)| req_id));
+        self.in_flight_body_reloads.clear();
+        self.pending_body_chunks.clear();
         stale_ids
     }
 
@@ -1118,11 +1121,24 @@ impl DocStore {
     }
 
     pub fn apply_tool_started(&mut self, payload: ToolStartedPayload) {
-        self.close_active_thinking(Instant::now());
+        self.apply_tool_started_with_live(payload, true);
+    }
+
+    pub fn apply_tool_started_with_live(&mut self, payload: ToolStartedPayload, is_live: bool) {
+        if is_live {
+            self.close_active_thinking(Instant::now());
+        }
         let args_summary = payload.args_summary.clone();
-        let status = match payload.phase {
-            ToolPhase::ArgsReceived => ToolCardStatus::Pending,
-            ToolPhase::Executing | ToolPhase::Unknown(_) => ToolCardStatus::Running,
+        let status = if !is_live {
+            ToolCardStatus::Failed {
+                duration_ms: None,
+                exit_code: None,
+            }
+        } else {
+            match payload.phase {
+                ToolPhase::ArgsReceived => ToolCardStatus::Pending,
+                ToolPhase::Executing | ToolPhase::Unknown(_) => ToolCardStatus::Running,
+            }
         };
         let language = args_summary.as_deref().and_then(infer_language_from_summary);
 
@@ -1175,7 +1191,7 @@ impl DocStore {
         }
 
         if let Some(&idx) = self.tool_id_to_index.get(&payload.tool_call_id) {
-            self.mutate_entry_body(idx, Some(true), |_, body| {
+            self.mutate_entry_body(idx, Some(is_live), |_, body| {
                 if let Some(data) = &mut body.tool_card {
                     data.card.status = status;
                     if args_summary.is_some() {
@@ -1215,7 +1231,7 @@ impl DocStore {
             fetched_text: None,
         });
         body.recompute_bytes();
-        let idx = self.push_entry(payload.live_id, EntryKind::ToolCall, true, 0, body);
+        let idx = self.push_entry(payload.live_id, EntryKind::ToolCall, is_live, 0, body);
         self.tool_id_to_index.insert(tool_call_id, idx);
         if !self.follow_tail {
             self.unread_count = self.unread_count.saturating_add(1);
@@ -1336,6 +1352,27 @@ impl DocStore {
                     ToolCardStatus::Succeeded { .. } | ToolCardStatus::Failed { .. }
                 )
             }) {
+                if let Some(body) = entry.hydrated.as_mut() {
+                    if let Some(data) = body.tool_card.as_mut()
+                        && matches!(data.card.status, ToolCardStatus::Pending | ToolCardStatus::Running)
+                    {
+                        data.card.status = ToolCardStatus::Failed {
+                            duration_ms: None,
+                            exit_code: None,
+                        };
+                    }
+                    for child in &mut body.child_tools {
+                        if matches!(child.card.status, ToolCardStatus::Pending | ToolCardStatus::Running) {
+                            child.card.status = ToolCardStatus::Failed {
+                                duration_ms: None,
+                                exit_code: None,
+                            };
+                        }
+                    }
+                    if let Some(bash) = body.bash_card.as_mut() {
+                        bash.running = false;
+                    }
+                }
                 entry.is_live = false;
             }
         });
@@ -1424,6 +1461,11 @@ impl DocStore {
         self.entries[idx].durability = Some(durability);
         self.id_to_index.remove(&old_id);
         self.id_to_index.insert(entry_id.clone(), idx);
+        if old_id != entry_id {
+            self.in_flight_body_reloads.remove(&old_id);
+            self.in_flight_body_reqs.retain(|_, eid| eid != &old_id);
+            self.pending_body_chunks.remove(&old_id);
+        }
         let old_overrides: Vec<(usize, ThinkingDisplayMode)> = self
             .thinking_overrides
             .iter()
@@ -1537,6 +1579,27 @@ impl DocStore {
                         }
                     }
                 }
+                if let Some(body) = entry.hydrated.as_mut() {
+                    if let Some(data) = body.tool_card.as_mut()
+                        && matches!(data.card.status, ToolCardStatus::Pending | ToolCardStatus::Running)
+                    {
+                        data.card.status = ToolCardStatus::Failed {
+                            duration_ms: None,
+                            exit_code: None,
+                        };
+                    }
+                    for child in &mut body.child_tools {
+                        if matches!(child.card.status, ToolCardStatus::Pending | ToolCardStatus::Running) {
+                            child.card.status = ToolCardStatus::Failed {
+                                duration_ms: None,
+                                exit_code: None,
+                            };
+                        }
+                    }
+                    if let Some(bash) = body.bash_card.as_mut() {
+                        bash.running = false;
+                    }
+                }
                 entry.is_live = false;
                 if let Some(rendered) = entry.rendered.take() {
                     self.cached_bytes = self.cached_bytes.saturating_sub(rendered.accounted_bytes);
@@ -1556,9 +1619,23 @@ impl DocStore {
         }
     }
 
-    pub fn apply_body_part(&mut self, mut part: BodyPartResultPayload) {
-        self.in_flight_body_reloads.remove(&part.entry_id);
-        self.in_flight_body_reqs.retain(|_, eid| eid != &part.entry_id);
+    pub fn apply_body_part(&mut self, part: BodyPartResultPayload) {
+        self.apply_body_part_for_req(None, part);
+    }
+
+    pub fn apply_body_part_for_req(&mut self, req_id: Option<&str>, mut part: BodyPartResultPayload) {
+        if let Some(rid) = req_id {
+            if !self.in_flight_body_reqs.is_empty() && !self.in_flight_body_reqs.contains_key(rid) {
+                return;
+            }
+            self.in_flight_body_reqs.remove(rid);
+            if !self.in_flight_body_reqs.values().any(|eid| eid == &part.entry_id) {
+                self.in_flight_body_reloads.remove(&part.entry_id);
+            }
+        } else {
+            self.in_flight_body_reloads.remove(&part.entry_id);
+            self.in_flight_body_reqs.retain(|_, eid| eid != &part.entry_id);
+        }
         let Some(&idx) = self
             .id_to_index
             .get(&part.entry_id)
@@ -1590,8 +1667,10 @@ impl DocStore {
             if part.byte_offset == 0 {
                 buf.clear();
                 *expected_off = 0;
+            } else if part.byte_offset != *expected_off {
+                return;
             }
-            let progressed = !chunk.is_empty() && part.byte_offset >= *expected_off;
+            let progressed = !chunk.is_empty();
             if progressed {
                 buf.push_str(chunk);
                 *expected_off = part.byte_offset.saturating_add(chunk.len() as u64);
@@ -2242,7 +2321,7 @@ impl DocStore {
             if self.in_flight_body_reloads.len() >= max_in_flight {
                 break;
             }
-            if entry.durability.is_none() && entry.body_ref.is_none() {
+            if entry.durability.is_none() {
                 continue;
             }
             let Some(body) = &entry.hydrated else {

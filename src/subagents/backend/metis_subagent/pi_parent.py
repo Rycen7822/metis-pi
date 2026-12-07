@@ -76,6 +76,7 @@ class PiNotifications:
     def __init__(self, store, worker_for, changed):
         self.store, self.worker_for, self.changed = store, worker_for, changed
         self.waits = {}
+        self.prepared = {}
         self.draining = False
 
     def reserve_delivery(self, op, params, source):
@@ -100,23 +101,25 @@ class PiNotifications:
         events = [e for e in delivered_events(op, response) if ids is None or e[0] in ids]
         selected = []
         receipts = []
+        newly_prepared = []
         for rid, kind, ui_id in events:
             row = self.store.one(
                 "SELECT id,state,handled,pi_receipt,pi_owner FROM parent_notifications WHERE scope=? AND run_id=? AND kind=? AND ui_id IS ?",
                 (sid, rid, kind, ui_id),
             )
             if row and not row["handled"] and row["state"] != "pi_claimed":
-                receipt = (
-                    row["pi_receipt"]
-                    if row["state"] == "pi_waiting" and row["pi_owner"] == lease
-                    else new_id("delivery_")
-                )
+                already_waiting = row["state"] == "pi_waiting" and row["pi_owner"] == lease
+                receipt = row["pi_receipt"] if already_waiting else new_id("delivery_")
                 self.store.execute(
                     "UPDATE parent_notifications SET state='pi_waiting',pi_receipt=?,pi_owner=?,error=NULL WHERE id=?",
                     (receipt, lease, row["id"]),
                 )
                 selected.append(row["id"])
                 receipts.append(receipt)
+                if not already_waiting:
+                    newly_prepared.append((row["id"], receipt))
+        if newly_prepared:
+            self.prepared[token] = newly_prepared
         questions = response.get("questions", [])
         if selected or questions:
             response["_pi_delivery"] = {
@@ -126,10 +129,23 @@ class PiNotifications:
                 "questions": questions,
             }
 
-    def release_delivery(self, token):
-        # IPC output is not a Pi result receipt. Prepared tickets stay reserved
-        # until the native frontend confirms, releases or reconciles them.
+    def release_delivery(self, token, *, delivered=True):
+        # Revert freshly prepared tickets back to pending when IPC delivery failed
+        # before the client confirmed receipt; confirmed tickets stay reserved until
+        # the native frontend confirms, releases or reconciles them.
         self.waits.pop(token, None)
+        prepared = self.prepared.pop(token, None)
+        reverted = False
+        if not delivered and prepared:
+            for nid, receipt in prepared:
+                cur = self.store.execute(
+                    "UPDATE parent_notifications SET state='pending',pi_receipt=NULL,pi_owner=NULL "
+                    "WHERE id=? AND state='pi_waiting' AND pi_receipt=? AND handled=0",
+                    (nid, receipt),
+                )
+                if cur.rowcount:
+                    reverted = True
+        return reverted
 
     def pending(self, sid):
         rows = self.store.all(

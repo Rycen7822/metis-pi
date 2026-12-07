@@ -146,6 +146,7 @@ interface WorkerInstance {
 }
 
 let activeWorker: WorkerInstance | null = null;
+const liveWorkers = new Set<WorkerInstance>();
 let nextRequestId = 1;
 let exitHookRegistered = false;
 
@@ -245,19 +246,19 @@ async function sweepDiscardedSpillPaths(worker: WorkerInstance): Promise<void> {
 	await Promise.all(paths.map((p) => unlink(p).catch(() => {})));
 }
 
-function waitWorkerExitBounded(worker: WorkerInstance, timeoutMs: number): Promise<void> {
+function waitWorkerExitBounded(worker: WorkerInstance, timeoutMs: number): Promise<boolean> {
 	return new Promise((resolve) => {
 		let done = false;
 		setHandleRef(worker.child, true);
-		const finish = () => {
+		const finish = (exited: boolean) => {
 			if (done) return;
 			done = true;
 			clearTimeout(timer);
 			setHandleRef(worker.child, false);
-			resolve();
+			resolve(exited);
 		};
-		const timer = setTimeout(finish, timeoutMs);
-		void worker.exitPromise.then(finish, finish);
+		const timer = setTimeout(() => finish(false), timeoutMs);
+		void worker.exitPromise.then(() => finish(true), () => finish(true));
 	});
 }
 
@@ -307,17 +308,17 @@ function ensureExitHook(): void {
 	if (exitHookRegistered) return;
 	exitHookRegistered = true;
 	process.once("exit", () => {
-		if (activeWorker) {
-			if (!activeWorker.closed) {
+		for (const worker of liveWorkers) {
+			if (!worker.closed) {
 				try {
-					activeWorker.child.kill("SIGKILL");
+					worker.child.kill("SIGKILL");
 				} catch {
 				}
 			}
-			for (const p of activeWorker.discardedSpillPaths.values()) {
+			for (const p of worker.discardedSpillPaths.values()) {
 				try { unlinkSync(p); } catch {}
 			}
-			for (const entry of activeWorker.pending.values()) {
+			for (const entry of worker.pending.values()) {
 				if (entry.spillPath) {
 					try { unlinkSync(entry.spillPath); } catch {}
 				}
@@ -366,6 +367,7 @@ function handleStdoutData(worker: WorkerInstance, chunk: Buffer): void {
 		offset = nlIndex + 1;
 
 		processResponseLine(worker, lineBuf.toString("utf8").trim());
+		if (worker.closed) return;
 	}
 }
 
@@ -466,6 +468,8 @@ function spawnWorker(binPath: string, idleMs: number): WorkerInstance {
 	});
 
 	updateWorkerRefs(worker);
+	liveWorkers.add(worker);
+	void exitPromise.finally(() => liveWorkers.delete(worker));
 	return worker;
 }
 
@@ -530,9 +534,11 @@ async function sendWorkerRequest<T>(
 				terminateWorker(worker, true, err);
 				if (spillPath) {
 					void waitWorkerExitBounded(worker, 500)
-						.then(async () => {
-							worker.discardedSpillPaths.delete(id);
-							await unlink(spillPath).catch(() => {});
+						.then(async (exited) => {
+							if (exited) {
+								worker.discardedSpillPaths.delete(id);
+								await unlink(spillPath).catch(() => {});
+							}
 						})
 						.finally(() => reject(err));
 					return;
@@ -669,6 +675,7 @@ export async function extractPdfWithNativeWorker(
 	if (!isNativeWebWorkerAvailable()) return null;
 
 	let tempPath: string | null = null;
+	let tempOwnedByWorker = false;
 	try {
 		const payload: Record<string, unknown> = {
 			max_pages: Math.max(1, Math.floor(maxPages)),
@@ -682,7 +689,16 @@ export async function extractPdfWithNativeWorker(
 			payload.path = tempPath;
 		}
 
-		const raw = await sendWorkerRequest<unknown>("extract_pdf", payload, options);
+		const raw = await sendWorkerRequest<unknown>(
+			"extract_pdf",
+			payload,
+			tempPath ? { ...options, spillPath: tempPath } : options,
+		).catch((err) => {
+			if (tempPath && (options?.signal?.aborted || isAbortErr(err) || (err instanceof Error && err.message.includes("timed out")))) {
+				tempOwnedByWorker = true;
+			}
+			throw err;
+		});
 		if (!raw || typeof raw !== "object") return null;
 		const obj = raw as Record<string, unknown>;
 		if (typeof obj.supported !== "boolean" || typeof obj.text !== "string" || typeof obj.totalPages !== "number") {
@@ -701,7 +717,7 @@ export async function extractPdfWithNativeWorker(
 		if (options?.signal?.aborted || isAbortErr(err)) throw err;
 		return null;
 	} finally {
-		if (tempPath) {
+		if (tempPath && !tempOwnedByWorker) {
 			await unlink(tempPath).catch(() => {});
 		}
 	}

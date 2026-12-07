@@ -79,7 +79,7 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 		let outputFailure: string | undefined;
 		let usesNativeArchive = false;
 		let usesNativeUtf8 = false;
-		let archiveFinalized = false;
+		let finalizeArchivePromise: Promise<BridgeArchiveResponse | undefined> | undefined;
 		let cachedArchive: BridgeArchiveResponse | undefined;
 		const outputDecoders = {
 			stdout: new StringDecoder("utf8"),
@@ -274,9 +274,14 @@ export function createBridgeSessionRuntime(binaryPath?: () => string | undefined
 			preserveArchive: async reason => usesNativeArchive ? requestArchive("preserve_open", reason) : undefined,
 			finalizeArchive: async (action, reason) => {
 				if (!usesNativeArchive) return undefined;
-				if (archiveFinalized) return cachedArchive;
-				archiveFinalized = true;
-				return requestArchive(action, reason);
+				if (!finalizeArchivePromise) {
+					const pending = requestArchive(action, reason).catch((error) => {
+						if (finalizeArchivePromise === pending) finalizeArchivePromise = undefined;
+						throw error;
+					});
+					finalizeArchivePromise = pending;
+				}
+				return finalizeArchivePromise;
 			},
 		};
 	}

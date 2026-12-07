@@ -107,7 +107,11 @@ class Runtime:
         ):
             return False
         idle = {aid for _, aid, _, _ in self.evictable()}
-        if any(not w.closed and (aid not in idle or w.run.active_tools) for aid, w in self.workers.items()):
+        if any(
+            (not w.closed and (aid not in idle or w.run.active_tools))
+            or ((w.closed or w.stopping) and not getattr(w, "exit_done", True))
+            for aid, w in self.workers.items()
+        ):
             return False
         # A missing resident is not owned work this daemon can finish. Preserve
         # its unknown cleanup and writer quarantine across restart, not a global
@@ -342,7 +346,7 @@ class Runtime:
             self.event(w, kind, {"message": e["message"]})
             return
         a = self.store.one("SELECT * FROM agents WHERE id=?", (w.agent["id"],))
-        if not a or a["generation"] != w.generation:
+        if not a or a["generation"] != w.generation or w.stopping or w.closed:
             return
         w.last_activity = now()
         if kind == "agent_start":
@@ -734,8 +738,8 @@ class Runtime:
             if w.run.id:
                 self.store.finish(w.run.id, "failed", w.run.last_text, error, w.run.usage)
             w.run.finish()
-            await self.terminate_worker(w)
-            self.store.agent_update(w.agent["id"], state="crashed", current_run=None)
+            cleanup = await self.terminate_worker(w)
+            self.store.agent_update(w.agent["id"], state="crashed", current_run=None, cleanup=cleanup)
             self.notify()
 
     async def worker_exited(self, w, code):
@@ -756,7 +760,7 @@ class Runtime:
             if a["state"] not in {"closed", "dormant"}:
                 verdict = ownership(self.home / "agents" / a["id"], a)
                 proof = verdict["record"] or {}
-                verified = (
+                verified = getattr(w, "cleanup_verified", False) or (
                     verdict["status"] == "gone"
                     and proof.get("guard_pid") == w.proc.pid
                     and proof.get("generation") == w.generation

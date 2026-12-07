@@ -64,6 +64,7 @@ export class McpServerSession {
   private readonly toolDispatch = new AsyncLocalStorage<() => void>();
   private discovery = 0;
   private catalogRevision = 0;
+  private suspendEpoch = 0;
   private readonly lifetime = new AbortController();
   private active = 0;
   private timer?: ReturnType<typeof setTimeout>;
@@ -121,6 +122,7 @@ export class McpServerSession {
     this.assertCurrent();
     if (identity.scope === this.scope) return false;
     await this.suspend();
+    this.assertCurrent();
     this.catalog = emptyCatalog(); this.scope = identity.scope; this.key = identity.key;
     this.cached = false; this.changed();
     return true;
@@ -155,7 +157,15 @@ export class McpServerSession {
     if (this.opening) return this.opening;
     const identity = await this.identity();
     this.assertCurrent();
-    if (this.client && identity.scope !== this.scope) await this.suspend();
+    if (this.client && identity.scope !== this.scope) {
+      if ((this.uses.get(this.client) ?? 0) > 0) {
+        const old = this.client;
+        this.detachClient(old);
+        this.retiring.add(old);
+      } else {
+        await this.suspend();
+      }
+    }
     await this.closing;
     this.assertCurrent();
     if (this.opening) return this.opening;
@@ -265,8 +275,17 @@ export class McpServerSession {
               env: values,
               stderr: "pipe",
             });
+      const connectEpoch = this.suspendEpoch;
+      const connectIdentity = await this.identity();
+      this.assertCurrent();
       await client.connect(transport);
       this.assertCurrent();
+      if (this.suspendEpoch !== connectEpoch)
+        throw new Error("MCP connection superseded by suspend or authorization change");
+      const postConnectIdentity = await this.identity();
+      this.assertCurrent();
+      if (postConnectIdentity.scope !== connectIdentity.scope)
+        throw new Error("MCP authorization or environment changed during connect");
       this.client = client;
       this.catalogEvents = events;
       directoryChanged = false;
@@ -276,6 +295,8 @@ export class McpServerSession {
         scope = await this.updateCatalog(client);
       }
       this.assertCurrent();
+      if (this.suspendEpoch !== connectEpoch || scope !== connectIdentity.scope)
+        throw new Error("MCP authorization or environment changed during connect");
       readyScope = scope;
       drainChanges();
       this.state = "connected";
@@ -385,7 +406,9 @@ export class McpServerSession {
       try { return await fn(client); }
       catch (error) {
         if (error instanceof McpAuthRequiredError || error instanceof McpOAuthAuthorizationRequiredError) {
-          await this.suspend(); this.catalog = emptyCatalog(); this.cached = false; this.state = "needs-auth";
+          await this.suspend();
+          if (this.closed) throw new Error("MCP server is no longer active in this session");
+          this.catalog = emptyCatalog(); this.cached = false; this.state = "needs-auth";
           this.error = `Sign in with pi mcp login ${this.entry.name}`; this.changed(); throw new Error(this.error);
         }
         if (!(error instanceof McpSessionExpiredError) || attempt > 0) throw error;
@@ -446,14 +469,19 @@ export class McpServerSession {
     );
   }
   async suspend(): Promise<void> {
+    this.suspendEpoch++;
     if (this.closing) return this.closing;
     clearTimeout(this.timer);
     const client = this.client;
+    const connecting = this.connecting;
     if (client) this.detachClient(client);
     this.cached = true;
     if (!this.closed) this.state = "disconnected";
     this.changed();
-    const close = client ? this.closeClient(client) : Promise.resolve();
+    const pendingCloses: Promise<void>[] = [];
+    if (client) pendingCloses.push(this.closeClient(client));
+    if (connecting && connecting !== client) pendingCloses.push(this.closeClient(connecting).catch(() => {}));
+    const close = pendingCloses.length ? Promise.allSettled(pendingCloses).then(() => {}) : Promise.resolve();
     this.closing = close;
     try {
       await close;

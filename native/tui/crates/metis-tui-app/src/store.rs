@@ -550,7 +550,7 @@ impl AppStore {
                 }
             }
             Message::BodyPartResult(part) => {
-                self.doc.apply_body_part(part);
+                self.doc.apply_body_part_for_req(req_id.as_deref(), part);
             }
             Message::TreeChildrenResult(tree) => {
                 effects.push(StoreEffect::HandleTreeChildren(tree));
@@ -641,8 +641,9 @@ impl AppStore {
                 self.doc.apply_block_delta_with_live(p, !is_settled);
             }
             Message::ToolStarted(p) => {
+                let is_settled = self.settled_runs.iter().any(|id| id == &p.run_id);
                 if self.is_btw_run(&p.run_id) {
-                    if !self.settled_runs.iter().any(|id| id == &p.run_id) {
+                    if !is_settled {
                         effects.push(StoreEffect::BtwStreamUpdate {
                             delta: None,
                             status: Some(format!("Running tool: {}...", p.tool_name)),
@@ -651,14 +652,16 @@ impl AppStore {
                     }
                     return effects;
                 }
-                let now = Instant::now();
-                self.close_thinking_clock(now);
-                self.doc.close_active_thinking(now);
-                if !self.active_tools.iter().any(|t| t == &p.tool_name) {
-                    self.active_tools.push(p.tool_name.clone());
+                if !is_settled {
+                    let now = Instant::now();
+                    self.close_thinking_clock(now);
+                    self.doc.close_active_thinking(now);
+                    if !self.active_tools.iter().any(|t| t == &p.tool_name) {
+                        self.active_tools.push(p.tool_name.clone());
+                    }
+                    self.sync_active_tools();
                 }
-                self.sync_active_tools();
-                self.doc.apply_tool_started(p);
+                self.doc.apply_tool_started_with_live(p, !is_settled);
             }
             Message::ToolPreview(p) => {
                 if self.is_btw_run(&p.run_id) {

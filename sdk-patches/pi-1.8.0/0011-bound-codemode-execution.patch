@@ -1,5 +1,5 @@
 diff --git a/packages/codemode/src/index.ts b/packages/codemode/src/index.ts
-index 3eedea10e16ec5924c09516314ef6b99693a86a0..a4b95204a81a6c9b1b36d4214f22af84ad2ba91a 100644
+index 3eedea1..a4b9520 100644
 --- a/packages/codemode/src/index.ts
 +++ b/packages/codemode/src/index.ts
 @@ -43,6 +43,7 @@ export {
@@ -11,7 +11,7 @@ index 3eedea10e16ec5924c09516314ef6b99693a86a0..a4b95204a81a6c9b1b36d4214f22af84
  	CodemodeDeclaredGlobal,
  	CodemodeDeclaredTool,
 diff --git a/packages/codemode/src/portable.ts b/packages/codemode/src/portable.ts
-index 27069de33f1010f5f605aaa0b2f77767d10c7db4..0cee4c3d2dc2780afb090da5d733b665b6044dd2 100644
+index 27069de..0cee4c3 100644
 --- a/packages/codemode/src/portable.ts
 +++ b/packages/codemode/src/portable.ts
 @@ -31,6 +31,7 @@ export {
@@ -23,7 +23,7 @@ index 27069de33f1010f5f605aaa0b2f77767d10c7db4..0cee4c3d2dc2780afb090da5d733b665
  	CodemodeDeclaredGlobal,
  	CodemodeDeclaredTool,
 diff --git a/packages/codemode/src/runtime/execution.ts b/packages/codemode/src/runtime/execution.ts
-index 06199e9f3bf1c1aeb9b623c39c37d038448e8438..0d488542ebb17cdf6f32406af844d542107c9f98 100644
+index 06199e9..0d48854 100644
 --- a/packages/codemode/src/runtime/execution.ts
 +++ b/packages/codemode/src/runtime/execution.ts
 @@ -24,6 +24,7 @@
@@ -311,7 +311,7 @@ index 06199e9f3bf1c1aeb9b623c39c37d038448e8438..0d488542ebb17cdf6f32406af844d542
  		});
  		this.running.add(execution);
 diff --git a/packages/codemode/src/runtime/prelude-source.ts b/packages/codemode/src/runtime/prelude-source.ts
-index 0c8236416fd8df4e9d7f96aa88f43b70daff9363..c15e7103372dcd3468070c5c1cd91c87d74ee97a 100644
+index 0c82364..c15e710 100644
 --- a/packages/codemode/src/runtime/prelude-source.ts
 +++ b/packages/codemode/src/runtime/prelude-source.ts
 @@ -45,7 +45,7 @@ export const MAX_OUTPUT_ITEMS = 100_000;
@@ -358,7 +358,7 @@ index 0c8236416fd8df4e9d7f96aa88f43b70daff9363..c15e7103372dcd3468070c5c1cd91c87
  				const error = new ErrorCtor(payload);
  				if (propertiesJson !== undefined) {
 diff --git a/packages/codemode/src/runtime/protocol.ts b/packages/codemode/src/runtime/protocol.ts
-index 0f1e126a434985b4c6c1d635cb0892269745fc9c..ce34e1361241206ca5a4b9ced482a2e0753792eb 100644
+index 0f1e126..ce34e13 100644
 --- a/packages/codemode/src/runtime/protocol.ts
 +++ b/packages/codemode/src/runtime/protocol.ts
 @@ -1,4 +1,4 @@
@@ -392,7 +392,7 @@ index 0f1e126a434985b4c6c1d635cb0892269745fc9c..ce34e1361241206ca5a4b9ced482a2e0
  		type === "done" ||
  		type === "crash" ||
 diff --git a/packages/codemode/src/runtime/remote.ts b/packages/codemode/src/runtime/remote.ts
-index f5f02de26c2b089a3c6aa010aa3677d2f96c4a1e..a44de7ad484bbbdabcd4deb2b62450cfe55e0ba6 100644
+index f5f02de..a44de7a 100644
 --- a/packages/codemode/src/runtime/remote.ts
 +++ b/packages/codemode/src/runtime/remote.ts
 @@ -168,6 +168,7 @@ export function serveCodemodeRemote(
@@ -404,7 +404,7 @@ index f5f02de26c2b089a3c6aa010aa3677d2f96c4a1e..a44de7ad484bbbdabcd4deb2b62450cf
  					exchange([...takeBuffer(), typed]).then(reply, () => end(undefined));
  					break;
 diff --git a/packages/codemode/src/runtime/vm.ts b/packages/codemode/src/runtime/vm.ts
-index bab8ca7541c60793cf0f7ff5bef7859bd8a73ced..c72119ceb2ce579dc7033ffebeb0ea763f92f2ff 100644
+index bab8ca7..c72119c 100644
 --- a/packages/codemode/src/runtime/vm.ts
 +++ b/packages/codemode/src/runtime/vm.ts
 @@ -197,6 +197,8 @@ export async function startVm(options: StartVmOptions): Promise<VmSession> {
@@ -425,7 +425,7 @@ index bab8ca7541c60793cf0f7ff5bef7859bd8a73ced..c72119ceb2ce579dc7033ffebeb0ea76
  			),
  		);
 diff --git a/packages/codemode/src/types.ts b/packages/codemode/src/types.ts
-index e69cd290fa4d2d4c68b2097c0d1c181825a273a2..eb3c64cd62fb3c714e6e506844db539152493a48 100644
+index e69cd29..eb3c64c 100644
 --- a/packages/codemode/src/types.ts
 +++ b/packages/codemode/src/types.ts
 @@ -97,6 +97,7 @@ export type CodemodeResult =
@@ -468,7 +468,7 @@ index e69cd290fa4d2d4c68b2097c0d1c181825a273a2..eb3c64cd62fb3c714e6e506844db5391
  	timeoutMs?: number;
  	/**
 diff --git a/packages/codemode/test/sandbox.test.ts b/packages/codemode/test/sandbox.test.ts
-index 4d9c6e827fe921f23229ffcb4fbd45b414110001..1a02b71525364d3183770447a88955fdfe715875 100644
+index 4d9c6e8..1a02b71 100644
 --- a/packages/codemode/test/sandbox.test.ts
 +++ b/packages/codemode/test/sandbox.test.ts
 @@ -3,7 +3,7 @@ import vm from "node:vm";
@@ -753,7 +753,7 @@ index 4d9c6e827fe921f23229ffcb4fbd45b414110001..1a02b71525364d3183770447a88955fd
  		it("returns the script's return value after a JSON round trip", async () => {
  			const sandbox = createSandbox();
 diff --git a/packages/coding-agent/docs/codemode.md b/packages/coding-agent/docs/codemode.md
-index 170512fb252a83891db538dd3eddb508764894f3..f3c597eea89b780d27bda6f23ebfdab588cbb58e 100644
+index 170512f..f3c597e 100644
 --- a/packages/coding-agent/docs/codemode.md
 +++ b/packages/coding-agent/docs/codemode.md
 @@ -15,7 +15,7 @@ A script may start with an options line. It must be the first line; an options l
@@ -799,10 +799,10 @@ index 170512fb252a83891db538dd3eddb508764894f3..f3c597eea89b780d27bda6f23ebfdab5
 +  the prelude changes; an incompatible durable checkpoint must fail closed, not silently replay.
 diff --git a/packages/coding-agent/src/extensions/codemode/call-tracker.ts b/packages/coding-agent/src/extensions/codemode/call-tracker.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..296af9c0cc73ba9bbc416ecfda2c1b62e2cec0a6
+index 0000000..9fc16ff
 --- /dev/null
 +++ b/packages/coding-agent/src/extensions/codemode/call-tracker.ts
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,69 @@
 +import type { AgentToolResult } from "@earendil-works/pi-agent-core";
 +import type { CodemodeNestedCall, CodemodeToolDetails } from "./tool.ts";
 +
@@ -827,6 +827,7 @@ index 0000000000000000000000000000000000000000..296af9c0cc73ba9bbc416ecfda2c1b62
 +	}
 +
 +	start(call: CodemodeNestedCall, dispatched = true): void {
++		if (this.closed) return;
 +		call.sequence = this.summary.total;
 +		this.active.set(call, dispatched);
 +		this.summary.total++;
@@ -872,7 +873,7 @@ index 0000000000000000000000000000000000000000..296af9c0cc73ba9bbc416ecfda2c1b62
 +	}
 +}
 diff --git a/packages/coding-agent/src/extensions/codemode/execute.ts b/packages/coding-agent/src/extensions/codemode/execute.ts
-index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d198ae7c3 100644
+index 7a6fb76..3984119 100644
 --- a/packages/coding-agent/src/extensions/codemode/execute.ts
 +++ b/packages/coding-agent/src/extensions/codemode/execute.ts
 @@ -32,6 +32,7 @@ import { formatSize, sliceHead, sliceTail } from "../../core/tools/truncate.ts";
@@ -897,7 +898,48 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
  
  /** `PI_CODEMODE_MAX_WORKERS` if it is a positive integer. Read per call so SDK hosts can set it at runtime. */
  function maxCodemodeWorkers(): number {
-@@ -534,7 +542,9 @@ export async function executeCodemode(
+@@ -298,17 +306,34 @@ interface ModelCallResult {
+ }
+ 
+ /** Runs at most `limit` calls at once, in call order. */
+-function createLimiter(limit: number): <T>(run: () => Promise<T>) => Promise<T> {
++function createLimiter(limit: number): <T>(run: () => Promise<T>, signal?: AbortSignal) => Promise<T> {
+ 	let active = 0;
+ 	const waiting: (() => void)[] = [];
+-	return async (run) => {
+-		if (active >= limit) await new Promise<void>((resolve) => waiting.push(resolve));
+-		active++;
++	return async (run, signal) => {
++		if (signal?.aborted) throw new Error("Operation aborted before model dispatch");
++		if (active >= limit) {
++			await new Promise<void>((resolve, reject) => {
++				const wake = () => {
++					signal?.removeEventListener("abort", onAbort);
++					resolve();
++				};
++				const onAbort = () => {
++					const idx = waiting.indexOf(wake);
++					if (idx !== -1) waiting.splice(idx, 1);
++					reject(new Error("Operation aborted before model dispatch"));
++				};
++				signal?.addEventListener("abort", onAbort, { once: true });
++				waiting.push(wake);
++			});
++		} else {
++			active++;
++		}
+ 		try {
+ 			return await run();
+ 		} finally {
+-			active--;
+-			waiting.shift()?.();
++			const next = waiting.shift();
++			if (next) next();
++			else active--;
+ 		}
+ 	};
+ }
+@@ -534,7 +559,9 @@ export async function executeCodemode(
  ): Promise<AgentToolResult<CodemodeToolDetails>> {
  	const startedAt = performance.now();
  	const { code, options: sourceOptions } = parseCodemodeSource(input.code);
@@ -908,7 +950,7 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
  	// Usage of the script's `models.*` calls. Nested tool calls report theirs through the session.
  	let modelUsage: Usage | undefined;
  	// Images returned by `models.generateImages()`, to notice a script that never shows them.
-@@ -546,10 +556,8 @@ export async function executeCodemode(
+@@ -546,10 +573,8 @@ export async function executeCodemode(
  		modelUsage = modelUsage ? combineUsage(modelUsage, usage) : usage;
  	};
  
@@ -920,7 +962,7 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
  
  	const callable = ctx ? getCodemodeCallableTools(ctx.tools) : [];
  	// A callable tool_search replaces searchTools(), so scripts get one way to find tools.
-@@ -568,23 +576,34 @@ export async function executeCodemode(
+@@ -568,23 +593,34 @@ export async function executeCodemode(
  				name: tool.name,
  				args: previewArgs(args),
  				status: "running",
@@ -944,7 +986,7 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
 +				// Only tools from ctx.tools are callable, so ctx is set here.
 +				if (!ctx) throw new Error("Tool calls need a session");
 +				const outcome = await ctx.executeTool(tool.name, args, { signal: callSignal });
-+				tracker.settle(record, outcome.isError ? "error" : "ok", {
++				tracker.settle(record, outcome.isError ? (callSignal.aborted ? "cancelled" : "error") : "ok", {
 +					id: outcome.toolCall.id,
 +					durationMs: performance.now() - callStartedAt,
 +					...(outcome.isError
@@ -958,7 +1000,7 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
 +				});
 +				return toScriptValue(tool, outcome);
 +			} catch (error) {
-+				tracker.settle(record, "error", {
++				tracker.settle(record, callSignal.aborted ? "cancelled" : "error", {
 +					durationMs: performance.now() - callStartedAt,
 +					error: truncateText(error instanceof Error ? error.message : String(error), ERROR_PREVIEW_CHARS),
 +				});
@@ -969,7 +1011,7 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
  		},
  	}));
  
-@@ -607,7 +626,7 @@ export async function executeCodemode(
+@@ -607,7 +643,7 @@ export async function executeCodemode(
  				{ type: "text", text: `Script failed\nWall time ${waited} seconds\nOutput:\n` },
  				{ type: "text", text: `Script error:\n${error}\n\nThe script did not start.` },
  			],
@@ -978,7 +1020,7 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
  			isError: true,
  		};
  	}
-@@ -627,8 +646,7 @@ export async function executeCodemode(
+@@ -627,8 +663,7 @@ export async function executeCodemode(
  							ctx.modelRegistry,
  							toolCallId,
  							ctx.sessionManager.getSessionId(),
@@ -988,7 +1030,7 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
  							addModelUsage,
  							addGeneratedImages,
  						)
-@@ -646,18 +664,15 @@ export async function executeCodemode(
+@@ -646,18 +681,15 @@ export async function executeCodemode(
  			},
  		});
  		const store = ctx ? readCodemodeStore(ctx.sessionManager.getBranch()) : {};
@@ -1009,7 +1051,7 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
  
  	const scriptOutput = [...result.output];
  	if (result.ok) {
-@@ -670,6 +685,16 @@ export async function executeCodemode(
+@@ -670,6 +702,16 @@ export async function executeCodemode(
  	}
  	const items = formatOutput(scriptOutput);
  	if (!result.ok) items.push({ type: "text", text: `Script error:\n${formatError(result, calls)}` });
@@ -1026,7 +1068,7 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
  	if (generatedImages > 0 && !items.some((item) => item.type === "image")) {
  		items.push({
  			type: "text",
-@@ -686,7 +711,6 @@ export async function executeCodemode(
+@@ -686,7 +728,6 @@ export async function executeCodemode(
  	const output = joinAdjacentText(await saveImages(truncated.items));
  	const wallTime = ((performance.now() - startedAt) / 1000).toFixed(1);
  	const header = `${result.ok ? "Script completed" : "Script failed"}\nWall time ${wallTime} seconds\nOutput:\n`;
@@ -1034,7 +1076,7 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
  	if (truncated.fullOutputPath) details.fullOutputPath = truncated.fullOutputPath;
  	return {
  		content: [{ type: "text", text: header }, ...output],
-@@ -791,8 +815,7 @@ function createModelGlobals(
+@@ -791,8 +832,7 @@ function createModelGlobals(
  	models: CodemodeModelRuntime,
  	toolCallId: string,
  	sessionId: string | undefined,
@@ -1044,7 +1086,7 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
  	addUsage: (usage: Usage) => void,
  	addGeneratedImages: (count: number) => void,
  ): CodemodeTool[] {
-@@ -809,6 +832,7 @@ function createModelGlobals(
+@@ -809,6 +849,7 @@ function createModelGlobals(
  		[model, context]: unknown[],
  		checkContext: (context: unknown) => TContext,
  		run: (resolved: ModelTypeMap[TType], context: TContext) => Promise<TResult>,
@@ -1052,7 +1094,7 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
  	): Promise<TResult> => {
  		const listHint = `List the ${type} models you can use with models.getAvailableOfType("${type}").`;
  		const given = model as ScriptValue;
-@@ -844,19 +868,32 @@ function createModelGlobals(
+@@ -844,19 +885,32 @@ function createModelGlobals(
  			args: `${resolved.provider}/${resolved.id}`,
  			status: "running",
  		};
@@ -1072,7 +1114,7 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
 +				if (signal.aborted) throw new Error("Operation aborted before model dispatch");
 +				tracker.dispatched(record);
 +				return run(resolved, checked);
-+			});
++			}, signal);
 +			tracker.settle(
 +				record,
 +				result.stopReason === "stop" ? "ok" : result.stopReason === "aborted" ? "cancelled" : "error",
@@ -1085,7 +1127,7 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
 +			if (result.usage && !tracker.closed) addUsage(result.usage);
 +			return result;
 +		} catch (error) {
-+			tracker.settle(record, "error", {
++			tracker.settle(record, signal.aborted ? "cancelled" : "error", {
 +				durationMs: performance.now() - startedAt,
 +				error: truncateText(error instanceof Error ? error.message : String(error), ERROR_PREVIEW_CHARS),
 +			});
@@ -1096,7 +1138,7 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
  	};
  	const implementations: Record<string, CodemodeTool["execute"]> = {
  		"models.getModelsOfType": (args) => {
-@@ -879,8 +916,13 @@ function createModelGlobals(
+@@ -879,8 +933,13 @@ function createModelGlobals(
  			return model === undefined ? undefined : toModelInfo(model);
  		},
  		"models.classify": (args, { signal }) =>
@@ -1112,8 +1154,12 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
  			),
  		"models.generateImages": (args, { signal }) => {
  			const [, , rawOptions] = args as unknown[];
-@@ -898,6 +940,7 @@ function createModelGlobals(
- 					addGeneratedImages(result.output.filter((block) => block.type === "image").length);
+@@ -895,9 +954,10 @@ function createModelGlobals(
+ 						signal,
+ 						...(sessionId ? { sessionId } : {}),
+ 					});
+-					addGeneratedImages(result.output.filter((block) => block.type === "image").length);
++					if (!tracker.closed) addGeneratedImages(result.output.filter((block) => block.type === "image").length);
  					return result;
  				},
 +				signal,
@@ -1121,7 +1167,7 @@ index 7a6fb76afbeac139cc39ed3aed94f2adfb8f0697..f87f5d8f89fec98ecab6e2b7c8ede71d
  		},
  	};
 diff --git a/packages/coding-agent/src/extensions/codemode/renderer.ts b/packages/coding-agent/src/extensions/codemode/renderer.ts
-index 660803e6801e52c89f52ab896d6fc5c81eae8b70..abefafc05f40ae41dc9ddf763fe7e5f90461916c 100644
+index 660803e..abefafc 100644
 --- a/packages/coding-agent/src/extensions/codemode/renderer.ts
 +++ b/packages/coding-agent/src/extensions/codemode/renderer.ts
 @@ -51,6 +51,8 @@ function statusIcon(call: CodemodeNestedCall, theme: Theme): string {
@@ -1174,7 +1220,7 @@ index 660803e6801e52c89f52ab896d6fc5c81eae8b70..abefafc05f40ae41dc9ddf763fe7e5f9
  			}
  			component.addChild(new Spacer(1));
 diff --git a/packages/coding-agent/src/extensions/codemode/tool.ts b/packages/coding-agent/src/extensions/codemode/tool.ts
-index bf9ef1002c4bdee3066f18e2fcf84604d9066eaa..2da6a0c403426c0edce35b325fc182b97b878d88 100644
+index bf9ef10..2da6a0c 100644
 --- a/packages/coding-agent/src/extensions/codemode/tool.ts
 +++ b/packages/coding-agent/src/extensions/codemode/tool.ts
 @@ -88,7 +88,7 @@ export const codemodeSchema = Type.Object({
@@ -1230,7 +1276,7 @@ index bf9ef1002c4bdee3066f18e2fcf84604d9066eaa..2da6a0c403426c0edce35b325fc182b9
  
  /** One line per global. The details live in {@link CODEMODE_DOCS_PATH}. */
 diff --git a/packages/coding-agent/test/suite/agent-session-codemode.test.ts b/packages/coding-agent/test/suite/agent-session-codemode.test.ts
-index 38296ff6efa883fbe47798e0d3fe78a462cadad7..1be7e1604713c3f9cd6f4ceea79d6506a9d9eabd 100644
+index 38296ff..1be7e16 100644
 --- a/packages/coding-agent/test/suite/agent-session-codemode.test.ts
 +++ b/packages/coding-agent/test/suite/agent-session-codemode.test.ts
 @@ -15,7 +15,7 @@ import {

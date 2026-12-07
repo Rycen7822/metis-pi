@@ -81,3 +81,38 @@ test("legacy archive-only records never authorize pruning after rejected prepara
   assert.equal((await f.indexer.isSummarized("legacy-only")), false);
   assert.equal((await pruneMessages(messages, f.indexer)).messages[1], message);
 });
+
+test("registerNestedCapture ignores duplicate active ids and late children after parent tool_result", async () => {
+  const { registerNestedCapture } = await import("../../src/condense/nested-capture.ts");
+  const { ToolCallIndexer } = await import("../../src/condense/indexer.ts");
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "metis-nested-cap-"));
+  try {
+    const handlers = new Map();
+    const pi = { on: (ev, fn) => handlers.set(ev, fn), appendEntry: () => {} };
+    const ctx = { sessionManager: { getSessionDir: () => dir, getSessionId: () => "s1" } };
+    const clear = registerNestedCapture(pi, new ToolCallIndexer(), () => false);
+
+    // Duplicate nested id must not double-increment pending and strand unfinished=true.
+    handlers.get("tool_execution_start")({ toolCallId: "dup", parentToolCallId: "root-dup", args: {} });
+    handlers.get("tool_execution_start")({ toolCallId: "dup", parentToolCallId: "root-dup", args: { v: 2 } });
+    await handlers.get("tool_execution_end")({ toolCallId: "dup", parentToolCallId: "root-dup", toolName: "read", result: { content: [] }, isError: false }, ctx);
+    await handlers.get("tool_execution_end")({ toolCallId: "dup", parentToolCallId: "root-dup", toolName: "read", result: { content: [] }, isError: false }, ctx);
+    const dupRes = handlers.get("tool_result")({ toolCallId: "root-dup", details: {} });
+    assert.equal(dupRes?.details?.metisNested?.unfinished, false);
+
+    // Late nested child after parent tool_result must not recreate an orphaned root entry.
+    handlers.get("tool_execution_start")({ toolCallId: "ok", parentToolCallId: "root-late", args: {} });
+    await handlers.get("tool_execution_end")({ toolCallId: "ok", parentToolCallId: "root-late", toolName: "read", result: { content: [] }, isError: false }, ctx);
+    const parentRes = handlers.get("tool_result")({ toolCallId: "root-late", details: {} });
+    assert.equal(parentRes?.details?.metisNested?.unfinished, false);
+    handlers.get("tool_execution_start")({ toolCallId: "late", parentToolCallId: "root-late", args: {} });
+    await handlers.get("tool_execution_end")({ toolCallId: "late", parentToolCallId: "root-late", toolName: "read", result: { content: [] }, isError: false }, ctx);
+    assert.equal(handlers.get("tool_result")({ toolCallId: "root-late", details: {} }), undefined);
+    clear();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -8,9 +8,24 @@ export function registerNestedCapture(pi: ExtensionAPI, indexer: ToolCallIndexer
   protectedCall: (name: string, args: unknown) => boolean): () => void {
   const calls = new Map<string, { root: string; args: Record<string, unknown> }>();
   const roots = new Map<string, { protected: boolean; hasError: boolean; archiveFailed: boolean; pending: number; count: number; ended: boolean }>();
-  const clear = () => { calls.clear(); roots.clear(); };
+  const endedRoots = new Set<string>();
+  const MAX_ENDED_ROOTS = 256;
+  const rememberEndedRoot = (id: string) => {
+    endedRoots.add(id);
+    if (endedRoots.size > MAX_ENDED_ROOTS) {
+      const oldest = endedRoots.values().next().value;
+      if (oldest !== undefined) endedRoots.delete(oldest);
+    }
+  };
+  const clear = () => { calls.clear(); roots.clear(); endedRoots.clear(); };
   const start = (id: string, parent: string, args: any) => {
     const root = calls.get(parent)?.root ?? parent;
+    if (endedRoots.has(root)) return;
+    const existing = calls.get(id);
+    if (existing) {
+      existing.args = args as Record<string, unknown>;
+      return;
+    }
     calls.set(id, { root, args: args as Record<string, unknown> });
     let state = roots.get(root);
     if (!state) roots.set(root, state = { protected: false, hasError: false, archiveFailed: false, pending: 0, count: 0, ended: false });
@@ -56,6 +71,7 @@ export function registerNestedCapture(pi: ExtensionAPI, indexer: ToolCallIndexer
     if (event.parentToolCallId) await capture(event.toolCallId, event.toolName, event.result, event.isError, ctx);
   });
   pi.on("tool_result", event => {
+    rememberEndedRoot(event.toolCallId);
     const state = roots.get(event.toolCallId);
     if (!state) return;
     state.ended = true;

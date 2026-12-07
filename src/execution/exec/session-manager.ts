@@ -92,6 +92,7 @@ interface ExecSession {
   finalized: boolean;
   exposed: boolean;
   nativeArchivePreserved: boolean;
+  finishQueue: Promise<unknown>;
   readonly exitCode: number | undefined;
   readonly terminating: boolean;
   readonly outputError: string | undefined;
@@ -224,11 +225,27 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     return archiveInfoFromNative(receipt ?? session.process.cachedArchive);
   }
 
-  async function finishResult(
+  function finishResult(
     session: ExecSession,
     waitMs: number,
     maxOutputTokens?: number,
   ): Promise<UnifiedExecResult> {
+    const run = session.finishQueue
+      .catch(() => {})
+      .then(() => finishResultSerialized(session, waitMs, maxOutputTokens));
+    session.finishQueue = run.catch(() => {});
+    return run;
+  }
+
+  async function finishResultSerialized(
+    session: ExecSession,
+    waitMs: number,
+    maxOutputTokens?: number,
+  ): Promise<UnifiedExecResult> {
+    if (!sessions.has(session.id)) {
+      const completed = completedResults.get(session.id);
+      if (completed) return replayCompletedResult(completed, maxOutputTokens);
+    }
     const completed = session.exitCode !== undefined;
     const originalChars = session.buffer.endOffset - session.emittedOffset;
     const result = makeExecResult(session, waitMs, completed
@@ -241,7 +258,40 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
         const archive = liveTruncated ? await preserveNativeArchive(session) : archiveInfoFromNative(session.process.cachedArchive);
         applyArchiveInfo(result, archive, session.outputError);
       }
-      exposeSession(session);
+      if (session.exitCode === undefined) {
+        exposeSession(session);
+        return result;
+      }
+      // Process exited while preserveNativeArchive awaited: finalize and clean up instead of leaking an unexposed session.
+      const exitCode = session.exitCode;
+      result.exit_code = exitCode;
+      delete result.session_id;
+      const tailChars = session.buffer.endOffset - session.emittedOffset;
+      if (tailChars > 0) {
+        const tail = makeExecResult(session, waitMs, Math.max(maxOutputTokens ?? 0, MAX_COMPLETED_SESSION_OUTPUT_TOKENS));
+        result.output += tail.output;
+      }
+      const totalChars = originalChars + Math.max(0, tailChars);
+      const replaySnapshot = {
+        ...result,
+        ...truncateOutput(result.output, MAX_COMPLETED_SESSION_OUTPUT_TOKENS, totalChars),
+      };
+      const delivery = truncateOutput(result.output, maxOutputTokens, totalChars);
+      if (delivery.output.length < result.output.length) {
+        delivery.output = Buffer.from(delivery.output, "utf16le").toString("utf16le");
+      }
+      Object.assign(result, delivery);
+      replaySnapshot.output = Buffer.from(replaySnapshot.output, "utf16le").toString("utf16le");
+      const truncated = result.output.length < totalChars || replaySnapshot.output.length < totalChars;
+      const archiveAction = truncated || session.nativeArchivePreserved ? "preserve" : "close";
+      const receipt = usesNativeArchive
+        ? await session.process.finalizeArchive(archiveAction, session.outputError).catch(() => uncertainNativeArchive(session))
+        : undefined;
+      deleteSession(session);
+      const archive = usesNativeArchive ? archiveInfoFromNative(receipt) : undefined;
+      applyArchiveInfo(result, archive, session.outputError);
+      applyArchiveInfo(replaySnapshot, archive, session.outputError);
+      if (!shuttingDown) rememberCompletedResult(session.id, replaySnapshot);
       return result;
     }
     const replaySnapshot = {
@@ -272,7 +322,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
     const archive = usesNativeArchive ? archiveInfoFromNative(receipt) : localArchive?.info();
     applyArchiveInfo(result, archive, session.outputError);
     applyArchiveInfo(replaySnapshot, archive, session.outputError);
-    rememberCompletedResult(session.id, replaySnapshot);
+    if (!shuttingDown) rememberCompletedResult(session.id, replaySnapshot);
     return result;
   }
 
@@ -387,6 +437,7 @@ export function createExecSessionManager(options: ExecSessionManagerOptions = {}
         finalized: false,
         exposed: false,
         nativeArchivePreserved: false,
+        finishQueue: Promise.resolve(),
         get exitCode() { return processHandle.exitCode; },
         get terminating() { return processHandle.terminating; },
         get outputError() { return processHandle.outputError; },

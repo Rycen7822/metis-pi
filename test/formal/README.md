@@ -50,6 +50,11 @@ Java/JAR 缺失、解析失败、超时、检查未完成或指定性质未命�
 | VerdictEpoch | 来源、策略、保护、摘要或模型变化后重新判断收益；失败请求留给后续重试 | `runtime.ts` |
 | NativeFragments | 调用组中途裁剪、重复 ID，以及参数/结果组的完整性要求 | `argument-history.ts`、`indexer.ts` |
 | BranchAuthority | 共同前缀、分支私有引用及分页身份，维持分支隔离 | `indexer.ts`、`query-tool.ts` |
+| TuiToolReconcile | Control/Data 通道乱序、`entry.link`、`body.part` 连续分片校验与 abort 卡片收敛 | `metis-tui-app/src/{store,history/store}.rs` |
+| ExecSessionLifecycle | `finishResult` 串行化、`preserveNativeArchive` 退出清理、`finalizeArchive` 共享与 `shutdown` 守卫 | `src/execution/exec/{session-manager,bridge-session}.ts` |
+| CodemodeAndNested | `createLimiter` 槽位直交防插队、abort 分类、`tracker.close` 守卫与 `nested-capture` 重复/迟到清理 | SDK 补丁 0011、`src/condense/nested-capture.ts` |
+| McpSessionLifecycle | `suspend` 取消在途握手、scope 变更退休旧连接、关后状态守卫与 `toggleServer` epoch 校验 | `src/mcp/session.ts`、`extensions/mcp.ts` |
+| SubagentDeliveryLifecycle | `pi_waiting` 断连回滚、停机后忽略排空事件、`cleanup="verified"` 保持与 `watch_exit` 空闲保护 | `src/subagents/backend/metis_subagent/{daemon,pi_parent,runtime,worker}.py` |
 
 ## 压力与费用模型
 

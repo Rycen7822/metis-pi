@@ -2188,4 +2188,56 @@ class ReconcileAndReapAgree(unittest.TestCase):
         rt.store.close()
         tmp.cleanup()
 
+    def test_unconfirmed_delivery_reverts_and_stopping_worker_preserves_state_and_cleanup(self):
+        from types import SimpleNamespace
+        from metis_subagent.worker import RunProjection
+        async def scenario():
+            with tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                rt = Runtime(home)
+                try:
+                    lease = "lease_reg"
+                    source = {
+                        "parent": {
+                            "kind": "pi", "session_id": "s_reg", "agent_dir": str(home),
+                            "session_file": "", "sdk_path": str(home), "node_path": str(home),
+                            "lease": lease, "model": None,
+                        }
+                    }
+                    sid = (await rt.dispatch("scope_open", {"cwd": str(home)}, source=source))["scope"]
+                    rt.store.execute(
+                        "INSERT INTO agents(id,scope,name,cwd,state,generation,session_file,launch,created,updated,cleanup) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                        ("ag_r1", sid, "w1", str(home), "dormant", 1, str(home / "s1.jsonl"), "{}", 1.0, 1.0, "verified"),
+                    )
+                    rt.store.execute(
+                        "INSERT INTO runs(id,agent_id,scope,state,task,created) VALUES(?,?,?,?,?,?)",
+                        ("run_r1", "ag_r1", sid, "completed", "task", 1.0),
+                    )
+                    rt.store.attention("run_r1", "terminal", None)
+                    # 1. Failed delivery reverts pi_waiting -> pending
+                    tok = rt.parent_notifications.reserve_delivery("wait", {"scope": sid, "run_ids": ["run_r1"]}, source)
+                    rt.parent_notifications.prepare_delivery(tok, "wait", {"runs": [{"id": "run_r1", "state": "completed"}], "questions": []})
+                    rt.parent_notifications.release_delivery(tok, delivered=False)
+                    self.assertEqual(rt.store.one("SELECT state FROM parent_notifications WHERE run_id=?", ("run_r1",))["state"], "pending")
+                    self.assertEqual(len(rt.parent_notifications.pending(sid)), 1)
+                    # 2. Stopping/closed worker ignores draining extension_ui_request
+                    w = SimpleNamespace(
+                        agent={"id": "ag_r1", "scope": sid, "name": "w1"}, generation=1,
+                        proc=SimpleNamespace(pid=999997), run=RunProjection(),
+                        stopping=True, closed=True, exit_done=False, cleanup_verified=True,
+                        tainted=None, transport_error=None, last_activity=1.0, events_written=0,
+                    )
+                    rt.on_event(w, {"type": "extension_ui_request", "id": "ui-1", "method": "confirm", "title": "Proceed?"})
+                    await rt.worker_exited(w, 0)
+                    row = rt.store.one("SELECT state, cleanup FROM agents WHERE id=?", ("ag_r1",))
+                    self.assertEqual((row["state"], row["cleanup"]), ("dormant", "verified"))
+                    # 3. worker_exited preserves verified cleanup after fail_worker
+                    rt.store.agent_update("ag_r1", state="crashed", cleanup="verified")
+                    await rt.worker_exited(w, 1)
+                    row2 = rt.store.one("SELECT state, cleanup FROM agents WHERE id=?", ("ag_r1",))
+                    self.assertEqual((row2["state"], row2["cleanup"]), ("crashed", "verified"))
+                finally:
+                    rt.store.close()
+        asyncio.run(scenario())
+
 if __name__=='__main__': unittest.main()

@@ -209,6 +209,30 @@ jobs:
         run: |
           mkdir -p "$TMPDIR"
           cargo test --manifest-path src/neural-search/engine/Cargo.toml --workspace --lib --locked
+  formal:
+    name: Formal TLA+ · ubuntu-latest
+    needs: admission
+    if: ${{ always() && !cancelled() && needs.admission.outputs.run != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/cache@v4
+        id: tla-cache
+        with:
+          path: .work/tla2tools.jar
+          key: tla2tools-v1.7.4-936a262061c91469
+      - name: Download verified tla2tools.jar v1.7.4
+        if: steps.tla-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .work
+          curl -fsSL -o .work/tla2tools.jar https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  .work/tla2tools.jar" | sha256sum -c -
+      - name: Run TLA+ formal model suite
+        run: npm run test:formal
   retire-feature-push:
     name: Retire duplicate feature push
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository

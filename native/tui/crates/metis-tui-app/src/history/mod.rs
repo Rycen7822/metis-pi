@@ -1543,4 +1543,124 @@ mod tests {
         assert!(joined.contains("↑15.5k"), "{joined}");
         assert!(joined.contains("↓5.0k"), "{joined}");
     }
+
+    #[test]
+    fn tool_reconcile_guards_settled_aborted_and_stale_body_parts() {
+        let mut store = DocStore::default();
+        store.set_snapshot(sample_snapshot("e001"));
+        store.apply_tool_started_with_live(
+            ToolStartedPayload {
+                run_id: "run-settled".into(),
+                live_id: "tc-late".into(),
+                tool_call_id: "tc-late".into(),
+                parent_tool_call_id: None,
+                tool_name: "read".into(),
+                phase: ToolPhase::Executing,
+                args_summary: Some("a.rs".into()),
+                rendered_lines: None,
+                rendered_width: None,
+            },
+            false,
+        );
+        let late = store.get_entry("tc-late").unwrap();
+        assert!(!late.is_live);
+        assert!(matches!(
+            late.hydrated.as_ref().unwrap().tool_card.as_ref().unwrap().card.status,
+            metis_tui_widgets::ToolCardStatus::Failed { .. }
+        ));
+
+        store.apply_tool_started(ToolStartedPayload {
+            run_id: "run-abort".into(),
+            live_id: "tc-abort".into(),
+            tool_call_id: "tc-abort".into(),
+            parent_tool_call_id: None,
+            tool_name: "bash".into(),
+            phase: ToolPhase::Executing,
+            args_summary: Some("sleep 10".into()),
+            rendered_lines: None,
+            rendered_width: None,
+        });
+        store.mark_live_settled_with_outcome(Some("aborted".into()), None, None);
+        let aborted = store.get_entry("tc-abort").unwrap();
+        assert!(!aborted.is_live);
+        assert!(matches!(
+            aborted.hydrated.as_ref().unwrap().tool_card.as_ref().unwrap().card.status,
+            metis_tui_widgets::ToolCardStatus::Failed { .. }
+        ));
+
+        store.apply_tool_started(ToolStartedPayload {
+            run_id: "run-img".into(),
+            live_id: "tc-img".into(),
+            tool_call_id: "tc-img".into(),
+            parent_tool_call_id: None,
+            tool_name: "read".into(),
+            phase: ToolPhase::Executing,
+            args_summary: None,
+            rendered_lines: None,
+            rendered_width: None,
+        });
+        store.apply_tool_finished(metis_tui_protocol::ToolFinishedPayload {
+            run_id: "run-img".into(),
+            live_id: "tc-img".into(),
+            tool_call_id: "tc-img".into(),
+            parent_tool_call_id: None,
+            tool_name: "read".into(),
+            is_error: false,
+            preview_text: "img".into(),
+            truncated: true,
+            body_ref: Some(BodyRef {
+                entry_id: "tc-img".into(),
+                block_id: None,
+                total_bytes: 500,
+                mime_type: None,
+            }),
+            duration_ms: Some(5),
+            images: vec![metis_tui_protocol::ToolImagePayload {
+                mime_type: "image/png".into(),
+                data: None,
+                path: None,
+            }],
+            diff: None,
+            rendered_lines: None,
+            rendered_width: None,
+        });
+        assert!(
+            !store.take_needed_tool_expansions_in_viewport(40, 4).iter().any(|(_, id)| id == "tc-img"),
+            "must not request body.part before entry.link durability"
+        );
+        store.apply_entry_link(EntryLinkPayload {
+            live_id: Some("tc-img".into()),
+            entry_id: "entry-img".into(),
+            parent_id: None,
+            entry_type: "message".into(),
+            durability: Durability::Written,
+            snapshot_leaf_id: Some("entry-img".into()),
+            store_generation: 2,
+        });
+        store.register_body_request("req-2".into(), "entry-img".into());
+        store.apply_body_part_for_req(
+            Some("req-2"),
+            metis_tui_protocol::BodyPartResultPayload {
+                entry_id: "entry-img".into(),
+                block_id: None,
+                byte_offset: 0,
+                total_bytes: 100,
+                text: Some("{\"type\":\"m".into()),
+                blob_id: None,
+                eof: false,
+                truncated: false,
+            },
+        );
+        store.apply_body_part(metis_tui_protocol::BodyPartResultPayload {
+            entry_id: "entry-img".into(),
+            block_id: None,
+            byte_offset: 60,
+            total_bytes: 100,
+            text: Some("stale\"}".into()),
+            blob_id: None,
+            eof: true,
+            truncated: false,
+        });
+        assert!(!store.get_entry("entry-img").unwrap().image_rehydration_exhausted);
+    }
 }

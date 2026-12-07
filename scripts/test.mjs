@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import bunAskFiles from "../config/bun/ask-files.json" with { type: "json" };
@@ -86,3 +86,8 @@ process.exitCode = run(
 );
 const runAsk = suite === "ask" || (suite === "all" && (!shard || shard.startsWith("--test-shard=1/")));
 if (process.exitCode === 0 && runAsk) process.exitCode = runAskTests();
+const formalJar = process.env.TLA2TOOLS_JAR ?? fileURLToPath(new URL(".work/tla2tools.jar", project));
+const runFormal = suite === "all" && !shard && Boolean(formalJar) && existsSync(formalJar);
+if (process.exitCode === 0 && runFormal) {
+  process.exitCode = run(process.execPath, [fileURLToPath(new URL("test/formal/run.mjs", project))], fileURLToPath(project));
+}

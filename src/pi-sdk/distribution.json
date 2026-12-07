@@ -41,7 +41,7 @@
     },
     {
       "file": "0011-bound-codemode-execution.patch",
-      "sha256": "68cfe820293ddb03c6eb2dc7146c90d320828b2478c0fe40c139bc78dc588763"
+      "sha256": "d99fbee5c98c061fd5c7eef602e3deeca003740bfe2df1b4c864ea2c48bfd9b0"
     },
     {
       "file": "0012-add-programmatic-read-pages.patch",
@@ -152,11 +152,11 @@
       "sha256": "d422d528bfde0484c49dd19b403e0b2283cee5facd016822068676f8846c47c7"
     }
   ],
-  "patchSet": "3d0f174a08ea42d11382d273da320b40339308d51489a62b20163a2e13e4d71d",
+  "patchSet": "bc7928dbe45adc7059c8ed4eec7933a9b6b13122fa0b8f53bc014f31363431a5",
   "archive": {
     "file": "pi-1.8.0.tgz",
-    "sha256": "d3edfc3b6fe9a65302974c55dd178676c61ff50649815716aaba9b4835628a3c",
-    "bytes": 7676652,
-    "unpackedBytes": 33388599
+    "sha256": "c40fce08250dc3319ff2ad9b9491a08f545763bf32278756b6561396223bca16",
+    "bytes": 7677602,
+    "unpackedBytes": 33392232
   }
 }

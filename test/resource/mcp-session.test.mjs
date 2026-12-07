@@ -351,3 +351,58 @@ test("cancelled initialization becomes idle and shutdown cannot publish a late c
   assert.equal(fixture.state.calls, 0);
   await assert.rejects(owner.resource("resources/read", { uri: "data://plain" }));
 });
+
+test("suspend aborts in-flight connect on auth change, scope change retires leased client, and auth error respects closed state", async t => {
+  const { McpAuthRequiredError } = await import("@earendil-works/pi-mcp");
+  const fixture = await startHttp(), dir = mkdtempSync(join(tmpdir(), "metis-mcp-races-"));
+  let token = "token-A";
+  fixture.state.initializeDelay = 120;
+  const owner = new McpServerSession(
+    { name: "oauth-race", scope: "global", source: "fixture", config: { url: fixture.url } },
+    dir, dir,
+    { enabled: true, idleTimeoutSeconds: 300, keepAliveServers: [] },
+    new CatalogCache(dir),
+    () => ({ cwd: dir, isIdle: () => true, isProjectTrusted: () => true }),
+    () => {},
+  );
+  owner.credentials.load = async () => token;
+  t.after(async () => { await owner.shutdown(); await fixture.close(); rmSync(dir, { recursive: true, force: true }); });
+
+  // 1. Auth change during connectOnce must cancel/discard the stale connection.
+  const discovering = owner.discover(false);
+  await delay(30);
+  token = "token-B";
+  assert.equal(await owner.authorizationChanged(), true);
+  await assert.rejects(discovering);
+  assert.notEqual(owner.state, "connected");
+  assert.equal(owner.catalog.tools.length, 0);
+
+  // 2. Scope change in getClient retires the leased client instead of closing it mid-RPC.
+  fixture.state.initializeDelay = 0;
+  await owner.discover(false);
+  const oldClient = owner.client;
+  let closedDuringRpc = false, rpcActive = false, finishRpc;
+  const origClose = oldClient.close.bind(oldClient);
+  oldClient.close = async () => { if (rpcActive) closedDuringRpc = true; return origClose(); };
+  oldClient.readResource = async () => { rpcActive = true; await new Promise(r => { finishRpc = r; }); rpcActive = false; return { contents: [] }; };
+  const rpc1 = owner.resource("resources/read", { uri: "data://active" });
+  await delay(20);
+  token = "token-C";
+  const rpc2 = owner.resource("resources/read", { uri: "data://next" }).catch(() => {});
+  await delay(30);
+  assert.equal(closedDuringRpc, false, "scope change must retire leased client instead of killing active RPC");
+  finishRpc();
+  await Promise.all([rpc1, rpc2]);
+
+  // 3. Late McpAuthRequiredError after shutdown must never overwrite state="closed".
+  let rejectRead;
+  owner.client = { connectionState: "connected", close: async () => {}, readResource: () => new Promise((_, rej) => { rejectRead = rej; }) };
+  owner.getClient = async () => owner.client;
+  const late = owner.resource("resources/read", { uri: "data://late" }).catch(() => {});
+  await delay(15);
+  await owner.shutdown();
+  rejectRead(new McpAuthRequiredError(new Response("", { status: 401, headers: { "www-authenticate": "Bearer" } })));
+  await late;
+  assert.equal(owner.closed, true);
+  assert.equal(owner.state, "closed");
+});

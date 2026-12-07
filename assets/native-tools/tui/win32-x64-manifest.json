@@ -3,11 +3,11 @@
   "target": "x86_64-pc-windows-msvc",
   "source": {
     "root": "native/tui",
-    "baseRevision": "4bdcddbd143d0e0f7c50b6c76239473775bfcbcf",
-    "baseRef": "semantic-cpu-linux-x64-20261204.2-214-g4bdcddbd",
+    "baseRevision": "fba83b857236d2ad26002dc306d60997a910b999",
+    "baseRef": "semantic-cpu-linux-x64-20261204.2-217-gfba83b85",
     "modified": true,
     "verification": "Requires a source checkout; installed packages contain binary bytes only.",
-    "sha256": "ccbc78bcc703776f752a9dd70ded9227aa63711d164a24ca3347cb2a23b10377",
+    "sha256": "6d03265b7755f213330c4b60d6a8386f192657c00156ceb48f2e987c87ab7076",
     "inputs": [
       {
         "path": "native/tui/Cargo.lock",
@@ -103,7 +103,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/history/mod.rs",
-        "sha256": "e79cf0be76c9aacc664c48a086be4e197c3cdaf71e403933cb33add17d8e00a4"
+        "sha256": "2e38c083cfd420b143ddff5c8185820862aaca580a7cb88c5d6a9b54249db26f"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/history/render.rs",
@@ -111,7 +111,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/history/store.rs",
-        "sha256": "e0f5a4b967aa76be0a57c2913d6c82d0cc8745e24de50136e70ee90e4eee456d"
+        "sha256": "7567b96cfe7a89985d6034e9a2ae83a4915a183a0f49541144356afd2d7f2768"
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/input_bridge.rs",
@@ -159,7 +159,7 @@
       },
       {
         "path": "native/tui/crates/metis-tui-app/src/store.rs",
-        "sha256": "5bf3540be43579635be474f5a81df2f9b9d725f63be13783a15768dece8e72a0"
+        "sha256": "6ba77a667f8afb2d6f96efcb211c8c2e43c473abbe649d56282259c00041a998"
       },
       {
         "path": "native/tui/crates/metis-tui-app/tests/app_and_vt100.rs",
@@ -511,8 +511,8 @@
   "assets": [
     {
       "path": "assets/native-tools/tui/win32-x64/metis.exe",
-      "sha256": "29e82303a0f7810dfba62e57ea4bb28b348ab5e5ad6549faa23eaa65264312a2",
-      "bytes": 11035648,
+      "sha256": "6923addf4d6fadab6a1a2332cf3b2182997d598e4a4fe344ce953e7b7cd34217",
+      "bytes": 11038720,
       "abi": {
         "machine": "x86-64",
         "crt": "static",

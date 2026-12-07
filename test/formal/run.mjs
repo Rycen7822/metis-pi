@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -21,8 +21,10 @@ function config(suite, item) {
 }
 
 function run() {
-  if (!process.env.TLA2TOOLS_JAR) throw new Error("Set TLA2TOOLS_JAR; see test/formal/README.md");
-  const jar = resolve(process.env.TLA2TOOLS_JAR);
+  const defaultJar = join(root, ".work/tla2tools.jar");
+  const jarPath = process.env.TLA2TOOLS_JAR ?? (existsSync(defaultJar) ? defaultJar : "");
+  if (!jarPath) throw new Error("Set TLA2TOOLS_JAR (or place .work/tla2tools.jar); see test/formal/README.md");
+  const jar = resolve(jarPath);
   if (!statSync(jar).isFile()) throw new Error(`Not a JAR file: ${jar}`);
   const requested = process.argv.slice(2);
   const unknown = requested.filter(name => !suites.some(suite => suite.module === name));

@@ -94,8 +94,12 @@ export default function mcp(pi: ExtensionAPI) {
       sync();
       return;
     }
-    runtime ??= await load();
     const epoch = generation;
+    runtime ??= await load();
+    if (generation !== epoch || enabledOverrides.get(serverName) !== true || servers.has(serverName)) {
+      sync();
+      return;
+    }
     const cache = new runtime.CatalogCache(agentDir);
     const activeEntry = { ...entry, config: { ...entry.config, enabled: true } };
     const server = new runtime.McpServerSession(
@@ -300,8 +304,8 @@ export default function mcp(pi: ExtensionAPI) {
     current = ctx;
     if (trusted !== ctx.isProjectTrusted()) await reset(ctx);
     else
-      for (const server of servers.values()) {
-        if (await server.authorizationChanged()) await server.discover(true).catch(() => {});
+      for (const server of [...servers.values()]) {
+        if (await server.authorizationChanged().catch(() => false)) await server.discover(true).catch(() => {});
       }
   });
   pi.on("session_shutdown", async () => {
@@ -309,9 +313,10 @@ export default function mcp(pi: ExtensionAPI) {
     enabledOverrides.clear();
     nativeMcpBridge?.onSessionTransition("session_shutdown");
     nativeMcpBridge = undefined;
-    await Promise.allSettled([...servers.values()].map((server) => server.shutdown()));
+    const active = [...servers.values()];
     servers.clear();
     ready.clear();
+    await Promise.allSettled(active.map((server) => server.shutdown()));
   });
   pi.registerCommand("mcp", {
     description: "Metis MCP status; reload config or refresh [server] directory",

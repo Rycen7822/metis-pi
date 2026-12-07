@@ -129,6 +129,8 @@ class Worker:
         self.transport_error = None
         self.stopping = False
         self.closed = False
+        self.exit_done = False
+        self.cleanup_verified = False
         self.last_activity = now()
         self.idle_since = None
         self.events_written = 0
@@ -242,6 +244,7 @@ class Worker:
         # A dead process is not yet available for replacement: finish its runs
         # and queue under the agent lock before publishing this handoff flag.
         await self.on_exit(self,code)
+        self.exit_done = True
         self.closed = True
 
 def parse_surface_line(text):
@@ -558,6 +561,8 @@ async def stop_owned_process(directory, agent, proc):
 async def terminate(directory, w):
     w.stopping = True
     cleanup, attempted = await stop_owned_process(directory, w.agent, w.proc)
+    if cleanup == "verified":
+        w.cleanup_verified = True
     if attempted:
         w.closed = True
     return cleanup
