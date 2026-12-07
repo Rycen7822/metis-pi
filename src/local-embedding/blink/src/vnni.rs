@@ -29,11 +29,12 @@ impl Pool {
             .then_some(Self(()))
     }
 
-    pub(super) fn sum(&self, table: &[Row], ids: &[u32], unknown: u32) -> Result<Vector> {
+    pub(super) fn sum(&self, table: &[Row], ids: &[u32], unknown: u32) -> Result<(Vector, usize)> {
         if ids.len() > MAX_EXACT_TOKENS {
             return sum_float(table, ids, unknown);
         }
         let mut total = [0i32; DIMENSIONS];
+        let mut count = 0;
         let mut groups = [[&ZERO_ROW; ROWS_PER_DOT]; BATCH_ROWS / ROWS_PER_DOT];
         for block in ids.chunks(BATCH_ROWS) {
             let rows = groups.as_flattened_mut();
@@ -45,12 +46,13 @@ impl Pool {
             if n == 0 {
                 continue;
             }
+            count += n;
             let used_groups = n.div_ceil(ROWS_PER_DOT);
             rows[n..used_groups * ROWS_PER_DOT].fill(&ZERO_ROW);
             // SAFETY: detect constructs Pool only when both instruction sets are usable.
             unsafe { add_batch(&groups[..used_groups], &mut total) };
         }
-        Ok(total.map(|value| value as f32))
+        Ok((total.map(|value| value as f32), count))
     }
 }
 
@@ -123,15 +125,16 @@ mod tests {
                     }
                 })
                 .collect();
-            let reference = sum_float(&table, &ids, unknown)?;
-            let actual = pool.sum(&table, &ids, unknown)?;
+            let (reference, count) = sum_float(&table, &ids, unknown)?;
+            let (actual, actual_count) = pool.sum(&table, &ids, unknown)?;
+            assert_eq!(actual_count, count, "input length {len}");
             assert_eq!(
                 actual.map(f32::to_bits),
                 reference.map(f32::to_bits),
                 "input length {len}"
             );
         }
-        assert_eq!(pool.sum(&table, &[unknown], unknown)?, [0.0; DIMENSIONS]);
+        assert_eq!(pool.sum(&table, &[unknown], unknown)?, ([0.0; DIMENSIONS], 0));
         assert!(
             pool.sum(&table, &[unknown, table.len() as u32], unknown)
                 .is_err()
@@ -151,9 +154,10 @@ mod tests {
         ];
         let mut ids = vec![0; MAX_EXACT_TOKENS];
         ids.extend([1, 2]);
-        let sum = pool.sum(&table, &ids, u32::MAX)?;
+        let (sum, count) = pool.sum(&table, &ids, u32::MAX)?;
         let boundary = (1u32 << f32::MANTISSA_DIGITS) as f32;
         assert_eq!(sum, [1.0 - boundary; DIMENSIONS]);
+        assert_eq!(count, ids.len());
         Ok(())
     }
 }

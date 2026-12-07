@@ -1,13 +1,9 @@
 //! Local Bekko128 encoding and scoring; independent of corpus and storage.
-mod wordpiece;
-
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-
 use half::{f16, slice::HalfFloatSliceExt};
 use memmap2::Mmap;
+use metis_embedding_common::{Result, fp16, mmap::map_bounded, wordpiece::WordPieceTokenizer};
 use serde::Deserialize;
 use std::{fs::File, io::BufReader, path::Path};
-use wordpiece::WordPieceTokenizer;
 
 // Bekko-128 produces one fixed-width vector per text document or query.
 pub const EMBEDDING_DIMENSION: usize = 128;
@@ -50,14 +46,16 @@ impl Encoder {
         {
             return Err("ARTIFACT_MISMATCH: unsupported Bekko manifest".into());
         }
-        let file = File::open(directory.join("bekko128.pack"))?;
         let expected_size = 64 + ROWS * EMBEDDING_DIMENSION + ROWS * 4;
-        if file.metadata()?.len() != expected_size as u64 || manifest.pack_bytes != expected_size {
+        if manifest.pack_bytes != expected_size {
             return Err("ARTIFACT_MISMATCH: invalid Bekko pack size".into());
         }
-        // Prepared model files are immutable while mapped; prepare publishes a
-        // new file, never edits live mappings. No online full-weight hash pass.
-        let map = unsafe { Mmap::map(&file)? };
+        let map = map_bounded(
+            &directory.join("bekko128.pack"),
+            expected_size,
+            expected_size,
+            "ARTIFACT_MISMATCH: invalid Bekko pack size",
+        )?;
         let u32_at = |at| u32::from_le_bytes(map[at..at + 4].try_into().unwrap());
         let u64_at = |at| u64::from_le_bytes(map[at..at + 8].try_into().unwrap());
         let scales_offset = 64 + ROWS * EMBEDDING_DIMENSION;
@@ -268,71 +266,14 @@ impl Document {
         bytes: &[u8; DOCUMENT_BYTES],
         query: &[f32; EMBEDDING_DIMENSION],
     ) -> Option<f64> {
-        #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("f16c")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
-            // SAFETY: runtime detection guarantees AVX2, F16C and FMA are available.
-            return unsafe { score_bytes_avx2_fma(bytes, query) };
+        let inverse_norm = f32::from_le_bytes(bytes[DOCUMENT_BYTES - 4..].try_into().ok()?);
+        if !inverse_norm.is_finite() || inverse_norm < 0.0 {
+            return None;
         }
-        Self::from_bytes(bytes).map(|doc| doc.score(query))
+        let dot = fp16::dot_f16_bytes(&bytes[..EMBEDDING_DIMENSION * 2], query)?;
+        let score = f64::from(dot * inverse_norm);
+        score.is_finite().then_some(score)
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,f16c,fma")]
-unsafe fn score_bytes_avx2_fma(
-    raw: &[u8; DOCUMENT_BYTES],
-    query: &[f32; EMBEDDING_DIMENSION],
-) -> Option<f64> {
-    use std::arch::x86_64::*;
-    let inverse_norm = f32::from_le_bytes(raw[DOCUMENT_BYTES - 4..].try_into().ok()?);
-    if !inverse_norm.is_finite() || inverse_norm < 0.0 {
-        return None;
-    }
-    let exp_mask = _mm256_set1_epi16(0x7c00_u16 as i16);
-    let mut any_nf = _mm256_setzero_si256();
-    let mut dot0 = _mm256_setzero_ps();
-    let mut dot1 = _mm256_setzero_ps();
-    let mut dot2 = _mm256_setzero_ps();
-    let mut dot3 = _mm256_setzero_ps();
-    let src = raw.as_ptr();
-    let q_ptr = query.as_ptr();
-    for step in 0..4 {
-        let bo = step * 64;
-        let fo = step * 32;
-        // SAFETY: raw has 256 FP16 bytes (4 * 64) and query has 128 f32s (4 * 32).
-        let v0 = unsafe { _mm256_loadu_si256(src.add(bo).cast()) };
-        let v1 = unsafe { _mm256_loadu_si256(src.add(bo + 32).cast()) };
-        let nf0 = _mm256_cmpeq_epi16(_mm256_and_si256(v0, exp_mask), exp_mask);
-        let nf1 = _mm256_cmpeq_epi16(_mm256_and_si256(v1, exp_mask), exp_mask);
-        any_nf = _mm256_or_si256(any_nf, _mm256_or_si256(nf0, nf1));
-
-        let d0 = _mm256_cvtph_ps(_mm256_castsi256_si128(v0));
-        let d1 = _mm256_cvtph_ps(_mm256_extracti128_si256::<1>(v0));
-        let d2 = _mm256_cvtph_ps(_mm256_castsi256_si128(v1));
-        let d3 = _mm256_cvtph_ps(_mm256_extracti128_si256::<1>(v1));
-
-        let q0 = unsafe { _mm256_loadu_ps(q_ptr.add(fo)) };
-        let q1 = unsafe { _mm256_loadu_ps(q_ptr.add(fo + 8)) };
-        let q2 = unsafe { _mm256_loadu_ps(q_ptr.add(fo + 16)) };
-        let q3 = unsafe { _mm256_loadu_ps(q_ptr.add(fo + 24)) };
-
-        dot0 = _mm256_fmadd_ps(d0, q0, dot0);
-        dot1 = _mm256_fmadd_ps(d1, q1, dot1);
-        dot2 = _mm256_fmadd_ps(d2, q2, dot2);
-        dot3 = _mm256_fmadd_ps(d3, q3, dot3);
-    }
-    if _mm256_movemask_epi8(any_nf) != 0 {
-        return None;
-    }
-    let dot = _mm256_add_ps(_mm256_add_ps(dot0, dot1), _mm256_add_ps(dot2, dot3));
-    let d4 = _mm_add_ps(_mm256_castps256_ps128(dot), _mm256_extractf128_ps::<1>(dot));
-    let d2 = _mm_hadd_ps(d4, d4);
-    let d1 = _mm_hadd_ps(d2, d2);
-    let score = f64::from(_mm_cvtss_f32(d1) * inverse_norm);
-    score.is_finite().then_some(score)
 }
 
 const SCAN_ROWS: usize = 1024;

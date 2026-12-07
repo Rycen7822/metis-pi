@@ -681,13 +681,24 @@ version = "0.1.0"
 dependencies = [
  "half",
  "memmap2",
+ "metis-embedding-common",
  "serde",
  "serde_json",
- "tokenizers",
 ]
 
 [[package]]
 name = "metis-blink"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "memmap2",
+ "metis-embedding-common",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "metis-embedding-common"
 version = "0.1.0"
 dependencies = [
  "half",

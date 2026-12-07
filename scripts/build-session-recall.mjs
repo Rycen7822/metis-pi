@@ -19,7 +19,11 @@ const minimumGlibc = glibcBaseline.join(".");
 const linux = process.platform === "linux" && process.arch === "x64";
 const command = (file, args, options) => execFileSync(file, args, { cwd: root, encoding: "utf8", ...options });
 const include = name => /\.(rs|sql|c|h)$/.test(name);
-const encoderCrates = ["src/local-embedding/bekko", "src/local-embedding/blink"];
+const encoderCrates = [
+  "src/local-embedding/common",
+  "src/local-embedding/bekko",
+  "src/local-embedding/blink",
+];
 const sourceDigest = () => hash(JSON.stringify([
   ...sourceInputs(root, join(root, native, "src"), include,
     [cargoManifest, `${native}/Cargo.lock`, `${native}/build.rs`, "scripts/build-session-recall.mjs", "scripts/lib/native-assets.mjs"]),

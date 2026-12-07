@@ -1,10 +1,9 @@
 mod assets;
-pub(crate) mod blink;
-mod wordpiece;
 
 pub(crate) use assets::Assets;
-pub(crate) use blink::DIMENSIONS as CODE_EMBEDDING_DIMENSION;
 pub(crate) use metis_bekko::EMBEDDING_DIMENSION as TEXT_EMBEDDING_DIMENSION;
+pub(crate) use metis_blink as blink;
+pub(crate) use metis_blink::DIMENSIONS as CODE_EMBEDDING_DIMENSION;
 
 use crate::Result;
 use clap::ValueEnum;

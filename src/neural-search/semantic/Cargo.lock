@@ -911,6 +911,28 @@ version = "0.1.0"
 dependencies = [
  "half",
  "memmap2",
+ "metis-embedding-common",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "metis-blink"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "memmap2",
+ "metis-embedding-common",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "metis-embedding-common"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "memmap2",
  "serde",
  "serde_json",
  "tokenizers",
@@ -1345,6 +1367,7 @@ dependencies = [
  "memchr",
  "memmap2",
  "metis-bekko",
+ "metis-blink",
  "rayon",
  "regex",
  "ring",
@@ -1353,7 +1376,6 @@ dependencies = [
  "serde_json",
  "simdutf8",
  "tempfile",
- "tokenizers",
  "tree-sitter",
  "tree-sitter-language-pack",
  "zstd",

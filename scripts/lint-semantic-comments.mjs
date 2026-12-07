@@ -7,13 +7,6 @@ const allowed = {
     "//! Query/path priors adapted from Semble (MIT); see ../../../notices/Semble-MIT.txt.",
   ],
   [`${rust}/ranking/guarded/source.rs`]: [],
-  [`${rust}/models/blink.rs`]: [],
-  [`${rust}/models/blink/vnni.rs`]: [
-    "// SAFETY: detect constructs Pool only when both instruction sets are usable.",
-    "// SAFETY: each 32-byte load is inside a complete tile of the fixed-width row.",
-    "// SAFETY: dst is eight i32s, and both intrinsics allow unaligned access.",
-  ],
-  [`${rust}/models/wordpiece.rs`]: [],
   "scripts/prepare-semantic-blink.mjs": [],
   "scripts/build-semantic-assets.mjs": [
     "// The Linux CLI links to GLIBC_2.39; lowering this requires a rebuilt and qualified binary.",

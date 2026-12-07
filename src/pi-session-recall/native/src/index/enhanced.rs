@@ -135,8 +135,9 @@ impl Index {
                     tx.prepare_cached("INSERT INTO blink_v1(chunk,payload) VALUES (?1,?2)")?;
                 for id in batch {
                     let candidate = load.query_row([id], Candidate::from_row)?;
-                    let payload =
-                        blink::document(&model.encode(&self.read_candidate(&candidate, true)?)?);
+                    let payload = blink::document(
+                        &model.encode(&self.read_candidate(&candidate, true)?)?.0,
+                    );
                     save.execute(params![id, &payload[..]])?;
                 }
             }
@@ -161,7 +162,7 @@ impl Index {
             .ok_or("Recall requires Bekko")?
             .encode(query)?
             .0;
-        let blink_query = blink_model.encode(query)?;
+        let blink_query = blink_model.encode(query)?.0;
         let expression = terms::query(query);
         let (reference, wide, centers) = {
             let tx = self.db.unchecked_transaction()?;

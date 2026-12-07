@@ -1,13 +1,13 @@
 {
   "target": "x86_64-unknown-linux-gnu",
   "minimumGlibc": "2.39",
-  "sourceSha256": "73b56475ebe57641e196d8b2a5df6af1bb11834f7df129e7e0ebf071636478d3",
+  "sourceSha256": "180c74ad1bbaf40ca59df5b808714cc70103cca54796bd3acdd86d39dc8dc471",
   "rust": "rustc 1.94.0 (4a4ef493e 2026-03-02)",
   "files": [
     {
       "path": "bin/metis_session_recall",
-      "sha256": "7175613d1efe5974f54cc2f6826b7d09c07e12103cbfe275f2038ad10f20b1f7",
-      "bytes": 9307488
+      "sha256": "88d0cdb66682660b6d1b07f391f63a5cde94ec35d00560e7893d9f1b15fe8d6b",
+      "bytes": 8745984
     },
     {
       "path": "THIRD_PARTY_NOTICES.txt",

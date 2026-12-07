@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 metis-bekko = { path = "../../local-embedding/bekko" }
+metis-blink = { path = "../../local-embedding/blink" }
 memmap2 = "0.9"
 crc32fast = "1"
 ignore = "0.4.25"
@@ -27,15 +28,16 @@ regex = "1"
 aho-corasick = "1.1.5"
 foldhash = "0.1.5"
 rayon = "1"
-safetensors = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokenizers = { version = "0.23.1", default-features = false, features = ["fancy-regex"] }
 tree-sitter-language-pack = "=1.21.0"
 tree-sitter = "=0.27.1"
 memchr = "2"
 zstd = "=0.14.0"
 chonkie = { version = "=0.1.1", default-features = false }
+
+[dev-dependencies]
+safetensors = "0.6"
 
 [profile.release]
 lto = "thin"

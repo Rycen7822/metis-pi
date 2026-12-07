@@ -1,9 +1,8 @@
 //! Zero-copy mmap WordPiece fast path with strict header allowlist and lazy HF fallback.
+use crate::{Result, mmap::map_bounded};
 use memmap2::Mmap;
 use serde::Deserialize;
-use std::{fs::File, path::Path, sync::OnceLock};
-
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+use std::{path::Path, sync::OnceLock};
 
 // Fixed WordPiece dispatch avoids ModelWrapper's intermediate JSON tree when fallback is needed.
 type FixedTokenizer = tokenizers::TokenizerImpl<
@@ -33,6 +32,7 @@ const MAX_FAST_JSON_BYTES: usize = 1 << 23;
 struct TokenizerMeta {
     normalizer: Option<NormalizerMeta>,
     pre_tokenizer: Option<PreTokenizerMeta>,
+    post_processor: Option<PostProcessorMeta>,
     truncation: Option<TruncationMeta>,
     #[serde(default)]
     added_tokens: Vec<AddedTokenMeta>,
@@ -54,6 +54,12 @@ struct NormalizerMeta {
 
 #[derive(Deserialize)]
 struct PreTokenizerMeta {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Deserialize)]
+struct PostProcessorMeta {
     #[serde(rename = "type")]
     kind: String,
 }
@@ -109,14 +115,7 @@ pub struct WordPieceTokenizer {
 
 impl WordPieceTokenizer {
     pub fn open(path: &Path, max_bytes: usize, disable_truncation: bool) -> Result<Self> {
-        let file = File::open(path)?;
-        let meta = file.metadata()?;
-        let len = usize::try_from(meta.len())?;
-        if !meta.is_file() || len == 0 || len > max_bytes {
-            return Err("Unsupported WordPiece tokenizer artifact".into());
-        }
-        // Prepared tokenizer JSON is immutable while mapped.
-        let json = unsafe { Mmap::map(&file)? };
+        let json = map_bounded(path, 1, max_bytes, "Unsupported WordPiece tokenizer artifact")?;
         let fast = build_fast_table(&json, disable_truncation);
         let fallback = OnceLock::new();
         if fast.is_none() {
@@ -131,7 +130,6 @@ impl WordPieceTokenizer {
         })
     }
 
-    #[allow(dead_code)]
     pub fn token_to_id(&self, token: &str) -> Option<u32> {
         if let Some(fast) = &self.fast {
             return fast.get(&self.json, token.as_bytes());
@@ -142,10 +140,22 @@ impl WordPieceTokenizer {
     /// Encodes `text` with `add_special_tokens = false`, bit-exact with HF `encode_fast`.
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         if let Some(fast) = &self.fast
-            && let Some(ids) = fast.encode(&self.json, text)
+            && let Some(ids) = fast.encode_segments(&self.json, &[text])
         {
             return Ok(ids);
         }
+        let tok = self.fallback_tokenizer()?;
+        Ok(tok.encode_fast(text, false)?.get_ids().to_vec())
+    }
+
+    /// Encodes `"{path}\n{content}"` without intermediate allocation on the fast path.
+    pub fn encode_pair(&self, path: &str, content: &str) -> Result<Vec<u32>> {
+        if let Some(fast) = &self.fast
+            && let Some(ids) = fast.encode_segments(&self.json, &[path, content])
+        {
+            return Ok(ids);
+        }
+        let text = format!("{path}\n{content}");
         let tok = self.fallback_tokenizer()?;
         Ok(tok.encode_fast(text, false)?.get_ids().to_vec())
     }
@@ -236,6 +246,10 @@ fn build_fast_table(bytes: &[u8], disable_truncation: bool) -> Option<FastTable>
         || !norm.lowercase
         || norm.strip_accents == Some(false)
         || pre.kind != "BertPreTokenizer"
+        || meta
+            .post_processor
+            .as_ref()
+            .is_some_and(|p| p.kind != "TemplateProcessing")
         || meta.model.kind != "WordPiece"
         || meta.model.continuing_subword_prefix != "##"
         || meta.model.max_input_chars_per_word == 0
@@ -264,6 +278,7 @@ fn build_fast_table(bytes: &[u8], disable_truncation: bool) -> Option<FastTable>
     let mut added_first_mask = 0u128;
     for token in meta.added_tokens {
         if token.content.is_empty()
+            || token.content.contains('\n')
             || token.normalized
             || token.single_word
             || token.lstrip
@@ -344,7 +359,10 @@ fn build_fast_table(bytes: &[u8], disable_truncation: bool) -> Option<FastTable>
         } else {
             let decoded: String = serde_json::from_slice(&bytes[start - 1..=end]).ok()?;
             let sb = decoded.as_bytes();
-            if sb.is_empty() || sb.len() > 255 || escape_arena.len() + sb.len() >= MAX_FAST_JSON_BYTES {
+            if sb.is_empty()
+                || sb.len() > 255
+                || escape_arena.len() + sb.len() >= MAX_FAST_JSON_BYTES
+            {
                 return None;
             }
             let off = escape_arena.len();
@@ -365,7 +383,12 @@ fn build_fast_table(bytes: &[u8], disable_truncation: bool) -> Option<FastTable>
             let mut next = vec![Slot { meta: 0, id: 0 }; cap];
             for old in slots {
                 if old.meta != 0 {
-                    insert_slot(&mut next, mask, slot_slice(bytes, &escape_arena, old.meta), old);
+                    insert_slot(
+                        &mut next,
+                        mask,
+                        slot_slice(bytes, &escape_arena, old.meta),
+                        old,
+                    );
                 }
             }
             slots = next;
@@ -437,70 +460,80 @@ impl FastTable {
         }
     }
 
-    fn encode(&self, json: &[u8], text: &str) -> Option<Vec<u32>> {
-        let bytes = text.as_bytes();
-        if !self.added_tokens.is_empty() {
-            for (at, &b) in bytes.iter().enumerate() {
-                if b < 128
-                    && (self.added_first_mask & (1u128 << b)) != 0
-                    && self.added_tokens.iter().any(|t| text[at..].starts_with(t))
-                {
-                    return None;
+    fn encode_segments(&self, json: &[u8], segments: &[&str]) -> Option<Vec<u32>> {
+        let mut total_bytes = 0usize;
+        for &text in segments {
+            let bytes = text.as_bytes();
+            if !self.added_tokens.is_empty() {
+                for (at, &b) in bytes.iter().enumerate() {
+                    if b < 128
+                        && (self.added_first_mask & (1u128 << b)) != 0
+                        && self.added_tokens.iter().any(|t| text[at..].starts_with(t))
+                    {
+                        return None;
+                    }
                 }
             }
+            total_bytes += bytes.len();
         }
 
-        let mut ids = Vec::with_capacity(self.limit.min(bytes.len() / 3 + 4).min(8192));
+        let mut ids = Vec::with_capacity(self.limit.min(total_bytes / 3 + 4).min(8192));
         let mut word = [0u8; 104];
         let mut sub_buf = [0u8; 106];
         sub_buf[0] = b'#';
         sub_buf[1] = b'#';
-        let mut wlen = 0usize;
-        let mut wchars = 0usize;
 
-        let mut i = 0usize;
-        while i < bytes.len() && ids.len() < self.limit {
-            let b = bytes[i];
-            if b < 128 {
-                if b == 0 || b == 0x7f || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) {
-                    return None;
-                }
-                if b.is_ascii_whitespace() || b.is_ascii_punctuation() {
+        for &text in segments {
+            let bytes = text.as_bytes();
+            let mut wlen = 0usize;
+            let mut wchars = 0usize;
+            let mut i = 0usize;
+            while i < bytes.len() && ids.len() < self.limit {
+                let b = bytes[i];
+                if b < 128 {
+                    if b == 0 || b == 0x7f || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')) {
+                        return None;
+                    }
+                    if b.is_ascii_whitespace() || b.is_ascii_punctuation() {
+                        if wchars > 0 {
+                            self.flush_word(json, &word[..wlen], wchars, &mut ids, &mut sub_buf);
+                            wlen = 0;
+                            wchars = 0;
+                        }
+                        if b.is_ascii_punctuation() && ids.len() < self.limit {
+                            ids.push(self.single_ascii[b as usize]);
+                        }
+                    } else {
+                        if wlen < word.len() {
+                            word[wlen] = b.to_ascii_lowercase();
+                            wlen += 1;
+                        }
+                        wchars += 1;
+                    }
+                    i += 1;
+                } else {
+                    let ch = text[i..].chars().next()?;
+                    let clen = ch.len_utf8();
+                    if !is_safe_single_unicode(ch as u32) {
+                        return None;
+                    }
                     if wchars > 0 {
                         self.flush_word(json, &word[..wlen], wchars, &mut ids, &mut sub_buf);
                         wlen = 0;
                         wchars = 0;
                     }
-                    if b.is_ascii_punctuation() && ids.len() < self.limit {
-                        ids.push(self.single_ascii[b as usize]);
+                    if ids.len() < self.limit {
+                        ids.push(self.get(json, &bytes[i..i + clen]).unwrap_or(self.unk_id));
                     }
-                } else {
-                    if wlen < word.len() {
-                        word[wlen] = b.to_ascii_lowercase();
-                        wlen += 1;
-                    }
-                    wchars += 1;
+                    i += clen;
                 }
-                i += 1;
-            } else {
-                let ch = text[i..].chars().next()?;
-                let clen = ch.len_utf8();
-                if !is_safe_single_unicode(ch as u32) {
-                    return None;
-                }
-                if wchars > 0 {
-                    self.flush_word(json, &word[..wlen], wchars, &mut ids, &mut sub_buf);
-                    wlen = 0;
-                    wchars = 0;
-                }
-                if ids.len() < self.limit {
-                    ids.push(self.get(json, &bytes[i..i + clen]).unwrap_or(self.unk_id));
-                }
-                i += clen;
             }
-        }
-        if wchars > 0 && ids.len() < self.limit {
-            self.flush_word(json, &word[..wlen], wchars, &mut ids, &mut sub_buf);
+            if wchars > 0 && ids.len() < self.limit {
+                self.flush_word(json, &word[..wlen], wchars, &mut ids, &mut sub_buf);
+            }
+            if ids.len() >= self.limit {
+                break;
+            }
         }
         Some(ids)
     }
@@ -609,10 +642,26 @@ fn is_safe_single_unicode(cp: u32) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::io::Write;
+    use std::{fs::File, io::Write};
+
+    fn write_spec(spec: &serde_json::Value) -> (WordPieceTokenizer, FixedTokenizer) {
+        let path = std::env::temp_dir().join(format!(
+            "metis-wp-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        File::create(&path)
+            .unwrap()
+            .write_all(&serde_json::to_vec(spec).unwrap())
+            .unwrap();
+        let wp = WordPieceTokenizer::open(&path, 1 << 20, false).unwrap();
+        let hf = parse_fallback(&wp.json, false).unwrap();
+        let _ = std::fs::remove_file(&path);
+        (wp, hf)
+    }
 
     #[test]
-    fn fast_wordpiece_matches_hf_on_ascii_cjk_added_tokens_and_fallbacks() {
+    fn fast_wordpiece_matches_hf_on_ascii_cjk_pairs_added_tokens_and_fallbacks() {
         let spec = json!({
             "version": "1.0",
             "normalizer": {
@@ -621,7 +670,7 @@ mod tests {
             },
             "pre_tokenizer": {"type": "BertPreTokenizer"},
             "truncation": {
-                "max_length": 6, "stride": 0,
+                "max_length": 12, "stride": 0,
                 "strategy": "LongestFirst", "direction": "Right"
             },
             "added_tokens": [{
@@ -630,35 +679,28 @@ mod tests {
             }],
             "model": {
                 "type": "WordPiece", "unk_token": "[UNK]", "continuing_subword_prefix": "##",
-                "max_input_chars_per_word": 8,
+                "max_input_chars_per_word": 24,
                 "vocab": {
                     "[UNK]": 0, "[CLS]": 1, "cache": 2, "##s": 3, "-": 4, "x": 5,
-                    "中": 6, "文": 7, "，": 8, "\"": 9, "\\": 10
+                    "中": 6, "文": 7, "，": 8, "\"": 9, "\\": 10,
+                    "set": 11, "##active": 12, "##cell": 13, "hssf": 14, "##sheet": 15,
+                    "(": 16, ")": 17, ".": 18, "_": 19, "a": 20, "[": 21, "]": 22, "i": 23
                 }
             }
         });
-        let path = std::env::temp_dir().join(format!(
-            "metis-wp-{}-{:?}.json",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        File::create(&path)
-            .unwrap()
-            .write_all(&serde_json::to_vec(&spec).unwrap())
-            .unwrap();
-        let wp = WordPieceTokenizer::open(&path, 1 << 20, false).unwrap();
-        let hf = parse_fallback(&wp.json, false).unwrap();
-        let _ = std::fs::remove_file(&path);
+        let (wp, hf) = write_spec(&spec);
 
         assert!(wp.fast.is_some());
         assert_eq!(wp.token_to_id("\""), Some(9));
         assert_eq!(wp.token_to_id("\\"), Some(10));
         for sample in [
             "CACHEs-x 中文，\"\\",
+            "HSSFSheet.setActiveCell(a[i])",
             "x[CLS]cache",
             "café 中文",
-            "cacheeeee x",
-            "cache cache cache cache cache cache cache",
+            "x\u{0000}cache",
+            "aaaaaaaaaaaaaaaaaaaaaaaaa setActiveCell",
+            "setActiveCell setActiveCell setActiveCell setActiveCell setActiveCell",
             "",
         ] {
             assert_eq!(
@@ -667,5 +709,29 @@ mod tests {
                 "mismatch on {sample:?}"
             );
         }
+        for (path, content) in [
+            ("src/HSSFSheet.java", "setActiveCell(a[i])"),
+            ("src/中文.rs", "cache\ncafé"),
+            ("a/b", "x[CLS]cache"),
+        ] {
+            let joined = format!("{path}\n{content}");
+            assert_eq!(
+                wp.encode_pair(path, content).unwrap(),
+                hf.encode_fast(joined, false).unwrap().get_ids(),
+                "pair mismatch on {path:?}"
+            );
+        }
+
+        let mut left_trunc = spec;
+        left_trunc["truncation"]["direction"] = json!("Left");
+        let (fallback_wp, fallback_hf) = write_spec(&left_trunc);
+        assert!(fallback_wp.fast.is_none());
+        assert_eq!(
+            fallback_wp.encode("setActiveCell cache cache cache cache cache").unwrap(),
+            fallback_hf
+                .encode_fast("setActiveCell cache cache cache cache cache", false)
+                .unwrap()
+                .get_ids()
+        );
     }
 }
