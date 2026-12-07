@@ -1,19 +1,13 @@
 //! Local Bekko128 encoding and scoring; independent of corpus and storage.
+mod wordpiece;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-use half::f16;
+use half::{f16, slice::HalfFloatSliceExt};
 use memmap2::Mmap;
 use serde::Deserialize;
 use std::{fs::File, io::BufReader, path::Path};
-// This prepared vocabulary is WordPiece. Fixed dispatch avoids ModelWrapper's
-// intermediate JSON tree without changing the tokenizer's other components.
-type Tokenizer = tokenizers::TokenizerImpl<
-    tokenizers::models::wordpiece::WordPiece,
-    tokenizers::normalizers::NormalizerWrapper,
-    tokenizers::pre_tokenizers::PreTokenizerWrapper,
-    tokenizers::processors::PostProcessorWrapper,
-    tokenizers::decoders::DecoderWrapper,
->;
+use wordpiece::WordPieceTokenizer;
 
 // Bekko-128 produces one fixed-width vector per text document or query.
 pub const EMBEDDING_DIMENSION: usize = 128;
@@ -35,7 +29,7 @@ struct Manifest {
 
 pub struct Encoder {
     map: Mmap,
-    tokenizer: Tokenizer,
+    tokenizer: WordPieceTokenizer,
     scales_offset: usize,
     epsilon: f32,
     use_avx2: bool,
@@ -78,14 +72,7 @@ impl Encoder {
         {
             return Err("ARTIFACT_MISMATCH: invalid Bekko pack header".into());
         }
-        let mut tokenizer: Tokenizer = {
-            let file = File::open(directory.join("tokenizer.json"))?;
-            // Prepared JSON is immutable like the weights; parsing owns its data before this map drops.
-            let json = unsafe { Mmap::map(&file)? };
-            std::str::from_utf8(&json)?.parse()?
-        };
-        tokenizer.with_truncation(None)?;
-        tokenizer.with_padding(None);
+        let tokenizer = WordPieceTokenizer::open(&directory.join("tokenizer.json"), 16 << 20, true)?;
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
         #[cfg(not(target_arch = "x86_64"))]
@@ -100,8 +87,8 @@ impl Encoder {
     }
 
     pub fn encode(&self, text: &str) -> Result<([f32; EMBEDDING_DIMENSION], usize)> {
-        let ids = self.tokenizer.encode_fast(text, false)?;
-        self.encode_ids(ids.get_ids(), self.use_avx2)
+        let ids = self.tokenizer.encode(text)?;
+        self.encode_ids(&ids, self.use_avx2)
             .map(|(_, normalized)| (normalized, ids.len()))
     }
 
@@ -110,31 +97,35 @@ impl Encoder {
         ids: &[u32],
         use_avx2: bool,
     ) -> Result<([f32; EMBEDDING_DIMENSION], [f32; EMBEDDING_DIMENSION])> {
-        let mut scales = Vec::with_capacity(ids.len());
-        for &id in ids {
-            if id as usize >= ROWS {
-                return Err("ARTIFACT_MISMATCH: token outside Bekko vocabulary".into());
-            }
-            let at = self.scales_offset + id as usize * 4;
-            let scale = f32::from_le_bytes(self.map[at..at + 4].try_into().unwrap());
-            if !scale.is_finite() {
-                return Err("ARTIFACT_MISMATCH: non-finite Bekko scale".into());
-            }
-            scales.push(scale);
-        }
         let table = &self.map[64..self.scales_offset];
+        let scales_bytes = &self.map[self.scales_offset..];
         let mut raw = [0.0; EMBEDDING_DIMENSION];
-        #[cfg(target_arch = "x86_64")]
-        if use_avx2 {
-            // Rust's feature detector includes OSXSAVE/XCR0 validation.
-            unsafe { accumulate_avx2(table, &scales, ids, &mut raw) };
-        } else {
-            accumulate_scalar(table, &scales, ids, &mut raw);
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = use_avx2;
-            accumulate_scalar(table, &scales, ids, &mut raw);
+        for chunk in ids.chunks(64) {
+            let mut scales = [0.0_f32; 64];
+            for (dst, &id) in scales.iter_mut().zip(chunk) {
+                if id as usize >= ROWS {
+                    return Err("ARTIFACT_MISMATCH: token outside Bekko vocabulary".into());
+                }
+                let at = id as usize * 4;
+                let scale = f32::from_le_bytes(scales_bytes[at..at + 4].try_into().unwrap());
+                if !scale.is_finite() {
+                    return Err("ARTIFACT_MISMATCH: non-finite Bekko scale".into());
+                }
+                *dst = scale;
+            }
+            let chunk_scales = &scales[..chunk.len()];
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2 {
+                // Rust's feature detector includes OSXSAVE/XCR0 validation.
+                unsafe { accumulate_avx2(table, chunk_scales, chunk, &mut raw) };
+            } else {
+                accumulate_scalar(table, chunk_scales, chunk, &mut raw);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = use_avx2;
+                accumulate_scalar(table, chunk_scales, chunk, &mut raw);
+            }
         }
         if !ids.is_empty() {
             for value in &mut raw {
@@ -182,7 +173,8 @@ unsafe fn accumulate_avx2(
     // original token order; there is no FMA target or FP reassociation.
     unsafe {
         for stripe in (0..EMBEDDING_DIMENSION).step_by(64) {
-            let mut accumulators = [_mm256_setzero_ps(); 8];
+            let mut accumulators: [__m256; 8] =
+                std::array::from_fn(|i| _mm256_loadu_ps(sum.as_ptr().add(stripe + i * 8)));
             for (&id, &scale) in ids.iter().zip(scales) {
                 let row = table
                     .as_ptr()
@@ -215,12 +207,11 @@ impl Document {
     }
 
     pub fn from_normalized(vector: &[f32; EMBEDDING_DIMENSION]) -> Self {
-        let values = vector.map(f16::from_f32);
-        let norm = values
-            .iter()
-            .map(|v| v.to_f32().powi(2))
-            .sum::<f32>()
-            .sqrt();
+        let mut values = [f16::ZERO; EMBEDDING_DIMENSION];
+        values.convert_from_f32_slice(vector);
+        let mut decoded = [0.0_f32; EMBEDDING_DIMENSION];
+        values.convert_to_f32_slice(&mut decoded);
+        let norm = decoded.iter().map(|&v| v * v).sum::<f32>().sqrt();
         Self {
             values,
             inverse_norm: if norm > 0.0 { norm.recip() } else { 0.0 },
@@ -272,6 +263,76 @@ impl Document {
         let inverse_norm = f32::from_le_bytes(bytes[DOCUMENT_BYTES - 4..].try_into().ok()?);
         (inverse_norm.is_finite() && inverse_norm >= 0.0).then_some(Self { values, inverse_norm })
     }
+
+    pub fn score_bytes(
+        bytes: &[u8; DOCUMENT_BYTES],
+        query: &[f32; EMBEDDING_DIMENSION],
+    ) -> Option<f64> {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c")
+            && std::arch::is_x86_feature_detected!("fma")
+        {
+            // SAFETY: runtime detection guarantees AVX2, F16C and FMA are available.
+            return unsafe { score_bytes_avx2_fma(bytes, query) };
+        }
+        Self::from_bytes(bytes).map(|doc| doc.score(query))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c,fma")]
+unsafe fn score_bytes_avx2_fma(
+    raw: &[u8; DOCUMENT_BYTES],
+    query: &[f32; EMBEDDING_DIMENSION],
+) -> Option<f64> {
+    use std::arch::x86_64::*;
+    let inverse_norm = f32::from_le_bytes(raw[DOCUMENT_BYTES - 4..].try_into().ok()?);
+    if !inverse_norm.is_finite() || inverse_norm < 0.0 {
+        return None;
+    }
+    let exp_mask = _mm256_set1_epi16(0x7c00_u16 as i16);
+    let mut any_nf = _mm256_setzero_si256();
+    let mut dot0 = _mm256_setzero_ps();
+    let mut dot1 = _mm256_setzero_ps();
+    let mut dot2 = _mm256_setzero_ps();
+    let mut dot3 = _mm256_setzero_ps();
+    let src = raw.as_ptr();
+    let q_ptr = query.as_ptr();
+    for step in 0..4 {
+        let bo = step * 64;
+        let fo = step * 32;
+        // SAFETY: raw has 256 FP16 bytes (4 * 64) and query has 128 f32s (4 * 32).
+        let v0 = unsafe { _mm256_loadu_si256(src.add(bo).cast()) };
+        let v1 = unsafe { _mm256_loadu_si256(src.add(bo + 32).cast()) };
+        let nf0 = _mm256_cmpeq_epi16(_mm256_and_si256(v0, exp_mask), exp_mask);
+        let nf1 = _mm256_cmpeq_epi16(_mm256_and_si256(v1, exp_mask), exp_mask);
+        any_nf = _mm256_or_si256(any_nf, _mm256_or_si256(nf0, nf1));
+
+        let d0 = _mm256_cvtph_ps(_mm256_castsi256_si128(v0));
+        let d1 = _mm256_cvtph_ps(_mm256_extracti128_si256::<1>(v0));
+        let d2 = _mm256_cvtph_ps(_mm256_castsi256_si128(v1));
+        let d3 = _mm256_cvtph_ps(_mm256_extracti128_si256::<1>(v1));
+
+        let q0 = unsafe { _mm256_loadu_ps(q_ptr.add(fo)) };
+        let q1 = unsafe { _mm256_loadu_ps(q_ptr.add(fo + 8)) };
+        let q2 = unsafe { _mm256_loadu_ps(q_ptr.add(fo + 16)) };
+        let q3 = unsafe { _mm256_loadu_ps(q_ptr.add(fo + 24)) };
+
+        dot0 = _mm256_fmadd_ps(d0, q0, dot0);
+        dot1 = _mm256_fmadd_ps(d1, q1, dot1);
+        dot2 = _mm256_fmadd_ps(d2, q2, dot2);
+        dot3 = _mm256_fmadd_ps(d3, q3, dot3);
+    }
+    if _mm256_movemask_epi8(any_nf) != 0 {
+        return None;
+    }
+    let dot = _mm256_add_ps(_mm256_add_ps(dot0, dot1), _mm256_add_ps(dot2, dot3));
+    let d4 = _mm_add_ps(_mm256_castps256_ps128(dot), _mm256_extractf128_ps::<1>(dot));
+    let d2 = _mm_hadd_ps(d4, d4);
+    let d1 = _mm_hadd_ps(d2, d2);
+    let score = f64::from(_mm_cvtss_f32(d1) * inverse_norm);
+    score.is_finite().then_some(score)
 }
 
 const SCAN_ROWS: usize = 1024;
@@ -404,5 +465,36 @@ unsafe fn scan_avx2(
     }
     for row in full_rows..output.len() {
         output[row] = scan_row(values, inverse_norms, query, row);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn score_bytes_matches_scalar_and_rejects_invalid_payloads() {
+        let mut v = [0.0_f32; EMBEDDING_DIMENSION];
+        let mut q = [0.0_f32; EMBEDDING_DIMENSION];
+        for i in 0..EMBEDDING_DIMENSION {
+            v[i] = ((i as f32 * 0.29).sin()) * 0.125;
+            q[i] = ((i as f32 * 0.41).cos()) * 0.125;
+        }
+        let doc = Document::from_normalized(&v);
+        let bytes = doc.to_bytes();
+        let fast = Document::score_bytes(&bytes, &q).unwrap();
+        let exact = Document::from_bytes(&bytes).unwrap().score(&q);
+        assert!((fast - exact).abs() < 1e-5, "fast={fast} exact={exact}");
+
+        for lane in [0usize, 15, 64, 127] {
+            for bad_bits in [0x7c00_u16, 0xfc00_u16, 0x7e01_u16] {
+                let mut bad = bytes;
+                bad[lane * 2..lane * 2 + 2].copy_from_slice(&bad_bits.to_le_bytes());
+                assert!(Document::score_bytes(&bad, &q).is_none());
+            }
+        }
+        let mut neg_inv = bytes;
+        neg_inv[DOCUMENT_BYTES - 4..].copy_from_slice(&(-1.0_f32).to_le_bytes());
+        assert!(Document::score_bytes(&neg_inv, &q).is_none());
     }
 }

@@ -1,21 +1,14 @@
 //! Pinned local Blink-code-16M-int8 encoder and FP16 document representation.
 #[cfg(target_arch = "x86_64")]
 mod vnni;
+#[path = "../../bekko/src/wordpiece.rs"]
+mod wordpiece;
 
 use half::{f16, slice::HalfFloatSliceExt};
 use memmap2::Mmap;
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs::File, path::Path};
-
-// This prepared vocabulary is WordPiece. Fixed dispatch avoids ModelWrapper's
-// intermediate JSON tree without changing the tokenizer's other components.
-type Tokenizer = tokenizers::TokenizerImpl<
-    tokenizers::models::wordpiece::WordPiece,
-    tokenizers::normalizers::NormalizerWrapper,
-    tokenizers::pre_tokenizers::PreTokenizerWrapper,
-    tokenizers::processors::PostProcessorWrapper,
-    tokenizers::decoders::DecoderWrapper,
->;
+use wordpiece::WordPieceTokenizer;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub const DIMENSIONS: usize = 256;
@@ -47,7 +40,7 @@ fn map_bounded(path: &Path, min: usize, max: usize) -> Result<Mmap> {
 
 pub struct Encoder {
     weights: Mmap,
-    tokenizer: Tokenizer,
+    tokenizer: WordPieceTokenizer,
     unknown: u32,
     #[cfg(target_arch = "x86_64")]
     vnni: Option<vnni::Pool>,
@@ -83,11 +76,7 @@ impl Encoder {
         {
             return Err("Unsupported Blink tensor representation".into());
         }
-        let mut tokenizer: Tokenizer = {
-            let json = map_bounded(&directory.join("tokenizer.json"), 1, 4 << 20)?;
-            std::str::from_utf8(&json)?.parse()?
-        };
-        tokenizer.with_padding(None);
+        let tokenizer = WordPieceTokenizer::open(&directory.join("tokenizer.json"), 4 << 20, false)?;
         let unknown = tokenizer
             .token_to_id("[UNK]")
             .ok_or("Blink tokenizer lacks [UNK]")?;
@@ -101,8 +90,8 @@ impl Encoder {
     }
 
     pub fn encode(&self, text: &str) -> Result<Vector> {
-        let encoding = self.tokenizer.encode_fast(text, false)?;
-        self.pool(encoding.get_ids())
+        let ids = self.tokenizer.encode(text)?;
+        self.pool(&ids)
     }
 
     fn pool(&self, ids: &[u32]) -> Result<Vector> {

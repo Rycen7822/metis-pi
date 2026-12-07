@@ -296,8 +296,7 @@ fn graph_lane(
 }
 
 fn similarity(raw: &[u8; DOCUMENT_BYTES], query: &[f32; EMBEDDING_DIMENSION]) -> Result<f64> {
-    let doc = Document::from_bytes(raw).ok_or("Invalid Bekko vector in Recall cache")?;
-    Ok(doc.score(query))
+    Document::score_bytes(raw, query).ok_or_else(|| "Invalid Bekko vector in Recall cache".into())
 }
 
 struct Lane {

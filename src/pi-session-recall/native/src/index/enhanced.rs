@@ -13,7 +13,6 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     os::unix::fs::MetadataExt,
-    thread,
     time::Instant,
 };
 
@@ -129,21 +128,15 @@ impl Index {
             if batch.is_empty() {
                 return Ok(true);
             }
-            let items = {
-                let mut load = self.db.prepare_cached(CANDIDATE_BY_ID)?;
-                let mut rows = Vec::with_capacity(batch.len());
-                for id in batch {
-                    let candidate = load.query_row([id], Candidate::from_row)?;
-                    rows.push((id, self.read_candidate(&candidate, true)?));
-                }
-                rows
-            };
-            let encoded = encode_blink_batch(&items, model)?;
             let tx = self.db.unchecked_transaction()?;
             {
+                let mut load = tx.prepare_cached(CANDIDATE_BY_ID)?;
                 let mut save =
                     tx.prepare_cached("INSERT INTO blink_v1(chunk,payload) VALUES (?1,?2)")?;
-                for (id, payload) in encoded {
+                for id in batch {
+                    let candidate = load.query_row([id], Candidate::from_row)?;
+                    let payload =
+                        blink::document(&model.encode(&self.read_candidate(&candidate, true)?)?);
                     save.execute(params![id, &payload[..]])?;
                 }
             }
@@ -303,33 +296,6 @@ impl Index {
             output_cap: selected.cap,
         })
     }
-}
-
-fn encode_blink_batch(
-    items: &[(i64, String)],
-    model: &blink::Encoder,
-) -> Result<Vec<(i64, [u8; blink::DOCUMENT_BYTES])>> {
-    let encode_one = |(id, text): &(i64, String)| Ok((*id, blink::document(&model.encode(text)?)));
-    let workers = items.len().min(8);
-    if workers <= 1 || items.len() < 4 {
-        return items.iter().map(encode_one).collect();
-    }
-    let chunk = items.len().div_ceil(workers);
-    let parts: Vec<Result<Vec<(i64, [u8; blink::DOCUMENT_BYTES])>>> = thread::scope(|scope| {
-        let handles: Vec<_> = items
-            .chunks(chunk)
-            .map(|slice| scope.spawn(move || slice.iter().map(encode_one).collect()))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err("Blink encoder thread panicked".into())))
-            .collect()
-    });
-    let mut out = Vec::with_capacity(items.len());
-    for part in parts {
-        out.extend(part?);
-    }
-    Ok(out)
 }
 
 struct PairedLane {
